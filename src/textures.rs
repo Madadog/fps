@@ -1,0 +1,111 @@
+//! Loads the tile textures with a repeating, pixel-crisp sampler and adds
+//! mipmaps (Bevy doesn't generate them for PNGs) so distant walls don't
+//! shimmer.
+
+use bevy::asset::AssetEvent;
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
+use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
+
+#[derive(Resource)]
+pub struct Textures {
+    pub floor: Handle<Image>,
+    pub wall: Handle<Image>,
+    pub ceiling: Handle<Image>,
+}
+
+pub fn load(asset_server: &AssetServer) -> Textures {
+    let load = |path: &'static str| -> Handle<Image> {
+        asset_server
+            .load_builder()
+            .with_settings(|s: &mut ImageLoaderSettings| {
+                s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                    address_mode_u: ImageAddressMode::Repeat,
+                    address_mode_v: ImageAddressMode::Repeat,
+                    address_mode_w: ImageAddressMode::Repeat,
+                    mag_filter: ImageFilterMode::Nearest,
+                    min_filter: ImageFilterMode::Linear,
+                    mipmap_filter: ImageFilterMode::Linear,
+                    ..default()
+                });
+            })
+            .load(path)
+    };
+    Textures {
+        floor: load("tiles/cobblestone.png"),
+        wall: load("tiles/brick.png"),
+        ceiling: load("tiles/noise.png"),
+    }
+}
+
+pub fn add_mipmaps(
+    mut events: MessageReader<AssetEvent<Image>>,
+    mut images: ResMut<Assets<Image>>,
+    textures: Option<Res<Textures>>,
+) {
+    let Some(t) = textures else { return };
+    for event in events.read() {
+        let AssetEvent::LoadedWithDependencies { id } = event else { continue };
+        if ![&t.floor, &t.wall, &t.ceiling].iter().any(|h| h.id() == *id) {
+            continue;
+        }
+        if let Some(mut image) = images.get_mut(*id) {
+            generate_mips(&mut image);
+        }
+    }
+}
+
+fn to_linear(c: u8) -> f32 {
+    let c = c as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn to_srgb(l: f32) -> u8 {
+    let c = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    (c * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn generate_mips(image: &mut Image) {
+    let format = image.texture_descriptor.format;
+    let srgb = match format {
+        TextureFormat::Rgba8UnormSrgb => true,
+        TextureFormat::Rgba8Unorm => false,
+        _ => return,
+    };
+    if image.texture_descriptor.mip_level_count > 1 || image.texture_descriptor.size.depth_or_array_layers != 1 {
+        return;
+    }
+    let Some(data) = image.data.as_ref() else { return };
+    let (mut w, mut h) = (image.width() as usize, image.height() as usize);
+    let decode = |b: u8, channel: usize| if srgb && channel < 3 { to_linear(b) } else { b as f32 / 255.0 };
+    let encode = |v: f32, channel: usize| {
+        if srgb && channel < 3 { to_srgb(v) } else { (v * 255.0).round().clamp(0.0, 255.0) as u8 }
+    };
+    let mut level: Vec<f32> = data.iter().enumerate().map(|(i, b)| decode(*b, i % 4)).collect();
+    let mut out = data.clone();
+    let mut count = 1;
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next = vec![0.0f32; nw * nh * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                for ch in 0..4 {
+                    let mut sum = 0.0;
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let sx = (x * 2 + dx).min(w - 1);
+                        let sy = (y * 2 + dy).min(h - 1);
+                        sum += level[(sy * w + sx) * 4 + ch];
+                    }
+                    next[(y * nw + x) * 4 + ch] = sum / 4.0;
+                }
+            }
+        }
+        out.extend(next.iter().enumerate().map(|(i, v)| encode(*v, i % 4)));
+        level = next;
+        w = nw;
+        h = nh;
+        count += 1;
+    }
+    image.data = Some(out);
+    image.texture_descriptor.mip_level_count = count;
+}

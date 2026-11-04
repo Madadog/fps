@@ -1,0 +1,314 @@
+//! First-person controller: walking with gravity, flying with collisions,
+//! and noclip.
+
+use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::prelude::*;
+
+use crate::build::{is_open_space, locate};
+use crate::collision::{CollisionWorld, depenetrate};
+use crate::{CurrentMaze, GameState, MainCamera, PlayerSettings};
+
+/// Collision radius of the player (capsule when walking, sphere otherwise).
+pub const RADIUS: f32 = 0.35;
+/// Half the length of the walking capsule's core segment (total height 1.7 m).
+pub const HALF: f32 = 0.5;
+/// Eye height above the capsule centre when walking.
+pub const EYE: f32 = 0.6;
+const GRAVITY: f32 = 22.0;
+/// Contacts whose normal points at least this much upwards count as ground
+/// (0.5 = slopes up to 60°, steep enough for octahedron and tetrahedron floors).
+const GROUND_Y: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MoveMode {
+    #[default]
+    Walk,
+    Fly,
+    Noclip,
+}
+
+impl MoveMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            MoveMode::Walk => "Walk",
+            MoveMode::Fly => "Fly",
+            MoveMode::Noclip => "Noclip",
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct Player {
+    /// Centre of the collision shape.
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub mode: MoveMode,
+    /// Mode to return to when leaving noclip.
+    pub prev_mode: MoveMode,
+    pub grounded: bool,
+    pub ground_normal: Vec3,
+    /// Breadcrumb trail (positions near the floor).
+    pub trail: Vec<Vec3>,
+    /// How long the player has been trying to walk without getting anywhere.
+    pub stuck_time: f32,
+    scratch: Vec<u32>,
+    contacts: Vec<Vec3>,
+}
+
+impl Player {
+    pub fn eye(&self) -> Vec3 {
+        match self.mode {
+            MoveMode::Walk => self.pos + Vec3::Y * EYE,
+            _ => self.pos,
+        }
+    }
+
+    pub fn look_rotation(&self) -> Quat {
+        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+    }
+
+    /// Point used for breadcrumbs: the feet when walking, the body otherwise.
+    fn marker(&self) -> Vec3 {
+        match self.mode {
+            MoveMode::Walk => self.pos - Vec3::Y * (HALF + RADIUS - 0.08),
+            _ => self.pos,
+        }
+    }
+
+    /// Switch mode keeping the eye where it is.
+    pub fn set_mode(&mut self, mode: MoveMode) {
+        if mode == self.mode {
+            return;
+        }
+        let eye = self.eye();
+        if self.mode != MoveMode::Noclip {
+            self.prev_mode = self.mode;
+        }
+        self.mode = mode;
+        self.pos = if mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
+        self.grounded = false;
+    }
+
+    /// Put the player at `eye`, looking horizontally along `facing`.
+    pub fn place(&mut self, eye: Vec3, facing: Vec3) {
+        self.pos = if self.mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
+        self.vel = Vec3::ZERO;
+        self.grounded = false;
+        let f = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
+        self.yaw = (-f.x).atan2(-f.z);
+        self.pitch = 0.0;
+        self.trail.clear();
+    }
+}
+
+/// All player input / movement systems.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlayerSet;
+
+pub struct PlayerPlugin;
+
+impl Plugin for PlayerPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Player>()
+            .add_systems(Update, (mouse_look, mode_keys, movement, update_camera).chain().in_set(PlayerSet));
+    }
+}
+
+fn mouse_look(
+    motion: Res<AccumulatedMouseMotion>,
+    mut player: ResMut<Player>,
+    settings: Res<PlayerSettings>,
+    game: Res<GameState>,
+) {
+    if !game.playing() || motion.delta == Vec2::ZERO {
+        return;
+    }
+    let s = settings.sensitivity * 0.002;
+    player.yaw -= motion.delta.x * s;
+    player.pitch = (player.pitch - motion.delta.y * s).clamp(-1.55, 1.55);
+}
+
+fn mode_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut player: ResMut<Player>,
+    game: Res<GameState>,
+    current: Option<Res<CurrentMaze>>,
+) {
+    if !game.playing() {
+        return;
+    }
+    let before = player.mode;
+    if keys.just_pressed(KeyCode::KeyF) {
+        let target = if player.mode == MoveMode::Fly { MoveMode::Walk } else { MoveMode::Fly };
+        player.set_mode(target);
+    }
+    if keys.just_pressed(KeyCode::KeyN) {
+        let target = if player.mode == MoveMode::Noclip { player.prev_mode } else { MoveMode::Noclip };
+        player.set_mode(target);
+    }
+    // Leaving noclip inside a wall: pop back into the middle of that cell.
+    if before == MoveMode::Noclip
+        && player.mode != MoveMode::Noclip
+        && let Some(current) = current
+        && !is_open_space(&current.maze, &current.build, player.pos)
+        && let Some(cell) = locate(&current.maze.geo, player.pos)
+    {
+        let eye = current.cell_eye(cell as u32);
+        let facing = player.look_rotation() * Vec3::NEG_Z;
+        let trail = std::mem::take(&mut player.trail);
+        player.place(eye, facing);
+        player.trail = trail;
+    }
+}
+
+fn movement(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut player: ResMut<Player>,
+    mut world: ResMut<CollisionWorld>,
+    settings: Res<PlayerSettings>,
+    game: Res<GameState>,
+    current: Option<Res<CurrentMaze>>,
+) {
+    if !game.playing() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    if dt <= 0.0 {
+        return;
+    }
+    let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
+    let mut input = Vec2::ZERO;
+    if pressed(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
+        input.y += 1.0;
+    }
+    if pressed(&[KeyCode::KeyS, KeyCode::ArrowDown]) {
+        input.y -= 1.0;
+    }
+    if pressed(&[KeyCode::KeyD, KeyCode::ArrowRight]) {
+        input.x += 1.0;
+    }
+    if pressed(&[KeyCode::KeyA, KeyCode::ArrowLeft]) {
+        input.x -= 1.0;
+    }
+    let sprint = pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let up = keys.pressed(KeyCode::Space);
+    let down = pressed(&[KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::KeyC]);
+
+    let p = &mut *player;
+    match p.mode {
+        MoveMode::Walk => {
+            let yaw = Quat::from_rotation_y(p.yaw);
+            let speed = settings.walk_speed * if sprint { 1.8 } else { 1.0 };
+            let wish = (yaw * Vec3::new(input.x, 0.0, -input.y)).normalize_or_zero() * speed;
+            let mut v = p.vel;
+            let mut jumped = false;
+            if p.grounded {
+                let n = p.ground_normal;
+                let horiz = Vec3::new(v.x, 0.0, v.z).lerp(wish, 1.0 - (-12.0 * dt).exp());
+                if up {
+                    v = horiz + Vec3::Y * (2.0 * GRAVITY * settings.jump_height).sqrt();
+                    jumped = true;
+                } else {
+                    // Follow the slope, and lean into it to keep contact.
+                    let along = horiz - n * horiz.dot(n);
+                    v = along.normalize_or_zero() * horiz.length() - n * 2.0;
+                }
+            } else {
+                let horiz = Vec3::new(v.x, 0.0, v.z).lerp(wish, 1.0 - (-2.5 * dt).exp());
+                v.x = horiz.x;
+                v.z = horiz.z;
+                v.y = (v.y - GRAVITY * dt).max(-60.0);
+            }
+            p.contacts.clear();
+            move_body(&mut world, p, &mut v, dt, HALF);
+            let mut best = Vec3::ZERO;
+            let mut sum = Vec3::ZERO;
+            for n in &p.contacts {
+                sum += *n;
+                if n.y > best.y {
+                    best = *n;
+                }
+            }
+            // A single gentle slope, or several steep ones holding us up
+            // together (e.g. the V-shaped floor of a tetrahedron).
+            let ground = if best.y > GROUND_Y {
+                Some(best)
+            } else {
+                sum.try_normalize().filter(|s| s.y > GROUND_Y)
+            };
+            p.grounded = ground.is_some() && !jumped;
+            p.ground_normal = ground.unwrap_or(Vec3::Y);
+            p.vel = v;
+            let trying = input != Vec2::ZERO || up;
+            if trying && Vec2::new(v.x, v.z).length() < 0.4 * settings.walk_speed {
+                p.stuck_time += dt;
+            } else {
+                p.stuck_time = 0.0;
+            }
+        }
+        MoveMode::Fly | MoveMode::Noclip => {
+            let look = p.look_rotation();
+            let mut wish = look * Vec3::new(input.x, 0.0, -input.y);
+            if up {
+                wish += Vec3::Y;
+            }
+            if down {
+                wish -= Vec3::Y;
+            }
+            let noclip = p.mode == MoveMode::Noclip;
+            let speed = settings.fly_speed * if sprint { 2.5 } else { 1.0 } * if noclip { 1.5 } else { 1.0 };
+            let mut v = p.vel.lerp(wish.normalize_or_zero() * speed, 1.0 - (-8.0 * dt).exp());
+            if noclip {
+                p.pos += v * dt;
+            } else {
+                p.contacts.clear();
+                move_body(&mut world, p, &mut v, dt, 0.0);
+            }
+            p.vel = v;
+            p.grounded = false;
+            p.stuck_time = 0.0;
+        }
+    }
+
+    // Fell out of the world: back to the start.
+    if let Some(current) = &current
+        && p.pos.y < current.maze.geo.min.y - 40.0
+    {
+        let start = current.maze.start;
+        let eye = current.cell_eye(start);
+        p.place(eye, current.start_facing());
+    }
+
+    let marker = p.marker();
+    if p.trail.last().is_none_or(|last| last.distance_squared(marker) > 0.5 * 0.5) && p.trail.len() < 50_000 {
+        p.trail.push(marker);
+    }
+}
+
+/// Move with collisions in sub-steps no longer than half the radius, sliding
+/// along whatever we hit.
+fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32, half: f32) {
+    let steps = ((vel.length() * dt / (RADIUS * 0.5)).ceil() as usize).clamp(1, 32);
+    let h = dt / steps as f32;
+    for _ in 0..steps {
+        p.pos += *vel * h;
+        let first = p.contacts.len();
+        depenetrate(world, &mut p.scratch, &mut p.pos, half, RADIUS, &mut p.contacts);
+        for n in &p.contacts[first..] {
+            let vn = vel.dot(*n);
+            if vn < 0.0 {
+                *vel -= *n * vn;
+            }
+        }
+    }
+}
+
+fn update_camera(player: Res<Player>, mut cameras: Query<&mut Transform, With<MainCamera>>) {
+    for mut t in &mut cameras {
+        t.translation = player.eye();
+        t.rotation = player.look_rotation();
+    }
+}

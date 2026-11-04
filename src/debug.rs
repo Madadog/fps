@@ -1,0 +1,228 @@
+//! Scripted screenshots for checking the renderer and controller.
+//!
+//! Only active when `MAZE_SCREENSHOT=<file.png>` is set: the app skips the
+//! menu, applies `MAZE_PRESET`, saves a screenshot after a moment and exits.
+//! Time advances a fixed 1/60 s per frame, so runs are deterministic.
+//!
+//! `MAZE_PRESET` is a space-separated list of `key=value`, e.g.
+//! `dim=3 shape=3 size=4x3x4 orient=2 view=outside mode=fly walk=1.5 yaw=90`.
+//! Keys: dim (2|3), shape (index into the shape list), size (WxD or WxLxD),
+//! seed, orient, alg, braid, wall, cell, ceiling (0|1), path (0|1),
+//! mode (walk|fly|noclip), view (inside|outside|top|goal), walk (seconds of
+//! holding W), press (KEY@FRAME,... taps N/F/H/B/R/Space), yaw / pitch (degrees, added to the spawn view), wait (frames
+//! before the screenshot, default 90; `at` overrides the screenshot frame), novsync (1 = uncapped frame rate), menu (1 = keep the menu open).
+
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+
+use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
+use crate::maze::Algorithm;
+use crate::player::{MoveMode, Player, PlayerSet};
+use crate::{CurrentMaze, GameState, MazeSettings};
+
+pub struct DebugPlugin;
+
+#[derive(Resource)]
+struct Shot {
+    path: String,
+    preset: Vec<(String, String)>,
+    frame: u32,
+    walk_frames: u32,
+}
+
+impl Shot {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.preset.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn num(&self, key: &str) -> Option<f32> {
+        self.get(key).and_then(|v| v.parse().ok())
+    }
+}
+
+impl Plugin for DebugPlugin {
+    fn build(&self, app: &mut App) {
+        let Ok(path) = std::env::var("MAZE_SCREENSHOT") else { return };
+        let preset = std::env::var("MAZE_PRESET")
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect();
+        // Fixed 1/60 s steps so scripted runs behave the same at any frame rate.
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(
+            1.0 / 60.0,
+        )))
+        .insert_resource(Shot { path, preset, frame: 0, walk_frames: 0 })
+            .add_systems(Startup, apply_preset)
+            .add_systems(Update, (hold_keys.before(PlayerSet), shoot.after(PlayerSet)));
+    }
+}
+
+fn apply_preset(
+    shot: Res<Shot>,
+    mut s: ResMut<MazeSettings>,
+    mut game: ResMut<GameState>,
+    mut player: ResMut<Player>,
+    mut windows: Query<&mut Window>,
+) {
+    if shot.get("novsync") == Some("1") {
+        for mut w in &mut windows {
+            w.present_mode = bevy::window::PresentMode::AutoNoVsync;
+        }
+    }
+    if let Some(v) = shot.get("dim") {
+        s.dim = if v == "3" { Dim::Three } else { Dim::Two };
+    }
+    if let Some(i) = shot.num("shape") {
+        match s.dim {
+            Dim::Two => s.tiling = Tiling::ALL[i as usize % Tiling::ALL.len()],
+            Dim::Three => {
+                let all = Honeycomb::all();
+                s.honeycomb = all[i as usize % all.len()];
+            }
+        }
+    }
+    if let Some(v) = shot.get("size") {
+        let n: Vec<u32> = v.split('x').filter_map(|x| x.parse().ok()).collect();
+        match n.as_slice() {
+            [w, d] => s.size_2d = [*w, *d],
+            [w, l, d] => s.size_3d = [*w, *l, *d],
+            _ => {}
+        }
+    }
+    if let Some(v) = shot.num("seed") {
+        s.seed = v as u64;
+    }
+    if let Some(i) = shot.num("orient") {
+        s.orientation = Orientation::ALL[i as usize % 3];
+    }
+    if let Some(i) = shot.num("alg") {
+        s.algorithm = Algorithm::ALL[i as usize % Algorithm::ALL.len()];
+    }
+    if let Some(v) = shot.num("braid") {
+        s.braid = v;
+    }
+    if let Some(v) = shot.num("wall") {
+        s.wall_fraction = v;
+    }
+    if let Some(v) = shot.num("cell") {
+        s.cell_size_2d = v;
+        s.cell_size_3d = v;
+    }
+    if let Some(v) = shot.get("ceiling") {
+        s.ceiling = v == "1";
+    }
+    if let Some(v) = shot.get("path") {
+        game.show_path = v == "1";
+    }
+    player.mode = match shot.get("mode") {
+        Some("fly") => MoveMode::Fly,
+        Some("noclip") => MoveMode::Noclip,
+        _ => MoveMode::Walk,
+    };
+    game.menu_open = shot.get("menu") == Some("1");
+}
+
+fn key_code(name: &str) -> Option<KeyCode> {
+    Some(match name {
+        "N" => KeyCode::KeyN,
+        "F" => KeyCode::KeyF,
+        "H" => KeyCode::KeyH,
+        "B" => KeyCode::KeyB,
+        "R" => KeyCode::KeyR,
+        "Space" => KeyCode::Space,
+        _ => return None,
+    })
+}
+
+fn hold_keys(shot: Res<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>) {
+    if shot.walk_frames > 0 {
+        keys.press(KeyCode::KeyW);
+    } else {
+        keys.release(KeyCode::KeyW);
+    }
+    // press=KEY@FRAME,KEY@FRAME: tap keys on given frames.
+    for tap in shot.get("press").unwrap_or("").split(',') {
+        let Some((key, frame)) = tap.split_once('@') else { continue };
+        let (Some(code), Ok(frame)) = (key_code(key), frame.parse::<u32>()) else { continue };
+        if shot.frame + 1 == frame {
+            keys.press(code);
+        } else if shot.frame == frame {
+            keys.release(code);
+        }
+    }
+}
+
+fn look_at(player: &mut Player, target: Vec3) {
+    let d = (target - player.eye()).normalize();
+    player.yaw = (-d.x).atan2(-d.z);
+    player.pitch = d.y.asin();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shoot(
+    mut commands: Commands,
+    mut shot: ResMut<Shot>,
+    mut player: ResMut<Player>,
+    mut game: ResMut<GameState>,
+    current: Option<Res<CurrentMaze>>,
+    diagnostics: Res<DiagnosticsStore>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    // A refused "Generate" opens the menu; leave it open so it's visible.
+    game.menu_open = shot.get("menu") == Some("1") || game.error.is_some();
+    shot.frame += 1;
+    if shot.frame == 2
+        && let Some(current) = &current
+    {
+        let geo = &current.maze.geo;
+        let centre = (geo.min + geo.max) / 2.0;
+        let extent = geo.max - geo.min;
+        match shot.get("view") {
+            Some("outside") => {
+                player.set_mode(MoveMode::Noclip);
+                player.pos = geo.max + extent * Vec3::new(0.35, 0.6, 0.35) + Vec3::splat(4.0);
+                look_at(&mut player, centre);
+            }
+            Some("goal") => {
+                let goal = current.maze.goal;
+                let eye = current.cell_eye(goal);
+                player.place(eye, Vec3::NEG_Z);
+            }
+            Some("top") => {
+                player.set_mode(MoveMode::Noclip);
+                player.pos = centre + Vec3::Y * (extent.x.max(extent.z) * 0.75 + extent.y);
+                player.yaw = 0.0;
+                player.pitch = -1.5;
+            }
+            _ => {}
+        }
+        player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
+        player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
+    }
+    if shot.frame == 2 {
+        shot.walk_frames = (shot.num("walk").unwrap_or(0.0) * 60.0) as u32;
+    }
+    if shot.frame > 2 && shot.walk_frames > 0 {
+        shot.walk_frames -= 1;
+    }
+    let shoot_at = shot.num("at").map(|f| f as u32).unwrap_or(
+        shot.num("wait").unwrap_or(90.0) as u32 + (shot.num("walk").unwrap_or(0.0) * 60.0) as u32,
+    );
+    if shot.frame == shoot_at {
+        let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
+        let (cells, tris, ms) = current
+            .as_ref()
+            .map_or((0, 0, 0.0), |c| (c.maze.geo.cells.len(), c.triangles, c.generation_ms));
+        info!(
+            "screenshot: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} mode {:?} cells {cells} tris {tris} \
+             gen {ms:.0} ms stuck {:.1} error {:?}",
+            player.pos, player.vel, player.grounded, player.mode, player.stuck_time, game.error
+        );
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(shot.path.clone()));
+    }
+    if shot.frame == shoot_at + 30 {
+        exit.write(AppExit::Success);
+    }
+}
