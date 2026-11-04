@@ -3,15 +3,18 @@
 //!
 //! Each cell is shrunk towards its centre; the space between the shrunk cells
 //! is solid wall. A passage between two cells is a short prism ("tunnel")
-//! joining their shrunk faces, so walls get real thickness.
+//! joining their shrunk faces, so walls get real thickness. The builders here
+//! only produce a soup of convex polygons; [`crate::mesher`] merges coplanar
+//! neighbours and shades the creases.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::color::{ColorToComponents, Hsla, LinearRgba, Mix, Srgba};
-use bevy::math::{Vec2, Vec3};
+use bevy::color::{LinearRgba, Mix, Srgba};
+use bevy::math::Vec3;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 
 use crate::geometry::{Dim, Geometry};
 use crate::maze::Maze;
+use crate::mesher::{self, Poly};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -21,7 +24,7 @@ pub enum Surface {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Style {
+pub enum Style {
     Interior,
     Exterior,
     WallTop,
@@ -37,8 +40,8 @@ pub struct BuildParams {
     pub ceiling: bool,
     /// World size of one texture repeat.
     pub texture_size: f32,
-    /// Width of the darkened band along polygon edges (0 = off). Makes the
-    /// shapes of the cells readable without real shadows.
+    /// Width of the darkened band along creases (0 = off). Makes the shapes
+    /// of the cells readable without real shadows.
     pub edge_width: f32,
 }
 
@@ -66,12 +69,11 @@ pub struct MazeMeshes {
     /// Indexed by [`Surface`].
     pub surfaces: [MeshBuf; 3],
     pub collision: Vec<[Vec3; 3]>,
-    texture_size: f32,
-    edge_width: f32,
+    /// Convex polygons before and after merging coplanar neighbours.
+    pub polygons: (usize, usize),
+    /// Faces too thin for a shading band.
+    pub unbanded: usize,
 }
-
-/// Brightness of polygon edges relative to their interior.
-const EDGE_SHADE: f32 = 0.35;
 
 fn newell(pts: &[Vec3]) -> Vec3 {
     let mut n = Vec3::ZERO;
@@ -91,15 +93,55 @@ fn classify(normal: Vec3) -> Surface {
     }
 }
 
-/// Texture axes for a face: walls get horizontal U and downward V so bricks
-/// stay upright.
-fn uv_axes(n: Vec3) -> (Vec3, Vec3) {
-    if n.y.abs() > 0.999 {
-        (Vec3::X, Vec3::Z)
-    } else {
-        let t = Vec3::Y.cross(n).normalize();
-        let b = n.cross(t);
-        (t, -b)
+#[derive(Default)]
+struct Soup {
+    polys: Vec<Poly>,
+}
+
+impl Soup {
+    /// Add a convex polygon facing roughly `want`. Without an explicit surface
+    /// the material is chosen from the facing direction.
+    fn add(&mut self, pts: &[Vec3], want: Vec3, surface: Option<Surface>, style: Style) {
+        let n = newell(pts);
+        if n.length_squared() < 1e-10 {
+            return;
+        }
+        let n = n.normalize();
+        let (pts, normal) = if n.dot(want) < 0.0 { (pts.iter().rev().copied().collect(), -n) } else { (pts.to_vec(), n) };
+        let surface = surface.unwrap_or_else(|| classify(normal));
+        self.polys.push(Poly { pts, normal, surface, style });
+    }
+}
+
+/// Smooth colour field over the maze: four corner colours blended across the
+/// floor plan, darker on lower levels. Being (nearly) linear in position, it
+/// survives interpolation across large merged polygons.
+struct Palette {
+    min: Vec3,
+    inv_size: Vec3,
+    three: bool,
+}
+
+impl Palette {
+    fn new(geo: &Geometry) -> Self {
+        Self { min: geo.min, inv_size: 1.0 / (geo.max - geo.min).max(Vec3::splat(1e-3)), three: geo.dim == Dim::Three }
+    }
+
+    fn base(&self, p: Vec3) -> Srgba {
+        let corners = [
+            Srgba::new(0.30, 0.42, 0.95, 1.0), // -x -z: blue
+            Srgba::new(0.85, 0.32, 0.72, 1.0), // +x -z: magenta
+            Srgba::new(0.22, 0.72, 0.48, 1.0), // -x +z: green
+            Srgba::new(0.90, 0.68, 0.25, 1.0), // +x +z: amber
+        ];
+        let r = ((p - self.min) * self.inv_size).clamp(Vec3::ZERO, Vec3::ONE);
+        let c = corners[0].mix(&corners[1], r.x).mix(&corners[2].mix(&corners[3], r.x), r.z);
+        if self.three {
+            let f = 0.6 + 0.5 * r.y;
+            Srgba::new(c.red * f, c.green * f, c.blue * f, 1.0)
+        } else {
+            c
+        }
     }
 }
 
@@ -119,131 +161,41 @@ fn surface_color(base: Srgba, surface: Surface, style: Style) -> LinearRgba {
     c.into()
 }
 
-impl MazeMeshes {
-    fn new(texture_size: f32, edge_width: f32) -> Self {
-        Self { surfaces: Default::default(), collision: Vec::new(), texture_size, edge_width }
-    }
-
-    /// Emit a convex polygon facing roughly `want`. `colors` holds either one
-    /// base colour or one per point. Without an explicit surface the material
-    /// is chosen from the facing direction.
-    fn poly(&mut self, pts: &[Vec3], want: Vec3, colors: &[Srgba], surface: Option<Surface>, style: Style) {
-        let n = newell(pts);
-        if n.length_squared() < 1e-10 {
-            return;
-        }
-        let flip = n.dot(want) < 0.0;
-        let normal = if flip { -n.normalize() } else { n.normalize() };
-        let surface = surface.unwrap_or_else(|| classify(normal));
-        let (tu, tv) = uv_axes(normal);
-        let inv = 1.0 / self.texture_size;
-        let count = pts.len();
-        let order = |k: usize| if flip { count - 1 - k } else { k };
-
-        // Points in output order (counter-clockwise seen from the front).
-        let outer: Vec<Vec3> = (0..count).map(|k| pts[order(k)]).collect();
-        let cols: Vec<LinearRgba> = (0..count)
-            .map(|k| surface_color(colors[order(k).min(colors.len() - 1)], surface, style))
-            .collect();
-        for k in 1..count - 1 {
-            self.collision.push([outer[0], outer[k], outer[k + 1]]);
-        }
-
-        // Inner polygon: every edge moved inwards by `edge_width` (limited so
-        // small polygons don't turn inside out).
-        let centroid = outer.iter().copied().sum::<Vec3>() / count as f32;
-        let inner: Vec<Vec3> = (0..count)
-            .map(|i| {
-                let p = outer[i];
-                let e1 = (p - outer[(i + count - 1) % count]).normalize();
-                let e2 = (outer[(i + 1) % count] - p).normalize();
-                let bisector = (normal.cross(e1) + normal.cross(e2)).normalize_or_zero();
-                let cos_half = bisector.dot(normal.cross(e1)).max(0.25);
-                let offset = bisector * (self.edge_width / cos_half);
-                let to_centre = centroid - p;
-                if offset.length_squared() > to_centre.length_squared() * 0.16 { p + to_centre * 0.4 } else { p + offset }
-            })
-            .collect();
-
-        let buf = &mut self.surfaces[surface as usize];
-        let base = buf.positions.len() as u32;
-        let ring = self.edge_width > 0.0;
-        for (k, p) in outer.iter().chain(if ring { inner.iter() } else { [].iter() }).enumerate() {
-            buf.positions.push(p.to_array());
-            buf.normals.push(normal.to_array());
-            buf.uvs.push([p.dot(tu) * inv, p.dot(tv) * inv]);
-            let c = cols[k % count];
-            let c = if ring && k < count { c * EDGE_SHADE } else { c };
-            buf.colors.push(LinearRgba { alpha: 1.0, ..c }.to_f32_array());
-        }
-        let n = count as u32;
-        let first = if ring { base + n } else { base };
-        for k in 1..n - 1 {
-            buf.indices.extend([first, first + k, first + k + 1]);
-        }
-        if ring {
-            for i in 0..n {
-                let j = (i + 1) % n;
-                let (oi, oj, ii, ij) = (base + i, base + j, base + n + i, base + n + j);
-                buf.indices.extend([oi, oj, ij, oi, ij, ii]);
-            }
-        }
-    }
-}
-
-/// Base colour of a cell: hue from its direction around the maze centre,
-/// saturation from the distance to it, lightness from its height; different
-/// cell shapes get slightly different lightness.
-fn cell_colors(geo: &Geometry) -> Vec<Srgba> {
-    let mut kinds: Vec<u8> = geo.cells.iter().map(|c| c.kind).collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    let size = (geo.max - geo.min).max(Vec3::splat(1e-3));
-    geo.cells
-        .iter()
-        .map(|c| {
-            let rel = (c.center - geo.min) / size;
-            let d = Vec2::new(rel.x - 0.5, rel.z - 0.5);
-            let hue = (d.y.atan2(d.x).to_degrees() + 360.0) % 360.0;
-            let sat = (d.length() * 1.5).clamp(0.12, 0.7);
-            let mut light = if geo.dim == Dim::Three { 0.38 + rel.y * 0.3 } else { 0.5 };
-            let kind_index = kinds.iter().position(|k| *k == c.kind).unwrap_or(0);
-            light *= [1.0, 0.78, 1.15, 0.9][kind_index % 4];
-            Hsla::hsl(hue, sat, light.clamp(0.05, 0.9)).into()
-        })
-        .collect()
-}
-
 pub fn build(maze: &Maze, p: &BuildParams) -> MazeMeshes {
-    let mut out = MazeMeshes::new(p.texture_size, p.edge_width);
-    let colors = cell_colors(&maze.geo);
+    let mut soup = Soup::default();
     match maze.geo.dim {
-        Dim::Two => build_2d(maze, p, &colors, &mut out),
-        Dim::Three => build_3d(maze, p, &colors, &mut out),
+        Dim::Two => build_2d(maze, p, &mut soup),
+        Dim::Three => build_3d(maze, p, &mut soup),
     }
-    out
+    let palette = Palette::new(&maze.geo);
+    let color = |pos: Vec3, surface: Surface, style: Style| surface_color(palette.base(pos), surface, style);
+    let m = mesher::mesh(soup.polys, p.edge_width, p.texture_size, &color);
+    MazeMeshes {
+        surfaces: m.surfaces,
+        collision: m.collision,
+        polygons: (m.polygons_in, m.polygons_out),
+        unbanded: m.unbanded,
+    }
 }
 
-fn mid(a: Srgba, b: Srgba) -> Srgba {
-    a.mix(&b, 0.5)
-}
-
-fn build_2d(maze: &Maze, p: &BuildParams, colors: &[Srgba], out: &mut MazeMeshes) {
+fn build_2d(maze: &Maze, p: &BuildParams, soup: &mut Soup) {
     let geo = &maze.geo;
     let s = p.shrink;
     let up = Vec3::Y * p.wall_height;
+    let lift = |pts: &[Vec3]| -> Vec<Vec3> { pts.iter().map(|v| *v + up).collect() };
     for (ci, cell) in geo.cells.iter().enumerate() {
-        let col = colors[ci];
         let c = cell.center;
         let shr = |v: Vec3| c + (v - c) * s;
         let poly: Vec<Vec3> = geo.polygon(ci).collect();
+        let carved: Vec<Vec3> = poly.iter().map(|v| shr(*v)).collect();
 
-        out.poly(&poly, Vec3::Y, &[col], Some(Surface::Floor), Style::Interior);
-        out.poly(&poly, Vec3::NEG_Y, &[col], Some(Surface::Ceiling), Style::Exterior);
+        // Floor (and ceiling) only where the cell is carved out, so their
+        // edges meet the walls; the underside and roof close the slab.
+        soup.add(&carved, Vec3::Y, Some(Surface::Floor), Style::Interior);
+        soup.add(&poly, Vec3::NEG_Y, Some(Surface::Ceiling), Style::Exterior);
         if p.ceiling {
-            let top: Vec<Vec3> = poly.iter().map(|v| *v + up).collect();
-            out.poly(&top, Vec3::NEG_Y, &[col], Some(Surface::Ceiling), Style::Interior);
-            out.poly(&top, Vec3::Y, &[col], Some(Surface::Ceiling), Style::Exterior);
+            soup.add(&lift(&carved), Vec3::NEG_Y, Some(Surface::Ceiling), Style::Interior);
+            soup.add(&lift(&poly), Vec3::Y, Some(Surface::Ceiling), Style::Exterior);
         }
 
         for face in &cell.faces {
@@ -251,26 +203,27 @@ fn build_2d(maze: &Maze, p: &BuildParams, colors: &[Srgba], out: &mut MazeMeshes
             let (sa, sb) = (shr(a), shr(b));
             match face.link.filter(|l| maze.open[*l as usize]) {
                 None => {
-                    out.poly(&[sa, sb, sb + up, sa + up], -face.normal, &[col], Some(Surface::Wall), Style::Interior);
+                    soup.add(&[sa, sb, sb + up, sa + up], -face.normal, Some(Surface::Wall), Style::Interior);
                     if face.link.is_none() {
-                        out.poly(&[a, b, b + up, a + up], face.normal, &[col], Some(Surface::Wall), Style::Exterior);
+                        soup.add(&[a, b, b + up, a + up], face.normal, Some(Surface::Wall), Style::Exterior);
                     }
                     if !p.ceiling {
-                        out.poly(&[a + up, b + up, sb + up, sa + up], Vec3::Y, &[col], Some(Surface::Ceiling), Style::WallTop);
+                        soup.add(&[a + up, b + up, sb + up, sa + up], Vec3::Y, Some(Surface::Ceiling), Style::WallTop);
                     }
                 }
                 Some(l) => {
                     let link = &geo.links[l as usize];
-                    let other = colors[link.other(ci as u32) as usize];
-                    let m = mid(col, other);
                     let xa = a * s + link.point * (1.0 - s);
                     let xb = b * s + link.point * (1.0 - s);
                     let along = (b - a).normalize();
-                    out.poly(&[sa, xa, xa + up, sa + up], along, &[col, m, m, col], Some(Surface::Wall), Style::Interior);
-                    out.poly(&[sb, xb, xb + up, sb + up], -along, &[col, m, m, col], Some(Surface::Wall), Style::Interior);
-                    if !p.ceiling {
-                        out.poly(&[a + up, xa + up, sa + up], Vec3::Y, &[col], Some(Surface::Ceiling), Style::WallTop);
-                        out.poly(&[b + up, sb + up, xb + up], Vec3::Y, &[col], Some(Surface::Ceiling), Style::WallTop);
+                    soup.add(&[sa, xa, xa + up, sa + up], along, Some(Surface::Wall), Style::Interior);
+                    soup.add(&[sb, xb, xb + up, sb + up], -along, Some(Surface::Wall), Style::Interior);
+                    soup.add(&[sa, sb, xb, xa], Vec3::Y, Some(Surface::Floor), Style::Interior);
+                    if p.ceiling {
+                        soup.add(&lift(&[sa, sb, xb, xa]), Vec3::NEG_Y, Some(Surface::Ceiling), Style::Interior);
+                    } else {
+                        soup.add(&[a + up, xa + up, sa + up], Vec3::Y, Some(Surface::Ceiling), Style::WallTop);
+                        soup.add(&[b + up, sb + up, xb + up], Vec3::Y, Some(Surface::Ceiling), Style::WallTop);
                     }
                 }
             }
@@ -278,31 +231,29 @@ fn build_2d(maze: &Maze, p: &BuildParams, colors: &[Srgba], out: &mut MazeMeshes
     }
 }
 
-fn build_3d(maze: &Maze, p: &BuildParams, colors: &[Srgba], out: &mut MazeMeshes) {
+fn build_3d(maze: &Maze, p: &BuildParams, soup: &mut Soup) {
     let geo = &maze.geo;
     let s = p.shrink;
-    for (ci, cell) in geo.cells.iter().enumerate() {
-        let col = colors[ci];
+    for cell in &geo.cells {
         let c = cell.center;
         for face in &cell.faces {
             let inner: Vec<Vec3> = face.verts.iter().map(|v| c + (*v - c) * s).collect();
             match face.link.filter(|l| maze.open[*l as usize]) {
                 None => {
-                    out.poly(&inner, -face.normal, &[col], None, Style::Interior);
+                    soup.add(&inner, -face.normal, None, Style::Interior);
                     if face.link.is_none() {
-                        out.poly(&face.verts, face.normal, &[col], None, Style::Exterior);
+                        soup.add(&face.verts, face.normal, None, Style::Exterior);
                     }
                 }
                 Some(l) => {
-                    let link = &geo.links[l as usize];
-                    let m = mid(col, colors[link.other(ci as u32) as usize]);
-                    let x: Vec<Vec3> = face.verts.iter().map(|v| *v * s + link.point * (1.0 - s)).collect();
+                    let point = geo.links[l as usize].point;
+                    let x: Vec<Vec3> = face.verts.iter().map(|v| *v * s + point * (1.0 - s)).collect();
                     let n = face.verts.len();
                     for i in 0..n {
                         let j = (i + 1) % n;
                         // Points from this edge towards the middle of the face.
                         let want = face.normal.cross(face.verts[j] - face.verts[i]);
-                        out.poly(&[inner[i], inner[j], x[j], x[i]], want, &[col, col, m, m], None, Style::Interior);
+                        soup.add(&[inner[i], inner[j], x[j], x[i]], want, None, Style::Interior);
                     }
                 }
             }
@@ -387,9 +338,89 @@ pub fn locate(geo: &Geometry, pos: Vec3) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use crate::geometry::{GenParams, Honeycomb, Orientation, Tiling, generate};
     use crate::maze::Algorithm;
+
+    #[test]
+    fn meshes_are_watertight_with_seamless_colours() {
+        let cases = [
+            (Dim::Two, Tiling::Square, Honeycomb::default(), Orientation::Upright, false),
+            (Dim::Two, Tiling::Square, Honeycomb::default(), Orientation::Upright, true),
+            (Dim::Two, Tiling::Hexagonal, Honeycomb::default(), Orientation::Upright, false),
+            (Dim::Two, Tiling::SnubSquare, Honeycomb::default(), Orientation::Upright, false),
+            (Dim::Two, Tiling::TruncatedTrihexagonal, Honeycomb::default(), Orientation::Upright, true),
+            (Dim::Three, Tiling::default(), Honeycomb::Prisms(Tiling::Square), Orientation::Upright, false),
+            (Dim::Three, Tiling::default(), Honeycomb::TetrahedraOctahedra, Orientation::VertexUp, false),
+            (Dim::Three, Tiling::default(), Honeycomb::TruncatedOctahedra, Orientation::Upright, false),
+            (Dim::Three, Tiling::default(), Honeycomb::RhombicDodecahedra, Orientation::EdgeUp, false),
+        ];
+        let q = |p: [f32; 3]| p.map(|v| (v * 1e3).round() as i64);
+        let area = |a: Vec3, b: Vec3, c: Vec3| (b - a).cross(c - a).length() * 0.5;
+        // (cell size, wall fraction): the defaults, and the thinnest walls the
+        // menu allows, which used to make shading bands overlap.
+        let sizes = [(4.0, 0.18), (2.0, 0.05)];
+        for ((dim, tiling, honeycomb, orientation, ceiling), (cell, wall)) in
+            cases.into_iter().flat_map(|c| sizes.map(move |s| (c, s)))
+        {
+            let label = format!("{dim:?} {tiling:?} {honeycomb:?} {orientation:?} ceiling={ceiling} cell={cell} wall={wall}");
+            let params = GenParams { dim, tiling, honeycomb, orientation, size: [7, 3, 7], cell_size: cell };
+            let maze = Maze::generate(generate(&params), Algorithm::Backtracker, 0.3, 5);
+            let bp = BuildParams { shrink: 1.0 - wall, wall_height: 3.0, ceiling, texture_size: 1.6, edge_width: 0.1 * cell };
+            let m = build(&maze, &bp);
+
+            // Every triangle edge is shared by exactly two triangles: no holes,
+            // no T-junctions (which would show up as sparkling cracks).
+            let mut edges: HashMap<([i64; 3], [i64; 3]), u32> = HashMap::new();
+            for buf in &m.surfaces {
+                for t in buf.indices.chunks(3) {
+                    for k in 0..3 {
+                        let a = q(buf.positions[t[k] as usize]);
+                        let b = q(buf.positions[t[(k + 1) % 3] as usize]);
+                        *edges.entry(if a < b { (a, b) } else { (b, a) }).or_default() += 1;
+                    }
+                }
+            }
+            let open: Vec<_> = edges.iter().filter(|(_, n)| **n != 2).collect();
+            assert!(
+                open.is_empty(),
+                "{label}: {} edges not shared by exactly two triangles, e.g. {:?}",
+                open.len(),
+                &open[..open.len().min(6)]
+            );
+
+            // The same point on the same plane always has the same colour, so
+            // seams between unmerged pieces can't show.
+            let mut colours: HashMap<([i64; 3], [i64; 3]), [f32; 4]> = HashMap::new();
+            for buf in &m.surfaces {
+                for (i, c) in buf.colors.iter().enumerate() {
+                    let key = (q(buf.positions[i]), q(buf.normals[i]));
+                    if let Some(old) = colours.insert(key, *c) {
+                        assert!(old.iter().zip(c).all(|(a, b)| (a - b).abs() < 1e-4), "{label}: colour seam at {:?}", buf.positions[i]);
+                    }
+                }
+            }
+
+            // Shading bands don't overlap or leave gaps: render triangles cover
+            // exactly the collision surface.
+            let mut render = 0.0;
+            for buf in &m.surfaces {
+                for t in buf.indices.chunks(3) {
+                    let p = |k: usize| Vec3::from_array(buf.positions[t[k] as usize]);
+                    render += area(p(0), p(1), p(2));
+                }
+            }
+            let collide: f32 = m.collision.iter().map(|t| area(t[0], t[1], t[2])).sum();
+            assert!((render - collide).abs() < 1e-4 * collide, "{label}: render area {render} vs collision {collide}");
+            assert!(m.polygons.1 < m.polygons.0, "{label}: nothing merged");
+            if wall > 0.1 {
+                // Only slivers may go without a shading band.
+                assert!(m.unbanded * 50 <= m.polygons.1, "{label}: {} faces without a band", m.unbanded);
+            }
+        }
+    }
 
     #[test]
     fn open_space_matches_passages() {

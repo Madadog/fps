@@ -6,6 +6,7 @@ mod collision;
 mod debug;
 mod geometry;
 mod maze;
+mod mesher;
 mod player;
 mod textures;
 mod ui;
@@ -211,7 +212,11 @@ pub struct CurrentMaze {
     pub build: BuildParams,
     pub settings: MazeSettings,
     pub generation_ms: f32,
+    /// Rendered triangles and vertices.
     pub triangles: usize,
+    pub vertices: usize,
+    /// Convex polygons before and after merging coplanar neighbours.
+    pub polygons: (usize, usize),
 }
 
 impl CurrentMaze {
@@ -397,7 +402,13 @@ fn regenerate(
     let maze = Maze::generate(geo, settings.algorithm, settings.braid, settings.seed);
     let bp = settings.build_params();
     let built = build::build(&maze, &bp);
-    let triangles = built.collision.len();
+    let triangles = built.surfaces.iter().map(|b| b.indices.len() / 3).sum();
+    let vertices = built.surfaces.iter().map(|b| b.positions.len()).sum();
+    let polygons = built.polygons;
+    debug!(
+        "maze mesh: {} -> {} polygons ({} without a shading band), {triangles} triangles, {vertices} vertices",
+        polygons.0, polygons.1, built.unbanded
+    );
 
     for e in &old {
         commands.entity(e).despawn();
@@ -415,6 +426,8 @@ fn regenerate(
         settings: settings.clone(),
         generation_ms: t0.elapsed().as_secs_f32() * 1000.0,
         triangles,
+        vertices,
+        polygons,
     };
     let goal = current.goal_position();
     commands.spawn((

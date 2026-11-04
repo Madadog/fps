@@ -11,10 +11,11 @@
 //! inside the requested box are kept, glued together face-to-face (by welding
 //! their vertices), and the largest connected group becomes the maze.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 use bevy::math::{DMat3, DQuat, DVec2, DVec3, Vec3};
+use bevy::platform::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Dim {

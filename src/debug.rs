@@ -6,11 +6,16 @@
 //!
 //! `MAZE_PRESET` is a space-separated list of `key=value`, e.g.
 //! `dim=3 shape=3 size=4x3x4 orient=2 view=outside mode=fly walk=1.5 yaw=90`.
-//! Keys: dim (2|3), shape (index into the shape list), size (WxD or WxLxD),
-//! seed, orient, alg, braid, wall, cell, ceiling (0|1), path (0|1),
-//! mode (walk|fly|noclip), view (inside|outside|top|goal), walk (seconds of
-//! holding W), press (KEY@FRAME,... taps N/F/H/B/R/Space), yaw / pitch (degrees, added to the spawn view), wait (frames
-//! before the screenshot, default 90; `at` overrides the screenshot frame), novsync (1 = uncapped frame rate), menu (1 = keep the menu open).
+//!
+//! * maze: dim (2|3), shape (index into the shape list), size (WxD or
+//!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
+//! * player: mode (walk|fly|noclip), view (inside|outside|top|goal),
+//!   eye / look (x,y,z: noclip camera position and target), yaw / pitch
+//!   (degrees, added to the view), walk (seconds of holding W), press
+//!   (KEY@FRAME,... taps N/F/H/B/R/Space), path (0|1)
+//! * capture: wait (frames before the screenshot, default 90), at (exact
+//!   screenshot frame), novsync (1 = uncapped frame rate), menu (1 = keep
+//!   the menu open)
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
@@ -197,6 +202,17 @@ fn shoot(
                 player.pitch = -1.5;
             }
             _ => {}
+        }
+        let vec3 = |key: &str| {
+            let v: Vec<f32> = shot.get(key)?.split(',').filter_map(|x| x.parse().ok()).collect();
+            (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+        };
+        if let Some(eye) = vec3("eye") {
+            player.set_mode(MoveMode::Noclip);
+            player.pos = eye;
+        }
+        if let Some(target) = vec3("look") {
+            look_at(&mut player, target);
         }
         player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
         player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();

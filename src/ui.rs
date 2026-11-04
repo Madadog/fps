@@ -279,14 +279,18 @@ fn menu(
                 ui.label(
                     egui::RichText::new(format!(
                         "Current: {} · {} cells · {} passages · {} dead ends\n\
-                         shortest solution {} cells · {} triangles · built in {:.0} ms",
+                         shortest solution {} cells · built in {:.0} ms\n\
+                         {} polygons merged into {} · {} triangles · {} vertices",
                         c.settings.shape_name(),
                         m.geo.cells.len(),
                         m.passage_count(),
                         m.dead_ends(),
                         m.solution.len().saturating_sub(1),
-                        c.triangles,
                         c.generation_ms,
+                        c.polygons.0,
+                        c.polygons.1,
+                        c.triangles,
+                        c.vertices,
                     ))
                     .small(),
                 );
