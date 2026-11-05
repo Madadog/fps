@@ -4,9 +4,7 @@
 
 mod build;
 mod collision;
-mod combat;
 mod debug;
-mod enemies;
 mod geometry;
 mod maze;
 mod mesher;
@@ -18,7 +16,6 @@ mod ui;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use bevy::audio::{AudioPlugin, SpatialScale};
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, WindowFocused};
@@ -33,23 +30,11 @@ use procedural::{MAT_COUNT, Mat, ProcSettings};
 
 fn main() {
     App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: Some(Window { title: "Polyhedral maze".into(), ..default() }),
-                    ..default()
-                })
-                // Sounds fade with the square of distance; shrinking the world
-                // for the mixer lets them carry about 20 m.
-                .set(AudioPlugin { default_spatial_scale: SpatialScale::new(0.12), ..default() }),
-        )
-        .add_plugins((
-            EguiPlugin::default(),
-            FrameTimeDiagnosticsPlugin::default(),
-            PlayerPlugin,
-            enemies::EnemyPlugin,
-            combat::CombatPlugin,
-        ))
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window { title: "Polyhedral maze".into(), ..default() }),
+            ..default()
+        }))
+        .add_plugins((EguiPlugin::default(), FrameTimeDiagnosticsPlugin::default(), PlayerPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -187,29 +172,11 @@ pub struct PlayerSettings {
     pub walk_speed: f32,
     pub jump_height: f32,
     pub fly_speed: f32,
-    /// Full health.
-    pub health: f32,
-    /// Carry the gun.
-    pub gun: bool,
-    /// Damage per shot.
-    pub gun_damage: f32,
-    /// Shots per second while the button is held.
-    pub fire_rate: f32,
 }
 
 impl Default for PlayerSettings {
     fn default() -> Self {
-        Self {
-            sensitivity: 1.0,
-            fov: 85.0,
-            walk_speed: 5.0,
-            jump_height: 1.2,
-            fly_speed: 7.0,
-            health: 100.0,
-            gun: true,
-            gun_damage: 25.0,
-            fire_rate: 4.0,
-        }
+        Self { sensitivity: 1.0, fov: 85.0, walk_speed: 5.0, jump_height: 1.2, fly_speed: 7.0 }
     }
 }
 
@@ -400,52 +367,10 @@ impl CurrentWorld {
 
     /// Cells from `from` to the goal.
     pub fn path_to_goal(&self, from: u32) -> Vec<u32> {
-        self.path(from, self.goal())
-    }
-
-    /// Cells along the shortest way from `from` to `to` (empty if none).
-    pub fn path(&self, from: u32, to: u32) -> Vec<u32> {
         match &self.level {
-            Level::Maze { maze, .. } => maze.path(from, to),
-            Level::Procedural(w) => w.nav.path(from, to),
+            Level::Maze { maze, .. } => maze.path(from, maze.goal),
+            Level::Procedural(w) => w.nav.path(from, w.goal),
         }
-    }
-
-    /// Cells one open passage away.
-    pub fn neighbours(&self, cell: u32) -> Vec<u32> {
-        match &self.level {
-            Level::Maze { maze, .. } => {
-                maze.adj[cell as usize].iter().filter(|(l, _)| maze.open[*l as usize]).map(|(_, nb)| *nb).collect()
-            }
-            Level::Procedural(w) => w.nav.adj[cell as usize].iter().map(|(_, nb)| *nb).collect(),
-        }
-    }
-
-    /// The middle of a cell, on its floor where it has one.
-    pub fn cell_floor(&self, cell: u32) -> Vec3 {
-        match &self.level {
-            Level::Maze { maze, .. } => maze.geo.cells[cell as usize].center,
-            Level::Procedural(w) => w.nav.nodes[cell as usize],
-        }
-    }
-
-    /// Cells enemies may appear in: a few passages and at least 10 m from
-    /// the start (any but the start if that leaves none).
-    pub fn spawn_cells(&self) -> Vec<u32> {
-        let start = self.start();
-        let here = self.cell_floor(start);
-        let n = self.cell_count() as u32;
-        let far: Vec<bool> = match &self.level {
-            Level::Maze { maze, .. } => maze.bfs(start).0.iter().map(|d| *d != u32::MAX && *d >= 3).collect(),
-            Level::Procedural(w) => w.nav.dijkstra(start).0.iter().map(|d| d.is_finite() && *d >= 25.0).collect(),
-        };
-        let cells: Vec<u32> = (0..n).filter(|c| far[*c as usize] && self.cell_floor(*c).distance(here) >= 10.0).collect();
-        if cells.is_empty() { (0..n).filter(|c| *c != start).collect() } else { cells }
-    }
-
-    /// Cells whose middle is within `radius` of `pos`.
-    pub fn cells_near(&self, pos: Vec3, radius: f32) -> Vec<u32> {
-        (0..self.cell_count() as u32).filter(|c| self.cell_floor(*c).distance_squared(pos) < radius * radius).collect()
     }
 
     /// Points to draw a path of cells through, just above the ground.
@@ -470,10 +395,10 @@ impl CurrentWorld {
     }
 
     /// Is `pos` in open space rather than inside something solid?
-    pub fn is_open_space(&self, pos: Vec3, world: &mut CollisionWorld) -> bool {
+    pub fn is_open_space(&self, pos: Vec3, world: &mut CollisionWorld, scratch: &mut Vec<u32>) -> bool {
         match &self.level {
             Level::Maze { maze, build, .. } => build::is_open_space(maze, build, pos),
-            Level::Procedural(_) => !world.inside_solid(pos),
+            Level::Procedural(_) => !world.inside_solid(pos, scratch),
         }
     }
 
@@ -542,7 +467,7 @@ struct PlayerLight;
 
 /// Everything that belongs to the current maze (despawned on regeneration).
 #[derive(Component)]
-pub struct MazeEntity;
+struct MazeEntity;
 
 #[derive(Component)]
 struct Goal {
@@ -631,7 +556,6 @@ fn setup(
                 ..default()
             }),
             DistanceFog::default(),
-            SpatialListener::new(1.6),
             Transform::from_xyz(0.0, 2.0, 0.0),
         ))
         .with_child((

@@ -8,8 +8,6 @@ use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{MoveMode, Player};
 use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
-use crate::combat::Combat;
-use crate::enemies::EnemySettings;
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, PlayerSettings, random_seed};
 
 fn fmt_time(t: f32) -> String {
@@ -22,12 +20,10 @@ pub fn ui(
     mut contexts: EguiContexts,
     mut settings: ResMut<MazeSettings>,
     mut player_settings: ResMut<PlayerSettings>,
-    mut enemy_settings: ResMut<EnemySettings>,
     mut game: ResMut<GameState>,
     current: Option<Res<CurrentWorld>>,
     player: Res<Player>,
     tracker: Res<CellTracker>,
-    combat: Res<Combat>,
     diagnostics: Res<DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
@@ -36,45 +32,17 @@ pub fn ui(
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
-    let armed = (enemy_settings.walkers + enemy_settings.flies > 0).then_some(&*combat);
-    hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
-    pain(ctx, &combat);
+    hud(ctx, &game, current.as_deref(), &player, &tracker, fps);
     if game.menu_open {
-        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings };
-        menu(ctx, s, &mut game, current.as_deref(), &mut exit);
+        menu(ctx, &mut settings, &mut player_settings, &mut game, current.as_deref(), &mut exit);
     }
     if game.win_dialog {
-        win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat);
+        win_dialog(ctx, &mut settings, &mut game, current.as_deref());
     }
     if game.playing() {
         crosshair(ctx);
     }
     Ok(())
-}
-
-/// Everything the menu edits.
-struct Settings<'a> {
-    maze: &'a mut MazeSettings,
-    player: &'a mut PlayerSettings,
-    enemies: &'a mut EnemySettings,
-}
-
-/// Red flash when hurt, and word of dying.
-fn pain(ctx: &egui::Context, combat: &Combat) {
-    let screen = ctx.content_rect();
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("pain")));
-    if combat.flash > 0.0 {
-        let alpha = (combat.flash / 0.5).clamp(0.0, 1.0) * 110.0;
-        painter.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(200, 20, 20, alpha as u8));
-    }
-    if combat.died > 0.0 {
-        let alpha = ((combat.died / 0.6).min(1.0) * 255.0) as u8;
-        let text = "You were killed. Back to the start.";
-        let font = egui::FontId::proportional(34.0);
-        let at = screen.center() - egui::vec2(0.0, screen.height() * 0.15);
-        painter.text(at + egui::vec2(2.0, 2.0), egui::Align2::CENTER_CENTER, text, font.clone(), egui::Color32::from_black_alpha(alpha));
-        painter.text(at, egui::Align2::CENTER_CENTER, text, font, egui::Color32::from_rgba_unmultiplied(255, 90, 80, alpha));
-    }
 }
 
 fn panel_frame() -> egui::Frame {
@@ -84,15 +52,12 @@ fn panel_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(8))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn hud(
     ctx: &egui::Context,
     game: &GameState,
     current: Option<&CurrentWorld>,
     player: &Player,
     tracker: &CellTracker,
-    combat: Option<&Combat>,
-    max_health: f32,
     fps: f64,
 ) {
     let Some(current) = current else { return };
@@ -120,18 +85,6 @@ fn hud(
                     ui.label(egui::RichText::new(player.mode.name()).color(mode_color).strong());
                     ui.label(egui::RichText::new(format!("{fps:.0} fps")).color(egui::Color32::GRAY).small());
                 });
-                if let Some(combat) = combat {
-                    // Green when healthy, through yellow to red.
-                    let f = (combat.health / max_health.max(1.0)).clamp(0.0, 1.0);
-                    let health = egui::Color32::from_rgb((255.0 * (1.0 - f).min(0.5) * 2.0) as u8, (230.0 * f.min(0.5) * 2.0) as u8, 70);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("Health {:.0}", combat.health.max(0.0))).color(health).strong().monospace());
-                        ui.label(egui::RichText::new(format!("Kills {}", combat.kills)).color(white).monospace());
-                        if combat.deaths > 0 {
-                            ui.label(egui::RichText::new(format!("Deaths {}", combat.deaths)).color(egui::Color32::GRAY).monospace());
-                        }
-                    });
-                }
                 if game.won.is_some() {
                     ui.label(egui::RichText::new("Goal reached!").color(egui::Color32::GOLD).strong());
                 } else if game.show_path && !tracker.path.is_empty() {
@@ -162,7 +115,7 @@ fn hud(
                             "WASD move · mouse look · Shift sprint\n\
                              Space jump / up · Ctrl or C down (fly)\n\
                              F fly · N noclip · H path to goal · B breadcrumbs\n\
-                             Left click shoot · R new world · Esc menu · F1 hide help",
+                             R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
                         .small(),
@@ -181,12 +134,12 @@ fn crosshair(ctx: &egui::Context) {
 
 fn menu(
     ctx: &egui::Context,
-    settings: Settings,
+    s: &mut MazeSettings,
+    p: &mut PlayerSettings,
     game: &mut GameState,
     current: Option<&CurrentWorld>,
     exit: &mut MessageWriter<AppExit>,
 ) {
-    let Settings { maze: s, player: p, enemies: e } = settings;
     egui::Window::new("Polyhedral maze")
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
@@ -215,7 +168,7 @@ fn menu(
                 });
                 ui.end_row();
             });
-            menu_footer(ui, p, e, game, current, exit);
+            menu_footer(ui, p, game, current, exit);
         });
 }
 
@@ -312,7 +265,6 @@ fn maze_settings(ui: &mut egui::Ui, s: &mut MazeSettings) {
 fn menu_footer(
     ui: &mut egui::Ui,
     p: &mut PlayerSettings,
-    e: &mut EnemySettings,
     game: &mut GameState,
     current: Option<&CurrentWorld>,
     exit: &mut MessageWriter<AppExit>,
@@ -353,50 +305,7 @@ fn menu_footer(
             ui.label("Fly speed");
             ui.add(egui::Slider::new(&mut p.fly_speed, 2.0..=30.0).suffix(" m/s"));
             ui.end_row();
-            ui.label("Health");
-            ui.add(egui::Slider::new(&mut p.health, 10.0..=500.0));
-            ui.end_row();
-            ui.label("");
-            ui.checkbox(&mut p.gun, "Carry a gun (left click to shoot)");
-            ui.end_row();
-            if p.gun {
-                ui.label("Damage");
-                ui.add(egui::Slider::new(&mut p.gun_damage, 5.0..=100.0).text("per shot"));
-                ui.end_row();
-                ui.label("Fire rate");
-                ui.add(egui::Slider::new(&mut p.fire_rate, 0.5..=15.0).suffix(" shots/s"));
-                ui.end_row();
-            }
         });
-    });
-    egui::CollapsingHeader::new("Enemies").default_open(false).show(ui, |ui| {
-        egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Walkers", |ui| {
-                ui.add(egui::Slider::new(&mut e.walkers, 0..=100).text("see you, then chase"));
-            });
-            row(ui, "Flies", |ui| {
-                ui.add(egui::Slider::new(&mut e.flies, 0..=100).text("hear you, fly over walls"));
-            });
-            row(ui, "Walker speed", |ui| {
-                ui.add(egui::Slider::new(&mut e.walker_speed, 1.0..=10.0).suffix(" m/s"));
-            });
-            row(ui, "Fly speed", |ui| {
-                ui.add(egui::Slider::new(&mut e.fly_speed, 1.0..=12.0).suffix(" m/s"));
-            });
-            row(ui, "Walker sight", |ui| {
-                ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m"));
-            });
-            row(ui, "Fly hearing", |ui| {
-                ui.add(egui::Slider::new(&mut e.hearing, 2.0..=50.0).suffix(" m"));
-            });
-            row(ui, "Toughness", |ui| {
-                ui.add(egui::Slider::new(&mut e.toughness, 0.25..=5.0).text("× health").logarithmic(true));
-            });
-            row(ui, "Strength", |ui| {
-                ui.add(egui::Slider::new(&mut e.strength, 0.0..=5.0).text("× damage"));
-            });
-        });
-        ui.label(egui::RichText::new("Numbers and toughness apply to the next world generated.").small().weak());
     });
 
     if let Some(c) = current {
@@ -546,7 +455,7 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
     }
 }
 
-fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, current: Option<&CurrentWorld>, combat: &Combat) {
+fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, current: Option<&CurrentWorld>) {
     egui::Window::new("Solved!")
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
@@ -555,22 +464,16 @@ fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, c
             ui.heading(format!("Goal reached in {}", fmt_time(game.won.unwrap_or(game.elapsed))));
             let mut notes = Vec::new();
             if game.used_noclip {
-                notes.push("noclip".to_string());
+                notes.push("noclip");
             }
             if game.used_hints {
-                notes.push("path hints".to_string());
-            }
-            if combat.deaths > 0 {
-                notes.push(format!("{} death{}", combat.deaths, if combat.deaths == 1 { "" } else { "s" }));
+                notes.push("path hints");
             }
             if !notes.is_empty() {
                 ui.label(egui::RichText::new(format!("(with {})", notes.join(" and "))).weak());
             }
             if let Some(c) = current {
                 ui.label(format!("Shortest route: {}", c.route_text()));
-            }
-            if combat.kills > 0 {
-                ui.label(format!("Enemies killed: {}", combat.kills));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {

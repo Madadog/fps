@@ -9,9 +9,6 @@
 //!
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
-//! * combat: walkers, flies (how many), gun (0|1), ahead (species:metres,...
-//!   spawned in front of the player, e.g. walker:5,fly:3), press also takes
-//!   Fire (the left mouse button)
 //! * procedural: world (islands|terrain|city); islands: count, shapes,
 //!   paths (indices into their lists), gap, rise, width; terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
@@ -28,13 +25,11 @@ use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
-use crate::combat::Combat;
-use crate::enemies::{self, EnemyAssets, EnemyRng, EnemySettings, Species};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{MoveMode, Player, PlayerSet};
 use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, TerrainStyle};
-use crate::{Category, CurrentWorld, GameState, MazeSettings, PlayerSettings};
+use crate::{Category, CurrentWorld, GameState, MazeSettings};
 
 pub struct DebugPlugin;
 
@@ -74,25 +69,13 @@ impl Plugin for DebugPlugin {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_preset(
     shot: Res<Shot>,
     mut s: ResMut<MazeSettings>,
     mut game: ResMut<GameState>,
     mut player: ResMut<Player>,
-    mut player_settings: ResMut<PlayerSettings>,
-    mut enemy_settings: ResMut<EnemySettings>,
     mut windows: Query<&mut Window>,
 ) {
-    if let Some(n) = shot.num("walkers") {
-        enemy_settings.walkers = n as u32;
-    }
-    if let Some(n) = shot.num("flies") {
-        enemy_settings.flies = n as u32;
-    }
-    if let Some(v) = shot.get("gun") {
-        player_settings.gun = v == "1";
-    }
     if shot.get("novsync") == Some("1") {
         for mut w in &mut windows {
             w.present_mode = bevy::window::PresentMode::AutoNoVsync;
@@ -202,7 +185,7 @@ fn key_code(name: &str) -> Option<KeyCode> {
     })
 }
 
-fn hold_keys(shot: Res<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse: ResMut<ButtonInput<MouseButton>>) {
+fn hold_keys(shot: Res<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>) {
     if shot.walk_frames > 0 {
         keys.press(KeyCode::KeyW);
     } else {
@@ -211,20 +194,10 @@ fn hold_keys(shot: Res<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse:
     // press=KEY@FRAME,KEY@FRAME: tap keys on given frames.
     for tap in shot.get("press").unwrap_or("").split(',') {
         let Some((key, frame)) = tap.split_once('@') else { continue };
-        let Ok(frame) = frame.parse::<u32>() else { continue };
-        let (down, up) = (shot.frame + 1 == frame, shot.frame == frame);
-        if key == "Fire" {
-            if down {
-                mouse.press(MouseButton::Left);
-            } else if up {
-                mouse.release(MouseButton::Left);
-            }
-            continue;
-        }
-        let Some(code) = key_code(key) else { continue };
-        if down {
+        let (Some(code), Ok(frame)) = (key_code(key), frame.parse::<u32>()) else { continue };
+        if shot.frame + 1 == frame {
             keys.press(code);
-        } else if up {
+        } else if shot.frame == frame {
             keys.release(code);
         }
     }
@@ -244,9 +217,6 @@ fn shoot(
     mut game: ResMut<GameState>,
     current: Option<Res<CurrentWorld>>,
     diagnostics: Res<DiagnosticsStore>,
-    combat: Res<Combat>,
-    enemy_assets: Option<Res<EnemyAssets>>,
-    mut enemy_rng: ResMut<EnemyRng>,
     mut exit: MessageWriter<AppExit>,
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
@@ -289,20 +259,6 @@ fn shoot(
         }
         player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
         player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
-        // ahead=walker:5,fly:3 puts enemies that far in front of the eye.
-        if let Some(assets) = &enemy_assets {
-            let forward = player.look_rotation() * Vec3::NEG_Z;
-            for item in shot.get("ahead").unwrap_or("").split(',') {
-                let Some((kind, metres)) = item.split_once(':') else { continue };
-                let Ok(metres) = metres.parse::<f32>() else { continue };
-                let species = if kind == "fly" { Species::Fly } else { Species::Walker };
-                let mut pos = player.eye() + forward * metres;
-                if species == Species::Walker {
-                    pos.y = player.pos.y;
-                }
-                enemies::spawn(&mut commands, assets, species, pos, 1.0, &mut enemy_rng.0);
-            }
-        }
     }
     if shot.frame == 2 {
         shot.walk_frames = (shot.num("walk").unwrap_or(0.0) * 60.0) as u32;
@@ -318,8 +274,8 @@ fn shoot(
         let (cells, tris, ms) = current.as_ref().map_or((0, 0, 0.0), |c| (c.cell_count(), c.triangles, c.generation_ms));
         info!(
             "screenshot: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} mode {:?} cells {cells} tris {tris} \
-             gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} error {:?}",
-            player.pos, player.vel, player.grounded, player.mode, player.stuck_time, combat.health, combat.kills, combat.deaths, game.error
+             gen {ms:.0} ms stuck {:.1} error {:?}",
+            player.pos, player.vel, player.grounded, player.mode, player.stuck_time, game.error
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(shot.path.clone()));
     }

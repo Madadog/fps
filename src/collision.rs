@@ -126,110 +126,44 @@ impl CollisionWorld {
 
     /// Nearest triangle crossed by the segment `from → to`: how far along
     /// it (0..1) and the triangle's normal from its winding, which faces open
-    /// space. Walks the grid cells along the segment (3D DDA) and stops at
-    /// the first cell that holds a hit, so long rays stay cheap.
-    pub fn raycast(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
+    /// space.
+    pub fn raycast(&mut self, from: Vec3, to: Vec3, scratch: &mut Vec<u32>) -> Option<(f32, Vec3)> {
+        self.query(from.min(to), from.max(to), scratch);
         let d = to - from;
-        let cell = 1.0 / self.inv_cell;
-        // Clip the segment to the grid.
-        let (lo, hi) = (self.origin, self.origin + self.dims.as_vec3() * cell);
-        let (mut t0, mut t1) = (0.0f32, 1.0f32);
-        for a in 0..3 {
-            if d[a].abs() < 1e-12 {
-                if from[a] < lo[a] || from[a] > hi[a] {
-                    return None;
-                }
+        let mut best: Option<(f32, Vec3)> = None;
+        for &ti in scratch.iter() {
+            let [a, b, c] = self.tri(ti);
+            // Möller–Trumbore, both sides.
+            let (e1, e2) = (b - a, c - a);
+            let pv = d.cross(e2);
+            let det = e1.dot(pv);
+            if det.abs() < 1e-12 {
                 continue;
             }
-            let (ta, tb) = ((lo[a] - from[a]) / d[a], (hi[a] - from[a]) / d[a]);
-            t0 = t0.max(ta.min(tb));
-            t1 = t1.min(ta.max(tb));
-        }
-        if t0 > t1 || self.tris.is_empty() {
-            return None;
-        }
-        self.stamp_id = self.stamp_id.wrapping_add(1);
-        if self.stamp_id == 0 {
-            self.stamp.fill(0);
-            self.stamp_id = 1;
-        }
-        let id = self.stamp_id;
-        let start = from + d * t0;
-        let mut c = ((start - self.origin) * self.inv_cell).floor().as_ivec3().clamp(IVec3::ZERO, self.dims - IVec3::ONE);
-        let step = IVec3::from_array(d.to_array().map(|v| if v > 1e-12 { 1 } else if v < -1e-12 { -1 } else { 0 }));
-        let mut t_next = Vec3::INFINITY;
-        let mut t_step = Vec3::INFINITY;
-        for a in 0..3 {
-            if step[a] != 0 {
-                let edge = self.origin[a] + (c[a] + (step[a] > 0) as i32) as f32 * cell;
-                t_next[a] = (edge - from[a]) / d[a];
-                t_step[a] = cell / d[a].abs();
+            let inv = 1.0 / det;
+            let tv = from - a;
+            let u = tv.dot(pv) * inv;
+            let qv = tv.cross(e1);
+            let v = d.dot(qv) * inv;
+            let t = e2.dot(qv) * inv;
+            if u < 0.0 || v < 0.0 || u + v > 1.0 || !(0.0..=1.0).contains(&t) || best.is_some_and(|(bt, _)| bt <= t) {
+                continue;
             }
-        }
-        let mut best: Option<(f32, Vec3)> = None;
-        loop {
-            let i = ((c.z * self.dims.y + c.y) * self.dims.x + c.x) as usize;
-            for k in self.starts[i] as usize..self.starts[i + 1] as usize {
-                let ti = self.items[k] as usize;
-                if self.stamp[ti] == id {
-                    continue;
-                }
-                self.stamp[ti] = id;
-                if let Some(t) = ray_triangle(from, d, self.tris[ti])
-                    && best.is_none_or(|(bt, _)| t < bt)
-                {
-                    let [a, b, c] = self.tris[ti];
-                    best = Some((t, (b - a).cross(c - a).normalize_or_zero()));
-                }
-            }
-            // A hit inside this cell can't be beaten by anything further on.
-            let exit = t_next.min_element().min(t1);
-            if best.is_some_and(|(t, _)| t <= exit) || exit >= t1 {
-                break;
-            }
-            let a = if t_next.x <= t_next.y && t_next.x <= t_next.z { 0 } else if t_next.y <= t_next.z { 1 } else { 2 };
-            c[a] += step[a];
-            if c[a] < 0 || c[a] >= self.dims[a] {
-                break;
-            }
-            t_next[a] += t_step[a];
+            best = Some((t, e1.cross(e2).normalize_or_zero()));
         }
         best
-    }
-
-    /// Nothing solid between `a` and `b`.
-    pub fn clear(&mut self, a: Vec3, b: Vec3) -> bool {
-        self.raycast(a, b).is_none()
     }
 
     /// Is `p` inside something solid? Looks straight up: seeing the back of
     /// the first surface above means it's the top of whatever `p` is in.
     /// Needs surfaces wound to face open space.
-    pub fn inside_solid(&mut self, p: Vec3) -> bool {
+    pub fn inside_solid(&mut self, p: Vec3, scratch: &mut Vec<u32>) -> bool {
         let top = self.origin.y + self.dims.y as f32 / self.inv_cell;
         if p.y >= top {
             return false;
         }
-        self.raycast(p, Vec3::new(p.x, top, p.z)).is_some_and(|(_, n)| n.y > 0.0)
+        self.raycast(p, Vec3::new(p.x, top, p.z), scratch).is_some_and(|(_, n)| n.y > 0.0)
     }
-}
-
-/// Where the ray `from + t·d` (t in 0..1) crosses a triangle, either side
-/// (Möller–Trumbore).
-fn ray_triangle(from: Vec3, d: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
-    let (e1, e2) = (b - a, c - a);
-    let pv = d.cross(e2);
-    let det = e1.dot(pv);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let tv = from - a;
-    let u = tv.dot(pv) * inv;
-    let qv = tv.cross(e1);
-    let v = d.dot(qv) * inv;
-    let t = e2.dot(qv) * inv;
-    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t)).then_some(t)
 }
 
 /// Closest point on triangle `abc` to `p` (Ericson, Real-Time Collision Detection 5.1.5).
@@ -495,34 +429,13 @@ mod tests {
     fn inside_solid_sees_the_back_of_the_lid() {
         // The wall's sides and top face outwards.
         let mut world = CollisionWorld::new(wall(0.36, 3.0), 1.0);
-        assert!(world.inside_solid(Vec3::new(0.1, 1.5, 0.0)));
-        assert!(!world.inside_solid(Vec3::new(0.1, 3.5, 0.0)));
-        assert!(!world.inside_solid(Vec3::new(1.0, 1.5, 0.0)));
-        let hit = world.raycast(Vec3::new(2.0, 1.0, 0.0), Vec3::new(-2.0, 1.0, 0.0));
+        let mut scratch = Vec::new();
+        assert!(world.inside_solid(Vec3::new(0.1, 1.5, 0.0), &mut scratch));
+        assert!(!world.inside_solid(Vec3::new(0.1, 3.5, 0.0), &mut scratch));
+        assert!(!world.inside_solid(Vec3::new(1.0, 1.5, 0.0), &mut scratch));
+        let hit = world.raycast(Vec3::new(2.0, 1.0, 0.0), Vec3::new(-2.0, 1.0, 0.0), &mut scratch);
         let (t, n) = hit.expect("hits the wall");
         assert!((t - (2.0 - 0.36) / 4.0).abs() < 1e-5 && n.x > 0.99, "{t} {n}");
-    }
-
-    #[test]
-    fn grid_walk_finds_the_nearest_hit() {
-        // Against testing every triangle, over a floor of many triangles
-        // and a wall standing on it, with rays in all directions.
-        let mut tris = tiled_floor(6, 0.7);
-        tris.extend(wall(0.36, 3.0).into_iter().map(|t| t.map(|p| p + Vec3::new(1.3, 0.0, 0.4))));
-        let mut world = CollisionWorld::new(tris.clone(), 0.9);
-        let mut rng = crate::maze::Rng::new(5);
-        let mut r = || (rng.below(10_001) as f32 / 5000.0 - 1.0) * 5.0;
-        for _ in 0..2000 {
-            let from = Vec3::new(r(), r().abs() * 0.8 + 0.01, r());
-            let to = Vec3::new(r(), r() * 0.8, r());
-            let brute = tris.iter().filter_map(|t| ray_triangle(from, to - from, *t)).min_by(f32::total_cmp);
-            let walked = world.raycast(from, to).map(|(t, _)| t);
-            match (brute, walked) {
-                (Some(a), Some(b)) => assert!((a - b).abs() < 1e-5, "{from} -> {to}: {a} vs {b}"),
-                (None, None) => {}
-                other => panic!("{from} -> {to}: {other:?}"),
-            }
-        }
     }
 
     #[test]
