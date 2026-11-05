@@ -153,7 +153,7 @@ fn mode_keys(
     if before == MoveMode::Noclip
         && p.mode != MoveMode::Noclip
         && let Some(current) = current
-        && !current.is_open_space(p.pos, &mut world, &mut p.scratch)
+        && !current.is_open_space(p.pos, &mut world)
         && let Some(cell) = current.locate(p.pos, None)
     {
         let eye = current.cell_eye(cell);
@@ -477,8 +477,7 @@ mod tests {
                 let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
                 let feet = w.nav.nodes[w.start as usize];
                 let mut p = Player { pos: feet + Vec3::Y * (HALF + RADIUS + 0.02), ..default() };
-                let mut scratch = Vec::new();
-                assert!(!world.inside_solid(p.pos, &mut scratch), "{kind:?} seed {seed}: spawn inside something");
+                assert!(!world.inside_solid(p.pos), "{kind:?} seed {seed}: spawn inside something");
                 for _ in 0..120 {
                     step(&mut p, &mut world, &settings, MoveInput::default(), DT);
                 }
