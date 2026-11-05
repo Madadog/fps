@@ -123,6 +123,47 @@ impl CollisionWorld {
     pub fn tri(&self, i: u32) -> [Vec3; 3] {
         self.tris[i as usize]
     }
+
+    /// Nearest triangle crossed by the segment `from → to`: how far along
+    /// it (0..1) and the triangle's normal from its winding, which faces open
+    /// space.
+    pub fn raycast(&mut self, from: Vec3, to: Vec3, scratch: &mut Vec<u32>) -> Option<(f32, Vec3)> {
+        self.query(from.min(to), from.max(to), scratch);
+        let d = to - from;
+        let mut best: Option<(f32, Vec3)> = None;
+        for &ti in scratch.iter() {
+            let [a, b, c] = self.tri(ti);
+            // Möller–Trumbore, both sides.
+            let (e1, e2) = (b - a, c - a);
+            let pv = d.cross(e2);
+            let det = e1.dot(pv);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let tv = from - a;
+            let u = tv.dot(pv) * inv;
+            let qv = tv.cross(e1);
+            let v = d.dot(qv) * inv;
+            let t = e2.dot(qv) * inv;
+            if u < 0.0 || v < 0.0 || u + v > 1.0 || !(0.0..=1.0).contains(&t) || best.is_some_and(|(bt, _)| bt <= t) {
+                continue;
+            }
+            best = Some((t, e1.cross(e2).normalize_or_zero()));
+        }
+        best
+    }
+
+    /// Is `p` inside something solid? Looks straight up: seeing the back of
+    /// the first surface above means it's the top of whatever `p` is in.
+    /// Needs surfaces wound to face open space.
+    pub fn inside_solid(&mut self, p: Vec3, scratch: &mut Vec<u32>) -> bool {
+        let top = self.origin.y + self.dims.y as f32 / self.inv_cell;
+        if p.y >= top {
+            return false;
+        }
+        self.raycast(p, Vec3::new(p.x, top, p.z), scratch).is_some_and(|(_, n)| n.y > 0.0)
+    }
 }
 
 /// Closest point on triangle `abc` to `p` (Ericson, Real-Time Collision Detection 5.1.5).
@@ -382,6 +423,19 @@ mod tests {
             let bottom = pos - Vec3::Y * half;
             assert!(pos.x > x && (bottom.distance(edge) - r).abs() < 1e-4, "pushed from {start} to {pos}");
         }
+    }
+
+    #[test]
+    fn inside_solid_sees_the_back_of_the_lid() {
+        // The wall's sides and top face outwards.
+        let mut world = CollisionWorld::new(wall(0.36, 3.0), 1.0);
+        let mut scratch = Vec::new();
+        assert!(world.inside_solid(Vec3::new(0.1, 1.5, 0.0), &mut scratch));
+        assert!(!world.inside_solid(Vec3::new(0.1, 3.5, 0.0), &mut scratch));
+        assert!(!world.inside_solid(Vec3::new(1.0, 1.5, 0.0), &mut scratch));
+        let hit = world.raycast(Vec3::new(2.0, 1.0, 0.0), Vec3::new(-2.0, 1.0, 0.0), &mut scratch);
+        let (t, n) = hit.expect("hits the wall");
+        assert!((t - (2.0 - 0.36) / 4.0).abs() < 1e-5 && n.x > 0.99, "{t} {n}");
     }
 
     #[test]

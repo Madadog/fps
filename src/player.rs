@@ -4,9 +4,8 @@
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 
-use crate::build::{is_open_space, locate};
 use crate::collision::{CollisionWorld, depenetrate};
-use crate::{CurrentMaze, GameState, MainCamera, PlayerSettings};
+use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
 
 /// Collision radius of the player (capsule when walking, sphere otherwise).
 pub const RADIUS: f32 = 0.35;
@@ -134,7 +133,8 @@ fn mode_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut player: ResMut<Player>,
     game: Res<GameState>,
-    current: Option<Res<CurrentMaze>>,
+    current: Option<Res<CurrentWorld>>,
+    mut world: ResMut<CollisionWorld>,
 ) {
     if !game.playing() {
         return;
@@ -149,20 +149,32 @@ fn mode_keys(
         player.set_mode(target);
     }
     // Leaving noclip inside a wall: pop back into the middle of that cell.
+    let p = &mut *player;
     if before == MoveMode::Noclip
-        && player.mode != MoveMode::Noclip
+        && p.mode != MoveMode::Noclip
         && let Some(current) = current
-        && !is_open_space(&current.maze, &current.build, player.pos)
-        && let Some(cell) = locate(&current.maze.geo, player.pos)
+        && !current.is_open_space(p.pos, &mut world, &mut p.scratch)
+        && let Some(cell) = current.locate(p.pos, None)
     {
-        let eye = current.cell_eye(cell as u32);
-        let facing = player.look_rotation() * Vec3::NEG_Z;
-        let trail = std::mem::take(&mut player.trail);
-        player.place(eye, facing);
-        player.trail = trail;
+        let eye = current.cell_eye(cell);
+        let facing = p.look_rotation() * Vec3::NEG_Z;
+        let trail = std::mem::take(&mut p.trail);
+        p.place(eye, facing);
+        p.trail = trail;
     }
 }
 
+/// What the player asks for in one frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MoveInput {
+    /// x: strafe right, y: forwards.
+    pub dir: Vec2,
+    pub sprint: bool,
+    pub up: bool,
+    pub down: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn movement(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -170,7 +182,8 @@ fn movement(
     mut world: ResMut<CollisionWorld>,
     settings: Res<PlayerSettings>,
     game: Res<GameState>,
-    current: Option<Res<CurrentMaze>>,
+    current: Option<Res<CurrentWorld>>,
+    tracker: Res<CellTracker>,
 ) {
     if !game.playing() {
         return;
@@ -193,11 +206,34 @@ fn movement(
     if pressed(&[KeyCode::KeyA, KeyCode::ArrowLeft]) {
         input.x -= 1.0;
     }
-    let sprint = pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    let up = keys.pressed(KeyCode::Space);
-    let down = pressed(&[KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::KeyC]);
-
+    let input = MoveInput {
+        dir: input,
+        sprint: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+        up: keys.pressed(KeyCode::Space),
+        down: pressed(&[KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::KeyC]),
+    };
     let p = &mut *player;
+    step(p, &mut world, &settings, input, dt);
+
+    // Fell out of the world: back to the start of a maze, or to the last
+    // place stood on.
+    if let Some(current) = &current
+        && p.pos.y < current.fall_limit()
+    {
+        let cell = current.respawn_cell(&tracker);
+        let facing = if cell == current.start() { current.start_facing() } else { p.look_rotation() * Vec3::NEG_Z };
+        p.place(current.cell_eye(cell), facing);
+    }
+
+    let marker = p.marker();
+    if p.trail.last().is_none_or(|last| last.distance_squared(marker) > 0.5 * 0.5) && p.trail.len() < 50_000 {
+        p.trail.push(marker);
+    }
+}
+
+/// One frame of movement in the player's current mode.
+pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
+    let MoveInput { dir: input, sprint, up, down } = input;
     match p.mode {
         MoveMode::Walk => {
             let yaw = Quat::from_rotation_y(p.yaw);
@@ -223,7 +259,7 @@ fn movement(
                 v.y = (v.y - GRAVITY * dt).max(-60.0);
             }
             p.contacts.clear();
-            move_body(&mut world, p, &mut v, dt, HALF);
+            move_body(world, p, &mut v, dt, HALF);
             let mut best = Vec3::ZERO;
             let mut sum = Vec3::ZERO;
             for n in &p.contacts {
@@ -265,26 +301,12 @@ fn movement(
                 p.pos += v * dt;
             } else {
                 p.contacts.clear();
-                move_body(&mut world, p, &mut v, dt, 0.0);
+                move_body(world, p, &mut v, dt, 0.0);
             }
             p.vel = v;
             p.grounded = false;
             p.stuck_time = 0.0;
         }
-    }
-
-    // Fell out of the world: back to the start.
-    if let Some(current) = &current
-        && p.pos.y < current.maze.geo.min.y - 40.0
-    {
-        let start = current.maze.start;
-        let eye = current.cell_eye(start);
-        p.place(eye, current.start_facing());
-    }
-
-    let marker = p.marker();
-    if p.trail.last().is_none_or(|last| last.distance_squared(marker) > 0.5 * 0.5) && p.trail.len() < 50_000 {
-        p.trail.push(marker);
     }
 }
 
@@ -319,6 +341,7 @@ mod tests {
     use crate::build::{BuildParams, build};
     use crate::geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling, generate};
     use crate::maze::{Algorithm, Maze};
+    use crate::procedural::{self, CityLayout, CitySettings, IslandSettings, Kind, PathStyle, ProcSettings};
 
     const DT: f32 = 1.0 / 60.0;
     const SPEED: f32 = 5.0;
@@ -370,6 +393,97 @@ mod tests {
                 let to = Vec3::new(b.x - a.x, 0.0, b.z - a.z);
                 let stray = walk(&mut world, start, to.normalize(), to.length());
                 assert!(stray < 1e-3, "{tiling:?} passage {li}: strayed {stray}");
+            }
+        }
+    }
+
+    /// Steer the real walking controller along `route` (points on the
+    /// ground) from `start`, failing if it falls well below the route or
+    /// takes too long.
+    fn follow(world: &mut CollisionWorld, start: Vec3, route: &[Vec3]) -> Result<(), String> {
+        let settings = PlayerSettings::default();
+        let mut p = Player { pos: start + Vec3::Y * (HALF + RADIUS + 0.02), ..default() };
+        let lowest = route.iter().fold(start.y, |m, q| m.min(q.y)) - 1.5;
+        let mut prev = start;
+        for &goal in route {
+            let mut t = 0.0;
+            let limit = Vec2::new(goal.x - prev.x, goal.z - prev.z).length() / 3.0 + 4.0;
+            loop {
+                let feet = p.pos - Vec3::Y * (HALF + RADIUS);
+                let d = Vec2::new(goal.x - feet.x, goal.z - feet.z);
+                if d.length() < 0.6 {
+                    break;
+                }
+                p.yaw = (-d.x).atan2(-d.y);
+                step(&mut p, world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                t += DT;
+                if feet.y < lowest {
+                    return Err(format!("fell at {feet:.1} on the way to {goal:.1}"));
+                }
+                if t > limit {
+                    return Err(format!("stuck at {feet:.1} on the way to {goal:.1}"));
+                }
+            }
+            prev = goal;
+        }
+        Ok(())
+    }
+
+    /// Walk every edge of a procedural world's route graph.
+    fn walk_every_edge(label: &str, settings: &ProcSettings, seed: u64) {
+        let w = procedural::generate(settings, seed).expect("world");
+        let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+        let mut failures = Vec::new();
+        for (i, e) in w.nav.edges.iter().enumerate() {
+            let mut route = e.via.clone();
+            route.push(w.nav.nodes[e.b as usize]);
+            if let Err(why) = follow(&mut world, w.nav.nodes[e.a as usize], &route) {
+                failures.push(format!("edge {i}: {why}"));
+            }
+        }
+        assert!(failures.is_empty(), "{label} seed {seed}: {} of {} edges failed:\n{}", failures.len(), w.nav.edges.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn island_paths_are_walkable() {
+        // Stepping stones need jumps, so they're left out.
+        for path in [PathStyle::Bridge, PathStyle::Rope, PathStyle::Stairs] {
+            for seed in 0..2 {
+                let islands = IslandSettings { path, count: 14, ..default() };
+                walk_every_edge(&format!("{path:?}"), &ProcSettings { kind: Kind::Islands, islands, ..default() }, seed);
+            }
+        }
+    }
+
+    #[test]
+    fn city_routes_are_walkable() {
+        // Every street, including up the ramps, along the decks, through
+        // the trenches and over their bridges.
+        for layout in CityLayout::ALL {
+            for seed in 0..2 {
+                let city = CitySettings { layout, size: 360.0, overpasses: 2, underpasses: 2, ..default() };
+                walk_every_edge(&format!("{layout:?}"), &ProcSettings { kind: Kind::City, city, ..default() }, seed);
+            }
+        }
+    }
+
+    #[test]
+    fn procedural_spawns_stand_still() {
+        let settings = PlayerSettings::default();
+        for kind in Kind::ALL {
+            for seed in 0..3 {
+                let s = ProcSettings { kind, ..default() };
+                let w = procedural::generate(&s, seed).expect("world");
+                let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+                let feet = w.nav.nodes[w.start as usize];
+                let mut p = Player { pos: feet + Vec3::Y * (HALF + RADIUS + 0.02), ..default() };
+                let mut scratch = Vec::new();
+                assert!(!world.inside_solid(p.pos, &mut scratch), "{kind:?} seed {seed}: spawn inside something");
+                for _ in 0..120 {
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                }
+                let moved = p.pos - (feet + Vec3::Y * (HALF + RADIUS));
+                assert!(p.grounded && moved.length() < 0.1, "{kind:?} seed {seed}: spawn at {feet} ended at {} moved {moved}", p.pos);
             }
         }
     }

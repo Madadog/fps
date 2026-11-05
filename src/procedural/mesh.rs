@@ -1,0 +1,454 @@
+//! Building blocks for procedural meshes: flat-shaded polygons, prisms,
+//! boxes and walkways, wound to face open space (so the collision mesh can
+//! tell inside from outside), each optionally solid.
+
+use std::f32::consts::TAU;
+
+use bevy::color::{ColorToComponents, LinearRgba, Srgba};
+use bevy::math::{Vec2, Vec3};
+
+use crate::build::MeshBuf;
+use crate::maze::Rng;
+use crate::mesher::uv_axes;
+
+/// What a surface is drawn with: a tile texture tinted by vertex colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mat {
+    /// Fine noise: grass, rock, asphalt, concrete, roofs.
+    Plain,
+    /// Cobblestones: paving, stairs, rough rock.
+    Stone,
+    /// Bricks: walls, roof tiles.
+    Brick,
+    /// Glass curtain wall, one window bay per texture repeat.
+    Office,
+    /// Punched windows, one window bay per texture repeat.
+    Flats,
+    /// Wooden planks.
+    Planks,
+    /// Translucent and untextured.
+    Water,
+}
+
+pub const MAT_COUNT: usize = 7;
+
+impl Mat {
+    pub const ALL: [Mat; MAT_COUNT] = [Mat::Plain, Mat::Stone, Mat::Brick, Mat::Office, Mat::Flats, Mat::Planks, Mat::Water];
+}
+
+/// World size of one repeat of the tile textures.
+pub const TEX: f32 = 1.6;
+
+#[derive(Clone, Copy)]
+pub enum Uv {
+    /// Projected along the face normal, one repeat per [`TEX`].
+    World,
+    /// `((p - origin)·u, (p - origin)·v)`.
+    Axes { origin: Vec3, u: Vec3, v: Vec3 },
+}
+
+impl Uv {
+    /// One texture repeat per window bay across and per floor upwards,
+    /// starting at `origin`, the wall's bottom corner.
+    pub fn facade(origin: Vec3, along: Vec3, bay: f32, floor: f32) -> Uv {
+        Uv::Axes { origin, u: along / bay, v: -Vec3::Y / floor }
+    }
+
+    fn at(&self, p: Vec3, tu: Vec3, tv: Vec3) -> [f32; 2] {
+        match *self {
+            Uv::World => [p.dot(tu) / TEX, p.dot(tv) / TEX],
+            Uv::Axes { origin, u, v } => [(p - origin).dot(u), (p - origin).dot(v)],
+        }
+    }
+}
+
+pub fn srgb(r: f32, g: f32, b: f32) -> LinearRgba {
+    Srgba::new(r, g, b, 1.0).into()
+}
+
+pub fn scale(c: LinearRgba, f: f32) -> LinearRgba {
+    LinearRgba { red: c.red * f, green: c.green * f, blue: c.blue * f, alpha: c.alpha }
+}
+
+pub fn mix(a: LinearRgba, b: LinearRgba, t: f32) -> LinearRgba {
+    let t = t.clamp(0.0, 1.0);
+    LinearRgba {
+        red: a.red + (b.red - a.red) * t,
+        green: a.green + (b.green - a.green) * t,
+        blue: a.blue + (b.blue - a.blue) * t,
+        alpha: 1.0,
+    }
+}
+
+/// `c` with a random brightness and slight hue change of up to `amount`.
+pub fn vary(c: LinearRgba, rng: &mut Rng, amount: f32) -> LinearRgba {
+    let mut r = || 1.0 + amount * (rng.below(1001) as f32 / 500.0 - 1.0);
+    let f = r();
+    LinearRgba { red: c.red * f * r().powf(0.3), green: c.green * f, blue: c.blue * f * r().powf(0.3), alpha: 1.0 }
+}
+
+pub fn rand(rng: &mut Rng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+}
+
+pub fn at(p: Vec2, y: f32) -> Vec3 {
+    Vec3::new(p.x, y, p.y)
+}
+
+pub fn flat(p: Vec3) -> Vec2 {
+    Vec2::new(p.x, p.z)
+}
+
+/// Regular polygon around `c`.
+pub fn ngon(c: Vec2, r: f32, n: usize, rot: f32) -> Vec<Vec2> {
+    (0..n).map(|k| c + Vec2::from_angle(rot + TAU * k as f32 / n as f32) * r).collect()
+}
+
+/// Positive when the outline turns towards +z from +x (counter-clockwise
+/// in a plot with z up; seen from above, which looks down -Y, that's
+/// clockwise).
+pub fn signed_area(pts: &[Vec2]) -> f32 {
+    let n = pts.len();
+    (0..n).map(|i| pts[i].perp_dot(pts[(i + 1) % n])).sum::<f32>() * 0.5
+}
+
+/// Horizontal outward normal of edge `a → b` of an outline with the given
+/// signed area.
+pub fn outward(a: Vec2, b: Vec2, area: f32) -> Vec3 {
+    let d = (b - a).normalize_or_zero();
+    let n = Vec3::new(d.y, 0.0, -d.x);
+    if area >= 0.0 { n } else { -n }
+}
+
+fn newell(pts: &[Vec3]) -> Vec3 {
+    let n = pts.len();
+    (0..n).map(|i| pts[i].cross(pts[(i + 1) % n])).sum()
+}
+
+/// How a prism's side walls look.
+#[derive(Clone, Copy)]
+pub struct Walls {
+    pub mat: Mat,
+    pub color: LinearRgba,
+    /// Brightness at the foot of the wall, for a hint of ambient occlusion.
+    pub foot: f32,
+    /// (bay width, floor height) for window textures; world UVs otherwise.
+    pub facade: Option<(f32, f32)>,
+}
+
+impl Walls {
+    pub fn plain(mat: Mat, color: LinearRgba) -> Self {
+        Walls { mat, color, foot: 1.0, facade: None }
+    }
+}
+
+#[derive(Default)]
+pub struct Builder {
+    pub bufs: [MeshBuf; MAT_COUNT],
+    pub collision: Vec<[Vec3; 3]>,
+}
+
+impl Builder {
+    /// Flat polygon (convex, or star-shaped around its first point) facing
+    /// roughly `want`, with one colour, or one per vertex.
+    pub fn poly_colors(&mut self, mat: Mat, pts: &[Vec3], want: Vec3, colors: &[LinearRgba], uv: Uv, solid: bool) {
+        let m = pts.len();
+        if m < 3 || colors.is_empty() {
+            return;
+        }
+        let mut n = newell(pts);
+        let flip = n.dot(want) < 0.0;
+        if flip {
+            n = -n;
+        }
+        let Some(n) = n.try_normalize() else { return };
+        let idx = |k: usize| if flip { m - 1 - k } else { k };
+        let buf = &mut self.bufs[mat as usize];
+        let base = buf.positions.len() as u32;
+        let (tu, tv) = uv_axes(n);
+        for k in 0..m {
+            let i = idx(k);
+            buf.positions.push(pts[i].to_array());
+            buf.normals.push(n.to_array());
+            buf.uvs.push(uv.at(pts[i], tu, tv));
+            buf.colors.push(colors[i.min(colors.len() - 1)].to_f32_array());
+        }
+        for k in 1..m as u32 - 1 {
+            buf.indices.extend([base, base + k, base + k + 1]);
+        }
+        if solid {
+            for k in 1..m - 1 {
+                self.collision.push([pts[idx(0)], pts[idx(k)], pts[idx(k + 1)]]);
+            }
+        }
+    }
+
+    pub fn poly(&mut self, mat: Mat, pts: &[Vec3], want: Vec3, color: LinearRgba, uv: Uv, solid: bool) {
+        self.poly_colors(mat, pts, want, &[color], uv, solid);
+    }
+
+    /// Collision only.
+    pub fn collide(&mut self, pts: &[Vec3], want: Vec3) {
+        let mut n = newell(pts);
+        let flip = n.dot(want) < 0.0;
+        if flip {
+            n = -n;
+        }
+        if n.length_squared() < 1e-12 {
+            return;
+        }
+        let m = pts.len();
+        let p = |k: usize| pts[if flip { m - 1 - k } else { k }];
+        for k in 1..m - 1 {
+            self.collision.push([p(0), p(k), p(k + 1)]);
+        }
+    }
+
+    /// Fan from `centre` to a closed `ring`.
+    pub fn disc(&mut self, mat: Mat, centre: Vec3, ring: &[Vec3], want: Vec3, color: LinearRgba, solid: bool) {
+        let n = ring.len();
+        for k in 0..n {
+            self.poly(mat, &[centre, ring[k], ring[(k + 1) % n]], want, color, Uv::World, solid);
+        }
+    }
+
+    /// Band of quads between two closed rings of the same length, facing
+    /// away from `axis_point` horizontally.
+    pub fn band(&mut self, mat: Mat, upper: &[Vec3], lower: &[Vec3], centre: Vec3, colors: (LinearRgba, LinearRgba), solid: bool) {
+        let n = upper.len();
+        for k in 0..n {
+            let j = (k + 1) % n;
+            let quad = [upper[k], upper[j], lower[j], lower[k]];
+            let mid = (upper[k] + upper[j] + lower[j] + lower[k]) / 4.0;
+            let out = (mid - centre) * Vec3::new(1.0, 0.0, 1.0);
+            let cs = [colors.0, colors.0, colors.1, colors.1];
+            // Split along a diagonal: the four points needn't be coplanar.
+            self.poly_colors(mat, &[quad[0], quad[1], quad[2]], out, &[cs[0], cs[1], cs[2]], Uv::World, solid);
+            self.poly_colors(mat, &[quad[0], quad[2], quad[3]], out, &[cs[0], cs[2], cs[3]], Uv::World, solid);
+        }
+    }
+
+    /// `foot` extruded from `y0` to `y1`: side walls, optional roof and
+    /// floor. The outline must be convex or star-shaped around its first
+    /// point for the caps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prism(
+        &mut self,
+        foot: &[Vec2],
+        y0: f32,
+        y1: f32,
+        walls: Walls,
+        roof: Option<(Mat, LinearRgba)>,
+        bottom: Option<(Mat, LinearRgba)>,
+        solid: bool,
+    ) {
+        let n = foot.len();
+        let area = signed_area(foot);
+        let low = scale(walls.color, walls.foot);
+        for i in 0..n {
+            let (a, b) = (foot[i], foot[(i + 1) % n]);
+            let len = a.distance(b);
+            if len < 1e-4 {
+                continue;
+            }
+            let uv = match walls.facade {
+                Some((bay, floor)) => {
+                    let bay = len / (len / bay).round().max(1.0);
+                    Uv::facade(at(a, y0), at((b - a) / len, 0.0), bay, floor)
+                }
+                None => Uv::World,
+            };
+            let pts = [at(a, y0), at(b, y0), at(b, y1), at(a, y1)];
+            self.poly_colors(walls.mat, &pts, outward(a, b, area), &[low, low, walls.color, walls.color], uv, solid);
+        }
+        if let Some((mat, color)) = roof {
+            let pts: Vec<Vec3> = foot.iter().map(|p| at(*p, y1)).collect();
+            self.poly(mat, &pts, Vec3::Y, color, Uv::World, solid);
+        }
+        if let Some((mat, color)) = bottom {
+            let pts: Vec<Vec3> = foot.iter().map(|p| at(*p, y0)).collect();
+            self.poly(mat, &pts, Vec3::NEG_Y, color, Uv::World, solid);
+        }
+    }
+
+    /// Box around `c` with perpendicular half-extent vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn obox(&mut self, mat: Mat, c: Vec3, ax: Vec3, ay: Vec3, az: Vec3, color: LinearRgba, solid: bool) {
+        for (n, u, v) in [(ax, ay, az), (-ax, az, ay), (ay, az, ax), (-ay, ax, az), (az, ax, ay), (-az, ay, ax)] {
+            let f = c + n;
+            let pts = [f - u - v, f + u - v, f + u + v, f - u + v];
+            // Tops a little lighter than sides, undersides darker.
+            let shade = if n.y > 0.5 * n.length() { 1.0 } else if n.y < -0.5 * n.length() { 0.6 } else { 0.85 };
+            self.poly(mat, &pts, n, scale(color, shade), Uv::World, solid);
+        }
+    }
+
+    /// Square bar from `a` to `c`, `half` its half thickness.
+    pub fn beam(&mut self, mat: Mat, a: Vec3, c: Vec3, half: f32, color: LinearRgba, solid: bool) {
+        let ax = (c - a) * 0.5;
+        let Some(d) = ax.try_normalize() else { return };
+        let side = if d.y.abs() > 0.99 { Vec3::X } else { Vec3::Y.cross(d).normalize() };
+        let up = d.cross(side).normalize();
+        self.obox(mat, (a + c) * 0.5, ax, up * half, side * half, color, solid);
+    }
+
+    /// Axis-aligned-in-y box from `y0` to `y1` over a rotated rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post(&mut self, mat: Mat, base: Vec2, dir: Vec2, half: Vec2, y0: f32, y1: f32, color: LinearRgba, solid: bool) {
+        let side = dir.perp();
+        let c = at(base, (y0 + y1) * 0.5);
+        self.obox(mat, c, at(dir * half.x, 0.0), Vec3::Y * (y1 - y0) * 0.5, at(side * half.y, 0.0), color, solid);
+    }
+
+    /// A slab whose top runs along `line` (consecutive points, straight in
+    /// plan), `width` wide and `depth` thick straight down, with closed ends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ribbon(
+        &mut self,
+        line: &[Vec3],
+        width: f32,
+        depth: f32,
+        top: (Mat, LinearRgba, Uv),
+        sides: (Mat, LinearRgba),
+        bottom: bool,
+        solid: bool,
+    ) {
+        let (Some(first), Some(last)) = (line.first(), line.last()) else { return };
+        let Some(dir) = flat(*last - *first).try_normalize() else { return };
+        let side = at(dir.perp(), 0.0) * (width * 0.5);
+        let down = Vec3::Y * depth;
+        let (tm, tc, tuv) = top;
+        let (sm, sc) = sides;
+        for w in line.windows(2) {
+            let (p, q) = (w[0], w[1]);
+            self.poly(tm, &[p - side, p + side, q + side, q - side], Vec3::Y, tc, tuv, solid);
+            self.poly(sm, &[p + side, p + side - down, q + side - down, q + side], side, sc, Uv::World, solid);
+            self.poly(sm, &[p - side, q - side, q - side - down, p - side - down], -side, sc, Uv::World, solid);
+            if bottom {
+                self.poly(sm, &[p - side - down, q - side - down, q + side - down, p + side - down], Vec3::NEG_Y, scale(sc, 0.7), Uv::World, solid);
+            }
+        }
+        for (p, out) in [(*first, -at(dir, 0.0)), (*last, at(dir, 0.0))] {
+            self.poly(sm, &[p - side, p + side, p + side - down, p - side - down], out, sc, Uv::World, solid);
+        }
+    }
+
+    /// Indexed `n`×`n` grid of vertices (row by row along x, rows along z),
+    /// smooth shaded, each cell split along its flatter diagonal.
+    pub fn grid(&mut self, mat: Mat, n: usize, pos: &[Vec3], normals: &[Vec3], colors: &[LinearRgba], solid: bool) {
+        let buf = &mut self.bufs[mat as usize];
+        let base = buf.positions.len() as u32;
+        for k in 0..pos.len() {
+            buf.positions.push(pos[k].to_array());
+            buf.normals.push(normals[k].to_array());
+            buf.uvs.push([pos[k].x / TEX, pos[k].z / TEX]);
+            buf.colors.push(colors[k].to_f32_array());
+        }
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let v = |di: usize, dj: usize| (j + dj) * n + i + di;
+                let (a, b, c, d) = (v(0, 0), v(1, 0), v(0, 1), v(1, 1));
+                // Both splits are wound to face +y.
+                let tris = if (pos[a].y - pos[d].y).abs() <= (pos[b].y - pos[c].y).abs() {
+                    [[a, c, d], [a, d, b]]
+                } else {
+                    [[a, c, b], [b, c, d]]
+                };
+                for t in tris {
+                    buf.indices.extend(t.map(|k| base + k as u32));
+                    if solid {
+                        self.collision.push(t.map(|k| pos[k]));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bounds of the solid surfaces.
+    pub fn solid_bounds(&self) -> (Vec3, Vec3) {
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = Vec3::splat(f32::MIN);
+        for t in &self.collision {
+            for p in t {
+                lo = lo.min(*p);
+                hi = hi.max(*p);
+            }
+        }
+        if lo.x > hi.x { (Vec3::ZERO, Vec3::ONE) } else { (lo, hi) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeKind {
+    Round,
+    Conifer,
+}
+
+/// A low-poly tree standing at `base`; only the trunk is solid.
+pub fn tree(b: &mut Builder, base: Vec3, height: f32, kind: TreeKind, rng: &mut Rng) {
+    let bark = vary(srgb(0.40, 0.29, 0.19), rng, 0.15);
+    let r = (height * 0.045).max(0.14);
+    let trunk_top = base.y + height * if kind == TreeKind::Round { 0.5 } else { 0.3 };
+    let foot = ngon(flat(base), r, 6, rand(rng, 0.0, 1.0));
+    b.prism(&foot, base.y - 0.3, trunk_top, Walls { mat: Mat::Plain, color: bark, foot: 0.7, facade: None }, None, None, true);
+    match kind {
+        TreeKind::Round => {
+            let leaf = vary(srgb(0.33, 0.55, 0.22), rng, 0.18);
+            let c = base + Vec3::Y * height * 0.64;
+            blob(b, c, height * 0.34, leaf, rng);
+        }
+        TreeKind::Conifer => {
+            let leaf = vary(srgb(0.17, 0.38, 0.20), rng, 0.15);
+            let tiers = 3;
+            for t in 0..tiers {
+                let f = t as f32 / tiers as f32;
+                let y0 = base.y + height * (0.22 + 0.24 * f);
+                let y1 = base.y + height * (0.62 + 0.19 * f + if t == tiers - 1 { 0.19 } else { 0.0 });
+                let rad = height * (0.27 - 0.07 * f);
+                cone(b, at(flat(base), y0), y1 - y0, rad, 8, scale(leaf, 0.9 + 0.1 * f), false);
+            }
+        }
+    }
+}
+
+/// Upright cone (with its base disc), `n` sided.
+pub fn cone(b: &mut Builder, base: Vec3, height: f32, r: f32, n: usize, color: LinearRgba, solid: bool) {
+    let ring: Vec<Vec3> = ngon(flat(base), r, n, 0.3).into_iter().map(|p| at(p, base.y)).collect();
+    let tip = base + Vec3::Y * height;
+    for k in 0..n {
+        let (p, q) = (ring[k], ring[(k + 1) % n]);
+        let out = ((p + q) * 0.5 - base) * Vec3::new(1.0, 0.0, 1.0) + Vec3::Y * (r / height.max(1e-3));
+        b.poly_colors(Mat::Plain, &[p, q, tip], out, &[scale(color, 0.8), scale(color, 0.8), color], Uv::World, solid);
+    }
+    b.disc(Mat::Plain, base, &ring, Vec3::NEG_Y, scale(color, 0.55), solid);
+}
+
+/// Faceted, slightly lumpy ball (an octahedron split once), for foliage.
+pub fn blob(b: &mut Builder, c: Vec3, r: f32, color: LinearRgba, rng: &mut Rng) {
+    let v = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+    let faces = [[0, 2, 4], [4, 2, 1], [1, 2, 5], [5, 2, 0], [4, 3, 0], [1, 3, 4], [5, 3, 1], [0, 3, 5]];
+    let squash = Vec3::new(1.0, 0.85, 1.0);
+    // Shared corners must move together, so the lumps come from a hash of
+    // the direction rather than from drawing per face.
+    let seed = rng.next_u64();
+    let jitter = |p: Vec3| {
+        let k = (p * 4.0).round().as_ivec3();
+        let mut h = seed ^ (k.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (k.y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        h ^= (k.z as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+        h = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let f = 0.88 + 0.2 * ((h >> 40) as f32 / (1u64 << 24) as f32);
+        c + p.normalize() * r * f * squash
+    };
+    for f in faces {
+        let (a, bb, cc) = (v[f[0]], v[f[1]], v[f[2]]);
+        let (ab, bc, ca) = ((a + bb) * 0.5, (bb + cc) * 0.5, (cc + a) * 0.5);
+        let pts: Vec<Vec3> = [a, bb, cc, ab, bc, ca].into_iter().map(jitter).collect();
+        for t in [[0, 3, 5], [3, 1, 4], [5, 4, 2], [3, 4, 5]] {
+            let tri = [pts[t[0]], pts[t[1]], pts[t[2]]];
+            let mid = (tri[0] + tri[1] + tri[2]) / 3.0;
+            let out = mid - c;
+            let light = 0.75 + 0.25 * out.normalize_or_zero().y;
+            b.poly(Mat::Plain, &tri, out, scale(color, light), Uv::World, false);
+        }
+    }
+}

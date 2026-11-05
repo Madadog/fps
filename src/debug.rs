@@ -9,6 +9,10 @@
 //!
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
+//! * procedural: world (islands|terrain|city); islands: count, shapes,
+//!   paths (indices into their lists), gap, rise, width; terrain: style,
+//!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
+//!   block, over, under, tall
 //! * player: mode (walk|fly|noclip), view (inside|outside|top|goal),
 //!   eye / look (x,y,z: noclip camera position and target), yaw / pitch
 //!   (degrees, added to the view), walk (seconds of holding W), press
@@ -24,7 +28,8 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{MoveMode, Player, PlayerSet};
-use crate::{CurrentMaze, GameState, MazeSettings};
+use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, TerrainStyle};
+use crate::{Category, CurrentWorld, GameState, MazeSettings};
 
 pub struct DebugPlugin;
 
@@ -121,6 +126,45 @@ fn apply_preset(
     if let Some(v) = shot.get("path") {
         game.show_path = v == "1";
     }
+    if let Some(world) = shot.get("world") {
+        s.category = Category::Procedural;
+        s.procedural.kind = match world {
+            "terrain" => Kind::Terrain,
+            "city" => Kind::City,
+            _ => Kind::Islands,
+        };
+    }
+    let pick = |i: f32, n: usize| i as usize % n;
+    let ps = &mut s.procedural;
+    let (isl, ter, city) = (&mut ps.islands, &mut ps.terrain, &mut ps.city);
+    for (key, value) in &shot.preset {
+        let Ok(v) = value.parse::<f32>() else { continue };
+        match key.as_str() {
+            "count" => isl.count = v as u32,
+            "shapes" => isl.shape = IslandShape::ALL[pick(v, IslandShape::ALL.len())],
+            "paths" => isl.path = PathStyle::ALL[pick(v, PathStyle::ALL.len())],
+            "gap" => isl.gap = v,
+            "rise" => isl.rise = v,
+            "width" => isl.width = v,
+            "style" => ter.style = TerrainStyle::ALL[pick(v, TerrainStyle::ALL.len())],
+            "height" => ter.height = v,
+            "water" => ter.water = v,
+            "trees" => {
+                ter.trees = v;
+                isl.trees = v;
+            }
+            "extent" => {
+                ter.size = v;
+                city.size = v;
+            }
+            "layout" => city.layout = CityLayout::ALL[pick(v, CityLayout::ALL.len())],
+            "block" => city.block = v,
+            "over" => city.overpasses = v as u32,
+            "under" => city.underpasses = v as u32,
+            "tall" => city.height = v,
+            _ => {}
+        }
+    }
     player.mode = match shot.get("mode") {
         Some("fly") => MoveMode::Fly,
         Some("noclip") => MoveMode::Noclip,
@@ -171,7 +215,7 @@ fn shoot(
     mut shot: ResMut<Shot>,
     mut player: ResMut<Player>,
     mut game: ResMut<GameState>,
-    current: Option<Res<CurrentMaze>>,
+    current: Option<Res<CurrentWorld>>,
     diagnostics: Res<DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -181,18 +225,17 @@ fn shoot(
     if shot.frame == 2
         && let Some(current) = &current
     {
-        let geo = &current.maze.geo;
-        let centre = (geo.min + geo.max) / 2.0;
-        let extent = geo.max - geo.min;
+        let (lo, hi) = current.bounds();
+        let centre = (lo + hi) / 2.0;
+        let extent = hi - lo;
         match shot.get("view") {
             Some("outside") => {
                 player.set_mode(MoveMode::Noclip);
-                player.pos = geo.max + extent * Vec3::new(0.35, 0.6, 0.35) + Vec3::splat(4.0);
+                player.pos = hi + extent * Vec3::new(0.35, 0.6, 0.35) + Vec3::splat(4.0);
                 look_at(&mut player, centre);
             }
             Some("goal") => {
-                let goal = current.maze.goal;
-                let eye = current.cell_eye(goal);
+                let eye = current.cell_eye(current.goal());
                 player.place(eye, Vec3::NEG_Z);
             }
             Some("top") => {
@@ -228,9 +271,7 @@ fn shoot(
     );
     if shot.frame == shoot_at {
         let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
-        let (cells, tris, ms) = current
-            .as_ref()
-            .map_or((0, 0, 0.0), |c| (c.maze.geo.cells.len(), c.triangles, c.generation_ms));
+        let (cells, tris, ms) = current.as_ref().map_or((0, 0, 0.0), |c| (c.cell_count(), c.triangles, c.generation_ms));
         info!(
             "screenshot: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} mode {:?} cells {cells} tris {tris} \
              gen {ms:.0} ms stuck {:.1} error {:?}",

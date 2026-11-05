@@ -86,24 +86,10 @@ pub struct Maze {
 impl Maze {
     pub fn generate(geo: Geometry, algorithm: Algorithm, braid: f32, seed: u64) -> Maze {
         let n = geo.cells.len();
-        let mut adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
-        for (li, l) in geo.links.iter().enumerate() {
-            adj[l.cells[0] as usize].push((li as u32, l.cells[1]));
-            adj[l.cells[1] as usize].push((li as u32, l.cells[0]));
-        }
+        let links: Vec<[u32; 2]> = geo.links.iter().map(|l| l.cells).collect();
+        let adj = adjacency(n, &links);
         let mut rng = Rng::new(seed);
-        let mut open = vec![false; geo.links.len()];
-        if n > 0 {
-            match algorithm {
-                Algorithm::Backtracker => growing_tree(&adj, &mut open, &mut rng, 1.0),
-                Algorithm::GrowingTree => growing_tree(&adj, &mut open, &mut rng, 0.5),
-                Algorithm::Prim => prim(&adj, &mut open, &mut rng),
-                Algorithm::Kruskal => kruskal(&geo, &mut open, &mut rng),
-                Algorithm::Wilson => wilson(&adj, &mut open, &mut rng),
-                Algorithm::HuntAndKill => hunt_and_kill(&adj, &mut open, &mut rng),
-            }
-            braid_dead_ends(&adj, &mut open, &mut rng, braid);
-        }
+        let open = carve(&adj, &links, algorithm, braid, &mut rng);
 
         // Start in the lowest corner; the goal is the cell farthest away.
         let start = (0..n)
@@ -178,6 +164,35 @@ impl Maze {
     }
 }
 
+/// Per node of a graph given by its links: (link, neighbour) pairs.
+pub fn adjacency(n: usize, links: &[[u32; 2]]) -> Vec<Vec<(u32, u32)>> {
+    let mut adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n];
+    for (li, [a, b]) in links.iter().enumerate() {
+        adj[*a as usize].push((li as u32, *b));
+        adj[*b as usize].push((li as u32, *a));
+    }
+    adj
+}
+
+/// Which links of a graph get a passage: a spanning tree grown by
+/// `algorithm`, then a fraction `braid` of its dead ends joined into loops.
+pub fn carve(adj: &[Vec<(u32, u32)>], links: &[[u32; 2]], algorithm: Algorithm, braid: f32, rng: &mut Rng) -> Vec<bool> {
+    let mut open = vec![false; links.len()];
+    if adj.is_empty() {
+        return open;
+    }
+    match algorithm {
+        Algorithm::Backtracker => growing_tree(adj, &mut open, rng, 1.0),
+        Algorithm::GrowingTree => growing_tree(adj, &mut open, rng, 0.5),
+        Algorithm::Prim => prim(adj, &mut open, rng),
+        Algorithm::Kruskal => kruskal(adj.len(), links, &mut open, rng),
+        Algorithm::Wilson => wilson(adj, &mut open, rng),
+        Algorithm::HuntAndKill => hunt_and_kill(adj, &mut open, rng),
+    }
+    braid_dead_ends(adj, &mut open, rng, braid);
+    open
+}
+
 /// Growing tree: `newest` = probability of extending from the newest cell
 /// (1.0 = recursive backtracker), otherwise from a random cell in the list.
 fn growing_tree(adj: &[Vec<(u32, u32)>], open: &mut [bool], rng: &mut Rng, newest: f32) {
@@ -221,7 +236,7 @@ fn prim(adj: &[Vec<(u32, u32)>], open: &mut [bool], rng: &mut Rng) {
     }
 }
 
-fn kruskal(geo: &Geometry, open: &mut [bool], rng: &mut Rng) {
+fn kruskal(n: usize, links: &[[u32; 2]], open: &mut [bool], rng: &mut Rng) {
     fn find(p: &mut [u32], mut x: u32) -> u32 {
         while p[x as usize] != x {
             p[x as usize] = p[p[x as usize] as usize];
@@ -229,11 +244,11 @@ fn kruskal(geo: &Geometry, open: &mut [bool], rng: &mut Rng) {
         }
         x
     }
-    let mut parent: Vec<u32> = (0..geo.cells.len() as u32).collect();
-    let mut order: Vec<usize> = (0..geo.links.len()).collect();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    let mut order: Vec<usize> = (0..links.len()).collect();
     rng.shuffle(&mut order);
     for li in order {
-        let [a, b] = geo.links[li].cells;
+        let [a, b] = links[li];
         let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
         if ra != rb {
             parent[ra as usize] = rb;

@@ -1,5 +1,6 @@
 //! Maze generator on tilings of regular polygons (2D) and honeycombs of
-//! polyhedra (3D), explored in first person.
+//! polyhedra (3D), plus procedural worlds (floating islands, terrain,
+//! cities), explored in first person.
 
 mod build;
 mod collision;
@@ -8,6 +9,7 @@ mod geometry;
 mod maze;
 mod mesher;
 mod player;
+mod procedural;
 mod textures;
 mod ui;
 
@@ -24,6 +26,7 @@ use collision::CollisionWorld;
 use geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling};
 use maze::{Algorithm, Maze};
 use player::{EYE, HALF, MoveMode, Player, PlayerPlugin, PlayerSet, RADIUS};
+use procedural::{MAT_COUNT, Mat, ProcSettings};
 
 fn main() {
     App::new()
@@ -61,8 +64,17 @@ fn main() {
 // ---------------------------------------------------------------------------
 // Resources
 
+/// Top-level kind of generator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Category {
+    #[default]
+    Maze,
+    Procedural,
+}
+
 #[derive(Resource, Clone, PartialEq, Debug)]
 pub struct MazeSettings {
+    pub category: Category,
     pub dim: Dim,
     pub tiling: Tiling,
     pub honeycomb: Honeycomb,
@@ -81,11 +93,13 @@ pub struct MazeSettings {
     /// Probability of removing each dead end (adds loops).
     pub braid: f32,
     pub seed: u64,
+    pub procedural: ProcSettings,
 }
 
 impl Default for MazeSettings {
     fn default() -> Self {
         Self {
+            category: Category::Maze,
             dim: Dim::Two,
             tiling: Tiling::Hexagonal,
             honeycomb: Honeycomb::default(),
@@ -100,6 +114,7 @@ impl Default for MazeSettings {
             algorithm: Algorithm::Backtracker,
             braid: 0.0,
             seed: random_seed(),
+            procedural: ProcSettings::default(),
         }
     }
 }
@@ -136,16 +151,17 @@ impl MazeSettings {
         }
     }
 
-    pub fn shape_name(&self) -> &'static str {
-        match self.dim {
-            Dim::Two => self.tiling.name(),
-            Dim::Three => self.honeycomb.name(),
+    pub fn shape_name(&self) -> String {
+        match (self.category, self.dim) {
+            (Category::Procedural, _) => self.procedural.name(),
+            (Category::Maze, Dim::Two) => self.tiling.name().to_string(),
+            (Category::Maze, Dim::Three) => self.honeycomb.name().to_string(),
         }
     }
 
     /// Enclosed mazes get a dark, foggy look; open ones a sky.
     pub fn enclosed(&self) -> bool {
-        self.dim == Dim::Three || self.ceiling
+        self.category == Category::Maze && (self.dim == Dim::Three || self.ceiling)
     }
 }
 
@@ -205,37 +221,87 @@ impl GameState {
     }
 }
 
-/// The maze currently in the world.
+/// What the current world was generated as.
+pub enum Level {
+    Maze {
+        maze: Maze,
+        build: BuildParams,
+        /// Convex polygons before and after merging coplanar neighbours.
+        polygons: (usize, usize),
+    },
+    Procedural(Box<procedural::World>),
+}
+
+/// The world currently loaded. Mazes and procedural worlds look alike from
+/// outside: cells (for procedural worlds, the nodes of their navigation
+/// graph) with a start, a goal and routes between them.
 #[derive(Resource)]
-pub struct CurrentMaze {
-    pub maze: Maze,
-    pub build: BuildParams,
+pub struct CurrentWorld {
+    pub level: Level,
     pub settings: MazeSettings,
     pub generation_ms: f32,
     /// Rendered triangles and vertices.
     pub triangles: usize,
     pub vertices: usize,
-    /// Convex polygons before and after merging coplanar neighbours.
-    pub polygons: (usize, usize),
 }
 
-impl CurrentMaze {
-    /// Where to put the player's eye when spawning in a cell.
-    pub fn cell_eye(&self, cell: u32) -> Vec3 {
-        let c = self.maze.geo.cells[cell as usize].center;
-        match self.maze.geo.dim {
-            Dim::Two => Vec3::new(c.x, HALF + RADIUS + EYE + 0.02, c.z),
-            Dim::Three => c,
+/// Eye height of a player standing on the ground.
+const STAND: f32 = HALF + RADIUS + EYE + 0.02;
+
+impl CurrentWorld {
+    pub fn maze(&self) -> Option<&Maze> {
+        match &self.level {
+            Level::Maze { maze, .. } => Some(maze),
+            Level::Procedural(_) => None,
         }
     }
 
-    /// Horizontal direction of the first passage out of the start cell.
+    pub fn cell_count(&self) -> usize {
+        match &self.level {
+            Level::Maze { maze, .. } => maze.geo.cells.len(),
+            Level::Procedural(w) => w.nav.nodes.len(),
+        }
+    }
+
+    pub fn start(&self) -> u32 {
+        match &self.level {
+            Level::Maze { maze, .. } => maze.start,
+            Level::Procedural(w) => w.start,
+        }
+    }
+
+    pub fn goal(&self) -> u32 {
+        match &self.level {
+            Level::Maze { maze, .. } => maze.goal,
+            Level::Procedural(w) => w.goal,
+        }
+    }
+
+    /// Where to put the player's eye when spawning in a cell.
+    pub fn cell_eye(&self, cell: u32) -> Vec3 {
+        match &self.level {
+            Level::Maze { maze, .. } => {
+                let c = maze.geo.cells[cell as usize].center;
+                match maze.geo.dim {
+                    Dim::Two => Vec3::new(c.x, STAND, c.z),
+                    Dim::Three => c,
+                }
+            }
+            Level::Procedural(w) => w.nav.nodes[cell as usize] + Vec3::Y * STAND,
+        }
+    }
+
+    /// Horizontal direction of the way out of the start cell.
     pub fn start_facing(&self) -> Vec3 {
-        let s = self.maze.start as usize;
-        let cells = &self.maze.geo.cells;
-        self.maze.adj[s]
+        let maze = match &self.level {
+            Level::Maze { maze, .. } => maze,
+            Level::Procedural(w) => return w.facing,
+        };
+        let s = maze.start as usize;
+        let cells = &maze.geo.cells;
+        maze.adj[s]
             .iter()
-            .filter(|(l, _)| self.maze.open[*l as usize])
+            .filter(|(l, _)| maze.open[*l as usize])
             .map(|(_, nb)| cells[*nb as usize].center - cells[s].center)
             .max_by(|a, b| {
                 let h = |v: &Vec3| Vec2::new(v.x, v.z).length() - v.y.abs();
@@ -245,10 +311,126 @@ impl CurrentMaze {
     }
 
     pub fn goal_position(&self) -> Vec3 {
-        let c = self.maze.geo.cells[self.maze.goal as usize].center;
-        match self.maze.geo.dim {
-            Dim::Two => Vec3::new(c.x, 1.3, c.z),
-            Dim::Three => c,
+        match &self.level {
+            Level::Maze { maze, .. } => {
+                let c = maze.geo.cells[maze.goal as usize].center;
+                match maze.geo.dim {
+                    Dim::Two => Vec3::new(c.x, 1.3, c.z),
+                    Dim::Three => c,
+                }
+            }
+            Level::Procedural(w) => w.nav.nodes[w.goal as usize] + Vec3::Y * 1.3,
+        }
+    }
+
+    /// Box around the playable part of the world.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        match &self.level {
+            Level::Maze { maze, build, .. } => {
+                let geo = &maze.geo;
+                let mut hi = geo.max;
+                if geo.dim == Dim::Two {
+                    hi.y = build.wall_height;
+                }
+                (geo.min, hi)
+            }
+            Level::Procedural(w) => (w.min, w.max),
+        }
+    }
+
+    /// The cell `pos` is in, given the one it was in before.
+    pub fn locate(&self, pos: Vec3, prev: Option<u32>) -> Option<u32> {
+        let maze = match &self.level {
+            Level::Maze { maze, .. } => maze,
+            Level::Procedural(w) => return w.nav.nearest(pos),
+        };
+        let geo = &maze.geo;
+        let inside = |c: u32| (c as usize) < geo.cells.len() && geo.cell_contains(c as usize, pos, 1e-3);
+        let mut cell = prev.filter(|c| inside(*c));
+        if cell.is_none()
+            && let Some(prev) = prev
+            && (prev as usize) < geo.cells.len()
+        {
+            cell = maze.adj[prev as usize].iter().map(|(_, nb)| *nb).find(|nb| inside(*nb));
+        }
+        let (mut lo, mut hi) = (geo.min - Vec3::splat(geo.cell_size), geo.max + Vec3::splat(geo.cell_size));
+        if geo.dim == Dim::Two {
+            // 2D cells are infinitely tall prisms.
+            lo.y = f32::NEG_INFINITY;
+            hi.y = f32::INFINITY;
+        }
+        if cell.is_none() && pos.cmpge(lo).all() && pos.cmple(hi).all() {
+            cell = build::locate(geo, pos).map(|c| c as u32);
+        }
+        cell
+    }
+
+    /// Cells from `from` to the goal.
+    pub fn path_to_goal(&self, from: u32) -> Vec<u32> {
+        match &self.level {
+            Level::Maze { maze, .. } => maze.path(from, maze.goal),
+            Level::Procedural(w) => w.nav.path(from, w.goal),
+        }
+    }
+
+    /// Points to draw a path of cells through, just above the ground.
+    pub fn route_points(&self, path: &[u32]) -> Vec<Vec3> {
+        let maze = match &self.level {
+            Level::Maze { maze, .. } => maze,
+            Level::Procedural(w) => return w.nav.route_points(path).into_iter().map(|p| p + Vec3::Y * 0.3).collect(),
+        };
+        let lift = if maze.geo.dim == Dim::Two { Vec3::Y * 0.12 } else { Vec3::ZERO };
+        let cells = &maze.geo.cells;
+        let mut pts = Vec::with_capacity(path.len() * 2);
+        for w in path.windows(2) {
+            pts.push(cells[w[0] as usize].center + lift);
+            if let Some(l) = maze.link_between(w[0], w[1]) {
+                pts.push(maze.geo.links[l as usize].point + lift);
+            }
+        }
+        if let Some(last) = path.last() {
+            pts.push(cells[*last as usize].center + lift);
+        }
+        pts
+    }
+
+    /// Is `pos` in open space rather than inside something solid?
+    pub fn is_open_space(&self, pos: Vec3, world: &mut CollisionWorld, scratch: &mut Vec<u32>) -> bool {
+        match &self.level {
+            Level::Maze { maze, build, .. } => build::is_open_space(maze, build, pos),
+            Level::Procedural(_) => !world.inside_solid(pos, scratch),
+        }
+    }
+
+    /// Below this height the player has fallen off the world.
+    pub fn fall_limit(&self) -> f32 {
+        self.bounds().0.y - 40.0
+    }
+
+    pub fn at_goal(&self, pos: Vec3, cell: Option<u32>) -> bool {
+        match &self.level {
+            Level::Maze { maze, .. } => cell == Some(maze.goal),
+            Level::Procedural(_) => {
+                let g = self.goal_position();
+                Vec2::new(pos.x - g.x, pos.z - g.z).length() < 2.5 && (pos.y - g.y).abs() < 2.5
+            }
+        }
+    }
+
+    /// Where to bring the player back after a fall: the start of a maze, or
+    /// the last place stood on in a procedural world.
+    pub fn respawn_cell(&self, tracker: &CellTracker) -> u32 {
+        match &self.level {
+            Level::Maze { maze, .. } => maze.start,
+            Level::Procedural(w) => tracker.safe.unwrap_or(w.start),
+        }
+    }
+
+    /// How long the shortest way from start to goal is.
+    pub fn route_text(&self) -> String {
+        match &self.level {
+            Level::Maze { maze, .. } => format!("{} cells", maze.solution.len().saturating_sub(1)),
+            Level::Procedural(w) => format!("{:.0} m", w.route),
         }
     }
 }
@@ -258,12 +440,16 @@ impl CurrentMaze {
 pub struct CellTracker {
     pub cell: Option<u32>,
     pub path: Vec<u32>,
+    /// The last cell the player stood on.
+    pub safe: Option<u32>,
 }
 
 #[derive(Resource)]
 pub struct MazeAssets {
     /// Indexed by [`build::Surface`].
     pub surfaces: [Handle<StandardMaterial>; 3],
+    /// Indexed by [`procedural::Mat`].
+    pub procedural: [Handle<StandardMaterial>; MAT_COUNT],
     pub goal_mesh: Handle<Mesh>,
     pub goal_material: Handle<StandardMaterial>,
     pub beacon_mesh: Handle<Mesh>,
@@ -303,10 +489,21 @@ fn setup(
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
     mut gizmo_store: ResMut<GizmoConfigStore>,
     player_settings: Res<PlayerSettings>,
 ) {
     let tex = textures::load(&asset_server);
+    let drawn = textures::generate(&mut images);
+    let water = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.16, 0.42, 0.58, 0.62),
+        alpha_mode: AlphaMode::Blend,
+        perceptual_roughness: 0.08,
+        reflectance: 0.6,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
     let mut surface = |t: &Handle<Image>| {
         materials.add(StandardMaterial {
             base_color_texture: Some(t.clone()),
@@ -316,8 +513,18 @@ fn setup(
         })
     };
     let surfaces = [surface(&tex.floor), surface(&tex.wall), surface(&tex.ceiling)];
+    let procedural = Mat::ALL.map(|m| match m {
+        Mat::Plain => surface(&tex.ceiling),
+        Mat::Stone => surface(&tex.floor),
+        Mat::Brick => surface(&tex.wall),
+        Mat::Office => surface(&drawn.office),
+        Mat::Flats => surface(&drawn.flats),
+        Mat::Planks => surface(&drawn.planks),
+        Mat::Water => water.clone(),
+    });
     let assets = MazeAssets {
         surfaces,
+        procedural,
         goal_mesh: meshes.add(Sphere::new(0.45).mesh().ico(3).expect("valid icosphere")),
         goal_material: materials.add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.8, 0.25),
@@ -343,6 +550,9 @@ fn setup(
             Projection::Perspective(PerspectiveProjection {
                 fov: player_settings.fov.to_radians(),
                 near: 0.03,
+                // Only used for culling (the projection has no far plane);
+                // procedural worlds can be a few kilometres across.
+                far: 6000.0,
                 ..default()
             }),
             DistanceFog::default(),
@@ -365,6 +575,41 @@ fn setup(
     config.line.width = 4.0;
 }
 
+/// A world ready to spawn: what it is, its meshes with their materials, its
+/// collision triangles and the broad-phase cell size for them.
+type Built = (Level, Vec<(build::MeshBuf, Handle<StandardMaterial>)>, Vec<[Vec3; 3]>, f32);
+
+fn build_maze(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
+    let geo = geometry::generate(&settings.gen_params());
+    // Tiny boxes can catch no cell centres at all, or only cells that don't
+    // touch (e.g. one level of tetrahedra + octahedra keeps just octahedra).
+    if geo.cells.len() < 2 {
+        return Err(format!(
+            "Only {} connected cell{} fit in that box. Make the maze bigger \
+             (some 3D shapes need at least two levels).",
+            geo.cells.len(),
+            if geo.cells.len() == 1 { "" } else { "s" },
+        ));
+    }
+    let maze = Maze::generate(geo, settings.algorithm, settings.braid, settings.seed);
+    let bp = settings.build_params();
+    let built = build::build(&maze, &bp);
+    let polygons = built.polygons;
+    debug!("maze mesh: {} -> {} polygons ({} without a shading band)", polygons.0, polygons.1, built.unbanded);
+    let surfaces = built.surfaces.into_iter().zip(assets.surfaces.iter().cloned()).collect();
+    let cell = (settings.cell_size() * 0.5).max(1.0);
+    Ok((Level::Maze { maze, build: bp, polygons }, surfaces, built.collision, cell))
+}
+
+fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
+    let mut world = procedural::generate(&settings.procedural, settings.seed)?;
+    let meshes = std::mem::take(&mut world.meshes);
+    let collision = std::mem::take(&mut world.collision);
+    let cell = world.cell;
+    let surfaces = meshes.into_iter().zip(assets.procedural.iter().cloned()).collect();
+    Ok((Level::Procedural(Box::new(world)), surfaces, collision, cell))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn regenerate(
     mut commands: Commands,
@@ -385,49 +630,38 @@ fn regenerate(
     }
     game.regenerate = false;
     let t0 = Instant::now();
-    let geo = geometry::generate(&settings.gen_params());
-    // Tiny boxes can catch no cell centres at all, or only cells that don't
-    // touch (e.g. one level of tetrahedra + octahedra keeps just octahedra).
-    if geo.cells.len() < 2 {
-        game.error = Some(format!(
-            "Only {} connected cell{} fit in that box. Make the maze bigger \
-             (some 3D shapes need at least two levels).",
-            geo.cells.len(),
-            if geo.cells.len() == 1 { "" } else { "s" },
-        ));
-        game.menu_open = true;
-        return;
-    }
+    let built = match settings.category {
+        Category::Maze => build_maze(&settings, &assets),
+        Category::Procedural => build_procedural(&settings, &assets),
+    };
+    let (level, surfaces, collision, cell) = match built {
+        Ok(built) => built,
+        Err(error) => {
+            game.error = Some(error);
+            game.menu_open = true;
+            return;
+        }
+    };
     game.error = None;
-    let maze = Maze::generate(geo, settings.algorithm, settings.braid, settings.seed);
-    let bp = settings.build_params();
-    let built = build::build(&maze, &bp);
-    let triangles = built.surfaces.iter().map(|b| b.indices.len() / 3).sum();
-    let vertices = built.surfaces.iter().map(|b| b.positions.len()).sum();
-    let polygons = built.polygons;
-    debug!(
-        "maze mesh: {} -> {} polygons ({} without a shading band), {triangles} triangles, {vertices} vertices",
-        polygons.0, polygons.1, built.unbanded
-    );
+    let triangles = surfaces.iter().map(|(b, _)| b.indices.len() / 3).sum();
+    let vertices = surfaces.iter().map(|(b, _)| b.positions.len()).sum();
 
     for e in &old {
         commands.entity(e).despawn();
     }
-    for (i, buf) in built.surfaces.into_iter().enumerate() {
+    for (buf, material) in surfaces {
         if !buf.indices.is_empty() {
-            commands.spawn((MazeEntity, Mesh3d(meshes.add(buf.into_mesh())), MeshMaterial3d(assets.surfaces[i].clone())));
+            commands.spawn((MazeEntity, Mesh3d(meshes.add(buf.into_mesh())), MeshMaterial3d(material)));
         }
     }
-    commands.insert_resource(CollisionWorld::new(built.collision, (settings.cell_size() * 0.5).max(1.0)));
+    commands.insert_resource(CollisionWorld::new(collision, cell));
 
-    let current = CurrentMaze {
-        maze,
-        build: bp,
+    let current = CurrentWorld {
+        level,
         settings: settings.clone(),
         generation_ms: t0.elapsed().as_secs_f32() * 1000.0,
         triangles,
         vertices,
-        polygons,
     };
     let goal = current.goal_position();
     commands.spawn((
@@ -448,19 +682,23 @@ fn regenerate(
         )],
     ));
     if !settings.enclosed() {
-        // A beam of light marking the goal from anywhere in an open maze.
-        let height = 120.0;
+        // A beam of light marking the goal from anywhere in an open world,
+        // reaching well above everything else.
+        let base = goal.y - 1.3;
+        let height = (current.bounds().1.y - base + 60.0).max(120.0);
         commands.spawn((
             MazeEntity,
             Mesh3d(assets.beacon_mesh.clone()),
             MeshMaterial3d(assets.beacon_material.clone()),
-            Transform::from_translation(Vec3::new(goal.x, height / 2.0, goal.z)).with_scale(Vec3::new(1.0, height, 1.0)),
+            Transform::from_translation(Vec3::new(goal.x, base + height / 2.0, goal.z))
+                .with_scale(Vec3::new(1.0, height, 1.0)),
         ));
     }
 
-    player.place(current.cell_eye(current.maze.start), current.start_facing());
+    player.place(current.cell_eye(current.start()), current.start_facing());
     tracker.cell = None;
     tracker.path.clear();
+    tracker.safe = None;
     game.won = None;
     game.win_dialog = false;
     game.elapsed = 0.0;
@@ -521,31 +759,15 @@ fn global_keys(
     }
 }
 
-fn track_cell(player: Res<Player>, current: Option<Res<CurrentMaze>>, mut tracker: ResMut<CellTracker>) {
+fn track_cell(player: Res<Player>, current: Option<Res<CurrentWorld>>, mut tracker: ResMut<CellTracker>) {
     let Some(current) = current else { return };
-    let maze = &current.maze;
-    let geo = &maze.geo;
-    let pos = player.pos;
-    let inside = |c: u32| (c as usize) < geo.cells.len() && geo.cell_contains(c as usize, pos, 1e-3);
-    let mut cell = tracker.cell.filter(|c| inside(*c));
-    if cell.is_none()
-        && let Some(prev) = tracker.cell
-        && (prev as usize) < geo.cells.len()
-    {
-        cell = maze.adj[prev as usize].iter().map(|(_, nb)| *nb).find(|nb| inside(*nb));
-    }
-    let (mut lo, mut hi) = (geo.min - Vec3::splat(geo.cell_size), geo.max + Vec3::splat(geo.cell_size));
-    if geo.dim == Dim::Two {
-        // 2D cells are infinitely tall prisms.
-        lo.y = f32::NEG_INFINITY;
-        hi.y = f32::INFINITY;
-    }
-    if cell.is_none() && pos.cmpge(lo).all() && pos.cmple(hi).all() {
-        cell = build::locate(geo, pos).map(|c| c as u32);
-    }
+    let cell = current.locate(player.pos, tracker.cell);
     if cell != tracker.cell || (tracker.path.is_empty() && cell.is_some()) {
         tracker.cell = cell;
-        tracker.path = cell.map(|c| maze.path(c, maze.goal)).unwrap_or_default();
+        tracker.path = cell.map(|c| current.path_to_goal(c)).unwrap_or_default();
+    }
+    if player.grounded && cell.is_some() {
+        tracker.safe = cell;
     }
 }
 
@@ -554,7 +776,7 @@ fn game_clock(
     mut game: ResMut<GameState>,
     tracker: Res<CellTracker>,
     player: Res<Player>,
-    current: Option<Res<CurrentMaze>>,
+    current: Option<Res<CurrentWorld>>,
 ) {
     let Some(current) = current else { return };
     if !game.playing() || game.won.is_some() {
@@ -567,7 +789,7 @@ fn game_clock(
     if game.show_path {
         game.used_hints = true;
     }
-    if tracker.cell == Some(current.maze.goal) {
+    if current.at_goal(player.pos, tracker.cell) {
         game.won = Some(game.elapsed);
         game.win_dialog = true;
     }
@@ -586,22 +808,11 @@ fn draw_paths(
     game: Res<GameState>,
     tracker: Res<CellTracker>,
     player: Res<Player>,
-    current: Option<Res<CurrentMaze>>,
+    current: Option<Res<CurrentWorld>>,
 ) {
     let Some(current) = current else { return };
-    let maze = &current.maze;
-    let lift = if maze.geo.dim == Dim::Two { Vec3::Y * 0.12 } else { Vec3::ZERO };
     if game.show_path && tracker.path.len() > 1 {
-        let cells = &maze.geo.cells;
-        let mut pts = Vec::with_capacity(tracker.path.len() * 2);
-        for w in tracker.path.windows(2) {
-            pts.push(cells[w[0] as usize].center + lift);
-            if let Some(l) = maze.link_between(w[0], w[1]) {
-                pts.push(maze.geo.links[l as usize].point + lift);
-            }
-        }
-        pts.push(cells[*tracker.path.last().unwrap() as usize].center + lift);
-        gizmos.linestrip(pts, Color::srgb(1.0, 0.25, 0.85));
+        gizmos.linestrip(current.route_points(&tracker.path), Color::srgb(1.0, 0.25, 0.85));
     }
     if game.show_trail && !player.trail.is_empty() {
         gizmos.linestrip(player.trail.iter().copied(), Color::srgb(1.0, 0.85, 0.2));
@@ -646,19 +857,15 @@ fn apply_fov(settings: Res<PlayerSettings>, mut cameras: Query<&mut Projection, 
 
 /// Dungeon fog inside enclosed mazes, light haze over open ones; either way
 /// it thins out as you noclip away from the maze so you can see its shape.
-fn update_fog(player: Res<Player>, current: Option<Res<CurrentMaze>>, mut fog: Query<&mut DistanceFog>) {
+fn update_fog(player: Res<Player>, current: Option<Res<CurrentWorld>>, mut fog: Query<&mut DistanceFog>) {
     let Some(current) = current else { return };
-    let geo = &current.maze.geo;
-    let mut hi = geo.max;
-    if geo.dim == Dim::Two {
-        hi.y = current.build.wall_height;
-    }
+    let (lo, hi) = current.bounds();
     let eye = player.eye();
-    let outside = (geo.min - eye).max(eye - hi).max(Vec3::ZERO).length();
+    let outside = (lo - eye).max(eye - hi).max(Vec3::ZERO).length();
     let (start, end) = if current.settings.enclosed() {
         (10.0, 60.0)
     } else {
-        (50.0, ((hi - geo.min).length() * 1.5).max(220.0))
+        (50.0, ((hi - lo).length() * 1.5).max(220.0))
     };
     for mut f in &mut fog {
         f.falloff = FogFalloff::Linear { start: start + outside, end: end + outside * 2.5 };
