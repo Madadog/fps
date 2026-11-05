@@ -6,6 +6,11 @@
 //! turns towards where you press no faster than its turn time allows, at
 //! speed no tighter than its turn radius, and runs the way it faces,
 //! speeding up and braking at their own rates.
+//!
+//! With the surfboard on, holding Ctrl rides it: it floats over the ground
+//! on a springy hover, fast and gliding with little friction, and looking up
+//! or down while going forwards lifts or lowers it a little. Jumping again
+//! in mid-air (on the board or not) dashes the way the body faces.
 
 use std::f32::consts::{PI, TAU};
 
@@ -29,8 +34,8 @@ pub const GROUND_Y: f32 = 0.5;
 /// spawns are aimed from there too: over the head, so the body isn't in the
 /// way of the crosshair.
 const PIVOT: f32 = 0.4;
-/// Walking pace (Ctrl), as a share of the walking speed setting (which is a
-/// run for these legs).
+/// Walking pace (C, or Ctrl with the surfboard off), as a share of the
+/// walking speed setting (which is a run for these legs).
 const STROLL: f32 = 0.3;
 /// How long the body keeps facing where the camera looks after a shot (third
 /// person, standing still).
@@ -40,6 +45,20 @@ pub const AIM_HOLD: f32 = 0.6;
 const LEAN: f32 = 0.5;
 /// Share of the acceleration left for steering in the air.
 const AIR: f32 = 0.4;
+/// The surfboard with Shift held: this much faster, and quicker to get there.
+const BOOST: f32 = 1.3;
+/// The hover's damping, as a share of what would stop it bouncing at all:
+/// soft springing back, firm when pressed towards the ground (to catch
+/// landings).
+const HOVER_DAMPING: f32 = 0.3;
+const HOVER_SQUASH: f32 = 0.8;
+/// How quickly the board's lift follows looking up and down (1/s).
+const LIFT_RATE: f32 = 4.0;
+/// Where the hover looks for the ground under the board: the middle, towards
+/// its ends and its sides (x right, z back, from the body's middle; all within
+/// the body, so never from inside a wall).
+const HOVER_RAYS: [Vec2; 5] =
+    [Vec2::ZERO, Vec2::new(0.0, -0.3), Vec2::new(0.0, 0.3), Vec2::new(-0.2, 0.0), Vec2::new(0.2, 0.0)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MoveMode {
@@ -103,6 +122,20 @@ pub struct Player {
     pub boom: f32,
     /// Time left facing where the camera looks, after a shot.
     pub aim_hold: f32,
+    /// On the surfboard, and how far it floats above the ground (None: out
+    /// of the hover's reach, or jumping off it).
+    pub riding: bool,
+    pub hover: Option<f32>,
+    /// Time left dashing, and which way.
+    pub dash: f32,
+    pub dash_dir: Vec3,
+    /// The dash hasn't been used since the last time on the ground (or on
+    /// the board's hover).
+    can_dash: bool,
+    /// Going up from a jump off the board: the hover lets go until the top.
+    hopping: bool,
+    /// How hard looking up or down lifts the board (m/s², eased).
+    lift: f32,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -148,6 +181,8 @@ impl Player {
         self.pos = if mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
         self.grounded = false;
         self.ground_body = None;
+        self.dash = 0.0;
+        self.hover = None;
     }
 
     /// Put the player at `eye`, looking horizontally along `facing`.
@@ -161,6 +196,9 @@ impl Player {
         self.pitch = 0.0;
         self.heading = self.yaw;
         self.turn = 0.0;
+        self.dash = 0.0;
+        self.hover = None;
+        self.hopping = false;
         self.trail.clear();
     }
 }
@@ -236,9 +274,14 @@ pub struct MoveInput {
     /// x: strafe right, y: forwards.
     pub dir: Vec2,
     pub sprint: bool,
+    /// Jump (held), or up when flying.
     pub up: bool,
     /// Down when flying, walking pace on foot.
     pub down: bool,
+    /// Jump pressed just now: in mid-air, with the surfboard on, a dash.
+    pub jump: bool,
+    /// Riding the surfboard.
+    pub board: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -273,11 +316,16 @@ fn movement(
     if pressed(&[KeyCode::KeyA, KeyCode::ArrowLeft]) {
         input.x -= 1.0;
     }
+    // With the surfboard on, Ctrl rides it (C still walks slowly).
+    let ctrl = pressed(&[KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let board = ctrl && settings.surfboard && player.mode == MoveMode::Walk;
     let input = MoveInput {
         dir: input,
         sprint: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
         up: keys.pressed(KeyCode::Space),
-        down: pressed(&[KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::KeyC]),
+        down: keys.pressed(KeyCode::KeyC) || (ctrl && !board),
+        jump: keys.just_pressed(KeyCode::Space),
+        board,
     };
     let p = &mut *player;
     step(p, &mut world, &settings, input, dt);
@@ -300,40 +348,70 @@ fn movement(
 
 /// One frame of movement in the player's current mode.
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
-    let MoveInput { dir: input, sprint, up, down } = input;
+    let MoveInput { dir: input, sprint, up, down, jump, board } = input;
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
     match p.mode {
         MoveMode::Walk => {
             let yaw = Quat::from_rotation_y(p.yaw);
             let speed = settings.walk_speed * if sprint { 1.8 } else if down { STROLL } else { 1.0 };
-            let wish = (yaw * Vec3::new(input.x, 0.0, -input.y)).normalize_or_zero() * speed;
+            let mut wish = (yaw * Vec3::new(input.x, 0.0, -input.y)).normalize_or_zero() * speed;
             let mut v = p.vel;
             let mut jumped = false;
-            // Third person steers the body; first person goes where it's
-            // pressed, quickly on the ground and slowly in the air.
-            let horiz = if p.third_person {
-                steer(p, settings, wish, dt)
-            } else {
-                p.heading = p.yaw;
-                p.turn = 0.0;
-                let rate = if p.grounded { 12.0 } else { 2.5 };
-                Vec3::new(v.x, 0.0, v.z).lerp(wish, 1.0 - (-rate * dt).exp())
-            };
-            if p.grounded {
-                let n = p.ground_normal;
-                if up {
-                    v = horiz + Vec3::Y * (2.0 * GRAVITY * settings.jump_height).sqrt();
-                    jumped = true;
-                } else {
-                    // Follow the slope, and lean into it to keep contact.
-                    let along = horiz - n * horiz.dot(n);
-                    v = along.normalize_or_zero() * horiz.length() - n * 2.0;
+            // Held up by the ground, or by the board's hover.
+            let held = p.grounded || (p.riding && p.hover.is_some());
+            p.can_dash |= held;
+            p.riding = board;
+            if !board {
+                (p.hover, p.hopping, p.lift) = (None, false, 0.0);
+            }
+            // Jumping again in mid-air: a dash the way the body faces.
+            if settings.surfboard && jump && !held && p.can_dash && p.dash <= 0.0 {
+                let facing = if p.third_person { p.heading } else { p.yaw };
+                p.dash = settings.dash_time;
+                p.dash_dir = Vec3::new(-facing.sin(), 0.0, -facing.cos());
+                (p.can_dash, p.hopping) = (false, false);
+            }
+            if p.dash > 0.0 {
+                // Straight along, gravity and all else on hold.
+                p.dash = (p.dash - dt).max(0.0);
+                v = p.dash_dir * settings.dash_speed;
+                wish = v;
+                p.hover = None;
+                if !p.third_person {
+                    p.heading = p.yaw;
                 }
+                p.turn = 0.0;
+            } else if board {
+                let boost = if sprint { BOOST } else { 1.0 };
+                wish = wish.normalize_or_zero() * settings.board_speed * boost;
+                (v, jumped) = ride(p, world, settings, wish, input.normalize_or_zero().y, boost, up, dt);
             } else {
-                v.x = horiz.x;
-                v.z = horiz.z;
-                v.y = (v.y - GRAVITY * dt).max(-60.0);
+                // Third person steers the body; first person goes where
+                // it's pressed, quickly on the ground and slowly in the air.
+                let horiz = if p.third_person {
+                    steer(p, settings, wish, dt)
+                } else {
+                    p.heading = p.yaw;
+                    p.turn = 0.0;
+                    let rate = if p.grounded { 12.0 } else { 2.5 };
+                    Vec3::new(v.x, 0.0, v.z).lerp(wish, 1.0 - (-rate * dt).exp())
+                };
+                if p.grounded {
+                    let n = p.ground_normal;
+                    if up {
+                        v = horiz + Vec3::Y * (2.0 * GRAVITY * settings.jump_height).sqrt();
+                        jumped = true;
+                    } else {
+                        // Follow the slope, and lean into it to keep contact.
+                        let along = horiz - n * horiz.dot(n);
+                        v = along.normalize_or_zero() * horiz.length() - n * 2.0;
+                    }
+                } else {
+                    v.x = horiz.x;
+                    v.z = horiz.z;
+                    v.y = (v.y - GRAVITY * dt).max(-60.0);
+                }
             }
             // Standing on a moving box: ride along with it (sideways; up and
             // down takes care of itself).
@@ -398,6 +476,7 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             p.grounded = false;
             p.ground_body = None;
             p.stuck_time = 0.0;
+            (p.riding, p.hover, p.dash) = (false, None, 0.0);
             // Seen from behind, facing the way it flies (else where the camera looks).
             let flat = Vec3::new(v.x, 0.0, v.z);
             if !p.third_person {
@@ -485,6 +564,120 @@ fn steer(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3
     along * forward + side
 }
 
+/// On the surfboard: the velocity after `dt` (and whether it jumped), given
+/// `wish` (which way, and how fast, the player asks to go), how much of the
+/// input is forwards and how much `boost` Shift gives.
+///
+/// It glides, slowing by a little friction, and thrusts where it's pressed
+/// up to the wished speed, but never brakes what's beyond it (from a dash or
+/// down a slope). Under it the hover pushes it away from the ground like a
+/// spring, along the ground's normal: so it holds the board at its height,
+/// takes the bumps, and slides down slopes. Looking up or down (beyond
+/// about 10°, full at 40°) while going forwards pushes it up or down too, by
+/// less than gravity, so it can only move so far from its height. In third
+/// person the board turns towards where it's pressed, in the turn time; it
+/// doesn't have to be going that way.
+#[allow(clippy::too_many_arguments)]
+fn ride(
+    p: &mut Player,
+    world: &mut CollisionWorld,
+    settings: &PlayerSettings,
+    wish: Vec3,
+    forward: f32,
+    boost: f32,
+    up: bool,
+    dt: f32,
+) -> (Vec3, bool) {
+    if p.third_person {
+        let toward = match wish != Vec3::ZERO {
+            true => Some((-wish.x).atan2(-wish.z)),
+            false => (p.aim_hold > 0.0).then_some(p.yaw),
+        };
+        match toward {
+            Some(yaw) => turn_towards(p, yaw, PI / settings.turn_time.max(0.01), dt),
+            None => p.turn = 0.0,
+        }
+    } else {
+        (p.heading, p.turn) = (p.yaw, 0.0);
+    }
+    let mut flat = Vec3::new(p.vel.x, 0.0, p.vel.z);
+    flat = flat.clamp_length_max((flat.length() - settings.board_friction * dt).max(0.0));
+    if let Some(dir) = wish.try_normalize() {
+        let target = dir * flat.dot(dir).max(wish.length());
+        flat += (target - flat).clamp_length_max(settings.board_thrust * boost * dt);
+    }
+    let mut v = Vec3::new(flat.x, p.vel.y, flat.z);
+    // Lift, coming on and off over a moment (all at once, it would throw
+    // the board out of the hover's reach).
+    let tilt = ((p.pitch.abs() - 0.2) / 0.5).clamp(0.0, 1.0).copysign(p.pitch);
+    let lift = settings.board_lift.clamp(0.0, 0.95) * GRAVITY * tilt * forward;
+    p.lift += (lift - p.lift) * (1.0 - (-LIFT_RATE * dt).exp());
+    let mut accel = Vec3::Y * (p.lift - GRAVITY);
+    // The spring holds it at its height, and runs out where it has pushed
+    // just as hard as gravity pulls.
+    let k = (TAU * settings.hover_bounce.max(0.05)).powi(2);
+    let reach = settings.hover_height.max(0.0) + GRAVITY / k;
+    if p.hopping && v.y <= 0.0 {
+        p.hopping = false;
+    }
+    p.hover = None;
+    let mut jumped = false;
+    if !p.hopping
+        && let Some(under) = under_board(world, p.pos, p.heading, reach)
+    {
+        if up {
+            v.y = v.y.max(0.0) + (2.0 * GRAVITY * settings.jump_height).sqrt();
+            (p.hopping, jumped) = (true, true);
+        } else {
+            p.hover = Some(under.gap);
+            let n = under.normal;
+            let into = v.dot(n);
+            let damping = if into < 0.0 { HOVER_SQUASH } else { HOVER_DAMPING };
+            let push = k * (reach - under.gap.max(0.0)) - 2.0 * damping * k.sqrt() * into;
+            accel += n * push.max(0.0);
+            // A cube under the board feels the weight, as if stood on.
+            if let Some(body) = under.body {
+                p.touches.push(Touch { body, point: under.point, normal: n, speed: 0.0 });
+            }
+        }
+    }
+    v += accel * dt;
+    v.y = v.y.max(-60.0);
+    (v, jumped)
+}
+
+/// The ground the board floats over.
+struct Under {
+    /// From the bottom of the body (where the board is) down to it.
+    gap: f32,
+    /// Facing up.
+    normal: Vec3,
+    /// Which cube it is, if one, and where.
+    body: Option<u32>,
+    point: Vec3,
+}
+
+/// The nearest ground under the board within `reach` of it (looking down
+/// from around the body, which faces `heading`); not walls or slopes too
+/// steep to stand on.
+fn under_board(world: &mut CollisionWorld, pos: Vec3, heading: f32, reach: f32) -> Option<Under> {
+    let turn = Quat::from_rotation_y(heading);
+    let length = HALF + RADIUS + reach;
+    let mut best: Option<Under> = None;
+    for at in HOVER_RAYS {
+        let from = pos + turn * Vec3::new(at.x, 0.0, at.y);
+        let to = from - Vec3::Y * length;
+        let Some(hit) = world.ray(from, to) else { continue };
+        // 2D floors are two-faced: the side seen from above.
+        let normal = if hit.normal.y < 0.0 { -hit.normal } else { hit.normal };
+        let gap = hit.t * length - (HALF + RADIUS);
+        if normal.y > GROUND_Y && best.as_ref().is_none_or(|b| gap < b.gap) {
+            best = Some(Under { gap, normal, body: hit.body, point: from.lerp(to, hit.t) });
+        }
+    }
+    best
+}
+
 /// Move with collisions in sub-steps no longer than half the radius, sliding
 /// along whatever we hit. Moving boxes count by how they move: one going
 /// away can be kept up with, one coming at us shoves us. Boxes get told how
@@ -565,6 +758,7 @@ pub fn boom(world: &mut CollisionWorld, pivot: Vec3, look: Quat, want: f32) -> f
 mod tests {
     use super::*;
     use crate::build::{BuildParams, build};
+    use crate::collision::Obb;
     use crate::geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling, generate};
     use crate::maze::{Algorithm, Maze};
     use crate::procedural::{self, CityLayout, CitySettings, IslandSettings, Kind, PathStyle, ProcSettings};
@@ -878,6 +1072,227 @@ mod tests {
         let up = Quat::from_euler(EulerRot::YXZ, 0.0, 1.2, 0.0);
         let room = boom(&mut world, pivot, up, 3.5);
         assert!(room < 1.5 / 1.2f32.sin() - 0.1, "camera {room:.2} m back, under the floor");
+    }
+
+    fn surfing() -> PlayerSettings {
+        PlayerSettings { surfboard: true, ..default() }
+    }
+
+    /// Run `frames` steps of `input`.
+    fn hold(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, frames: usize) {
+        for _ in 0..frames {
+            step(p, world, settings, input, DT);
+        }
+    }
+
+    /// Someone on the surfboard over [`floor_world`] at `(x, z)`, settled on
+    /// its hover, facing (and looking) along -z.
+    fn riding_at(world: &mut CollisionWorld, settings: &PlayerSettings, x: f32, z: f32) -> Player {
+        let mut p = Player { pos: Vec3::new(x, HALF + RADIUS + 0.01, z), ..default() };
+        hold(&mut p, world, settings, MoveInput { board: true, ..default() }, 400);
+        p
+    }
+
+    #[test]
+    fn the_surfboard_floats_at_its_height() {
+        // Brought out on the floor, it springs up to its height, bounces a
+        // little and settles there.
+        let mut world = floor_world(None);
+        for (hover_height, hover_bounce) in [(0.45, 1.1), (0.2, 2.5), (1.0, 0.6)] {
+            let settings = PlayerSettings { hover_height, hover_bounce, ..surfing() };
+            let p = riding_at(&mut world, &settings, 0.0, 0.0);
+            let gap = p.hover.expect("over the floor");
+            assert!((gap - hover_height).abs() < 0.01, "{hover_height} m at {hover_bounce} Hz: floats {gap:.3} m up");
+            assert!(p.vel.length() < 0.02 && !p.grounded, "{hover_height} m at {hover_bounce} Hz: still moving {}", p.vel);
+        }
+    }
+
+    #[test]
+    fn the_surfboard_rises_and_sinks_only_so_far() {
+        // Going forwards looking up, it floats higher; looking down, lower:
+        // by the lift over the hover's stiffness. Lifting as hard as it can,
+        // less than gravity, it may bounce out of the hover's reach, but not
+        // far, and comes back.
+        let mut world = floor_world(None);
+        for (pitch, board_lift) in [(0.8, 0.6), (-0.8, 0.6), (1.2, 0.95), (-0.15, 0.6)] {
+            let settings = PlayerSettings { board_lift, ..surfing() };
+            let mut p = riding_at(&mut world, &settings, 0.0, 70.0);
+            p.pitch = pitch;
+            let ahead = MoveInput { dir: Vec2::Y, board: true, ..default() };
+            let k = (TAU * settings.hover_bounce).powi(2);
+            let reach = settings.hover_height + GRAVITY / k;
+            let lift = if pitch.abs() > 0.7 { pitch.signum() * board_lift * GRAVITY } else { 0.0 };
+            let mut range = (f32::INFINITY, 0.0f32);
+            for _ in 0..600 {
+                step(&mut p, &mut world, &settings, ahead, DT);
+                let gap = p.pos.y - (HALF + RADIUS);
+                range = (range.0.min(gap), range.1.max(gap));
+            }
+            assert!(range.0 > 0.05 && range.1 < reach + 0.1, "pitch {pitch} lift {board_lift}: {range:.3?} m up");
+            let (gap, want) = (p.hover.unwrap_or_default(), settings.hover_height + lift / k);
+            assert!((gap - want).abs() < 0.02, "pitch {pitch} lift {board_lift}: floats {gap:.3} m up, not {want:.3}");
+        }
+    }
+
+    #[test]
+    fn landing_on_the_surfboard_is_soft() {
+        // Jumping off it, or dropping onto it from higher up, the hover
+        // catches the board before it hits the ground, and settles (a
+        // stiff, low hover only catches jumps).
+        let mut world = floor_world(None);
+        let (jump, both) = (&[None][..], &[None, Some(3.0)][..]);
+        for (hover_height, hover_bounce, drops) in [(0.45, 1.1, both), (0.2, 2.5, jump), (1.0, 0.6, both)] {
+            let settings = PlayerSettings { hover_height, hover_bounce, ..surfing() };
+            for &drop in drops {
+                let mut p = riding_at(&mut world, &settings, 0.0, 0.0);
+                let board = MoveInput { board: true, ..default() };
+                match drop {
+                    None => hold(&mut p, &mut world, &settings, MoveInput { up: true, jump: true, ..board }, 1),
+                    Some(h) => p.pos.y += h,
+                }
+                let mut lowest = f32::INFINITY;
+                for _ in 0..600 {
+                    hold(&mut p, &mut world, &settings, board, 1);
+                    lowest = lowest.min(p.pos.y - (HALF + RADIUS));
+                }
+                assert!(lowest > 0.0, "{hover_height} m at {hover_bounce} Hz, {drop:?}: hit the ground");
+                let gap = p.hover.unwrap_or_default();
+                assert!((gap - hover_height).abs() < 0.01, "{hover_height} m, {drop:?}: settled {gap:.3} m up");
+            }
+        }
+    }
+
+    #[test]
+    fn the_surfboard_is_fast_and_glides() {
+        // Thrust takes it to its top speed (quicker with Shift); let go, it
+        // glides on, slowing only by its friction.
+        let mut world = floor_world(None);
+        for (board_thrust, board_friction, sprint) in [(20.0, 2.0, false), (8.0, 0.5, false), (20.0, 2.0, true)] {
+            let settings = PlayerSettings { board_thrust, board_friction, ..surfing() };
+            let mut p = riding_at(&mut world, &settings, 0.0, 95.0);
+            let boost = if sprint { BOOST } else { 1.0 };
+            let top = settings.board_speed * boost;
+            let ahead = MoveInput { dir: Vec2::Y, sprint, board: true, ..default() };
+            let mut t = 0.0;
+            while ground_speed(&p) < top - 0.01 {
+                step(&mut p, &mut world, &settings, ahead, DT);
+                t += DT;
+                assert!(t < 5.0, "thrust {board_thrust}: never got going");
+            }
+            let want = top / (board_thrust * boost - board_friction);
+            assert!((t - want).abs() < 2.5 * DT, "thrust {board_thrust}: top speed after {t:.3} s, not {want:.3}");
+            hold(&mut p, &mut world, &settings, ahead, 30);
+            assert!((ground_speed(&p) - top).abs() < 0.01, "thrust {board_thrust}: {} m/s", ground_speed(&p));
+            let mut t = 0.0;
+            while ground_speed(&p) > 0.01 {
+                step(&mut p, &mut world, &settings, MoveInput { board: true, ..default() }, DT);
+                t += DT;
+                assert!(t < 40.0, "friction {board_friction}: never stopped");
+            }
+            let want = top / board_friction;
+            assert!((t - want).abs() < 3.0 * DT, "friction {board_friction}: stopped after {t:.2} s, not {want:.2}");
+        }
+    }
+
+    #[test]
+    fn jumping_again_in_mid_air_dashes() {
+        // On foot or on the board, first or third person: jump, and jump
+        // again in mid-air to dash the way the body faces (in first person,
+        // where it looks), level, for the dash time. Once until landing.
+        let mut world = floor_world(None);
+        let settings = surfing();
+        for (third_person, board) in [(false, false), (true, false), (false, true), (true, true)] {
+            let label = format!("third person {third_person}, board {board}");
+            let mut p = match board {
+                true => riding_at(&mut world, &settings, 0.0, 0.0),
+                false => third_person_at(&mut world, 0.0, 0.0),
+            };
+            p.third_person = third_person;
+            (p.yaw, p.heading) = (0.0, 0.5);
+            let facing = if third_person { 0.5f32 } else { 0.0 };
+            let facing = Vec3::new(-facing.sin(), 0.0, -facing.cos());
+            let jump = MoveInput { up: true, jump: true, board, ..default() };
+            let coast = MoveInput { board, ..default() };
+            hold(&mut p, &mut world, &settings, jump, 1);
+            hold(&mut p, &mut world, &settings, coast, 12);
+            assert!(p.vel.y > 0.0 && !p.grounded && p.hover.is_none(), "{label}: didn't jump");
+            let start = p.pos;
+            hold(&mut p, &mut world, &settings, jump, 1);
+            let mut t = DT;
+            while p.dash > 0.0 {
+                assert_eq!(p.pos.y, start.y, "{label}: not level");
+                hold(&mut p, &mut world, &settings, coast, 1);
+                t += DT;
+            }
+            let moved = p.pos - start;
+            let want = settings.dash_speed * settings.dash_time;
+            assert!((t - settings.dash_time).abs() < 1.5 * DT, "{label}: dashed for {t:.3} s");
+            assert!((moved.dot(facing) - want).abs() < settings.dash_speed * DT + 0.01, "{label}: dashed {moved}");
+            assert!(moved.reject_from(facing).length() < 0.05, "{label}: dashed {moved}, not along {facing}");
+            // Once only, until landing; then again.
+            hold(&mut p, &mut world, &settings, jump, 1);
+            assert_eq!(p.dash, 0.0, "{label}: dashed twice");
+            for _ in 0..300 {
+                hold(&mut p, &mut world, &settings, coast, 1);
+                if p.grounded || p.hover.is_some() {
+                    break;
+                }
+            }
+            hold(&mut p, &mut world, &settings, jump, 1);
+            hold(&mut p, &mut world, &settings, coast, 12);
+            hold(&mut p, &mut world, &settings, jump, 1);
+            assert!(p.dash > 0.0, "{label}: no dash after landing");
+        }
+        // Without the surfboard, a second jump does nothing.
+        let mut p = third_person_at(&mut world, 0.0, 0.0);
+        let plain = PlayerSettings::default();
+        let jump = MoveInput { up: true, jump: true, ..default() };
+        hold(&mut p, &mut world, &plain, jump, 1);
+        hold(&mut p, &mut world, &plain, MoveInput::default(), 12);
+        hold(&mut p, &mut world, &plain, jump, 1);
+        assert_eq!(p.dash, 0.0);
+    }
+
+    #[test]
+    fn the_surfboard_floats_over_kerbs_and_cubes() {
+        // A kerb lower than the hover passes under it without a touch or a
+        // slowing; the hover rises over it and down again.
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (h, near, far) = (0.3, -10.0, -30.0);
+        let (a, b, c, d) = (at(-100.0, 0.0, -100.0), at(100.0, 0.0, -100.0), at(100.0, 0.0, 100.0), at(-100.0, 0.0, 100.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        let (a, b, c, d) = (at(-100.0, h, near), at(100.0, h, near), at(100.0, h, far), at(-100.0, h, far));
+        tris.extend([[a, b, c], [a, c, d]]);
+        for (z, out) in [(near, 1.0), (far, -1.0)] {
+            let (e, f, g, k) = (at(-100.0, 0.0, z), at(100.0, 0.0, z), at(100.0, h, z), at(-100.0, h, z));
+            tris.extend(if out > 0.0 { [[e, f, g], [e, g, k]] } else { [[e, g, f], [e, k, g]] });
+        }
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let settings = surfing();
+        let mut p = riding_at(&mut world, &settings, 0.0, 30.0);
+        let ahead = MoveInput { dir: Vec2::Y, board: true, ..default() };
+        while p.pos.z > 5.0 {
+            step(&mut p, &mut world, &settings, ahead, DT);
+        }
+        let mut highest = 0.0f32;
+        while p.pos.z > far - 5.0 {
+            step(&mut p, &mut world, &settings, ahead, DT);
+            assert!(p.contacts.is_empty(), "touched {:?} at {}", p.contacts[0].normal, p.pos);
+            assert!((ground_speed(&p) - settings.board_speed).abs() < 0.3, "slowed to {} at {}", ground_speed(&p), p.pos);
+            highest = highest.max(p.pos.y - (HALF + RADIUS));
+            if p.pos.z < far + 2.0 && p.pos.z > far + 1.0 {
+                assert!((p.hover.unwrap_or_default() - settings.hover_height).abs() < 0.08, "{:?} over the kerb", p.hover);
+            }
+        }
+        assert!(highest > h + 0.8 * settings.hover_height, "only rose to {highest:.2} m");
+        // Over a cube, it floats on the cube and weighs it down.
+        let mut world = floor_world(None);
+        let half = Vec3::splat(0.5);
+        world.boxes.push(Obb { pos: at(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO });
+        let mut p = Player { pos: at(0.0, 1.0 + HALF + RADIUS + 0.01, 0.0), ..default() };
+        hold(&mut p, &mut world, &settings, MoveInput { board: true, ..default() }, 400);
+        assert!((p.hover.unwrap_or_default() - settings.hover_height).abs() < 0.01, "{:?} over the cube", p.hover);
+        assert!(p.touches.iter().any(|t| t.body == 0 && t.normal.y > 0.99), "{:?}", p.touches);
     }
 
     #[test]

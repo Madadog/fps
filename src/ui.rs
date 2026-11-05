@@ -170,6 +170,7 @@ fn hud(
                         egui::RichText::new(
                             "WASD move · mouse look · Shift sprint\n\
                              Space jump / up · Ctrl or C walk slowly / down (fly)\n\
+                             Surfboard on: Ctrl rides it · jump twice to dash\n\
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
                              Left click shoot · Q spawn menu · right click spawn again\n\
                              M 3D models · R new world · Esc menu · F1 hide help",
@@ -421,6 +422,10 @@ fn menu_footer(
         switch(ui, third_person);
         ui.label("Third person: steer your body from behind (V)");
     });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.surfboard);
+        ui.label("Surfboard: hold Ctrl to ride it; jump twice to dash");
+    });
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Player").default_open(false).show(ui, |ui| {
@@ -477,7 +482,43 @@ fn menu_footer(
         ui.label(
             egui::RichText::new(
                 "The turn radius grows with the square of the speed: sprinting (Shift) turns about three \
-                 times as wide, walking slowly (Ctrl) on the spot.",
+                 times as wide, walking slowly (C) on the spot.",
+            )
+            .small()
+            .weak(),
+        );
+    });
+    egui::CollapsingHeader::new("Surfboard").default_open(false).show(ui, |ui| {
+        egui::Grid::new("surfboard").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Hover height", |ui| {
+                ui.add(egui::Slider::new(&mut p.hover_height, 0.1..=2.0).suffix(" m"));
+            });
+            row(ui, "Hover spring", |ui| {
+                ui.add(egui::Slider::new(&mut p.hover_bounce, 0.4..=4.0).suffix(" bounces/s").logarithmic(true));
+            });
+            row(ui, "Lift", |ui| {
+                ui.add(egui::Slider::new(&mut p.board_lift, 0.0..=0.95).text("× gravity").fixed_decimals(2));
+            });
+            row(ui, "Top speed", |ui| {
+                ui.add(egui::Slider::new(&mut p.board_speed, 4.0..=40.0).suffix(" m/s"));
+            });
+            row(ui, "Thrust", |ui| {
+                ui.add(egui::Slider::new(&mut p.board_thrust, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
+            });
+            row(ui, "Friction", |ui| {
+                ui.add(egui::Slider::new(&mut p.board_friction, 0.0..=20.0).suffix(" m/s²"));
+            });
+            row(ui, "Dash speed", |ui| {
+                ui.add(egui::Slider::new(&mut p.dash_speed, 4.0..=60.0).suffix(" m/s"));
+            });
+            row(ui, "Dash time", |ui| {
+                ui.add(egui::Slider::new(&mut p.dash_time, 0.05..=1.0).suffix(" s"));
+            });
+        });
+        ui.label(
+            egui::RichText::new(
+                "Shift boosts. Looking up or down while going forwards lifts or lowers the board, never by as much as \
+                 gravity. Jump, then jump again in mid-air to dash the way you face (on the board or not).",
             )
             .small()
             .weak(),

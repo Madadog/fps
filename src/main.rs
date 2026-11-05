@@ -212,6 +212,24 @@ pub struct PlayerSettings {
     pub braking: f32,
     /// Third person: how far behind the camera follows.
     pub camera_distance: f32,
+    /// The surfboard: hold Ctrl to ride it. With it on, jumping again in
+    /// mid-air dashes.
+    pub surfboard: bool,
+    /// Surfboard: how high it floats (the gap under the feet, m), and how
+    /// stiff its hover is, as how often it bounces (Hz).
+    pub hover_height: f32,
+    pub hover_bounce: f32,
+    /// Surfboard: how hard looking up or down while going forwards lifts or
+    /// lowers it, as a share of gravity (under 1, so it can't fly off).
+    pub board_lift: f32,
+    /// Surfboard: top speed (m/s), how hard it speeds up and steers (m/s²),
+    /// and the friction slowing its glide (m/s²).
+    pub board_speed: f32,
+    pub board_thrust: f32,
+    pub board_friction: f32,
+    /// The dash: how fast (m/s), and for how long (s).
+    pub dash_speed: f32,
+    pub dash_time: f32,
 }
 
 impl Default for PlayerSettings {
@@ -231,6 +249,15 @@ impl Default for PlayerSettings {
             acceleration: 20.0,
             braking: 30.0,
             camera_distance: 3.5,
+            surfboard: false,
+            hover_height: 0.45,
+            hover_bounce: 1.1,
+            board_lift: 0.6,
+            board_speed: 14.0,
+            board_thrust: 20.0,
+            board_friction: 2.0,
+            dash_speed: 18.0,
+            dash_time: 0.25,
         }
     }
 }

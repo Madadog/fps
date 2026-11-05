@@ -18,12 +18,13 @@
 //!   paths (indices into their lists), gap, rise, width; terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
 //!   block, over, under, tall
-//! * player: mode (walk|fly|noclip), third (1 = third person), view
-//!   (inside|outside|top|goal), eye / look (x,y,z: noclip camera position
-//!   and target), yaw / pitch (degrees, added to the view), walk (seconds
-//!   of holding W), press (KEY@FRAME,... taps N/F/V/H/B/R/Q/M/Space), hold
-//!   (KEY@FROM-TO,... holds W/A/S/D/Shift/Ctrl/Space and the rest over a
-//!   span of frames), path (0|1)
+//! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
+//!   surfboard on, so Ctrl rides it), view (inside|outside|top|goal), eye /
+//!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
+//!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
+//!   taps N/F/V/H/B/R/Q/M/Space/Esc), hold (KEY@FROM-TO,... holds
+//!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
+//!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
 //!   screenshot frame, or frames a,b,c: one picture each, named file_N.png),
 //!   novsync (1 = uncapped frame rate), menu (1 = keep the menu open)
@@ -49,6 +50,9 @@ struct Shot {
     preset: Vec<(String, String)>,
     frame: u32,
     walk_frames: u32,
+    /// Whether the menu is open: as the preset says, then as Esc presses
+    /// toggle it (losing focus doesn't).
+    menu: bool,
 }
 
 impl Shot {
@@ -73,15 +77,17 @@ impl Plugin for DebugPlugin {
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(
             1.0 / 60.0,
         )))
-        .insert_resource(Shot { path, preset, frame: 0, walk_frames: 0 })
+        .insert_resource(Shot { path, preset, frame: 0, walk_frames: 0, menu: false })
             .add_systems(Startup, apply_preset)
-            .add_systems(Update, (hold_keys.before(PlayerSet), shoot.after(PlayerSet)));
+            // Keys go down as real ones would, before anything looks at them.
+            .add_systems(PreUpdate, hold_keys.after(bevy::input::InputSystems))
+            .add_systems(Update, shoot.after(PlayerSet));
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_preset(
-    shot: Res<Shot>,
+    mut shot: ResMut<Shot>,
     mut s: ResMut<MazeSettings>,
     mut game: ResMut<GameState>,
     mut player: ResMut<Player>,
@@ -97,6 +103,9 @@ fn apply_preset(
     }
     if let Some(v) = shot.get("gun") {
         player_settings.gun = v == "1";
+    }
+    if let Some(v) = shot.get("board") {
+        player_settings.surfboard = v == "1";
     }
     if shot.get("novsync") == Some("1") {
         for mut w in &mut windows {
@@ -196,6 +205,7 @@ fn apply_preset(
         _ => MoveMode::Walk,
     };
     game.menu_open = shot.get("menu") == Some("1");
+    shot.menu = game.menu_open;
 }
 
 fn key_code(name: &str) -> Option<KeyCode> {
@@ -215,11 +225,12 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "Shift" => KeyCode::ShiftLeft,
         "Ctrl" => KeyCode::ControlLeft,
         "Space" => KeyCode::Space,
+        "Esc" => KeyCode::Escape,
         _ => return None,
     })
 }
 
-fn hold_keys(shot: Res<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse: ResMut<ButtonInput<MouseButton>>) {
+fn hold_keys(mut shot: ResMut<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse: ResMut<ButtonInput<MouseButton>>) {
     // walk=SECONDS holds W; hold=KEY@FROM-TO,... holds keys from one frame
     // until another.
     let mut held = Vec::new();
@@ -246,6 +257,7 @@ fn hold_keys(shot: Res<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse:
         }
     }
     // press=KEY@FRAME,KEY@FRAME: tap keys on given frames.
+    let mut toggled = false;
     for tap in shot.get("press").unwrap_or("").split(',') {
         let Some((key, frame)) = tap.split_once('@') else { continue };
         let Ok(frame) = frame.parse::<u32>() else { continue };
@@ -261,10 +273,12 @@ fn hold_keys(shot: Res<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse:
         let Some(code) = key_code(key) else { continue };
         if down {
             keys.press(code);
+            toggled ^= code == KeyCode::Escape;
         } else if up {
             keys.release(code);
         }
     }
+    shot.menu ^= toggled;
 }
 
 fn look_at(player: &mut Player, target: Vec3) {
@@ -288,7 +302,7 @@ fn shoot(
     mut exit: MessageWriter<AppExit>,
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
-    game.menu_open = shot.get("menu") == Some("1") || game.error.is_some();
+    game.menu_open = shot.menu || game.error.is_some();
     shot.frame += 1;
     if shot.frame == 2
         && let Some(current) = &current
@@ -376,12 +390,15 @@ fn shoot(
         let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let (cells, tris, ms) = current.as_ref().map_or((0, 0, 0.0), |c| (c.cell_count(), c.triangles, c.generation_ms));
         info!(
-            "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} mode {:?} heading {:.0}° turn {:.1} boom {:.2} \
-             cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} error {:?}",
+            "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
+             turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
+             error {:?}",
             shot.frame,
             player.pos,
             player.vel,
             player.grounded,
+            player.hover,
+            player.dash,
             player.mode,
             player.heading.to_degrees(),
             player.turn,

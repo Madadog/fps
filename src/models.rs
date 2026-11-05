@@ -8,7 +8,9 @@
 //! In third person the player is a walker too, in the grey of the gun
 //! sprite's hand and holding the gun. It stands about, walks and runs,
 //! blending between them with its speed; leans into turns, speeding up and
-//! braking; jumps, falls and hovers; and raises the gun to shoot.
+//! braking; jumps, falls, dashes and hovers; and raises the gun to shoot.
+//! On the surfboard (seen in first person too, looking down) it rides
+//! side-on, crouching as the hover pushes, leaning into its turns.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -279,6 +281,8 @@ struct ModelAssets {
     gun: [Handle<Mesh>; 4],
     metal: Handle<StandardMaterial>,
     flash: Handle<StandardMaterial>,
+    /// The surfboard, and what glows on it.
+    board: [Handle<Mesh>; 2],
 }
 
 fn walker_meshes(skin: Color) -> Vec<Mesh> {
@@ -345,6 +349,67 @@ fn gun_meshes() -> [Mesh; 4] {
     [frame.mesh(), slide.mesh(), strip.mesh(), flash.mesh()]
 }
 
+/// The surfboard: how long it is, where its nose is and half its width.
+const BOARD_LENGTH: f32 = 1.35;
+const BOARD_NOSE: f32 = -0.7;
+const BOARD_WIDTH: f32 = 0.23;
+
+/// The surfboard, its nose along -z and the top of its deck at y = 0 in the
+/// middle: pointed at the nose, squared off at the tail, the ends turned up
+/// a little. And what glows: strips along the deck's edges and two hover
+/// pads underneath.
+fn board_meshes() -> [Mesh; 2] {
+    let (deck, rail, bottom) = (srgb(64, 64, 70), srgb(190, 190, 190), srgb(151, 151, 151));
+    // Across the board at `u` (0 at the nose, 1 at the tail): how far
+    // along, half the width, the top's height and the thickness.
+    let section = |u: f32| {
+        let w = if u < 0.45 {
+            BOARD_WIDTH * (1.0 - ((0.45 - u) / 0.45).powi(2)).max(0.0).powf(0.7)
+        } else {
+            BOARD_WIDTH * (1.0 - 0.45 * ((u - 0.45) / 0.55).powi(2))
+        };
+        let y = 0.07 * ((0.3 - u) / 0.3).max(0.0).powi(2) + 0.025 * ((u - 0.85) / 0.15).max(0.0).powi(2);
+        (BOARD_NOSE + BOARD_LENGTH * u, w, y, 0.018 + 0.032 * (PI * u).sin().max(0.0).sqrt())
+    };
+    // Round each section: the edges of the top, a rail, the edges of the
+    // bottom, the other rail. Faces take the colour of the corner they
+    // start from.
+    let ring = |(z, w, y, t): (f32, f32, f32, f32)| {
+        [(-0.8 * w, y), (0.8 * w, y), (w, y - 0.45 * t), (0.75 * w, y - t), (-0.75 * w, y - t), (-w, y - 0.45 * t)]
+            .map(|(x, y)| Vec3::new(x, y, z))
+    };
+    let colors = [deck, rail, rail, bottom, rail, rail];
+    let (mut body, mut glow) = (Shape::default(), Shape::default());
+    // Closer together towards the nose, where it curves most.
+    let us: Vec<f32> = (0..=24).map(|i| (i as f32 / 24.0).powf(1.4)).collect();
+    for u in us.windows(2) {
+        let (sa, sb) = (section(u[0]), section(u[1]));
+        let (a, b) = (ring(sa), ring(sb));
+        let inside = Vec3::new(0.0, (sa.2 - 0.5 * sa.3 + sb.2 - 0.5 * sb.3) * 0.5, (sa.0 + sb.0) * 0.5);
+        for k in 0..6 {
+            let j = (k + 1) % 6;
+            body.quad([a[k], a[j], b[j], b[k]], inside, colors[k]);
+        }
+        if u[0] >= 0.1 && u[1] <= 0.93 {
+            for side in [-1.0, 1.0] {
+                let at = |(z, w, y, _): (f32, f32, f32, f32), off: f32| Vec3::new(side * (0.8 * w - off), y + 0.003, z);
+                glow.quad([at(sa, 0.012), at(sb, 0.012), at(sb, 0.035), at(sa, 0.035)], inside, Color::WHITE);
+            }
+        }
+    }
+    let end = section(1.0);
+    let middle = Vec3::new(0.0, end.2 - 0.5 * end.3, end.0);
+    let tail = ring(end);
+    for k in 0..6 {
+        body.tri(middle, tail[k], tail[(k + 1) % 6], middle - Vec3::Z * 0.1, rail);
+    }
+    for u in [0.3, 0.72] {
+        let (z, _, y, t) = section(u);
+        glow.ball(Vec3::new(0.0, y - t - 0.004, z), Vec3::new(0.085, 0.012, 0.11), 1, Color::WHITE);
+    }
+    [body.mesh(), glow.mesh()]
+}
+
 /// The muzzle flash seen from outside: the star, and crossed spikes along the
 /// barrel so it shows from the side too.
 fn burst_mesh() -> Mesh {
@@ -364,6 +429,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     let player = walker_meshes(grey()).into_iter().map(&mut add).collect();
     let gun = gun_meshes().map(&mut add);
     let burst = add(burst_mesh());
+    let board = board_meshes().map(&mut add);
     commands.insert_resource(ModelAssets {
         walker,
         fly,
@@ -393,6 +459,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
             fog_enabled: false,
             ..default()
         }),
+        board,
     });
 }
 
@@ -745,26 +812,33 @@ struct Avatar {
     gun: Entity,
     flash: Entity,
     light: Entity,
+    /// The surfboard (its own entity, shown in first person too), and the
+    /// light under it.
+    board: Entity,
+    board_light: Entity,
     /// Through the stride: 0..1 is a step with each foot.
     phase: f32,
     /// Eased: pace over the ground, how far into the air, the whole body's
-    /// lean (forwards, to the left), how far the gun is raised.
+    /// lean (forwards, to the left), how far the gun is raised, how much
+    /// it's on the board, crouching on it and dashing.
     pace: f32,
     air: f32,
     lean: Vec2,
     aim: f32,
+    surf: f32,
+    crouch: f32,
+    dash: f32,
     time: f32,
-    /// Last frame's speed, to lean into speeding up and braking; time off
-    /// the ground.
-    last_speed: f32,
+    /// Last frame's velocity, to lean into speeding up, braking and turning
+    /// (and crouch as the hover pushes); time off the ground.
+    last_vel: Vec3,
     falling: f32,
     /// The last shot seen, to roll the flash afresh for each.
     since_shot: f32,
     roll: f32,
 }
 
-/// Walker legs: hip to knee, and the foot (middle and radii) on the shin.
-const THIGH: f32 = 0.34;
+/// Walker feet: middle and radii, on the shin.
 const FOOT: Vec3 = Vec3::new(0.0, -0.33, -0.05);
 const FOOT_SIZE: Vec3 = Vec3::new(0.06, 0.04, 0.1);
 /// From the middle of the walking capsule down to the floor.
@@ -774,12 +848,16 @@ const FLOOR: f32 = HALF + RADIUS;
 const HAND_GUN: f32 = 1.3;
 const HAND_GRIP: Vec3 = Vec3::new(0.0, -0.31, -0.065);
 
+/// How bright the glow under the surfboard is.
+const BOARD_GLOW: f32 = 20_000.0;
+
 /// A walker's pose: each part's turn (about x, then y, then z) from where it
-/// hangs, and how far the pelvis is raised.
+/// hangs, and how far the pelvis is raised and moved back.
 #[derive(Clone, Copy, Default)]
 struct Pose {
     turns: [Vec3; walker::COUNT],
     rise: f32,
+    back: f32,
 }
 
 impl Pose {
@@ -789,6 +867,7 @@ impl Pose {
             *a = a.lerp(*b, t);
         }
         self.rise += (other.rise - self.rise) * t;
+        self.back += (other.back - self.back) * t;
         self
     }
 
@@ -798,6 +877,7 @@ impl Pose {
             *a += *b * w;
         }
         self.rise += other.rise * w;
+        self.back += other.back * w;
     }
 }
 
@@ -918,6 +998,54 @@ fn hover_pose(t: f32) -> Pose {
     p
 }
 
+/// Riding the board side-on, right foot forward (+x, which goes towards the
+/// nose) and facing the board's left: knees bent by `crouch` (0 to 1), hips
+/// back to keep the feet in the middle of the board, arms out for balance,
+/// looking `ahead` (0 to 1) towards the nose; in the air (`air`), arms up.
+fn ride_pose(t: f32, crouch: f32, air: f32, ahead: f32) -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    let bend = 0.3 + 0.55 * crouch;
+    let sway = (1.3 * t).sin();
+    for side in 0..2 {
+        let out = outwards(side);
+        p.turns[THIGHS[side]] = Vec3::new(bend, 0.0, out * 0.5);
+        // The shin straight down, the foot flat.
+        let (z, y, x) = turn(bend, 0.0, out * 0.5).inverse().to_euler(EulerRot::ZYX);
+        p.turns[SHINS[side]] = Vec3::new(x, y, z);
+        p.turns[ARMS[side]] = Vec3::new(0.2 + 0.08 * out * sway, 0.0, out * (0.9 + 0.5 * air + 0.05 * sway));
+        p.turns[FOREARMS[side]] = Vec3::new(0.4, 0.0, 0.0);
+    }
+    p.turns[PELVIS] = Vec3::new(0.0, -0.15 * ahead, 0.0);
+    p.turns[TORSO] = Vec3::new(-0.15 - 0.35 * crouch, -0.3 * ahead, 0.03 * sway);
+    p.turns[HEAD] = Vec3::new(0.1 + 0.3 * crouch, -0.8 * ahead, 0.0);
+    let g = globals(&part_transforms(&p));
+    p.back = -0.5 * SHINS.iter().map(|&k| g[k].transform_point(FOOT).z).sum::<f32>();
+    p.rise = plant(&p);
+    p
+}
+
+/// Dashing: on foot, a lunge with the arms swept back and a leg trailing;
+/// on the board (`board` 1), a low tuck.
+fn dash_pose(board: f32) -> Pose {
+    use walker::*;
+    let mut lunge = Pose::default();
+    let mut tuck = ride_pose(0.0, 1.0, 0.0, 1.0);
+    for side in 0..2 {
+        let (out, lead) = (outwards(side), side == 1);
+        lunge.turns[THIGHS[side]] = Vec3::new(if lead { 0.7 } else { -0.35 }, 0.0, out * 0.06);
+        lunge.turns[SHINS[side]] = Vec3::new(if lead { -1.1 } else { -0.5 }, 0.0, 0.0);
+        lunge.turns[ARMS[side]] = Vec3::new(-0.8, 0.0, out * 0.4);
+        lunge.turns[FOREARMS[side]] = Vec3::new(0.25, 0.0, 0.0);
+        tuck.turns[ARMS[side]] = Vec3::new(0.7, 0.0, out * 0.25);
+        tuck.turns[FOREARMS[side]] = Vec3::new(1.1, 0.0, 0.0);
+    }
+    lunge.turns[TORSO] = Vec3::new(-0.35, 0.0, 0.0);
+    lunge.turns[HEAD] = Vec3::new(0.3, 0.0, 0.0);
+    lunge.rise = 0.04;
+    lunge.mix(&tuck, board)
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -943,19 +1071,22 @@ fn stride(pace: f32) -> f32 {
     walk + (run - walk) * running(pace)
 }
 
-/// How far below the hip a foot reaches with the thigh turned `hip` and the
-/// shin `knee` from it: the bottom of the foot, which tilts with the shin.
-fn reach(hip: f32, knee: f32) -> f32 {
-    let (s, c) = (hip + knee).sin_cos();
-    let depth = ((FOOT_SIZE.y * c).powi(2) + (FOOT_SIZE.z * s).powi(2)).sqrt();
-    THIGH * hip.cos() - FOOT.y * c + FOOT.z * s + depth
+/// How high each foot's lowest point is above the floor, standing in
+/// `pose` (without leaning).
+fn soles(pose: &Pose) -> [f32; 2] {
+    let g = globals(&part_transforms(pose));
+    walker::SHINS.map(|shin| {
+        let t = g[shin];
+        let middle = t.transform_point(FOOT);
+        let depth = (0..3).map(|i| (FOOT_SIZE[i] * (t.rotation * Vec3::AXES[i]).y).powi(2)).sum::<f32>().sqrt();
+        middle.y - depth + FLOOR
+    })
 }
 
 /// How far to raise the pelvis for the lower foot to just touch the floor.
 fn plant(pose: &Pose) -> f32 {
-    use walker::*;
-    let leg = |k: usize| reach(pose.turns[THIGHS[k]].x, pose.turns[SHINS[k]].x);
-    leg(0).max(leg(1)) - FLOOR - WALKER_JOINTS[PELVIS].1.y
+    let [left, right] = soles(&Pose { rise: 0.0, ..*pose });
+    -left.min(right)
 }
 
 /// What the body is up to, for [`body_pose`].
@@ -990,7 +1121,7 @@ fn part_transforms(pose: &Pose) -> [Transform; walker::COUNT] {
         let a = pose.turns[k];
         let mut t = Transform::from_translation(WALKER_JOINTS[k].1).with_rotation(turn(a.x, a.y, a.z));
         if k == walker::PELVIS {
-            t.translation.y += pose.rise;
+            t.translation += Vec3::new(0.0, pose.rise, pose.back);
         }
         t
     })
@@ -1049,18 +1180,36 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
             ChildOf(gun),
         ))
         .id();
+    // The board, tiny while it isn't out (likewise), lighting the ground
+    // under it.
+    let board = commands.spawn((Transform::from_scale(Vec3::splat(1e-4)), Visibility::Inherited)).id();
+    for (mesh, material) in [(&assets.board[0], &assets.metal), (&assets.board[1], &assets.glow)] {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(board)));
+    }
+    let board_light = commands
+        .spawn((
+            PointLight { color: srgb(255, 214, 96), intensity: 0.0, range: 4.0, shadow_maps_enabled: false, ..default() },
+            Transform::from_xyz(0.0, -0.2, 0.0),
+            ChildOf(board),
+        ))
+        .id();
     commands.entity(root).insert(Avatar {
         parts,
         gun,
         flash,
         light,
+        board,
+        board_light,
         phase: 0.0,
         pace: 0.0,
         air: 0.0,
         lean: Vec2::ZERO,
         aim: 0.0,
+        surf: 0.0,
+        crouch: 0.0,
+        dash: 0.0,
         time: 0.0,
-        last_speed: 0.0,
+        last_vel: Vec3::ZERO,
         falling: 0.0,
         since_shot: 10.0,
         roll: 0.0,
@@ -1068,7 +1217,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
 }
 
 /// The player's body, seen in third person (unless the camera is pressed
-/// up against it).
+/// up against it), and the surfboard under it, seen from either.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn animate_avatar(
     time: Res<Time>,
@@ -1090,45 +1239,82 @@ fn animate_avatar(
     if let Ok(mut light) = lights.get_mut(avatar.light) {
         light.intensity = if firing { 40_000.0 * (1.0 - t / 0.06) } else { 0.0 };
     }
-    if !seen {
-        return;
-    }
     // Frozen with the game while paused.
     let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    let ease = |rate: f32| 1.0 - (-rate * dt).exp();
     let a = &mut *avatar;
     a.time += dt;
     let flying = player.mode != MoveMode::Walk;
+    let riding = player.riding && !flying;
+    let dashing = player.dash > 0.0;
+    a.surf += ((riding as u8 as f32) - a.surf) * ease(10.0);
+    a.dash += ((dashing as u8 as f32) - a.dash) * ease(if dashing { 25.0 } else { 6.0 });
     let speed = Vec2::new(player.vel.x, player.vel.z).length();
+    let (accel, speeding) = match dt > 0.0 {
+        true => ((player.vel - a.last_vel) / dt, (speed - Vec2::new(a.last_vel.x, a.last_vel.z).length()) / dt),
+        false => (Vec3::ZERO, 0.0),
+    };
+    a.last_vel = player.vel;
     // Turning on the spot shuffles the feet.
-    let pace = if flying { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
-    a.pace += (pace - a.pace) * (1.0 - (-10.0 * dt).exp());
+    let pace = if flying || riding { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
+    a.pace += (pace - a.pace) * ease(10.0);
     a.phase = (a.phase + a.pace / stride(a.pace) * dt).fract();
     // Jumping shows at once; walking off a ledge after a moment, so as not
-    // to on every bump.
-    a.falling = if player.grounded || flying { 0.0 } else { a.falling + dt };
+    // to on every bump. The board's hover holds it up like the ground.
+    let held = player.grounded || player.hover.is_some();
+    a.falling = if held || flying { 0.0 } else { a.falling + dt };
     let airborne = a.falling > 0.12 || (a.falling > 0.0 && player.vel.y > 1.0);
-    a.air += ((airborne as u8 as f32) - a.air) * (1.0 - (-12.0 * dt).exp());
+    a.air += ((airborne as u8 as f32) - a.air) * ease(12.0);
     let rising = (0.5 + player.vel.y / 8.0).clamp(0.0, 1.0);
-    // Lean into turns (as hard as the grip pulls sideways) and into speeding
-    // up and braking; flying, into where it's going.
-    let accel = if dt > 0.0 { (speed - a.last_speed) / dt } else { 0.0 };
-    a.last_speed = speed;
-    let ahead = if flying { -0.03 * speed } else { -0.012 * accel }.clamp(-0.4, 0.2);
+    // Lean into turns and into speeding up and braking: on foot as hard as
+    // the grip pulls sideways, on the board as it's pushed about; flying,
+    // into where it's going; dashing on foot, into the dash.
+    let forward = Vec3::new(-player.heading.sin(), 0.0, -player.heading.cos());
+    let left = Vec3::new(forward.z, 0.0, -forward.x);
+    let ahead = if flying { -0.03 * speed } else { -0.012 * speeding }.clamp(-0.4, 0.2);
     let side = (0.8 * speed * player.turn / GRAVITY).clamp(-0.35, 0.35);
-    let lean = Vec2::new(ahead, side) * (1.0 - 0.7 * a.air);
-    a.lean += (lean - a.lean) * (1.0 - (-8.0 * dt).exp());
+    let on_foot = Vec2::new(ahead - 0.3 * a.dash, side) * (1.0 - 0.7 * a.air);
+    let on_board = Vec2::new(
+        (-0.015 * accel.dot(forward)).clamp(-0.3, 0.2),
+        (0.8 * accel.dot(left) / GRAVITY).clamp(-0.45, 0.45),
+    );
+    let lean = on_foot.lerp(on_board, a.surf);
+    a.lean += (lean - a.lean) * ease(8.0);
 
     // Lean about the feet; flying, hang where the eye is, as when walking.
-    let rot = Quat::from_rotation_y(player.heading) * turn(a.lean.x, 0.0, a.lean.y);
+    let tilt = Quat::from_rotation_y(player.heading) * turn(a.lean.x, 0.0, a.lean.y);
     let feet = player.pos - Vec3::Y * if flying { EYE + FLOOR - 0.05 * (2.1 * a.time).sin() } else { FLOOR };
+    // The board under the feet, tilting with the body; tiny while it's away.
+    let out = smoothstep(0.0, 1.0, a.surf);
+    if let Ok(mut board) = parts.get_mut(a.board) {
+        *board = Transform { translation: feet, rotation: tilt, scale: Vec3::splat(out.max(1e-4)) };
+    }
+    if let Ok(mut light) = lights.get_mut(a.board_light) {
+        light.intensity = BOARD_GLOW * out;
+    }
+    if !seen {
+        return;
+    }
+    // On the board, side-on to it.
+    let rot = tilt * Quat::from_rotation_y(FRAC_PI_2 * a.surf);
     *root = Transform::from_translation(feet + rot * Vec3::Y * FLOOR).with_rotation(rot);
     let motion = Motion { phase: a.phase, pace: a.pace, air: a.air, rising, flying, time: a.time };
-    let mut local = part_transforms(&body_pose(&motion));
+    let mut pose = body_pose(&motion);
+    // Crouching on the board as the hover pushes up, and in the air.
+    let crouch = (0.35 + 0.35 * accel.y / GRAVITY + 0.5 * a.air).clamp(0.0, 1.0);
+    a.crouch += (crouch - a.crouch) * ease(10.0);
+    if a.surf > 1e-3 {
+        pose = pose.mix(&ride_pose(a.time, a.crouch, a.air, 1.0 - a.aim), a.surf);
+    }
+    if a.dash > 1e-3 {
+        pose = pose.mix(&dash_pose(a.surf), a.dash);
+    }
+    let mut local = part_transforms(&pose);
 
     // Raise the gun at whatever the crosshair is on.
     let aiming = settings.gun && t < 0.5;
     let rate = if aiming { 25.0 } else { 5.0 };
-    a.aim += ((aiming as u8 as f32) - a.aim) * (1.0 - (-rate * dt).exp());
+    a.aim += ((aiming as u8 as f32) - a.aim) * ease(rate);
     if a.aim > 0.01 {
         let (from, dir) = player.sight();
         let target = from + dir * world.ray(from, from + dir * 80.0).map_or(80.0, |h| 80.0 * h.t);
@@ -1160,18 +1346,6 @@ fn animate_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// How high each foot's lowest point is above the floor, standing in
-    /// `pose` (without leaning).
-    fn soles(pose: &Pose) -> [f32; 2] {
-        let g = globals(&part_transforms(pose));
-        walker::SHINS.map(|shin| {
-            let t = g[shin];
-            let middle = t.transform_point(FOOT);
-            let depth = (0..3).map(|i| (FOOT_SIZE[i] * (t.rotation * Vec3::AXES[i]).y).powi(2)).sum::<f32>().sqrt();
-            middle.y - depth + FLOOR
-        })
-    }
 
     fn moving(pace: f32, phase: f32) -> Motion {
         Motion { phase, pace, air: 0.0, rising: 0.5, flying: false, time: 3.0 }
@@ -1221,10 +1395,36 @@ mod tests {
                 let x = k as f32 * 0.37;
                 let (air, rising) = ((x * 0.3).fract(), (x * 0.7).fract());
                 let m = Motion { phase: x.fract(), pace: x % 11.0, air, rising, flying, time: x };
-                let pose = body_pose(&m);
-                assert!(pose.turns.iter().all(|t| t.is_finite()) && pose.rise.is_finite());
+                let pose = body_pose(&m).mix(&ride_pose(x, rising, air, 1.0 - air), (x * 0.9).fract());
+                let pose = pose.mix(&dash_pose((x * 1.3).fract()), (x * 0.1).fract());
+                assert!(pose.turns.iter().all(|t| t.is_finite()) && pose.rise.is_finite() && pose.back.is_finite());
                 // The body stays roughly where the capsule is.
                 assert!((-0.2..0.15).contains(&pose.rise), "{:?}: rise {}", (m.pace, m.air), pose.rise);
+                assert!((0.0..0.35).contains(&pose.back), "{:?}: back {}", (m.pace, m.air), pose.back);
+            }
+        }
+    }
+
+    #[test]
+    fn riding_stands_on_the_board() {
+        // Both feet flat on the deck (side-on, so one each side of the
+        // middle along the board, and in the middle across it), however it
+        // crouches and wherever it looks.
+        for k in 0..=20 {
+            let crouch = k as f32 / 20.0;
+            for (air, ahead) in [(0.0, 1.0), (1.0, 1.0), (0.0, 0.0), (0.5, 0.3)] {
+                let pose = ride_pose(k as f32 * 0.3, crouch, air, ahead);
+                let label = format!("crouch {crouch:.2} air {air} ahead {ahead}");
+                let [l, r] = soles(&pose);
+                assert!(l.abs() < 0.015 && r.abs() < 0.015, "{label}: feet {l:.3} and {r:.3} off the deck");
+                let g = globals(&part_transforms(&pose));
+                let [l, r] = walker::SHINS.map(|k| g[k].transform_point(FOOT));
+                assert!((0.15..0.5).contains(&r.x) && (-0.5..-0.15).contains(&l.x), "{label}: feet at {l} and {r}");
+                assert!(l.z.abs() < 0.05 && r.z.abs() < 0.05, "{label}: feet at {l} and {r}, off the middle");
+                for k in walker::SHINS {
+                    let tilt = (g[k].rotation * Vec3::Y).angle_between(Vec3::Y).to_degrees();
+                    assert!(tilt < 1.0, "{label}: a foot tilted {tilt:.1}°");
+                }
             }
         }
     }
