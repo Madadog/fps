@@ -312,3 +312,84 @@ fn update_camera(player: Res<Player>, mut cameras: Query<&mut Transform, With<Ma
         t.rotation = player.look_rotation();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::{BuildParams, build};
+    use crate::geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling, generate};
+    use crate::maze::{Algorithm, Maze};
+
+    const DT: f32 = 1.0 / 60.0;
+    const SPEED: f32 = 5.0;
+    const SHRINK: f32 = 0.82;
+    const WALL: f32 = 3.0;
+    const TILINGS: [Tiling; 4] = [Tiling::Square, Tiling::Hexagonal, Tiling::SnubSquare, Tiling::TruncatedTrihexagonal];
+
+    /// An open-topped 2D maze and its collision world.
+    fn maze_2d(tiling: Tiling) -> (Maze, CollisionWorld) {
+        let params = GenParams {
+            dim: Dim::Two,
+            tiling,
+            honeycomb: Honeycomb::default(),
+            orientation: Orientation::Upright,
+            size: [6, 1, 6],
+            cell_size: 4.0,
+        };
+        let maze = Maze::generate(generate(&params), Algorithm::Backtracker, 0.3, 7);
+        let bp = BuildParams { shrink: SHRINK, wall_height: WALL, ceiling: false, texture_size: 1.6, edge_width: 0.4 };
+        let world = CollisionWorld::new(build(&maze, &bp).collision, 2.0);
+        (maze, world)
+    }
+
+    /// Walk a resting capsule `dist` along `dir` the way `movement` does on
+    /// flat ground (walking speed plus a lean into the floor). Returns how far
+    /// it strays from the straight line at constant speed.
+    fn walk(world: &mut CollisionWorld, start: Vec3, dir: Vec3, dist: f32) -> f32 {
+        let mut p = Player { pos: start, ..default() };
+        let mut worst = 0.0f32;
+        for k in 1..=(dist / (SPEED * DT)) as usize {
+            let mut v = dir * SPEED - Vec3::Y * 2.0;
+            p.contacts.clear();
+            move_body(world, &mut p, &mut v, DT, HALF);
+            worst = worst.max(p.pos.distance(start + dir * (SPEED * DT * k as f32)));
+        }
+        worst
+    }
+
+    #[test]
+    fn walking_through_passages_goes_straight() {
+        // From the middle of a cell through a passage to the middle of the
+        // next: only floor underfoot, so nothing may deflect or slow the walk.
+        for tiling in TILINGS {
+            let (maze, mut world) = maze_2d(tiling);
+            let geo = &maze.geo;
+            for (li, link) in geo.links.iter().enumerate().filter(|(li, _)| maze.open[*li]) {
+                let [a, b] = link.cells.map(|c| geo.cells[c as usize].center);
+                let start = Vec3::new(a.x, HALF + RADIUS, a.z);
+                let to = Vec3::new(b.x - a.x, 0.0, b.z - a.z);
+                let stray = walk(&mut world, start, to.normalize(), to.length());
+                assert!(stray < 1e-3, "{tiling:?} passage {li}: strayed {stray}");
+            }
+        }
+    }
+
+    #[test]
+    fn walking_along_wall_tops_goes_straight() {
+        // Along the top of each wall, close to one of its edges.
+        for tiling in TILINGS {
+            let (maze, mut world) = maze_2d(tiling);
+            let geo = &maze.geo;
+            for (li, link) in geo.links.iter().enumerate().filter(|(li, _)| !maze.open[*li]) {
+                let cell = &geo.cells[link.cells[0] as usize];
+                let face = &cell.faces[link.faces[0] as usize];
+                // This cell's half of the wall is `band` wide; start 8 cm from its edge.
+                let band = (1.0 - SHRINK) * (link.point - cell.center).dot(face.normal);
+                let start = link.point - face.normal * (band - 0.08) + Vec3::Y * (WALL + HALF + RADIUS);
+                let to = face.verts[0] - link.point;
+                let stray = walk(&mut world, start, to.normalize(), 0.5 * to.length());
+                assert!(stray < 1e-3, "{tiling:?} wall {li}: strayed {stray}");
+            }
+        }
+    }
+}

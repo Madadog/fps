@@ -233,8 +233,19 @@ pub fn closest_segment_triangle(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> 
     best
 }
 
+/// Most contacts [`depenetrate`] resolves per call.
+const MAX_PUSHES: usize = 8;
+
 /// Push a vertical capsule (segment `pos ± half·Y`, radius `r`; `half = 0`
 /// gives a sphere) out of all triangles. Returns contact normals.
+///
+/// Contacts are resolved one at a time, deepest first. Next to the triangle
+/// under the capsule, a neighbour's closest point is often the edge they
+/// share, and its normal leans away from that edge: pushing along it would
+/// shove the capsule sideways at every seam of a flat floor, and towards the
+/// middle at the top edges of walls. The deepest contact is the closest
+/// point of the whole surface, so its normal is right, and pushing out along
+/// it clears such edge contacts.
 pub fn depenetrate(
     world: &mut CollisionWorld,
     scratch: &mut Vec<u32>,
@@ -245,31 +256,31 @@ pub fn depenetrate(
 ) {
     let ext = Vec3::new(r, r + half, r) + Vec3::splat(0.25);
     world.query(*pos - ext, *pos + ext, scratch);
-    for _ in 0..4 {
-        let mut any = false;
+    for _ in 0..MAX_PUSHES {
+        let p0 = *pos - Vec3::Y * half;
+        let p1 = *pos + Vec3::Y * half;
+        let mut best = (r - 1e-4) * (r - 1e-4);
+        let mut deepest = None;
         for &ti in scratch.iter() {
             let [a, b, c] = world.tri(ti);
-            let p0 = *pos - Vec3::Y * half;
-            let p1 = *pos + Vec3::Y * half;
             let (ps, pt) = closest_segment_triangle(p0, p1, a, b, c);
             let d2 = ps.distance_squared(pt);
-            if d2 >= (r - 1e-4) * (r - 1e-4) {
-                continue;
+            if d2 < best {
+                best = d2;
+                deepest = Some((ti, ps, pt));
             }
-            let d = d2.sqrt();
-            let n = if d > 1e-5 {
-                (ps - pt) / d
-            } else {
-                let tn = (b - a).cross(c - a).normalize_or_zero();
-                if tn.dot(*pos - a) >= 0.0 { tn } else { -tn }
-            };
-            *pos += n * (r - d);
-            normals.push(n);
-            any = true;
         }
-        if !any {
-            break;
-        }
+        let Some((ti, ps, pt)) = deepest else { break };
+        let d = best.sqrt();
+        let n = if d > 1e-5 {
+            (ps - pt) / d
+        } else {
+            let [a, b, c] = world.tri(ti);
+            let tn = (b - a).cross(c - a).normalize_or_zero();
+            if tn.dot(*pos - a) >= 0.0 { tn } else { -tn }
+        };
+        *pos += n * (r - d);
+        normals.push(n);
     }
 }
 
@@ -290,6 +301,87 @@ mod tests {
         depenetrate(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut normals);
         assert!((pos.y - 0.85).abs() < 1e-3, "{pos}");
         assert!(normals.iter().all(|n| n.y > 0.99));
+    }
+
+    /// A flat floor at y = 0 cut into squares of side `step`, each split
+    /// along a diagonal: full of seams.
+    fn tiled_floor(n: i32, step: f32) -> Vec<[Vec3; 3]> {
+        let mut tris = Vec::new();
+        for i in -n..n {
+            for j in -n..n {
+                let p = |di: i32, dj: i32| Vec3::new((i + di) as f32 * step, 0.0, (j + dj) as f32 * step);
+                tris.push([p(0, 0), p(0, 1), p(1, 1)]);
+                tris.push([p(0, 0), p(1, 1), p(1, 0)]);
+            }
+        }
+        tris
+    }
+
+    /// A wall along z, `w` thick on either side of x = 0 and `h` tall. The
+    /// sides come before the top.
+    fn wall(w: f32, h: f32) -> Vec<[Vec3; 3]> {
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+        let v = Vec3::new;
+        let mut tris = Vec::new();
+        tris.extend(quad(v(w, 0.0, -5.0), v(w, h, -5.0), v(w, h, 5.0), v(w, 0.0, 5.0)));
+        tris.extend(quad(v(-w, 0.0, -5.0), v(-w, 0.0, 5.0), v(-w, h, 5.0), v(-w, h, -5.0)));
+        tris.extend(quad(v(-w, h, -5.0), v(-w, h, 5.0), v(w, h, 5.0), v(w, h, -5.0)));
+        tris
+    }
+
+    #[test]
+    fn floor_seams_push_straight_up() {
+        // However the triangles are ordered, a capsule sunk into a floor is
+        // pushed straight up, never away from a seam next to it.
+        let (half, r) = (0.5, 0.35);
+        let mut tris = tiled_floor(4, 0.5);
+        for _ in 0..2 {
+            tris.reverse();
+            let mut world = CollisionWorld::new(tris.clone(), 1.0);
+            let (mut scratch, mut normals) = (Vec::new(), Vec::new());
+            for k in 0..400 {
+                let x = -1.0 + (k % 20) as f32 * 0.1037;
+                let z = -1.0 + (k / 20) as f32 * 0.0971;
+                let start = Vec3::new(x, half + r - 0.05, z);
+                let mut pos = start;
+                normals.clear();
+                depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut normals);
+                let moved = pos - start;
+                assert!(
+                    Vec2::new(moved.x, moved.z).length() < 1e-5 && (pos.y - (half + r)).abs() < 1e-4,
+                    "pushed from {start} to {pos}"
+                );
+                assert!(normals.iter().all(|n| n.y > 0.9999), "tilted contact at {start}: {normals:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wall_top_edges_only_push_off_the_wall() {
+        let (half, r, w, h) = (0.5, 0.35, 0.36, 3.0);
+        let mut world = CollisionWorld::new(wall(w, h), 1.0);
+        let (mut scratch, mut normals) = (Vec::new(), Vec::new());
+        // Standing on top near either edge: straight up, not towards the middle.
+        for x in [-0.34, -0.3, -0.25, -0.15, 0.0, 0.15, 0.25, 0.3, 0.34] {
+            let start = Vec3::new(x, h + half + r - 0.05, 0.37);
+            let mut pos = start;
+            normals.clear();
+            depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut normals);
+            assert!(
+                (pos.x - x).abs() < 1e-5 && (pos.z - start.z).abs() < 1e-5 && (pos.y - (h + half + r)).abs() < 1e-4,
+                "pushed from {start} to {pos}"
+            );
+        }
+        // Past the edge the capsule rests on the edge itself and gets pushed
+        // away from it, outwards.
+        for x in [0.38, 0.45, 0.52] {
+            let start = Vec3::new(x, h + half + r - 0.05, 0.37);
+            let mut pos = start;
+            depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut normals);
+            let edge = Vec3::new(w, h, start.z);
+            let bottom = pos - Vec3::Y * half;
+            assert!(pos.x > x && (bottom.distance(edge) - r).abs() < 1e-4, "pushed from {start} to {pos}");
+        }
     }
 
     #[test]
