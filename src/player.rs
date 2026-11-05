@@ -1,5 +1,13 @@
-//! First-person controller: walking with gravity, flying with collisions,
-//! and noclip.
+//! The player's controller: walking with gravity, flying with collisions,
+//! and noclip, seen in first person or (V) from behind in third person.
+//!
+//! In first person you go where you press, relative to the view. In third
+//! person the mouse swings the camera around and the body is steered: it
+//! turns towards where you press no faster than its turn time allows, at
+//! speed no tighter than its turn radius, and runs the way it faces,
+//! speeding up and braking at their own rates.
+
+use std::f32::consts::{PI, TAU};
 
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
@@ -17,6 +25,21 @@ pub const GRAVITY: f32 = 22.0;
 /// Contacts whose normal points at least this much upwards count as ground
 /// (0.5 = slopes up to 60°, steep enough for octahedron and tetrahedron floors).
 pub const GROUND_Y: f32 = 0.5;
+/// How far above the eye the third-person camera turns about. Shots and
+/// spawns are aimed from there too: over the head, so the body isn't in the
+/// way of the crosshair.
+const PIVOT: f32 = 0.4;
+/// Walking pace (Ctrl), as a share of the walking speed setting (which is a
+/// run for these legs).
+const STROLL: f32 = 0.3;
+/// How long the body keeps facing where the camera looks after a shot (third
+/// person, standing still).
+pub const AIM_HOLD: f32 = 0.6;
+/// Steered along a wall, how hard the body still leans on it (m/s), to stay
+/// in touch.
+const LEAN: f32 = 0.5;
+/// Share of the acceleration left for steering in the air.
+const AIR: f32 = 0.4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MoveMode {
@@ -68,6 +91,18 @@ pub struct Player {
     pub trail: Vec<Vec3>,
     /// How long the player has been trying to walk without getting anywhere.
     pub stuck_time: f32,
+    /// Seen from behind: the camera follows and the body is steered.
+    pub third_person: bool,
+    /// Which way the body faces (yaw; the view's `yaw` in first person), and
+    /// how fast it's turning (rad/s, positive to the left).
+    pub heading: f32,
+    pub turn: f32,
+    /// Where the third-person camera turns about (the eye in first person),
+    /// and how far behind it the camera is.
+    pub pivot: Vec3,
+    pub boom: f32,
+    /// Time left facing where the camera looks, after a shot.
+    pub aim_hold: f32,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -82,6 +117,14 @@ impl Player {
 
     pub fn look_rotation(&self) -> Quat {
         Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+    }
+
+    /// Where the crosshair's line of sight starts, and which way it goes:
+    /// from the eye, or in third person from the pivot (the line from the
+    /// camera through the pivot, without the part behind the body).
+    pub fn sight(&self) -> (Vec3, Vec3) {
+        let from = if self.third_person { self.pivot } else { self.eye() };
+        (from, self.look_rotation() * Vec3::NEG_Z)
     }
 
     /// Point used for breadcrumbs: the feet when walking, the body otherwise.
@@ -116,6 +159,8 @@ impl Player {
         let f = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
         self.yaw = (-f.x).atan2(-f.z);
         self.pitch = 0.0;
+        self.heading = self.yaw;
+        self.turn = 0.0;
         self.trail.clear();
     }
 }
@@ -166,6 +211,9 @@ fn mode_keys(
         let target = if player.mode == MoveMode::Noclip { player.prev_mode } else { MoveMode::Noclip };
         player.set_mode(target);
     }
+    if keys.just_pressed(KeyCode::KeyV) {
+        player.third_person = !player.third_person;
+    }
     // Leaving noclip inside a wall: pop back into the middle of that cell.
     let p = &mut *player;
     if before == MoveMode::Noclip
@@ -189,6 +237,7 @@ pub struct MoveInput {
     pub dir: Vec2,
     pub sprint: bool,
     pub up: bool,
+    /// Down when flying, walking pace on foot.
     pub down: bool,
 }
 
@@ -253,16 +302,26 @@ fn movement(
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
     let MoveInput { dir: input, sprint, up, down } = input;
     p.touches.clear();
+    p.aim_hold = (p.aim_hold - dt).max(0.0);
     match p.mode {
         MoveMode::Walk => {
             let yaw = Quat::from_rotation_y(p.yaw);
-            let speed = settings.walk_speed * if sprint { 1.8 } else { 1.0 };
+            let speed = settings.walk_speed * if sprint { 1.8 } else if down { STROLL } else { 1.0 };
             let wish = (yaw * Vec3::new(input.x, 0.0, -input.y)).normalize_or_zero() * speed;
             let mut v = p.vel;
             let mut jumped = false;
+            // Third person steers the body; first person goes where it's
+            // pressed, quickly on the ground and slowly in the air.
+            let horiz = if p.third_person {
+                steer(p, settings, wish, dt)
+            } else {
+                p.heading = p.yaw;
+                p.turn = 0.0;
+                let rate = if p.grounded { 12.0 } else { 2.5 };
+                Vec3::new(v.x, 0.0, v.z).lerp(wish, 1.0 - (-rate * dt).exp())
+            };
             if p.grounded {
                 let n = p.ground_normal;
-                let horiz = Vec3::new(v.x, 0.0, v.z).lerp(wish, 1.0 - (-12.0 * dt).exp());
                 if up {
                     v = horiz + Vec3::Y * (2.0 * GRAVITY * settings.jump_height).sqrt();
                     jumped = true;
@@ -272,7 +331,6 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                     v = along.normalize_or_zero() * horiz.length() - n * 2.0;
                 }
             } else {
-                let horiz = Vec3::new(v.x, 0.0, v.z).lerp(wish, 1.0 - (-2.5 * dt).exp());
                 v.x = horiz.x;
                 v.z = horiz.z;
                 v.y = (v.y - GRAVITY * dt).max(-60.0);
@@ -310,7 +368,8 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             p.ground_body = best_body.filter(|_| p.grounded);
             p.vel = v;
             let trying = input != Vec2::ZERO || up;
-            if trying && Vec2::new(v.x, v.z).length() < 0.4 * settings.walk_speed {
+            let pace = if wish == Vec3::ZERO { settings.walk_speed } else { wish.length() };
+            if trying && Vec2::new(v.x, v.z).length() < 0.4 * pace {
                 p.stuck_time += dt;
             } else {
                 p.stuck_time = 0.0;
@@ -339,8 +398,91 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             p.grounded = false;
             p.ground_body = None;
             p.stuck_time = 0.0;
+            // Seen from behind, facing the way it flies (else where the camera looks).
+            let flat = Vec3::new(v.x, 0.0, v.z);
+            if !p.third_person {
+                (p.heading, p.turn) = (p.yaw, 0.0);
+            } else if flat.length() > 0.5 {
+                turn_towards(p, (-flat.x).atan2(-flat.z), PI / settings.turn_time.max(0.01), dt);
+            } else {
+                turn_towards(p, p.yaw, PI / settings.turn_time.max(0.01), dt);
+            }
         }
     }
+}
+
+/// `a` wrapped into -π..π.
+fn wrap(a: f32) -> f32 {
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+/// Turn the body towards `yaw`, no faster than `fastest` (rad/s), easing
+/// into the last few degrees.
+fn turn_towards(p: &mut Player, yaw: f32, fastest: f32, dt: f32) {
+    let error = wrap(yaw - p.heading);
+    p.turn = (error / 0.03).clamp(-fastest, fastest);
+    if (p.turn * dt).abs() > error.abs() {
+        p.turn = error / dt;
+    }
+    p.heading = wrap(p.heading + p.turn * dt);
+}
+
+/// Third person on foot: turn the body and say what the horizontal velocity
+/// becomes, given `wish` (which way, and how fast, the player asks to go).
+///
+/// The body turns towards the wish at most half a turn per `turn_time`. At
+/// speed its grip limits it too: it can't turn faster than `grip / speed`,
+/// so the tightest circle it can run round is `turn_radius` at the normal
+/// speed, and grows with the square of the speed. It runs the way it faces,
+/// speeding up and braking at their set rates, slowing for sharp turns and
+/// stopping to turn about. Along walls it runs along them rather than into
+/// them. In the air it can turn but has little say in where it goes.
+fn steer(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3 {
+    let horiz = Vec3::new(p.vel.x, 0.0, p.vel.z);
+    let want = wish.length();
+    let grip = settings.walk_speed.powi(2) / settings.turn_radius.max(0.05);
+    // Where to face: where we're going or, standing after a shot, where the
+    // camera looks.
+    let toward = if want > 0.0 {
+        Some((-wish.x).atan2(-wish.z))
+    } else {
+        (p.aim_hold > 0.0).then_some(p.yaw)
+    };
+    match toward {
+        Some(yaw) => {
+            let fastest = (PI / settings.turn_time.max(0.01)).min(grip / horiz.length().max(1e-3));
+            turn_towards(p, yaw, fastest, dt);
+        }
+        None => p.turn = 0.0,
+    }
+    if !p.grounded {
+        return horiz + (wish - horiz).clamp_length_max(settings.acceleration * AIR * dt);
+    }
+    let facing = Vec3::new(-p.heading.sin(), 0.0, -p.heading.cos());
+    // Slow down to turn sharply. Running, keep going round anything up to
+    // about 110° (full speed within 60°); from a standstill, turn more on
+    // the spot first (go within 60°, full speed within 25°).
+    let left = toward.map_or(0.0, |yaw| wrap(yaw - p.heading));
+    let moving = (horiz.length() / settings.walk_speed.max(0.1)).min(1.0);
+    let (lo, hi) = (0.5 - 0.8 * moving, 0.9 - 0.4 * moving);
+    let mut goal = facing * (want * ((left.cos() - lo) / (hi - lo)).clamp(0.0, 1.0));
+    // Along walls rather than into them (but into cubes, to push them).
+    for c in p.contacts.iter().filter(|c| c.body.is_none() && c.normal.y.abs() < GROUND_Y) {
+        if let Some(n) = Vec3::new(c.normal.x, 0.0, c.normal.z).try_normalize() {
+            let into = goal.dot(n);
+            if into < 0.0 {
+                goal -= n * (into + LEAN);
+            }
+        }
+    }
+    // Speed up or brake along the way to go; sideways, grip.
+    let along = goal.try_normalize().unwrap_or(facing);
+    let (target, forward) = (goal.length(), horiz.dot(along));
+    let side = horiz - along * forward;
+    let rate = if forward < 0.0 || forward > target { settings.braking } else { settings.acceleration };
+    let forward = forward + (target - forward).clamp(-rate * dt, rate * dt);
+    let side = side.clamp_length_max((side.length() - grip.max(settings.braking) * dt).max(0.0));
+    along * forward + side
 }
 
 /// Move with collisions in sub-steps no longer than half the radius, sliding
@@ -369,11 +511,54 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
     }
 }
 
-fn update_camera(player: Res<Player>, mut cameras: Query<&mut Transform, With<MainCamera>>) {
+/// The camera: at the eye, or in third person behind the pivot, pulled in
+/// at once when something comes between and easing back out after.
+fn update_camera(
+    time: Res<Time>,
+    settings: Res<PlayerSettings>,
+    mut player: ResMut<Player>,
+    mut world: ResMut<CollisionWorld>,
+    mut cameras: Query<&mut Transform, With<MainCamera>>,
+) {
+    let p = &mut *player;
+    let look = p.look_rotation();
+    let eye = p.eye();
+    let at = if p.third_person {
+        // Over the head, unless something's in the way.
+        let reach = PIVOT + 0.15;
+        let up = world.ray(eye, eye + Vec3::Y * reach).map_or(PIVOT, |h| (h.t * reach - 0.15).max(0.0));
+        p.pivot = eye + Vec3::Y * up;
+        let room = boom(&mut world, p.pivot, look, settings.camera_distance);
+        let ease = 1.0 - (-4.0 * time.delta_secs()).exp();
+        p.boom = if room < p.boom { room } else { p.boom + (room - p.boom) * ease };
+        p.pivot + look * Vec3::Z * p.boom
+    } else {
+        p.pivot = eye;
+        p.boom = 0.0;
+        eye
+    };
     for mut t in &mut cameras {
-        t.translation = player.eye();
-        t.rotation = player.look_rotation();
+        t.translation = at;
+        t.rotation = look;
     }
+}
+
+/// How far behind `pivot` (looking along `look`) the camera can be, up to
+/// `want`, keeping walls and cubes off the lens: rays back from the pivot
+/// along the middle and the corners of the view.
+pub fn boom(world: &mut CollisionWorld, pivot: Vec3, look: Quat, want: f32) -> f32 {
+    const SIDE: f32 = 0.12;
+    const GAP: f32 = 0.15;
+    let back = look * Vec3::Z;
+    let reach = want + GAP;
+    let mut room = want;
+    for (x, y) in [(0.0, 0.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        let from = pivot + look * Vec3::new(x * SIDE, y * SIDE, 0.0);
+        if let Some(hit) = world.ray(from, from + back * reach) {
+            room = room.min(hit.t * reach - GAP);
+        }
+    }
+    room.max(0.05)
 }
 
 #[cfg(test)]
@@ -438,12 +623,12 @@ mod tests {
         }
     }
 
-    /// Steer the real walking controller along `route` (points on the
-    /// ground) from `start`, failing if it falls well below the route or
-    /// takes too long.
-    fn follow(world: &mut CollisionWorld, start: Vec3, route: &[Vec3]) -> Result<(), String> {
+    /// Steer the real walking controller (first or third person) along
+    /// `route` (points on the ground) from `start`, failing if it falls well
+    /// below the route or takes too long.
+    fn follow(world: &mut CollisionWorld, start: Vec3, route: &[Vec3], third_person: bool) -> Result<(), String> {
         let settings = PlayerSettings::default();
-        let mut p = Player { pos: start + Vec3::Y * (HALF + RADIUS + 0.02), ..default() };
+        let mut p = Player { pos: start + Vec3::Y * (HALF + RADIUS + 0.02), third_person, ..default() };
         let lowest = route.iter().fold(start.y, |m, q| m.min(q.y)) - 1.5;
         let mut prev = start;
         for &goal in route {
@@ -478,7 +663,7 @@ mod tests {
         for (i, e) in w.nav.edges.iter().enumerate() {
             let mut route = e.via.clone();
             route.push(w.nav.nodes[e.b as usize]);
-            if let Err(why) = follow(&mut world, w.nav.nodes[e.a as usize], &route) {
+            if let Err(why) = follow(&mut world, w.nav.nodes[e.a as usize], &route, false) {
                 failures.push(format!("edge {i}: {why}"));
             }
         }
@@ -526,6 +711,173 @@ mod tests {
                 assert!(p.grounded && moved.length() < 0.1, "{kind:?} seed {seed}: spawn at {feet} ended at {} moved {moved}", p.pos);
             }
         }
+    }
+
+    /// A flat floor 200 m across, and maybe a wall along x = `wall`
+    /// (facing -x).
+    fn floor_world(wall: Option<f32>) -> CollisionWorld {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-100.0, 0.0, -100.0), at(100.0, 0.0, -100.0), at(100.0, 0.0, 100.0), at(-100.0, 0.0, 100.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        if let Some(x) = wall {
+            let (e, f, g, h) = (at(x, 0.0, -100.0), at(x, 0.0, 100.0), at(x, 3.0, 100.0), at(x, 3.0, -100.0));
+            tris.extend([[e, f, g], [e, g, h]]);
+        }
+        CollisionWorld::new(tris, 2.0)
+    }
+
+    /// Someone standing on [`floor_world`] at `(x, z)` in third person,
+    /// facing (and looking) along -z.
+    fn third_person_at(world: &mut CollisionWorld, x: f32, z: f32) -> Player {
+        let mut p = Player { pos: Vec3::new(x, HALF + RADIUS + 0.01, z), third_person: true, ..default() };
+        for _ in 0..10 {
+            step(&mut p, world, &PlayerSettings::default(), MoveInput::default(), DT);
+        }
+        assert!(p.grounded);
+        p
+    }
+
+    fn ground_speed(p: &Player) -> f32 {
+        Vec2::new(p.vel.x, p.vel.z).length()
+    }
+
+    #[test]
+    fn third_person_turns_about_in_the_turn_time() {
+        let mut world = floor_world(None);
+        for turn_time in [0.15, 0.3, 0.8] {
+            let settings = PlayerSettings { turn_time, ..default() };
+            let mut p = third_person_at(&mut world, 0.0, 0.0);
+            let start = p.pos;
+            // Back towards the camera: half a turn on the spot.
+            let back = MoveInput { dir: Vec2::NEG_Y, ..default() };
+            let mut t = 0.0;
+            while wrap(p.heading - PI).abs() > 3f32.to_radians() {
+                step(&mut p, &mut world, &settings, back, DT);
+                t += DT;
+                assert!(t < 3.0, "turn time {turn_time}: never came about");
+            }
+            assert!((0.85 * turn_time..1.25 * turn_time + DT).contains(&t), "turn time {turn_time}: took {t:.3} s");
+            let moved = Vec2::new(p.pos.x - start.x, p.pos.z - start.z).length();
+            assert!(moved < 0.25 + turn_time, "turn time {turn_time}: wandered {moved:.2} m while turning");
+        }
+    }
+
+    #[test]
+    fn third_person_turns_no_tighter_than_the_turn_radius() {
+        // Keep asking for 60° to the left of the way it faces: it runs round
+        // in the tightest circle it can, without slowing down.
+        let mut world = floor_world(None);
+        for (radius, sprint) in [(1.0, false), (1.0, true), (2.5, false), (0.4, false)] {
+            let settings = PlayerSettings { turn_radius: radius, ..default() };
+            let mut p = third_person_at(&mut world, 0.0, 0.0);
+            let input = MoveInput { dir: Vec2::Y, sprint, ..default() };
+            let speed = settings.walk_speed * if sprint { 1.8 } else { 1.0 };
+            // Grip widens the circle with the square of the speed; the turn
+            // time sets the tightest it can be at any speed.
+            let want = (radius * (speed / settings.walk_speed).powi(2)).max(speed * settings.turn_time / PI);
+            let mut track = Vec::new();
+            for k in 0..400 {
+                p.yaw = p.heading + 60f32.to_radians();
+                step(&mut p, &mut world, &settings, input, DT);
+                if k >= 120 {
+                    track.push(Vec2::new(p.pos.x, p.pos.z));
+                }
+            }
+            assert!((ground_speed(&p) - speed).abs() < 0.05, "radius {radius} sprint {sprint}: speed {}", ground_speed(&p));
+            // The circle through each three points a few frames apart.
+            let circles: Vec<f32> = track
+                .windows(9)
+                .map(|w| {
+                    let (a, b, c) = (w[0], w[4], w[8]);
+                    let area = (b - a).perp_dot(c - a).abs() / 2.0;
+                    a.distance(b) * b.distance(c) * c.distance(a) / (4.0 * area)
+                })
+                .collect();
+            let r = circles.iter().sum::<f32>() / circles.len() as f32;
+            assert!((r - want).abs() < 0.03 * want, "radius {radius} sprint {sprint}: ran round {r:.2} m, not {want:.2} m");
+        }
+    }
+
+    #[test]
+    fn third_person_speeds_up_and_brakes_at_the_set_rates() {
+        let mut world = floor_world(None);
+        for (acceleration, braking) in [(20.0, 30.0), (6.0, 60.0)] {
+            let settings = PlayerSettings { acceleration, braking, ..default() };
+            let mut p = third_person_at(&mut world, 0.0, 0.0);
+            let full = settings.walk_speed;
+            let ahead = MoveInput { dir: Vec2::Y, ..default() };
+            let mut t = 0.0;
+            while ground_speed(&p) < full - 0.01 {
+                step(&mut p, &mut world, &settings, ahead, DT);
+                t += DT;
+                assert!(t < 5.0);
+            }
+            assert!((t - full / acceleration).abs() < 2.5 * DT, "accel {acceleration}: full speed after {t:.3} s");
+            for _ in 0..30 {
+                step(&mut p, &mut world, &settings, ahead, DT);
+            }
+            let mut t = 0.0;
+            while ground_speed(&p) > 0.01 {
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                t += DT;
+                assert!(t < 5.0);
+            }
+            assert!((t - full / braking).abs() < 2.5 * DT, "braking {braking}: stopped after {t:.3} s");
+        }
+    }
+
+    #[test]
+    fn third_person_runs_along_walls() {
+        // Steered at 45° into a wall, it runs along it at the speed that
+        // leaves (and keeps touching it, and facing where it's steered).
+        let mut world = floor_world(Some(2.0));
+        let settings = PlayerSettings::default();
+        let mut p = third_person_at(&mut world, 1.0, 0.0);
+        p.yaw = -45f32.to_radians();
+        let ahead = MoveInput { dir: Vec2::Y, ..default() };
+        for _ in 0..120 {
+            step(&mut p, &mut world, &settings, ahead, DT);
+        }
+        let along = -p.vel.z;
+        let want = settings.walk_speed * 45f32.to_radians().cos();
+        assert!((along - want).abs() < 0.1 * want, "slid along at {along:.2} m/s, not {want:.2}");
+        assert!(p.pos.x > 2.0 - RADIUS - 0.02, "came away from the wall to x = {}", p.pos.x);
+        assert!(wrap(p.heading - p.yaw).abs() < 0.01);
+    }
+
+    #[test]
+    fn third_person_finds_its_way_through_mazes() {
+        // Steering at each passage and cell in turn, it gets from the start
+        // to the goal without getting stuck on corners.
+        for tiling in TILINGS {
+            let (maze, mut world) = maze_2d(tiling);
+            let geo = &maze.geo;
+            let mut route = Vec::new();
+            for w in maze.solution.windows(2) {
+                let link = maze.link_between(w[0], w[1]).expect("solution steps are linked");
+                route.push(geo.links[link as usize].point);
+                route.push(geo.cells[w[1] as usize].center);
+            }
+            let start = geo.cells[maze.start as usize].center;
+            follow(&mut world, start, &route, true).unwrap_or_else(|why| panic!("{tiling:?}: {why}"));
+        }
+    }
+
+    #[test]
+    fn third_person_camera_keeps_out_of_walls() {
+        let mut world = floor_world(Some(5.0));
+        let pivot = Vec3::new(4.0, 1.5, 0.0);
+        // Looking away from the wall, it's behind the camera: in close.
+        let away = Quat::from_rotation_y(90f32.to_radians());
+        let room = boom(&mut world, pivot, away, 3.5);
+        assert!((room - 0.85).abs() < 0.02, "camera {room:.2} m back with the wall 1 m behind");
+        // Looking at it, the camera has all the room it wants.
+        let towards = Quat::from_rotation_y(-90f32.to_radians());
+        assert_eq!(boom(&mut world, pivot, towards, 3.5), 3.5);
+        // Looking up, the camera would go under the floor.
+        let up = Quat::from_euler(EulerRot::YXZ, 0.0, 1.2, 0.0);
+        let room = boom(&mut world, pivot, up, 3.5);
+        assert!(room < 1.5 / 1.2f32.sin() - 0.1, "camera {room:.2} m back, under the floor");
     }
 
     #[test]

@@ -18,13 +18,15 @@
 //!   paths (indices into their lists), gap, rise, width; terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
 //!   block, over, under, tall
-//! * player: mode (walk|fly|noclip), view (inside|outside|top|goal),
-//!   eye / look (x,y,z: noclip camera position and target), yaw / pitch
-//!   (degrees, added to the view), walk (seconds of holding W), press
-//!   (KEY@FRAME,... taps N/F/H/B/R/Space), path (0|1)
+//! * player: mode (walk|fly|noclip), third (1 = third person), view
+//!   (inside|outside|top|goal), eye / look (x,y,z: noclip camera position
+//!   and target), yaw / pitch (degrees, added to the view), walk (seconds
+//!   of holding W), press (KEY@FRAME,... taps N/F/V/H/B/R/Q/M/Space), hold
+//!   (KEY@FROM-TO,... holds W/A/S/D/Shift/Ctrl/Space and the rest over a
+//!   span of frames), path (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
-//!   screenshot frame), novsync (1 = uncapped frame rate), menu (1 = keep
-//!   the menu open)
+//!   screenshot frame, or frames a,b,c: one picture each, named file_N.png),
+//!   novsync (1 = uncapped frame rate), menu (1 = keep the menu open)
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
@@ -186,6 +188,7 @@ fn apply_preset(
         }
     }
     game.models = shot.get("models") == Some("1");
+    player.third_person = shot.get("third") == Some("1");
     game.spawn_menu = shot.get("spawnmenu") == Some("1");
     player.mode = match shot.get("mode") {
         Some("fly") => MoveMode::Fly,
@@ -204,16 +207,43 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "R" => KeyCode::KeyR,
         "Q" => KeyCode::KeyQ,
         "M" => KeyCode::KeyM,
+        "V" => KeyCode::KeyV,
+        "W" => KeyCode::KeyW,
+        "A" => KeyCode::KeyA,
+        "S" => KeyCode::KeyS,
+        "D" => KeyCode::KeyD,
+        "Shift" => KeyCode::ShiftLeft,
+        "Ctrl" => KeyCode::ControlLeft,
         "Space" => KeyCode::Space,
         _ => return None,
     })
 }
 
 fn hold_keys(shot: Res<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse: ResMut<ButtonInput<MouseButton>>) {
+    // walk=SECONDS holds W; hold=KEY@FROM-TO,... holds keys from one frame
+    // until another.
+    let mut held = Vec::new();
     if shot.walk_frames > 0 {
-        keys.press(KeyCode::KeyW);
-    } else {
-        keys.release(KeyCode::KeyW);
+        held.push(KeyCode::KeyW);
+    }
+    let mut managed = vec![KeyCode::KeyW];
+    for hold in shot.get("hold").unwrap_or("").split(',') {
+        let Some((key, span)) = hold.split_once('@') else { continue };
+        let Some((from, to)) = span.split_once('-') else { continue };
+        let (Ok(from), Ok(to), Some(code)) = (from.parse::<u32>(), to.parse::<u32>(), key_code(key)) else { continue };
+        managed.push(code);
+        if (from..to).contains(&(shot.frame + 1)) {
+            held.push(code);
+        }
+    }
+    for code in managed {
+        if held.contains(&code) {
+            if !keys.pressed(code) {
+                keys.press(code);
+            }
+        } else if keys.pressed(code) {
+            keys.release(code);
+        }
     }
     // press=KEY@FRAME,KEY@FRAME: tap keys on given frames.
     for tap in shot.get("press").unwrap_or("").split(',') {
@@ -333,20 +363,38 @@ fn shoot(
     if shot.frame > 2 && shot.walk_frames > 0 {
         shot.walk_frames -= 1;
     }
-    let shoot_at = shot.num("at").map(|f| f as u32).unwrap_or(
-        shot.num("wait").unwrap_or(90.0) as u32 + (shot.num("walk").unwrap_or(0.0) * 60.0) as u32,
-    );
-    if shot.frame == shoot_at {
+    let frames: Vec<u32> = match shot.get("at") {
+        Some(at) => at.split(',').filter_map(|f| f.parse().ok()).collect(),
+        None => vec![shot.num("wait").unwrap_or(90.0) as u32 + (shot.num("walk").unwrap_or(0.0) * 60.0) as u32],
+    };
+    let last = frames.iter().copied().max().unwrap_or(90);
+    if frames.contains(&shot.frame) {
+        let path = match shot.path.rsplit_once('.') {
+            Some((stem, ext)) if frames.len() > 1 => format!("{stem}_{}.{ext}", shot.frame),
+            _ => shot.path.clone(),
+        };
         let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let (cells, tris, ms) = current.as_ref().map_or((0, 0, 0.0), |c| (c.cell_count(), c.triangles, c.generation_ms));
         info!(
-            "screenshot: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} mode {:?} cells {cells} tris {tris} \
-             gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} error {:?}",
-            player.pos, player.vel, player.grounded, player.mode, player.stuck_time, combat.health, combat.kills, combat.deaths, game.error
+            "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} mode {:?} heading {:.0}° turn {:.1} boom {:.2} \
+             cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} error {:?}",
+            shot.frame,
+            player.pos,
+            player.vel,
+            player.grounded,
+            player.mode,
+            player.heading.to_degrees(),
+            player.turn,
+            player.boom,
+            player.stuck_time,
+            combat.health,
+            combat.kills,
+            combat.deaths,
+            game.error
         );
-        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(shot.path.clone()));
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
     }
-    if shot.frame == shoot_at + 30 {
+    if shot.frame == last + 30 {
         exit.write(AppExit::Success);
     }
 }

@@ -4,24 +4,31 @@
 //! moving their parts. Walkers walk, reach out when they give chase and
 //! swing when they hit; flies spin their rings and keep an eye on you; the
 //! gun bobs, kicks and flashes. Shot, they flash; killed, they fly apart.
+//!
+//! In third person the player is a walker too, in the grey of the gun
+//! sprite's hand and holding the gun. It stands about, walks and runs,
+//! blending between them with its speed; leans into turns, speeding up and
+//! braking; jumps, falls and hovers; and raises the gun to shoot.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bevy::prelude::*;
 
 use crate::build::MeshBuf;
+use crate::collision::CollisionWorld;
 use crate::combat::Combat;
 use crate::enemies::{Enemy, EnemySprite, Species};
-use crate::player::{MoveMode, Player};
+use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, RADIUS};
 use crate::{GameState, MainCamera, PlayerSettings};
 
 pub struct ModelPlugin;
 
 impl Plugin for ModelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load)
-            .add_systems(PostStartup, spawn_gun)
-            .add_systems(Update, (rig_new_enemies, switch, animate_enemies, animate_gun).chain().after(crate::cubes::PhysicsSet));
+        app.add_systems(Startup, load).add_systems(PostStartup, (spawn_gun, spawn_avatar)).add_systems(
+            Update,
+            (rig_new_enemies, switch, animate_enemies, animate_gun, animate_avatar).chain().after(crate::cubes::PhysicsSet),
+        );
     }
 }
 
@@ -202,6 +209,11 @@ fn red() -> Color {
     srgb(226, 64, 70)
 }
 
+/// The grey of the hand holding the gun sprite: the player's colour.
+fn grey() -> Color {
+    srgb(95, 95, 95)
+}
+
 // ---------------------------------------------------------------------------
 // Assets
 
@@ -252,6 +264,11 @@ const FLY_JOINTS: [(Option<usize>, Vec3); fly::COUNT] =
 struct ModelAssets {
     walker: Vec<Handle<Mesh>>,
     fly: Vec<Handle<Mesh>>,
+    /// The player's body: a walker in grey.
+    player: Vec<Handle<Mesh>>,
+    skin: Handle<StandardMaterial>,
+    /// The muzzle flash of the gun in hand, which shows from any side.
+    burst: Handle<Mesh>,
     /// Lit, coloured by the meshes, glowing a little so they show in the
     /// dark like the sprites do.
     body: Handle<StandardMaterial>,
@@ -264,30 +281,29 @@ struct ModelAssets {
     flash: Handle<StandardMaterial>,
 }
 
-fn walker_meshes() -> Vec<Mesh> {
-    let red = red();
-    let joint = red.darker(0.08);
+fn walker_meshes(skin: Color) -> Vec<Mesh> {
+    let joint = skin.darker(0.08);
     let mut parts: Vec<Shape> = (0..walker::COUNT).map(|_| Shape::default()).collect();
     parts[walker::PELVIS].ball(Vec3::ZERO, Vec3::new(0.12, 0.07, 0.07), 1, joint);
-    parts[walker::TORSO].tube(Vec3::ZERO, Vec3::new(0.0, 0.44, 0.0), (0.06, 0.055), 6, red);
-    parts[walker::TORSO].tube(Vec3::new(-0.1, 0.38, 0.0), Vec3::new(0.1, 0.38, 0.0), (0.045, 0.045), 6, red);
+    parts[walker::TORSO].tube(Vec3::ZERO, Vec3::new(0.0, 0.44, 0.0), (0.06, 0.055), 6, skin);
+    parts[walker::TORSO].tube(Vec3::new(-0.1, 0.38, 0.0), Vec3::new(0.1, 0.38, 0.0), (0.045, 0.045), 6, skin);
     let head = &mut parts[walker::HEAD];
-    head.tube(Vec3::ZERO, Vec3::new(0.0, 0.08, 0.0), (0.04, 0.04), 6, red);
-    head.ball(Vec3::new(0.0, 0.27, 0.0), Vec3::splat(0.25), 1, red);
-    head.tube(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 0.62, 0.0), (0.018, 0.014), 5, red);
-    head.ball(Vec3::new(0.0, 0.64, 0.0), Vec3::splat(0.035), 0, red);
+    head.tube(Vec3::ZERO, Vec3::new(0.0, 0.08, 0.0), (0.04, 0.04), 6, skin);
+    head.ball(Vec3::new(0.0, 0.27, 0.0), Vec3::splat(0.25), 1, skin);
+    head.tube(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 0.62, 0.0), (0.018, 0.014), 5, skin);
+    head.ball(Vec3::new(0.0, 0.64, 0.0), Vec3::splat(0.035), 0, skin);
     for x in [-0.085, 0.085] {
         parts[walker::EYES].ball(Vec3::new(x, 0.3, -0.215), Vec3::new(0.045, 0.05, 0.03), 1, Color::WHITE);
     }
     for k in 0..2 {
-        parts[walker::ARMS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.3, 0.0), (0.05, 0.045), 6, red);
+        parts[walker::ARMS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.3, 0.0), (0.05, 0.045), 6, skin);
         parts[walker::ARMS[k]].ball(Vec3::new(0.0, -0.3, 0.0), Vec3::splat(0.05), 0, joint);
-        parts[walker::FOREARMS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.26, 0.0), (0.045, 0.04), 6, red);
-        parts[walker::FOREARMS[k]].ball(Vec3::new(0.0, -0.3, 0.0), Vec3::splat(0.065), 1, red);
-        parts[walker::THIGHS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.34, 0.0), (0.06, 0.05), 6, red);
+        parts[walker::FOREARMS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.26, 0.0), (0.045, 0.04), 6, skin);
+        parts[walker::FOREARMS[k]].ball(Vec3::new(0.0, -0.3, 0.0), Vec3::splat(0.065), 1, skin);
+        parts[walker::THIGHS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.34, 0.0), (0.06, 0.05), 6, skin);
         parts[walker::THIGHS[k]].ball(Vec3::new(0.0, -0.34, 0.0), Vec3::splat(0.055), 0, joint);
-        parts[walker::SHINS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.3, 0.0), (0.05, 0.045), 6, red);
-        parts[walker::SHINS[k]].ball(Vec3::new(0.0, -0.33, -0.05), Vec3::new(0.06, 0.04, 0.1), 1, joint);
+        parts[walker::SHINS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.3, 0.0), (0.05, 0.045), 6, skin);
+        parts[walker::SHINS[k]].ball(FOOT, FOOT_SIZE, 1, joint);
     }
     parts.into_iter().map(Shape::mesh).collect()
 }
@@ -329,14 +345,36 @@ fn gun_meshes() -> [Mesh; 4] {
     [frame.mesh(), slide.mesh(), strip.mesh(), flash.mesh()]
 }
 
+/// The muzzle flash seen from outside: the star, and crossed spikes along the
+/// barrel so it shows from the side too.
+fn burst_mesh() -> Mesh {
+    let mut burst = Shape::default();
+    burst.star(5, 0.022, 0.075, Color::WHITE);
+    for rot in [Quat::IDENTITY, Quat::from_rotation_z(FRAC_PI_2)] {
+        let at = |x: f32, z: f32| rot * Vec3::new(x, 0.0, z);
+        burst.quad([at(0.0, 0.01), at(0.035, -0.05), at(0.0, -0.17), at(-0.035, -0.05)], rot * Vec3::Y, Color::WHITE);
+    }
+    burst.mesh()
+}
+
 fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let mut add = |m: Mesh| meshes.add(m);
-    let walker = walker_meshes().into_iter().map(&mut add).collect();
+    let walker = walker_meshes(red()).into_iter().map(&mut add).collect();
     let fly = fly_meshes().into_iter().map(&mut add).collect();
+    let player = walker_meshes(grey()).into_iter().map(&mut add).collect();
     let gun = gun_meshes().map(&mut add);
+    let burst = add(burst_mesh());
     commands.insert_resource(ModelAssets {
         walker,
         fly,
+        player,
+        skin: materials.add(StandardMaterial {
+            perceptual_roughness: 0.85,
+            reflectance: 0.15,
+            emissive: LinearRgba::rgb(0.02, 0.02, 0.025),
+            ..default()
+        }),
+        burst,
         body: materials.add(StandardMaterial {
             perceptual_roughness: 0.85,
             reflectance: 0.15,
@@ -644,7 +682,7 @@ fn animate_gun(
     mut lights: Query<&mut PointLight>,
 ) {
     let Ok((mut gun, mut tf, mut visibility)) = guns.single_mut() else { return };
-    let shown = game.models && settings.gun;
+    let shown = game.models && settings.gun && !player.third_person;
     visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
     let t = combat.since_shot;
     let firing = shown && t < 0.06;
@@ -694,5 +732,517 @@ fn animate_gun(
         flash.translation = tf.transform_point(MUZZLE) * 0.5;
         flash.rotation = Quat::from_rotation_z(gun.roll);
         flash.scale = Vec3::splat(if firing { GUN_SCALE * fov * 0.5 * size } else { 1e-4 });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The player's body (third person)
+
+/// The player's walker (on the root of the model).
+#[derive(Component)]
+struct Avatar {
+    parts: Vec<Entity>,
+    gun: Entity,
+    flash: Entity,
+    light: Entity,
+    /// Through the stride: 0..1 is a step with each foot.
+    phase: f32,
+    /// Eased: pace over the ground, how far into the air, the whole body's
+    /// lean (forwards, to the left), how far the gun is raised.
+    pace: f32,
+    air: f32,
+    lean: Vec2,
+    aim: f32,
+    time: f32,
+    /// Last frame's speed, to lean into speeding up and braking; time off
+    /// the ground.
+    last_speed: f32,
+    falling: f32,
+    /// The last shot seen, to roll the flash afresh for each.
+    since_shot: f32,
+    roll: f32,
+}
+
+/// Walker legs: hip to knee, and the foot (middle and radii) on the shin.
+const THIGH: f32 = 0.34;
+const FOOT: Vec3 = Vec3::new(0.0, -0.33, -0.05);
+const FOOT_SIZE: Vec3 = Vec3::new(0.06, 0.04, 0.1);
+/// From the middle of the walking capsule down to the floor.
+const FLOOR: f32 = HALF + RADIUS;
+/// The gun in hand: how big, and where it sits on the right forearm so the
+/// grip is in the fist and the barrel runs along the arm.
+const HAND_GUN: f32 = 1.3;
+const HAND_GRIP: Vec3 = Vec3::new(0.0, -0.31, -0.065);
+
+/// A walker's pose: each part's turn (about x, then y, then z) from where it
+/// hangs, and how far the pelvis is raised.
+#[derive(Clone, Copy, Default)]
+struct Pose {
+    turns: [Vec3; walker::COUNT],
+    rise: f32,
+}
+
+impl Pose {
+    /// Part of the way (`t`) to `other`.
+    fn mix(mut self, other: &Pose, t: f32) -> Pose {
+        for (a, b) in self.turns.iter_mut().zip(&other.turns) {
+            *a = a.lerp(*b, t);
+        }
+        self.rise += (other.rise - self.rise) * t;
+        self
+    }
+
+    /// Add `w` of `other` (for weighted sums).
+    fn add(&mut self, other: &Pose, w: f32) {
+        for (a, b) in self.turns.iter_mut().zip(&other.turns) {
+            *a += *b * w;
+        }
+        self.rise += other.rise * w;
+    }
+}
+
+/// Which way is outwards (x) for the leg or arm on `side` (0 left, 1 right).
+fn outwards(side: usize) -> f32 {
+    if side == 0 { -1.0 } else { 1.0 }
+}
+
+/// Standing about: breathing, shifting its weight, looking around a little.
+fn idle_pose(t: f32) -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    let breath = (1.5 * t).sin();
+    for side in 0..2 {
+        let out = outwards(side);
+        p.turns[THIGHS[side]] = Vec3::new(0.02, 0.0, out * 0.05);
+        p.turns[SHINS[side]] = Vec3::new(-0.06, 0.0, -out * 0.05);
+        p.turns[ARMS[side]] = Vec3::new(0.05 + 0.02 * breath, 0.0, out * (0.14 + 0.02 * breath));
+        p.turns[FOREARMS[side]] = Vec3::new(0.25, 0.0, 0.0);
+    }
+    p.turns[PELVIS] = Vec3::new(0.0, 0.0, 0.025 * (0.55 * t).sin());
+    p.turns[TORSO] = Vec3::new(-0.02 + 0.015 * breath, 0.0, -0.02 * (0.55 * t).sin());
+    p.turns[HEAD] = Vec3::new(0.03 + 0.03 * (0.31 * t).sin(), 0.3 * (0.23 * t).sin() * (0.41 * t).sin(), 0.0);
+    p
+}
+
+/// Walking: `phase` through the stride, `amp` how long the steps are (1 at
+/// a brisk walk).
+fn walk_pose(phase: f32, amp: f32) -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    let s = (TAU * phase).sin();
+    for side in 0..2 {
+        let out = outwards(side);
+        let u = phase + 0.5 * side as f32;
+        let su = (TAU * u).sin();
+        // Forward and back, the knee bending as the foot swings through.
+        p.turns[THIGHS[side]] = Vec3::new(0.42 * amp * su, 0.0, out * 0.03);
+        let lift = (TAU * (u + 0.02)).cos().max(0.0).powf(1.5);
+        p.turns[SHINS[side]] = Vec3::new(-0.06 - 0.95 * amp * lift, 0.0, -out * 0.03);
+        // Arms swing against the legs.
+        let swing = -0.38 * amp * su;
+        p.turns[ARMS[side]] = Vec3::new(swing, 0.0, out * 0.12);
+        p.turns[FOREARMS[side]] = Vec3::new(0.25 + 0.3 * swing.max(0.0), 0.0, 0.0);
+    }
+    // Hips turn with the leg going forward, shoulders against them.
+    p.turns[PELVIS] = Vec3::new(0.0, -0.1 * amp * s, 0.0);
+    p.turns[TORSO] = Vec3::new(-0.05, 0.15 * amp * s, 0.0);
+    p.turns[HEAD] = Vec3::new(0.05, -0.05 * amp * s, 0.0);
+    p
+}
+
+/// Running: `phase` through the stride, `r` how hard (1 at about 6 m/s).
+fn run_pose(phase: f32, r: f32) -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    let s = (TAU * phase).sin();
+    for side in 0..2 {
+        let out = outwards(side);
+        let u = phase + 0.5 * side as f32;
+        let (su, cu) = (TAU * u).sin_cos();
+        p.turns[THIGHS[side]] = Vec3::new(0.15 + 0.72 * r * su, 0.0, out * 0.02);
+        // The heel kicks up behind as the leg swings through; the knee gives
+        // under the weight in the middle of the stance.
+        let kick = (TAU * (u + 0.06)).cos().max(0.0).powi(2);
+        let stance = (-cu).max(0.0).powi(2);
+        p.turns[SHINS[side]] = Vec3::new(-0.3 - 1.45 * r * kick - 0.4 * stance, 0.0, -out * 0.02);
+        // Arms bent, pumping against the legs.
+        let swing = 0.1 - 0.62 * r * su;
+        p.turns[ARMS[side]] = Vec3::new(swing, 0.0, out * 0.16);
+        p.turns[FOREARMS[side]] = Vec3::new(1.3 + 0.35 * (swing - 0.1).max(0.0), 0.0, 0.0);
+    }
+    p.turns[PELVIS] = Vec3::new(0.0, -0.13 * r * s, 0.0);
+    p.turns[TORSO] = Vec3::new(-0.16 - 0.12 * (r - 0.8).max(0.0), 0.26 * r * s, 0.0);
+    p.turns[HEAD] = Vec3::new(0.12, -0.12 * r * s, 0.0);
+    p
+}
+
+/// In the air: a knee up on the way up (`rising` 1), legs and arms out on
+/// the way down (0).
+fn air_pose(rising: f32) -> Pose {
+    use walker::*;
+    let (mut up, mut down) = (Pose::default(), Pose::default());
+    for side in 0..2 {
+        let out = outwards(side);
+        let lead = side == 0;
+        up.turns[THIGHS[side]] = Vec3::new(if lead { 1.0 } else { 0.3 }, 0.0, out * 0.05);
+        up.turns[SHINS[side]] = Vec3::new(if lead { -1.4 } else { -0.7 }, 0.0, 0.0);
+        up.turns[ARMS[side]] = Vec3::new(if lead { -0.3 } else { 0.9 }, 0.0, out * 0.35);
+        up.turns[FOREARMS[side]] = Vec3::new(0.8, 0.0, 0.0);
+        down.turns[THIGHS[side]] = Vec3::new(0.35, 0.0, out * 0.12);
+        down.turns[SHINS[side]] = Vec3::new(-0.55, 0.0, 0.0);
+        down.turns[ARMS[side]] = Vec3::new(0.25, 0.0, out * 1.0);
+        down.turns[FOREARMS[side]] = Vec3::new(0.35, 0.0, 0.0);
+    }
+    up.turns[TORSO] = Vec3::new(-0.12, 0.0, 0.0);
+    up.turns[HEAD] = Vec3::new(0.1, 0.0, 0.0);
+    down.turns[TORSO] = Vec3::new(0.04, 0.0, 0.0);
+    (up.rise, down.rise) = (0.04, 0.04);
+    down.mix(&up, rising)
+}
+
+/// Flying: hanging in the air, legs dangling, arms out for balance.
+fn hover_pose(t: f32) -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    for side in 0..2 {
+        let out = outwards(side);
+        let wave = (1.7 * t + 1.3 * side as f32).sin();
+        p.turns[THIGHS[side]] = Vec3::new(0.3 + 0.08 * wave, 0.0, out * 0.06);
+        p.turns[SHINS[side]] = Vec3::new(-0.5 - 0.12 * wave, 0.0, 0.0);
+        p.turns[ARMS[side]] = Vec3::new(0.15, 0.0, out * (0.6 + 0.06 * wave));
+        p.turns[FOREARMS[side]] = Vec3::new(0.45, 0.0, 0.0);
+    }
+    p.turns[TORSO] = Vec3::new(-0.06, 0.0, 0.0);
+    p.turns[HEAD] = Vec3::new(0.06, 0.0, 0.0);
+    p.rise = 0.04;
+    p
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much it's running rather than walking at `pace` (m/s): these legs
+/// can't walk much faster than 2 m/s.
+fn running(pace: f32) -> f32 {
+    smoothstep(2.0, 3.2, pace)
+}
+
+/// How much of standing, walking and running to mix at `pace` (m/s). They
+/// add up to one.
+fn gait_weights(pace: f32) -> [f32; 3] {
+    let (moving, running) = (smoothstep(0.05, 0.8, pace), running(pace));
+    [1.0 - moving, moving * (1.0 - running), moving * running]
+}
+
+/// How far a stride (a step with each foot) goes at `pace`: longer as it
+/// speeds up, and longer running (with a leap between steps) than walking.
+fn stride(pace: f32) -> f32 {
+    let (walk, run) = (0.55 + 0.4 * pace, 1.0 + 0.27 * pace);
+    walk + (run - walk) * running(pace)
+}
+
+/// How far below the hip a foot reaches with the thigh turned `hip` and the
+/// shin `knee` from it: the bottom of the foot, which tilts with the shin.
+fn reach(hip: f32, knee: f32) -> f32 {
+    let (s, c) = (hip + knee).sin_cos();
+    let depth = ((FOOT_SIZE.y * c).powi(2) + (FOOT_SIZE.z * s).powi(2)).sqrt();
+    THIGH * hip.cos() - FOOT.y * c + FOOT.z * s + depth
+}
+
+/// How far to raise the pelvis for the lower foot to just touch the floor.
+fn plant(pose: &Pose) -> f32 {
+    use walker::*;
+    let leg = |k: usize| reach(pose.turns[THIGHS[k]].x, pose.turns[SHINS[k]].x);
+    leg(0).max(leg(1)) - FLOOR - WALKER_JOINTS[PELVIS].1.y
+}
+
+/// What the body is up to, for [`body_pose`].
+struct Motion {
+    phase: f32,
+    pace: f32,
+    /// How far into the air (eased), and going up (1) or down (0).
+    air: f32,
+    rising: f32,
+    flying: bool,
+    time: f32,
+}
+
+/// Standing, walking and running mixed by pace, feet on the floor (both off
+/// it between running steps), and the jumping pose mixed in by `air`.
+fn body_pose(m: &Motion) -> Pose {
+    if m.flying {
+        return hover_pose(m.time);
+    }
+    let [idle, walk, run] = gait_weights(m.pace);
+    let mut pose = Pose::default();
+    pose.add(&idle_pose(m.time), idle);
+    pose.add(&walk_pose(m.phase, (0.3 + 0.45 * m.pace).min(1.1)), walk);
+    pose.add(&run_pose(m.phase, (m.pace / 6.0).clamp(0.55, 1.3)), run);
+    pose.rise = plant(&pose) + run * 0.1 * (0.5 - 0.5 * (2.0 * TAU * m.phase).cos());
+    pose.mix(&air_pose(m.rising), m.air)
+}
+
+/// Each part's transform from its parent, for `pose`.
+fn part_transforms(pose: &Pose) -> [Transform; walker::COUNT] {
+    std::array::from_fn(|k| {
+        let a = pose.turns[k];
+        let mut t = Transform::from_translation(WALKER_JOINTS[k].1).with_rotation(turn(a.x, a.y, a.z));
+        if k == walker::PELVIS {
+            t.translation.y += pose.rise;
+        }
+        t
+    })
+}
+
+/// Where each part is relative to the model's root.
+fn globals(local: &[Transform]) -> Vec<Transform> {
+    let mut out: Vec<Transform> = Vec::with_capacity(local.len());
+    for (k, (parent, _)) in WALKER_JOINTS.iter().enumerate() {
+        out.push(parent.map_or(local[k], |p| out[p].mul_transform(local[k])));
+    }
+    out
+}
+
+/// Raise the right arm by `w` to point the gun along `aim` (a direction in
+/// the model's frame), turning the body and head towards it. The elbow goes
+/// out to the side, so that from behind the gun shows beside the head; the
+/// forearm points the gun, the right way up.
+fn aim_arm(local: &mut [Transform; walker::COUNT], aim: Vec3, w: f32) {
+    use walker::*;
+    let yaw = (-aim.x).atan2(-aim.z).clamp(-1.6, 1.6);
+    local[TORSO].rotation = Quat::from_rotation_y(0.5 * yaw * w) * local[TORSO].rotation;
+    local[HEAD].rotation = Quat::from_rotation_y(0.3 * yaw * w) * local[HEAD].rotation;
+    let torso = globals(local)[TORSO].rotation;
+    let upper = (torso.inverse() * aim + Vec3::X * 1.2).normalize_or(Vec3::X);
+    local[ARMS[1]].rotation = local[ARMS[1]].rotation.slerp(Quat::from_rotation_arc(Vec3::NEG_Y, upper), w);
+    // The forearm's -y along the aim and its -z (the top of the gun) up.
+    let arm = globals(local)[ARMS[1]].rotation;
+    let along = -aim.normalize_or(Vec3::NEG_Z);
+    let top = (Vec3::Y - along * along.y).normalize_or(Vec3::NEG_Z);
+    let want = arm.inverse() * Quat::from_mat3(&Mat3::from_cols(along.cross(-top), along, -top));
+    local[FOREARMS[1]].rotation = local[FOREARMS[1]].rotation.slerp(want, w);
+}
+
+fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
+    let root = commands.spawn((Transform::default(), Visibility::Hidden)).id();
+    let mut parts: Vec<Entity> = Vec::with_capacity(walker::COUNT);
+    for (k, (parent, at)) in WALKER_JOINTS.iter().enumerate() {
+        let material = if k == walker::EYES { &assets.glow } else { &assets.skin };
+        let parent = parent.map_or(root, |p| parts[p]);
+        let mesh = Mesh3d(assets.player[k].clone());
+        parts.push(commands.spawn((mesh, MeshMaterial3d(material.clone()), Transform::from_translation(*at), ChildOf(parent))).id());
+    }
+    let grip = Transform { translation: HAND_GRIP, rotation: Quat::from_rotation_x(-FRAC_PI_2), scale: Vec3::splat(HAND_GUN) };
+    let gun = commands.spawn((grip, Visibility::Inherited, ChildOf(parts[walker::FOREARMS[1]]))).id();
+    for (mesh, material) in [(&assets.gun[0], &assets.metal), (&assets.gun[1], &assets.metal), (&assets.gun[2], &assets.glow)] {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(gun)));
+    }
+    // Always there, just tiny between shots: see `animate_gun`.
+    let at = Transform::from_translation(MUZZLE).with_scale(Vec3::splat(1e-4));
+    let flash = commands.spawn((Mesh3d(assets.burst.clone()), MeshMaterial3d(assets.flash.clone()), at, ChildOf(gun))).id();
+    let light = commands
+        .spawn((
+            PointLight { color: srgb(255, 214, 140), intensity: 0.0, range: 10.0, shadow_maps_enabled: false, ..default() },
+            Transform::from_translation(MUZZLE + Vec3::new(0.0, 0.0, -0.1)),
+            ChildOf(gun),
+        ))
+        .id();
+    commands.entity(root).insert(Avatar {
+        parts,
+        gun,
+        flash,
+        light,
+        phase: 0.0,
+        pace: 0.0,
+        air: 0.0,
+        lean: Vec2::ZERO,
+        aim: 0.0,
+        time: 0.0,
+        last_speed: 0.0,
+        falling: 0.0,
+        since_shot: 10.0,
+        roll: 0.0,
+    });
+}
+
+/// The player's body, seen in third person (unless the camera is pressed
+/// up against it).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn animate_avatar(
+    time: Res<Time>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    player: Res<Player>,
+    combat: Res<Combat>,
+    mut world: ResMut<CollisionWorld>,
+    mut avatars: Query<(&mut Avatar, &mut Transform, &mut Visibility)>,
+    mut parts: Query<&mut Transform, Without<Avatar>>,
+    mut shown: Query<&mut Visibility, Without<Avatar>>,
+    mut lights: Query<&mut PointLight>,
+) {
+    let Ok((mut avatar, mut root, mut visibility)) = avatars.single_mut() else { return };
+    let seen = player.third_person && player.boom > 0.6;
+    visibility.set_if_neq(if seen { Visibility::Inherited } else { Visibility::Hidden });
+    let t = combat.since_shot;
+    let firing = seen && settings.gun && t < 0.06;
+    if let Ok(mut light) = lights.get_mut(avatar.light) {
+        light.intensity = if firing { 40_000.0 * (1.0 - t / 0.06) } else { 0.0 };
+    }
+    if !seen {
+        return;
+    }
+    // Frozen with the game while paused.
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    let a = &mut *avatar;
+    a.time += dt;
+    let flying = player.mode != MoveMode::Walk;
+    let speed = Vec2::new(player.vel.x, player.vel.z).length();
+    // Turning on the spot shuffles the feet.
+    let pace = if flying { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
+    a.pace += (pace - a.pace) * (1.0 - (-10.0 * dt).exp());
+    a.phase = (a.phase + a.pace / stride(a.pace) * dt).fract();
+    // Jumping shows at once; walking off a ledge after a moment, so as not
+    // to on every bump.
+    a.falling = if player.grounded || flying { 0.0 } else { a.falling + dt };
+    let airborne = a.falling > 0.12 || (a.falling > 0.0 && player.vel.y > 1.0);
+    a.air += ((airborne as u8 as f32) - a.air) * (1.0 - (-12.0 * dt).exp());
+    let rising = (0.5 + player.vel.y / 8.0).clamp(0.0, 1.0);
+    // Lean into turns (as hard as the grip pulls sideways) and into speeding
+    // up and braking; flying, into where it's going.
+    let accel = if dt > 0.0 { (speed - a.last_speed) / dt } else { 0.0 };
+    a.last_speed = speed;
+    let ahead = if flying { -0.03 * speed } else { -0.012 * accel }.clamp(-0.4, 0.2);
+    let side = (0.8 * speed * player.turn / GRAVITY).clamp(-0.35, 0.35);
+    let lean = Vec2::new(ahead, side) * (1.0 - 0.7 * a.air);
+    a.lean += (lean - a.lean) * (1.0 - (-8.0 * dt).exp());
+
+    // Lean about the feet; flying, hang where the eye is, as when walking.
+    let rot = Quat::from_rotation_y(player.heading) * turn(a.lean.x, 0.0, a.lean.y);
+    let feet = player.pos - Vec3::Y * if flying { EYE + FLOOR - 0.05 * (2.1 * a.time).sin() } else { FLOOR };
+    *root = Transform::from_translation(feet + rot * Vec3::Y * FLOOR).with_rotation(rot);
+    let motion = Motion { phase: a.phase, pace: a.pace, air: a.air, rising, flying, time: a.time };
+    let mut local = part_transforms(&body_pose(&motion));
+
+    // Raise the gun at whatever the crosshair is on.
+    let aiming = settings.gun && t < 0.5;
+    let rate = if aiming { 25.0 } else { 5.0 };
+    a.aim += ((aiming as u8 as f32) - a.aim) * (1.0 - (-rate * dt).exp());
+    if a.aim > 0.01 {
+        let (from, dir) = player.sight();
+        let target = from + dir * world.ray(from, from + dir * 80.0).map_or(80.0, |h| 80.0 * h.t);
+        let shoulder = root.transform_point(globals(&local)[walker::ARMS[1]].translation);
+        let aim = rot.inverse() * (target - shoulder).normalize_or(dir);
+        // Each shot kicks the gun up.
+        let kick = if t < 0.03 { t / 0.03 } else { (-(t - 0.03) / 0.08).exp() };
+        let aim = Quat::from_axis_angle(aim.cross(Vec3::Y).normalize_or(Vec3::X), 0.35 * kick) * aim;
+        aim_arm(&mut local, aim, a.aim);
+    }
+    for (&part, pose) in a.parts.iter().zip(local) {
+        if let Ok(mut tf) = parts.get_mut(part) {
+            *tf = pose;
+        }
+    }
+    if let Ok(mut gun) = shown.get_mut(a.gun) {
+        gun.set_if_neq(if settings.gun { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    if t < a.since_shot {
+        a.roll = (a.roll + 2.4) % TAU;
+    }
+    a.since_shot = t;
+    if let Ok(mut flash) = parts.get_mut(a.flash) {
+        flash.rotation = Quat::from_rotation_z(a.roll);
+        flash.scale = Vec3::splat(if firing { 0.9 + 0.5 * (1.0 - t / 0.06) } else { 1e-4 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How high each foot's lowest point is above the floor, standing in
+    /// `pose` (without leaning).
+    fn soles(pose: &Pose) -> [f32; 2] {
+        let g = globals(&part_transforms(pose));
+        walker::SHINS.map(|shin| {
+            let t = g[shin];
+            let middle = t.transform_point(FOOT);
+            let depth = (0..3).map(|i| (FOOT_SIZE[i] * (t.rotation * Vec3::AXES[i]).y).powi(2)).sum::<f32>().sqrt();
+            middle.y - depth + FLOOR
+        })
+    }
+
+    fn moving(pace: f32, phase: f32) -> Motion {
+        Motion { phase, pace, air: 0.0, rising: 0.5, flying: false, time: 3.0 }
+    }
+
+    #[test]
+    fn gaits_blend_with_pace() {
+        let mut last = [1.0, 0.0, 0.0];
+        for k in 0..=120 {
+            let pace = k as f32 * 0.1;
+            let w = gait_weights(pace);
+            assert!(w.iter().all(|w| (0.0..=1.0).contains(w)) && (w.iter().sum::<f32>() - 1.0).abs() < 1e-5, "{pace}: {w:?}");
+            // Less standing and more running the faster it goes.
+            assert!(w[0] <= last[0] && w[2] >= last[2], "{pace}: {w:?} after {last:?}");
+            last = w;
+            // Steps come quicker as it speeds up, but not madly so.
+            let cadence = pace / stride(pace);
+            assert!((0.0..3.0).contains(&cadence), "{pace}: {cadence} strides a second");
+        }
+        assert_eq!(gait_weights(0.0), [1.0, 0.0, 0.0]);
+        assert_eq!(gait_weights(1.5)[2], 0.0);
+        assert_eq!(gait_weights(5.0), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn feet_stay_on_the_floor() {
+        // Standing and walking, there's always a foot on the floor and none
+        // in it. Running, it leaves the floor between steps and lands on it.
+        for pace in [0.0, 0.4, 1.0, 1.6, 2.4, 3.0, 5.0, 9.0] {
+            let mut lowest = (f32::INFINITY, f32::NEG_INFINITY);
+            for k in 0..100 {
+                let feet = soles(&body_pose(&moving(pace, k as f32 / 100.0)));
+                let low = feet[0].min(feet[1]);
+                lowest = (lowest.0.min(low), lowest.1.max(low));
+                assert!(low > -0.04, "pace {pace} phase {k}%: a foot {:.3} m into the floor", -low);
+            }
+            let flight = if pace >= 3.0 { 0.15 } else { 0.04 };
+            assert!(lowest.0 < 0.03, "pace {pace}: never touches the floor ({:.3} m above)", lowest.0);
+            assert!(lowest.1 < flight, "pace {pace}: both feet {:.3} m up", lowest.1);
+        }
+    }
+
+    #[test]
+    fn poses_hold_together() {
+        for flying in [false, true] {
+            for k in 0..200 {
+                let x = k as f32 * 0.37;
+                let (air, rising) = ((x * 0.3).fract(), (x * 0.7).fract());
+                let m = Motion { phase: x.fract(), pace: x % 11.0, air, rising, flying, time: x };
+                let pose = body_pose(&m);
+                assert!(pose.turns.iter().all(|t| t.is_finite()) && pose.rise.is_finite());
+                // The body stays roughly where the capsule is.
+                assert!((-0.2..0.15).contains(&pose.rise), "{:?}: rise {}", (m.pace, m.air), pose.rise);
+            }
+        }
+    }
+
+    #[test]
+    fn the_gun_arm_points_where_it_aims() {
+        for aim in [Vec3::NEG_Z, Vec3::new(0.6, 0.3, -1.0), Vec3::new(-0.8, -0.4, -0.5), Vec3::new(1.0, 0.0, 0.2)] {
+            let aim = aim.normalize();
+            for pace in [0.0, 1.5, 6.0] {
+                let mut local = part_transforms(&body_pose(&moving(pace, 0.3)));
+                aim_arm(&mut local, aim, 1.0);
+                let forearm = globals(&local)[walker::FOREARMS[1]].rotation;
+                let off = (forearm * Vec3::NEG_Y).angle_between(aim).to_degrees();
+                assert!(off < 1.0, "aiming {aim} at pace {pace}: the forearm is {off:.1}° off");
+                // The top of the gun is up, as far as it can be.
+                let top = forearm * Vec3::NEG_Z;
+                assert!(top.y > 0.99 * (1.0 - aim.y * aim.y).sqrt(), "aiming {aim} at pace {pace}: gun top {top}");
+            }
+        }
     }
 }

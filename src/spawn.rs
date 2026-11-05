@@ -105,8 +105,7 @@ fn keys(
 /// Where the crosshair points: a point and the surface's normal there, or
 /// a spot in mid-air ahead (facing back) if nothing is in reach.
 pub fn aim(world: &mut CollisionWorld, player: &Player) -> (Vec3, Vec3) {
-    let eye = player.eye();
-    let dir = player.look_rotation() * Vec3::NEG_Z;
+    let (eye, dir) = player.sight();
     match world.ray(eye, eye + dir * REACH) {
         // The side we see (a 2D maze's floor is two-faced: its underside
         // lies back to back with it).
@@ -133,7 +132,7 @@ pub fn place(
         _ => (player.pos, player.pos),
     };
     // Nearer along the surface, then higher, in steps of `step`.
-    let back = player.eye() - point;
+    let back = player.sight().0 - point;
     let back = (back - normal * back.dot(normal)).normalize_or_zero();
     let tries = |base: Vec3, step: f32| {
         (0..5).map(move |k| base + back * (k as f32 * step)).chain((1..12).map(move |k| base + Vec3::Y * (k as f32 * step)))

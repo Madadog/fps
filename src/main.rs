@@ -1,6 +1,6 @@
 //! Maze generator on tilings of regular polygons (2D) and honeycombs of
 //! polyhedra (3D), plus procedural worlds (floating islands, terrain,
-//! cities), explored in first person.
+//! cities), explored in first or third person.
 
 mod build;
 mod collision;
@@ -202,6 +202,16 @@ pub struct PlayerSettings {
     pub gun_damage: f32,
     /// Shots per second while the button is held.
     pub fire_rate: f32,
+    /// Third person: seconds to turn about on the spot.
+    pub turn_time: f32,
+    /// Third person: the tightest circle the body can run round at the
+    /// walking speed (m); it grows with the square of the speed.
+    pub turn_radius: f32,
+    /// Third person: how quickly the body speeds up and brakes (m/s²).
+    pub acceleration: f32,
+    pub braking: f32,
+    /// Third person: how far behind the camera follows.
+    pub camera_distance: f32,
 }
 
 impl Default for PlayerSettings {
@@ -216,6 +226,11 @@ impl Default for PlayerSettings {
             gun: true,
             gun_damage: 25.0,
             fire_rate: 4.0,
+            turn_time: 0.3,
+            turn_radius: 1.0,
+            acceleration: 20.0,
+            braking: 30.0,
+            camera_distance: 3.5,
         }
     }
 }

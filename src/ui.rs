@@ -27,7 +27,7 @@ pub fn ui(
     mut enemy_settings: ResMut<EnemySettings>,
     mut game: ResMut<GameState>,
     current: Option<Res<CurrentWorld>>,
-    player: Res<Player>,
+    mut player: ResMut<Player>,
     tracker: Res<CellTracker>,
     combat: Res<Combat>,
     mut spawn: ResMut<SpawnSettings>,
@@ -43,7 +43,8 @@ pub fn ui(
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
     pain(ctx, &combat);
     if game.menu_open {
-        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings };
+        let third_person = &mut player.third_person;
+        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person };
         menu(ctx, s, &mut game, current.as_deref(), &mut exit);
     }
     if game.win_dialog {
@@ -64,6 +65,7 @@ struct Settings<'a> {
     maze: &'a mut MazeSettings,
     player: &'a mut PlayerSettings,
     enemies: &'a mut EnemySettings,
+    third_person: &'a mut bool,
 }
 
 /// Red flash when hurt, and word of dying.
@@ -167,8 +169,8 @@ fn hud(
                     ui.label(
                         egui::RichText::new(
                             "WASD move · mouse look · Shift sprint\n\
-                             Space jump / up · Ctrl or C down (fly)\n\
-                             F fly · N noclip · H path to goal · B breadcrumbs\n\
+                             Space jump / up · Ctrl or C walk slowly / down (fly)\n\
+                             F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
                              Left click shoot · Q spawn menu · right click spawn again\n\
                              M 3D models · R new world · Esc menu · F1 hide help",
                         )
@@ -261,7 +263,7 @@ fn menu(
     current: Option<&CurrentWorld>,
     exit: &mut MessageWriter<AppExit>,
 ) {
-    let Settings { maze: s, player: p, enemies: e } = settings;
+    let Settings { maze: s, player: p, enemies: e, third_person } = settings;
     egui::Window::new("Polyhedral maze")
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
@@ -290,7 +292,7 @@ fn menu(
                 });
                 ui.end_row();
             });
-            menu_footer(ui, p, e, game, current, exit);
+            menu_footer(ui, p, e, third_person, game, current, exit);
         });
 }
 
@@ -388,6 +390,7 @@ fn menu_footer(
     ui: &mut egui::Ui,
     p: &mut PlayerSettings,
     e: &mut EnemySettings,
+    third_person: &mut bool,
     game: &mut GameState,
     current: Option<&CurrentWorld>,
     exit: &mut MessageWriter<AppExit>,
@@ -413,6 +416,10 @@ fn menu_footer(
     ui.horizontal(|ui| {
         switch(ui, &mut game.models);
         ui.label("3D models for the enemies and the gun (M)");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, third_person);
+        ui.label("Third person: steer your body from behind (V)");
     });
 
     ui.add_space(4.0);
@@ -448,6 +455,33 @@ fn menu_footer(
                 ui.end_row();
             }
         });
+    });
+    egui::CollapsingHeader::new("Third person").default_open(false).show(ui, |ui| {
+        egui::Grid::new("third_person").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Turn time", |ui| {
+                ui.add(egui::Slider::new(&mut p.turn_time, 0.05..=1.5).suffix(" s").text("to turn about"));
+            });
+            row(ui, "Turn radius", |ui| {
+                ui.add(egui::Slider::new(&mut p.turn_radius, 0.1..=8.0).suffix(" m").text("at walk speed").logarithmic(true));
+            });
+            row(ui, "Acceleration", |ui| {
+                ui.add(egui::Slider::new(&mut p.acceleration, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
+            });
+            row(ui, "Braking", |ui| {
+                ui.add(egui::Slider::new(&mut p.braking, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
+            });
+            row(ui, "Camera distance", |ui| {
+                ui.add(egui::Slider::new(&mut p.camera_distance, 1.0..=10.0).suffix(" m"));
+            });
+        });
+        ui.label(
+            egui::RichText::new(
+                "The turn radius grows with the square of the speed: sprinting (Shift) turns about three \
+                 times as wide, walking slowly (Ctrl) on the spot.",
+            )
+            .small()
+            .weak(),
+        );
     });
     egui::CollapsingHeader::new("Enemies").default_open(false).show(ui, |ui| {
         egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {

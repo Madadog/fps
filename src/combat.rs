@@ -1,9 +1,10 @@
 //! The player's side of the fight: health, the gun and dying.
 //!
-//! The gun is hitscan from the eye, stopped by walls and cubes (which it
-//! knocks about), drawn as a sprite at the bottom of the screen or as a 3D
-//! model ([`crate::models`]). Shots wake up enemies nearby. Dying puts the
-//! player back at the start with full health.
+//! The gun is hitscan along the crosshair, stopped by walls and cubes (which
+//! it knocks about), drawn as a sprite at the bottom of the screen or as a
+//! 3D model ([`crate::models`]); in third person the body holds it. Shots
+//! wake up enemies nearby. Dying puts the player back at the start with full
+//! health.
 
 use bevy::audio::Volume;
 use bevy::image::{ImageLoaderSettings, ImageSampler};
@@ -13,7 +14,7 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 use crate::collision::{CollisionWorld, closest_segments};
 use crate::cubes::{Cubes, PhysicsSet};
 use crate::enemies::{Enemy, EnemyAssets, EnemySet, Species, sound_at};
-use crate::player::{MoveMode, Player};
+use crate::player::{AIM_HOLD, MoveMode, Player};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
 /// How far a shot carries.
@@ -145,7 +146,7 @@ fn fire(
     cursor: Single<&CursorOptions>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
-    player: Res<Player>,
+    mut player: ResMut<Player>,
     mut combat: ResMut<Combat>,
     mut world: ResMut<CollisionWorld>,
     gun: Option<Res<GunAssets>>,
@@ -172,9 +173,9 @@ fn fire(
     combat.cooldown = 1.0 / settings.fire_rate.max(0.1);
     combat.since_shot = 0.0;
     commands.spawn((AudioPlayer::new(gun.fire.clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(0.6))));
+    player.aim_hold = AIM_HOLD;
 
-    let eye = player.eye();
-    let dir = player.look_rotation() * Vec3::NEG_Z;
+    let (eye, dir) = player.sight();
     let targets: Vec<(Species, Vec3)> =
         enemies.iter().filter(|e| e.brain.alive()).map(|e| (e.brain.species, e.brain.body.pos)).collect();
     let hit = hitscan(&mut world, eye, dir, &targets).map(|(i, _)| i);
@@ -254,7 +255,8 @@ fn show_gun(
     mut guns: Query<(&mut Gun, &mut ImageNode, &mut Node, &mut Visibility)>,
 ) {
     let (Some(assets), Ok((mut gun, mut image, mut node, mut visibility))) = (gun_assets, guns.single_mut()) else { return };
-    *visibility = if settings.gun && !game.models { Visibility::Inherited } else { Visibility::Hidden };
+    let shown = settings.gun && !game.models && !player.third_person;
+    *visibility = if shown { Visibility::Inherited } else { Visibility::Hidden };
     let t = combat.since_shot;
     let frame = if t < 0.05 {
         1
