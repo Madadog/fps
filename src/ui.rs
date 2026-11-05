@@ -1,4 +1,4 @@
-//! Settings menu, HUD and win dialog (egui).
+//! Settings menu, spawn menu, HUD and win dialog (egui).
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
@@ -9,7 +9,9 @@ use crate::maze::Algorithm;
 use crate::player::{MoveMode, Player};
 use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
 use crate::combat::Combat;
+use crate::cubes::DENSITY;
 use crate::enemies::EnemySettings;
+use crate::spawn::{SpawnSettings, Spawnable};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, PlayerSettings, random_seed};
 
 fn fmt_time(t: f32) -> String {
@@ -28,6 +30,7 @@ pub fn ui(
     player: Res<Player>,
     tracker: Res<CellTracker>,
     combat: Res<Combat>,
+    mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
@@ -45,6 +48,10 @@ pub fn ui(
     }
     if game.win_dialog {
         win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat);
+    }
+    spawn.hover = None;
+    if game.spawn_menu && game.playing() {
+        spawn_menu(ctx, &mut spawn, &mut game);
     }
     if game.playing() {
         crosshair(ctx);
@@ -162,13 +169,81 @@ fn hud(
                             "WASD move · mouse look · Shift sprint\n\
                              Space jump / up · Ctrl or C down (fly)\n\
                              F fly · N noclip · H path to goal · B breadcrumbs\n\
-                             Left click shoot · R new world · Esc menu · F1 hide help",
+                             Left click shoot · Q spawn menu · right click spawn again\n\
+                             M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
                         .small(),
                     );
                 }
             });
+        });
+}
+
+/// An on/off switch.
+fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let size = ui.spacing().interact_size.y * egui::vec2(2.0, 1.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool_responsive(response.id, *on);
+        let visuals = ui.style().interact_selectable(&response, *on);
+        let rect = rect.expand(visuals.expansion);
+        let radius = 0.5 * rect.height();
+        ui.painter().rect(rect, radius, visuals.bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+        let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
+        ui.painter().circle(egui::pos2(x, rect.center().y), 0.75 * radius, visuals.bg_fill, visuals.fg_stroke);
+    }
+    response
+}
+
+/// Pick something to put where the crosshair points.
+fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) {
+    egui::Window::new("Spawn")
+        .anchor(egui::Align2::RIGHT_CENTER, [-16.0, 0.0])
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_width(270.0);
+            ui.label(egui::RichText::new("Click to put it where the crosshair points.").small().weak());
+            ui.add_space(4.0);
+            for (k, kind) in Spawnable::ALL.into_iter().enumerate() {
+                let text = egui::RichText::new(format!("{}   {}", k + 1, kind.name())).strong();
+                let button = ui.add_sized([270.0, 28.0], egui::Button::new(text).selected(s.chosen == kind));
+                if button.hovered() {
+                    s.hover = Some(kind);
+                }
+                if button.clicked() {
+                    s.chosen = kind;
+                    s.request = Some(kind);
+                }
+                ui.label(egui::RichText::new(kind.about()).small().weak());
+                if kind == Spawnable::Cube {
+                    ui.horizontal(|ui| {
+                        ui.label("Size");
+                        ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
+                        ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
+                    });
+                }
+                ui.add_space(6.0);
+            }
+            if let Some((note, _)) = &s.note {
+                ui.colored_label(egui::Color32::from_rgb(255, 130, 110), note);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let total: usize = s.counts.iter().sum();
+                if ui.add_enabled(total > 0, egui::Button::new(format!("Remove spawned ({total})"))).clicked() {
+                    s.clear = true;
+                }
+                if ui.button("Close (Q)").clicked() {
+                    game.spawn_menu = false;
+                }
+            });
+            ui.label(egui::RichText::new("Right click while playing spawns another of the last one picked.").small().weak());
         });
 }
 
@@ -334,6 +409,11 @@ fn menu_footer(
     if let Some(error) = &game.error {
         ui.colored_label(egui::Color32::from_rgb(255, 130, 110), error);
     }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        switch(ui, &mut game.models);
+        ui.label("3D models for the enemies and the gun (M)");
+    });
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Player").default_open(false).show(ui, |ui| {

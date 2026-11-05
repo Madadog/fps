@@ -1,0 +1,255 @@
+//! The spawn menu (Q): pick something and it appears where the crosshair
+//! points, if there's room for it. While the menu is open a wireframe shows
+//! where; right click while playing spawns another of the last thing picked.
+//! Spawned things go with the world, or with the menu's "Remove" button.
+
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions};
+
+use crate::collision::{CollisionWorld, Obb, closest_segment_box, depenetrate};
+use crate::cubes::{self, CubeAssets, PhysicsSet};
+use crate::enemies::{self, EnemyAssets, EnemyRng, EnemySettings, Species};
+use crate::physics;
+use crate::player::{HALF, MoveMode, Player, RADIUS};
+use crate::{CurrentWorld, GameState};
+
+/// How far away things can be put.
+const REACH: f32 = 60.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spawnable {
+    Cube = 0,
+    Walker = 1,
+    Fly = 2,
+}
+
+impl Spawnable {
+    pub const ALL: [Spawnable; 3] = [Spawnable::Cube, Spawnable::Walker, Spawnable::Fly];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Spawnable::Cube => "Cube",
+            Spawnable::Walker => "Walker",
+            Spawnable::Fly => "Fly",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Spawnable::Cube => "a wooden crate: push it, stack it, stand on it",
+            Spawnable::Walker => "sees you, then chases",
+            Spawnable::Fly => "hears you, flies over walls",
+        }
+    }
+}
+
+#[derive(Resource)]
+pub struct SpawnSettings {
+    /// What right click spawns.
+    pub chosen: Spawnable,
+    /// Side of new cubes, in metres.
+    pub cube_size: f32,
+    /// Spawn this now (set by the menu).
+    pub request: Option<Spawnable>,
+    /// Remove everything spawned (set by the menu).
+    pub clear: bool,
+    /// What the pointer is over in the menu: previewed instead of `chosen`.
+    pub hover: Option<Spawnable>,
+    /// Why the last spawn didn't happen, and for how much longer to say so.
+    pub note: Option<(String, f32)>,
+    /// How many spawned things there are of each kind.
+    pub counts: [usize; 3],
+}
+
+impl Default for SpawnSettings {
+    fn default() -> Self {
+        Self { chosen: Spawnable::Cube, cube_size: 1.0, request: None, clear: false, hover: None, note: None, counts: [0; 3] }
+    }
+}
+
+/// Put there from the spawn menu.
+#[derive(Component)]
+pub struct Spawned(pub Spawnable);
+
+pub struct SpawnPlugin;
+
+impl Plugin for SpawnPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<SpawnSettings>().add_systems(Update, (keys, spawn, preview).chain().after(PhysicsSet));
+    }
+}
+
+/// Number keys spawn while the menu is open, right click while it isn't.
+fn keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    cursor: Single<&CursorOptions>,
+    game: Res<GameState>,
+    mut settings: ResMut<SpawnSettings>,
+) {
+    if !game.playing() {
+        return;
+    }
+    if game.spawn_menu {
+        for (key, kind) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3].into_iter().zip(Spawnable::ALL) {
+            if keys.just_pressed(key) {
+                settings.chosen = kind;
+                settings.request = Some(kind);
+            }
+        }
+    } else if mouse.just_pressed(MouseButton::Right) && cursor.grab_mode != CursorGrabMode::None {
+        settings.request = Some(settings.chosen);
+    }
+}
+
+/// Where the crosshair points: a point and the surface's normal there, or
+/// a spot in mid-air ahead (facing back) if nothing is in reach.
+pub fn aim(world: &mut CollisionWorld, player: &Player) -> (Vec3, Vec3) {
+    let eye = player.eye();
+    let dir = player.look_rotation() * Vec3::NEG_Z;
+    match world.ray(eye, eye + dir * REACH) {
+        // The side we see (a 2D maze's floor is two-faced: its underside
+        // lies back to back with it).
+        Some(hit) => (eye + dir * (REACH * hit.t), if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal }),
+        None => (eye + dir * 6.0, -dir),
+    }
+}
+
+/// Where to put `kind` against the surface at `point` (facing `normal`),
+/// clear of the world, the cubes and the player: right there if it fits,
+/// else a little nearer along the surface, else a little higher. None if
+/// there's no room.
+pub fn place(
+    kind: Spawnable,
+    cube_size: f32,
+    (point, normal): (Vec3, Vec3),
+    world: &mut CollisionWorld,
+    player: &Player,
+    current: &CurrentWorld,
+) -> Option<(Vec3, Quat)> {
+    let mut scratch = Vec::new();
+    let (p0, p1) = match player.mode {
+        MoveMode::Walk => (player.pos - Vec3::Y * HALF, player.pos + Vec3::Y * HALF),
+        _ => (player.pos, player.pos),
+    };
+    // Nearer along the surface, then higher, in steps of `step`.
+    let back = player.eye() - point;
+    let back = (back - normal * back.dot(normal)).normalize_or_zero();
+    let tries = |base: Vec3, step: f32| {
+        (0..5).map(move |k| base + back * (k as f32 * step)).chain((1..12).map(move |k| base + Vec3::Y * (k as f32 * step)))
+    };
+    match kind {
+        Spawnable::Cube => {
+            // Square to the view.
+            let rot = Quat::from_rotation_y(player.yaw);
+            let half = Vec3::splat(cube_size / 2.0);
+            let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
+            let base = point + normal * (reach + 0.02);
+            tries(base, 0.25 * cube_size).find_map(|pos| {
+                let obb = Obb { pos, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO };
+                let (ps, pb) = closest_segment_box(p0, p1, &obb);
+                let clear = player.mode == MoveMode::Noclip || ps.distance(pb) > RADIUS + 0.05;
+                (clear && current.is_open_space(pos, world) && !physics::overlaps(world, &obb, &mut scratch)).then_some((pos, rot))
+            })
+        }
+        Spawnable::Walker | Spawnable::Fly => {
+            let half = if kind == Spawnable::Walker { HALF } else { 0.0 };
+            let base = if kind == Spawnable::Walker && normal.y > 0.5 {
+                point + Vec3::Y * (HALF + RADIUS + 0.05)
+            } else {
+                point + normal * (RADIUS + if kind == Spawnable::Fly { 0.4 } else { 0.1 })
+            };
+            tries(base, 0.3).find_map(|pos| {
+                let mut moved = pos;
+                depenetrate(world, &mut scratch, &mut moved, half, RADIUS, &mut Vec::new());
+                let apart = Vec2::new(pos.x - player.pos.x, pos.z - player.pos.z).length() > 2.0 * RADIUS + 0.1
+                    || (pos.y - player.pos.y).abs() > half + HALF + 2.0 * RADIUS;
+                (moved.distance(pos) < 0.02 && apart && current.is_open_space(pos, world)).then_some((pos, Quat::IDENTITY))
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut settings: ResMut<SpawnSettings>,
+    mut world: ResMut<CollisionWorld>,
+    player: Res<Player>,
+    current: Option<Res<CurrentWorld>>,
+    cube_assets: Option<Res<CubeAssets>>,
+    enemy_assets: Option<Res<EnemyAssets>>,
+    enemy_settings: Res<EnemySettings>,
+    mut rng: ResMut<EnemyRng>,
+    spawned: Query<(Entity, &Spawned)>,
+) {
+    let mut counts = [0; 3];
+    for (_, s) in &spawned {
+        counts[s.0 as usize] += 1;
+    }
+    settings.counts = counts;
+    if let Some((_, left)) = &mut settings.note {
+        *left -= time.delta_secs();
+        if *left <= 0.0 {
+            settings.note = None;
+        }
+    }
+    if std::mem::take(&mut settings.clear) {
+        for (e, _) in &spawned {
+            commands.entity(e).despawn();
+        }
+    }
+    let Some(kind) = settings.request.take() else { return };
+    let (Some(current), Some(cube_assets), Some(enemy_assets)) = (current, cube_assets, enemy_assets) else { return };
+    let target = aim(&mut world, &player);
+    let Some((pos, rot)) = place(kind, settings.cube_size, target, &mut world, &player, &current) else {
+        settings.note = Some(("No room there".to_string(), 2.0));
+        return;
+    };
+    let toughness = enemy_settings.toughness;
+    let entity = match kind {
+        Spawnable::Cube => cubes::spawn(&mut commands, &cube_assets, pos, rot, settings.cube_size),
+        Spawnable::Walker => enemies::spawn(&mut commands, &enemy_assets, Species::Walker, pos, toughness, &mut rng.0),
+        Spawnable::Fly => enemies::spawn(&mut commands, &enemy_assets, Species::Fly, pos, toughness, &mut rng.0),
+    };
+    commands.entity(entity).insert(Spawned(kind));
+    settings.note = None;
+}
+
+/// While the menu is open: a wireframe of what would appear and where.
+fn preview(
+    mut gizmos: Gizmos,
+    game: Res<GameState>,
+    settings: Res<SpawnSettings>,
+    mut world: ResMut<CollisionWorld>,
+    player: Res<Player>,
+    current: Option<Res<CurrentWorld>>,
+) {
+    let Some(current) = current else { return };
+    if !game.spawn_menu || !game.playing() {
+        return;
+    }
+    let kind = settings.hover.unwrap_or(settings.chosen);
+    let target = aim(&mut world, &player);
+    let good = Color::srgb(0.35, 1.0, 0.45);
+    match place(kind, settings.cube_size, target, &mut world, &player, &current) {
+        Some((pos, rot)) => match kind {
+            Spawnable::Cube => {
+                gizmos.cube(Transform { translation: pos, rotation: rot, scale: Vec3::splat(settings.cube_size) }, good);
+            }
+            Spawnable::Walker => {
+                for y in [-HALF, HALF] {
+                    gizmos.sphere(Isometry3d::from_translation(pos + Vec3::Y * y), RADIUS, good);
+                }
+                for x in [-RADIUS, RADIUS] {
+                    gizmos.line(pos + Vec3::new(x, -HALF, 0.0), pos + Vec3::new(x, HALF, 0.0), good);
+                }
+            }
+            Spawnable::Fly => {
+                gizmos.sphere(Isometry3d::from_translation(pos), 0.45, good);
+            }
+        },
+        None => gizmos.cross(Isometry3d::from_translation(target.0), 0.3, Color::srgb(1.0, 0.35, 0.3)),
+    }
+}

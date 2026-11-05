@@ -1,7 +1,8 @@
 //! The player's side of the fight: health, the gun and dying.
 //!
-//! The gun is hitscan from the eye, stopped by walls, drawn as a sprite at
-//! the bottom of the screen. Shots wake up enemies nearby. Dying puts the
+//! The gun is hitscan from the eye, stopped by walls and cubes (which it
+//! knocks about), drawn as a sprite at the bottom of the screen or as a 3D
+//! model ([`crate::models`]). Shots wake up enemies nearby. Dying puts the
 //! player back at the start with full health.
 
 use bevy::audio::Volume;
@@ -10,6 +11,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::{CollisionWorld, closest_segments};
+use crate::cubes::{Cubes, PhysicsSet};
 use crate::enemies::{Enemy, EnemyAssets, EnemySet, Species, sound_at};
 use crate::player::{MoveMode, Player};
 use crate::{CurrentWorld, GameState, PlayerSettings};
@@ -20,6 +22,8 @@ const RANGE: f32 = 250.0;
 const EARSHOT: f32 = 14.0;
 /// Height of the gun sprite, as a share of the window height.
 const GUN_SIZE: f32 = 42.0;
+/// How hard a shot knocks a cube, per point of damage (newton seconds).
+const KNOCK: f32 = 0.6;
 
 #[derive(Resource)]
 pub struct Combat {
@@ -78,7 +82,7 @@ impl Plugin for CombatPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Combat>().add_systems(Startup, setup).add_systems(
             Update,
-            (reset.run_if(resource_exists_and_changed::<CurrentWorld>), fire, suffer, show_gun).chain().after(EnemySet),
+            (reset.run_if(resource_exists_and_changed::<CurrentWorld>), fire, suffer, show_gun).chain().after(EnemySet).after(PhysicsSet),
         );
     }
 }
@@ -146,13 +150,14 @@ fn fire(
     mut world: ResMut<CollisionWorld>,
     gun: Option<Res<GunAssets>>,
     enemy_assets: Option<Res<EnemyAssets>>,
+    mut cubes: ResMut<Cubes>,
     mut enemies: Query<&mut Enemy>,
 ) {
     let dt = time.delta_secs();
     combat.cooldown -= dt;
     combat.since_shot += dt;
     let held = mouse.pressed(MouseButton::Left);
-    if !game.playing() || !settings.gun {
+    if !game.aiming() || !settings.gun {
         combat.armed = false;
         return;
     }
@@ -173,6 +178,12 @@ fn fire(
     let targets: Vec<(Species, Vec3)> =
         enemies.iter().filter(|e| e.brain.alive()).map(|e| (e.brain.species, e.brain.body.pos)).collect();
     let hit = hitscan(&mut world, eye, dir, &targets).map(|(i, _)| i);
+    if hit.is_none()
+        && let Some(wall) = world.ray(eye, eye + dir * RANGE)
+        && let Some(cube) = wall.body
+    {
+        cubes.kick(cube, eye + dir * (RANGE * wall.t), dir * (KNOCK * settings.gun_damage));
+    }
     for (i, mut enemy) in enemies.iter_mut().filter(|e| e.brain.alive()).enumerate() {
         let b = &mut enemy.brain;
         if Some(i) == hit {
@@ -232,8 +243,10 @@ fn suffer(
 
 /// The gun at the bottom of the screen: firing frames, a kick, and a bob
 /// while walking.
+#[allow(clippy::too_many_arguments)]
 fn show_gun(
     time: Res<Time>,
+    game: Res<GameState>,
     combat: Res<Combat>,
     settings: Res<PlayerSettings>,
     player: Res<Player>,
@@ -241,7 +254,7 @@ fn show_gun(
     mut guns: Query<(&mut Gun, &mut ImageNode, &mut Node, &mut Visibility)>,
 ) {
     let (Some(assets), Ok((mut gun, mut image, mut node, mut visibility))) = (gun_assets, guns.single_mut()) else { return };
-    *visibility = if settings.gun { Visibility::Inherited } else { Visibility::Hidden };
+    *visibility = if settings.gun && !game.models { Visibility::Inherited } else { Visibility::Hidden };
     let t = combat.since_shot;
     let frame = if t < 0.05 {
         1

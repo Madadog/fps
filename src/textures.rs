@@ -81,6 +81,43 @@ fn draw(paint: fn(u32, u32, &mut Rng) -> [i32; 3]) -> Image {
     image
 }
 
+/// A side of a wooden crate, for the cubes.
+pub fn crate_side(images: &mut Assets<Image>) -> Handle<Image> {
+    images.add(draw(crate_boards))
+}
+
+/// A frame of boards round the edge, boards inside running up and down,
+/// and a brace across from corner to corner.
+fn crate_boards(x: u32, y: u32, rng: &mut Rng) -> [i32; 3] {
+    let line = [92, 60, 34];
+    let (x, y) = (x as i32, y as i32);
+    let edge = x.min(y).min(31 - x).min(31 - y);
+    if edge == 0 || edge == 4 {
+        return shade(line, grain(rng, 4));
+    }
+    if edge < 4 {
+        // Nails near the frame's corners.
+        if (x == 2 || x == 29) && (y == 2 || y == 29) {
+            return shade([62, 60, 64], grain(rng, 3));
+        }
+        let streak = if (x * 7 + y * 3) % 13 == 0 { -12 } else { 0 };
+        return shade([204, 154, 94], streak + grain(rng, 6));
+    }
+    let brace = (x + y - 31).abs();
+    if brace <= 2 {
+        return shade([196, 146, 86], grain(rng, 6));
+    }
+    if brace == 3 {
+        return shade(line, grain(rng, 4));
+    }
+    if (x - 5) % 6 == 5 {
+        return shade(line, 14 + grain(rng, 4));
+    }
+    let tone = [0, -12, 6, -6][((x - 5) / 6) as usize % 4];
+    let streak = if (x * 5 + y * 11) % 17 == 0 { -10 } else { 0 };
+    shade([172, 124, 72], tone + streak + grain(rng, 6))
+}
+
 fn grain(rng: &mut Rng, amount: i32) -> i32 {
     rng.below(2 * amount as usize + 1) as i32 - amount
 }

@@ -1,0 +1,152 @@
+//! The cubes: wooden crates from the spawn menu, simulated by
+//! [`crate::physics`]. Each frame, once the player and the enemies have
+//! moved, the cubes get shoved by whoever walked into them and weighed down
+//! by whoever stands on them, take a step, and tell the collision world
+//! where they are now, so that characters and rays meet them.
+
+use bevy::prelude::*;
+
+use crate::collision::CollisionWorld;
+use crate::enemies::{Enemy, EnemySet};
+use crate::physics::{self, Body, CHARACTER_MASS, Character, PUSH_FORCE, Solver};
+use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
+use crate::{CurrentWorld, GameState, MazeEntity};
+
+/// Light wooden crates (kg/m³): a 1 m cube weighs 30 kg.
+pub const DENSITY: f32 = 30.0;
+
+#[derive(Component)]
+pub struct Cube(pub Body);
+
+#[derive(Resource)]
+pub struct CubeAssets {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+}
+
+/// The simulation, kept between frames.
+#[derive(Resource, Default)]
+pub struct Cubes {
+    solver: Solver,
+    /// Which cube each of [`CollisionWorld::boxes`] is.
+    order: Vec<Entity>,
+    /// Knocks for the next step: box, point, impulse.
+    kicks: Vec<(u32, Vec3, Vec3)>,
+}
+
+impl Cubes {
+    /// Knock box `body` of [`CollisionWorld::boxes`] at `point`.
+    pub fn kick(&mut self, body: u32, point: Vec3, impulse: Vec3) {
+        self.kicks.push((body, point, impulse));
+    }
+}
+
+/// The cubes' step: after everyone has moved, before anyone shoots.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PhysicsSet;
+
+pub struct CubePlugin;
+
+impl Plugin for CubePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Cubes>()
+            .add_systems(Startup, load)
+            .add_systems(Update, simulate.after(PlayerSet).after(EnemySet).in_set(PhysicsSet));
+    }
+}
+
+fn load(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let side = crate::textures::crate_side(&mut images);
+    commands.insert_resource(CubeAssets {
+        mesh: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+        material: materials.add(StandardMaterial {
+            base_color_texture: Some(side),
+            perceptual_roughness: 0.85,
+            reflectance: 0.25,
+            ..default()
+        }),
+    });
+}
+
+/// A crate `size` metres on a side.
+pub fn spawn(commands: &mut Commands, assets: &CubeAssets, pos: Vec3, rot: Quat, size: f32) -> Entity {
+    let body = Body::new(pos, rot, Vec3::splat(size), DENSITY);
+    commands
+        .spawn((
+            MazeEntity,
+            Cube(body),
+            Mesh3d(assets.mesh.clone()),
+            MeshMaterial3d(assets.material.clone()),
+            Transform { translation: pos, rotation: rot, scale: Vec3::splat(size) },
+        ))
+        .id()
+}
+
+fn character(p: &Player) -> Character {
+    Character { pos: p.pos, half: if p.mode == MoveMode::Walk { HALF } else { 0.0 }, radius: RADIUS, vel: p.vel }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    current: Option<Res<CurrentWorld>>,
+    player: Res<Player>,
+    enemies: Query<&Enemy>,
+    mut world: ResMut<CollisionWorld>,
+    mut state: ResMut<Cubes>,
+    mut cubes: Query<(Entity, &mut Cube, &mut Transform)>,
+) {
+    if !game.playing() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    let Cubes { solver, order, kicks } = &mut *state;
+    let ids: Vec<Entity> = cubes.iter().map(|(e, ..)| e).collect();
+    let mut bodies: Vec<Body> = cubes.iter().map(|(_, c, _)| c.0.clone()).collect();
+    // Touches and knocks name last frame's boxes.
+    let index: Vec<Option<usize>> = order.iter().map(|e| ids.iter().position(|id| id == e)).collect();
+    let find = |k: u32| index.get(k as usize).copied().flatten();
+    if index.iter().any(Option::is_none) {
+        // Some went: whatever they held up has to fall.
+        bodies.iter_mut().for_each(Body::wake);
+    }
+    for (k, point, impulse) in kicks.drain(..) {
+        if let Some(i) = find(k) {
+            bodies[i].impulse(point, impulse);
+        }
+    }
+    let mut chars = Vec::new();
+    if player.mode != MoveMode::Noclip {
+        physics::press(&mut bodies, &player.touches, find, CHARACTER_MASS, PUSH_FORCE, dt);
+        chars.push(character(&player));
+    }
+    for enemy in enemies.iter().filter(|e| e.brain.alive()) {
+        let body = &enemy.brain.body;
+        physics::press(&mut bodies, &body.touches, find, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
+        chars.push(character(body));
+    }
+    solver.step(&mut bodies, &mut world, &chars, dt);
+
+    let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    world.boxes.clear();
+    order.clear();
+    for (id, body) in ids.into_iter().zip(bodies) {
+        let Ok((_, mut cube, mut tf)) = cubes.get_mut(id) else { continue };
+        if body.pos.y < limit {
+            commands.entity(id).despawn();
+            continue;
+        }
+        tf.translation = body.pos;
+        tf.rotation = body.rot;
+        world.boxes.push(body.obb());
+        order.push(id);
+        cube.0 = body;
+    }
+}

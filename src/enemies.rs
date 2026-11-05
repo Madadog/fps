@@ -514,6 +514,10 @@ impl Brain {
 #[derive(Component)]
 pub struct Enemy {
     pub brain: Brain,
+    /// The billboard showing it (a child, so a 3D model can stand in).
+    pub sprite: Entity,
+    /// Time left of the swing after hitting the player.
+    pub swing: f32,
     frame: usize,
     anim: f32,
     /// Far-away enemies think every fourth frame; this staggers them.
@@ -525,6 +529,10 @@ pub struct Enemy {
 
 #[derive(Component)]
 struct Buzz;
+
+/// The billboard of an [`Enemy`].
+#[derive(Component)]
+pub struct EnemySprite;
 
 /// Enemy updates; combat runs after them.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -624,16 +632,13 @@ pub fn spawn(commands: &mut Commands, assets: &EnemyAssets, species: Species, po
     let k = species as usize;
     let brain = Brain::new(species, pos, toughness, rng);
     let lod = rng.below(4) as u32;
-    let entity = commands
-        .spawn((
-            MazeEntity,
-            Mesh3d(assets.quad[k].clone()),
-            MeshMaterial3d(assets.looks[k][0].clone()),
-            Transform::from_translation(pos),
-        ))
+    let entity = commands.spawn((MazeEntity, Transform::from_translation(pos), Visibility::default())).id();
+    let sprite = commands
+        .spawn((EnemySprite, Mesh3d(assets.quad[k].clone()), MeshMaterial3d(assets.looks[k][0].clone()), ChildOf(entity)))
         .id();
     let sound = (species == Species::Fly).then(|| (buzz(commands, assets, entity, false), false));
-    commands.entity(entity).insert(Enemy { brain, frame: 0, anim: rand(rng, 0.0, 1.0), lod, saved: 0.0, buzz: sound });
+    let anim = rand(rng, 0.0, 1.0);
+    commands.entity(entity).insert(Enemy { brain, sprite, swing: 0.0, frame: 0, anim, lod, saved: 0.0, buzz: sound });
     entity
 }
 
@@ -705,6 +710,7 @@ fn think(
         if let Some((damage, dir)) = out.hit {
             combat.hurt(damage);
             push += dir;
+            enemy.swing = 0.35;
         }
         // Flies change their tune when they start or stop hunting, and go
         // quiet when they die.
@@ -765,18 +771,21 @@ fn animate(
     mut commands: Commands,
     time: Res<Time>,
     assets: Res<EnemyAssets>,
-    cameras: Query<&Transform, (With<MainCamera>, Without<Enemy>)>,
-    mut enemies: Query<(Entity, &mut Enemy, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    cameras: Query<&Transform, (With<MainCamera>, Without<EnemySprite>)>,
+    mut enemies: Query<(Entity, &mut Enemy)>,
+    mut sprites: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>), With<EnemySprite>>,
 ) {
     let Ok(camera) = cameras.single() else { return };
     let (yaw, _, _) = camera.rotation.to_euler(EulerRot::YXZ);
     let dt = time.delta_secs();
-    for (entity, mut enemy, mut tf, mut material) in &mut enemies {
+    for (entity, mut enemy) in &mut enemies {
+        enemy.swing = (enemy.swing - dt).max(0.0);
         let b = &enemy.brain;
         if b.gone() {
             commands.entity(entity).despawn();
             continue;
         }
+        let Ok((mut tf, mut material)) = sprites.get_mut(enemy.sprite) else { continue };
         let species = b.species;
         let moving = Vec2::new(b.body.vel.x, b.body.vel.z).length() > 0.3;
         let flinch = b.hurt > 0.0 || !b.alive();

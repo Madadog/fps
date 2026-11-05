@@ -423,6 +423,34 @@ mod tests {
     }
 
     #[test]
+    fn collision_faces_open_space() {
+        // Just in front of every collision triangle is open space, and just
+        // behind a wall is solid (or outside the maze). 2D floors have no
+        // thickness: their undersides face down, back to back with them.
+        // (Only 2D: `is_open_space` takes points just outside a 3D maze for
+        // the inside of its outer walls.)
+        let (dim, honeycomb, orientation) = (Dim::Two, Honeycomb::default(), Orientation::Upright);
+        for tiling in [Tiling::Hexagonal, Tiling::Square, Tiling::TruncatedSquare] {
+            let params = GenParams { dim, tiling, honeycomb, orientation, size: [5, 1, 5], cell_size: 5.0 };
+            let maze = Maze::generate(generate(&params), Algorithm::Kruskal, 0.2, 3);
+            let bp = BuildParams { shrink: 0.8, wall_height: 3.0, ceiling: false, texture_size: 1.6, edge_width: 0.3 };
+            for t in build(&maze, &bp).collision {
+                let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize();
+                let mid = (t[0] + t[1] + t[2]) / 3.0;
+                // Near a corner a little way out can be inside the next wall,
+                // and `is_open_space` is a few centimetres out along some
+                // passage walls: open at any of these distances will do.
+                let front = [0.004, 0.02, 0.1].iter().any(|d| is_open_space(&maze, &bp, mid + n * *d));
+                assert!(front, "{tiling:?}: solid in front of {t:?}");
+                let back = mid - n * 0.02;
+                let floor = n.y.abs() > 0.99 && mid.y.abs() < 1e-3;
+                let outside = locate(&maze.geo, back).is_none();
+                assert!(floor || outside || !is_open_space(&maze, &bp, back), "{tiling:?}: open behind {t:?}");
+            }
+        }
+    }
+
+    #[test]
     fn open_space_matches_passages() {
         let cases = [
             (Dim::Two, Tiling::TruncatedSquare, Honeycomb::default(), Orientation::Upright),

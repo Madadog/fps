@@ -9,9 +9,11 @@
 //!
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
-//! * combat: walkers, flies (how many), gun (0|1), ahead (species:metres,...
-//!   spawned in front of the player, e.g. walker:5,fly:3), press also takes
-//!   Fire (the left mouse button)
+//! * combat: walkers, flies (how many), gun (0|1), ahead (kind:metres,...
+//!   spawned in front of the player, e.g. walker:5,fly:3,cube:4; cubes at
+//!   the same distance stack), cube (their size), press also takes Fire
+//!   (the left mouse button)
+//! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open)
 //! * procedural: world (islands|terrain|city); islands: count, shapes,
 //!   paths (indices into their lists), gap, rise, width; terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
@@ -29,10 +31,11 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
 use crate::combat::Combat;
+use crate::cubes::{self, CubeAssets};
 use crate::enemies::{self, EnemyAssets, EnemyRng, EnemySettings, Species};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
-use crate::player::{MoveMode, Player, PlayerSet};
+use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, TerrainStyle};
 use crate::{Category, CurrentWorld, GameState, MazeSettings, PlayerSettings};
 
@@ -182,6 +185,8 @@ fn apply_preset(
             _ => {}
         }
     }
+    game.models = shot.get("models") == Some("1");
+    game.spawn_menu = shot.get("spawnmenu") == Some("1");
     player.mode = match shot.get("mode") {
         Some("fly") => MoveMode::Fly,
         Some("noclip") => MoveMode::Noclip,
@@ -197,6 +202,8 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "H" => KeyCode::KeyH,
         "B" => KeyCode::KeyB,
         "R" => KeyCode::KeyR,
+        "Q" => KeyCode::KeyQ,
+        "M" => KeyCode::KeyM,
         "Space" => KeyCode::Space,
         _ => return None,
     })
@@ -246,6 +253,7 @@ fn shoot(
     diagnostics: Res<DiagnosticsStore>,
     combat: Res<Combat>,
     enemy_assets: Option<Res<EnemyAssets>>,
+    cube_assets: Option<Res<CubeAssets>>,
     mut enemy_rng: ResMut<EnemyRng>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -289,14 +297,29 @@ fn shoot(
         }
         player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
         player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
-        // ahead=walker:5,fly:3 puts enemies that far in front of the eye.
-        if let Some(assets) = &enemy_assets {
+        // ahead=walker:5,fly:3,cube:4 puts things that far in front of the
+        // eye (walkers and cubes on the floor if walking).
+        if let (Some(assets), Some(cube_assets)) = (&enemy_assets, &cube_assets) {
             let forward = player.look_rotation() * Vec3::NEG_Z;
+            let size = shot.num("cube").unwrap_or(1.0);
+            let feet = player.pos.y - if player.mode == MoveMode::Walk { HALF + RADIUS } else { 0.0 };
+            let mut stacked: Vec<f32> = Vec::new();
             for item in shot.get("ahead").unwrap_or("").split(',') {
                 let Some((kind, metres)) = item.split_once(':') else { continue };
                 let Ok(metres) = metres.parse::<f32>() else { continue };
-                let species = if kind == "fly" { Species::Fly } else { Species::Walker };
                 let mut pos = player.eye() + forward * metres;
+                if kind == "cube" {
+                    let below = stacked.iter().filter(|m| **m == metres).count() as f32;
+                    stacked.push(metres);
+                    if player.mode == MoveMode::Walk {
+                        pos.y = feet + size * (0.5 + below) + 0.002 * below;
+                    } else {
+                        pos.y += size * below;
+                    }
+                    cubes::spawn(&mut commands, cube_assets, pos, Quat::from_rotation_y(player.yaw), size);
+                    continue;
+                }
+                let species = if kind == "fly" { Species::Fly } else { Species::Walker };
                 if species == Species::Walker {
                     pos.y = player.pos.y;
                 }

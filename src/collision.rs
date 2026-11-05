@@ -1,10 +1,54 @@
 //! Static triangle-soup collision: a uniform grid for broad phase and
-//! capsule / sphere vs triangle tests for narrow phase.
+//! capsule / sphere vs triangle tests for narrow phase. Moving boxes (the
+//! cubes, simulated in [`crate::physics`]) sit on top: characters are pushed
+//! out of them like out of walls, and rays stop at them.
 
 use bevy::prelude::*;
 
+/// A solid box that moves.
+#[derive(Clone, Copy, Debug)]
+pub struct Obb {
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub half: Vec3,
+    /// How it's moving, so whatever stands on it can ride along.
+    pub vel: Vec3,
+    pub spin: Vec3,
+}
+
+impl Obb {
+    /// Velocity of the point of the box at `p`.
+    pub fn point_velocity(&self, p: Vec3) -> Vec3 {
+        self.vel + self.spin.cross(p - self.pos)
+    }
+}
+
+/// Where something pushed a character out of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Contact {
+    /// Out of the surface, towards the character.
+    pub normal: Vec3,
+    /// On the surface.
+    pub point: Vec3,
+    /// Which of [`CollisionWorld::boxes`] it was (None: the static world).
+    pub body: Option<u32>,
+}
+
+/// What a ray ran into.
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    /// How far along the segment (0..1).
+    pub t: f32,
+    /// Facing open space.
+    pub normal: Vec3,
+    /// Which of [`CollisionWorld::boxes`] it was (None: the static world).
+    pub body: Option<u32>,
+}
+
 #[derive(Resource, Default)]
 pub struct CollisionWorld {
+    /// Moving boxes, refreshed every frame by the physics.
+    pub boxes: Vec<Obb>,
     tris: Vec<[Vec3; 3]>,
     origin: Vec3,
     inv_cell: f32,
@@ -33,6 +77,7 @@ impl CollisionWorld {
         let origin = min - Vec3::splat(cell);
         let dims = ((max - origin + Vec3::splat(cell)) / cell).ceil().as_ivec3().max(IVec3::ONE);
         let mut world = Self {
+            boxes: Vec::new(),
             tris: Vec::new(),
             origin,
             inv_cell: 1.0 / cell,
@@ -124,11 +169,30 @@ impl CollisionWorld {
         self.tris[i as usize]
     }
 
+    /// Nearest surface crossed by the segment `from → to`, boxes included:
+    /// how far along it (0..1) and its normal, which faces open space.
+    pub fn raycast(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
+        self.ray(from, to).map(|h| (h.t, h.normal))
+    }
+
+    /// Like [`Self::raycast`], also telling which box (if any) was hit.
+    pub fn ray(&mut self, from: Vec3, to: Vec3) -> Option<Hit> {
+        let mut best = self.raycast_static(from, to).map(|(t, normal)| Hit { t, normal, body: None });
+        for (i, b) in self.boxes.iter().enumerate() {
+            if let Some((t, normal)) = ray_box(b, from, to - from)
+                && best.is_none_or(|h| t < h.t)
+            {
+                best = Some(Hit { t, normal, body: Some(i as u32) });
+            }
+        }
+        best
+    }
+
     /// Nearest triangle crossed by the segment `from → to`: how far along
     /// it (0..1) and the triangle's normal from its winding, which faces open
     /// space. Walks the grid cells along the segment (3D DDA) and stops at
     /// the first cell that holds a hit, so long rays stay cheap.
-    pub fn raycast(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
+    fn raycast_static(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
         let d = to - from;
         let cell = 1.0 / self.inv_cell;
         // Clip the segment to the grid.
@@ -230,6 +294,118 @@ fn ray_triangle(from: Vec3, d: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
     let v = d.dot(qv) * inv;
     let t = e2.dot(qv) * inv;
     (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t)).then_some(t)
+}
+
+/// Where the ray `from + t·d` (t in 0..1) enters a box, or leaves it if it
+/// starts inside, with that face's outward normal (so from inside a ray sees
+/// the back of a face, as with the triangles).
+pub fn ray_box(b: &Obb, from: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
+    let inv = b.rot.inverse();
+    let (o, dir) = (inv * (from - b.pos), inv * d);
+    let (mut t0, mut t1) = (f32::NEG_INFINITY, f32::INFINITY);
+    let (mut n0, mut n1) = (Vec3::ZERO, Vec3::ZERO);
+    for a in 0..3 {
+        let h = b.half[a];
+        if dir[a].abs() < 1e-12 {
+            if o[a].abs() > h {
+                return None;
+            }
+            continue;
+        }
+        let axis = Vec3::AXES[a];
+        // Crossing the -h face, then the +h one (swapped going the other way).
+        let (mut ta, mut tb, mut na, mut nb) = ((-h - o[a]) / dir[a], (h - o[a]) / dir[a], -axis, axis);
+        if ta > tb {
+            std::mem::swap(&mut ta, &mut tb);
+            std::mem::swap(&mut na, &mut nb);
+        }
+        if ta > t0 {
+            (t0, n0) = (ta, na);
+        }
+        if tb < t1 {
+            (t1, n1) = (tb, nb);
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    if (0.0..=1.0).contains(&t0) {
+        Some((t0, b.rot * n0))
+    } else if t0 < 0.0 && (0.0..=1.0).contains(&t1) {
+        Some((t1, b.rot * n1))
+    } else {
+        None
+    }
+}
+
+/// Closest points between segment `pq` and a box: (on segment, on box).
+/// Inside the box they're the same point.
+pub fn closest_segment_box(p: Vec3, q: Vec3, b: &Obb) -> (Vec3, Vec3) {
+    let inv = b.rot.inverse();
+    let (a, d, h) = (inv * (p - b.pos), inv * (q - p), b.half);
+    // The squared distance to the box along the segment is convex and
+    // quadratic between the points where a coordinate crosses a face's
+    // plane: minimise each piece.
+    let mut ts = [0.0f32; 8];
+    let mut n = 2;
+    ts[1] = 1.0;
+    for i in 0..3 {
+        if d[i].abs() > 1e-12 {
+            for s in [-1.0, 1.0] {
+                let t = (s * h[i] - a[i]) / d[i];
+                if t > 0.0 && t < 1.0 {
+                    ts[n] = t;
+                    n += 1;
+                }
+            }
+        }
+    }
+    let ts = &mut ts[..n];
+    ts.sort_by(f32::total_cmp);
+    let mut best = (f32::INFINITY, 0.0);
+    for w in ts.windows(2) {
+        let (t0, t1) = (w[0], w[1]);
+        let mid = 0.5 * (t0 + t1);
+        // f(t) = qa·t² + qb·t + qc on this piece.
+        let (mut qa, mut qb, mut qc) = (0.0, 0.0, 0.0);
+        for i in 0..3 {
+            let x = a[i] + mid * d[i];
+            let off = if x > h[i] {
+                a[i] - h[i]
+            } else if x < -h[i] {
+                a[i] + h[i]
+            } else {
+                continue;
+            };
+            qa += d[i] * d[i];
+            qb += 2.0 * off * d[i];
+            qc += off * off;
+        }
+        let t = if qa > 1e-12 { (-qb / (2.0 * qa)).clamp(t0, t1) } else { t0 };
+        let f = (qa * t + qb) * t + qc;
+        if f < best.0 {
+            best = (f, t);
+        }
+    }
+    let on_seg = a + d * best.1;
+    (b.pos + b.rot * on_seg, b.pos + b.rot * on_seg.clamp(-h, h))
+}
+
+/// Shortest way to push a capsule (segment `p0 p1`, radius `r`) whose core
+/// is inside a box out through one of its faces: direction and distance.
+fn out_of_box(b: &Obb, p0: Vec3, p1: Vec3, r: f32) -> (Vec3, f32) {
+    let inv = b.rot.inverse();
+    let (l0, l1) = (inv * (p0 - b.pos), inv * (p1 - b.pos));
+    let mut best = (Vec3::Y, f32::INFINITY);
+    for a in 0..3 {
+        for s in [-1.0f32, 1.0] {
+            let push = b.half[a] + r - (s * l0[a]).min(s * l1[a]);
+            if push < best.1 {
+                best = (b.rot * (Vec3::AXES[a] * s), push);
+            }
+        }
+    }
+    best
 }
 
 /// Closest point on triangle `abc` to `p` (Ericson, Real-Time Collision Detection 5.1.5).
@@ -344,7 +520,7 @@ pub fn closest_segment_triangle(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> 
 const MAX_PUSHES: usize = 8;
 
 /// Push a vertical capsule (segment `pos ± half·Y`, radius `r`; `half = 0`
-/// gives a sphere) out of all triangles. Returns contact normals.
+/// gives a sphere) out of all triangles and boxes. Adds the contacts.
 ///
 /// Contacts are resolved one at a time, deepest first. Next to the triangle
 /// under the capsule, a neighbour's closest point is often the edge they
@@ -359,10 +535,21 @@ pub fn depenetrate(
     pos: &mut Vec3,
     half: f32,
     r: f32,
-    normals: &mut Vec<Vec3>,
+    contacts: &mut Vec<Contact>,
 ) {
     let ext = Vec3::new(r, r + half, r) + Vec3::splat(0.25);
     world.query(*pos - ext, *pos + ext, scratch);
+    // Boxes within reach (by bounding sphere); a pile of small cubes could
+    // hold more than this, but then the nearest few are what matter.
+    let mut near = [0u32; 32];
+    let mut n_near = 0;
+    for (i, b) in world.boxes.iter().enumerate() {
+        let reach = b.half.length() + half + r + 0.25;
+        if b.pos.distance_squared(*pos) < reach * reach && n_near < near.len() {
+            near[n_near] = i as u32;
+            n_near += 1;
+        }
+    }
     for _ in 0..MAX_PUSHES {
         let p0 = *pos - Vec3::Y * half;
         let p1 = *pos + Vec3::Y * half;
@@ -374,20 +561,30 @@ pub fn depenetrate(
             let d2 = ps.distance_squared(pt);
             if d2 < best {
                 best = d2;
-                deepest = Some((ti, ps, pt));
+                deepest = Some((None, ti, ps, pt));
             }
         }
-        let Some((ti, ps, pt)) = deepest else { break };
+        for &k in &near[..n_near] {
+            let (ps, pb) = closest_segment_box(p0, p1, &world.boxes[k as usize]);
+            let d2 = ps.distance_squared(pb);
+            if d2 < best {
+                best = d2;
+                deepest = Some((Some(k), 0, ps, pb));
+            }
+        }
+        let Some((body, ti, ps, pt)) = deepest else { break };
         let d = best.sqrt();
-        let n = if d > 1e-5 {
-            (ps - pt) / d
+        let (n, push) = if d > 1e-5 {
+            ((ps - pt) / d, r - d)
+        } else if let Some(k) = body {
+            out_of_box(&world.boxes[k as usize], p0, p1, r)
         } else {
             let [a, b, c] = world.tri(ti);
             let tn = (b - a).cross(c - a).normalize_or_zero();
-            if tn.dot(*pos - a) >= 0.0 { tn } else { -tn }
+            (if tn.dot(*pos - a) >= 0.0 { tn } else { -tn }, r - d)
         };
-        *pos += n * (r - d);
-        normals.push(n);
+        *pos += n * push;
+        contacts.push(Contact { normal: n, point: pt, body });
     }
 }
 
@@ -403,11 +600,11 @@ mod tests {
         ];
         let mut world = CollisionWorld::new(tris, 1.0);
         let mut scratch = Vec::new();
-        let mut normals = Vec::new();
+        let mut contacts = Vec::new();
         let mut pos = Vec3::new(0.3, 0.7, 0.2);
-        depenetrate(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut normals);
+        depenetrate(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
         assert!((pos.y - 0.85).abs() < 1e-3, "{pos}");
-        assert!(normals.iter().all(|n| n.y > 0.99));
+        assert!(contacts.iter().all(|c| c.normal.y > 0.99 && c.body.is_none()));
     }
 
     /// A flat floor at y = 0 cut into squares of side `step`, each split
@@ -445,20 +642,20 @@ mod tests {
         for _ in 0..2 {
             tris.reverse();
             let mut world = CollisionWorld::new(tris.clone(), 1.0);
-            let (mut scratch, mut normals) = (Vec::new(), Vec::new());
+            let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
             for k in 0..400 {
                 let x = -1.0 + (k % 20) as f32 * 0.1037;
                 let z = -1.0 + (k / 20) as f32 * 0.0971;
                 let start = Vec3::new(x, half + r - 0.05, z);
                 let mut pos = start;
-                normals.clear();
-                depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut normals);
+                contacts.clear();
+                depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut contacts);
                 let moved = pos - start;
                 assert!(
                     Vec2::new(moved.x, moved.z).length() < 1e-5 && (pos.y - (half + r)).abs() < 1e-4,
                     "pushed from {start} to {pos}"
                 );
-                assert!(normals.iter().all(|n| n.y > 0.9999), "tilted contact at {start}: {normals:?}");
+                assert!(contacts.iter().all(|c| c.normal.y > 0.9999), "tilted contact at {start}: {contacts:?}");
             }
         }
     }
@@ -467,13 +664,13 @@ mod tests {
     fn wall_top_edges_only_push_off_the_wall() {
         let (half, r, w, h) = (0.5, 0.35, 0.36, 3.0);
         let mut world = CollisionWorld::new(wall(w, h), 1.0);
-        let (mut scratch, mut normals) = (Vec::new(), Vec::new());
+        let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
         // Standing on top near either edge: straight up, not towards the middle.
         for x in [-0.34, -0.3, -0.25, -0.15, 0.0, 0.15, 0.25, 0.3, 0.34] {
             let start = Vec3::new(x, h + half + r - 0.05, 0.37);
             let mut pos = start;
-            normals.clear();
-            depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut normals);
+            contacts.clear();
+            depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut contacts);
             assert!(
                 (pos.x - x).abs() < 1e-5 && (pos.z - start.z).abs() < 1e-5 && (pos.y - (h + half + r)).abs() < 1e-4,
                 "pushed from {start} to {pos}"
@@ -484,7 +681,7 @@ mod tests {
         for x in [0.38, 0.45, 0.52] {
             let start = Vec3::new(x, h + half + r - 0.05, 0.37);
             let mut pos = start;
-            depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut normals);
+            depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut contacts);
             let edge = Vec3::new(w, h, start.z);
             let bottom = pos - Vec3::Y * half;
             assert!(pos.x > x && (bottom.distance(edge) - r).abs() < 1e-4, "pushed from {start} to {pos}");
@@ -523,6 +720,74 @@ mod tests {
                 other => panic!("{from} -> {to}: {other:?}"),
             }
         }
+    }
+
+    fn tilted_box() -> Obb {
+        let rot = Quat::from_euler(EulerRot::YXZ, 0.6, 0.3, -0.2);
+        Obb { pos: Vec3::new(0.4, 1.0, -0.3), rot, half: Vec3::new(0.5, 0.3, 0.7), vel: Vec3::ZERO, spin: Vec3::ZERO }
+    }
+
+    #[test]
+    fn segment_box_matches_sampling() {
+        // Against the distance from many points along the segment to the box.
+        let b = tilted_box();
+        let inv = b.rot.inverse();
+        let dist = |x: Vec3| {
+            let l = inv * (x - b.pos);
+            (l - l.clamp(-b.half, b.half)).length()
+        };
+        let mut rng = crate::maze::Rng::new(11);
+        let mut r = || (rng.below(10_001) as f32 / 5000.0 - 1.0) * 2.5;
+        for _ in 0..500 {
+            let p = b.pos + Vec3::new(r(), r(), r());
+            let q = b.pos + Vec3::new(r(), r(), r());
+            let (ps, pb) = closest_segment_box(p, q, &b);
+            let sampled = (0..=2000).map(|k| dist(p.lerp(q, k as f32 / 2000.0))).fold(f32::MAX, f32::min);
+            let found = ps.distance(pb);
+            assert!(found <= sampled + 1e-4 && found >= sampled - 3e-3, "{p} {q}: {found} vs {sampled}");
+            assert!((dist(ps) - found).abs() < 1e-4 && dist(pb) < 1e-4, "points don't match the distance");
+        }
+    }
+
+    #[test]
+    fn rays_hit_boxes_and_see_their_backs_from_inside() {
+        let mut world = CollisionWorld::new(wall(0.36, 3.0), 1.0);
+        let b = Obb { pos: Vec3::new(2.0, 1.0, 0.0), rot: Quat::IDENTITY, half: Vec3::splat(0.5), vel: Vec3::ZERO, spin: Vec3::ZERO };
+        world.boxes.push(b);
+        // From the right: the box comes before the wall.
+        let hit = world.ray(Vec3::new(4.0, 1.0, 0.0), Vec3::new(-4.0, 1.0, 0.0)).expect("hit");
+        assert!(hit.body == Some(0) && (hit.t - 1.5 / 8.0).abs() < 1e-5 && hit.normal.x > 0.99, "{hit:?}");
+        // Inside it, looking up: the back of its top face.
+        assert!(world.inside_solid(Vec3::new(2.0, 0.8, 0.1)));
+        assert!(!world.inside_solid(Vec3::new(3.0, 0.8, 0.1)));
+        // A tilted one, from all sides.
+        let t = tilted_box();
+        for k in 0..64 {
+            let dir = Vec3::new((k as f32 * 0.7).cos(), (k as f32 * 1.3).sin(), (k as f32 * 0.7).sin()).normalize();
+            let from = t.pos + dir * 3.0;
+            let (tt, n) = ray_box(&t, from, -dir * 6.0).expect("aimed at the middle");
+            let p = from - dir * 6.0 * tt;
+            let l = t.rot.inverse() * (p - t.pos);
+            let on_face = (0..3).any(|a| (l[a].abs() - t.half[a]).abs() < 1e-4);
+            assert!(on_face && n.dot(dir) > 0.0, "{k}: {p} {n}");
+        }
+    }
+
+    #[test]
+    fn capsules_stand_on_and_get_out_of_boxes() {
+        let mut world = CollisionWorld::new(Vec::new(), 1.0);
+        let half = Vec3::splat(0.5);
+        world.boxes.push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO });
+        let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
+        // Sunk into the top: straight up, onto it.
+        let mut pos = Vec3::new(0.2, 1.0 + 0.85 - 0.05, -0.1);
+        depenetrate(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+        assert!((pos.y - 1.85).abs() < 1e-4 && contacts.iter().all(|c| c.body == Some(0) && c.normal.y > 0.999), "{pos} {contacts:?}");
+        // Core inside, near the +x face: out through that face.
+        contacts.clear();
+        let mut pos = Vec3::new(0.4, 0.5, 0.0);
+        depenetrate(&mut world, &mut scratch, &mut pos, 0.0, 0.35, &mut contacts);
+        assert!((pos.x - 0.85).abs() < 1e-3 && (pos.y - 0.5).abs() < 1e-4, "{pos}");
     }
 
     #[test]

@@ -5,13 +5,17 @@
 mod build;
 mod collision;
 mod combat;
+mod cubes;
 mod debug;
 mod enemies;
 mod geometry;
 mod maze;
 mod mesher;
+mod models;
+mod physics;
 mod player;
 mod procedural;
+mod spawn;
 mod textures;
 mod ui;
 
@@ -49,6 +53,9 @@ fn main() {
             PlayerPlugin,
             enemies::EnemyPlugin,
             combat::CombatPlugin,
+            cubes::CubePlugin,
+            spawn::SpawnPlugin,
+            models::ModelPlugin,
         ))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
@@ -221,6 +228,10 @@ pub struct GameState {
     pub show_path: bool,
     pub show_trail: bool,
     pub show_help: bool,
+    /// The spawn menu is open: the game goes on, but the mouse is for the menu.
+    pub spawn_menu: bool,
+    /// 3D models instead of sprites for the enemies and the gun.
+    pub models: bool,
     pub elapsed: f32,
     pub won: Option<f32>,
     pub used_noclip: bool,
@@ -238,6 +249,8 @@ impl Default for GameState {
             show_path: false,
             show_trail: false,
             show_help: true,
+            spawn_menu: false,
+            models: false,
             elapsed: 0.0,
             won: None,
             used_noclip: false,
@@ -251,6 +264,11 @@ impl GameState {
     /// The player has control (no menu or dialog in the way).
     pub fn playing(&self) -> bool {
         !self.menu_open && !self.win_dialog
+    }
+
+    /// The mouse looks around and shoots (not busy with the spawn menu).
+    pub fn aiming(&self) -> bool {
+        self.playing() && !self.spawn_menu
     }
 }
 
@@ -813,6 +831,8 @@ fn global_keys(
     if keys.just_pressed(KeyCode::Escape) {
         if game.win_dialog {
             game.win_dialog = false;
+        } else if game.spawn_menu && !game.menu_open {
+            game.spawn_menu = false;
         } else {
             game.menu_open = !game.menu_open;
         }
@@ -832,6 +852,12 @@ fn global_keys(
     }
     if keys.just_pressed(KeyCode::F1) {
         game.show_help = !game.show_help;
+    }
+    if keys.just_pressed(KeyCode::KeyQ) {
+        game.spawn_menu = !game.spawn_menu;
+    }
+    if keys.just_pressed(KeyCode::KeyM) {
+        game.models = !game.models;
     }
 }
 
@@ -901,7 +927,7 @@ fn sync_cursor(
     mut cursor: Single<&mut CursorOptions>,
 ) {
     let grabbed = cursor.grab_mode != CursorGrabMode::None;
-    if game.playing() {
+    if game.aiming() {
         if !grabbed || mouse.just_pressed(MouseButton::Left) {
             cursor.grab_mode = CursorGrabMode::Locked;
             cursor.visible = false;

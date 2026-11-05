@@ -4,7 +4,7 @@
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 
-use crate::collision::{CollisionWorld, depenetrate};
+use crate::collision::{CollisionWorld, Contact, depenetrate};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
 
 /// Collision radius of the player (capsule when walking, sphere otherwise).
@@ -13,10 +13,10 @@ pub const RADIUS: f32 = 0.35;
 pub const HALF: f32 = 0.5;
 /// Eye height above the capsule centre when walking.
 pub const EYE: f32 = 0.6;
-const GRAVITY: f32 = 22.0;
+pub const GRAVITY: f32 = 22.0;
 /// Contacts whose normal points at least this much upwards count as ground
 /// (0.5 = slopes up to 60°, steep enough for octahedron and tetrahedron floors).
-const GROUND_Y: f32 = 0.5;
+pub const GROUND_Y: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MoveMode {
@@ -36,6 +36,18 @@ impl MoveMode {
     }
 }
 
+/// A character pressing against one of [`CollisionWorld::boxes`]: the
+/// physics pushes the box along, or feels the weight of whoever stands on it.
+#[derive(Clone, Copy, Debug)]
+pub struct Touch {
+    pub body: u32,
+    pub point: Vec3,
+    /// Out of the box, towards the character.
+    pub normal: Vec3,
+    /// How fast the character is moving, or trying to move, into it.
+    pub speed: f32,
+}
+
 #[derive(Resource, Default)]
 pub struct Player {
     /// Centre of the collision shape.
@@ -48,12 +60,16 @@ pub struct Player {
     pub prev_mode: MoveMode,
     pub grounded: bool,
     pub ground_normal: Vec3,
+    /// The box being stood on, if it's one of [`CollisionWorld::boxes`].
+    pub ground_body: Option<u32>,
+    /// Boxes pressed against during the last step.
+    pub touches: Vec<Touch>,
     /// Breadcrumb trail (positions near the floor).
     pub trail: Vec<Vec3>,
     /// How long the player has been trying to walk without getting anywhere.
     pub stuck_time: f32,
     scratch: Vec<u32>,
-    contacts: Vec<Vec3>,
+    contacts: Vec<Contact>,
 }
 
 impl Player {
@@ -88,6 +104,7 @@ impl Player {
         self.mode = mode;
         self.pos = if mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
         self.grounded = false;
+        self.ground_body = None;
     }
 
     /// Put the player at `eye`, looking horizontally along `facing`.
@@ -95,6 +112,7 @@ impl Player {
         self.pos = if self.mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
         self.vel = Vec3::ZERO;
         self.grounded = false;
+        self.ground_body = None;
         let f = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
         self.yaw = (-f.x).atan2(-f.z);
         self.pitch = 0.0;
@@ -121,7 +139,7 @@ fn mouse_look(
     settings: Res<PlayerSettings>,
     game: Res<GameState>,
 ) {
-    if !game.playing() || motion.delta == Vec2::ZERO {
+    if !game.aiming() || motion.delta == Vec2::ZERO {
         return;
     }
     let s = settings.sensitivity * 0.002;
@@ -234,6 +252,7 @@ fn movement(
 /// One frame of movement in the player's current mode.
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
     let MoveInput { dir: input, sprint, up, down } = input;
+    p.touches.clear();
     match p.mode {
         MoveMode::Walk => {
             let yaw = Quat::from_rotation_y(p.yaw);
@@ -258,14 +277,25 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                 v.z = horiz.z;
                 v.y = (v.y - GRAVITY * dt).max(-60.0);
             }
+            // Standing on a moving box: ride along with it (sideways; up and
+            // down takes care of itself).
+            let feet = p.pos - Vec3::Y * (HALF + RADIUS);
+            let carry = match p.ground_body.and_then(|k| world.boxes.get(k as usize)) {
+                Some(b) if p.grounded => b.point_velocity(feet) * Vec3::new(1.0, 0.0, 1.0),
+                _ => Vec3::ZERO,
+            };
             p.contacts.clear();
-            move_body(world, p, &mut v, dt, HALF);
+            let mut moving = v + carry;
+            move_body(world, p, &mut moving, dt, HALF, wish);
+            v = moving - carry;
             let mut best = Vec3::ZERO;
+            let mut best_body = None;
             let mut sum = Vec3::ZERO;
-            for n in &p.contacts {
-                sum += *n;
-                if n.y > best.y {
-                    best = *n;
+            for c in &p.contacts {
+                sum += c.normal;
+                if c.normal.y > best.y {
+                    best = c.normal;
+                    best_body = c.body;
                 }
             }
             // A single gentle slope, or several steep ones holding us up
@@ -277,6 +307,7 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             };
             p.grounded = ground.is_some() && !jumped;
             p.ground_normal = ground.unwrap_or(Vec3::Y);
+            p.ground_body = best_body.filter(|_| p.grounded);
             p.vel = v;
             let trying = input != Vec2::ZERO || up;
             if trying && Vec2::new(v.x, v.z).length() < 0.4 * settings.walk_speed {
@@ -296,33 +327,43 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             }
             let noclip = p.mode == MoveMode::Noclip;
             let speed = settings.fly_speed * if sprint { 2.5 } else { 1.0 } * if noclip { 1.5 } else { 1.0 };
-            let mut v = p.vel.lerp(wish.normalize_or_zero() * speed, 1.0 - (-8.0 * dt).exp());
+            let wish = wish.normalize_or_zero() * speed;
+            let mut v = p.vel.lerp(wish, 1.0 - (-8.0 * dt).exp());
             if noclip {
                 p.pos += v * dt;
             } else {
                 p.contacts.clear();
-                move_body(world, p, &mut v, dt, 0.0);
+                move_body(world, p, &mut v, dt, 0.0, wish);
             }
             p.vel = v;
             p.grounded = false;
+            p.ground_body = None;
             p.stuck_time = 0.0;
         }
     }
 }
 
 /// Move with collisions in sub-steps no longer than half the radius, sliding
-/// along whatever we hit.
-fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32, half: f32) {
+/// along whatever we hit. Moving boxes count by how they move: one going
+/// away can be kept up with, one coming at us shoves us. Boxes get told how
+/// hard we press on them (`wish` is where we're trying to go).
+fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32, half: f32, wish: Vec3) {
     let steps = ((vel.length() * dt / (RADIUS * 0.5)).ceil() as usize).clamp(1, 32);
     let h = dt / steps as f32;
     for _ in 0..steps {
         p.pos += *vel * h;
         let first = p.contacts.len();
         depenetrate(world, &mut p.scratch, &mut p.pos, half, RADIUS, &mut p.contacts);
-        for n in &p.contacts[first..] {
-            let vn = vel.dot(*n);
-            if vn < 0.0 {
-                *vel -= *n * vn;
+        for c in &p.contacts[first..] {
+            let n = c.normal;
+            // How fast the surface comes our way.
+            let surface = c.body.and_then(|k| world.boxes.get(k as usize)).map_or(0.0, |b| b.point_velocity(c.point).dot(n));
+            let vn = vel.dot(n);
+            if vn < surface {
+                if let Some(body) = c.body {
+                    p.touches.push(Touch { body, point: c.point, normal: n, speed: (-vn).max(-wish.dot(n)) });
+                }
+                *vel += n * (surface - vn);
             }
         }
     }
@@ -374,7 +415,7 @@ mod tests {
         for k in 1..=(dist / (SPEED * DT)) as usize {
             let mut v = dir * SPEED - Vec3::Y * 2.0;
             p.contacts.clear();
-            move_body(world, &mut p, &mut v, DT, HALF);
+            move_body(world, &mut p, &mut v, DT, HALF, Vec3::ZERO);
             worst = worst.max(p.pos.distance(start + dir * (SPEED * DT * k as f32)));
         }
         worst
