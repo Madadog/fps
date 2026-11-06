@@ -9,16 +9,17 @@
 //!
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
-//! * combat: walkers, flies, centipedes (how many), armed (their share with
-//!   weapons), weapon (empty|gun|javelin; gun=0|1 also works), ahead
+//! * combat: walkers, flies, centipedes, ghosts (how many), armed (their
+//!   share with weapons), weapon (empty|gun|javelin|energy: the start of a
+//!   name; gun=0|1 also works), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), e.g. walker:5,fly:3,cube:4,
-//!   centipede:6:12:ally,walker:9@-2:gun; extras: ally, gun, javelin, or a
-//!   centipede's length; cubes at the same distance stack), cube (their
-//!   size), guide (0|1: the javelin's aim guide), ride
-//!   (the ride acceleration); spawn (cube|walker|fly|centipede: what right
-//!   click spawns), side (enemy|ally), carry (empty|gun|javelin) and
-//!   segments, for the spawn menu; press and hold also take Fire and Right
+//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10; extras: ally, a weapon
+//!   (gun, javelin, energy), or a centipede's length; cubes at the same
+//!   distance stack), cube (their size), guide (0|1: the javelin's aim
+//!   guide), ride (the ride acceleration); spawn (cube|walker|fly|centipede|
+//!   ghost: what right click spawns), side (enemy|ally), carry (a weapon)
+//!   and segments, for the spawn menu; press and hold also take Fire and Right
 //!   (the left and right mouse buttons), wheel (STEPS@FRAME,... scrolls the
 //!   mouse wheel, down for positive)
 //! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
@@ -32,7 +33,7 @@
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/Space/Esc), hold (KEY@FROM-TO,... holds
+//!   taps N/F/V/H/B/R/Q/M/Space/Esc and 1-5), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -48,6 +49,7 @@ use crate::combat::{Combat, Weapon};
 use crate::cubes::{self, CubeAssets};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, EnemySettings, Side, Species};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
+use crate::energy::PlayerEnergy;
 use crate::javelin::Quiver;
 use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
@@ -118,6 +120,9 @@ fn apply_preset(
     if let Some(n) = shot.num("centipedes") {
         enemy_settings.centipedes = n as u32;
     }
+    if let Some(n) = shot.num("ghosts") {
+        enemy_settings.ghosts = n as u32;
+    }
     if let Some(n) = shot.num("armed") {
         enemy_settings.armed = n;
     }
@@ -128,7 +133,7 @@ fn apply_preset(
         spawn.side = Side::Ally;
     }
     if let Some(v) = shot.get("carry") {
-        spawn.weapon = Weapon::ALL.into_iter().find(|w| w.name().eq_ignore_ascii_case(v)).unwrap_or(Weapon::Empty);
+        spawn.weapon = Weapon::named(v).unwrap_or(Weapon::Empty);
     }
     if let Some(n) = shot.num("segments") {
         spawn.length = n as usize;
@@ -137,7 +142,7 @@ fn apply_preset(
         player_settings.weapon = if v == "1" { Weapon::Gun } else { Weapon::Empty };
     }
     if let Some(v) = shot.get("weapon") {
-        player_settings.weapon = Weapon::ALL.into_iter().find(|w| w.name().eq_ignore_ascii_case(v)).unwrap_or(Weapon::Gun);
+        player_settings.weapon = Weapon::named(v).unwrap_or(Weapon::Gun);
     }
     if let Some(v) = shot.get("dash") {
         player_settings.dash = DashMode::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(v)).unwrap_or_default();
@@ -273,6 +278,11 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "Ctrl" => KeyCode::ControlLeft,
         "Space" => KeyCode::Space,
         "Esc" => KeyCode::Escape,
+        "1" => KeyCode::Digit1,
+        "2" => KeyCode::Digit2,
+        "3" => KeyCode::Digit3,
+        "4" => KeyCode::Digit4,
+        "5" => KeyCode::Digit5,
         _ => return None,
     })
 }
@@ -402,6 +412,7 @@ fn shoot(
     diagnostics: Res<DiagnosticsStore>,
     combat: Res<Combat>,
     quiver: Res<Quiver>,
+    energy: Res<PlayerEnergy>,
     settings: Res<PlayerSettings>,
     creature_assets: Option<Res<CreatureAssets>>,
     cube_assets: Option<Res<CubeAssets>>,
@@ -478,6 +489,7 @@ fn shoot(
                 let species = match kind {
                     "fly" => Species::Fly,
                     "centipede" => Species::Centipede,
+                    "ghost" => Species::Ghost,
                     _ => Species::Walker,
                 };
                 if species != Species::Fly {
@@ -485,11 +497,10 @@ fn shoot(
                 }
                 let mut brain = Brain::new(species, pos, 1.0, &mut rng.0);
                 for extra in words {
-                    brain = match extra {
-                        "ally" => brain.with_side(Side::Ally),
-                        "gun" => brain.with_weapon(Weapon::Gun),
-                        "javelin" => brain.with_weapon(Weapon::Javelin),
-                        n => brain.with_length(n.parse().unwrap_or(enemies::LENGTH)),
+                    brain = match (extra, Weapon::named(extra)) {
+                        ("ally", _) => brain.with_side(Side::Ally),
+                        (_, Some(weapon)) => brain.with_weapon(weapon),
+                        (n, None) => brain.with_length(n.parse().unwrap_or(enemies::LENGTH)),
                     };
                 }
                 // Facing the player.
@@ -519,7 +530,7 @@ fn shoot(
         info!(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
-             weapon {:?} ride {:?} reload {:.2} coast {} creatures {:?} spawned {:?} error {:?}",
+             weapon {:?} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} error {:?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -538,6 +549,8 @@ fn shoot(
             player.sling.as_ref().map(|s| (s.s, s.speed)),
             quiver.reload,
             player.coast,
+            energy.reserve.balls,
+            energy.reserve.out,
             census(&creatures),
             spawn.counts,
             game.error

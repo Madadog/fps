@@ -9,6 +9,7 @@ mod cubes;
 mod debug;
 mod effects;
 mod enemies;
+mod energy;
 mod geometry;
 mod javelin;
 mod maze;
@@ -60,6 +61,7 @@ fn main() {
             spawn::SpawnPlugin,
             models::ModelPlugin,
             javelin::JavelinPlugin,
+            energy::EnergyPlugin,
             effects::EffectsPlugin,
         ))
         .insert_resource(MazeSettings::default())
@@ -218,6 +220,12 @@ pub struct PlayerSettings {
     pub ride_accel: f32,
     /// Show where a javelin in hand would fly.
     pub javelin_guide: bool,
+    /// Energy balls: one more every so often (s) while they're in hand, up
+    /// to how many; how fast they fly (m/s) and how much each hurts.
+    pub energy_interval: f32,
+    pub energy_max: u32,
+    pub energy_speed: f32,
+    pub energy_damage: f32,
     /// Third person: seconds to turn about on the spot.
     pub turn_time: f32,
     /// Third person: the tightest circle the body can run round at the
@@ -268,6 +276,10 @@ impl Default for PlayerSettings {
             javelin_reload: 0.6,
             ride_accel: 5.0,
             javelin_guide: true,
+            energy_interval: 0.4,
+            energy_max: 8,
+            energy_speed: 30.0,
+            energy_damage: 25.0,
             turn_time: 0.3,
             turn_radius: 1.0,
             acceleration: 20.0,

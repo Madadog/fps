@@ -1,7 +1,8 @@
 //! The player's side of the fight: health, weapons and dying.
 //!
-//! The scroll wheel picks what's in hand: nothing, the gun or the javelin
-//! ([`crate::javelin`]). The gun is hitscan along the crosshair, stopped by
+//! The scroll wheel or the number keys pick what's in hand: nothing, the
+//! gun, the javelin ([`crate::javelin`]) or energy balls
+//! ([`crate::energy`]). The gun is hitscan along the crosshair, stopped by
 //! walls, cubes (which it knocks about) and enemies, but not allies, and
 //! leaves a line along the shot and a hole and a burst of sparks where it
 //! hits ([`crate::effects`]); armed creatures' guns work the same way
@@ -20,6 +21,7 @@ use crate::collision::CollisionWorld;
 use crate::cubes::{Cubes, PhysicsSet};
 use crate::effects::{Effects, Struck};
 use crate::enemies::{self, Creature, CreatureAssets, CreatureSet, Hitbox, Side, Who, first_hit};
+use crate::energy;
 use crate::javelin::{self, Quiver};
 use crate::models;
 use crate::player::{AIM_HOLD, MoveMode, Player};
@@ -45,17 +47,33 @@ pub enum Weapon {
     #[default]
     Gun,
     Javelin,
+    Energy,
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 3] = [Weapon::Empty, Weapon::Gun, Weapon::Javelin];
+    pub const ALL: [Weapon; 4] = [Weapon::Empty, Weapon::Gun, Weapon::Javelin, Weapon::Energy];
+    /// The keys picking each, in the order of [`Weapon::ALL`].
+    pub const KEYS: [KeyCode; 4] = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4];
 
     pub fn name(self) -> &'static str {
         match self {
             Weapon::Empty => "Empty",
             Weapon::Gun => "Gun",
             Weapon::Javelin => "Javelin",
+            Weapon::Energy => "Energy balls",
         }
+    }
+
+    /// The one whose name starts with `name` (any case).
+    pub fn named(name: &str) -> Option<Weapon> {
+        let name = name.to_lowercase();
+        Weapon::ALL.into_iter().find(|w| !name.is_empty() && w.name().to_lowercase().starts_with(&name))
+    }
+
+    /// Right click does something with it in hand (rides the javelin, calls
+    /// back energy balls), rather than spawn.
+    pub fn uses_right_click(self) -> bool {
+        matches!(self, Weapon::Javelin | Weapon::Energy)
     }
 
     /// `steps` further along the list (back if negative), round and round.
@@ -150,11 +168,13 @@ impl Plugin for CombatPlugin {
         app.init_resource::<Combat>().add_systems(Startup, setup).add_systems(
             Update,
             (
-                (reset, javelin::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
+                (reset, javelin::reset, energy::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
                 switch_weapon,
                 fire,
                 javelin::wield,
+                energy::wield,
                 javelin::fly,
+                energy::fly,
                 enemies::split_centipedes,
                 suffer,
                 show_weapon,
@@ -197,10 +217,13 @@ fn reset(mut combat: ResMut<Combat>, settings: Res<PlayerSettings>) {
 }
 
 /// The scroll wheel goes through the weapons: down to the next, up to the
-/// one before. Not while riding a javelin (it's in hand).
+/// one before; the number keys pick one. Not while riding a javelin (it's
+/// in hand).
+#[allow(clippy::too_many_arguments)]
 fn switch_weapon(
     time: Res<Time>,
     scroll: Res<AccumulatedMouseScroll>,
+    keys: Res<ButtonInput<KeyCode>>,
     game: Res<GameState>,
     player: Res<Player>,
     mut settings: ResMut<PlayerSettings>,
@@ -218,6 +241,11 @@ fn switch_weapon(
             *wheel -= steps;
             let next = settings.weapon.cycle(-steps as i32);
             settings.weapon = next;
+        }
+        for (key, weapon) in Weapon::KEYS.into_iter().zip(Weapon::ALL) {
+            if keys.just_pressed(key) {
+                settings.weapon = weapon;
+            }
         }
     } else {
         *wheel = 0.0;
@@ -428,7 +456,9 @@ fn show_weapon(
     mut sprites: Query<(&mut Held, &mut ImageNode, &mut Node, &mut Visibility)>,
 ) {
     let (Some(assets), Ok((mut held, mut image, mut node, mut visibility))) = (assets, sprites.single_mut()) else { return };
-    let shown = settings.weapon != Weapon::Empty && !game.models && !player.third_person;
+    // Energy balls go round you instead.
+    let in_hand = matches!(settings.weapon, Weapon::Gun | Weapon::Javelin);
+    let shown = in_hand && !game.models && !player.third_person;
     visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
     if !shown {
         return;
@@ -512,9 +542,13 @@ mod tests {
     fn the_scroll_wheel_goes_round_the_weapons() {
         assert_eq!(Weapon::Empty.cycle(1), Weapon::Gun);
         assert_eq!(Weapon::Gun.cycle(1), Weapon::Javelin);
-        assert_eq!(Weapon::Javelin.cycle(1), Weapon::Empty);
-        assert_eq!(Weapon::Empty.cycle(-1), Weapon::Javelin);
-        assert_eq!(Weapon::Gun.cycle(-4), Weapon::Empty);
-        assert_eq!(Weapon::Javelin.cycle(3), Weapon::Javelin);
+        assert_eq!(Weapon::Javelin.cycle(1), Weapon::Energy);
+        assert_eq!(Weapon::Energy.cycle(1), Weapon::Empty);
+        assert_eq!(Weapon::Empty.cycle(-1), Weapon::Energy);
+        assert_eq!(Weapon::Gun.cycle(-5), Weapon::Empty);
+        assert_eq!(Weapon::Javelin.cycle(4), Weapon::Javelin);
+        assert_eq!(Weapon::named("energy"), Some(Weapon::Energy));
+        assert_eq!(Weapon::named("JAV"), Some(Weapon::Javelin));
+        assert_eq!(Weapon::named(""), None);
     }
 }

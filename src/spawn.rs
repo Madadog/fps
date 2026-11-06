@@ -1,10 +1,12 @@
 //! The spawn menu (Q): pick something and it appears where the crosshair
 //! points, if there's room for it. Creatures come as enemies or allies, and
-//! walkers and flies with a weapon if one is picked. While the menu is open
+//! walkers, flies and ghosts with a weapon if one is picked (ghosts carry
+//! energy balls otherwise). While the menu is open
 //! a wireframe shows where; right click while playing spawns another of the
 //! last thing picked, and holding it keeps spawning, four a second (unless
-//! the javelin is in hand: right click rides it). Spawned things go with
-//! the world, or with the menu's "Remove" button.
+//! the javelin or energy balls are in hand: right click rides the one and
+//! calls back the other). Spawned things go with the world, or with the
+//! menu's "Remove" button.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -28,10 +30,12 @@ pub enum Spawnable {
     Walker = 1,
     Fly = 2,
     Centipede = 3,
+    Ghost = 4,
 }
 
 impl Spawnable {
-    pub const ALL: [Spawnable; 4] = [Spawnable::Cube, Spawnable::Walker, Spawnable::Fly, Spawnable::Centipede];
+    pub const ALL: [Spawnable; 5] =
+        [Spawnable::Cube, Spawnable::Walker, Spawnable::Fly, Spawnable::Centipede, Spawnable::Ghost];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -39,6 +43,7 @@ impl Spawnable {
             Spawnable::Walker => "Walker",
             Spawnable::Fly => "Fly",
             Spawnable::Centipede => "Centipede",
+            Spawnable::Ghost => "Ghost",
         }
     }
 
@@ -48,6 +53,7 @@ impl Spawnable {
             Spawnable::Walker => "sees what it's after, then chases it",
             Spawnable::Fly => "hears what's near, flies over walls",
             Spawnable::Centipede => "a head and its segments: kill one in the middle and it splits in two",
+            Spawnable::Ghost => "throws energy balls, keeping its distance",
         }
     }
 
@@ -58,6 +64,7 @@ impl Spawnable {
             Spawnable::Walker => Some(Species::Walker),
             Spawnable::Fly => Some(Species::Fly),
             Spawnable::Centipede => Some(Species::Centipede),
+            Spawnable::Ghost => Some(Species::Ghost),
         }
     }
 }
@@ -82,7 +89,7 @@ pub struct SpawnSettings {
     /// Why the last spawn didn't happen, and for how much longer to say so.
     pub note: Option<(String, f32)>,
     /// How many spawned things there are of each kind.
-    pub counts: [usize; 4],
+    pub counts: [usize; 5],
 }
 
 impl Default for SpawnSettings {
@@ -97,7 +104,7 @@ impl Default for SpawnSettings {
             clear: false,
             hover: None,
             note: None,
-            counts: [0; 4],
+            counts: [0; 5],
         }
     }
 }
@@ -115,7 +122,7 @@ impl Plugin for SpawnPlugin {
 }
 
 /// Number keys spawn while the menu is open; right click while it isn't
-/// (and the javelin isn't in hand), again and again while it's held.
+/// (unless what's in hand uses it), again and again while it's held.
 #[allow(clippy::too_many_arguments)]
 fn keys(
     time: Res<Time>,
@@ -130,7 +137,7 @@ fn keys(
     if !game.playing() {
         return;
     }
-    let digits = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4];
+    let digits = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5];
     if game.spawn_menu {
         for (key, kind) in digits.into_iter().zip(Spawnable::ALL) {
             if keys.just_pressed(key) {
@@ -142,7 +149,7 @@ fn keys(
     let held = !game.spawn_menu
         && mouse.pressed(MouseButton::Right)
         && cursor.grab_mode != CursorGrabMode::None
-        && player_settings.weapon != Weapon::Javelin;
+        && !player_settings.weapon.uses_right_click();
     if !held {
         // The next click spawns at once.
         *wait = 0.0;
@@ -204,8 +211,8 @@ pub fn place(
                 (clear && current.is_open_space(pos, world) && !physics::overlaps(world, &obb, &mut scratch)).then_some((pos, rot))
             })
         }
-        Spawnable::Walker | Spawnable::Fly | Spawnable::Centipede => {
-            // Centipedes' heads walk like walkers.
+        Spawnable::Walker | Spawnable::Fly | Spawnable::Centipede | Spawnable::Ghost => {
+            // Centipedes' heads and ghosts walk like walkers.
             let walks = kind != Spawnable::Fly;
             let half = if walks { HALF } else { 0.0 };
             let base = if walks && normal.y > 0.5 {
@@ -238,7 +245,7 @@ fn spawn(
     mut rng: ResMut<CreatureRng>,
     spawned: Query<(Entity, &Spawned)>,
 ) {
-    let mut counts = [0; 4];
+    let mut counts = [0; 5];
     for (_, s) in &spawned {
         counts[s.0 as usize] += 1;
     }
@@ -296,7 +303,7 @@ fn preview(
             Spawnable::Cube => {
                 gizmos.cube(Transform { translation: pos, rotation: rot, scale: Vec3::splat(settings.cube_size) }, good);
             }
-            Spawnable::Walker => {
+            Spawnable::Walker | Spawnable::Ghost => {
                 for y in [-HALF, HALF] {
                     gizmos.sphere(Isometry3d::from_translation(pos + Vec3::Y * y), RADIUS, good);
                 }

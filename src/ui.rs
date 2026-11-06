@@ -11,6 +11,7 @@ use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, ProcSettings, 
 use crate::combat::{Combat, Weapon};
 use crate::cubes::DENSITY;
 use crate::enemies::{EnemySettings, Side};
+use crate::energy::PlayerEnergy;
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, random_seed};
 
@@ -30,6 +31,7 @@ pub fn ui(
     mut player: ResMut<Player>,
     tracker: Res<CellTracker>,
     combat: Res<Combat>,
+    energy: Res<PlayerEnergy>,
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
@@ -40,11 +42,12 @@ pub fn ui(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     let e = &*enemy_settings;
-    let fighting = e.walkers + e.flies + e.centipedes > 0 || spawn.counts[1..].iter().sum::<usize>() > 0;
+    let fighting = e.walkers + e.flies + e.centipedes + e.ghosts > 0 || spawn.counts[1..].iter().sum::<usize>() > 0;
     let armed = fighting.then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
     if current.is_some() {
-        weapon_bar(ctx, player_settings.weapon, combat.since_switch);
+        let balls = (energy.reserve.balls, energy.reserve.out);
+        weapon_bar(ctx, player_settings.weapon, combat.since_switch, balls);
     }
     pain(ctx, &combat);
     if game.menu_open {
@@ -98,9 +101,10 @@ fn panel_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(8))
 }
 
-/// What's in hand, bottom right: bright for a moment after a change, then
-/// faint.
-fn weapon_bar(ctx: &egui::Context, weapon: Weapon, since_switch: f32) {
+/// What's in hand, bottom right, with the key for each: bright for a
+/// moment after a change, then faint. Energy balls in hand, how many are
+/// going round (and how many are out).
+fn weapon_bar(ctx: &egui::Context, weapon: Weapon, since_switch: f32, (balls, out): (u32, u32)) {
     let fade = 1.0 - 0.6 * ((since_switch - 1.5) / 0.6).clamp(0.0, 1.0);
     egui::Area::new(egui::Id::new("weapons"))
         .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0])
@@ -110,8 +114,14 @@ fn weapon_bar(ctx: &egui::Context, weapon: Weapon, since_switch: f32) {
             ui.set_opacity(fade);
             panel_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for w in Weapon::ALL {
-                        let text = egui::RichText::new(w.name()).monospace();
+                    for (k, w) in Weapon::ALL.into_iter().enumerate() {
+                        let name = format!("{} {}", k + 1, w.name());
+                        let name = match w {
+                            Weapon::Energy if w == weapon && out > 0 => format!("{name}  {balls} (+{out} out)"),
+                            Weapon::Energy if w == weapon => format!("{name}  {balls}"),
+                            _ => name,
+                        };
+                        let text = egui::RichText::new(name).monospace();
                         let text = match w == weapon {
                             true => text.color(egui::Color32::from_rgb(255, 215, 119)).strong(),
                             false => text.color(egui::Color32::from_gray(130)),
@@ -202,8 +212,8 @@ fn hud(
                              Space jump / up · Ctrl or C walk slowly / down (fly)\n\
                              Surfboard on: Ctrl rides it · jump twice to dash\n\
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
-                             Scroll: weapon · left click shoot / throw · hold right click: ride the javelin\n\
-                             Q spawn menu · right click (or hold it) spawn again, but not with the javelin\n\
+                             1-4 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\
+                             call back energy balls · Q spawn menu · right click (or hold it) otherwise: spawn again\n\
                              M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
@@ -297,7 +307,8 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
             });
             ui.label(
                 egui::RichText::new(
-                    "Walkers and flies carry it, and keep their distance to shoot or throw; centipedes only bite.",
+                    "Walkers, flies and ghosts carry it, and keep their distance to shoot or throw (ghosts carry energy \
+                     balls if nothing's picked); centipedes only bite.",
                 )
                 .small()
                 .weak(),
@@ -615,12 +626,30 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "", |ui| {
                 ui.checkbox(&mut p.javelin_guide, "Show where it will fly");
             });
+            ui.label(egui::RichText::new("Energy balls").strong());
+            ui.end_row();
+            row(ui, "One every", |ui| {
+                ui.add(egui::Slider::new(&mut p.energy_interval, 0.1..=5.0).suffix(" s").text("while in hand"));
+            });
+            row(ui, "Most", |ui| {
+                ui.add(egui::Slider::new(&mut p.energy_max, 1..=30).text("balls, out ones counted"));
+            });
+            row(ui, "Speed", |ui| {
+                ui.add(egui::Slider::new(&mut p.energy_speed, 5.0..=80.0).suffix(" m/s"));
+            });
+            row(ui, "Damage", |ui| {
+                ui.add(egui::Slider::new(&mut p.energy_damage, 5.0..=200.0).text("per ball"));
+            });
         });
         ui.label(
             egui::RichText::new(
                 "Left click throws it: it runs through enemies and sticks where it lands. Holding right click \
                  rides one along that same arc, starting at its throw speed and speeding up by the ride \
-                 acceleration (or slowing down, below zero). Let go and you fly on, and so does the javelin.",
+                 acceleration (or slowing down, below zero). Let go and you fly on, and so does the javelin.\n\
+                 Energy balls gather round you while they're in hand. Left click throws the one in front (hold \
+                 it to keep throwing): it stops at the first one it hits, and is spent on them; at a wall or the \
+                 end of its flight it waits. Right click calls back all that are out, through walls, and they \
+                 hit whoever is in their way home.",
             )
             .small()
             .weak(),
@@ -708,6 +737,9 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Centipedes", |ui| {
                 ui.add(egui::Slider::new(&mut e.centipedes, 0..=30).text("split where shot"));
             });
+            row(ui, "Ghosts", |ui| {
+                ui.add(egui::Slider::new(&mut e.ghosts, 0..=30).text("keep away, throw energy balls"));
+            });
             row(ui, "Centipede length", |ui| {
                 ui.add(egui::Slider::new(&mut e.centipede_length, 1..=30).text("segments"));
             });
@@ -723,8 +755,11 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Centipede speed", |ui| {
                 ui.add(egui::Slider::new(&mut e.centipede_speed, 1.0..=10.0).suffix(" m/s"));
             });
+            row(ui, "Ghost speed", |ui| {
+                ui.add(egui::Slider::new(&mut e.ghost_speed, 1.0..=10.0).suffix(" m/s"));
+            });
             row(ui, "Sight", |ui| {
-                ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m").text("walkers, centipedes"));
+                ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m").text("walkers, centipedes, ghosts"));
             });
             row(ui, "Fly hearing", |ui| {
                 ui.add(egui::Slider::new(&mut e.hearing, 2.0..=50.0).suffix(" m"));
@@ -739,8 +774,8 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         ui.label(
             egui::RichText::new(
                 "Numbers, length, armed and toughness apply to the next world generated. Armed ones carry a gun or \
-                 javelins. Speeds, sight and hearing go for allies (from the spawn menu) too; toughness and strength \
-                 only for enemies.",
+                 javelins; ghosts always carry energy balls. Speeds, sight and hearing go for allies (from the spawn \
+                 menu) too; toughness and strength only for enemies.",
             )
             .small()
             .weak(),

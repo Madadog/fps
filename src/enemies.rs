@@ -5,9 +5,11 @@
 //! or no walls) and, with open sky above, float over the walls to get at it.
 //! Centipedes are a head and a string of segments going where it went; they
 //! hunt like walkers, and come apart where a segment is killed, each piece
-//! going on as a smaller centipede. Walkers and flies may carry a gun or
-//! javelins, and keep their distance to use them; otherwise all hit in
-//! melee (centipedes bite).
+//! going on as a smaller centipede. Ghosts hunt like walkers too, but carry
+//! energy balls ([`crate::energy`]) and keep their distance, backing off
+//! from what they're after and circling it. Walkers and flies may carry a
+//! gun, javelins or energy balls, and keep their distance to use them;
+//! otherwise all hit in melee (centipedes bite).
 //!
 //! Enemies go after the player and the allies, allies after the enemies;
 //! with none about, allies keep near the player. No one hurts their own side.
@@ -29,6 +31,7 @@ use crate::collision::{CollisionWorld, closest_segments};
 use crate::combat::{self, Combat, Weapon};
 use crate::cubes::Cubes;
 use crate::effects::{Effects, Struck};
+use crate::energy::{self, Ball, EnergyAssets, Reserve};
 use crate::geometry::Dim;
 use crate::javelin::{self, Owner, Throw};
 use crate::maze::Rng;
@@ -61,6 +64,20 @@ const THROW_GRAVITY: f32 = 12.0;
 const THROW_RANGE: f32 = 26.0;
 /// After a throw, how long until the next javelin is in hand (s).
 const THROW_RELOAD: f32 = 1.0;
+/// Creatures' energy balls: damage, seconds between throws, how fast they
+/// fly (m/s) and how far they're thrown from (m); a new one every so often
+/// (s), up to [`BALLS`].
+const BALL_DAMAGE: f32 = 12.0;
+const BALL_PERIOD: f32 = 0.55;
+const BALL_SPEED: f32 = 20.0;
+const BALL_RANGE: f32 = 30.0;
+const BALL_EVERY: f32 = 0.7;
+pub const BALLS: u32 = 5;
+/// Ghosts keep between these distances from what they're after (m):
+/// nearer, they back off; further (or out of sight), they close in;
+/// between, they circle it, turning the other way every so often (s).
+const KITE: (f32, f32) = (7.0, 13.0);
+const TURN_ABOUT: (f32, f32) = (2.5, 5.0);
 /// Armed, they come no nearer than this to what they're after (m), and
 /// take this long to bring a weapon to bear on getting a clear view (s).
 const STAND_OFF: f32 = 9.0;
@@ -76,6 +93,7 @@ pub enum Species {
     Walker = 0,
     Fly = 1,
     Centipede = 2,
+    Ghost = 3,
 }
 
 impl Species {
@@ -85,13 +103,14 @@ impl Species {
             Species::Walker => 100.0,
             Species::Fly => 40.0,
             Species::Centipede => 35.0,
+            Species::Ghost => 70.0,
         }
     }
 
     /// How close (between centres, sideways) they hit from.
     fn reach(self) -> f32 {
         match self {
-            Species::Walker => 1.35,
+            Species::Walker | Species::Ghost => 1.35,
             Species::Fly => 1.15,
             Species::Centipede => 1.2,
         }
@@ -101,16 +120,21 @@ impl Species {
         match self {
             Species::Walker => 10.0,
             Species::Fly => 5.0,
-            Species::Centipede => 8.0,
+            Species::Centipede | Species::Ghost => 8.0,
         }
     }
 
     fn cooldown(self) -> f32 {
         match self {
             Species::Walker => 1.2,
-            Species::Fly => 1.0,
+            Species::Fly | Species::Ghost => 1.0,
             Species::Centipede => 0.8,
         }
+    }
+
+    /// What they carry unless given something else: ghosts, energy balls.
+    fn weapon(self) -> Weapon {
+        if self == Species::Ghost { Weapon::Energy } else { Weapon::Empty }
     }
 
     /// How long they keep hunting without noticing what they're after.
@@ -118,7 +142,7 @@ impl Species {
         12.0
     }
 
-    /// Walkers and flies can carry a weapon; centipedes only bite.
+    /// Walkers, flies and ghosts can carry a weapon; centipedes only bite.
     pub fn can_carry(self) -> bool {
         self != Species::Centipede
     }
@@ -158,12 +182,14 @@ pub struct EnemySettings {
     pub walkers: u32,
     pub flies: u32,
     pub centipedes: u32,
+    pub ghosts: u32,
     /// How many segments the world's centipedes have.
     pub centipede_length: u32,
     pub walker_speed: f32,
     pub fly_speed: f32,
     pub centipede_speed: f32,
-    /// How far walkers and centipedes see.
+    pub ghost_speed: f32,
+    /// How far walkers, centipedes and ghosts see.
     pub sight: f32,
     /// How near something has to be for flies to notice, through walls.
     pub hearing: f32,
@@ -182,13 +208,15 @@ impl Default for EnemySettings {
             walkers: 6,
             flies: 4,
             centipedes: 2,
+            ghosts: 2,
             centipede_length: LENGTH as u32,
             walker_speed: 3.0,
             fly_speed: 4.0,
             centipede_speed: 3.5,
+            ghost_speed: 3.5,
             sight: 30.0,
             hearing: 12.0,
-            armed: 0.2,
+            armed: 0.0,
             toughness: 1.0,
             strength: 1.0,
         }
@@ -261,6 +289,10 @@ pub enum Attack {
     Shot { from: Vec3, dir: Vec3, damage: f32 },
     /// Throws a javelin.
     Throw { throw: Throw, damage: f32 },
+    /// Throws an energy ball from `from` at `vel`.
+    Ball { from: Vec3, vel: Vec3, damage: f32 },
+    /// Calls back its energy balls.
+    Recall,
 }
 
 /// What came of a moment's thought.
@@ -412,10 +444,18 @@ pub struct Brain {
     /// (latest first) for the rest to follow.
     pub segments: Vec<Segment>,
     trail: VecDeque<Vec3>,
+    /// Energy balls: those going round it and those out, and since it last
+    /// called them back.
+    pub reserve: Reserve,
+    since_recall: f32,
+    /// A ghost circling what it's after: which way round (1 or -1), and for
+    /// how much longer.
+    circle: f32,
+    turn: f32,
 }
 
 impl Brain {
-    /// An unarmed enemy (a centipede [`LENGTH`] long).
+    /// An enemy carrying what its kind does (a centipede [`LENGTH`] long).
     pub fn new(species: Species, pos: Vec3, toughness: f32, rng: &mut Rng) -> Brain {
         let mut body = Player::default();
         body.pos = pos;
@@ -453,8 +493,12 @@ impl Brain {
             since_attack: 10.0,
             segments: Vec::new(),
             trail: VecDeque::new(),
+            reserve: Reserve::default(),
+            since_recall: 10.0,
+            circle: if rng.below(2) == 0 { 1.0 } else { -1.0 },
+            turn: rand(rng, TURN_ABOUT.0, TURN_ABOUT.1),
         };
-        brain.with_length(LENGTH)
+        brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
 
     pub fn with_side(mut self, side: Side) -> Brain {
@@ -462,11 +506,13 @@ impl Brain {
         self
     }
 
-    /// Carrying `weapon`, if it can.
+    /// Carrying `weapon`, if it can (nothing: what its kind carries), energy
+    /// balls with a full set going round.
     pub fn with_weapon(mut self, weapon: Weapon) -> Brain {
         if self.species.can_carry() {
-            self.weapon = weapon;
+            self.weapon = if weapon == Weapon::Empty { self.species.weapon() } else { weapon };
         }
+        self.reserve = if self.weapon == Weapon::Energy { Reserve::full(BALLS) } else { Reserve::default() };
         self
     }
 
@@ -500,12 +546,12 @@ impl Brain {
     }
 
     /// Has its weapon in hand: always the gun, a javelin unless one was
-    /// thrown just now.
+    /// thrown just now (energy balls go round it instead).
     pub fn holding(&self) -> bool {
         match self.weapon {
             Weapon::Gun => true,
             Weapon::Javelin => self.since_attack > THROW_RELOAD,
-            Weapon::Empty => false,
+            Weapon::Empty | Weapon::Energy => false,
         }
     }
 
@@ -577,11 +623,11 @@ impl Brain {
         false
     }
 
-    /// Where it sees from: a walker's eyes, a fly's middle, a centipede's
-    /// head.
+    /// Where it sees from: a walker's or a ghost's eyes, a fly's middle, a
+    /// centipede's head.
     pub fn eye(&self) -> Vec3 {
         match self.species {
-            Species::Walker => self.body.eye(),
+            Species::Walker | Species::Ghost => self.body.eye(),
             Species::Fly => self.body.pos,
             Species::Centipede => self.head_point() + Vec3::Y * 0.15,
         }
@@ -607,6 +653,7 @@ impl Brain {
         let (side, p) = (self.side, self.body.pos);
         match self.species {
             Species::Walker => out.push(Hitbox { who, part: 0, side, a: p - Vec3::Y * 0.55, b: p + Vec3::Y * 0.55, r: 0.45 }),
+            Species::Ghost => out.push(Hitbox { who, part: 0, side, a: p - Vec3::Y * 0.45, b: p + Vec3::Y * 0.55, r: 0.4 }),
             Species::Fly => out.push(Hitbox { who, part: 0, side, a: p, b: p, r: 0.5 }),
             Species::Centipede => {
                 let living = self.segments.iter().enumerate().filter(|(_, s)| s.health > 0.0);
@@ -673,6 +720,10 @@ impl Brain {
             segment.hurt -= dt;
         }
         self.since_attack += dt;
+        self.since_recall += dt;
+        if self.weapon == Weapon::Energy {
+            self.reserve.gather(dt, BALL_EVERY, BALLS);
+        }
         let pos = self.body.pos;
         self.cell = s.level.locate(pos, self.cell).or(self.cell);
 
@@ -713,11 +764,14 @@ impl Brain {
         let range = match self.weapon {
             Weapon::Gun => GUN_RANGE,
             Weapon::Javelin => THROW_RANGE,
+            Weapon::Energy => BALL_RANGE,
             Weapon::Empty => 0.0,
         };
         let shooting = hunting && self.sees && to.length() < range;
+        // Ghosts keep their distance from what they're after while they see it.
+        let kiting = self.species == Species::Ghost && hunting && self.sees && to.length() < KITE.1;
         let target = match quarry {
-            Some(_) if shooting && to.length() < STAND_OFF => None,
+            Some(_) if kiting || (shooting && to.length() < STAND_OFF) => None,
             Some(q) => self.chase(s, &q, self.sees, flat),
             None if self.side == Side::Ally => self.keep_up(s),
             None => self.wander(s, rng),
@@ -736,9 +790,19 @@ impl Brain {
                 }
                 input.dir = Vec2::Y;
             }
-        } else if close || shooting {
+        } else if close || shooting || kiting {
             // Square up to what they're hitting (or shooting at).
             self.body.yaw = (-to.x).atan2(-to.z);
+        }
+        if kiting {
+            self.turn -= dt;
+            if self.turn <= 0.0 {
+                self.circle = -self.circle;
+                self.turn = rand(rng, TURN_ABOUT.0, TURN_ABOUT.1);
+            }
+            // Allies don't back into the player.
+            let player = (self.side == Side::Ally).then(|| s.targets[0].pos);
+            input.dir = self.kite(s.world, to, player);
         }
         let behind = self.following && s.targets[0].pos.distance(self.body.pos) > HURRY.0;
         let pace = if behind { HURRY.1 } else { 1.0 };
@@ -746,6 +810,7 @@ impl Brain {
             Species::Walker => PlayerSettings { walk_speed: cfg.walker_speed * pace, ..default() },
             Species::Fly => PlayerSettings { fly_speed: cfg.fly_speed * pace, ..default() },
             Species::Centipede => PlayerSettings { walk_speed: cfg.centipede_speed * pace, ..default() },
+            Species::Ghost => PlayerSettings { walk_speed: cfg.ghost_speed * pace, ..default() },
         };
         player::step(&mut self.body, s.world, &settings, input, dt);
         if self.species == Species::Centipede {
@@ -767,6 +832,8 @@ impl Brain {
                 } else {
                     self.route.clear();
                 }
+                // Backed into a corner: round the other way.
+                self.circle = -self.circle;
                 self.replan = 0.0;
             }
             self.check = 1.0;
@@ -798,6 +865,14 @@ impl Brain {
             // A moment's wind-up after arriving, to give a chance to react.
             _ => self.cooldown = self.cooldown.max(0.4),
         }
+        // Energy balls out: called back once it has none left to throw, or
+        // nothing to throw them at (and not again straight away).
+        let spent = self.reserve.balls == 0 || !hunting;
+        let settled = self.since_recall > 1.5 && self.since_attack > 0.6;
+        if self.weapon == Weapon::Energy && self.reserve.out > 0 && spent && settled && out.attack.is_none() {
+            self.since_recall = 0.0;
+            out.attack = Some(Attack::Recall);
+        }
 
         if self.body.pos.y < s.level.fall_limit() {
             self.body.pos = self.home;
@@ -828,6 +903,16 @@ impl Brain {
                 let throw = Throw { origin, vel, gravity: THROW_GRAVITY };
                 (Attack::Throw { throw, damage: JAVELIN_DAMAGE * strength }, JAVELIN_PERIOD)
             }
+            Weapon::Energy => {
+                // The ball going round nearest that way, at where it will be.
+                let from = energy::throw_from(self.species, self.body.pos, q.pos);
+                let at = q.pos + q.vel * (from.distance(q.pos) / BALL_SPEED);
+                if !world.clear(from, q.pos) || !self.reserve.take() {
+                    return None;
+                }
+                let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * BALL_SPEED;
+                (Attack::Ball { from, vel, damage: BALL_DAMAGE * strength }, BALL_PERIOD)
+            }
             Weapon::Empty => return None,
         };
         self.cooldown = period * rand(rng, 0.85, 1.15);
@@ -838,17 +923,40 @@ impl Brain {
     /// Where its gun's muzzle is, held up at `target`.
     pub fn muzzle(&self, target: Vec3) -> Vec3 {
         match self.species {
-            Species::Fly => models::fly_muzzle(self.body.pos, target),
-            _ => models::walker_muzzle(self.body.pos, self.body.yaw, target),
+            Species::Walker => models::walker_muzzle(self.body.pos, self.body.yaw, target),
+            species => models::float_muzzle(self.body.pos, models::float_hold(species, self.body.yaw), target),
         }
     }
 
     /// Where it holds a javelin to throw at `target`.
     fn hand(&self, target: Vec3) -> Vec3 {
         match self.species {
-            Species::Fly => self.body.pos + models::FLY_HOLD,
-            _ => models::walker_hand(self.body.pos, self.body.yaw, target),
+            Species::Walker => models::walker_hand(self.body.pos, self.body.yaw, target),
+            species => self.body.pos + models::float_hold(species, self.body.yaw),
         }
+    }
+
+    /// A ghost's way about what it's after (`to` it), keeping its distance:
+    /// backing off when it's too near, else circling it, whichever way is
+    /// clear of walls (and not into `player`, if given) nearest that. As
+    /// input, facing it.
+    fn kite(&mut self, world: &mut CollisionWorld, to: Vec3, player: Option<Vec3>) -> Vec2 {
+        let toward = Vec3::new(to.x, 0.0, to.z).normalize_or(Vec3::NEG_Z);
+        let around = Vec3::new(-toward.z, 0.0, toward.x) * self.circle;
+        let want = if Vec2::new(to.x, to.z).length() < KITE.0 { (around * 0.5 - toward).normalize() } else { around };
+        let from = self.body.pos;
+        let room = |at: Vec3| player.is_none_or(|p| at.distance(p) > 2.5 || at.distance(p) > from.distance(p));
+        let clear = [0.0f32, 0.6, -0.6, 1.2, -1.2, 1.8, -1.8, 2.4, -2.4]
+            .into_iter()
+            .map(|a| Quat::from_rotation_y(a * self.circle) * want)
+            .find(|way| room(from + *way * 1.5) && world.clear(from, from + *way * 1.5));
+        let Some(way) = clear else {
+            // Hemmed in: try the other way round.
+            self.circle = -self.circle;
+            return Vec2::ZERO;
+        };
+        let local = Quat::from_rotation_y(-self.body.yaw) * way;
+        Vec2::new(local.x, -local.z)
     }
 
     /// Where to go after `t`: straight at it in plain view (`sees`), over
@@ -1080,13 +1188,15 @@ pub struct CreatureSet;
 #[derive(Resource)]
 pub struct CreatureAssets {
     /// Per species.
-    quad: [Handle<Mesh>; 3],
+    quad: [Handle<Mesh>; 4],
     /// Per side, then species: two frames of moving, and hurt (a
-    /// centipede's head).
-    looks: [[[Handle<StandardMaterial>; 3]; 3]; 2],
+    /// centipede's head; a ghost's frames tinted red, its drawing having
+    /// no other).
+    looks: [[[Handle<StandardMaterial>; 3]; 4]; 2],
     /// Per side: the segments of a centipede behind the head.
     segment: [[Handle<StandardMaterial>; 3]; 2],
-    /// Walkers', flies' (centipedes sound like walkers, higher).
+    /// Walkers', flies' (centipedes sound like walkers, higher; ghosts,
+    /// lower).
     spotted: [Handle<AudioSource>; 2],
     hurt: [Handle<AudioSource>; 2],
     /// Flies: idle, hunting.
@@ -1142,6 +1252,10 @@ const SPRITES: [[&[u8]; 3]; 2] = [
         include_bytes!("../assets/entities/fly_hurt.png"),
     ],
 ];
+
+/// A ghost's sprites as drawn: two frames of its tail flicking.
+const GHOST: [&[u8]; 2] =
+    [include_bytes!("../assets/entities/ghost_1.png"), include_bytes!("../assets/entities/ghost_2.png")];
 
 /// A walker's or a fly's sprite (a PNG) in the colours of `side`: allies'
 /// are blue, as bright as the enemies' red.
@@ -1239,24 +1353,30 @@ fn load(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let mut look = |image: Image| {
-        materials.add(StandardMaterial {
-            base_color_texture: Some(images.add(image)),
-            alpha_mode: AlphaMode::Mask(0.5),
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        })
+    let sprite = |image: Handle<Image>, tint: Color| StandardMaterial {
+        base_color: tint,
+        base_color_texture: Some(image),
+        alpha_mode: AlphaMode::Mask(0.5),
+        unlit: true,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
     };
+    // Ghosts as they're drawn, either side (so no telling them apart), red
+    // when hurt.
+    let [one, two] = GHOST.map(|png| images.add(sprite_image(png, Side::Enemy)));
+    let ghost = [(&one, Color::WHITE), (&two, Color::WHITE), (&one, Color::srgb(1.0, 0.35, 0.35))]
+        .map(|(image, tint)| materials.add(sprite(image.clone(), tint)));
+    let mut look = |image: Image| materials.add(sprite(images.add(image), Color::WHITE));
     let looks = Side::ALL.map(|side| {
         let [walker, fly] = SPRITES.map(|frames| frames.map(|png| look(sprite_image(png, side))));
-        [walker, fly, [0, 1, 2].map(|frame| look(centipede_sprite(true, frame, COLORS[side as usize])))]
+        let head = [0, 1, 2].map(|frame| look(centipede_sprite(true, frame, COLORS[side as usize])));
+        [walker, fly, head, ghost.clone()]
     });
     let segment = Side::ALL.map(|side| [0, 1, 2].map(|frame| look(centipede_sprite(false, frame, COLORS[side as usize]))));
     let sfx = |name: &str| server.load(format!("sfx/{name}.ogg"));
     commands.insert_resource(CreatureAssets {
-        quad: [1.8, 0.95, 0.9].map(|size| meshes.add(Rectangle::new(size, size))),
+        quad: [1.8, 0.95, 0.9, 1.6].map(|size| meshes.add(Rectangle::new(size, size))),
         looks,
         segment,
         spotted: [sfx("walker_target"), sfx("fly_target")],
@@ -1276,12 +1396,13 @@ pub fn sound_at(handle: &Handle<AudioSource>, pos: Vec3, volume: f32) -> impl Bu
 }
 
 /// A creature of `species` crying out at `pos`: one of `sounds` (walkers',
-/// flies'; centipedes squeak like walkers).
+/// flies'; centipedes squeak like walkers, ghosts moan like them).
 fn cry(sounds: &[Handle<AudioSource>; 2], species: Species, pos: Vec3, volume: f32) -> impl Bundle {
     let (k, speed) = match species {
         Species::Walker => (0, 1.0),
         Species::Fly => (1, 1.0),
         Species::Centipede => (0, 1.7),
+        Species::Ghost => (0, 0.7),
     };
     (
         AudioPlayer::new(sounds[k].clone()),
@@ -1343,7 +1464,8 @@ fn populate(
     }
     let rng = &mut rng.0;
     let s = &*settings;
-    for (species, count) in [(Species::Walker, s.walkers), (Species::Fly, s.flies), (Species::Centipede, s.centipedes)] {
+    let kinds = [(Species::Walker, s.walkers), (Species::Fly, s.flies), (Species::Centipede, s.centipedes)];
+    for (species, count) in kinds.into_iter().chain([(Species::Ghost, s.ghosts)]) {
         for _ in 0..count {
             let c = cells[rng.below(cells.len())];
             let jitter = Vec3::new(rand(rng, -0.8, 0.8), 0.0, rand(rng, -0.8, 0.8));
@@ -1351,6 +1473,7 @@ fn populate(
                 Species::Fly => current.cell_eye(c) + Vec3::Y * rand(rng, 0.0, 1.0),
                 _ => current.cell_eye(c) - Vec3::Y * player::EYE,
             };
+            // Some armed (ghosts all are, with their own).
             let weapon = match rand(rng, 0.0, 1.0) < s.armed {
                 true if rng.below(2) == 0 => Weapon::Gun,
                 true => Weapon::Javelin,
@@ -1375,6 +1498,7 @@ fn think(
     mut rng: ResMut<CreatureRng>,
     assets: Res<CreatureAssets>,
     mut attacks: ResMut<Attacks>,
+    balls: Query<&Ball>,
     mut creatures: Query<(Entity, &mut Creature, &mut Transform)>,
     mut frame: Local<u32>,
 ) {
@@ -1388,6 +1512,9 @@ fn think(
     let living = creatures.iter().filter(|(_, c, _)| c.brain.alive());
     senses.targets.extend(living.map(|(e, c, _)| c.brain.target(Who::Creature(e))));
     for (entity, mut c, mut tf) in &mut creatures {
+        if c.brain.weapon == Weapon::Energy {
+            c.brain.reserve.out = balls.iter().filter(|b| b.owned_by(Who::Creature(entity))).count() as u32;
+        }
         c.saved += dt;
         let far = c.brain.body.pos.distance_squared(player.pos) > 70.0 * 70.0;
         if far && !(*frame + c.lod).is_multiple_of(4) {
@@ -1459,7 +1586,7 @@ fn think(
 
 /// This frame's attacks, now that everyone has moved: blows land, shots fly
 /// (and stop at the first one not on the shooter's side they meet, or a
-/// wall), javelins are thrown.
+/// wall), javelins and energy balls are thrown, and balls called back.
 #[allow(clippy::too_many_arguments)]
 fn attack(
     mut commands: Commands,
@@ -1471,6 +1598,8 @@ fn attack(
     mut cubes: ResMut<Cubes>,
     assets: Res<CreatureAssets>,
     look: Option<Res<JavelinLook>>,
+    energy_assets: Option<Res<EnergyAssets>>,
+    mut balls: Query<&mut Ball>,
     mut creatures: Query<(Entity, &mut Creature)>,
 ) {
     if attacks.0.is_empty() {
@@ -1496,6 +1625,18 @@ fn attack(
             Attack::Throw { throw, damage } => {
                 if let Some(look) = &look {
                     javelin::launch(&mut commands, look, throw, Owner { by: Who::Creature(by), side, damage });
+                }
+                continue;
+            }
+            Attack::Ball { from, vel, damage } => {
+                if let Some(assets) = &energy_assets {
+                    energy::launch(&mut commands, assets, from, vel, Owner { by: Who::Creature(by), side, damage });
+                }
+                continue;
+            }
+            Attack::Recall => {
+                for mut ball in balls.iter_mut().filter(|b| b.owned_by(Who::Creature(by))) {
+                    ball.call_back();
                 }
                 continue;
             }
@@ -1611,6 +1752,8 @@ fn animate(
             (true, _) => 2,
             (false, Species::Walker) if moving => (c.anim * 4.5) as usize % 2,
             (false, Species::Walker) => 0,
+            // The tail flicking.
+            (false, Species::Ghost) => (c.anim * 3.0) as usize % 2,
             (false, _) => (c.anim * 9.0) as usize % 2,
         };
         if frame != c.frames[0] {
@@ -1618,10 +1761,14 @@ fn animate(
             c.frames[0] = frame;
         }
         tf.rotation = match species {
-            Species::Walker => Quat::from_rotation_y(yaw),
+            Species::Walker | Species::Ghost => Quat::from_rotation_y(yaw),
             _ => camera.rotation,
         };
         tf.scale = Vec3::splat(splat.unwrap_or(1.0));
+        // Ghosts float.
+        if species == Species::Ghost {
+            tf.translation.y = 0.06 * (2.2 * c.anim).sin();
+        }
     }
 }
 
@@ -1638,7 +1785,7 @@ fn pause_buzz(game: Res<GameState>, sinks: Query<&SpatialAudioSink, With<Buzz>>)
 
 #[cfg(test)]
 mod tests {
-    use std::f32::consts::FRAC_PI_2;
+    use std::f32::consts::{FRAC_PI_2, PI};
 
     use super::*;
     use crate::build::{self, BuildParams};
@@ -1938,6 +2085,61 @@ mod tests {
             brain.think(&mut senses, &cfg, &mut rng, DT);
         }
         assert!(brain.body.pos.distance(player.pos) > 5.5, "came up to {}", brain.body.pos.distance(player.pos));
+    }
+
+    #[test]
+    fn ghosts_keep_their_distance_and_throw_energy_balls() {
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let cfg = EnemySettings::default();
+        let mut player = Player::default();
+        player.pos = Vec3::new(2.0, HALF + RADIUS, 2.0);
+        let mut rng = Rng::new(5);
+        // Ghosts carry energy balls unless given something else; others don't.
+        let ghost = Brain::new(Species::Ghost, player.pos, 1.0, &mut rng);
+        assert_eq!((ghost.weapon, ghost.reserve.balls), (Weapon::Energy, BALLS));
+        assert_eq!(ghost.with_weapon(Weapon::Gun).weapon, Weapon::Gun);
+        assert_eq!(Brain::new(Species::Walker, player.pos, 1.0, &mut rng).weapon, Weapon::Empty);
+        // Too close to start with: it backs off, then circles, throwing.
+        let mut ghost = Brain::new(Species::Ghost, player.pos + Vec3::X * 3.0, 1.0, &mut rng);
+        ghost.body.yaw = FRAC_PI_2;
+        ghost.alert(Who::Player);
+        let (mut thrown, mut range, mut round, mut last) = (0, (f32::INFINITY, 0.0f32), 0.0, None::<f32>);
+        for k in 0..(10.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            match ghost.think(&mut senses, &cfg, &mut rng, DT).attack {
+                Some(Attack::Ball { from, vel, .. }) => {
+                    thrown += 1;
+                    let off = vel.angle_between(player.pos - from);
+                    assert!(off < SPREAD * 2.0, "threw {off:.3} rad off");
+                }
+                Some(other) => panic!("{other:?}"),
+                None => {}
+            }
+            // Each one hits, and is spent.
+            ghost.reserve.out = 0;
+            let d = ghost.body.pos - player.pos;
+            if k > (2.5 / DT) as usize {
+                range = (range.0.min(d.length()), range.1.max(d.length()));
+                // How far round the player it has gone.
+                let angle = d.z.atan2(d.x);
+                if let Some(last) = last {
+                    round += ((angle - last + PI).rem_euclid(TAU) - PI).abs();
+                }
+                last = Some(angle);
+            }
+        }
+        assert!(range.0 > KITE.0 - 1.0 && range.1 < KITE.1 + 1.0, "kept {range:?} m off");
+        assert!(round > 1.0, "only went {round:.2} rad round");
+        assert!(thrown >= BALLS as usize + 5, "threw {thrown}");
+        // With none left and some out, it calls them back.
+        (ghost.reserve.balls, ghost.reserve.out) = (0, 3);
+        let mut recalled = false;
+        for _ in 0..(2.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            recalled |= matches!(ghost.think(&mut senses, &cfg, &mut rng, DT).attack, Some(Attack::Recall));
+        }
+        assert!(recalled, "never called its balls back");
     }
 
     #[test]

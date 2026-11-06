@@ -1,0 +1,549 @@
+//! Energy balls: a weapon that makes its own ammunition. While it's in
+//! hand, balls gather one at a time (how often, and how many at most, are
+//! settings) and go round and round the wielder. Left click throws the one
+//! in front at the crosshair: it flies straight until it hits someone on
+//! the other side, who takes the hurt and spends it (it doesn't go on
+//! through), or a wall, where it stops and waits, as it does at the end of
+//! its range. Right click calls back all that are out: they come straight
+//! home, through walls, hitting anyone on the other side on the way, and go
+//! round again. Creatures carrying them (ghosts do) throw theirs and call
+//! them back the same way. Enemies' balls are red.
+
+use std::f32::consts::TAU;
+
+use bevy::image::{ImageLoaderSettings, ImageSampler};
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions};
+
+use crate::collision::CollisionWorld;
+use crate::combat::{Combat, Weapon, WeaponSet};
+use crate::cubes::Cubes;
+use crate::effects::{Effects, Struck};
+use crate::enemies::{BALLS, Creature, CreatureAssets, Hitbox, Side, Species, Who, first_hit};
+use crate::javelin::Owner;
+use crate::player::{AIM_HOLD, Player};
+use crate::{GameState, MainCamera, MazeEntity, PlayerSettings};
+
+/// How big a ball is (radius, m), and its picture (m across).
+pub const BALL: f32 = 0.1;
+const SIZE: f32 = 0.3;
+/// How far from the middle of the wielder they go round (m): the player's
+/// (wide, so in first person they pass along the bottom of the view rather
+/// than fill it), and creatures'.
+const ORBIT: f32 = 1.0;
+pub const CREATURE_ORBIT: f32 = 0.6;
+/// How quickly they go round (radians a second).
+const SPIN: f32 = 2.2;
+/// How far one flies before stopping (m).
+const RANGE: f32 = 45.0;
+/// How fast they come back (m/s).
+const RETURN: f32 = 26.0;
+/// Holding the button, the player throws one this often (s).
+const THROW_EVERY: f32 = 0.12;
+/// Thrown balls knock cubes this hard, per m/s (newton seconds).
+const KNOCK: f32 = 0.15;
+
+/// A wielder's balls: going round them, and out (thrown, not back yet).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reserve {
+    pub balls: u32,
+    pub out: u32,
+    /// Towards the next one.
+    gathering: f32,
+}
+
+impl Reserve {
+    pub fn full(most: u32) -> Reserve {
+        Reserve { balls: most, out: 0, gathering: 0.0 }
+    }
+
+    /// Another every `every` seconds, while there are fewer than `most`
+    /// (counting those out).
+    pub fn gather(&mut self, dt: f32, every: f32, most: u32) {
+        if self.balls + self.out >= most {
+            self.gathering = 0.0;
+            return;
+        }
+        self.gathering += dt;
+        if self.gathering >= every.max(0.01) {
+            self.gathering = 0.0;
+            self.balls += 1;
+        }
+    }
+
+    /// Take one to throw, if there is one.
+    pub fn take(&mut self) -> bool {
+        if self.balls == 0 {
+            return false;
+        }
+        self.balls -= 1;
+        self.out += 1;
+        true
+    }
+
+    /// One came back.
+    fn caught(&mut self, most: u32) {
+        self.balls = (self.balls + 1).min(most.max(1));
+        self.out = self.out.saturating_sub(1);
+    }
+}
+
+/// The player's balls.
+#[derive(Resource, Default)]
+pub struct PlayerEnergy {
+    pub reserve: Reserve,
+    /// Round the orbit (radians), and the balls showing on it.
+    phase: f32,
+    orbit: Vec<Entity>,
+    pub since_throw: f32,
+    cooldown: f32,
+    /// Each button (throw, call back) has been let go since play resumed
+    /// or the weapon came out, so the click that closes the menu doesn't
+    /// throw.
+    armed: [bool; 2],
+}
+
+/// A ball out of its orbit.
+#[derive(Component)]
+pub struct Ball {
+    owner: Owner,
+    pos: Vec3,
+    going: Going,
+}
+
+impl Ball {
+    pub fn owned_by(&self, who: Who) -> bool {
+        self.owner.by == who
+    }
+
+    /// Back home, through anything.
+    pub fn call_back(&mut self) {
+        self.going = Going::Back;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Going {
+    /// Flying at `vel`, with `left` metres to go.
+    Out { vel: Vec3, left: f32 },
+    /// Stopped at a wall or the end of its range, until it's called back.
+    Waiting,
+    Back,
+}
+
+/// A ball's picture: facing the camera, flickering through its frames.
+#[derive(Component)]
+struct Shine {
+    side: Side,
+    time: f32,
+    frame: usize,
+}
+
+/// The balls going round a creature.
+#[derive(Component, Default)]
+struct Orbit(Vec<Entity>);
+
+#[derive(Resource)]
+pub struct EnergyAssets {
+    quad: Handle<Mesh>,
+    /// Per side, the three frames: enemies' tinted red.
+    looks: [[Handle<StandardMaterial>; 3]; 2],
+}
+
+pub struct EnergyPlugin;
+
+impl Plugin for EnergyPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<PlayerEnergy>().add_systems(Startup, load).add_systems(Update, show.after(WeaponSet));
+    }
+}
+
+fn load(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let frames = [1, 2, 3].map(|k| {
+        let settings = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
+        server.load_builder().with_settings(settings).load(format!("entities/energy_{k}.png"))
+    });
+    let looks = Side::ALL.map(|side| {
+        frames.clone().map(|image| {
+            materials.add(StandardMaterial {
+                base_color: if side == Side::Enemy { Color::srgb(1.0, 0.42, 0.42) } else { Color::WHITE },
+                base_color_texture: Some(image),
+                alpha_mode: AlphaMode::Mask(0.5),
+                unlit: true,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
+        })
+    });
+    commands.insert_resource(EnergyAssets { quad: meshes.add(Rectangle::new(SIZE, SIZE)), looks });
+}
+
+/// A new world: a full set to start with.
+pub fn reset(mut energy: ResMut<PlayerEnergy>, settings: Res<PlayerSettings>) {
+    let orbit = std::mem::take(&mut energy.orbit);
+    *energy = PlayerEnergy { reserve: Reserve::full(settings.energy_max), orbit, ..default() };
+}
+
+/// Where `n` balls going round `centre`, `radius` out, have got to at
+/// `phase`: the `k`th, bobbing as it goes.
+fn orbit_point(centre: Vec3, radius: f32, phase: f32, k: u32, n: u32) -> Vec3 {
+    let a = phase + TAU * k as f32 / n.max(1) as f32;
+    centre + Vec3::new(a.cos() * radius, 0.07 * (2.0 * a).sin(), a.sin() * radius)
+}
+
+/// Which of `n` balls going round at `phase` is most in front, looking
+/// along `dir`.
+fn front(phase: f32, n: u32, dir: Vec3) -> u32 {
+    let ahead = Vec2::new(dir.x, dir.z).normalize_or(Vec2::NEG_Y);
+    let along = |k: u32| {
+        let a = phase + TAU * k as f32 / n.max(1) as f32;
+        Vec2::new(a.cos(), a.sin()).dot(ahead)
+    };
+    (0..n).max_by(|a, b| along(*a).total_cmp(&along(*b))).unwrap_or(0)
+}
+
+/// What the player's balls go round: their middle, below the eye.
+fn player_centre(player: &Player) -> Vec3 {
+    player.eye() - Vec3::Y * 0.45
+}
+
+/// What a creature's balls go round, from where it is.
+fn creature_centre(species: Species) -> Vec3 {
+    match species {
+        Species::Fly => Vec3::ZERO,
+        _ => Vec3::Y * 0.1,
+    }
+}
+
+/// Where a creature at `pos` throws a ball at `target` from: the ball going
+/// round it nearest that way.
+pub fn throw_from(species: Species, pos: Vec3, target: Vec3) -> Vec3 {
+    let toward = Vec3::new(target.x - pos.x, 0.0, target.z - pos.z).normalize_or(Vec3::NEG_Z);
+    pos + creature_centre(species) + toward * CREATURE_ORBIT
+}
+
+/// A ball thrown from `from` at `vel` by `owner`.
+pub fn launch(commands: &mut Commands, assets: &EnergyAssets, from: Vec3, vel: Vec3, owner: Owner) {
+    let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[owner.side as usize][0].clone()));
+    let ball = Ball { owner, pos: from, going: Going::Out { vel, left: RANGE } };
+    let shine = Shine { side: owner.side, time: 0.0, frame: 0 };
+    commands.spawn((MazeEntity, look, Transform::from_translation(from), shine, ball));
+}
+
+/// The energy balls in the player's hand: gathering, thrown with left click
+/// (the one in front, at the crosshair; held, one after another), called
+/// back with right click.
+#[allow(clippy::too_many_arguments)]
+pub fn wield(
+    mut commands: Commands,
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    cursor: Single<&CursorOptions>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    mut player: ResMut<Player>,
+    mut energy: ResMut<PlayerEnergy>,
+    mut world: ResMut<CollisionWorld>,
+    assets: Option<Res<EnergyAssets>>,
+    mut balls: Query<&mut Ball>,
+) {
+    let dt = time.delta_secs();
+    let e = &mut *energy;
+    e.since_throw += dt;
+    e.cooldown -= dt;
+    e.reserve.out = balls.iter().filter(|b| b.owned_by(Who::Player)).count() as u32;
+    let held = [MouseButton::Left, MouseButton::Right].map(|b| mouse.pressed(b));
+    if !game.aiming() || settings.weapon != Weapon::Energy {
+        e.armed = [false; 2];
+        return;
+    }
+    e.reserve.gather(dt, settings.energy_interval, settings.energy_max);
+    for (armed, held) in e.armed.iter_mut().zip(held) {
+        *armed |= !held;
+    }
+    if cursor.grab_mode == CursorGrabMode::None {
+        return;
+    }
+    if held[1] && e.armed[1] {
+        e.armed[1] = false;
+        for mut ball in balls.iter_mut().filter(|b| b.owned_by(Who::Player)) {
+            ball.call_back();
+        }
+    }
+    let n = e.reserve.balls;
+    let Some(assets) = assets.filter(|_| held[0] && e.armed[0] && e.cooldown <= 0.0 && n > 0) else { return };
+    let (eye, dir) = player.sight();
+    let target = eye + dir * world.ray(eye, eye + dir * 100.0).map_or(100.0, |h| h.t * 100.0);
+    let k = front(e.phase, n, dir);
+    let from = orbit_point(player_centre(&player), ORBIT, e.phase, k, n);
+    e.reserve.take();
+    // The ball after it keeps its place as the rest spread out to fill the gap.
+    if n > 1 {
+        e.phase += TAU * ((k + 1) as f32 / n as f32 - k as f32 / (n - 1) as f32);
+    }
+    let owner = Owner { by: Who::Player, side: Side::Ally, damage: settings.energy_damage };
+    launch(&mut commands, &assets, from, (target - from).normalize_or(dir) * settings.energy_speed, owner);
+    (e.cooldown, e.since_throw) = (THROW_EVERY, 0.0);
+    player.aim_hold = AIM_HOLD;
+}
+
+/// Balls out of their orbits: flying until they hit someone not on their
+/// side (who's hurt, and that's the ball spent) or a wall (where it waits),
+/// or coming home (through walls, but not through anyone in the way) to go
+/// round again. Those whose wielder is gone fizzle out.
+#[allow(clippy::too_many_arguments)]
+pub fn fly(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    mut world: ResMut<CollisionWorld>,
+    player: Res<Player>,
+    settings: Res<PlayerSettings>,
+    mut energy: ResMut<PlayerEnergy>,
+    mut combat: ResMut<Combat>,
+    mut effects: ResMut<Effects>,
+    mut cubes: ResMut<Cubes>,
+    creature_assets: Option<Res<CreatureAssets>>,
+    mut balls: Query<(Entity, &mut Ball)>,
+    mut creatures: Query<(Entity, &mut Creature)>,
+) {
+    if !game.playing() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    // Everyone a ball can hit, a ball's size bigger.
+    let mut boxes = vec![Hitbox::player(&player)];
+    for (entity, c) in &creatures {
+        if c.brain.alive() {
+            c.brain.hitboxes(Who::Creature(entity), &mut boxes);
+        }
+    }
+    for h in &mut boxes {
+        h.r += BALL;
+    }
+    for (entity, mut ball) in &mut balls {
+        let ball = &mut *ball;
+        let owner = ball.owner;
+        // Where home is, if its wielder is still about; waiting for one
+        // who's gone, it fizzles out.
+        let home = match owner.by {
+            Who::Player => Some(player_centre(&player)),
+            Who::Creature(e) => creatures.get(e).ok().filter(|(_, c)| c.brain.alive()).map(|(_, c)| c.brain.body.pos),
+        };
+        if home.is_none() && ball.going == Going::Waiting {
+            effects.impact(ball.pos, Vec3::Y, Vec3::NEG_Y, Struck::Energy, false);
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let (from, to) = match ball.going {
+            Going::Out { vel, left } => {
+                let step = (vel.length() * dt).min(left);
+                (ball.pos, ball.pos + vel.normalize_or_zero() * step)
+            }
+            Going::Waiting => (ball.pos, ball.pos),
+            Going::Back => {
+                let Some(home) = home else {
+                    effects.impact(ball.pos, Vec3::Y, Vec3::NEG_Y, Struck::Energy, false);
+                    commands.entity(entity).despawn();
+                    continue;
+                };
+                if ball.pos.distance(home) < 0.5 {
+                    // Caught: round again.
+                    match owner.by {
+                        Who::Player => energy.reserve.caught(settings.energy_max),
+                        Who::Creature(e) => {
+                            if let Ok((_, mut c)) = creatures.get_mut(e) {
+                                c.brain.reserve.caught(BALLS);
+                            }
+                        }
+                    }
+                    commands.entity(entity).despawn();
+                    continue;
+                }
+                (ball.pos, ball.pos + (home - ball.pos).clamp_length_max(RETURN * dt))
+            }
+        };
+        if from == to {
+            continue;
+        }
+        let (dir, len) = ((to - from).normalize_or_zero(), from.distance(to));
+        // Out, walls stop it (at its own size off them); coming back, they don't.
+        let wall = matches!(ball.going, Going::Out { .. }).then(|| world.ray(from, to + dir * BALL)).flatten();
+        let reach = wall.map_or(len, |w| (w.t * (len + BALL) - BALL).max(0.0));
+        let hit = first_hit(&boxes, owner.side, from, dir, reach);
+        if let Some((h, d)) = hit {
+            // Spent on whoever it hit.
+            let at = from + dir * d;
+            match h.who {
+                Who::Player => combat.hurt(owner.damage),
+                Who::Creature(e) => {
+                    if let Ok((_, mut c)) = creatures.get_mut(e) {
+                        let b = &mut c.brain;
+                        if b.wound(h.part, owner.damage, owner.by) && owner.by == Who::Player {
+                            combat.kills += 1;
+                        }
+                        b.body.vel += dir * 2.0;
+                        if let Some(assets) = &creature_assets {
+                            commands.spawn(assets.hurt_sound(b.species, b.body.pos));
+                        }
+                    }
+                    effects.impact(at, -dir, dir, Struck::Creature(h.side), false);
+                }
+            }
+            effects.impact(at, -dir, dir, Struck::Energy, false);
+            commands.entity(entity).despawn();
+            continue;
+        }
+        ball.pos = from + dir * reach;
+        match (ball.going, wall) {
+            (Going::Out { vel, .. }, Some(w)) => {
+                let normal = if w.normal.dot(dir) > 0.0 { -w.normal } else { w.normal };
+                if let Some(cube) = w.body {
+                    cubes.kick(cube, ball.pos, vel * KNOCK);
+                }
+                effects.impact(ball.pos, normal, dir, Struck::Energy, false);
+                ball.going = Going::Waiting;
+            }
+            (Going::Out { vel, left }, None) => {
+                let left = left - len;
+                ball.going = if left <= 0.0 { Going::Waiting } else { Going::Out { vel, left } };
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The balls going round: the player's while the weapon is in hand, and
+/// every creature's carrying them, as many as each has. Every ball faces
+/// the camera, flickering through its frames; those waiting bob in place.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn show(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    player: Res<Player>,
+    assets: Option<Res<EnergyAssets>>,
+    mut energy: ResMut<PlayerEnergy>,
+    cameras: Query<&Transform, (With<MainCamera>, Without<Shine>)>,
+    mut creatures: Query<(Entity, &Creature, Option<&mut Orbit>)>,
+    mut shines: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Shine, Option<&Ball>), Without<MainCamera>>,
+    mut spin: Local<f32>,
+) {
+    let (Some(assets), Ok(camera)) = (assets, cameras.single()) else { return };
+    // Frozen with the game while paused.
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    let shine = |side: Side| {
+        let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[side as usize][0].clone()));
+        (Shine { side, time: 0.0, frame: 0 }, look)
+    };
+    let e = &mut *energy;
+    e.phase = (e.phase + SPIN * dt) % TAU;
+    let n = if settings.weapon == Weapon::Energy { e.reserve.balls } else { 0 } as usize;
+    while e.orbit.len() < n {
+        e.orbit.push(commands.spawn((shine(Side::Ally), Transform::from_scale(Vec3::splat(1e-4)))).id());
+    }
+    for gone in e.orbit.drain(n..) {
+        commands.entity(gone).despawn();
+    }
+    let centre = player_centre(&player);
+    for (k, &ball) in e.orbit.iter().enumerate() {
+        if let Ok((mut tf, ..)) = shines.get_mut(ball) {
+            tf.translation = orbit_point(centre, ORBIT, e.phase, k as u32, n as u32);
+            tf.scale = Vec3::ONE;
+        }
+    }
+    *spin = (*spin + SPIN * dt) % (TAU * 1000.0);
+    for (entity, c, orbit) in &mut creatures {
+        let b = &c.brain;
+        if b.weapon != Weapon::Energy {
+            continue;
+        }
+        let Some(mut orbit) = orbit else {
+            commands.entity(entity).insert(Orbit::default());
+            continue;
+        };
+        let n = if b.alive() { b.reserve.balls as usize } else { 0 };
+        while orbit.0.len() < n {
+            let ball = (shine(b.side), Transform::from_scale(Vec3::splat(1e-4)), ChildOf(entity));
+            orbit.0.push(commands.spawn(ball).id());
+        }
+        for gone in orbit.0.drain(n..) {
+            commands.entity(gone).despawn();
+        }
+        // Each one going round at its own place in the turn.
+        let phase = *spin + (entity.to_bits() % 1000) as f32;
+        for (k, &ball) in orbit.0.iter().enumerate() {
+            if let Ok((mut tf, ..)) = shines.get_mut(ball) {
+                tf.translation = orbit_point(creature_centre(b.species), CREATURE_ORBIT, phase, k as u32, n as u32);
+                tf.scale = Vec3::ONE;
+            }
+        }
+    }
+    for (mut tf, mut material, mut s, ball) in &mut shines {
+        s.time += dt;
+        let frame = (s.time * 12.0) as usize % 3;
+        if frame != s.frame {
+            s.frame = frame;
+            material.0 = assets.looks[s.side as usize][frame].clone();
+        }
+        tf.rotation = camera.rotation;
+        if let Some(ball) = ball {
+            let bob = if ball.going == Going::Waiting { 0.05 * (3.0 * s.time).sin() } else { 0.0 };
+            tf.translation = ball.pos + Vec3::Y * bob;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balls_gather_up_to_the_most() {
+        let mut r = Reserve::default();
+        for _ in 0..100 {
+            r.gather(0.1, 0.25, 5);
+        }
+        assert_eq!(r.balls, 5);
+        // Those out count: thrown, none gather until there's room.
+        assert!(r.take() && r.take());
+        assert_eq!((r.balls, r.out), (3, 2));
+        r.gather(1.0, 0.25, 5);
+        assert_eq!(r.balls, 3);
+        // One back, one spent: room for another.
+        r.caught(5);
+        r.out -= 1;
+        assert_eq!((r.balls, r.out), (4, 0));
+        r.gather(0.3, 0.25, 5);
+        assert_eq!(r.balls, 5);
+        assert!(!Reserve::default().take(), "threw a ball it didn't have");
+    }
+
+    #[test]
+    fn the_ball_in_front_is_thrown() {
+        for n in 1..7 {
+            for k in 0..n {
+                let phase = 0.3 + k as f32 * 0.9;
+                let dir = Vec3::new(1.0, -0.2, 0.4).normalize();
+                let pick = front(phase, n, dir);
+                let p = orbit_point(Vec3::ZERO, 1.0, phase, pick, n);
+                for other in 0..n {
+                    let q = orbit_point(Vec3::ZERO, 1.0, phase, other, n);
+                    assert!(p.x * dir.x + p.z * dir.z >= q.x * dir.x + q.z * dir.z - 1e-5);
+                }
+            }
+        }
+        // Going round: all of them the same distance out.
+        for k in 0..5 {
+            let p = orbit_point(Vec3::new(1.0, 2.0, 3.0), 0.75, 1.0, k, 5);
+            assert!((Vec2::new(p.x - 1.0, p.z - 3.0).length() - 0.75).abs() < 1e-5);
+        }
+    }
+}

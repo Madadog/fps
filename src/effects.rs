@@ -2,7 +2,8 @@
 //! where it hit, fading fast; a hole where bullets (and javelins) hit
 //! walls and cubes, which stays on the cube as it moves; and a burst of
 //! particles: sparks and dust off walls, splinters off cubes, splashes off
-//! creatures (red off enemies, blue off allies).
+//! creatures (red off enemies, blue off allies), and crackles of light where
+//! energy balls hit.
 
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
@@ -30,6 +31,8 @@ pub enum Struck {
     Cube(u32),
     /// An enemy or an ally.
     Creature(Side),
+    /// An energy ball, wherever it hit.
+    Energy,
 }
 
 struct Impact {
@@ -89,6 +92,8 @@ enum Bit {
     /// Off an enemy, and off an ally.
     Splash,
     Drop,
+    /// Off an energy ball.
+    Zap,
 }
 
 /// A bit of something flying off, shrinking away.
@@ -112,7 +117,7 @@ struct EffectAssets {
     holes: Vec<Handle<StandardMaterial>>,
     /// A cube, for particles.
     bit: Handle<Mesh>,
-    bits: [Handle<StandardMaterial>; 5],
+    bits: [Handle<StandardMaterial>; 6],
 }
 
 pub struct EffectsPlugin;
@@ -162,6 +167,8 @@ fn load(
         lit(Color::srgb_u8(172, 124, 72), LinearRgba::rgb(0.03, 0.02, 0.01)),
         lit(Color::srgb_u8(COLORS[0][0], COLORS[0][1], COLORS[0][2]), LinearRgba::rgb(0.25, 0.03, 0.035)),
         lit(Color::srgb_u8(COLORS[1][0], COLORS[1][1], COLORS[1][2]), LinearRgba::rgb(0.035, 0.11, 0.28)),
+        // The energy balls' light.
+        StandardMaterial { base_color: Color::srgb(0.8, 0.97, 1.0), unlit: true, fog_enabled: false, ..default() },
     ]
     .map(|m| materials.add(m));
     commands.insert_resource(EffectAssets {
@@ -256,7 +263,7 @@ fn hole(
             let (obb, cube) = (world.boxes.get(body as usize)?, cubes.entity(body)?);
             Some(commands.spawn((look, cubes::local(obb, at), ChildOf(cube))).id())
         }
-        Struck::Creature(_) => None,
+        Struck::Creature(_) | Struck::Energy => None,
     }
 }
 
@@ -271,6 +278,7 @@ impl Bit {
             Bit::Dust => ((0.6, 2.2), (0.35, 0.7), (0.04, 0.08), -0.4, 3.0),
             Bit::Splinter => ((2.0, 5.0), (0.4, 0.8), (0.03, 0.06), 14.0, 1.0),
             Bit::Splash | Bit::Drop => ((2.0, 5.5), (0.25, 0.5), (0.035, 0.07), 12.0, 1.0),
+            Bit::Zap => ((2.5, 6.0), (0.12, 0.3), (0.02, 0.035), 0.0, 4.0),
         }
     }
 }
@@ -295,6 +303,7 @@ fn spray(commands: &mut Commands, assets: &EffectAssets, rng: &mut Rng, impact: 
             let bit = if side == Side::Ally { Bit::Drop } else { Bit::Splash };
             [(bit, 9, n, 0.9), (bit, 4, impact.dir, 0.5)]
         }
+        Struck::Energy => [(Bit::Zap, 7, n, 1.0), (Bit::Zap, 3, -impact.dir, 0.8)],
     };
     for (bit, count, aim, spread) in bursts {
         let (speed, life, size, gravity, drag) = bit.flight();
@@ -304,7 +313,8 @@ fn spray(commands: &mut Commands, assets: &EffectAssets, rng: &mut Rng, impact: 
             let spin = any_way(rng) * 14.0;
             let vel = dir * range(rng, speed.0, speed.1);
             let life = range(rng, life.0, life.1);
-            let particle = Particle { vel, spin, age: 0.0, life, size, gravity, drag, streak: bit == Bit::Spark };
+            let streak = matches!(bit, Bit::Spark | Bit::Zap);
+            let particle = Particle { vel, spin, age: 0.0, life, size, gravity, drag, streak };
             let tf = Transform::from_translation(at).with_rotation(Quat::from_scaled_axis(spin));
             let tf = tf.with_scale(Vec3::splat(size * near));
             let look = (Mesh3d(assets.bit.clone()), MeshMaterial3d(assets.bits[bit as usize].clone()));
