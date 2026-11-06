@@ -2,11 +2,13 @@
 //!
 //! The scroll wheel picks what's in hand: nothing, the gun or the javelin
 //! ([`crate::javelin`]). The gun is hitscan along the crosshair, stopped by
-//! walls and cubes (which it knocks about), and leaves a line along the shot
-//! and a hole and a burst of sparks where it hits ([`crate::effects`]).
-//! Weapons are drawn as sprites at the bottom of the screen or as 3D models
-//! ([`crate::models`]); in third person the body holds them. Shots wake up
-//! enemies nearby. Dying puts the player back at the start with full health.
+//! walls, cubes (which it knocks about) and enemies, but not allies, and
+//! leaves a line along the shot and a hole and a burst of sparks where it
+//! hits ([`crate::effects`]); armed creatures' guns work the same way
+//! ([`shoot`]). Weapons are drawn as sprites at the bottom of the screen or
+//! as 3D models ([`crate::models`]); in third person the body holds them.
+//! Shots wake up enemies nearby. Dying puts the player back at the start
+//! with full health.
 
 use bevy::audio::Volume;
 use bevy::image::{ImageLoaderSettings, ImageSampler};
@@ -14,10 +16,10 @@ use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
-use crate::collision::{CollisionWorld, closest_segments};
+use crate::collision::CollisionWorld;
 use crate::cubes::{Cubes, PhysicsSet};
 use crate::effects::{Effects, Struck};
-use crate::enemies::{Enemy, EnemyAssets, EnemySet, Species, sound_at};
+use crate::enemies::{self, Creature, CreatureAssets, CreatureSet, Hitbox, Side, Who, first_hit};
 use crate::javelin::{self, Quiver};
 use crate::models;
 use crate::player::{AIM_HOLD, MoveMode, Player};
@@ -153,12 +155,13 @@ impl Plugin for CombatPlugin {
                 fire,
                 javelin::wield,
                 javelin::fly,
+                enemies::split_centipedes,
                 suffer,
                 show_weapon,
             )
                 .chain()
                 .in_set(WeaponSet)
-                .after(EnemySet)
+                .after(CreatureSet)
                 .after(PhysicsSet),
         );
     }
@@ -228,35 +231,39 @@ fn switch_weapon(
     }
 }
 
-/// Distance along the segment `from → to` to where it would hit an enemy of
-/// `species` centred at `centre`, if it does.
-pub fn hit_along(from: Vec3, to: Vec3, species: Species, centre: Vec3) -> Option<f32> {
-    let r = species.size();
-    let (a, b) = match species {
-        Species::Walker => (centre - Vec3::Y * 0.55, centre + Vec3::Y * 0.55),
-        Species::Fly => (centre, centre),
-    };
-    let (on_ray, on_body) = closest_segments(from, to, a, b);
-    let d = on_ray.distance(on_body);
-    (d <= r).then(|| ((on_ray - from).length() - (r * r - d * d).sqrt()).max(0.0))
-}
-
-/// Which of `targets` (species, centre) a shot from `from` along `dir` hits
-/// first within `reach`: index and distance.
-fn nearest_target(from: Vec3, dir: Vec3, targets: &[(Species, Vec3)], reach: f32) -> Option<(usize, f32)> {
-    targets
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (species, c))| hit_along(from, from + dir * RANGE, *species, *c).filter(|t| *t < reach).map(|t| (i, t)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-}
-
-/// Which of `targets` (species, centre) a shot hits first, if a wall doesn't
-/// stop it: index and distance.
-#[cfg(test)]
-fn hitscan(world: &mut CollisionWorld, from: Vec3, dir: Vec3, targets: &[(Species, Vec3)]) -> Option<(usize, f32)> {
-    let wall = world.raycast(from, from + dir * RANGE).map_or(RANGE, |(t, _)| t * RANGE);
-    nearest_target(from, dir, targets, wall)
+/// A gunshot by `side` from `from` along `dir`: it stops at the first of
+/// `boxes` not on that side, or at the world, knocking a cube for `damage`;
+/// where it hits it leaves a hole and a burst of sparks, or a splash off a
+/// creature. Where it ends, and whom it hit.
+#[allow(clippy::too_many_arguments)]
+pub fn shoot(
+    world: &mut CollisionWorld,
+    cubes: &mut Cubes,
+    effects: &mut Effects,
+    boxes: &[Hitbox],
+    side: Side,
+    from: Vec3,
+    dir: Vec3,
+    damage: f32,
+) -> (Vec3, Option<Hitbox>) {
+    let wall = world.ray(from, from + dir * RANGE);
+    let reach = wall.map_or(RANGE, |w| w.t * RANGE);
+    let hit = first_hit(boxes, side, from, dir, reach);
+    let end = from + dir * hit.map_or(reach, |(_, t)| t);
+    match (hit, wall) {
+        (Some((h, _)), _) if h.who != Who::Player => effects.impact(end, -dir, dir, Struck::Creature(h.side), false),
+        (Some(_), _) => {}
+        (None, Some(wall)) => {
+            // The side seen (a 2D maze's floor is two-faced).
+            let normal = if wall.normal.dot(dir) > 0.0 { -wall.normal } else { wall.normal };
+            if let Some(cube) = wall.body {
+                cubes.kick(cube, end, dir * (KNOCK * damage));
+            }
+            effects.impact(end, normal, dir, wall.body.map_or(Struck::Wall, Struck::Cube), true);
+        }
+        (None, None) => {}
+    }
+    (end, hit.map(|(h, _)| h))
 }
 
 /// Where the gun on show has its muzzle, for the line along a shot at
@@ -288,10 +295,10 @@ fn fire(
     mut combat: ResMut<Combat>,
     mut world: ResMut<CollisionWorld>,
     assets: Option<Res<WeaponAssets>>,
-    enemy_assets: Option<Res<EnemyAssets>>,
+    creature_assets: Option<Res<CreatureAssets>>,
     mut cubes: ResMut<Cubes>,
     mut effects: ResMut<Effects>,
-    mut enemies: Query<&mut Enemy>,
+    mut creatures: Query<(Entity, &mut Creature)>,
 ) {
     let dt = time.delta_secs();
     combat.cooldown -= dt;
@@ -308,42 +315,37 @@ fn fire(
     if !(held && combat.armed && grabbed && combat.cooldown <= 0.0) {
         return;
     }
-    let (Some(assets), Some(enemy_assets)) = (assets, enemy_assets) else { return };
+    let (Some(assets), Some(creature_assets)) = (assets, creature_assets) else { return };
     combat.cooldown = 1.0 / settings.fire_rate.max(0.1);
     combat.since_shot = 0.0;
     commands.spawn((AudioPlayer::new(assets.fire.clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(0.6))));
     player.aim_hold = AIM_HOLD;
 
+    // Through allies, into the first enemy (or whatever else is in the way).
     let (eye, dir) = player.sight();
-    let targets: Vec<(Species, Vec3)> =
-        enemies.iter().filter(|e| e.brain.alive()).map(|e| (e.brain.species, e.brain.body.pos)).collect();
-    let wall = world.ray(eye, eye + dir * RANGE);
-    let reach = wall.map_or(RANGE, |w| w.t * RANGE);
-    let hit = nearest_target(eye, dir, &targets, reach);
-    let end = eye + dir * hit.map_or(reach, |(_, t)| t);
-    effects.tracer(muzzle(&player, game.models, settings.fov, end), end);
-    match (hit, wall) {
-        (Some(_), _) => effects.impact(end, -dir, dir, Struck::Enemy, false),
-        (None, Some(wall)) => {
-            // The side seen (a 2D maze's floor is two-faced).
-            let normal = if wall.normal.dot(dir) > 0.0 { -wall.normal } else { wall.normal };
-            if let Some(cube) = wall.body {
-                cubes.kick(cube, end, dir * (KNOCK * settings.gun_damage));
-            }
-            effects.impact(end, normal, dir, wall.body.map_or(Struck::Wall, Struck::Cube), true);
+    let mut boxes = Vec::new();
+    for (entity, c) in &creatures {
+        if c.brain.alive() {
+            c.brain.hitboxes(Who::Creature(entity), &mut boxes);
         }
-        (None, None) => {}
     }
-    let hit = hit.map(|(i, _)| i);
-    for (i, mut enemy) in enemies.iter_mut().filter(|e| e.brain.alive()).enumerate() {
-        let b = &mut enemy.brain;
-        if Some(i) == hit {
-            if b.wound(settings.gun_damage) {
-                combat.kills += 1;
-            }
-            commands.spawn(sound_at(&enemy_assets.hurt[b.species as usize], b.body.pos, 1.0));
-        } else if b.body.pos.distance(player.pos) < EARSHOT {
-            b.alert();
+    let damage = settings.gun_damage;
+    let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, &boxes, Side::Ally, eye, dir, damage);
+    effects.tracer(muzzle(&player, game.models, settings.fov, end), end);
+    if let Some(h) = hit
+        && let Who::Creature(entity) = h.who
+        && let Ok((_, mut c)) = creatures.get_mut(entity)
+    {
+        if c.brain.wound(h.part, damage, Who::Player) {
+            combat.kills += 1;
+        }
+        commands.spawn(creature_assets.hurt_sound(c.brain.species, c.brain.body.pos));
+    }
+    // Enemies within earshot come for the player.
+    for (_, mut c) in &mut creatures {
+        let b = &mut c.brain;
+        if b.side == Side::Enemy && b.alive() && b.body.pos.distance(player.pos) < EARSHOT {
+            b.alert(Who::Player);
         }
     }
 }
@@ -358,7 +360,7 @@ fn suffer(
     mut player: ResMut<Player>,
     current: Option<Res<CurrentWorld>>,
     assets: Option<Res<WeaponAssets>>,
-    mut enemies: Query<&mut Enemy>,
+    mut creatures: Query<&mut Creature>,
 ) {
     let dt = time.delta_secs();
     combat.flash = (combat.flash - dt).max(0.0);
@@ -374,8 +376,8 @@ fn suffer(
     if combat.health > 0.0 {
         return;
     }
-    // Back to the start with full health, and the hunt is off. Anything
-    // lurking at the start goes back where it came from.
+    // Back to the start with full health, and the enemies' hunt is off.
+    // Any lurking at the start go back where they came from.
     combat.deaths += 1;
     combat.died = 2.5;
     combat.grace = 3.0;
@@ -383,11 +385,15 @@ fn suffer(
     let Some(current) = current else { return };
     player.place(current.cell_eye(current.start()), current.start_facing());
     let start = player.pos;
-    for mut enemy in &mut enemies {
-        if enemy.brain.body.pos.distance(start) < 15.0 {
-            enemy.brain.send_home();
+    for mut c in &mut creatures {
+        let b = &mut c.brain;
+        if b.side == Side::Ally {
+            continue;
+        }
+        if b.body.pos.distance(start) < 15.0 {
+            b.send_home();
         } else {
-            enemy.brain.calm();
+            b.calm();
         }
     }
 }
@@ -478,17 +484,28 @@ mod tests {
     fn shots_hit_the_nearest_enemy_in_front_of_walls() {
         let mut world = wall_world();
         let from = Vec3::new(0.0, 1.5, 0.0);
-        let targets = [(Species::Walker, Vec3::new(8.0, 1.0, 0.0)), (Species::Fly, Vec3::new(3.0, 1.5, 0.2)), (Species::Walker, Vec3::new(2.0, 1.0, 3.0))];
+        let who = |k: u32| Who::Creature(Entity::from_raw_u32(k).unwrap());
+        let body = |k, a: Vec3, b: Vec3, r| Hitbox { who: who(k), part: 0, side: Side::Enemy, a, b, r };
+        let walker = |k, at: Vec3| body(k, at - Vec3::Y * 0.55, at + Vec3::Y * 0.55, 0.45);
+        let fly = body(2, Vec3::new(3.0, 1.5, 0.2), Vec3::new(3.0, 1.5, 0.2), 0.5);
+        let boxes = [walker(1, Vec3::new(8.0, 1.0, 0.0)), fly, walker(3, Vec3::new(2.0, 1.0, 3.0))];
+        let (mut cubes, mut effects) = (Cubes::default(), Effects::default());
+        let mut shot = |boxes: &[Hitbox], from: Vec3, dir: Vec3| {
+            let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, boxes, Side::Ally, from, dir, 25.0);
+            (end, hit.map(|h| h.who))
+        };
         // Through the fly, not the walker behind the wall or the one to the side.
-        assert_eq!(hitscan(&mut world, from, Vec3::X, &targets).map(|h| h.0), Some(1));
-        // The walker behind the wall is safe even with nothing else about.
-        assert_eq!(hitscan(&mut world, from, Vec3::X, &targets[..1]), None);
+        assert_eq!(shot(&boxes, from, Vec3::X).1, Some(who(2)));
+        // The walker behind the wall is safe even with nothing else about:
+        // the shot stops at the wall.
+        let (end, hit) = shot(&boxes[..1], from, Vec3::X);
+        assert!(hit.is_none() && (end.x - 5.0).abs() < 1e-3, "{end} {hit:?}");
         // Over the wall it isn't.
         let up = Vec3::new(8.0, 1.0, 0.0) - Vec3::new(0.0, 9.0, 0.0);
-        assert_eq!(hitscan(&mut world, Vec3::new(0.0, 9.0, 0.0), up.normalize(), &targets[..1]).map(|h| h.0), Some(0));
+        assert_eq!(shot(&boxes[..1], Vec3::new(0.0, 9.0, 0.0), up.normalize()).1, Some(who(1)));
         // A walker is tall: aiming at its head still hits.
         let head = Vec3::new(2.0, 1.75, 3.0) - from;
-        assert_eq!(hitscan(&mut world, from, head.normalize(), &targets[2..]).map(|h| h.0), Some(0));
+        assert_eq!(shot(&boxes[2..], from, head.normalize()).1, Some(who(3)));
     }
 
     #[test]

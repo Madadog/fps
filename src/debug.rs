@@ -9,13 +9,18 @@
 //!
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
-//! * combat: walkers, flies (how many), weapon (empty|gun|javelin; gun=0|1
-//!   also works), ahead (kind:metres,... spawned in front of the player,
-//!   e.g. walker:5,fly:3,cube:4; cubes at the same distance stack), cube
-//!   (their size), guide (0|1: the javelin's aim guide), ride (the ride
-//!   acceleration); press and hold also take Fire and Right (the left and
-//!   right mouse buttons), wheel (STEPS@FRAME,... scrolls the mouse wheel,
-//!   down for positive)
+//! * combat: walkers, flies, centipedes (how many), armed (their share with
+//!   weapons), weapon (empty|gun|javelin; gun=0|1 also works), ahead
+//!   (kind:metres[@right][:extra...],... spawned in front of the player, and
+//!   that far to the right (left if negative), e.g. walker:5,fly:3,cube:4,
+//!   centipede:6:12:ally,walker:9@-2:gun; extras: ally, gun, javelin, or a
+//!   centipede's length; cubes at the same distance stack), cube (their
+//!   size), guide (0|1: the javelin's aim guide), ride
+//!   (the ride acceleration); spawn (cube|walker|fly|centipede: what right
+//!   click spawns), side (enemy|ally), carry (empty|gun|javelin) and
+//!   segments, for the spawn menu; press and hold also take Fire and Right
+//!   (the left and right mouse buttons), wheel (STEPS@FRAME,... scrolls the
+//!   mouse wheel, down for positive)
 //! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
 //!   tab (settings: the menu's settings page)
 //! * procedural: world (islands|terrain|city); islands: count, shapes,
@@ -41,12 +46,13 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
 use crate::combat::{Combat, Weapon};
 use crate::cubes::{self, CubeAssets};
-use crate::enemies::{self, EnemyAssets, EnemyRng, EnemySettings, Species};
+use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, EnemySettings, Side, Species};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::javelin::Quiver;
 use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, TerrainStyle};
+use crate::spawn::{SpawnSettings, Spawnable};
 use crate::{Category, CurrentWorld, GameState, MazeSettings, MenuTab, PlayerSettings};
 
 pub struct DebugPlugin;
@@ -100,6 +106,7 @@ fn apply_preset(
     mut player: ResMut<Player>,
     mut player_settings: ResMut<PlayerSettings>,
     mut enemy_settings: ResMut<EnemySettings>,
+    mut spawn: ResMut<SpawnSettings>,
     mut windows: Query<&mut Window>,
 ) {
     if let Some(n) = shot.num("walkers") {
@@ -107,6 +114,24 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("flies") {
         enemy_settings.flies = n as u32;
+    }
+    if let Some(n) = shot.num("centipedes") {
+        enemy_settings.centipedes = n as u32;
+    }
+    if let Some(n) = shot.num("armed") {
+        enemy_settings.armed = n;
+    }
+    if let Some(v) = shot.get("spawn") {
+        spawn.chosen = Spawnable::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(v)).unwrap_or(Spawnable::Cube);
+    }
+    if shot.get("side") == Some("ally") {
+        spawn.side = Side::Ally;
+    }
+    if let Some(v) = shot.get("carry") {
+        spawn.weapon = Weapon::ALL.into_iter().find(|w| w.name().eq_ignore_ascii_case(v)).unwrap_or(Weapon::Empty);
+    }
+    if let Some(n) = shot.num("segments") {
+        spawn.length = n as usize;
     }
     if let Some(v) = shot.get("gun") {
         player_settings.weapon = if v == "1" { Weapon::Gun } else { Weapon::Empty };
@@ -343,6 +368,24 @@ fn hold_keys(
     shot.menu ^= toggled;
 }
 
+/// The living creatures: side, species, segments (of a centipede), weapon
+/// and ! if hunting, for each, allies first.
+fn census(creatures: &Query<&Creature>) -> Vec<String> {
+    let mut all: Vec<String> = creatures
+        .iter()
+        .filter(|c| c.brain.alive())
+        .map(|c| {
+            let b = &c.brain;
+            let len = if b.species == Species::Centipede { format!("{}", b.segments.len()) } else { String::new() };
+            let weapon = if b.armed() { format!("+{:?}", b.weapon) } else { String::new() };
+            let hunting = if b.hunting() { "!" } else { "" };
+            format!("{:?}{:?}{len}{weapon}{hunting}", b.side, b.species)
+        })
+        .collect();
+    all.sort();
+    all
+}
+
 fn look_at(player: &mut Player, target: Vec3) {
     let d = (target - player.eye()).normalize();
     player.yaw = (-d.x).atan2(-d.z);
@@ -360,9 +403,11 @@ fn shoot(
     combat: Res<Combat>,
     quiver: Res<Quiver>,
     settings: Res<PlayerSettings>,
-    enemy_assets: Option<Res<EnemyAssets>>,
+    creature_assets: Option<Res<CreatureAssets>>,
     cube_assets: Option<Res<CubeAssets>>,
-    mut enemy_rng: ResMut<EnemyRng>,
+    mut rng: ResMut<CreatureRng>,
+    spawn: Res<SpawnSettings>,
+    creatures: Query<&Creature>,
     mut exit: MessageWriter<AppExit>,
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
@@ -406,16 +451,19 @@ fn shoot(
         player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
         player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
         // ahead=walker:5,fly:3,cube:4 puts things that far in front of the
-        // eye (walkers and cubes on the floor if walking).
-        if let (Some(assets), Some(cube_assets)) = (&enemy_assets, &cube_assets) {
+        // eye (walkers, centipedes and cubes on the floor if walking).
+        if let (Some(assets), Some(cube_assets)) = (&creature_assets, &cube_assets) {
             let forward = player.look_rotation() * Vec3::NEG_Z;
             let size = shot.num("cube").unwrap_or(1.0);
             let feet = player.pos.y - if player.mode == MoveMode::Walk { HALF + RADIUS } else { 0.0 };
             let mut stacked: Vec<f32> = Vec::new();
             for item in shot.get("ahead").unwrap_or("").split(',') {
-                let Some((kind, metres)) = item.split_once(':') else { continue };
-                let Ok(metres) = metres.parse::<f32>() else { continue };
-                let mut pos = player.eye() + forward * metres;
+                let mut words = item.split(':');
+                let (Some(kind), Some(at)) = (words.next(), words.next()) else { continue };
+                let (metres, right) = at.split_once('@').unwrap_or((at, "0"));
+                let (Ok(metres), Ok(right)) = (metres.parse::<f32>(), right.parse::<f32>()) else { continue };
+                let side = Quat::from_rotation_y(player.yaw) * Vec3::X * right;
+                let mut pos = player.eye() + forward * metres + side;
                 if kind == "cube" {
                     let below = stacked.iter().filter(|m| **m == metres).count() as f32;
                     stacked.push(metres);
@@ -427,11 +475,26 @@ fn shoot(
                     cubes::spawn(&mut commands, cube_assets, pos, Quat::from_rotation_y(player.yaw), size);
                     continue;
                 }
-                let species = if kind == "fly" { Species::Fly } else { Species::Walker };
-                if species == Species::Walker {
+                let species = match kind {
+                    "fly" => Species::Fly,
+                    "centipede" => Species::Centipede,
+                    _ => Species::Walker,
+                };
+                if species != Species::Fly {
                     pos.y = player.pos.y;
                 }
-                enemies::spawn(&mut commands, assets, species, pos, 1.0, &mut enemy_rng.0);
+                let mut brain = Brain::new(species, pos, 1.0, &mut rng.0);
+                for extra in words {
+                    brain = match extra {
+                        "ally" => brain.with_side(Side::Ally),
+                        "gun" => brain.with_weapon(Weapon::Gun),
+                        "javelin" => brain.with_weapon(Weapon::Javelin),
+                        n => brain.with_length(n.parse().unwrap_or(enemies::LENGTH)),
+                    };
+                }
+                // Facing the player.
+                brain.body.yaw = player.yaw + std::f32::consts::PI;
+                enemies::spawn(&mut commands, assets, brain, &mut rng.0);
             }
         }
     }
@@ -456,7 +519,7 @@ fn shoot(
         info!(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
-             weapon {:?} ride {:?} reload {:.2} coast {} error {:?}",
+             weapon {:?} ride {:?} reload {:.2} coast {} creatures {:?} spawned {:?} error {:?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -475,6 +538,8 @@ fn shoot(
             player.sling.as_ref().map(|s| (s.s, s.speed)),
             quiver.reload,
             player.coast,
+            census(&creatures),
+            spawn.counts,
             game.error
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));

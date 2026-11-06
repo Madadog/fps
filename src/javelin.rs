@@ -5,6 +5,8 @@
 //! rides one along that same arc instead ([`crate::player`] does the riding),
 //! from the speed it's thrown at, speeding up or slowing down as set; its tip
 //! runs through the enemies on the way, and let go of, it flies on.
+//! Creatures carrying javelins throw them too ([`launch`]); a javelin only
+//! hurts those not on its thrower's side (enemies' hurt the player).
 //!
 //! The arc is worked out ahead ([`Flight`]): points a frame apart until it
 //! hits something. Rides follow one, the aim guide draws one, and thrown
@@ -15,10 +17,10 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
-use crate::combat::{Combat, Weapon, WeaponSet, hit_along};
+use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::cubes::{self, Cubes};
 use crate::effects::{EffectGizmos, Effects, Struck};
-use crate::enemies::{Enemy, EnemyAssets, sound_at};
+use crate::enemies::{Creature, CreatureAssets, Hitbox, Side, Who};
 use crate::models::JavelinLook;
 use crate::player::{AIM_HOLD, Player, Sling};
 use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
@@ -159,9 +161,9 @@ pub struct Quiver {
     /// Riding one: for how long.
     pub ride: Option<f32>,
     /// On this ride: how far along enemies have been looked for, and the
-    /// ones run through.
+    /// ones run through (and which segment, of a centipede).
     checked: f32,
-    struck: Vec<Entity>,
+    struck: Vec<(Who, usize)>,
     /// Each button (throw, ride) has been let go since play resumed or the
     /// javelin came out, so the click that closes the menu doesn't throw.
     armed: [bool; 2],
@@ -187,14 +189,23 @@ impl Quiver {
     }
 }
 
+/// Whose a javelin is: who threw it, for which side, and how much it hurts.
+#[derive(Clone, Copy, Debug)]
+pub struct Owner {
+    pub by: Who,
+    pub side: Side,
+    pub damage: f32,
+}
+
 /// A javelin in flight, keeping to its arc.
 #[derive(Component)]
 pub struct Thrown {
     throw: Throw,
+    owner: Owner,
     /// How far into the flight (s).
     t: f32,
-    /// The enemies it has run through.
-    struck: Vec<Entity>,
+    /// Those it has run through (and which segment, of a centipede).
+    struck: Vec<(Who, usize)>,
     /// Where the hand was from the start of the arc: the javelin is drawn
     /// out of it onto the arc over [`DRAW`].
     hand: Vec3,
@@ -250,30 +261,50 @@ pub struct Strike<'w, 's> {
     combat: ResMut<'w, Combat>,
     effects: ResMut<'w, Effects>,
     cubes: ResMut<'w, Cubes>,
-    enemy_assets: Option<Res<'w, EnemyAssets>>,
-    enemies: Query<'w, 's, (Entity, &'static mut Enemy)>,
+    creature_assets: Option<Res<'w, CreatureAssets>>,
+    creatures: Query<'w, 's, (Entity, &'static mut Creature)>,
 }
 
 impl Strike<'_, '_> {
-    /// Run the tip from `a` towards `b`, for `reach` metres, through the
-    /// enemies on the way, but not those in `struck` (which the others join).
-    fn pierce(&mut self, a: Vec3, b: Vec3, reach: f32, struck: &mut Vec<Entity>) {
+    /// The player's javelins.
+    fn players(&self) -> Owner {
+        Owner { by: Who::Player, side: Side::Ally, damage: self.settings.javelin_damage }
+    }
+
+    /// Run the tip of `owner`'s javelin from `a` towards `b`, for `reach`
+    /// metres, through those not on its side in the way (the player too,
+    /// an enemy's), but not those in `struck` (which the others join).
+    fn pierce(&mut self, a: Vec3, b: Vec3, reach: f32, owner: Owner, struck: &mut Vec<(Who, usize)>, player: &Player) {
         let dir = (b - a).normalize_or_zero();
-        for (entity, mut enemy) in &mut self.enemies {
-            let brain = &mut enemy.brain;
-            if !brain.alive() || struck.contains(&entity) {
+        let mut boxes = Vec::new();
+        if owner.side == Side::Enemy {
+            boxes.push(Hitbox::player(player));
+        }
+        for (entity, c) in &self.creatures {
+            if c.brain.alive() && c.brain.side != owner.side {
+                c.brain.hitboxes(Who::Creature(entity), &mut boxes);
+            }
+        }
+        for h in boxes {
+            if struck.contains(&(h.who, h.part)) {
                 continue;
             }
-            let Some(d) = hit_along(a, b, brain.species, brain.body.pos).filter(|d| *d <= reach) else { continue };
-            struck.push(entity);
-            if brain.wound(self.settings.javelin_damage) {
+            let Some(d) = h.along(a, b).filter(|d| *d <= reach) else { continue };
+            struck.push((h.who, h.part));
+            let Who::Creature(entity) = h.who else {
+                self.combat.hurt(owner.damage);
+                continue;
+            };
+            let Ok((_, mut c)) = self.creatures.get_mut(entity) else { continue };
+            let brain = &mut c.brain;
+            if brain.wound(h.part, owner.damage, owner.by) && owner.by == Who::Player {
                 self.combat.kills += 1;
             }
             brain.body.vel += dir * SHOVE;
-            if let Some(assets) = &self.enemy_assets {
-                self.commands.spawn(sound_at(&assets.hurt[brain.species as usize], brain.body.pos, 1.0));
+            if let Some(assets) = &self.creature_assets {
+                self.commands.spawn(assets.hurt_sound(brain.species, brain.body.pos));
             }
-            self.effects.impact(a + dir * d, -dir, dir, Struck::Enemy, false);
+            self.effects.impact(a + dir * d, -dir, dir, Struck::Creature(h.side), false);
         }
     }
 
@@ -300,13 +331,20 @@ impl Strike<'_, '_> {
         };
     }
 
-    /// Let a javelin fly on along `throw`, from `t` seconds in.
-    fn release(&mut self, throw: Throw, t: f32, struck: Vec<Entity>) {
+    /// Let the player's javelin fly on along `throw`, from `t` seconds in.
+    fn release(&mut self, throw: Throw, t: f32, struck: Vec<(Who, usize)>) {
         let Some(look) = &self.look else { return };
-        let thrown = Thrown { throw, t, struck, hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
+        let thrown = Thrown { throw, owner: self.players(), t, struck, hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
         let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
         self.commands.spawn((MazeEntity, model, placed(throw.pos(t), throw.velocity(t)), thrown));
     }
+}
+
+/// A javelin thrown by a creature, from its hand.
+pub fn launch(commands: &mut Commands, look: &JavelinLook, throw: Throw, owner: Owner) {
+    let thrown = Thrown { throw, owner, t: 0.0, struck: Vec::new(), hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
+    let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
+    commands.spawn((MazeEntity, model, placed(throw.origin, throw.vel), thrown));
 }
 
 /// The javelin in hand: left click throws it, holding right click rides it.
@@ -338,14 +376,15 @@ pub fn wield(
     }
 
     // Riding: the tip runs through whatever is in its way.
+    let owner = strike.players();
     if let Some(sl) = &player.sling {
-        strike.pierce(sl.flight.at(q.checked + LEAD), sl.tip(), f32::INFINITY, &mut q.struck);
+        strike.pierce(sl.flight.at(q.checked + LEAD), sl.tip(), f32::INFINITY, owner, &mut q.struck, &player);
         q.checked = sl.s;
         q.ride = Some(q.ride.unwrap_or(0.0) + dt);
     }
     if let Some(end) = player.sling_end.take() {
         let sl = end.sling;
-        strike.pierce(sl.flight.at(q.checked + LEAD), sl.tip(), f32::INFINITY, &mut q.struck);
+        strike.pierce(sl.flight.at(q.checked + LEAD), sl.tip(), f32::INFINITY, owner, &mut q.struck, &player);
         let tip = sl.s + LEAD;
         let dir = sl.flight.direction(tip);
         // At the end of the arc, into whatever is there now (a cube may have
@@ -383,7 +422,7 @@ pub fn wield(
         let hand = player.look_rotation() * hand;
         if let Some(look) = &strike.look {
             let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
-            let thrown = Thrown { throw, t: 0.0, struck: Vec::new(), hand, age: 0.0, unseen };
+            let thrown = Thrown { throw, owner, t: 0.0, struck: Vec::new(), hand, age: 0.0, unseen };
             let tf = placed(eye + hand, dir).with_scale(Vec3::splat(if unseen > 0.0 { 1e-4 } else { 1.0 }));
             strike.commands.spawn((MazeEntity, model, tf, thrown));
         }
@@ -402,12 +441,15 @@ pub fn wield(
     }
 }
 
-/// Javelins in flight keep to their arcs, running through enemies and
-/// sticking where they land; stuck ones quiver a moment, and the oldest go.
+/// Javelins in flight keep to their arcs, running through those not on
+/// their thrower's side and sticking where they land; stuck ones quiver a
+/// moment, and the oldest go.
+#[allow(clippy::too_many_arguments)]
 pub fn fly(
     time: Res<Time>,
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
+    player: Res<Player>,
     mut world: ResMut<CollisionWorld>,
     mut strike: Strike,
     mut thrown: Query<(Entity, &mut Thrown, &mut Transform), Without<Stuck>>,
@@ -425,7 +467,7 @@ pub fn fly(
         j.age += dt;
         let wall = world.ray(a, b);
         let reach = wall.map_or(f32::INFINITY, |h| h.t * a.distance(b));
-        strike.pierce(a, b, reach, &mut j.struck);
+        strike.pierce(a, b, reach, j.owner, &mut j.struck, &player);
         if let Some(hit) = wall {
             let dir = (b - a).normalize_or(Vec3::NEG_Z);
             let speed = j.throw.velocity(j.t).length();

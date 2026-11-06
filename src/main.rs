@@ -54,7 +54,7 @@ fn main() {
             EguiPlugin::default(),
             FrameTimeDiagnosticsPlugin::default(),
             PlayerPlugin,
-            enemies::EnemyPlugin,
+            enemies::CreaturePlugin,
             combat::CombatPlugin,
             cubes::CubePlugin,
             spawn::SpawnPlugin,

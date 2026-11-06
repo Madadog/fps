@@ -1,5 +1,5 @@
 //! The cubes: wooden crates from the spawn menu, simulated by
-//! [`crate::physics`]. Each frame, once the player and the enemies have
+//! [`crate::physics`]. Each frame, once the player and the creatures have
 //! moved, the cubes get shoved by whoever walked into them and weighed down
 //! by whoever stands on them, take a step, and tell the collision world
 //! where they are now, so that characters and rays meet them.
@@ -7,7 +7,7 @@
 use bevy::prelude::*;
 
 use crate::collision::{CollisionWorld, Obb};
-use crate::enemies::{Enemy, EnemySet};
+use crate::enemies::{Creature, CreatureSet};
 use crate::physics::{self, Body, CHARACTER_MASS, Character, PUSH_FORCE, Solver};
 use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::{CurrentWorld, GameState, MazeEntity};
@@ -64,7 +64,7 @@ impl Plugin for CubePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Cubes>()
             .add_systems(Startup, load)
-            .add_systems(Update, simulate.after(PlayerSet).after(EnemySet).in_set(PhysicsSet));
+            .add_systems(Update, simulate.after(PlayerSet).after(CreatureSet).in_set(PhysicsSet));
     }
 }
 
@@ -111,7 +111,7 @@ fn simulate(
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
     player: Res<Player>,
-    enemies: Query<&Enemy>,
+    creatures: Query<&Creature>,
     mut world: ResMut<CollisionWorld>,
     mut state: ResMut<Cubes>,
     mut cubes: Query<(Entity, &mut Cube, &mut Transform)>,
@@ -140,8 +140,8 @@ fn simulate(
         physics::press(&mut bodies, &player.touches, find, CHARACTER_MASS, PUSH_FORCE, dt);
         chars.push(character(&player));
     }
-    for enemy in enemies.iter().filter(|e| e.brain.alive()) {
-        let body = &enemy.brain.body;
+    for creature in creatures.iter().filter(|c| c.brain.alive()) {
+        let body = &creature.brain.body;
         physics::press(&mut bodies, &body.touches, find, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
         chars.push(character(body));
     }

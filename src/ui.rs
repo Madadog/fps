@@ -10,7 +10,7 @@ use crate::player::{DashMode, MoveMode, Player};
 use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
 use crate::combat::{Combat, Weapon};
 use crate::cubes::DENSITY;
-use crate::enemies::EnemySettings;
+use crate::enemies::{EnemySettings, Side};
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, random_seed};
 
@@ -39,7 +39,9 @@ pub fn ui(
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
-    let armed = (enemy_settings.walkers + enemy_settings.flies > 0).then_some(&*combat);
+    let e = &*enemy_settings;
+    let fighting = e.walkers + e.flies + e.centipedes > 0 || spawn.counts[1..].iter().sum::<usize>() > 0;
+    let armed = fighting.then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
     if current.is_some() {
         weapon_bar(ctx, player_settings.weapon, combat.since_switch);
@@ -201,7 +203,7 @@ fn hud(
                              Surfboard on: Ctrl rides it · jump twice to dash\n\
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
                              Scroll: weapon · left click shoot / throw · hold right click: ride the javelin\n\
-                             Q spawn menu · right click spawn again (but not with the javelin)\n\
+                             Q spawn menu · right click (or hold it) spawn again, but not with the javelin\n\
                              M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
@@ -232,7 +234,8 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     response
 }
 
-/// Pick something to put where the crosshair points.
+/// Pick something to put where the crosshair points, and for creatures,
+/// whose side they're on and what they carry.
 fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) {
     egui::Window::new("Spawn")
         .anchor(egui::Align2::RIGHT_CENTER, [-16.0, 0.0])
@@ -253,15 +256,52 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                     s.request = Some(kind);
                 }
                 ui.label(egui::RichText::new(kind.about()).small().weak());
-                if kind == Spawnable::Cube {
-                    ui.horizontal(|ui| {
-                        ui.label("Size");
-                        ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
-                        ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
-                    });
+                match kind {
+                    Spawnable::Cube => {
+                        ui.horizontal(|ui| {
+                            ui.label("Size");
+                            ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
+                            ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
+                        });
+                    }
+                    Spawnable::Centipede => {
+                        ui.horizontal(|ui| {
+                            ui.label("Segments");
+                            ui.add(egui::Slider::new(&mut s.length, 1..=30));
+                        });
+                    }
+                    _ => {}
                 }
                 ui.add_space(6.0);
             }
+            ui.separator();
+            egui::Grid::new("spawn_creatures").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Side");
+                ui.horizontal(|ui| {
+                    for side in Side::ALL {
+                        let tip = match side {
+                            Side::Enemy => "Goes after you and your allies",
+                            Side::Ally => "Goes after the enemies, and keeps near you when there are none about",
+                        };
+                        ui.selectable_value(&mut s.side, side, side.name()).on_hover_text(tip);
+                    }
+                });
+                ui.end_row();
+                ui.label("Carrying");
+                ui.horizontal(|ui| {
+                    for w in Weapon::ALL {
+                        ui.selectable_value(&mut s.weapon, w, w.name());
+                    }
+                });
+                ui.end_row();
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Walkers and flies carry it, and keep their distance to shoot or throw; centipedes only bite.",
+                )
+                .small()
+                .weak(),
+            );
             if let Some((note, _)) = &s.note {
                 ui.colored_label(egui::Color32::from_rgb(255, 130, 110), note);
             }
@@ -275,7 +315,8 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                     game.spawn_menu = false;
                 }
             });
-            ui.label(egui::RichText::new("Right click while playing spawns another of the last one picked.").small().weak());
+            let repeat = "Right click while playing spawns another of the last one picked; hold it to keep spawning.";
+            ui.label(egui::RichText::new(repeat).small().weak());
         });
 }
 
@@ -664,14 +705,26 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Flies", |ui| {
                 ui.add(egui::Slider::new(&mut e.flies, 0..=100).text("hear you, fly over walls"));
             });
+            row(ui, "Centipedes", |ui| {
+                ui.add(egui::Slider::new(&mut e.centipedes, 0..=30).text("split where shot"));
+            });
+            row(ui, "Centipede length", |ui| {
+                ui.add(egui::Slider::new(&mut e.centipede_length, 1..=30).text("segments"));
+            });
+            row(ui, "Armed", |ui| {
+                ui.add(egui::Slider::new(&mut e.armed, 0.0..=1.0).text("share of walkers and flies").fixed_decimals(2));
+            });
             row(ui, "Walker speed", |ui| {
                 ui.add(egui::Slider::new(&mut e.walker_speed, 1.0..=10.0).suffix(" m/s"));
             });
             row(ui, "Fly speed", |ui| {
                 ui.add(egui::Slider::new(&mut e.fly_speed, 1.0..=12.0).suffix(" m/s"));
             });
-            row(ui, "Walker sight", |ui| {
-                ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m"));
+            row(ui, "Centipede speed", |ui| {
+                ui.add(egui::Slider::new(&mut e.centipede_speed, 1.0..=10.0).suffix(" m/s"));
+            });
+            row(ui, "Sight", |ui| {
+                ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m").text("walkers, centipedes"));
             });
             row(ui, "Fly hearing", |ui| {
                 ui.add(egui::Slider::new(&mut e.hearing, 2.0..=50.0).suffix(" m"));
@@ -683,7 +736,15 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
                 ui.add(egui::Slider::new(&mut e.strength, 0.0..=5.0).text("× damage"));
             });
         });
-        ui.label(egui::RichText::new("Numbers and toughness apply to the next world generated.").small().weak());
+        ui.label(
+            egui::RichText::new(
+                "Numbers, length, armed and toughness apply to the next world generated. Armed ones carry a gun or \
+                 javelins. Speeds, sight and hearing go for allies (from the spawn menu) too; toughness and strength \
+                 only for enemies.",
+            )
+            .small()
+            .weak(),
+        );
     });
 }
 

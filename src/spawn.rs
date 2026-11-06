@@ -1,8 +1,10 @@
 //! The spawn menu (Q): pick something and it appears where the crosshair
-//! points, if there's room for it. While the menu is open a wireframe shows
-//! where; right click while playing spawns another of the last thing picked
-//! (unless the javelin is in hand: right click rides it). Spawned things go
-//! with the world, or with the menu's "Remove" button.
+//! points, if there's room for it. Creatures come as enemies or allies, and
+//! walkers and flies with a weapon if one is picked. While the menu is open
+//! a wireframe shows where; right click while playing spawns another of the
+//! last thing picked, and holding it keeps spawning, four a second (unless
+//! the javelin is in hand: right click rides it). Spawned things go with
+//! the world, or with the menu's "Remove" button.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -10,37 +12,52 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 use crate::collision::{CollisionWorld, Obb, closest_segment_box, depenetrate};
 use crate::combat::Weapon;
 use crate::cubes::{self, CubeAssets, PhysicsSet};
-use crate::enemies::{self, EnemyAssets, EnemyRng, EnemySettings, Species};
+use crate::enemies::{self, Brain, CreatureAssets, CreatureRng, EnemySettings, SEGMENT, Side, Species};
 use crate::physics;
 use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
 /// How far away things can be put.
 const REACH: f32 = 60.0;
+/// Holding right click spawns this many a second.
+const REPEAT: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spawnable {
     Cube = 0,
     Walker = 1,
     Fly = 2,
+    Centipede = 3,
 }
 
 impl Spawnable {
-    pub const ALL: [Spawnable; 3] = [Spawnable::Cube, Spawnable::Walker, Spawnable::Fly];
+    pub const ALL: [Spawnable; 4] = [Spawnable::Cube, Spawnable::Walker, Spawnable::Fly, Spawnable::Centipede];
 
     pub fn name(self) -> &'static str {
         match self {
             Spawnable::Cube => "Cube",
             Spawnable::Walker => "Walker",
             Spawnable::Fly => "Fly",
+            Spawnable::Centipede => "Centipede",
         }
     }
 
     pub fn about(self) -> &'static str {
         match self {
             Spawnable::Cube => "a wooden crate: push it, stack it, stand on it",
-            Spawnable::Walker => "sees you, then chases",
-            Spawnable::Fly => "hears you, flies over walls",
+            Spawnable::Walker => "sees what it's after, then chases it",
+            Spawnable::Fly => "hears what's near, flies over walls",
+            Spawnable::Centipede => "a head and its segments: kill one in the middle and it splits in two",
+        }
+    }
+
+    /// The creature it is, if it is one.
+    pub fn species(self) -> Option<Species> {
+        match self {
+            Spawnable::Cube => None,
+            Spawnable::Walker => Some(Species::Walker),
+            Spawnable::Fly => Some(Species::Fly),
+            Spawnable::Centipede => Some(Species::Centipede),
         }
     }
 }
@@ -51,6 +68,11 @@ pub struct SpawnSettings {
     pub chosen: Spawnable,
     /// Side of new cubes, in metres.
     pub cube_size: f32,
+    /// Which side new creatures are on, what walkers and flies carry, and
+    /// how many segments centipedes have.
+    pub side: Side,
+    pub weapon: Weapon,
+    pub length: usize,
     /// Spawn this now (set by the menu).
     pub request: Option<Spawnable>,
     /// Remove everything spawned (set by the menu).
@@ -60,12 +82,23 @@ pub struct SpawnSettings {
     /// Why the last spawn didn't happen, and for how much longer to say so.
     pub note: Option<(String, f32)>,
     /// How many spawned things there are of each kind.
-    pub counts: [usize; 3],
+    pub counts: [usize; 4],
 }
 
 impl Default for SpawnSettings {
     fn default() -> Self {
-        Self { chosen: Spawnable::Cube, cube_size: 1.0, request: None, clear: false, hover: None, note: None, counts: [0; 3] }
+        Self {
+            chosen: Spawnable::Cube,
+            cube_size: 1.0,
+            side: Side::Enemy,
+            weapon: Weapon::Empty,
+            length: enemies::LENGTH,
+            request: None,
+            clear: false,
+            hover: None,
+            note: None,
+            counts: [0; 4],
+        }
     }
 }
 
@@ -81,31 +114,44 @@ impl Plugin for SpawnPlugin {
     }
 }
 
-/// Number keys spawn while the menu is open, right click while it isn't
-/// (and the javelin isn't in hand).
+/// Number keys spawn while the menu is open; right click while it isn't
+/// (and the javelin isn't in hand), again and again while it's held.
+#[allow(clippy::too_many_arguments)]
 fn keys(
+    time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     cursor: Single<&CursorOptions>,
     game: Res<GameState>,
     player_settings: Res<PlayerSettings>,
     mut settings: ResMut<SpawnSettings>,
+    mut wait: Local<f32>,
 ) {
     if !game.playing() {
         return;
     }
+    let digits = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4];
     if game.spawn_menu {
-        for (key, kind) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3].into_iter().zip(Spawnable::ALL) {
+        for (key, kind) in digits.into_iter().zip(Spawnable::ALL) {
             if keys.just_pressed(key) {
                 settings.chosen = kind;
                 settings.request = Some(kind);
             }
         }
-    } else if mouse.just_pressed(MouseButton::Right)
+    }
+    let held = !game.spawn_menu
+        && mouse.pressed(MouseButton::Right)
         && cursor.grab_mode != CursorGrabMode::None
-        && player_settings.weapon != Weapon::Javelin
-    {
+        && player_settings.weapon != Weapon::Javelin;
+    if !held {
+        // The next click spawns at once.
+        *wait = 0.0;
+        return;
+    }
+    *wait -= time.delta_secs();
+    if *wait <= 0.0 {
         settings.request = Some(settings.chosen);
+        *wait = (*wait + 1.0 / REPEAT).max(0.0);
     }
 }
 
@@ -158,12 +204,14 @@ pub fn place(
                 (clear && current.is_open_space(pos, world) && !physics::overlaps(world, &obb, &mut scratch)).then_some((pos, rot))
             })
         }
-        Spawnable::Walker | Spawnable::Fly => {
-            let half = if kind == Spawnable::Walker { HALF } else { 0.0 };
-            let base = if kind == Spawnable::Walker && normal.y > 0.5 {
+        Spawnable::Walker | Spawnable::Fly | Spawnable::Centipede => {
+            // Centipedes' heads walk like walkers.
+            let walks = kind != Spawnable::Fly;
+            let half = if walks { HALF } else { 0.0 };
+            let base = if walks && normal.y > 0.5 {
                 point + Vec3::Y * (HALF + RADIUS + 0.05)
             } else {
-                point + normal * (RADIUS + if kind == Spawnable::Fly { 0.4 } else { 0.1 })
+                point + normal * (RADIUS + if walks { 0.1 } else { 0.4 })
             };
             tries(base, 0.3).find_map(|pos| {
                 let mut moved = pos;
@@ -185,12 +233,12 @@ fn spawn(
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
     cube_assets: Option<Res<CubeAssets>>,
-    enemy_assets: Option<Res<EnemyAssets>>,
+    creature_assets: Option<Res<CreatureAssets>>,
     enemy_settings: Res<EnemySettings>,
-    mut rng: ResMut<EnemyRng>,
+    mut rng: ResMut<CreatureRng>,
     spawned: Query<(Entity, &Spawned)>,
 ) {
-    let mut counts = [0; 3];
+    let mut counts = [0; 4];
     for (_, s) in &spawned {
         counts[s.0 as usize] += 1;
     }
@@ -207,17 +255,21 @@ fn spawn(
         }
     }
     let Some(kind) = settings.request.take() else { return };
-    let (Some(current), Some(cube_assets), Some(enemy_assets)) = (current, cube_assets, enemy_assets) else { return };
+    let (Some(current), Some(cube_assets), Some(creature_assets)) = (current, cube_assets, creature_assets) else { return };
     let target = aim(&mut world, &player);
     let Some((pos, rot)) = place(kind, settings.cube_size, target, &mut world, &player, &current) else {
         settings.note = Some(("No room there".to_string(), 2.0));
         return;
     };
-    let toughness = enemy_settings.toughness;
-    let entity = match kind {
-        Spawnable::Cube => cubes::spawn(&mut commands, &cube_assets, pos, rot, settings.cube_size),
-        Spawnable::Walker => enemies::spawn(&mut commands, &enemy_assets, Species::Walker, pos, toughness, &mut rng.0),
-        Spawnable::Fly => enemies::spawn(&mut commands, &enemy_assets, Species::Fly, pos, toughness, &mut rng.0),
+    let entity = match kind.species() {
+        None => cubes::spawn(&mut commands, &cube_assets, pos, rot, settings.cube_size),
+        Some(species) => {
+            // Allies are as they are; the settings toughen enemies.
+            let toughness = if settings.side == Side::Enemy { enemy_settings.toughness } else { 1.0 };
+            let brain = Brain::new(species, pos, toughness, &mut rng.0).with_side(settings.side);
+            let brain = brain.with_weapon(settings.weapon).with_length(settings.length);
+            enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
+        }
     };
     commands.entity(entity).insert(Spawned(kind));
     settings.note = None;
@@ -254,6 +306,13 @@ fn preview(
             }
             Spawnable::Fly => {
                 gizmos.sphere(Isometry3d::from_translation(pos), 0.45, good);
+            }
+            Spawnable::Centipede => {
+                // Its head, on the floor, and the coil of its body round it.
+                let floor = pos - Vec3::Y * (HALF + RADIUS);
+                gizmos.sphere(Isometry3d::from_translation(floor + Vec3::Y * SEGMENT), SEGMENT, good);
+                let coil = Isometry3d::new(floor + Vec3::Y * 0.02, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+                gizmos.circle(coil, 0.9, good);
             }
         },
         None => gizmos.cross(Isometry3d::from_translation(target.0), 0.3, Color::srgb(1.0, 0.35, 0.3)),

@@ -1,11 +1,14 @@
-//! 3D models standing in for the sprites: the enemies and the weapons,
+//! 3D models standing in for the sprites: the creatures and the weapons,
 //! switched on and off with M or the switch in the menu. They're built in
-//! code from a few flat-shaded primitives in the sprites' colours and
-//! animated by moving their parts. Walkers walk, reach out when they give
-//! chase and swing when they hit; flies spin their rings and keep an eye on
-//! you; the gun bobs, kicks and flashes; the javelin is held up at the side,
-//! and out ahead while riding one. Shot, they flash; killed, they fly apart.
-//! Javelins in flight or stuck in things are always models.
+//! code from a few flat-shaded primitives in the sprites' colours (red for
+//! enemies, blue for allies) and animated by moving their parts. Walkers
+//! walk, reach out when they give chase and swing when they hit; flies spin
+//! their rings and keep an eye on what they're after; centipedes' segments
+//! follow the head, their legs rippling down the body; the gun bobs, kicks
+//! and flashes; the javelin is held up at the side, and out ahead while
+//! riding one. Shot, they flash; killed, they fly apart. Javelins in flight
+//! or stuck in things are always models, and so are the weapons creatures
+//! carry: in a walker's hand (raised at what it shoots at), under a fly.
 //!
 //! In third person the player is a walker too, in the grey of the gun
 //! sprite's hand and holding the weapon. It stands about, walks and runs,
@@ -22,7 +25,7 @@ use bevy::prelude::*;
 use crate::build::MeshBuf;
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
-use crate::enemies::{Enemy, EnemySprite, Species};
+use crate::enemies::{Brain, COLORS, Creature, CreatureSprite, SEGMENT, Side, Species};
 use crate::javelin::{LEAD, Quiver};
 use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, RADIUS};
 use crate::{GameState, MainCamera, PlayerSettings};
@@ -33,7 +36,7 @@ impl Plugin for ModelPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, load).add_systems(PostStartup, (spawn_gun, spawn_javelin, spawn_avatar)).add_systems(
             Update,
-            (rig_new_enemies, switch, animate_enemies, animate_gun, animate_javelin, animate_avatar)
+            (rig_new_creatures, switch, hold_weapons, animate_creatures, animate_gun, animate_javelin, animate_avatar)
                 .chain()
                 .after(crate::cubes::PhysicsSet)
                 .after(WeaponSet),
@@ -213,9 +216,10 @@ fn srgb(r: u8, g: u8, b: u8) -> Color {
     Color::srgb_u8(r, g, b)
 }
 
-/// The sprites' red.
-fn red() -> Color {
-    srgb(226, 64, 70)
+/// The colour of a side's creatures, as their sprites'.
+fn side_color(side: Side) -> Color {
+    let [r, g, b] = COLORS[side as usize];
+    srgb(r, g, b)
 }
 
 /// The grey of the hand holding the gun sprite: the player's colour.
@@ -269,18 +273,30 @@ const WALKER_JOINTS: [(Option<usize>, Vec3); walker::COUNT] = [
 const FLY_JOINTS: [(Option<usize>, Vec3); fly::COUNT] =
     [(None, Vec3::ZERO), (Some(fly::CORE), Vec3::new(0.0, 0.0, -0.15)), (None, Vec3::ZERO), (None, Vec3::ZERO)];
 
+/// Centipede parts, in the order of [`ModelAssets::centipede`]: each segment
+/// has a body (the first a head, with eyes) and a leg each side.
+mod centipede {
+    pub const HEAD: usize = 0;
+    pub const EYES: usize = 1;
+    pub const BODY: usize = 2;
+    pub const LEG: usize = 3;
+    pub const COUNT: usize = 4;
+}
+
 #[derive(Resource)]
 struct ModelAssets {
-    walker: Vec<Handle<Mesh>>,
-    fly: Vec<Handle<Mesh>>,
+    /// Per side.
+    walker: [Vec<Handle<Mesh>>; 2],
+    fly: [Vec<Handle<Mesh>>; 2],
+    centipede: [Vec<Handle<Mesh>>; 2],
     /// The player's body: a walker in grey.
     player: Vec<Handle<Mesh>>,
     skin: Handle<StandardMaterial>,
     /// The muzzle flash of the gun in hand, which shows from any side.
     burst: Handle<Mesh>,
-    /// Lit, coloured by the meshes, glowing a little so they show in the
-    /// dark like the sprites do.
-    body: Handle<StandardMaterial>,
+    /// Per side: lit, coloured by the meshes, glowing a little so they show
+    /// in the dark like the sprites do.
+    body: [Handle<StandardMaterial>; 2],
     /// Eyes: always bright.
     glow: Handle<StandardMaterial>,
     /// Flashing after being shot.
@@ -327,16 +343,41 @@ fn walker_meshes(skin: Color) -> Vec<Mesh> {
     parts.into_iter().map(Shape::mesh).collect()
 }
 
-fn fly_meshes() -> Vec<Mesh> {
-    let red = red();
+fn fly_meshes(skin: Color) -> Vec<Mesh> {
     let mut parts: Vec<Shape> = (0..fly::COUNT).map(|_| Shape::default()).collect();
     let core = &mut parts[fly::CORE];
-    core.ball(Vec3::ZERO, Vec3::splat(0.17), 1, red);
-    core.tube(Vec3::new(0.0, 0.15, 0.0), Vec3::new(0.0, 0.3, 0.02), (0.02, 0.014), 5, red);
-    core.ball(Vec3::new(0.0, 0.32, 0.025), Vec3::splat(0.035), 0, red);
+    core.ball(Vec3::ZERO, Vec3::splat(0.17), 1, skin);
+    core.tube(Vec3::new(0.0, 0.15, 0.0), Vec3::new(0.0, 0.3, 0.02), (0.02, 0.014), 5, skin);
+    core.ball(Vec3::new(0.0, 0.32, 0.025), Vec3::splat(0.035), 0, skin);
     parts[fly::PUPIL].ball(Vec3::ZERO, Vec3::new(0.075, 0.075, 0.035), 1, Color::WHITE);
-    parts[fly::RINGS[0]].ring(Vec3::ZERO, Quat::IDENTITY, (0.36, 0.028), (24, 5), red);
-    parts[fly::RINGS[1]].ring(Vec3::ZERO, Quat::IDENTITY, (0.26, 0.022), (20, 5), red);
+    parts[fly::RINGS[0]].ring(Vec3::ZERO, Quat::IDENTITY, (0.36, 0.028), (24, 5), skin);
+    parts[fly::RINGS[1]].ring(Vec3::ZERO, Quat::IDENTITY, (0.26, 0.022), (20, 5), skin);
+    parts.into_iter().map(Shape::mesh).collect()
+}
+
+/// A centipede's parts, facing -z, the middle of a segment at the origin
+/// ([`SEGMENT`] off the floor): a head with jaws and feelers, its eyes, a
+/// segment with a ridge along its back, and a leg reaching out to +x and
+/// down to the floor (turned about for the other side).
+fn centipede_meshes(skin: Color) -> Vec<Mesh> {
+    let dark = skin.darker(0.12);
+    let mut parts: Vec<Shape> = (0..centipede::COUNT).map(|_| Shape::default()).collect();
+    parts[centipede::HEAD].ball(Vec3::new(0.0, 0.0, -0.02), Vec3::new(0.25, 0.19, 0.27), 1, skin);
+    for x in [-1.0, 1.0] {
+        let head = &mut parts[centipede::HEAD];
+        head.tube(Vec3::new(0.11 * x, -0.07, -0.2), Vec3::new(0.12 * x, -0.09, -0.33), (0.03, 0.025), 5, dark);
+        head.tube(Vec3::new(0.12 * x, -0.09, -0.33), Vec3::new(0.04 * x, -0.1, -0.42), (0.025, 0.01), 5, dark);
+        head.tube(Vec3::new(0.08 * x, 0.14, -0.16), Vec3::new(0.2 * x, 0.42, -0.42), (0.015, 0.008), 4, skin);
+        parts[centipede::EYES].ball(Vec3::new(0.11 * x, 0.07, -0.22), Vec3::new(0.05, 0.05, 0.035), 1, Color::WHITE);
+    }
+    let body = &mut parts[centipede::BODY];
+    body.ball(Vec3::ZERO, Vec3::new(0.27, 0.2, 0.3), 1, skin);
+    body.ball(Vec3::new(0.0, 0.12, 0.0), Vec3::new(0.13, 0.1, 0.24), 1, dark);
+    let leg = &mut parts[centipede::LEG];
+    let knee = Vec3::new(0.38, 0.08, 0.0);
+    leg.tube(Vec3::new(0.18, 0.0, 0.0), knee, (0.035, 0.03), 5, dark);
+    leg.ball(knee, Vec3::splat(0.035), 0, dark);
+    leg.tube(knee, Vec3::new(0.46, -SEGMENT + 0.01, 0.0), (0.03, 0.015), 5, dark);
     parts.into_iter().map(Shape::mesh).collect()
 }
 
@@ -454,8 +495,9 @@ fn burst_mesh() -> Mesh {
 
 fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let mut add = |m: Mesh| meshes.add(m);
-    let walker = walker_meshes(red()).into_iter().map(&mut add).collect();
-    let fly = fly_meshes().into_iter().map(&mut add).collect();
+    let builds: [fn(Color) -> Vec<Mesh>; 3] = [walker_meshes, fly_meshes, centipede_meshes];
+    let [walker, fly, centipede] =
+        builds.map(|build| Side::ALL.map(|side| build(side_color(side)).into_iter().map(&mut add).collect::<Vec<_>>()));
     let player = walker_meshes(grey()).into_iter().map(&mut add).collect();
     let gun = gun_meshes().map(&mut add);
     let burst = add(burst_mesh());
@@ -474,6 +516,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     commands.insert_resource(ModelAssets {
         walker,
         fly,
+        centipede,
         player,
         skin: materials.add(StandardMaterial {
             perceptual_roughness: 0.85,
@@ -482,11 +525,8 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
             ..default()
         }),
         burst,
-        body: materials.add(StandardMaterial {
-            perceptual_roughness: 0.85,
-            reflectance: 0.15,
-            emissive: LinearRgba::rgb(0.25, 0.03, 0.035),
-            ..default()
+        body: [LinearRgba::rgb(0.25, 0.03, 0.035), LinearRgba::rgb(0.035, 0.11, 0.28)].map(|emissive| {
+            materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, emissive, ..default() })
         }),
         glow: materials.add(StandardMaterial { base_color: srgb(255, 214, 96), unlit: true, ..default() }),
         hurt: materials.add(StandardMaterial { emissive: LinearRgba::rgb(6.0, 2.4, 2.2), ..default() }),
@@ -506,14 +546,14 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
 }
 
 // ---------------------------------------------------------------------------
-// Enemies
+// Creatures
 
-/// The model of an [`Enemy`] (on the enemy's entity).
+/// The model of a [`Creature`] (on the creature's entity).
 #[derive(Component)]
 pub struct Rig {
     root: Entity,
     parts: Vec<Entity>,
-    /// Through the walk cycle.
+    /// Through the walk cycle (a centipede's legs).
     phase: f32,
     /// How much it's chasing (eased).
     hunt: f32,
@@ -523,38 +563,124 @@ pub struct Rig {
     scatter: Vec<(Vec3, Vec3)>,
     /// Where the fly's eye looks.
     gaze: Quat,
+    /// What an armed one holds.
+    held: Option<Held>,
+    /// A centipede's segments.
+    segments: Vec<SegmentRig>,
 }
 
 #[derive(Component)]
 struct RigRoot;
 
+/// A part of a model that moves (a centipede's segment has no mesh of its
+/// own, just its parts).
 #[derive(Component)]
 struct Part;
 
-/// Give every new enemy its model, hidden or shown as the switch says.
-fn rig_new_enemies(
+/// What an armed creature holds and how far it's raised (eased): the
+/// weapon in a walker model's hand, and one beside the sprite in its place.
+/// A fly's hangs under it, with either.
+struct Held {
+    model: Option<Entity>,
+    sprite: Entity,
+    raise: f32,
+}
+
+/// For the sprites, what a walker holds beside them.
+#[derive(Component)]
+struct SpriteWeapon;
+
+/// One of a centipede's segments: where it is, its body (or head, and
+/// eyes), its legs (right and left) and whether it's flashing.
+struct SegmentRig {
+    root: Entity,
+    body: Entity,
+    eyes: Option<Entity>,
+    legs: [Entity; 2],
+    flashing: bool,
+}
+
+/// Parts that always glow.
+fn glows(species: Species, k: usize) -> bool {
+    matches!((species, k), (Species::Walker, walker::EYES) | (Species::Fly, fly::PUPIL))
+}
+
+/// A weapon to hold as a child of `parent`: the gun (its grip at the
+/// origin, the barrel along -z) or a javelin (likewise).
+fn weapon_model(commands: &mut Commands, assets: &ModelAssets, weapon: Weapon, parent: Entity) -> Entity {
+    let root = commands.spawn((Transform::default(), Visibility::Inherited, ChildOf(parent))).id();
+    let parts: Vec<(&Handle<Mesh>, &Handle<StandardMaterial>)> = match weapon {
+        Weapon::Gun => vec![(&assets.gun[0], &assets.metal), (&assets.gun[1], &assets.metal), (&assets.gun[2], &assets.glow)],
+        Weapon::Javelin => vec![(&assets.javelin.mesh, &assets.javelin.material)],
+        Weapon::Empty => Vec::new(),
+    };
+    for (mesh, material) in parts {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(root)));
+    }
+    root
+}
+
+/// A centipede's segment (the head, if `head`) as a child of `parent`.
+fn centipede_segment(commands: &mut Commands, assets: &ModelAssets, side: Side, head: bool, parent: Entity) -> SegmentRig {
+    use centipede::*;
+    let (meshes, skin) = (&assets.centipede[side as usize], &assets.body[side as usize]);
+    let root = commands.spawn((Part, Transform::default(), Visibility::Inherited, ChildOf(parent))).id();
+    let mut part = |mesh: usize, material: &Handle<StandardMaterial>| {
+        let look = (Mesh3d(meshes[mesh].clone()), MeshMaterial3d(material.clone()));
+        commands.spawn((Part, look, Transform::default(), ChildOf(root))).id()
+    };
+    let body = part(if head { HEAD } else { BODY }, skin);
+    let eyes = head.then(|| part(EYES, &assets.glow));
+    let legs = [part(LEG, skin), part(LEG, skin)];
+    SegmentRig { root, body, eyes, legs, flashing: false }
+}
+
+/// Give every new creature its model, hidden or shown as the switch says,
+/// and an armed one its weapon.
+fn rig_new_creatures(
     mut commands: Commands,
     assets: Option<Res<ModelAssets>>,
     game: Res<GameState>,
-    enemies: Query<(Entity, &Enemy), Added<Enemy>>,
+    creatures: Query<(Entity, &Creature), Added<Creature>>,
 ) {
     let Some(assets) = assets else { return };
-    for (entity, enemy) in &enemies {
-        let (meshes, joints): (&[Handle<Mesh>], &Joints) = match enemy.brain.species {
-            Species::Walker => (&assets.walker, &WALKER_JOINTS),
-            Species::Fly => (&assets.fly, &FLY_JOINTS),
-        };
+    for (entity, c) in &creatures {
+        let b = &c.brain;
+        let side = b.side as usize;
         let (sprite, model) = looks(game.models);
-        commands.entity(enemy.sprite).insert(sprite);
-        let root = commands.spawn((RigRoot, Transform::default(), model, ChildOf(entity))).id();
-        let mut parts: Vec<Entity> = Vec::with_capacity(meshes.len());
-        for (k, (parent, at)) in joints.iter().enumerate() {
-            let glows = matches!((enemy.brain.species, k), (Species::Walker, walker::EYES) | (Species::Fly, fly::PUPIL));
-            let material = if glows { assets.glow.clone() } else { assets.body.clone() };
-            let parent = parent.map_or(root, |p| parts[p]);
-            let part = (Part, Mesh3d(meshes[k].clone()), MeshMaterial3d(material), Transform::from_translation(*at), ChildOf(parent));
-            parts.push(commands.spawn(part).id());
+        for &s in &c.sprites {
+            commands.entity(s).insert(sprite);
         }
+        let root = commands.spawn((RigRoot, Transform::default(), model, ChildOf(entity))).id();
+        let mut parts: Vec<Entity> = Vec::new();
+        let mut segments = Vec::new();
+        match b.species {
+            Species::Centipede => {
+                let mut segment = |k: usize| centipede_segment(&mut commands, &assets, b.side, k == 0, root);
+                segments = (0..b.segments.len()).map(&mut segment).collect();
+            }
+            species => {
+                let (meshes, joints): (&[Handle<Mesh>], &Joints) = match species {
+                    Species::Walker => (&assets.walker[side], &WALKER_JOINTS),
+                    _ => (&assets.fly[side], &FLY_JOINTS),
+                };
+                for (k, (parent, at)) in joints.iter().enumerate() {
+                    let material = if glows(species, k) { assets.glow.clone() } else { assets.body[side].clone() };
+                    let parent = parent.map_or(root, |p| parts[p]);
+                    let look = (Mesh3d(meshes[k].clone()), MeshMaterial3d(material));
+                    parts.push(commands.spawn((Part, look, Transform::from_translation(*at), ChildOf(parent))).id());
+                }
+            }
+        }
+        let held = b.armed().then(|| {
+            let beside = weapon_model(&mut commands, &assets, b.weapon, entity);
+            let walker = b.species == Species::Walker;
+            if walker {
+                commands.entity(beside).insert((SpriteWeapon, sprite));
+            }
+            let model = walker.then(|| weapon_model(&mut commands, &assets, b.weapon, parts[walker::FOREARMS[1]]));
+            Held { model, sprite: beside, raise: 0.0 }
+        });
         // Scattering when killed: outwards and up, tumbling, from a hash
         // of the entity so each one comes apart its own way.
         let mut seed = entity.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -567,7 +693,8 @@ fn rig_new_enemies(
             .map(|_| (Vec3::new(rand(), 0.6 + 0.5 * rand().abs(), rand()) * 2.2, Vec3::new(rand(), rand(), rand()) * 9.0))
             .collect();
         let time = rand().abs() * 10.0;
-        let rig = Rig { root, parts, phase: 0.0, hunt: 0.0, time, flashing: false, scatter, gaze: Quat::IDENTITY };
+        let (phase, hunt, gaze) = (0.0, 0.0, Quat::IDENTITY);
+        let rig = Rig { root, parts, phase, hunt, time, flashing: false, scatter, gaze, held, segments };
         commands.entity(entity).insert(rig);
     }
 }
@@ -578,11 +705,12 @@ fn looks(models: bool) -> (Visibility, Visibility) {
 }
 
 /// Sprites or models, as the switch says.
+#[allow(clippy::type_complexity)]
 fn switch(
     game: Res<GameState>,
     mut was: Local<Option<bool>>,
-    mut sprites: Query<&mut Visibility, (With<EnemySprite>, Without<RigRoot>)>,
-    mut roots: Query<&mut Visibility, (With<RigRoot>, Without<EnemySprite>)>,
+    mut sprites: Query<&mut Visibility, (Or<(With<CreatureSprite>, With<SpriteWeapon>)>, Without<RigRoot>)>,
+    mut roots: Query<&mut Visibility, (With<RigRoot>, Without<CreatureSprite>, Without<SpriteWeapon>)>,
 ) {
     if *was == Some(game.models) {
         return;
@@ -602,49 +730,169 @@ fn turn(x: f32, y: f32, z: f32) -> Quat {
     Quat::from_euler(EulerRot::ZYX, z, y, x)
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn animate_enemies(
+/// Turned to look along `dir`, level (no roll).
+fn facing(dir: Vec3) -> Quat {
+    let dir = dir.normalize_or(Vec3::NEG_Z);
+    Quat::from_rotation_y((-dir.x).atan2(-dir.z)) * Quat::from_rotation_x(dir.y.clamp(-1.0, 1.0).asin())
+}
+
+/// A shot's kick, `t` seconds after it: sharp, then easing back (1 to 0).
+fn kick(t: f32) -> f32 {
+    if t < 0.03 { t / 0.03 } else { (-(t - 0.03) / 0.08).exp() }
+}
+
+/// Where a weapon sits on a walker's forearm (raised by `raise`): the gun's
+/// grip in the fist, its barrel along the arm; the javelin held up past the
+/// arm, coming round to point along it as it's raised. Tiny unless `shown`.
+fn hand_grip(weapon: Weapon, raise: f32, shown: bool) -> Transform {
+    let (rotation, scale) = match weapon {
+        Weapon::Gun => (Quat::from_rotation_x(-FRAC_PI_2), HAND_GUN),
+        _ => (Quat::from_rotation_x(SPEAR_UP).slerp(Quat::from_rotation_x(-FRAC_PI_2), raise), 1.0),
+    };
+    Transform { translation: HAND_GRIP, rotation, scale: Vec3::splat(if shown { scale } else { 1e-4 }) }
+}
+
+/// Where the right forearm is of a walker standing at `centre` (the middle
+/// of its capsule) facing `yaw`, raising its weapon by `raise` towards
+/// `target`.
+fn walker_forearm(centre: Vec3, yaw: f32, target: Vec3, raise: f32) -> Transform {
+    let root = Transform::from_translation(centre).with_rotation(Quat::from_rotation_y(yaw));
+    let standing = Motion { phase: 0.0, pace: 0.0, air: 0.0, rising: 0.5, flying: false, time: 0.0 };
+    let mut local = part_transforms(&body_pose(&standing));
+    if raise > 0.0 {
+        let shoulder = root.transform_point(globals(&local)[walker::ARMS[1]].translation);
+        let aim = root.rotation.inverse() * (target - shoulder).normalize_or(root.rotation * Vec3::NEG_Z);
+        aim_arm(&mut local, aim, raise);
+    }
+    root.mul_transform(globals(&local)[walker::FOREARMS[1]])
+}
+
+/// Where the muzzle is of the gun a walker standing at `centre`, facing
+/// `yaw`, holds up at `target`: posed standing, which is near enough while
+/// it moves too. For the line along a shot.
+pub fn walker_muzzle(centre: Vec3, yaw: f32, target: Vec3) -> Vec3 {
+    walker_forearm(centre, yaw, target, 1.0).mul_transform(hand_grip(Weapon::Gun, 1.0, true)).transform_point(MUZZLE)
+}
+
+/// Where the hand is of a walker standing at `centre`, facing `yaw`, with
+/// its arm out at `target`: where it throws from.
+pub fn walker_hand(centre: Vec3, yaw: f32, target: Vec3) -> Vec3 {
+    walker_forearm(centre, yaw, target, 1.0).transform_point(HAND_GRIP)
+}
+
+/// Where a fly carries its weapon, from its middle: under it.
+pub const FLY_HOLD: Vec3 = Vec3::new(0.0, -0.26, 0.0);
+
+/// A fly's weapon, under it and pointing at `at` (from the fly): the gun by
+/// its grip, a javelin by its middle. Tiny unless `shown`.
+fn fly_grip(weapon: Weapon, at: Vec3, shown: bool) -> Transform {
+    let rotation = facing(at);
+    let (offset, scale) = match weapon {
+        Weapon::Gun => (Vec3::ZERO, HAND_GUN),
+        _ => (rotation * Vec3::Z * (LEAD * 0.5), 1.0),
+    };
+    Transform { translation: FLY_HOLD + offset, rotation, scale: Vec3::splat(if shown { scale } else { 1e-4 }) }
+}
+
+/// Where the muzzle is of the gun a fly at `pos` points at `target`.
+pub fn fly_muzzle(pos: Vec3, target: Vec3) -> Vec3 {
+    Transform::from_translation(pos).mul_transform(fly_grip(Weapon::Gun, target - pos, true)).transform_point(MUZZLE)
+}
+
+/// What armed creatures hold: raised at what they're aiming at, kicking
+/// with each shot; a javelin gone from the hand for a moment after each
+/// throw. In a walker model's hand; beside the sprite, where the model's
+/// hand would be standing still; under a fly. With either looks, so the
+/// weapons are always about.
+fn hold_weapons(
     time: Res<Time>,
     game: Res<GameState>,
-    player: Res<Player>,
+    mut creatures: Query<(&Creature, &mut Rig)>,
+    mut transforms: Query<&mut Transform>,
+) {
+    // Frozen with the game while paused.
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    for (c, mut rig) in &mut creatures {
+        let b = &c.brain;
+        let Some(held) = &mut rig.held else { continue };
+        let aiming = b.aim.is_some() || (b.weapon == Weapon::Javelin && b.since_attack < 0.4);
+        let rate = if aiming { 20.0 } else { 5.0 };
+        held.raise += ((aiming as u8 as f32) - held.raise) * (1.0 - (-rate * dt).exp());
+        let shown = b.alive() && b.holding();
+        let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::new(0.0, -0.2, -10.0);
+        let target = b.aim.unwrap_or(b.body.pos + ahead) - b.body.pos;
+        if let Some(model) = held.model
+            && let Ok(mut tf) = transforms.get_mut(model)
+        {
+            *tf = hand_grip(b.weapon, held.raise, shown);
+        }
+        if let Ok(mut tf) = transforms.get_mut(held.sprite) {
+            *tf = match b.species {
+                Species::Walker => {
+                    let forearm = walker_forearm(Vec3::ZERO, b.body.yaw, target, held.raise);
+                    forearm.mul_transform(hand_grip(b.weapon, held.raise, shown))
+                }
+                _ => fly_grip(b.weapon, target, shown),
+            };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn animate_creatures(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
     assets: Option<Res<ModelAssets>>,
-    mut enemies: Query<(&Enemy, &mut Rig)>,
+    mut creatures: Query<(&Creature, &mut Rig)>,
     mut roots: Query<&mut Transform, (With<RigRoot>, Without<Part>)>,
-    mut parts: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>), (With<Part>, Without<RigRoot>)>,
+    mut parts: Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
 ) {
     let Some(assets) = assets else { return };
+    // A centipede that came apart loses the segments it lost.
+    for (c, mut rig) in &mut creatures {
+        let keep = c.brain.segments.len();
+        if rig.segments.len() > keep {
+            for segment in rig.segments.drain(keep..) {
+                commands.entity(segment.root).despawn();
+            }
+        }
+    }
     if !game.models {
         return;
     }
     // Frozen with the game while paused.
     let dt = if game.playing() { time.delta_secs() } else { 0.0 };
-    for (enemy, mut rig) in &mut enemies {
+    for (c, mut rig) in &mut creatures {
         let rig = &mut *rig;
-        let b = &enemy.brain;
+        let b = &c.brain;
         rig.time += dt;
         rig.hunt += ((b.hunting() as u8 as f32) - rig.hunt) * (1.0 - (-5.0 * dt).exp());
+        if b.species == Species::Centipede {
+            centipede_pose(rig, b, dt, &assets, &mut parts);
+            continue;
+        }
         let hurt = (b.hurt / 0.18).clamp(0.0, 1.0);
         let flash = b.hurt > 0.0 && b.alive();
         if flash != rig.flashing {
             rig.flashing = flash;
             for (k, &part) in rig.parts.iter().enumerate() {
-                let glows = matches!((b.species, k), (Species::Walker, walker::EYES) | (Species::Fly, fly::PUPIL));
-                if let Ok((_, mut material)) = parts.get_mut(part)
-                    && !glows
+                if let Ok((_, Some(mut material))) = parts.get_mut(part)
+                    && !glows(b.species, k)
                 {
-                    material.0 = if flash { assets.hurt.clone() } else { assets.body.clone() };
+                    material.0 = if flash { assets.hurt.clone() } else { assets.body[b.side as usize].clone() };
                 }
             }
         }
         let joints: &Joints = match b.species {
             Species::Walker => &WALKER_JOINTS,
-            Species::Fly => &FLY_JOINTS,
+            _ => &FLY_JOINTS,
         };
         let mut pose: Vec<Transform> = joints.iter().map(|(_, at)| Transform::from_translation(*at)).collect();
         let mut root = Transform::default();
         match b.species {
-            Species::Walker => walker_pose(rig, enemy, dt, hurt, &mut root, &mut pose),
-            Species::Fly => fly_pose(rig, enemy, player.eye(), dt, hurt, &mut root, &mut pose),
+            Species::Walker => walker_pose(rig, c, dt, hurt, &mut root, &mut pose),
+            _ => fly_pose(rig, b, dt, hurt, &mut root, &mut pose),
         }
         if !b.alive() {
             // Coming apart: each part flies off tumbling and shrinks away.
@@ -668,27 +916,27 @@ fn animate_enemies(
 }
 
 /// Walking, reaching out when hunting, swinging after a hit, recoiling
-/// when shot.
-fn walker_pose(rig: &mut Rig, enemy: &Enemy, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+/// when shot; armed, raising the weapon at what it's aiming at.
+fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
     use walker::*;
-    let b = &enemy.brain;
+    let b = &c.brain;
     let speed = Vec2::new(b.body.vel.x, b.body.vel.z).length();
     // A full stride (two steps) every 1.7 m.
     rig.phase = (rig.phase + speed * dt * TAU / 1.7) % TAU;
     let stride = (speed / 2.8).min(1.0);
-    let (s, c) = rig.phase.sin_cos();
+    let (s, co) = rig.phase.sin_cos();
     let hunt = rig.hunt;
-    let swing = (enemy.swing / 0.35).clamp(0.0, 1.0);
+    let swing = (c.swing / 0.35).clamp(0.0, 1.0);
     let t = rig.time;
     root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.35 * hurt);
-    pose[PELVIS].translation.y += 0.035 * stride * c.abs() - 0.02 * stride;
+    pose[PELVIS].translation.y += 0.035 * stride * co.abs() - 0.02 * stride;
     pose[PELVIS].rotation = turn(0.0, 0.12 * stride * s, 0.04 * stride * s);
     pose[TORSO].rotation = turn(-0.12 - 0.22 * hunt - 0.05 * stride, -0.2 * stride * s, 0.0) * turn(0.02 * (1.6 * t).sin(), 0.0, 0.0);
     pose[HEAD].rotation = turn(0.18 * hunt + 0.05 * (1.1 * t).sin(), 0.0, 0.07 * (0.8 * t).sin());
     for side in 0..2 {
         let sign = if side == 0 { 1.0 } else { -1.0 };
         let leg = sign * s;
-        let forward = sign * c;
+        let forward = sign * co;
         pose[THIGHS[side]].rotation = turn(0.55 * stride * leg, 0.0, 0.0);
         pose[SHINS[side]].rotation = turn(-stride * (0.15 + 0.85 * forward.max(0.0)), 0.0, 0.0);
         // Arms swing against the legs; chasing, they reach out in front; a
@@ -701,22 +949,34 @@ fn walker_pose(rig: &mut Rig, enemy: &Enemy, dt: f32, hurt: f32, root: &mut Tran
         pose[ARMS[side]].rotation = turn(0.0, 0.0, -sign * spread) * turn(pitch, 0.0, 0.0);
         pose[FOREARMS[side]].rotation = turn(0.35 + 0.25 * stride + 0.3 * hunt - 0.3 * swing, 0.0, 0.0);
     }
+    // The weapon up at the target: the gun kicking with each shot, the
+    // javelin drawn back over the shoulder, then following through.
+    let Some(raise) = rig.held.as_ref().map(|h| h.raise).filter(|r| *r > 0.01) else { return };
+    let Ok(local) = <&mut [Transform; COUNT]>::try_from(pose) else { return };
+    let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z * 10.0;
+    let shoulder = b.body.pos + root.transform_point(globals(local)[ARMS[1]].translation);
+    let aim = root.rotation.inverse() * (b.aim.unwrap_or(b.body.pos + ahead) - shoulder).normalize_or(Vec3::NEG_Z);
+    let t = b.since_attack;
+    let swing = match b.weapon {
+        Weapon::Gun => 0.35 * kick(t),
+        _ if t < 0.4 => 0.5 - 0.9 * smoothstep(0.0, 0.3, t),
+        _ => 0.5,
+    };
+    let aim = Quat::from_axis_angle(aim.cross(Vec3::Y).normalize_or(Vec3::X), swing) * aim;
+    aim_arm(local, aim, raise);
 }
 
-/// Bobbing, rings spinning and pulsing, the eye on its target, swelling
-/// when shot.
-fn fly_pose(rig: &mut Rig, enemy: &Enemy, eye: Vec3, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+/// Bobbing, rings spinning and pulsing, the eye on what it's after,
+/// swelling when shot.
+fn fly_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
     use fly::*;
-    let b = &enemy.brain;
     let t = rig.time;
     let hunt = rig.hunt;
     root.translation.y = 0.05 * (2.3 * t).sin();
-    // The eye follows the player when after them, else looks where it goes.
-    let target = if b.hunting() {
-        let d = eye - b.body.pos;
-        Quat::from_rotation_y((-d.x).atan2(-d.z)) * Quat::from_rotation_x(d.y.atan2(Vec2::new(d.x, d.z).length()))
-    } else {
-        Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(b.body.pitch)
+    // The eye follows what it's after, else looks where it goes.
+    let target = match b.focus {
+        Some(at) => facing(at - b.body.pos),
+        None => Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(b.body.pitch),
     };
     rig.gaze = rig.gaze.slerp(target, 1.0 - (-8.0 * dt).exp());
     pose[CORE].rotation = rig.gaze;
@@ -727,6 +987,52 @@ fn fly_pose(rig: &mut Rig, enemy: &Enemy, eye: Vec3, dt: f32, hurt: f32, root: &
     pose[RINGS[1]].rotation = Quat::from_rotation_x(1.3 * spin * t) * Quat::from_rotation_z(0.5);
     pose[RINGS[0]].scale = Vec3::splat(pulse * (1.0 + 0.2 * hurt));
     pose[RINGS[1]].scale = Vec3::splat((2.0 - pulse) * (1.0 + 0.2 * hurt));
+}
+
+/// A centipede: each segment where it is, turned along the body, bobbing
+/// as it goes, its legs rippling from the head down; segments flash and
+/// swell when hit.
+#[allow(clippy::type_complexity)]
+fn centipede_pose(
+    rig: &mut Rig,
+    b: &Brain,
+    dt: f32,
+    assets: &ModelAssets,
+    parts: &mut Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
+) {
+    let speed = Vec2::new(b.body.vel.x, b.body.vel.z).length();
+    rig.phase = (rig.phase + (1.5 + speed) * 6.0 * dt) % (TAU * 100.0);
+    let stride = 0.15 + 0.35 * (speed / 3.0).min(1.0);
+    let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z;
+    let skin = &assets.body[b.side as usize];
+    for (k, (s, seg)) in rig.segments.iter_mut().zip(&b.segments).enumerate() {
+        // Along the body: from the segment behind to the one in front.
+        let front = k.checked_sub(1).map_or(Vec3::ZERO, |j| (b.segments[j].pos - seg.pos).normalize_or_zero());
+        let back = b.segments.get(k + 1).map_or(Vec3::ZERO, |n| (seg.pos - n.pos).normalize_or_zero());
+        let along = (front + back).normalize_or(ahead);
+        let wave = rig.phase - k as f32 * 1.1;
+        let hurt = (seg.hurt / 0.18).clamp(0.0, 1.0);
+        if let Ok((mut tf, _)) = parts.get_mut(s.root) {
+            tf.translation = seg.pos - b.body.pos + Vec3::Y * (0.015 * (2.0 * wave).sin());
+            tf.rotation = facing(along);
+            tf.scale = Vec3::splat(1.0 + 0.25 * hurt);
+        }
+        for (side, &leg) in s.legs.iter().enumerate() {
+            if let Ok((mut tf, _)) = parts.get_mut(leg) {
+                tf.rotation = Quat::from_rotation_y(PI * side as f32 + stride * wave.sin());
+            }
+        }
+        let flash = seg.hurt > 0.0;
+        if flash != s.flashing {
+            s.flashing = flash;
+            for part in [s.body, s.legs[0], s.legs[1]] {
+                if let Ok((_, Some(mut material))) = parts.get_mut(part) {
+                    material.0 = if flash { assets.hurt.clone() } else { skin.clone() };
+                }
+            }
+        }
+        let _ = s.eyes;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,15 +1607,7 @@ fn aim_arm(local: &mut [Transform; walker::COUNT], aim: Vec3, w: f32) {
 /// For the line along a shot.
 pub fn avatar_muzzle(player: &Player, target: Vec3) -> Vec3 {
     let feet = player.pos - Vec3::Y * if player.mode == MoveMode::Walk { FLOOR } else { EYE + FLOOR };
-    let rot = Quat::from_rotation_y(player.heading);
-    let root = Transform::from_translation(feet + Vec3::Y * FLOOR).with_rotation(rot);
-    let standing = Motion { phase: 0.0, pace: 0.0, air: 0.0, rising: 0.5, flying: false, time: 0.0 };
-    let mut local = part_transforms(&body_pose(&standing));
-    let shoulder = root.transform_point(globals(&local)[walker::ARMS[1]].translation);
-    let aim = rot.inverse() * (target - shoulder).normalize_or(player.look_rotation() * Vec3::NEG_Z);
-    aim_arm(&mut local, aim, 1.0);
-    let grip = Transform { translation: HAND_GRIP, rotation: Quat::from_rotation_x(-FRAC_PI_2), scale: Vec3::splat(HAND_GUN) };
-    root.mul_transform(globals(&local)[walker::FOREARMS[1]]).mul_transform(grip).transform_point(MUZZLE)
+    walker_muzzle(feet + Vec3::Y * FLOOR, player.heading, target)
 }
 
 fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
