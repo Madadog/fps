@@ -10,7 +10,13 @@
 //! With the surfboard on, holding Ctrl rides it: it floats over the ground
 //! on a springy hover, fast and gliding with little friction, and looking up
 //! or down while going forwards lifts or lowers it a little. Jumping again
-//! in mid-air (on the board or not) dashes the way the body faces.
+//! in mid-air (on the board or not) dashes: the way the body faces, where
+//! the camera looks or where the keys point, as set ([`DashMode`]).
+//!
+//! Holding on to a javelin (right click, see [`crate::javelin`]) pulls the
+//! body along the javelin's arc, as fast as it was thrown and speeding up or
+//! slowing down from there; letting go, it flies on with that speed, keeping
+//! it through the air until it lands.
 
 use std::f32::consts::{PI, TAU};
 
@@ -18,6 +24,7 @@ use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 
 use crate::collision::{CollisionWorld, Contact, depenetrate};
+use crate::javelin::{Flight, LEAD};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
 
 /// Collision radius of the player (capsule when walking, sphere otherwise).
@@ -59,6 +66,77 @@ const LIFT_RATE: f32 = 4.0;
 /// the body, so never from inside a wall).
 const HOVER_RAYS: [Vec2; 5] =
     [Vec2::ZERO, Vec2::new(0.0, -0.3), Vec2::new(0.0, 0.3), Vec2::new(-0.2, 0.0), Vec2::new(0.2, 0.0)];
+/// Riding a javelin, falling this far behind where it pulls (something in
+/// the way) lets go of it.
+const LAG: f32 = 0.75;
+
+/// Which way the mid-air dash goes (it comes with the surfboard).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DashMode {
+    /// No dash: jumping again in mid-air does nothing.
+    Off,
+    /// Level, the way the body faces (in first person, where it looks).
+    #[default]
+    Facing,
+    /// Where the camera looks, up and down too.
+    Look,
+    /// Level, the way the movement keys point (ahead if none are held).
+    Keys,
+}
+
+impl DashMode {
+    pub const ALL: [DashMode; 4] = [DashMode::Off, DashMode::Facing, DashMode::Look, DashMode::Keys];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DashMode::Off => "Off",
+            DashMode::Facing => "Facing",
+            DashMode::Look => "Look",
+            DashMode::Keys => "Keys",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            DashMode::Off => "No dash: jumping again in mid-air does nothing",
+            DashMode::Facing => "Level, the way the body faces",
+            DashMode::Look => "Where the camera looks, up and down too",
+            DashMode::Keys => "Level, the way the movement keys point (ahead if none)",
+        }
+    }
+}
+
+/// Riding a javelin (holding right click): the hand on its arc with the tip
+/// [`LEAD`] further along, going at a speed that changes at a steady rate.
+pub struct Sling {
+    pub flight: Flight,
+    /// How far along the arc the hand is (m).
+    pub s: f32,
+    /// How fast it goes along it (m/s), and how quickly that changes (m/s²).
+    pub speed: f32,
+    pub accel: f32,
+    /// From the hand to the middle of the body.
+    pub offset: Vec3,
+}
+
+impl Sling {
+    /// How far the hand can go: the tip at the end of the arc.
+    pub fn end(&self) -> f32 {
+        (self.flight.length() - LEAD).max(0.0)
+    }
+
+    pub fn tip(&self) -> Vec3 {
+        self.flight.at(self.s + LEAD)
+    }
+}
+
+/// How a ride ended, for [`crate::javelin`] to see to the javelin.
+pub struct SlingEnd {
+    pub sling: Sling,
+    /// The tip got to the end of the arc, into whatever is there (else it
+    /// was let go and flies on).
+    pub arrived: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MoveMode {
@@ -136,6 +214,12 @@ pub struct Player {
     hopping: bool,
     /// How hard looking up or down lifts the board (m/s², eased).
     lift: f32,
+    /// Riding a javelin (holding right click), and how the last ride ended
+    /// (for [`crate::javelin`] to pick up).
+    pub sling: Option<Sling>,
+    pub sling_end: Option<SlingEnd>,
+    /// Flung off a javelin: keeping its speed through the air until it lands.
+    pub coast: bool,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -183,6 +267,8 @@ impl Player {
         self.ground_body = None;
         self.dash = 0.0;
         self.hover = None;
+        self.sling = None;
+        self.coast = false;
     }
 
     /// Put the player at `eye`, looking horizontally along `facing`.
@@ -199,6 +285,8 @@ impl Player {
         self.dash = 0.0;
         self.hover = None;
         self.hopping = false;
+        self.sling = None;
+        self.coast = false;
         self.trail.clear();
     }
 }
@@ -282,12 +370,15 @@ pub struct MoveInput {
     pub jump: bool,
     /// Riding the surfboard.
     pub board: bool,
+    /// Holding on to a javelin being ridden.
+    pub sling: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn movement(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
     mut player: ResMut<Player>,
     mut world: ResMut<CollisionWorld>,
     settings: Res<PlayerSettings>,
@@ -326,6 +417,7 @@ fn movement(
         down: keys.pressed(KeyCode::KeyC) || (ctrl && !board),
         jump: keys.just_pressed(KeyCode::Space),
         board,
+        sling: mouse.pressed(MouseButton::Right) && game.aiming(),
     };
     let p = &mut *player;
     step(p, &mut world, &settings, input, dt);
@@ -348,9 +440,13 @@ fn movement(
 
 /// One frame of movement in the player's current mode.
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
-    let MoveInput { dir: input, sprint, up, down, jump, board } = input;
+    let MoveInput { dir: input, sprint, up, down, jump, board, sling: holding } = input;
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
+    if p.sling.is_some() {
+        sling(p, world, holding, dt);
+        return;
+    }
     match p.mode {
         MoveMode::Walk => {
             let yaw = Quat::from_rotation_y(p.yaw);
@@ -361,16 +457,22 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             // Held up by the ground, or by the board's hover.
             let held = p.grounded || (p.riding && p.hover.is_some());
             p.can_dash |= held;
+            p.coast &= !held;
             p.riding = board;
             if !board {
                 (p.hover, p.hopping, p.lift) = (None, false, 0.0);
             }
-            // Jumping again in mid-air: a dash the way the body faces.
-            if settings.surfboard && jump && !held && p.can_dash && p.dash <= 0.0 {
+            // Jumping again in mid-air: a dash, the way the setting says.
+            if settings.surfboard && settings.dash != DashMode::Off && jump && !held && p.can_dash && p.dash <= 0.0 {
                 let facing = if p.third_person { p.heading } else { p.yaw };
+                let ahead = Vec3::new(-facing.sin(), 0.0, -facing.cos());
                 p.dash = settings.dash_time;
-                p.dash_dir = Vec3::new(-facing.sin(), 0.0, -facing.cos());
-                (p.can_dash, p.hopping) = (false, false);
+                p.dash_dir = match settings.dash {
+                    DashMode::Look => p.look_rotation() * Vec3::NEG_Z,
+                    DashMode::Keys => (Quat::from_rotation_y(p.yaw) * Vec3::new(input.x, 0.0, -input.y)).normalize_or(ahead),
+                    DashMode::Off | DashMode::Facing => ahead,
+                };
+                (p.can_dash, p.hopping, p.coast) = (false, false, false);
             }
             if p.dash > 0.0 {
                 // Straight along, gravity and all else on hold.
@@ -389,7 +491,10 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             } else {
                 // Third person steers the body; first person goes where
                 // it's pressed, quickly on the ground and slowly in the air.
-                let horiz = if p.third_person {
+                // Flung off a javelin, it flies on.
+                let horiz = if p.coast {
+                    coast(p, settings, wish, dt)
+                } else if p.third_person {
                     steer(p, settings, wish, dt)
                 } else {
                     p.heading = p.yaw;
@@ -476,7 +581,7 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             p.grounded = false;
             p.ground_body = None;
             p.stuck_time = 0.0;
-            (p.riding, p.hover, p.dash) = (false, None, 0.0);
+            (p.riding, p.hover, p.dash, p.coast) = (false, None, 0.0, false);
             // Seen from behind, facing the way it flies (else where the camera looks).
             let flat = Vec3::new(v.x, 0.0, v.z);
             if !p.third_person {
@@ -562,6 +667,67 @@ fn steer(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3
     let forward = forward + (target - forward).clamp(-rate * dt, rate * dt);
     let side = side.clamp_length_max((side.length() - grip.max(settings.braking) * dt).max(0.0));
     along * forward + side
+}
+
+/// Flung off a javelin, in the air: the horizontal velocity after `dt`. It
+/// keeps going; the keys steer it a little (as hard as third person steers
+/// in the air), never speeding it up beyond where it was going or the wish,
+/// and never braking it. The body turns the way it flies.
+fn coast(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3 {
+    let flat = Vec3::new(p.vel.x, 0.0, p.vel.z);
+    if !p.third_person {
+        (p.heading, p.turn) = (p.yaw, 0.0);
+    } else if flat.length() > 0.5 {
+        turn_towards(p, (-flat.x).atan2(-flat.z), PI / settings.turn_time.max(0.01), dt);
+    } else {
+        p.turn = 0.0;
+    }
+    let steer = wish.normalize_or_zero() * (settings.acceleration * AIR * dt);
+    (flat + steer).clamp_length_max(flat.length().max(wish.length()))
+}
+
+/// Riding a javelin while `held`: the hand goes along its arc, speeding up
+/// (or slowing down) at the ride's rate, and the body follows through the
+/// world, walls and all. It lets go when let go of, when it stalls, when the
+/// body falls behind (something in the way) or when the tip gets to the end
+/// of the arc; either way the body flies on at the speed it had, along the
+/// arc, and keeps it through the air ([`coast`]).
+fn sling(p: &mut Player, world: &mut CollisionWorld, held: bool, dt: f32) {
+    let Some(mut sl) = p.sling.take() else { return };
+    (p.grounded, p.ground_body, p.hover, p.riding, p.dash, p.stuck_time) = (false, None, None, false, 0.0, 0.0);
+    let mut arrived = false;
+    let mut done = !held;
+    if held {
+        sl.speed = (sl.speed + sl.accel * dt).max(0.0);
+        sl.s = (sl.s + sl.speed * dt).min(sl.end());
+        let target = sl.flight.at(sl.s) + sl.offset;
+        if p.mode == MoveMode::Noclip {
+            p.pos = target;
+        } else {
+            let half = if p.mode == MoveMode::Walk { HALF } else { 0.0 };
+            let pull = (target - p.pos) / dt;
+            let mut v = pull;
+            p.contacts.clear();
+            move_body(world, p, &mut v, dt, half, pull);
+        }
+        arrived = sl.s >= sl.end();
+        done = arrived || sl.speed <= 0.0 || p.pos.distance(target) > LAG;
+    }
+    let along = sl.flight.direction(sl.s);
+    p.vel = along * sl.speed;
+    let flat = Vec3::new(along.x, 0.0, along.z);
+    if !p.third_person {
+        p.heading = p.yaw;
+    } else if flat.length() > 0.1 {
+        p.heading = (-flat.x).atan2(-flat.z);
+    }
+    p.turn = 0.0;
+    if done {
+        p.coast = true;
+        p.sling_end = Some(SlingEnd { sling: sl, arrived });
+    } else {
+        p.sling = Some(sl);
+    }
 }
 
 /// On the surfboard: the velocity after `dt` (and whether it jumped), given
@@ -1251,6 +1417,127 @@ mod tests {
         hold(&mut p, &mut world, &plain, MoveInput::default(), 12);
         hold(&mut p, &mut world, &plain, jump, 1);
         assert_eq!(p.dash, 0.0);
+    }
+
+    #[test]
+    fn the_dash_goes_the_way_it_is_set_to() {
+        // Look: where the camera looks, up and down too. Keys: level, the way
+        // the keys point (here, right of the view). Off: no dash at all.
+        let mut world = floor_world(None);
+        for dash in [DashMode::Look, DashMode::Keys, DashMode::Off] {
+            let settings = PlayerSettings { dash, ..surfing() };
+            let mut p = third_person_at(&mut world, 0.0, 0.0);
+            (p.third_person, p.yaw, p.pitch) = (false, 0.3, 0.4);
+            hold(&mut p, &mut world, &settings, MoveInput { up: true, jump: true, ..default() }, 1);
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 12);
+            let start = p.pos;
+            hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::X, up: true, jump: true, ..default() }, 1);
+            let want = match dash {
+                DashMode::Look => p.look_rotation() * Vec3::NEG_Z,
+                DashMode::Keys => Quat::from_rotation_y(0.3) * Vec3::X,
+                _ => {
+                    assert_eq!(p.dash, 0.0, "dashed with the dash off");
+                    continue;
+                }
+            };
+            assert!(p.dash > 0.0 && p.dash_dir.distance(want) < 1e-4, "{dash:?}: dashing {} along {}", p.dash, p.dash_dir);
+            while p.dash > 0.0 {
+                hold(&mut p, &mut world, &settings, MoveInput::default(), 1);
+            }
+            let moved = p.pos - start;
+            assert!(moved.normalize().distance(want) < 0.01, "{dash:?}: dashed {moved}, not along {want}");
+        }
+    }
+
+    /// Someone standing at `(x, z)` on `world` in first person, riding a
+    /// javelin thrown from the eye along `dir` at `speed` (falling at
+    /// 12 m/s²), its speed changing at `accel`.
+    fn riding_javelin(world: &mut CollisionWorld, x: f32, z: f32, dir: Vec3, speed: f32, accel: f32) -> Player {
+        let mut p = third_person_at(world, x, z);
+        p.third_person = false;
+        let eye = p.eye();
+        let throw = crate::javelin::Throw { origin: eye, vel: dir.normalize() * speed, gravity: 12.0 };
+        let flight = Flight::new(world, throw, -50.0);
+        p.sling = Some(Sling { flight, s: 0.0, speed, accel, offset: p.pos - eye });
+        p
+    }
+
+    #[test]
+    fn riding_a_javelin_keeps_to_its_arc() {
+        // Thrown up and ahead over open ground: the eye keeps to the arc, as
+        // far along it as the speed (changing at its rate) has taken it.
+        let mut world = floor_world(None);
+        let settings = PlayerSettings::default();
+        let ride = MoveInput { sling: true, ..default() };
+        for accel in [0.0, 8.0, -5.0] {
+            let mut p = riding_javelin(&mut world, 0.0, 0.0, Vec3::new(0.0, 0.6, -1.0), 20.0, accel);
+            for k in 1..=40 {
+                step(&mut p, &mut world, &settings, ride, DT);
+                let sl = p.sling.as_ref().expect("still riding");
+                let k = k as f32;
+                let want = 20.0 * k * DT + accel * DT * DT * k * (k + 1.0) / 2.0;
+                assert!((sl.s - want).abs() < 1e-3, "accel {accel}: {} m along after {k} frames, not {want}", sl.s);
+                assert!(p.eye().distance(sl.flight.at(sl.s)) < 1e-3, "accel {accel}: eye off the arc at {}", p.eye());
+                assert!(p.vel.distance(sl.flight.direction(sl.s) * sl.speed) < 1e-3, "accel {accel}: going {}", p.vel);
+            }
+        }
+    }
+
+    #[test]
+    fn letting_go_of_a_javelin_flies_on() {
+        // Let go of in mid-air, the ride ends going as fast as it was, along
+        // the arc; the body keeps that speed through the air (no keys held)
+        // and stops once it lands.
+        let mut world = floor_world(None);
+        let settings = PlayerSettings::default();
+        let mut p = riding_javelin(&mut world, 0.0, 0.0, Vec3::new(0.0, 0.6, -1.0), 20.0, 0.0);
+        hold(&mut p, &mut world, &settings, MoveInput { sling: true, ..default() }, 20);
+        hold(&mut p, &mut world, &settings, MoveInput::default(), 1);
+        let end = p.sling_end.take().expect("let go");
+        assert!(!end.arrived && p.sling.is_none() && p.coast);
+        assert!(p.vel.distance(end.sling.flight.direction(end.sling.s) * 20.0) < 1e-3, "let go at {}", p.vel);
+        let flat = ground_speed(&p);
+        let mut frames = 0;
+        while !p.grounded {
+            assert!((ground_speed(&p) - flat).abs() < 1e-3, "slowed to {} in the air", ground_speed(&p));
+            step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+            frames += 1;
+            assert!(frames < 600, "never landed");
+        }
+        hold(&mut p, &mut world, &settings, MoveInput::default(), 60);
+        assert!(!p.coast && ground_speed(&p) < 0.1, "still going {} after landing", ground_speed(&p));
+    }
+
+    #[test]
+    fn a_ridden_javelin_ends_at_walls_stalls_and_obstacles() {
+        let ride = MoveInput { sling: true, ..default() };
+        let settings = PlayerSettings::default();
+        let until_done = |p: &mut Player, world: &mut CollisionWorld| {
+            for _ in 0..300 {
+                step(p, world, &settings, ride, DT);
+                if p.sling.is_none() {
+                    break;
+                }
+            }
+            p.sling_end.take().expect("the ride ended")
+        };
+        // Into a wall across x = 15: the tip gets there, and sticks.
+        let mut world = floor_world(Some(15.0));
+        let mut p = riding_javelin(&mut world, 0.0, 0.0, Vec3::new(1.0, 0.3, 0.0), 20.0, 0.0);
+        let end = until_done(&mut p, &mut world);
+        assert!(end.arrived && end.sling.flight.hit.is_some(), "never got to the wall");
+        assert!((end.sling.tip().x - 15.0).abs() < 0.01, "the tip got to {}", end.sling.tip());
+        // Slowing down hard, it stalls in mid-air and lets go, standing still.
+        let mut p = riding_javelin(&mut world, 0.0, 0.0, Vec3::new(1.0, 0.3, 0.0), 20.0, -60.0);
+        let end = until_done(&mut p, &mut world);
+        assert!(!end.arrived && end.sling.speed == 0.0 && p.vel.length() < 1e-3, "stalled going {}", p.vel);
+        assert!(end.sling.s > 3.0 && end.sling.s < 3.5, "stalled {} m along", end.sling.s);
+        // Over a wall the javelin clears but the body doesn't: let go there.
+        let mut world = floor_world(Some(8.0));
+        let mut p = riding_javelin(&mut world, 0.0, 0.0, Vec3::new(0.927, 0.375, 0.0), 20.0, 0.0);
+        let end = until_done(&mut p, &mut world);
+        assert!(!end.arrived && end.sling.flight.hit.is_some_and(|(n, _)| n.y > 0.5), "the javelin went over");
+        assert!(p.pos.x < 8.0 - RADIUS + 0.02, "the body went through the wall to {}", p.pos);
     }
 
     #[test]

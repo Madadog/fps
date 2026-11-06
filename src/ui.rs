@@ -6,13 +6,13 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
-use crate::player::{MoveMode, Player};
+use crate::player::{DashMode, MoveMode, Player};
 use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
-use crate::combat::Combat;
+use crate::combat::{Combat, Weapon};
 use crate::cubes::DENSITY;
 use crate::enemies::EnemySettings;
 use crate::spawn::{SpawnSettings, Spawnable};
-use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, PlayerSettings, random_seed};
+use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, random_seed};
 
 fn fmt_time(t: f32) -> String {
     let t = t.max(0.0);
@@ -41,6 +41,9 @@ pub fn ui(
         .unwrap_or(0.0);
     let armed = (enemy_settings.walkers + enemy_settings.flies > 0).then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
+    if current.is_some() {
+        weapon_bar(ctx, player_settings.weapon, combat.since_switch);
+    }
     pain(ctx, &combat);
     if game.menu_open {
         let third_person = &mut player.third_person;
@@ -91,6 +94,31 @@ fn panel_frame() -> egui::Frame {
         .fill(egui::Color32::from_black_alpha(150))
         .corner_radius(6)
         .inner_margin(egui::Margin::same(8))
+}
+
+/// What's in hand, bottom right: bright for a moment after a change, then
+/// faint.
+fn weapon_bar(ctx: &egui::Context, weapon: Weapon, since_switch: f32) {
+    let fade = 1.0 - 0.6 * ((since_switch - 1.5) / 0.6).clamp(0.0, 1.0);
+    egui::Area::new(egui::Id::new("weapons"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0])
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            ui.set_opacity(fade);
+            panel_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for w in Weapon::ALL {
+                        let text = egui::RichText::new(w.name()).monospace();
+                        let text = match w == weapon {
+                            true => text.color(egui::Color32::from_rgb(255, 215, 119)).strong(),
+                            false => text.color(egui::Color32::from_gray(130)),
+                        };
+                        ui.label(text);
+                    }
+                });
+            });
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -172,7 +200,8 @@ fn hud(
                              Space jump / up · Ctrl or C walk slowly / down (fly)\n\
                              Surfboard on: Ctrl rides it · jump twice to dash\n\
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
-                             Left click shoot · Q spawn menu · right click spawn again\n\
+                             Scroll: weapon · left click shoot / throw · hold right click: ride the javelin\n\
+                             Q spawn menu · right click spawn again (but not with the javelin)\n\
                              M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
@@ -265,36 +294,117 @@ fn menu(
     exit: &mut MessageWriter<AppExit>,
 ) {
     let Settings { maze: s, player: p, enemies: e, third_person } = settings;
+    // A long settings page scrolls rather than running off the screen.
+    let room = (ctx.content_rect().height() - 230.0).max(160.0);
     egui::Window::new("Polyhedral maze")
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
             ui.set_width(430.0);
-            egui::Grid::new("maze_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Generator");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut s.category, Category::Maze, "Maze");
-                    ui.selectable_value(&mut s.category, Category::Procedural, "Procedural");
-                });
-                ui.end_row();
-
-                if s.category == Category::Procedural {
-                    procedural_settings(ui, &mut s.procedural);
-                } else {
-                    maze_settings(ui, s);
-                }
-                ui.label("Seed");
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut s.seed).speed(1.0));
-                    if ui.button("Random").clicked() {
-                        s.seed = random_seed();
+            ui.horizontal(|ui| {
+                for (tab, name) in [(MenuTab::Generation, "Generation"), (MenuTab::Settings, "Settings")] {
+                    let button = egui::Button::new(egui::RichText::new(name).strong()).selected(game.menu_tab == tab);
+                    if ui.add(button.min_size([110.0, 26.0].into())).clicked() {
+                        game.menu_tab = tab;
                     }
-                });
-                ui.end_row();
+                }
             });
-            menu_footer(ui, p, e, third_person, game, current, exit);
+            ui.separator();
+            match game.menu_tab {
+                MenuTab::Generation => generation_tab(ui, s, current),
+                MenuTab::Settings => {
+                    egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                        settings_tab(ui, p, e, third_person, &mut game.models);
+                    });
+                }
+            }
+            ui.separator();
+            menu_buttons(ui, game, current, exit);
         });
+}
+
+/// The world to make next, and what the current one is.
+fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&CurrentWorld>) {
+    egui::Grid::new("maze_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Generator");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut s.category, Category::Maze, "Maze");
+            ui.selectable_value(&mut s.category, Category::Procedural, "Procedural");
+        });
+        ui.end_row();
+
+        if s.category == Category::Procedural {
+            procedural_settings(ui, &mut s.procedural);
+        } else {
+            maze_settings(ui, s);
+        }
+        ui.label("Seed");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut s.seed).speed(1.0));
+            if ui.button("Random").clicked() {
+                s.seed = random_seed();
+            }
+        });
+        ui.end_row();
+    });
+    let Some(c) = current else { return };
+    ui.separator();
+    let text = match &c.level {
+        Level::Maze { maze: m, polygons, .. } => format!(
+            "Current: {} · {} cells · {} passages · {} dead ends\n\
+             shortest solution {} cells · built in {:.0} ms\n\
+             {} polygons merged into {} · {} triangles · {} vertices",
+            c.settings.shape_name(),
+            m.geo.cells.len(),
+            m.passage_count(),
+            m.dead_ends(),
+            m.solution.len().saturating_sub(1),
+            c.generation_ms,
+            polygons.0,
+            polygons.1,
+            c.triangles,
+            c.vertices,
+        ),
+        Level::Procedural(w) => format!(
+            "Current: {} · {}\nshortest route {} · built in {:.0} ms · {} triangles · {} vertices",
+            c.settings.shape_name(),
+            w.details,
+            c.route_text(),
+            c.generation_ms,
+            c.triangles,
+            c.vertices,
+        ),
+    };
+    ui.label(egui::RichText::new(text).small());
+}
+
+/// Generate, resume or quit, on either page.
+fn menu_buttons(ui: &mut egui::Ui, game: &mut GameState, current: Option<&CurrentWorld>, exit: &mut MessageWriter<AppExit>) {
+    ui.horizontal(|ui| {
+        let generate = ui.add(egui::Button::new(egui::RichText::new("Generate").strong()).min_size([110.0, 28.0].into()));
+        // Enter generates from the generation page (on the settings page it
+        // only finishes typing a number).
+        let enter = game.menu_tab == MenuTab::Generation && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if generate.clicked() || enter {
+            game.regenerate = true;
+            game.menu_open = false;
+        }
+        if current.is_some() && ui.add(egui::Button::new("Resume").min_size([90.0, 28.0].into())).clicked() {
+            game.menu_open = false;
+        }
+        if ui.add(egui::Button::new("Quit").min_size([70.0, 28.0].into())).clicked() {
+            exit.write(AppExit::Success);
+        }
+    });
+    if let Some(error) = &game.error {
+        ui.colored_label(egui::Color32::from_rgb(255, 130, 110), error);
+    }
+    ui.label(
+        egui::RichText::new("Esc toggles this menu. F (fly) helps with floors and cliffs you can't climb.")
+            .small()
+            .weak(),
+    );
 }
 
 fn maze_settings(ui: &mut egui::Ui, s: &mut MazeSettings) {
@@ -387,36 +497,12 @@ fn maze_settings(ui: &mut egui::Ui, s: &mut MazeSettings) {
     ui.end_row();
 }
 
-fn menu_footer(
-    ui: &mut egui::Ui,
-    p: &mut PlayerSettings,
-    e: &mut EnemySettings,
-    third_person: &mut bool,
-    game: &mut GameState,
-    current: Option<&CurrentWorld>,
-    exit: &mut MessageWriter<AppExit>,
-) {
-    ui.add_space(6.0);
+/// How the game plays: the player, the weapons, the third-person body, the
+/// surfboard and the enemies.
+fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings, third_person: &mut bool, models: &mut bool) {
     ui.horizontal(|ui| {
-        let generate = ui.add(egui::Button::new(egui::RichText::new("Generate").strong()).min_size([110.0, 28.0].into()));
-        if generate.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            game.regenerate = true;
-            game.menu_open = false;
-        }
-        if current.is_some() && ui.add(egui::Button::new("Resume").min_size([90.0, 28.0].into())).clicked() {
-            game.menu_open = false;
-        }
-        if ui.add(egui::Button::new("Quit").min_size([70.0, 28.0].into())).clicked() {
-            exit.write(AppExit::Success);
-        }
-    });
-    if let Some(error) = &game.error {
-        ui.colored_label(egui::Color32::from_rgb(255, 130, 110), error);
-    }
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        switch(ui, &mut game.models);
-        ui.label("3D models for the enemies and the gun (M)");
+        switch(ui, models);
+        ui.label("3D models for the enemies and the weapons (M)");
     });
     ui.horizontal(|ui| {
         switch(ui, third_person);
@@ -448,18 +534,56 @@ fn menu_footer(
             ui.label("Health");
             ui.add(egui::Slider::new(&mut p.health, 10.0..=500.0));
             ui.end_row();
-            ui.label("");
-            ui.checkbox(&mut p.gun, "Carry a gun (left click to shoot)");
-            ui.end_row();
-            if p.gun {
-                ui.label("Damage");
-                ui.add(egui::Slider::new(&mut p.gun_damage, 5.0..=100.0).text("per shot"));
-                ui.end_row();
-                ui.label("Fire rate");
-                ui.add(egui::Slider::new(&mut p.fire_rate, 0.5..=15.0).suffix(" shots/s"));
-                ui.end_row();
-            }
         });
+    });
+    egui::CollapsingHeader::new("Weapons").default_open(false).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("In hand");
+            for w in Weapon::ALL {
+                ui.selectable_value(&mut p.weapon, w, w.name());
+            }
+            ui.label(egui::RichText::new("(the scroll wheel changes it)").small().weak());
+        });
+        ui.add_space(4.0);
+        egui::Grid::new("weapon_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.label(egui::RichText::new("Gun").strong());
+            ui.end_row();
+            row(ui, "Damage", |ui| {
+                ui.add(egui::Slider::new(&mut p.gun_damage, 5.0..=100.0).text("per shot"));
+            });
+            row(ui, "Fire rate", |ui| {
+                ui.add(egui::Slider::new(&mut p.fire_rate, 0.5..=15.0).suffix(" shots/s"));
+            });
+            ui.label(egui::RichText::new("Javelin").strong());
+            ui.end_row();
+            row(ui, "Throw speed", |ui| {
+                ui.add(egui::Slider::new(&mut p.javelin_speed, 5.0..=80.0).suffix(" m/s"));
+            });
+            row(ui, "Fall", |ui| {
+                ui.add(egui::Slider::new(&mut p.javelin_gravity, 0.0..=40.0).suffix(" m/s²").text("gravity on it"));
+            });
+            row(ui, "Damage", |ui| {
+                ui.add(egui::Slider::new(&mut p.javelin_damage, 5.0..=300.0).text("per hit"));
+            });
+            row(ui, "Reload", |ui| {
+                ui.add(egui::Slider::new(&mut p.javelin_reload, 0.1..=3.0).suffix(" s"));
+            });
+            row(ui, "Ride acceleration", |ui| {
+                ui.add(egui::Slider::new(&mut p.ride_accel, -40.0..=40.0).suffix(" m/s²").text("below 0 slows"));
+            });
+            row(ui, "", |ui| {
+                ui.checkbox(&mut p.javelin_guide, "Show where it will fly");
+            });
+        });
+        ui.label(
+            egui::RichText::new(
+                "Left click throws it: it runs through enemies and sticks where it lands. Holding right click \
+                 rides one along that same arc, starting at its throw speed and speeding up by the ride \
+                 acceleration (or slowing down, below zero). Let go and you fly on, and so does the javelin.",
+            )
+            .small()
+            .weak(),
+        );
     });
     egui::CollapsingHeader::new("Third person").default_open(false).show(ui, |ui| {
         egui::Grid::new("third_person").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -508,6 +632,13 @@ fn menu_footer(
             row(ui, "Friction", |ui| {
                 ui.add(egui::Slider::new(&mut p.board_friction, 0.0..=20.0).suffix(" m/s²"));
             });
+            row(ui, "Dash", |ui| {
+                ui.horizontal(|ui| {
+                    for d in DashMode::ALL {
+                        ui.selectable_value(&mut p.dash, d, d.name()).on_hover_text(d.about());
+                    }
+                });
+            });
             row(ui, "Dash speed", |ui| {
                 ui.add(egui::Slider::new(&mut p.dash_speed, 4.0..=60.0).suffix(" m/s"));
             });
@@ -516,10 +647,11 @@ fn menu_footer(
             });
         });
         ui.label(
-            egui::RichText::new(
+            egui::RichText::new(format!(
                 "Shift boosts. Looking up or down while going forwards lifts or lowers the board, never by as much as \
-                 gravity. Jump, then jump again in mid-air to dash the way you face (on the board or not).",
-            )
+                 gravity. Jump, then jump again in mid-air to dash (on the board or not). Dash: {d}.",
+                d = p.dash.about().to_lowercase(),
+            ))
             .small()
             .weak(),
         );
@@ -553,42 +685,6 @@ fn menu_footer(
         });
         ui.label(egui::RichText::new("Numbers and toughness apply to the next world generated.").small().weak());
     });
-
-    if let Some(c) = current {
-        ui.separator();
-        let text = match &c.level {
-            Level::Maze { maze: m, polygons, .. } => format!(
-                "Current: {} · {} cells · {} passages · {} dead ends\n\
-                 shortest solution {} cells · built in {:.0} ms\n\
-                 {} polygons merged into {} · {} triangles · {} vertices",
-                c.settings.shape_name(),
-                m.geo.cells.len(),
-                m.passage_count(),
-                m.dead_ends(),
-                m.solution.len().saturating_sub(1),
-                c.generation_ms,
-                polygons.0,
-                polygons.1,
-                c.triangles,
-                c.vertices,
-            ),
-            Level::Procedural(w) => format!(
-                "Current: {} · {}\nshortest route {} · built in {:.0} ms · {} triangles · {} vertices",
-                c.settings.shape_name(),
-                w.details,
-                c.route_text(),
-                c.generation_ms,
-                c.triangles,
-                c.vertices,
-            ),
-        };
-        ui.label(egui::RichText::new(text).small());
-    }
-    ui.label(
-        egui::RichText::new("Esc toggles this menu. F (fly) helps with floors and cliffs you can't climb.")
-            .small()
-            .weak(),
-    );
 }
 
 fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, all: &[T], name: fn(T) -> &'static str) {

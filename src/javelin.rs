@@ -1,0 +1,541 @@
+//! The javelin. Left click throws it: it flies in an arc (how fast it's
+//! thrown and how hard it falls are settings), runs through the enemies in
+//! its way and sticks in whatever it lands on, cubes included (knocking them
+//! about); the next one comes to hand after the reload. Holding right click
+//! rides one along that same arc instead ([`crate::player`] does the riding),
+//! from the speed it's thrown at, speeding up or slowing down as set; its tip
+//! runs through the enemies on the way, and let go of, it flies on.
+//!
+//! The arc is worked out ahead ([`Flight`]): points a frame apart until it
+//! hits something. Rides follow one, the aim guide draws one, and thrown
+//! javelins keep to the same arc ([`Throw`]).
+
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions};
+
+use crate::collision::CollisionWorld;
+use crate::combat::{Combat, Weapon, WeaponSet, hit_along};
+use crate::cubes::{self, Cubes};
+use crate::effects::{EffectGizmos, Effects, Struck};
+use crate::enemies::{Enemy, EnemyAssets, sound_at};
+use crate::models::JavelinLook;
+use crate::player::{AIM_HOLD, Player, Sling};
+use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
+
+/// From the hand (and the model's origin) to the tip, which is what keeps
+/// to the arc (m).
+pub const LEAD: f32 = 1.2;
+/// The arc's points are this far apart in time (s).
+const STEP: f32 = 1.0 / 60.0;
+/// The longest arc worked out ahead, and the longest a thrown javelin flies (s).
+const MAX_FLIGHT: f32 = 6.0;
+const MAX_THROWN: f32 = 12.0;
+/// How deep the tip goes into what it sticks in (m).
+const SINK: f32 = 0.12;
+/// Javelins left sticking out of things; more and the oldest go.
+const STUCK_LIMIT: usize = 24;
+/// How hard a javelin knocks a cube, per m/s (newton seconds).
+const KNOCK: f32 = 1.2;
+/// How hard it shoves an enemy it runs through (m/s).
+const SHOVE: f32 = 4.0;
+/// Thrown, it's drawn out of the hand onto its arc over this long (s).
+const DRAW: f32 = 0.18;
+/// The aim guide starts this far along the arc (m), clear of the crosshair.
+const GUIDE_FROM: f32 = 1.5;
+
+/// A throw: from `origin` at `vel`, falling at `gravity` (m/s²).
+#[derive(Clone, Copy, Debug)]
+pub struct Throw {
+    pub origin: Vec3,
+    pub vel: Vec3,
+    pub gravity: f32,
+}
+
+impl Throw {
+    /// Where the tip is `t` seconds in.
+    pub fn pos(&self, t: f32) -> Vec3 {
+        self.origin + self.vel * t - Vec3::Y * (0.5 * self.gravity * t * t)
+    }
+
+    pub fn velocity(&self, t: f32) -> Vec3 {
+        self.vel - Vec3::Y * (self.gravity * t)
+    }
+}
+
+/// A javelin's arc, worked out ahead until it hits something, falls off the
+/// world or [`MAX_FLIGHT`] runs out.
+pub struct Flight {
+    pub throw: Throw,
+    /// Points along it a [`STEP`] apart (but the last), when each is
+    /// reached and how far along the arc each is.
+    pub points: Vec<Vec3>,
+    times: Vec<f32>,
+    along: Vec<f32>,
+    /// What it runs into at its last point: the surface's normal (facing
+    /// back along the arc) and which cube, if one.
+    pub hit: Option<(Vec3, Option<u32>)>,
+}
+
+impl Flight {
+    /// The arc of `throw`, up to the first thing in its way (or `floor`,
+    /// below which it has fallen off the world).
+    pub fn new(world: &mut CollisionWorld, throw: Throw, floor: f32) -> Flight {
+        let o = throw.origin;
+        let mut f = Flight { throw, points: vec![o], times: vec![0.0], along: vec![0.0], hit: None };
+        for k in 0..(MAX_FLIGHT / STEP) as u32 {
+            let (t0, t1) = (k as f32 * STEP, (k + 1) as f32 * STEP);
+            let (a, b) = (throw.pos(t0), throw.pos(t1));
+            if let Some(hit) = world.ray(a, b) {
+                f.push(a.lerp(b, hit.t), t0 + STEP * hit.t);
+                f.hit = Some((facing(hit.normal, b - a), hit.body));
+                break;
+            }
+            f.push(b, t1);
+            if b.y < floor {
+                break;
+            }
+        }
+        f
+    }
+
+    fn push(&mut self, p: Vec3, t: f32) {
+        let (last, so_far) = (self.points[self.points.len() - 1], self.along[self.along.len() - 1]);
+        self.along.push(so_far + last.distance(p));
+        self.points.push(p);
+        self.times.push(t);
+    }
+
+    /// How long the arc is (m).
+    pub fn length(&self) -> f32 {
+        self.along[self.along.len() - 1]
+    }
+
+    /// Which piece of the arc `s` metres along it is in, and how far into
+    /// that piece (0..1).
+    fn piece(&self, s: f32) -> (usize, f32) {
+        let n = self.points.len();
+        if n < 2 {
+            return (0, 0.0);
+        }
+        let i = self.along.partition_point(|a| *a <= s).clamp(1, n - 1) - 1;
+        let span = self.along[i + 1] - self.along[i];
+        (i, if span > 1e-6 { ((s - self.along[i]) / span).clamp(0.0, 1.0) } else { 1.0 })
+    }
+
+    /// The point `s` metres along the arc (its ends, beyond them).
+    pub fn at(&self, s: f32) -> Vec3 {
+        let (i, f) = self.piece(s);
+        self.points.get(i + 1).map_or(self.points[i], |b| self.points[i].lerp(*b, f))
+    }
+
+    /// How far into the flight it is `s` metres along (s).
+    pub fn time_at(&self, s: f32) -> f32 {
+        let (i, f) = self.piece(s);
+        self.times.get(i + 1).map_or(self.times[i], |b| self.times[i] + (b - self.times[i]) * f)
+    }
+
+    /// Which way it goes `s` metres along.
+    pub fn direction(&self, s: f32) -> Vec3 {
+        self.throw.velocity(self.time_at(s)).normalize_or(Vec3::NEG_Z)
+    }
+}
+
+/// `normal` turned back against `dir`: the side that was hit (a 2D maze's
+/// floor is two-faced).
+fn facing(normal: Vec3, dir: Vec3) -> Vec3 {
+    if normal.dot(dir) > 0.0 { -normal } else { normal }
+}
+
+/// The javelin in hand.
+#[derive(Resource)]
+pub struct Quiver {
+    /// Time until the next one comes to hand (none: it's there).
+    pub reload: f32,
+    /// Since one last left the hand (thrown or let go), and since the next
+    /// one came, for the animations.
+    pub since_throw: f32,
+    pub since_ready: f32,
+    /// Riding one: for how long.
+    pub ride: Option<f32>,
+    /// On this ride: how far along enemies have been looked for, and the
+    /// ones run through.
+    checked: f32,
+    struck: Vec<Entity>,
+    /// Each button (throw, ride) has been let go since play resumed or the
+    /// javelin came out, so the click that closes the menu doesn't throw.
+    armed: [bool; 2],
+}
+
+impl Default for Quiver {
+    fn default() -> Self {
+        let struck = Vec::new();
+        Quiver { reload: 0.0, since_throw: 10.0, since_ready: 10.0, ride: None, checked: 0.0, struck, armed: [false; 2] }
+    }
+}
+
+impl Quiver {
+    pub fn in_hand(&self) -> bool {
+        self.reload <= 0.0 && self.ride.is_none()
+    }
+
+    /// One has left the hand: the next is on its way.
+    fn gone(&mut self, reload: f32) {
+        self.ride = None;
+        self.reload = reload.max(1e-3);
+        self.since_throw = 0.0;
+    }
+}
+
+/// A javelin in flight, keeping to its arc.
+#[derive(Component)]
+pub struct Thrown {
+    throw: Throw,
+    /// How far into the flight (s).
+    t: f32,
+    /// The enemies it has run through.
+    struck: Vec<Entity>,
+    /// Where the hand was from the start of the arc: the javelin is drawn
+    /// out of it onto the arc over [`DRAW`].
+    hand: Vec3,
+    age: f32,
+    /// Thrown from the eye, it stays unseen until it's this far out (m), clear
+    /// of the camera (which it would otherwise fill as it goes past).
+    unseen: f32,
+}
+
+/// A javelin stuck in something, quivering for a moment after it hits.
+#[derive(Component)]
+pub struct Stuck {
+    /// How it rests, in whatever it's stuck in (the world, or a cube).
+    rest: Transform,
+    age: f32,
+}
+
+impl Stuck {
+    fn transform(&self) -> Transform {
+        // Swinging about the buried tip.
+        let tip = self.rest.transform_point(Vec3::NEG_Z * LEAD);
+        let swing = 0.09 * (-6.0 * self.age).exp() * (55.0 * self.age).sin();
+        let rotation = Quat::from_axis_angle(self.rest.rotation * Vec3::X, swing) * self.rest.rotation;
+        Transform { translation: tip - rotation * (Vec3::NEG_Z * LEAD * self.rest.scale.x), rotation, scale: self.rest.scale }
+    }
+}
+
+/// The javelin model with its tip at `tip`, pointing along `dir`.
+fn placed(tip: Vec3, dir: Vec3) -> Transform {
+    let rotation = Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize_or(Vec3::NEG_Z));
+    Transform::from_translation(tip - rotation * (Vec3::NEG_Z * LEAD)).with_rotation(rotation)
+}
+
+pub struct JavelinPlugin;
+
+impl Plugin for JavelinPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Quiver>().add_systems(Update, guide.after(WeaponSet));
+    }
+}
+
+/// A new world: one in hand.
+pub fn reset(mut quiver: ResMut<Quiver>) {
+    *quiver = Quiver::default();
+}
+
+/// What javelins do to what they hit.
+#[derive(SystemParam)]
+pub struct Strike<'w, 's> {
+    commands: Commands<'w, 's>,
+    settings: Res<'w, PlayerSettings>,
+    look: Option<Res<'w, JavelinLook>>,
+    combat: ResMut<'w, Combat>,
+    effects: ResMut<'w, Effects>,
+    cubes: ResMut<'w, Cubes>,
+    enemy_assets: Option<Res<'w, EnemyAssets>>,
+    enemies: Query<'w, 's, (Entity, &'static mut Enemy)>,
+}
+
+impl Strike<'_, '_> {
+    /// Run the tip from `a` towards `b`, for `reach` metres, through the
+    /// enemies on the way, but not those in `struck` (which the others join).
+    fn pierce(&mut self, a: Vec3, b: Vec3, reach: f32, struck: &mut Vec<Entity>) {
+        let dir = (b - a).normalize_or_zero();
+        for (entity, mut enemy) in &mut self.enemies {
+            let brain = &mut enemy.brain;
+            if !brain.alive() || struck.contains(&entity) {
+                continue;
+            }
+            let Some(d) = hit_along(a, b, brain.species, brain.body.pos).filter(|d| *d <= reach) else { continue };
+            struck.push(entity);
+            if brain.wound(self.settings.javelin_damage) {
+                self.combat.kills += 1;
+            }
+            brain.body.vel += dir * SHOVE;
+            if let Some(assets) = &self.enemy_assets {
+                self.commands.spawn(sound_at(&assets.hurt[brain.species as usize], brain.body.pos, 1.0));
+            }
+            self.effects.impact(a + dir * d, -dir, dir, Struck::Enemy, false);
+        }
+    }
+
+    /// Stick a javelin going along `dir` at `speed` into what it hit at
+    /// `tip` (facing `normal`): the world, or a cube, which it knocks and
+    /// stays in.
+    fn stick(&mut self, world: &CollisionWorld, tip: Vec3, dir: Vec3, normal: Vec3, body: Option<u32>, speed: f32) {
+        self.effects.impact(tip, normal, dir, body.map_or(Struck::Wall, Struck::Cube), true);
+        let Some(look) = &self.look else { return };
+        let mut rest = placed(tip + dir * SINK, dir);
+        let mut cube = None;
+        if let Some(b) = body {
+            self.cubes.kick(b, tip, dir * (speed * KNOCK));
+            let (Some(obb), Some(entity)) = (world.boxes.get(b as usize), self.cubes.entity(b)) else { return };
+            rest = cubes::local(obb, rest);
+            cube = Some(entity);
+        }
+        let stuck = Stuck { rest, age: 0.0 };
+        let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()), stuck.transform(), stuck);
+        match cube {
+            // It goes wherever the cube goes.
+            Some(cube) => self.commands.spawn((model, ChildOf(cube))),
+            None => self.commands.spawn((MazeEntity, model)),
+        };
+    }
+
+    /// Let a javelin fly on along `throw`, from `t` seconds in.
+    fn release(&mut self, throw: Throw, t: f32, struck: Vec<Entity>) {
+        let Some(look) = &self.look else { return };
+        let thrown = Thrown { throw, t, struck, hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
+        let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
+        self.commands.spawn((MazeEntity, model, placed(throw.pos(t), throw.velocity(t)), thrown));
+    }
+}
+
+/// The javelin in hand: left click throws it, holding right click rides it.
+/// The player's movement does the riding; this starts it, runs the tip
+/// through the enemies on the way, and sees to the javelin when it ends.
+#[allow(clippy::too_many_arguments)]
+pub fn wield(
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    cursor: Single<&CursorOptions>,
+    game: Res<GameState>,
+    current: Option<Res<CurrentWorld>>,
+    mut player: ResMut<Player>,
+    mut quiver: ResMut<Quiver>,
+    mut world: ResMut<CollisionWorld>,
+    mut strike: Strike,
+) {
+    let dt = time.delta_secs();
+    let s = &strike.settings;
+    let (speed, gravity, accel, reload) = (s.javelin_speed, s.javelin_gravity, s.ride_accel, s.javelin_reload);
+    let q = &mut *quiver;
+    q.since_throw += dt;
+    q.since_ready += dt;
+    if q.reload > 0.0 && q.ride.is_none() {
+        q.reload -= dt;
+        if q.reload <= 0.0 {
+            (q.reload, q.since_ready) = (0.0, 0.0);
+        }
+    }
+
+    // Riding: the tip runs through whatever is in its way.
+    if let Some(sl) = &player.sling {
+        strike.pierce(sl.flight.at(q.checked + LEAD), sl.tip(), f32::INFINITY, &mut q.struck);
+        q.checked = sl.s;
+        q.ride = Some(q.ride.unwrap_or(0.0) + dt);
+    }
+    if let Some(end) = player.sling_end.take() {
+        let sl = end.sling;
+        strike.pierce(sl.flight.at(q.checked + LEAD), sl.tip(), f32::INFINITY, &mut q.struck);
+        let tip = sl.s + LEAD;
+        let dir = sl.flight.direction(tip);
+        // At the end of the arc, into whatever is there now (a cube may have
+        // moved); else it flies on.
+        let (a, b) = (sl.flight.at(tip) - dir, sl.flight.at(tip) + dir * 0.5);
+        match world.ray(a, b).filter(|_| end.arrived && sl.flight.hit.is_some()) {
+            Some(hit) => strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, sl.speed),
+            None => strike.release(sl.flight.throw, sl.flight.time_at(tip), std::mem::take(&mut q.struck)),
+        }
+        q.gone(reload);
+    } else if q.ride.is_some() && player.sling.is_none() {
+        // Cut short (died, or took to flying): that one's gone.
+        q.gone(reload);
+    }
+
+    let held = [MouseButton::Left, MouseButton::Right].map(|b| mouse.pressed(b));
+    if !game.aiming() || strike.settings.weapon != Weapon::Javelin {
+        q.armed = [false; 2];
+        return;
+    }
+    for (armed, held) in q.armed.iter_mut().zip(held) {
+        *armed |= !held;
+    }
+    if cursor.grab_mode == CursorGrabMode::None || !q.in_hand() {
+        return;
+    }
+    let (eye, dir) = player.sight();
+    let throw = Throw { origin: eye, vel: dir * speed, gravity };
+    if held[0] && q.armed[0] {
+        // Out of the hand, onto the arc (seen once clear of the eye).
+        let (hand, unseen) = match player.third_person {
+            true => (Vec3::new(0.3, -0.5, 0.2), 0.0),
+            false => (Vec3::new(0.16, -0.18, 0.05), LEAD + 1.5),
+        };
+        let hand = player.look_rotation() * hand;
+        if let Some(look) = &strike.look {
+            let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
+            let thrown = Thrown { throw, t: 0.0, struck: Vec::new(), hand, age: 0.0, unseen };
+            let tf = placed(eye + hand, dir).with_scale(Vec3::splat(if unseen > 0.0 { 1e-4 } else { 1.0 }));
+            strike.commands.spawn((MazeEntity, model, tf, thrown));
+        }
+        q.armed[0] = false;
+        q.gone(reload);
+        player.aim_hold = AIM_HOLD;
+    } else if held[1] && q.armed[1] {
+        let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+        let flight = Flight::new(&mut world, throw, floor);
+        let offset = player.pos - eye;
+        player.sling = Some(Sling { flight, s: 0.0, speed, accel, offset });
+        (q.ride, q.checked) = (Some(0.0), 0.0);
+        q.struck.clear();
+        q.armed[1] = false;
+        player.aim_hold = AIM_HOLD;
+    }
+}
+
+/// Javelins in flight keep to their arcs, running through enemies and
+/// sticking where they land; stuck ones quiver a moment, and the oldest go.
+pub fn fly(
+    time: Res<Time>,
+    game: Res<GameState>,
+    current: Option<Res<CurrentWorld>>,
+    mut world: ResMut<CollisionWorld>,
+    mut strike: Strike,
+    mut thrown: Query<(Entity, &mut Thrown, &mut Transform), Without<Stuck>>,
+    mut stuck: Query<(Entity, &mut Stuck, &mut Transform), Without<Thrown>>,
+) {
+    if !game.playing() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    for (entity, mut j, mut tf) in &mut thrown {
+        let j = &mut *j;
+        let (a, b) = (j.throw.pos(j.t), j.throw.pos(j.t + dt));
+        j.t += dt;
+        j.age += dt;
+        let wall = world.ray(a, b);
+        let reach = wall.map_or(f32::INFINITY, |h| h.t * a.distance(b));
+        strike.pierce(a, b, reach, &mut j.struck);
+        if let Some(hit) = wall {
+            let dir = (b - a).normalize_or(Vec3::NEG_Z);
+            let speed = j.throw.velocity(j.t).length();
+            strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, speed);
+            strike.commands.entity(entity).despawn();
+            continue;
+        }
+        if b.y < floor || j.t > MAX_THROWN {
+            strike.commands.entity(entity).despawn();
+            continue;
+        }
+        let draw = (1.0 - j.age / DRAW).max(0.0).powi(2);
+        let seen = b.distance(j.throw.origin) >= j.unseen;
+        *tf = placed(b + j.hand * draw, j.throw.velocity(j.t)).with_scale(Vec3::splat(if seen { 1.0 } else { 1e-4 }));
+    }
+    let mut ages = Vec::new();
+    for (entity, mut s, mut tf) in &mut stuck {
+        // Quivering a moment, then still.
+        if s.age < 1.0 {
+            *tf = s.transform();
+        }
+        s.age += dt;
+        ages.push((s.age, entity));
+    }
+    if ages.len() > STUCK_LIMIT {
+        ages.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, entity) in &ages[..ages.len() - STUCK_LIMIT] {
+            strike.commands.entity(*entity).try_despawn();
+        }
+    }
+}
+
+/// The aim guide: with a javelin in hand, a dashed line along where it would
+/// fly and a ring where it would land; riding one, the rest of the way.
+fn guide(
+    mut gizmos: Gizmos<EffectGizmos>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    quiver: Res<Quiver>,
+    player: Res<Player>,
+    current: Option<Res<CurrentWorld>>,
+    mut world: ResMut<CollisionWorld>,
+) {
+    if !game.playing() || !settings.javelin_guide || settings.weapon != Weapon::Javelin {
+        return;
+    }
+    if let Some(sl) = &player.sling {
+        draw_flight(&mut gizmos, &sl.flight, sl.s + LEAD);
+    } else if quiver.in_hand() && game.aiming() {
+        let (eye, dir) = player.sight();
+        let throw = Throw { origin: eye, vel: dir * settings.javelin_speed, gravity: settings.javelin_gravity };
+        let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+        draw_flight(&mut gizmos, &Flight::new(&mut world, throw, floor), GUIDE_FROM);
+    }
+}
+
+/// Dashes along `flight` from `from` metres on, and a ring where it hits.
+fn draw_flight(gizmos: &mut Gizmos<EffectGizmos>, flight: &Flight, from: f32) {
+    let color = Color::srgba(1.0, 0.86, 0.5, 0.5);
+    let length = flight.length();
+    let mut s = from;
+    while s < length {
+        gizmos.line(flight.at(s), flight.at((s + 0.5).min(length)), color);
+        s += 1.0;
+    }
+    if let (Some((normal, _)), Some(end)) = (flight.hit, flight.points.last()) {
+        let ring = Isometry3d::new(*end + normal * 0.02, Quat::from_rotation_arc(Vec3::Z, normal));
+        gizmos.circle(ring, 0.3, color.with_alpha(0.9));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A floor 200 m across at y = 0 and a wall across x = `wall` (facing -x).
+    fn world(wall: f32) -> CollisionWorld {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-100.0, 0.0, -100.0), at(100.0, 0.0, -100.0), at(100.0, 0.0, 100.0), at(-100.0, 0.0, 100.0));
+        let (e, f, g, h) = (at(wall, 0.0, -100.0), at(wall, 0.0, 100.0), at(wall, 60.0, 100.0), at(wall, 60.0, -100.0));
+        CollisionWorld::new(vec![[a, c, b], [a, d, c], [e, f, g], [e, g, h]], 2.0)
+    }
+
+    #[test]
+    fn flights_keep_to_the_arc_and_stop_at_walls() {
+        let mut w = world(40.0);
+        let throw = Throw { origin: Vec3::new(0.0, 1.5, 0.0), vel: Vec3::new(20.0, 12.0, 0.0), gravity: 12.0 };
+        let f = Flight::new(&mut w, throw, -50.0);
+        // Every point is on the arc, a frame apart.
+        for (k, p) in f.points.iter().enumerate() {
+            assert!(p.distance(throw.pos(f.times[k])) < 1e-4, "point {k} off the arc");
+        }
+        // It reaches the wall (2 s in at 20 m/s, still in the air) and stops there.
+        let end = *f.points.last().unwrap();
+        assert!((end.x - 40.0).abs() < 1e-3, "ended at {end}");
+        assert!((end.y - throw.pos(2.0).y).abs() < 0.01, "ended at {end}");
+        assert_eq!(f.hit.map(|h| h.0), Some(Vec3::NEG_X));
+        // Lengths and times agree along the way.
+        assert!((f.time_at(f.length()) - 2.0).abs() < 1e-3);
+        let mid = f.length() / 2.0;
+        assert!(f.at(mid).distance(throw.pos(f.time_at(mid))) < 0.01);
+        assert!(f.direction(0.0).distance(throw.vel.normalize()) < 1e-4);
+        // Thrown low, it lands on the floor short of the wall, facing up.
+        let low = Throw { vel: Vec3::new(10.0, 0.0, 0.0), ..throw };
+        let f = Flight::new(&mut w, low, -50.0);
+        let end = *f.points.last().unwrap();
+        assert!(end.y.abs() < 1e-3 && end.x < 40.0, "landed at {end}");
+        assert_eq!(f.hit.map(|h| h.0), Some(Vec3::Y));
+        // With nothing in the way it falls off the world.
+        let f = Flight::new(&mut w, Throw { origin: Vec3::new(0.0, 1.5, 150.0), ..low }, -5.0);
+        assert!(f.hit.is_none() && f.points.last().unwrap().y < -5.0);
+    }
+}

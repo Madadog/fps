@@ -6,7 +6,7 @@
 
 use bevy::prelude::*;
 
-use crate::collision::CollisionWorld;
+use crate::collision::{CollisionWorld, Obb};
 use crate::enemies::{Enemy, EnemySet};
 use crate::physics::{self, Body, CHARACTER_MASS, Character, PUSH_FORCE, Solver};
 use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
@@ -39,6 +39,19 @@ impl Cubes {
     pub fn kick(&mut self, body: u32, point: Vec3, impulse: Vec3) {
         self.kicks.push((body, point, impulse));
     }
+
+    /// The cube that box `body` of [`CollisionWorld::boxes`] is.
+    pub fn entity(&self, body: u32) -> Option<Entity> {
+        self.order.get(body as usize).copied()
+    }
+}
+
+/// `tf` (in the world) as seen from the cube at `obb`, for something stuck
+/// to it as its child (a cube's transform is scaled by its size).
+pub fn local(obb: &Obb, tf: Transform) -> Transform {
+    let size = obb.half.x * 2.0;
+    let inv = obb.rot.inverse();
+    Transform { translation: inv * (tf.translation - obb.pos) / size, rotation: inv * tf.rotation, scale: tf.scale / size }
 }
 
 /// The cubes' step: after everyone has moved, before anyone shoots.
@@ -148,5 +161,24 @@ fn simulate(
         world.boxes.push(body.obb());
         order.push(id);
         cube.0 = body;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn things_stuck_to_cubes_stay_where_they_were_put() {
+        // Made a child of the cube, it ends up where it was in the world.
+        let turned = Quat::from_euler(EulerRot::YXZ, 0.4, 0.2, -0.3);
+        let obb = Body::new(Vec3::new(1.0, 2.0, 3.0), turned, Vec3::splat(1.6), DENSITY).obb();
+        let cube = Transform { translation: obb.pos, rotation: obb.rot, scale: Vec3::splat(1.6) };
+        let (at, rotation) = (Vec3::new(1.5, 2.9, 3.1), Quat::from_rotation_x(0.7));
+        let there = Transform { translation: at, rotation, scale: Vec3::new(0.12, 0.12, 1.0) };
+        let back = cube.mul_transform(local(&obb, there));
+        assert!(back.translation.distance(there.translation) < 1e-5, "{} not {}", back.translation, there.translation);
+        assert!(back.rotation.angle_between(there.rotation) < 1e-4);
+        assert!((back.scale - there.scale).length() < 1e-5, "{}", back.scale);
     }
 }

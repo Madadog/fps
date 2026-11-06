@@ -1,16 +1,19 @@
-//! 3D models standing in for the sprites: the enemies and the gun, switched
-//! on and off with M or the switch in the menu. They're built in code from
-//! a few flat-shaded primitives in the sprites' colours and animated by
-//! moving their parts. Walkers walk, reach out when they give chase and
-//! swing when they hit; flies spin their rings and keep an eye on you; the
-//! gun bobs, kicks and flashes. Shot, they flash; killed, they fly apart.
+//! 3D models standing in for the sprites: the enemies and the weapons,
+//! switched on and off with M or the switch in the menu. They're built in
+//! code from a few flat-shaded primitives in the sprites' colours and
+//! animated by moving their parts. Walkers walk, reach out when they give
+//! chase and swing when they hit; flies spin their rings and keep an eye on
+//! you; the gun bobs, kicks and flashes; the javelin is held up at the side,
+//! and out ahead while riding one. Shot, they flash; killed, they fly apart.
+//! Javelins in flight or stuck in things are always models.
 //!
 //! In third person the player is a walker too, in the grey of the gun
-//! sprite's hand and holding the gun. It stands about, walks and runs,
+//! sprite's hand and holding the weapon. It stands about, walks and runs,
 //! blending between them with its speed; leans into turns, speeding up and
-//! braking; jumps, falls, dashes and hovers; and raises the gun to shoot.
-//! On the surfboard (seen in first person too, looking down) it rides
-//! side-on, crouching as the hover pushes, leaning into its turns.
+//! braking; jumps, falls, dashes and hovers; raises the gun to shoot,
+//! follows through throwing the javelin and lunges along it riding it. On
+//! the surfboard (seen in first person too, looking down) it rides side-on,
+//! crouching as the hover pushes, leaning into its turns.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -18,8 +21,9 @@ use bevy::prelude::*;
 
 use crate::build::MeshBuf;
 use crate::collision::CollisionWorld;
-use crate::combat::Combat;
+use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::enemies::{Enemy, EnemySprite, Species};
+use crate::javelin::{LEAD, Quiver};
 use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, RADIUS};
 use crate::{GameState, MainCamera, PlayerSettings};
 
@@ -27,9 +31,12 @@ pub struct ModelPlugin;
 
 impl Plugin for ModelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load).add_systems(PostStartup, (spawn_gun, spawn_avatar)).add_systems(
+        app.add_systems(Startup, load).add_systems(PostStartup, (spawn_gun, spawn_javelin, spawn_avatar)).add_systems(
             Update,
-            (rig_new_enemies, switch, animate_enemies, animate_gun, animate_avatar).chain().after(crate::cubes::PhysicsSet),
+            (rig_new_enemies, switch, animate_enemies, animate_gun, animate_javelin, animate_avatar)
+                .chain()
+                .after(crate::cubes::PhysicsSet)
+                .after(WeaponSet),
         );
     }
 }
@@ -283,6 +290,14 @@ struct ModelAssets {
     flash: Handle<StandardMaterial>,
     /// The surfboard, and what glows on it.
     board: [Handle<Mesh>; 2],
+    javelin: JavelinLook,
+}
+
+/// The javelin: its grip at the origin, its tip [`LEAD`] along -z.
+#[derive(Resource, Clone)]
+pub struct JavelinLook {
+    pub mesh: Handle<Mesh>,
+    pub material: Handle<StandardMaterial>,
 }
 
 fn walker_meshes(skin: Color) -> Vec<Mesh> {
@@ -410,6 +425,21 @@ fn board_meshes() -> [Mesh; 2] {
     [body.mesh(), glow.mesh()]
 }
 
+/// The javelin, in the sprite's gold: a shaft tapering to a pale point at
+/// the tip ([`LEAD`] along -z from the grip, at the origin, which is bound
+/// in a darker band) and a little at the tail.
+fn javelin_mesh() -> Mesh {
+    let (gold, band, point) = (srgb(255, 215, 119), srgb(196, 150, 70), srgb(255, 238, 190));
+    let at = |z: f32| Vec3::new(0.0, 0.0, z);
+    let mut j = Shape::default();
+    j.tube(at(0.3), at(0.2), (0.012, 0.02), 6, gold);
+    j.tube(at(0.2), at(0.08), (0.02, 0.02), 6, gold);
+    j.tube(at(0.08), at(-0.08), (0.023, 0.023), 6, band);
+    j.tube(at(-0.08), at(-LEAD + 0.32), (0.02, 0.018), 6, gold);
+    j.tube(at(-LEAD + 0.32), at(-LEAD), (0.018, 0.002), 6, point);
+    j.mesh()
+}
+
 /// The muzzle flash seen from outside: the star, and crossed spikes along the
 /// barrel so it shows from the side too.
 fn burst_mesh() -> Mesh {
@@ -430,6 +460,17 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     let gun = gun_meshes().map(&mut add);
     let burst = add(burst_mesh());
     let board = board_meshes().map(&mut add);
+    let javelin = JavelinLook {
+        mesh: add(javelin_mesh()),
+        // A little glow, so it shows in the dark.
+        material: materials.add(StandardMaterial {
+            perceptual_roughness: 0.55,
+            reflectance: 0.3,
+            emissive: LinearRgba::rgb(0.05, 0.035, 0.01),
+            ..default()
+        }),
+    };
+    commands.insert_resource(javelin.clone());
     commands.insert_resource(ModelAssets {
         walker,
         fly,
@@ -460,6 +501,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
             ..default()
         }),
         board,
+        javelin,
     });
 }
 
@@ -749,7 +791,7 @@ fn animate_gun(
     mut lights: Query<&mut PointLight>,
 ) {
     let Ok((mut gun, mut tf, mut visibility)) = guns.single_mut() else { return };
-    let shown = game.models && settings.gun && !player.third_person;
+    let shown = game.models && settings.weapon == Weapon::Gun && !player.third_person;
     visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
     let t = combat.since_shot;
     let firing = shown && t < 0.06;
@@ -781,6 +823,7 @@ fn animate_gun(
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     let bob = Vec3::new(gun.bob.sin() * 0.006, -(gun.bob * 2.0).cos().abs() * 0.005, 0.0) * gun.sway;
     let at = GUN_AT + bob + Vec3::new(-gun.lag.x * 0.04, -gun.lag.y * 0.04, 0.0) + Vec3::new(0.0, 0.004, 0.028) * kick;
+    let at = at - Vec3::Y * (RAISE_DROP * raising(combat.since_switch));
     tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
     tf.rotation = Quat::from_rotation_y(0.07 + gun.lag.x * 0.5) * Quat::from_rotation_x(0.04 + 0.32 * kick + gun.lag.y * 0.4);
     tf.scale = Vec3::splat(GUN_SCALE * fov);
@@ -802,6 +845,97 @@ fn animate_gun(
     }
 }
 
+/// How far (from the eye) a weapon in first person sits below its place
+/// when it has just come out, as it comes up.
+const RAISE_DROP: f32 = 0.12;
+
+/// How much of the way up a weapon still has to come, `t` seconds after it
+/// came out (1 to 0).
+fn raising(t: f32) -> f32 {
+    (1.0 - t / 0.18).max(0.0).powi(2)
+}
+
+/// Where the end of the first-person gun's barrel is, from the eye, at rest
+/// (for the line along a shot).
+pub fn gun_muzzle(fov: f32) -> Vec3 {
+    let fov = (fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+    let rotation = Quat::from_rotation_y(0.07) * Quat::from_rotation_x(0.04);
+    let translation = Vec3::new(GUN_AT.x * fov, GUN_AT.y * fov, GUN_AT.z);
+    Transform { translation, rotation, scale: Vec3::splat(GUN_SCALE * fov) }.transform_point(MUZZLE)
+}
+
+// ---------------------------------------------------------------------------
+// The javelin in first person
+
+#[derive(Component)]
+struct JavelinModel {
+    bob: f32,
+    sway: f32,
+    time: f32,
+}
+
+/// Where the javelin's grip sits in front of the eye (at the default field
+/// of view) held up at the side, and riding one; and how big it is. Small
+/// and close, like the gun, so it never reaches into walls.
+const JAVELIN_AT: Vec3 = Vec3::new(0.1, -0.13, -0.19);
+const JAVELIN_RIDE: Vec3 = Vec3::new(0.085, -0.1, -0.15);
+const JAVELIN_SCALE: f32 = 0.17;
+
+/// Always there, tiny while it isn't in hand: which also gets thrown ones
+/// ready to draw at once (see `animate_gun`).
+fn spawn_javelin(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<Entity, With<MainCamera>>) {
+    let look = &assets.javelin;
+    let tiny = Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(1e-4));
+    let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
+    commands.spawn((JavelinModel { bob: 0.0, sway: 0.0, time: 0.0 }, model, tiny, ChildOf(*camera)));
+}
+
+/// The javelin in first person: held up at the side, bobbing while walking;
+/// riding one, pointing ahead and juddering; gone from the hand when thrown
+/// until the next one comes up.
+#[allow(clippy::too_many_arguments)]
+fn animate_javelin(
+    time: Res<Time>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    player: Res<Player>,
+    combat: Res<Combat>,
+    quiver: Res<Quiver>,
+    mut models: Query<(&mut JavelinModel, &mut Transform)>,
+) {
+    let Ok((mut j, mut tf)) = models.single_mut() else { return };
+    let shown = game.models && settings.weapon == Weapon::Javelin && !player.third_person;
+    let held = quiver.in_hand() || quiver.ride.is_some();
+    if !shown || !held {
+        tf.scale = Vec3::splat(1e-4);
+        return;
+    }
+    let dt = time.delta_secs();
+    j.time += dt;
+    let speed = Vec2::new(player.vel.x, player.vel.z).length();
+    let walking = player.mode == MoveMode::Walk && player.grounded && speed > 0.5;
+    j.bob += dt * speed * 1.3;
+    j.sway += ((walking as u8 as f32) - j.sway) * (1.0 - (-8.0 * dt).exp());
+    let (at, dir) = match quiver.ride {
+        Some(_) => {
+            let judder = Vec3::new((j.time * 71.0).sin(), (j.time * 53.0).cos(), 0.0) * 0.003;
+            (JAVELIN_RIDE + judder, Vec3::new(-0.22, 0.17, -1.0))
+        }
+        None => {
+            let bob = Vec3::new(j.bob.sin() * 0.006, -(j.bob * 2.0).cos().abs() * 0.005, 0.0) * j.sway;
+            (JAVELIN_AT + bob, Vec3::new(-0.12, 1.0, -0.35))
+        }
+    };
+    // Coming up: a new one after a throw, or the javelin after a change.
+    let up = raising(combat.since_switch).max((1.0 - quiver.since_ready / 0.15).clamp(0.0, 1.0).powi(2));
+    let at = at - Vec3::Y * (RAISE_DROP * up);
+    // Same size on screen at any field of view.
+    let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+    tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
+    tf.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize());
+    tf.scale = Vec3::splat(JAVELIN_SCALE * fov);
+}
+
 // ---------------------------------------------------------------------------
 // The player's body (third person)
 
@@ -812,6 +946,8 @@ struct Avatar {
     gun: Entity,
     flash: Entity,
     light: Entity,
+    /// The javelin in hand (tiny while it isn't).
+    spear: Entity,
     /// The surfboard (its own entity, shown in first person too), and the
     /// light under it.
     board: Entity,
@@ -819,8 +955,8 @@ struct Avatar {
     /// Through the stride: 0..1 is a step with each foot.
     phase: f32,
     /// Eased: pace over the ground, how far into the air, the whole body's
-    /// lean (forwards, to the left), how far the gun is raised, how much
-    /// it's on the board, crouching on it and dashing.
+    /// lean (forwards, to the left), how far the weapon is raised, how much
+    /// it's on the board, crouching on it, dashing and riding a javelin.
     pace: f32,
     air: f32,
     lean: Vec2,
@@ -828,6 +964,7 @@ struct Avatar {
     surf: f32,
     crouch: f32,
     dash: f32,
+    sling: f32,
     time: f32,
     /// Last frame's velocity, to lean into speeding up, braking and turning
     /// (and crouch as the hover pushes); time off the ground.
@@ -847,6 +984,9 @@ const FLOOR: f32 = HALF + RADIUS;
 /// grip is in the fist and the barrel runs along the arm.
 const HAND_GUN: f32 = 1.3;
 const HAND_GRIP: Vec3 = Vec3::new(0.0, -0.31, -0.065);
+/// The javelin in hand, gripped in the fist: held up past the arm (leaning
+/// forwards a little to clear it), or along the arm when raised.
+const SPEAR_UP: f32 = FRAC_PI_2 - 0.25;
 
 /// How bright the glow under the surfboard is.
 const BOARD_GLOW: f32 = 20_000.0;
@@ -1156,6 +1296,22 @@ fn aim_arm(local: &mut [Transform; walker::COUNT], aim: Vec3, w: f32) {
     local[FOREARMS[1]].rotation = local[FOREARMS[1]].rotation.slerp(want, w);
 }
 
+/// Where the muzzle of the body's gun is as it holds it up at `target`
+/// (third person): posed standing, which is near enough while it moves too.
+/// For the line along a shot.
+pub fn avatar_muzzle(player: &Player, target: Vec3) -> Vec3 {
+    let feet = player.pos - Vec3::Y * if player.mode == MoveMode::Walk { FLOOR } else { EYE + FLOOR };
+    let rot = Quat::from_rotation_y(player.heading);
+    let root = Transform::from_translation(feet + Vec3::Y * FLOOR).with_rotation(rot);
+    let standing = Motion { phase: 0.0, pace: 0.0, air: 0.0, rising: 0.5, flying: false, time: 0.0 };
+    let mut local = part_transforms(&body_pose(&standing));
+    let shoulder = root.transform_point(globals(&local)[walker::ARMS[1]].translation);
+    let aim = rot.inverse() * (target - shoulder).normalize_or(player.look_rotation() * Vec3::NEG_Z);
+    aim_arm(&mut local, aim, 1.0);
+    let grip = Transform { translation: HAND_GRIP, rotation: Quat::from_rotation_x(-FRAC_PI_2), scale: Vec3::splat(HAND_GUN) };
+    root.mul_transform(globals(&local)[walker::FOREARMS[1]]).mul_transform(grip).transform_point(MUZZLE)
+}
+
 fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
     let root = commands.spawn((Transform::default(), Visibility::Hidden)).id();
     let mut parts: Vec<Entity> = Vec::with_capacity(walker::COUNT);
@@ -1180,6 +1336,10 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
             ChildOf(gun),
         ))
         .id();
+    let look = &assets.javelin;
+    let held = Transform::from_translation(HAND_GRIP).with_scale(Vec3::splat(1e-4));
+    let spear = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()), held);
+    let spear = commands.spawn((spear, ChildOf(parts[walker::FOREARMS[1]]))).id();
     // The board, tiny while it isn't out (likewise), lighting the ground
     // under it.
     let board = commands.spawn((Transform::from_scale(Vec3::splat(1e-4)), Visibility::Inherited)).id();
@@ -1198,6 +1358,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         gun,
         flash,
         light,
+        spear,
         board,
         board_light,
         phase: 0.0,
@@ -1208,6 +1369,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         surf: 0.0,
         crouch: 0.0,
         dash: 0.0,
+        sling: 0.0,
         time: 0.0,
         last_vel: Vec3::ZERO,
         falling: 0.0,
@@ -1225,6 +1387,7 @@ fn animate_avatar(
     settings: Res<PlayerSettings>,
     player: Res<Player>,
     combat: Res<Combat>,
+    quiver: Res<Quiver>,
     mut world: ResMut<CollisionWorld>,
     mut avatars: Query<(&mut Avatar, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<Avatar>>,
@@ -1235,7 +1398,8 @@ fn animate_avatar(
     let seen = player.third_person && player.boom > 0.6;
     visibility.set_if_neq(if seen { Visibility::Inherited } else { Visibility::Hidden });
     let t = combat.since_shot;
-    let firing = seen && settings.gun && t < 0.06;
+    let gun = settings.weapon == Weapon::Gun;
+    let firing = seen && gun && t < 0.06;
     if let Ok(mut light) = lights.get_mut(avatar.light) {
         light.intensity = if firing { 40_000.0 * (1.0 - t / 0.06) } else { 0.0 };
     }
@@ -1247,8 +1411,10 @@ fn animate_avatar(
     let flying = player.mode != MoveMode::Walk;
     let riding = player.riding && !flying;
     let dashing = player.dash > 0.0;
+    let slinging = player.sling.is_some();
     a.surf += ((riding as u8 as f32) - a.surf) * ease(10.0);
     a.dash += ((dashing as u8 as f32) - a.dash) * ease(if dashing { 25.0 } else { 6.0 });
+    a.sling += ((slinging as u8 as f32) - a.sling) * ease(if slinging { 25.0 } else { 6.0 });
     let speed = Vec2::new(player.vel.x, player.vel.z).length();
     let (accel, speeding) = match dt > 0.0 {
         true => ((player.vel - a.last_vel) / dt, (speed - Vec2::new(a.last_vel.x, a.last_vel.z).length()) / dt),
@@ -1268,12 +1434,12 @@ fn animate_avatar(
     let rising = (0.5 + player.vel.y / 8.0).clamp(0.0, 1.0);
     // Lean into turns and into speeding up and braking: on foot as hard as
     // the grip pulls sideways, on the board as it's pushed about; flying,
-    // into where it's going; dashing on foot, into the dash.
+    // into where it's going; dashing on foot or riding a javelin, into it.
     let forward = Vec3::new(-player.heading.sin(), 0.0, -player.heading.cos());
     let left = Vec3::new(forward.z, 0.0, -forward.x);
     let ahead = if flying { -0.03 * speed } else { -0.012 * speeding }.clamp(-0.4, 0.2);
     let side = (0.8 * speed * player.turn / GRAVITY).clamp(-0.35, 0.35);
-    let on_foot = Vec2::new(ahead - 0.3 * a.dash, side) * (1.0 - 0.7 * a.air);
+    let on_foot = Vec2::new(ahead - 0.3 * a.dash.max(a.sling), side) * (1.0 - 0.7 * a.air);
     let on_board = Vec2::new(
         (-0.015 * accel.dot(forward)).clamp(-0.3, 0.2),
         (0.8 * accel.dot(left) / GRAVITY).clamp(-0.45, 0.45),
@@ -1309,20 +1475,42 @@ fn animate_avatar(
     if a.dash > 1e-3 {
         pose = pose.mix(&dash_pose(a.surf), a.dash);
     }
+    // Riding a javelin: lunging after it.
+    if a.sling > 1e-3 {
+        pose = pose.mix(&dash_pose(0.0), a.sling);
+    }
     let mut local = part_transforms(&pose);
 
-    // Raise the gun at whatever the crosshair is on.
-    let aiming = settings.gun && t < 0.5;
+    // Raise the weapon: the gun at whatever the crosshair is on; the javelin
+    // to throw it there, following through after; or out ahead along the
+    // arc while riding one.
+    let along = player.sling.as_ref().map(|s| s.flight.direction(s.s));
+    let thrown = quiver.since_throw;
+    let aiming = match settings.weapon {
+        Weapon::Gun => t < 0.5,
+        Weapon::Javelin => along.is_some() || thrown < 0.4,
+        Weapon::Empty => false,
+    };
     let rate = if aiming { 25.0 } else { 5.0 };
     a.aim += ((aiming as u8 as f32) - a.aim) * ease(rate);
     if a.aim > 0.01 {
-        let (from, dir) = player.sight();
-        let target = from + dir * world.ray(from, from + dir * 80.0).map_or(80.0, |h| 80.0 * h.t);
         let shoulder = root.transform_point(globals(&local)[walker::ARMS[1]].translation);
-        let aim = rot.inverse() * (target - shoulder).normalize_or(dir);
-        // Each shot kicks the gun up.
-        let kick = if t < 0.03 { t / 0.03 } else { (-(t - 0.03) / 0.08).exp() };
-        let aim = Quat::from_axis_angle(aim.cross(Vec3::Y).normalize_or(Vec3::X), 0.35 * kick) * aim;
+        let (aim, swing) = match along {
+            Some(along) => (along, 0.0),
+            None => {
+                let (from, dir) = player.sight();
+                let target = from + dir * world.ray(from, from + dir * 80.0).map_or(80.0, |h| 80.0 * h.t);
+                let swing = match settings.weapon {
+                    // Each shot kicks the gun up.
+                    Weapon::Gun => 0.35 * if t < 0.03 { t / 0.03 } else { (-(t - 0.03) / 0.08).exp() },
+                    // From over the shoulder down through the throw.
+                    _ => 0.5 - 0.9 * smoothstep(0.0, 0.3, thrown),
+                };
+                ((target - shoulder).normalize_or(dir), swing)
+            }
+        };
+        let aim = rot.inverse() * aim;
+        let aim = Quat::from_axis_angle(aim.cross(Vec3::Y).normalize_or(Vec3::X), swing) * aim;
         aim_arm(&mut local, aim, a.aim);
     }
     for (&part, pose) in a.parts.iter().zip(local) {
@@ -1330,8 +1518,15 @@ fn animate_avatar(
             *tf = pose;
         }
     }
-    if let Ok(mut gun) = shown.get_mut(a.gun) {
-        gun.set_if_neq(if settings.gun { Visibility::Inherited } else { Visibility::Hidden });
+    if let Ok(mut held) = shown.get_mut(a.gun) {
+        held.set_if_neq(if gun { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    // The javelin: held up past the arm while it hangs, turning to point
+    // along it as it comes up; tiny while it isn't in hand.
+    if let Ok(mut spear) = parts.get_mut(a.spear) {
+        let held = settings.weapon == Weapon::Javelin && (quiver.in_hand() || quiver.ride.is_some());
+        let rotation = Quat::from_rotation_x(SPEAR_UP).slerp(Quat::from_rotation_x(-FRAC_PI_2), a.aim);
+        *spear = Transform { translation: HAND_GRIP, rotation, scale: Vec3::splat(if held { 1.0 } else { 1e-4 }) };
     }
     if t < a.since_shot {
         a.roll = (a.roll + 2.4) % TAU;
@@ -1426,6 +1621,23 @@ mod tests {
                     assert!(tilt < 1.0, "{label}: a foot tilted {tilt:.1}°");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_body_holds_its_gun_out_at_the_target() {
+        // In third person a shot's line starts at the muzzle of the gun the
+        // body holds up: at arm's length out from the shoulder, towards the
+        // target, wherever that is.
+        let mut player = Player::default();
+        (player.pos, player.heading, player.third_person) = (Vec3::new(1.0, FLOOR, 2.0), 0.4, true);
+        let shoulder = player.eye() + Quat::from_rotation_y(0.4) * Vec3::new(0.09, -0.4, 0.0);
+        for target in [Vec3::new(-3.0, 1.5, -8.0), Vec3::new(5.0, 6.0, -4.0), Vec3::new(0.0, 0.0, -3.0)] {
+            let muzzle = avatar_muzzle(&player, target);
+            let reach = muzzle - shoulder;
+            assert!((0.6..1.0).contains(&reach.length()), "{target}: muzzle {:.2} m from the shoulder", reach.length());
+            let towards = reach.normalize().dot((target - shoulder).normalize());
+            assert!(towards > 0.85, "{target}: muzzle at {muzzle}, not out towards it ({towards:.2})");
         }
     }
 

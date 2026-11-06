@@ -9,17 +9,22 @@
 //!
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
-//! * combat: walkers, flies (how many), gun (0|1), ahead (kind:metres,...
-//!   spawned in front of the player, e.g. walker:5,fly:3,cube:4; cubes at
-//!   the same distance stack), cube (their size), press also takes Fire
-//!   (the left mouse button)
-//! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open)
+//! * combat: walkers, flies (how many), weapon (empty|gun|javelin; gun=0|1
+//!   also works), ahead (kind:metres,... spawned in front of the player,
+//!   e.g. walker:5,fly:3,cube:4; cubes at the same distance stack), cube
+//!   (their size), guide (0|1: the javelin's aim guide), ride (the ride
+//!   acceleration); press and hold also take Fire and Right (the left and
+//!   right mouse buttons), wheel (STEPS@FRAME,... scrolls the mouse wheel,
+//!   down for positive)
+//! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
+//!   tab (settings: the menu's settings page)
 //! * procedural: world (islands|terrain|city); islands: count, shapes,
 //!   paths (indices into their lists), gap, rise, width; terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
 //!   block, over, under, tall
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
-//!   surfboard on, so Ctrl rides it), view (inside|outside|top|goal), eye /
+//!   surfboard on, so Ctrl rides it), dash (off|facing|look|keys), view
+//!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
 //!   taps N/F/V/H/B/R/Q/M/Space/Esc), hold (KEY@FROM-TO,... holds
@@ -30,17 +35,19 @@
 //!   novsync (1 = uncapped frame rate), menu (1 = keep the menu open)
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
-use crate::combat::Combat;
+use crate::combat::{Combat, Weapon};
 use crate::cubes::{self, CubeAssets};
 use crate::enemies::{self, EnemyAssets, EnemyRng, EnemySettings, Species};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
+use crate::javelin::Quiver;
 use crate::maze::Algorithm;
-use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
+use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, TerrainStyle};
-use crate::{Category, CurrentWorld, GameState, MazeSettings, PlayerSettings};
+use crate::{Category, CurrentWorld, GameState, MazeSettings, MenuTab, PlayerSettings};
 
 pub struct DebugPlugin;
 
@@ -102,7 +109,19 @@ fn apply_preset(
         enemy_settings.flies = n as u32;
     }
     if let Some(v) = shot.get("gun") {
-        player_settings.gun = v == "1";
+        player_settings.weapon = if v == "1" { Weapon::Gun } else { Weapon::Empty };
+    }
+    if let Some(v) = shot.get("weapon") {
+        player_settings.weapon = Weapon::ALL.into_iter().find(|w| w.name().eq_ignore_ascii_case(v)).unwrap_or(Weapon::Gun);
+    }
+    if let Some(v) = shot.get("dash") {
+        player_settings.dash = DashMode::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(v)).unwrap_or_default();
+    }
+    if let Some(v) = shot.get("guide") {
+        player_settings.javelin_guide = v == "1";
+    }
+    if let Some(v) = shot.num("ride") {
+        player_settings.ride_accel = v;
     }
     if let Some(v) = shot.get("board") {
         player_settings.surfboard = v == "1";
@@ -205,6 +224,9 @@ fn apply_preset(
         _ => MoveMode::Walk,
     };
     game.menu_open = shot.get("menu") == Some("1");
+    if shot.get("tab") == Some("settings") {
+        game.menu_tab = MenuTab::Settings;
+    }
     shot.menu = game.menu_open;
 }
 
@@ -230,21 +252,43 @@ fn key_code(name: &str) -> Option<KeyCode> {
     })
 }
 
-fn hold_keys(mut shot: ResMut<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut mouse: ResMut<ButtonInput<MouseButton>>) {
-    // walk=SECONDS holds W; hold=KEY@FROM-TO,... holds keys from one frame
-    // until another.
-    let mut held = Vec::new();
+/// Fire is the left mouse button, Right the right one.
+fn mouse_button(name: &str) -> Option<MouseButton> {
+    match name {
+        "Fire" => Some(MouseButton::Left),
+        "Right" => Some(MouseButton::Right),
+        _ => None,
+    }
+}
+
+fn hold_keys(
+    mut shot: ResMut<Shot>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut scroll: ResMut<AccumulatedMouseScroll>,
+) {
+    // walk=SECONDS holds W; hold=KEY@FROM-TO,... holds keys (and mouse
+    // buttons) from one frame until another.
+    let (mut held, mut held_buttons) = (Vec::new(), Vec::new());
     if shot.walk_frames > 0 {
         held.push(KeyCode::KeyW);
     }
-    let mut managed = vec![KeyCode::KeyW];
+    let (mut managed, mut managed_buttons) = (vec![KeyCode::KeyW], Vec::new());
     for hold in shot.get("hold").unwrap_or("").split(',') {
         let Some((key, span)) = hold.split_once('@') else { continue };
         let Some((from, to)) = span.split_once('-') else { continue };
-        let (Ok(from), Ok(to), Some(code)) = (from.parse::<u32>(), to.parse::<u32>(), key_code(key)) else { continue };
-        managed.push(code);
-        if (from..to).contains(&(shot.frame + 1)) {
-            held.push(code);
+        let (Ok(from), Ok(to)) = (from.parse::<u32>(), to.parse::<u32>()) else { continue };
+        let on = (from..to).contains(&(shot.frame + 1));
+        if let Some(button) = mouse_button(key) {
+            managed_buttons.push(button);
+            if on {
+                held_buttons.push(button);
+            }
+        } else if let Some(code) = key_code(key) {
+            managed.push(code);
+            if on {
+                held.push(code);
+            }
         }
     }
     for code in managed {
@@ -256,17 +300,35 @@ fn hold_keys(mut shot: ResMut<Shot>, mut keys: ResMut<ButtonInput<KeyCode>>, mut
             keys.release(code);
         }
     }
+    for button in managed_buttons {
+        if held_buttons.contains(&button) {
+            if !mouse.pressed(button) {
+                mouse.press(button);
+            }
+        } else if mouse.pressed(button) {
+            mouse.release(button);
+        }
+    }
+    // wheel=STEPS@FRAME,...: scroll the wheel (down for positive).
+    for turn in shot.get("wheel").unwrap_or("").split(',') {
+        let Some((steps, frame)) = turn.split_once('@') else { continue };
+        let (Ok(steps), Ok(frame)) = (steps.parse::<f32>(), frame.parse::<u32>()) else { continue };
+        if shot.frame + 1 == frame {
+            scroll.unit = MouseScrollUnit::Line;
+            scroll.delta.y -= steps;
+        }
+    }
     // press=KEY@FRAME,KEY@FRAME: tap keys on given frames.
     let mut toggled = false;
     for tap in shot.get("press").unwrap_or("").split(',') {
         let Some((key, frame)) = tap.split_once('@') else { continue };
         let Ok(frame) = frame.parse::<u32>() else { continue };
         let (down, up) = (shot.frame + 1 == frame, shot.frame == frame);
-        if key == "Fire" {
+        if let Some(button) = mouse_button(key) {
             if down {
-                mouse.press(MouseButton::Left);
+                mouse.press(button);
             } else if up {
-                mouse.release(MouseButton::Left);
+                mouse.release(button);
             }
             continue;
         }
@@ -296,6 +358,8 @@ fn shoot(
     current: Option<Res<CurrentWorld>>,
     diagnostics: Res<DiagnosticsStore>,
     combat: Res<Combat>,
+    quiver: Res<Quiver>,
+    settings: Res<PlayerSettings>,
     enemy_assets: Option<Res<EnemyAssets>>,
     cube_assets: Option<Res<CubeAssets>>,
     mut enemy_rng: ResMut<EnemyRng>,
@@ -392,7 +456,7 @@ fn shoot(
         info!(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
-             error {:?}",
+             weapon {:?} ride {:?} reload {:.2} coast {} error {:?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -407,6 +471,10 @@ fn shoot(
             combat.health,
             combat.kills,
             combat.deaths,
+            settings.weapon,
+            player.sling.as_ref().map(|s| (s.s, s.speed)),
+            quiver.reload,
+            player.coast,
             game.error
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));

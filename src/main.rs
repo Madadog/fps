@@ -7,8 +7,10 @@ mod collision;
 mod combat;
 mod cubes;
 mod debug;
+mod effects;
 mod enemies;
 mod geometry;
+mod javelin;
 mod maze;
 mod mesher;
 mod models;
@@ -30,9 +32,10 @@ use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
 use build::BuildParams;
 use collision::CollisionWorld;
+use combat::Weapon;
 use geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling};
 use maze::{Algorithm, Maze};
-use player::{EYE, HALF, MoveMode, Player, PlayerPlugin, PlayerSet, RADIUS};
+use player::{DashMode, EYE, HALF, MoveMode, Player, PlayerPlugin, PlayerSet, RADIUS};
 use procedural::{MAT_COUNT, Mat, ProcSettings};
 
 fn main() {
@@ -56,6 +59,8 @@ fn main() {
             cubes::CubePlugin,
             spawn::SpawnPlugin,
             models::ModelPlugin,
+            javelin::JavelinPlugin,
+            effects::EffectsPlugin,
         ))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
@@ -196,12 +201,23 @@ pub struct PlayerSettings {
     pub fly_speed: f32,
     /// Full health.
     pub health: f32,
-    /// Carry the gun.
-    pub gun: bool,
+    /// What's in hand (the scroll wheel picks).
+    pub weapon: Weapon,
     /// Damage per shot.
     pub gun_damage: f32,
     /// Shots per second while the button is held.
     pub fire_rate: f32,
+    /// The javelin: how fast it's thrown (m/s), how hard it falls (m/s²),
+    /// how much it hurts and how long the next one takes to come to hand (s).
+    pub javelin_speed: f32,
+    pub javelin_gravity: f32,
+    pub javelin_damage: f32,
+    pub javelin_reload: f32,
+    /// Riding a javelin (holding right click) along its arc: how quickly it
+    /// speeds up (m/s², below zero slowing down).
+    pub ride_accel: f32,
+    /// Show where a javelin in hand would fly.
+    pub javelin_guide: bool,
     /// Third person: seconds to turn about on the spot.
     pub turn_time: f32,
     /// Third person: the tightest circle the body can run round at the
@@ -227,7 +243,9 @@ pub struct PlayerSettings {
     pub board_speed: f32,
     pub board_thrust: f32,
     pub board_friction: f32,
-    /// The dash: how fast (m/s), and for how long (s).
+    /// The dash: which way it goes (or not at all), how fast (m/s), and for
+    /// how long (s).
+    pub dash: DashMode,
     pub dash_speed: f32,
     pub dash_time: f32,
 }
@@ -241,9 +259,15 @@ impl Default for PlayerSettings {
             jump_height: 1.2,
             fly_speed: 7.0,
             health: 100.0,
-            gun: true,
+            weapon: Weapon::Gun,
             gun_damage: 25.0,
             fire_rate: 4.0,
+            javelin_speed: 30.0,
+            javelin_gravity: 12.0,
+            javelin_damage: 60.0,
+            javelin_reload: 0.6,
+            ride_accel: 5.0,
+            javelin_guide: true,
             turn_time: 0.3,
             turn_radius: 1.0,
             acceleration: 20.0,
@@ -256,15 +280,27 @@ impl Default for PlayerSettings {
             board_speed: 14.0,
             board_thrust: 20.0,
             board_friction: 2.0,
+            dash: DashMode::Facing,
             dash_speed: 18.0,
             dash_time: 0.25,
         }
     }
 }
 
+/// The pages of the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MenuTab {
+    /// What world to make next.
+    #[default]
+    Generation,
+    /// How the game plays.
+    Settings,
+}
+
 #[derive(Resource)]
 pub struct GameState {
     pub menu_open: bool,
+    pub menu_tab: MenuTab,
     pub win_dialog: bool,
     pub regenerate: bool,
     pub show_path: bool,
@@ -286,6 +322,7 @@ impl Default for GameState {
     fn default() -> Self {
         Self {
             menu_open: true,
+            menu_tab: MenuTab::Generation,
             win_dialog: false,
             regenerate: true,
             show_path: false,

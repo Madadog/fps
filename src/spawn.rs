@@ -1,17 +1,19 @@
 //! The spawn menu (Q): pick something and it appears where the crosshair
 //! points, if there's room for it. While the menu is open a wireframe shows
-//! where; right click while playing spawns another of the last thing picked.
-//! Spawned things go with the world, or with the menu's "Remove" button.
+//! where; right click while playing spawns another of the last thing picked
+//! (unless the javelin is in hand: right click rides it). Spawned things go
+//! with the world, or with the menu's "Remove" button.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::{CollisionWorld, Obb, closest_segment_box, depenetrate};
+use crate::combat::Weapon;
 use crate::cubes::{self, CubeAssets, PhysicsSet};
 use crate::enemies::{self, EnemyAssets, EnemyRng, EnemySettings, Species};
 use crate::physics;
 use crate::player::{HALF, MoveMode, Player, RADIUS};
-use crate::{CurrentWorld, GameState};
+use crate::{CurrentWorld, GameState, PlayerSettings};
 
 /// How far away things can be put.
 const REACH: f32 = 60.0;
@@ -79,12 +81,14 @@ impl Plugin for SpawnPlugin {
     }
 }
 
-/// Number keys spawn while the menu is open, right click while it isn't.
+/// Number keys spawn while the menu is open, right click while it isn't
+/// (and the javelin isn't in hand).
 fn keys(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     cursor: Single<&CursorOptions>,
     game: Res<GameState>,
+    player_settings: Res<PlayerSettings>,
     mut settings: ResMut<SpawnSettings>,
 ) {
     if !game.playing() {
@@ -97,7 +101,10 @@ fn keys(
                 settings.request = Some(kind);
             }
         }
-    } else if mouse.just_pressed(MouseButton::Right) && cursor.grab_mode != CursorGrabMode::None {
+    } else if mouse.just_pressed(MouseButton::Right)
+        && cursor.grab_mode != CursorGrabMode::None
+        && player_settings.weapon != Weapon::Javelin
+    {
         settings.request = Some(settings.chosen);
     }
 }
