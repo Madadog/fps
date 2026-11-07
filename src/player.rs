@@ -174,8 +174,10 @@ pub struct Seat {
     /// Where the hips are, and the vehicle's turn (the body's too).
     pub hips: Vec3,
     pub rot: Quat,
-    /// Astride (a motorcycle) rather than sitting in.
-    pub astride: bool,
+    /// Where the hands go (left, right) and the feet, from the hips, in the
+    /// vehicle's frame; and how far the body leans back (forward, below 0).
+    pub reach: [Vec3; 4],
+    pub lean: f32,
     /// In first person the eye; in third, the point the camera turns about
     /// and how far behind it stays.
     pub eye: Vec3,

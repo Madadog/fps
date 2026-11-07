@@ -221,6 +221,34 @@ impl Shape {
     pub(crate) fn mesh(self) -> Mesh {
         self.0.into_mesh()
     }
+
+    /// The same, turned inside out: seen from inside (a cabin's lining).
+    pub(crate) fn inside_out(mut self) -> Shape {
+        for t in self.0.indices.chunks_mut(3) {
+            t.swap(1, 2);
+        }
+        for n in &mut self.0.normals {
+            *n = (-Vec3::from_array(*n)).to_array();
+        }
+        self
+    }
+
+    /// Add `other`'s triangles to these.
+    pub(crate) fn append(&mut self, other: Shape) {
+        let base = self.0.positions.len() as u32;
+        let o = other.0;
+        self.0.positions.extend(o.positions);
+        self.0.normals.extend(o.normals);
+        self.0.uvs.extend(o.uvs);
+        self.0.colors.extend(o.colors);
+        self.0.indices.extend(o.indices.into_iter().map(|i| i + base));
+    }
+
+    /// Its triangles, for tests.
+    #[cfg(test)]
+    pub(crate) fn triangles(&self) -> Vec<[Vec3; 3]> {
+        self.0.indices.chunks(3).map(|t| [0, 1, 2].map(|k| Vec3::from_array(self.0.positions[t[k] as usize]))).collect()
+    }
 }
 
 pub(crate) fn srgb(r: u8, g: u8, b: u8) -> Color {
@@ -1663,22 +1691,47 @@ fn ride_pose(t: f32, crouch: f32, air: f32, ahead: f32) -> Pose {
     p
 }
 
-/// Sitting in a vehicle, hands on the wheel; or astride a motorcycle,
-/// leaning to the handlebars, knees in.
-fn seat_pose(astride: bool) -> Pose {
+/// The walker's limbs: upper arm and thigh lengths (to the next joint), and
+/// where the hand's and foot's middles are on the forearm and shin.
+const ARM: f32 = 0.3;
+const HAND: Vec3 = Vec3::new(0.0, -0.3, 0.0);
+const THIGH: f32 = 0.34;
+
+/// Turns for a limb hanging from its joint (down along -y): the upper part
+/// `upper` long, then the lower to its end at `end` (in its own frame), so
+/// that the end comes to `t` (from the joint, in the parent's frame), or as
+/// near as it reaches. It swings out sideways (about y) to face the target,
+/// then bends in that plane, the middle joint `bend` way: 1 with the lower
+/// part forward of the upper (an elbow), -1 behind it (a knee).
+fn limb(t: Vec3, upper: f32, end: Vec3, bend: f32) -> (Vec3, Vec3) {
+    let lower = end.length();
+    let lead = (-end.z).atan2(-end.y);
+    let yaw = (-t.x).atan2(-t.z).clamp(-1.2, 1.2);
+    let p = Quat::from_rotation_y(-yaw) * t;
+    let d = Vec2::new(p.y, p.z).length().clamp((upper - lower).abs() + 1e-3, upper + lower - 1e-3);
+    let b = bend * ((d * d - upper * upper - lower * lower) / (2.0 * upper * lower)).clamp(-1.0, 1.0).acos();
+    let aim = (-p.z).atan2(-p.y);
+    let a = aim - (lower * b.sin()).atan2(upper + lower * b.cos());
+    (Vec3::new(a, yaw, 0.0), Vec3::new(b - lead, 0.0, 0.0))
+}
+
+/// Sitting in a vehicle (or astride a motorcycle), leaning as its seat
+/// has it, hands reaching for the wheel (handlebars, controls) and feet for
+/// the pedals (footpegs), where the seat says.
+fn seat_pose(seat: &crate::player::Seat) -> Pose {
     use walker::*;
     let mut p = Pose::default();
-    // Thighs forward, shins back down; leaning back in a seat, forward on a bike.
-    let (thigh, knee, lean, spread) = if astride { (1.2, -1.45, -0.4, 0.28) } else { (1.45, -1.4, 0.12, 0.12) };
+    p.turns[TORSO] = Vec3::new(seat.lean, 0.0, 0.0);
+    p.turns[HEAD] = Vec3::new(-seat.lean * 0.8, 0.0, 0.0);
+    let torso = Quat::from_rotation_x(seat.lean);
     for side in 0..2 {
-        let out = outwards(side);
-        p.turns[THIGHS[side]] = Vec3::new(thigh, 0.0, out * spread);
-        p.turns[SHINS[side]] = Vec3::new(knee, 0.0, 0.0);
-        p.turns[ARMS[side]] = Vec3::new(1.0 - lean, 0.0, out * 0.2);
-        p.turns[FOREARMS[side]] = Vec3::new(0.35, 0.0, 0.0);
+        // From the hips to the feet; from the shoulders (on the leaning
+        // torso) to the hands.
+        let hip = WALKER_JOINTS[THIGHS[side]].1;
+        (p.turns[THIGHS[side]], p.turns[SHINS[side]]) = limb(seat.reach[2 + side] - hip, THIGH, FOOT, -1.0);
+        let shoulder = WALKER_JOINTS[ARMS[side]].1;
+        (p.turns[ARMS[side]], p.turns[FOREARMS[side]]) = limb(torso.inverse() * seat.reach[side] - shoulder, ARM, HAND, 1.0);
     }
-    p.turns[TORSO] = Vec3::new(lean, 0.0, 0.0);
-    p.turns[HEAD] = Vec3::new(-lean * 0.8, 0.0, 0.0);
     p
 }
 
@@ -1993,7 +2046,7 @@ fn animate_avatar(
     let rot = match player.seat {
         Some(seat) => {
             *root = Transform::from_translation(seat.hips - seat.rot * WALKER_JOINTS[walker::PELVIS].1).with_rotation(seat.rot);
-            pose = seat_pose(seat.astride);
+            pose = seat_pose(&seat);
             seat.rot
         }
         None => rot,
@@ -2066,6 +2119,41 @@ mod tests {
 
     fn moving(pace: f32, phase: f32) -> Motion {
         Motion { phase, pace, air: 0.0, rising: 0.5, flying: false, time: 3.0 }
+    }
+
+    #[test]
+    fn seated_hands_and_feet_reach_the_controls() {
+        use crate::vehicles::{Kind, Vehicle};
+        let mut wrong = Vec::new();
+        for kind in Kind::ALL {
+            let spec = kind.spec();
+            let seat = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY).seat();
+            let g = globals(&part_transforms(&seat_pose(&seat)));
+            // The model's root, in the vehicle's frame (the pelvis at the hips).
+            let root = spec.hips - WALKER_JOINTS[walker::PELVIS].1;
+            let at = |part: usize, p: Vec3| root + g[part].transform_point(p);
+            for side in 0..2 {
+                let hand = at(walker::FOREARMS[side], HAND);
+                let foot = at(walker::SHINS[side], FOOT);
+                assert!(hand.distance(spec.grips[side]) < 0.03, "{kind:?} hand {side} at {hand}, not {}", spec.grips[side]);
+                assert!(foot.distance(spec.feet[side]) < 0.03, "{kind:?} foot {side} at {foot}, not {}", spec.feet[side]);
+                // Knees forward of the hips; elbows down, below the shoulders.
+                let (knee, elbow) = (at(walker::SHINS[side], Vec3::ZERO), at(walker::FOREARMS[side], Vec3::ZERO));
+                let shoulder = at(walker::ARMS[side], Vec3::ZERO);
+                assert!(knee.z < spec.hips.z && elbow.y < shoulder.y - 0.05, "{kind:?}: knee {knee}, elbow {elbow}");
+            }
+            let eye = at(walker::HEAD, Vec3::new(0.0, 0.3, -0.215));
+            let top = at(walker::HEAD, Vec3::new(0.0, 0.27, 0.0)).y + 0.25;
+            eprintln!("{kind:?}: eye {eye} (spec {}), head top {top}", spec.eye);
+            // The head (and its antenna, 0.16 above) under a roof.
+            if kind == Kind::Sedan {
+                assert!(top + 0.16 < 1.78, "head through the roof: {top}");
+            }
+            if eye.distance(spec.eye) > 0.06 {
+                wrong.push(format!("{kind:?}: eye at {eye}, the camera at {}", spec.eye));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
