@@ -24,11 +24,11 @@
 //!   mouse wheel, down for positive)
 //! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
 //!   tab (settings: the menu's settings page)
-//! * procedural: world (islands|descent|terrain|city); islands: count,
+//! * procedural: world (islands|descent|terrain|city|megastructure); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
 //!   (descent); terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
-//!   block, over, under, tall
+//!   block, over, under, tall; megastructure: floors, across, deep, parkour
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), dash (off|facing|look|keys), view
 //!   (inside|outside|top|goal), eye /
@@ -212,6 +212,7 @@ fn apply_preset(
         s.procedural.kind = match world {
             "terrain" => Kind::Terrain,
             "city" => Kind::City,
+            "megastructure" => Kind::Megastructure,
             _ => Kind::Islands,
         };
         if world == "descent" {
@@ -220,7 +221,7 @@ fn apply_preset(
     }
     let pick = |i: f32, n: usize| i as usize % n;
     let ps = &mut s.procedural;
-    let (isl, ter, city) = (&mut ps.islands, &mut ps.terrain, &mut ps.city);
+    let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
@@ -249,6 +250,10 @@ fn apply_preset(
             "over" => city.overpasses = v as u32,
             "under" => city.underpasses = v as u32,
             "tall" => city.height = v,
+            "floors" => mega.floors = v as u32,
+            "across" => mega.across = v as u32,
+            "deep" => mega.deep = v as u32,
+            "parkour" => mega.parkour = v,
             _ => {}
         }
     }

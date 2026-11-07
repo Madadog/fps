@@ -913,6 +913,34 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 ui.add(egui::Slider::new(&mut c.parks, 0.0..=0.5).fixed_decimals(2));
             });
         }
+        Kind::Megastructure => {
+            let m = &mut s.mega;
+            row(ui, "Floors", |ui| {
+                ui.add(egui::Slider::new(&mut m.floors, 2..=60).text("each half a storey up"));
+            });
+            row(ui, "Wing width", |ui| {
+                ui.add(egui::Slider::new(&mut m.across, 2..=6).text("rooms across (×4 m)"));
+            });
+            row(ui, "Depth", |ui| {
+                ui.add(egui::Slider::new(&mut m.deep, 3..=10).text("rooms (×4 m)"));
+            });
+            row(ui, "Climbs outside", |ui| {
+                ui.add(egui::Slider::new(&mut m.parkour, 0.0..=1.0).text("of the ways up").fixed_decimals(2));
+            });
+            row(ui, "Loops", |ui| {
+                ui.add(egui::Slider::new(&mut m.loops, 0.0..=1.0).text("of dead ends joined").fixed_decimals(2));
+            });
+            ui.label("");
+            ui.label(
+                egui::RichText::new(
+                    "A tower in two wings with floors staggered by half a storey. Each floor's stairs lead up to the \
+                     other wing's next; some ways up go outside, jumping along the walls. The goal's on the roof.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.end_row();
+        }
     }
 }
 

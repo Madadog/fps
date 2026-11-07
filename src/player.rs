@@ -929,7 +929,7 @@ mod tests {
     use crate::collision::Obb;
     use crate::geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling, generate};
     use crate::maze::{Algorithm, Maze};
-    use crate::procedural::{self, CityLayout, CitySettings, IslandLayout, IslandSettings, Kind, PathStyle, ProcSettings};
+    use crate::procedural::{self, CityLayout, CitySettings, IslandLayout, IslandSettings, Kind, MegaSettings, PathStyle, ProcSettings};
 
     const DT: f32 = 1.0 / 60.0;
     const SPEED: f32 = 5.0;
@@ -1039,6 +1039,70 @@ mod tests {
             for seed in 0..2 {
                 let islands = IslandSettings { path, count: 14, ..default() };
                 walk_every_edge(&format!("{path:?}"), &ProcSettings { kind: Kind::Islands, islands, ..default() }, seed);
+            }
+        }
+    }
+
+    /// Run and jump along `route` (the tops of footholds) from `start`:
+    /// heading for each point in turn, jumping at the edge of whatever's
+    /// underfoot. Fails on falling below the route or taking too long.
+    fn hop(world: &mut CollisionWorld, start: Vec3, route: &[Vec3]) -> Result<(), String> {
+        let settings = PlayerSettings::default();
+        let mut p = Player { pos: start + Vec3::Y * (HALF + RADIUS + 0.02), ..default() };
+        let lowest = route.iter().fold(start.y, |m, q| m.min(q.y)) - 1.0;
+        let mut prev = start;
+        for &goal in route {
+            let mut t = 0.0;
+            let limit = Vec2::new(goal.x - prev.x, goal.z - prev.z).length() / 2.0 + 3.0;
+            loop {
+                let feet = p.pos - Vec3::Y * (HALF + RADIUS);
+                let d = Vec2::new(goal.x - feet.x, goal.z - feet.z);
+                // Standing on it, up to or past the middle (no turning back).
+                let way = Vec2::new(goal.x - prev.x, goal.z - prev.z).normalize_or_zero();
+                let on = p.grounded && (feet.y - goal.y).abs() < 0.3;
+                if on && (d.length() < 0.35 || (d.dot(way) < 0.0 && d.perp_dot(way).abs() < 0.5)) {
+                    break;
+                }
+                p.yaw = (-d.x).atan2(-d.y);
+                let ahead = Vec3::new(d.x, 0.0, d.y).normalize_or_zero() * 0.4;
+                let edge = world.ray(feet + ahead + Vec3::Y * 0.1, feet + ahead - Vec3::Y * 0.4).is_none();
+                let jump = p.grounded && edge && d.length() > 0.6;
+                step(&mut p, world, &settings, MoveInput { dir: Vec2::Y, up: jump, ..default() }, DT);
+                t += DT;
+                if feet.y < lowest {
+                    return Err(format!("fell at {feet:.1} on the way to {goal:.1}"));
+                }
+                if t > limit {
+                    return Err(format!("stuck at {feet:.1} on the way to {goal:.1}"));
+                }
+            }
+            prev = goal;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn megastructures_can_be_climbed() {
+        // Every doorway, flight of stairs and way in walked; every climb
+        // outside run and jumped.
+        for (across, deep, parkour) in [(3, 5, 0.5), (2, 3, 1.0), (4, 6, 0.3)] {
+            for seed in 0..2 {
+                let mega = MegaSettings { floors: 14, across, deep, parkour, ..default() };
+                let w = procedural::generate(&ProcSettings { kind: Kind::Megastructure, mega, ..default() }, seed).expect("world");
+                let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+                let mut failures = Vec::new();
+                let jumps = w.nav.edges.iter().filter(|e| e.jumps).count();
+                assert!(parkour < 0.5 || jumps > 0, "{across}x{deep} seed {seed}: no climbs outside");
+                for (i, e) in w.nav.edges.iter().enumerate() {
+                    let mut route = e.via.clone();
+                    route.push(w.nav.nodes[e.b as usize]);
+                    let from = w.nav.nodes[e.a as usize];
+                    let went = if e.jumps { hop(&mut world, from, &route) } else { follow(&mut world, from, &route, false) };
+                    if let Err(why) = went {
+                        failures.push(format!("edge {i}{}: {why}", if e.jumps { " (jumps)" } else { "" }));
+                    }
+                }
+                assert!(failures.is_empty(), "{across}x{deep} seed {seed}: {} of {} failed:\n{}", failures.len(), w.nav.edges.len(), failures.join("\n"));
             }
         }
     }

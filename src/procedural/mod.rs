@@ -1,4 +1,4 @@
-//! Procedural worlds: floating islands, terrain and cities.
+//! Procedural worlds: floating islands, terrain, cities and a megastructure.
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph. The graph's nodes play the part a maze's cells do: the
@@ -8,6 +8,7 @@
 
 mod city;
 mod islands;
+mod megastructure;
 pub mod mesh;
 mod noise;
 mod terrain;
@@ -19,6 +20,7 @@ use bevy::math::Vec3;
 
 pub use city::{CityLayout, CitySettings};
 pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
+pub use megastructure::MegaSettings;
 pub use mesh::{MAT_COUNT, Mat};
 pub use terrain::{TerrainSettings, TerrainStyle};
 
@@ -31,16 +33,18 @@ pub enum Kind {
     Islands,
     Terrain,
     City,
+    Megastructure,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Islands, Kind::Terrain, Kind::City];
+    pub const ALL: [Kind; 4] = [Kind::Islands, Kind::Terrain, Kind::City, Kind::Megastructure];
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::Islands => "Floating islands",
             Kind::Terrain => "Terrain",
             Kind::City => "City",
+            Kind::Megastructure => "Megastructure",
         }
     }
 }
@@ -51,6 +55,7 @@ pub struct ProcSettings {
     pub islands: IslandSettings,
     pub terrain: TerrainSettings,
     pub city: CitySettings,
+    pub mega: MegaSettings,
 }
 
 impl ProcSettings {
@@ -62,6 +67,7 @@ impl ProcSettings {
             },
             Kind::Terrain => format!("Terrain ({})", self.terrain.style.name()),
             Kind::City => format!("City ({})", self.city.layout.name()),
+            Kind::Megastructure => Kind::Megastructure.name().to_string(),
         }
     }
 }
@@ -72,6 +78,8 @@ pub struct NavEdge {
     /// Points strictly between `a` and `b`, in order from `a`.
     pub via: Vec<Vec3>,
     pub cost: f32,
+    /// Only to be got along by jumping (parkour).
+    pub jumps: bool,
 }
 
 /// Places the player can be (on the ground), and walkable ways between them.
@@ -121,9 +129,15 @@ impl NavGraph {
 
     pub fn add_edge_cost(&mut self, a: u32, b: u32, via: Vec<Vec3>, cost: f32) {
         let e = self.edges.len() as u32;
-        self.edges.push(NavEdge { a, b, via, cost });
+        self.edges.push(NavEdge { a, b, via, cost, jumps: false });
         self.adj[a as usize].push((e, b));
         self.adj[b as usize].push((e, a));
+    }
+
+    /// An edge that takes jumps to get along (either way).
+    pub fn add_jumps(&mut self, a: u32, b: u32, via: Vec<Vec3>) {
+        self.add_edge(a, b, via);
+        self.edges.last_mut().unwrap().jumps = true;
     }
 
     /// A one-way edge from `a` to `b` (a drop: there's no climbing back).
@@ -135,7 +149,7 @@ impl NavGraph {
             prev = *p;
         }
         let e = self.edges.len() as u32;
-        self.edges.push(NavEdge { a, b, via, cost });
+        self.edges.push(NavEdge { a, b, via, cost, jumps: false });
         self.adj[a as usize].push((e, b));
     }
 
@@ -288,6 +302,7 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Islands => islands::generate(&s.islands, seed),
         Kind::Terrain => terrain::generate(&s.terrain, seed),
         Kind::City => city::generate(&s.city, seed),
+        Kind::Megastructure => megastructure::generate(&s.mega, seed),
     }
 }
 
@@ -306,6 +321,11 @@ mod tests {
         for shape in IslandShape::ALL {
             let islands = IslandSettings { layout: IslandLayout::Descent, shape, ..IslandSettings::default() };
             v.push((format!("descent {shape:?}"), ProcSettings { kind: Kind::Islands, islands, ..ProcSettings::default() }));
+        }
+        for (floors, across, deep, parkour) in [(20, 3, 5, 0.35), (6, 2, 3, 1.0), (12, 5, 8, 0.0)] {
+            let mega = MegaSettings { floors, across, deep, parkour, ..MegaSettings::default() };
+            let label = format!("megastructure {floors} {across}x{deep}");
+            v.push((label, ProcSettings { kind: Kind::Megastructure, mega, ..ProcSettings::default() }));
         }
         for style in TerrainStyle::ALL {
             let terrain = TerrainSettings { style, size: 192.0, ..TerrainSettings::default() };
