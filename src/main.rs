@@ -1078,6 +1078,7 @@ fn update_fog(
     world: Option<Res<CollisionWorld>>,
     cameras: Query<&Transform, With<MainCamera>>,
     mut under: ResMut<Underwater>,
+    mut clear: ResMut<ClearColor>,
     mut fog: Query<&mut DistanceFog>,
 ) {
     let Some(current) = current else { return };
@@ -1091,9 +1092,15 @@ fn update_fog(
     };
     let camera = cameras.iter().next().map_or(eye, |t| t.translation);
     under.0 = world.is_some_and(|w| camera.y < w.water);
+    // Murk all round under water, the sky above it.
+    let murk = Color::srgb(0.06, 0.24, 0.34);
+    let sky = if under.0 { murk } else { sky_color(current.settings.enclosed()) };
+    if clear.0 != sky {
+        clear.0 = sky;
+    }
     for mut f in &mut fog {
         if under.0 {
-            f.color = Color::srgb(0.06, 0.24, 0.34);
+            f.color = murk;
             f.falloff = FogFalloff::Linear { start: 0.5, end: 22.0 };
         } else {
             f.color = sky_color(current.settings.enclosed());

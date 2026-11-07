@@ -15,7 +15,7 @@
 //! last flight comes out on the lower wing's roof, and a last one outdoors
 //! climbs to the higher roof, where the goal is.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
@@ -98,13 +98,13 @@ struct Paint {
 }
 
 /// A wall from `a` to `c` (in plan) between heights `ys`, `thick` through,
-/// reaching past both ends by half that to close the corners, with `holes`
-/// (in order upwards, apart in height).
+/// with `holes` (in order upwards, apart in height). It ends square at `a`
+/// and `c`: nothing overlaps the next wall along (faces in the same place
+/// flicker), and [`Joins`] fills the corners.
 fn wall(b: &mut Builder, (a, c): (Vec2, Vec2), ys: (f32, f32), thick: f32, holes: &[Hole], paint: Paint) {
     let len = a.distance(c);
     let Some(dir) = (c - a).try_normalize() else { return };
-    let ext = thick * 0.5;
-    let side = at(dir.perp(), 0.0) * ext;
+    let side = at(dir.perp(), 0.0) * (thick * 0.5);
     let piece = |b: &mut Builder, (t0, t1): (f32, f32), (h0, h1): (f32, f32), mat: Mat, color: LinearRgba, side: Vec3| {
         if t1 - t0 < 1e-3 || h1 - h0 < 1e-3 {
             return;
@@ -114,15 +114,52 @@ fn wall(b: &mut Builder, (a, c): (Vec2, Vec2), ys: (f32, f32), thick: f32, holes
     };
     let mut y = ys.0;
     for h in holes {
-        piece(b, (-ext, len + ext), (y, h.h0), paint.mat, paint.color, side);
-        piece(b, (-ext, h.t0), (h.h0, h.h1), paint.mat, paint.color, side);
-        piece(b, (h.t1, len + ext), (h.h0, h.h1), paint.mat, paint.color, side);
+        piece(b, (0.0, len), (y, h.h0), paint.mat, paint.color, side);
+        piece(b, (0.0, h.t0), (h.h0, h.h1), paint.mat, paint.color, side);
+        piece(b, (h.t1, len), (h.h0, h.h1), paint.mat, paint.color, side);
         if h.glass {
             piece(b, (h.t0, h.t1), (h.h0, h.h1), Mat::Water, srgb(0.55, 0.7, 0.8), side.normalize() * 0.03);
         }
         y = h.h1;
     }
-    piece(b, (-ext, len + ext), (y, ys.1), paint.mat, paint.color, side);
+    piece(b, (0.0, len), (y, ys.1), paint.mat, paint.color, side);
+}
+
+/// Walls meeting at a grid point: which ways they leave it (-x, +x, -z,
+/// +z), the thickest, how high they reach and what it's made of.
+type Join = ([bool; 4], f32, (f32, f32), Paint);
+
+/// Where walls on the grid meet, to fill the corners they leave.
+#[derive(Default)]
+struct Joins(BTreeMap<(i32, i32), Join>);
+
+impl Joins {
+    fn add(&mut self, t: &Tower, (a, c): (Vec2, Vec2), thick: f32, ys: (f32, f32), paint: Paint) {
+        for (p, q) in [(a, c), (c, a)] {
+            let key = (((p.x - t.x0) / CELL).round() as i32, ((p.y - t.z0) / CELL).round() as i32);
+            let d = q - p;
+            let way = if d.x.abs() > d.y.abs() { (d.x > 0.0) as usize } else { 2 + (d.y > 0.0) as usize };
+            let e = self.0.entry(key).or_insert(([false; 4], 0.0, ys, paint));
+            e.0[way] = true;
+            if thick > e.1 {
+                (e.1, e.3) = (thick, paint);
+            }
+            e.2 = (e.2.0.min(ys.0), e.2.1.max(ys.1));
+        }
+    }
+
+    /// A post at each corner (walls one way and the other, neither going
+    /// straight on through), a hair thicker and taller than the walls so its
+    /// faces aren't theirs.
+    fn posts(self, b: &mut Builder, t: &Tower) {
+        for ((i, j), (ways, thick, (y0, y1), paint)) in self.0 {
+            let (across, along) = (ways[0] || ways[1], ways[2] || ways[3]);
+            if across && along && !(ways[0] && ways[1]) && !(ways[2] && ways[3]) {
+                let p = Vec2::new(t.x0 + i as f32 * CELL, t.z0 + j as f32 * CELL);
+                b.post(paint.mat, p, Vec2::X, Vec2::splat(thick * 0.5 + 0.01), y0 - 0.01, y1 + 0.01, paint.color, true);
+            }
+        }
+    }
 }
 
 /// The way from a floor up to the next.
@@ -431,7 +468,9 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
     let rim = Paint { mat: Mat::Stone, color: scale(paving, 0.85) };
     let corners = [Vec2::new(-ox, -oz), Vec2::new(ox, -oz), Vec2::new(ox, oz), Vec2::new(-ox, oz)];
     for k in 0..4 {
-        wall(&mut b, (corners[k], corners[(k + 1) % 4]), (0.0, 0.9), 0.6, &[], rim);
+        // Footed in the paving, the corners a little proud.
+        wall(&mut b, (corners[k], corners[(k + 1) % 4]), (-0.9, 0.9), 0.6, &[], rim);
+        b.post(rim.mat, corners[k], Vec2::X, Vec2::splat(0.31), -0.92, 0.95, rim.color, true);
     }
     for c in corners {
         for _ in 0..3 {
@@ -467,11 +506,13 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
         let roof = l >= roof_low;
         // The floor (the ground floor's on the ground; the east wing's
         // first stands on a plinth).
-        let (x0, x1) = if w == 0 { (t.x0, split) } else { (split, t.x0 + width) };
+        // Up to the split wall's face, not into it (their tops would meet).
+        let (x0, x1) = if w == 0 { (t.x0, split - SPLIT * 0.5) } else { (split + SPLIT * 0.5, t.x0 + width) };
+        let mut joins = Joins::default();
         let foot = [Vec2::new(x0, t.z0), Vec2::new(x1, t.z0), Vec2::new(x1, t.z0 + depth), Vec2::new(x0, t.z0 + depth)];
         let floor_color = if roof { srgb(0.5, 0.5, 0.52) } else { vary(srgb(0.6, 0.52, 0.42), &mut rng, 0.08) };
         let floor_mat = if roof || l % 4 < 2 { Mat::Plain } else { Mat::Planks };
-        let base = if l == 1 { 0.0 } else { y - SLAB };
+        let base = if l == 1 { -SLAB } else { y - SLAB };
         let edge = Walls::plain(Mat::Plain, scale(concrete[w], 0.7));
         b.prism(&foot, base, y, edge, Some((floor_mat, floor_color)), Some((Mat::Plain, scale(concrete[w], 0.8))), true);
         let way = ways.get(l).copied();
@@ -499,8 +540,12 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
                         let by_split = (w == 0 && sd == 1 && i == t.wing - 1) || (w == 1 && sd == 0 && i == t.wing);
                         let landing = matches!(ways[roof_low], Way::Stairs { z } if z == j);
                         if outside || (by_split && l == roof_high && !landing) {
+                            // Round the edge from the foot of the roof (along
+                            // the split, on top of its wall).
                             let paint = Paint { mat: Mat::Plain, color: scale(concrete[w], 0.9) };
-                            wall(&mut b, t.side(i, j, sd), (y, y + PARAPET), SKIN, &[], paint);
+                            let ys = (if outside { y - SLAB } else { y }, y + PARAPET);
+                            wall(&mut b, t.side(i, j, sd), ys, SKIN, &[], paint);
+                            joins.add(&t, t.side(i, j, sd), SKIN, ys, paint);
                         }
                     }
                 }
@@ -551,6 +596,7 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
                             })
                         };
                         wall(&mut b, t.side(i, j, sd), ys, INNER, hole.as_slice(), inner);
+                        joins.add(&t, t.side(i, j, sd), INNER, ys, inner);
                         if door.is_some() {
                             let (p, q) = t.side(i, j, sd);
                             nav.add_edge(node[&(l, i, j)], node[&(l, a, c)], vec![at((p + q) * 0.5, y)]);
@@ -561,6 +607,8 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
             // The outside walls: windows, doors to balconies, and the way in
             // on the ground floor.
             let face_paint = Paint { mat: Mat::Plain, color: concrete[w] };
+            // Along each face: (side, from, to), for the bands at the floor.
+            let mut bands: Vec<(usize, Vec2, Vec2)> = Vec::new();
             for j in 0..nz {
                 for i in span.clone() {
                     for sd in 0..4 {
@@ -577,20 +625,30 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
                         let out_door = matches!(way, Some(Way::Parkour { face }) if i == t.outer(w) && sd == 2 + face);
                         let in_door = l > 0
                             && matches!(ways[l - 1], Way::Parkour { face } if i == t.outer(w) && sd == 2 + face);
+                        // Doors open right down through the floor's edge (a
+                        // sill's top would lie flush with the floor).
                         let hole = if entrance || out_door || in_door {
-                            Hole::mid(CELL, DOOR.0 + 0.4, y, y + DOOR.1, false)
+                            Hole::mid(CELL, DOOR.0 + 0.4, y - SLAB, y + DOOR.1, false)
                         } else {
                             Hole::mid(CELL, WINDOW.0, y + WINDOW.1, y + WINDOW.2, true)
                         };
-                        let ys = (y - if l == 1 { STEP } else { SLAB }, y + STOREY - SLAB);
+                        let ys = (y - [SLAB + 0.1, STEP].get(l).copied().unwrap_or(SLAB), y + STOREY - SLAB);
                         wall(&mut b, t.side(i, j, sd), ys, SKIN, &[hole], face_paint);
-                        // A band at the floor, so the staggered floors show outside.
-                        let (p, q) = t.side(i, j, sd);
+                        joins.add(&t, t.side(i, j, sd), SKIN, ys, face_paint);
                         let n = Tower::out(sd);
-                        let mid = (p + q) * 0.5 + n * (SKIN * 0.5 + 0.08);
-                        let along = at((q - p) * 0.5 + (q - p).normalize() * 0.08, 0.0);
-                        let (up, out) = (Vec3::Y * (SLAB * 0.5), at(n * 0.08, 0.0));
-                        b.obox(Mat::Plain, at(mid, y - SLAB * 0.5), along, up, out, scale(concrete[w], 0.62), false);
+                        if !(out_door || in_door || l == 0) {
+                            let (p, q) = t.side(i, j, sd);
+                            bands.push((sd, p, q));
+                        }
+                        if out_door || in_door {
+                            // A threshold out to the balcony, a hair under the floor.
+                            let (pp, qq) = t.side(i, j, sd);
+                            let c = (pp + qq) * 0.5 + n * (SKIN * 0.25);
+                            let half = Vec2::new((DOOR.0 + 0.4) * 0.5, SKIN * 0.25);
+                            let dir2 = (qq - pp).normalize();
+                            b.post(Mat::Plain, c, dir2, half, y - SLAB, y - 0.005, scale(concrete[w], 0.8), true);
+                        }
+                        let (p, q) = t.side(i, j, sd);
                         if entrance {
                             let door = at((p + q) * 0.5, 0.0);
                             let outside = nav.add_node(at((p + q) * 0.5 + n * 5.0, 0.0));
@@ -600,6 +658,33 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
                     }
                 }
             }
+            // A band at the floor along each face, so the staggered floors
+            // show outside: one piece along each run of cells (none under a
+            // balcony), the south and north ones round the corners, the east
+            // and west ones stopping short of them.
+            bands.sort_by(|a, c| (a.0, a.1.x + a.1.y).partial_cmp(&(c.0, c.1.x + c.1.y)).unwrap());
+            let mut runs: Vec<(usize, Vec2, Vec2)> = Vec::new();
+            for (sd, p, q) in bands {
+                match runs.last_mut() {
+                    Some(last) if last.0 == sd && last.2.distance(p) < 1e-3 => last.2 = q,
+                    _ => runs.push((sd, p, q)),
+                }
+            }
+            for (sd, p, q) in runs {
+                let (n, dir) = (Tower::out(sd), (q - p).normalize());
+                let at_corner = |v: Vec2| (v.x - t.x0).abs() < 1e-3 || (v.x - t.x0 - width).abs() < 1e-3;
+                let at_end = |v: Vec2| (v.y - t.z0).abs() < 1e-3 || (v.y - t.z0 - depth).abs() < 1e-3;
+                let corner = |v: Vec2| match sd {
+                    0 | 1 if at_end(v) => SKIN * 0.5,
+                    2 | 3 if at_corner(v) => SKIN * 0.5 + 0.16,
+                    _ => 0.0,
+                };
+                let (p, q) = (p - dir * corner(p), q + dir * corner(q));
+                let mid = (p + q) * 0.5 + n * (SKIN * 0.5 + 0.08);
+                let (along, up, out) = (at((q - p) * 0.5, 0.0), Vec3::Y * (SLAB * 0.5), at(n * 0.08, 0.0));
+                b.obox(Mat::Plain, at(mid, y - SLAB * 0.5), along, up, out, scale(concrete[w], 0.62), false);
+            }
+
             // Alcoves: a lowered ceiling, and a plinth at the back.
             for &(i, j) in &floor.alcoves {
                 let c = t.centre(i, j);
@@ -642,6 +727,8 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
                 }
             }
         }
+
+        joins.posts(&mut b, &t);
 
         // The way up from here.
         match way {
@@ -704,7 +791,14 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
             .filter(|l| ways[*l] == Way::Stairs { z: j })
             .map(|l| Hole::mid(CELL, STAIR, y_of(l + 1), y_of(l + 1) + STOREY - SLAB - STEP, false))
             .collect();
-        wall(&mut b, (a, c), (0.0, top), SPLIT, &holes, split_paint);
+        // Footed below the floors, so its foot isn't level with theirs.
+        wall(&mut b, (a, c), (-SLAB - 0.1, top), SPLIT, &holes, split_paint);
+    }
+    // Where it meets the faces, a pilaster from the ground to the top,
+    // dividing the wings' faces (whose floors don't line up).
+    for z in [t.z0, t.z0 + depth] {
+        let half = Vec2::splat(SKIN * 0.5 + 0.02);
+        b.post(Mat::Plain, Vec2::new(split, z), Vec2::X, half, -SLAB - 0.15, top + 0.02, split_paint.color, true);
     }
 
     // Round the plaza: a ring of nodes outside the corners and the ways in.
@@ -738,4 +832,117 @@ pub fn generate(s: &MegaSettings, seed: u64) -> Result<World, String> {
         plural(counts.3, "climb outside", "climbs outside"),
     );
     Ok(finish(b, nav, start, Some(goal), summary, details))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pairs of triangles drawn in the same place (in one plane, facing the
+    /// same way, overlapping by more than a sliver) where they can be seen
+    /// (not inside something solid): they flicker.
+    fn fighting(world: &World) -> Vec<[[Vec3; 3]; 2]> {
+        // Inside something solid: on the way out (along a slightly skewed
+        // ray up), more faces are left (seen from behind) than entered.
+        let d = Vec3::new(0.0123, 1.0, 0.0371).normalize();
+        let inside = |p: Vec3| {
+            let mut winding = 0;
+            for [a, b, c] in &world.collision {
+                let (e1, e2) = (*b - *a, *c - *a);
+                let pv = d.cross(e2);
+                let det = e1.dot(pv);
+                if det.abs() < 1e-12 {
+                    continue;
+                }
+                let tv = p - *a;
+                let (u, qv) = (tv.dot(pv) / det, tv.cross(e1));
+                let (v, t) = (d.dot(qv) / det, e2.dot(qv) / det);
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0 {
+                    winding += if e1.cross(e2).dot(d) > 0.0 { 1 } else { -1 };
+                }
+            }
+            winding > 0
+        };
+        let mut planes: BTreeMap<(i64, i64, i64, i64), Vec<[Vec3; 3]>> = BTreeMap::new();
+        for buf in &world.meshes {
+            for t in buf.indices.chunks(3) {
+                let tri = [0, 1, 2].map(|k| Vec3::from_array(buf.positions[t[k] as usize]));
+                let Some(n) = (tri[1] - tri[0]).cross(tri[2] - tri[0]).try_normalize() else { continue };
+                let q = |v: f32| (v * 200.0).round() as i64;
+                planes.entry((q(n.x), q(n.y), q(n.z), q(n.dot(tri[0])))).or_default().push(tri);
+            }
+        }
+        let mut found = Vec::new();
+        for tris in planes.values() {
+            let n = (tris[0][1] - tris[0][0]).cross(tris[0][2] - tris[0][0]).normalize();
+            let u = n.any_orthonormal_vector();
+            let v = n.cross(u);
+            // In the plane, shrunk a little so meeting at an edge doesn't count.
+            let flat: Vec<[Vec2; 3]> = tris
+                .iter()
+                .map(|t| {
+                    let c = (t[0] + t[1] + t[2]) / 3.0;
+                    t.map(|p| {
+                        let p = p + (c - p).normalize_or_zero() * 0.01;
+                        Vec2::new(p.dot(u), p.dot(v))
+                    })
+                })
+                .collect();
+            for i in 0..flat.len() {
+                for j in i + 1..flat.len() {
+                    if !overlap(&flat[i], &flat[j]) {
+                        continue;
+                    }
+                    // Points in both, just in front: can any be seen?
+                    let seen = [(i, j), (j, i)].iter().any(|&(a, c)| {
+                        let centre = (tris[a][0] + tris[a][1] + tris[a][2]) / 3.0;
+                        let near = |k: usize| tris[a][k].lerp(centre, 0.2);
+                        let samples = [centre, near(0), near(1), near(2)];
+                        samples.iter().any(|p| within(&flat[c], Vec2::new(p.dot(u), p.dot(v))) && !inside(*p + n * 0.005))
+                    });
+                    if seen {
+                        found.push([tris[i], tris[j]]);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Is `p` inside triangle `t`?
+    fn within(t: &[Vec2; 3], p: Vec2) -> bool {
+        let side = |a: Vec2, b: Vec2| (b - a).perp_dot(p - a);
+        let s = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
+        s.iter().all(|x| *x > 0.0) || s.iter().all(|x| *x < 0.0)
+    }
+
+    /// Do two triangles overlap (no edge of either separates them)?
+    fn overlap(a: &[Vec2; 3], b: &[Vec2; 3]) -> bool {
+        for (s, o) in [(a, b), (b, a)] {
+            for k in 0..3 {
+                let e = s[(k + 1) % 3] - s[k];
+                let axis = Vec2::new(-e.y, e.x);
+                let range = |t: &[Vec2; 3]| {
+                    t.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.dot(axis)), hi.max(p.dot(axis))))
+                };
+                let ((alo, ahi), (blo, bhi)) = (range(s), range(o));
+                if ahi <= blo || bhi <= alo {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn nothing_is_drawn_twice_in_one_place() {
+        let small = MegaSettings { floors: 6, across: 2, deep: 3, parkour: 0.5, ..MegaSettings::default() };
+        for (seed, s) in [(0, small.clone()), (1, small), (2, MegaSettings::default())] {
+            let w = generate(&s, seed).unwrap();
+            let found = fighting(&w);
+            let every = (found.len() / 12).max(1);
+            let show: Vec<String> = found.iter().step_by(every).map(|[a, b]| format!("{a:?} and {b:?}")).collect();
+            assert!(found.is_empty(), "seed {seed}: {} pairs in the same place, e.g.\n{}", found.len(), show.join("\n"));
+        }
+    }
 }

@@ -455,19 +455,15 @@ fn gun_meshes() -> [Mesh; 4] {
     [frame.mesh(), slide.mesh(), strip.mesh(), flash.mesh()]
 }
 
-/// The first-person arm, in the dark grey of the sprites' hand: a fist (in the
-/// gun's frame, round its grip, the thumb on the left) and a forearm one
-/// unit long along +z, a unit across at the wrist, to stretch out to the
-/// elbow.
+/// The first-person arm, the same as the body's in third person: its round
+/// hand (in the gun's frame, as big against the gun as the body's is, round
+/// the grip) and its forearm, one unit long along +z and a unit across at
+/// the wrist, to stretch out to the elbow.
 fn arm_meshes() -> [Mesh; 2] {
-    // Darker than the body's grey: this close, in the light, it looks
-    // lighter than the sprite's.
-    let grey = srgb(64, 64, 64);
     let mut fist = Shape::default();
-    fist.ball(Vec3::ZERO, Vec3::new(0.026, 0.034, 0.03), 1, grey);
-    fist.ball(Vec3::new(-0.021, 0.014, -0.012), Vec3::new(0.008, 0.009, 0.017), 1, grey);
+    fist.ball(Vec3::ZERO, Vec3::splat(0.065 / HAND_GUN), 1, grey());
     let mut forearm = Shape::default();
-    forearm.tube(Vec3::ZERO, Vec3::Z, (1.0, 1.35), 8, grey);
+    forearm.tube(Vec3::ZERO, Vec3::Z, (1.0, 0.045 / 0.04), 6, grey());
     [fist.mesh(), forearm.mesh()]
 }
 
@@ -1112,7 +1108,7 @@ fn centipede_pose(
     assets: &ModelAssets,
     parts: &mut Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
 ) {
-    let speed = Vec2::new(b.body.vel.x, b.body.vel.z).length();
+    let speed = b.body.vel.length();
     rig.phase = (rig.phase + (1.5 + speed) * 6.0 * dt) % (TAU * 100.0);
     let stride = 0.15 + 0.35 * (speed / 3.0).min(1.0);
     let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z;
@@ -1125,8 +1121,13 @@ fn centipede_pose(
         let wave = rig.phase - k as f32 * 1.1;
         let hurt = (seg.hurt / 0.18).clamp(0.0, 1.0);
         if let Ok((mut tf, _)) = parts.get_mut(s.root) {
-            tf.translation = seg.pos - b.body.pos + Vec3::Y * (0.015 * (2.0 * wave).sin());
-            tf.rotation = facing(along);
+            // Lying on what it crawls on, whichever way up that is.
+            tf.translation = seg.pos - b.body.pos + seg.up * (0.015 * (2.0 * wave).sin());
+            let along = along - seg.up * along.dot(seg.up);
+            tf.rotation = match along.try_normalize() {
+                Some(along) => Transform::IDENTITY.looking_to(along, seg.up).rotation,
+                None => facing(ahead),
+            };
             tf.scale = Vec3::splat(1.0 + 0.25 * hurt);
         }
         for (side, &leg) in s.legs.iter().enumerate() {
@@ -1172,8 +1173,9 @@ const GUN_AT: Vec3 = Vec3::new(0.075, -0.085, -0.17);
 const GUN_SCALE: f32 = 0.5;
 /// The end of the barrel, in the gun's own frame.
 const MUZZLE: Vec3 = Vec3::new(0.0, 0.032, -0.185);
-/// Where the fist closes round the grip, in the gun's own frame.
-const GRIP: Vec3 = Vec3::new(0.0, -0.045, 0.012);
+/// Where the hand is round the grip, in the gun's own frame: where the
+/// body's is, holding it in third person.
+const GRIP: Vec3 = Vec3::new(0.0, -0.065 / HAND_GUN, 0.01 / HAND_GUN);
 
 fn spawn_gun(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<Entity, With<MainCamera>>) {
     let root = commands.spawn((Transform::from_translation(GUN_AT), Visibility::Hidden, ChildOf(*camera))).id();
@@ -1387,7 +1389,7 @@ struct Arm {
 /// Where the forearm comes from, below the bottom right of the view (at the
 /// default field of view), and how thick it is at the wrist.
 const ELBOW: Vec3 = Vec3::new(0.2, -0.3, -0.05);
-const WRIST: f32 = 0.016;
+const WRIST: f32 = 0.04 / HAND_GUN * GUN_SCALE;
 
 /// Always there, tiny while no weapon's in hand (see `animate_gun`).
 fn spawn_arm(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<Entity, With<MainCamera>>) {
@@ -1420,7 +1422,7 @@ fn animate_arm(
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     let elbow = Vec3::new(ELBOW.x * fov, ELBOW.y * fov, ELBOW.z);
     // From inside the fist, so the end of the wrist doesn't show.
-    let wrist = at.translation + (elbow - at.translation).normalize_or_zero() * (0.012 * at.scale.x);
+    let wrist = at.translation + (elbow - at.translation).normalize_or_zero() * (0.03 * at.scale.x);
     if let Ok(mut tf) = parts.get_mut(fist) {
         *tf = at;
     }

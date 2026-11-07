@@ -215,7 +215,7 @@ fn hud(
                     ui.label(
                         egui::RichText::new(
                             "WASD move · mouse look · Shift sprint\n\
-                             Space jump / up · Ctrl or C walk slowly / down (fly)\n\
+                             Space jump / up · Ctrl or C walk slowly / down (fly, swimming)\n\
                              Surfboard on: Ctrl rides it · jump twice to dash\n\
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
                              1-4 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\

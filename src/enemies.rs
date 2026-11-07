@@ -4,15 +4,17 @@
 //! maze when they can't see it. Flies buzz about, notice what's near (walls
 //! or no walls) and, with open sky above, float over the walls to get at it.
 //! Centipedes are a head and a string of segments going where it went; they
-//! hunt like walkers, and come apart where a segment is killed, each piece
-//! going on as a smaller centipede. Ghosts hunt like walkers too, but carry
+//! hunt like walkers, but crawl up walls (and over, and across ceilings) to
+//! get past them, round anything narrow; and they come apart where a segment
+//! is killed, each piece going on as a smaller centipede. Ghosts hunt like walkers too, but carry
 //! energy balls ([`crate::energy`]) and keep their distance, backing off
 //! from what they're after and circling it. Walkers and flies may carry a
 //! gun, javelins or energy balls, and keep their distance to use them;
 //! otherwise all hit in melee (centipedes bite).
 //!
 //! Enemies go after the player and the allies, allies after the enemies;
-//! with none about, allies keep near the player. No one hurts their own side.
+//! with none about, allies keep near the player. No one hurts their own side,
+//! except those on no side: each in a colour of its own, they go for anyone.
 //!
 //! The thinking lives in [`Brain`]: plain code on top of the player's own
 //! physics ([`player::step`]), so tests can run chases without the ECS. The
@@ -192,7 +194,7 @@ pub const COLORS: [[u8; 3]; 10] = [
     [56, 214, 200],
     [242, 116, 192],
     [176, 232, 72],
-    [236, 236, 236],
+    [200, 150, 96],
 ];
 
 /// Someone in the fight: the player, or a creature.
@@ -335,6 +337,8 @@ pub struct Outcome {
 #[derive(Clone, Copy, Debug)]
 pub struct Segment {
     pub pos: Vec3,
+    /// Away from what it's crawling on (up, on a floor).
+    pub up: Vec3,
     pub health: f32,
     /// Flinching from a hit.
     pub hurt: f32,
@@ -474,7 +478,13 @@ pub struct Brain {
     /// A centipede's body, the head first, and where the head has been
     /// (latest first) for the rest to follow.
     pub segments: Vec<Segment>,
-    trail: VecDeque<Vec3>,
+    trail: VecDeque<(Vec3, Vec3)>,
+    /// A centipede crawling (on floors, up walls, over ceilings): away from
+    /// what it's on, the way it's headed along it, and whether it's let go
+    /// and is falling.
+    pub up: Vec3,
+    ahead: Vec3,
+    falling: bool,
     /// Energy balls: those going round it and those out, and since it last
     /// called them back.
     pub reserve: Reserve,
@@ -492,6 +502,7 @@ impl Brain {
         body.pos = pos;
         body.mode = if species == Species::Fly { MoveMode::Fly } else { MoveMode::Walk };
         body.yaw = rand(rng, 0.0, TAU);
+        let ahead = Quat::from_rotation_y(body.yaw) * Vec3::NEG_Z;
         let brain = Brain {
             species,
             side: Side::Enemy,
@@ -525,6 +536,9 @@ impl Brain {
             since_attack: 10.0,
             segments: Vec::new(),
             trail: VecDeque::new(),
+            up: Vec3::Y,
+            ahead,
+            falling: false,
             reserve: Reserve::default(),
             since_recall: 10.0,
             circle: if rng.below(2) == 0 { 1.0 } else { -1.0 },
@@ -560,7 +574,7 @@ impl Brain {
     /// stays as it is).
     pub fn with_length(mut self, n: usize) -> Brain {
         if self.species == Species::Centipede {
-            let segment = Segment { pos: self.head_point(), health: self.health, hurt: 0.0 };
+            let segment = Segment { pos: self.head_point(), up: self.up, health: self.health, hurt: 0.0 };
             self.segments = vec![segment; n.max(1)];
             self.trail.clear();
         }
@@ -620,11 +634,17 @@ impl Brain {
     /// Back to where it appeared, wandering (so the player doesn't come
     /// back to life in its arms).
     pub fn send_home(&mut self) {
+        self.reset_body();
+        self.cell = None;
+        self.calm();
+    }
+
+    /// Standing where it appeared, on its feet.
+    fn reset_body(&mut self) {
         self.body.pos = self.home;
         self.body.vel = Vec3::ZERO;
-        self.cell = None;
         self.trail.clear();
-        self.calm();
+        (self.up, self.falling) = (Vec3::Y, false);
     }
 
     /// Back to wandering (or, for allies, to the player).
@@ -669,14 +689,98 @@ impl Brain {
         match self.species {
             Species::Walker | Species::Ghost => self.body.eye(),
             Species::Fly => self.body.pos,
-            Species::Centipede => self.head_point() + Vec3::Y * 0.15,
+            Species::Centipede => self.head_point() + self.up * 0.15,
         }
     }
 
-    /// A centipede's head, down on the floor under the walking body that
-    /// carries it.
+    /// A centipede's head, down on what it's crawling on, under where its
+    /// body would be if it stood up.
     fn head_point(&self) -> Vec3 {
-        self.body.pos - Vec3::Y * (HALF + RADIUS - SEGMENT)
+        self.body.pos - self.up * (HALF + RADIUS - SEGMENT)
+    }
+
+    /// A centipede's head crawling towards `goal` (None: staying put) at
+    /// `speed`: over whatever it's on and up onto whatever it meets (a wall
+    /// from the floor, a ceiling from a wall), round edges and down the
+    /// other side; it lets go only when there's nothing to hold on to.
+    pub fn crawl(&mut self, world: &mut CollisionWorld, goal: Option<Vec3>, speed: f32, dt: f32) {
+        // A hit's normal, the side facing back along `dir`.
+        let facing = |n: Vec3, dir: Vec3| if n.dot(dir) > 0.0 { -n } else { n };
+        let h = self.head_point();
+        let (mut u, mut f, mut at) = (self.up, self.ahead, h);
+        if self.falling {
+            self.body.vel.y = (self.body.vel.y - player::GRAVITY * dt).max(-60.0);
+            let go = self.body.vel * dt;
+            let reach = go + go.normalize_or_zero() * SEGMENT;
+            match world.ray(h, h + reach) {
+                Some(hit) => {
+                    let n = facing(hit.normal, reach);
+                    (at, u, self.falling) = (h + reach * hit.t + n * SEGMENT, n, false);
+                    self.body.vel = Vec3::ZERO;
+                }
+                None => at = h + go,
+            }
+        } else if let Some(goal) = goal {
+            // Along the surface towards it; on a wall with it on the other
+            // side, up (and over).
+            let d = goal - h;
+            let along = d - u * d.dot(u);
+            let climb = (Vec3::Y - u * u.y).try_normalize().filter(|_| u.y < 0.7 && d.dot(u) < -0.3);
+            let want = climb.or(along.try_normalize()).unwrap_or(f);
+            f = (f + (want - f) * (1.0 - (-8.0 * dt).exp())).normalize_or(want);
+            let step = speed * dt;
+            let mut ahead = f * (step + SEGMENT);
+            let mut blocked = world.ray(h, h + ahead).filter(|hit| facing(hit.normal, ahead).dot(u) < 0.7);
+            // From the floor, only up something wide (a wall, not a post or a
+            // tree): round anything narrow, the side nearer the goal.
+            let side = u.cross(f).normalize_or_zero();
+            let wide = |world: &mut CollisionWorld, s: f32| {
+                let from = h + side * (0.7 * s);
+                world.ray(from, from + f * (step + SEGMENT + 0.6)).is_some()
+            };
+            if blocked.is_some() && u.y > 0.7 && !(wide(world, 1.0) && wide(world, -1.0)) {
+                let s = if d.dot(side) >= 0.0 { 1.0 } else { -1.0 };
+                f = side * s;
+                ahead = f * (step + SEGMENT);
+                blocked = None;
+            }
+            let next = h + f * step;
+            if let Some(hit) = blocked {
+                // Into a wall (or a ceiling): onto it, going on the way it was.
+                let n = facing(hit.normal, ahead);
+                (at, f, u) = (h + ahead * hit.t + n * SEGMENT, u, n);
+            } else if let Some(hit) = world.ray(next + u * 0.1, next - u * (SEGMENT + 0.5)) {
+                // Following what it's on, over bumps and slopes.
+                let n = facing(hit.normal, -u);
+                at = next + u * 0.1 - u * ((SEGMENT + 0.6) * hit.t) + n * SEGMENT;
+                u = n;
+            } else {
+                // Off the edge: round it, onto the face below.
+                let under = next - u * (SEGMENT + 0.3);
+                let back = -f * (step + SEGMENT + 0.5);
+                match world.ray(under, under + back) {
+                    Some(hit) => {
+                        let n = facing(hit.normal, back);
+                        (at, f, u) = (under + back * hit.t + n * SEGMENT, -u, n);
+                    }
+                    None => {
+                        (at, self.falling) = (next, true);
+                        self.body.vel = f * speed;
+                    }
+                }
+            }
+        }
+        // Keep heading along the surface.
+        self.ahead = (f - u * f.dot(u)).try_normalize().unwrap_or(f);
+        self.up = u;
+        if !self.falling {
+            self.body.vel = (at - h) / dt.max(1e-4);
+        }
+        self.body.pos = at + u * (HALF + RADIUS - SEGMENT);
+        self.body.grounded = !self.falling;
+        if Vec2::new(self.ahead.x, self.ahead.z).length() > 0.2 {
+            self.body.yaw = (-self.ahead.x).atan2(-self.ahead.z);
+        }
     }
 
     /// How others see it.
@@ -852,9 +956,12 @@ impl Brain {
             Species::Centipede => PlayerSettings { walk_speed: cfg.centipede_speed * pace, ..default() },
             Species::Ghost => PlayerSettings { walk_speed: cfg.ghost_speed * pace, ..default() },
         };
-        player::step(&mut self.body, s.world, &settings, input, dt);
         if self.species == Species::Centipede {
+            let goal = target.filter(|_| input.dir != Vec2::ZERO);
+            self.crawl(s.world, goal, settings.walk_speed, dt);
             self.lay_segments();
+        } else {
+            player::step(&mut self.body, s.world, &settings, input, dt);
         }
 
         // Getting nowhere: walkers try another way, flies try higher.
@@ -915,10 +1022,8 @@ impl Brain {
         }
 
         if self.body.pos.y < s.level.fall_limit() {
-            self.body.pos = self.home;
-            self.body.vel = Vec3::ZERO;
+            self.reset_body();
             self.route.clear();
-            self.trail.clear();
             self.cell = None;
         }
         out
@@ -1133,29 +1238,30 @@ impl Brain {
     /// coiled up at its end).
     fn lay_segments(&mut self) {
         let head = self.head_point();
-        if self.trail.front().is_none_or(|p| p.distance(head) > TRAIL_STEP) {
-            self.trail.push_front(head);
+        if self.trail.front().is_none_or(|(p, _)| p.distance(head) > TRAIL_STEP) {
+            self.trail.push_front((head, self.up));
         }
         let n = self.segments.len();
         if n == 0 {
             return;
         }
-        self.segments[0].pos = head;
-        let (mut k, mut gone, mut from, mut used) = (1, 0.0, head, 0);
-        for (i, &p) in self.trail.iter().enumerate() {
+        (self.segments[0].pos, self.segments[0].up) = (head, self.up);
+        let (mut k, mut gone, mut from, mut used) = (1, 0.0, (head, self.up), 0);
+        for (i, &(p, up)) in self.trail.iter().enumerate() {
             if k >= n {
                 break;
             }
-            let len = from.distance(p);
+            let len = from.0.distance(p);
             while k < n && gone + len >= k as f32 * SPACING {
                 let f = if len > 1e-6 { (k as f32 * SPACING - gone) / len } else { 1.0 };
-                self.segments[k].pos = from.lerp(p, f);
+                self.segments[k].pos = from.0.lerp(p, f);
+                self.segments[k].up = from.1.lerp(up, f).normalize_or(Vec3::Y);
                 k += 1;
             }
-            (gone, from, used) = (gone + len, p, i + 1);
+            (gone, from, used) = (gone + len, (p, up), i + 1);
         }
         for segment in &mut self.segments[k..] {
-            segment.pos = from;
+            (segment.pos, segment.up) = from;
         }
         // A little more than the body needs.
         self.trail.truncate(used + 2);
@@ -1178,13 +1284,17 @@ impl Brain {
     /// A centipede of `run`, segments that were behind this one's head: on
     /// the same side, after the same one, the way they were going.
     fn piece(&self, run: &[Segment], rng: &mut Rng) -> Brain {
-        let head = run[0].pos;
-        let mut b = Brain::new(Species::Centipede, head + Vec3::Y * (HALF + RADIUS - SEGMENT), 1.0, rng);
+        let (head, up) = (run[0].pos, run[0].up);
+        let mut b = Brain::new(Species::Centipede, head + up * (HALF + RADIUS - SEGMENT), 1.0, rng);
+        b.up = up;
         (b.side, b.colour, b.health) = (self.side, self.colour, self.health);
         (b.mind, b.quarry, b.cell) = (self.mind, self.quarry, self.cell);
         (b.aware, b.sees) = (self.aware, self.sees);
         b.segments = run.to_vec();
-        b.trail = run[1..].iter().map(|s| s.pos).collect();
+        b.trail = run[1..].iter().map(|s| (s.pos, s.up)).collect();
+        if let Some(behind) = run.get(1) {
+            b.ahead = (head - behind.pos - up * (head - behind.pos).dot(up)).normalize_or(self.ahead);
+        }
         b.body.yaw = match run.get(1) {
             Some(behind) => (behind.pos.x - head.x).atan2(behind.pos.z - head.z),
             None => self.body.yaw,
@@ -1772,6 +1882,8 @@ fn animate(
         let (side, species) = (b.colour, b.species);
         let moving = Vec2::new(b.body.vel.x, b.body.vel.z).length() > 0.3;
         if species == Species::Centipede {
+            // Up walls too.
+            let moving = b.body.vel.length() > 0.3;
             for (k, (&sprite, segment)) in c.sprites.iter().zip(&b.segments).enumerate() {
                 let Ok((mut tf, mut material)) = sprites.get_mut(sprite) else { continue };
                 // The legs ripple down the body.
@@ -2284,6 +2396,55 @@ mod tests {
         c.alert(Who::Player);
         let (hit, _) = run(&current, &mut world, &mut c, to, 15.0);
         assert!(hit.is_some(), "never caught the player from {from} to {to}");
+    }
+
+    /// A closed box from `lo` to `hi`, its faces wound outwards.
+    fn block(lo: Vec3, hi: Vec3) -> Vec<[Vec3; 3]> {
+        let c = |x: usize, y: usize, z: usize| Vec3::new([lo.x, hi.x][x], [lo.y, hi.y][y], [lo.z, hi.z][z]);
+        let quads = [
+            [c(0, 0, 0), c(0, 0, 1), c(0, 1, 1), c(0, 1, 0)],
+            [c(1, 0, 0), c(1, 1, 0), c(1, 1, 1), c(1, 0, 1)],
+            [c(0, 0, 0), c(1, 0, 0), c(1, 0, 1), c(0, 0, 1)],
+            [c(0, 1, 0), c(0, 1, 1), c(1, 1, 1), c(1, 1, 0)],
+            [c(0, 0, 0), c(0, 1, 0), c(1, 1, 0), c(1, 0, 0)],
+            [c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1)],
+        ];
+        quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect()
+    }
+
+    #[test]
+    fn centipedes_climb_walls() {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        // A post in the way (to go round), a wall 3 m high across it (to go
+        // over), and a block 2.5 m high beyond (to get up onto).
+        tris.extend(block(at(-0.2, 0.0, 1.8), at(0.2, 3.0, 2.2)));
+        tris.extend(block(at(-20.0, 0.0, 4.0), at(20.0, 3.0, 4.4)));
+        tris.extend(block(at(-3.0, 0.0, 12.0), at(3.0, 2.5, 18.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let mut rng = Rng::new(3);
+        let mut c = Brain::new(Species::Centipede, at(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        for (goal, top) in [(at(0.0, 0.0, 9.0), 3.0), (at(0.0, 2.5, 15.0), 2.5)] {
+            let mut highest = 0.0f32;
+            let mut t = 0.0;
+            while c.head_point().distance(goal) > SEGMENT + 0.6 {
+                c.crawl(&mut world, Some(goal), 3.5, DT);
+                c.lay_segments();
+                let head = c.head_point();
+                highest = highest.max(head.y);
+                t += DT;
+                assert!(t < 20.0, "stuck at {head} (up {}) on the way to {goal}", c.up);
+                assert!(!c.falling, "let go at {head}");
+                // Always on something: just above a surface under it.
+                let under = world.ray(head, head - c.up * (SEGMENT + 0.1));
+                assert!(under.is_some(), "floating at {head} (up {})", c.up);
+                assert!(head.z > 3.0 || head.y < 0.5, "up the post at {head}");
+            }
+            assert!(highest > top, "only got {highest} up on the way to {goal}");
+        }
+        // Standing on top of the block, the right way up; the body following.
+        assert!(c.up.y > 0.99 && c.segments.iter().all(|s| s.up.length() > 0.99));
     }
 
     #[test]
