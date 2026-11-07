@@ -69,6 +69,7 @@ fn main() {
         .insert_resource(GameState::default())
         .init_resource::<CollisionWorld>()
         .init_resource::<CellTracker>()
+        .init_resource::<Underwater>()
         .add_systems(Startup, setup)
         .add_systems(
             Update,
@@ -201,6 +202,12 @@ pub struct PlayerSettings {
     pub walk_speed: f32,
     pub jump_height: f32,
     pub fly_speed: f32,
+    /// Swimming speed (m/s).
+    pub swim_speed: f32,
+    /// Landing from higher than `safe_fall` (m) hurts, by `fall_damage`
+    /// for each metre more (none: no fall damage).
+    pub safe_fall: f32,
+    pub fall_damage: f32,
     /// Full health.
     pub health: f32,
     /// What's in hand (the scroll wheel picks).
@@ -266,6 +273,9 @@ impl Default for PlayerSettings {
             walk_speed: 5.0,
             jump_height: 1.2,
             fly_speed: 7.0,
+            swim_speed: 3.5,
+            safe_fall: 10.0,
+            fall_damage: 3.0,
             health: 100.0,
             weapon: Weapon::Gun,
             gun_damage: 25.0,
@@ -839,7 +849,11 @@ fn regenerate(
             commands.spawn((MazeEntity, Mesh3d(meshes.add(buf.into_mesh())), MeshMaterial3d(material)));
         }
     }
-    commands.insert_resource(CollisionWorld::new(collision, cell));
+    let mut collision = CollisionWorld::new(collision, cell);
+    if let Level::Procedural(w) = &level {
+        collision.water = w.water.unwrap_or(f32::NEG_INFINITY);
+    }
+    commands.insert_resource(collision);
 
     let current = CurrentWorld {
         level,
@@ -891,11 +905,8 @@ fn regenerate(
     game.used_hints = game.show_path;
 
     // Atmosphere: open sky or dark dungeon.
-    let (sky, sun_lux, lamp_lm) = if settings.enclosed() {
-        (Color::srgb(0.02, 0.02, 0.035), 2500.0, 150_000.0)
-    } else {
-        (Color::srgb(0.58, 0.72, 0.9), 9000.0, 0.0)
-    };
+    let sky = sky_color(settings.enclosed());
+    let (sun_lux, lamp_lm) = if settings.enclosed() { (2500.0, 150_000.0) } else { (9000.0, 0.0) };
     clear.0 = sky;
     for mut f in &mut fog {
         f.color = sky;
@@ -1048,9 +1059,27 @@ fn apply_fov(settings: Res<PlayerSettings>, mut cameras: Query<&mut Projection, 
     }
 }
 
+/// The sky's colour (and the fog's): dark in enclosed mazes, blue over open
+/// worlds.
+fn sky_color(enclosed: bool) -> Color {
+    if enclosed { Color::srgb(0.02, 0.02, 0.035) } else { Color::srgb(0.58, 0.72, 0.9) }
+}
+
+/// The camera's under water (so the view is tinted blue).
+#[derive(Resource, Default)]
+pub struct Underwater(pub bool);
+
 /// Dungeon fog inside enclosed mazes, light haze over open ones; either way
 /// it thins out as you noclip away from the maze so you can see its shape.
-fn update_fog(player: Res<Player>, current: Option<Res<CurrentWorld>>, mut fog: Query<&mut DistanceFog>) {
+/// Under water, a thick blue murk.
+fn update_fog(
+    player: Res<Player>,
+    current: Option<Res<CurrentWorld>>,
+    world: Option<Res<CollisionWorld>>,
+    cameras: Query<&Transform, With<MainCamera>>,
+    mut under: ResMut<Underwater>,
+    mut fog: Query<&mut DistanceFog>,
+) {
     let Some(current) = current else { return };
     let (lo, hi) = current.bounds();
     let eye = player.eye();
@@ -1060,7 +1089,15 @@ fn update_fog(player: Res<Player>, current: Option<Res<CurrentWorld>>, mut fog: 
     } else {
         (50.0, ((hi - lo).length() * 1.5).max(220.0))
     };
+    let camera = cameras.iter().next().map_or(eye, |t| t.translation);
+    under.0 = world.is_some_and(|w| camera.y < w.water);
     for mut f in &mut fog {
-        f.falloff = FogFalloff::Linear { start: start + outside, end: end + outside * 2.5 };
+        if under.0 {
+            f.color = Color::srgb(0.06, 0.24, 0.34);
+            f.falloff = FogFalloff::Linear { start: 0.5, end: 22.0 };
+        } else {
+            f.color = sky_color(current.settings.enclosed());
+            f.falloff = FogFalloff::Linear { start: start + outside, end: end + outside * 2.5 };
+        }
     }
 }

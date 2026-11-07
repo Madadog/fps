@@ -148,27 +148,52 @@ impl Species {
     }
 }
 
-/// Whose side a creature is on. The player is on the allies'.
+/// Whose side a creature is on. The player is on the allies'. Those on no
+/// side go for anyone: the player, enemies, allies and each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Side {
     #[default]
     Enemy = 0,
     Ally = 1,
+    None = 2,
 }
 
 impl Side {
-    pub const ALL: [Side; 2] = [Side::Enemy, Side::Ally];
+    pub const ALL: [Side; 3] = [Side::Enemy, Side::Ally, Side::None];
 
     pub fn name(self) -> &'static str {
         match self {
             Side::Enemy => "Enemy",
             Side::Ally => "Ally",
+            Side::None => "None",
         }
+    }
+
+    /// Would one on this side fight one on `other`?
+    pub fn hostile(self, other: Side) -> bool {
+        self == Side::None || self != other
+    }
+
+    /// Against the player (so toughened and strengthened as enemies are).
+    pub fn against_player(self) -> bool {
+        self != Side::Ally
     }
 }
 
-/// The colours of the two sides: the sprites' red, and a blue for allies.
-pub const COLORS: [[u8; 3]; 2] = [[226, 64, 70], [92, 172, 255]];
+/// Creatures' colours: the enemies' red (as their sprites are drawn), the
+/// allies' blue, then those that creatures on no side are given at random.
+pub const COLORS: [[u8; 3]; 10] = [
+    [226, 64, 70],
+    [92, 172, 255],
+    [96, 206, 96],
+    [238, 204, 64],
+    [176, 104, 236],
+    [246, 146, 52],
+    [56, 214, 200],
+    [242, 116, 192],
+    [176, 232, 72],
+    [236, 236, 236],
+];
 
 /// Someone in the fight: the player, or a creature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +278,8 @@ impl Target {
 pub struct Senses<'a> {
     pub world: &'a mut CollisionWorld,
     pub level: &'a CurrentWorld,
+    /// Who's doing the sensing (among the targets), if it's there.
+    pub me: Option<Who>,
     /// The player first (allies follow them), then the creatures.
     pub targets: Vec<Target>,
     /// Nothing overhead: flies can go over walls.
@@ -269,6 +296,7 @@ impl<'a> Senses<'a> {
         Senses {
             world,
             level,
+            me: None,
             targets: vec![Target::player(player, player_cell)],
             open_sky: !level.settings.enclosed(),
             hover: if three { 0.0 } else { 1.2 },
@@ -340,15 +368,16 @@ impl Hitbox {
     }
 }
 
-/// The first of `boxes` not on `side` that a shot from `from` along `dir`
-/// hits within `reach`, and how far off.
-pub fn first_hit(boxes: &[Hitbox], side: Side, from: Vec3, dir: Vec3, reach: f32) -> Option<(Hitbox, f32)> {
+/// The first of `boxes` that a shot by `by`, on `side`, from `from` along
+/// `dir` hits within `reach` (not themselves, nor anyone on their side,
+/// unless that's none), and how far off.
+pub fn first_hit(boxes: &[Hitbox], (side, by): (Side, Who), from: Vec3, dir: Vec3, reach: f32) -> Option<(Hitbox, f32)> {
     // Run on past the reach, so bodies only just beyond it aren't met
     // side-on at its end.
     let to = from + dir * (reach + 1.0);
     boxes
         .iter()
-        .filter(|h| h.side != side)
+        .filter(|h| h.who != by && side.hostile(h.side))
         .filter_map(|h| h.along(from, to).filter(|t| *t <= reach).map(|t| (*h, t)))
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
@@ -396,6 +425,8 @@ pub fn aim_throw(from: Vec3, target: Vec3, vel: Vec3, speed: f32, gravity: f32) 
 pub struct Brain {
     pub species: Species,
     pub side: Side,
+    /// Which of [`COLORS`] it is.
+    pub colour: usize,
     /// What it carries (walkers and flies).
     pub weapon: Weapon,
     /// Moves with the player's physics: walkers and centipedes (their heads)
@@ -464,6 +495,7 @@ impl Brain {
         let brain = Brain {
             species,
             side: Side::Enemy,
+            colour: 0,
             weapon: Weapon::Empty,
             body,
             health: species.health() * toughness.max(0.05),
@@ -501,8 +533,16 @@ impl Brain {
         brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
 
+    /// On `side`, in its colour (one at random, on none).
     pub fn with_side(mut self, side: Side) -> Brain {
         self.side = side;
+        let wild = COLORS.len() - 2;
+        self.colour = match side {
+            Side::Enemy => 0,
+            Side::Ally => 1,
+            // Something it drew at random when it was made.
+            Side::None => 2 + (self.rest * 7919.0) as usize % wild,
+        };
         self
     }
 
@@ -664,7 +704,7 @@ impl Brain {
 
     /// Enemies' blows hurt as hard as the settings say; allies' as they are.
     fn strength(&self, cfg: &EnemySettings) -> f32 {
-        if self.side == Side::Enemy { cfg.strength } else { 1.0 }
+        if self.side.against_player() { cfg.strength } else { 1.0 }
     }
 
     /// Sees `eye` (someone's head) from its own, ahead and to the sides;
@@ -691,7 +731,7 @@ impl Brain {
     fn notice(&self, s: &mut Senses, cfg: &EnemySettings) -> Option<Target> {
         let pos = self.body.pos;
         let mut best: Option<(f32, Target)> = None;
-        for t in s.targets.iter().filter(|t| t.side != self.side) {
+        for t in s.targets.iter().filter(|t| self.side.hostile(t.side) && Some(t.who) != s.me) {
             let mut d = pos.distance(t.pos);
             let noticed = match self.species {
                 Species::Fly => d < cfg.hearing,
@@ -1140,7 +1180,8 @@ impl Brain {
     fn piece(&self, run: &[Segment], rng: &mut Rng) -> Brain {
         let head = run[0].pos;
         let mut b = Brain::new(Species::Centipede, head + Vec3::Y * (HALF + RADIUS - SEGMENT), 1.0, rng);
-        (b.side, b.health, b.mind, b.quarry, b.cell) = (self.side, self.health, self.mind, self.quarry, self.cell);
+        (b.side, b.colour, b.health) = (self.side, self.colour, self.health);
+        (b.mind, b.quarry, b.cell) = (self.mind, self.quarry, self.cell);
         (b.aware, b.sees) = (self.aware, self.sees);
         b.segments = run.to_vec();
         b.trail = run[1..].iter().map(|s| s.pos).collect();
@@ -1189,12 +1230,12 @@ pub struct CreatureSet;
 pub struct CreatureAssets {
     /// Per species.
     quad: [Handle<Mesh>; 4],
-    /// Per side, then species: two frames of moving, and hurt (a
+    /// Per colour, then species: two frames of moving, and hurt (a
     /// centipede's head; a ghost's frames tinted red, its drawing having
     /// no other).
-    looks: [[[Handle<StandardMaterial>; 3]; 4]; 2],
-    /// Per side: the segments of a centipede behind the head.
-    segment: [[Handle<StandardMaterial>; 3]; 2],
+    looks: Vec<[[Handle<StandardMaterial>; 3]; 4]>,
+    /// Per colour: the segments of a centipede behind the head.
+    segment: Vec<[Handle<StandardMaterial>; 3]>,
     /// Walkers', flies' (centipedes sound like walkers, higher; ghosts,
     /// lower).
     spotted: [Handle<AudioSource>; 2],
@@ -1257,9 +1298,9 @@ const SPRITES: [[&[u8]; 3]; 2] = [
 const GHOST: [&[u8]; 2] =
     [include_bytes!("../assets/entities/ghost_1.png"), include_bytes!("../assets/entities/ghost_2.png")];
 
-/// A walker's or a fly's sprite (a PNG) in the colours of `side`: allies'
-/// are blue, as bright as the enemies' red.
-fn sprite_image(png: &[u8], side: Side) -> Image {
+/// A walker's or a fly's sprite (a PNG) in colour `colour` (of [`COLORS`]):
+/// allies' are blue, as bright as the enemies' red, and so on.
+fn sprite_image(png: &[u8], colour: usize) -> Image {
     let mut image = Image::from_buffer(
         png,
         ImageType::Extension("png"),
@@ -1270,7 +1311,7 @@ fn sprite_image(png: &[u8], side: Side) -> Image {
     )
     .expect("creature sprites are PNGs");
     let rgba = image.texture_descriptor.format == TextureFormat::Rgba8UnormSrgb;
-    if side == Side::Ally
+    if colour != 0
         && rgba
         && let Some(data) = &mut image.data
     {
@@ -1278,7 +1319,7 @@ fn sprite_image(png: &[u8], side: Side) -> Image {
         let base = luma(COLORS[0]);
         for px in data.as_chunks_mut::<4>().0 {
             let l = luma([px[0], px[1], px[2]]) / base;
-            for (c, to) in px.iter_mut().zip(COLORS[1]) {
+            for (c, to) in px.iter_mut().zip(COLORS[colour]) {
                 *c = (to as f32 * l).min(255.0) as u8;
             }
         }
@@ -1364,16 +1405,18 @@ fn load(
     };
     // Ghosts as they're drawn, either side (so no telling them apart), red
     // when hurt.
-    let [one, two] = GHOST.map(|png| images.add(sprite_image(png, Side::Enemy)));
+    let [one, two] = GHOST.map(|png| images.add(sprite_image(png, 0)));
     let ghost = [(&one, Color::WHITE), (&two, Color::WHITE), (&one, Color::srgb(1.0, 0.35, 0.35))]
         .map(|(image, tint)| materials.add(sprite(image.clone(), tint)));
     let mut look = |image: Image| materials.add(sprite(images.add(image), Color::WHITE));
-    let looks = Side::ALL.map(|side| {
-        let [walker, fly] = SPRITES.map(|frames| frames.map(|png| look(sprite_image(png, side))));
-        let head = [0, 1, 2].map(|frame| look(centipede_sprite(true, frame, COLORS[side as usize])));
-        [walker, fly, head, ghost.clone()]
-    });
-    let segment = Side::ALL.map(|side| [0, 1, 2].map(|frame| look(centipede_sprite(false, frame, COLORS[side as usize]))));
+    let looks = (0..COLORS.len())
+        .map(|colour| {
+            let [walker, fly] = SPRITES.map(|frames| frames.map(|png| look(sprite_image(png, colour))));
+            let head = [0, 1, 2].map(|frame| look(centipede_sprite(true, frame, COLORS[colour])));
+            [walker, fly, head, ghost.clone()]
+        })
+        .collect();
+    let segment = (0..COLORS.len()).map(|c| [0, 1, 2].map(|frame| look(centipede_sprite(false, frame, COLORS[c])))).collect();
     let sfx = |name: &str| server.load(format!("sfx/{name}.ogg"));
     commands.insert_resource(CreatureAssets {
         quad: [1.8, 0.95, 0.9, 1.6].map(|size| meshes.add(Rectangle::new(size, size))),
@@ -1426,7 +1469,7 @@ fn buzz(commands: &mut Commands, assets: &CreatureAssets, parent: Entity, huntin
 
 /// Put a creature thinking with `brain` into the world.
 pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng: &mut Rng) -> Entity {
-    let (side, k) = (brain.side as usize, brain.species as usize);
+    let (side, k) = (brain.colour, brain.species as usize);
     let pos = brain.body.pos;
     let entity = commands.spawn((MazeEntity, Transform::from_translation(pos), Visibility::default())).id();
     let at: Vec<Vec3> = match brain.species {
@@ -1512,6 +1555,7 @@ fn think(
     let living = creatures.iter().filter(|(_, c, _)| c.brain.alive());
     senses.targets.extend(living.map(|(e, c, _)| c.brain.target(Who::Creature(e))));
     for (entity, mut c, mut tf) in &mut creatures {
+        senses.me = Some(Who::Creature(entity));
         if c.brain.weapon == Weapon::Energy {
             c.brain.reserve.out = balls.iter().filter(|b| b.owned_by(Who::Creature(entity))).count() as u32;
         }
@@ -1617,7 +1661,8 @@ fn attack(
             Attack::Melee { who, damage, push } => ((who, 0), damage, Some(push)),
             Attack::Shot { from, dir, damage } => {
                 commands.spawn(sound_at(&assets.gun, from, 0.55));
-                let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, side, from, dir, damage);
+                let by_side = (side, Who::Creature(by));
+                let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
                 effects.tracer(from, end);
                 let Some(h) = hit else { continue };
                 ((h.who, h.part), damage, None)
@@ -1724,7 +1769,7 @@ fn animate(
             continue;
         }
         c.anim += dt;
-        let (side, species) = (b.side as usize, b.species);
+        let (side, species) = (b.colour, b.species);
         let moving = Vec2::new(b.body.vel.x, b.body.vel.z).length() > 0.3;
         if species == Species::Centipede {
             for (k, (&sprite, segment)) in c.sprites.iter().zip(&b.segments).enumerate() {
@@ -2033,6 +2078,43 @@ mod tests {
         assert_eq!(hit, Some(ally.who));
     }
 
+    #[test]
+    fn those_on_no_side_go_for_anyone_but_themselves() {
+        let (current, mut world) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(6);
+        // Out of the player's sight, another on no side and an enemy close
+        // by: it goes for the nearest, whichever side, and never itself.
+        let (a, b, _) = neighbours(&current, true)[3];
+        let player = standing(&current, b);
+        let start = standing(&current, a).pos;
+        let across = (player.pos - start).normalize().cross(Vec3::Y);
+        let at = |k: u32, side: Side, pos: Vec3| {
+            Target { pos, head: pos + Vec3::Y * player::EYE, ..creature_at(&current, a, side, k) }
+        };
+        let me = at(5, Side::None, start);
+        let other = at(3, Side::None, start + across * 1.4);
+        let enemy = at(4, Side::Enemy, start - across * 2.5);
+        let mut wild = Brain::new(Species::Walker, start, 1.0, &mut rng).with_side(Side::None);
+        assert!((2..COLORS.len()).contains(&wild.colour));
+        let mut hits = Vec::new();
+        for _ in 0..(8.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, Some(b));
+            senses.targets.extend([me, other, enemy]);
+            senses.me = Some(me.who);
+            if let Some(Attack::Melee { who, .. }) = wild.think(&mut senses, &cfg, &mut rng, DT).attack {
+                hits.push(who);
+            }
+        }
+        assert_eq!(hits.first(), Some(&other.who), "{hits:?}");
+        assert!(!hits.contains(&me.who));
+        // Its shots pass through itself, and stop at anyone else.
+        let p = |x: f32| Vec3::new(x, 1.0, 0.0);
+        let boxes = [me, other].map(|t| Hitbox { who: t.who, part: 0, side: Side::None, a: p(0.0), b: p(0.0), r: 0.5 });
+        let boxes = [boxes[0], Hitbox { a: p(4.0), b: p(4.0), ..boxes[1] }];
+        assert_eq!(first_hit(&boxes, (Side::None, me.who), p(0.0), Vec3::X, 50.0).map(|h| h.0.who), Some(other.who));
+    }
+
     /// Nothing but a floor, 400 m across: everyone in view of everyone.
     fn floor() -> CollisionWorld {
         let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
@@ -2262,14 +2344,14 @@ mod tests {
         };
         let boxes = [walker(1, Side::Ally, p(3.0, 0.0)), walker(2, Side::Enemy, p(6.0, 0.1)), walker(3, Side::Enemy, p(9.0, 0.0))];
         // The player's shot goes through the ally to the nearest enemy.
-        let hit = first_hit(&boxes, Side::Ally, p(0.0, 0.0), Vec3::X, 50.0);
+        let hit = first_hit(&boxes, (Side::Ally, Who::Player), p(0.0, 0.0), Vec3::X, 50.0);
         assert_eq!(hit.map(|h| h.0.who), Some(who(2)));
         assert!(hit.is_some_and(|(_, t)| (t - 5.55).abs() < 0.05));
         // An enemy's hits the ally; not one beyond its reach (a wall).
-        assert_eq!(first_hit(&boxes, Side::Enemy, p(0.0, 0.0), Vec3::X, 50.0).map(|h| h.0.who), Some(who(1)));
-        assert!(first_hit(&boxes, Side::Ally, p(0.0, 0.0), Vec3::X, 5.0).is_none());
+        assert_eq!(first_hit(&boxes, (Side::Enemy, who(9)), p(0.0, 0.0), Vec3::X, 50.0).map(|h| h.0.who), Some(who(1)));
+        assert!(first_hit(&boxes, (Side::Ally, Who::Player), p(0.0, 0.0), Vec3::X, 5.0).is_none());
         // Aimed at a walker's head, it still hits.
         let head = (p(6.0, 0.1) + Vec3::Y * 0.75 - p(0.0, 0.0)).normalize();
-        assert_eq!(first_hit(&boxes[1..2], Side::Ally, p(0.0, 0.0), head, 50.0).map(|h| h.0.who), Some(who(2)));
+        assert_eq!(first_hit(&boxes[1..2], (Side::Ally, Who::Player), p(0.0, 0.0), head, 50.0).map(|h| h.0.who), Some(who(2)));
     }
 }

@@ -259,8 +259,9 @@ fn switch_weapon(
     }
 }
 
-/// A gunshot by `side` from `from` along `dir`: it stops at the first of
-/// `boxes` not on that side, or at the world, knocking a cube for `damage`;
+/// A gunshot by `by`, on `side`, from `from` along `dir`: it stops at the
+/// first of `boxes` it would hurt (see [`first_hit`]), or at the world,
+/// knocking a cube for `damage`;
 /// where it hits it leaves a hole and a burst of sparks, or a splash off a
 /// creature. Where it ends, and whom it hit.
 #[allow(clippy::too_many_arguments)]
@@ -269,7 +270,7 @@ pub fn shoot(
     cubes: &mut Cubes,
     effects: &mut Effects,
     boxes: &[Hitbox],
-    side: Side,
+    side: (Side, Who),
     from: Vec3,
     dir: Vec3,
     damage: f32,
@@ -358,7 +359,7 @@ fn fire(
         }
     }
     let damage = settings.gun_damage;
-    let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, &boxes, Side::Ally, eye, dir, damage);
+    let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, &boxes, (Side::Ally, Who::Player), eye, dir, damage);
     effects.tracer(muzzle(&player, game.models, settings.fov, end), end);
     if let Some(h) = hit
         && let Who::Creature(entity) = h.who
@@ -372,13 +373,20 @@ fn fire(
     // Enemies within earshot come for the player.
     for (_, mut c) in &mut creatures {
         let b = &mut c.brain;
-        if b.side == Side::Enemy && b.alive() && b.body.pos.distance(player.pos) < EARSHOT {
+        if b.side.against_player() && b.alive() && b.body.pos.distance(player.pos) < EARSHOT {
             b.alert(Who::Player);
         }
     }
 }
 
-/// Getting hurt, and dying.
+/// What landing at `speed` (m/s, straight down) does: nothing from up to
+/// the safe height, then so much for each metre more it fell.
+pub fn fall_damage(speed: f32, settings: &PlayerSettings) -> f32 {
+    let height = speed * speed / (2.0 * crate::player::GRAVITY);
+    (height - settings.safe_fall).max(0.0) * settings.fall_damage
+}
+
+/// Getting hurt (by blows, shots and falls), and dying.
 #[allow(clippy::too_many_arguments)]
 fn suffer(
     mut commands: Commands,
@@ -400,6 +408,7 @@ fn suffer(
             commands.spawn((AudioPlayer::new(assets.hurt.clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(0.8))));
         }
     }
+    combat.hurt(fall_damage(player.landed, &settings));
     combat.health = combat.health.min(settings.health);
     if combat.health > 0.0 {
         return;
@@ -521,7 +530,7 @@ mod tests {
         let boxes = [walker(1, Vec3::new(8.0, 1.0, 0.0)), fly, walker(3, Vec3::new(2.0, 1.0, 3.0))];
         let (mut cubes, mut effects) = (Cubes::default(), Effects::default());
         let mut shot = |boxes: &[Hitbox], from: Vec3, dir: Vec3| {
-            let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, boxes, Side::Ally, from, dir, 25.0);
+            let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, boxes, (Side::Ally, Who::Player), from, dir, 25.0);
             (end, hit.map(|h| h.who))
         };
         // Through the fly, not the walker behind the wall or the one to the side.

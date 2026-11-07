@@ -272,7 +272,7 @@ fn spawn(
         None => cubes::spawn(&mut commands, &cube_assets, pos, rot, settings.cube_size),
         Some(species) => {
             // Allies are as they are; the settings toughen enemies.
-            let toughness = if settings.side == Side::Enemy { enemy_settings.toughness } else { 1.0 };
+            let toughness = if settings.side.against_player() { enemy_settings.toughness } else { 1.0 };
             let brain = Brain::new(species, pos, toughness, &mut rng.0).with_side(settings.side);
             let brain = brain.with_weapon(settings.weapon).with_length(settings.length);
             enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)

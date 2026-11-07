@@ -448,6 +448,9 @@ pub fn generate(s: &IslandSettings, seed: u64) -> Result<World, String> {
 /// walking straight off covers, so a drop needn't be aimed at.
 const OFF_EDGE: f32 = 5.0;
 
+/// About how far each drop down a descent is.
+const DROP: f32 = 9.0;
+
 fn reach(h: f32) -> f32 {
     (OFF_EDGE * (2.0 * h.max(0.0) / crate::player::GRAVITY).sqrt() * 0.45).min(4.0)
 }
@@ -502,10 +505,11 @@ type Drop = (usize, usize, Vec<Vec3>);
 
 fn descent(s: &IslandSettings, seed: u64) -> Result<World, String> {
     let mut rng = Rng::new(seed ^ 0x0DE5_CE47);
-    let n = s.count.max(3) as usize;
-    // The way straight down takes about half the islands; the rest branch
-    // off it and join it again lower down.
-    let levels = ((n as f32 * 0.55).round() as usize).clamp(3, n);
+    // The way straight down, a drop of about DROP at a time (short of the
+    // default safe fall); then the side islands, branching off it and
+    // joining it again lower down.
+    let levels = ((s.height / DROP).round() as usize + 1).max(3);
+    let n = levels + s.count as usize;
     let step = s.height / (levels - 1) as f32;
     // No skipping most of the way down in one go.
     let most = step * 1.6;
@@ -514,7 +518,7 @@ fn descent(s: &IslandSettings, seed: u64) -> Result<World, String> {
     let mut drops: Vec<Drop> = Vec::new();
     // Keep the column of islands within this of the middle, so it stays a
     // tower rather than wandering off.
-    let spread = s.size * 3.5;
+    let spread = s.size * 4.5;
     let grow = |islands: &mut Vec<Island>, drops: &mut Vec<Drop>, from: usize, fall: f32, rng: &mut Rng| {
         let a = &islands[from];
         let y = a.y - fall;

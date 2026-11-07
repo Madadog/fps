@@ -13,7 +13,7 @@ use crate::cubes::DENSITY;
 use crate::enemies::{EnemySettings, Side};
 use crate::energy::PlayerEnergy;
 use crate::spawn::{SpawnSettings, Spawnable};
-use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, random_seed};
+use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
 
 fn fmt_time(t: f32) -> String {
     let t = t.max(0.0);
@@ -34,6 +34,7 @@ pub fn ui(
     energy: Res<PlayerEnergy>,
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
+    underwater: Res<Underwater>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -48,6 +49,11 @@ pub fn ui(
     if current.is_some() {
         let balls = (energy.reserve.balls, energy.reserve.out);
         weapon_bar(ctx, player_settings.weapon, combat.since_switch, balls);
+    }
+    if underwater.0 {
+        // Behind everything else egui draws: over the world, under the HUD.
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        painter.rect_filled(ctx.content_rect(), 0.0, egui::Color32::from_rgba_unmultiplied(20, 90, 130, 90));
     }
     pain(ctx, &combat);
     if game.menu_open {
@@ -292,6 +298,7 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                         let tip = match side {
                             Side::Enemy => "Goes after you and your allies",
                             Side::Ally => "Goes after the enemies, and keeps near you when there are none about",
+                            Side::None => "In a colour of its own: goes after anyone, you, enemies, allies and the rest",
                         };
                         ui.selectable_value(&mut s.side, side, side.name()).on_hover_text(tip);
                     }
@@ -580,6 +587,16 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             ui.label("Jump height");
             ui.add(egui::Slider::new(&mut p.jump_height, 0.3..=6.0).suffix(" m"));
             ui.end_row();
+            ui.label("Swim speed");
+            ui.add(egui::Slider::new(&mut p.swim_speed, 1.0..=10.0).suffix(" m/s"));
+            ui.end_row();
+            ui.label("Fall damage");
+            ui.add(egui::Slider::new(&mut p.fall_damage, 0.0..=20.0).text("per metre (0: none)"));
+            ui.end_row();
+            ui.label("Safe fall");
+            let safe = egui::Slider::new(&mut p.safe_fall, 0.0..=40.0).suffix(" m").text("falls up to this don't hurt");
+            ui.add_enabled(p.fall_damage > 0.0, safe);
+            ui.end_row();
             ui.label("Fly speed");
             ui.add(egui::Slider::new(&mut p.fly_speed, 2.0..=30.0).suffix(" m/s"));
             ui.end_row();
@@ -815,7 +832,8 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                     }
                 });
             });
-            row(ui, "Islands", |ui| {
+            let label = if i.layout == IslandLayout::Descent { "Side islands" } else { "Islands" };
+            row(ui, label, |ui| {
                 ui.add(egui::Slider::new(&mut i.count, 4..=80));
             });
             row(ui, "Shapes", |ui| combo(ui, "island_shape", &mut i.shape, &IslandShape::ALL, IslandShape::name));
@@ -831,7 +849,10 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 });
                 ui.label("");
                 ui.label(
-                    egui::RichText::new("No paths: drop from island to island, from the top down to the goal at the bottom.")
+                    egui::RichText::new(
+                        "No paths: drop from island to island (about 9 m each), from the top down to the goal at the \
+                         bottom. Side islands branch off the way down.",
+                    )
                         .small()
                         .weak(),
                 );

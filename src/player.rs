@@ -220,6 +220,10 @@ pub struct Player {
     pub sling_end: Option<SlingEnd>,
     /// Flung off a javelin: keeping its speed through the air until it lands.
     pub coast: bool,
+    /// How fast it hit the ground, if it landed this step (m/s; else 0).
+    pub landed: f32,
+    /// In the water (its middle under the surface), swimming.
+    pub swimming: bool,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -443,11 +447,16 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
     let MoveInput { dir: input, sprint, up, down, jump, board, sling: holding } = input;
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
+    p.landed = 0.0;
+    p.swimming = false;
     if p.sling.is_some() {
         sling(p, world, holding, dt);
         return;
     }
     match p.mode {
+        MoveMode::Walk if p.pos.y < world.water - SUBMERGED && p.dash <= 0.0 => {
+            swim(p, world, settings, input, (up, down, sprint), dt);
+        }
         MoveMode::Walk => {
             let yaw = Quat::from_rotation_y(p.yaw);
             let speed = settings.walk_speed * if sprint { 1.8 } else if down { STROLL } else { 1.0 };
@@ -528,6 +537,8 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                 _ => Vec3::ZERO,
             };
             p.contacts.clear();
+            let falling = -v.y;
+            let was = p.grounded;
             let mut moving = v + carry;
             move_body(world, p, &mut moving, dt, HALF, wish);
             v = moving - carry;
@@ -549,6 +560,9 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                 sum.try_normalize().filter(|s| s.y > GROUND_Y)
             };
             p.grounded = ground.is_some() && !jumped;
+            if p.grounded && !was {
+                p.landed = falling.max(0.0);
+            }
             p.ground_normal = ground.unwrap_or(Vec3::Y);
             p.ground_body = best_body.filter(|_| p.grounded);
             p.vel = v;
@@ -594,6 +608,55 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                 turn_towards(p, p.yaw, PI / settings.turn_time.max(0.01), dt);
             }
         }
+    }
+}
+
+/// How far under the water's surface the body's middle is to swim, and
+/// where it floats (its eyes just out).
+const SUBMERGED: f32 = 0.1;
+const FLOAT: f32 = 0.35;
+
+/// In the water: swimming where it looks (and up and down as asked),
+/// floating up to the surface when not going up or down, slowed by the
+/// water. Jumping at the surface by a bank climbs out onto it.
+fn swim(
+    p: &mut Player,
+    world: &mut CollisionWorld,
+    settings: &PlayerSettings,
+    input: Vec2,
+    (up, down, sprint): (bool, bool, bool),
+    dt: f32,
+) {
+    p.swimming = true;
+    (p.grounded, p.ground_body, p.hover, p.riding, p.coast, p.hopping) = (false, None, None, false, false, false);
+    let mut wish = p.look_rotation() * Vec3::new(input.x, 0.0, -input.y);
+    if up {
+        wish += Vec3::Y;
+    }
+    if down {
+        wish -= Vec3::Y;
+    }
+    let mut wish = wish.normalize_or_zero() * settings.swim_speed * if sprint { 1.5 } else { 1.0 };
+    let float = world.water - FLOAT;
+    if !up && !down {
+        wish.y += ((float - p.pos.y) * 2.0).clamp(-1.0, 1.0);
+    }
+    let mut v = p.vel.lerp(wish, 1.0 - (-3.0 * dt).exp());
+    // At the surface, jumping hops up: well up out of it at the side (onto
+    // the bank), a little in open water.
+    if up && p.pos.y > float - 0.25 {
+        let side = p.contacts.iter().any(|c| c.normal.y.abs() < GROUND_Y);
+        let height = if side { settings.jump_height + 0.6 } else { settings.jump_height * 0.6 };
+        v.y = v.y.max((2.0 * GRAVITY * height).sqrt());
+    }
+    p.contacts.clear();
+    move_body(world, p, &mut v, dt, HALF, wish);
+    p.vel = v;
+    p.stuck_time = 0.0;
+    if !p.third_person {
+        (p.heading, p.turn) = (p.yaw, 0.0);
+    } else if Vec2::new(v.x, v.z).length() > 0.5 {
+        turn_towards(p, (-v.x).atan2(-v.z), PI / settings.turn_time.max(0.01), dt);
     }
 }
 
@@ -1159,6 +1222,63 @@ mod tests {
             tris.extend([[e, f, g], [e, g, h]]);
         }
         CollisionWorld::new(tris, 2.0)
+    }
+
+    #[test]
+    fn landings_say_how_hard_they_were() {
+        let mut world = floor_world(None);
+        let settings = PlayerSettings::default();
+        let mut p = Player { pos: Vec3::new(0.0, 15.0 + HALF + RADIUS, 0.0), ..default() };
+        let mut landed = Vec::new();
+        for _ in 0..240 {
+            step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+            if p.landed > 0.0 {
+                landed.push(p.landed);
+            }
+        }
+        // Once, at about the speed falling 15 m comes to.
+        let want = (2.0 * GRAVITY * 15.0).sqrt();
+        assert!(landed.len() == 1 && (landed[0] - want).abs() < 0.6, "{landed:?}, not {want}");
+        let hurt = crate::combat::fall_damage(landed[0], &settings);
+        assert!((hurt - (15.0 - settings.safe_fall) * settings.fall_damage).abs() < 3.0, "{hurt}");
+        assert_eq!(crate::combat::fall_damage((2.0 * GRAVITY * settings.safe_fall).sqrt() - 0.1, &settings), 0.0);
+    }
+
+    #[test]
+    fn swimmers_float_up_and_climb_out() {
+        // A pool 3 m deep, 10 m across, in a floor at 0 (its far side a bank).
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+        let mut tris = Vec::new();
+        tris.extend(quad(at(-50.0, -3.0, -5.0), at(-50.0, -3.0, 5.0), at(5.0, -3.0, 5.0), at(5.0, -3.0, -5.0)));
+        tris.extend(quad(at(5.0, 0.0, -50.0), at(5.0, 0.0, 50.0), at(50.0, 0.0, 50.0), at(50.0, 0.0, -50.0)));
+        tris.extend(quad(at(5.0, -3.0, -50.0), at(5.0, -3.0, 50.0), at(5.0, 0.0, 50.0), at(5.0, 0.0, -50.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        world.water = -0.3;
+        let settings = PlayerSettings::default();
+        // Dropped in from high up: no fall damage, sinks a little, floats up.
+        let mut p = Player { pos: at(0.0, 12.0, 0.0), yaw: -PI / 2.0, ..default() };
+        let mut lowest = f32::MAX;
+        for _ in 0..360 {
+            step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+            assert_eq!(p.landed, 0.0);
+            lowest = lowest.min(p.pos.y);
+        }
+        assert!(p.swimming && lowest < world.water - 1.0, "lowest {lowest}");
+        assert!((p.pos.y - (world.water - FLOAT)).abs() < 0.1, "floats at {}", p.pos.y);
+        // Swims down when told, and over to the bank, and out by jumping.
+        for _ in 0..60 {
+            step(&mut p, &mut world, &settings, MoveInput { down: true, ..default() }, DT);
+        }
+        assert!(p.pos.y < world.water - 1.5, "dived to {}", p.pos.y);
+        for _ in 0..600 {
+            let jump = p.pos.x > 3.5;
+            step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, up: jump, ..default() }, DT);
+            if p.grounded && p.pos.x > 6.0 {
+                break;
+            }
+        }
+        assert!(p.grounded && !p.swimming && p.pos.x > 6.0, "at {} swimming {}", p.pos, p.swimming);
     }
 
     #[test]

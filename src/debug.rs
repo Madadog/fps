@@ -14,11 +14,11 @@
 //!   name; gun=0|1 also works), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), e.g. walker:5,fly:3,cube:4,
-//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10; extras: ally, a weapon
+//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10; extras: ally, none, a weapon
 //!   (gun, javelin, energy), or a centipede's length; cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
 //!   guide), ride (the ride acceleration); spawn (cube|walker|fly|centipede|
-//!   ghost: what right click spawns), side (enemy|ally), carry (a weapon)
+//!   ghost: what right click spawns), side (enemy|ally|none), carry (a weapon)
 //!   and segments, for the spawn menu; press and hold also take Fire and Right
 //!   (the left and right mouse buttons), wheel (STEPS@FRAME,... scrolls the
 //!   mouse wheel, down for positive)
@@ -130,8 +130,10 @@ fn apply_preset(
     if let Some(v) = shot.get("spawn") {
         spawn.chosen = Spawnable::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(v)).unwrap_or(Spawnable::Cube);
     }
-    if shot.get("side") == Some("ally") {
-        spawn.side = Side::Ally;
+    match shot.get("side") {
+        Some("ally") => spawn.side = Side::Ally,
+        Some("none") => spawn.side = Side::None,
+        _ => {}
     }
     if let Some(v) = shot.get("carry") {
         spawn.weapon = Weapon::named(v).unwrap_or(Weapon::Empty);
@@ -511,6 +513,7 @@ fn shoot(
                 for extra in words {
                     brain = match (extra, Weapon::named(extra)) {
                         ("ally", _) => brain.with_side(Side::Ally),
+                        ("none", _) => brain.with_side(Side::None),
                         (_, Some(weapon)) => brain.with_weapon(weapon),
                         (n, None) => brain.with_length(n.parse().unwrap_or(enemies::LENGTH)),
                     };

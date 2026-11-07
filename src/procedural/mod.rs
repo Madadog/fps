@@ -251,6 +251,8 @@ pub struct World {
     pub details: String,
     /// Length of the shortest way from start to goal.
     pub route: f32,
+    /// The surface of the sea, if there is one.
+    pub water: Option<f32>,
 }
 
 /// "1 bridge", "3 bridges".
@@ -294,6 +296,7 @@ fn finish(b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: Str
         cell,
         summary,
         details,
+        water: None,
     }
 }
 
@@ -371,7 +374,9 @@ mod tests {
                 assert_eq!(ys[w.start as usize], hi, "{label} seed {seed}: doesn't start at the top");
                 assert_eq!(ys[w.goal as usize], lo, "{label} seed {seed}: goal isn't at the bottom");
                 assert!(hi - lo > s.islands.height * 0.7, "{label} seed {seed}: only {} m down", hi - lo);
-                assert!(w.nav.nodes.len() as u32 > s.islands.count * 3 / 4, "{label} seed {seed}: {} islands", w.nav.nodes.len());
+                let levels = (s.islands.height / 9.0) as usize;
+                let islands = w.nav.nodes.len();
+                assert!(islands > levels + s.islands.count as usize / 2, "{label} seed {seed}: {islands} islands");
                 for (k, p) in w.nav.nodes.iter().enumerate() {
                     assert!(!w.nav.path(k as u32, w.goal).is_empty(), "{label} seed {seed}: stuck on island {k} at {p}");
                 }

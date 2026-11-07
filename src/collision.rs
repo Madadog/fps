@@ -47,6 +47,9 @@ pub struct Hit {
 
 #[derive(Resource, Default)]
 pub struct CollisionWorld {
+    /// The height of the water's surface, wherever there's water (none:
+    /// minus infinity). Water isn't solid: things swim in it.
+    pub water: f32,
     /// Moving boxes, refreshed every frame by the physics.
     pub boxes: Vec<Obb>,
     tris: Vec<[Vec3; 3]>,
@@ -77,6 +80,7 @@ impl CollisionWorld {
         let origin = min - Vec3::splat(cell);
         let dims = ((max - origin + Vec3::splat(cell)) / cell).ceil().as_ivec3().max(IVec3::ONE);
         let mut world = Self {
+            water: f32::NEG_INFINITY,
             boxes: Vec::new(),
             tris: Vec::new(),
             origin,

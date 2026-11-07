@@ -277,11 +277,11 @@ impl Strike<'_, '_> {
     fn pierce(&mut self, a: Vec3, b: Vec3, reach: f32, owner: Owner, struck: &mut Vec<(Who, usize)>, player: &Player) {
         let dir = (b - a).normalize_or_zero();
         let mut boxes = Vec::new();
-        if owner.side == Side::Enemy {
+        if owner.side.hostile(Side::Ally) && owner.by != Who::Player {
             boxes.push(Hitbox::player(player));
         }
         for (entity, c) in &self.creatures {
-            if c.brain.alive() && c.brain.side != owner.side {
+            if c.brain.alive() && owner.side.hostile(c.brain.side) && owner.by != Who::Creature(entity) {
                 c.brain.hitboxes(Who::Creature(entity), &mut boxes);
             }
         }

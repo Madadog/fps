@@ -29,7 +29,7 @@ use bevy::prelude::*;
 use crate::build::MeshBuf;
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
-use crate::enemies::{Brain, COLORS, Creature, CreatureSprite, SEGMENT, Side, Species};
+use crate::enemies::{Brain, COLORS, Creature, CreatureSprite, SEGMENT, Species};
 use crate::energy::PlayerEnergy;
 use crate::javelin::{LEAD, Quiver};
 use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, RADIUS};
@@ -227,9 +227,9 @@ fn srgb(r: u8, g: u8, b: u8) -> Color {
     Color::srgb_u8(r, g, b)
 }
 
-/// The colour of a side's creatures, as their sprites'.
-fn side_color(side: Side) -> Color {
-    let [r, g, b] = COLORS[side as usize];
+/// One of the creatures' colours (of [`COLORS`]), as their sprites'.
+fn side_color(colour: usize) -> Color {
+    let [r, g, b] = COLORS[colour];
     srgb(r, g, b)
 }
 
@@ -306,10 +306,10 @@ mod centipede {
 
 #[derive(Resource)]
 struct ModelAssets {
-    /// Per side.
-    walker: [Vec<Handle<Mesh>>; 2],
-    fly: [Vec<Handle<Mesh>>; 2],
-    centipede: [Vec<Handle<Mesh>>; 2],
+    /// Per colour (of [`COLORS`]).
+    walker: Vec<Vec<Handle<Mesh>>>,
+    fly: Vec<Vec<Handle<Mesh>>>,
+    centipede: Vec<Vec<Handle<Mesh>>>,
     /// Ghosts look the same on either side.
     ghost: Vec<Handle<Mesh>>,
     ghost_skin: Handle<StandardMaterial>,
@@ -320,7 +320,7 @@ struct ModelAssets {
     burst: Handle<Mesh>,
     /// Per side: lit, coloured by the meshes, glowing a little so they show
     /// in the dark like the sprites do.
-    body: [Handle<StandardMaterial>; 2],
+    body: Vec<Handle<StandardMaterial>>,
     /// Eyes: always bright.
     glow: Handle<StandardMaterial>,
     /// Flashing after being shot.
@@ -563,7 +563,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     let mut add = |m: Mesh| meshes.add(m);
     let builds: [fn(Color) -> Vec<Mesh>; 3] = [walker_meshes, fly_meshes, centipede_meshes];
     let [walker, fly, centipede] =
-        builds.map(|build| Side::ALL.map(|side| build(side_color(side)).into_iter().map(&mut add).collect::<Vec<_>>()));
+        builds.map(|build| (0..COLORS.len()).map(|c| build(side_color(c)).into_iter().map(&mut add).collect()).collect::<Vec<_>>());
     let player = walker_meshes(grey()).into_iter().map(&mut add).collect();
     let ghost = ghost_meshes().into_iter().map(&mut add).collect();
     let gun = gun_meshes().map(&mut add);
@@ -601,9 +601,13 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
             ..default()
         }),
         burst,
-        body: [LinearRgba::rgb(0.25, 0.03, 0.035), LinearRgba::rgb(0.035, 0.11, 0.28)].map(|emissive| {
-            materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, emissive, ..default() })
-        }),
+        body: (0..COLORS.len())
+            .map(|c| {
+                // A third of their colour, as dim as the enemies' red.
+                let emissive = LinearRgba::from(side_color(c)) * 0.33;
+                materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, emissive, ..default() })
+            })
+            .collect(),
         glow: materials.add(StandardMaterial { base_color: srgb(255, 214, 96), unlit: true, ..default() }),
         hurt: materials.add(StandardMaterial { emissive: LinearRgba::rgb(6.0, 2.4, 2.2), ..default() }),
         gun,
@@ -685,7 +689,7 @@ fn glows(species: Species, k: usize) -> bool {
 
 /// What a creature's model is made of: its side's colours, or a ghost's own.
 fn skin(assets: &ModelAssets, b: &Brain) -> Handle<StandardMaterial> {
-    if b.species == Species::Ghost { assets.ghost_skin.clone() } else { assets.body[b.side as usize].clone() }
+    if b.species == Species::Ghost { assets.ghost_skin.clone() } else { assets.body[b.colour].clone() }
 }
 
 /// A weapon to hold as a child of `parent`: the gun (its grip at the
@@ -704,9 +708,9 @@ fn weapon_model(commands: &mut Commands, assets: &ModelAssets, weapon: Weapon, p
 }
 
 /// A centipede's segment (the head, if `head`) as a child of `parent`.
-fn centipede_segment(commands: &mut Commands, assets: &ModelAssets, side: Side, head: bool, parent: Entity) -> SegmentRig {
+fn centipede_segment(commands: &mut Commands, assets: &ModelAssets, colour: usize, head: bool, parent: Entity) -> SegmentRig {
     use centipede::*;
-    let (meshes, skin) = (&assets.centipede[side as usize], &assets.body[side as usize]);
+    let (meshes, skin) = (&assets.centipede[colour], &assets.body[colour]);
     let root = commands.spawn((Part, Transform::default(), Visibility::Inherited, ChildOf(parent))).id();
     let mut part = |mesh: usize, material: &Handle<StandardMaterial>| {
         let look = (Mesh3d(meshes[mesh].clone()), MeshMaterial3d(material.clone()));
@@ -729,7 +733,7 @@ fn rig_new_creatures(
     let Some(assets) = assets else { return };
     for (entity, c) in &creatures {
         let b = &c.brain;
-        let side = b.side as usize;
+        let side = b.colour;
         let (sprite, model) = looks(game.models);
         for &s in &c.sprites {
             commands.entity(s).insert(sprite);
@@ -739,7 +743,7 @@ fn rig_new_creatures(
         let mut segments = Vec::new();
         match b.species {
             Species::Centipede => {
-                let mut segment = |k: usize| centipede_segment(&mut commands, &assets, b.side, k == 0, root);
+                let mut segment = |k: usize| centipede_segment(&mut commands, &assets, b.colour, k == 0, root);
                 segments = (0..b.segments.len()).map(&mut segment).collect();
             }
             species => {
@@ -1112,7 +1116,7 @@ fn centipede_pose(
     rig.phase = (rig.phase + (1.5 + speed) * 6.0 * dt) % (TAU * 100.0);
     let stride = 0.15 + 0.35 * (speed / 3.0).min(1.0);
     let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z;
-    let skin = &assets.body[b.side as usize];
+    let skin = &assets.body[b.colour];
     for (k, (s, seg)) in rig.segments.iter_mut().zip(&b.segments).enumerate() {
         // Along the body: from the segment behind to the one in front.
         let front = k.checked_sub(1).map_or(Vec3::ZERO, |j| (b.segments[j].pos - seg.pos).normalize_or_zero());

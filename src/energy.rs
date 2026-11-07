@@ -147,7 +147,7 @@ struct Orbit(Vec<Entity>);
 pub struct EnergyAssets {
     quad: Handle<Mesh>,
     /// Per side, the three frames: enemies' tinted red.
-    looks: [[Handle<StandardMaterial>; 3]; 2],
+    looks: [[Handle<StandardMaterial>; 3]; 3],
 }
 
 pub struct EnergyPlugin;
@@ -171,7 +171,7 @@ fn load(
     let looks = Side::ALL.map(|side| {
         frames.clone().map(|image| {
             materials.add(StandardMaterial {
-                base_color: if side == Side::Enemy { Color::srgb(1.0, 0.42, 0.42) } else { Color::WHITE },
+                base_color: if side.against_player() { Color::srgb(1.0, 0.42, 0.42) } else { Color::WHITE },
                 base_color_texture: Some(image),
                 alpha_mode: AlphaMode::Mask(0.5),
                 unlit: true,
@@ -376,7 +376,7 @@ pub fn fly(
         // Out, walls stop it (at its own size off them); coming back, they don't.
         let wall = matches!(ball.going, Going::Out { .. }).then(|| world.ray(from, to + dir * BALL)).flatten();
         let reach = wall.map_or(len, |w| (w.t * (len + BALL) - BALL).max(0.0));
-        let hit = first_hit(&boxes, owner.side, from, dir, reach);
+        let hit = first_hit(&boxes, (owner.side, owner.by), from, dir, reach);
         if let Some((h, d)) = hit {
             // Spent on whoever it hit.
             let at = from + dir * d;
