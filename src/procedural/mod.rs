@@ -49,13 +49,28 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProcSettings {
     pub kind: Kind,
     pub islands: IslandSettings,
     pub terrain: TerrainSettings,
     pub city: CitySettings,
     pub mega: MegaSettings,
+    /// Park a vehicle of each kind near the start, where there's room.
+    pub vehicles: bool,
+}
+
+impl Default for ProcSettings {
+    fn default() -> Self {
+        Self {
+            kind: Kind::default(),
+            islands: IslandSettings::default(),
+            terrain: TerrainSettings::default(),
+            city: CitySettings::default(),
+            mega: MegaSettings::default(),
+            vehicles: true,
+        }
+    }
 }
 
 impl ProcSettings {

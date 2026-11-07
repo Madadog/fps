@@ -13,6 +13,7 @@ use crate::cubes::DENSITY;
 use crate::enemies::{EnemySettings, Side};
 use crate::energy::PlayerEnergy;
 use crate::spawn::{SpawnSettings, Spawnable};
+use crate::vehicles::{self, Driving};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
 
 fn fmt_time(t: f32) -> String {
@@ -35,6 +36,7 @@ pub fn ui(
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
     underwater: Res<Underwater>,
+    driving: Res<Driving>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -43,7 +45,8 @@ pub fn ui(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     let e = &*enemy_settings;
-    let fighting = e.walkers + e.flies + e.centipedes + e.ghosts > 0 || spawn.counts[1..].iter().sum::<usize>() > 0;
+    let creatures = Spawnable::ALL.iter().filter(|k| k.species().is_some()).map(|k| spawn.counts[*k as usize]).sum::<usize>();
+    let fighting = e.walkers + e.flies + e.centipedes + e.ghosts > 0 || creatures > 0;
     let armed = fighting.then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
     if current.is_some() {
@@ -54,6 +57,9 @@ pub fn ui(
         // Behind everything else egui draws: over the world, under the HUD.
         let painter = ctx.layer_painter(egui::LayerId::background());
         painter.rect_filled(ctx.content_rect(), 0.0, egui::Color32::from_rgba_unmultiplied(20, 90, 130, 90));
+    }
+    if game.playing() {
+        vehicle_hud(ctx, &driving);
     }
     pain(ctx, &combat);
     if game.menu_open {
@@ -105,6 +111,47 @@ fn panel_frame() -> egui::Frame {
         .fill(egui::Color32::from_black_alpha(150))
         .corner_radius(6)
         .inner_margin(egui::Margin::same(8))
+}
+
+/// Near a vehicle, how to get in; in one, how fast it's going (and how
+/// high, flying) and how it's driven.
+fn vehicle_hud(ctx: &egui::Context, d: &Driving) {
+    let (title, help) = match (d.kind, d.near) {
+        (Some(kind), _) => {
+            let speed = format!("{}  {:>3.0} km/h", kind.name(), d.speed.abs() * 3.6);
+            match kind {
+                vehicles::Kind::Helicopter => {
+                    let rotor = if d.rotor < 0.6 { "  · rotor spinning up" } else { "" };
+                    (
+                        format!("{speed}  {:>4.0} m up{rotor}", d.height),
+                        "W/S ahead / back · A/D turn · Space up · C or Ctrl down · Shift faster · E get out",
+                    )
+                }
+                _ => (speed, "W/S throttle / brake, reverse · A/D steer · Space handbrake · Shift faster · E get out"),
+            }
+        }
+        (None, Some(kind)) => (format!("E  get in the {}", kind.name().to_lowercase()), ""),
+        (None, None) => return,
+    };
+    egui::Area::new(egui::Id::new("vehicle"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -54.0])
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            panel_frame().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    let gold = egui::Color32::from_rgb(255, 215, 119);
+                    ui.label(egui::RichText::new(title).monospace().strong().color(gold));
+                    if !help.is_empty() {
+                        let help = egui::RichText::new(help).small().color(egui::Color32::from_gray(200));
+                        ui.add(egui::Label::new(help).extend());
+                    }
+                    if let Some((note, _)) = &d.note {
+                        ui.colored_label(egui::Color32::from_rgb(255, 130, 110), note);
+                    }
+                });
+            });
+        });
 }
 
 /// What's in hand, bottom right, with the key for each: bright for a
@@ -220,7 +267,7 @@ fn hud(
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
                              1-4 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\
                              call back energy balls · Q spawn menu · right click (or hold it) otherwise: spawn again\n\
-                             M 3D models · R new world · Esc menu · F1 hide help",
+                             E get in / out of a vehicle · M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
                         .small(),
@@ -821,6 +868,9 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 ui.selectable_value(&mut s.kind, k, k.name());
             }
         });
+    });
+    row(ui, "Vehicles", |ui| {
+        ui.checkbox(&mut s.vehicles, "A motorcycle, a sedan, a jeep and a helicopter parked near the start");
     });
     match s.kind {
         Kind::Islands => {

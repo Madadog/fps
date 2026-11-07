@@ -196,7 +196,7 @@ impl CollisionWorld {
     /// it (0..1) and the triangle's normal from its winding, which faces open
     /// space. Walks the grid cells along the segment (3D DDA) and stops at
     /// the first cell that holds a hit, so long rays stay cheap.
-    fn raycast_static(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
+    pub fn raycast_static(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
         let d = to - from;
         let cell = 1.0 / self.inv_cell;
         // Clip the segment to the grid.

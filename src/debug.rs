@@ -14,11 +14,13 @@
 //!   name; gun=0|1 also works), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), e.g. walker:5,fly:3,cube:4,
-//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10; extras: ally, none, a weapon
-//!   (gun, javelin, energy), or a centipede's length; cubes at the same
+//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7; extras: ally, none,
+//!   a weapon (gun, javelin, energy), or a centipede's length; vehicles
+//!   (motorcycle, sedan, jeep, helicopter, by any start of the name) stand
+//!   side on, or facing away with the extra `ahead`; cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
-//!   guide), ride (the ride acceleration); spawn (cube|walker|fly|centipede|
-//!   ghost: what right click spawns), side (enemy|ally|none), carry (a weapon)
+//!   guide), ride (the ride acceleration); spawn (any spawn menu item's name:
+//!   what right click spawns), side (enemy|ally|none), carry (a weapon)
 //!   and segments, for the spawn menu; press and hold also take Fire and Right
 //!   (the left and right mouse buttons), wheel (STEPS@FRAME,... scrolls the
 //!   mouse wheel, down for positive)
@@ -28,13 +30,14 @@
 //!   shapes, paths (indices into their lists), gap, rise, width, height
 //!   (descent); terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
-//!   block, over, under, tall; megastructure: floors, across, deep, parkour
+//!   block, over, under, tall; megastructure: floors, across, deep, parkour;
+//!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), dash (off|facing|look|keys), view
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/Space/Esc and 1-5), hold (KEY@FROM-TO,... holds
+//!   taps N/F/V/H/B/R/Q/M/E/C/Space/Esc and 1-9), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -56,6 +59,7 @@ use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, TerrainStyle};
 use crate::spawn::{SpawnSettings, Spawnable};
+use crate::vehicles::{self, Driving, Vehicle, VehicleAssets};
 use crate::{Category, CurrentWorld, GameState, MazeSettings, MenuTab, PlayerSettings};
 
 pub struct DebugPlugin;
@@ -209,6 +213,9 @@ fn apply_preset(
     if let Some(v) = shot.get("path") {
         game.show_path = v == "1";
     }
+    if let Some(v) = shot.get("vehicles") {
+        s.procedural.vehicles = v == "1";
+    }
     if let Some(world) = shot.get("world") {
         s.category = Category::Procedural;
         s.procedural.kind = match world {
@@ -297,6 +304,12 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "3" => KeyCode::Digit3,
         "4" => KeyCode::Digit4,
         "5" => KeyCode::Digit5,
+        "6" => KeyCode::Digit6,
+        "7" => KeyCode::Digit7,
+        "8" => KeyCode::Digit8,
+        "9" => KeyCode::Digit9,
+        "E" => KeyCode::KeyE,
+        "C" => KeyCode::KeyC,
         _ => return None,
     })
 }
@@ -429,9 +442,9 @@ fn shoot(
     energy: Res<PlayerEnergy>,
     settings: Res<PlayerSettings>,
     creature_assets: Option<Res<CreatureAssets>>,
-    cube_assets: Option<Res<CubeAssets>>,
+    (cube_assets, vehicle_assets): (Option<Res<CubeAssets>>, Option<Res<VehicleAssets>>),
     mut rng: ResMut<CreatureRng>,
-    spawn: Res<SpawnSettings>,
+    (spawn, driving): (Res<SpawnSettings>, Res<Driving>),
     creatures: Query<&Creature>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -500,6 +513,16 @@ fn shoot(
                     cubes::spawn(&mut commands, cube_assets, pos, Quat::from_rotation_y(player.yaw), size);
                     continue;
                 }
+                // Vehicles on the floor, side on (facing right) unless
+                // `ahead` follows the kind (facing away, as the view does).
+                let vehicle = vehicles::Kind::ALL.into_iter().find(|k| k.name().to_lowercase().starts_with(kind));
+                if let (Some(vehicle), Some(assets)) = (vehicle, &vehicle_assets) {
+                    let turn = if words.next() == Some("ahead") { 0.0 } else { -std::f32::consts::FRAC_PI_2 };
+                    pos.y = feet;
+                    let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
+                    vehicles::spawn(&mut commands, assets, v, &mut rng.0);
+                    continue;
+                }
                 let species = match kind {
                     "fly" => Species::Fly,
                     "centipede" => Species::Centipede,
@@ -545,7 +568,7 @@ fn shoot(
         info!(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
-             weapon {:?} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} error {:?}",
+             weapon {:?} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} driving {:?} {:.1} m/s {:.1} m up near {:?} error {:?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -568,6 +591,10 @@ fn shoot(
             energy.reserve.out,
             census(&creatures),
             spawn.counts,
+            driving.kind,
+            driving.speed,
+            driving.height,
+            driving.near,
             game.error
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));

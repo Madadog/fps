@@ -168,6 +168,21 @@ pub struct Touch {
     pub speed: f32,
 }
 
+/// Riding in a vehicle: where the body sits and how the view follows.
+#[derive(Clone, Copy, Debug)]
+pub struct Seat {
+    /// Where the hips are, and the vehicle's turn (the body's too).
+    pub hips: Vec3,
+    pub rot: Quat,
+    /// Astride (a motorcycle) rather than sitting in.
+    pub astride: bool,
+    /// In first person the eye; in third, the point the camera turns about
+    /// and how far behind it stays.
+    pub eye: Vec3,
+    pub pivot: Vec3,
+    pub distance: f32,
+}
+
 #[derive(Resource, Default)]
 pub struct Player {
     /// Centre of the collision shape.
@@ -224,6 +239,8 @@ pub struct Player {
     pub landed: f32,
     /// In the water (its middle under the surface), swimming.
     pub swimming: bool,
+    /// In a vehicle ([`crate::vehicles`]), which moves it: no walking then.
+    pub seat: Option<Seat>,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -290,6 +307,7 @@ impl Player {
         self.hover = None;
         self.hopping = false;
         self.sling = None;
+        self.seat = None;
         self.coast = false;
         self.trail.clear();
     }
@@ -333,11 +351,13 @@ fn mode_keys(
         return;
     }
     let before = player.mode;
-    if keys.just_pressed(KeyCode::KeyF) {
+    // In a vehicle: get out first.
+    let seated = player.seat.is_some();
+    if keys.just_pressed(KeyCode::KeyF) && !seated {
         let target = if player.mode == MoveMode::Fly { MoveMode::Walk } else { MoveMode::Fly };
         player.set_mode(target);
     }
-    if keys.just_pressed(KeyCode::KeyN) {
+    if keys.just_pressed(KeyCode::KeyN) && !seated {
         let target = if player.mode == MoveMode::Noclip { player.prev_mode } else { MoveMode::Noclip };
         player.set_mode(target);
     }
@@ -394,7 +414,8 @@ fn movement(
         return;
     }
     let dt = time.delta_secs().min(0.05);
-    if dt <= 0.0 {
+    // A vehicle moves the body.
+    if dt <= 0.0 || player.seat.is_some() {
         return;
     }
     let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
@@ -947,7 +968,19 @@ fn update_camera(
     let p = &mut *player;
     let look = p.look_rotation();
     let eye = p.eye();
-    let at = if p.third_person {
+    let at = if let Some(seat) = p.seat {
+        // In a vehicle: from the seat, or following behind.
+        if p.third_person {
+            p.pivot = seat.pivot;
+            let room = boom(&mut world, seat.pivot, look, seat.distance);
+            let ease = 1.0 - (-4.0 * time.delta_secs()).exp();
+            p.boom = if room < p.boom { room } else { p.boom + (room - p.boom) * ease };
+            seat.pivot + look * Vec3::Z * p.boom
+        } else {
+            (p.pivot, p.boom) = (seat.eye, 0.0);
+            seat.eye
+        }
+    } else if p.third_person {
         // Over the head, unless something's in the way.
         let reach = PIVOT + 0.15;
         let up = world.ray(eye, eye + Vec3::Y * reach).map_or(PIVOT, |h| (h.t * reach - 0.15).max(0.0));

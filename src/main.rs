@@ -21,6 +21,7 @@ mod procedural;
 mod spawn;
 mod textures;
 mod ui;
+mod vehicles;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -63,6 +64,7 @@ fn main() {
             javelin::JavelinPlugin,
             energy::EnergyPlugin,
             effects::EffectsPlugin,
+            vehicles::VehiclePlugin,
         ))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())

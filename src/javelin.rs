@@ -429,7 +429,7 @@ pub fn wield(
         q.armed[0] = false;
         q.gone(reload);
         player.aim_hold = AIM_HOLD;
-    } else if held[1] && q.armed[1] {
+    } else if held[1] && q.armed[1] && player.seat.is_none() {
         let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
         let flight = Flight::new(&mut world, throw, floor);
         let offset = player.pos - eye;

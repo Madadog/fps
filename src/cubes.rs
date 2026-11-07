@@ -35,6 +35,12 @@ pub struct Cubes {
 }
 
 impl Cubes {
+    /// How many of [`CollisionWorld::boxes`] are cubes: the first so many
+    /// (the vehicles' come after).
+    pub fn count(&self) -> usize {
+        self.order.len()
+    }
+
     /// Knock box `body` of [`CollisionWorld::boxes`] at `point`.
     pub fn kick(&mut self, body: u32, point: Vec3, impulse: Vec3) {
         self.kicks.push((body, point, impulse));
@@ -136,7 +142,7 @@ fn simulate(
         }
     }
     let mut chars = Vec::new();
-    if player.mode != MoveMode::Noclip {
+    if player.mode != MoveMode::Noclip && player.seat.is_none() {
         physics::press(&mut bodies, &player.touches, find, CHARACTER_MASS, PUSH_FORCE, dt);
         chars.push(character(&player));
     }

@@ -288,7 +288,11 @@ pub fn shoot(
             if let Some(cube) = wall.body {
                 cubes.kick(cube, end, dir * (KNOCK * damage));
             }
-            effects.impact(end, normal, dir, wall.body.map_or(Struck::Wall, Struck::Cube), true);
+            // A vehicle (boxes after the cubes'): sparks off it, no hole (it
+            // may drive off).
+            let vehicle = wall.body.is_some_and(|k| k as usize >= cubes.count());
+            let struck = wall.body.filter(|_| !vehicle).map_or(Struck::Wall, Struck::Cube);
+            effects.impact(end, normal, dir, struck, !vehicle);
         }
         (None, None) => {}
     }

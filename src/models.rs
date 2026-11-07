@@ -60,11 +60,11 @@ impl Plugin for ModelPlugin {
 
 /// A flat-shaded, vertex-coloured mesh in the making.
 #[derive(Default)]
-struct Shape(MeshBuf);
+pub(crate) struct Shape(MeshBuf);
 
 impl Shape {
     /// A triangle facing away from `inside`.
-    fn tri(&mut self, a: Vec3, mut b: Vec3, mut c: Vec3, inside: Vec3, color: Color) {
+    pub(crate) fn tri(&mut self, a: Vec3, mut b: Vec3, mut c: Vec3, inside: Vec3, color: Color) {
         let mut n = (b - a).cross(c - a);
         if n.dot(a - inside) < 0.0 {
             std::mem::swap(&mut b, &mut c);
@@ -82,13 +82,13 @@ impl Shape {
         self.0.indices.extend([base, base + 1, base + 2]);
     }
 
-    fn quad(&mut self, q: [Vec3; 4], inside: Vec3, color: Color) {
+    pub(crate) fn quad(&mut self, q: [Vec3; 4], inside: Vec3, color: Color) {
         self.tri(q[0], q[1], q[2], inside, color);
         self.tri(q[0], q[2], q[3], inside, color);
     }
 
     /// A box around `c` with half extents `h`, turned by `rot`.
-    fn cuboid(&mut self, c: Vec3, h: Vec3, rot: Quat, color: Color) {
+    pub(crate) fn cuboid(&mut self, c: Vec3, h: Vec3, rot: Quat, color: Color) {
         let p = |x: f32, y: f32, z: f32| c + rot * (h * Vec3::new(x, y, z));
         for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
             let n = a.cross(b);
@@ -104,7 +104,7 @@ impl Shape {
 
     /// A prism from `a` to `b`, `sides` sided, its radius going from `ra`
     /// to `rb`.
-    fn tube(&mut self, a: Vec3, b: Vec3, (ra, rb): (f32, f32), sides: usize, color: Color) {
+    pub(crate) fn tube(&mut self, a: Vec3, b: Vec3, (ra, rb): (f32, f32), sides: usize, color: Color) {
         let Some(d) = (b - a).try_normalize() else { return };
         let side = (if d.y.abs() > 0.9 { Vec3::X } else { Vec3::Y }).cross(d).normalize();
         let up = d.cross(side);
@@ -129,7 +129,7 @@ impl Shape {
     }
 
     /// A faceted ball (an icosahedron split `detail` times) with radii `r`.
-    fn ball(&mut self, c: Vec3, r: Vec3, detail: u32, color: Color) {
+    pub(crate) fn ball(&mut self, c: Vec3, r: Vec3, detail: u32, color: Color) {
         let t = (1.0 + 5f32.sqrt()) / 2.0;
         let mut verts: Vec<Vec3> = [
             (-1.0, t, 0.0),
@@ -191,7 +191,7 @@ impl Shape {
     }
 
     /// A ring round the axis `rot·Y` through `c`.
-    fn ring(&mut self, c: Vec3, rot: Quat, (major, minor): (f32, f32), (segments, sides): (usize, usize), color: Color) {
+    pub(crate) fn ring(&mut self, c: Vec3, rot: Quat, (major, minor): (f32, f32), (segments, sides): (usize, usize), color: Color) {
         let at = |i: usize, j: usize| {
             let (u, v) = (TAU * i as f32 / segments as f32, TAU * j as f32 / sides as f32);
             let out = Vec3::new(u.cos(), 0.0, u.sin());
@@ -218,12 +218,12 @@ impl Shape {
         }
     }
 
-    fn mesh(self) -> Mesh {
+    pub(crate) fn mesh(self) -> Mesh {
         self.0.into_mesh()
     }
 }
 
-fn srgb(r: u8, g: u8, b: u8) -> Color {
+pub(crate) fn srgb(r: u8, g: u8, b: u8) -> Color {
     Color::srgb_u8(r, g, b)
 }
 
@@ -1663,6 +1663,25 @@ fn ride_pose(t: f32, crouch: f32, air: f32, ahead: f32) -> Pose {
     p
 }
 
+/// Sitting in a vehicle, hands on the wheel; or astride a motorcycle,
+/// leaning to the handlebars, knees in.
+fn seat_pose(astride: bool) -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    // Thighs forward, shins back down; leaning back in a seat, forward on a bike.
+    let (thigh, knee, lean, spread) = if astride { (1.2, -1.45, -0.4, 0.28) } else { (1.45, -1.4, 0.12, 0.12) };
+    for side in 0..2 {
+        let out = outwards(side);
+        p.turns[THIGHS[side]] = Vec3::new(thigh, 0.0, out * spread);
+        p.turns[SHINS[side]] = Vec3::new(knee, 0.0, 0.0);
+        p.turns[ARMS[side]] = Vec3::new(1.0 - lean, 0.0, out * 0.2);
+        p.turns[FOREARMS[side]] = Vec3::new(0.35, 0.0, 0.0);
+    }
+    p.turns[TORSO] = Vec3::new(lean, 0.0, 0.0);
+    p.turns[HEAD] = Vec3::new(-lean * 0.8, 0.0, 0.0);
+    p
+}
+
 /// Dashing: on foot, a lunge with the arms swept back and a leg trailing;
 /// on the board (`board` 1), a low tuck.
 fn dash_pose(board: f32) -> Pose {
@@ -1970,6 +1989,15 @@ fn animate_avatar(
     if a.sling > 1e-3 {
         pose = pose.mix(&dash_pose(0.0), a.sling);
     }
+    // In a vehicle: sat in it (or astride it), going where it goes.
+    let rot = match player.seat {
+        Some(seat) => {
+            *root = Transform::from_translation(seat.hips - seat.rot * WALKER_JOINTS[walker::PELVIS].1).with_rotation(seat.rot);
+            pose = seat_pose(seat.astride);
+            seat.rot
+        }
+        None => rot,
+    };
     let mut local = part_transforms(&pose);
 
     // Raise the weapon: the gun at whatever the crosshair is on; the javelin
