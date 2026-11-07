@@ -348,5 +348,5 @@ pub fn generate(s: &TerrainSettings, seed: u64) -> Result<World, String> {
     let summary = format!("{size:.0} m across");
     let sea = if water.is_finite() { format!(" · sea level {water:.0} m") } else { String::new() };
     let details = format!("{size:.0} m across, {:.0} m high{sea} · {}", s.height, plural(count, "tree", "trees"));
-    Ok(finish(b, nav, start, summary, details))
+    Ok(finish(b, nav, start, None, summary, details))
 }

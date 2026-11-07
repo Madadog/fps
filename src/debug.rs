@@ -24,8 +24,9 @@
 //!   mouse wheel, down for positive)
 //! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
 //!   tab (settings: the menu's settings page)
-//! * procedural: world (islands|terrain|city); islands: count, shapes,
-//!   paths (indices into their lists), gap, rise, width; terrain: style,
+//! * procedural: world (islands|descent|terrain|city); islands: count,
+//!   shapes, paths (indices into their lists), gap, rise, width, height
+//!   (descent); terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
 //!   block, over, under, tall
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
@@ -53,7 +54,7 @@ use crate::energy::PlayerEnergy;
 use crate::javelin::Quiver;
 use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
-use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, TerrainStyle};
+use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, TerrainStyle};
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::{Category, CurrentWorld, GameState, MazeSettings, MenuTab, PlayerSettings};
 
@@ -213,6 +214,9 @@ fn apply_preset(
             "city" => Kind::City,
             _ => Kind::Islands,
         };
+        if world == "descent" {
+            s.procedural.islands.layout = IslandLayout::Descent;
+        }
     }
     let pick = |i: f32, n: usize| i as usize % n;
     let ps = &mut s.procedural;
@@ -227,7 +231,10 @@ fn apply_preset(
             "rise" => isl.rise = v,
             "width" => isl.width = v,
             "style" => ter.style = TerrainStyle::ALL[pick(v, TerrainStyle::ALL.len())],
-            "height" => ter.height = v,
+            "height" => {
+                ter.height = v;
+                isl.height = v;
+            }
             "water" => ter.water = v,
             "trees" => {
                 ter.trees = v;

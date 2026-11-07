@@ -7,7 +7,8 @@
 //! follow the head, their legs rippling down the body; ghosts float, grey
 //! whichever side they're on, their tails swaying; the gun bobs, kicks
 //! and flashes; the javelin is held up at the side, and out ahead while
-//! riding one. Shot, they flash; killed, they fly apart. Javelins in flight
+//! riding one; both are held in a grey fist, its forearm reaching in from
+//! the bottom right, as in the sprites. Shot, they flash; killed, they fly apart. Javelins in flight
 //! or stuck in things are always models, and so are the weapons creatures
 //! carry: in a walker's hand (raised at what it shoots at), under a fly,
 //! beside a ghost. (Energy balls are always their sprites: a ball looks the
@@ -38,13 +39,19 @@ pub struct ModelPlugin;
 
 impl Plugin for ModelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load).add_systems(PostStartup, (spawn_gun, spawn_javelin, spawn_avatar)).add_systems(
-            Update,
-            (rig_new_creatures, switch, hold_weapons, animate_creatures, animate_gun, animate_javelin, animate_avatar)
-                .chain()
-                .after(crate::cubes::PhysicsSet)
-                .after(WeaponSet),
-        );
+        app.init_resource::<FirstPersonHand>()
+            .add_systems(Startup, load)
+            .add_systems(PostStartup, (spawn_gun, spawn_javelin, spawn_arm, spawn_avatar))
+            .add_systems(
+                Update,
+                (
+                    (rig_new_creatures, switch, hold_weapons, animate_creatures).chain(),
+                    (animate_gun, animate_javelin, animate_arm, animate_avatar).chain(),
+                )
+                    .chain()
+                    .after(crate::cubes::PhysicsSet)
+                    .after(WeaponSet),
+            );
     }
 }
 
@@ -324,6 +331,8 @@ struct ModelAssets {
     /// The surfboard, and what glows on it.
     board: [Handle<Mesh>; 2],
     javelin: JavelinLook,
+    /// The first-person fist and forearm (see [`arm_meshes`]).
+    arm: [Handle<Mesh>; 2],
 }
 
 /// The javelin: its grip at the origin, its tip [`LEAD`] along -z.
@@ -446,6 +455,22 @@ fn gun_meshes() -> [Mesh; 4] {
     [frame.mesh(), slide.mesh(), strip.mesh(), flash.mesh()]
 }
 
+/// The first-person arm, in the dark grey of the sprites' hand: a fist (in the
+/// gun's frame, round its grip, the thumb on the left) and a forearm one
+/// unit long along +z, a unit across at the wrist, to stretch out to the
+/// elbow.
+fn arm_meshes() -> [Mesh; 2] {
+    // Darker than the body's grey: this close, in the light, it looks
+    // lighter than the sprite's.
+    let grey = srgb(64, 64, 64);
+    let mut fist = Shape::default();
+    fist.ball(Vec3::ZERO, Vec3::new(0.026, 0.034, 0.03), 1, grey);
+    fist.ball(Vec3::new(-0.021, 0.014, -0.012), Vec3::new(0.008, 0.009, 0.017), 1, grey);
+    let mut forearm = Shape::default();
+    forearm.tube(Vec3::ZERO, Vec3::Z, (1.0, 1.35), 8, grey);
+    [fist.mesh(), forearm.mesh()]
+}
+
 /// The surfboard: how long it is, where its nose is and half its width.
 const BOARD_LENGTH: f32 = 1.35;
 const BOARD_NOSE: f32 = -0.7;
@@ -544,6 +569,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     let gun = gun_meshes().map(&mut add);
     let burst = add(burst_mesh());
     let board = board_meshes().map(&mut add);
+    let arm = arm_meshes().map(&mut add);
     let javelin = JavelinLook {
         mesh: add(javelin_mesh()),
         // A little glow, so it shows in the dark.
@@ -592,6 +618,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         }),
         board,
         javelin,
+        arm,
     });
 }
 
@@ -1141,6 +1168,8 @@ const GUN_AT: Vec3 = Vec3::new(0.075, -0.085, -0.17);
 const GUN_SCALE: f32 = 0.5;
 /// The end of the barrel, in the gun's own frame.
 const MUZZLE: Vec3 = Vec3::new(0.0, 0.032, -0.185);
+/// Where the fist closes round the grip, in the gun's own frame.
+const GRIP: Vec3 = Vec3::new(0.0, -0.045, 0.012);
 
 fn spawn_gun(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<Entity, With<MainCamera>>) {
     let root = commands.spawn((Transform::from_translation(GUN_AT), Visibility::Hidden, ChildOf(*camera))).id();
@@ -1176,6 +1205,7 @@ fn animate_gun(
     mut parts: Query<&mut Transform, Without<GunModel>>,
     mut flashes: Query<&mut Visibility, Without<GunModel>>,
     mut lights: Query<&mut PointLight>,
+    mut hand: ResMut<FirstPersonHand>,
 ) {
     let Ok((mut gun, mut tf, mut visibility)) = guns.single_mut() else { return };
     let shown = game.models && settings.weapon == Weapon::Gun && !player.third_person;
@@ -1214,6 +1244,7 @@ fn animate_gun(
     tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
     tf.rotation = Quat::from_rotation_y(0.07 + gun.lag.x * 0.5) * Quat::from_rotation_x(0.04 + 0.32 * kick + gun.lag.y * 0.4);
     tf.scale = Vec3::splat(GUN_SCALE * fov);
+    hand.0 = Some(tf.mul_transform(Transform::from_translation(GRIP)));
     if let Ok(mut slide) = parts.get_mut(gun.slide) {
         slide.translation.z = 0.035 * kick;
     }
@@ -1289,11 +1320,12 @@ fn animate_javelin(
     combat: Res<Combat>,
     quiver: Res<Quiver>,
     mut models: Query<(&mut JavelinModel, &mut Transform)>,
+    mut hand: ResMut<FirstPersonHand>,
 ) {
     let Ok((mut j, mut tf)) = models.single_mut() else { return };
     let shown = game.models && settings.weapon == Weapon::Javelin && !player.third_person;
     let held = quiver.in_hand() || quiver.ride.is_some();
-    if !shown || !held {
+    if !shown {
         tf.scale = Vec3::splat(1e-4);
         return;
     }
@@ -1314,13 +1346,86 @@ fn animate_javelin(
         }
     };
     // Coming up: a new one after a throw, or the javelin after a change.
-    let up = raising(combat.since_switch).max((1.0 - quiver.since_ready / 0.15).clamp(0.0, 1.0).powi(2));
-    let at = at - Vec3::Y * (RAISE_DROP * up);
+    // Empty-handed after a throw, the hand follows through, out ahead and
+    // then down out of sight, till the next one comes up.
+    let up = if held {
+        raising(combat.since_switch).max((1.0 - quiver.since_ready / 0.15).clamp(0.0, 1.0).powi(2))
+    } else {
+        ((quiver.since_throw - 0.12) / 0.2).clamp(0.0, 1.0).powi(2) * 1.6
+    };
+    let follow = if held { 0.0 } else { (quiver.since_throw / 0.05).min(1.0) };
+    let at = at + Vec3::new(-0.05, 0.03, -0.05) * follow - Vec3::Y * (RAISE_DROP * up);
     // Same size on screen at any field of view.
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
     tf.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize());
-    tf.scale = Vec3::splat(JAVELIN_SCALE * fov);
+    // Round the shaft, the fist the same size as on the gun's grip.
+    let rotation = tf.rotation * Quat::from_rotation_x(FRAC_PI_2);
+    hand.0 = Some(Transform { rotation, scale: Vec3::splat(GUN_SCALE * fov), ..*tf });
+    tf.scale = Vec3::splat(if held { JAVELIN_SCALE * fov } else { 1e-4 });
+}
+
+// ---------------------------------------------------------------------------
+// The arm in first person
+
+/// Where the fist holding the weapon in first person is, from the eye, this
+/// frame (in the gun's frame and scale), if one is held: set by the weapons'
+/// animations, then taken by [`animate_arm`].
+#[derive(Resource, Default)]
+struct FirstPersonHand(Option<Transform>);
+
+/// The fist (on its entity), and the forearm.
+#[derive(Component)]
+struct Arm {
+    forearm: Entity,
+}
+
+/// Where the forearm comes from, below the bottom right of the view (at the
+/// default field of view), and how thick it is at the wrist.
+const ELBOW: Vec3 = Vec3::new(0.2, -0.3, -0.05);
+const WRIST: f32 = 0.016;
+
+/// Always there, tiny while no weapon's in hand (see `animate_gun`).
+fn spawn_arm(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<Entity, With<MainCamera>>) {
+    let tiny = Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(1e-4));
+    let part = |commands: &mut Commands, mesh: &Handle<Mesh>| {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(assets.skin.clone()), tiny, ChildOf(*camera))).id()
+    };
+    let forearm = part(&mut commands, &assets.arm[1]);
+    let fist = part(&mut commands, &assets.arm[0]);
+    commands.entity(fist).insert(Arm { forearm });
+}
+
+/// The fist where the weapon's held, and the forearm from the wrist to the
+/// elbow out of sight.
+fn animate_arm(
+    settings: Res<PlayerSettings>,
+    mut hand: ResMut<FirstPersonHand>,
+    arms: Query<(Entity, &Arm)>,
+    mut parts: Query<&mut Transform>,
+) {
+    let Ok((fist, arm)) = arms.single() else { return };
+    let Some(at) = hand.0.take() else {
+        for e in [fist, arm.forearm] {
+            if let Ok(mut tf) = parts.get_mut(e) {
+                tf.scale = Vec3::splat(1e-4);
+            }
+        }
+        return;
+    };
+    let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+    let elbow = Vec3::new(ELBOW.x * fov, ELBOW.y * fov, ELBOW.z);
+    // From inside the fist, so the end of the wrist doesn't show.
+    let wrist = at.translation + (elbow - at.translation).normalize_or_zero() * (0.012 * at.scale.x);
+    if let Ok(mut tf) = parts.get_mut(fist) {
+        *tf = at;
+    }
+    if let Ok(mut tf) = parts.get_mut(arm.forearm) {
+        let along = elbow - wrist;
+        tf.translation = wrist;
+        tf.rotation = Quat::from_rotation_arc(Vec3::Z, along.normalize_or(Vec3::Z));
+        tf.scale = Vec3::new(WRIST * fov, WRIST * fov, along.length());
+    }
 }
 
 // ---------------------------------------------------------------------------

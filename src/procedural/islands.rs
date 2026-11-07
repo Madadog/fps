@@ -2,6 +2,12 @@
 //! like a maze over the graph of paths that could be built, so the maze
 //! algorithms and the loops setting shape the route, and the path style
 //! decides what the paths are made of.
+//!
+//! Or a descent: no paths at all, the islands strung out down a great height,
+//! each a drop from the edge of one above. The way down branches and joins
+//! again; every island has a drop onwards, so there are no dead ends to be
+//! stuck in (there's no climbing back up). Start at the top, goal at the
+//! bottom.
 
 use std::f32::consts::{PI, TAU};
 
@@ -29,6 +35,24 @@ impl IslandShape {
             IslandShape::Rocky => "Rocky islands",
             IslandShape::Geometric => "Geometric shapes",
             IslandShape::Mixed => "Mixed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IslandLayout {
+    #[default]
+    Cluster,
+    Descent,
+}
+
+impl IslandLayout {
+    pub const ALL: [IslandLayout; 2] = [IslandLayout::Cluster, IslandLayout::Descent];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            IslandLayout::Cluster => "Cluster",
+            IslandLayout::Descent => "Descent",
         }
     }
 }
@@ -68,6 +92,7 @@ impl PathStyle {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct IslandSettings {
+    pub layout: IslandLayout,
     pub count: u32,
     /// Typical radius of an island's top.
     pub size: f32,
@@ -83,11 +108,14 @@ pub struct IslandSettings {
     pub loops: f32,
     /// Tree density on rocky islands, 0..1.
     pub trees: f32,
+    /// Descent: from the top island down to the bottom one.
+    pub height: f32,
 }
 
 impl Default for IslandSettings {
     fn default() -> Self {
         Self {
+            layout: IslandLayout::Cluster,
             count: 24,
             size: 7.0,
             gap: 12.0,
@@ -98,6 +126,7 @@ impl Default for IslandSettings {
             algorithm: Algorithm::Backtracker,
             loops: 0.15,
             trees: 0.5,
+            height: 300.0,
         }
     }
 }
@@ -155,6 +184,20 @@ impl Island {
             Form::Ball => (super::mesh::ngon(c, r, 16, rot), r * 2.13),
         };
         Island { c, y, r, form, outline, depth }
+    }
+
+    /// Moved across by `d`.
+    fn shift(&mut self, d: Vec2) {
+        self.c += d;
+        for p in &mut self.outline {
+            *p += d;
+        }
+    }
+
+    /// The space it takes up, from the tip underneath to the treetops (or
+    /// head height) over it.
+    fn span(&self) -> (f32, f32) {
+        (self.y - self.depth - 0.5, self.y + if self.form == Form::Rock { 8.0 } else { 3.0 })
     }
 
     /// Distance from the centre to the edge of the top along `dir`.
@@ -321,6 +364,9 @@ fn layout(s: &IslandSettings, rng: &mut Rng) -> (Vec<Island>, Vec<[u32; 2]>, Vec
 }
 
 pub fn generate(s: &IslandSettings, seed: u64) -> Result<World, String> {
+    if s.layout == IslandLayout::Descent {
+        return descent(s, seed);
+    }
     let mut rng = Rng::new(seed ^ 0x1514_4A4D);
     let (islands, links, segs) = layout(s, &mut rng);
     let adj = maze::adjacency(islands.len(), &links);
@@ -391,7 +437,181 @@ pub fn generate(s: &IslandSettings, seed: u64) -> Result<World, String> {
     let kinds: Vec<String> = counts.iter().zip(names).filter(|(n, _)| **n > 0).map(|(n, (one, many))| plural(*n, one, many)).collect();
     let summary = plural(islands.len(), "island", "islands");
     let details = format!("{summary} · {}, {}\n{}", plural(paths, "path", "paths"), plural(loops, "loop", "loops"), kinds.join(", "));
-    Ok(finish(b, nav, start, summary, details))
+    Ok(finish(b, nav, start, None, summary, details))
+}
+
+// ---------------------------------------------------------------------------
+// Descent
+
+/// How fast someone walks off an edge (the default walking speed), and how
+/// far across a gap they're expected to get falling `h`: well short of what
+/// walking straight off covers, so a drop needn't be aimed at.
+const OFF_EDGE: f32 = 5.0;
+
+fn reach(h: f32) -> f32 {
+    (OFF_EDGE * (2.0 * h.max(0.0) / crate::player::GRAVITY).sqrt() * 0.45).min(4.0)
+}
+
+/// A drop from the edge of island `a` onto `b`, as long as `b` is below (by
+/// no more than `most`) and out from the edge, near enough to land on: where
+/// it's stepped off, and where it lands.
+fn drop_ends(a: &Island, b: &Island, most: f32) -> Option<(Vec3, Vec3)> {
+    let h = a.y - b.y;
+    let dir = (b.c - a.c).try_normalize()?;
+    let gap = a.c.distance(b.c) - a.rim(dir) - b.rim(-dir);
+    if !(3.0..=most).contains(&h) || !(0.3..=reach(h)).contains(&gap) {
+        return None;
+    }
+    let off = a.c + dir * (a.rim(dir) - 0.6).max(0.3);
+    let land = b.c - dir * (b.rim(-dir) - 1.5).max(0.3);
+    Some((at(off, a.y), at(land, b.y)))
+}
+
+/// Points along a fall from `p` (walking off at a steady pace) to `q`.
+fn fall_line(p: Vec3, q: Vec3) -> impl Iterator<Item = Vec3> {
+    (0..=12).map(move |k| {
+        let t = k as f32 / 12.0;
+        at(flat(p).lerp(flat(q), t), p.y - (p.y - q.y) * t * t)
+    })
+}
+
+/// Does anything but islands `skip` stand in the way of a fall along `line`?
+fn in_the_way(islands: &[Island], skip: [usize; 2], line: &[Vec3]) -> bool {
+    islands.iter().enumerate().filter(|(k, _)| !skip.contains(k)).any(|(_, o)| blocks(o, line))
+}
+
+/// Is a fall along `line` blocked by island `o`?
+fn blocks(o: &Island, line: &[Vec3]) -> bool {
+    let (lo, hi) = o.span();
+    line.iter().any(|p| p.y > lo && p.y < hi && flat(*p).distance(o.c) < o.r * 1.3 + 0.8)
+}
+
+/// Would island `n` run into any of `islands`? They may overlap seen from
+/// above only with room to spare between them.
+fn crowded(islands: &[Island], n: &Island) -> bool {
+    let (lo, hi) = n.span();
+    islands.iter().any(|o| {
+        let (olo, ohi) = o.span();
+        let dir = (n.c - o.c).normalize_or(Vec2::X);
+        let apart = o.c.distance(n.c) - o.rim(dir) - n.rim(-dir);
+        apart < 0.3 && lo < ohi + 2.0 && olo < hi + 2.0
+    })
+}
+
+type Drop = (usize, usize, Vec<Vec3>);
+
+fn descent(s: &IslandSettings, seed: u64) -> Result<World, String> {
+    let mut rng = Rng::new(seed ^ 0x0DE5_CE47);
+    let n = s.count.max(3) as usize;
+    // The way straight down takes about half the islands; the rest branch
+    // off it and join it again lower down.
+    let levels = ((n as f32 * 0.55).round() as usize).clamp(3, n);
+    let step = s.height / (levels - 1) as f32;
+    // No skipping most of the way down in one go.
+    let most = step * 1.6;
+    let mut islands = vec![Island::new(Vec2::ZERO, s.height, s.size * 1.3, pick_form(s.shape, &mut rng), &mut rng)];
+    // From, to, and the line fallen along.
+    let mut drops: Vec<Drop> = Vec::new();
+    // Keep the column of islands within this of the middle, so it stays a
+    // tower rather than wandering off.
+    let spread = s.size * 3.5;
+    let grow = |islands: &mut Vec<Island>, drops: &mut Vec<Drop>, from: usize, fall: f32, rng: &mut Rng| {
+        let a = &islands[from];
+        let y = a.y - fall;
+        let r = s.size * rand(rng, 0.7, 1.25);
+        let dir = Vec2::from_angle(rand(rng, 0.0, TAU));
+        let mut isl = Island::new(a.c + dir * (a.r + r + 2.0), y, r, pick_form(s.shape, rng), rng);
+        // Out from the edge by the gap wanted.
+        let gap = rand(rng, 0.6, reach(fall).max(0.8));
+        let now = a.c.distance(isl.c) - a.rim(dir) - isl.rim(-dir);
+        isl.shift(dir * (gap - now));
+        if isl.c.length() > spread || crowded(islands, &isl) {
+            return None;
+        }
+        let (p, q) = drop_ends(a, &isl, most)?;
+        let line: Vec<Vec3> = fall_line(p, q).collect();
+        // Not in the way of falls already planned, nor anything in the way of this one.
+        if in_the_way(islands, [from, from], &line) || drops.iter().any(|(_, _, l)| blocks(&isl, l)) {
+            return None;
+        }
+        islands.push(isl);
+        drops.push((from, islands.len() - 1, line));
+        Some(islands.len() - 1)
+    };
+    // Straight down.
+    for _ in 1..levels {
+        let from = islands.len() - 1;
+        let mut placed = None;
+        for _ in 0..300 {
+            placed = grow(&mut islands, &mut drops, from, step * rand(&mut rng, 0.8, 1.2), &mut rng);
+            if placed.is_some() {
+                break;
+            }
+        }
+        if placed.is_none() {
+            return Err("no room for the way down".to_string());
+        }
+    }
+    let goal = islands.len() - 1;
+    // Branches: an island off one on the way, kept only if it has a drop
+    // onwards to one lower down.
+    let mut tries = 0;
+    while islands.len() < n && tries < n * 200 {
+        tries += 1;
+        let from = rng.below(islands.len());
+        if from == goal {
+            continue;
+        }
+        let Some(k) = grow(&mut islands, &mut drops, from, step * rand(&mut rng, 0.5, 1.1), &mut rng) else { continue };
+        let onward = (0..k).filter(|&j| j != from).find_map(|j| {
+            let (p, q) = drop_ends(&islands[k], &islands[j], most)?;
+            let line: Vec<Vec3> = fall_line(p, q).collect();
+            (!in_the_way(&islands, [k, j], &line)).then_some((j, line))
+        });
+        match onward {
+            Some((j, line)) => drops.push((k, j, line)),
+            None => {
+                islands.pop();
+                drops.pop();
+            }
+        }
+    }
+    // Every other drop that happens to work, for more ways down.
+    for a in 0..islands.len() {
+        for c in 0..islands.len() {
+            if drops.iter().any(|(x, y, _)| *x == a && *y == c) {
+                continue;
+            }
+            if let Some((p, q)) = drop_ends(&islands[a], &islands[c], most) {
+                let line: Vec<Vec3> = fall_line(p, q).collect();
+                if !in_the_way(&islands, [a, c], &line) {
+                    drops.push((a, c, line));
+                }
+            }
+        }
+    }
+
+    let mut b = Builder::default();
+    let mut nav = NavGraph::default();
+    for isl in &islands {
+        nav.add_node(at(isl.c, isl.y));
+    }
+    let mut headings: Vec<Vec<Vec2>> = vec![Vec::new(); islands.len()];
+    for (a, c, line) in &drops {
+        let (p, q) = (line[0], *line.last().unwrap());
+        let dir = (flat(q) - flat(p)).normalize_or_zero();
+        // Off the edge, then down.
+        let edge = at(islands[*a].c + dir * (islands[*a].rim(dir) + 0.4), p.y);
+        nav.add_drop(*a as u32, *c as u32, vec![p, edge, q]);
+        headings[*a].push(dir);
+        headings[*c].push(-dir);
+    }
+    for (k, isl) in islands.iter().enumerate() {
+        island(&mut b, isl, &headings[k], s.trees, &mut rng);
+    }
+    let summary = plural(islands.len(), "island", "islands");
+    let details = format!("{summary} · {} · {:.0} m down", plural(drops.len(), "drop", "drops"), s.height);
+    Ok(finish(b, nav, 0, Some(goal as u32), summary, details))
 }
 
 // ---------------------------------------------------------------------------

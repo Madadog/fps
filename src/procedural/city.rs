@@ -1405,7 +1405,7 @@ pub fn generate(s: &CitySettings, seed: u64) -> Result<World, String> {
         details += &format!(" · {what} didn't fit (bigger blocks help)");
     }
     let summary = plural(counts.buildings, "building", "buildings");
-    Ok(finish(b, nav, start, summary, details))
+    Ok(finish(b, nav, start, None, summary, details))
 }
 
 /// The part of convex polygon `poly` with `lo <= p[axis] <= hi`.

@@ -508,9 +508,11 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                         v = horiz + Vec3::Y * (2.0 * GRAVITY * settings.jump_height).sqrt();
                         jumped = true;
                     } else {
-                        // Follow the slope, and lean into it to keep contact.
-                        let along = horiz - n * horiz.dot(n);
-                        v = along.normalize_or_zero() * horiz.length() - n * 2.0;
+                        // Follow the slope, and lean into it to keep contact:
+                        // the same way and pace across the ground, up or down
+                        // (GROUND_Y already says how steep is too steep).
+                        let rise = -(n.x * horiz.x + n.z * horiz.z) / n.y;
+                        v = horiz + Vec3::Y * rise - n * 2.0;
                     }
                 } else {
                     v.x = horiz.x;
@@ -927,7 +929,7 @@ mod tests {
     use crate::collision::Obb;
     use crate::geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling, generate};
     use crate::maze::{Algorithm, Maze};
-    use crate::procedural::{self, CityLayout, CitySettings, IslandSettings, Kind, PathStyle, ProcSettings};
+    use crate::procedural::{self, CityLayout, CitySettings, IslandLayout, IslandSettings, Kind, PathStyle, ProcSettings};
 
     const DT: f32 = 1.0 / 60.0;
     const SPEED: f32 = 5.0;
@@ -1042,6 +1044,15 @@ mod tests {
     }
 
     #[test]
+    fn descents_can_be_dropped_down() {
+        // Walking off the edge of each island towards the next lands on it.
+        for seed in 0..3 {
+            let islands = IslandSettings { layout: IslandLayout::Descent, ..default() };
+            walk_every_edge("descent", &ProcSettings { kind: Kind::Islands, islands, ..default() }, seed);
+        }
+    }
+
+    #[test]
     fn city_routes_are_walkable() {
         // Every street, including up the ramps, along the decks, through
         // the trenches and over their bridges.
@@ -1084,6 +1095,35 @@ mod tests {
             tris.extend([[e, f, g], [e, g, h]]);
         }
         CollisionWorld::new(tris, 2.0)
+    }
+
+    #[test]
+    fn ramps_keep_the_way_and_pace() {
+        // A 30° ramp rising along -z, 200 m across.
+        let slope = 30f32.to_radians().tan();
+        let at = |x: f32, z: f32| Vec3::new(x, -z * slope, z);
+        let (a, b, c, d) = (at(-100.0, 100.0), at(100.0, 100.0), at(100.0, -100.0), at(-100.0, -100.0));
+        let mut world = CollisionWorld::new(vec![[a, b, c], [a, c, d]], 2.0);
+        let settings = PlayerSettings::default();
+        for third_person in [false, true] {
+            // Up and to the side, then down and to the side.
+            for yaw in [0.6f32, 0.6 + PI] {
+                let start = at(0.0, 0.0) + Vec3::Y * (HALF + RADIUS + 0.05);
+                let mut p = Player { pos: start, yaw, heading: yaw, third_person, ..default() };
+                for _ in 0..20 {
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                }
+                assert!(p.grounded, "not standing on the ramp");
+                let from = p.pos;
+                for _ in 0..150 {
+                    step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                }
+                let went = Vec2::new(p.pos.x - from.x, p.pos.z - from.z);
+                let want = Vec2::new(-yaw.sin(), -yaw.cos());
+                assert!(went.normalize().angle_to(want).abs() < 0.02, "third {third_person} yaw {yaw}: went {went}");
+                assert!(p.grounded && (ground_speed(&p) - settings.walk_speed).abs() < 0.05, "pace {}", ground_speed(&p));
+            }
+        }
     }
 
     /// Someone standing on [`floor_world`] at `(x, z)` in third person,

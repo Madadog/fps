@@ -18,7 +18,7 @@ use std::collections::BinaryHeap;
 use bevy::math::Vec3;
 
 pub use city::{CityLayout, CitySettings};
-pub use islands::{IslandSettings, IslandShape, PathStyle};
+pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
 pub use mesh::{MAT_COUNT, Mat};
 pub use terrain::{TerrainSettings, TerrainStyle};
 
@@ -56,7 +56,10 @@ pub struct ProcSettings {
 impl ProcSettings {
     pub fn name(&self) -> String {
         match self.kind {
-            Kind::Islands => Kind::Islands.name().to_string(),
+            Kind::Islands => match self.islands.layout {
+                IslandLayout::Cluster => Kind::Islands.name().to_string(),
+                layout => format!("{} ({})", Kind::Islands.name(), layout.name()),
+            },
             Kind::Terrain => format!("Terrain ({})", self.terrain.style.name()),
             Kind::City => format!("City ({})", self.city.layout.name()),
         }
@@ -121,6 +124,19 @@ impl NavGraph {
         self.edges.push(NavEdge { a, b, via, cost });
         self.adj[a as usize].push((e, b));
         self.adj[b as usize].push((e, a));
+    }
+
+    /// A one-way edge from `a` to `b` (a drop: there's no climbing back).
+    pub fn add_drop(&mut self, a: u32, b: u32, via: Vec<Vec3>) {
+        let mut cost = 0.0;
+        let mut prev = self.nodes[a as usize];
+        for p in via.iter().chain(std::iter::once(&self.nodes[b as usize])) {
+            cost += prev.distance(*p);
+            prev = *p;
+        }
+        let e = self.edges.len() as u32;
+        self.edges.push(NavEdge { a, b, via, cost });
+        self.adj[a as usize].push((e, b));
     }
 
     /// Cheapest cost to every node, and the edge it's reached by.
@@ -228,14 +244,17 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// Wrap up a generator's output: the goal goes on the node farthest from
-/// `start` along the graph, and the player looks along the way there.
-fn finish(b: Builder, nav: NavGraph, start: u32, summary: String, details: String) -> World {
+/// Wrap up a generator's output: the goal goes on `goal`, or else the node
+/// farthest from `start` along the graph, and the player looks along the
+/// way there.
+fn finish(b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: String, details: String) -> World {
     let (dist, _) = nav.dijkstra(start);
-    let goal = (0..nav.nodes.len())
-        .filter(|&i| dist[i].is_finite())
-        .max_by(|&x, &y| dist[x].total_cmp(&dist[y]))
-        .unwrap_or(start as usize) as u32;
+    let goal = goal.unwrap_or_else(|| {
+        (0..nav.nodes.len())
+            .filter(|&i| dist[i].is_finite())
+            .max_by(|&x, &y| dist[x].total_cmp(&dist[y]))
+            .unwrap_or(start as usize) as u32
+    });
     let s = nav.nodes[start as usize];
     let facing = nav
         .route_points(&nav.path(start, goal))
@@ -284,6 +303,10 @@ mod tests {
                 v.push((format!("islands {shape:?} {path:?}"), ProcSettings { kind: Kind::Islands, islands, ..ProcSettings::default() }));
             }
         }
+        for shape in IslandShape::ALL {
+            let islands = IslandSettings { layout: IslandLayout::Descent, shape, ..IslandSettings::default() };
+            v.push((format!("descent {shape:?}"), ProcSettings { kind: Kind::Islands, islands, ..ProcSettings::default() }));
+        }
         for style in TerrainStyle::ALL {
             let terrain = TerrainSettings { style, size: 192.0, ..TerrainSettings::default() };
             v.push((format!("terrain {style:?}"), ProcSettings { kind: Kind::Terrain, terrain, ..ProcSettings::default() }));
@@ -314,6 +337,28 @@ mod tests {
                 let path = w.nav.path(w.start, w.goal);
                 assert!(w.start != w.goal && path.len() >= 2, "{label} seed {seed}: goal unreachable");
                 assert!(w.route.is_finite() && w.route > 10.0, "{label} seed {seed}: route {}", w.route);
+            }
+        }
+    }
+
+    #[test]
+    fn descents_go_from_the_top_to_the_bottom_without_dead_ends() {
+        for (label, s) in variants().into_iter().filter(|(l, _)| l.starts_with("descent")) {
+            for seed in 0..6 {
+                let w = generate(&s, seed).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+                let ys: Vec<f32> = w.nav.nodes.iter().map(|p| p.y).collect();
+                let (lo, hi) = ys.iter().fold((f32::MAX, f32::MIN), |(lo, hi), y| (lo.min(*y), hi.max(*y)));
+                assert_eq!(ys[w.start as usize], hi, "{label} seed {seed}: doesn't start at the top");
+                assert_eq!(ys[w.goal as usize], lo, "{label} seed {seed}: goal isn't at the bottom");
+                assert!(hi - lo > s.islands.height * 0.7, "{label} seed {seed}: only {} m down", hi - lo);
+                assert!(w.nav.nodes.len() as u32 > s.islands.count * 3 / 4, "{label} seed {seed}: {} islands", w.nav.nodes.len());
+                for (k, p) in w.nav.nodes.iter().enumerate() {
+                    assert!(!w.nav.path(k as u32, w.goal).is_empty(), "{label} seed {seed}: stuck on island {k} at {p}");
+                }
+                // Every drop goes down.
+                for e in &w.nav.edges {
+                    assert!(ys[e.a as usize] > ys[e.b as usize] + 2.0, "{label} seed {seed}: a drop up");
+                }
             }
         }
     }

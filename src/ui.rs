@@ -7,7 +7,7 @@ use bevy_egui::{EguiContexts, egui};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{DashMode, MoveMode, Player};
-use crate::procedural::{CityLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
+use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
 use crate::combat::{Combat, Weapon};
 use crate::cubes::DENSITY;
 use crate::enemies::{EnemySettings, Side};
@@ -808,6 +808,13 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
     match s.kind {
         Kind::Islands => {
             let i = &mut s.islands;
+            row(ui, "Layout", |ui| {
+                ui.horizontal(|ui| {
+                    for l in IslandLayout::ALL {
+                        ui.selectable_value(&mut i.layout, l, l.name());
+                    }
+                });
+            });
             row(ui, "Islands", |ui| {
                 ui.add(egui::Slider::new(&mut i.count, 4..=80));
             });
@@ -815,6 +822,22 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             row(ui, "Island size", |ui| {
                 ui.add(egui::Slider::new(&mut i.size, 3.0..=20.0).suffix(" m"));
             });
+            if i.layout == IslandLayout::Descent {
+                row(ui, "Height", |ui| {
+                    ui.add(egui::Slider::new(&mut i.height, 50.0..=1000.0).suffix(" m").text("top to bottom"));
+                });
+                row(ui, "Trees", |ui| {
+                    ui.add(egui::Slider::new(&mut i.trees, 0.0..=1.0).fixed_decimals(2));
+                });
+                ui.label("");
+                ui.label(
+                    egui::RichText::new("No paths: drop from island to island, from the top down to the goal at the bottom.")
+                        .small()
+                        .weak(),
+                );
+                ui.end_row();
+                return;
+            }
             row(ui, "Gaps", |ui| {
                 ui.add(egui::Slider::new(&mut i.gap, 4.0..=40.0).suffix(" m"));
             });
