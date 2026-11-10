@@ -138,9 +138,9 @@ pub const FUSE: (f32, f32) = (2.4, 0.8);
 const BOMB: (f32, f32, f32) = (4.2, 60.0, 12.0);
 /// Spitters lob from this far (m), every so often (s); a glob hurts this
 /// much where it lands, and flies about this fast along the ground (m/s),
-/// in the air between these times (s).
+/// in the air between these times (s: long enough to go up over a wall).
 const SPIT: (f32, f32, f32) = (32.0, 2.4, 16.0);
-const LOB: (f32, f32, f32) = (9.0, 1.2, 3.0);
+const LOB: (f32, f32, f32) = (6.0, 1.6, 3.2);
 /// Hoppers crouch this long before a leap (s), which carries them up to
 /// this far (m); between leaps they wait (hunting, and not); landing on
 /// someone hurts this much.
@@ -3339,6 +3339,448 @@ mod tests {
             recalled |= matches!(ghost.think(&mut senses, &cfg, &mut rng, DT).attack, Some(Attack::Recall));
         }
         assert!(recalled, "never called its balls back");
+    }
+
+    /// A player standing at `at` on the floor.
+    fn player_at(at: Vec3) -> Player {
+        let mut p = Player::default();
+        p.pos = Vec3::new(at.x, HALF + RADIUS, at.z);
+        p
+    }
+
+    /// The floor, and a wall 4 m high across x = `x`, 40 m wide.
+    fn floor_and_wall(x: f32) -> CollisionWorld {
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let (a, b, c, d) = (at(-200.0, -200.0), at(200.0, -200.0), at(200.0, 200.0), at(-200.0, 200.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        tris.extend(block(Vec3::new(x, 0.0, -20.0), Vec3::new(x + 0.4, 4.0, 20.0)));
+        CollisionWorld::new(tris, 2.0)
+    }
+
+    #[test]
+    fn brutes_charge_and_stun_themselves_on_walls() {
+        let (current, _) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(4);
+        // A clear run at the player, 10 m off: it stamps, then charges, and
+        // throws them.
+        let mut world = floor();
+        let player = player_at(Vec3::new(10.0, 0.0, 0.0));
+        let mut brute = Brain::new(Species::Brute, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        brute.body.yaw = -FRAC_PI_2;
+        brute.alert(Who::Player);
+        let (mut stamped, mut fastest, mut rammed, mut t) = (0.0, 0.0f32, None, 0.0);
+        while t < 5.0 && rammed.is_none() {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            let out = brute.think(&mut senses, &cfg, &mut rng, DT);
+            if matches!(brute.act, Act::WindUp(_)) {
+                stamped += DT;
+                assert!(brute.body.vel.length() < 0.5, "moved while stamping");
+            }
+            fastest = fastest.max(brute.body.vel.length());
+            if let Some(Attack::Ram { who, damage, throw }) = out.attack {
+                rammed = Some((who, damage, throw));
+            }
+            t += DT;
+        }
+        let (who, damage, throw) = rammed.expect("never rammed the player");
+        assert!(who == Who::Player && damage >= 30.0 && throw.x > 5.0 && throw.y > 3.0, "{damage} {throw}");
+        assert!((0.6..1.0).contains(&stamped) && fastest > 9.0, "stamped {stamped} s, fastest {fastest}");
+        // They step aside (behind it now): it can't turn, runs on into the
+        // wall and is stunned there; then it's up again.
+        let mut world = floor_and_wall(12.0);
+        let mut brute = Brain::new(Species::Brute, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        brute.body.yaw = -FRAC_PI_2;
+        brute.alert(Who::Player);
+        let (mut player, mut crashed, mut stunned, mut hit) = (player_at(Vec3::new(8.0, 0.0, 0.0)), false, 0.0, false);
+        for _ in 0..(8.0 / DT) as usize {
+            if matches!(brute.act, Act::Charge(..)) && brute.body.pos.x > 3.0 {
+                player = player_at(Vec3::new(8.0, 0.0, 7.0));
+            }
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            let out = brute.think(&mut senses, &cfg, &mut rng, DT);
+            crashed |= out.sound == Some(Sound::Crash);
+            hit |= out.attack.is_some() && stunned == 0.0;
+            if matches!(brute.act, Act::Stunned(_)) {
+                stunned += DT;
+                assert!(brute.body.pos.x > 10.5 && brute.body.pos.x < 12.0, "stunned at {}", brute.body.pos);
+            }
+        }
+        assert!(crashed && !hit && (STUN - 0.1..STUN + 0.1).contains(&stunned), "crashed {crashed}, hit {hit}, stunned {stunned} s");
+        assert!(brute.act != Act::Stone && brute.alive());
+    }
+
+    #[test]
+    fn bombers_blow_up_by_what_theyre_after_or_when_killed() {
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(4);
+        let player = player_at(Vec3::new(9.0, 0.0, 0.0));
+        let mut bomber = Brain::new(Species::Bomber, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        bomber.body.yaw = -FRAC_PI_2;
+        bomber.alert(Who::Player);
+        let (mut lit, mut burst, mut t) = (None, None, 0.0);
+        while t < 6.0 && burst.is_none() {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            let out = bomber.think(&mut senses, &cfg, &mut rng, DT);
+            if out.sound == Some(Sound::Fuse) {
+                lit = Some((t, bomber.body.pos.distance(player.pos)));
+            }
+            if matches!(out.attack, Some(Attack::Burst)) {
+                burst = Some((t, bomber.body.pos.distance(player.pos)));
+            }
+            t += DT;
+        }
+        let ((lit_at, lit_from), (burst_at, burst_from)) = (lit.expect("never lit"), burst.expect("never went off"));
+        assert!(lit_from < FUSE.0 + 0.2 && (burst_at - lit_at - FUSE.1).abs() < 0.05, "lit {lit_from} m off at {lit_at}, burst at {burst_at}");
+        assert!(burst_from < BOMB.0 * 0.5 && !bomber.alive(), "went off {burst_from} m away");
+        // Just the once.
+        let mut senses = Senses::new(&mut world, &current, &player, None);
+        assert!(bomber.think(&mut senses, &cfg, &mut rng, DT).attack.is_none());
+        // Shot dead, it goes off all the same (once).
+        let mut bomber = Brain::new(Species::Bomber, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        assert!(bomber.wound(0, 100.0, Who::Player));
+        let mut bursts = 0;
+        for _ in 0..10 {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            bursts += matches!(bomber.think(&mut senses, &cfg, &mut rng, DT).attack, Some(Attack::Burst)) as u32;
+        }
+        assert_eq!(bursts, 1);
+        assert!(bomber.gone(), "still showing after its blast");
+    }
+
+    #[test]
+    fn spitters_lob_over_walls_onto_what_theyre_after() {
+        // Under an open sky, with a 4 m wall between: it hears them, and its
+        // globs go over the wall and come down by them.
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor_and_wall(5.0);
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(4);
+        let player = player_at(Vec3::new(10.0, 0.0, 1.0));
+        let mut spitter = Brain::new(Species::Spitter, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        let start = spitter.body.pos;
+        let mut lobs = Vec::new();
+        for _ in 0..(8.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            match spitter.think(&mut senses, &cfg, &mut rng, DT).attack {
+                Some(Attack::Shell { kind: ShellKind::Glob, from, vel, damage }) => lobs.push((from, vel, damage)),
+                Some(other) => panic!("{other:?}"),
+                None => {}
+            }
+        }
+        assert!((2..=4).contains(&lobs.len()), "{} lobs in 8 s", lobs.len());
+        assert!(spitter.body.pos.distance(start) < 0.5 && spitter.hunting(), "wandered off to {}", spitter.body.pos);
+        for (from, vel, damage) in lobs {
+            let at = |t: f32| from + vel * t - Vec3::Y * (0.5 * explosives::GLOB.0 * t * t);
+            // Over the wall (it's at x = 5), and down within the splash of them.
+            let over = (0..400).map(|k| at(k as f32 * 0.01)).find(|p| p.x >= 5.2).expect("never got to the wall");
+            let down = (0..400).map(|k| at(k as f32 * 0.01)).find(|p| p.y <= 0.1 && p.x > 1.0).expect("never came down");
+            assert!(over.y > 4.2, "into the wall at {over}");
+            assert!(Vec2::new(down.x - player.pos.x, down.z - player.pos.z).length() < explosives::GLOB.1 + 1.0, "landed at {down}");
+            assert!(damage > 5.0);
+        }
+        // Under a roof it only spits at what it can see.
+        let (roofed, _) = maze_world(true, 2);
+        let mut spitter = Brain::new(Species::Spitter, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        for _ in 0..(5.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &roofed, &player, None);
+            assert!(spitter.think(&mut senses, &cfg, &mut rng, DT).attack.is_none(), "spat through the wall");
+        }
+    }
+
+    #[test]
+    fn hoppers_go_in_leaps_and_land_on_what_theyre_after() {
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(4);
+        let player = player_at(Vec3::new(14.0, 0.0, 0.0));
+        let mut hopper = Brain::new(Species::Hopper, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        hopper.body.yaw = -FRAC_PI_2;
+        hopper.alert(Who::Player);
+        let (mut leaps, mut top, mut landed, mut hit, mut t) = (0, 0.0f32, None, None, 0.0);
+        while t < 8.0 && hit.is_none() {
+            let was = hopper.act;
+            let before = hopper.body.pos;
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            let out = hopper.think(&mut senses, &cfg, &mut rng, DT);
+            if hopper.act == Act::Leap && was != Act::Leap {
+                leaps += 1;
+                assert!(matches!(was, Act::Crouch(_)), "leapt without crouching, from {was:?}");
+            }
+            if hopper.act != Act::Leap && was != Act::Leap {
+                // On the ground it stays where it came down.
+                assert!(hopper.body.pos.distance(before) < 0.05, "walked from {before} to {}", hopper.body.pos);
+            }
+            if was == Act::Leap && hopper.act != Act::Leap {
+                landed = landed.or(Some(hopper.body.pos));
+            }
+            top = top.max(hopper.body.pos.y - HALF - RADIUS);
+            if let Some(Attack::Ram { who, damage, .. }) = out.attack {
+                hit = Some((who, damage, hopper.act));
+            }
+            t += DT;
+        }
+        let (who, damage, act) = hit.expect("never landed on the player");
+        assert!(who == Who::Player && damage > 5.0 && act == Act::Leap, "{damage} {act:?}");
+        // Two leaps to get there (14 m, 9 m a leap), the first as far as a leap goes.
+        assert!(leaps == 2 && top > 1.5, "{leaps} leaps, up to {top} m");
+        assert!(landed.is_some_and(|p| (p.x - LEAP).abs() < 1.0), "first came down at {landed:?}");
+    }
+
+    #[test]
+    fn statues_stand_like_stone_while_theyre_looked_at() {
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(4);
+        let player = player_at(Vec3::new(12.0, 0.0, 0.0));
+        let mut statue = Brain::new(Species::Statue, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        statue.body.yaw = -FRAC_PI_2;
+        statue.alert(Who::Player);
+        let start = statue.body.pos;
+        // Looked at (the player facing it): it doesn't stir, and stone takes
+        // half the hurt.
+        let watch = Some((player.eye(), Vec3::NEG_X, 0.55));
+        for _ in 0..(3.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            senses.watch = watch;
+            let out = statue.think(&mut senses, &cfg, &mut rng, DT);
+            assert!(out.attack.is_none() && out.sound.is_none());
+        }
+        assert!(statue.body.pos.distance(start) < 0.02 && statue.act == Act::Stone && statue.pose == 0.0, "at {}", statue.body.pos);
+        let before = statue.health;
+        statue.wound(0, 40.0, Who::Player);
+        assert!((before - statue.health - 40.0 * STONE).abs() < 1e-3);
+        // Looked away from: it comes, quickly, scraping, and strikes; closer
+        // to, it's reaching out.
+        let away = Some((player.eye(), Vec3::X, 0.55));
+        let (mut struck, mut scraped, mut t) = (None, false, 0.0);
+        while t < 5.0 && struck.is_none() {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            senses.watch = away;
+            let out = statue.think(&mut senses, &cfg, &mut rng, DT);
+            scraped |= out.sound == Some(Sound::Scrape);
+            if let Some(Attack::Melee { who, damage, .. }) = out.attack {
+                struck = Some((who, damage, t));
+            }
+            t += DT;
+        }
+        let (who, damage, when) = struck.expect("never got to the player");
+        assert!(who == Who::Player && damage >= 25.0 && when < 3.0 && scraped && statue.pose == 1.0, "{damage} after {when} s");
+        // Turned on again half way: stone again, where it is, arms out.
+        let mut statue = Brain::new(Species::Statue, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        statue.alert(Who::Player);
+        for k in 0..(2.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            senses.watch = if k < 55 { away } else { watch };
+            statue.think(&mut senses, &cfg, &mut rng, DT);
+        }
+        assert!((3.0..9.0).contains(&statue.body.pos.x) && statue.body.vel.length() < 0.2 && statue.pose == 1.0, "at {}", statue.body.pos);
+    }
+
+    #[test]
+    fn wildlife_minds_its_own_business_and_takes_fright() {
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(4);
+        let home = Vec3::new(0.0, HALF + RADIUS, 0.0);
+        // No one near: they amble about a little, attack no one, hunt no one.
+        let far = player_at(Vec3::new(60.0, 0.0, 0.0));
+        for species in [Species::Turtle, Species::Sheep, Species::Pigeon] {
+            let mut b = Brain::new(species, home, 1.0, &mut rng).with_side(Side::Enemy).with_weapon(Weapon::Gun);
+            assert!(b.side == Side::Neutral && !b.armed() && !species.fights());
+            let mut moved = 0.0f32;
+            for _ in 0..(20.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &far, None);
+                let out = b.think(&mut senses, &cfg, &mut rng, DT);
+                assert!(out.attack.is_none() && !out.spotted && !b.hunting() && b.act == Act::Usual, "{species:?}: {:?}", b.act);
+                moved = moved.max(b.body.pos.distance(home));
+            }
+            assert!((0.3..12.0).contains(&moved), "{species:?} strayed {moved} m");
+        }
+        // Someone comes up to them.
+        let near = player_at(Vec3::new(2.0, 0.0, 0.0));
+        // A turtle pulls in (hardly hurt in there), and comes out in its own time.
+        let mut turtle = Brain::new(Species::Turtle, home, 1.0, &mut rng);
+        let mut heard = false;
+        for _ in 0..30 {
+            let mut senses = Senses::new(&mut world, &current, &near, None);
+            heard |= turtle.think(&mut senses, &cfg, &mut rng, DT).sound == Some(Sound::Shell);
+        }
+        let (at, health) = (turtle.body.pos, turtle.health);
+        assert!(matches!(turtle.act, Act::Shell(_)) && heard && turtle.afraid());
+        turtle.wound(0, 50.0, Who::Player);
+        assert!((health - turtle.health - 50.0 * SHELL).abs() < 1e-3 && turtle.alive());
+        let mut out_again = None;
+        for k in 0..(12.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &far, None);
+            turtle.think(&mut senses, &cfg, &mut rng, DT);
+            if turtle.act == Act::Usual && out_again.is_none() {
+                out_again = Some(k as f32 * DT);
+                assert!(turtle.body.pos.distance(at) < 0.05, "moved in its shell");
+            }
+        }
+        assert!(out_again.is_some_and(|t| (IN_SHELL.0 - 0.6..IN_SHELL.1 + 0.1).contains(&t)), "out after {out_again:?}");
+        // A sheep bolts the other way, bleating; then stops.
+        let mut sheep = Brain::new(Species::Sheep, home, 1.0, &mut rng);
+        let mut bleated = false;
+        for _ in 0..(2.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &near, None);
+            bleated |= sheep.think(&mut senses, &cfg, &mut rng, DT).sound == Some(Sound::Baa);
+        }
+        assert!(sheep.body.pos.x < -5.0 && bleated, "at {}", sheep.body.pos);
+        for _ in 0..(8.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &far, None);
+            sheep.think(&mut senses, &cfg, &mut rng, DT);
+        }
+        assert!(sheep.act == Act::Usual && sheep.body.vel.length() < 2.0);
+        // Its fellows take fright with it, though no one's near them.
+        let mut other = Brain::new(Species::Sheep, home + Vec3::Z * 3.0, 1.0, &mut rng);
+        let mut scared = Brain::new(Species::Sheep, home, 1.0, &mut rng);
+        scared.startle(Vec3::new(2.0, 0.85, 0.0));
+        scared.body.vel = Vec3::NEG_X * 5.0;
+        let who = Who::Creature(Entity::from_raw_u32(7).unwrap());
+        for _ in 0..30 {
+            let mut senses = Senses::new(&mut world, &current, &far, None);
+            senses.targets.push(scared.target(who));
+            other.think(&mut senses, &cfg, &mut rng, DT);
+        }
+        assert!(matches!(other.act, Act::Flee(..)) && other.body.vel.x < -1.0, "{:?} going {}", other.act, other.body.vel);
+        // A pigeon takes off, flies somewhere else, and comes down there.
+        let mut pigeon = Brain::new(Species::Pigeon, home, 1.0, &mut rng);
+        let (mut flapped, mut top, mut flew) = (false, 0.0f32, 0.0);
+        for _ in 0..(20.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &near, None);
+            flapped |= pigeon.think(&mut senses, &cfg, &mut rng, DT).sound == Some(Sound::Flap);
+            if pigeon.body.mode == MoveMode::Fly {
+                flew += DT;
+                top = top.max(pigeon.body.pos.y);
+            }
+        }
+        assert!(flapped && top > 3.0 && flew > 1.0 && flew < 15.0, "flew {flew} s up to {top} m");
+        assert!(pigeon.body.mode == MoveMode::Walk && pigeon.body.pos.distance(near.pos) > 6.0, "came down at {}", pigeon.body.pos);
+        assert!(pigeon.body.pos.y < HALF + RADIUS + 0.3 && pigeon.act == Act::Usual);
+    }
+
+    #[test]
+    fn no_ones_after_the_wildlife_but_shots_hit_it() {
+        for side in [Side::Enemy, Side::Ally, Side::None] {
+            assert!(!side.hostile(Side::Neutral) && !Side::Neutral.hostile(side) && side.harms(Side::Neutral));
+        }
+        assert!(Side::Enemy.hostile(Side::Ally) && Side::None.hostile(Side::None) && !Side::Enemy.hostile(Side::Enemy));
+        assert!(Side::Enemy.harms(Side::Ally) && !Side::Ally.harms(Side::Ally) && Side::None.harms(Side::None));
+        // A walker with a sheep right in front of it (and no one else in
+        // sight) goes on wandering.
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(4);
+        let far = player_at(Vec3::new(150.0, 0.0, 0.0));
+        let mut walker = Brain::new(Species::Walker, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        walker.body.yaw = -FRAC_PI_2;
+        let sheep = Brain::new(Species::Sheep, Vec3::new(3.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        let who = Who::Creature(Entity::from_raw_u32(9).unwrap());
+        for _ in 0..120 {
+            let mut senses = Senses::new(&mut world, &current, &far, None);
+            senses.targets.push(sheep.target(who));
+            let out = walker.think(&mut senses, &cfg, &mut rng, DT);
+            assert!(!walker.hunting() && out.attack.is_none());
+        }
+        // The player's shot stops at the sheep; an enemy's too.
+        let mut boxes = Vec::new();
+        sheep.hitboxes(who, &mut boxes);
+        let from = Vec3::new(0.0, 0.6, 0.0);
+        for by in [(Side::Ally, Who::Player), (Side::Enemy, Who::Creature(Entity::from_raw_u32(3).unwrap()))] {
+            assert_eq!(first_hit(&boxes, by, from, Vec3::X, 50.0).map(|h| h.0.who), Some(who));
+        }
+    }
+
+    #[test]
+    fn every_species_has_its_pictures_and_its_side_shows() {
+        let sounds = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/sfx");
+        for species in Species::ALL {
+            let (pngs, names) = (SPRITES[species as usize], species.frames());
+            assert_eq!(pngs.len(), names.len(), "{species:?}");
+            assert!(species.hurt_frame() <= names.len() && names.len() >= 2);
+            assert_eq!(species as usize, Species::ALL.iter().position(|s| *s == species).unwrap());
+            assert_eq!(Species::named(&species.name().to_lowercase()), Some(species));
+            for cry in ["target", "hurt"] {
+                let file = format!("{}_{cry}.ogg", species.name().to_lowercase());
+                assert!(sounds.join(&file).is_file(), "no assets/sfx/{file}");
+            }
+            for (png, name) in pngs.iter().zip(names) {
+                let enemy = sprite_image(png, 0);
+                assert_eq!((enemy.width(), enemy.height()), (32, 32), "{species:?} {name}");
+                let ally = sprite_image(png, 1);
+                let count = |image: &Image, test: fn([u8; 3]) -> bool| {
+                    let data = image.data.as_ref().unwrap();
+                    data.as_chunks::<4>().0.iter().filter(|px| px[3] > 0 && test([px[0], px[1], px[2]])).count()
+                };
+                let (red, left) = (count(&enemy, reddish), count(&ally, reddish));
+                // (Counting the red that's see-through too: it's recoloured all the same.)
+                let all_red = enemy.data.as_ref().unwrap().as_chunks::<4>().0.iter().filter(|px| reddish([px[0], px[1], px[2]])).count();
+                // Those that take sides are drawn in the enemies' red, and
+                // none of it is left for an ally; the rest have none.
+                match species.tinted() {
+                    true => assert!(red > 3 && left == 0, "{species:?} {name}: {red} red pixels, {left} left for an ally"),
+                    false => assert_eq!(red, 0, "{species:?} {name} has red in it"),
+                }
+                // What isn't red stays as drawn.
+                let same = |a: &Image, b: &Image| {
+                    let (a, b) = (a.data.as_ref().unwrap().as_chunks::<4>().0, b.data.as_ref().unwrap().as_chunks::<4>().0);
+                    a.iter().zip(b).filter(|(p, q)| p == q).count()
+                };
+                assert_eq!(same(&enemy, &ally), 32 * 32 - all_red, "{species:?} {name}");
+            }
+        }
+        assert_eq!(SEGMENTS.len(), 3);
+        assert!(reddish(COLORS[0]) && !reddish([190, 190, 190]) && !reddish([255, 225, 158]) && !reddish(COLORS[1]));
+    }
+
+    #[test]
+    fn armed_creatures_use_every_gun_and_launcher() {
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let cfg = EnemySettings::default();
+        let player = player_at(Vec3::new(2.0, 0.0, 2.0));
+        for weapon in [Weapon::Shotgun, Weapon::Smg, Weapon::Rail, Weapon::Rocket, Weapon::Grenade] {
+            let mut rng = Rng::new(8);
+            let mut brain = Brain::new(Species::Walker, player.pos + Vec3::X * 15.0, 1.0, &mut rng).with_weapon(weapon);
+            assert!(brain.armed() && brain.holding(), "{weapon:?}");
+            brain.body.yaw = FRAC_PI_2;
+            brain.alert(Who::Player);
+            let mut attack = None;
+            for _ in 0..(5.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                if let Some(a) = brain.think(&mut senses, &cfg, &mut rng, DT).attack {
+                    attack = Some(a);
+                    break;
+                }
+            }
+            match (weapon, attack) {
+                (_, Some(Attack::Shot { from, dir, weapon: with, .. })) if weapon.hitscan() => {
+                    assert!(with == weapon && dir.angle_between((player.pos - from).normalize()) < 0.15, "{weapon:?}");
+                }
+                (Weapon::Rocket, Some(Attack::Shell { kind: ShellKind::Rocket, from, vel, .. })) => {
+                    assert!(vel.angle_between(player.pos - from) < 0.15 && (vel.length() - ROCKET.2).abs() < 0.1);
+                }
+                (Weapon::Grenade, Some(Attack::Shell { kind: ShellKind::Grenade, from, vel, .. })) => {
+                    // It comes down near them.
+                    let at = |t: f32| from + vel * t - Vec3::Y * (0.5 * explosives::GRENADE.1 * t * t);
+                    let miss = (0..300).map(|k| at(k as f32 * 0.01).distance(player.pos)).fold(f32::INFINITY, f32::min);
+                    assert!(miss < 1.8, "the grenade missed by {miss} m");
+                }
+                other => panic!("{weapon:?}: {other:?}"),
+            }
+        }
+        // The gravity gun's not for them.
+        let mut rng = Rng::new(8);
+        assert_eq!(Brain::new(Species::Walker, player.pos, 1.0, &mut rng).with_weapon(Weapon::Gravity).weapon, Weapon::Empty);
+        assert_eq!(Brain::new(Species::Brute, player.pos, 1.0, &mut rng).with_weapon(Weapon::Rocket).weapon, Weapon::Empty);
     }
 
     #[test]
