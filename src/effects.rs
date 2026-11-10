@@ -1,12 +1,15 @@
 //! What shots leave behind: a line along each gunshot from the muzzle to
-//! where it hit, fading fast; a hole where bullets (and javelins) hit
-//! walls and cubes, which stays on the cube as it moves; and a burst of
-//! particles: sparks and dust off walls, splinters off cubes, splashes off
-//! creatures (red off enemies, blue off allies), and crackles of light where
-//! energy balls hit.
+//! where it hit, fading fast (the railgun's a beam with a spiral round it,
+//! slower to go); a hole where bullets (and javelins) hit walls and cubes,
+//! which stays on the cube as it moves; and a burst of particles: sparks and
+//! dust off walls, splinters off cubes, splashes off creatures (red off
+//! enemies, blue off allies), and crackles of light where energy balls hit.
+//! Blasts are a ball of fire (a few pictures, one after another), a flash of
+//! light, sparks, embers and smoke, and a scorch on whatever's nearest;
+//! rockets trail smoke; tyres and hard landings kick up dust.
 
 use std::collections::VecDeque;
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
@@ -15,13 +18,18 @@ use crate::collision::CollisionWorld;
 use crate::combat::WeaponSet;
 use crate::cubes::{self, Cubes};
 use crate::enemies::{COLORS, Side};
+use crate::explosives::ShellAssets;
 use crate::maze::Rng;
 use crate::{CurrentWorld, GameState, MainCamera, MazeEntity};
 
 /// Holes kept; more and the oldest go.
 const HOLES: usize = 250;
-/// How long the line along a gunshot shows (s).
+/// How long the line along a gunshot shows (s), and the railgun's beam.
 const TRACER_TIME: f32 = 0.12;
+const BEAM_TIME: f32 = 0.5;
+/// How long a blast's ball of fire lasts (s), and its flash of light.
+const FIRE_TIME: f32 = 0.42;
+const FLASH_TIME: f32 = 0.22;
 
 /// What a shot hit, for how it looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +55,19 @@ struct Tracer {
     from: Vec3,
     to: Vec3,
     age: f32,
+    /// The railgun's.
+    beam: bool,
+}
+
+/// A little puff of something, not from a shot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Burst {
+    /// Smoke behind a rocket.
+    Trail,
+    /// A crackle of light (the gravity gun's shove).
+    Zap,
+    /// Dust kicked up (tyres sliding, something heavy landing).
+    Dust,
 }
 
 /// Effects asked for this frame, the lines still showing and the holes.
@@ -54,6 +75,9 @@ struct Tracer {
 pub struct Effects {
     impacts: Vec<Impact>,
     tracers: Vec<Tracer>,
+    bursts: Vec<(Burst, Vec3, Vec3)>,
+    /// Blasts: where, how far they reach, and whether it's a glob's splash.
+    blasts: Vec<(Vec3, f32, bool)>,
     /// Oldest first.
     holes: VecDeque<Entity>,
     rng: Rng,
@@ -61,7 +85,14 @@ pub struct Effects {
 
 impl Default for Effects {
     fn default() -> Self {
-        Effects { impacts: Vec::new(), tracers: Vec::new(), holes: VecDeque::new(), rng: Rng::new(0x5EED) }
+        Effects {
+            impacts: Vec::new(),
+            tracers: Vec::new(),
+            bursts: Vec::new(),
+            blasts: Vec::new(),
+            holes: VecDeque::new(),
+            rng: Rng::new(0x5EED),
+        }
     }
 }
 
@@ -74,7 +105,22 @@ impl Effects {
 
     /// A gunshot from `from` (the muzzle) to `to`.
     pub fn tracer(&mut self, from: Vec3, to: Vec3) {
-        self.tracers.push(Tracer { from, to, age: 0.0 });
+        self.tracers.push(Tracer { from, to, age: 0.0, beam: false });
+    }
+
+    /// The railgun's beam from `from` to `to`.
+    pub fn beam(&mut self, from: Vec3, to: Vec3) {
+        self.tracers.push(Tracer { from, to, age: 0.0, beam: true });
+    }
+
+    /// A puff of `kind` at `at`, going off along `dir`.
+    pub fn burst(&mut self, kind: Burst, at: Vec3, dir: Vec3) {
+        self.bursts.push((kind, at, dir));
+    }
+
+    /// A blast at `at` reaching `radius` (`splat`: a glob's splash, not fire).
+    pub fn blast(&mut self, at: Vec3, radius: f32, splat: bool) {
+        self.blasts.push((at, radius, splat));
     }
 }
 
@@ -94,6 +140,26 @@ enum Bit {
     Drop,
     /// Off an energy ball.
     Zap,
+    /// From a blast: glowing bits, and the smoke after; a glob's green.
+    Ember,
+    Smoke,
+    Goo,
+}
+
+/// A blast's ball of fire: a picture facing the camera, going through its
+/// frames as it swells.
+#[derive(Component)]
+struct Fireball {
+    age: f32,
+    size: f32,
+    frame: usize,
+}
+
+/// A blast's flash of light, dying away.
+#[derive(Component)]
+struct Flash {
+    age: f32,
+    peak: f32,
 }
 
 /// A bit of something flying off, shrinking away.
@@ -117,8 +183,14 @@ struct EffectAssets {
     holes: Vec<Handle<StandardMaterial>>,
     /// A cube, for particles.
     bit: Handle<Mesh>,
-    bits: [Handle<StandardMaterial>; 6],
+    bits: [Handle<StandardMaterial>; 9],
+    /// A blast's ball of fire, frame by frame, and the scorch it leaves.
+    fire: Vec<Handle<StandardMaterial>>,
+    scorch: Handle<StandardMaterial>,
 }
+
+/// How many pictures a ball of fire goes through (`effects/explosion_N.png`).
+const FIRE_FRAMES: usize = 6;
 
 pub struct EffectsPlugin;
 
@@ -130,7 +202,9 @@ impl Plugin for EffectsPlugin {
             .add_systems(PostStartup, warm_up)
             .add_systems(
                 Update,
-                (clear.run_if(resource_exists_and_changed::<CurrentWorld>), burst, particles, tracers).chain().after(WeaponSet),
+                (clear.run_if(resource_exists_and_changed::<CurrentWorld>), burst, particles, fireballs, tracers)
+                    .chain()
+                    .after(WeaponSet),
             );
     }
 }
@@ -142,14 +216,26 @@ fn load(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut gizmos: ResMut<GizmoConfigStore>,
 ) {
-    let holes = (1..=5)
+    let image = |path: String| -> Handle<Image> {
+        server.load_builder().with_settings(|s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest()).load(path)
+    };
+    let mut decal = |path: String| {
+        let (base_color_texture, alpha_mode) = (Some(image(path)), AlphaMode::Blend);
+        materials.add(StandardMaterial { base_color_texture, alpha_mode, unlit: true, ..default() })
+    };
+    let holes = (1..=5).map(|k| decal(format!("decals/hole_{k}.png"))).collect();
+    let scorch = decal("decals/scorch.png".to_string());
+    let fire = (1..=FIRE_FRAMES)
         .map(|k| {
-            let image = server
-                .load_builder()
-                .with_settings(|s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest())
-                .load(format!("decals/hole_{k}.png"));
-            let (base_color_texture, alpha_mode) = (Some(image), AlphaMode::Blend);
-            materials.add(StandardMaterial { base_color_texture, alpha_mode, unlit: true, ..default() })
+            materials.add(StandardMaterial {
+                base_color_texture: Some(image(format!("effects/explosion_{k}.png"))),
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                fog_enabled: false,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            })
         })
         .collect();
     let lit = |color: Color, glow: LinearRgba| StandardMaterial {
@@ -169,6 +255,10 @@ fn load(
         lit(Color::srgb_u8(COLORS[1][0], COLORS[1][1], COLORS[1][2]), LinearRgba::rgb(0.035, 0.11, 0.28)),
         // The energy balls' light.
         StandardMaterial { base_color: Color::srgb(0.8, 0.97, 1.0), unlit: true, fog_enabled: false, ..default() },
+        // Embers glow; smoke doesn't; globs are green.
+        StandardMaterial { base_color: Color::srgb(1.0, 0.62, 0.2), unlit: true, fog_enabled: false, ..default() },
+        lit(Color::srgb(0.3, 0.29, 0.28), LinearRgba::rgb(0.01, 0.01, 0.01)),
+        lit(Color::srgb_u8(150, 220, 70), LinearRgba::rgb(0.1, 0.2, 0.03)),
     ]
     .map(|m| materials.add(m));
     commands.insert_resource(EffectAssets {
@@ -176,6 +266,8 @@ fn load(
         holes,
         bit: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         bits,
+        fire,
+        scorch,
     });
     let (config, _) = gizmos.config_mut::<EffectGizmos>();
     config.line.width = 2.5;
@@ -184,11 +276,21 @@ fn load(
 /// Everything effects draw, tiny and out of the way in front of the camera
 /// from the start: drawn for the first time only when needed, they'd miss
 /// their first few frames.
-fn warm_up(mut commands: Commands, assets: Res<EffectAssets>, camera: Single<Entity, With<MainCamera>>) {
+fn warm_up(
+    mut commands: Commands,
+    assets: Res<EffectAssets>,
+    shells: Option<Res<ShellAssets>>,
+    camera: Single<Entity, With<MainCamera>>,
+) {
     let tiny = Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(1e-4));
-    commands.spawn((Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.holes[0].clone()), tiny, ChildOf(*camera)));
+    for flat in [&assets.holes[0], &assets.scorch].into_iter().chain(&assets.fire) {
+        commands.spawn((Mesh3d(assets.quad.clone()), MeshMaterial3d(flat.clone()), tiny, ChildOf(*camera)));
+    }
     for bit in &assets.bits {
         commands.spawn((Mesh3d(assets.bit.clone()), MeshMaterial3d(bit.clone()), tiny, ChildOf(*camera)));
+    }
+    for look in shells.iter().flat_map(|s| s.looks()) {
+        commands.spawn((look, tiny, ChildOf(*camera)));
     }
 }
 
@@ -197,6 +299,8 @@ fn clear(mut effects: ResMut<Effects>) {
     effects.holes.clear();
     effects.tracers.clear();
     effects.impacts.clear();
+    effects.bursts.clear();
+    effects.blasts.clear();
 }
 
 /// Holes and bursts of particles where shots hit.
@@ -204,7 +308,7 @@ fn burst(
     mut commands: Commands,
     mut effects: ResMut<Effects>,
     assets: Option<Res<EffectAssets>>,
-    world: Res<CollisionWorld>,
+    mut world: ResMut<CollisionWorld>,
     cubes: Res<Cubes>,
     camera: Query<&Transform, With<MainCamera>>,
 ) {
@@ -218,6 +322,58 @@ fn burst(
             effects.holes.push_back(hole);
         }
         spray(&mut commands, &assets, &mut effects.rng, &impact, eye);
+    }
+    for (kind, at, dir) in std::mem::take(&mut effects.bursts) {
+        let dir = dir.normalize_or(Vec3::Y);
+        let bursts: &[(Bit, usize, f32)] = match kind {
+            Burst::Trail => &[(Bit::Smoke, 1, 0.5), (Bit::Ember, 1, 0.4)],
+            Burst::Zap => &[(Bit::Zap, 8, 1.0)],
+            Burst::Dust => &[(Bit::Dust, 3, 0.9)],
+        };
+        for &(bit, count, spread) in bursts {
+            scatter(&mut commands, &assets, &mut effects.rng, bit, count, at, (dir, spread), 1.0);
+        }
+    }
+    for (at, radius, splat) in std::mem::take(&mut effects.blasts) {
+        let near = eye.map_or(1.0, |eye| (eye.distance(at) / 2.0).clamp(0.3, 1.0));
+        if splat {
+            scatter(&mut commands, &assets, &mut effects.rng, Bit::Goo, 26, at, (Vec3::Y, 1.2), near);
+            continue;
+        }
+        // The ball of fire and its light; what flies off; and a scorch on
+        // the nearest thing (the floor, by choice).
+        let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.fire[0].clone()));
+        let fire = Fireball { age: 0.0, size: radius * 1.1 * near, frame: 0 };
+        commands.spawn((MazeEntity, look, Transform::from_translation(at).with_scale(Vec3::splat(0.3)), fire));
+        let light = PointLight {
+            color: Color::srgb(1.0, 0.72, 0.4),
+            intensity: 0.0,
+            range: radius * 5.0,
+            shadow_maps_enabled: false,
+            ..default()
+        };
+        commands.spawn((MazeEntity, light, Transform::from_translation(at + Vec3::Y * 0.3), Flash { age: 0.0, peak: 900_000.0 * radius }));
+        for (bit, count, spread) in [(Bit::Spark, 16, 1.2), (Bit::Ember, 14, 1.1), (Bit::Smoke, 12, 1.0), (Bit::Dust, 8, 1.0)] {
+            scatter(&mut commands, &assets, &mut effects.rng, bit, count, at, (Vec3::Y * 0.5, spread), near);
+        }
+        let ways = [Vec3::NEG_Y, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z, Vec3::Y];
+        let reach = radius * 0.45;
+        let nearest = ways
+            .into_iter()
+            .filter_map(|way| world.raycast_static(at, at + way * reach).map(|(t, n)| (t, way, n)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((t, way, normal)) = nearest {
+            let normal = if normal.dot(way) > 0.0 { -normal } else { normal };
+            let size = radius * range(&mut effects.rng, 0.7, 0.9);
+            let turn = Quat::from_rotation_z(range(&mut effects.rng, 0.0, TAU));
+            let tf = Transform {
+                translation: at + way * (reach * t) + normal * 0.006,
+                rotation: Quat::from_rotation_arc(Vec3::Z, normal) * turn,
+                scale: Vec3::new(size, size, 1.0),
+            };
+            let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.scorch.clone()));
+            effects.holes.push_back(commands.spawn((MazeEntity, look, tf)).id());
+        }
     }
     while effects.holes.len() > HOLES {
         if let Some(old) = effects.holes.pop_front() {
@@ -279,7 +435,39 @@ impl Bit {
             Bit::Splinter => ((2.0, 5.0), (0.4, 0.8), (0.03, 0.06), 14.0, 1.0),
             Bit::Splash | Bit::Drop => ((2.0, 5.5), (0.25, 0.5), (0.035, 0.07), 12.0, 1.0),
             Bit::Zap => ((2.5, 6.0), (0.12, 0.3), (0.02, 0.035), 0.0, 4.0),
+            Bit::Ember => ((4.0, 13.0), (0.3, 0.8), (0.03, 0.06), 12.0, 1.5),
+            Bit::Smoke => ((0.5, 3.0), (0.6, 1.3), (0.12, 0.28), -1.2, 2.5),
+            Bit::Goo => ((2.0, 7.0), (0.3, 0.7), (0.04, 0.09), 14.0, 1.0),
         }
+    }
+}
+
+/// `count` particles of `bit` from `at`, flying off about `aim` (spread by
+/// so much), `scale` times their size.
+#[allow(clippy::too_many_arguments)]
+fn scatter(
+    commands: &mut Commands,
+    assets: &EffectAssets,
+    rng: &mut Rng,
+    bit: Bit,
+    count: usize,
+    at: Vec3,
+    (aim, spread): (Vec3, f32),
+    scale: f32,
+) {
+    let (speed, life, size, gravity, drag) = bit.flight();
+    for _ in 0..count {
+        let dir = (aim + any_way(rng) * spread).normalize_or(Vec3::Y);
+        let size = range(rng, size.0, size.1);
+        let spin = any_way(rng) * 14.0;
+        let vel = dir * range(rng, speed.0, speed.1);
+        let life = range(rng, life.0, life.1);
+        let streak = matches!(bit, Bit::Spark | Bit::Zap | Bit::Ember);
+        let particle = Particle { vel, spin, age: 0.0, life, size, gravity, drag, streak };
+        let tf = Transform::from_translation(at).with_rotation(Quat::from_scaled_axis(spin));
+        let tf = tf.with_scale(Vec3::splat(size * scale));
+        let look = (Mesh3d(assets.bit.clone()), MeshMaterial3d(assets.bits[bit as usize].clone()));
+        commands.spawn((MazeEntity, look, tf, particle));
     }
 }
 
@@ -306,20 +494,7 @@ fn spray(commands: &mut Commands, assets: &EffectAssets, rng: &mut Rng, impact: 
         Struck::Energy => [(Bit::Zap, 7, n, 1.0), (Bit::Zap, 3, -impact.dir, 0.8)],
     };
     for (bit, count, aim, spread) in bursts {
-        let (speed, life, size, gravity, drag) = bit.flight();
-        for _ in 0..count {
-            let dir = (aim + any_way(rng) * spread).normalize_or(n);
-            let size = range(rng, size.0, size.1);
-            let spin = any_way(rng) * 14.0;
-            let vel = dir * range(rng, speed.0, speed.1);
-            let life = range(rng, life.0, life.1);
-            let streak = matches!(bit, Bit::Spark | Bit::Zap);
-            let particle = Particle { vel, spin, age: 0.0, life, size, gravity, drag, streak };
-            let tf = Transform::from_translation(at).with_rotation(Quat::from_scaled_axis(spin));
-            let tf = tf.with_scale(Vec3::splat(size * near));
-            let look = (Mesh3d(assets.bit.clone()), MeshMaterial3d(assets.bits[bit as usize].clone()));
-            commands.spawn((MazeEntity, look, tf, particle));
-        }
+        scatter(commands, assets, rng, bit, count, at, (aim, spread), near);
     }
 }
 
@@ -363,7 +538,49 @@ fn particles(
     }
 }
 
-/// Lines along gunshots, fading away.
+/// Balls of fire swell through their pictures, facing the camera, and go;
+/// their flashes of light die away quicker.
+#[allow(clippy::type_complexity)]
+fn fireballs(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    assets: Option<Res<EffectAssets>>,
+    camera: Query<&Transform, (With<MainCamera>, Without<Fireball>)>,
+    mut fires: Query<(Entity, &mut Fireball, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut flashes: Query<(Entity, &mut Flash, &mut PointLight)>,
+) {
+    let Some(assets) = assets else { return };
+    let dt = if game.playing() { time.delta_secs().min(0.05) } else { 0.0 };
+    let facing = camera.single().map_or(Quat::IDENTITY, |c| c.rotation);
+    for (entity, mut fire, mut tf, mut material) in &mut fires {
+        fire.age += dt;
+        let k = fire.age / FIRE_TIME;
+        if k >= 1.0 {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        let frame = ((k * assets.fire.len() as f32) as usize).min(assets.fire.len() - 1);
+        if frame != fire.frame {
+            fire.frame = frame;
+            material.0 = assets.fire[frame].clone();
+        }
+        tf.rotation = facing;
+        tf.scale = Vec3::splat(fire.size * (0.45 + 0.55 * (k * 2.5).min(1.0)));
+    }
+    for (entity, mut flash, mut light) in &mut flashes {
+        flash.age += dt;
+        let k = flash.age / FLASH_TIME;
+        if k >= 1.0 {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        light.intensity = flash.peak * (1.0 - k).powi(2);
+    }
+}
+
+/// Lines along gunshots, fading away; the railgun's beam, a line with a
+/// spiral round it that widens as it goes.
 fn tracers(mut gizmos: Gizmos<EffectGizmos>, time: Res<Time>, game: Res<GameState>, mut effects: ResMut<Effects>) {
     // Always something to draw, unseen, so these lines are ready to show
     // from the first shot (else the first misses its first frames).
@@ -371,10 +588,29 @@ fn tracers(mut gizmos: Gizmos<EffectGizmos>, time: Res<Time>, game: Res<GameStat
     let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     effects.tracers.retain_mut(|t| {
         t.age += dt;
-        t.age < TRACER_TIME
+        t.age < if t.beam { BEAM_TIME } else { TRACER_TIME }
     });
     for t in &effects.tracers {
-        let fade = (1.0 - t.age / TRACER_TIME).powf(1.5);
-        gizmos.line(t.from, t.to, Color::srgba(1.0, 0.92, 0.66, 0.9 * fade));
+        if !t.beam {
+            let fade = (1.0 - t.age / TRACER_TIME).powf(1.5);
+            gizmos.line(t.from, t.to, Color::srgba(1.0, 0.92, 0.66, 0.9 * fade));
+            continue;
+        }
+        let fade = (1.0 - t.age / BEAM_TIME).powf(1.3);
+        gizmos.line(t.from, t.to, Color::srgba(0.85, 0.97, 1.0, fade));
+        // Round it, a turn every 0.6 m, for the first 60 m.
+        let along = (t.to - t.from).normalize_or(Vec3::NEG_Z);
+        let (side, up) = (along.any_orthonormal_vector(), along.cross(along.any_orthonormal_vector()));
+        let length = t.from.distance(t.to).min(60.0);
+        let radius = 0.05 + 0.12 * t.age / BEAM_TIME;
+        let at = |d: f32| {
+            let a = d / 0.6 * std::f32::consts::TAU;
+            t.from + along * d + (side * a.cos() + up * a.sin()) * radius
+        };
+        let color = Color::srgba(0.35, 0.8, 1.0, 0.8 * fade);
+        let pieces = (length / 0.1) as usize;
+        for k in 0..pieces {
+            gizmos.line(at(k as f32 * 0.1), at((k + 1) as f32 * 0.1), color);
+        }
     }
 }

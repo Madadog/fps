@@ -6,15 +6,34 @@
 //! Centipedes are a head and a string of segments going where it went; they
 //! hunt like walkers, but crawl up walls (and over, and across ceilings) to
 //! get past them, round anything narrow; and they come apart where a segment
-//! is killed, each piece going on as a smaller centipede. Ghosts hunt like walkers too, but carry
-//! energy balls ([`crate::energy`]) and keep their distance, backing off
-//! from what they're after and circling it. Walkers and flies may carry a
-//! gun, javelins or energy balls, and keep their distance to use them;
-//! otherwise all hit in melee (centipedes bite).
+//! is killed, each piece going on as a smaller centipede. Ghosts hunt like
+//! walkers too, but carry energy balls ([`crate::energy`]) and keep their
+//! distance, backing off from what they're after and circling it.
+//!
+//! Brutes are big and slow, until they have a straight run at someone: then
+//! they stamp, put their heads down and charge, throwing whoever's in the
+//! way and stunning themselves on any wall they meet instead. Bombers run
+//! straight at what they're after, light their fuse close by and blow up,
+//! as they do when they're killed, each other included. Spitters barely
+//! move: they lob globs in a high arc, over walls under an open sky, that
+//! splash where they land. Hoppers go only in leaps, crouching first, and
+//! come down on what they're after, over a wall if it's near enough.
+//! Statues stand like stone while the player is looking at them (and are
+//! as hard to hurt), and come quickly when they aren't.
+//!
+//! Walkers, flies and ghosts may carry a weapon (a gun of some kind,
+//! javelins, energy balls, rockets or grenades), and keep their distance to
+//! use it; otherwise all hit in melee (centipedes bite).
 //!
 //! Enemies go after the player and the allies, allies after the enemies;
 //! with none about, allies keep near the player. No one hurts their own side,
 //! except those on no side: each in a colour of its own, they go for anyone.
+//!
+//! And there's wildlife, on nobody's side and after no one: turtles, which
+//! amble about and pull into their shells when anything comes near; sheep,
+//! which graze together and bolt from whatever frightens them; and pigeons,
+//! which peck about in flocks and take off when approached, to come down
+//! somewhere else. Shots hit them like anything else.
 //!
 //! The thinking lives in [`Brain`]: plain code on top of the player's own
 //! physics ([`player::step`]), so tests can run chases without the ECS. The
@@ -27,18 +46,20 @@ use bevy::asset::RenderAssetUsages;
 use bevy::audio::{AudioSinkPlayback, SpatialAudioSink, Volume};
 use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::TextureFormat;
 
 use crate::collision::{CollisionWorld, closest_segments};
 use crate::combat::{self, Combat, Weapon};
 use crate::cubes::Cubes;
 use crate::effects::{Effects, Struck};
 use crate::energy::{self, Ball, EnergyAssets, Reserve};
+use crate::explosives::{self, Blast, Blasts, ShellAssets, ShellKind};
 use crate::geometry::Dim;
 use crate::javelin::{self, Owner, Throw};
 use crate::maze::Rng;
 use crate::models::{self, JavelinLook};
-use crate::player::{self, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS};
+use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS};
+use crate::sfx::{Sfx, Sound};
 use crate::spawn::Spawned;
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
@@ -57,6 +78,16 @@ const GUN_DAMAGE: f32 = 8.0;
 const GUN_PERIOD: f32 = 0.75;
 const SPREAD: f32 = 0.035;
 const GUN_RANGE: f32 = 40.0;
+/// Their other guns, likewise, and how many pellets a shot: the shotgun,
+/// the machine gun and the railgun.
+const SHOTGUN: (f32, f32, f32, f32, u32) = (4.0, 1.6, 0.09, 18.0, 7);
+const SMG: (f32, f32, f32, f32) = (4.0, 0.17, 0.06, 30.0);
+const RAIL: (f32, f32, f32, f32) = (30.0, 3.2, 0.012, 60.0);
+/// Their rockets and grenades: how much the blast hurts at its middle,
+/// seconds between shots, how fast they fly (m/s; slower than the
+/// player's, to be dodged) and how far they're shot from (m).
+const ROCKET: (f32, f32, f32, f32) = (35.0, 3.2, 20.0, 32.0);
+const GRENADE: (f32, f32, f32, f32) = (40.0, 2.8, 16.0, 22.0);
 /// Creatures' javelins: damage, seconds between throws, how fast they're
 /// thrown (m/s) and fall (m/s²), and how far they're thrown from (m).
 const JAVELIN_DAMAGE: f32 = 30.0;
@@ -89,6 +120,44 @@ const DRAW: f32 = 0.6;
 /// go [`HURRY`].1 times their usual speed to keep up.
 const FOLLOW: (f32, f32) = (4.5, 2.5);
 const HURRY: (f32, f32) = (6.0, 1.7);
+/// Brutes charge from between these distances (m), given a clear run:
+/// after stamping this long (s), this fast (m/s), for this long at most
+/// (s), turning no faster than this (rad/s); what they hit is hurt this
+/// much and thrown this fast (m/s); a wall stuns them this long (s), and
+/// they don't charge again for this long (s).
+const CHARGE_FROM: (f32, f32) = (3.5, 18.0);
+const WIND_UP: f32 = 0.8;
+const CHARGE: (f32, f32, f32) = (11.0, 2.4, 0.5);
+const RAM: (f32, f32) = (35.0, 13.0);
+const STUN: f32 = 1.8;
+const CHARGE_REST: f32 = 2.5;
+/// Bombers light their fuse this near what they're after (m); it burns this
+/// long (s); the blast reaches this far (m), hurts this much at its middle
+/// and throws what's there this fast (m/s).
+pub const FUSE: (f32, f32) = (2.4, 0.8);
+const BOMB: (f32, f32, f32) = (4.2, 60.0, 12.0);
+/// Spitters lob from this far (m), every so often (s); a glob hurts this
+/// much where it lands, and flies about this fast along the ground (m/s),
+/// in the air between these times (s).
+const SPIT: (f32, f32, f32) = (32.0, 2.4, 16.0);
+const LOB: (f32, f32, f32) = (9.0, 1.2, 3.0);
+/// Hoppers crouch this long before a leap (s), which carries them up to
+/// this far (m); between leaps they wait (hunting, and not); landing on
+/// someone hurts this much.
+const CROUCH: f32 = 0.35;
+const LEAP: f32 = 9.0;
+const HOP_REST: ((f32, f32), (f32, f32)) = ((0.25, 0.6), (1.0, 3.0));
+const POUNCE: f32 = 14.0;
+/// Statues take this share of the hurt while they're stone (watched).
+const STONE: f32 = 0.5;
+/// Wildlife takes fright at anyone this near (m): turtles, sheep, pigeons;
+/// and at anyone going faster than a walk within twice that. Sheep and
+/// pigeons then flee for this long (s); turtles stay in for this long.
+const FRIGHT: [f32; 3] = [2.5, 3.0, 4.5];
+const FLEE: (f32, f32) = (3.0, 5.0);
+const IN_SHELL: (f32, f32) = (4.0, 7.0);
+/// In its shell, a turtle takes this share of the hurt.
+const SHELL: f32 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Species {
@@ -96,9 +165,74 @@ pub enum Species {
     Fly = 1,
     Centipede = 2,
     Ghost = 3,
+    Brute = 4,
+    Bomber = 5,
+    Spitter = 6,
+    Hopper = 7,
+    Statue = 8,
+    Turtle = 9,
+    Sheep = 10,
+    Pigeon = 11,
 }
 
 impl Species {
+    pub const COUNT: usize = 12;
+    pub const ALL: [Species; Species::COUNT] = [
+        Species::Walker,
+        Species::Fly,
+        Species::Centipede,
+        Species::Ghost,
+        Species::Brute,
+        Species::Bomber,
+        Species::Spitter,
+        Species::Hopper,
+        Species::Statue,
+        Species::Turtle,
+        Species::Sheep,
+        Species::Pigeon,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Species::Walker => "Walker",
+            Species::Fly => "Fly",
+            Species::Centipede => "Centipede",
+            Species::Ghost => "Ghost",
+            Species::Brute => "Brute",
+            Species::Bomber => "Bomber",
+            Species::Spitter => "Spitter",
+            Species::Hopper => "Hopper",
+            Species::Statue => "Statue",
+            Species::Turtle => "Turtle",
+            Species::Sheep => "Sheep",
+            Species::Pigeon => "Pigeon",
+        }
+    }
+
+    /// The one whose name starts with `name` (any case).
+    pub fn named(name: &str) -> Option<Species> {
+        let name = name.to_lowercase();
+        Species::ALL.into_iter().find(|s| !name.is_empty() && s.name().to_lowercase().starts_with(&name))
+    }
+
+    /// What it does, in a line.
+    pub fn about(self) -> &'static str {
+        match self {
+            Species::Walker => "sees what it's after, then chases it",
+            Species::Fly => "hears what's near, flies over walls",
+            Species::Centipede => "a head and its segments: kill one in the middle and it splits in two",
+            Species::Ghost => "throws energy balls, keeping its distance",
+            Species::Brute => "big and slow, until it charges: step aside and it stuns itself on the wall",
+            Species::Bomber => "runs at you and blows up; shoot it first, well away from you",
+            Species::Spitter => "hardly moves: lobs globs from afar, over walls",
+            Species::Hopper => "leaps at you, over a wall if you're near enough",
+            Species::Statue => "stone while you look at it; comes for you when you don't",
+            Species::Turtle => "wildlife: pulls into its shell when anything comes near",
+            Species::Sheep => "wildlife: grazes with the others, bolts from trouble",
+            Species::Pigeon => "wildlife: pecks about in a flock, takes off when approached",
+        }
+    }
+
     /// Full health (a centipede's, for each segment).
     fn health(self) -> f32 {
         match self {
@@ -106,15 +240,25 @@ impl Species {
             Species::Fly => 40.0,
             Species::Centipede => 35.0,
             Species::Ghost => 70.0,
+            Species::Brute => 320.0,
+            Species::Bomber => 30.0,
+            Species::Spitter => 60.0,
+            Species::Hopper => 55.0,
+            Species::Statue => 160.0,
+            Species::Turtle => 60.0,
+            Species::Sheep => 40.0,
+            Species::Pigeon => 8.0,
         }
     }
 
     /// How close (between centres, sideways) they hit from.
     fn reach(self) -> f32 {
         match self {
-            Species::Walker | Species::Ghost => 1.35,
+            Species::Walker | Species::Ghost | Species::Statue => 1.35,
             Species::Fly => 1.15,
-            Species::Centipede => 1.2,
+            Species::Centipede | Species::Hopper => 1.2,
+            Species::Brute => 1.7,
+            _ => 1.0,
         }
     }
 
@@ -123,6 +267,10 @@ impl Species {
             Species::Walker => 10.0,
             Species::Fly => 5.0,
             Species::Centipede | Species::Ghost => 8.0,
+            Species::Brute => 22.0,
+            Species::Statue => 30.0,
+            Species::Hopper => POUNCE,
+            _ => 0.0,
         }
     }
 
@@ -131,6 +279,8 @@ impl Species {
             Species::Walker => 1.2,
             Species::Fly | Species::Ghost => 1.0,
             Species::Centipede => 0.8,
+            Species::Brute | Species::Statue => 1.5,
+            _ => 1.0,
         }
     }
 
@@ -144,9 +294,117 @@ impl Species {
         12.0
     }
 
-    /// Walkers, flies and ghosts can carry a weapon; centipedes only bite.
+    /// Walkers, flies and ghosts can carry a weapon; the rest fight as
+    /// they're made.
     pub fn can_carry(self) -> bool {
-        self != Species::Centipede
+        matches!(self, Species::Walker | Species::Fly | Species::Ghost)
+    }
+
+    /// More than one of it, for the settings.
+    pub fn plural(self) -> &'static str {
+        match self {
+            Species::Walker => "Walkers",
+            Species::Fly => "Flies",
+            Species::Centipede => "Centipedes",
+            Species::Ghost => "Ghosts",
+            Species::Brute => "Brutes",
+            Species::Bomber => "Bombers",
+            Species::Spitter => "Spitters",
+            Species::Hopper => "Hoppers",
+            Species::Statue => "Statues",
+            Species::Turtle => "Turtles",
+            Species::Sheep => "Sheep",
+            Species::Pigeon => "Pigeons",
+        }
+    }
+
+    /// Takes sides and goes after others (not the wildlife).
+    pub fn fights(self) -> bool {
+        !matches!(self, Species::Turtle | Species::Sheep | Species::Pigeon)
+    }
+
+    /// Drawn in its side's colour (the rest look the same whoever they're
+    /// with).
+    pub fn tinted(self) -> bool {
+        self.fights() && self != Species::Ghost
+    }
+
+    /// Its pictures, by name (`entities/<species>_<name>.png`): two of it
+    /// moving, then the rest.
+    pub fn frames(self) -> &'static [&'static str] {
+        match self {
+            Species::Walker | Species::Fly => &["1", "2", "hurt"],
+            Species::Centipede => &["head_1", "head_2", "head_hurt"],
+            Species::Ghost => &["1", "2"],
+            Species::Brute => &["1", "2", "hurt", "charge"],
+            Species::Bomber => &["1", "2", "hurt", "lit"],
+            Species::Spitter => &["1", "2", "hurt", "spit"],
+            Species::Hopper => &["1", "2", "hurt", "leap"],
+            Species::Statue => &["1", "2", "hurt"],
+            Species::Turtle => &["1", "2", "shell"],
+            Species::Sheep => &["1", "2", "graze"],
+            Species::Pigeon => &["1", "2", "fly_1", "fly_2"],
+        }
+    }
+
+    /// Which of its pictures is of it hurt: its own, or (past the last of
+    /// them) its first tinted red.
+    pub fn hurt_frame(self) -> usize {
+        self.frames().iter().position(|f| f.ends_with("hurt")).unwrap_or(self.frames().len())
+    }
+
+    /// How big its (square) picture is (m).
+    pub fn size(self) -> f32 {
+        match self {
+            Species::Walker => 1.8,
+            Species::Fly => 0.95,
+            Species::Centipede => 0.9,
+            Species::Ghost => 1.6,
+            Species::Brute => 2.7,
+            Species::Bomber => 1.0,
+            Species::Spitter => 1.4,
+            Species::Hopper => 1.3,
+            Species::Statue => 2.1,
+            Species::Turtle => 0.8,
+            Species::Sheep => 1.3,
+            Species::Pigeon => 0.5,
+        }
+    }
+
+    /// How far above its body's middle its picture's middle is: the small
+    /// ones stand on the floor, not in the middle of a body as tall as the
+    /// player's.
+    pub fn lift(self) -> f32 {
+        match self {
+            Species::Walker | Species::Fly | Species::Centipede | Species::Ghost => 0.0,
+            ground => ground.size() * 0.5 - (HALF + RADIUS) - 0.02,
+        }
+    }
+
+    /// Seen from the side (and so turned to face the way it's going), not
+    /// from the front.
+    pub fn side_on(self) -> bool {
+        !self.fights()
+    }
+
+    /// What of it can be hit, given its body's middle `p` (off the ground:
+    /// a pigeon flying): a capsule's ends and its thickness.
+    pub fn shape(self, p: Vec3, flying: bool) -> (Vec3, Vec3, f32) {
+        let up = |y: f32| p + Vec3::Y * (y - (HALF + RADIUS));
+        match self {
+            Species::Walker => (p - Vec3::Y * 0.55, p + Vec3::Y * 0.55, 0.45),
+            Species::Ghost => (p - Vec3::Y * 0.45, p + Vec3::Y * 0.55, 0.4),
+            Species::Fly | Species::Centipede => (p, p, 0.5),
+            Species::Brute => (up(0.7), up(1.9), 0.65),
+            Species::Bomber => (up(0.45), up(0.45), 0.42),
+            Species::Spitter => (up(0.4), up(0.85), 0.48),
+            Species::Hopper => (up(0.42), up(0.42), 0.46),
+            Species::Statue => (up(0.5), up(1.6), 0.42),
+            Species::Turtle => (up(0.25), up(0.25), 0.32),
+            Species::Sheep => (up(0.55), up(0.6), 0.5),
+            Species::Pigeon if flying => (p, p, 0.25),
+            Species::Pigeon => (up(0.18), up(0.18), 0.22),
+        }
     }
 }
 
@@ -158,9 +416,12 @@ pub enum Side {
     Enemy = 0,
     Ally = 1,
     None = 2,
+    /// The wildlife: after no one, and no one's after it.
+    Neutral = 3,
 }
 
 impl Side {
+    /// Those a creature can be put on.
     pub const ALL: [Side; 3] = [Side::Enemy, Side::Ally, Side::None];
 
     pub fn name(self) -> &'static str {
@@ -168,12 +429,19 @@ impl Side {
             Side::Enemy => "Enemy",
             Side::Ally => "Ally",
             Side::None => "None",
+            Side::Neutral => "Neutral",
         }
     }
 
-    /// Would one on this side fight one on `other`?
+    /// Would one on this side go after one on `other`?
     pub fn hostile(self, other: Side) -> bool {
-        self == Side::None || self != other
+        self != Side::Neutral && other != Side::Neutral && (self == Side::None || self != other)
+    }
+
+    /// Do this side's shots and blasts hurt one on `other`? Those they'd
+    /// go after, and the wildlife in the way.
+    pub fn harms(self, other: Side) -> bool {
+        other == Side::Neutral || self == Side::None || self != other
     }
 
     /// Against the player (so toughened and strengthened as enemies are).
@@ -206,22 +474,18 @@ pub enum Who {
 
 #[derive(Resource, Clone, Debug, PartialEq)]
 pub struct EnemySettings {
-    pub walkers: u32,
-    pub flies: u32,
-    pub centipedes: u32,
-    pub ghosts: u32,
+    /// How many of each [`Species`] a new world has, and how fast each goes
+    /// (m/s; hoppers: how far they leap, as a share).
+    pub count: [u32; Species::COUNT],
+    pub speed: [f32; Species::COUNT],
     /// How many segments the world's centipedes have.
     pub centipede_length: u32,
-    pub walker_speed: f32,
-    pub fly_speed: f32,
-    pub centipede_speed: f32,
-    pub ghost_speed: f32,
-    /// How far walkers, centipedes and ghosts see.
+    /// How far walkers, centipedes, ghosts and the rest see.
     pub sight: f32,
     /// How near something has to be for flies to notice, through walls.
     pub hearing: f32,
-    /// How many of the world's walkers and flies carry a gun or javelins (a
-    /// share, 0 to 1).
+    /// How many of the world's walkers and flies carry a weapon (a share,
+    /// 0 to 1).
     pub armed: f32,
     /// Health multiplier (enemies only).
     pub toughness: f32,
@@ -232,21 +496,26 @@ pub struct EnemySettings {
 impl Default for EnemySettings {
     fn default() -> Self {
         Self {
-            walkers: 6,
-            flies: 4,
-            centipedes: 2,
-            ghosts: 2,
+            count: [6, 4, 2, 2, 1, 2, 1, 2, 1, 2, 4, 6],
+            speed: [3.0, 4.0, 3.5, 3.5, 2.4, 5.5, 1.2, 1.0, 6.5, 0.6, 1.3, 7.0],
             centipede_length: LENGTH as u32,
-            walker_speed: 3.0,
-            fly_speed: 4.0,
-            centipede_speed: 3.5,
-            ghost_speed: 3.5,
             sight: 30.0,
             hearing: 12.0,
             armed: 0.0,
             toughness: 1.0,
             strength: 1.0,
         }
+    }
+}
+
+impl EnemySettings {
+    pub fn speed(&self, species: Species) -> f32 {
+        self.speed[species as usize]
+    }
+
+    /// How many of the fighting kinds a new world has.
+    pub fn fighters(&self) -> u32 {
+        Species::ALL.into_iter().filter(|s| s.fights()).map(|s| self.count[s as usize]).sum()
     }
 }
 
@@ -268,11 +537,16 @@ pub struct Target {
     pub head: Vec3,
     pub vel: Vec3,
     pub cell: Option<u32>,
+    /// What it is (none: the player), and whether it has taken fright
+    /// (wildlife: the others of its kind nearby do too).
+    pub species: Option<Species>,
+    pub afraid: bool,
 }
 
 impl Target {
     pub fn player(player: &Player, cell: Option<u32>) -> Target {
-        Target { who: Who::Player, side: Side::Ally, pos: player.pos, head: player.eye(), vel: player.vel, cell }
+        let (pos, head, vel) = (player.pos, player.eye(), player.vel);
+        Target { who: Who::Player, side: Side::Ally, pos, head, vel, cell, species: None, afraid: false }
     }
 }
 
@@ -289,6 +563,10 @@ pub struct Senses<'a> {
     /// How high flies keep above route points, which lie on the floor
     /// except in 3D mazes.
     pub hover: f32,
+    /// What the player is looking at: from where, which way, and the cosine
+    /// of how far off that anything still counts as looked at (none: no
+    /// one's looking). Statues stand still under it.
+    pub watch: Option<(Vec3, Vec3, f32)>,
 }
 
 impl<'a> Senses<'a> {
@@ -302,6 +580,7 @@ impl<'a> Senses<'a> {
             targets: vec![Target::player(player, player_cell)],
             open_sky: !level.settings.enclosed(),
             hover: if three { 0.0 } else { 1.2 },
+            watch: None,
         }
     }
 
@@ -315,8 +594,14 @@ impl<'a> Senses<'a> {
 pub enum Attack {
     /// Hits `who` up close for `damage`, knocking them along `push`.
     Melee { who: Who, damage: f32, push: Vec3 },
-    /// Shoots from `from` (the muzzle) along `dir`.
-    Shot { from: Vec3, dir: Vec3, damage: f32 },
+    /// Runs or lands on `who` for `damage`, throwing them at `throw`.
+    Ram { who: Who, damage: f32, throw: Vec3 },
+    /// Shoots from `from` (the muzzle) along `dir` with `weapon` (a gun).
+    Shot { from: Vec3, dir: Vec3, damage: f32, weapon: Weapon },
+    /// Sends a rocket, a grenade or a glob off from `from` at `vel`.
+    Shell { kind: ShellKind, from: Vec3, vel: Vec3, damage: f32 },
+    /// Blows up where it is.
+    Burst,
     /// Throws a javelin.
     Throw { throw: Throw, damage: f32 },
     /// Throws an energy ball from `from` at `vel`.
@@ -331,6 +616,8 @@ pub struct Outcome {
     /// Just noticed someone to go after.
     pub spotted: bool,
     pub attack: Option<Attack>,
+    /// A noise it made.
+    pub sound: Option<Sound>,
 }
 
 /// One of a centipede's segments.
@@ -381,7 +668,7 @@ pub fn first_hit(boxes: &[Hitbox], (side, by): (Side, Who), from: Vec3, dir: Vec
     let to = from + dir * (reach + 1.0);
     boxes
         .iter()
-        .filter(|h| h.who != by && side.hostile(h.side))
+        .filter(|h| h.who != by && side.harms(h.side))
         .filter_map(|h| h.along(from, to).filter(|t| *t <= reach).map(|t| (*h, t)))
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
@@ -423,6 +710,39 @@ pub fn aim_throw(from: Vec3, target: Vec3, vel: Vec3, speed: f32, gravity: f32) 
         at = target + vel * (x / (speed * angle.cos()).max(1e-3));
     }
     throw
+}
+
+/// What the kinds with ways of their own are up to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    /// Nothing special.
+    Usual,
+    /// A brute stamping before a charge (time left); charging (which way,
+    /// for how much longer); stunned by a wall (time left).
+    WindUp(f32),
+    Charge(Vec3, f32),
+    Stunned(f32),
+    /// A bomber's fuse burning (time left).
+    Fuse(f32),
+    /// A hopper crouching before a leap (time left), and in the air.
+    Crouch(f32),
+    Leap,
+    /// A statue being looked at.
+    Stone,
+    /// A turtle in its shell (time left).
+    Shell(f32),
+    /// Wildlife running (or flying) from where the fright came from, for
+    /// how much longer.
+    Flee(Vec3, f32),
+    /// A pigeon on its way to somewhere to come down.
+    Flight(Vec3),
+}
+
+/// How to send something from `from`, falling at `gravity`, to be at `to`
+/// after `time` seconds.
+pub fn lob(from: Vec3, to: Vec3, gravity: f32, time: f32) -> Vec3 {
+    let time = time.max(1e-3);
+    (to - from) / time + Vec3::Y * (0.5 * gravity * time)
 }
 
 /// One creature's state and behaviour.
@@ -493,6 +813,18 @@ pub struct Brain {
     /// how much longer.
     circle: f32,
     turn: f32,
+    /// What it's up to, for the kinds with ways of their own.
+    pub act: Act,
+    /// Those a charge or a leap has hit already.
+    struck: Vec<Who>,
+    /// A bomber that has gone off.
+    burst: bool,
+    /// How it stands: a statue reaching out (0 to 1: it only changes when
+    /// no one's looking); a spitter's mouth after spitting, a sheep's head
+    /// down grazing.
+    pub pose: f32,
+    /// Until it next makes a noise of its own.
+    noise: f32,
 }
 
 impl Brain {
@@ -505,7 +837,7 @@ impl Brain {
         let ahead = Quat::from_rotation_y(body.yaw) * Vec3::NEG_Z;
         let brain = Brain {
             species,
-            side: Side::Enemy,
+            side: if species.fights() { Side::Enemy } else { Side::Neutral },
             colour: 0,
             weapon: Weapon::Empty,
             body,
@@ -543,19 +875,28 @@ impl Brain {
             since_recall: 10.0,
             circle: if rng.below(2) == 0 { 1.0 } else { -1.0 },
             turn: rand(rng, TURN_ABOUT.0, TURN_ABOUT.1),
+            act: Act::Usual,
+            struck: Vec::new(),
+            burst: false,
+            pose: 0.0,
+            noise: rand(rng, 2.0, 12.0),
         };
         brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
 
-    /// On `side`, in its colour (one at random, on none).
+    /// On `side`, in its colour (one at random, on none). The wildlife
+    /// stays on nobody's.
     pub fn with_side(mut self, side: Side) -> Brain {
+        if !self.species.fights() {
+            return self;
+        }
         self.side = side;
         let wild = COLORS.len() - 2;
         self.colour = match side {
             Side::Enemy => 0,
             Side::Ally => 1,
             // Something it drew at random when it was made.
-            Side::None => 2 + (self.rest * 7919.0) as usize % wild,
+            Side::None | Side::Neutral => 2 + (self.rest * 7919.0) as usize % wild,
         };
         self
     }
@@ -564,7 +905,8 @@ impl Brain {
     /// balls with a full set going round.
     pub fn with_weapon(mut self, weapon: Weapon) -> Brain {
         if self.species.can_carry() {
-            self.weapon = if weapon == Weapon::Empty { self.species.weapon() } else { weapon };
+            // (The gravity gun's not for them.)
+            self.weapon = if matches!(weapon, Weapon::Empty | Weapon::Gravity) { self.species.weapon() } else { weapon };
         }
         self.reserve = if self.weapon == Weapon::Energy { Reserve::full(BALLS) } else { Reserve::default() };
         self
@@ -599,19 +941,24 @@ impl Brain {
         self.weapon != Weapon::Empty
     }
 
-    /// Has its weapon in hand: always the gun, a javelin unless one was
-    /// thrown just now (energy balls go round it instead).
+    /// Has its weapon in hand: always a gun or a launcher, a javelin unless
+    /// one was thrown just now (energy balls go round it instead).
     pub fn holding(&self) -> bool {
         match self.weapon {
-            Weapon::Gun => true,
             Weapon::Javelin => self.since_attack > THROW_RELOAD,
             Weapon::Empty | Weapon::Energy => false,
+            _ => true,
         }
     }
 
     /// Something's up (a gunshot nearby): hunt `who`, unless already after
-    /// someone, which goes on. True if it wasn't hunting.
+    /// someone, which goes on. True if it wasn't hunting. (Wildlife takes
+    /// fright instead.)
     pub fn alert(&mut self, who: Who) -> bool {
+        if !self.species.fights() {
+            self.startle(self.body.pos + Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z);
+            return false;
+        }
         let fresh = !self.hunting();
         match fresh {
             true => self.hunt(who),
@@ -666,7 +1013,17 @@ impl Brain {
         if self.dead {
             return false;
         }
-        self.hunt(by);
+        // Stone and shell take most of it.
+        let damage = match self.act {
+            Act::Stone => damage * STONE,
+            Act::Shell(_) => damage * SHELL,
+            _ => damage,
+        };
+        if self.species.fights() {
+            self.hunt(by);
+        } else {
+            self.startle(self.body.pos + Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z);
+        }
         self.hurt = 0.18;
         if self.species == Species::Centipede {
             let Some(segment) = self.segments.get_mut(part).filter(|s| s.health > 0.0) else { return false };
@@ -677,19 +1034,41 @@ impl Brain {
         self.health -= damage;
         if self.health <= 0.0 {
             self.dead = true;
-            self.dying = 0.6;
+            // (A bomber goes in its own blast.)
+            self.dying = if self.species == Species::Bomber { 0.12 } else { 0.6 };
             return true;
         }
         false
     }
 
+    /// Wildlife taking fright at something at `from`: a turtle pulls in,
+    /// the rest run (or fly) from it.
+    fn startle(&mut self, from: Vec3) {
+        // What it drew last tells how long for.
+        let long = (self.rest * 7.3).rem_euclid(1.0);
+        match (self.species, self.act) {
+            (Species::Turtle, Act::Shell(left)) => self.act = Act::Shell(left.max(IN_SHELL.0)),
+            (Species::Turtle, _) => self.act = Act::Shell(IN_SHELL.0 + (IN_SHELL.1 - IN_SHELL.0) * long),
+            (Species::Sheep | Species::Pigeon, Act::Flight(_)) => {}
+            (Species::Sheep | Species::Pigeon, _) => self.act = Act::Flee(from, FLEE.0 + (FLEE.1 - FLEE.0) * long),
+            _ => {}
+        }
+    }
+
+    /// Afraid just now (wildlife: its fellows nearby take fright too).
+    pub fn afraid(&self) -> bool {
+        matches!(self.act, Act::Flee(..) | Act::Shell(_))
+    }
+
     /// Where it sees from: a walker's or a ghost's eyes, a fly's middle, a
-    /// centipede's head.
+    /// centipede's head; the others' as high as they stand.
     pub fn eye(&self) -> Vec3 {
         match self.species {
-            Species::Walker | Species::Ghost => self.body.eye(),
+            Species::Walker | Species::Ghost | Species::Statue => self.body.eye(),
             Species::Fly => self.body.pos,
             Species::Centipede => self.head_point() + self.up * 0.15,
+            Species::Brute => self.body.eye() + Vec3::Y * 0.5,
+            _ => self.body.pos + Vec3::Y * (self.species.size() - (HALF + RADIUS) - 0.15),
         }
     }
 
@@ -789,21 +1168,20 @@ impl Brain {
             Species::Centipede => self.segments.first().map_or(self.head_point(), |s| s.pos),
             _ => self.body.pos,
         };
-        Target { who, side: self.side, pos, head: self.eye(), vel: self.body.vel, cell: self.cell }
+        let (side, head, vel, cell) = (self.side, self.eye(), self.body.vel, self.cell);
+        Target { who, side, pos, head, vel, cell, species: Some(self.species), afraid: self.afraid() }
     }
 
     /// What of it can be hit.
     pub fn hitboxes(&self, who: Who, out: &mut Vec<Hitbox>) {
-        let (side, p) = (self.side, self.body.pos);
-        match self.species {
-            Species::Walker => out.push(Hitbox { who, part: 0, side, a: p - Vec3::Y * 0.55, b: p + Vec3::Y * 0.55, r: 0.45 }),
-            Species::Ghost => out.push(Hitbox { who, part: 0, side, a: p - Vec3::Y * 0.45, b: p + Vec3::Y * 0.55, r: 0.4 }),
-            Species::Fly => out.push(Hitbox { who, part: 0, side, a: p, b: p, r: 0.5 }),
-            Species::Centipede => {
-                let living = self.segments.iter().enumerate().filter(|(_, s)| s.health > 0.0);
-                out.extend(living.map(|(k, s)| Hitbox { who, part: k, side, a: s.pos, b: s.pos, r: SEGMENT * 1.2 }));
-            }
+        let side = self.side;
+        if self.species == Species::Centipede {
+            let living = self.segments.iter().enumerate().filter(|(_, s)| s.health > 0.0);
+            out.extend(living.map(|(k, s)| Hitbox { who, part: k, side, a: s.pos, b: s.pos, r: SEGMENT * 1.2 }));
+            return;
         }
+        let (a, b, r) = self.species.shape(self.body.pos, self.body.mode == MoveMode::Fly);
+        out.push(Hitbox { who, part: 0, side, a, b, r });
     }
 
     /// Enemies' blows hurt as hard as the settings say; allies' as they are.
@@ -839,6 +1217,8 @@ impl Brain {
             let mut d = pos.distance(t.pos);
             let noticed = match self.species {
                 Species::Fly => d < cfg.hearing,
+                // Spitters hear as well as see.
+                Species::Spitter => d < cfg.hearing || self.can_see(s.world, t.head, cfg.sight),
                 _ => self.can_see(s.world, t.head, cfg.sight),
             };
             if self.quarry == Some(t.who) {
@@ -855,9 +1235,14 @@ impl Brain {
         let mut out = Outcome::default();
         if self.dead {
             self.dying -= dt;
+            // A bomber killed goes off all the same.
+            if self.species == Species::Bomber && !self.burst {
+                self.burst = true;
+                out.attack = Some(Attack::Burst);
+            }
             return out;
         }
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise] {
             *t -= dt;
         }
         for segment in &mut self.segments {
@@ -870,6 +1255,11 @@ impl Brain {
         }
         let pos = self.body.pos;
         self.cell = s.level.locate(pos, self.cell).or(self.cell);
+        if !self.species.fights() {
+            self.live_wild(s, cfg, rng, dt, &mut out);
+            self.fallen(s);
+            return out;
+        }
 
         // Look about now and then.
         if self.look <= 0.0 {
@@ -878,7 +1268,11 @@ impl Brain {
             self.aware = noticed.is_some();
             self.sees = false;
             if let Some(t) = noticed {
-                self.sees = self.species != Species::Fly || s.world.clear(pos, t.pos);
+                self.sees = match self.species {
+                    Species::Fly => s.world.clear(pos, t.pos),
+                    Species::Spitter => s.world.clear(self.eye(), t.head),
+                    _ => true,
+                };
                 out.spotted = !self.hunting();
                 self.hunt(t.who);
             }
@@ -896,7 +1290,33 @@ impl Brain {
             self.look = 0.0;
         }
         self.focus = quarry.map(|q| q.head);
+        match self.species {
+            Species::Brute => self.think_brute(s, cfg, rng, quarry, dt, &mut out),
+            Species::Bomber => self.think_bomber(s, cfg, rng, quarry, dt, &mut out),
+            Species::Spitter => self.think_spitter(s, cfg, rng, quarry, dt, &mut out),
+            Species::Hopper => self.think_hopper(s, cfg, rng, quarry, dt, &mut out),
+            Species::Statue => self.think_statue(s, cfg, quarry, dt, &mut out),
+            _ => self.think_plain(s, cfg, rng, quarry, dt, &mut out),
+        }
+        self.fallen(s);
+        out
+    }
 
+    /// Off the bottom of the world: back where it appeared.
+    fn fallen(&mut self, s: &Senses) {
+        if self.body.pos.y < s.level.fall_limit() {
+            self.reset_body();
+            self.route.clear();
+            self.cell = None;
+            self.act = Act::Usual;
+        }
+    }
+
+    /// Walkers, flies, centipedes and ghosts: after `quarry` (or wandering,
+    /// or keeping up with the player), hitting it up close or shooting it
+    /// from a distance.
+    fn think_plain(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
+        let pos = self.body.pos;
         let hunting = quarry.is_some();
         let (to, flat) = match quarry {
             Some(q) => (q.pos - pos, Vec2::new(q.pos.x - pos.x, q.pos.z - pos.z).length()),
@@ -909,7 +1329,12 @@ impl Brain {
             Weapon::Gun => GUN_RANGE,
             Weapon::Javelin => THROW_RANGE,
             Weapon::Energy => BALL_RANGE,
-            Weapon::Empty => 0.0,
+            Weapon::Shotgun => SHOTGUN.3,
+            Weapon::Smg => SMG.3,
+            Weapon::Rail => RAIL.3,
+            Weapon::Rocket => ROCKET.3,
+            Weapon::Grenade => GRENADE.3,
+            Weapon::Empty | Weapon::Gravity => 0.0,
         };
         let shooting = hunting && self.sees && to.length() < range;
         // Ghosts keep their distance from what they're after while they see it.
@@ -950,12 +1375,8 @@ impl Brain {
         }
         let behind = self.following && s.targets[0].pos.distance(self.body.pos) > HURRY.0;
         let pace = if behind { HURRY.1 } else { 1.0 };
-        let settings = match self.species {
-            Species::Walker => PlayerSettings { walk_speed: cfg.walker_speed * pace, ..default() },
-            Species::Fly => PlayerSettings { fly_speed: cfg.fly_speed * pace, ..default() },
-            Species::Centipede => PlayerSettings { walk_speed: cfg.centipede_speed * pace, ..default() },
-            Species::Ghost => PlayerSettings { walk_speed: cfg.ghost_speed * pace, ..default() },
-        };
+        let speed = cfg.speed(self.species) * pace;
+        let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
         if self.species == Species::Centipede {
             let goal = target.filter(|_| input.dir != Vec2::ZERO);
             self.crawl(s.world, goal, settings.walk_speed, dt);
@@ -1021,25 +1442,504 @@ impl Brain {
             out.attack = Some(Attack::Recall);
         }
 
-        if self.body.pos.y < s.level.fall_limit() {
-            self.reset_body();
-            self.route.clear();
-            self.cell = None;
+    }
+
+    /// Walk (or fly) towards `goal` (none: stay put) at `speed`. True if
+    /// it's trying to get somewhere.
+    fn go(&mut self, world: &mut CollisionWorld, goal: Option<Vec3>, speed: f32, dt: f32) -> bool {
+        let mut input = MoveInput::default();
+        if let Some(goal) = goal {
+            let d = goal - self.body.pos;
+            let run = Vec2::new(d.x, d.z).length();
+            let flying = self.body.mode == MoveMode::Fly;
+            if run > 0.2 || (flying && d.length() > 0.3) {
+                self.body.yaw = (-d.x).atan2(-d.z);
+                if flying {
+                    self.body.pitch = d.y.atan2(run).clamp(-1.4, 1.4);
+                }
+                input.dir = Vec2::Y;
+            }
         }
-        out
+        let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
+        player::step(&mut self.body, world, &settings, input, dt);
+        if input.dir != Vec2::ZERO {
+            self.effort += dt;
+        }
+        input.dir != Vec2::ZERO
+    }
+
+    /// Now and then: has it been trying to move and got nowhere? Then its
+    /// route is dropped, to find another.
+    fn stuck(&mut self) -> bool {
+        if self.check > 0.0 {
+            return false;
+        }
+        let stuck = self.effort > 0.6 && self.body.pos.distance(self.progress) < 0.5;
+        (self.check, self.effort, self.progress) = (1.0, 0.0, self.body.pos);
+        if stuck {
+            self.route.clear();
+            self.replan = 0.0;
+        }
+        stuck
+    }
+
+    /// Where to go with no one to fight: after the player, on their side;
+    /// wandering, otherwise.
+    fn idle_goal(&mut self, s: &mut Senses, rng: &mut Rng) -> Option<Vec3> {
+        if self.side == Side::Ally { self.keep_up(s) } else { self.wander(s, rng) }
+    }
+
+    /// Those it would go for (but those in `struck`) within `reach` of it,
+    /// sideways: the first.
+    fn in_the_way(&self, s: &Senses, reach: f32) -> Option<Target> {
+        let pos = self.body.pos;
+        let near = |t: &&Target| Vec2::new(t.pos.x - pos.x, t.pos.z - pos.z).length() < reach && (t.pos.y - pos.y).abs() < 1.8;
+        let fair = |t: &&Target| self.side.hostile(t.side) && Some(t.who) != s.me && !self.struck.contains(&t.who);
+        s.targets.iter().filter(fair).find(near).copied()
+    }
+
+    /// Hit `q`, right by it, if the blow's ready.
+    fn punch(&mut self, world: &mut CollisionWorld, q: &Target, cfg: &EnemySettings, out: &mut Outcome) {
+        let to = q.pos - self.body.pos;
+        self.body.yaw = (-to.x).atan2(-to.z);
+        if self.cooldown <= 0.0 && world.clear(self.body.pos, q.pos) {
+            self.cooldown = self.species.cooldown();
+            self.since_attack = 0.0;
+            let (damage, push) = (self.species.damage() * self.strength(cfg), Vec3::new(to.x, 0.0, to.z));
+            out.attack = Some(Attack::Melee { who: q.who, damage, push: push.normalize_or_zero() });
+        }
+    }
+
+    /// A brute: plodding after `quarry` until it has a clear, level run at
+    /// it; then stamping, and charging: straight on (it can't turn much),
+    /// through whoever's in the way, into the wall if they've stepped aside.
+    fn think_brute(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
+        let speed = cfg.speed(Species::Brute);
+        let pos = self.body.pos;
+        match self.act {
+            Act::Stunned(left) => {
+                self.go(s.world, None, speed, dt);
+                self.act = if left > dt { Act::Stunned(left - dt) } else { Act::Usual };
+            }
+            Act::WindUp(left) => {
+                let Some(q) = quarry else {
+                    self.act = Act::Usual;
+                    return;
+                };
+                let to = q.pos - pos;
+                self.body.yaw = (-to.x).atan2(-to.z);
+                self.go(s.world, None, speed, dt);
+                self.act = if left > dt {
+                    Act::WindUp(left - dt)
+                } else {
+                    self.struck.clear();
+                    out.sound = Some(Sound::Stomp);
+                    Act::Charge(Vec3::new(to.x, 0.0, to.z).normalize_or(Vec3::NEG_Z), CHARGE.1)
+                };
+            }
+            Act::Charge(dir, left) => {
+                // Turning a little towards it, no more.
+                let want = quarry.map_or(dir, |q| Vec3::new(q.pos.x - pos.x, 0.0, q.pos.z - pos.z).normalize_or(dir));
+                let off = dir.angle_between(want);
+                let dir = if off > 1e-3 { dir.lerp(want, (CHARGE.2 * dt / off).min(1.0)).normalize_or(dir) } else { dir };
+                self.go(s.world, Some(pos + dir * 4.0), CHARGE.0, dt);
+                let moved = Vec2::new(self.body.pos.x - pos.x, self.body.pos.z - pos.z).length();
+                if let Some(t) = self.in_the_way(s, Species::Brute.reach()) {
+                    self.struck.push(t.who);
+                    let throw = (dir + Vec3::Y * 0.45).normalize() * RAM.1;
+                    out.attack = Some(Attack::Ram { who: t.who, damage: RAM.0 * self.strength(cfg), throw });
+                }
+                // Into a wall, it's stunned; else it runs its course.
+                let walled = CHARGE.1 - left > 0.25 && moved < 0.35 * CHARGE.0 * dt;
+                self.act = if walled {
+                    out.sound = Some(Sound::Crash);
+                    Act::Stunned(STUN)
+                } else if left > dt {
+                    Act::Charge(dir, left - dt)
+                } else {
+                    Act::Usual
+                };
+                if !matches!(self.act, Act::Charge(..)) {
+                    self.cooldown = CHARGE_REST;
+                    self.body.vel *= 0.3;
+                }
+            }
+            _ => {
+                let goal = match quarry {
+                    Some(q) => {
+                        let to = q.pos - pos;
+                        let flat = Vec2::new(to.x, to.z).length();
+                        let run = self.sees && (CHARGE_FROM.0..CHARGE_FROM.1).contains(&flat) && to.y.abs() < 1.5;
+                        if run && self.cooldown <= 0.0 && s.world.clear(pos, q.pos) {
+                            self.act = Act::WindUp(WIND_UP);
+                            None
+                        } else if flat < Species::Brute.reach() && to.y.abs() < 1.8 {
+                            self.punch(s.world, &q, cfg, out);
+                            None
+                        } else {
+                            self.chase(s, &q, self.sees, flat)
+                        }
+                    }
+                    None => self.idle_goal(s, rng),
+                };
+                self.go(s.world, goal, speed, dt);
+                self.stuck();
+            }
+        }
+    }
+
+    /// A bomber: straight at `quarry`; near it, the fuse is lit, and it goes
+    /// off (still running at it).
+    fn think_bomber(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
+        let speed = cfg.speed(Species::Bomber);
+        let pos = self.body.pos;
+        if let Act::Fuse(left) = self.act {
+            self.go(s.world, quarry.map(|q| q.pos), speed * 0.6, dt);
+            if left > dt {
+                self.act = Act::Fuse(left - dt);
+            } else {
+                (self.dead, self.dying, self.burst) = (true, 0.12, true);
+                out.attack = Some(Attack::Burst);
+            }
+            return;
+        }
+        let goal = match quarry {
+            Some(q) => {
+                let to = q.pos - pos;
+                if self.sees && to.length() < FUSE.0 {
+                    self.act = Act::Fuse(FUSE.1);
+                    out.sound = Some(Sound::Fuse);
+                }
+                self.chase(s, &q, self.sees, Vec2::new(to.x, to.z).length())
+            }
+            None => self.idle_goal(s, rng),
+        };
+        self.go(s.world, goal, speed, dt);
+        self.stuck();
+    }
+
+    /// A spitter: creeping about until `quarry` is in range, then staying
+    /// put and lobbing globs at it: high, over whatever's between, under an
+    /// open sky; flat, and only at what it sees, under a roof.
+    fn think_spitter(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
+        let speed = cfg.speed(Species::Spitter);
+        let pos = self.body.pos;
+        self.pose = (self.pose - dt / 0.5).max(0.0);
+        self.aim = None;
+        let Some(q) = quarry.filter(|q| q.pos.distance(pos) < SPIT.0 && (self.sees || s.open_sky)) else {
+            let goal = match quarry {
+                Some(q) => self.chase(s, &q, self.sees, Vec2::new(q.pos.x - pos.x, q.pos.z - pos.z).length()),
+                None => self.idle_goal(s, rng),
+            };
+            self.go(s.world, goal, speed, dt);
+            self.stuck();
+            self.cooldown = self.cooldown.max(DRAW);
+            return;
+        };
+        let to = q.pos - pos;
+        self.body.yaw = (-to.x).atan2(-to.z);
+        self.go(s.world, None, speed, dt);
+        self.aim = Some(q.pos);
+        if self.cooldown > 0.0 {
+            return;
+        }
+        // From its mouth, to land where it will be by then (less surely if
+        // it can't be seen).
+        let from = self.eye() + Vec3::Y * 0.2;
+        let flat = Vec2::new(to.x, to.z).length();
+        let time = if s.open_sky { (flat / LOB.0).clamp(LOB.1, LOB.2) } else { (flat / 20.0).clamp(0.3, 0.9) };
+        let off = if self.sees { 0.5 } else { 2.0 };
+        let feet = q.pos - Vec3::Y * (HALF + RADIUS - 0.1);
+        let at = feet + q.vel * (time * 0.6) + Vec3::new(rand(rng, -off, off), 0.0, rand(rng, -off, off));
+        self.cooldown = SPIT.1 * rand(rng, 0.85, 1.15);
+        self.since_attack = 0.0;
+        self.pose = 1.0;
+        out.sound = Some(Sound::Spit);
+        let vel = lob(from, at, explosives::GLOB.0, time);
+        out.attack = Some(Attack::Shell { kind: ShellKind::Glob, from, vel, damage: SPIT.2 * self.strength(cfg) });
+    }
+
+    /// A hopper: it goes only in leaps. On the ground it waits a moment,
+    /// crouches, and is off: at `quarry` if it's within a leap (over a wall,
+    /// under an open sky), else along the way to it; in the air it comes
+    /// down on whoever it's after.
+    fn think_hopper(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
+        let reach = LEAP * cfg.speed(Species::Hopper);
+        let still = PlayerSettings::default();
+        player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+        let pos = self.body.pos;
+        match self.act {
+            Act::Leap => {
+                if let Some(t) = self.in_the_way(s, Species::Hopper.reach()) {
+                    self.struck.push(t.who);
+                    let along = Vec3::new(self.body.vel.x, 0.0, self.body.vel.z).normalize_or_zero();
+                    let throw = along * 5.0 + Vec3::Y * 2.0;
+                    out.attack = Some(Attack::Ram { who: t.who, damage: POUNCE * self.strength(cfg), throw });
+                }
+                if self.body.grounded || self.body.swimming {
+                    self.act = Act::Usual;
+                    let rest = if quarry.is_some() { HOP_REST.0 } else { HOP_REST.1 };
+                    self.rest = rand(rng, rest.0, rest.1);
+                    self.body.vel = Vec3::ZERO;
+                }
+            }
+            Act::Crouch(left) => {
+                let Some(goal) = self.aim else {
+                    self.act = Act::Usual;
+                    return;
+                };
+                let to = goal - pos;
+                let flat = Vec2::new(to.x, to.z).length();
+                self.body.yaw = (-to.x).atan2(-to.z);
+                if left > dt {
+                    self.act = Act::Crouch(left - dt);
+                    return;
+                }
+                // Off: as far as a leap goes that way, no further than there.
+                let far = flat.min(reach);
+                let land = pos + to * (far / flat.max(1e-3));
+                self.body.vel = lob(pos, land, GRAVITY, 0.45 + far / 14.0);
+                (self.body.grounded, self.body.coast) = (false, true);
+                self.struck.clear();
+                (self.act, self.aim) = (Act::Leap, None);
+                out.sound = Some(Sound::Leap);
+            }
+            _ => {
+                if self.rest > 0.0 || !self.body.grounded {
+                    return;
+                }
+                let goal = match quarry {
+                    Some(q) => {
+                        let to = q.pos - pos;
+                        let flat = Vec2::new(to.x, to.z).length();
+                        // Within a leap, straight at it (where it will be).
+                        match flat < reach && (self.sees || s.open_sky) {
+                            true => Some(q.pos + q.vel * 0.4),
+                            false => self.chase(s, &q, self.sees, flat),
+                        }
+                    }
+                    None => self.idle_goal(s, rng),
+                };
+                match goal {
+                    Some(goal) => (self.act, self.aim) = (Act::Crouch(CROUCH), Some(goal)),
+                    None => self.rest = 0.5,
+                }
+            }
+        }
+    }
+
+    /// A statue: stone while the player's looking at it; when they aren't,
+    /// quickly after `quarry`, and a heavy blow when it gets there.
+    fn think_statue(&mut self, s: &mut Senses, cfg: &EnemySettings, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
+        let speed = cfg.speed(Species::Statue);
+        let pos = self.body.pos;
+        let head = self.eye();
+        let watched = s.watch.is_some_and(|(eye, dir, cos)| {
+            let to = head - eye;
+            to.length() < 90.0 && to.normalize_or(dir).dot(dir) > cos && (s.world.clear(eye, head) || s.world.clear(eye, pos))
+        });
+        if watched {
+            // (It still falls, if there's nothing under it.)
+            self.act = Act::Stone;
+            player::step(&mut self.body, s.world, &PlayerSettings::default(), MoveInput::default(), dt);
+            return;
+        }
+        self.act = Act::Usual;
+        let goal = match quarry {
+            Some(q) => {
+                let to = q.pos - pos;
+                let flat = Vec2::new(to.x, to.z).length();
+                // Reaching for it, close to.
+                self.pose = if to.length() < 7.0 { 1.0 } else { 0.0 };
+                if flat < Species::Statue.reach() && to.y.abs() < 1.6 {
+                    self.punch(s.world, &q, cfg, out);
+                    None
+                } else {
+                    self.chase(s, &q, self.sees, flat)
+                }
+            }
+            None => {
+                self.pose = 0.0;
+                if self.side == Side::Ally { self.keep_up(s) } else { None }
+            }
+        };
+        if self.go(s.world, goal, speed, dt) && self.noise <= 0.0 {
+            self.noise = 0.6;
+            out.sound = Some(Sound::Scrape);
+        }
+        self.stuck();
+    }
+
+    /// The wildlife: ambling about (sheep near the other sheep), stopping
+    /// to graze or peck; taking fright at anyone too near, or coming fast,
+    /// or at another of its kind that has: a turtle into its shell, a sheep
+    /// off the other way, a pigeon into the air and away to somewhere else.
+    fn live_wild(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, dt: f32, out: &mut Outcome) {
+        let species = self.species;
+        let speed = cfg.speed(species);
+        let pos = self.body.pos;
+        let near = FRIGHT[(species as usize - Species::Turtle as usize).min(2)];
+        if self.look <= 0.0 {
+            self.look = rand(rng, 0.15, 0.3);
+            let others = s.targets.iter().filter(|t| Some(t.who) != s.me);
+            let fright = others.filter_map(|t| {
+                let d = t.pos.distance(pos);
+                match t.side {
+                    // One of its own, afraid: off the way that one's going.
+                    Side::Neutral => (species != Species::Turtle && t.species == Some(species) && t.afraid && d < 7.0)
+                        .then(|| pos - t.vel.normalize_or(Vec3::X) * 4.0),
+                    _ => (d < near || (d < 2.0 * near && t.vel.length() > 3.5)).then_some(t.pos),
+                }
+            });
+            if let Some(from) = fright.min_by(|a, b| a.distance(pos).total_cmp(&b.distance(pos))) {
+                let was = self.afraid() || matches!(self.act, Act::Flight(_));
+                self.startle(from);
+                if !was {
+                    out.sound = Some(match species {
+                        Species::Turtle => Sound::Shell,
+                        Species::Sheep => Sound::Baa,
+                        _ => Sound::Flap,
+                    });
+                }
+            }
+        }
+        match (species, self.act) {
+            (Species::Turtle, Act::Shell(left)) => {
+                self.go(s.world, None, speed, dt);
+                self.act = if left > dt { Act::Shell(left - dt) } else { Act::Usual };
+                self.route.clear();
+            }
+            (Species::Sheep, Act::Flee(from, left)) => {
+                // Away from it, round whatever's in the way.
+                let away = Vec3::new(pos.x - from.x, 0.0, pos.z - from.z).normalize_or(Vec3::X);
+                let ways = [0.0f32, 0.7, -0.7, 1.4, -1.4].map(|a| Quat::from_rotation_y(a) * away);
+                let way = ways.into_iter().find(|w| s.world.clear(pos, pos + *w * 1.6)).unwrap_or(away);
+                self.go(s.world, Some(pos + way * 4.0), speed * 4.0, dt);
+                self.act = if left > dt { Act::Flee(from, left - dt) } else { Act::Usual };
+                self.route.clear();
+                self.pose = 0.0;
+            }
+            (Species::Pigeon, Act::Flee(from, _)) => {
+                // Up and off, to come down somewhere else.
+                (self.body.mode, self.body.grounded) = (MoveMode::Fly, false);
+                self.body.vel.y = self.body.vel.y.max(3.0);
+                self.act = Act::Flight(self.perch(s, rng, from));
+                (self.check, self.effort, self.progress) = (1.0, 0.0, pos);
+            }
+            (Species::Pigeon, Act::Flight(to)) => {
+                // High over it, then down onto it.
+                let d = to - pos;
+                let flat = Vec2::new(d.x, d.z).length();
+                let high = if s.open_sky { 5.0 } else { 0.5 };
+                let goal = if flat > 3.0 { to + Vec3::Y * high } else { to };
+                self.go(s.world, Some(goal), speed, dt);
+                if d.length() < 0.7 || self.stuck() {
+                    (self.body.mode, self.act) = (MoveMode::Walk, Act::Usual);
+                    self.rest = rand(rng, 0.5, 2.0);
+                    self.route.clear();
+                }
+            }
+            _ => {
+                self.act = Act::Usual;
+                let goal = self.amble(s, rng);
+                self.go(s.world, goal, speed, dt);
+                // Head down between walks.
+                self.pose = if goal.is_none() { 1.0 } else { 0.0 };
+                if self.noise <= 0.0 {
+                    self.noise = rand(rng, 8.0, 25.0);
+                    out.sound = match species {
+                        Species::Sheep => Some(Sound::Baa),
+                        Species::Pigeon => Some(Sound::Coo),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Wildlife's next few steps (none: staying where it is for now): some
+    /// way that's clear, with ground to stand on; sheep and pigeons towards
+    /// the others of their kind, when they've strayed.
+    fn amble(&mut self, s: &mut Senses, rng: &mut Rng) -> Option<Vec3> {
+        if let Some(p) = self.next_point() {
+            return Some(p);
+        }
+        if !self.route.is_empty() {
+            self.route.clear();
+            self.rest = rand(rng, 2.0, 7.0);
+        }
+        if self.rest > 0.0 {
+            return None;
+        }
+        let pos = self.body.pos;
+        let fellows = s.targets.iter().filter(|t| t.species == Some(self.species) && Some(t.who) != s.me && t.pos.distance(pos) < 14.0);
+        let (sum, n) = fellows.fold((Vec3::ZERO, 0.0), |(sum, n), t| (sum + t.pos, n + 1.0));
+        let home = (n > 0.0 && self.species != Species::Turtle).then(|| ((sum / n - pos) * Vec3::new(1.0, 0.0, 1.0)).clamp_length_max(3.0));
+        for _ in 0..4 {
+            let a = rand(rng, 0.0, TAU);
+            let way = Vec3::new(a.cos(), 0.0, a.sin()) * rand(rng, 1.0, 3.5) + home.unwrap_or(Vec3::ZERO) * 0.6;
+            let to = pos + way;
+            if s.world.clear(pos, to) && s.world.ray(to, to - Vec3::Y * 2.5).is_some() {
+                (self.route, self.next) = (vec![to], 0);
+                return self.next_point();
+            }
+        }
+        self.rest = 1.0;
+        None
+    }
+
+    /// Where a pigeon frightened from `from` flies to: the middle of a cell
+    /// some way off (the furthest from the fright of a few picked at
+    /// random), standing height above its floor.
+    fn perch(&self, s: &mut Senses, rng: &mut Rng, from: Vec3) -> Vec3 {
+        let pos = self.body.pos;
+        let cells = match (s.open_sky, self.cell) {
+            (true, _) => s.level.cells_near(pos, 30.0),
+            (false, Some(cell)) => s.level.neighbours(cell),
+            (false, None) => Vec::new(),
+        };
+        let spot = |c: u32, rng: &mut Rng| {
+            s.level.cell_eye(c) - Vec3::Y * player::EYE + Vec3::new(rand(rng, -1.0, 1.0), 0.0, rand(rng, -1.0, 1.0))
+        };
+        let picks = (0..if cells.is_empty() { 0 } else { 5 }).map(|_| spot(cells[rng.below(cells.len())], rng));
+        let best = picks.max_by(|a, b| a.distance(from).total_cmp(&b.distance(from)));
+        best.unwrap_or(pos + (pos - from).normalize_or(Vec3::X) * 6.0)
     }
 
     /// Shoot or throw at `q`, if there's a clear shot.
     fn fire(&mut self, world: &mut CollisionWorld, q: &Target, cfg: &EnemySettings, rng: &mut Rng) -> Option<Attack> {
         let strength = self.strength(cfg);
         let (attack, period) = match self.weapon {
-            Weapon::Gun => {
+            Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rail => {
+                let (damage, period, spread) = match self.weapon {
+                    Weapon::Gun => (GUN_DAMAGE, GUN_PERIOD, SPREAD),
+                    // (Its pellets scatter of themselves.)
+                    Weapon::Shotgun => (SHOTGUN.0, SHOTGUN.1, SPREAD),
+                    Weapon::Smg => (SMG.0, SMG.1, SMG.2),
+                    _ => (RAIL.0, RAIL.1, RAIL.2),
+                };
                 let from = self.muzzle(q.pos);
                 if !world.clear(from, q.pos) {
                     return None;
                 }
-                let dir = wobble((q.pos - from).normalize_or(Vec3::NEG_Z), SPREAD, rng);
-                (Attack::Shot { from, dir, damage: GUN_DAMAGE * strength }, GUN_PERIOD)
+                let dir = wobble((q.pos - from).normalize_or(Vec3::NEG_Z), spread, rng);
+                (Attack::Shot { from, dir, damage: damage * strength, weapon: self.weapon }, period)
+            }
+            Weapon::Rocket => {
+                // At its feet, where it will be.
+                let from = self.muzzle(q.pos);
+                let at = q.pos + q.vel * (0.7 * from.distance(q.pos) / ROCKET.2) - Vec3::Y * 0.6;
+                if !world.clear(from, q.pos) {
+                    return None;
+                }
+                let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * ROCKET.2;
+                (Attack::Shell { kind: ShellKind::Rocket, from, vel, damage: ROCKET.0 * strength }, ROCKET.1)
+            }
+            Weapon::Grenade => {
+                let from = self.hand(q.pos);
+                let vel = aim_throw(from, q.pos - Vec3::Y * 0.6, q.vel, GRENADE.2, explosives::GRENADE.1)?;
+                let vel = wobble(vel / GRENADE.2, SPREAD, rng) * GRENADE.2;
+                (Attack::Shell { kind: ShellKind::Grenade, from, vel, damage: GRENADE.0 * strength }, GRENADE.1)
             }
             Weapon::Javelin => {
                 let origin = self.hand(q.pos);
@@ -1058,7 +1958,7 @@ impl Brain {
                 let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * BALL_SPEED;
                 (Attack::Ball { from, vel, damage: BALL_DAMAGE * strength }, BALL_PERIOD)
             }
-            Weapon::Empty => return None,
+            Weapon::Empty | Weapon::Gravity => return None,
         };
         self.cooldown = period * rand(rng, 0.85, 1.15);
         self.since_attack = 0.0;
@@ -1068,8 +1968,8 @@ impl Brain {
     /// Where its gun's muzzle is, held up at `target`.
     pub fn muzzle(&self, target: Vec3) -> Vec3 {
         match self.species {
-            Species::Walker => models::walker_muzzle(self.body.pos, self.body.yaw, target),
-            species => models::float_muzzle(self.body.pos, models::float_hold(species, self.body.yaw), target),
+            Species::Walker => models::walker_muzzle(self.body.pos, self.body.yaw, target, self.weapon),
+            species => models::float_muzzle(self.body.pos, models::float_hold(species, self.body.yaw), target, self.weapon),
         }
     }
 
@@ -1322,6 +2222,8 @@ pub struct Creature {
     saved: f32,
     /// A fly's looping buzz, and whether it's the hunting one.
     buzz: Option<(Entity, bool)>,
+    /// Drawn side-on: turned about to go left.
+    flip: bool,
 }
 
 #[derive(Component)]
@@ -1339,26 +2241,22 @@ pub struct CreatureSet;
 #[derive(Resource)]
 pub struct CreatureAssets {
     /// Per species.
-    quad: [Handle<Mesh>; 4],
-    /// Per colour, then species: two frames of moving, and hurt (a
-    /// centipede's head; a ghost's frames tinted red, its drawing having
-    /// no other).
-    looks: Vec<[[Handle<StandardMaterial>; 3]; 4]>,
+    quad: Vec<Handle<Mesh>>,
+    /// Per colour, then species, its pictures (see [`Species::frames`]) and
+    /// then one of it hurt, if it has none of its own.
+    looks: Vec<Vec<Vec<Handle<StandardMaterial>>>>,
     /// Per colour: the segments of a centipede behind the head.
     segment: Vec<[Handle<StandardMaterial>; 3]>,
-    /// Walkers', flies' (centipedes sound like walkers, higher; ghosts,
-    /// lower).
-    spotted: [Handle<AudioSource>; 2],
-    hurt: [Handle<AudioSource>; 2],
+    /// Per species: crying out as it spots someone, and as it's hurt.
+    cries: Vec<[Handle<AudioSource>; 2]>,
     /// Flies: idle, hunting.
     buzz: [Handle<AudioSource>; 2],
-    gun: Handle<AudioSource>,
 }
 
 impl CreatureAssets {
     /// A creature of `species` crying out as it's hurt at `pos`.
     pub fn hurt_sound(&self, species: Species, pos: Vec3) -> impl Bundle {
-        cry(&self.hurt, species, pos, 1.0)
+        sound_at(&self.cries[species as usize][1], pos, 1.0)
     }
 }
 
@@ -1390,26 +2288,37 @@ impl Plugin for CreaturePlugin {
     }
 }
 
-/// Walkers' and flies' sprites as drawn: two frames of moving, and hurt.
-const SPRITES: [[&[u8]; 3]; 2] = [
-    [
-        include_bytes!("../assets/entities/walker_1.png"),
-        include_bytes!("../assets/entities/walker_2.png"),
-        include_bytes!("../assets/entities/walker_hurt.png"),
-    ],
-    [
-        include_bytes!("../assets/entities/fly_1.png"),
-        include_bytes!("../assets/entities/fly_2.png"),
-        include_bytes!("../assets/entities/fly_hurt.png"),
-    ],
+/// The creatures' pictures as drawn (in `assets/entities`), compiled in so
+/// they can be recoloured for each side as they're loaded.
+macro_rules! pictures {
+    ($($file:literal),*) => {
+        &[$(include_bytes!(concat!("../assets/entities/", $file, ".png")) as &[u8]),*]
+    };
+}
+
+/// Per [`Species`], in the order of its [`Species::frames`].
+const SPRITES: [&[&[u8]]; Species::COUNT] = [
+    pictures!("walker_1", "walker_2", "walker_hurt"),
+    pictures!("fly_1", "fly_2", "fly_hurt"),
+    pictures!("centipede_head_1", "centipede_head_2", "centipede_head_hurt"),
+    pictures!("ghost_1", "ghost_2"),
+    pictures!("brute_1", "brute_2", "brute_hurt", "brute_charge"),
+    pictures!("bomber_1", "bomber_2", "bomber_hurt", "bomber_lit"),
+    pictures!("spitter_1", "spitter_2", "spitter_hurt", "spitter_spit"),
+    pictures!("hopper_1", "hopper_2", "hopper_hurt", "hopper_leap"),
+    pictures!("statue_1", "statue_2", "statue_hurt"),
+    pictures!("turtle_1", "turtle_2", "turtle_shell"),
+    pictures!("sheep_1", "sheep_2", "sheep_graze"),
+    pictures!("pigeon_1", "pigeon_2", "pigeon_fly_1", "pigeon_fly_2"),
 ];
 
-/// A ghost's sprites as drawn: two frames of its tail flicking.
-const GHOST: [&[u8]; 2] =
-    [include_bytes!("../assets/entities/ghost_1.png"), include_bytes!("../assets/entities/ghost_2.png")];
+/// The segments of a centipede behind its head: its legs one way, the
+/// other, and hurt.
+const SEGMENTS: &[&[u8]] = pictures!("centipede_segment_1", "centipede_segment_2", "centipede_segment_hurt");
 
-/// A walker's or a fly's sprite (a PNG) in colour `colour` (of [`COLORS`]):
-/// allies' are blue, as bright as the enemies' red, and so on.
+/// A creature's picture (a PNG) in colour `colour` (of [`COLORS`]): what's
+/// drawn in the enemies' red becomes that side's colour, as bright (allies'
+/// blue, and so on); anything else in it (eyes, sparks, stone) stays.
 fn sprite_image(png: &[u8], colour: usize) -> Image {
     let mut image = Image::from_buffer(
         png,
@@ -1428,6 +2337,9 @@ fn sprite_image(png: &[u8], colour: usize) -> Image {
         let luma = |c: [u8; 3]| 0.3 * c[0] as f32 + 0.59 * c[1] as f32 + 0.11 * c[2] as f32;
         let base = luma(COLORS[0]);
         for px in data.as_chunks_mut::<4>().0 {
+            if !reddish([px[0], px[1], px[2]]) {
+                continue;
+            }
             let l = luma([px[0], px[1], px[2]]) / base;
             for (c, to) in px.iter_mut().zip(COLORS[colour]) {
                 *c = (to as f32 * l).min(255.0) as u8;
@@ -1437,64 +2349,10 @@ fn sprite_image(png: &[u8], colour: usize) -> Image {
     image
 }
 
-/// A 32×32 sprite in `color` wherever `inside` says (x right and y down, in
-/// pixels), clear elsewhere.
-fn drawn(color: [u8; 3], inside: impl Fn(f32, f32) -> bool) -> Image {
-    let mut data = Vec::with_capacity(32 * 32 * 4);
-    for y in 0..32 {
-        for x in 0..32 {
-            let on = inside(x as f32 + 0.5, y as f32 + 0.5);
-            data.extend(if on { [color[0], color[1], color[2], 255] } else { [0; 4] });
-        }
-    }
-    let size = Extent3d { width: 32, height: 32, depth_or_array_layers: 1 };
-    let mut image =
-        Image::new(size, TextureDimension::D2, data, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default());
-    image.sampler = ImageSampler::nearest();
-    image
-}
-
-/// Within `w` of the line from `a` to `b`.
-fn on_line(x: f32, y: f32, a: (f32, f32), b: (f32, f32), w: f32) -> bool {
-    let (p, a, b) = (Vec2::new(x, y), Vec2::from(a), Vec2::from(b));
-    let ab = b - a;
-    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-    p.distance(a + ab * t) <= w
-}
-
-/// A centipede's sprite, its `head` or a segment behind, in `color`: its
-/// pair of legs one way (frame 0) or the other (1), or a splat (2, hurt).
-fn centipede_sprite(head: bool, frame: usize, color: [u8; 3]) -> Image {
-    drawn(color, |x, y| {
-        let (dx, dy) = (x - 16.0, y - 16.0);
-        if frame == 2 {
-            // Spattered: a blob with ragged points.
-            let a = dy.atan2(dx);
-            let r = 6.5 + 5.5 * (4.5 * a + 0.7).sin().abs().powf(3.0) + 1.5 * (7.0 * a).cos();
-            return dx.hypot(dy) <= r;
-        }
-        let body = (dx / 9.5).powi(2) + ((dy + if head { 1.0 } else { 0.0 }) / 8.0).powi(2) <= 1.0;
-        // Legs out to each side and down, knees up on one side and down on
-        // the other, then the other way about.
-        let legs = [-1.0f32, 1.0].into_iter().any(|side| {
-            let up = if (side > 0.0) == (frame == 0) { -2.5 } else { 1.5 };
-            let (hip, knee) = ((16.0 + 7.0 * side, 18.0), (16.0 + 12.5 * side, 16.5 + up));
-            let foot = (16.0 + 14.5 * side, 25.0 + up * 0.4);
-            on_line(x, y, hip, knee, 1.1) || on_line(x, y, knee, foot, 0.9)
-        });
-        if !head {
-            return body || legs;
-        }
-        let eyes = [-3.5f32, 3.5].into_iter().any(|ex| Vec2::new(dx - ex, dy + 2.5).length() < 1.7);
-        let feelers = [-1.0f32, 1.0].into_iter().any(|side| {
-            let (root, bend, tip) = ((16.0 + 3.5 * side, 8.5), (16.0 + 7.0 * side, 4.0), (16.0 + 10.5 * side, 2.0));
-            on_line(x, y, root, bend, 0.8) || on_line(x, y, bend, tip, 0.7)
-        });
-        let jaws = [-1.0f32, 1.0].into_iter().any(|side| {
-            on_line(x, y, (16.0 + 4.5 * side, 21.0), (16.0 + 2.0 * side, 26.5), 1.1)
-        });
-        (body && !eyes) || legs || feelers || jaws
-    })
+/// A shade of the enemies' red (which is what's recoloured for the others).
+fn reddish([r, g, b]: [u8; 3]) -> bool {
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    r > 24.0 && g < 0.48 * r && b < 0.52 * r
 }
 
 fn load(
@@ -1513,29 +2371,46 @@ fn load(
         cull_mode: None,
         ..default()
     };
-    // Ghosts as they're drawn, either side (so no telling them apart), red
-    // when hurt.
-    let [one, two] = GHOST.map(|png| images.add(sprite_image(png, 0)));
-    let ghost = [(&one, Color::WHITE), (&two, Color::WHITE), (&one, Color::srgb(1.0, 0.35, 0.35))]
-        .map(|(image, tint)| materials.add(sprite(image.clone(), tint)));
-    let mut look = |image: Image| materials.add(sprite(images.add(image), Color::WHITE));
+    let red = Color::srgb(1.0, 0.35, 0.35);
+    // A species' pictures in a colour; those without one of it hurt get
+    // their first, reddened.
+    let mut frames = |species: Species, pngs: &[&[u8]], colour: usize| -> Vec<Handle<StandardMaterial>> {
+        let pictures: Vec<Handle<Image>> = pngs.iter().map(|png| images.add(sprite_image(png, colour))).collect();
+        let mut looks: Vec<_> = pictures.iter().map(|image| materials.add(sprite(image.clone(), Color::WHITE))).collect();
+        if species.hurt_frame() >= pngs.len() {
+            looks.push(materials.add(sprite(pictures[0].clone(), red)));
+        }
+        looks
+    };
+    // Those that look the same on every side are made once.
+    let plain: Vec<Option<Vec<Handle<StandardMaterial>>>> =
+        Species::ALL.iter().map(|s| (!s.tinted()).then(|| frames(*s, SPRITES[*s as usize], 0))).collect();
     let looks = (0..COLORS.len())
         .map(|colour| {
-            let [walker, fly] = SPRITES.map(|frames| frames.map(|png| look(sprite_image(png, colour))));
-            let head = [0, 1, 2].map(|frame| look(centipede_sprite(true, frame, COLORS[colour])));
-            [walker, fly, head, ghost.clone()]
+            let of = |s: Species| plain[s as usize].clone().unwrap_or_else(|| frames(s, SPRITES[s as usize], colour));
+            Species::ALL.into_iter().map(of).collect()
         })
         .collect();
-    let segment = (0..COLORS.len()).map(|c| [0, 1, 2].map(|frame| look(centipede_sprite(false, frame, COLORS[c])))).collect();
-    let sfx = |name: &str| server.load(format!("sfx/{name}.ogg"));
+    let segment = (0..COLORS.len())
+        .map(|colour| {
+            let looks = frames(Species::Centipede, SEGMENTS, colour);
+            [looks[0].clone(), looks[1].clone(), looks[2].clone()]
+        })
+        .collect();
+    let sfx = |name: String| server.load(format!("sfx/{name}.ogg"));
+    let cries = Species::ALL
+        .iter()
+        .map(|s| {
+            let name = s.name().to_lowercase();
+            [sfx(format!("{name}_target")), sfx(format!("{name}_hurt"))]
+        })
+        .collect();
     commands.insert_resource(CreatureAssets {
-        quad: [1.8, 0.95, 0.9, 1.6].map(|size| meshes.add(Rectangle::new(size, size))),
+        quad: Species::ALL.iter().map(|s| meshes.add(Rectangle::new(s.size(), s.size()))).collect(),
         looks,
         segment,
-        spotted: [sfx("walker_target"), sfx("fly_target")],
-        hurt: [sfx("walker_hurt"), sfx("fly_hurt")],
-        buzz: [sfx("fly_idle"), sfx("fly_pursuit")],
-        gun: sfx("gun_fire"),
+        cries,
+        buzz: [sfx("fly_idle".to_string()), sfx("fly_pursuit".to_string())],
     });
 }
 
@@ -1544,22 +2419,6 @@ pub fn sound_at(handle: &Handle<AudioSource>, pos: Vec3, volume: f32) -> impl Bu
     (
         AudioPlayer::new(handle.clone()),
         PlaybackSettings::DESPAWN.with_spatial(true).with_volume(Volume::Linear(volume)),
-        Transform::from_translation(pos),
-    )
-}
-
-/// A creature of `species` crying out at `pos`: one of `sounds` (walkers',
-/// flies'; centipedes squeak like walkers, ghosts moan like them).
-fn cry(sounds: &[Handle<AudioSource>; 2], species: Species, pos: Vec3, volume: f32) -> impl Bundle {
-    let (k, speed) = match species {
-        Species::Walker => (0, 1.0),
-        Species::Fly => (1, 1.0),
-        Species::Centipede => (0, 1.7),
-        Species::Ghost => (0, 0.7),
-    };
-    (
-        AudioPlayer::new(sounds[k].clone()),
-        PlaybackSettings::DESPAWN.with_spatial(true).with_volume(Volume::Linear(volume)).with_speed(speed),
         Transform::from_translation(pos),
     )
 }
@@ -1586,23 +2445,49 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
         Species::Centipede => brain.segments.iter().map(|s| s.pos - pos).collect(),
         _ => vec![Vec3::ZERO],
     };
+    let lift = Vec3::Y * brain.species.lift();
     let sprites = at
         .iter()
         .enumerate()
         .map(|(i, at)| {
             let look = if i == 0 { &assets.looks[side][k][0] } else { &assets.segment[side][0] };
             let sprite = (CreatureSprite, Mesh3d(assets.quad[k].clone()), MeshMaterial3d(look.clone()));
-            commands.spawn((sprite, Transform::from_translation(*at), ChildOf(entity))).id()
+            commands.spawn((sprite, Transform::from_translation(*at + lift), ChildOf(entity))).id()
         })
         .collect();
     let sound = (brain.species == Species::Fly).then(|| (buzz(commands, assets, entity, false), false));
     let (anim, lod) = (rand(rng, 0.0, 1.0), rng.below(4) as u32);
     let frames = vec![0; at.len()];
-    commands.entity(entity).insert(Creature { brain, sprites, swing: 0.0, frames, anim, lod, saved: 0.0, buzz: sound });
+    let creature = Creature { brain, sprites, swing: 0.0, frames, anim, lod, saved: 0.0, buzz: sound, flip: false };
+    commands.entity(entity).insert(creature);
     entity
 }
 
-/// Scatter the enemies through a newly generated world, away from the start.
+/// What an armed enemy carries: mostly a pistol or javelins, sometimes
+/// something worse.
+fn arms(rng: &mut Rng) -> Weapon {
+    const ODDS: [(Weapon, usize); 7] = [
+        (Weapon::Gun, 30),
+        (Weapon::Javelin, 22),
+        (Weapon::Smg, 14),
+        (Weapon::Shotgun, 14),
+        (Weapon::Grenade, 8),
+        (Weapon::Rocket, 7),
+        (Weapon::Rail, 5),
+    ];
+    let mut k = rng.below(ODDS.iter().map(|o| o.1).sum());
+    for (weapon, odds) in ODDS {
+        if k < odds {
+            return weapon;
+        }
+        k -= odds;
+    }
+    Weapon::Gun
+}
+
+/// Scatter the creatures through a newly generated world: the enemies away
+/// from the start, the wildlife anywhere (sheep and pigeons in little
+/// flocks).
 fn populate(
     mut commands: Commands,
     current: Res<CurrentWorld>,
@@ -1615,23 +2500,25 @@ fn populate(
     if cells.is_empty() {
         return;
     }
+    let anywhere: Vec<u32> = (0..current.cell_count() as u32).collect();
     let rng = &mut rng.0;
     let s = &*settings;
-    let kinds = [(Species::Walker, s.walkers), (Species::Fly, s.flies), (Species::Centipede, s.centipedes)];
-    for (species, count) in kinds.into_iter().chain([(Species::Ghost, s.ghosts)]) {
-        for _ in 0..count {
-            let c = cells[rng.below(cells.len())];
-            let jitter = Vec3::new(rand(rng, -0.8, 0.8), 0.0, rand(rng, -0.8, 0.8));
+    for species in Species::ALL {
+        // Where the flock is, for those that go about in one.
+        let flock = if matches!(species, Species::Sheep | Species::Pigeon) { 4 } else { 1 };
+        let mut home = 0;
+        for k in 0..s.count[species as usize] {
+            let cells = if species.fights() { &cells } else { &anywhere };
+            if k % flock == 0 {
+                home = cells[rng.below(cells.len())];
+            }
+            let jitter = Vec3::new(rand(rng, -0.8, 0.8), 0.0, rand(rng, -0.8, 0.8)) * if flock > 1 { 1.6 } else { 1.0 };
             let pos = match species {
-                Species::Fly => current.cell_eye(c) + Vec3::Y * rand(rng, 0.0, 1.0),
-                _ => current.cell_eye(c) - Vec3::Y * player::EYE,
+                Species::Fly => current.cell_eye(home) + Vec3::Y * rand(rng, 0.0, 1.0),
+                _ => current.cell_eye(home) - Vec3::Y * player::EYE,
             };
             // Some armed (ghosts all are, with their own).
-            let weapon = match rand(rng, 0.0, 1.0) < s.armed {
-                true if rng.below(2) == 0 => Weapon::Gun,
-                true => Weapon::Javelin,
-                false => Weapon::Empty,
-            };
+            let weapon = if rand(rng, 0.0, 1.0) < s.armed { arms(rng) } else { Weapon::Empty };
             let brain = Brain::new(species, pos + jitter, s.toughness, rng).with_weapon(weapon);
             spawn(&mut commands, &assets, brain.with_length(s.centipede_length as usize), rng);
         }
@@ -1651,6 +2538,7 @@ fn think(
     mut rng: ResMut<CreatureRng>,
     assets: Res<CreatureAssets>,
     mut attacks: ResMut<Attacks>,
+    (mut sfx, player_settings): (ResMut<Sfx>, Res<PlayerSettings>),
     balls: Query<&Ball>,
     mut creatures: Query<(Entity, &mut Creature, &mut Transform)>,
     mut frame: Local<u32>,
@@ -1662,6 +2550,9 @@ fn think(
     *frame = frame.wrapping_add(1);
     let dt = time.delta_secs().min(0.05);
     let mut senses = Senses::new(&mut world, &current, &player, tracker.cell);
+    // What the player's looking at: a little more than what's on the screen.
+    let (eye, dir) = player.sight();
+    senses.watch = Some((eye, dir, (player_settings.fov.to_radians() * 0.68).cos()));
     let living = creatures.iter().filter(|(_, c, _)| c.brain.alive());
     senses.targets.extend(living.map(|(e, c, _)| c.brain.target(Who::Creature(e))));
     for (entity, mut c, mut tf) in &mut creatures {
@@ -1679,7 +2570,10 @@ fn think(
         let out = c.brain.think(&mut senses, &settings, &mut rng.0, step);
         let pos = c.brain.body.pos;
         if out.spotted {
-            commands.spawn(cry(&assets.spotted, c.brain.species, pos, 0.9));
+            commands.spawn(sound_at(&assets.cries[c.brain.species as usize][0], pos, 0.9));
+        }
+        if let Some(sound) = out.sound {
+            sfx.at(sound, pos);
         }
         if let Some(attack) = out.attack {
             if matches!(attack, Attack::Melee { .. }) {
@@ -1740,8 +2634,9 @@ fn think(
 
 /// This frame's attacks, now that everyone has moved: blows land, shots fly
 /// (and stop at the first one not on the shooter's side they meet, or a
-/// wall), javelins and energy balls are thrown, and balls called back.
-#[allow(clippy::too_many_arguments)]
+/// wall), javelins, energy balls, rockets, grenades and globs are sent off,
+/// balls are called back, and bombers go off.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn attack(
     mut commands: Commands,
     mut attacks: ResMut<Attacks>,
@@ -1750,9 +2645,9 @@ fn attack(
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Cubes>,
-    assets: Res<CreatureAssets>,
-    look: Option<Res<JavelinLook>>,
-    energy_assets: Option<Res<EnergyAssets>>,
+    (assets, settings): (Res<CreatureAssets>, Res<EnemySettings>),
+    (look, energy_assets, shell_assets): (Option<Res<JavelinLook>>, Option<Res<EnergyAssets>>, Option<Res<ShellAssets>>),
+    (mut blasts, mut sfx, mut rng): (ResMut<Blasts>, ResMut<Sfx>, ResMut<CreatureRng>),
     mut balls: Query<&mut Ball>,
     mut creatures: Query<(Entity, &mut Creature)>,
 ) {
@@ -1765,47 +2660,106 @@ fn attack(
             c.brain.hitboxes(Who::Creature(e), &mut boxes);
         }
     }
+    // Those hit this frame: whom (and where, of a centipede), how hard, by
+    // whom, and how they're thrown.
+    let mut hits: Vec<((Who, usize), f32, Entity, Vec3)> = Vec::new();
     let mut push = Vec3::ZERO;
     for (by, side, attack) in std::mem::take(&mut attacks.0) {
-        let (hit, damage, shove) = match attack {
-            Attack::Melee { who, damage, push } => ((who, 0), damage, Some(push)),
-            Attack::Shot { from, dir, damage } => {
-                commands.spawn(sound_at(&assets.gun, from, 0.55));
+        let owner = |damage: f32| Owner { by: Who::Creature(by), side, damage };
+        match attack {
+            Attack::Melee { who, damage, push: shove } => {
+                if who == Who::Player {
+                    push += shove;
+                }
+                hits.push(((who, 0), damage, by, shove * 3.0));
+            }
+            Attack::Ram { who, damage, throw } => hits.push(((who, 0), damage, by, throw)),
+            Attack::Shot { from, dir, damage, weapon } => {
+                let (sound, pellets, spread) = match weapon {
+                    Weapon::Shotgun => (Sound::ShotgunFire, SHOTGUN.4, SHOTGUN.2),
+                    Weapon::Smg => (Sound::SmgFire, 1, 0.0),
+                    Weapon::Rail => (Sound::RailFire, 1, 0.0),
+                    _ => (Sound::GunFire, 1, 0.0),
+                };
+                sfx.cue(sound, Some(from), 0.9, 1.0);
                 let by_side = (side, Who::Creature(by));
-                let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
-                effects.tracer(from, end);
-                let Some(h) = hit else { continue };
-                ((h.who, h.part), damage, None)
+                for _ in 0..pellets {
+                    let dir = combat::scatter(dir, spread, &mut rng.0);
+                    if weapon == Weapon::Rail {
+                        let (end, through) = combat::shoot_through(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
+                        effects.beam(from, end);
+                        hits.extend(through.into_iter().map(|h| ((h.who, h.part), damage, by, Vec3::ZERO)));
+                    } else {
+                        let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
+                        effects.tracer(from, end);
+                        hits.extend(hit.map(|h| ((h.who, h.part), damage, by, Vec3::ZERO)));
+                    }
+                }
             }
             Attack::Throw { throw, damage } => {
                 if let Some(look) = &look {
-                    javelin::launch(&mut commands, look, throw, Owner { by: Who::Creature(by), side, damage });
+                    javelin::launch(&mut commands, look, throw, owner(damage));
+                    sfx.at(Sound::JavelinThrow, throw.origin);
                 }
-                continue;
             }
             Attack::Ball { from, vel, damage } => {
                 if let Some(assets) = &energy_assets {
-                    energy::launch(&mut commands, assets, from, vel, Owner { by: Who::Creature(by), side, damage });
+                    energy::launch(&mut commands, assets, from, vel, owner(damage));
+                    sfx.at(Sound::EnergyThrow, from);
                 }
-                continue;
+            }
+            Attack::Shell { kind, from, vel, damage } => {
+                if let Some(assets) = &shell_assets {
+                    explosives::launch(&mut commands, assets, kind, from, vel, owner(damage));
+                    match kind {
+                        ShellKind::Rocket => sfx.at(Sound::RocketFire, from),
+                        ShellKind::Grenade => sfx.at(Sound::GrenadeFire, from),
+                        ShellKind::Glob => {}
+                    }
+                }
             }
             Attack::Recall => {
                 for mut ball in balls.iter_mut().filter(|b| b.owned_by(Who::Creature(by))) {
                     ball.call_back();
                 }
-                continue;
             }
-        };
-        match hit {
-            (Who::Player, _) => {
+            Attack::Burst => {
+                // Where it stood: everyone near, its own kind too (but an
+                // ally's spares the player's side).
+                let Ok((_, c)) = creatures.get(by) else { continue };
+                let strength = if side.against_player() { settings.strength } else { 1.0 };
+                blasts.0.push(Blast {
+                    at: c.brain.body.pos - Vec3::Y * 0.3,
+                    radius: BOMB.0,
+                    damage: BOMB.1 * strength,
+                    push: BOMB.2,
+                    by: Who::Creature(by),
+                    spares: (side == Side::Ally).then_some(Side::Ally),
+                    splat: false,
+                });
+            }
+        }
+    }
+    for ((who, part), damage, by, throw) in hits {
+        match who {
+            Who::Player => {
                 combat.hurt(damage);
-                push += shove.unwrap_or(Vec3::ZERO);
+                if throw.y > 0.0 {
+                    player.launch(throw);
+                }
+                // (A blow, not a shot.)
+                if throw != Vec3::ZERO {
+                    sfx.cue(Sound::Punch, None, if throw.y > 0.0 { 1.3 } else { 1.0 }, 1.0);
+                }
             }
-            (Who::Creature(e), part) => {
+            Who::Creature(e) => {
                 if let Ok((_, mut c)) = creatures.get_mut(e) {
                     let b = &mut c.brain;
                     b.wound(part, damage, Who::Creature(by));
-                    b.body.vel += shove.unwrap_or(Vec3::ZERO) * 3.0;
+                    match throw.y > 0.0 {
+                        true => b.body.launch(throw),
+                        false => b.body.vel += throw,
+                    }
                     commands.spawn(assets.hurt_sound(b.species, b.body.pos));
                 }
             }
@@ -1857,8 +2811,51 @@ pub fn split_centipedes(
     }
 }
 
+/// Which of its pictures a creature shows (see [`Species::frames`]): its
+/// two of moving, going or not; hurt (or dead, or stunned); or what it's up
+/// to.
+fn frame(b: &Brain, anim: f32, moving: bool) -> usize {
+    let hurt = b.species.hurt_frame();
+    if b.hurt > 0.0 || !b.alive() {
+        return hurt;
+    }
+    let step = |rate: f32| (anim * rate) as usize % 2;
+    let going = |rate: f32| if moving { step(rate) } else { 0 };
+    match (b.species, b.act) {
+        (Species::Walker, _) => going(4.5),
+        // The tail flicking.
+        (Species::Ghost, _) => step(3.0),
+        (Species::Fly, _) => step(9.0),
+        (Species::Centipede, _) => 0,
+        (Species::Brute, Act::Charge(..)) => 3,
+        // Stamping.
+        (Species::Brute, Act::WindUp(_)) => step(11.0),
+        (Species::Brute, Act::Stunned(_)) => hurt,
+        (Species::Brute, _) => going(3.0),
+        // Flashing as the fuse burns.
+        (Species::Bomber, Act::Fuse(_)) => [3, 0][step(16.0)],
+        (Species::Bomber, _) => going(9.0),
+        (Species::Spitter, _) if b.pose > 0.3 => 3,
+        (Species::Spitter, _) => step(1.6),
+        (Species::Hopper, Act::Leap) => 3,
+        (Species::Hopper, Act::Crouch(_)) => 1,
+        (Species::Hopper, _) => 0,
+        // Reaching out, close to (as it was when last no one looked).
+        (Species::Statue, _) => (b.pose > 0.5) as usize,
+        (Species::Turtle, Act::Shell(_)) => 2,
+        (Species::Turtle, _) => going(3.0),
+        (Species::Sheep, _) if moving => step(6.0),
+        (Species::Sheep, _) => [0, 2][(b.pose > 0.5) as usize],
+        (Species::Pigeon, _) if b.body.mode == MoveMode::Fly => 2 + step(12.0),
+        (Species::Pigeon, _) if moving => step(8.0),
+        // Pecking.
+        (Species::Pigeon, _) => (b.pose > 0.5 && step(2.5) == 1) as usize,
+    }
+}
+
 /// Sprites: face the camera, flap or step, flinch, splat; a centipede's
-/// where its segments are, their legs going.
+/// where its segments are, their legs going; those drawn side-on turned the
+/// way they're going.
 fn animate(
     mut commands: Commands,
     time: Res<Time>,
@@ -1893,7 +2890,7 @@ fn animate(
                     (false, false) => 0,
                 };
                 if frame != c.frames[k] {
-                    let looks = if k == 0 { &assets.looks[side][2] } else { &assets.segment[side] };
+                    let looks = if k == 0 { &assets.looks[side][Species::Centipede as usize][..] } else { &assets.segment[side][..] };
                     material.0 = looks[frame].clone();
                     c.frames[k] = frame;
                 }
@@ -1903,29 +2900,36 @@ fn animate(
             continue;
         }
         let Some(Ok((mut tf, mut material))) = c.sprites.first().map(|s| sprites.get_mut(*s)) else { continue };
-        let flinch = b.hurt > 0.0 || !b.alive();
-        let splat = (!b.alive()).then(|| 1.0 + 0.6 * (1.0 - b.dying / 0.6).clamp(0.0, 1.0));
-        let frame = match (flinch, species) {
-            (true, _) => 2,
-            (false, Species::Walker) if moving => (c.anim * 4.5) as usize % 2,
-            (false, Species::Walker) => 0,
-            // The tail flicking.
-            (false, Species::Ghost) => (c.anim * 3.0) as usize % 2,
-            (false, _) => (c.anim * 9.0) as usize % 2,
-        };
+        let frame = frame(b, c.anim, moving);
         if frame != c.frames[0] {
             material.0 = assets.looks[side][species as usize][frame].clone();
             c.frames[0] = frame;
         }
         tf.rotation = match species {
-            Species::Walker | Species::Ghost => Quat::from_rotation_y(yaw),
-            _ => camera.rotation,
+            Species::Fly => camera.rotation,
+            _ => Quat::from_rotation_y(yaw),
         };
-        tf.scale = Vec3::splat(splat.unwrap_or(1.0));
-        // Ghosts float.
-        if species == Species::Ghost {
-            tf.translation.y = 0.06 * (2.2 * c.anim).sin();
+        // Splatting when killed; a bomber swelling as its fuse burns.
+        let size = match (b.alive(), b.act) {
+            (false, _) => 1.0 + 0.6 * (1.0 - b.dying / 0.6).clamp(0.0, 1.0),
+            (true, Act::Fuse(left)) => 1.0 + 0.3 * (1.0 - left / FUSE.1) + 0.06 * (40.0 * c.anim).sin(),
+            _ => 1.0,
+        };
+        // Drawn facing right: turned about when it's going left, as seen
+        // from here (and left alone going towards or away).
+        if species.side_on() {
+            let across = (Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z).dot(camera.rotation * Vec3::X);
+            if across.abs() > 0.25 {
+                c.flip = across < 0.0;
+            }
         }
+        tf.scale = Vec3::new(if c.flip { -size } else { size }, size, size);
+        tf.translation.y = species.lift()
+            + match species {
+                // Ghosts float.
+                Species::Ghost => 0.06 * (2.2 * c.anim).sin(),
+                _ => 0.0,
+            };
     }
 }
 
@@ -2118,7 +3122,8 @@ mod tests {
     fn creature_at(current: &CurrentWorld, cell: u32, side: Side, id: u32) -> Target {
         let p = standing(current, cell);
         let who = Who::Creature(Entity::from_raw_u32(id).unwrap());
-        Target { who, side, pos: p.pos, head: p.eye(), vel: Vec3::ZERO, cell: Some(cell) }
+        let (pos, head) = (p.pos, p.eye());
+        Target { who, side, pos, head, vel: Vec3::ZERO, cell: Some(cell), species: Some(Species::Walker), afraid: false }
     }
 
     #[test]

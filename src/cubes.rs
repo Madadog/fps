@@ -2,15 +2,24 @@
 //! [`crate::physics`]. Each frame, once the player and the creatures have
 //! moved, the cubes get shoved by whoever walked into them and weighed down
 //! by whoever stands on them, take a step, and tell the collision world
-//! where they are now, so that characters and rays meet them.
+//! where they are now, so that characters and rays meet them. Vehicles are
+//! solid to them; the gravity gun ([`crate::gravity`]) carries them about
+//! and freezes them in place (they go pale, like ice).
 
 use bevy::prelude::*;
 
 use crate::collision::{CollisionWorld, Obb};
 use crate::enemies::{Creature, CreatureSet};
+use crate::gravity::Grip;
 use crate::physics::{self, Body, CHARACTER_MASS, Character, PUSH_FORCE, Solver};
-use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
+use crate::player::{GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIUS};
+use crate::sfx::{Sfx, Sound};
+use crate::vehicles::Driving;
 use crate::{CurrentWorld, GameState, MazeEntity};
+
+/// A cube whose speed changes by more than this in a frame (m/s) has hit
+/// something hard enough to hear.
+const THUD: f32 = 4.5;
 
 /// Light wooden crates (kg/m³): a 1 m cube weighs 30 kg.
 pub const DENSITY: f32 = 30.0;
@@ -22,6 +31,8 @@ pub struct Cube(pub Body);
 pub struct CubeAssets {
     mesh: Handle<Mesh>,
     material: Handle<StandardMaterial>,
+    /// Frozen in place.
+    frozen: Handle<StandardMaterial>,
 }
 
 /// The simulation, kept between frames.
@@ -50,6 +61,11 @@ impl Cubes {
     pub fn entity(&self, body: u32) -> Option<Entity> {
         self.order.get(body as usize).copied()
     }
+
+    /// Which of [`CollisionWorld::boxes`] the cube `entity` is.
+    pub fn index(&self, entity: Entity) -> Option<u32> {
+        self.order.iter().position(|e| *e == entity).map(|k| k as u32)
+    }
 }
 
 /// `tf` (in the world) as seen from the cube at `obb`, for something stuck
@@ -76,19 +92,23 @@ impl Plugin for CubePlugin {
 
 fn load(
     mut commands: Commands,
+    server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
 ) {
-    let side = crate::textures::crate_side(&mut images);
+    let side = crate::textures::tile(&server, "crate");
+    let wood = |tint: Color, glow: LinearRgba| StandardMaterial {
+        base_color: tint,
+        base_color_texture: Some(side.clone()),
+        perceptual_roughness: 0.85,
+        reflectance: 0.25,
+        emissive: glow,
+        ..default()
+    };
     commands.insert_resource(CubeAssets {
         mesh: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        material: materials.add(StandardMaterial {
-            base_color_texture: Some(side),
-            perceptual_roughness: 0.85,
-            reflectance: 0.25,
-            ..default()
-        }),
+        material: materials.add(wood(Color::WHITE, LinearRgba::BLACK)),
+        frozen: materials.add(wood(Color::srgb(0.62, 0.82, 1.0), LinearRgba::rgb(0.02, 0.05, 0.09))),
     });
 }
 
@@ -120,8 +140,9 @@ fn simulate(
     creatures: Query<&Creature>,
     mut world: ResMut<CollisionWorld>,
     mut state: ResMut<Cubes>,
-    mut cubes: Query<(Entity, &mut Cube, &mut Transform)>,
-    driving: Res<crate::vehicles::Driving>,
+    mut cubes: Query<(Entity, &mut Cube, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    (driving, grip, assets): (Res<Driving>, Res<Grip>, Option<Res<CubeAssets>>),
+    mut sfx: ResMut<Sfx>,
 ) {
     if !game.playing() {
         return;
@@ -129,7 +150,7 @@ fn simulate(
     let dt = time.delta_secs().min(0.05);
     let Cubes { solver, order, kicks } = &mut *state;
     let ids: Vec<Entity> = cubes.iter().map(|(e, ..)| e).collect();
-    let mut bodies: Vec<Body> = cubes.iter().map(|(_, c, _)| c.0.clone()).collect();
+    let mut bodies: Vec<Body> = cubes.iter().map(|(_, c, ..)| c.0.clone()).collect();
     // Touches and knocks name last frame's boxes.
     let index: Vec<Option<usize>> = order.iter().map(|e| ids.iter().position(|id| id == e)).collect();
     let find = |k: u32| index.get(k as usize).copied().flatten();
@@ -154,16 +175,31 @@ fn simulate(
     }
     // The vehicles are solid to them too.
     solver.solids.clone_from(&driving.boxes);
+    let before: Vec<Vec3> = bodies.iter().map(|b| b.vel).collect();
     solver.step(&mut bodies, &mut world, &chars, dt);
+    // Those that hit something hard: a thud, deeper for the bigger ones.
+    // (Not the one the gravity gun is pulling about.)
+    for ((body, was), id) in bodies.iter().zip(before).zip(&ids) {
+        let knock = (body.vel - was + Vec3::Y * (GRAVITY * dt)).length();
+        if knock > THUD && was.length() > 2.5 && !body.frozen && grip.held() != Some(*id) {
+            let size = body.half.max_element() * 2.0;
+            sfx.cue(Sound::Thud, Some(body.pos), (knock / 14.0).clamp(0.25, 1.2), (1.1 / size.sqrt()).clamp(0.6, 1.6));
+        }
+    }
 
     let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
     world.boxes.clear();
     order.clear();
     for (id, body) in ids.into_iter().zip(bodies) {
-        let Ok((_, mut cube, mut tf)) = cubes.get_mut(id) else { continue };
+        let Ok((_, mut cube, mut tf, mut material)) = cubes.get_mut(id) else { continue };
         if body.pos.y < limit {
             commands.entity(id).despawn();
             continue;
+        }
+        if let Some(assets) = &assets
+            && (material.0 == assets.frozen) != body.frozen
+        {
+            material.0 = if body.frozen { assets.frozen.clone() } else { assets.material.clone() };
         }
         tf.translation = body.pos;
         tf.rotation = body.rot;

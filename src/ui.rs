@@ -8,10 +8,11 @@ use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{DashMode, MoveMode, Player};
 use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
-use crate::combat::{Combat, Weapon};
+use crate::combat::{Arsenal, Combat, Weapon};
 use crate::cubes::DENSITY;
-use crate::enemies::{EnemySettings, Side};
+use crate::enemies::{EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
+use crate::gravity::Grip;
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
@@ -31,7 +32,7 @@ pub fn ui(
     current: Option<Res<CurrentWorld>>,
     mut player: ResMut<Player>,
     tracker: Res<CellTracker>,
-    combat: Res<Combat>,
+    (combat, arsenal, grip): (Res<Combat>, Res<Arsenal>, Res<Grip>),
     energy: Res<PlayerEnergy>,
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
@@ -44,14 +45,16 @@ pub fn ui(
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
-    let e = &*enemy_settings;
-    let creatures = Spawnable::ALL.iter().filter(|k| k.species().is_some()).map(|k| spawn.counts[*k as usize]).sum::<usize>();
-    let fighting = e.walkers + e.flies + e.centipedes + e.ghosts > 0 || creatures > 0;
+    let creatures = Spawnable::ALL.iter().filter(|k| k.species().is_some()).map(|k| spawn.counts[k.index()]).sum::<usize>();
+    let fighting = enemy_settings.fighters() > 0 || creatures > 0;
     let armed = fighting.then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
     if current.is_some() {
         let balls = (energy.reserve.balls, energy.reserve.out);
-        weapon_bar(ctx, player_settings.weapon, combat.since_switch, balls);
+        weapon_bar(ctx, &player_settings, &combat, &arsenal, balls);
+    }
+    if game.playing() && player_settings.weapon == Weapon::Gravity && driving.kind.is_none() {
+        gravity_hud(ctx, grip.holding());
     }
     if underwater.0 {
         // Behind everything else egui draws: over the world, under the HUD.
@@ -163,11 +166,33 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool) {
         });
 }
 
-/// What's in hand, bottom right, with the key for each: bright for a
-/// moment after a change, then faint. Energy balls in hand, how many are
-/// going round (and how many are out).
-fn weapon_bar(ctx: &egui::Context, weapon: Weapon, since_switch: f32, (balls, out): (u32, u32)) {
-    let fade = 1.0 - 0.6 * ((since_switch - 1.5) / 0.6).clamp(0.0, 1.0);
+/// The gravity gun in hand: what its buttons do, with something held and
+/// without.
+fn gravity_hud(ctx: &egui::Context, holding: bool) {
+    let help = match holding {
+        true => "Left click throw · right click put down · wheel nearer / further · T + mouse turn · G square up · X freeze in place",
+        false => "Right click pick up a crate · left click shove what's ahead · X freeze or free the crate under the crosshair",
+    };
+    egui::Area::new(egui::Id::new("gravity"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -54.0])
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            panel_frame().show(ui, |ui| {
+                let help = egui::RichText::new(help).small().color(egui::Color32::from_gray(200));
+                ui.add(egui::Label::new(help).extend());
+            });
+        });
+}
+
+/// What's in hand, bottom right, with the key for each and how many rounds
+/// are left for those that use them: bright for a moment after a change,
+/// then faint. Energy balls in hand, how many are going round (and how many
+/// are out). Above it, for a moment, what was just picked up or has run out.
+fn weapon_bar(ctx: &egui::Context, settings: &crate::PlayerSettings, combat: &Combat, arsenal: &Arsenal, (balls, out): (u32, u32)) {
+    let weapon = settings.weapon;
+    let fade = 1.0 - 0.6 * ((combat.since_switch.min(combat.since_shot) - 1.5) / 0.6).clamp(0.0, 1.0);
+    let gold = egui::Color32::from_rgb(255, 215, 119);
     egui::Area::new(egui::Id::new("weapons"))
         .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0])
         .interactable(false)
@@ -175,23 +200,38 @@ fn weapon_bar(ctx: &egui::Context, weapon: Weapon, since_switch: f32, (balls, ou
         .show(ctx, |ui| {
             ui.set_opacity(fade);
             panel_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.set_max_width((ctx.content_rect().width() - 40.0).max(200.0));
+                ui.horizontal_wrapped(|ui| {
                     for (k, w) in Weapon::ALL.into_iter().enumerate() {
-                        let name = format!("{} {}", k + 1, w.name());
-                        let name = match w {
-                            Weapon::Energy if w == weapon && out > 0 => format!("{name}  {balls} (+{out} out)"),
-                            Weapon::Energy if w == weapon => format!("{name}  {balls}"),
-                            _ => name,
+                        let key = (k + 1) % 10;
+                        let left = arsenal.left(w).filter(|_| !settings.unlimited_ammo);
+                        let name = match (w, left) {
+                            (Weapon::Energy, _) if w == weapon && out > 0 => format!("{key} {}  {balls} (+{out} out)", w.short()),
+                            (Weapon::Energy, _) if w == weapon => format!("{key} {}  {balls}", w.short()),
+                            (_, Some(left)) => format!("{key} {} {left}", w.short()),
+                            _ => format!("{key} {}", w.short()),
                         };
                         let text = egui::RichText::new(name).monospace();
-                        let text = match w == weapon {
-                            true => text.color(egui::Color32::from_rgb(255, 215, 119)).strong(),
-                            false => text.color(egui::Color32::from_gray(130)),
+                        let text = match (w == weapon, left) {
+                            (true, Some(0)) => text.color(egui::Color32::from_rgb(255, 110, 90)).strong(),
+                            (true, _) => text.color(gold).strong(),
+                            (false, Some(0)) => text.color(egui::Color32::from_rgb(150, 80, 70)),
+                            (false, _) => text.color(egui::Color32::from_gray(130)),
                         };
                         ui.label(text);
                     }
                 });
             });
+        });
+    // What was just picked up, or has run out, over it.
+    let Some((note, left)) = &arsenal.note else { return };
+    egui::Area::new(egui::Id::new("ammo_note"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -48.0])
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            ui.set_opacity((left / 0.4).min(1.0));
+            panel_frame().show(ui, |ui| ui.label(egui::RichText::new(note).monospace().strong().color(gold)));
         });
 }
 
@@ -274,9 +314,9 @@ fn hud(
                              Space jump / up · Ctrl or C walk slowly / down (fly, swimming)\n\
                              Surfboard on: Ctrl rides it · jump twice to dash\n\
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
-                             1-4 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\
-                             call back energy balls · Q spawn menu · right click (or hold it) otherwise: spawn again\n\
-                             E get in / out of a vehicle · M 3D models · R new world · Esc menu · F1 hide help",
+                             1-9, 0 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\
+                             call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it)\n\
+                             Q spawn menu · E get in / out of a vehicle · M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
                         .small(),
@@ -314,64 +354,77 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
-            ui.set_width(270.0);
+            ui.set_width(300.0);
             ui.label(egui::RichText::new("Click to put it where the crosshair points.").small().weak());
+            // Three to a row, under what they are; the first nine have keys.
+            let mut pick = |ui: &mut egui::Ui, title: &str, kinds: &[Spawnable]| {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(title).small().strong());
+                egui::Grid::new(title).num_columns(3).spacing([4.0, 4.0]).show(ui, |ui| {
+                    for (n, kind) in kinds.iter().enumerate() {
+                        let key = kind.index() + 1;
+                        let name = if key <= 9 { format!("{key} {}", kind.name()) } else { kind.name().to_string() };
+                        let button = ui.add_sized([96.0, 24.0], egui::Button::new(name).selected(s.chosen == *kind));
+                        let button = button.on_hover_text(kind.about());
+                        if button.hovered() {
+                            s.hover = Some(*kind);
+                        }
+                        if button.clicked() {
+                            s.chosen = *kind;
+                            s.request = Some(*kind);
+                        }
+                        if n % 3 == 2 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            };
+            let of = |keep: fn(&Spawnable) -> bool| Spawnable::ALL.into_iter().filter(keep).collect::<Vec<_>>();
+            pick(ui, "Things", &[Spawnable::Cube]);
+            pick(ui, "Creatures", &of(|k| k.species().is_some_and(|s| s.fights())));
+            pick(ui, "Wildlife", &of(|k| k.species().is_some_and(|s| !s.fights())));
+            pick(ui, "Vehicles", &of(|k| k.vehicle().is_some()));
             ui.add_space(4.0);
-            for (k, kind) in Spawnable::ALL.into_iter().enumerate() {
-                let text = egui::RichText::new(format!("{}   {}", k + 1, kind.name())).strong();
-                let button = ui.add_sized([270.0, 28.0], egui::Button::new(text).selected(s.chosen == kind));
-                if button.hovered() {
-                    s.hover = Some(kind);
-                }
-                if button.clicked() {
-                    s.chosen = kind;
-                    s.request = Some(kind);
-                }
-                ui.label(egui::RichText::new(kind.about()).small().weak());
-                match kind {
-                    Spawnable::Cube => {
-                        ui.horizontal(|ui| {
-                            ui.label("Size");
-                            ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
-                            ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
-                        });
-                    }
-                    Spawnable::Centipede => {
-                        ui.horizontal(|ui| {
-                            ui.label("Segments");
-                            ui.add(egui::Slider::new(&mut s.length, 1..=30));
-                        });
-                    }
-                    _ => {}
-                }
-                ui.add_space(6.0);
-            }
+            let shown = s.hover.unwrap_or(s.chosen);
+            ui.label(egui::RichText::new(format!("{}: {}", shown.name(), shown.about())).small());
             ui.separator();
-            egui::Grid::new("spawn_creatures").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("spawn_options").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Cube size");
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
+                    ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
+                });
+                ui.end_row();
+                ui.label("Segments");
+                ui.add(egui::Slider::new(&mut s.length, 1..=30).text("of a centipede"));
+                ui.end_row();
                 ui.label("Side");
                 ui.horizontal(|ui| {
                     for side in Side::ALL {
                         let tip = match side {
                             Side::Enemy => "Goes after you and your allies",
                             Side::Ally => "Goes after the enemies, and keeps near you when there are none about",
-                            Side::None => "In a colour of its own: goes after anyone, you, enemies, allies and the rest",
+                            _ => "In a colour of its own: goes after anyone, you, enemies, allies and the rest",
                         };
                         ui.selectable_value(&mut s.side, side, side.name()).on_hover_text(tip);
                     }
                 });
                 ui.end_row();
                 ui.label("Carrying");
-                ui.horizontal(|ui| {
-                    for w in Weapon::ALL {
-                        ui.selectable_value(&mut s.weapon, w, w.name());
-                    }
-                });
+                egui::ComboBox::from_id_salt("carrying").selected_text(if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() }).show_ui(
+                    ui,
+                    |ui| {
+                        for w in Weapon::ALL.into_iter().filter(|w| *w != Weapon::Gravity) {
+                            ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
+                        }
+                    },
+                );
                 ui.end_row();
             });
             ui.label(
                 egui::RichText::new(
                     "Walkers, flies and ghosts carry it, and keep their distance to shoot or throw (ghosts carry energy \
-                     balls if nothing's picked); centipedes only bite.",
+                     balls if nothing's picked); the rest fight as they're made. Wildlife is on nobody's side.",
                 )
                 .small()
                 .weak(),
@@ -666,16 +719,24 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         });
     });
     egui::CollapsingHeader::new("Weapons").default_open(false).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("In hand");
             for w in Weapon::ALL {
-                ui.selectable_value(&mut p.weapon, w, w.name());
+                ui.selectable_value(&mut p.weapon, w, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about()));
             }
-            ui.label(egui::RichText::new("(the scroll wheel changes it)").small().weak());
         });
+        ui.label(egui::RichText::new("(the scroll wheel and the number keys change it)").small().weak());
         ui.add_space(4.0);
         egui::Grid::new("weapon_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label(egui::RichText::new("Gun").strong());
+            ui.label(egui::RichText::new("Ammunition").strong());
+            ui.end_row();
+            row(ui, "", |ui| {
+                ui.checkbox(&mut p.unlimited_ammo, "Never runs out");
+            });
+            row(ui, "Boxes", |ui| {
+                ui.add(egui::Slider::new(&mut p.pickups, 0..=100).text("of it and of health, in the next world"));
+            });
+            ui.label(egui::RichText::new("Pistol").strong());
             ui.end_row();
             row(ui, "Damage", |ui| {
                 ui.add(egui::Slider::new(&mut p.gun_damage, 5.0..=100.0).text("per shot"));
@@ -717,6 +778,32 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Damage", |ui| {
                 ui.add(egui::Slider::new(&mut p.energy_damage, 5.0..=200.0).text("per ball"));
             });
+            ui.label(egui::RichText::new("Shotgun, machine gun, railgun").strong());
+            ui.end_row();
+            row(ui, "Shotgun", |ui| {
+                let pellets = format!("for each of its {} pellets", crate::combat::PELLETS);
+                ui.add(egui::Slider::new(&mut p.shotgun_damage, 1.0..=40.0).text(pellets));
+            });
+            row(ui, "Machine gun", |ui| {
+                ui.add(egui::Slider::new(&mut p.smg_damage, 1.0..=40.0).text("per bullet"));
+            });
+            row(ui, "Railgun", |ui| {
+                ui.add(egui::Slider::new(&mut p.rail_damage, 20.0..=500.0).text("for each one in line"));
+            });
+            ui.label(egui::RichText::new("Rockets and grenades").strong());
+            ui.end_row();
+            row(ui, "Rocket", |ui| {
+                ui.add(egui::Slider::new(&mut p.rocket_damage, 10.0..=400.0).text("at the middle of its blast"));
+            });
+            row(ui, "Grenade", |ui| {
+                ui.add(egui::Slider::new(&mut p.grenade_damage, 10.0..=400.0).text("at the middle of its blast"));
+            });
+            row(ui, "Blast", |ui| {
+                ui.add(egui::Slider::new(&mut p.blast_push, 0.0..=40.0).suffix(" m/s").text("throws what's by it"));
+            });
+            row(ui, "Your own", |ui| {
+                ui.add(egui::Slider::new(&mut p.self_damage, 0.0..=1.0).text("of the hurt, to you").fixed_decimals(2));
+            });
         });
         ui.label(
             egui::RichText::new(
@@ -726,7 +813,10 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
                  Energy balls gather round you while they're in hand. Left click throws the one in front (hold \
                  it to keep throwing): it stops at the first one it hits, and is spent on them; at a wall or the \
                  end of its flight it waits. Right click calls back all that are out, through walls, and they \
-                 hit whoever is in their way home.",
+                 hit whoever is in their way home.\n\
+                 A rocket at your own feet throws you into the air (a jump as it goes off, higher): that's the \
+                 blast's throw; it hurts by the share above. The gravity gun picks up crates (right click), \
+                 throws them (left) and freezes them in mid-air (X): its keys show while it's in hand.",
             )
             .small()
             .weak(),
@@ -803,43 +893,35 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             .weak(),
         );
     });
-    egui::CollapsingHeader::new("Enemies").default_open(false).show(ui, |ui| {
+    egui::CollapsingHeader::new("Creatures").default_open(false).show(ui, |ui| {
         egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Walkers", |ui| {
-                ui.add(egui::Slider::new(&mut e.walkers, 0..=100).text("see you, then chase"));
-            });
-            row(ui, "Flies", |ui| {
-                ui.add(egui::Slider::new(&mut e.flies, 0..=100).text("hear you, fly over walls"));
-            });
-            row(ui, "Centipedes", |ui| {
-                ui.add(egui::Slider::new(&mut e.centipedes, 0..=30).text("split where shot"));
-            });
-            row(ui, "Ghosts", |ui| {
-                ui.add(egui::Slider::new(&mut e.ghosts, 0..=30).text("keep away, throw energy balls"));
-            });
+            // How many of each, and how fast it goes.
+            for species in Species::ALL {
+                let k = species as usize;
+                row(ui, species.plural(), |ui| {
+                    ui.horizontal(|ui| {
+                        let most = if matches!(species, Species::Walker | Species::Fly | Species::Pigeon | Species::Sheep) { 100 } else { 30 };
+                        ui.spacing_mut().slider_width = 110.0;
+                        ui.add(egui::Slider::new(&mut e.count[k], 0..=most)).on_hover_text(species.about());
+                        let speed = match species {
+                            Species::Hopper => egui::Slider::new(&mut e.speed[k], 0.4..=2.0).text("× leap"),
+                            _ => egui::Slider::new(&mut e.speed[k], 0.2..=12.0).suffix(" m/s"),
+                        };
+                        ui.add(speed);
+                    });
+                });
+            }
             row(ui, "Centipede length", |ui| {
                 ui.add(egui::Slider::new(&mut e.centipede_length, 1..=30).text("segments"));
             });
             row(ui, "Armed", |ui| {
                 ui.add(egui::Slider::new(&mut e.armed, 0.0..=1.0).text("share of walkers and flies").fixed_decimals(2));
             });
-            row(ui, "Walker speed", |ui| {
-                ui.add(egui::Slider::new(&mut e.walker_speed, 1.0..=10.0).suffix(" m/s"));
-            });
-            row(ui, "Fly speed", |ui| {
-                ui.add(egui::Slider::new(&mut e.fly_speed, 1.0..=12.0).suffix(" m/s"));
-            });
-            row(ui, "Centipede speed", |ui| {
-                ui.add(egui::Slider::new(&mut e.centipede_speed, 1.0..=10.0).suffix(" m/s"));
-            });
-            row(ui, "Ghost speed", |ui| {
-                ui.add(egui::Slider::new(&mut e.ghost_speed, 1.0..=10.0).suffix(" m/s"));
-            });
             row(ui, "Sight", |ui| {
-                ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m").text("walkers, centipedes, ghosts"));
+                ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m").text("all but flies"));
             });
-            row(ui, "Fly hearing", |ui| {
-                ui.add(egui::Slider::new(&mut e.hearing, 2.0..=50.0).suffix(" m"));
+            row(ui, "Hearing", |ui| {
+                ui.add(egui::Slider::new(&mut e.hearing, 2.0..=50.0).suffix(" m").text("flies, spitters"));
             });
             row(ui, "Toughness", |ui| {
                 ui.add(egui::Slider::new(&mut e.toughness, 0.25..=5.0).text("× health").logarithmic(true));
@@ -850,9 +932,10 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         });
         ui.label(
             egui::RichText::new(
-                "Numbers, length, armed and toughness apply to the next world generated. Armed ones carry a gun or \
-                 javelins; ghosts always carry energy balls. Speeds, sight and hearing go for allies (from the spawn \
-                 menu) too; toughness and strength only for enemies.",
+                "Numbers, length, armed and toughness apply to the next world generated. Armed ones carry a pistol, \
+                 javelins or, now and then, something worse; ghosts always carry energy balls. Speeds, sight and \
+                 hearing go for allies (from the spawn menu) too; toughness and strength only for enemies. Turtles, \
+                 sheep and pigeons are wildlife: after no one.",
             )
             .small()
             .weak(),

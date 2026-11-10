@@ -16,7 +16,8 @@
 //! Holding on to a javelin (right click, see [`crate::javelin`]) pulls the
 //! body along the javelin's arc, as fast as it was thrown and speeding up or
 //! slowing down from there; letting go, it flies on with that speed, keeping
-//! it through the air until it lands.
+//! it through the air until it lands. A blast throws it the same way
+//! ([`Player::launch`]): a rocket at the feet is a way over a wall.
 
 use std::f32::consts::{PI, TAU};
 
@@ -235,7 +236,8 @@ pub struct Player {
     /// (for [`crate::javelin`] to pick up).
     pub sling: Option<Sling>,
     pub sling_end: Option<SlingEnd>,
-    /// Flung off a javelin: keeping its speed through the air until it lands.
+    /// Flung off a javelin, or thrown by a blast: keeping its speed through
+    /// the air until it lands.
     pub coast: bool,
     /// How fast it hit the ground, if it landed this step (m/s; else 0).
     pub landed: f32,
@@ -294,6 +296,17 @@ impl Player {
         self.coast = false;
     }
 
+    /// Thrown by a blast or a blow: `dv` more speed, and, thrown hard or
+    /// upwards on foot, off the ground and keeping that speed through the
+    /// air until it lands (see [`coast`]).
+    pub fn launch(&mut self, dv: Vec3) {
+        self.vel += dv;
+        if self.mode == MoveMode::Walk && (dv.y > 1.0 || dv.length() > 6.0) {
+            (self.grounded, self.ground_body, self.coast) = (false, None, true);
+            (self.dash, self.hopping) = (0.0, false);
+        }
+    }
+
     /// Put the player at `eye`, looking horizontally along `facing`.
     pub fn place(&mut self, eye: Vec3, facing: Vec3) {
         self.pos = if self.mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
@@ -333,8 +346,10 @@ fn mouse_look(
     mut player: ResMut<Player>,
     settings: Res<PlayerSettings>,
     game: Res<GameState>,
+    grip: Res<crate::gravity::Grip>,
 ) {
-    if !game.aiming() || motion.delta == Vec2::ZERO {
+    // (With T held, the mouse turns what the gravity gun holds instead.)
+    if !game.aiming() || motion.delta == Vec2::ZERO || grip.turning {
         return;
     }
     let s = settings.sensitivity * 0.002;

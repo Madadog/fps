@@ -33,12 +33,13 @@ use bevy::prelude::*;
 use crate::collision::{CollisionWorld, Contact, Obb, closest_segment_box, depenetrate};
 use crate::combat::{self, Combat};
 use crate::cubes::{Cubes, PhysicsSet};
-use crate::effects::{Effects, Struck};
+use crate::effects::{Burst, Effects, Struck};
 use crate::enemies::{Creature, CreatureAssets, Hitbox, Who};
 use crate::maze::Rng;
 use crate::models::{Shape, srgb};
 use crate::physics;
 use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIUS, Seat};
+use crate::sfx::{Sfx, Sound};
 use crate::{CurrentWorld, GameState, Level, MazeEntity, PlayerSettings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -993,6 +994,8 @@ pub struct Ride {
     light: Entity,
     /// Creatures it hit just now, not to be hit again at once.
     struck: Vec<(Entity, f32)>,
+    /// Until its sliding tyres next kick up dust.
+    dust: f32,
 }
 
 /// Who's driving what (and how fast, how high), and what's near enough to
@@ -1134,7 +1137,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
     let lamp = SpotLight { intensity: 0.0, range: 50.0, outer_angle: 0.6, inner_angle: 0.35, shadow_maps_enabled: false, ..default() };
     let aim = Transform::from_translation(at).with_rotation(Quat::from_rotation_x(-down));
     let light = commands.spawn((lamp, aim, ChildOf(root))).id();
-    commands.entity(root).insert(Ride { v, wheels, rotors, light, struck: Vec::new() }).id()
+    commands.entity(root).insert(Ride { v, wheels, rotors, light, struck: Vec::new(), dust: 0.0 }).id()
 }
 
 /// What the keys ask a vehicle to do (`manual`: Z and X change gear).
@@ -1182,7 +1185,7 @@ fn drive(
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Cubes>,
     creature_assets: Option<Res<CreatureAssets>>,
-    settings: Res<PlayerSettings>,
+    (settings, mut sfx): (Res<PlayerSettings>, ResMut<Sfx>),
 ) {
     let dt = time.delta_secs().min(0.05);
     if let Some((_, left)) = &mut driving.note {
@@ -1282,6 +1285,22 @@ fn drive(
             let crash = v.bumps.iter().filter(|b| b.body.is_none()).map(|b| b.speed).fold(0.0, f32::max);
             if driven {
                 combat.hurt(0.5 * combat::fall_damage(crash, &settings));
+            }
+            // Anything hit hard is heard.
+            let knock = v.bumps.iter().map(|b| b.speed).fold(0.0, f32::max);
+            if knock > 3.5 {
+                sfx.cue(Sound::Crash, Some(v.pos + Vec3::Y), (knock / 16.0).clamp(0.25, 1.3), (1.2 - knock / 60.0).clamp(0.7, 1.2));
+            }
+            // Sliding tyres kick up dust behind.
+            let ride = &mut *ride;
+            ride.dust -= dt;
+            let v = &ride.v;
+            if v.grounded && v.slide > 4.0 && ride.dust <= 0.0 {
+                ride.dust = 0.05;
+                let back = v.spec().boxes[0].1.z * 0.7;
+                for side in [-0.6, 0.6] {
+                    effects.burst(Burst::Dust, v.pos + v.rot * Vec3::new(side, 0.1, back), Vec3::Y - v.vel.normalize_or_zero() * 0.5);
+                }
             }
         }
         // Creatures it runs into get hurt, and thrown (the driver's doing).

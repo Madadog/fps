@@ -7,8 +7,15 @@
 //! follow the head, their legs rippling down the body; ghosts float, grey
 //! whichever side they're on, their tails swaying; the gun bobs, kicks
 //! and flashes; the javelin is held up at the side, and out ahead while
-//! riding one; both are held in a grey fist, its forearm reaching in from
-//! the bottom right, as in the sprites. Shot, they flash; killed, they fly apart. Javelins in flight
+//! riding one; the other guns and launchers likewise, each with a part that
+//! moves as it fires; all are held in a grey fist, its forearm reaching in
+//! from the bottom right, as in the sprites. Brutes plod, stamp and put
+//! their heads down to charge; bombers scurry and swell as their fuses
+//! burn; spitters' necks stretch as they spit; hoppers fold their great legs
+//! and trail them in the air; statues only ever change how they stand when
+//! no one's looking; turtles pull in their heads and legs, sheep put their
+//! heads down to graze, pigeons bob, peck and flap. Shot, they flash;
+//! killed, they fly apart. Javelins in flight
 //! or stuck in things are always models, and so are the weapons creatures
 //! carry: in a walker's hand (raised at what it shoots at), under a fly,
 //! beside a ghost. (Energy balls are always their sprites: a ball looks the
@@ -29,8 +36,9 @@ use bevy::prelude::*;
 use crate::build::MeshBuf;
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
-use crate::enemies::{Brain, COLORS, Creature, CreatureSprite, SEGMENT, Species};
+use crate::enemies::{Act, Brain, COLORS, Creature, CreatureSprite, FUSE, SEGMENT, Species};
 use crate::energy::PlayerEnergy;
+use crate::gravity::Grip;
 use crate::javelin::{LEAD, Quiver};
 use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, RADIUS};
 use crate::{GameState, MainCamera, PlayerSettings};
@@ -341,6 +349,11 @@ struct ModelAssets {
     /// Ghosts look the same on either side.
     ghost: Vec<Handle<Mesh>>,
     ghost_skin: Handle<StandardMaterial>,
+    /// The rest (see [`kind_meshes`]): per species, then per colour (one
+    /// only, for those that look the same on every side), their parts.
+    kinds: Vec<Vec<Vec<Handle<Mesh>>>>,
+    /// What the wildlife and the statues are made of: their own colours.
+    wild: Handle<StandardMaterial>,
     /// The player's body: a walker in grey.
     player: Vec<Handle<Mesh>>,
     skin: Handle<StandardMaterial>,
@@ -353,8 +366,13 @@ struct ModelAssets {
     glow: Handle<StandardMaterial>,
     /// Flashing after being shot.
     hurt: Handle<StandardMaterial>,
-    gun: [Handle<Mesh>; 4],
+    /// The weapons held in a fist, in the order of [`ARMS`]: frame, moving
+    /// part, glow; and the flash at a muzzle.
+    arms: Vec<[Handle<Mesh>; 3]>,
+    star: Handle<Mesh>,
     metal: Handle<StandardMaterial>,
+    /// The railgun's and the gravity gun's glow.
+    cold: Handle<StandardMaterial>,
     flash: Handle<StandardMaterial>,
     /// The surfboard, and what glows on it.
     board: [Handle<Mesh>; 2],
@@ -459,35 +477,562 @@ fn centipede_meshes(skin: Color) -> Vec<Mesh> {
     parts.into_iter().map(Shape::mesh).collect()
 }
 
-/// The gun: frame and grip, slide, an energy strip, the muzzle flash. The
-/// barrel points along -z; the grip is at the origin.
-fn gun_meshes() -> [Mesh; 4] {
-    let (light, mid, dark) = (srgb(190, 190, 190), srgb(151, 151, 151), srgb(95, 95, 95));
-    let mut frame = Shape::default();
-    frame.cuboid(Vec3::new(0.0, 0.008, -0.06), Vec3::new(0.014, 0.011, 0.085), Quat::IDENTITY, mid);
-    frame.cuboid(Vec3::new(0.0, -0.05, 0.008), Vec3::new(0.015, 0.055, 0.022), Quat::from_rotation_x(-0.28), dark);
-    frame.cuboid(Vec3::new(0.0, -0.022, -0.05), Vec3::new(0.004, 0.003, 0.026), Quat::IDENTITY, dark);
-    frame.cuboid(Vec3::new(0.0, -0.011, -0.074), Vec3::new(0.004, 0.012, 0.003), Quat::IDENTITY, dark);
-    frame.cuboid(Vec3::new(0.0, -0.01, -0.043), Vec3::new(0.003, 0.009, 0.003), Quat::from_rotation_x(0.3), dark);
-    let mut slide = Shape::default();
-    slide.cuboid(Vec3::new(0.0, 0.035, -0.07), Vec3::new(0.016, 0.017, 0.095), Quat::IDENTITY, light);
-    slide.cuboid(Vec3::new(0.0, 0.056, 0.012), Vec3::new(0.012, 0.005, 0.006), Quat::IDENTITY, dark);
-    slide.cuboid(Vec3::new(0.0, 0.055, -0.155), Vec3::new(0.003, 0.005, 0.004), Quat::IDENTITY, dark);
-    slide.tube(Vec3::new(0.0, 0.032, -0.16), Vec3::new(0.0, 0.032, -0.178), (0.01, 0.01), 8, dark);
-    let mut strip = Shape::default();
-    for x in [-0.0165, 0.0165] {
-        strip.cuboid(Vec3::new(x, 0.03, -0.075), Vec3::new(0.0015, 0.004, 0.065), Quat::IDENTITY, Color::WHITE);
+/// Brute parts.
+mod brute {
+    pub const BODY: usize = 0;
+    pub const HEAD: usize = 1;
+    pub const EYES: usize = 2;
+    pub const ARMS: [usize; 2] = [3, 4];
+    pub const LEGS: [usize; 2] = [5, 6];
+}
+
+const BRUTE_JOINTS: [(Option<usize>, Vec3); 7] = [
+    (None, Vec3::new(0.0, 0.35, 0.0)),
+    (Some(brute::BODY), Vec3::new(0.0, 0.72, -0.12)),
+    (Some(brute::HEAD), Vec3::ZERO),
+    (Some(brute::BODY), Vec3::new(-0.62, 0.42, 0.0)),
+    (Some(brute::BODY), Vec3::new(0.62, 0.42, 0.0)),
+    (None, Vec3::new(-0.26, -0.35, 0.0)),
+    (None, Vec3::new(0.26, -0.35, 0.0)),
+];
+
+/// A brute: a great barrel of a body, a small horned head sunk between its
+/// shoulders, arms down to fists by its knees, short thick legs.
+fn brute_meshes(skin: Color) -> Vec<Mesh> {
+    let dark = skin.darker(0.1);
+    let mut p: Vec<Shape> = (0..7).map(|_| Shape::default()).collect();
+    p[brute::BODY].ball(Vec3::new(0.0, 0.25, 0.0), Vec3::new(0.62, 0.5, 0.46), 1, skin);
+    p[brute::BODY].ball(Vec3::new(0.0, -0.15, 0.03), Vec3::new(0.5, 0.45, 0.42), 1, skin);
+    p[brute::HEAD].ball(Vec3::new(0.0, 0.18, 0.0), Vec3::splat(0.24), 1, skin);
+    for x in [-1.0, 1.0] {
+        let head = &mut p[brute::HEAD];
+        head.tube(Vec3::new(0.16 * x, 0.3, 0.0), Vec3::new(0.34 * x, 0.42, -0.04), (0.06, 0.045), 5, dark);
+        head.tube(Vec3::new(0.34 * x, 0.42, -0.04), Vec3::new(0.38 * x, 0.62, -0.1), (0.045, 0.01), 5, dark);
+        p[brute::EYES].ball(Vec3::new(0.09 * x, 0.2, -0.215), Vec3::new(0.045, 0.035, 0.03), 1, Color::WHITE);
     }
+    for k in 0..2 {
+        p[brute::ARMS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.8, 0.0), (0.17, 0.14), 6, skin);
+        p[brute::ARMS[k]].ball(Vec3::new(0.0, -0.92, 0.0), Vec3::splat(0.23), 1, dark);
+        p[brute::LEGS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.42, 0.0), (0.18, 0.15), 6, skin);
+        p[brute::LEGS[k]].ball(Vec3::new(0.0, -0.42, -0.06), Vec3::new(0.2, 0.08, 0.27), 1, dark);
+    }
+    p.into_iter().map(Shape::mesh).collect()
+}
+
+/// Bomber parts.
+mod bomber {
+    pub const BODY: usize = 0;
+    pub const SPARK: usize = 1;
+    pub const LEGS: [usize; 2] = [2, 3];
+}
+
+const BOMBER_JOINTS: [(Option<usize>, Vec3); 4] = [
+    (None, Vec3::new(0.0, -0.4, 0.0)),
+    (Some(bomber::BODY), Vec3::new(0.09, 0.5, 0.0)),
+    (None, Vec3::new(-0.14, -0.68, 0.0)),
+    (None, Vec3::new(0.14, -0.68, 0.0)),
+];
+
+/// A bomber: a ball with a scowl, a fuse out of the top with a spark on
+/// it, and two little legs.
+fn bomber_meshes(skin: Color) -> Vec<Mesh> {
+    let (dark, black) = (skin.darker(0.12), srgb(10, 10, 12));
+    let mut p: Vec<Shape> = (0..4).map(|_| Shape::default()).collect();
+    let body = &mut p[bomber::BODY];
+    body.ball(Vec3::ZERO, Vec3::splat(0.38), 1, skin);
+    body.tube(Vec3::new(0.0, 0.34, 0.0), Vec3::new(0.09, 0.5, 0.0), (0.03, 0.02), 5, dark);
+    for x in [-1.0, 1.0] {
+        body.ball(Vec3::new(0.14 * x, 0.06, -0.33), Vec3::new(0.08, 0.05, 0.04), 1, black);
+        body.cuboid(Vec3::new(0.13 * x, 0.14, -0.34), Vec3::new(0.1, 0.02, 0.02), Quat::from_rotation_z(-0.5 * x), dark);
+    }
+    p[bomber::SPARK].ball(Vec3::ZERO, Vec3::splat(0.06), 1, Color::WHITE);
+    for k in 0..2 {
+        p[bomber::LEGS[k]].tube(Vec3::ZERO, Vec3::new(0.0, -0.13, 0.0), (0.05, 0.045), 5, dark);
+        p[bomber::LEGS[k]].ball(Vec3::new(0.0, -0.14, -0.04), Vec3::new(0.07, 0.03, 0.1), 0, dark);
+    }
+    p.into_iter().map(Shape::mesh).collect()
+}
+
+/// Spitter parts.
+mod spitter {
+    pub const BASE: usize = 0;
+    pub const NECK: usize = 1;
+    pub const EYES: usize = 2;
+}
+
+const SPITTER_JOINTS: [(Option<usize>, Vec3); 3] = [
+    (None, Vec3::new(0.0, -0.85, 0.0)),
+    (Some(spitter::BASE), Vec3::new(0.0, 0.42, 0.0)),
+    (Some(spitter::BASE), Vec3::ZERO),
+];
+
+/// A spitter: a mound, a neck up out of it with an open mouth at the top,
+/// and two eyes low on its front.
+fn spitter_meshes(skin: Color) -> Vec<Mesh> {
+    let (dark, black) = (skin.darker(0.12), srgb(10, 10, 12));
+    let mut p: Vec<Shape> = (0..3).map(|_| Shape::default()).collect();
+    let base = &mut p[spitter::BASE];
+    base.ball(Vec3::ZERO, Vec3::new(0.62, 0.52, 0.62), 1, skin);
+    for (x, z) in [(0.3, 0.35), (-0.38, 0.2), (0.05, -0.5), (-0.2, -0.3), (0.42, -0.1)] {
+        let at = Vec3::new(x, 0.52 * (1.0 - (x * x + z * z) / 0.385f32).max(0.0).sqrt(), z);
+        base.ball(at, Vec3::new(0.07, 0.03, 0.07), 0, dark);
+    }
+    let neck = &mut p[spitter::NECK];
+    neck.tube(Vec3::ZERO, Vec3::new(0.0, 0.5, 0.0), (0.26, 0.21), 8, skin);
+    neck.ring(Vec3::new(0.0, 0.5, 0.0), Quat::IDENTITY, (0.24, 0.06), (12, 5), dark);
+    neck.ball(Vec3::new(0.0, 0.48, 0.0), Vec3::new(0.2, 0.04, 0.2), 1, black);
+    for x in [-0.26, 0.26] {
+        p[spitter::EYES].ball(Vec3::new(x, 0.3, -0.44), Vec3::splat(0.07), 1, Color::WHITE);
+    }
+    p.into_iter().map(Shape::mesh).collect()
+}
+
+/// Hopper parts.
+mod hopper {
+    pub const BODY: usize = 0;
+    pub const EYES: usize = 1;
+    pub const THIGHS: [usize; 2] = [2, 3];
+    pub const SHINS: [usize; 2] = [4, 5];
+    /// How long a thigh is, and a shin.
+    pub const THIGH: f32 = 0.42;
+    pub const SHIN: f32 = 0.75;
+}
+
+const HOPPER_JOINTS: [(Option<usize>, Vec3); 6] = [
+    (None, Vec3::new(0.0, -0.45, 0.0)),
+    (Some(hopper::BODY), Vec3::ZERO),
+    (Some(hopper::BODY), Vec3::new(-0.3, 0.0, 0.1)),
+    (Some(hopper::BODY), Vec3::new(0.3, 0.0, 0.1)),
+    (Some(hopper::THIGHS[0]), Vec3::new(0.0, hopper::THIGH, 0.0)),
+    (Some(hopper::THIGHS[1]), Vec3::new(0.0, hopper::THIGH, 0.0)),
+];
+
+/// A hopper: a squat body with two big eyes on top, and two great legs:
+/// thighs up from its hips to the knees, shins down from there to its feet.
+fn hopper_meshes(skin: Color) -> Vec<Mesh> {
+    let (dark, black) = (skin.darker(0.12), srgb(10, 10, 12));
+    let mut p: Vec<Shape> = (0..6).map(|_| Shape::default()).collect();
+    p[hopper::BODY].ball(Vec3::ZERO, Vec3::new(0.34, 0.25, 0.4), 1, skin);
+    p[hopper::BODY].cuboid(Vec3::new(0.0, -0.05, -0.37), Vec3::new(0.2, 0.012, 0.03), Quat::IDENTITY, dark);
+    for x in [-0.17, 0.17] {
+        p[hopper::EYES].ball(Vec3::new(x, 0.24, -0.2), Vec3::splat(0.11), 1, Color::WHITE);
+        p[hopper::EYES].ball(Vec3::new(x, 0.25, -0.3), Vec3::new(0.045, 0.045, 0.02), 0, black);
+    }
+    for k in 0..2 {
+        let thigh = &mut p[hopper::THIGHS[k]];
+        thigh.tube(Vec3::ZERO, Vec3::new(0.0, hopper::THIGH, 0.0), (0.075, 0.055), 6, skin);
+        thigh.ball(Vec3::new(0.0, hopper::THIGH, 0.0), Vec3::splat(0.06), 0, dark);
+        let shin = &mut p[hopper::SHINS[k]];
+        shin.tube(Vec3::ZERO, Vec3::new(0.0, -hopper::SHIN, 0.0), (0.05, 0.035), 6, dark);
+        shin.ball(Vec3::new(0.0, -hopper::SHIN + 0.03, -0.07), Vec3::new(0.08, 0.035, 0.15), 0, dark);
+    }
+    p.into_iter().map(Shape::mesh).collect()
+}
+
+/// Statue parts.
+mod statue {
+    pub const PLINTH: usize = 0;
+    pub const BODY: usize = 1;
+    pub const HEAD: usize = 2;
+    pub const ARMS: [usize; 2] = [3, 4];
+    pub const WINGS: [usize; 2] = [5, 6];
+}
+
+const STATUE_JOINTS: [(Option<usize>, Vec3); 7] = [
+    (None, Vec3::new(0.0, -0.85, 0.0)),
+    (None, Vec3::new(0.0, -0.63, 0.0)),
+    (Some(statue::BODY), Vec3::new(0.0, 1.25, 0.0)),
+    (Some(statue::BODY), Vec3::new(-0.26, 1.1, 0.0)),
+    (Some(statue::BODY), Vec3::new(0.26, 1.1, 0.0)),
+    (Some(statue::BODY), Vec3::new(-0.12, 1.0, 0.16)),
+    (Some(statue::BODY), Vec3::new(0.12, 1.0, 0.16)),
+];
+
+/// A statue: stone, robed, winged, on a plinth; its eyes and the mark on
+/// the plinth in its side's colour (`mark`). Its arms hang with the forearm
+/// bent forward, to be raised over its face or out to grab.
+fn statue_meshes(mark: Color) -> Vec<Mesh> {
+    let (stone, shade, deep) = (srgb(190, 190, 190), srgb(151, 151, 151), srgb(95, 95, 95));
+    let mut p: Vec<Shape> = (0..7).map(|_| Shape::default()).collect();
+    let plinth = &mut p[statue::PLINTH];
+    plinth.cuboid(Vec3::new(0.0, 0.1, 0.0), Vec3::new(0.46, 0.1, 0.46), Quat::IDENTITY, shade);
+    plinth.cuboid(Vec3::new(0.0, 0.205, 0.0), Vec3::new(0.4, 0.015, 0.4), Quat::IDENTITY, stone);
+    plinth.ball(Vec3::new(0.0, 0.1, -0.462), Vec3::new(0.07, 0.07, 0.02), 1, mark);
+    let body = &mut p[statue::BODY];
+    body.tube(Vec3::ZERO, Vec3::new(0.0, 1.25, 0.0), (0.42, 0.2), 8, stone);
+    body.ball(Vec3::new(0.0, 1.1, 0.0), Vec3::new(0.31, 0.14, 0.2), 1, stone);
+    let head = &mut p[statue::HEAD];
+    head.ball(Vec3::new(0.0, 0.2, 0.0), Vec3::splat(0.2), 1, stone);
+    head.ball(Vec3::new(0.0, 0.1, -0.175), Vec3::new(0.05, 0.03, 0.02), 0, deep);
+    for x in [-0.07, 0.07] {
+        head.ball(Vec3::new(x, 0.23, -0.18), Vec3::new(0.035, 0.03, 0.02), 0, mark);
+    }
+    for k in 0..2 {
+        let out = if k == 0 { -1.0 } else { 1.0 };
+        let arm = &mut p[statue::ARMS[k]];
+        arm.tube(Vec3::ZERO, Vec3::new(0.0, -0.4, 0.0), (0.07, 0.06), 6, stone);
+        arm.tube(Vec3::new(0.0, -0.4, 0.0), Vec3::new(0.0, -0.4, -0.36), (0.06, 0.05), 6, stone);
+        arm.ball(Vec3::new(0.0, -0.4, -0.4), Vec3::splat(0.075), 0, shade);
+        let wing = &mut p[statue::WINGS[k]];
+        wing.cuboid(Vec3::new(0.34 * out, -0.08, 0.04), Vec3::new(0.3, 0.46, 0.025), Quat::from_rotation_z(-0.22 * out), shade);
+        wing.cuboid(Vec3::new(0.6 * out, 0.0, 0.045), Vec3::new(0.05, 0.5, 0.02), Quat::from_rotation_z(-0.22 * out), deep);
+    }
+    p.into_iter().map(Shape::mesh).collect()
+}
+
+/// Turtle parts.
+mod turtle {
+    pub const SHELL: usize = 0;
+    pub const HEAD: usize = 1;
+    pub const LEGS: [usize; 4] = [2, 3, 4, 5];
+}
+
+const TURTLE_JOINTS: [(Option<usize>, Vec3); 6] = [
+    (None, Vec3::new(0.0, -0.6, 0.0)),
+    (Some(turtle::SHELL), Vec3::new(0.0, -0.04, -0.34)),
+    (Some(turtle::SHELL), Vec3::new(-0.22, -0.1, -0.2)),
+    (Some(turtle::SHELL), Vec3::new(0.22, -0.1, -0.2)),
+    (Some(turtle::SHELL), Vec3::new(-0.22, -0.1, 0.2)),
+    (Some(turtle::SHELL), Vec3::new(0.22, -0.1, 0.2)),
+];
+
+/// A turtle: a domed shell with its plates, a head out in front, a stubby
+/// leg at each corner.
+fn turtle_meshes() -> Vec<Mesh> {
+    let (shell, plate, skin, belly) = (srgb(86, 152, 84), srgb(58, 110, 62), srgb(150, 190, 110), srgb(214, 190, 130));
+    let mut p: Vec<Shape> = (0..6).map(|_| Shape::default()).collect();
+    let dome = &mut p[turtle::SHELL];
+    dome.ball(Vec3::ZERO, Vec3::new(0.3, 0.24, 0.36), 1, shell);
+    dome.cuboid(Vec3::new(0.0, -0.09, 0.0), Vec3::new(0.27, 0.03, 0.33), Quat::IDENTITY, belly);
+    for (x, z) in [(0.0, 0.0), (0.15, 0.16), (-0.15, 0.16), (0.15, -0.16), (-0.15, -0.16)] {
+        let y = 0.24 * (1.0 - (x * x) / 0.09 - (z * z) / 0.13f32).max(0.0).sqrt();
+        dome.ball(Vec3::new(x, y, z), Vec3::new(0.08, 0.02, 0.09), 0, plate);
+    }
+    let head = &mut p[turtle::HEAD];
+    head.ball(Vec3::new(0.0, 0.02, -0.1), Vec3::new(0.085, 0.075, 0.11), 1, skin);
+    for x in [-0.06, 0.06] {
+        head.ball(Vec3::new(x, 0.05, -0.16), Vec3::splat(0.018), 0, srgb(10, 10, 12));
+    }
+    for leg in turtle::LEGS {
+        p[leg].tube(Vec3::ZERO, Vec3::new(0.0, -0.15, 0.0), (0.06, 0.055), 5, skin);
+    }
+    p.into_iter().map(Shape::mesh).collect()
+}
+
+/// Sheep parts.
+mod sheep {
+    pub const BODY: usize = 0;
+    pub const HEAD: usize = 1;
+    pub const LEGS: [usize; 4] = [2, 3, 4, 5];
+}
+
+const SHEEP_JOINTS: [(Option<usize>, Vec3); 6] = [
+    (None, Vec3::new(0.0, -0.23, 0.0)),
+    (Some(sheep::BODY), Vec3::new(0.0, 0.1, -0.48)),
+    (Some(sheep::BODY), Vec3::new(-0.17, -0.22, -0.28)),
+    (Some(sheep::BODY), Vec3::new(0.17, -0.22, -0.28)),
+    (Some(sheep::BODY), Vec3::new(-0.17, -0.22, 0.28)),
+    (Some(sheep::BODY), Vec3::new(0.17, -0.22, 0.28)),
+];
+
+/// A sheep: a body of wool, a dark face with ears and a tuft, four thin
+/// dark legs.
+fn sheep_meshes() -> Vec<Mesh> {
+    let (wool, face) = (srgb(238, 236, 226), srgb(58, 54, 58));
+    let mut p: Vec<Shape> = (0..6).map(|_| Shape::default()).collect();
+    let body = &mut p[sheep::BODY];
+    body.ball(Vec3::ZERO, Vec3::new(0.34, 0.32, 0.5), 1, wool);
+    body.ball(Vec3::new(0.0, 0.1, -0.25), Vec3::new(0.3, 0.28, 0.3), 1, wool);
+    body.ball(Vec3::new(0.0, 0.08, 0.28), Vec3::new(0.3, 0.27, 0.28), 1, wool);
+    body.ball(Vec3::new(0.0, 0.05, 0.52), Vec3::splat(0.09), 0, wool);
+    let head = &mut p[sheep::HEAD];
+    head.ball(Vec3::new(0.0, 0.02, -0.14), Vec3::new(0.12, 0.14, 0.17), 1, face);
+    head.ball(Vec3::new(0.0, 0.14, -0.06), Vec3::splat(0.1), 0, wool);
+    for x in [-1.0, 1.0] {
+        head.cuboid(Vec3::new(0.14 * x, 0.08, -0.06), Vec3::new(0.06, 0.02, 0.035), Quat::from_rotation_z(-0.3 * x), face);
+        head.ball(Vec3::new(0.07 * x, 0.06, -0.26), Vec3::splat(0.018), 0, wool);
+    }
+    for leg in sheep::LEGS {
+        p[leg].tube(Vec3::ZERO, Vec3::new(0.0, -0.4, 0.0), (0.045, 0.04), 5, face);
+    }
+    p.into_iter().map(Shape::mesh).collect()
+}
+
+/// Pigeon parts.
+mod pigeon {
+    pub const BODY: usize = 0;
+    pub const HEAD: usize = 1;
+    pub const WINGS: [usize; 2] = [2, 3];
+    /// How far below its body's middle (as tall as the player's) a pigeon
+    /// on the ground is.
+    pub const LOW: f32 = 0.68;
+}
+
+const PIGEON_JOINTS: [(Option<usize>, Vec3); 4] = [
+    (None, Vec3::new(0.0, -pigeon::LOW, 0.0)),
+    (Some(pigeon::BODY), Vec3::new(0.0, 0.06, -0.11)),
+    (Some(pigeon::BODY), Vec3::new(-0.07, 0.04, 0.0)),
+    (Some(pigeon::BODY), Vec3::new(0.07, 0.04, 0.0)),
+];
+
+/// A pigeon: a plump body with a tail and two thin legs, a head on a
+/// shimmering neck with a beak, and two wings.
+fn pigeon_meshes() -> Vec<Mesh> {
+    let (grey, wing, bar) = (srgb(136, 146, 166), srgb(100, 110, 132), srgb(58, 62, 76));
+    let (neck, beak, leg) = (srgb(104, 150, 126), srgb(236, 170, 70), srgb(214, 112, 112));
+    let mut p: Vec<Shape> = (0..4).map(|_| Shape::default()).collect();
+    let body = &mut p[pigeon::BODY];
+    body.ball(Vec3::ZERO, Vec3::new(0.085, 0.08, 0.15), 1, grey);
+    body.cuboid(Vec3::new(0.0, 0.0, 0.18), Vec3::new(0.05, 0.012, 0.07), Quat::from_rotation_x(0.15), bar);
+    for x in [-0.03, 0.03] {
+        body.tube(Vec3::new(x, -0.06, 0.0), Vec3::new(x, -0.17, 0.0), (0.008, 0.008), 4, leg);
+    }
+    let head = &mut p[pigeon::HEAD];
+    head.ball(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.045, 0.05, 0.045), 0, neck);
+    head.ball(Vec3::new(0.0, 0.055, -0.02), Vec3::splat(0.052), 1, grey);
+    head.tube(Vec3::new(0.0, 0.05, -0.065), Vec3::new(0.0, 0.045, -0.115), (0.012, 0.003), 4, beak);
+    for x in [-0.04, 0.04] {
+        head.ball(Vec3::new(x, 0.065, -0.045), Vec3::splat(0.012), 0, srgb(10, 10, 12));
+    }
+    for k in 0..2 {
+        let out = if k == 0 { -1.0 } else { 1.0 };
+        p[pigeon::WINGS[k]].cuboid(Vec3::new(0.11 * out, 0.0, 0.03), Vec3::new(0.11, 0.008, 0.085), Quat::IDENTITY, wing);
+        p[pigeon::WINGS[k]].cuboid(Vec3::new(0.2 * out, 0.001, 0.05), Vec3::new(0.03, 0.009, 0.075), Quat::IDENTITY, bar);
+    }
+    p.into_iter().map(Shape::mesh).collect()
+}
+
+/// The parts of the kinds with a model all in one piece of code: none for
+/// walkers, flies, ghosts and centipedes, which have their own.
+fn kind_meshes(species: Species, skin: Color) -> Vec<Mesh> {
+    match species {
+        Species::Brute => brute_meshes(skin),
+        Species::Bomber => bomber_meshes(skin),
+        Species::Spitter => spitter_meshes(skin),
+        Species::Hopper => hopper_meshes(skin),
+        Species::Statue => statue_meshes(skin),
+        Species::Turtle => turtle_meshes(),
+        Species::Sheep => sheep_meshes(),
+        Species::Pigeon => pigeon_meshes(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where each of a species' parts hangs (a centipede has none: its
+/// segments are their own).
+fn joints_of(species: Species) -> &'static Joints {
+    match species {
+        Species::Walker => &WALKER_JOINTS,
+        Species::Fly => &FLY_JOINTS,
+        Species::Ghost => &GHOST_JOINTS,
+        Species::Brute => &BRUTE_JOINTS,
+        Species::Bomber => &BOMBER_JOINTS,
+        Species::Spitter => &SPITTER_JOINTS,
+        Species::Hopper => &HOPPER_JOINTS,
+        Species::Statue => &STATUE_JOINTS,
+        Species::Turtle => &TURTLE_JOINTS,
+        Species::Sheep => &SHEEP_JOINTS,
+        Species::Pigeon => &PIGEON_JOINTS,
+        Species::Centipede => &[],
+    }
+}
+
+/// The weapons held in a fist and pointed, in the order of
+/// [`ModelAssets::arms`]: each is a frame, a part that moves as it fires and
+/// something that glows.
+pub const ARMS: [Weapon; 7] =
+    [Weapon::Gun, Weapon::Shotgun, Weapon::Smg, Weapon::Rail, Weapon::Rocket, Weapon::Grenade, Weapon::Gravity];
+
+/// Where `weapon` is in [`ARMS`], if it's one of them.
+fn arm(weapon: Weapon) -> Option<usize> {
+    ARMS.iter().position(|w| *w == weapon)
+}
+
+/// The end of each one's barrel, in its own frame (the grip at the origin,
+/// the barrel along -z), in the order of [`ARMS`].
+const MUZZLES: [Vec3; 7] = [
+    Vec3::new(0.0, 0.032, -0.185),
+    Vec3::new(0.0, 0.024, -0.375),
+    Vec3::new(0.0, 0.014, -0.215),
+    Vec3::new(0.0, 0.016, -0.43),
+    Vec3::new(0.0, 0.004, -0.36),
+    Vec3::new(0.0, 0.006, -0.245),
+    Vec3::new(0.0, 0.014, -0.25),
+];
+
+/// The end of `weapon`'s barrel (the pistol's, for anything else).
+fn muzzle_of(weapon: Weapon) -> Vec3 {
+    MUZZLES[arm(weapon).unwrap_or(0)]
+}
+
+/// How big `weapon` is drawn in first person, as against the pistol: the
+/// long ones a little smaller, to leave the view clear.
+fn first_person_size(weapon: Weapon) -> f32 {
+    match weapon {
+        Weapon::Shotgun | Weapon::Rail | Weapon::Rocket => 0.72,
+        Weapon::Smg | Weapon::Grenade | Weapon::Gravity => 0.85,
+        _ => 1.0,
+    }
+}
+
+/// Those whose glow is the cold blue of the railgun's, not the pistol's
+/// yellow.
+fn cold(weapon: Weapon) -> bool {
+    matches!(weapon, Weapon::Rail | Weapon::Gravity)
+}
+
+/// The pistol's grip, shared by the others.
+fn grip(frame: &mut Shape, color: Color) {
+    frame.cuboid(Vec3::new(0.0, -0.05, 0.008), Vec3::new(0.015, 0.055, 0.022), Quat::from_rotation_x(-0.28), color);
+}
+
+/// A weapon in hand (one of [`ARMS`]): its frame and grip, the part that
+/// moves when it fires, and what glows on it. The barrel points along -z;
+/// the grip is at the origin; all in the pistol's measure.
+fn arm_meshes(weapon: Weapon) -> [Mesh; 3] {
+    let (light, mid, dark) = (srgb(190, 190, 190), srgb(151, 151, 151), srgb(95, 95, 95));
+    let (deep, wood, red) = (srgb(60, 60, 64), srgb(172, 124, 72), srgb(226, 64, 70));
+    let at = |y: f32, z: f32| Vec3::new(0.0, y, z);
+    let [mut frame, mut moving, mut glow] = [(); 3].map(|_| Shape::default());
+    match weapon {
+        Weapon::Shotgun => {
+            // A wooden stock and grip, two barrels side by side; the pump
+            // under them slides.
+            frame.cuboid(at(0.014, -0.03), Vec3::new(0.017, 0.021, 0.06), Quat::IDENTITY, mid);
+            frame.cuboid(at(-0.012, 0.09), Vec3::new(0.013, 0.022, 0.07), Quat::from_rotation_x(0.2), wood);
+            grip(&mut frame, wood);
+            for x in [-0.0115, 0.0115] {
+                frame.tube(Vec3::new(x, 0.024, -0.09), Vec3::new(x, 0.024, -0.375), (0.011, 0.011), 7, light);
+            }
+            frame.cuboid(at(0.03, -0.2), Vec3::new(0.004, 0.004, 0.17), Quat::IDENTITY, mid);
+            moving.cuboid(at(0.002, -0.2), Vec3::new(0.021, 0.013, 0.05), Quat::IDENTITY, wood);
+            glow.cuboid(at(0.039, -0.36), Vec3::new(0.003, 0.004, 0.004), Quat::IDENTITY, Color::WHITE);
+        }
+        Weapon::Smg => {
+            // A boxy body, a short barrel, a magazine ahead of the grip and
+            // a stub of a stock; its bolt flicks back.
+            frame.cuboid(at(0.014, -0.05), Vec3::new(0.016, 0.024, 0.085), Quat::IDENTITY, mid);
+            frame.tube(at(0.014, -0.135), at(0.014, -0.215), (0.008, 0.008), 6, dark);
+            frame.cuboid(at(-0.062, -0.078), Vec3::new(0.01, 0.05, 0.016), Quat::from_rotation_x(0.12), deep);
+            frame.cuboid(at(0.016, 0.07), Vec3::new(0.006, 0.006, 0.036), Quat::IDENTITY, dark);
+            frame.cuboid(at(0.043, -0.1), Vec3::new(0.003, 0.006, 0.004), Quat::IDENTITY, dark);
+            grip(&mut frame, dark);
+            moving.cuboid(Vec3::new(0.019, 0.022, -0.04), Vec3::new(0.004, 0.006, 0.016), Quat::IDENTITY, light);
+            for x in [-0.0168, 0.0168] {
+                glow.cuboid(Vec3::new(x, 0.018, -0.07), Vec3::new(0.0015, 0.004, 0.05), Quat::IDENTITY, Color::WHITE);
+            }
+        }
+        Weapon::Rail => {
+            // Two long rails, banded together, with what it shoots running
+            // between them; a coil that runs up them as it fires.
+            frame.cuboid(at(0.012, -0.02), Vec3::new(0.018, 0.026, 0.06), Quat::IDENTITY, dark);
+            grip(&mut frame, deep);
+            for y in [-0.006, 0.038] {
+                frame.cuboid(at(y, -0.255), Vec3::new(0.012, 0.005, 0.175), Quat::IDENTITY, light);
+            }
+            for z in [-0.14, -0.26, -0.38] {
+                frame.cuboid(at(0.016, z), Vec3::new(0.015, 0.026, 0.006), Quat::IDENTITY, mid);
+            }
+            moving.cuboid(at(0.016, -0.1), Vec3::new(0.02, 0.031, 0.012), Quat::IDENTITY, mid);
+            glow.cuboid(at(0.016, -0.255), Vec3::new(0.004, 0.012, 0.17), Quat::IDENTITY, Color::WHITE);
+        }
+        Weapon::Rocket => {
+            // A tube, flared at both ends, with a sight; the rocket's nose
+            // shows in its mouth until it's fired.
+            frame.tube(at(0.004, 0.15), at(0.004, -0.31), (0.034, 0.034), 8, mid);
+            frame.tube(at(0.004, -0.31), at(0.004, -0.345), (0.035, 0.044), 8, dark);
+            frame.tube(at(0.004, 0.15), at(0.004, 0.185), (0.035, 0.044), 8, dark);
+            frame.cuboid(at(0.05, -0.1), Vec3::new(0.004, 0.014, 0.01), Quat::IDENTITY, dark);
+            frame.cuboid(at(-0.04, -0.12), Vec3::new(0.012, 0.012, 0.03), Quat::IDENTITY, dark);
+            grip(&mut frame, dark);
+            moving.tube(at(0.004, -0.3), at(0.004, -0.375), (0.026, 0.003), 8, red);
+            glow.cuboid(at(0.066, -0.1), Vec3::new(0.003, 0.003, 0.003), Quat::IDENTITY, Color::WHITE);
+        }
+        Weapon::Grenade => {
+            // A short fat barrel, a stock; the drum behind it turns.
+            frame.tube(at(0.006, -0.07), at(0.006, -0.245), (0.03, 0.03), 8, mid);
+            frame.tube(at(0.006, -0.225), at(0.006, -0.25), (0.031, 0.034), 8, dark);
+            frame.cuboid(at(0.012, 0.03), Vec3::new(0.016, 0.02, 0.04), Quat::IDENTITY, dark);
+            frame.cuboid(at(-0.008, 0.105), Vec3::new(0.012, 0.02, 0.05), Quat::from_rotation_x(0.2), deep);
+            grip(&mut frame, deep);
+            moving.tube(at(0.006, -0.068), at(0.006, -0.008), (0.04, 0.04), 6, deep);
+            for k in 0..6 {
+                let a = TAU * k as f32 / 6.0;
+                let p = Vec3::new(a.cos() * 0.026, 0.006 + a.sin() * 0.026, -0.07);
+                moving.ball(p, Vec3::splat(0.006), 0, light);
+            }
+            glow.cuboid(at(0.042, -0.2), Vec3::new(0.003, 0.004, 0.004), Quat::IDENTITY, Color::WHITE);
+        }
+        Weapon::Gravity => {
+            // A stubby body; three prongs out ahead, that spread as it takes
+            // hold; a ball of light between them.
+            frame.cuboid(at(0.014, -0.04), Vec3::new(0.02, 0.022, 0.07), Quat::IDENTITY, mid);
+            frame.ball(at(0.014, 0.035), Vec3::new(0.02, 0.022, 0.02), 1, dark);
+            frame.tube(at(0.014, -0.11), at(0.014, -0.135), (0.016, 0.022), 6, dark);
+            grip(&mut frame, dark);
+            for k in 0..3 {
+                let a = TAU * (k as f32 / 3.0 + 0.25);
+                let out = Vec3::new(a.cos(), a.sin(), 0.0);
+                moving.tube(at(0.014, -0.125) + out * 0.014, at(0.014, -0.25) + out * 0.045, (0.006, 0.004), 5, light);
+            }
+            glow.ball(at(0.014, -0.2), Vec3::splat(0.02), 1, Color::WHITE);
+        }
+        // The pistol: frame and grip, slide, an energy strip.
+        _ => {
+            frame.cuboid(Vec3::new(0.0, 0.008, -0.06), Vec3::new(0.014, 0.011, 0.085), Quat::IDENTITY, mid);
+            grip(&mut frame, dark);
+            frame.cuboid(Vec3::new(0.0, -0.022, -0.05), Vec3::new(0.004, 0.003, 0.026), Quat::IDENTITY, dark);
+            frame.cuboid(Vec3::new(0.0, -0.011, -0.074), Vec3::new(0.004, 0.012, 0.003), Quat::IDENTITY, dark);
+            frame.cuboid(Vec3::new(0.0, -0.01, -0.043), Vec3::new(0.003, 0.009, 0.003), Quat::from_rotation_x(0.3), dark);
+            moving.cuboid(Vec3::new(0.0, 0.035, -0.07), Vec3::new(0.016, 0.017, 0.095), Quat::IDENTITY, light);
+            moving.cuboid(Vec3::new(0.0, 0.056, 0.012), Vec3::new(0.012, 0.005, 0.006), Quat::IDENTITY, dark);
+            moving.cuboid(Vec3::new(0.0, 0.055, -0.155), Vec3::new(0.003, 0.005, 0.004), Quat::IDENTITY, dark);
+            moving.tube(Vec3::new(0.0, 0.032, -0.16), Vec3::new(0.0, 0.032, -0.178), (0.01, 0.01), 8, dark);
+            for x in [-0.0165, 0.0165] {
+                glow.cuboid(Vec3::new(x, 0.03, -0.075), Vec3::new(0.0015, 0.004, 0.065), Quat::IDENTITY, Color::WHITE);
+            }
+        }
+    }
+    [frame.mesh(), moving.mesh(), glow.mesh()]
+}
+
+/// How the moving part of `weapon` sits `t` seconds after a shot: the
+/// pistol's slide and the shotgun's pump back and home again, the railgun's
+/// coil up the rails, the rocket's nose gone until the next is in, the
+/// drum turning on, the gravity gun's prongs spread while it `holds`.
+fn moving_part(weapon: Weapon, t: f32, holds: bool) -> Transform {
+    let k = kick(t);
+    match weapon {
+        Weapon::Shotgun => Transform::from_xyz(0.0, 0.0, 0.07 * (1.0 - ((t - 0.3) / 0.25).abs()).clamp(0.0, 1.0)),
+        Weapon::Smg => Transform::from_xyz(0.0, 0.0, 0.03 * k),
+        Weapon::Rail => Transform::from_xyz(0.0, 0.0, -0.26 * (1.0 - t / 0.5).max(0.0)),
+        Weapon::Rocket => Transform::from_xyz(0.0, 0.0, 0.12 * (1.0 - ((t - 0.35) / 0.4).clamp(0.0, 1.0))),
+        Weapon::Grenade => {
+            let turned = ((t / 0.3).min(1.0) - 1.0) * TAU / 6.0;
+            Transform::from_translation(Vec3::new(0.0, 0.006, 0.0))
+                .with_rotation(Quat::from_rotation_z(turned))
+                .mul_transform(Transform::from_xyz(0.0, -0.006, 0.0))
+        }
+        Weapon::Gravity => {
+            let spread = if holds { 1.35 } else { 1.0 + 0.5 * k };
+            Transform::from_xyz(0.0, 0.014 * (1.0 - spread), 0.0).with_scale(Vec3::new(spread, spread, 1.0))
+        }
+        _ => Transform::from_xyz(0.0, 0.0, 0.035 * k),
+    }
+}
+
+/// The flash at the muzzle: a star.
+fn flash_mesh() -> Mesh {
     let mut flash = Shape::default();
     flash.star(5, 0.022, 0.075, Color::WHITE);
-    [frame.mesh(), slide.mesh(), strip.mesh(), flash.mesh()]
+    flash.mesh()
 }
 
 /// The first-person arm, the same as the body's in third person: its round
 /// hand (in the gun's frame, as big against the gun as the body's is, round
 /// the grip) and its forearm, one unit long along +z and a unit across at
 /// the wrist, to stretch out to the elbow.
-fn arm_meshes() -> [Mesh; 2] {
+fn fist_meshes() -> [Mesh; 2] {
     let mut fist = Shape::default();
     fist.ball(Vec3::ZERO, Vec3::splat(0.065 / HAND_GUN), 1, grey());
     let mut forearm = Shape::default();
@@ -590,10 +1135,18 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         builds.map(|build| (0..COLORS.len()).map(|c| build(side_color(c)).into_iter().map(&mut add).collect()).collect::<Vec<_>>());
     let player = walker_meshes(grey()).into_iter().map(&mut add).collect();
     let ghost = ghost_meshes().into_iter().map(&mut add).collect();
-    let gun = gun_meshes().map(&mut add);
+    let kinds = Species::ALL
+        .iter()
+        .map(|s| {
+            let colours = if s.tinted() { COLORS.len() } else { 1 };
+            (0..colours).map(|c| kind_meshes(*s, side_color(c)).into_iter().map(&mut add).collect()).collect()
+        })
+        .collect();
+    let arms = ARMS.iter().map(|w| arm_meshes(*w).map(&mut add)).collect();
+    let star = add(flash_mesh());
     let burst = add(burst_mesh());
     let board = board_meshes().map(&mut add);
-    let arm = arm_meshes().map(&mut add);
+    let fist = fist_meshes().map(&mut add);
     let javelin = JavelinLook {
         mesh: add(javelin_mesh()),
         // A little glow, so it shows in the dark.
@@ -617,6 +1170,13 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
             emissive: LinearRgba::rgb(0.09, 0.09, 0.1),
             ..default()
         }),
+        kinds,
+        wild: materials.add(StandardMaterial {
+            perceptual_roughness: 0.85,
+            reflectance: 0.15,
+            emissive: LinearRgba::rgb(0.05, 0.05, 0.055),
+            ..default()
+        }),
         player,
         skin: materials.add(StandardMaterial {
             perceptual_roughness: 0.85,
@@ -634,8 +1194,10 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
             .collect(),
         glow: materials.add(StandardMaterial { base_color: srgb(255, 214, 96), unlit: true, ..default() }),
         hurt: materials.add(StandardMaterial { emissive: LinearRgba::rgb(6.0, 2.4, 2.2), ..default() }),
-        gun,
+        arms,
+        star,
         metal: materials.add(StandardMaterial { perceptual_roughness: 0.45, metallic: 0.2, reflectance: 0.5, ..default() }),
+        cold: materials.add(StandardMaterial { base_color: srgb(120, 220, 255), unlit: true, ..default() }),
         flash: materials.add(StandardMaterial {
             base_color: srgb(255, 225, 158),
             unlit: true,
@@ -646,7 +1208,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         }),
         board,
         javelin,
-        arm,
+        arm: fist,
     });
 }
 
@@ -662,6 +1224,8 @@ pub struct Rig {
     phase: f32,
     /// How much it's chasing (eased).
     hunt: f32,
+    /// How far into what it's up to (its head down, its legs in, eased).
+    ease: f32,
     time: f32,
     flashing: bool,
     /// Which way each part flies when it dies, and how it tumbles.
@@ -708,22 +1272,39 @@ struct SegmentRig {
 
 /// Parts that always glow.
 fn glows(species: Species, k: usize) -> bool {
-    matches!((species, k), (Species::Walker, walker::EYES) | (Species::Fly, fly::PUPIL))
+    matches!(
+        (species, k),
+        (Species::Walker, walker::EYES)
+            | (Species::Fly, fly::PUPIL)
+            | (Species::Brute, brute::EYES)
+            | (Species::Bomber, bomber::SPARK)
+            | (Species::Spitter, spitter::EYES)
+            | (Species::Hopper, hopper::EYES)
+    )
 }
 
-/// What a creature's model is made of: its side's colours, or a ghost's own.
+/// What a creature's model is made of: its side's colours; a ghost's own;
+/// the wildlife's and the statues' as they're painted.
 fn skin(assets: &ModelAssets, b: &Brain) -> Handle<StandardMaterial> {
-    if b.species == Species::Ghost { assets.ghost_skin.clone() } else { assets.body[b.colour].clone() }
+    match b.species {
+        Species::Ghost => assets.ghost_skin.clone(),
+        Species::Statue => assets.wild.clone(),
+        species if !species.fights() => assets.wild.clone(),
+        _ => assets.body[b.colour].clone(),
+    }
 }
 
-/// A weapon to hold as a child of `parent`: the gun (its grip at the
-/// origin, the barrel along -z) or a javelin (likewise).
+/// A weapon to hold as a child of `parent`: a gun or a launcher (its grip
+/// at the origin, the barrel along -z) or a javelin (likewise).
 fn weapon_model(commands: &mut Commands, assets: &ModelAssets, weapon: Weapon, parent: Entity) -> Entity {
     let root = commands.spawn((Transform::default(), Visibility::Inherited, ChildOf(parent))).id();
-    let parts: Vec<(&Handle<Mesh>, &Handle<StandardMaterial>)> = match weapon {
-        Weapon::Gun => vec![(&assets.gun[0], &assets.metal), (&assets.gun[1], &assets.metal), (&assets.gun[2], &assets.glow)],
-        Weapon::Javelin => vec![(&assets.javelin.mesh, &assets.javelin.material)],
-        Weapon::Empty | Weapon::Energy => Vec::new(),
+    let parts: Vec<(&Handle<Mesh>, &Handle<StandardMaterial>)> = match (weapon, arm(weapon)) {
+        (_, Some(k)) => {
+            let glow = if cold(weapon) { &assets.cold } else { &assets.glow };
+            vec![(&assets.arms[k][0], &assets.metal), (&assets.arms[k][1], &assets.metal), (&assets.arms[k][2], glow)]
+        }
+        (Weapon::Javelin, _) => vec![(&assets.javelin.mesh, &assets.javelin.material)],
+        _ => Vec::new(),
     };
     for (mesh, material) in parts {
         commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(root)));
@@ -771,12 +1352,13 @@ fn rig_new_creatures(
                 segments = (0..b.segments.len()).map(&mut segment).collect();
             }
             species => {
-                let (meshes, joints): (&[Handle<Mesh>], &Joints) = match species {
-                    Species::Walker => (&assets.walker[side], &WALKER_JOINTS),
-                    Species::Ghost => (&assets.ghost, &GHOST_JOINTS),
-                    _ => (&assets.fly[side], &FLY_JOINTS),
+                let meshes: &[Handle<Mesh>] = match species {
+                    Species::Walker => &assets.walker[side],
+                    Species::Ghost => &assets.ghost,
+                    Species::Fly => &assets.fly[side],
+                    _ => &assets.kinds[species as usize][if species.tinted() { side } else { 0 }],
                 };
-                for (k, (parent, at)) in joints.iter().enumerate() {
+                for (k, (parent, at)) in joints_of(species).iter().enumerate() {
                     let material = if glows(species, k) { assets.glow.clone() } else { skin(&assets, b) };
                     let parent = parent.map_or(root, |p| parts[p]);
                     let look = (Mesh3d(meshes[k].clone()), MeshMaterial3d(material));
@@ -784,7 +1366,7 @@ fn rig_new_creatures(
                 }
             }
         }
-        let held = matches!(b.weapon, Weapon::Gun | Weapon::Javelin).then(|| {
+        let held = (b.weapon == Weapon::Javelin || arm(b.weapon).is_some()).then(|| {
             let beside = weapon_model(&mut commands, &assets, b.weapon, entity);
             let walker = b.species == Species::Walker;
             if walker {
@@ -806,7 +1388,7 @@ fn rig_new_creatures(
             .collect();
         let time = rand().abs() * 10.0;
         let (phase, hunt, gaze) = (0.0, 0.0, Quat::IDENTITY);
-        let rig = Rig { root, parts, phase, hunt, time, flashing: false, scatter, gaze, held, segments };
+        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, gaze, held, segments };
         commands.entity(entity).insert(rig);
     }
 }
@@ -858,8 +1440,8 @@ fn kick(t: f32) -> f32 {
 /// arm, coming round to point along it as it's raised. Tiny unless `shown`.
 fn hand_grip(weapon: Weapon, raise: f32, shown: bool) -> Transform {
     let (rotation, scale) = match weapon {
-        Weapon::Gun => (Quat::from_rotation_x(-FRAC_PI_2), HAND_GUN),
-        _ => (Quat::from_rotation_x(SPEAR_UP).slerp(Quat::from_rotation_x(-FRAC_PI_2), raise), 1.0),
+        Weapon::Javelin => (Quat::from_rotation_x(SPEAR_UP).slerp(Quat::from_rotation_x(-FRAC_PI_2), raise), 1.0),
+        _ => (Quat::from_rotation_x(-FRAC_PI_2), HAND_GUN),
     };
     Transform { translation: HAND_GRIP, rotation, scale: Vec3::splat(if shown { scale } else { 1e-4 }) }
 }
@@ -879,11 +1461,11 @@ fn walker_forearm(centre: Vec3, yaw: f32, target: Vec3, raise: f32) -> Transform
     root.mul_transform(globals(&local)[walker::FOREARMS[1]])
 }
 
-/// Where the muzzle is of the gun a walker standing at `centre`, facing
-/// `yaw`, holds up at `target`: posed standing, which is near enough while
-/// it moves too. For the line along a shot.
-pub fn walker_muzzle(centre: Vec3, yaw: f32, target: Vec3) -> Vec3 {
-    walker_forearm(centre, yaw, target, 1.0).mul_transform(hand_grip(Weapon::Gun, 1.0, true)).transform_point(MUZZLE)
+/// Where the muzzle is of the `weapon` a walker standing at `centre`,
+/// facing `yaw`, holds up at `target`: posed standing, which is near enough
+/// while it moves too. For the line along a shot.
+pub fn walker_muzzle(centre: Vec3, yaw: f32, target: Vec3, weapon: Weapon) -> Vec3 {
+    walker_forearm(centre, yaw, target, 1.0).mul_transform(hand_grip(weapon, 1.0, true)).transform_point(muzzle_of(weapon))
 }
 
 /// Where the hand is of a walker standing at `centre`, facing `yaw`, with
@@ -906,17 +1488,17 @@ pub fn float_hold(species: Species, yaw: f32) -> Vec3 {
 fn float_grip(hold: Vec3, weapon: Weapon, at: Vec3, shown: bool) -> Transform {
     let rotation = facing(at - hold);
     let (offset, scale) = match weapon {
-        Weapon::Gun => (Vec3::ZERO, HAND_GUN),
-        _ => (rotation * Vec3::Z * (LEAD * 0.5), 1.0),
+        Weapon::Javelin => (rotation * Vec3::Z * (LEAD * 0.5), 1.0),
+        _ => (Vec3::ZERO, HAND_GUN),
     };
     Transform { translation: hold + offset, rotation, scale: Vec3::splat(if shown { scale } else { 1e-4 }) }
 }
 
-/// Where the muzzle is of a gun floating at `hold` from `pos`, pointed at
-/// `target`.
-pub fn float_muzzle(pos: Vec3, hold: Vec3, target: Vec3) -> Vec3 {
-    let grip = float_grip(hold, Weapon::Gun, target - pos, true);
-    Transform::from_translation(pos).mul_transform(grip).transform_point(MUZZLE)
+/// Where the muzzle is of a `weapon` floating at `hold` from `pos`, pointed
+/// at `target`.
+pub fn float_muzzle(pos: Vec3, hold: Vec3, target: Vec3, weapon: Weapon) -> Vec3 {
+    let grip = float_grip(hold, weapon, target - pos, true);
+    Transform::from_translation(pos).mul_transform(grip).transform_point(muzzle_of(weapon))
 }
 
 /// What armed creatures hold: raised at what they're aiming at, kicking
@@ -1004,17 +1586,21 @@ fn animate_creatures(
                 }
             }
         }
-        let joints: &Joints = match b.species {
-            Species::Walker => &WALKER_JOINTS,
-            Species::Ghost => &GHOST_JOINTS,
-            _ => &FLY_JOINTS,
-        };
-        let mut pose: Vec<Transform> = joints.iter().map(|(_, at)| Transform::from_translation(*at)).collect();
+        let mut pose: Vec<Transform> = joints_of(b.species).iter().map(|(_, at)| Transform::from_translation(*at)).collect();
         let mut root = Transform::default();
         match b.species {
             Species::Walker => walker_pose(rig, c, dt, hurt, &mut root, &mut pose),
             Species::Ghost => ghost_pose(rig, b, hurt, &mut root, &mut pose),
-            _ => fly_pose(rig, b, dt, hurt, &mut root, &mut pose),
+            Species::Fly => fly_pose(rig, b, dt, hurt, &mut root, &mut pose),
+            Species::Brute => brute_pose(rig, c, dt, hurt, &mut root, &mut pose),
+            Species::Bomber => bomber_pose(rig, b, dt, hurt, &mut root, &mut pose),
+            Species::Spitter => spitter_pose(rig, b, hurt, &mut root, &mut pose),
+            Species::Hopper => hopper_pose(rig, b, dt, hurt, &mut root, &mut pose),
+            Species::Statue => statue_pose(b, &mut root, &mut pose),
+            Species::Turtle => turtle_pose(rig, b, dt, &mut root, &mut pose),
+            Species::Sheep => sheep_pose(rig, b, dt, hurt, &mut root, &mut pose),
+            Species::Pigeon => pigeon_pose(rig, b, dt, &mut root, &mut pose),
+            Species::Centipede => {}
         }
         if !b.alive() {
             // Coming apart: each part flies off tumbling and shrinks away.
@@ -1080,9 +1666,9 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Trans
     let aim = root.rotation.inverse() * (b.aim.unwrap_or(b.body.pos + ahead) - shoulder).normalize_or(Vec3::NEG_Z);
     let t = b.since_attack;
     let swing = match b.weapon {
-        Weapon::Gun => 0.35 * kick(t),
-        _ if t < 0.4 => 0.5 - 0.9 * smoothstep(0.0, 0.3, t),
-        _ => 0.5,
+        Weapon::Javelin if t < 0.4 => 0.5 - 0.9 * smoothstep(0.0, 0.3, t),
+        Weapon::Javelin => 0.5,
+        _ => 0.35 * kick(t),
     };
     let aim = Quat::from_axis_angle(aim.cross(Vec3::Y).normalize_or(Vec3::X), swing) * aim;
     aim_arm(local, aim, raise);
@@ -1123,6 +1709,206 @@ fn ghost_pose(rig: &mut Rig, b: &Brain, hurt: f32, root: &mut Transform, pose: &
     pose[BODY].scale = Vec3::splat(1.0 + 0.2 * hurt);
     // Trailing behind, the faster it goes.
     pose[TAIL].rotation = turn(-0.25 - 0.35 * going + 0.15 * (3.1 * t).sin(), 0.6 * (2.3 * t).sin(), 0.2 * (2.7 * t).cos());
+}
+
+/// How fast it's going over the ground.
+fn pace(b: &Brain) -> f32 {
+    Vec2::new(b.body.vel.x, b.body.vel.z).length()
+}
+
+/// A brute plodding, its fists swinging; stamping and beating the air
+/// before a charge; head down and arms back in one; reeling after a wall.
+fn brute_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+    use brute::*;
+    let b = &c.brain;
+    let speed = pace(b);
+    rig.phase = (rig.phase + speed * dt * TAU / 2.6) % TAU;
+    let stride = (speed / 2.4).min(1.0);
+    let s = rig.phase.sin();
+    let t = rig.time;
+    let swing = (c.swing / 0.35).clamp(0.0, 1.0);
+    let (lean, back, stamp, reel) = match b.act {
+        Act::Charge(..) => (0.7, 1.0, 0.0, 0.0),
+        Act::WindUp(_) => (-0.12, 0.0, 1.0, 0.0),
+        Act::Stunned(_) => (0.25, 0.0, 0.0, 1.0),
+        _ => (0.08, 0.0, 0.0, 0.0),
+    };
+    rig.ease += (lean - rig.ease) * (1.0 - (-10.0 * dt).exp());
+    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.3 * hurt);
+    pose[BODY].translation.y += 0.04 * stride * (2.0 * rig.phase).cos() - 0.12 * rig.ease.max(0.0);
+    pose[BODY].rotation = turn(-rig.ease, 0.12 * stride * s, 0.05 * stride * s + 0.14 * reel * (5.0 * t).sin());
+    pose[HEAD].rotation = turn(0.35 * rig.ease.max(0.0) + 0.3 * reel * (7.0 * t).sin(), 0.25 * reel * (4.0 * t).cos(), 0.0);
+    for side in 0..2 {
+        let sign = if side == 0 { 1.0 } else { -1.0 };
+        let leg = sign * s;
+        // Stamping one foot, then the other.
+        let stamping = stamp * (0.5 + 0.5 * (16.0 * t + side as f32 * PI).sin()).powi(2);
+        pose[LEGS[side]].rotation = turn(0.5 * stride * leg - 0.5 * stamping, 0.0, 0.0);
+        pose[LEGS[side]].translation.y += 0.1 * stamping;
+        // Arms swing against the legs; back in a charge; up, beating, before one.
+        let pitch = -0.35 * stride * leg + 0.9 * back - 2.3 * stamp * (0.5 + 0.5 * (16.0 * t + side as f32 * PI).cos());
+        let pitch = pitch + (1.7 - pitch) * swing;
+        pose[ARMS[side]].rotation = turn(pitch, 0.0, -sign * (0.12 + 0.2 * back));
+    }
+}
+
+/// A bomber scurrying; its fuse lit, swelling and trembling, the spark
+/// growing.
+fn bomber_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+    use bomber::*;
+    let speed = pace(b);
+    rig.phase = (rig.phase + speed * dt * TAU / 0.7) % TAU;
+    let stride = (speed / 3.0).min(1.0);
+    let s = rig.phase.sin();
+    let t = rig.time;
+    let lit = match b.act {
+        Act::Fuse(left) => 1.0 - (left / FUSE.1).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let burning = matches!(b.act, Act::Fuse(_)) as u8 as f32;
+    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.3 * hurt);
+    pose[BODY].translation.y += 0.03 * stride * (2.0 * rig.phase).cos().abs();
+    pose[BODY].rotation = turn(-0.12 * stride, 0.0, 0.1 * stride * s);
+    pose[BODY].scale = Vec3::splat(1.0 + 0.35 * lit + 0.05 * burning * (45.0 * t).sin() + 0.2 * hurt);
+    pose[SPARK].scale = Vec3::splat(1.0 + 0.35 * (31.0 * t).sin() + 3.0 * lit);
+    for side in 0..2 {
+        let sign = if side == 0 { 1.0 } else { -1.0 };
+        pose[LEGS[side]].rotation = turn(0.9 * stride * sign * s, 0.0, 0.0);
+    }
+}
+
+/// A spitter breathing; its neck leaning at what it aims at, and stretching
+/// up as it spits.
+fn spitter_pose(rig: &mut Rig, b: &Brain, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+    use spitter::*;
+    let t = rig.time;
+    root.rotation = Quat::from_rotation_y(b.body.yaw);
+    let breath = 0.04 * (1.6 * t).sin();
+    let spit = b.pose.clamp(0.0, 1.0);
+    let aiming = b.aim.is_some() as u8 as f32;
+    pose[BASE].scale = Vec3::new(1.0 - breath, 1.0 + breath + 0.2 * hurt, 1.0 - breath);
+    pose[NECK].rotation = turn(-0.22 * aiming, 0.0, 0.05 * (0.9 * t).sin());
+    pose[NECK].scale = Vec3::new(1.0 - 0.15 * spit, 1.0 + 0.5 * spit + 2.0 * breath, 1.0 - 0.15 * spit);
+}
+
+/// A hopper sitting on its folded legs; lower, knees up, before a leap;
+/// stretched out, legs trailing, in one.
+fn hopper_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+    use hopper::*;
+    let t = rig.time;
+    // Crouching (1), sitting (0), in the air (-1).
+    let want = match b.act {
+        Act::Crouch(_) => 1.0,
+        Act::Leap => -1.0,
+        _ => 0.0,
+    };
+    rig.ease += (want - rig.ease) * (1.0 - (-18.0 * dt).exp());
+    let (crouch, air) = (rig.ease.max(0.0), (-rig.ease).max(0.0));
+    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.3 * hurt + 0.3 * air);
+    let low = 0.14 * crouch;
+    pose[BODY].translation.y -= low;
+    pose[BODY].scale = Vec3::new(1.0, 1.0 + 0.04 * (2.0 * t).sin() + 0.2 * hurt, 1.0);
+    // The thighs out and up from the hips, less far out the lower it sits;
+    // the shins down to the floor from the knees, splayed as far as it
+    // takes to reach it.
+    let tilt = 0.6 - 0.25 * crouch;
+    let knee = THIGH * tilt.cos();
+    let down = (-HOPPER_JOINTS[BODY].1.y + FLOOR - low + knee) / SHIN;
+    let splay = if down < 1.0 { down.clamp(0.0, 1.0).acos() } else { 0.0 };
+    for side in 0..2 {
+        let out = if side == 0 { 1.0 } else { -1.0 };
+        let sat = (turn(0.0, 0.0, out * tilt), turn(0.0, 0.0, -out * (tilt + splay)));
+        // In the air: back and down, out straight.
+        let flying = (turn(2.3, 0.0, out * 0.25), turn(PI - 0.3, 0.0, 0.0));
+        pose[THIGHS[side]].rotation = sat.0.slerp(flying.0, air);
+        pose[SHINS[side]].rotation = sat.1.slerp(flying.1, air);
+    }
+}
+
+/// A statue: its hands over its face, or its arms up and out to grab, as
+/// its brain last left it (which is never while it's looked at).
+fn statue_pose(b: &Brain, root: &mut Transform, pose: &mut [Transform]) {
+    use statue::*;
+    root.rotation = Quat::from_rotation_y(b.body.yaw);
+    let reach = b.pose.clamp(0.0, 1.0);
+    for side in 0..2 {
+        let out = if side == 0 { 1.0 } else { -1.0 };
+        let hidden = turn(1.45, 0.0, -out * 0.32);
+        let grabbing = turn(2.5, 0.0, out * 0.55);
+        pose[ARMS[side]].rotation = hidden.slerp(grabbing, reach);
+        pose[WINGS[side]].rotation = turn(0.0, out * 0.35 * reach, 0.0);
+    }
+    pose[HEAD].rotation = turn(0.25 * (1.0 - reach), 0.0, 0.0);
+}
+
+/// A turtle plodding, its head nodding; pulled in, its head and legs gone
+/// and its shell down on the ground.
+fn turtle_pose(rig: &mut Rig, b: &Brain, dt: f32, root: &mut Transform, pose: &mut [Transform]) {
+    use turtle::*;
+    let speed = pace(b);
+    rig.phase = (rig.phase + speed * dt * TAU / 0.35) % TAU;
+    let stride = (speed / 0.5).min(1.0);
+    let hidden = matches!(b.act, Act::Shell(_)) as u8 as f32;
+    rig.ease += (hidden - rig.ease) * (1.0 - (-14.0 * dt).exp());
+    let out = (1.0 - rig.ease).max(0.02);
+    root.rotation = Quat::from_rotation_y(b.body.yaw);
+    pose[SHELL].translation.y -= 0.1 * rig.ease;
+    pose[SHELL].rotation = turn(0.0, 0.0, 0.04 * stride * rig.phase.sin());
+    pose[HEAD].scale = Vec3::splat(out);
+    pose[HEAD].translation.z += 0.12 * rig.ease;
+    pose[HEAD].rotation = turn(0.12 * stride * (2.0 * rig.phase).sin(), 0.0, 0.0);
+    for (k, leg) in LEGS.into_iter().enumerate() {
+        // Opposite corners together.
+        let sign = if k == 0 || k == 3 { 1.0 } else { -1.0 };
+        pose[leg].rotation = turn(0.55 * stride * sign * rig.phase.sin(), 0.0, 0.0);
+        pose[leg].scale = Vec3::splat(out);
+    }
+}
+
+/// A sheep walking (or running); stood still, its head down to graze.
+fn sheep_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+    use sheep::*;
+    let speed = pace(b);
+    rig.phase = (rig.phase + speed * dt * TAU / 0.9) % TAU;
+    let stride = (speed / 1.3).min(1.6);
+    let t = rig.time;
+    let grazing = (b.pose > 0.5 && speed < 0.2) as u8 as f32;
+    rig.ease += (grazing - rig.ease) * (1.0 - (-5.0 * dt).exp());
+    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.25 * hurt);
+    pose[BODY].translation.y += 0.02 * stride * (2.0 * rig.phase).cos();
+    pose[HEAD].rotation = turn(-1.05 * rig.ease + 0.06 * rig.ease * (9.0 * t).sin() + 0.08 * stride * rig.phase.sin(), 0.0, 0.0);
+    pose[HEAD].translation.y -= 0.08 * rig.ease;
+    for (k, leg) in LEGS.into_iter().enumerate() {
+        let sign = if k == 0 || k == 3 { 1.0 } else { -1.0 };
+        pose[leg].rotation = turn(0.45 * stride.min(1.3) * sign * rig.phase.sin(), 0.0, 0.0);
+    }
+}
+
+/// A pigeon on the ground, its wings folded, head bobbing as it walks and
+/// down to peck; in the air, up where its body is, wings beating.
+fn pigeon_pose(rig: &mut Rig, b: &Brain, dt: f32, root: &mut Transform, pose: &mut [Transform]) {
+    use pigeon::*;
+    let speed = pace(b);
+    let t = rig.time;
+    rig.phase = (rig.phase + speed * dt * TAU / 0.16) % TAU;
+    let flying = (b.body.mode == MoveMode::Fly) as u8 as f32;
+    rig.ease += (flying - rig.ease) * (1.0 - (-12.0 * dt).exp());
+    let air = rig.ease;
+    root.rotation = Quat::from_rotation_y(b.body.yaw);
+    pose[BODY].translation.y += LOW * air + 0.02 * air * (9.0 * t).sin();
+    pose[BODY].rotation = turn(0.25 * air - 0.1, 0.0, 0.0);
+    let stride = (speed / 0.8).min(1.0) * (1.0 - air);
+    let pecking = (b.pose > 0.5 && speed < 0.2) as u8 as f32 * (1.0 - air);
+    let peck = pecking * (2.5 * TAU * t).sin().max(0.0);
+    pose[HEAD].translation.z -= 0.02 * stride * rig.phase.sin();
+    pose[HEAD].rotation = turn(-1.3 * peck, 0.0, 0.0);
+    for side in 0..2 {
+        let out = if side == 0 { 1.0 } else { -1.0 };
+        // Folded down along the body; beating.
+        let folded = turn(0.0, 0.0, out * 1.3);
+        let beating = turn(0.0, 0.0, out * 0.95 * (28.0 * t).sin());
+        pose[WINGS[side]].rotation = folded.slerp(beating, air);
+    }
 }
 
 /// A centipede: each segment where it is, turned along the body, bobbing
@@ -1179,16 +1965,25 @@ fn centipede_pose(
 // ---------------------------------------------------------------------------
 // The gun
 
+/// One of the weapons held in a fist ([`ARMS`]), in first person: all are
+/// there, only the one in hand showing.
 #[derive(Component)]
 struct GunModel {
-    slide: Entity,
-    flash: Entity,
-    light: Entity,
+    weapon: Weapon,
+    /// The part that moves as it fires.
+    moving: Entity,
     bob: f32,
     sway: f32,
     /// Lagging behind the view when turning.
     lag: Vec2,
     last_look: Vec2,
+}
+
+/// The flash at the muzzle of whichever is in hand, and its light.
+#[derive(Resource)]
+struct GunFlash {
+    flash: Entity,
+    light: Entity,
     /// The last shot seen, to roll the flash afresh for each.
     since_shot: f32,
     roll: f32,
@@ -1199,33 +1994,35 @@ struct GunModel {
 /// walls.
 const GUN_AT: Vec3 = Vec3::new(0.075, -0.085, -0.17);
 const GUN_SCALE: f32 = 0.5;
-/// The end of the barrel, in the gun's own frame.
-const MUZZLE: Vec3 = Vec3::new(0.0, 0.032, -0.185);
 /// Where the hand is round the grip, in the gun's own frame: where the
 /// body's is, holding it in third person.
 const GRIP: Vec3 = Vec3::new(0.0, -0.065 / HAND_GUN, 0.01 / HAND_GUN);
 
 fn spawn_gun(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<Entity, With<MainCamera>>) {
-    let root = commands.spawn((Transform::from_translation(GUN_AT), Visibility::Hidden, ChildOf(*camera))).id();
-    let part = |commands: &mut Commands, mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>| {
-        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(root))).id()
-    };
-    part(&mut commands, &assets.gun[0], &assets.metal);
-    let slide = part(&mut commands, &assets.gun[1], &assets.metal);
-    part(&mut commands, &assets.gun[2], &assets.glow);
+    for (k, &weapon) in ARMS.iter().enumerate() {
+        let root = commands.spawn((Transform::from_translation(GUN_AT), Visibility::Hidden, ChildOf(*camera))).id();
+        let mut part = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>| {
+            commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(root))).id()
+        };
+        let [frame, moving, glow] = &assets.arms[k];
+        part(frame, &assets.metal);
+        let moving = part(moving, &assets.metal);
+        part(glow, if cold(weapon) { &assets.cold } else { &assets.glow });
+        let lag = Vec2::ZERO;
+        commands.entity(root).insert(GunModel { weapon, moving, bob: 0.0, sway: 0.0, lag, last_look: lag });
+    }
     // The flash hangs off the camera rather than the gun: see `animate_gun`.
-    let flash = (Mesh3d(assets.gun[3].clone()), MeshMaterial3d(assets.flash.clone()), Visibility::Hidden, ChildOf(*camera));
+    let flash = (Mesh3d(assets.star.clone()), MeshMaterial3d(assets.flash.clone()), Visibility::Hidden, ChildOf(*camera));
     let flash = commands.spawn(flash).id();
-    let light = commands
-        .spawn((
-            PointLight { color: srgb(255, 214, 140), intensity: 0.0, range: 12.0, shadow_maps_enabled: false, ..default() },
-            Transform::from_translation(MUZZLE + Vec3::new(0.0, 0.05, -0.1)),
-            ChildOf(root),
-        ))
-        .id();
-    let lag = Vec2::ZERO;
-    let gun = GunModel { slide, flash, light, bob: 0.0, sway: 0.0, lag, last_look: lag, since_shot: 10.0, roll: 0.0 };
-    commands.entity(root).insert(gun);
+    let lamp = PointLight { color: srgb(255, 214, 140), intensity: 0.0, range: 12.0, shadow_maps_enabled: false, ..default() };
+    let light = commands.spawn((lamp, Transform::default(), ChildOf(*camera))).id();
+    commands.insert_resource(GunFlash { flash, light, since_shot: 10.0, roll: 0.0 });
+}
+
+/// Whether `weapon` flashes at the muzzle as it fires (the railgun's shot
+/// is its own light, and the gravity gun's no shot at all).
+fn flashes(weapon: Weapon) -> bool {
+    !matches!(weapon, Weapon::Rail | Weapon::Gravity)
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1235,65 +2032,87 @@ fn animate_gun(
     settings: Res<PlayerSettings>,
     player: Res<Player>,
     combat: Res<Combat>,
+    grip: Res<Grip>,
+    shared: Option<ResMut<GunFlash>>,
     mut guns: Query<(&mut GunModel, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<GunModel>>,
-    mut flashes: Query<&mut Visibility, Without<GunModel>>,
+    mut shown_parts: Query<&mut Visibility, Without<GunModel>>,
     mut lights: Query<&mut PointLight>,
     mut hand: ResMut<FirstPersonHand>,
 ) {
-    let Ok((mut gun, mut tf, mut visibility)) = guns.single_mut() else { return };
-    let shown = game.models && settings.weapon == Weapon::Gun && !player.third_person;
-    visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+    let Some(mut shared) = shared else { return };
+    let weapon = settings.weapon;
+    let first_person = game.models && !player.third_person;
     let t = combat.since_shot;
-    let firing = shown && t < 0.06;
+    let firing = first_person && arm(weapon).is_some() && t < 0.06;
     // The flash stays visible (just tiny between shots): something only
     // shown for a few frames can be gone before it's ready to draw.
-    if let Ok(mut flash) = flashes.get_mut(gun.flash) {
-        flash.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+    if let Ok(mut flash) = shown_parts.get_mut(shared.flash) {
+        let on = first_person && arm(weapon).is_some();
+        flash.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
     }
-    if let Ok(mut light) = lights.get_mut(gun.light) {
+    if let Ok(mut light) = lights.get_mut(shared.light) {
+        light.color = if cold(weapon) { srgb(150, 225, 255) } else { srgb(255, 214, 140) };
         light.intensity = if firing { 60_000.0 * (1.0 - t / 0.06) } else { 0.0 };
     }
-    if !shown {
-        return;
-    }
     let dt = time.delta_secs();
-    // Bob while walking, like the sprite.
-    let speed = Vec2::new(player.vel.x, player.vel.z).length();
-    let walking = player.mode == MoveMode::Walk && player.grounded && speed > 0.5;
-    gun.bob += dt * speed * 1.3;
-    gun.sway += ((walking as u8 as f32) - gun.sway) * (1.0 - (-8.0 * dt).exp());
-    // Lag behind turns a little.
-    let look = Vec2::new(player.yaw, player.pitch);
-    let turned = (look - gun.last_look).clamp(Vec2::splat(-0.2), Vec2::splat(0.2));
-    gun.last_look = look;
-    gun.lag = (gun.lag + turned) * (-12.0 * dt).exp();
-    // A sharp kick when it fires, easing back.
-    let kick = if t < 0.025 { t / 0.025 } else { (-(t - 0.025) / 0.07).exp() };
-    // Same size on screen at any field of view.
-    let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
-    let bob = Vec3::new(gun.bob.sin() * 0.006, -(gun.bob * 2.0).cos().abs() * 0.005, 0.0) * gun.sway;
-    let at = GUN_AT + bob + Vec3::new(-gun.lag.x * 0.04, -gun.lag.y * 0.04, 0.0) + Vec3::new(0.0, 0.004, 0.028) * kick;
-    let at = at - Vec3::Y * (RAISE_DROP * raising(combat.since_switch));
-    tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
-    tf.rotation = Quat::from_rotation_y(0.07 + gun.lag.x * 0.5) * Quat::from_rotation_x(0.04 + 0.32 * kick + gun.lag.y * 0.4);
-    tf.scale = Vec3::splat(GUN_SCALE * fov);
-    hand.0 = Some(tf.mul_transform(Transform::from_translation(GRIP)));
-    if let Ok(mut slide) = parts.get_mut(gun.slide) {
-        slide.translation.z = 0.035 * kick;
+    let mut muzzle = None;
+    for (mut gun, mut tf, mut visibility) in &mut guns {
+        let shown = first_person && weapon == gun.weapon;
+        visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+        if !shown {
+            continue;
+        }
+        // Bob while walking, like the sprite.
+        let speed = Vec2::new(player.vel.x, player.vel.z).length();
+        let walking = player.mode == MoveMode::Walk && player.grounded && speed > 0.5;
+        gun.bob += dt * speed * 1.3;
+        gun.sway += ((walking as u8 as f32) - gun.sway) * (1.0 - (-8.0 * dt).exp());
+        // Lag behind turns a little.
+        let look = Vec2::new(player.yaw, player.pitch);
+        let turned = (look - gun.last_look).clamp(Vec2::splat(-0.2), Vec2::splat(0.2));
+        gun.last_look = look;
+        gun.lag = (gun.lag + turned) * (-12.0 * dt).exp();
+        // A sharp kick when it fires, easing back: harder for the bigger ones.
+        let (pace, hard) = crate::combat::recoil(weapon);
+        let slow = pace.sqrt();
+        let kick = (hard / 1.5).min(2.2) * if t < 0.025 { t / 0.025 } else { (-(t - 0.025) / (0.07 * slow)).exp() };
+        // Same size on screen at any field of view.
+        let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+        let bob = Vec3::new(gun.bob.sin() * 0.006, -(gun.bob * 2.0).cos().abs() * 0.005, 0.0) * gun.sway;
+        // Held: the gravity gun trembles with what it's holding.
+        let strain = if weapon == Weapon::Gravity && grip.holding() { 0.0015 + 0.004 * grip.strain() } else { 0.0 };
+        let shake = Vec3::new((time.elapsed_secs() * 71.0).sin(), (time.elapsed_secs() * 53.0).cos(), 0.0) * strain;
+        let at = GUN_AT + bob + shake + Vec3::new(-gun.lag.x * 0.04, -gun.lag.y * 0.04, 0.0) + Vec3::new(0.0, 0.004, 0.028) * kick;
+        let at = at - Vec3::Y * (RAISE_DROP * raising(combat.since_switch));
+        tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
+        tf.rotation = Quat::from_rotation_y(0.07 + gun.lag.x * 0.5) * Quat::from_rotation_x(0.04 + 0.32 * kick + gun.lag.y * 0.4);
+        // The fist stays its own size, whatever it holds.
+        tf.scale = Vec3::splat(GUN_SCALE * fov);
+        hand.0 = Some(tf.mul_transform(Transform::from_translation(GRIP)));
+        tf.scale *= first_person_size(weapon);
+        if let Ok(mut moving) = parts.get_mut(gun.moving) {
+            *moving = moving_part(weapon, t, grip.holding());
+        }
+        muzzle = Some((tf.transform_point(muzzle_of(weapon)), GUN_SCALE * fov));
     }
     // A fresh flash for each shot. The barrel points away, so at the muzzle
     // the gun would hide it: it goes nearer the eye on the way there, and
     // smaller to match, which looks the same but is in front of the gun.
-    if t < gun.since_shot {
-        gun.roll = (gun.roll + 2.4) % TAU;
+    if t < shared.since_shot {
+        shared.roll = (shared.roll + 2.4) % TAU;
     }
-    gun.since_shot = t;
-    if let Ok(mut flash) = parts.get_mut(gun.flash) {
-        let size = 0.8 + 0.5 * (1.0 - t / 0.06).max(0.0) + 0.15 * (gun.roll * 3.0).sin();
-        flash.translation = tf.transform_point(MUZZLE) * 0.5;
-        flash.rotation = Quat::from_rotation_z(gun.roll);
-        flash.scale = Vec3::splat(if firing { GUN_SCALE * fov * 0.5 * size } else { 1e-4 });
+    shared.since_shot = t;
+    let Some((muzzle, scale)) = muzzle else { return };
+    if let Ok(mut light) = parts.get_mut(shared.light) {
+        light.translation = muzzle + Vec3::new(0.0, 0.03, -0.05);
+    }
+    if let Ok(mut flash) = parts.get_mut(shared.flash) {
+        let big = (crate::combat::recoil(weapon).1 / 1.5).clamp(0.8, 1.8);
+        let size = big * (0.8 + 0.5 * (1.0 - t / 0.06).max(0.0) + 0.15 * (shared.roll * 3.0).sin());
+        flash.translation = muzzle * 0.5;
+        flash.rotation = Quat::from_rotation_z(shared.roll);
+        flash.scale = Vec3::splat(if firing && flashes(weapon) { scale * 0.5 * size } else { 1e-4 });
     }
 }
 
@@ -1307,13 +2126,14 @@ fn raising(t: f32) -> f32 {
     (1.0 - t / 0.18).max(0.0).powi(2)
 }
 
-/// Where the end of the first-person gun's barrel is, from the eye, at rest
-/// (for the line along a shot).
-pub fn gun_muzzle(fov: f32) -> Vec3 {
+/// Where the end of the barrel of `weapon` in hand in first person is,
+/// from the eye, at rest (for the line along a shot).
+pub fn gun_muzzle(weapon: Weapon, fov: f32) -> Vec3 {
     let fov = (fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     let rotation = Quat::from_rotation_y(0.07) * Quat::from_rotation_x(0.04);
     let translation = Vec3::new(GUN_AT.x * fov, GUN_AT.y * fov, GUN_AT.z);
-    Transform { translation, rotation, scale: Vec3::splat(GUN_SCALE * fov) }.transform_point(MUZZLE)
+    let scale = Vec3::splat(GUN_SCALE * fov * first_person_size(weapon));
+    Transform { translation, rotation, scale }.transform_point(muzzle_of(weapon))
 }
 
 // ---------------------------------------------------------------------------
@@ -1469,7 +2289,9 @@ fn animate_arm(
 #[derive(Component)]
 struct Avatar {
     parts: Vec<Entity>,
-    gun: Entity,
+    /// The weapons it can hold in its fist, in the order of [`ARMS`] (the
+    /// one in hand showing), and the flash and the light at the muzzle.
+    arms: Vec<Entity>,
     flash: Entity,
     light: Entity,
     /// The javelin in hand (tiny while it isn't).
@@ -1866,12 +2688,12 @@ fn aim_arm(local: &mut [Transform; walker::COUNT], aim: Vec3, w: f32) {
     local[FOREARMS[1]].rotation = local[FOREARMS[1]].rotation.slerp(want, w);
 }
 
-/// Where the muzzle of the body's gun is as it holds it up at `target`
-/// (third person): posed standing, which is near enough while it moves too.
-/// For the line along a shot.
-pub fn avatar_muzzle(player: &Player, target: Vec3) -> Vec3 {
+/// Where the muzzle of the `weapon` the body holds up at `target` is (third
+/// person): posed standing, which is near enough while it moves too. For
+/// the line along a shot.
+pub fn avatar_muzzle(player: &Player, target: Vec3, weapon: Weapon) -> Vec3 {
     let feet = player.pos - Vec3::Y * if player.mode == MoveMode::Walk { FLOOR } else { EYE + FLOOR };
-    walker_muzzle(feet + Vec3::Y * FLOOR, player.heading, target)
+    walker_muzzle(feet + Vec3::Y * FLOOR, player.heading, target, weapon)
 }
 
 fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
@@ -1884,20 +2706,24 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         parts.push(commands.spawn((mesh, MeshMaterial3d(material.clone()), Transform::from_translation(*at), ChildOf(parent))).id());
     }
     let grip = Transform { translation: HAND_GRIP, rotation: Quat::from_rotation_x(-FRAC_PI_2), scale: Vec3::splat(HAND_GUN) };
-    let gun = commands.spawn((grip, Visibility::Inherited, ChildOf(parts[walker::FOREARMS[1]]))).id();
-    for (mesh, material) in [(&assets.gun[0], &assets.metal), (&assets.gun[1], &assets.metal), (&assets.gun[2], &assets.glow)] {
-        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(gun)));
-    }
+    let forearm = parts[walker::FOREARMS[1]];
+    let arms = ARMS
+        .iter()
+        .enumerate()
+        .map(|(k, &weapon)| {
+            let root = commands.spawn((grip, Visibility::Hidden, ChildOf(forearm))).id();
+            let glow = if cold(weapon) { &assets.cold } else { &assets.glow };
+            for (mesh, material) in assets.arms[k].iter().zip([&assets.metal, &assets.metal, glow]) {
+                commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(root)));
+            }
+            root
+        })
+        .collect();
     // Always there, just tiny between shots: see `animate_gun`.
-    let at = Transform::from_translation(MUZZLE).with_scale(Vec3::splat(1e-4));
-    let flash = commands.spawn((Mesh3d(assets.burst.clone()), MeshMaterial3d(assets.flash.clone()), at, ChildOf(gun))).id();
-    let light = commands
-        .spawn((
-            PointLight { color: srgb(255, 214, 140), intensity: 0.0, range: 10.0, shadow_maps_enabled: false, ..default() },
-            Transform::from_translation(MUZZLE + Vec3::new(0.0, 0.0, -0.1)),
-            ChildOf(gun),
-        ))
-        .id();
+    let tiny = Transform::from_translation(HAND_GRIP).with_scale(Vec3::splat(1e-4));
+    let flash = commands.spawn((Mesh3d(assets.burst.clone()), MeshMaterial3d(assets.flash.clone()), tiny, ChildOf(forearm))).id();
+    let lamp = PointLight { color: srgb(255, 214, 140), intensity: 0.0, range: 10.0, shadow_maps_enabled: false, ..default() };
+    let light = commands.spawn((lamp, Transform::from_translation(HAND_GRIP), ChildOf(forearm))).id();
     let look = &assets.javelin;
     let held = Transform::from_translation(HAND_GRIP).with_scale(Vec3::splat(1e-4));
     let spear = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()), held);
@@ -1917,7 +2743,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         .id();
     commands.entity(root).insert(Avatar {
         parts,
-        gun,
+        arms,
         flash,
         light,
         spear,
@@ -1950,7 +2776,7 @@ fn animate_avatar(
     player: Res<Player>,
     combat: Res<Combat>,
     quiver: Res<Quiver>,
-    energy: Res<PlayerEnergy>,
+    (energy, grip): (Res<PlayerEnergy>, Res<Grip>),
     mut world: ResMut<CollisionWorld>,
     mut avatars: Query<(&mut Avatar, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<Avatar>>,
@@ -1961,9 +2787,10 @@ fn animate_avatar(
     let seen = player.third_person && player.boom > 0.6;
     visibility.set_if_neq(if seen { Visibility::Inherited } else { Visibility::Hidden });
     let t = combat.since_shot;
-    let gun = settings.weapon == Weapon::Gun;
-    let firing = seen && gun && t < 0.06;
+    let weapon = settings.weapon;
+    let firing = seen && arm(weapon).is_some() && t < 0.06;
     if let Ok(mut light) = lights.get_mut(avatar.light) {
+        light.color = if cold(weapon) { srgb(150, 225, 255) } else { srgb(255, 214, 140) };
         light.intensity = if firing { 40_000.0 * (1.0 - t / 0.06) } else { 0.0 };
     }
     // Frozen with the game while paused.
@@ -2059,11 +2886,14 @@ fn animate_avatar(
     let along = player.sling.as_ref().map(|s| s.flight.direction(s.s));
     let thrown = quiver.since_throw;
     let aiming = match settings.weapon {
-        Weapon::Gun => t < 0.5,
         Weapon::Javelin => along.is_some() || thrown < 0.4,
         // Each ball sent off with a push of the hand.
         Weapon::Energy => energy.since_throw < 0.35,
         Weapon::Empty => false,
+        // Holding something up with the gravity gun; else for a moment
+        // after each shot.
+        Weapon::Gravity if grip.holding() => true,
+        _ => t < 0.5,
     };
     let rate = if aiming { 25.0 } else { 5.0 };
     a.aim += ((aiming as u8 as f32) - a.aim) * ease(rate);
@@ -2075,11 +2905,11 @@ fn animate_avatar(
                 let (from, dir) = player.sight();
                 let target = from + dir * world.ray(from, from + dir * 80.0).map_or(80.0, |h| 80.0 * h.t);
                 let swing = match settings.weapon {
-                    // Each shot kicks the gun up.
-                    Weapon::Gun => 0.35 * if t < 0.03 { t / 0.03 } else { (-(t - 0.03) / 0.08).exp() },
                     Weapon::Energy => 0.0,
                     // From over the shoulder down through the throw.
-                    _ => 0.5 - 0.9 * smoothstep(0.0, 0.3, thrown),
+                    Weapon::Javelin => 0.5 - 0.9 * smoothstep(0.0, 0.3, thrown),
+                    // Each shot kicks the gun up.
+                    _ => 0.35 * kick(t),
                 };
                 ((target - shoulder).normalize_or(dir), swing)
             }
@@ -2093,8 +2923,16 @@ fn animate_avatar(
             *tf = pose;
         }
     }
-    if let Ok(mut held) = shown.get_mut(a.gun) {
-        held.set_if_neq(if gun { Visibility::Inherited } else { Visibility::Hidden });
+    for (&held, &kind) in a.arms.iter().zip(&ARMS) {
+        if let Ok(mut held) = shown.get_mut(held) {
+            held.set_if_neq(if kind == weapon { Visibility::Inherited } else { Visibility::Hidden });
+        }
+    }
+    // The flash and its light at the end of whichever barrel it is.
+    let grip_at = Transform { translation: HAND_GRIP, rotation: Quat::from_rotation_x(-FRAC_PI_2), scale: Vec3::splat(HAND_GUN) };
+    let muzzle = grip_at.transform_point(muzzle_of(weapon));
+    if let Ok(mut light) = parts.get_mut(a.light) {
+        light.translation = muzzle;
     }
     // The javelin: held up past the arm while it hangs, turning to point
     // along it as it comes up; tiny while it isn't in hand.
@@ -2108,8 +2946,10 @@ fn animate_avatar(
     }
     a.since_shot = t;
     if let Ok(mut flash) = parts.get_mut(a.flash) {
-        flash.rotation = Quat::from_rotation_z(a.roll);
-        flash.scale = Vec3::splat(if firing { 0.9 + 0.5 * (1.0 - t / 0.06) } else { 1e-4 });
+        flash.translation = muzzle;
+        flash.rotation = grip_at.rotation * Quat::from_rotation_z(a.roll);
+        let size = HAND_GUN * (0.9 + 0.5 * (1.0 - t / 0.06));
+        flash.scale = Vec3::splat(if firing && flashes(weapon) { size } else { 1e-4 });
     }
 }
 
@@ -2243,7 +3083,7 @@ mod tests {
         (player.pos, player.heading, player.third_person) = (Vec3::new(1.0, FLOOR, 2.0), 0.4, true);
         let shoulder = player.eye() + Quat::from_rotation_y(0.4) * Vec3::new(0.09, -0.4, 0.0);
         for target in [Vec3::new(-3.0, 1.5, -8.0), Vec3::new(5.0, 6.0, -4.0), Vec3::new(0.0, 0.0, -3.0)] {
-            let muzzle = avatar_muzzle(&player, target);
+            let muzzle = avatar_muzzle(&player, target, Weapon::Gun);
             let reach = muzzle - shoulder;
             assert!((0.6..1.0).contains(&reach.length()), "{target}: muzzle {:.2} m from the shoulder", reach.length());
             let towards = reach.normalize().dot((target - shoulder).normalize());

@@ -10,14 +10,18 @@ mod debug;
 mod effects;
 mod enemies;
 mod energy;
+mod explosives;
 mod geometry;
+mod gravity;
 mod javelin;
 mod maze;
 mod mesher;
 mod models;
 mod physics;
+mod pickups;
 mod player;
 mod procedural;
+mod sfx;
 mod spawn;
 mod textures;
 mod ui;
@@ -66,6 +70,7 @@ fn main() {
             effects::EffectsPlugin,
             vehicles::VehiclePlugin,
         ))
+        .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -235,6 +240,22 @@ pub struct PlayerSettings {
     pub energy_max: u32,
     pub energy_speed: f32,
     pub energy_damage: f32,
+    /// The shotgun's damage for each of its pellets, the machine gun's for
+    /// each bullet, and the railgun's for each one it goes through.
+    pub shotgun_damage: f32,
+    pub smg_damage: f32,
+    pub rail_damage: f32,
+    /// Rockets and grenades: how much a blast hurts at its middle; how fast
+    /// any blast throws what's right by it (m/s); and how much of the
+    /// player's own they feel (a share: the throw is all there).
+    pub rocket_damage: f32,
+    pub grenade_damage: f32,
+    pub blast_push: f32,
+    pub self_damage: f32,
+    /// Ammunition never runs out; and how many boxes of it (and of health)
+    /// lie about a new world.
+    pub unlimited_ammo: bool,
+    pub pickups: u32,
     /// Third person: seconds to turn about on the spot.
     pub turn_time: f32,
     /// Third person: the tightest circle the body can run round at the
@@ -295,6 +316,15 @@ impl Default for PlayerSettings {
             energy_max: 8,
             energy_speed: 30.0,
             energy_damage: 25.0,
+            shotgun_damage: 9.0,
+            smg_damage: 9.0,
+            rail_damage: 130.0,
+            rocket_damage: 90.0,
+            grenade_damage: 100.0,
+            blast_push: 15.0,
+            self_damage: 0.3,
+            unlimited_ammo: false,
+            pickups: 14,
             turn_time: 0.3,
             turn_radius: 1.0,
             acceleration: 20.0,
@@ -689,12 +719,10 @@ fn setup(
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
     mut gizmo_store: ResMut<GizmoConfigStore>,
     player_settings: Res<PlayerSettings>,
 ) {
     let tex = textures::load(&asset_server);
-    let drawn = textures::generate(&mut images);
     let water = materials.add(StandardMaterial {
         base_color: Color::srgba(0.16, 0.42, 0.58, 0.62),
         alpha_mode: AlphaMode::Blend,
@@ -717,9 +745,9 @@ fn setup(
         Mat::Plain => surface(&tex.ceiling),
         Mat::Stone => surface(&tex.floor),
         Mat::Brick => surface(&tex.wall),
-        Mat::Office => surface(&drawn.office),
-        Mat::Flats => surface(&drawn.flats),
-        Mat::Planks => surface(&drawn.planks),
+        Mat::Office => surface(&tex.office),
+        Mat::Flats => surface(&tex.flats),
+        Mat::Planks => surface(&tex.planks),
         Mat::Water => water.clone(),
     });
     let assets = MazeAssets {
@@ -987,6 +1015,7 @@ fn game_clock(
     tracker: Res<CellTracker>,
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
+    mut sfx: ResMut<sfx::Sfx>,
 ) {
     let Some(current) = current else { return };
     if !game.playing() || game.won.is_some() {
@@ -1002,6 +1031,7 @@ fn game_clock(
     if current.at_goal(player.pos, tracker.cell) {
         game.won = Some(game.elapsed);
         game.win_dialog = true;
+        sfx.play(sfx::Sound::Win);
     }
 }
 

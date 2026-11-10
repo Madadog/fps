@@ -28,62 +28,62 @@ const REPEAT: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spawnable {
-    Cube = 0,
-    Walker = 1,
-    Fly = 2,
-    Centipede = 3,
-    Ghost = 4,
-    Motorcycle = 5,
-    Sedan = 6,
-    Jeep = 7,
-    Helicopter = 8,
+    Cube,
+    Creature(Species),
+    Vehicle(Kind),
 }
 
 impl Spawnable {
-    pub const ALL: [Spawnable; 9] = [
+    pub const COUNT: usize = 1 + Species::COUNT + 4;
+    /// In the order of the number keys (for the first nine).
+    pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
-        Spawnable::Walker,
-        Spawnable::Fly,
-        Spawnable::Centipede,
-        Spawnable::Ghost,
-        Spawnable::Motorcycle,
-        Spawnable::Sedan,
-        Spawnable::Jeep,
-        Spawnable::Helicopter,
+        Spawnable::Creature(Species::Walker),
+        Spawnable::Creature(Species::Fly),
+        Spawnable::Creature(Species::Centipede),
+        Spawnable::Creature(Species::Ghost),
+        Spawnable::Vehicle(Kind::Motorcycle),
+        Spawnable::Vehicle(Kind::Sedan),
+        Spawnable::Vehicle(Kind::Jeep),
+        Spawnable::Vehicle(Kind::Helicopter),
+        Spawnable::Creature(Species::Brute),
+        Spawnable::Creature(Species::Bomber),
+        Spawnable::Creature(Species::Spitter),
+        Spawnable::Creature(Species::Hopper),
+        Spawnable::Creature(Species::Statue),
+        Spawnable::Creature(Species::Turtle),
+        Spawnable::Creature(Species::Sheep),
+        Spawnable::Creature(Species::Pigeon),
     ];
+
+    /// Where it is in [`Spawnable::ALL`].
+    pub fn index(self) -> usize {
+        Spawnable::ALL.iter().position(|k| *k == self).unwrap_or(0)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Spawnable::Cube => "Cube",
-            Spawnable::Walker => "Walker",
-            Spawnable::Fly => "Fly",
-            Spawnable::Centipede => "Centipede",
-            Spawnable::Ghost => "Ghost",
-            kind => kind.vehicle().map_or("", Kind::name),
+            Spawnable::Creature(species) => species.name(),
+            Spawnable::Vehicle(kind) => kind.name(),
         }
     }
 
     pub fn about(self) -> &'static str {
         match self {
             Spawnable::Cube => "a wooden crate: push it, stack it, stand on it",
-            Spawnable::Walker => "sees what it's after, then chases it",
-            Spawnable::Fly => "hears what's near, flies over walls",
-            Spawnable::Centipede => "a head and its segments: kill one in the middle and it splits in two",
-            Spawnable::Ghost => "throws energy balls, keeping its distance",
-            Spawnable::Motorcycle => "quick, and leans into turns (E to get on)",
-            Spawnable::Sedan => "fast on the flat (E to get in; Space: handbrake)",
-            Spawnable::Jeep => "big wheels for rough ground and slopes",
-            Spawnable::Helicopter => "Space up, C down; the rotor needs a moment to spin up",
+            Spawnable::Creature(species) => species.about(),
+            Spawnable::Vehicle(Kind::Motorcycle) => "quick, and leans into turns (E to get on)",
+            Spawnable::Vehicle(Kind::Sedan) => "fast on the flat (E to get in; Space: handbrake)",
+            Spawnable::Vehicle(Kind::Jeep) => "big wheels, all of them driven, for rough ground and slopes",
+            Spawnable::Vehicle(Kind::Helicopter) => "Space up, C down; the rotor needs a moment to spin up",
         }
     }
 
     /// The vehicle it is, if it is one.
     pub fn vehicle(self) -> Option<Kind> {
         match self {
-            Spawnable::Motorcycle => Some(Kind::Motorcycle),
-            Spawnable::Sedan => Some(Kind::Sedan),
-            Spawnable::Jeep => Some(Kind::Jeep),
-            Spawnable::Helicopter => Some(Kind::Helicopter),
+            Spawnable::Vehicle(kind) => Some(kind),
             _ => None,
         }
     }
@@ -91,11 +91,8 @@ impl Spawnable {
     /// The creature it is, if it is one.
     pub fn species(self) -> Option<Species> {
         match self {
-            Spawnable::Cube | Spawnable::Motorcycle | Spawnable::Sedan | Spawnable::Jeep | Spawnable::Helicopter => None,
-            Spawnable::Walker => Some(Species::Walker),
-            Spawnable::Fly => Some(Species::Fly),
-            Spawnable::Centipede => Some(Species::Centipede),
-            Spawnable::Ghost => Some(Species::Ghost),
+            Spawnable::Creature(species) => Some(species),
+            _ => None,
         }
     }
 }
@@ -119,8 +116,9 @@ pub struct SpawnSettings {
     pub hover: Option<Spawnable>,
     /// Why the last spawn didn't happen, and for how much longer to say so.
     pub note: Option<(String, f32)>,
-    /// How many spawned things there are of each kind.
-    pub counts: [usize; 9],
+    /// How many spawned things there are of each kind (as in
+    /// [`Spawnable::ALL`]).
+    pub counts: [usize; Spawnable::COUNT],
 }
 
 impl Default for SpawnSettings {
@@ -135,7 +133,7 @@ impl Default for SpawnSettings {
             clear: false,
             hover: None,
             note: None,
-            counts: [0; 9],
+            counts: [0; Spawnable::COUNT],
         }
     }
 }
@@ -168,6 +166,7 @@ fn keys(
     if !game.playing() {
         return;
     }
+    // (The first nine; the rest are picked from the menu.)
     let digits = [
         KeyCode::Digit1,
         KeyCode::Digit2,
@@ -267,8 +266,8 @@ pub fn place(
             })
         }
         _ => {
-            // Centipedes' heads and ghosts walk like walkers.
-            let walks = kind != Spawnable::Fly;
+            // All but flies stand on the ground (pigeons too, to start with).
+            let walks = kind != Spawnable::Creature(Species::Fly);
             let half = if walks { HALF } else { 0.0 };
             let base = if walks && normal.y > 0.5 {
                 point + Vec3::Y * (HALF + RADIUS + 0.05)
@@ -301,9 +300,9 @@ fn spawn(
     vehicle_assets: Option<Res<VehicleAssets>>,
     spawned: Query<(Entity, &Spawned)>,
 ) {
-    let mut counts = [0; 9];
+    let mut counts = [0; Spawnable::COUNT];
     for (_, s) in &spawned {
-        counts[s.0 as usize] += 1;
+        counts[s.0.index()] += 1;
     }
     settings.counts = counts;
     if let Some((_, left)) = &mut settings.note {
@@ -369,24 +368,26 @@ fn preview(
             Spawnable::Cube => {
                 gizmos.cube(Transform { translation: pos, rotation: rot, scale: Vec3::splat(settings.cube_size) }, good);
             }
-            Spawnable::Walker | Spawnable::Ghost => {
-                for y in [-HALF, HALF] {
-                    gizmos.sphere(Isometry3d::from_translation(pos + Vec3::Y * y), RADIUS, good);
-                }
-                for x in [-RADIUS, RADIUS] {
-                    gizmos.line(pos + Vec3::new(x, -HALF, 0.0), pos + Vec3::new(x, HALF, 0.0), good);
-                }
-            }
-            Spawnable::Fly => {
-                gizmos.sphere(Isometry3d::from_translation(pos), 0.45, good);
-            }
-            _ => {
+            Spawnable::Creature(Species::Centipede) => {
                 // A centipede's head, on the floor, and the coil of its body round it.
                 let floor = pos - Vec3::Y * (HALF + RADIUS);
                 gizmos.sphere(Isometry3d::from_translation(floor + Vec3::Y * SEGMENT), SEGMENT, good);
                 let coil = Isometry3d::new(floor + Vec3::Y * 0.02, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
                 gizmos.circle(coil, 0.9, good);
             }
+            Spawnable::Creature(species) => {
+                // What of it can be hit: a ball, or two with their sides joined.
+                let (a, b, r) = species.shape(pos, false);
+                for at in [a, b] {
+                    gizmos.sphere(Isometry3d::from_translation(at), r, good);
+                }
+                if a.distance(b) > 1e-3 {
+                    for x in [-r, r] {
+                        gizmos.line(a + Vec3::X * x, b + Vec3::X * x, good);
+                    }
+                }
+            }
+            Spawnable::Vehicle(_) => {}
         },
         None => gizmos.cross(Isometry3d::from_translation(target.0), 0.3, Color::srgb(1.0, 0.35, 0.3)),
     }

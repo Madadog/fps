@@ -1,17 +1,26 @@
-//! The player's side of the fight: health, weapons and dying.
+//! The player's side of the fight: health, weapons, ammunition and dying.
 //!
 //! The scroll wheel or the number keys pick what's in hand: nothing, the
-//! gun, the javelin ([`crate::javelin`]) or energy balls
-//! ([`crate::energy`]). The gun is hitscan along the crosshair, stopped by
-//! walls, cubes (which it knocks about) and enemies, but not allies, and
-//! leaves a line along the shot and a hole and a burst of sparks where it
-//! hits ([`crate::effects`]); armed creatures' guns work the same way
-//! ([`shoot`]). Weapons are drawn as sprites at the bottom of the screen or
-//! as 3D models ([`crate::models`]); in third person the body holds them.
-//! Shots wake up enemies nearby. Dying puts the player back at the start
-//! with full health.
+//! pistol, the javelin ([`crate::javelin`]), energy balls
+//! ([`crate::energy`]), the shotgun, the machine gun, the railgun, rockets
+//! and grenades ([`crate::explosives`]) or the gravity gun
+//! ([`crate::gravity`]). The guns are hitscan along the crosshair, stopped
+//! by walls, cubes (which they knock about) and enemies, but not allies,
+//! and leave a line along the shot and a hole and a burst of sparks where
+//! it hits ([`crate::effects`]): the pistol one steady shot at a time, the
+//! shotgun a spread of pellets, the machine gun a stream that wanders the
+//! longer it's held, the railgun one beam through everyone in its way.
+//! Armed creatures' guns work the same way ([`shoot`]).
+//!
+//! All but the javelin, the energy balls and the gravity gun use up
+//! ammunition ([`Arsenal`]): so much to start with, more in the boxes lying
+//! about the world and dropped by enemies ([`crate::pickups`]), unless the
+//! settings say it never runs out.
+//!
+//! Weapons are drawn as sprites at the bottom of the screen or as 3D models
+//! ([`crate::models`]); in third person the body holds them. Shots wake up
+//! enemies nearby. Dying puts the player back at the start with full health.
 
-use bevy::audio::Volume;
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
@@ -22,9 +31,13 @@ use crate::cubes::{Cubes, PhysicsSet};
 use crate::effects::{Effects, Struck};
 use crate::enemies::{self, Creature, CreatureAssets, CreatureSet, Hitbox, Side, Who, first_hit};
 use crate::energy;
+use crate::explosives;
+use crate::gravity::Grip;
 use crate::javelin::{self, Quiver};
+use crate::maze::Rng;
 use crate::models;
 use crate::player::{AIM_HOLD, MoveMode, Player};
+use crate::sfx::{Sfx, Sound};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
 /// How far a shot carries.
@@ -39,6 +52,17 @@ const KNOCK: f32 = 0.6;
 const RAISE: f32 = 0.18;
 /// Scrolling this many pixels (on a touchpad) changes weapon once.
 const SCROLL_STEP: f32 = 40.0;
+/// The shotgun: how many pellets a shot, how widely they spread (radians)
+/// and how long until the next (s).
+pub const PELLETS: u32 = 9;
+const SHOTGUN: (f32, f32) = (0.07, 0.85);
+/// The machine gun: shots a second; how far off its aim is to start with
+/// (radians), how much more with each shot, up to how much, and how quickly
+/// it steadies (radians a second).
+const SMG_RATE: f32 = 12.0;
+const BLOOM: (f32, f32, f32, f32) = (0.008, 0.005, 0.045, 0.09);
+/// The railgun: seconds between shots.
+const RAIL_PERIOD: f32 = 1.4;
 
 /// What's in hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -48,32 +72,101 @@ pub enum Weapon {
     Gun,
     Javelin,
     Energy,
+    Shotgun,
+    Smg,
+    Rail,
+    Rocket,
+    Grenade,
+    Gravity,
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 4] = [Weapon::Empty, Weapon::Gun, Weapon::Javelin, Weapon::Energy];
+    pub const ALL: [Weapon; 10] = [
+        Weapon::Empty,
+        Weapon::Gun,
+        Weapon::Javelin,
+        Weapon::Energy,
+        Weapon::Shotgun,
+        Weapon::Smg,
+        Weapon::Rail,
+        Weapon::Rocket,
+        Weapon::Grenade,
+        Weapon::Gravity,
+    ];
     /// The keys picking each, in the order of [`Weapon::ALL`].
-    pub const KEYS: [KeyCode; 4] = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4];
+    pub const KEYS: [KeyCode; 10] = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+        KeyCode::Digit0,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Weapon::Empty => "Empty",
-            Weapon::Gun => "Gun",
+            Weapon::Gun => "Pistol",
             Weapon::Javelin => "Javelin",
             Weapon::Energy => "Energy balls",
+            Weapon::Shotgun => "Shotgun",
+            Weapon::Smg => "Machine gun",
+            Weapon::Rail => "Railgun",
+            Weapon::Rocket => "Rocket launcher",
+            Weapon::Grenade => "Grenade launcher",
+            Weapon::Gravity => "Gravity gun",
         }
     }
 
-    /// The one whose name starts with `name` (any case).
+    /// A word for it, for where there's little room.
+    pub fn short(self) -> &'static str {
+        match self {
+            Weapon::Empty => "Empty",
+            Weapon::Gun => "Pistol",
+            Weapon::Javelin => "Javelin",
+            Weapon::Energy => "Energy",
+            Weapon::Shotgun => "Shotgun",
+            Weapon::Smg => "MG",
+            Weapon::Rail => "Rail",
+            Weapon::Rocket => "Rockets",
+            Weapon::Grenade => "Grenades",
+            Weapon::Gravity => "Gravity",
+        }
+    }
+
+    /// What it does, in a line.
+    pub fn about(self) -> &'static str {
+        match self {
+            Weapon::Empty => "Nothing in hand: right click spawns",
+            Weapon::Gun => "One steady shot at a time",
+            Weapon::Javelin => "Thrown in an arc, through everyone in its way; right click rides one",
+            Weapon::Energy => "Balls that gather round you; right click calls back those thrown",
+            Weapon::Shotgun => "A spread of pellets: deadly up close, knocks crates flying",
+            Weapon::Smg => "A stream of bullets that wanders the longer you hold it",
+            Weapon::Rail => "One beam, slow to come again, through everyone in line",
+            Weapon::Rocket => "Flies straight and blows up: at your feet, it throws you into the air",
+            Weapon::Grenade => "Lobbed, bouncing, blowing up after a moment or on whoever it hits",
+            Weapon::Gravity => "Right click picks a crate up and puts it down; left click throws it, or shoves what's ahead",
+        }
+    }
+
+    /// The one whose name (or short name; any case) starts with `name`; a
+    /// "gun" is the pistol.
     pub fn named(name: &str) -> Option<Weapon> {
         let name = name.to_lowercase();
-        Weapon::ALL.into_iter().find(|w| !name.is_empty() && w.name().to_lowercase().starts_with(&name))
+        let starts = |n: &str| !name.is_empty() && n.to_lowercase().starts_with(&name);
+        let known = Weapon::ALL.into_iter().find(|w| starts(w.name())).or(Weapon::ALL.into_iter().find(|w| starts(w.short())));
+        known.or((name == "gun").then_some(Weapon::Gun)).or((name == "smg").then_some(Weapon::Smg))
     }
 
     /// Right click does something with it in hand (rides the javelin, calls
-    /// back energy balls), rather than spawn.
+    /// back energy balls, picks things up), rather than spawn.
     pub fn uses_right_click(self) -> bool {
-        matches!(self, Weapon::Javelin | Weapon::Energy)
+        matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity)
     }
 
     /// `steps` further along the list (back if negative), round and round.
@@ -81,6 +174,119 @@ impl Weapon {
         let n = Weapon::ALL.len() as i32;
         let i = Weapon::ALL.iter().position(|w| *w == self).unwrap_or(0) as i32;
         Weapon::ALL[(i + steps).rem_euclid(n) as usize]
+    }
+
+    /// What it uses up, a round a shot.
+    pub fn ammo(self) -> Option<Ammo> {
+        match self {
+            Weapon::Gun | Weapon::Smg => Some(Ammo::Bullets),
+            Weapon::Shotgun => Some(Ammo::Shells),
+            Weapon::Rail => Some(Ammo::Cells),
+            Weapon::Rocket => Some(Ammo::Rockets),
+            Weapon::Grenade => Some(Ammo::Grenades),
+            Weapon::Empty | Weapon::Javelin | Weapon::Energy | Weapon::Gravity => None,
+        }
+    }
+
+    /// Shot along the crosshair, hitting at once (the guns).
+    pub fn hitscan(self) -> bool {
+        matches!(self, Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rail)
+    }
+
+    /// Held in a fist and pointed (so drawn as the gun is, in hand).
+    pub fn held(self) -> bool {
+        !matches!(self, Weapon::Empty | Weapon::Energy)
+    }
+}
+
+/// What the weapons use up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ammo {
+    Bullets,
+    Shells,
+    Cells,
+    Rockets,
+    Grenades,
+}
+
+impl Ammo {
+    pub const ALL: [Ammo; 5] = [Ammo::Bullets, Ammo::Shells, Ammo::Cells, Ammo::Rockets, Ammo::Grenades];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Ammo::Bullets => "bullets",
+            Ammo::Shells => "shells",
+            Ammo::Cells => "cells",
+            Ammo::Rockets => "rockets",
+            Ammo::Grenades => "grenades",
+        }
+    }
+
+    /// How much there is to start with, how much can be carried, and how
+    /// much is in a box of it.
+    pub fn amounts(self) -> (u32, u32, u32) {
+        match self {
+            Ammo::Bullets => (80, 300, 40),
+            Ammo::Shells => (16, 60, 8),
+            Ammo::Cells => (8, 30, 4),
+            Ammo::Rockets => (8, 30, 4),
+            Ammo::Grenades => (8, 30, 4),
+        }
+    }
+}
+
+/// The ammunition in hand.
+#[derive(Resource)]
+pub struct Arsenal {
+    /// Per [`Ammo`].
+    pub ammo: [u32; 5],
+    /// Said on the HUD for a moment (what was picked up, what's run out),
+    /// and for how much longer.
+    pub note: Option<(String, f32)>,
+}
+
+impl Default for Arsenal {
+    fn default() -> Self {
+        Arsenal { ammo: Ammo::ALL.map(|a| a.amounts().0), note: None }
+    }
+}
+
+impl Arsenal {
+    /// How many rounds are left for `weapon` (none: it doesn't use any).
+    pub fn left(&self, weapon: Weapon) -> Option<u32> {
+        weapon.ammo().map(|a| self.ammo[a as usize])
+    }
+
+    /// Use up a round for `weapon`, if it needs one and there is one
+    /// (`unlimited`: there always is). False if it can't shoot.
+    pub fn spend(&mut self, weapon: Weapon, unlimited: bool) -> bool {
+        let Some(ammo) = weapon.ammo().filter(|_| !unlimited) else { return true };
+        let left = &mut self.ammo[ammo as usize];
+        if *left == 0 {
+            self.say(format!("Out of {}", ammo.name()));
+            return false;
+        }
+        *left -= 1;
+        true
+    }
+
+    /// `n` more of `ammo`, as far as there's room: how many were taken.
+    pub fn add(&mut self, ammo: Ammo, n: u32) -> u32 {
+        let left = &mut self.ammo[ammo as usize];
+        let taken = n.min(ammo.amounts().1.saturating_sub(*left));
+        *left += taken;
+        taken
+    }
+
+    /// At least what there is to start with, of everything (back to life).
+    pub fn top_up(&mut self) {
+        for a in Ammo::ALL {
+            self.ammo[a as usize] = self.ammo[a as usize].max(a.amounts().0);
+        }
+    }
+
+    pub fn say(&mut self, text: String) {
+        self.note = Some((text, 2.0));
     }
 }
 
@@ -95,15 +301,17 @@ pub struct Combat {
     pub died: f32,
     /// Untouchable for a moment after coming back to life.
     pub grace: f32,
-    /// Since the last shot, for the gun's animation.
+    /// Since the last shot, for the weapons' animations.
     pub since_shot: f32,
     /// What was in hand last frame, and how long ago that changed.
     pub weapon: Weapon,
     pub since_switch: f32,
-    cooldown: f32,
+    /// How far the machine gun's aim has wandered (radians).
+    pub bloom: f32,
+    pub(crate) cooldown: f32,
     /// The trigger has been let go since play resumed (or the gun came out),
     /// so the click that closes the menu doesn't fire.
-    armed: bool,
+    pub(crate) armed: bool,
     hurt: bool,
 }
 
@@ -119,6 +327,7 @@ impl Default for Combat {
             since_shot: 10.0,
             weapon: Weapon::default(),
             since_switch: 10.0,
+            bloom: 0.0,
             cooldown: 0.0,
             armed: false,
             hurt: false,
@@ -135,17 +344,46 @@ impl Combat {
         self.flash = 0.5;
         self.hurt = true;
     }
+
+    /// The trigger: true when `weapon` (in hand, and `held` down) fires now.
+    /// The click that closes the menu or comes with the weapon doesn't
+    /// count: it has to be let go first.
+    pub fn trigger(&mut self, aiming: bool, held: bool) -> bool {
+        if !aiming {
+            self.armed = false;
+            return false;
+        }
+        self.armed |= !held;
+        held && self.armed && self.cooldown <= 0.0
+    }
 }
 
 #[derive(Resource)]
 struct WeaponAssets {
-    /// The gun: idle, then the three frames of firing.
-    gun: [Handle<Image>; 4],
-    /// The javelin: in hand, three frames of throwing it (the hand empty),
-    /// then four of riding one.
-    javelin: [Handle<Image>; 8],
-    fire: Handle<AudioSource>,
-    hurt: Handle<AudioSource>,
+    /// Per [`Weapon`], its pictures in hand: at rest first, then firing
+    /// (none: nothing's drawn in hand).
+    frames: Vec<Vec<Handle<Image>>>,
+}
+
+/// The pictures of `weapon` in hand, by name (`fps/<name>.png`).
+fn frame_names(weapon: Weapon) -> Vec<String> {
+    let fire = |stem: &str| ["idle", "fire_1", "fire_2", "fire_3"].iter().map(|f| format!("{stem}_{f}")).collect::<Vec<_>>();
+    match weapon {
+        Weapon::Empty | Weapon::Energy => Vec::new(),
+        Weapon::Gun => fire("gun"),
+        // In hand, three of throwing it (the hand empty), four of riding one.
+        Weapon::Javelin => ["idle", "throw_1", "throw_2", "throw_3", "slingshot_1", "slingshot_2", "slingshot_3", "slingshot_4"]
+            .iter()
+            .map(|f| format!("javelin_{f}"))
+            .collect(),
+        Weapon::Shotgun => fire("shotgun"),
+        Weapon::Smg => fire("smg"),
+        Weapon::Rail => fire("rail"),
+        Weapon::Rocket => fire("rocket"),
+        Weapon::Grenade => fire("grenade"),
+        // And two of it holding something.
+        Weapon::Gravity => fire("gravity").into_iter().chain(["gravity_hold_1".to_string(), "gravity_hold_2".to_string()]).collect(),
+    }
 }
 
 /// The weapon sprite at the bottom of the screen.
@@ -165,7 +403,7 @@ pub struct CombatPlugin;
 
 impl Plugin for CombatPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Combat>().add_systems(Startup, setup).add_systems(
+        app.init_resource::<Combat>().init_resource::<Arsenal>().add_systems(Startup, setup).add_systems(
             Update,
             (
                 (reset, javelin::reset, energy::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
@@ -173,8 +411,11 @@ impl Plugin for CombatPlugin {
                 fire,
                 javelin::wield,
                 energy::wield,
+                explosives::wield,
                 javelin::fly,
                 energy::fly,
+                explosives::fly,
+                explosives::detonate,
                 enemies::split_centipedes,
                 suffer,
                 show_weapon,
@@ -188,15 +429,14 @@ impl Plugin for CombatPlugin {
 }
 
 fn setup(mut commands: Commands, server: Res<AssetServer>) {
-    let image = |path: String| -> Handle<Image> {
-        server.load_builder().with_settings(|s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest()).load(path)
+    let image = |name: String| -> Handle<Image> {
+        let nearest = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
+        server.load_builder().with_settings(nearest).load(format!("fps/{name}.png"))
     };
-    let gun = ["idle", "fire_1", "fire_2", "fire_3"].map(|f| image(format!("fps/gun_{f}.png")));
-    let javelin = ["idle", "throw_1", "throw_2", "throw_3", "slingshot_1", "slingshot_2", "slingshot_3", "slingshot_4"]
-        .map(|f| image(format!("fps/javelin_{f}.png")));
+    let frames: Vec<Vec<Handle<Image>>> = Weapon::ALL.iter().map(|w| frame_names(*w).into_iter().map(image).collect()).collect();
     commands.spawn((
         Held { bob: 0.0, sway: 0.0, time: 0.0 },
-        ImageNode::new(gun[0].clone()),
+        ImageNode::new(frames[Weapon::Gun as usize][0].clone()),
         Node {
             position_type: PositionType::Absolute,
             width: Val::Vh(GUN_SIZE),
@@ -207,18 +447,20 @@ fn setup(mut commands: Commands, server: Res<AssetServer>) {
             ..default()
         },
     ));
-    let (fire, hurt) = (server.load("sfx/gun_fire.ogg"), server.load("sfx/player_hurt.ogg"));
-    commands.insert_resource(WeaponAssets { gun, javelin, fire, hurt });
+    commands.insert_resource(WeaponAssets { frames });
 }
 
-/// A new world: full health, fresh tallies.
-fn reset(mut combat: ResMut<Combat>, settings: Res<PlayerSettings>) {
+/// A new world: full health, fresh tallies, the ammunition there is to
+/// start with.
+fn reset(mut combat: ResMut<Combat>, mut arsenal: ResMut<Arsenal>, settings: Res<PlayerSettings>) {
     *combat = Combat { health: settings.health, weapon: settings.weapon, ..default() };
+    *arsenal = Arsenal::default();
 }
 
 /// The scroll wheel goes through the weapons: down to the next, up to the
 /// one before; the number keys pick one. Not while riding a javelin (it's
-/// in hand).
+/// in hand), nor while the gravity gun holds something (the wheel moves
+/// that nearer and further).
 #[allow(clippy::too_many_arguments)]
 fn switch_weapon(
     time: Res<Time>,
@@ -226,16 +468,29 @@ fn switch_weapon(
     keys: Res<ButtonInput<KeyCode>>,
     game: Res<GameState>,
     player: Res<Player>,
+    grip: Res<Grip>,
     mut settings: ResMut<PlayerSettings>,
     mut combat: ResMut<Combat>,
+    mut arsenal: ResMut<Arsenal>,
+    mut sfx: ResMut<Sfx>,
     mut wheel: Local<f32>,
 ) {
-    combat.since_switch += time.delta_secs();
+    let dt = time.delta_secs();
+    combat.since_switch += dt;
+    combat.bloom = (combat.bloom - BLOOM.3 * dt).max(0.0);
+    if let Some((_, left)) = &mut arsenal.note {
+        *left -= dt;
+        if *left <= 0.0 {
+            arsenal.note = None;
+        }
+    }
     if game.aiming() && player.sling.is_none() {
-        *wheel += match scroll.unit {
-            MouseScrollUnit::Line => scroll.delta.y,
-            MouseScrollUnit::Pixel => scroll.delta.y / SCROLL_STEP,
-        };
+        if !grip.holding() {
+            *wheel += match scroll.unit {
+                MouseScrollUnit::Line => scroll.delta.y,
+                MouseScrollUnit::Pixel => scroll.delta.y / SCROLL_STEP,
+            };
+        }
         let steps = wheel.trunc();
         if steps != 0.0 {
             *wheel -= steps;
@@ -255,7 +510,11 @@ fn switch_weapon(
     if settings.weapon != combat.weapon {
         combat.weapon = settings.weapon;
         combat.since_switch = 0.0;
+        combat.since_shot = 10.0;
         combat.armed = false;
+        if game.playing() {
+            sfx.play(Sound::Switch);
+        }
     }
 }
 
@@ -282,40 +541,127 @@ pub fn shoot(
     match (hit, wall) {
         (Some((h, _)), _) if h.who != Who::Player => effects.impact(end, -dir, dir, Struck::Creature(h.side), false),
         (Some(_), _) => {}
-        (None, Some(wall)) => {
-            // The side seen (a 2D maze's floor is two-faced).
-            let normal = if wall.normal.dot(dir) > 0.0 { -wall.normal } else { wall.normal };
-            if let Some(cube) = wall.body {
-                cubes.kick(cube, end, dir * (KNOCK * damage));
-            }
-            // A vehicle (boxes after the cubes'): sparks off it, no hole (it
-            // may drive off).
-            let vehicle = wall.body.is_some_and(|k| k as usize >= cubes.count());
-            let struck = wall.body.filter(|_| !vehicle).map_or(Struck::Wall, Struck::Cube);
-            effects.impact(end, normal, dir, struck, !vehicle);
-        }
+        (None, Some(wall)) => strike_wall(cubes, effects, end, dir, wall, damage),
         (None, None) => {}
     }
     (end, hit.map(|(h, _)| h))
 }
 
-/// Where the gun on show has its muzzle, for the line along a shot at
+/// A shot going along `dir` hit the world (or a cube, or a vehicle) at
+/// `end`: a cube is knocked for `damage`; a hole and sparks are left.
+fn strike_wall(cubes: &mut Cubes, effects: &mut Effects, end: Vec3, dir: Vec3, wall: crate::collision::Hit, damage: f32) {
+    // The side seen (a 2D maze's floor is two-faced).
+    let normal = if wall.normal.dot(dir) > 0.0 { -wall.normal } else { wall.normal };
+    if let Some(cube) = wall.body {
+        cubes.kick(cube, end, dir * (KNOCK * damage));
+    }
+    // A vehicle (boxes after the cubes'): sparks off it, no hole (it
+    // may drive off).
+    let vehicle = wall.body.is_some_and(|k| k as usize >= cubes.count());
+    let struck = wall.body.filter(|_| !vehicle).map_or(Struck::Wall, Struck::Cube);
+    effects.impact(end, normal, dir, struck, !vehicle);
+}
+
+/// A shot like [`shoot`]'s that goes on through everyone it would hurt, as
+/// far as the world: where it ends, and all it hit, nearest first.
+#[allow(clippy::too_many_arguments)]
+pub fn shoot_through(
+    world: &mut CollisionWorld,
+    cubes: &mut Cubes,
+    effects: &mut Effects,
+    boxes: &[Hitbox],
+    (side, by): (Side, Who),
+    from: Vec3,
+    dir: Vec3,
+    damage: f32,
+) -> (Vec3, Vec<Hitbox>) {
+    let wall = world.ray(from, from + dir * RANGE);
+    let reach = wall.map_or(RANGE, |w| w.t * RANGE);
+    let to = from + dir * (reach + 1.0);
+    let harmed = boxes.iter().filter(|h| h.who != by && side.harms(h.side));
+    let mut hits: Vec<(Hitbox, f32)> = harmed.filter_map(|h| h.along(from, to).filter(|t| *t <= reach).map(|t| (*h, t))).collect();
+    hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+    for (h, t) in &hits {
+        if h.who != Who::Player {
+            effects.impact(from + dir * *t, -dir, dir, Struck::Creature(h.side), false);
+        }
+    }
+    let end = from + dir * reach;
+    if let Some(wall) = wall {
+        strike_wall(cubes, effects, end, dir, wall, damage);
+    }
+    (end, hits.into_iter().map(|(h, _)| h).collect())
+}
+
+/// `dir` turned a random way by up to `spread` radians (evenly over the
+/// cone's end).
+pub fn scatter(dir: Vec3, spread: f32, rng: &mut Rng) -> Vec3 {
+    if spread <= 0.0 {
+        return dir;
+    }
+    let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+    let (r, a) = (spread * unit(rng).sqrt(), std::f32::consts::TAU * unit(rng));
+    let side = dir.any_orthonormal_vector();
+    (dir + (side * a.cos() + dir.cross(side) * a.sin()) * r.tan()).normalize_or(dir)
+}
+
+/// Where the muzzle of `weapon` shows in its picture as it fires, in the
+/// picture's pixels (32 across, from its top left).
+fn sprite_muzzle(weapon: Weapon) -> Vec2 {
+    match weapon {
+        Weapon::Shotgun => Vec2::new(15.3, 9.3),
+        Weapon::Smg => Vec2::new(18.3, 12.6),
+        Weapon::Rail => Vec2::new(13.2, 7.6),
+        Weapon::Rocket => Vec2::new(15.2, 9.2),
+        Weapon::Grenade => Vec2::new(18.3, 13.5),
+        Weapon::Gravity => Vec2::new(19.2, 15.6),
+        _ => Vec2::new(25.0, 15.0),
+    }
+}
+
+/// Where `weapon` on show has its muzzle, for the line along a shot at
 /// `target`: the sprite's or the model's in first person (at rest), or the
 /// body's held up at the target in third person.
-fn muzzle(player: &Player, models: bool, fov: f32, target: Vec3) -> Vec3 {
+pub fn muzzle(player: &Player, weapon: Weapon, models: bool, fov: f32, target: Vec3) -> Vec3 {
     if player.third_person {
-        return models::avatar_muzzle(player, target);
+        return models::avatar_muzzle(player, target, weapon);
     }
     let at = if models {
-        models::gun_muzzle(fov)
+        models::gun_muzzle(weapon, fov)
     } else {
-        // In line with where the sprite's muzzle shows on the screen.
+        // In line with where the sprite's muzzle shows on the screen: the
+        // picture is a square [`GUN_SIZE`] of the window's height, standing
+        // on the middle of its bottom edge.
         let k = (fov.to_radians() * 0.5).tan();
-        Vec3::new(0.236 * k, -0.554 * k, -1.0) * 0.4
+        let px = sprite_muzzle(weapon);
+        let (x, y) = ((px.x - 16.0) / 32.0 * GUN_SIZE / 50.0, -1.0 + (32.0 - px.y) / 32.0 * GUN_SIZE / 50.0);
+        Vec3::new(x * k, y * k, -1.0) * 0.4
     };
     player.eye() + player.look_rotation() * at
 }
 
+/// How a gun shoots: how many pellets at once, how widely they scatter
+/// (radians), what each does, and how long until the next shot (s).
+struct Burst {
+    pellets: u32,
+    spread: f32,
+    damage: f32,
+    period: f32,
+    sound: Sound,
+}
+
+fn burst(weapon: Weapon, s: &PlayerSettings, bloom: f32) -> Option<Burst> {
+    let burst = |pellets, spread, damage, period, sound| Some(Burst { pellets, spread, damage, period, sound });
+    match weapon {
+        Weapon::Gun => burst(1, 0.0, s.gun_damage, 1.0 / s.fire_rate.max(0.1), Sound::GunFire),
+        Weapon::Shotgun => burst(PELLETS, SHOTGUN.0, s.shotgun_damage, SHOTGUN.1, Sound::ShotgunFire),
+        Weapon::Smg => burst(1, BLOOM.0 + bloom, s.smg_damage, 1.0 / SMG_RATE, Sound::SmgFire),
+        Weapon::Rail => burst(1, 0.0, s.rail_damage, RAIL_PERIOD, Sound::RailFire),
+        _ => None,
+    }
+}
+
+/// The guns: the pistol, the shotgun, the machine gun and the railgun.
 #[allow(clippy::too_many_arguments)]
 fn fire(
     mut commands: Commands,
@@ -325,59 +671,89 @@ fn fire(
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
-    mut combat: ResMut<Combat>,
+    (mut combat, mut arsenal): (ResMut<Combat>, ResMut<Arsenal>),
     mut world: ResMut<CollisionWorld>,
-    assets: Option<Res<WeaponAssets>>,
     creature_assets: Option<Res<CreatureAssets>>,
     mut cubes: ResMut<Cubes>,
     mut effects: ResMut<Effects>,
+    mut sfx: ResMut<Sfx>,
     mut creatures: Query<(Entity, &mut Creature)>,
+    mut rng: Local<Option<Rng>>,
 ) {
     let dt = time.delta_secs();
     combat.cooldown -= dt;
     combat.since_shot += dt;
-    let held = mouse.pressed(MouseButton::Left);
-    if !game.aiming() || settings.weapon != Weapon::Gun {
+    let weapon = settings.weapon;
+    if !weapon.hitscan() {
+        // The others see to their own triggers.
+        return;
+    }
+    let held = mouse.pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
+    if !combat.trigger(game.aiming(), held) {
+        return;
+    }
+    let (Some(burst), Some(creature_assets)) = (burst(weapon, &settings, combat.bloom), creature_assets) else { return };
+    if !arsenal.spend(weapon, settings.unlimited_ammo) {
+        // A click, and the trigger has to be pulled again.
+        sfx.play(Sound::DryFire);
         combat.armed = false;
         return;
     }
-    if !held {
-        combat.armed = true;
-    }
-    let grabbed = cursor.grab_mode != CursorGrabMode::None;
-    if !(held && combat.armed && grabbed && combat.cooldown <= 0.0) {
-        return;
-    }
-    let (Some(assets), Some(creature_assets)) = (assets, creature_assets) else { return };
-    combat.cooldown = 1.0 / settings.fire_rate.max(0.1);
+    combat.cooldown = burst.period;
     combat.since_shot = 0.0;
-    commands.spawn((AudioPlayer::new(assets.fire.clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(0.6))));
+    combat.bloom = (combat.bloom + BLOOM.1).min(BLOOM.2);
+    sfx.play(burst.sound);
     player.aim_hold = AIM_HOLD;
 
     // Through allies, into the first enemy (or whatever else is in the way).
-    let (eye, dir) = player.sight();
+    let (eye, aim) = player.sight();
     let mut boxes = Vec::new();
     for (entity, c) in &creatures {
         if c.brain.alive() {
             c.brain.hitboxes(Who::Creature(entity), &mut boxes);
         }
     }
-    let damage = settings.gun_damage;
-    let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, &boxes, (Side::Ally, Who::Player), eye, dir, damage);
-    effects.tracer(muzzle(&player, game.models, settings.fov, end), end);
-    if let Some(h) = hit
-        && let Who::Creature(entity) = h.who
-        && let Ok((_, mut c)) = creatures.get_mut(entity)
-    {
-        if c.brain.wound(h.part, damage, Who::Player) {
-            combat.kills += 1;
+    let rng = rng.get_or_insert_with(|| Rng::new(0x5CA7_7E12));
+    let by = (Side::Ally, Who::Player);
+    let from = muzzle(&player, weapon, game.models, settings.fov, eye + aim * 30.0);
+    let mut cried = Vec::new();
+    for _ in 0..burst.pellets {
+        let dir = scatter(aim, burst.spread, rng);
+        let (end, hits) = match weapon {
+            Weapon::Rail => {
+                let (end, hits) = shoot_through(&mut world, &mut cubes, &mut effects, &boxes, by, eye, dir, burst.damage);
+                effects.beam(from, end);
+                (end, hits)
+            }
+            _ => {
+                let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, &boxes, by, eye, dir, burst.damage);
+                effects.tracer(from, end);
+                (end, hit.into_iter().collect())
+            }
+        };
+        if hits.is_empty() && end.distance(eye) < RANGE - 1.0 {
+            sfx.cue(Sound::Ricochet, Some(end), 1.0, 0.9 + 0.3 * (rng.next_u64() % 100) as f32 / 100.0);
         }
-        commands.spawn(creature_assets.hurt_sound(c.brain.species, c.brain.body.pos));
+        for h in hits {
+            let Who::Creature(entity) = h.who else { continue };
+            let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
+            if c.brain.wound(h.part, burst.damage, Who::Player) {
+                combat.kills += 1;
+            }
+            if !cried.contains(&entity) {
+                cried.push(entity);
+                commands.spawn(creature_assets.hurt_sound(c.brain.species, c.brain.body.pos));
+            }
+        }
     }
-    // Enemies within earshot come for the player.
-    for (_, mut c) in &mut creatures {
+    alert(&mut creatures, player.pos);
+}
+
+/// Enemies within earshot of a shot at `pos` come for the player.
+pub fn alert(creatures: &mut Query<(Entity, &mut Creature)>, pos: Vec3) {
+    for (_, mut c) in creatures {
         let b = &mut c.brain;
-        if b.side.against_player() && b.alive() && b.body.pos.distance(player.pos) < EARSHOT {
+        if b.side.against_player() && b.alive() && b.body.pos.distance(pos) < EARSHOT {
             b.alert(Who::Player);
         }
     }
@@ -393,36 +769,36 @@ pub fn fall_damage(speed: f32, settings: &PlayerSettings) -> f32 {
 /// Getting hurt (by blows, shots and falls), and dying.
 #[allow(clippy::too_many_arguments)]
 fn suffer(
-    mut commands: Commands,
     time: Res<Time>,
     mut combat: ResMut<Combat>,
+    mut arsenal: ResMut<Arsenal>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
     current: Option<Res<CurrentWorld>>,
-    assets: Option<Res<WeaponAssets>>,
+    mut sfx: ResMut<Sfx>,
     mut creatures: Query<&mut Creature>,
 ) {
     let dt = time.delta_secs();
     combat.flash = (combat.flash - dt).max(0.0);
     combat.died = (combat.died - dt).max(0.0);
     combat.grace = (combat.grace - dt).max(0.0);
+    combat.hurt(fall_damage(player.landed, &settings));
     if combat.hurt {
         combat.hurt = false;
-        if let Some(assets) = &assets {
-            commands.spawn((AudioPlayer::new(assets.hurt.clone()), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(0.8))));
-        }
+        sfx.play(if combat.health > 0.0 { Sound::Hurt } else { Sound::Death });
     }
-    combat.hurt(fall_damage(player.landed, &settings));
     combat.health = combat.health.min(settings.health);
     if combat.health > 0.0 {
         return;
     }
-    // Back to the start with full health, and the enemies' hunt is off.
-    // Any lurking at the start go back where they came from.
+    // Back to the start with full health (and enough to shoot with), and
+    // the enemies' hunt is off. Any lurking at the start go back where they
+    // came from.
     combat.deaths += 1;
     combat.died = 2.5;
     combat.grace = 3.0;
     combat.health = settings.health;
+    arsenal.top_up();
     let Some(current) = current else { return };
     player.place(current.cell_eye(current.start()), current.start_facing());
     let start = player.pos;
@@ -454,15 +830,45 @@ fn javelin_look(q: &Quiver) -> (usize, f32, f32) {
     (0, (1.0 - q.since_ready / 0.15).clamp(0.0, 1.0).powi(2), 0.0)
 }
 
-/// The weapon at the bottom of the screen: the gun's firing frames and kick,
-/// the javelin's throwing and riding, a bob while walking, and coming up
-/// into view after a change.
+/// How a gun's picture goes through a shot: how long its three frames of
+/// firing take, as against the pistol's, and how far the shot kicks it
+/// down (a share of the window's height, in hundredths).
+pub fn recoil(weapon: Weapon) -> (f32, f32) {
+    match weapon {
+        Weapon::Shotgun => (2.2, 4.5),
+        Weapon::Smg => (0.45, 0.9),
+        Weapon::Rail => (2.6, 3.0),
+        Weapon::Rocket => (2.2, 4.0),
+        Weapon::Grenade => (1.8, 3.2),
+        Weapon::Gravity => (1.6, 2.0),
+        _ => (1.0, 1.5),
+    }
+}
+
+/// Which of a gun's pictures shows `t` seconds after a shot (at rest: 0).
+fn fire_frame(weapon: Weapon, t: f32) -> usize {
+    let t = t / recoil(weapon).0;
+    if t < 0.05 {
+        1
+    } else if t < 0.1 {
+        2
+    } else if t < 0.17 {
+        3
+    } else {
+        0
+    }
+}
+
+/// The weapon at the bottom of the screen: the guns' firing frames and
+/// kick, the javelin's throwing and riding, the gravity gun's hold, a bob
+/// while walking, and coming up into view after a change.
 #[allow(clippy::too_many_arguments)]
 fn show_weapon(
     time: Res<Time>,
     game: Res<GameState>,
     combat: Res<Combat>,
     quiver: Res<Quiver>,
+    grip: Res<Grip>,
     settings: Res<PlayerSettings>,
     player: Res<Player>,
     assets: Option<Res<WeaponAssets>>,
@@ -470,31 +876,32 @@ fn show_weapon(
 ) {
     let (Some(assets), Ok((mut held, mut image, mut node, mut visibility))) = (assets, sprites.single_mut()) else { return };
     // Energy balls go round you instead.
-    let in_hand = matches!(settings.weapon, Weapon::Gun | Weapon::Javelin);
-    let shown = in_hand && !game.models && !player.third_person;
+    let weapon = settings.weapon;
+    let frames = &assets.frames[weapon as usize];
+    let shown = !frames.is_empty() && !game.models && !player.third_person;
     visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
     if !shown {
         return;
     }
     let t = combat.since_shot;
-    let (frame, drop, kick, shake) = match settings.weapon {
+    let (frame, drop, kick, shake) = match weapon {
         Weapon::Javelin => {
             let (frame, drop, shake) = javelin_look(&quiver);
-            (&assets.javelin[frame], drop, 0.0, shake)
+            (frame, drop, 0.0, shake)
         }
         _ => {
-            let frame = if t < 0.05 {
-                1
-            } else if t < 0.1 {
-                2
-            } else if t < 0.17 {
-                3
-            } else {
-                0
+            let (pace, kick) = recoil(weapon);
+            let kicked = 0.08 * pace;
+            let frame = match fire_frame(weapon, t) {
+                // Holding something: its glow flickering.
+                0 if weapon == Weapon::Gravity && grip.holding() => 4 + (held.time * 9.0) as usize % 2,
+                frame => frame,
             };
-            (&assets.gun[frame], 0.0, if t < 0.08 { 1.5 * (1.0 - t / 0.08) } else { 0.0 }, 0.0)
+            let shake = if weapon == Weapon::Gravity && grip.holding() { 0.25 + 0.5 * grip.strain() } else { 0.0 };
+            (frame, 0.0, if t < kicked { kick * (1.0 - t / kicked) } else { 0.0 }, shake)
         }
     };
+    let frame = &frames[frame.min(frames.len() - 1)];
     if image.image != *frame {
         image.image = frame.clone();
     }
@@ -533,6 +940,10 @@ mod tests {
         let fly = body(2, Vec3::new(3.0, 1.5, 0.2), Vec3::new(3.0, 1.5, 0.2), 0.5);
         let boxes = [walker(1, Vec3::new(8.0, 1.0, 0.0)), fly, walker(3, Vec3::new(2.0, 1.0, 3.0))];
         let (mut cubes, mut effects) = (Cubes::default(), Effects::default());
+        // The railgun's shot goes on through them all, as far as the wall.
+        let line = [walker(1, Vec3::new(2.0, 1.0, 0.0)), walker(2, Vec3::new(4.0, 1.0, 0.2)), walker(3, Vec3::new(8.0, 1.0, 0.0))];
+        let (end, hits) = shoot_through(&mut world, &mut cubes, &mut effects, &line, (Side::Ally, Who::Player), from, Vec3::X, 100.0);
+        assert!((end.x - 5.0).abs() < 1e-3 && hits.iter().map(|h| h.who).collect::<Vec<_>>() == [who(1), who(2)], "{end} {hits:?}");
         let mut shot = |boxes: &[Hitbox], from: Vec3, dir: Vec3| {
             let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, boxes, (Side::Ally, Who::Player), from, dir, 25.0);
             (end, hit.map(|h| h.who))
@@ -556,12 +967,88 @@ mod tests {
         assert_eq!(Weapon::Empty.cycle(1), Weapon::Gun);
         assert_eq!(Weapon::Gun.cycle(1), Weapon::Javelin);
         assert_eq!(Weapon::Javelin.cycle(1), Weapon::Energy);
-        assert_eq!(Weapon::Energy.cycle(1), Weapon::Empty);
-        assert_eq!(Weapon::Empty.cycle(-1), Weapon::Energy);
-        assert_eq!(Weapon::Gun.cycle(-5), Weapon::Empty);
-        assert_eq!(Weapon::Javelin.cycle(4), Weapon::Javelin);
+        assert_eq!(Weapon::Energy.cycle(1), Weapon::Shotgun);
+        assert_eq!(Weapon::Gravity.cycle(1), Weapon::Empty);
+        assert_eq!(Weapon::Empty.cycle(-1), Weapon::Gravity);
+        assert_eq!(Weapon::Gun.cycle(-11), Weapon::Empty);
+        assert_eq!(Weapon::Javelin.cycle(10), Weapon::Javelin);
         assert_eq!(Weapon::named("energy"), Some(Weapon::Energy));
         assert_eq!(Weapon::named("JAV"), Some(Weapon::Javelin));
         assert_eq!(Weapon::named(""), None);
+        // Each by the start of its name or its short one; a gun's the pistol.
+        for w in Weapon::ALL {
+            assert_eq!(Weapon::named(w.name()), Some(w));
+            assert_eq!(Weapon::named(&w.short().to_lowercase()), Some(w));
+        }
+        assert_eq!([Weapon::named("gun"), Weapon::named("smg"), Weapon::named("rocket")], [Some(Weapon::Gun), Some(Weapon::Smg), Some(Weapon::Rocket)]);
+        assert_eq!(Weapon::KEYS.len(), Weapon::ALL.len());
+        assert!(Weapon::ALL.iter().enumerate().all(|(k, w)| *w as usize == k));
+    }
+
+    #[test]
+    fn ammunition_runs_out_and_is_picked_up() {
+        let mut a = Arsenal::default();
+        assert_eq!(a.left(Weapon::Gun), Some(Ammo::Bullets.amounts().0));
+        assert_eq!(a.left(Weapon::Javelin), None);
+        // The pistol and the machine gun share their bullets.
+        assert!(a.spend(Weapon::Gun, false) && a.spend(Weapon::Smg, false));
+        assert_eq!(a.left(Weapon::Smg), Some(Ammo::Bullets.amounts().0 - 2));
+        // The last rocket, then none: it says so, and can't shoot.
+        a.ammo[Ammo::Rockets as usize] = 1;
+        assert!(a.spend(Weapon::Rocket, false) && !a.spend(Weapon::Rocket, false));
+        assert!(a.note.as_ref().is_some_and(|(n, _)| n == "Out of rockets"));
+        // Unless it never runs out; and what uses none always can.
+        assert!(a.spend(Weapon::Rocket, true) && a.spend(Weapon::Javelin, false) && a.spend(Weapon::Gravity, false));
+        assert_eq!(a.left(Weapon::Rocket), Some(0));
+        // Boxes fill it up, as far as can be carried.
+        let (_, most, pack) = Ammo::Rockets.amounts();
+        assert_eq!(a.add(Ammo::Rockets, pack), pack);
+        a.ammo[Ammo::Rockets as usize] = most - 1;
+        assert_eq!((a.add(Ammo::Rockets, pack), a.add(Ammo::Rockets, pack)), (1, 0));
+        // Back to life with at least what there was to start with.
+        a.ammo = [0, 500, 0, 0, 0];
+        a.top_up();
+        assert_eq!(a.ammo, [80, 500, 8, 8, 8]);
+        for ammo in Ammo::ALL {
+            let (start, most, pack) = ammo.amounts();
+            assert!(start <= most && pack <= start && Weapon::ALL.iter().any(|w| w.ammo() == Some(ammo)), "{ammo:?}");
+        }
+    }
+
+    #[test]
+    fn pellets_scatter_within_their_spread() {
+        let mut rng = Rng::new(7);
+        let aim = Vec3::new(0.3, -0.2, -1.0).normalize();
+        assert_eq!(scatter(aim, 0.0, &mut rng), aim);
+        let (mut widest, mut mean) = (0.0f32, Vec3::ZERO);
+        for _ in 0..400 {
+            let dir = scatter(aim, 0.07, &mut rng);
+            assert!((dir.length() - 1.0).abs() < 1e-5);
+            widest = widest.max(dir.angle_between(aim));
+            mean += dir;
+        }
+        // Out to the edge of the cone, no further, and all round the aim.
+        assert!((0.06..=0.0701).contains(&widest), "widest {widest}");
+        assert!(mean.normalize().angle_between(aim) < 0.006, "leaning {}", mean.normalize().angle_between(aim));
+    }
+
+    #[test]
+    fn the_trigger_has_to_be_let_go_first() {
+        let mut c = Combat::default();
+        // Held as the weapon comes out (or the menu closes): nothing, until
+        // it's let go and pulled again.
+        assert!(!c.trigger(true, true) && !c.trigger(true, true));
+        assert!(!c.trigger(true, false) && c.trigger(true, true));
+        // Not while it's cooling down; nor with the menu up, after which it
+        // has to be let go again.
+        c.cooldown = 0.2;
+        assert!(!c.trigger(true, true));
+        c.cooldown = 0.0;
+        assert!(c.trigger(true, true) && !c.trigger(false, true) && !c.trigger(true, true));
+        // Each gun's frames run their course and come back to rest.
+        for w in Weapon::ALL {
+            assert_eq!((fire_frame(w, 0.0), fire_frame(w, 5.0)), (1, 0), "{w:?}");
+            assert!(frame_names(w).is_empty() != w.held(), "{w:?}");
+        }
     }
 }

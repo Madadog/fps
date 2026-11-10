@@ -22,6 +22,7 @@ use crate::effects::{Effects, Struck};
 use crate::enemies::{BALLS, Creature, CreatureAssets, Hitbox, Side, Species, Who, first_hit};
 use crate::javelin::Owner;
 use crate::player::{AIM_HOLD, Player};
+use crate::sfx::{Sfx, Sound};
 use crate::{GameState, MainCamera, MazeEntity, PlayerSettings};
 
 /// How big a ball is (radius, m), and its picture (m across).
@@ -251,6 +252,7 @@ pub fn wield(
     mut energy: ResMut<PlayerEnergy>,
     mut world: ResMut<CollisionWorld>,
     assets: Option<Res<EnergyAssets>>,
+    mut sfx: ResMut<Sfx>,
     mut balls: Query<&mut Ball>,
 ) {
     let dt = time.delta_secs();
@@ -272,8 +274,13 @@ pub fn wield(
     }
     if held[1] && e.armed[1] {
         e.armed[1] = false;
+        let mut out = false;
         for mut ball in balls.iter_mut().filter(|b| b.owned_by(Who::Player)) {
             ball.call_back();
+            out = true;
+        }
+        if out {
+            sfx.play(Sound::EnergyRecall);
         }
     }
     let n = e.reserve.balls;
@@ -291,6 +298,7 @@ pub fn wield(
     launch(&mut commands, &assets, from, (target - from).normalize_or(dir) * settings.energy_speed, owner);
     (e.cooldown, e.since_throw) = (THROW_EVERY, 0.0);
     player.aim_hold = AIM_HOLD;
+    sfx.play(Sound::EnergyThrow);
 }
 
 /// Balls out of their orbits: flying until they hit someone not on their
@@ -309,6 +317,7 @@ pub fn fly(
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Cubes>,
+    mut sfx: ResMut<Sfx>,
     creature_assets: Option<Res<CreatureAssets>>,
     mut balls: Query<(Entity, &mut Ball)>,
     mut creatures: Query<(Entity, &mut Creature)>,
@@ -397,6 +406,7 @@ pub fn fly(
                 }
             }
             effects.impact(at, -dir, dir, Struck::Energy, false);
+            sfx.at(Sound::EnergyHit, at);
             commands.entity(entity).despawn();
             continue;
         }
@@ -408,6 +418,7 @@ pub fn fly(
                     cubes.kick(cube, ball.pos, vel * KNOCK);
                 }
                 effects.impact(ball.pos, normal, dir, Struck::Energy, false);
+                sfx.cue(Sound::EnergyHit, Some(ball.pos), 0.6, 1.3);
                 ball.going = Going::Waiting;
             }
             (Going::Out { vel, left }, None) => {

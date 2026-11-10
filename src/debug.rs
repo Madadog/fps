@@ -9,21 +9,26 @@
 //!
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
-//! * combat: walkers, flies, centipedes, ghosts (how many), armed (their
-//!   share with weapons), weapon (empty|gun|javelin|energy: the start of a
-//!   name; gun=0|1 also works), ahead
+//! * combat: walkers, flies, centipedes, ghosts, brutes, bombers, spitters,
+//!   hoppers, statues, turtles, sheep, pigeons (how many; creatures=0: none
+//!   of any), armed (their
+//!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
+//!   rockets|grenades|gravity: the start of a name; gun=0|1 also works), ammo
+//!   (0: unlimited; N: that many of everything), pickups (how many boxes lie
+//!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), e.g. walker:5,fly:3,cube:4,
-//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7; extras: ally, none,
-//!   a weapon (gun, javelin, energy), or a centipede's length; vehicles
+//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7; any creature by the
+//!   start of its name; extras: ally, none,
+//!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, by any start of the name) stand
 //!   side on, or facing away with the extra `ahead`; cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
 //!   guide), ride (the ride acceleration); spawn (any spawn menu item's name:
 //!   what right click spawns), side (enemy|ally|none), carry (a weapon)
 //!   and segments, for the spawn menu; press and hold also take Fire and Right
-//!   (the left and right mouse buttons), wheel (STEPS@FRAME,... scrolls the
-//!   mouse wheel, down for positive)
+//!   (the left and right mouse buttons; Middle is the middle one), wheel
+//!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
 //! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
 //!   tab (settings: the menu's settings page)
 //! * procedural: world (islands|descent|terrain|city|megastructure); islands: count,
@@ -37,7 +42,7 @@
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/E/C/Space/Esc and 1-9), hold (KEY@FROM-TO,... holds
+//!   taps N/F/V/H/B/R/Q/M/E/C/T/G/X/Z/Space/Esc and 0-9), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -49,11 +54,12 @@ use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
-use crate::combat::{Combat, Weapon};
+use crate::combat::{Ammo, Arsenal, Combat, Weapon};
 use crate::cubes::{self, CubeAssets};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, EnemySettings, Side, Species};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::energy::PlayerEnergy;
+use crate::gravity::Grip;
 use crate::javelin::Quiver;
 use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
@@ -116,23 +122,28 @@ fn apply_preset(
     mut spawn: ResMut<SpawnSettings>,
     mut windows: Query<&mut Window>,
 ) {
-    if let Some(n) = shot.num("walkers") {
-        enemy_settings.walkers = n as u32;
+    if shot.get("creatures") == Some("0") {
+        enemy_settings.count = [0; Species::COUNT];
     }
-    if let Some(n) = shot.num("flies") {
-        enemy_settings.flies = n as u32;
-    }
-    if let Some(n) = shot.num("centipedes") {
-        enemy_settings.centipedes = n as u32;
-    }
-    if let Some(n) = shot.num("ghosts") {
-        enemy_settings.ghosts = n as u32;
+    for species in Species::ALL {
+        if let Some(n) = shot.num(&species.plural().to_lowercase()) {
+            enemy_settings.count[species as usize] = n as u32;
+        }
     }
     if let Some(n) = shot.num("armed") {
         enemy_settings.armed = n;
     }
     if let Some(v) = shot.get("spawn") {
         spawn.chosen = Spawnable::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(v)).unwrap_or(Spawnable::Cube);
+    }
+    if let Some(n) = shot.num("ammo") {
+        player_settings.unlimited_ammo = n == 0.0;
+    }
+    if let Some(n) = shot.num("pickups") {
+        player_settings.pickups = n as u32;
+    }
+    if shot.get("gears") == Some("manual") {
+        player_settings.manual_gears = true;
     }
     match shot.get("side") {
         Some("ally") => spawn.side = Side::Ally,
@@ -310,6 +321,11 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "9" => KeyCode::Digit9,
         "E" => KeyCode::KeyE,
         "C" => KeyCode::KeyC,
+        "T" => KeyCode::KeyT,
+        "G" => KeyCode::KeyG,
+        "X" => KeyCode::KeyX,
+        "Z" => KeyCode::KeyZ,
+        "0" => KeyCode::Digit0,
         _ => return None,
     })
 }
@@ -319,6 +335,7 @@ fn mouse_button(name: &str) -> Option<MouseButton> {
     match name {
         "Fire" => Some(MouseButton::Left),
         "Right" => Some(MouseButton::Right),
+        "Middle" => Some(MouseButton::Middle),
         _ => None,
     }
 }
@@ -416,7 +433,12 @@ fn census(creatures: &Query<&Creature>) -> Vec<String> {
             let len = if b.species == Species::Centipede { format!("{}", b.segments.len()) } else { String::new() };
             let weapon = if b.armed() { format!("+{:?}", b.weapon) } else { String::new() };
             let hunting = if b.hunting() { "!" } else { "" };
-            format!("{:?}{:?}{len}{weapon}{hunting}", b.side, b.species)
+            // What it's up to, if anything of its own (~Charge, ~Shell...).
+            let act = match b.act {
+                enemies::Act::Usual => String::new(),
+                act => format!("~{}", format!("{act:?}").split('(').next().unwrap_or("")),
+            };
+            format!("{:?}{:?}{len}{weapon}{hunting}{act}", b.side, b.species)
         })
         .collect();
     all.sort();
@@ -437,7 +459,7 @@ fn shoot(
     mut game: ResMut<GameState>,
     current: Option<Res<CurrentWorld>>,
     diagnostics: Res<DiagnosticsStore>,
-    combat: Res<Combat>,
+    (combat, mut arsenal, grip): (Res<Combat>, ResMut<Arsenal>, Res<Grip>),
     quiver: Res<Quiver>,
     energy: Res<PlayerEnergy>,
     settings: Res<PlayerSettings>,
@@ -488,6 +510,9 @@ fn shoot(
         }
         player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
         player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
+        if let Some(n) = shot.num("ammo").filter(|n| *n > 0.0) {
+            arsenal.ammo = [n as u32; Ammo::ALL.len()];
+        }
         // ahead=walker:5,fly:3,cube:4 puts things that far in front of the
         // eye (walkers, centipedes and cubes on the floor if walking).
         if let (Some(assets), Some(cube_assets)) = (&creature_assets, &cube_assets) {
@@ -523,12 +548,7 @@ fn shoot(
                     vehicles::spawn(&mut commands, assets, v, &mut rng.0);
                     continue;
                 }
-                let species = match kind {
-                    "fly" => Species::Fly,
-                    "centipede" => Species::Centipede,
-                    "ghost" => Species::Ghost,
-                    _ => Species::Walker,
-                };
+                let species = Species::named(kind).unwrap_or(Species::Walker);
                 if species != Species::Fly {
                     pos.y = player.pos.y;
                 }
@@ -568,7 +588,8 @@ fn shoot(
         info!(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
-             weapon {:?} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} driving {:?} {:.1} m/s {:.1} m up near {:?} error {:?}",
+             weapon {:?} ammo {:?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} \
+             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} error {:?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -584,6 +605,8 @@ fn shoot(
             combat.kills,
             combat.deaths,
             settings.weapon,
+            arsenal.ammo,
+            grip.holding(),
             player.sling.as_ref().map(|s| (s.s, s.speed)),
             quiver.reload,
             player.coast,
@@ -593,6 +616,8 @@ fn shoot(
             spawn.counts,
             driving.kind,
             driving.speed,
+            driving.gear,
+            driving.rev,
             driving.height,
             driving.near,
             game.error

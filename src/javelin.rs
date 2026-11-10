@@ -23,6 +23,7 @@ use crate::effects::{EffectGizmos, Effects, Struck};
 use crate::enemies::{Creature, CreatureAssets, Hitbox, Side, Who};
 use crate::models::JavelinLook;
 use crate::player::{AIM_HOLD, Player, Sling};
+use crate::sfx::{Sfx, Sound};
 use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
 
 /// From the hand (and the model's origin) to the tip, which is what keeps
@@ -261,6 +262,7 @@ pub struct Strike<'w, 's> {
     combat: ResMut<'w, Combat>,
     effects: ResMut<'w, Effects>,
     cubes: ResMut<'w, Cubes>,
+    sfx: ResMut<'w, Sfx>,
     creature_assets: Option<Res<'w, CreatureAssets>>,
     creatures: Query<'w, 's, (Entity, &'static mut Creature)>,
 }
@@ -277,11 +279,11 @@ impl Strike<'_, '_> {
     fn pierce(&mut self, a: Vec3, b: Vec3, reach: f32, owner: Owner, struck: &mut Vec<(Who, usize)>, player: &Player) {
         let dir = (b - a).normalize_or_zero();
         let mut boxes = Vec::new();
-        if owner.side.hostile(Side::Ally) && owner.by != Who::Player {
+        if owner.side.harms(Side::Ally) && owner.by != Who::Player {
             boxes.push(Hitbox::player(player));
         }
         for (entity, c) in &self.creatures {
-            if c.brain.alive() && owner.side.hostile(c.brain.side) && owner.by != Who::Creature(entity) {
+            if c.brain.alive() && owner.side.harms(c.brain.side) && owner.by != Who::Creature(entity) {
                 c.brain.hitboxes(Who::Creature(entity), &mut boxes);
             }
         }
@@ -313,6 +315,7 @@ impl Strike<'_, '_> {
     /// stays in.
     fn stick(&mut self, world: &CollisionWorld, tip: Vec3, dir: Vec3, normal: Vec3, body: Option<u32>, speed: f32) {
         self.effects.impact(tip, normal, dir, body.map_or(Struck::Wall, Struck::Cube), true);
+        self.sfx.at(Sound::JavelinStick, tip);
         let Some(look) = &self.look else { return };
         let mut rest = placed(tip + dir * SINK, dir);
         let mut cube = None;
@@ -429,6 +432,7 @@ pub fn wield(
         q.armed[0] = false;
         q.gone(reload);
         player.aim_hold = AIM_HOLD;
+        strike.sfx.play(Sound::JavelinThrow);
     } else if held[1] && q.armed[1] && player.seat.is_none() {
         let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
         let flight = Flight::new(&mut world, throw, floor);
@@ -438,6 +442,7 @@ pub fn wield(
         q.struck.clear();
         q.armed[1] = false;
         player.aim_hold = AIM_HOLD;
+        strike.sfx.cue(Sound::JavelinThrow, None, 1.0, 0.8);
     }
 }
 
