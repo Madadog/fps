@@ -59,7 +59,7 @@ pub fn ui(
         painter.rect_filled(ctx.content_rect(), 0.0, egui::Color32::from_rgba_unmultiplied(20, 90, 130, 90));
     }
     if game.playing() {
-        vehicle_hud(ctx, &driving);
+        vehicle_hud(ctx, &driving, player_settings.manual_gears);
     }
     pain(ctx, &combat);
     if game.menu_open {
@@ -115,7 +115,7 @@ fn panel_frame() -> egui::Frame {
 
 /// Near a vehicle, how to get in; in one, how fast it's going (and how
 /// high, flying) and how it's driven.
-fn vehicle_hud(ctx: &egui::Context, d: &Driving) {
+fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool) {
     let (title, help) = match (d.kind, d.near) {
         (Some(kind), _) => {
             let speed = format!("{}  {:>3.0} km/h", kind.name(), d.speed.abs() * 3.6);
@@ -127,7 +127,16 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving) {
                         "W/S ahead / back · A/D turn · Space up · C or Ctrl down · Shift faster · E get out",
                     )
                 }
-                _ => (speed, "W/S throttle / brake, reverse · A/D steer · Space handbrake · Shift faster · E get out"),
+                _ => {
+                    // The gear, and the revs as a bar up to the red line.
+                    let gear = if d.gear < 0 { "R".to_string() } else { d.gear.to_string() };
+                    let bar: String = (0..10).map(|k| if (k as f32 + 0.5) / 10.0 < d.rev { '■' } else { '·' }).collect();
+                    let help = match manual {
+                        true => "W/S throttle / brake, reverse · A/D steer · Z/X gear down / up · Space handbrake · Shift faster · E get out",
+                        false => "W/S throttle / brake, reverse · A/D steer · Space handbrake · Shift faster · E get out",
+                    };
+                    (format!("{speed}   {gear}  {bar}"), help)
+                }
             }
         }
         (None, Some(kind)) => (format!("E  get in the {}", kind.name().to_lowercase()), ""),
@@ -617,6 +626,10 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
     ui.horizontal(|ui| {
         switch(ui, &mut p.surfboard);
         ui.label("Surfboard: hold Ctrl to ride it; jump twice to dash");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.manual_gears);
+        ui.label("Vehicles: change gear by hand (Z down, X up)");
     });
 
     ui.add_space(4.0);

@@ -265,6 +265,9 @@ pub struct PlayerSettings {
     pub dash: DashMode,
     pub dash_speed: f32,
     pub dash_time: f32,
+    /// Vehicles: change gear by hand (Z down, X up) rather than leave it
+    /// to the gearbox.
+    pub manual_gears: bool,
 }
 
 impl Default for PlayerSettings {
@@ -307,6 +310,7 @@ impl Default for PlayerSettings {
             dash: DashMode::Facing,
             dash_speed: 18.0,
             dash_time: 0.25,
+            manual_gears: false,
         }
     }
 }

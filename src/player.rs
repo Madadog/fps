@@ -1834,7 +1834,7 @@ mod tests {
         // Over a cube, it floats on the cube and weighs it down.
         let mut world = floor_world(None);
         let half = Vec3::splat(0.5);
-        world.boxes.push(Obb { pos: at(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO });
+        world.boxes.push(Obb { pos: at(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 });
         let mut p = Player { pos: at(0.0, 1.0 + HALF + RADIUS + 0.01, 0.0), ..default() };
         hold(&mut p, &mut world, &settings, MoveInput { board: true, ..default() }, 400);
         assert!((p.hover.unwrap_or_default() - settings.hover_height).abs() < 0.01, "{:?} over the cube", p.hover);

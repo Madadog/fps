@@ -13,7 +13,10 @@
 //! box against box: the axis needing the least movement to separate them
 //! gives the normal, and clipping the touching faces against each other
 //! gives the points. Characters are capsules that push but can't be pushed;
-//! what they do to boxes comes from [`press`].
+//! what they do to boxes comes from [`press`]. Other solid boxes that go
+//! their own way (the vehicles) push the same: [`Solver::solids`]. A body
+//! can be frozen where it is: it stays put, whatever leans on it, like
+//! part of the world.
 
 use bevy::prelude::*;
 
@@ -62,6 +65,8 @@ pub struct Body {
     /// Inverse moments of inertia about the box's own axes.
     pub inv_inertia: Vec3,
     pub asleep: bool,
+    /// Fixed where it is (asleep, and nothing wakes it) until let go.
+    pub frozen: bool,
     /// How long it's been nearly still.
     still: f32,
     /// Touching a character this frame: kept awake, as they may move off.
@@ -93,6 +98,7 @@ impl Body {
             inv_mass: 1.0 / mass,
             inv_inertia: inertia.recip(),
             asleep: false,
+            frozen: false,
             still: 0.0,
             held: false,
             force: Vec3::ZERO,
@@ -105,7 +111,7 @@ impl Body {
     }
 
     pub fn obb(&self) -> Obb {
-        Obb { pos: self.pos, rot: self.rot, half: self.half, vel: self.vel, spin: self.spin }
+        Obb { pos: self.pos, rot: self.rot, half: self.half, vel: self.vel, spin: self.spin, mass: 1.0 / self.inv_mass }
     }
 
     pub fn point_velocity(&self, p: Vec3) -> Vec3 {
@@ -113,12 +119,31 @@ impl Body {
     }
 
     pub fn wake(&mut self) {
-        self.asleep = false;
+        if !self.frozen {
+            self.asleep = false;
+            self.still = 0.0;
+        }
+    }
+
+    /// Fix it where it is (`on`), or let it go again.
+    pub fn freeze(&mut self, on: bool) {
+        self.frozen = on;
+        self.asleep = on;
         self.still = 0.0;
+        if on {
+            (self.vel, self.spin) = (Vec3::ZERO, Vec3::ZERO);
+        }
+    }
+
+    pub fn mass(&self) -> f32 {
+        1.0 / self.inv_mass
     }
 
     /// An impulse `j` at the point `p`. Wakes it.
     pub fn impulse(&mut self, p: Vec3, j: Vec3) {
+        if self.frozen {
+            return;
+        }
         self.wake();
         self.kick(p - self.pos, j);
     }
@@ -126,6 +151,9 @@ impl Body {
     /// A force `f` at the point `p`, all through the next step. Wakes it,
     /// though if that doesn't get it moving it soon sleeps again.
     pub fn push(&mut self, p: Vec3, f: Vec3) {
+        if self.frozen {
+            return;
+        }
         self.asleep = false;
         self.force += f;
         self.torque += (p - self.pos).cross(f);
@@ -558,6 +586,8 @@ enum Other {
     World,
     Body(usize),
     Character(usize),
+    /// One of [`Solver::solids`].
+    Solid(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -578,6 +608,9 @@ struct Contact {
 /// Steps bodies; keeps its buffers between frames.
 #[derive(Default)]
 pub struct Solver {
+    /// Solid boxes going their own way (the vehicles), as they are this
+    /// step: bodies are pushed out of them, and ride on them.
+    pub solids: Vec<Obb>,
     contacts: Vec<Contact>,
     points: Vec<Point>,
     /// Triangles near each body this frame.
@@ -594,9 +627,20 @@ impl Solver {
         }
         let dt = dt.min(0.05);
         let h = dt / SUBSTEPS as f32;
+        let solids = std::mem::take(&mut self.solids);
+        let solids = &solids[..];
         self.near.resize_with(bodies.len(), Vec::new);
         for (b, near) in bodies.iter_mut().zip(&mut self.near) {
             b.held = false;
+            // Something solid coming its way wakes it.
+            if b.asleep
+                && solids.iter().any(|o| {
+                    let reach = b.half.length() + o.half.length() + o.vel.length() * dt + 2.0 * MARGIN;
+                    o.vel.length() > WAKE_SPEED && o.pos.distance_squared(b.pos) < reach * reach
+                })
+            {
+                b.wake();
+            }
             if b.asleep {
                 near.clear();
             } else {
@@ -618,16 +662,16 @@ impl Solver {
                 b.pos += b.vel * h;
                 b.rot = turned(b.rot, b.spin * h);
             }
-            self.collide(bodies, world, chars);
+            self.collide(bodies, world, chars, solids);
             // Going through the contacts in order, each one tilts the body a
             // little into the next; there and back again those tilts cancel
             // (otherwise tall stacks rock themselves over).
             let backwards = sub % 2 == 1;
             for pass in [backwards, !backwards] {
                 if pass {
-                    self.contacts.iter_mut().rev().for_each(|c| solve_position(c, bodies, chars, h));
+                    self.contacts.iter_mut().rev().for_each(|c| solve_position(c, bodies, chars, solids, h));
                 } else {
-                    self.contacts.iter_mut().for_each(|c| solve_position(c, bodies, chars, h));
+                    self.contacts.iter_mut().for_each(|c| solve_position(c, bodies, chars, solids, h));
                 }
             }
             for b in bodies.iter_mut().filter(|b| !b.asleep) {
@@ -637,9 +681,9 @@ impl Solver {
                 b.spin = if dq.w >= 0.0 { w } else { -w };
             }
             if backwards {
-                self.contacts.iter().rev().for_each(|c| solve_velocity(c, bodies, chars, h));
+                self.contacts.iter().rev().for_each(|c| solve_velocity(c, bodies, chars, solids, h));
             } else {
-                self.contacts.iter().for_each(|c| solve_velocity(c, bodies, chars, h));
+                self.contacts.iter().for_each(|c| solve_velocity(c, bodies, chars, solids, h));
             }
         }
         for b in bodies.iter_mut() {
@@ -683,7 +727,7 @@ impl Solver {
         }
     }
 
-    fn collide(&mut self, bodies: &mut [Body], world: &CollisionWorld, chars: &[Character]) {
+    fn collide(&mut self, bodies: &mut [Body], world: &CollisionWorld, chars: &[Character], solids: &[Obb]) {
         self.contacts.clear();
         for i in 0..bodies.len() {
             if !bodies[i].asleep {
@@ -691,7 +735,7 @@ impl Solver {
                 for k in 0..self.near[i].len() {
                     self.points.clear();
                     box_triangle(&fa, &world.tri(self.near[i][k]), &mut self.points);
-                    self.add(i, Other::World, bodies, chars);
+                    self.add(i, Other::World, bodies, chars, solids);
                 }
                 let obb = bodies[i].obb();
                 for (k, ch) in chars.iter().enumerate() {
@@ -702,7 +746,18 @@ impl Solver {
                     self.points.clear();
                     box_character(&obb, ch, &mut self.points);
                     bodies[i].held |= !self.points.is_empty();
-                    self.add(i, Other::Character(k), bodies, chars);
+                    self.add(i, Other::Character(k), bodies, chars, solids);
+                }
+                for (k, o) in solids.iter().enumerate() {
+                    let reach = bodies[i].half.length() + o.half.length() + MARGIN;
+                    if o.pos.distance_squared(obb.pos) > reach * reach {
+                        continue;
+                    }
+                    self.points.clear();
+                    box_box(&fa, &Frame::new(o.pos, o.rot, o.half), &mut self.points);
+                    // It may drive off: no sleeping on it.
+                    bodies[i].held |= !self.points.is_empty();
+                    self.add(i, Other::Solid(k), bodies, chars, solids);
                 }
             }
             for j in i + 1..bodies.len() {
@@ -728,18 +783,19 @@ impl Solver {
                         bodies[b].wake();
                     }
                 }
-                self.add(a, Other::Body(b), bodies, chars);
+                self.add(a, Other::Body(b), bodies, chars, solids);
             }
         }
     }
 
-    fn add(&mut self, a: usize, b: Other, bodies: &[Body], chars: &[Character]) {
+    fn add(&mut self, a: usize, b: Other, bodies: &[Body], chars: &[Character], solids: &[Obb]) {
         let body = &bodies[a];
         for p in &self.points {
             let (rb, vb) = match b {
                 Other::World => (p.b, Vec3::ZERO),
                 Other::Body(j) => (bodies[j].rot.inverse() * (p.b - bodies[j].pos), bodies[j].point_velocity(p.b)),
                 Other::Character(k) => (p.b - chars[k].pos, chars[k].vel),
+                Other::Solid(k) => (p.b - solids[k].pos, solids[k].point_velocity(p.b)),
             };
             let vn0 = (body.point_velocity(p.a) - vb).dot(p.n);
             self.contacts.push(Contact { a, b, n: p.n, ra: body.rot.inverse() * (p.a - body.pos), rb, lambda: 0.0, vn0 });
@@ -775,9 +831,13 @@ fn convex_hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
 
 /// The other side of a contact: where its anchor is now and at the start of
 /// the substep, its offset from its centre, and its index if it can move.
-fn other_side(c: &Contact, bodies: &[Body], chars: &[Character], h: f32) -> (Vec3, Vec3, Vec3, Option<usize>) {
+fn other_side(c: &Contact, bodies: &[Body], chars: &[Character], solids: &[Obb], h: f32) -> (Vec3, Vec3, Vec3, Option<usize>) {
     match c.b {
         Other::World => (c.rb, c.rb, Vec3::ZERO, None),
+        Other::Solid(k) => {
+            let p = solids[k].pos + c.rb;
+            (p, p - solids[k].point_velocity(p) * h, Vec3::ZERO, None)
+        }
         Other::Character(k) => {
             let p = chars[k].pos + c.rb;
             (p, p - chars[k].vel * h, Vec3::ZERO, None)
@@ -792,10 +852,10 @@ fn other_side(c: &Contact, bodies: &[Body], chars: &[Character], h: f32) -> (Vec
 
 /// Push the two sides apart along the normal, then undo any sliding this
 /// substep if the push was enough to hold it (static friction).
-fn solve_position(c: &mut Contact, bodies: &mut [Body], chars: &[Character], h: f32) {
+fn solve_position(c: &mut Contact, bodies: &mut [Body], chars: &[Character], solids: &[Obb], h: f32) {
     let ra = bodies[c.a].rot * c.ra;
     let pa = bodies[c.a].pos + ra;
-    let (pb, _, rb, other) = other_side(c, bodies, chars, h);
+    let (pb, _, rb, other) = other_side(c, bodies, chars, solids, h);
     let mut d = (pb - pa).dot(c.n);
     if d <= 0.0 {
         return;
@@ -817,7 +877,7 @@ fn solve_position(c: &mut Contact, bodies: &mut [Body], chars: &[Character], h: 
     let a = &bodies[c.a];
     let ra = a.rot * c.ra;
     let moved = (a.pos + ra) - (a.prev_pos + a.prev_rot * c.ra);
-    let (pb, pb0, rb, _) = other_side(c, bodies, chars, h);
+    let (pb, pb0, rb, _) = other_side(c, bodies, chars, solids, h);
     let slip = moved - (pb - pb0);
     let slip = slip - c.n * slip.dot(c.n);
     let len = slip.length();
@@ -836,7 +896,7 @@ fn solve_position(c: &mut Contact, bodies: &mut [Body], chars: &[Character], h: 
 }
 
 /// Sliding friction and the bounce, for contacts that pushed this substep.
-fn solve_velocity(c: &Contact, bodies: &mut [Body], chars: &[Character], h: f32) {
+fn solve_velocity(c: &Contact, bodies: &mut [Body], chars: &[Character], solids: &[Obb], h: f32) {
     if c.lambda <= 0.0 {
         return;
     }
@@ -844,6 +904,7 @@ fn solve_velocity(c: &Contact, bodies: &mut [Body], chars: &[Character], h: f32)
     let (vb, rb, other) = match c.b {
         Other::World => (Vec3::ZERO, Vec3::ZERO, None),
         Other::Character(k) => (chars[k].vel, Vec3::ZERO, None),
+        Other::Solid(k) => (solids[k].point_velocity(solids[k].pos + c.rb), Vec3::ZERO, None),
         Other::Body(j) => {
             let b = &bodies[j];
             let rb = b.rot * c.rb;
@@ -920,6 +981,61 @@ mod tests {
 
     fn cube(pos: Vec3, size: f32) -> Body {
         Body::new(pos, Quat::IDENTITY, Vec3::splat(size), 30.0)
+    }
+
+    #[test]
+    fn bodies_rest_on_solid_boxes_and_ride_along() {
+        // A solid box going its own way (a jeep, say): a crate dropped on
+        // it lands on top and goes where it goes; one in its way is shoved
+        // along rather than run through.
+        let mut world = CollisionWorld::new(floor(20, 2.0, 0.0), 2.0);
+        let half = Vec3::new(0.95, 0.42, 2.05);
+        let mut jeep = Obb { pos: Vec3::new(0.0, 0.98, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1200.0 };
+        let mut bodies = [cube(Vec3::new(0.0, 2.5, 0.0), 0.8), cube(Vec3::new(0.0, 0.42, -5.0), 0.8)];
+        let mut solver = Solver::default();
+        let mut step = |jeep: &Obb, bodies: &mut [Body]| {
+            solver.solids = vec![*jeep];
+            solver.step(bodies, &mut world, &[], DT);
+        };
+        for _ in 0..90 {
+            step(&jeep, &mut bodies);
+        }
+        let top = jeep.pos.y + half.y + 0.4;
+        assert!((bodies[0].pos.y - top).abs() < 0.02, "the crate on it at {}, not {top}", bodies[0].pos);
+        jeep.vel = Vec3::NEG_Z * 3.0;
+        for _ in 0..120 {
+            jeep.pos += jeep.vel * DT;
+            step(&jeep, &mut bodies);
+        }
+        let (on, ahead) = (bodies[0].pos - jeep.pos, bodies[1].pos.z - (jeep.pos.z - half.z));
+        assert!(on.z.abs() < 0.6 && (bodies[0].pos.y - top).abs() < 0.05, "the crate on it is {on} from its middle");
+        assert!((-0.9..-0.3).contains(&ahead) && bodies[1].pos.z < -8.0, "the crate in its way is {ahead} from its nose");
+    }
+
+    #[test]
+    fn frozen_bodies_stay_where_they_are() {
+        // Frozen in mid-air: it stays, whatever lands on it or knocks it;
+        // let go, it falls.
+        let mut world = CollisionWorld::new(floor(10, 2.0, 0.0), 2.0);
+        let mut bodies = [cube(Vec3::new(0.0, 3.0, 0.0), 1.0), cube(Vec3::new(0.2, 5.0, 0.1), 0.8)];
+        bodies[0].freeze(true);
+        let mut solver = Solver::default();
+        for k in 0..180 {
+            if k == 60 {
+                bodies[0].impulse(Vec3::new(0.5, 3.0, 0.0), Vec3::X * 500.0);
+                bodies[0].push(Vec3::new(0.5, 3.0, 0.0), Vec3::X * 5000.0);
+            }
+            solver.step(&mut bodies, &mut world, &[], DT);
+        }
+        assert!(bodies[0].pos.distance(Vec3::new(0.0, 3.0, 0.0)) < 1e-6 && bodies[0].rot == Quat::IDENTITY, "moved to {}", bodies[0].pos);
+        assert!((bodies[1].pos.y - 3.9).abs() < 0.02 && bodies[1].asleep, "the one on it at {}", bodies[1].pos);
+        bodies[0].freeze(false);
+        bodies[1].wake();
+        for _ in 0..180 {
+            solver.step(&mut bodies, &mut world, &[], DT);
+        }
+        assert!((bodies[0].pos.y - 0.5).abs() < 0.02 && bodies[1].pos.y < 1.5, "let go, at {} and {}", bodies[0].pos, bodies[1].pos);
+        assert!((bodies[0].mass() - 30.0).abs() < 1e-3);
     }
 
     fn run(world: &mut CollisionWorld, bodies: &mut [Body], seconds: f32) {

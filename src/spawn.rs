@@ -260,7 +260,7 @@ pub fn place(
             let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
             let base = point + normal * (reach + 0.02);
             tries(base, 0.25 * cube_size).find_map(|pos| {
-                let obb = Obb { pos, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO };
+                let obb = Obb { pos, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 };
                 let (ps, pb) = closest_segment_box(p0, p1, &obb);
                 let clear = player.mode == MoveMode::Noclip || ps.distance(pb) > RADIUS + 0.05;
                 (clear && current.is_open_space(pos, world) && !physics::overlaps(world, &obb, &mut scratch)).then_some((pos, rot))

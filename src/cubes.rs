@@ -121,6 +121,7 @@ fn simulate(
     mut world: ResMut<CollisionWorld>,
     mut state: ResMut<Cubes>,
     mut cubes: Query<(Entity, &mut Cube, &mut Transform)>,
+    driving: Res<crate::vehicles::Driving>,
 ) {
     if !game.playing() {
         return;
@@ -151,6 +152,8 @@ fn simulate(
         physics::press(&mut bodies, &body.touches, find, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
         chars.push(character(body));
     }
+    // The vehicles are solid to them too.
+    solver.solids.clone_from(&driving.boxes);
     solver.step(&mut bodies, &mut world, &chars, dt);
 
     let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());

@@ -5,27 +5,33 @@
 //! The ones on wheels find the ground with a ray down from each wheel and
 //! settle onto it, tilting with it; off it, they keep turning as they were
 //! (knocks set them turning too), and one left on its roof or side rights
-//! itself. Throttle speeds them up along the way
-//! they face, braking and then reversing back; the wheels grip sideways (the
-//! handbrake lets them slide) and the steering turns them about the rear
-//! axle, less sharply the faster they go. Slopes pull them down unless
-//! they're stopped with the brakes on, and they leave ramps flying. The
-//! motorcycle leans into its turns. The helicopter's rotor spins up when
-//! someone's in it and lifts it, then it climbs and sinks, turns, flies
-//! forwards and back, tilting into it; empty, it winds down and drops.
+//! itself. An engine drives them through a gearbox: it pulls hardest in the
+//! low gears and in the middle of its revs, and changes up and down by
+//! itself (or with Z and X, if the settings say so); braking, then
+//! reversing, goes the other way. The tyres only hold so much: asked for
+//! more (pulling away hard, landing sideways, the handbrake on, a slope too
+//! steep) they spin or slide. The steering turns it about the rear axle,
+//! less sharply the faster it goes. Slopes pull them down unless they're
+//! stopped with the brakes on, and they leave ramps flying. Water drags at
+//! them and, deep enough, drowns the engine. The motorcycle leans into its
+//! turns. The helicopter's rotor spins up when someone's in it and lifts
+//! it, then it climbs and sinks, turns, flies forwards and back, tilting
+//! into it; empty, it winds down and drops.
 //!
 //! Each feels the world with a few spheres along its body, pushed out of
 //! walls like the player is, in short steps so it can't pass through thin
-//! ones. Empty, a vehicle is solid: its boxes join the world's moving boxes,
-//! to stand on, push against and shoot at. Driving one into creatures hurts
-//! them; into cubes, shoves them.
+//! ones; a glancing knock turns it along what it hit. Empty, a vehicle is
+//! solid: its boxes join the world's moving boxes, to stand on, push against
+//! and shoot at. Driving one into creatures hurts them (a spinning rotor
+//! does too); into cubes and other vehicles, shoves them, each giving way
+//! by its weight; into a wall, fast, hurts whoever's driving.
 
 use std::f32::consts::{PI, TAU};
 
 use bevy::prelude::*;
 
 use crate::collision::{CollisionWorld, Contact, Obb, closest_segment_box, depenetrate};
-use crate::combat::Combat;
+use crate::combat::{self, Combat};
 use crate::cubes::{Cubes, PhysicsSet};
 use crate::effects::{Effects, Struck};
 use crate::enemies::{Creature, CreatureAssets, Hitbox, Who};
@@ -33,7 +39,7 @@ use crate::maze::Rng;
 use crate::models::{Shape, srgb};
 use crate::physics;
 use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIUS, Seat};
-use crate::{CurrentWorld, GameState, Level, MazeEntity};
+use crate::{CurrentWorld, GameState, Level, MazeEntity, PlayerSettings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -77,11 +83,19 @@ pub struct Spec {
     /// how big they are.
     wheels: &'static [(f32, f32)],
     wheel: (f32, f32),
-    /// Top speed ahead and back (m/s); speeding up, braking (m/s²).
+    /// Top speed ahead and back (m/s); how hard it pulls away in first
+    /// gear, and brakes (m/s²).
     top: f32,
     reverse: f32,
     accel: f32,
     brake: f32,
+    /// How fast it goes at the red line in each gear (m/s), first gear
+    /// first (none: no gearbox); how long a change takes (s); and how much
+    /// of its weight is on the wheels the engine turns (what it can pull
+    /// away and climb with before they spin).
+    pub gears: &'static [f32],
+    shift: f32,
+    drive: f32,
     /// How quickly sideways sliding stops (1/s), and the sharpest steer.
     grip: f32,
     steer: f32,
@@ -114,6 +128,32 @@ impl Spec {
         let h2 = h * h;
         v / (Vec3::new(h2.y + h2.z, h2.x + h2.z, h2.x + h2.y) / 3.0)
     }
+
+    /// How heavy it is (kg).
+    pub fn mass(&self) -> f32 {
+        self.weight * 1000.0
+    }
+
+    /// How hard the engine pulls in `gear` (1 up) at full revs' worth of
+    /// pull (m/s²): as first gear does, less by how much taller the gear is.
+    fn pull(&self, gear: usize) -> f32 {
+        self.accel * self.gears[0] / self.gears[gear - 1]
+    }
+
+    /// How hard the air holds it back, per (m/s)²: what leaves it at its
+    /// top speed flat out in top gear.
+    fn drag(&self) -> f32 {
+        let n = self.gears.len();
+        (self.pull(n) * torque(self.top / self.gears[n - 1], 1.0) - ROLLING).max(0.0) / (self.top * self.top)
+    }
+}
+
+/// How hard an engine pulls at `rev` (a share of its red line, which is at
+/// `limit`), as a share of its most: over half from idle, the most at 60%,
+/// tailing off towards the red line, and cut there.
+fn torque(rev: f32, limit: f32) -> f32 {
+    let curve = 1.0 - 0.45 * ((rev.min(1.0) - 0.6) / 0.6).powi(2);
+    curve * ((limit - rev) / 0.04).clamp(0.0, 1.0)
 }
 
 const MOTORCYCLE: Spec = Spec {
@@ -123,8 +163,11 @@ const MOTORCYCLE: Spec = Spec {
     wheel: (0.33, 0.13),
     top: 32.0,
     reverse: 3.0,
-    accel: 13.0,
+    accel: 16.0,
     brake: 15.0,
+    gears: &[12.0, 17.0, 22.0, 27.0, 32.0, 37.0],
+    shift: 0.12,
+    drive: 0.85,
     grip: 9.0,
     steer: 0.55,
     hips: Vec3::new(0.0, 0.95, 0.22),
@@ -153,8 +196,11 @@ const SEDAN: Spec = Spec {
     wheel: (0.34, 0.22),
     top: 34.0,
     reverse: 7.0,
-    accel: 9.5,
+    accel: 12.0,
     brake: 13.0,
+    gears: &[12.0, 19.0, 26.0, 32.0, 38.0],
+    shift: 0.22,
+    drive: 0.5,
     grip: 7.0,
     steer: 0.6,
     hips: Vec3::new(-0.38, 0.64, 0.25),
@@ -183,8 +229,11 @@ const JEEP: Spec = Spec {
     wheel: (0.45, 0.32),
     top: 28.0,
     reverse: 7.0,
-    accel: 12.5,
+    accel: 14.0,
     brake: 13.0,
+    gears: &[8.0, 13.0, 19.0, 25.0, 31.0],
+    shift: 0.25,
+    drive: 1.0,
     grip: 8.0,
     steer: 0.62,
     hips: Vec3::new(-0.42, 0.98, 0.25),
@@ -205,6 +254,11 @@ const HELICOPTER: Spec = Spec {
         (Vec3::new(0.0, 1.35, 2.0), 0.4),
         (Vec3::new(0.0, 1.45, 3.5), 0.4),
         (Vec3::new(0.0, 1.7, 5.0), 0.45),
+        // The rotor's reach, fore and aft and to the sides.
+        (Vec3::new(0.0, 2.45, -0.1 - ROTOR + 0.6), 0.5),
+        (Vec3::new(0.0, 2.45, -0.1 + ROTOR - 0.6), 0.5),
+        (Vec3::new(-ROTOR + 0.6, 2.45, -0.1), 0.5),
+        (Vec3::new(ROTOR - 0.6, 2.45, -0.1), 0.5),
     ],
     wheels: &[],
     wheel: (0.0, 0.0),
@@ -212,6 +266,9 @@ const HELICOPTER: Spec = Spec {
     reverse: 10.0,
     accel: 0.0,
     brake: 0.0,
+    gears: &[],
+    shift: 0.0,
+    drive: 0.0,
     grip: 0.0,
     steer: 0.0,
     hips: Vec3::new(-0.25, 0.8, -0.45),
@@ -229,9 +286,40 @@ const HELICOPTER: Spec = Spec {
 const CLIMB: f32 = 8.0;
 const TURN: f32 = 1.4;
 pub const ROTOR: f32 = 4.6;
-/// Rolling to a stop with nothing pressed, and braking with the handbrake.
-const ROLLING: f32 = 1.5;
+/// What slows it with nothing pressed (m/s²): the wheels' rolling, and the
+/// engine turning over, as hard as this in first gear at the red line.
+const ROLLING: f32 = 0.4;
+const ENGINE_BRAKE: f32 = 3.0;
+/// Braking with the handbrake (m/s²), and how much of their hold the tyres
+/// keep sideways with it on.
 const HANDBRAKE: f32 = 9.0;
+const HANDBRAKE_GRIP: f32 = 0.35;
+/// The most the tyres hold, as a share of the weight on them: sliding
+/// sideways, on a slope with the brakes on, pulling away.
+const HOLD: f32 = 0.9;
+/// An engine's revs (as shares of the red line): ticking over; slipping
+/// the clutch to pull away; where the gearbox changes up; and below which,
+/// in the next gear down, it changes down (pulling, and not).
+const IDLE: f32 = 0.14;
+const CLUTCH: f32 = 0.36;
+const CHANGE_UP: f32 = 0.93;
+const CHANGE_DOWN: (f32, f32) = (0.7, 0.5);
+/// Holding Shift: this much more pull, and revs past the red line.
+const BOOST: (f32, f32) = (1.6, 1.2);
+/// How quickly water slows it, per metre deep (1/s); how deep the engine
+/// starts to choke (m), and over how much more it dies.
+const WATER_DRAG: f32 = 1.2;
+const FORD: (f32, f32) = (0.5, 0.6);
+/// How quickly the turning a knock gave it on the ground dies away (1/s),
+/// and the most of it (rad/s).
+const SLEW: (f32, f32) = (5.0, 3.0);
+/// Running into something at least this fast turns it (m/s).
+const KNOCK: f32 = 1.5;
+/// Nearly stopped, the wheels' rolling slows it this much more (m/s²),
+/// fading out by [`CREEP`].1 m/s: let go, it comes to rest.
+const CREEP: (f32, f32) = (1.4, 4.0);
+/// The fastest it falls (m/s).
+const TERMINAL: f32 = 80.0;
 /// Wheels feel for the ground this far up from where they touch it (to get
 /// up kerbs) and down (the suspension's droop).
 const REACH_UP: f32 = 0.45;
@@ -250,6 +338,10 @@ pub struct Controls {
     pub lift: f32,
     pub handbrake: bool,
     pub boost: bool,
+    /// Changing gear by hand: up (1) or down (-1) now, with the gearbox
+    /// left alone otherwise (`manual`).
+    pub shift: i8,
+    pub manual: bool,
 }
 
 /// Something it ran into this step: a cube (or other box), where, which way
@@ -260,6 +352,8 @@ pub struct Bump {
     pub point: Vec3,
     pub normal: Vec3,
     pub speed: f32,
+    /// How hard it hit (newton seconds): the box gets as much back.
+    pub impulse: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -273,8 +367,12 @@ pub struct Vehicle {
     pub turning: f32,
     /// How fast it's turning, every way (rad/s, world axes): kept in the air.
     pub ang: Vec3,
-    /// How long it's been lying stuck the wrong way up.
+    /// Turning a knock gave it on the ground (rad/s), dying away.
+    slew: f32,
+    /// How long it's been lying stuck the wrong way up, and whether
+    /// something under its body is holding it up.
     upset: f32,
+    propped: bool,
     /// Wheels (at least two) on the ground, or the helicopter on its skids.
     pub grounded: bool,
     /// Steering, eased (-1 to 1); how far the wheels have rolled (rad); how
@@ -291,6 +389,17 @@ pub struct Vehicle {
     yaw: f32,
     pub rotor: f32,
     pub spin: f32,
+    /// The gear it's in (1 up; -1: reverse; 0: it has none), how long is
+    /// left of changing it, and the engine's revs as a share of its red
+    /// line.
+    pub gear: i8,
+    shifting: f32,
+    pub rev: f32,
+    /// How fast the tyres are sliding over the ground (m/s): sideways, or
+    /// spinning as it pulls away.
+    pub slide: f32,
+    /// How deep it's in the water (m; 0: out of it).
+    pub wet: f32,
     pub bumps: Vec<Bump>,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
@@ -317,7 +426,9 @@ impl Vehicle {
             vel: Vec3::ZERO,
             turning: 0.0,
             ang: Vec3::ZERO,
+            slew: 0.0,
             upset: 0.0,
+            propped: false,
             grounded: false,
             steer: 0.0,
             rolled: 0.0,
@@ -327,6 +438,11 @@ impl Vehicle {
             yaw: (-ahead.x).atan2(-ahead.z),
             rotor: 0.0,
             spin: 0.0,
+            gear: if kind == Kind::Helicopter { 0 } else { 1 },
+            shifting: 0.0,
+            rev: 0.0,
+            slide: 0.0,
+            wet: 0.0,
             bumps: Vec::new(),
             scratch: Vec::new(),
             contacts: Vec::new(),
@@ -356,7 +472,7 @@ impl Vehicle {
         let spin = self.rot * Vec3::Y * self.turning;
         self.spec().boxes.iter().map(move |&(c, half)| {
             let pos = self.pos + self.rot * c;
-            Obb { pos, rot: self.rot, half, vel: self.vel + spin.cross(pos - self.pos), spin }
+            Obb { pos, rot: self.rot, half, vel: self.vel + spin.cross(pos - self.pos), spin, mass: self.spec().mass() }
         })
     }
 
@@ -378,22 +494,67 @@ impl Vehicle {
     }
 
     /// One frame: in short steps, so nothing's passed through at speed.
-    /// `driven`: someone's in it (the helicopter's rotor runs).
+    /// `driven`: someone's in it (the engine runs, the helicopter's rotor
+    /// turns).
     pub fn step(&mut self, world: &mut CollisionWorld, c: Controls, driven: bool, dt: f32) {
         self.bumps.clear();
+        // Changing gear by hand, once however many steps the frame takes.
+        let gears = self.spec().gears.len() as i8;
+        if c.manual && c.shift != 0 && self.gear >= 1 {
+            let gear = (self.gear + c.shift.signum()).clamp(1, gears.max(1));
+            if gear != self.gear {
+                (self.gear, self.shifting) = (gear, self.spec().shift);
+            }
+        }
         let n = ((self.vel.length() * dt / 0.15).ceil() as usize).clamp(1, 12);
         let h = dt / n as f32;
         for _ in 0..n {
+            self.wet = (world.water - self.pos.y).max(0.0);
             match self.kind {
                 Kind::Helicopter => self.fly(world, c, driven, h),
-                _ => self.drive(world, c, h),
+                _ => self.drive(world, c, driven, h),
             }
             self.collide(world);
         }
     }
 
+    /// The gearbox, left to itself: up a gear near the red line, down one
+    /// when the revs would be low in the gear below (sooner when pulling);
+    /// reverse to back up, first again to pull away.
+    fn change_gear(&mut self, c: Controls, vf: f32, h: f32) {
+        let s = self.spec();
+        self.shifting = (self.shifting - h).max(0.0);
+        if c.throttle < 0.0 && vf < 0.3 {
+            self.gear = -1;
+            return;
+        }
+        if self.gear < 1 {
+            if vf < -0.3 {
+                return;
+            }
+            self.gear = 1;
+        }
+        if c.manual || self.shifting > 0.0 {
+            return;
+        }
+        let (gear, speed) = (self.gear as usize, vf.abs());
+        let up = CHANGE_UP * if c.boost { BOOST.1 } else { 1.0 };
+        let down = if c.throttle > 0.0 { CHANGE_DOWN.0 } else { CHANGE_DOWN.1 };
+        if gear < s.gears.len() && c.throttle > 0.0 && speed > up * s.gears[gear - 1] {
+            (self.gear, self.shifting) = (self.gear + 1, s.shift);
+        } else if gear > 1 && speed < down * s.gears[gear - 2] {
+            (self.gear, self.shifting) = (self.gear - 1, s.shift * 0.6);
+        }
+    }
+
+    /// The engine's revs follow `to` (a share of the red line).
+    fn rev_to(&mut self, to: f32, running: bool, h: f32) {
+        let to = if running { to.max(IDLE) } else { 0.0 };
+        self.rev += (to - self.rev) * (1.0 - (-if running { 12.0 } else { 3.0 } * h).exp());
+    }
+
     /// On wheels.
-    fn drive(&mut self, world: &mut CollisionWorld, c: Controls, h: f32) {
+    fn drive(&mut self, world: &mut CollisionWorld, c: Controls, driven: bool, h: f32) {
         let s = self.spec();
         let before = self.rot;
         let up = self.rot * Vec3::Y;
@@ -412,14 +573,22 @@ impl Vehicle {
         }
         let down: Vec<(Vec3, Vec3)> = touch[..n_wheels].iter().flatten().copied().collect();
         self.grounded = down.len() >= 2;
+        // Water drags at it, the deeper the more.
+        let drag = (-WATER_DRAG * self.wet.min(1.5) * h).exp();
+        self.vel *= drag;
+        let power = if driven { 1.0 - ((self.wet - FORD.0) / FORD.1).clamp(0.0, 1.0) } else { 0.0 };
+        let limit = if c.boost { BOOST.1 } else { 1.0 };
         if !self.grounded {
-            // Flying: falling, turning about its middle as it was.
-            self.vel.y -= GRAVITY * h;
+            // Flying: falling, turning about its middle as it was; the
+            // wheels spin free.
+            self.vel.y = (self.vel.y - GRAVITY * h).max(-TERMINAL);
             let mid = self.pos + self.rot * s.middle();
             self.rot = (Quat::from_scaled_axis(self.ang * h) * self.rot).normalize();
-            self.ang *= (-0.15 * h).exp();
+            self.ang *= (-0.15 * h).exp() * drag;
             self.pos = mid + self.vel * h - self.rot * s.middle();
             self.turning = self.ang.dot(self.rot * Vec3::Y);
+            (self.slew, self.slide) = (0.0, 0.0);
+            self.rev_to(if c.throttle != 0.0 { 0.9 * limit } else { IDLE }, power > 0.0, h);
             self.right_itself(h);
             return;
         }
@@ -451,39 +620,78 @@ impl Vehicle {
         let right = fwd.cross(up);
         // Bumped up off it, it comes back down.
         let vu = (self.vel.dot(up) - GRAVITY * up.y * h).max(0.0);
-        let (mut vf, vr) = (self.vel.dot(fwd), self.vel.dot(right));
-        let top = s.top * if c.boost { 1.25 } else { 1.0 };
-        // Speeding up, braking, reversing, rolling to a stop.
-        if c.throttle > 0.0 {
-            let fast = (vf / top).clamp(0.0, 1.0);
-            vf = if vf < -0.3 { toward(vf, 0.0, s.brake * h) } else { vf + s.accel * c.throttle * (1.0 - fast * fast) * h };
-        } else if c.throttle < 0.0 {
-            let back = (-vf / s.reverse).clamp(0.0, 1.0);
-            vf = if vf > 0.3 { toward(vf, 0.0, s.brake * h) } else { vf + s.accel * 0.6 * c.throttle * (1.0 - back * back) * h };
+        let (mut vf, mut vr) = (self.vel.dot(fwd), self.vel.dot(right));
+        // What the tyres can hold, along and across; and how hard the slope
+        // pulls each way.
+        let hold = HOLD * GRAVITY * up.y.max(0.0);
+        let (slope_f, slope_r) = (-GRAVITY * fwd.y, -GRAVITY * right.y);
+
+        // The engine, through the gear it's in.
+        self.change_gear(c, vf, h);
+        let throttle = c.throttle.clamp(-1.0, 1.0);
+        let pulling = (throttle > 0.0 && vf > -0.3) || (throttle < 0.0 && vf < 0.3);
+        // How fast it would go at the red line, and so the revs the wheels
+        // turn the engine at; pulling away, the clutch slips.
+        let span = if self.gear < 0 { s.reverse / 0.9 } else { s.gears[self.gear.max(1) as usize - 1] };
+        let coupled = vf.abs() / span;
+        let rev = if pulling { coupled.max(IDLE + (CLUTCH - IDLE) * throttle.abs()) } else { coupled };
+        self.rev_to(rev, power > 0.0, h);
+        let mut spin = 0.0;
+        let parked = (throttle == 0.0 || c.handbrake) && vf.abs() < 0.4;
+        if parked {
+            // Stopped with the brakes on: it stays, unless the slope's too
+            // steep for the tyres.
+            let slips = slope_f.abs() - hold;
+            vf = if slips > 0.0 { vf + slope_f.signum() * slips * h } else { toward(vf, 0.0, 4.0 * h) };
         } else {
-            vf = toward(vf, 0.0, ROLLING * h);
+            if pulling {
+                // (Not while the gears are changing.)
+                let most = if self.gear < 0 { 0.6 * s.accel } else { s.pull(self.gear as usize) };
+                let engaged = if self.shifting > 0.0 { 0.0 } else { power * if c.boost { BOOST.0 } else { 1.0 } };
+                let pull = most * torque(rev, limit) * throttle.abs() * engaged;
+                // More than the driven wheels can put down, and they spin.
+                let grab = hold * s.drive;
+                spin = (pull - grab).max(0.0);
+                vf += pull.min(grab) * throttle.signum() * h;
+            } else if throttle != 0.0 {
+                // The other way: braking.
+                vf = toward(vf, 0.0, s.brake.min(hold) * h);
+            } else if self.shifting <= 0.0 {
+                // Nothing pressed: the engine holds it back, the more the
+                // lower the gear.
+                let braking = if self.gear < 0 { 1.0 } else { s.gears[0] / span };
+                vf = toward(vf, 0.0, ENGINE_BRAKE * braking * coupled.min(1.0) * power.max(0.3) * h);
+            }
+            if c.handbrake {
+                vf = toward(vf, 0.0, HANDBRAKE.min(hold) * h);
+            }
+            // The road and the air hold it back; downhill pulls it along.
+            let creep = CREEP.0 * (1.0 - vf.abs() / CREEP.1).max(0.0) * (throttle == 0.0) as u8 as f32;
+            vf = toward(vf, 0.0, (ROLLING + creep + s.drag() * vf * vf) * h) + slope_f * h;
         }
-        if c.handbrake {
-            vf = toward(vf, 0.0, HANDBRAKE * h);
-        }
-        // Downhill pulls it along, unless it's stopped with the brakes on.
-        let parked = c.throttle == 0.0 && vf.abs() < 0.4;
-        vf = if parked { toward(vf, 0.0, 4.0 * h) } else { vf - GRAVITY * fwd.y * h };
-        // Steering turns it about the rear axle (less sharply when fast);
-        // the velocity turns with it, and its slide sideways dies away.
+        // Steering turns it about the rear axle (less sharply when fast),
+        // no tighter than the tyres' grip allows (about 1 g sideways); a
+        // knock's turning dies away.
         self.steer = toward(self.steer, c.steer.clamp(-1.0, 1.0), 4.0 * h);
         let base = (s.wheels[0].1 - s.wheels[n_wheels - 1].1).abs().max(0.5);
         let angle = self.steer * s.steer / (1.0 + vf.abs() / 14.0);
-        // No tighter than the tyres' grip allows (about 1 g sideways).
         let most = GRIP_G / vf.abs().max(1.0);
         self.turning = (-vf * angle.tan() / base).clamp(-most, most);
-        self.rot = (Quat::from_axis_angle(up, self.turning * h) * self.rot).normalize();
+        self.slew *= (-SLEW.0 * h).exp();
+        let flat = fwd * vf + right * vr;
+        self.rot = (Quat::from_axis_angle(up, (self.turning + self.slew) * h) * self.rot).normalize();
+        // It goes on the way it was going: the tyres pull it round to the
+        // way it now faces, and hold it across a slope, as far as they can
+        // (the handbrake lets them slide).
         let fwd = self.ahead();
         let right = fwd.cross(up);
-        let grip = if c.handbrake { 1.2 } else { s.grip };
-        let vr = vr * (-grip * h).exp();
+        (vf, vr) = (flat.dot(fwd), flat.dot(right));
+        let grip = hold * if c.handbrake { HANDBRAKE_GRIP } else { 1.0 };
+        let stop = (-(s.grip * h).min(1.0) * vr / h - slope_r).clamp(-grip, grip);
+        vr += (slope_r + stop) * h;
+        self.slide = vr.abs().max(spin * 0.4);
         self.vel = fwd * vf + right * vr + up * vu;
-        self.rolled = (self.rolled + vf / r * h) % (TAU * 1000.0);
+        self.rolled = (self.rolled + (vf + spin.min(15.0) * throttle.signum()) / r * h) % (TAU * 1000.0);
         // Leaning into the turn as hard as it pulls sideways.
         if s.leans {
             let want = (vf * self.turning / GRAVITY).atan().clamp(-0.8, 0.8);
@@ -497,12 +705,14 @@ impl Vehicle {
     }
 
     /// Lying still the wrong way up (on its roof, its side): after a moment
-    /// it turns back onto its wheels.
+    /// it turns back onto its wheels, lifting clear as it does, then drops
+    /// onto them.
     fn right_itself(&mut self, h: f32) {
-        let resting = self.bumps.iter().any(|b| b.normal.y > 0.5) && self.vel.length() < 2.0;
-        self.upset = if resting { self.upset + h } else { 0.0 };
+        let up = self.rot * Vec3::Y;
+        let resting = self.propped && self.vel.length() < 2.0;
+        let righting = self.upset > 1.0 && up.y < 0.95;
+        self.upset = if resting || righting { self.upset + h } else { 0.0 };
         if self.upset > 1.0 {
-            let up = self.rot * Vec3::Y;
             let f = self.ahead();
             let flat = Vec3::new(f.x, 0.0, f.z).try_normalize().unwrap_or(Vec3::new(up.x, 0.0, up.z).normalize_or(Vec3::NEG_Z));
             let upright = Quat::from_rotation_y((-flat.x).atan2(-flat.z));
@@ -516,10 +726,14 @@ impl Vehicle {
     /// The helicopter.
     fn fly(&mut self, world: &mut CollisionWorld, c: Controls, driven: bool, h: f32) {
         let s = self.spec();
-        // Spinning up takes a couple of seconds; down, longer.
-        self.rotor = toward(self.rotor, driven as u8 as f32, if driven { 0.45 } else { 0.2 } * h);
+        // Spinning up takes a couple of seconds; down, longer. Under water
+        // it can't turn.
+        let sunk = ((self.wet - 0.6) / 0.8).clamp(0.0, 1.0);
+        let turning = driven && sunk < 1.0;
+        self.rotor = toward(self.rotor, turning as u8 as f32, if turning { 0.45 } else { 0.2 + sunk } * h);
         self.spin = (self.spin + self.rotor * 28.0 * h) % TAU;
-        let lift = self.rotor;
+        self.rev = self.rotor;
+        let lift = self.rotor * (1.0 - sunk);
         let flying = !self.grounded || lift > 0.6;
         // Turning eases in and out (and stops on the skids).
         let want = if flying { -c.steer.clamp(-1.0, 1.0) * TURN * lift } else { 0.0 };
@@ -529,14 +743,16 @@ impl Vehicle {
         let fwd = heading * Vec3::NEG_Z;
         let top = if c.throttle >= 0.0 { s.top } else { s.reverse } * if c.boost { 1.3 } else { 1.0 };
         let want = fwd * (c.throttle.clamp(-1.0, 1.0) * top * lift);
-        let flat = Vec3::new(self.vel.x, 0.0, self.vel.z);
+        let drag = (-WATER_DRAG * 2.0 * self.wet.min(1.5) * h).exp();
+        let flat = Vec3::new(self.vel.x, 0.0, self.vel.z) * drag;
         let flat = flat.lerp(want, 1.0 - (-0.9 * lift * h).exp()) * (-0.05 * h).exp();
         // Lift holds it up as the rotor comes up to speed; up and down as asked.
-        let mut vy = self.vel.y + ((c.lift.clamp(-1.0, 1.0) * CLIMB - self.vel.y) * 2.0 * lift - GRAVITY * (1.0 - lift)) * h;
+        let mut vy = self.vel.y * drag + ((c.lift.clamp(-1.0, 1.0) * CLIMB - self.vel.y) * 2.0 * lift - GRAVITY * (1.0 - lift)) * h;
         let pos = self.pos + (flat + Vec3::Y * vy) * h;
-        // Down on its skids.
+        // Down on its skids, lying as the ground does.
         self.grounded = false;
         let mut pos = pos;
+        let mut lie = Vec2::ZERO;
         if vy <= 0.0
             && let Some(hit) =
                 world.ray(pos + Vec3::Y * 0.6, pos - Vec3::Y * 0.05).filter(|hit| facing(hit.normal, Vec3::NEG_Y).y > 0.5)
@@ -544,6 +760,8 @@ impl Vehicle {
             pos.y += 0.6 - 0.65 * hit.t;
             vy = 0.0;
             self.grounded = true;
+            let n = heading.inverse() * facing(hit.normal, Vec3::NEG_Y);
+            lie = Vec2::new(n.z.atan2(n.y), -n.x.clamp(-1.0, 1.0).asin());
         }
         let flat = if self.grounded && c.lift <= 0.0 { flat * (-6.0 * h).exp() } else { flat };
         self.pos = pos;
@@ -551,64 +769,142 @@ impl Vehicle {
         // Nose down going ahead, banking into turns.
         let (vf, vr) = (self.vel.dot(fwd), self.vel.dot(heading * Vec3::X));
         let want = match self.grounded {
-            true => Vec2::ZERO,
+            true => lie,
             false => Vec2::new(-0.25 * vf / s.top, -0.3 * vr / s.top + 0.25 * self.turning / TURN),
         };
-        self.tilt += (want - self.tilt) * (1.0 - (-3.0 * h).exp());
+        self.tilt += (want - self.tilt) * (1.0 - (-if self.grounded { 8.0 } else { 3.0 } * h).exp());
         self.rot = heading * Quat::from_rotation_x(self.tilt.x) * Quat::from_rotation_z(self.tilt.y);
     }
 
     /// Pushed out of whatever its spheres went into, losing the speed it
-    /// had into it (bouncing a little off walls).
-    /// In the air, a knock off-centre sets it turning.
+    /// had into it: all of it off walls (and a little more, a bounce, when
+    /// it hits them hard); off a box that can move, as much as their
+    /// weights say, the box taking the rest ([`Bump::impulse`]). A knock
+    /// off-centre sets it turning: every way in the air, about on the
+    /// ground (so a glancing wall turns it along itself; one met square on
+    /// doesn't).
     fn collide(&mut self, world: &mut CollisionWorld) {
         let s = self.spec();
-        let spins = !self.grounded && self.kind != Kind::Helicopter;
+        let mass = s.mass();
+        let wheels = self.kind != Kind::Helicopter;
+        // Every sphere as it is now, before any of them moves it.
+        let mut shift = Vec3::ZERO;
+        let mut touching: Vec<Contact> = Vec::new();
         for &(c, r) in s.feel {
             let p = self.pos + self.rot * c;
             let mut q = p;
             self.contacts.clear();
             depenetrate(world, &mut self.scratch, &mut q, 0.0, r, &mut self.contacts);
-            self.pos += q - p;
-            let mid = self.pos + self.rot * s.middle();
-            for ct in &self.contacts {
-                let vn = self.vel.dot(ct.normal);
-                if vn < 0.0 {
-                    let bounce = if ct.body.is_some() { 0.7 } else { 1.15 };
-                    let dv = -ct.normal * (vn * bounce);
-                    self.vel += dv;
-                    if spins {
-                        let knock = self.rot.inverse() * (ct.point - mid).cross(dv);
-                        self.ang += self.rot * s.inv_inertia(knock) * 0.5;
-                    }
-                    self.bumps.push(Bump { body: ct.body, point: ct.point, normal: ct.normal, speed: -vn });
-                }
+            // Out of them all: as far as the deepest each way.
+            if let Some(dir) = (q - p).try_normalize() {
+                shift += dir * (p.distance(q) - shift.dot(dir)).max(0.0);
             }
+            touching.append(&mut self.contacts);
+        }
+        self.pos += shift;
+        self.propped = touching.iter().any(|ct| ct.normal.y > 0.5);
+        let mid = self.pos + self.rot * s.middle();
+        let before = self.vel;
+        let (mut turn, mut knocks) = (Vec3::ZERO, 0);
+        for ct in &touching {
+            let other = ct.body.and_then(|k| world.boxes.get(k as usize)).copied();
+            let coming = other.map_or(0.0, |b| b.point_velocity(ct.point).dot(ct.normal));
+            // Hard knocks bounce a little; leaning on something doesn't.
+            let give = |closing: f32| {
+                let bounce = 1.0 + ((closing - 2.0) / 4.0).clamp(0.0, 1.0) * if other.is_some() { 0.3 } else { 0.15 };
+                bounce * other.map_or(1.0, |b| b.mass / (b.mass + mass))
+            };
+            // What turns it: every knock as it came, so those either side
+            // of its middle cancel.
+            let came = coming - before.dot(ct.normal);
+            if came > KNOCK {
+                turn += (ct.point - mid).cross(ct.normal * (came * give(came)));
+                knocks += 1;
+            }
+            // What stops it: each in turn, so two spheres on one wall don't
+            // stop it twice.
+            let closing = coming - self.vel.dot(ct.normal);
+            if closing <= 0.0 {
+                continue;
+            }
+            let dv = closing * give(closing);
+            self.vel += ct.normal * dv;
+            if wheels && self.grounded {
+                // Scraping along it.
+                let along = self.vel - ct.normal * self.vel.dot(ct.normal);
+                self.vel -= along.clamp_length_max(0.3 * dv);
+            }
+            // The box goes off with the rest (so another sphere meeting it
+            // this step finds it already on its way).
+            let impulse = if other.is_some() { dv * mass } else { 0.0 };
+            if let Some(b) = ct.body.and_then(|k| world.boxes.get_mut(k as usize)) {
+                b.vel -= ct.normal * (impulse / b.mass.max(1.0));
+            }
+            self.bumps.push(Bump { body: ct.body, point: ct.point, normal: ct.normal, speed: closing, impulse });
+        }
+        if wheels && knocks > 0 {
+            self.spin_from(turn / knocks as f32);
+        }
+    }
+
+    /// Set turning by a knock: `turn` is where it struck (from its middle)
+    /// crossed with the change in its speed there.
+    fn spin_from(&mut self, turn: Vec3) {
+        let s = self.spec();
+        if self.grounded {
+            let about = s.inv_inertia(Vec3::Y).y * turn.dot(self.rot * Vec3::Y) * 0.5;
+            self.slew = (self.slew + about).clamp(-SLEW.1, SLEW.1);
+        } else {
+            self.ang += self.rot * s.inv_inertia(self.rot.inverse() * turn) * 0.5;
+        }
+    }
+
+    /// Knocked at `point`, its speed changing by `dv`: by another vehicle
+    /// running into it, or a blast. Off-centre, it's set turning.
+    pub fn knock(&mut self, point: Vec3, dv: Vec3) {
+        let s = self.spec();
+        self.vel += dv;
+        if self.kind != Kind::Helicopter {
+            self.spin_from((point - (self.pos + self.rot * s.middle())).cross(dv));
         }
     }
 
     /// Creatures it's running into (of `boxes`, by index), how hard they're
-    /// hit, and which way they're thrown.
+    /// hit, and which way they're thrown; and those in the way of the
+    /// helicopter's rotor while it spins.
     pub fn strikes(&self, boxes: &[Hitbox]) -> Vec<(usize, f32, Vec3)> {
+        let mut hits = Vec::new();
         let speed = self.vel.length();
-        if speed < HURTS {
-            return Vec::new();
+        if speed >= HURTS {
+            let bodies: Vec<Obb> = self.boxes().collect();
+            let dir = self.vel / speed;
+            for (k, h) in boxes.iter().enumerate() {
+                let touching = bodies.iter().any(|b| {
+                    let (on, at) = closest_segment_box(h.a, h.b, b);
+                    on.distance(at) < h.r + 0.1
+                });
+                if touching {
+                    let away = (h.a - self.pos) * Vec3::new(1.0, 0.0, 1.0);
+                    let throw = (dir + away.normalize_or_zero() * 0.5).normalize_or(dir) * speed * 0.8 + Vec3::Y * (2.0 + speed * 0.2);
+                    hits.push((k, (speed - HURTS * 0.8) * 8.0 * self.spec().weight, throw));
+                }
+            }
         }
-        let bodies: Vec<Obb> = self.boxes().collect();
-        let dir = self.vel / speed;
-        boxes
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| bodies.iter().any(|b| {
-                let (on, at) = closest_segment_box(h.a, h.b, b);
-                on.distance(at) < h.r + 0.1
-            }))
-            .map(|(k, h)| {
-                let away = (h.a - self.pos) * Vec3::new(1.0, 0.0, 1.0);
-                let throw = (dir + away.normalize_or_zero() * 0.5).normalize_or(dir) * speed * 0.8 + Vec3::Y * (2.0 + speed * 0.2);
-                (k, (speed - HURTS * 0.8) * 8.0 * self.spec().weight, throw)
-            })
-            .collect()
+        if self.kind == Kind::Helicopter && self.rotor > 0.5 {
+            let hub = self.pos + self.rot * Vec3::new(0.0, 2.4, -0.1);
+            let up = self.rot * Vec3::Y;
+            for (k, h) in boxes.iter().enumerate() {
+                // The nearest of its body to the rotor's disc.
+                let (a, b) = ((h.a - hub).dot(up), (h.b - hub).dot(up));
+                let t = if (a - b).abs() > 1e-4 { (a / (a - b)).clamp(0.0, 1.0) } else { 0.5 };
+                let at = h.a.lerp(h.b, t) - hub;
+                let out = at - up * at.dot(up);
+                if at.dot(up).abs() < h.r + 0.25 && out.length() < ROTOR + h.r && !hits.iter().any(|(j, ..)| *j == k) {
+                    hits.push((k, 45.0 * self.rotor, out.normalize_or(Vec3::X) * 7.0 + Vec3::Y * 3.0));
+                }
+            }
+        }
+        hits
     }
 
     /// Where someone getting out stands (the middle of their body): beside
@@ -708,6 +1004,13 @@ pub struct Driving {
     pub speed: f32,
     pub height: f32,
     pub rotor: f32,
+    /// The gear it's in (-1: reverse), its engine's revs (a share of the
+    /// red line), and how fast its tyres are sliding (m/s).
+    pub gear: i8,
+    pub rev: f32,
+    pub slide: f32,
+    /// Every vehicle's boxes, the driven one's too: what the cubes meet.
+    pub boxes: Vec<Obb>,
     pub near: Option<Kind>,
     /// Why getting out didn't work, for a moment.
     pub note: Option<(String, f32)>,
@@ -834,8 +1137,8 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
     commands.entity(root).insert(Ride { v, wheels, rotors, light, struck: Vec::new() }).id()
 }
 
-/// What the keys ask a vehicle to do.
-fn controls(keys: &ButtonInput<KeyCode>, kind: Kind) -> Controls {
+/// What the keys ask a vehicle to do (`manual`: Z and X change gear).
+fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, manual: bool) -> Controls {
     let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
     let axis = |plus: &[KeyCode], minus: &[KeyCode]| pressed(plus) as u8 as f32 - pressed(minus) as u8 as f32;
     let up = pressed(&[KeyCode::Space]);
@@ -845,6 +1148,8 @@ fn controls(keys: &ButtonInput<KeyCode>, kind: Kind) -> Controls {
         lift: up as u8 as f32 - pressed(&[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]) as u8 as f32,
         handbrake: up && kind != Kind::Helicopter,
         boost: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+        shift: keys.just_pressed(KeyCode::KeyX) as i8 - keys.just_pressed(KeyCode::KeyZ) as i8,
+        manual,
     }
 }
 
@@ -877,6 +1182,7 @@ fn drive(
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Cubes>,
     creature_assets: Option<Res<CreatureAssets>>,
+    settings: Res<PlayerSettings>,
 ) {
     let dt = time.delta_secs().min(0.05);
     if let Some((_, left)) = &mut driving.note {
@@ -944,21 +1250,38 @@ fn drive(
         }
     }
     let limit = current.as_ref().map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    // Knocks for other vehicles run into: which, where, and the change in
+    // its speed.
+    let mut knocks: Vec<(Entity, Vec3, Vec3)> = Vec::new();
     for (e, mut ride) in &mut rides {
         let driven = driving.vehicle == Some(e);
         let v = &mut ride.v;
-        let still = !driven && v.grounded && v.vel.length() < 0.05 && v.rotor <= 0.0;
+        let still = !driven && v.grounded && v.vel.length() < 0.05 && v.rotor <= 0.0 && v.rev < 0.01;
         if !still {
             let base = world.boxes.len();
-            world.boxes.extend(all.iter().filter(|(o, _)| *o != e).flat_map(|(_, b)| b.iter().copied()));
-            let c = if driven { controls(&keys, v.kind) } else { Controls::default() };
+            let others = all.iter().filter(|(o, _)| *o != e);
+            let owners: Vec<Entity> = others.clone().flat_map(|(o, b)| std::iter::repeat_n(*o, b.len())).collect();
+            world.boxes.extend(others.flat_map(|(_, b)| b.iter().copied()));
+            let c = if driven { controls(&keys, v.kind, settings.manual_gears) } else { Controls::default() };
             v.step(&mut world, c, driven, dt);
+            // What it ran into gets shoved: cubes, and other vehicles.
+            for b in &v.bumps {
+                match b.body.map(|k| k as usize) {
+                    Some(k) if k < base => cubes.kick(k as u32, b.point, -b.normal * b.impulse),
+                    Some(k) => {
+                        if let (Some(&other), Some(obb)) = (owners.get(k - base), world.boxes.get(k)) {
+                            knocks.push((other, b.point, -b.normal * (b.impulse / obb.mass.max(1.0))));
+                        }
+                    }
+                    None => {}
+                }
+            }
             world.boxes.truncate(base);
-        }
-        // Cubes it ran into get shoved.
-        for b in &v.bumps {
-            if let Some(k) = b.body {
-                cubes.kick(k, b.point, -b.normal * (b.speed * 250.0 * v.spec().weight));
+            // Into something solid, fast: whoever's driving feels it, half
+            // as much as a fall that fast.
+            let crash = v.bumps.iter().filter(|b| b.body.is_none()).map(|b| b.speed).fold(0.0, f32::max);
+            if driven {
+                combat.hurt(0.5 * combat::fall_damage(crash, &settings));
             }
         }
         // Creatures it runs into get hurt, and thrown (the driver's doing).
@@ -995,6 +1318,11 @@ fn drive(
             }
         }
     }
+    for (e, point, dv) in knocks {
+        if let Ok((_, mut ride)) = rides.get_mut(e) {
+            ride.v.knock(point, dv);
+        }
+    }
 
     // The driver sits where the seat is now.
     driving.kind = None;
@@ -1019,9 +1347,11 @@ fn drive(
         driving.kind = Some(v.kind);
         driving.speed = v.speed();
         driving.rotor = v.rotor;
+        (driving.gear, driving.rev, driving.slide) = (v.gear, v.rev, v.slide);
         let below = v.pos + Vec3::Y * 0.1;
         driving.height = world.ray(below, below - Vec3::Y * 500.0).map_or(500.0, |h| h.t * 500.0);
     }
+    driving.boxes = rides.iter().flat_map(|(_, r)| r.v.boxes().collect::<Vec<_>>()).collect();
     put_back(&mut world, &cubes, driving.vehicle, rides.iter().map(|(e, r)| (e, r.v.clone())));
 }
 
@@ -1396,7 +1726,8 @@ mod tests {
         }
     }
 
-    const AHEAD: Controls = Controls { throttle: 1.0, steer: 0.0, lift: 0.0, handbrake: false, boost: false };
+    const AHEAD: Controls =
+        Controls { throttle: 1.0, steer: 0.0, lift: 0.0, handbrake: false, boost: false, shift: 0, manual: false };
     const BRAKE: Controls = Controls { throttle: -1.0, ..AHEAD };
     const NOTHING: Controls = Controls { throttle: 0.0, ..AHEAD };
 
@@ -1419,11 +1750,13 @@ mod tests {
             }
             // Braking stops it, and stopped it stays.
             let mut t = 0.0;
-            while v.vel.length() > 0.05 {
+            while v.speed() > 0.05 {
                 run(&mut v, &mut world, BRAKE, DT);
                 t += DT;
                 assert!(t < 4.0, "{kind:?} still going {}", v.vel);
             }
+            run(&mut v, &mut world, NOTHING, 0.5);
+            assert!(v.vel.length() < 0.05, "{kind:?} still going {}", v.vel);
             let at = v.pos;
             run(&mut v, &mut world, NOTHING, 2.0);
             assert!(v.pos.distance(at) < 0.05 && v.grounded, "{kind:?} crept from {at} to {}", v.pos);
@@ -1437,17 +1770,288 @@ mod tests {
     fn walls_stop_cars_however_fast() {
         // A maze's thin wall across the way, far enough to get going.
         for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep] {
-            let mut world = floor(block(Vec3::new(-30.0, 0.0, -80.25), Vec3::new(30.0, 3.0, -80.0)));
+            let mut world = floor(block(Vec3::new(-30.0, 0.0, -300.25), Vec3::new(30.0, 3.0, -300.0)));
             let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
             let mut fastest = 0.0f32;
-            for _ in 0..(12.0 / DT) as usize {
+            for _ in 0..(20.0 / DT) as usize {
                 v.step(&mut world, Controls { boost: true, ..AHEAD }, true, DT);
                 fastest = fastest.max(v.speed());
                 let nose = v.spec().feel.iter().map(|(c, r)| (v.pos + v.rot * *c).z - r).fold(f32::MAX, f32::min);
-                assert!(nose > -80.05, "{kind:?} through the wall: nose at {nose} going {}", v.speed());
+                assert!(nose > -300.05, "{kind:?} through the wall: nose at {nose} going {}", v.speed());
             }
-            assert!(fastest > 25.0 && v.speed().abs() < 1.0, "{kind:?}: fastest {fastest}, now {}", v.speed());
+            // Flat out with Shift, faster than its top speed without.
+            assert!(fastest > kind.spec().top && v.speed().abs() < 0.5, "{kind:?}: fastest {fastest}, now {}", v.speed());
         }
+    }
+
+    #[test]
+    fn gearboxes_change_up_through_the_gears_and_back_down() {
+        for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep] {
+            let s = kind.spec();
+            let mut world = floor(Vec::new());
+            let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.0, 950.0), Quat::IDENTITY);
+            run(&mut v, &mut world, NOTHING, 0.5);
+            assert!(v.gear == 1 && (v.rev - IDLE).abs() < 0.02, "{kind:?} idling in {} at {}", v.gear, v.rev);
+            // Flat out: up a gear at a time, each one pulling less than the
+            // last, the revs never over the red line; in top, its top speed.
+            let (mut gear, mut changes, mut t) = (1, Vec::new(), 0.0);
+            let mut pulls = vec![0.0f32; s.gears.len()];
+            while t < 40.0 {
+                let before = v.speed();
+                run(&mut v, &mut world, AHEAD, DT);
+                t += DT;
+                assert!(v.rev < 1.0 && v.gear >= gear && v.gear <= gear + 1, "{kind:?}: gear {} at {} revs", v.gear, v.rev);
+                if v.gear != gear {
+                    changes.push((t, before));
+                    gear = v.gear;
+                }
+                let k = v.gear as usize - 1;
+                pulls[k] = pulls[k].max((v.speed() - before) / DT);
+            }
+            assert_eq!(gear as usize, s.gears.len(), "{kind:?} changed at {changes:?}");
+            assert!(pulls.windows(2).all(|p| p[1] < p[0]), "{kind:?} pulls {pulls:?}");
+            assert!((v.speed() - s.top).abs() < 0.03 * s.top, "{kind:?} tops out at {} not {}", v.speed(), s.top);
+            // To 100 km/h in a few seconds; the motorcycle first.
+            let to_100 = changes.iter().map(|c| c.0).zip(changes.iter().map(|c| c.1)).find(|(_, v)| *v > 27.8).map(|c| c.0);
+            eprintln!("{kind:?}: changes at {changes:.1?}, pulls {pulls:.1?}, past 100 km/h by {to_100:?}");
+            // Let go: it slows, coming down through the gears to a stop.
+            let mut t = 0.0;
+            while v.speed() > 0.05 {
+                let gear = v.gear;
+                run(&mut v, &mut world, NOTHING, DT);
+                t += DT;
+                assert!(v.gear <= gear && v.gear >= 1 && t < 60.0, "{kind:?} coasting in {} at {} m/s", v.gear, v.speed());
+            }
+            assert_eq!(v.gear, 1, "{kind:?} stopped in gear {}", v.gear);
+            // Back: reverse; ahead again, first.
+            run(&mut v, &mut world, BRAKE, 1.5);
+            assert!(v.gear == -1 && v.speed() < -1.0, "{kind:?} backing in {} at {}", v.gear, v.speed());
+            run(&mut v, &mut world, AHEAD, 2.0);
+            assert!(v.gear >= 1 && v.speed() > 1.0, "{kind:?} ahead again in {} at {}", v.gear, v.speed());
+        }
+        // The motorcycle's the quickest away, then the sedan, then the jeep
+        // (which wins the first few metres).
+        let time_to = |kind: Kind, speed: f32| {
+            let mut world = floor(Vec::new());
+            let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+            let mut t = 0.0;
+            while v.speed() < speed && t < 60.0 {
+                run(&mut v, &mut world, AHEAD, DT);
+                t += DT;
+            }
+            t
+        };
+        let [bike, sedan, jeep] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep].map(|k| time_to(k, 25.0));
+        assert!(bike < sedan && sedan < jeep && bike > 2.0 && jeep < 12.0, "to 90 km/h: {bike:.1} {sedan:.1} {jeep:.1} s");
+        assert!(time_to(Kind::Jeep, 6.0) < time_to(Kind::Sedan, 6.0));
+    }
+
+    #[test]
+    fn gears_changed_by_hand_stay_where_they_are_put() {
+        let mut world = floor(Vec::new());
+        let manual = Controls { manual: true, ..AHEAD };
+        let s = Kind::Sedan.spec();
+        // Left in first, it runs up to the red line and no faster.
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, manual, 6.0);
+        assert!(v.gear == 1 && (v.speed() - s.gears[0]).abs() < 0.6 && v.rev > 0.9, "in {} at {} m/s, {} revs", v.gear, v.speed(), v.rev);
+        // Up one: it pulls on; down again at speed, the engine holds it back.
+        v.step(&mut world, Controls { shift: 1, ..manual }, true, DT);
+        run(&mut v, &mut world, manual, 4.0);
+        assert!(v.gear == 2 && v.speed() > s.gears[0] + 3.0, "in {} at {} m/s", v.gear, v.speed());
+        // Pulling away in top: it does, slowly, the clutch slipping.
+        let mut top = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        for _ in 0..s.gears.len() {
+            top.step(&mut world, Controls { shift: 1, throttle: 0.0, ..manual }, true, DT);
+        }
+        run(&mut top, &mut world, manual, 3.0);
+        let mut first = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut first, &mut world, AHEAD, 3.0);
+        assert!(top.gear as usize == s.gears.len() && top.speed() > 2.0 && top.speed() < 0.6 * first.speed(), "{} against {}", top.speed(), first.speed());
+        // No further than the gears go.
+        top.step(&mut world, Controls { shift: 1, ..manual }, true, DT);
+        v.step(&mut world, Controls { shift: -1, ..manual }, true, DT);
+        v.step(&mut world, Controls { shift: -1, ..manual }, true, DT);
+        assert_eq!((top.gear as usize, v.gear), (s.gears.len(), 1));
+    }
+
+    /// A slope up from z = -5, `degrees` steep and 400 m wide (z up to -200).
+    fn slope(degrees: f32) -> Vec<[Vec3; 3]> {
+        let rise = degrees.to_radians().tan();
+        let at = |x: f32, z: f32| Vec3::new(x, (-5.0 - z) * rise, z);
+        let (a, b, c, d) = (at(-200.0, -5.0), at(200.0, -5.0), at(200.0, -200.0), at(-200.0, -200.0));
+        vec![[a, b, c], [a, c, d]]
+    }
+
+    #[test]
+    fn steep_slopes_spin_wheels_and_slide_parked_cars() {
+        // From a standstill at the foot of the slope: how high each gets.
+        let climb = |kind: Kind, degrees: f32| {
+            let mut world = floor(slope(degrees));
+            let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.0, -1.0), Quat::IDENTITY);
+            run(&mut v, &mut world, AHEAD, 6.0);
+            v.pos.y
+        };
+        // All three get up 20°; the jeep, with all its wheels pulling, 35°,
+        // where the sedan's spin.
+        for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep] {
+            assert!(climb(kind, 20.0) > 6.0, "{kind:?} got {} m up 20°", climb(kind, 20.0));
+        }
+        let (sedan, jeep) = (climb(Kind::Sedan, 35.0), climb(Kind::Jeep, 35.0));
+        assert!(jeep > 6.0 && sedan < 2.0, "up 35°: the jeep {jeep} m, the sedan {sedan} m");
+        // Parked across a slope it stays; across one too steep it slides
+        // down sideways.
+        for (degrees, slides) in [(30.0f32, false), (50.0, true)] {
+            let mut world = floor(slope(degrees));
+            let rise = degrees.to_radians().tan();
+            let mut v = Vehicle::new(Kind::Jeep, Vec3::new(0.0, 45.0 * rise + 0.3, -50.0), Quat::from_rotation_y(PI / 2.0));
+            run(&mut v, &mut world, NOTHING, 1.5);
+            let at = v.pos;
+            run(&mut v, &mut world, NOTHING, 2.0);
+            let slid = v.pos.distance(at);
+            assert!(v.grounded || slides, "off the {degrees}° slope at {}", v.pos);
+            assert_eq!(slid > 1.0, slides, "{degrees}°: slid {slid} m (from {at} to {})", v.pos);
+            assert!(slides || slid < 0.05, "{degrees}°: crept {slid} m");
+        }
+    }
+
+    #[test]
+    fn tyres_only_hold_so_much() {
+        let mut world = floor(Vec::new());
+        // Going sideways fast (thrown, landed askew): it slides to a stop
+        // over a second or so, not at once; the handbrake lets it go further.
+        let slide = |handbrake: bool, world: &mut CollisionWorld| {
+            let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+            run(&mut v, world, NOTHING, 0.5);
+            v.vel = Vec3::X * 18.0;
+            let (mut t, mut most) = (0.0, 0.0f32);
+            while v.vel.length() > 0.5 && t < 20.0 {
+                run(&mut v, world, Controls { handbrake, ..NOTHING }, DT);
+                most = most.max(v.slide);
+                t += DT;
+            }
+            assert!(v.ahead().distance(Vec3::NEG_Z) < 0.05 && v.grounded, "turned to {}", v.ahead());
+            (t, v.pos.x, most)
+        };
+        let (t, far, most) = slide(false, &mut world);
+        assert!((0.6..1.5).contains(&t) && (5.0..14.0).contains(&far) && most > 15.0, "slid {far} m in {t} s (sliding at {most})");
+        let (t2, far2, _) = slide(true, &mut world);
+        assert!(t2 > 1.8 * t && far2 > 1.8 * far, "with the handbrake {far2} m in {t2} s");
+        // Round a bend at speed it holds its line: little sliding.
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, AHEAD, 5.0);
+        run(&mut v, &mut world, Controls { steer: 1.0, ..AHEAD }, 1.5);
+        let across = v.vel.dot(v.ahead().cross(Vec3::Y)).abs();
+        assert!(v.slide < 2.5 && across < 2.5 && v.speed() > 15.0, "sliding at {} round the bend at {}", v.slide, v.speed());
+        // Pulling away hard, the sedan's wheels spin a little; the jeep's don't.
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, Controls { boost: true, ..AHEAD }, 0.5);
+        let mut jeep = Vehicle::new(Kind::Jeep, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut jeep, &mut world, AHEAD, 0.5);
+        assert!(v.slide > 0.5 && jeep.slide < 0.2, "spinning at {} and {}", v.slide, jeep.slide);
+    }
+
+    #[test]
+    fn a_glancing_wall_turns_it_along_the_wall() {
+        // A long wall along x = 6; coming at it at 30°.
+        let mut world = floor(block(Vec3::new(6.0, 0.0, -400.0), Vec3::new(7.0, 3.0, 100.0)));
+        for kind in [Kind::Sedan, Kind::Jeep] {
+            let mut v = Vehicle::new(kind, Vec3::new(-12.0, 0.0, 0.0), Quat::from_rotation_y(-PI / 6.0));
+            run(&mut v, &mut world, AHEAD, 4.0);
+            // Along it now (heading -z, near enough), still going.
+            let f = v.ahead();
+            assert!(f.z < -0.95 && v.speed() > 8.0, "{kind:?} heading {f} at {} m/s", v.speed());
+            assert!(v.pos.x < 6.0 && v.pos.x > 3.0 && v.pos.z < -30.0, "{kind:?} at {}", v.pos);
+        }
+    }
+
+    #[test]
+    fn what_it_rams_gives_way_by_its_weight() {
+        // Into a box in its way at 15 m/s: a crate hardly slows it; another
+        // car takes half its speed; and each gets as much back.
+        let hit = |mass: f32| {
+            let mut world = floor(Vec::new());
+            let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+            run(&mut v, &mut world, NOTHING, 0.3);
+            v.vel = Vec3::NEG_Z * 15.0;
+            let half = Vec3::new(0.9, 0.6, 0.9);
+            world.boxes.push(Obb { pos: Vec3::new(0.0, 0.6, -5.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass });
+            let mut impulse = 0.0;
+            for _ in 0..12 {
+                v.step(&mut world, NOTHING, true, DT);
+                impulse += v.bumps.iter().filter(|b| b.body == Some(0)).map(|b| b.impulse).sum::<f32>();
+                if impulse > 0.0 {
+                    break;
+                }
+            }
+            (v.speed(), impulse)
+        };
+        let (after, impulse) = hit(30.0);
+        assert!(after > 13.5 && (300.0..900.0).contains(&impulse), "a crate: {after} m/s after, {impulse} Ns");
+        let (after, impulse) = hit(1000.0);
+        assert!((3.0..9.0).contains(&after) && impulse > 6000.0, "a car: {after} m/s after, {impulse} Ns");
+        // Knocked on the corner, it's shoved and set turning.
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, NOTHING, 0.3);
+        v.knock(Vec3::new(0.0, 0.6, -2.2), Vec3::X * 6.0);
+        let before = heading(&v);
+        run(&mut v, &mut world, NOTHING, 0.3);
+        assert!(v.pos.x > 0.3 && heading(&v) < before - 0.1, "at {} turned {}", v.pos, heading(&v) - before);
+    }
+
+    #[test]
+    fn water_drags_and_drowns_engines() {
+        let speed = |water: f32| {
+            let mut world = floor(Vec::new());
+            world.water = water;
+            let mut v = Vehicle::new(Kind::Jeep, Vec3::ZERO, Quat::IDENTITY);
+            run(&mut v, &mut world, AHEAD, 8.0);
+            (v.speed(), v.rev)
+        };
+        let ((dry, _), (ford, _), (deep, revs)) = (speed(f32::NEG_INFINITY), speed(0.4), speed(1.6));
+        assert!(dry > 20.0 && (3.0..0.6 * dry).contains(&ford), "dry {dry}, fording {ford}");
+        assert!(deep < 0.05 && revs < 0.01, "in deep water {deep} m/s at {revs} revs");
+        // The helicopter can't take off from under it, nor fly through it.
+        let mut world = floor(Vec::new());
+        world.water = 3.0;
+        let mut v = Vehicle::new(Kind::Helicopter, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, Controls { lift: 1.0, ..NOTHING }, 6.0);
+        assert!(v.pos.y < 0.1 && v.rotor < 0.05, "at {} rotor {}", v.pos, v.rotor);
+    }
+
+    #[test]
+    fn rotors_hit_what_they_reach() {
+        let mut v = Vehicle::new(Kind::Helicopter, Vec3::ZERO, Quat::IDENTITY);
+        let who = Who::Creature(Entity::from_raw_u32(3).unwrap());
+        let side = crate::enemies::Side::Enemy;
+        let fly = |x: f32, y: f32| Hitbox { who, part: 0, side, a: Vec3::new(x, y, 0.0), b: Vec3::new(x, y, 0.0), r: 0.5 };
+        // At the rotor's height within its reach; beyond it; under it.
+        let boxes = [fly(3.0, 2.5), fly(6.0, 2.5), fly(3.0, 1.0)];
+        assert!(v.strikes(&boxes).is_empty(), "the rotor's still");
+        v.rotor = 1.0;
+        let hits = v.strikes(&boxes);
+        assert!(hits.len() == 1 && hits[0].0 == 0 && hits[0].1 > 30.0 && hits[0].2.x > 3.0, "{hits:?}");
+        // Its tips stop at walls: it can't be flown into one, rotor first.
+        let mut world = floor(block(Vec3::new(-30.0, 0.0, -40.5), Vec3::new(30.0, 30.0, -40.0)));
+        let mut v = Vehicle::new(Kind::Helicopter, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, Controls { lift: 1.0, ..NOTHING }, 4.0);
+        run(&mut v, &mut world, AHEAD, 8.0);
+        assert!(v.pos.z > -40.0 + ROTOR - 0.3 && v.pos.z < -30.0, "at {}", v.pos);
+    }
+
+    #[test]
+    fn helicopters_sit_on_slopes_as_they_lie() {
+        let mut world = floor(slope(15.0));
+        let rise = 15f32.to_radians().tan();
+        let mut v = Vehicle::new(Kind::Helicopter, Vec3::new(0.0, 45.0 * rise + 2.0, -50.0), Quat::IDENTITY);
+        v.rotor = 1.0;
+        for _ in 0..(6.0 / DT) as usize {
+            v.step(&mut world, Controls { lift: -1.0, ..NOTHING }, true, DT);
+        }
+        let up = v.rot * Vec3::Y;
+        let normal = Vec3::new(0.0, 1.0, rise).normalize();
+        assert!(v.grounded && up.angle_between(normal) < 0.03, "lying {up}, the slope {normal}");
     }
 
     #[test]
@@ -1524,7 +2128,7 @@ mod tests {
                 t += DT;
                 assert!(t < 8.0, "{kind:?} still upset at {} up {}", v.pos, v.rot * Vec3::Y);
             }
-            run(&mut v, &mut world, NOTHING, 1.0);
+            run(&mut v, &mut world, NOTHING, 2.0);
             assert!(v.pos.y.abs() < 0.05 && v.vel.length() < 0.1, "{kind:?} at {}", v.pos);
         }
     }

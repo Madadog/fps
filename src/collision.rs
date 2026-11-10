@@ -14,6 +14,8 @@ pub struct Obb {
     /// How it's moving, so whatever stands on it can ride along.
     pub vel: Vec3,
     pub spin: Vec3,
+    /// How heavy it is (kg), for what runs into it.
+    pub mass: f32,
 }
 
 impl Obb {
@@ -728,7 +730,7 @@ mod tests {
 
     fn tilted_box() -> Obb {
         let rot = Quat::from_euler(EulerRot::YXZ, 0.6, 0.3, -0.2);
-        Obb { pos: Vec3::new(0.4, 1.0, -0.3), rot, half: Vec3::new(0.5, 0.3, 0.7), vel: Vec3::ZERO, spin: Vec3::ZERO }
+        Obb { pos: Vec3::new(0.4, 1.0, -0.3), rot, half: Vec3::new(0.5, 0.3, 0.7), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 }
     }
 
     #[test]
@@ -756,7 +758,7 @@ mod tests {
     #[test]
     fn rays_hit_boxes_and_see_their_backs_from_inside() {
         let mut world = CollisionWorld::new(wall(0.36, 3.0), 1.0);
-        let b = Obb { pos: Vec3::new(2.0, 1.0, 0.0), rot: Quat::IDENTITY, half: Vec3::splat(0.5), vel: Vec3::ZERO, spin: Vec3::ZERO };
+        let b = Obb { pos: Vec3::new(2.0, 1.0, 0.0), rot: Quat::IDENTITY, half: Vec3::splat(0.5), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 };
         world.boxes.push(b);
         // From the right: the box comes before the wall.
         let hit = world.ray(Vec3::new(4.0, 1.0, 0.0), Vec3::new(-4.0, 1.0, 0.0)).expect("hit");
@@ -781,7 +783,7 @@ mod tests {
     fn capsules_stand_on_and_get_out_of_boxes() {
         let mut world = CollisionWorld::new(Vec::new(), 1.0);
         let half = Vec3::splat(0.5);
-        world.boxes.push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO });
+        world.boxes.push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 });
         let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
         // Sunk into the top: straight up, onto it.
         let mut pos = Vec3::new(0.2, 1.0 + 0.85 - 0.05, -0.1);
