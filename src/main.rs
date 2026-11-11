@@ -5,7 +5,6 @@
 mod build;
 mod collision;
 mod combat;
-mod cubes;
 mod debug;
 mod effects;
 mod enemies;
@@ -22,6 +21,7 @@ mod pickups;
 mod player;
 mod player_sprite;
 mod procedural;
+mod props;
 mod sfx;
 mod spawn;
 mod textures;
@@ -63,7 +63,7 @@ fn main() {
             PlayerPlugin,
             enemies::CreaturePlugin,
             combat::CombatPlugin,
-            cubes::CubePlugin,
+            props::PropPlugin,
             spawn::SpawnPlugin,
             models::ModelPlugin,
             javelin::JavelinPlugin,

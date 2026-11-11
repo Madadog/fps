@@ -181,7 +181,7 @@ impl Plugin for SfxPlugin {
         app.init_resource::<Sfx>()
             .init_resource::<Steps>()
             .add_systems(Startup, load)
-            .add_systems(Update, ((footsteps, loops), start).chain().after(WeaponSet).after(crate::cubes::PhysicsSet));
+            .add_systems(Update, ((footsteps, loops), start).chain().after(WeaponSet).after(crate::props::PhysicsSet));
     }
 }
 

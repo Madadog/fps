@@ -14,7 +14,7 @@
 //! settings, either without limit: then nothing's too far or too heavy, and
 //! what's held is never torn away, however far it falls behind.
 //!
-//! Cubes going fast hurt whoever they hit ([`crush`]), whatever sent them
+//! Props going fast hurt whoever they hit ([`crush`]), whatever sent them
 //! flying: this gun, a blast, a car.
 
 use bevy::ecs::system::SystemParam;
@@ -24,11 +24,10 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::{CollisionWorld, closest_segment_box};
 use crate::combat::{Combat, Weapon, WeaponSet};
-use crate::cubes::{Cube, Cubes, PhysicsSet};
+use crate::props::{PhysicsSet, Prop, Props};
 use crate::effects::{Burst, EffectGizmos, Effects};
 use crate::enemies::{Creature, CreatureAssets, CreatureSet, Hitbox, Side, Who, first_hit};
-use crate::physics::Body;
-use crate::player::{AIM_HOLD, GRAVITY, Player, PlayerSet};
+use crate::player::{AIM_HOLD, Player, PlayerSet};
 use crate::sfx::{Sfx, Sound};
 use crate::vehicles::Ride;
 use crate::{GameState, PlayerSettings};
@@ -183,10 +182,10 @@ pub fn wield(
     mut grip: ResMut<Grip>,
     mut combat: ResMut<Combat>,
     mut world: ResMut<CollisionWorld>,
-    mut state: ResMut<Cubes>,
+    mut state: ResMut<Props>,
     mut effects: ResMut<Effects>,
     mut sfx: ResMut<Sfx>,
-    mut cubes: Query<&mut Cube>,
+    props: Query<&Prop>,
     mut creatures: Query<(Entity, &mut Creature)>,
     mut rides: Query<&mut Ride>,
 ) {
@@ -196,7 +195,7 @@ pub fn wield(
     g.cooldown -= dt;
     g.target = None;
     // What's held went (with the world, or was removed)?
-    if g.held.is_some_and(|e| cubes.get(e).is_err()) {
+    if g.held.is_some_and(|e| props.get(e).is_err()) {
         g.let_go();
     }
     if !game.playing() {
@@ -206,8 +205,9 @@ pub fn wield(
     let in_hand = settings.weapon == Weapon::Gravity && player.seat.is_none();
     if !in_hand {
         // Put away: what it held is put down.
-        if let Some(mut cube) = g.held.and_then(|e| cubes.get_mut(e).ok()) {
-            cube.0.vel = cube.0.vel.clamp_length_max(GENTLE);
+        if let Some(b) = g.held.and_then(|e| props.get(e).ok()).and_then(|p| state.physics.world.bodies.get_mut(p.body)) {
+            b.set_gravity_scale(1.0, true);
+            b.set_linvel(b.linvel().clamp_length_max(GENTLE), true);
         }
         g.let_go();
         g.armed = [false; 3];
@@ -233,9 +233,15 @@ pub fn wield(
     let (eye, dir) = player.sight();
 
     if let Some(entity) = g.held {
-        let Ok(mut cube) = cubes.get_mut(entity) else { return };
-        let body = &mut cube.0;
-        let size = body.half.max_element() * 2.0;
+        let Ok(prop) = props.get(entity) else { return };
+        let (handle, size) = (prop.body, prop.shape.size());
+        // Standing on it would be flying.
+        let underfoot = player.ground_body.is_some() && player.ground_body == state.index(entity);
+        if freeze {
+            state.physics.freeze(handle, true);
+        }
+        let Some(body) = state.physics.world.bodies.get_mut(handle) else { return };
+        let (pos, rot, mass) = (body.translation(), *body.rotation(), body.mass());
         let facing = Quat::from_rotation_y(player.yaw);
         // Nearer and further with the wheel; turned with T and the mouse;
         // squared up with G.
@@ -256,34 +262,30 @@ pub fn wield(
             g.turn = Quat::IDENTITY;
         }
         let target = hold_point(&mut world, eye, dir, g.distance, size);
-        let behind = body.pos.distance(target);
+        let behind = pos.distance(target);
         g.strain = (behind / LET_GO).min(1.0);
         let torn = power.lets_go && behind > LET_GO;
-        // Standing on it would be flying.
-        let underfoot = player.ground_body.is_some() && player.ground_body == state.index(entity);
+        // Weightless while it's held.
+        body.set_gravity_scale(if throw || freeze || grab || torn || underfoot { 1.0 } else { 0.0 }, true);
         if throw {
-            body.wake();
-            body.vel = dir * (THROW * power.heft(body.mass())) + player.vel;
+            body.set_linvel(dir * (THROW * power.heft(mass)) + player.vel, true);
             g.let_go();
             g.cooldown = PERIOD;
             combat.since_shot = 0.0;
             sfx.play(Sound::GravityPunt);
             player.aim_hold = AIM_HOLD;
         } else if freeze {
-            body.freeze(true);
             g.let_go();
             sfx.play(Sound::GravityFreeze);
         } else if grab || torn || underfoot {
-            body.vel = body.vel.clamp_length_max(GENTLE);
-            body.spin = body.spin.clamp_length_max(1.0);
+            body.set_linvel(body.linvel().clamp_length_max(GENTLE), true);
+            body.set_angvel(body.angvel().clamp_length_max(1.0), true);
             g.let_go();
             sfx.play(Sound::GravityDrop);
         } else {
-            // Carried: to where it's held, turned as it's held, weightless.
-            body.wake();
-            body.vel = power.carry(body.pos, target, player.vel, body.mass());
-            body.spin = turn_to(body.rot, facing * g.turn);
-            body.push(body.pos, Vec3::Y * (GRAVITY * body.mass()));
+            // Carried: to where it's held, turned as it's held.
+            body.set_linvel(power.carry(pos, target, player.vel, mass), true);
+            body.set_angvel(turn_to(rot, facing * g.turn), true);
         }
         return;
     }
@@ -292,28 +294,25 @@ pub fn wield(
     g.turning = false;
     let wall = world.ray(eye, eye + dir * power.reach);
     let reach = wall.map_or(power.reach, |w| w.t * power.reach);
-    let cube = wall.and_then(|w| w.body).and_then(|k| state.entity(k).map(|e| (k, e)));
-    g.target = cube.map(|(_, e)| e);
-    if let Some((_, entity)) = cube
-        && let Ok(mut cube) = cubes.get_mut(entity)
+    let aimed = wall.and_then(|w| w.body).and_then(|k| state.entity(k));
+    g.target = aimed;
+    if let Some(entity) = aimed
+        && let Ok(prop) = props.get(entity)
     {
-        let body = &mut cube.0;
+        let handle = prop.body;
         if grab {
-            let size = body.half.max_element() * 2.0;
-            body.freeze(false);
-            body.wake();
+            let size = prop.shape.size();
+            state.physics.freeze(handle, false);
+            let rot = state.physics.pose(handle).map_or(Quat::IDENTITY, |p| p.1);
             g.held = Some(entity);
             g.distance = reach.clamp(size * 0.87 + HOLD.0, size + HOLD.1);
-            g.turn = Quat::from_rotation_y(-player.yaw) * body.rot;
+            g.turn = Quat::from_rotation_y(-player.yaw) * rot;
             sfx.play(Sound::GravityGrab);
             return;
         }
         if freeze {
-            let on = !body.frozen;
-            body.freeze(on);
-            if !on {
-                body.wake();
-            }
+            let on = !state.physics.frozen(handle);
+            state.physics.freeze(handle, on);
             sfx.play(Sound::GravityFreeze);
             return;
         }
@@ -383,7 +382,7 @@ pub fn blow(closing: f32, mass: f32) -> f32 {
     ((closing - 4.0) * 2.0 * (mass / 30.0).powf(0.4)).min(200.0)
 }
 
-/// Cubes going fast hurt whoever they hit, and are slowed by it. (Not the
+/// Props going fast hurt whoever they hit, and are slowed by it. (Not the
 /// one in the gravity gun's hold, nor one that's being stood on.)
 #[allow(clippy::too_many_arguments)]
 pub fn crush(
@@ -391,7 +390,7 @@ pub fn crush(
     time: Res<Time>,
     game: Res<GameState>,
     world: Res<CollisionWorld>,
-    mut state: ResMut<Cubes>,
+    mut state: ResMut<Props>,
     player: Res<Player>,
     grip: Res<Grip>,
     mut combat: ResMut<Combat>,
@@ -469,6 +468,7 @@ pub fn crush(
 
 /// What the gravity gun shows: a wavering beam to what it holds, and an
 /// outline round what it could pick up.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     mut gizmos: Gizmos<EffectGizmos>,
     time: Res<Time>,
@@ -476,17 +476,24 @@ pub fn show(
     settings: Res<PlayerSettings>,
     player: Res<Player>,
     grip: Res<Grip>,
-    cubes: Query<&Cube>,
+    state: Res<Props>,
+    props: Query<&Prop>,
 ) {
     if settings.weapon != Weapon::Gravity || !game.playing() {
         return;
     }
     let glow = Color::srgba(0.55, 0.9, 1.0, 0.8);
-    let outline = |gizmos: &mut Gizmos<EffectGizmos>, body: &Body, color: Color| {
-        let tf = Transform { translation: body.pos, rotation: body.rot, scale: body.half * 2.02 };
-        gizmos.cube(tf, color);
+    let outline = |gizmos: &mut Gizmos<EffectGizmos>, body: &crate::collision::Obb, color: Color| {
+        match body.form {
+            crate::collision::Form::Ball(r) => {
+                gizmos.sphere(Isometry3d::from_translation(body.pos), r * 1.01, color);
+            }
+            _ => gizmos.cube(Transform { translation: body.pos, rotation: body.rot, scale: body.half * 2.02 }, color),
+        }
     };
-    if let Some(body) = grip.held.and_then(|e| cubes.get(e).ok()).map(|c| &c.0) {
+    let solid = |e: Option<Entity>| e.and_then(|e| props.get(e).ok()).and_then(|p| state.physics.solid(p.body, p.shape).map(|s| (s, p.body)));
+    if let Some((body, _)) = solid(grip.held) {
+        let body = &body;
         outline(&mut gizmos, body, glow);
         // From the gun to it, in a few wavering pieces.
         let (eye, dir) = player.sight();
@@ -503,16 +510,17 @@ pub fn show(
             gizmos.line(at(k), at(k + 1), glow);
         }
         let _ = eye;
-    } else if let Some(body) = grip.target.and_then(|e| cubes.get(e).ok()).map(|c| &c.0) {
-        let color = if body.frozen { Color::srgba(0.6, 0.75, 1.0, 0.5) } else { Color::srgba(0.55, 0.9, 1.0, 0.3) };
-        outline(&mut gizmos, body, color);
+    } else if let Some((body, handle)) = solid(grip.target) {
+        let color = if state.physics.frozen(handle) { Color::srgba(0.6, 0.75, 1.0, 0.5) } else { Color::srgba(0.55, 0.9, 1.0, 0.3) };
+        outline(&mut gizmos, &body, color);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics::Solver;
+    use crate::physics::{Physics, Shape, Stuff};
+    use rapier3d::prelude::RigidBodyHandle;
 
     const DT: f32 = 1.0 / 60.0;
 
@@ -526,39 +534,45 @@ mod tests {
     }
 
     /// Carry `body` towards `target` for `seconds`, as the gun does.
-    fn carried(world: &mut CollisionWorld, body: &mut Body, target: Vec3, want: Quat, seconds: f32) {
-        let mut solver = Solver::default();
+    fn carried(physics: &mut Physics, body: RigidBodyHandle, target: Vec3, want: Quat, seconds: f32) {
         for _ in 0..(seconds / DT) as usize {
-            body.wake();
-            body.vel = Power::default().carry(body.pos, target, Vec3::ZERO, body.mass());
-            body.spin = turn_to(body.rot, want);
-            body.push(body.pos, Vec3::Y * (GRAVITY * body.mass()));
-            solver.step(std::slice::from_mut(body), world, &[], DT);
+            let b = &mut physics.world.bodies[body];
+            let (pos, rot, mass) = (b.translation(), *b.rotation(), b.mass());
+            b.set_gravity_scale(0.0, true);
+            b.set_linvel(Power::default().carry(pos, target, Vec3::ZERO, mass), true);
+            b.set_angvel(turn_to(rot, want), true);
+            physics.step(DT);
         }
     }
 
     #[test]
-    fn held_cubes_come_to_hand_and_stay_there() {
-        let mut world = floor();
-        let mut body = Body::new(Vec3::new(3.0, 0.5, -3.0), Quat::IDENTITY, Vec3::splat(1.0), 30.0);
+    fn held_crates_come_to_hand_and_stay_there() {
+        let mut physics = Physics::new();
+        physics.set_world(floor().triangles());
+        let crate_at = |physics: &mut Physics, pos: Vec3, size: f32| physics.add(Shape::Box(Vec3::splat(size)), Stuff::Crate, pos, Quat::IDENTITY);
+        let at = |physics: &Physics, b: RigidBodyHandle| physics.pose(b).map_or(Vec3::NAN, |p| p.0);
+        let body = crate_at(&mut physics, Vec3::new(3.0, 0.5, -3.0), 1.0);
         // Up off the floor to where it's held, turned as asked, and it
         // stays: weightless, not sagging or wandering.
         let target = Vec3::new(0.0, 1.8, -3.0);
         let want = Quat::from_rotation_y(0.6) * Quat::from_rotation_x(0.3);
-        carried(&mut world, &mut body, target, want, 1.5);
-        assert!(body.pos.distance(target) < 0.02 && body.rot.angle_between(want) < 0.02, "at {} turned {}", body.pos, body.rot.angle_between(want));
-        let at = body.pos;
-        carried(&mut world, &mut body, target, want, 1.0);
-        assert!(body.pos.distance(at) < 0.01 && body.vel.length() < 0.05, "drifted to {}", body.pos);
+        carried(&mut physics, body, target, want, 1.5);
+        let turned = physics.pose(body).map_or(10.0, |p| p.1.angle_between(want));
+        assert!(at(&physics, body).distance(target) < 0.03 && turned < 0.03, "at {} turned {turned}", at(&physics, body));
+        let was = at(&physics, body);
+        carried(&mut physics, body, target, want, 1.0);
+        assert!(at(&physics, body).distance(was) < 0.01, "drifted to {}", at(&physics, body));
         // Asked to go through the wall, it stops against it.
-        carried(&mut world, &mut body, Vec3::new(0.0, 1.8, -9.0), want, 1.5);
-        assert!(body.pos.z > -6.0 + 0.4, "through the wall at {}", body.pos);
+        carried(&mut physics, body, Vec3::new(0.0, 1.8, -9.0), want, 1.5);
+        assert!(at(&physics, body).z > -6.0 + 0.4, "through the wall at {}", at(&physics, body));
         // A heavy one comes slower.
-        let mut heavy = Body::new(Vec3::new(20.0, 1.5, 20.0), Quat::IDENTITY, Vec3::splat(3.0), 30.0);
-        let mut light = Body::new(Vec3::new(20.0, 0.5, 30.0), Quat::IDENTITY, Vec3::splat(1.0), 30.0);
-        carried(&mut world, &mut heavy, Vec3::new(40.0, 5.0, 20.0), Quat::IDENTITY, 0.5);
-        carried(&mut world, &mut light, Vec3::new(40.0, 5.0, 30.0), Quat::IDENTITY, 0.5);
-        assert!(heavy.pos.x < light.pos.x - 3.0 && heavy.pos.x > 22.0, "heavy at {}, light at {}", heavy.pos, light.pos);
+        let heavy = crate_at(&mut physics, Vec3::new(20.0, 1.5, 20.0), 3.0);
+        let light = crate_at(&mut physics, Vec3::new(20.0, 0.5, 30.0), 1.0);
+        carried(&mut physics, heavy, Vec3::new(40.0, 5.0, 20.0), Quat::IDENTITY, 0.5);
+        let heavy = at(&physics, heavy);
+        carried(&mut physics, light, Vec3::new(40.0, 5.0, 30.0), Quat::IDENTITY, 0.5);
+        let light = at(&physics, light);
+        assert!(heavy.x < light.x - 3.0 && heavy.x > 22.0, "heavy at {heavy}, light at {light}");
     }
 
     #[test]

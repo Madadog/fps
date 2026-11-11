@@ -23,7 +23,7 @@ use bevy::prelude::*;
 
 use crate::collision::CollisionWorld;
 use crate::combat::WeaponSet;
-use crate::cubes::{self, Cubes};
+use crate::props::{self, Props};
 use crate::enemies::{COLORS, Side};
 use crate::explosives::ShellAssets;
 use crate::maze::Rng;
@@ -42,8 +42,8 @@ const FLASH_TIME: f32 = 0.22;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Struck {
     Wall,
-    /// One of [`CollisionWorld::boxes`].
-    Cube(u32),
+    /// One of [`CollisionWorld::boxes`] (a prop).
+    Prop(u32),
     /// An enemy or an ally.
     Creature(Side),
     /// An energy ball, wherever it hit.
@@ -317,7 +317,7 @@ fn burst(
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Option<Res<EffectAssets>>,
     mut world: ResMut<CollisionWorld>,
-    cubes: Res<Cubes>,
+    cubes: Res<Props>,
     camera: Query<&Transform, With<MainCamera>>,
 ) {
     let Some(assets) = assets else { return };
@@ -414,7 +414,7 @@ fn hole(
     meshes: &mut Assets<Mesh>,
     rng: &mut Rng,
     world: &mut CollisionWorld,
-    cubes: &Cubes,
+    cubes: &Props,
     impact: &Impact,
 ) -> Option<Entity> {
     let size = range(rng, 0.15, 0.21);
@@ -428,9 +428,9 @@ fn hole(
             let mesh = decal_mesh(world, impact.point, rotation, size * 0.5, size * 0.5, 0.004)?;
             Some(commands.spawn((MazeEntity, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(impact.point))).id())
         }
-        Struck::Cube(body) => {
+        Struck::Prop(body) => {
             let (obb, cube) = (world.boxes.get(body as usize)?, cubes.entity(body)?);
-            Some(commands.spawn((look, cubes::local(obb, at), ChildOf(cube))).id())
+            Some(commands.spawn((look, props::local(obb, at), ChildOf(cube))).id())
         }
         Struck::Creature(_) | Struck::Energy => None,
     }
@@ -570,7 +570,7 @@ fn spray(commands: &mut Commands, assets: &EffectAssets, rng: &mut Rng, impact: 
     // What flies off, how much of it, which way and how widely spread.
     let bursts = match impact.struck {
         Struck::Wall => [(Bit::Spark, 5, glance, 0.6), (Bit::Dust, 6, n, 0.8)],
-        Struck::Cube(_) => [(Bit::Splinter, 7, glance, 0.8), (Bit::Spark, 2, glance, 0.5)],
+        Struck::Prop(_) => [(Bit::Splinter, 7, glance, 0.8), (Bit::Spark, 2, glance, 0.5)],
         Struck::Creature(side) => {
             let bit = if side == Side::Ally { Bit::Drop } else { Bit::Splash };
             [(bit, 9, n, 0.9), (bit, 4, impact.dir, 0.5)]

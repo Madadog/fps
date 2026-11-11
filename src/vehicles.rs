@@ -31,9 +31,9 @@ use std::f32::consts::{PI, TAU};
 
 use bevy::prelude::*;
 
-use crate::collision::{CollisionWorld, Contact, Obb, closest_segment_box, depenetrate};
+use crate::collision::{CollisionWorld, Contact, Form, Obb, closest_segment_box, depenetrate};
 use crate::combat::{self, Combat};
-use crate::cubes::{Cubes, PhysicsSet};
+use crate::props::{Props, PhysicsSet};
 use crate::effects::{Burst, Effects, Struck};
 use crate::enemies::{Creature, CreatureAssets, Hitbox, Who};
 use crate::maze::Rng;
@@ -522,7 +522,7 @@ impl Vehicle {
         let spin = self.rot * Vec3::Y * self.turning;
         self.spec().boxes.iter().map(move |&(c, half)| {
             let pos = self.pos + self.rot * c;
-            Obb { pos, rot: self.rot, half, vel: self.vel + spin.cross(pos - self.pos), spin, mass: self.spec().mass() }
+            Obb { pos, rot: self.rot, half, vel: self.vel + spin.cross(pos - self.pos), spin, mass: self.spec().mass(), form: Form::Cuboid }
         })
     }
 
@@ -1122,7 +1122,7 @@ impl Plugin for VehiclePlugin {
 
 /// The vehicles' boxes after the cubes' among the world's moving boxes,
 /// but for the one being driven (its driver is inside it).
-fn put_back(world: &mut CollisionWorld, cubes: &Cubes, driven: Option<Entity>, rides: impl Iterator<Item = (Entity, Vehicle)>) {
+fn put_back(world: &mut CollisionWorld, cubes: &Props, driven: Option<Entity>, rides: impl Iterator<Item = (Entity, Vehicle)>) {
     world.boxes.truncate(cubes.count());
     for (e, v) in rides {
         if Some(e) != driven {
@@ -1133,7 +1133,7 @@ fn put_back(world: &mut CollisionWorld, cubes: &Cubes, driven: Option<Entity>, r
 
 /// Once the cubes have moved (and rebuilt the world's boxes), the vehicles'
 /// go back in.
-fn register(driving: Res<Driving>, cubes: Res<Cubes>, mut world: ResMut<CollisionWorld>, rides: Query<(Entity, &Ride)>) {
+fn register(driving: Res<Driving>, cubes: Res<Props>, mut world: ResMut<CollisionWorld>, rides: Query<(Entity, &Ride)>) {
     put_back(&mut world, &cubes, driving.vehicle, rides.iter().map(|(e, r)| (e, r.v.clone())));
 }
 
@@ -1242,7 +1242,7 @@ fn drive(
     mut creatures: Query<(Entity, &mut Creature)>,
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
-    mut cubes: ResMut<Cubes>,
+    mut cubes: ResMut<Props>,
     creature_assets: Option<Res<CreatureAssets>>,
     (settings, mut sfx): (Res<PlayerSettings>, ResMut<Sfx>),
 ) {
@@ -2078,7 +2078,7 @@ mod tests {
             run(&mut v, &mut world, NOTHING, 0.3);
             v.vel = Vec3::NEG_Z * 15.0;
             let half = Vec3::new(0.9, 0.6, 0.9);
-            world.boxes.push(Obb { pos: Vec3::new(0.0, 0.6, -5.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass });
+            world.boxes.push(Obb { pos: Vec3::new(0.0, 0.6, -5.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass, form: Form::Cuboid });
             let mut impulse = 0.0;
             for _ in 0..12 {
                 v.step(&mut world, NOTHING, true, DT);

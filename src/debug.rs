@@ -31,7 +31,11 @@
 //!   guide), ride (the ride acceleration); spawn (any spawn menu item's name:
 //!   what right click spawns: a weapon by its short name, box:NAME for
 //!   ammunition or health), side (enemy|ally|none), carry (a weapon),
-//!   segments and count (how many at a time), for the spawn menu; press and hold also take Fire and Right
+//!   segments and many (how many at a time), for the spawn menu; the
+//!   physics tools: stuff (crate|wood|stone|steel|rubber|ice|foam), psize
+//!   (x,y,z of a box or ramp), radius and long (m), page (physics: that page
+//!   of the spawn menu); turn (FRAME:YAW:PITCH,... turns the view by so many
+//!   degrees at that frame, to aim the joint tool at one thing then another); press and hold also take Fire and Right
 //!   (the left and right mouse buttons; Middle is the middle one), wheel
 //!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
 //! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
@@ -60,7 +64,7 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
 use crate::combat::{Ammo, Arsenal, Combat, Weapon};
-use crate::cubes::{self, CubeAssets};
+use crate::props::{self, PropAssets, Props};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, EnemySettings, Side, Species};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::energy::PlayerEnergy;
@@ -69,6 +73,7 @@ use crate::javelin::Quiver;
 use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, TerrainStyle};
+use crate::physics::Stuff;
 use crate::pickups::Loot;
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving, Vehicle, VehicleAssets};
@@ -165,9 +170,25 @@ fn apply_preset(
     if let Some(n) = shot.num("segments") {
         spawn.length = n as usize;
     }
-    if let Some(n) = shot.num("count") {
+    if let Some(n) = shot.num("many") {
         spawn.count = n as u32;
     }
+    if let Some(v) = shot.get("stuff") {
+        spawn.stuff = Stuff::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(v)).unwrap_or(Stuff::Wood);
+    }
+    if let Some(v) = shot.get("psize") {
+        let n: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+        if n.len() == 3 {
+            spawn.size = Vec3::new(n[0], n[1], n[2]);
+        }
+    }
+    if let Some(n) = shot.num("radius") {
+        spawn.radius = n;
+    }
+    if let Some(n) = shot.num("long") {
+        spawn.long = n;
+    }
+    spawn.physics_page = shot.get("page") == Some("physics");
     if let Some(v) = shot.get("gun") {
         player_settings.weapon = if v == "1" { Weapon::Gun } else { Weapon::Empty };
     }
@@ -504,11 +525,11 @@ fn shoot(
     current: Option<Res<CurrentWorld>>,
     diagnostics: Res<DiagnosticsStore>,
     (combat, mut arsenal, grip): (Res<Combat>, ResMut<Arsenal>, Res<Grip>),
-    quiver: Res<Quiver>,
-    energy: Res<PlayerEnergy>,
+    (quiver, energy): (Res<Quiver>, Res<PlayerEnergy>),
     settings: Res<PlayerSettings>,
     creature_assets: Option<Res<CreatureAssets>>,
-    (cube_assets, vehicle_assets): (Option<Res<CubeAssets>>, Option<Res<VehicleAssets>>),
+    (cube_assets, vehicle_assets): (Option<Res<PropAssets>>, Option<Res<VehicleAssets>>),
+    (mut props, mut meshes): (ResMut<Props>, ResMut<Assets<Mesh>>),
     mut rng: ResMut<CreatureRng>,
     (spawn, driving): (Res<SpawnSettings>, Res<Driving>),
     creatures: Query<&Creature>,
@@ -579,7 +600,7 @@ fn shoot(
                     } else {
                         pos.y += size * below;
                     }
-                    cubes::spawn(&mut commands, cube_assets, pos, Quat::from_rotation_y(player.yaw), size);
+                    props::spawn_crate(&mut commands, cube_assets, &mut meshes, &mut props, pos, Quat::from_rotation_y(player.yaw), size);
                     continue;
                 }
                 // Vehicles on the floor, side on (facing right) unless
@@ -611,6 +632,14 @@ fn shoot(
             }
         }
     }
+    // turn=FRAME:YAW:PITCH,...: the view turned at that frame.
+    for turn in shot.get("turn").unwrap_or("").split(',') {
+        let n: Vec<f32> = turn.split(':').filter_map(|x| x.parse().ok()).collect();
+        if n.len() == 3 && n[0] as u32 == shot.frame {
+            player.yaw += n[1].to_radians();
+            player.pitch = (player.pitch + n[2].to_radians()).clamp(-1.55, 1.55);
+        }
+    }
     if shot.frame == 2 {
         shot.walk_frames = (shot.num("walk").unwrap_or(0.0) * 60.0) as u32;
     }
@@ -633,7 +662,7 @@ fn shoot(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
              weapon {:?} ammo {:?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} \
-             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} error {:?}",
+             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} props {} joins {} note {:?} error {:?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -664,6 +693,9 @@ fn shoot(
             driving.rev,
             driving.height,
             driving.near,
+            props.count(),
+            props.joins.len(),
+            spawn.note.as_ref().map(|n| n.0.as_str()),
             game.error
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));

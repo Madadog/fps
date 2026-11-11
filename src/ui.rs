@@ -9,11 +9,12 @@ use crate::maze::Algorithm;
 use crate::player::{DashMode, MoveMode, Player};
 use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
-use crate::cubes::DENSITY;
+use crate::props::DENSITY;
 use crate::enemies::{EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::pickups::Loot;
+use crate::physics::Stuff;
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
@@ -350,7 +351,8 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 }
 
 /// Pick something to put where the crosshair points, and for creatures,
-/// whose side they're on and what they carry.
+/// whose side they're on and what they carry; or, on the physics page, a
+/// shape (of what size and stuff) or a joint.
 fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) {
     egui::Window::new("Spawn")
         .anchor(egui::Align2::RIGHT_CENTER, [-16.0, 0.0])
@@ -358,8 +360,13 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
         .resizable(false)
         .show(ctx, |ui| {
             ui.set_width(300.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut s.physics_page, false, "Spawn");
+                ui.selectable_value(&mut s.physics_page, true, "Physics");
+            });
             ui.label(egui::RichText::new("Click to put it where the crosshair points.").small().weak());
             // Three to a row, under what they are; the first nine have keys.
+            // Tools are only picked: right click uses them.
             let mut pick = |ui: &mut egui::Ui, title: &str, kinds: &[Spawnable]| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(title).small().strong());
@@ -374,7 +381,9 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                         }
                         if button.clicked() {
                             s.chosen = *kind;
-                            s.request = Some(*kind);
+                            if !kind.tool() {
+                                s.request = Some(*kind);
+                            }
                         }
                         if n % 3 == 2 {
                             ui.end_row();
@@ -383,60 +392,26 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                 });
             };
             let of = |keep: fn(&Spawnable) -> bool| Spawnable::ALL.into_iter().filter(keep).collect::<Vec<_>>();
-            pick(ui, "Things", &[Spawnable::Cube]);
-            pick(ui, "Creatures", &of(|k| k.species().is_some_and(|s| s.fights())));
-            pick(ui, "Wildlife", &of(|k| k.species().is_some_and(|s| !s.fights())));
-            pick(ui, "Vehicles", &of(|k| k.vehicle().is_some()));
-            pick(ui, "Weapons", &of(|k| matches!(k.loot(), Some(Loot::Weapon(_)))));
-            pick(ui, "Ammunition and health", &of(|k| k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_)))));
+            if s.physics_page {
+                pick(ui, "Shapes", &of(|k| matches!(k, Spawnable::Prop(_) | Spawnable::Cube)));
+                pick(ui, "Joints (pick one, then right click two things)", &of(|k| k.tool()));
+            } else {
+                pick(ui, "Things", &[Spawnable::Cube]);
+                pick(ui, "Creatures", &of(|k| k.species().is_some_and(|s| s.fights())));
+                pick(ui, "Wildlife", &of(|k| k.species().is_some_and(|s| !s.fights())));
+                pick(ui, "Vehicles", &of(|k| k.vehicle().is_some()));
+                pick(ui, "Weapons", &of(|k| matches!(k.loot(), Some(Loot::Weapon(_)))));
+                pick(ui, "Ammunition and health", &of(|k| k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_)))));
+            }
             ui.add_space(4.0);
             let shown = s.hover.unwrap_or(s.chosen);
             ui.label(egui::RichText::new(format!("{}: {}", shown.name(), shown.about())).small());
             ui.separator();
-            egui::Grid::new("spawn_options").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("How many");
-                ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
-                ui.end_row();
-                ui.label("Cube size");
-                ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
-                    ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
-                });
-                ui.end_row();
-                ui.label("Segments");
-                ui.add(egui::Slider::new(&mut s.length, 1..=30).text("of a centipede"));
-                ui.end_row();
-                ui.label("Side");
-                ui.horizontal(|ui| {
-                    for side in Side::ALL {
-                        let tip = match side {
-                            Side::Enemy => "Goes after you and your allies",
-                            Side::Ally => "Goes after the enemies, and keeps near you when there are none about",
-                            _ => "In a colour of its own: goes after anyone, you, enemies, allies and the rest",
-                        };
-                        ui.selectable_value(&mut s.side, side, side.name()).on_hover_text(tip);
-                    }
-                });
-                ui.end_row();
-                ui.label("Carrying");
-                egui::ComboBox::from_id_salt("carrying").selected_text(if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() }).show_ui(
-                    ui,
-                    |ui| {
-                        for w in Weapon::ALL.into_iter().filter(|w| *w != Weapon::Gravity) {
-                            ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
-                        }
-                    },
-                );
-                ui.end_row();
-            });
-            ui.label(
-                egui::RichText::new(
-                    "Walkers, flies and ghosts carry it, and keep their distance to shoot or throw (ghosts carry energy \
-                     balls if nothing's picked); the rest fight as they're made. Wildlife is on nobody's side.",
-                )
-                .small()
-                .weak(),
-            );
+            if s.physics_page {
+                physics_options(ui, s, shown);
+            } else {
+                spawn_options(ui, s);
+            }
             if let Some((note, _)) = &s.note {
                 ui.colored_label(egui::Color32::from_rgb(255, 130, 110), note);
             }
@@ -453,6 +428,120 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
             let repeat = "Right click while playing spawns another of the last one picked; hold it to keep spawning.";
             ui.label(egui::RichText::new(repeat).small().weak());
         });
+}
+
+/// How many, how big a crate, and the creatures' side and weapon.
+fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings) {
+    egui::Grid::new("spawn_options").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("How many");
+        ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
+        ui.end_row();
+        ui.label("Cube size");
+        ui.horizontal(|ui| {
+            ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
+            ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
+        });
+        ui.end_row();
+        ui.label("Segments");
+        ui.add(egui::Slider::new(&mut s.length, 1..=30).text("of a centipede"));
+        ui.end_row();
+        ui.label("Side");
+        ui.horizontal(|ui| {
+            for side in Side::ALL {
+                let tip = match side {
+                    Side::Enemy => "Goes after you and your allies",
+                    Side::Ally => "Goes after the enemies, and keeps near you when there are none about",
+                    _ => "In a colour of its own: goes after anyone, you, enemies, allies and the rest",
+                };
+                ui.selectable_value(&mut s.side, side, side.name()).on_hover_text(tip);
+            }
+        });
+        ui.end_row();
+        ui.label("Carrying");
+        egui::ComboBox::from_id_salt("carrying").selected_text(if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() }).show_ui(
+            ui,
+            |ui| {
+                for w in Weapon::ALL.into_iter().filter(|w| *w != Weapon::Gravity) {
+                    ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
+                }
+            },
+        );
+        ui.end_row();
+    });
+    ui.label(
+        egui::RichText::new(
+            "Walkers, flies and ghosts carry it, and keep their distance to shoot or throw (ghosts carry energy \
+             balls if nothing's picked); the rest fight as they're made. Wildlife is on nobody's side.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// The shapes' stuff and sizes, and how joints are made.
+fn physics_options(ui: &mut egui::Ui, s: &mut SpawnSettings, shown: Spawnable) {
+    egui::Grid::new("physics_options").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("How many");
+        ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
+        ui.end_row();
+        ui.label("Made of");
+        ui.horizontal_wrapped(|ui| {
+            for stuff in Stuff::ALL {
+                let tip = format!("{:.0} kg/m³, grip {:.2}, bounce {:.2}", stuff.density(), stuff.friction(), stuff.bounce());
+                ui.selectable_value(&mut s.stuff, stuff, stuff.name()).on_hover_text(tip);
+            }
+        });
+        ui.end_row();
+        ui.label("Box, ramp");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 52.0;
+            for (k, axis) in ["w", "h", "l"].iter().enumerate() {
+                ui.add(egui::Slider::new(&mut s.size[k], 0.05..=8.0).prefix(*axis).fixed_decimals(2).logarithmic(true));
+            }
+        });
+        ui.end_row();
+        ui.label("Radius");
+        ui.add(egui::Slider::new(&mut s.radius, 0.05..=4.0).suffix(" m").text("balls, wheels, ...").logarithmic(true));
+        ui.end_row();
+        ui.label("Length");
+        ui.add(egui::Slider::new(&mut s.long, 0.1..=12.0).suffix(" m").text("capsules, cylinders, cones, planks").logarithmic(true));
+        ui.end_row();
+        if !shown.tool() {
+            let shape = s.shape(shown);
+            ui.label("");
+            ui.label(egui::RichText::new(format!("{}: {:.1} kg", shown.name(), shape.volume() * s.stuff(shown).density())).weak());
+            ui.end_row();
+        }
+        let j = &mut s.joints;
+        ui.label("Motor");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 90.0;
+            ui.add(egui::Slider::new(&mut j.motor_speed, -30.0..=30.0).suffix(" rad/s"));
+            ui.add(egui::Slider::new(&mut j.motor_force, 10.0..=100_000.0).suffix(" N·m").logarithmic(true));
+        });
+        ui.end_row();
+        ui.label("Spring");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 90.0;
+            ui.add(egui::Slider::new(&mut j.stiffness, 1.0..=50_000.0).suffix(" N/m").logarithmic(true));
+            ui.add(egui::Slider::new(&mut j.damping, 0.0..=2000.0).suffix(" N·s/m"));
+        });
+        ui.end_row();
+        ui.label("Slider");
+        ui.add(egui::Slider::new(&mut j.slide, 0.05..=20.0).suffix(" m").text("either way").logarithmic(true));
+        ui.end_row();
+    });
+    ui.label(
+        egui::RichText::new(
+            "Joints: pick one, close the menu, right click the first thing, then right click the second, or a \
+             wall or the floor to hold it to the world. Hinges, motors and ball joints put the first against \
+             the second, face to face (click a wheel's face, then the side of what it turns on); welds, sliders, \
+             ropes and springs keep them where they are. Unjoin takes off every joint on what you right click. \
+             Right click needs something in hand that doesn't use it (not the gravity gun).",
+        )
+        .small()
+        .weak(),
+    );
 }
 
 fn crosshair(ctx: &egui::Context) {

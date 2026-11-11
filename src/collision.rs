@@ -1,21 +1,57 @@
 //! Static triangle-soup collision: a uniform grid for broad phase and
-//! capsule / sphere vs triangle tests for narrow phase. Moving boxes (the
-//! cubes, simulated in [`crate::physics`]) sit on top: characters are pushed
-//! out of them like out of walls, and rays stop at them.
+//! capsule / sphere vs triangle tests for narrow phase. Moving solids (the
+//! props, simulated in [`crate::physics`], and the vehicles) sit on top:
+//! characters are pushed out of them like out of walls, and rays stop at
+//! them. Boxes are tested here; other shapes by parry's queries.
 
 use bevy::prelude::*;
+use rapier3d::parry::query::{self, Ray};
+use rapier3d::parry::shape::{Segment, SharedShape};
+use rapier3d::prelude::Pose;
 
-/// A solid box that moves.
+/// What shape a moving solid is (centred on its middle, upright along y).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Form {
+    /// A box, [`Obb::half`] each way.
+    #[default]
+    Cuboid,
+    Ball(f32),
+    /// Half the length of its straight middle, and its radius.
+    Capsule { half: f32, radius: f32 },
+    Cylinder { half: f32, radius: f32 },
+    /// The point up.
+    Cone { half: f32, radius: f32 },
+    /// A ramp in the box [`Obb::half`] each way: nothing at +z, its full
+    /// height at -z.
+    Wedge,
+}
+
+/// The corners of a wedge `half` each way.
+pub fn wedge_points(half: Vec3) -> [Vec3; 6] {
+    let h = half;
+    [
+        Vec3::new(-h.x, -h.y, h.z),
+        Vec3::new(h.x, -h.y, h.z),
+        Vec3::new(-h.x, -h.y, -h.z),
+        Vec3::new(h.x, -h.y, -h.z),
+        Vec3::new(-h.x, h.y, -h.z),
+        Vec3::new(h.x, h.y, -h.z),
+    ]
+}
+
+/// A solid that moves (a box, or [`Form`] another shape inside the box).
 #[derive(Clone, Copy, Debug)]
 pub struct Obb {
     pub pos: Vec3,
     pub rot: Quat,
+    /// Half its size each way (the box it fits in).
     pub half: Vec3,
     /// How it's moving, so whatever stands on it can ride along.
     pub vel: Vec3,
     pub spin: Vec3,
     /// How heavy it is (kg), for what runs into it.
     pub mass: f32,
+    pub form: Form,
 }
 
 impl Obb {
@@ -23,6 +59,31 @@ impl Obb {
     pub fn point_velocity(&self, p: Vec3) -> Vec3 {
         self.vel + self.spin.cross(p - self.pos)
     }
+
+    fn pose(&self) -> Pose {
+        Pose::from_parts(self.pos, self.rot)
+    }
+
+    /// Its shape for parry's queries (None: a plain box, tested here).
+    fn shape(&self) -> Option<SharedShape> {
+        Some(match self.form {
+            Form::Cuboid => return None,
+            Form::Ball(r) => SharedShape::ball(r),
+            Form::Capsule { half, radius } => SharedShape::capsule_y(half, radius),
+            Form::Cylinder { half, radius } => SharedShape::cylinder(half, radius),
+            Form::Cone { half, radius } => SharedShape::cone(half, radius),
+            Form::Wedge => SharedShape::convex_hull(&wedge_points(self.half))?,
+        })
+    }
+}
+
+/// How segment `pq` and solid `b` (of `shape`) touch: how far apart, the
+/// nearest points on each, and the way out of the solid (below zero apart:
+/// how deep the segment's in). None if further apart than `within`.
+fn segment_contact(p: Vec3, q: Vec3, b: &Obb, shape: &SharedShape, within: f32) -> Option<(f32, Vec3, Vec3, Vec3)> {
+    let q = if p.distance_squared(q) < 1e-10 { p + Vec3::Y * 1e-4 } else { q };
+    let c = query::contact(&Pose::IDENTITY, &Segment::new(p, q), &b.pose(), shape.as_ref(), within).ok()??;
+    Some((c.dist, c.point1, c.point2, c.normal2))
 }
 
 /// Where something pushed a character out of it.
@@ -171,6 +232,11 @@ impl CollisionWorld {
         }
     }
 
+    /// All its triangles.
+    pub fn triangles(&self) -> &[[Vec3; 3]] {
+        &self.tris
+    }
+
     pub fn tri(&self, i: u32) -> [Vec3; 3] {
         self.tris[i as usize]
     }
@@ -306,6 +372,10 @@ fn ray_triangle(from: Vec3, d: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
 /// starts inside, with that face's outward normal (so from inside a ray sees
 /// the back of a face, as with the triangles).
 pub fn ray_box(b: &Obb, from: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
+    if let Some(shape) = b.shape() {
+        let hit = shape.cast_ray_and_get_normal(&b.pose(), &Ray::new(from, d), 1.0, false)?;
+        return Some((hit.time_of_impact, hit.normal));
+    }
     let inv = b.rot.inverse();
     let (o, dir) = (inv * (from - b.pos), inv * d);
     let (mut t0, mut t1) = (f32::NEG_INFINITY, f32::INFINITY);
@@ -347,6 +417,13 @@ pub fn ray_box(b: &Obb, from: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
 /// Closest points between segment `pq` and a box: (on segment, on box).
 /// Inside the box they're the same point.
 pub fn closest_segment_box(p: Vec3, q: Vec3, b: &Obb) -> (Vec3, Vec3) {
+    if let Some(shape) = b.shape() {
+        return match segment_contact(p, q, b, &shape, f32::MAX) {
+            Some((dist, on_seg, on_solid, _)) if dist > 0.0 => (on_seg, on_solid),
+            Some((_, on_seg, _, _)) => (on_seg, on_seg),
+            None => (p, b.pos),
+        };
+    }
     let inv = b.rot.inverse();
     let (a, d, h) = (inv * (p - b.pos), inv * (q - p), b.half);
     // The squared distance to the box along the segment is convex and
@@ -546,13 +623,16 @@ pub fn depenetrate(
     let ext = Vec3::new(r, r + half, r) + Vec3::splat(0.25);
     world.query(*pos - ext, *pos + ext, scratch);
     // Boxes within reach (by bounding sphere); a pile of small cubes could
-    // hold more than this, but then the nearest few are what matter.
+    // hold more than this, but then the nearest few are what matter. Those
+    // of other shapes, with their shapes.
     let mut near = [0u32; 32];
+    let mut shapes: [Option<SharedShape>; 32] = Default::default();
     let mut n_near = 0;
     for (i, b) in world.boxes.iter().enumerate() {
         let reach = b.half.length() + half + r + 0.25;
         if b.pos.distance_squared(*pos) < reach * reach && n_near < near.len() {
             near[n_near] = i as u32;
+            shapes[n_near] = b.shape();
             n_near += 1;
         }
     }
@@ -570,17 +650,33 @@ pub fn depenetrate(
                 deepest = Some((None, ti, ps, pt));
             }
         }
-        for &k in &near[..n_near] {
-            let (ps, pb) = closest_segment_box(p0, p1, &world.boxes[k as usize]);
+        // (For other shapes, the way out and how far, worked out here.)
+        let mut out = None;
+        for (j, &k) in near[..n_near].iter().enumerate() {
+            let b = &world.boxes[k as usize];
+            if let Some(shape) = &shapes[j] {
+                let Some((dist, ps, pb, n)) = segment_contact(p0, p1, b, shape, r) else { continue };
+                let d2 = dist.max(0.0).powi(2);
+                if dist < r - 1e-4 && d2 < best {
+                    best = d2;
+                    deepest = Some((Some(k), 0, ps, pb));
+                    out = Some((n, r - dist));
+                }
+                continue;
+            }
+            let (ps, pb) = closest_segment_box(p0, p1, b);
             let d2 = ps.distance_squared(pb);
             if d2 < best {
                 best = d2;
                 deepest = Some((Some(k), 0, ps, pb));
+                out = None;
             }
         }
         let Some((body, ti, ps, pt)) = deepest else { break };
         let d = best.sqrt();
-        let (n, push) = if d > 1e-5 {
+        let (n, push) = if let Some(out) = out.filter(|_| body.is_some()) {
+            out
+        } else if d > 1e-5 {
             ((ps - pt) / d, r - d)
         } else if let Some(k) = body {
             out_of_box(&world.boxes[k as usize], p0, p1, r)
@@ -730,7 +826,7 @@ mod tests {
 
     fn tilted_box() -> Obb {
         let rot = Quat::from_euler(EulerRot::YXZ, 0.6, 0.3, -0.2);
-        Obb { pos: Vec3::new(0.4, 1.0, -0.3), rot, half: Vec3::new(0.5, 0.3, 0.7), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 }
+        Obb { pos: Vec3::new(0.4, 1.0, -0.3), rot, half: Vec3::new(0.5, 0.3, 0.7), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid }
     }
 
     #[test]
@@ -758,7 +854,7 @@ mod tests {
     #[test]
     fn rays_hit_boxes_and_see_their_backs_from_inside() {
         let mut world = CollisionWorld::new(wall(0.36, 3.0), 1.0);
-        let b = Obb { pos: Vec3::new(2.0, 1.0, 0.0), rot: Quat::IDENTITY, half: Vec3::splat(0.5), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 };
+        let b = Obb { pos: Vec3::new(2.0, 1.0, 0.0), rot: Quat::IDENTITY, half: Vec3::splat(0.5), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid };
         world.boxes.push(b);
         // From the right: the box comes before the wall.
         let hit = world.ray(Vec3::new(4.0, 1.0, 0.0), Vec3::new(-4.0, 1.0, 0.0)).expect("hit");
@@ -783,7 +879,7 @@ mod tests {
     fn capsules_stand_on_and_get_out_of_boxes() {
         let mut world = CollisionWorld::new(Vec::new(), 1.0);
         let half = Vec3::splat(0.5);
-        world.boxes.push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 });
+        world.boxes.push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid });
         let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
         // Sunk into the top: straight up, onto it.
         let mut pos = Vec3::new(0.2, 1.0 + 0.85 - 0.05, -0.1);

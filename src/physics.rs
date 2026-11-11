@@ -1,238 +1,619 @@
-//! Rigid boxes: the cubes. They fall, tumble, slide and stack, get pushed
-//! about by the player and the enemies, and can be stood on.
+//! Rigid bodies, simulated by Rapier: the props (crates, balls, planks,
+//! wheels, ramps...), what joins them, and the solids that push them about.
 //!
-//! Extended position based dynamics (Müller et al. 2020, "Detailed rigid
-//! body simulation with extended position based dynamics"). Each frame is
-//! cut into short substeps. In each, bodies move freely, then every contact
-//! moves the bodies apart (turning them about the contact point as a push
-//! there would), and the velocities come from how far they went, plus
-//! friction and a little bounce. Short steps keep stacks steady without
-//! iterating.
+//! The world itself is one fixed triangle mesh (two-sided, as 2D mazes'
+//! floors have their undersides back to back with them). Props are dynamic
+//! bodies of a [`Shape`] and a [`Stuff`] (how heavy, slippery and bouncy);
+//! fast ones are swept, so they don't pass through thin walls. Characters
+//! (the player, the creatures) are capsules that move as they will and
+//! can't be pushed: props rest on them and are stopped by them, but they
+//! push props only as hard as [`press`] says, and weigh down what they
+//! stand on. Vehicles are boxes that move as they will too, so props ride
+//! on them and get shoved out of their way. Joints ([`Joint`]) hold props
+//! to each other or to the world. A prop can be frozen where it is: fixed,
+//! like part of the world, until let go.
 //!
-//! Contacts come from the separating axis test, box against triangle and
-//! box against box: the axis needing the least movement to separate them
-//! gives the normal, and clipping the touching faces against each other
-//! gives the points. Characters are capsules that push but can't be pushed;
-//! what they do to boxes comes from [`press`]. Other solid boxes that go
-//! their own way (the vehicles) push the same: [`Solver::solids`]. A body
-//! can be frozen where it is: it stays put, whatever leans on it, like
-//! part of the world.
+//! Also here: the box-overlap test ([`overlaps`]) used to find room for
+//! things.
 
 use bevy::prelude::*;
+use rapier3d::parry::shape::TriMeshFlags;
+use rapier3d::prelude::{
+    ActiveHooks, ColliderBuilder, ColliderHandle, ContactModificationContext, GenericJoint, GenericJointBuilder, Group,
+    ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis, PhysicsHooks, PhysicsWorld, Pose,
+    RigidBodyBuilder, RigidBodyHandle, RigidBodyType, RopeJointBuilder, SpringJointBuilder,
+};
 
-use crate::collision::{CollisionWorld, Obb, closest_segment_box, closest_segments};
+use crate::collision::{CollisionWorld, Form, Obb, closest_segments, wedge_points};
 use crate::player::{GRAVITY, GROUND_Y, Touch};
 
-const SUBSTEPS: usize = 8;
-/// How hard characters push boxes (newtons), and how heavy they are when
-/// standing on one. A 1.5 m cube is about as heavy as can be shoved.
+/// How hard characters push props (newtons), and how heavy they are when
+/// standing on one. A 1.5 m crate is about as heavy as can be shoved.
 pub const PUSH_FORCE: f32 = 1500.0;
 pub const CHARACTER_MASS: f32 = 80.0;
-/// Characters push boxes out of themselves no faster than this.
-const CHARACTER_PUSH_SPEED: f32 = 4.0;
 /// Contacts are made this far out, so resting bodies keep theirs.
 const MARGIN: f32 = 0.01;
 /// How much deeper a triangle's face may be than another axis and still be
 /// chosen: sliding over the seams of a floor mustn't catch on its edges.
 const FACE_BIAS: f32 = 0.01;
-/// The same for a box's face against an edge, for steady stacks.
+/// The same for a box's face against an edge.
 const EDGE_BIAS: f32 = 0.005;
-const STATIC_FRICTION: f32 = 0.7;
-const DYNAMIC_FRICTION: f32 = 0.5;
-const RESTITUTION: f32 = 0.15;
-const MAX_SPEED: f32 = 50.0;
-const MAX_SPIN: f32 = 40.0;
-/// Bodies slower than this for [`SLEEP_TIME`] fall asleep: they stop moving
-/// until something wakes them.
-const SLEEP_SPEED: f32 = 0.06;
-const SLEEP_SPIN: f32 = 0.1;
-const SLEEP_TIME: f32 = 0.5;
-/// Sinking this far into a sleeping body, or sliding over it faster than
-/// this, wakes it.
-const WAKE_DEPTH: f32 = 0.002;
-const WAKE_SPEED: f32 = 0.12;
+/// The longest step simulated at once (s): a frame takes as many as it needs.
+const STEP: f32 = 1.0 / 60.0;
+/// Characters' capsules as the props see them are this much thinner than
+/// they are, so one leaning on a prop doesn't nudge it along.
+const SKIN: f32 = 0.015;
 
-/// A rigid box.
-#[derive(Clone, Debug)]
-pub struct Body {
-    pub pos: Vec3,
-    pub rot: Quat,
-    pub vel: Vec3,
-    /// Angular velocity (world axes, radians per second).
-    pub spin: Vec3,
-    pub half: Vec3,
-    pub inv_mass: f32,
-    /// Inverse moments of inertia about the box's own axes.
-    pub inv_inertia: Vec3,
-    pub asleep: bool,
-    /// Fixed where it is (asleep, and nothing wakes it) until let go.
-    pub frozen: bool,
-    /// How long it's been nearly still.
-    still: f32,
-    /// Touching a character this frame: kept awake, as they may move off.
-    held: bool,
-    /// Pushes lasting the whole next step (weight of whoever stands on it).
-    force: Vec3,
-    torque: Vec3,
-    /// What holds it up, seen from above: the convex hull of the points it
-    /// rested on at the end of the last step.
-    support: [Vec2; 12],
-    supports: usize,
-    /// Where it was at the start of the substep.
-    prev_pos: Vec3,
-    prev_rot: Quat,
+/// Who meets whom: props everything; the world, characters and vehicles
+/// only props (and the world, vehicles: no, they find their own way).
+const PROPS: Group = Group::GROUP_1;
+const WORLD: Group = Group::GROUP_2;
+const CHARACTERS: Group = Group::GROUP_3;
+const VEHICLES: Group = Group::GROUP_4;
+
+fn groups(member: Group, filter: Group) -> InteractionGroups {
+    InteractionGroups::new(member, filter, InteractionTestMode::And)
 }
 
-impl Body {
-    /// A solid box of the given size and density (kg/m³).
-    pub fn new(pos: Vec3, rot: Quat, size: Vec3, density: f32) -> Body {
-        let mass = density * size.x * size.y * size.z;
-        let s2 = size * size;
-        let inertia = Vec3::new(s2.y + s2.z, s2.x + s2.z, s2.x + s2.y) * (mass / 12.0);
-        Body {
-            pos,
-            rot,
-            vel: Vec3::ZERO,
-            spin: Vec3::ZERO,
-            half: size * 0.5,
-            inv_mass: 1.0 / mass,
-            inv_inertia: inertia.recip(),
-            asleep: false,
-            frozen: false,
-            still: 0.0,
-            held: false,
-            force: Vec3::ZERO,
-            torque: Vec3::ZERO,
-            support: [Vec2::ZERO; 12],
-            supports: 0,
-            prev_pos: pos,
-            prev_rot: rot,
+/// Characters stop props that come at them, but don't shove them or press
+/// them down themselves: [`press`] sees to that, as hard as they can push
+/// and as heavy as they are. Moving as they will, they would otherwise
+/// shove anything in their way however heavy, and drive what they land on
+/// into the floor.
+struct Hooks;
+
+impl PhysicsHooks for Hooks {
+    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        let character = |h| context.colliders.get(h).is_some_and(|c| c.collision_groups().memberships.contains(CHARACTERS));
+        let (first, second) = (character(context.collider1), character(context.collider2));
+        let moving = |h: Option<RigidBodyHandle>| h.and_then(|h| context.bodies.get(h)).map_or(Vec3::ZERO, |b| b.linvel());
+        let (v1, v2) = (moving(context.rigid_body1), moving(context.rigid_body2));
+        let Some(m) = context.rigid_mut() else { return };
+        // The way from the prop to the character, and how fast the
+        // character's coming at it.
+        let (up, vel) = match (first, second) {
+            (true, false) => (-*m.normal, v1),
+            (false, true) => (*m.normal, v2),
+            _ => return,
+        };
+        if up.y > GROUND_Y || vel.dot(-up) > 0.05 {
+            m.solver_contacts.clear();
+        }
+    }
+}
+
+/// What a prop is shaped like (m; centred on its middle, upright along y).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    /// Width, height and depth.
+    Box(Vec3),
+    /// Radius.
+    Ball(f32),
+    /// Radius and the length of its straight middle.
+    Capsule(f32, f32),
+    /// Radius and height.
+    Cylinder(f32, f32),
+    /// Radius of the base and height (the point up).
+    Cone(f32, f32),
+    /// A ramp, so wide, high and long: rising from nothing at its near end
+    /// (+z) to its full height at the far end.
+    Wedge(Vec3),
+}
+
+impl Shape {
+    /// As the collision tests see it: what it is, and half its size each
+    /// way (its bounding box).
+    pub fn form(&self) -> (Form, Vec3) {
+        match *self {
+            Shape::Box(size) => (Form::Cuboid, size * 0.5),
+            Shape::Ball(r) => (Form::Ball(r), Vec3::splat(r)),
+            Shape::Capsule(r, len) => (Form::Capsule { half: len * 0.5, radius: r }, Vec3::new(r, len * 0.5 + r, r)),
+            Shape::Cylinder(r, h) => (Form::Cylinder { half: h * 0.5, radius: r }, Vec3::new(r, h * 0.5, r)),
+            Shape::Cone(r, h) => (Form::Cone { half: h * 0.5, radius: r }, Vec3::new(r, h * 0.5, r)),
+            Shape::Wedge(size) => (Form::Wedge, size * 0.5),
         }
     }
 
-    pub fn obb(&self) -> Obb {
-        Obb { pos: self.pos, rot: self.rot, half: self.half, vel: self.vel, spin: self.spin, mass: 1.0 / self.inv_mass }
+    /// Its biggest size across (m).
+    pub fn size(&self) -> f32 {
+        self.form().1.max_element() * 2.0
     }
 
-    pub fn point_velocity(&self, p: Vec3) -> Vec3 {
-        self.vel + self.spin.cross(p - self.pos)
+    pub fn volume(&self) -> f32 {
+        use std::f32::consts::PI;
+        match *self {
+            Shape::Box(s) => s.x * s.y * s.z,
+            Shape::Ball(r) => 4.0 / 3.0 * PI * r * r * r,
+            Shape::Capsule(r, len) => PI * r * r * len + 4.0 / 3.0 * PI * r * r * r,
+            Shape::Cylinder(r, h) => PI * r * r * h,
+            Shape::Cone(r, h) => PI * r * r * h / 3.0,
+            Shape::Wedge(s) => s.x * s.y * s.z * 0.5,
+        }
     }
 
-    pub fn wake(&mut self) {
-        if !self.frozen {
-            self.asleep = false;
-            self.still = 0.0;
+    fn collider(&self) -> ColliderBuilder {
+        match *self {
+            Shape::Box(size) => ColliderBuilder::cuboid(size.x * 0.5, size.y * 0.5, size.z * 0.5),
+            Shape::Ball(r) => ColliderBuilder::ball(r),
+            Shape::Capsule(r, len) => ColliderBuilder::capsule_y(len * 0.5, r),
+            Shape::Cylinder(r, h) => ColliderBuilder::cylinder(h * 0.5, r),
+            Shape::Cone(r, h) => ColliderBuilder::cone(h * 0.5, r),
+            Shape::Wedge(size) => {
+                let half = size * 0.5;
+                ColliderBuilder::convex_hull(&wedge_points(half)).unwrap_or_else(|| ColliderBuilder::cuboid(half.x, half.y, half.z))
+            }
+        }
+    }
+
+    /// Its look: a mesh with its middle at the origin.
+    pub fn mesh(&self) -> Mesh {
+        match *self {
+            Shape::Box(size) => Cuboid::from_size(size).into(),
+            Shape::Ball(r) => Sphere::new(r).mesh().uv(28, 18),
+            Shape::Capsule(r, len) => Capsule3d::new(r, len).mesh().latitudes(14).longitudes(24).into(),
+            Shape::Cylinder(r, h) => Cylinder::new(r, h).mesh().resolution(28).into(),
+            Shape::Cone(r, h) => Cone { radius: r, height: h }.mesh().resolution(28).into(),
+            Shape::Wedge(size) => {
+                let p = wedge_points(size * 0.5);
+                // Faces, wound outwards, with the picture across each.
+                let faces: [&[usize]; 5] = [&[0, 2, 3, 1], &[0, 1, 5, 4], &[2, 4, 5, 3], &[0, 4, 2], &[1, 3, 5]];
+                let (mut pos, mut normals, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for face in faces {
+                    let pts: Vec<Vec3> = face.iter().map(|&k| p[k]).collect();
+                    let n = (pts[1] - pts[0]).cross(pts[2] - pts[0]).normalize_or_zero();
+                    let base = pos.len() as u32;
+                    let quad = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+                    for (k, q) in pts.iter().enumerate() {
+                        pos.push(q.to_array());
+                        normals.push(n.to_array());
+                        uvs.push(if pts.len() == 4 { quad[k] } else { [[0.0, 1.0], [1.0, 1.0], [0.5, 0.0]][k] });
+                    }
+                    for k in 1..pts.len() as u32 - 1 {
+                        indices.extend([base, base + k, base + k + 1]);
+                    }
+                }
+                Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())
+                    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+                    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+                    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+                    .with_inserted_indices(bevy::mesh::Indices::U32(indices))
+            }
+        }
+    }
+}
+
+/// What a prop is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Stuff {
+    /// A light wooden crate (hollow): 1 m across weighs 30 kg.
+    #[default]
+    Crate,
+    Wood,
+    Stone,
+    Steel,
+    Rubber,
+    Ice,
+    Foam,
+}
+
+impl Stuff {
+    pub const ALL: [Stuff; 7] = [Stuff::Crate, Stuff::Wood, Stuff::Stone, Stuff::Steel, Stuff::Rubber, Stuff::Ice, Stuff::Foam];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Stuff::Crate => "Crate",
+            Stuff::Wood => "Wood",
+            Stuff::Stone => "Stone",
+            Stuff::Steel => "Steel",
+            Stuff::Rubber => "Rubber",
+            Stuff::Ice => "Ice",
+            Stuff::Foam => "Foam",
+        }
+    }
+
+    /// How heavy (kg/m³), how much it grips (friction) and bounces.
+    pub fn density(self) -> f32 {
+        match self {
+            Stuff::Crate => 30.0,
+            Stuff::Wood => 600.0,
+            Stuff::Stone => 2400.0,
+            Stuff::Steel => 7800.0,
+            Stuff::Rubber => 1100.0,
+            Stuff::Ice => 900.0,
+            Stuff::Foam => 40.0,
+        }
+    }
+
+    pub fn friction(self) -> f32 {
+        match self {
+            Stuff::Crate | Stuff::Wood => 0.6,
+            Stuff::Stone => 0.7,
+            Stuff::Steel => 0.4,
+            Stuff::Rubber => 1.1,
+            Stuff::Ice => 0.02,
+            Stuff::Foam => 0.8,
+        }
+    }
+
+    pub fn bounce(self) -> f32 {
+        match self {
+            Stuff::Rubber => 0.85,
+            Stuff::Foam => 0.3,
+            Stuff::Steel => 0.2,
+            Stuff::Ice => 0.05,
+            _ => 0.15,
+        }
+    }
+}
+
+/// Ways of holding props together, or to the world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joint {
+    /// Stuck together as they are.
+    Weld,
+    /// Turning about the axis out of the second surface, the first thing
+    /// put face to face against it (an axle, a door's hinge).
+    Hinge,
+    /// A hinge with a motor turning it.
+    Motor,
+    /// Turning every way about the point where they meet.
+    Ball,
+    /// Sliding in and out along the axis out of the second surface, and no
+    /// other way.
+    Slider,
+    /// No further apart than they are now.
+    Rope,
+    /// Pulled back to how far apart they are now, springily.
+    Spring,
+}
+
+impl Joint {
+    pub const ALL: [Joint; 7] = [Joint::Weld, Joint::Hinge, Joint::Motor, Joint::Ball, Joint::Slider, Joint::Rope, Joint::Spring];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Joint::Weld => "Weld",
+            Joint::Hinge => "Hinge",
+            Joint::Motor => "Motor",
+            Joint::Ball => "Ball joint",
+            Joint::Slider => "Slider",
+            Joint::Rope => "Rope",
+            Joint::Spring => "Spring",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Joint::Weld => "sticks the two together just as they are",
+            Joint::Hinge => "the first turns against the second about the axis out of its surface (wheels, doors)",
+            Joint::Motor => "a hinge that turns by itself, at the motor speed",
+            Joint::Ball => "the first is put against the second, and turns any way about where they meet",
+            Joint::Slider => "slides along the axis out of the second surface, and no other way",
+            Joint::Rope => "a rope from one point to the other: no further apart than now",
+            Joint::Spring => "a spring from one point to the other, pulling back to how far apart they are now",
+        }
+    }
+
+    /// Puts the first thing against the second (rather than keeping it
+    /// where it is).
+    pub fn snaps(self) -> bool {
+        matches!(self, Joint::Hinge | Joint::Motor | Joint::Ball)
+    }
+}
+
+/// How the joints are made: a motor's speed (rad/s), a spring's stiffness
+/// (N/m) and damping (N·s/m), how far a slider goes either way (m).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointSettings {
+    pub motor_speed: f32,
+    pub motor_force: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub slide: f32,
+}
+
+impl Default for JointSettings {
+    fn default() -> Self {
+        JointSettings { motor_speed: 6.0, motor_force: 3000.0, stiffness: 600.0, damping: 20.0, slide: 2.0 }
+    }
+}
+
+/// One end of a joint: a body, a point on it and the way out of its
+/// surface there (in the world).
+#[derive(Clone, Copy, Debug)]
+pub struct End {
+    pub body: RigidBodyHandle,
+    pub point: Vec3,
+    pub normal: Vec3,
+}
+
+/// The simulation.
+#[derive(Resource)]
+pub struct Physics {
+    pub world: PhysicsWorld,
+    /// The fixed body the world's mesh is on (and what joints to the world
+    /// hold to).
+    pub ground: RigidBodyHandle,
+    mesh: Option<ColliderHandle>,
+}
+
+impl Default for Physics {
+    fn default() -> Self {
+        Physics::new()
+    }
+}
+
+impl Physics {
+    pub fn new() -> Physics {
+        let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * GRAVITY, ..default() };
+        world.integration_parameters.dt = STEP;
+        let ground = world.insert_body(RigidBodyBuilder::fixed());
+        Physics { world, ground, mesh: None }
+    }
+
+    /// The world's surfaces, solid from either side, smooth over the seams
+    /// between them (a box sliding over a floor of many triangles doesn't
+    /// catch on their edges). A triangle back to back with another (a 2D
+    /// maze's floor and its underside) is left out: one does for both.
+    pub fn set_world(&mut self, tris: &[[Vec3; 3]]) {
+        let _timer = Timer(std::time::Instant::now(), tris.len());
+        if let Some(old) = self.mesh.take() {
+            self.world.remove_collider(old);
+        }
+        let key = |t: &[Vec3; 3]| {
+            let mut k = t.map(|v| (v * 1000.0).round().as_ivec3().to_array());
+            k.sort();
+            k
+        };
+        let mut seen = std::collections::HashSet::new();
+        let kept: Vec<&[Vec3; 3]> = tris.iter().filter(|t| seen.insert(key(t))).collect();
+        if kept.is_empty() {
+            return;
+        }
+        let vertices: Vec<Vec3> = kept.iter().flat_map(|t| t.iter()).copied().collect();
+        let indices: Vec<[u32; 3]> = (0..kept.len() as u32).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
+        let smooth = TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+        let plain = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+        let built = ColliderBuilder::trimesh_with_flags(vertices.clone(), indices.clone(), smooth)
+            .or_else(|_| ColliderBuilder::trimesh_with_flags(vertices, indices, plain));
+        let Ok(mesh) = built else { return };
+        let mesh = mesh.friction(0.7).collision_groups(groups(WORLD, PROPS));
+        self.mesh = Some(self.world.insert_collider(mesh, Some(self.ground)));
+    }
+
+    /// A prop: `shape` made of `stuff`, at `pos` turned `rot`.
+    pub fn add(&mut self, shape: Shape, stuff: Stuff, pos: Vec3, rot: Quat) -> RigidBodyHandle {
+        let body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(pos, rot)).ccd_enabled(true).angular_damping(0.05);
+        let collider = shape
+            .collider()
+            .density(stuff.density())
+            .friction(stuff.friction())
+            .restitution(stuff.bounce())
+            .collision_groups(groups(PROPS, PROPS | WORLD | CHARACTERS | VEHICLES));
+        self.world.insert(body, collider).0
+    }
+
+    /// Something that moves as it will and pushes props out of its way: a
+    /// character's capsule (from `pos - half·Y` to `pos + half·Y`, `radius`
+    /// thick), or a vehicle's boxes (middle, half size, in its own frame).
+    pub fn add_mover(&mut self, parts: Mover) -> RigidBodyHandle {
+        let body = self.world.insert_body(RigidBodyBuilder::kinematic_position_based());
+        let (member, colliders): (Group, Vec<ColliderBuilder>) = match parts {
+            Mover::Character { half, radius } => {
+                let r = (radius - SKIN).max(0.05);
+                (CHARACTERS, vec![if half > 0.0 { ColliderBuilder::capsule_y(half, r) } else { ColliderBuilder::ball(r) }])
+            }
+            Mover::Boxes(boxes) => {
+                (VEHICLES, boxes.iter().map(|&(c, h)| ColliderBuilder::cuboid(h.x, h.y, h.z).translation(c)).collect())
+            }
+        };
+        for c in colliders {
+            let hooks = if member == CHARACTERS { ActiveHooks::MODIFY_SOLVER_CONTACTS } else { ActiveHooks::empty() };
+            self.world.insert_collider(c.collision_groups(groups(member, PROPS)).active_hooks(hooks), Some(body));
+        }
+        body
+    }
+
+    /// Where a mover is going this step.
+    pub fn move_to(&mut self, body: RigidBodyHandle, pos: Vec3, rot: Quat) {
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.set_next_kinematic_position(Pose::from_parts(pos, rot));
+        }
+    }
+
+    /// A mover put straight where it is (just made, or jumped there).
+    pub fn place(&mut self, body: RigidBodyHandle, pos: Vec3, rot: Quat) {
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.set_position(Pose::from_parts(pos, rot), false);
+            b.set_next_kinematic_position(Pose::from_parts(pos, rot));
+        }
+    }
+
+    /// Takes a body out (with its colliders and joints).
+    pub fn remove(&mut self, body: RigidBodyHandle) {
+        self.world.remove_body_with_colliders(body, true);
+    }
+
+    /// Lets a mover's colliders meet props, or not (a character noclipping,
+    /// sitting in a vehicle).
+    pub fn set_solid(&mut self, body: RigidBodyHandle, solid: bool) {
+        let Some(b) = self.world.bodies.get(body) else { return };
+        let colliders: Vec<ColliderHandle> = b.colliders().to_vec();
+        for c in colliders {
+            if let Some(c) = self.world.colliders.get_mut(c)
+                && c.is_enabled() != solid
+            {
+                c.set_enabled(solid);
+            }
+        }
+    }
+
+    /// A frame's worth of simulation, in steps no longer than [`STEP`].
+    pub fn step(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        let n = (dt / STEP).ceil().clamp(1.0, 4.0);
+        self.world.integration_parameters.dt = dt / n;
+        for _ in 0..n as usize {
+            self.world.step_with_events(&Hooks, &());
+        }
+    }
+
+    /// A prop as the characters and rays see it.
+    pub fn solid(&self, body: RigidBodyHandle, shape: Shape) -> Option<Obb> {
+        let b = self.world.bodies.get(body)?;
+        let (pos, rot) = (b.translation(), *b.rotation());
+        let (form, half) = shape.form();
+        Some(Obb { pos, rot, half, vel: b.velocity_at_point(pos), spin: b.angvel(), mass: b.mass().max(0.01), form })
+    }
+
+    /// Where it is, and how it's turned.
+    pub fn pose(&self, body: RigidBodyHandle) -> Option<(Vec3, Quat)> {
+        self.world.bodies.get(body).map(|b| (b.translation(), *b.rotation()))
+    }
+
+    /// Lets go of the pushes it had last frame (forces and torques both).
+    pub fn clear_pushes(&mut self, body: RigidBodyHandle) {
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.reset_forces(false);
+            b.reset_torques(false);
+        }
+    }
+
+    /// Knock it at `point` with `impulse`.
+    pub fn kick(&mut self, body: RigidBodyHandle, point: Vec3, impulse: Vec3) {
+        if let Some(b) = self.world.bodies.get_mut(body)
+            && b.is_dynamic()
+        {
+            b.apply_impulse_at_point(impulse, point, true);
         }
     }
 
     /// Fix it where it is (`on`), or let it go again.
-    pub fn freeze(&mut self, on: bool) {
-        self.frozen = on;
-        self.asleep = on;
-        self.still = 0.0;
-        if on {
-            (self.vel, self.spin) = (Vec3::ZERO, Vec3::ZERO);
+    pub fn freeze(&mut self, body: RigidBodyHandle, on: bool) {
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.set_body_type(if on { RigidBodyType::Fixed } else { RigidBodyType::Dynamic }, true);
+            if on {
+                b.set_linvel(Vec3::ZERO, false);
+                b.set_angvel(Vec3::ZERO, false);
+            }
         }
     }
 
-    pub fn mass(&self) -> f32 {
-        1.0 / self.inv_mass
+    pub fn frozen(&self, body: RigidBodyHandle) -> bool {
+        self.world.bodies.get(body).is_some_and(|b| b.is_fixed())
     }
 
-    /// An impulse `j` at the point `p`. Wakes it.
-    pub fn impulse(&mut self, p: Vec3, j: Vec3) {
-        if self.frozen {
-            return;
+    /// Hold `a` to `b` (or to the world) with a joint: their ends as given
+    /// (the first's put against the second's, for those that snap).
+    pub fn join(&mut self, kind: Joint, a: End, b: End, settings: &JointSettings) -> Option<ImpulseJointHandle> {
+        if a.body == b.body {
+            return None;
         }
-        self.wake();
-        self.kick(p - self.pos, j);
-    }
-
-    /// A force `f` at the point `p`, all through the next step. Wakes it,
-    /// though if that doesn't get it moving it soon sleeps again.
-    pub fn push(&mut self, p: Vec3, f: Vec3) {
-        if self.frozen {
-            return;
+        let nb = b.normal.normalize_or(Vec3::Y);
+        if kind.snaps() {
+            // Face to face: the first turned so its surface faces back along
+            // the second's normal, then moved so the points meet.
+            let body = self.world.bodies.get_mut(a.body)?;
+            let turn = Quat::from_rotation_arc(a.normal.normalize_or(Vec3::Y), -nb);
+            let (pos, rot) = (body.translation(), *body.rotation());
+            let new_rot = (turn * rot).normalize();
+            let moved = b.point - turn * (a.point - pos);
+            body.set_position(Pose::from_parts(moved, new_rot), true);
+            body.set_linvel(Vec3::ZERO, true);
+            body.set_angvel(Vec3::ZERO, true);
         }
-        self.asleep = false;
-        self.force += f;
-        self.torque += (p - self.pos).cross(f);
-    }
-
-    /// Is `p` over what holds the box up, by a margin?
-    pub fn supported(&self, p: Vec3) -> bool {
-        let hull = &self.support[..self.supports];
-        let q = Vec2::new(p.x, p.z);
-        hull.len() >= 3
-            && (0..hull.len()).all(|i| {
-                let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
-                (b - a).perp_dot(q - a) >= 0.05 * a.distance(b)
-            })
-    }
-
-    /// Something pushing at `point` along `dir` that wants that point to go
-    /// at `speed`, with up to `force` newtons for `dt`.
-    pub fn shove(&mut self, point: Vec3, dir: Vec3, speed: f32, force: f32, dt: f32) {
-        let want = speed - self.point_velocity(point).dot(dir);
-        if want <= 0.0 {
-            return;
+        let pose = |h: RigidBodyHandle| self.world.bodies.get(h).map(|b| *b.position());
+        let (pa, pb) = (pose(a.body)?, pose(b.body)?);
+        // Where the ends are in each body's own frame (for those that snap,
+        // the first's end is now where the second's is).
+        let at_a = if kind.snaps() { b.point } else { a.point };
+        let (la, lb) = (pa.inverse_transform_point(at_a), pb.inverse_transform_point(b.point));
+        let joint: GenericJoint = match kind {
+            Joint::Weld => {
+                // As they are now: a frame at the second end, seen from each.
+                let frame = Pose::from_translation(b.point);
+                GenericJointBuilder::new(JointAxesMask::LOCKED_FIXED_AXES)
+                    .local_frame1(pa.inv_mul(&frame))
+                    .local_frame2(pb.inv_mul(&frame))
+                    .build()
+            }
+            Joint::Hinge | Joint::Motor | Joint::Slider => {
+                let locked = if kind == Joint::Slider { JointAxesMask::LOCKED_PRISMATIC_AXES } else { JointAxesMask::LOCKED_REVOLUTE_AXES };
+                let mut builder = GenericJointBuilder::new(locked)
+                    .local_anchor1(la)
+                    .local_anchor2(lb)
+                    .local_axis1(pa.rotation.inverse() * nb)
+                    .local_axis2(pb.rotation.inverse() * nb);
+                if kind == Joint::Motor {
+                    builder = builder
+                        .motor_velocity(JointAxis::AngX, settings.motor_speed, 5.0)
+                        .motor_max_force(JointAxis::AngX, settings.motor_force);
+                }
+                if kind == Joint::Slider {
+                    builder = builder.limits(JointAxis::LinX, [-settings.slide, settings.slide]);
+                }
+                builder.build()
+            }
+            Joint::Ball => GenericJointBuilder::new(JointAxesMask::LOCKED_SPHERICAL_AXES).local_anchor1(la).local_anchor2(lb).build(),
+            Joint::Rope => {
+                let length = a.point.distance(b.point).max(0.05);
+                RopeJointBuilder::new(length).local_anchor1(la).local_anchor2(lb).build().data
+            }
+            Joint::Spring => {
+                let rest = a.point.distance(b.point);
+                SpringJointBuilder::new(rest, settings.stiffness, settings.damping).local_anchor1(la).local_anchor2(lb).build().data
+            }
+        };
+        if let Some(body) = self.world.bodies.get_mut(b.body) {
+            body.wake_up(true);
         }
-        let j = (want / self.inv_mass_at(point - self.pos, dir)).min(force * dt);
-        self.impulse(point, dir * j);
+        Some(self.world.insert_impulse_joint(a.body, b.body, joint))
     }
 
-    /// `I⁻¹ v`, in world axes.
-    fn inv_inertia_world(&self, v: Vec3) -> Vec3 {
-        self.rot * (self.inv_inertia * (self.rot.inverse() * v))
+    /// The ends of a joint in the world, if it's still there.
+    pub fn joint_ends(&self, joint: ImpulseJointHandle) -> Option<(Vec3, Vec3)> {
+        let j = self.world.impulse_joints.get(joint)?;
+        let (a, b) = (self.world.bodies.get(j.body1())?, self.world.bodies.get(j.body2())?);
+        Some((a.position().transform_point(j.data.local_anchor1()), b.position().transform_point(j.data.local_anchor2())))
     }
 
-    /// Inverse mass felt by a push along `n` at offset `r` from the centre.
-    fn inv_mass_at(&self, r: Vec3, n: Vec3) -> f32 {
-        let rn = r.cross(n);
-        self.inv_mass + rn.dot(self.inv_inertia_world(rn))
-    }
-
-    /// Velocity change from an impulse `p` at offset `r`.
-    fn kick(&mut self, r: Vec3, p: Vec3) {
-        self.vel += p * self.inv_mass;
-        self.spin += self.inv_inertia_world(r.cross(p));
-    }
-
-    /// Movement from a positional impulse `p` at offset `r`.
-    fn shift(&mut self, r: Vec3, p: Vec3) {
-        self.pos += p * self.inv_mass;
-        self.rot = turned(self.rot, self.inv_inertia_world(r.cross(p)));
+    /// The axis of a hinge or slider in the world.
+    pub fn joint_axis(&self, joint: ImpulseJointHandle) -> Option<Vec3> {
+        let j = self.world.impulse_joints.get(joint)?;
+        let b = self.world.bodies.get(j.body2())?;
+        Some(b.rotation() * j.data.local_axis2())
     }
 }
 
-/// `rot` turned by the small rotation vector `w` (axis times angle).
-fn turned(rot: Quat, w: Vec3) -> Quat {
-    (rot + Quat::from_xyzw(w.x, w.y, w.z, 0.0) * rot * 0.5).normalize()
+/// Says how long the world's mesh took to set up.
+struct Timer(std::time::Instant, usize);
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        debug!("physics: the world's {} triangles set up in {:.0} ms", self.1, self.0.elapsed().as_secs_f32() * 1000.0);
+    }
 }
 
-/// A character as the boxes see it: a capsule (segment `pos ± half·Y`) that
-/// pushes them but can't be pushed.
-#[derive(Clone, Copy, Debug)]
-pub struct Character {
-    pub pos: Vec3,
-    pub half: f32,
-    pub radius: f32,
-    pub vel: Vec3,
+/// What a mover is made of: a character's capsule, or a vehicle's boxes.
+pub enum Mover<'a> {
+    Character { half: f32, radius: f32 },
+    Boxes(&'a [(Vec3, Vec3)]),
 }
 
-/// What a character does to the boxes it touched in its last step: shoves
+/// What a character does to the props it touched in its last step: shoves
 /// the ones it walked into (with up to `force` newtons) and weighs down the
-/// ones it stands on. `index` turns a [`Touch::body`] into an index into
-/// `bodies`.
-pub fn press(bodies: &mut [Body], touches: &[Touch], index: impl Fn(u32) -> Option<usize>, mass: f32, force: f32, dt: f32) {
+/// ones it stands on. `body` turns a [`Touch::body`] into a prop's body.
+pub fn press(physics: &mut Physics, touches: &[Touch], body: impl Fn(u32) -> Option<RigidBodyHandle>, mass: f32, force: f32, dt: f32) {
     // Per body: the hardest shove, and where it's stood on.
-    let mut seen: Vec<(usize, Option<Touch>, Vec3, f32)> = Vec::new();
+    let mut seen: Vec<(RigidBodyHandle, Option<Touch>, Vec3, f32)> = Vec::new();
     for t in touches {
-        let Some(i) = index(t.body).filter(|i| *i < bodies.len()) else { continue };
-        let k = match seen.iter().position(|s| s.0 == i) {
+        let Some(h) = body(t.body) else { continue };
+        let k = match seen.iter().position(|s| s.0 == h) {
             Some(k) => k,
             None => {
-                seen.push((i, None, Vec3::ZERO, 0.0));
+                seen.push((h, None, Vec3::ZERO, 0.0));
                 seen.len() - 1
             }
         };
@@ -244,28 +625,30 @@ pub fn press(bodies: &mut [Body], touches: &[Touch], index: impl Fn(u32) -> Opti
             s.1 = Some(*t);
         }
     }
-    for (i, shove, feet, n) in seen {
-        let b = &mut bodies[i];
+    for (h, shove, feet, n) in seen {
+        let Some(b) = physics.world.bodies.get_mut(h).filter(|b| b.is_dynamic()) else { continue };
         if n > 0.0 {
-            // Over what holds the box up, the weight only presses it down
-            // (turning it about its middle would make it creep about);
-            // beyond that it may tip it.
-            let feet = feet / n;
-            let weight = Vec3::NEG_Y * (mass * GRAVITY);
-            if !b.supported(feet) {
-                b.push(feet, weight);
-            } else if !b.asleep {
-                b.push(b.pos, weight);
-            }
+            b.add_force_at_point(Vec3::NEG_Y * (mass * GRAVITY), feet / n, true);
         }
         if let Some(t) = shove {
-            // Along the ground, unless it's pushing up from underneath.
+            // Along the ground, unless it's pushing up from underneath; up to
+            // as fast as the character goes, with no more than `force`.
             let flat = Vec3::new(-t.normal.x, 0.0, -t.normal.z);
             let dir = flat.try_normalize().filter(|_| flat.length() > 0.3).unwrap_or(-t.normal);
-            b.shove(t.point, dir, t.speed.min(15.0), force, dt);
+            // (At the height of its middle: shoved along, it slides rather
+            // than tips.)
+            let at = Vec3::new(t.point.x, b.center_of_mass().y, t.point.z);
+            let want = t.speed.min(15.0) - b.velocity_at_point(at).dot(dir);
+            if want > 0.0 {
+                let j = (want * b.mass()).min(force * dt);
+                b.apply_impulse_at_point(dir * j, at, true);
+            }
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Box overlaps
 
 /// Does a box at `b` overlap the static world or one of its boxes?
 pub fn overlaps(world: &mut CollisionWorld, b: &Obb, scratch: &mut Vec<u32>) -> bool {
@@ -561,383 +944,11 @@ fn box_box(a: &Frame, b: &Frame, out: &mut Vec<Point>) {
     }
 }
 
-/// Contact of box `a` with a character, pushing the box away.
-fn box_character(a: &Obb, ch: &Character, out: &mut Vec<Point>) {
-    let (p0, p1) = (ch.pos - Vec3::Y * ch.half, ch.pos + Vec3::Y * ch.half);
-    let (ps, pb) = closest_segment_box(p0, p1, a);
-    let d = ps.distance(pb);
-    if d > ch.radius + MARGIN {
-        return;
-    }
-    // A capsule whose core got inside: straight away from the character.
-    let n = if d > 1e-5 { (pb - ps) / d } else { (a.pos - ch.pos).try_normalize().unwrap_or(Vec3::Y) };
-    // Standing on it: their weight is all it feels (see `press`).
-    if n.y < -GROUND_Y {
-        return;
-    }
-    out.push(Point { a: pb, b: ps + n * ch.radius, n });
-}
-
-// ---------------------------------------------------------------------------
-// Solver
-
-#[derive(Clone, Copy, Debug)]
-enum Other {
-    World,
-    Body(usize),
-    Character(usize),
-    /// One of [`Solver::solids`].
-    Solid(usize),
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Contact {
-    a: usize,
-    b: Other,
-    n: Vec3,
-    /// Where it touches: on `a` in its own frame; on `b` in its own frame,
-    /// in the world, or relative to the character.
-    ra: Vec3,
-    rb: Vec3,
-    /// How hard it pushed apart this substep (the XPBD multiplier).
-    lambda: f32,
-    /// Normal velocity before the substep, for the bounce.
-    vn0: f32,
-}
-
-/// Steps bodies; keeps its buffers between frames.
-#[derive(Default)]
-pub struct Solver {
-    /// Solid boxes going their own way (the vehicles), as they are this
-    /// step: bodies are pushed out of them, and ride on them.
-    pub solids: Vec<Obb>,
-    contacts: Vec<Contact>,
-    points: Vec<Point>,
-    /// Triangles near each body this frame.
-    near: Vec<Vec<u32>>,
-}
-
-impl Solver {
-    /// Advance `bodies` by `dt` among the static world's triangles and the
-    /// characters. (The world's own `boxes` aren't looked at: they're last
-    /// frame's copy of these bodies.)
-    pub fn step(&mut self, bodies: &mut [Body], world: &mut CollisionWorld, chars: &[Character], dt: f32) {
-        if bodies.is_empty() || dt <= 0.0 {
-            return;
-        }
-        let dt = dt.min(0.05);
-        let h = dt / SUBSTEPS as f32;
-        let solids = std::mem::take(&mut self.solids);
-        let solids = &solids[..];
-        self.near.resize_with(bodies.len(), Vec::new);
-        for (b, near) in bodies.iter_mut().zip(&mut self.near) {
-            b.held = false;
-            // Something solid coming its way wakes it.
-            if b.asleep
-                && solids.iter().any(|o| {
-                    let reach = b.half.length() + o.half.length() + o.vel.length() * dt + 2.0 * MARGIN;
-                    o.vel.length() > WAKE_SPEED && o.pos.distance_squared(b.pos) < reach * reach
-                })
-            {
-                b.wake();
-            }
-            if b.asleep {
-                near.clear();
-            } else {
-                let reach = Vec3::splat(b.half.length() + b.vel.length() * dt + 2.0 * MARGIN);
-                world.query(b.pos - reach, b.pos + reach, near);
-            }
-        }
-        for sub in 0..SUBSTEPS {
-            for b in bodies.iter_mut() {
-                b.prev_pos = b.pos;
-                b.prev_rot = b.rot;
-                if b.asleep {
-                    continue;
-                }
-                b.vel += (Vec3::NEG_Y * GRAVITY + b.force * b.inv_mass) * h;
-                b.spin += b.inv_inertia_world(b.torque) * h;
-                b.vel = b.vel.clamp_length_max(MAX_SPEED);
-                b.spin = b.spin.clamp_length_max(MAX_SPIN);
-                b.pos += b.vel * h;
-                b.rot = turned(b.rot, b.spin * h);
-            }
-            self.collide(bodies, world, chars, solids);
-            // Going through the contacts in order, each one tilts the body a
-            // little into the next; there and back again those tilts cancel
-            // (otherwise tall stacks rock themselves over).
-            let backwards = sub % 2 == 1;
-            for pass in [backwards, !backwards] {
-                if pass {
-                    self.contacts.iter_mut().rev().for_each(|c| solve_position(c, bodies, chars, solids, h));
-                } else {
-                    self.contacts.iter_mut().for_each(|c| solve_position(c, bodies, chars, solids, h));
-                }
-            }
-            for b in bodies.iter_mut().filter(|b| !b.asleep) {
-                b.vel = (b.pos - b.prev_pos) / h;
-                let dq = b.rot * b.prev_rot.inverse();
-                let w = Vec3::new(dq.x, dq.y, dq.z) * (2.0 / h);
-                b.spin = if dq.w >= 0.0 { w } else { -w };
-            }
-            if backwards {
-                self.contacts.iter().rev().for_each(|c| solve_velocity(c, bodies, chars, solids, h));
-            } else {
-                self.contacts.iter().for_each(|c| solve_velocity(c, bodies, chars, solids, h));
-            }
-        }
-        for b in bodies.iter_mut() {
-            b.force = Vec3::ZERO;
-            b.torque = Vec3::ZERO;
-        }
-        self.find_supports(bodies);
-        for b in bodies.iter_mut().filter(|b| !b.asleep) {
-            let still = b.vel.length() < SLEEP_SPEED && b.spin.length() < SLEEP_SPIN && !b.held;
-            b.still = if still { b.still + dt } else { 0.0 };
-            if b.still > SLEEP_TIME {
-                b.asleep = true;
-                b.vel = Vec3::ZERO;
-                b.spin = Vec3::ZERO;
-            }
-        }
-    }
-
-    /// Each awake body's support: where the last substep's contacts held it
-    /// up from below.
-    fn find_supports(&mut self, bodies: &mut [Body]) {
-        let mut under: Vec<Vec<Vec2>> = vec![Vec::new(); bodies.len()];
-        for c in self.contacts.iter().filter(|c| c.lambda > 0.0) {
-            let b = &bodies[c.a];
-            let p = b.pos + b.rot * c.ra;
-            if c.n.y > GROUND_Y {
-                under[c.a].push(Vec2::new(p.x, p.z));
-            } else if c.n.y < -GROUND_Y
-                && let Other::Body(j) = c.b
-            {
-                under[j].push(Vec2::new(p.x, p.z));
-            }
-        }
-        for (b, pts) in bodies.iter_mut().zip(under) {
-            if b.asleep {
-                continue;
-            }
-            let hull = convex_hull(pts);
-            b.supports = hull.len().min(b.support.len());
-            b.support[..b.supports].copy_from_slice(&hull[..b.supports]);
-        }
-    }
-
-    fn collide(&mut self, bodies: &mut [Body], world: &CollisionWorld, chars: &[Character], solids: &[Obb]) {
-        self.contacts.clear();
-        for i in 0..bodies.len() {
-            if !bodies[i].asleep {
-                let fa = Frame::new(bodies[i].pos, bodies[i].rot, bodies[i].half);
-                for k in 0..self.near[i].len() {
-                    self.points.clear();
-                    box_triangle(&fa, &world.tri(self.near[i][k]), &mut self.points);
-                    self.add(i, Other::World, bodies, chars, solids);
-                }
-                let obb = bodies[i].obb();
-                for (k, ch) in chars.iter().enumerate() {
-                    let reach = bodies[i].half.length() + ch.half + ch.radius + MARGIN;
-                    if ch.pos.distance_squared(obb.pos) > reach * reach {
-                        continue;
-                    }
-                    self.points.clear();
-                    box_character(&obb, ch, &mut self.points);
-                    bodies[i].held |= !self.points.is_empty();
-                    self.add(i, Other::Character(k), bodies, chars, solids);
-                }
-                for (k, o) in solids.iter().enumerate() {
-                    let reach = bodies[i].half.length() + o.half.length() + MARGIN;
-                    if o.pos.distance_squared(obb.pos) > reach * reach {
-                        continue;
-                    }
-                    self.points.clear();
-                    box_box(&fa, &Frame::new(o.pos, o.rot, o.half), &mut self.points);
-                    // It may drive off: no sleeping on it.
-                    bodies[i].held |= !self.points.is_empty();
-                    self.add(i, Other::Solid(k), bodies, chars, solids);
-                }
-            }
-            for j in i + 1..bodies.len() {
-                if bodies[i].asleep && bodies[j].asleep {
-                    continue;
-                }
-                let reach = bodies[i].half.length() + bodies[j].half.length() + MARGIN;
-                if bodies[i].pos.distance_squared(bodies[j].pos) > reach * reach {
-                    continue;
-                }
-                // The awake one is the one pushed; a sleeping one stays put
-                // like the ground unless this wakes it.
-                let (a, b) = if bodies[i].asleep { (j, i) } else { (i, j) };
-                self.points.clear();
-                let frame = |b: &Body| Frame::new(b.pos, b.rot, b.half);
-                box_box(&frame(&bodies[a]), &frame(&bodies[b]), &mut self.points);
-                if bodies[b].asleep {
-                    let ba = &bodies[a];
-                    let wake = self.points.iter().any(|p| {
-                        (p.b - p.a).dot(p.n) > WAKE_DEPTH || ba.point_velocity(p.a).length() > WAKE_SPEED
-                    });
-                    if wake {
-                        bodies[b].wake();
-                    }
-                }
-                self.add(a, Other::Body(b), bodies, chars, solids);
-            }
-        }
-    }
-
-    fn add(&mut self, a: usize, b: Other, bodies: &[Body], chars: &[Character], solids: &[Obb]) {
-        let body = &bodies[a];
-        for p in &self.points {
-            let (rb, vb) = match b {
-                Other::World => (p.b, Vec3::ZERO),
-                Other::Body(j) => (bodies[j].rot.inverse() * (p.b - bodies[j].pos), bodies[j].point_velocity(p.b)),
-                Other::Character(k) => (p.b - chars[k].pos, chars[k].vel),
-                Other::Solid(k) => (p.b - solids[k].pos, solids[k].point_velocity(p.b)),
-            };
-            let vn0 = (body.point_velocity(p.a) - vb).dot(p.n);
-            self.contacts.push(Contact { a, b, n: p.n, ra: body.rot.inverse() * (p.a - body.pos), rb, lambda: 0.0, vn0 });
-        }
-    }
-}
-
-/// Convex hull, anticlockwise (Andrew's monotone chain).
-fn convex_hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
-    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
-    pts.dedup_by(|a, b| a.distance_squared(*b) < 1e-8);
-    if pts.len() < 3 {
-        return pts;
-    }
-    let turns_left = |h: &[Vec2], p: Vec2| (h[h.len() - 1] - h[h.len() - 2]).perp_dot(p - h[h.len() - 2]) > 1e-9;
-    let mut hull: Vec<Vec2> = Vec::with_capacity(pts.len() + 1);
-    for &p in &pts {
-        while hull.len() >= 2 && !turns_left(&hull, p) {
-            hull.pop();
-        }
-        hull.push(p);
-    }
-    let lower = hull.len() + 1;
-    for &p in pts.iter().rev().skip(1) {
-        while hull.len() >= lower && !turns_left(&hull, p) {
-            hull.pop();
-        }
-        hull.push(p);
-    }
-    hull.pop();
-    hull
-}
-
-/// The other side of a contact: where its anchor is now and at the start of
-/// the substep, its offset from its centre, and its index if it can move.
-fn other_side(c: &Contact, bodies: &[Body], chars: &[Character], solids: &[Obb], h: f32) -> (Vec3, Vec3, Vec3, Option<usize>) {
-    match c.b {
-        Other::World => (c.rb, c.rb, Vec3::ZERO, None),
-        Other::Solid(k) => {
-            let p = solids[k].pos + c.rb;
-            (p, p - solids[k].point_velocity(p) * h, Vec3::ZERO, None)
-        }
-        Other::Character(k) => {
-            let p = chars[k].pos + c.rb;
-            (p, p - chars[k].vel * h, Vec3::ZERO, None)
-        }
-        Other::Body(j) => {
-            let b = &bodies[j];
-            let r = b.rot * c.rb;
-            (b.pos + r, b.prev_pos + b.prev_rot * c.rb, r, (!b.asleep).then_some(j))
-        }
-    }
-}
-
-/// Push the two sides apart along the normal, then undo any sliding this
-/// substep if the push was enough to hold it (static friction).
-fn solve_position(c: &mut Contact, bodies: &mut [Body], chars: &[Character], solids: &[Obb], h: f32) {
-    let ra = bodies[c.a].rot * c.ra;
-    let pa = bodies[c.a].pos + ra;
-    let (pb, _, rb, other) = other_side(c, bodies, chars, solids, h);
-    let mut d = (pb - pa).dot(c.n);
-    if d <= 0.0 {
-        return;
-    }
-    if let Other::Character(_) = c.b {
-        d = d.min(CHARACTER_PUSH_SPEED * h);
-    }
-    let w = |bodies: &[Body], ra: Vec3, rb: Vec3, n: Vec3| {
-        bodies[c.a].inv_mass_at(ra, n) + other.map_or(0.0, |j| bodies[j].inv_mass_at(rb, n))
-    };
-    let dl = d / w(bodies, ra, rb, c.n);
-    c.lambda += dl;
-    let p = c.n * dl;
-    bodies[c.a].shift(ra, p);
-    if let Some(j) = other {
-        bodies[j].shift(rb, -p);
-    }
-
-    let a = &bodies[c.a];
-    let ra = a.rot * c.ra;
-    let moved = (a.pos + ra) - (a.prev_pos + a.prev_rot * c.ra);
-    let (pb, pb0, rb, _) = other_side(c, bodies, chars, solids, h);
-    let slip = moved - (pb - pb0);
-    let slip = slip - c.n * slip.dot(c.n);
-    let len = slip.length();
-    if len < 1e-9 {
-        return;
-    }
-    let t = slip / len;
-    let lt = len / w(bodies, ra, rb, t);
-    if lt < STATIC_FRICTION * c.lambda {
-        let p = -t * lt;
-        bodies[c.a].shift(ra, p);
-        if let Some(j) = other {
-            bodies[j].shift(rb, -p);
-        }
-    }
-}
-
-/// Sliding friction and the bounce, for contacts that pushed this substep.
-fn solve_velocity(c: &Contact, bodies: &mut [Body], chars: &[Character], solids: &[Obb], h: f32) {
-    if c.lambda <= 0.0 {
-        return;
-    }
-    let ra = bodies[c.a].rot * c.ra;
-    let (vb, rb, other) = match c.b {
-        Other::World => (Vec3::ZERO, Vec3::ZERO, None),
-        Other::Character(k) => (chars[k].vel, Vec3::ZERO, None),
-        Other::Solid(k) => (solids[k].point_velocity(solids[k].pos + c.rb), Vec3::ZERO, None),
-        Other::Body(j) => {
-            let b = &bodies[j];
-            let rb = b.rot * c.rb;
-            if b.asleep { (Vec3::ZERO, rb, None) } else { (b.vel + b.spin.cross(rb), rb, Some(j)) }
-        }
-    };
-    let v = bodies[c.a].vel + bodies[c.a].spin.cross(ra) - vb;
-    let vn = v.dot(c.n);
-    let vt = v - c.n * vn;
-    // An impulse along `dir` changing the relative velocity there by `dv`,
-    // at most `limit`.
-    let mut change = |dir: Vec3, dv: f32, limit: f32| {
-        let w = bodies[c.a].inv_mass_at(ra, dir) + other.map_or(0.0, |j| bodies[j].inv_mass_at(rb, dir));
-        let p = dir * (dv / w).min(limit);
-        bodies[c.a].kick(ra, p);
-        if let Some(j) = other {
-            bodies[j].kick(rb, -p);
-        }
-    };
-    // Sliding friction: stop the sliding, as far as the push holding the
-    // two together over the substep allows.
-    let slide = vt.length();
-    if slide > 1e-9 {
-        change(-vt / slide, slide, DYNAMIC_FRICTION * c.lambda / h);
-    }
-    // Hard knocks bounce a little; slow ones settle.
-    let e = if c.vn0 < -2.0 * GRAVITY * h { RESTITUTION } else { 0.0 };
-    change(c.n, (-e * c.vn0).max(0.0) - vn, f32::INFINITY);
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collision::closest_segment_box;
     use crate::player::{self, HALF, MoveInput, MoveMode, Player, RADIUS};
 
     const DT: f32 = 1.0 / 60.0;
@@ -967,205 +978,121 @@ mod tests {
             [c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1)],
             [c(0, 0, 0), c(0, 1, 0), c(1, 1, 0), c(1, 0, 0)],
         ];
-        let mut tris = Vec::new();
-        for q in quads {
-            tris.push([q[0], q[1], q[2]]);
-            tris.push([q[0], q[2], q[3]]);
-        }
-        for t in &tris {
-            let n = (t[1] - t[0]).cross(t[2] - t[0]);
-            assert!(n.dot((t[0] + t[1] + t[2]) / 3.0 - (lo + hi) / 2.0) > 0.0, "block face wound inwards");
-        }
-        tris
+        quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect()
     }
 
-    fn cube(pos: Vec3, size: f32) -> Body {
-        Body::new(pos, Quat::IDENTITY, Vec3::splat(size), 30.0)
+    fn world(tris: Vec<[Vec3; 3]>) -> Physics {
+        let mut physics = Physics::new();
+        physics.set_world(&tris);
+        physics
     }
 
-    #[test]
-    fn bodies_rest_on_solid_boxes_and_ride_along() {
-        // A solid box going its own way (a jeep, say): a crate dropped on
-        // it lands on top and goes where it goes; one in its way is shoved
-        // along rather than run through.
-        let mut world = CollisionWorld::new(floor(20, 2.0, 0.0), 2.0);
-        let half = Vec3::new(0.95, 0.42, 2.05);
-        let mut jeep = Obb { pos: Vec3::new(0.0, 0.98, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1200.0 };
-        let mut bodies = [cube(Vec3::new(0.0, 2.5, 0.0), 0.8), cube(Vec3::new(0.0, 0.42, -5.0), 0.8)];
-        let mut solver = Solver::default();
-        let mut step = |jeep: &Obb, bodies: &mut [Body]| {
-            solver.solids = vec![*jeep];
-            solver.step(bodies, &mut world, &[], DT);
-        };
-        for _ in 0..90 {
-            step(&jeep, &mut bodies);
-        }
-        let top = jeep.pos.y + half.y + 0.4;
-        assert!((bodies[0].pos.y - top).abs() < 0.02, "the crate on it at {}, not {top}", bodies[0].pos);
-        jeep.vel = Vec3::NEG_Z * 3.0;
-        for _ in 0..120 {
-            jeep.pos += jeep.vel * DT;
-            step(&jeep, &mut bodies);
-        }
-        let (on, ahead) = (bodies[0].pos - jeep.pos, bodies[1].pos.z - (jeep.pos.z - half.z));
-        assert!(on.z.abs() < 0.6 && (bodies[0].pos.y - top).abs() < 0.05, "the crate on it is {on} from its middle");
-        assert!((-0.9..-0.3).contains(&ahead) && bodies[1].pos.z < -8.0, "the crate in its way is {ahead} from its nose");
+    fn crate_at(physics: &mut Physics, pos: Vec3, size: f32) -> RigidBodyHandle {
+        physics.add(Shape::Box(Vec3::splat(size)), Stuff::Crate, pos, Quat::IDENTITY)
     }
 
-    #[test]
-    fn frozen_bodies_stay_where_they_are() {
-        // Frozen in mid-air: it stays, whatever lands on it or knocks it;
-        // let go, it falls.
-        let mut world = CollisionWorld::new(floor(10, 2.0, 0.0), 2.0);
-        let mut bodies = [cube(Vec3::new(0.0, 3.0, 0.0), 1.0), cube(Vec3::new(0.2, 5.0, 0.1), 0.8)];
-        bodies[0].freeze(true);
-        let mut solver = Solver::default();
-        for k in 0..180 {
-            if k == 60 {
-                bodies[0].impulse(Vec3::new(0.5, 3.0, 0.0), Vec3::X * 500.0);
-                bodies[0].push(Vec3::new(0.5, 3.0, 0.0), Vec3::X * 5000.0);
-            }
-            solver.step(&mut bodies, &mut world, &[], DT);
+    fn run(physics: &mut Physics, seconds: f32) {
+        for _ in 0..(seconds / DT).round() as usize {
+            physics.step(DT);
         }
-        assert!(bodies[0].pos.distance(Vec3::new(0.0, 3.0, 0.0)) < 1e-6 && bodies[0].rot == Quat::IDENTITY, "moved to {}", bodies[0].pos);
-        assert!((bodies[1].pos.y - 3.9).abs() < 0.02 && bodies[1].asleep, "the one on it at {}", bodies[1].pos);
-        bodies[0].freeze(false);
-        bodies[1].wake();
-        for _ in 0..180 {
-            solver.step(&mut bodies, &mut world, &[], DT);
-        }
-        assert!((bodies[0].pos.y - 0.5).abs() < 0.02 && bodies[1].pos.y < 1.5, "let go, at {} and {}", bodies[0].pos, bodies[1].pos);
-        assert!((bodies[0].mass() - 30.0).abs() < 1e-3);
     }
 
-    fn run(world: &mut CollisionWorld, bodies: &mut [Body], seconds: f32) {
-        let mut solver = Solver::default();
-        for _ in 0..(seconds / DT) as usize {
-            solver.step(bodies, world, &[], DT);
-        }
+    fn at(physics: &Physics, b: RigidBodyHandle) -> Vec3 {
+        physics.pose(b).map_or(Vec3::NAN, |p| p.0)
     }
 
     /// Angle between the box's axes and the nearest world axes.
-    fn tilt(b: &Body) -> f32 {
-        let up = (0..3).map(|i| (b.rot * Vec3::AXES[i]).dot(Vec3::Y).abs()).fold(0.0, f32::max);
+    fn tilt(physics: &Physics, b: RigidBodyHandle) -> f32 {
+        let rot = physics.pose(b).map_or(Quat::IDENTITY, |p| p.1);
+        let up = (0..3).map(|i| (rot * Vec3::AXES[i]).dot(Vec3::Y).abs()).fold(0.0, f32::max);
         up.min(1.0).acos()
     }
 
-    #[test]
-    fn cubes_land_and_settle() {
-        let mut world = CollisionWorld::new(floor(6, 0.5, 0.0), 1.0);
-        for (k, angles) in [(0.0, 0.0, 0.0), (0.3, 0.2, 0.1), (0.8, 0.5, -0.3), (0.1, 0.9, 0.7)].into_iter().enumerate() {
-            let rot = Quat::from_euler(EulerRot::YXZ, angles.0, angles.1, angles.2);
-            let mut bodies = [Body::new(Vec3::new(0.13, 2.0, -0.21), rot, Vec3::splat(1.0), 30.0)];
-            run(&mut world, &mut bodies, 4.0);
-            let b = &bodies[0];
-            assert!(b.asleep, "{k}: still moving: {b:?}");
-            assert!(tilt(b) < 0.02 && (b.pos.y - 0.5).abs() < 0.01, "{k}: not flat on the floor: {b:?} tilt {}", tilt(b));
-            assert!(Vec2::new(b.pos.x - 0.13, b.pos.z + 0.21).length() < 1.5, "{k}: rolled away to {}", b.pos);
-        }
+    fn still(physics: &Physics, b: RigidBodyHandle) -> bool {
+        physics.world.bodies.get(b).is_some_and(|b| b.is_sleeping() || (b.linvel().length() < 0.02 && b.angvel().length() < 0.05))
     }
 
     #[test]
-    fn sliding_cubes_slow_down_smoothly_over_seams() {
-        let mut world = CollisionWorld::new(floor(8, 0.5, 0.0), 1.0);
-        let mut solver = Solver::default();
-        for dir in [Vec3::X, Vec3::new(1.0, 0.0, 0.4).normalize(), Vec3::new(-0.3, 0.0, 1.0).normalize()] {
-            let mut bodies = [cube(Vec3::new(0.0, 0.5, 0.0), 1.0)];
-            bodies[0].vel = dir * 4.0;
-            let mut last = 4.0f32;
-            for k in 0..120 {
-                solver.step(&mut bodies, &mut world, &[], DT);
-                let b = &bodies[0];
-                let speed = Vec2::new(b.vel.x, b.vel.z).length();
-                assert!(speed <= last + 0.05, "{dir} frame {k}: sped up from {last} to {speed}");
-                assert!((b.pos.y - 0.5).abs() < 0.01 && tilt(b) < 0.02, "{dir} frame {k}: bumped: {b:?}");
-                last = speed;
-            }
-            // Friction alone: v² / (2 μ g).
-            let expect = 16.0 / (2.0 * DYNAMIC_FRICTION * GRAVITY);
-            let went = Vec2::new(bodies[0].pos.x, bodies[0].pos.z).length();
-            assert!(last < 0.05 && (went - expect).abs() < 0.25 * expect, "{dir}: slid {went} m, expected {expect}, speed {last}");
+    fn crates_land_and_settle() {
+        for (k, angles) in [(0.0, 0.0, 0.0), (0.3, 0.2, 0.1), (0.8, 0.5, -0.3), (0.1, 0.9, 0.7)].into_iter().enumerate() {
+            let mut physics = world(floor(6, 0.5, 0.0));
+            let rot = Quat::from_euler(EulerRot::YXZ, angles.0, angles.1, angles.2);
+            let b = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.13, 2.0, -0.21), rot);
+            run(&mut physics, 4.0);
+            let p = at(&physics, b);
+            assert!(still(&physics, b), "{k}: still moving at {p}");
+            assert!(tilt(&physics, b) < 0.02 && (p.y - 0.5).abs() < 0.02, "{k}: not flat on the floor: {p} tilt {}", tilt(&physics, b));
+            assert!(Vec2::new(p.x - 0.13, p.z + 0.21).length() < 1.5, "{k}: rolled away to {p}");
         }
     }
 
     #[test]
     fn stacks_stand() {
-        let mut world = CollisionWorld::new(floor(6, 1.0, 0.0), 1.0);
-        let at = |k: usize| Vec3::new(0.05 * k as f32, 0.5 + 1.001 * k as f32, -0.03 * k as f32);
-        let mut bodies: Vec<Body> = (0..4).map(|k| cube(at(k), 1.0)).collect();
-        run(&mut world, &mut bodies, 6.0);
-        for (k, b) in bodies.iter().enumerate() {
-            let start = Vec3::new(0.05 * k as f32, 0.5 + k as f32, -0.03 * k as f32);
-            assert!(b.pos.distance(start) < 0.05 && tilt(b) < 0.02, "box {k} moved from {start} to {b:?}");
-            assert!(b.asleep, "box {k} still awake");
+        let mut physics = world(floor(6, 1.0, 0.0));
+        let start = |k: usize| Vec3::new(0.05 * k as f32, 0.5 + 1.001 * k as f32, -0.03 * k as f32);
+        let bodies: Vec<RigidBodyHandle> = (0..4).map(|k| crate_at(&mut physics, start(k), 1.0)).collect();
+        run(&mut physics, 6.0);
+        for (k, &b) in bodies.iter().enumerate() {
+            let p = at(&physics, b);
+            assert!(p.distance(start(k)) < 0.06 && tilt(&physics, b) < 0.02, "box {k} moved from {} to {p}", start(k));
+            assert!(still(&physics, b), "box {k} still moving");
         }
     }
 
     #[test]
-    fn cubes_tip_off_ledges_only_past_their_middle() {
+    fn crates_tip_off_ledges_only_past_their_middle() {
         // A 2 m step down at x = 0.
         let mut tris = block(Vec3::new(-6.0, -2.0, -6.0), Vec3::new(0.0, 0.0, 6.0));
         tris.extend(floor(6, 1.0, -2.0));
-        let mut world = CollisionWorld::new(tris, 1.0);
-        let mut bodies = [cube(Vec3::new(-0.1, 0.5, 0.0), 1.0), cube(Vec3::new(0.12, 0.5, -3.0), 1.0)];
-        run(&mut world, &mut bodies, 4.0);
-        assert!(bodies[0].pos.distance(Vec3::new(-0.1, 0.5, 0.0)) < 0.02, "fell although mostly on the ledge: {:?}", bodies[0]);
-        assert!(bodies[1].pos.y < -1.4 && bodies[1].pos.x > 0.0, "didn't fall off: {:?}", bodies[1]);
-    }
-
-    /// A slope of `deg` degrees rising along x, and a cube resting on it.
-    fn slope(deg: f32) -> (CollisionWorld, Body) {
-        let (s, c) = deg.to_radians().sin_cos();
-        let p = |x: f32, z: f32| Vec3::new(x * c, x * s, z);
-        let tris = vec![[p(-6.0, -3.0), p(-6.0, 3.0), p(6.0, 3.0)], [p(-6.0, -3.0), p(6.0, 3.0), p(6.0, -3.0)]];
-        let rot = Quat::from_rotation_z(deg.to_radians());
-        let pos = rot * Vec3::new(0.0, 0.5 + 0.001, 0.0);
-        (CollisionWorld::new(tris, 1.0), Body::new(pos, rot, Vec3::splat(1.0), 30.0))
+        let mut physics = world(tris);
+        let on = crate_at(&mut physics, Vec3::new(-0.1, 0.5, 0.0), 1.0);
+        let off = crate_at(&mut physics, Vec3::new(0.12, 0.5, -3.0), 1.0);
+        run(&mut physics, 4.0);
+        assert!(at(&physics, on).distance(Vec3::new(-0.1, 0.5, 0.0)) < 0.03, "fell although mostly on the ledge: {}", at(&physics, on));
+        assert!(at(&physics, off).y < -1.4 && at(&physics, off).x > 0.0, "didn't fall off: {}", at(&physics, off));
     }
 
     #[test]
-    fn cubes_hold_on_gentle_slopes_and_slide_down_steep_ones() {
-        let (mut world, body) = slope(20.0);
-        let start = body.pos;
-        let mut bodies = [body];
-        run(&mut world, &mut bodies, 3.0);
-        assert!(bodies[0].pos.distance(start) < 0.03, "crept down a 20° slope: {start} -> {}", bodies[0].pos);
-        let (mut world, body) = slope(40.0);
-        let start = body.pos;
-        let mut bodies = [body];
-        run(&mut world, &mut bodies, 1.0);
-        assert!(bodies[0].pos.x < start.x - 1.0, "stuck on a 40° slope: {start} -> {}", bodies[0].pos);
-    }
-
-    #[test]
-    fn fast_cubes_dont_go_through_walls() {
-        // A 0.36 m wall across x = 5 on a floor.
-        let mut tris = block(Vec3::new(4.82, 0.0, -5.0), Vec3::new(5.18, 3.0, 5.0));
-        tris.extend(floor(8, 1.0, 0.0));
-        let mut world = CollisionWorld::new(tris, 1.0);
-        for size in [0.3, 1.0] {
-            let mut bodies = [cube(Vec3::new(0.0, 1.0, 0.0), size)];
-            bodies[0].vel = Vec3::new(45.0, 2.0, 0.0);
-            run(&mut world, &mut bodies, 2.0);
-            assert!(bodies[0].pos.x < 4.82, "size {size}: went through to {}", bodies[0].pos);
+    fn crates_hold_on_gentle_slopes_and_slide_down_steep_ones() {
+        for (deg, slides) in [(20.0f32, false), (40.0, true)] {
+            let (s, c) = deg.to_radians().sin_cos();
+            let p = |x: f32, z: f32| Vec3::new(x * c, x * s, z);
+            let mut physics = world(vec![[p(-6.0, -3.0), p(-6.0, 3.0), p(6.0, 3.0)], [p(-6.0, -3.0), p(6.0, 3.0), p(6.0, -3.0)]]);
+            let rot = Quat::from_rotation_z(deg.to_radians());
+            let start = rot * Vec3::new(0.0, 0.5 + 0.001, 0.0);
+            let b = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, start, rot);
+            run(&mut physics, 2.0);
+            let moved = at(&physics, b).distance(start);
+            assert_eq!(moved > 0.5, slides, "{deg}°: moved {moved} m to {}", at(&physics, b));
+            assert!(slides || moved < 0.05, "crept {moved} m down a {deg}° slope");
         }
     }
 
     #[test]
-    fn cubes_land_on_two_faced_floors() {
-        // A floor with its underside back to back with it, as in 2D mazes.
-        let mut tris = floor(6, 1.0, 0.0);
-        tris.extend(floor(6, 1.0, 0.0).into_iter().map(|[a, b, c]| [a, c, b]));
-        let mut world = CollisionWorld::new(tris, 1.0);
-        let rot = Quat::from_euler(EulerRot::YXZ, 0.4, 0.5, 0.3);
-        let mut bodies = [Body::new(Vec3::new(0.2, 1.5, 0.1), rot, Vec3::splat(1.0), 30.0)];
-        run(&mut world, &mut bodies, 4.0);
-        let b = &bodies[0];
-        assert!(b.asleep && tilt(b) < 0.02 && (b.pos.y - 0.5).abs() < 0.01, "{b:?}");
+    fn fast_crates_dont_go_through_walls() {
+        // A 0.36 m wall across x = 5 on a floor.
+        let mut tris = block(Vec3::new(4.82, 0.0, -5.0), Vec3::new(5.18, 3.0, 5.0));
+        tris.extend(floor(8, 1.0, 0.0));
+        for size in [0.3, 1.0] {
+            let mut physics = world(tris.clone());
+            let b = crate_at(&mut physics, Vec3::new(0.0, 1.0, 0.0), size);
+            physics.world.bodies[b].set_linvel(Vec3::new(45.0, 2.0, 0.0), true);
+            run(&mut physics, 2.0);
+            assert!(at(&physics, b).x < 4.82, "size {size}: went through to {}", at(&physics, b));
+        }
     }
 
     #[test]
-    fn cubes_settle_in_mazes() {
+    fn crates_land_on_two_faced_floors_and_in_mazes() {
+        // A floor with its underside back to back with it, as in 2D mazes.
+        let mut tris = floor(6, 1.0, 0.0);
+        tris.extend(floor(6, 1.0, 0.0).into_iter().map(|[a, b, c]| [a, c, b]));
+        let mut physics = world(tris);
+        let rot = Quat::from_euler(EulerRot::YXZ, 0.4, 0.5, 0.3);
+        let b = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.2, 1.5, 0.1), rot);
+        run(&mut physics, 4.0);
+        assert!(still(&physics, b) && tilt(&physics, b) < 0.02 && (at(&physics, b).y - 0.5).abs() < 0.02, "{}", at(&physics, b));
+
         use crate::build::{BuildParams, build};
         use crate::geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling, generate};
         use crate::maze::{Algorithm, Maze};
@@ -1174,16 +1101,214 @@ mod tests {
             let params = GenParams { dim: Dim::Two, tiling, honeycomb, orientation, size: [5, 1, 5], cell_size: 4.0 };
             let maze = Maze::generate(generate(&params), Algorithm::Backtracker, 0.3, 7);
             let bp = BuildParams { shrink: 0.82, wall_height: 3.0, ceiling: false, texture_size: 1.6, edge_width: 0.4 };
-            let mut world = CollisionWorld::new(build(&maze, &bp).collision, 2.0);
-            let mut bodies: Vec<Body> = maze.geo.cells.iter().take(8).enumerate().map(|(k, c)| {
+            let mut physics = world(build(&maze, &bp).collision);
+            let bodies: Vec<RigidBodyHandle> = maze.geo.cells.iter().take(8).enumerate().map(|(k, c)| {
                 let rot = Quat::from_euler(EulerRot::YXZ, k as f32, 0.3 * k as f32, 0.2);
-                Body::new(Vec3::new(c.center.x, 2.0, c.center.z), rot, Vec3::splat(0.8), 30.0)
+                physics.add(Shape::Box(Vec3::splat(0.8)), Stuff::Crate, Vec3::new(c.center.x, 2.0, c.center.z), rot)
             }).collect();
-            run(&mut world, &mut bodies, 5.0);
-            for (k, b) in bodies.iter().enumerate() {
-                assert!(b.asleep && tilt(b) < 0.02 && (b.pos.y - 0.4).abs() < 0.01, "{tiling:?} cube {k}: {b:?} tilt {}", tilt(b));
+            run(&mut physics, 5.0);
+            for (k, &b) in bodies.iter().enumerate() {
+                let p = at(&physics, b);
+                assert!(still(&physics, b) && tilt(&physics, b) < 0.02 && (p.y - 0.4).abs() < 0.02, "{tiling:?} crate {k}: {p} tilt {}", tilt(&physics, b));
             }
         }
+    }
+
+    #[test]
+    fn every_shape_comes_to_rest_on_the_floor() {
+        let shapes = [
+            Shape::Ball(0.4),
+            Shape::Capsule(0.3, 0.8),
+            Shape::Cylinder(0.4, 0.6),
+            Shape::Cone(0.4, 0.8),
+            Shape::Wedge(Vec3::new(1.0, 0.5, 2.0)),
+            Shape::Box(Vec3::new(2.0, 0.1, 0.3)),
+        ];
+        for (k, shape) in shapes.into_iter().enumerate() {
+            let mut physics = world(floor(10, 1.0, 0.0));
+            let b = physics.add(shape, Stuff::Wood, Vec3::new(0.0, 2.0, 0.0), Quat::from_rotation_x(0.2 * k as f32));
+            run(&mut physics, 8.0);
+            let p = at(&physics, b);
+            let reach = match shape {
+                Shape::Ball(r) => r,
+                _ => shape.form().1.length(),
+            };
+            assert!(p.y > 0.0 && p.y < reach + 0.05 && p.length() < 30.0, "{shape:?} at {p}");
+            // Its solid as the characters see it matches.
+            let solid = physics.solid(b, shape).expect("there");
+            assert!(solid.pos == p && (solid.mass - shape.volume() * Stuff::Wood.density()).abs() < 0.02 * solid.mass, "{shape:?}: {solid:?}");
+        }
+    }
+
+    #[test]
+    fn frozen_props_stay_where_they_are() {
+        let mut physics = world(floor(10, 2.0, 0.0));
+        let frozen = crate_at(&mut physics, Vec3::new(0.0, 3.0, 0.0), 1.0);
+        let on_it = crate_at(&mut physics, Vec3::new(0.2, 5.0, 0.1), 0.8);
+        physics.freeze(frozen, true);
+        for k in 0..180 {
+            if k == 60 {
+                physics.kick(frozen, Vec3::new(0.5, 3.0, 0.0), Vec3::X * 500.0);
+            }
+            physics.step(DT);
+        }
+        assert!(at(&physics, frozen).distance(Vec3::new(0.0, 3.0, 0.0)) < 1e-5 && physics.frozen(frozen), "moved to {}", at(&physics, frozen));
+        assert!((at(&physics, on_it).y - 3.9).abs() < 0.03, "the one on it at {}", at(&physics, on_it));
+        physics.freeze(frozen, false);
+        run(&mut physics, 3.0);
+        assert!((at(&physics, frozen).y - 0.5).abs() < 0.03 && at(&physics, on_it).y < 1.5, "let go, at {} and {}", at(&physics, frozen), at(&physics, on_it));
+    }
+
+    #[test]
+    fn props_ride_on_vehicles_and_are_shoved_out_of_their_way() {
+        let mut physics = world(floor(20, 2.0, 0.0));
+        let half = Vec3::new(0.95, 0.42, 2.05);
+        let jeep = physics.add_mover(Mover::Boxes(&[(Vec3::ZERO, half)]));
+        let mut pos = Vec3::new(0.0, 0.98, 0.0);
+        physics.place(jeep, pos, Quat::IDENTITY);
+        let on = crate_at(&mut physics, Vec3::new(0.0, 2.5, 0.0), 0.8);
+        let ahead = crate_at(&mut physics, Vec3::new(0.0, 0.42, -5.0), 0.8);
+        run(&mut physics, 1.5);
+        let top = pos.y + half.y + 0.4;
+        assert!((at(&physics, on).y - top).abs() < 0.03, "the crate on it at {}, not {top}", at(&physics, on));
+        for _ in 0..120 {
+            pos.z -= 3.0 * DT;
+            physics.move_to(jeep, pos, Quat::IDENTITY);
+            physics.step(DT);
+        }
+        let rode = at(&physics, on) - pos;
+        assert!(rode.z.abs() < 0.6 && (at(&physics, on).y - top).abs() < 0.05, "the crate on it is {rode} from its middle");
+        let nose = at(&physics, ahead).z - (pos.z - half.z);
+        assert!(nose < -0.3 && at(&physics, ahead).z < -8.0, "the crate in its way is {nose} from its nose, at {}", at(&physics, ahead));
+    }
+
+    #[test]
+    fn joints_hold_things_together() {
+        let mut physics = world(floor(20, 2.0, 0.0));
+        let settings = JointSettings::default();
+        // A crate hung from the world on a 2 m rope swings below where it's
+        // tied, no further away.
+        let hung = crate_at(&mut physics, Vec3::new(3.0, 6.0, 0.0), 0.5);
+        let ground = physics.ground;
+        let top = End { body: ground, point: Vec3::new(1.0, 6.25, 0.0), normal: Vec3::NEG_Y };
+        let tied = End { body: hung, point: Vec3::new(3.0, 6.25, 0.0), normal: Vec3::Y };
+        let rope = physics.join(Joint::Rope, tied, top, &settings).expect("roped");
+        let mut furthest = 0.0f32;
+        for _ in 0..240 {
+            physics.step(DT);
+            let (a, b) = physics.joint_ends(rope).expect("still tied");
+            furthest = furthest.max(a.distance(b));
+        }
+        assert!(furthest < 2.08 && at(&physics, hung).y > 3.5, "pulled {furthest} m from where it's tied, at {}", at(&physics, hung));
+
+        // Two crates welded: lifting one by a kick lifts the other.
+        let a = crate_at(&mut physics, Vec3::new(-5.0, 0.5, 0.0), 1.0);
+        let b = crate_at(&mut physics, Vec3::new(-6.0, 0.5, 0.0), 1.0);
+        run(&mut physics, 0.5);
+        let face = Vec3::new(-5.5, 0.5, 0.0);
+        physics.join(Joint::Weld, End { body: a, point: face, normal: Vec3::NEG_X }, End { body: b, point: face, normal: Vec3::X }, &settings);
+        physics.kick(a, Vec3::new(-5.0, 0.5, 0.0), Vec3::Y * 300.0);
+        let mut highest = 0.0f32;
+        for _ in 0..30 {
+            physics.step(DT);
+            highest = highest.max(at(&physics, b).y);
+        }
+        assert!(highest > 1.0 && (at(&physics, a) - at(&physics, b)).length() < 1.05, "the other only got to {highest}");
+
+        // A wheel on a motor, on an axle out of a frozen block's side: it
+        // turns, about that axle, and stays on it.
+        let block = crate_at(&mut physics, Vec3::new(8.0, 3.0, 0.0), 1.0);
+        physics.freeze(block, true);
+        let wheel = physics.add(Shape::Cylinder(0.5, 0.2), Stuff::Wood, Vec3::new(8.0, 3.0, 4.0), Quat::IDENTITY);
+        let rim = End { body: wheel, point: Vec3::new(8.0, 3.1, 4.0), normal: Vec3::Y };
+        let side = End { body: block, point: Vec3::new(8.0, 3.0, 0.5), normal: Vec3::Z };
+        physics.join(Joint::Motor, rim, side, &settings).expect("on its axle");
+        run(&mut physics, 2.0);
+        let w = &physics.world.bodies[wheel];
+        let spin = w.angvel();
+        assert!(spin.z.abs() > 0.8 * settings.motor_speed && Vec2::new(spin.x, spin.y).length() < 0.5, "spinning {spin}");
+        assert!(w.translation().distance(Vec3::new(8.0, 3.0, 0.6)) < 0.05, "off its axle at {}", w.translation());
+    }
+
+    fn player_at(pos: Vec3, yaw: f32) -> Player {
+        let mut p = Player::default();
+        p.pos = pos;
+        p.yaw = yaw;
+        p.mode = MoveMode::Walk;
+        p
+    }
+
+    /// The player's physics against props: one step of the player, what
+    /// that does to the props, then a step of them.
+    fn play(physics: &mut Physics, tris: Vec<[Vec3; 3]>, bodies: &[RigidBodyHandle], p: &mut Player, input: MoveInput, seconds: f32, apart: bool) {
+        let mut cw = CollisionWorld::new(tris, 1.0);
+        let settings = crate::PlayerSettings::default();
+        let me = physics.add_mover(Mover::Character { half: HALF, radius: RADIUS });
+        physics.place(me, p.pos, Quat::IDENTITY);
+        let shape = |b: RigidBodyHandle| physics_shape(physics, b);
+        let shapes: Vec<Shape> = bodies.iter().map(|&b| shape(b)).collect();
+        for _ in 0..(seconds / DT) as usize {
+            cw.boxes = bodies.iter().zip(&shapes).filter_map(|(&b, &s)| physics.solid(b, s)).collect();
+            player::step(p, &mut cw, &settings, input, DT);
+            press(physics, &p.touches, |k| bodies.get(k as usize).copied(), CHARACTER_MASS, PUSH_FORCE, DT);
+            physics.move_to(me, p.pos, Quat::IDENTITY);
+            physics.step(DT);
+            for b in bodies {
+                physics.clear_pushes(*b);
+            }
+            for (&b, &s) in bodies.iter().zip(&shapes).filter(|_| apart) {
+                let Some(solid) = physics.solid(b, s) else { continue };
+                let (ps, pb) = closest_segment_box(p.pos - Vec3::Y * HALF, p.pos + Vec3::Y * HALF, &solid);
+                assert!(ps.distance(pb) > RADIUS - 0.05, "player inside the prop: {} vs {solid:?}", p.pos);
+            }
+        }
+    }
+
+    /// The shape of a crate made by these tests (all boxes).
+    fn physics_shape(physics: &Physics, b: RigidBodyHandle) -> Shape {
+        let c = physics.world.bodies[b].colliders()[0];
+        let half = physics.world.colliders[c].shape().as_cuboid().map_or(Vec3::splat(0.5), |c| c.half_extents);
+        Shape::Box(half * 2.0)
+    }
+
+    #[test]
+    fn players_stand_on_crates_and_push_them() {
+        // Dropped onto a crate: lands on top, and it stays put.
+        let mut physics = world(floor(16, 1.0, 0.0));
+        let b = crate_at(&mut physics, Vec3::new(0.0, 0.5, 0.0), 1.0);
+        let mut p = player_at(Vec3::new(0.1, 2.5, 0.1), 0.0);
+        play(&mut physics, floor(16, 1.0, 0.0), &[b], &mut p, MoveInput::default(), 1.5, true);
+        let on_top = (p.pos.y - (1.0 + HALF + RADIUS)).abs() < 0.03;
+        assert!(p.grounded && p.ground_body == Some(0) && on_top, "{} {:?}", p.pos, p.ground_body);
+        assert!(at(&physics, b).distance(Vec3::new(0.0, 0.5, 0.0)) < 0.03, "the crate moved to {}", at(&physics, b));
+
+        // Walking into one along x pushes it along.
+        let mut physics = world(floor(16, 1.0, 0.0));
+        let b = crate_at(&mut physics, Vec3::new(1.5, 0.5, 0.0), 1.0);
+        let mut p = player_at(Vec3::new(0.0, HALF + RADIUS, 0.0), -std::f32::consts::FRAC_PI_2);
+        play(&mut physics, floor(16, 1.0, 0.0), &[b], &mut p, MoveInput { dir: Vec2::Y, ..default() }, 2.5, true);
+        let c = at(&physics, b);
+        assert!(c.x > 6.0 && c.z.abs() < 0.6 && tilt(&physics, b) < 0.1, "barely moved: {c}");
+        assert!(p.pos.x > 4.5, "the player didn't keep up: {}", p.pos);
+    }
+
+    #[test]
+    fn heavy_crates_wont_budge_and_tip_when_stood_on_their_overhang() {
+        // A 2 m crate (240 kg) is too heavy to shove far.
+        let mut physics = world(floor(10, 1.0, 0.0));
+        let b = crate_at(&mut physics, Vec3::new(1.5, 1.0, 0.0), 2.0);
+        let mut p = player_at(Vec3::new(0.0, HALF + RADIUS, 0.0), -std::f32::consts::FRAC_PI_2);
+        play(&mut physics, floor(10, 1.0, 0.0), &[b], &mut p, MoveInput { dir: Vec2::Y, ..default() }, 2.0, true);
+        assert!(at(&physics, b).x < 2.5, "shoved a heavy crate to {}", at(&physics, b));
+
+        // A crate sticking out over a step, stood on at its outer end, tips.
+        let mut tris = block(Vec3::new(-6.0, -2.0, -6.0), Vec3::new(0.0, 0.0, 6.0));
+        tris.extend(floor(6, 1.0, -2.0));
+        let mut physics = world(tris.clone());
+        let b = crate_at(&mut physics, Vec3::new(-0.3, 0.5, 0.0), 1.0);
+        let mut p = player_at(Vec3::new(0.15, 1.0 + HALF + RADIUS + 0.05, 0.0), 0.0);
+        play(&mut physics, tris, &[b], &mut p, MoveInput::default(), 2.0, false);
+        assert!(at(&physics, b).y < -0.5, "didn't tip under the player's weight: {}", at(&physics, b));
     }
 
     #[test]
@@ -1199,78 +1324,4 @@ mod tests {
         }
     }
 
-    fn player_at(pos: Vec3, yaw: f32) -> Player {
-        let mut p = Player::default();
-        p.pos = pos;
-        p.yaw = yaw;
-        p.mode = MoveMode::Walk;
-        p
-    }
-
-    /// The player's physics against cubes: one step of the player, what
-    /// that does to the cubes, then a step of the cubes.
-    fn play(
-        world: &mut CollisionWorld,
-        bodies: &mut [Body],
-        p: &mut Player,
-        input: MoveInput,
-        seconds: f32,
-        mut check: impl FnMut(&Player, &[Body]),
-    ) {
-        let settings = crate::PlayerSettings::default();
-        let mut solver = Solver::default();
-        for _ in 0..(seconds / DT) as usize {
-            world.boxes = bodies.iter().map(Body::obb).collect();
-            player::step(p, world, &settings, input, DT);
-            press(bodies, &p.touches, |k| Some(k as usize), CHARACTER_MASS, PUSH_FORCE, DT);
-            let ch = Character { pos: p.pos, half: HALF, radius: RADIUS, vel: p.vel };
-            solver.step(bodies, world, &[ch], DT);
-            check(p, bodies);
-        }
-    }
-
-    #[test]
-    fn players_stand_on_cubes_and_push_them() {
-        let mut world = CollisionWorld::new(floor(16, 1.0, 0.0), 1.0);
-        // Dropped onto a cube: lands on top.
-        let mut bodies = [cube(Vec3::new(0.0, 0.5, 0.0), 1.0)];
-        let mut p = player_at(Vec3::new(0.1, 2.5, 0.1), 0.0);
-        play(&mut world, &mut bodies, &mut p, MoveInput::default(), 1.5, |_, _| {});
-        let on_top = (p.pos.y - (1.0 + HALF + RADIUS)).abs() < 0.02;
-        assert!(p.grounded && p.ground_body == Some(0) && on_top, "{:?} {:?}", p.pos, p.ground_body);
-        assert!(bodies[0].pos.distance(Vec3::new(0.0, 0.5, 0.0)) < 0.02, "the cube moved: {:?}", bodies[0]);
-
-        // Walking into one along x pushes it along.
-        let mut bodies = [cube(Vec3::new(1.5, 0.5, 0.0), 1.0)];
-        let mut p = player_at(Vec3::new(0.0, HALF + RADIUS, 0.0), -std::f32::consts::FRAC_PI_2);
-        let walk = MoveInput { dir: Vec2::Y, ..default() };
-        play(&mut world, &mut bodies, &mut p, walk, 2.5, |p, bodies| {
-            let b = bodies[0].obb();
-            let (ps, pb) = closest_segment_box(p.pos - Vec3::Y * HALF, p.pos + Vec3::Y * HALF, &b);
-            assert!(ps.distance(pb) > RADIUS - 0.05, "player inside the cube: {} vs {:?}", p.pos, b);
-        });
-        let b = &bodies[0];
-        assert!(b.pos.x > 7.0 && b.pos.z.abs() < 0.5 && tilt(b) < 0.05, "barely moved: {b:?}");
-        assert!(p.pos.x > 5.5, "the player didn't keep up: {}", p.pos);
-    }
-
-    #[test]
-    fn heavy_cubes_wont_budge_and_tip_when_stood_on_their_overhang() {
-        // A 2 m cube (240 kg) is too heavy to shove far.
-        let mut world = CollisionWorld::new(floor(10, 1.0, 0.0), 1.0);
-        let mut bodies = [cube(Vec3::new(1.5, 1.0, 0.0), 2.0)];
-        let mut p = player_at(Vec3::new(0.0, HALF + RADIUS, 0.0), -std::f32::consts::FRAC_PI_2);
-        play(&mut world, &mut bodies, &mut p, MoveInput { dir: Vec2::Y, ..default() }, 2.0, |_, _| {});
-        let light = PUSH_FORCE > DYNAMIC_FRICTION * GRAVITY / bodies[0].inv_mass;
-        assert!(light || bodies[0].pos.x < 2.5, "shoved a heavy cube to {}", bodies[0].pos);
-
-        // A cube sticking out over a step, stood on at its outer end, tips.
-        let mut tris = block(Vec3::new(-6.0, -2.0, -6.0), Vec3::new(0.0, 0.0, 6.0));
-        tris.extend(floor(6, 1.0, -2.0));
-        let mut world = CollisionWorld::new(tris, 1.0);
-        let mut bodies = [cube(Vec3::new(-0.3, 0.5, 0.0), 1.0)];
-        let mut p = player_at(Vec3::new(0.15, 1.0 + HALF + RADIUS + 0.05, 0.0), 0.0);
-        play(&mut world, &mut bodies, &mut p, MoveInput::default(), 2.0, |_, _| {});
-        assert!(bodies[0].pos.y < -0.5, "didn't tip under the player's weight: {:?}", bodies[0]);
-    }
 }

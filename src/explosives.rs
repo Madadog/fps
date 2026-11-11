@@ -12,7 +12,7 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::{CollisionWorld, closest_segment_box, closest_segments};
 use crate::combat::{Arsenal, Combat, Weapon};
-use crate::cubes::Cubes;
+use crate::props::Props;
 use crate::effects::{Burst, Effects};
 use crate::enemies::{Creature, CreatureAssets, Hitbox, Side, Who, first_hit};
 use crate::javelin::Owner;
@@ -233,7 +233,7 @@ pub fn fly(
     mut world: ResMut<CollisionWorld>,
     mut blasts: ResMut<Blasts>,
     mut effects: ResMut<Effects>,
-    mut cubes: ResMut<Cubes>,
+    mut cubes: ResMut<Props>,
     mut sfx: ResMut<Sfx>,
     creatures: Query<(Entity, &Creature)>,
     mut shells: Query<(Entity, &mut Shell, &mut Transform)>,
@@ -356,7 +356,7 @@ pub fn detonate(
     mut player: ResMut<Player>,
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
-    mut cubes: ResMut<Cubes>,
+    mut cubes: ResMut<Props>,
     mut sfx: ResMut<Sfx>,
     creature_assets: Option<Res<CreatureAssets>>,
     mut creatures: Query<(Entity, &mut Creature)>,
@@ -410,7 +410,7 @@ pub fn detonate(
                 }
             }
         }
-        // Cubes: knocked where the blast is nearest them, the light ones
+        // Props: knocked where the blast is nearest them, the light ones
         // flying.
         for k in 0..cubes.count().min(world.boxes.len()) {
             let obb = world.boxes[k];

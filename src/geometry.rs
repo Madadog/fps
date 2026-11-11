@@ -71,7 +71,7 @@ impl Tiling {
 
     fn prism_name(self) -> &'static str {
         match self {
-            Tiling::Square => "Cubes",
+            Tiling::Square => "Props",
             Tiling::Hexagonal => "Hexagonal prisms",
             Tiling::Triangular => "Triangular prisms",
             Tiling::TruncatedSquare => "Octagonal + cube prisms",

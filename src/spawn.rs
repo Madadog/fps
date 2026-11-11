@@ -10,15 +10,21 @@
 //! walked over. Asked for several at once, they're spread over the ground
 //! round where the crosshair points, a little apart. Spawned things go with
 //! the world, or with the menu's "Remove" button.
+//!
+//! The physics tools: shapes (boxes, balls, capsules, cylinders, cones,
+//! ramps, planks, wheels) of whatever size and stuff, and joints. With a
+//! joint picked, right click the first thing, then the second, or the world
+//! (a wall, the floor), to hold them together that way ([`Joint`]); with
+//! "Unjoin", right click a thing to take its joints off.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
-use crate::collision::{CollisionWorld, Obb, closest_segment_box, depenetrate};
+use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate};
 use crate::combat::Weapon;
-use crate::cubes::{self, CubeAssets, PhysicsSet};
+use crate::props::{self, Join, PhysicsSet, PropAssets, Props};
 use crate::enemies::{self, Brain, CreatureAssets, CreatureRng, EnemySettings, SEGMENT, Side, Species};
-use crate::physics;
+use crate::physics::{self, End, Joint, JointSettings, Shape, Stuff};
 use crate::pickups::{self, FLOAT, Loot, PickupAssets};
 use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::vehicles::{self, Kind, Vehicle, VehicleAssets};
@@ -31,6 +37,37 @@ const REPEAT: f32 = 4.0;
 /// The most spawned at once.
 pub const MOST: u32 = 50;
 
+/// The physics tools' shapes (their sizes are settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropKind {
+    Box,
+    Ball,
+    Capsule,
+    Cylinder,
+    Cone,
+    Ramp,
+    Plank,
+    Wheel,
+}
+
+impl PropKind {
+    pub const ALL: [PropKind; 8] =
+        [PropKind::Box, PropKind::Ball, PropKind::Capsule, PropKind::Cylinder, PropKind::Cone, PropKind::Ramp, PropKind::Plank, PropKind::Wheel];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PropKind::Box => "Box",
+            PropKind::Ball => "Ball",
+            PropKind::Capsule => "Capsule",
+            PropKind::Cylinder => "Cylinder",
+            PropKind::Cone => "Cone",
+            PropKind::Ramp => "Ramp",
+            PropKind::Plank => "Plank",
+            PropKind::Wheel => "Wheel",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spawnable {
     Cube,
@@ -38,10 +75,15 @@ pub enum Spawnable {
     Vehicle(Kind),
     /// A weapon, a box of ammunition or of health, to pick up.
     Loot(Loot),
+    /// A physics shape.
+    Prop(PropKind),
+    /// A joint tool, and the one that takes them off.
+    Joint(Joint),
+    Unjoin,
 }
 
 impl Spawnable {
-    pub const COUNT: usize = 1 + Species::COUNT + 4 + Loot::EVERY.len();
+    pub const COUNT: usize = 1 + Species::COUNT + 4 + Loot::EVERY.len() + PropKind::ALL.len() + Joint::ALL.len() + 1;
     /// In the order of the number keys (for the first nine).
     pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
@@ -76,6 +118,22 @@ impl Spawnable {
         Spawnable::Loot(Loot::EVERY[3]),
         Spawnable::Loot(Loot::EVERY[4]),
         Spawnable::Loot(Loot::EVERY[5]),
+        Spawnable::Prop(PropKind::Box),
+        Spawnable::Prop(PropKind::Ball),
+        Spawnable::Prop(PropKind::Capsule),
+        Spawnable::Prop(PropKind::Cylinder),
+        Spawnable::Prop(PropKind::Cone),
+        Spawnable::Prop(PropKind::Ramp),
+        Spawnable::Prop(PropKind::Plank),
+        Spawnable::Prop(PropKind::Wheel),
+        Spawnable::Joint(Joint::Weld),
+        Spawnable::Joint(Joint::Hinge),
+        Spawnable::Joint(Joint::Motor),
+        Spawnable::Joint(Joint::Ball),
+        Spawnable::Joint(Joint::Slider),
+        Spawnable::Joint(Joint::Rope),
+        Spawnable::Joint(Joint::Spring),
+        Spawnable::Unjoin,
     ];
 
     /// Where it is in [`Spawnable::ALL`].
@@ -89,6 +147,9 @@ impl Spawnable {
             Spawnable::Creature(species) => species.name(),
             Spawnable::Vehicle(kind) => kind.name(),
             Spawnable::Loot(loot) => loot.name(),
+            Spawnable::Prop(kind) => kind.name(),
+            Spawnable::Joint(joint) => joint.name(),
+            Spawnable::Unjoin => "Unjoin",
         }
     }
 
@@ -103,13 +164,30 @@ impl Spawnable {
             Spawnable::Loot(Loot::Weapon(_)) => "walk over it to carry it from then on, with a box of what it shoots",
             Spawnable::Loot(Loot::Health) => "walk over it for 25 health",
             Spawnable::Loot(Loot::Ammo(_)) => "a box of it: walk over it to pick it up",
+            Spawnable::Prop(PropKind::Box) => "a box of the size and stuff below",
+            Spawnable::Prop(PropKind::Ball) => "a ball: it rolls",
+            Spawnable::Prop(PropKind::Capsule) => "a pill shape",
+            Spawnable::Prop(PropKind::Cylinder) => "a drum, standing up",
+            Spawnable::Prop(PropKind::Cone) => "a cone, its point up",
+            Spawnable::Prop(PropKind::Ramp) => "a ramp, rising away from you: drive up it",
+            Spawnable::Prop(PropKind::Plank) => "a long thin board (the length below), to bridge gaps and build with",
+            Spawnable::Prop(PropKind::Wheel) => "a wheel on its edge: a hinge or motor joins it to something by its face",
+            Spawnable::Joint(joint) => joint.about(),
+            Spawnable::Unjoin => "right click a thing to take off every joint holding it",
         }
     }
 
+    /// A tool that does something to what's there, rather than put
+    /// something down.
+    pub fn tool(self) -> bool {
+        matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin)
+    }
+
     /// How far apart to put several at once (m).
-    fn spacing(self, cube_size: f32) -> f32 {
+    fn spacing(self, shape: Shape) -> f32 {
         match self {
-            Spawnable::Cube => cube_size + 0.3,
+            Spawnable::Cube | Spawnable::Prop(_) => shape.size() + 0.3,
+            Spawnable::Joint(_) | Spawnable::Unjoin => 1.0,
             Spawnable::Creature(Species::Centipede) => 2.4,
             Spawnable::Creature(Species::Brute) => 2.0,
             Spawnable::Creature(_) => 1.4,
@@ -160,6 +238,19 @@ pub struct SpawnSettings {
     pub length: usize,
     /// How many to spawn at once.
     pub count: u32,
+    /// The physics tools' shapes: what they're made of, the size of a box or
+    /// a ramp, the radius of what's round, and the length of a capsule,
+    /// cylinder, cone or plank.
+    pub stuff: Stuff,
+    pub size: Vec3,
+    pub radius: f32,
+    pub long: f32,
+    /// How joints are made; the first thing picked for one (where on it, and
+    /// the way out of it there, in its own frame).
+    pub joints: JointSettings,
+    pub first: Option<(Entity, Vec3, Vec3)>,
+    /// The menu shows the physics tools.
+    pub physics_page: bool,
     /// Spawn this now (set by the menu).
     pub request: Option<Spawnable>,
     /// Remove everything spawned (set by the menu).
@@ -182,6 +273,13 @@ impl Default for SpawnSettings {
             weapon: Weapon::Empty,
             length: enemies::LENGTH,
             count: 1,
+            stuff: Stuff::Wood,
+            size: Vec3::ONE,
+            radius: 0.4,
+            long: 1.0,
+            joints: JointSettings::default(),
+            first: None,
+            physics_page: false,
             request: None,
             clear: false,
             hover: None,
@@ -189,6 +287,37 @@ impl Default for SpawnSettings {
             counts: [0; Spawnable::COUNT],
         }
     }
+}
+
+impl SpawnSettings {
+    /// The shape `kind` comes in (a crate, or one of the physics tools').
+    pub fn shape(&self, kind: Spawnable) -> Shape {
+        let (r, long) = (self.radius, self.long);
+        match kind {
+            Spawnable::Cube => Shape::Box(Vec3::splat(self.cube_size)),
+            Spawnable::Prop(PropKind::Box) => Shape::Box(self.size),
+            Spawnable::Prop(PropKind::Ball) => Shape::Ball(r),
+            Spawnable::Prop(PropKind::Capsule) => Shape::Capsule(r, long),
+            Spawnable::Prop(PropKind::Cylinder) => Shape::Cylinder(r, long),
+            Spawnable::Prop(PropKind::Cone) => Shape::Cone(r, long),
+            Spawnable::Prop(PropKind::Ramp) => Shape::Wedge(self.size),
+            Spawnable::Prop(PropKind::Plank) => Shape::Box(Vec3::new(0.3, 0.06, long)),
+            Spawnable::Prop(PropKind::Wheel) => Shape::Cylinder(r, (r * 0.45).clamp(0.08, 0.5)),
+            _ => Shape::Box(Vec3::ONE),
+        }
+    }
+
+    /// What the shape `kind` is made of.
+    pub fn stuff(&self, kind: Spawnable) -> Stuff {
+        if kind == Spawnable::Cube { Stuff::Crate } else { self.stuff }
+    }
+}
+
+/// How `kind` is turned when put down facing `yaw`: square to the view (a
+/// wheel on its edge, its axle across the view).
+fn turned(kind: Spawnable, yaw: f32) -> Quat {
+    let rot = Quat::from_rotation_y(yaw);
+    if kind == Spawnable::Prop(PropKind::Wheel) { rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) } else { rot }
 }
 
 /// Put there from the spawn menu.
@@ -243,6 +372,13 @@ fn keys(
         && mouse.pressed(MouseButton::Right)
         && cursor.grab_mode != CursorGrabMode::None
         && !player_settings.weapon.uses_right_click();
+    // The tools act once a click.
+    if settings.chosen.tool() {
+        if held && mouse.just_pressed(MouseButton::Right) {
+            settings.request = Some(settings.chosen);
+        }
+        return;
+    }
     if !held {
         // The next click spawns at once.
         *wait = 0.0;
@@ -273,7 +409,7 @@ pub fn aim(world: &mut CollisionWorld, player: &Player) -> (Vec3, Vec3) {
 /// there's no room.
 pub fn place(
     kind: Spawnable,
-    cube_size: f32,
+    shape: Shape,
     (point, normal): (Vec3, Vec3),
     world: &mut CollisionWorld,
     player: &Player,
@@ -312,14 +448,15 @@ pub fn place(
             let floor = if normal.y > 0.5 { point } else { point + normal * 0.45 - Vec3::Y * FLOAT };
             tries(floor, 0.3).find_map(|pos| current.is_open_space(pos + Vec3::Y * FLOAT, world).then_some((pos, Quat::IDENTITY)))
         }
-        Spawnable::Cube => {
-            // Square to the view.
-            let rot = Quat::from_rotation_y(player.yaw);
-            let half = Vec3::splat(cube_size / 2.0);
+        Spawnable::Joint(_) | Spawnable::Unjoin => None,
+        Spawnable::Cube | Spawnable::Prop(_) => {
+            // Square to the view, clear of everything by its bounding box.
+            let rot = turned(kind, player.yaw);
+            let half = shape.form().1;
             let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
             let base = point + normal * (reach + 0.02);
-            tries(base, 0.25 * cube_size).find_map(|pos| {
-                let obb = Obb { pos, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0 };
+            tries(base, 0.25 * shape.size()).find_map(|pos| {
+                let obb = Obb { pos, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid };
                 let (ps, pb) = closest_segment_box(p0, p1, &obb);
                 let clear = player.mode == MoveMode::Noclip || ps.distance(pb) > RADIUS + 0.05;
                 (clear && current.is_open_space(pos, world) && !physics::overlaps(world, &obb, &mut scratch)).then_some((pos, rot))
@@ -360,7 +497,7 @@ fn slots(n: usize) -> Vec<(i32, i32)> {
 /// within sight of the first.
 pub fn layout(
     kind: Spawnable,
-    cube_size: f32,
+    shape: Shape,
     count: u32,
     world: &mut CollisionWorld,
     player: &Player,
@@ -370,7 +507,7 @@ pub fn layout(
     let dir = player.sight().1;
     let in_air = normal == -dir;
     let count = count.clamp(1, MOST) as usize;
-    let gap = kind.spacing(cube_size);
+    let gap = kind.spacing(shape);
     let across = normal.cross(dir).normalize_or(normal.any_orthonormal_vector());
     let along = across.cross(normal);
     let mut placed: Vec<(Vec3, Quat)> = Vec::with_capacity(count);
@@ -396,7 +533,7 @@ pub fn layout(
                 continue;
             }
         }
-        let Some(spot) = place(kind, cube_size, target, world, player, current) else { continue };
+        let Some(spot) = place(kind, shape, target, world, player, current) else { continue };
         if placed.iter().all(|(q, _)| q.distance(spot.0) > gap * 0.8) {
             placed.push(spot);
         }
@@ -412,12 +549,13 @@ fn spawn(
     mut world: ResMut<CollisionWorld>,
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
-    cube_assets: Option<Res<CubeAssets>>,
+    (prop_assets, mut props, mut meshes): (Option<Res<PropAssets>>, ResMut<Props>, ResMut<Assets<Mesh>>),
     (creature_assets, pickup_assets): (Option<Res<CreatureAssets>>, Option<Res<PickupAssets>>),
     enemy_settings: Res<EnemySettings>,
     mut rng: ResMut<CreatureRng>,
     vehicle_assets: Option<Res<VehicleAssets>>,
     spawned: Query<(Entity, &Spawned)>,
+    bodies: Query<&props::Prop>,
 ) {
     let mut counts = [0; Spawnable::COUNT];
     for (_, s) in &spawned {
@@ -435,13 +573,22 @@ fn spawn(
             commands.entity(e).despawn();
         }
     }
+    // The first thing for a joint went, or another tool was picked.
+    if settings.first.is_some_and(|(e, ..)| bodies.get(e).is_err() || !matches!(settings.chosen, Spawnable::Joint(_))) {
+        settings.first = None;
+    }
     let Some(kind) = settings.request.take() else { return };
-    let (Some(current), Some(cube_assets), Some(creature_assets), Some(pickup_assets)) =
-        (current, cube_assets, creature_assets, pickup_assets)
+    if kind.tool() {
+        settings.note = Some((use_tool(kind, &mut settings, &mut world, &player, &mut props, &bodies), 3.0));
+        return;
+    }
+    let (Some(current), Some(prop_assets), Some(creature_assets), Some(pickup_assets)) =
+        (current, prop_assets, creature_assets, pickup_assets)
     else {
         return;
     };
-    let spots = layout(kind, settings.cube_size, settings.count, &mut world, &player, &current);
+    let shape = settings.shape(kind);
+    let spots = layout(kind, shape, settings.count, &mut world, &player, &current);
     settings.note = match spots.len() as u32 {
         0 => Some(("No room there".to_string(), 2.0)),
         n if n < settings.count => Some((format!("Room for only {n} there"), 2.0)),
@@ -453,7 +600,9 @@ fn spawn(
                 let Some(assets) = &vehicle_assets else { return };
                 vehicles::spawn(&mut commands, assets, Vehicle::new(vehicle, pos, rot), &mut rng.0)
             }
-            Spawnable::Cube => cubes::spawn(&mut commands, &cube_assets, pos, rot, settings.cube_size),
+            Spawnable::Cube | Spawnable::Prop(_) => {
+                props::spawn(&mut commands, &prop_assets, &mut meshes, &mut props, shape, settings.stuff(kind), pos, rot)
+            }
             Spawnable::Loot(loot) => pickups::spawn(&mut commands, &pickup_assets, loot, pos, false),
             Spawnable::Creature(species) => {
                 // Allies are as they are; the settings toughen enemies.
@@ -462,12 +611,84 @@ fn spawn(
                 let brain = brain.with_weapon(settings.weapon).with_length(settings.length);
                 enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
             }
+            Spawnable::Joint(_) | Spawnable::Unjoin => return,
         };
         commands.entity(entity).insert(Spawned(kind));
     }
 }
 
-/// While the menu is open: a wireframe of what would appear and where.
+/// What the crosshair is on: the prop (if it's one), the point and the way
+/// out of the surface there (facing the eye). None if nothing's in reach.
+fn pointed(world: &mut CollisionWorld, player: &Player, props: &Props) -> Option<(Option<Entity>, Vec3, Vec3, bool)> {
+    let (eye, dir) = player.sight();
+    let hit = world.ray(eye, eye + dir * REACH)?;
+    let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+    let prop = hit.body.and_then(|k| props.entity(k));
+    let vehicle = hit.body.is_some() && prop.is_none();
+    Some((prop, eye + dir * (REACH * hit.t), normal, vehicle))
+}
+
+/// A joint tool or "Unjoin" used on what the crosshair's on: what to say
+/// about it.
+fn use_tool(
+    kind: Spawnable,
+    settings: &mut SpawnSettings,
+    world: &mut CollisionWorld,
+    player: &Player,
+    props: &mut Props,
+    bodies: &Query<&props::Prop>,
+) -> String {
+    let Some((prop, point, normal, vehicle)) = pointed(world, player, props) else { return "Nothing there".to_string() };
+    if vehicle {
+        return "Vehicles can't be joined".to_string();
+    }
+    let body = |e: Entity| bodies.get(e).ok().map(|p| p.body);
+    let Spawnable::Joint(joint) = kind else {
+        // Unjoin.
+        let Some(e) = prop else { return "Right click a thing to unjoin it".to_string() };
+        let held: Vec<_> = props.joins.iter().filter(|j| j.a == e || j.b == Some(e)).map(|j| j.handle).collect();
+        for h in &held {
+            props.physics.world.remove_impulse_joint(*h);
+        }
+        props.joins.retain(|j| !held.contains(&j.handle));
+        return format!("{} joint{} taken off", held.len(), if held.len() == 1 { "" } else { "s" });
+    };
+    match settings.first.take() {
+        None => {
+            let Some((e, h)) = prop.and_then(|e| body(e).map(|h| (e, h))) else {
+                return format!("{}: right click a thing first, then what to join it to", joint.name());
+            };
+            let Some((pos, rot)) = props.physics.pose(h) else { return String::new() };
+            settings.first = Some((e, rot.inverse() * (point - pos), rot.inverse() * normal));
+            format!("{}: now right click what to join it to (or the world)", joint.name())
+        }
+        Some((first, at, out)) => {
+            let Some(a) = body(first) else { return "It's gone".to_string() };
+            let Some((pos, rot)) = props.physics.pose(a) else { return String::new() };
+            let start = End { body: a, point: pos + rot * at, normal: rot * out };
+            let (b, other) = match prop {
+                Some(e) if e == first => {
+                    settings.first = Some((first, at, out));
+                    return "Pick something else to join it to".to_string();
+                }
+                Some(e) => (body(e).unwrap_or(props.physics.ground), Some(e)),
+                None => (props.physics.ground, None),
+            };
+            let end = End { body: b, point, normal };
+            match props.physics.join(joint, start, end, &settings.joints) {
+                Some(handle) => {
+                    props.joins.push(Join { handle, kind: joint, a: first, b: other });
+                    format!("{} made", joint.name())
+                }
+                None => "Can't join those".to_string(),
+            }
+        }
+    }
+}
+
+/// While the menu is open: a wireframe of what would appear and where. With
+/// a joint tool, a line from the first thing picked to the crosshair.
+#[allow(clippy::too_many_arguments)]
 fn preview(
     mut gizmos: Gizmos,
     game: Res<GameState>,
@@ -475,14 +696,27 @@ fn preview(
     mut world: ResMut<CollisionWorld>,
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
+    props: Res<Props>,
+    bodies: Query<&props::Prop>,
 ) {
     let Some(current) = current else { return };
-    if !game.spawn_menu || !game.playing() {
+    if !game.playing() {
         return;
     }
     let kind = settings.hover.unwrap_or(settings.chosen);
     let good = Color::srgb(0.35, 1.0, 0.45);
-    let spots = layout(kind, settings.cube_size, settings.count, &mut world, &player, &current);
+    if let Some((first, at, _)) = settings.first
+        && let Some((pos, rot)) = bodies.get(first).ok().and_then(|p| props.physics.pose(p.body))
+    {
+        let to = pointed(&mut world, &player, &props).map_or(player.sight().0 + player.sight().1 * 5.0, |p| p.1);
+        gizmos.line(pos + rot * at, to, Color::srgb(1.0, 0.85, 0.3));
+        gizmos.sphere(Isometry3d::from_translation(pos + rot * at), 0.06, Color::srgb(1.0, 0.85, 0.3));
+    }
+    if !game.spawn_menu || kind.tool() {
+        return;
+    }
+    let shape = settings.shape(kind);
+    let spots = layout(kind, shape, settings.count, &mut world, &player, &current);
     if spots.is_empty() {
         let target = aim(&mut world, &player);
         gizmos.cross(Isometry3d::from_translation(target.0), 0.3, Color::srgb(1.0, 0.35, 0.3));
@@ -494,9 +728,14 @@ fn preview(
                     gizmos.cube(Transform { translation: b.pos, rotation: b.rot, scale: b.half * 2.0 }, good);
                 }
             }
-            Spawnable::Cube => {
-                gizmos.cube(Transform { translation: pos, rotation: rot, scale: Vec3::splat(settings.cube_size) }, good);
-            }
+            Spawnable::Cube | Spawnable::Prop(_) => match shape {
+                Shape::Ball(r) => {
+                    gizmos.sphere(Isometry3d::from_translation(pos), r, good);
+                }
+                _ => {
+                    gizmos.cube(Transform { translation: pos, rotation: rot, scale: shape.form().1 * 2.0 }, good);
+                }
+            },
             Spawnable::Loot(_) => {
                 let at = pos + Vec3::Y * FLOAT;
                 let facing = Quat::from_rotation_y(player.yaw);
@@ -522,6 +761,7 @@ fn preview(
                     }
                 }
             }
+            Spawnable::Joint(_) | Spawnable::Unjoin => {}
         }
     }
 }

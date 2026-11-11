@@ -57,7 +57,7 @@ impl Plugin for ModelPlugin {
                     (animate_gun, animate_javelin, animate_arm, animate_avatar).chain(),
                 )
                     .chain()
-                    .after(crate::cubes::PhysicsSet)
+                    .after(crate::props::PhysicsSet)
                     .after(WeaponSet),
             );
     }

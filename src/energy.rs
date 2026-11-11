@@ -17,7 +17,7 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
-use crate::cubes::Cubes;
+use crate::props::Props;
 use crate::effects::{Effects, Struck};
 use crate::enemies::{BALLS, Creature, CreatureAssets, Hitbox, Side, Species, Who, first_hit};
 use crate::javelin::Owner;
@@ -316,7 +316,7 @@ pub fn fly(
     mut energy: ResMut<PlayerEnergy>,
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
-    mut cubes: ResMut<Cubes>,
+    mut cubes: ResMut<Props>,
     mut sfx: ResMut<Sfx>,
     creature_assets: Option<Res<CreatureAssets>>,
     mut balls: Query<(Entity, &mut Ball)>,

@@ -29,7 +29,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
-use crate::cubes::{Cubes, PhysicsSet};
+use crate::props::{Props, PhysicsSet};
 use crate::effects::{Effects, Struck};
 use crate::enemies::{self, Creature, CreatureAssets, CreatureSet, Hitbox, Side, Who, first_hit};
 use crate::energy;
@@ -546,7 +546,7 @@ fn switch_weapon(
 #[allow(clippy::too_many_arguments)]
 pub fn shoot(
     world: &mut CollisionWorld,
-    cubes: &mut Cubes,
+    cubes: &mut Props,
     effects: &mut Effects,
     boxes: &[Hitbox],
     side: (Side, Who),
@@ -569,7 +569,7 @@ pub fn shoot(
 
 /// A shot going along `dir` hit the world (or a cube, or a vehicle) at
 /// `end`: a cube is knocked for `damage`; a hole and sparks are left.
-fn strike_wall(cubes: &mut Cubes, effects: &mut Effects, end: Vec3, dir: Vec3, wall: crate::collision::Hit, damage: f32) {
+fn strike_wall(cubes: &mut Props, effects: &mut Effects, end: Vec3, dir: Vec3, wall: crate::collision::Hit, damage: f32) {
     // The side seen (a 2D maze's floor is two-faced).
     let normal = if wall.normal.dot(dir) > 0.0 { -wall.normal } else { wall.normal };
     if let Some(cube) = wall.body {
@@ -578,7 +578,7 @@ fn strike_wall(cubes: &mut Cubes, effects: &mut Effects, end: Vec3, dir: Vec3, w
     // A vehicle (boxes after the cubes'): sparks off it, no hole (it
     // may drive off).
     let vehicle = wall.body.is_some_and(|k| k as usize >= cubes.count());
-    let struck = wall.body.filter(|_| !vehicle).map_or(Struck::Wall, Struck::Cube);
+    let struck = wall.body.filter(|_| !vehicle).map_or(Struck::Wall, Struck::Prop);
     effects.impact(end, normal, dir, struck, !vehicle);
 }
 
@@ -587,7 +587,7 @@ fn strike_wall(cubes: &mut Cubes, effects: &mut Effects, end: Vec3, dir: Vec3, w
 #[allow(clippy::too_many_arguments)]
 pub fn shoot_through(
     world: &mut CollisionWorld,
-    cubes: &mut Cubes,
+    cubes: &mut Props,
     effects: &mut Effects,
     boxes: &[Hitbox],
     (side, by): (Side, Who),
@@ -694,7 +694,7 @@ fn fire(
     (mut combat, mut arsenal): (ResMut<Combat>, ResMut<Arsenal>),
     mut world: ResMut<CollisionWorld>,
     creature_assets: Option<Res<CreatureAssets>>,
-    mut cubes: ResMut<Cubes>,
+    mut cubes: ResMut<Props>,
     mut effects: ResMut<Effects>,
     mut sfx: ResMut<Sfx>,
     mut creatures: Query<(Entity, &mut Creature)>,
@@ -958,7 +958,7 @@ mod tests {
         let walker = |k, at: Vec3| body(k, at - Vec3::Y * 0.55, at + Vec3::Y * 0.55, 0.45);
         let fly = body(2, Vec3::new(3.0, 1.5, 0.2), Vec3::new(3.0, 1.5, 0.2), 0.5);
         let boxes = [walker(1, Vec3::new(8.0, 1.0, 0.0)), fly, walker(3, Vec3::new(2.0, 1.0, 3.0))];
-        let (mut cubes, mut effects) = (Cubes::default(), Effects::default());
+        let (mut cubes, mut effects) = (Props::default(), Effects::default());
         // The railgun's shot goes on through them all, as far as the wall.
         let line = [walker(1, Vec3::new(2.0, 1.0, 0.0)), walker(2, Vec3::new(4.0, 1.0, 0.2)), walker(3, Vec3::new(8.0, 1.0, 0.0))];
         let (end, hits) = shoot_through(&mut world, &mut cubes, &mut effects, &line, (Side::Ally, Who::Player), from, Vec3::X, 100.0);

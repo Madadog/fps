@@ -54,7 +54,7 @@ use bevy::render::render_resource::TextureFormat;
 
 use crate::collision::{CollisionWorld, closest_segments};
 use crate::combat::{self, Combat, Weapon};
-use crate::cubes::Cubes;
+use crate::props::Props;
 use crate::effects::{Effects, Struck};
 use crate::energy::{self, Ball, EnergyAssets, Reserve};
 use crate::explosives::{self, Blast, Blasts, ShellAssets, ShellKind};
@@ -2687,7 +2687,7 @@ fn attack(
     mut player: ResMut<Player>,
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
-    mut cubes: ResMut<Cubes>,
+    mut cubes: ResMut<Props>,
     (assets, settings): (Res<CreatureAssets>, Res<EnemySettings>),
     (look, energy_assets, shell_assets): (Option<Res<JavelinLook>>, Option<Res<EnergyAssets>>, Option<Res<ShellAssets>>),
     (mut blasts, mut sfx, mut rng): (ResMut<Blasts>, ResMut<Sfx>, ResMut<CreatureRng>),

@@ -18,7 +18,7 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
-use crate::cubes::{self, Cubes};
+use crate::props::{self, Props};
 use crate::effects::{EffectGizmos, Effects, Struck};
 use crate::enemies::{Creature, CreatureAssets, Hitbox, Side, Who};
 use crate::models::JavelinLook;
@@ -261,7 +261,7 @@ pub struct Strike<'w, 's> {
     look: Option<Res<'w, JavelinLook>>,
     combat: ResMut<'w, Combat>,
     effects: ResMut<'w, Effects>,
-    cubes: ResMut<'w, Cubes>,
+    cubes: ResMut<'w, Props>,
     sfx: ResMut<'w, Sfx>,
     creature_assets: Option<Res<'w, CreatureAssets>>,
     creatures: Query<'w, 's, (Entity, &'static mut Creature)>,
@@ -314,7 +314,7 @@ impl Strike<'_, '_> {
     /// `tip` (facing `normal`): the world, or a cube, which it knocks and
     /// stays in.
     fn stick(&mut self, world: &CollisionWorld, tip: Vec3, dir: Vec3, normal: Vec3, body: Option<u32>, speed: f32) {
-        self.effects.impact(tip, normal, dir, body.map_or(Struck::Wall, Struck::Cube), true);
+        self.effects.impact(tip, normal, dir, body.map_or(Struck::Wall, Struck::Prop), true);
         self.sfx.at(Sound::JavelinStick, tip);
         let Some(look) = &self.look else { return };
         let mut rest = placed(tip + dir * SINK, dir);
@@ -322,7 +322,7 @@ impl Strike<'_, '_> {
         if let Some(b) = body {
             self.cubes.kick(b, tip, dir * (speed * KNOCK));
             let (Some(obb), Some(entity)) = (world.boxes.get(b as usize), self.cubes.entity(b)) else { return };
-            rest = cubes::local(obb, rest);
+            rest = props::local(obb, rest);
             cube = Some(entity);
         }
         let stuck = Stuck { rest, age: 0.0 };
