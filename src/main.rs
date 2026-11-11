@@ -22,6 +22,7 @@ mod pickups;
 mod player;
 mod player_sprite;
 mod possess;
+mod preview;
 mod procedural;
 mod props;
 mod sfx;
@@ -74,7 +75,7 @@ fn main() {
             vehicles::VehiclePlugin,
         ))
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
-        .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin))
+        .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())

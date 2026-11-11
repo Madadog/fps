@@ -15,6 +15,7 @@ use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::hands::Hands;
 use crate::possess::Possession;
+use crate::preview::MapPreview;
 use crate::pickups::Loot;
 use crate::physics::Stuff;
 use crate::spawn::{SpawnSettings, Spawnable};
@@ -42,7 +43,7 @@ pub fn ui(
     diagnostics: Res<DiagnosticsStore>,
     underwater: Res<Underwater>,
     (driving, hands, possession): (Res<Driving>, Res<Hands>, Res<Possession>),
-    mut exit: MessageWriter<AppExit>,
+    (mut exit, mut preview): (MessageWriter<AppExit>, ResMut<MapPreview>),
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let fps = diagnostics
@@ -78,7 +79,10 @@ pub fn ui(
     if game.menu_open {
         let third_person = &mut player.third_person;
         let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person };
-        menu(ctx, s, &mut game, current.as_deref(), &mut exit);
+        let beside = menu(ctx, s, &mut game, current.as_deref(), &mut exit);
+        if game.menu_open && game.menu_tab == MenuTab::Generation {
+            map_preview(ctx, &mut preview, beside);
+        }
     }
     if game.win_dialog {
         win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat);
@@ -191,6 +195,42 @@ fn gravity_hud(ctx: &egui::Context, holding: bool) {
                 let help = egui::RichText::new(help).small().color(egui::Color32::from_gray(200));
                 ui.add(egui::Label::new(help).extend());
             });
+        });
+}
+
+/// Beside the menu: a map of the world it would generate.
+fn map_preview(ctx: &egui::Context, preview: &mut MapPreview, menu: Option<egui::Rect>) {
+    if let Some(image) = preview.fresh.take() {
+        preview.texture = Some(ctx.load_texture("map preview", image, egui::TextureOptions::NEAREST));
+    }
+    // To the right of the menu, if there's room; else to its left, or in
+    // the corner.
+    let screen = ctx.content_rect();
+    let menu = menu.unwrap_or(egui::Rect::from_center_size(screen.center(), egui::vec2(450.0, 400.0)));
+    let at = if menu.right() + 280.0 < screen.right() {
+        egui::pos2(menu.right() + 12.0, menu.top())
+    } else if menu.left() - 280.0 > screen.left() {
+        egui::pos2(menu.left() - 272.0, menu.top())
+    } else {
+        egui::pos2(10.0, 10.0)
+    };
+    egui::Window::new("Preview")
+        .fixed_pos(at)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_width(240.0);
+            match &preview.texture {
+                Some(texture) => {
+                    ui.add(egui::Image::new((texture.id(), egui::vec2(240.0, 240.0))));
+                }
+                None => {
+                    ui.allocate_space(egui::vec2(240.0, 240.0));
+                }
+            }
+            let busy = if preview.busy { "drawing… " } else { "" };
+            ui.label(egui::RichText::new(format!("{busy}{}", preview.caption)).small());
+            ui.label(egui::RichText::new("From above: green the start, gold the goal").small().weak());
         });
 }
 
@@ -607,13 +647,14 @@ fn crosshair(ctx: &egui::Context) {
     painter.circle_filled(c, 1.8, egui::Color32::from_white_alpha(220));
 }
 
+/// The menu; where it is on the screen.
 fn menu(
     ctx: &egui::Context,
     settings: Settings,
     game: &mut GameState,
     current: Option<&CurrentWorld>,
     exit: &mut MessageWriter<AppExit>,
-) {
+) -> Option<egui::Rect> {
     let Settings { maze: s, player: p, enemies: e, third_person } = settings;
     // A long settings page scrolls rather than running off the screen.
     let room = (ctx.content_rect().height() - 230.0).max(160.0);
@@ -642,7 +683,8 @@ fn menu(
             }
             ui.separator();
             menu_buttons(ui, game, current, exit);
-        });
+        })
+        .map(|r| r.response.rect)
 }
 
 /// The world to make next, and what the current one is.
