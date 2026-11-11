@@ -35,6 +35,10 @@
 //! which peck about in flocks and take off when approached, to come down
 //! somewhere else. Shots hit them like anything else.
 //!
+//! Those that walk stop short of a drop deeper than [`SAFE_DROP`], unless
+//! their way goes down it on purpose (off the edge of an island onto the
+//! next, down a shaft).
+//!
 //! The thinking lives in [`Brain`]: plain code on top of the player's own
 //! physics ([`player::step`]), so tests can run chases without the ECS. The
 //! systems here add sprites, sounds and bookkeeping, and carry out attacks.
@@ -71,6 +75,8 @@ pub const SPACING: f32 = 0.52;
 pub const LENGTH: usize = 10;
 /// How far a centipede's head goes between the points of its trail (m).
 const TRAIL_STEP: f32 = 0.08;
+/// Those that walk won't step off an edge with more than this below (m).
+pub const SAFE_DROP: f32 = 3.0;
 
 /// Creatures' guns: damage per shot, seconds between shots, how far off
 /// their aim can be (radians) and how far they shoot from (m).
@@ -790,6 +796,8 @@ pub struct Brain {
     check: f32,
     effort: f32,
     progress: Vec3,
+    /// Held back at the top of a drop this step.
+    at_edge: bool,
     /// Hunting: the head of what it's after, to keep an eye on.
     pub focus: Option<Vec3>,
     /// Armed: what it's aiming at, and since it last fired or threw.
@@ -863,6 +871,7 @@ impl Brain {
             check: 1.0,
             effort: 0.0,
             progress: pos,
+            at_edge: false,
             focus: None,
             aim: None,
             since_attack: 10.0,
@@ -1382,6 +1391,7 @@ impl Brain {
             self.crawl(s.world, goal, settings.walk_speed, dt);
             self.lay_segments();
         } else {
+            self.wary(s.world, &mut input);
             player::step(&mut self.body, s.world, &settings, input, dt);
         }
 
@@ -1460,12 +1470,42 @@ impl Brain {
                 input.dir = Vec2::Y;
             }
         }
+        self.wary(world, &mut input);
         let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
         player::step(&mut self.body, world, &settings, input, dt);
         if input.dir != Vec2::ZERO {
             self.effort += dt;
         }
         input.dir != Vec2::ZERO
+    }
+
+    /// On foot, at the top of a drop: walking on along `input` would take
+    /// it over an edge with more than [`SAFE_DROP`] below (and no water to
+    /// land in), and its route doesn't go down there on purpose; then it
+    /// stays where it is ([`Brain::at_edge`]).
+    fn wary(&mut self, world: &mut CollisionWorld, input: &mut MoveInput) {
+        self.at_edge = false;
+        let b = &self.body;
+        let leaps = matches!(self.species, Species::Centipede | Species::Hopper);
+        if input.dir == Vec2::ZERO || b.mode != MoveMode::Walk || !b.grounded || leaps {
+            return;
+        }
+        let (sin, cos) = b.yaw.sin_cos();
+        let way = (Vec3::new(cos, 0.0, -sin) * input.dir.x + Vec3::new(-sin, 0.0, -cos) * input.dir.y).normalize_or_zero();
+        let speed = Vec2::new(b.vel.x, b.vel.z).length();
+        let probe = b.pos + way * (RADIUS + 0.35 + speed * 0.12);
+        if world.ray(b.pos, probe).is_some() {
+            // A wall in the way stops it anyway.
+            return;
+        }
+        let feet = b.pos.y - HALF - RADIUS;
+        let deepest = feet - SAFE_DROP;
+        let ground = world.ray(probe, Vec3::new(probe.x, deepest, probe.z)).is_some() || world.water > deepest;
+        let meant = self.route.get(self.next..).is_some_and(|r| r.iter().take(2).any(|p| p.y < feet - 1.0));
+        if !ground && !meant {
+            input.dir = Vec2::ZERO;
+            self.at_edge = true;
+        }
     }
 
     /// Now and then: has it been trying to move and got nowhere? Then its
@@ -1549,9 +1589,12 @@ impl Brain {
                     let throw = (dir + Vec3::Y * 0.45).normalize() * RAM.1;
                     out.attack = Some(Attack::Ram { who: t.who, damage: RAM.0 * self.strength(cfg), throw });
                 }
-                // Into a wall, it's stunned; else it runs its course.
+                // Into a wall, it's stunned; at the top of a drop, it pulls
+                // up; else it runs its course.
                 let walled = CHARGE.1 - left > 0.25 && moved < 0.35 * CHARGE.0 * dt;
-                self.act = if walled {
+                self.act = if self.at_edge {
+                    Act::Usual
+                } else if walled {
                     out.sound = Some(Sound::Crash);
                     Act::Stunned(STUN)
                 } else if left > dt {
@@ -3355,6 +3398,40 @@ mod tests {
         let mut tris = vec![[a, c, b], [a, d, c]];
         tris.extend(block(Vec3::new(x, 0.0, -20.0), Vec3::new(x + 0.4, 4.0, 20.0)));
         CollisionWorld::new(tris, 2.0)
+    }
+
+    #[test]
+    fn walkers_stop_at_the_top_of_cliffs() {
+        // A plateau 6 m high, 16 m across; the player well off on the
+        // ground below, in plain view.
+        let (current, _) = maze_world(false, 2);
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let (a, b, c, d) = (at(-200.0, -200.0), at(200.0, -200.0), at(200.0, 200.0), at(-200.0, 200.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        tris.extend(block(Vec3::new(-8.0, 0.0, -8.0), Vec3::new(8.0, 6.0, 8.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let cfg = EnemySettings { sight: 100.0, ..default() };
+        let player = player_at(Vec3::new(60.0, 0.0, 0.0));
+        let top = 6.0 + HALF + RADIUS;
+        for species in [Species::Walker, Species::Brute, Species::Bomber, Species::Ghost, Species::Sheep] {
+            let mut rng = Rng::new(11);
+            let mut brain = Brain::new(species, Vec3::new(0.0, top, 0.0), 1.0, &mut rng);
+            brain.body.yaw = -FRAC_PI_2;
+            if species.fights() {
+                brain.alert(Who::Player);
+            } else {
+                brain.startle(Vec3::new(-3.0, top, 0.0));
+            }
+            let mut furthest = 0.0f32;
+            for _ in 0..(8.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                brain.think(&mut senses, &cfg, &mut rng, DT);
+                furthest = furthest.max(brain.body.pos.x);
+            }
+            let p = brain.body.pos;
+            assert!(p.y > 6.0, "{species:?} went over the edge, to {p}");
+            assert!(furthest > 5.5, "{species:?} only got to x = {furthest}");
+        }
     }
 
     #[test]
