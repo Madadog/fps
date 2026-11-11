@@ -7,11 +7,18 @@
 //! Blasts are a ball of fire (a few pictures, one after another), a flash of
 //! light, sparks, embers and smoke, and a scorch on whatever's nearest;
 //! rockets trail smoke; tyres and hard landings kick up dust.
+//!
+//! Holes and scorches on the world are laid over it like a sticker: the
+//! picture is projected onto the surfaces under it that face it, cut off at
+//! their edges ([`decal_mesh`]), so they don't hang off a wall's corner into
+//! the air, and follow the bumps of the ground.
 
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageLoaderSettings, ImageSampler};
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use crate::collision::CollisionWorld;
@@ -307,6 +314,7 @@ fn clear(mut effects: ResMut<Effects>) {
 fn burst(
     mut commands: Commands,
     mut effects: ResMut<Effects>,
+    mut meshes: ResMut<Assets<Mesh>>,
     assets: Option<Res<EffectAssets>>,
     mut world: ResMut<CollisionWorld>,
     cubes: Res<Cubes>,
@@ -317,7 +325,7 @@ fn burst(
     let effects = &mut *effects;
     for impact in std::mem::take(&mut effects.impacts) {
         if impact.hole
-            && let Some(hole) = hole(&mut commands, &assets, &mut effects.rng, &world, &cubes, &impact)
+            && let Some(hole) = hole(&mut commands, &assets, &mut meshes, &mut effects.rng, &mut world, &cubes, &impact)
         {
             effects.holes.push_back(hole);
         }
@@ -366,13 +374,11 @@ fn burst(
             let normal = if normal.dot(way) > 0.0 { -normal } else { normal };
             let size = radius * range(&mut effects.rng, 0.7, 0.9);
             let turn = Quat::from_rotation_z(range(&mut effects.rng, 0.0, TAU));
-            let tf = Transform {
-                translation: at + way * (reach * t) + normal * 0.006,
-                rotation: Quat::from_rotation_arc(Vec3::Z, normal) * turn,
-                scale: Vec3::new(size, size, 1.0),
-            };
-            let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.scorch.clone()));
-            effects.holes.push_back(commands.spawn((MazeEntity, look, tf)).id());
+            let (centre, rotation) = (at + way * (reach * t), Quat::from_rotation_arc(Vec3::Z, normal) * turn);
+            if let Some(mesh) = decal_mesh(&mut world, centre, rotation, size * 0.5, size * 0.4, 0.008) {
+                let look = (Mesh3d(meshes.add(mesh)), MeshMaterial3d(assets.scorch.clone()));
+                effects.holes.push_back(commands.spawn((MazeEntity, look, Transform::from_translation(centre))).id());
+            }
         }
     }
     while effects.holes.len() > HOLES {
@@ -398,13 +404,16 @@ fn any_way(rng: &mut Rng) -> Vec3 {
     }
 }
 
-/// A hole where `impact` hit a wall or a cube: flat on the surface, turned a
-/// quarter at a time (it's pixel art), stuck to the cube if it's one.
+/// A hole where `impact` hit a wall or a cube, turned a quarter at a time
+/// (it's pixel art): laid over the wall where it hit, or flat on the cube
+/// and stuck to it.
+#[allow(clippy::too_many_arguments)]
 fn hole(
     commands: &mut Commands,
     assets: &EffectAssets,
+    meshes: &mut Assets<Mesh>,
     rng: &mut Rng,
-    world: &CollisionWorld,
+    world: &mut CollisionWorld,
     cubes: &Cubes,
     impact: &Impact,
 ) -> Option<Entity> {
@@ -412,15 +421,90 @@ fn hole(
     let turn = Quat::from_rotation_z(rng.below(4) as f32 * FRAC_PI_2);
     let rotation = Quat::from_rotation_arc(Vec3::Z, impact.normal) * turn;
     let at = Transform { translation: impact.point + impact.normal * 0.004, rotation, scale: Vec3::new(size, size, 1.0) };
-    let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.holes[rng.below(assets.holes.len())].clone()));
+    let material = MeshMaterial3d(assets.holes[rng.below(assets.holes.len())].clone());
+    let look = (Mesh3d(assets.quad.clone()), material.clone());
     match impact.struck {
-        Struck::Wall => Some(commands.spawn((MazeEntity, look, at)).id()),
+        Struck::Wall => {
+            let mesh = decal_mesh(world, impact.point, rotation, size * 0.5, size * 0.5, 0.004)?;
+            Some(commands.spawn((MazeEntity, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(impact.point))).id())
+        }
         Struck::Cube(body) => {
             let (obb, cube) = (world.boxes.get(body as usize)?, cubes.entity(body)?);
             Some(commands.spawn((look, cubes::local(obb, at), ChildOf(cube))).id())
         }
         Struck::Creature(_) | Struck::Energy => None,
     }
+}
+
+/// A picture laid over the world like a sticker: square, `half` across
+/// each way from `centre` along `rotation`'s x and y, projected along its z
+/// (out of the surface) onto the world's triangles within `depth` of it
+/// that face that way, cut off where they end; lifted `lift` off them.
+/// Its positions are from `centre`. None if there's nothing under it.
+pub fn decal_mesh(world: &mut CollisionWorld, centre: Vec3, rotation: Quat, half: f32, depth: f32, lift: f32) -> Option<Mesh> {
+    let (right, up, out) = (rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z);
+    let reach = (right.abs() + up.abs()) * half + out.abs() * depth;
+    let mut found = Vec::new();
+    world.query(centre - reach, centre + reach, &mut found);
+    let (mut positions, mut uvs, mut indices) = (Vec::<[f32; 3]>::new(), Vec::<[f32; 2]>::new(), Vec::<u32>::new());
+    for t in found {
+        let [a, b, c] = world.tri(t);
+        // Only what faces it (a 2D maze's floor has a back to it, and walls
+        // round a corner face elsewhere).
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        if n.dot(out) < 0.25 {
+            continue;
+        }
+        let local = |p: Vec3| {
+            let d = p - centre;
+            Vec3::new(d.dot(right), d.dot(up), d.dot(out))
+        };
+        let mut poly = vec![local(a), local(b), local(c)];
+        for (axis, bound) in [(0, half), (1, half), (2, depth)] {
+            for sign in [1.0, -1.0] {
+                poly = clip(&poly, axis, sign, bound);
+            }
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        let first = positions.len() as u32;
+        for p in &poly {
+            positions.push((right * p.x + up * p.y + out * (p.z + lift)).to_array());
+            uvs.push([0.5 + p.x / (2.0 * half), 0.5 - p.y / (2.0 * half)]);
+        }
+        for k in 1..poly.len() as u32 - 1 {
+            indices.extend([first, first + k, first + k + 1]);
+        }
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    let normals = vec![out.to_array(); positions.len()];
+    Some(
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+            .with_inserted_indices(Indices::U32(indices)),
+    )
+}
+
+/// The part of the polygon `poly` where `sign * p[axis] <= bound`.
+fn clip(poly: &[Vec3], axis: usize, sign: f32, bound: f32) -> Vec<Vec3> {
+    let inside = |p: Vec3| sign * p[axis] <= bound;
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    for (k, &p) in poly.iter().enumerate() {
+        let q = poly[(k + 1) % poly.len()];
+        if inside(p) {
+            out.push(p);
+        }
+        if inside(p) != inside(q) {
+            let t = (bound - sign * p[axis]) / (sign * (q[axis] - p[axis]));
+            out.push(p.lerp(q, t));
+        }
+    }
+    out
 }
 
 impl Bit {
@@ -612,5 +696,57 @@ fn tracers(mut gizmos: Gizmos<EffectGizmos>, time: Res<Time>, game: Res<GameStat
         for k in 0..pieces {
             gizmos.line(at(k as f32 * 0.1), at((k + 1) as f32 * 0.1), color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::mesh::VertexAttributeValues;
+
+    fn positions(mesh: &Mesh) -> Vec<Vec3> {
+        match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(VertexAttributeValues::Float32x3(v)) => v.iter().map(|p| Vec3::from_array(*p)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn decals_stop_at_edges_and_follow_the_ground() {
+        // A wall's face at z = 0 (facing +z), 2 m wide from x = -2 to 0, 3 m
+        // high, and its end at x = 0 facing +x.
+        let tris = vec![
+            [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 3.0, 0.0)],
+            [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(0.0, 3.0, 0.0), Vec3::new(-2.0, 3.0, 0.0)],
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -0.3), Vec3::new(0.0, 3.0, -0.3)],
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 3.0, -0.3), Vec3::new(0.0, 3.0, 0.0)],
+        ];
+        let mut world = CollisionWorld::new(tris, 1.0);
+        // A hole right on the corner: only the half on the face, none of it
+        // in the air beyond, nor bent round onto the end.
+        let at = Vec3::new(-0.02, 1.5, 0.0);
+        let mesh = decal_mesh(&mut world, at, Quat::IDENTITY, 0.1, 0.1, 0.004).expect("on the wall");
+        let pts = positions(&mesh);
+        assert!(pts.iter().all(|p| p.x + at.x <= 1e-4 && (p.z - 0.004).abs() < 1e-4), "{pts:?}");
+        assert!(pts.iter().any(|p| (p.x + at.x + 0.12).abs() < 1e-4), "{pts:?}");
+        // In the air: nothing.
+        assert!(decal_mesh(&mut world, Vec3::new(5.0, 1.5, 0.0), Quat::IDENTITY, 0.1, 0.1, 0.004).is_none());
+
+        // Ground with a crease: flat for x < 0, rising 0.5 m in 1 m beyond.
+        let tris = vec![
+            [Vec3::new(-2.0, 0.0, -2.0), Vec3::new(-2.0, 0.0, 2.0), Vec3::new(0.0, 0.0, 2.0)],
+            [Vec3::new(-2.0, 0.0, -2.0), Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, -2.0)],
+            [Vec3::new(0.0, 0.0, -2.0), Vec3::new(0.0, 0.0, 2.0), Vec3::new(2.0, 1.0, 2.0)],
+            [Vec3::new(0.0, 0.0, -2.0), Vec3::new(2.0, 1.0, 2.0), Vec3::new(2.0, 1.0, -2.0)],
+        ];
+        let mut world = CollisionWorld::new(tris, 1.0);
+        let flat = Quat::from_rotation_arc(Vec3::Z, Vec3::Y);
+        let mesh = decal_mesh(&mut world, Vec3::ZERO, flat, 0.8, 0.6, 0.0).expect("on the ground");
+        // Every corner of it lies on the ground, on both sides of the crease.
+        for p in positions(&mesh) {
+            let ground = (p.x * 0.5).max(0.0);
+            assert!((p.y - ground).abs() < 1e-4, "{p} off the ground at {ground}");
+        }
+        assert!(positions(&mesh).iter().any(|p| p.x > 0.7 && p.y > 0.35));
     }
 }
