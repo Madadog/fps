@@ -4,14 +4,15 @@
 //!
 //! The ones on wheels find the ground with a ray down from each wheel and
 //! settle onto it, tilting with it; off it, they keep turning as they were
-//! (knocks set them turning too), and one left on its roof or side rights
-//! itself. An engine drives them through a gearbox: it pulls hardest in the
+//! (knocks set them turning too). One left on its roof or side stays there
+//! until E (near it, or in it) turns it back over. An engine drives them through a gearbox: it pulls hardest in the
 //! low gears and in the middle of its revs, and changes up and down by
 //! itself (or with Z and X, if the settings say so); braking, then
 //! reversing, goes the other way. The tyres only hold so much: asked for
 //! more (pulling away hard, landing sideways, the handbrake on, a slope too
 //! steep) they spin or slide. The steering turns it about the rear axle,
-//! less sharply the faster it goes. Slopes pull them down unless they're
+//! less sharply the faster it goes, as the settings say ([`Handling`]); or,
+//! as they may also say, it steers itself the way the camera looks. Slopes pull them down unless they're
 //! stopped with the brakes on, and they leave ramps flying. Water drags at
 //! them and, deep enough, drowns the engine. The motorcycle leans into its
 //! turns. The helicopter's rotor spins up when someone's in it and lifts
@@ -325,10 +326,31 @@ const TERMINAL: f32 = 80.0;
 /// up kerbs) and down (the suspension's droop).
 const REACH_UP: f32 = 0.45;
 const REACH_DOWN: f32 = 0.35;
-/// The most the tyres pull sideways in a turn (m/s²).
-const GRIP_G: f32 = 10.0;
 /// Going this fast it hurts creatures it hits (m/s).
 const HURTS: f32 = 3.0;
+
+/// How the wheeled ones turn (from the settings).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Handling {
+    /// The most the tyres pull it sideways round a turn (m/s²): how fast it
+    /// can turn at speed.
+    pub grip: f32,
+    /// At this speed (m/s) the steering turns the wheels half as far as
+    /// standing still, a third at twice it.
+    pub fade: f32,
+    /// How quickly the steering goes from straight to full lock (1/s).
+    pub rate: f32,
+}
+
+impl Handling {
+    pub const DEFAULT: Handling = Handling { grip: 20.0, fade: 20.0, rate: 5.0 };
+}
+
+impl Default for Handling {
+    fn default() -> Self {
+        Handling::DEFAULT
+    }
+}
 
 /// What the driver asks for: throttle (-1 back to 1 ahead), steering (-1
 /// left to 1 right), up or down (-1 to 1, the helicopter).
@@ -343,6 +365,7 @@ pub struct Controls {
     /// left alone otherwise (`manual`).
     pub shift: i8,
     pub manual: bool,
+    pub handling: Handling,
 }
 
 /// Something it ran into this step: a cube (or other box), where, which way
@@ -370,9 +393,9 @@ pub struct Vehicle {
     pub ang: Vec3,
     /// Turning a knock gave it on the ground (rad/s), dying away.
     slew: f32,
-    /// How long it's been lying stuck the wrong way up, and whether
+    /// Being turned back over (after lying the wrong way up), and whether
     /// something under its body is holding it up.
-    upset: f32,
+    flipping: bool,
     propped: bool,
     /// Wheels (at least two) on the ground, or the helicopter on its skids.
     pub grounded: bool,
@@ -428,7 +451,7 @@ impl Vehicle {
             turning: 0.0,
             ang: Vec3::ZERO,
             slew: 0.0,
-            upset: 0.0,
+            flipping: false,
             propped: false,
             grounded: false,
             steer: 0.0,
@@ -466,6 +489,32 @@ impl Vehicle {
 
     pub fn speed(&self) -> f32 {
         self.vel.dot(self.ahead())
+    }
+
+    /// Lying the wrong way up (on its roof or its side), off its wheels and
+    /// not going anywhere much: to be turned back over ([`Vehicle::flip`]).
+    pub fn overturned(&self) -> bool {
+        self.kind != Kind::Helicopter && !self.grounded && (self.rot * Vec3::Y).y < 0.7 && self.vel.length() < 3.0
+    }
+
+    /// Turn it back onto its wheels: it lifts clear, turns upright and
+    /// drops onto them.
+    pub fn flip(&mut self) {
+        self.flipping = true;
+    }
+
+    pub fn flipping(&self) -> bool {
+        self.flipping
+    }
+
+    /// The steering that brings it round to face `yaw` (where the camera
+    /// looks): its nose towards it, whichever way it's going, easing off as
+    /// it comes round.
+    pub fn steer_toward(&self, yaw: f32) -> f32 {
+        let f = self.ahead();
+        let off = (yaw - (-f.x).atan2(-f.z) + PI).rem_euclid(TAU) - PI;
+        let way = if self.kind != Kind::Helicopter && self.speed() < -0.5 { -1.0 } else { 1.0 };
+        (-(off * 2.5 - self.turning * 0.6) * way).clamp(-1.0, 1.0)
     }
 
     /// Its solid boxes, moving as it does.
@@ -585,15 +634,18 @@ impl Vehicle {
             self.vel.y = (self.vel.y - GRAVITY * h).max(-TERMINAL);
             let mid = self.pos + self.rot * s.middle();
             self.rot = (Quat::from_scaled_axis(self.ang * h) * self.rot).normalize();
-            self.ang *= (-0.15 * h).exp() * drag;
+            // (Lying on its roof or side, the ground soon stops it rolling.)
+            self.ang *= (-if self.propped { 6.0 } else { 0.15 } * h).exp() * drag;
             self.pos = mid + self.vel * h - self.rot * s.middle();
             self.turning = self.ang.dot(self.rot * Vec3::Y);
             (self.slew, self.slide) = (0.0, 0.0);
             self.rev_to(if c.throttle != 0.0 { 0.9 * limit } else { IDLE }, power > 0.0, h);
-            self.right_itself(h);
+            if self.flipping {
+                self.right_itself(h);
+            }
             return;
         }
-        self.upset = 0.0;
+        self.flipping = false;
         // The ground's slope: from the wheels where all touch, else their
         // normals.
         let mean = down.iter().map(|d| d.0).sum::<Vec3>() / down.len() as f32;
@@ -673,10 +725,11 @@ impl Vehicle {
         // Steering turns it about the rear axle (less sharply when fast),
         // no tighter than the tyres' grip allows (about 1 g sideways); a
         // knock's turning dies away.
-        self.steer = toward(self.steer, c.steer.clamp(-1.0, 1.0), 4.0 * h);
+        let handling = c.handling;
+        self.steer = toward(self.steer, c.steer.clamp(-1.0, 1.0), handling.rate * h);
         let base = (s.wheels[0].1 - s.wheels[n_wheels - 1].1).abs().max(0.5);
-        let angle = self.steer * s.steer / (1.0 + vf.abs() / 14.0);
-        let most = GRIP_G / vf.abs().max(1.0);
+        let angle = self.steer * s.steer / (1.0 + vf.abs() / handling.fade.max(1.0));
+        let most = handling.grip / vf.abs().max(1.0);
         self.turning = (-vf * angle.tan() / base).clamp(-most, most);
         self.slew *= (-SLEW.0 * h).exp();
         let flat = fwd * vf + right * vr;
@@ -687,8 +740,11 @@ impl Vehicle {
         let fwd = self.ahead();
         let right = fwd.cross(up);
         (vf, vr) = (flat.dot(fwd), flat.dot(right));
-        let grip = hold * if c.handbrake { HANDBRAKE_GRIP } else { 1.0 };
-        let stop = (-(s.grip * h).min(1.0) * vr / h - slope_r).clamp(-grip, grip);
+        // (Enough to keep up with the turn, however hard it's set to.)
+        let grip = hold.max(handling.grip * 1.1 * up.y.max(0.0)) * if c.handbrake { HANDBRAKE_GRIP } else { 1.0 };
+        // (Pulled round harder, the tyres hold their line as well as ever.)
+        let recover = s.grip * (handling.grip / 10.0).max(1.0);
+        let stop = (-(recover * h).min(1.0) * vr / h - slope_r).clamp(-grip, grip);
         vr += (slope_r + stop) * h;
         self.slide = vr.abs().max(spin * 0.4);
         self.vel = fwd * vf + right * vr + up * vu;
@@ -705,15 +761,13 @@ impl Vehicle {
         self.ang = self.ang.lerp(axis * (angle / h), 1.0 - (-25.0 * h).exp());
     }
 
-    /// Lying still the wrong way up (on its roof, its side): after a moment
-    /// it turns back onto its wheels, lifting clear as it does, then drops
-    /// onto them.
+    /// Being turned back over: it lifts clear, turns back onto its wheels,
+    /// then drops onto them.
     fn right_itself(&mut self, h: f32) {
         let up = self.rot * Vec3::Y;
-        let resting = self.propped && self.vel.length() < 2.0;
-        let righting = self.upset > 1.0 && up.y < 0.95;
-        self.upset = if resting || righting { self.upset + h } else { 0.0 };
-        if self.upset > 1.0 {
+        if up.y > 0.97 {
+            self.flipping = false;
+        } else {
             let f = self.ahead();
             let flat = Vec3::new(f.x, 0.0, f.z).try_normalize().unwrap_or(Vec3::new(up.x, 0.0, up.z).normalize_or(Vec3::NEG_Z));
             let upright = Quat::from_rotation_y((-flat.x).atan2(-flat.z));
@@ -1015,6 +1069,8 @@ pub struct Driving {
     /// Every vehicle's boxes, the driven one's too: what the cubes meet.
     pub boxes: Vec<Obb>,
     pub near: Option<Kind>,
+    /// What's near (or driven) lies the wrong way up: E turns it over.
+    pub overturned: bool,
     /// Why getting out didn't work, for a moment.
     pub note: Option<(String, f32)>,
     /// The heading last frame: the view turns as the vehicle does.
@@ -1140,8 +1196,10 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
     commands.entity(root).insert(Ride { v, wheels, rotors, light, struck: Vec::new(), dust: 0.0 }).id()
 }
 
-/// What the keys ask a vehicle to do (`manual`: Z and X change gear).
-fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, manual: bool) -> Controls {
+/// What the keys ask a vehicle to do, handling as the settings say (Z and
+/// X change gear by hand if they say so; A and D steer unless the vehicle
+/// steers itself where the camera looks).
+fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, settings: &PlayerSettings) -> Controls {
     let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
     let axis = |plus: &[KeyCode], minus: &[KeyCode]| pressed(plus) as u8 as f32 - pressed(minus) as u8 as f32;
     let up = pressed(&[KeyCode::Space]);
@@ -1152,7 +1210,8 @@ fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, manual: bool) -> Controls {
         handbrake: up && kind != Kind::Helicopter,
         boost: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
         shift: keys.just_pressed(KeyCode::KeyX) as i8 - keys.just_pressed(KeyCode::KeyZ) as i8,
-        manual,
+        manual: settings.manual_gears,
+        handling: settings.handling,
     }
 }
 
@@ -1209,10 +1268,20 @@ fn drive(
     let near = (player.mode != MoveMode::Noclip)
         .then(|| rides.iter().map(|(e, r)| (e, reach(&player, &r.v))).filter(|(_, d)| *d < 1.6).min_by(|a, b| a.1.total_cmp(&b.1)))
         .flatten();
-    driving.near = near.and_then(|(e, _)| rides.get(e).ok()).map(|(_, r)| r.v.kind).filter(|_| driving.vehicle.is_none());
+    let near_ride = near.and_then(|(e, _)| rides.get(e).ok()).filter(|_| driving.vehicle.is_none());
+    driving.near = near_ride.map(|(_, r)| r.v.kind);
+    driving.overturned = near_ride.is_some_and(|(_, r)| r.v.overturned() && !r.v.flipping());
     if keys.just_pressed(KeyCode::KeyE) {
-        match driving.vehicle {
-            Some(e) => {
+        // Lying the wrong way up, near it or in it: turned back over.
+        let upset = driving.vehicle.or(near.map(|(e, _)| e)).filter(|e| rides.get(*e).is_ok_and(|(_, r)| r.v.overturned() && !r.v.flipping()));
+        match (upset, driving.vehicle) {
+            (Some(e), _) => {
+                if let Ok((_, mut ride)) = rides.get_mut(e) {
+                    ride.v.flip();
+                    sfx.play(Sound::GravityPunt);
+                }
+            }
+            (None, Some(e)) => {
                 let Ok((_, ride)) = rides.get(e) else { return };
                 match ride.v.way_out(&mut world) {
                     Some(at) => {
@@ -1225,7 +1294,7 @@ fn drive(
                     None => driving.note = Some(("No room to get out".to_string(), 2.0)),
                 }
             }
-            None => {
+            (None, None) => {
                 if let Some((e, _)) = near
                     && let Ok((_, ride)) = rides.get(e)
                 {
@@ -1265,7 +1334,10 @@ fn drive(
             let others = all.iter().filter(|(o, _)| *o != e);
             let owners: Vec<Entity> = others.clone().flat_map(|(o, b)| std::iter::repeat_n(*o, b.len())).collect();
             world.boxes.extend(others.flat_map(|(_, b)| b.iter().copied()));
-            let c = if driven { controls(&keys, v.kind, settings.manual_gears) } else { Controls::default() };
+            let mut c = if driven { controls(&keys, v.kind, &settings) } else { Controls::default() };
+            if driven && settings.steer_by_camera {
+                c.steer = v.steer_toward(player.yaw);
+            }
             v.step(&mut world, c, driven, dt);
             // What it ran into gets shoved: cubes, and other vehicles.
             for b in &v.bumps {
@@ -1359,11 +1431,15 @@ fn drive(
         let ahead = v.ahead();
         p.heading = (-ahead.x).atan2(-ahead.z);
         p.turn = 0.0;
-        // The view turns with it.
+        // The view turns with it (unless it's steering where the view
+        // looks).
         let turned = (p.heading - driving.heading + PI).rem_euclid(TAU) - PI;
-        p.yaw += turned;
+        if !settings.steer_by_camera {
+            p.yaw += turned;
+        }
         driving.heading = p.heading;
         driving.kind = Some(v.kind);
+        driving.overturned = v.overturned() && !v.flipping();
         driving.speed = v.speed();
         driving.rotor = v.rotor;
         (driving.gear, driving.rev, driving.slide) = (v.gear, v.rev, v.slide);
@@ -1745,8 +1821,16 @@ mod tests {
         }
     }
 
-    const AHEAD: Controls =
-        Controls { throttle: 1.0, steer: 0.0, lift: 0.0, handbrake: false, boost: false, shift: 0, manual: false };
+    const AHEAD: Controls = Controls {
+        throttle: 1.0,
+        steer: 0.0,
+        lift: 0.0,
+        handbrake: false,
+        boost: false,
+        shift: 0,
+        manual: false,
+        handling: Handling::DEFAULT,
+    };
     const BRAKE: Controls = Controls { throttle: -1.0, ..AHEAD };
     const NOTHING: Controls = Controls { throttle: 0.0, ..AHEAD };
 
@@ -2137,10 +2221,14 @@ mod tests {
     }
 
     #[test]
-    fn upside_down_they_right_themselves() {
+    fn upside_down_they_stay_until_turned_back_over() {
         for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep] {
             let mut world = floor(Vec::new());
             let mut v = Vehicle::new(kind, Vec3::new(0.0, 2.5, 0.0), Quat::from_rotation_z(PI * 0.97));
+            // Left alone, it lies there.
+            run(&mut v, &mut world, NOTHING, 4.0);
+            assert!(v.overturned() && (v.rot * Vec3::Y).y < 0.0, "{kind:?} up {}", v.rot * Vec3::Y);
+            v.flip();
             let mut t = 0.0;
             while !(v.grounded && (v.rot * Vec3::Y).y > 0.95) {
                 run(&mut v, &mut world, NOTHING, DT);
@@ -2149,6 +2237,45 @@ mod tests {
             }
             run(&mut v, &mut world, NOTHING, 2.0);
             assert!(v.pos.y.abs() < 0.05 && v.vel.length() < 0.1, "{kind:?} at {}", v.pos);
+            assert!(!v.overturned() && !v.flipping(), "{kind:?} still flipping");
+        }
+    }
+
+    #[test]
+    fn they_turn_faster_at_speed_with_more_grip() {
+        // Flat out round a bend for a second: how far round it gets.
+        let turned = |grip: f32| {
+            let mut world = floor(Vec::new());
+            let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+            let fast = Controls { handling: Handling { grip, ..Handling::DEFAULT }, ..AHEAD };
+            run(&mut v, &mut world, fast, 5.0);
+            let (speed, before) = (v.speed(), heading(&v));
+            run(&mut v, &mut world, Controls { steer: 1.0, ..fast }, 1.0);
+            (before - heading(&v), speed)
+        };
+        let (slow, speed) = turned(10.0);
+        let (fast, _) = turned(Handling::DEFAULT.grip);
+        let (faster, _) = turned(40.0);
+        assert!(speed > 20.0 && fast > slow * 1.6 && faster > fast * 1.3, "at {speed} m/s: {slow} {fast} {faster} rad");
+    }
+
+    #[test]
+    fn steering_by_the_camera_brings_the_nose_round_to_it() {
+        for (kind, look) in [(Kind::Sedan, 1.2f32), (Kind::Sedan, -2.5), (Kind::Motorcycle, 2.0), (Kind::Helicopter, -1.5)] {
+            let mut world = floor(Vec::new());
+            let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+            let lift = if kind == Kind::Helicopter { 1.0 } else { 0.0 };
+            run(&mut v, &mut world, Controls { lift, ..NOTHING }, 3.0);
+            let mut worst: f32 = 0.0;
+            for k in 0..(8.0 / DT) as usize {
+                let c = Controls { steer: v.steer_toward(look), lift: 0.0, ..AHEAD };
+                v.step(&mut world, c, true, DT);
+                let off = (look - heading(&v) + PI).rem_euclid(TAU) - PI;
+                if k as f32 * DT > 5.0 {
+                    worst = worst.max(off.abs());
+                }
+            }
+            assert!(worst < 0.05, "{kind:?} looking {look}: still {worst} rad off, heading {}", heading(&v));
         }
     }
 

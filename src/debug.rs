@@ -15,7 +15,9 @@
 //!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
 //!   gun=0|1 also works), weapons (all, or a list: the ones carried),
-//!   gravity (unlimited, or REACH,STRENGTH, either maybe inf), ammo
+//!   gravity (unlimited, or REACH,STRENGTH, either maybe inf), steer
+//!   (camera: vehicles steer where it looks), grip and fade (vehicles'
+//!   handling), ammo
 //!   (0: unlimited; N: that many of everything), pickups (how many boxes lie
 //!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
@@ -194,6 +196,15 @@ fn apply_preset(
             Some(m) => player_settings.gravity_strength = m.parse().unwrap_or(150.0),
             None => {}
         }
+    }
+    if let Some(v) = shot.get("steer") {
+        player_settings.steer_by_camera = v == "camera";
+    }
+    if let Some(n) = shot.num("grip") {
+        player_settings.handling.grip = n;
+    }
+    if let Some(n) = shot.num("fade") {
+        player_settings.handling.fade = n;
     }
     if let Some(v) = shot.get("dash") {
         player_settings.dash = DashMode::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(v)).unwrap_or_default();

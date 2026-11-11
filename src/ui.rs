@@ -63,7 +63,7 @@ pub fn ui(
         painter.rect_filled(ctx.content_rect(), 0.0, egui::Color32::from_rgba_unmultiplied(20, 90, 130, 90));
     }
     if game.playing() {
-        vehicle_hud(ctx, &driving, player_settings.manual_gears);
+        vehicle_hud(ctx, &driving, player_settings.manual_gears, player_settings.steer_by_camera);
     }
     pain(ctx, &combat);
     if game.menu_open {
@@ -119,31 +119,30 @@ fn panel_frame() -> egui::Frame {
 
 /// Near a vehicle, how to get in; in one, how fast it's going (and how
 /// high, flying) and how it's driven.
-fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool) {
+fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) {
+    let steer = if by_camera { "mouse steer" } else { "A/D steer" };
     let (title, help) = match (d.kind, d.near) {
+        (Some(kind), _) if d.overturned => (format!("{}  upside down", kind.name()), "E turn it back over".to_string()),
         (Some(kind), _) => {
             let speed = format!("{}  {:>3.0} km/h", kind.name(), d.speed.abs() * 3.6);
             match kind {
                 vehicles::Kind::Helicopter => {
                     let rotor = if d.rotor < 0.6 { "  · rotor spinning up" } else { "" };
-                    (
-                        format!("{speed}  {:>4.0} m up{rotor}", d.height),
-                        "W/S ahead / back · A/D turn · Space up · C or Ctrl down · Shift faster · E get out",
-                    )
+                    let turn = if by_camera { "mouse turn" } else { "A/D turn" };
+                    (format!("{speed}  {:>4.0} m up{rotor}", d.height), format!("W/S ahead / back · {turn} · Space up · C or Ctrl down · Shift faster · E get out"))
                 }
                 _ => {
                     // The gear, and the revs as a bar up to the red line.
                     let gear = if d.gear < 0 { "R".to_string() } else { d.gear.to_string() };
                     let bar: String = (0..10).map(|k| if (k as f32 + 0.5) / 10.0 < d.rev { '■' } else { '·' }).collect();
-                    let help = match manual {
-                        true => "W/S throttle / brake, reverse · A/D steer · Z/X gear down / up · Space handbrake · Shift faster · E get out",
-                        false => "W/S throttle / brake, reverse · A/D steer · Space handbrake · Shift faster · E get out",
-                    };
+                    let gears = if manual { " · Z/X gear down / up" } else { "" };
+                    let help = format!("W/S throttle / brake, reverse · {steer}{gears} · Space handbrake · Shift faster · E get out");
                     (format!("{speed}   {gear}  {bar}"), help)
                 }
             }
         }
-        (None, Some(kind)) => (format!("E  get in the {}", kind.name().to_lowercase()), ""),
+        (None, Some(kind)) if d.overturned => (format!("E  turn the {} back over", kind.name().to_lowercase()), String::new()),
+        (None, Some(kind)) => (format!("E  get in the {}", kind.name().to_lowercase()), String::new()),
         (None, None) => return,
     };
     egui::Area::new(egui::Id::new("vehicle"))
@@ -693,6 +692,10 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         switch(ui, &mut p.manual_gears);
         ui.label("Vehicles: change gear by hand (Z down, X up)");
     });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.steer_by_camera);
+        ui.label("Vehicles: steer themselves the way the camera looks (no A/D)");
+    });
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Player").default_open(false).show(ui, |ui| {
@@ -882,6 +885,35 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             egui::RichText::new(
                 "The turn radius grows with the square of the speed: sprinting (Shift) turns about three \
                  times as wide, walking slowly (C) on the spot.",
+            )
+            .small()
+            .weak(),
+        );
+    });
+    egui::CollapsingHeader::new("Vehicles").default_open(false).show(ui, |ui| {
+        egui::Grid::new("vehicles").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            let h = &mut p.handling;
+            row(ui, "Cornering grip", |ui| {
+                ui.add(egui::Slider::new(&mut h.grip, 5.0..=80.0).suffix(" m/s²").text("how fast it turns at speed").logarithmic(true));
+            });
+            row(ui, "Steering fade", |ui| {
+                ui.add(egui::Slider::new(&mut h.fade, 5.0..=200.0).suffix(" m/s").text("half the lock at this speed").logarithmic(true));
+            });
+            row(ui, "Steering speed", |ui| {
+                ui.add(egui::Slider::new(&mut h.rate, 1.0..=30.0).suffix(" /s").text("straight to full lock").logarithmic(true));
+            });
+            row(ui, "", |ui| {
+                if ui.button("Defaults").clicked() {
+                    *h = crate::vehicles::Handling::DEFAULT;
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(
+                "Turning at speed is held back by the grip (how hard the tyres can pull it round, about 20 m/s² \
+                 for a sporty car) and by the steering turning the wheels less the faster it goes (the fade). \
+                 Raise both to turn faster at speed. Steering by the camera, the vehicle brings its nose round \
+                 to where you look, going forwards or back. Upside down or on its side, E turns it back over.",
             )
             .small()
             .weak(),

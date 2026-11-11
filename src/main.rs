@@ -293,6 +293,11 @@ pub struct PlayerSettings {
     /// Vehicles: change gear by hand (Z down, X up) rather than leave it
     /// to the gearbox.
     pub manual_gears: bool,
+    /// Vehicles: how they turn, and whether they steer themselves the way
+    /// the camera looks (A and D do nothing then, and the view doesn't
+    /// turn with them).
+    pub handling: vehicles::Handling,
+    pub steer_by_camera: bool,
     /// The gravity gun: how far off it picks things up, holds and shoves
     /// them (m), and the heaviest it moves at full speed (kg: heavier ones
     /// go slower), or without limit.
@@ -353,6 +358,8 @@ impl Default for PlayerSettings {
             dash_speed: 18.0,
             dash_time: 0.25,
             manual_gears: false,
+            handling: vehicles::Handling::DEFAULT,
+            steer_by_camera: false,
             gravity_reach: 20.0,
             gravity_strength: 150.0,
             gravity_unlimited_reach: false,
