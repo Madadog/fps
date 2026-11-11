@@ -19,10 +19,10 @@ use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::props::Props;
 use crate::effects::{Effects, Struck};
-use crate::enemies::{BALLS, Creature, CreatureAssets, Hitbox, Side, Species, Who, first_hit};
+use crate::enemies::{BALLS, Creature, Hitbox, Side, Species, Who, first_hit};
 use crate::javelin::Owner;
 use crate::player::{AIM_HOLD, Player};
-use crate::sfx::{Sfx, Sound};
+use crate::sfx::{Cry, Sfx, Sound};
 use crate::{GameState, MainCamera, MazeEntity, PlayerSettings};
 
 /// How big a ball is (radius, m), and its picture (m across).
@@ -318,7 +318,6 @@ pub fn fly(
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Props>,
     mut sfx: ResMut<Sfx>,
-    creature_assets: Option<Res<CreatureAssets>>,
     mut balls: Query<(Entity, &mut Ball)>,
     mut creatures: Query<(Entity, &mut Creature)>,
 ) {
@@ -398,9 +397,7 @@ pub fn fly(
                             combat.kills += 1;
                         }
                         b.body.vel += dir * 2.0;
-                        if let Some(assets) = &creature_assets {
-                            commands.spawn(assets.hurt_sound(b.species, b.body.pos));
-                        }
+                        sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                     }
                     effects.impact(at, -dir, dir, Struck::Creature(h.side), false);
                 }

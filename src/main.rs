@@ -58,7 +58,7 @@ fn main() {
                 })
                 // Sounds fade with the square of distance; shrinking the world
                 // for the mixer lets them carry about 20 m.
-                .set(AudioPlugin { default_spatial_scale: SpatialScale::new(0.12), ..default() }),
+                .set(AudioPlugin { default_spatial_scale: SpatialScale::new(sfx::SPATIAL_SCALE), ..default() }),
         )
         .add_plugins((
             EguiPlugin::default(),

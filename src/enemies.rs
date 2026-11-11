@@ -63,7 +63,7 @@ use crate::javelin::{self, Owner, Throw};
 use crate::maze::Rng;
 use crate::models::{self, JavelinLook};
 use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS};
-use crate::sfx::{Sfx, Sound};
+use crate::sfx::{Cry, Pcm, Sfx, Sound};
 use crate::spawn::Spawned;
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
@@ -2389,17 +2389,9 @@ pub struct CreatureAssets {
     looks: Vec<Vec<Vec<Handle<StandardMaterial>>>>,
     /// Per colour: the segments of a centipede behind the head.
     segment: Vec<[Handle<StandardMaterial>; 3]>,
-    /// Per species: crying out as it spots someone, and as it's hurt.
-    cries: Vec<[Handle<AudioSource>; 2]>,
-    /// Flies: idle, hunting.
-    buzz: [Handle<AudioSource>; 2],
-}
-
-impl CreatureAssets {
-    /// A creature of `species` crying out as it's hurt at `pos`.
-    pub fn hurt_sound(&self, species: Species, pos: Vec3) -> impl Bundle {
-        sound_at(&self.cries[species as usize][1], pos, 1.0)
-    }
+    /// Flies: idle, hunting. (Creatures' cries are with the other sounds:
+    /// [`Sfx::cry`].)
+    buzz: [Handle<Pcm>; 2],
 }
 
 /// Randomness for the creatures, reseeded with each world.
@@ -2539,38 +2531,23 @@ fn load(
             [looks[0].clone(), looks[1].clone(), looks[2].clone()]
         })
         .collect();
-    let sfx = |name: String| server.load(format!("sfx/{name}.ogg"));
-    let cries = Species::ALL
-        .iter()
-        .map(|s| {
-            let name = s.name().to_lowercase();
-            [sfx(format!("{name}_target")), sfx(format!("{name}_hurt"))]
-        })
-        .collect();
     commands.insert_resource(CreatureAssets {
         quad: Species::ALL.iter().map(|s| meshes.add(Rectangle::new(s.size(), s.size()))).collect(),
         looks,
         segment,
-        cries,
-        buzz: [sfx("fly_idle".to_string()), sfx("fly_pursuit".to_string())],
+        buzz: [server.load("sfx/fly_idle.ogg"), server.load("sfx/fly_pursuit.ogg")],
     });
 }
 
-/// A one-off sound at `pos`.
-pub fn sound_at(handle: &Handle<AudioSource>, pos: Vec3, volume: f32) -> impl Bundle {
-    (
-        AudioPlayer::new(handle.clone()),
-        PlaybackSettings::DESPAWN.with_spatial(true).with_volume(Volume::Linear(volume)),
-        Transform::from_translation(pos),
-    )
-}
+/// How loud a fly buzzes: idle, hunting.
+const BUZZ: [f32; 2] = [0.55, 0.9];
 
 fn buzz(commands: &mut Commands, assets: &CreatureAssets, parent: Entity, hunting: bool) -> Entity {
     let child = commands
         .spawn((
             Buzz,
-            AudioPlayer::new(assets.buzz[hunting as usize].clone()),
-            PlaybackSettings::LOOP.with_spatial(true).with_volume(Volume::Linear(if hunting { 0.9 } else { 0.55 })),
+            AudioPlayer(assets.buzz[hunting as usize].clone()),
+            PlaybackSettings::LOOP.with_spatial(true).with_volume(Volume::Linear(BUZZ[hunting as usize])),
             Transform::default(),
         ))
         .id();
@@ -2597,10 +2574,9 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
             commands.spawn((sprite, Transform::from_translation(*at + lift), ChildOf(entity))).id()
         })
         .collect();
-    let sound = (brain.species == Species::Fly).then(|| (buzz(commands, assets, entity, false), false));
     let (anim, lod) = (rand(rng, 0.0, 1.0), rng.below(4) as u32);
     let frames = vec![0; at.len()];
-    let creature = Creature { brain, sprites, swing: 0.0, frames, anim, lod, saved: 0.0, buzz: sound, flip: false };
+    let creature = Creature { brain, sprites, swing: 0.0, frames, anim, lod, saved: 0.0, buzz: None, flip: false };
     commands.entity(entity).insert(creature);
     entity
 }
@@ -2716,7 +2692,7 @@ fn think(
         };
         let pos = c.brain.body.pos;
         if out.spotted {
-            commands.spawn(sound_at(&assets.cries[c.brain.species as usize][0], pos, 0.9));
+            sfx.cry(c.brain.species, Cry::Spot, pos, 0.9);
         }
         if let Some(sound) = out.sound {
             sfx.at(sound, pos);
@@ -2727,15 +2703,20 @@ fn think(
             }
             attacks.0.push((entity, c.brain.side, attack));
         }
-        // Flies change their tune when they start or stop hunting, and go
+        // Flies buzz while they can be heard (a little farther once they
+        // are), change their tune when they start or stop hunting, and go
         // quiet when they die.
-        let hunting = c.brain.hunting();
-        if let Some((sound, was)) = c.buzz {
-            if !c.brain.alive() {
+        if c.brain.species == Species::Fly {
+            let hunting = c.brain.hunting();
+            let loud = BUZZ[hunting as usize] * if c.buzz.is_some() { 2.0 } else { 1.0 };
+            let heard = c.brain.alive() && sfx.audible(loud, pos);
+            if let Some((sound, was)) = c.buzz
+                && (!heard || was != hunting)
+            {
                 commands.entity(sound).despawn();
                 c.buzz = None;
-            } else if was != hunting {
-                commands.entity(sound).despawn();
+            }
+            if heard && c.buzz.is_none() {
                 c.buzz = Some((buzz(&mut commands, &assets, entity, hunting), hunting));
             }
         }
@@ -2791,7 +2772,7 @@ fn attack(
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Props>,
-    (assets, settings): (Res<CreatureAssets>, Res<EnemySettings>),
+    settings: Res<EnemySettings>,
     (look, energy_assets, shell_assets): (Option<Res<JavelinLook>>, Option<Res<EnergyAssets>>, Option<Res<ShellAssets>>),
     (mut blasts, mut sfx, mut rng): (ResMut<Blasts>, ResMut<Sfx>, ResMut<CreatureRng>),
     mut balls: Query<&mut Ball>,
@@ -2906,7 +2887,7 @@ fn attack(
                         true => b.body.launch(throw),
                         false => b.body.vel += throw,
                     }
-                    commands.spawn(assets.hurt_sound(b.species, b.body.pos));
+                    sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                 }
             }
         }

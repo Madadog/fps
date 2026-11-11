@@ -31,7 +31,7 @@ use bevy::window::{CursorGrabMode, CursorOptions};
 use crate::collision::CollisionWorld;
 use crate::props::{Props, PhysicsSet};
 use crate::effects::{Effects, Struck};
-use crate::enemies::{self, Creature, CreatureAssets, CreatureSet, Hitbox, Side, Who, first_hit};
+use crate::enemies::{self, Creature, CreatureSet, Hitbox, Side, Who, first_hit};
 use crate::energy;
 use crate::explosives;
 use crate::gravity::Grip;
@@ -39,7 +39,7 @@ use crate::javelin::{self, Quiver};
 use crate::maze::Rng;
 use crate::models;
 use crate::player::{AIM_HOLD, Player};
-use crate::sfx::{Sfx, Sound};
+use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
 /// How far a shot carries.
@@ -684,7 +684,6 @@ fn burst(weapon: Weapon, s: &PlayerSettings, bloom: f32) -> Option<Burst> {
 /// The guns: the pistol, the shotgun, the machine gun and the railgun.
 #[allow(clippy::too_many_arguments)]
 fn fire(
-    mut commands: Commands,
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
     cursor: Single<&CursorOptions>,
@@ -693,7 +692,6 @@ fn fire(
     mut player: ResMut<Player>,
     (mut combat, mut arsenal): (ResMut<Combat>, ResMut<Arsenal>),
     mut world: ResMut<CollisionWorld>,
-    creature_assets: Option<Res<CreatureAssets>>,
     mut cubes: ResMut<Props>,
     mut effects: ResMut<Effects>,
     mut sfx: ResMut<Sfx>,
@@ -712,7 +710,7 @@ fn fire(
     if !combat.trigger(game.aiming(), held) {
         return;
     }
-    let (Some(burst), Some(creature_assets)) = (burst(weapon, &settings, combat.bloom), creature_assets) else { return };
+    let Some(burst) = burst(weapon, &settings, combat.bloom) else { return };
     if !arsenal.spend(weapon, settings.unlimited_ammo) {
         // A click, and the trigger has to be pulled again.
         sfx.play(Sound::DryFire);
@@ -762,7 +760,7 @@ fn fire(
             }
             if !cried.contains(&entity) {
                 cried.push(entity);
-                commands.spawn(creature_assets.hurt_sound(c.brain.species, c.brain.body.pos));
+                sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
             }
         }
     }

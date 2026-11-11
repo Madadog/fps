@@ -14,11 +14,11 @@ use crate::collision::{CollisionWorld, closest_segment_box, closest_segments};
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::Props;
 use crate::effects::{Burst, Effects};
-use crate::enemies::{Creature, CreatureAssets, Hitbox, Side, Who, first_hit};
+use crate::enemies::{Creature, Hitbox, Side, Who, first_hit};
 use crate::javelin::Owner;
 use crate::models::{Shape, srgb};
 use crate::player::{AIM_HOLD, HALF, MoveMode, Player};
-use crate::sfx::{Sfx, Sound};
+use crate::sfx::{Cry, Sfx, Sound};
 use crate::vehicles::Ride;
 use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
 
@@ -349,7 +349,6 @@ fn caught(world: &mut CollisionWorld, blast: &Blast, (a, b, r): (Vec3, Vec3, f32
 /// thrown.
 #[allow(clippy::too_many_arguments)]
 pub fn detonate(
-    mut commands: Commands,
     mut blasts: ResMut<Blasts>,
     settings: Res<PlayerSettings>,
     mut world: ResMut<CollisionWorld>,
@@ -358,7 +357,6 @@ pub fn detonate(
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Props>,
     mut sfx: ResMut<Sfx>,
-    creature_assets: Option<Res<CreatureAssets>>,
     mut creatures: Query<(Entity, &mut Creature)>,
     mut rides: Query<&mut Ride>,
 ) {
@@ -405,9 +403,7 @@ pub fn detonate(
             if !thrown.contains(&entity) {
                 thrown.push(entity);
                 b.body.launch(push);
-                if let Some(assets) = &creature_assets {
-                    commands.spawn(assets.hurt_sound(b.species, b.body.pos));
-                }
+                sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
             }
         }
         // Props: knocked where the blast is nearest them, the light ones

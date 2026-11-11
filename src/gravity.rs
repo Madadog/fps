@@ -26,9 +26,9 @@ use crate::collision::{CollisionWorld, closest_segment_box};
 use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::props::{PhysicsSet, Prop, Props};
 use crate::effects::{Burst, EffectGizmos, Effects};
-use crate::enemies::{Creature, CreatureAssets, CreatureSet, Hitbox, Side, Who, first_hit};
+use crate::enemies::{Creature, CreatureSet, Hitbox, Side, Who, first_hit};
 use crate::player::{AIM_HOLD, Player, PlayerSet};
-use crate::sfx::{Sfx, Sound};
+use crate::sfx::{Cry, Sfx, Sound};
 use crate::vehicles::Ride;
 use crate::{GameState, PlayerSettings};
 
@@ -386,7 +386,6 @@ pub fn blow(closing: f32, mass: f32) -> f32 {
 /// one in the gravity gun's hold, nor one that's being stood on.)
 #[allow(clippy::too_many_arguments)]
 pub fn crush(
-    mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
     world: Res<CollisionWorld>,
@@ -396,7 +395,6 @@ pub fn crush(
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut sfx: ResMut<Sfx>,
-    creature_assets: Option<Res<CreatureAssets>>,
     mut creatures: Query<(Entity, &mut Creature)>,
     mut recent: Local<Vec<(Entity, Who, f32)>>,
 ) {
@@ -454,9 +452,7 @@ pub fn crush(
                     }
                     b.body.launch(towards * (closing * 0.5) + Vec3::Y * 2.0);
                     effects.impact(on_cube, towards, towards, crate::effects::Struck::Creature(h.side), false);
-                    if let Some(assets) = &creature_assets {
-                        commands.spawn(assets.hurt_sound(b.species, b.body.pos));
-                    }
+                    sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                 }
             }
             recent.push((cube, h.who, 0.5));

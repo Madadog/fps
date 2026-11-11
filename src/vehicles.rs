@@ -35,12 +35,12 @@ use crate::collision::{CollisionWorld, Contact, Form, Obb, closest_segment_box, 
 use crate::combat::{self, Combat};
 use crate::props::{Props, PhysicsSet};
 use crate::effects::{Burst, Effects, Struck};
-use crate::enemies::{Creature, CreatureAssets, Hitbox, Who};
+use crate::enemies::{Creature, Hitbox, Who};
 use crate::maze::Rng;
 use crate::models::{Shape, srgb};
 use crate::physics;
 use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIUS, Seat};
-use crate::sfx::{Sfx, Sound};
+use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, Level, MazeEntity, PlayerSettings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1243,7 +1243,6 @@ fn drive(
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Props>,
-    creature_assets: Option<Res<CreatureAssets>>,
     (settings, mut sfx, hands): (Res<PlayerSettings>, ResMut<Sfx>, Res<crate::hands::Hands>),
 ) {
     let dt = time.delta_secs().min(0.05);
@@ -1395,9 +1394,7 @@ fn drive(
                 c.brain.body.vel += throw;
                 let at = (boxes[k].a + boxes[k].b) * 0.5;
                 effects.impact(at, -throw.normalize_or_zero(), throw.normalize_or_zero(), Struck::Creature(boxes[k].side), false);
-                if let Some(assets) = &creature_assets {
-                    commands.spawn(assets.hurt_sound(c.brain.species, at));
-                }
+                sfx.cry(c.brain.species, Cry::Hurt, at, 1.0);
                 ride.v.vel *= 0.93;
             }
         }

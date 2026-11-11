@@ -20,10 +20,10 @@ use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::props::{self, Props};
 use crate::effects::{EffectGizmos, Effects, Struck};
-use crate::enemies::{Creature, CreatureAssets, Hitbox, Side, Who};
+use crate::enemies::{Creature, Hitbox, Side, Who};
 use crate::models::JavelinLook;
 use crate::player::{AIM_HOLD, Player, Sling};
-use crate::sfx::{Sfx, Sound};
+use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
 
 /// From the hand (and the model's origin) to the tip, which is what keeps
@@ -263,7 +263,6 @@ pub struct Strike<'w, 's> {
     effects: ResMut<'w, Effects>,
     cubes: ResMut<'w, Props>,
     sfx: ResMut<'w, Sfx>,
-    creature_assets: Option<Res<'w, CreatureAssets>>,
     creatures: Query<'w, 's, (Entity, &'static mut Creature)>,
 }
 
@@ -303,9 +302,7 @@ impl Strike<'_, '_> {
                 self.combat.kills += 1;
             }
             brain.body.vel += dir * SHOVE;
-            if let Some(assets) = &self.creature_assets {
-                self.commands.spawn(assets.hurt_sound(brain.species, brain.body.pos));
-            }
+            self.sfx.cry(brain.species, Cry::Hurt, brain.body.pos, 1.0);
             self.effects.impact(a + dir * d, -dir, dir, Struck::Creature(h.side), false);
         }
     }
