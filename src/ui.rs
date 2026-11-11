@@ -14,6 +14,7 @@ use crate::enemies::{EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::hands::Hands;
+use crate::possess::Possession;
 use crate::pickups::Loot;
 use crate::physics::Stuff;
 use crate::spawn::{SpawnSettings, Spawnable};
@@ -40,7 +41,7 @@ pub fn ui(
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
     underwater: Res<Underwater>,
-    (driving, hands): (Res<Driving>, Res<Hands>),
+    (driving, hands, possession): (Res<Driving>, Res<Hands>, Res<Possession>),
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -59,8 +60,11 @@ pub fn ui(
     if game.playing() && player_settings.weapon == Weapon::Gravity && driving.kind.is_none() {
         gravity_hud(ctx, grip.holding());
     }
-    if game.playing() && driving.kind.is_none() {
+    if game.playing() && driving.kind.is_none() && possession.creature.is_none() {
         hands_hud(ctx, &hands);
+    }
+    if game.playing() {
+        possess_hud(ctx, &possession);
     }
     if underwater.0 {
         // Behind everything else egui draws: over the world, under the HUD.
@@ -186,6 +190,32 @@ fn gravity_hud(ctx: &egui::Context, holding: bool) {
             panel_frame().show(ui, |ui| {
                 let help = egui::RichText::new(help).small().color(egui::Color32::from_gray(200));
                 ui.add(egui::Label::new(help).extend());
+            });
+        });
+}
+
+/// Driving a creature: which, and how; or why taking one over didn't work.
+fn possess_hud(ctx: &egui::Context, p: &Possession) {
+    let (title, help) = match (p.species, &p.note) {
+        (Some(species), _) => (
+            format!("Driving a {}", species.name().to_lowercase()),
+            "WASD move · mouse turn · Shift faster · Space jump (up, flying) · C down · left click attack · P come back",
+        ),
+        (None, Some((note, _))) => (note.clone(), ""),
+        (None, None) => return,
+    };
+    egui::Area::new(egui::Id::new("possess"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -54.0])
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            panel_frame().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(title).monospace().strong().color(egui::Color32::from_rgb(200, 150, 255)));
+                    if !help.is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new(help).small().color(egui::Color32::from_gray(200))).extend());
+                    }
+                });
             });
         });
 }
@@ -345,7 +375,7 @@ fn hud(
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
                              1-9, 0 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\
                              call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it)\n\
-                             Q spawn menu · E pick up / put down, get in / out of a vehicle · M 3D models · R new world · Esc menu · F1 hide help",
+                             Q spawn menu · E pick up / put down, get in / out of a vehicle · P drive a creature · M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
                         .small(),
@@ -427,6 +457,7 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                 pick(ui, "Vehicles", &of(|k| k.vehicle().is_some()));
                 pick(ui, "Weapons", &of(|k| matches!(k.loot(), Some(Loot::Weapon(_)))));
                 pick(ui, "Ammunition and health", &of(|k| k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_)))));
+                pick(ui, "Tools (pick one, then right click)", &[Spawnable::Possess]);
             }
             ui.add_space(4.0);
             let shown = s.hover.unwrap_or(s.chosen);

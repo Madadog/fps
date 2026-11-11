@@ -80,10 +80,12 @@ pub enum Spawnable {
     /// A joint tool, and the one that takes them off.
     Joint(Joint),
     Unjoin,
+    /// Right click a creature to drive it ([`crate::possess`]).
+    Possess,
 }
 
 impl Spawnable {
-    pub const COUNT: usize = 1 + Species::COUNT + 4 + Loot::EVERY.len() + PropKind::ALL.len() + Joint::ALL.len() + 1;
+    pub const COUNT: usize = 1 + Species::COUNT + 4 + Loot::EVERY.len() + PropKind::ALL.len() + Joint::ALL.len() + 2;
     /// In the order of the number keys (for the first nine).
     pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
@@ -134,6 +136,7 @@ impl Spawnable {
         Spawnable::Joint(Joint::Rope),
         Spawnable::Joint(Joint::Spring),
         Spawnable::Unjoin,
+        Spawnable::Possess,
     ];
 
     /// Where it is in [`Spawnable::ALL`].
@@ -150,6 +153,7 @@ impl Spawnable {
             Spawnable::Prop(kind) => kind.name(),
             Spawnable::Joint(joint) => joint.name(),
             Spawnable::Unjoin => "Unjoin",
+            Spawnable::Possess => "Possess",
         }
     }
 
@@ -174,20 +178,21 @@ impl Spawnable {
             Spawnable::Prop(PropKind::Wheel) => "a wheel on its edge: a hinge or motor joins it to something by its face",
             Spawnable::Joint(joint) => joint.about(),
             Spawnable::Unjoin => "right click a thing to take off every joint holding it",
+            Spawnable::Possess => "right click a creature to drive it from afar (P does too); again to come back",
         }
     }
 
     /// A tool that does something to what's there, rather than put
     /// something down.
     pub fn tool(self) -> bool {
-        matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin)
+        matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess)
     }
 
     /// How far apart to put several at once (m).
     fn spacing(self, shape: Shape) -> f32 {
         match self {
             Spawnable::Cube | Spawnable::Prop(_) => shape.size() + 0.3,
-            Spawnable::Joint(_) | Spawnable::Unjoin => 1.0,
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => 1.0,
             Spawnable::Creature(Species::Centipede) => 2.4,
             Spawnable::Creature(Species::Brute) => 2.0,
             Spawnable::Creature(_) => 1.4,
@@ -372,7 +377,10 @@ fn keys(
         && mouse.pressed(MouseButton::Right)
         && cursor.grab_mode != CursorGrabMode::None
         && !player_settings.weapon.uses_right_click();
-    // The tools act once a click.
+    // The tools act once a click (possessing sees to its own).
+    if settings.chosen == Spawnable::Possess {
+        return;
+    }
     if settings.chosen.tool() {
         if held && mouse.just_pressed(MouseButton::Right) {
             settings.request = Some(settings.chosen);
@@ -448,7 +456,7 @@ pub fn place(
             let floor = if normal.y > 0.5 { point } else { point + normal * 0.45 - Vec3::Y * FLOAT };
             tries(floor, 0.3).find_map(|pos| current.is_open_space(pos + Vec3::Y * FLOAT, world).then_some((pos, Quat::IDENTITY)))
         }
-        Spawnable::Joint(_) | Spawnable::Unjoin => None,
+        Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => None,
         Spawnable::Cube | Spawnable::Prop(_) => {
             // Square to the view, clear of everything by its bounding box.
             let rot = turned(kind, player.yaw);
@@ -611,7 +619,7 @@ fn spawn(
                 let brain = brain.with_weapon(settings.weapon).with_length(settings.length);
                 enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
             }
-            Spawnable::Joint(_) | Spawnable::Unjoin => return,
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => return,
         };
         commands.entity(entity).insert(Spawned(kind));
     }
@@ -761,7 +769,7 @@ fn preview(
                     }
                 }
             }
-            Spawnable::Joint(_) | Spawnable::Unjoin => {}
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => {}
         }
     }
 }

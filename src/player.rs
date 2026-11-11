@@ -245,6 +245,9 @@ pub struct Player {
     pub swimming: bool,
     /// In a vehicle ([`crate::vehicles`]), which moves it: no walking then.
     pub seat: Option<Seat>,
+    /// Driving a creature ([`crate::possess`]): the body stands idle, and
+    /// the view and the aim are from behind that creature.
+    pub puppet: bool,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -265,7 +268,7 @@ impl Player {
     /// from the eye, or in third person from the pivot (the line from the
     /// camera through the pivot, without the part behind the body).
     pub fn sight(&self) -> (Vec3, Vec3) {
-        let from = if self.third_person { self.pivot } else { self.eye() };
+        let from = if self.third_person || self.puppet { self.pivot } else { self.eye() };
         (from, self.look_rotation() * Vec3::NEG_Z)
     }
 
@@ -468,6 +471,8 @@ fn movement(
         board,
         sling: mouse.pressed(MouseButton::Right) && game.aiming(),
     };
+    // (Driving a creature, the keys are for it.)
+    let input = if player.puppet { MoveInput::default() } else { input };
     let p = &mut *player;
     step(p, &mut world, &settings, input, dt);
 

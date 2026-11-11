@@ -51,7 +51,7 @@
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/E/C/T/G/X/Z/Space/Esc and 0-9), hold (KEY@FROM-TO,... holds
+//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/Space/Esc and 0-9), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -385,6 +385,7 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "8" => KeyCode::Digit8,
         "9" => KeyCode::Digit9,
         "E" => KeyCode::KeyE,
+        "P" => KeyCode::KeyP,
         "C" => KeyCode::KeyC,
         "T" => KeyCode::KeyT,
         "G" => KeyCode::KeyG,

@@ -2784,7 +2784,7 @@ fn animate_avatar(
     let Ok((mut avatar, mut root, mut visibility)) = avatars.single_mut() else { return };
     // (With sprites for the creatures, the player's one too: see
     // `crate::player_sprite`. But for sitting in a vehicle.)
-    let seen = player.third_person && player.boom > 0.6 && (game.models || player.seat.is_some());
+    let seen = (player.third_person || player.puppet) && player.boom > 0.6 && (game.models || player.seat.is_some());
     visibility.set_if_neq(if seen { Visibility::Inherited } else { Visibility::Hidden });
     let t = combat.since_shot;
     let weapon = settings.weapon;
