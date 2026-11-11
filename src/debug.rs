@@ -14,7 +14,8 @@
 //!   of any), armed (their
 //!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
-//!   gun=0|1 also works), weapons (all, or a list: the ones carried), ammo
+//!   gun=0|1 also works), weapons (all, or a list: the ones carried),
+//!   gravity (unlimited, or REACH,STRENGTH, either maybe inf), ammo
 //!   (0: unlimited; N: that many of everything), pickups (how many boxes lie
 //!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
@@ -177,6 +178,21 @@ fn apply_preset(
         // all, or a list: those carried (and nothing else).
         for w in Weapon::ALL.into_iter().skip(1) {
             player_settings.carried[w as usize] = v == "all" || v.split(',').any(|n| Weapon::named(n) == Some(w));
+        }
+    }
+    if let Some(v) = shot.get("gravity") {
+        // unlimited, or REACH,STRENGTH (either may be "inf").
+        let mut parts = v.split(',');
+        let (reach, strength) = if v == "unlimited" { (Some("inf"), Some("inf")) } else { (parts.next(), parts.next()) };
+        match reach {
+            Some("inf") => player_settings.gravity_unlimited_reach = true,
+            Some(r) => player_settings.gravity_reach = r.parse().unwrap_or(20.0),
+            None => {}
+        }
+        match strength {
+            Some("inf") => player_settings.gravity_unlimited_strength = true,
+            Some(m) => player_settings.gravity_strength = m.parse().unwrap_or(150.0),
+            None => {}
         }
     }
     if let Some(v) = shot.get("dash") {

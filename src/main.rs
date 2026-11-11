@@ -293,6 +293,13 @@ pub struct PlayerSettings {
     /// Vehicles: change gear by hand (Z down, X up) rather than leave it
     /// to the gearbox.
     pub manual_gears: bool,
+    /// The gravity gun: how far off it picks things up, holds and shoves
+    /// them (m), and the heaviest it moves at full speed (kg: heavier ones
+    /// go slower), or without limit.
+    pub gravity_reach: f32,
+    pub gravity_strength: f32,
+    pub gravity_unlimited_reach: bool,
+    pub gravity_unlimited_strength: bool,
 }
 
 impl Default for PlayerSettings {
@@ -346,6 +353,10 @@ impl Default for PlayerSettings {
             dash_speed: 18.0,
             dash_time: 0.25,
             manual_gears: false,
+            gravity_reach: 20.0,
+            gravity_strength: 150.0,
+            gravity_unlimited_reach: false,
+            gravity_unlimited_strength: false,
         }
     }
 }

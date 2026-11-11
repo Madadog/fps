@@ -824,6 +824,22 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Your own", |ui| {
                 ui.add(egui::Slider::new(&mut p.self_damage, 0.0..=1.0).text("of the hurt, to you").fixed_decimals(2));
             });
+            ui.label(egui::RichText::new("Gravity gun").strong());
+            ui.end_row();
+            row(ui, "Reach", |ui| {
+                ui.horizontal(|ui| {
+                    let reach = egui::Slider::new(&mut p.gravity_reach, 5.0..=200.0).suffix(" m").logarithmic(true);
+                    ui.add_enabled(!p.gravity_unlimited_reach, reach);
+                    ui.checkbox(&mut p.gravity_unlimited_reach, "Unlimited");
+                });
+            });
+            row(ui, "Strength", |ui| {
+                ui.horizontal(|ui| {
+                    let strength = egui::Slider::new(&mut p.gravity_strength, 30.0..=5000.0).suffix(" kg").text("at full speed").logarithmic(true);
+                    ui.add_enabled(!p.gravity_unlimited_strength, strength);
+                    ui.checkbox(&mut p.gravity_unlimited_strength, "Unlimited");
+                });
+            });
         });
         ui.label(
             egui::RichText::new(
@@ -836,7 +852,9 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
                  hit whoever is in their way home.\n\
                  A rocket at your own feet throws you into the air (a jump as it goes off, higher): that's the \
                  blast's throw; it hurts by the share above. The gravity gun picks up crates (right click), \
-                 throws them (left) and freezes them in mid-air (X): its keys show while it's in hand.",
+                 throws them (left) and freezes them in mid-air (X): its keys show while it's in hand. Heavier \
+                 than its strength, they go slower; held things go up to six tenths of its reach away (the \
+                 wheel). Unlimited strength never lets go of what it holds.",
             )
             .small()
             .weak(),

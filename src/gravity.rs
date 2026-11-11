@@ -10,6 +10,10 @@
 //! what's held; with nothing held it shoves whatever is ahead: cubes,
 //! creatures, vehicles.
 //!
+//! How far it reaches and how heavy a thing it moves at full speed are
+//! settings, either without limit: then nothing's too far or too heavy, and
+//! what's held is never torn away, however far it falls behind.
+//!
 //! Cubes going fast hurt whoever they hit ([`crush`]), whatever sent them
 //! flying: this gun, a blast, a car.
 
@@ -29,11 +33,12 @@ use crate::sfx::{Sfx, Sound};
 use crate::vehicles::Ride;
 use crate::{GameState, PlayerSettings};
 
-/// How far off it picks things up and shoves them (m).
-pub const REACH: f32 = 20.0;
+/// How far off it reaches, set to no limit (m).
+const UNLIMITED: f32 = 5000.0;
 /// How far in front of the eye something's held, beyond its own size: at
-/// the nearest, when it's picked up (at most), and at the furthest (m).
-const HOLD: (f32, f32, f32) = (1.3, 3.5, 12.0);
+/// the nearest, and when it's picked up (at most) (m). At the furthest, its
+/// reach.
+const HOLD: (f32, f32) = (1.3, 3.5);
 /// How quickly what's held comes to where it's held (1/s) and turns to how
 /// it's held, and the fastest it's carried (m/s).
 const PULL: f32 = 12.0;
@@ -41,8 +46,6 @@ const CARRY: f32 = 30.0;
 /// How fast it throws a light cube, and shoves one (m/s).
 const THROW: f32 = 26.0;
 const SHOVE: f32 = 15.0;
-/// Cubes heavier than this (kg) are carried, thrown and shoved slower.
-const HEAVY: f32 = 150.0;
 /// What's held falling this far behind (m) is let go.
 const LET_GO: f32 = 4.5;
 /// Seconds between shoves.
@@ -106,15 +109,41 @@ impl Grip {
     }
 }
 
-/// How much slower than a light one a cube of `mass` is moved.
-fn heft(mass: f32) -> f32 {
-    (HEAVY / mass.max(HEAVY)).sqrt()
+/// What the settings let the gun do: how far it reaches (m), the heaviest
+/// it moves at full speed (kg; infinite: anything), and whether what it
+/// holds can be torn from it.
+#[derive(Clone, Copy, Debug)]
+pub struct Power {
+    pub reach: f32,
+    pub strength: f32,
+    pub lets_go: bool,
 }
 
-/// The speed to give something of `mass` held at `pos` to bring it to
-/// `target`, which is itself moving at `follow`.
-pub fn carry(pos: Vec3, target: Vec3, follow: Vec3, mass: f32) -> Vec3 {
-    ((target - pos) * PULL).clamp_length_max(CARRY * heft(mass)) + follow
+impl Power {
+    pub fn of(s: &PlayerSettings) -> Power {
+        Power {
+            reach: if s.gravity_unlimited_reach { UNLIMITED } else { s.gravity_reach },
+            strength: if s.gravity_unlimited_strength { f32::INFINITY } else { s.gravity_strength },
+            lets_go: !s.gravity_unlimited_strength,
+        }
+    }
+
+    /// How much slower than a light one a cube of `mass` is moved.
+    pub fn heft(&self, mass: f32) -> f32 {
+        if self.strength.is_infinite() { 1.0 } else { (self.strength / mass.max(self.strength)).sqrt() }
+    }
+
+    /// The speed to give something of `mass` held at `pos` to bring it to
+    /// `target`, which is itself moving at `follow`.
+    pub fn carry(&self, pos: Vec3, target: Vec3, follow: Vec3, mass: f32) -> Vec3 {
+        ((target - pos) * PULL).clamp_length_max(CARRY * self.heft(mass)) + follow
+    }
+}
+
+impl Default for Power {
+    fn default() -> Self {
+        Power::of(&PlayerSettings::default())
+    }
 }
 
 /// The spin to give something turned `rot` to turn it to `want`.
@@ -162,6 +191,7 @@ pub fn wield(
     mut rides: Query<&mut Ride>,
 ) {
     let dt = time.delta_secs();
+    let power = Power::of(&settings);
     let g = &mut *grip;
     g.cooldown -= dt;
     g.target = None;
@@ -213,7 +243,9 @@ pub fn wield(
             MouseScrollUnit::Line => hands.scroll.delta.y,
             MouseScrollUnit::Pixel => hands.scroll.delta.y / 40.0,
         };
-        g.distance = (g.distance + steps * 0.5).clamp(size * 0.87 + HOLD.0, size + HOLD.2);
+        // (Further off, the wheel goes further at a time.)
+        let step = 0.5 * (g.distance / 10.0).max(1.0);
+        g.distance = (g.distance + steps * step).clamp(size * 0.87 + HOLD.0, (size + power.reach * 0.6).max(size * 0.87 + HOLD.0));
         g.turning = aiming && hands.keys.pressed(KeyCode::KeyT);
         if g.turning {
             let s = settings.sensitivity * 0.004;
@@ -226,11 +258,12 @@ pub fn wield(
         let target = hold_point(&mut world, eye, dir, g.distance, size);
         let behind = body.pos.distance(target);
         g.strain = (behind / LET_GO).min(1.0);
+        let torn = power.lets_go && behind > LET_GO;
         // Standing on it would be flying.
         let underfoot = player.ground_body.is_some() && player.ground_body == state.index(entity);
         if throw {
             body.wake();
-            body.vel = dir * (THROW * heft(body.mass())) + player.vel;
+            body.vel = dir * (THROW * power.heft(body.mass())) + player.vel;
             g.let_go();
             g.cooldown = PERIOD;
             combat.since_shot = 0.0;
@@ -240,7 +273,7 @@ pub fn wield(
             body.freeze(true);
             g.let_go();
             sfx.play(Sound::GravityFreeze);
-        } else if grab || behind > LET_GO || underfoot {
+        } else if grab || torn || underfoot {
             body.vel = body.vel.clamp_length_max(GENTLE);
             body.spin = body.spin.clamp_length_max(1.0);
             g.let_go();
@@ -248,7 +281,7 @@ pub fn wield(
         } else {
             // Carried: to where it's held, turned as it's held, weightless.
             body.wake();
-            body.vel = carry(body.pos, target, player.vel, body.mass());
+            body.vel = power.carry(body.pos, target, player.vel, body.mass());
             body.spin = turn_to(body.rot, facing * g.turn);
             body.push(body.pos, Vec3::Y * (GRAVITY * body.mass()));
         }
@@ -257,8 +290,8 @@ pub fn wield(
 
     // Nothing held: what's the crosshair on?
     g.turning = false;
-    let wall = world.ray(eye, eye + dir * REACH);
-    let reach = wall.map_or(REACH, |w| w.t * REACH);
+    let wall = world.ray(eye, eye + dir * power.reach);
+    let reach = wall.map_or(power.reach, |w| w.t * power.reach);
     let cube = wall.and_then(|w| w.body).and_then(|k| state.entity(k).map(|e| (k, e)));
     g.target = cube.map(|(_, e)| e);
     if let Some((_, entity)) = cube
@@ -303,7 +336,7 @@ pub fn wield(
     for h in &mut boxes {
         h.r += 0.25;
     }
-    if let Some((h, d)) = first_hit(&boxes, (Side::None, Who::Player), eye, dir, reach.min(REACH * 0.6))
+    if let Some((h, d)) = first_hit(&boxes, (Side::None, Who::Player), eye, dir, reach.min(power.reach * 0.6))
         && let Who::Creature(entity) = h.who
         && let Ok((_, mut c)) = creatures.get_mut(entity)
     {
@@ -321,7 +354,7 @@ pub fn wield(
     match wall.body {
         Some(k) if (k as usize) < state.count() => {
             let mass = world.boxes.get(k as usize).map_or(30.0, |b| b.mass);
-            state.kick(k, at, (dir + Vec3::Y * 0.15) * (SHOVE * heft(mass) * mass));
+            state.kick(k, at, (dir + Vec3::Y * 0.15) * (SHOVE * power.heft(mass) * mass));
         }
         Some(_) => {
             // A vehicle: the one whose box that is.
@@ -332,7 +365,7 @@ pub fn wield(
                 });
                 if touches {
                     let mass = ride.v.spec().mass();
-                    ride.v.knock(at, (dir + Vec3::Y * 0.2) * (SHOVE * 0.6 * heft(mass)));
+                    ride.v.knock(at, (dir + Vec3::Y * 0.2) * (SHOVE * 0.6 * power.heft(mass)));
                     break;
                 }
             }
@@ -497,7 +530,7 @@ mod tests {
         let mut solver = Solver::default();
         for _ in 0..(seconds / DT) as usize {
             body.wake();
-            body.vel = carry(body.pos, target, Vec3::ZERO, body.mass());
+            body.vel = Power::default().carry(body.pos, target, Vec3::ZERO, body.mass());
             body.spin = turn_to(body.rot, want);
             body.push(body.pos, Vec3::Y * (GRAVITY * body.mass()));
             solver.step(std::slice::from_mut(body), world, &[], DT);
@@ -551,7 +584,12 @@ mod tests {
         assert!((35.0..60.0).contains(&thrown), "{thrown}");
         assert!(blow(12.0, 240.0) > blow(12.0, 30.0) * 2.0 && blow(50.0, 5000.0) <= 200.0);
         // Light ones go at full speed; heavy ones less.
-        assert_eq!(heft(30.0), 1.0);
-        assert!((heft(600.0) - 0.5).abs() < 1e-6);
+        let power = Power::default();
+        assert_eq!(power.heft(30.0), 1.0);
+        assert!((power.heft(600.0) - 0.5).abs() < 1e-6);
+        // Without limit: anything at full speed.
+        let settings = PlayerSettings { gravity_unlimited_strength: true, ..default() };
+        assert_eq!(Power::of(&settings).heft(1e6), 1.0);
+        assert!(!Power::of(&settings).lets_go && power.lets_go);
     }
 }
