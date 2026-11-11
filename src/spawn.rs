@@ -6,8 +6,10 @@
 //! last thing picked, and holding it keeps spawning, four a second (unless
 //! the javelin or energy balls are in hand: right click rides the one and
 //! calls back the other). Vehicles appear on the ground, facing the way
-//! the view does. Spawned things go with the world, or with the menu's
-//! "Remove" button.
+//! the view does; weapons, ammunition and health float over it, to be
+//! walked over. Asked for several at once, they're spread over the ground
+//! round where the crosshair points, a little apart. Spawned things go with
+//! the world, or with the menu's "Remove" button.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -17,6 +19,7 @@ use crate::combat::Weapon;
 use crate::cubes::{self, CubeAssets, PhysicsSet};
 use crate::enemies::{self, Brain, CreatureAssets, CreatureRng, EnemySettings, SEGMENT, Side, Species};
 use crate::physics;
+use crate::pickups::{self, FLOAT, Loot, PickupAssets};
 use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::vehicles::{self, Kind, Vehicle, VehicleAssets};
 use crate::{CurrentWorld, GameState, PlayerSettings};
@@ -25,16 +28,20 @@ use crate::{CurrentWorld, GameState, PlayerSettings};
 const REACH: f32 = 60.0;
 /// Holding right click spawns this many a second.
 const REPEAT: f32 = 4.0;
+/// The most spawned at once.
+pub const MOST: u32 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spawnable {
     Cube,
     Creature(Species),
     Vehicle(Kind),
+    /// A weapon, a box of ammunition or of health, to pick up.
+    Loot(Loot),
 }
 
 impl Spawnable {
-    pub const COUNT: usize = 1 + Species::COUNT + 4;
+    pub const COUNT: usize = 1 + Species::COUNT + 4 + Loot::EVERY.len();
     /// In the order of the number keys (for the first nine).
     pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
@@ -54,6 +61,21 @@ impl Spawnable {
         Spawnable::Creature(Species::Turtle),
         Spawnable::Creature(Species::Sheep),
         Spawnable::Creature(Species::Pigeon),
+        Spawnable::Loot(Loot::EVERY[6]),
+        Spawnable::Loot(Loot::EVERY[7]),
+        Spawnable::Loot(Loot::EVERY[8]),
+        Spawnable::Loot(Loot::EVERY[9]),
+        Spawnable::Loot(Loot::EVERY[10]),
+        Spawnable::Loot(Loot::EVERY[11]),
+        Spawnable::Loot(Loot::EVERY[12]),
+        Spawnable::Loot(Loot::EVERY[13]),
+        Spawnable::Loot(Loot::EVERY[14]),
+        Spawnable::Loot(Loot::EVERY[0]),
+        Spawnable::Loot(Loot::EVERY[1]),
+        Spawnable::Loot(Loot::EVERY[2]),
+        Spawnable::Loot(Loot::EVERY[3]),
+        Spawnable::Loot(Loot::EVERY[4]),
+        Spawnable::Loot(Loot::EVERY[5]),
     ];
 
     /// Where it is in [`Spawnable::ALL`].
@@ -66,6 +88,7 @@ impl Spawnable {
             Spawnable::Cube => "Cube",
             Spawnable::Creature(species) => species.name(),
             Spawnable::Vehicle(kind) => kind.name(),
+            Spawnable::Loot(loot) => loot.name(),
         }
     }
 
@@ -77,6 +100,25 @@ impl Spawnable {
             Spawnable::Vehicle(Kind::Sedan) => "fast on the flat (E to get in; Space: handbrake)",
             Spawnable::Vehicle(Kind::Jeep) => "big wheels, all of them driven, for rough ground and slopes",
             Spawnable::Vehicle(Kind::Helicopter) => "Space up, C down; the rotor needs a moment to spin up",
+            Spawnable::Loot(Loot::Weapon(_)) => "walk over it to carry it from then on, with a box of what it shoots",
+            Spawnable::Loot(Loot::Health) => "walk over it for 25 health",
+            Spawnable::Loot(Loot::Ammo(_)) => "a box of it: walk over it to pick it up",
+        }
+    }
+
+    /// How far apart to put several at once (m).
+    fn spacing(self, cube_size: f32) -> f32 {
+        match self {
+            Spawnable::Cube => cube_size + 0.3,
+            Spawnable::Creature(Species::Centipede) => 2.4,
+            Spawnable::Creature(Species::Brute) => 2.0,
+            Spawnable::Creature(_) => 1.4,
+            Spawnable::Vehicle(kind) => {
+                let v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+                let reach = v.boxes().map(|b| b.pos.xz().length() + b.half.xz().length()).fold(0.0, f32::max);
+                reach * 2.0 + 0.8
+            }
+            Spawnable::Loot(_) => 1.5,
         }
     }
 
@@ -95,6 +137,14 @@ impl Spawnable {
             _ => None,
         }
     }
+
+    /// What's to pick up, if it's that.
+    pub fn loot(self) -> Option<Loot> {
+        match self {
+            Spawnable::Loot(loot) => Some(loot),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -108,6 +158,8 @@ pub struct SpawnSettings {
     pub side: Side,
     pub weapon: Weapon,
     pub length: usize,
+    /// How many to spawn at once.
+    pub count: u32,
     /// Spawn this now (set by the menu).
     pub request: Option<Spawnable>,
     /// Remove everything spawned (set by the menu).
@@ -129,6 +181,7 @@ impl Default for SpawnSettings {
             side: Side::Enemy,
             weapon: Weapon::Empty,
             length: enemies::LENGTH,
+            count: 1,
             request: None,
             clear: false,
             hover: None,
@@ -239,19 +292,26 @@ pub fn place(
     };
     if let Some(vehicle) = kind.vehicle() {
         // On the ground (or above it, to drop onto it), facing the way the
-        // view does, clear of everything.
+        // view does, clear of everything, and not over the player's head
+        // (falling on them, it would press them through the floor).
         let rot = Quat::from_rotation_y(player.yaw);
         let base = if normal.y > 0.5 { point + Vec3::Y * 0.03 } else { point + normal * 2.5 };
+        let sky = p1 + Vec3::Y * 40.0;
         return tries(base, 0.5).find_map(|pos| {
             let v = Vehicle::new(vehicle, pos, rot);
             let clear = v.boxes().all(|b| {
-                let (ps, pb) = closest_segment_box(p0, p1, &b);
+                let (ps, pb) = closest_segment_box(p0, sky, &b);
                 (player.mode == MoveMode::Noclip || ps.distance(pb) > RADIUS + 0.05) && !physics::overlaps(world, &b, &mut scratch)
             });
             (clear && current.is_open_space(pos + Vec3::Y * 1.0, world)).then_some((pos, rot))
         });
     }
     match kind {
+        Spawnable::Loot(_) => {
+            // Floating over the floor; off a wall, at the height it was hit.
+            let floor = if normal.y > 0.5 { point } else { point + normal * 0.45 - Vec3::Y * FLOAT };
+            tries(floor, 0.3).find_map(|pos| current.is_open_space(pos + Vec3::Y * FLOAT, world).then_some((pos, Quat::IDENTITY)))
+        }
         Spawnable::Cube => {
             // Square to the view.
             let rot = Quat::from_rotation_y(player.yaw);
@@ -285,6 +345,65 @@ pub fn place(
     }
 }
 
+/// Spots on a square grid `gap` apart, nearest the middle first.
+fn slots(n: usize) -> Vec<(i32, i32)> {
+    let r = ((n as f32).sqrt() * 0.6).ceil() as i32 + 1;
+    let mut all: Vec<(i32, i32)> = (-r..=r).flat_map(|a| (-r..=r).map(move |b| (a, b))).collect();
+    all.sort_by_key(|(a, b)| a * a + b * b);
+    all.truncate(n);
+    all
+}
+
+/// Where to put `count` of `kind` round where the crosshair points: the
+/// first right there, the rest spread over the surface about it, `gap`
+/// apart, each where [`place`] finds room for it (and away from the others),
+/// within sight of the first.
+pub fn layout(
+    kind: Spawnable,
+    cube_size: f32,
+    count: u32,
+    world: &mut CollisionWorld,
+    player: &Player,
+    current: &CurrentWorld,
+) -> Vec<(Vec3, Quat)> {
+    let (point, normal) = aim(world, player);
+    let dir = player.sight().1;
+    let in_air = normal == -dir;
+    let count = count.clamp(1, MOST) as usize;
+    let gap = kind.spacing(cube_size);
+    let across = normal.cross(dir).normalize_or(normal.any_orthonormal_vector());
+    let along = across.cross(normal);
+    let mut placed: Vec<(Vec3, Quat)> = Vec::with_capacity(count);
+    for (a, b) in slots(count * 3) {
+        if placed.len() >= count {
+            break;
+        }
+        let mut target = (point, normal);
+        if (a, b) != (0, 0) {
+            let p = point + (across * a as f32 + along * b as f32) * gap;
+            // Back onto the surface there (over an edge, or out of sight
+            // of the first: none there).
+            let reach = gap.max(1.0) * 1.5;
+            target = match world.ray(p + normal * reach, p - normal * reach) {
+                Some(hit) => {
+                    let n = if hit.normal.dot(normal) < 0.0 { -hit.normal } else { hit.normal };
+                    (p + normal * reach - normal * (2.0 * reach * hit.t), n)
+                }
+                None if in_air => (p, normal),
+                None => continue,
+            };
+            if !world.clear(point + normal * 0.3, target.0 + target.1 * 0.3) {
+                continue;
+            }
+        }
+        let Some(spot) = place(kind, cube_size, target, world, player, current) else { continue };
+        if placed.iter().all(|(q, _)| q.distance(spot.0) > gap * 0.8) {
+            placed.push(spot);
+        }
+    }
+    placed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn(
     mut commands: Commands,
@@ -294,7 +413,7 @@ fn spawn(
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
     cube_assets: Option<Res<CubeAssets>>,
-    creature_assets: Option<Res<CreatureAssets>>,
+    (creature_assets, pickup_assets): (Option<Res<CreatureAssets>>, Option<Res<PickupAssets>>),
     enemy_settings: Res<EnemySettings>,
     mut rng: ResMut<CreatureRng>,
     vehicle_assets: Option<Res<VehicleAssets>>,
@@ -317,28 +436,35 @@ fn spawn(
         }
     }
     let Some(kind) = settings.request.take() else { return };
-    let (Some(current), Some(cube_assets), Some(creature_assets)) = (current, cube_assets, creature_assets) else { return };
-    let target = aim(&mut world, &player);
-    let Some((pos, rot)) = place(kind, settings.cube_size, target, &mut world, &player, &current) else {
-        settings.note = Some(("No room there".to_string(), 2.0));
+    let (Some(current), Some(cube_assets), Some(creature_assets), Some(pickup_assets)) =
+        (current, cube_assets, creature_assets, pickup_assets)
+    else {
         return;
     };
-    let entity = match (kind.species(), kind.vehicle()) {
-        (_, Some(vehicle)) => {
-            let Some(assets) = &vehicle_assets else { return };
-            vehicles::spawn(&mut commands, assets, Vehicle::new(vehicle, pos, rot), &mut rng.0)
-        }
-        (None, None) => cubes::spawn(&mut commands, &cube_assets, pos, rot, settings.cube_size),
-        (Some(species), None) => {
-            // Allies are as they are; the settings toughen enemies.
-            let toughness = if settings.side.against_player() { enemy_settings.toughness } else { 1.0 };
-            let brain = Brain::new(species, pos, toughness, &mut rng.0).with_side(settings.side);
-            let brain = brain.with_weapon(settings.weapon).with_length(settings.length);
-            enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
-        }
+    let spots = layout(kind, settings.cube_size, settings.count, &mut world, &player, &current);
+    settings.note = match spots.len() as u32 {
+        0 => Some(("No room there".to_string(), 2.0)),
+        n if n < settings.count => Some((format!("Room for only {n} there"), 2.0)),
+        _ => None,
     };
-    commands.entity(entity).insert(Spawned(kind));
-    settings.note = None;
+    for (pos, rot) in spots {
+        let entity = match kind {
+            Spawnable::Vehicle(vehicle) => {
+                let Some(assets) = &vehicle_assets else { return };
+                vehicles::spawn(&mut commands, assets, Vehicle::new(vehicle, pos, rot), &mut rng.0)
+            }
+            Spawnable::Cube => cubes::spawn(&mut commands, &cube_assets, pos, rot, settings.cube_size),
+            Spawnable::Loot(loot) => pickups::spawn(&mut commands, &pickup_assets, loot, pos, false),
+            Spawnable::Creature(species) => {
+                // Allies are as they are; the settings toughen enemies.
+                let toughness = if settings.side.against_player() { enemy_settings.toughness } else { 1.0 };
+                let brain = Brain::new(species, pos, toughness, &mut rng.0).with_side(settings.side);
+                let brain = brain.with_weapon(settings.weapon).with_length(settings.length);
+                enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
+            }
+        };
+        commands.entity(entity).insert(Spawned(kind));
+    }
 }
 
 /// While the menu is open: a wireframe of what would appear and where.
@@ -355,18 +481,27 @@ fn preview(
         return;
     }
     let kind = settings.hover.unwrap_or(settings.chosen);
-    let target = aim(&mut world, &player);
     let good = Color::srgb(0.35, 1.0, 0.45);
-    match place(kind, settings.cube_size, target, &mut world, &player, &current) {
-        Some((pos, rot)) => match kind {
-            _ if kind.vehicle().is_some() => {
-                let v = Vehicle::new(kind.vehicle().unwrap_or(Kind::Sedan), pos, rot);
-                for b in v.boxes() {
+    let spots = layout(kind, settings.cube_size, settings.count, &mut world, &player, &current);
+    if spots.is_empty() {
+        let target = aim(&mut world, &player);
+        gizmos.cross(Isometry3d::from_translation(target.0), 0.3, Color::srgb(1.0, 0.35, 0.3));
+    }
+    for (pos, rot) in spots {
+        match kind {
+            Spawnable::Vehicle(vehicle) => {
+                for b in Vehicle::new(vehicle, pos, rot).boxes() {
                     gizmos.cube(Transform { translation: b.pos, rotation: b.rot, scale: b.half * 2.0 }, good);
                 }
             }
             Spawnable::Cube => {
                 gizmos.cube(Transform { translation: pos, rotation: rot, scale: Vec3::splat(settings.cube_size) }, good);
+            }
+            Spawnable::Loot(_) => {
+                let at = pos + Vec3::Y * FLOAT;
+                let facing = Quat::from_rotation_y(player.yaw);
+                gizmos.rect(Isometry3d::new(at, facing), Vec2::splat(0.6), good);
+                gizmos.line(pos, at - Vec3::Y * 0.3, good);
             }
             Spawnable::Creature(Species::Centipede) => {
                 // A centipede's head, on the floor, and the coil of its body round it.
@@ -387,8 +522,29 @@ fn preview(
                     }
                 }
             }
-            Spawnable::Vehicle(_) => {}
-        },
-        None => gizmos.cross(Isometry3d::from_translation(target.0), 0.3, Color::srgb(1.0, 0.35, 0.3)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_go_on_a_grid_nearest_first() {
+        let s = slots(9);
+        assert_eq!(s[0], (0, 0));
+        assert!(s[1..5].iter().all(|(a, b)| a * a + b * b == 1), "{s:?}");
+        assert!(s[5..9].iter().all(|(a, b)| a * a + b * b == 2), "{s:?}");
+        for n in [1, 3, 10, 50, 150] {
+            let s = slots(n);
+            assert_eq!(s.len(), n);
+            assert!(s.windows(2).all(|w| w[0].0.pow(2) + w[0].1.pow(2) <= w[1].0.pow(2) + w[1].1.pow(2)));
+        }
+        // Everything spawnable has a place in the list, once.
+        for (k, kind) in Spawnable::ALL.into_iter().enumerate() {
+            assert_eq!(kind.index(), k);
+        }
+        assert!(Loot::EVERY.into_iter().all(|l| Spawnable::ALL.contains(&Spawnable::Loot(l))));
     }
 }

@@ -219,6 +219,10 @@ pub struct PlayerSettings {
     pub health: f32,
     /// What's in hand (the scroll wheel picks).
     pub weapon: Weapon,
+    /// Which weapons the player has, per [`Weapon`] (the wheel and the
+    /// number keys skip the rest; picking one up adds it). Empty hands
+    /// always.
+    pub carried: [bool; Weapon::ALL.len()],
     /// Damage per shot.
     pub gun_damage: f32,
     /// Shots per second while the button is held.
@@ -304,6 +308,7 @@ impl Default for PlayerSettings {
             fall_damage: 3.0,
             health: 100.0,
             weapon: Weapon::Gun,
+            carried: Weapon::ALL.map(|w| matches!(w, Weapon::Empty | Weapon::Gun | Weapon::Gravity)),
             gun_damage: 25.0,
             fire_rate: 4.0,
             javelin_speed: 30.0,
@@ -342,6 +347,13 @@ impl Default for PlayerSettings {
             dash_time: 0.25,
             manual_gears: false,
         }
+    }
+}
+
+impl PlayerSettings {
+    /// The player has `weapon` (empty hands always).
+    pub fn carries(&self, weapon: Weapon) -> bool {
+        weapon == Weapon::Empty || self.carried[weapon as usize]
     }
 }
 

@@ -4,7 +4,9 @@
 //! pistol, the javelin ([`crate::javelin`]), energy balls
 //! ([`crate::energy`]), the shotgun, the machine gun, the railgun, rockets
 //! and grenades ([`crate::explosives`]) or the gravity gun
-//! ([`crate::gravity`]). The guns are hitscan along the crosshair, stopped
+//! ([`crate::gravity`]), of those the player carries: at first the pistol
+//! and the gravity gun; the settings add more, and so does walking over one
+//! spawned from the menu ([`crate::pickups`]). The guns are hitscan along the crosshair, stopped
 //! by walls, cubes (which they knock about) and enemies, but not allies,
 //! and leave a line along the shot and a hole and a burst of sparks where
 //! it hits ([`crate::effects`]): the pistol one steady shot at a time, the
@@ -36,7 +38,7 @@ use crate::gravity::Grip;
 use crate::javelin::{self, Quiver};
 use crate::maze::Rng;
 use crate::models;
-use crate::player::{AIM_HOLD, MoveMode, Player};
+use crate::player::{AIM_HOLD, Player};
 use crate::sfx::{Sfx, Sound};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
@@ -169,11 +171,20 @@ impl Weapon {
         matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity)
     }
 
-    /// `steps` further along the list (back if negative), round and round.
-    pub fn cycle(self, steps: i32) -> Weapon {
+    /// `steps` further along the list (back if negative), round and round,
+    /// counting only those `kept` (empty hands always are).
+    pub fn cycle(self, steps: i32, kept: impl Fn(Weapon) -> bool) -> Weapon {
         let n = Weapon::ALL.len() as i32;
-        let i = Weapon::ALL.iter().position(|w| *w == self).unwrap_or(0) as i32;
-        Weapon::ALL[(i + steps).rem_euclid(n) as usize]
+        let mut i = self as i32;
+        for _ in 0..steps.unsigned_abs() {
+            for _ in 0..n {
+                i = (i + steps.signum()).rem_euclid(n);
+                if i == 0 || kept(Weapon::ALL[i as usize]) {
+                    break;
+                }
+            }
+        }
+        Weapon::ALL[i as usize]
     }
 
     /// What it uses up, a round a shot.
@@ -494,16 +505,25 @@ fn switch_weapon(
         let steps = wheel.trunc();
         if steps != 0.0 {
             *wheel -= steps;
-            let next = settings.weapon.cycle(-steps as i32);
+            let next = settings.weapon.cycle(-steps as i32, |w| settings.carries(w));
             settings.weapon = next;
         }
         for (key, weapon) in Weapon::KEYS.into_iter().zip(Weapon::ALL) {
-            if keys.just_pressed(key) {
+            if !keys.just_pressed(key) {
+                continue;
+            }
+            if settings.carries(weapon) {
                 settings.weapon = weapon;
+            } else {
+                arsenal.say(format!("No {}: spawn one (Q) or turn it on in the settings", weapon.name().to_lowercase()));
             }
         }
     } else {
         *wheel = 0.0;
+    }
+    // Put away in the settings: back to empty hands.
+    if !settings.carries(settings.weapon) {
+        settings.weapon = Weapon::Empty;
     }
     // Changed here or in the menu: the new one comes up, and the trigger
     // has to be let go first.
@@ -908,10 +928,9 @@ fn show_weapon(
     let dt = time.delta_secs();
     held.time += dt;
     let speed = Vec2::new(player.vel.x, player.vel.z).length();
-    let walking = player.mode == MoveMode::Walk && player.grounded && speed > 0.5;
     held.bob += dt * speed * 1.3;
     // Ease the sway in and out rather than snapping.
-    let target = if walking { 1.0 } else { 0.0 };
+    let target = if player.striding() { 1.0 } else { 0.0 };
     held.sway += (target - held.sway) * (1.0 - (-8.0 * dt).exp());
     let raise = (combat.since_switch / RAISE).min(1.0);
     let drop = drop.max((1.0 - raise).powi(2));
@@ -964,14 +983,24 @@ mod tests {
 
     #[test]
     fn the_scroll_wheel_goes_round_the_weapons() {
-        assert_eq!(Weapon::Empty.cycle(1), Weapon::Gun);
-        assert_eq!(Weapon::Gun.cycle(1), Weapon::Javelin);
-        assert_eq!(Weapon::Javelin.cycle(1), Weapon::Energy);
-        assert_eq!(Weapon::Energy.cycle(1), Weapon::Shotgun);
-        assert_eq!(Weapon::Gravity.cycle(1), Weapon::Empty);
-        assert_eq!(Weapon::Empty.cycle(-1), Weapon::Gravity);
-        assert_eq!(Weapon::Gun.cycle(-11), Weapon::Empty);
-        assert_eq!(Weapon::Javelin.cycle(10), Weapon::Javelin);
+        let all = |_| true;
+        assert_eq!(Weapon::Empty.cycle(1, all), Weapon::Gun);
+        assert_eq!(Weapon::Gun.cycle(1, all), Weapon::Javelin);
+        assert_eq!(Weapon::Javelin.cycle(1, all), Weapon::Energy);
+        assert_eq!(Weapon::Energy.cycle(1, all), Weapon::Shotgun);
+        assert_eq!(Weapon::Gravity.cycle(1, all), Weapon::Empty);
+        assert_eq!(Weapon::Empty.cycle(-1, all), Weapon::Gravity);
+        assert_eq!(Weapon::Gun.cycle(-11, all), Weapon::Empty);
+        assert_eq!(Weapon::Javelin.cycle(10, all), Weapon::Javelin);
+        // Only those carried: at first, the pistol and the gravity gun.
+        let settings = PlayerSettings::default();
+        let carried = |w| settings.carries(w);
+        assert_eq!(Weapon::Empty.cycle(1, carried), Weapon::Gun);
+        assert_eq!(Weapon::Gun.cycle(1, carried), Weapon::Gravity);
+        assert_eq!(Weapon::Gravity.cycle(1, carried), Weapon::Empty);
+        assert_eq!(Weapon::Gun.cycle(-2, carried), Weapon::Gravity);
+        assert_eq!(Weapon::Gun.cycle(3, carried), Weapon::Gun);
+        assert_eq!(Weapon::Javelin.cycle(1, |_| false), Weapon::Empty);
         assert_eq!(Weapon::named("energy"), Some(Weapon::Energy));
         assert_eq!(Weapon::named("JAV"), Some(Weapon::Javelin));
         assert_eq!(Weapon::named(""), None);

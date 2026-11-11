@@ -13,6 +13,7 @@ use crate::cubes::DENSITY;
 use crate::enemies::{EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
+use crate::pickups::Loot;
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
@@ -203,6 +204,9 @@ fn weapon_bar(ctx: &egui::Context, settings: &crate::PlayerSettings, combat: &Co
                 ui.set_max_width((ctx.content_rect().width() - 40.0).max(200.0));
                 ui.horizontal_wrapped(|ui| {
                     for (k, w) in Weapon::ALL.into_iter().enumerate() {
+                        if !settings.carries(w) {
+                            continue;
+                        }
                         let key = (k + 1) % 10;
                         let left = arsenal.left(w).filter(|_| !settings.unlimited_ammo);
                         let name = match (w, left) {
@@ -384,11 +388,16 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
             pick(ui, "Creatures", &of(|k| k.species().is_some_and(|s| s.fights())));
             pick(ui, "Wildlife", &of(|k| k.species().is_some_and(|s| !s.fights())));
             pick(ui, "Vehicles", &of(|k| k.vehicle().is_some()));
+            pick(ui, "Weapons", &of(|k| matches!(k.loot(), Some(Loot::Weapon(_)))));
+            pick(ui, "Ammunition and health", &of(|k| k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_)))));
             ui.add_space(4.0);
             let shown = s.hover.unwrap_or(s.chosen);
             ui.label(egui::RichText::new(format!("{}: {}", shown.name(), shown.about())).small());
             ui.separator();
             egui::Grid::new("spawn_options").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("How many");
+                ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
+                ui.end_row();
                 ui.label("Cube size");
                 ui.horizontal(|ui| {
                     ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
@@ -720,12 +729,23 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
     });
     egui::CollapsingHeader::new("Weapons").default_open(false).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.label("Carried");
+            for w in Weapon::ALL.into_iter().skip(1) {
+                ui.checkbox(&mut p.carried[w as usize], w.short()).on_hover_text(format!("{}: {}", w.name(), w.about()));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.label("In hand");
-            for w in Weapon::ALL {
+            let carried: Vec<Weapon> = Weapon::ALL.into_iter().filter(|w| p.carries(*w)).collect();
+            for w in carried {
                 ui.selectable_value(&mut p.weapon, w, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about()));
             }
         });
-        ui.label(egui::RichText::new("(the scroll wheel and the number keys change it)").small().weak());
+        ui.label(
+            egui::RichText::new("(the scroll wheel and the number keys change it, among those carried; walking over one spawned from the menu picks it up)")
+                .small()
+                .weak(),
+        );
         ui.add_space(4.0);
         egui::Grid::new("weapon_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label(egui::RichText::new("Ammunition").strong());

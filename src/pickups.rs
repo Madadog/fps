@@ -2,11 +2,13 @@
 //! scattered through a new one (a setting), and more dropped by enemies as
 //! they die (what they carried, if they were armed). Walking over one picks
 //! it up, if there's room for what's in it; those there's no room for stay.
+//! Weapons too, from the spawn menu: one not carried yet is added to those
+//! that are, and comes to hand, with a box of what it shoots.
 
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
 
-use crate::combat::{Ammo, Arsenal, Combat, WeaponSet};
+use crate::combat::{Ammo, Arsenal, Combat, Weapon, WeaponSet};
 use crate::enemies::{Creature, CreatureRng, Species};
 use crate::maze::Rng;
 use crate::player::{HALF, MoveMode, Player, RADIUS};
@@ -22,15 +24,19 @@ pub const HEALTH: f32 = 25.0;
 const DROPS: f32 = 0.4;
 /// Dropped boxes kept; more and the oldest go.
 const DROPPED: usize = 40;
-/// How big a box's picture is (m), and how high above the floor it floats.
+/// How big a box's picture is (m), and a weapon's; how high above the
+/// floor they float.
 const SIZE: f32 = 0.55;
-const FLOAT: f32 = 0.5;
+const WEAPON_SIZE: f32 = 0.8;
+pub const FLOAT: f32 = 0.5;
 
 /// What's in a box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loot {
     Ammo(Ammo),
     Health,
+    /// One of the weapons (not empty hands).
+    Weapon(Weapon),
 }
 
 impl Loot {
@@ -43,10 +49,31 @@ impl Loot {
         Loot::Health,
     ];
 
-    fn index(self) -> usize {
+    /// All of them: the boxes, then the weapons.
+    pub const EVERY: [Loot; 15] = [
+        Loot::Ammo(Ammo::Bullets),
+        Loot::Ammo(Ammo::Shells),
+        Loot::Ammo(Ammo::Cells),
+        Loot::Ammo(Ammo::Rockets),
+        Loot::Ammo(Ammo::Grenades),
+        Loot::Health,
+        Loot::Weapon(Weapon::Gun),
+        Loot::Weapon(Weapon::Javelin),
+        Loot::Weapon(Weapon::Energy),
+        Loot::Weapon(Weapon::Shotgun),
+        Loot::Weapon(Weapon::Smg),
+        Loot::Weapon(Weapon::Rail),
+        Loot::Weapon(Weapon::Rocket),
+        Loot::Weapon(Weapon::Grenade),
+        Loot::Weapon(Weapon::Gravity),
+    ];
+
+    /// Where it is in [`Loot::EVERY`].
+    pub fn index(self) -> usize {
         match self {
             Loot::Ammo(a) => a as usize,
             Loot::Health => 5,
+            Loot::Weapon(w) => 5 + (w as usize).max(1),
         }
     }
 
@@ -55,6 +82,29 @@ impl Loot {
         match self {
             Loot::Ammo(a) => a.name(),
             Loot::Health => "health",
+            Loot::Weapon(w) => match w {
+                Weapon::Empty | Weapon::Gun => "pistol",
+                Weapon::Javelin => "javelin",
+                Weapon::Energy => "energy",
+                Weapon::Shotgun => "shotgun",
+                Weapon::Smg => "machine_gun",
+                Weapon::Rail => "railgun",
+                Weapon::Rocket => "rocket_launcher",
+                Weapon::Grenade => "grenade_launcher",
+                Weapon::Gravity => "gravity_gun",
+            },
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Loot::Ammo(Ammo::Bullets) => "Bullets",
+            Loot::Ammo(Ammo::Shells) => "Shells",
+            Loot::Ammo(Ammo::Cells) => "Cells",
+            Loot::Ammo(Ammo::Rockets) => "Rockets",
+            Loot::Ammo(Ammo::Grenades) => "Grenades",
+            Loot::Health => "Health",
+            Loot::Weapon(w) => w.short(),
         }
     }
 
@@ -71,15 +121,26 @@ impl Loot {
         Loot::Health
     }
 
-    /// Take it, if there's room for any of it: what to say of it.
-    pub fn take(self, arsenal: &mut Arsenal, combat: &mut Combat, most_health: f32) -> Option<String> {
+    /// Take it, if there's room for any of it: what to say of it. A weapon
+    /// not carried yet comes to hand.
+    pub fn take(self, arsenal: &mut Arsenal, combat: &mut Combat, settings: &mut PlayerSettings) -> Option<String> {
         match self {
             Loot::Ammo(ammo) => {
                 let taken = arsenal.add(ammo, ammo.amounts().2);
                 (taken > 0).then(|| format!("+{taken} {}", ammo.name()))
             }
+            Loot::Weapon(weapon) => {
+                let new = !settings.carries(weapon);
+                let taken = weapon.ammo().map_or(0, |ammo| arsenal.add(ammo, ammo.amounts().2));
+                if new {
+                    settings.carried[weapon as usize] = true;
+                    settings.weapon = weapon;
+                    return Some(format!("+ {}", weapon.name()));
+                }
+                (taken > 0).then(|| format!("+{taken} {}", weapon.ammo().map_or("", Ammo::name)))
+            }
             Loot::Health => {
-                let to = (combat.health + HEALTH).min(most_health);
+                let to = (combat.health + HEALTH).min(settings.health);
                 let gained = to - combat.health;
                 (gained >= 1.0).then(|| {
                     combat.health = to;
@@ -103,9 +164,11 @@ pub struct Pickup {
 
 #[derive(Resource)]
 pub struct PickupAssets {
+    /// A box's, and a weapon's.
     quad: Handle<Mesh>,
-    /// Per [`Loot`].
-    looks: [Handle<StandardMaterial>; 6],
+    wide: Handle<Mesh>,
+    /// Per [`Loot::EVERY`].
+    looks: [Handle<StandardMaterial>; 15],
 }
 
 pub struct PickupPlugin;
@@ -125,7 +188,7 @@ fn load(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let looks = Loot::ALL.map(|loot| {
+    let looks = Loot::EVERY.map(|loot| {
         let nearest = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
         let image: Handle<Image> = server.load_builder().with_settings(nearest).load(format!("pickups/{}.png", loot.file()));
         materials.add(StandardMaterial {
@@ -137,13 +200,15 @@ fn load(
             ..default()
         })
     });
-    commands.insert_resource(PickupAssets { quad: meshes.add(Rectangle::new(SIZE, SIZE)), looks });
+    let (quad, wide) = (meshes.add(Rectangle::new(SIZE, SIZE)), meshes.add(Rectangle::new(WEAPON_SIZE, WEAPON_SIZE)));
+    commands.insert_resource(PickupAssets { quad, wide, looks });
 }
 
 /// Put a box of `loot` floating over the floor at `floor`.
 pub fn spawn(commands: &mut Commands, assets: &PickupAssets, loot: Loot, floor: Vec3, dropped: bool) -> Entity {
     let at = floor + Vec3::Y * FLOAT;
-    let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[loot.index()].clone()));
+    let quad = if matches!(loot, Loot::Weapon(_)) { &assets.wide } else { &assets.quad };
+    let look = (Mesh3d(quad.clone()), MeshMaterial3d(assets.looks[loot.index()].clone()));
     commands.spawn((MazeEntity, look, Transform::from_translation(at), Pickup { loot, at, age: 0.0, dropped })).id()
 }
 
@@ -213,7 +278,7 @@ fn collect(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
-    settings: Res<PlayerSettings>,
+    mut settings: ResMut<PlayerSettings>,
     player: Res<Player>,
     mut arsenal: ResMut<Arsenal>,
     mut combat: ResMut<Combat>,
@@ -235,9 +300,14 @@ fn collect(
         if !reaching || player.pos.distance(p.at) > near {
             continue;
         }
-        if let Some(said) = p.loot.take(&mut arsenal, &mut combat, settings.health) {
+        if let Some(said) = p.loot.take(&mut arsenal, &mut combat, &mut settings) {
             arsenal.say(said);
-            sfx.play(if p.loot == Loot::Health { Sound::PickupHealth } else { Sound::PickupAmmo });
+            let sound = match p.loot {
+                Loot::Health => Sound::PickupHealth,
+                Loot::Weapon(_) => Sound::Switch,
+                Loot::Ammo(_) => Sound::PickupAmmo,
+            };
+            sfx.play(sound);
             commands.entity(entity).despawn();
         }
     }
@@ -250,19 +320,32 @@ mod tests {
     #[test]
     fn boxes_are_taken_only_when_theres_room() {
         let (mut arsenal, mut combat) = (Arsenal::default(), Combat::default());
+        let mut settings = PlayerSettings { health: 100.0, ..default() };
+        let s = &mut settings;
         // Health: none when it's full; up to full when it isn't.
-        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, 100.0), None);
+        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s), None);
         combat.health = 90.0;
-        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, 100.0).as_deref(), Some("+10 health"));
+        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s).as_deref(), Some("+10 health"));
         combat.health = 20.0;
-        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, 100.0).as_deref(), Some("+25 health"));
+        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s).as_deref(), Some("+25 health"));
         assert_eq!(combat.health, 45.0);
         // Ammunition: a boxful, or what there's room for, or none.
         let shells = Loot::Ammo(Ammo::Shells);
-        assert_eq!(shells.take(&mut arsenal, &mut combat, 100.0).as_deref(), Some("+8 shells"));
+        assert_eq!(shells.take(&mut arsenal, &mut combat, s).as_deref(), Some("+8 shells"));
         arsenal.ammo[Ammo::Shells as usize] = Ammo::Shells.amounts().1 - 3;
-        assert_eq!(shells.take(&mut arsenal, &mut combat, 100.0).as_deref(), Some("+3 shells"));
-        assert_eq!(shells.take(&mut arsenal, &mut combat, 100.0), None);
+        assert_eq!(shells.take(&mut arsenal, &mut combat, s).as_deref(), Some("+3 shells"));
+        assert_eq!(shells.take(&mut arsenal, &mut combat, s), None);
+        // A weapon not carried: carried from then on, and in hand.
+        let rockets = Loot::Weapon(Weapon::Rocket);
+        assert!(!s.carries(Weapon::Rocket));
+        assert_eq!(rockets.take(&mut arsenal, &mut combat, s).as_deref(), Some("+ Rocket launcher"));
+        assert!(s.carries(Weapon::Rocket) && s.weapon == Weapon::Rocket);
+        // Another: what it shoots, while there's room for it.
+        assert_eq!(rockets.take(&mut arsenal, &mut combat, s).as_deref(), Some("+4 rockets"));
+        arsenal.ammo[Ammo::Rockets as usize] = Ammo::Rockets.amounts().1;
+        assert_eq!(rockets.take(&mut arsenal, &mut combat, s), None);
+        // One that shoots nothing, carried: stays where it is.
+        assert_eq!(Loot::Weapon(Weapon::Gravity).take(&mut arsenal, &mut combat, s), None);
     }
 
     #[test]
@@ -275,8 +358,12 @@ mod tests {
         }
         for (loot, n) in Loot::ALL.into_iter().zip(counts) {
             assert!(n > 20, "{loot:?} only {n} times in 600");
+        }
+        for (k, loot) in Loot::EVERY.into_iter().enumerate() {
+            assert_eq!(loot.index(), k);
             assert!(dir.join(format!("{}.png", loot.file())).is_file(), "no picture of {loot:?}");
         }
+        assert!(Weapon::ALL.into_iter().skip(1).all(|w| Loot::EVERY.contains(&Loot::Weapon(w))));
         assert!(counts[0] > counts[2] && counts[1] > counts[3]);
         // Armed enemies drop what they shoot; the rest, anything; not always.
         let mut some = 0;

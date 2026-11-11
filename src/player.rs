@@ -269,6 +269,13 @@ impl Player {
         (from, self.look_rotation() * Vec3::NEG_Z)
     }
 
+    /// Walking along on the ground (not standing, flying or riding in a
+    /// vehicle): what's in hand bobs.
+    pub fn striding(&self) -> bool {
+        let speed = Vec2::new(self.vel.x, self.vel.z).length();
+        self.mode == MoveMode::Walk && self.grounded && self.seat.is_none() && speed > 0.5
+    }
+
     /// Point used for breadcrumbs: the feet when walking, the body otherwise.
     fn marker(&self) -> Vec3 {
         match self.mode {

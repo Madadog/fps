@@ -13,7 +13,8 @@
 //!   hoppers, statues, turtles, sheep, pigeons (how many; creatures=0: none
 //!   of any), armed (their
 //!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
-//!   rockets|grenades|gravity: the start of a name; gun=0|1 also works), ammo
+//!   rockets|grenades|gravity: the start of a name, carried from then on;
+//!   gun=0|1 also works), weapons (all, or a list: the ones carried), ammo
 //!   (0: unlimited; N: that many of everything), pickups (how many boxes lie
 //!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
@@ -25,8 +26,9 @@
 //!   side on, or facing away with the extra `ahead`; cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
 //!   guide), ride (the ride acceleration); spawn (any spawn menu item's name:
-//!   what right click spawns), side (enemy|ally|none), carry (a weapon)
-//!   and segments, for the spawn menu; press and hold also take Fire and Right
+//!   what right click spawns: a weapon by its short name, box:NAME for
+//!   ammunition or health), side (enemy|ally|none), carry (a weapon),
+//!   segments and count (how many at a time), for the spawn menu; press and hold also take Fire and Right
 //!   (the left and right mouse buttons; Middle is the middle one), wheel
 //!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
 //! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
@@ -64,6 +66,7 @@ use crate::javelin::Quiver;
 use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, TerrainStyle};
+use crate::pickups::Loot;
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving, Vehicle, VehicleAssets};
 use crate::{Category, CurrentWorld, GameState, MazeSettings, MenuTab, PlayerSettings};
@@ -134,7 +137,10 @@ fn apply_preset(
         enemy_settings.armed = n;
     }
     if let Some(v) = shot.get("spawn") {
-        spawn.chosen = Spawnable::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(v)).unwrap_or(Spawnable::Cube);
+        // (box:NAME for ammunition or health: rockets alone is the launcher.)
+        let (boxed, v) = v.strip_prefix("box:").map_or((false, v), |v| (true, v));
+        let found = |k: &Spawnable| k.name().eq_ignore_ascii_case(v) && (!boxed || k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_))));
+        spawn.chosen = Spawnable::ALL.into_iter().find(found).unwrap_or(Spawnable::Cube);
     }
     if let Some(n) = shot.num("ammo") {
         player_settings.unlimited_ammo = n == 0.0;
@@ -156,11 +162,22 @@ fn apply_preset(
     if let Some(n) = shot.num("segments") {
         spawn.length = n as usize;
     }
+    if let Some(n) = shot.num("count") {
+        spawn.count = n as u32;
+    }
     if let Some(v) = shot.get("gun") {
         player_settings.weapon = if v == "1" { Weapon::Gun } else { Weapon::Empty };
     }
     if let Some(v) = shot.get("weapon") {
-        player_settings.weapon = Weapon::named(v).unwrap_or(Weapon::Gun);
+        let weapon = Weapon::named(v).unwrap_or(Weapon::Gun);
+        player_settings.weapon = weapon;
+        player_settings.carried[weapon as usize] = true;
+    }
+    if let Some(v) = shot.get("weapons") {
+        // all, or a list: those carried (and nothing else).
+        for w in Weapon::ALL.into_iter().skip(1) {
+            player_settings.carried[w as usize] = v == "all" || v.split(',').any(|n| Weapon::named(n) == Some(w));
+        }
     }
     if let Some(v) = shot.get("dash") {
         player_settings.dash = DashMode::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(v)).unwrap_or_default();

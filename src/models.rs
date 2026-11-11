@@ -2065,9 +2065,8 @@ fn animate_gun(
         }
         // Bob while walking, like the sprite.
         let speed = Vec2::new(player.vel.x, player.vel.z).length();
-        let walking = player.mode == MoveMode::Walk && player.grounded && speed > 0.5;
         gun.bob += dt * speed * 1.3;
-        gun.sway += ((walking as u8 as f32) - gun.sway) * (1.0 - (-8.0 * dt).exp());
+        gun.sway += ((player.striding() as u8 as f32) - gun.sway) * (1.0 - (-8.0 * dt).exp());
         // Lag behind turns a little.
         let look = Vec2::new(player.yaw, player.pitch);
         let turned = (look - gun.last_look).clamp(Vec2::splat(-0.2), Vec2::splat(0.2));
@@ -2186,9 +2185,8 @@ fn animate_javelin(
     let dt = time.delta_secs();
     j.time += dt;
     let speed = Vec2::new(player.vel.x, player.vel.z).length();
-    let walking = player.mode == MoveMode::Walk && player.grounded && speed > 0.5;
     j.bob += dt * speed * 1.3;
-    j.sway += ((walking as u8 as f32) - j.sway) * (1.0 - (-8.0 * dt).exp());
+    j.sway += ((player.striding() as u8 as f32) - j.sway) * (1.0 - (-8.0 * dt).exp());
     let (at, dir) = match quiver.ride {
         Some(_) => {
             let judder = Vec3::new((j.time * 71.0).sin(), (j.time * 53.0).cos(), 0.0) * 0.003;
