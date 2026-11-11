@@ -11,9 +11,10 @@
 //! hold them to each other or to the world; ropes and springs show.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use bevy::prelude::*;
-use rapier3d::prelude::{ImpulseJointHandle, RigidBodyHandle};
+use rapier3d::prelude::{Collider, ImpulseJointHandle, RigidBodyHandle};
 
 use crate::collision::{CollisionWorld, Obb};
 use crate::effects::EffectGizmos;
@@ -79,6 +80,9 @@ pub struct Props {
     /// Each prop's speed last frame, to hear knocks by.
     speeds: HashMap<RigidBodyHandle, Vec3>,
     meshes: HashMap<[u32; 4], Handle<Mesh>>,
+    /// A new world's surfaces being made on another thread (a big world's
+    /// take a while): props hold still until they're in.
+    surfaces: Option<Arc<OnceLock<Option<Collider>>>>,
 }
 
 impl Props {
@@ -273,9 +277,22 @@ fn simulate(
     mut removed: RemovedComponents<Prop>,
 ) {
     let state = &mut *state;
-    // A new world: its surfaces (the old props went with the old one).
+    // A new world: its surfaces (the old props went with the old one), made
+    // off to the side.
     if current.as_ref().is_some_and(|c| c.is_changed()) {
-        state.physics.set_world(world.triangles());
+        state.physics.put_world(None);
+        let (made, tris) = (Arc::new(OnceLock::new()), world.triangles().to_vec());
+        let to = made.clone();
+        std::thread::spawn(move || {
+            let _ = to.set(physics::world_collider(&tris));
+        });
+        state.surfaces = Some(made);
+    }
+    if let Some(made) = &state.surfaces
+        && let Some(mesh) = made.get()
+    {
+        state.physics.put_world(mesh.clone());
+        state.surfaces = None;
     }
     // Props that went (with the world, or removed): out of the simulation,
     // and the joints that held them.
@@ -310,7 +327,9 @@ fn simulate(
     for (_, creature) in creatures.iter().filter(|(_, c)| c.brain.alive()) {
         physics::press(&mut state.physics, &creature.brain.body.touches, body, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
     }
-    state.physics.step(dt);
+    if state.surfaces.is_none() {
+        state.physics.step(dt);
+    }
 
     let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
     world.boxes.clear();

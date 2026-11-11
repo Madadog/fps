@@ -700,11 +700,14 @@ impl CurrentWorld {
     }
 }
 
-/// Which cell the player is in, and the way from there to the goal.
+/// Which cell the player is in, and the way from there to the goal (only
+/// while it's shown).
 #[derive(Resource, Default)]
 pub struct CellTracker {
     pub cell: Option<u32>,
     pub path: Vec<u32>,
+    /// Whether `path` is the way from `cell` (none if there's no way).
+    routed: bool,
     /// The last cell the player stood on.
     pub safe: Option<u32>,
 }
@@ -966,6 +969,7 @@ fn regenerate(
     player.place(current.cell_eye(current.start()), current.start_facing());
     tracker.cell = None;
     tracker.path.clear();
+    tracker.routed = false;
     tracker.safe = None;
     game.won = None;
     game.win_dialog = false;
@@ -1032,12 +1036,26 @@ fn global_keys(
     }
 }
 
-fn track_cell(player: Res<Player>, current: Option<Res<CurrentWorld>>, mut tracker: ResMut<CellTracker>) {
+fn track_cell(
+    game: Res<GameState>,
+    player: Res<Player>,
+    current: Option<Res<CurrentWorld>>,
+    mut tracker: ResMut<CellTracker>,
+) {
     let Some(current) = current else { return };
     let cell = current.locate(player.pos, tracker.cell);
-    if cell != tracker.cell || (tracker.path.is_empty() && cell.is_some()) {
+    if cell != tracker.cell {
         tracker.cell = cell;
+        tracker.routed = false;
+    }
+    // The way to the goal is only looked for while it's shown, once per cell
+    // (it's a search of the whole world).
+    if !game.show_path {
+        tracker.path.clear();
+        tracker.routed = false;
+    } else if !tracker.routed {
         tracker.path = cell.map(|c| current.path_to_goal(c)).unwrap_or_default();
+        tracker.routed = true;
     }
     if player.grounded && cell.is_some() {
         tracker.safe = cell;

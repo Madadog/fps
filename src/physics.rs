@@ -19,9 +19,10 @@
 use bevy::prelude::*;
 use rapier3d::parry::shape::TriMeshFlags;
 use rapier3d::prelude::{
-    ActiveHooks, ColliderBuilder, ColliderHandle, ContactModificationContext, GenericJoint, GenericJointBuilder, Group,
-    ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis, PhysicsHooks, PhysicsWorld, Pose,
-    RigidBodyBuilder, RigidBodyHandle, RigidBodyType, RopeJointBuilder, SpringJointBuilder,
+    ActiveHooks, Collider, ColliderBuilder, ColliderHandle, ContactModificationContext, GenericJoint,
+    GenericJointBuilder, Group, ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis,
+    PhysicsHooks, PhysicsWorld, Pose, RigidBodyBuilder, RigidBodyHandle, RigidBodyType, RopeJointBuilder,
+    SpringJointBuilder,
 };
 
 use crate::collision::{CollisionWorld, Form, Obb, closest_segments, wedge_points};
@@ -351,34 +352,21 @@ impl Physics {
         Physics { world, ground, mesh: None }
     }
 
-    /// The world's surfaces, solid from either side, smooth over the seams
-    /// between them (a box sliding over a floor of many triangles doesn't
-    /// catch on their edges). A triangle back to back with another (a 2D
-    /// maze's floor and its underside) is left out: one does for both.
+    /// The world's surfaces (made here and now: see [`world_collider`]).
+    #[cfg(test)]
     pub fn set_world(&mut self, tris: &[[Vec3; 3]]) {
-        let _timer = Timer(std::time::Instant::now(), tris.len());
+        self.put_world(world_collider(tris));
+    }
+
+    /// The world's surfaces made by [`world_collider`] (none: there are
+    /// none), in place of the last.
+    pub fn put_world(&mut self, mesh: Option<Collider>) {
         if let Some(old) = self.mesh.take() {
             self.world.remove_collider(old);
         }
-        let key = |t: &[Vec3; 3]| {
-            let mut k = t.map(|v| (v * 1000.0).round().as_ivec3().to_array());
-            k.sort();
-            k
-        };
-        let mut seen = std::collections::HashSet::new();
-        let kept: Vec<&[Vec3; 3]> = tris.iter().filter(|t| seen.insert(key(t))).collect();
-        if kept.is_empty() {
-            return;
+        if let Some(mesh) = mesh {
+            self.mesh = Some(self.world.insert_collider(mesh, Some(self.ground)));
         }
-        let vertices: Vec<Vec3> = kept.iter().flat_map(|t| t.iter()).copied().collect();
-        let indices: Vec<[u32; 3]> = (0..kept.len() as u32).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
-        let smooth = TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
-        let plain = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
-        let built = ColliderBuilder::trimesh_with_flags(vertices.clone(), indices.clone(), smooth)
-            .or_else(|_| ColliderBuilder::trimesh_with_flags(vertices, indices, plain));
-        let Ok(mesh) = built else { return };
-        let mesh = mesh.friction(0.7).collision_groups(groups(WORLD, PROPS));
-        self.mesh = Some(self.world.insert_collider(mesh, Some(self.ground)));
     }
 
     /// A prop: `shape` made of `stuff`, at `pos` turned `rot`.
@@ -594,6 +582,38 @@ impl Drop for Timer {
     fn drop(&mut self) {
         debug!("physics: the world's {} triangles set up in {:.0} ms", self.1, self.0.elapsed().as_secs_f32() * 1000.0);
     }
+}
+
+/// The world's surfaces (`tris`) as what props land on, for
+/// [`Physics::put_world`]: solid from either side, smooth over the seams
+/// between them (a box sliding over a floor of many triangles doesn't catch
+/// on their edges); none if there are none. Slow for a big world (a fifth of
+/// a second for 600 m of terrain), so it can be made on another thread.
+pub fn world_collider(tris: &[[Vec3; 3]]) -> Option<Collider> {
+    let _timer = Timer(std::time::Instant::now(), tris.len());
+    // A triangle back to back with another (a 2D maze's floor and its
+    // underside) is left out: one does for both.
+    let key = |t: &[Vec3; 3]| {
+        let mut k = t.map(|v| (v * 1000.0).round().as_ivec3().to_array());
+        k.sort();
+        k
+    };
+    let mut seen = std::collections::HashSet::new();
+    let kept: Vec<&[Vec3; 3]> = tris.iter().filter(|t| seen.insert(key(t))).collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let mesh = |flags: TriMeshFlags| {
+        let vertices: Vec<Vec3> = kept.iter().flat_map(|t| t.iter()).copied().collect();
+        let indices: Vec<[u32; 3]> = (0..kept.len() as u32).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
+        ColliderBuilder::trimesh_with_flags(vertices, indices, flags)
+    };
+    // Edges between faces smoothed over, so what slides across them isn't
+    // tripped up; failing that, plain.
+    let smooth = TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+    let plain = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+    let mesh = mesh(smooth).or_else(|_| mesh(plain)).ok()?;
+    Some(mesh.friction(0.7).collision_groups(groups(WORLD, PROPS)).build())
 }
 
 /// What a mover is made of: a character's capsule, or a vehicle's boxes.
