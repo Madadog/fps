@@ -1114,7 +1114,7 @@ impl Plugin for VehiclePlugin {
             .add_systems(Startup, load)
             .add_systems(
                 Update,
-                (park.run_if(resource_exists_and_changed::<CurrentWorld>), drive, animate).chain().before(PlayerSet),
+                (park.run_if(resource_exists_and_changed::<CurrentWorld>), drive, animate).chain().after(crate::hands::GrabSet).before(PlayerSet),
             )
             .add_systems(Update, register.after(PhysicsSet));
     }
@@ -1244,7 +1244,7 @@ fn drive(
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Props>,
     creature_assets: Option<Res<CreatureAssets>>,
-    (settings, mut sfx): (Res<PlayerSettings>, ResMut<Sfx>),
+    (settings, mut sfx, hands): (Res<PlayerSettings>, ResMut<Sfx>, Res<crate::hands::Hands>),
 ) {
     let dt = time.delta_secs().min(0.05);
     if let Some((_, left)) = &mut driving.note {
@@ -1271,7 +1271,8 @@ fn drive(
     let near_ride = near.and_then(|(e, _)| rides.get(e).ok()).filter(|_| driving.vehicle.is_none());
     driving.near = near_ride.map(|(_, r)| r.v.kind);
     driving.overturned = near_ride.is_some_and(|(_, r)| r.v.overturned() && !r.v.flipping());
-    if keys.just_pressed(KeyCode::KeyE) {
+    // (Unless E picked something up or put it down.)
+    if keys.just_pressed(KeyCode::KeyE) && !hands.took_e {
         // Lying the wrong way up, near it or in it: turned back over.
         let upset = driving.vehicle.or(near.map(|(e, _)| e)).filter(|e| rides.get(*e).is_ok_and(|(_, r)| r.v.overturned() && !r.v.flipping()));
         match (upset, driving.vehicle) {

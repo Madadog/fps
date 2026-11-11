@@ -12,6 +12,7 @@ mod energy;
 mod explosives;
 mod geometry;
 mod gravity;
+mod hands;
 mod javelin;
 mod maze;
 mod mesher;
@@ -72,7 +73,7 @@ fn main() {
             vehicles::VehiclePlugin,
         ))
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
-        .add_plugins(player_sprite::PlayerSpritePlugin)
+        .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())

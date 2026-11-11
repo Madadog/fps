@@ -13,6 +13,7 @@ use crate::props::DENSITY;
 use crate::enemies::{EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
+use crate::hands::Hands;
 use crate::pickups::Loot;
 use crate::physics::Stuff;
 use crate::spawn::{SpawnSettings, Spawnable};
@@ -39,7 +40,7 @@ pub fn ui(
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
     underwater: Res<Underwater>,
-    driving: Res<Driving>,
+    (driving, hands): (Res<Driving>, Res<Hands>),
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -57,6 +58,9 @@ pub fn ui(
     }
     if game.playing() && player_settings.weapon == Weapon::Gravity && driving.kind.is_none() {
         gravity_hud(ctx, grip.holding());
+    }
+    if game.playing() && driving.kind.is_none() {
+        hands_hud(ctx, &hands);
     }
     if underwater.0 {
         // Behind everything else egui draws: over the world, under the HUD.
@@ -182,6 +186,27 @@ fn gravity_hud(ctx: &egui::Context, holding: bool) {
             panel_frame().show(ui, |ui| {
                 let help = egui::RichText::new(help).small().color(egui::Color32::from_gray(200));
                 ui.add(egui::Label::new(help).extend());
+            });
+        });
+}
+
+/// Carrying something: how to put it down or throw it; within reach of
+/// something to pick up, that it can be (or that it's too heavy).
+fn hands_hud(ctx: &egui::Context, hands: &Hands) {
+    let text = match (hands.full(), hands.offer) {
+        (true, _) => "E put it down · left click throw it".to_string(),
+        (false, Some((name, mass, false))) => format!("E pick up the {name} ({mass:.0} kg)"),
+        (false, Some((name, mass, true))) if mass.is_finite() => format!("The {name} is too heavy to lift ({mass:.0} kg)"),
+        (false, Some((name, _, true))) => format!("The {name} is fixed in place"),
+        (false, None) => return,
+    };
+    egui::Area::new(egui::Id::new("hands"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -100.0])
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            panel_frame().show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(text).monospace().color(egui::Color32::from_rgb(255, 215, 119))).extend());
             });
         });
 }
@@ -320,7 +345,7 @@ fn hud(
                              F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
                              1-9, 0 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\
                              call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it)\n\
-                             Q spawn menu · E get in / out of a vehicle · M 3D models · R new world · Esc menu · F1 hide help",
+                             Q spawn menu · E pick up / put down, get in / out of a vehicle · M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
                         .small(),
