@@ -20,6 +20,7 @@ mod models;
 mod physics;
 mod pickups;
 mod player;
+mod player_sprite;
 mod procedural;
 mod sfx;
 mod spawn;
@@ -71,6 +72,7 @@ fn main() {
             vehicles::VehiclePlugin,
         ))
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
+        .add_plugins(player_sprite::PlayerSpritePlugin)
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
