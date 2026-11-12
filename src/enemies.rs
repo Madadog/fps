@@ -239,6 +239,22 @@ impl Species {
         }
     }
 
+    /// What it does when it's driven and asked for its special move (none:
+    /// it has none).
+    pub fn special(self) -> Option<&'static str> {
+        match self {
+            Species::Brute => Some("charge"),
+            Species::Hopper => Some("leap at the crosshair"),
+            Species::Turtle => Some("into its shell, and out"),
+            Species::Statue => Some("turn to stone, and back"),
+            Species::Sheep => Some("bolt"),
+            Species::Pigeon => Some("take off, and land"),
+            Species::Bomber => Some("light the fuse"),
+            Species::Ghost => Some("call back its energy balls"),
+            _ => None,
+        }
+    }
+
     /// Full health (a centipede's, for each segment).
     fn health(self) -> f32 {
         match self {
@@ -617,14 +633,16 @@ pub enum Attack {
 }
 
 /// How the player drives a creature they've taken over: as they'd walk
-/// (relative to `yaw`), where they look, attacking (a click) and where the
-/// crosshair points.
+/// (relative to `yaw`), where they look, attacking (a click), its special
+/// move (a right click: [`Species::special`]) and where the crosshair
+/// points.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pilot {
     pub input: MoveInput,
     pub yaw: f32,
     pub pitch: f32,
     pub attack: bool,
+    pub special: bool,
     pub aim: Vec3,
 }
 
@@ -1330,7 +1348,9 @@ impl Brain {
     /// itself: going and facing where the controls say, and on a click,
     /// attacking as its kind does: shooting or throwing what it carries at
     /// the crosshair, spitting there, lighting its fuse (a bomber), or
-    /// hitting (biting) whoever's in front of it.
+    /// hitting (biting) whoever's in front of it. A right click does its
+    /// kind's special move ([`Brain::special`]), which it carries through
+    /// as it would of itself.
     pub fn pilot(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, c: &Pilot, dt: f32) -> Outcome {
         if self.dead || matches!(self.act, Act::Fuse(_)) {
             return self.think(s, cfg, rng, dt);
@@ -1350,67 +1370,217 @@ impl Brain {
         self.cell = s.level.locate(self.body.pos, self.cell).or(self.cell);
         (self.mind, self.quarry, self.focus) = (Mind::Wander, None, None);
         self.route.clear();
-        if !matches!(self.act, Act::Shell(_)) {
-            self.act = Act::Usual;
+        if c.special {
+            self.special(c, &mut out);
+            if matches!(self.act, Act::Fuse(_)) {
+                self.fallen(s);
+                return out;
+            }
         }
         self.body.yaw = c.yaw;
         self.body.pitch = if self.body.mode == MoveMode::Fly { c.pitch } else { 0.0 };
         let speed = cfg.speed(self.species).max(1.0) * if c.input.sprint { 1.6 } else { 1.0 };
-        if self.species == Species::Centipede {
-            let (sin, cos) = c.yaw.sin_cos();
-            let way = Vec3::new(cos, 0.0, -sin) * c.input.dir.x + Vec3::new(-sin, 0.0, -cos) * c.input.dir.y;
-            let goal = (way.length() > 0.1).then(|| self.body.pos + way.normalize() * 2.0);
-            self.crawl(s.world, goal, speed, dt);
-            self.lay_segments();
-        } else {
-            let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
-            player::step(&mut self.body, s.world, &settings, c.input, dt);
-        }
-        if c.attack && self.cooldown <= 0.0 {
-            // Where the crosshair points, a little short of the surface.
-            let from = self.eye();
-            let at = c.aim - (c.aim - from).normalize_or_zero() * 0.1;
-            let q = Target { who: Who::Player, side: Side::None, pos: at, head: at, vel: Vec3::ZERO, cell: None, species: None, afraid: false };
-            match self.species {
-                Species::Bomber => {
-                    self.act = Act::Fuse(FUSE.1);
-                    out.sound = Some(Sound::Fuse);
+        let ahead = Vec3::new(-c.yaw.sin(), 0.0, -c.yaw.cos());
+        let pos = self.body.pos;
+        let still = PlayerSettings::default();
+        // (Whoever's in the way of a charge or a leap: anyone but itself and
+        // the body of whoever's driving it.)
+        let in_the_way = |me: &Brain, s: &Senses, reach: f32| {
+            let near = |t: &&Target| Vec2::new(t.pos.x - pos.x, t.pos.z - pos.z).length() < reach && (t.pos.y - pos.y).abs() < 1.8;
+            s.targets.iter().filter(|t| t.who != Who::Player && Some(t.who) != s.me && !me.struck.contains(&t.who)).find(near).copied()
+        };
+        match self.act {
+            Act::WindUp(left) => {
+                self.go(s.world, None, speed, dt);
+                self.act = if left > dt {
+                    Act::WindUp(left - dt)
+                } else {
+                    self.struck.clear();
+                    out.sound = Some(Sound::Stomp);
+                    Act::Charge(ahead, CHARGE.1)
+                };
+            }
+            Act::Charge(dir, left) => {
+                // Turning a little the way it's steered, no more.
+                let off = dir.angle_between(ahead);
+                let dir = if off > 1e-3 { dir.lerp(ahead, (CHARGE.2 * dt / off).min(1.0)).normalize_or(dir) } else { dir };
+                self.go(s.world, Some(pos + dir * 4.0), CHARGE.0, dt);
+                let moved = Vec2::new(self.body.pos.x - pos.x, self.body.pos.z - pos.z).length();
+                if let Some(t) = in_the_way(self, s, Species::Brute.reach()) {
+                    self.struck.push(t.who);
+                    let throw = (dir + Vec3::Y * 0.45).normalize() * RAM.1;
+                    out.attack = Some(Attack::Ram { who: t.who, damage: RAM.0 * self.strength(cfg), throw });
                 }
-                Species::Spitter => {
-                    let from = self.eye() + Vec3::Y * 0.2;
-                    let time = (Vec2::new(at.x - from.x, at.z - from.z).length() / LOB.0).clamp(0.4, LOB.2);
-                    self.cooldown = SPIT.1;
-                    (self.since_attack, self.pose) = (0.0, 1.0);
-                    out.sound = Some(Sound::Spit);
-                    let vel = lob(from, at, explosives::GLOB.0, time);
-                    out.attack = Some(Attack::Shell { kind: ShellKind::Glob, from, vel, damage: SPIT.2 * self.strength(cfg) });
+                let walled = CHARGE.1 - left > 0.25 && moved < 0.35 * CHARGE.0 * dt;
+                self.act = if walled {
+                    out.sound = Some(Sound::Crash);
+                    Act::Stunned(STUN)
+                } else if left > dt {
+                    Act::Charge(dir, left - dt)
+                } else {
+                    Act::Usual
+                };
+                if !matches!(self.act, Act::Charge(..)) {
+                    self.cooldown = CHARGE_REST;
+                    self.body.vel *= 0.3;
                 }
-                _ if self.armed() => {
-                    self.aim = Some(at);
-                    out.attack = self.fire(s.world, &q, cfg, rng);
+            }
+            Act::Stunned(left) => {
+                self.go(s.world, None, speed, dt);
+                self.act = if left > dt { Act::Stunned(left - dt) } else { Act::Usual };
+            }
+            Act::Crouch(left) => {
+                player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+                let goal = self.aim.unwrap_or(pos + ahead * LEAP);
+                if left > dt {
+                    self.act = Act::Crouch(left - dt);
+                } else {
+                    // Off: as far as a leap goes that way, no further than there.
+                    let to = goal - pos;
+                    let flat = Vec2::new(to.x, to.z).length();
+                    let far = flat.min(LEAP * cfg.speed(Species::Hopper));
+                    let land = pos + to * (far / flat.max(1e-3));
+                    self.body.vel = lob(pos, land, GRAVITY, 0.45 + far / 14.0);
+                    (self.body.grounded, self.body.coast) = (false, true);
+                    self.struck.clear();
+                    (self.act, self.aim) = (Act::Leap, None);
+                    out.sound = Some(Sound::Leap);
                 }
-                _ => {
-                    // The nearest in front of it, within reach.
-                    let (pos, ahead) = (self.body.pos, Vec3::new(-c.yaw.sin(), 0.0, -c.yaw.cos()));
-                    let reach = self.species.reach() + 0.3;
-                    let me = s.me;
-                    let near = s.targets.iter().filter(|t| Some(t.who) != me).filter(|t| {
-                        let d = t.pos - pos;
-                        Vec2::new(d.x, d.z).length() < reach && d.y.abs() < 1.8 && Vec3::new(d.x, 0.0, d.z).normalize_or_zero().dot(ahead) > 0.3
-                    });
-                    match near.min_by(|a, b| a.pos.distance(pos).total_cmp(&b.pos.distance(pos))).copied() {
-                        Some(t) => self.punch(s.world, &t, cfg, &mut out),
-                        None => {
-                            // A swing at nothing.
-                            self.cooldown = self.species.cooldown();
-                            self.since_attack = 0.0;
-                        }
-                    }
+            }
+            Act::Leap => {
+                player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+                if let Some(t) = in_the_way(self, s, Species::Hopper.reach()) {
+                    self.struck.push(t.who);
+                    let along = Vec3::new(self.body.vel.x, 0.0, self.body.vel.z).normalize_or_zero();
+                    out.attack = Some(Attack::Ram { who: t.who, damage: POUNCE * self.strength(cfg), throw: along * 5.0 + Vec3::Y * 2.0 });
+                }
+                if self.body.grounded || self.body.swimming {
+                    (self.act, self.body.vel) = (Act::Usual, Vec3::ZERO);
+                }
+            }
+            Act::Shell(_) | Act::Stone => {
+                // Stays put (falling, if there's nothing under it) until
+                // asked out of it.
+                player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+            }
+            Act::Flee(from, left) if self.species == Species::Sheep => {
+                // Bolting: much faster, the way it's steered (or on ahead).
+                let input = MoveInput { dir: if c.input.dir == Vec2::ZERO { Vec2::Y } else { c.input.dir }, ..c.input };
+                let settings = PlayerSettings { walk_speed: speed * 3.0, ..default() };
+                player::step(&mut self.body, s.world, &settings, input, dt);
+                self.act = if left > dt { Act::Flee(from, left - dt) } else { Act::Usual };
+            }
+            _ => {
+                self.act = Act::Usual;
+                if self.species == Species::Centipede {
+                    let (sin, cos) = c.yaw.sin_cos();
+                    let way = Vec3::new(cos, 0.0, -sin) * c.input.dir.x + Vec3::new(-sin, 0.0, -cos) * c.input.dir.y;
+                    let goal = (way.length() > 0.1).then(|| self.body.pos + way.normalize() * 2.0);
+                    self.crawl(s.world, goal, speed, dt);
+                    self.lay_segments();
+                } else {
+                    let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
+                    player::step(&mut self.body, s.world, &settings, c.input, dt);
+                }
+                if c.attack && self.cooldown <= 0.0 {
+                    self.pilot_attack(s, cfg, rng, c, &mut out);
                 }
             }
         }
         self.fallen(s);
         out
+    }
+
+    /// Its kind's special move, asked for by whoever's driving it (a right
+    /// click): a brute charges the way it faces, a hopper leaps at the
+    /// crosshair, a turtle pulls into its shell (or comes out), a statue
+    /// turns to stone (or back), a sheep bolts, a pigeon takes off (or comes
+    /// down), a bomber lights its fuse, a ghost calls back its energy
+    /// balls. The rest have none ([`Species::special`]).
+    fn special(&mut self, c: &Pilot, out: &mut Outcome) {
+        let ahead = Vec3::new(-c.yaw.sin(), 0.0, -c.yaw.cos());
+        match (self.species, self.act) {
+            (Species::Brute, Act::Usual) if self.cooldown <= 0.0 => {
+                // (Half the stamping it does of itself.)
+                self.act = Act::WindUp(WIND_UP * 0.5);
+                self.body.yaw = c.yaw;
+            }
+            (Species::Hopper, Act::Usual) if self.body.grounded => (self.act, self.aim) = (Act::Crouch(CROUCH), Some(c.aim)),
+            (Species::Turtle, Act::Shell(_)) => self.act = Act::Usual,
+            (Species::Turtle, _) => {
+                self.act = Act::Shell(f32::INFINITY);
+                out.sound = Some(Sound::Shell);
+            }
+            (Species::Statue, Act::Stone) => self.act = Act::Usual,
+            (Species::Statue, _) => self.act = Act::Stone,
+            (Species::Sheep, Act::Usual) => {
+                self.act = Act::Flee(self.body.pos - ahead * 4.0, FLEE.0);
+                out.sound = Some(Sound::Baa);
+            }
+            (Species::Pigeon, _) => {
+                let flying = self.body.mode == MoveMode::Fly;
+                self.body.mode = if flying { MoveMode::Walk } else { MoveMode::Fly };
+                if !flying {
+                    self.body.vel.y = self.body.vel.y.max(3.0);
+                    self.body.grounded = false;
+                }
+                out.sound = Some(Sound::Flap);
+            }
+            (Species::Bomber, _) => {
+                self.act = Act::Fuse(FUSE.1);
+                out.sound = Some(Sound::Fuse);
+            }
+            _ if self.weapon == Weapon::Energy && self.reserve.out > 0 => {
+                self.since_recall = 0.0;
+                out.attack = Some(Attack::Recall);
+            }
+            _ => {}
+        }
+    }
+
+    /// Driven, a click: attacking as its kind does, at the crosshair.
+    fn pilot_attack(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, c: &Pilot, out: &mut Outcome) {
+        // Where the crosshair points, a little short of the surface.
+        let from = self.eye();
+        let at = c.aim - (c.aim - from).normalize_or_zero() * 0.1;
+        let q = Target { who: Who::Player, side: Side::None, pos: at, head: at, vel: Vec3::ZERO, cell: None, species: None, afraid: false };
+        match self.species {
+            Species::Bomber => {
+                self.act = Act::Fuse(FUSE.1);
+                out.sound = Some(Sound::Fuse);
+            }
+            Species::Spitter => {
+                let from = self.eye() + Vec3::Y * 0.2;
+                let time = (Vec2::new(at.x - from.x, at.z - from.z).length() / LOB.0).clamp(0.4, LOB.2);
+                self.cooldown = SPIT.1;
+                (self.since_attack, self.pose) = (0.0, 1.0);
+                out.sound = Some(Sound::Spit);
+                let vel = lob(from, at, explosives::GLOB.0, time);
+                out.attack = Some(Attack::Shell { kind: ShellKind::Glob, from, vel, damage: SPIT.2 * self.strength(cfg) });
+            }
+            _ if self.armed() => {
+                self.aim = Some(at);
+                out.attack = self.fire(s.world, &q, cfg, rng);
+            }
+            _ => {
+                // The nearest in front of it, within reach.
+                let (pos, ahead) = (self.body.pos, Vec3::new(-c.yaw.sin(), 0.0, -c.yaw.cos()));
+                let reach = self.species.reach() + 0.3;
+                let me = s.me;
+                let near = s.targets.iter().filter(|t| Some(t.who) != me).filter(|t| {
+                    let d = t.pos - pos;
+                    Vec2::new(d.x, d.z).length() < reach && d.y.abs() < 1.8 && Vec3::new(d.x, 0.0, d.z).normalize_or_zero().dot(ahead) > 0.3
+                });
+                match near.min_by(|a, b| a.pos.distance(pos).total_cmp(&b.pos.distance(pos))).copied() {
+                    Some(t) => self.punch(s.world, &t, cfg, out),
+                    None => {
+                        // A swing at nothing.
+                        self.cooldown = self.species.cooldown();
+                        self.since_attack = 0.0;
+                    }
+                }
+            }
+        }
     }
 
     /// Carried by the gravity gun at `vel`: through nothing, sliding along
@@ -1971,6 +2141,8 @@ impl Brain {
         match (species, self.act) {
             (Species::Turtle, Act::Shell(left)) => {
                 self.go(s.world, None, speed, dt);
+                // (Put in it for good by whoever was driving it: out in a while.)
+                let left = left.min(IN_SHELL.1);
                 self.act = if left > dt { Act::Shell(left - dt) } else { Act::Usual };
                 self.route.clear();
             }
@@ -1989,6 +2161,11 @@ impl Brain {
                 (self.body.mode, self.body.grounded) = (MoveMode::Fly, false);
                 self.body.vel.y = self.body.vel.y.max(3.0);
                 self.act = Act::Flight(self.perch(s, rng, from));
+                (self.check, self.effort, self.progress) = (1.0, 0.0, pos);
+            }
+            (Species::Pigeon, Act::Usual) if self.body.mode == MoveMode::Fly => {
+                // Left in the air by whoever was driving it: down somewhere.
+                self.act = Act::Flight(self.perch(s, rng, pos));
                 (self.check, self.effort, self.progress) = (1.0, 0.0, pos);
             }
             (Species::Pigeon, Act::Flight(to)) => {
@@ -3551,6 +3728,63 @@ mod tests {
         let mut senses = Senses::new(&mut world, &current, &player, None);
         let out = gunner.pilot(&mut senses, &cfg, &mut rng, &Pilot { aim: far, ..hit }, DT);
         assert!(matches!(out.attack, Some(Attack::Shot { dir, .. }) if dir.x > 0.95), "{:?}", out.attack);
+    }
+
+    #[test]
+    fn driven_creatures_do_their_kinds_special_moves() {
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor_and_wall(14.0);
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(5);
+        let player = player_at(Vec3::new(0.0, 0.0, 30.0));
+        let foe = |at: Vec3| Target { who: Who::Creature(Entity::from_raw_u32(7).unwrap()), side: Side::Enemy, pos: at, head: at + Vec3::Y * 0.6, vel: Vec3::ZERO, cell: None, species: Some(Species::Walker), afraid: false };
+        // Driven for `seconds`, `first` the first frame and `then` after,
+        // with `targets` about: what came of it.
+        let mut drive = |b: &mut Brain, first: Pilot, then: Pilot, seconds: f32, targets: &[Target]| {
+            let mut outs = Vec::new();
+            for k in 0..(seconds / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                senses.targets.extend_from_slice(targets);
+                outs.push(b.pilot(&mut senses, &cfg, &mut rng, if k == 0 { &first } else { &then }, DT));
+            }
+            outs
+        };
+        let stand = |x: f32, z: f32| Vec3::new(x, HALF + RADIUS, z);
+        let east = Pilot { yaw: -FRAC_PI_2, ..default() };
+        let click = Pilot { special: true, ..east };
+        // A brute charges the way it faces, running down what's in its way,
+        // into the wall, which stuns it.
+        let mut brute = Brain::new(Species::Brute, stand(0.0, 0.0), 1.0, &mut Rng::new(1)).with_side(Side::Ally);
+        brute.body.yaw = -FRAC_PI_2;
+        let outs = drive(&mut brute, click, east, 2.5, &[foe(stand(5.0, 0.0))]);
+        assert!(outs.iter().any(|o| matches!(o.attack, Some(Attack::Ram { .. }))), "nothing rammed");
+        assert!(brute.body.pos.x > 11.0 && matches!(brute.act, Act::Stunned(_)), "at {} {:?}", brute.body.pos, brute.act);
+        // A hopper leaps at the crosshair.
+        let mut hopper = Brain::new(Species::Hopper, stand(0.0, -10.0), 1.0, &mut Rng::new(2));
+        drive(&mut hopper, east, east, 0.2, &[]);
+        drive(&mut hopper, Pilot { aim: stand(7.0, -10.0), ..click }, east, 1.5, &[]);
+        assert!(hopper.body.pos.distance(stand(7.0, -10.0)) < 1.0 && hopper.act == Act::Usual, "at {}", hopper.body.pos);
+        // A turtle pulls into its shell and stays there, driven or not,
+        // taking little hurt; again, and it's out and goes.
+        let ahead = Pilot { input: MoveInput { dir: Vec2::Y, ..default() }, ..east };
+        let mut turtle = Brain::new(Species::Turtle, stand(0.0, 10.0), 1.0, &mut Rng::new(3));
+        drive(&mut turtle, Pilot { special: true, ..ahead }, ahead, 1.0, &[]);
+        let health = turtle.health;
+        turtle.wound(0, 10.0, Who::Player);
+        assert!(matches!(turtle.act, Act::Shell(_)) && turtle.body.pos.x < 0.1 && health - turtle.health < 2.0, "at {} {:?}", turtle.body.pos, turtle.act);
+        drive(&mut turtle, Pilot { special: true, ..ahead }, ahead, 1.0, &[]);
+        assert!(turtle.act == Act::Usual && turtle.body.pos.x > 0.5, "at {} {:?}", turtle.body.pos, turtle.act);
+        // A statue turns to stone (and back).
+        let mut statue = Brain::new(Species::Statue, stand(0.0, 20.0), 1.0, &mut Rng::new(4));
+        drive(&mut statue, Pilot { special: true, ..ahead }, ahead, 0.5, &[]);
+        assert!(statue.act == Act::Stone && statue.body.pos.x < 0.1, "at {} {:?}", statue.body.pos, statue.act);
+        drive(&mut statue, Pilot { special: true, ..ahead }, ahead, 0.5, &[]);
+        assert!(statue.act == Act::Usual && statue.body.pos.x > 0.2, "at {} {:?}", statue.body.pos, statue.act);
+        // A pigeon takes off, and climbs with Space.
+        let up = Pilot { input: MoveInput { up: true, ..default() }, ..east };
+        let mut pigeon = Brain::new(Species::Pigeon, stand(0.0, -20.0), 1.0, &mut Rng::new(5));
+        drive(&mut pigeon, Pilot { special: true, ..up }, up, 1.0, &[]);
+        assert!(pigeon.body.mode == MoveMode::Fly && pigeon.body.pos.y > HALF + RADIUS + 2.0, "at {}", pigeon.body.pos);
     }
 
     #[test]

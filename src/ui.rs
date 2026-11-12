@@ -239,9 +239,12 @@ fn possess_hud(ctx: &egui::Context, p: &Possession) {
     let (title, help) = match (p.species, &p.note) {
         (Some(species), _) => (
             format!("Driving a {}", species.name().to_lowercase()),
-            "WASD move · mouse turn · Shift faster · Space jump (up, flying) · C down · left click attack · P come back",
+            format!(
+                "WASD move · mouse turn · Shift faster · Space jump (up, flying) · C down · left click attack{} · P come back",
+                species.special().map_or(String::new(), |s| format!(" · right click {s}"))
+            ),
         ),
-        (None, Some((note, _))) => (note.clone(), ""),
+        (None, Some((note, _))) => (note.clone(), String::new()),
         (None, None) => return,
     };
     egui::Area::new(egui::Id::new("possess"))

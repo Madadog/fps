@@ -178,7 +178,7 @@ impl Spawnable {
             Spawnable::Prop(PropKind::Wheel) => "a wheel on its edge: a hinge or motor joins it to something by its face",
             Spawnable::Joint(joint) => joint.about(),
             Spawnable::Unjoin => "right click a thing to take off every joint holding it",
-            Spawnable::Possess => "right click a creature to drive it from afar (P does too); again to come back",
+            Spawnable::Possess => "right click a creature to drive it from afar (P does too); P to come back",
         }
     }
 
@@ -347,6 +347,7 @@ fn keys(
     cursor: Single<&CursorOptions>,
     game: Res<GameState>,
     player_settings: Res<PlayerSettings>,
+    possession: Res<crate::possess::Possession>,
     mut settings: ResMut<SpawnSettings>,
     mut wait: Local<f32>,
 ) {
@@ -373,10 +374,12 @@ fn keys(
             }
         }
     }
+    // (Driving a creature, right click is its special move.)
     let held = !game.spawn_menu
         && mouse.pressed(MouseButton::Right)
         && cursor.grab_mode != CursorGrabMode::None
-        && !player_settings.weapon.uses_right_click();
+        && !player_settings.weapon.uses_right_click()
+        && possession.creature.is_none();
     // The tools act once a click (possessing sees to its own).
     if settings.chosen == Spawnable::Possess {
         return;

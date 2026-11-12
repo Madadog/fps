@@ -2,10 +2,11 @@
 //! the spawn menu's "Possess" tool) on one under the crosshair, however far
 //! off. Then the keys move it (Shift faster, Space jumps, or climbs if it
 //! flies, C goes down), the mouse turns it, left click makes it attack as
-//! its kind does ([`Brain::pilot`]), and the view follows behind it. The
-//! player's own body stands where it was, the weapon put away, and can
-//! still be hurt. P (or the tool) again comes back; so does the creature
-//! dying, or the player.
+//! its kind does ([`Brain::pilot`]), right click does its kind's special
+//! move (a brute charges, a hopper leaps, a turtle pulls into its shell...:
+//! [`Species::special`]), and the view follows behind it. The player's own
+//! body stands where it was, the weapon put away, and can still be hurt. P
+//! again comes back; so does the creature dying, or the player.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -89,11 +90,9 @@ fn take(
         return;
     }
     let grabbed = cursor.grab_mode != CursorGrabMode::None;
-    let tool = spawn.chosen == Spawnable::Possess
-        && !game.spawn_menu
-        && grabbed
-        && mouse.just_pressed(MouseButton::Right)
-        && !settings.weapon.uses_right_click();
+    let right = !game.spawn_menu && grabbed && mouse.just_pressed(MouseButton::Right);
+    // (Driving one, right click is its special move.)
+    let tool = spawn.chosen == Spawnable::Possess && right && p.creature.is_none() && !settings.weapon.uses_right_click();
     if keys.just_pressed(KeyCode::KeyP) || tool {
         if p.creature.is_some() {
             release(p, &mut player, &mut settings);
@@ -149,7 +148,8 @@ fn take(
     });
     let aim = world.ray(from, from + dir * REACH).map_or(from + dir * REACH, |h| from + dir * (REACH * h.t));
     let attack = game.aiming() && grabbed && mouse.pressed(MouseButton::Left);
-    p.controls = Pilot { input, yaw: player.yaw, pitch: player.pitch, attack, aim };
+    let special = game.aiming() && right;
+    p.controls = Pilot { input, yaw: player.yaw, pitch: player.pitch, attack, special, aim };
 }
 
 /// The view behind the creature being driven, over its head, keeping walls
