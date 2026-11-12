@@ -888,6 +888,10 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         switch(ui, &mut p.steer_by_camera);
         ui.label("Vehicles: steer themselves the way the camera looks (no A/D)");
     });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.sticky_wheels);
+        ui.label("Vehicles: wheels pull towards the surface they're on (up walls)");
+    });
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Player").default_open(false).show(ui, |ui| {

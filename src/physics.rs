@@ -8,8 +8,10 @@
 //! (the player, the creatures) are capsules that move as they will and
 //! can't be pushed: props rest on them and are stopped by them, but they
 //! push props only as hard as [`press`] says, and weigh down what they
-//! stand on. Vehicles are boxes that move as they will too, so props ride
-//! on them and get shoved out of their way. Joints ([`Joint`]) hold props
+//! stand on. Vehicles are dynamic bodies too, of boxes, held up by their
+//! wheels ([`crate::vehicles`] pushes them about before each step, with
+//! [`Physics::step_with`]): they meet the world, the props and each other,
+//! but not the characters, which they run down. Joints ([`Joint`]) hold props
 //! to each other or to the world. A prop can be frozen where it is: fixed,
 //! like part of the world, until let go.
 //!
@@ -17,12 +19,13 @@
 //! things.
 
 use bevy::prelude::*;
+use rapier3d::parry::query::Ray;
 use rapier3d::parry::shape::TriMeshFlags;
 use rapier3d::prelude::{
     ActiveHooks, Collider, ColliderBuilder, ColliderHandle, ContactModificationContext, GenericJoint,
     GenericJointBuilder, Group, ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis,
-    PhysicsHooks, PhysicsWorld, Pose, RigidBodyBuilder, RigidBodyHandle, RigidBodyType, RopeJointBuilder,
-    SpringJointBuilder,
+    MassProperties, PhysicsHooks, PhysicsWorld, Pose, QueryFilter, RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
+    RopeJointBuilder, SpringJointBuilder,
 };
 
 use crate::collision::{CollisionWorld, Form, Obb, closest_segments, wedge_points};
@@ -45,8 +48,8 @@ const STEP: f32 = 1.0 / 60.0;
 /// they are, so one leaning on a prop doesn't nudge it along.
 const SKIN: f32 = 0.015;
 
-/// Who meets whom: props everything; the world, characters and vehicles
-/// only props (and the world, vehicles: no, they find their own way).
+/// Who meets whom: props everything; characters only props; vehicles the
+/// world, props and each other.
 const PROPS: Group = Group::GROUP_1;
 const WORLD: Group = Group::GROUP_2;
 const CHARACTERS: Group = Group::GROUP_3;
@@ -383,29 +386,79 @@ impl Physics {
 
     /// Something that moves as it will and pushes props out of its way: a
     /// character's capsule (from `pos - half·Y` to `pos + half·Y`, `radius`
-    /// thick) or cylinder (as tall and thick), or a vehicle's boxes (middle,
-    /// half size, in its own frame).
+    /// thick) or cylinder (as tall and thick).
     pub fn add_mover(&mut self, parts: Mover) -> RigidBodyHandle {
         let body = self.world.insert_body(RigidBodyBuilder::kinematic_position_based());
-        let (member, colliders): (Group, Vec<ColliderBuilder>) = match parts {
-            Mover::Character { half, radius, cylinder } => {
-                let r = (radius - SKIN).max(0.05);
-                let shape = match (half > 0.0, cylinder) {
-                    (true, true) => ColliderBuilder::cylinder(half + r, r),
-                    (true, false) => ColliderBuilder::capsule_y(half, r),
-                    _ => ColliderBuilder::ball(r),
-                };
-                (CHARACTERS, vec![shape])
-            }
-            Mover::Boxes(boxes) => {
-                (VEHICLES, boxes.iter().map(|&(c, h)| ColliderBuilder::cuboid(h.x, h.y, h.z).translation(c)).collect())
-            }
+        let Mover::Character { half, radius, cylinder } = parts;
+        let r = (radius - SKIN).max(0.05);
+        let shape = match (half > 0.0, cylinder) {
+            (true, true) => ColliderBuilder::cylinder(half + r, r),
+            (true, false) => ColliderBuilder::capsule_y(half, r),
+            _ => ColliderBuilder::ball(r),
         };
-        for c in colliders {
-            let hooks = if member == CHARACTERS { ActiveHooks::MODIFY_SOLVER_CONTACTS } else { ActiveHooks::empty() };
-            self.world.insert_collider(c.collision_groups(groups(member, PROPS)).active_hooks(hooks), Some(body));
+        let shape = shape.collision_groups(groups(CHARACTERS, PROPS)).active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+        self.world.insert_collider(shape, Some(body));
+        body
+    }
+
+    /// A vehicle: solid as `boxes` (middle, half size, in its own frame),
+    /// and the helicopter's rotor too, a thin disc (its middle, how far it
+    /// reaches); `mass` heavy, its weight centred on `com`, as hard to turn
+    /// about its own axes as `inertia`; at `pos`, turned `rot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_vehicle(
+        &mut self,
+        boxes: &[(Vec3, Vec3)],
+        disc: Option<(Vec3, f32)>,
+        mass: f32,
+        com: Vec3,
+        inertia: Vec3,
+        pos: Vec3,
+        rot: Quat,
+    ) -> RigidBodyHandle {
+        let body = RigidBodyBuilder::dynamic()
+            .pose(Pose::from_parts(pos, rot))
+            .ccd_enabled(true)
+            .additional_mass_properties(MassProperties::new(com, mass, inertia));
+        let body = self.world.insert_body(body);
+        let mut parts: Vec<ColliderBuilder> = boxes.iter().map(|&(c, h)| ColliderBuilder::cuboid(h.x, h.y, h.z).translation(c)).collect();
+        if let Some((c, r)) = disc {
+            parts.push(ColliderBuilder::cylinder(0.04, r).translation(c));
+        }
+        for c in parts {
+            // (Its weight is as given, not from what it's made of.)
+            let c = c.density(0.0).friction(0.35).restitution(0.1).collision_groups(groups(VEHICLES, PROPS | WORLD | VEHICLES));
+            self.world.insert_collider(c, Some(body));
         }
         body
+    }
+
+    /// The first thing a ray from `from` along `dir` (of unit length) meets
+    /// within `reach` that a vehicle would (the world, props, vehicles), but
+    /// `skip` itself: how far along, the way out of its surface, and its
+    /// body if it moves.
+    pub fn cast(&self, from: Vec3, dir: Vec3, reach: f32, skip: RigidBodyHandle) -> Option<(f32, Vec3, Option<RigidBodyHandle>)> {
+        let filter = QueryFilter::default().exclude_rigid_body(skip).groups(groups(VEHICLES, PROPS | WORLD | VEHICLES));
+        let (collider, hit) = self.world.cast_ray_and_get_normal(&Ray::new(from, dir), reach, true, filter)?;
+        let body = self.world.colliders.get(collider).and_then(|c| c.parent());
+        let moves = body.filter(|b| self.world.bodies.get(*b).is_some_and(|b| b.is_dynamic()));
+        let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+        Some((hit.time_of_impact, normal, moves))
+    }
+
+    /// How fast the point `p` of `body` is going.
+    pub fn velocity_at(&self, body: RigidBodyHandle, p: Vec3) -> Vec3 {
+        self.world.bodies.get(body).map_or(Vec3::ZERO, |b| b.velocity_at_point(p))
+    }
+
+    /// Puts a body straight at `pos` turned `rot`, going at `vel` and
+    /// turning at `ang`.
+    pub fn set_motion(&mut self, body: RigidBodyHandle, pos: Vec3, rot: Quat, vel: Vec3, ang: Vec3) {
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.set_position(Pose::from_parts(pos, rot), true);
+            b.set_linvel(vel, true);
+            b.set_angvel(ang, true);
+        }
     }
 
     /// Where a mover is going this step.
@@ -443,13 +496,21 @@ impl Physics {
     }
 
     /// A frame's worth of simulation, in steps no longer than [`STEP`].
+    #[cfg(test)]
     pub fn step(&mut self, dt: f32) {
+        self.step_with(dt, |_, _| {});
+    }
+
+    /// [`Physics::step`], with `before` doing what it will before each of
+    /// the steps (given how long it is).
+    pub fn step_with(&mut self, dt: f32, mut before: impl FnMut(&mut Physics, f32)) {
         if dt <= 0.0 {
             return;
         }
         let n = (dt / STEP).ceil().clamp(1.0, 4.0);
         self.world.integration_parameters.dt = dt / n;
         for _ in 0..n as usize {
+            before(self, dt / n);
             self.world.step_with_events(&Hooks, &());
         }
     }
@@ -619,14 +680,12 @@ pub fn world_collider(tris: &[[Vec3; 3]]) -> Option<Collider> {
     let smooth = TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
     let plain = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
     let mesh = mesh(smooth).or_else(|_| mesh(plain)).ok()?;
-    Some(mesh.friction(0.7).collision_groups(groups(WORLD, PROPS)).build())
+    Some(mesh.friction(0.7).collision_groups(groups(WORLD, PROPS | VEHICLES)).build())
 }
 
-/// What a mover is made of: a character's capsule (or cylinder), or a
-/// vehicle's boxes.
-pub enum Mover<'a> {
+/// What a mover is made of: a character's capsule (or cylinder).
+pub enum Mover {
     Character { half: f32, radius: f32, cylinder: bool },
-    Boxes(&'a [(Vec3, Vec3)]),
 }
 
 /// What a character does to the props it touched in its last step: shoves
@@ -1184,29 +1243,6 @@ mod tests {
         physics.freeze(frozen, false);
         run(&mut physics, 3.0);
         assert!((at(&physics, frozen).y - 0.5).abs() < 0.03 && at(&physics, on_it).y < 1.5, "let go, at {} and {}", at(&physics, frozen), at(&physics, on_it));
-    }
-
-    #[test]
-    fn props_ride_on_vehicles_and_are_shoved_out_of_their_way() {
-        let mut physics = world(floor(20, 2.0, 0.0));
-        let half = Vec3::new(0.95, 0.42, 2.05);
-        let jeep = physics.add_mover(Mover::Boxes(&[(Vec3::ZERO, half)]));
-        let mut pos = Vec3::new(0.0, 0.98, 0.0);
-        physics.place(jeep, pos, Quat::IDENTITY);
-        let on = crate_at(&mut physics, Vec3::new(0.0, 2.5, 0.0), 0.8);
-        let ahead = crate_at(&mut physics, Vec3::new(0.0, 0.42, -5.0), 0.8);
-        run(&mut physics, 1.5);
-        let top = pos.y + half.y + 0.4;
-        assert!((at(&physics, on).y - top).abs() < 0.03, "the crate on it at {}, not {top}", at(&physics, on));
-        for _ in 0..120 {
-            pos.z -= 3.0 * DT;
-            physics.move_to(jeep, pos, Quat::IDENTITY);
-            physics.step(DT);
-        }
-        let rode = at(&physics, on) - pos;
-        assert!(rode.z.abs() < 0.6 && (at(&physics, on).y - top).abs() < 0.05, "the crate on it is {rode} from its middle");
-        let nose = at(&physics, ahead).z - (pos.z - half.z);
-        assert!(nose < -0.3 && at(&physics, ahead).z < -8.0, "the crate in its way is {nose} from its nose, at {}", at(&physics, ahead));
     }
 
     #[test]

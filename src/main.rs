@@ -305,6 +305,9 @@ pub struct PlayerSettings {
     /// turn with them).
     pub handling: vehicles::Handling,
     pub steer_by_camera: bool,
+    /// Vehicles: their wheels pull towards whatever surface they're over,
+    /// as well as push off it (hard enough to drive up walls).
+    pub sticky_wheels: bool,
     /// The gravity gun: how far off it picks things up, holds and shoves
     /// them (m), and the heaviest it moves at full speed (kg: heavier ones
     /// go slower), or without limit.
@@ -368,6 +371,7 @@ impl Default for PlayerSettings {
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,
+            sticky_wheels: false,
             gravity_reach: 20.0,
             gravity_strength: 150.0,
             gravity_unlimited_reach: false,

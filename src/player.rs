@@ -1055,8 +1055,7 @@ fn step_up(world: &mut CollisionWorld, p: &mut Player, half: f32, first: usize) 
     true
 }
 
-/// The camera: at the eye, or in third person behind the pivot, pulled in
-/// at once when something comes between and easing back out after.
+/// The camera, where [`view`] puts it.
 fn update_camera(
     time: Res<Time>,
     settings: Res<PlayerSettings>,
@@ -1064,15 +1063,30 @@ fn update_camera(
     mut world: ResMut<CollisionWorld>,
     mut cameras: Query<&mut Transform, With<MainCamera>>,
 ) {
-    let p = &mut *player;
+    // (In a vehicle, the view is placed once it has moved:
+    // [`crate::vehicles`].)
+    if player.seat.is_some() {
+        return;
+    }
+    let at = view(&mut player, &mut world, &settings, time.delta_secs());
+    for mut t in &mut cameras {
+        t.translation = at;
+        t.rotation = player.look_rotation();
+    }
+}
+
+/// Where the camera goes: at the eye, or in third person behind the pivot
+/// (over the head, or the seat's), pulled in at once when something comes
+/// between and easing back out after.
+pub fn view(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, dt: f32) -> Vec3 {
     let look = p.look_rotation();
     let eye = p.eye();
-    let at = if let Some(seat) = p.seat {
+    let ease = 1.0 - (-4.0 * dt).exp();
+    if let Some(seat) = p.seat {
         // In a vehicle: from the seat, or following behind.
         if p.third_person {
             p.pivot = seat.pivot;
-            let room = boom(&mut world, seat.pivot, look, seat.distance);
-            let ease = 1.0 - (-4.0 * time.delta_secs()).exp();
+            let room = boom(world, seat.pivot, look, seat.distance);
             p.boom = if room < p.boom { room } else { p.boom + (room - p.boom) * ease };
             seat.pivot + look * Vec3::Z * p.boom
         } else {
@@ -1084,18 +1098,13 @@ fn update_camera(
         let reach = PIVOT + 0.15;
         let up = world.ray(eye, eye + Vec3::Y * reach).map_or(PIVOT, |h| (h.t * reach - 0.15).max(0.0));
         p.pivot = eye + Vec3::Y * up;
-        let room = boom(&mut world, p.pivot, look, settings.camera_distance);
-        let ease = 1.0 - (-4.0 * time.delta_secs()).exp();
+        let room = boom(world, p.pivot, look, settings.camera_distance);
         p.boom = if room < p.boom { room } else { p.boom + (room - p.boom) * ease };
         p.pivot + look * Vec3::Z * p.boom
     } else {
         p.pivot = eye;
         p.boom = 0.0;
         eye
-    };
-    for mut t in &mut cameras {
-        t.translation = at;
-        t.rotation = look;
     }
 }
 

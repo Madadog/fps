@@ -1,11 +1,13 @@
 //! The props: wooden crates, and the balls, planks, wheels, cones, ramps
 //! and the rest from the spawn menu's physics tools, made of crate wood,
 //! wood, stone, steel, rubber, ice or foam, simulated by [`crate::physics`].
-//! Each frame, once the player and the creatures have moved, they and the
-//! vehicles are put where they now are in the simulation (as things props
-//! can't move); props get shoved by whoever walked into them and weighed
-//! down by whoever stands on them, take a step, and tell the collision
-//! world where they are now, so that characters and rays meet them. The
+//! Each frame, once the player and the creatures have moved, they're put
+//! where they now are in the simulation (as things props can't move);
+//! props get shoved by whoever walked into them and weighed down by whoever
+//! stands on them; everything takes a step, the vehicles' wheels and
+//! engines pushing them along ([`crate::vehicles`]); and the props tell the
+//! collision world where they are now, so that characters and rays meet
+//! them. The
 //! gravity gun ([`crate::gravity`]) carries them about and freezes them in
 //! place (they go pale, like ice). Joints made with the spawn menu's tool
 //! hold them to each other or to the world; ropes and springs show.
@@ -73,7 +75,7 @@ pub struct Props {
     /// Whose each body is.
     owner: HashMap<RigidBodyHandle, Entity>,
     /// The characters' capsules (the player's under None), how long their
-    /// middles are and whether they're cylinders; the vehicles' boxes.
+    /// middles are and whether they're cylinders; the vehicles' bodies.
     characters: HashMap<Option<Entity>, (RigidBodyHandle, f32, bool)>,
     vehicles: HashMap<Entity, RigidBodyHandle>,
     pub joins: Vec<Join>,
@@ -199,9 +201,9 @@ pub fn spawn_crate(commands: &mut Commands, assets: &PropAssets, meshes: &mut As
     spawn(commands, assets, meshes, props, Shape::Box(Vec3::splat(size)), Stuff::Crate, pos, rot)
 }
 
-/// Puts the characters and vehicles where they now are in the simulation
-/// (making, dropping and switching off what's needed).
-fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creature)>, rides: &Query<(Entity, &Ride)>) {
+/// Puts the characters where they now are in the simulation, and new
+/// vehicles in it (making, dropping and switching off what's needed).
+fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creature)>, rides: &mut Query<(Entity, &mut Ride)>) {
     let Props { physics, characters, vehicles, .. } = props;
     let mut seen: Vec<Option<Entity>> = Vec::new();
     let mut put = |who: Option<Entity>, body: &Player, solid: bool| {
@@ -240,15 +242,12 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
         keep
     });
     let mut here = Vec::new();
-    for (e, ride) in rides.iter() {
-        let v = &ride.v;
-        match vehicles.get(&e) {
-            Some(&h) => physics.move_to(h, v.pos, v.rot),
-            None => {
-                let h = physics.add_mover(Mover::Boxes(v.spec().boxes));
-                physics.place(h, v.pos, v.rot);
-                vehicles.insert(e, h);
-            }
+    for (e, mut ride) in rides.iter_mut() {
+        if ride.v.body.is_none_or(|b| !physics.world.bodies.contains(b)) {
+            ride.v.enter(physics);
+        }
+        if let Some(b) = ride.v.body {
+            vehicles.insert(e, b);
         }
         here.push(e);
     }
@@ -269,7 +268,7 @@ fn simulate(
     current: Option<Res<CurrentWorld>>,
     player: Res<Player>,
     creatures: Query<(Entity, &Creature)>,
-    rides: Query<(Entity, &Ride)>,
+    mut rides: Query<(Entity, &mut Ride)>,
     mut world: ResMut<CollisionWorld>,
     mut state: ResMut<Props>,
     mut props: Query<(Entity, &Prop, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
@@ -310,7 +309,7 @@ fn simulate(
         return;
     }
     let dt = time.delta_secs().min(0.05);
-    movers(state, &player, &creatures, &rides);
+    movers(state, &player, &creatures, &mut rides);
     // Touches and knocks name last frame's boxes.
     let order = std::mem::take(&mut state.order);
     let body = |k: u32| order.get(k as usize).and_then(|e| props.get(*e).ok()).map(|(_, p, ..)| p.body);
@@ -329,7 +328,18 @@ fn simulate(
         physics::press(&mut state.physics, &creature.brain.body.touches, body, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
     }
     if state.surfaces.is_none() {
-        state.physics.step(dt);
+        // The vehicles' wheels and engines push them before each step.
+        let water = world.water;
+        let mut rides: Vec<Mut<Ride>> = rides.iter_mut().map(|(_, r)| r).collect();
+        state.physics.step_with(dt, |physics, h| {
+            for ride in rides.iter_mut() {
+                let (c, driven) = (ride.controls, ride.driven);
+                ride.v.step(physics, water, c, driven, h);
+            }
+        });
+        for ride in rides.iter_mut() {
+            ride.v.follow(&state.physics);
+        }
     }
 
     let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
