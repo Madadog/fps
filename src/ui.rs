@@ -184,7 +184,7 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) 
 fn gravity_hud(ctx: &egui::Context, holding: bool) {
     let help = match holding {
         true => "Left click throw · right click put down · wheel nearer / further · T + mouse turn · G square up · X freeze in place",
-        false => "Right click pick up a crate · left click shove what's ahead · X freeze or free the crate under the crosshair",
+        false => "Right click pick up a crate, a creature or a vehicle · left click shove what's ahead · X freeze or free what's under the crosshair",
     };
     egui::Area::new(egui::Id::new("gravity"))
         .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -54.0])

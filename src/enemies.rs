@@ -845,6 +845,8 @@ pub struct Brain {
     pub pose: f32,
     /// Until it next makes a noise of its own.
     noise: f32,
+    /// In the gravity gun's hold: it doesn't move itself, or think.
+    pub held: bool,
 }
 
 impl Brain {
@@ -901,6 +903,7 @@ impl Brain {
             burst: false,
             pose: 0.0,
             noise: rand(rng, 2.0, 12.0),
+            held: false,
         };
         brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
@@ -1408,6 +1411,26 @@ impl Brain {
         }
         self.fallen(s);
         out
+    }
+
+    /// Carried by the gravity gun at `vel`: through nothing, sliding along
+    /// what it meets, its own legs (or wings) idle.
+    pub fn carry(&mut self, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
+        self.held = true;
+        self.route.clear();
+        player::carry(&mut self.body, world, vel, dt);
+        if self.species == Species::Centipede {
+            (self.falling, self.up) = (true, Vec3::Y);
+            self.lay_segments();
+        }
+    }
+
+    /// Let go of by the gravity gun, going at `vel` (thrown, or put down).
+    pub fn release(&mut self, vel: Vec3) {
+        self.held = false;
+        self.body.vel = Vec3::ZERO;
+        self.body.launch(vel);
+        self.body.vel = vel;
     }
 
     /// Off the bottom of the world: back where it appeared.
@@ -2680,6 +2703,12 @@ fn think(
         }
         c.saved += dt;
         let piloted = possession.creature == Some(entity);
+        // (The gravity gun moves what it holds.)
+        if c.brain.held && c.brain.alive() && !piloted {
+            c.saved = 0.0;
+            tf.translation = c.brain.body.pos;
+            continue;
+        }
         let far = c.brain.body.pos.distance_squared(player.pos) > 70.0 * 70.0;
         if far && !piloted && !(*frame + c.lod).is_multiple_of(4) {
             continue;

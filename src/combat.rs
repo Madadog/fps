@@ -152,7 +152,7 @@ impl Weapon {
             Weapon::Rail => "One beam, slow to come again, through everyone in line",
             Weapon::Rocket => "Flies straight and blows up: at your feet, it throws you into the air",
             Weapon::Grenade => "Lobbed, bouncing, blowing up after a moment or on whoever it hits",
-            Weapon::Gravity => "Right click picks a crate up and puts it down; left click throws it, or shoves what's ahead",
+            Weapon::Gravity => "Right click picks up a crate, a creature or a vehicle and puts it down; left click throws it, or shoves what's ahead",
         }
     }
 

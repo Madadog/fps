@@ -1,14 +1,16 @@
-//! The gravity gun: for moving cubes about and putting them where they're
-//! wanted. Right click picks up the cube under the crosshair, from a good
-//! way off, and it hangs in front of the view, following it round (through
-//! nothing: walls and other cubes stop it, and falling too far behind lets
-//! go of it); right click again puts it down. Held, the wheel brings it
-//! nearer or moves it further off, T with the mouse turns it about, G
-//! squares it up to the view, and X (or the middle button) freezes it where
-//! it is: fixed in mid-air like part of the world, to stand on or build
+//! The gravity gun: for moving things about and putting them where they're
+//! wanted. Right click picks up what's under the crosshair (a cube or
+//! another prop, a vehicle, a creature), from a good way off, and it hangs
+//! in front of the view, following it round (through nothing: walls and
+//! other things stop it, and falling too far behind lets go of it); right
+//! click again puts it down. Held, the wheel brings it nearer or moves it
+//! further off, T with the mouse turns it about, G squares it up to the
+//! view, and X (or the middle button) freezes it where it is (not a
+//! creature): fixed in mid-air like part of the world, to stand on or build
 //! with, until it's picked up or frozen-clicked again. Left click throws
-//! what's held; with nothing held it shoves whatever is ahead: cubes,
-//! creatures, vehicles.
+//! what's held; with nothing held it shoves whatever is ahead. A creature
+//! held does nothing for itself until it's let go of, and the heavy go
+//! slowly (a car is many times a crate's weight).
 //!
 //! How far it reaches and how heavy a thing it moves at full speed are
 //! settings, either without limit: then nothing's too far or too heavy, and
@@ -22,11 +24,13 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseSc
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
+use rapier3d::prelude::RigidBodyHandle;
+
 use crate::collision::{CollisionWorld, closest_segment_box};
 use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::props::{PhysicsSet, Prop, Props};
 use crate::effects::{Burst, EffectGizmos, Effects};
-use crate::enemies::{Creature, CreatureSet, Hitbox, Side, Who, first_hit};
+use crate::enemies::{Creature, CreatureSet, Hitbox, Side, Species, Who, first_hit};
 use crate::player::{AIM_HOLD, Player, PlayerSet};
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::vehicles::Ride;
@@ -64,10 +68,33 @@ impl Plugin for GravityPlugin {
     }
 }
 
+/// What the gun holds, or could pick up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Prop(Entity),
+    Vehicle(Entity),
+    Creature(Entity),
+}
+
+impl Hold {
+    pub fn entity(self) -> Entity {
+        match self {
+            Hold::Prop(e) | Hold::Vehicle(e) | Hold::Creature(e) => e,
+        }
+    }
+}
+
+/// How heavy a creature is to the gun (kg): as heavy as a person for one
+/// as tall, a statue (stone) much more.
+fn weight(species: Species) -> f32 {
+    let w = 80.0 * (species.size() / 1.8).powi(3);
+    if species == Species::Statue { w * 4.0 } else { w }
+}
+
 /// The gravity gun's hold on things.
 #[derive(Resource)]
 pub struct Grip {
-    held: Option<Entity>,
+    held: Option<Hold>,
     /// How far in front of the eye it's held, and how it's turned, as seen
     /// by someone facing the way the holder does.
     distance: f32,
@@ -81,7 +108,7 @@ pub struct Grip {
     /// The mouse is turning what's held (T), not the view.
     pub turning: bool,
     /// What the crosshair's on that could be picked up.
-    target: Option<Entity>,
+    target: Option<Hold>,
 }
 
 impl Default for Grip {
@@ -96,7 +123,7 @@ impl Grip {
     }
 
     pub fn held(&self) -> Option<Entity> {
-        self.held
+        self.held.map(Hold::entity)
     }
 
     pub fn strain(&self) -> f32 {
@@ -187,27 +214,57 @@ pub fn wield(
     mut sfx: ResMut<Sfx>,
     props: Query<&Prop>,
     mut creatures: Query<(Entity, &mut Creature)>,
-    mut rides: Query<&mut Ride>,
+    mut rides: Query<(Entity, &mut Ride)>,
 ) {
     let dt = time.delta_secs();
     let power = Power::of(&settings);
     let g = &mut *grip;
     g.cooldown -= dt;
     g.target = None;
-    // What's held went (with the world, or was removed)?
-    if g.held.is_some_and(|e| props.get(e).is_err()) {
+    // What's held went (with the world, or was removed, or died)?
+    let gone = match g.held {
+        Some(Hold::Prop(e)) => props.get(e).is_err(),
+        Some(Hold::Vehicle(e)) => rides.get(e).is_err(),
+        Some(Hold::Creature(e)) => creatures.get(e).is_ok_and(|(_, c)| !c.brain.alive()) || creatures.get(e).is_err(),
+        None => false,
+    };
+    if gone {
+        if let Some(Hold::Creature(e)) = g.held
+            && let Ok((_, mut c)) = creatures.get_mut(e)
+        {
+            c.brain.held = false;
+        }
         g.let_go();
     }
     if !game.playing() {
         g.turning = false;
         return;
     }
+    // Its body in the simulation, if it has one, and how big it is.
+    let body = |hold: Hold, rides: &Query<(Entity, &mut Ride)>| -> Option<(Option<RigidBodyHandle>, f32)> {
+        match hold {
+            Hold::Prop(e) => props.get(e).ok().map(|p| (Some(p.body), p.shape.size())),
+            Hold::Vehicle(e) => rides.get(e).ok().map(|(_, r)| (r.v.body, r.v.size())),
+            Hold::Creature(e) => creatures.get(e).ok().map(|(_, c)| (None, c.brain.species.size())),
+        }
+    };
     let in_hand = settings.weapon == Weapon::Gravity && player.seat.is_none();
     if !in_hand {
         // Put away: what it held is put down.
-        if let Some(b) = g.held.and_then(|e| props.get(e).ok()).and_then(|p| state.physics.world.bodies.get_mut(p.body)) {
-            b.set_gravity_scale(1.0, true);
-            b.set_linvel(b.linvel().clamp_length_max(GENTLE), true);
+        match g.held {
+            Some(Hold::Creature(e)) => {
+                if let Ok((_, mut c)) = creatures.get_mut(e) {
+                    let vel = c.brain.body.vel.clamp_length_max(GENTLE);
+                    c.brain.release(vel);
+                }
+            }
+            Some(hold) => {
+                if let Some(b) = body(hold, &rides).and_then(|(b, _)| b).and_then(|b| state.physics.world.bodies.get_mut(b)) {
+                    b.set_gravity_scale(1.0, true);
+                    b.set_linvel(b.linvel().clamp_length_max(GENTLE), true);
+                }
+            }
+            None => {}
         }
         g.let_go();
         g.armed = [false; 3];
@@ -232,16 +289,15 @@ pub fn wield(
     let [throw, grab, freeze] = clicked;
     let (eye, dir) = player.sight();
 
-    if let Some(entity) = g.held {
-        let Ok(prop) = props.get(entity) else { return };
-        let (handle, size) = (prop.body, prop.shape.size());
+    if let Some(hold) = g.held {
+        let Some((handle, size)) = body(hold, &rides) else { return };
         // Standing on it would be flying.
-        let underfoot = player.ground_body.is_some() && player.ground_body == state.index(entity);
-        if freeze {
-            state.physics.freeze(handle, true);
-        }
-        let Some(body) = state.physics.world.bodies.get_mut(handle) else { return };
-        let (pos, rot, mass) = (body.translation(), *body.rotation(), body.mass());
+        let under = player.ground_body.filter(|_| player.grounded).and_then(|k| world.boxes.get(k as usize).copied());
+        let underfoot = match hold {
+            Hold::Prop(e) => player.ground_body.is_some() && player.ground_body == state.index(e),
+            Hold::Vehicle(e) => under.is_some_and(|u| rides.get(e).is_ok_and(|(_, r)| r.v.boxes().any(|b| b.pos.distance(u.pos) < 0.01))),
+            Hold::Creature(_) => false,
+        };
         let facing = Quat::from_rotation_y(player.yaw);
         // Nearer and further with the wheel; turned with T and the mouse;
         // squared up with G.
@@ -262,6 +318,39 @@ pub fn wield(
             g.turn = Quat::IDENTITY;
         }
         let target = hold_point(&mut world, eye, dir, g.distance, size);
+        let Some(handle) = handle else {
+            // A creature: carried through the world as it would walk, not
+            // turned about; it can't be frozen (that puts it down).
+            let Ok((_, mut c)) = creatures.get_mut(hold.entity()) else { return };
+            let (pos, mass) = (c.brain.body.pos, weight(c.brain.species));
+            let behind = pos.distance(target);
+            g.strain = (behind / LET_GO).min(1.0);
+            let torn = power.lets_go && behind > LET_GO;
+            if throw {
+                c.brain.release(dir * (THROW * power.heft(mass)) + player.vel);
+                g.let_go();
+                g.cooldown = PERIOD;
+                combat.since_shot = 0.0;
+                sfx.play(Sound::GravityPunt);
+                player.aim_hold = AIM_HOLD;
+            } else if grab || freeze || torn {
+                let vel = c.brain.body.vel.clamp_length_max(GENTLE);
+                c.brain.release(vel);
+                g.let_go();
+                sfx.play(Sound::GravityDrop);
+            } else {
+                let vel = power.carry(pos, target, player.vel, mass);
+                c.brain.carry(&mut world, vel, dt);
+            }
+            return;
+        };
+        if freeze {
+            state.physics.freeze(handle, true);
+        }
+        let Some(body) = state.physics.world.bodies.get_mut(handle) else { return };
+        let (pos, rot, mass) = (body.translation(), *body.rotation(), body.mass());
+        // (A vehicle's held by its middle.)
+        let pos = if matches!(hold, Hold::Vehicle(_)) { body.center_of_mass() } else { pos };
         let behind = pos.distance(target);
         g.strain = (behind / LET_GO).min(1.0);
         let torn = power.lets_go && behind > LET_GO;
@@ -290,27 +379,55 @@ pub fn wield(
         return;
     }
 
-    // Nothing held: what's the crosshair on?
+    // Nothing held: what's the crosshair on? The nearest creature in the
+    // sight, or what the sight ends on (a prop, a vehicle).
     g.turning = false;
     let wall = world.ray(eye, eye + dir * power.reach);
     let reach = wall.map_or(power.reach, |w| w.t * power.reach);
-    let aimed = wall.and_then(|w| w.body).and_then(|k| state.entity(k));
+    let at = eye + dir * reach;
+    let mut boxes = Vec::new();
+    for (entity, c) in &creatures {
+        if c.brain.alive() {
+            c.brain.hitboxes(Who::Creature(entity), &mut boxes);
+        }
+    }
+    for h in &mut boxes {
+        h.r += 0.25;
+    }
+    let creature = first_hit(&boxes, (Side::None, Who::Player), eye, dir, reach);
+    let vehicle = |k: u32| {
+        let hit = world.boxes.get(k as usize)?;
+        rides.iter().find(|(_, r)| r.v.boxes().any(|b| b.pos.distance(hit.pos) < 0.01)).map(|(e, _)| e)
+    };
+    let aimed = match creature {
+        Some((Hitbox { who: Who::Creature(e), .. }, _)) => Some(Hold::Creature(e)),
+        _ => wall.and_then(|w| w.body).and_then(|k| match (k as usize) < state.count() {
+            true => state.entity(k).map(Hold::Prop),
+            false => vehicle(k).map(Hold::Vehicle),
+        }),
+    };
     g.target = aimed;
-    if let Some(entity) = aimed
-        && let Ok(prop) = props.get(entity)
+    if let Some(hold) = aimed
+        && let Some((handle, size)) = body(hold, &rides)
     {
-        let handle = prop.body;
+        let near = creature.map_or(reach, |(_, d)| d);
         if grab {
-            let size = prop.shape.size();
-            state.physics.freeze(handle, false);
-            let rot = state.physics.pose(handle).map_or(Quat::IDENTITY, |p| p.1);
-            g.held = Some(entity);
-            g.distance = reach.clamp(size * 0.87 + HOLD.0, size + HOLD.1);
+            if let Some(handle) = handle {
+                state.physics.freeze(handle, false);
+            }
+            let rot = handle.and_then(|h| state.physics.pose(h)).map_or(Quat::IDENTITY, |p| p.1);
+            if let Hold::Creature(e) = hold
+                && let Ok((_, mut c)) = creatures.get_mut(e)
+            {
+                c.brain.held = true;
+            }
+            g.held = Some(hold);
+            g.distance = near.clamp(size * 0.87 + HOLD.0, size + HOLD.1);
             g.turn = Quat::from_rotation_y(-player.yaw) * rot;
             sfx.play(Sound::GravityGrab);
             return;
         }
-        if freeze {
+        if freeze && let Some(handle) = handle {
             let on = !state.physics.frozen(handle);
             state.physics.freeze(handle, on);
             sfx.play(Sound::GravityFreeze);
@@ -326,15 +443,6 @@ pub fn wield(
     combat.since_shot = 0.0;
     player.aim_hold = AIM_HOLD;
     sfx.play(Sound::GravityPunt);
-    let mut boxes = Vec::new();
-    for (entity, c) in &creatures {
-        if c.brain.alive() {
-            c.brain.hitboxes(Who::Creature(entity), &mut boxes);
-        }
-    }
-    for h in &mut boxes {
-        h.r += 0.25;
-    }
     if let Some((h, d)) = first_hit(&boxes, (Side::None, Who::Player), eye, dir, reach.min(power.reach * 0.6))
         && let Who::Creature(entity) = h.who
         && let Ok((_, mut c)) = creatures.get_mut(entity)
@@ -348,25 +456,19 @@ pub fn wield(
         return;
     }
     let Some(wall) = wall else { return };
-    let at = eye + dir * reach;
     effects.burst(Burst::Zap, at, -dir);
     match wall.body {
         Some(k) if (k as usize) < state.count() => {
             let mass = world.boxes.get(k as usize).map_or(30.0, |b| b.mass);
             state.kick(k, at, (dir + Vec3::Y * 0.15) * (SHOVE * power.heft(mass) * mass));
         }
-        Some(_) => {
+        Some(k) => {
             // A vehicle: the one whose box that is.
-            for mut ride in &mut rides {
-                let touches = ride.v.boxes().any(|b| {
-                    let (p, q) = closest_segment_box(at, at, &b);
-                    p.distance(q) < 0.1
-                });
-                if touches {
-                    let mass = ride.v.spec().mass();
-                    ride.v.knock(at, (dir + Vec3::Y * 0.2) * (SHOVE * 0.6 * power.heft(mass)));
-                    break;
-                }
+            if let Some(e) = vehicle(k)
+                && let Ok((_, mut ride)) = rides.get_mut(e)
+            {
+                let mass = ride.v.spec().mass();
+                ride.v.knock(at, (dir + Vec3::Y * 0.2) * (SHOVE * 0.6 * power.heft(mass)));
             }
         }
         None => {}
@@ -474,41 +576,71 @@ pub fn show(
     grip: Res<Grip>,
     state: Res<Props>,
     props: Query<&Prop>,
+    rides: Query<&Ride>,
+    creatures: Query<&Creature>,
 ) {
     if settings.weapon != Weapon::Gravity || !game.playing() {
         return;
     }
     let glow = Color::srgba(0.55, 0.9, 1.0, 0.8);
-    let outline = |gizmos: &mut Gizmos<EffectGizmos>, body: &crate::collision::Obb, color: Color| {
-        match body.form {
+    // Its outline, in `color`, and where its middle is.
+    let mut outline = |hold: Hold, color: Color| -> Option<Vec3> {
+        let mut draw = |body: &crate::collision::Obb| match body.form {
             crate::collision::Form::Ball(r) => {
                 gizmos.sphere(Isometry3d::from_translation(body.pos), r * 1.01, color);
             }
             _ => gizmos.cube(Transform { translation: body.pos, rotation: body.rot, scale: body.half * 2.02 }, color),
+        };
+        match hold {
+            Hold::Prop(e) => {
+                let p = props.get(e).ok()?;
+                let body = state.physics.solid(p.body, p.shape)?;
+                draw(&body);
+                Some(body.pos)
+            }
+            Hold::Vehicle(e) => {
+                let v = &rides.get(e).ok()?.v;
+                v.boxes().for_each(|b| draw(&b));
+                Some(v.pos + v.rot * Vec3::Y * (v.spec().boxes[0].0.y))
+            }
+            Hold::Creature(e) => {
+                let c = creatures.get(e).ok()?;
+                let mut boxes = Vec::new();
+                c.brain.hitboxes(Who::Creature(e), &mut boxes);
+                for h in &boxes {
+                    let (mid, along) = ((h.a + h.b) * 0.5, h.b - h.a);
+                    let rot = Quat::from_rotation_arc(Vec3::Y, along.normalize_or(Vec3::Y));
+                    gizmos.primitive_3d(&Capsule3d::new(h.r * 1.05, along.length()), Isometry3d::new(mid, rot), color);
+                }
+                Some(c.brain.body.pos)
+            }
         }
     };
-    let solid = |e: Option<Entity>| e.and_then(|e| props.get(e).ok()).and_then(|p| state.physics.solid(p.body, p.shape).map(|s| (s, p.body)));
-    if let Some((body, _)) = solid(grip.held) {
-        let body = &body;
-        outline(&mut gizmos, body, glow);
+    if let Some(hold) = grip.held
+        && let Some(middle) = outline(hold, glow)
+    {
         // From the gun to it, in a few wavering pieces.
-        let (eye, dir) = player.sight();
-        let from = crate::combat::muzzle(&player, Weapon::Gravity, game.models, settings.fov, body.pos);
+        let (_, dir) = player.sight();
+        let from = crate::combat::muzzle(&player, Weapon::Gravity, game.models, settings.fov, middle);
         let t = time.elapsed_secs();
         let across = dir.cross(Vec3::Y).normalize_or(Vec3::X);
         let pieces = 8;
         let at = |k: usize| {
             let f = k as f32 / pieces as f32;
             let wave = (f * std::f32::consts::PI).sin() * 0.06 * (1.0 + 2.0 * grip.strain);
-            from.lerp(body.pos, f) + (across * (t * 23.0 + f * 9.0).sin() + Vec3::Y * (t * 17.0 + f * 7.0).cos()) * wave
+            from.lerp(middle, f) + (across * (t * 23.0 + f * 9.0).sin() + Vec3::Y * (t * 17.0 + f * 7.0).cos()) * wave
         };
         for k in 0..pieces {
             gizmos.line(at(k), at(k + 1), glow);
         }
-        let _ = eye;
-    } else if let Some((body, handle)) = solid(grip.target) {
-        let color = if state.physics.frozen(handle) { Color::srgba(0.6, 0.75, 1.0, 0.5) } else { Color::srgba(0.55, 0.9, 1.0, 0.3) };
-        outline(&mut gizmos, &body, color);
+    } else if let Some(hold) = grip.target {
+        let body = match hold {
+            Hold::Prop(e) => props.get(e).ok().map(|p| p.body),
+            Hold::Vehicle(e) => rides.get(e).ok().and_then(|r| r.v.body),
+            Hold::Creature(_) => None,
+        };
+        let frozen = body.is_some_and(|b| state.physics.frozen(b));
+        outline(hold, if frozen { Color::srgba(0.6, 0.75, 1.0, 0.5) } else { Color::srgba(0.55, 0.9, 1.0, 0.3) });
     }
 }
 
@@ -569,6 +701,42 @@ mod tests {
         carried(&mut physics, light, Vec3::new(40.0, 5.0, 30.0), Quat::IDENTITY, 0.5);
         let light = at(&physics, light);
         assert!(heavy.x < light.x - 3.0 && heavy.x > 22.0, "heavy at {heavy}, light at {light}");
+    }
+
+    #[test]
+    fn creatures_and_vehicles_are_held_too() {
+        // A walker comes up off the floor to where it's held and hangs there,
+        // as a crate does, doing nothing for itself; against the wall, no
+        // further.
+        let mut world = floor();
+        let mut rng = crate::maze::Rng::new(3);
+        let mut walker = crate::enemies::Brain::new(Species::Walker, Vec3::new(3.0, 0.86, -2.0), 1.0, &mut rng);
+        let hold = |b: &mut crate::enemies::Brain, world: &mut CollisionWorld, target: Vec3, seconds: f32| {
+            for _ in 0..(seconds / DT) as usize {
+                let vel = Power::default().carry(b.body.pos, target, Vec3::ZERO, weight(b.species));
+                b.carry(world, vel, DT);
+            }
+        };
+        let target = Vec3::new(0.0, 2.5, -2.0);
+        hold(&mut walker, &mut world, target, 1.5);
+        assert!(walker.held && walker.body.pos.distance(target) < 0.05, "at {}", walker.body.pos);
+        hold(&mut walker, &mut world, Vec3::new(0.0, 2.5, -9.0), 1.5);
+        assert!(walker.body.pos.z > -6.0 + crate::player::RADIUS - 0.01, "through the wall at {}", walker.body.pos);
+        walker.release(Vec3::NEG_X * 10.0);
+        assert!(!walker.held && walker.body.coast && walker.body.vel.x < -9.0);
+        // A car comes too, slower than a crate.
+        let mut physics = Physics::new();
+        physics.set_world(floor().triangles());
+        let mut car = crate::vehicles::Vehicle::new(crate::vehicles::Kind::Sedan, Vec3::new(20.0, 0.0, 20.0), Quat::IDENTITY);
+        car.enter(&mut physics);
+        let cube = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(20.0, 0.5, 30.0), Quat::IDENTITY);
+        let body = car.body.expect("in it");
+        // (Its weight's worked out at the first step.)
+        physics.step(DT);
+        carried(&mut physics, body, Vec3::new(40.0, 5.0, 20.0), Quat::IDENTITY, 0.5);
+        carried(&mut physics, cube, Vec3::new(40.0, 5.0, 30.0), Quat::IDENTITY, 0.5);
+        let (car, cube) = (physics.pose(body).expect("there").0, physics.pose(cube).expect("there").0);
+        assert!(car.x < cube.x - 3.0 && car.x > 21.0 && car.y > 0.5, "the car at {car}, the crate at {cube}");
     }
 
     #[test]

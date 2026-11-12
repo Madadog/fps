@@ -556,6 +556,12 @@ impl Vehicle {
         (-(off * 2.5 - self.turning * 0.6) * way).clamp(-1.0, 1.0)
     }
 
+    /// Its biggest size across (m).
+    pub fn size(&self) -> f32 {
+        let half = self.spec().boxes.iter().fold(Vec3::ZERO, |m, (c, h)| m.max(c.abs() + *h));
+        half.max_element() * 2.0
+    }
+
     /// Its solid boxes, moving as it does.
     pub fn boxes(&self) -> impl Iterator<Item = Obb> + '_ {
         let mid = self.pos + self.rot * self.spec().middle();

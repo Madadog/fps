@@ -1028,6 +1028,18 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
     }
 }
 
+/// Moved at `vel` for `dt` by something else (the gravity gun's hold):
+/// through nothing, sliding along what it meets; not walking, not falling.
+pub fn carry(p: &mut Player, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
+    let half = if p.mode == MoveMode::Walk { HALF } else { 0.0 };
+    let mut v = vel;
+    p.contacts.clear();
+    p.touches.clear();
+    move_body(world, p, &mut v, dt, half, vel);
+    p.vel = v;
+    (p.grounded, p.ground_body, p.coast, p.dash, p.stuck_time) = (false, None, false, 0.0, 0.0);
+}
+
 /// A cylinder's flat bottom catches on the edge of a kerb or a crate that a
 /// capsule's round one rides over: walked into one (of the contacts from
 /// `first` on) no higher than [`STEP_UP`], with ground to stand on on top
