@@ -44,7 +44,7 @@
 //! systems here add sprites, sounds and bookkeeping, and carry out attacks.
 
 use std::collections::VecDeque;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::audio::{AudioSinkPlayback, SpatialAudioSink, Volume};
@@ -774,6 +774,37 @@ pub enum Act {
     Flight(Vec3),
 }
 
+/// A crawler at `h` (`SEGMENT` off what it's on, `u` out of it), going
+/// along `f` by `step`, has nothing under it ahead: it's at an edge. Round
+/// it, onto whatever face is there: feeling for one from points swung round
+/// the edge, from beyond it to under it (so a wall's far side, however thin
+/// the wall, or the underside of a floor). Where the head goes, the way out
+/// of the face, and the way on along it; None if there's nothing there.
+fn round_edge(world: &mut CollisionWorld, h: Vec3, u: Vec3, f: Vec3, step: f32) -> Option<(Vec3, Vec3, Vec3)> {
+    let pivot = h - u * SEGMENT + f * (step * 0.5);
+    let side = u.cross(f).normalize_or_zero();
+    let reach = SEGMENT + step + 0.05;
+    let mut was = h;
+    for k in 1..=16 {
+        let swing = PI * k as f32 / 16.0;
+        let out = u * swing.cos() + f * swing.sin();
+        let from = pivot + out * reach;
+        // (Only from where it could get to, round the outside of the edge.)
+        if !world.clear(was, from) {
+            return None;
+        }
+        was = from;
+        let Some(hit) = world.ray(from, pivot - out * 0.1) else { continue };
+        let n = if hit.normal.dot(out) < 0.0 { -hit.normal } else { hit.normal };
+        if n.dot(u) > 0.97 || n.dot(out) < 0.2 {
+            continue;
+        }
+        let p = from.lerp(pivot - out * 0.1, hit.t) + n * SEGMENT;
+        return Some((p, n, side.cross(n).normalize_or(-u)));
+    }
+    None
+}
+
 /// How to send something from `from`, falling at `gravity`, to be at `to`
 /// after `time` seconds.
 pub fn lob(from: Vec3, to: Vec3, gravity: f32, time: f32) -> Vec3 {
@@ -1160,12 +1191,17 @@ impl Brain {
                 world.ray(from, from + f * (step + SEGMENT + 0.6)).is_some()
             };
             if blocked.is_some() && u.y > 0.7 && !(wide(world, 1.0) && wide(world, -1.0)) {
+                // (That way round, if there's room.)
                 let s = if d.dot(side) >= 0.0 { 1.0 } else { -1.0 };
-                f = side * s;
-                ahead = f * (step + SEGMENT);
-                blocked = None;
+                let round = [side * s, -side * s].into_iter().find(|w| world.clear(h, h + *w * (step + SEGMENT)));
+                if let Some(way) = round {
+                    f = way;
+                    ahead = f * (step + SEGMENT);
+                    blocked = None;
+                }
             }
             let next = h + f * step;
+            let mut rounded = false;
             if let Some(hit) = blocked {
                 // Into a wall (or a ceiling): onto it, going on the way it was.
                 let n = facing(hit.normal, ahead);
@@ -1176,19 +1212,19 @@ impl Brain {
                 at = next + u * 0.1 - u * ((SEGMENT + 0.6) * hit.t) + n * SEGMENT;
                 u = n;
             } else {
-                // Off the edge: round it, onto the face below.
-                let under = next - u * (SEGMENT + 0.3);
-                let back = -f * (step + SEGMENT + 0.5);
-                match world.ray(under, under + back) {
-                    Some(hit) => {
-                        let n = facing(hit.normal, back);
-                        (at, f, u) = (under + back * hit.t + n * SEGMENT, -u, n);
-                    }
+                // Off the edge: round it, onto whatever face is there.
+                match round_edge(world, h, u, f, step) {
+                    Some((p, n, way)) => (at, f, u, rounded) = (p, way, n, true),
                     None => {
                         (at, self.falling) = (next, true);
                         self.body.vel = f * speed;
                     }
                 }
+            }
+            // Never through a surface: if that would be, it stays where it
+            // was (and tries again). (Round an edge, it went round outside.)
+            if !self.falling && !rounded && !world.clear(h, at) {
+                (at, u, f) = (h, self.up, self.ahead);
             }
         }
         // Keep heading along the surface.
@@ -1601,6 +1637,21 @@ impl Brain {
         self.body.vel = Vec3::ZERO;
         self.body.launch(vel);
         self.body.vel = vel;
+    }
+
+    /// Moved `by` to keep it out of others' way: a centipede only as far as
+    /// it doesn't go into what it's on (or anything else).
+    pub fn shove(&mut self, world: &mut CollisionWorld, by: Vec3) {
+        if self.species == Species::Centipede && !self.falling {
+            let h = self.head_point();
+            let along = by - self.up * by.dot(self.up);
+            if !world.clear(h, h + along + along.normalize_or_zero() * SEGMENT) {
+                return;
+            }
+            self.body.pos += along;
+            return;
+        }
+        self.body.pos += by;
     }
 
     /// Off the bottom of the world: back where it appeared.
@@ -2959,7 +3010,7 @@ fn think(
         if m != Vec3::ZERO
             && let Ok((_, mut c, mut tf)) = creatures.get_mut(*id)
         {
-            c.brain.body.pos += m;
+            c.brain.shove(&mut world, m);
             tf.translation = c.brain.body.pos;
         }
     }
@@ -4356,6 +4407,49 @@ mod tests {
         }
         // Standing on top of the block, the right way up; the body following.
         assert!(c.up.y > 0.99 && c.segments.iter().all(|s| s.up.length() > 0.99));
+    }
+
+    #[test]
+    fn centipedes_hold_on_round_thin_edges_and_keep_out_of_walls() {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        // A wall a hand's width thick, to go over; a slab two fingers thick
+        // up in the air, to go round the edge of and along under.
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        tris.extend(block(at(-20.0, 0.0, 4.0), at(20.0, 3.0, 4.1)));
+        tris.extend(block(at(17.0, 1.95, -3.0), at(23.0, 2.0, 3.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let crawl = |c: &mut Brain, world: &mut CollisionWorld, goal: Vec3| {
+            let mut t = 0.0;
+            while c.head_point().distance(goal) > SEGMENT + 0.4 {
+                c.crawl(world, Some(goal), 3.5, DT);
+                c.lay_segments();
+                let head = c.head_point();
+                t += DT;
+                assert!(t < 20.0, "stuck at {head} (up {}) on the way to {goal}", c.up);
+                assert!(!c.falling, "let go at {head} (up {}) on the way to {goal}", c.up);
+                assert!(world.ray(head, head - c.up * (SEGMENT + 0.1)).is_some(), "floating at {head} (up {})", c.up);
+            }
+        };
+        let mut rng = Rng::new(3);
+        let mut c = Brain::new(Species::Centipede, at(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        c.ahead = Vec3::Z;
+        crawl(&mut c, &mut world, at(0.0, 0.0, 9.0));
+        // On top of the slab, over its edge and back along under it.
+        let mut c = Brain::new(Species::Centipede, at(20.0, 2.0 + HALF + RADIUS, -2.0), 1.0, &mut rng);
+        c.ahead = Vec3::Z;
+        crawl(&mut c, &mut world, at(20.0, 1.45, 1.5));
+        assert!(c.up.y < -0.99, "not under the slab: up {}", c.up);
+        // Shoved towards the wall it's on, it stays out of it.
+        let mut c = Brain::new(Species::Centipede, at(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        c.ahead = Vec3::Z;
+        while c.up.z > -0.9 {
+            c.crawl(&mut world, Some(at(0.0, 2.0, 9.0)), 3.5, DT);
+        }
+        for _ in 0..30 {
+            c.shove(&mut world, Vec3::Z * 0.3);
+        }
+        assert!(c.head_point().z < 4.0 - SEGMENT + 0.05, "shoved into the wall to {}", c.head_point());
     }
 
     #[test]
