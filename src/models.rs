@@ -241,6 +241,39 @@ impl Shape {
         self
     }
 
+    /// Only what's on the side of the plane through `at` that `n` points
+    /// away from: triangles across it are cut along it.
+    pub(crate) fn clip(self, at: Vec3, n: Vec3) -> Shape {
+        let m = self.0;
+        let mut out = Shape::default();
+        for t in m.indices.chunks(3) {
+            let pts = [0, 1, 2].map(|k| Vec3::from_array(m.positions[t[k] as usize]));
+            let d = pts.map(|p| (p - at).dot(n));
+            let mut poly = Vec::new();
+            for k in 0..3 {
+                let j = (k + 1) % 3;
+                if d[k] <= 0.0 {
+                    poly.push(pts[k]);
+                }
+                if (d[k] <= 0.0) != (d[j] <= 0.0) {
+                    poly.push(pts[k].lerp(pts[j], d[k] / (d[k] - d[j])));
+                }
+            }
+            let (normal, color) = (m.normals[t[0] as usize], m.colors[t[0] as usize]);
+            for k in 1..poly.len().saturating_sub(1) {
+                let base = out.0.positions.len() as u32;
+                for p in [poly[0], poly[k], poly[k + 1]] {
+                    out.0.positions.push(p.to_array());
+                    out.0.normals.push(normal);
+                    out.0.uvs.push([0.0, 0.0]);
+                    out.0.colors.push(color);
+                }
+                out.0.indices.extend([base, base + 1, base + 2]);
+            }
+        }
+        out
+    }
+
     /// Add `other`'s triangles to these.
     pub(crate) fn append(&mut self, other: Shape) {
         let base = self.0.positions.len() as u32;

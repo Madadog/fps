@@ -188,8 +188,8 @@ const MOTORCYCLE: Spec = Spec {
     gears: &[12.0, 17.0, 22.0, 27.0, 32.0, 37.0],
     shift: 0.12,
     steer: 0.55,
-    hips: Vec3::new(0.0, 0.95, 0.22),
-    eye: Vec3::new(0.0, 1.61, -0.23),
+    hips: Vec3::new(0.0, 1.06, 0.22),
+    eye: Vec3::new(0.0, 1.72, -0.23),
     grips: [Vec3::new(-0.3, 1.16, -0.42), Vec3::new(0.3, 1.16, -0.42)],
     feet: [Vec3::new(-0.22, 0.46, 0.02), Vec3::new(0.22, 0.46, 0.02)],
     lean: -0.5,
@@ -276,6 +276,10 @@ const CLIMB: f32 = 8.0;
 const TURN: f32 = 1.4;
 pub const ROTOR: f32 = 4.6;
 const HUB: Vec3 = Vec3::new(0.0, 2.42, -0.1);
+/// The helicopter's model: the hull's open top, and the bulkhead behind
+/// the cabin.
+const RIM: f32 = 0.98;
+const BULKHEAD: f32 = 0.4;
 /// What slows it with nothing pressed (m/s²): the wheels' rolling, and the
 /// engine turning over, as hard as this in first gear at the red line.
 const ROLLING: f32 = 0.4;
@@ -1676,8 +1680,9 @@ fn sedan() -> [Shape; 4] {
         slab(&mut body, (x - 0.25, x + 0.25), (0.42, 0.6), (-0.15, 0.45), c(SEAT));
         slab(&mut body, (x - 0.25, x + 0.25), (0.42, 1.25), (0.45, 0.53), c(SEAT));
     }
-    slab(&mut body, (-0.7, 0.7), (0.8, 0.95), (1.05, 1.45), c(SEAT));
-    slab(&mut body, (-0.7, 0.7), (0.8, 1.4), (1.45, 1.53), c(SEAT));
+    // (The back seat's back stays clear of the rear window sloping in over it.)
+    slab(&mut body, (-0.7, 0.7), (0.8, 0.95), (1.0, 1.28), c(SEAT));
+    slab(&mut body, (-0.7, 0.7), (0.8, 1.2), (1.28, 1.36), c(SEAT));
     let s = &SEDAN;
     steering_wheel(&mut body, (s.grips[0] + s.grips[1]) * 0.5, Vec3::new(-0.38, 1.03, -0.62));
     pedals(&mut body, s.feet, 0.42);
@@ -1786,16 +1791,29 @@ fn motorcycle() -> [Shape; 4] {
 fn helicopter() -> [Shape; 4] {
     let [mut body, mut paint, mut glass, mut lamps] = [(); 4].map(|_| Shape::default());
     let w = Color::WHITE;
-    // The hull low, the canopy over the cabin down to it (to see out of,
-    // and in), the engine behind carrying the mast and the tail.
+    // The hull low, open above the seats; over it a dome on the same
+    // footprint, glass over the cabin (to see out of, and in) and painted
+    // behind it; the engine behind carrying the mast and the tail.
     let (hull, size) = (Vec3::new(0.0, 0.75, -0.2), Vec3::new(0.9, 0.45, 1.6));
-    paint.ball(hull, size, 2, w);
+    let rim = Vec3::new(0.0, RIM, 0.0);
+    let mut shell = Shape::default();
+    shell.ball(hull, size, 2, w);
+    paint.append(shell.clip(rim, Vec3::Y));
+    // (Through the hull's rim, as wide as it is there.)
+    let wide = (1.0 - ((RIM - hull.y) / size.y).powi(2)).sqrt();
+    let (top, dome) = (Vec3::new(size.x * wide, 0.75, size.z * wide), Vec3::new(hull.x, RIM, hull.z));
+    let half_dome = |keep: Vec3| {
+        let mut d = Shape::default();
+        d.ball(dome, top, 2, w);
+        d.clip(rim, Vec3::NEG_Y).clip(Vec3::new(0.0, 0.0, BULKHEAD), keep)
+    };
+    paint.append(half_dome(Vec3::NEG_Z));
+    glass.append(half_dome(Vec3::Z));
     paint.ball(Vec3::new(0.0, 1.25, 0.8), Vec3::new(0.6, 0.45, 0.7), 1, w);
     paint.tube(Vec3::new(0.0, 1.2, 1.3), Vec3::new(0.0, 1.55, 5.15), (0.26, 0.1), 8, w);
     paint.cuboid(Vec3::new(0.0, 1.95, 5.05), Vec3::new(0.03, 0.42, 0.26), Quat::from_rotation_x(-0.25), w);
     paint.cuboid(Vec3::new(0.0, 1.48, 4.5), Vec3::new(0.55, 0.025, 0.14), Quat::IDENTITY, w);
     paint.cuboid(Vec3::new(0.0, 1.66, 0.6), Vec3::new(0.3, 0.12, 0.45), Quat::IDENTITY, w);
-    glass.ball(Vec3::new(0.0, 1.35, -0.6), Vec3::new(0.88, 0.75, 1.15), 2, w);
     // Skids and their struts, the mast.
     for x in [-0.85f32, 0.85] {
         body.tube(Vec3::new(x, 0.05, -1.6), Vec3::new(x, 0.05, 1.3), (0.045, 0.045), 6, c(DARK));
@@ -1804,19 +1822,19 @@ fn helicopter() -> [Shape; 4] {
             body.tube(Vec3::new(x, 0.05, z), Vec3::new(x * 0.62, 0.5, z + 0.1), (0.035, 0.035), 5, c(DARK));
         }
     }
-    body.tube(Vec3::new(0.0, 1.7, -0.1), Vec3::new(0.0, 2.36, -0.1), (0.06, 0.06), 6, c(DARK));
+    body.tube(Vec3::new(0.0, 1.72, -0.1), Vec3::new(0.0, 2.36, -0.1), (0.06, 0.06), 6, c(DARK));
     // The cabin: lined inside, a floor, two seats, the panel and its
     // gauges, the stick between the pilot's knees and the lever by their
     // side, pedals, and a bulkhead behind.
     let mut lining = Shape::default();
     lining.ball(hull, size * 0.97, 2, c(TRIM));
-    body.append(lining.inside_out());
+    body.append(lining.clip(rim, Vec3::Y).inside_out());
     slab(&mut body, (-0.3, 0.3), (0.47, 0.5), (-0.95, 0.4), c(DARK));
     for x in [-0.25f32, 0.25] {
         slab(&mut body, (x - 0.2, x + 0.2), (0.5, 0.7), (-0.65, -0.25), c(SEAT));
         slab(&mut body, (x - 0.2, x + 0.2), (0.5, 1.3), (-0.25, -0.17), c(SEAT));
     }
-    slab(&mut body, (-0.5, 0.5), (0.85, 1.08), (-1.35, -1.2), c(DARK));
+    slab(&mut body, (-0.35, 0.35), (0.85, 1.08), (-1.25, -1.12), c(DARK));
     let s = &HELICOPTER;
     let [lever, stick] = s.grips;
     body.tube(Vec3::new(stick.x, 0.5, stick.z + 0.06), stick, (0.022, 0.022), 5, c(DARK));
@@ -1824,9 +1842,19 @@ fn helicopter() -> [Shape; 4] {
     body.tube(Vec3::new(lever.x, 0.55, -0.25), lever, (0.022, 0.022), 5, c(DARK));
     body.ball(lever, Vec3::splat(0.035), 0, c(TRIM));
     pedals(&mut body, s.feet, 0.5);
-    slab(&mut body, (-0.5, 0.5), (0.55, 1.3), (0.4, 0.45), c(DARK));
-    for x in [-0.35f32, -0.2, 0.0, 0.2] {
-        lamps.ball(Vec3::new(x, 1.0, -1.19), Vec3::splat(0.03), 0, if x < 0.0 { srgb(120, 230, 140) } else { Color::WHITE });
+    // The bulkhead: low across the hull, then up into the dome as it is
+    // there, closing the cabin off behind.
+    slab(&mut body, (-0.5, 0.5), (0.55, RIM), (BULKHEAD, BULKHEAD + 0.05), c(DARK));
+    let across = ((1.0 - ((BULKHEAD - dome.z) / top.z).powi(2)).max(0.0)).sqrt() * 0.97;
+    let arc = |k: usize| {
+        let t = PI * k as f32 / 12.0;
+        Vec3::new(t.cos() * top.x * across, RIM + t.sin() * top.y * across, BULKHEAD + 0.02)
+    };
+    for k in 0..12 {
+        body.tri(Vec3::new(0.0, RIM, BULKHEAD + 0.02), arc(k), arc(k + 1), Vec3::new(0.0, RIM, 2.0), c(DARK));
+    }
+    for x in [-0.3f32, -0.15, 0.0, 0.15] {
+        lamps.ball(Vec3::new(x, 1.0, -1.11), Vec3::splat(0.03), 0, if x < 0.0 { srgb(120, 230, 140) } else { Color::WHITE });
     }
     lamps.ball(Vec3::new(-0.9, 0.95, -0.2), Vec3::splat(0.05), 0, srgb(230, 30, 30));
     lamps.ball(Vec3::new(0.9, 0.95, -0.2), Vec3::splat(0.05), 0, srgb(40, 220, 60));
