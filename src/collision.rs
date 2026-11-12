@@ -6,7 +6,7 @@
 
 use bevy::prelude::*;
 use rapier3d::parry::query::{self, Ray};
-use rapier3d::parry::shape::{Segment, SharedShape};
+use rapier3d::parry::shape::{Cylinder, Segment, SharedShape, Triangle};
 use rapier3d::prelude::Pose;
 
 /// What shape a moving solid is (centred on its middle, upright along y).
@@ -690,6 +690,57 @@ pub fn depenetrate(
     }
 }
 
+/// [`depenetrate`] for an upright cylinder in place of the capsule: as tall
+/// (`half + r` up and down from `pos`) and as wide, but flat underneath, so
+/// it stands square at an edge a capsule would roll off. Contacts are
+/// resolved deepest first here too: on a floor of many triangles, the one
+/// it's sunk into is deeper than the sliver of the next one over, so seams
+/// don't shove it sideways.
+pub fn depenetrate_cylinder(
+    world: &mut CollisionWorld,
+    scratch: &mut Vec<u32>,
+    pos: &mut Vec3,
+    half: f32,
+    r: f32,
+    contacts: &mut Vec<Contact>,
+) {
+    let me = Cylinder::new(half + r, r);
+    let ext = Vec3::new(r, r + half, r) + Vec3::splat(0.25);
+    world.query(*pos - ext, *pos + ext, scratch);
+    let mut near: Vec<(u32, SharedShape)> = Vec::new();
+    for (i, b) in world.boxes.iter().enumerate() {
+        let reach = b.half.length() + (half + r).hypot(r) + 0.25;
+        if b.pos.distance_squared(*pos) < reach * reach && near.len() < 32 {
+            near.push((i as u32, b.shape().unwrap_or_else(|| SharedShape::cuboid(b.half.x, b.half.y, b.half.z))));
+        }
+    }
+    for _ in 0..MAX_PUSHES {
+        let at = Pose::from_translation(*pos);
+        // How deep, the way out, where on the surface, and whose.
+        let mut deepest: Option<(f32, Vec3, Vec3, Option<u32>)> = None;
+        let mut meet = |depth: f32, normal: Vec3, point: Vec3, body: Option<u32>| {
+            if depth > 1e-4 && deepest.is_none_or(|d| depth > d.0) {
+                deepest = Some((depth, normal, point, body));
+            }
+        };
+        for &ti in scratch.iter() {
+            let [a, b, c] = world.tri(ti);
+            if let Ok(Some(ct)) = query::contact(&at, &me, &Pose::IDENTITY, &Triangle::new(a, b, c), 0.0) {
+                meet(-ct.dist, ct.normal2, ct.point2, None);
+            }
+        }
+        for (k, shape) in &near {
+            let b = &world.boxes[*k as usize];
+            if let Ok(Some(ct)) = query::contact(&at, &me, &b.pose(), shape.as_ref(), 0.0) {
+                meet(-ct.dist, ct.normal2, ct.point2, Some(*k));
+            }
+        }
+        let Some((depth, n, point, body)) = deepest else { break };
+        *pos += n * depth;
+        contacts.push(Contact { normal: n, point, body });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,6 +941,33 @@ mod tests {
         let mut pos = Vec3::new(0.4, 0.5, 0.0);
         depenetrate(&mut world, &mut scratch, &mut pos, 0.0, 0.35, &mut contacts);
         assert!((pos.x - 0.85).abs() < 1e-3 && (pos.y - 0.5).abs() < 1e-4, "{pos}");
+    }
+
+    #[test]
+    fn cylinders_stand_flat_and_square_at_edges() {
+        let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
+        // Sunk into a floor of many triangles, across its seams: straight up.
+        let mut world = CollisionWorld::new(tiled_floor(6, 0.5), 1.0);
+        for start in [Vec3::new(0.0, 0.83, 0.0), Vec3::new(0.24, 0.8, 0.51), Vec3::new(-0.5, 0.84, 0.25)] {
+            let mut pos = start;
+            depenetrate_cylinder(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+            assert!((pos.y - 0.85).abs() < 1e-3 && (pos.xz() - start.xz()).length() < 1e-3, "{start} went to {pos}");
+            assert!(contacts.iter().all(|c| c.normal.y > 0.99), "{contacts:?}");
+            contacts.clear();
+        }
+        // Into a wall: straight back out of it.
+        let mut world = CollisionWorld::new(wall(0.1, 3.0), 1.0);
+        let mut pos = Vec3::new(0.3, 1.2, 0.0);
+        depenetrate_cylinder(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+        assert!((pos.x - 0.45).abs() < 2e-3 && (pos.y - 1.2).abs() < 1e-3, "{pos}");
+        // Half over the edge of a box, it stands on it as a capsule wouldn't.
+        let mut world = CollisionWorld::new(Vec::new(), 1.0);
+        let half = Vec3::splat(0.5);
+        world.boxes.push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid });
+        contacts.clear();
+        let mut pos = Vec3::new(0.7, 1.84, 0.0);
+        depenetrate_cylinder(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+        assert!((pos - Vec3::new(0.7, 1.85, 0.0)).length() < 1e-3 && contacts.iter().all(|c| c.normal.y > 0.99), "{pos} {contacts:?}");
     }
 
     #[test]

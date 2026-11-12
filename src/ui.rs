@@ -6,7 +6,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
-use crate::player::{DashMode, MoveMode, Player};
+use crate::player::{BodyShape, DashMode, MoveMode, Player};
 use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::DENSITY;
@@ -501,7 +501,13 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
             }
             ui.add_space(4.0);
             let shown = s.hover.unwrap_or(s.chosen);
-            ui.label(egui::RichText::new(format!("{}: {}", shown.name(), shown.about())).small());
+            // Room for three lines, however many this one takes: the window
+            // keeps its height as the pointer goes over the buttons.
+            let room = egui::vec2(ui.available_width(), 3.0 * ui.text_style_height(&egui::TextStyle::Small));
+            ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_height(room.y);
+                ui.label(egui::RichText::new(format!("{}: {}", shown.name(), shown.about())).small());
+            });
             ui.separator();
             if s.physics_page {
                 physics_options(ui, s, shown);
@@ -602,12 +608,11 @@ fn physics_options(ui: &mut egui::Ui, s: &mut SpawnSettings, shown: Spawnable) {
         ui.label("Length");
         ui.add(egui::Slider::new(&mut s.long, 0.1..=12.0).suffix(" m").text("capsules, cylinders, cones, planks").logarithmic(true));
         ui.end_row();
-        if !shown.tool() {
-            let shape = s.shape(shown);
-            ui.label("");
-            ui.label(egui::RichText::new(format!("{}: {:.1} kg", shown.name(), shape.volume() * s.stuff(shown).density())).weak());
-            ui.end_row();
-        }
+        // (The row stays, empty for a tool, so the window keeps its height.)
+        let weight = (!shown.tool()).then(|| format!("{}: {:.1} kg", shown.name(), s.shape(shown).volume() * s.stuff(shown).density()));
+        ui.label("");
+        ui.label(egui::RichText::new(weight.unwrap_or_default()).weak());
+        ui.end_row();
         let j = &mut s.joints;
         ui.label("Motor");
         ui.horizontal(|ui| {
@@ -901,6 +906,13 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             ui.end_row();
             ui.label("Swim speed");
             ui.add(egui::Slider::new(&mut p.swim_speed, 1.0..=10.0).suffix(" m/s"));
+            ui.end_row();
+            ui.label("Body shape");
+            ui.horizontal(|ui| {
+                for shape in BodyShape::ALL {
+                    ui.selectable_value(&mut p.body, shape, shape.name()).on_hover_text(shape.about());
+                }
+            });
             ui.end_row();
             ui.label("Fall damage");
             ui.add(egui::Slider::new(&mut p.fall_damage, 0.0..=20.0).text("per metre (0: none)"));

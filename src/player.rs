@@ -24,7 +24,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 
-use crate::collision::{CollisionWorld, Contact, depenetrate};
+use crate::collision::{CollisionWorld, Contact, depenetrate, depenetrate_cylinder};
 use crate::javelin::{Flight, LEAD};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
 
@@ -35,6 +35,9 @@ pub const HALF: f32 = 0.5;
 /// Eye height above the capsule centre when walking.
 pub const EYE: f32 = 0.6;
 pub const GRAVITY: f32 = 22.0;
+/// A cylinder's flat bottom is lifted onto edges walked into up to this
+/// high (m): a capsule's round one rides over about half as much.
+const STEP_UP: f32 = 0.3;
 /// Contacts whose normal points at least this much upwards count as ground
 /// (0.5 = slopes up to 60°, steep enough for octahedron and tetrahedron floors).
 pub const GROUND_Y: f32 = 0.5;
@@ -83,6 +86,35 @@ pub enum DashMode {
     Look,
     /// Level, the way the movement keys point (ahead if none are held).
     Keys,
+}
+
+/// What the player's body is to the world: a capsule, round underneath (it
+/// rides over small edges, and slips off a ledge it's half over), or a
+/// cylinder, flat (it stands square at an edge, and steps up onto kerbs and
+/// low crates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BodyShape {
+    #[default]
+    Capsule,
+    Cylinder,
+}
+
+impl BodyShape {
+    pub const ALL: [BodyShape; 2] = [BodyShape::Capsule, BodyShape::Cylinder];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BodyShape::Capsule => "Capsule",
+            BodyShape::Cylinder => "Cylinder",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            BodyShape::Capsule => "Round underneath: rides over small edges, slips off a ledge it's half over",
+            BodyShape::Cylinder => "Flat underneath: stands square at edges, steps up onto kerbs and low crates",
+        }
+    }
 }
 
 impl DashMode {
@@ -248,6 +280,9 @@ pub struct Player {
     /// Driving a creature ([`crate::possess`]): the body stands idle, and
     /// the view and the aim are from behind that creature.
     pub puppet: bool,
+    /// Walking (or swimming), the body is a cylinder rather than a capsule
+    /// ([`BodyShape`], as the settings given to [`step`] say).
+    pub cylinder: bool,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -495,6 +530,7 @@ fn movement(
 /// One frame of movement in the player's current mode.
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
     let MoveInput { dir: input, sprint, up, down, jump, board, sling: holding } = input;
+    p.cylinder = settings.body == BodyShape::Cylinder;
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
     p.landed = 0.0;
@@ -966,16 +1002,23 @@ fn under_board(world: &mut CollisionWorld, pos: Vec3, heading: f32, reach: f32) 
 fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32, half: f32, wish: Vec3) {
     let steps = ((vel.length() * dt / (RADIUS * 0.5)).ceil() as usize).clamp(1, 32);
     let h = dt / steps as f32;
+    let cylinder = p.cylinder && half > 0.0;
     for _ in 0..steps {
         p.pos += *vel * h;
         let first = p.contacts.len();
-        depenetrate(world, &mut p.scratch, &mut p.pos, half, RADIUS, &mut p.contacts);
+        if cylinder {
+            depenetrate_cylinder(world, &mut p.scratch, &mut p.pos, half, RADIUS, &mut p.contacts);
+        } else {
+            depenetrate(world, &mut p.scratch, &mut p.pos, half, RADIUS, &mut p.contacts);
+        }
+        // (Up onto a low edge, it keeps going.)
+        let stepped = cylinder && step_up(world, p, half, first);
         for c in &p.contacts[first..] {
             let n = c.normal;
             // How fast the surface comes our way.
             let surface = c.body.and_then(|k| world.boxes.get(k as usize)).map_or(0.0, |b| b.point_velocity(c.point).dot(n));
             let vn = vel.dot(n);
-            if vn < surface {
+            if vn < surface && !(stepped && n.y.abs() < GROUND_Y) {
                 if let Some(body) = c.body {
                     p.touches.push(Touch { body, point: c.point, normal: n, speed: (-vn).max(-wish.dot(n)) });
                 }
@@ -983,6 +1026,33 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
             }
         }
     }
+}
+
+/// A cylinder's flat bottom catches on the edge of a kerb or a crate that a
+/// capsule's round one rides over: walked into one (of the contacts from
+/// `first` on) no higher than [`STEP_UP`], with ground to stand on on top
+/// and room overhead, it's lifted onto it. Whether it was.
+fn step_up(world: &mut CollisionWorld, p: &mut Player, half: f32, first: usize) -> bool {
+    let bottom = p.pos.y - (half + RADIUS);
+    let mut lift: f32 = 0.0;
+    for c in &p.contacts[first..] {
+        if c.normal.y.abs() >= GROUND_Y || c.point.y - bottom > STEP_UP {
+            continue;
+        }
+        // Down onto the top, just past the edge.
+        let into = -Vec3::new(c.normal.x, 0.0, c.normal.z).normalize_or_zero();
+        let probe = Vec3::new(c.point.x, bottom + STEP_UP + 0.05, c.point.z) + into * 0.05;
+        let reach = STEP_UP + 0.1;
+        if let Some(hit) = world.ray(probe, probe - Vec3::Y * reach).filter(|hit| hit.normal.y > GROUND_Y) {
+            lift = lift.max(probe.y - hit.t * reach - bottom);
+        }
+    }
+    let head = p.pos + Vec3::Y * (half + RADIUS);
+    if lift < 0.02 || lift > STEP_UP || !world.clear(head, head + Vec3::Y * (lift + 0.05)) {
+        return false;
+    }
+    p.pos.y += lift + 0.005;
+    true
 }
 
 /// The camera: at the eye, or in third person behind the pivot, pulled in
@@ -1051,7 +1121,7 @@ pub fn boom(world: &mut CollisionWorld, pivot: Vec3, look: Quat, want: f32) -> f
 mod tests {
     use super::*;
     use crate::build::{BuildParams, build};
-    use crate::collision::Obb;
+    use crate::collision::{Form, Obb};
     use crate::geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling, generate};
     use crate::maze::{Algorithm, Maze};
     use crate::procedural::{self, CityLayout, CitySettings, IslandLayout, IslandSettings, Kind, MegaSettings, PathStyle, ProcSettings};
@@ -1304,6 +1374,36 @@ mod tests {
         let hurt = crate::combat::fall_damage(landed[0], &settings);
         assert!((hurt - (15.0 - settings.safe_fall) * settings.fall_damage).abs() < 3.0, "{hurt}");
         assert_eq!(crate::combat::fall_damage((2.0 * GRAVITY * settings.safe_fall).sqrt() - 0.1, &settings), 0.0);
+    }
+
+    #[test]
+    fn cylinders_step_up_kerbs_and_stand_at_edges() {
+        let cylinder = PlayerSettings { body: BodyShape::Cylinder, ..default() };
+        let capsule = PlayerSettings::default();
+        let block = |x: f32, half: Vec3| Obb { pos: Vec3::new(x, half.y, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1e6, form: Form::Cuboid };
+        // Walked at a kerb: a cylinder goes up onto a low one, as a capsule
+        // can't; neither onto one waist high.
+        for (height, settings, up) in [(0.25, &cylinder, true), (0.25, &capsule, false), (0.45, &cylinder, false)] {
+            let mut world = floor_world(None);
+            world.boxes.push(block(12.0, Vec3::new(10.0, height * 0.5, 5.0)));
+            let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS + 0.01, 0.0), yaw: -PI / 2.0, ..default() };
+            for _ in 0..90 {
+                step(&mut p, &mut world, settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+            }
+            let on = p.pos.y - (HALF + RADIUS) > height - 0.05 && p.pos.x > 2.5;
+            assert_eq!(on, up, "{:?} at a {height} m kerb ended at {}", settings.body, p.pos);
+        }
+        // Standing still with nearly half the body out over a ledge: a
+        // capsule rolls off it, a cylinder stays.
+        for (settings, stays) in [(&cylinder, true), (&capsule, false)] {
+            let mut world = floor_world(None);
+            world.boxes.push(block(0.0, Vec3::new(2.0, 1.0, 2.0)));
+            let mut p = Player { pos: Vec3::new(2.0 + RADIUS * 0.9, 2.0 + HALF + RADIUS + 0.01, 0.0), ..default() };
+            for _ in 0..120 {
+                step(&mut p, &mut world, settings, MoveInput::default(), DT);
+            }
+            assert_eq!(p.pos.y > 2.5, stays, "{:?} ended at {}", settings.body, p.pos);
+        }
     }
 
     #[test]

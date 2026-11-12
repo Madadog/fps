@@ -72,9 +72,9 @@ pub struct Props {
     kicks: Vec<(u32, Vec3, Vec3)>,
     /// Whose each body is.
     owner: HashMap<RigidBodyHandle, Entity>,
-    /// The characters' capsules (the player's under None) and how long their
-    /// middles are; the vehicles' boxes.
-    characters: HashMap<Option<Entity>, (RigidBodyHandle, f32)>,
+    /// The characters' capsules (the player's under None), how long their
+    /// middles are and whether they're cylinders; the vehicles' boxes.
+    characters: HashMap<Option<Entity>, (RigidBodyHandle, f32, bool)>,
     vehicles: HashMap<Entity, RigidBodyHandle>,
     pub joins: Vec<Join>,
     /// Each prop's speed last frame, to hear knocks by.
@@ -206,19 +206,20 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
     let mut seen: Vec<Option<Entity>> = Vec::new();
     let mut put = |who: Option<Entity>, body: &Player, solid: bool| {
         let half = if body.mode == MoveMode::Walk { HALF } else { 0.0 };
-        let entry = characters.get(&who).copied().filter(|(_, h)| *h == half);
+        let cylinder = body.cylinder;
+        let entry = characters.get(&who).copied().filter(|(_, h, c)| *h == half && *c == cylinder);
         let handle = match entry {
-            Some((h, _)) => {
+            Some((h, ..)) => {
                 physics.move_to(h, body.pos, Quat::IDENTITY);
                 h
             }
             None => {
-                if let Some((old, _)) = characters.remove(&who) {
+                if let Some((old, ..)) = characters.remove(&who) {
                     physics.remove(old);
                 }
-                let h = physics.add_mover(Mover::Character { half, radius: RADIUS });
+                let h = physics.add_mover(Mover::Character { half, radius: RADIUS, cylinder });
                 physics.place(h, body.pos, Quat::IDENTITY);
-                characters.insert(who, (h, half));
+                characters.insert(who, (h, half, cylinder));
                 h
             }
         };
@@ -231,7 +232,7 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
             put(Some(e), &c.brain.body, true);
         }
     }
-    characters.retain(|who, (h, _)| {
+    characters.retain(|who, (h, ..)| {
         let keep = seen.contains(who);
         if !keep {
             physics.remove(*h);

@@ -220,6 +220,8 @@ pub struct PlayerSettings {
     /// for each metre more (none: no fall damage).
     pub safe_fall: f32,
     pub fall_damage: f32,
+    /// What the body is to the world: a capsule or a cylinder.
+    pub body: player::BodyShape,
     /// Full health.
     pub health: f32,
     /// What's in hand (the scroll wheel picks).
@@ -323,6 +325,7 @@ impl Default for PlayerSettings {
             swim_speed: 3.5,
             safe_fall: 10.0,
             fall_damage: 3.0,
+            body: player::BodyShape::Capsule,
             health: 100.0,
             weapon: Weapon::Gun,
             carried: Weapon::ALL.map(|w| matches!(w, Weapon::Empty | Weapon::Gun | Weapon::Gravity)),

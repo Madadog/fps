@@ -383,13 +383,19 @@ impl Physics {
 
     /// Something that moves as it will and pushes props out of its way: a
     /// character's capsule (from `pos - half·Y` to `pos + half·Y`, `radius`
-    /// thick), or a vehicle's boxes (middle, half size, in its own frame).
+    /// thick) or cylinder (as tall and thick), or a vehicle's boxes (middle,
+    /// half size, in its own frame).
     pub fn add_mover(&mut self, parts: Mover) -> RigidBodyHandle {
         let body = self.world.insert_body(RigidBodyBuilder::kinematic_position_based());
         let (member, colliders): (Group, Vec<ColliderBuilder>) = match parts {
-            Mover::Character { half, radius } => {
+            Mover::Character { half, radius, cylinder } => {
                 let r = (radius - SKIN).max(0.05);
-                (CHARACTERS, vec![if half > 0.0 { ColliderBuilder::capsule_y(half, r) } else { ColliderBuilder::ball(r) }])
+                let shape = match (half > 0.0, cylinder) {
+                    (true, true) => ColliderBuilder::cylinder(half + r, r),
+                    (true, false) => ColliderBuilder::capsule_y(half, r),
+                    _ => ColliderBuilder::ball(r),
+                };
+                (CHARACTERS, vec![shape])
             }
             Mover::Boxes(boxes) => {
                 (VEHICLES, boxes.iter().map(|&(c, h)| ColliderBuilder::cuboid(h.x, h.y, h.z).translation(c)).collect())
@@ -616,9 +622,10 @@ pub fn world_collider(tris: &[[Vec3; 3]]) -> Option<Collider> {
     Some(mesh.friction(0.7).collision_groups(groups(WORLD, PROPS)).build())
 }
 
-/// What a mover is made of: a character's capsule, or a vehicle's boxes.
+/// What a mover is made of: a character's capsule (or cylinder), or a
+/// vehicle's boxes.
 pub enum Mover<'a> {
-    Character { half: f32, radius: f32 },
+    Character { half: f32, radius: f32, cylinder: bool },
     Boxes(&'a [(Vec3, Vec3)]),
 }
 
@@ -1263,7 +1270,7 @@ mod tests {
     fn play(physics: &mut Physics, tris: Vec<[Vec3; 3]>, bodies: &[RigidBodyHandle], p: &mut Player, input: MoveInput, seconds: f32, apart: bool) {
         let mut cw = CollisionWorld::new(tris, 1.0);
         let settings = crate::PlayerSettings::default();
-        let me = physics.add_mover(Mover::Character { half: HALF, radius: RADIUS });
+        let me = physics.add_mover(Mover::Character { half: HALF, radius: RADIUS, cylinder: false });
         physics.place(me, p.pos, Quat::IDENTITY);
         let shape = |b: RigidBodyHandle| physics_shape(physics, b);
         let shapes: Vec<Shape> = bodies.iter().map(|&b| shape(b)).collect();
