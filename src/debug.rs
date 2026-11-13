@@ -41,7 +41,8 @@
 //!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open),
 //!   tab (settings: the menu's settings page)
-//! * procedural: world (islands|descent|terrain|city|megastructure); islands: count,
+//! * procedural: world (islands|descent|terrain|city|megastructure|course|
+//!   surf, or preset:valley|preset:city for the hand-made ones); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
 //!   (descent); terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
@@ -53,7 +54,8 @@
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/Space/Esc and 0-9), hold (KEY@FROM-TO,... holds
+//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/Space/Esc, 0-9, -, = and
+//!   Backspace), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -309,8 +311,14 @@ fn apply_preset(
             "terrain" => Kind::Terrain,
             "city" => Kind::City,
             "megastructure" => Kind::Megastructure,
+            "course" => Kind::Course,
+            "surf" => Kind::Surf,
             _ => Kind::Islands,
         };
+        if let Some(preset) = world.strip_prefix("preset:") {
+            s.category = Category::Preset;
+            s.preset = if preset == "city" { crate::procedural::Preset::City } else { crate::procedural::Preset::Valley };
+        }
         if world == "descent" {
             s.procedural.islands.layout = IslandLayout::Descent;
         }
@@ -404,7 +412,11 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "Z" => KeyCode::KeyZ,
         "K" => KeyCode::KeyK,
         "L" => KeyCode::KeyL,
+        "I" => KeyCode::KeyI,
         "0" => KeyCode::Digit0,
+        "-" => KeyCode::Minus,
+        "=" => KeyCode::Equal,
+        "Backspace" => KeyCode::Backspace,
         _ => return None,
     })
 }

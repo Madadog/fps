@@ -1772,7 +1772,7 @@ impl Brain {
             Weapon::Rail => RAIL.3,
             Weapon::Rocket => ROCKET.3,
             Weapon::Grenade => GRENADE.3,
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Bow => 0.0,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer => 0.0,
         };
         let shooting = hunting && self.sees && to.length() < range;
         // Ghosts keep their distance from what they're after while they see it.
@@ -2493,7 +2493,7 @@ impl Brain {
                 let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * BALL_SPEED;
                 (Attack::Ball { from, vel, damage: BALL_DAMAGE * strength }, BALL_PERIOD)
             }
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Bow => return None,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer => return None,
         };
         self.cooldown = period * rand(rng, 0.85, 1.15);
         self.since_attack = 0.0;

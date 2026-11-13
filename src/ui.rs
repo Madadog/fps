@@ -7,7 +7,7 @@ use bevy_egui::{EguiContexts, egui};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{BodyShape, DashMode, MoveMode, Player};
-use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, ProcSettings, TerrainStyle};
+use crate::procedural::{Barrier, CityLayout, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::DENSITY;
 use crate::enemies::{EnemySettings, Side, Species};
@@ -350,7 +350,7 @@ fn weapon_bar(ctx: &egui::Context, settings: &crate::PlayerSettings, combat: &Co
                         if !settings.carries(w) {
                             continue;
                         }
-                        let key = (k + 1) % 10;
+                        let key = Weapon::KEY_NAMES[k];
                         let left = arsenal.left(w).filter(|_| !settings.unlimited_ammo);
                         let name = match (w, left) {
                             (Weapon::Energy, _) if w == weapon && out > 0 => format!("{key} {}  {balls} (+{out} out)", w.short()),
@@ -460,8 +460,8 @@ fn hud(
                             "WASD move · mouse look · Shift sprint\n\
                              Space jump / up · Ctrl or C walk slowly / down (fly, swimming)\n\
                              Surfboard on: Ctrl rides it · jump twice to dash · Hang glider on: G opens / folds it\n\
-                             F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs\n\
-                             1-9, 0, -, = or scroll: weapon · left click shoot / throw / swing / draw · right click: ride the javelin,\n\
+                             F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs · I flashlight\n\
+                             1-9, 0, -, =, backspace or scroll: weapon · left click shoot / throw / swing / draw · right click: ride the javelin,\n\
                              call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool\n\
                              Q spawn menu · Z undo spawn / joint · E pick up / put down, get in / out of a vehicle · P drive a creature\n\
                              M 3D models · R new world · Esc menu · F1 hide help",
@@ -615,7 +615,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings) {
         egui::ComboBox::from_id_salt("carrying").selected_text(if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() }).show_ui(
             ui,
             |ui| {
-                for w in Weapon::ALL.into_iter().filter(|w| !matches!(w, Weapon::Gravity | Weapon::Sword | Weapon::Bow)) {
+                for w in Weapon::ALL.into_iter().filter(|w| !matches!(w, Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer)) {
                     ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
                 }
             },
@@ -751,13 +751,29 @@ fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&Curr
         ui.horizontal(|ui| {
             ui.selectable_value(&mut s.category, Category::Maze, "Maze");
             ui.selectable_value(&mut s.category, Category::Procedural, "Procedural");
+            ui.selectable_value(&mut s.category, Category::Preset, "Preset");
         });
         ui.end_row();
 
-        if s.category == Category::Procedural {
-            procedural_settings(ui, &mut s.procedural);
-        } else {
-            maze_settings(ui, s);
+        match s.category {
+            Category::Procedural => procedural_settings(ui, &mut s.procedural),
+            Category::Preset => {
+                row(ui, "Map", |ui| {
+                    ui.horizontal(|ui| {
+                        for p in Preset::ALL {
+                            ui.selectable_value(&mut s.preset, p, p.name());
+                        }
+                    });
+                });
+                row(ui, "Vehicles", |ui| {
+                    ui.checkbox(&mut s.procedural.vehicles, "A motorcycle, a sedan, a jeep and a helicopter parked near the start");
+                });
+                ui.label("");
+                ui.label(egui::RichText::new(s.preset.about()).small().weak());
+                ui.end_row();
+                return;
+            }
+            Category::Maze => maze_settings(ui, s),
         }
         ui.label("Seed");
         ui.horizontal(|ui| {
@@ -968,6 +984,20 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             ui.label("Health");
             ui.add(egui::Slider::new(&mut p.health, 10.0..=500.0));
             ui.end_row();
+            ui.label(egui::RichText::new("Flashlight (I)").strong());
+            ui.end_row();
+            row(ui, "Brightness", |ui| {
+                ui.add(egui::Slider::new(&mut p.flashlight_power, 1.0e5..=4.0e7).suffix(" lm").logarithmic(true));
+            });
+            row(ui, "Range", |ui| {
+                ui.add(egui::Slider::new(&mut p.flashlight_range, 5.0..=300.0).suffix(" m").logarithmic(true));
+            });
+            row(ui, "Beam", |ui| {
+                ui.add(egui::Slider::new(&mut p.flashlight_beam, 5.0..=150.0).suffix("°").text("across"));
+            });
+            row(ui, "Shadows", |ui| {
+                ui.checkbox(&mut p.flashlight_shadows, "what it lights casts shadows");
+            });
         });
     });
     egui::CollapsingHeader::new("Time of day").default_open(false).show(ui, |ui| {
@@ -1099,13 +1129,16 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Your own", |ui| {
                 ui.add(egui::Slider::new(&mut p.self_damage, 0.0..=1.0).text("of the hurt, to you").fixed_decimals(2));
             });
-            ui.label(egui::RichText::new("Sword").strong());
+            ui.label(egui::RichText::new("Sword and hammer").strong());
             ui.end_row();
             row(ui, "Damage", |ui| {
                 ui.add(egui::Slider::new(&mut p.sword_damage, 5.0..=300.0).text("for each one cut"));
             });
             row(ui, "Reach", |ui| {
                 ui.add(egui::Slider::new(&mut p.sword_reach, 1.2..=5.0).suffix(" m"));
+            });
+            row(ui, "Hammer knockback", |ui| {
+                ui.add(egui::Slider::new(&mut p.hammer_knock, 1.0..=50.0).suffix("×").text("the sword's").logarithmic(true));
             });
             ui.label(egui::RichText::new("Bow").strong());
             ui.end_row();
@@ -1309,6 +1342,9 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Hook reach", |ui| {
                 ui.add(egui::Slider::new(&mut p.grapple_reach, 10.0..=200.0).suffix(" m").logarithmic(true));
             });
+            row(ui, "Throw speed", |ui| {
+                ui.add(egui::Slider::new(&mut p.grapple_speed, 10.0..=400.0).suffix(" m/s").text("of the hook, flying out").logarithmic(true));
+            });
             row(ui, "Reel speed", |ui| {
                 ui.add(egui::Slider::new(&mut p.reel_speed, 0.0..=40.0).suffix(" m/s").text("0: just hang on, and swing"));
             });
@@ -1316,6 +1352,7 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
                 ui.add(egui::Slider::new(&mut p.blink_reach, 5.0..=100.0).suffix(" m").logarithmic(true));
             });
         });
+        ui.label(egui::RichText::new("Thrown from a vehicle's seat, the hook reels the vehicle in.").small().weak());
     });
     egui::CollapsingHeader::new("Creatures").default_open(false).show(ui, |ui| {
         egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -1383,7 +1420,7 @@ fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
 
 fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
     row(ui, "World", |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for k in Kind::ALL {
                 ui.selectable_value(&mut s.kind, k, k.name());
             }
@@ -1503,6 +1540,9 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             row(ui, "Parks", |ui| {
                 ui.add(egui::Slider::new(&mut c.parks, 0.0..=0.5).fixed_decimals(2));
             });
+            row(ui, "Interiors", |ui| {
+                ui.checkbox(&mut c.interiors, "Buildings to go into: doors, rooms, stairs up every storey (and onto flat roofs)");
+            });
         }
         Kind::Megastructure => {
             let m = &mut s.mega;
@@ -1526,6 +1566,122 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 egui::RichText::new(
                     "A tower in two wings with floors staggered by half a storey. Each floor's stairs lead up to the \
                      other wing's next; some ways up go outside, jumping along the walls. The goal's on the roof.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.end_row();
+        }
+        Kind::Course => {
+            let c = &mut s.course;
+            row(ui, "Length", |ui| {
+                ui.add(egui::Slider::new(&mut c.length, 200.0..=10000.0).suffix(" m").logarithmic(true));
+            });
+            row(ui, "Width", |ui| {
+                ui.add(egui::Slider::new(&mut c.width, 4.0..=40.0).suffix(" m"));
+            });
+            row(ui, "Narrowing", |ui| {
+                ui.add(egui::Slider::new(&mut c.narrowing, 0.0..=0.8).text("of the width, in places").fixed_decimals(2));
+            });
+            row(ui, "Turns", |ui| {
+                ui.add(egui::Slider::new(&mut c.curves, 0.0..=1.0).text("of the pieces").fixed_decimals(2));
+            });
+            row(ui, "Sharpness", |ui| {
+                ui.add(egui::Slider::new(&mut c.sharpness, 0.0..=1.0).text("sweeping … hairpins").fixed_decimals(2));
+            });
+            row(ui, "Banking", |ui| {
+                ui.add(egui::Slider::new(&mut c.banking, 0.0..=45.0).suffix("°").text("into the tightest turns"));
+            });
+            row(ui, "Hills", |ui| {
+                ui.add(egui::Slider::new(&mut c.hills, 0.0..=40.0).suffix("°").text("steepest slope"));
+            });
+            row(ui, "Descent", |ui| {
+                ui.add(egui::Slider::new(&mut c.descent, 0.0..=150.0).suffix(" m per km").text("down overall"));
+            });
+            row(ui, "Jumps", |ui| {
+                ui.add(egui::Slider::new(&mut c.jumps, 0..=20));
+            });
+            row(ui, "Jump speed", |ui| {
+                ui.add(egui::Slider::new(&mut c.jump_speed, 10.0..=50.0).suffix(" m/s").text("to clear the gap"));
+            });
+            row(ui, "Kicker", |ui| {
+                ui.add(egui::Slider::new(&mut c.kick, 3.0..=35.0).suffix("°"));
+            });
+            row(ui, "Gap", |ui| {
+                ui.add(egui::Slider::new(&mut c.gap, 4.0..=80.0).suffix(" m"));
+            });
+            row(ui, "Loops", |ui| {
+                ui.add(egui::Slider::new(&mut c.loops, 0..=10));
+            });
+            row(ui, "Loop size", |ui| {
+                ui.add(egui::Slider::new(&mut c.loop_radius, 4.0..=30.0).suffix(" m").text("radius"));
+            });
+            row(ui, "Barriers", |ui| {
+                ui.horizontal(|ui| {
+                    for k in Barrier::ALL {
+                        ui.selectable_value(&mut c.barrier, k, k.name());
+                    }
+                });
+            });
+            row(ui, "Road depth", |ui| {
+                ui.add(egui::Slider::new(&mut c.thickness, 0.2..=6.0).suffix(" m"));
+            });
+            row(ui, "Blocks", |ui| {
+                ui.add(egui::Slider::new(&mut c.obstacles, 0.0..=1.0).text("lying in the road").fixed_decimals(2));
+            });
+            row(ui, "Decoration", |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut c.arches, "Arches over the road");
+                    ui.checkbox(&mut c.sea, "A sea far below");
+                });
+            });
+            ui.label("");
+            ui.label(
+                egui::RichText::new(
+                    "A road through the sky from the start pad (with the vehicles) to the finish. A car leaving a \
+                     kicker at the jump speed clears its gap (faster lands further down the landing). Loops need \
+                     speed, or sticky wheels (Settings › Vehicles).",
+                )
+                .small()
+                .weak(),
+            );
+            ui.end_row();
+        }
+        Kind::Surf => {
+            let f = &mut s.surf;
+            row(ui, "Stages", |ui| {
+                ui.add(egui::Slider::new(&mut f.stages, 1..=20));
+            });
+            row(ui, "Ramps", |ui| {
+                ui.add(egui::Slider::new(&mut f.ramps, 1..=10).text("a stage"));
+            });
+            row(ui, "Ramp length", |ui| {
+                ui.add(egui::Slider::new(&mut f.length, 20.0..=300.0).suffix(" m").logarithmic(true));
+            });
+            row(ui, "Face angle", |ui| {
+                ui.add(egui::Slider::new(&mut f.angle, 46.0..=75.0).suffix("°").text("steeper is harder to hold"));
+            });
+            row(ui, "Ramp width", |ui| {
+                ui.add(egui::Slider::new(&mut f.width, 6.0..=50.0).suffix(" m").text("across the foot"));
+            });
+            row(ui, "Fall", |ui| {
+                ui.add(egui::Slider::new(&mut f.grade, 0.0..=0.5).text("of each ramp's length, down along it").fixed_decimals(2));
+            });
+            row(ui, "Gaps", |ui| {
+                ui.add(egui::Slider::new(&mut f.gap, 0.0..=40.0).suffix(" m"));
+            });
+            row(ui, "Bends", |ui| {
+                ui.add(egui::Slider::new(&mut f.bend, 0.0..=45.0).suffix("°").text("between ramps, at most"));
+            });
+            row(ui, "One-sided", |ui| {
+                ui.checkbox(&mut f.one_sided, "Ramps with one face, against a wall");
+            });
+            ui.label("");
+            ui.label(
+                egui::RichText::new(
+                    "Walk off the platform onto the ramp's face, look along it and hold the strafe key towards the \
+                     ramp (A on its right face, D on its left) to stay up on it; turn by turning the view with the \
+                     strafe key held. Falling off brings you back to the last platform.",
                 )
                 .small()
                 .weak(),

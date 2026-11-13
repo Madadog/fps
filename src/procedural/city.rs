@@ -13,6 +13,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
+use super::interior::{self, FLATS_GLASS, Glazing, OFFICE_GLASS, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, ngon, rand, scale, srgb, tree, vary};
 use super::noise::perlin;
 use super::{NavGraph, World, finish, plural};
@@ -55,6 +56,10 @@ pub struct CitySettings {
     pub density: f32,
     /// Share of the city given over to parks, 0..1.
     pub parks: f32,
+    /// Buildings can be gone into: doors, rooms, stairs up every storey
+    /// (and onto flat roofs). Round towers stay solid, and the upper
+    /// tiers of stepped ones.
+    pub interiors: bool,
 }
 
 impl Default for CitySettings {
@@ -69,6 +74,7 @@ impl Default for CitySettings {
             height: 120.0,
             density: 0.8,
             parks: 0.12,
+            interiors: true,
         }
     }
 }
@@ -86,10 +92,10 @@ const MAX_RAMP_SLOPE: f32 = 0.3;
 /// Ground around the city.
 const MARGIN: f32 = 40.0;
 // Decals, just above the ground.
-const Y_PARK: f32 = 0.008;
-const Y_PAVE: f32 = 0.016;
-const Y_ROAD: f32 = 0.03;
-const Y_MARK: f32 = 0.045;
+pub(super) const Y_PARK: f32 = 0.008;
+pub(super) const Y_PAVE: f32 = 0.016;
+pub(super) const Y_ROAD: f32 = 0.03;
+pub(super) const Y_MARK: f32 = 0.045;
 
 // ---------------------------------------------------------------------------
 // Street network
@@ -633,7 +639,7 @@ fn quad_at(pts: [Vec2; 4], y: f32) -> [Vec3; 4] {
 }
 
 /// A flat strip between two points, `half` wide either side, at height `y`.
-fn strip_decal(b: &mut Builder, mat: Mat, p: Vec2, q: Vec2, half: f32, y: f32, color: LinearRgba) {
+pub(super) fn strip_decal(b: &mut Builder, mat: Mat, p: Vec2, q: Vec2, half: f32, y: f32, color: LinearRgba) {
     if p.distance(q) < 1e-3 {
         return;
     }
@@ -689,7 +695,7 @@ fn slice(
 }
 
 /// Dashed centre line along `p`→`q`, from `from` to `to` metres along it.
-fn dashes(b: &mut Builder, p: Vec2, q: Vec2, from: f32, to: f32, height: &dyn Fn(Vec2) -> f32, white: LinearRgba) {
+pub(super) fn dashes(b: &mut Builder, p: Vec2, q: Vec2, from: f32, to: f32, height: &dyn Fn(Vec2) -> f32, white: LinearRgba) {
     let len = p.distance(q);
     if len < 1e-3 {
         return;
@@ -709,7 +715,7 @@ fn dashes(b: &mut Builder, p: Vec2, q: Vec2, from: f32, to: f32, height: &dyn Fn
 // Buildings
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Tower,
     Stepped,
     Round,
@@ -723,18 +729,18 @@ enum Kind {
 }
 
 /// Size ranges of a building's plot.
-struct Plot {
+pub(super) struct Plot {
     /// Along the street.
-    width: (f32, f32),
-    depth: (f32, f32),
+    pub width: (f32, f32),
+    pub depth: (f32, f32),
     /// To the next plot along the street.
-    gap: (f32, f32),
+    pub gap: (f32, f32),
     /// From the pavement.
-    setback: (f32, f32),
+    pub setback: (f32, f32),
 }
 
 impl Kind {
-    fn plot(self) -> Plot {
+    pub(super) fn plot(self) -> Plot {
         let (width, depth, gap, setback) = match self {
             Kind::Tower => ((22.0, 34.0), (22.0, 32.0), (1.0, 4.0), (1.0, 3.0)),
             Kind::Stepped => ((26.0, 38.0), (24.0, 34.0), (2.0, 5.0), (1.0, 3.0)),
@@ -773,51 +779,100 @@ impl Kind {
 
 /// A rectangular plot: front corner `o`, along the street `d`, away from it `n`.
 #[derive(Clone, Copy)]
-struct Lot {
-    o: Vec2,
-    d: Vec2,
-    n: Vec2,
-    w: f32,
-    dep: f32,
+pub(super) struct Lot {
+    pub o: Vec2,
+    pub d: Vec2,
+    pub n: Vec2,
+    pub w: f32,
+    pub dep: f32,
 }
 
 impl Lot {
-    fn corners(&self) -> Vec<Vec2> {
+    pub(super) fn corners(&self) -> Vec<Vec2> {
         let (o, d, n) = (self.o, self.d * self.w, self.n * self.dep);
         vec![o, o + d, o + d + n, o + n]
     }
 
-    fn centre(&self) -> Vec2 {
+    pub(super) fn centre(&self) -> Vec2 {
         self.o + self.d * (self.w * 0.5) + self.n * (self.dep * 0.5)
     }
 
-    fn inset(&self, by: f32) -> Lot {
+    pub(super) fn inset(&self, by: f32) -> Lot {
         let by = by.min(self.w * 0.45).min(self.dep * 0.45);
         Lot { o: self.o + (self.d + self.n) * by, w: self.w - 2.0 * by, dep: self.dep - 2.0 * by, ..*self }
     }
 }
 
-fn pick<T: Copy>(rng: &mut Rng, items: &[T]) -> T {
+pub(super) fn pick<T: Copy>(rng: &mut Rng, items: &[T]) -> T {
     items[rng.below(items.len())]
 }
 
 /// Window bays fit to a facade.
-const OFFICE: (f32, f32) = (3.0, 3.6);
+pub(super) const OFFICE: (f32, f32) = (3.0, 3.6);
 const FLATS: (f32, f32) = (3.2, 3.0);
 
 fn floors(height: f32, floor: f32) -> f32 {
     (height / floor).round().max(1.0) * floor
 }
 
-struct Counts {
-    buildings: usize,
-    towers: usize,
-    houses: usize,
-    parks: usize,
+#[derive(Default)]
+pub(super) struct Counts {
+    pub buildings: usize,
+    pub towers: usize,
+    pub houses: usize,
+    pub parks: usize,
+    /// Buildings that can be gone into, and their rooms.
+    pub open: usize,
+    pub rooms: usize,
+}
+
+/// How a building's insides look: (walls, floors).
+fn insides(kind: Kind, rng: &mut Rng) -> (LinearRgba, (Mat, LinearRgba)) {
+    match kind {
+        Kind::Tower | Kind::Stepped | Kind::Office => {
+            let carpet = pick(rng, &[srgb(0.42, 0.46, 0.52), srgb(0.5, 0.48, 0.44), srgb(0.36, 0.4, 0.38)]);
+            (srgb(0.9, 0.9, 0.88), (Mat::Plain, carpet))
+        }
+        Kind::Warehouse => (srgb(0.72, 0.72, 0.7), (Mat::Plain, srgb(0.56, 0.56, 0.55))),
+        Kind::Civic => (srgb(0.94, 0.9, 0.82), (Mat::Stone, srgb(0.78, 0.74, 0.68))),
+        _ => {
+            let plaster = pick(rng, &[srgb(0.94, 0.9, 0.82), srgb(0.88, 0.9, 0.86), srgb(0.95, 0.88, 0.8), srgb(0.86, 0.88, 0.92)]);
+            (plaster, (Mat::Planks, vary(srgb(0.62, 0.46, 0.32), rng, 0.1)))
+        }
+    }
+}
+
+/// A building on `lot` to be gone into, `storeys` of `storey` each.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shell(lot: Lot, storeys: usize, storey: f32, outside: Walls, glazing: Option<Glazing>, inside: (LinearRgba, (Mat, LinearRgba)), roof: Option<LinearRgba>) -> Shell {
+    Shell {
+        o: lot.o,
+        d: lot.d,
+        n: lot.n,
+        w: lot.w,
+        dep: lot.dep,
+        storeys: storeys.max(1),
+        storey,
+        base: 0.0,
+        outside,
+        glazing,
+        plaster: inside.0,
+        floor: inside.1,
+        flat_roof: roof.map(|c| (Mat::Plain, c)),
+        door_side: 0,
+        wide_door: false,
+    }
+}
+
+/// Put up `shell`, counting it.
+pub(super) fn go_in(b: &mut Builder, shell: &Shell, rng: &mut Rng, counts: &mut Counts) {
+    let made = interior::build(b, shell, rng);
+    counts.rooms += made.rooms;
+    counts.open += 1;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, rng: &mut Rng, counts: &mut Counts) {
+pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, inside: bool, rng: &mut Rng, counts: &mut Counts) {
     let roof = vary(srgb(0.50, 0.50, 0.52), rng, 0.06);
     let glass = [srgb(0.72, 0.80, 0.88), srgb(0.64, 0.76, 0.76), srgb(0.84, 0.76, 0.64), srgb(0.84, 0.86, 0.88), srgb(0.58, 0.64, 0.78)];
     let plaster = [srgb(0.94, 0.88, 0.76), srgb(0.96, 0.95, 0.92), srgb(0.90, 0.74, 0.58), srgb(0.88, 0.68, 0.64), srgb(0.76, 0.54, 0.46), srgb(0.82, 0.82, 0.86)];
@@ -830,7 +885,12 @@ fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, rng: &mut Rng, 
             counts.towers += 1;
             let h = floors(tallest * rand(rng, 0.5, 1.0), OFFICE.1);
             let color = vary(pick(rng, &glass), rng, 0.05);
-            b.prism(&lot.corners(), 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
+            if inside {
+                let s = shell(lot, (h / OFFICE.1).round() as usize, OFFICE.1, facade(Mat::Office, color, OFFICE), Some(OFFICE_GLASS), insides(kind, rng), Some(roof));
+                go_in(b, &s, rng, counts);
+            } else {
+                b.prism(&lot.corners(), 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
+            }
             rooftop(b, lot, h, roof, rng);
         }
         Kind::Stepped => {
@@ -843,7 +903,12 @@ fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, rng: &mut Rng, 
                 let share = [0.5, 0.3, 0.2][t.min(2)] * if tiers == 2 { 1.25 } else { 1.0 };
                 let top = if t + 1 == tiers { h } else { floors(base + h * share, OFFICE.1) };
                 let step = lot.inset(t as f32 * lot.w.min(lot.dep) * 0.14);
-                b.prism(&step.corners(), base, top, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
+                if inside && t == 0 {
+                    let s = shell(step, (top / OFFICE.1).round() as usize, OFFICE.1, facade(Mat::Office, color, OFFICE), Some(OFFICE_GLASS), insides(kind, rng), Some(roof));
+                    go_in(b, &s, rng, counts);
+                } else {
+                    b.prism(&step.corners(), base, top, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
+                }
                 base = top;
             }
             rooftop(b, lot.inset((tiers - 1) as f32 * lot.w.min(lot.dep) * 0.14), h, roof, rng);
@@ -865,13 +930,23 @@ fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, rng: &mut Rng, 
         Kind::Office => {
             let h = floors((tallest * 0.45).clamp(14.0, 60.0) * rand(rng, 0.6, 1.0), OFFICE.1);
             let color = vary(pick(rng, &[srgb(0.88, 0.85, 0.78), srgb(0.80, 0.80, 0.80), srgb(0.92, 0.90, 0.86)]), rng, 0.05);
-            b.prism(&lot.corners(), 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
+            if inside {
+                let s = shell(lot, (h / OFFICE.1).round() as usize, OFFICE.1, facade(Mat::Office, color, OFFICE), Some(OFFICE_GLASS), insides(kind, rng), Some(roof));
+                go_in(b, &s, rng, counts);
+            } else {
+                b.prism(&lot.corners(), 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
+            }
             rooftop(b, lot, h, roof, rng);
         }
         Kind::Flats => {
             let h = floors((tallest * 0.3).clamp(9.0, 36.0) * rand(rng, 0.6, 1.0), FLATS.1);
             let color = vary(pick(rng, &plaster), rng, 0.05);
-            b.prism(&lot.corners(), 0.0, h, facade(Mat::Flats, color, FLATS), Some((Mat::Plain, roof)), None, true);
+            if inside {
+                let s = shell(lot, (h / FLATS.1).round() as usize, FLATS.1, facade(Mat::Flats, color, FLATS), Some(FLATS_GLASS), insides(kind, rng), Some(roof));
+                go_in(b, &s, rng, counts);
+            } else {
+                b.prism(&lot.corners(), 0.0, h, facade(Mat::Flats, color, FLATS), Some((Mat::Plain, roof)), None, true);
+            }
             let hut = lot.inset(lot.w.min(lot.dep) * 0.38);
             b.prism(&hut.corners(), h, h + 2.6, Walls::plain(Mat::Plain, scale(color, 0.85)), Some((Mat::Plain, roof)), None, true);
         }
@@ -879,13 +954,24 @@ fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, rng: &mut Rng, 
             let h = floors((tallest * 0.3).clamp(9.0, 36.0) * rand(rng, 0.6, 1.0), FLATS.1);
             let color = vary(pick(rng, &plaster), rng, 0.05);
             let front = Lot { dep: lot.dep * 0.45, ..lot };
-            b.prism(&front.corners(), 0.0, h, facade(Mat::Flats, color, FLATS), Some((Mat::Plain, roof)), None, true);
+            if inside {
+                let s = shell(front, (h / FLATS.1).round() as usize, FLATS.1, facade(Mat::Flats, color, FLATS), Some(FLATS_GLASS), insides(kind, rng), Some(roof));
+                go_in(b, &s, rng, counts);
+            } else {
+                b.prism(&front.corners(), 0.0, h, facade(Mat::Flats, color, FLATS), Some((Mat::Plain, roof)), None, true);
+            }
             // The wing goes back from one end, a little taller or lower.
             let wing_w = lot.w * 0.4;
             let o = if rng.chance(0.5) { lot.o } else { lot.o + lot.d * (lot.w - wing_w) };
             let wing = Lot { o: o + lot.n * (lot.dep * 0.45), w: wing_w, dep: lot.dep * 0.55, ..lot };
             let wh = (h + FLATS.1 * if rng.chance(0.5) { 1.0 } else { -1.0 }).max(FLATS.1 * 2.0);
-            b.prism(&wing.corners(), 0.0, wh, facade(Mat::Flats, color, FLATS), Some((Mat::Plain, roof)), None, true);
+            if inside {
+                // (Its door at the back: its front is up against the other.)
+                let s = shell(wing, (wh / FLATS.1).round() as usize, FLATS.1, facade(Mat::Flats, color, FLATS), Some(FLATS_GLASS), insides(kind, rng), Some(roof));
+                go_in(b, &Shell { door_side: 2, ..s }, rng, counts);
+            } else {
+                b.prism(&wing.corners(), 0.0, wh, facade(Mat::Flats, color, FLATS), Some((Mat::Plain, roof)), None, true);
+            }
         }
         Kind::House => {
             counts.houses += 1;
@@ -894,14 +980,24 @@ fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, rng: &mut Rng, 
             let house = lot.inset(rand(rng, 0.5, 1.5));
             let color = vary(pick(rng, &[srgb(0.96, 0.94, 0.89), srgb(0.95, 0.87, 0.68), srgb(0.80, 0.88, 0.92), srgb(0.88, 0.82, 0.74), srgb(0.78, 0.58, 0.48)]), rng, 0.04);
             let tiles = vary(pick(rng, &[srgb(0.58, 0.30, 0.24), srgb(0.42, 0.38, 0.36), srgb(0.52, 0.40, 0.30)]), rng, 0.06);
-            b.prism(&house.corners(), 0.0, wall, facade(Mat::Flats, color, (2.8, 2.8)), None, None, true);
+            if inside {
+                let s = shell(house, storeys as usize, 2.8, facade(Mat::Flats, color, (2.8, 2.8)), Some(FLATS_GLASS), insides(kind, rng), None);
+                go_in(b, &s, rng, counts);
+            } else {
+                b.prism(&house.corners(), 0.0, wall, facade(Mat::Flats, color, (2.8, 2.8)), None, None, true);
+            }
             gable(b, house, wall, tiles, color);
         }
         Kind::Warehouse => {
             let h = rand(rng, 7.0, 11.0);
             let color = vary(pick(rng, &[srgb(0.68, 0.64, 0.60), srgb(0.66, 0.46, 0.40), srgb(0.58, 0.63, 0.66)]), rng, 0.05);
             let mat = if rng.chance(0.5) { Mat::Brick } else { Mat::Plain };
-            b.prism(&lot.corners(), 0.0, h, Walls { mat, color, foot: 0.75, facade: None }, Some((Mat::Plain, roof)), None, true);
+            if inside {
+                let s = shell(lot, 1, h, Walls { mat, color, foot: 0.75, facade: None }, None, insides(kind, rng), Some(roof));
+                go_in(b, &Shell { wide_door: true, ..s }, rng, counts);
+            } else {
+                b.prism(&lot.corners(), 0.0, h, Walls { mat, color, foot: 0.75, facade: None }, Some((Mat::Plain, roof)), None, true);
+            }
             for k in 0..3 {
                 let c = lot.o + lot.d * (lot.w * (0.25 + 0.25 * k as f32)) + lot.n * (lot.dep * 0.5);
                 b.prism(&ngon(c, 1.2, 4, 0.785 + lot.d.y.atan2(lot.d.x)), h, h + 1.2, Walls::plain(Mat::Plain, roof), Some((Mat::Plain, scale(roof, 0.9))), None, true);
@@ -910,7 +1006,12 @@ fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, rng: &mut Rng, 
         Kind::Civic => {
             let base = floors(rand(rng, 9.0, 13.0), FLATS.1);
             let stone = vary(srgb(0.90, 0.87, 0.80), rng, 0.03);
-            b.prism(&lot.corners(), 0.0, base, facade(Mat::Flats, stone, (3.6, base / 3.0)), Some((Mat::Plain, scale(stone, 0.8))), None, true);
+            if inside {
+                let s = shell(lot, 3, base / 3.0, facade(Mat::Flats, stone, (3.6, base / 3.0)), Some(FLATS_GLASS), insides(kind, rng), Some(scale(stone, 0.8)));
+                go_in(b, &s, rng, counts);
+            } else {
+                b.prism(&lot.corners(), 0.0, base, facade(Mat::Flats, stone, (3.6, base / 3.0)), Some((Mat::Plain, scale(stone, 0.8))), None, true);
+            }
             let c = lot.centre();
             let r = lot.w.min(lot.dep) * 0.32;
             b.prism(&ngon(c, r, 12, 0.0), base, base + 3.0, Walls::plain(Mat::Plain, stone), None, None, true);
@@ -947,7 +1048,7 @@ fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, rng: &mut Rng, 
 }
 
 /// Plant room and maybe an antenna on a flat roof.
-fn rooftop(b: &mut Builder, lot: Lot, h: f32, roof: LinearRgba, rng: &mut Rng) {
+pub(super) fn rooftop(b: &mut Builder, lot: Lot, h: f32, roof: LinearRgba, rng: &mut Rng) {
     let room = lot.inset(lot.w.min(lot.dep) * 0.3);
     b.prism(&room.corners(), h, h + 4.0, Walls::plain(Mat::Plain, scale(roof, 0.9)), Some((Mat::Plain, roof)), None, true);
     if rng.chance(0.35) {
@@ -1259,7 +1360,7 @@ pub fn generate(s: &CitySettings, seed: u64) -> Result<World, String> {
     }
     let centre = Vec2::splat(s.size * 0.5);
     let park_cut = 0.55 - s.parks * 1.6;
-    let mut counts = Counts { buildings: 0, towers: 0, houses: 0, parks: 0 };
+    let mut counts = Counts::default();
     let order: Vec<usize> = (0..net.roads.len()).collect();
     for r in order {
         let road = net.roads[r];
@@ -1298,7 +1399,7 @@ pub fn generate(s: &CitySettings, seed: u64) -> Result<World, String> {
                     if inside && !space.hits(&outline) {
                         if !rng.chance((1.0 - s.density) * 0.5) || kind == Kind::Park {
                             let zone_height = s.height * (1.0 - zone / 0.9).clamp(0.0, 1.0).powf(1.6);
-                            building(&mut b, kind, lot, zone_height.max(14.0), &mut rng, &mut counts);
+                            building(&mut b, kind, lot, zone_height.max(14.0), s.interiors, &mut rng, &mut counts);
                         }
                         space.add(outline);
                         placed = true;
@@ -1351,7 +1452,7 @@ pub fn generate(s: &CitySettings, seed: u64) -> Result<World, String> {
             let outline = lot.corners();
             if !space.hits(&outline) {
                 let zone_height = s.height * (1.0 - zone / 0.9).clamp(0.0, 1.0).powf(1.6);
-                building(&mut b, kind, lot, zone_height.max(14.0), &mut rng, &mut counts);
+                building(&mut b, kind, lot, zone_height.max(14.0), s.interiors, &mut rng, &mut counts);
                 space.add(outline);
             }
         }
@@ -1400,6 +1501,9 @@ pub fn generate(s: &CitySettings, seed: u64) -> Result<World, String> {
         plural(counts.houses, "house", "houses"),
         plural(counts.parks, "park", "parks"),
     );
+    if s.interiors {
+        details += &format!(" · {} to go into ({})", counts.open, plural(counts.rooms, "room", "rooms"));
+    }
     if skipped > 0 {
         let what = plural(skipped, "grade-separated road", "grade-separated roads");
         details += &format!(" · {what} didn't fit (bigger blocks help)");

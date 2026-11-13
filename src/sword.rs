@@ -1,9 +1,16 @@
-//! The sword. Left click swings it across in front, from one side to the
-//! other, and back again the next time; holding the button keeps it going.
-//! The blade sweeps a slanting arc out to the sword's reach, through
-//! whoever is in it: each is cut once a swing (through the head, as a
-//! headshot) and knocked on the way it goes. Crates it meets are knocked
-//! aside, and a wall stops it with a clang and sparks.
+//! The sword, and the hammer, swung the same way. Left click swings it
+//! across in front, from one side to the other, and back again the next
+//! time; holding the button keeps it going. The blade (or the hammer's
+//! head) sweeps a slanting arc out to the sword's reach, through whoever is
+//! in it: each is cut once a swing (through the head, as a headshot) and
+//! knocked on the way it goes. Crates it meets are knocked aside, and a
+//! wall stops it with a clang and sparks. The hammer knocks them all so
+//! many times as hard (a setting: ten).
+//!
+//! Either can be swung from a vehicle's seat, as the guns are shot from
+//! it: then what it hits is knocked so many times harder again as the
+//! vehicle's going in metres a second (at walking pace or slower, as
+//! hard as on foot).
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -27,9 +34,10 @@ const PAUSE: f32 = 0.05;
 const ARC: f32 = 1.25;
 const SLANT: f32 = 0.4;
 /// How hard a cut throws the one cut (m/s), and knocks a crate (newton
-/// seconds).
+/// seconds); and the most it throws anyone, however hard it's swung (m/s).
 const THROW: f32 = 5.0;
 const KNOCK: f32 = 30.0;
+const THROW_LIMIT: f32 = 300.0;
 
 /// The sword in hand.
 #[derive(Resource)]
@@ -97,6 +105,14 @@ pub fn held(swing: &Swing) -> Vec3 {
     }
 }
 
+/// How many times as hard as a sword on foot `weapon` knocks what it hits:
+/// the hammer more, and either the faster the vehicle it's swung from goes.
+pub fn force(weapon: Weapon, settings: &PlayerSettings, player: &Player) -> f32 {
+    let hammer = if weapon == Weapon::Hammer { settings.hammer_knock } else { 1.0 };
+    let riding = if player.seat.is_some() { player.vel.length().max(1.0) } else { 1.0 };
+    hammer * riding
+}
+
 /// A new world: back at rest.
 pub fn reset(mut swing: ResMut<Swing>) {
     *swing = Swing::default();
@@ -121,20 +137,23 @@ pub fn wield(
     let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
     let s = &mut *swing;
     s.t += dt;
-    if settings.weapon != Weapon::Sword {
+    let weapon = settings.weapon;
+    if !weapon.swung() {
         s.t = s.t.max(SWING);
         return;
     }
+    let hammer = weapon == Weapon::Hammer;
     // A new swing, the other way from the last.
     let held = mouse.pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
-    if combat.trigger(game.aiming(), held) && player.seat.is_none() {
+    if combat.trigger(game.aiming(), held) {
         combat.cooldown = SWING + PAUSE;
         combat.since_shot = 0.0;
         player.aim_hold = AIM_HOLD;
         (s.t, s.side, s.done, s.stopped) = (0.0, -s.side, 0.0, false);
         s.struck.clear();
         s.knocked.clear();
-        sfx.play(Sound::SwordSwing);
+        // (The hammer's heavier: lower, a whoosh.)
+        sfx.cue(Sound::SwordSwing, None, 1.0, if hammer { 0.62 } else { 1.0 });
         combat::alert(&mut creatures, player.pos);
     }
     if !s.swinging() || s.stopped || s.done >= 1.0 {
@@ -146,6 +165,7 @@ pub fn wield(
     let (eye, _) = player.sight();
     let look = player.look_rotation();
     let reach = settings.sword_reach;
+    let force = self::force(weapon, &settings, &player);
     let mut boxes = Vec::new();
     for (entity, c) in &creatures {
         if c.brain.alive() {
@@ -177,9 +197,13 @@ pub fn wield(
                 combat.kills += 1;
             }
             let flat = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
-            c.brain.body.vel += (sweep * 0.6 + flat).normalize_or(flat) * THROW;
+            // (Thrown up a little too, the harder the more, to clear the
+            // ground rather than plough along it.)
+            let lift = Vec3::Y * (0.15 * (force.min(60.0) - 1.0) / 59.0);
+            let throw = ((sweep * 0.6 + flat).normalize_or(flat) + lift).normalize_or(flat) * (THROW * force).min(THROW_LIMIT);
+            c.brain.body.vel += throw;
             sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
-            sfx.at(Sound::SwordHit, eye + dir * d);
+            sfx.at(if hammer { Sound::HammerHit } else { Sound::SwordHit }, eye + dir * d);
             effects.impact(eye + dir * d, -dir, sweep, Struck::Creature(h.side), false);
         }
         let Some(hit) = wall else { continue };
@@ -190,14 +214,14 @@ pub fn wield(
             Some(body) => {
                 if !s.knocked.contains(&body) {
                     s.knocked.push(body);
-                    cubes.kick(body, point, (sweep + dir * 0.3) * KNOCK);
+                    cubes.kick(body, point, (sweep + dir * 0.3) * (KNOCK * force));
                     sfx.at(Sound::Thud, point);
                 }
             }
             // A wall (or a vehicle): it stops there.
             None => {
                 effects.impact(point, normal, sweep, Struck::Wall, false);
-                sfx.at(Sound::SwordClang, point);
+                sfx.cue(Sound::SwordClang, Some(point), 1.0, if hammer { 0.55 } else { 1.0 });
                 s.stopped = true;
                 break;
             }
@@ -209,7 +233,7 @@ pub fn wield(
 /// The blade's edge through the air: a fading streak along where its tip
 /// has been this swing.
 pub fn trail(mut gizmos: Gizmos<EffectGizmos>, game: Res<GameState>, settings: Res<PlayerSettings>, swing: Res<Swing>, player: Res<Player>) {
-    if !game.playing() || settings.weapon != Weapon::Sword || !swing.swinging() || player.third_person {
+    if !game.playing() || !settings.weapon.swung() || !swing.swinging() || player.third_person {
         return;
     }
     let u = Swing::progress(swing.t);
@@ -248,5 +272,20 @@ mod tests {
         }
         assert_eq!((Swing::progress(0.0), Swing::progress(SWING)), (0.0, 1.0));
         assert!(Swing::progress((CUT.0 + CUT.1) * 0.5) > 0.4 && Swing::progress((CUT.0 + CUT.1) * 0.5) < 0.6);
+    }
+
+    #[test]
+    fn the_hammer_knocks_harder_and_so_does_swinging_from_a_fast_vehicle() {
+        let s = PlayerSettings::default();
+        let mut p = Player::default();
+        assert_eq!(force(Weapon::Sword, &s, &p), 1.0);
+        assert_eq!(force(Weapon::Hammer, &s, &p), s.hammer_knock);
+        // In a vehicle doing 20 m/s: twenty times as hard; crawling, as on foot.
+        p.seat = Some(crate::vehicles::Vehicle::new(crate::vehicles::Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat());
+        p.vel = Vec3::new(0.0, 0.0, -20.0);
+        assert_eq!(force(Weapon::Sword, &s, &p), 20.0);
+        assert_eq!(force(Weapon::Hammer, &s, &p), 20.0 * s.hammer_knock);
+        p.vel = Vec3::new(0.3, 0.0, 0.0);
+        assert_eq!(force(Weapon::Sword, &s, &p), 1.0);
     }
 }

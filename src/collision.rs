@@ -113,6 +113,8 @@ pub struct CollisionWorld {
     /// The height of the water's surface, wherever there's water (none:
     /// minus infinity). Water isn't solid: things swim in it.
     pub water: f32,
+    /// A surf map's: steep slopes are slid on ([`crate::player`]).
+    pub surf: bool,
     /// Moving boxes, refreshed every frame by the physics.
     pub boxes: Vec<Obb>,
     /// Those of [`Self::boxes`] that rays go through (they're solid to
@@ -148,6 +150,7 @@ impl CollisionWorld {
         let dims = ((max - origin + Vec3::splat(cell)) / cell).ceil().as_ivec3().max(IVec3::ONE);
         let mut world = Self {
             water: f32::NEG_INFINITY,
+            surf: false,
             boxes: Vec::new(),
             skip: 0..0,
             tris: Vec::new(),

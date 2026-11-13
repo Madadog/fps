@@ -1,6 +1,8 @@
 //! Maze generator on tilings of regular polygons (2D) and honeycombs of
 //! polyhedra (3D), plus procedural worlds (floating islands, terrain,
-//! cities), explored in first or third person.
+//! cities, a megastructure, a floating course, surf maps) and two hand-made
+//! ones (a valley with two bases, a city), explored in first or third
+//! person.
 
 mod bow;
 mod build;
@@ -11,6 +13,7 @@ mod effects;
 mod enemies;
 mod energy;
 mod explosives;
+mod flashlight;
 mod geometry;
 mod gravity;
 mod hands;
@@ -80,7 +83,7 @@ fn main() {
         ))
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
-        .add_plugins(sky::SkyPlugin)
+        .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -117,6 +120,8 @@ pub enum Category {
     #[default]
     Maze,
     Procedural,
+    /// Hand-made worlds ([`procedural::Preset`]).
+    Preset,
 }
 
 #[derive(Resource, Clone, PartialEq, Debug)]
@@ -141,6 +146,7 @@ pub struct MazeSettings {
     pub braid: f32,
     pub seed: u64,
     pub procedural: ProcSettings,
+    pub preset: procedural::Preset,
 }
 
 impl Default for MazeSettings {
@@ -162,6 +168,7 @@ impl Default for MazeSettings {
             braid: 0.0,
             seed: random_seed(),
             procedural: ProcSettings::default(),
+            preset: procedural::Preset::default(),
         }
     }
 }
@@ -201,6 +208,7 @@ impl MazeSettings {
     pub fn shape_name(&self) -> String {
         match (self.category, self.dim) {
             (Category::Procedural, _) => self.procedural.name(),
+            (Category::Preset, _) => self.preset.name().to_string(),
             (Category::Maze, Dim::Two) => self.tiling.name().to_string(),
             (Category::Maze, Dim::Three) => self.honeycomb.name().to_string(),
         }
@@ -277,6 +285,9 @@ pub struct PlayerSettings {
     /// reaches from the eye (m).
     pub sword_damage: f32,
     pub sword_reach: f32,
+    /// The hammer (swung as the sword is, as hard and as far): how many
+    /// times as hard it knocks whoever it hits.
+    pub hammer_knock: f32,
     /// The bow: how fast an arrow flies at full draw (m/s), how much it
     /// hurts then, and how long drawing it all the way takes (s).
     pub bow_speed: f32,
@@ -323,12 +334,20 @@ pub struct PlayerSettings {
     pub glide_ratio: f32,
     pub wing_area: f32,
     pub bank: f32,
-    /// The grappling hook ([`tools`]): how far it reaches (m) and how fast
-    /// it reels in (m/s; none: it only holds, to swing on). Blink: how far
-    /// it goes (m).
+    /// The grappling hook ([`tools`]): how far it reaches (m), how fast
+    /// it's thrown out (m/s) and how fast it reels in (m/s; none: it only
+    /// holds, to swing on). Blink: how far it goes (m).
     pub grapple_reach: f32,
+    pub grapple_speed: f32,
     pub reel_speed: f32,
     pub blink_reach: f32,
+    /// The flashlight ([`flashlight`]; I turns it on and off): how bright
+    /// (lumens), how far it lights (m), how wide its beam is (degrees
+    /// across), and whether what it lights casts shadows.
+    pub flashlight_power: f32,
+    pub flashlight_range: f32,
+    pub flashlight_beam: f32,
+    pub flashlight_shadows: bool,
     /// Vehicles: change gear by hand (Z down, X up) rather than leave it
     /// to the gearbox.
     pub manual_gears: bool,
@@ -394,6 +413,7 @@ impl Default for PlayerSettings {
             rail_kick: 9.0,
             sword_damage: 55.0,
             sword_reach: 2.4,
+            hammer_knock: 10.0,
             bow_speed: 60.0,
             bow_damage: 90.0,
             bow_draw: 0.7,
@@ -419,8 +439,13 @@ impl Default for PlayerSettings {
             wing_area: 14.0,
             bank: 40.0,
             grapple_reach: 60.0,
+            grapple_speed: 90.0,
             reel_speed: 14.0,
             blink_reach: 25.0,
+            flashlight_power: 4.0e6,
+            flashlight_range: 60.0,
+            flashlight_beam: 45.0,
+            flashlight_shadows: true,
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,
@@ -944,7 +969,10 @@ fn build_maze(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, Str
 }
 
 fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
-    let mut world = procedural::generate(&settings.procedural, settings.seed)?;
+    let mut world = match settings.category {
+        Category::Preset => settings.preset.generate()?,
+        _ => procedural::generate(&settings.procedural, settings.seed)?,
+    };
     let meshes = std::mem::take(&mut world.meshes);
     let collision = std::mem::take(&mut world.collision);
     let cell = world.cell;
@@ -974,7 +1002,7 @@ fn regenerate(
     let t0 = Instant::now();
     let built = match settings.category {
         Category::Maze => build_maze(&settings, &assets),
-        Category::Procedural => build_procedural(&settings, &assets),
+        Category::Procedural | Category::Preset => build_procedural(&settings, &assets),
     };
     let (level, surfaces, collision, cell) = match built {
         Ok(built) => built,
@@ -999,6 +1027,7 @@ fn regenerate(
     let mut collision = CollisionWorld::new(collision, cell);
     if let Level::Procedural(w) = &level {
         collision.water = w.water.unwrap_or(f32::NEG_INFINITY);
+        collision.surf = w.surf;
     }
     commands.insert_resource(collision);
 

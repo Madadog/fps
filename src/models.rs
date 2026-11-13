@@ -1048,7 +1048,7 @@ fn joints_of(species: Species) -> &'static Joints {
 /// The weapons held in a fist and pointed, in the order of
 /// [`ModelAssets::arms`]: each is a frame, a part that moves as it fires and
 /// something that glows.
-pub const ARMS: [Weapon; 9] = [
+pub const ARMS: [Weapon; 10] = [
     Weapon::Gun,
     Weapon::Shotgun,
     Weapon::Smg,
@@ -1058,6 +1058,7 @@ pub const ARMS: [Weapon; 9] = [
     Weapon::Gravity,
     Weapon::Sword,
     Weapon::Bow,
+    Weapon::Hammer,
 ];
 
 /// Where `weapon` is in [`ARMS`], if it's one of them.
@@ -1067,8 +1068,8 @@ fn arm(weapon: Weapon) -> Option<usize> {
 
 /// The end of each one's barrel, in its own frame (the grip at the origin,
 /// the barrel along -z), in the order of [`ARMS`]: the sword's point, the
-/// arrow's on the bow.
-const MUZZLES: [Vec3; 9] = [
+/// arrow's on the bow, the hammer's head.
+const MUZZLES: [Vec3; 10] = [
     Vec3::new(0.0, 0.032, -0.185),
     Vec3::new(0.0, 0.024, -0.375),
     Vec3::new(0.0, 0.014, -0.215),
@@ -1078,6 +1079,7 @@ const MUZZLES: [Vec3; 9] = [
     Vec3::new(0.0, 0.014, -0.25),
     Vec3::new(0.0, 0.0, -0.7),
     Vec3::new(0.0, 0.0, BOW_STRING - ARROW_LONG),
+    Vec3::new(0.0, 0.0, -0.58),
 ];
 
 /// The bow, in its own frame: how high its tips are above and below the
@@ -1099,7 +1101,7 @@ fn muzzle_of(weapon: Weapon) -> Vec3 {
 fn first_person_size(weapon: Weapon) -> f32 {
     match weapon {
         Weapon::Shotgun | Weapon::Rail | Weapon::Rocket => 0.72,
-        Weapon::Smg | Weapon::Grenade | Weapon::Gravity | Weapon::Sword => 0.85,
+        Weapon::Smg | Weapon::Grenade | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => 0.85,
         Weapon::Bow => 0.5,
         _ => 1.0,
     }
@@ -1118,10 +1120,10 @@ fn grip(frame: &mut Shape, color: Color) {
 
 /// What the third part of `weapon` (as [`arm_meshes`] makes it) is made
 /// of: a glow, the railgun's and the gravity gun's cold, the sword's gleam
-/// along its blade; plain, the arrow on the bow.
+/// along its blade; plain, the arrow on the bow and the hammer's faces.
 fn third_material(assets: &ModelAssets, weapon: Weapon) -> &Handle<StandardMaterial> {
     match weapon {
-        Weapon::Bow => &assets.metal,
+        Weapon::Bow | Weapon::Hammer => &assets.metal,
         w if cold(w) || w == Weapon::Sword => &assets.cold,
         _ => &assets.glow,
     }
@@ -1242,6 +1244,28 @@ fn arm_meshes(weapon: Weapon) -> [Mesh; 3] {
                 glow.quad([Vec3::new(-0.004, y, -0.08), Vec3::new(0.004, y, -0.08), Vec3::new(0.003, y, -0.5), Vec3::new(-0.003, y, -0.5)], Vec3::ZERO, Color::WHITE);
             }
         }
+        Weapon::Hammer => {
+            // A long wooden haft, bound where it's held, an iron collar up
+            // by the head; the head across it, its two faces out to the
+            // sides (the way it swings), banded, the faces bright.
+            let (iron, binding) = (srgb(92, 94, 100), srgb(64, 40, 30));
+            frame.tube(at(0.0, 0.1), at(0.0, -0.52), (0.017, 0.015), 7, wood);
+            frame.tube(at(0.0, 0.085), at(0.0, -0.05), (0.02, 0.02), 7, binding);
+            frame.ball(at(0.0, 0.1), Vec3::new(0.022, 0.022, 0.014), 1, iron);
+            frame.tube(at(0.0, -0.46), at(0.0, -0.53), (0.021, 0.021), 7, iron);
+            moving.cuboid(at(0.0, -0.58), Vec3::new(0.105, 0.052, 0.058), Quat::IDENTITY, iron);
+            for x in [-0.07f32, 0.07] {
+                moving.cuboid(Vec3::new(x, 0.0, -0.58), Vec3::new(0.008, 0.058, 0.064), Quat::IDENTITY, dark);
+            }
+            for x in [-1.0f32, 1.0] {
+                let face = Vec3::new(x * 0.106, 0.0, -0.58);
+                glow.quad(
+                    [face + Vec3::new(0.0, -0.046, 0.052), face + Vec3::new(0.0, 0.046, 0.052), face + Vec3::new(0.0, 0.046, -0.052), face + Vec3::new(0.0, -0.046, -0.052)],
+                    Vec3::new(0.0, 0.0, -0.58),
+                    light,
+                );
+            }
+        }
         Weapon::Bow => {
             // Its limbs curving back from the grip to the tips; the string
             // between the tips, made to be drawn back by stretching it
@@ -1308,6 +1332,7 @@ fn moving_part(weapon: Weapon, t: f32, holds: bool) -> Transform {
             let spread = if holds { 1.35 } else { 1.0 + 0.5 * k };
             Transform::from_xyz(0.0, 0.014 * (1.0 - spread), 0.0).with_scale(Vec3::new(spread, spread, 1.0))
         }
+        Weapon::Hammer => Transform::IDENTITY,
         _ => Transform::from_xyz(0.0, 0.0, 0.035 * k),
     }
 }
@@ -2477,7 +2502,7 @@ fn spawn_gun(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<En
 /// Whether `weapon` flashes at the muzzle as it fires (the railgun's shot
 /// is its own light, and the gravity gun's no shot at all).
 fn flashes(weapon: Weapon) -> bool {
-    !matches!(weapon, Weapon::Rail | Weapon::Gravity | Weapon::Sword | Weapon::Bow)
+    !matches!(weapon, Weapon::Rail | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer)
 }
 
 /// The bow's string and arrow (its moving and third parts) drawn back
@@ -2545,7 +2570,7 @@ fn animate_gun(
         let (pace, hard) = crate::combat::recoil(weapon);
         let slow = pace.sqrt();
         let kick = (hard / 1.5).min(2.2) * if t < 0.025 { t / 0.025 } else { (-(t - 0.025) / (0.07 * slow)).exp() };
-        let kick = if weapon == Weapon::Sword { 0.0 } else { kick };
+        let kick = if weapon.swung() { 0.0 } else { kick };
         // Same size on screen at any field of view.
         let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
         let bob = Vec3::new(gun.bob.sin() * 0.006, -(gun.bob * 2.0).cos().abs() * 0.005, 0.0) * gun.sway;
@@ -2557,9 +2582,9 @@ fn animate_gun(
         let lag = Quat::from_rotation_y(gun.lag.x * 0.5) * Quat::from_rotation_x(gun.lag.y * 0.4);
         tf.rotation = Quat::from_rotation_y(0.07) * Quat::from_rotation_x(0.04 + 0.32 * kick) * lag;
         match weapon {
-            // The sword: its blade where the swing has it, the fist going
-            // across with it.
-            Weapon::Sword => {
+            // The sword (or the hammer): its blade where the swing has it,
+            // the fist going across with it.
+            Weapon::Sword | Weapon::Hammer => {
                 let dir = sword::held(&swing);
                 at += (dir - sword::REST.normalize()) * Vec3::new(0.075, 0.05, 0.03);
                 tf.rotation = lag * Quat::from_rotation_arc(Vec3::NEG_Z, dir);
@@ -3424,7 +3449,7 @@ fn animate_avatar(
         // Holding something up with the gravity gun; else for a moment
         // after each shot.
         Weapon::Gravity if grip.holding() => true,
-        Weapon::Sword => swing.swinging(),
+        Weapon::Sword | Weapon::Hammer => swing.swinging(),
         Weapon::Bow => bow.draw > 0.0 || bow.since_loose < 0.4,
         _ => t < 0.5,
     };
@@ -3435,7 +3460,7 @@ fn animate_avatar(
         let (aim, swing) = match along {
             Some(along) => (along, 0.0),
             // The sword: the arm along the blade, across the swing.
-            None if weapon == Weapon::Sword => (player.look_rotation() * sword::held(&swing), 0.0),
+            None if weapon.swung() => (player.look_rotation() * sword::held(&swing), 0.0),
             None => {
                 let (from, dir) = player.sight();
                 let target = from + dir * world.ray(from, from + dir * 80.0).map_or(80.0, |h| 80.0 * h.t);

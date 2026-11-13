@@ -55,6 +55,13 @@ const STEP_UP: f32 = 0.3;
 /// Contacts whose normal points at least this much upwards count as ground
 /// (0.5 = slopes up to 60°, steep enough for octahedron and tetrahedron floors).
 pub const GROUND_Y: f32 = 0.5;
+/// In a surf world, only slopes up to about 45° are ground; steeper ones
+/// are slid on ([`surf`]).
+pub const SURF_GROUND_Y: f32 = 0.7;
+/// Surfing, in the air: the keys add speed the way they point only up to
+/// this (m/s, along it), at most this many walking speeds a second.
+const SURF_CAP: f32 = 0.8;
+const SURF_ACCEL: f32 = 100.0;
 /// How far above the eye the third-person camera turns about. Shots and
 /// spawns are aimed from there too: over the head, so the body isn't in the
 /// way of the crosshair.
@@ -810,6 +817,8 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                 // Flung off a javelin, it flies on.
                 let horiz = if p.coast {
                     coast(p, settings, wish, dt)
+                } else if world.surf && !p.grounded {
+                    surf(p, settings, wish, dt)
                 } else if p.third_person {
                     steer(p, settings, wish, dt)
                 } else {
@@ -871,13 +880,15 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             }
             // A single gentle slope, or several steep ones holding us up
             // together (e.g. the V-shaped floor of a tetrahedron).
-            let ground = if best.y > GROUND_Y {
+            let level = if world.surf { SURF_GROUND_Y } else { GROUND_Y };
+            let ground = if best.y > level {
                 Some(best)
             } else {
-                sum.try_normalize().filter(|s| s.y > GROUND_Y)
+                sum.try_normalize().filter(|s| s.y > level)
             };
             p.grounded = ground.is_some() && !jumped;
-            if p.grounded && !was {
+            // (Surfing, coming down hard doesn't hurt.)
+            if p.grounded && !was && !world.surf {
                 p.landed = falling.max(0.0);
             }
             p.ground_normal = ground.unwrap_or(Vec3::Y);
@@ -1067,6 +1078,31 @@ fn coast(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3
     }
     let steer = wish.normalize_or_zero() * (settings.acceleration * AIR * dt);
     (flat + steer).clamp_length_max(flat.length().max(wish.length()))
+}
+
+/// Surfing: in the air (or sliding along a ramp too steep to stand on) in
+/// a surf world, the horizontal velocity after `dt`. As in the old
+/// shooters, the keys add speed the way they point, quickly, but only
+/// while the speed that way is under a little ([`SURF_CAP`]): so they never
+/// slow it down, they turn it (strafing while turning the view), and held
+/// towards a ramp they push the body into its face, which turns the push
+/// up along it, holding the body up on it against gravity. The body turns
+/// the way it flies.
+fn surf(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3 {
+    let flat = Vec3::new(p.vel.x, 0.0, p.vel.z);
+    if !p.third_person {
+        (p.heading, p.turn) = (p.yaw, 0.0);
+    } else if flat.length() > 0.5 {
+        turn_towards(p, (-flat.x).atan2(-flat.z), PI / settings.turn_time.max(0.01), dt);
+    } else {
+        p.turn = 0.0;
+    }
+    let Some(dir) = wish.try_normalize() else { return flat };
+    let room = SURF_CAP - flat.dot(dir);
+    if room <= 0.0 {
+        return flat;
+    }
+    flat + dir * (SURF_ACCEL * settings.walk_speed * dt).min(room)
 }
 
 /// Hang gliding, off the ground: the velocity after `dt`. The wing is

@@ -94,7 +94,7 @@ pub struct Spec {
     under: &'static [(Vec3, Vec3)],
     /// Where its weight is centred (low, so it takes a kerb or a knock to
     /// roll it over).
-    com: Vec3,
+    pub(crate) com: Vec3,
     /// Where the wheels touch the ground (x, z), the front ones first, and
     /// how big they are; which of them the engine turns.
     wheels: &'static [(f32, f32)],
@@ -1699,6 +1699,61 @@ fn steering_wheel(s: &mut Shape, at: Vec3, dash: Vec3) {
     s.tube(at, dash, (0.025, 0.025), 5, c(DARK));
 }
 
+/// How wide a seam is, either side of its line.
+const SEAM: f32 = 0.006;
+
+/// A panel's seam: a thin dark groove from `a` to `b` along a face whose
+/// outside is `out` (a unit vector), standing a hair proud of it.
+fn seam(s: &mut Shape, a: Vec3, b: Vec3, out: Vec3) {
+    let along = (b - a).normalize_or(Vec3::X);
+    let rot = Quat::from_mat3(&Mat3::from_cols(along, out, along.cross(out)));
+    s.cuboid((a + b) * 0.5 + out * 0.002, Vec3::new(a.distance(b) * 0.5, 0.003, SEAM), rot, c(DARK));
+}
+
+/// A rectangle of seams on a face (`out` its outside), round corners
+/// `a`, `b`, `c` and `d` in order: the first and third reaching over the
+/// corners, the others between them (so none lies over another).
+fn panel(s: &mut Shape, corners: [Vec3; 4], out: Vec3) {
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let along = (b - a).normalize_or(Vec3::X) * SEAM;
+        if k % 2 == 0 {
+            seam(s, a - along, b + along, out);
+        } else {
+            seam(s, a + along, b - along, out);
+        }
+    }
+}
+
+/// A gauge on a dashboard face looking towards `out` (along z), centred
+/// `at`: a dark bezel, a lit dial and its needle (pointing up and over to
+/// `needle` radians).
+fn gauge(body: &mut Shape, lamps: &mut Shape, at: Vec3, r: f32, out: f32, needle: f32, dial: Color) {
+    body.tube(at, at + Vec3::Z * (0.012 * out), (r * 1.18, r * 1.18), 12, c(DARK));
+    lamps.tube(at + Vec3::Z * (0.012 * out), at + Vec3::Z * (0.016 * out), (r, r), 12, dial);
+    // (Flat on the dial, a sliver tapering to its tip.)
+    let (dir, z) = (Vec3::new(needle.sin(), needle.cos(), 0.0), Vec3::Z * (0.018 * out));
+    let across = Vec3::new(dir.y, -dir.x, 0.0) * 0.005;
+    let (base, tip) = (at + z - dir * (r * 0.15), at + z + dir * (r * 0.85));
+    body.quad([base - across, base + across, tip + across * 0.3, tip - across * 0.3], at, srgb(220, 60, 40));
+}
+
+/// From the lower of `a` and `b` to the higher.
+fn span(a: f32, b: f32) -> (f32, f32) {
+    (a.min(b), a.max(b))
+}
+
+/// A number plate on a face looking along `out` (z), centred `at`.
+fn plate(s: &mut Shape, at: Vec3, out: f32) {
+    // (Each layer on the one under it.)
+    slab(s, (at.x - 0.27, at.x + 0.27), (at.y - 0.065, at.y + 0.065), span(at.z, at.z + 0.008 * out), c(DARK));
+    slab(s, (at.x - 0.255, at.x + 0.255), (at.y - 0.05, at.y + 0.05), span(at.z + 0.008 * out, at.z + 0.011 * out), srgb(236, 232, 214));
+    for k in 0..6 {
+        let x = at.x - 0.18 + k as f32 * 0.072;
+        slab(s, (x - 0.018, x + 0.018), (at.y - 0.03, at.y + 0.03), span(at.z + 0.011 * out, at.z + 0.014 * out), c(DARK));
+    }
+}
+
 /// Pedals under the feet (on a floor at `floor`).
 fn pedals(s: &mut Shape, feet: [Vec3; 2], floor: f32) {
     for f in feet {
@@ -1770,7 +1825,71 @@ fn sedan() -> [Shape; 4] {
         slab(&mut lamps, (x - 0.2, x + 0.2), (0.76, 0.9), (-2.265, -2.245), Color::WHITE);
         slab(&mut lamps, (x - 0.18, x + 0.18), (0.8, 0.9), (2.245, 2.265), srgb(220, 30, 30));
     }
+    sedan_details(&mut body, &mut lamps);
     [body, paint, glass, lamps]
+}
+
+/// The sedan's finer points. Outside: the bonnet's and the boot's seams,
+/// a badge on each and a handle on the boot; each door's outline, its
+/// handle, the trim along the windows' foot, mirrors on the front doors;
+/// number plates. Inside: the dashboard's gauges under their hood, its
+/// vents, the glovebox; the console down the middle with its screen, and
+/// the gear lever between the seats.
+fn sedan_details(body: &mut Shape, lamps: &mut Shape) {
+    let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+    // Bonnet and boot lids, on top.
+    for (z0, z1) in [(-2.22, -1.0), (1.6, 2.22)] {
+        panel(body, [v(-0.86, 1.0, z0), v(0.86, 1.0, z0), v(0.86, 1.0, z1), v(-0.86, 1.0, z1)], Vec3::Y);
+    }
+    body.tube(v(0.0, 1.0, -2.1), v(0.0, 1.012, -2.1), (0.04, 0.04), 10, c(METAL));
+    body.tube(v(0.0, 0.84, 2.25), v(0.0, 0.84, 2.262), (0.035, 0.035), 10, c(METAL));
+    slab(body, (-0.16, 0.16), (0.72, 0.745), (2.25, 2.262), c(METAL));
+    for side in [-1.0f32, 1.0] {
+        let x = 0.9 * side;
+        let out = Vec3::X * side;
+        // The doors: front and back, from the sill up to the windows.
+        for (z0, z1) in [(-0.93, 0.22), (0.25, 0.98)] {
+            panel(body, [v(x, 0.37, z0), v(x, 0.37, z1), v(x, 0.97, z1), v(x, 0.97, z0)], out);
+            let handle = z1 - 0.2;
+            slab(body, span(x, x + 0.014 * side), (0.84, 0.865), (handle - 0.07, handle + 0.07), c(METAL));
+        }
+        // The fronts' bonnet line down the wings.
+        seam(body, v(x, 0.97, -1.0), v(x, 0.74, -1.0), out);
+        slab(body, span(x, x + 0.008 * side), (0.985, 1.0), (-0.93, 1.53), c(TRIM));
+        // A mirror on a stalk where the windscreen meets the door.
+        body.tube(v(0.88 * side, 1.04, -0.84), v(0.99 * side, 1.08, -0.8), (0.018, 0.018), 5, c(DARK));
+        slab(body, span(0.97 * side, 1.1 * side), (1.03, 1.15), (-0.86, -0.76), c(DARK));
+        slab(body, span(0.98 * side, 1.09 * side), (1.04, 1.14), (-0.762, -0.756), c(METAL));
+    }
+    plate(body, v(0.0, 0.46, -2.3), -1.0);
+    plate(body, v(0.0, 0.64, 2.25), 1.0);
+    // The dashboard: a hood over the gauges in front of the wheel, the
+    // gauges, vents across the middle and at the ends, a glovebox; under
+    // it a knee panel.
+    slab(body, (-0.64, -0.12), (1.12, 1.15), (-0.8, -0.6), c(TRIM));
+    for (x, needle, dial) in [(-0.49, -0.6, srgb(210, 236, 255)), (-0.27, 0.9, srgb(210, 236, 255))] {
+        gauge(body, lamps, v(x, 1.06, -0.62), 0.042, 1.0, needle, dial);
+    }
+    for (x0, x1) in [(-0.1, 0.1), (-0.8, -0.68), (0.68, 0.8)] {
+        slab(body, (x0, x1), (1.04, 1.09), (-0.62, -0.612), c((20, 20, 22)));
+        for y in [1.055, 1.075] {
+            slab(body, (x0, x1), (y - 0.004, y + 0.004), (-0.612, -0.608), c(TRIM));
+        }
+    }
+    slab(body, (-0.82, 0.82), (0.72, 1.0), (-0.93, -0.74), c(DARK));
+    panel(body, [v(0.22, 0.8, -0.74), v(0.62, 0.8, -0.74), v(0.62, 0.95, -0.74), v(0.22, 0.95, -0.74)], Vec3::Z);
+    slab(body, (0.38, 0.46), (0.87, 0.89), (-0.74, -0.728), c(METAL));
+    // The console: up into the dashboard with its screen and buttons, and
+    // on between the seats with the gear lever.
+    slab(body, (-0.12, 0.12), (0.42, 0.99), (-0.745, -0.56), c(TRIM));
+    lamps.cuboid(v(0.0, 0.9, -0.556), Vec3::new(0.09, 0.05, 0.004), Quat::from_rotation_x(-0.15), srgb(120, 190, 255));
+    for k in 0..4 {
+        let x = -0.075 + k as f32 * 0.05;
+        slab(body, (x - 0.015, x + 0.015), (0.79, 0.81), (-0.56, -0.552), c(DARK));
+    }
+    slab(body, (-0.11, 0.11), (0.42, 0.62), (-0.56, 0.35), c(DARK));
+    body.tube(v(0.0, 0.62, -0.25), v(0.0, 0.76, -0.3), (0.012, 0.012), 5, c(METAL));
+    body.ball(v(0.0, 0.78, -0.31), Vec3::splat(0.03), 1, c(DARK));
 }
 
 fn jeep() -> [Shape; 4] {
@@ -1811,6 +1930,7 @@ fn jeep() -> [Shape; 4] {
     let s = &JEEP;
     steering_wheel(&mut body, (s.grips[0] + s.grips[1]) * 0.5, Vec3::new(-0.42, 1.3, -0.6));
     pedals(&mut body, s.feet, 0.68);
+    jeep_details(&mut body, &mut lamps);
     // Windscreen and its frame; the roll bar; bumpers and grille.
     let (a, b) = (Vec3::new(0.84, 1.38, -0.84), Vec3::new(0.84, 1.95, -0.98));
     let flip = Vec3::new(-1.0, 1.0, 1.0);
@@ -1831,6 +1951,54 @@ fn jeep() -> [Shape; 4] {
         slab(&mut lamps, (x - 0.12, x + 0.12), (0.8, 0.9), (2.12, 2.14), srgb(220, 30, 30));
     }
     [body, paint, glass, lamps]
+}
+
+/// The jeep's finer points. Outside: the bonnet's seams, the clamps
+/// holding it down and louvres down its sides; each side's door, hinged at
+/// the front, its handle; the tailgate's outline and the spare tyre on
+/// it; number plates. Inside: gauges in the dashboard, the glovebox, a
+/// grab handle for the passenger; the gear lever and the transfer case's
+/// beside it.
+fn jeep_details(body: &mut Shape, lamps: &mut Shape) {
+    let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+    panel(body, [v(-0.64, 1.25, -2.02), v(0.64, 1.25, -2.02), v(0.64, 1.25, -0.86), v(-0.64, 1.25, -0.86)], Vec3::Y);
+    for side in [-1.0f32, 1.0] {
+        let out = Vec3::X * side;
+        for z in [-1.75f32, -1.1] {
+            slab(body, span(0.68 * side, 0.705 * side), (1.08, 1.24), (z - 0.03, z + 0.03), c(METAL));
+        }
+        for k in 0..4 {
+            let z = -1.62 + k as f32 * 0.1;
+            slab(body, span(0.68 * side, 0.69 * side), (1.05, 1.19), (z - 0.025, z + 0.025), c((20, 20, 22)));
+        }
+        // The door, from just behind the wing to the seat's back.
+        let x = 0.92 * side;
+        panel(body, [v(x, 0.62, -0.8), v(x, 0.62, 0.52), v(x, 1.37, 0.52), v(x, 1.37, -0.8)], out);
+        for y in [0.8f32, 1.2] {
+            slab(body, span(x, x + 0.02 * side), (y - 0.05, y + 0.05), (-0.79, -0.71), c(METAL));
+        }
+        slab(body, span(x, x + 0.016 * side), (1.18, 1.21), (0.3, 0.44), c(METAL));
+    }
+    // The tailgate, and the spare on it.
+    panel(body, [v(-0.82, 0.73, 2.05), v(0.82, 0.73, 2.05), v(0.82, 1.35, 2.05), v(-0.82, 1.35, 2.05)], Vec3::Z);
+    body.tube(v(0.0, 1.08, 2.06), v(0.0, 1.08, 2.3), (0.4, 0.4), 14, c((28, 28, 30)));
+    body.tube(v(0.0, 1.08, 2.3), v(0.0, 1.08, 2.31), (0.22, 0.22), 10, c(METAL));
+    plate(body, v(0.0, 0.59, -2.15), -1.0);
+    plate(body, v(0.0, 0.59, 2.12), 1.0);
+    // The dashboard: gauges before the wheel, a glovebox, a grab handle.
+    for (x, needle) in [(-0.53, -0.4), (-0.31, 0.7), (-0.12, 0.0)] {
+        let r = if x < -0.4 || x > -0.2 { 0.04 } else { 0.05 };
+        gauge(body, lamps, v(x, 1.23, -0.58), r, 1.0, needle, srgb(255, 236, 196));
+    }
+    panel(body, [v(0.22, 1.13, -0.58), v(0.66, 1.13, -0.58), v(0.66, 1.3, -0.58), v(0.22, 1.3, -0.58)], Vec3::Z);
+    body.tube(v(0.26, 1.36, -0.6), v(0.26, 1.44, -0.62), (0.014, 0.014), 5, c(DARK));
+    body.tube(v(0.62, 1.36, -0.6), v(0.62, 1.44, -0.62), (0.014, 0.014), 5, c(DARK));
+    body.tube(v(0.24, 1.44, -0.62), v(0.64, 1.44, -0.62), (0.016, 0.016), 6, c(DARK));
+    // The levers, up from the floor between the seats.
+    for (x, top) in [(-0.04f32, 1.02f32), (0.08, 0.94)] {
+        body.tube(v(x, 0.68, -0.3), v(x, top, -0.36), (0.013, 0.013), 5, c(METAL));
+        body.ball(v(x, top + 0.02, -0.365), Vec3::splat(0.03), 1, c(DARK));
+    }
 }
 
 fn motorcycle() -> [Shape; 4] {
@@ -1870,6 +2038,9 @@ fn motorcycle() -> [Shape; 4] {
         w,
     );
     lamps.ball(Vec3::new(0.0, 1.0, -0.7), Vec3::splat(0.075), 1, Color::WHITE);
+    // The speedometer above the lamp, facing the rider.
+    body.tube(Vec3::new(0.0, 1.15, -0.6), Vec3::new(0.0, 1.17, -0.58), (0.05, 0.055), 10, c(DARK));
+    gauge(&mut body, &mut lamps, Vec3::new(0.0, 1.17, -0.575), 0.042, 1.0, 0.3, srgb(210, 236, 255));
     slab(&mut lamps, (-0.06, 0.06), (0.92, 0.97), (0.84, 0.86), srgb(220, 30, 30));
     [body, paint, glass, lamps]
 }

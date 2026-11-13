@@ -99,6 +99,7 @@ sounds! {
     SwordSwing = "sword_swing" @ 0.5,
     SwordHit = "sword_hit" @ 0.55,
     SwordClang = "sword_clang" @ 0.5,
+    HammerHit = "hammer_hit" @ 0.7,
     BowDraw = "bow_draw" @ 0.4,
     BowLoose = "bow_loose" @ 0.6,
     // The tools.
@@ -106,6 +107,7 @@ sounds! {
     GrappleHook = "grapple_hook" @ 0.55,
     Blink = "blink" @ 0.5,
     GliderOpen = "glider_open" @ 0.5,
+    Flashlight = "flashlight" @ 0.4,
     // Creatures (their cries apart).
     Punch = "punch" @ 0.6,
     WindUp = "wind_up" @ 0.45,

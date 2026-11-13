@@ -115,8 +115,11 @@ pub fn draw(settings: &MazeSettings) -> Result<Picture, String> {
             };
             Ok(Picture { image, caption })
         }
-        Category::Procedural => {
-            let w = procedural::generate(&settings.procedural, settings.seed)?;
+        Category::Procedural | Category::Preset => {
+            let w = match settings.category {
+                Category::Preset => settings.preset.generate()?,
+                _ => procedural::generate(&settings.procedural, settings.seed)?,
+            };
             let (start, goal) = (w.nav.nodes[w.start as usize], w.nav.nodes[w.goal as usize]);
             let image = relief(&w.collision, w.water, start, goal);
             Ok(Picture { image, caption: format!("{} · route {:.0} m", w.summary, w.route) })
@@ -311,11 +314,14 @@ mod tests {
         let check = |settings: &MazeSettings, what: &str| {
             let picture = draw(settings).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(picture.image.size, [SIZE, SIZE], "{what}");
-            // Much of it drawn on, in a few colours besides the background,
-            // the start and the goal.
+            // Much of it drawn on (a course's thin road or a surf map's
+            // ramps over a great stretch of sky, less), in a few colours besides the
+            // background, the start and the goal.
             let colours: std::collections::HashSet<[u8; 4]> = picture.image.pixels.iter().map(|c| c.to_array()).collect();
             let drawn = picture.image.pixels.iter().filter(|c| c.to_array() != [22, 26, 34, 255]).count();
-            assert!(colours.len() >= 5 && drawn > SIZE * SIZE / 10, "{what}: {} colours, {drawn} pixels drawn", colours.len());
+            let thin = settings.category == Category::Procedural && matches!(settings.procedural.kind, procedural::Kind::Course | procedural::Kind::Surf);
+            let least = if thin { SIZE * SIZE / 100 } else { SIZE * SIZE / 10 };
+            assert!(colours.len() >= 5 && drawn > least, "{what}: {} colours, {drawn} pixels drawn", colours.len());
         };
         check(&settings, "2D maze");
         settings.ceiling = true;
@@ -326,6 +332,11 @@ mod tests {
         for kind in procedural::Kind::ALL {
             settings.procedural.kind = kind;
             check(&settings, kind.name());
+        }
+        settings.category = Category::Preset;
+        for preset in procedural::Preset::ALL {
+            settings.preset = preset;
+            check(&settings, preset.name());
         }
     }
 }

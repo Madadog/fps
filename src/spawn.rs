@@ -132,6 +132,7 @@ impl Spawnable {
         Spawnable::Loot(Loot::EVERY[14]),
         Spawnable::Loot(Loot::EVERY[15]),
         Spawnable::Loot(Loot::EVERY[16]),
+        Spawnable::Loot(Loot::EVERY[17]),
         Spawnable::Loot(Loot::EVERY[0]),
         Spawnable::Loot(Loot::EVERY[1]),
         Spawnable::Loot(Loot::EVERY[2]),
@@ -201,7 +202,7 @@ impl Spawnable {
             Spawnable::Joint(joint) => joint.about(),
             Spawnable::Unjoin => "right click a thing to take off every joint holding it",
             Spawnable::Possess => "right click a creature to drive it from afar (P does too); P to come back",
-            Spawnable::Grapple => "a grappling hook: hold right click to hook what the crosshair's on and be reeled in (or swing); let go to let go",
+            Spawnable::Grapple => "a grappling hook: hold right click to hook what the crosshair's on and be reeled in (or swing); let go to let go. From a vehicle's seat, it reels the vehicle in",
             Spawnable::Blink => "hold right click to see where you'd go, let go to be there in a flash",
         }
     }

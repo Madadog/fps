@@ -8,7 +8,9 @@
 //! the body to it): up a wall, across a gap, swinging under a branch.
 //! What it's in feels the pull too: a light crate comes flying, a sheep is
 //! dragged over; the world, a vehicle, a brute hold. Letting go lets go,
-//! and the body flies on as it was going.
+//! and the body flies on as it was going. Thrown from a vehicle's seat,
+//! the rope's tied to the vehicle instead: it's the vehicle that's reeled
+//! in, swung and held (and what the hook's in feels a vehicle's weight).
 //!
 //! Blink: holding right click shows where it would go (on what the
 //! crosshair's on, if there's room to stand there, within its reach);
@@ -27,12 +29,17 @@ use crate::possess::Possession;
 use crate::props::Props;
 use crate::sfx::{Sfx, Sound};
 use crate::spawn::{SpawnSettings, Spawnable};
+use crate::vehicles::{Driving, Ride, Vehicle};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
-/// How fast the hook flies out (m/s).
-const HOOK_SPEED: f32 = 90.0;
 /// What the player weighs, for what the rope pulls on (kg).
 const WEIGHT: f32 = 80.0;
+/// A vehicle on the rope: reeled in no shorter than this much less than
+/// it is from the hook (m), and not at all once it's this near (a vehicle
+/// can't come right up to the hook as a body can: hauled on into what
+/// the hook's in, it would crash into it again and again).
+const TOW_SLACK: f32 = 0.5;
+const TOW_NEAR: f32 = 3.5;
 /// After a blink, the next can't be for this long (s).
 const BLINK_REST: f32 = 0.35;
 
@@ -68,6 +75,10 @@ pub struct Tools {
     /// The rope and the hook, as drawn.
     rope: Option<Entity>,
     hook: Option<Entity>,
+    /// The vehicle it was thrown from (whose seat the player's in), and
+    /// the rope tied to it once the hook bites.
+    towed: Option<Entity>,
+    towing: Option<Rope>,
 }
 
 impl Tools {
@@ -137,9 +148,15 @@ fn hand(player: &Player) -> Vec3 {
     player.eye() + player.look_rotation() * Vec3::new(0.16, -0.2, -0.3)
 }
 
+/// Where the rope's tied to a vehicle it's thrown from: at its centre of
+/// mass, so it pulls the vehicle along rather than turning it over.
+fn tow_point(v: &Vehicle) -> Vec3 {
+    v.pos + v.rot * v.spec().com
+}
+
 /// The grappling hook: out while right click's held, biting into what it
-/// meets, then holding the body on its rope; what it's in kept up with,
-/// and pulled on.
+/// meets, then holding the body (or the vehicle it's in) on its rope; what
+/// it's in kept up with, and pulled on.
 #[allow(clippy::too_many_arguments)]
 fn grapple(
     time: Res<Time>,
@@ -152,17 +169,22 @@ fn grapple(
     mut cubes: ResMut<Props>,
     mut sfx: ResMut<Sfx>,
     mut creatures: Query<(Entity, &mut Creature)>,
+    (driving, mut rides): (Res<Driving>, Query<&mut Ride>),
 ) {
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
     let on = using(Spawnable::Grapple, (&*spawn, &*game, &*settings, &*possession), &cursor);
     let held = mouse.pressed(MouseButton::Right);
     tools.armed |= !held || !on;
-    let able = player.mode == MoveMode::Walk && player.seat.is_none() && player.free.is_none() && !player.puppet;
+    let able = player.mode == MoveMode::Walk && player.free.is_none() && !player.puppet;
+    // (Into a vehicle or out of one since it was thrown: it's let go.)
+    let seat = driving.vehicle.filter(|_| player.seat.is_some());
+    let moved = !matches!(tools.line, Line::Stowed) && tools.towed != seat;
     // Let go of: the hook's gone (and the body flies on).
-    if !(on && held && able) || !game.playing() {
+    if !(on && held && able) || !game.playing() || moved {
         if !matches!(tools.line, Line::Stowed) {
             tools.line = Line::Stowed;
             player.rope = None;
+            tools.towing = None;
         }
         return;
     }
@@ -179,12 +201,13 @@ fn grapple(
             let reach = settings.grapple_reach;
             let target = world.ray(eye, eye + look * reach).map_or(eye + look * reach, |h| eye + look * (reach * h.t));
             tools.line = Line::Out { at: from, dir: (target - from).normalize_or(look), gone: 0.0 };
+            tools.towed = seat;
             sfx.play(Sound::GrappleFire);
         }
         Line::Out { at, dir, gone } => {
             // On out, into the first thing it meets: the world (or what's
             // in it), or a creature.
-            let step = (HOOK_SPEED * dt).min(settings.grapple_reach - gone);
+            let step = (settings.grapple_speed.max(1.0) * dt).min(settings.grapple_reach - gone);
             let to = at + dir * step;
             let wall = world.ray(at, to);
             let reach = wall.map_or(step, |w| w.t * step);
@@ -215,8 +238,11 @@ fn grapple(
             match bite {
                 Some((point, bite)) => {
                     tools.line = Line::In { at: point, bite };
-                    let length = player.pos.distance(point);
-                    player.rope = Some(Rope { anchor: point, length, reel: settings.reel_speed, taut: false, pull: Vec3::ZERO });
+                    let rope = |from: Vec3| Rope { anchor: point, length: from.distance(point), reel: settings.reel_speed, taut: false, pull: Vec3::ZERO };
+                    match tools.towed.and_then(|e| rides.get(e).ok()) {
+                        Some(ride) => tools.towing = Some(rope(tow_point(&ride.v))),
+                        None => player.rope = Some(rope(player.pos)),
+                    }
                     sfx.at(Sound::GrappleHook, point);
                 }
                 // Nothing in reach: it comes back.
@@ -225,12 +251,17 @@ fn grapple(
             }
         }
         // The rope's gone from the body's side (dying, swimming): so's the hook.
-        Line::In { .. } if player.rope.is_none() => tools.line = Line::Stowed,
+        Line::In { .. } if player.rope.is_none() && tools.towing.is_none() => tools.line = Line::Stowed,
         Line::In { at, bite } => {
             // Where it is now, in whatever it's in; what that feels of the
             // pull since last time (the body's change of speed along the
-            // rope, the other way, as heavy as the body is against it).
-            let pull = player.rope.map_or(Vec3::ZERO, |r| r.pull) * WEIGHT;
+            // rope, the other way, as heavy as the body is against it, or
+            // the vehicle).
+            let towed = tools.towed.and_then(|e| rides.get(e).ok()).map(|r| r.v.spec().mass());
+            let pull = match (tools.towing, towed) {
+                (Some(rope), Some(mass)) => rope.pull * mass,
+                _ => player.rope.map_or(Vec3::ZERO, |r| r.pull) * WEIGHT,
+            };
             let now = match bite {
                 Bite::World => Some(at),
                 Bite::Prop(e, local) => cubes.index(e).and_then(|k| {
@@ -249,14 +280,33 @@ fn grapple(
             match now {
                 Some(point) => {
                     tools.line = Line::In { at: point, bite };
-                    if let Some(rope) = &mut player.rope {
+                    for rope in [player.rope.as_mut(), tools.towing.as_mut()].into_iter().flatten() {
                         (rope.anchor, rope.reel, rope.pull) = (point, settings.reel_speed, Vec3::ZERO);
+                    }
+                    // Thrown from a vehicle: the vehicle's held to it and
+                    // reeled in (as the body is, on foot), by a knock at
+                    // where it's tied, for the coming step.
+                    let ride = tools.towed.and_then(|e| rides.get_mut(e).ok());
+                    if let (Some(rope), Some(mut ride), true) = (tools.towing.as_mut(), ride, dt > 0.0) {
+                        let v = &mut ride.v;
+                        let at = tow_point(v);
+                        let far = at.distance(rope.anchor);
+                        rope.length = rope.length.max(far - TOW_SLACK);
+                        if far < TOW_NEAR {
+                            rope.reel = 0.0;
+                        }
+                        let before = v.vel + v.ang.cross(at - v.pos);
+                        let mut vel = before;
+                        if rope.hold(at, &mut vel, dt) {
+                            v.knock(at, vel - before);
+                        }
                     }
                 }
                 // What it was in is gone.
                 None => {
                     tools.line = Line::Stowed;
                     player.rope = None;
+                    tools.towing = None;
                 }
             }
         }

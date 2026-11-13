@@ -50,7 +50,7 @@ impl Loot {
     ];
 
     /// All of them: the boxes, then the weapons.
-    pub const EVERY: [Loot; 17] = [
+    pub const EVERY: [Loot; 18] = [
         Loot::Ammo(Ammo::Bullets),
         Loot::Ammo(Ammo::Shells),
         Loot::Ammo(Ammo::Cells),
@@ -68,6 +68,7 @@ impl Loot {
         Loot::Weapon(Weapon::Gravity),
         Loot::Weapon(Weapon::Sword),
         Loot::Weapon(Weapon::Bow),
+        Loot::Weapon(Weapon::Hammer),
     ];
 
     /// Where it is in [`Loot::EVERY`].
@@ -96,6 +97,7 @@ impl Loot {
                 Weapon::Gravity => "gravity_gun",
                 Weapon::Sword => "sword",
                 Weapon::Bow => "bow",
+                Weapon::Hammer => "hammer",
             },
         }
     }

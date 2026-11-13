@@ -1,4 +1,5 @@
-//! Procedural worlds: floating islands, terrain, cities and a megastructure.
+//! Procedural worlds: floating islands, terrain, cities, a megastructure, a
+//! floating course and surf maps; and the hand-made ones ([`presets`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph. The graph's nodes play the part a maze's cells do: the
@@ -7,11 +8,16 @@
 //! after a fall.
 
 mod city;
+mod course;
+mod interior;
 mod islands;
 mod megastructure;
 pub mod mesh;
+mod metro;
 mod noise;
+mod surf;
 mod terrain;
+mod valley;
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -19,9 +25,11 @@ use std::collections::BinaryHeap;
 use bevy::math::Vec3;
 
 pub use city::{CityLayout, CitySettings};
+pub use course::{Barrier, CourseSettings};
 pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
 pub use megastructure::MegaSettings;
 pub use mesh::{MAT_COUNT, Mat};
+pub use surf::SurfSettings;
 pub use terrain::{TerrainSettings, TerrainStyle};
 
 use crate::build::MeshBuf;
@@ -34,10 +42,12 @@ pub enum Kind {
     Terrain,
     City,
     Megastructure,
+    Course,
+    Surf,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Islands, Kind::Terrain, Kind::City, Kind::Megastructure];
+    pub const ALL: [Kind; 6] = [Kind::Islands, Kind::Terrain, Kind::City, Kind::Megastructure, Kind::Course, Kind::Surf];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -45,6 +55,8 @@ impl Kind {
             Kind::Terrain => "Terrain",
             Kind::City => "City",
             Kind::Megastructure => "Megastructure",
+            Kind::Course => "Floating course",
+            Kind::Surf => "Surf",
         }
     }
 }
@@ -56,6 +68,8 @@ pub struct ProcSettings {
     pub terrain: TerrainSettings,
     pub city: CitySettings,
     pub mega: MegaSettings,
+    pub course: CourseSettings,
+    pub surf: SurfSettings,
     /// Park a vehicle of each kind near the start, where there's room.
     pub vehicles: bool,
 }
@@ -68,6 +82,8 @@ impl Default for ProcSettings {
             terrain: TerrainSettings::default(),
             city: CitySettings::default(),
             mega: MegaSettings::default(),
+            course: CourseSettings::default(),
+            surf: SurfSettings::default(),
             vehicles: true,
         }
     }
@@ -83,6 +99,8 @@ impl ProcSettings {
             Kind::Terrain => format!("Terrain ({})", self.terrain.style.name()),
             Kind::City => format!("City ({})", self.city.layout.name()),
             Kind::Megastructure => Kind::Megastructure.name().to_string(),
+            Kind::Course => format!("{} ({:.0} m)", Kind::Course.name(), self.course.length),
+            Kind::Surf => Kind::Surf.name().to_string(),
         }
     }
 }
@@ -268,6 +286,9 @@ pub struct World {
     pub route: f32,
     /// The surface of the sea, if there is one.
     pub water: Option<f32>,
+    /// A surf map: steep slopes are slid on, and the air steered through
+    /// as in the old shooters ([`crate::player`]).
+    pub surf: bool,
 }
 
 /// "1 bridge", "3 bridges".
@@ -312,6 +333,48 @@ fn finish(b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: Str
         summary,
         details,
         water: None,
+        surf: false,
+    }
+}
+
+/// The hand-made worlds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Preset {
+    #[default]
+    Valley,
+    City,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 2] = [Preset::Valley, Preset::City];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Valley => "Valley with two bases",
+            Preset::City => "City",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Preset::Valley => {
+                "A valley between two ridges with a blue base at the north end (the start) and a red one at the south (the goal), \
+                 each walled, with towers and a headquarters to go into. The road along the floor crosses the stream by a bridge; \
+                 a path runs through the forest on the western slope, a trail along the eastern crest."
+            }
+            Preset::City => {
+                "A kilometre square in five zones: downtown's towers round the plaza (the start) and the spire; the old town's \
+                 lanes, market and cathedral; the harbour's warehouses, cranes and pier out to the lighthouse (the goal); the \
+                 park and its lake; the suburbs and their school. Every building can be gone into."
+            }
+        }
+    }
+
+    pub fn generate(self) -> Result<World, String> {
+        match self {
+            Preset::Valley => valley::generate(),
+            Preset::City => metro::generate(),
+        }
     }
 }
 
@@ -321,6 +384,8 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Terrain => terrain::generate(&s.terrain, seed),
         Kind::City => city::generate(&s.city, seed),
         Kind::Megastructure => megastructure::generate(&s.mega, seed),
+        Kind::Course => course::generate(&s.course, seed),
+        Kind::Surf => surf::generate(&s.surf, seed),
     }
 }
 
@@ -348,6 +413,14 @@ mod tests {
         for style in TerrainStyle::ALL {
             let terrain = TerrainSettings { style, size: 192.0, ..TerrainSettings::default() };
             v.push((format!("terrain {style:?}"), ProcSettings { kind: Kind::Terrain, terrain, ..ProcSettings::default() }));
+        }
+        for (loops, barrier) in [(0, Barrier::Rails), (2, Barrier::Walls), (1, Barrier::None)] {
+            let course = CourseSettings { length: 800.0, loops, barrier, ..CourseSettings::default() };
+            v.push((format!("course {loops} {barrier:?}"), ProcSettings { kind: Kind::Course, course, ..ProcSettings::default() }));
+        }
+        for one_sided in [false, true] {
+            let surf = SurfSettings { stages: 3, one_sided, ..SurfSettings::default() };
+            v.push((format!("surf {one_sided}"), ProcSettings { kind: Kind::Surf, surf, ..ProcSettings::default() }));
         }
         for layout in CityLayout::ALL {
             for (size, block) in [(480.0, 80.0), (240.0, 40.0)] {
@@ -412,3 +485,4 @@ mod tests {
         }
     }
 }
+
