@@ -1736,14 +1736,17 @@ fn sedan() -> [Shape; 4] {
         let (a, b) = (Vec3::new(x, 1.0, -0.93), Vec3::new(x, 1.0, 1.53));
         glass.quad([a, b, Vec3::new(x * 0.96, 1.72, 1.08), Vec3::new(x * 0.96, 1.72, -0.58)], inside, w);
     }
-    // Underneath, bumpers, grille, the wheel wells.
-    slab(&mut body, (-0.86, 0.86), (0.26, 0.32), (-2.1, 2.1), c(DARK));
+    // Underneath (the whole width but where the tyres are), bumpers,
+    // grille, the wheel wells (between the tyres, down to the underside).
+    for z in [(-2.1, -1.75), (-0.95, 1.0), (1.75, 2.1)] {
+        slab(&mut body, (-0.86, 0.86), (0.26, 0.32), z, c(DARK));
+    }
     for z in [(-2.3, -2.25), (2.25, 2.3)] {
         slab(&mut body, (-0.88, 0.88), (0.36, 0.56), z, c(TRIM));
     }
     slab(&mut body, (-0.42, 0.42), (0.62, 0.8), (-2.26, -2.25), c(DARK));
     for z in [(-1.75, -0.95), (1.0, 1.75)] {
-        slab(&mut body, (-0.62, 0.62), (0.32, 0.72), z, c(DARK));
+        slab(&mut body, (-0.62, 0.62), (0.26, 0.72), z, c(DARK));
     }
     // Inside: the floor (up over the rear wheels), the firewall, the
     // dashboard (behind the windscreen), the lining under the roof, seats,
@@ -1785,11 +1788,17 @@ fn jeep() -> [Shape; 4] {
     for x in [(-1.08, -0.68), (0.68, 1.08)] {
         slab(&mut paint, x, (0.96, 1.02), (-1.9, -0.82), w);
     }
-    // Inside: the floor, the rear wheels' housings, firewall and dashboard,
-    // seats front and back, the wheel and pedals.
-    slab(&mut body, (-0.86, 0.86), (0.58, 0.68), (-0.82, 1.97), c(DARK));
-    for x in [(-0.86, -0.6), (0.6, 0.86)] {
-        slab(&mut body, x, (0.68, 0.98), (0.88, 1.82), c(DARK));
+    // Inside: the floor (between the rear tyres, clear of them), the rear
+    // wheels' housings over them, firewall and dashboard, seats front and
+    // back, the wheel and pedals.
+    for z in [(-0.82, 0.88), (1.82, 1.97)] {
+        slab(&mut body, (-0.86, 0.86), (0.58, 0.68), z, c(DARK));
+    }
+    slab(&mut body, (-0.6, 0.6), (0.58, 0.68), (0.88, 1.82), c(DARK));
+    for s in [-1.0f32, 1.0] {
+        let x = |a: f32, b: f32| if s < 0.0 { (-b, -a) } else { (a, b) };
+        slab(&mut body, x(0.6, 0.66), (0.58, 0.98), (0.88, 1.82), c(DARK));
+        slab(&mut body, x(0.66, 0.86), (0.94, 0.98), (0.88, 1.82), c(DARK));
     }
     slab(&mut body, (-0.86, 0.86), (0.68, 1.1), (-0.82, -0.76), c(DARK));
     slab(&mut body, (-0.86, 0.86), (1.1, 1.36), (-0.82, -0.58), c(DARK));
