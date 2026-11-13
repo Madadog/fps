@@ -17,7 +17,8 @@
 //!   gun=0|1 also works), weapons (all, or a list: the ones carried),
 //!   gravity (unlimited, or REACH,STRENGTH, either maybe inf), steer
 //!   (camera: vehicles steer where it looks), grip and fade (vehicles'
-//!   handling), ammo
+//!   handling), time (of day, hours), day (minutes a day takes: the time
+//!   goes round), ammo
 //!   (0: unlimited; N: that many of everything), pickups (how many boxes lie
 //!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
@@ -226,6 +227,12 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("fade") {
         player_settings.handling.fade = n;
+    }
+    if let Some(n) = shot.num("time") {
+        player_settings.time_of_day = n;
+    }
+    if let Some(n) = shot.num("day") {
+        (player_settings.day_cycle, player_settings.day_length) = (true, n);
     }
     if let Some(v) = shot.get("dash") {
         player_settings.dash = DashMode::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(v)).unwrap_or_default();

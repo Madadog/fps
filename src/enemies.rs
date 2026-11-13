@@ -47,6 +47,7 @@ use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
 use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::audio::{AudioSinkPlayback, SpatialAudioSink, Volume};
 use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
@@ -55,7 +56,7 @@ use bevy::render::render_resource::TextureFormat;
 use crate::collision::{CollisionWorld, closest_segments};
 use crate::combat::{self, Combat, Weapon};
 use crate::props::Props;
-use crate::effects::{Effects, Struck};
+use crate::effects::{self, Debris, Effects, Struck};
 use crate::energy::{self, Ball, EnergyAssets, Reserve};
 use crate::explosives::{self, Blast, Blasts, ShellAssets, ShellKind};
 use crate::geometry::Dim;
@@ -2602,6 +2603,11 @@ impl Brain {
 #[derive(Component)]
 pub struct Creature {
     pub brain: Brain,
+    /// A centipede's segments lost just now (by where they were along it),
+    /// for its model to tear apart.
+    pub lost: Vec<usize>,
+    /// Killed, its picture's been torn apart.
+    torn: bool,
     /// The billboards showing it, children of it so a 3D model can stand in:
     /// one, or one for each of a centipede's segments.
     pub sprites: Vec<Entity>,
@@ -2643,6 +2649,76 @@ pub struct CreatureAssets {
     /// Flies: idle, hunting. (Creatures' cries are with the other sounds:
     /// [`Sfx::cry`].)
     buzz: [Handle<Pcm>; 2],
+    /// A picture's pieces, for tearing it apart ([`PIECES`]); and which of
+    /// each one's have something drawn in them: per species, its pictures,
+    /// then a centipede's segments'.
+    pieces: Vec<Handle<Mesh>>,
+    drawn: Vec<Vec<u64>>,
+    segment_drawn: Vec<u64>,
+}
+
+/// How many pieces across (and down) a creature's picture comes apart into
+/// when it's killed.
+const PIECES: usize = 8;
+
+/// Piece (`i` across, `j` down) of a picture 1 m across, showing that part
+/// of it.
+fn piece_mesh(i: usize, j: usize) -> Mesh {
+    let n = PIECES as f32;
+    let h = 0.5 / n;
+    let (u0, u1, v0, v1) = (i as f32 / n, (i + 1) as f32 / n, j as f32 / n, (j + 1) as f32 / n);
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0]])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 4])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
+        .with_inserted_indices(Indices::U32(vec![0, 3, 2, 0, 2, 1]))
+}
+
+/// Which of a picture's pieces (bit `i + PIECES * j`) have something drawn
+/// in them: a quarter of their pixels, at least.
+fn drawn(png: &[u8]) -> u64 {
+    let image = sprite_image(png, 0);
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let Some(data) = image.data.as_ref().filter(|d| d.len() >= w * h * 4) else { return u64::MAX };
+    let mut mask = 0;
+    for k in 0..PIECES * PIECES {
+        let (i, j) = (k % PIECES, k / PIECES);
+        let (xs, ys) = (i * w / PIECES..(i + 1) * w / PIECES, j * h / PIECES..(j + 1) * h / PIECES);
+        let solid = ys.clone().flat_map(|y| xs.clone().map(move |x| (x, y))).filter(|&(x, y)| data[(y * w + x) * 4 + 3] > 127).count();
+        if solid * 4 >= xs.len() * ys.len() {
+            mask |= 1 << k;
+        }
+    }
+    mask
+}
+
+/// A creature's picture (`look`, `size` across, the `drawn` ones of its
+/// pieces) at `centre`, turned by `rot` (and flipped, if so), torn into its
+/// pieces, flying apart (and on as fast as `vel`).
+#[allow(clippy::too_many_arguments)]
+fn tear_picture(
+    commands: &mut Commands,
+    assets: &CreatureAssets,
+    look: &Handle<StandardMaterial>,
+    drawn: u64,
+    (centre, rot, flip): (Vec3, Quat, bool),
+    size: f32,
+    vel: Vec3,
+    rng: &mut Rng,
+) {
+    let n = PIECES as f32;
+    let mirror = if flip { -1.0 } else { 1.0 };
+    for k in (0..PIECES * PIECES).filter(|k| drawn >> k & 1 == 1) {
+        let (i, j) = (k % PIECES, k / PIECES);
+        let x = ((i as f32 + 0.5) / n - 0.5) * size * mirror;
+        let y = (0.5 - (j as f32 + 0.5) / n) * size;
+        let off = rot * Vec3::new(x, y, 0.0);
+        let out = off.normalize_or(Vec3::Y) * rand(rng, 1.5, 4.0);
+        let v = vel * 0.5 + out + Vec3::new(rand(rng, -1.0, 1.0), rand(rng, 1.0, 3.0), rand(rng, -1.0, 1.0));
+        let debris = Debris::new(v, Vec3::Z * rand(rng, -12.0, 12.0), size / (2.0 * n), rand(rng, 1.4, 2.6), true);
+        let look = (Mesh3d(assets.pieces[k].clone()), MeshMaterial3d(look.clone()));
+        effects::tear_off(commands, look, Transform::from_scale(Vec3::new(size * mirror, size, 1.0)), (centre + off, rot), debris);
+    }
 }
 
 /// Randomness for the creatures, reseeded with each world.
@@ -2787,6 +2863,9 @@ fn load(
         looks,
         segment,
         buzz: [server.load("sfx/fly_idle.ogg"), server.load("sfx/fly_pursuit.ogg")],
+        pieces: (0..PIECES * PIECES).map(|k| meshes.add(piece_mesh(k % PIECES, k / PIECES))).collect(),
+        drawn: SPRITES.iter().map(|pngs| pngs.iter().map(|png| drawn(png)).collect()).collect(),
+        segment_drawn: SEGMENTS.iter().map(|png| drawn(png)).collect(),
     });
 }
 
@@ -2827,7 +2906,8 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
         .collect();
     let (anim, lod) = (rand(rng, 0.0, 1.0), rng.below(4) as u32);
     let frames = vec![0; at.len()];
-    let creature = Creature { brain, sprites, swing: 0.0, frames, anim, lod, saved: 0.0, buzz: None, flip: false };
+    let (lost, torn, saved, buzz, flip) = (Vec::new(), false, 0.0, None, false);
+    let creature = Creature { brain, lost, torn, sprites, swing: 0.0, frames, anim, lod, saved, buzz, flip };
     commands.entity(entity).insert(creature);
     entity
 }
@@ -3157,12 +3237,15 @@ fn attack(
 /// Centipedes that lost segments come apart (see [`Brain::split`]), with a
 /// splash where each one was; the pieces go on as centipedes of their own
 /// (still counted as spawned, if the one they came from was).
+#[allow(clippy::too_many_arguments)]
 pub fn split_centipedes(
     mut commands: Commands,
+    game: Res<GameState>,
     assets: Option<Res<CreatureAssets>>,
     mut rng: ResMut<CreatureRng>,
     mut effects: ResMut<Effects>,
     mut creatures: Query<(&mut Creature, Option<&Spawned>)>,
+    sprites: Query<(&Transform, &MeshMaterial3d<StandardMaterial>), With<CreatureSprite>>,
 ) {
     let Some(assets) = assets else { return };
     for (mut c, spawned) in &mut creatures {
@@ -3170,15 +3253,24 @@ pub fn split_centipedes(
         if c.brain.species != Species::Centipede || !c.brain.alive() {
             continue;
         }
+        c.lost.clear();
         let side = c.brain.side;
-        let mut lost = false;
-        for segment in c.brain.segments.iter().filter(|s| s.health <= 0.0) {
-            lost = true;
+        for (k, segment) in c.brain.segments.iter().enumerate().filter(|(_, s)| s.health <= 0.0) {
+            c.lost.push(k);
             for (normal, dir) in [(Vec3::Y, Vec3::NEG_Y), (Vec3::NEG_Y, Vec3::Y)] {
                 effects.impact(segment.pos, normal, dir, Struck::Creature(side), false);
             }
+            // Its picture torn apart (with sprites shown; its model's done
+            // in [`crate::models`]).
+            if let Some((tf, look)) = c.sprites.get(k).and_then(|s| sprites.get(*s).ok()).filter(|_| !game.models) {
+                let frame = c.frames.get(k).copied().unwrap_or(0);
+                let drawn = if k == 0 { &assets.drawn[Species::Centipede as usize] } else { &assets.segment_drawn };
+                let mask = drawn.get(frame).copied().unwrap_or(drawn[0]);
+                let size = Species::Centipede.size();
+                tear_picture(&mut commands, &assets, &look.0, mask, (segment.pos, tf.rotation, false), size, Vec3::ZERO, &mut rng.0);
+            }
         }
-        if !lost {
+        if c.lost.is_empty() {
             continue;
         }
         for piece in c.brain.split(&mut rng.0) {
@@ -3237,9 +3329,9 @@ fn frame(b: &Brain, anim: f32, moving: bool) -> usize {
     }
 }
 
-/// Sprites: face the camera, flap or step, flinch, splat; a centipede's
-/// where its segments are, their legs going; those drawn side-on turned the
-/// way they're going.
+/// Sprites: face the camera, flap or step, flinch, and killed, come apart
+/// (with sprites shown); a centipede's where its segments are, their legs
+/// going; those drawn side-on turned the way they're going.
 fn animate(
     mut commands: Commands,
     time: Res<Time>,
@@ -3295,10 +3387,27 @@ fn animate(
             Species::Fly => camera.rotation,
             _ => Quat::from_rotation_y(yaw),
         };
-        // Splatting when killed; a bomber swelling as its fuse burns.
-        let size = match (b.alive(), b.act) {
-            (false, _) => 1.0 + 0.6 * (1.0 - b.dying / 0.6).clamp(0.0, 1.0),
-            (true, Act::Fuse(left)) => 1.0 + 0.3 * (1.0 - left / FUSE.1) + 0.06 * (40.0 * c.anim).sin(),
+        // Killed: torn into pieces at once, flying apart (a bomber's, in its
+        // own blast, harder), the picture gone. (Its model comes apart in its
+        // own way: [`crate::models`].)
+        if !b.alive() {
+            if !c.torn && !game.models {
+                c.torn = true;
+                let drawn = &assets.drawn[species as usize];
+                let mask = drawn.get(c.frames[0]).copied().unwrap_or(drawn[0]);
+                let at = (b.body.pos + tf.translation, tf.rotation, c.flip);
+                let vel = b.body.vel + if species == Species::Bomber { Vec3::Y * 4.0 } else { Vec3::ZERO };
+                let mut rng = Rng::new(entity.to_bits());
+                tear_picture(&mut commands, &assets, &material.0, mask, at, species.size(), vel, &mut rng);
+            }
+            if c.torn {
+                tf.scale = Vec3::splat(1e-4);
+                continue;
+            }
+        }
+        // A bomber swelling as its fuse burns.
+        let size = match b.act {
+            Act::Fuse(left) if b.alive() => 1.0 + 0.3 * (1.0 - left / FUSE.1) + 0.06 * (40.0 * c.anim).sin(),
             _ => 1.0,
         };
         // Drawn facing right: turned about when it's going left, as seen
@@ -3356,6 +3465,19 @@ mod tests {
         let c = current.cell_floor(cell);
         p.pos = Vec3::new(c.x, HALF + RADIUS, c.z);
         p
+    }
+
+    #[test]
+    fn pictures_come_apart_where_something_is_drawn() {
+        // Every picture has pieces with something in them, and empty ones
+        // (round its edges) that aren't torn off as pieces of nothing.
+        for (species, pngs) in Species::ALL.iter().zip(SPRITES) {
+            for png in pngs.iter().chain(SEGMENTS) {
+                let mask = drawn(png);
+                assert!(mask != 0 && mask != u64::MAX, "{species:?}: {mask:064b}");
+                assert!(mask.count_ones() >= 4, "{species:?}: {mask:064b}");
+            }
+        }
     }
 
     fn melee(out: &Outcome) -> bool {

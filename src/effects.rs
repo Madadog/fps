@@ -8,6 +8,11 @@
 //! light, sparks, embers and smoke, and a scorch on whatever's nearest;
 //! rockets trail smoke; tyres and hard landings kick up dust.
 //!
+//! Creatures killed fly apart ([`Debris`]): their models' parts (with 3D
+//! models on), or their pictures in pieces, flat and facing the view (with
+//! sprites). The pieces bounce off the world and whatever's in it, tumbling,
+//! then lie a while and shrink away.
+//!
 //! Holes and scorches on the world are laid over it like a sticker: the
 //! picture is projected onto the surfaces under it that face it, cut off at
 //! their edges ([`decal_mesh`]), so they don't hang off a wall's corner into
@@ -27,10 +32,19 @@ use crate::props::{self, Props};
 use crate::enemies::{COLORS, Side};
 use crate::explosives::ShellAssets;
 use crate::maze::Rng;
+use crate::player::GRAVITY;
 use crate::{CurrentWorld, GameState, MainCamera, MazeEntity};
 
 /// Holes kept; more and the oldest go.
 const HOLES: usize = 250;
+/// Pieces of what's been torn apart kept; more and the oldest go.
+const DEBRIS: usize = 400;
+/// How much of its speed into a surface a piece keeps bouncing off it, and
+/// of its speed along it; slower than this (m/s), it comes to rest there
+/// (if the surface is a floor).
+const BOUNCE: f32 = 0.3;
+const SCRAPE: f32 = 0.65;
+const SETTLE: f32 = 0.7;
 /// How long the line along a gunshot shows (s), and the railgun's beam.
 const TRACER_TIME: f32 = 0.12;
 const BEAM_TIME: f32 = 0.5;
@@ -162,6 +176,29 @@ struct Fireball {
     frame: usize,
 }
 
+/// A piece of something torn apart (its look a child, about its middle):
+/// flying, bouncing off what it hits, tumbling (or, flat, turning in the
+/// view's plane, facing it), then lying where it came to rest until it
+/// shrinks away.
+#[derive(Component)]
+pub struct Debris {
+    pub vel: Vec3,
+    pub spin: Vec3,
+    /// How far its surface is from its middle (m), what it collides with.
+    pub radius: f32,
+    pub age: f32,
+    pub life: f32,
+    /// A piece of a picture, facing the view: how far it's turned.
+    pub flat: Option<f32>,
+    pub resting: bool,
+}
+
+impl Debris {
+    pub fn new(vel: Vec3, spin: Vec3, radius: f32, life: f32, flat: bool) -> Debris {
+        Debris { vel, spin, radius, age: 0.0, life, flat: flat.then_some(0.0), resting: false }
+    }
+}
+
 /// A blast's flash of light, dying away.
 #[derive(Component)]
 struct Flash {
@@ -209,7 +246,7 @@ impl Plugin for EffectsPlugin {
             .add_systems(PostStartup, warm_up)
             .add_systems(
                 Update,
-                (clear.run_if(resource_exists_and_changed::<CurrentWorld>), burst, particles, fireballs, tracers)
+                (clear.run_if(resource_exists_and_changed::<CurrentWorld>), burst, particles, debris, fireballs, tracers)
                     .chain()
                     .after(WeaponSet),
             );
@@ -622,6 +659,92 @@ fn particles(
     }
 }
 
+/// Pieces of what was torn apart fly, bounce off what they hit, tumble,
+/// settle, and shrink away at the end; flat ones face the view. Frozen while
+/// paused. Too many, and the oldest go.
+fn debris(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    mut world: ResMut<CollisionWorld>,
+    camera: Query<&Transform, (With<MainCamera>, Without<Debris>)>,
+    mut pieces: Query<(Entity, &mut Debris, &mut Transform)>,
+) {
+    let facing = camera.single().map_or(Quat::IDENTITY, |c| c.rotation);
+    let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
+    let count = pieces.iter().len();
+    if count > DEBRIS {
+        let mut ages: Vec<(f32, Entity)> = pieces.iter().map(|(e, d, _)| (d.age, e)).collect();
+        ages.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, e) in &ages[..count - DEBRIS] {
+            commands.entity(*e).try_despawn();
+        }
+    }
+    for (entity, mut d, mut tf) in &mut pieces {
+        let d = &mut *d;
+        d.age += dt;
+        if d.age >= d.life {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        tumble(d, &mut tf, &mut world, dt);
+        if let Some(turned) = d.flat {
+            tf.rotation = facing * Quat::from_rotation_z(turned);
+        }
+        // Shrinking away at the end.
+        let left = ((d.life - d.age) / 0.5).clamp(0.0, 1.0);
+        tf.scale = Vec3::splat(left.max(1e-3));
+    }
+}
+
+/// A piece moving on for `dt`: falling, bouncing off what it runs into
+/// (losing most of its speed into it, some along it), tumbling (turning, if
+/// flat), until it comes to rest on a floor.
+fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f32) {
+    if d.resting || dt <= 0.0 {
+        return;
+    }
+    d.vel.y -= GRAVITY * dt;
+    let from = tf.translation;
+    let step = d.vel * dt;
+    let reach = step.length() + d.radius;
+    let way = step.normalize_or(Vec3::NEG_Y);
+    match world.ray(from, from + way * reach) {
+        Some(hit) => {
+            // Out to touching it, and bounce.
+            let n = if hit.normal.dot(way) > 0.0 { -hit.normal } else { hit.normal };
+            tf.translation = from + way * (hit.t * reach) + n * (d.radius + 0.002);
+            let into = d.vel.dot(n);
+            let along = d.vel - n * into;
+            d.vel = along * SCRAPE - n * into.min(0.0) * BOUNCE;
+            d.spin *= 0.6;
+            if d.vel.length() < SETTLE && n.y > 0.6 {
+                (d.resting, d.vel) = (true, Vec3::ZERO);
+            }
+        }
+        None => tf.translation += step,
+    }
+    if let Some(turned) = &mut d.flat {
+        *turned += d.spin.z * dt;
+    } else {
+        tf.rotation = Quat::from_scaled_axis(d.spin * dt) * tf.rotation;
+    }
+}
+
+/// A piece of something torn apart: at `at`, turned by `rot`, looking like
+/// `look` placed `offset` from its middle.
+pub fn tear_off(
+    commands: &mut Commands,
+    look: (Mesh3d, MeshMaterial3d<StandardMaterial>),
+    offset: Transform,
+    (at, rot): (Vec3, Quat),
+    debris: Debris,
+) {
+    let placed = Transform::from_translation(at).with_rotation(rot);
+    let root = commands.spawn((MazeEntity, placed, Visibility::default(), debris)).id();
+    commands.spawn((look, offset, ChildOf(root)));
+}
+
 /// Balls of fire swell through their pictures, facing the camera, and go;
 /// their flashes of light die away quicker.
 #[allow(clippy::type_complexity)]
@@ -709,6 +832,29 @@ mod tests {
             Some(VertexAttributeValues::Float32x3(v)) => v.iter().map(|p| Vec3::from_array(*p)).collect(),
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn torn_pieces_bounce_off_the_floor_and_come_to_rest_on_it() {
+        // A floor at y = 0 (two triangles, facing up), and a wall at x = 3.
+        let tris = vec![
+            [Vec3::new(-20.0, 0.0, -20.0), Vec3::new(-20.0, 0.0, 20.0), Vec3::new(20.0, 0.0, 20.0)],
+            [Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 0.0, 20.0), Vec3::new(20.0, 0.0, -20.0)],
+            [Vec3::new(3.0, 0.0, -20.0), Vec3::new(3.0, 5.0, -20.0), Vec3::new(3.0, 5.0, 20.0)],
+            [Vec3::new(3.0, 0.0, -20.0), Vec3::new(3.0, 5.0, 20.0), Vec3::new(3.0, 0.0, 20.0)],
+        ];
+        let mut world = CollisionWorld::new(tris, 2.0);
+        // Flung hard at the wall and down: it stops at both, and settles on
+        // the floor (as far off it as it's thick), on this side of the wall.
+        let mut d = Debris::new(Vec3::new(20.0, -15.0, 0.0), Vec3::ONE * 9.0, 0.1, 10.0, false);
+        let mut tf = Transform::from_xyz(0.0, 1.5, 0.0);
+        let mut bounced = false;
+        for _ in 0..400 {
+            tumble(&mut d, &mut tf, &mut world, 1.0 / 60.0);
+            bounced |= d.vel.y > 0.5;
+            assert!(tf.translation.y > 0.05 && tf.translation.x < 2.95, "through it, at {}", tf.translation);
+        }
+        assert!(bounced && d.resting && (tf.translation.y - 0.1).abs() < 0.02, "{} resting {}", tf.translation, d.resting);
     }
 
     #[test]

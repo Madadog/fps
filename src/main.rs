@@ -26,6 +26,7 @@ mod preview;
 mod procedural;
 mod props;
 mod sfx;
+mod sky;
 mod spawn;
 mod textures;
 mod ui;
@@ -76,6 +77,7 @@ fn main() {
         ))
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin))
+        .add_plugins(sky::SkyPlugin)
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -310,6 +312,11 @@ pub struct PlayerSettings {
     /// times as hard as usual.
     pub sticky_wheels: bool,
     pub sticky_strength: f32,
+    /// The time of day (hours, 0 to 24) and whether it goes round by
+    /// itself, a whole day taking `day_length` minutes ([`sky`]).
+    pub time_of_day: f32,
+    pub day_cycle: bool,
+    pub day_length: f32,
     /// The gravity gun: how far off it picks things up, holds and shoves
     /// them (m), and the heaviest it moves at full speed (kg: heavier ones
     /// go slower), or without limit.
@@ -375,6 +382,9 @@ impl Default for PlayerSettings {
             steer_by_camera: false,
             sticky_wheels: false,
             sticky_strength: 1.0,
+            time_of_day: 13.0,
+            day_cycle: false,
+            day_length: 20.0,
             gravity_reach: 20.0,
             gravity_strength: 150.0,
             gravity_unlimited_reach: false,
@@ -747,8 +757,9 @@ pub struct MazeAssets {
 #[derive(Component)]
 pub struct MainCamera;
 
+/// The light from the sun (or the moon: [`sky`]).
 #[derive(Component)]
-struct Sun;
+pub struct Sun;
 
 #[derive(Component)]
 struct PlayerLight;
@@ -909,8 +920,8 @@ fn regenerate(
     mut tracker: ResMut<CellTracker>,
     mut clear: ResMut<ClearColor>,
     mut fog: Query<&mut DistanceFog>,
-    mut sun: Query<&mut DirectionalLight, With<Sun>>,
     mut lamp: Query<&mut PointLight, With<PlayerLight>>,
+    sky: Res<sky::Sky>,
 ) {
     if !game.regenerate {
         return;
@@ -997,24 +1008,17 @@ fn regenerate(
     game.used_noclip = player.mode == MoveMode::Noclip;
     game.used_hints = game.show_path;
 
-    // Atmosphere: open sky or dark dungeon.
-    let sky = sky_color(settings.enclosed());
-    let (sun_lux, lamp_lm) = if settings.enclosed() { (2500.0, 150_000.0) } else { (9000.0, 0.0) };
+    // Atmosphere: open sky (lit as the time of day says: [`sky`]) or dark
+    // dungeon, lit by a lamp the player carries.
+    let sky = sky_color(settings.enclosed(), &sky);
+    let lamp_lm = if settings.enclosed() { 150_000.0 } else { 0.0 };
     clear.0 = sky;
     for mut f in &mut fog {
         f.color = sky;
     }
-    for mut s in &mut sun {
-        s.illuminance = sun_lux;
-    }
     for mut l in &mut lamp {
         l.intensity = lamp_lm;
     }
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::WHITE,
-        brightness: if settings.enclosed() { 250.0 } else { 600.0 },
-        ..default()
-    });
     commands.insert_resource(current);
 }
 
@@ -1171,10 +1175,10 @@ fn apply_fov(settings: Res<PlayerSettings>, mut cameras: Query<&mut Projection, 
     }
 }
 
-/// The sky's colour (and the fog's): dark in enclosed mazes, blue over open
-/// worlds.
-fn sky_color(enclosed: bool) -> Color {
-    if enclosed { Color::srgb(0.02, 0.02, 0.035) } else { Color::srgb(0.58, 0.72, 0.9) }
+/// The sky's colour (and the fog's): dark in enclosed mazes, over open
+/// worlds as the time of day has it.
+fn sky_color(enclosed: bool, sky: &sky::Sky) -> Color {
+    if enclosed { Color::srgb(0.02, 0.02, 0.035) } else { sky.color }
 }
 
 /// The camera's under water (so the view is tinted blue).
@@ -1184,6 +1188,7 @@ pub struct Underwater(pub bool);
 /// Dungeon fog inside enclosed mazes, light haze over open ones; either way
 /// it thins out as you noclip away from the maze so you can see its shape.
 /// Under water, a thick blue murk.
+#[allow(clippy::too_many_arguments)]
 fn update_fog(
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
@@ -1192,6 +1197,7 @@ fn update_fog(
     mut under: ResMut<Underwater>,
     mut clear: ResMut<ClearColor>,
     mut fog: Query<&mut DistanceFog>,
+    sky: Res<sky::Sky>,
 ) {
     let Some(current) = current else { return };
     let (lo, hi) = current.bounds();
@@ -1206,7 +1212,7 @@ fn update_fog(
     under.0 = world.is_some_and(|w| camera.y < w.water);
     // Murk all round under water, the sky above it.
     let murk = Color::srgb(0.06, 0.24, 0.34);
-    let sky = if under.0 { murk } else { sky_color(current.settings.enclosed()) };
+    let sky = if under.0 { murk } else { sky_color(current.settings.enclosed(), &sky) };
     if clear.0 != sky {
         clear.0 = sky;
     }
@@ -1215,7 +1221,7 @@ fn update_fog(
             f.color = murk;
             f.falloff = FogFalloff::Linear { start: 0.5, end: 22.0 };
         } else {
-            f.color = sky_color(current.settings.enclosed());
+            f.color = sky;
             f.falloff = FogFalloff::Linear { start: start + outside, end: end + outside * 2.5 };
         }
     }

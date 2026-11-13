@@ -54,8 +54,9 @@ pub fn ui(
     let fighting = enemy_settings.fighters() > 0 || creatures > 0;
     let armed = fighting.then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
-    // (Driving a creature, the player's weapons are put away.)
-    if current.is_some() && possession.creature.is_none() {
+    // (Driving a creature, or flying the free camera, the player's weapons
+    // are put away.)
+    if current.is_some() && possession.creature.is_none() && player.free.is_none() {
         let balls = (energy.reserve.balls, energy.reserve.out);
         weapon_bar(ctx, &player_settings, &combat, &arsenal, balls);
     }
@@ -971,6 +972,32 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             ui.add(egui::Slider::new(&mut p.health, 10.0..=500.0));
             ui.end_row();
         });
+    });
+    egui::CollapsingHeader::new("Time of day").default_open(false).show(ui, |ui| {
+        egui::Grid::new("time_of_day").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Time", |ui| {
+                let clock = |hours: f64, _| format!("{:02}:{:02}", hours as u32 % 24, (hours.fract() * 60.0) as u32);
+                ui.add(egui::Slider::new(&mut p.time_of_day, 0.0..=23.99).custom_formatter(clock).text("noon 12:00, midnight 0:00"));
+            });
+            row(ui, "Day and night", |ui| {
+                ui.horizontal(|ui| {
+                    switch(ui, &mut p.day_cycle);
+                    ui.label("the time goes round by itself");
+                });
+            });
+            row(ui, "A day takes", |ui| {
+                let length = egui::Slider::new(&mut p.day_length, 1.0..=120.0).suffix(" min").logarithmic(true);
+                ui.add_enabled(p.day_cycle, length);
+            });
+        });
+        ui.label(
+            egui::RichText::new(
+                "The sun rises at 6:00 and sets at 18:00; by night the moon and the stars are out, and vehicles' \
+                 headlights show the way. (Mazes with ceilings are dark whatever the time.)",
+            )
+            .small()
+            .weak(),
+        );
     });
     egui::CollapsingHeader::new("Weapons").default_open(false).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {

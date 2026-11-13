@@ -15,7 +15,8 @@
 //! and trail them in the air; statues only ever change how they stand when
 //! no one's looking; turtles pull in their heads and legs, sheep put their
 //! heads down to graze, pigeons bob, peck and flap. Shot, they flash;
-//! killed, they fly apart. Javelins in flight
+//! killed, they fly apart: each part a piece flung off, bouncing off what
+//! it hits ([`crate::effects::Debris`]). Javelins in flight
 //! or stuck in things are always models, and so are the weapons creatures
 //! carry: in a walker's hand (raised at what it shoots at), under a fly,
 //! beside a ghost. (Energy balls are always their sprites: a ball looks the
@@ -31,11 +32,13 @@
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 
 use crate::build::MeshBuf;
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
+use crate::effects::{self, Debris};
 use crate::enemies::{Act, Brain, COLORS, Creature, CreatureSprite, FUSE, SEGMENT, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
@@ -1261,8 +1264,10 @@ pub struct Rig {
     ease: f32,
     time: f32,
     flashing: bool,
-    /// Which way each part flies when it dies, and how it tumbles.
+    /// Which way each part flies when it dies, and how it tumbles; and
+    /// whether it has.
     scatter: Vec<(Vec3, Vec3)>,
+    torn: bool,
     /// Where the fly's eye looks.
     gaze: Quat,
     /// What an armed one holds.
@@ -1421,7 +1426,7 @@ fn rig_new_creatures(
             .collect();
         let time = rand().abs() * 10.0;
         let (phase, hunt, gaze) = (0.0, 0.0, Quat::IDENTITY);
-        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, gaze, held, segments };
+        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, torn: false, gaze, held, segments };
         commands.entity(entity).insert(rig);
     }
 }
@@ -1582,13 +1587,44 @@ fn animate_creatures(
     mut creatures: Query<(&Creature, &mut Rig)>,
     mut roots: Query<&mut Transform, (With<RigRoot>, Without<Part>)>,
     mut parts: Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
+    looks: Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
 ) {
     let Some(assets) = assets else { return };
-    // A centipede that came apart loses the segments it lost.
+    // A part flung off, from where it is now, as fast as `vel` and tumbling.
+    let fling = |commands: &mut Commands, part: Entity, material: Handle<StandardMaterial>, vel: Vec3, spin: Vec3| {
+        let Ok((global, mesh, bounds)) = looks.get(part) else { return };
+        let (scale, rot, at) = global.to_scale_rotation_translation();
+        let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |b| (Vec3::from(b.center), Vec3::from(b.half_extents)));
+        let middle = at + rot * (centre * scale);
+        let radius = (half * scale.abs()).min_element().clamp(0.02, 0.35);
+        let life = 6.0 + 3.0 * (spin.x.abs() / 9.0).fract();
+        let look = (mesh.clone(), MeshMaterial3d(material));
+        let offset = Transform { translation: -centre * scale, rotation: Quat::IDENTITY, scale };
+        effects::tear_off(commands, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
+    };
+    // A centipede that came apart loses the segments it lost: those killed
+    // are flung off in pieces (with the models shown), the rest go on as
+    // centipedes of their own (with models of their own).
     for (c, mut rig) in &mut creatures {
         let keep = c.brain.segments.len();
         if rig.segments.len() > keep {
-            for segment in rig.segments.drain(keep..) {
+            for (k, segment) in rig.segments.drain(keep..).enumerate().map(|(j, s)| (keep + j, s)) {
+                if game.models && c.lost.contains(&k) {
+                    let mut seed = (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ c.brain.body.pos.x.to_bits() as u64;
+                    let mut rand = || {
+                        seed ^= seed >> 29;
+                        seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+                    };
+                    let skin = assets.body[c.brain.colour].clone();
+                    let mut pieces = vec![(segment.body, skin.clone()), (segment.legs[0], skin.clone()), (segment.legs[1], skin)];
+                    pieces.extend(segment.eyes.map(|e| (e, assets.glow.clone())));
+                    for (part, material) in pieces {
+                        let vel = Vec3::new(rand() * 2.5, 2.0 + rand().abs() * 2.5, rand() * 2.5);
+                        let spin = Vec3::new(rand(), rand(), rand()) * 10.0;
+                        fling(&mut commands, part, material, vel, spin);
+                    }
+                }
                 commands.entity(segment.root).despawn();
             }
         }
@@ -1636,14 +1672,21 @@ fn animate_creatures(
             Species::Centipede => {}
         }
         if !b.alive() {
-            // Coming apart: each part flies off tumbling and shrinks away.
-            let k = (1.0 - b.dying / 0.6).clamp(0.0, 1.0);
-            let t = k * 0.6;
-            for (p, (out, spin)) in pose.iter_mut().zip(&rig.scatter) {
-                p.translation += *out * t + Vec3::Y * (-4.0 * t * t);
-                p.rotation *= Quat::from_scaled_axis(*spin * t);
-                p.scale = Vec3::splat((1.0 - k * k).max(0.01));
+            // Killed: each part flung off from where it was (outwards and up,
+            // tumbling, on with how it was going; a bomber's in its own blast,
+            // harder), the model gone.
+            if !rig.torn {
+                rig.torn = true;
+                let centre = b.body.pos + Vec3::Y * (b.species.size() * 0.4 + b.species.lift());
+                let hard = if b.species == Species::Bomber { 2.0 } else { 1.0 };
+                for (&part, &(out, spin)) in rig.parts.iter().zip(&rig.scatter) {
+                    let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(&assets, b));
+                    let from = looks.get(part).map_or(Vec3::ZERO, |(g, ..)| (g.translation() - centre).normalize_or_zero());
+                    let vel = b.body.vel * 0.5 + (out * 1.4 + from * 1.5) * hard;
+                    fling(&mut commands, part, material, vel, spin);
+                }
             }
+            root.scale = Vec3::splat(1e-4);
         }
         if let Ok(mut tf) = roots.get_mut(rig.root) {
             *tf = root;
