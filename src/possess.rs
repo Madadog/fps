@@ -95,7 +95,9 @@ fn take(
     let right = !game.spawn_menu && grabbed && mouse.just_pressed(MouseButton::Right);
     // (Driving one, right click is its special move.)
     let tool = spawn.chosen == Spawnable::Possess && right && p.creature.is_none() && !settings.weapon.uses_right_click();
-    if keys.just_pressed(KeyCode::KeyP) || tool {
+    if (keys.just_pressed(KeyCode::KeyP) || tool) && player.free.is_some() {
+        p.note = Some(("Bring the free camera back first (L)".to_string(), 2.0));
+    } else if keys.just_pressed(KeyCode::KeyP) || tool {
         if p.creature.is_some() {
             release(p, &mut player, &mut settings);
             sfx.play(Sound::GravityDrop);

@@ -321,7 +321,7 @@ pub fn fly(
     mut balls: Query<(Entity, &mut Ball)>,
     mut creatures: Query<(Entity, &mut Creature)>,
 ) {
-    if !game.playing() {
+    if !game.simulating() {
         return;
     }
     let dt = time.delta_secs().min(0.05);
@@ -446,7 +446,7 @@ fn show(
 ) {
     let (Some(assets), Ok(camera)) = (assets, cameras.single()) else { return };
     // Frozen with the game while paused.
-    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
     let shine = |side: Side| {
         let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[side as usize][0].clone()));
         (Shine { side, time: 0.0, frame: 0 }, look)

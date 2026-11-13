@@ -457,7 +457,7 @@ pub fn fly(
     mut thrown: Query<(Entity, &mut Thrown, &mut Transform), Without<Stuck>>,
     mut stuck: Query<(Entity, &mut Stuck, &mut Transform), Without<Thrown>>,
 ) {
-    if !game.playing() {
+    if !game.simulating() {
         return;
     }
     let dt = time.delta_secs().min(0.05);

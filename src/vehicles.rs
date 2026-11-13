@@ -1409,8 +1409,9 @@ fn drive(
     let near_ride = near.and_then(|(e, _)| rides.get(e).ok()).filter(|_| driving.vehicle.is_none());
     driving.near = near_ride.map(|(_, r)| r.v.kind);
     driving.overturned = near_ride.is_some_and(|(_, r)| r.v.overturned() && !r.v.flipping());
-    // (Unless E picked something up or put it down.)
-    if keys.just_pressed(KeyCode::KeyE) && !hands.took_e {
+    // (Unless E picked something up or put it down, or the free camera's
+    // out: the body's left be.)
+    if keys.just_pressed(KeyCode::KeyE) && !hands.took_e && player.free.is_none() {
         // Lying the wrong way up, near it or in it: turned back over.
         let upset = driving.vehicle.or(near.map(|(e, _)| e)).filter(|e| rides.get(*e).is_ok_and(|(_, r)| r.v.overturned() && !r.v.flipping()));
         match (upset, driving.vehicle) {
@@ -1477,13 +1478,18 @@ fn drive(
             sfx.cue(Sound::Crash, Some(v.pos + Vec3::Y), (crash / 16.0).clamp(0.25, 1.3), (1.2 - crash / 60.0).clamp(0.7, 1.2));
         }
         // What it's asked to do this frame.
-        let mut c = if driven { controls(&keys, ride.v.kind, &settings) } else { Controls::default() };
-        if driven && settings.steer_by_camera {
+        let held = driven && player.free.is_none();
+        let mut c = if held { controls(&keys, ride.v.kind, &settings) } else { Controls::default() };
+        if held && settings.steer_by_camera {
             c.steer = ride.v.steer_toward(player.yaw);
         }
         (c.handling, c.stick) = (settings.handling, stick(&settings));
         (ride.controls, ride.driven) = (c, driven);
         ride.v.begin(c);
+        // (Paused, it stands still: no dust, no running into anyone.)
+        if !game.simulating() {
+            continue;
+        }
         // Each tyre sliding (sideways, locked or spinning) kicks up dust
         // where it touches the ground.
         ride.dust -= dt;
@@ -1580,7 +1586,8 @@ fn ride_along(
     let below = v.pos + Vec3::Y * 0.1;
     driving.height = world.ray(below, below - Vec3::Y * 500.0).map_or(500.0, |h| h.t * 500.0);
     let at = player::view(p, &mut world, &settings, time.delta_secs());
-    for mut t in &mut cameras {
+    // (Unless the free camera's out.)
+    for mut t in cameras.iter_mut().filter(|_| p.free.is_none()) {
         (t.translation, t.rotation) = (at, p.look_rotation());
     }
 }

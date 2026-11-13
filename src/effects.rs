@@ -592,7 +592,7 @@ fn particles(
     camera: Query<&Transform, (With<MainCamera>, Without<Particle>)>,
     mut bits: Query<(Entity, &mut Particle, &mut Transform)>,
 ) {
-    if !game.playing() {
+    if !game.simulating() {
         return;
     }
     let dt = time.delta_secs().min(0.05);
@@ -635,7 +635,7 @@ fn fireballs(
     mut flashes: Query<(Entity, &mut Flash, &mut PointLight)>,
 ) {
     let Some(assets) = assets else { return };
-    let dt = if game.playing() { time.delta_secs().min(0.05) } else { 0.0 };
+    let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
     let facing = camera.single().map_or(Quat::IDENTITY, |c| c.rotation);
     for (entity, mut fire, mut tf, mut material) in &mut fires {
         fire.age += dt;

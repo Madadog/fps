@@ -238,7 +238,7 @@ pub fn fly(
     creatures: Query<(Entity, &Creature)>,
     mut shells: Query<(Entity, &mut Shell, &mut Transform)>,
 ) {
-    if !game.playing() || shells.is_empty() {
+    if !game.simulating() || shells.is_empty() {
         return;
     }
     let dt = time.delta_secs().min(0.05);

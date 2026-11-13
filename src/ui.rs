@@ -67,6 +67,7 @@ pub fn ui(
     }
     if game.playing() {
         possess_hud(ctx, &possession);
+        modes_hud(ctx, &game, &player);
     }
     if underwater.0 {
         // Behind everything else egui draws: over the world, under the HUD.
@@ -91,6 +92,19 @@ pub fn ui(
     spawn.hover = None;
     if game.spawn_menu && game.playing() {
         spawn_menu(ctx, &mut spawn, &mut game);
+    } else if game.playing()
+        && let Some((note, left)) = &spawn.note
+    {
+        // (With the menu shut: what spawning or Z just did, under the
+        // crosshair.)
+        egui::Area::new(egui::Id::new("spawn_note"))
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 60.0])
+            .interactable(false)
+            .order(egui::Order::Background)
+            .show(ctx, |ui| {
+                ui.set_opacity((left / 0.4).min(1.0));
+                panel_frame().show(ui, |ui| ui.label(egui::RichText::new(note).color(egui::Color32::from_gray(225))));
+            });
     }
     if game.playing() {
         crosshair(ctx);
@@ -264,6 +278,35 @@ fn possess_hud(ctx: &egui::Context, p: &Possession) {
         });
 }
 
+/// The simulation paused, the free camera out: say so, and how to get
+/// back.
+fn modes_hud(ctx: &egui::Context, game: &GameState, player: &Player) {
+    let mut lines = Vec::new();
+    if game.frozen {
+        lines.push(("Simulation paused", "K to go on"));
+    }
+    if player.free.is_some() {
+        lines.push(("Free camera", "WASD fly · Space up · C down · Shift faster · L back to your body"));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    egui::Area::new(egui::Id::new("modes"))
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            panel_frame().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    for (title, help) in lines {
+                        ui.label(egui::RichText::new(title).monospace().strong().color(egui::Color32::from_rgb(140, 210, 255)));
+                        ui.label(egui::RichText::new(help).small().color(egui::Color32::from_gray(200)));
+                    }
+                });
+            });
+        });
+}
+
 /// Carrying something: how to put it down or throw it; within reach of
 /// something to pick up, that it can be (or that it's too heavy).
 fn hands_hud(ctx: &egui::Context, hands: &Hands) {
@@ -416,10 +459,11 @@ fn hud(
                             "WASD move · mouse look · Shift sprint\n\
                              Space jump / up · Ctrl or C walk slowly / down (fly, swimming)\n\
                              Surfboard on: Ctrl rides it · jump twice to dash\n\
-                             F fly · N noclip · V third person · H path to goal · B breadcrumbs\n\
+                             F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs\n\
                              1-9, 0 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\
                              call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it)\n\
-                             Q spawn menu · E pick up / put down, get in / out of a vehicle · P drive a creature · M 3D models · R new world · Esc menu · F1 hide help",
+                             Q spawn menu · Z undo spawn / joint · E pick up / put down, get in / out of a vehicle · P drive a creature\n\
+                             M 3D models · R new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
                         .small(),
@@ -526,6 +570,9 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                 let total: usize = s.counts.iter().sum();
                 if ui.add_enabled(total > 0, egui::Button::new(format!("Remove spawned ({total})"))).clicked() {
                     s.clear = true;
+                }
+                if ui.add_enabled(!s.history.is_empty(), egui::Button::new("Undo (Z)")).clicked() {
+                    s.undo = true;
                 }
                 if ui.button("Close (Q)").clicked() {
                     game.spawn_menu = false;

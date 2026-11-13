@@ -177,7 +177,7 @@ fn grab(
         }
         return;
     }
-    if player.seat.is_some() || player.mode == MoveMode::Noclip {
+    if player.seat.is_some() || player.mode == MoveMode::Noclip || player.free.is_some() {
         return;
     }
     let Some((lifted, body, mass)) = within_reach(&mut world, &player, &props, &bodies, &creatures) else { return };

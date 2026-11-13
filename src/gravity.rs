@@ -501,7 +501,7 @@ pub fn crush(
     mut creatures: Query<(Entity, &mut Creature)>,
     mut recent: Local<Vec<(Entity, Who, f32)>>,
 ) {
-    if !game.playing() {
+    if !game.simulating() {
         return;
     }
     let dt = time.delta_secs();

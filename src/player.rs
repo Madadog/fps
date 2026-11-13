@@ -18,6 +18,11 @@
 //! slowing down from there; letting go, it flies on with that speed, keeping
 //! it through the air until it lands. A blast throws it the same way
 //! ([`Player::launch`]): a rocket at the feet is a way over a wall.
+//!
+//! The free camera (L) leaves the body where it is (walking, or sitting in
+//! a vehicle) and flies off on its own, through walls: WASD, Space up, C
+//! down, Shift faster. The weapon's put away meanwhile; spawning and the
+//! physics tools work from where it looks. L again comes back.
 
 use std::f32::consts::{PI, TAU};
 
@@ -25,6 +30,7 @@ use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 
 use crate::collision::{CollisionWorld, Contact, depenetrate, depenetrate_cylinder};
+use crate::combat::Weapon;
 use crate::javelin::{Flight, LEAD};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
 
@@ -280,6 +286,8 @@ pub struct Player {
     /// Driving a creature ([`crate::possess`]): the body stands idle, and
     /// the view and the aim are from behind that creature.
     pub puppet: bool,
+    /// The free camera, flying about on its own (the body left idle).
+    pub free: Option<FreeCam>,
     /// Walking (or swimming), the body is a cylinder rather than a capsule
     /// ([`BodyShape`], as the settings given to [`step`] say).
     pub cylinder: bool,
@@ -301,10 +309,20 @@ impl Player {
 
     /// Where the crosshair's line of sight starts, and which way it goes:
     /// from the eye, or in third person from the pivot (the line from the
-    /// camera through the pivot, without the part behind the body).
+    /// camera through the pivot, without the part behind the body); from
+    /// the free camera, if it's out.
     pub fn sight(&self) -> (Vec3, Vec3) {
+        if let Some(free) = self.free {
+            return (free.pos, free.look() * Vec3::NEG_Z);
+        }
         let from = if self.third_person || self.puppet { self.pivot } else { self.eye() };
         (from, self.look_rotation() * Vec3::NEG_Z)
+    }
+
+    /// The body can be seen: from behind it (in third person, or driving a
+    /// creature), or from the free camera.
+    pub fn body_seen(&self) -> bool {
+        self.free.is_some() || ((self.third_person || self.puppet) && self.boom > 0.6)
     }
 
     /// Walking along on the ground (not standing, flying or riding in a
@@ -373,6 +391,22 @@ impl Player {
     }
 }
 
+/// The free camera: where it is, which way it looks, and the weapon put
+/// away while it's out.
+#[derive(Clone, Copy, Debug)]
+pub struct FreeCam {
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    stowed: Weapon,
+}
+
+impl FreeCam {
+    pub fn look(&self) -> Quat {
+        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+    }
+}
+
 /// All player input / movement systems.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlayerSet;
@@ -398,18 +432,54 @@ fn mouse_look(
         return;
     }
     let s = settings.sensitivity * 0.002;
-    player.yaw -= motion.delta.x * s;
-    player.pitch = (player.pitch - motion.delta.y * s).clamp(-1.55, 1.55);
+    // (The free camera turns, if it's out; the body's left as it was.)
+    let p = &mut *player;
+    let (yaw, pitch) = match &mut p.free {
+        Some(free) => (&mut free.yaw, &mut free.pitch),
+        None => (&mut p.yaw, &mut p.pitch),
+    };
+    *yaw -= motion.delta.x * s;
+    *pitch = (*pitch - motion.delta.y * s).clamp(-1.55, 1.55);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mode_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut player: ResMut<Player>,
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
     mut world: ResMut<CollisionWorld>,
+    mut settings: ResMut<PlayerSettings>,
+    hands: Res<crate::hands::Hands>,
+    cameras: Query<&Transform, With<MainCamera>>,
 ) {
     if !game.playing() {
+        return;
+    }
+    // L: the free camera out, from where the view is now, or back.
+    if keys.just_pressed(KeyCode::KeyL) && !player.puppet && !hands.full() {
+        match player.free.take() {
+            Some(free) => {
+                if settings.weapon == Weapon::Empty {
+                    settings.weapon = free.stowed;
+                }
+            }
+            None => {
+                let at = cameras.iter().next().map_or(player.eye(), |c| c.translation);
+                let (yaw, pitch) = (player.yaw, player.pitch);
+                player.free = Some(FreeCam { pos: at, yaw, pitch, stowed: settings.weapon });
+                settings.weapon = Weapon::Empty;
+            }
+        }
+    }
+    if player.free.is_some() {
+        // (A weapon taken up meanwhile is for when the body's back.)
+        if settings.weapon != Weapon::Empty {
+            if let Some(free) = &mut player.free {
+                free.stowed = settings.weapon;
+            }
+            settings.weapon = Weapon::Empty;
+        }
         return;
     }
     let before = player.mode;
@@ -476,11 +546,22 @@ fn movement(
         return;
     }
     let dt = time.delta_secs().min(0.05);
+    let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
+    // The free camera flies where the keys say, the body left be.
+    let free = player.free.is_some();
+    if let Some(cam) = &mut player.free {
+        let axis = |plus: &[KeyCode], minus: &[KeyCode]| pressed(plus) as u8 as f32 - pressed(minus) as u8 as f32;
+        let right = axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]);
+        let ahead = axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown]);
+        let up = axis(&[KeyCode::Space], &[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]);
+        let wish = (cam.look() * Vec3::new(right, 0.0, -ahead) + Vec3::Y * up).normalize_or_zero();
+        let fast = if pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) { 3.0 } else { 1.0 };
+        cam.pos += wish * settings.fly_speed * fast * dt;
+    }
     // A vehicle moves the body.
     if dt <= 0.0 || player.seat.is_some() {
         return;
     }
-    let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
     let mut input = Vec2::ZERO;
     if pressed(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
         input.y += 1.0;
@@ -506,8 +587,8 @@ fn movement(
         board,
         sling: mouse.pressed(MouseButton::Right) && game.aiming(),
     };
-    // (Driving a creature, the keys are for it.)
-    let input = if player.puppet { MoveInput::default() } else { input };
+    // (Driving a creature, or flying the free camera, the keys are for it.)
+    let input = if player.puppet || free { MoveInput::default() } else { input };
     let p = &mut *player;
     step(p, &mut world, &settings, input, dt);
 
@@ -1075,6 +1156,12 @@ fn update_camera(
     mut world: ResMut<CollisionWorld>,
     mut cameras: Query<&mut Transform, With<MainCamera>>,
 ) {
+    if let Some(free) = player.free {
+        for mut t in &mut cameras {
+            (t.translation, t.rotation) = (free.pos, free.look());
+        }
+        return;
+    }
     // (In a vehicle, the view is placed once it has moved:
     // [`crate::vehicles`].)
     if player.seat.is_some() {

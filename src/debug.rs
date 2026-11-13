@@ -51,7 +51,7 @@
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/Space/Esc and 0-9), hold (KEY@FROM-TO,... holds
+//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/Space/Esc and 0-9), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -391,6 +391,8 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "G" => KeyCode::KeyG,
         "X" => KeyCode::KeyX,
         "Z" => KeyCode::KeyZ,
+        "K" => KeyCode::KeyK,
+        "L" => KeyCode::KeyL,
         "0" => KeyCode::Digit0,
         _ => return None,
     })
@@ -663,7 +665,8 @@ fn shoot(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
              weapon {:?} ammo {:?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} \
-             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} props {} joins {} note {:?} error {:?}",
+             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} props {} joins {} note {:?} error {:?} \
+             frozen {} free {:.2?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -697,7 +700,9 @@ fn shoot(
             props.count(),
             props.joins.len(),
             spawn.note.as_ref().map(|n| n.0.as_str()),
-            game.error
+            game.error,
+            game.frozen,
+            player.free.map(|f| f.pos),
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
     }

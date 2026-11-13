@@ -91,8 +91,9 @@ fn show(
     mut sprites: Query<(&mut PlayerSprite, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
     let (Ok(camera), Ok((mut sprite, mut tf, mut material))) = (cameras.single(), sprites.single_mut()) else { return };
-    // (Driving a creature, the body left standing shows too.)
-    let seen = (player.third_person || player.puppet) && player.boom > 0.6 && !game.models && player.seat.is_none();
+    // (Driving a creature, or from the free camera, the body left standing
+    // shows too.)
+    let seen = player.body_seen() && !game.models && player.seat.is_none();
     if !seen {
         tf.scale = Vec3::splat(1e-4);
         return;

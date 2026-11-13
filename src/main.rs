@@ -413,6 +413,10 @@ pub struct GameState {
     pub spawn_menu: bool,
     /// 3D models instead of sprites for the enemies and the gun.
     pub models: bool,
+    /// The simulation's paused (K): everything but the player stands still
+    /// (props, vehicles, creatures, shots in flight, the time of day),
+    /// while the player goes about (and can spawn and join things).
+    pub frozen: bool,
     pub elapsed: f32,
     pub won: Option<f32>,
     pub used_noclip: bool,
@@ -433,6 +437,7 @@ impl Default for GameState {
             show_help: true,
             spawn_menu: false,
             models: false,
+            frozen: false,
             elapsed: 0.0,
             won: None,
             used_noclip: false,
@@ -451,6 +456,11 @@ impl GameState {
     /// The mouse looks around and shoots (not busy with the spawn menu).
     pub fn aiming(&self) -> bool {
         self.playing() && !self.spawn_menu
+    }
+
+    /// The world moves on (playing, and the simulation isn't paused).
+    pub fn simulating(&self) -> bool {
+        self.playing() && !self.frozen
     }
 }
 
@@ -1043,6 +1053,9 @@ fn global_keys(
     }
     if keys.just_pressed(KeyCode::KeyM) {
         game.models = !game.models;
+    }
+    if keys.just_pressed(KeyCode::KeyK) {
+        game.frozen = !game.frozen;
     }
 }
 

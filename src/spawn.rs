@@ -16,6 +16,10 @@
 //! joint picked, right click the first thing, then the second, or the world
 //! (a wall, the floor), to hold them together that way ([`Joint`]); with
 //! "Unjoin", right click a thing to take its joints off.
+//!
+//! Z takes back the last thing done: what was spawned (all of it, if
+//! several came at once) or the joint made, then the one before, and so on.
+//! (Not while driving: Z changes gear then.)
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -25,6 +29,7 @@ use crate::combat::Weapon;
 use crate::props::{self, Join, PhysicsSet, PropAssets, Props};
 use crate::enemies::{self, Brain, CreatureAssets, CreatureRng, EnemySettings, SEGMENT, Side, Species};
 use crate::physics::{self, End, Joint, JointSettings, Shape, Stuff};
+use rapier3d::prelude::ImpulseJointHandle;
 use crate::pickups::{self, FLOAT, Loot, PickupAssets};
 use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::vehicles::{self, Kind, Vehicle, VehicleAssets};
@@ -264,6 +269,9 @@ pub struct SpawnSettings {
     pub request: Option<Spawnable>,
     /// Remove everything spawned (set by the menu).
     pub clear: bool,
+    /// What's been done, latest last, and take back the latest now (Z).
+    pub history: Vec<Undo>,
+    pub undo: bool,
     /// What the pointer is over in the menu: previewed instead of `chosen`.
     pub hover: Option<Spawnable>,
     /// Why the last spawn didn't happen, and for how much longer to say so.
@@ -291,6 +299,8 @@ impl Default for SpawnSettings {
             physics_page: false,
             request: None,
             clear: false,
+            history: Vec::new(),
+            undo: false,
             hover: None,
             note: None,
             counts: [0; Spawnable::COUNT],
@@ -333,6 +343,16 @@ fn turned(kind: Spawnable, yaw: f32) -> Quat {
 #[derive(Component)]
 pub struct Spawned(pub Spawnable);
 
+/// Something done that Z takes back.
+pub enum Undo {
+    /// What was spawned at once.
+    Spawned(Spawnable, Vec<Entity>),
+    Joined(Joint, ImpulseJointHandle),
+}
+
+/// The most things done that Z can take back.
+const UNDOS: usize = 200;
+
 pub struct SpawnPlugin;
 
 impl Plugin for SpawnPlugin {
@@ -352,11 +372,16 @@ fn keys(
     game: Res<GameState>,
     player_settings: Res<PlayerSettings>,
     possession: Res<crate::possess::Possession>,
+    player: Res<Player>,
     mut settings: ResMut<SpawnSettings>,
     mut wait: Local<f32>,
 ) {
     if !game.playing() {
         return;
+    }
+    // (Driving, Z changes gear.)
+    if keys.just_pressed(KeyCode::KeyZ) && player.seat.is_none() {
+        settings.undo = true;
     }
     // (The first nine; the rest are picked from the menu.)
     let digits = [
@@ -584,10 +609,16 @@ fn spawn(
             settings.note = None;
         }
     }
-    if std::mem::take(&mut settings.clear) {
-        for (e, _) in &spawned {
+    let clear = std::mem::take(&mut settings.clear);
+    if clear || current.as_ref().is_some_and(|c| c.is_changed()) {
+        for (e, _) in spawned.iter().filter(|_| clear) {
             commands.entity(e).despawn();
         }
+        settings.history.clear();
+    }
+    if std::mem::take(&mut settings.undo) {
+        let note = undo(&mut commands, &mut settings.history, &mut props, &spawned);
+        settings.note = Some((note, 2.0));
     }
     // The first thing for a joint went, or another tool was picked.
     if settings.first.is_some_and(|(e, ..)| bodies.get(e).is_err() || !matches!(settings.chosen, Spawnable::Joint(_))) {
@@ -610,6 +641,7 @@ fn spawn(
         n if n < settings.count => Some((format!("Room for only {n} there"), 2.0)),
         _ => None,
     };
+    let mut made = Vec::new();
     for (pos, rot) in spots {
         let entity = match kind {
             Spawnable::Vehicle(vehicle) => {
@@ -630,7 +662,48 @@ fn spawn(
             Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => return,
         };
         commands.entity(entity).insert(Spawned(kind));
+        made.push(entity);
     }
+    if !made.is_empty() {
+        remember(&mut settings.history, Undo::Spawned(kind, made));
+    }
+}
+
+/// Keeps `done` to take back, forgetting the oldest past [`UNDOS`].
+fn remember(history: &mut Vec<Undo>, done: Undo) {
+    history.push(done);
+    if history.len() > UNDOS {
+        history.remove(0);
+    }
+}
+
+/// Takes back the latest thing done that's still there (what was spawned
+/// may have gone since, killed or removed): what to say about it.
+fn undo(commands: &mut Commands, history: &mut Vec<Undo>, props: &mut Props, spawned: &Query<(Entity, &Spawned)>) -> String {
+    while let Some(done) = history.pop() {
+        match done {
+            Undo::Spawned(kind, things) => {
+                let left: Vec<Entity> = things.into_iter().filter(|e| spawned.contains(*e)).collect();
+                if left.is_empty() {
+                    continue;
+                }
+                for &e in &left {
+                    commands.entity(e).despawn();
+                }
+                let name = kind.name().to_lowercase();
+                return if left.len() == 1 { format!("Took back the {name}") } else { format!("Took back {} × {name}", left.len()) };
+            }
+            Undo::Joined(joint, handle) => {
+                if props.physics.world.impulse_joints.get(handle).is_none() {
+                    continue;
+                }
+                props.physics.world.remove_impulse_joint(handle);
+                props.joins.retain(|j| j.handle != handle);
+                return format!("Took back the {} joint", joint.name().to_lowercase());
+            }
+        }
+    }
+    "Nothing to take back".to_string()
 }
 
 /// What the crosshair is on: the prop (if it's one), the point and the way
@@ -694,6 +767,7 @@ fn use_tool(
             match props.physics.join(joint, start, end, &settings.joints) {
                 Some(handle) => {
                     props.joins.push(Join { handle, kind: joint, a: first, b: other });
+                    remember(&mut settings.history, Undo::Joined(joint, handle));
                     format!("{} made", joint.name())
                 }
                 None => "Can't join those".to_string(),

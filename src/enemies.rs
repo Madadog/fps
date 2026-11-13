@@ -2913,7 +2913,7 @@ fn think(
     mut frame: Local<u32>,
 ) {
     let Some(current) = current else { return };
-    if !game.playing() {
+    if !game.simulating() {
         return;
     }
     *frame = frame.wrapping_add(1);
@@ -3243,6 +3243,7 @@ fn frame(b: &Brain, anim: f32, moving: bool) -> usize {
 fn animate(
     mut commands: Commands,
     time: Res<Time>,
+    game: Res<GameState>,
     assets: Res<CreatureAssets>,
     cameras: Query<&Transform, (With<MainCamera>, Without<CreatureSprite>)>,
     mut creatures: Query<(Entity, &mut Creature)>,
@@ -3250,7 +3251,8 @@ fn animate(
 ) {
     let Ok(camera) = cameras.single() else { return };
     let (yaw, _, _) = camera.rotation.to_euler(EulerRot::YXZ);
-    let dt = time.delta_secs();
+    // (Still, while the simulation's paused.)
+    let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
     for (entity, mut c) in &mut creatures {
         let c = &mut *c;
         c.swing = (c.swing - dt).max(0.0);
@@ -3320,7 +3322,7 @@ fn animate(
 /// Buzzing stops while the game is paused.
 fn pause_buzz(game: Res<GameState>, sinks: Query<&SpatialAudioSink, With<Buzz>>) {
     for sink in &sinks {
-        match (game.playing(), sink.is_paused()) {
+        match (game.simulating(), sink.is_paused()) {
             (true, true) => sink.play(),
             (false, false) => sink.pause(),
             _ => {}

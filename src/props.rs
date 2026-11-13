@@ -203,7 +203,9 @@ pub fn spawn_crate(commands: &mut Commands, assets: &PropAssets, meshes: &mut As
 
 /// Puts the characters where they now are in the simulation, and new
 /// vehicles in it (making, dropping and switching off what's needed).
-fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creature)>, rides: &mut Query<(Entity, &mut Ride)>) {
+/// While it's paused (`still`), the characters are put straight there: the
+/// next step mustn't sweep them all the way from where they were.
+fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creature)>, rides: &mut Query<(Entity, &mut Ride)>, still: bool) {
     let Props { physics, characters, vehicles, .. } = props;
     let mut seen: Vec<Option<Entity>> = Vec::new();
     let mut put = |who: Option<Entity>, body: &Player, solid: bool| {
@@ -212,7 +214,11 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
         let entry = characters.get(&who).copied().filter(|(_, h, c)| *h == half && *c == cylinder);
         let handle = match entry {
             Some((h, ..)) => {
-                physics.move_to(h, body.pos, Quat::IDENTITY);
+                if still {
+                    physics.place(h, body.pos, Quat::IDENTITY);
+                } else {
+                    physics.move_to(h, body.pos, Quat::IDENTITY);
+                }
                 h
             }
             None => {
@@ -309,7 +315,10 @@ fn simulate(
         return;
     }
     let dt = time.delta_secs().min(0.05);
-    movers(state, &player, &creatures, &mut rides);
+    // Paused, nothing moves (but what's knocked keeps the knock for later,
+    // and what's spawned meanwhile joins the boxes).
+    let still = !game.simulating();
+    movers(state, &player, &creatures, &mut rides, still);
     // Touches and knocks name last frame's boxes.
     let order = std::mem::take(&mut state.order);
     let body = |k: u32| order.get(k as usize).and_then(|e| props.get(*e).ok()).map(|(_, p, ..)| p.body);
@@ -321,13 +330,13 @@ fn simulate(
     for (_, p, ..) in &props {
         state.physics.clear_pushes(p.body);
     }
-    if player.mode != MoveMode::Noclip && player.seat.is_none() {
+    if player.mode != MoveMode::Noclip && player.seat.is_none() && !still {
         physics::press(&mut state.physics, &player.touches, body, CHARACTER_MASS, PUSH_FORCE, dt);
     }
-    for (_, creature) in creatures.iter().filter(|(_, c)| c.brain.alive()) {
+    for (_, creature) in creatures.iter().filter(|(_, c)| c.brain.alive() && !still) {
         physics::press(&mut state.physics, &creature.brain.body.touches, body, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
     }
-    if state.surfaces.is_none() {
+    if state.surfaces.is_none() && !still {
         // The vehicles' wheels and engines push them before each step.
         let water = world.water;
         let mut rides: Vec<Mut<Ride>> = rides.iter_mut().map(|(_, r)| r).collect();
@@ -356,7 +365,7 @@ fn simulate(
         let frozen = state.physics.frozen(prop.body);
         let was = state.speeds.insert(prop.body, solid.vel).unwrap_or(solid.vel);
         let knock = (solid.vel - was + Vec3::Y * (GRAVITY * dt)).length();
-        if knock > THUD && was.length() > 2.5 && !frozen && grip.held() != Some(id) {
+        if knock > THUD && was.length() > 2.5 && !frozen && !still && grip.held() != Some(id) {
             let size = prop.shape.size();
             sfx.cue(Sound::Thud, Some(solid.pos), (knock / 14.0).clamp(0.25, 1.2), (1.1 / size.sqrt()).clamp(0.6, 1.6));
         }
