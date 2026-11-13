@@ -87,7 +87,7 @@ impl Hold {
 
 /// How heavy a creature is to the gun (kg): as heavy as a person for one
 /// as tall, a statue (stone) much more.
-fn weight(species: Species) -> f32 {
+pub fn weight(species: Species) -> f32 {
     let w = 80.0 * (species.size() / 1.8).powi(3);
     if species == Species::Statue { w * 4.0 } else { w }
 }

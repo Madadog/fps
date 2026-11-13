@@ -17,6 +17,9 @@
 //! (a wall, the floor), to hold them together that way ([`Joint`]); with
 //! "Unjoin", right click a thing to take its joints off.
 //!
+//! The tools that act on the player: possessing a creature
+//! ([`crate::possess`]), the grappling hook and blink ([`crate::tools`]).
+//!
 //! Z takes back the last thing done: what was spawned (all of it, if
 //! several came at once) or the joint made, then the one before, and so on.
 //! (Not while driving: Z changes gear then.)
@@ -91,10 +94,14 @@ pub enum Spawnable {
     Unjoin,
     /// Right click a creature to drive it ([`crate::possess`]).
     Possess,
+    /// Right click (held) to swing on, or be reeled in by, a rope; to blink
+    /// to where the crosshair points ([`crate::tools`]).
+    Grapple,
+    Blink,
 }
 
 impl Spawnable {
-    pub const COUNT: usize = 1 + Species::COUNT + 4 + Loot::EVERY.len() + PropKind::ALL.len() + Joint::ALL.len() + 2;
+    pub const COUNT: usize = 1 + Species::COUNT + 4 + Loot::EVERY.len() + PropKind::ALL.len() + Joint::ALL.len() + 4;
     /// In the order of the number keys (for the first nine).
     pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
@@ -123,6 +130,8 @@ impl Spawnable {
         Spawnable::Loot(Loot::EVERY[12]),
         Spawnable::Loot(Loot::EVERY[13]),
         Spawnable::Loot(Loot::EVERY[14]),
+        Spawnable::Loot(Loot::EVERY[15]),
+        Spawnable::Loot(Loot::EVERY[16]),
         Spawnable::Loot(Loot::EVERY[0]),
         Spawnable::Loot(Loot::EVERY[1]),
         Spawnable::Loot(Loot::EVERY[2]),
@@ -146,6 +155,8 @@ impl Spawnable {
         Spawnable::Joint(Joint::Spring),
         Spawnable::Unjoin,
         Spawnable::Possess,
+        Spawnable::Grapple,
+        Spawnable::Blink,
     ];
 
     /// Where it is in [`Spawnable::ALL`].
@@ -163,6 +174,8 @@ impl Spawnable {
             Spawnable::Joint(joint) => joint.name(),
             Spawnable::Unjoin => "Unjoin",
             Spawnable::Possess => "Possess",
+            Spawnable::Grapple => "Grapple",
+            Spawnable::Blink => "Blink",
         }
     }
 
@@ -188,20 +201,28 @@ impl Spawnable {
             Spawnable::Joint(joint) => joint.about(),
             Spawnable::Unjoin => "right click a thing to take off every joint holding it",
             Spawnable::Possess => "right click a creature to drive it from afar (P does too); P to come back",
+            Spawnable::Grapple => "a grappling hook: hold right click to hook what the crosshair's on and be reeled in (or swing); let go to let go",
+            Spawnable::Blink => "hold right click to see where you'd go, let go to be there in a flash",
         }
     }
 
     /// A tool that does something to what's there, rather than put
     /// something down.
     pub fn tool(self) -> bool {
-        matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess)
+        matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink)
+    }
+
+    /// A tool that sees to its own clicks (and holds), rather than acting
+    /// once a click through [`SpawnSettings::request`].
+    pub fn own_clicks(self) -> bool {
+        matches!(self, Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink)
     }
 
     /// How far apart to put several at once (m).
     fn spacing(self, shape: Shape) -> f32 {
         match self {
             Spawnable::Cube | Spawnable::Prop(_) => shape.size() + 0.3,
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => 1.0,
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => 1.0,
             Spawnable::Creature(Species::Centipede) => 2.4,
             Spawnable::Creature(Species::Brute) => 2.0,
             Spawnable::Creature(_) => 1.4,
@@ -409,8 +430,9 @@ fn keys(
         && cursor.grab_mode != CursorGrabMode::None
         && !player_settings.weapon.uses_right_click()
         && possession.creature.is_none();
-    // The tools act once a click (possessing sees to its own).
-    if settings.chosen == Spawnable::Possess {
+    // The tools act once a click (possessing, the hook and blinking see to
+    // their own).
+    if settings.chosen.own_clicks() {
         return;
     }
     if settings.chosen.tool() {
@@ -489,7 +511,7 @@ pub fn place(
             let floor = if normal.y > 0.5 { point } else { point + normal * 0.45 - Vec3::Y * FLOAT };
             tries(floor, 0.3).find_map(|pos| current.is_open_space(pos + Vec3::Y * FLOAT, world).then_some((pos, Quat::IDENTITY)))
         }
-        Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => None,
+        Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => None,
         Spawnable::Cube | Spawnable::Prop(_) => {
             // Square to the view, clear of everything by its bounding box.
             let rot = turned(kind, player.yaw);
@@ -659,7 +681,7 @@ fn spawn(
                 let brain = brain.with_weapon(settings.weapon).with_length(settings.length);
                 enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
             }
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => return,
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => return,
         };
         commands.entity(entity).insert(Spawned(kind));
         made.push(entity);
@@ -851,7 +873,7 @@ fn preview(
                     }
                 }
             }
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess => {}
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => {}
         }
     }
 }

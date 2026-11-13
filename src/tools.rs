@@ -1,0 +1,443 @@
+//! Two of the spawn menu's tools, for getting about (right click with one
+//! picked, unless what's in hand uses right click).
+//!
+//! The grappling hook: holding right click shoots a hook out along the
+//! crosshair, as far as it reaches. Where it bites (the world, a crate, a
+//! vehicle, a creature) a rope runs back to the hand, reeled in at its
+//! speed for as long as the button's held ([`crate::player::Rope`] holds
+//! the body to it): up a wall, across a gap, swinging under a branch.
+//! What it's in feels the pull too: a light crate comes flying, a sheep is
+//! dragged over; the world, a vehicle, a brute hold. Letting go lets go,
+//! and the body flies on as it was going.
+//!
+//! Blink: holding right click shows where it would go (on what the
+//! crosshair's on, if there's room to stand there, within its reach);
+//! letting go puts the body there in a flash.
+
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions};
+
+use crate::collision::{CollisionWorld, depenetrate};
+use crate::effects::{Burst, EffectGizmos, Effects};
+use crate::enemies::{Creature, CreatureSet, Hitbox, Side, Who, first_hit};
+use crate::gravity;
+use crate::models::{Shape, srgb};
+use crate::player::{EYE, GROUND_Y, HALF, MoveMode, Player, PlayerSet, RADIUS, Rope};
+use crate::possess::Possession;
+use crate::props::Props;
+use crate::sfx::{Sfx, Sound};
+use crate::spawn::{SpawnSettings, Spawnable};
+use crate::{CurrentWorld, GameState, PlayerSettings};
+
+/// How fast the hook flies out (m/s).
+const HOOK_SPEED: f32 = 90.0;
+/// What the player weighs, for what the rope pulls on (kg).
+const WEIGHT: f32 = 80.0;
+/// After a blink, the next can't be for this long (s).
+const BLINK_REST: f32 = 0.35;
+
+/// What the hook's in.
+#[derive(Clone, Copy, Debug)]
+enum Bite {
+    World,
+    /// A prop, at a point in its own frame.
+    Prop(Entity, Vec3),
+    /// A vehicle's box (as numbered in [`CollisionWorld::boxes`]), likewise.
+    Vehicle(usize, Vec3),
+    /// A creature, so far from its middle.
+    Creature(Entity, Vec3),
+}
+
+/// The hook: away in the hand, flying out, or in something.
+#[derive(Clone, Copy, Debug, Default)]
+enum Line {
+    #[default]
+    Stowed,
+    Out { at: Vec3, dir: Vec3, gone: f32 },
+    In { at: Vec3, bite: Bite },
+}
+
+#[derive(Resource, Default)]
+pub struct Tools {
+    line: Line,
+    /// The button's been let go since the menu shut (or the tool was picked).
+    armed: bool,
+    /// Blink: where it would go now (held), and when it can again.
+    blink: Option<Option<Vec3>>,
+    rest: f32,
+    /// The rope and the hook, as drawn.
+    rope: Option<Entity>,
+    hook: Option<Entity>,
+}
+
+impl Tools {
+    /// Where the hook is, if it's out.
+    fn hook_at(&self) -> Option<Vec3> {
+        match self.line {
+            Line::Stowed => None,
+            Line::Out { at, .. } | Line::In { at, .. } => Some(at),
+        }
+    }
+}
+
+pub struct ToolsPlugin;
+
+impl Plugin for ToolsPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Tools>()
+            .add_systems(Startup, setup)
+            .add_systems(Update, (grapple, blink).chain().before(PlayerSet))
+            .add_systems(Update, (draw, aim_blink).after(PlayerSet).after(CreatureSet));
+    }
+}
+
+/// The hook: a shank with three barbs; the rope: a thin line a metre long,
+/// stretched to fit.
+fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let (steel, cord) = (srgb(150, 152, 158), srgb(176, 150, 104));
+    let mut hook = Shape::default();
+    hook.tube(Vec3::new(0.0, 0.0, 0.12), Vec3::new(0.0, 0.0, -0.08), (0.02, 0.02), 6, steel);
+    hook.ball(Vec3::new(0.0, 0.0, 0.13), Vec3::splat(0.03), 0, steel);
+    for k in 0..3 {
+        let a = std::f32::consts::TAU * k as f32 / 3.0;
+        let out = Vec3::new(a.cos(), a.sin(), 0.0);
+        hook.tube(Vec3::new(0.0, 0.0, -0.06), out * 0.09 + Vec3::Z * 0.02, (0.014, 0.008), 4, steel);
+    }
+    let mut line = Shape::default();
+    line.tube(Vec3::ZERO, Vec3::Y, (0.012, 0.012), 5, cord);
+    let material = materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.6, ..default() });
+    let hidden = (Transform::from_scale(Vec3::splat(1e-4)), Visibility::Visible);
+    let hook = commands.spawn((Mesh3d(meshes.add(hook.mesh())), MeshMaterial3d(material.clone()), hidden)).id();
+    let rope = commands.spawn((Mesh3d(meshes.add(line.mesh())), MeshMaterial3d(material), hidden)).id();
+    commands.insert_resource(Tools { rope: Some(rope), hook: Some(hook), ..default() });
+}
+
+/// Right click with `tool` picked works it just now: playing, the cursor
+/// held, the menu shut, nothing in hand that uses right click, and not
+/// driving a creature.
+fn using(
+    tool: Spawnable,
+    (spawn, game, settings, possession): (&SpawnSettings, &GameState, &PlayerSettings, &Possession),
+    cursor: &CursorOptions,
+) -> bool {
+    spawn.chosen == tool
+        && game.aiming()
+        && !game.spawn_menu
+        && cursor.grab_mode != CursorGrabMode::None
+        && !settings.weapon.uses_right_click()
+        && possession.creature.is_none()
+}
+
+/// Where the rope leaves the body: the hand, out in front.
+fn hand(player: &Player) -> Vec3 {
+    if player.third_person || player.free.is_some() {
+        let right = Quat::from_rotation_y(player.heading) * Vec3::X;
+        return player.pos + Vec3::Y * 0.45 + right * 0.25;
+    }
+    player.eye() + player.look_rotation() * Vec3::new(0.16, -0.2, -0.3)
+}
+
+/// The grappling hook: out while right click's held, biting into what it
+/// meets, then holding the body on its rope; what it's in kept up with,
+/// and pulled on.
+#[allow(clippy::too_many_arguments)]
+fn grapple(
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    cursor: Single<&CursorOptions>,
+    (game, spawn, settings, possession): (Res<GameState>, Res<SpawnSettings>, Res<PlayerSettings>, Res<Possession>),
+    mut tools: ResMut<Tools>,
+    mut player: ResMut<Player>,
+    mut world: ResMut<CollisionWorld>,
+    mut cubes: ResMut<Props>,
+    mut sfx: ResMut<Sfx>,
+    mut creatures: Query<(Entity, &mut Creature)>,
+) {
+    let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
+    let on = using(Spawnable::Grapple, (&*spawn, &*game, &*settings, &*possession), &cursor);
+    let held = mouse.pressed(MouseButton::Right);
+    tools.armed |= !held || !on;
+    let able = player.mode == MoveMode::Walk && player.seat.is_none() && player.free.is_none() && !player.puppet;
+    // Let go of: the hook's gone (and the body flies on).
+    if !(on && held && able) || !game.playing() {
+        if !matches!(tools.line, Line::Stowed) {
+            tools.line = Line::Stowed;
+            player.rope = None;
+        }
+        return;
+    }
+    let from = hand(&player);
+    match tools.line {
+        Line::Stowed => {
+            if !tools.armed {
+                return;
+            }
+            tools.armed = false;
+            // From the hand to what the crosshair's on (in third person,
+            // the hand's off the line of sight).
+            let (eye, look) = player.sight();
+            let reach = settings.grapple_reach;
+            let target = world.ray(eye, eye + look * reach).map_or(eye + look * reach, |h| eye + look * (reach * h.t));
+            tools.line = Line::Out { at: from, dir: (target - from).normalize_or(look), gone: 0.0 };
+            sfx.play(Sound::GrappleFire);
+        }
+        Line::Out { at, dir, gone } => {
+            // On out, into the first thing it meets: the world (or what's
+            // in it), or a creature.
+            let step = (HOOK_SPEED * dt).min(settings.grapple_reach - gone);
+            let to = at + dir * step;
+            let wall = world.ray(at, to);
+            let reach = wall.map_or(step, |w| w.t * step);
+            let mut boxes: Vec<Hitbox> = Vec::new();
+            for (e, c) in &creatures {
+                if c.brain.alive() {
+                    c.brain.hitboxes(Who::Creature(e), &mut boxes);
+                }
+            }
+            let bite = match first_hit(&boxes, (Side::None, Who::Player), at, dir, reach) {
+                Some((Hitbox { who: Who::Creature(e), .. }, t)) => {
+                    let point = at + dir * t;
+                    creatures.get(e).ok().map(|(_, c)| (point, Bite::Creature(e, point - c.brain.body.pos)))
+                }
+                _ => wall.map(|w| {
+                    let point = at + dir * reach;
+                    let bite = match w.body {
+                        Some(k) if (k as usize) < cubes.count() => match (cubes.entity(k), world.boxes.get(k as usize)) {
+                            (Some(e), Some(b)) => Bite::Prop(e, b.rot.inverse() * (point - b.pos)),
+                            _ => Bite::World,
+                        },
+                        Some(k) => world.boxes.get(k as usize).map_or(Bite::World, |b| Bite::Vehicle(k as usize, b.rot.inverse() * (point - b.pos))),
+                        None => Bite::World,
+                    };
+                    (point, bite)
+                }),
+            };
+            match bite {
+                Some((point, bite)) => {
+                    tools.line = Line::In { at: point, bite };
+                    let length = player.pos.distance(point);
+                    player.rope = Some(Rope { anchor: point, length, reel: settings.reel_speed, taut: false, pull: Vec3::ZERO });
+                    sfx.at(Sound::GrappleHook, point);
+                }
+                // Nothing in reach: it comes back.
+                None if gone + step >= settings.grapple_reach - 1e-3 => tools.line = Line::Stowed,
+                None => tools.line = Line::Out { at: to, dir, gone: gone + step },
+            }
+        }
+        // The rope's gone from the body's side (dying, swimming): so's the hook.
+        Line::In { .. } if player.rope.is_none() => tools.line = Line::Stowed,
+        Line::In { at, bite } => {
+            // Where it is now, in whatever it's in; what that feels of the
+            // pull since last time (the body's change of speed along the
+            // rope, the other way, as heavy as the body is against it).
+            let pull = player.rope.map_or(Vec3::ZERO, |r| r.pull) * WEIGHT;
+            let now = match bite {
+                Bite::World => Some(at),
+                Bite::Prop(e, local) => cubes.index(e).and_then(|k| {
+                    let b = world.boxes.get(k as usize)?;
+                    let point = b.pos + b.rot * local;
+                    cubes.kick(k, point, -pull);
+                    Some(point)
+                }),
+                Bite::Vehicle(k, local) => world.boxes.get(k).map(|b| b.pos + b.rot * local),
+                Bite::Creature(e, offset) => creatures.get_mut(e).ok().filter(|(_, c)| c.brain.alive()).map(|(_, mut c)| {
+                    let b = &mut c.brain;
+                    b.body.vel -= pull / gravity::weight(b.species);
+                    b.body.pos + offset
+                }),
+            };
+            match now {
+                Some(point) => {
+                    tools.line = Line::In { at: point, bite };
+                    if let Some(rope) = &mut player.rope {
+                        (rope.anchor, rope.reel, rope.pull) = (point, settings.reel_speed, Vec3::ZERO);
+                    }
+                }
+                // What it was in is gone.
+                None => {
+                    tools.line = Line::Stowed;
+                    player.rope = None;
+                }
+            }
+        }
+    }
+}
+
+/// Where a blink would put the body (its middle), aiming from `eye` along
+/// `dir` no further than `reach`: standing on a floor that's aimed at, off
+/// a wall, under a ceiling; a step nearer each time there's no room. None
+/// if there's nowhere.
+fn landing(world: &mut CollisionWorld, current: Option<&CurrentWorld>, (eye, dir): (Vec3, Vec3), reach: f32, half: f32) -> Option<Vec3> {
+    let hit = world.ray(eye, eye + dir * reach);
+    let (point, normal) = match hit {
+        Some(h) => (eye + dir * (reach * h.t), if h.normal.dot(dir) > 0.0 { -h.normal } else { h.normal }),
+        None => (eye + dir * reach, -dir),
+    };
+    let tall = half + RADIUS + 0.05;
+    let mut scratch = Vec::new();
+    for k in 0..8 {
+        let back = point - dir * (0.5 * k as f32);
+        let mut at = if normal.y > GROUND_Y {
+            back + Vec3::Y * tall
+        } else if normal.y < -GROUND_Y {
+            back - Vec3::Y * tall
+        } else {
+            back + normal * (RADIUS + 0.05)
+        };
+        let was = at;
+        depenetrate(world, &mut scratch, &mut at, half, RADIUS, &mut Vec::new());
+        let room = at.distance(was) < 0.5 && current.is_none_or(|c| c.is_open_space(at, world));
+        // (Still in sight: not pushed out through a thin wall.)
+        if room && world.clear(eye, at) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Blink: holding right click aims, letting go goes.
+#[allow(clippy::too_many_arguments)]
+fn blink(
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    cursor: Single<&CursorOptions>,
+    (game, spawn, settings, possession): (Res<GameState>, Res<SpawnSettings>, Res<PlayerSettings>, Res<Possession>),
+    current: Option<Res<CurrentWorld>>,
+    mut tools: ResMut<Tools>,
+    mut player: ResMut<Player>,
+    mut world: ResMut<CollisionWorld>,
+    mut effects: ResMut<Effects>,
+    mut sfx: ResMut<Sfx>,
+) {
+    tools.rest -= time.delta_secs();
+    let on = using(Spawnable::Blink, (&*spawn, &*game, &*settings, &*possession), &cursor);
+    let held = mouse.pressed(MouseButton::Right);
+    if !on || player.seat.is_some() || player.puppet {
+        tools.blink = None;
+        return;
+    }
+    if held {
+        let half = if player.mode == MoveMode::Walk { HALF } else { 0.0 };
+        tools.blink = Some(landing(&mut world, current.as_deref(), player.sight(), settings.blink_reach, half));
+        return;
+    }
+    // Let go: there, if there was somewhere.
+    let Some(Some(to)) = tools.blink.take() else { return };
+    if tools.rest > 0.0 {
+        return;
+    }
+    tools.rest = BLINK_REST;
+    let from = player.pos;
+    effects.burst(Burst::Zap, from, Vec3::Y);
+    effects.burst(Burst::Zap, to, Vec3::Y);
+    sfx.at(Sound::Blink, from);
+    sfx.play(Sound::Blink);
+    let p = &mut *player;
+    (p.pos, p.vel, p.grounded, p.ground_body, p.coast, p.dash, p.rope) = (to, Vec3::ZERO, false, None, false, 0.0, None);
+    p.trail.push(to - Vec3::Y * (HALF + RADIUS - 0.08));
+}
+
+/// The rope from the hand to the hook, and the hook, while it's out.
+fn draw(tools: Res<Tools>, player: Res<Player>, mut transforms: Query<&mut Transform>) {
+    let (Some(rope), Some(hook)) = (tools.rope, tools.hook) else { return };
+    let hidden = Transform::from_scale(Vec3::splat(1e-4));
+    let Some(at) = tools.hook_at() else {
+        for e in [rope, hook] {
+            if let Ok(mut tf) = transforms.get_mut(e) {
+                *tf = hidden;
+            }
+        }
+        return;
+    };
+    let from = hand(&player);
+    let way = (at - from).normalize_or(Vec3::NEG_Z);
+    if let Ok(mut tf) = transforms.get_mut(rope) {
+        let rotation = Quat::from_rotation_arc(Vec3::Y, way);
+        *tf = Transform { translation: from, rotation, scale: Vec3::new(1.0, from.distance(at), 1.0) };
+    }
+    if let Ok(mut tf) = transforms.get_mut(hook) {
+        *tf = Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, way));
+    }
+}
+
+/// Aiming a blink: a ring where the feet would be and a line up to the
+/// head; a cross where the crosshair is if there's no room.
+fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Player>) {
+    let Some(to) = tools.blink else { return };
+    let color = Color::srgba(0.55, 0.9, 1.0, 0.8);
+    match to {
+        Some(at) => {
+            let half = if player.mode == MoveMode::Walk { HALF } else { 0.0 };
+            let feet = at - Vec3::Y * (half + RADIUS - 0.03);
+            let flat = Isometry3d::new(feet, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+            gizmos.circle(flat, RADIUS + 0.1, color);
+            gizmos.circle(flat, RADIUS * 0.5, color.with_alpha(0.5));
+            gizmos.line(feet, at + Vec3::Y * EYE, color.with_alpha(0.5));
+        }
+        None => {
+            let (eye, dir) = player.sight();
+            let at = eye + dir * 4.0;
+            let (u, v) = (dir.any_orthonormal_vector() * 0.15, dir.cross(dir.any_orthonormal_vector()) * 0.15);
+            let red = Color::srgba(1.0, 0.4, 0.35, 0.8);
+            gizmos.line(at - u - v, at + u + v, red);
+            gizmos.line(at - u + v, at + u - v, red);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::GRAVITY;
+
+    /// A floor 100 m across at y = 0, and a wall 6 m high across x = 8.
+    fn yard() -> CollisionWorld {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        let (e, f, g, h) = (at(8.0, 0.0, -50.0), at(8.0, 0.0, 50.0), at(8.0, 6.0, 50.0), at(8.0, 6.0, -50.0));
+        CollisionWorld::new(vec![[a, c, b], [a, d, c], [e, f, g], [e, g, h]], 2.0)
+    }
+
+    #[test]
+    fn blinks_land_on_floors_and_off_walls() {
+        let mut w = yard();
+        let eye = Vec3::new(0.0, 1.45, 0.0);
+        // At the floor ahead: standing on it there.
+        let down = (Vec3::new(5.0, 0.0, 0.0) - eye).normalize();
+        let at = landing(&mut w, None, (eye, down), 25.0, HALF).expect("room on the floor");
+        assert!((at.x - 5.0).abs() < 0.6 && (at.y - (HALF + RADIUS)).abs() < 0.1, "{at}");
+        // At the wall: just off it, on this side.
+        let at = landing(&mut w, None, (eye, Vec3::X), 25.0, HALF).expect("room by the wall");
+        assert!(at.x < 8.0 - RADIUS + 0.01 && at.x > 7.0, "{at}");
+        // Out of reach of anything: as far as it goes, in mid-air.
+        let at = landing(&mut w, None, (eye, Vec3::new(-1.0, 0.3, 0.0).normalize()), 10.0, HALF).expect("room in the air");
+        assert!((at.distance(eye) - 10.0).abs() < 0.6, "{at}");
+    }
+
+    #[test]
+    fn the_rope_holds_swings_and_reels_in() {
+        // Hanging 5 m under a hook, going sideways: it swings round, never
+        // further out than the rope.
+        let anchor = Vec3::new(0.0, 10.0, 0.0);
+        let mut rope = Rope { anchor, length: 5.0, reel: 0.0, taut: false, pull: Vec3::ZERO };
+        let (mut pos, mut vel, dt) = (Vec3::new(0.0, 5.0, 0.0), Vec3::new(6.0, 0.0, 0.0), 1.0 / 60.0);
+        let mut highest = pos.y;
+        for _ in 0..120 {
+            vel.y -= GRAVITY * dt;
+            rope.hold(pos, &mut vel, dt);
+            pos += vel * dt;
+            highest = highest.max(pos.y);
+            assert!(pos.distance(anchor) < 5.3, "{pos}");
+        }
+        // (6 m/s swings it up by about v²/2g.)
+        assert!(highest > 5.4 && highest < 6.2, "{highest}");
+        // Reeled in, it comes up to the hook.
+        rope.reel = 10.0;
+        for _ in 0..120 {
+            vel.y -= GRAVITY * dt;
+            rope.hold(pos, &mut vel, dt);
+            pos += vel * dt;
+        }
+        assert!(pos.distance(anchor) < crate::player::SHORTEST + 0.6, "{pos}");
+    }
+}

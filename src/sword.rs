@@ -1,0 +1,252 @@
+//! The sword. Left click swings it across in front, from one side to the
+//! other, and back again the next time; holding the button keeps it going.
+//! The blade sweeps a slanting arc out to the sword's reach, through
+//! whoever is in it: each is cut once a swing (through the head, as a
+//! headshot) and knocked on the way it goes. Crates it meets are knocked
+//! aside, and a wall stops it with a clang and sparks.
+
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions};
+
+use crate::collision::CollisionWorld;
+use crate::combat::{self, Combat, Weapon};
+use crate::effects::{EffectGizmos, Effects, Struck};
+use crate::enemies::{Creature, Hitbox, Side, Who};
+use crate::player::{AIM_HOLD, Player};
+use crate::props::Props;
+use crate::sfx::{Cry, Sfx, Sound};
+use crate::{GameState, PlayerSettings};
+
+/// A whole swing, from raising the blade to the end of the follow-through
+/// (s); the part of it in which it cuts; and the pause before the next.
+pub const SWING: f32 = 0.34;
+pub const CUT: (f32, f32) = (0.06, 0.2);
+const PAUSE: f32 = 0.05;
+/// How far either side of the crosshair the blade sweeps (radians), and how
+/// far the arc slants (high on the side it starts from).
+const ARC: f32 = 1.25;
+const SLANT: f32 = 0.4;
+/// How hard a cut throws the one cut (m/s), and knocks a crate (newton
+/// seconds).
+const THROW: f32 = 5.0;
+const KNOCK: f32 = 30.0;
+
+/// The sword in hand.
+#[derive(Resource)]
+pub struct Swing {
+    /// Since the last swing began (s).
+    pub t: f32,
+    /// Which way it went: from the right (1) or from the left (-1).
+    pub side: f32,
+    /// How far through the cut it got last frame (0 to 1).
+    done: f32,
+    /// Those cut this swing (and which segment, of a centipede).
+    struck: Vec<(Who, usize)>,
+    /// It has met a wall (and stopped there) or a crate this swing.
+    stopped: bool,
+    knocked: Vec<u32>,
+}
+
+impl Default for Swing {
+    fn default() -> Self {
+        Swing { t: 10.0, side: -1.0, done: 1.0, struck: Vec::new(), stopped: false, knocked: Vec::new() }
+    }
+}
+
+impl Swing {
+    /// Swinging just now.
+    pub fn swinging(&self) -> bool {
+        self.t < SWING
+    }
+
+    /// How far through its arc the blade is (0 to 1), `t` seconds into a
+    /// swing: still raised before the cut, all the way across after it.
+    pub fn progress(t: f32) -> f32 {
+        let u = ((t - CUT.0) / (CUT.1 - CUT.0)).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    }
+}
+
+/// Which way the blade points (from the eye, in the view's own frame:
+/// -z ahead) `u` of the way through a swing from `side`: from out to that
+/// side and high, across the middle, out to the other side and low.
+pub fn blade(side: f32, u: f32) -> Vec3 {
+    let across = side * ARC * (2.0 * u - 1.0);
+    Quat::from_rotation_z(side * SLANT) * (Quat::from_rotation_y(across) * Vec3::NEG_Z)
+}
+
+/// Which way the blade's held at rest (in the view's frame): up, ahead,
+/// leaning in a little.
+pub const REST: Vec3 = Vec3::new(-0.22, 0.72, -0.66);
+
+/// Which way the blade points in hand (in the view's frame) as `swing`
+/// goes: at rest, raised out to the side, sweeping across, and back.
+pub fn held(swing: &Swing) -> Vec3 {
+    let rest = REST.normalize();
+    let t = swing.t;
+    if !swing.swinging() {
+        return rest;
+    }
+    let ease = |x: f32| x * x * (3.0 - 2.0 * x);
+    if t < CUT.0 {
+        rest.slerp(blade(swing.side, 0.0), ease(t / CUT.0))
+    } else if t <= CUT.1 {
+        blade(swing.side, Swing::progress(t))
+    } else {
+        blade(swing.side, 1.0).slerp(rest, ease((t - CUT.1) / (SWING - CUT.1)))
+    }
+}
+
+/// A new world: back at rest.
+pub fn reset(mut swing: ResMut<Swing>) {
+    *swing = Swing::default();
+}
+
+/// Swinging the sword, and what it cuts.
+#[allow(clippy::too_many_arguments)]
+pub fn wield(
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    cursor: Single<&CursorOptions>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    mut player: ResMut<Player>,
+    (mut combat, mut swing): (ResMut<Combat>, ResMut<Swing>),
+    mut world: ResMut<CollisionWorld>,
+    mut cubes: ResMut<Props>,
+    mut effects: ResMut<Effects>,
+    mut sfx: ResMut<Sfx>,
+    mut creatures: Query<(Entity, &mut Creature)>,
+) {
+    let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
+    let s = &mut *swing;
+    s.t += dt;
+    if settings.weapon != Weapon::Sword {
+        s.t = s.t.max(SWING);
+        return;
+    }
+    // A new swing, the other way from the last.
+    let held = mouse.pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
+    if combat.trigger(game.aiming(), held) && player.seat.is_none() {
+        combat.cooldown = SWING + PAUSE;
+        combat.since_shot = 0.0;
+        player.aim_hold = AIM_HOLD;
+        (s.t, s.side, s.done, s.stopped) = (0.0, -s.side, 0.0, false);
+        s.struck.clear();
+        s.knocked.clear();
+        sfx.play(Sound::SwordSwing);
+        combat::alert(&mut creatures, player.pos);
+    }
+    if !s.swinging() || s.stopped || s.done >= 1.0 {
+        return;
+    }
+    // Sweep the blade from where it was to where it is, a few degrees at
+    // a time, so nothing slips between frames.
+    let u = Swing::progress(s.t);
+    let (eye, _) = player.sight();
+    let look = player.look_rotation();
+    let reach = settings.sword_reach;
+    let mut boxes = Vec::new();
+    for (entity, c) in &creatures {
+        if c.brain.alive() {
+            c.brain.hitboxes(Who::Creature(entity), &mut boxes);
+        }
+    }
+    let harmed: Vec<Hitbox> = boxes.into_iter().filter(|h| Side::Ally.harms(h.side)).collect();
+    let steps = ((u - s.done) / 0.04).ceil().max(1.0) as usize;
+    for k in 1..=steps {
+        let at = s.done + (u - s.done) * k as f32 / steps as f32;
+        let dir = look * blade(s.side, at);
+        // Which way the blade's moving there: across, towards the other side.
+        let sweep = (look * blade(s.side, (at + 0.02).min(1.0)) - look * blade(s.side, (at - 0.02).max(0.0))).normalize_or(dir);
+        let wall = world.ray(eye, eye + dir * reach);
+        let short = wall.map_or(reach, |w| w.t * reach);
+        for h in &harmed {
+            let Some(d) = h.along(eye, eye + dir * short) else { continue };
+            if s.struck.contains(&(h.who, h.part)) {
+                continue;
+            }
+            s.struck.push((h.who, h.part));
+            let Who::Creature(entity) = h.who else { continue };
+            let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
+            let times = c.brain.head_hit(h.part, eye, dir, settings.headshot);
+            if times > 1.0 {
+                sfx.play(Sound::Headshot);
+            }
+            if c.brain.wound(h.part, settings.sword_damage * times, Who::Player) {
+                combat.kills += 1;
+            }
+            let flat = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
+            c.brain.body.vel += (sweep * 0.6 + flat).normalize_or(flat) * THROW;
+            sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
+            sfx.at(Sound::SwordHit, eye + dir * d);
+            effects.impact(eye + dir * d, -dir, sweep, Struck::Creature(h.side), false);
+        }
+        let Some(hit) = wall else { continue };
+        let point = eye + dir * short;
+        let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+        match hit.body.filter(|b| (*b as usize) < cubes.count()) {
+            // A crate: knocked aside, and the blade goes on.
+            Some(body) => {
+                if !s.knocked.contains(&body) {
+                    s.knocked.push(body);
+                    cubes.kick(body, point, (sweep + dir * 0.3) * KNOCK);
+                    sfx.at(Sound::Thud, point);
+                }
+            }
+            // A wall (or a vehicle): it stops there.
+            None => {
+                effects.impact(point, normal, sweep, Struck::Wall, false);
+                sfx.at(Sound::SwordClang, point);
+                s.stopped = true;
+                break;
+            }
+        }
+    }
+    s.done = u;
+}
+
+/// The blade's edge through the air: a fading streak along where its tip
+/// has been this swing.
+pub fn trail(mut gizmos: Gizmos<EffectGizmos>, game: Res<GameState>, settings: Res<PlayerSettings>, swing: Res<Swing>, player: Res<Player>) {
+    if !game.playing() || settings.weapon != Weapon::Sword || !swing.swinging() || player.third_person {
+        return;
+    }
+    let u = Swing::progress(swing.t);
+    let fade = 1.0 - ((swing.t - CUT.1) / (SWING - CUT.1)).clamp(0.0, 1.0);
+    if u <= 0.0 || fade <= 0.0 {
+        return;
+    }
+    let (eye, _) = player.sight();
+    let look = player.look_rotation();
+    // Close to the eye, as the blade is seen held: the streak's where its
+    // edge goes across the view.
+    let from = (u - 0.45).max(0.0);
+    let n = 10;
+    let point = |k: usize, r: f32| eye + look * (blade(swing.side, from + (u - from) * k as f32 / n as f32) * r);
+    for k in 0..n {
+        let alpha = fade * 0.45 * (k + 1) as f32 / n as f32;
+        for r in [0.55, 0.62, 0.7] {
+            gizmos.line(point(k, r), point(k + 1, r), Color::srgba(1.0, 1.0, 1.0, alpha));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swings_go_from_one_side_across_to_the_other() {
+        // Before the cut it's held out to the side it swings from, high;
+        // through the middle on the way; out the other side, low, after.
+        for side in [1.0f32, -1.0] {
+            let (start, middle, end) = (blade(side, 0.0), blade(side, 0.5), blade(side, 1.0));
+            assert!(start.x * side > 0.8 && start.y > 0.2, "{side}: {start}");
+            assert!(middle.distance(Vec3::NEG_Z) < 1e-4, "{side}: {middle}");
+            assert!(end.x * side < -0.8 && end.y < -0.2, "{side}: {end}");
+        }
+        assert_eq!((Swing::progress(0.0), Swing::progress(SWING)), (0.0, 1.0));
+        assert!(Swing::progress((CUT.0 + CUT.1) * 0.5) > 0.4 && Swing::progress((CUT.0 + CUT.1) * 0.5) < 0.6);
+    }
+}

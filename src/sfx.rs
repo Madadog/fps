@@ -95,8 +95,20 @@ sounds! {
     GravityPunt = "gravity_punt" @ 0.75,
     GravityFreeze = "gravity_freeze" @ 0.5,
     Ricochet = "ricochet" @ 0.3,
+    Headshot = "headshot" @ 0.45,
+    SwordSwing = "sword_swing" @ 0.5,
+    SwordHit = "sword_hit" @ 0.55,
+    SwordClang = "sword_clang" @ 0.5,
+    BowDraw = "bow_draw" @ 0.4,
+    BowLoose = "bow_loose" @ 0.6,
+    // The tools.
+    GrappleFire = "grapple_fire" @ 0.5,
+    GrappleHook = "grapple_hook" @ 0.55,
+    Blink = "blink" @ 0.5,
+    GliderOpen = "glider_open" @ 0.5,
     // Creatures (their cries apart).
     Punch = "punch" @ 0.6,
+    WindUp = "wind_up" @ 0.45,
     Stomp = "stomp" @ 0.8,
     Fuse = "bomber_fuse" @ 0.7,
     Spit = "spitter_spit" @ 0.7,
@@ -129,6 +141,7 @@ sounds! {
     Rotor = "rotor" @ 0.7,
     BoardHum = "board_hum" @ 0.3,
     GravityHum = "gravity_hum" @ 0.3,
+    Wind = "wind" @ 0.5,
 }
 
 /// A creature's cry: as it spots someone, or as it's hurt.
@@ -347,6 +360,7 @@ enum Loop {
     Rotor,
     Board,
     Gravity,
+    Wind,
 }
 
 /// Footsteps: how far the player has walked since the last one.
@@ -388,6 +402,7 @@ fn load(mut commands: Commands, server: Res<AssetServer>) {
         (Loop::Rotor, Sound::Rotor),
         (Loop::Board, Sound::BoardHum),
         (Loop::Gravity, Sound::GravityHum),
+        (Loop::Wind, Sound::Wind),
     ] {
         let settings = PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)).paused();
         commands.spawn((kind, AudioPlayer(handles[sound as usize].clone()), settings));
@@ -541,6 +556,14 @@ fn loops(
                 (if on { 0.5 + 0.5 * (speed / settings.board_speed.max(1.0)).min(1.5) } else { 0.0 }, 0.8 + 0.035 * speed.min(25.0))
             }
             Loop::Gravity => (if grip.holding() { 1.0 } else { 0.0 }, 1.0 + 0.3 * grip.strain()),
+            // The air rushing by: gliding, or going fast through the air
+            // (falling, flung, swinging on a rope).
+            Loop::Wind => {
+                let speed = player.vel.length();
+                let aloft = player.mode == MoveMode::Walk && !player.grounded && player.seat.is_none() && !player.swimming;
+                let from = if player.gliding() { 4.0 } else { 12.0 };
+                (if aloft { ((speed - from) / 20.0).clamp(0.0, 1.0) } else { 0.0 }, 0.7 + 0.015 * speed.min(50.0))
+            }
         };
         let volume = if playing { volume } else { 0.0 };
         if volume <= 0.001 {
@@ -555,6 +578,7 @@ fn loops(
             Loop::Rotor => Sound::Rotor,
             Loop::Board => Sound::BoardHum,
             Loop::Gravity => Sound::GravityHum,
+            Loop::Wind => Sound::Wind,
         };
         sink.set_volume(Volume::Linear(volume * sound.volume()));
         sink.set_speed(speed.clamp(0.3, 3.0));

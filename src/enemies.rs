@@ -23,7 +23,14 @@
 //!
 //! Walkers, flies and ghosts may carry a weapon (a gun of some kind,
 //! javelins, energy balls, rockets or grenades), and keep their distance to
-//! use it; otherwise all hit in melee (centipedes bite).
+//! use it; otherwise all hit in melee (centipedes bite). A blow is wound up
+//! first, for all to see and hear ([`Brain::melee`]): started as what it's
+//! after comes into reach, or is about to (so running at or past one is no
+//! way through), it falls on whoever's in reach in front of it when it
+//! does; stepping back or aside in time dodges it.
+//!
+//! A shot (or a cut, or an arrow) through one's head does more
+//! ([`Brain::headshot`]).
 //!
 //! Enemies go after the player and the allies, allies after the enemies;
 //! with none about, allies keep near the player. No one hurts their own side,
@@ -138,6 +145,9 @@ const CHARGE: (f32, f32, f32) = (11.0, 2.4, 0.5);
 const RAM: (f32, f32) = (35.0, 13.0);
 const STUN: f32 = 1.8;
 const CHARGE_REST: f32 = 2.5;
+/// A blow, as it falls, reaches this much further than the reach it's
+/// wound up from (m): the step into it.
+const LUNGE_REACH: f32 = 0.45;
 /// Bombers light their fuse this near what they're after (m); it burns this
 /// long (s); the blast reaches this far (m), hurts this much at its middle
 /// and throws what's there this fast (m/s).
@@ -166,7 +176,7 @@ const IN_SHELL: (f32, f32) = (4.0, 7.0);
 /// In its shell, a turtle takes this share of the hurt.
 const SHELL: f32 = 0.1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Species {
     Walker = 0,
     Fly = 1,
@@ -282,6 +292,28 @@ impl Species {
             Species::Centipede | Species::Hopper => 1.2,
             Species::Brute => 1.7,
             _ => 1.0,
+        }
+    }
+
+    /// How long it takes to wind up a blow (s): the warning there is.
+    pub fn wind_up(self) -> f32 {
+        match self {
+            Species::Walker => 0.42,
+            Species::Fly => 0.3,
+            Species::Centipede | Species::Ghost => 0.35,
+            Species::Brute => 0.55,
+            Species::Statue => 0.25,
+            _ => 0.4,
+        }
+    }
+
+    /// How hard it steps (or darts) into a blow as it falls (m/s).
+    fn lunge(self) -> f32 {
+        match self {
+            Species::Fly => 6.0,
+            Species::Statue => 5.0,
+            Species::Brute => 3.0,
+            _ => 4.5,
         }
     }
 
@@ -408,6 +440,25 @@ impl Species {
     /// from the front.
     pub fn side_on(self) -> bool {
         !self.fights()
+    }
+
+    /// Where its head is, from its body's middle in its own frame (facing
+    /// -z), and how big it is (m): where a hit counts as a headshot. None
+    /// for those that are all head (flies) or have none to speak of
+    /// (bombers, pigeons); a centipede's is its first segment.
+    pub fn head(self) -> Option<(Vec3, f32)> {
+        let up = |x: f32, y: f32, z: f32| Vec3::new(x, y - (HALF + RADIUS), z);
+        match self {
+            Species::Walker => Some((Vec3::new(0.0, 0.53, 0.0), 0.3)),
+            Species::Ghost => Some((Vec3::new(0.0, 0.32, 0.0), 0.32)),
+            Species::Brute => Some((up(0.0, 2.1, -0.12), 0.27)),
+            Species::Spitter => Some((up(0.0, 0.85, 0.0), 0.27)),
+            Species::Hopper => Some((up(0.0, 0.62, -0.12), 0.2)),
+            Species::Statue => Some((up(0.0, 1.67, 0.0), 0.23)),
+            Species::Turtle => Some((up(0.0, 0.23, -0.44), 0.11)),
+            Species::Sheep => Some((up(0.0, 0.74, -0.62), 0.16)),
+            Species::Fly | Species::Centipede | Species::Bomber | Species::Pigeon => None,
+        }
     }
 
     /// What of it can be hit, given its body's middle `p` (off the ground:
@@ -652,6 +703,8 @@ pub struct Pilot {
 pub struct Outcome {
     /// Just noticed someone to go after.
     pub spotted: bool,
+    /// A blow fell just now (whether it hit anyone or not).
+    pub swung: bool,
     pub attack: Option<Attack>,
     /// A noise it made.
     pub sound: Option<Sound>,
@@ -865,6 +918,8 @@ pub struct Brain {
     /// Armed: what it's aiming at, and since it last fired or threw.
     pub aim: Option<Vec3>,
     pub since_attack: f32,
+    /// A blow being wound up: how long until it falls (s).
+    pub blow: Option<f32>,
     /// A centipede's body, the head first, and where the head has been
     /// (latest first) for the rest to follow.
     pub segments: Vec<Segment>,
@@ -939,6 +994,7 @@ impl Brain {
             focus: None,
             aim: None,
             since_attack: 10.0,
+            blow: None,
             segments: Vec::new(),
             trail: VecDeque::new(),
             up: Vec3::Y,
@@ -1263,6 +1319,31 @@ impl Brain {
         out.push(Hitbox { who, part: 0, side, a, b, r });
     }
 
+    /// A shot from `from` along `dir` that hit it (segment `part`, of a
+    /// centipede) went through its head ([`Species::head`]; a turtle's
+    /// isn't out in its shell).
+    pub fn headshot(&self, part: usize, from: Vec3, dir: Vec3) -> bool {
+        if self.species == Species::Centipede {
+            return part == 0;
+        }
+        let Some((at, r)) = self.species.head().filter(|_| !matches!(self.act, Act::Shell(_))) else { return false };
+        let head = self.body.pos + Quat::from_rotation_y(self.body.yaw) * at;
+        let to = head - from;
+        let along = to.dot(dir);
+        along > 0.0 && (to - dir * along).length_squared() <= r * r
+    }
+
+    /// How much more a hit does for being a headshot (`times` as much), as
+    /// [`Brain::headshot`] has it.
+    pub fn head_hit(&self, part: usize, from: Vec3, dir: Vec3, times: f32) -> f32 {
+        if self.headshot(part, from, dir) { times } else { 1.0 }
+    }
+
+    /// How far through winding up a blow it is (0 to 1; none: 0).
+    pub fn winding(&self) -> f32 {
+        self.blow.map_or(0.0, |left| (1.0 - left / self.species.wind_up()).clamp(0.0, 1.0))
+    }
+
     /// Enemies' blows hurt as hard as the settings say; allies' as they are.
     fn strength(&self, cfg: &EnemySettings) -> f32 {
         if self.side.against_player() { cfg.strength } else { 1.0 }
@@ -1313,6 +1394,7 @@ impl Brain {
     pub fn think(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, dt: f32) -> Outcome {
         let mut out = Outcome::default();
         if self.dead {
+            self.blow = None;
             self.dying -= dt;
             // A bomber killed goes off all the same.
             if self.species == Species::Bomber && !self.burst {
@@ -1367,6 +1449,9 @@ impl Brain {
         if self.hunting() && quarry.is_none() {
             self.calm();
             self.look = 0.0;
+        }
+        if quarry.is_none() || self.armed() || !matches!(self.act, Act::Usual | Act::Stone) {
+            self.blow = None;
         }
         self.focus = quarry.map(|q| q.head);
         match self.species {
@@ -1687,7 +1772,7 @@ impl Brain {
             Weapon::Rail => RAIL.3,
             Weapon::Rocket => ROCKET.3,
             Weapon::Grenade => GRENADE.3,
-            Weapon::Empty | Weapon::Gravity => 0.0,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Bow => 0.0,
         };
         let shooting = hunting && self.sees && to.length() < range;
         // Ghosts keep their distance from what they're after while they see it.
@@ -1776,16 +1861,8 @@ impl Brain {
                     self.cooldown = self.cooldown.max(DRAW);
                 }
             }
-            Some(q) if close => {
-                if self.cooldown <= 0.0 && s.world.clear(self.body.pos, q.pos) {
-                    self.cooldown = self.species.cooldown();
-                    self.since_attack = 0.0;
-                    let (damage, push) = (self.species.damage() * self.strength(cfg), Vec3::new(to.x, 0.0, to.z));
-                    out.attack = Some(Attack::Melee { who: q.who, damage, push: push.normalize_or_zero() });
-                }
-            }
-            // A moment's wind-up after arriving, to give a chance to react.
-            _ => self.cooldown = self.cooldown.max(0.4),
+            Some(q) => self.melee(s, &q, cfg, dt, out),
+            None => {}
         }
         // Energy balls out: called back once it has none left to throw, or
         // nothing to throw them at (and not again straight away).
@@ -1882,6 +1959,66 @@ impl Brain {
         s.targets.iter().filter(fair).find(near).copied()
     }
 
+    /// Melee, choreographed. Going after `q`, up close or about to be
+    /// (where the two will be once a blow's wound up, as they're going), it
+    /// winds one up: that shows, and is heard. Then it falls on whoever it
+    /// goes for that's within reach in front of it just then, `q` or not,
+    /// as it steps into it. A step back or aside in time dodges it; running
+    /// past it doesn't, nor does coming at it.
+    fn melee(&mut self, s: &mut Senses, q: &Target, cfg: &EnemySettings, dt: f32, out: &mut Outcome) {
+        let pos = self.body.pos;
+        if let Some(left) = self.blow {
+            let to = q.pos - pos;
+            if Vec2::new(to.x, to.z).length() > 0.3 {
+                self.body.yaw = (-to.x).atan2(-to.z);
+            }
+            if left > dt {
+                self.blow = Some(left - dt);
+                return;
+            }
+            self.blow = None;
+            self.strike(s, cfg, out);
+            return;
+        }
+        if self.cooldown > 0.0 {
+            return;
+        }
+        let wind = self.species.wind_up();
+        let reach = self.species.reach() + LUNGE_REACH;
+        let near = |d: Vec3| Vec2::new(d.x, d.z).length() < reach && d.y.abs() < 1.6;
+        let now = q.pos - pos;
+        let then = now + (q.vel - self.body.vel) * wind;
+        if (near(now) || near(then)) && s.world.clear(pos, q.pos) {
+            self.blow = Some(wind);
+            out.sound = Some(Sound::WindUp);
+        }
+    }
+
+    /// A wound-up blow falls: on the nearest it goes for within reach and
+    /// in front of it (and in sight), as it steps into the blow.
+    fn strike(&mut self, s: &mut Senses, cfg: &EnemySettings, out: &mut Outcome) {
+        let (pos, ahead) = (self.body.pos, Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z);
+        self.cooldown = self.species.cooldown();
+        self.since_attack = 0.0;
+        self.body.vel += ahead * self.species.lunge();
+        out.swung = true;
+        let reach = self.species.reach() + LUNGE_REACH;
+        let flat = |t: &Target| Vec3::new(t.pos.x - pos.x, 0.0, t.pos.z - pos.z);
+        let hit = s
+            .targets
+            .iter()
+            .filter(|t| self.side.hostile(t.side) && Some(t.who) != s.me && (t.pos.y - pos.y).abs() < 1.6)
+            .filter(|t| flat(t).length() < reach && flat(t).normalize_or(ahead).dot(ahead) > 0.2)
+            .min_by(|a, b| flat(a).length().total_cmp(&flat(b).length()))
+            .copied();
+        if let Some(t) = hit
+            && s.world.clear(pos, t.pos)
+        {
+            let damage = self.species.damage() * self.strength(cfg);
+            out.attack = Some(Attack::Melee { who: t.who, damage, push: flat(&t).normalize_or(ahead) });
+        }
+    }
+
     /// Hit `q`, right by it, if the blow's ready.
     fn punch(&mut self, world: &mut CollisionWorld, q: &Target, cfg: &EnemySettings, out: &mut Outcome) {
         let to = q.pos - self.body.pos;
@@ -1957,14 +2094,17 @@ impl Brain {
                         let to = q.pos - pos;
                         let flat = Vec2::new(to.x, to.z).length();
                         let run = self.sees && (CHARGE_FROM.0..CHARGE_FROM.1).contains(&flat) && to.y.abs() < 1.5;
-                        if run && self.cooldown <= 0.0 && s.world.clear(pos, q.pos) {
+                        if run && self.blow.is_none() && self.cooldown <= 0.0 && s.world.clear(pos, q.pos) {
                             self.act = Act::WindUp(WIND_UP);
                             None
-                        } else if flat < Species::Brute.reach() && to.y.abs() < 1.8 {
-                            self.punch(s.world, &q, cfg, out);
-                            None
                         } else {
-                            self.chase(s, &q, self.sees, flat)
+                            self.melee(s, &q, cfg, dt, out);
+                            if flat < Species::Brute.reach() * 0.75 && to.y.abs() < 1.8 {
+                                self.body.yaw = (-to.x).atan2(-to.z);
+                                None
+                            } else {
+                                self.chase(s, &q, self.sees, flat)
+                            }
                         }
                     }
                     None => self.idle_goal(s, rng),
@@ -2138,8 +2278,9 @@ impl Brain {
                 let flat = Vec2::new(to.x, to.z).length();
                 // Reaching for it, close to.
                 self.pose = if to.length() < 7.0 { 1.0 } else { 0.0 };
-                if flat < Species::Statue.reach() && to.y.abs() < 1.6 {
-                    self.punch(s.world, &q, cfg, out);
+                self.melee(s, &q, cfg, dt, out);
+                if flat < Species::Statue.reach() * 0.75 && to.y.abs() < 1.6 {
+                    self.body.yaw = (-to.x).atan2(-to.z);
                     None
                 } else {
                     self.chase(s, &q, self.sees, flat)
@@ -2352,7 +2493,7 @@ impl Brain {
                 let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * BALL_SPEED;
                 (Attack::Ball { from, vel, damage: BALL_DAMAGE * strength }, BALL_PERIOD)
             }
-            Weapon::Empty | Weapon::Gravity => return None,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Bow => return None,
         };
         self.cooldown = period * rand(rng, 0.85, 1.15);
         self.since_attack = 0.0;
@@ -3040,6 +3181,10 @@ fn think(
             }
             attacks.0.push((entity, c.brain.side, attack));
         }
+        // (A blow that hit nothing swings all the same.)
+        if out.swung {
+            c.swing = 0.35;
+        }
         // Flies buzz while they can be heard (a little farther once they
         // are), change their tune when they start or stop hunting, and go
         // quiet when they die.
@@ -3109,7 +3254,7 @@ fn attack(
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Props>,
-    settings: Res<EnemySettings>,
+    (settings, player_settings): (Res<EnemySettings>, Res<PlayerSettings>),
     (look, energy_assets, shell_assets): (Option<Res<JavelinLook>>, Option<Res<EnergyAssets>>, Option<Res<ShellAssets>>),
     (mut blasts, mut sfx, mut rng): (ResMut<Blasts>, ResMut<Sfx>, ResMut<CreatureRng>),
     mut balls: Query<&mut Ball>,
@@ -3147,16 +3292,21 @@ fn attack(
                 };
                 sfx.cue(sound, Some(from), 0.9, 1.0);
                 let by_side = (side, Who::Creature(by));
+                // (Through a creature's head, it does more.)
+                let head = |h: &Hitbox, dir: Vec3| match h.who {
+                    Who::Creature(e) => creatures.get(e).map_or(1.0, |(_, c)| c.brain.head_hit(h.part, from, dir, player_settings.headshot)),
+                    Who::Player => 1.0,
+                };
                 for _ in 0..pellets {
                     let dir = combat::scatter(dir, spread, &mut rng.0);
                     if weapon == Weapon::Rail {
                         let (end, through) = combat::shoot_through(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
                         effects.beam(from, end);
-                        hits.extend(through.into_iter().map(|h| ((h.who, h.part), damage, by, Vec3::ZERO)));
+                        hits.extend(through.into_iter().map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO)));
                     } else {
                         let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
                         effects.tracer(from, end);
-                        hits.extend(hit.map(|h| ((h.who, h.part), damage, by, Vec3::ZERO)));
+                        hits.extend(hit.map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO)));
                     }
                 }
             }
@@ -3418,13 +3568,19 @@ fn animate(
                 c.flip = across < 0.0;
             }
         }
-        tf.scale = Vec3::new(if c.flip { -size } else { size }, size, size);
-        tf.translation.y = species.lift()
-            + match species {
-                // Ghosts float.
-                Species::Ghost => 0.06 * (2.2 * c.anim).sin(),
-                _ => 0.0,
-            };
+        // Winding up a blow: drawing itself up, shaking as it's about to
+        // fall; the blow: lunging at it, squashed.
+        let (wind, blow) = (b.winding(), (c.swing / 0.35).clamp(0.0, 1.0));
+        let shake = if wind > 0.6 { 0.03 * (60.0 * c.anim).sin() } else { 0.0 };
+        let stretch = Vec2::new(1.0 - 0.1 * wind + 0.14 * blow + shake, 1.0 + 0.18 * wind - 0.12 * blow);
+        tf.scale = Vec3::new(if c.flip { -size } else { size } * stretch.x, size * stretch.y, size);
+        let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z;
+        let float = match species {
+            // Ghosts float.
+            Species::Ghost => 0.06 * (2.2 * c.anim).sin(),
+            _ => 0.0,
+        };
+        tf.translation = ahead * (0.3 * blow) + Vec3::Y * (species.lift() + float + species.size() * 0.09 * (stretch.y - 1.0));
     }
 }
 
@@ -3482,6 +3638,85 @@ mod tests {
 
     fn melee(out: &Outcome) -> bool {
         matches!(out.attack, Some(Attack::Melee { .. }))
+    }
+
+    #[test]
+    fn shots_through_the_head_are_headshots() {
+        let mut rng = Rng::new(1);
+        let eye = Vec3::new(0.0, 1.45, 0.0);
+        let aim = |at: Vec3| (at - eye).normalize();
+        // A walker 5 m off: its head, not its chest (nor just past its head).
+        let walker = Brain::new(Species::Walker, Vec3::new(0.0, HALF + RADIUS, -5.0), 1.0, &mut rng);
+        let middle = walker.body.pos;
+        assert!(walker.headshot(0, eye, aim(middle + Vec3::Y * 0.55)));
+        assert!(!walker.headshot(0, eye, aim(middle - Vec3::Y * 0.25)));
+        assert!(!walker.headshot(0, eye, aim(middle + Vec3::new(0.5, 0.55, 0.0))));
+        assert_eq!(walker.head_hit(0, eye, aim(middle + Vec3::Y * 0.55), 1.5), 1.5);
+        assert_eq!(walker.head_hit(0, eye, aim(middle), 1.5), 1.0);
+        // Nor from behind the shooter.
+        assert!(!walker.headshot(0, eye, -aim(middle + Vec3::Y * 0.55)));
+        // A turtle's head is out in front, but not in its shell.
+        let mut turtle = Brain::new(Species::Turtle, Vec3::new(0.0, HALF + RADIUS, -5.0), 1.0, &mut rng);
+        turtle.body.yaw = 0.0;
+        let head = turtle.body.pos + Vec3::new(0.0, -0.62, -0.44);
+        assert!(turtle.headshot(0, eye, aim(head)));
+        turtle.act = Act::Shell(5.0);
+        assert!(!turtle.headshot(0, eye, aim(head)));
+        // A centipede's is its first segment, whatever the line.
+        let centipede = Brain::new(Species::Centipede, Vec3::new(0.0, HALF + RADIUS, -5.0), 1.0, &mut rng);
+        assert!(centipede.headshot(0, eye, Vec3::X) && !centipede.headshot(3, eye, aim(middle)));
+    }
+
+    /// A walker in the middle of `a` after the player, who comes from the
+    /// middle of `b` at `speed` and stops `short` of it; once the walker
+    /// starts winding up, the player goes back the way they came at
+    /// `back` (none: stays). How far apart they were when it began winding
+    /// up, and whether it hit them.
+    fn come_at_a_walker(back: Option<f32>, speed: f32, short: f32) -> (Option<f32>, bool) {
+        let (current, mut world) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(9);
+        let (a, b, _) = neighbours(&current, true)[0];
+        let mut walker = Brain::new(Species::Walker, standing(&current, a).pos, 1.0, &mut rng);
+        walker.alert(Who::Player);
+        let mut player = standing(&current, b);
+        let way = Vec3::new(walker.body.pos.x - player.pos.x, 0.0, walker.body.pos.z - player.pos.z).normalize();
+        let (mut began, mut retreating) = (None, false);
+        for _ in 0..(3.0 / DT) as usize {
+            let gap = Vec2::new(walker.body.pos.x - player.pos.x, walker.body.pos.z - player.pos.z).length();
+            player.vel = match (retreating, back) {
+                (true, Some(back)) => -way * back,
+                _ if gap > short => way * speed,
+                _ => Vec3::ZERO,
+            };
+            player.pos += player.vel * DT;
+            let mut senses = Senses::new(&mut world, &current, &player, Some(b));
+            let out = walker.think(&mut senses, &cfg, &mut rng, DT);
+            if walker.blow.is_some() && began.is_none() {
+                began = Some(gap);
+                retreating = true;
+            }
+            if melee(&out) {
+                return (began, true);
+            }
+            if out.swung {
+                return (began, false);
+            }
+        }
+        (began, false)
+    }
+
+    #[test]
+    fn blows_are_wound_up_ahead_and_fall_on_whoever_is_there() {
+        let reach = Species::Walker.reach();
+        // Sprinting at it: it winds up before they're in reach, and the blow
+        // lands as they get there.
+        let (began, hit) = come_at_a_walker(None, 9.0, 0.6);
+        assert!(began.is_some_and(|gap| gap > reach + 1.0) && hit, "wound up {began:?} away, hit {hit}");
+        // Walking up to it and stepping straight back as it winds up: the
+        // blow falls on no one.
+        let (began, hit) = come_at_a_walker(Some(6.0), 2.0, 1.0);
+        assert!(began.is_some() && !hit, "wound up {began:?} away, hit {hit}");
     }
 
     /// Run `brain` against a player standing in `player_cell` for up to

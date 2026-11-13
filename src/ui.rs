@@ -459,10 +459,10 @@ fn hud(
                         egui::RichText::new(
                             "WASD move · mouse look · Shift sprint\n\
                              Space jump / up · Ctrl or C walk slowly / down (fly, swimming)\n\
-                             Surfboard on: Ctrl rides it · jump twice to dash\n\
+                             Surfboard on: Ctrl rides it · jump twice to dash · Hang glider on: G opens / folds it\n\
                              F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs\n\
-                             1-9, 0 or scroll: weapon · left click shoot / throw · right click: ride the javelin,\n\
-                             call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it)\n\
+                             1-9, 0, -, = or scroll: weapon · left click shoot / throw / swing / draw · right click: ride the javelin,\n\
+                             call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool\n\
                              Q spawn menu · Z undo spawn / joint · E pick up / put down, get in / out of a vehicle · P drive a creature\n\
                              M 3D models · R new world · Esc menu · F1 hide help",
                         )
@@ -538,7 +538,7 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
             let of = |keep: fn(&Spawnable) -> bool| Spawnable::ALL.into_iter().filter(keep).collect::<Vec<_>>();
             if s.physics_page {
                 pick(ui, "Shapes", &of(|k| matches!(k, Spawnable::Prop(_) | Spawnable::Cube)));
-                pick(ui, "Joints (pick one, then right click two things)", &of(|k| k.tool()));
+                pick(ui, "Joints (pick one, then right click two things)", &of(|k| matches!(k, Spawnable::Joint(_) | Spawnable::Unjoin)));
             } else {
                 pick(ui, "Things", &[Spawnable::Cube]);
                 pick(ui, "Creatures", &of(|k| k.species().is_some_and(|s| s.fights())));
@@ -546,7 +546,7 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                 pick(ui, "Vehicles", &of(|k| k.vehicle().is_some()));
                 pick(ui, "Weapons", &of(|k| matches!(k.loot(), Some(Loot::Weapon(_)))));
                 pick(ui, "Ammunition and health", &of(|k| k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_)))));
-                pick(ui, "Tools (pick one, then right click)", &[Spawnable::Possess]);
+                pick(ui, "Tools (pick one, then right click)", &[Spawnable::Possess, Spawnable::Grapple, Spawnable::Blink]);
             }
             ui.add_space(4.0);
             let shown = s.hover.unwrap_or(s.chosen);
@@ -615,7 +615,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings) {
         egui::ComboBox::from_id_salt("carrying").selected_text(if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() }).show_ui(
             ui,
             |ui| {
-                for w in Weapon::ALL.into_iter().filter(|w| *w != Weapon::Gravity) {
+                for w in Weapon::ALL.into_iter().filter(|w| !matches!(w, Weapon::Gravity | Weapon::Sword | Weapon::Bow)) {
                     ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
                 }
             },
@@ -917,8 +917,9 @@ fn maze_settings(ui: &mut egui::Ui, s: &mut MazeSettings) {
     ui.end_row();
 }
 
-/// How the game plays: the player, the weapons, the third-person body, the
-/// surfboard and the enemies.
+/// How the game plays: the player, the weapons, the third-person body,
+/// getting about (the surfboard, the hang glider, the tools) and the
+/// creatures.
 fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings, third_person: &mut bool, models: &mut bool) {
     ui.horizontal(|ui| {
         switch(ui, models);
@@ -927,10 +928,6 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
     ui.horizontal(|ui| {
         switch(ui, third_person);
         ui.label("Third person: steer your body from behind (V)");
-    });
-    ui.horizontal(|ui| {
-        switch(ui, &mut p.surfboard);
-        ui.label("Surfboard: hold Ctrl to ride it; jump twice to dash");
     });
 
     ui.add_space(4.0);
@@ -1025,6 +1022,9 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "", |ui| {
                 ui.checkbox(&mut p.unlimited_ammo, "Never runs out");
             });
+            row(ui, "Headshots", |ui| {
+                ui.add(egui::Slider::new(&mut p.headshot, 1.0..=5.0).suffix("×").text("the damage, through a creature's head"));
+            });
             row(ui, "Boxes", |ui| {
                 ui.add(egui::Slider::new(&mut p.pickups, 0..=100).text("of it and of health, in the next world"));
             });
@@ -1054,7 +1054,7 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
                 ui.add(egui::Slider::new(&mut p.ride_accel, -40.0..=40.0).suffix(" m/s²").text("below 0 slows"));
             });
             row(ui, "", |ui| {
-                ui.checkbox(&mut p.javelin_guide, "Show where it will fly");
+                ui.checkbox(&mut p.javelin_guide, "Show where it (or a drawn arrow) will fly");
             });
             ui.label(egui::RichText::new("Energy balls").strong());
             ui.end_row();
@@ -1082,6 +1082,9 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Railgun", |ui| {
                 ui.add(egui::Slider::new(&mut p.rail_damage, 20.0..=500.0).text("for each one in line"));
             });
+            row(ui, "Railgun kick", |ui| {
+                ui.add(egui::Slider::new(&mut p.rail_kick, 0.0..=30.0).suffix(" m/s").text("shoves you back (0: none)"));
+            });
             ui.label(egui::RichText::new("Rockets and grenades").strong());
             ui.end_row();
             row(ui, "Rocket", |ui| {
@@ -1095,6 +1098,25 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             });
             row(ui, "Your own", |ui| {
                 ui.add(egui::Slider::new(&mut p.self_damage, 0.0..=1.0).text("of the hurt, to you").fixed_decimals(2));
+            });
+            ui.label(egui::RichText::new("Sword").strong());
+            ui.end_row();
+            row(ui, "Damage", |ui| {
+                ui.add(egui::Slider::new(&mut p.sword_damage, 5.0..=300.0).text("for each one cut"));
+            });
+            row(ui, "Reach", |ui| {
+                ui.add(egui::Slider::new(&mut p.sword_reach, 1.2..=5.0).suffix(" m"));
+            });
+            ui.label(egui::RichText::new("Bow").strong());
+            ui.end_row();
+            row(ui, "Arrow speed", |ui| {
+                ui.add(egui::Slider::new(&mut p.bow_speed, 15.0..=150.0).suffix(" m/s").text("drawn all the way"));
+            });
+            row(ui, "Damage", |ui| {
+                ui.add(egui::Slider::new(&mut p.bow_damage, 5.0..=400.0).text("drawn all the way"));
+            });
+            row(ui, "Draw time", |ui| {
+                ui.add(egui::Slider::new(&mut p.bow_draw, 0.1..=3.0).suffix(" s").text("to draw it all the way"));
             });
             ui.label(egui::RichText::new("Gravity gun").strong());
             ui.end_row();
@@ -1205,7 +1227,17 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             .weak(),
         );
     });
-    egui::CollapsingHeader::new("Surfboard").default_open(false).show(ui, |ui| {
+    egui::CollapsingHeader::new("Mobility").default_open(false).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.surfboard);
+            ui.label("Surfboard: hold Ctrl to ride it; jump twice to dash");
+        });
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.glider);
+            ui.label("Hang glider: G opens it (and folds it); off the ground, it flies");
+        });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Surfboard").strong());
         egui::Grid::new("surfboard").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             row(ui, "Hover height", |ui| {
                 ui.add(egui::Slider::new(&mut p.hover_height, 0.1..=2.0).suffix(" m"));
@@ -1248,6 +1280,42 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             .small()
             .weak(),
         );
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Hang glider").strong());
+        egui::Grid::new("glider").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Glide ratio", |ui| {
+                ui.add(egui::Slider::new(&mut p.glide_ratio, 5.0..=20.0).suffix(" : 1").text("metres on for each one down, at best"));
+            });
+            row(ui, "Wing", |ui| {
+                ui.add(egui::Slider::new(&mut p.wing_area, 6.0..=30.0).suffix(" m²").text("bigger flies slower").logarithmic(true));
+            });
+            row(ui, "Bank", |ui| {
+                ui.add(egui::Slider::new(&mut p.bank, 10.0..=70.0).suffix("°").text("at most, turning"));
+            });
+        });
+        ui.label(
+            egui::RichText::new(
+                "It flies where you look: it banks to turn that way (A and D bank it further), and looking at the \
+                 horizon is its best glide. Look down to dive and pick up speed, up to climb on what speed you \
+                 have: too slow, or the nose too high, and it stalls. W noses it down, S up. Run off a drop with it \
+                 open to take off; it can't lift you off the flat.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Grappling hook and blink (spawn menu tools)").strong());
+        egui::Grid::new("tools").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Hook reach", |ui| {
+                ui.add(egui::Slider::new(&mut p.grapple_reach, 10.0..=200.0).suffix(" m").logarithmic(true));
+            });
+            row(ui, "Reel speed", |ui| {
+                ui.add(egui::Slider::new(&mut p.reel_speed, 0.0..=40.0).suffix(" m/s").text("0: just hang on, and swing"));
+            });
+            row(ui, "Blink reach", |ui| {
+                ui.add(egui::Slider::new(&mut p.blink_reach, 5.0..=100.0).suffix(" m").logarithmic(true));
+            });
+        });
     });
     egui::CollapsingHeader::new("Creatures").default_open(false).show(ui, |ui| {
         egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {

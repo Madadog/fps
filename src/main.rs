@@ -2,6 +2,7 @@
 //! polyhedra (3D), plus procedural worlds (floating islands, terrain,
 //! cities), explored in first or third person.
 
+mod bow;
 mod build;
 mod collision;
 mod combat;
@@ -28,7 +29,9 @@ mod props;
 mod sfx;
 mod sky;
 mod spawn;
+mod sword;
 mod textures;
+mod tools;
 mod ui;
 mod vehicles;
 
@@ -76,7 +79,7 @@ fn main() {
             vehicles::VehiclePlugin,
         ))
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
-        .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin))
+        .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
         .add_plugins(sky::SkyPlugin)
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
@@ -265,6 +268,20 @@ pub struct PlayerSettings {
     pub grenade_damage: f32,
     pub blast_push: f32,
     pub self_damage: f32,
+    /// How many times as much a shot (or a cut) through a creature's head
+    /// hurts.
+    pub headshot: f32,
+    /// The railgun's kick: how fast each shot shoves the player back (m/s).
+    pub rail_kick: f32,
+    /// The sword: how much a swing hurts each one it cuts, and how far it
+    /// reaches from the eye (m).
+    pub sword_damage: f32,
+    pub sword_reach: f32,
+    /// The bow: how fast an arrow flies at full draw (m/s), how much it
+    /// hurts then, and how long drawing it all the way takes (s).
+    pub bow_speed: f32,
+    pub bow_damage: f32,
+    pub bow_draw: f32,
     /// Ammunition never runs out; and how many boxes of it (and of health)
     /// lie about a new world.
     pub unlimited_ammo: bool,
@@ -299,6 +316,19 @@ pub struct PlayerSettings {
     pub dash: DashMode,
     pub dash_speed: f32,
     pub dash_time: f32,
+    /// The hang glider: G opens it (and folds it). Its best glide ratio
+    /// (metres on for each metre down), its wing's area (m²: bigger floats
+    /// more slowly) and how far it banks into a turn at most (degrees).
+    pub glider: bool,
+    pub glide_ratio: f32,
+    pub wing_area: f32,
+    pub bank: f32,
+    /// The grappling hook ([`tools`]): how far it reaches (m) and how fast
+    /// it reels in (m/s; none: it only holds, to swing on). Blink: how far
+    /// it goes (m).
+    pub grapple_reach: f32,
+    pub reel_speed: f32,
+    pub blink_reach: f32,
     /// Vehicles: change gear by hand (Z down, X up) rather than leave it
     /// to the gearbox.
     pub manual_gears: bool,
@@ -360,6 +390,13 @@ impl Default for PlayerSettings {
             grenade_damage: 100.0,
             blast_push: 15.0,
             self_damage: 0.3,
+            headshot: 1.5,
+            rail_kick: 9.0,
+            sword_damage: 55.0,
+            sword_reach: 2.4,
+            bow_speed: 60.0,
+            bow_damage: 90.0,
+            bow_draw: 0.7,
             unlimited_ammo: false,
             pickups: 14,
             turn_time: 0.3,
@@ -377,6 +414,13 @@ impl Default for PlayerSettings {
             dash: DashMode::Facing,
             dash_speed: 18.0,
             dash_time: 0.25,
+            glider: false,
+            glide_ratio: 8.0,
+            wing_area: 14.0,
+            bank: 40.0,
+            grapple_reach: 60.0,
+            reel_speed: 14.0,
+            blink_reach: 25.0,
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,
@@ -446,7 +490,7 @@ impl Default for GameState {
             show_trail: false,
             show_help: true,
             spawn_menu: false,
-            models: false,
+            models: true,
             frozen: false,
             elapsed: 0.0,
             won: None,

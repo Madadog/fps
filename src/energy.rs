@@ -393,7 +393,11 @@ pub fn fly(
                 Who::Creature(e) => {
                     if let Ok((_, mut c)) = creatures.get_mut(e) {
                         let b = &mut c.brain;
-                        if b.wound(h.part, owner.damage, owner.by) && owner.by == Who::Player {
+                        let times = b.head_hit(h.part, from, dir, settings.headshot);
+                        if times > 1.0 && owner.by == Who::Player {
+                            sfx.play(Sound::Headshot);
+                        }
+                        if b.wound(h.part, owner.damage * times, owner.by) && owner.by == Who::Player {
                             combat.kills += 1;
                         }
                         b.body.vel += dir * 2.0;

@@ -39,7 +39,7 @@
 //!   degrees at that frame, to aim the joint tool at one thing then another); press and hold also take Fire and Right
 //!   (the left and right mouse buttons; Middle is the middle one), wheel
 //!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
-//! * looks: models (1 = 3D models instead of sprites), spawnmenu (1 = open),
+//! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open),
 //!   tab (settings: the menu's settings page)
 //! * procedural: world (islands|descent|terrain|city|megastructure); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -48,7 +48,8 @@
 //!   block, over, under, tall; megastructure: floors, across, deep, parkour;
 //!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
-//!   surfboard on, so Ctrl rides it), dash (off|facing|look|keys), view
+//!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
+//!   opens it), dash (off|facing|look|keys), view
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
@@ -246,6 +247,9 @@ fn apply_preset(
     if let Some(v) = shot.get("board") {
         player_settings.surfboard = v == "1";
     }
+    if let Some(v) = shot.get("glider") {
+        player_settings.glider = v == "1";
+    }
     if shot.get("novsync") == Some("1") {
         for mut w in &mut windows {
             w.present_mode = bevy::window::PresentMode::AutoNoVsync;
@@ -349,7 +353,7 @@ fn apply_preset(
             _ => {}
         }
     }
-    game.models = shot.get("models") == Some("1");
+    game.models = shot.get("models") != Some("0");
     player.third_person = shot.get("third") == Some("1");
     game.spawn_menu = shot.get("spawnmenu") == Some("1");
     player.mode = match shot.get("mode") {
@@ -508,6 +512,7 @@ fn census(creatures: &Query<&Creature>) -> Vec<String> {
             let len = if b.species == Species::Centipede { format!("{}", b.segments.len()) } else { String::new() };
             let weapon = if b.armed() { format!("+{:?}", b.weapon) } else { String::new() };
             let hunting = if b.hunting() { "!" } else { "" };
+            let hunting = if b.blow.is_some() { format!("{hunting}^") } else { hunting.to_string() };
             // What it's up to, if anything of its own (~Charge, ~Shell...).
             let act = match b.act {
                 enemies::Act::Usual => String::new(),
@@ -673,7 +678,7 @@ fn shoot(
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
              weapon {:?} ammo {:?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} \
              driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} props {} joins {} note {:?} error {:?} \
-             frozen {} free {:.2?}",
+             frozen {} free {:.2?} glider {:.2?} rope {:.2?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -710,6 +715,8 @@ fn shoot(
             game.error,
             game.frozen,
             player.free.map(|f| f.pos),
+            player.glider.map(|g| (g.airspeed, g.bank, g.attack)),
+            player.rope.map(|r| (r.length, r.taut)),
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
     }

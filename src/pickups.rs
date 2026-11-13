@@ -50,7 +50,7 @@ impl Loot {
     ];
 
     /// All of them: the boxes, then the weapons.
-    pub const EVERY: [Loot; 15] = [
+    pub const EVERY: [Loot; 17] = [
         Loot::Ammo(Ammo::Bullets),
         Loot::Ammo(Ammo::Shells),
         Loot::Ammo(Ammo::Cells),
@@ -66,6 +66,8 @@ impl Loot {
         Loot::Weapon(Weapon::Rocket),
         Loot::Weapon(Weapon::Grenade),
         Loot::Weapon(Weapon::Gravity),
+        Loot::Weapon(Weapon::Sword),
+        Loot::Weapon(Weapon::Bow),
     ];
 
     /// Where it is in [`Loot::EVERY`].
@@ -92,6 +94,8 @@ impl Loot {
                 Weapon::Rocket => "rocket_launcher",
                 Weapon::Grenade => "grenade_launcher",
                 Weapon::Gravity => "gravity_gun",
+                Weapon::Sword => "sword",
+                Weapon::Bow => "bow",
             },
         }
     }
@@ -168,7 +172,7 @@ pub struct PickupAssets {
     quad: Handle<Mesh>,
     wide: Handle<Mesh>,
     /// Per [`Loot::EVERY`].
-    looks: [Handle<StandardMaterial>; 15],
+    looks: [Handle<StandardMaterial>; Loot::EVERY.len()],
 }
 
 pub struct PickupPlugin;

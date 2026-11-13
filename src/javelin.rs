@@ -298,7 +298,11 @@ impl Strike<'_, '_> {
             };
             let Ok((_, mut c)) = self.creatures.get_mut(entity) else { continue };
             let brain = &mut c.brain;
-            if brain.wound(h.part, owner.damage, owner.by) && owner.by == Who::Player {
+            let times = brain.head_hit(h.part, a, dir, self.settings.headshot);
+            if times > 1.0 && owner.by == Who::Player {
+                self.sfx.play(Sound::Headshot);
+            }
+            if brain.wound(h.part, owner.damage * times, owner.by) && owner.by == Who::Player {
                 self.combat.kills += 1;
             }
             brain.body.vel += dir * SHOVE;
@@ -527,7 +531,7 @@ fn guide(
 }
 
 /// Dashes along `flight` from `from` metres on, and a ring where it hits.
-fn draw_flight(gizmos: &mut Gizmos<EffectGizmos>, flight: &Flight, from: f32) {
+pub fn draw_flight(gizmos: &mut Gizmos<EffectGizmos>, flight: &Flight, from: f32) {
     let color = Color::srgba(1.0, 0.86, 0.5, 0.5);
     let length = flight.length();
     let mut s = from;

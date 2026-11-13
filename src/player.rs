@@ -19,12 +19,19 @@
 //! it through the air until it lands. A blast throws it the same way
 //! ([`Player::launch`]): a rocket at the feet is a way over a wall.
 //!
+//! With the hang glider on, G opens it (and folds it). Off the ground it
+//! flies the body as a wing would ([`glide`]): lift and drag from its
+//! angle of attack, its area and the speed of the air; it banks to turn
+//! where the view looks, and stalls if it's too slow or nosed too high.
+//! Hanging on the grappling hook's rope ([`Rope`], [`crate::tools`]) holds
+//! the body no further from the hook than the rope is long, reeling it in.
+//!
 //! The free camera (L) leaves the body where it is (walking, or sitting in
 //! a vehicle) and flies off on its own, through walls: WASD, Space up, C
 //! down, Shift faster. The weapon's put away meanwhile; spawning and the
 //! physics tools work from where it looks. L again comes back.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
@@ -32,6 +39,7 @@ use bevy::prelude::*;
 use crate::collision::{CollisionWorld, Contact, depenetrate, depenetrate_cylinder};
 use crate::combat::Weapon;
 use crate::javelin::{Flight, LEAD};
+use crate::sfx::{Sfx, Sound};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
 
 /// Collision radius of the player (capsule when walking, sphere otherwise).
@@ -288,6 +296,11 @@ pub struct Player {
     pub puppet: bool,
     /// The free camera, flying about on its own (the body left idle).
     pub free: Option<FreeCam>,
+    /// The hang glider, open (G, with it on in the settings): off the
+    /// ground, it flies the body as a wing does ([`glide`]).
+    pub glider: Option<Glider>,
+    /// Hanging on the grappling hook's rope ([`crate::tools`]).
+    pub rope: Option<Rope>,
     /// Walking (or swimming), the body is a cylinder rather than a capsule
     /// ([`BodyShape`], as the settings given to [`step`] say).
     pub cylinder: bool,
@@ -387,7 +400,114 @@ impl Player {
         self.sling = None;
         self.seat = None;
         self.coast = false;
+        self.glider = None;
+        self.rope = None;
         self.trail.clear();
+    }
+
+    /// Gliding: the hang glider open, and off the ground.
+    pub fn gliding(&self) -> bool {
+        self.glider.is_some() && !self.grounded && self.mode == MoveMode::Walk
+    }
+}
+
+/// The hang glider, open: how far it's banked (radians, the left wing down
+/// above 0), its angle of attack (radians), which way it heads (yaw) and
+/// how fast it goes through the air (m/s).
+#[derive(Clone, Copy, Debug)]
+pub struct Glider {
+    pub bank: f32,
+    pub attack: f32,
+    pub heading: f32,
+    pub airspeed: f32,
+}
+
+impl Glider {
+    pub fn new(heading: f32) -> Glider {
+        Glider { bank: 0.0, attack: 0.0, heading, airspeed: 0.0 }
+    }
+
+    /// Its drag with no lift, that gives it the glide ratio `ratio` at
+    /// best, and how much more drag lift brings (CD = CD0 + k CL²).
+    fn drag(ratio: f32) -> (f32, f32) {
+        let k = 1.0 / (PI * OSWALD * ASPECT);
+        (1.0 / (4.0 * k * ratio.max(1.0).powi(2)), k)
+    }
+
+    /// The angle of attack it glides furthest at (short of stalling).
+    pub fn best(ratio: f32) -> f32 {
+        let (cd0, k) = Glider::drag(ratio);
+        ((cd0 / k).sqrt() / LIFT_SLOPE).min(STALL * 0.85)
+    }
+
+    /// How hard it lifts and drags (as coefficients) at angle of attack
+    /// `a`: lift growing with it up to the stall, falling away beyond, and
+    /// the drag of a wing broadside on to the air once it's stalled.
+    pub fn coefficients(a: f32, ratio: f32) -> (f32, f32) {
+        let (cd0, k) = Glider::drag(ratio);
+        let lift = if a.abs() <= STALL {
+            LIFT_SLOPE * a
+        } else {
+            (LIFT_SLOPE * STALL * (1.0 - (a.abs() - STALL) / 0.4).max(0.45)).copysign(a)
+        };
+        let stalled = (a.sin().powi(2) - STALL.sin().powi(2)).max(0.0);
+        (lift, cd0 + k * lift * lift + 2.0 * stalled)
+    }
+}
+
+/// The air, the pilot and the hang glider: how dense the air is (kg/m³),
+/// how heavy pilot and glider are together (kg); how fast the wing's lift
+/// grows with its angle of attack (per radian), where it stalls (radians),
+/// its aspect ratio and how well its span works (Oswald's factor); how
+/// fast it rolls into a bank and pitches (rad/s).
+const AIR_DENSITY: f32 = 1.225;
+const PILOT: f32 = 90.0;
+const LIFT_SLOPE: f32 = 4.7;
+const STALL: f32 = 0.28;
+const ASPECT: f32 = 6.0;
+const OSWALD: f32 = 0.8;
+const ROLL_RATE: f32 = 1.4;
+const PITCH_RATE: f32 = 1.5;
+
+/// The grappling hook's rope: where it's hooked (kept where whatever it's
+/// in goes by [`crate::tools`]), how long it is and how fast it's being
+/// reeled in (m/s); whether it's pulling just now, and how much it has
+/// changed the body's velocity since [`crate::tools`] last looked (for what
+/// it's hooked to to feel too).
+#[derive(Clone, Copy, Debug)]
+pub struct Rope {
+    pub anchor: Vec3,
+    pub length: f32,
+    pub reel: f32,
+    pub taut: bool,
+    pub pull: Vec3,
+}
+
+/// The rope is reeled in no shorter than this (m).
+pub const SHORTEST: f32 = 1.2;
+
+impl Rope {
+    /// The body at `pos`, going at `vel`, for a step of `dt`: the rope
+    /// reeled in, and the body held to its length: going on out beyond it
+    /// is stopped, and beyond it, it's drawn back in (so, hanging on one,
+    /// it swings). Whether it pulled.
+    pub fn hold(&mut self, pos: Vec3, vel: &mut Vec3, dt: f32) -> bool {
+        self.length = (self.length - self.reel * dt).max(SHORTEST);
+        let d = self.anchor - pos;
+        let dist = d.length();
+        self.taut = dist > self.length && dist > 1e-3;
+        if !self.taut {
+            return false;
+        }
+        let dir = d / dist;
+        let want = ((dist - self.length) * 0.35 / dt.max(1e-4)).min(30.0);
+        let along = vel.dot(dir);
+        if along < want {
+            let dv = dir * (want - along);
+            *vel += dv;
+            self.pull += dv;
+        }
+        true
     }
 }
 
@@ -450,11 +570,21 @@ fn mode_keys(
     current: Option<Res<CurrentWorld>>,
     mut world: ResMut<CollisionWorld>,
     mut settings: ResMut<PlayerSettings>,
-    hands: Res<crate::hands::Hands>,
+    (hands, grip, mut sfx): (Res<crate::hands::Hands>, Res<crate::gravity::Grip>, ResMut<Sfx>),
     cameras: Query<&Transform, With<MainCamera>>,
 ) {
     if !game.playing() {
         return;
+    }
+    // G: the hang glider open, or folded. (Holding something with the
+    // gravity gun, G squares it up instead.)
+    let can_glide = settings.glider && player.mode == MoveMode::Walk && player.seat.is_none() && player.sling.is_none();
+    if keys.just_pressed(KeyCode::KeyG) && can_glide && !player.puppet && player.free.is_none() && !grip.holding() && !player.swimming {
+        player.glider = match player.glider {
+            Some(_) => None,
+            None => Some(Glider::new(if player.third_person { player.heading } else { player.yaw })),
+        };
+        sfx.cue(Sound::GliderOpen, None, 1.0, if player.glider.is_some() { 1.0 } else { 0.8 });
     }
     // L: the free camera out, from where the view is now, or back.
     if keys.just_pressed(KeyCode::KeyL) && !player.puppet && !hands.full() {
@@ -616,6 +746,13 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
     p.aim_hold = (p.aim_hold - dt).max(0.0);
     p.landed = 0.0;
     p.swimming = false;
+    // (The glider's only for walking, and not on a javelin.)
+    if !settings.glider || p.mode != MoveMode::Walk || p.sling.is_some() || p.seat.is_some() {
+        p.glider = None;
+    }
+    if p.mode != MoveMode::Walk || p.sling.is_some() || p.seat.is_some() {
+        p.rope = None;
+    }
     if p.sling.is_some() {
         sling(p, world, holding, dt);
         return;
@@ -664,6 +801,9 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                 let boost = if sprint { BOOST } else { 1.0 };
                 wish = wish.normalize_or_zero() * settings.board_speed * boost;
                 (v, jumped) = ride(p, world, settings, wish, input.normalize_or_zero().y, boost, up, dt);
+            } else if p.glider.is_some() && !p.grounded {
+                v = glide(p, settings, input, dt);
+                wish = Vec3::ZERO;
             } else {
                 // Third person steers the body; first person goes where
                 // it's pressed, quickly on the ground and slowly in the air.
@@ -695,6 +835,16 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                     v.z = horiz.z;
                     v.y = (v.y - GRAVITY * dt).max(-60.0);
                 }
+            }
+            // On the grappling hook's rope: held to it, reeled in; pulled
+            // up, off the ground; swinging on it, keeping its speed.
+            if let Some(rope) = &mut p.rope
+                && rope.hold(p.pos, &mut v, dt)
+            {
+                if v.y > 1.0 && rope.anchor.y > p.pos.y {
+                    jumped = true;
+                }
+                p.coast |= !p.grounded || jumped;
             }
             // Standing on a moving box: ride along with it (sideways; up and
             // down takes care of itself).
@@ -796,6 +946,7 @@ fn swim(
 ) {
     p.swimming = true;
     (p.grounded, p.ground_body, p.hover, p.riding, p.coast, p.hopping) = (false, None, None, false, false, false);
+    (p.glider, p.rope) = (None, None);
     let mut wish = p.look_rotation() * Vec3::new(input.x, 0.0, -input.y);
     if up {
         wish += Vec3::Y;
@@ -916,6 +1067,62 @@ fn coast(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3
     }
     let steer = wish.normalize_or_zero() * (settings.acceleration * AIR * dt);
     (flat + steer).clamp_length_max(flat.length().max(wish.length()))
+}
+
+/// Hang gliding, off the ground: the velocity after `dt`. The wing is
+/// flown as a wing is: the air going by lifts it, across the way it goes,
+/// tilted with its bank, and drags it back; gravity pulls. How hard depends
+/// on its angle of attack, the wing's area and how fast it goes: too slow,
+/// or the nose too high, and it stalls and sinks. It turns by banking: the
+/// lift tilted pulls it round. It's flown where the view looks: it banks
+/// to turn that way (A and D bank it further), and sets its angle of
+/// attack to fly where it's looking, looking at the horizon being its best
+/// glide (W noses it down, S up). So looking down dives, and speeds it up;
+/// looking up climbs, as long as the speed lasts.
+fn glide(p: &mut Player, settings: &PlayerSettings, input: Vec2, dt: f32) -> Vec3 {
+    let Some(mut g) = p.glider else { return p.vel };
+    let ratio = settings.glide_ratio.max(2.0);
+    let mut v = p.vel;
+    if Vec2::new(v.x, v.z).length() > 1.0 {
+        g.heading = (-v.x).atan2(-v.z);
+    }
+    let most = settings.bank.to_radians();
+    let bank = (wrap(p.yaw - g.heading) * 1.5 - input.x * most).clamp(-most, most);
+    g.bank += (bank - g.bank).clamp(-ROLL_RATE * dt, ROLL_RATE * dt);
+    let speed = v.length();
+    let path = if speed > 0.5 { (v.y / speed).clamp(-1.0, 1.0).asin() } else { -FRAC_PI_2 };
+    let want = p.pitch - (1.0 / ratio).atan();
+    // (Short of the stall, unless asked for: looking well up, or S.)
+    let most = if p.pitch > 0.5 || input.y < 0.0 { STALL + 0.12 } else { STALL * 0.95 };
+    let attack = (Glider::best(ratio) + 0.45 * (want - path) - 0.12 * input.y).clamp(-0.15, most);
+    g.attack += (attack - g.attack).clamp(-PITCH_RATE * dt, PITCH_RATE * dt);
+    let (cl, cd) = Glider::coefficients(g.attack, ratio);
+    let forward = Vec3::new(-g.heading.sin(), 0.0, -g.heading.cos());
+    let left = Vec3::new(forward.z, 0.0, -forward.x);
+    // In steps, the forces growing fast with the speed.
+    let steps = 4;
+    let h = dt / steps as f32;
+    for _ in 0..steps {
+        let speed = v.length();
+        let mut accel = Vec3::NEG_Y * GRAVITY;
+        if speed > 0.3 {
+            let along = v / speed;
+            let up = along.cross(left).normalize_or(Vec3::Y);
+            let lift = up * g.bank.cos() + up.cross(along) * g.bank.sin();
+            let q = 0.5 * AIR_DENSITY * speed * speed * settings.wing_area.max(1.0);
+            accel += (lift * cl - along * cd) * (q / PILOT);
+        }
+        v += accel * h;
+    }
+    v.y = v.y.max(-60.0);
+    g.airspeed = v.length();
+    p.glider = Some(g);
+    if !p.third_person {
+        (p.heading, p.turn) = (p.yaw, 0.0);
+    } else {
+        (p.heading, p.turn) = (g.heading, 0.0);
+    }
+    v
 }
 
 /// Riding a javelin while `held`: the hand goes along its arc, speeding up
@@ -1168,9 +1375,14 @@ fn update_camera(
         return;
     }
     let at = view(&mut player, &mut world, &settings, time.delta_secs());
+    // Gliding, the view leans a little with the wing's bank.
+    let lean = match player.glider {
+        Some(g) if player.gliding() && !player.third_person => Quat::from_rotation_z(g.bank * 0.3),
+        _ => Quat::IDENTITY,
+    };
     for mut t in &mut cameras {
         t.translation = at;
-        t.rotation = player.look_rotation();
+        t.rotation = player.look_rotation() * lean;
     }
 }
 
@@ -1732,6 +1944,65 @@ mod tests {
         let up = Quat::from_euler(EulerRot::YXZ, 0.0, 1.2, 0.0);
         let room = boom(&mut world, pivot, up, 3.5);
         assert!(room < 1.5 / 1.2f32.sin() - 0.1, "camera {room:.2} m back, under the floor");
+    }
+
+    /// Gliding from high over the floor, ahead along -z at `speed`.
+    fn gliding(speed: f32) -> (Player, CollisionWorld, PlayerSettings) {
+        let world = floor_world(None);
+        let mut p = Player::default();
+        p.place(Vec3::new(0.0, 600.0, 0.0), Vec3::NEG_Z);
+        p.vel = Vec3::NEG_Z * speed;
+        p.glider = Some(Glider::new(p.yaw));
+        (p, world, PlayerSettings { glider: true, ..default() })
+    }
+
+    #[test]
+    fn the_glider_glides_as_far_as_its_ratio_says() {
+        for ratio in [6.0, 8.0, 14.0] {
+            let (mut p, mut w, mut settings) = gliding(12.0);
+            settings.glide_ratio = ratio;
+            // Settled into its glide, looking at the horizon: so far on for
+            // each metre down.
+            hold(&mut p, &mut w, &settings, MoveInput::default(), 600);
+            let a = p.pos;
+            hold(&mut p, &mut w, &settings, MoveInput::default(), 600);
+            let b = p.pos;
+            let glide = Vec2::new(b.x - a.x, b.z - a.z).length() / (a.y - b.y);
+            assert!((glide / ratio - 1.0).abs() < 0.15, "ratio {ratio}: glides {glide:.2} to 1");
+            // About as fast as a wing that size holds that weight up at.
+            let lift = Glider::coefficients(Glider::best(ratio), ratio).0;
+            let speed = (2.0 * PILOT * GRAVITY / (AIR_DENSITY * settings.wing_area * lift)).sqrt();
+            assert!((p.vel.length() / speed - 1.0).abs() < 0.2, "ratio {ratio}: {} m/s, not {speed}", p.vel.length());
+        }
+    }
+
+    #[test]
+    fn the_glider_turns_by_banking_and_stalls_nose_high() {
+        let (mut p, mut w, settings) = gliding(15.0);
+        hold(&mut p, &mut w, &settings, MoveInput::default(), 300);
+        // Looking a quarter turn to the left: it banks left and comes round.
+        p.yaw += FRAC_PI_2;
+        let mut banked: f32 = 0.0;
+        for _ in 0..360 {
+            step(&mut p, &mut w, &settings, MoveInput::default(), DT);
+            banked = banked.max(p.glider.unwrap().bank);
+        }
+        let heading = p.glider.unwrap().heading;
+        assert!(banked > 0.3, "banked {banked}");
+        assert!(wrap(heading - p.yaw).abs() < 0.15, "heading {heading}, looking {}", p.yaw);
+        // Gliding level it sinks gently; looking well up, it slows, stalls
+        // and sinks a good deal faster.
+        hold(&mut p, &mut w, &settings, MoveInput::default(), 300);
+        let gentle = -p.vel.y;
+        p.pitch = 1.0;
+        hold(&mut p, &mut w, &settings, MoveInput::default(), 420);
+        let g = p.glider.unwrap();
+        assert!(g.attack > STALL && -p.vel.y > gentle * 1.5, "attack {}, sinking {} (was {gentle})", g.attack, -p.vel.y);
+        // Folded, it falls.
+        p.glider = None;
+        let was = p.vel.y;
+        hold(&mut p, &mut w, &settings, MoveInput::default(), 30);
+        assert!(p.vel.y < was - 8.0, "{} from {was}", p.vel.y);
     }
 
     fn surfing() -> PlayerSettings {

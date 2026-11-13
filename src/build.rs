@@ -45,7 +45,7 @@ pub struct BuildParams {
     pub edge_width: f32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MeshBuf {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,

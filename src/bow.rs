@@ -1,0 +1,278 @@
+//! The bow. Holding left click draws it, all the way over the draw time;
+//! letting go looses an arrow, the faster and the harder-hitting the
+//! further it was drawn (barely drawn, the string's only let back). Arrows
+//! fly in an arc, stop in the first creature they hit (through the head, a
+//! headshot) and stick in whatever else they meet, crates included, which
+//! they knock. While it's drawn, the javelin's aim guide shows where it
+//! would fly (as the same setting says).
+
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions};
+
+use crate::collision::CollisionWorld;
+use crate::combat::{Combat, Weapon};
+use crate::effects::{EffectGizmos, Effects, Struck};
+use crate::enemies::{self, Creature, Side, Who};
+use crate::javelin::{self, Flight, Throw};
+use crate::models::ArrowLook;
+use crate::player::{AIM_HOLD, Player};
+use crate::props::{self, Props};
+use crate::sfx::{Cry, Sfx, Sound};
+use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
+
+/// Drawn less than this (of the way), letting go doesn't shoot.
+const LEAST: f32 = 0.15;
+/// After a shot, the next arrow's on the string this long after (s).
+const NOCK: f32 = 0.35;
+/// How hard arrows fall (m/s²): less than everything else, for a flat
+/// flight.
+pub const FALL: f32 = 11.0;
+/// How long an arrow flies at most (s), and how many are left sticking out
+/// of things (more, and the oldest go).
+const FLIGHT: f32 = 10.0;
+const STUCK_LIMIT: usize = 40;
+/// How deep an arrow goes into what it sticks in (m), how hard it knocks a
+/// crate (newton seconds per m/s), and a creature it hits (m/s).
+const SINK: f32 = 0.08;
+const KNOCK: f32 = 0.25;
+const SHOVE: f32 = 2.5;
+
+/// The bow in hand.
+#[derive(Resource)]
+pub struct Bow {
+    /// How far it's drawn (0 to 1).
+    pub draw: f32,
+    /// Since the last arrow left it (s).
+    pub since_loose: f32,
+    /// The button's been let go since it came out (or the menu shut).
+    armed: bool,
+}
+
+impl Default for Bow {
+    fn default() -> Self {
+        Bow { draw: 0.0, since_loose: 10.0, armed: false }
+    }
+}
+
+impl Bow {
+    /// An arrow's on the string.
+    pub fn nocked(&self) -> bool {
+        self.since_loose >= NOCK
+    }
+
+    /// How fast an arrow leaves it drawn `draw` of the way, and how much it
+    /// hurts.
+    fn shot(draw: f32, settings: &PlayerSettings) -> (f32, f32) {
+        (settings.bow_speed * (0.3 + 0.7 * draw), settings.bow_damage * (0.2 + 0.8 * draw))
+    }
+}
+
+/// An arrow in flight.
+#[derive(Component)]
+pub struct Arrow {
+    pos: Vec3,
+    vel: Vec3,
+    damage: f32,
+    age: f32,
+}
+
+/// An arrow stuck in something.
+#[derive(Component)]
+pub struct Stuck {
+    age: f32,
+}
+
+/// The arrow model with its tip at `tip`, pointing along `dir`.
+fn placed(tip: Vec3, dir: Vec3) -> Transform {
+    Transform::from_translation(tip).with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize_or(Vec3::NEG_Z)))
+}
+
+/// A new world: nothing drawn.
+pub fn reset(mut bow: ResMut<Bow>) {
+    *bow = Bow::default();
+}
+
+/// Drawing the bow and letting go.
+#[allow(clippy::too_many_arguments)]
+pub fn wield(
+    mut commands: Commands,
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    cursor: Single<&CursorOptions>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    mut player: ResMut<Player>,
+    (mut bow, mut combat): (ResMut<Bow>, ResMut<Combat>),
+    look: Option<Res<ArrowLook>>,
+    mut sfx: ResMut<Sfx>,
+) {
+    let dt = time.delta_secs();
+    let b = &mut *bow;
+    b.since_loose += dt;
+    let held = mouse.pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
+    if !game.aiming() || settings.weapon != Weapon::Bow {
+        (b.armed, b.draw) = (false, 0.0);
+        return;
+    }
+    b.armed |= !held;
+    if held && b.armed && b.nocked() {
+        if b.draw == 0.0 {
+            sfx.play(Sound::BowDraw);
+        }
+        b.draw = (b.draw + dt / settings.bow_draw.max(0.05)).min(1.0);
+        player.aim_hold = AIM_HOLD;
+        return;
+    }
+    if b.draw <= 0.0 {
+        return;
+    }
+    // Let go: an arrow, if it was drawn enough.
+    let draw = std::mem::take(&mut b.draw);
+    if draw < LEAST {
+        return;
+    }
+    let (speed, damage) = Bow::shot(draw, &settings);
+    let (eye, dir) = player.sight();
+    let vel = dir * speed + player.vel * 0.5;
+    if let Some(look) = &look {
+        let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
+        // (From a little ahead of the eye, so it isn't seen inside the head.)
+        let from = eye + dir * 0.4;
+        commands.spawn((MazeEntity, model, placed(from, dir), Arrow { pos: from, vel, damage, age: 0.0 }));
+    }
+    b.since_loose = 0.0;
+    combat.since_shot = 0.0;
+    player.aim_hold = AIM_HOLD;
+    sfx.cue(Sound::BowLoose, None, 0.6 + 0.4 * draw, 1.15 - 0.2 * draw);
+}
+
+/// Arrows in flight: falling as they go, into the first creature they meet
+/// (not the player's side), or stuck in whatever else.
+#[allow(clippy::too_many_arguments)]
+pub fn fly(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    current: Option<Res<CurrentWorld>>,
+    mut world: ResMut<CollisionWorld>,
+    mut cubes: ResMut<Props>,
+    (mut effects, mut sfx, mut combat): (ResMut<Effects>, ResMut<Sfx>, ResMut<Combat>),
+    mut arrows: Query<(Entity, &mut Arrow, &mut Transform), Without<Stuck>>,
+    mut stuck: Query<(Entity, &mut Stuck)>,
+    mut creatures: Query<(Entity, &mut Creature)>,
+) {
+    if !game.simulating() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    let mut boxes = Vec::new();
+    if !arrows.is_empty() {
+        for (entity, c) in &creatures {
+            if c.brain.alive() {
+                c.brain.hitboxes(Who::Creature(entity), &mut boxes);
+            }
+        }
+    }
+    for (entity, mut arrow, mut tf) in &mut arrows {
+        let a = arrow.pos;
+        arrow.vel.y -= FALL * dt;
+        let b = a + arrow.vel * dt;
+        arrow.age += dt;
+        let (dir, length) = ((b - a).normalize_or(Vec3::NEG_Z), a.distance(b));
+        let wall = world.ray(a, b);
+        let reach = wall.map_or(length, |w| w.t * length);
+        if let Some((h, d)) = enemies::first_hit(&boxes, (Side::Ally, Who::Player), a, dir, reach) {
+            if let Who::Creature(e) = h.who
+                && let Ok((_, mut c)) = creatures.get_mut(e)
+            {
+                let times = c.brain.head_hit(h.part, a, dir, settings.headshot);
+                if times > 1.0 {
+                    sfx.play(Sound::Headshot);
+                }
+                if c.brain.wound(h.part, arrow.damage * times, Who::Player) {
+                    combat.kills += 1;
+                }
+                c.brain.body.vel += dir * SHOVE;
+                sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
+                sfx.at(Sound::SwordHit, a + dir * d);
+            }
+            effects.impact(a + dir * d, -dir, dir, Struck::Creature(h.side), false);
+            commands.entity(entity).despawn();
+            continue;
+        }
+        if let Some(hit) = wall {
+            // Into the wall (or a crate, which it goes along with).
+            let tip = a + dir * reach;
+            let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+            effects.impact(tip, normal, dir, hit.body.map_or(Struck::Wall, Struck::Prop), false);
+            sfx.cue(Sound::JavelinStick, Some(tip), 0.5, 1.35);
+            let rest = placed(tip + dir * SINK, dir);
+            let prop = hit.body.filter(|k| (*k as usize) < cubes.count());
+            match prop.and_then(|k| Some((k, world.boxes.get(k as usize)?, cubes.entity(k)?))) {
+                Some((k, obb, cube)) => {
+                    cubes.kick(k, tip, arrow.vel * KNOCK);
+                    let local = props::local(obb, rest);
+                    commands.entity(entity).remove::<Arrow>().insert((local, Stuck { age: 0.0 }, ChildOf(cube)));
+                }
+                // (A vehicle drives off: the arrow just falls away.)
+                None if hit.body.is_some() => commands.entity(entity).despawn(),
+                None => {
+                    commands.entity(entity).remove::<Arrow>().insert((rest, Stuck { age: 0.0 }));
+                }
+            }
+            continue;
+        }
+        arrow.pos = b;
+        if b.y < floor || arrow.age > FLIGHT {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        *tf = placed(b, arrow.vel);
+    }
+    let mut ages: Vec<(f32, Entity)> = Vec::new();
+    for (entity, mut s) in &mut stuck {
+        s.age += dt;
+        ages.push((s.age, entity));
+    }
+    if ages.len() > STUCK_LIMIT {
+        ages.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, entity) in &ages[..ages.len() - STUCK_LIMIT] {
+            commands.entity(*entity).try_despawn();
+        }
+    }
+}
+
+/// Drawn, where the arrow would fly (the javelin's guide, as set).
+pub fn guide(
+    mut gizmos: Gizmos<EffectGizmos>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    bow: Res<Bow>,
+    player: Res<Player>,
+    current: Option<Res<CurrentWorld>>,
+    mut world: ResMut<CollisionWorld>,
+) {
+    if !game.playing() || !settings.javelin_guide || settings.weapon != Weapon::Bow || bow.draw < LEAST {
+        return;
+    }
+    let (eye, dir) = player.sight();
+    let throw = Throw { origin: eye, vel: dir * Bow::shot(bow.draw, &settings).0, gravity: FALL };
+    let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    javelin::draw_flight(&mut gizmos, &Flight::new(&mut world, throw, floor), 3.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawn_further_they_fly_faster_and_hit_harder() {
+        let s = PlayerSettings::default();
+        let (slow, weak) = Bow::shot(LEAST, &s);
+        let (fast, hard) = Bow::shot(1.0, &s);
+        assert!(slow < fast * 0.5 && weak < hard * 0.4, "{slow} {fast} {weak} {hard}");
+        assert_eq!((fast, hard), (s.bow_speed, s.bow_damage));
+    }
+}

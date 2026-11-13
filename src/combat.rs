@@ -1,23 +1,26 @@
 //! The player's side of the fight: health, weapons, ammunition and dying.
 //!
-//! The scroll wheel or the number keys pick what's in hand: nothing, the
-//! pistol, the javelin ([`crate::javelin`]), energy balls
+//! The scroll wheel or the number keys (and - and =) pick what's in hand:
+//! nothing, the pistol, the javelin ([`crate::javelin`]), energy balls
 //! ([`crate::energy`]), the shotgun, the machine gun, the railgun, rockets
-//! and grenades ([`crate::explosives`]) or the gravity gun
-//! ([`crate::gravity`]), of those the player carries: at first the pistol
-//! and the gravity gun; the settings add more, and so does walking over one
-//! spawned from the menu ([`crate::pickups`]). The guns are hitscan along the crosshair, stopped
-//! by walls, cubes (which they knock about) and enemies, but not allies,
-//! and leave a line along the shot and a hole and a burst of sparks where
-//! it hits ([`crate::effects`]): the pistol one steady shot at a time, the
-//! shotgun a spread of pellets, the machine gun a stream that wanders the
-//! longer it's held, the railgun one beam through everyone in its way.
-//! Armed creatures' guns work the same way ([`shoot`]).
+//! and grenades ([`crate::explosives`]), the gravity gun
+//! ([`crate::gravity`]), the sword ([`crate::sword`]) or the bow
+//! ([`crate::bow`]), of those the player carries: at first the pistol and
+//! the gravity gun; the settings add more, and so does walking over one
+//! spawned from the menu ([`crate::pickups`]). The guns are hitscan along
+//! the crosshair, stopped by walls, cubes (which they knock about) and
+//! enemies, but not allies, and leave a line along the shot and a hole and
+//! a burst of sparks where it hits ([`crate::effects`]): the pistol one
+//! steady shot at a time, the shotgun a spread of pellets, the machine gun
+//! a stream that wanders the longer it's held, the railgun one beam through
+//! everyone in its way, kicking the player back. Armed creatures' guns work
+//! the same way ([`shoot`]). Through a creature's head, a hit does more (a
+//! setting: [`crate::enemies::Brain::headshot`]), whatever it was.
 //!
-//! All but the javelin, the energy balls and the gravity gun use up
-//! ammunition ([`Arsenal`]): so much to start with, more in the boxes lying
-//! about the world and dropped by enemies ([`crate::pickups`]), unless the
-//! settings say it never runs out.
+//! All but the javelin, the energy balls, the gravity gun, the sword and
+//! the bow use up ammunition ([`Arsenal`]): so much to start with, more in
+//! the boxes lying about the world and dropped by enemies
+//! ([`crate::pickups`]), unless the settings say it never runs out.
 //!
 //! Weapons are drawn as sprites at the bottom of the screen or as 3D models
 //! ([`crate::models`]); in third person the body holds them. Shots wake up
@@ -35,7 +38,9 @@ use crate::enemies::{self, Creature, CreatureSet, Hitbox, Side, Who, first_hit};
 use crate::energy;
 use crate::explosives;
 use crate::gravity::Grip;
+use crate::bow::{self, Bow};
 use crate::javelin::{self, Quiver};
+use crate::sword::{self, Swing};
 use crate::maze::Rng;
 use crate::models;
 use crate::player::{AIM_HOLD, Player};
@@ -80,10 +85,12 @@ pub enum Weapon {
     Rocket,
     Grenade,
     Gravity,
+    Sword,
+    Bow,
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 10] = [
+    pub const ALL: [Weapon; 12] = [
         Weapon::Empty,
         Weapon::Gun,
         Weapon::Javelin,
@@ -94,9 +101,11 @@ impl Weapon {
         Weapon::Rocket,
         Weapon::Grenade,
         Weapon::Gravity,
+        Weapon::Sword,
+        Weapon::Bow,
     ];
     /// The keys picking each, in the order of [`Weapon::ALL`].
-    pub const KEYS: [KeyCode; 10] = [
+    pub const KEYS: [KeyCode; 12] = [
         KeyCode::Digit1,
         KeyCode::Digit2,
         KeyCode::Digit3,
@@ -107,6 +116,8 @@ impl Weapon {
         KeyCode::Digit8,
         KeyCode::Digit9,
         KeyCode::Digit0,
+        KeyCode::Minus,
+        KeyCode::Equal,
     ];
 
     pub fn name(self) -> &'static str {
@@ -121,6 +132,8 @@ impl Weapon {
             Weapon::Rocket => "Rocket launcher",
             Weapon::Grenade => "Grenade launcher",
             Weapon::Gravity => "Gravity gun",
+            Weapon::Sword => "Sword",
+            Weapon::Bow => "Bow",
         }
     }
 
@@ -137,6 +150,8 @@ impl Weapon {
             Weapon::Rocket => "Rockets",
             Weapon::Grenade => "Grenades",
             Weapon::Gravity => "Gravity",
+            Weapon::Sword => "Sword",
+            Weapon::Bow => "Bow",
         }
     }
 
@@ -153,6 +168,8 @@ impl Weapon {
             Weapon::Rocket => "Flies straight and blows up: at your feet, it throws you into the air",
             Weapon::Grenade => "Lobbed, bouncing, blowing up after a moment or on whoever it hits",
             Weapon::Gravity => "Right click picks up a crate, a creature or a vehicle and puts it down; left click throws it, or shoves what's ahead",
+            Weapon::Sword => "Swung from side to side (hold to keep swinging): cuts everyone in reach in front of you",
+            Weapon::Bow => "Hold to draw, let go to shoot: the further drawn, the faster and harder the arrow",
         }
     }
 
@@ -195,7 +212,7 @@ impl Weapon {
             Weapon::Rail => Some(Ammo::Cells),
             Weapon::Rocket => Some(Ammo::Rockets),
             Weapon::Grenade => Some(Ammo::Grenades),
-            Weapon::Empty | Weapon::Javelin | Weapon::Energy | Weapon::Gravity => None,
+            Weapon::Empty | Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Sword | Weapon::Bow => None,
         }
     }
 
@@ -394,6 +411,11 @@ fn frame_names(weapon: Weapon) -> Vec<String> {
         Weapon::Grenade => fire("grenade"),
         // And two of it holding something.
         Weapon::Gravity => fire("gravity").into_iter().chain(["gravity_hold_1".to_string(), "gravity_hold_2".to_string()]).collect(),
+        // At rest, then three of a swing across.
+        Weapon::Sword => ["idle", "swing_1", "swing_2", "swing_3"].iter().map(|f| format!("sword_{f}")).collect(),
+        // An arrow on the string, drawn back a third, two thirds and all
+        // the way; then let go, the string empty.
+        Weapon::Bow => ["idle", "draw_1", "draw_2", "draw_3", "loose"].iter().map(|f| format!("bow_{f}")).collect(),
     }
 }
 
@@ -414,18 +436,27 @@ pub struct CombatPlugin;
 
 impl Plugin for CombatPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Combat>().init_resource::<Arsenal>().add_systems(Startup, setup).add_systems(
+        app.init_resource::<Combat>()
+            .init_resource::<Arsenal>()
+            .init_resource::<Swing>()
+            .init_resource::<Bow>()
+            .add_systems(Startup, setup)
+            .add_systems(Update, (sword::trail, bow::guide).after(WeaponSet))
+            .add_systems(
             Update,
             (
-                (reset, javelin::reset, energy::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
+                (reset, javelin::reset, energy::reset, sword::reset, bow::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
                 switch_weapon,
                 fire,
                 javelin::wield,
                 energy::wield,
                 explosives::wield,
+                sword::wield,
+                bow::wield,
                 javelin::fly,
                 energy::fly,
                 explosives::fly,
+                bow::fly,
                 explosives::detonate,
                 enemies::split_centipedes,
                 suffer,
@@ -755,7 +786,11 @@ fn fire(
         for h in hits {
             let Who::Creature(entity) = h.who else { continue };
             let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
-            if c.brain.wound(h.part, burst.damage, Who::Player) {
+            let times = c.brain.head_hit(h.part, eye, dir, settings.headshot);
+            if times > 1.0 {
+                sfx.play(Sound::Headshot);
+            }
+            if c.brain.wound(h.part, burst.damage * times, Who::Player) {
                 combat.kills += 1;
             }
             if !cried.contains(&entity) {
@@ -763,6 +798,12 @@ fn fire(
                 sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
             }
         }
+    }
+    // The railgun kicks: back along the shot, and off the ground a little
+    // (so the shove carries) if it was stood on.
+    if weapon == Weapon::Rail && settings.rail_kick > 0.0 && player.seat.is_none() {
+        let lift = if player.grounded { Vec3::Y * (settings.rail_kick * 0.25) } else { Vec3::ZERO };
+        player.launch(-aim * settings.rail_kick + lift);
     }
     alert(&mut creatures, player.pos);
 }
@@ -887,6 +928,7 @@ fn show_weapon(
     combat: Res<Combat>,
     quiver: Res<Quiver>,
     grip: Res<Grip>,
+    (swing, bow): (Res<Swing>, Res<Bow>),
     settings: Res<PlayerSettings>,
     player: Res<Player>,
     assets: Option<Res<WeaponAssets>>,
@@ -906,6 +948,18 @@ fn show_weapon(
         Weapon::Javelin => {
             let (frame, drop, shake) = javelin_look(&quiver);
             (frame, drop, 0.0, shake)
+        }
+        // Raised, across the middle, followed through; then back up.
+        Weapon::Sword => {
+            let u = Swing::progress(swing.t);
+            let frame = if !swing.swinging() { 0 } else if u <= 0.0 { 1 } else if u < 0.5 { 2 } else { 3 };
+            (frame, 0.0, 0.0, 0.0)
+        }
+        // Drawn back a third, two thirds, all the way (trembling a little);
+        // the string empty after a shot, until the next arrow's on.
+        Weapon::Bow => {
+            let frame = if !bow.nocked() { 4 } else if bow.draw <= 0.0 { 0 } else { 1 + ((bow.draw * 3.0) as usize).min(2) };
+            (frame, 0.0, 0.0, if bow.draw >= 1.0 { 0.35 } else { 0.0 })
         }
         _ => {
             let (pace, kick) = recoil(weapon);
@@ -986,10 +1040,11 @@ mod tests {
         assert_eq!(Weapon::Gun.cycle(1, all), Weapon::Javelin);
         assert_eq!(Weapon::Javelin.cycle(1, all), Weapon::Energy);
         assert_eq!(Weapon::Energy.cycle(1, all), Weapon::Shotgun);
-        assert_eq!(Weapon::Gravity.cycle(1, all), Weapon::Empty);
-        assert_eq!(Weapon::Empty.cycle(-1, all), Weapon::Gravity);
-        assert_eq!(Weapon::Gun.cycle(-11, all), Weapon::Empty);
-        assert_eq!(Weapon::Javelin.cycle(10, all), Weapon::Javelin);
+        assert_eq!(Weapon::Gravity.cycle(1, all), Weapon::Sword);
+        assert_eq!(Weapon::Bow.cycle(1, all), Weapon::Empty);
+        assert_eq!(Weapon::Empty.cycle(-1, all), Weapon::Bow);
+        assert_eq!(Weapon::Gun.cycle(-13, all), Weapon::Empty);
+        assert_eq!(Weapon::Javelin.cycle(12, all), Weapon::Javelin);
         // Only those carried: at first, the pistol and the gravity gun.
         let settings = PlayerSettings::default();
         let carried = |w| settings.carries(w);
