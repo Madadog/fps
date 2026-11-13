@@ -323,8 +323,16 @@ impl Player {
         }
     }
 
+    /// Which way the view looks: `yaw` and `pitch`, and in first person in
+    /// a vehicle, tipped and rolled as the vehicle is (the yaw being turned
+    /// with its heading already: [`crate::vehicles`]), so the view's fixed
+    /// in the cab.
     pub fn look_rotation(&self) -> Quat {
-        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+        let look = Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0);
+        match self.seat {
+            Some(seat) if !self.third_person && !self.puppet => seat.rot * Quat::from_rotation_y(-self.heading) * look,
+            _ => look,
+        }
     }
 
     /// Where the crosshair's line of sight starts, and which way it goes:

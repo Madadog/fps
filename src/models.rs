@@ -4,33 +4,39 @@
 //! colours (red for enemies, blue for allies) and animated by moving their
 //! parts. Walkers walk, reach out when they give chase and swing when they
 //! hit; flies spin their rings and keep an eye on what they're after;
-//! centipedes' segments follow the head, their legs rippling down the body;
+//! centipedes' segments follow the head, their legs rippling down the body,
+//! their fangs spreading as a bite winds up and snapping shut as it falls;
 //! ghosts float, grey whichever side they're on, their tails swaying; the
 //! gun bobs, kicks and flashes; the javelin is held up at the side, and out
 //! ahead while riding one; the other guns and launchers likewise, each with
 //! a part that moves as it fires; the sword swings across, the bow's string
 //! draws back with the arrow on it (arrows are always models); all are held
 //! in a grey fist, its forearm reaching in from the bottom right, as in the
-//! sprites. Brutes plod, stamp and put their heads down to charge; bombers
+//! sprites (a sword's and a hammer's handle across it, as a hand with a
+//! thumb holds one; the bow in the left fist, the right drawing it). Brutes plod, stamp and put their heads down to charge; bombers
 //! scurry and swell as their fuses burn; spitters' necks stretch as they
 //! spit; hoppers fold their great legs and trail them in the air; statues
 //! only ever change how they stand when no one's looking; turtles pull in
-//! their heads and legs, sheep put their heads down to graze, pigeons bob,
-//! peck and flap. Winding up a blow, they draw back (arms over the head,
+//! their heads and legs, sheep put their heads down to graze, pigeons step
+//! along bobbing their heads, bend right down to peck at the ground, and
+//! flap. Winding up a blow, they draw back (arms over the head,
 //! fists raised, rearing up). Shot, they flash; killed, they fly apart:
 //! each part a piece flung off, bouncing off what it hits
 //! ([`crate::effects::Debris`]); a bomber's ball, a turtle's shell and a
 //! centipede's segments broken into chunks ([`Shape::shatter`]). Javelins
 //! in flight or stuck in things are always models, and so are the weapons
-//! creatures carry: in a walker's hand (raised at what it shoots at), under
-//! a fly, beside a ghost. (Energy balls are always their sprites: a ball
+//! creatures carry: in a walker's hand (raised at what it shoots at; a bow
+//! held up in its left, drawn with its right; a sword or a hammer up ahead,
+//! drawn back over its shoulder and brought down), under a fly, beside a
+//! ghost. (Energy balls are always their sprites: a ball
 //! looks the same from anywhere.)
 //!
 //! In third person the player is a walker too, in the grey of the gun
 //! sprite's hand and holding the weapon. It stands about, walks and runs,
 //! blending between them with its speed; leans into turns, speeding up and
-//! braking; jumps, falls, dashes and hovers; raises the gun to shoot,
-//! follows through throwing the javelin and lunges along it riding it. On
+//! braking; jumps, falls, dashes and hovers; raises the gun to shoot, the
+//! bow to draw it and the sword across the swing, follows through throwing
+//! the javelin and lunges along it riding it. On
 //! the surfboard (seen in first person too, looking down) it rides side-on,
 //! crouching as the hover pushes, leaning into its turns. Under the hang
 //! glider (seen in first person too) it lies along it.
@@ -471,7 +477,16 @@ mod centipede {
     pub const EYES: usize = 1;
     pub const BODY: usize = 2;
     pub const LEG: usize = 3;
-    pub const COUNT: usize = 4;
+    /// Its fangs (left, right), each turning about where it meets the head
+    /// ([`FANG_ROOT`], the right one's; the left's mirrored).
+    pub const FANGS: [usize; 2] = [4, 5];
+    pub const COUNT: usize = 6;
+    pub const FANG_ROOT: bevy::math::Vec3 = bevy::math::Vec3::new(0.11, -0.07, -0.2);
+    /// How far the fangs spread winding up a bite, and past shut they clamp
+    /// as it falls (rad); how long the clamp takes to ease off (s).
+    pub const FANG_OPEN: f32 = 0.75;
+    pub const FANG_CLAMP: f32 = 0.32;
+    pub const FANG_HOLD: f32 = 0.25;
 }
 
 #[derive(Resource)]
@@ -493,8 +508,8 @@ struct ModelAssets {
     skin: Handle<StandardMaterial>,
     /// The muzzle flash of the gun in hand, which shows from any side.
     burst: Handle<Mesh>,
-    /// Per side: lit, coloured by the meshes, glowing a little so they show
-    /// in the dark like the sprites do.
+    /// Per side: lit, coloured by the meshes (they don't glow: their eyes
+    /// do).
     body: Vec<Handle<StandardMaterial>>,
     /// Eyes: always bright.
     glow: Handle<StandardMaterial>,
@@ -623,10 +638,17 @@ fn centipede_shapes(skin: Color) -> Vec<Shape> {
     let dark = skin.darker(0.12);
     let mut parts: Vec<Shape> = (0..centipede::COUNT).map(|_| Shape::default()).collect();
     parts[centipede::HEAD].ball(Vec3::new(0.0, 0.0, -0.02), Vec3::new(0.25, 0.19, 0.27), 1, skin);
-    for x in [-1.0, 1.0] {
+    for (k, x) in [-1.0f32, 1.0].into_iter().enumerate() {
+        // Each fang from its root: out and forward, then hooking in to a
+        // point (shut, the points just cross), a barb on its inside.
+        let fang = &mut parts[centipede::FANGS[k]];
+        let (bend, tip) = (Vec3::new(0.015 * x, -0.02, -0.13), Vec3::new(-0.075 * x, -0.03, -0.23));
+        fang.ball(Vec3::ZERO, Vec3::splat(0.034), 0, dark);
+        fang.tube(Vec3::ZERO, bend, (0.032, 0.026), 5, dark);
+        fang.ball(bend, Vec3::splat(0.026), 0, dark);
+        fang.tube(bend, tip, (0.026, 0.004), 5, dark.darker(0.08));
+        fang.tube(bend * 0.6, bend * 0.6 + Vec3::new(-0.035 * x, -0.005, -0.02), (0.012, 0.003), 4, dark);
         let head = &mut parts[centipede::HEAD];
-        head.tube(Vec3::new(0.11 * x, -0.07, -0.2), Vec3::new(0.12 * x, -0.09, -0.33), (0.03, 0.025), 5, dark);
-        head.tube(Vec3::new(0.12 * x, -0.09, -0.33), Vec3::new(0.04 * x, -0.1, -0.42), (0.025, 0.01), 5, dark);
         head.tube(Vec3::new(0.08 * x, 0.14, -0.16), Vec3::new(0.2 * x, 0.42, -0.42), (0.015, 0.008), 4, skin);
         parts[centipede::EYES].ball(Vec3::new(0.11 * x, 0.07, -0.22), Vec3::new(0.05, 0.05, 0.035), 1, Color::WHITE);
     }
@@ -971,34 +993,54 @@ mod pigeon {
     pub const BODY: usize = 0;
     pub const HEAD: usize = 1;
     pub const WINGS: [usize; 2] = [2, 3];
+    pub const LEGS: [usize; 2] = [4, 5];
     /// How far below its body's middle (as tall as the player's) a pigeon
-    /// on the ground is.
+    /// on the ground is; how long its legs are (from the hips, under the
+    /// body's middle, to the soles).
     pub const LOW: f32 = 0.68;
+    pub const LEG: f32 = 0.11;
+    pub const HIPS: f32 = 0.06;
+    /// Where its beak's tip is, from its neck.
+    pub const BEAK: bevy::math::Vec3 = bevy::math::Vec3::new(0.0, 0.045, -0.115);
+    /// Pecking: how far it bends over (rad), and how far down its head jabs
+    /// on top of that, so the beak's tip reaches the ground.
+    pub const LEAN: f32 = 0.8;
+    pub const JAB: f32 = 1.04;
+    /// How far it walks a step (m).
+    pub const STEP: f32 = 0.1;
 }
 
-const PIGEON_JOINTS: [(Option<usize>, Vec3); 4] = [
+const PIGEON_JOINTS: [(Option<usize>, Vec3); 6] = [
     (None, Vec3::new(0.0, -pigeon::LOW, 0.0)),
     (Some(pigeon::BODY), Vec3::new(0.0, 0.06, -0.11)),
     (Some(pigeon::BODY), Vec3::new(-0.07, 0.04, 0.0)),
     (Some(pigeon::BODY), Vec3::new(0.07, 0.04, 0.0)),
+    // (The legs off the root, so they stay planted as the body tips over.)
+    (None, Vec3::new(-0.03, -pigeon::LOW - pigeon::HIPS, 0.0)),
+    (None, Vec3::new(0.03, -pigeon::LOW - pigeon::HIPS, 0.0)),
 ];
 
-/// A pigeon: a plump body with a tail and two thin legs, a head on a
-/// shimmering neck with a beak, and two wings.
+/// A pigeon: a plump body with a tail, a head on a shimmering neck with a
+/// beak, two wings, and two thin legs with three toes ahead and one behind.
 fn pigeon_meshes() -> Vec<Mesh> {
     let (grey, wing, bar) = (srgb(136, 146, 166), srgb(100, 110, 132), srgb(58, 62, 76));
     let (neck, beak, leg) = (srgb(104, 150, 126), srgb(236, 170, 70), srgb(214, 112, 112));
-    let mut p: Vec<Shape> = (0..4).map(|_| Shape::default()).collect();
+    let mut p: Vec<Shape> = (0..6).map(|_| Shape::default()).collect();
     let body = &mut p[pigeon::BODY];
     body.ball(Vec3::ZERO, Vec3::new(0.085, 0.08, 0.15), 1, grey);
     body.cuboid(Vec3::new(0.0, 0.0, 0.18), Vec3::new(0.05, 0.012, 0.07), Quat::from_rotation_x(0.15), bar);
-    for x in [-0.03, 0.03] {
-        body.tube(Vec3::new(x, -0.06, 0.0), Vec3::new(x, -0.17, 0.0), (0.008, 0.008), 4, leg);
+    for k in pigeon::LEGS {
+        let foot = Vec3::new(0.0, -pigeon::LEG, 0.0);
+        p[k].tube(Vec3::ZERO, foot + Vec3::Y * 0.004, (0.008, 0.007), 4, leg);
+        for (turned, long) in [(-0.45f32, 0.03f32), (0.0, 0.036), (0.45, 0.03), (PI, 0.018)] {
+            let rot = Quat::from_rotation_y(turned);
+            p[k].cuboid(foot + rot * Vec3::new(0.0, 0.003, -long * 0.5), Vec3::new(0.0035, 0.003, long * 0.5), rot, leg);
+        }
     }
     let head = &mut p[pigeon::HEAD];
     head.ball(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.045, 0.05, 0.045), 0, neck);
     head.ball(Vec3::new(0.0, 0.055, -0.02), Vec3::splat(0.052), 1, grey);
-    head.tube(Vec3::new(0.0, 0.05, -0.065), Vec3::new(0.0, 0.045, -0.115), (0.012, 0.003), 4, beak);
+    head.tube(Vec3::new(0.0, 0.05, -0.065), pigeon::BEAK, (0.012, 0.003), 4, beak);
     for x in [-0.04, 0.04] {
         head.ball(Vec3::new(x, 0.065, -0.045), Vec3::splat(0.012), 0, srgb(10, 10, 12));
     }
@@ -1102,7 +1144,7 @@ fn first_person_size(weapon: Weapon) -> f32 {
     match weapon {
         Weapon::Shotgun | Weapon::Rail | Weapon::Rocket => 0.72,
         Weapon::Smg | Weapon::Grenade | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => 0.85,
-        Weapon::Bow => 0.5,
+        Weapon::Bow => 1.0,
         _ => 1.0,
     }
 }
@@ -1271,14 +1313,23 @@ fn arm_meshes(weapon: Weapon) -> [Mesh; 3] {
             // between the tips, made to be drawn back by stretching it
             // along z about them (its middle a whole unit back, to be
             // squeezed: see `bow_parts`); the arrow on the string.
+            // (The limbs flat, wide across and thin front to back, as
+            // they are: from behind the string, it's their width that
+            // shows.)
             let limb = |s: f32| Vec3::new(0.0, BOW_TIP * s, (BOW_STRING + 0.01) * s * s - 0.01);
-            frame.cuboid(at(0.0, -0.01), Vec3::new(0.014, 0.07, 0.018), Quat::IDENTITY, srgb(96, 60, 38));
+            frame.cuboid(at(0.0, -0.01), Vec3::new(0.02, 0.085, 0.022), Quat::IDENTITY, srgb(96, 60, 38));
+            frame.cuboid(at(0.0, -0.01), Vec3::new(0.022, 0.035, 0.024), Quat::IDENTITY, srgb(60, 40, 30));
             for k in 0..12 {
                 let (s0, s1) = (k as f32 / 12.0, (k + 1) as f32 / 12.0);
-                let (r0, r1) = (0.016 - 0.009 * s0, 0.016 - 0.009 * s1);
-                for side in [-1.0, 1.0] {
-                    frame.tube(limb(s0 * side), limb(s1 * side), (r0, r1), 5, wood);
+                for side in [-1.0f32, 1.0] {
+                    let (a, b) = (limb(s0 * side), limb(s1 * side));
+                    let width = 0.032 - 0.02 * (s0 + s1) * 0.5;
+                    let rot = Quat::from_rotation_arc(Vec3::Y, (b - a).normalize_or(Vec3::Y));
+                    frame.cuboid((a + b) * 0.5, Vec3::new(width * 0.5, a.distance(b) * 0.5 + 0.003, 0.006), rot, wood);
                 }
+            }
+            for side in [-1.0f32, 1.0] {
+                frame.ball(limb(side), Vec3::new(0.012, 0.012, 0.012), 0, srgb(60, 40, 30));
             }
             let (top, bottom, nock) = (at(BOW_TIP, BOW_STRING), at(-BOW_TIP, BOW_STRING), at(0.0, BOW_STRING + 1.0));
             moving.tube(top, nock, (0.003, 0.003), 4, srgb(236, 230, 214));
@@ -1560,13 +1611,8 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
             ..default()
         }),
         burst,
-        body: (0..COLORS.len())
-            .map(|c| {
-                // A third of their colour, as dim as the enemies' red.
-                let emissive = LinearRgba::from(side_color(c)) * 0.33;
-                materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, emissive, ..default() })
-            })
-            .collect(),
+        // (Lit as anything else is: only the eyes glow.)
+        body: (0..COLORS.len()).map(|_| materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, ..default() })).collect(),
         glow: materials.add(StandardMaterial { base_color: srgb(255, 214, 96), unlit: true, ..default() }),
         hurt: materials.add(StandardMaterial { emissive: LinearRgba::rgb(6.0, 2.4, 2.2), ..default() }),
         arms,
@@ -1633,6 +1679,8 @@ struct Held {
     model: Option<Entity>,
     sprite: Entity,
     raise: f32,
+    /// A bow's string and arrow, drawn back as it draws.
+    bow: Option<(Entity, Entity)>,
 }
 
 /// For the sprites, what a walker holds beside them.
@@ -1645,6 +1693,8 @@ struct SegmentRig {
     root: Entity,
     body: Entity,
     eyes: Option<Entity>,
+    /// The head's fangs (left, right).
+    fangs: Option<[Entity; 2]>,
     legs: [Entity; 2],
     flashing: bool,
 }
@@ -1675,7 +1725,8 @@ fn skin(assets: &ModelAssets, b: &Brain) -> Handle<StandardMaterial> {
 
 /// A weapon to hold as a child of `parent`: a gun or a launcher (its grip
 /// at the origin, the barrel along -z) or a javelin (likewise).
-fn weapon_model(commands: &mut Commands, assets: &ModelAssets, weapon: Weapon, parent: Entity) -> Entity {
+/// And for a bow, its string and its arrow (to draw them back), as at rest.
+fn weapon_model(commands: &mut Commands, assets: &ModelAssets, weapon: Weapon, parent: Entity) -> (Entity, Option<(Entity, Entity)>) {
     let root = commands.spawn((Transform::default(), Visibility::Inherited, ChildOf(parent))).id();
     let parts: Vec<(&Handle<Mesh>, &Handle<StandardMaterial>)> = match (weapon, arm(weapon)) {
         (_, Some(k)) => {
@@ -1685,10 +1736,20 @@ fn weapon_model(commands: &mut Commands, assets: &ModelAssets, weapon: Weapon, p
         (Weapon::Javelin, _) => vec![(&assets.javelin.mesh, &assets.javelin.material)],
         _ => Vec::new(),
     };
-    for (mesh, material) in parts {
-        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(root)));
-    }
-    root
+    let (string, arrow) = bow_parts(0.0, true);
+    let spawned: Vec<Entity> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(k, (mesh, material))| {
+            let tf = match (weapon, k) {
+                (Weapon::Bow, 1) => string,
+                (Weapon::Bow, 2) => arrow,
+                _ => Transform::default(),
+            };
+            commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), tf, ChildOf(root))).id()
+        })
+        .collect();
+    (root, (weapon == Weapon::Bow).then(|| (spawned[1], spawned[2])))
 }
 
 /// A centipede's segment (the head, if `head`) as a child of `parent`.
@@ -1702,8 +1763,9 @@ fn centipede_segment(commands: &mut Commands, assets: &ModelAssets, colour: usiz
     };
     let body = part(if head { HEAD } else { BODY }, skin);
     let eyes = head.then(|| part(EYES, &assets.glow));
+    let fangs = head.then(|| FANGS.map(|k| part(k, skin)));
     let legs = [part(LEG, skin), part(LEG, skin)];
-    SegmentRig { root, body, eyes, legs, flashing: false }
+    SegmentRig { root, body, eyes, fangs, legs, flashing: false }
 }
 
 /// Give every new creature its model, hidden or shown as the switch says,
@@ -1746,13 +1808,21 @@ fn rig_new_creatures(
             }
         }
         let held = (b.weapon == Weapon::Javelin || arm(b.weapon).is_some()).then(|| {
-            let beside = weapon_model(&mut commands, &assets, b.weapon, entity);
+            let (beside, _) = weapon_model(&mut commands, &assets, b.weapon, entity);
             let walker = b.species == Species::Walker;
             if walker {
                 commands.entity(beside).insert((SpriteWeapon, sprite));
             }
-            let model = walker.then(|| weapon_model(&mut commands, &assets, b.weapon, parts[walker::FOREARMS[1]]));
-            Held { model, sprite: beside, raise: 0.0 }
+            // (In the left hand, a bow.)
+            let hand = parts.get(walker::FOREARMS[holding_hand(b.weapon)]).copied();
+            let (model, bow) = match hand.filter(|_| walker) {
+                Some(hand) => {
+                    let (model, bow) = weapon_model(&mut commands, &assets, b.weapon, hand);
+                    (Some(model), bow)
+                }
+                None => (None, None),
+            };
+            Held { model, sprite: beside, raise: 0.0, bow }
         });
         // Scattering when killed: outwards and up, tumbling, from a hash
         // of the entity so each one comes apart its own way.
@@ -1818,11 +1888,37 @@ fn kick(t: f32) -> f32 {
 /// grip in the fist, its barrel along the arm; the javelin held up past the
 /// arm, coming round to point along it as it's raised. Tiny unless `shown`.
 fn hand_grip(weapon: Weapon, raise: f32, shown: bool) -> Transform {
-    let (rotation, scale) = match weapon {
-        Weapon::Javelin => (Quat::from_rotation_x(SPEAR_UP).slerp(Quat::from_rotation_x(-FRAC_PI_2), raise), 1.0),
-        _ => (Quat::from_rotation_x(-FRAC_PI_2), HAND_GUN),
+    let grip = weapon_grip(weapon, raise);
+    if shown { grip } else { grip.with_scale(Vec3::splat(1e-4)) }
+}
+
+/// Swords and hammers are held across the fist, the handle through it
+/// from the thumb to the little finger as a hand with a thumb would hold
+/// one: the blade (or the head) out of the thumb's side, along the
+/// forearm's -z. Here, in the weapon's own frame, is where the hand closes
+/// round the handle.
+const SWUNG_GRIP: Vec3 = Vec3::new(0.0, 0.0, 0.012);
+
+/// How `weapon` sits in the fist, in the forearm's frame, held up
+/// (`raise` 1) or down: a gun by its grip, along the forearm; a sword or a
+/// hammer across it; a bow by its middle, upright down by the side and
+/// lying along the arm (its string to the body) held up; a javelin drawn
+/// back over the shoulder, then along the arm.
+fn weapon_grip(weapon: Weapon, raise: f32) -> Transform {
+    let along = Quat::from_rotation_x(-FRAC_PI_2);
+    let (translation, rotation, scale) = match weapon {
+        Weapon::Javelin => (HAND_GRIP, Quat::from_rotation_x(SPEAR_UP).slerp(along, raise), 1.0),
+        Weapon::Sword | Weapon::Hammer => (HAND - SWUNG_GRIP * HAND_GUN, Quat::IDENTITY, HAND_GUN),
+        Weapon::Bow => (HAND, Quat::IDENTITY.slerp(along, raise), HAND_GUN),
+        _ => (HAND_GRIP, along, HAND_GUN),
     };
-    Transform { translation: HAND_GRIP, rotation, scale: Vec3::splat(if shown { scale } else { 1e-4 }) }
+    Transform { translation, rotation, scale: Vec3::splat(scale) }
+}
+
+/// Which hand holds `weapon`: the bow the left (0), the right drawing the
+/// string; everything else the right (1).
+fn holding_hand(weapon: Weapon) -> usize {
+    if weapon == Weapon::Bow { 0 } else { 1 }
 }
 
 /// Where the right forearm is of a walker standing at `centre` (the middle
@@ -1907,6 +2003,14 @@ fn hold_weapons(
         {
             *tf = hand_grip(b.weapon, held.raise, shown);
         }
+        if let Some((string, arrow)) = held.bow {
+            let (drawn, nocked) = bow_parts(b.drawn(), b.since_attack > 0.3);
+            for (e, tf) in [(string, drawn), (arrow, nocked)] {
+                if let Ok(mut t) = transforms.get_mut(e) {
+                    *t = tf;
+                }
+            }
+        }
         if let Ok(mut tf) = transforms.get_mut(held.sprite) {
             *tf = match b.species {
                 Species::Walker => {
@@ -1987,9 +2091,10 @@ fn animate_creatures(
                     let mut pieces = vec![(segment.legs[0], skin.clone()), (segment.legs[1], skin.clone())];
                     match assets.shards.get(&(Species::Centipede, c.brain.colour, kind)) {
                         Some(shards) => shatter(&mut commands, segment.body, shards, skin.clone(), Vec3::Y * 0.5, 1.0),
-                        None => pieces.push((segment.body, skin)),
+                        None => pieces.push((segment.body, skin.clone())),
                     }
                     pieces.extend(segment.eyes.map(|e| (e, assets.glow.clone())));
+                    pieces.extend(segment.fangs.into_iter().flatten().map(|e| (e, skin.clone())));
                     for (part, material) in pieces {
                         let vel = Vec3::new(rand() * 2.5, 2.0 + rand().abs() * 2.5, rand() * 2.5);
                         let spin = Vec3::new(rand(), rand(), rand()) * 10.0;
@@ -2116,10 +2221,18 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Trans
         pose[ARMS[side]].rotation = turn(0.0, 0.0, -sign * spread) * turn(pitch, 0.0, 0.0);
         pose[FOREARMS[side]].rotation = turn(0.35 + 0.25 * stride + 0.3 * hunt + 0.5 * wind - 0.3 * swing, 0.0, 0.0);
     }
-    // The weapon up at the target: the gun kicking with each shot, the
-    // javelin drawn back over the shoulder, then following through.
-    let Some(raise) = rig.held.as_ref().map(|h| h.raise).filter(|r| *r > 0.01) else { return };
     let Ok(local) = <&mut [Transform; COUNT]>::try_from(pose) else { return };
+    // A sword or a hammer always in hand: up and ahead, drawn back over the
+    // shoulder winding up a blow, then down across.
+    if b.weapon.swung() && b.holding() {
+        let (blade, reach) = walker_blade(wind, b.since_attack);
+        wield(local, blade, reach, 1.0);
+        return;
+    }
+    // The weapon up at the target: the gun kicking with each shot, the
+    // javelin drawn back over the shoulder, then following through; the
+    // bow drawn.
+    let Some(raise) = rig.held.as_ref().map(|h| h.raise).filter(|r| *r > 0.01) else { return };
     let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z * 10.0;
     let shoulder = b.body.pos + root.transform_point(globals(local)[ARMS[1]].translation);
     let aim = root.rotation.inverse() * (b.aim.unwrap_or(b.body.pos + ahead) - shoulder).normalize_or(Vec3::NEG_Z);
@@ -2130,7 +2243,10 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Trans
         _ => 0.35 * kick(t),
     };
     let aim = Quat::from_axis_angle(aim.cross(Vec3::Y).normalize_or(Vec3::X), swing) * aim;
-    aim_arm(local, aim, raise);
+    match b.weapon {
+        Weapon::Bow => draw_bow(local, aim, b.drawn(), raise),
+        _ => aim_arm(local, aim, raise),
+    }
 }
 
 /// Bobbing, rings spinning and pulsing, the eye on what it's after,
@@ -2366,22 +2482,39 @@ fn pigeon_pose(rig: &mut Rig, b: &Brain, dt: f32, root: &mut Transform, pose: &m
     use pigeon::*;
     let speed = pace(b);
     let t = rig.time;
-    rig.phase = (rig.phase + speed * dt * TAU / 0.16) % TAU;
+    // (A whole stride, both feet, every two steps.)
+    rig.phase = (rig.phase + speed * dt * TAU / (2.0 * STEP)) % TAU;
     let flying = (b.body.mode == MoveMode::Fly) as u8 as f32;
     rig.ease += (flying - rig.ease) * (1.0 - (-12.0 * dt).exp());
     let air = rig.ease;
     root.rotation = Quat::from_rotation_y(b.body.yaw);
-    pose[BODY].translation.y += LOW * air + 0.02 * air * (9.0 * t).sin();
-    pose[BODY].rotation = turn(0.25 * air - 0.1, 0.0, 0.0);
-    let stride = (speed / 0.8).min(1.0) * (1.0 - air);
-    let pecking = (b.pose > 0.5 && speed < 0.2) as u8 as f32 * (1.0 - air);
-    let peck = pecking * (2.5 * TAU * t).sin().max(0.0);
-    pose[HEAD].translation.z -= 0.02 * stride * rig.phase.sin();
-    pose[HEAD].rotation = turn(-1.3 * peck, 0.0, 0.0);
+    // Pecking, it bends right over (eased: `hunt`, which pigeons don't),
+    // its head jabbing down to the ground and back up.
+    let bending = (b.pose > 0.5 && speed < 0.2) as u8 as f32 * (1.0 - air);
+    rig.hunt += (bending - rig.hunt) * (1.0 - (-8.0 * dt).exp());
+    let (bent, stride) = (rig.hunt, (speed / 0.4).min(1.0) * (1.0 - air));
+    let jab = bent * (2.5 * TAU * t).sin().max(0.0).powf(0.6);
+    let lift = LOW * air + 0.02 * air * (9.0 * t).sin();
+    pose[BODY].translation.y += lift;
+    pose[BODY].rotation = turn(0.25 * air - 0.1 - LEAN * bent, 0.0, 0.07 * stride * rig.phase.sin());
+    // Walking, its head thrusts forward at each step and holds still while
+    // the body catches up.
+    let bob = (2.0 * rig.phase).rem_euclid(TAU) / TAU;
+    pose[HEAD].translation.z -= 0.03 * stride * (bob - 0.5);
+    pose[HEAD].rotation = turn(-JAB * jab, 0.0, 0.0);
+    // The legs stepping (each foot off the ground as it swings forward),
+    // tucked back under the tail in the air.
+    for side in 0..2 {
+        let swing = rig.phase + side as f32 * PI;
+        let walking = turn(0.45 * stride * swing.sin(), 0.0, 0.0);
+        pose[LEGS[side]].translation.y += lift + 0.015 * stride * swing.cos().max(0.0);
+        pose[LEGS[side]].rotation = walking.slerp(turn(-1.3, 0.0, 0.0), air);
+    }
     for side in 0..2 {
         let out = if side == 0 { 1.0 } else { -1.0 };
-        // Folded down along the body; beating.
-        let folded = turn(0.0, 0.0, out * 1.3);
+        // Folded back along the body to the tail, drooping a little;
+        // beating.
+        let folded = Quat::from_rotation_y(1.4 * out) * Quat::from_rotation_z(0.25 * out);
         let beating = turn(0.0, 0.0, out * 0.95 * (28.0 * t).sin());
         pose[WINGS[side]].rotation = folded.slerp(beating, air);
     }
@@ -2428,10 +2561,23 @@ fn centipede_pose(
                 tf.rotation = Quat::from_rotation_y(PI * side as f32 + stride * wave.sin());
             }
         }
+        // The fangs: twitching; spreading wide as a bite winds up, then
+        // snapping shut past each other as it falls, and easing off.
+        if let Some(fangs) = s.fangs {
+            let clamp = (1.0 - b.since_attack / centipede::FANG_HOLD).clamp(0.0, 1.0);
+            let open = centipede::FANG_OPEN * rearing - centipede::FANG_CLAMP * clamp * clamp + 0.06 * (rig.time * 7.0).sin();
+            for (side, &fang) in fangs.iter().enumerate() {
+                if let Ok((mut tf, _)) = parts.get_mut(fang) {
+                    let x = if side == 0 { -1.0 } else { 1.0 };
+                    tf.translation = centipede::FANG_ROOT * Vec3::new(x, 1.0, 1.0);
+                    tf.rotation = Quat::from_rotation_y(-x * open);
+                }
+            }
+        }
         let flash = seg.hurt > 0.0;
         if flash != s.flashing {
             s.flashing = flash;
-            for part in [s.body, s.legs[0], s.legs[1]] {
+            for part in [s.body, s.legs[0], s.legs[1]].into_iter().chain(s.fangs.into_iter().flatten()) {
                 if let Ok((_, Some(mut material))) = parts.get_mut(part) {
                     material.0 = if flash { assets.hurt.clone() } else { skin.clone() };
                 }
@@ -2473,6 +2619,13 @@ struct GunFlash {
 /// view), and how big it is: small and close, so it never reaches into
 /// walls.
 const GUN_AT: Vec3 = Vec3::new(0.075, -0.085, -0.17);
+/// Where the bow's held, by the left hand: out to the left, so it's seen a
+/// little from the side (from right behind the string, as an archer sees
+/// it, it'd be only a line), its arrow along the view (so pointing, on the
+/// screen, at the crosshair); and where the right elbow is, drawing it,
+/// below the chin.
+const BOW_HELD: Vec3 = Vec3::new(-0.17, -0.045, -0.42);
+const DRAW_ELBOW: Vec3 = Vec3::new(0.08, -0.34, -0.06);
 const GUN_SCALE: f32 = 0.5;
 /// Where the hand is round the grip, in the gun's own frame: where the
 /// body's is, holding it in third person.
@@ -2589,20 +2742,42 @@ fn animate_gun(
                 at += (dir - sword::REST.normalize()) * Vec3::new(0.075, 0.05, 0.03);
                 tf.rotation = lag * Quat::from_rotation_arc(Vec3::NEG_Z, dir);
             }
-            // The bow: canted, the top in towards the middle; coming up and
-            // in as it's drawn. (Held out further than the guns, so the
-            // string and the arrow drawn back stay in front of the eye.)
+            // The bow, in the left hand out ahead, left of the middle:
+            // canted, its top leaning in; coming up a little as it's drawn.
             Weapon::Bow => {
-                at += Vec3::new(-0.025, 0.02, -0.13) + Vec3::new(-0.03, 0.035, 0.0) * bow.draw;
-                tf.rotation *= Quat::from_rotation_z(0.38);
+                at += BOW_HELD - GUN_AT + Vec3::new(0.0, 0.012, 0.0) * bow.draw;
+                tf.rotation = lag * Quat::from_rotation_z(-0.22);
             }
             _ => {}
         }
         tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
         // The fist stays its own size, whatever it holds.
         tf.scale = Vec3::splat(GUN_SCALE * fov);
-        hand.0 = Some(tf.mul_transform(Transform::from_translation(GRIP)));
+        let fist = *tf;
+        hand.right = Some(tf.mul_transform(Transform::from_translation(GRIP)));
         tf.scale *= first_person_size(weapon);
+        match weapon {
+            // A sword's handle across the fist: the forearm off at an angle
+            // to the blade, as near the elbow's way as that lets it.
+            Weapon::Sword | Weapon::Hammer => {
+                let grip = tf.transform_point(SWUNG_GRIP);
+                hand.right = Some(fist.with_translation(grip));
+                let blade = tf.rotation * Vec3::NEG_Z;
+                let elbow = (Vec3::new(ELBOW.x * fov, ELBOW.y * fov, ELBOW.z) - grip).normalize_or(Vec3::NEG_Y);
+                let side = (elbow - blade * blade.dot(elbow)).normalize_or(Vec3::NEG_Y);
+                hand.toward = Some(blade * CROSS.cos() + side * CROSS.sin());
+            }
+            // The bow in the left fist by its middle; the right on the
+            // string, drawn back with it.
+            Weapon::Bow => {
+                hand.left = Some(fist);
+                let nock = tf.transform_point(Vec3::Z * (BOW_STRING + BOW_PULL * bow.draw));
+                hand.right = (bow.draw > 0.02).then(|| fist.with_translation(nock));
+                let elbow = Vec3::new(DRAW_ELBOW.x * fov, DRAW_ELBOW.y * fov, DRAW_ELBOW.z);
+                hand.toward = Some((elbow - nock).normalize_or(Vec3::NEG_Y));
+            }
+            _ => {}
+        }
         if weapon == Weapon::Bow {
             let (string, arrow) = bow_parts(bow.draw, bow.nocked());
             if let Ok(mut moving) = parts.get_mut(gun.moving) {
@@ -2734,29 +2909,43 @@ fn animate_javelin(
     tf.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize());
     // Round the shaft, the fist the same size as on the gun's grip.
     let rotation = tf.rotation * Quat::from_rotation_x(FRAC_PI_2);
-    hand.0 = Some(Transform { rotation, scale: Vec3::splat(GUN_SCALE * fov), ..*tf });
+    hand.right = Some(Transform { rotation, scale: Vec3::splat(GUN_SCALE * fov), ..*tf });
     tf.scale = Vec3::splat(if held { JAVELIN_SCALE * fov } else { 1e-4 });
 }
 
 // ---------------------------------------------------------------------------
 // The arm in first person
 
-/// Where the fist holding the weapon in first person is, from the eye, this
-/// frame (in the gun's frame and scale), if one is held: set by the weapons'
-/// animations, then taken by [`animate_arm`].
+/// Where the fists are in first person, from the eye, this frame (in the
+/// gun's frame and scale): the right one, holding the weapon (or the bow's
+/// string), and which way its forearm goes from it if not to the elbow
+/// below the bottom right of the view (a sword's, across its handle); the
+/// left one, holding the bow. Set by the weapons' animations, then taken by
+/// [`animate_arm`].
 #[derive(Resource, Default)]
-struct FirstPersonHand(Option<Transform>);
+struct FirstPersonHand {
+    right: Option<Transform>,
+    toward: Option<Vec3>,
+    left: Option<Transform>,
+}
 
-/// The fist (on its entity), and the forearm.
+/// The fist (on its entity), and the forearm; the left hand's likewise.
 #[derive(Component)]
 struct Arm {
     forearm: Entity,
+    left: [Entity; 2],
 }
 
 /// Where the forearm comes from, below the bottom right of the view (at the
-/// default field of view), and how thick it is at the wrist.
+/// default field of view), and how thick it is at the wrist; the left
+/// one's, below the bottom left.
 const ELBOW: Vec3 = Vec3::new(0.2, -0.3, -0.05);
+const LEFT_ELBOW: Vec3 = Vec3::new(-0.22, -0.32, -0.12);
 const WRIST: f32 = 0.04 / HAND_GUN * GUN_SCALE;
+/// A sword's handle crosses the fist at this angle to the forearm (rad):
+/// a right angle would point the blade out to the side, the wrist cocks
+/// it up and forward.
+const CROSS: f32 = 2.0;
 
 /// Always there, tiny while no weapon's in hand (see `animate_gun`).
 fn spawn_arm(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<Entity, With<MainCamera>>) {
@@ -2766,7 +2955,8 @@ fn spawn_arm(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<En
     };
     let forearm = part(&mut commands, &assets.arm[1]);
     let fist = part(&mut commands, &assets.arm[0]);
-    commands.entity(fist).insert(Arm { forearm });
+    let left = [part(&mut commands, &assets.arm[0]), part(&mut commands, &assets.arm[1])];
+    commands.entity(fist).insert(Arm { forearm, left });
 }
 
 /// The fist where the weapon's held, and the forearm from the wrist to the
@@ -2778,26 +2968,35 @@ fn animate_arm(
     mut parts: Query<&mut Transform>,
 ) {
     let Ok((fist, arm)) = arms.single() else { return };
-    let Some(at) = hand.0.take() else {
-        for e in [fist, arm.forearm] {
-            if let Ok(mut tf) = parts.get_mut(e) {
-                tf.scale = Vec3::splat(1e-4);
-            }
-        }
-        return;
-    };
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
-    let elbow = Vec3::new(ELBOW.x * fov, ELBOW.y * fov, ELBOW.z);
-    // From inside the fist, so the end of the wrist doesn't show.
-    let wrist = at.translation + (elbow - at.translation).normalize_or_zero() * (0.03 * at.scale.x);
-    if let Ok(mut tf) = parts.get_mut(fist) {
-        *tf = at;
-    }
-    if let Ok(mut tf) = parts.get_mut(arm.forearm) {
-        let along = elbow - wrist;
-        tf.translation = wrist;
-        tf.rotation = Quat::from_rotation_arc(Vec3::Z, along.normalize_or(Vec3::Z));
-        tf.scale = Vec3::new(WRIST * fov, WRIST * fov, along.length());
+    let toward = hand.toward.take();
+    let hands = [(hand.right.take(), [fist, arm.forearm], ELBOW, toward), (hand.left.take(), arm.left, LEFT_ELBOW, None)];
+    for (at, [fist, forearm], elbow, toward) in hands {
+        let Some(at) = at else {
+            for e in [fist, forearm] {
+                if let Ok(mut tf) = parts.get_mut(e) {
+                    tf.scale = Vec3::splat(1e-4);
+                }
+            }
+            continue;
+        };
+        // To the elbow out of sight, or (a sword's) on along its own way,
+        // far enough to be out of sight too.
+        let elbow = match toward {
+            Some(way) => at.translation + way * 0.7,
+            None => Vec3::new(elbow.x * fov, elbow.y * fov, elbow.z),
+        };
+        // From inside the fist, so the end of the wrist doesn't show.
+        let wrist = at.translation + (elbow - at.translation).normalize_or_zero() * (0.03 * at.scale.x);
+        if let Ok(mut tf) = parts.get_mut(fist) {
+            *tf = at;
+        }
+        if let Ok(mut tf) = parts.get_mut(forearm) {
+            let along = elbow - wrist;
+            tf.translation = wrist;
+            tf.rotation = Quat::from_rotation_arc(Vec3::Z, along.normalize_or(Vec3::Z));
+            tf.scale = Vec3::new(WRIST * fov, WRIST * fov, along.length());
+        }
     }
 }
 
@@ -2809,8 +3008,10 @@ fn animate_arm(
 struct Avatar {
     parts: Vec<Entity>,
     /// The weapons it can hold in its fist, in the order of [`ARMS`] (the
-    /// one in hand showing), and the flash and the light at the muzzle.
+    /// one in hand showing; the bow in the left), the bow's string and
+    /// arrow, and the flash and the light at the muzzle.
     arms: Vec<Entity>,
+    bow: Option<(Entity, Entity)>,
     flash: Entity,
     light: Entity,
     /// The javelin in hand (tiny while it isn't).
@@ -3196,19 +3397,93 @@ fn globals(local: &[Transform]) -> Vec<Transform> {
 /// out to the side, so that from behind the gun shows beside the head; the
 /// forearm points the gun, the right way up.
 fn aim_arm(local: &mut [Transform; walker::COUNT], aim: Vec3, w: f32) {
+    aim_limb(local, 1, aim, None, w);
+}
+
+/// Point the `side` arm (0 left, 1 right) along `aim` (in the model's
+/// frame) by `w`, turning the body and head towards it: the upper arm out
+/// to its side, the forearm along the aim with its -z towards `top` (the
+/// top of a gun, a sword's blade; none: up).
+fn aim_limb(local: &mut [Transform; walker::COUNT], side: usize, aim: Vec3, top: Option<Vec3>, w: f32) {
     use walker::*;
+    let out = if side == 1 { 1.0 } else { -1.0 };
     let yaw = (-aim.x).atan2(-aim.z).clamp(-1.6, 1.6);
     local[TORSO].rotation = Quat::from_rotation_y(0.5 * yaw * w) * local[TORSO].rotation;
     local[HEAD].rotation = Quat::from_rotation_y(0.3 * yaw * w) * local[HEAD].rotation;
     let torso = globals(local)[TORSO].rotation;
-    let upper = (torso.inverse() * aim + Vec3::X * 1.2).normalize_or(Vec3::X);
-    local[ARMS[1]].rotation = local[ARMS[1]].rotation.slerp(Quat::from_rotation_arc(Vec3::NEG_Y, upper), w);
-    // The forearm's -y along the aim and its -z (the top of the gun) up.
-    let arm = globals(local)[ARMS[1]].rotation;
+    let upper = (torso.inverse() * aim + Vec3::X * (1.2 * out)).normalize_or(Vec3::X * out);
+    local[ARMS[side]].rotation = local[ARMS[side]].rotation.slerp(Quat::from_rotation_arc(Vec3::NEG_Y, upper), w);
+    let arm = globals(local)[ARMS[side]].rotation;
     let along = -aim.normalize_or(Vec3::NEG_Z);
-    let top = (Vec3::Y - along * along.y).normalize_or(Vec3::NEG_Z);
+    let up = (Vec3::Y - along * along.y).normalize_or(Vec3::NEG_Z);
+    let top = top.and_then(|t| (t - along * along.dot(t)).try_normalize()).unwrap_or(up);
     let want = arm.inverse() * Quat::from_mat3(&Mat3::from_cols(along.cross(-top), along, -top));
-    local[FOREARMS[1]].rotation = local[FOREARMS[1]].rotation.slerp(want, w);
+    local[FOREARMS[side]].rotation = local[FOREARMS[side]].rotation.slerp(want, w);
+}
+
+/// Bend the `side` arm by `w` so its hand is at `at` (in the model's
+/// frame), or as near as it reaches: the elbow out to that side and down.
+fn reach_arm(local: &mut [Transform; walker::COUNT], side: usize, at: Vec3, w: f32) {
+    use walker::*;
+    let out = if side == 1 { 1.0 } else { -1.0 };
+    let g = globals(local);
+    let shoulder = g[ARMS[side]].translation;
+    let (upper_len, fore_len) = (WALKER_JOINTS[FOREARMS[side]].1.length(), HAND.length());
+    let to = at - shoulder;
+    let far = to.length().clamp(0.05, upper_len + fore_len - 1e-3);
+    let dir = to.normalize_or(Vec3::NEG_Y);
+    let pole = Vec3::new(out, -1.0, 0.3).normalize();
+    let bend = (pole - dir * dir.dot(pole)).normalize_or(Vec3::NEG_Y);
+    let cos = ((upper_len * upper_len + far * far - fore_len * fore_len) / (2.0 * upper_len * far)).clamp(-1.0, 1.0);
+    let upper = dir * cos + bend * (1.0 - cos * cos).max(0.0).sqrt();
+    let elbow = shoulder + upper * upper_len;
+    let fore = (shoulder + dir * far - elbow).normalize_or(dir);
+    let want = g[TORSO].rotation.inverse() * Quat::from_rotation_arc(Vec3::NEG_Y, upper);
+    local[ARMS[side]].rotation = local[ARMS[side]].rotation.slerp(want, w);
+    let arm = globals(local)[ARMS[side]].rotation;
+    let want = arm.inverse() * Quat::from_rotation_arc(Vec3::NEG_Y, fore);
+    local[FOREARMS[side]].rotation = local[FOREARMS[side]].rotation.slerp(want, w);
+}
+
+/// A bow held up along `aim` (in the model's frame) in the left hand, by
+/// `w`, the right hand on the string drawn back `draw` of the way.
+fn draw_bow(local: &mut [Transform; walker::COUNT], aim: Vec3, draw: f32, w: f32) {
+    use walker::*;
+    aim_limb(local, 0, aim, None, w);
+    let bow = globals(local)[FOREARMS[0]].mul_transform(weapon_grip(Weapon::Bow, w));
+    let nock = bow.transform_point(Vec3::Z * (BOW_STRING + BOW_PULL * draw));
+    reach_arm(local, 1, nock, w);
+}
+
+/// A sword (or a hammer) held by `w` in the right hand with its blade
+/// along `blade` (in the model's frame): the forearm across the blade, as
+/// near to `reach` as that lets it (the blade out of the thumb's side).
+fn wield(local: &mut [Transform; walker::COUNT], blade: Vec3, reach: Vec3, w: f32) {
+    let blade = blade.normalize_or(Vec3::NEG_Z);
+    let aim = (reach - blade * blade.dot(reach)).normalize_or(Vec3::NEG_Y);
+    aim_limb(local, 1, aim, Some(blade), w);
+}
+
+/// Where a walker's sword (or hammer) points (in its own frame) as it
+/// fights: up and ahead; drawn back over its shoulder as it winds up
+/// (`wind`, 0 to 1); `since` seconds after the blow fell, down across and
+/// back up. And which way its forearm wants to go meanwhile.
+fn walker_blade(wind: f32, since: f32) -> (Vec3, Vec3) {
+    let rest = Vec3::new(0.05, 0.62, -0.78).normalize();
+    let back = Vec3::new(0.3, 0.6, 0.75).normalize();
+    let down = Vec3::new(-0.35, -0.45, -0.82).normalize();
+    let low = Vec3::new(0.1, -0.8, -0.6).normalize();
+    let high = Vec3::new(0.1, 0.55, -0.8).normalize();
+    let blade = if wind > 0.0 {
+        rest.slerp(back, ease_in_out(wind))
+    } else if since < 0.18 {
+        back.slerp(down, ease_in_out(since / 0.18))
+    } else if since < 0.6 {
+        down.slerp(rest, ease_in_out((since - 0.18) / 0.42))
+    } else {
+        rest
+    };
+    (blade, low.slerp(high, ease_in_out(wind)))
 }
 
 /// Where the muzzle of the `weapon` the body holds up at `target` is (third
@@ -3228,17 +3503,14 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         let mesh = Mesh3d(assets.player[k].clone());
         parts.push(commands.spawn((mesh, MeshMaterial3d(material.clone()), Transform::from_translation(*at), ChildOf(parent))).id());
     }
-    let grip = Transform { translation: HAND_GRIP, rotation: Quat::from_rotation_x(-FRAC_PI_2), scale: Vec3::splat(HAND_GUN) };
     let forearm = parts[walker::FOREARMS[1]];
+    let mut bow = None;
     let arms = ARMS
         .iter()
-        .enumerate()
-        .map(|(k, &weapon)| {
-            let root = commands.spawn((grip, Visibility::Hidden, ChildOf(forearm))).id();
-            let glow = third_material(&assets, weapon);
-            for (mesh, material) in assets.arms[k].iter().zip([&assets.metal, &assets.metal, glow]) {
-                commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), ChildOf(root)));
-            }
+        .map(|&weapon| {
+            let (root, strings) = weapon_model(&mut commands, &assets, weapon, parts[walker::FOREARMS[holding_hand(weapon)]]);
+            commands.entity(root).insert((weapon_grip(weapon, 0.0), Visibility::Hidden));
+            bow = bow.or(strings);
             root
         })
         .collect();
@@ -3269,6 +3541,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
     commands.entity(root).insert(Avatar {
         parts,
         arms,
+        bow,
         flash,
         light,
         spear,
@@ -3476,7 +3749,31 @@ fn animate_avatar(
         };
         let aim = rot.inverse() * aim;
         let aim = Quat::from_axis_angle(aim.cross(Vec3::Y).normalize_or(Vec3::X), swing) * aim;
-        aim_arm(&mut local, aim, a.aim);
+        match weapon {
+            // The sword across the fist, its blade where the swing has it,
+            // the forearm reaching forward and down as near as that lets it.
+            _ if weapon.swung() && along.is_none() => {
+                let reach = rot.inverse() * (player.look_rotation() * Vec3::new(0.15, -0.75, -0.65));
+                wield(&mut local, aim, reach, a.aim);
+            }
+            Weapon::Bow if along.is_none() => draw_bow(&mut local, aim, bow.draw, a.aim),
+            _ => aim_arm(&mut local, aim, a.aim),
+        }
+    }
+    // The bow up along the arm as it's raised; its string drawn back.
+    if let Some(k) = arm(Weapon::Bow)
+        && let Some(&held) = a.arms.get(k)
+        && let Ok(mut tf) = parts.get_mut(held)
+    {
+        *tf = weapon_grip(Weapon::Bow, a.aim);
+    }
+    if let Some((string, arrow)) = a.bow {
+        let (drawn, nocked) = bow_parts(bow.draw, bow.nocked());
+        for (e, tf) in [(string, drawn), (arrow, nocked)] {
+            if let Ok(mut t) = parts.get_mut(e) {
+                *t = tf;
+            }
+        }
     }
     for (&part, pose) in a.parts.iter().zip(local) {
         if let Ok(mut tf) = parts.get_mut(part) {
@@ -3581,6 +3878,28 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_pecking_pigeon_reaches_the_ground_and_stands_on_its_feet() {
+        use pigeon::*;
+        // Bent right over, the head jabbed down: the beak's tip at the
+        // ground the feet stand on (the root's the middle of its body as
+        // tall as the player's, so the ground's that far under it).
+        let ground = -(crate::player::HALF + crate::player::RADIUS);
+        let mut local: Vec<Transform> = PIGEON_JOINTS.iter().map(|(_, at)| Transform::from_translation(*at)).collect();
+        local[BODY].rotation = turn(-0.1 - LEAN, 0.0, 0.0);
+        local[HEAD].rotation = turn(-JAB, 0.0, 0.0);
+        let mut world: Vec<Transform> = Vec::new();
+        for (k, (parent, _)) in PIGEON_JOINTS.iter().enumerate() {
+            world.push(parent.map_or(local[k], |p| world[p].mul_transform(local[k])));
+        }
+        let tip = world[HEAD].transform_point(BEAK);
+        assert!(tip.y > ground - 0.01 && tip.y < ground + 0.025, "the beak's tip {} m over the ground", tip.y - ground);
+        for leg in LEGS {
+            let sole = world[leg].transform_point(Vec3::new(0.0, -LEG, 0.0));
+            assert!((sole.y - ground).abs() < 0.005, "a foot {} m off the ground", sole.y - ground);
+        }
     }
 
     #[test]

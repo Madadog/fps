@@ -33,9 +33,13 @@ impl Plugin for FlashlightPlugin {
     }
 }
 
+/// The flashlight's lamp (its shadows are its own setting's).
+#[derive(Component)]
+pub struct Lamp;
+
 fn setup(mut commands: Commands, mut flashlight: ResMut<Flashlight>) {
     let lamp = SpotLight { intensity: 0.0, color: Color::srgb(1.0, 0.95, 0.85), shadow_map_near_z: CLEAR, ..default() };
-    flashlight.lamp = Some(commands.spawn((lamp, Transform::default(), Visibility::Hidden)).id());
+    flashlight.lamp = Some(commands.spawn((Lamp, lamp, Transform::default(), Visibility::Hidden)).id());
 }
 
 /// I turns it on and off; it goes where the eye does and looks where it

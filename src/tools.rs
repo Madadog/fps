@@ -15,6 +15,11 @@
 //! Blink: holding right click shows where it would go (on what the
 //! crosshair's on, if there's room to stand there, within its reach);
 //! letting go puts the body there in a flash.
+//!
+//! In first person the left hand works them: the hook in it, thrown
+//! forward as it flies out and cranking the rope in after; a glow in it
+//! for the blink, swelling and pulsing as it's aimed, pushed out in a
+//! flash as it goes.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -42,6 +47,17 @@ const TOW_SLACK: f32 = 0.5;
 const TOW_NEAR: f32 = 3.5;
 /// After a blink, the next can't be for this long (s).
 const BLINK_REST: f32 = 0.35;
+/// The left hand in first person (from the eye, at the default field of
+/// view): where it rests, low at the bottom left; up in view working a
+/// tool; thrown forward; where the elbow is, out of sight; how big the
+/// fist is (m).
+const FIST_REST: Vec3 = Vec3::new(-0.19, -0.2, -0.3);
+const FIST_UP: Vec3 = Vec3::new(-0.13, -0.125, -0.34);
+const FIST_THROWN: Vec3 = Vec3::new(-0.07, -0.08, -0.46);
+const LEFT_ELBOW: Vec3 = Vec3::new(-0.26, -0.36, -0.02);
+const FIST: f32 = 0.026;
+/// How long the blink's flash in the hand lasts (s).
+const FLASH: f32 = 0.3;
 
 /// What the hook's in.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +95,15 @@ pub struct Tools {
     /// the rope tied to it once the hook bites.
     towed: Option<Entity>,
     towing: Option<Rope>,
+    /// The left hand in first person: its fist, forearm, the hook held in
+    /// it and the blink's glow; where the fist is (from the eye, at the
+    /// default field of view, eased), how bright the glow is (eased), the
+    /// flash after a blink, and the time, to pulse and crank by.
+    left: Option<[Entity; 4]>,
+    fist: Vec3,
+    glow: f32,
+    flash: f32,
+    time: f32,
 }
 
 impl Tools {
@@ -98,7 +123,8 @@ impl Plugin for ToolsPlugin {
         app.init_resource::<Tools>()
             .add_systems(Startup, setup)
             .add_systems(Update, (grapple, blink).chain().before(PlayerSet))
-            .add_systems(Update, (draw, aim_blink).after(PlayerSet).after(CreatureSet));
+            .add_systems(PostStartup, spawn_left)
+            .add_systems(Update, (left_hand, draw, aim_blink).chain().after(PlayerSet).after(CreatureSet).after(crate::props::PhysicsSet));
     }
 }
 
@@ -118,9 +144,136 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
     line.tube(Vec3::ZERO, Vec3::Y, (0.012, 0.012), 5, cord);
     let material = materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.6, ..default() });
     let hidden = (Transform::from_scale(Vec3::splat(1e-4)), Visibility::Visible);
-    let hook = commands.spawn((Mesh3d(meshes.add(hook.mesh())), MeshMaterial3d(material.clone()), hidden)).id();
-    let rope = commands.spawn((Mesh3d(meshes.add(line.mesh())), MeshMaterial3d(material), hidden)).id();
-    commands.insert_resource(Tools { rope: Some(rope), hook: Some(hook), ..default() });
+    let hook_mesh = meshes.add(hook.mesh());
+    let hook = commands.spawn((Mesh3d(hook_mesh.clone()), MeshMaterial3d(material.clone()), hidden)).id();
+    let rope = commands.spawn((Mesh3d(meshes.add(line.mesh())), MeshMaterial3d(material.clone()), hidden)).id();
+    commands.insert_resource(Tools { rope: Some(rope), hook: Some(hook), fist: FIST_REST, ..default() });
+    commands.insert_resource(LeftLooks {
+        hook: hook_mesh,
+        steel: material,
+        ball: meshes.add(Sphere::new(1.0).mesh().ico(2).expect("a ball")),
+        tube: meshes.add(Cylinder::new(1.0, 1.0).mesh().resolution(8)),
+        skin: materials.add(StandardMaterial { base_color: srgb(95, 95, 95), perceptual_roughness: 0.85, reflectance: 0.15, ..default() }),
+        glow: materials.add(StandardMaterial { base_color: srgb(150, 235, 255), unlit: true, ..default() }),
+    });
+}
+
+/// What the left hand's made of.
+#[derive(Resource)]
+struct LeftLooks {
+    hook: Handle<Mesh>,
+    steel: Handle<StandardMaterial>,
+    ball: Handle<Mesh>,
+    /// A cylinder 1 across and 1 long, along y about the origin.
+    tube: Handle<Mesh>,
+    skin: Handle<StandardMaterial>,
+    glow: Handle<StandardMaterial>,
+}
+
+/// The left hand's parts, on the camera, tiny until a tool's picked.
+fn spawn_left(mut commands: Commands, looks: Res<LeftLooks>, mut tools: ResMut<Tools>, camera: Single<Entity, With<crate::MainCamera>>) {
+    let tiny = Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(1e-4));
+    let mut part = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>| {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), tiny, ChildOf(*camera))).id()
+    };
+    let fist = part(&looks.ball, &looks.skin);
+    let forearm = part(&looks.tube, &looks.skin);
+    let hook = part(&looks.hook, &looks.steel);
+    let orb = part(&looks.ball, &looks.glow);
+    tools.left = Some([fist, forearm, hook, orb]);
+}
+
+/// The left hand in first person, with the grappling hook or blink picked:
+/// at rest low at the bottom left (the hook in it, or a faint glow);
+/// thrown forward as the hook flies out, then cranking the rope in while
+/// it holds; up in view with the glow swelling and pulsing while a blink's
+/// aimed, pushed out in a flash as it goes.
+#[allow(clippy::too_many_arguments)]
+fn left_hand(
+    time: Res<Time>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    spawn: Res<SpawnSettings>,
+    possession: Res<Possession>,
+    player: Res<Player>,
+    mut tools: ResMut<Tools>,
+    mut parts: Query<&mut Transform>,
+) {
+    let Some([fist, forearm, hook, orb]) = tools.left else { return };
+    let tool = spawn.chosen;
+    let blink = tool == Spawnable::Blink;
+    let shown = game.models
+        && !player.third_person
+        && player.free.is_none()
+        && possession.creature.is_none()
+        && settings.weapon != crate::combat::Weapon::Bow
+        && (tool == Spawnable::Grapple || (blink && player.seat.is_none()));
+    if !shown {
+        for e in [fist, forearm, hook, orb] {
+            if let Ok(mut tf) = parts.get_mut(e) {
+                tf.scale = Vec3::splat(1e-4);
+            }
+        }
+        (tools.fist, tools.glow) = (FIST_REST, 0.0);
+        return;
+    }
+    let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
+    tools.time += dt;
+    tools.flash = (tools.flash - dt / FLASH).max(0.0);
+    let t = tools.time;
+    let (want, glow, quick) = if blink {
+        match (tools.flash > 0.0, tools.blink.is_some()) {
+            (true, _) => (FIST_THROWN, 0.0, 30.0),
+            (_, true) => (FIST_UP + Vec3::new(0.0, 0.004 * (t * 9.0).sin(), 0.0), 1.0, 14.0),
+            _ => (FIST_REST, 0.2, 10.0),
+        }
+    } else {
+        match tools.line {
+            Line::Stowed => (FIST_REST, 0.0, 10.0),
+            Line::Out { .. } => (FIST_THROWN, 0.0, 30.0),
+            // Cranking it in, round and round.
+            Line::In { .. } => (FIST_UP + Vec3::new(0.012 * (t * 11.0).cos(), 0.012 * (t * 11.0).sin(), 0.0), 0.0, 20.0),
+        }
+    };
+    let ease = |k: f32| 1.0 - (-k * dt).exp();
+    let (fist_at, glowing) = (tools.fist, tools.glow);
+    tools.fist = fist_at + (want - fist_at) * ease(quick);
+    tools.glow = glowing + (glow - glowing) * ease(10.0);
+    // (Walking, it bobs a little.)
+    let speed = Vec2::new(player.vel.x, player.vel.z).length().min(8.0);
+    let bob = Vec3::new(0.004 * (t * 7.0).sin(), -0.005 * (t * 14.0).cos().abs(), 0.0) * (speed / 8.0) * (player.grounded as u8 as f32);
+    // Same size on screen at any field of view, as the right arm is.
+    let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+    let place = |p: Vec3| Vec3::new(p.x * fov, p.y * fov, p.z);
+    let at = place(tools.fist + bob);
+    let elbow = place(LEFT_ELBOW);
+    let fist_size = FIST * fov;
+    if let Ok(mut tf) = parts.get_mut(fist) {
+        *tf = Transform::from_translation(at).with_scale(Vec3::new(1.0, 0.9, 1.1) * fist_size);
+    }
+    if let Ok(mut tf) = parts.get_mut(forearm) {
+        let along = elbow - at;
+        let wrist = 0.75 * fist_size;
+        tf.translation = at + along * 0.5;
+        tf.rotation = Quat::from_rotation_arc(Vec3::Y, along.normalize_or(Vec3::Y));
+        tf.scale = Vec3::new(wrist, along.length(), wrist);
+    }
+    // The hook, held out of the top of the fist pointing ahead, while it's
+    // in hand.
+    if let Ok(mut tf) = parts.get_mut(hook) {
+        let held = !blink && matches!(tools.line, Line::Stowed);
+        let ahead = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(0.25, 0.15, -1.0).normalize());
+        *tf = Transform::from_translation(at + ahead * Vec3::new(0.0, 0.0, -0.03) * fov)
+            .with_rotation(ahead)
+            .with_scale(Vec3::splat(if held { 0.32 * fov } else { 1e-4 }));
+    }
+    // The glow in the palm (towards the middle of the view): pulsing as
+    // it's aimed, a burst as it goes.
+    if let Ok(mut tf) = parts.get_mut(orb) {
+        let pulse = 1.0 + 0.18 * (t * 12.0).sin() * tools.glow;
+        let size = if blink { (0.4 + 0.6 * tools.glow) * pulse * 0.6 * fist_size + 2.5 * fist_size * tools.flash.powi(2) } else { 0.0 };
+        *tf = Transform::from_translation(at + Vec3::new(0.7, 0.5, -0.6) * fist_size).with_scale(Vec3::splat(size.max(1e-4)));
+    }
 }
 
 /// Right click with `tool` picked works it just now: playing, the cursor
@@ -139,13 +292,15 @@ fn using(
         && possession.creature.is_none()
 }
 
-/// Where the rope leaves the body: the hand, out in front.
-fn hand(player: &Player) -> Vec3 {
+/// Where the rope leaves the body: the hand, out in front (in first person
+/// the left one, as it's drawn: [`left_hand`]).
+fn hand(player: &Player, tools: &Tools, fov: f32) -> Vec3 {
     if player.third_person || player.free.is_some() {
         let right = Quat::from_rotation_y(player.heading) * Vec3::X;
         return player.pos + Vec3::Y * 0.45 + right * 0.25;
     }
-    player.eye() + player.look_rotation() * Vec3::new(0.16, -0.2, -0.3)
+    let k = (fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+    player.eye() + player.look_rotation() * Vec3::new(tools.fist.x * k, tools.fist.y * k, tools.fist.z)
 }
 
 /// Where the rope's tied to a vehicle it's thrown from: at its centre of
@@ -188,7 +343,7 @@ fn grapple(
         }
         return;
     }
-    let from = hand(&player);
+    let from = hand(&player, &tools, settings.fov);
     match tools.line {
         Line::Stowed => {
             if !tools.armed {
@@ -376,7 +531,7 @@ fn blink(
     if tools.rest > 0.0 {
         return;
     }
-    tools.rest = BLINK_REST;
+    (tools.rest, tools.flash) = (BLINK_REST, 1.0);
     let from = player.pos;
     effects.burst(Burst::Zap, from, Vec3::Y);
     effects.burst(Burst::Zap, to, Vec3::Y);
@@ -388,7 +543,7 @@ fn blink(
 }
 
 /// The rope from the hand to the hook, and the hook, while it's out.
-fn draw(tools: Res<Tools>, player: Res<Player>, mut transforms: Query<&mut Transform>) {
+fn draw(tools: Res<Tools>, player: Res<Player>, settings: Res<PlayerSettings>, mut transforms: Query<&mut Transform>) {
     let (Some(rope), Some(hook)) = (tools.rope, tools.hook) else { return };
     let hidden = Transform::from_scale(Vec3::splat(1e-4));
     let Some(at) = tools.hook_at() else {
@@ -399,7 +554,7 @@ fn draw(tools: Res<Tools>, player: Res<Player>, mut transforms: Query<&mut Trans
         }
         return;
     };
-    let from = hand(&player);
+    let from = hand(&player, &tools, settings.fov);
     let way = (at - from).normalize_or(Vec3::NEG_Z);
     if let Ok(mut tf) = transforms.get_mut(rope) {
         let rotation = Quat::from_rotation_arc(Vec3::Y, way);

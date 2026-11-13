@@ -5,8 +5,10 @@
 //! or no walls) and, with open sky above, float over the walls to get at it.
 //! Centipedes are a head and a string of segments going where it went; they
 //! hunt like walkers, but crawl up walls (and over, and across ceilings) to
-//! get past them, round anything narrow; and they come apart where a segment
-//! is killed, each piece going on as a smaller centipede. Ghosts hunt like
+//! get past them, round anything narrow, and jump off them at what they're
+//! after when it's below (dropping straight onto it from right overhead);
+//! and they come apart where a segment is killed, each piece going on as a
+//! smaller centipede. Ghosts hunt like
 //! walkers too, but carry energy balls ([`crate::energy`]) and keep their
 //! distance, backing off from what they're after and circling it.
 //!
@@ -22,8 +24,10 @@
 //! as hard to hurt), and come quickly when they aren't.
 //!
 //! Walkers, flies and ghosts may carry a weapon (a gun of some kind,
-//! javelins, energy balls, rockets or grenades), and keep their distance to
-//! use it; otherwise all hit in melee (centipedes bite). A blow is wound up
+//! javelins, a bow, energy balls, rockets or grenades), and keep their
+//! distance to use it; otherwise all hit in melee (centipedes bite), with a
+//! sword or a hammer if they carry one (harder and further; a hammer's blow
+//! throws who it hits). A blow is wound up
 //! first, for all to see and hear ([`Brain::melee`]): started as what it's
 //! after comes into reach, or is about to (so running at or past one is no
 //! way through), it falls on whoever's in reach in front of it when it
@@ -39,8 +43,8 @@
 //! And there's wildlife, on nobody's side and after no one: turtles, which
 //! amble about and pull into their shells when anything comes near; sheep,
 //! which graze together and bolt from whatever frightens them; and pigeons,
-//! which peck about in flocks and take off when approached, to come down
-//! somewhere else. Shots hit them like anything else.
+//! which walk about slowly and peck in flocks and take off when approached,
+//! to come down somewhere else. Shots hit them like anything else.
 //!
 //! Those that walk stop short of a drop deeper than [`SAFE_DROP`], unless
 //! their way goes down it on purpose (off the edge of an island onto the
@@ -85,6 +89,24 @@ pub const LENGTH: usize = 10;
 const TRAIL_STEP: f32 = 0.08;
 /// Those that walk won't step off an edge with more than this below (m).
 pub const SAFE_DROP: f32 = 3.0;
+/// A centipede on a wall or a ceiling jumps off at what it's after when
+/// that's below it: right underneath (within so far across, and so much
+/// more for each metre down), or (off a wall) well below and no further
+/// off than this; how fast at most (m/s); how long before it may again (s).
+const HOP_UNDER: (f32, f32) = (1.5, 0.35);
+const HOP_REACH: f32 = 8.0;
+const HOP_SPEED: f32 = 10.0;
+const DISMOUNT_REST: f32 = 2.5;
+
+/// Creatures' bows: an arrow's damage, how long drawing the next takes
+/// (s), how fast it leaves the string (m/s), how far they shoot from (m).
+const BOW: (f32, f32, f32, f32) = (18.0, 1.8, 42.0, 38.0);
+/// Creatures' swords and hammers, in place of their fists: what a blow
+/// does, how much further it reaches (m), how long it takes to wind up
+/// and between blows (s); the hammer's blow throws who it hits (m/s).
+const SWORD: (f32, f32, f32, f32) = (22.0, 0.45, 0.45, 1.1);
+const HAMMER: (f32, f32, f32, f32) = (18.0, 0.55, 0.65, 1.6);
+const HAMMER_THROW: f32 = 13.0;
 
 /// Creatures' guns: damage per shot, seconds between shots, how far off
 /// their aim can be (radians) and how far they shoot from (m).
@@ -172,6 +194,8 @@ const STONE: f32 = 0.5;
 /// pigeons then flee for this long (s); turtles stay in for this long.
 const FRIGHT: [f32; 3] = [2.5, 3.0, 4.5];
 const FLEE: (f32, f32) = (3.0, 5.0);
+/// How fast a pigeon walks about (m/s).
+const PIGEON_WALK: f32 = 0.45;
 const IN_SHELL: (f32, f32) = (4.0, 7.0);
 /// In its shell, a turtle takes this share of the hurt.
 const SHELL: f32 = 0.1;
@@ -678,6 +702,8 @@ pub enum Attack {
     Burst,
     /// Throws a javelin.
     Throw { throw: Throw, damage: f32 },
+    /// Looses an arrow from `from` at `vel`.
+    Arrow { from: Vec3, vel: Vec3, damage: f32 },
     /// Throws an energy ball from `from` at `vel`.
     Ball { from: Vec3, vel: Vec3, damage: f32 },
     /// Calls back its energy balls.
@@ -930,6 +956,8 @@ pub struct Brain {
     pub up: Vec3,
     ahead: Vec3,
     falling: bool,
+    /// Until a centipede may jump off what it's on again (s).
+    hop: f32,
     /// Energy balls: those going round it and those out, and since it last
     /// called them back.
     pub reserve: Reserve,
@@ -1000,6 +1028,7 @@ impl Brain {
             up: Vec3::Y,
             ahead,
             falling: false,
+            hop: 0.0,
             reserve: Reserve::default(),
             since_recall: 10.0,
             circle: if rng.below(2) == 0 { 1.0 } else { -1.0 },
@@ -1066,9 +1095,35 @@ impl Brain {
         matches!(self.mind, Mind::Hunt(_))
     }
 
-    /// Carrying something to shoot or throw.
+    /// Carrying a weapon.
     pub fn armed(&self) -> bool {
         self.weapon != Weapon::Empty
+    }
+
+    /// Carrying something to shoot or throw (not a sword or a hammer,
+    /// swung up close as fists are).
+    pub fn shoots(&self) -> bool {
+        !matches!(self.weapon, Weapon::Empty | Weapon::Sword | Weapon::Hammer | Weapon::Gravity)
+    }
+
+    /// How far its bow's drawn (0 to 1): as it brings it to bear, the
+    /// string coming back over the time it takes to draw the next arrow.
+    pub fn drawn(&self) -> f32 {
+        match (self.weapon, self.aim) {
+            (Weapon::Bow, Some(_)) => (1.0 - self.cooldown / BOW.1).clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    }
+
+    /// Its blow (winding up, reach, damage, rest after): a sword's or a
+    /// hammer's in hand, else its own.
+    fn blow_of(&self) -> (f32, f32, f32, f32) {
+        let own = (self.species.wind_up(), self.species.reach(), self.species.damage(), self.species.cooldown());
+        match self.weapon {
+            Weapon::Sword => (SWORD.2, own.1 + SWORD.1, SWORD.0, SWORD.3),
+            Weapon::Hammer => (HAMMER.2, own.1 + HAMMER.1, HAMMER.0, HAMMER.3),
+            _ => own,
+        }
     }
 
     /// Has its weapon in hand: always a gun or a launcher, a javelin unless
@@ -1297,6 +1352,29 @@ impl Brain {
         }
     }
 
+    /// A centipede on a wall or a ceiling, with `q` below it: how to jump
+    /// off at it (its speed, pushing off what it's on and falling onto it),
+    /// if it's right underneath, or well below and near enough (off a wall),
+    /// and nothing's in the way; and not again too soon.
+    fn dismount(&self, world: &mut CollisionWorld, q: &Target) -> Option<Vec3> {
+        if self.falling || self.hop > 0.0 || self.up.y > 0.7 {
+            return None;
+        }
+        let h = self.head_point();
+        // (At its feet.)
+        let to = q.pos - Vec3::Y * 0.6;
+        let d = to - h;
+        let (drop, flat) = (-d.y, Vec2::new(d.x, d.z).length());
+        let under = drop > 1.2 && flat < HOP_UNDER.0 + HOP_UNDER.1 * drop;
+        let below = drop > 2.0 && flat < HOP_REACH && self.up.y > -0.3;
+        let from = h + self.up * 0.3;
+        if !(under || below) || !world.clear(from, to) {
+            return None;
+        }
+        let time = (0.25 + flat / 9.0).clamp(0.3, 0.9);
+        Some((lob(from, to, GRAVITY, time) + self.up * 1.0).clamp_length_max(HOP_SPEED))
+    }
+
     /// How others see it.
     pub fn target(&self, who: Who) -> Target {
         let pos = match self.species {
@@ -1341,7 +1419,7 @@ impl Brain {
 
     /// How far through winding up a blow it is (0 to 1; none: 0).
     pub fn winding(&self) -> f32 {
-        self.blow.map_or(0.0, |left| (1.0 - left / self.species.wind_up()).clamp(0.0, 1.0))
+        self.blow.map_or(0.0, |left| (1.0 - left / self.blow_of().0).clamp(0.0, 1.0))
     }
 
     /// Enemies' blows hurt as hard as the settings say; allies' as they are.
@@ -1403,7 +1481,7 @@ impl Brain {
             }
             return out;
         }
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop] {
             *t -= dt;
         }
         for segment in &mut self.segments {
@@ -1450,7 +1528,7 @@ impl Brain {
             self.calm();
             self.look = 0.0;
         }
-        if quarry.is_none() || self.armed() || !matches!(self.act, Act::Usual | Act::Stone) {
+        if quarry.is_none() || self.shoots() || !matches!(self.act, Act::Usual | Act::Stone) {
             self.blow = None;
         }
         self.focus = quarry.map(|q| q.head);
@@ -1478,7 +1556,7 @@ impl Brain {
             return self.think(s, cfg, rng, dt);
         }
         let mut out = Outcome::default();
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop] {
             *t -= dt;
         }
         for segment in &mut self.segments {
@@ -1680,7 +1758,7 @@ impl Brain {
                 let vel = lob(from, at, explosives::GLOB.0, time);
                 out.attack = Some(Attack::Shell { kind: ShellKind::Glob, from, vel, damage: SPIT.2 * self.strength(cfg) });
             }
-            _ if self.armed() => {
+            _ if self.shoots() => {
                 self.aim = Some(at);
                 out.attack = self.fire(s.world, &q, cfg, rng);
             }
@@ -1772,7 +1850,8 @@ impl Brain {
             Weapon::Rail => RAIL.3,
             Weapon::Rocket => ROCKET.3,
             Weapon::Grenade => GRENADE.3,
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer => 0.0,
+            Weapon::Bow => BOW.3,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => 0.0,
         };
         let shooting = hunting && self.sees && to.length() < range;
         // Ghosts keep their distance from what they're after while they see it.
@@ -1786,7 +1865,7 @@ impl Brain {
 
         let mut input = MoveInput::default();
         if let Some(goal) = target
-            && !(close && !self.armed() && flat < reach * 0.75)
+            && !(close && !self.shoots() && flat < reach * 0.75)
         {
             let d = goal - self.body.pos;
             let run = Vec2::new(d.x, d.z).length();
@@ -1816,6 +1895,11 @@ impl Brain {
         let speed = cfg.speed(self.species) * pace;
         let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
         if self.species == Species::Centipede {
+            // Off a wall or a ceiling at what it's after, below.
+            if let Some(vel) = quarry.and_then(|q| self.dismount(s.world, &q)) {
+                (self.falling, self.body.vel, self.hop) = (true, vel, DISMOUNT_REST);
+                out.sound = Some(Sound::Leap);
+            }
             let goal = target.filter(|_| input.dir != Vec2::ZERO);
             self.crawl(s.world, goal, settings.walk_speed, dt);
             self.lay_segments();
@@ -1850,7 +1934,7 @@ impl Brain {
 
         self.aim = None;
         match quarry {
-            Some(q) if self.armed() => {
+            Some(q) if self.shoots() => {
                 if shooting {
                     self.aim = Some(q.pos);
                     if self.cooldown <= 0.0 {
@@ -1983,8 +2067,8 @@ impl Brain {
         if self.cooldown > 0.0 {
             return;
         }
-        let wind = self.species.wind_up();
-        let reach = self.species.reach() + LUNGE_REACH;
+        let (wind, reach, ..) = self.blow_of();
+        let reach = reach + LUNGE_REACH;
         let near = |d: Vec3| Vec2::new(d.x, d.z).length() < reach && d.y.abs() < 1.6;
         let now = q.pos - pos;
         let then = now + (q.vel - self.body.vel) * wind;
@@ -1998,11 +2082,12 @@ impl Brain {
     /// in front of it (and in sight), as it steps into the blow.
     fn strike(&mut self, s: &mut Senses, cfg: &EnemySettings, out: &mut Outcome) {
         let (pos, ahead) = (self.body.pos, Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z);
-        self.cooldown = self.species.cooldown();
+        let (_, reach, damage, rest) = self.blow_of();
+        self.cooldown = rest;
         self.since_attack = 0.0;
         self.body.vel += ahead * self.species.lunge();
         out.swung = true;
-        let reach = self.species.reach() + LUNGE_REACH;
+        let reach = reach + LUNGE_REACH;
         let flat = |t: &Target| Vec3::new(t.pos.x - pos.x, 0.0, t.pos.z - pos.z);
         let hit = s
             .targets
@@ -2014,8 +2099,16 @@ impl Brain {
         if let Some(t) = hit
             && s.world.clear(pos, t.pos)
         {
-            let damage = self.species.damage() * self.strength(cfg);
-            out.attack = Some(Attack::Melee { who: t.who, damage, push: flat(&t).normalize_or(ahead) });
+            out.attack = Some(self.blow_at(t.who, damage * self.strength(cfg), flat(&t).normalize_or(ahead)));
+        }
+    }
+
+    /// A blow landing on `who` (pushed along `way`): a hammer's throws
+    /// them, up and away.
+    fn blow_at(&self, who: Who, damage: f32, way: Vec3) -> Attack {
+        match self.weapon {
+            Weapon::Hammer => Attack::Ram { who, damage, throw: (way + Vec3::Y * 0.45).normalize() * HAMMER_THROW },
+            _ => Attack::Melee { who, damage, push: way },
         }
     }
 
@@ -2024,10 +2117,11 @@ impl Brain {
         let to = q.pos - self.body.pos;
         self.body.yaw = (-to.x).atan2(-to.z);
         if self.cooldown <= 0.0 && world.clear(self.body.pos, q.pos) {
-            self.cooldown = self.species.cooldown();
+            let (_, _, damage, rest) = self.blow_of();
+            self.cooldown = rest;
             self.since_attack = 0.0;
-            let (damage, push) = (self.species.damage() * self.strength(cfg), Vec3::new(to.x, 0.0, to.z));
-            out.attack = Some(Attack::Melee { who: q.who, damage, push: push.normalize_or_zero() });
+            let way = Vec3::new(to.x, 0.0, to.z).normalize_or_zero();
+            out.attack = Some(self.blow_at(q.who, damage * self.strength(cfg), way));
         }
     }
 
@@ -2377,7 +2471,9 @@ impl Brain {
             _ => {
                 self.act = Act::Usual;
                 let goal = self.amble(s, rng);
-                self.go(s.world, goal, speed, dt);
+                // (A pigeon walks, slowly: it flies when it's in a hurry.)
+                let pace = if species == Species::Pigeon { PIGEON_WALK } else { speed };
+                self.go(s.world, goal, pace, dt);
                 // Head down between walks.
                 self.pose = if goal.is_none() { 1.0 } else { 0.0 };
                 if self.noise <= 0.0 {
@@ -2493,7 +2589,14 @@ impl Brain {
                 let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * BALL_SPEED;
                 (Attack::Ball { from, vel, damage: BALL_DAMAGE * strength }, BALL_PERIOD)
             }
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer => return None,
+            Weapon::Bow => {
+                // Leading it, as an arrow falls.
+                let from = self.hand(q.pos);
+                let vel = aim_throw(from, q.pos, q.vel, BOW.2, crate::bow::FALL)?;
+                let vel = wobble(vel / BOW.2, SPREAD, rng) * BOW.2;
+                (Attack::Arrow { from, vel, damage: BOW.0 * strength }, BOW.1)
+            }
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => return None,
         };
         self.cooldown = period * rand(rng, 0.85, 1.15);
         self.since_attack = 0.0;
@@ -3056,13 +3159,16 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
 /// What an armed enemy carries: mostly a pistol or javelins, sometimes
 /// something worse.
 fn arms(rng: &mut Rng) -> Weapon {
-    const ODDS: [(Weapon, usize); 7] = [
+    const ODDS: [(Weapon, usize); 10] = [
         (Weapon::Gun, 30),
         (Weapon::Javelin, 22),
         (Weapon::Smg, 14),
         (Weapon::Shotgun, 14),
+        (Weapon::Bow, 10),
+        (Weapon::Sword, 10),
         (Weapon::Grenade, 8),
         (Weapon::Rocket, 7),
+        (Weapon::Hammer, 6),
         (Weapon::Rail, 5),
     ];
     let mut k = rng.below(ODDS.iter().map(|o| o.1).sum());
@@ -3256,6 +3362,7 @@ fn attack(
     mut cubes: ResMut<Props>,
     (settings, player_settings): (Res<EnemySettings>, Res<PlayerSettings>),
     (look, energy_assets, shell_assets): (Option<Res<JavelinLook>>, Option<Res<EnergyAssets>>, Option<Res<ShellAssets>>),
+    arrow_look: Option<Res<crate::models::ArrowLook>>,
     (mut blasts, mut sfx, mut rng): (ResMut<Blasts>, ResMut<Sfx>, ResMut<CreatureRng>),
     mut balls: Query<&mut Ball>,
     mut creatures: Query<(Entity, &mut Creature)>,
@@ -3308,6 +3415,12 @@ fn attack(
                         effects.tracer(from, end);
                         hits.extend(hit.map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO)));
                     }
+                }
+            }
+            Attack::Arrow { from, vel, damage } => {
+                if let Some(look) = &arrow_look {
+                    crate::bow::launch(&mut commands, look, from, vel, owner(damage));
+                    sfx.cue(Sound::BowLoose, Some(from), 0.8, 1.05);
                 }
             }
             Attack::Throw { throw, damage } => {
@@ -4766,6 +4879,51 @@ mod tests {
         }
         // Standing on top of the block, the right way up; the body following.
         assert!(c.up.y > 0.99 && c.segments.iter().all(|s| s.up.length() > 0.99));
+    }
+
+    #[test]
+    fn centipedes_jump_off_ceilings_and_walls_onto_what_they_are_after() {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        // A ceiling 4 m up over one part, a wall 6 m high by another.
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        tris.extend(block(at(-10.0, 4.0, -10.0), at(10.0, 4.2, 10.0)));
+        tris.extend(block(at(20.0, 0.0, -10.0), at(20.4, 6.0, 10.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let mut rng = Rng::new(3);
+        let player = |pos: Vec3| Target {
+            who: Who::Player,
+            side: Side::Ally,
+            pos,
+            head: pos,
+            vel: Vec3::ZERO,
+            cell: None,
+            species: None,
+            afraid: false,
+        };
+        // On the ceiling, the player right underneath; on the wall, the
+        // player a few metres off its foot.
+        for (head, up, quarry) in
+            [(at(0.0, 4.0 - SEGMENT, 0.0), Vec3::NEG_Y, at(0.8, HALF + RADIUS, 0.5)), (at(20.0 - SEGMENT, 4.5, 0.0), Vec3::NEG_X, at(15.0, HALF + RADIUS, 1.0))]
+        {
+            let mut c = Brain::new(Species::Centipede, at(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+            c.up = up;
+            c.body.pos = head + up * (HALF + RADIUS - SEGMENT);
+            assert!(c.dismount(&mut world, &player(at(30.0, HALF + RADIUS, 30.0))).is_none(), "jumped at nothing below");
+            let vel = c.dismount(&mut world, &player(quarry)).expect("jumps");
+            (c.falling, c.body.vel, c.hop) = (true, vel, DISMOUNT_REST);
+            let mut t = 0.0;
+            while c.falling {
+                c.crawl(&mut world, None, 3.5, DT);
+                t += DT;
+                assert!(t < 3.0, "still falling at {}", c.head_point());
+            }
+            let landed = c.head_point();
+            let off = Vec2::new(landed.x - quarry.x, landed.z - quarry.z).length();
+            assert!(c.up.y > 0.9 && landed.y < 0.5 && off < 1.5, "from {head}: landed at {landed} (up {}), {off} m off", c.up);
+            // Not straight away again.
+            assert!(c.dismount(&mut world, &player(quarry)).is_none());
+        }
     }
 
     #[test]

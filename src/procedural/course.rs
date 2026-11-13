@@ -4,8 +4,11 @@
 //!
 //! The road is laid out a metre at a time by a turtle, piece by piece:
 //! straights and turns (banked into them, as steeply as the settings say
-//! and the tighter the more), rising and falling within the steepest slope
-//! allowed and drifting down overall as much as asked; jumps (a kicker,
+//! and the tighter the more), rising and falling in whole hills within the
+//! steepest slope allowed and drifting down overall as much as asked; turns,
+//! their banking and the slopes all easing in and out over about a second
+//! at the speed it's built for, crests no sharper than a car that fast stays
+//! down over; jumps (a kicker,
 //! then a gap measured for a car leaving it at the jump speed, landing on a
 //! long downslope that flattens out, so going faster lands further down it
 //! rather than off the end); and loops, the road going all the way round
@@ -76,6 +79,10 @@ pub struct CourseSettings {
     pub hills: f32,
     pub descent: f32,
     pub banking: f32,
+    /// The speed it's built for (m/s): crests no sharper than a car going
+    /// this fast can keep its wheels on, and turns and slopes easing in and
+    /// out over about a second at it.
+    pub speed: f32,
     /// Jumps: how many; how fast a car has to leave the kicker to land on
     /// the far side (m/s); the kicker's angle (degrees); the gap (m).
     pub jumps: u32,
@@ -106,6 +113,7 @@ impl Default for CourseSettings {
             hills: 10.0,
             descent: 25.0,
             banking: 18.0,
+            speed: 30.0,
             jumps: 3,
             jump_speed: 24.0,
             kick: 12.0,
@@ -126,11 +134,12 @@ const ALTITUDE: f32 = 200.0;
 /// The pads: the start (across, deep) and the finish (square).
 const START_PAD: (f32, f32) = (44.0, 36.0);
 const FINISH_PAD: f32 = 26.0;
-/// How fast the slope, the bank and the width change along the road (per
-/// metre).
-const PITCH_RATE: f32 = 0.018;
+/// How fast the bank and the width change along the road (per metre).
+/// (The slope's limits come from the speed: see [`Limits`].)
 const BANK_RATE: f32 = 0.025;
 const WIDEN_RATE: f32 = 0.08;
+/// Each new slope is held at least this far (m) before the next is picked.
+const HILL_HOLD: f32 = 40.0;
 /// Two stretches of road closer than this over or under each other (m)
 /// run into each other.
 const CLEARANCE: f32 = 10.0;
@@ -179,16 +188,47 @@ impl Sample {
     }
 }
 
+/// How the slope may change: at most `rate` (rad per metre: the sharpest
+/// crest a car at the built-for speed stays down over), that rate itself
+/// built up by at most `ease` a metre (so a slope eases in and out rather
+/// than kinking); how long turns take to come in and go out (m).
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    rate: f32,
+    ease: f32,
+    turn_in: f32,
+}
+
+impl Limits {
+    fn new(s: &CourseSettings) -> Self {
+        let v = s.speed.clamp(10.0, 80.0);
+        let rate = (0.6 * G / (v * v)).clamp(0.004, 0.03);
+        let turn_in = (v * 0.7).max(10.0);
+        Limits { rate, ease: rate / turn_in, turn_in }
+    }
+
+    /// The same, `k` times as quick.
+    fn quicker(self, k: f32) -> Self {
+        Limits { rate: self.rate * k, ease: self.ease * k * k, turn_in: self.turn_in / k }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Turtle {
     pos: Vec3,
     yaw: f32,
     pitch: f32,
+    /// How fast the slope's changing (rad/m).
+    climb: f32,
     bank: f32,
     half: f32,
 }
 
 impl Turtle {
+    fn at(pos: Vec3, half: f32) -> Self {
+        Turtle { pos, yaw: 0.0, pitch: 0.0, climb: 0.0, bank: 0.0, half }
+    }
+
     fn rot(&self) -> Quat {
         Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, self.bank)
     }
@@ -197,14 +237,31 @@ impl Turtle {
         Sample { pos: self.pos, rot: self.rot(), half: self.half, road: true, turn, feature }
     }
 
-    /// A metre on, turning at `turn` (rad/m), the slope, the bank and the
-    /// width easing towards where they're going.
-    fn step(&mut self, turn: f32, (pitch, bank, half): (f32, f32, f32), pitch_rate: f32) {
+    /// A metre on, turning at `turn` (rad/m), the slope easing towards
+    /// `pitch` within `limits` (gathering pace, then easing off so as to
+    /// arrive without overshooting), the bank and width towards theirs.
+    fn step(&mut self, turn: f32, (pitch, bank, half): (f32, f32, f32), limits: Limits) {
+        let err = pitch - self.pitch;
+        let want = err.signum() * limits.rate.min((2.0 * limits.ease * err.abs()).sqrt());
+        self.climb += (want - self.climb).clamp(-limits.ease, limits.ease);
+        if err.abs() <= limits.ease && self.climb.abs() <= limits.ease {
+            (self.pitch, self.climb) = (pitch, 0.0);
+        } else {
+            self.pitch += self.climb;
+        }
+        self.go(turn, bank, half);
+    }
+
+    /// A metre on at the slope as it is (set by the caller).
+    fn go(&mut self, turn: f32, bank: f32, half: f32) {
         self.yaw += turn;
-        self.pitch += (pitch - self.pitch).clamp(-pitch_rate, pitch_rate);
         self.bank += (bank - self.bank).clamp(-BANK_RATE, BANK_RATE);
         self.half += (half - self.half).clamp(-WIDEN_RATE, WIDEN_RATE);
         self.pos += self.rot() * Vec3::NEG_Z;
+    }
+
+    fn level(&self) -> bool {
+        self.pitch.abs() < 1e-3 && self.climb == 0.0 && self.bank.abs() < 1e-3
     }
 }
 
@@ -225,45 +282,54 @@ enum Piece {
 fn lay(t: &mut Turtle, piece: Piece, s: &CourseSettings, half: f32) -> Vec<Sample> {
     let mut out = Vec::new();
     let banking = s.banking.to_radians();
+    let limits = Limits::new(s);
+    // Level out (at least `least` m, as long as it takes).
+    let settle = |t: &mut Turtle, out: &mut Vec<Sample>, least: usize, limits: Limits, feature: Feature| {
+        for k in 0..least * 4 {
+            if k >= least && t.level() {
+                break;
+            }
+            t.step(0.0, (0.0, 0.0, half), limits);
+            out.push(t.sample(0.0, feature));
+        }
+    };
     match piece {
         Piece::Straight { len, pitch } => {
             for _ in 0..len.round() as usize {
-                t.step(0.0, (pitch, 0.0, half), PITCH_RATE);
+                t.step(0.0, (pitch, 0.0, half), limits);
                 out.push(t.sample(0.0, Feature::Plain));
             }
         }
         Piece::Turn { angle, radius, pitch } => {
-            let n = (angle.abs() * radius).round().max(1.0) as usize;
-            let turn = angle / n as f32;
-            // Banked into it: fully round a tight one.
-            let bank = angle.signum() * banking * (30.0 / radius).min(1.0);
-            for k in 0..n {
-                // (Coming out of the bank over the last stretch.)
-                let left = (n - k) as f32;
-                let bank = if left < bank.abs() / BANK_RATE { 0.0 } else { bank };
-                t.step(turn, (pitch, bank, half), PITCH_RATE);
+            // Round at 1/radius in the middle, the turning (and the bank
+            // with it) coming in and going out evenly either side, as long
+            // as it takes the bank to come in: a clothoid, as real roads
+            // are laid, so there's no sudden swerve going in or out.
+            let bank = banking * (30.0 / radius).min(1.0);
+            let ease = limits.turn_in.max(bank / BANK_RATE).min(angle.abs() * radius);
+            let n = (angle.abs() * radius + ease).round().max(2.0) as usize;
+            let shape: Vec<f32> = (0..n).map(|k| ((k as f32 + 0.5) / ease).min((n as f32 - k as f32 - 0.5) / ease).min(1.0)).collect();
+            let sum: f32 = shape.iter().sum();
+            for f in shape {
+                let turn = angle * f / sum;
+                t.step(turn, (pitch, angle.signum() * bank * f, half), limits);
                 out.push(t.sample(turn, Feature::Plain));
             }
         }
-        Piece::Finish => {
-            for _ in 0..30 {
-                t.step(0.0, (0.0, 0.0, half), PITCH_RATE * 2.0);
-                out.push(t.sample(0.0, Feature::Plain));
-            }
-        }
+        Piece::Finish => settle(t, &mut out, 30, limits.quicker(1.5), Feature::Plain),
         Piece::Jump => {
             // Line up, level.
-            for _ in 0..RUN_UP as usize {
-                t.step(0.0, (0.0, 0.0, half), PITCH_RATE * 1.5);
-                out.push(t.sample(0.0, Feature::RunUp));
-            }
-            // The kicker, up to its angle.
+            settle(t, &mut out, RUN_UP as usize, limits.quicker(1.3), Feature::RunUp);
+            // The kicker, curving up to its angle and straight at the lip.
             let kick = s.kick.to_radians();
+            let from = t.pitch;
             for k in 0..KICKER as usize {
-                let rate = kick / (KICKER * 0.6);
-                t.step(0.0, (kick, 0.0, half), rate);
+                let f = ((k + 1) as f32 / (KICKER * 0.75)).min(1.0);
+                t.pitch = from + (kick - from) * f * f * (3.0 - 2.0 * f);
+                t.go(0.0, 0.0, half);
                 out.push(t.sample(0.0, if k + 2 >= KICKER as usize { Feature::Kicker } else { Feature::RunUp }));
             }
+            t.climb = 0.0;
             // Over the gap, as a car leaving it at the jump speed flies.
             let v = s.jump_speed.max(5.0);
             let (along, lift) = (v * t.pitch.cos(), v * t.pitch.sin());
@@ -285,10 +351,7 @@ fn lay(t: &mut Turtle, piece: Piece, s: &CourseSettings, half: f32) -> Vec<Sampl
             }
         }
         Piece::Loop => {
-            for _ in 0..RUN_UP as usize {
-                t.step(0.0, (0.0, 0.0, half), PITCH_RATE * 1.5);
-                out.push(t.sample(0.0, Feature::RunUp));
-            }
+            settle(t, &mut out, RUN_UP as usize, limits.quicker(1.3), Feature::RunUp);
             let r = s.loop_radius.max(4.0);
             let n = (TAU * r).round() as usize;
             // Over the loop, sideways by the road's width and a gap.
@@ -302,9 +365,9 @@ fn lay(t: &mut Turtle, piece: Piece, s: &CourseSettings, half: f32) -> Vec<Sampl
                 t.pos += t.rot() * Vec3::NEG_Z * (TAU * r / n as f32) + side * (shift * (ease(f) - ease(k as f32 / n as f32)));
                 out.push(t.sample(0.0, Feature::Loop));
             }
-            t.pitch = 0.0;
+            (t.pitch, t.climb) = (0.0, 0.0);
             for _ in 0..20 {
-                t.step(0.0, (0.0, 0.0, half), PITCH_RATE);
+                t.step(0.0, (0.0, 0.0, half), limits);
                 out.push(t.sample(0.0, Feature::RunUp));
             }
         }
@@ -330,7 +393,7 @@ pub fn generate(s: &CourseSettings, seed: u64) -> Result<World, String> {
     let half = s.width.clamp(4.0, 40.0) * 0.5;
     let hills = s.hills.clamp(0.0, 40.0).to_radians();
     let start = Vec3::new(0.0, ALTITUDE, 0.0);
-    let mut t = Turtle { pos: start, yaw: 0.0, pitch: 0.0, bank: 0.0, half };
+    let mut t = Turtle::at(start, half);
     let mut laid: Vec<Sample> = vec![t.sample(0.0, Feature::Plain)];
     let length = s.length.clamp(200.0, 20_000.0);
     // Where along the way the jumps and loops go: spread out evenly.
@@ -343,6 +406,10 @@ pub fn generate(s: &CourseSettings, seed: u64) -> Result<World, String> {
     }
     features.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (mut jumps, mut loops, mut gone, mut thrown) = (0, 0, 0.0, 0);
+    // The slope being made for, and how far it's been held: a new one is
+    // picked only once it's been got to and kept a while, so the road
+    // rises and falls in whole hills rather than wavering.
+    let (mut aim, mut held) = (0.0f32, 0.0f32);
     while gone < length {
         // The next piece: a jump or a loop when it's their turn, else a
         // straight or a turn, rising or falling (back towards the way
@@ -352,7 +419,9 @@ pub fn generate(s: &CourseSettings, seed: u64) -> Result<World, String> {
         for attempt in 0..12 {
             let line = start.y - s.descent * gone / 1000.0;
             let stray = ((t.pos.y - line) / 40.0).clamp(-1.0, 1.0);
-            let pitch = (rand(&mut rng, -1.0, 1.0) - stray * 0.8).clamp(-1.0, 1.0) * hills - (s.descent / 1000.0).atan().min(hills);
+            let fresh = (rand(&mut rng, -1.0, 1.0) - stray * 0.8).clamp(-1.0, 1.0) * hills - (s.descent / 1000.0).atan().min(hills);
+            let kept = attempt == 0 && ((t.pitch - aim).abs() > 0.01 || held < HILL_HOLD);
+            let pitch = if kept { aim } else { fresh };
             let width = half * (1.0 - s.narrowing.clamp(0.0, 0.8) * rand(&mut rng, 0.0, 1.0));
             let piece = match due {
                 Some(p) if attempt < 8 => p,
@@ -380,6 +449,11 @@ pub fn generate(s: &CourseSettings, seed: u64) -> Result<World, String> {
                 features.remove(0);
             }
             gone += samples.len() as f32;
+            if pitch == aim {
+                held += if (next.pitch - aim).abs() < 0.01 { samples.len() as f32 } else { 0.0 };
+            } else {
+                (aim, held) = (pitch, 0.0);
+            }
             laid.extend(samples);
             t = next;
             placed = true;
@@ -644,9 +718,43 @@ mod tests {
     }
 
     #[test]
+    fn turns_and_hills_ease_in_and_out_even_when_steep_and_sharp() {
+        let s = CourseSettings { hills: 35.0, sharpness: 0.9, curves: 0.9, banking: 45.0, length: 3000.0, jumps: 0, ..CourseSettings::default() };
+        let limits = Limits::new(&s);
+        for seed in 1..4 {
+            let mut t = Turtle::at(Vec3::ZERO, 7.0);
+            let mut laid = vec![t.sample(0.0, Feature::Plain)];
+            let mut rng = Rng::new(seed);
+            for _ in 0..40 {
+                let pitch = rand(&mut rng, -1.0, 1.0) * s.hills.to_radians();
+                let piece = if rng.chance(0.6) {
+                    Piece::Turn { angle: rand(&mut rng, 0.5, 2.6) * if rng.chance(0.5) { 1.0 } else { -1.0 }, radius: rand(&mut rng, 14.0, 40.0), pitch }
+                } else {
+                    Piece::Straight { len: rand(&mut rng, 25.0, 110.0), pitch }
+                };
+                laid.extend(lay(&mut t, piece, &s, 7.0));
+            }
+            let euler = |q: &Sample| q.rot.to_euler(EulerRot::YXZ);
+            let (mut worst_turn, mut worst_climb, mut worst_bank) = (0.0f32, 0.0f32, 0.0f32);
+            for w in laid.windows(3) {
+                let (a, b, c) = (euler(&w[0]), euler(&w[1]), euler(&w[2]));
+                worst_turn = worst_turn.max((w[2].turn - w[1].turn).abs());
+                worst_climb = worst_climb.max(((c.1 - b.1) - (b.1 - a.1)).abs());
+                worst_bank = worst_bank.max((c.2 - b.2).abs());
+            }
+            // The turning builds up over the turn's way in (no sudden
+            // swerve), the slope's rate of change likewise, the bank no
+            // faster than it may.
+            assert!(worst_turn < 0.008, "seed {seed}: turning jumps by {worst_turn} rad/m in a metre");
+            assert!(worst_climb <= limits.ease * 3.0, "seed {seed}: the slope's rate jumps by {worst_climb} ({:?})", limits);
+            assert!(worst_bank <= BANK_RATE + 1e-4, "seed {seed}: the bank jumps by {worst_bank}");
+        }
+    }
+
+    #[test]
     fn a_car_at_the_jump_speed_lands_on_the_landing() {
         let s = CourseSettings::default();
-        let mut t = Turtle { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, bank: 0.0, half: 6.0 };
+        let mut t = Turtle::at(Vec3::ZERO, 6.0);
         let samples = lay(&mut t, Piece::Jump, &s, 6.0);
         let lip = samples.iter().position(|p| !p.road).expect("a gap");
         let (from, dir) = (samples[lip].pos, samples[lip].forward());

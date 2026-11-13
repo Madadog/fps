@@ -30,6 +30,7 @@ mod preview;
 mod procedural;
 mod props;
 mod sfx;
+mod shadows;
 mod sky;
 mod spawn;
 mod sword;
@@ -83,7 +84,7 @@ fn main() {
         ))
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
-        .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin))
+        .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -361,11 +362,26 @@ pub struct PlayerSettings {
     /// times as hard as usual.
     pub sticky_wheels: bool,
     pub sticky_strength: f32,
+    /// Vehicles: wear out under shots, blasts, blows and crashes (smoking,
+    /// then burning, then blowing up into a wreck), and how much they take
+    /// (so many times as much as usual).
+    pub vehicle_damage: bool,
+    pub vehicle_toughness: f32,
     /// The time of day (hours, 0 to 24) and whether it goes round by
     /// itself, a whole day taking `day_length` minutes ([`sky`]).
     pub time_of_day: f32,
     pub day_cycle: bool,
     pub day_length: f32,
+    /// Shadows ([`shadows`]): the sun's and the moon's (in open worlds),
+    /// out to how far from the eye (m), in how many cascades, on how big a
+    /// map (an index into [`shadows::MAP_SIZES`]), softened or not; and
+    /// whether lamps cast them too.
+    pub shadows: bool,
+    pub shadow_distance: f32,
+    pub shadow_cascades: u32,
+    pub shadow_quality: usize,
+    pub soft_shadows: bool,
+    pub lamp_shadows: bool,
     /// The gravity gun: how far off it picks things up, holds and shoves
     /// them (m), and the heaviest it moves at full speed (kg: heavier ones
     /// go slower), or without limit.
@@ -451,9 +467,17 @@ impl Default for PlayerSettings {
             steer_by_camera: false,
             sticky_wheels: false,
             sticky_strength: 1.0,
+            vehicle_damage: true,
+            vehicle_toughness: 1.0,
             time_of_day: 13.0,
             day_cycle: false,
             day_length: 20.0,
+            shadows: true,
+            shadow_distance: 150.0,
+            shadow_cascades: 3,
+            shadow_quality: 1,
+            soft_shadows: true,
+            lamp_shadows: false,
             gravity_reach: 20.0,
             gravity_strength: 150.0,
             gravity_unlimited_reach: false,
@@ -870,6 +894,27 @@ fn setup(
         cull_mode: None,
         ..default()
     });
+    // Facades with their windows cut out: masked, so the sun comes in
+    // through them too.
+    let mut cut = |t: &Handle<Image>| {
+        materials.add(StandardMaterial {
+            base_color_texture: Some(t.clone()),
+            alpha_mode: AlphaMode::Mask(0.5),
+            perceptual_roughness: 0.9,
+            reflectance: 0.2,
+            ..default()
+        })
+    };
+    let (office_cut, flats_cut) = (cut(&tex.office_cut), cut(&tex.flats_cut));
+    let glass = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.6, 0.72, 0.8, 0.3),
+        alpha_mode: AlphaMode::Blend,
+        perceptual_roughness: 0.06,
+        reflectance: 0.7,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
     let mut surface = |t: &Handle<Image>| {
         materials.add(StandardMaterial {
             base_color_texture: Some(t.clone()),
@@ -887,6 +932,9 @@ fn setup(
         Mat::Flats => surface(&tex.flats),
         Mat::Planks => surface(&tex.planks),
         Mat::Water => water.clone(),
+        Mat::OfficeCut => office_cut.clone(),
+        Mat::FlatsCut => flats_cut.clone(),
+        Mat::Glass => glass.clone(),
     });
     let assets = MazeAssets {
         surfaces,

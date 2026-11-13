@@ -12,6 +12,7 @@
 use std::f32::consts::{PI, TAU};
 
 use bevy::asset::RenderAssetUsages;
+use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -134,11 +135,11 @@ fn setup(
     };
     let disc = meshes.add(Circle::new(1.0).mesh().resolution(32));
     let hidden = Visibility::Hidden;
-    commands.spawn((SunDisc, Mesh3d(disc.clone()), MeshMaterial3d(looks.sun.clone()), Transform::default(), hidden));
-    commands.spawn((SunGlow, Mesh3d(meshes.add(Rectangle::new(2.0, 2.0))), MeshMaterial3d(looks.glow.clone()), Transform::default(), hidden));
+    commands.spawn((SunDisc, Mesh3d(disc.clone()), MeshMaterial3d(looks.sun.clone()), Transform::default(), hidden, NotShadowCaster));
+    commands.spawn((SunGlow, Mesh3d(meshes.add(Rectangle::new(2.0, 2.0))), MeshMaterial3d(looks.glow.clone()), Transform::default(), hidden, NotShadowCaster));
     let moon = materials.add(far(Color::srgb(0.86, 0.89, 0.96), None, AlphaMode::Opaque));
-    commands.spawn((MoonDisc, Mesh3d(disc), MeshMaterial3d(moon), Transform::default(), hidden));
-    commands.spawn((Stars, Mesh3d(meshes.add(star_mesh())), MeshMaterial3d(looks.stars.clone()), Transform::default(), hidden));
+    commands.spawn((MoonDisc, Mesh3d(disc), MeshMaterial3d(moon), Transform::default(), hidden, NotShadowCaster));
+    commands.spawn((Stars, Mesh3d(meshes.add(star_mesh())), MeshMaterial3d(looks.stars.clone()), Transform::default(), hidden, NotShadowCaster));
     commands.insert_resource(looks);
 }
 

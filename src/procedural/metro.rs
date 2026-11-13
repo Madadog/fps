@@ -3,7 +3,7 @@
 //! procedural city's are with interiors on: [`super::interior`]).
 //!
 //! - Downtown, in the middle of the north: towers on a grid of streets
-//!   round a paved plaza with a fountain (where you start), the spire on
+//!   round a paved plaza with a fountain (you start beside it), the spire on
 //!   the block north of it, the tallest building in the city.
 //! - The old town, to the west: narrow lanes that don't line up from one
 //!   row of blocks to the next, flats and townhouses, a market square and
@@ -397,8 +397,10 @@ pub fn generate() -> Result<World, String> {
             }
         }
     }
+    // (Beside the fountain, on its south side, facing it and the spire
+    // beyond.)
     let middle = (PLAZA.0 + PLAZA.1) * 0.5;
-    let start = nav.add_node(at(middle, 0.0));
+    let start = nav.add_node(at(middle + Vec2::Y * 13.0, 0.0));
     for corner in [Vec2::new(512.0, 248.0), Vec2::new(512.0, 340.0), PLAZA.0, PLAZA.1] {
         let c = node(&mut nav, corner);
         nav.add_edge(start, c, Vec::new());
@@ -422,6 +424,7 @@ pub fn generate() -> Result<World, String> {
     );
     let mut world = finish(b, nav, start, Some(goal), summary, details);
     world.water = Some(WATER);
+    world.facing = Vec3::NEG_Z;
     Ok(world)
 }
 
@@ -661,10 +664,19 @@ fn harbour(b: &mut Builder, rng: &mut Rng) {
 /// out to it, benches, and trees all over but on the paths.
 fn park(b: &mut Builder, rng: &mut Rng) {
     let (lo, hi) = (Vec2::new(348.0, 444.0), Vec2::new(676.0, 644.0));
-    b.poly(Mat::Plain, &[at(lo, Y_PARK), at(Vec2::new(hi.x, lo.y), Y_PARK), at(hi, Y_PARK), at(Vec2::new(lo.x, hi.y), Y_PARK)], Vec3::Y, srgb(0.34, 0.56, 0.26), Uv::World, false);
-    // (Not over the lake.)
-    let sand = srgb(0.78, 0.72, 0.58);
     let (l0, l1) = LAKE;
+    // The lawn all round the lake (not over it).
+    let (xs, zs) = ([lo.x, l0.x, l1.x, hi.x], [lo.y, l0.y, l1.y, hi.y]);
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == 1 && j == 1 {
+                continue;
+            }
+            let (p, q) = (Vec2::new(xs[i], zs[j]), Vec2::new(xs[i + 1], zs[j + 1]));
+            b.poly(Mat::Plain, &[at(p, Y_PARK), at(Vec2::new(q.x, p.y), Y_PARK), at(q, Y_PARK), at(Vec2::new(p.x, q.y), Y_PARK)], Vec3::Y, srgb(0.34, 0.56, 0.26), Uv::World, false);
+        }
+    }
+    let sand = srgb(0.78, 0.72, 0.58);
     let paths = [
         (Vec2::new(512.0, 444.0), Vec2::new(512.0, l0.y - 3.0)),
         (Vec2::new(l0.x - 4.0, l0.y - 4.0), Vec2::new(l1.x + 4.0, l0.y - 4.0)),

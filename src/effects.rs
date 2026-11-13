@@ -23,6 +23,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageLoaderSettings, ImageSampler};
+use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
@@ -89,6 +90,10 @@ pub enum Burst {
     Zap,
     /// Dust kicked up (tyres sliding, something heavy landing).
     Dust,
+    /// A worn vehicle's engine smoking: pale, then black; flames, burning.
+    Fumes,
+    Soot,
+    Flames,
 }
 
 /// Effects asked for this frame, the lines still showing and the holes.
@@ -165,6 +170,11 @@ enum Bit {
     Ember,
     Smoke,
     Goo,
+    /// Pale smoke and black, and flames licking up (a worn vehicle, a
+    /// burning one).
+    Fume,
+    Soot,
+    Flame,
 }
 
 /// A blast's ball of fire: a picture facing the camera, going through its
@@ -227,7 +237,7 @@ struct EffectAssets {
     holes: Vec<Handle<StandardMaterial>>,
     /// A cube, for particles.
     bit: Handle<Mesh>,
-    bits: [Handle<StandardMaterial>; 9],
+    bits: [Handle<StandardMaterial>; 12],
     /// A blast's ball of fire, frame by frame, and the scorch it leaves.
     fire: Vec<Handle<StandardMaterial>>,
     scorch: Handle<StandardMaterial>,
@@ -303,6 +313,10 @@ fn load(
         StandardMaterial { base_color: Color::srgb(1.0, 0.62, 0.2), unlit: true, fog_enabled: false, ..default() },
         lit(Color::srgb(0.3, 0.29, 0.28), LinearRgba::rgb(0.01, 0.01, 0.01)),
         lit(Color::srgb_u8(150, 220, 70), LinearRgba::rgb(0.1, 0.2, 0.03)),
+        // Pale smoke, soot; flames glow.
+        lit(Color::srgb(0.78, 0.78, 0.76), LinearRgba::rgb(0.02, 0.02, 0.02)),
+        lit(Color::srgb(0.07, 0.065, 0.06), LinearRgba::BLACK),
+        StandardMaterial { base_color: Color::srgb(1.0, 0.5, 0.12), unlit: true, ..default() },
     ]
     .map(|m| materials.add(m));
     commands.insert_resource(EffectAssets {
@@ -374,8 +388,13 @@ fn burst(
             Burst::Trail => &[(Bit::Smoke, 1, 0.5), (Bit::Ember, 1, 0.4)],
             Burst::Zap => &[(Bit::Zap, 8, 1.0)],
             Burst::Dust => &[(Bit::Dust, 3, 0.9)],
+            Burst::Fumes => &[(Bit::Fume, 2, 0.3)],
+            Burst::Soot => &[(Bit::Soot, 1, 0.3)],
+            Burst::Flames => &[(Bit::Flame, 3, 0.45), (Bit::Soot, 1, 0.3)],
         };
         for &(bit, count, spread) in bursts {
+            // (The smoke over a fire comes off its top, not over it.)
+            let at = if kind == Burst::Flames && bit == Bit::Soot { at + dir * 0.8 } else { at };
             scatter(&mut commands, &assets, &mut effects.rng, bit, count, at, (dir, spread), 1.0);
         }
     }
@@ -389,7 +408,7 @@ fn burst(
         // the nearest thing (the floor, by choice).
         let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.fire[0].clone()));
         let fire = Fireball { age: 0.0, size: radius * 1.1 * near, frame: 0 };
-        commands.spawn((MazeEntity, look, Transform::from_translation(at).with_scale(Vec3::splat(0.3)), fire));
+        commands.spawn((MazeEntity, look, Transform::from_translation(at).with_scale(Vec3::splat(0.3)), fire, NotShadowCaster));
         let light = PointLight {
             color: Color::srgb(1.0, 0.72, 0.4),
             intensity: 0.0,
@@ -414,7 +433,7 @@ fn burst(
             let (centre, rotation) = (at + way * (reach * t), Quat::from_rotation_arc(Vec3::Z, normal) * turn);
             if let Some(mesh) = decal_mesh(&mut world, centre, rotation, size * 0.5, size * 0.4, 0.008) {
                 let look = (Mesh3d(meshes.add(mesh)), MeshMaterial3d(assets.scorch.clone()));
-                effects.holes.push_back(commands.spawn((MazeEntity, look, Transform::from_translation(centre))).id());
+                effects.holes.push_back(commands.spawn((MazeEntity, look, Transform::from_translation(centre), NotShadowCaster)).id());
             }
         }
     }
@@ -463,11 +482,11 @@ fn hole(
     match impact.struck {
         Struck::Wall => {
             let mesh = decal_mesh(world, impact.point, rotation, size * 0.5, size * 0.5, 0.004)?;
-            Some(commands.spawn((MazeEntity, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(impact.point))).id())
+            Some(commands.spawn((MazeEntity, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(impact.point), NotShadowCaster)).id())
         }
         Struck::Prop(body) => {
             let (obb, cube) = (world.boxes.get(body as usize)?, cubes.entity(body)?);
-            Some(commands.spawn((look, props::local(obb, at), ChildOf(cube))).id())
+            Some(commands.spawn((look, props::local(obb, at), ChildOf(cube), NotShadowCaster)).id())
         }
         Struck::Creature(_) | Struck::Energy => None,
     }
@@ -559,6 +578,9 @@ impl Bit {
             Bit::Ember => ((4.0, 13.0), (0.3, 0.8), (0.03, 0.06), 12.0, 1.5),
             Bit::Smoke => ((0.5, 3.0), (0.6, 1.3), (0.12, 0.28), -1.2, 2.5),
             Bit::Goo => ((2.0, 7.0), (0.3, 0.7), (0.04, 0.09), 14.0, 1.0),
+            Bit::Fume => ((0.3, 1.2), (1.0, 2.0), (0.14, 0.28), -1.6, 2.0),
+            Bit::Soot => ((0.4, 1.6), (1.2, 2.4), (0.2, 0.4), -2.0, 2.0),
+            Bit::Flame => ((0.3, 1.2), (0.3, 0.6), (0.18, 0.32), -7.0, 3.0),
         }
     }
 }
@@ -588,7 +610,7 @@ fn scatter(
         let tf = Transform::from_translation(at).with_rotation(Quat::from_scaled_axis(spin));
         let tf = tf.with_scale(Vec3::splat(size * scale));
         let look = (Mesh3d(assets.bit.clone()), MeshMaterial3d(assets.bits[bit as usize].clone()));
-        commands.spawn((MazeEntity, look, tf, particle));
+        commands.spawn((MazeEntity, look, tf, particle, NotShadowCaster));
     }
 }
 

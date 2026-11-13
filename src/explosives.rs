@@ -36,6 +36,8 @@ const BOUNCE: (f32, f32, f32) = (0.42, 0.75, 1.2);
 pub const GLOB: (f32, f32) = (12.0, 2.6);
 /// How much of a blast someone in a vehicle feels.
 const ARMOUR: f32 = 0.5;
+/// How much harder than people a blast wears vehicles.
+const BLAST_WEAR: f32 = 1.5;
 /// A blast throws a cube as fast as it throws a person if it weighs this
 /// much (kg); heavier ones less, lighter ones more.
 const LIGHT: f32 = 40.0;
@@ -377,7 +379,7 @@ pub fn detonate(
             if let Some((damage, push)) = caught(&mut world, &blast, body, player.pos) {
                 let seated = player.seat.is_some();
                 let share = if own { settings.self_damage } else { 1.0 } * if seated { ARMOUR } else { 1.0 };
-                combat.hurt(damage * share);
+                combat.hurt_through(damage * share);
                 if !seated {
                     player.launch(push);
                 }
@@ -417,8 +419,12 @@ pub fn detonate(
                 cubes.kick(k as u32, nearest, thrown_dir(blast.at, obb.pos) * (speed * obb.mass));
             }
         }
-        // Vehicles.
+        // Vehicles (one blowing up just now isn't thrown by its own blast:
+        // it hops, [`crate::vehicles`]).
         for mut ride in &mut rides {
+            if ride.wrecked.is_some_and(|t| t < 0.25) {
+                continue;
+            }
             let v = &mut ride.v;
             let hit = v.boxes().map(|b| closest_segment_box(blast.at, blast.at, &b).1).min_by(|a, b| {
                 a.distance_squared(blast.at).total_cmp(&b.distance_squared(blast.at))
@@ -428,6 +434,10 @@ pub fn detonate(
             if f > 0.0 && world.raycast_static(blast.at, nearest).is_none() {
                 let speed = blast.push * f * (300.0 / v.spec().mass()).sqrt().min(1.0);
                 v.knock(nearest, thrown_dir(blast.at, v.pos + Vec3::Y * 0.6) * speed);
+                // (Blasts are what wreck vehicles best.)
+                if !blast.splat {
+                    ride.harm(blast.damage * f * BLAST_WEAR, &settings);
+                }
             }
         }
     }

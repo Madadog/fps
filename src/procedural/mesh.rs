@@ -28,12 +28,28 @@ pub enum Mat {
     Planks,
     /// Translucent and untextured.
     Water,
+    /// The office and flats facades with their windows cut out (to see
+    /// through into a building that can be gone into), and the glass that
+    /// goes in them: tinted, see-through from either side.
+    OfficeCut,
+    FlatsCut,
+    Glass,
 }
 
-pub const MAT_COUNT: usize = 7;
+pub const MAT_COUNT: usize = 10;
 
 impl Mat {
-    pub const ALL: [Mat; MAT_COUNT] = [Mat::Plain, Mat::Stone, Mat::Brick, Mat::Office, Mat::Flats, Mat::Planks, Mat::Water];
+    pub const ALL: [Mat; MAT_COUNT] =
+        [Mat::Plain, Mat::Stone, Mat::Brick, Mat::Office, Mat::Flats, Mat::Planks, Mat::Water, Mat::OfficeCut, Mat::FlatsCut, Mat::Glass];
+
+    /// The same facade with its windows cut out (others as they are).
+    pub fn cut(self) -> Mat {
+        match self {
+            Mat::Office => Mat::OfficeCut,
+            Mat::Flats => Mat::FlatsCut,
+            m => m,
+        }
+    }
 }
 
 /// World size of one repeat of the tile textures.

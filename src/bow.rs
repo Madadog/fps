@@ -13,7 +13,7 @@ use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon};
 use crate::effects::{EffectGizmos, Effects, Struck};
 use crate::enemies::{self, Creature, Side, Who};
-use crate::javelin::{self, Flight, Throw};
+use crate::javelin::{self, Flight, Owner, Throw};
 use crate::models::ArrowLook;
 use crate::player::{AIM_HOLD, Player};
 use crate::props::{self, Props};
@@ -67,13 +67,19 @@ impl Bow {
     }
 }
 
-/// An arrow in flight.
+/// An arrow in flight, and whose (how hard it hits).
 #[derive(Component)]
 pub struct Arrow {
     pos: Vec3,
     vel: Vec3,
-    damage: f32,
+    owner: Owner,
     age: f32,
+}
+
+/// An arrow loosed from `from` at `vel`, by `owner`.
+pub fn launch(commands: &mut Commands, look: &ArrowLook, from: Vec3, vel: Vec3, owner: Owner) {
+    let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
+    commands.spawn((MazeEntity, model, placed(from, vel), Arrow { pos: from, vel, owner, age: 0.0 }));
 }
 
 /// An arrow stuck in something.
@@ -135,10 +141,8 @@ pub fn wield(
     let (eye, dir) = player.sight();
     let vel = dir * speed + player.vel * 0.5;
     if let Some(look) = &look {
-        let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
         // (From a little ahead of the eye, so it isn't seen inside the head.)
-        let from = eye + dir * 0.4;
-        commands.spawn((MazeEntity, model, placed(from, dir), Arrow { pos: from, vel, damage, age: 0.0 }));
+        launch(&mut commands, look, eye + dir * 0.4, vel, Owner { by: Who::Player, side: Side::Ally, damage });
     }
     b.since_loose = 0.0;
     combat.since_shot = 0.0;
@@ -146,8 +150,10 @@ pub fn wield(
     sfx.cue(Sound::BowLoose, None, 0.6 + 0.4 * draw, 1.15 - 0.2 * draw);
 }
 
-/// Arrows in flight: falling as they go, into the first creature they meet
-/// (not the player's side), or stuck in whatever else.
+/// Arrows in flight: falling as they go, into the first they meet that
+/// they'd hurt (the player's: creatures not on the player's side; a
+/// creature's: those against its side, the player too), or stuck in
+/// whatever else.
 #[allow(clippy::too_many_arguments)]
 pub fn fly(
     mut commands: Commands,
@@ -158,6 +164,7 @@ pub fn fly(
     mut world: ResMut<CollisionWorld>,
     mut cubes: ResMut<Props>,
     (mut effects, mut sfx, mut combat): (ResMut<Effects>, ResMut<Sfx>, ResMut<Combat>),
+    mut player: ResMut<Player>,
     mut arrows: Query<(Entity, &mut Arrow, &mut Transform), Without<Stuck>>,
     mut stuck: Query<(Entity, &mut Stuck)>,
     mut creatures: Query<(Entity, &mut Creature)>,
@@ -169,6 +176,7 @@ pub fn fly(
     let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
     let mut boxes = Vec::new();
     if !arrows.is_empty() {
+        boxes.push(enemies::Hitbox::player(&player));
         for (entity, c) in &creatures {
             if c.brain.alive() {
                 c.brain.hitboxes(Who::Creature(entity), &mut boxes);
@@ -183,15 +191,22 @@ pub fn fly(
         let (dir, length) = ((b - a).normalize_or(Vec3::NEG_Z), a.distance(b));
         let wall = world.ray(a, b);
         let reach = wall.map_or(length, |w| w.t * length);
-        if let Some((h, d)) = enemies::first_hit(&boxes, (Side::Ally, Who::Player), a, dir, reach) {
+        let owner = arrow.owner;
+        let mine = owner.by == Who::Player;
+        if let Some((h, d)) = enemies::first_hit(&boxes, (owner.side, owner.by), a, dir, reach) {
+            if h.who == Who::Player {
+                combat.hurt(owner.damage);
+                player.vel += dir * SHOVE;
+                sfx.at(Sound::SwordHit, a + dir * d);
+            }
             if let Who::Creature(e) = h.who
                 && let Ok((_, mut c)) = creatures.get_mut(e)
             {
                 let times = c.brain.head_hit(h.part, a, dir, settings.headshot);
-                if times > 1.0 {
+                if times > 1.0 && mine {
                     sfx.play(Sound::Headshot);
                 }
-                if c.brain.wound(h.part, arrow.damage * times, Who::Player) {
+                if c.brain.wound(h.part, owner.damage * times, owner.by) && mine {
                     combat.kills += 1;
                 }
                 c.brain.body.vel += dir * SHOVE;
@@ -216,8 +231,12 @@ pub fn fly(
                     let local = props::local(obb, rest);
                     commands.entity(entity).remove::<Arrow>().insert((local, Stuck { age: 0.0 }, ChildOf(cube)));
                 }
-                // (A vehicle drives off: the arrow just falls away.)
-                None if hit.body.is_some() => commands.entity(entity).despawn(),
+                // (A vehicle takes it and drives off: the arrow just falls
+                // away.)
+                None if let Some(k) = hit.body => {
+                    cubes.dent(k, tip, owner.damage * 0.5);
+                    commands.entity(entity).despawn();
+                }
                 None => {
                     commands.entity(entity).remove::<Arrow>().insert((rest, Stuck { age: 0.0 }));
                 }

@@ -27,7 +27,8 @@
 //!   start of its name; extras: ally, none,
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, by any start of the name) stand
-//!   side on, or facing away with the extra `ahead`; cubes at the same
+//!   side on, or facing away with the extra `ahead`, worn down to a share of
+//!   their health with a number (sedan:7:ahead:0.3); cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
 //!   guide), ride (the ride acceleration); spawn (any spawn menu item's name:
 //!   what right click spawns: a weapon by its short name, box:NAME for
@@ -50,7 +51,7 @@
 //!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
-//!   opens it), dash (off|facing|look|keys), view
+//!   opens it), shadows / lampshadows (0|1), dash (off|facing|look|keys), view
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
@@ -251,6 +252,12 @@ fn apply_preset(
     }
     if let Some(v) = shot.get("glider") {
         player_settings.glider = v == "1";
+    }
+    if let Some(v) = shot.get("shadows") {
+        player_settings.shadows = v == "1";
+    }
+    if let Some(v) = shot.get("lampshadows") {
+        player_settings.lamp_shadows = v == "1";
     }
     if shot.get("novsync") == Some("1") {
         for mut w in &mut windows {
@@ -634,10 +641,15 @@ fn shoot(
                 // `ahead` follows the kind (facing away, as the view does).
                 let vehicle = vehicles::Kind::ALL.into_iter().find(|k| k.name().to_lowercase().starts_with(kind));
                 if let (Some(vehicle), Some(assets)) = (vehicle, &vehicle_assets) {
-                    let turn = if words.next() == Some("ahead") { 0.0 } else { -std::f32::consts::FRAC_PI_2 };
+                    let rest: Vec<&str> = words.collect();
+                    let turn = if rest.contains(&"ahead") { 0.0 } else { -std::f32::consts::FRAC_PI_2 };
                     pos.y = feet;
                     let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
-                    vehicles::spawn(&mut commands, assets, v, &mut rng.0);
+                    let e = vehicles::spawn(&mut commands, assets, v, &mut rng.0);
+                    // (A number after it: worn down to that share of its health.)
+                    if let Some(health) = rest.iter().find_map(|w| w.parse::<f32>().ok()) {
+                        commands.entity(e).entry::<vehicles::Ride>().and_modify(move |mut r| r.health = health);
+                    }
                     continue;
                 }
                 let species = Species::named(kind).unwrap_or(Species::Walker);
@@ -689,7 +701,8 @@ fn shoot(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
              weapon {:?} ammo {:?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} \
-             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} props {} joins {} note {:?} error {:?} \
+             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} props {} joins {} \
+             note {:?} error {:?} \
              frozen {} free {:.2?} glider {:.2?} rope {:.2?}",
             shot.frame,
             player.pos,
@@ -721,6 +734,8 @@ fn shoot(
             driving.rev,
             driving.height,
             driving.near,
+            driving.health,
+            driving.burning,
             props.count(),
             props.joins.len(),
             spawn.note.as_ref().map(|n| n.0.as_str()),

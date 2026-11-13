@@ -218,8 +218,12 @@ pub fn wield(
                     sfx.at(Sound::Thud, point);
                 }
             }
-            // A wall (or a vehicle): it stops there.
+            // A wall (or a vehicle, which it dents, the hammer badly): it
+            // stops there.
             None => {
+                if let Some(k) = hit.body {
+                    cubes.dent(k, point, settings.sword_damage * if hammer { 3.0 } else { 0.5 } * force.min(10.0));
+                }
                 effects.impact(point, normal, sweep, Struck::Wall, false);
                 sfx.cue(Sound::SwordClang, Some(point), 1.0, if hammer { 0.55 } else { 1.0 });
                 s.stopped = true;

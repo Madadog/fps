@@ -2,12 +2,13 @@
 //! high after storey, a door at the front, floors with rooms off a
 //! corridor, and stairs up through them all (to the roof, if it's flat).
 //!
-//! Outside, a shell looks as a solid block of the same size would: its
-//! facade is one face per side (with its window texture), only cut for the
-//! door. Inside, each wall has its own face a wall's thickness in, with
-//! gaps where the texture outside has its windows, lined round their edges:
-//! the facade is drawn one-sided, so from inside it can't be seen, and the
-//! world outside shows through them. (Both faces are solid to walk into.)
+//! Outside, a shell is one face per side (only cut for the door), with its
+//! facade's texture; but with its windows cut out of it, and glass in them,
+//! tinted and see-through from either side. Inside, each wall has its own
+//! face a wall's thickness in, with gaps where the windows are, lined round
+//! their edges, the glass halfway through. (Both faces are solid to walk
+//! into.) The walls between rooms meet the outside ones between windows,
+//! never across one.
 //!
 //! The stairs are one straight flight a storey, all stacked in a strip
 //! along the left-hand wall (seen from the front), walled off from the
@@ -183,12 +184,35 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
         Some(_) => strip.1 + PARTITION + CORRIDOR,
         None => THICK,
     };
+    // (Its wall on a bay's edge, the corridor no narrower for it.)
+    let corridor = match (stairs, s.glazing) {
+        (Some(_), Some(_)) => {
+            let bay = s.w / (s.w / s.outside.facade.map_or(s.storey, |f| f.0)).round().max(1.0);
+            let edge = ((corridor - PARTITION * 0.5) / bay).ceil() * bay;
+            if edge + PARTITION * 0.5 < s.w - THICK - ROOM { edge + PARTITION * 0.5 } else { corridor }
+        }
+        _ => corridor,
+    };
     // The door: in the middle of its side (the front or the back), but
     // clear of the corridor wall.
     let u = (s.w * 0.5).max(corridor + door_w * 0.5 + 0.3).min(s.w - THICK - door_w * 0.5 - 0.1);
     let door_at = if s.door_side == 2 { s.w - u } else { u };
     let (bay, floor_h) = s.outside.facade.unwrap_or((s.storey, s.storey));
     let low = scale(s.outside.color, s.outside.foot);
+    // (Its windows cut out, if it has any, for the glass behind.)
+    let facade_mat = if s.glazing.is_some() { s.outside.mat.cut() } else { s.outside.mat };
+    // Where the walls meet the outside ones: between windows, so on a bay's
+    // edge (with no windows, anywhere). Along the front (and back) and the
+    // sides, each wall's bays as long as fit it.
+    let bays = |len: f32| (len / bay).round().max(1.0);
+    let (bay_w, bay_d) = (s.w / bays(s.w), s.dep / bays(s.dep));
+    let between = |x: f32, bay: f32, lo: f32, hi: f32| {
+        if s.glazing.is_none() {
+            return x;
+        }
+        let snapped = (x / bay).round() * bay;
+        if (lo..=hi).contains(&snapped) { snapped } else { x }
+    };
     let shade = |y: f32| mix(low, s.outside.color, ((y - s.base) / s.height().max(1e-3)).clamp(0.0, 1.0));
     // Which way a side faces: away from the middle (whichever way round
     // the frame is).
@@ -212,7 +236,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             }
             let pts = [pa + along * t0 + Vec3::Y * y0, pa + along * t1 + Vec3::Y * y0, pa + along * t1 + Vec3::Y * y1, pa + along * t0 + Vec3::Y * y1];
             let colors = pts.map(|p| shade(p.y));
-            b.poly_colors(s.outside.mat, &pts, out, &colors, uv, true);
+            b.poly_colors(facade_mat, &pts, out, &colors, uv, true);
         };
         if side == s.door_side {
             let (t0, t1) = (door_at - door_w * 0.5, door_at + door_w * 0.5);
@@ -225,8 +249,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
     }
 
     // Inside each wall: its face, storey by storey, with gaps for the
-    // windows, lined; and the door's lining.
-    let bays = |len: f32| (len / bay).round().max(1.0);
+    // windows, lined, glass in them; and the door's lining.
     for side in 0..4 {
         let (a, c) = (corners[side], corners[(side + 1) % 4]);
         let (pa, pc) = (s.p(a.0, s.base, a.1), s.p(c.0, s.base, c.1));
@@ -256,6 +279,21 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             }
             if let (Some((d0, d1)), 0) = (door, k) {
                 gaps.push((d0, d1, y0, y0 + door_h));
+            }
+            // The glass: a pane the length of the wall at the windows'
+            // height, a little way in from the facade (it shows only where
+            // the windows are cut out of it), but across the door.
+            if let Some(g) = s.glazing {
+                let (h0, h1) = (y0 + g.up.0 * s.storey - 0.05, (y0 + g.up.1 * s.storey).min(ceiling) + 0.05);
+                let pane = pa + inward * (THICK * 0.4);
+                let mut spans = vec![(THICK - 0.05, len - THICK + 0.05)];
+                if let (Some((d0, d1)), 0) = (door, k) {
+                    spans = vec![(THICK - 0.05, d0 + THICK), (d1 + THICK, len - THICK + 0.05)];
+                }
+                for (t0, t1) in spans.into_iter().filter(|(t0, t1)| t1 - t0 > 0.05) {
+                    let pts = [pane + along * t0 + Vec3::Y * (h0 - s.base), pane + along * t1 + Vec3::Y * (h0 - s.base), pane + along * t1 + Vec3::Y * (h1 - s.base), pane + along * t0 + Vec3::Y * (h1 - s.base)];
+                    b.poly(Mat::Glass, &pts, -inward, LinearRgba::WHITE, Uv::World, false);
+                }
             }
             gaps.sort_by(|p, q| p.0.total_cmp(&q.0));
             let face = |b: &mut Builder, t0: f32, t1: f32, h0: f32, h1: f32| {
@@ -357,6 +395,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                     (s.p(strip.1, y, v0), s.p(strip.1, y, v1), -s.d3()),
                     (s.p(strip.0, y, v1), s.p(strip.0, y, v0), s.d3()),
                     (s.p(strip.0, y, v0), s.p(strip.1, y, v0), s.n3()),
+                    (s.p(strip.1, y, v1), s.p(strip.0, y, v1), -s.n3()),
                 ] {
                     b.poly(Mat::Plain, &[p, q, q - Vec3::Y * SLAB, p - Vec3::Y * SLAB], want, ceiling_c, Uv::World, true);
                 }
@@ -396,6 +435,15 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             partition(b, s, (Vec2::new(wall_u, v0), Vec2::new(wall_u, v1)), (y, y + s.storey - SLAB), &[], s.plaster);
             made.flights += 1;
         }
+        // On a top storey with no flight up from it (no flat roof), the
+        // well the last one comes up through is walled off from the
+        // corridor too, and railed across its front end.
+        if flights < s.storeys {
+            let y = s.base + flights as f32 * s.storey;
+            let wall_u = strip.1 + PARTITION * 0.5;
+            partition(b, s, (Vec2::new(wall_u, v0), Vec2::new(wall_u, v1)), (y, y + s.storey - SLAB), &[], s.plaster);
+            partition(b, s, (Vec2::new(strip.0, v0 - PARTITION * 0.5), Vec2::new(strip.1 + PARTITION, v0 - PARTITION * 0.5)), (y, y + RAIL), &[], s.plaster);
+        }
     }
 
     // Rooms: off the far side of the corridor, front to back, each with a
@@ -408,8 +456,12 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             let ceiling = y0 + s.storey - SLAB;
             let most = ((depth / ROOM) as usize).max(1);
             let count = ((depth / rand(rng, 4.5, 7.0)).round() as usize).clamp(1, most);
-            let mut cuts: Vec<f32> = (1..count).map(|j| THICK + depth * j as f32 / count as f32 + rand(rng, -0.6, 0.6)).collect();
+            let mut cuts: Vec<f32> = (1..count)
+                .map(|j| THICK + depth * j as f32 / count as f32 + rand(rng, -0.6, 0.6))
+                .map(|c| between(c, bay_d, THICK + ROOM * 0.8, s.dep - THICK - ROOM * 0.8))
+                .collect();
             cuts.retain(|c| *c > THICK + ROOM * 0.8 && *c < s.dep - THICK - ROOM * 0.8);
+            cuts.dedup_by(|a, b| (*a - *b).abs() < ROOM);
             let mut edges = vec![THICK];
             edges.extend(cuts.iter().copied());
             edges.push(s.dep - THICK);
@@ -435,7 +487,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             // each wall into the next.
             let columns = if width > 13.0 { ((width / rand(rng, 7.0, 10.0)).round() as usize).max(2) } else { 1 };
             for k in 1..columns {
-                let u = corridor + width * k as f32 / columns as f32;
+                let u = between(corridor + width * k as f32 / columns as f32, bay_w, corridor + ROOM * 0.8, s.w - THICK - ROOM * 0.8);
                 for e in edges.windows(2) {
                     let clear = |v: f32| if v > THICK + 0.01 && v < s.dep - THICK - 0.01 { PARTITION * 0.5 } else { 0.0 };
                     let (v0, v1) = (e[0] + clear(e[0]), e[1] - clear(e[1]));
@@ -509,6 +561,41 @@ mod tests {
         // The roof is shut but over the stairs.
         let over = s.p(s.w * 0.7, 20.0, s.dep * 0.5);
         assert!(w.ray(over, over - Vec3::Y * 30.0).is_some_and(|h| (20.0 - 30.0 * h.t - 9.0).abs() < 0.05));
+    }
+
+    #[test]
+    fn walls_inside_meet_the_outside_ones_between_windows() {
+        // Wide and deep enough for rooms off the corridor and across.
+        for (w, dep, seed) in [(16.0, 12.0, 1), (25.0, 19.0, 2), (31.0, 15.0, 3), (19.0, 26.0, 4)] {
+            let s = Shell { w, dep, ..shell(2, true) };
+            let mut b = Builder::default();
+            build(&mut b, &s, &mut Rng::new(seed));
+            let mut world = CollisionWorld::new(b.collision, 2.0);
+            let g = s.glazing.expect("windows");
+            let y = s.storey * (g.up.0 + g.up.1) * 0.5;
+            // Just inside each wall with rooms against it, along each
+            // window: nothing in the way (a wall meeting it there would be).
+            let bays = |len: f32| (len / 3.2f32).round().max(1.0);
+            for side in 0..3 {
+                let len = if side == 0 { s.dep } else { s.w };
+                let at = |t: f32| match side {
+                    0 => Vec2::new(s.w - THICK - 0.05, t),
+                    1 => Vec2::new(t, THICK + 0.05),
+                    _ => Vec2::new(s.w - t, s.dep - THICK - 0.05),
+                };
+                let bay = len / bays(len);
+                for j in 0..bays(len) as usize {
+                    let (t0, t1) = ((j as f32 + g.across.0) * bay + 0.05, (j as f32 + g.across.1) * bay - 0.05);
+                    let (a, c) = (at(t0), at(t1));
+                    let along = side;
+                    if a.x.min(c.x) < THICK + STAIR + 0.5 {
+                        continue;
+                    }
+                    let (p, q) = (s.p(a.x, y, a.y), s.p(c.x, y, c.y));
+                    assert!(world.clear(p, q), "{w}x{dep}: a wall meets window {j} along {along} ({p} to {q})");
+                }
+            }
+        }
     }
 
     #[test]

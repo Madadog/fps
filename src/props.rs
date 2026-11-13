@@ -72,6 +72,11 @@ pub struct Props {
     order: Vec<Entity>,
     /// Knocks for the next step: box, point, impulse.
     kicks: Vec<(u32, Vec3, Vec3)>,
+    /// Which vehicle each of the boxes after the props' is (as
+    /// [`crate::vehicles`] last put them there), and the blows they've
+    /// taken since it last looked: whose, where, how hard.
+    pub(crate) riders: Vec<Entity>,
+    pub(crate) dents: Vec<(Entity, Vec3, f32)>,
     /// Whose each body is.
     owner: HashMap<RigidBodyHandle, Entity>,
     /// The characters' capsules (the player's under None), how long their
@@ -97,6 +102,14 @@ impl Props {
     /// Knock box `body` of [`CollisionWorld::boxes`] at `point`.
     pub fn kick(&mut self, body: u32, point: Vec3, impulse: Vec3) {
         self.kicks.push((body, point, impulse));
+    }
+
+    /// A blow of `damage` at `point` to box `body` of
+    /// [`CollisionWorld::boxes`]: if it's a vehicle's, the vehicle takes it.
+    pub fn dent(&mut self, body: u32, point: Vec3, damage: f32) {
+        if let Some(&e) = (body as usize).checked_sub(self.count()).and_then(|k| self.riders.get(k)) {
+            self.dents.push((e, point, damage));
+        }
     }
 
     /// The prop that box `body` of [`CollisionWorld::boxes`] is.

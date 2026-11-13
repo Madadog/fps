@@ -356,6 +356,11 @@ pub struct Combat {
     /// so the click that closes the menu doesn't fire.
     pub(crate) armed: bool,
     hurt: bool,
+    /// In a vehicle, the share of blows and shots it takes for its driver
+    /// (0 on foot), and how much it's taken so far this frame (for
+    /// [`crate::vehicles`] to wear it by).
+    pub cover: f32,
+    pub covered: f32,
 }
 
 impl Default for Combat {
@@ -374,12 +379,24 @@ impl Default for Combat {
             cooldown: 0.0,
             armed: false,
             hurt: false,
+            cover: 0.0,
+            covered: 0.0,
         }
     }
 }
 
 impl Combat {
+    /// Hurt by a blow or a shot: in a vehicle, it takes its share
+    /// ([`Combat::cover`]).
     pub fn hurt(&mut self, damage: f32) {
+        let covered = damage.max(0.0) * self.cover;
+        self.covered += covered;
+        self.hurt_through(damage - covered);
+    }
+
+    /// Hurt by what a vehicle doesn't keep off (a fall, a crash, a blast,
+    /// each reckoned with already).
+    pub fn hurt_through(&mut self, damage: f32) {
         if damage <= 0.0 || self.health <= 0.0 || self.grace > 0.0 {
             return;
         }
@@ -623,8 +640,11 @@ fn strike_wall(cubes: &mut Props, effects: &mut Effects, end: Vec3, dir: Vec3, w
         cubes.kick(cube, end, dir * (KNOCK * damage));
     }
     // A vehicle (boxes after the cubes'): sparks off it, no hole (it
-    // may drive off).
+    // may drive off), and it takes the shot.
     let vehicle = wall.body.is_some_and(|k| k as usize >= cubes.count());
+    if let Some(k) = wall.body.filter(|_| vehicle) {
+        cubes.dent(k, end, damage);
+    }
     let struck = wall.body.filter(|_| !vehicle).map_or(Struck::Wall, Struck::Prop);
     effects.impact(end, normal, dir, struck, !vehicle);
 }
@@ -857,7 +877,7 @@ fn suffer(
     combat.flash = (combat.flash - dt).max(0.0);
     combat.died = (combat.died - dt).max(0.0);
     combat.grace = (combat.grace - dt).max(0.0);
-    combat.hurt(fall_damage(player.landed, &settings));
+    combat.hurt_through(fall_damage(player.landed, &settings));
     if combat.hurt {
         combat.hurt = false;
         sfx.play(if combat.health > 0.0 { Sound::Hurt } else { Sound::Death });

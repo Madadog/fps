@@ -174,6 +174,15 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) 
         (None, Some(kind)) => (format!("E  get in the {}", kind.name().to_lowercase()), String::new()),
         (None, None) => return,
     };
+    // How much more it can take, as a bar going from green to red; on
+    // fire, a warning.
+    let worn = (d.health < 0.995 || d.burning).then(|| {
+        let share = d.health.clamp(0.0, 1.0);
+        let bar: String = (0..20).map(|k| if (k as f32 + 0.5) / 20.0 < share { '█' } else { '░' }).collect();
+        let color = egui::Color32::from_rgb((255.0 * (1.0 - share).min(0.5) * 2.0) as u8, (220.0 * share.min(0.5) * 2.0) as u8, 70);
+        let text = if d.burning { format!("{bar}  ON FIRE · get out") } else { format!("{bar}  {:.0}%", share * 100.0) };
+        egui::RichText::new(text).monospace().small().color(if d.burning { egui::Color32::from_rgb(255, 120, 40) } else { color })
+    });
     egui::Area::new(egui::Id::new("vehicle"))
         .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -54.0])
         .interactable(false)
@@ -183,6 +192,9 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) 
                 ui.vertical_centered(|ui| {
                     let gold = egui::Color32::from_rgb(255, 215, 119);
                     ui.label(egui::RichText::new(title).monospace().strong().color(gold));
+                    if let Some(worn) = worn {
+                        ui.label(worn);
+                    }
                     if !help.is_empty() {
                         let help = egui::RichText::new(help).small().color(egui::Color32::from_gray(200));
                         ui.add(egui::Label::new(help).extend());
@@ -615,7 +627,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings) {
         egui::ComboBox::from_id_salt("carrying").selected_text(if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() }).show_ui(
             ui,
             |ui| {
-                for w in Weapon::ALL.into_iter().filter(|w| !matches!(w, Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer)) {
+                for w in Weapon::ALL.into_iter().filter(|w| *w != Weapon::Gravity) {
                     ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
                 }
             },
@@ -624,8 +636,9 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings) {
     });
     ui.label(
         egui::RichText::new(
-            "Walkers, flies and ghosts carry it, and keep their distance to shoot or throw (ghosts carry energy \
-             balls if nothing's picked); the rest fight as they're made. Wildlife is on nobody's side.",
+            "Walkers, flies and ghosts carry it, and keep their distance to shoot or throw, or swing a sword or a \
+             hammer up close (ghosts carry energy balls if nothing's picked); the rest fight as they're made. \
+             Wildlife is on nobody's side.",
         )
         .small()
         .weak(),
@@ -1026,6 +1039,51 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             .weak(),
         );
     });
+    egui::CollapsingHeader::new("Shadows").default_open(false).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.shadows);
+            ui.label("The sun and the moon cast shadows (open worlds)");
+        });
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.lamp_shadows);
+            ui.label("Lamps do too: yours, the goal's, creatures', headlights, blasts (slow in big worlds)");
+        });
+        ui.add_space(4.0);
+        egui::Grid::new("shadows").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Out to", |ui| {
+                let far = egui::Slider::new(&mut p.shadow_distance, 20.0..=1000.0).suffix(" m").text("from the eye").logarithmic(true);
+                ui.add_enabled(p.shadows, far);
+            });
+            row(ui, "Cascades", |ui| {
+                let cascades = egui::Slider::new(&mut p.shadow_cascades, 1..=4).text("more: sharper near, slower");
+                ui.add_enabled(p.shadows, cascades);
+            });
+            row(ui, "Detail", |ui| {
+                ui.add_enabled_ui(p.shadows || p.lamp_shadows, |ui| {
+                    ui.horizontal(|ui| {
+                        for (k, size) in crate::shadows::MAP_SIZES.iter().enumerate() {
+                            ui.selectable_value(&mut p.shadow_quality, k, format!("{size}"));
+                        }
+                        ui.label("texels across");
+                    });
+                });
+            });
+            row(ui, "Edges", |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut p.soft_shadows, true, "Soft");
+                    ui.selectable_value(&mut p.soft_shadows, false, "Sharp");
+                });
+            });
+        });
+        ui.label(
+            egui::RichText::new(
+                "Indoors (in a building, under a roof) the sun's shadow keeps it dimmer. Mazes with ceilings have a fixed light \
+                 that casts none. The flashlight's shadows are its own setting (Player).",
+            )
+            .small()
+            .weak(),
+        );
+    });
     egui::CollapsingHeader::new("Weapons").default_open(false).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("Carried");
@@ -1227,8 +1285,16 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             switch(ui, &mut p.sticky_wheels);
             ui.label("Wheels pull towards the surface they're on (up walls)");
         });
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.vehicle_damage);
+            ui.label("Wear out under shots, blasts, blows and crashes, and blow up");
+        });
         ui.add_space(4.0);
         egui::Grid::new("vehicles").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Toughness", |ui| {
+                let tough = egui::Slider::new(&mut p.vehicle_toughness, 0.1..=10.0).suffix("×").text("how much they take").logarithmic(true);
+                ui.add_enabled(p.vehicle_damage, tough);
+            });
             row(ui, "Sticky wheels", |ui| {
                 let strength = egui::Slider::new(&mut p.sticky_strength, 0.25..=4.0).suffix("×").text("how hard they pull").logarithmic(true);
                 ui.add_enabled(p.sticky_wheels, strength);
@@ -1394,7 +1460,7 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         ui.label(
             egui::RichText::new(
                 "Numbers, length, armed and toughness apply to the next world generated. Armed ones carry a pistol, \
-                 javelins or, now and then, something worse; ghosts always carry energy balls. Speeds, sight and \
+                 javelins, a bow or a sword or, now and then, something worse; ghosts always carry energy balls. Speeds, sight and \
                  hearing go for allies (from the spawn menu) too; toughness and strength only for enemies. Turtles, \
                  sheep and pigeons are wildlife: after no one.",
             )
@@ -1597,6 +1663,10 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             });
             row(ui, "Descent", |ui| {
                 ui.add(egui::Slider::new(&mut c.descent, 0.0..=150.0).suffix(" m per km").text("down overall"));
+            });
+            row(ui, "Built for", |ui| {
+                ui.add(egui::Slider::new(&mut c.speed, 10.0..=80.0).suffix(" m/s").text("gentler crests and longer bends the faster"))
+                    .on_hover_text("Crests no sharper than a car this fast keeps its wheels on over; turns and slopes come in and go out over about a second at this speed");
             });
             row(ui, "Jumps", |ui| {
                 ui.add(egui::Slider::new(&mut c.jumps, 0..=20));

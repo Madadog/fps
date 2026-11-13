@@ -35,6 +35,15 @@
 //! Going fast, one hurts whoever it runs into, as a prop does
 //! ([`crate::gravity::blow`]), driven, rolling or thrown; a spinning rotor
 //! does too. Into a wall, fast, hurts whoever's driving.
+//!
+//! They wear out (unless the settings say not): shots, blasts, blows and
+//! crashes take off their health, and so does a share of whatever's aimed
+//! at whoever's in one (the rest gets through to them). The paint dulls,
+//! the engine smokes, then smokes black, then burns, burning down until
+//! the vehicle blows up, throwing its driver out, and leaves a burnt wreck
+//! no one can drive. The HUD shows what's left; so does the jeep's third
+//! gauge. The gauges' needles show the speed and the revs (the
+//! helicopter's: the rotor's, and how high it is).
 
 use std::f32::consts::{PI, TAU};
 
@@ -72,6 +81,37 @@ impl Kind {
             Kind::Sedan => "Sedan",
             Kind::Jeep => "Jeep",
             Kind::Helicopter => "Helicopter",
+        }
+    }
+
+    /// How much it takes before it's wrecked (as much damage as so many
+    /// people's health); how much of what's aimed at whoever's in it it
+    /// keeps off; where its engine is (in its own frame), where smoke and
+    /// flames come out when it's had a beating.
+    fn toughness(self) -> f32 {
+        match self {
+            Kind::Motorcycle => 160.0,
+            Kind::Sedan => 450.0,
+            Kind::Jeep => 600.0,
+            Kind::Helicopter => 380.0,
+        }
+    }
+
+    pub fn cover(self) -> f32 {
+        match self {
+            Kind::Motorcycle => 0.15,
+            Kind::Sedan => 0.6,
+            Kind::Jeep => 0.45,
+            Kind::Helicopter => 0.6,
+        }
+    }
+
+    fn engine(self) -> Vec3 {
+        match self {
+            Kind::Motorcycle => Vec3::new(0.0, 0.6, 0.05),
+            Kind::Sedan => Vec3::new(0.0, 1.05, -1.7),
+            Kind::Jeep => Vec3::new(0.0, 1.3, -1.5),
+            Kind::Helicopter => Vec3::new(0.0, 2.05, 0.8),
         }
     }
 
@@ -1179,7 +1219,71 @@ pub struct Ride {
     struck: Vec<(Who, f32)>,
     /// Until its sliding tyres next kick up dust.
     dust: f32,
+    /// The gauges' needles: what each shows and where it points now.
+    needles: Vec<(Entity, Dial, f32)>,
+    /// How much more it can take, as a share of new (wrecked at 0); how
+    /// long it's been a wreck, if it is; until it next puffs smoke (or
+    /// flames).
+    pub health: f32,
+    pub wrecked: Option<f32>,
+    fumes: f32,
+    /// Its parts (body, paintwork, glass, lamps), which paint it's in, and
+    /// how worn it looks (0 new to 3 a wreck).
+    parts: [Entity; 4],
+    paint: usize,
+    worn: u8,
 }
+
+/// Below this share of its health it burns, and burns down (a share a
+/// second) until it blows up.
+const BURNING: f32 = 0.15;
+const BURN_DOWN: f32 = 0.03;
+/// A wreck burns so long (s), then smokes so long.
+const WRECK_FIRE: f32 = 25.0;
+const WRECK_SMOKE: f32 = 90.0;
+/// Running into something at more than this (m/s) dents it, the harder
+/// the more (so much per (m/s)² over).
+const CRASH_SAFE: f32 = 7.0;
+const CRASH_WEAR: f32 = 0.6;
+/// A vehicle blowing up: how far the blast reaches (m), how much it does
+/// at its middle, and how hard it throws (m/s).
+const WRECK_BLAST: (f32, f32, f32) = (6.0, 80.0, 14.0);
+
+impl Ride {
+    /// It takes `damage` (shots, blows, blasts), as the settings say.
+    pub fn harm(&mut self, damage: f32, settings: &PlayerSettings) {
+        if settings.vehicle_damage && self.wrecked.is_none() && damage > 0.0 {
+            self.health -= damage / (self.v.kind.toughness() * settings.vehicle_toughness.max(0.01));
+        }
+    }
+
+    pub fn burning(&self) -> bool {
+        self.health < BURNING && self.wrecked.is_none_or(|t| t < WRECK_FIRE)
+    }
+}
+
+/// What a gauge shows: how fast it's going, the engine's revs (the
+/// helicopter's rotor's), how much more it can take, how high it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dial {
+    Speed,
+    Revs,
+    Health,
+    Height,
+}
+
+/// Each kind's gauges, as its model has them: the dial's middle, how big
+/// round it is, what it shows.
+const DIALS: [&[(Vec3, f32, Dial)]; 4] = [
+    &[(Vec3::new(0.0, 1.17, -0.575), 0.042, Dial::Speed)],
+    &[(Vec3::new(-0.49, 1.03, -0.62), 0.042, Dial::Revs), (Vec3::new(-0.27, 1.03, -0.62), 0.042, Dial::Speed)],
+    &[(Vec3::new(-0.53, 1.23, -0.58), 0.04, Dial::Revs), (Vec3::new(-0.31, 1.23, -0.58), 0.05, Dial::Speed), (Vec3::new(-0.12, 1.23, -0.58), 0.04, Dial::Health)],
+    &[(Vec3::new(-0.22, 0.915, -1.12), 0.038, Dial::Revs), (Vec3::new(0.0, 0.915, -1.12), 0.038, Dial::Speed), (Vec3::new(0.22, 0.915, -1.12), 0.038, Dial::Height)],
+];
+
+/// A needle's sweep: from straight down-left (empty) round over the top
+/// to down-right (full), in radians from straight up.
+const SWEEP: f32 = 2.3;
 
 /// Who's driving what (and how fast, how high), and what's near enough to
 /// get into: for the HUD.
@@ -1200,6 +1304,10 @@ pub struct Driving {
     pub overturned: bool,
     /// Why getting out didn't work, for a moment.
     pub note: Option<(String, f32)>,
+    /// How much more what's driven (or near) can take (a share of new),
+    /// and whether it's burning.
+    pub health: f32,
+    pub burning: bool,
     /// The heading last frame: the view turns as the vehicle does.
     heading: f32,
 }
@@ -1215,7 +1323,11 @@ pub struct VehicleAssets {
     base: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     lamps: Handle<StandardMaterial>,
-    paints: Vec<Handle<StandardMaterial>>,
+    /// Each paint new, worn and battered; and what a wreck's burnt to.
+    paints: Vec<[Handle<StandardMaterial>; 3]>,
+    charred: Handle<StandardMaterial>,
+    /// A gauge's needle, a dial's radius long (pointing up, facing +z).
+    needle: Handle<Mesh>,
 }
 
 /// Paints, and which suit each kind.
@@ -1243,19 +1355,22 @@ impl Plugin for VehiclePlugin {
                 Update,
                 (park.run_if(resource_exists_and_changed::<CurrentWorld>), drive).chain().after(crate::hands::GrabSet).before(PlayerSet),
             )
-            .add_systems(Update, (register, ride_along, animate).chain().after(PhysicsSet).before(WeaponSet));
+            .add_systems(Update, (register, ride_along, animate).chain().after(PhysicsSet).before(WeaponSet))
+            .add_systems(Update, wear.after(WeaponSet));
     }
 }
 
 /// The vehicles' boxes after the cubes' among the world's moving boxes;
 /// rays go through the one being driven (its driver is inside it, seeing
 /// and shooting out), but it shoves creatures as the others do.
-fn put_back(world: &mut CollisionWorld, cubes: &Props, driven: Option<Entity>, rides: impl Iterator<Item = (Entity, Vehicle)>) {
+fn put_back(world: &mut CollisionWorld, cubes: &mut Props, driven: Option<Entity>, rides: impl Iterator<Item = (Entity, Vehicle)>) {
     world.boxes.truncate(cubes.count());
     world.skip = 0..0;
+    cubes.riders.clear();
     for (e, v) in rides {
         let from = world.boxes.len();
         world.boxes.extend(v.boxes());
+        cubes.riders.resize(world.boxes.len() - cubes.count(), e);
         if Some(e) == driven {
             world.skip = from..world.boxes.len();
         }
@@ -1264,8 +1379,8 @@ fn put_back(world: &mut CollisionWorld, cubes: &Props, driven: Option<Entity>, r
 
 /// Once the cubes have moved (and rebuilt the world's boxes), the vehicles'
 /// go back in.
-fn register(driving: Res<Driving>, cubes: Res<Props>, mut world: ResMut<CollisionWorld>, rides: Query<(Entity, &Ride)>) {
-    put_back(&mut world, &cubes, driving.vehicle, rides.iter().map(|(e, r)| (e, r.v.clone())));
+fn register(driving: Res<Driving>, mut cubes: ResMut<Props>, mut world: ResMut<CollisionWorld>, rides: Query<(Entity, &Ride)>) {
+    put_back(&mut world, &mut cubes, driving.vehicle, rides.iter().map(|(e, r)| (e, r.v.clone())));
 }
 
 /// Parked near the start of a new open-air world, if the settings say so.
@@ -1291,17 +1406,27 @@ fn park(
 pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &mut Rng) -> Entity {
     let k = v.kind as usize;
     let suits = SUITS[k];
-    let paint = assets.paints[suits[rng.below(suits.len())]].clone();
+    let paint = suits[rng.below(suits.len())];
     let placed = Transform::from_translation(v.pos).with_rotation(v.shown());
     let root = commands.spawn((MazeEntity, placed, Visibility::default())).id();
     let mut part = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>, tf: Transform| {
         commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), tf, ChildOf(root))).id()
     };
     let [body, paintwork, glass, lamps] = &assets.parts[k];
-    part(body, &assets.base, Transform::default());
-    part(paintwork, &paint, Transform::default());
-    part(glass, &assets.glass, Transform::default());
-    part(lamps, &assets.lamps, Transform::default());
+    let parts = [
+        part(body, &assets.base, Transform::default()),
+        part(paintwork, &assets.paints[paint][0], Transform::default()),
+        part(glass, &assets.glass, Transform::default()),
+        part(lamps, &assets.lamps, Transform::default()),
+    ];
+    // The gauges' needles, on their dials, at rest.
+    let needles = DIALS[k]
+        .iter()
+        .map(|&(at, r, dial)| {
+            let tf = Transform::from_translation(at + Vec3::Z * 0.022).with_rotation(Quat::from_rotation_z(SWEEP)).with_scale(Vec3::splat(r));
+            (part(&assets.needle, &assets.lamps, tf), dial, -SWEEP)
+        })
+        .collect();
     let s = v.spec();
     let wheels =
         s.wheels.iter().map(|&(x, z)| part(&assets.wheels[k], &assets.base, Transform::from_xyz(x, s.wheel.0, z))).collect();
@@ -1325,7 +1450,23 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
     let lamp = SpotLight { intensity: 0.0, range: 50.0, outer_angle: 0.6, inner_angle: 0.35, shadow_maps_enabled: false, ..default() };
     let aim = |at: Vec3| Transform::from_translation(at).with_rotation(Quat::from_rotation_x(-down));
     let lights = at.iter().map(|&at| commands.spawn((lamp, aim(at), ChildOf(root))).id()).collect();
-    let ride = Ride { v, controls: Controls::default(), driven: false, wheels, rotors, lights, struck: Vec::new(), dust: 0.0 };
+    let ride = Ride {
+        v,
+        controls: Controls::default(),
+        driven: false,
+        wheels,
+        rotors,
+        lights,
+        struck: Vec::new(),
+        dust: 0.0,
+        needles,
+        health: 1.0,
+        wrecked: None,
+        fumes: 0.0,
+        parts,
+        paint,
+        worn: 0,
+    };
     commands.entity(root).insert(ride).id()
 }
 
@@ -1403,11 +1544,16 @@ fn drive(
     }
 
     // E: out of this one, or into the nearest in reach.
+    // (A wreck's no good to anyone.)
     let near = (player.mode != MoveMode::Noclip)
-        .then(|| rides.iter().map(|(e, r)| (e, reach(&player, &r.v))).filter(|(_, d)| *d < 1.6).min_by(|a, b| a.1.total_cmp(&b.1)))
+        .then(|| {
+            let whole = rides.iter().filter(|(_, r)| r.wrecked.is_none());
+            whole.map(|(e, r)| (e, reach(&player, &r.v))).filter(|(_, d)| *d < 1.6).min_by(|a, b| a.1.total_cmp(&b.1))
+        })
         .flatten();
     let near_ride = near.and_then(|(e, _)| rides.get(e).ok()).filter(|_| driving.vehicle.is_none());
     driving.near = near_ride.map(|(_, r)| r.v.kind);
+    (driving.health, driving.burning) = near_ride.map_or((1.0, false), |(_, r)| (r.health, r.burning()));
     driving.overturned = near_ride.is_some_and(|(_, r)| r.v.overturned() && !r.v.flipping());
     // (Unless E picked something up or put it down, or the free camera's
     // out: the body's left be.)
@@ -1470,8 +1616,9 @@ fn drive(
         // Into something solid, fast: whoever's driving feels it, half as
         // much as a fall that fast; and it's heard.
         let crash = ride.v.crash;
+        ride.harm((crash - CRASH_SAFE).max(0.0).powi(2) * CRASH_WEAR, &settings);
         if driven {
-            combat.hurt(0.5 * combat::fall_damage(crash, &settings));
+            combat.hurt_through(0.5 * combat::fall_damage(crash, &settings));
         }
         if crash > 3.5 {
             let v = &ride.v;
@@ -1582,6 +1729,7 @@ fn ride_along(
     driving.overturned = v.overturned() && !v.flipping();
     driving.speed = v.speed();
     driving.rotor = v.rotor;
+    (driving.health, driving.burning) = (ride.health, ride.burning());
     (driving.gear, driving.rev, driving.slide) = (v.gear, v.rev, v.slide);
     let below = v.pos + Vec3::Y * 0.1;
     driving.height = world.ray(below, below - Vec3::Y * 500.0).map_or(500.0, |h| h.t * 500.0);
@@ -1592,16 +1740,144 @@ fn ride_along(
     }
 }
 
+/// What wears vehicles down, and what comes of it: shots and blows at
+/// them, and the share of those aimed at whoever's driving that they keep
+/// off, take off their health (crashes and blasts do too: [`drive`],
+/// [`crate::explosives`]). The paint dulls as it goes; worn, a vehicle
+/// smokes from its engine, then black; nearly done, it burns, and burns
+/// down until it blows up, throwing its driver out, and leaves a burnt
+/// wreck that burns a while and smokes a while longer.
+#[allow(clippy::too_many_arguments)]
+fn wear(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    assets: Option<Res<VehicleAssets>>,
+    mut props: ResMut<Props>,
+    mut world: ResMut<CollisionWorld>,
+    mut player: ResMut<Player>,
+    mut driving: ResMut<Driving>,
+    mut rides: Query<(Entity, &mut Ride)>,
+    (mut combat, mut blasts, mut effects): (ResMut<Combat>, ResMut<crate::explosives::Blasts>, ResMut<Effects>),
+) {
+    let dt = time.delta_secs().min(0.05);
+    let seated = driving.vehicle.filter(|_| player.seat.is_some());
+    for (e, _, damage) in std::mem::take(&mut props.dents) {
+        if let Ok((_, mut ride)) = rides.get_mut(e) {
+            ride.harm(damage, &settings);
+        }
+    }
+    let covered = std::mem::take(&mut combat.covered);
+    if let Some(e) = seated
+        && let Ok((_, mut ride)) = rides.get_mut(e)
+    {
+        ride.harm(covered, &settings);
+    }
+    combat.cover = seated.and_then(|e| rides.get(e).ok()).filter(|(_, r)| r.wrecked.is_none()).map_or(0.0, |(_, r)| r.v.kind.cover());
+    let Some(assets) = assets else { return };
+    if !game.simulating() || dt <= 0.0 {
+        return;
+    }
+    for (e, mut ride) in &mut rides {
+        let ride = &mut *ride;
+        // Burning, it burns down.
+        if ride.burning() && ride.wrecked.is_none() && settings.vehicle_damage {
+            ride.health -= BURN_DOWN * dt;
+        }
+        if ride.health <= 0.0 && ride.wrecked.is_none() {
+            // Blown up: the blast, the wreck jumping with it, its driver
+            // thrown out into it; burnt black, its glass gone.
+            ride.wrecked = Some(0.0);
+            ride.health = 0.0;
+            let v = &mut ride.v;
+            let at = v.pos + v.rot * (v.spec().com + Vec3::Y * 0.3);
+            let (radius, damage, push) = WRECK_BLAST;
+            let by = Who::Player;
+            blasts.0.push(crate::explosives::Blast { at, radius, damage, push, by, spares: None, splat: false });
+            v.knock(at + v.rot * Vec3::new(0.3, 0.0, 0.2), Vec3::Y * 6.0);
+            if driving.vehicle == Some(e) {
+                let out = v.way_out(&mut world).unwrap_or(v.pos + Vec3::Y * 2.5);
+                let (vel, facing) = (v.vel, v.ahead());
+                player.seat = None;
+                player.place(out + Vec3::Y * EYE, facing);
+                player.vel = vel + Vec3::Y * 3.0;
+                driving.vehicle = None;
+            }
+            for k in [0, 1, 3] {
+                commands.entity(ride.parts[k]).insert(MeshMaterial3d(assets.charred.clone()));
+            }
+            commands.entity(ride.parts[2]).insert(Visibility::Hidden);
+            ride.worn = 3;
+        }
+        if let Some(t) = &mut ride.wrecked {
+            *t += dt;
+        }
+        // The paint, dulling as it goes.
+        let worn = if ride.health < 0.33 { 2 } else if ride.health < 0.66 { 1 } else { 0 };
+        if ride.worn < 3 && worn != ride.worn {
+            ride.worn = worn;
+            commands.entity(ride.parts[1]).insert(MeshMaterial3d(assets.paints[ride.paint][worn as usize].clone()));
+        }
+        // Smoke from the engine, pale then black; flames; a wreck's from
+        // all over it.
+        ride.fumes -= dt;
+        let puff = match ride.wrecked {
+            Some(t) if t < WRECK_FIRE => Some((Burst::Flames, 0.04)),
+            Some(t) if t < WRECK_FIRE + WRECK_SMOKE => Some((Burst::Soot, 0.3)),
+            Some(_) => None,
+            None if ride.burning() => Some((Burst::Flames, 0.06)),
+            None if ride.health < 0.35 => Some((Burst::Soot, 0.12)),
+            None if ride.health < 0.6 => Some((Burst::Fumes, 0.25)),
+            None => None,
+        };
+        if let Some((burst, every)) = puff
+            && ride.fumes <= 0.0
+        {
+            ride.fumes = every;
+            let v = &ride.v;
+            // (A wreck's flames come from all over it.)
+            let from = match ride.wrecked {
+                Some(t) if (t * 25.0) as i32 % 2 == 0 => v.spec().com + Vec3::Y * 0.5,
+                _ => v.kind.engine(),
+            };
+            effects.burst(burst, v.pos + v.rot * from, Vec3::Y);
+        }
+    }
+}
+
 /// The models: where they are, wheels turning (and steering, and riding up
-/// and down), rotors spinning, lights on while driven.
+/// and down), rotors spinning, the gauges' needles moving, lights on while
+/// driven.
 fn animate(
+    time: Res<Time>,
     driving: Res<Driving>,
-    rides: Query<(Entity, &Ride)>,
+    mut rides: Query<(Entity, &mut Ride)>,
     mut transforms: Query<&mut Transform>,
     mut lights: Query<&mut SpotLight>,
 ) {
-    for (e, ride) in &rides {
+    let ease = 1.0 - (-10.0 * time.delta_secs()).exp();
+    for (e, mut ride) in &mut rides {
+        let ride = &mut *ride;
         let v = &ride.v;
+        // The gauges: how fast it's going (up to a little over its top
+        // speed), the revs (the rotor's), what it can take yet, how high
+        // it's flying (up to 150 m); a wreck's all at rest.
+        let driven = driving.vehicle == Some(e);
+        for (needle, dial, at) in &mut ride.needles {
+            let reads = match dial {
+                Dial::Speed => v.vel.length() / (v.spec().top * 1.15),
+                Dial::Revs if v.kind == Kind::Helicopter => v.rotor,
+                Dial::Revs => v.rev,
+                Dial::Health => ride.health,
+                Dial::Height => if driven { driving.height / 150.0 } else { 0.0 },
+            };
+            let reads = if ride.wrecked.is_some() { 0.0 } else { reads.clamp(0.0, 1.02) };
+            *at += (-SWEEP + 2.0 * SWEEP * reads - *at) * ease;
+            if let Ok(mut tf) = transforms.get_mut(*needle) {
+                tf.rotation = Quat::from_rotation_z(-*at);
+            }
+        }
         if let Ok(mut tf) = transforms.get_mut(e) {
             (tf.translation, tf.rotation) = (v.pos, v.shown());
         }
@@ -1649,7 +1925,20 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         reflectance: reflect,
         ..default()
     };
-    let paints = PAINTS.iter().map(|&[r, g, b]| materials.add(solid(srgb(r, g, b), 0.35, 0.6))).collect();
+    // Each paint new, then dulled and darkened with wear.
+    let paints = PAINTS
+        .iter()
+        .map(|&[r, g, b]| {
+            let mut worn = |k: f32| {
+                let dull = |c: u8| (c as f32 * (1.0 - 0.28 * k) + 34.0 * k) as u8;
+                materials.add(solid(srgb(dull(r), dull(g), dull(b)), 0.35 + 0.25 * k, 0.6 - 0.25 * k))
+            };
+            [worn(0.0), worn(1.0), worn(2.0)]
+        })
+        .collect();
+    // A gauge's needle: a sliver tapering to its tip.
+    let mut needle = Shape::default();
+    needle.quad([Vec3::new(-0.12, -0.15, 0.0), Vec3::new(0.12, -0.15, 0.0), Vec3::new(0.036, 0.85, 0.0), Vec3::new(-0.036, 0.85, 0.0)], Vec3::NEG_Z, srgb(240, 70, 45));
     commands.insert_resource(VehicleAssets {
         parts,
         wheels,
@@ -1667,6 +1956,8 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         }),
         lamps: materials.add(StandardMaterial { unlit: true, ..default() }),
         paints,
+        charred: materials.add(solid(srgb(30, 28, 27), 1.0, 0.05)),
+        needle: meshes.add(needle.mesh()),
     });
 }
 
@@ -1725,17 +2016,19 @@ fn panel(s: &mut Shape, corners: [Vec3; 4], out: Vec3) {
     }
 }
 
-/// A gauge on a dashboard face looking towards `out` (along z), centred
-/// `at`: a dark bezel, a lit dial and its needle (pointing up and over to
-/// `needle` radians).
-fn gauge(body: &mut Shape, lamps: &mut Shape, at: Vec3, r: f32, out: f32, needle: f32, dial: Color) {
-    body.tube(at, at + Vec3::Z * (0.012 * out), (r * 1.18, r * 1.18), 12, c(DARK));
-    lamps.tube(at + Vec3::Z * (0.012 * out), at + Vec3::Z * (0.016 * out), (r, r), 12, dial);
-    // (Flat on the dial, a sliver tapering to its tip.)
-    let (dir, z) = (Vec3::new(needle.sin(), needle.cos(), 0.0), Vec3::Z * (0.018 * out));
-    let across = Vec3::new(dir.y, -dir.x, 0.0) * 0.005;
-    let (base, tip) = (at + z - dir * (r * 0.15), at + z + dir * (r * 0.85));
-    body.quad([base - across, base + across, tip + across * 0.3, tip - across * 0.3], at, srgb(220, 60, 40));
+/// A gauge on a dashboard face looking towards +z, centred `at`: a dark
+/// bezel and a lit dial, with ticks round its sweep (its needle's a part
+/// of its own, turned as it reads: [`DIALS`]).
+fn gauge(body: &mut Shape, lamps: &mut Shape, at: Vec3, r: f32, dial: Color) {
+    body.tube(at, at + Vec3::Z * 0.012, (r * 1.18, r * 1.18), 12, c(DARK));
+    lamps.tube(at + Vec3::Z * 0.012, at + Vec3::Z * 0.016, (r, r), 12, dial);
+    for k in 0..=8 {
+        let a = -SWEEP + 2.0 * SWEEP * k as f32 / 8.0;
+        let (dir, z) = (Vec3::new(a.sin(), a.cos(), 0.0), Vec3::Z * 0.0195);
+        let across = Vec3::new(dir.y, -dir.x, 0.0) * (r * 0.035);
+        let (a, b) = (at + z + dir * (r * 0.72), at + z + dir * (r * 0.92));
+        lamps.quad([a - across, a + across, b + across, b - across], at, srgb(40, 44, 52));
+    }
 }
 
 /// From the lower of `a` and `b` to the higher.
@@ -1867,8 +2160,8 @@ fn sedan_details(body: &mut Shape, lamps: &mut Shape) {
     // gauges, vents across the middle and at the ends, a glovebox; under
     // it a knee panel.
     slab(body, (-0.64, -0.12), (1.12, 1.15), (-0.8, -0.6), c(TRIM));
-    for (x, needle, dial) in [(-0.49, -0.6, srgb(210, 236, 255)), (-0.27, 0.9, srgb(210, 236, 255))] {
-        gauge(body, lamps, v(x, 1.06, -0.62), 0.042, 1.0, needle, dial);
+    for &(at, r, _) in DIALS[Kind::Sedan as usize] {
+        gauge(body, lamps, at, r, srgb(210, 236, 255));
     }
     for (x0, x1) in [(-0.1, 0.1), (-0.8, -0.68), (0.68, 0.8)] {
         slab(body, (x0, x1), (1.04, 1.09), (-0.62, -0.612), c((20, 20, 22)));
@@ -1986,9 +2279,8 @@ fn jeep_details(body: &mut Shape, lamps: &mut Shape) {
     plate(body, v(0.0, 0.59, -2.15), -1.0);
     plate(body, v(0.0, 0.59, 2.12), 1.0);
     // The dashboard: gauges before the wheel, a glovebox, a grab handle.
-    for (x, needle) in [(-0.53, -0.4), (-0.31, 0.7), (-0.12, 0.0)] {
-        let r = if x < -0.4 || x > -0.2 { 0.04 } else { 0.05 };
-        gauge(body, lamps, v(x, 1.23, -0.58), r, 1.0, needle, srgb(255, 236, 196));
+    for &(at, r, _) in DIALS[Kind::Jeep as usize] {
+        gauge(body, lamps, at, r, srgb(255, 236, 196));
     }
     panel(body, [v(0.22, 1.13, -0.58), v(0.66, 1.13, -0.58), v(0.66, 1.3, -0.58), v(0.22, 1.3, -0.58)], Vec3::Z);
     body.tube(v(0.26, 1.36, -0.6), v(0.26, 1.44, -0.62), (0.014, 0.014), 5, c(DARK));
@@ -2040,7 +2332,9 @@ fn motorcycle() -> [Shape; 4] {
     lamps.ball(Vec3::new(0.0, 1.0, -0.7), Vec3::splat(0.075), 1, Color::WHITE);
     // The speedometer above the lamp, facing the rider.
     body.tube(Vec3::new(0.0, 1.15, -0.6), Vec3::new(0.0, 1.17, -0.58), (0.05, 0.055), 10, c(DARK));
-    gauge(&mut body, &mut lamps, Vec3::new(0.0, 1.17, -0.575), 0.042, 1.0, 0.3, srgb(210, 236, 255));
+    for &(at, r, _) in DIALS[Kind::Motorcycle as usize] {
+        gauge(&mut body, &mut lamps, at, r, srgb(210, 236, 255));
+    }
     slab(&mut lamps, (-0.06, 0.06), (0.92, 0.97), (0.84, 0.86), srgb(220, 30, 30));
     [body, paint, glass, lamps]
 }
@@ -2112,6 +2406,9 @@ fn helicopter() -> [Shape; 4] {
     }
     for x in [-0.3f32, -0.15, 0.0, 0.15] {
         lamps.ball(Vec3::new(x, 1.0, -1.11), Vec3::splat(0.03), 0, if x < 0.0 { srgb(120, 230, 140) } else { Color::WHITE });
+    }
+    for &(at, r, _) in DIALS[Kind::Helicopter as usize] {
+        gauge(&mut body, &mut lamps, at, r, srgb(255, 236, 196));
     }
     lamps.ball(Vec3::new(-0.9, 0.95, -0.2), Vec3::splat(0.05), 0, srgb(230, 30, 30));
     lamps.ball(Vec3::new(0.9, 0.95, -0.2), Vec3::splat(0.05), 0, srgb(40, 220, 60));
@@ -2949,6 +3246,49 @@ mod tests {
         (jeep.vel, v.vel) = (Vec3::NEG_Z * 15.0, Vec3::NEG_Z * 15.0);
         let near = [(walker(-2.3), Vec3::ZERO)];
         assert!(jeep.strikes(&near)[0].1 > v.strikes(&near)[0].1);
+    }
+
+    #[test]
+    fn shots_and_crashes_wear_a_vehicle_down_and_a_burning_one_burns_down() {
+        let mut settings = PlayerSettings::default();
+        let e = Entity::PLACEHOLDER;
+        let mut ride = Ride {
+            v: Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY),
+            controls: Controls::default(),
+            driven: false,
+            wheels: Vec::new(),
+            rotors: None,
+            lights: Vec::new(),
+            struck: Vec::new(),
+            dust: 0.0,
+            needles: Vec::new(),
+            health: 1.0,
+            wrecked: None,
+            fumes: 0.0,
+            parts: [e; 4],
+            paint: 0,
+            worn: 0,
+        };
+        // Ten pistol shots' worth, and nothing from a bump.
+        ride.harm(10.0 * settings.gun_damage, &settings);
+        let shot = 1.0 - ride.health;
+        assert!(shot > 0.2 && shot < 0.8, "{shot}");
+        let before = ride.health;
+        ride.harm((5.0 - CRASH_SAFE).max(0.0).powi(2) * CRASH_WEAR, &settings);
+        assert_eq!(ride.health, before);
+        // Twice as tough, half the wear; with wear off, none.
+        settings.vehicle_toughness = 2.0;
+        ride.harm(10.0 * settings.gun_damage, &settings);
+        assert!((before - ride.health - shot / 2.0).abs() < 1e-4);
+        settings.vehicle_damage = false;
+        let before = ride.health;
+        ride.harm(1000.0, &settings);
+        assert_eq!(ride.health, before);
+        // Nearly done, it's on fire; a wreck, not for ever.
+        ride.health = BURNING * 0.5;
+        assert!(ride.burning());
+        ride.wrecked = Some(WRECK_FIRE + 1.0);
+        assert!(!ride.burning());
     }
 
     #[test]
