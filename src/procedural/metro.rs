@@ -484,7 +484,7 @@ fn plaza(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
     b.prism(&ngon(c, 7.0, 16, 0.0), 0.0, 0.7, Walls::plain(Mat::Stone, stone), Some((Mat::Stone, scale(stone, 1.05))), None, true);
     b.poly(Mat::Water, &ngon(c, 6.4, 16, 0.0).into_iter().map(|p| at(p, 0.72)).collect::<Vec<_>>(), Vec3::Y, LinearRgba::WHITE, Uv::World, false);
     b.prism(&ngon(c, 0.6, 8, 0.0), 0.7, 3.2, Walls::plain(Mat::Stone, stone), None, None, true);
-    b.prism(&ngon(c, 2.0, 12, 0.0), 3.2, 3.6, Walls::plain(Mat::Stone, stone), Some((Mat::Stone, stone)), None, true);
+    b.prism(&ngon(c, 2.0, 12, 0.0), 3.2, 3.6, Walls::plain(Mat::Stone, stone), Some((Mat::Stone, stone)), Some((Mat::Stone, scale(stone, 0.8))), true);
     // Trees in planters, benches between them, lamps along the edges.
     for k in 0..10 {
         let a = TAU * k as f32 / 10.0;
@@ -653,9 +653,11 @@ fn harbour(b: &mut Builder, rng: &mut Rng) {
         let (y0, y1) = (k as f32 * 4.5, (k + 1) as f32 * 4.5);
         let r = 3.6 - k as f32 * 0.25;
         let color = if k % 2 == 0 { srgb(0.95, 0.95, 0.93) } else { srgb(0.8, 0.15, 0.13) };
-        b.prism(&ngon(c, r, 14, 0.0), y0, y1, Walls::plain(Mat::Plain, color), None, None, true);
+        // (Each band's top closed: the next is narrower.)
+        b.prism(&ngon(c, r, 14, 0.0), y0, y1, Walls::plain(Mat::Plain, color), Some((Mat::Plain, color)), None, true);
     }
-    b.prism(&ngon(c, 3.2, 14, 0.0), 27.0, 27.5, Walls::plain(Mat::Plain, srgb(0.2, 0.2, 0.22)), Some((Mat::Plain, srgb(0.3, 0.3, 0.32))), None, true);
+    let gallery = srgb(0.3, 0.3, 0.32);
+    b.prism(&ngon(c, 3.2, 14, 0.0), 27.0, 27.5, Walls::plain(Mat::Plain, srgb(0.2, 0.2, 0.22)), Some((Mat::Plain, gallery)), Some((Mat::Plain, gallery)), true);
     b.prism(&ngon(c, 1.8, 10, 0.0), 27.5, 30.0, Walls::plain(Mat::Water, srgb(0.95, 0.9, 0.6)), None, None, true);
     cone(b, at(c, 30.0), 2.4, 2.2, 10, srgb(0.8, 0.15, 0.13), true);
 }

@@ -763,7 +763,7 @@ pub struct Hitbox {
 impl Hitbox {
     /// The player's body.
     pub fn player(p: &Player) -> Hitbox {
-        let half = if p.mode == MoveMode::Walk { HALF } else { 0.0 };
+        let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
         Hitbox { who: Who::Player, part: 0, side: Side::Ally, a: p.pos - Vec3::Y * half, b: p.pos + Vec3::Y * half, r: RADIUS }
     }
 
@@ -3113,8 +3113,8 @@ fn load(
     });
 }
 
-/// How loud a fly buzzes: idle, hunting.
-const BUZZ: [f32; 2] = [0.55, 0.9];
+/// How loud a fly buzzes: idle, hunting (9 dB down on how they were made).
+const BUZZ: [f32; 2] = [0.55 * 0.355, 0.9 * 0.355];
 
 fn buzz(commands: &mut Commands, assets: &CreatureAssets, parent: Entity, hunting: bool) -> Entity {
     let child = commands

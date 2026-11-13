@@ -46,6 +46,11 @@ use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
 pub const RADIUS: f32 = 0.35;
 /// Half the length of the walking capsule's core segment (total height 1.7 m).
 pub const HALF: f32 = 0.5;
+/// Crouching (Ctrl, walking without the surfboard), the body's middle
+/// comes down this far, its feet staying where they are: it's twice that
+/// shorter, and so is the eye's height; it gets there in so long (s).
+pub const CROUCH: f32 = 0.3;
+const CROUCH_TIME: f32 = 0.15;
 /// Eye height above the capsule centre when walking.
 pub const EYE: f32 = 0.6;
 pub const GRAVITY: f32 = 22.0;
@@ -311,6 +316,9 @@ pub struct Player {
     /// Walking (or swimming), the body is a cylinder rather than a capsule
     /// ([`BodyShape`], as the settings given to [`step`] say).
     pub cylinder: bool,
+    /// How far it's crouched (m, up to [`CROUCH`]): its middle that much
+    /// lower and that much shorter either way.
+    pub crouch: f32,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -318,9 +326,14 @@ pub struct Player {
 impl Player {
     pub fn eye(&self) -> Vec3 {
         match self.mode {
-            MoveMode::Walk => self.pos + Vec3::Y * EYE,
+            MoveMode::Walk => self.pos + Vec3::Y * (EYE - self.crouch),
             _ => self.pos,
         }
+    }
+
+    /// Half the length of the body's middle, walking (shorter crouched).
+    pub fn half(&self) -> f32 {
+        HALF - self.crouch
     }
 
     /// Which way the view looks: `yaw` and `pitch`, and in first person in
@@ -363,7 +376,7 @@ impl Player {
     /// Point used for breadcrumbs: the feet when walking, the body otherwise.
     fn marker(&self) -> Vec3 {
         match self.mode {
-            MoveMode::Walk => self.pos - Vec3::Y * (HALF + RADIUS - 0.08),
+            MoveMode::Walk => self.pos - Vec3::Y * (self.half() + RADIUS - 0.08),
             _ => self.pos,
         }
     }
@@ -378,6 +391,7 @@ impl Player {
             self.prev_mode = self.mode;
         }
         self.mode = mode;
+        self.crouch = 0.0;
         self.pos = if mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
         self.grounded = false;
         self.ground_body = None;
@@ -400,6 +414,7 @@ impl Player {
 
     /// Put the player at `eye`, looking horizontally along `facing`.
     pub fn place(&mut self, eye: Vec3, facing: Vec3) {
+        self.crouch = 0.0;
         self.pos = if self.mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
         self.vel = Vec3::ZERO;
         self.grounded = false;
@@ -496,9 +511,11 @@ pub struct Rope {
     pub reel: f32,
     pub taut: bool,
     pub pull: Vec3,
+    /// It's reeled in no shorter than this (m).
+    pub shortest: f32,
 }
 
-/// The rope is reeled in no shorter than this (m).
+/// A rope's shortest unless the settings say otherwise (m).
 pub const SHORTEST: f32 = 1.2;
 
 impl Rope {
@@ -507,7 +524,7 @@ impl Rope {
     /// is stopped, and beyond it, it's drawn back in (so, hanging on one,
     /// it swings). Whether it pulled.
     pub fn hold(&mut self, pos: Vec3, vel: &mut Vec3, dt: f32) -> bool {
-        self.length = (self.length - self.reel * dt).max(SHORTEST);
+        self.length = (self.length - self.reel * dt).max(self.shortest.min(self.length));
         let d = self.anchor - pos;
         let dist = d.length();
         self.taut = dist > self.length && dist > 1e-3;
@@ -667,6 +684,8 @@ pub struct MoveInput {
     pub up: bool,
     /// Down when flying, walking pace on foot.
     pub down: bool,
+    /// Crouching (on foot, without the surfboard).
+    pub crouch: bool,
     /// Jump pressed just now: in mid-air, with the surfboard on, a dash.
     pub jump: bool,
     /// Riding the surfboard.
@@ -728,6 +747,7 @@ fn movement(
         sprint: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
         up: keys.pressed(KeyCode::Space),
         down: keys.pressed(KeyCode::KeyC) || (ctrl && !board),
+        crouch: ctrl && !board && player.mode == MoveMode::Walk,
         jump: keys.just_pressed(KeyCode::Space),
         board,
         sling: mouse.pressed(MouseButton::Right) && game.aiming(),
@@ -755,7 +775,7 @@ fn movement(
 
 /// One frame of movement in the player's current mode.
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
-    let MoveInput { dir: input, sprint, up, down, jump, board, sling: holding } = input;
+    let MoveInput { dir: input, sprint, up, down, crouch, jump, board, sling: holding } = input;
     p.cylinder = settings.body == BodyShape::Cylinder;
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
@@ -771,6 +791,12 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
     if p.sling.is_some() {
         sling(p, world, holding, dt);
         return;
+    }
+    // Crouching, or standing back up (if there's room overhead); not in the
+    // water, nor on the board.
+    if p.mode == MoveMode::Walk {
+        let swimming = p.pos.y < world.water - SUBMERGED;
+        crouch_to(p, world, if crouch && !swimming && !p.riding { CROUCH } else { 0.0 }, dt);
     }
     match p.mode {
         MoveMode::Walk if p.pos.y < world.water - SUBMERGED && p.dash <= 0.0 => {
@@ -865,7 +891,7 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             }
             // Standing on a moving box: ride along with it (sideways; up and
             // down takes care of itself).
-            let feet = p.pos - Vec3::Y * (HALF + RADIUS);
+            let feet = p.pos - Vec3::Y * (p.half() + RADIUS);
             let carry = match p.ground_body.and_then(|k| world.boxes.get(k as usize)) {
                 Some(b) if p.grounded => b.point_velocity(feet) * Vec3::new(1.0, 0.0, 1.0),
                 _ => Vec3::ZERO,
@@ -874,7 +900,8 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             let falling = -v.y;
             let was = p.grounded;
             let mut moving = v + carry;
-            move_body(world, p, &mut moving, dt, HALF, wish);
+            let half = p.half();
+            move_body(world, p, &mut moving, dt, half, wish);
             v = moving - carry;
             let mut best = Vec3::ZERO;
             let mut best_body = None;
@@ -987,7 +1014,8 @@ fn swim(
         v.y = v.y.max((2.0 * GRAVITY * height).sqrt());
     }
     p.contacts.clear();
-    move_body(world, p, &mut v, dt, HALF, wish);
+    let half = p.half();
+    move_body(world, p, &mut v, dt, half, wish);
     p.vel = v;
     p.stuck_time = 0.0;
     if !p.third_person {
@@ -1187,7 +1215,7 @@ fn sling(p: &mut Player, world: &mut CollisionWorld, held: bool, dt: f32) {
         if p.mode == MoveMode::Noclip {
             p.pos = target;
         } else {
-            let half = if p.mode == MoveMode::Walk { HALF } else { 0.0 };
+            let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
             let pull = (target - p.pos) / dt;
             let mut v = pull;
             p.contacts.clear();
@@ -1360,10 +1388,33 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
     }
 }
 
+/// Crouch down towards `want` (m: see [`CROUCH`]), or stand back up
+/// towards it, a little at a time: the feet staying put, the middle and the
+/// top coming down (or up). Standing up only as far as there's room
+/// overhead.
+fn crouch_to(p: &mut Player, world: &mut CollisionWorld, want: f32, dt: f32) {
+    let step = CROUCH / CROUCH_TIME * dt;
+    let mut to = p.crouch + (want - p.crouch).clamp(-step, step);
+    if to < p.crouch {
+        // Up: the top rises twice as far as the middle; is it clear?
+        let top = p.pos + Vec3::Y * (p.half() + RADIUS - 0.05);
+        let rise = 2.0 * (p.crouch - to) + 0.06;
+        let clear = [Vec2::ZERO, Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y].into_iter().all(|o| {
+            let from = top + Vec3::new(o.x, 0.0, o.y) * (RADIUS * 0.7);
+            world.ray(from, from + Vec3::Y * rise).is_none()
+        });
+        if !clear {
+            to = p.crouch;
+        }
+    }
+    p.pos.y -= to - p.crouch;
+    p.crouch = to;
+}
+
 /// Moved at `vel` for `dt` by something else (the gravity gun's hold):
 /// through nothing, sliding along what it meets; not walking, not falling.
 pub fn carry(p: &mut Player, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
-    let half = if p.mode == MoveMode::Walk { HALF } else { 0.0 };
+    let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
     let mut v = vel;
     p.contacts.clear();
     p.touches.clear();
@@ -1718,6 +1769,41 @@ mod tests {
             tris.extend([[e, f, g], [e, g, h]]);
         }
         CollisionWorld::new(tris, 2.0)
+    }
+
+    #[test]
+    fn crouching_gets_under_what_standing_cant_and_stays_down_under_it() {
+        // A slab 1.3 m over the floor from x = 2 on.
+        let mut tris = floor_world(None).triangles().to_vec();
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        for (y, up) in [(1.3, false), (1.6, true)] {
+            let (a, b, c, d) = (at(2.0, y, -50.0), at(60.0, y, -50.0), at(60.0, y, 50.0), at(2.0, y, 50.0));
+            tris.extend(if up { [[a, c, b], [a, d, c]] } else { [[a, b, c], [a, c, d]] });
+        }
+        let (e, f, g, h) = (at(2.0, 1.3, -50.0), at(2.0, 1.3, 50.0), at(2.0, 1.6, 50.0), at(2.0, 1.6, -50.0));
+        tris.extend([[e, g, f], [e, h, g]]);
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let settings = PlayerSettings::default();
+        let east = -PI / 2.0;
+        for crouch in [false, true] {
+            let mut p = Player { pos: at(0.0, HALF + RADIUS + 0.01, 0.0), yaw: east, ..default() };
+            for _ in 0..180 {
+                step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, crouch, down: crouch, ..default() }, DT);
+            }
+            let under = p.pos.x > 4.0;
+            assert_eq!(under, crouch, "crouching {crouch}: got to x = {}", p.pos.x);
+            // Feet on the floor all the while.
+            assert!((p.pos.y - p.half() - RADIUS).abs() < 0.05 && p.grounded, "feet at {}", p.pos.y - p.half() - RADIUS);
+            if crouch {
+                // Let go under it: standing up only as far as there's room,
+                // still crouched, the top of the body under the slab.
+                for _ in 0..60 {
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                }
+                let top = p.pos.y + p.half() + RADIUS;
+                assert!(p.crouch > 0.1 && top < 1.3, "stood up to {top} under the slab ({} crouched)", p.crouch);
+            }
+        }
     }
 
     #[test]

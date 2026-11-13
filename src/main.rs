@@ -336,11 +336,13 @@ pub struct PlayerSettings {
     pub wing_area: f32,
     pub bank: f32,
     /// The grappling hook ([`tools`]): how far it reaches (m), how fast
-    /// it's thrown out (m/s) and how fast it reels in (m/s; none: it only
-    /// holds, to swing on). Blink: how far it goes (m).
+    /// it's thrown out (m/s), how fast it reels in (m/s; none: it only
+    /// holds, to swing on) and how short it reels in to at the least (m).
+    /// Blink: how far it goes (m).
     pub grapple_reach: f32,
     pub grapple_speed: f32,
     pub reel_speed: f32,
+    pub grapple_min: f32,
     pub blink_reach: f32,
     /// The flashlight ([`flashlight`]; I turns it on and off): how bright
     /// (lumens), how far it lights (m), how wide its beam is (degrees
@@ -456,6 +458,7 @@ impl Default for PlayerSettings {
             bank: 40.0,
             grapple_reach: 60.0,
             grapple_speed: 90.0,
+            grapple_min: player::SHORTEST,
             reel_speed: 14.0,
             blink_reach: 25.0,
             flashlight_power: 4.0e6,
@@ -935,6 +938,8 @@ fn setup(
         Mat::OfficeCut => office_cut.clone(),
         Mat::FlatsCut => flats_cut.clone(),
         Mat::Glass => glass.clone(),
+        Mat::OfficeBlank => surface(&tex.office_blank),
+        Mat::FlatsBlank => surface(&tex.flats_blank),
     });
     let assets = MazeAssets {
         surfaces,

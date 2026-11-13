@@ -2923,11 +2923,23 @@ fn animate_javelin(
 /// left one, holding the bow. Set by the weapons' animations, then taken by
 /// [`animate_arm`].
 #[derive(Resource, Default)]
-struct FirstPersonHand {
+pub(crate) struct FirstPersonHand {
     right: Option<Transform>,
     toward: Option<Vec3>,
     left: Option<Transform>,
 }
+
+impl FirstPersonHand {
+    /// The left fist at `at` from the eye this frame (already placed for a
+    /// field of view `fov` times the default's): it's drawn as the right is.
+    pub(crate) fn left_at(&mut self, at: Vec3, fov: f32) {
+        self.left = Some(Transform::from_translation(at).with_scale(Vec3::splat(GUN_SCALE * fov)));
+    }
+}
+
+/// How big a fist is drawn in first person (m across, at the default field
+/// of view).
+pub(crate) const FIST: f32 = 2.0 * 0.065 / HAND_GUN * GUN_SCALE;
 
 /// The fist (on its entity), and the forearm; the left hand's likewise.
 #[derive(Component)]
@@ -3237,6 +3249,24 @@ fn ride_pose(t: f32, crouch: f32, air: f32, ahead: f32) -> Pose {
     p
 }
 
+/// Crouched down: thighs forward, shins back, the feet flat under the
+/// knees, leaning forward over them.
+fn crouch_pose() -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    for side in 0..2 {
+        let out = outwards(side);
+        p.turns[THIGHS[side]] = Vec3::new(1.4, 0.0, out * 0.12);
+        p.turns[SHINS[side]] = Vec3::new(-2.2, 0.0, 0.0);
+        p.turns[ARMS[side]] = Vec3::new(0.5, 0.0, out * 0.25);
+        p.turns[FOREARMS[side]] = Vec3::new(0.6, 0.0, 0.0);
+    }
+    p.turns[TORSO] = Vec3::new(-0.45, 0.0, 0.0);
+    p.turns[HEAD] = Vec3::new(0.35, 0.0, 0.0);
+    p.rise = plant(&p);
+    p
+}
+
 /// The walker's limbs: upper arm and thigh lengths (to the next joint), and
 /// where the hand's and foot's middles are on the forearm and shin.
 const ARM: f32 = 0.3;
@@ -3490,7 +3520,7 @@ fn walker_blade(wind: f32, since: f32) -> (Vec3, Vec3) {
 /// person): posed standing, which is near enough while it moves too. For
 /// the line along a shot.
 pub fn avatar_muzzle(player: &Player, target: Vec3, weapon: Weapon) -> Vec3 {
-    let feet = player.pos - Vec3::Y * if player.mode == MoveMode::Walk { FLOOR } else { EYE + FLOOR };
+    let feet = player.pos - Vec3::Y * if player.mode == MoveMode::Walk { FLOOR - player.crouch } else { EYE + FLOOR };
     walker_muzzle(feet + Vec3::Y * FLOOR, player.heading, target, weapon)
 }
 
@@ -3641,7 +3671,7 @@ fn animate_avatar(
 
     // Lean about the feet; flying, hang where the eye is, as when walking.
     let tilt = Quat::from_rotation_y(player.heading) * turn(a.lean.x, 0.0, a.lean.y);
-    let feet = player.pos - Vec3::Y * if flying { EYE + FLOOR - 0.05 * (2.1 * a.time).sin() } else { FLOOR };
+    let feet = player.pos - Vec3::Y * if flying { EYE + FLOOR - 0.05 * (2.1 * a.time).sin() } else { FLOOR - player.crouch };
     // The board under the feet, tilting with the body; tiny while it's away.
     let out = smoothstep(0.0, 1.0, a.surf);
     if let Ok(mut board) = parts.get_mut(a.board) {
@@ -3681,6 +3711,11 @@ fn animate_avatar(
     a.crouch += (crouch - a.crouch) * ease(10.0);
     if a.surf > 1e-3 {
         pose = pose.mix(&ride_pose(a.time, a.crouch, a.air, 1.0 - a.aim), a.surf);
+    }
+    // Crouching: knees bent deep, leaning forward.
+    let crouched = player.crouch / crate::player::CROUCH;
+    if crouched > 1e-3 {
+        pose = pose.mix(&crouch_pose(), crouched * 0.85);
     }
     if a.dash > 1e-3 {
         pose = pose.mix(&dash_pose(a.surf), a.dash);

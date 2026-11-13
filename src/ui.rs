@@ -470,7 +470,7 @@ fn hud(
                     ui.label(
                         egui::RichText::new(
                             "WASD move · mouse look · Shift sprint\n\
-                             Space jump / up · Ctrl or C walk slowly / down (fly, swimming)\n\
+                             Space jump / up · Ctrl crouch · C walk slowly · Ctrl or C down (fly, swimming)\n\
                              Surfboard on: Ctrl rides it · jump twice to dash · Hang glider on: G opens / folds it\n\
                              F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs · I flashlight\n\
                              1-9, 0, -, =, backspace or scroll: weapon · left click shoot / throw / swing / draw · right click: ride the javelin,\n\
@@ -1413,6 +1413,9 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             });
             row(ui, "Reel speed", |ui| {
                 ui.add(egui::Slider::new(&mut p.reel_speed, 0.0..=40.0).suffix(" m/s").text("0: just hang on, and swing"));
+            });
+            row(ui, "Shortest rope", |ui| {
+                ui.add(egui::Slider::new(&mut p.grapple_min, 0.5..=30.0).suffix(" m").text("reeled in no shorter").logarithmic(true));
             });
             row(ui, "Blink reach", |ui| {
                 ui.add(egui::Slider::new(&mut p.blink_reach, 5.0..=100.0).suffix(" m").logarithmic(true));

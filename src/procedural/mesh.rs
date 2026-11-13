@@ -30,23 +30,47 @@ pub enum Mat {
     Water,
     /// The office and flats facades with their windows cut out (to see
     /// through into a building that can be gone into), and the glass that
-    /// goes in them: tinted, see-through from either side.
+    /// goes in them: tinted, see-through from either side; and walled over
+    /// (where there's no window inside).
     OfficeCut,
     FlatsCut,
     Glass,
+    OfficeBlank,
+    FlatsBlank,
 }
 
-pub const MAT_COUNT: usize = 10;
+pub const MAT_COUNT: usize = 12;
 
 impl Mat {
-    pub const ALL: [Mat; MAT_COUNT] =
-        [Mat::Plain, Mat::Stone, Mat::Brick, Mat::Office, Mat::Flats, Mat::Planks, Mat::Water, Mat::OfficeCut, Mat::FlatsCut, Mat::Glass];
+    pub const ALL: [Mat; MAT_COUNT] = [
+        Mat::Plain,
+        Mat::Stone,
+        Mat::Brick,
+        Mat::Office,
+        Mat::Flats,
+        Mat::Planks,
+        Mat::Water,
+        Mat::OfficeCut,
+        Mat::FlatsCut,
+        Mat::Glass,
+        Mat::OfficeBlank,
+        Mat::FlatsBlank,
+    ];
 
     /// The same facade with its windows cut out (others as they are).
     pub fn cut(self) -> Mat {
         match self {
             Mat::Office => Mat::OfficeCut,
             Mat::Flats => Mat::FlatsCut,
+            m => m,
+        }
+    }
+
+    /// The same facade with its windows walled over (others as they are).
+    pub fn blank(self) -> Mat {
+        match self {
+            Mat::Office => Mat::OfficeBlank,
+            Mat::Flats => Mat::FlatsBlank,
             m => m,
         }
     }

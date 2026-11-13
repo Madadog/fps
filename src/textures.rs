@@ -17,9 +17,11 @@ pub struct Textures {
     pub office: Handle<Image>,
     /// A punched window in a rendered wall, one bay per repeat.
     pub flats: Handle<Image>,
-    /// Both with their glass cut out (transparent).
+    /// Both with their glass cut out (transparent), and walled over.
     pub office_cut: Handle<Image>,
     pub flats_cut: Handle<Image>,
+    pub office_blank: Handle<Image>,
+    pub flats_blank: Handle<Image>,
     /// Four wooden planks.
     pub planks: Handle<Image>,
 }
@@ -55,6 +57,8 @@ pub fn load(asset_server: &AssetServer) -> Textures {
         flats: load("flats"),
         office_cut: load("office_cut"),
         flats_cut: load("flats_cut"),
+        office_blank: load("office_blank"),
+        flats_blank: load("flats_blank"),
         planks: load("planks"),
     }
 }
