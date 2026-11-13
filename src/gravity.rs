@@ -55,8 +55,9 @@ const LET_GO: f32 = 4.5;
 const PERIOD: f32 = 0.5;
 /// Put down, it keeps no more than this of its speed (m/s).
 const GENTLE: f32 = 2.5;
-/// A cube hurts what it hits going at least this fast into it (m/s).
-const CRUSH: f32 = 6.0;
+/// A cube (or a vehicle) hurts what it hits going at least this fast
+/// into it (m/s).
+pub const CRUSH: f32 = 6.0;
 
 pub struct GravityPlugin;
 
@@ -475,8 +476,8 @@ pub fn wield(
     }
 }
 
-/// How hard a cube of `mass` hurts something it closes on at `closing` m/s
-/// (nothing, slower than [`CRUSH`]).
+/// How hard a cube (or a vehicle) of `mass` hurts something it closes on
+/// at `closing` m/s (nothing, slower than [`CRUSH`]).
 pub fn blow(closing: f32, mass: f32) -> f32 {
     if closing < CRUSH {
         return 0.0;
@@ -525,8 +526,7 @@ pub fn crush(
             debug_assert!(boxes.len() >= from);
         }
     }
-    for k in 0..count {
-        let obb = world.boxes[k];
+    for (k, &obb) in world.boxes[..count].iter().enumerate() {
         let Some(cube) = state.entity(k as u32).filter(|_| obb.vel.length() >= CRUSH) else { continue };
         for (h, vel) in &boxes {
             let (on_body, on_cube) = closest_segment_box(h.a, h.b, &obb);

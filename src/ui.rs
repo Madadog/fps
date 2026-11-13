@@ -54,7 +54,8 @@ pub fn ui(
     let fighting = enemy_settings.fighters() > 0 || creatures > 0;
     let armed = fighting.then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
-    if current.is_some() {
+    // (Driving a creature, the player's weapons are put away.)
+    if current.is_some() && possession.creature.is_none() {
         let balls = (energy.reserve.balls, energy.reserve.out);
         weapon_bar(ctx, &player_settings, &combat, &arsenal, balls);
     }
@@ -883,18 +884,6 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         switch(ui, &mut p.surfboard);
         ui.label("Surfboard: hold Ctrl to ride it; jump twice to dash");
     });
-    ui.horizontal(|ui| {
-        switch(ui, &mut p.manual_gears);
-        ui.label("Vehicles: change gear by hand (Z down, X up)");
-    });
-    ui.horizontal(|ui| {
-        switch(ui, &mut p.steer_by_camera);
-        ui.label("Vehicles: steer themselves the way the camera looks (no A/D)");
-    });
-    ui.horizontal(|ui| {
-        switch(ui, &mut p.sticky_wheels);
-        ui.label("Vehicles: wheels pull towards the surface they're on (up walls)");
-    });
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new("Player").default_open(false).show(ui, |ui| {
@@ -1097,7 +1086,24 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         );
     });
     egui::CollapsingHeader::new("Vehicles").default_open(false).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.manual_gears);
+            ui.label("Change gear by hand (Z down, X up)");
+        });
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.steer_by_camera);
+            ui.label("Steer themselves the way the camera looks (no A/D)");
+        });
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.sticky_wheels);
+            ui.label("Wheels pull towards the surface they're on (up walls)");
+        });
+        ui.add_space(4.0);
         egui::Grid::new("vehicles").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Sticky wheels", |ui| {
+                let strength = egui::Slider::new(&mut p.sticky_strength, 0.25..=4.0).suffix("×").text("how hard they pull").logarithmic(true);
+                ui.add_enabled(p.sticky_wheels, strength);
+            });
             let h = &mut p.handling;
             row(ui, "Cornering grip", |ui| {
                 ui.add(egui::Slider::new(&mut h.grip, 5.0..=80.0).suffix(" m/s²").text("how fast it turns at speed").logarithmic(true));

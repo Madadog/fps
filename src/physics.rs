@@ -984,9 +984,9 @@ fn box_box(a: &Frame, b: &Frame, out: &mut Vec<Point>) {
         }
     }
     let mut fe = (f32::INFINITY, Vec3::ZERO, 0, 0);
-    for i in 0..3 {
-        for j in 0..3 {
-            let l = a.u[i].cross(b.u[j]);
+    for (i, ua) in a.u.iter().enumerate() {
+        for (j, ub) in b.u.iter().enumerate() {
+            let l = ua.cross(*ub);
             let len = l.length();
             if len < 1e-4 {
                 continue;

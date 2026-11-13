@@ -5,14 +5,15 @@
 //! its kind does ([`Brain::pilot`]), right click does its kind's special
 //! move (a brute charges, a hopper leaps, a turtle pulls into its shell...:
 //! [`Species::special`]), and the view follows behind it. The player's own
-//! body stands where it was, the weapon put away, and can still be hurt. P
-//! again comes back; so does the creature dying, or the player.
+//! body stands where it was, the weapon put away, and can still be hurt
+//! (killed, it comes back to life at the start, and the driving goes on).
+//! P again comes back; so does the creature dying.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
-use crate::combat::{Combat, Weapon, WeaponSet};
+use crate::combat::{Weapon, WeaponSet};
 use crate::enemies::{Creature, CreatureSet, Hitbox, Pilot, Side, Species, Who, first_hit};
 use crate::hands::Hands;
 use crate::player::{self, MoveInput, Player, PlayerSet};
@@ -66,7 +67,7 @@ fn take(
     mouse: Res<ButtonInput<MouseButton>>,
     cursor: Single<&CursorOptions>,
     game: Res<GameState>,
-    (mut settings, spawn, hands, combat): (ResMut<PlayerSettings>, Res<SpawnSettings>, Res<Hands>, Res<Combat>),
+    (mut settings, spawn, hands): (ResMut<PlayerSettings>, Res<SpawnSettings>, Res<Hands>),
     mut player: ResMut<Player>,
     mut possession: ResMut<Possession>,
     mut world: ResMut<CollisionWorld>,
@@ -80,9 +81,10 @@ fn take(
             p.note = None;
         }
     }
-    // The one driven died or went, or the player did.
+    // The one driven died or went. (The player dying doesn't stop it: the
+    // body comes back to life at the start meanwhile.)
     let gone = p.creature.is_some_and(|e| creatures.get(e).map_or(true, |(_, c)| !c.brain.alive()));
-    if gone || combat.died > 0.0 || player.seat.is_some() {
+    if gone || player.seat.is_some() {
         release(p, &mut player, &mut settings);
     }
     if !game.playing() {

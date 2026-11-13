@@ -115,6 +115,10 @@ pub struct CollisionWorld {
     pub water: f32,
     /// Moving boxes, refreshed every frame by the physics.
     pub boxes: Vec<Obb>,
+    /// Those of [`Self::boxes`] that rays go through (they're solid to
+    /// everything else): the vehicle being driven, which its driver sees
+    /// and shoots out of from inside.
+    pub skip: std::ops::Range<usize>,
     tris: Vec<[Vec3; 3]>,
     origin: Vec3,
     inv_cell: f32,
@@ -145,6 +149,7 @@ impl CollisionWorld {
         let mut world = Self {
             water: f32::NEG_INFINITY,
             boxes: Vec::new(),
+            skip: 0..0,
             tris: Vec::new(),
             origin,
             inv_cell: 1.0 / cell,
@@ -251,6 +256,9 @@ impl CollisionWorld {
     pub fn ray(&mut self, from: Vec3, to: Vec3) -> Option<Hit> {
         let mut best = self.raycast_static(from, to).map(|(t, normal)| Hit { t, normal, body: None });
         for (i, b) in self.boxes.iter().enumerate() {
+            if self.skip.contains(&i) {
+                continue;
+            }
             if let Some((t, normal)) = ray_box(b, from, to - from)
                 && best.is_none_or(|h| t < h.t)
             {

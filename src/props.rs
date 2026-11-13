@@ -344,6 +344,7 @@ fn simulate(
 
     let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
     world.boxes.clear();
+    world.skip = 0..0;
     for (id, prop, mut tf, mut material) in &mut props {
         let Some(solid) = state.physics.solid(prop.body, prop.shape) else { continue };
         if solid.pos.y < limit {

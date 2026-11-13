@@ -36,6 +36,10 @@ const REACH: f32 = 60.0;
 const REPEAT: f32 = 4.0;
 /// The most spawned at once.
 pub const MOST: u32 = 50;
+/// Where something's to go is taken (by the floor, or by other things),
+/// it goes above, as far up as this (m), in steps of [`LIFT_STEP`].
+pub const LIFT: f32 = 5.0;
+pub const LIFT_STEP: f32 = 0.25;
 
 /// The physics tools' shapes (their sizes are settings).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,8 +420,8 @@ pub fn aim(world: &mut CollisionWorld, player: &Player) -> (Vec3, Vec3) {
 
 /// Where to put `kind` against the surface at `point` (facing `normal`),
 /// clear of the world, the cubes and the player: right there if it fits,
-/// else a little nearer along the surface, else a little higher. None if
-/// there's no room.
+/// else straight above (up to [`LIFT`]), else a little nearer along the
+/// surface. None if there's no room.
 pub fn place(
     kind: Spawnable,
     shape: Shape,
@@ -431,11 +435,12 @@ pub fn place(
         MoveMode::Walk => (player.pos - Vec3::Y * HALF, player.pos + Vec3::Y * HALF),
         _ => (player.pos, player.pos),
     };
-    // Nearer along the surface, then higher, in steps of `step`.
+    // Higher, then nearer along the surface, in steps of `step`.
     let back = player.sight().0 - point;
     let back = (back - normal * back.dot(normal)).normalize_or_zero();
     let tries = |base: Vec3, step: f32| {
-        (0..5).map(move |k| base + back * (k as f32 * step)).chain((1..12).map(move |k| base + Vec3::Y * (k as f32 * step)))
+        let up = (LIFT / LIFT_STEP).round() as usize;
+        (0..=up).map(move |k| base + Vec3::Y * (k as f32 * LIFT_STEP)).chain((1..5).map(move |k| base + back * (k as f32 * step)))
     };
     if let Some(vehicle) = kind.vehicle() {
         // On the ground (or above it, to drop onto it), facing the way the
