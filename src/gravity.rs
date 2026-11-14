@@ -293,7 +293,7 @@ pub fn wield(
     if let Some(hold) = g.held {
         let Some((handle, size)) = body(hold, &rides) else { return };
         // Standing on it would be flying.
-        let under = player.ground_body.filter(|_| player.grounded).and_then(|k| world.boxes.get(k as usize).copied());
+        let under = player.ground_body.filter(|_| player.grounded).and_then(|k| world.boxes().get(k as usize).copied());
         let underfoot = match hold {
             Hold::Prop(e) => player.ground_body.is_some() && player.ground_body == state.index(e),
             Hold::Vehicle(e) => under.is_some_and(|u| rides.get(e).is_ok_and(|(_, r)| r.v.boxes().any(|b| b.pos.distance(u.pos) < 0.01))),
@@ -397,7 +397,7 @@ pub fn wield(
     }
     let creature = first_hit(&boxes, (Side::None, Who::Player), eye, dir, reach);
     let vehicle = |k: u32| {
-        let hit = world.boxes.get(k as usize)?;
+        let hit = world.boxes().get(k as usize)?;
         rides.iter().find(|(_, r)| r.v.boxes().any(|b| b.pos.distance(hit.pos) < 0.01)).map(|(e, _)| e)
     };
     let aimed = match creature {
@@ -460,7 +460,7 @@ pub fn wield(
     effects.burst(Burst::Zap, at, -dir);
     match wall.body {
         Some(k) if (k as usize) < state.count() => {
-            let mass = world.boxes.get(k as usize).map_or(30.0, |b| b.mass);
+            let mass = world.boxes().get(k as usize).map_or(30.0, |b| b.mass);
             state.kick(k, at, (dir + Vec3::Y * 0.15) * (SHOVE * power.heft(mass) * mass));
         }
         Some(k) => {
@@ -509,8 +509,8 @@ pub fn crush(
         r.2 -= dt;
         r.2 > 0.0
     });
-    let count = state.count().min(world.boxes.len());
-    if !world.boxes[..count].iter().any(|b| b.vel.length() >= CRUSH) {
+    let count = state.count().min(world.boxes().len());
+    if !world.boxes()[..count].iter().any(|b| b.vel.length() >= CRUSH) {
         return;
     }
     let mut boxes = Vec::new();
@@ -526,7 +526,7 @@ pub fn crush(
             debug_assert!(boxes.len() >= from);
         }
     }
-    for (k, &obb) in world.boxes[..count].iter().enumerate() {
+    for (k, &obb) in world.boxes()[..count].iter().enumerate() {
         let Some(cube) = state.entity(k as u32).filter(|_| obb.vel.length() >= CRUSH) else { continue };
         for (h, vel) in &boxes {
             let (on_body, on_cube) = closest_segment_box(h.a, h.b, &obb);

@@ -325,7 +325,7 @@ impl Strike<'_, '_> {
         if let Some(b) = body {
             self.cubes.kick(b, tip, dir * (speed * KNOCK));
             self.cubes.harm(b, tip, dir * (speed * 0.15), damage);
-            let (Some(obb), Some(entity)) = (world.boxes.get(b as usize), self.cubes.entity(b)) else { return };
+            let (Some(obb), Some(entity)) = (world.boxes().get(b as usize), self.cubes.entity(b)) else { return };
             rest = props::local(obb, rest);
             cube = Some(entity);
         }

@@ -923,7 +923,7 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             // Standing on a moving box: ride along with it (sideways; up and
             // down takes care of itself).
             let feet = p.pos - Vec3::Y * (p.half() + RADIUS);
-            let carry = match p.ground_body.and_then(|k| world.boxes.get(k as usize)) {
+            let carry = match p.ground_body.and_then(|k| world.boxes().get(k as usize)) {
                 Some(b) if p.grounded => b.point_velocity(feet) * Vec3::new(1.0, 0.0, 1.0),
                 _ => Vec3::ZERO,
             };
@@ -1407,7 +1407,7 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
         for c in &p.contacts[first..] {
             let n = c.normal;
             // How fast the surface comes our way.
-            let surface = c.body.and_then(|k| world.boxes.get(k as usize)).map_or(0.0, |b| b.point_velocity(c.point).dot(n));
+            let surface = c.body.and_then(|k| world.boxes().get(k as usize)).map_or(0.0, |b| b.point_velocity(c.point).dot(n));
             let vn = vel.dot(n);
             if vn < surface && !(stepped && n.y.abs() < GROUND_Y) {
                 if let Some(body) = c.body {
@@ -1866,7 +1866,7 @@ mod tests {
         // can't; neither onto one waist high.
         for (height, settings, up) in [(0.25, &cylinder, true), (0.25, &capsule, false), (0.45, &cylinder, false)] {
             let mut world = floor_world(None);
-            world.boxes.push(block(12.0, Vec3::new(10.0, height * 0.5, 5.0)));
+            world.boxes_mut().push(block(12.0, Vec3::new(10.0, height * 0.5, 5.0)));
             let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS + 0.01, 0.0), yaw: -PI / 2.0, ..default() };
             for _ in 0..90 {
                 step(&mut p, &mut world, settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
@@ -1878,7 +1878,7 @@ mod tests {
         // capsule rolls off it, a cylinder stays.
         for (settings, stays) in [(&cylinder, true), (&capsule, false)] {
             let mut world = floor_world(None);
-            world.boxes.push(block(0.0, Vec3::new(2.0, 1.0, 2.0)));
+            world.boxes_mut().push(block(0.0, Vec3::new(2.0, 1.0, 2.0)));
             let mut p = Player { pos: Vec3::new(2.0 + RADIUS * 0.9, 2.0 + HALF + RADIUS + 0.01, 0.0), ..default() };
             for _ in 0..120 {
                 step(&mut p, &mut world, settings, MoveInput::default(), DT);
@@ -2539,7 +2539,7 @@ mod tests {
         // Over a cube, it floats on the cube and weighs it down.
         let mut world = floor_world(None);
         let half = Vec3::splat(0.5);
-        world.boxes.push(Obb { pos: at(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: crate::collision::Form::Cuboid });
+        world.boxes_mut().push(Obb { pos: at(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: crate::collision::Form::Cuboid });
         let mut p = Player { pos: at(0.0, 1.0 + HALF + RADIUS + 0.01, 0.0), ..default() };
         hold(&mut p, &mut world, &settings, MoveInput { board: true, ..default() }, 400);
         assert!((p.hover.unwrap_or_default() - settings.hover_height).abs() < 0.01, "{:?} over the cube", p.hover);

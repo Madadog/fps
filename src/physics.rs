@@ -1149,7 +1149,7 @@ pub fn overlaps(world: &mut CollisionWorld, b: &Obb, scratch: &mut Vec<u32>) -> 
     for &ti in scratch.iter() {
         box_triangle(&f, &world.tri(ti), &mut points);
     }
-    for other in &world.boxes {
+    for other in world.boxes() {
         // (Only those near enough to touch it, by their bounding spheres.)
         let near = b.half.length() + other.half.length() + 1e-3;
         if other.pos.distance_squared(b.pos) <= near * near {
@@ -1740,7 +1740,7 @@ mod tests {
         let shape = |b: RigidBodyHandle| physics_shape(physics, b);
         let shapes: Vec<Shape> = bodies.iter().map(|&b| shape(b)).collect();
         for _ in 0..(seconds / DT) as usize {
-            cw.boxes = bodies.iter().zip(&shapes).filter_map(|(&b, &s)| physics.solid(b, s)).collect();
+            *cw.boxes_mut() = bodies.iter().zip(&shapes).filter_map(|(&b, &s)| physics.solid(b, s)).collect();
             player::step(p, &mut cw, &settings, input, DT);
             press(physics, &p.touches, |k| bodies.get(k as usize).copied(), CHARACTER_MASS, PUSH_FORCE, DT);
             physics.move_to(me, p.pos, Quat::IDENTITY);

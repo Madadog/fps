@@ -387,8 +387,8 @@ mod tests {
             });
             let low = if matches!(p.shape, Shape::Box(_)) { low.fold(f32::MAX, f32::min) } else { p.pos.y - p.reach() };
             assert!(low > -1e-4, "{what}: piece {k} sinks to {low}");
-            world.boxes.clear();
-            world.boxes.extend(b.pieces.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, q)| obb(q)));
+            world.boxes_mut().clear();
+            world.boxes_mut().extend(b.pieces.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, q)| obb(q)));
             if matches!(p.shape, Shape::Box(_)) {
                 assert!(!crate::physics::overlaps(&mut world, &obb(p), &mut scratch), "{what}: piece {k} at {} overlaps another", p.pos);
             }

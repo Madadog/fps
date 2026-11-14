@@ -2,7 +2,9 @@
 //! capsule / sphere vs triangle tests for narrow phase. Moving solids (the
 //! props, simulated in [`crate::physics`], and the vehicles) sit on top:
 //! characters are pushed out of them like out of walls, and rays stop at
-//! them. Boxes are tested here; other shapes by parry's queries.
+//! them. Boxes are tested here; other shapes by parry's queries. With many
+//! about, a ray or a body looks only at those binned into the columns about
+//! it.
 
 use bevy::prelude::*;
 use rapier3d::parry::query::{self, Ray};
@@ -131,8 +133,12 @@ pub struct CollisionWorld {
     pub water: f32,
     /// A surf map's: steep slopes are slid on ([`crate::player`]).
     pub surf: bool,
-    /// Moving boxes, refreshed every frame by the physics.
-    pub boxes: Vec<Obb>,
+    /// Moving boxes, refreshed every frame by the physics
+    /// ([`Self::boxes`]), and where they are for finding those about
+    /// something quickly (none: not worked out for them as they are now).
+    boxes: Vec<Obb>,
+    box_grid: Option<BoxGrid>,
+    box_scratch: Vec<u32>,
     /// Those of [`Self::boxes`] that rays go through (they're solid to
     /// everything else): the vehicle being driven, which its driver sees
     /// and shoots out of from inside.
@@ -201,6 +207,8 @@ impl CollisionWorld {
             items: Vec::new(),
             stamp: vec![0; tris.len()],
             stamp_id: 0,
+            box_grid: None,
+            box_scratch: Vec::new(),
             pane_first: tris.len() as u32,
             panes: Vec::new(),
             broken: Vec::new(),
@@ -240,6 +248,34 @@ impl CollisionWorld {
         world.items = items;
         world.tris = tris;
         world
+    }
+
+    /// The moving boxes, refreshed every frame by the physics.
+    pub fn boxes(&self) -> &[Obb] {
+        &self.boxes
+    }
+
+    /// The moving boxes, to change (where they are is worked out afresh
+    /// when next wanted).
+    pub fn boxes_mut(&mut self) -> &mut Vec<Obb> {
+        self.box_grid = None;
+        &mut self.boxes
+    }
+
+    /// Which of the boxes might reach into the stretch from `lo` to `hi`
+    /// across (x and z), going by the squares about their bounding spheres,
+    /// in order; all of them if there are only a few. Into `out`.
+    fn boxes_about(&mut self, lo: Vec2, hi: Vec2, out: &mut Vec<u32>) {
+        out.clear();
+        if self.boxes.len() < BOX_GRID_FROM {
+            out.extend(0..self.boxes.len() as u32);
+            return;
+        }
+        let grid = self.box_grid.get_or_insert_with(|| BoxGrid::new(&self.boxes));
+        if !grid.near(lo, hi, out) {
+            out.clear();
+            out.extend(0..self.boxes.len() as u32);
+        }
     }
 
     fn cell_range(&self, min: Vec3, max: Vec3) -> Option<(IVec3, IVec3)> {
@@ -421,9 +457,13 @@ impl CollisionWorld {
     /// Like [`Self::raycast`], also telling which box (if any) was hit.
     pub fn ray(&mut self, from: Vec3, to: Vec3) -> Option<Hit> {
         let mut best = self.raycast_static_tri(from, to).map(|(t, normal, tri)| Hit { t, normal, body: None, tri: Some(tri) });
-        for (i, b) in self.boxes.iter().enumerate() {
-            // (Only those it comes within the bounding sphere of: with many
-            // about, most are nowhere near.)
+        // (Only those in the squares it crosses, and of those, those it comes
+        // within the bounding sphere of: with many about, most are nowhere
+        // near.)
+        let mut near = std::mem::take(&mut self.box_scratch);
+        self.boxes_about(from.xz().min(to.xz()), from.xz().max(to.xz()), &mut near);
+        for &i in &near {
+            let (i, b) = (i as usize, &self.boxes[i as usize]);
             if self.skip.contains(&i) || !passes_within(from, to - from, b.pos, b.half.length()) {
                 continue;
             }
@@ -433,6 +473,7 @@ impl CollisionWorld {
                 best = Some(Hit { t, normal, body: Some(i as u32), tri: None });
             }
         }
+        self.box_scratch = near;
         best
     }
 
@@ -528,6 +569,120 @@ impl CollisionWorld {
             return false;
         }
         self.raycast(p, Vec3::new(p.x, top, p.z)).is_some_and(|(_, n)| n.y > 0.0)
+    }
+}
+
+/// With fewer boxes than this, looking at every one is as quick as working
+/// out where they are.
+const BOX_GRID_FROM: usize = 48;
+
+/// [`CollisionWorld::boxes`] binned into square columns by where their
+/// bounding spheres reach across (x and z), so a ray or a body need only
+/// look at those in the columns about it.
+struct BoxGrid {
+    /// The corner of the first column, how wide each is (its inverse), and
+    /// how many there are each way; none if a box isn't finite.
+    min: Vec2,
+    inv_cell: f32,
+    dims: Option<(usize, usize)>,
+    /// Column `i`'s boxes are `items[starts[i]..starts[i + 1]]`.
+    starts: Vec<u32>,
+    items: Vec<u32>,
+    /// Marks those already met in this look (one can be in a few columns).
+    stamp: Vec<u32>,
+    stamp_id: u32,
+}
+
+impl BoxGrid {
+    fn new(boxes: &[Obb]) -> BoxGrid {
+        // (A centimetre over, for rounding.)
+        let reach = |b: &Obb| (b.pos.xz() - Vec2::splat(b.half.length() + 0.01), b.pos.xz() + Vec2::splat(b.half.length() + 0.01));
+        let mut grid = BoxGrid { min: Vec2::ZERO, inv_cell: 1.0, dims: None, starts: Vec::new(), items: Vec::new(), stamp: vec![0; boxes.len()], stamp_id: 0 };
+        if !boxes.iter().all(|b| b.pos.is_finite() && b.half.is_finite()) {
+            return grid;
+        }
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for b in boxes {
+            let (a, c) = reach(b);
+            (lo, hi) = (lo.min(a), hi.max(c));
+        }
+        // Columns about twice as wide as the boxes are apart, but no more
+        // of them than a few for each box.
+        let size = (hi - lo).max(Vec2::ONE);
+        let mut cell = (size.x * size.y * 4.0 / boxes.len() as f32).sqrt().clamp(1.0, 8.0);
+        while (size.x / cell + 1.0) * (size.y / cell + 1.0) > (4 * boxes.len() + 64) as f32 {
+            cell *= 1.5;
+        }
+        let dims = ((size.x / cell) as usize + 1, (size.y / cell) as usize + 1);
+        (grid.min, grid.inv_cell, grid.dims) = (lo, 1.0 / cell, Some(dims));
+        let mut counts = vec![0u32; dims.0 * dims.1 + 1];
+        let spans: Vec<_> = boxes.iter().map(reach).map(|(a, c)| grid.span(a, c)).collect();
+        for &((x0, z0), (x1, z1)) in &spans {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    counts[z * dims.0 + x + 1] += 1;
+                }
+            }
+        }
+        for c in 0..dims.0 * dims.1 {
+            counts[c + 1] += counts[c];
+        }
+        let mut fill = counts.clone();
+        grid.items = vec![0; counts[dims.0 * dims.1] as usize];
+        for (k, &((x0, z0), (x1, z1))) in spans.iter().enumerate() {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    grid.items[fill[z * dims.0 + x] as usize] = k as u32;
+                    fill[z * dims.0 + x] += 1;
+                }
+            }
+        }
+        grid.starts = counts;
+        grid
+    }
+
+    /// The columns from `lo` to `hi` across (those beyond the ends taken as
+    /// the end ones).
+    fn span(&self, lo: Vec2, hi: Vec2) -> ((usize, usize), (usize, usize)) {
+        let (nx, nz) = self.dims.unwrap_or((1, 1));
+        let at = |p: Vec2| {
+            let i = ((p - self.min) * self.inv_cell).max(Vec2::ZERO);
+            ((i.x as usize).min(nx - 1), (i.y as usize).min(nz - 1))
+        };
+        (at(lo), at(hi))
+    }
+
+    /// The boxes in the columns from `lo` to `hi` across (a centimetre
+    /// over), each once, in order, into `out`. False if it can't say (then
+    /// any might be).
+    fn near(&mut self, lo: Vec2, hi: Vec2, out: &mut Vec<u32>) -> bool {
+        let Some((nx, _)) = self.dims else { return false };
+        if !(lo.is_finite() && hi.is_finite()) {
+            return false;
+        }
+        let ((x0, z0), (x1, z1)) = self.span(lo - Vec2::splat(0.01), hi + Vec2::splat(0.01));
+        // (A long way across, as many columns as boxes: no quicker.)
+        if (x1 - x0 + 1) * (z1 - z0 + 1) > self.stamp.len() / 2 {
+            return false;
+        }
+        self.stamp_id = self.stamp_id.wrapping_add(1);
+        if self.stamp_id == 0 {
+            self.stamp.fill(0);
+            self.stamp_id = 1;
+        }
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let c = z * nx + x;
+                for &k in &self.items[self.starts[c] as usize..self.starts[c + 1] as usize] {
+                    if self.stamp[k as usize] != self.stamp_id {
+                        self.stamp[k as usize] = self.stamp_id;
+                        out.push(k);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        true
     }
 }
 
@@ -816,14 +971,19 @@ pub fn depenetrate(
     let mut near = [0u32; 32];
     let mut shapes: [Option<SharedShape>; 32] = Default::default();
     let mut n_near = 0;
-    for (i, b) in world.boxes.iter().enumerate() {
+    let mut about = std::mem::take(&mut world.box_scratch);
+    let around = Vec2::splat(half + r + 0.25);
+    world.boxes_about(pos.xz() - around, pos.xz() + around, &mut about);
+    for &i in &about {
+        let b = &world.boxes[i as usize];
         let reach = b.half.length() + half + r + 0.25;
         if b.pos.distance_squared(*pos) < reach * reach && n_near < near.len() {
-            near[n_near] = i as u32;
+            near[n_near] = i;
             shapes[n_near] = b.shape();
             n_near += 1;
         }
     }
+    world.box_scratch = about;
     for _ in 0..MAX_PUSHES {
         let p0 = *pos - Vec3::Y * half;
         let p1 = *pos + Vec3::Y * half;
@@ -903,12 +1063,17 @@ pub fn depenetrate_cylinder(
     let ext = Vec3::new(r, r + half, r) + Vec3::splat(0.25);
     world.query(*pos - ext, *pos + ext, scratch);
     let mut near: Vec<(u32, SharedShape)> = Vec::new();
-    for (i, b) in world.boxes.iter().enumerate() {
+    let mut about = std::mem::take(&mut world.box_scratch);
+    let around = Vec2::splat((half + r).hypot(r) + 0.25);
+    world.boxes_about(pos.xz() - around, pos.xz() + around, &mut about);
+    for &i in &about {
+        let b = &world.boxes[i as usize];
         let reach = b.half.length() + (half + r).hypot(r) + 0.25;
         if b.pos.distance_squared(*pos) < reach * reach && near.len() < 32 {
-            near.push((i as u32, b.shape().unwrap_or_else(|| SharedShape::cuboid(b.half.x, b.half.y, b.half.z))));
+            near.push((i, b.shape().unwrap_or_else(|| SharedShape::cuboid(b.half.x, b.half.y, b.half.z))));
         }
     }
+    world.box_scratch = about;
     for _ in 0..MAX_PUSHES {
         let at = Pose::from_translation(*pos);
         // How deep, the way out, where on the surface, and whose.
@@ -1101,7 +1266,7 @@ mod tests {
     fn rays_hit_boxes_and_see_their_backs_from_inside() {
         let mut world = CollisionWorld::new(wall(0.36, 3.0), 1.0);
         let b = Obb { pos: Vec3::new(2.0, 1.0, 0.0), rot: Quat::IDENTITY, half: Vec3::splat(0.5), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid };
-        world.boxes.push(b);
+        world.boxes_mut().push(b);
         // From the right: the box comes before the wall.
         let hit = world.ray(Vec3::new(4.0, 1.0, 0.0), Vec3::new(-4.0, 1.0, 0.0)).expect("hit");
         assert!(hit.body == Some(0) && (hit.t - 1.5 / 8.0).abs() < 1e-5 && hit.normal.x > 0.99, "{hit:?}");
@@ -1125,7 +1290,7 @@ mod tests {
     fn capsules_stand_on_and_get_out_of_boxes() {
         let mut world = CollisionWorld::new(Vec::new(), 1.0);
         let half = Vec3::splat(0.5);
-        world.boxes.push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid });
+        world.boxes_mut().push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid });
         let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
         // Sunk into the top: straight up, onto it.
         let mut pos = Vec3::new(0.2, 1.0 + 0.85 - 0.05, -0.1);
@@ -1158,7 +1323,7 @@ mod tests {
         // Half over the edge of a box, it stands on it as a capsule wouldn't.
         let mut world = CollisionWorld::new(Vec::new(), 1.0);
         let half = Vec3::splat(0.5);
-        world.boxes.push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid });
+        world.boxes_mut().push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid });
         contacts.clear();
         let mut pos = Vec3::new(0.7, 1.84, 0.0);
         depenetrate_cylinder(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
@@ -1177,5 +1342,39 @@ mod tests {
         // Segment passing beside an edge.
         let (ps, pt) = closest_segment_triangle(Vec3::new(-1.0, -1.0, -0.5), Vec3::new(-1.0, 1.0, -0.5), a, b, c);
         assert!((ps.distance(pt) - (1.0f32 + 0.25).sqrt()).abs() < 1e-5, "{}", ps.distance(pt));
+    }
+
+    #[test]
+    fn rays_meet_the_same_box_through_the_grid_as_looking_at_every_one() {
+        // A crowd of boxes (and other shapes), turned every which way, some
+        // skipped: rays long and short, through it and from inside it.
+        let mut rng = crate::maze::Rng::new(3);
+        let mut r = |lo: f32, hi: f32| lo + (hi - lo) * (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        let mut world = CollisionWorld::new(Vec::new(), 4.0);
+        let forms = [Form::Cuboid, Form::Ball(0.4), Form::Cylinder { half: 0.4, radius: 0.3 }, Form::Wedge];
+        for k in 0..300 {
+            let (pos, half) = (Vec3::new(r(-30.0, 30.0), r(0.0, 6.0), r(-30.0, 30.0)), Vec3::new(r(0.1, 1.5), r(0.1, 1.5), r(0.1, 1.5)));
+            let rot = Quat::from_euler(EulerRot::YXZ, r(0.0, 6.0), r(-1.0, 1.0), r(-1.0, 1.0));
+            world.boxes_mut().push(Obb { pos, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: forms[k % 7 / 2 % 4] });
+        }
+        world.skip = 40..44;
+        let mut hits = 0;
+        for k in 0..20000 {
+            let from = Vec3::new(r(-35.0, 35.0), r(-1.0, 7.0), r(-35.0, 35.0));
+            let to = from + Vec3::new(r(-1.0, 1.0), r(-1.0, 1.0), r(-1.0, 1.0)) * [0.5, 3.0, 20.0, 80.0][k % 4];
+            let every = world.boxes().iter().enumerate().fold(None, |best: Option<(f32, Vec3, usize)>, (i, b)| {
+                if world.skip.contains(&i) || !passes_within(from, to - from, b.pos, b.half.length()) {
+                    return best;
+                }
+                match ray_box(b, from, to - from) {
+                    Some((t, n)) if best.is_none_or(|h| t < h.0) => Some((t, n, i)),
+                    _ => best,
+                }
+            });
+            let hit = world.ray(from, to).map(|h| (h.t, h.normal, h.body.unwrap() as usize));
+            assert_eq!(format!("{hit:?}"), format!("{every:?}"), "from {from} to {to}");
+            hits += hit.is_some() as usize;
+        }
+        assert!(hits > 1000, "only {hits} hit anything");
     }
 }

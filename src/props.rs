@@ -527,7 +527,7 @@ fn simulate(
     }
 
     let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
-    world.boxes.clear();
+    world.boxes_mut().clear();
     world.skip = 0..0;
     for (id, prop, mut tf, mut material) in &mut props {
         let Some(solid) = state.physics.solid(prop.body, prop.shape) else { continue };
@@ -559,7 +559,7 @@ fn simulate(
         // (Only if it moved: a field of sleeping towers mustn't have every
         // piece's place sent to the GPU again each frame.)
         tf.set_if_neq(Transform { translation: solid.pos, rotation: solid.rot, scale: tf.scale });
-        world.boxes.push(solid);
+        world.boxes_mut().push(solid);
         state.order.push(id);
     }
 }

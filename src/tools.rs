@@ -396,11 +396,11 @@ fn grapple(
                 _ => wall.map(|w| {
                     let point = at + dir * reach;
                     let bite = match w.body {
-                        Some(k) if (k as usize) < cubes.count() => match (cubes.entity(k), world.boxes.get(k as usize)) {
+                        Some(k) if (k as usize) < cubes.count() => match (cubes.entity(k), world.boxes().get(k as usize)) {
                             (Some(e), Some(b)) => Bite::Prop(e, b.rot.inverse() * (point - b.pos)),
                             _ => Bite::World,
                         },
-                        Some(k) => world.boxes.get(k as usize).map_or(Bite::World, |b| Bite::Vehicle(k as usize, b.rot.inverse() * (point - b.pos))),
+                        Some(k) => world.boxes().get(k as usize).map_or(Bite::World, |b| Bite::Vehicle(k as usize, b.rot.inverse() * (point - b.pos))),
                         None => Bite::World,
                     };
                     (point, bite)
@@ -443,12 +443,12 @@ fn grapple(
             let now = match bite {
                 Bite::World => Some(at),
                 Bite::Prop(e, local) => cubes.index(e).and_then(|k| {
-                    let b = world.boxes.get(k as usize)?;
+                    let b = world.boxes().get(k as usize)?;
                     let point = b.pos + b.rot * local;
                     cubes.kick(k, point, -pull);
                     Some(point)
                 }),
-                Bite::Vehicle(k, local) => world.boxes.get(k).map(|b| b.pos + b.rot * local),
+                Bite::Vehicle(k, local) => world.boxes().get(k).map(|b| b.pos + b.rot * local),
                 Bite::Creature(e, offset) => creatures.get_mut(e).ok().filter(|(_, c)| c.brain.alive()).map(|(_, mut c)| {
                     let b = &mut c.brain;
                     b.body.vel -= pull / gravity::weight(b.species);

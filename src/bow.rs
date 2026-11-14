@@ -225,7 +225,7 @@ pub fn fly(
             sfx.cue(Sound::JavelinStick, Some(tip), 0.5, 1.35);
             let rest = placed(tip + dir * SINK, dir);
             let prop = hit.body.filter(|k| (*k as usize) < cubes.count());
-            match prop.and_then(|k| Some((k, world.boxes.get(k as usize)?, cubes.entity(k)?))) {
+            match prop.and_then(|k| Some((k, world.boxes().get(k as usize)?, cubes.entity(k)?))) {
                 Some((k, obb, cube)) => {
                     cubes.kick(k, tip, arrow.vel * KNOCK);
                     cubes.harm(k, tip, arrow.vel * 0.1, owner.damage);

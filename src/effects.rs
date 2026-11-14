@@ -533,7 +533,7 @@ fn hole(
             Some(commands.spawn((MazeEntity, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(impact.point), NotShadowCaster)).id())
         }
         Struck::Prop(body) => {
-            let (obb, cube) = (world.boxes.get(body as usize)?, cubes.entity(body)?);
+            let (obb, cube) = (world.boxes().get(body as usize)?, cubes.entity(body)?);
             Some(commands.spawn((look, props::local(obb, at), ChildOf(cube), NotShadowCaster)).id())
         }
         Struck::Creature(_) | Struck::Energy => None,

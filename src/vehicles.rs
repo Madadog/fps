@@ -1155,7 +1155,7 @@ pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[K
     let rot = Quat::from_rotation_y(yaw);
     let mut placed: Vec<(Kind, Vec3, Quat)> = Vec::new();
     let mut scratch = Vec::new();
-    let before = world.boxes.len();
+    let before = world.boxes().len();
     let lifts: Vec<f32> = (1..=(LIFT / LIFT_STEP).round() as usize).map(|k| k as f32 * LIFT_STEP).collect();
     for &kind in kinds {
         'search: for lifts in [&[0.0][..], &lifts] {
@@ -1188,7 +1188,7 @@ pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[K
                                 && world.clear(hub, hub + Vec3::Y * 2.0)
                         };
                         if clear && rotor {
-                            world.boxes.extend(v.boxes());
+                            world.boxes_mut().extend(v.boxes());
                             placed.push((kind, at, rot));
                             break 'search;
                         }
@@ -1197,7 +1197,7 @@ pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[K
             }
         }
     }
-    world.boxes.truncate(before);
+    world.boxes_mut().truncate(before);
     placed
 }
 
@@ -1389,15 +1389,15 @@ impl Plugin for VehiclePlugin {
 /// rays go through the one being driven (its driver is inside it, seeing
 /// and shooting out), but it shoves creatures as the others do.
 fn put_back(world: &mut CollisionWorld, cubes: &mut Props, driven: Option<Entity>, rides: impl Iterator<Item = (Entity, Vehicle)>) {
-    world.boxes.truncate(cubes.count());
+    world.boxes_mut().truncate(cubes.count());
     world.skip = 0..0;
     cubes.riders.clear();
     for (e, v) in rides {
-        let from = world.boxes.len();
-        world.boxes.extend(v.boxes());
-        cubes.riders.resize(world.boxes.len() - cubes.count(), e);
+        let from = world.boxes().len();
+        world.boxes_mut().extend(v.boxes());
+        cubes.riders.resize(world.boxes().len() - cubes.count(), e);
         if Some(e) == driven {
-            world.skip = from..world.boxes.len();
+            world.skip = from..world.boxes().len();
         }
     }
 }
@@ -1423,10 +1423,10 @@ fn park(
         return;
     }
     let start = w.nav.nodes[w.start as usize];
-    let before = world.boxes.len();
-    world.boxes.extend(w.build.pieces.iter().map(|p| p.obb()));
+    let before = world.boxes().len();
+    world.boxes_mut().extend(w.build.pieces.iter().map(|p| p.obb()));
     let spots = parking(&mut world, start, w.facing, &Kind::ALL);
-    world.boxes.truncate(before);
+    world.boxes_mut().truncate(before);
     for (kind, pos, rot) in spots {
         spawn(&mut commands, &assets, Vehicle::new(kind, pos, rot), &mut rng.0);
     }
@@ -3541,9 +3541,9 @@ mod tests {
                 assert!(!physics::overlaps(&mut world, &b, &mut scratch), "{kind:?} in the block at {at}");
                 for (other, oat, orot) in &spots[k + 1..] {
                     let o = Vehicle::new(*other, *oat, *orot);
-                    world.boxes = o.boxes().collect();
+                    *world.boxes_mut() = o.boxes().collect();
                     assert!(!physics::overlaps(&mut world, &b, &mut scratch), "{kind:?} on top of {other:?}");
-                    world.boxes.clear();
+                    world.boxes_mut().clear();
                 }
             }
         }

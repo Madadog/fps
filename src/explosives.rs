@@ -412,8 +412,8 @@ pub fn detonate(
         }
         // Props: knocked where the blast is nearest them, the light ones
         // flying.
-        for k in 0..cubes.count().min(world.boxes.len()) {
-            let obb = world.boxes[k];
+        for k in 0..cubes.count().min(world.boxes().len()) {
+            let obb = world.boxes()[k];
             let (_, nearest) = closest_segment_box(blast.at, blast.at, &obb);
             let f = felt(nearest.distance(blast.at), blast.radius);
             if f > 0.0 && (world.raycast_static(blast.at, obb.pos).is_none() || world.raycast_static(blast.at, nearest).is_none()) {
