@@ -364,8 +364,11 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
             put(Some(e), &c.brain.body, true);
         }
     }
+    // (Sorted, to look in: with hundreds of creatures, going through the
+    // list for each of them adds up.)
+    seen.sort_unstable();
     characters.retain(|who, (h, ..)| {
-        let keep = seen.contains(who);
+        let keep = seen.binary_search(who).is_ok();
         if !keep {
             physics.remove(*h);
         }
