@@ -67,7 +67,7 @@ use bevy::render::render_resource::TextureFormat;
 use crate::collision::{CollisionWorld, closest_segments};
 use crate::combat::{self, Combat, Weapon};
 use crate::props::Props;
-use crate::effects::{self, Debris, Effects, Struck};
+use crate::effects::{self, Debris, Effects, Gibs, Struck};
 use crate::energy::{self, Ball, EnergyAssets, Reserve};
 use crate::explosives::{self, Blast, Blasts, ShellAssets, ShellKind};
 use crate::geometry::Dim;
@@ -3314,6 +3314,7 @@ fn drawn(png: &[u8]) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn tear_picture(
     commands: &mut Commands,
+    gibs: &mut Gibs,
     assets: &CreatureAssets,
     look: &Handle<StandardMaterial>,
     drawn: u64,
@@ -3333,7 +3334,7 @@ fn tear_picture(
         let v = vel * 0.5 + out + Vec3::new(rand(rng, -1.0, 1.0), rand(rng, 1.0, 3.0), rand(rng, -1.0, 1.0));
         let debris = Debris::new(v, Vec3::Z * rand(rng, -12.0, 12.0), size / (2.0 * n), rand(rng, 1.4, 2.6), true);
         let look = (Mesh3d(assets.pieces[k].clone()), MeshMaterial3d(look.clone()));
-        effects::tear_off(commands, look, Transform::from_scale(Vec3::new(size * mirror, size, 1.0)), (centre + off, rot), debris);
+        effects::tear_off(commands, gibs, look, Transform::from_scale(Vec3::new(size * mirror, size, 1.0)), (centre + off, rot), debris);
     }
 }
 
@@ -3874,7 +3875,7 @@ pub fn split_centipedes(
     game: Res<GameState>,
     assets: Option<Res<CreatureAssets>>,
     mut rng: ResMut<CreatureRng>,
-    mut effects: ResMut<Effects>,
+    (mut effects, mut gibs): (ResMut<Effects>, ResMut<Gibs>),
     mut creatures: Query<(&mut Creature, Option<&Spawned>)>,
     sprites: Query<(&Transform, &MeshMaterial3d<StandardMaterial>), With<CreatureSprite>>,
 ) {
@@ -3898,7 +3899,7 @@ pub fn split_centipedes(
                 let drawn = if k == 0 { &assets.drawn[Species::Centipede as usize] } else { &assets.segment_drawn };
                 let mask = drawn.get(frame).copied().unwrap_or(drawn[0]);
                 let size = Species::Centipede.size();
-                tear_picture(&mut commands, &assets, &look.0, mask, (segment.pos, tf.rotation, false), size, Vec3::ZERO, &mut rng.0);
+                tear_picture(&mut commands, &mut gibs, &assets, &look.0, mask, (segment.pos, tf.rotation, false), size, Vec3::ZERO, &mut rng.0);
             }
         }
         if c.lost.is_empty() {
@@ -3967,7 +3968,7 @@ fn animate(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
-    assets: Res<CreatureAssets>,
+    (assets, mut gibs): (Res<CreatureAssets>, ResMut<Gibs>),
     cameras: Query<&Transform, (With<MainCamera>, Without<CreatureSprite>)>,
     mut creatures: Query<(Entity, &mut Creature)>,
     mut sprites: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>), With<CreatureSprite>>,
@@ -4029,7 +4030,7 @@ fn animate(
                 let at = (b.body.pos + tf.translation, tf.rotation, c.flip);
                 let vel = b.body.vel + if species == Species::Bomber { Vec3::Y * 4.0 } else { Vec3::ZERO };
                 let mut rng = Rng::new(entity.to_bits());
-                tear_picture(&mut commands, &assets, &material.0, mask, at, species.size(), vel, &mut rng);
+                tear_picture(&mut commands, &mut gibs, &assets, &material.0, mask, at, species.size(), vel, &mut rng);
             }
             if c.torn {
                 tf.scale = Vec3::splat(1e-4);

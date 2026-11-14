@@ -19,7 +19,6 @@
 //! the air, and follow the bumps of the ground.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use bevy::asset::RenderAssetUsages;
@@ -39,16 +38,48 @@ use crate::{CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
 /// Holes kept; more and the oldest go.
 const HOLES: usize = 250;
-/// Pieces of what's been torn apart kept (as the settings have it,
-/// [`crate::PlayerSettings::gibs`]); more and the oldest go; none: none are
-/// made. Kept here for [`tear_off`], which has no settings to hand.
-static GIBS: AtomicUsize = AtomicUsize::new(400);
 
-/// How many pieces one thing coming apart may make, of the `n` it would:
-/// no more than a quarter of what's kept (none, if none are).
-pub fn budget(n: usize) -> usize {
-    let most = GIBS.load(Ordering::Relaxed);
-    if most == 0 { 0 } else { n.min((most / 4).max(1)) }
+/// Pieces of what's been torn apart ([`Debris`]): how many are kept (as the
+/// settings have it, [`crate::PlayerSettings::gibs`]: more, and the oldest
+/// go; none, and none are made), and how many have been made this frame. No
+/// more are made in a frame than are kept, so a blast through a glass front
+/// doesn't make hundreds of shards only for most of them to go again at
+/// once; but new ones still put out the oldest, so what breaks now always
+/// shows its pieces.
+#[derive(Resource)]
+pub struct Gibs {
+    most: usize,
+    made: usize,
+}
+
+impl Default for Gibs {
+    fn default() -> Self {
+        Gibs::new(PlayerSettings::default().gibs as usize)
+    }
+}
+
+impl Gibs {
+    /// `most` kept, none made yet this frame.
+    pub fn new(most: usize) -> Gibs {
+        Gibs { most, made: 0 }
+    }
+
+    /// How many more may be made this frame.
+    pub fn left(&self) -> usize {
+        self.most.saturating_sub(self.made)
+    }
+
+    /// How many pieces one thing coming apart may make, of the `n` it would:
+    /// no more than a quarter of what's kept, nor than may still be made
+    /// this frame (none, if none are kept).
+    pub fn budget(&self, n: usize) -> usize {
+        if self.most == 0 { 0 } else { n.min((self.most / 4).max(1)).min(self.left()) }
+    }
+
+    /// A new frame: `most` kept, and as many may be made.
+    fn renew(&mut self, most: usize) {
+        (self.most, self.made) = (most, 0);
+    }
 }
 /// How much of its speed into a surface a piece keeps bouncing off it, and
 /// of its speed along it; slower than this (m/s), it comes to rest there
@@ -263,9 +294,11 @@ pub struct EffectsPlugin;
 impl Plugin for EffectsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Effects>()
+            .init_resource::<Gibs>()
             .init_gizmo_group::<EffectGizmos>()
             .add_systems(Startup, load)
             .add_systems(PostStartup, warm_up)
+            .add_systems(First, renew_gibs)
             .add_systems(
                 Update,
                 (clear.run_if(resource_exists_and_changed::<CurrentWorld>), burst, particles, debris, fireballs, tracers)
@@ -359,6 +392,11 @@ fn warm_up(
     for look in shells.iter().flat_map(|s| s.looks()) {
         commands.spawn((look, tiny, ChildOf(*camera)));
     }
+}
+
+/// Each frame, as many pieces may be made as the settings keep.
+fn renew_gibs(settings: Res<PlayerSettings>, mut gibs: ResMut<Gibs>) {
+    gibs.renew(settings.gibs as usize);
 }
 
 /// A new world: the old holes went with the old one.
@@ -704,7 +742,6 @@ fn debris(
     mut pieces: Query<(Entity, &mut Debris, &mut Transform)>,
 ) {
     let most = settings.gibs as usize;
-    GIBS.store(most, Ordering::Relaxed);
     let facing = camera.single().map_or(Quat::IDENTITY, |c| c.rotation);
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
     let count = pieces.iter().len();
@@ -767,20 +804,24 @@ fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f3
 }
 
 /// A piece of something torn apart: at `at`, turned by `rot`, looking like
-/// `look` placed `offset` from its middle. (None, if the settings keep none.)
+/// `look` placed `offset` from its middle. (None, if as many have been made
+/// this frame as are kept: see [`Gibs`].) Whether it was made.
 pub fn tear_off(
     commands: &mut Commands,
+    gibs: &mut Gibs,
     look: (Mesh3d, MeshMaterial3d<StandardMaterial>),
     offset: Transform,
     (at, rot): (Vec3, Quat),
     debris: Debris,
-) {
-    if GIBS.load(Ordering::Relaxed) == 0 {
-        return;
+) -> bool {
+    if gibs.made >= gibs.most {
+        return false;
     }
+    gibs.made += 1;
     let placed = Transform::from_translation(at).with_rotation(rot);
     let root = commands.spawn((MazeEntity, placed, Visibility::default(), debris)).id();
     commands.spawn((look, offset, ChildOf(root)));
+    true
 }
 
 /// Balls of fire swell through their pictures, facing the camera, and go;
@@ -899,8 +940,29 @@ mod tests {
     fn a_burst_makes_no_more_than_its_share_of_the_pieces_kept() {
         // (As many kept as by default: a quarter of them at once at most.)
         assert_eq!(crate::PlayerSettings::default().gibs, 400);
-        assert_eq!(GIBS.load(Ordering::Relaxed), 400);
-        assert_eq!((budget(33), budget(500), budget(0)), (33, 100, 0));
+        let mut gibs = Gibs::default();
+        assert_eq!((gibs.budget(33), gibs.budget(500), gibs.budget(0)), (33, 100, 0));
+        // No more made in a frame than are kept, whoever's making them; the
+        // next frame, as many again.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(Gibs::new(30));
+        let made = w
+            .run_system_once(|mut commands: Commands, mut gibs: ResMut<Gibs>| {
+                let piece = |commands: &mut Commands, gibs: &mut Gibs| {
+                    let look = (Mesh3d(Handle::default()), MeshMaterial3d(Handle::default()));
+                    tear_off(commands, gibs, look, Transform::IDENTITY, (Vec3::ZERO, Quat::IDENTITY), Debris::new(Vec3::ZERO, Vec3::ZERO, 0.1, 5.0, false))
+                };
+                (0..50).filter(|_| piece(&mut commands, &mut gibs)).count()
+            })
+            .unwrap();
+        assert_eq!((made, w.query::<&Debris>().iter(&w).count()), (30, 30));
+        assert_eq!(w.resource::<Gibs>().budget(5), 0);
+        w.resource_mut::<Gibs>().renew(30);
+        assert_eq!(w.resource::<Gibs>().budget(5), 5);
+        // None kept, none made.
+        gibs.renew(0);
+        assert_eq!((gibs.budget(10), gibs.left()), (0, 0));
     }
 
     #[test]

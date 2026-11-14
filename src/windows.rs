@@ -12,7 +12,7 @@
 use bevy::prelude::*;
 
 use crate::collision::CollisionWorld;
-use crate::effects::{self, Debris};
+use crate::effects::{self, Debris, Gibs};
 use crate::maze::Rng;
 use crate::procedural::{Mat, Pane};
 use crate::sfx::{Sfx, Sound};
@@ -99,7 +99,10 @@ fn show(mut commands: Commands, world: Res<CollisionWorld>, mut windows: ResMut<
 }
 
 /// Panes broken since last time: gone, in shards flung out along the blow
-/// (and a little every way), with a crash of glass.
+/// (and a little every way), with a crash of glass. Many broken at once
+/// share the shards that may be made this frame ([`Gibs`]), a couple each at
+/// least while they last, rather than the first taking them all.
+#[allow(clippy::too_many_arguments)]
 fn shatter(
     mut commands: Commands,
     mut world: ResMut<CollisionWorld>,
@@ -107,6 +110,7 @@ fn shatter(
     mut meshes: ResMut<Assets<Mesh>>,
     maze: Res<MazeAssets>,
     mut sfx: ResMut<Sfx>,
+    mut gibs: ResMut<Gibs>,
     (mut rng, mut shard): (Local<Option<Rng>>, Local<Option<Handle<Mesh>>>),
 ) {
     let broken = std::mem::take(&mut world.breaks);
@@ -120,7 +124,8 @@ fn shatter(
     let shard = shard.get_or_insert_with(|| meshes.add(Cuboid::from_size(Vec3::ONE))).clone();
     let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
     let mut changed: Vec<u32> = Vec::new();
-    for b in broken {
+    let count = broken.len();
+    for (k, b) in broken.into_iter().enumerate() {
         let Some(&p) = world.panes().get(b.pane as usize) else { continue };
         if let Some(&patch) = windows.of.get(b.pane as usize)
             && !changed.contains(&patch)
@@ -128,7 +133,13 @@ fn shatter(
             changed.push(patch);
         }
         sfx.cue(Sound::GlassBreak, Some(b.at), 1.0, 0.9 + 0.2 * unit(rng));
-        let n = effects::budget(SHARDS.0 + rng.below(SHARDS.1 - SHARDS.0 + 1));
+        // Its share of what may still be made this frame, with the rest
+        // still to break.
+        let share = (gibs.left() / (count - k)).max(2);
+        let n = gibs.budget(SHARDS.0 + rng.below(SHARDS.1 - SHARDS.0 + 1)).min(share);
+        if n == 0 {
+            continue;
+        }
         let half = Vec3::new(p.along.length(), p.up.length(), THICK * 0.5);
         let rot = placed(&p).rotation;
         for (centre, h) in crate::props::chunks(half, n, rng) {
@@ -141,7 +152,7 @@ fn shatter(
             let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 18.0;
             let debris = Debris::new(vel, spin, THICK, 4.0 + 3.0 * unit(rng), false);
             let look = (Mesh3d(shard.clone()), MeshMaterial3d(glass.clone()));
-            effects::tear_off(&mut commands, look, Transform::from_scale(h * 2.0), (at, rot), debris);
+            effects::tear_off(&mut commands, &mut gibs, look, Transform::from_scale(h * 2.0), (at, rot), debris);
         }
     }
     // The patches they were in, drawn again without them.
@@ -218,5 +229,50 @@ mod tests {
         assert!(!world.pane_broken(0));
         world.smash(&[Vec3::new(0.8, 1.5, 0.0)], Vec3::NEG_X * 18.0, 1.0 / 60.0, 0.5, 8.0);
         assert!(world.pane_broken(0));
+    }
+
+    /// `n` panes in a row along x, 3 m apart (2 m wide), all broken in the
+    /// same frame, ready for [`shatter`], with `most` pieces kept.
+    pub(super) fn all_broken(n: usize, most: usize) -> World {
+        let panes: Vec<Pane> = (0..n).map(|k| Pane { centre: Vec3::new(k as f32 * 3.0, 1.5, 0.0), along: Vec3::X, up: Vec3::Y * 0.75, normal: Vec3::Z }).collect();
+        let floor = vec![[Vec3::new(-10.0, 0.0, -10.0), Vec3::new(-10.0, 0.0, 10.0), Vec3::new(n as f32 * 3.0 + 10.0, 0.0, 10.0)]];
+        let mut world = CollisionWorld::with_panes(floor, panes.clone(), 4.0);
+        for (k, p) in panes.iter().enumerate() {
+            world.break_pane(k as u32, p.centre, Vec3::NEG_Z * 5.0);
+        }
+        let mut w = World::new();
+        w.insert_resource(world);
+        w.insert_resource(Windows::default());
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Sfx::default());
+        w.insert_resource(Gibs::new(most));
+        let h = Handle::<StandardMaterial>::default;
+        let procedural = std::array::from_fn(|_| h());
+        w.insert_resource(MazeAssets { surfaces: [h(), h(), h()], procedural, goal_mesh: default(), goal_material: h(), beacon_mesh: default(), beacon_material: h() });
+        w
+    }
+
+    #[test]
+    fn panes_broken_at_once_share_the_pieces_kept() {
+        use bevy::ecs::system::RunSystemOnce;
+        // (Panes, pieces kept, the least each should shed.)
+        for (n, most, least) in [(40, 400, 8), (40, 100, 2), (5, 400, 8), (60, 100, 0), (40, 0, 0)] {
+            let mut w = all_broken(n, most);
+            w.run_system_once(shatter).unwrap();
+            let at: Vec<Vec3> = w.query::<(&Debris, &Transform)>().iter(&w).map(|(_, tf)| tf.translation).collect();
+            assert!(at.len() <= most, "{n} panes, {most} kept: {} made", at.len());
+            // Each pane's shards are where it was.
+            let mut each = vec![0; n];
+            for p in &at {
+                each[((p.x / 3.0).round() as usize).min(n - 1)] += 1;
+            }
+            assert!(each.iter().all(|k| *k >= least), "{n} panes, {most} kept: {each:?}");
+            // Many to share among: all of them made (as evenly as they go,
+            // two each while they last).
+            if n * 2 > most {
+                assert_eq!(at.len(), most, "{n} panes, {most} kept");
+                assert!(each.iter().all(|k| *k <= 2), "{each:?}");
+            }
+        }
     }
 }

@@ -49,7 +49,7 @@ use bevy::prelude::*;
 use crate::build::MeshBuf;
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
-use crate::effects::{self, Debris};
+use crate::effects::{self, Debris, Gibs};
 use crate::enemies::{Act, Brain, COLORS, Creature, CreatureSprite, FUSE, SEGMENT, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
@@ -2050,10 +2050,11 @@ fn animate_creatures(
     mut roots: Query<&mut Transform, (With<RigRoot>, Without<Part>)>,
     mut parts: Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
     looks: Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
+    mut gibs: ResMut<Gibs>,
 ) {
     let Some(assets) = assets else { return };
     // A part flung off, from where it is now, as fast as `vel` and tumbling.
-    let fling = |commands: &mut Commands, part: Entity, material: Handle<StandardMaterial>, vel: Vec3, spin: Vec3| {
+    let fling = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, material: Handle<StandardMaterial>, vel: Vec3, spin: Vec3| {
         let Ok((global, mesh, bounds)) = looks.get(part) else { return };
         let (scale, rot, at) = global.to_scale_rotation_translation();
         let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |b| (Vec3::from(b.center), Vec3::from(b.half_extents)));
@@ -2062,11 +2063,11 @@ fn animate_creatures(
         let life = 6.0 + 3.0 * (spin.x.abs() / 9.0).fract();
         let look = (mesh.clone(), MeshMaterial3d(material));
         let offset = Transform { translation: -centre * scale, rotation: Quat::IDENTITY, scale };
-        effects::tear_off(commands, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
+        effects::tear_off(commands, gibs, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
     };
     // A part broken into `shards` instead, each flung out from its middle
     // (as hard as `hard`), on as fast as `vel`, tumbling.
-    let shatter = |commands: &mut Commands, part: Entity, shards: &Shards, material: Handle<StandardMaterial>, vel: Vec3, hard: f32| {
+    let shatter = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, shards: &Shards, material: Handle<StandardMaterial>, vel: Vec3, hard: f32| {
         let Ok((global, ..)) = looks.get(part) else { return };
         let (scale, rot, at) = global.to_scale_rotation_translation();
         let mut seed = part.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -2085,7 +2086,7 @@ fn animate_creatures(
             let life = 5.0 + 3.0 * rand().abs();
             let look = (Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()));
             let offset = Transform { translation: -*centre * scale, rotation: Quat::IDENTITY, scale };
-            effects::tear_off(commands, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
+            effects::tear_off(commands, gibs, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
         }
     };
     // A centipede that came apart loses the segments it lost: those killed
@@ -2107,7 +2108,7 @@ fn animate_creatures(
                     let kind = if segment.eyes.is_some() { centipede::HEAD } else { centipede::BODY };
                     let mut pieces = vec![(segment.legs[0], skin.clone()), (segment.legs[1], skin.clone())];
                     match assets.shards.get(&(Species::Centipede, c.brain.colour, kind)) {
-                        Some(shards) => shatter(&mut commands, segment.body, shards, skin.clone(), Vec3::Y * 0.5, 1.0),
+                        Some(shards) => shatter(&mut commands, &mut gibs, segment.body, shards, skin.clone(), Vec3::Y * 0.5, 1.0),
                         None => pieces.push((segment.body, skin.clone())),
                     }
                     pieces.extend(segment.eyes.map(|e| (e, assets.glow.clone())));
@@ -2115,7 +2116,7 @@ fn animate_creatures(
                     for (part, material) in pieces {
                         let vel = Vec3::new(rand() * 2.5, 2.0 + rand().abs() * 2.5, rand() * 2.5);
                         let spin = Vec3::new(rand(), rand(), rand()) * 10.0;
-                        fling(&mut commands, part, material, vel, spin);
+                        fling(&mut commands, &mut gibs, part, material, vel, spin);
                     }
                 }
                 commands.entity(segment.root).despawn();
@@ -2175,18 +2176,18 @@ fn animate_creatures(
                 // (Its largest part, for some, in pieces; a statue's all; as
                 // many as the pieces kept allow, the rest whole.)
                 let colour = if b.species.tinted() { b.colour } else { 0 };
-                let mut left = effects::budget(shattering(b.species).iter().map(|(_, n)| n).sum());
+                let mut left = gibs.budget(shattering(b.species).iter().map(|(_, n)| n).sum());
                 for (k, (&part, &(out, spin))) in rig.parts.iter().zip(&rig.scatter).enumerate() {
                     let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(&assets, b));
                     let breaks = shattering(b.species).iter().any(|(at, _)| *at == k);
                     if let Some(shards) = assets.shards.get(&(b.species, colour, k)).filter(|s| breaks && s.len() <= left) {
                         left -= shards.len();
-                        shatter(&mut commands, part, shards, material, b.body.vel * 0.5, hard);
+                        shatter(&mut commands, &mut gibs, part, shards, material, b.body.vel * 0.5, hard);
                         continue;
                     }
                     let from = looks.get(part).map_or(Vec3::ZERO, |(g, ..)| (g.translation() - centre).normalize_or_zero());
                     let vel = b.body.vel * 0.5 + (out * 1.4 + from * 1.5) * hard;
-                    fling(&mut commands, part, material, vel, spin);
+                    fling(&mut commands, &mut gibs, part, material, vel, spin);
                 }
             }
             root.scale = Vec3::splat(1e-4);

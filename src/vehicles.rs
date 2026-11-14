@@ -1786,7 +1786,7 @@ fn wear(
     mut driving: ResMut<Driving>,
     mut rides: Query<(Entity, &mut Ride)>,
     (mut combat, mut blasts, mut effects): (ResMut<Combat>, ResMut<crate::explosives::Blasts>, ResMut<Effects>),
-    mut sfx: ResMut<Sfx>,
+    (mut sfx, mut gibs): (ResMut<Sfx>, ResMut<crate::effects::Gibs>),
 ) {
     let dt = time.delta_secs().min(0.05);
     let seated = driving.vehicle.filter(|_| player.seat.is_some());
@@ -1852,7 +1852,7 @@ fn wear(
                 player.place(out + Vec3::Y * EYE, v.ahead());
                 driving.vehicle = None;
             }
-            fall_apart(&mut commands, &assets, e, ride, &mut effects, &mut sfx);
+            fall_apart(&mut commands, &assets, e, ride, (&mut effects, &mut gibs), &mut sfx);
             continue;
         }
         // The paint, dulling as it goes.
@@ -2022,7 +2022,7 @@ fn wreck_pieces(parts: [Shape; 4], pieces: usize) -> Vec<(Shape, Vec3, Vec3)> {
 /// A wreck falls apart: its body in pieces, its wheels and rotors off, each
 /// flung out (gently if it just fell apart, from where it was hit if it was
 /// hit), with a puff of soot and a crash; and it's gone.
-fn fall_apart(commands: &mut Commands, assets: &VehicleAssets, e: Entity, ride: &Ride, effects: &mut Effects, sfx: &mut Sfx) {
+fn fall_apart(commands: &mut Commands, assets: &VehicleAssets, e: Entity, ride: &Ride, (effects, gibs): (&mut Effects, &mut crate::effects::Gibs), sfx: &mut Sfx) {
     let v = &ride.v;
     let (pos, rot, k) = (v.pos, v.shown(), v.kind as usize);
     let s = v.spec();
@@ -2035,7 +2035,7 @@ fn fall_apart(commands: &mut Commands, assets: &VehicleAssets, e: Entity, ride: 
         pieces.push((assets.rotor.clone(), assets.base.clone(), HUB, Vec3::new(1.0, 0.05, 1.0)));
         pieces.push((assets.tail.clone(), assets.base.clone(), Vec3::new(0.14, 1.85, 5.15), Vec3::new(0.05, 0.4, 0.4)));
     }
-    let n = crate::effects::budget(pieces.len());
+    let n = gibs.budget(pieces.len());
     let mut seed = e.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut rand = || {
         seed ^= seed >> 29;
@@ -2056,7 +2056,7 @@ fn fall_apart(commands: &mut Commands, assets: &VehicleAssets, e: Entity, ride: 
         let spin = Vec3::new(rand(), rand(), rand()) * if ride.blow.is_some() && ride.health <= 0.0 { 6.0 } else { 1.5 };
         let radius = half.min_element().clamp(0.05, 0.4);
         let debris = Debris::new(vel, spin, radius, 8.0 + 4.0 * rand().abs(), false);
-        crate::effects::tear_off(commands, (Mesh3d(mesh), MeshMaterial3d(material)), Transform::from_translation(-centre), (at, rot), debris);
+        crate::effects::tear_off(commands, gibs, (Mesh3d(mesh), MeshMaterial3d(material)), Transform::from_translation(-centre), (at, rot), debris);
     }
     for _ in 0..3 {
         effects.burst(Burst::Soot, middle + Vec3::new(rand(), 0.3 * rand().abs(), rand()) * 0.8, Vec3::Y);
@@ -3423,6 +3423,7 @@ mod tests {
         w.insert_resource(Combat::default());
         w.insert_resource(crate::explosives::Blasts::default());
         w.insert_resource(Effects::default());
+        w.insert_resource(crate::effects::Gibs::default());
         w.insert_resource(Sfx::default());
         let parts = [(); 4].map(|_| w.spawn_empty().id());
         let v = Vehicle::new(Kind::Sedan, Vec3::new(10.0, 0.0, 0.0), Quat::IDENTITY);

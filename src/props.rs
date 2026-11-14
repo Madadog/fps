@@ -473,7 +473,7 @@ fn break_props(
     mut props: Query<&mut Prop>,
     assets: Option<Res<PropAssets>>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut effects: ResMut<crate::effects::Effects>,
+    (mut effects, mut gibs): (ResMut<crate::effects::Effects>, ResMut<crate::effects::Gibs>),
     mut sfx: ResMut<Sfx>,
     mut rng: Local<Option<crate::maze::Rng>>,
 ) {
@@ -500,7 +500,7 @@ fn break_props(
         effects.burst(burst, solid.pos, blow.normalize_or(Vec3::Y));
         sfx.cue(Sound::CrateBreak, Some(solid.pos), 1.0, (1.0 / prop.shape.size().sqrt()).clamp(0.7, 1.4));
         let n = CHUNKS.0 + rng.below(CHUNKS.1 - CHUNKS.0 + 1);
-        let n = crate::effects::budget(n);
+        let n = gibs.budget(n);
         let unit = |rng: &mut crate::maze::Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
         let look = assets.look(stuff, false);
         for (centre, h) in chunks(half, n, rng) {
@@ -510,7 +510,7 @@ fn break_props(
             let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 16.0;
             let mesh = meshes.add(chunk_mesh(centre, h, half));
             let debris = crate::effects::Debris::new(vel, spin, h.min_element().max(0.02), 5.0 + 3.0 * unit(rng), false);
-            crate::effects::tear_off(&mut commands, (Mesh3d(mesh), MeshMaterial3d(look.clone())), Transform::IDENTITY, (at, solid.rot), debris);
+            crate::effects::tear_off(&mut commands, &mut gibs, (Mesh3d(mesh), MeshMaterial3d(look.clone())), Transform::IDENTITY, (at, solid.rot), debris);
         }
     }
 }
@@ -644,6 +644,7 @@ mod tests {
         w.insert_resource(Grip::default());
         w.insert_resource(Sfx::default());
         w.insert_resource(crate::effects::Effects::default());
+        w.insert_resource(crate::effects::Gibs::default());
         w.insert_resource(Assets::<Mesh>::default());
         w.insert_resource(PropAssets { looks: Stuff::ALL.iter().map(|_| [Handle::default(), Handle::default()]).collect() });
         w.insert_resource(Props::default());
