@@ -422,7 +422,9 @@ impl CollisionWorld {
     pub fn ray(&mut self, from: Vec3, to: Vec3) -> Option<Hit> {
         let mut best = self.raycast_static_tri(from, to).map(|(t, normal, tri)| Hit { t, normal, body: None, tri: Some(tri) });
         for (i, b) in self.boxes.iter().enumerate() {
-            if self.skip.contains(&i) {
+            // (Only those it comes within the bounding sphere of: with many
+            // about, most are nowhere near.)
+            if self.skip.contains(&i) || !passes_within(from, to - from, b.pos, b.half.length()) {
                 continue;
             }
             if let Some((t, normal)) = ray_box(b, from, to - from)
@@ -527,6 +529,13 @@ impl CollisionWorld {
         }
         self.raycast(p, Vec3::new(p.x, top, p.z)).is_some_and(|(_, n)| n.y > 0.0)
     }
+}
+
+/// Whether the segment `from + t·d` (t in 0..1) comes within `r` of `c`.
+fn passes_within(from: Vec3, d: Vec3, c: Vec3, r: f32) -> bool {
+    let t = ((c - from).dot(d) / d.length_squared().max(1e-12)).clamp(0.0, 1.0);
+    let r = r + 1e-3;
+    (from + d * t).distance_squared(c) <= r * r
 }
 
 /// Where the ray `from + t·d` (t in 0..1) crosses a triangle, either side

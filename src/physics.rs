@@ -803,7 +803,11 @@ pub fn overlaps(world: &mut CollisionWorld, b: &Obb, scratch: &mut Vec<u32>) -> 
         box_triangle(&f, &world.tri(ti), &mut points);
     }
     for other in &world.boxes {
-        box_box(&f, &Frame::new(other.pos, other.rot, other.half), &mut points);
+        // (Only those near enough to touch it, by their bounding spheres.)
+        let near = b.half.length() + other.half.length() + 1e-3;
+        if other.pos.distance_squared(b.pos) <= near * near {
+            box_box(&f, &Frame::new(other.pos, other.rot, other.half), &mut points);
+        }
     }
     points.iter().any(|p| (p.b - p.a).dot(p.n) > SLACK)
 }
