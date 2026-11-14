@@ -228,6 +228,7 @@ pub fn fly(
             match prop.and_then(|k| Some((k, world.boxes.get(k as usize)?, cubes.entity(k)?))) {
                 Some((k, obb, cube)) => {
                     cubes.kick(k, tip, arrow.vel * KNOCK);
+                    cubes.harm(k, tip, arrow.vel * 0.1, owner.damage);
                     let local = props::local(obb, rest);
                     commands.entity(entity).remove::<Arrow>().insert((local, Stuck { age: 0.0 }, ChildOf(cube)));
                 }

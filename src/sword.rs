@@ -215,6 +215,8 @@ pub fn wield(
                 if !s.knocked.contains(&body) {
                     s.knocked.push(body);
                     cubes.kick(body, point, (sweep + dir * 0.3) * (KNOCK * force));
+                    let damage = settings.sword_damage * if hammer { 3.0 } else { 1.0 } * force.min(10.0);
+                    cubes.harm(body, point, sweep * 3.0, damage);
                     sfx.at(Sound::Thud, point);
                 }
             }

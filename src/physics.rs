@@ -248,6 +248,18 @@ impl Stuff {
             _ => 0.15,
         }
     }
+
+    /// How much it takes to break, for each metre of its size (the cube
+    /// root of its volume); none: it doesn't break.
+    pub fn strength(self) -> Option<f32> {
+        match self {
+            Stuff::Crate => Some(60.0),
+            Stuff::Wood => Some(80.0),
+            Stuff::Ice => Some(40.0),
+            Stuff::Foam => Some(25.0),
+            Stuff::Stone | Stuff::Steel | Stuff::Rubber => None,
+        }
+    }
 }
 
 /// Ways of holding props together, or to the world.
@@ -479,6 +491,16 @@ impl Physics {
     /// Takes a body out (with its colliders and joints).
     pub fn remove(&mut self, body: RigidBodyHandle) {
         self.world.remove_body_with_colliders(body, true);
+    }
+
+    /// Wakes whatever's within `reach` of `at` (something it rested on, or
+    /// against, may have gone).
+    pub fn wake_near(&mut self, at: Vec3, reach: f32) {
+        for (_, b) in self.world.bodies.iter_mut() {
+            if b.is_dynamic() && b.translation().distance(at) < reach {
+                b.wake_up(true);
+            }
+        }
     }
 
     /// Lets a mover's colliders meet props, or not (a character noclipping,

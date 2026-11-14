@@ -358,6 +358,9 @@ pub struct PlayerSettings {
     /// How many pieces of what's been torn apart (gibs) are kept at once:
     /// more, and the oldest go (none: none are made).
     pub gibs: u32,
+    /// Props break under shots, blasts, blows and hard knocks (crates,
+    /// wood, ice and foam: [`physics::Stuff::strength`]).
+    pub prop_damage: bool,
     /// Vehicles: change gear by hand (Z down, X up) rather than leave it
     /// to the gearbox.
     pub manual_gears: bool,
@@ -475,6 +478,7 @@ impl Default for PlayerSettings {
             flashlight_beam: 45.0,
             flashlight_shadows: true,
             gibs: 400,
+            prop_damage: true,
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,

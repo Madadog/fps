@@ -314,7 +314,8 @@ impl Strike<'_, '_> {
     /// Stick a javelin going along `dir` at `speed` into what it hit at
     /// `tip` (facing `normal`): the world, or a cube, which it knocks and
     /// stays in.
-    fn stick(&mut self, world: &CollisionWorld, tip: Vec3, dir: Vec3, normal: Vec3, body: Option<u32>, speed: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn stick(&mut self, world: &CollisionWorld, tip: Vec3, dir: Vec3, normal: Vec3, body: Option<u32>, speed: f32, damage: f32) {
         self.effects.impact(tip, normal, dir, body.map_or(Struck::Wall, Struck::Prop), true);
         self.sfx.at(Sound::JavelinStick, tip);
         let Some(look) = &self.look else { return };
@@ -322,6 +323,7 @@ impl Strike<'_, '_> {
         let mut cube = None;
         if let Some(b) = body {
             self.cubes.kick(b, tip, dir * (speed * KNOCK));
+            self.cubes.harm(b, tip, dir * (speed * 0.15), damage);
             let (Some(obb), Some(entity)) = (world.boxes.get(b as usize), self.cubes.entity(b)) else { return };
             rest = props::local(obb, rest);
             cube = Some(entity);
@@ -395,7 +397,10 @@ pub fn wield(
         // moved); else it flies on.
         let (a, b) = (sl.flight.at(tip) - dir, sl.flight.at(tip) + dir * 0.5);
         match world.ray(a, b).filter(|_| end.arrived && sl.flight.hit.is_some()) {
-            Some(hit) => strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, sl.speed),
+            Some(hit) => {
+                let damage = strike.settings.javelin_damage;
+                strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, sl.speed, damage)
+            }
             None => strike.release(sl.flight.throw, sl.flight.time_at(tip), std::mem::take(&mut q.struck)),
         }
         q.gone(reload);
@@ -477,7 +482,7 @@ pub fn fly(
         if let Some(hit) = wall {
             let dir = (b - a).normalize_or(Vec3::NEG_Z);
             let speed = j.throw.velocity(j.t).length();
-            strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, speed);
+            strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, speed, j.owner.damage);
             strike.commands.entity(entity).despawn();
             continue;
         }

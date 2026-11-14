@@ -417,6 +417,7 @@ pub fn fly(
                 let normal = if w.normal.dot(dir) > 0.0 { -w.normal } else { w.normal };
                 if let Some(cube) = w.body {
                     cubes.kick(cube, ball.pos, vel * KNOCK);
+                    cubes.harm(cube, ball.pos, vel * 0.1, owner.damage);
                 }
                 effects.impact(ball.pos, normal, dir, Struck::Energy, false);
                 sfx.cue(Sound::EnergyHit, Some(ball.pos), 0.6, 1.3);

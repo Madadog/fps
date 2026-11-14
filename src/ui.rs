@@ -1093,6 +1093,12 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Pieces kept", |ui| {
                 ui.add(egui::Slider::new(&mut p.gibs, 0..=1500).text("of what's torn apart (0: none)"));
             });
+            row(ui, "Breakable", |ui| {
+                ui.horizontal(|ui| {
+                    switch(ui, &mut p.prop_damage);
+                    ui.label("crates, wood, ice and foam break under shots, blasts, blows and hard knocks");
+                });
+            });
         });
     });
     egui::CollapsingHeader::new("Weapons").default_open(false).show(ui, |ui| {

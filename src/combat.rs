@@ -783,7 +783,8 @@ pub fn shoot(
 }
 
 /// A shot going along `dir` hit the world (or a cube, or a vehicle) at
-/// `end`: a cube is knocked for `damage`; a hole and sparks are left.
+/// `end`: a cube is knocked for `damage` (and takes it); a hole and sparks
+/// are left.
 fn strike_wall(cubes: &mut Props, effects: &mut Effects, end: Vec3, dir: Vec3, wall: crate::collision::Hit, damage: f32) {
     // The side seen (a 2D maze's floor is two-faced).
     let normal = if wall.normal.dot(dir) > 0.0 { -wall.normal } else { wall.normal };
@@ -791,10 +792,10 @@ fn strike_wall(cubes: &mut Props, effects: &mut Effects, end: Vec3, dir: Vec3, w
         cubes.kick(cube, end, dir * (KNOCK * damage));
     }
     // A vehicle (boxes after the cubes'): sparks off it, no hole (it
-    // may drive off), and it takes the shot.
+    // may drive off), and it takes the shot, as a prop does.
     let vehicle = wall.body.is_some_and(|k| k as usize >= cubes.count());
-    if let Some(k) = wall.body.filter(|_| vehicle) {
-        cubes.dent(k, end, damage);
+    if let Some(k) = wall.body {
+        cubes.harm(k, end, dir * 3.0, damage);
     }
     let struck = wall.body.filter(|_| !vehicle).map_or(Struck::Wall, Struck::Prop);
     effects.impact(end, normal, dir, struck, !vehicle);

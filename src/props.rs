@@ -29,8 +29,13 @@ use crate::vehicles::Ride;
 use crate::{CurrentWorld, GameState, MazeEntity};
 
 /// A prop whose speed changes by more than this in a frame (m/s) has hit
-/// something hard enough to hear.
+/// something hard enough to hear; by more than this, hard enough to hurt it
+/// (so much for each (m/s)² over), if it can break.
 const THUD: f32 = 4.5;
+const KNOCK_SAFE: f32 = 9.0;
+const KNOCK_HARM: f32 = 3.0;
+/// How many pieces a broken prop comes apart into, from and to.
+const CHUNKS: (usize, usize) = (6, 10);
 
 /// Light wooden crates (kg/m³): a 1 m cube weighs 30 kg.
 pub const DENSITY: f32 = 30.0;
@@ -40,6 +45,17 @@ pub struct Prop {
     pub body: RigidBodyHandle,
     pub shape: Shape,
     pub stuff: Stuff,
+    /// How much more it can take before it breaks (if it can: see
+    /// [`Stuff::strength`]).
+    pub health: f32,
+}
+
+impl Prop {
+    /// What a `shape` of `stuff` can take: its stuff's strength for each
+    /// metre of its size (infinite if it doesn't break).
+    pub fn toughness(shape: Shape, stuff: Stuff) -> f32 {
+        stuff.strength().map_or(f32::INFINITY, |s| s * shape.volume().cbrt())
+    }
 }
 
 #[derive(Resource)]
@@ -49,7 +65,7 @@ pub struct PropAssets {
 }
 
 impl PropAssets {
-    fn look(&self, stuff: Stuff, frozen: bool) -> Handle<StandardMaterial> {
+    pub(crate) fn look(&self, stuff: Stuff, frozen: bool) -> Handle<StandardMaterial> {
         self.looks[stuff as usize][frozen as usize].clone()
     }
 }
@@ -77,6 +93,9 @@ pub struct Props {
     /// taken since it last looked: whose, where, how hard.
     pub(crate) riders: Vec<Entity>,
     pub(crate) dents: Vec<(Entity, Vec3, f32)>,
+    /// Blows the props have taken since they were last looked at: which,
+    /// where, which way and how hard it threw (m/s), how much it did.
+    hits: Vec<(Entity, Vec3, Vec3, f32)>,
     /// Whose each body is.
     owner: HashMap<RigidBodyHandle, Entity>,
     /// The characters' capsules (the player's under None), how long their
@@ -107,10 +126,20 @@ impl Props {
     /// A blow of `damage` at `point` to box `body` of
     /// [`CollisionWorld::boxes`]: if it's a vehicle's, the vehicle takes it.
     pub fn dent(&mut self, body: u32, point: Vec3, damage: f32) {
+        self.harm(body, point, Vec3::ZERO, damage);
+    }
+
+    /// A blow of `damage` at `point` to box `body` of
+    /// [`CollisionWorld::boxes`], throwing along `blow` (m/s): a vehicle
+    /// takes it, and so does a prop (which may break: [`break_props`]).
+    pub fn harm(&mut self, body: u32, point: Vec3, blow: Vec3, damage: f32) {
         if let Some(&e) = (body as usize).checked_sub(self.count()).and_then(|k| self.riders.get(k)) {
             self.dents.push((e, point, damage));
+        } else if let Some(e) = self.entity(body) {
+            self.hits.push((e, point, blow, damage));
         }
     }
+
 
     /// The prop that box `body` of [`CollisionWorld::boxes`] is.
     pub fn entity(&self, body: u32) -> Option<Entity> {
@@ -154,6 +183,7 @@ impl Plugin for PropPlugin {
         app.init_resource::<Props>()
             .add_systems(Startup, load)
             .add_systems(Update, simulate.after(PlayerSet).after(CreatureSet).in_set(PhysicsSet))
+            .add_systems(Update, break_props.after(crate::combat::WeaponSet))
             .add_systems(Update, draw_joints.after(PhysicsSet));
     }
 }
@@ -204,7 +234,8 @@ pub fn spawn(
     let body = props.physics.add(shape, stuff, pos, rot);
     let mesh = props.mesh(meshes, shape);
     let look = (Mesh3d(mesh), MeshMaterial3d(assets.look(stuff, false)));
-    let entity = commands.spawn((MazeEntity, Prop { body, shape, stuff }, look, Transform::from_translation(pos).with_rotation(rot))).id();
+    let prop = Prop { body, shape, stuff, health: Prop::toughness(shape, stuff) };
+    let entity = commands.spawn((MazeEntity, prop, look, Transform::from_translation(pos).with_rotation(rot))).id();
     props.owner.insert(body, entity);
     entity
 }
@@ -320,7 +351,12 @@ fn simulate(
     for h in gone {
         state.owner.remove(&h);
         state.speeds.remove(&h);
+        // (What rested on it or leant on it falls.)
+        let near = state.physics.pose(h).map(|(at, _)| at);
         state.physics.remove(h);
+        if let Some(at) = near {
+            state.physics.wake_near(at, 3.0);
+        }
     }
     let joints = &state.physics.world.impulse_joints;
     state.joins.retain(|j| joints.get(j.handle).is_some());
@@ -335,9 +371,13 @@ fn simulate(
     // Touches and knocks name last frame's boxes.
     let order = std::mem::take(&mut state.order);
     let body = |k: u32| order.get(k as usize).and_then(|e| props.get(*e).ok()).map(|(_, p, ..)| p.body);
+    // (What's knocked by a shot or a blast or thrown is hurt by that, not
+    // by how suddenly it's set going.)
+    let mut kicked = Vec::new();
     for (k, point, impulse) in std::mem::take(&mut state.kicks) {
         if let Some(h) = body(k) {
             state.physics.kick(h, point, impulse);
+            kicked.push(h);
         }
     }
     for (_, p, ..) in &props {
@@ -378,9 +418,15 @@ fn simulate(
         let frozen = state.physics.frozen(prop.body);
         let was = state.speeds.insert(prop.body, solid.vel).unwrap_or(solid.vel);
         let knock = (solid.vel - was + Vec3::Y * (GRAVITY * dt)).length();
-        if knock > THUD && was.length() > 2.5 && !frozen && !still && grip.held() != Some(id) {
+        let felt = !frozen && !still && grip.held() != Some(id);
+        if knock > THUD && was.length() > 2.5 && felt {
             let size = prop.shape.size();
             sfx.cue(Sound::Thud, Some(solid.pos), (knock / 14.0).clamp(0.25, 1.2), (1.1 / size.sqrt()).clamp(0.6, 1.6));
+        }
+        // Hard enough, it's hurt (rammed by a vehicle, thrown into a wall).
+        if knock > KNOCK_SAFE && felt && !kicked.contains(&prop.body) && prop.health.is_finite() {
+            let over = knock - KNOCK_SAFE;
+            state.hits.push((id, solid.pos, (solid.vel - was) * 0.3, over * over * KNOCK_HARM));
         }
         if let Some(assets) = &assets {
             let look = assets.look(prop.stuff, frozen);
@@ -392,6 +438,114 @@ fn simulate(
         world.boxes.push(solid);
         state.order.push(id);
     }
+}
+
+/// The blows the props took: with breaking on, they wear down those that
+/// can break, and those worn out break: gone (and their joints with them;
+/// whatever rested on them falls), with a burst of splinters, a crack, and
+/// their pieces flung out with how they were going and the blow.
+#[allow(clippy::too_many_arguments)]
+fn break_props(
+    mut commands: Commands,
+    settings: Res<crate::PlayerSettings>,
+    mut state: ResMut<Props>,
+    mut props: Query<&mut Prop>,
+    assets: Option<Res<PropAssets>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut effects: ResMut<crate::effects::Effects>,
+    mut sfx: ResMut<Sfx>,
+    mut rng: Local<Option<crate::maze::Rng>>,
+) {
+    let hits = std::mem::take(&mut state.hits);
+    let Some(assets) = assets.filter(|_| settings.prop_damage) else { return };
+    let rng = rng.get_or_insert_with(|| crate::maze::Rng::new(0xC2A7E));
+    let mut broken = Vec::new();
+    for (e, _, blow, damage) in hits {
+        let Ok(mut prop) = props.get_mut(e) else { continue };
+        if !prop.health.is_finite() || broken.iter().any(|(b, _)| *b == e) {
+            continue;
+        }
+        prop.health -= damage;
+        if prop.health <= 0.0 {
+            broken.push((e, blow));
+        }
+    }
+    for (e, blow) in broken {
+        let Ok(prop) = props.get(e) else { continue };
+        let Some(solid) = state.physics.solid(prop.body, prop.shape) else { continue };
+        commands.entity(e).despawn();
+        let (stuff, half) = (prop.stuff, prop.shape.form().1);
+        let burst = if matches!(stuff, Stuff::Crate | Stuff::Wood) { crate::effects::Burst::Splinters } else { crate::effects::Burst::Dust };
+        effects.burst(burst, solid.pos, blow.normalize_or(Vec3::Y));
+        sfx.cue(Sound::CrateBreak, Some(solid.pos), 1.0, (1.0 / prop.shape.size().sqrt()).clamp(0.7, 1.4));
+        let n = CHUNKS.0 + rng.below(CHUNKS.1 - CHUNKS.0 + 1);
+        let n = crate::effects::budget(n);
+        let unit = |rng: &mut crate::maze::Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        let look = assets.look(stuff, false);
+        for (centre, h) in chunks(half, n, rng) {
+            let at = solid.pos + solid.rot * centre;
+            let out = (solid.rot * centre).normalize_or(Vec3::Y);
+            let vel = solid.vel + blow + out * (1.5 + 2.0 * unit(rng)) + Vec3::Y * (1.0 + unit(rng));
+            let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 16.0;
+            let mesh = meshes.add(chunk_mesh(centre, h, half));
+            let debris = crate::effects::Debris::new(vel, spin, h.min_element().max(0.02), 5.0 + 3.0 * unit(rng), false);
+            crate::effects::tear_off(&mut commands, (Mesh3d(mesh), MeshMaterial3d(look.clone())), Transform::IDENTITY, (at, solid.rot), debris);
+        }
+    }
+}
+
+/// A piece of a box (`whole` half its size each way) `half` its size each
+/// way about `centre` (from the box's middle), its middle at the origin:
+/// each face showing its part of the box's picture, as it was on the box.
+fn chunk_mesh(centre: Vec3, half: Vec3, whole: Vec3) -> Mesh {
+    let mut mesh: Mesh = Cuboid::from_size(half * 2.0).into();
+    let positions: Vec<Vec3> = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+        Some(bevy::mesh::VertexAttributeValues::Float32x3(v)) => v.iter().map(|p| Vec3::from_array(*p)).collect(),
+        _ => return mesh,
+    };
+    let normals: Vec<Vec3> = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+        Some(bevy::mesh::VertexAttributeValues::Float32x3(v)) => v.iter().map(|p| Vec3::from_array(*p)).collect(),
+        _ => return mesh,
+    };
+    // Across each face, along the box's other two sides.
+    let share = |p: Vec3, k: usize| (p[k] + whole[k]) / (2.0 * whole[k]).max(1e-4);
+    let uvs: Vec<[f32; 2]> = positions
+        .iter()
+        .zip(&normals)
+        .map(|(p, n)| {
+            let p = *p + centre;
+            let (u, v) = if n.x.abs() > 0.5 { (2, 1) } else if n.y.abs() > 0.5 { (0, 2) } else { (0, 1) };
+            [share(p, u), 1.0 - share(p, v)]
+        })
+        .collect();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh
+}
+
+/// A box `half` its size each way (about its middle) cut into `n` pieces:
+/// each time the biggest one so far cut across its longest side, somewhere
+/// near the middle. Each piece's middle and half its size.
+pub fn chunks(half: Vec3, n: usize, rng: &mut crate::maze::Rng) -> Vec<(Vec3, Vec3)> {
+    let mut pieces = vec![(Vec3::ZERO, half)];
+    while pieces.len() < n {
+        let (k, _) = pieces.iter().enumerate().fold((0, -1.0), |best, (k, (_, h))| {
+            let v = h.x * h.y * h.z;
+            if v > best.1 { (k, v) } else { best }
+        });
+        let (c, h) = pieces.swap_remove(k);
+        let axis = if h.x >= h.y && h.x >= h.z { 0 } else if h.y >= h.z { 1 } else { 2 };
+        let f = 0.35 + 0.3 * (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        // From the low side: the first so far across, the second the rest.
+        let (lo, len) = (c[axis] - h[axis], 2.0 * h[axis]);
+        let (mut a, mut b) = ((c, h), (c, h));
+        a.1[axis] = len * f * 0.5;
+        a.0[axis] = lo + a.1[axis];
+        b.1[axis] = len * (1.0 - f) * 0.5;
+        b.0[axis] = lo + len * f + b.1[axis];
+        pieces.push(a);
+        pieces.push(b);
+    }
+    pieces
 }
 
 /// Ropes and springs, always; while the spawn menu's open, the other joints
@@ -452,6 +606,110 @@ fn draw_joints(mut gizmos: Gizmos<EffectGizmos>, game: Res<GameState>, props: Re
 mod tests {
     use super::*;
     use crate::collision::Form;
+    use crate::physics::Joint;
+
+    /// A world with the props' systems' resources, the game running, and
+    /// props of each of `stuffs` side by side, 1 m crates: their entities.
+    fn yard(stuffs: &[Stuff]) -> (World, Vec<Entity>) {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(16));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(crate::PlayerSettings::default());
+        w.insert_resource(Player::default());
+        w.insert_resource(CollisionWorld::default());
+        w.insert_resource(Grip::default());
+        w.insert_resource(Sfx::default());
+        w.insert_resource(crate::effects::Effects::default());
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(PropAssets { looks: Stuff::ALL.iter().map(|_| [Handle::default(), Handle::default()]).collect() });
+        w.insert_resource(Props::default());
+        let stuffs = stuffs.to_vec();
+        let made = w
+            .run_system_once(move |mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                let at = |k: usize| Vec3::new(k as f32 * 1.0, 0.5, 0.0);
+                stuffs.iter().enumerate().map(|(k, s)| spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::ONE), *s, at(k), Quat::IDENTITY)).collect::<Vec<_>>()
+            })
+            .unwrap();
+        (w, made)
+    }
+
+    #[test]
+    fn crates_break_under_shots_but_steel_does_not() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, made) = yard(&[Stuff::Crate, Stuff::Steel]);
+        let (wood, steel) = (made[0], made[1]);
+        // Shotgun pellets (9 each): six don't break a metre's crate, seven do.
+        let shoot = |w: &mut World, e: Entity, n: usize| {
+            for _ in 0..n {
+                w.resource_mut::<Props>().hits.push((e, Vec3::ZERO, Vec3::X, 9.0));
+            }
+            w.run_system_once(break_props).unwrap();
+        };
+        shoot(&mut w, wood, 6);
+        assert!(w.get_entity(wood).is_ok());
+        assert!((w.get::<Prop>(wood).unwrap().health - 6.0).abs() < 1e-4);
+        shoot(&mut w, wood, 1);
+        assert!(w.get_entity(wood).is_err(), "the crate didn't break");
+        // Steel takes anything.
+        shoot(&mut w, steel, 500);
+        assert!(w.get_entity(steel).is_ok() && w.get::<Prop>(steel).unwrap().health.is_infinite());
+        // With breaking off, nothing breaks.
+        let (mut w, made) = yard(&[Stuff::Crate]);
+        w.resource_mut::<crate::PlayerSettings>().prop_damage = false;
+        shoot(&mut w, made[0], 50);
+        assert!(w.get_entity(made[0]).is_ok());
+    }
+
+    #[test]
+    fn a_broken_crates_joints_go_with_it() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, made) = yard(&[Stuff::Crate, Stuff::Crate, Stuff::Crate]);
+        // The middle one welded to each of the others.
+        w.run_system_once(simulate).unwrap();
+        let mut props = w.resource_mut::<Props>();
+        let body = |props: &Props, e: Entity| props.owner.iter().find(|(_, o)| **o == e).map(|(h, _)| *h).unwrap();
+        let settings = crate::physics::JointSettings::default();
+        for k in [0, 2] {
+            let (a, b) = (body(&props, made[1]), body(&props, made[k]));
+            let end = |body| crate::physics::End { body, point: Vec3::new(0.5, 0.5, 0.0), normal: Vec3::X };
+            let handle = props.physics.join(Joint::Weld, end(a), end(b), &settings).expect("welded");
+            props.joins.push(Join { handle, kind: Joint::Weld, a: made[1], b: Some(made[k]) });
+        }
+        assert_eq!((props.joins.len(), props.physics.world.impulse_joints.len()), (2, 2));
+        props.hits.push((made[1], Vec3::ZERO, Vec3::Y, 1000.0));
+        w.run_system_once(break_props).unwrap();
+        w.run_system_once(simulate).unwrap();
+        let props = w.resource::<Props>();
+        assert_eq!((props.joins.len(), props.physics.world.impulse_joints.len(), props.owner.len()), (0, 0, 2));
+        assert!(w.get_entity(made[0]).is_ok() && w.get_entity(made[2]).is_ok());
+    }
+
+    #[test]
+    fn broken_boxes_come_apart_into_pieces_that_fill_them() {
+        let mut rng = crate::maze::Rng::new(3);
+        let half = Vec3::new(0.5, 0.3, 0.8);
+        for n in [1, 6, 10] {
+            let pieces = chunks(half, n, &mut rng);
+            assert_eq!(pieces.len(), n);
+            // As much of them as there was of it, all within it.
+            let volume: f32 = pieces.iter().map(|(_, h)| 8.0 * h.x * h.y * h.z).sum();
+            assert!((volume - 8.0 * half.x * half.y * half.z).abs() < 1e-4, "{volume}");
+            for (c, h) in &pieces {
+                assert!(((*c - *h).cmpge(-half - 1e-5).all() && (*c + *h).cmple(half + 1e-5).all()), "{c} {h}");
+                assert!(h.min_element() > 0.0);
+            }
+        }
+        // What breaks and how much it takes: a metre's crate 60, half the size
+        // 30; stone, steel and rubber never.
+        assert_eq!(Prop::toughness(Shape::Box(Vec3::ONE), Stuff::Crate), 60.0);
+        assert!((Prop::toughness(Shape::Box(Vec3::splat(0.5)), Stuff::Crate) - 30.0).abs() < 1e-4);
+        for stuff in [Stuff::Stone, Stuff::Steel, Stuff::Rubber] {
+            assert!(Prop::toughness(Shape::Ball(0.5), stuff).is_infinite());
+        }
+    }
 
     #[test]
     fn things_stuck_to_props_stay_where_they_were_put() {

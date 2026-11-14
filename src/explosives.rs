@@ -414,7 +414,9 @@ pub fn detonate(
             let f = felt(nearest.distance(blast.at), blast.radius);
             if f > 0.0 && (world.raycast_static(blast.at, obb.pos).is_none() || world.raycast_static(blast.at, nearest).is_none()) {
                 let speed = blast.push * f * (LIGHT / obb.mass.max(1.0)).sqrt().clamp(0.2, 1.6);
-                cubes.kick(k as u32, nearest, thrown_dir(blast.at, obb.pos) * (speed * obb.mass));
+                let way = thrown_dir(blast.at, obb.pos);
+                cubes.kick(k as u32, nearest, way * (speed * obb.mass));
+                cubes.harm(k as u32, nearest, way * speed, blast.damage * f);
             }
         }
         // Vehicles (one blowing up just now isn't thrown by its own blast:
