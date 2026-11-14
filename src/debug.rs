@@ -595,7 +595,7 @@ fn shoot(
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving): (ResMut<SpawnSettings>, Res<Driving>),
     creatures: Query<&Creature>,
-    mut exit: MessageWriter<AppExit>,
+    (mut exit, mut egui): (MessageWriter<AppExit>, bevy_egui::EguiContexts),
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
     game.menu_open = shot.menu || game.error.is_some();
@@ -733,6 +733,9 @@ fn shoot(
         };
         let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let (cells, tris, ms) = current.as_ref().map_or((0, 0, 0.0), |c| (c.cell_count(), c.triangles, c.generation_ms));
+        // How wide the spawn menu and the menu are (points), as last shown.
+        let mut width = |id: &str| egui.ctx_mut().ok().and_then(|ctx| ctx.memory(|m| m.area_rect(bevy_egui::egui::Id::new(id)))).map(|r| r.width());
+        let menus = (width(crate::ui::SPAWN_MENU), width(crate::ui::MENU));
         info!(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
@@ -740,7 +743,7 @@ fn shoot(
              creatures {:?} spawned {:?} \
              driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} props {} joins {} \
              note {:?} error {:?} \
-             frozen {} free {:.2?} glider {:.2?} rope {:.2?}",
+             frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -783,6 +786,7 @@ fn shoot(
             player.free.map(|f| f.pos),
             player.glider.map(|g| (g.airspeed, g.bank, g.attack)),
             player.rope.map(|r| (r.length, r.taut)),
+            menus,
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
     }

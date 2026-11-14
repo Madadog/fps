@@ -17,7 +17,7 @@ use crate::hands::Hands;
 use crate::possess::Possession;
 use crate::preview::MapPreview;
 use crate::physics::{Joint, Stuff};
-use crate::spawn::{SpawnPage, SpawnSettings, Spawnable};
+use crate::spawn::{RECENT, SpawnPage, SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
 
@@ -81,7 +81,9 @@ pub fn ui(
     if game.menu_open {
         let third_person = &mut player.third_person;
         let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person };
-        menu(ctx, s, &mut game, current.as_deref(), &mut exit, &mut preview);
+        if menu(ctx, s, &mut game, current.as_deref(), &mut preview) {
+            exit.write(AppExit::Success);
+        }
     }
     if game.win_dialog {
         win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat);
@@ -483,10 +485,15 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 /// is, the Spawn button, and only the options that go with it. A click
 /// picks; a double click (or a number key) picks and spawns at once.
 fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) {
+    // Always as wide: everything in it fits (wrapped, or cut short), and
+    // it's kept from growing for good should anything run over.
+    let frame = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
     egui::Window::new("Spawn")
+        .id(egui::Id::new(SPAWN_MENU))
         .anchor(egui::Align2::RIGHT_CENTER, [-16.0, 0.0])
         .collapsible(false)
         .resizable(false)
+        .max_width(SPAWN_WIDTH + frame)
         .show(ctx, |ui| {
             ui.set_width(SPAWN_WIDTH);
             ui.horizontal_wrapped(|ui| {
@@ -499,13 +506,20 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                 }
             });
             ui.horizontal(|ui| {
-                let find = egui::TextEdit::singleline(&mut s.filter).hint_text("Find by name").desired_width(150.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let find = egui::TextEdit::singleline(&mut s.filter).hint_text("Find by name").desired_width(110.0);
                 ui.add(find);
                 if !s.recent.is_empty() {
                     ui.label(egui::RichText::new("Recent").small().weak());
+                    // A place each, as wide as the row has room for (a name
+                    // too long for it cut short): the row's as wide whatever's
+                    // in it.
+                    let gap = ui.spacing().item_spacing.x;
+                    let each = ((ui.available_width() - gap * (RECENT - 1) as f32) / RECENT as f32).floor();
                     for kind in s.recent.clone() {
-                        let button = ui.add(egui::Button::new(egui::RichText::new(kind.name()).small()).selected(s.chosen == kind));
-                        let button = button.on_hover_text(kind.about());
+                        let name = egui::Button::new(egui::RichText::new(kind.name()).small()).selected(s.chosen == kind).truncate();
+                        let button = ui.add_sized([each, 18.0], name);
+                        let button = button.on_hover_text(format!("{}: {}", kind.name(), kind.about()));
                         // (Picked where it is: moved to the front, a double
                         // click's second click would land on another.)
                         if button.clicked() {
@@ -529,7 +543,8 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                 egui::Grid::new("spawn_grid").num_columns(4).spacing([4.0, 4.0]).show(ui, |ui| {
                     for (n, kind) in shown.iter().enumerate() {
                         let name = if n < 9 { format!("{} {}", n + 1, kind.name()) } else { kind.name().to_string() };
-                        let button = ui.add_sized([(SPAWN_WIDTH - 12.0) / 4.0, 24.0], egui::Button::new(name).selected(s.chosen == *kind));
+                        let button = egui::Button::new(name).selected(s.chosen == *kind).truncate();
+                        let button = ui.add_sized([(SPAWN_WIDTH - 12.0) / 4.0, 24.0], button);
                         let button = button.on_hover_text(kind.about());
                         if button.clicked() {
                             s.pick(*kind);
@@ -583,8 +598,9 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
         });
 }
 
-/// The spawn menu's width, the rows of buttons it always has room for, and
-/// how high its options are at least.
+/// The spawn menu's window (its id), its width, the rows of buttons it
+/// always has room for, and how high its options are at least.
+pub const SPAWN_MENU: &str = "spawn menu";
 const SPAWN_WIDTH: f32 = 520.0;
 const SPAWN_ROWS: usize = 4;
 const SPAWN_OPTIONS: f32 = 150.0;
@@ -787,9 +803,10 @@ fn controls_page(ui: &mut egui::Ui) {
         }
         for (key, what) in keys.iter() {
             ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(egui::vec2(KEY_COLUMN, 18.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                // (A long list of keys wraps in its column.)
+                ui.allocate_ui_with_layout(egui::vec2(KEY_COLUMN, 18.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(KEY_COLUMN);
-                    ui.label(egui::RichText::new(*key).monospace().color(gold));
+                    ui.add(egui::Label::new(egui::RichText::new(*key).monospace().color(gold)).wrap());
                 });
                 ui.add(egui::Label::new(*what).wrap());
             });
@@ -803,15 +820,8 @@ fn controls_page(ui: &mut egui::Ui) {
     );
 }
 
-/// The menu.
-fn menu(
-    ctx: &egui::Context,
-    settings: Settings,
-    game: &mut GameState,
-    current: Option<&CurrentWorld>,
-    exit: &mut MessageWriter<AppExit>,
-    preview: &mut MapPreview,
-) {
+/// The menu. True if "Quit" was clicked.
+fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: Option<&CurrentWorld>, preview: &mut MapPreview) -> bool {
     let Settings { maze: s, player: p, enemies: e, third_person } = settings;
     // As big as fits: pages down the side, the page beside them (scrolling
     // if it's long), the buttons always at the foot.
@@ -822,11 +832,14 @@ fn menu(
     let height = (screen.height() - 70.0).clamp(300.0, MENU_HEIGHT);
     let page_height = height - 112.0;
     let page_width = width - SIDEBAR - 24.0;
+    // (Its frame round that, the title bar as wide.)
+    let frame = egui::Frame::window(&ctx.global_style()).total_margin().sum();
     egui::Window::new("Polyhedral maze")
+        .id(egui::Id::new(MENU))
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .resizable(false)
-        .fixed_size([width, height])
+        .fixed_size([width + frame.x, height + frame.y])
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.horizontal_top(|ui| {
@@ -869,12 +882,15 @@ fn menu(
                 });
             });
             ui.separator();
-            menu_buttons(ui, game, current, exit, p, e);
-        });
+            menu_buttons(ui, game, current, p, e)
+        })
+        .and_then(|r| r.inner)
+        .unwrap_or(false)
 }
 
-/// How wide the menu is at most, its list of pages, and the keys' column
-/// on the Controls page.
+/// The menu's window (its id); how wide it is at most, its list of pages,
+/// and the keys' column on the Controls page.
+pub const MENU: &str = "menu";
 const MENU_WIDTH: f32 = 760.0;
 const MENU_HEIGHT: f32 = 900.0;
 const SIDEBAR: f32 = 124.0;
@@ -905,7 +921,7 @@ fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&Curr
                     ui.checkbox(&mut s.procedural.vehicles, "A motorcycle, a sedan, a jeep and a helicopter parked near the start");
                 });
                 ui.label("");
-                ui.label(egui::RichText::new(s.preset.about()).small().weak());
+                note(ui, s.preset.about());
                 ui.end_row();
                 return;
             }
@@ -951,16 +967,11 @@ fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&Curr
     ui.label(egui::RichText::new(text).small());
 }
 
-/// Generate, resume or quit, on any page; on the settings' pages, put them
-/// all back as they were at the start (but for the weapons carried).
-fn menu_buttons(
-    ui: &mut egui::Ui,
-    game: &mut GameState,
-    current: Option<&CurrentWorld>,
-    exit: &mut MessageWriter<AppExit>,
-    p: &mut PlayerSettings,
-    e: &mut EnemySettings,
-) {
+/// Generate, resume or quit (true), on any page; on the settings' pages,
+/// put them all back as they were at the start (but for the weapons
+/// carried).
+fn menu_buttons(ui: &mut egui::Ui, game: &mut GameState, current: Option<&CurrentWorld>, p: &mut PlayerSettings, e: &mut EnemySettings) -> bool {
+    let mut quit = false;
     ui.horizontal(|ui| {
         let generate = ui.add(egui::Button::new(egui::RichText::new("Generate").strong()).min_size([110.0, 28.0].into()));
         // Enter generates from the world page (on the others it only
@@ -973,9 +984,7 @@ fn menu_buttons(
         if current.is_some() && ui.add(egui::Button::new("Resume").min_size([90.0, 28.0].into())).clicked() {
             game.menu_open = false;
         }
-        if ui.add(egui::Button::new("Quit").min_size([70.0, 28.0].into())).clicked() {
-            exit.write(AppExit::Success);
-        }
+        quit = ui.add(egui::Button::new("Quit").min_size([70.0, 28.0].into())).clicked();
         if game.menu_tab.settings() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let reset = ui.add(egui::Button::new("Reset settings to defaults").min_size([0.0, 28.0].into()));
@@ -995,6 +1004,7 @@ fn menu_buttons(
             .small()
             .weak(),
     );
+    quit
 }
 
 fn maze_settings(ui: &mut egui::Ui, s: &mut MazeSettings) {
@@ -1686,6 +1696,12 @@ fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.end_row();
 }
 
+/// A note in small, faint writing, wrapped to the room there is (in a
+/// grid's cell too, where a plain label would run on to the right).
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).small().weak()).wrap());
+}
+
 fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
     row(ui, "World", |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -1723,13 +1739,10 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                     ui.add(egui::Slider::new(&mut i.trees, 0.0..=1.0).fixed_decimals(2));
                 });
                 ui.label("");
-                ui.label(
-                    egui::RichText::new(
-                        "No paths: drop from island to island (about 9 m each), from the top down to the goal at the \
-                         bottom. Side islands branch off the way down.",
-                    )
-                        .small()
-                        .weak(),
+                note(
+                    ui,
+                    "No paths: drop from island to island (about 9 m each), from the top down to the goal at the \
+                     bottom. Side islands branch off the way down.",
                 );
                 ui.end_row();
                 return;
@@ -1830,13 +1843,10 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 ui.add(egui::Slider::new(&mut m.loops, 0.0..=1.0).text("of dead ends joined").fixed_decimals(2));
             });
             ui.label("");
-            ui.label(
-                egui::RichText::new(
-                    "A tower in two wings with floors staggered by half a storey. Each floor's stairs lead up to the \
-                     other wing's next; some ways up go outside, jumping along the walls. The goal's on the roof.",
-                )
-                .small()
-                .weak(),
+            note(
+                ui,
+                "A tower in two wings with floors staggered by half a storey. Each floor's stairs lead up to the \
+                 other wing's next; some ways up go outside, jumping along the walls. The goal's on the roof.",
             );
             ui.end_row();
         }
@@ -1908,14 +1918,11 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 });
             });
             ui.label("");
-            ui.label(
-                egui::RichText::new(
-                    "A road through the sky from the start pad (with the vehicles) to the finish. A car leaving a \
-                     kicker at the jump speed clears its gap (faster lands further down the landing). Loops need \
-                     speed, or sticky wheels (Settings › Vehicles).",
-                )
-                .small()
-                .weak(),
+            note(
+                ui,
+                "A road through the sky from the start pad (with the vehicles) to the finish. A car leaving a \
+                 kicker at the jump speed clears its gap (faster lands further down the landing). Loops need \
+                 speed, or sticky wheels (Settings › Vehicles).",
             );
             ui.end_row();
         }
@@ -1949,14 +1956,11 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 ui.checkbox(&mut f.one_sided, "Ramps with one face, against a wall");
             });
             ui.label("");
-            ui.label(
-                egui::RichText::new(
-                    "Walk off the platform onto the ramp's face, look along it and hold the strafe key towards the \
-                     ramp (A on its right face, D on its left) to stay up on it; turn by turning the view with the \
-                     strafe key held. Falling off brings you back to the last platform.",
-                )
-                .small()
-                .weak(),
+            note(
+                ui,
+                "Walk off the platform onto the ramp's face, look along it and hold the strafe key towards the \
+                 ramp (A on its right face, D on its left) to stay up on it; turn by turning the view with the \
+                 strafe key held. Falling off brings you back to the last platform.",
             );
             ui.end_row();
         }
@@ -2011,8 +2015,10 @@ fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, c
 mod tests {
     use super::*;
 
-    /// A screen this big (points), as the game's window often is.
+    /// A screen this big (points), as the game's window often is; drawn at
+    /// these pixels to the point.
     const SCREEN: egui::Vec2 = egui::vec2(1600.0, 900.0);
+    const SCALES: [f32; 2] = [1.0, 1.5];
 
     /// One pass of `show` in an egui of its own, `wait` seconds after the
     /// last, with `events` (the pointer moving, buttons going down and up).
@@ -2034,6 +2040,14 @@ mod tests {
     fn context() -> egui::Context {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+        ctx
+    }
+
+    /// The same, drawn at `scale` pixels to the point (text comes out a
+    /// little wider or narrower).
+    fn context_at(scale: f32) -> egui::Context {
+        let ctx = context();
+        ctx.set_zoom_factor(scale);
         ctx
     }
 
@@ -2106,5 +2120,132 @@ mod tests {
         drop(show);
         assert_eq!(s.recent[..3], [Spawnable::Possess, Spawnable::Creature(Species::Fly), Spawnable::Creature(Species::Walker)]);
         assert!(s.chosen == Spawnable::Creature(Species::Walker) && s.request == Some(s.chosen));
+    }
+
+    /// The window `id`, as last shown.
+    fn window(ctx: &egui::Context, id: &str) -> egui::Rect {
+        ctx.memory(|m| m.area_rect(egui::Id::new(id))).expect("no such window")
+    }
+
+    /// A spawn menu as wide as it gets: what's picked and the page showing
+    /// as given, every setting at its widest, `typed` in the box, the recent
+    /// row full of the longest names (or empty), a note (or not).
+    fn wide_spawn(kind: Spawnable, page: SpawnPage, typed: &str, recent: bool, note: bool) -> SpawnSettings {
+        use crate::physics::JointSettings;
+        let mut longest = Spawnable::ALL.to_vec();
+        longest.sort_by_key(|k| std::cmp::Reverse(k.name().len()));
+        let joints = JointSettings { motor_speed: -30.0, motor_force: 100_000.0, stiffness: 50_000.0, damping: 2000.0, slide: 20.0 };
+        SpawnSettings {
+            chosen: kind,
+            page,
+            filter: typed.to_string(),
+            recent: if recent { longest[..crate::spawn::RECENT].to_vec() } else { Vec::new() },
+            note: note.then(|| ("Room for only 12 there".to_string(), 2.0)),
+            count: crate::spawn::MOST,
+            cube_size: 3.0,
+            length: 30,
+            weapon: Weapon::Grenade,
+            side: Side::None,
+            size: Vec3::splat(8.0),
+            radius: 4.0,
+            long: 12.0,
+            joints,
+            ..default()
+        }
+    }
+
+    /// How far right anything in the window `id` reaches past its left
+    /// edge, as last shown, and what that is.
+    fn reach(ctx: &egui::Context, id: &str) -> (f32, String) {
+        let left = window(ctx, id).left();
+        ctx.viewport(|v| {
+            let widgets = &v.prev_pass.widgets;
+            let all = widgets.layers().flat_map(|(_, rects)| rects.iter());
+            // (Not the window itself, nor its scroll bar.)
+            let inside = |i: &egui::WidgetInfo| !matches!(i.typ, egui::WidgetType::Window | egui::WidgetType::ScrollBar);
+            let what = |i: &egui::WidgetInfo| format!("{:?} {:?}", i.typ, i.label);
+            let named = all.filter_map(|w| widgets.info(w.id).filter(|i| inside(i)).map(|i| (w.rect.right() - left, what(i))));
+            named.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn menus_keep_one_width_whatever_they_show() {
+        let frame = egui::Frame::window(&egui::Style::default()).total_margin().sum().x;
+        // The spawn menu: each thing picked (on its page), with every
+        // setting at its widest, and nothing typed, or what finds many or
+        // nothing; the recent row empty or full of the longest names; a
+        // note or not.
+        let mut heights: Vec<((&str, bool, bool), f32, f32)> = Vec::new();
+        for (kind, scale) in Spawnable::ALL.into_iter().flat_map(|k| SCALES.map(|s| (k, s))) {
+            for shows in [("", false, false), ("", true, true), ("e", true, false), ("zzz", false, true)] {
+                let (typed, recent, note) = shows;
+                let ctx = context_at(scale);
+                let mut s = wide_spawn(kind, SpawnPage::of(kind), typed, recent, note);
+                let mut game = GameState { menu_open: false, spawn_menu: true, ..default() };
+                for _ in 0..3 {
+                    pass(&ctx, Vec::new(), &mut |ctx| spawn_menu(ctx, &mut s, &mut game));
+                }
+                let (size, (reach, what)) = (window(&ctx, SPAWN_MENU).size(), reach(&ctx, SPAWN_MENU));
+                assert!((size.x - (SPAWN_WIDTH + frame)).abs() < 0.01, "{kind:?} {shows:?} at {scale}: {size:?}");
+                assert!(reach <= size.x - frame / 2.0 + 0.01, "{kind:?} {shows:?} at {scale}: {what} reaches {reach}");
+                heights.push((shows, scale, size.y));
+            }
+        }
+        // (As high whatever's picked, given what's typed, the recent row and
+        // the note.)
+        for (shows, scale, height) in &heights {
+            let first = heights.iter().find(|(s, k, _)| s == shows && k == scale).map_or(0.0, |(.., h)| *h);
+            assert!((height - first).abs() < 0.01, "{shows:?} at {scale}: {height} high, and {first}");
+        }
+        // The menu: each page, the world's each way it can be (with the
+        // current one's details, and a refusal to generate showing).
+        let current = test_world();
+        let width = (SCREEN.x - 40.0).min(MENU_WIDTH) + frame;
+        for (tab, scale) in MenuTab::ALL.into_iter().flat_map(|t| SCALES.map(|s| (t, s))) {
+            for (k, maze) in menu_worlds().into_iter().enumerate().filter(|(k, _)| *k == 0 || tab == MenuTab::World) {
+                let ctx = context_at(scale);
+                let (mut maze, mut p, mut e, mut third) = (maze, PlayerSettings::default(), EnemySettings::default(), false);
+                let error = "Too big: 3,200,000 cells is more than the 2,000,000 a maze can have, so it wasn't generated".to_string();
+                let mut game = GameState { menu_tab: tab, error: Some(error), ..default() };
+                let mut preview = MapPreview::default();
+                for _ in 0..3 {
+                    pass(&ctx, Vec::new(), &mut |ctx| {
+                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, third_person: &mut third };
+                        menu(ctx, s, &mut game, Some(&current), &mut preview);
+                    });
+                }
+                let (size, (reach, what)) = (window(&ctx, MENU).size(), reach(&ctx, MENU));
+                assert!((size.x - width).abs() < 0.01, "{tab:?} {k} at {scale}: {size:?}");
+                assert!(reach <= size.x - frame / 2.0 + 0.01, "{tab:?} {k} at {scale}: {what} reaches {reach}");
+            }
+        }
+    }
+
+    /// A little maze world, as the current one.
+    fn test_world() -> CurrentWorld {
+        use crate::build::BuildParams;
+        use crate::geometry::{self, Tiling};
+        use crate::maze::Maze;
+        let s = MazeSettings { tiling: Tiling::Square, size_2d: [4, 4], ..default() };
+        let maze = Maze::generate(geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+        let bp: BuildParams = s.build_params();
+        CurrentWorld { level: Level::Maze { maze, build: bp, polygons: (12345, 1234) }, settings: s, generation_ms: 1234.0, triangles: 1_234_567, vertices: 2_345_678 }
+    }
+
+    /// The world page's settings, each way it can look: a 2D maze, a 3D
+    /// one, each kind of procedural world (islands both ways), a preset.
+    fn menu_worlds() -> Vec<MazeSettings> {
+        let mut all = vec![MazeSettings::default(), MazeSettings { dim: Dim::Three, ..default() }];
+        for kind in Kind::ALL {
+            let mut s = MazeSettings { category: Category::Procedural, ..default() };
+            s.procedural.kind = kind;
+            all.push(s);
+        }
+        let mut descent = MazeSettings { category: Category::Procedural, ..default() };
+        descent.procedural.islands.layout = IslandLayout::Descent;
+        all.push(descent);
+        all.push(MazeSettings { category: Category::Preset, ..default() });
+        all
     }
 }
