@@ -89,6 +89,12 @@ pub const LENGTH: usize = 10;
 const TRAIL_STEP: f32 = 0.08;
 /// Those that walk won't step off an edge with more than this below (m).
 pub const SAFE_DROP: f32 = 3.0;
+/// Creatures that jump: as high as the player does by default (m), no
+/// sooner than this after the last jump (s), and leaping a gap, at least
+/// this fast across (m/s).
+const JUMP: f32 = 1.2;
+const JUMP_REST: f32 = 0.5;
+const RUNNING_LEAP: f32 = 5.0;
 /// A centipede on a wall or a ceiling jumps off at what it's after when
 /// that's below it: right underneath (within so far across, and so much
 /// more for each metre down), or (off a wall) well below and no further
@@ -395,6 +401,12 @@ impl Species {
             Species::Sheep => "Sheep",
             Species::Pigeon => "Pigeons",
         }
+    }
+
+    /// Jumps over what's low in its way, and across gaps, on foot
+    /// ([`Brain::jump_ahead`]).
+    pub fn jumps(self) -> bool {
+        matches!(self, Species::Walker | Species::Brute | Species::Bomber | Species::Spitter | Species::Statue | Species::Sheep)
     }
 
     /// Takes sides and goes after others (not the wildlife).
@@ -939,6 +951,17 @@ pub struct Brain {
     progress: Vec3,
     /// Held back at the top of a drop this step.
     at_edge: bool,
+    /// Until it may jump again (s); whether it's in the air from a jump of
+    /// its own (and how fast it means to go across, leaping a gap); that it
+    /// jumped just now (for the sound); whether something low's in its way
+    /// (to try a jump before giving up on its way), and whether it did.
+    leap: f32,
+    leaping: Option<f32>,
+    pub jumped: bool,
+    /// A gap ahead it can leap (how fast), found this step.
+    gap: Option<f32>,
+    blocked_low: bool,
+    tried_jump: bool,
     /// Hunting: the head of what it's after, to keep an eye on.
     pub focus: Option<Vec3>,
     /// Armed: what it's aiming at, and since it last fired or threw.
@@ -1019,6 +1042,12 @@ impl Brain {
             effort: 0.0,
             progress: pos,
             at_edge: false,
+            leap: 0.0,
+            leaping: None,
+            jumped: false,
+            gap: None,
+            blocked_low: false,
+            tried_jump: false,
             focus: None,
             aim: None,
             since_attack: 10.0,
@@ -1487,7 +1516,7 @@ impl Brain {
             }
             return out;
         }
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap] {
             *t -= dt;
         }
         for segment in &mut self.segments {
@@ -1562,7 +1591,7 @@ impl Brain {
             return self.think(s, cfg, rng, dt);
         }
         let mut out = Outcome::default();
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap] {
             *t -= dt;
         }
         for segment in &mut self.segments {
@@ -1913,6 +1942,8 @@ impl Brain {
             self.lay_segments();
         } else {
             self.wary(s.world, &mut input);
+            let speed = self.jump_ahead(s.world, &mut input, settings.walk_speed, dt);
+            let settings = PlayerSettings { walk_speed: speed, ..settings };
             player::step(&mut self.body, s.world, &settings, input, dt);
         }
 
@@ -1922,7 +1953,9 @@ impl Brain {
         }
         if self.check <= 0.0 {
             let moved = self.body.pos.distance(self.progress);
-            if self.effort > 0.6 && moved < 0.5 {
+            // (Something low in the way: a jump at it first.)
+            let hop = self.effort > 0.6 && moved < 0.5 && self.try_jump();
+            if self.effort > 0.6 && moved < 0.5 && !hop {
                 if self.species == Species::Fly && s.open_sky {
                     self.climb = (self.climb + 2.5).min(30.0);
                     if !hunting && let Some(p) = self.route.get_mut(self.next) {
@@ -1984,6 +2017,7 @@ impl Brain {
             }
         }
         self.wary(world, &mut input);
+        let speed = self.jump_ahead(world, &mut input, speed, dt);
         let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
         player::step(&mut self.body, world, &settings, input, dt);
         if input.dir != Vec2::ZERO {
@@ -1992,12 +2026,136 @@ impl Brain {
         input.dir != Vec2::ZERO
     }
 
+    /// The level way it's walking, from `input`.
+    fn heading(&self, input: &MoveInput) -> Vec3 {
+        let (sin, cos) = self.body.yaw.sin_cos();
+        (Vec3::new(cos, 0.0, -sin) * input.dir.x + Vec3::new(-sin, 0.0, -cos) * input.dir.y).normalize_or_zero()
+    }
+
+    /// It may jump now: a kind that does, on foot and on the ground, not
+    /// too soon after the last, and not while charging (nor a statue turned
+    /// to stone, nor a turtle in its shell).
+    fn can_jump(&self) -> bool {
+        let b = &self.body;
+        let busy = matches!(self.act, Act::Charge(..) | Act::Stone | Act::Shell(_) | Act::Stunned(_) | Act::WindUp(_));
+        self.species.jumps() && b.mode == MoveMode::Walk && b.grounded && self.leap <= 0.0 && !busy && !self.held
+    }
+
+    /// Something low in its way along `way` within `reach` (a kerb, a low
+    /// wall, a crate), with room above it and overhead to hop over.
+    fn low_ahead(&self, world: &mut CollisionWorld, way: Vec3, reach: f32) -> bool {
+        let b = &self.body;
+        let feet = b.pos.y - HALF - RADIUS;
+        let (shin, knee) = (Vec3::new(b.pos.x, feet + 0.25, b.pos.z), Vec3::new(b.pos.x, feet + 1.15, b.pos.z));
+        let head = b.pos + Vec3::Y * (HALF + RADIUS);
+        world.ray(shin, shin + way * reach).is_some() && world.clear(knee, knee + way * (reach + 0.3)) && world.clear(head, head + Vec3::Y * 1.2)
+    }
+
+    /// Across a gap along `way` (going at `speed`, at the top of a drop
+    /// [`Brain::wary`] found): somewhere to land, if its jump can carry it
+    /// there as a running leap ([`RUNNING_LEAP`]) with a clear way through the air:
+    /// ground from a metre out, no more than 0.5 m higher and no further
+    /// down than [`SAFE_DROP`], within 85% of the reach. How fast it leaps.
+    fn landing(&self, world: &mut CollisionWorld, way: Vec3, speed: f32) -> Option<f32> {
+        let b = &self.body;
+        let feet = b.pos.y - HALF - RADIUS;
+        let run = speed.max(RUNNING_LEAP);
+        let up = (2.0 * GRAVITY * JUMP).sqrt();
+        // How long until it's come down to `rise` above where it left.
+        let flight = |rise: f32| (up * up - 2.0 * GRAVITY * rise).max(0.0).sqrt().mul_add(1.0, up) / GRAVITY;
+        let furthest = 0.85 * run * flight(-SAFE_DROP);
+        // Where it'll jump from: as near the edge as it gets (where there's
+        // no ground just in front of it).
+        let under = |world: &mut CollisionWorld, x: f32| {
+            let p = b.pos + way * x;
+            !world.clear(Vec3::new(p.x, feet + 0.3, p.z), Vec3::new(p.x, feet - 0.4, p.z))
+        };
+        let mut edge = 0.0;
+        while edge < 3.0 && under(world, edge + 0.2) {
+            edge += 0.1;
+        }
+        let from = b.pos + way * edge;
+        let mut d = 1.0;
+        while d <= furthest {
+            let p = from + way * d;
+            let (top, bottom) = (Vec3::new(p.x, feet + 0.6, p.z), Vec3::new(p.x, feet - SAFE_DROP, p.z));
+            if let Some(hit) = world.raycast(top, bottom) {
+                let rise = top.y + (bottom.y - top.y) * hit.0 - feet;
+                let reach = 0.85 * run * flight(rise);
+                if rise <= 0.5 && d <= reach && up * up >= 2.0 * GRAVITY * rise {
+                    // The way through the air, its middle (and head) along
+                    // the arc.
+                    let at = |x: f32| {
+                        let t = x / run;
+                        from + way * x + Vec3::Y * (up * t - 0.5 * GRAVITY * t * t)
+                    };
+                    let steps = 5;
+                    let clear = (0..steps).all(|k| {
+                        let (x0, x1) = (d * k as f32 / steps as f32, d * (k + 1) as f32 / steps as f32);
+                        world.clear(at(x0), at(x1)) && world.clear(at(x0) + Vec3::Y * HALF, at(x1) + Vec3::Y * HALF)
+                    });
+                    return clear.then_some(run);
+                }
+                // (Ground, but out of reach or too high: nowhere further on.)
+                return None;
+            }
+            d += 0.4;
+        }
+        None
+    }
+
+    /// On foot, going somewhere: jumps what's low in its way, and across a
+    /// gap [`Brain::wary`] found a landing over (once at its edge, at a
+    /// run). In the air from its own jump, it keeps going as it meant to;
+    /// down again, it's done. The speed to go at.
+    fn jump_ahead(&mut self, world: &mut CollisionWorld, input: &mut MoveInput, speed: f32, dt: f32) -> f32 {
+        if self.body.grounded && self.leaping.is_some_and(|_| self.leap < JUMP_REST - 0.1) {
+            self.leaping = None;
+        }
+        if let Some(run) = self.leaping {
+            return speed.max(run);
+        }
+        let way = self.heading(input);
+        if input.dir == Vec2::ZERO || way == Vec3::ZERO || !self.species.jumps() || self.body.mode != MoveMode::Walk {
+            self.blocked_low = false;
+            return speed;
+        }
+        let going = Vec2::new(self.body.vel.x, self.body.vel.z).length();
+        let reach = RADIUS + 0.5 + going * 0.15;
+        self.blocked_low = self.low_ahead(world, way, RADIUS + 0.9);
+        let jump = |me: &mut Brain, input: &mut MoveInput, run: f32| {
+            (input.up, input.jump) = (true, true);
+            (me.leap, me.leaping, me.jumped) = (JUMP_REST, Some(run), true);
+        };
+        if !self.can_jump() {
+            return speed;
+        }
+        if let Some(run) = self.gap {
+            // At the edge: off, at a run.
+            let b = &self.body;
+            let feet = b.pos.y - HALF - RADIUS;
+            let front = b.pos + way * (0.2 + going * dt * 2.0);
+            if world.clear(Vec3::new(front.x, feet + 0.3, front.z), Vec3::new(front.x, feet - 0.4, front.z)) {
+                let v = way * run;
+                (self.body.vel.x, self.body.vel.z) = (v.x, v.z);
+                jump(self, input, run);
+                return speed.max(run);
+            }
+            return speed;
+        }
+        if self.low_ahead(world, way, reach) {
+            jump(self, input, going.max(speed));
+        }
+        speed
+    }
+
     /// On foot, at the top of a drop: walking on along `input` would take
     /// it over an edge with more than [`SAFE_DROP`] below (and no water to
     /// land in), and its route doesn't go down there on purpose; then it
     /// stays where it is ([`Brain::at_edge`]).
     fn wary(&mut self, world: &mut CollisionWorld, input: &mut MoveInput) {
         self.at_edge = false;
+        self.gap = None;
         let b = &self.body;
         let leaps = matches!(self.species, Species::Centipede | Species::Hopper);
         if input.dir == Vec2::ZERO || b.mode != MoveMode::Walk || !b.grounded || leaps {
@@ -2015,25 +2173,46 @@ impl Brain {
         let deepest = feet - SAFE_DROP;
         let ground = world.ray(probe, Vec3::new(probe.x, deepest, probe.z)).is_some() || world.water > deepest;
         let meant = self.route.get(self.next..).is_some_and(|r| r.iter().take(2).any(|p| p.y < feet - 1.0));
-        if !ground && !meant {
+        // Somewhere to land across it: on, to jump at the edge.
+        self.gap = (!ground && !meant && self.can_jump()).then(|| self.landing(world, way, speed)).flatten();
+        if !ground && !meant && self.gap.is_none() {
             input.dir = Vec2::ZERO;
             self.at_edge = true;
         }
     }
 
     /// Now and then: has it been trying to move and got nowhere? Then its
-    /// route is dropped, to find another.
+    /// route is dropped, to find another (unless there's something low in
+    /// its way it hasn't tried jumping yet: it jumps).
     fn stuck(&mut self) -> bool {
         if self.check > 0.0 {
             return false;
         }
         let stuck = self.effort > 0.6 && self.body.pos.distance(self.progress) < 0.5;
         (self.check, self.effort, self.progress) = (1.0, 0.0, self.body.pos);
+        if stuck && self.try_jump() {
+            return false;
+        }
         if stuck {
             self.route.clear();
             self.replan = 0.0;
         }
         stuck
+    }
+
+    /// Stuck, with something low in the way: one jump at it (the next step
+    /// jumps). False if it's tried that already (or can't).
+    fn try_jump(&mut self) -> bool {
+        if !self.blocked_low {
+            self.tried_jump = false;
+            return false;
+        }
+        if self.tried_jump || !self.species.jumps() || !self.body.grounded {
+            return false;
+        }
+        self.tried_jump = true;
+        self.leap = 0.0;
+        true
     }
 
     /// Where to go with no one to fight: after the player, on their side;
@@ -2673,8 +2852,8 @@ impl Brain {
             let high = (t.pos.y + 3.0 + self.climb).max(self.body.pos.y);
             return Some(Vec3::new(t.pos.x, high, t.pos.z));
         }
-        // Through the maze to their cell.
-        if self.replan <= 0.0 || self.route.is_empty() {
+        // Through the maze to their cell (not while in the air from a jump).
+        if (self.replan <= 0.0 || self.route.is_empty()) && self.leaping.is_none() {
             self.replan = 1.0;
             self.route.clear();
             self.next = 0;
@@ -3282,6 +3461,10 @@ fn think(
         }
         if let Some(sound) = out.sound {
             sfx.at(sound, pos);
+        }
+        // (A quiet hop.)
+        if std::mem::take(&mut c.brain.jumped) {
+            sfx.cue(Sound::Jump, Some(pos), 0.5, 1.15);
         }
         if let Some(attack) = out.attack {
             if matches!(attack, Attack::Melee { .. }) {
@@ -4344,6 +4527,68 @@ mod tests {
             assert!(p.y > 6.0, "{species:?} went over the edge, to {p}");
             assert!(furthest > 5.5, "{species:?} only got to x = {furthest}");
         }
+    }
+
+    /// A walker after the player, in plain view across `tris` (and the
+    /// ground far below), starting at `from` facing +x, for `seconds`: where
+    /// it got to, and how far along x at most.
+    fn chase(tris: Vec<[Vec3; 3]>, from: Vec3, player: Vec3, seconds: f32) -> (Vec3, f32) {
+        let (current, _) = maze_world(false, 2);
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let cfg = EnemySettings { sight: 100.0, ..default() };
+        let mut target = Player::default();
+        target.pos = player;
+        let mut rng = Rng::new(11);
+        let mut brain = Brain::new(Species::Walker, from, 1.0, &mut rng);
+        brain.body.yaw = -FRAC_PI_2;
+        brain.alert(Who::Player);
+        let mut furthest = from.x;
+        for _ in 0..(seconds / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &target, None);
+            brain.think(&mut senses, &cfg, &mut rng, DT);
+            furthest = furthest.max(brain.body.pos.x);
+        }
+        (brain.body.pos, furthest)
+    }
+
+    /// Two ledges 4 m up (the first from x = -10 to 0, the second from
+    /// `gap` on) over ground far below, and the ground.
+    fn ledges(gap: f32) -> Vec<[Vec3; 3]> {
+        let at = |x: f32, z: f32| Vec3::new(x, -20.0, z);
+        let (a, b, c, d) = (at(-200.0, -200.0), at(200.0, -200.0), at(200.0, 200.0), at(-200.0, 200.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        tris.extend(block(Vec3::new(-10.0, -20.0, -10.0), Vec3::new(0.0, 4.0, 10.0)));
+        tris.extend(block(Vec3::new(gap, -20.0, -10.0), Vec3::new(gap + 20.0, 4.0, 10.0)));
+        tris
+    }
+
+    #[test]
+    fn walkers_leap_gaps_they_can_clear_and_no_others() {
+        let top = 4.0 + HALF + RADIUS;
+        // Two metres across: over, and on to the player.
+        let (p, _) = chase(ledges(2.0), Vec3::new(-6.0, top, 0.0), Vec3::new(14.0, top, 0.0), 6.0);
+        assert!(p.x > 4.0 && p.y > 4.0, "didn't get across: at {p}");
+        // Six: it stays at the edge.
+        let (p, furthest) = chase(ledges(6.0), Vec3::new(-6.0, top, 0.0), Vec3::new(14.0, top, 0.0), 6.0);
+        assert!(p.y > 4.0 && furthest < 0.5 && furthest > -2.0, "went for it: at {p}, as far as {furthest}");
+    }
+
+    #[test]
+    fn walkers_hop_low_walls_but_not_high_ones() {
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let (a, b, c, d) = (at(-200.0, -200.0), at(200.0, -200.0), at(200.0, 200.0), at(-200.0, 200.0));
+        let wall = |h: f32| {
+            let mut tris = vec![[a, c, b], [a, d, c]];
+            tris.extend(block(Vec3::new(3.0, 0.0, -30.0), Vec3::new(3.4, h, 30.0)));
+            tris
+        };
+        let ground = HALF + RADIUS;
+        // Knee high: over it.
+        let (p, _) = chase(wall(0.8), Vec3::new(0.0, ground, 0.0), Vec3::new(12.0, ground, 0.0), 5.0);
+        assert!(p.x > 5.0, "didn't get over 0.8 m: at {p}");
+        // Over its head: not (no way round, either).
+        let (p, furthest) = chase(wall(2.5), Vec3::new(0.0, ground, 0.0), Vec3::new(12.0, ground, 0.0), 5.0);
+        assert!(furthest < 3.0, "got over 2.5 m: at {p}");
     }
 
     #[test]
