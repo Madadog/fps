@@ -748,6 +748,30 @@ pub struct Outcome {
     pub sound: Option<Sound>,
 }
 
+/// How a driven centipede was being steered ([`Brain::steer`]): forward,
+/// on which face, where the camera looked and which keys were held when it
+/// last changed, and how long it's kept on as it was going since going
+/// onto another face, if it is.
+#[derive(Clone, Copy, Debug, Default)]
+struct Steering {
+    fwd: Vec3,
+    up: Vec3,
+    look: Vec2,
+    keys: Vec2,
+    carry: Option<f32>,
+}
+
+/// Steering a centipede: how far towards up a wall looking straight at it
+/// turns forward (for each unit of looking into it); how short forward can
+/// get before it keeps the way it had; how far the camera turns (rad), or
+/// how long (s), before going on over an edge gives way to steering again;
+/// and how soon it may leap again (s).
+const STEER_UP: f32 = 0.45;
+const STEER_FLIP: f32 = 0.25;
+const STEER_TURN: f32 = 0.15;
+const STEER_CARRY: f32 = 0.3;
+const PILOT_HOP: f32 = 0.6;
+
 /// One of a centipede's segments.
 #[derive(Clone, Copy, Debug)]
 pub struct Segment {
@@ -960,6 +984,8 @@ pub struct Brain {
     pub jumped: bool,
     /// A gap ahead it can leap (how fast), found this step.
     gap: Option<f32>,
+    /// A driven centipede's steering, kept from step to step.
+    steering: Steering,
     blocked_low: bool,
     tried_jump: bool,
     /// Hunting: the head of what it's after, to keep an eye on.
@@ -1046,6 +1072,7 @@ impl Brain {
             leaping: None,
             jumped: false,
             gap: None,
+            steering: Steering::default(),
             blocked_low: false,
             tried_jump: false,
             focus: None,
@@ -1297,6 +1324,13 @@ impl Brain {
     /// from the floor, a ceiling from a wall), round edges and down the
     /// other side; it lets go only when there's nothing to hold on to.
     pub fn crawl(&mut self, world: &mut CollisionWorld, goal: Option<Vec3>, speed: f32, dt: f32) {
+        self.crawl_as(world, goal, speed, dt, true);
+    }
+
+    /// As [`Brain::crawl`]; `climbs`: with what it's after on the other side
+    /// of a wall it's on, it goes up (and over) by itself (not, driven: it
+    /// goes where it's steered).
+    fn crawl_as(&mut self, world: &mut CollisionWorld, goal: Option<Vec3>, speed: f32, dt: f32, climbs: bool) {
         // A hit's normal, the side facing back along `dir`.
         let facing = |n: Vec3, dir: Vec3| if n.dot(dir) > 0.0 { -n } else { n };
         let h = self.head_point();
@@ -1318,7 +1352,7 @@ impl Brain {
             // side, up (and over).
             let d = goal - h;
             let along = d - u * d.dot(u);
-            let climb = (Vec3::Y - u * u.y).try_normalize().filter(|_| u.y < 0.7 && d.dot(u) < -0.3);
+            let climb = (Vec3::Y - u * u.y).try_normalize().filter(|_| climbs && u.y < 0.7 && d.dot(u) < -0.3);
             let want = climb.or(along.try_normalize()).unwrap_or(f);
             f = (f + (want - f) * (1.0 - (-8.0 * dt).exp())).normalize_or(want);
             let step = speed * dt;
@@ -1379,6 +1413,67 @@ impl Brain {
         if Vec2::new(self.ahead.x, self.ahead.z).length() > 0.2 {
             self.body.yaw = (-self.ahead.x).atan2(-self.ahead.z);
         }
+    }
+
+    /// A driven centipede: which way the keys take it along what it's on.
+    /// Forward is where the camera looks, along the surface; squarely at a
+    /// wall it's on, up it (looking well down, down it); right is to the
+    /// camera's right. Near where forward would turn about, it keeps the
+    /// way it had; and gone over an edge onto another face with a key held,
+    /// it keeps going the way it was until the camera or the keys change or
+    /// a moment's passed.
+    fn steer(&mut self, c: &Pilot, dt: f32) -> Vec3 {
+        let u = self.up;
+        let look = Quat::from_euler(EulerRot::YXZ, c.yaw, c.pitch, 0.0) * Vec3::NEG_Z;
+        let keys = c.input.dir;
+        let raw = look - u * look.dot(u) + (Vec3::Y - u * u.y) * (STEER_UP * (-look.dot(u)).max(0.0));
+        let st = &mut self.steering;
+        let flat = |v: Vec3| (v - u * v.dot(u)).try_normalize();
+        // (Near the turn, the way it had.)
+        let fwd = match raw.try_normalize().filter(|_| raw.length() > STEER_FLIP) {
+            Some(f) => f,
+            None => flat(st.fwd).or(flat(self.ahead)).unwrap_or(self.ahead),
+        };
+        let camera_right = Quat::from_rotation_y(c.yaw) * Vec3::X;
+        let right = fwd.cross(u);
+        let right = if right.dot(camera_right) < 0.0 { -right } else { right };
+        let mut way = fwd * keys.y + right * keys.x;
+        // Onto another face, going: on as it was going, for now.
+        let turned = (c.yaw - st.look.x).abs() + (c.pitch - st.look.y).abs() > STEER_TURN;
+        if keys != Vec2::ZERO && st.up.dot(u) < 0.9 && st.up != Vec3::ZERO {
+            st.carry = Some(0.0);
+            st.look = Vec2::new(c.yaw, c.pitch);
+            st.keys = keys;
+        }
+        if let Some(t) = &mut st.carry {
+            *t += dt;
+            if *t > STEER_CARRY || turned || keys != st.keys {
+                st.carry = None;
+            } else {
+                way = flat(self.ahead).unwrap_or(way);
+            }
+        }
+        if st.carry.is_none() {
+            st.look = Vec2::new(c.yaw, c.pitch);
+            st.keys = keys;
+        }
+        (st.fwd, st.up) = (fwd, u);
+        way
+    }
+
+    /// A driven centipede leaps off what it's on: off a floor, on the way
+    /// it's heading at its speed and up as a jump would; off a wall or a
+    /// ceiling, away from it and on where the camera looks (to get across
+    /// to another wall). It lands on whatever it hits ([`Brain::crawl`]).
+    fn leap_off(&mut self, c: &Pilot, speed: f32) {
+        let look = Quat::from_euler(EulerRot::YXZ, c.yaw, c.pitch, 0.0) * Vec3::NEG_Z;
+        self.body.vel = if self.up.y > 0.7 {
+            self.ahead * speed + Vec3::Y * (2.0 * GRAVITY * JUMP).sqrt()
+        } else {
+            self.up * 4.0 + look * speed
+        };
+        (self.falling, self.hop) = (true, PILOT_HOP);
+        self.steering = Steering::default();
     }
 
     /// A centipede on a wall or a ceiling, with `q` below it: how to jump
@@ -1710,10 +1805,14 @@ impl Brain {
             _ => {
                 self.act = Act::Usual;
                 if self.species == Species::Centipede {
-                    let (sin, cos) = c.yaw.sin_cos();
-                    let way = Vec3::new(cos, 0.0, -sin) * c.input.dir.x + Vec3::new(-sin, 0.0, -cos) * c.input.dir.y;
-                    let goal = (way.length() > 0.1).then(|| self.body.pos + way.normalize() * 2.0);
-                    self.crawl(s.world, goal, speed, dt);
+                    // Space: off what it's on, in a leap.
+                    if c.input.jump && !self.falling && self.hop <= 0.0 {
+                        self.leap_off(c, speed);
+                        out.sound = Some(Sound::Leap);
+                    }
+                    let way = self.steer(c, dt);
+                    let goal = (way.length() > 0.1).then(|| self.head_point() + way.normalize() * 2.0);
+                    self.crawl_as(s.world, goal, speed, dt, false);
                     self.lay_segments();
                 } else {
                     let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
@@ -4493,6 +4592,95 @@ mod tests {
         let mut pigeon = Brain::new(Species::Pigeon, stand(0.0, -20.0), 1.0, &mut Rng::new(5));
         drive(&mut pigeon, Pilot { special: true, ..up }, up, 1.0, &[]);
         assert!(pigeon.body.mode == MoveMode::Fly && pigeon.body.pos.y > HALF + RADIUS + 2.0, "at {}", pigeon.body.pos);
+    }
+
+    /// A room 10 m across and `high` high (from x, z = -5 to 5), walled,
+    /// floored and ceilinged with boxes.
+    fn room(high: f32) -> CollisionWorld {
+        let mut tris = Vec::new();
+        let at = Vec3::new;
+        tris.extend(block(at(-6.0, -0.5, -6.0), at(6.0, 0.0, 6.0)));
+        tris.extend(block(at(-6.0, high, -6.0), at(6.0, high + 0.5, 6.0)));
+        tris.extend(block(at(5.0, 0.0, -6.0), at(5.5, high, 6.0)));
+        tris.extend(block(at(-5.5, 0.0, -6.0), at(-5.0, high, 6.0)));
+        tris.extend(block(at(-5.0, 0.0, 5.0), at(5.0, high, 5.5)));
+        tris.extend(block(at(-5.0, 0.0, -5.5), at(5.0, high, -5.0)));
+        CollisionWorld::new(tris, 1.0)
+    }
+
+    /// A centipede of four with its head at `head`, on what's `up` from
+    /// it (away from it), heading along `ahead`.
+    fn crawler_at(head: Vec3, up: Vec3, ahead: Vec3) -> Brain {
+        let mut rng = Rng::new(9);
+        let mut c = Brain::new(Species::Centipede, head + up * (HALF + RADIUS - SEGMENT), 1.0, &mut rng).with_length(4).with_side(Side::Ally);
+        (c.up, c.ahead) = (up, ahead);
+        c.body.pos = head + up * (HALF + RADIUS - SEGMENT);
+        c.lay_segments();
+        c
+    }
+
+    /// Drive `c` with `pilot` for `seconds`: the head's way, step by step.
+    fn drive(c: &mut Brain, world: &mut CollisionWorld, pilot: &Pilot, seconds: f32) -> Vec<Vec3> {
+        let (current, _) = maze_world(false, 2);
+        let (cfg, mut rng) = (EnemySettings::default(), Rng::new(3));
+        let player = player_at(Vec3::new(0.0, 0.0, 30.0));
+        (0..(seconds / DT) as usize)
+            .map(|_| {
+                let mut senses = Senses::new(world, &current, &player, None);
+                c.pilot(&mut senses, &cfg, &mut rng, pilot, DT);
+                c.head_point()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn driven_centipedes_climb_where_the_camera_looks() {
+        // On the floor, facing the wall at x = 5 (the camera level, facing
+        // it too), W: across and up it, and on up it.
+        let mut world = room(8.0);
+        let w = Pilot { input: MoveInput { dir: Vec2::Y, ..default() }, yaw: -FRAC_PI_2, ..default() };
+        let mut c = crawler_at(Vec3::new(0.0, SEGMENT, 0.0), Vec3::Y, Vec3::X);
+        let way = drive(&mut c, &mut world, &w, 2.4);
+        let h = c.head_point();
+        assert!(c.up.x < -0.9 && h.y > 1.5, "not up the wall: head at {h}, up {}", c.up);
+        let more = drive(&mut c, &mut world, &w, 0.6);
+        assert!(more.last().unwrap().y > h.y + 1.0 && c.up.x < -0.9, "stopped climbing at {}", more.last().unwrap());
+        assert!(way.iter().chain(&more).all(|p| p.x < 5.0), "into the wall");
+        // On the wall, D: along it to the camera's right (+z), still on it.
+        let d = Pilot { input: MoveInput { dir: Vec2::X, ..default() }, ..w };
+        let before = c.head_point();
+        drive(&mut c, &mut world, &d, 0.8);
+        let after = c.head_point();
+        // (It turns over a moment, so it's up a little further first.)
+        assert!(after.z > before.z + 1.5 && (after.y - before.y).abs() < 1.0 && c.up.x < -0.9, "D went from {before} to {after}");
+        // Looking well down at it, W: down it.
+        let down = Pilot { pitch: -0.9, ..w };
+        drive(&mut c, &mut world, &down, 0.6);
+        assert!(c.head_point().y < after.y - 1.0, "didn't come down: {}", c.head_point());
+    }
+
+    #[test]
+    fn driven_centipedes_go_the_way_the_camera_faces_on_the_ceiling_and_leap() {
+        // On the ceiling, the camera level facing +z: W goes that way.
+        let mut world = room(3.0);
+        let w = Pilot { input: MoveInput { dir: Vec2::Y, ..default() }, yaw: PI, ..default() };
+        let mut c = crawler_at(Vec3::new(0.0, 3.0 - SEGMENT, -2.0), Vec3::NEG_Y, Vec3::Z);
+        drive(&mut c, &mut world, &w, 0.6);
+        let h = c.head_point();
+        assert!(h.z > -0.5 && c.up.y < -0.9 && (h.y - (3.0 - SEGMENT)).abs() < 0.1, "on the ceiling at {h}, up {}", c.up);
+        // Space there: it drops, and lands on the floor.
+        let jump = Pilot { input: MoveInput { jump: true, ..default() }, ..w };
+        drive(&mut c, &mut world, &jump, DT);
+        assert!(c.falling, "didn't let go");
+        drive(&mut c, &mut world, &Pilot { input: MoveInput::default(), ..w }, 1.0);
+        assert!(!c.falling && c.up.y > 0.9 && c.head_point().y < 0.5, "came down at {}, up {}", c.head_point(), c.up);
+        // On the floor: up and along, and down again further on.
+        let start = c.head_point();
+        drive(&mut c, &mut world, &jump, DT);
+        let way = drive(&mut c, &mut world, &Pilot { input: MoveInput::default(), ..w }, 1.0);
+        let top = way.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+        let end = c.head_point();
+        assert!(top > start.y + 0.8 && !c.falling && end.y < 0.5 && end.distance(start) > 1.0, "leapt from {start} to {end}, as high as {top}");
     }
 
     #[test]

@@ -169,7 +169,10 @@ fn follow(
     let Some(c) = possession.creature.and_then(|e| creatures.get(e).ok()) else { return };
     let b = &c.brain;
     let size = b.species.size();
-    let pivot = b.eye() + Vec3::Y * (0.3 + size * 0.15);
+    // (Off what a centipede's on, whichever way up that is: under a
+    // ceiling, below it.)
+    let up = if b.species == Species::Centipede { b.up } else { Vec3::Y };
+    let pivot = b.eye() + up * (0.3 + size * 0.15);
     let look = player.look_rotation();
     let room = player::boom(&mut world, pivot, look, 2.5 + size * 1.2);
     let ease = 1.0 - (-6.0 * time.delta_secs()).exp();
