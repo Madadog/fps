@@ -261,6 +261,78 @@ impl Spawnable {
     }
 }
 
+/// The spawn menu's pages: what's on each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SpawnPage {
+    #[default]
+    Creatures,
+    Wildlife,
+    Vehicles,
+    Weapons,
+    Supplies,
+    Props,
+    Joints,
+    Tools,
+}
+
+impl SpawnPage {
+    pub const ALL: [SpawnPage; 8] = [
+        SpawnPage::Creatures,
+        SpawnPage::Wildlife,
+        SpawnPage::Vehicles,
+        SpawnPage::Weapons,
+        SpawnPage::Supplies,
+        SpawnPage::Props,
+        SpawnPage::Joints,
+        SpawnPage::Tools,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SpawnPage::Creatures => "Creatures",
+            SpawnPage::Wildlife => "Wildlife",
+            SpawnPage::Vehicles => "Vehicles",
+            SpawnPage::Weapons => "Weapons",
+            SpawnPage::Supplies => "Supplies",
+            SpawnPage::Props => "Props",
+            SpawnPage::Joints => "Joints",
+            SpawnPage::Tools => "Tools",
+        }
+    }
+
+    /// The one named `name` (by its start, any case), or `physics` for the
+    /// props.
+    pub fn named(name: &str) -> Option<SpawnPage> {
+        let name = name.to_lowercase();
+        if name == "physics" {
+            return Some(SpawnPage::Props);
+        }
+        SpawnPage::ALL.into_iter().find(|p| !name.is_empty() && p.name().to_lowercase().starts_with(&name))
+    }
+
+    /// Which page `kind` is on.
+    pub fn of(kind: Spawnable) -> SpawnPage {
+        match kind {
+            Spawnable::Creature(s) if s.fights() => SpawnPage::Creatures,
+            Spawnable::Creature(_) => SpawnPage::Wildlife,
+            Spawnable::Vehicle(_) => SpawnPage::Vehicles,
+            Spawnable::Loot(Loot::Weapon(_)) => SpawnPage::Weapons,
+            Spawnable::Loot(_) => SpawnPage::Supplies,
+            Spawnable::Cube | Spawnable::Prop(_) => SpawnPage::Props,
+            Spawnable::Joint(_) | Spawnable::Unjoin => SpawnPage::Joints,
+            Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => SpawnPage::Tools,
+        }
+    }
+
+    /// What's on it, in order.
+    pub fn items(self) -> Vec<Spawnable> {
+        Spawnable::ALL.into_iter().filter(|k| SpawnPage::of(*k) == self).collect()
+    }
+}
+
+/// The spawn menu remembers this many of the last things picked.
+pub const RECENT: usize = 6;
+
 #[derive(Resource)]
 pub struct SpawnSettings {
     /// What right click spawns.
@@ -285,8 +357,11 @@ pub struct SpawnSettings {
     /// the way out of it there, in its own frame).
     pub joints: JointSettings,
     pub first: Option<(Entity, Vec3, Vec3)>,
-    /// The menu shows the physics tools.
-    pub physics_page: bool,
+    /// The menu's page; what's typed to find something by name (across
+    /// all the pages); the last few picked, latest first.
+    pub page: SpawnPage,
+    pub filter: String,
+    pub recent: Vec<Spawnable>,
     /// Spawn this now (set by the menu).
     pub request: Option<Spawnable>,
     /// Remove everything spawned (set by the menu).
@@ -318,7 +393,9 @@ impl Default for SpawnSettings {
             long: 1.0,
             joints: JointSettings::default(),
             first: None,
-            physics_page: false,
+            page: SpawnPage::default(),
+            filter: String::new(),
+            recent: Vec::new(),
             request: None,
             clear: false,
             history: Vec::new(),
@@ -331,6 +408,28 @@ impl Default for SpawnSettings {
 }
 
 impl SpawnSettings {
+    /// What the menu shows to pick from: those whose names have what's
+    /// typed in them, from every page; else the page's.
+    pub fn shown(&self) -> Vec<Spawnable> {
+        let typed = self.filter.trim().to_lowercase();
+        if typed.is_empty() {
+            return self.page.items();
+        }
+        Spawnable::ALL.into_iter().filter(|k| k.name().to_lowercase().contains(&typed)).collect()
+    }
+
+    /// `kind` picked (from the menu, or a key): what right click does from
+    /// now on (and spawned now, unless it's a tool); first among the recent.
+    pub fn pick(&mut self, kind: Spawnable) {
+        self.chosen = kind;
+        if !kind.tool() {
+            self.request = Some(kind);
+        }
+        self.recent.retain(|k| *k != kind);
+        self.recent.insert(0, kind);
+        self.recent.truncate(RECENT);
+    }
+
     /// The shape `kind` comes in (a crate, or one of the physics tools').
     pub fn shape(&self, kind: Spawnable) -> Shape {
         let (r, long) = (self.radius, self.long);
@@ -405,7 +504,8 @@ fn keys(
     if keys.just_pressed(KeyCode::KeyZ) && player.seat.is_none() {
         settings.undo = true;
     }
-    // (The first nine; the rest are picked from the menu.)
+    // (The first nine of those the menu shows; the rest are picked with the
+    // mouse.)
     let digits = [
         KeyCode::Digit1,
         KeyCode::Digit2,
@@ -418,10 +518,9 @@ fn keys(
         KeyCode::Digit9,
     ];
     if game.spawn_menu {
-        for (key, kind) in digits.into_iter().zip(Spawnable::ALL) {
+        for (key, kind) in digits.into_iter().zip(settings.shown()) {
             if keys.just_pressed(key) {
-                settings.chosen = kind;
-                settings.request = Some(kind);
+                settings.pick(kind);
             }
         }
     }
@@ -882,6 +981,36 @@ fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_shows_a_page_or_what_is_typed_and_keeps_the_last_picked() {
+        // Every one on just one page, in order.
+        for kind in Spawnable::ALL {
+            assert_eq!(SpawnPage::ALL.iter().filter(|p| p.items().contains(&kind)).count(), 1, "{kind:?}");
+        }
+        assert_eq!(SpawnPage::Tools.items(), [Spawnable::Possess, Spawnable::Grapple, Spawnable::Blink]);
+        assert_eq!([SpawnPage::named("physics"), SpawnPage::named("WILD"), SpawnPage::named("x")], [Some(SpawnPage::Props), Some(SpawnPage::Wildlife), None]);
+        let mut s = SpawnSettings { page: SpawnPage::Vehicles, ..default() };
+        assert_eq!(s.shown(), SpawnPage::Vehicles.items());
+        // Typed: from every page, by any part of the name.
+        s.filter = "ra".to_string();
+        let names: Vec<&str> = s.shown().iter().map(|k| k.name()).collect();
+        assert!(names.contains(&"Ramp") && names.contains(&"Grapple") && names.contains(&"Rail"), "{names:?}");
+        // The last six picked, latest first, none twice; a tool isn't spawned.
+        for kind in Spawnable::ALL.into_iter().take(8) {
+            s.pick(kind);
+        }
+        s.pick(Spawnable::ALL[5]);
+        assert_eq!(s.recent.len(), RECENT);
+        assert_eq!(&s.recent[..3], &[Spawnable::ALL[5], Spawnable::ALL[7], Spawnable::ALL[6]]);
+        s.request = None;
+        s.pick(Spawnable::Grapple);
+        assert!(s.chosen == Spawnable::Grapple && s.request.is_none());
+        // The main menu's pages by name.
+        use crate::MenuTab;
+        assert_eq!([MenuTab::named("sky"), MenuTab::named("Sky and light"), MenuTab::named("settings"), MenuTab::named("")], [Some(MenuTab::Sky), Some(MenuTab::Sky), Some(MenuTab::Player), None]);
+        assert!(MenuTab::ALL.iter().all(|t| MenuTab::named(t.name()) == Some(*t)));
+    }
 
     #[test]
     fn several_go_on_a_grid_nearest_first() {

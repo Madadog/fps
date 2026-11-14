@@ -43,7 +43,14 @@
 //!   (the left and right mouse buttons; Middle is the middle one), wheel
 //!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open),
-//!   tab (settings: the menu's settings page)
+//!   tab (a page of the menu by the start of its name: world, player,
+//!   mobility, weapons, creatures, vehicles, camera, sky, effects,
+//!   controls; settings is player; all: a page every 20 frames from frame
+//!   80, in that order), page (a page of the spawn menu by the start of its
+//!   name: creatures, wildlife, vehicles, weapons, supplies, props (or
+//!   physics), joints, tools; all: one every 20 frames from frame 80;
+//!   otherwise that of what spawn= picked), filter (typed in the spawn
+//!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
 //!   surf, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
@@ -85,7 +92,7 @@ use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, TerrainStyle};
 use crate::physics::Stuff;
 use crate::pickups::Loot;
-use crate::spawn::{SpawnSettings, Spawnable};
+use crate::spawn::{SpawnPage, SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving, Vehicle, VehicleAssets};
 use crate::{Category, CurrentWorld, GameState, MazeSettings, MenuTab, PlayerSettings};
 
@@ -183,6 +190,9 @@ fn apply_preset(
     if let Some(v) = shot.get("carry") {
         spawn.weapon = Weapon::named(v).unwrap_or(Weapon::Empty);
     }
+    if let Some(v) = shot.get("filter") {
+        spawn.filter = v.to_string();
+    }
     if let Some(n) = shot.num("segments") {
         spawn.length = n as usize;
     }
@@ -204,7 +214,8 @@ fn apply_preset(
     if let Some(n) = shot.num("long") {
         spawn.long = n;
     }
-    spawn.physics_page = shot.get("page") == Some("physics");
+    // (The page of what's picked, unless one's asked for.)
+    spawn.page = shot.get("page").and_then(SpawnPage::named).unwrap_or(SpawnPage::of(spawn.chosen));
     if let Some(v) = shot.get("gun") {
         player_settings.weapon = if v == "1" { Weapon::Gun } else { Weapon::Empty };
     }
@@ -392,8 +403,8 @@ fn apply_preset(
         _ => MoveMode::Walk,
     };
     game.menu_open = shot.get("menu") == Some("1");
-    if shot.get("tab") == Some("settings") {
-        game.menu_tab = MenuTab::Settings;
+    if let Some(tab) = shot.get("tab").and_then(MenuTab::named) {
+        game.menu_tab = tab;
     }
     shot.menu = game.menu_open;
 }
@@ -582,13 +593,21 @@ fn shoot(
     (cube_assets, vehicle_assets): (Option<Res<PropAssets>>, Option<Res<VehicleAssets>>),
     (mut props, mut meshes): (ResMut<Props>, ResMut<Assets<Mesh>>),
     mut rng: ResMut<CreatureRng>,
-    (spawn, driving): (Res<SpawnSettings>, Res<Driving>),
+    (mut spawn, driving): (ResMut<SpawnSettings>, Res<Driving>),
     creatures: Query<&Creature>,
     mut exit: MessageWriter<AppExit>,
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
     game.menu_open = shot.menu || game.error.is_some();
     shot.frame += 1;
+    // tab=all, page=all: through the pages, one every 20 frames.
+    let turn = (shot.frame.saturating_sub(80) / 20) as usize;
+    if shot.get("tab") == Some("all") {
+        game.menu_tab = MenuTab::ALL[turn.min(MenuTab::ALL.len() - 1)];
+    }
+    if shot.get("page") == Some("all") {
+        spawn.page = SpawnPage::ALL[turn.min(SpawnPage::ALL.len() - 1)];
+    }
     if shot.frame == 2
         && let Some(current) = &current
     {

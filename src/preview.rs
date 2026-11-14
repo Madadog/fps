@@ -76,7 +76,7 @@ fn redraw(time: Res<Time>, game: Res<GameState>, settings: Res<MazeSettings>, mu
             }
         }
     }
-    if !game.menu_open || game.menu_tab != MenuTab::Generation {
+    if !game.menu_open || game.menu_tab != MenuTab::World {
         return;
     }
     if preview.settings.as_ref() != Some(&*settings) {

@@ -16,9 +16,8 @@ use crate::gravity::Grip;
 use crate::hands::Hands;
 use crate::possess::Possession;
 use crate::preview::MapPreview;
-use crate::pickups::Loot;
-use crate::physics::Stuff;
-use crate::spawn::{SpawnSettings, Spawnable};
+use crate::physics::{Joint, Stuff};
+use crate::spawn::{SpawnPage, SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
 
@@ -82,10 +81,7 @@ pub fn ui(
     if game.menu_open {
         let third_person = &mut player.third_person;
         let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person };
-        let beside = menu(ctx, s, &mut game, current.as_deref(), &mut exit);
-        if game.menu_open && game.menu_tab == MenuTab::Generation {
-            map_preview(ctx, &mut preview, beside);
-        }
+        menu(ctx, s, &mut game, current.as_deref(), &mut exit, &mut preview);
     }
     if game.win_dialog {
         win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat);
@@ -227,39 +223,22 @@ fn gravity_hud(ctx: &egui::Context, holding: bool) {
 }
 
 /// Beside the menu: a map of the world it would generate.
-fn map_preview(ctx: &egui::Context, preview: &mut MapPreview, menu: Option<egui::Rect>) {
+fn map_preview(ui: &mut egui::Ui, preview: &mut MapPreview) {
     if let Some(image) = preview.fresh.take() {
-        preview.texture = Some(ctx.load_texture("map preview", image, egui::TextureOptions::NEAREST));
+        preview.texture = Some(ui.ctx().load_texture("map preview", image, egui::TextureOptions::NEAREST));
     }
-    // To the right of the menu, if there's room; else to its left, or in
-    // the corner.
-    let screen = ctx.content_rect();
-    let menu = menu.unwrap_or(egui::Rect::from_center_size(screen.center(), egui::vec2(450.0, 400.0)));
-    let at = if menu.right() + 280.0 < screen.right() {
-        egui::pos2(menu.right() + 12.0, menu.top())
-    } else if menu.left() - 280.0 > screen.left() {
-        egui::pos2(menu.left() - 272.0, menu.top())
-    } else {
-        egui::pos2(10.0, 10.0)
-    };
-    egui::Window::new("Preview")
-        .fixed_pos(at)
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
-            ui.set_width(240.0);
-            match &preview.texture {
-                Some(texture) => {
-                    ui.add(egui::Image::new((texture.id(), egui::vec2(240.0, 240.0))));
-                }
-                None => {
-                    ui.allocate_space(egui::vec2(240.0, 240.0));
-                }
-            }
-            let busy = if preview.busy { "drawing… " } else { "" };
-            ui.label(egui::RichText::new(format!("{busy}{}", preview.caption)).small());
-            ui.label(egui::RichText::new("From above: green the start, gold the goal").small().weak());
-        });
+    ui.label(egui::RichText::new("Preview").strong());
+    match &preview.texture {
+        Some(texture) => {
+            ui.add(egui::Image::new((texture.id(), egui::vec2(240.0, 240.0))));
+        }
+        None => {
+            ui.allocate_space(egui::vec2(240.0, 240.0));
+        }
+    }
+    let busy = if preview.busy { "drawing… " } else { "" };
+    ui.label(egui::RichText::new(format!("{busy}{}", preview.caption)).small());
+    ui.label(egui::RichText::new("From above: green the start, gold the goal").small().weak());
 }
 
 /// Driving a creature: which, and how; or why taking one over didn't work.
@@ -473,20 +452,7 @@ fn hud(
                 }
                 if game.show_help {
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "WASD move · mouse look · Shift sprint\n\
-                             Space jump / up · Ctrl crouch · C walk slowly · Ctrl or C down (fly, swimming)\n\
-                             Surfboard on: Ctrl rides it · Dash on: jump twice · Hang glider on: G opens / folds it\n\
-                             F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs · I flashlight\n\
-                             1 empty hands · 2-9, 0, -, =, backspace or scroll: weapons carried · R reload · Y drop it · left click shoot / throw / swing / draw\n\
-                             right click: ride the javelin, call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool\n\
-                             Q spawn menu · Z undo spawn / joint · E pick up / put down, get in / out of a vehicle · P drive a creature\n\
-                             M 3D models · F5 new world · Esc menu · F1 hide help",
-                        )
-                        .color(egui::Color32::from_gray(200))
-                        .small(),
-                    );
+                    ui.label(egui::RichText::new(help_text()).color(egui::Color32::from_gray(200)).small());
                 }
             });
         });
@@ -512,75 +478,84 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     response
 }
 
-/// Pick something to put where the crosshair points, and for creatures,
-/// whose side they're on and what they carry; or, on the physics page, a
-/// shape (of what size and stuff) or a joint.
+/// Pick something to put where the crosshair points: a page of it at a
+/// time (or whatever's named like what's typed in the box, from every
+/// page), the last few picked to hand; and below, only the options that go
+/// with what's picked (or what the pointer's over).
 fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) {
     egui::Window::new("Spawn")
         .anchor(egui::Align2::RIGHT_CENTER, [-16.0, 0.0])
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
-            ui.set_width(300.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut s.physics_page, false, "Spawn");
-                ui.selectable_value(&mut s.physics_page, true, "Physics");
+            ui.set_width(SPAWN_WIDTH);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for page in SpawnPage::ALL {
+                    let on = s.page == page && s.filter.trim().is_empty();
+                    if ui.add(egui::Button::new(page.name()).selected(on).min_size([0.0, 24.0].into())).clicked() {
+                        (s.page, s.filter) = (page, String::new());
+                    }
+                }
             });
-            ui.label(egui::RichText::new("Click to put it where the crosshair points.").small().weak());
-            // Three to a row, under what they are; the first nine have keys.
-            // Tools are only picked: right click uses them.
-            let mut pick = |ui: &mut egui::Ui, title: &str, kinds: &[Spawnable]| {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(title).small().strong());
-                egui::Grid::new(title).num_columns(3).spacing([4.0, 4.0]).show(ui, |ui| {
-                    for (n, kind) in kinds.iter().enumerate() {
-                        let key = kind.index() + 1;
-                        let name = if key <= 9 { format!("{key} {}", kind.name()) } else { kind.name().to_string() };
-                        let button = ui.add_sized([96.0, 24.0], egui::Button::new(name).selected(s.chosen == *kind));
+            ui.horizontal(|ui| {
+                let find = egui::TextEdit::singleline(&mut s.filter).hint_text("Find by name").desired_width(150.0);
+                ui.add(find);
+                if !s.recent.is_empty() {
+                    ui.label(egui::RichText::new("Recent").small().weak());
+                    for kind in s.recent.clone() {
+                        let button = ui.add(egui::Button::new(egui::RichText::new(kind.name()).small()).selected(s.chosen == kind));
+                        if button.hovered() {
+                            s.hover = Some(kind);
+                        }
+                        if button.clicked() {
+                            s.pick(kind);
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            // Four to a row; the first nine have keys. (Tools are only
+            // picked: right click uses them.)
+            let shown = s.shown();
+            let rows = shown.len().div_ceil(4).max(SPAWN_ROWS);
+            let height = rows as f32 * 28.0;
+            ui.allocate_ui(egui::vec2(SPAWN_WIDTH, height), |ui| {
+                ui.set_min_height(height);
+                egui::Grid::new("spawn_grid").num_columns(4).spacing([4.0, 4.0]).show(ui, |ui| {
+                    for (n, kind) in shown.iter().enumerate() {
+                        let name = if n < 9 { format!("{} {}", n + 1, kind.name()) } else { kind.name().to_string() };
+                        let button = ui.add_sized([(SPAWN_WIDTH - 12.0) / 4.0, 24.0], egui::Button::new(name).selected(s.chosen == *kind));
                         let button = button.on_hover_text(kind.about());
                         if button.hovered() {
                             s.hover = Some(*kind);
                         }
                         if button.clicked() {
-                            s.chosen = *kind;
-                            if !kind.tool() {
-                                s.request = Some(*kind);
-                            }
+                            s.pick(*kind);
                         }
-                        if n % 3 == 2 {
+                        if n % 4 == 3 {
                             ui.end_row();
                         }
                     }
+                    if shown.is_empty() {
+                        ui.label(egui::RichText::new("Nothing by that name").weak());
+                    }
                 });
-            };
-            let of = |keep: fn(&Spawnable) -> bool| Spawnable::ALL.into_iter().filter(keep).collect::<Vec<_>>();
-            if s.physics_page {
-                pick(ui, "Shapes", &of(|k| matches!(k, Spawnable::Prop(_) | Spawnable::Cube)));
-                pick(ui, "Joints (pick one, then right click two things)", &of(|k| matches!(k, Spawnable::Joint(_) | Spawnable::Unjoin)));
-            } else {
-                pick(ui, "Things", &[Spawnable::Cube]);
-                pick(ui, "Creatures", &of(|k| k.species().is_some_and(|s| s.fights())));
-                pick(ui, "Wildlife", &of(|k| k.species().is_some_and(|s| !s.fights())));
-                pick(ui, "Vehicles", &of(|k| k.vehicle().is_some()));
-                pick(ui, "Weapons", &of(|k| matches!(k.loot(), Some(Loot::Weapon(_)))));
-                pick(ui, "Ammunition and health", &of(|k| k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_)))));
-                pick(ui, "Tools (pick one, then right click)", &[Spawnable::Possess, Spawnable::Grapple, Spawnable::Blink]);
-            }
-            ui.add_space(4.0);
+            });
             let shown = s.hover.unwrap_or(s.chosen);
-            // Room for three lines, however many this one takes: the window
+            // Room for two lines, however many this one takes: the window
             // keeps its height as the pointer goes over the buttons.
-            let room = egui::vec2(ui.available_width(), 3.0 * ui.text_style_height(&egui::TextStyle::Small));
+            let room = egui::vec2(ui.available_width(), 2.0 * ui.text_style_height(&egui::TextStyle::Small));
             ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_min_height(room.y);
                 ui.label(egui::RichText::new(format!("{}: {}", shown.name(), shown.about())).small());
             });
             ui.separator();
-            if s.physics_page {
-                physics_options(ui, s, shown);
-            } else {
-                spawn_options(ui, s);
-            }
+            let room = egui::vec2(ui.available_width(), SPAWN_OPTIONS);
+            ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_height(room.y);
+                spawn_options(ui, s, shown);
+            });
             if let Some((note, _)) = &s.note {
                 ui.colored_label(egui::Color32::from_rgb(255, 130, 110), note);
             }
@@ -597,123 +572,144 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                     game.spawn_menu = false;
                 }
             });
-            let repeat = "Right click while playing spawns another of the last one picked; hold it to keep spawning.";
-            ui.label(egui::RichText::new(repeat).small().weak());
+            let hint = "Click (or 1-9) to put it where the crosshair points; then right click spawns another (hold it to keep on).";
+            ui.label(egui::RichText::new(hint).small().weak());
         });
 }
 
-/// How many, how big a crate, and the creatures' side and weapon.
-fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings) {
+/// The spawn menu's width, the rows of buttons it always has room for, and
+/// how high its options are at least.
+const SPAWN_WIDTH: f32 = 520.0;
+const SPAWN_ROWS: usize = 4;
+const SPAWN_OPTIONS: f32 = 150.0;
+
+/// The options that go with `kind`: how many always; a crate's size; a
+/// centipede's segments; a creature's side, and what it carries if it
+/// carries anything; a shape's stuff and the sizes it uses; a joint's own.
+fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
+    let mut note = None;
     egui::Grid::new("spawn_options").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("How many");
-        ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
-        ui.end_row();
-        ui.label("Cube size");
-        ui.horizontal(|ui| {
-            ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
-            ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
-        });
-        ui.end_row();
-        ui.label("Segments");
-        ui.add(egui::Slider::new(&mut s.length, 1..=30).text("of a centipede"));
-        ui.end_row();
-        ui.label("Side");
-        ui.horizontal(|ui| {
-            for side in Side::ALL {
-                let tip = match side {
-                    Side::Enemy => "Goes after you and your allies",
-                    Side::Ally => "Goes after the enemies, and keeps near you when there are none about",
-                    _ => "In a colour of its own: goes after anyone, you, enemies, allies and the rest",
-                };
-                ui.selectable_value(&mut s.side, side, side.name()).on_hover_text(tip);
+        if !kind.tool() {
+            row(ui, "How many", |ui| {
+                ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
+            });
+        }
+        match kind {
+            Spawnable::Cube => {
+                row(ui, "Size", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut s.cube_size, 0.25..=3.0).suffix(" m").fixed_decimals(2));
+                        ui.label(egui::RichText::new(format!("{:.0} kg", DENSITY * s.cube_size.powi(3))).weak());
+                    });
+                });
             }
-        });
-        ui.end_row();
-        ui.label("Carrying");
-        egui::ComboBox::from_id_salt("carrying").selected_text(if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() }).show_ui(
-            ui,
-            |ui| {
-                for w in Weapon::ALL.into_iter().filter(|w| *w != Weapon::Gravity) {
-                    ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
+            Spawnable::Creature(species) => {
+                if species == Species::Centipede {
+                    row(ui, "Segments", |ui| {
+                        ui.add(egui::Slider::new(&mut s.length, 1..=30).text("long"));
+                    });
                 }
-            },
-        );
-        ui.end_row();
-    });
-    ui.label(
-        egui::RichText::new(
-            "Walkers, flies and ghosts carry it, and keep their distance to shoot or throw, or swing a sword or a \
-             hammer up close (ghosts carry energy balls if nothing's picked); the rest fight as they're made. \
-             Wildlife is on nobody's side.",
-        )
-        .small()
-        .weak(),
-    );
-}
-
-/// The shapes' stuff and sizes, and how joints are made.
-fn physics_options(ui: &mut egui::Ui, s: &mut SpawnSettings, shown: Spawnable) {
-    egui::Grid::new("physics_options").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("How many");
-        ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
-        ui.end_row();
-        ui.label("Made of");
-        ui.horizontal_wrapped(|ui| {
-            for stuff in Stuff::ALL {
-                let tip = format!("{:.0} kg/m³, grip {:.2}, bounce {:.2}", stuff.density(), stuff.friction(), stuff.bounce());
-                ui.selectable_value(&mut s.stuff, stuff, stuff.name()).on_hover_text(tip);
+                if species.fights() {
+                    row(ui, "Side", |ui| {
+                        ui.horizontal(|ui| {
+                            for side in Side::ALL {
+                                let tip = match side {
+                                    Side::Enemy => "Goes after you and your allies",
+                                    Side::Ally => "Goes after the enemies, and keeps near you when there are none about",
+                                    _ => "In a colour of its own: goes after anyone, you, enemies, allies and the rest",
+                                };
+                                ui.selectable_value(&mut s.side, side, side.name()).on_hover_text(tip);
+                            }
+                        });
+                    });
+                } else {
+                    note = Some("Wildlife is on nobody's side.");
+                }
+                if matches!(species, Species::Walker | Species::Fly | Species::Ghost) {
+                    row(ui, "Carrying", |ui| {
+                        let shown = if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() };
+                        egui::ComboBox::from_id_salt("carrying").selected_text(shown).show_ui(ui, |ui| {
+                            for w in Weapon::ALL.into_iter().filter(|w| *w != Weapon::Gravity) {
+                                ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
+                            }
+                        });
+                    });
+                    note = Some("They keep their distance to shoot or throw what they carry, or swing a sword or a hammer up close (ghosts carry energy balls if nothing's picked).");
+                }
             }
-        });
-        ui.end_row();
-        ui.label("Box, ramp");
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 52.0;
-            for (k, axis) in ["w", "h", "l"].iter().enumerate() {
-                ui.add(egui::Slider::new(&mut s.size[k], 0.05..=8.0).prefix(*axis).fixed_decimals(2).logarithmic(true));
+            Spawnable::Prop(shape) => {
+                row(ui, "Made of", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for stuff in Stuff::ALL {
+                            let tip = format!("{:.0} kg/m³, grip {:.2}, bounce {:.2}", stuff.density(), stuff.friction(), stuff.bounce());
+                            ui.selectable_value(&mut s.stuff, stuff, stuff.name()).on_hover_text(tip);
+                        }
+                    });
+                });
+                use crate::spawn::PropKind;
+                if matches!(shape, PropKind::Box | PropKind::Ramp) {
+                    row(ui, "Size", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 70.0;
+                            for (k, axis) in ["w", "h", "l"].iter().enumerate() {
+                                ui.add(egui::Slider::new(&mut s.size[k], 0.05..=8.0).prefix(*axis).fixed_decimals(2).logarithmic(true));
+                            }
+                        });
+                    });
+                }
+                if matches!(shape, PropKind::Ball | PropKind::Capsule | PropKind::Cylinder | PropKind::Cone | PropKind::Wheel) {
+                    row(ui, "Radius", |ui| {
+                        ui.add(egui::Slider::new(&mut s.radius, 0.05..=4.0).suffix(" m").logarithmic(true));
+                    });
+                }
+                if matches!(shape, PropKind::Capsule | PropKind::Cylinder | PropKind::Cone | PropKind::Plank) {
+                    row(ui, "Length", |ui| {
+                        ui.add(egui::Slider::new(&mut s.long, 0.1..=12.0).suffix(" m").logarithmic(true));
+                    });
+                }
+                let weight = s.shape(kind).volume() * s.stuff(kind).density();
+                row(ui, "", |ui| {
+                    ui.label(egui::RichText::new(format!("{:.1} kg", weight)).weak());
+                });
             }
-        });
-        ui.end_row();
-        ui.label("Radius");
-        ui.add(egui::Slider::new(&mut s.radius, 0.05..=4.0).suffix(" m").text("balls, wheels, ...").logarithmic(true));
-        ui.end_row();
-        ui.label("Length");
-        ui.add(egui::Slider::new(&mut s.long, 0.1..=12.0).suffix(" m").text("capsules, cylinders, cones, planks").logarithmic(true));
-        ui.end_row();
-        // (The row stays, empty for a tool, so the window keeps its height.)
-        let weight = (!shown.tool()).then(|| format!("{}: {:.1} kg", shown.name(), s.shape(shown).volume() * s.stuff(shown).density()));
-        ui.label("");
-        ui.label(egui::RichText::new(weight.unwrap_or_default()).weak());
-        ui.end_row();
-        let j = &mut s.joints;
-        ui.label("Motor");
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 90.0;
-            ui.add(egui::Slider::new(&mut j.motor_speed, -30.0..=30.0).suffix(" rad/s"));
-            ui.add(egui::Slider::new(&mut j.motor_force, 10.0..=100_000.0).suffix(" N·m").logarithmic(true));
-        });
-        ui.end_row();
-        ui.label("Spring");
-        ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 90.0;
-            ui.add(egui::Slider::new(&mut j.stiffness, 1.0..=50_000.0).suffix(" N/m").logarithmic(true));
-            ui.add(egui::Slider::new(&mut j.damping, 0.0..=2000.0).suffix(" N·s/m"));
-        });
-        ui.end_row();
-        ui.label("Slider");
-        ui.add(egui::Slider::new(&mut j.slide, 0.05..=20.0).suffix(" m").text("either way").logarithmic(true));
-        ui.end_row();
+            Spawnable::Joint(joint) => {
+                let j = &mut s.joints;
+                match joint {
+                    Joint::Motor => {
+                        row(ui, "Speed", |ui| {
+                            ui.add(egui::Slider::new(&mut j.motor_speed, -30.0..=30.0).suffix(" rad/s"));
+                        });
+                        row(ui, "Force", |ui| {
+                            ui.add(egui::Slider::new(&mut j.motor_force, 10.0..=100_000.0).suffix(" N·m").logarithmic(true));
+                        });
+                    }
+                    Joint::Spring => {
+                        row(ui, "Stiffness", |ui| {
+                            ui.add(egui::Slider::new(&mut j.stiffness, 1.0..=50_000.0).suffix(" N/m").logarithmic(true));
+                        });
+                        row(ui, "Damping", |ui| {
+                            ui.add(egui::Slider::new(&mut j.damping, 0.0..=2000.0).suffix(" N·s/m"));
+                        });
+                    }
+                    Joint::Slider => {
+                        row(ui, "Travel", |ui| {
+                            ui.add(egui::Slider::new(&mut j.slide, 0.05..=20.0).suffix(" m").text("either way").logarithmic(true));
+                        });
+                    }
+                    _ => {}
+                }
+                note = Some(
+                    "Pick it, close the menu, right click the first thing, then the second (or a wall or the floor, to hold \
+                     it to the world). Hinges, motors and ball joints put the first against the second, face to face.",
+                );
+            }
+            Spawnable::Unjoin => note = Some("Right click a thing to take off every joint holding it."),
+            _ => {}
+        }
     });
-    ui.label(
-        egui::RichText::new(
-            "Joints: pick one, close the menu, right click the first thing, then right click the second, or a \
-             wall or the floor to hold it to the world. Hinges, motors and ball joints put the first against \
-             the second, face to face (click a wheel's face, then the side of what it turns on); welds, sliders, \
-             ropes and springs keep them where they are. Unjoin takes off every joint on what you right click. \
-             Right click needs something in hand that doesn't use it (not the gravity gun).",
-        )
-        .small()
-        .weak(),
-    );
+    if let Some(note) = note {
+        ui.label(egui::RichText::new(note).small().weak());
+    }
 }
 
 fn crosshair(ctx: &egui::Context) {
@@ -723,45 +719,154 @@ fn crosshair(ctx: &egui::Context) {
     painter.circle_filled(c, 1.8, egui::Color32::from_white_alpha(220));
 }
 
-/// The menu; where it is on the screen.
+/// The keys, in groups: each group a line of the help on the screen, and a
+/// part of the menu's Controls page.
+const CONTROLS: &[(&str, &[(&str, &str)])] = &[
+    ("Moving", &[("WASD", "move"), ("mouse", "look"), ("Shift", "sprint")]),
+    ("", &[("Space", "jump / up"), ("Ctrl", "crouch"), ("C", "walk slowly"), ("Ctrl or C", "down (flying, swimming)")]),
+    ("", &[("Ctrl", "rides the surfboard (when it's on)"), ("jump twice", "dash (when it's on)"), ("G", "opens / folds the hang glider (when it's on)")]),
+    (
+        "Ways of going about",
+        &[
+            ("F", "fly"),
+            ("N", "noclip"),
+            ("V", "third person"),
+            ("L", "free camera"),
+            ("K", "pause the simulation"),
+            ("H", "path to goal"),
+            ("B", "breadcrumbs"),
+            ("I", "flashlight"),
+        ],
+    ),
+    (
+        "Weapons",
+        &[
+            ("1", "empty hands"),
+            ("2-9, 0, -, =, Backspace, scroll", "weapons carried"),
+            ("R", "reload"),
+            ("Y", "drop the one in hand"),
+            ("left click", "shoot / throw / swing / draw"),
+        ],
+    ),
+    ("", &[("right click", "ride the javelin, call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool")]),
+    (
+        "Things",
+        &[("Q", "spawn menu"), ("Z", "undo spawn / joint"), ("E", "pick up / put down, get in / out of a vehicle"), ("P", "drive a creature")],
+    ),
+    ("", &[("M", "3D models"), ("F5", "new world"), ("Esc", "menu"), ("F1", "hide help")]),
+];
+
+/// The help on the screen: a line for each group of [`CONTROLS`].
+fn help_text() -> String {
+    CONTROLS
+        .iter()
+        .map(|(_, keys)| keys.iter().map(|(k, what)| format!("{k} {what}")).collect::<Vec<_>>().join(" · "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The keys, two columns: the key, what it does.
+fn controls_page(ui: &mut egui::Ui) {
+    let gold = egui::Color32::from_rgb(255, 215, 119);
+    for (title, keys) in CONTROLS {
+        if !title.is_empty() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(*title).strong());
+        }
+        for (key, what) in keys.iter() {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(KEY_COLUMN, 18.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                    ui.set_width(KEY_COLUMN);
+                    ui.label(egui::RichText::new(*key).monospace().color(gold));
+                });
+                ui.add(egui::Label::new(*what).wrap());
+            });
+        }
+    }
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("Driving a vehicle, a creature, or flying the free camera, their own keys show at the bottom of the screen.")
+            .small()
+            .weak(),
+    );
+}
+
+/// The menu.
 fn menu(
     ctx: &egui::Context,
     settings: Settings,
     game: &mut GameState,
     current: Option<&CurrentWorld>,
     exit: &mut MessageWriter<AppExit>,
-) -> Option<egui::Rect> {
+    preview: &mut MapPreview,
+) {
     let Settings { maze: s, player: p, enemies: e, third_person } = settings;
-    // A long settings page scrolls rather than running off the screen.
-    let room = (ctx.content_rect().height() - 230.0).max(160.0);
+    // As big as fits: pages down the side, the page beside them (scrolling
+    // if it's long), the buttons always at the foot.
+    // (Sized afresh every frame: egui would keep the size it first had,
+    // before the window's scale was known.)
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 40.0).clamp(420.0, MENU_WIDTH);
+    let height = (screen.height() - 70.0).clamp(300.0, MENU_HEIGHT);
+    let page_height = height - 112.0;
+    let page_width = width - SIDEBAR - 24.0;
     egui::Window::new("Polyhedral maze")
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .resizable(false)
+        .fixed_size([width, height])
         .show(ctx, |ui| {
-            ui.set_width(430.0);
-            ui.horizontal(|ui| {
-                for (tab, name) in [(MenuTab::Generation, "Generation"), (MenuTab::Settings, "Settings")] {
-                    let button = egui::Button::new(egui::RichText::new(name).strong()).selected(game.menu_tab == tab);
-                    if ui.add(button.min_size([110.0, 26.0].into())).clicked() {
-                        game.menu_tab = tab;
+            ui.set_width(width);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(SIDEBAR);
+                    for tab in MenuTab::ALL {
+                        if tab == MenuTab::Player || tab == MenuTab::Controls {
+                            ui.add_space(6.0);
+                        }
+                        let name = egui::RichText::new(tab.name()).strong();
+                        if ui.add(egui::Button::new(name).selected(game.menu_tab == tab).min_size([SIDEBAR, 26.0].into())).clicked() {
+                            game.menu_tab = tab;
+                        }
                     }
-                }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(page_width);
+                    ui.label(egui::RichText::new(game.menu_tab.name()).heading());
+                    ui.add_space(2.0);
+                    egui::ScrollArea::vertical().id_salt(game.menu_tab.name()).max_height(page_height).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_max_width(page_width - 14.0);
+                        match game.menu_tab {
+                            MenuTab::World => {
+                                generation_tab(ui, s, current);
+                                ui.add_space(6.0);
+                                map_preview(ui, preview);
+                            }
+                            MenuTab::Player => player_page(ui, p),
+                            MenuTab::Mobility => mobility_page(ui, p),
+                            MenuTab::Weapons => weapons_page(ui, p),
+                            MenuTab::Creatures => creatures_page(ui, e),
+                            MenuTab::Vehicles => vehicles_page(ui, p),
+                            MenuTab::Camera => camera_page(ui, p, third_person),
+                            MenuTab::Sky => sky_page(ui, p),
+                            MenuTab::Effects => effects_page(ui, p, &mut game.models),
+                            MenuTab::Controls => controls_page(ui),
+                        }
+                    });
+                });
             });
             ui.separator();
-            match game.menu_tab {
-                MenuTab::Generation => generation_tab(ui, s, current),
-                MenuTab::Settings => {
-                    egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
-                        settings_tab(ui, p, e, third_person, &mut game.models);
-                    });
-                }
-            }
-            ui.separator();
-            menu_buttons(ui, game, current, exit);
-        })
-        .map(|r| r.response.rect)
+            menu_buttons(ui, game, current, exit, p, e);
+        });
 }
+
+/// How wide the menu is at most, its list of pages, and the keys' column
+/// on the Controls page.
+const MENU_WIDTH: f32 = 760.0;
+const MENU_HEIGHT: f32 = 900.0;
+const SIDEBAR: f32 = 124.0;
+const KEY_COLUMN: f32 = 190.0;
 
 /// The world to make next, and what the current one is.
 fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&CurrentWorld>) {
@@ -834,13 +939,21 @@ fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&Curr
     ui.label(egui::RichText::new(text).small());
 }
 
-/// Generate, resume or quit, on either page.
-fn menu_buttons(ui: &mut egui::Ui, game: &mut GameState, current: Option<&CurrentWorld>, exit: &mut MessageWriter<AppExit>) {
+/// Generate, resume or quit, on any page; on the settings' pages, put them
+/// all back as they were at the start (but for the weapons carried).
+fn menu_buttons(
+    ui: &mut egui::Ui,
+    game: &mut GameState,
+    current: Option<&CurrentWorld>,
+    exit: &mut MessageWriter<AppExit>,
+    p: &mut PlayerSettings,
+    e: &mut EnemySettings,
+) {
     ui.horizontal(|ui| {
         let generate = ui.add(egui::Button::new(egui::RichText::new("Generate").strong()).min_size([110.0, 28.0].into()));
-        // Enter generates from the generation page (on the settings page it
-        // only finishes typing a number).
-        let enter = game.menu_tab == MenuTab::Generation && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        // Enter generates from the world page (on the others it only
+        // finishes typing a number).
+        let enter = game.menu_tab == MenuTab::World && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if generate.clicked() || enter {
             game.regenerate = true;
             game.menu_open = false;
@@ -850,6 +963,16 @@ fn menu_buttons(ui: &mut egui::Ui, game: &mut GameState, current: Option<&Curren
         }
         if ui.add(egui::Button::new("Quit").min_size([70.0, 28.0].into())).clicked() {
             exit.write(AppExit::Success);
+        }
+        if game.menu_tab.settings() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reset = ui.add(egui::Button::new("Reset settings to defaults").min_size([0.0, 28.0].into()));
+                if reset.on_hover_text("Every page's settings as they were at the start (the weapons carried stay)").clicked() {
+                    let (carried, weapon) = (std::mem::take(&mut p.carried), p.weapon);
+                    *p = PlayerSettings { carried, weapon, ..default() };
+                    *e = EnemySettings::default();
+                }
+            });
         }
     });
     if let Some(error) = &game.error {
@@ -955,559 +1078,585 @@ fn maze_settings(ui: &mut egui::Ui, s: &mut MazeSettings) {
 /// How the game plays: the player, the weapons, the third-person body,
 /// getting about (the surfboard, the hang glider, the tools) and the
 /// creatures.
-fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings, third_person: &mut bool, models: &mut bool) {
-    ui.horizontal(|ui| {
-        switch(ui, models);
-        ui.label("3D models for the enemies and the weapons (M)");
+/// Walking, jumping, swimming, falling, flying; health.
+fn player_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
+    egui::Grid::new("player_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Walk speed");
+        ui.add(egui::Slider::new(&mut p.walk_speed, 2.0..=15.0).suffix(" m/s"));
+        ui.end_row();
+        ui.label("Jump height");
+        ui.add(egui::Slider::new(&mut p.jump_height, 0.3..=6.0).suffix(" m"));
+        ui.end_row();
+        ui.label("Swim speed");
+        ui.add(egui::Slider::new(&mut p.swim_speed, 1.0..=10.0).suffix(" m/s"));
+        ui.end_row();
+        ui.label("Body shape");
+        ui.horizontal(|ui| {
+            for shape in BodyShape::ALL {
+                ui.selectable_value(&mut p.body, shape, shape.name()).on_hover_text(shape.about());
+            }
+        });
+        ui.end_row();
+        ui.label("Fall damage");
+        ui.add(egui::Slider::new(&mut p.fall_damage, 0.0..=20.0).text("per metre (0: none)"));
+        ui.end_row();
+        ui.label("Safe fall");
+        let safe = egui::Slider::new(&mut p.safe_fall, 0.0..=40.0).suffix(" m").text("falls up to this don't hurt");
+        ui.add_enabled(p.fall_damage > 0.0, safe);
+        ui.end_row();
+        ui.label("Fly speed");
+        ui.add(egui::Slider::new(&mut p.fly_speed, 2.0..=30.0).suffix(" m/s"));
+        ui.end_row();
+        ui.label("Health");
+        ui.add(egui::Slider::new(&mut p.health, 10.0..=500.0));
+        ui.end_row();
     });
+}
+
+/// The surfboard, the dash, the hang glider, the grappling hook and blink.
+fn mobility_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.surfboard);
+        ui.label("Surfboard: hold Ctrl to ride it");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.dash);
+        ui.label("Dash: jump again in mid-air");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.glider);
+        ui.label("Hang glider: G opens it (and folds it); off the ground, it flies");
+    });
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Surfboard").strong());
+    egui::Grid::new("surfboard").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Hover height", |ui| {
+            ui.add(egui::Slider::new(&mut p.hover_height, 0.1..=2.0).suffix(" m"));
+        });
+        row(ui, "Hover spring", |ui| {
+            ui.add(egui::Slider::new(&mut p.hover_bounce, 0.4..=4.0).suffix(" bounces/s").logarithmic(true));
+        });
+        row(ui, "Lift", |ui| {
+            ui.add(egui::Slider::new(&mut p.board_lift, 0.0..=0.95).text("× gravity").fixed_decimals(2));
+        });
+        row(ui, "Top speed", |ui| {
+            ui.add(egui::Slider::new(&mut p.board_speed, 4.0..=40.0).suffix(" m/s"));
+        });
+        row(ui, "Thrust", |ui| {
+            ui.add(egui::Slider::new(&mut p.board_thrust, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
+        });
+        row(ui, "Friction", |ui| {
+            ui.add(egui::Slider::new(&mut p.board_friction, 0.0..=20.0).suffix(" m/s²"));
+        });
+    });
+    ui.label(
+        egui::RichText::new(
+            "Shift boosts. Looking up or down while going forwards lifts or lowers the board, never by as much as \
+             gravity.",
+        )
+        .small()
+        .weak(),
+    );
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Dash").strong());
+    egui::Grid::new("dash").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Which way", |ui| {
+            ui.horizontal(|ui| {
+                for d in DashMode::ALL {
+                    ui.selectable_value(&mut p.dash_mode, d, d.name()).on_hover_text(d.about());
+                }
+            });
+        });
+        row(ui, "Speed", |ui| {
+            ui.add(egui::Slider::new(&mut p.dash_speed, 4.0..=60.0).suffix(" m/s"));
+        });
+        row(ui, "Time", |ui| {
+            ui.add(egui::Slider::new(&mut p.dash_time, 0.05..=1.0).suffix(" s"));
+        });
+    });
+    ui.label(egui::RichText::new(format!("With the dash on, a jump in mid-air dashes, on the board or not: {}.", p.dash_mode.about().to_lowercase())).small().weak());
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Hang glider").strong());
+    egui::Grid::new("glider").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Glide ratio", |ui| {
+            ui.add(egui::Slider::new(&mut p.glide_ratio, 5.0..=20.0).suffix(" : 1").text("metres on for each one down, at best"));
+        });
+        row(ui, "Wing", |ui| {
+            ui.add(egui::Slider::new(&mut p.wing_area, 6.0..=30.0).suffix(" m²").text("bigger flies slower").logarithmic(true));
+        });
+        row(ui, "Bank", |ui| {
+            ui.add(egui::Slider::new(&mut p.bank, 10.0..=70.0).suffix("°").text("at most, turning"));
+        });
+    });
+    ui.label(
+        egui::RichText::new(
+            "It flies where you look: it banks to turn that way (A and D bank it further), and looking at the \
+             horizon is its best glide. Look down to dive and pick up speed, up to climb on what speed you \
+             have: too slow, or the nose too high, and it stalls. W noses it down, S up. Run off a drop with it \
+             open to take off; it can't lift you off the flat.",
+        )
+        .small()
+        .weak(),
+    );
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Grappling hook and blink (spawn menu tools)").strong());
+    egui::Grid::new("tools").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Hook reach", |ui| {
+            ui.add(egui::Slider::new(&mut p.grapple_reach, 10.0..=200.0).suffix(" m").logarithmic(true));
+        });
+        row(ui, "Throw speed", |ui| {
+            ui.add(egui::Slider::new(&mut p.grapple_speed, 10.0..=400.0).suffix(" m/s").text("of the hook, flying out").logarithmic(true));
+        });
+        row(ui, "Reel speed", |ui| {
+            ui.add(egui::Slider::new(&mut p.reel_speed, 0.0..=40.0).suffix(" m/s").text("0: just hang on, and swing"));
+        });
+        row(ui, "Shortest rope", |ui| {
+            ui.add(egui::Slider::new(&mut p.grapple_min, 0.5..=30.0).suffix(" m").text("reeled in no shorter").logarithmic(true));
+        });
+        row(ui, "Blink reach", |ui| {
+            ui.add(egui::Slider::new(&mut p.blink_reach, 5.0..=100.0).suffix(" m").logarithmic(true));
+        });
+    });
+    ui.label(egui::RichText::new("Thrown from a vehicle's seat, the hook reels the vehicle in.").small().weak());
+}
+
+/// What's carried and in hand, ammunition, each weapon.
+fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Carried");
+        for w in Weapon::ALL.into_iter().skip(1) {
+            let mut on = p.carries(w);
+            if ui.checkbox(&mut on, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about())).changed() {
+                if on {
+                    p.give(w);
+                } else {
+                    p.drop_weapon(w);
+                }
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("In hand");
+        let carried: Vec<Weapon> = p.slots().collect();
+        for w in carried {
+            ui.selectable_value(&mut p.weapon, w, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about()));
+        }
+    });
+    ui.label(
+        egui::RichText::new(
+            "(the scroll wheel and the number keys change it, among those carried, in the order they were picked up; \
+             walking over one spawned from the menu picks it up, at most 12; Y drops the one in hand)",
+        )
+            .small()
+            .weak(),
+    );
+    ui.add_space(4.0);
+    egui::Grid::new("weapon_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label(egui::RichText::new("Ammunition").strong());
+        ui.end_row();
+        row(ui, "", |ui| {
+            ui.checkbox(&mut p.unlimited_ammo, "Never runs out");
+        });
+        row(ui, "Reloading", |ui| {
+            ui.horizontal(|ui| {
+                switch(ui, &mut p.reloading);
+                ui.label("guns and launchers fire from a clip; R reloads")
+                    .on_hover_text("Pistol 12, machine gun 40, shotgun 6 (a shell at a time), railgun 4, rockets 4, grenades 6");
+            });
+        });
+        row(ui, "Headshots", |ui| {
+            ui.add(egui::Slider::new(&mut p.headshot, 1.0..=5.0).suffix("×").text("the damage, through a creature's head"));
+        });
+        row(ui, "Boxes", |ui| {
+            ui.add(egui::Slider::new(&mut p.pickups, 0..=100).text("of it and of health, in the next world"));
+        });
+        ui.label(egui::RichText::new("Pistol").strong());
+        ui.end_row();
+        row(ui, "Damage", |ui| {
+            ui.add(egui::Slider::new(&mut p.gun_damage, 5.0..=100.0).text("per shot"));
+        });
+        row(ui, "Fire rate", |ui| {
+            ui.add(egui::Slider::new(&mut p.fire_rate, 0.5..=15.0).suffix(" shots/s"));
+        });
+        ui.label(egui::RichText::new("Javelin").strong());
+        ui.end_row();
+        row(ui, "Throw speed", |ui| {
+            ui.add(egui::Slider::new(&mut p.javelin_speed, 5.0..=80.0).suffix(" m/s"));
+        });
+        row(ui, "Fall", |ui| {
+            ui.add(egui::Slider::new(&mut p.javelin_gravity, 0.0..=40.0).suffix(" m/s²").text("gravity on it"));
+        });
+        row(ui, "Damage", |ui| {
+            ui.add(egui::Slider::new(&mut p.javelin_damage, 5.0..=300.0).text("per hit"));
+        });
+        row(ui, "Reload", |ui| {
+            ui.add(egui::Slider::new(&mut p.javelin_reload, 0.1..=3.0).suffix(" s"));
+        });
+        row(ui, "Ride acceleration", |ui| {
+            ui.add(egui::Slider::new(&mut p.ride_accel, -40.0..=40.0).suffix(" m/s²").text("below 0 slows"));
+        });
+        row(ui, "", |ui| {
+            ui.checkbox(&mut p.javelin_guide, "Show where it (or a drawn arrow) will fly");
+        });
+        ui.label(egui::RichText::new("Energy balls").strong());
+        ui.end_row();
+        row(ui, "One every", |ui| {
+            ui.add(egui::Slider::new(&mut p.energy_interval, 0.1..=5.0).suffix(" s").text("while in hand"));
+        });
+        row(ui, "Most", |ui| {
+            ui.add(egui::Slider::new(&mut p.energy_max, 1..=30).text("balls, out ones counted"));
+        });
+        row(ui, "Speed", |ui| {
+            ui.add(egui::Slider::new(&mut p.energy_speed, 5.0..=80.0).suffix(" m/s"));
+        });
+        row(ui, "Damage", |ui| {
+            ui.add(egui::Slider::new(&mut p.energy_damage, 5.0..=200.0).text("per ball"));
+        });
+        ui.label(egui::RichText::new("Shotgun, machine gun, railgun").strong());
+        ui.end_row();
+        row(ui, "Shotgun", |ui| {
+            let pellets = format!("for each of its {} pellets", crate::combat::PELLETS);
+            ui.add(egui::Slider::new(&mut p.shotgun_damage, 1.0..=40.0).text(pellets));
+        });
+        row(ui, "Machine gun", |ui| {
+            ui.add(egui::Slider::new(&mut p.smg_damage, 1.0..=40.0).text("per bullet"));
+        });
+        row(ui, "Railgun", |ui| {
+            ui.add(egui::Slider::new(&mut p.rail_damage, 20.0..=500.0).text("for each one in line"));
+        });
+        row(ui, "Railgun kick", |ui| {
+            ui.add(egui::Slider::new(&mut p.rail_kick, 0.0..=30.0).suffix(" m/s").text("shoves you back (0: none)"));
+        });
+        ui.label(egui::RichText::new("Rockets and grenades").strong());
+        ui.end_row();
+        row(ui, "Rocket", |ui| {
+            ui.add(egui::Slider::new(&mut p.rocket_damage, 10.0..=400.0).text("at the middle of its blast"));
+        });
+        row(ui, "Grenade", |ui| {
+            ui.add(egui::Slider::new(&mut p.grenade_damage, 10.0..=400.0).text("at the middle of its blast"));
+        });
+        row(ui, "Blast", |ui| {
+            ui.add(egui::Slider::new(&mut p.blast_push, 0.0..=40.0).suffix(" m/s").text("throws what's by it"));
+        });
+        row(ui, "Your own", |ui| {
+            ui.add(egui::Slider::new(&mut p.self_damage, 0.0..=1.0).text("of the hurt, to you").fixed_decimals(2));
+        });
+        ui.label(egui::RichText::new("Sword and hammer").strong());
+        ui.end_row();
+        row(ui, "Damage", |ui| {
+            ui.add(egui::Slider::new(&mut p.sword_damage, 5.0..=300.0).text("for each one cut"));
+        });
+        row(ui, "Reach", |ui| {
+            ui.add(egui::Slider::new(&mut p.sword_reach, 1.2..=5.0).suffix(" m"));
+        });
+        row(ui, "Hammer knockback", |ui| {
+            ui.add(egui::Slider::new(&mut p.hammer_knock, 1.0..=50.0).suffix("×").text("the sword's").logarithmic(true));
+        });
+        ui.label(egui::RichText::new("Bow").strong());
+        ui.end_row();
+        row(ui, "Arrow speed", |ui| {
+            ui.add(egui::Slider::new(&mut p.bow_speed, 15.0..=150.0).suffix(" m/s").text("drawn all the way"));
+        });
+        row(ui, "Damage", |ui| {
+            ui.add(egui::Slider::new(&mut p.bow_damage, 5.0..=400.0).text("drawn all the way"));
+        });
+        row(ui, "Draw time", |ui| {
+            ui.add(egui::Slider::new(&mut p.bow_draw, 0.1..=3.0).suffix(" s").text("to draw it all the way"));
+        });
+        ui.label(egui::RichText::new("Gravity gun").strong());
+        ui.end_row();
+        row(ui, "Reach", |ui| {
+            ui.horizontal(|ui| {
+                let reach = egui::Slider::new(&mut p.gravity_reach, 5.0..=200.0).suffix(" m").logarithmic(true);
+                ui.add_enabled(!p.gravity_unlimited_reach, reach);
+                ui.checkbox(&mut p.gravity_unlimited_reach, "Unlimited");
+            });
+        });
+        row(ui, "Strength", |ui| {
+            ui.horizontal(|ui| {
+                let strength = egui::Slider::new(&mut p.gravity_strength, 30.0..=5000.0).suffix(" kg").text("at full speed").logarithmic(true);
+                ui.add_enabled(!p.gravity_unlimited_strength, strength);
+                ui.checkbox(&mut p.gravity_unlimited_strength, "Unlimited");
+            });
+        });
+    });
+    ui.label(
+        egui::RichText::new(
+            "Left click throws it: it runs through enemies and sticks where it lands. Holding right click \
+             rides one along that same arc, starting at its throw speed and speeding up by the ride \
+             acceleration (or slowing down, below zero). Let go and you fly on, and so does the javelin.\n\
+             Energy balls gather round you while they're in hand. Left click throws the one in front (hold \
+             it to keep throwing): it stops at the first one it hits, and is spent on them; at a wall or the \
+             end of its flight it waits. Right click calls back all that are out, through walls, and they \
+             hit whoever is in their way home.\n\
+             A rocket at your own feet throws you into the air (a jump as it goes off, higher): that's the \
+             blast's throw; it hurts by the share above. The gravity gun picks up crates (right click), \
+             throws them (left) and freezes them in mid-air (X): its keys show while it's in hand. Heavier \
+             than its strength, they go slower; held things go up to six tenths of its reach away (the \
+             wheel). Unlimited strength never lets go of what it holds.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// How many of each creature, and how they go, see and fight.
+fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
+    egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        // How many of each, and how fast it goes.
+        for species in Species::ALL {
+            let k = species as usize;
+            row(ui, species.plural(), |ui| {
+                ui.horizontal(|ui| {
+                    let most = if matches!(species, Species::Walker | Species::Fly | Species::Pigeon | Species::Sheep) { 100 } else { 30 };
+                    ui.spacing_mut().slider_width = 110.0;
+                    ui.add(egui::Slider::new(&mut e.count[k], 0..=most)).on_hover_text(species.about());
+                    let speed = match species {
+                        Species::Hopper => egui::Slider::new(&mut e.speed[k], 0.4..=2.0).text("× leap"),
+                        _ => egui::Slider::new(&mut e.speed[k], 0.2..=12.0).suffix(" m/s"),
+                    };
+                    ui.add(speed);
+                });
+            });
+        }
+        row(ui, "Centipede length", |ui| {
+            ui.add(egui::Slider::new(&mut e.centipede_length, 1..=30).text("segments"));
+        });
+        row(ui, "Armed", |ui| {
+            ui.add(egui::Slider::new(&mut e.armed, 0.0..=1.0).text("share of walkers and flies").fixed_decimals(2));
+        });
+        row(ui, "Sight", |ui| {
+            ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m").text("all but flies"));
+        });
+        row(ui, "Hearing", |ui| {
+            ui.add(egui::Slider::new(&mut e.hearing, 2.0..=50.0).suffix(" m").text("flies, spitters"));
+        });
+        row(ui, "Toughness", |ui| {
+            ui.add(egui::Slider::new(&mut e.toughness, 0.25..=5.0).text("× health").logarithmic(true));
+        });
+        row(ui, "Strength", |ui| {
+            ui.add(egui::Slider::new(&mut e.strength, 0.0..=5.0).text("× damage"));
+        });
+    });
+    ui.label(
+        egui::RichText::new(
+            "Numbers, length, armed and toughness apply to the next world generated. Armed ones carry a pistol, \
+             javelins, a bow or a sword or, now and then, something worse; ghosts always carry energy balls. Speeds, sight and \
+             hearing go for allies (from the spawn menu) too; toughness and strength only for enemies. Turtles, \
+             sheep and pigeons are wildlife: after no one.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// Gears, steering, sticky wheels, wear.
+fn vehicles_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.manual_gears);
+        ui.label("Change gear by hand (Z down, X up)");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.steer_by_camera);
+        ui.label("Steer themselves the way the camera looks (no A/D)");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.sticky_wheels);
+        ui.label("Wheels pull towards the surface they're on (up walls)");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.vehicle_damage);
+        ui.label("Wear out under shots, blasts, blows and crashes, and blow up");
+    });
+    ui.add_space(4.0);
+    egui::Grid::new("vehicles").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Toughness", |ui| {
+            let tough = egui::Slider::new(&mut p.vehicle_toughness, 0.1..=10.0).suffix("×").text("how much they take").logarithmic(true);
+            ui.add_enabled(p.vehicle_damage, tough);
+        });
+        row(ui, "Sticky wheels", |ui| {
+            let strength = egui::Slider::new(&mut p.sticky_strength, 0.25..=4.0).suffix("×").text("how hard they pull").logarithmic(true);
+            ui.add_enabled(p.sticky_wheels, strength);
+        });
+        let h = &mut p.handling;
+        row(ui, "Cornering grip", |ui| {
+            ui.add(egui::Slider::new(&mut h.grip, 5.0..=80.0).suffix(" m/s²").text("how fast it turns at speed").logarithmic(true));
+        });
+        row(ui, "Steering fade", |ui| {
+            ui.add(egui::Slider::new(&mut h.fade, 5.0..=200.0).suffix(" m/s").text("half the lock at this speed").logarithmic(true));
+        });
+        row(ui, "Steering speed", |ui| {
+            ui.add(egui::Slider::new(&mut h.rate, 1.0..=30.0).suffix(" /s").text("straight to full lock").logarithmic(true));
+        });
+        row(ui, "", |ui| {
+            if ui.button("Defaults").clicked() {
+                *h = crate::vehicles::Handling::DEFAULT;
+            }
+        });
+    });
+    ui.label(
+        egui::RichText::new(
+            "Turning at speed is held back by the grip (how hard the tyres can pull it round, about 20 m/s² \
+             for a sporty car) and by the steering turning the wheels less the faster it goes (the fade). \
+             Raise both to turn faster at speed. Steering by the camera, the vehicle brings its nose round \
+             to where you look, going forwards or back. Upside down or on its side, E turns it back over.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// First or third person, field of view, the mouse; how the body's steered from behind.
+fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut bool) {
     ui.horizontal(|ui| {
         switch(ui, third_person);
         ui.label("Third person: steer your body from behind (V)");
     });
-
     ui.add_space(4.0);
-    egui::CollapsingHeader::new("Player").default_open(false).show(ui, |ui| {
-        egui::Grid::new("player_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label("Mouse sensitivity");
-            ui.add(egui::Slider::new(&mut p.sensitivity, 0.1..=5.0).logarithmic(true));
-            ui.end_row();
-            ui.label("Field of view");
-            ui.add(egui::Slider::new(&mut p.fov, 50.0..=120.0).suffix("°"));
-            ui.end_row();
-            ui.label("Walk speed");
-            ui.add(egui::Slider::new(&mut p.walk_speed, 2.0..=15.0).suffix(" m/s"));
-            ui.end_row();
-            ui.label("Jump height");
-            ui.add(egui::Slider::new(&mut p.jump_height, 0.3..=6.0).suffix(" m"));
-            ui.end_row();
-            ui.label("Swim speed");
-            ui.add(egui::Slider::new(&mut p.swim_speed, 1.0..=10.0).suffix(" m/s"));
-            ui.end_row();
-            ui.label("Body shape");
+    egui::Grid::new("camera").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Mouse sensitivity");
+        ui.add(egui::Slider::new(&mut p.sensitivity, 0.1..=5.0).logarithmic(true));
+        ui.end_row();
+        ui.label("Field of view");
+        ui.add(egui::Slider::new(&mut p.fov, 50.0..=120.0).suffix("°"));
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Third person").strong());
+    egui::Grid::new("third_person").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Turn time", |ui| {
+            ui.add(egui::Slider::new(&mut p.turn_time, 0.05..=1.5).suffix(" s").text("to turn about"));
+        });
+        row(ui, "Turn radius", |ui| {
+            ui.add(egui::Slider::new(&mut p.turn_radius, 0.1..=8.0).suffix(" m").text("at walk speed").logarithmic(true));
+        });
+        row(ui, "Acceleration", |ui| {
+            ui.add(egui::Slider::new(&mut p.acceleration, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
+        });
+        row(ui, "Braking", |ui| {
+            ui.add(egui::Slider::new(&mut p.braking, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
+        });
+        row(ui, "Camera distance", |ui| {
+            ui.add(egui::Slider::new(&mut p.camera_distance, 1.0..=10.0).suffix(" m"));
+        });
+    });
+    ui.label(
+        egui::RichText::new(
+            "The turn radius grows with the square of the speed: sprinting (Shift) turns about three \
+             times as wide, walking slowly (C) on the spot.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// The time of day, shadows, the flashlight.
+fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
+    ui.label(egui::RichText::new("Time of day").strong());
+    egui::Grid::new("time_of_day").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Time", |ui| {
+            let clock = |hours: f64, _| format!("{:02}:{:02}", hours as u32 % 24, (hours.fract() * 60.0) as u32);
+            ui.add(egui::Slider::new(&mut p.time_of_day, 0.0..=23.99).custom_formatter(clock).text("noon 12:00, midnight 0:00"));
+        });
+        row(ui, "Day and night", |ui| {
             ui.horizontal(|ui| {
-                for shape in BodyShape::ALL {
-                    ui.selectable_value(&mut p.body, shape, shape.name()).on_hover_text(shape.about());
-                }
+                switch(ui, &mut p.day_cycle);
+                ui.label("the time goes round by itself");
             });
-            ui.end_row();
-            ui.label("Fall damage");
-            ui.add(egui::Slider::new(&mut p.fall_damage, 0.0..=20.0).text("per metre (0: none)"));
-            ui.end_row();
-            ui.label("Safe fall");
-            let safe = egui::Slider::new(&mut p.safe_fall, 0.0..=40.0).suffix(" m").text("falls up to this don't hurt");
-            ui.add_enabled(p.fall_damage > 0.0, safe);
-            ui.end_row();
-            ui.label("Fly speed");
-            ui.add(egui::Slider::new(&mut p.fly_speed, 2.0..=30.0).suffix(" m/s"));
-            ui.end_row();
-            ui.label("Health");
-            ui.add(egui::Slider::new(&mut p.health, 10.0..=500.0));
-            ui.end_row();
-            ui.label(egui::RichText::new("Flashlight (I)").strong());
-            ui.end_row();
-            row(ui, "Brightness", |ui| {
-                ui.add(egui::Slider::new(&mut p.flashlight_power, 1.0e5..=4.0e7).suffix(" lm").logarithmic(true));
-            });
-            row(ui, "Range", |ui| {
-                ui.add(egui::Slider::new(&mut p.flashlight_range, 5.0..=300.0).suffix(" m").logarithmic(true));
-            });
-            row(ui, "Beam", |ui| {
-                ui.add(egui::Slider::new(&mut p.flashlight_beam, 5.0..=150.0).suffix("°").text("across"));
-            });
-            row(ui, "Shadows", |ui| {
-                ui.checkbox(&mut p.flashlight_shadows, "what it lights casts shadows");
-            });
+        });
+        row(ui, "A day takes", |ui| {
+            let length = egui::Slider::new(&mut p.day_length, 1.0..=120.0).suffix(" min").logarithmic(true);
+            ui.add_enabled(p.day_cycle, length);
         });
     });
-    egui::CollapsingHeader::new("Time of day").default_open(false).show(ui, |ui| {
-        egui::Grid::new("time_of_day").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Time", |ui| {
-                let clock = |hours: f64, _| format!("{:02}:{:02}", hours as u32 % 24, (hours.fract() * 60.0) as u32);
-                ui.add(egui::Slider::new(&mut p.time_of_day, 0.0..=23.99).custom_formatter(clock).text("noon 12:00, midnight 0:00"));
-            });
-            row(ui, "Day and night", |ui| {
-                ui.horizontal(|ui| {
-                    switch(ui, &mut p.day_cycle);
-                    ui.label("the time goes round by itself");
-                });
-            });
-            row(ui, "A day takes", |ui| {
-                let length = egui::Slider::new(&mut p.day_length, 1.0..=120.0).suffix(" min").logarithmic(true);
-                ui.add_enabled(p.day_cycle, length);
-            });
-        });
-        ui.label(
-            egui::RichText::new(
-                "The sun rises at 6:00 and sets at 18:00; by night the moon and the stars are out, and vehicles' \
-                 headlights show the way. (Mazes with ceilings are dark whatever the time.)",
-            )
-            .small()
-            .weak(),
-        );
+    ui.label(
+        egui::RichText::new(
+            "The sun rises at 6:00 and sets at 18:00; by night the moon and the stars are out, and vehicles' \
+             headlights show the way. (Mazes with ceilings are dark whatever the time.)",
+        )
+        .small()
+        .weak(),
+    );
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Shadows").strong());
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.shadows);
+        ui.label("The sun and the moon cast shadows (open worlds)");
     });
-    egui::CollapsingHeader::new("Shadows").default_open(false).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.shadows);
-            ui.label("The sun and the moon cast shadows (open worlds)");
-        });
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.lamp_shadows);
-            ui.label("Lamps do too: yours, the goal's, creatures', headlights, blasts (slow in big worlds)");
-        });
-        ui.add_space(4.0);
-        egui::Grid::new("shadows").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Out to", |ui| {
-                let far = egui::Slider::new(&mut p.shadow_distance, 20.0..=1000.0).suffix(" m").text("from the eye").logarithmic(true);
-                ui.add_enabled(p.shadows, far);
-            });
-            row(ui, "Cascades", |ui| {
-                let cascades = egui::Slider::new(&mut p.shadow_cascades, 1..=4).text("more: sharper near, slower");
-                ui.add_enabled(p.shadows, cascades);
-            });
-            row(ui, "Detail", |ui| {
-                ui.add_enabled_ui(p.shadows || p.lamp_shadows, |ui| {
-                    ui.horizontal(|ui| {
-                        for (k, size) in crate::shadows::MAP_SIZES.iter().enumerate() {
-                            ui.selectable_value(&mut p.shadow_quality, k, format!("{size}"));
-                        }
-                        ui.label("texels across");
-                    });
-                });
-            });
-            row(ui, "Edges", |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut p.soft_shadows, true, "Soft");
-                    ui.selectable_value(&mut p.soft_shadows, false, "Sharp");
-                });
-            });
-        });
-        ui.label(
-            egui::RichText::new(
-                "Indoors (in a building, under a roof) the sun's shadow keeps it dimmer. Mazes with ceilings have a fixed light \
-                 that casts none. The flashlight's shadows are its own setting (Player).",
-            )
-            .small()
-            .weak(),
-        );
-        egui::Grid::new("gibs").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Pieces kept", |ui| {
-                ui.add(egui::Slider::new(&mut p.gibs, 0..=1500).text("of what's torn apart (0: none)"));
-            });
-            row(ui, "Breakable", |ui| {
-                ui.horizontal(|ui| {
-                    switch(ui, &mut p.prop_damage);
-                    ui.label("crates, wood, ice and foam break under shots, blasts, blows and hard knocks");
-                });
-            });
-        });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.lamp_shadows);
+        ui.label("Lamps do too: yours, the goal's, creatures', headlights, blasts (slow in big worlds)");
     });
-    egui::CollapsingHeader::new("Weapons").default_open(false).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Carried");
-            for w in Weapon::ALL.into_iter().skip(1) {
-                let mut on = p.carries(w);
-                if ui.checkbox(&mut on, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about())).changed() {
-                    if on {
-                        p.give(w);
-                    } else {
-                        p.drop_weapon(w);
+    ui.add_space(4.0);
+    egui::Grid::new("shadows").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Out to", |ui| {
+            let far = egui::Slider::new(&mut p.shadow_distance, 20.0..=1000.0).suffix(" m").text("from the eye").logarithmic(true);
+            ui.add_enabled(p.shadows, far);
+        });
+        row(ui, "Cascades", |ui| {
+            let cascades = egui::Slider::new(&mut p.shadow_cascades, 1..=4).text("more: sharper near, slower");
+            ui.add_enabled(p.shadows, cascades);
+        });
+        row(ui, "Detail", |ui| {
+            ui.add_enabled_ui(p.shadows || p.lamp_shadows, |ui| {
+                ui.horizontal(|ui| {
+                    for (k, size) in crate::shadows::MAP_SIZES.iter().enumerate() {
+                        ui.selectable_value(&mut p.shadow_quality, k, format!("{size}"));
                     }
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("In hand");
-            let carried: Vec<Weapon> = p.slots().collect();
-            for w in carried {
-                ui.selectable_value(&mut p.weapon, w, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about()));
-            }
-        });
-        ui.label(
-            egui::RichText::new(
-                "(the scroll wheel and the number keys change it, among those carried, in the order they were picked up; \
-                 walking over one spawned from the menu picks it up, at most 12; Y drops the one in hand)",
-            )
-                .small()
-                .weak(),
-        );
-        ui.add_space(4.0);
-        egui::Grid::new("weapon_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label(egui::RichText::new("Ammunition").strong());
-            ui.end_row();
-            row(ui, "", |ui| {
-                ui.checkbox(&mut p.unlimited_ammo, "Never runs out");
-            });
-            row(ui, "Reloading", |ui| {
-                ui.horizontal(|ui| {
-                    switch(ui, &mut p.reloading);
-                    ui.label("guns and launchers fire from a clip, reloaded with R (or by themselves when it's empty)")
-                        .on_hover_text("Pistol 12, machine gun 40, shotgun 6 (a shell at a time), railgun 4, rockets 4, grenades 6");
-                });
-            });
-            row(ui, "Headshots", |ui| {
-                ui.add(egui::Slider::new(&mut p.headshot, 1.0..=5.0).suffix("×").text("the damage, through a creature's head"));
-            });
-            row(ui, "Boxes", |ui| {
-                ui.add(egui::Slider::new(&mut p.pickups, 0..=100).text("of it and of health, in the next world"));
-            });
-            ui.label(egui::RichText::new("Pistol").strong());
-            ui.end_row();
-            row(ui, "Damage", |ui| {
-                ui.add(egui::Slider::new(&mut p.gun_damage, 5.0..=100.0).text("per shot"));
-            });
-            row(ui, "Fire rate", |ui| {
-                ui.add(egui::Slider::new(&mut p.fire_rate, 0.5..=15.0).suffix(" shots/s"));
-            });
-            ui.label(egui::RichText::new("Javelin").strong());
-            ui.end_row();
-            row(ui, "Throw speed", |ui| {
-                ui.add(egui::Slider::new(&mut p.javelin_speed, 5.0..=80.0).suffix(" m/s"));
-            });
-            row(ui, "Fall", |ui| {
-                ui.add(egui::Slider::new(&mut p.javelin_gravity, 0.0..=40.0).suffix(" m/s²").text("gravity on it"));
-            });
-            row(ui, "Damage", |ui| {
-                ui.add(egui::Slider::new(&mut p.javelin_damage, 5.0..=300.0).text("per hit"));
-            });
-            row(ui, "Reload", |ui| {
-                ui.add(egui::Slider::new(&mut p.javelin_reload, 0.1..=3.0).suffix(" s"));
-            });
-            row(ui, "Ride acceleration", |ui| {
-                ui.add(egui::Slider::new(&mut p.ride_accel, -40.0..=40.0).suffix(" m/s²").text("below 0 slows"));
-            });
-            row(ui, "", |ui| {
-                ui.checkbox(&mut p.javelin_guide, "Show where it (or a drawn arrow) will fly");
-            });
-            ui.label(egui::RichText::new("Energy balls").strong());
-            ui.end_row();
-            row(ui, "One every", |ui| {
-                ui.add(egui::Slider::new(&mut p.energy_interval, 0.1..=5.0).suffix(" s").text("while in hand"));
-            });
-            row(ui, "Most", |ui| {
-                ui.add(egui::Slider::new(&mut p.energy_max, 1..=30).text("balls, out ones counted"));
-            });
-            row(ui, "Speed", |ui| {
-                ui.add(egui::Slider::new(&mut p.energy_speed, 5.0..=80.0).suffix(" m/s"));
-            });
-            row(ui, "Damage", |ui| {
-                ui.add(egui::Slider::new(&mut p.energy_damage, 5.0..=200.0).text("per ball"));
-            });
-            ui.label(egui::RichText::new("Shotgun, machine gun, railgun").strong());
-            ui.end_row();
-            row(ui, "Shotgun", |ui| {
-                let pellets = format!("for each of its {} pellets", crate::combat::PELLETS);
-                ui.add(egui::Slider::new(&mut p.shotgun_damage, 1.0..=40.0).text(pellets));
-            });
-            row(ui, "Machine gun", |ui| {
-                ui.add(egui::Slider::new(&mut p.smg_damage, 1.0..=40.0).text("per bullet"));
-            });
-            row(ui, "Railgun", |ui| {
-                ui.add(egui::Slider::new(&mut p.rail_damage, 20.0..=500.0).text("for each one in line"));
-            });
-            row(ui, "Railgun kick", |ui| {
-                ui.add(egui::Slider::new(&mut p.rail_kick, 0.0..=30.0).suffix(" m/s").text("shoves you back (0: none)"));
-            });
-            ui.label(egui::RichText::new("Rockets and grenades").strong());
-            ui.end_row();
-            row(ui, "Rocket", |ui| {
-                ui.add(egui::Slider::new(&mut p.rocket_damage, 10.0..=400.0).text("at the middle of its blast"));
-            });
-            row(ui, "Grenade", |ui| {
-                ui.add(egui::Slider::new(&mut p.grenade_damage, 10.0..=400.0).text("at the middle of its blast"));
-            });
-            row(ui, "Blast", |ui| {
-                ui.add(egui::Slider::new(&mut p.blast_push, 0.0..=40.0).suffix(" m/s").text("throws what's by it"));
-            });
-            row(ui, "Your own", |ui| {
-                ui.add(egui::Slider::new(&mut p.self_damage, 0.0..=1.0).text("of the hurt, to you").fixed_decimals(2));
-            });
-            ui.label(egui::RichText::new("Sword and hammer").strong());
-            ui.end_row();
-            row(ui, "Damage", |ui| {
-                ui.add(egui::Slider::new(&mut p.sword_damage, 5.0..=300.0).text("for each one cut"));
-            });
-            row(ui, "Reach", |ui| {
-                ui.add(egui::Slider::new(&mut p.sword_reach, 1.2..=5.0).suffix(" m"));
-            });
-            row(ui, "Hammer knockback", |ui| {
-                ui.add(egui::Slider::new(&mut p.hammer_knock, 1.0..=50.0).suffix("×").text("the sword's").logarithmic(true));
-            });
-            ui.label(egui::RichText::new("Bow").strong());
-            ui.end_row();
-            row(ui, "Arrow speed", |ui| {
-                ui.add(egui::Slider::new(&mut p.bow_speed, 15.0..=150.0).suffix(" m/s").text("drawn all the way"));
-            });
-            row(ui, "Damage", |ui| {
-                ui.add(egui::Slider::new(&mut p.bow_damage, 5.0..=400.0).text("drawn all the way"));
-            });
-            row(ui, "Draw time", |ui| {
-                ui.add(egui::Slider::new(&mut p.bow_draw, 0.1..=3.0).suffix(" s").text("to draw it all the way"));
-            });
-            ui.label(egui::RichText::new("Gravity gun").strong());
-            ui.end_row();
-            row(ui, "Reach", |ui| {
-                ui.horizontal(|ui| {
-                    let reach = egui::Slider::new(&mut p.gravity_reach, 5.0..=200.0).suffix(" m").logarithmic(true);
-                    ui.add_enabled(!p.gravity_unlimited_reach, reach);
-                    ui.checkbox(&mut p.gravity_unlimited_reach, "Unlimited");
-                });
-            });
-            row(ui, "Strength", |ui| {
-                ui.horizontal(|ui| {
-                    let strength = egui::Slider::new(&mut p.gravity_strength, 30.0..=5000.0).suffix(" kg").text("at full speed").logarithmic(true);
-                    ui.add_enabled(!p.gravity_unlimited_strength, strength);
-                    ui.checkbox(&mut p.gravity_unlimited_strength, "Unlimited");
+                    ui.label("texels across");
                 });
             });
         });
-        ui.label(
-            egui::RichText::new(
-                "Left click throws it: it runs through enemies and sticks where it lands. Holding right click \
-                 rides one along that same arc, starting at its throw speed and speeding up by the ride \
-                 acceleration (or slowing down, below zero). Let go and you fly on, and so does the javelin.\n\
-                 Energy balls gather round you while they're in hand. Left click throws the one in front (hold \
-                 it to keep throwing): it stops at the first one it hits, and is spent on them; at a wall or the \
-                 end of its flight it waits. Right click calls back all that are out, through walls, and they \
-                 hit whoever is in their way home.\n\
-                 A rocket at your own feet throws you into the air (a jump as it goes off, higher): that's the \
-                 blast's throw; it hurts by the share above. The gravity gun picks up crates (right click), \
-                 throws them (left) and freezes them in mid-air (X): its keys show while it's in hand. Heavier \
-                 than its strength, they go slower; held things go up to six tenths of its reach away (the \
-                 wheel). Unlimited strength never lets go of what it holds.",
-            )
-            .small()
-            .weak(),
-        );
+        row(ui, "Edges", |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut p.soft_shadows, true, "Soft");
+                ui.selectable_value(&mut p.soft_shadows, false, "Sharp");
+            });
+        });
     });
-    egui::CollapsingHeader::new("Third person").default_open(false).show(ui, |ui| {
-        egui::Grid::new("third_person").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Turn time", |ui| {
-                ui.add(egui::Slider::new(&mut p.turn_time, 0.05..=1.5).suffix(" s").text("to turn about"));
-            });
-            row(ui, "Turn radius", |ui| {
-                ui.add(egui::Slider::new(&mut p.turn_radius, 0.1..=8.0).suffix(" m").text("at walk speed").logarithmic(true));
-            });
-            row(ui, "Acceleration", |ui| {
-                ui.add(egui::Slider::new(&mut p.acceleration, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
-            });
-            row(ui, "Braking", |ui| {
-                ui.add(egui::Slider::new(&mut p.braking, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
-            });
-            row(ui, "Camera distance", |ui| {
-                ui.add(egui::Slider::new(&mut p.camera_distance, 1.0..=10.0).suffix(" m"));
-            });
+    ui.label(
+        egui::RichText::new(
+            "Indoors (in a building, under a roof) the sun's shadow keeps it dimmer. Mazes with ceilings have a fixed light \
+             that casts none. The flashlight's shadows are its own setting (below).",
+        )
+        .small()
+        .weak(),
+    );
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Flashlight (I)").strong());
+    egui::Grid::new("flashlight").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Brightness", |ui| {
+            ui.add(egui::Slider::new(&mut p.flashlight_power, 1.0e5..=4.0e7).suffix(" lm").logarithmic(true));
         });
-        ui.label(
-            egui::RichText::new(
-                "The turn radius grows with the square of the speed: sprinting (Shift) turns about three \
-                 times as wide, walking slowly (C) on the spot.",
-            )
-            .small()
-            .weak(),
-        );
+        row(ui, "Range", |ui| {
+            ui.add(egui::Slider::new(&mut p.flashlight_range, 5.0..=300.0).suffix(" m").logarithmic(true));
+        });
+        row(ui, "Beam", |ui| {
+            ui.add(egui::Slider::new(&mut p.flashlight_beam, 5.0..=150.0).suffix("°").text("across"));
+        });
+        row(ui, "Shadows", |ui| {
+            ui.checkbox(&mut p.flashlight_shadows, "what it lights casts shadows");
+        });
     });
-    egui::CollapsingHeader::new("Vehicles").default_open(false).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.manual_gears);
-            ui.label("Change gear by hand (Z down, X up)");
-        });
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.steer_by_camera);
-            ui.label("Steer themselves the way the camera looks (no A/D)");
-        });
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.sticky_wheels);
-            ui.label("Wheels pull towards the surface they're on (up walls)");
-        });
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.vehicle_damage);
-            ui.label("Wear out under shots, blasts, blows and crashes, and blow up");
-        });
-        ui.add_space(4.0);
-        egui::Grid::new("vehicles").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Toughness", |ui| {
-                let tough = egui::Slider::new(&mut p.vehicle_toughness, 0.1..=10.0).suffix("×").text("how much they take").logarithmic(true);
-                ui.add_enabled(p.vehicle_damage, tough);
-            });
-            row(ui, "Sticky wheels", |ui| {
-                let strength = egui::Slider::new(&mut p.sticky_strength, 0.25..=4.0).suffix("×").text("how hard they pull").logarithmic(true);
-                ui.add_enabled(p.sticky_wheels, strength);
-            });
-            let h = &mut p.handling;
-            row(ui, "Cornering grip", |ui| {
-                ui.add(egui::Slider::new(&mut h.grip, 5.0..=80.0).suffix(" m/s²").text("how fast it turns at speed").logarithmic(true));
-            });
-            row(ui, "Steering fade", |ui| {
-                ui.add(egui::Slider::new(&mut h.fade, 5.0..=200.0).suffix(" m/s").text("half the lock at this speed").logarithmic(true));
-            });
-            row(ui, "Steering speed", |ui| {
-                ui.add(egui::Slider::new(&mut h.rate, 1.0..=30.0).suffix(" /s").text("straight to full lock").logarithmic(true));
-            });
-            row(ui, "", |ui| {
-                if ui.button("Defaults").clicked() {
-                    *h = crate::vehicles::Handling::DEFAULT;
-                }
-            });
-        });
-        ui.label(
-            egui::RichText::new(
-                "Turning at speed is held back by the grip (how hard the tyres can pull it round, about 20 m/s² \
-                 for a sporty car) and by the steering turning the wheels less the faster it goes (the fade). \
-                 Raise both to turn faster at speed. Steering by the camera, the vehicle brings its nose round \
-                 to where you look, going forwards or back. Upside down or on its side, E turns it back over.",
-            )
-            .small()
-            .weak(),
-        );
+}
+
+/// Models or pictures; what's torn apart and what breaks.
+fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool) {
+    ui.horizontal(|ui| {
+        switch(ui, models);
+        ui.label("3D models for the creatures and the weapons (M); off, pictures");
     });
-    egui::CollapsingHeader::new("Mobility").default_open(false).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.surfboard);
-            ui.label("Surfboard: hold Ctrl to ride it");
+    ui.add_space(4.0);
+    egui::Grid::new("gibs").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Pieces kept", |ui| {
+            ui.add(egui::Slider::new(&mut p.gibs, 0..=1500).text("of what's torn apart (0: none)"));
         });
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.dash);
-            ui.label("Dash: jump again in mid-air");
-        });
-        ui.horizontal(|ui| {
-            switch(ui, &mut p.glider);
-            ui.label("Hang glider: G opens it (and folds it); off the ground, it flies");
-        });
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Surfboard").strong());
-        egui::Grid::new("surfboard").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Hover height", |ui| {
-                ui.add(egui::Slider::new(&mut p.hover_height, 0.1..=2.0).suffix(" m"));
-            });
-            row(ui, "Hover spring", |ui| {
-                ui.add(egui::Slider::new(&mut p.hover_bounce, 0.4..=4.0).suffix(" bounces/s").logarithmic(true));
-            });
-            row(ui, "Lift", |ui| {
-                ui.add(egui::Slider::new(&mut p.board_lift, 0.0..=0.95).text("× gravity").fixed_decimals(2));
-            });
-            row(ui, "Top speed", |ui| {
-                ui.add(egui::Slider::new(&mut p.board_speed, 4.0..=40.0).suffix(" m/s"));
-            });
-            row(ui, "Thrust", |ui| {
-                ui.add(egui::Slider::new(&mut p.board_thrust, 2.0..=100.0).suffix(" m/s²").logarithmic(true));
-            });
-            row(ui, "Friction", |ui| {
-                ui.add(egui::Slider::new(&mut p.board_friction, 0.0..=20.0).suffix(" m/s²"));
-            });
-            row(ui, "Dash", |ui| {
-                ui.horizontal(|ui| {
-                    for d in DashMode::ALL {
-                        ui.selectable_value(&mut p.dash_mode, d, d.name()).on_hover_text(d.about());
-                    }
-                });
-            });
-            row(ui, "Dash speed", |ui| {
-                ui.add(egui::Slider::new(&mut p.dash_speed, 4.0..=60.0).suffix(" m/s"));
-            });
-            row(ui, "Dash time", |ui| {
-                ui.add(egui::Slider::new(&mut p.dash_time, 0.05..=1.0).suffix(" s"));
+        row(ui, "Breakable", |ui| {
+            ui.horizontal(|ui| {
+                switch(ui, &mut p.prop_damage);
+                ui.label("crates, wood, ice and foam break under shots, blasts, blows and hard knocks");
             });
         });
-        ui.label(
-            egui::RichText::new(format!(
-                "Shift boosts. Looking up or down while going forwards lifts or lowers the board, never by as much as \
-                 gravity. With the dash on, jump, then jump again in mid-air to dash (on the board or not). Dash: {d}.",
-                d = p.dash_mode.about().to_lowercase(),
-            ))
-            .small()
-            .weak(),
-        );
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Hang glider").strong());
-        egui::Grid::new("glider").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Glide ratio", |ui| {
-                ui.add(egui::Slider::new(&mut p.glide_ratio, 5.0..=20.0).suffix(" : 1").text("metres on for each one down, at best"));
-            });
-            row(ui, "Wing", |ui| {
-                ui.add(egui::Slider::new(&mut p.wing_area, 6.0..=30.0).suffix(" m²").text("bigger flies slower").logarithmic(true));
-            });
-            row(ui, "Bank", |ui| {
-                ui.add(egui::Slider::new(&mut p.bank, 10.0..=70.0).suffix("°").text("at most, turning"));
-            });
-        });
-        ui.label(
-            egui::RichText::new(
-                "It flies where you look: it banks to turn that way (A and D bank it further), and looking at the \
-                 horizon is its best glide. Look down to dive and pick up speed, up to climb on what speed you \
-                 have: too slow, or the nose too high, and it stalls. W noses it down, S up. Run off a drop with it \
-                 open to take off; it can't lift you off the flat.",
-            )
-            .small()
-            .weak(),
-        );
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Grappling hook and blink (spawn menu tools)").strong());
-        egui::Grid::new("tools").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            row(ui, "Hook reach", |ui| {
-                ui.add(egui::Slider::new(&mut p.grapple_reach, 10.0..=200.0).suffix(" m").logarithmic(true));
-            });
-            row(ui, "Throw speed", |ui| {
-                ui.add(egui::Slider::new(&mut p.grapple_speed, 10.0..=400.0).suffix(" m/s").text("of the hook, flying out").logarithmic(true));
-            });
-            row(ui, "Reel speed", |ui| {
-                ui.add(egui::Slider::new(&mut p.reel_speed, 0.0..=40.0).suffix(" m/s").text("0: just hang on, and swing"));
-            });
-            row(ui, "Shortest rope", |ui| {
-                ui.add(egui::Slider::new(&mut p.grapple_min, 0.5..=30.0).suffix(" m").text("reeled in no shorter").logarithmic(true));
-            });
-            row(ui, "Blink reach", |ui| {
-                ui.add(egui::Slider::new(&mut p.blink_reach, 5.0..=100.0).suffix(" m").logarithmic(true));
-            });
-        });
-        ui.label(egui::RichText::new("Thrown from a vehicle's seat, the hook reels the vehicle in.").small().weak());
-    });
-    egui::CollapsingHeader::new("Creatures").default_open(false).show(ui, |ui| {
-        egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            // How many of each, and how fast it goes.
-            for species in Species::ALL {
-                let k = species as usize;
-                row(ui, species.plural(), |ui| {
-                    ui.horizontal(|ui| {
-                        let most = if matches!(species, Species::Walker | Species::Fly | Species::Pigeon | Species::Sheep) { 100 } else { 30 };
-                        ui.spacing_mut().slider_width = 110.0;
-                        ui.add(egui::Slider::new(&mut e.count[k], 0..=most)).on_hover_text(species.about());
-                        let speed = match species {
-                            Species::Hopper => egui::Slider::new(&mut e.speed[k], 0.4..=2.0).text("× leap"),
-                            _ => egui::Slider::new(&mut e.speed[k], 0.2..=12.0).suffix(" m/s"),
-                        };
-                        ui.add(speed);
-                    });
-                });
-            }
-            row(ui, "Centipede length", |ui| {
-                ui.add(egui::Slider::new(&mut e.centipede_length, 1..=30).text("segments"));
-            });
-            row(ui, "Armed", |ui| {
-                ui.add(egui::Slider::new(&mut e.armed, 0.0..=1.0).text("share of walkers and flies").fixed_decimals(2));
-            });
-            row(ui, "Sight", |ui| {
-                ui.add(egui::Slider::new(&mut e.sight, 3.0..=100.0).suffix(" m").text("all but flies"));
-            });
-            row(ui, "Hearing", |ui| {
-                ui.add(egui::Slider::new(&mut e.hearing, 2.0..=50.0).suffix(" m").text("flies, spitters"));
-            });
-            row(ui, "Toughness", |ui| {
-                ui.add(egui::Slider::new(&mut e.toughness, 0.25..=5.0).text("× health").logarithmic(true));
-            });
-            row(ui, "Strength", |ui| {
-                ui.add(egui::Slider::new(&mut e.strength, 0.0..=5.0).text("× damage"));
-            });
-        });
-        ui.label(
-            egui::RichText::new(
-                "Numbers, length, armed and toughness apply to the next world generated. Armed ones carry a pistol, \
-                 javelins, a bow or a sword or, now and then, something worse; ghosts always carry energy balls. Speeds, sight and \
-                 hearing go for allies (from the spawn menu) too; toughness and strength only for enemies. Turtles, \
-                 sheep and pigeons are wildlife: after no one.",
-            )
-            .small()
-            .weak(),
-        );
     });
 }
 

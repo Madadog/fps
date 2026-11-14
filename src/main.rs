@@ -558,14 +558,70 @@ impl PlayerSettings {
     }
 }
 
-/// The pages of the menu.
+/// The pages of the menu: what world to make next, then how the game plays
+/// (in parts), and the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MenuTab {
-    /// What world to make next.
     #[default]
-    Generation,
-    /// How the game plays.
-    Settings,
+    World,
+    Player,
+    Mobility,
+    Weapons,
+    Creatures,
+    Vehicles,
+    Camera,
+    Sky,
+    Effects,
+    Controls,
+}
+
+impl MenuTab {
+    pub const ALL: [MenuTab; 10] = [
+        MenuTab::World,
+        MenuTab::Player,
+        MenuTab::Mobility,
+        MenuTab::Weapons,
+        MenuTab::Creatures,
+        MenuTab::Vehicles,
+        MenuTab::Camera,
+        MenuTab::Sky,
+        MenuTab::Effects,
+        MenuTab::Controls,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MenuTab::World => "World",
+            MenuTab::Player => "Player",
+            MenuTab::Mobility => "Mobility",
+            MenuTab::Weapons => "Weapons",
+            MenuTab::Creatures => "Creatures",
+            MenuTab::Vehicles => "Vehicles",
+            MenuTab::Camera => "Camera",
+            MenuTab::Sky => "Sky and light",
+            MenuTab::Effects => "Effects",
+            MenuTab::Controls => "Controls",
+        }
+    }
+
+    /// The page named `name` (by its start; any case, spaces or not);
+    /// "settings" is the first of the settings, "generation" the world.
+    pub fn named(name: &str) -> Option<MenuTab> {
+        let plain = |n: &str| n.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        let name = plain(name);
+        match name.as_str() {
+            "" => None,
+            "settings" => Some(MenuTab::Player),
+            "generation" => Some(MenuTab::World),
+            _ => MenuTab::ALL.into_iter().find(|t| plain(t.name()).starts_with(&name)),
+        }
+    }
+
+    /// One of the pages of settings (which can be put back to how they
+    /// were at the start).
+    pub fn settings(self) -> bool {
+        !matches!(self, MenuTab::World | MenuTab::Controls)
+    }
 }
 
 #[derive(Resource)]
@@ -597,7 +653,7 @@ impl Default for GameState {
     fn default() -> Self {
         Self {
             menu_open: true,
-            menu_tab: MenuTab::Generation,
+            menu_tab: MenuTab::World,
             win_dialog: false,
             regenerate: true,
             show_path: false,
