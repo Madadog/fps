@@ -61,9 +61,19 @@ use crate::{GameState, MainCamera, PlayerSettings};
 
 pub struct ModelPlugin;
 
+/// The models posed (the player's body among them).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AvatarSet;
+
+/// Where the body's left hand is this frame in third person (none: not
+/// shown), for the grappling hook's rope to start from.
+#[derive(Resource, Default)]
+pub struct AvatarHand(pub Option<Vec3>);
+
 impl Plugin for ModelPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FirstPersonHand>()
+            .init_resource::<AvatarHand>()
             .add_systems(Startup, load)
             .add_systems(PostStartup, (spawn_gun, spawn_javelin, spawn_arm, spawn_avatar))
             .add_systems(
@@ -73,6 +83,7 @@ impl Plugin for ModelPlugin {
                     (animate_gun, animate_javelin, animate_arm, animate_avatar).chain(),
                 )
                     .chain()
+                    .in_set(AvatarSet)
                     .after(crate::props::PhysicsSet)
                     .after(WeaponSet),
             );
@@ -496,6 +507,8 @@ mod centipede {
 
 #[derive(Resource)]
 struct ModelAssets {
+    /// A ball 1 m round, for the blink's glow in the body's hand.
+    orb: Handle<Mesh>,
     /// Per colour (of [`COLORS`]).
     walker: Vec<Vec<Handle<Mesh>>>,
     fly: Vec<Vec<Handle<Mesh>>>,
@@ -1588,6 +1601,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     let board = board_meshes().map(&mut add);
     let glider = add(glider_mesh());
     let fist = fist_meshes().map(&mut add);
+    let orb = add(Sphere::new(1.0).mesh().ico(2).expect("valid icosphere"));
     let javelin = JavelinLook {
         mesh: add(javelin_mesh()),
         material: materials.add(StandardMaterial { perceptual_roughness: 0.55, reflectance: 0.3, ..default() }),
@@ -1629,6 +1643,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         javelin,
         arm: fist,
         shards,
+        orb,
     });
 }
 
@@ -3086,6 +3101,13 @@ struct Avatar {
     /// The last shot seen, to roll the flash afresh for each.
     since_shot: f32,
     roll: f32,
+    /// The left arm working a tool (the grappling hook, blink): how far
+    /// it's raised (eased), the way it points, and the blink's glow in its
+    /// hand (and how bright, eased).
+    left: f32,
+    left_aim: Vec3,
+    orb: Entity,
+    glow: f32,
 }
 
 /// Walker feet: middle and radii, on the shin.
@@ -3339,6 +3361,26 @@ fn seat_pose(seat: &crate::player::Seat) -> Pose {
     }
     p
 }
+
+/// Landing from a blink: knees bent, leaning into it, arms out.
+fn brace_pose() -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    for side in 0..2 {
+        let out = outwards(side);
+        p.turns[THIGHS[side]] = Vec3::new(0.8, 0.0, out * 0.2);
+        p.turns[SHINS[side]] = Vec3::new(-1.3, 0.0, 0.0);
+        p.turns[ARMS[side]] = Vec3::new(0.35, 0.0, out * 0.75);
+        p.turns[FOREARMS[side]] = Vec3::new(0.5, 0.0, 0.0);
+    }
+    p.turns[TORSO] = Vec3::new(-0.3, 0.0, 0.0);
+    p.turns[HEAD] = Vec3::new(0.25, 0.0, 0.0);
+    p.rise = plant(&p);
+    p
+}
+
+/// How big the blink's glow in the left hand is, at its brightest (m).
+const ORB: f32 = 0.11;
 
 /// Dashing: on foot, a lunge with the arms swept back and a leg trailing;
 /// on the board (`board` 1), a low tuck.
@@ -3597,6 +3639,9 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         .id();
     let tiny = Transform::from_scale(Vec3::splat(1e-4));
     let glider = commands.spawn((Mesh3d(assets.glider.clone()), MeshMaterial3d(assets.metal.clone()), tiny, Visibility::Inherited)).id();
+    // The blink's glow, in the left hand (tiny while it isn't there).
+    let held = Transform::from_translation(HAND).with_scale(Vec3::splat(1e-4));
+    let orb = commands.spawn((Mesh3d(assets.orb.clone()), MeshMaterial3d(assets.cold.clone()), held, ChildOf(parts[walker::FOREARMS[0]]))).id();
     commands.entity(root).insert(Avatar {
         parts,
         arms,
@@ -3622,6 +3667,10 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         falling: 0.0,
         since_shot: 10.0,
         roll: 0.0,
+        left: 0.0,
+        left_aim: Vec3::NEG_Z,
+        orb,
+        glow: 0.0,
     });
 }
 
@@ -3636,6 +3685,7 @@ fn animate_avatar(
     combat: Res<Combat>,
     quiver: Res<Quiver>,
     (energy, grip, swing, bow): (Res<PlayerEnergy>, Res<Grip>, Res<Swing>, Res<Bow>),
+    (tools, mut left_hand): (Res<crate::tools::Tools>, ResMut<AvatarHand>),
     mut world: ResMut<CollisionWorld>,
     mut avatars: Query<(&mut Avatar, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<Avatar>>,
@@ -3647,6 +3697,8 @@ fn animate_avatar(
     // `crate::player_sprite`. But for sitting in a vehicle.)
     let seen = player.body_seen() && (game.models || player.seat.is_some());
     visibility.set_if_neq(if seen { Visibility::Inherited } else { Visibility::Hidden });
+    left_hand.0 = None;
+    let tool = tools.shown();
     let t = combat.since_shot;
     let weapon = settings.weapon;
     let firing = seen && arm(weapon).is_some() && flashes(weapon) && t < 0.06;
@@ -3691,6 +3743,13 @@ fn animate_avatar(
     let ahead = if flying { -0.03 * speed } else { -0.012 * speeding }.clamp(-0.4, 0.2);
     let side = (0.8 * speed * player.turn / GRAVITY).clamp(-0.35, 0.35);
     let on_foot = Vec2::new(ahead - 0.3 * a.dash.max(a.sling), side) * (1.0 - 0.7 * a.air);
+    // On the grappling hook's rope, pulled tight: leaning with the pull.
+    let hooked = tool.hook.filter(|(_, bit)| *bit && player.rope.is_some_and(|r| r.taut)).map(|(at, _)| at);
+    let pull = hooked.map_or(Vec2::ZERO, |at| {
+        let d = Vec3::new(at.x - player.pos.x, 0.0, at.z - player.pos.z).normalize_or_zero();
+        Vec2::new(-0.35 * d.dot(forward), 0.35 * d.dot(left))
+    });
+    let on_foot = on_foot + pull;
     let on_board = Vec2::new(
         (-0.015 * accel.dot(forward)).clamp(-0.3, 0.2),
         (0.8 * accel.dot(left) / GRAVITY).clamp(-0.45, 0.45),
@@ -3763,6 +3822,10 @@ fn animate_avatar(
         root.translation = root.translation.lerp(player.pos, a.prone);
         pose = pose.mix(&body_pose(&Motion { flying: true, ..motion }), a.prone);
     }
+    // Just blinked: braced as it lands, easing out.
+    if tool.arrived > 1e-3 && player.seat.is_none() {
+        pose = pose.mix(&brace_pose(), ease_in_out(tool.arrived));
+    }
     let rot = match player.seat {
         Some(seat) => {
             *root = Transform::from_translation(seat.hips - seat.rot * WALKER_JOINTS[walker::PELVIS].1).with_rotation(seat.rot);
@@ -3824,6 +3887,32 @@ fn animate_avatar(
             _ => aim_arm(&mut local, aim, a.aim),
         }
     }
+    // The left arm and the tools: thrown out after the hook as it flies,
+    // then along the rope to it; raised with the blink's glow in its hand
+    // while one's aimed. (Not with the bow in it.)
+    let (eye_at, look) = player.sight();
+    let reach = match (tool.hook, tool.aiming) {
+        (Some((at, _)), _) => Some(at),
+        (None, Some(_)) => Some(eye_at + (look * 0.6 + Vec3::Y * 0.7).normalize() * 2.0),
+        _ => None,
+    };
+    let working = reach.is_some() && player.seat.is_none() && weapon != Weapon::Bow;
+    a.left += ((working as u8 as f32) - a.left) * ease(if working { 22.0 } else { 6.0 });
+    if let Some(at) = reach.filter(|_| working) {
+        let shoulder = root.transform_point(globals(&local)[walker::ARMS[0]].translation);
+        a.left_aim = (at - shoulder).normalize_or(look);
+    }
+    if a.left > 0.01 {
+        aim_limb(&mut local, 0, rot.inverse() * a.left_aim, None, a.left);
+    }
+    let glowing = tool.aiming.is_some() && working;
+    a.glow += ((glowing as u8 as f32) - a.glow) * ease(10.0);
+    if let Ok(mut orb) = parts.get_mut(a.orb) {
+        let pulse = 1.0 + 0.15 * (a.time * 9.0).sin();
+        orb.scale = Vec3::splat((ORB * a.glow * pulse).max(1e-4));
+    }
+    let hand = globals(&local)[walker::FOREARMS[0]].transform_point(HAND);
+    left_hand.0 = Some(root.transform_point(hand));
     // The bow up along the arm as it's raised; its string drawn back.
     if let Some(k) = arm(Weapon::Bow)
         && let Some(&held) = a.arms.get(k)

@@ -46,7 +46,7 @@ const WEIGHT: f32 = 80.0;
 const TOW_SLACK: f32 = 0.5;
 const TOW_NEAR: f32 = 3.5;
 /// After a blink, the next can't be for this long (s).
-const BLINK_REST: f32 = 0.35;
+pub const BLINK_REST: f32 = 0.35;
 /// The left hand in first person (from the eye, at the default field of
 /// view): where it rests, low at the bottom left; up in view working a
 /// tool; thrown forward. (It's the same fist and forearm as the right's:
@@ -58,8 +58,10 @@ const FIST_THROWN: Vec3 = Vec3::new(-0.07 * NEAR, -0.08 * NEAR, -0.46 * NEAR);
 /// How much nearer than they were first set (0.3 m off at rest) the left
 /// hand's places are, in the same places on the screen.
 const NEAR: f32 = 0.166 / 0.3;
-/// How long the blink's flash in the hand lasts (s).
+/// How long the blink's flash in the hand lasts (s), and its streak seen
+/// from outside.
 const FLASH: f32 = 0.3;
+const STREAK: f32 = 0.25;
 
 /// What the hook's in.
 #[derive(Clone, Copy, Debug)]
@@ -106,9 +108,33 @@ pub struct Tools {
     glow: f32,
     flash: f32,
     time: f32,
+    /// The last blink: from where, to where, and how long ago (s).
+    blinked: Option<(Vec3, Vec3, f32)>,
+}
+
+/// What the tools are up to, as the body shows it in third person
+/// ([`crate::models`]): where the hook is (and whether it's in something),
+/// whether a blink's being aimed (and where it would go), and how long
+/// since the last blink, as a share of the rest after it (1 just now, 0
+/// long since).
+pub struct ToolsShown {
+    pub hook: Option<(Vec3, bool)>,
+    pub aiming: Option<Option<Vec3>>,
+    pub arrived: f32,
 }
 
 impl Tools {
+    /// What the body should show of them.
+    pub fn shown(&self) -> ToolsShown {
+        let hook = match self.line {
+            Line::Stowed => None,
+            Line::Out { at, .. } => Some((at, false)),
+            Line::In { at, .. } => Some((at, true)),
+        };
+        let arrived = self.blinked.map_or(0.0, |(.., since)| (1.0 - since / BLINK_REST).clamp(0.0, 1.0));
+        ToolsShown { hook, aiming: self.blink, arrived }
+    }
+
     /// Where the hook is, if it's out.
     fn hook_at(&self) -> Option<Vec3> {
         match self.line {
@@ -127,7 +153,10 @@ impl Plugin for ToolsPlugin {
             .add_systems(Update, (grapple, blink).chain().before(PlayerSet))
             .add_systems(PostStartup, spawn_left)
             .add_systems(Update, left_hand.after(PlayerSet).before(crate::combat::WeaponSet))
-            .add_systems(Update, (draw, aim_blink).chain().after(PlayerSet).after(CreatureSet).after(crate::props::PhysicsSet));
+            .add_systems(
+                Update,
+                (draw, aim_blink).chain().after(PlayerSet).after(CreatureSet).after(crate::props::PhysicsSet).after(crate::models::AvatarSet),
+            );
     }
 }
 
@@ -509,6 +538,9 @@ fn blink(
     mut sfx: ResMut<Sfx>,
 ) {
     tools.rest -= time.delta_secs();
+    if let Some((.., since)) = &mut tools.blinked {
+        *since += time.delta_secs();
+    }
     let on = using(Spawnable::Blink, (&*spawn, &*game, &*settings, &*possession), &cursor);
     let held = mouse.pressed(MouseButton::Right);
     if !on || player.seat.is_some() || player.puppet {
@@ -527,6 +559,7 @@ fn blink(
     }
     (tools.rest, tools.flash) = (BLINK_REST, 1.0);
     let from = player.pos;
+    tools.blinked = Some((from, to, 0.0));
     effects.burst(Burst::Zap, from, Vec3::Y);
     effects.burst(Burst::Zap, to, Vec3::Y);
     sfx.at(Sound::Blink, from);
@@ -537,7 +570,13 @@ fn blink(
 }
 
 /// The rope from the hand to the hook, and the hook, while it's out.
-fn draw(tools: Res<Tools>, player: Res<Player>, settings: Res<PlayerSettings>, mut transforms: Query<&mut Transform>) {
+fn draw(
+    tools: Res<Tools>,
+    player: Res<Player>,
+    settings: Res<PlayerSettings>,
+    held: Res<crate::models::AvatarHand>,
+    mut transforms: Query<&mut Transform>,
+) {
     let (Some(rope), Some(hook)) = (tools.rope, tools.hook) else { return };
     let hidden = Transform::from_scale(Vec3::splat(1e-4));
     let Some(at) = tools.hook_at() else {
@@ -548,7 +587,8 @@ fn draw(tools: Res<Tools>, player: Res<Player>, settings: Res<PlayerSettings>, m
         }
         return;
     };
-    let from = hand(&player, &tools, settings.fov);
+    // (In third person, from the body's left hand.)
+    let from = held.0.filter(|_| player.third_person && player.free.is_none()).unwrap_or_else(|| hand(&player, &tools, settings.fov));
     let way = (at - from).normalize_or(Vec3::NEG_Z);
     if let Ok(mut tf) = transforms.get_mut(rope) {
         let rotation = Quat::from_rotation_arc(Vec3::Y, way);
@@ -562,6 +602,19 @@ fn draw(tools: Res<Tools>, player: Res<Player>, settings: Res<PlayerSettings>, m
 /// Aiming a blink: a ring where the feet would be and a line up to the
 /// head; a cross where the crosshair is if there's no room.
 fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Player>) {
+    // Just blinked (seen from outside): a streak from where the body left
+    // to where it landed, fading fast.
+    if let Some((from, to, since)) = tools.blinked
+        && since < STREAK
+        && (player.third_person || player.free.is_some())
+    {
+        let fade = 1.0 - since / STREAK;
+        let side = (to - from).cross(Vec3::Y).normalize_or(Vec3::X) * 0.12;
+        for (k, lift) in [(0.0, 0.0), (1.0, 0.45), (-1.0, -0.45)] {
+            let off = side * k + Vec3::Y * lift;
+            gizmos.line(from + off, to + off, Color::srgba(0.6, 0.92, 1.0, fade * if k == 0.0 { 0.95 } else { 0.5 }));
+        }
+    }
     let Some(to) = tools.blink else { return };
     let color = Color::srgba(0.55, 0.9, 1.0, 0.8);
     match to {
