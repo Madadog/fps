@@ -19,6 +19,7 @@
 //! the air, and follow the bumps of the ground.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use bevy::asset::RenderAssetUsages;
@@ -34,12 +35,21 @@ use crate::enemies::{COLORS, Side};
 use crate::explosives::ShellAssets;
 use crate::maze::Rng;
 use crate::player::GRAVITY;
-use crate::{CurrentWorld, GameState, MainCamera, MazeEntity};
+use crate::{CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
 /// Holes kept; more and the oldest go.
 const HOLES: usize = 250;
-/// Pieces of what's been torn apart kept; more and the oldest go.
-const DEBRIS: usize = 400;
+/// Pieces of what's been torn apart kept (as the settings have it,
+/// [`crate::PlayerSettings::gibs`]); more and the oldest go; none: none are
+/// made. Kept here for [`tear_off`], which has no settings to hand.
+static GIBS: AtomicUsize = AtomicUsize::new(400);
+
+/// How many pieces one thing coming apart may make, of the `n` it would:
+/// no more than a quarter of what's kept (none, if none are).
+pub fn budget(n: usize) -> usize {
+    let most = GIBS.load(Ordering::Relaxed);
+    if most == 0 { 0 } else { n.min((most / 4).max(1)) }
+}
 /// How much of its speed into a surface a piece keeps bouncing off it, and
 /// of its speed along it; slower than this (m/s), it comes to rest there
 /// (if the surface is a floor).
@@ -685,17 +695,20 @@ fn debris(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
+    settings: Res<PlayerSettings>,
     mut world: ResMut<CollisionWorld>,
     camera: Query<&Transform, (With<MainCamera>, Without<Debris>)>,
     mut pieces: Query<(Entity, &mut Debris, &mut Transform)>,
 ) {
+    let most = settings.gibs as usize;
+    GIBS.store(most, Ordering::Relaxed);
     let facing = camera.single().map_or(Quat::IDENTITY, |c| c.rotation);
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
     let count = pieces.iter().len();
-    if count > DEBRIS {
+    if count > most {
         let mut ages: Vec<(f32, Entity)> = pieces.iter().map(|(e, d, _)| (d.age, e)).collect();
         ages.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, e) in &ages[..count - DEBRIS] {
+        for (_, e) in &ages[..count - most] {
             commands.entity(*e).try_despawn();
         }
     }
@@ -751,7 +764,7 @@ fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f3
 }
 
 /// A piece of something torn apart: at `at`, turned by `rot`, looking like
-/// `look` placed `offset` from its middle.
+/// `look` placed `offset` from its middle. (None, if the settings keep none.)
 pub fn tear_off(
     commands: &mut Commands,
     look: (Mesh3d, MeshMaterial3d<StandardMaterial>),
@@ -759,6 +772,9 @@ pub fn tear_off(
     (at, rot): (Vec3, Quat),
     debris: Debris,
 ) {
+    if GIBS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let placed = Transform::from_translation(at).with_rotation(rot);
     let root = commands.spawn((MazeEntity, placed, Visibility::default(), debris)).id();
     commands.spawn((look, offset, ChildOf(root)));
@@ -874,6 +890,14 @@ mod tests {
             assert!(tf.translation.y > 0.05 && tf.translation.x < 2.95, "through it, at {}", tf.translation);
         }
         assert!(bounced && d.resting && (tf.translation.y - 0.1).abs() < 0.02, "{} resting {}", tf.translation, d.resting);
+    }
+
+    #[test]
+    fn a_burst_makes_no_more_than_its_share_of_the_pieces_kept() {
+        // (As many kept as by default: a quarter of them at once at most.)
+        assert_eq!(crate::PlayerSettings::default().gibs, 400);
+        assert_eq!(GIBS.load(Ordering::Relaxed), 400);
+        assert_eq!((budget(33), budget(500), budget(0)), (33, 100, 0));
     }
 
     #[test]

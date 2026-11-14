@@ -355,6 +355,9 @@ pub struct PlayerSettings {
     pub flashlight_range: f32,
     pub flashlight_beam: f32,
     pub flashlight_shadows: bool,
+    /// How many pieces of what's been torn apart (gibs) are kept at once:
+    /// more, and the oldest go (none: none are made).
+    pub gibs: u32,
     /// Vehicles: change gear by hand (Z down, X up) rather than leave it
     /// to the gearbox.
     pub manual_gears: bool,
@@ -471,6 +474,7 @@ impl Default for PlayerSettings {
             flashlight_range: 60.0,
             flashlight_beam: 45.0,
             flashlight_shadows: true,
+            gibs: 400,
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,

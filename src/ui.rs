@@ -1089,6 +1089,11 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             .small()
             .weak(),
         );
+        egui::Grid::new("gibs").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Pieces kept", |ui| {
+                ui.add(egui::Slider::new(&mut p.gibs, 0..=1500).text("of what's torn apart (0: none)"));
+            });
+        });
     });
     egui::CollapsingHeader::new("Weapons").default_open(false).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
