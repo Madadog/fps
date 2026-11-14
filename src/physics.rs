@@ -736,7 +736,10 @@ pub fn world_collider(tris: &[[Vec3; 3]]) -> Option<Collider> {
     let smooth = TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
     let plain = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
     let mesh = mesh(smooth).or_else(|_| mesh(plain)).ok()?;
-    Some(mesh.friction(0.7).collision_groups(groups(WORLD, PROPS | VEHICLES)).build())
+    // (Weightless: it's fixed, and Rapier would otherwise work out the
+    // weight of a city's million and a half triangles twice over, a tenth
+    // of a second in all, as it's put in and in the step after.)
+    Some(mesh.friction(0.7).density(0.0).collision_groups(groups(WORLD, PROPS | VEHICLES)).build())
 }
 
 /// What a mover is made of: a character's capsule (or cylinder).
