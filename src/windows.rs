@@ -107,7 +107,7 @@ fn shatter(
     mut meshes: ResMut<Assets<Mesh>>,
     maze: Res<MazeAssets>,
     mut sfx: ResMut<Sfx>,
-    mut rng: Local<Option<Rng>>,
+    (mut rng, mut shard): (Local<Option<Rng>>, Local<Option<Handle<Mesh>>>),
 ) {
     let broken = std::mem::take(&mut world.breaks);
     if broken.is_empty() {
@@ -115,6 +115,9 @@ fn shatter(
     }
     let rng = rng.get_or_insert_with(|| Rng::new(0x61A55));
     let glass = maze.procedural[Mat::Glass as usize].clone();
+    // Every shard is the same box, scaled to its size (a mesh each would be
+    // hundreds made and sent to the GPU at once when a blast breaks many).
+    let shard = shard.get_or_insert_with(|| meshes.add(Cuboid::from_size(Vec3::ONE))).clone();
     let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
     let mut changed: Vec<u32> = Vec::new();
     for b in broken {
@@ -136,9 +139,9 @@ fn shatter(
             let side = p.normal * (unit(rng) - 0.5) * 2.0;
             let vel = b.blow * (0.4 + 0.6 * unit(rng)) + out * (1.0 + 1.5 * unit(rng)) + side;
             let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 18.0;
-            let mesh = meshes.add(Cuboid::from_size(h * 2.0));
             let debris = Debris::new(vel, spin, THICK, 4.0 + 3.0 * unit(rng), false);
-            effects::tear_off(&mut commands, (Mesh3d(mesh), MeshMaterial3d(glass.clone())), Transform::IDENTITY, (at, rot), debris);
+            let look = (Mesh3d(shard.clone()), MeshMaterial3d(glass.clone()));
+            effects::tear_off(&mut commands, look, Transform::from_scale(h * 2.0), (at, rot), debris);
         }
     }
     // The patches they were in, drawn again without them.
