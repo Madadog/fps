@@ -198,6 +198,22 @@ impl Weapon {
         matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity)
     }
 
+    /// Its clip, if it has one (with reloading on): how many rounds it
+    /// holds, how long reloading takes (s; loaded a round at a time, how
+    /// long each takes).
+    pub fn clip(self) -> Option<Clip> {
+        let clip = |size, time, one_by_one| Some(Clip { size, time, one_by_one });
+        match self {
+            Weapon::Gun => clip(12, 1.1, false),
+            Weapon::Smg => clip(40, 1.9, false),
+            Weapon::Shotgun => clip(6, 0.45, true),
+            Weapon::Rail => clip(4, 2.2, false),
+            Weapon::Rocket => clip(4, 2.4, false),
+            Weapon::Grenade => clip(6, 2.4, false),
+            _ => None,
+        }
+    }
+
     /// What it uses up, a round a shot.
     pub fn ammo(self) -> Option<Ammo> {
         match self {
@@ -263,11 +279,42 @@ impl Ammo {
     }
 }
 
+/// A weapon's clip ([`Weapon::clip`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clip {
+    pub size: u32,
+    pub time: f32,
+    pub one_by_one: bool,
+}
+
+/// Whether a weapon can fire now ([`Arsenal::spend`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fire {
+    /// It fires (a round's gone).
+    Go,
+    /// Not yet: reloading (or about to, its clip empty).
+    Wait,
+    /// Nothing left to fire: a click.
+    Dry,
+}
+
+/// How long before a reload's done its sound starts (s), so the clip
+/// clacks home as it ends.
+const RELOAD_SOUND: f32 = 0.33;
+
 /// The ammunition in hand.
 #[derive(Resource)]
 pub struct Arsenal {
-    /// Per [`Ammo`].
+    /// Per [`Ammo`]: what's carried besides what's loaded (the reserve).
     pub ammo: [u32; 5],
+    /// Per [`Weapon`]: what's loaded in its clip.
+    pub clip: [u32; Weapon::ALL.len()],
+    /// The weapon in hand is being reloaded: how long until it's done (the
+    /// shotgun's: until the next shell's in).
+    pub reloading: Option<f32>,
+    /// How far down the weapon in hand is dipped for reloading (0 to 1,
+    /// eased), for its animation.
+    pub dip: f32,
     /// Said on the HUD for a moment (what was picked up, what's run out),
     /// and for how much longer.
     pub note: Option<(String, f32)>,
@@ -275,27 +322,109 @@ pub struct Arsenal {
 
 impl Default for Arsenal {
     fn default() -> Self {
-        Arsenal { ammo: Ammo::ALL.map(|a| a.amounts().0), note: None }
+        let clip = Weapon::ALL.map(|w| w.clip().map_or(0, |c| c.size));
+        Arsenal { ammo: Ammo::ALL.map(|a| a.amounts().0), clip, reloading: None, dip: 0.0, note: None }
     }
 }
 
 impl Arsenal {
-    /// How many rounds are left for `weapon` (none: it doesn't use any).
+    /// How many rounds are left for `weapon` besides what's loaded (none:
+    /// it doesn't use any).
     pub fn left(&self, weapon: Weapon) -> Option<u32> {
         weapon.ammo().map(|a| self.ammo[a as usize])
     }
 
-    /// Use up a round for `weapon`, if it needs one and there is one
-    /// (`unlimited`: there always is). False if it can't shoot.
-    pub fn spend(&mut self, weapon: Weapon, unlimited: bool) -> bool {
-        let Some(ammo) = weapon.ammo().filter(|_| !unlimited) else { return true };
-        let left = &mut self.ammo[ammo as usize];
-        if *left == 0 {
-            self.say(format!("Out of {}", ammo.name()));
+    /// How many are loaded in `weapon`'s clip (none: it has none).
+    pub fn loaded(&self, weapon: Weapon) -> Option<u32> {
+        weapon.clip().map(|_| self.clip[weapon as usize])
+    }
+
+    /// Fire `weapon` if it can (using up a round if it needs one, from its
+    /// clip with `clips` on, else from what's carried; `unlimited`: what's
+    /// carried never runs out). An empty clip with more to load waits for
+    /// its reload; the shotgun, being loaded, fires the shells it has
+    /// (cutting the reload short). Nothing left at all: a click, said so.
+    pub fn spend(&mut self, weapon: Weapon, unlimited: bool, clips: bool) -> Fire {
+        let Some(ammo) = weapon.ammo() else { return Fire::Go };
+        let (k, a) = (weapon as usize, ammo as usize);
+        let Some(clip) = weapon.clip().filter(|_| clips) else {
+            if unlimited {
+                return Fire::Go;
+            }
+            if self.ammo[a] == 0 {
+                self.say(format!("Out of {}", ammo.name()));
+                return Fire::Dry;
+            }
+            self.ammo[a] -= 1;
+            return Fire::Go;
+        };
+        if self.reloading.is_some() {
+            if !(clip.one_by_one && self.clip[k] > 0) {
+                return Fire::Wait;
+            }
+            self.reloading = None;
+        }
+        if self.clip[k] == 0 {
+            if self.ammo[a] == 0 && !unlimited {
+                self.say(format!("Out of {}", ammo.name()));
+                return Fire::Dry;
+            }
+            self.reload(weapon, unlimited);
+            return Fire::Wait;
+        }
+        self.clip[k] -= 1;
+        Fire::Go
+    }
+
+    /// Start reloading `weapon` (in hand), if its clip isn't full, there's
+    /// more to load and it isn't already: whether it did.
+    pub fn reload(&mut self, weapon: Weapon, unlimited: bool) -> bool {
+        let (Some(clip), Some(ammo)) = (weapon.clip(), weapon.ammo()) else { return false };
+        let more = unlimited || self.ammo[ammo as usize] > 0;
+        if self.reloading.is_some() || self.clip[weapon as usize] >= clip.size || !more {
             return false;
         }
-        *left -= 1;
+        self.reloading = Some(clip.time);
         true
+    }
+
+    /// Time going by for `weapon` in hand: a reload going on (the whole
+    /// clip loaded at its end, or the shotgun's shells one by one until
+    /// it's full or there are none left), or starting by itself with its
+    /// clip empty and more to load. The sound to play, if any.
+    pub fn tick(&mut self, weapon: Weapon, unlimited: bool, dt: f32) -> Option<Sound> {
+        let (Some(clip), Some(ammo)) = (weapon.clip(), weapon.ammo()) else {
+            self.reloading = None;
+            return None;
+        };
+        let (k, a) = (weapon as usize, ammo as usize);
+        if self.reloading.is_none() && self.clip[k] == 0 {
+            self.reload(weapon, unlimited);
+        }
+        let left = self.reloading?;
+        let now = left - dt;
+        // (The whole clip's sound starts just before it's in.)
+        let mut sound = (!clip.one_by_one && left > RELOAD_SOUND && now <= RELOAD_SOUND).then_some(Sound::Reload);
+        if now > 0.0 {
+            self.reloading = Some(now);
+            return sound;
+        }
+        let room = clip.size - self.clip[k].min(clip.size);
+        let moved = if clip.one_by_one { room.min(1) } else { room };
+        let moved = if unlimited { moved } else { moved.min(self.ammo[a]) };
+        self.clip[k] += moved;
+        if !unlimited {
+            self.ammo[a] -= moved;
+        }
+        self.reloading = None;
+        if clip.one_by_one {
+            sound = (moved > 0).then_some(Sound::ShellIn);
+            let more = unlimited || self.ammo[a] > 0;
+            if self.clip[k] < clip.size && more {
+                self.reloading = Some(clip.time + now);
+            }
+        }
+        sound
     }
 
     /// `n` more of `ammo`, as far as there's room: how many were taken.
@@ -306,11 +435,16 @@ impl Arsenal {
         taken
     }
 
-    /// At least what there is to start with, of everything (back to life).
+    /// At least what there is to start with, of everything, and every clip
+    /// full (back to life).
     pub fn top_up(&mut self) {
         for a in Ammo::ALL {
             self.ammo[a as usize] = self.ammo[a as usize].max(a.amounts().0);
         }
+        for w in Weapon::ALL {
+            self.clip[w as usize] = self.clip[w as usize].max(w.clip().map_or(0, |c| c.size));
+        }
+        self.reloading = None;
     }
 
     pub fn say(&mut self, text: String) {
@@ -465,6 +599,7 @@ impl Plugin for CombatPlugin {
             (
                 (reset, javelin::reset, energy::reset, sword::reset, bow::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
                 switch_weapon,
+                reload,
                 fire,
                 javelin::wield,
                 energy::wield,
@@ -496,6 +631,7 @@ fn setup(mut commands: Commands, server: Res<AssetServer>) {
     let frames: Vec<Vec<Handle<Image>>> = Weapon::ALL.iter().map(|w| frame_names(*w).into_iter().map(image).collect()).collect();
     commands.spawn((
         Held { bob: 0.0, sway: 0.0, time: 0.0 },
+        UiTransform::IDENTITY,
         ImageNode::new(frames[Weapon::Gun as usize][0].clone()),
         Node {
             position_type: PositionType::Absolute,
@@ -581,10 +717,40 @@ fn switch_weapon(
         combat.since_switch = 0.0;
         combat.since_shot = 10.0;
         combat.armed = false;
+        // (A reload under way is given up.)
+        (arsenal.reloading, arsenal.dip) = (None, 0.0);
         if game.playing() {
             sfx.play(Sound::Switch);
         }
     }
+}
+
+/// With reloading on, R reloads the weapon in hand (if its clip isn't full
+/// and there's more to load); a reload goes on, and one starts by itself
+/// when a clip runs empty. The weapon dips out of the way while it's
+/// reloaded.
+fn reload(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    mut arsenal: ResMut<Arsenal>,
+    mut sfx: ResMut<Sfx>,
+) {
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    let weapon = settings.weapon;
+    if !settings.reloading {
+        arsenal.reloading = None;
+    } else {
+        if game.aiming() && keys.just_pressed(KeyCode::KeyR) {
+            arsenal.reload(weapon, settings.unlimited_ammo);
+        }
+        if let Some(sound) = arsenal.tick(weapon, settings.unlimited_ammo, dt) {
+            sfx.play(sound);
+        }
+    }
+    let down = arsenal.reloading.is_some() as u8 as f32;
+    arsenal.dip += (down - arsenal.dip) * (1.0 - (-9.0 * dt).exp());
 }
 
 /// A gunshot by `by`, on `side`, from `from` along `dir`: it stops at the
@@ -763,11 +929,15 @@ fn fire(
         return;
     }
     let Some(burst) = burst(weapon, &settings, combat.bloom) else { return };
-    if !arsenal.spend(weapon, settings.unlimited_ammo) {
-        // A click, and the trigger has to be pulled again.
-        sfx.play(Sound::DryFire);
-        combat.armed = false;
-        return;
+    match arsenal.spend(weapon, settings.unlimited_ammo, settings.reloading) {
+        Fire::Go => {}
+        Fire::Wait => return,
+        Fire::Dry => {
+            // A click, and the trigger has to be pulled again.
+            sfx.play(Sound::DryFire);
+            combat.armed = false;
+            return;
+        }
     }
     combat.cooldown = burst.period;
     combat.since_shot = 0.0;
@@ -878,6 +1048,7 @@ fn suffer(
     combat.died = 2.5;
     combat.grace = 3.0;
     combat.health = settings.health;
+    // (Any reload's given up, every clip full again.)
     arsenal.top_up();
     let Some(current) = current else { return };
     player.place(current.cell_eye(current.start()), current.start_facing());
@@ -953,9 +1124,10 @@ fn show_weapon(
     settings: Res<PlayerSettings>,
     player: Res<Player>,
     assets: Option<Res<WeaponAssets>>,
-    mut sprites: Query<(&mut Held, &mut ImageNode, &mut Node, &mut Visibility)>,
+    arsenal: Res<Arsenal>,
+    mut sprites: Query<(&mut Held, &mut ImageNode, &mut Node, &mut UiTransform, &mut Visibility)>,
 ) {
-    let (Some(assets), Ok((mut held, mut image, mut node, mut visibility))) = (assets, sprites.single_mut()) else { return };
+    let (Some(assets), Ok((mut held, mut image, mut node, mut turned, mut visibility))) = (assets, sprites.single_mut()) else { return };
     // Energy balls go round you instead.
     let weapon = settings.weapon;
     let frames = &assets.frames[weapon as usize];
@@ -1008,9 +1180,19 @@ fn show_weapon(
     let raise = (combat.since_switch / RAISE).min(1.0);
     let drop = drop.max((1.0 - raise).powi(2));
     let jitter = Vec2::new((held.time * 71.0).sin(), (held.time * 53.0).cos()) * 0.35 * shake;
-    node.margin.left = Val::Vh(-GUN_SIZE / 2.0 + held.bob.sin() * 1.6 * held.sway + jitter.x);
-    node.bottom = Val::Vh(-(held.bob * 2.0).cos().abs() * 1.2 * held.sway - kick - drop * GUN_SIZE + jitter.y);
+    // Reloading: dipped down and tilted over.
+    let dip = arsenal.dip * arsenal.dip * (3.0 - 2.0 * arsenal.dip);
+    node.margin.left = Val::Vh(-GUN_SIZE / 2.0 + held.bob.sin() * 1.6 * held.sway + jitter.x + 4.0 * dip);
+    node.bottom = Val::Vh(-(held.bob * 2.0).cos().abs() * 1.2 * held.sway - kick - drop * GUN_SIZE + jitter.y - DIP * dip);
+    let tilt = Rot2::radians(0.45 * dip);
+    if turned.rotation != tilt {
+        turned.rotation = tilt;
+    }
 }
+
+/// How far the weapon sprite dips while reloading (a share of the window's
+/// height, in hundredths).
+const DIP: f32 = 9.0;
 
 #[cfg(test)]
 mod tests {
@@ -1095,32 +1277,143 @@ mod tests {
 
     #[test]
     fn ammunition_runs_out_and_is_picked_up() {
+        // With reloading off: a round a shot from what's carried.
         let mut a = Arsenal::default();
+        let go = |a: &mut Arsenal, w: Weapon, unlimited: bool| a.spend(w, unlimited, false) == Fire::Go;
         assert_eq!(a.left(Weapon::Gun), Some(Ammo::Bullets.amounts().0));
         assert_eq!(a.left(Weapon::Javelin), None);
         // The pistol and the machine gun share their bullets.
-        assert!(a.spend(Weapon::Gun, false) && a.spend(Weapon::Smg, false));
+        assert!(go(&mut a, Weapon::Gun, false) && go(&mut a, Weapon::Smg, false));
         assert_eq!(a.left(Weapon::Smg), Some(Ammo::Bullets.amounts().0 - 2));
         // The last rocket, then none: it says so, and can't shoot.
         a.ammo[Ammo::Rockets as usize] = 1;
-        assert!(a.spend(Weapon::Rocket, false) && !a.spend(Weapon::Rocket, false));
+        assert!(go(&mut a, Weapon::Rocket, false) && a.spend(Weapon::Rocket, false, false) == Fire::Dry);
         assert!(a.note.as_ref().is_some_and(|(n, _)| n == "Out of rockets"));
         // Unless it never runs out; and what uses none always can.
-        assert!(a.spend(Weapon::Rocket, true) && a.spend(Weapon::Javelin, false) && a.spend(Weapon::Gravity, false));
+        assert!(go(&mut a, Weapon::Rocket, true) && go(&mut a, Weapon::Javelin, false) && go(&mut a, Weapon::Gravity, false));
         assert_eq!(a.left(Weapon::Rocket), Some(0));
         // Boxes fill it up, as far as can be carried.
         let (_, most, pack) = Ammo::Rockets.amounts();
         assert_eq!(a.add(Ammo::Rockets, pack), pack);
         a.ammo[Ammo::Rockets as usize] = most - 1;
         assert_eq!((a.add(Ammo::Rockets, pack), a.add(Ammo::Rockets, pack)), (1, 0));
-        // Back to life with at least what there was to start with.
+        // Back to life with at least what there was to start with, and
+        // every clip full.
         a.ammo = [0, 500, 0, 0, 0];
+        a.clip[Weapon::Rail as usize] = 1;
+        a.reloading = Some(1.0);
         a.top_up();
         assert_eq!(a.ammo, [80, 500, 8, 8, 8]);
+        assert_eq!((a.loaded(Weapon::Rail), a.reloading), (Some(4), None));
         for ammo in Ammo::ALL {
             let (start, most, pack) = ammo.amounts();
             assert!(start <= most && pack <= start && Weapon::ALL.iter().any(|w| w.ammo() == Some(ammo)), "{ammo:?}");
         }
+        // Every weapon that uses something has a clip, and none else.
+        assert!(Weapon::ALL.iter().all(|w| w.ammo().is_some() == w.clip().is_some()));
+    }
+
+    /// Time going by for `w` in hand, `seconds` of it in steps of 1/60 s:
+    /// the sounds it made.
+    fn wait(a: &mut Arsenal, w: Weapon, unlimited: bool, seconds: f32) -> Vec<Sound> {
+        (0..(seconds * 60.0).round() as usize).filter_map(|_| a.tick(w, unlimited, 1.0 / 60.0)).collect()
+    }
+
+    #[test]
+    fn clips_empty_and_reload_from_what_is_carried() {
+        let mut a = Arsenal::default();
+        let gun = Weapon::Gun;
+        let fire = |a: &mut Arsenal, w: Weapon| a.spend(w, false, true);
+        // Full to start: a round a shot from the clip, none from the rest.
+        assert_eq!((a.loaded(gun), a.left(gun)), (Some(12), Some(80)));
+        assert_eq!(fire(&mut a, gun), Fire::Go);
+        assert_eq!((a.loaded(gun), a.left(gun)), (Some(11), Some(80)));
+        // R: reloading for its time, unable to fire, then full (taking only
+        // what it needed); not again while it's full.
+        assert!(a.reload(gun, false) && !a.reload(gun, false));
+        assert_eq!(fire(&mut a, gun), Fire::Wait);
+        let sounds = wait(&mut a, gun, false, 0.7);
+        assert!(a.reloading.is_some() && sounds.is_empty());
+        // (Its sound just before the end, so the clip clacks home as it's in.)
+        assert_eq!(wait(&mut a, gun, false, 0.45), [Sound::Reload]);
+        assert_eq!((a.loaded(gun), a.left(gun), a.reloading), (Some(12), Some(79), None));
+        assert!(!a.reload(gun, false));
+        // Emptied: it reloads by itself, right after the shot that did it,
+        // with no click.
+        for _ in 0..12 {
+            assert_eq!(fire(&mut a, gun), Fire::Go);
+        }
+        assert_eq!(a.loaded(gun), Some(0));
+        a.tick(gun, false, 1.0 / 60.0);
+        assert!(a.reloading.is_some());
+        assert_eq!(fire(&mut a, gun), Fire::Wait);
+        wait(&mut a, gun, false, 1.2);
+        assert_eq!((a.loaded(gun), a.left(gun)), (Some(12), Some(67)));
+        // The machine gun shares the bullets, its clip its own.
+        assert_eq!(a.loaded(Weapon::Smg), Some(40));
+        // Not enough left to fill it: what there is.
+        a.clip[gun as usize] = 0;
+        a.ammo[Ammo::Bullets as usize] = 5;
+        wait(&mut a, gun, false, 1.2);
+        assert_eq!((a.loaded(gun), a.left(gun)), (Some(5), Some(0)));
+        // None left at all: a click and "Out of", not a reload.
+        a.clip[gun as usize] = 0;
+        assert_eq!(fire(&mut a, gun), Fire::Dry);
+        assert!(!a.reload(gun, false) && a.reloading.is_none());
+        assert!(a.note.as_ref().is_some_and(|(n, _)| n == "Out of bullets"));
+        // Never running out: the clip still empties and reloads, and what's
+        // carried stays as it was.
+        a.clip[gun as usize] = 1;
+        assert_eq!(a.spend(gun, true, true), Fire::Go);
+        assert_eq!(a.spend(gun, true, true), Fire::Wait);
+        wait(&mut a, gun, true, 1.2);
+        assert_eq!((a.loaded(gun), a.left(gun)), (Some(12), Some(0)));
+    }
+
+    #[test]
+    fn the_shotgun_loads_shell_by_shell_and_fires_between() {
+        let mut a = Arsenal::default();
+        let shotgun = Weapon::Shotgun;
+        a.clip[shotgun as usize] = 2;
+        a.ammo[Ammo::Shells as usize] = 3;
+        // A shell every 0.45 s, each with its sound.
+        assert!(a.reload(shotgun, false));
+        assert_eq!(wait(&mut a, shotgun, false, 0.47), [Sound::ShellIn]);
+        assert_eq!((a.loaded(shotgun), a.left(shotgun)), (Some(3), Some(2)));
+        assert!(a.reloading.is_some());
+        // Firing with shells in it cuts the reload short.
+        assert_eq!(a.spend(shotgun, false, true), Fire::Go);
+        assert_eq!((a.loaded(shotgun), a.reloading), (Some(2), None));
+        // Until it's out of shells to load (not full).
+        assert!(a.reload(shotgun, false));
+        assert_eq!(wait(&mut a, shotgun, false, 1.0), [Sound::ShellIn, Sound::ShellIn]);
+        assert_eq!((a.loaded(shotgun), a.left(shotgun), a.reloading), (Some(4), Some(0), None));
+        // Or until full.
+        a.ammo[Ammo::Shells as usize] = 20;
+        assert!(a.reload(shotgun, false));
+        assert_eq!(wait(&mut a, shotgun, false, 2.0).len(), 2);
+        assert_eq!((a.loaded(shotgun), a.left(shotgun), a.reloading), (Some(6), Some(18), None));
+        // Empty and reloading, it can't fire till a shell's in.
+        a.clip[shotgun as usize] = 0;
+        assert_eq!(a.spend(shotgun, false, true), Fire::Wait);
+        assert!(a.reloading.is_some() && a.spend(shotgun, false, true) == Fire::Wait);
+        wait(&mut a, shotgun, false, 0.47);
+        assert_eq!(a.spend(shotgun, false, true), Fire::Go);
+    }
+
+    #[test]
+    fn changing_weapon_gives_up_a_reload() {
+        // (As the systems do it: a reload belongs to the weapon in hand.)
+        let mut a = Arsenal::default();
+        a.clip[Weapon::Rail as usize] = 0;
+        a.tick(Weapon::Rail, false, 0.1);
+        assert!(a.reloading.is_some());
+        // Something without a clip in hand: no reload.
+        a.tick(Weapon::Sword, false, 0.1);
+        assert!(a.reloading.is_none() && a.loaded(Weapon::Rail) == Some(0));
+        // Back to it: it starts again, from the beginning.
+        a.tick(Weapon::Rail, false, 0.1);
+        assert!(a.reloading.is_some_and(|t| t > 2.0));
     }
 
     #[test]

@@ -58,8 +58,8 @@
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/Y/Space/Esc, 0-9, -, = and
-//!   Backspace), hold (KEY@FROM-TO,... holds
+//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/Y/Space/Esc/F5, 0-9, -, =
+//!   and Backspace; R reloads, F5 makes a new world), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -438,6 +438,7 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "=" => KeyCode::Equal,
         "Backspace" => KeyCode::Backspace,
         "Y" => KeyCode::KeyY,
+        "F5" => KeyCode::F5,
         _ => return None,
     })
 }
@@ -714,7 +715,8 @@ fn shoot(
         info!(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
-             weapon {:?} ammo {:?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} creatures {:?} spawned {:?} \
+             weapon {:?} ammo {:?} clip {:?} reloading {:.2?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} \
+             creatures {:?} spawned {:?} \
              driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} props {} joins {} \
              note {:?} error {:?} \
              frozen {} free {:.2?} glider {:.2?} rope {:.2?}",
@@ -734,6 +736,8 @@ fn shoot(
             combat.deaths,
             settings.weapon,
             arsenal.ammo,
+            arsenal.loaded(settings.weapon),
+            arsenal.reloading,
             grip.holding(),
             player.sling.as_ref().map(|s| (s.s, s.speed)),
             quiver.reload,

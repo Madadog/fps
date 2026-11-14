@@ -295,9 +295,12 @@ pub struct PlayerSettings {
     pub bow_speed: f32,
     pub bow_damage: f32,
     pub bow_draw: f32,
-    /// Ammunition never runs out; and how many boxes of it (and of health)
-    /// lie about a new world.
+    /// Ammunition never runs out (clips still empty and reload); and how
+    /// many boxes of it (and of health) lie about a new world.
     pub unlimited_ammo: bool,
+    /// The guns and launchers fire from a clip, reloaded (R, or by itself
+    /// when it's empty) from what's carried ([`combat::Weapon::clip`]).
+    pub reloading: bool,
     pub pickups: u32,
     /// Third person: seconds to turn about on the spot.
     pub turn_time: f32,
@@ -437,6 +440,7 @@ impl Default for PlayerSettings {
             bow_damage: 90.0,
             bow_draw: 0.7,
             unlimited_ammo: false,
+            reloading: true,
             pickups: 14,
             turn_time: 0.3,
             turn_radius: 1.0,
@@ -1214,7 +1218,7 @@ fn global_keys(
     if !game.playing() {
         return;
     }
-    if keys.just_pressed(KeyCode::KeyR) {
+    if keys.just_pressed(KeyCode::F5) {
         settings.seed = random_seed();
         game.regenerate = true;
     }

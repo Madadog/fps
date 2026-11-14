@@ -362,18 +362,26 @@ fn weapon_bar(ctx: &egui::Context, settings: &crate::PlayerSettings, combat: &Co
                     for (k, w) in settings.slots().enumerate() {
                         let key = Weapon::KEY_NAMES[k.min(Weapon::KEY_NAMES.len() - 1)];
                         let left = arsenal.left(w).filter(|_| !settings.unlimited_ammo);
-                        let name = match (w, left) {
-                            (Weapon::Energy, _) if w == weapon && out > 0 => format!("{key} {}  {balls} (+{out} out)", w.short()),
-                            (Weapon::Energy, _) if w == weapon => format!("{key} {}  {balls}", w.short()),
-                            (_, Some(left)) => format!("{key} {} {left}", w.short()),
+                        // With clips: what's loaded / what's carried (∞ if
+                        // it never runs out), and whether it's reloading.
+                        let loaded = arsenal.loaded(w).filter(|_| settings.reloading);
+                        let reserve = left.map_or("∞".to_string(), |n| n.to_string());
+                        let reloading = if w == weapon && arsenal.reloading.is_some() { " reloading" } else { "" };
+                        let name = match (w, left, loaded) {
+                            (Weapon::Energy, _, _) if w == weapon && out > 0 => format!("{key} {}  {balls} (+{out} out)", w.short()),
+                            (Weapon::Energy, _, _) if w == weapon => format!("{key} {}  {balls}", w.short()),
+                            (_, _, Some(clip)) => format!("{key} {} {clip}/{reserve}{reloading}", w.short()),
+                            (_, Some(left), None) => format!("{key} {} {left}", w.short()),
                             _ => format!("{key} {}", w.short()),
                         };
+                        // Red only with nothing at all left to fire.
+                        let empty = left == Some(0) && loaded.is_none_or(|n| n == 0);
                         let text = egui::RichText::new(name).monospace();
-                        let text = match (w == weapon, left) {
-                            (true, Some(0)) => text.color(egui::Color32::from_rgb(255, 110, 90)).strong(),
-                            (true, _) => text.color(gold).strong(),
-                            (false, Some(0)) => text.color(egui::Color32::from_rgb(150, 80, 70)),
-                            (false, _) => text.color(egui::Color32::from_gray(130)),
+                        let text = match (w == weapon, empty) {
+                            (true, true) => text.color(egui::Color32::from_rgb(255, 110, 90)).strong(),
+                            (true, false) => text.color(gold).strong(),
+                            (false, true) => text.color(egui::Color32::from_rgb(150, 80, 70)),
+                            (false, false) => text.color(egui::Color32::from_gray(130)),
                         };
                         ui.label(text);
                     }
@@ -471,10 +479,10 @@ fn hud(
                              Space jump / up · Ctrl crouch · C walk slowly · Ctrl or C down (fly, swimming)\n\
                              Surfboard on: Ctrl rides it · Dash on: jump twice · Hang glider on: G opens / folds it\n\
                              F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs · I flashlight\n\
-                             1 empty hands · 2-9, 0, -, =, backspace or scroll: weapons carried · Y drop it · left click shoot / throw / swing / draw\n\
+                             1 empty hands · 2-9, 0, -, =, backspace or scroll: weapons carried · R reload · Y drop it · left click shoot / throw / swing / draw\n\
                              right click: ride the javelin, call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool\n\
                              Q spawn menu · Z undo spawn / joint · E pick up / put down, get in / out of a vehicle · P drive a creature\n\
-                             M 3D models · R new world · Esc menu · F1 hide help",
+                             M 3D models · F5 new world · Esc menu · F1 hide help",
                         )
                         .color(egui::Color32::from_gray(200))
                         .small(),
@@ -1117,6 +1125,13 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             ui.end_row();
             row(ui, "", |ui| {
                 ui.checkbox(&mut p.unlimited_ammo, "Never runs out");
+            });
+            row(ui, "Reloading", |ui| {
+                ui.horizontal(|ui| {
+                    switch(ui, &mut p.reloading);
+                    ui.label("guns and launchers fire from a clip, reloaded with R (or by themselves when it's empty)")
+                        .on_hover_text("Pistol 12, machine gun 40, shotgun 6 (a shell at a time), railgun 4, rockets 4, grenades 6");
+                });
             });
             row(ui, "Headshots", |ui| {
                 ui.add(egui::Slider::new(&mut p.headshot, 1.0..=5.0).suffix("×").text("the damage, through a creature's head"));

@@ -84,6 +84,8 @@ sounds! {
     GrenadeBounce = "grenade_bounce" @ 0.5,
     Explosion = "explosion" @ 1.0,
     DryFire = "dry_fire" @ 0.5,
+    Reload = "reload" @ 0.6,
+    ShellIn = "shell_in" @ 0.55,
     Switch = "weapon_switch" @ 0.35,
     JavelinThrow = "javelin_throw" @ 0.55,
     JavelinStick = "javelin_stick" @ 0.6,
@@ -134,6 +136,8 @@ sounds! {
     Win = "win" @ 0.6,
     // Things.
     Thud = "crate_thud" @ 0.6,
+    CrateBreak = "crate_break" @ 0.7,
+    GlassBreak = "glass_break" @ 0.6,
     Crash = "crash" @ 0.8,
     GearChange = "gear_change" @ 0.35,
     Door = "door" @ 0.5,

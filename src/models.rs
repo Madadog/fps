@@ -2707,9 +2707,12 @@ fn animate_gun(
     mut shown_parts: Query<&mut Visibility, Without<GunModel>>,
     mut lights: Query<&mut PointLight>,
     mut hand: ResMut<FirstPersonHand>,
+    arsenal: Res<crate::combat::Arsenal>,
 ) {
     let Some(mut shared) = shared else { return };
     let weapon = settings.weapon;
+    // Reloading: dipped down, its nose down and rolled over.
+    let dip = arsenal.dip * arsenal.dip * (3.0 - 2.0 * arsenal.dip);
     let first_person = game.models && !player.third_person;
     let t = combat.since_shot;
     let firing = first_person && arm(weapon).is_some() && flashes(weapon) && t < 0.06;
@@ -2771,6 +2774,8 @@ fn animate_gun(
             }
             _ => {}
         }
+        at += Vec3::new(0.015, -0.035, 0.015) * dip;
+        tf.rotation = Quat::from_rotation_z(0.5 * dip) * Quat::from_rotation_x(-0.55 * dip) * tf.rotation;
         tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
         // The fist stays its own size, whatever it holds.
         tf.scale = Vec3::splat(GUN_SCALE * fov);

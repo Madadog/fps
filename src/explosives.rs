@@ -176,10 +176,14 @@ pub fn wield(
         return;
     }
     let Some(assets) = assets else { return };
-    if !arsenal.spend(weapon, settings.unlimited_ammo) {
-        sfx.play(Sound::DryFire);
-        combat.armed = false;
-        return;
+    match arsenal.spend(weapon, settings.unlimited_ammo, settings.reloading) {
+        crate::combat::Fire::Go => {}
+        crate::combat::Fire::Wait => return,
+        crate::combat::Fire::Dry => {
+            sfx.play(Sound::DryFire);
+            combat.armed = false;
+            return;
+        }
     }
     // Out of the launcher, at whatever the crosshair is on.
     let (eye, dir) = player.sight();
