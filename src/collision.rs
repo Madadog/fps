@@ -829,8 +829,15 @@ pub fn depenetrate(
         let p1 = *pos + Vec3::Y * half;
         let mut best = (r - 1e-4) * (r - 1e-4);
         let mut deepest = None;
+        // (Only triangles whose bounds come within its reach: in a busy part
+        // of the world most of those in the grid cells about it are well
+        // away. A centimetre over, for rounding.)
+        let (lo, hi) = (p0.min(p1) - Vec3::splat(r + 0.01), p0.max(p1) + Vec3::splat(r + 0.01));
         for &ti in scratch.iter() {
             let [a, b, c] = world.tri(ti);
+            if a.max(b).max(c).cmplt(lo).any() || a.min(b).min(c).cmpgt(hi).any() {
+                continue;
+            }
             let (ps, pt) = closest_segment_triangle(p0, p1, a, b, c);
             let d2 = ps.distance_squared(pt);
             if d2 < best {
