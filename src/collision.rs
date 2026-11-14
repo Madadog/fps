@@ -387,7 +387,18 @@ impl CollisionWorld {
     /// A blast at `at` reaching `radius`: every pane of glass within it
     /// breaks, blown outwards (at up to `push`, m/s).
     pub fn break_near(&mut self, at: Vec3, radius: f32, push: f32) {
-        for k in 0..self.panes.len() {
+        if self.panes.is_empty() {
+            return;
+        }
+        // Only those with triangles in the grid's cells about it (a city
+        // has tens of thousands).
+        let mut tris = Vec::new();
+        self.query(at - Vec3::splat(radius), at + Vec3::splat(radius), &mut tris);
+        let mut panes: Vec<u32> = tris.into_iter().filter_map(|t| self.pane_of(t)).collect();
+        panes.sort_unstable();
+        panes.dedup();
+        for k in panes {
+            let k = k as usize;
             let near = self.panes[k].nearest(at);
             let d = near.distance(at);
             if !self.broken[k] && d < radius {
