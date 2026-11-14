@@ -3683,29 +3683,7 @@ fn think(
     // Keep creatures from piling into each other or the player.
     let bodies: Vec<(Entity, Vec3)> =
         creatures.iter().filter(|(_, c, _)| c.brain.alive()).map(|(id, c, _)| (id, c.brain.body.pos)).collect();
-    let mut moves = vec![Vec3::ZERO; bodies.len()];
-    for i in 0..bodies.len() {
-        for j in i + 1..bodies.len() {
-            let d = bodies[j].1 - bodies[i].1;
-            let flat = Vec2::new(d.x, d.z);
-            let dist = flat.length();
-            if dist < 0.75 && d.y.abs() < 1.2 {
-                let dir = if dist > 1e-4 { flat / dist } else { Vec2::X };
-                let shove = Vec3::new(dir.x, 0.0, dir.y) * ((0.75 - dist) * 0.5);
-                moves[i] -= shove;
-                moves[j] += shove;
-            }
-        }
-        // Out of the player's way too. Moving them rather than the player
-        // keeps the camera out of walls; their own step sorts out collisions.
-        let d = bodies[i].1 - player.pos;
-        let flat = Vec2::new(d.x, d.z);
-        let dist = flat.length();
-        if dist < 0.75 && dist > 1e-4 && d.y.abs() < 1.4 {
-            let dir = flat / dist;
-            moves[i] += Vec3::new(dir.x, 0.0, dir.y) * (0.75 - dist);
-        }
-    }
+    let moves = keep_apart(&bodies.iter().map(|b| b.1).collect::<Vec<_>>(), player.pos);
     for ((id, _), m) in bodies.iter().zip(moves) {
         if m != Vec3::ZERO
             && let Ok((_, mut c, mut tf)) = creatures.get_mut(*id)
@@ -3714,6 +3692,76 @@ fn think(
             tf.translation = c.brain.body.pos;
         }
     }
+}
+
+/// How far to move each of `bodies` to keep them from piling into each
+/// other or the player (at `player`): those of a pair nearer than 0.75 m
+/// across (and within 1.2 m up or down) are pushed apart, half the overlap
+/// each; and each is pushed out of the player's way. Moving them rather
+/// than the player keeps the camera out of walls; their own steps sort out
+/// collisions.
+///
+/// Each looks only at those in the metre squares about its own, and adds
+/// up its pushes in the order going over every pair would (those before it,
+/// then those after it, then the player's), so they come out the same to
+/// the last bit.
+fn keep_apart(bodies: &[Vec3], player: Vec3) -> Vec<Vec3> {
+    // Which square, as a number that sorts them by x, then z.
+    let key = |x: i32, z: i32| ((x as u32 ^ 1 << 31) as u64) << 32 | (z as u32 ^ 1 << 31) as u64;
+    let square = |p: Vec3| (p.x.floor().clamp(-1e9, 1e9) as i32, p.z.floor().clamp(-1e9, 1e9) as i32);
+    let mut order: Vec<(u64, usize)> = bodies.iter().enumerate().map(|(k, p)| (key(square(*p).0, square(*p).1), k)).collect();
+    order.sort_unstable();
+    let push = |i: usize, j: usize| {
+        let d = bodies[j] - bodies[i];
+        let flat = Vec2::new(d.x, d.z);
+        let dist = flat.length();
+        (dist < 0.75 && d.y.abs() < 1.2).then(|| {
+            let dir = if dist > 1e-4 { flat / dist } else { Vec2::X };
+            Vec3::new(dir.x, 0.0, dir.y) * ((0.75 - dist) * 0.5)
+        })
+    };
+    let mut near = Vec::new();
+    let mut moves = vec![Vec3::ZERO; bodies.len()];
+    // Going through them by square, those in the three rows of squares about
+    // each (the row before, its own, the one after) come later in the order
+    // as it goes on: where each row's run starts and ends only moves on.
+    let mut runs = [(0, 0); 3];
+    for &(_, k) in &order {
+        let p = bodies[k];
+        let (x, z) = square(p);
+        near.clear();
+        for (run, x) in runs.iter_mut().zip(x - 1..=x + 1) {
+            let (from, to) = (key(x, z - 1), key(x, z + 1));
+            while run.0 < order.len() && order[run.0].0 < from {
+                run.0 += 1;
+            }
+            run.1 = run.1.max(run.0);
+            while run.1 < order.len() && order[run.1].0 <= to {
+                run.1 += 1;
+            }
+            near.extend(order[run.0..run.1].iter().map(|o| o.1).filter(|m| *m != k));
+        }
+        near.sort_unstable();
+        for &m in &near {
+            if m < k
+                && let Some(shove) = push(m, k)
+            {
+                moves[k] += shove;
+            } else if m > k
+                && let Some(shove) = push(k, m)
+            {
+                moves[k] -= shove;
+            }
+        }
+        let d = p - player;
+        let flat = Vec2::new(d.x, d.z);
+        let dist = flat.length();
+        if dist < 0.75 && dist > 1e-4 && d.y.abs() < 1.4 {
+            let dir = flat / dist;
+            moves[k] += Vec3::new(dir.x, 0.0, dir.y) * (0.75 - dist);
+        }
+    }
+    moves
 }
 
 /// This frame's attacks, now that everyone has moved: blows land, shots fly
@@ -5733,5 +5781,51 @@ mod tests {
         // Aimed at a walker's head, it still hits.
         let head = (p(6.0, 0.1) + Vec3::Y * 0.75 - p(0.0, 0.0)).normalize();
         assert_eq!(first_hit(&boxes[1..2], (Side::Ally, Who::Player), p(0.0, 0.0), head, 50.0).map(|h| h.0.who), Some(who(2)));
+    }
+
+    #[test]
+    fn crowds_keep_apart_as_if_every_pair_were_looked_at() {
+        // Every pair, the player last for each: what the grid's way must
+        // come to, to the last bit.
+        let every_pair = |bodies: &[Vec3], player: Vec3| {
+            let mut moves = vec![Vec3::ZERO; bodies.len()];
+            for i in 0..bodies.len() {
+                for j in i + 1..bodies.len() {
+                    let d = bodies[j] - bodies[i];
+                    let flat = Vec2::new(d.x, d.z);
+                    let dist = flat.length();
+                    if dist < 0.75 && d.y.abs() < 1.2 {
+                        let dir = if dist > 1e-4 { flat / dist } else { Vec2::X };
+                        let shove = Vec3::new(dir.x, 0.0, dir.y) * ((0.75 - dist) * 0.5);
+                        moves[i] -= shove;
+                        moves[j] += shove;
+                    }
+                }
+                let d = bodies[i] - player;
+                let flat = Vec2::new(d.x, d.z);
+                let dist = flat.length();
+                if dist < 0.75 && dist > 1e-4 && d.y.abs() < 1.4 {
+                    let dir = flat / dist;
+                    moves[i] += Vec3::new(dir.x, 0.0, dir.y) * (0.75 - dist);
+                }
+            }
+            moves
+        };
+        let mut rng = Rng::new(8);
+        for round in 0..300 {
+            // Crowds packed tight, loose, on top of each other and far off,
+            // some exactly where others are.
+            let (n, spread) = (1 + rng.below(160), [0.5, 2.0, 6.0, 30.0][round % 4]);
+            let far = Vec3::new(rand(&mut rng, -900.0, 900.0), rand(&mut rng, -50.0, 50.0), rand(&mut rng, -900.0, 900.0)) * (round % 3) as f32;
+            let mut bodies: Vec<Vec3> = (0..n)
+                .map(|_| far + Vec3::new(rand(&mut rng, -spread, spread), rand(&mut rng, -2.0, 2.0), rand(&mut rng, -spread, spread)))
+                .collect();
+            for k in 0..n / 8 {
+                bodies[k * 3 % n] = bodies[k * 5 % n];
+            }
+            let player = bodies[rng.below(n)] + Vec3::new(rand(&mut rng, -0.5, 0.5), 0.0, rand(&mut rng, -0.5, 0.5));
+            let bits = |v: Vec<Vec3>| v.iter().map(|m| m.to_array().map(f32::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(keep_apart(&bodies, player)), bits(every_pair(&bodies, player)), "round {round}");
+        }
     }
 }
