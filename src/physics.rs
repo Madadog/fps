@@ -540,8 +540,11 @@ impl Physics {
         let Some(b) = self.world.bodies.get(body) else { return };
         let colliders: Vec<ColliderHandle> = b.colliders().to_vec();
         for c in colliders {
-            if let Some(c) = self.world.colliders.get_mut(c)
-                && c.is_enabled() != solid
+            // (Looked at first: Rapier takes one borrowed mutably as changed,
+            // and a changed one that's off as taken out, which has it go over
+            // the whole world in the next step: a city's every pane.)
+            if self.world.colliders.get(c).is_some_and(|c| c.is_enabled() != solid)
+                && let Some(c) = self.world.colliders.get_mut(c)
             {
                 c.set_enabled(solid);
             }
