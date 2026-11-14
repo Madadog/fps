@@ -351,8 +351,10 @@ pub struct Physics {
     /// hold to).
     pub ground: RigidBodyHandle,
     mesh: Option<ColliderHandle>,
-    /// The world's panes of glass, each its own thin box on the ground
-    /// (none, once broken).
+    /// The world's panes of glass, each its own thin box, fixed where it is
+    /// (none, once broken). They're on no body: taking one off the ground,
+    /// with tens of thousands on it, had Rapier go over every one of them
+    /// (and the world's mesh) in the next step.
     panes: Vec<Option<ColliderHandle>>,
 }
 
@@ -402,7 +404,7 @@ impl Physics {
                 .friction(0.5)
                 .collision_groups(groups(WORLD, PROPS | VEHICLES))
                 .build();
-            self.panes.push(Some(self.world.insert_collider(c, Some(self.ground))));
+            self.panes.push(Some(self.world.insert_collider(c, None)));
         }
     }
 
@@ -1087,6 +1089,7 @@ mod tests {
     use super::*;
     use crate::collision::closest_segment_box;
     use crate::player::{self, HALF, MoveInput, MoveMode, Player, RADIUS};
+    use crate::procedural::Pane;
 
     const DT: f32 = 1.0 / 60.0;
 
@@ -1217,6 +1220,27 @@ mod tests {
             run(&mut physics, 2.0);
             assert!(at(&physics, b).x < 4.82, "size {size}: went through to {}", at(&physics, b));
         }
+    }
+
+    #[test]
+    fn crates_rest_on_glass_and_fall_when_it_breaks() {
+        // A 3 m pane laid flat 2 m up, over a floor; a crate thrown at
+        // another one stood on edge.
+        let mut physics = world(floor(6, 1.0, 0.0));
+        let pane = |centre: Vec3, along: Vec3, up: Vec3| Pane { centre, along, up, normal: along.cross(up).normalize() };
+        let (flat, upright) = (pane(Vec3::Y * 2.0, Vec3::X * 1.5, Vec3::Z * 1.5), pane(Vec3::new(4.0, 1.5, 0.0), Vec3::Z * 1.5, Vec3::Y * 1.5));
+        physics.put_panes(&[flat, upright]);
+        let on = crate_at(&mut physics, Vec3::new(0.2, 2.6, -0.1), 1.0);
+        let thrown = crate_at(&mut physics, Vec3::new(2.0, 1.5, 0.0), 0.5);
+        physics.world.bodies[thrown].set_linvel(Vec3::X * 12.0, true);
+        run(&mut physics, 4.0);
+        let asleep = physics.world.bodies[on].is_sleeping();
+        assert!((at(&physics, on).y - 2.51).abs() < 0.03 && asleep, "not resting on the glass: {}", at(&physics, on));
+        assert!(at(&physics, thrown).x < 3.75, "went through the glass to {}", at(&physics, thrown));
+        // Broken, what had gone to sleep on it wakes and falls to the floor.
+        physics.break_pane(0);
+        run(&mut physics, 2.0);
+        assert!((at(&physics, on).y - 0.5).abs() < 0.03, "didn't fall to the floor: {}", at(&physics, on));
     }
 
     #[test]
