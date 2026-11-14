@@ -471,7 +471,7 @@ fn hud(
                         egui::RichText::new(
                             "WASD move · mouse look · Shift sprint\n\
                              Space jump / up · Ctrl crouch · C walk slowly · Ctrl or C down (fly, swimming)\n\
-                             Surfboard on: Ctrl rides it · jump twice to dash · Hang glider on: G opens / folds it\n\
+                             Surfboard on: Ctrl rides it · Dash on: jump twice · Hang glider on: G opens / folds it\n\
                              F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs · I flashlight\n\
                              1-9, 0, -, =, backspace or scroll: weapon · left click shoot / throw / swing / draw · right click: ride the javelin,\n\
                              call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool\n\
@@ -1329,7 +1329,11 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
     egui::CollapsingHeader::new("Mobility").default_open(false).show(ui, |ui| {
         ui.horizontal(|ui| {
             switch(ui, &mut p.surfboard);
-            ui.label("Surfboard: hold Ctrl to ride it; jump twice to dash");
+            ui.label("Surfboard: hold Ctrl to ride it");
+        });
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.dash);
+            ui.label("Dash: jump again in mid-air");
         });
         ui.horizontal(|ui| {
             switch(ui, &mut p.glider);
@@ -1359,7 +1363,7 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
             row(ui, "Dash", |ui| {
                 ui.horizontal(|ui| {
                     for d in DashMode::ALL {
-                        ui.selectable_value(&mut p.dash, d, d.name()).on_hover_text(d.about());
+                        ui.selectable_value(&mut p.dash_mode, d, d.name()).on_hover_text(d.about());
                     }
                 });
             });
@@ -1373,8 +1377,8 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         ui.label(
             egui::RichText::new(format!(
                 "Shift boosts. Looking up or down while going forwards lifts or lowers the board, never by as much as \
-                 gravity. Jump, then jump again in mid-air to dash (on the board or not). Dash: {d}.",
-                d = p.dash.about().to_lowercase(),
+                 gravity. With the dash on, jump, then jump again in mid-air to dash (on the board or not). Dash: {d}.",
+                d = p.dash_mode.about().to_lowercase(),
             ))
             .small()
             .weak(),

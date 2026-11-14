@@ -52,7 +52,8 @@
 //!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
-//!   opens it), shadows / lampshadows (0|1), dash (off|facing|look|keys), view
+//!   opens it), shadows / lampshadows (0|1), dash (off, or on going
+//!   lookkeys|facing|look|keys), view
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
@@ -246,7 +247,9 @@ fn apply_preset(
         (player_settings.day_cycle, player_settings.day_length) = (true, n);
     }
     if let Some(v) = shot.get("dash") {
-        player_settings.dash = DashMode::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(v)).unwrap_or_default();
+        // (A mode turns it on, going that way; off turns it off.)
+        player_settings.dash = v != "off";
+        player_settings.dash_mode = DashMode::named(v).unwrap_or_default();
     }
     if let Some(v) = shot.get("guide") {
         player_settings.javelin_guide = v == "1";

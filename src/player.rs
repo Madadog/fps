@@ -9,9 +9,10 @@
 //!
 //! With the surfboard on, holding Ctrl rides it: it floats over the ground
 //! on a springy hover, fast and gliding with little friction, and looking up
-//! or down while going forwards lifts or lowers it a little. Jumping again
-//! in mid-air (on the board or not) dashes: the way the body faces, where
-//! the camera looks or where the keys point, as set ([`DashMode`]).
+//! or down while going forwards lifts or lowers it a little. With the dash
+//! on, jumping again in mid-air (on the board or not) dashes: where the
+//! camera looks steered by the keys, the way the body faces, where the
+//! camera looks or where the keys point, as set ([`DashMode`]).
 //!
 //! Holding on to a javelin (right click, see [`crate::javelin`]) pulls the
 //! body along the javelin's arc, as fast as it was thrown and speeding up or
@@ -100,13 +101,16 @@ const HOVER_RAYS: [Vec2; 5] =
 /// the way) lets go of it.
 const LAG: f32 = 0.75;
 
-/// Which way the mid-air dash goes (it comes with the surfboard).
+/// Which way the mid-air dash goes (with the dash on: jumping again in
+/// mid-air).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DashMode {
-    /// No dash: jumping again in mid-air does nothing.
-    Off,
-    /// Level, the way the body faces (in first person, where it looks).
+    /// Where the camera looks (up and down too) with W or no keys, straight
+    /// back along it with S, level to the side with A or D; keys held
+    /// together go between (W and D halfway between the look and the right).
     #[default]
+    LookKeys,
+    /// Level, the way the body faces (in first person, where it looks).
     Facing,
     /// Where the camera looks, up and down too.
     Look,
@@ -144,23 +148,45 @@ impl BodyShape {
 }
 
 impl DashMode {
-    pub const ALL: [DashMode; 4] = [DashMode::Off, DashMode::Facing, DashMode::Look, DashMode::Keys];
+    pub const ALL: [DashMode; 4] = [DashMode::LookKeys, DashMode::Facing, DashMode::Look, DashMode::Keys];
 
     pub fn name(self) -> &'static str {
         match self {
-            DashMode::Off => "Off",
+            DashMode::LookKeys => "Look + keys",
             DashMode::Facing => "Facing",
             DashMode::Look => "Look",
             DashMode::Keys => "Keys",
         }
     }
 
+    /// The one named `name` (any case; spaces, + and the like don't matter).
+    pub fn named(name: &str) -> Option<DashMode> {
+        let plain = |n: &str| n.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        DashMode::ALL.into_iter().find(|d| plain(d.name()) == plain(name))
+    }
+
     pub fn about(self) -> &'static str {
         match self {
-            DashMode::Off => "No dash: jumping again in mid-air does nothing",
+            DashMode::LookKeys => "Where the camera looks (W or no keys), back along it (S), level to the side (A, D); keys together go between",
             DashMode::Facing => "Level, the way the body faces",
             DashMode::Look => "Where the camera looks, up and down too",
             DashMode::Keys => "Level, the way the movement keys point (ahead if none)",
+        }
+    }
+
+    /// Which way to dash: `look` is where the camera looks, `yaw` its turn
+    /// about the vertical, `ahead` the way the body faces (level), `keys`
+    /// the movement keys held (x right, y forward).
+    pub fn way(self, look: Vec3, yaw: f32, ahead: Vec3, keys: Vec2) -> Vec3 {
+        let level = |x: f32, y: f32| Quat::from_rotation_y(yaw) * Vec3::new(x, 0.0, -y);
+        match self {
+            DashMode::Look => look,
+            DashMode::Keys => level(keys.x, keys.y).normalize_or(ahead),
+            DashMode::Facing => ahead,
+            DashMode::LookKeys => {
+                let (x, y) = (keys.x.clamp(-1.0, 1.0), keys.y.clamp(-1.0, 1.0));
+                (look * y + level(x, 0.0)).normalize_or(look)
+            }
         }
     }
 }
@@ -686,7 +712,7 @@ pub struct MoveInput {
     pub down: bool,
     /// Crouching (on foot, without the surfboard).
     pub crouch: bool,
-    /// Jump pressed just now: in mid-air, with the surfboard on, a dash.
+    /// Jump pressed just now: in mid-air, with the dash on, a dash.
     pub jump: bool,
     /// Riding the surfboard.
     pub board: bool,
@@ -817,15 +843,11 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                 (p.hover, p.hopping, p.lift) = (None, false, 0.0);
             }
             // Jumping again in mid-air: a dash, the way the setting says.
-            if settings.surfboard && settings.dash != DashMode::Off && jump && !held && p.can_dash && p.dash <= 0.0 {
+            if settings.dash && jump && !held && p.can_dash && p.dash <= 0.0 {
                 let facing = if p.third_person { p.heading } else { p.yaw };
                 let ahead = Vec3::new(-facing.sin(), 0.0, -facing.cos());
                 p.dash = settings.dash_time;
-                p.dash_dir = match settings.dash {
-                    DashMode::Look => p.look_rotation() * Vec3::NEG_Z,
-                    DashMode::Keys => (Quat::from_rotation_y(p.yaw) * Vec3::new(input.x, 0.0, -input.y)).normalize_or(ahead),
-                    DashMode::Off | DashMode::Facing => ahead,
-                };
+                p.dash_dir = settings.dash_mode.way(p.look_rotation() * Vec3::NEG_Z, p.yaw, ahead, input);
                 (p.can_dash, p.hopping, p.coast) = (false, false, false);
             }
             if p.dash > 0.0 {
@@ -2139,6 +2161,11 @@ mod tests {
         PlayerSettings { surfboard: true, ..default() }
     }
 
+    /// With the dash on, going the way the body faces.
+    fn dashing() -> PlayerSettings {
+        PlayerSettings { dash: true, dash_mode: DashMode::Facing, ..surfing() }
+    }
+
     /// Run `frames` steps of `input`.
     fn hold(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, frames: usize) {
         for _ in 0..frames {
@@ -2257,11 +2284,12 @@ mod tests {
 
     #[test]
     fn jumping_again_in_mid_air_dashes() {
-        // On foot or on the board, first or third person: jump, and jump
-        // again in mid-air to dash the way the body faces (in first person,
-        // where it looks), level, for the dash time. Once until landing.
+        // With the dash on (facing), on foot or on the board, first or
+        // third person: jump, and jump again in mid-air to dash the way the
+        // body faces (in first person, where it looks), level, for the dash
+        // time. Once until landing.
         let mut world = floor_world(None);
-        let settings = surfing();
+        let settings = dashing();
         for (third_person, board) in [(false, false), (true, false), (false, true), (true, true)] {
             let label = format!("third person {third_person}, board {board}");
             let mut p = match board {
@@ -2304,14 +2332,46 @@ mod tests {
             hold(&mut p, &mut world, &settings, jump, 1);
             assert!(p.dash > 0.0, "{label}: no dash after landing");
         }
-        // Without the surfboard, a second jump does nothing.
+        // With the dash off (even on the board), a second jump does nothing;
+        // on, it dashes without the board.
+        for (settings, dashes) in [(surfing(), false), (PlayerSettings::default(), false), (PlayerSettings { dash: true, ..default() }, true)] {
+            let mut p = third_person_at(&mut world, 0.0, 0.0);
+            let jump = MoveInput { up: true, jump: true, ..default() };
+            hold(&mut p, &mut world, &settings, jump, 1);
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 12);
+            hold(&mut p, &mut world, &settings, jump, 1);
+            assert_eq!(p.dash > 0.0, dashes, "board {} dash {}", settings.surfboard, settings.dash);
+        }
+    }
+
+    #[test]
+    fn look_and_keys_dashes_blend() {
+        // Where the camera looks (pitch and all) with W or nothing, back
+        // along it with S, level to the side with A and D; W and D halfway
+        // between the look and the right.
+        let (yaw, pitch) = (0.3f32, 0.4f32);
+        let look = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0) * Vec3::NEG_Z;
+        let right = Quat::from_rotation_y(yaw) * Vec3::X;
+        let ahead = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+        let way = |x: f32, y: f32| DashMode::LookKeys.way(look, yaw, ahead, Vec2::new(x, y));
+        assert!(way(0.0, 0.0).distance(look) < 1e-5 && way(0.0, 1.0).distance(look) < 1e-5);
+        assert!(way(0.0, -1.0).distance(-look) < 1e-5);
+        assert!(way(1.0, 0.0).distance(right) < 1e-5 && way(-1.0, 0.0).distance(-right) < 1e-5);
+        let between = way(1.0, 1.0);
+        assert!((between.angle_between(look) - between.angle_between(right)).abs() < 1e-4, "{between}");
+        assert!((between.angle_between(look) - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+        // In play: the dash goes that way.
+        let mut world = floor_world(None);
+        let settings = PlayerSettings { dash: true, ..default() };
+        assert_eq!(settings.dash_mode, DashMode::LookKeys);
         let mut p = third_person_at(&mut world, 0.0, 0.0);
-        let plain = PlayerSettings::default();
-        let jump = MoveInput { up: true, jump: true, ..default() };
-        hold(&mut p, &mut world, &plain, jump, 1);
-        hold(&mut p, &mut world, &plain, MoveInput::default(), 12);
-        hold(&mut p, &mut world, &plain, jump, 1);
-        assert_eq!(p.dash, 0.0);
+        (p.third_person, p.yaw, p.pitch) = (false, yaw, pitch);
+        hold(&mut p, &mut world, &settings, MoveInput { up: true, jump: true, ..default() }, 1);
+        hold(&mut p, &mut world, &settings, MoveInput::default(), 12);
+        hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::new(1.0, 1.0), up: true, jump: true, ..default() }, 1);
+        assert!(p.dash > 0.0 && p.dash_dir.distance(between) < 1e-4, "dashing along {}", p.dash_dir);
+        // (Names as the harness gives them.)
+        assert_eq!([DashMode::named("look+keys"), DashMode::named("LOOK"), DashMode::named("off")], [Some(DashMode::LookKeys), Some(DashMode::Look), None]);
     }
 
     #[test]
@@ -2319,8 +2379,8 @@ mod tests {
         // Look: where the camera looks, up and down too. Keys: level, the way
         // the keys point (here, right of the view). Off: no dash at all.
         let mut world = floor_world(None);
-        for dash in [DashMode::Look, DashMode::Keys, DashMode::Off] {
-            let settings = PlayerSettings { dash, ..surfing() };
+        for dash in [Some(DashMode::Look), Some(DashMode::Keys), None] {
+            let settings = PlayerSettings { dash: dash.is_some(), dash_mode: dash.unwrap_or_default(), ..surfing() };
             let mut p = third_person_at(&mut world, 0.0, 0.0);
             (p.third_person, p.yaw, p.pitch) = (false, 0.3, 0.4);
             hold(&mut p, &mut world, &settings, MoveInput { up: true, jump: true, ..default() }, 1);
@@ -2328,8 +2388,8 @@ mod tests {
             let start = p.pos;
             hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::X, up: true, jump: true, ..default() }, 1);
             let want = match dash {
-                DashMode::Look => p.look_rotation() * Vec3::NEG_Z,
-                DashMode::Keys => Quat::from_rotation_y(0.3) * Vec3::X,
+                Some(DashMode::Look) => p.look_rotation() * Vec3::NEG_Z,
+                Some(DashMode::Keys) => Quat::from_rotation_y(0.3) * Vec3::X,
                 _ => {
                     assert_eq!(p.dash, 0.0, "dashed with the dash off");
                     continue;
