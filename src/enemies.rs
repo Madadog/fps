@@ -4684,6 +4684,27 @@ mod tests {
     }
 
     #[test]
+    fn a_centipede_down_to_its_head_goes_half_as_fast_again() {
+        // Driven ahead across the floor for a second: the head alone gets
+        // half as far again as a centipede of four.
+        let w = Pilot { input: MoveInput { dir: Vec2::Y, ..default() }, yaw: -FRAC_PI_2, ..default() };
+        let mut world = room(4.0);
+        let gone = |n: usize, world: &mut CollisionWorld| {
+            let mut c = crawler_at(Vec3::new(-4.0, SEGMENT, 0.0), Vec3::Y, Vec3::X);
+            c.segments.truncate(n);
+            let start = c.head_point();
+            drive(&mut c, world, &w, 1.0);
+            c.head_point().x - start.x
+        };
+        let (one, four) = (gone(1, &mut world), gone(4, &mut world));
+        assert!((one / four - 1.5).abs() < 0.08, "{one} against {four}");
+        // (And left to itself, likewise: its speed's its kind's, half again.)
+        let mut rng = Rng::new(1);
+        let lone = Brain::new(Species::Centipede, Vec3::ZERO, 1.0, &mut rng).with_length(1);
+        assert_eq!((lone.quickness(), Brain::new(Species::Centipede, Vec3::ZERO, 1.0, &mut rng).with_length(3).quickness()), (1.5, 1.0));
+    }
+
+    #[test]
     fn walkers_stop_at_the_top_of_cliffs() {
         // A plateau 6 m high, 16 m across; the player well off on the
         // ground below, in plain view.
