@@ -28,7 +28,7 @@ pub use city::{CityLayout, CitySettings};
 pub use course::{Barrier, CourseSettings};
 pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
 pub use megastructure::MegaSettings;
-pub use mesh::{MAT_COUNT, Mat};
+pub use mesh::{MAT_COUNT, Mat, Pane};
 pub use surf::SurfSettings;
 pub use terrain::{TerrainSettings, TerrainStyle};
 
@@ -269,6 +269,8 @@ pub struct World {
     /// Indexed by [`Mat`].
     pub meshes: [MeshBuf; MAT_COUNT],
     pub collision: Vec<[Vec3; 3]>,
+    /// Panes of glass, apart from both ([`mesh::Pane`]).
+    pub panes: Vec<mesh::Pane>,
     pub nav: NavGraph,
     pub start: u32,
     pub goal: u32,
@@ -322,6 +324,7 @@ fn finish(b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: Str
     World {
         meshes: b.bufs,
         collision: b.collision,
+        panes: b.panes,
         route: dist[goal as usize],
         nav,
         start,

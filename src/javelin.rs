@@ -89,7 +89,8 @@ impl Flight {
         for k in 0..(MAX_FLIGHT / STEP) as u32 {
             let (t0, t1) = (k as f32 * STEP, (k + 1) as f32 * STEP);
             let (a, b) = (throw.pos(t0), throw.pos(t1));
-            if let Some(hit) = world.ray(a, b) {
+            // (Through glass, which it'll break.)
+            if let Some(hit) = world.ray_past_glass(a, b) {
                 f.push(a.lerp(b, hit.t), t0 + STEP * hit.t);
                 f.hit = Some((facing(hit.normal, b - a), hit.body));
                 break;
@@ -396,7 +397,7 @@ pub fn wield(
         // At the end of the arc, into whatever is there now (a cube may have
         // moved); else it flies on.
         let (a, b) = (sl.flight.at(tip) - dir, sl.flight.at(tip) + dir * 0.5);
-        match world.ray(a, b).filter(|_| end.arrived && sl.flight.hit.is_some()) {
+        match world.ray_breaking(a, b, dir * sl.speed * 0.3).filter(|_| end.arrived && sl.flight.hit.is_some()) {
             Some(hit) => {
                 let damage = strike.settings.javelin_damage;
                 strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, sl.speed, damage)
@@ -476,7 +477,7 @@ pub fn fly(
         let (a, b) = (j.throw.pos(j.t), j.throw.pos(j.t + dt));
         j.t += dt;
         j.age += dt;
-        let wall = world.ray(a, b);
+        let wall = world.ray_breaking(a, b, (b - a) / dt.max(1e-4) * 0.3);
         let reach = wall.map_or(f32::INFINITY, |h| h.t * a.distance(b));
         strike.pierce(a, b, reach, j.owner, &mut j.struck, &player);
         if let Some(hit) = wall {

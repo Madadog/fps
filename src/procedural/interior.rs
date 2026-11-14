@@ -3,9 +3,11 @@
 //! corridor, and stairs up through them all (to the roof, if it's flat).
 //!
 //! Outside, a shell's sides have its facade's texture, storey by storey and
-//! bay by bay: with the window cut out of it, and glass in it, tinted and
-//! see-through from either side, wherever the inside has that window; else
-//! walled over (by the corners, where the walls meet, and by the door). Inside, each wall has its own
+//! bay by bay: with the window cut out of it (an opening, solid only round
+//! it), and a pane of glass in it ([`super::mesh::Pane`]: tinted,
+//! see-through from either side, solid till it's broken), wherever the
+//! inside has that window; else walled over (by the corners, where the
+//! walls meet, and by the door). Inside, each wall has its own
 //! face a wall's thickness in, with gaps where the windows are, lined round
 //! their edges, the glass halfway through. (Both faces are solid to walk
 //! into.) The walls between rooms meet the outside ones between windows,
@@ -248,13 +250,25 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             Some(_) => Uv::facade(pa, along, len / (len / bay).round().max(1.0), floor_h),
             None => Uv::World,
         };
+        // (With its windows cut out, it's solid only round them: they're
+        // openings, with panes of glass in them that can break.)
         let mut face = |mat: Mat, t0: f32, t1: f32, y0: f32, y1: f32| {
             if t1 - t0 < 1e-3 || y1 - y0 < 1e-3 {
                 return;
             }
             let pts = [pa + along * t0 + Vec3::Y * y0, pa + along * t1 + Vec3::Y * y0, pa + along * t1 + Vec3::Y * y1, pa + along * t0 + Vec3::Y * y1];
             let colors = pts.map(|p| shade(p.y));
-            b.poly_colors(mat, &pts, out, &colors, uv, true);
+            let cut = mat == s.outside.mat.cut() && s.glazing.is_some();
+            b.poly_colors(mat, &pts, out, &colors, uv, !cut);
+            if cut {
+                let n = bays(len) as usize;
+                let holes: Vec<(f32, f32, f32, f32)> = (0..s.storeys)
+                    .flat_map(|k| (0..n).filter_map(move |j| window(side, k, j)))
+                    .map(|(w0, w1, h0, h1)| (w0, w1, h0 - s.base, h1 - s.base))
+                    .filter(|h| h.0 < t1 - 1e-4 && h.1 > t0 + 1e-4 && h.2 < y1 - 1e-4 && h.3 > y0 + 1e-4)
+                    .collect();
+                b.collide_around(pa, along, (t0, t1), (y0, y1), &holes, out);
+            }
         };
         // (Round the door, a face up from the ground to `y1` from `t0` to
         // `t1` along.)
@@ -318,20 +332,12 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             if let (Some((d0, d1)), 0) = (door, k) {
                 gaps.push((d0, d1, y0, y0 + door_h));
             }
-            // The glass: a pane the length of the wall at the windows'
-            // height, a little way in from the facade (it shows only where
-            // the windows are cut out of it), but across the door.
-            if let Some(g) = s.glazing {
-                let (h0, h1) = (y0 + g.up.0 * s.storey - 0.05, (y0 + g.up.1 * s.storey).min(ceiling) + 0.05);
-                let pane = pa + inward * (THICK * 0.4);
-                let mut spans = vec![(THICK - 0.05, len - THICK + 0.05)];
-                if let (Some((d0, d1)), 0) = (door, k) {
-                    spans = vec![(THICK - 0.05, d0 + THICK), (d1 + THICK, len - THICK + 0.05)];
-                }
-                for (t0, t1) in spans.into_iter().filter(|(t0, t1)| t1 - t0 > 0.05) {
-                    let pts = [pane + along * t0 + Vec3::Y * (h0 - s.base), pane + along * t1 + Vec3::Y * (h0 - s.base), pane + along * t1 + Vec3::Y * (h1 - s.base), pane + along * t0 + Vec3::Y * (h1 - s.base)];
-                    b.poly(Mat::Glass, &pts, -inward, LinearRgba::WHITE, Uv::World, false);
-                }
+            // The glass: a pane in each window, a little way in from the
+            // facade.
+            let glass = pa + inward * (THICK * 0.4);
+            for (t0, t1, h0, h1) in (0..n_bays as usize).filter_map(|j| window(side, k, j)) {
+                let centre = glass + along * ((t0 + t1) * 0.5) + Vec3::Y * ((h0 + h1) * 0.5 - s.base);
+                b.pane(centre, along * ((t1 - t0) * 0.5), Vec3::Y * ((h1 - h0) * 0.5), -inward);
             }
             gaps.sort_by(|p, q| p.0.total_cmp(&q.0));
             let face = |b: &mut Builder, t0: f32, t1: f32, h0: f32, h1: f32| {
@@ -650,11 +656,50 @@ mod tests {
                         windows += 1;
                         let blocked = walls.iter().any(|tri| crosses(at + inward * 0.02, at + inward * (THICK + 0.1), tri));
                         assert!(!blocked, "{w}x{dep}: window {j} of storey {k} on side {side} looks into the wall");
+                        // And a pane of glass in it, a little way in.
+                        let glass = b.panes.iter().any(|p| {
+                            let d = at + inward * (THICK * 0.4) - p.centre;
+                            d.dot(p.normal).abs() < 1e-3 && d.dot(p.along.normalize()).abs() < p.along.length() && d.y.abs() < p.up.length()
+                        });
+                        assert!(glass, "{w}x{dep}: window {j} of storey {k} on side {side} has no glass");
                     }
                 }
             }
             assert!(windows > 4, "{w}x{dep}: only {windows} windows");
+            // As many panes as windows; none of them in the meshes.
+            assert_eq!(b.panes.len(), windows);
+            assert!(b.bufs[Mat::Glass as usize].indices.is_empty());
         }
+    }
+
+    #[test]
+    fn a_broken_window_lets_you_into_the_room() {
+        let s = Shell { w: 16.0, dep: 12.0, door_side: 2, ..shell(2, true) };
+        let mut b = Builder::default();
+        build(&mut b, &s, &mut Rng::new(5));
+        let panes = b.panes.clone();
+        let mut world = crate::collision::CollisionWorld::with_panes(b.collision, b.panes, 2.0);
+        // From 2 m outside each pane, straight in, 2 m past the facade.
+        let mut into = 0;
+        for (k, p) in panes.iter().enumerate() {
+            let (from, to) = (p.centre + p.normal * 2.0, p.centre - p.normal * (2.0 + THICK));
+            let hit = world.ray(from, to).expect("the glass");
+            assert_eq!(hit.tri.and_then(|t| world.pane_of(t)), Some(k as u32), "pane {k} not in its window");
+            world.break_pane(k as u32, from.lerp(to, hit.t), -p.normal);
+            // Broken: on into the room, nothing in the way (a wall inside
+            // could be there, but not the facade, nor the window's sides).
+            if world.ray(from, to).is_none() {
+                into += 1;
+            } else {
+                let t = world.ray(from, to).unwrap().t * from.distance(to);
+                assert!(t > 2.0 + THICK, "pane {k}: stopped {t} m in, at the wall");
+            }
+        }
+        assert!(into * 2 > panes.len(), "only {into} of {} windows open into a room", panes.len());
+        // And a body can't get past a window's sides: they're lined.
+        let p = panes[0];
+        let side = p.centre + p.along.normalize() * (p.along.length() + 0.05) + p.normal * 0.5;
+        assert!(world.ray(side, side - p.normal * (1.0 + THICK)).is_some(), "no lining at the window's side");
     }
 
     #[test]

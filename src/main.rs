@@ -38,6 +38,7 @@ mod textures;
 mod tools;
 mod ui;
 mod vehicles;
+mod windows;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -84,7 +85,7 @@ fn main() {
         ))
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
-        .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin))
+        .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -1057,8 +1058,9 @@ fn setup(
 }
 
 /// A world ready to spawn: what it is, its meshes with their materials, its
-/// collision triangles and the broad-phase cell size for them.
-type Built = (Level, Vec<(build::MeshBuf, Handle<StandardMaterial>)>, Vec<[Vec3; 3]>, f32);
+/// collision triangles, its panes of glass and the broad-phase cell size
+/// for them.
+type Built = (Level, Vec<(build::MeshBuf, Handle<StandardMaterial>)>, Vec<[Vec3; 3]>, Vec<procedural::Pane>, f32);
 
 fn build_maze(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
     let geo = geometry::generate(&settings.gen_params());
@@ -1079,7 +1081,7 @@ fn build_maze(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, Str
     debug!("maze mesh: {} -> {} polygons ({} without a shading band)", polygons.0, polygons.1, built.unbanded);
     let surfaces = built.surfaces.into_iter().zip(assets.surfaces.iter().cloned()).collect();
     let cell = (settings.cell_size() * 0.5).max(1.0);
-    Ok((Level::Maze { maze, build: bp, polygons }, surfaces, built.collision, cell))
+    Ok((Level::Maze { maze, build: bp, polygons }, surfaces, built.collision, Vec::new(), cell))
 }
 
 fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
@@ -1089,9 +1091,10 @@ fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Buil
     };
     let meshes = std::mem::take(&mut world.meshes);
     let collision = std::mem::take(&mut world.collision);
+    let panes = std::mem::take(&mut world.panes);
     let cell = world.cell;
     let surfaces = meshes.into_iter().zip(assets.procedural.iter().cloned()).collect();
-    Ok((Level::Procedural(Box::new(world)), surfaces, collision, cell))
+    Ok((Level::Procedural(Box::new(world)), surfaces, collision, panes, cell))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1118,7 +1121,7 @@ fn regenerate(
         Category::Maze => build_maze(&settings, &assets),
         Category::Procedural | Category::Preset => build_procedural(&settings, &assets),
     };
-    let (level, surfaces, collision, cell) = match built {
+    let (level, surfaces, collision, panes, cell) = match built {
         Ok(built) => built,
         Err(error) => {
             game.error = Some(error);
@@ -1138,7 +1141,7 @@ fn regenerate(
             commands.spawn((MazeEntity, Mesh3d(meshes.add(buf.into_mesh())), MeshMaterial3d(material)));
         }
     }
-    let mut collision = CollisionWorld::new(collision, cell);
+    let mut collision = CollisionWorld::with_panes(collision, panes, cell);
     if let Level::Procedural(w) = &level {
         collision.water = w.water.unwrap_or(f32::NEG_INFINITY);
         collision.surf = w.surf;

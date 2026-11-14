@@ -182,13 +182,82 @@ impl Walls {
     }
 }
 
+/// A pane of glass in a window: drawn and broken on its own
+/// ([`crate::windows`]), solid until it's broken. Its middle, half its
+/// size along and up (as vectors in its plane), and which way it faces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pane {
+    pub centre: Vec3,
+    pub along: Vec3,
+    pub up: Vec3,
+    pub normal: Vec3,
+}
+
+impl Pane {
+    /// Its corners, round it.
+    pub fn corners(&self) -> [Vec3; 4] {
+        let (c, a, u) = (self.centre, self.along, self.up);
+        [c - a - u, c + a - u, c + a + u, c - a + u]
+    }
+
+    /// The nearest point of it to `p`.
+    pub fn nearest(&self, p: Vec3) -> Vec3 {
+        let d = p - self.centre;
+        let (la, lu) = (self.along.length().max(1e-6), self.up.length().max(1e-6));
+        let (ua, uu) = (self.along / la, self.up / lu);
+        self.centre + ua * d.dot(ua).clamp(-la, la) + uu * d.dot(uu).clamp(-lu, lu)
+    }
+}
+
 #[derive(Default)]
 pub struct Builder {
     pub bufs: [MeshBuf; MAT_COUNT],
     pub collision: Vec<[Vec3; 3]>,
+    /// Panes of glass: in neither the meshes nor the collision.
+    pub panes: Vec<Pane>,
 }
 
 impl Builder {
+    /// A pane of glass about `centre`, `along` and `up` half its size each
+    /// way, facing `normal`.
+    pub fn pane(&mut self, centre: Vec3, along: Vec3, up: Vec3, normal: Vec3) {
+        if along.length_squared() > 1e-6 && up.length_squared() > 1e-6 {
+            self.panes.push(Pane { centre, along, up, normal: normal.normalize_or(along.cross(up).normalize_or(Vec3::X)) });
+        }
+    }
+
+    /// Collision only, over a flat rectangle with holes in it: from
+    /// `origin`, `t0..t1` along `along` (a unit vector) and `y0..y1` up, but
+    /// not over `holes` (likewise, each within it and none overlapping),
+    /// facing `want`. In bands between the holes' tops and bottoms, the
+    /// stretches between them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collide_around(&mut self, origin: Vec3, along: Vec3, (t0, t1): (f32, f32), (y0, y1): (f32, f32), holes: &[(f32, f32, f32, f32)], want: Vec3) {
+        let mut ys = vec![y0, y1];
+        for h in holes {
+            ys.extend([h.2.clamp(y0, y1), h.3.clamp(y0, y1)]);
+        }
+        ys.sort_by(f32::total_cmp);
+        ys.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        let quad = |b: &mut Builder, (ta, tb): (f32, f32), (ya, yb): (f32, f32)| {
+            if tb - ta > 1e-4 && yb - ya > 1e-4 {
+                let p = |t: f32, y: f32| origin + along * t + Vec3::Y * y;
+                b.collide(&[p(ta, ya), p(tb, ya), p(tb, yb), p(ta, yb)], want);
+            }
+        };
+        for w in ys.windows(2) {
+            let (ya, yb) = (w[0], w[1]);
+            let mid = (ya + yb) * 0.5;
+            let mut cut: Vec<(f32, f32)> = holes.iter().filter(|h| h.2 < mid && mid < h.3).map(|h| (h.0, h.1)).collect();
+            cut.sort_by(|p, q| p.0.total_cmp(&q.0));
+            let mut t = t0;
+            for (h0, h1) in cut {
+                quad(self, (t, h0.max(t)), (ya, yb));
+                t = t.max(h1);
+            }
+            quad(self, (t, t1), (ya, yb));
+        }
+    }
     /// Flat polygon (convex, or star-shaped around its first point) facing
     /// roughly `want`, with one colour, or one per vertex.
     pub fn poly_colors(&mut self, mat: Mat, pts: &[Vec3], want: Vec3, colors: &[LinearRgba], uv: Uv, solid: bool) {

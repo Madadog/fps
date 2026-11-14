@@ -279,7 +279,7 @@ pub fn fly(
         s.vel.y -= fall * dt;
         let (a, b) = (s.pos, s.pos + s.vel * dt);
         let (dir, len) = ((b - a).normalize_or(Vec3::NEG_Z), a.distance(b));
-        let wall = world.ray(a, b + dir * 0.06);
+        let wall = world.ray_breaking(a, b + dir * 0.06, s.vel * 0.3);
         let reach = wall.map_or(len, |w| (w.t * (len + 0.06) - 0.06).max(0.0));
         // Whoever it's meant for: it goes off on them.
         if let Some((_, d)) = first_hit(&boxes, (s.owner.side, s.owner.by), a, dir, reach) {
@@ -367,6 +367,10 @@ pub fn detonate(
             false => sfx.cue(Sound::Explosion, Some(blast.at), size.clamp(0.6, 1.3), (1.15 - 0.15 * size).clamp(0.8, 1.2)),
         }
         effects.blast(blast.at, blast.radius, blast.splat);
+        // Glass in reach shatters.
+        if !blast.splat {
+            world.break_near(blast.at, blast.radius, blast.push);
+        }
         // The player: their own blast hurts less (and throws as hard);
         // their allies' not at all.
         let own = blast.by == Who::Player;

@@ -769,7 +769,7 @@ pub fn shoot(
     dir: Vec3,
     damage: f32,
 ) -> (Vec3, Option<Hitbox>) {
-    let wall = world.ray(from, from + dir * RANGE);
+    let wall = world.ray_breaking(from, from + dir * RANGE, dir * 5.0);
     let reach = wall.map_or(RANGE, |w| w.t * RANGE);
     let hit = first_hit(boxes, side, from, dir, reach);
     let end = from + dir * hit.map_or(reach, |(_, t)| t);
@@ -814,7 +814,7 @@ pub fn shoot_through(
     dir: Vec3,
     damage: f32,
 ) -> (Vec3, Vec<Hitbox>) {
-    let wall = world.ray(from, from + dir * RANGE);
+    let wall = world.ray_breaking(from, from + dir * RANGE, dir * 5.0);
     let reach = wall.map_or(RANGE, |w| w.t * RANGE);
     let to = from + dir * (reach + 1.0);
     let harmed = boxes.iter().filter(|h| h.who != by && side.harms(h.side));

@@ -9,6 +9,8 @@ use rapier3d::parry::query::{self, Ray};
 use rapier3d::parry::shape::{Cylinder, Segment, SharedShape, Triangle};
 use rapier3d::prelude::Pose;
 
+use crate::procedural::Pane;
+
 /// What shape a moving solid is (centred on its middle, upright along y).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Form {
@@ -106,7 +108,21 @@ pub struct Hit {
     pub normal: Vec3,
     /// Which of [`CollisionWorld::boxes`] it was (None: the static world).
     pub body: Option<u32>,
+    /// Which of the world's triangles (None: a box).
+    pub tri: Option<u32>,
 }
+
+/// A pane of glass broken: which, where it was hit, and which way (and how
+/// hard: m/s) its pieces go.
+#[derive(Clone, Copy, Debug)]
+pub struct Broken {
+    pub pane: u32,
+    pub at: Vec3,
+    pub blow: Vec3,
+}
+
+/// A broken triangle is put here, far below anything, out of the way.
+const PARKED: f32 = -1.0e6;
 
 #[derive(Resource, Default)]
 pub struct CollisionWorld {
@@ -130,9 +146,33 @@ pub struct CollisionWorld {
     items: Vec<u32>,
     stamp: Vec<u32>,
     stamp_id: u32,
+    /// Panes of glass: their triangles come after all the others (four
+    /// each, both ways round, the first at `pane_first`), solid until
+    /// they're broken; and those broken, for the world's drawing and the
+    /// simulation to catch up with ([`crate::windows`], [`crate::props`]).
+    panes: Vec<Pane>,
+    pane_first: u32,
+    broken: Vec<bool>,
+    pub breaks: Vec<Broken>,
+    pub(crate) unsimulated: Vec<u32>,
 }
 
 impl CollisionWorld {
+    /// A world of `tris` and `panes` of glass, its broad phase's cells
+    /// `cell` across.
+    pub fn with_panes(mut tris: Vec<[Vec3; 3]>, panes: Vec<Pane>, cell: f32) -> Self {
+        let pane_first = tris.len() as u32;
+        for p in &panes {
+            let [a, b, c, d] = p.corners();
+            tris.extend([[a, b, c], [a, c, d], [a, c, b], [a, d, c]]);
+        }
+        let mut world = Self::new(tris, cell);
+        world.pane_first = pane_first;
+        world.broken = vec![false; panes.len()];
+        world.panes = panes;
+        world
+    }
+
     pub fn new(tris: Vec<[Vec3; 3]>, cell: f32) -> Self {
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
@@ -161,6 +201,11 @@ impl CollisionWorld {
             items: Vec::new(),
             stamp: vec![0; tris.len()],
             stamp_id: 0,
+            pane_first: tris.len() as u32,
+            panes: Vec::new(),
+            broken: Vec::new(),
+            breaks: Vec::new(),
+            unsimulated: Vec::new(),
         };
         let ncells = (dims.x * dims.y * dims.z) as usize;
         let mut counts = vec![0u32; ncells + 1];
@@ -240,9 +285,116 @@ impl CollisionWorld {
         }
     }
 
-    /// All its triangles.
+    /// All its triangles (panes of glass last, broken ones far away).
     pub fn triangles(&self) -> &[[Vec3; 3]] {
         &self.tris
+    }
+
+    /// Its triangles but the panes of glass'.
+    pub fn solid_triangles(&self) -> &[[Vec3; 3]] {
+        &self.tris[..self.pane_first as usize]
+    }
+
+    /// Its panes of glass, broken or not.
+    pub fn panes(&self) -> &[Pane] {
+        &self.panes
+    }
+
+    pub fn pane_broken(&self, pane: u32) -> bool {
+        self.broken.get(pane as usize).copied().unwrap_or(true)
+    }
+
+    /// The pane of glass triangle `tri` is part of, if it is.
+    pub fn pane_of(&self, tri: u32) -> Option<u32> {
+        tri.checked_sub(self.pane_first).map(|k| k / 4).filter(|k| (*k as usize) < self.panes.len())
+    }
+
+    /// Break pane `pane`, hit at `at`, its pieces going along `blow`: its
+    /// triangles out of the way for good (rays and bodies go through where
+    /// it was), and noted for the drawing and the simulation. False if it
+    /// already was.
+    pub fn break_pane(&mut self, pane: u32, at: Vec3, blow: Vec3) -> bool {
+        let Some(gone) = self.broken.get_mut(pane as usize).filter(|b| !**b) else { return false };
+        *gone = true;
+        // (Tiny and far below, but still a triangle: the grid and the
+        // indices stay as they were.)
+        let c = self.panes[pane as usize].centre;
+        let first = (self.pane_first + 4 * pane) as usize;
+        for t in &mut self.tris[first..first + 4] {
+            let p = Vec3::new(c.x, PARKED, c.z);
+            *t = [p, p + Vec3::X * 1e-3, p + Vec3::Z * 1e-3];
+        }
+        self.breaks.push(Broken { pane, at, blow });
+        self.unsimulated.push(pane);
+        true
+    }
+
+    /// As [`Self::ray`], but panes of glass in the way break (hit along
+    /// `blow`) and it goes on through them.
+    pub fn ray_breaking(&mut self, from: Vec3, to: Vec3, blow: Vec3) -> Option<Hit> {
+        loop {
+            let hit = self.ray(from, to)?;
+            let Some(pane) = hit.tri.and_then(|t| self.pane_of(t)) else { return Some(hit) };
+            self.break_pane(pane, from.lerp(to, hit.t), blow);
+        }
+    }
+
+    /// As [`Self::ray`], seeing through panes of glass (none broken): where
+    /// something would end up if they broke as it went.
+    pub fn ray_past_glass(&mut self, from: Vec3, to: Vec3) -> Option<Hit> {
+        let len = from.distance(to).max(1e-6);
+        let mut start = 0.0;
+        loop {
+            let hit = self.ray(from.lerp(to, start), to)?;
+            let t = start + (1.0 - start) * hit.t;
+            if hit.tri.and_then(|tri| self.pane_of(tri)).is_none() {
+                return Some(Hit { t, ..hit });
+            }
+            start = t + 1e-3 / len;
+            if start >= 1.0 {
+                return None;
+            }
+        }
+    }
+
+    /// Breaks the panes of glass from `from` to `to`, up to whatever else
+    /// is in the way: how many.
+    pub fn break_along(&mut self, from: Vec3, to: Vec3, blow: Vec3) -> usize {
+        let mut n = 0;
+        while let Some((t, _, tri)) = self.raycast_static_tri(from, to)
+            && let Some(pane) = self.pane_of(tri)
+        {
+            self.break_pane(pane, from.lerp(to, t), blow);
+            n += 1;
+        }
+        n
+    }
+
+    /// Something going at `vel` from `points` (on it) for `dt`, reaching
+    /// `reach` beyond them: the panes of glass in its way break (only if
+    /// it's going faster than `fast`, m/s).
+    pub fn smash(&mut self, points: &[Vec3], vel: Vec3, dt: f32, reach: f32, fast: f32) {
+        let speed = vel.length();
+        if speed <= fast || self.panes.is_empty() {
+            return;
+        }
+        let ahead = vel / speed * (speed * dt + reach);
+        for &p in points {
+            self.break_along(p, p + ahead, vel * 0.6);
+        }
+    }
+
+    /// A blast at `at` reaching `radius`: every pane of glass within it
+    /// breaks, blown outwards (at up to `push`, m/s).
+    pub fn break_near(&mut self, at: Vec3, radius: f32, push: f32) {
+        for k in 0..self.panes.len() {
+            let near = self.panes[k].nearest(at);
+            let d = near.distance(at);
+            if !self.broken[k] && d < radius {
+                let out = (near - at).normalize_or(self.panes[k].normal);
+                self.break_pane(k as u32, near, out * push * (1.0 - d / radius).max(0.3));
+            }
+        }
     }
 
     pub fn tri(&self, i: u32) -> [Vec3; 3] {
@@ -257,7 +409,7 @@ impl CollisionWorld {
 
     /// Like [`Self::raycast`], also telling which box (if any) was hit.
     pub fn ray(&mut self, from: Vec3, to: Vec3) -> Option<Hit> {
-        let mut best = self.raycast_static(from, to).map(|(t, normal)| Hit { t, normal, body: None });
+        let mut best = self.raycast_static_tri(from, to).map(|(t, normal, tri)| Hit { t, normal, body: None, tri: Some(tri) });
         for (i, b) in self.boxes.iter().enumerate() {
             if self.skip.contains(&i) {
                 continue;
@@ -265,7 +417,7 @@ impl CollisionWorld {
             if let Some((t, normal)) = ray_box(b, from, to - from)
                 && best.is_none_or(|h| t < h.t)
             {
-                best = Some(Hit { t, normal, body: Some(i as u32) });
+                best = Some(Hit { t, normal, body: Some(i as u32), tri: None });
             }
         }
         best
@@ -276,6 +428,11 @@ impl CollisionWorld {
     /// space. Walks the grid cells along the segment (3D DDA) and stops at
     /// the first cell that holds a hit, so long rays stay cheap.
     pub fn raycast_static(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3)> {
+        self.raycast_static_tri(from, to).map(|(t, n, _)| (t, n))
+    }
+
+    /// As [`Self::raycast_static`], also telling which triangle.
+    pub fn raycast_static_tri(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3, u32)> {
         let d = to - from;
         let cell = 1.0 / self.inv_cell;
         // Clip the segment to the grid.
@@ -313,7 +470,7 @@ impl CollisionWorld {
                 t_step[a] = cell / d[a].abs();
             }
         }
-        let mut best: Option<(f32, Vec3)> = None;
+        let mut best: Option<(f32, Vec3, u32)> = None;
         loop {
             let i = ((c.z * self.dims.y + c.y) * self.dims.x + c.x) as usize;
             for k in self.starts[i] as usize..self.starts[i + 1] as usize {
@@ -323,15 +480,15 @@ impl CollisionWorld {
                 }
                 self.stamp[ti] = id;
                 if let Some(t) = ray_triangle(from, d, self.tris[ti])
-                    && best.is_none_or(|(bt, _)| t < bt)
+                    && best.is_none_or(|(bt, ..)| t < bt)
                 {
                     let [a, b, c] = self.tris[ti];
-                    best = Some((t, (b - a).cross(c - a).normalize_or_zero()));
+                    best = Some((t, (b - a).cross(c - a).normalize_or_zero(), ti as u32));
                 }
             }
             // A hit inside this cell can't be beaten by anything further on.
             let exit = t_next.min_element().min(t1);
-            if best.is_some_and(|(t, _)| t <= exit) || exit >= t1 {
+            if best.is_some_and(|(t, ..)| t <= exit) || exit >= t1 {
                 break;
             }
             let a = if t_next.x <= t_next.y && t_next.x <= t_next.z { 0 } else if t_next.y <= t_next.z { 1 } else { 2 };

@@ -118,7 +118,9 @@ fn wall(b: &mut Builder, (a, c): (Vec2, Vec2), ys: (f32, f32), thick: f32, holes
         piece(b, (0.0, h.t0), (h.h0, h.h1), paint.mat, paint.color, side);
         piece(b, (h.t1, len), (h.h0, h.h1), paint.mat, paint.color, side);
         if h.glass {
-            piece(b, (h.t0, h.t1), (h.h0, h.h1), Mat::Water, srgb(0.55, 0.7, 0.8), side.normalize() * 0.03);
+            // A pane of glass (it can be broken).
+            let mid = a + dir * ((h.t0 + h.t1) * 0.5);
+            b.pane(at(mid, (h.h0 + h.h1) * 0.5), at(dir, 0.0) * ((h.t1 - h.t0) * 0.5), Vec3::Y * ((h.h1 - h.h0) * 0.5), side.normalize());
         }
         y = h.h1;
     }

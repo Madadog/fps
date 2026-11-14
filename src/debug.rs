@@ -45,7 +45,9 @@
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open),
 //!   tab (settings: the menu's settings page)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf, or preset:valley|preset:city for the hand-made ones); islands: count,
+//!   surf, or preset:valley|preset:city for the hand-made ones; panes of
+//!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
+//!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
 //!   (descent); terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,

@@ -189,7 +189,7 @@ pub fn fly(
         let b = a + arrow.vel * dt;
         arrow.age += dt;
         let (dir, length) = ((b - a).normalize_or(Vec3::NEG_Z), a.distance(b));
-        let wall = world.ray(a, b);
+        let wall = world.ray_breaking(a, b, arrow.vel * 0.2);
         let reach = wall.map_or(length, |w| w.t * length);
         let owner = arrow.owner;
         let mine = owner.by == Who::Player;

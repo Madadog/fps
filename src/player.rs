@@ -100,6 +100,8 @@ const HOVER_RAYS: [Vec2; 5] =
 /// Riding a javelin, falling this far behind where it pulls (something in
 /// the way) lets go of it.
 const LAG: f32 = 0.75;
+/// Going faster than this (m/s), the body goes through glass, breaking it.
+const SMASH: f32 = 8.0;
 
 /// Which way the mid-air dash goes (with the dash on: jumping again in
 /// mid-air).
@@ -781,6 +783,13 @@ fn movement(
     // (Driving a creature, or flying the free camera, the keys are for it.)
     let input = if player.puppet || free { MoveInput::default() } else { input };
     let p = &mut *player;
+    // Fast enough (dashing, gliding, falling, surfing, riding a javelin),
+    // through glass; walking into it, not.
+    if p.mode != MoveMode::Noclip {
+        let going = if p.dash > 0.0 { p.dash_dir * settings.dash_speed } else { p.vel };
+        let points = [p.pos, p.pos + Vec3::Y * p.half(), p.pos - Vec3::Y * p.half()];
+        world.smash(&points, going, dt, RADIUS + 0.3, SMASH);
+    }
     step(p, &mut world, &settings, input, dt);
 
     // Fell out of the world: back to the start of a maze, or to the last

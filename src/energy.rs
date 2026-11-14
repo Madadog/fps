@@ -382,7 +382,7 @@ pub fn fly(
         }
         let (dir, len) = ((to - from).normalize_or_zero(), from.distance(to));
         // Out, walls stop it (at its own size off them); coming back, they don't.
-        let wall = matches!(ball.going, Going::Out { .. }).then(|| world.ray(from, to + dir * BALL)).flatten();
+        let wall = matches!(ball.going, Going::Out { .. }).then(|| world.ray_breaking(from, to + dir * BALL, dir * 3.0)).flatten();
         let reach = wall.map_or(len, |w| (w.t * (len + BALL) - BALL).max(0.0));
         let hit = first_hit(&boxes, (owner.side, owner.by), from, dir, reach);
         if let Some((h, d)) = hit {

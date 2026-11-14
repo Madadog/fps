@@ -179,7 +179,7 @@ pub fn wield(
         let dir = look * blade(s.side, at);
         // Which way the blade's moving there: across, towards the other side.
         let sweep = (look * blade(s.side, (at + 0.02).min(1.0)) - look * blade(s.side, (at - 0.02).max(0.0))).normalize_or(dir);
-        let wall = world.ray(eye, eye + dir * reach);
+        let wall = world.ray_breaking(eye, eye + dir * reach, sweep * 4.0);
         let short = wall.map_or(reach, |w| w.t * reach);
         for h in &harmed {
             let Some(d) = h.along(eye, eye + dir * short) else { continue };

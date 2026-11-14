@@ -1610,6 +1610,8 @@ impl Brain {
                 // Turning a little the way it's steered, no more.
                 let off = dir.angle_between(ahead);
                 let dir = if off > 1e-3 { dir.lerp(ahead, (CHARGE.2 * dt / off).min(1.0)).normalize_or(dir) } else { dir };
+                // (Through glass.)
+                s.world.smash(&[pos, pos + Vec3::Y * 0.6], dir * CHARGE.0, dt, RADIUS + 0.4, 0.0);
                 self.go(s.world, Some(pos + dir * 4.0), CHARGE.0, dt);
                 let moved = Vec2::new(self.body.pos.x - pos.x, self.body.pos.z - pos.z).length();
                 if let Some(t) = in_the_way(self, s, Species::Brute.reach()) {
@@ -2163,6 +2165,8 @@ impl Brain {
                 let want = quarry.map_or(dir, |q| Vec3::new(q.pos.x - pos.x, 0.0, q.pos.z - pos.z).normalize_or(dir));
                 let off = dir.angle_between(want);
                 let dir = if off > 1e-3 { dir.lerp(want, (CHARGE.2 * dt / off).min(1.0)).normalize_or(dir) } else { dir };
+                // (Through glass.)
+                s.world.smash(&[pos, pos + Vec3::Y * 0.6], dir * CHARGE.0, dt, RADIUS + 0.4, 0.0);
                 self.go(s.world, Some(pos + dir * 4.0), CHARGE.0, dt);
                 let moved = Vec2::new(self.body.pos.x - pos.x, self.body.pos.z - pos.z).length();
                 if let Some(t) = self.in_the_way(s, Species::Brute.reach()) {

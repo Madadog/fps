@@ -351,6 +351,9 @@ pub struct Physics {
     /// hold to).
     pub ground: RigidBodyHandle,
     mesh: Option<ColliderHandle>,
+    /// The world's panes of glass, each its own thin box on the ground
+    /// (none, once broken).
+    panes: Vec<Option<ColliderHandle>>,
 }
 
 impl Default for Physics {
@@ -364,7 +367,7 @@ impl Physics {
         let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * GRAVITY, ..default() };
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
-        Physics { world, ground, mesh: None }
+        Physics { world, ground, mesh: None, panes: Vec::new() }
     }
 
     /// The world's surfaces (made here and now: see [`world_collider`]).
@@ -381,6 +384,32 @@ impl Physics {
         }
         if let Some(mesh) = mesh {
             self.mesh = Some(self.world.insert_collider(mesh, Some(self.ground)));
+        }
+    }
+
+    /// The world's panes of glass (those there were go): each a thin box,
+    /// solid to props and vehicles as the world is.
+    pub fn put_panes(&mut self, panes: &[crate::procedural::Pane]) {
+        for old in std::mem::take(&mut self.panes).into_iter().flatten() {
+            self.world.remove_collider(old);
+        }
+        for p in panes {
+            let (along, up) = (p.along.normalize_or(Vec3::X), p.up.normalize_or(Vec3::Y));
+            let rot = Quat::from_mat3(&bevy::math::Mat3::from_cols(along, up, along.cross(up)));
+            let half = Vec3::new(p.along.length(), p.up.length(), 0.01);
+            let c = ColliderBuilder::cuboid(half.x, half.y, half.z)
+                .position(Pose::from_parts(p.centre, rot))
+                .friction(0.5)
+                .collision_groups(groups(WORLD, PROPS | VEHICLES))
+                .build();
+            self.panes.push(Some(self.world.insert_collider(c, Some(self.ground))));
+        }
+    }
+
+    /// Pane `k` of the world's glass is broken: its box goes.
+    pub fn break_pane(&mut self, k: u32) {
+        if let Some(c) = self.panes.get_mut(k as usize).and_then(Option::take) {
+            self.world.remove_collider(c);
         }
     }
 

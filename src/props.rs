@@ -331,7 +331,9 @@ fn simulate(
     // off to the side.
     if current.as_ref().is_some_and(|c| c.is_changed()) {
         state.physics.put_world(None);
-        let (made, tris) = (Arc::new(OnceLock::new()), world.triangles().to_vec());
+        state.physics.put_panes(world.panes());
+        world.unsimulated.clear();
+        let (made, tris) = (Arc::new(OnceLock::new()), world.solid_triangles().to_vec());
         let to = made.clone();
         std::thread::spawn(move || {
             let _ = to.set(physics::world_collider(&tris));
@@ -388,6 +390,25 @@ fn simulate(
     }
     for (_, creature) in creatures.iter().filter(|(_, c)| c.brain.alive() && !still) {
         physics::press(&mut state.physics, &creature.brain.body.touches, body, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
+    }
+    // Going fast enough into a pane of glass (a vehicle, something
+    // flung), through it; and those broken since the last step gone.
+    if !still {
+        for (_, ride) in rides.iter() {
+            let v = &ride.v;
+            for b in v.boxes() {
+                let side = b.rot * Vec3::X * (b.half.x * 0.8);
+                world.smash(&[b.pos, b.pos + side, b.pos - side], v.vel, dt, b.half.max_element(), 4.0);
+            }
+        }
+        for (_, prop, ..) in &props {
+            if let Some(solid) = state.physics.solid(prop.body, prop.shape) {
+                world.smash(&[solid.pos], solid.vel, dt, solid.half.max_element(), 6.0);
+            }
+        }
+    }
+    for k in std::mem::take(&mut world.unsimulated) {
+        state.physics.break_pane(k);
     }
     if state.surfaces.is_none() && !still {
         // The vehicles' wheels and engines push them before each step.
