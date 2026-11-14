@@ -1375,6 +1375,12 @@ impl Brain {
         Some((lob(from, to, GRAVITY, time) + self.up * 1.0).clamp_length_max(HOP_SPEED))
     }
 
+    /// How many times as fast as the rest of its kind it goes: a centipede
+    /// down to its head alone scuttles half as fast again.
+    pub fn quickness(&self) -> f32 {
+        if self.species == Species::Centipede && self.segments.len() == 1 { 1.5 } else { 1.0 }
+    }
+
     /// How others see it.
     pub fn target(&self, who: Who) -> Target {
         let pos = match self.species {
@@ -1579,7 +1585,7 @@ impl Brain {
         }
         self.body.yaw = c.yaw;
         self.body.pitch = if self.body.mode == MoveMode::Fly { c.pitch } else { 0.0 };
-        let speed = cfg.speed(self.species).max(1.0) * if c.input.sprint { 1.6 } else { 1.0 };
+        let speed = cfg.speed(self.species).max(1.0) * self.quickness() * if c.input.sprint { 1.6 } else { 1.0 };
         let ahead = Vec3::new(-c.yaw.sin(), 0.0, -c.yaw.cos());
         let pos = self.body.pos;
         let still = PlayerSettings::default();
@@ -1892,7 +1898,7 @@ impl Brain {
         }
         let behind = self.following && s.targets[0].pos.distance(self.body.pos) > HURRY.0;
         let pace = if behind { HURRY.1 } else { 1.0 };
-        let speed = cfg.speed(self.species) * pace;
+        let speed = cfg.speed(self.species) * self.quickness() * pace;
         let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
         if self.species == Species::Centipede {
             // Off a wall or a ceiling at what it's after, below.
@@ -2913,7 +2919,7 @@ fn piece_mesh(i: usize, j: usize) -> Mesh {
     let (u0, u1, v0, v1) = (i as f32 / n, (i + 1) as f32 / n, j as f32 / n, (j + 1) as f32 / n);
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0]])
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 4])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![crate::textures::sprite_normal(); 4])
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
         .with_inserted_indices(Indices::U32(vec![0, 3, 2, 0, 2, 1]))
 }
@@ -3067,15 +3073,7 @@ fn load(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let sprite = |image: Handle<Image>, tint: Color| StandardMaterial {
-        base_color: tint,
-        base_color_texture: Some(image),
-        alpha_mode: AlphaMode::Mask(0.5),
-        unlit: true,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    };
+    let sprite = crate::textures::sprite_material;
     let red = Color::srgb(1.0, 0.35, 0.35);
     // A species' pictures in a colour; those without one of it hurt get
     // their first, reddened.
@@ -3103,7 +3101,7 @@ fn load(
         })
         .collect();
     commands.insert_resource(CreatureAssets {
-        quad: Species::ALL.iter().map(|s| meshes.add(Rectangle::new(s.size(), s.size()))).collect(),
+        quad: Species::ALL.iter().map(|s| meshes.add(crate::textures::sprite_quad(s.size()))).collect(),
         looks,
         segment,
         buzz: [server.load("sfx/fly_idle.ogg"), server.load("sfx/fly_pursuit.ogg")],

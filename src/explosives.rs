@@ -126,13 +126,7 @@ fn meshes() -> [Shape; 3] {
 fn load(mut commands: Commands, mut meshes_: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     commands.insert_resource(ShellAssets {
         meshes: meshes().map(|shape| meshes_.add(shape.mesh())),
-        // Glowing a little, to show in the dark.
-        material: materials.add(StandardMaterial {
-            perceptual_roughness: 0.5,
-            reflectance: 0.4,
-            emissive: LinearRgba::rgb(0.12, 0.1, 0.07),
-            ..default()
-        }),
+        material: materials.add(StandardMaterial { perceptual_roughness: 0.5, reflectance: 0.4, ..default() }),
     });
 }
 

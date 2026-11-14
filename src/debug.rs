@@ -11,7 +11,8 @@
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
 //! * combat: walkers, flies, centipedes, ghosts, brutes, bombers, spitters,
 //!   hoppers, statues, turtles, sheep, pigeons (how many; creatures=0: none
-//!   of any), armed (their
+//!   of any), toughness (how many times as much they take), health (the
+//!   player's full health), armed (their
 //!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
 //!   gun=0|1 also works), weapons (all, or a list: the ones carried),
@@ -149,6 +150,9 @@ fn apply_preset(
     if let Some(n) = shot.num("armed") {
         enemy_settings.armed = n;
     }
+    if let Some(n) = shot.num("toughness") {
+        enemy_settings.toughness = n;
+    }
     if let Some(v) = shot.get("spawn") {
         // (box:NAME for ammunition or health: rockets alone is the launcher.)
         let (boxed, v) = v.strip_prefix("box:").map_or((false, v), |v| (true, v));
@@ -157,6 +161,9 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("ammo") {
         player_settings.unlimited_ammo = n == 0.0;
+    }
+    if let Some(n) = shot.num("health") {
+        player_settings.health = n;
     }
     if let Some(n) = shot.num("pickups") {
         player_settings.pickups = n as u32;
@@ -656,7 +663,7 @@ fn shoot(
                 if species != Species::Fly {
                     pos.y = player.pos.y;
                 }
-                let mut brain = Brain::new(species, pos, 1.0, &mut rng.0);
+                let mut brain = Brain::new(species, pos, shot.num("toughness").unwrap_or(1.0), &mut rng.0);
                 for extra in words {
                     brain = match (extra, Weapon::named(extra)) {
                         ("ally", _) => brain.with_side(Side::Ally),

@@ -487,6 +487,11 @@ mod centipede {
     pub const FANG_OPEN: f32 = 0.75;
     pub const FANG_CLAMP: f32 = 0.32;
     pub const FANG_HOLD: f32 = 0.25;
+    /// How long the head takes to settle back down after a bite (s), and
+    /// how quickly what's drawn catches up going from one face to another
+    /// (1/s).
+    pub const SETTLE: f32 = 0.35;
+    pub const SMOOTH: f32 = 12.0;
 }
 
 #[derive(Resource)]
@@ -842,6 +847,10 @@ const STATUE_JOINTS: [(Option<usize>, Vec3); 7] = [
 /// the plinth in its side's colour (`mark`). Its arms hang with the forearm
 /// bent forward, to be raised over its face or out to grab.
 fn statue_meshes(mark: Color) -> Vec<Mesh> {
+    statue_shapes(mark).into_iter().map(Shape::mesh).collect()
+}
+
+fn statue_shapes(mark: Color) -> Vec<Shape> {
     let (stone, shade, deep) = (srgb(190, 190, 190), srgb(151, 151, 151), srgb(95, 95, 95));
     let mut p: Vec<Shape> = (0..7).map(|_| Shape::default()).collect();
     let plinth = &mut p[statue::PLINTH];
@@ -867,7 +876,7 @@ fn statue_meshes(mark: Color) -> Vec<Mesh> {
         wing.cuboid(Vec3::new(0.34 * out, -0.08, 0.04), Vec3::new(0.3, 0.46, 0.025), Quat::from_rotation_z(-0.22 * out), shade);
         wing.cuboid(Vec3::new(0.6 * out, 0.0, 0.045), Vec3::new(0.05, 0.5, 0.02), Quat::from_rotation_z(-0.22 * out), deep);
     }
-    p.into_iter().map(Shape::mesh).collect()
+    p
 }
 
 /// Turtle parts.
@@ -917,19 +926,22 @@ fn turtle_shapes() -> Vec<Shape> {
 /// the part's own frame), its middle and how far it reaches.
 type Shards = Vec<(Handle<Mesh>, Vec3, Vec3)>;
 
-/// Which part of `species` breaks into pieces when it's killed, rather
-/// than flying off whole: the largest (a bomber's ball, a turtle's shell).
-fn shattering(species: Species) -> Option<usize> {
+/// Which parts of `species` break into pieces when it's killed, rather
+/// than flying off whole, and into how many: the largest (a bomber's ball,
+/// a turtle's shell), or all of it (a statue, being stone).
+fn shattering(species: Species) -> &'static [(usize, usize)] {
+    use statue::*;
     match species {
-        Species::Bomber => Some(bomber::BODY),
-        Species::Turtle => Some(turtle::SHELL),
-        _ => None,
+        Species::Bomber => &[(bomber::BODY, 9)],
+        Species::Turtle => &[(turtle::SHELL, 7)],
+        Species::Statue => &[(PLINTH, 6), (BODY, 9), (HEAD, 4), (ARMS[0], 3), (ARMS[1], 3), (WINGS[0], 4), (WINGS[1], 4)],
+        _ => &[],
     }
 }
 
-/// The pieces of the bodies that break: a bomber's ball and a centipede's
-/// segment and head (per colour), a turtle's shell; by species, colour and
-/// part.
+/// The pieces of the bodies that break: a bomber's ball, a centipede's
+/// segment and head and a statue's every part (per colour), a turtle's
+/// shell; by species, colour and part.
 fn shard_meshes(add: &mut impl FnMut(Mesh) -> Handle<Mesh>) -> std::collections::HashMap<(Species, usize, usize), Shards> {
     let mut all = std::collections::HashMap::new();
     let mut keep = |key: (Species, usize, usize), shape: &Shape, pieces: usize, inner: Color| {
@@ -940,12 +952,19 @@ fn shard_meshes(add: &mut impl FnMut(Mesh) -> Handle<Mesh>) -> std::collections:
     for c in 0..COLORS.len() {
         let skin = side_color(c);
         let inner = skin.darker(0.35);
-        keep((Species::Bomber, c, bomber::BODY), &bomber_shapes(skin)[bomber::BODY], 9, srgb(40, 34, 34));
+        let [(ball, n)] = shattering(Species::Bomber) else { unreachable!() };
+        keep((Species::Bomber, c, *ball), &bomber_shapes(skin)[*ball], *n, srgb(40, 34, 34));
         let parts = centipede_shapes(skin);
         keep((Species::Centipede, c, centipede::BODY), &parts[centipede::BODY], 4, inner);
         keep((Species::Centipede, c, centipede::HEAD), &parts[centipede::HEAD], 4, inner);
+        // Stone right through.
+        let parts = statue_shapes(skin);
+        for &(k, n) in shattering(Species::Statue) {
+            keep((Species::Statue, c, k), &parts[k], n, srgb(128, 126, 122));
+        }
     }
-    keep((Species::Turtle, 0, turtle::SHELL), &turtle_shapes()[turtle::SHELL], 7, srgb(150, 128, 92));
+    let [(shell, n)] = shattering(Species::Turtle) else { unreachable!() };
+    keep((Species::Turtle, 0, *shell), &turtle_shapes()[*shell], *n, srgb(150, 128, 92));
     all
 }
 
@@ -1571,13 +1590,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     let fist = fist_meshes().map(&mut add);
     let javelin = JavelinLook {
         mesh: add(javelin_mesh()),
-        // A little glow, so it shows in the dark.
-        material: materials.add(StandardMaterial {
-            perceptual_roughness: 0.55,
-            reflectance: 0.3,
-            emissive: LinearRgba::rgb(0.05, 0.035, 0.01),
-            ..default()
-        }),
+        material: materials.add(StandardMaterial { perceptual_roughness: 0.55, reflectance: 0.3, ..default() }),
     };
     commands.insert_resource(javelin.clone());
     commands.insert_resource(ArrowLook {
@@ -1589,27 +1602,11 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         fly,
         centipede,
         ghost,
-        // A little glow, as its sprite shows in the dark.
-        ghost_skin: materials.add(StandardMaterial {
-            perceptual_roughness: 0.7,
-            reflectance: 0.2,
-            emissive: LinearRgba::rgb(0.09, 0.09, 0.1),
-            ..default()
-        }),
+        ghost_skin: materials.add(StandardMaterial { perceptual_roughness: 0.7, reflectance: 0.2, ..default() }),
         kinds,
-        wild: materials.add(StandardMaterial {
-            perceptual_roughness: 0.85,
-            reflectance: 0.15,
-            emissive: LinearRgba::rgb(0.05, 0.05, 0.055),
-            ..default()
-        }),
+        wild: materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, ..default() }),
         player,
-        skin: materials.add(StandardMaterial {
-            perceptual_roughness: 0.85,
-            reflectance: 0.15,
-            emissive: LinearRgba::rgb(0.02, 0.02, 0.025),
-            ..default()
-        }),
+        skin: materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, ..default() }),
         burst,
         // (Lit as anything else is: only the eyes glow.)
         body: (0..COLORS.len()).map(|_| materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, ..default() })).collect(),
@@ -1647,7 +1644,8 @@ pub struct Rig {
     phase: f32,
     /// How much it's chasing (eased).
     hunt: f32,
-    /// How far into what it's up to (its head down, its legs in, eased).
+    /// How far into what it's up to (its head down, its legs in, a
+    /// centipede's head reared, eased).
     ease: f32,
     time: f32,
     flashing: bool,
@@ -1697,6 +1695,10 @@ struct SegmentRig {
     fangs: Option<[Entity; 2]>,
     legs: [Entity; 2],
     flashing: bool,
+    /// Drawn a little behind where it is going from one face to another
+    /// (round an edge, onto a wall): how far off it's drawn, where it was
+    /// last frame and which way up it's drawn (none: not drawn yet).
+    shown: Option<(Vec3, Vec3, Vec3)>,
 }
 
 /// Parts that always glow.
@@ -1765,7 +1767,7 @@ fn centipede_segment(commands: &mut Commands, assets: &ModelAssets, colour: usiz
     let eyes = head.then(|| part(EYES, &assets.glow));
     let fangs = head.then(|| FANGS.map(|k| part(k, skin)));
     let legs = [part(LEG, skin), part(LEG, skin)];
-    SegmentRig { root, body, eyes, fangs, legs, flashing: false }
+    SegmentRig { root, body, eyes, fangs, legs, flashing: false, shown: None }
 }
 
 /// Give every new creature its model, hidden or shown as the switch says,
@@ -2155,12 +2157,12 @@ fn animate_creatures(
                 rig.torn = true;
                 let centre = b.body.pos + Vec3::Y * (b.species.size() * 0.4 + b.species.lift());
                 let hard = if b.species == Species::Bomber { 2.0 } else { 1.0 };
-                // (Its largest part, for some, in pieces.)
+                // (Its largest part, for some, in pieces; a statue's all.)
                 let colour = if b.species.tinted() { b.colour } else { 0 };
-                let breaks = shattering(b.species).and_then(|k| Some((k, assets.shards.get(&(b.species, colour, k))?)));
                 for (k, (&part, &(out, spin))) in rig.parts.iter().zip(&rig.scatter).enumerate() {
                     let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(&assets, b));
-                    if let Some((_, shards)) = breaks.filter(|(at, _)| *at == k) {
+                    let breaks = shattering(b.species).iter().any(|(at, _)| *at == k);
+                    if let Some(shards) = assets.shards.get(&(b.species, colour, k)).filter(|_| breaks) {
                         shatter(&mut commands, part, shards, material, b.body.vel * 0.5, hard);
                         continue;
                     }
@@ -2536,7 +2538,12 @@ fn centipede_pose(
     let stride = 0.15 + 0.35 * (speed / 3.0).min(1.0);
     let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z;
     let skin = &assets.body[b.colour];
-    let rearing = ease_in_out(b.winding());
+    let winding = b.winding();
+    // Rearing up with the wind-up, then (the bite done) settling back down
+    // over a moment rather than at once.
+    rig.ease = if winding >= rig.ease { winding } else { (rig.ease - dt / centipede::SETTLE).max(winding) };
+    let (rearing, settled) = (ease_in_out(winding), ease_in_out(rig.ease));
+    let keep_up = 1.0 - (-centipede::SMOOTH * dt).exp();
     for (k, (s, seg)) in rig.segments.iter_mut().zip(&b.segments).enumerate() {
         // Along the body: from the segment behind to the one in front.
         let front = k.checked_sub(1).map_or(Vec3::ZERO, |j| (b.segments[j].pos - seg.pos).normalize_or_zero());
@@ -2544,14 +2551,28 @@ fn centipede_pose(
         let along = (front + back).normalize_or(ahead);
         let wave = rig.phase - k as f32 * 1.1;
         let hurt = (seg.hurt / 0.18).clamp(0.0, 1.0);
+        // Going from one face to another it jumps (round an edge) and turns
+        // at once: drawn, it eases over. Its ordinary going is kept up with;
+        // only what's more than that is left behind and caught up.
+        let (off, up) = match s.shown {
+            Some((off, last, up)) if dt > 0.0 => {
+                let step = seg.pos - last;
+                let usual = speed * dt * 1.5 + 0.01;
+                let off = (off - (step - step.clamp_length_max(usual))) * (1.0 - keep_up);
+                (off, (up + (seg.up - up) * keep_up).normalize_or(seg.up))
+            }
+            Some((off, _, up)) => (off, up),
+            None => (Vec3::ZERO, seg.up),
+        };
+        s.shown = Some((off, seg.pos, up));
         if let Ok((mut tf, _)) = parts.get_mut(s.root) {
             // Lying on what it crawls on, whichever way up that is; the head
             // (and the next) reared up, winding up a bite.
-            let rear = rearing * [0.3, 0.12].get(k).copied().unwrap_or(0.0);
-            tf.translation = seg.pos - b.body.pos + seg.up * (0.015 * (2.0 * wave).sin() + rear);
-            let along = along - seg.up * along.dot(seg.up);
+            let rear = settled * [0.3, 0.12].get(k).copied().unwrap_or(0.0);
+            tf.translation = seg.pos + off - b.body.pos + up * (0.015 * (2.0 * wave).sin() + rear);
+            let along = along - up * along.dot(up);
             tf.rotation = match along.try_normalize() {
-                Some(along) => Transform::IDENTITY.looking_to(along, seg.up).rotation,
+                Some(along) => Transform::IDENTITY.looking_to(along, up).rotation,
                 None => facing(ahead),
             };
             tf.scale = Vec3::splat(1.0 + 0.25 * hurt);

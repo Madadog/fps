@@ -50,10 +50,14 @@ const BLINK_REST: f32 = 0.35;
 /// The left hand in first person (from the eye, at the default field of
 /// view): where it rests, low at the bottom left; up in view working a
 /// tool; thrown forward. (It's the same fist and forearm as the right's:
-/// [`crate::models`] draws it.)
-const FIST_REST: Vec3 = Vec3::new(-0.17, -0.19, -0.3);
-const FIST_UP: Vec3 = Vec3::new(-0.12, -0.12, -0.34);
-const FIST_THROWN: Vec3 = Vec3::new(-0.07, -0.08, -0.46);
+/// [`crate::models`] draws it.) At rest, as near the eye as the right fist
+/// on a gun's grip, so the two look the same size.
+const FIST_REST: Vec3 = Vec3::new(-0.17 * NEAR, -0.19 * NEAR, -0.3 * NEAR);
+const FIST_UP: Vec3 = Vec3::new(-0.12 * NEAR, -0.12 * NEAR, -0.34 * NEAR);
+const FIST_THROWN: Vec3 = Vec3::new(-0.07 * NEAR, -0.08 * NEAR, -0.46 * NEAR);
+/// How much nearer than they were first set (0.3 m off at rest) the left
+/// hand's places are, in the same places on the screen.
+const NEAR: f32 = 0.166 / 0.3;
 /// How long the blink's flash in the hand lasts (s).
 const FLASH: f32 = 0.3;
 

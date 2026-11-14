@@ -400,7 +400,7 @@ impl Default for PlayerSettings {
             fov: 85.0,
             walk_speed: 5.0,
             jump_height: 1.2,
-            fly_speed: 7.0,
+            fly_speed: 12.0,
             swim_speed: 3.5,
             safe_fall: 10.0,
             fall_damage: 3.0,

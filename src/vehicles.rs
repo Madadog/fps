@@ -981,8 +981,8 @@ impl Vehicle {
         if s.leans {
             // Leaning into the turn as hard as it pulls sideways; and the
             // rider keeps it upright on the ground, unless it's gone over.
-            let want = (vf * self.turning / GRAVITY).atan().clamp(-0.8, 0.8);
-            self.lean += (want - self.lean) * (1.0 - (-8.0 * h).exp());
+            let want = (vf * self.turning / GRAVITY).atan().clamp(-0.8, 0.8) * 0.5;
+            self.lean += (want - self.lean) * (1.0 - (-6.0 * h).exp());
             let normal = touching.iter().map(|w| w.normal).sum::<Vec3>().normalize_or(Vec3::Y);
             let (a, b) = (normal - fwd * normal.dot(fwd), up - fwd * up.dot(fwd));
             let over = a.cross(b).dot(fwd).atan2(a.dot(b));
@@ -1796,7 +1796,9 @@ fn wear(
             let by = Who::Player;
             blasts.0.push(crate::explosives::Blast { at, radius, damage, push, by, spares: None, splat: false });
             v.knock(at + v.rot * Vec3::new(0.3, 0.0, 0.2), Vec3::Y * 6.0);
-            if driving.vehicle == Some(e) {
+            // (Only if they're still in it: killed by the same blow, they've
+            // gone back to the start already, and stay there.)
+            if seated == Some(e) {
                 let out = v.way_out(&mut world).unwrap_or(v.pos + Vec3::Y * 2.5);
                 let (vel, facing) = (v.vel, v.ahead());
                 player.seat = None;
@@ -3289,6 +3291,80 @@ mod tests {
         assert!(ride.burning());
         ride.wrecked = Some(WRECK_FIRE + 1.0);
         assert!(!ride.burning());
+    }
+
+    /// A world with what [`wear`] needs, the game running, a sedan in it
+    /// worn to `health` (driven, if `seated`), and the player at `at`.
+    fn wearing(health: f32, seated: bool, at: Vec3) -> (World, Entity) {
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(16));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(VehicleAssets {
+            parts: std::array::from_fn(|_| std::array::from_fn(|_| Handle::default())),
+            wheels: std::array::from_fn(|_| Handle::default()),
+            rotor: Handle::default(),
+            tail: Handle::default(),
+            base: Handle::default(),
+            glass: Handle::default(),
+            lamps: Handle::default(),
+            paints: vec![std::array::from_fn(|_| Handle::default())],
+            charred: Handle::default(),
+            needle: Handle::default(),
+        });
+        w.insert_resource(Props::default());
+        w.insert_resource(floor(Vec::new()).world);
+        w.insert_resource(Combat::default());
+        w.insert_resource(crate::explosives::Blasts::default());
+        w.insert_resource(Effects::default());
+        let parts = [(); 4].map(|_| w.spawn_empty().id());
+        let v = Vehicle::new(Kind::Sedan, Vec3::new(10.0, 0.0, 0.0), Quat::IDENTITY);
+        let seat = v.seat();
+        let ride = Ride {
+            v,
+            controls: Controls::default(),
+            driven: seated,
+            wheels: Vec::new(),
+            rotors: None,
+            lights: Vec::new(),
+            struck: Vec::new(),
+            dust: 0.0,
+            needles: Vec::new(),
+            health,
+            wrecked: None,
+            fumes: 0.0,
+            parts,
+            paint: 0,
+            worn: 0,
+        };
+        let e = w.spawn(ride).id();
+        let mut player = Player::default();
+        (player.pos, player.seat) = (at, seated.then_some(seat));
+        w.insert_resource(player);
+        // (Still down as driving it this frame, either way: only [`drive`]
+        // notices next frame that the driver's gone.)
+        w.insert_resource(Driving { vehicle: Some(e), ..default() });
+        (w, e)
+    }
+
+    #[test]
+    fn a_driver_killed_as_the_vehicle_blows_up_stays_where_they_came_back() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Still in it: thrown out beside it, the vehicle a wreck.
+        let (mut w, e) = wearing(0.0, true, Vec3::new(10.0, 1.0, 0.0));
+        w.run_system_once(wear).unwrap();
+        let (p, ride) = (w.resource::<Player>(), w.get::<Ride>(e).unwrap());
+        assert!(ride.wrecked.is_some() && p.seat.is_none() && p.pos.distance(Vec3::new(10.0, 1.0, 0.0)) < 4.0, "{}", p.pos);
+        assert!(w.resource::<Driving>().vehicle.is_none());
+        // Killed by the same blow (back at the start, out of the seat, the
+        // same frame): left there.
+        let start = Vec3::new(-50.0, 1.0, 30.0);
+        let (mut w, e) = wearing(0.0, false, start);
+        w.run_system_once(wear).unwrap();
+        assert!(w.get::<Ride>(e).unwrap().wrecked.is_some());
+        assert_eq!(w.resource::<Player>().pos, start);
     }
 
     #[test]

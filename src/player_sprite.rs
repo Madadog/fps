@@ -44,21 +44,13 @@ fn load(mut commands: Commands, server: Res<AssetServer>, mut meshes: ResMut<Ass
     let mut look = |view: &str, frame: &str, tint: Color| {
         let nearest = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
         let image: Handle<Image> = server.load_builder().with_settings(nearest).load(format!("entities/player_{view}_{frame}.png"));
-        materials.add(StandardMaterial {
-            base_color: tint,
-            base_color_texture: Some(image),
-            alpha_mode: AlphaMode::Mask(0.5),
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        })
+        materials.add(crate::textures::sprite_material(image, tint))
     };
     let views = ["front", "back", "side"];
     let frames = ["1", "2", "air"];
     let looks = views.map(|v| frames.map(|f| look(v, f, Color::WHITE)));
     let hurt = views.map(|v| frames.map(|f| look(v, f, Color::srgb(1.0, 0.35, 0.35))));
-    let quad = meshes.add(Rectangle::new(SIZE, SIZE));
+    let quad = meshes.add(crate::textures::sprite_quad(SIZE));
     // Always there, tiny when not seen: a picture shown only now and then
     // can miss its first frames while it gets ready to draw.
     commands.spawn((

@@ -275,7 +275,8 @@ fn load(
     };
     let mut decal = |path: String| {
         let (base_color_texture, alpha_mode) = (Some(image(path)), AlphaMode::Blend);
-        materials.add(StandardMaterial { base_color_texture, alpha_mode, unlit: true, ..default() })
+        // (Lit as what they're on is, or they'd show up in the dark.)
+        materials.add(StandardMaterial { base_color_texture, alpha_mode, perceptual_roughness: 0.95, reflectance: 0.1, ..default() })
     };
     let holes = (1..=5).map(|k| decal(format!("decals/hole_{k}.png"))).collect();
     let scorch = decal("decals/scorch.png".to_string());
@@ -292,30 +293,26 @@ fn load(
             })
         })
         .collect();
-    let lit = |color: Color, glow: LinearRgba| StandardMaterial {
-        base_color: color,
-        perceptual_roughness: 0.9,
-        reflectance: 0.1,
-        emissive: glow,
-        ..default()
-    };
+    // Only what gives off light glows (sparks, energy, embers, flames);
+    // the rest is lit as anything else is.
+    let lit = |color: Color| StandardMaterial { base_color: color, perceptual_roughness: 0.9, reflectance: 0.1, ..default() };
     let bits = [
         // Sparks glow through the fog.
         StandardMaterial { base_color: Color::srgb(1.0, 0.86, 0.5), unlit: true, fog_enabled: false, ..default() },
-        lit(Color::srgb(0.62, 0.6, 0.57), LinearRgba::rgb(0.03, 0.03, 0.03)),
+        lit(Color::srgb(0.62, 0.6, 0.57)),
         // The crates' wood, the enemies' red and the allies' blue.
-        lit(Color::srgb_u8(172, 124, 72), LinearRgba::rgb(0.03, 0.02, 0.01)),
-        lit(Color::srgb_u8(COLORS[0][0], COLORS[0][1], COLORS[0][2]), LinearRgba::rgb(0.25, 0.03, 0.035)),
-        lit(Color::srgb_u8(COLORS[1][0], COLORS[1][1], COLORS[1][2]), LinearRgba::rgb(0.035, 0.11, 0.28)),
+        lit(Color::srgb_u8(172, 124, 72)),
+        lit(Color::srgb_u8(COLORS[0][0], COLORS[0][1], COLORS[0][2])),
+        lit(Color::srgb_u8(COLORS[1][0], COLORS[1][1], COLORS[1][2])),
         // The energy balls' light.
         StandardMaterial { base_color: Color::srgb(0.8, 0.97, 1.0), unlit: true, fog_enabled: false, ..default() },
         // Embers glow; smoke doesn't; globs are green.
         StandardMaterial { base_color: Color::srgb(1.0, 0.62, 0.2), unlit: true, fog_enabled: false, ..default() },
-        lit(Color::srgb(0.3, 0.29, 0.28), LinearRgba::rgb(0.01, 0.01, 0.01)),
-        lit(Color::srgb_u8(150, 220, 70), LinearRgba::rgb(0.1, 0.2, 0.03)),
+        lit(Color::srgb(0.3, 0.29, 0.28)),
+        lit(Color::srgb_u8(150, 220, 70)),
         // Pale smoke, soot; flames glow.
-        lit(Color::srgb(0.78, 0.78, 0.76), LinearRgba::rgb(0.02, 0.02, 0.02)),
-        lit(Color::srgb(0.07, 0.065, 0.06), LinearRgba::BLACK),
+        lit(Color::srgb(0.78, 0.78, 0.76)),
+        lit(Color::srgb(0.07, 0.065, 0.06)),
         StandardMaterial { base_color: Color::srgb(1.0, 0.5, 0.12), unlit: true, ..default() },
     ]
     .map(|m| materials.add(m));

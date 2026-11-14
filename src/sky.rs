@@ -34,6 +34,9 @@ const SUN_LUX: f32 = 9000.0;
 const MOON_LUX: f32 = 450.0;
 const DAY_AMBIENT: f32 = 600.0;
 const NIGHT_AMBIENT: f32 = 110.0;
+/// How many times brighter than white the sun's disc is drawn, so it comes
+/// out white after tone mapping (and stays brighter than its glow at dusk).
+const SUN_DISC: f32 = 2000.0;
 /// How many stars (all above the horizon).
 const STARS: usize = 500;
 
@@ -239,9 +242,15 @@ fn show(
     let Ok(eye) = camera.single() else { return };
     let shown = !enclosed && !underwater.0;
     let warm = Color::srgb(1.0, 0.97, 0.9).mix(&Color::srgb(1.0, 0.6, 0.32), dusk);
+    // The disc white by day, orange low down, always far brighter than white.
+    let disc = Color::WHITE.mix(&Color::srgb(1.0, 0.6, 0.32), dusk).to_linear() * SUN_DISC;
     let night = 1.0 - smoothstep(-0.25, 0.02, up);
     // (Only changed when they change, or they'd go to the GPU every frame.)
-    let colours = [(&looks.sun, warm), (&looks.glow, warm.with_alpha(0.35 + 0.35 * dusk)), (&looks.stars, Color::srgba(1.0, 1.0, 1.0, 0.9 * night))];
+    let colours = [
+        (&looks.sun, Color::from(disc)),
+        (&looks.glow, warm.with_alpha(0.35 + 0.35 * dusk)),
+        (&looks.stars, Color::srgba(1.0, 1.0, 1.0, 0.9 * night)),
+    ];
     for (look, colour) in colours {
         if materials.get(look).is_some_and(|m| m.base_color != colour)
             && let Some(mut m) = materials.get_mut(look)

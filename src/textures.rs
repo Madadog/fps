@@ -63,6 +63,45 @@ pub fn load(asset_server: &AssetServer) -> Textures {
     }
 }
 
+/// Which way a picture standing in the world (a creature's, the player's, a
+/// box's) faces as far as the light is concerned: mostly up, a little
+/// towards the camera. So it's lit as the ground it stands on is, in the sun
+/// or in the dark, from whichever side it's seen, never black against a sun
+/// behind it, and a flashlight still shows it.
+const SPRITE_NORMAL: Vec3 = Vec3::new(0.0, 0.93, 0.37);
+
+/// [`SPRITE_NORMAL`] made a unit vector, for a mesh.
+pub fn sprite_normal() -> [f32; 3] {
+    SPRITE_NORMAL.normalize().to_array()
+}
+
+/// A square picture `size` across, facing +z, lit as [`SPRITE_NORMAL`] says.
+pub fn sprite_quad(size: f32) -> Mesh {
+    let h = size / 2.0;
+    let n = sprite_normal();
+    Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-h, -h, 0.0], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![n; 4])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]])
+        .with_inserted_indices(bevy::mesh::Indices::U32(vec![0, 1, 2, 0, 2, 3]))
+}
+
+/// The look of a picture standing in the world: `image` tinted `tint`, cut
+/// out where it's clear, seen from both sides, taking the light where it is
+/// (its normals aren't turned round from behind: see [`SPRITE_NORMAL`]).
+pub fn sprite_material(image: Handle<Image>, tint: Color) -> StandardMaterial {
+    StandardMaterial {
+        base_color: tint,
+        base_color_texture: Some(image),
+        alpha_mode: AlphaMode::Mask(0.5),
+        perceptual_roughness: 1.0,
+        reflectance: 0.0,
+        double_sided: false,
+        cull_mode: None,
+        ..default()
+    }
+}
+
 /// Every tile gets its mipmaps as it's loaded.
 pub fn add_mipmaps(mut events: MessageReader<AssetEvent<Image>>, mut images: ResMut<Assets<Image>>, server: Res<AssetServer>) {
     for event in events.read() {

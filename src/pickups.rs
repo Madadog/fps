@@ -197,16 +197,9 @@ fn load(
     let looks = Loot::EVERY.map(|loot| {
         let nearest = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
         let image: Handle<Image> = server.load_builder().with_settings(nearest).load(format!("pickups/{}.png", loot.file()));
-        materials.add(StandardMaterial {
-            base_color_texture: Some(image),
-            alpha_mode: AlphaMode::Mask(0.5),
-            unlit: true,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        })
+        materials.add(crate::textures::sprite_material(image, Color::WHITE))
     });
-    let (quad, wide) = (meshes.add(Rectangle::new(SIZE, SIZE)), meshes.add(Rectangle::new(WEAPON_SIZE, WEAPON_SIZE)));
+    let (quad, wide) = (meshes.add(crate::textures::sprite_quad(SIZE)), meshes.add(crate::textures::sprite_quad(WEAPON_SIZE)));
     commands.insert_resource(PickupAssets { quad, wide, looks });
 }
 
