@@ -1,8 +1,10 @@
 //! Procedural worlds: floating islands, terrain, cities, a megastructure, a
-//! floating course and surf maps; and the hand-made ones ([`presets`]).
+//! floating course, surf maps, and two for testing the physics on (a field
+//! of towers, a proving ground: [`testbed`]); and the hand-made ones
+//! ([`presets`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
-//! navigation graph. The graph's nodes play the part a maze's cells do: the
+//! navigation graph (and some, props to stand on it: [`World::build`]). The graph's nodes play the part a maze's cells do: the
 //! player starts on one, the goal sits on the one farthest away along the
 //! graph, and they drive cell tracking, path hints and where you respawn
 //! after a fall.
@@ -17,6 +19,7 @@ mod metro;
 mod noise;
 mod surf;
 mod terrain;
+mod testbed;
 mod valley;
 
 use std::cmp::Ordering;
@@ -31,8 +34,10 @@ pub use megastructure::MegaSettings;
 pub use mesh::{MAT_COUNT, Mat, Pane};
 pub use surf::SurfSettings;
 pub use terrain::{TerrainSettings, TerrainStyle};
+pub use testbed::{ProvingSettings, TowerSettings};
 
 use crate::build::MeshBuf;
+use crate::structures::Build;
 use mesh::Builder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -44,10 +49,13 @@ pub enum Kind {
     Megastructure,
     Course,
     Surf,
+    /// For testing the physics on.
+    Towers,
+    Proving,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Islands, Kind::Terrain, Kind::City, Kind::Megastructure, Kind::Course, Kind::Surf];
+    pub const ALL: [Kind; 8] = [Kind::Islands, Kind::Terrain, Kind::City, Kind::Megastructure, Kind::Course, Kind::Surf, Kind::Towers, Kind::Proving];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -57,6 +65,8 @@ impl Kind {
             Kind::Megastructure => "Megastructure",
             Kind::Course => "Floating course",
             Kind::Surf => "Surf",
+            Kind::Towers => "Towers",
+            Kind::Proving => "Proving ground",
         }
     }
 }
@@ -70,6 +80,8 @@ pub struct ProcSettings {
     pub mega: MegaSettings,
     pub course: CourseSettings,
     pub surf: SurfSettings,
+    pub towers: TowerSettings,
+    pub proving: ProvingSettings,
     /// Park a vehicle of each kind near the start, where there's room.
     pub vehicles: bool,
 }
@@ -84,6 +96,8 @@ impl Default for ProcSettings {
             mega: MegaSettings::default(),
             course: CourseSettings::default(),
             surf: SurfSettings::default(),
+            towers: TowerSettings::default(),
+            proving: ProvingSettings::default(),
             vehicles: true,
         }
     }
@@ -101,6 +115,7 @@ impl ProcSettings {
             Kind::Megastructure => Kind::Megastructure.name().to_string(),
             Kind::Course => format!("{} ({:.0} m)", Kind::Course.name(), self.course.length),
             Kind::Surf => Kind::Surf.name().to_string(),
+            Kind::Towers | Kind::Proving => self.kind.name().to_string(),
         }
     }
 }
@@ -291,6 +306,9 @@ pub struct World {
     /// A surf map: steep slopes are slid on, and the air steered through
     /// as in the old shooters ([`crate::player`]).
     pub surf: bool,
+    /// Props it's built with, standing on it (or dropped onto it) when
+    /// it's made: the world's own, gone with it.
+    pub build: Build,
 }
 
 /// "1 bridge", "3 bridges".
@@ -337,6 +355,7 @@ fn finish(b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: Str
         details,
         water: None,
         surf: false,
+        build: Build::default(),
     }
 }
 
@@ -389,6 +408,8 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Megastructure => megastructure::generate(&s.mega, seed),
         Kind::Course => course::generate(&s.course, seed),
         Kind::Surf => surf::generate(&s.surf, seed),
+        Kind::Towers => testbed::towers(&s.towers, seed),
+        Kind::Proving => testbed::proving(&s.proving, seed),
     }
 }
 
@@ -424,6 +445,14 @@ mod tests {
         for one_sided in [false, true] {
             let surf = SurfSettings { stages: 3, one_sided, ..SurfSettings::default() };
             v.push((format!("surf {one_sided}"), ProcSettings { kind: Kind::Surf, surf, ..ProcSettings::default() }));
+        }
+        for (count, walls, stuff) in [(12, true, None), (3, false, Some(crate::physics::Stuff::Steel)), (40, true, None)] {
+            let towers = TowerSettings { count, walls, stuff, ..TowerSettings::default() };
+            v.push((format!("towers {count} {walls}"), ProcSettings { kind: Kind::Towers, towers, ..ProcSettings::default() }));
+        }
+        for heap in [60, 0] {
+            let proving = ProvingSettings { heap, ..ProvingSettings::default() };
+            v.push((format!("proving ground {heap}"), ProcSettings { kind: Kind::Proving, proving, ..ProcSettings::default() }));
         }
         for layout in CityLayout::ALL {
             for (size, block) in [(480.0, 80.0), (240.0, 40.0)] {

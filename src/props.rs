@@ -15,6 +15,10 @@
 //! How Rapier simulates is the menu's Physics page's ([`PhysicsSettings`]),
 //! put to the simulation as soon as it changes; and how it's going is kept
 //! for the page to show ([`PhysicsReadout`]).
+//!
+//! Some worlds are built with props of their own ([`crate::structures`]):
+//! made with the world (and gone with it, not counted as spawned), and what
+//! stands is put to sleep once the world's surfaces are in.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -29,8 +33,9 @@ use crate::gravity::Grip;
 use crate::physics::{self, CHARACTER_MASS, Joint, Mover, PUSH_FORCE, Physics, PhysicsSettings, Shape, Stuff, Timings};
 use crate::player::{GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::sfx::{Sfx, Sound};
+use crate::structures::Piece;
 use crate::vehicles::Ride;
-use crate::{CurrentWorld, GameState, MazeEntity, MenuTab};
+use crate::{CurrentWorld, GameState, Level, MazeEntity, MenuTab};
 
 /// A prop whose speed changes by more than this in a frame (m/s) has hit
 /// something hard enough to hear; by more than this, hard enough to hurt it
@@ -231,6 +236,7 @@ impl Plugin for PropPlugin {
             .init_resource::<PhysicsSettings>()
             .init_resource::<PhysicsReadout>()
             .add_systems(Startup, load)
+            .add_systems(Update, furnish.run_if(resource_exists_and_changed::<CurrentWorld>).before(PhysicsSet))
             .add_systems(Update, simulate.after(PlayerSet).after(CreatureSet).in_set(PhysicsSet))
             .add_systems(Update, break_props.after(crate::combat::WeaponSet))
             .add_systems(Update, draw_joints.after(PhysicsSet));
@@ -280,13 +286,38 @@ pub fn spawn(
     pos: Vec3,
     rot: Quat,
 ) -> Entity {
-    let body = props.physics.add(shape, stuff, pos, rot);
+    let piece = Piece { shape, stuff, pos, rot, asleep: false };
+    make(commands, assets, meshes, props, &piece).0
+}
+
+/// A prop as `piece` says (standing still and put to sleep once settled,
+/// if it's to be asleep): its entity and its body.
+fn make(commands: &mut Commands, assets: &PropAssets, meshes: &mut Assets<Mesh>, props: &mut Props, piece: &Piece) -> (Entity, RigidBodyHandle) {
+    let &Piece { shape, stuff, pos, rot, asleep } = piece;
+    let body = props.physics.add_built(shape, stuff, pos, rot, asleep);
     let mesh = props.mesh(meshes, shape);
     let look = (Mesh3d(mesh), MeshMaterial3d(assets.look(stuff, false)));
     let prop = Prop { body, shape, stuff, health: Prop::toughness(shape, stuff) };
     let entity = commands.spawn((MazeEntity, prop, look, Transform::from_translation(pos).with_rotation(rot))).id();
     props.owner.insert(body, entity);
-    entity
+    (entity, body)
+}
+
+/// A new world's own props, where it built them, and the joints between
+/// them (shown as the spawn menu's are, but not undone by Z): the world's,
+/// gone with it, not counted as spawned.
+fn furnish(mut commands: Commands, current: Res<CurrentWorld>, assets: Option<Res<PropAssets>>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>) {
+    let (Level::Procedural(w), Some(assets)) = (&current.level, assets) else { return };
+    let props = &mut *props;
+    let made: Vec<(Entity, RigidBodyHandle)> = w.build.pieces.iter().map(|p| make(&mut commands, &assets, &mut meshes, props, p)).collect();
+    let settings = physics::JointSettings::default();
+    for l in &w.build.links {
+        let ground = props.physics.ground;
+        let end = |t: crate::structures::Tie| physics::End { body: t.piece.map_or(ground, |k| made[k].1), point: t.point, normal: t.normal };
+        let Some(handle) = props.physics.join_built(l.kind, end(l.a), end(l.b), &settings) else { continue };
+        let (Some(a), b) = (l.a.piece, l.b.piece) else { continue };
+        props.joins.push(Join { handle, kind: l.kind, a: made[a].0, b: b.map(|k| made[k].0) });
+    }
 }
 
 /// A crate `size` metres on a side.
@@ -379,7 +410,8 @@ fn simulate(
     let state = &mut *state;
     // A new world: its surfaces (the old props went with the old one), made
     // off to the side.
-    if current.as_ref().is_some_and(|c| c.is_changed()) {
+    let new_world = current.as_ref().is_some_and(|c| c.is_changed());
+    if new_world {
         state.physics.put_world(None);
         state.physics.put_panes(world.panes());
         world.unsimulated.clear();
@@ -403,8 +435,9 @@ fn simulate(
     for h in gone {
         state.owner.remove(&h);
         state.speeds.remove(&h);
-        // (What rested on it or leant on it falls.)
-        let near = state.physics.pose(h).map(|(at, _)| at);
+        // (What rested on it or leant on it falls; not the new world's own,
+        // where the old world's were.)
+        let near = state.physics.pose(h).map(|(at, _)| at).filter(|_| !new_world);
         state.physics.remove(h);
         if let Some(at) = near {
             state.physics.wake_near(at, 3.0);
@@ -465,7 +498,9 @@ fn simulate(
             }
         }
         for (_, prop, ..) in &props {
-            if let Some(solid) = state.physics.solid(prop.body, prop.shape) {
+            if !state.physics.sleeping(prop.body)
+                && let Some(solid) = state.physics.solid(prop.body, prop.shape)
+            {
                 world.smash(&[solid.pos], solid.vel, dt, solid.half.max_element(), 6.0);
             }
         }
@@ -474,6 +509,8 @@ fn simulate(
         state.physics.break_pane(k);
     }
     if state.surfaces.is_none() && !still {
+        // What's built to stand put to sleep, its surfaces in.
+        state.physics.settle();
         // The vehicles' wheels and engines push them before each step.
         let water = world.water;
         let mut rides: Vec<Mut<Ride>> = rides.iter_mut().map(|(_, r)| r).collect();
@@ -514,12 +551,14 @@ fn simulate(
             state.hits.push((id, solid.pos, (solid.vel - was) * 0.3, over * over * KNOCK_HARM));
         }
         if let Some(assets) = &assets {
-            let look = assets.look(prop.stuff, frozen);
-            if material.0 != look {
-                material.0 = look;
+            let look = &assets.looks[prop.stuff as usize][frozen as usize];
+            if material.0 != *look {
+                material.0 = look.clone();
             }
         }
-        (tf.translation, tf.rotation) = (solid.pos, solid.rot);
+        // (Only if it moved: a field of sleeping towers mustn't have every
+        // piece's place sent to the GPU again each frame.)
+        tf.set_if_neq(Transform { translation: solid.pos, rotation: solid.rot, scale: tf.scale });
         world.boxes.push(solid);
         state.order.push(id);
     }

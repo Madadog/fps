@@ -18,7 +18,9 @@
 //! How Rapier does it is the menu's Physics page ([`PhysicsSettings`]): its
 //! solver for everything, sleeping, sweeping and slowing down for the props;
 //! the defaults are as it's always been. Each frame's steps are timed, all
-//! told and stage by stage ([`Timings`]).
+//! told and stage by stage ([`Timings`]). What's built to stand (a world's
+//! towers: [`crate::structures`]) is put to sleep once it's settled
+//! ([`Physics::settle`]).
 //!
 //! Also here: the box-overlap test ([`overlaps`]) used to find room for
 //! things.
@@ -528,6 +530,9 @@ pub struct Physics {
     panes: Vec<Option<ColliderHandle>>,
     /// How it's simulating (see [`Physics::configure`]).
     settings: PhysicsSettings,
+    /// Props built to stand still, to be put to sleep once what they stand
+    /// on is in ([`Physics::settle`]).
+    standing: Vec<RigidBodyHandle>,
     /// How long the last frame's steps took.
     pub last: Timings,
 }
@@ -543,7 +548,7 @@ impl Physics {
         let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * GRAVITY, ..default() };
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
-        let mut physics = Physics { world, ground, mesh: None, panes: Vec::new(), settings: default(), last: default() };
+        let mut physics = Physics { world, ground, mesh: None, panes: Vec::new(), settings: default(), standing: Vec::new(), last: default() };
         physics.configure(&PhysicsSettings::default());
         physics
     }
@@ -654,25 +659,51 @@ impl Physics {
     }
 
     /// A prop: `shape` made of `stuff`, at `pos` turned `rot`.
+    #[cfg(test)]
     pub fn add(&mut self, shape: Shape, stuff: Stuff, pos: Vec3, rot: Quat) -> RigidBodyHandle {
-        self.add_asleep(shape, stuff, pos, rot, false)
+        self.add_built(shape, stuff, pos, rot, false)
     }
 
-    /// [`Physics::add`], asleep from the start if `asleep` (until something
-    /// touches it): for what's built standing still.
-    pub fn add_asleep(&mut self, shape: Shape, stuff: Stuff, pos: Vec3, rot: Quat, asleep: bool) -> RigidBodyHandle {
+    /// [`Physics::add`], for a piece of something built: if `standing`, it
+    /// stands still where it's put, asleep (until something touches it)
+    /// once what it stands on is in ([`Physics::settle`]).
+    pub fn add_built(&mut self, shape: Shape, stuff: Stuff, pos: Vec3, rot: Quat, standing: bool) -> RigidBodyHandle {
         let mut body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(pos, rot)).user_data(PROP).build();
         self.settings.tune(&mut body);
-        if asleep && self.settings.sleep {
-            body.sleep();
-        }
         let collider = shape
             .collider()
             .density(stuff.density())
             .friction(stuff.friction())
             .restitution(stuff.bounce())
             .collision_groups(groups(PROPS, PROPS | WORLD | CHARACTERS | VEHICLES));
-        self.world.insert(body, collider).0
+        let body = self.world.insert(body, collider).0;
+        if standing {
+            self.standing.push(body);
+        }
+        body
+    }
+
+    /// What's been built to stand still put to sleep where it stands, once
+    /// what it stands on is in: asleep, it costs nearly nothing until
+    /// something touches it. (Made asleep, it would wake at once, as Rapier
+    /// wakes whatever starts touching something; put to sleep before its
+    /// first step, it would sink through what it stands on; after only
+    /// one, what's on a slope would wake again as its contacts took hold.
+    /// So it takes two steps first, coming down a few millimetres, or a few
+    /// centimetres down a slope.)
+    pub fn settle(&mut self) {
+        if self.standing.is_empty() {
+            return;
+        }
+        self.world.integration_parameters.dt = STEP;
+        for _ in 0..2 {
+            self.world.step_with_events(&Hooks, &());
+        }
+        for h in std::mem::take(&mut self.standing) {
+            if let Some(b) = self.world.bodies.get_mut(h).filter(|_| self.settings.sleep) {
+                b.sleep();
+            }
+        }
     }
 
     /// Something that moves as it will and pushes props out of its way: a
@@ -839,7 +870,10 @@ impl Physics {
 
     /// Lets go of the pushes it had last frame (forces and torques both).
     pub fn clear_pushes(&mut self, body: RigidBodyHandle) {
-        if let Some(b) = self.world.bodies.get_mut(body) {
+        // (Only those pushed: borrowing every one mutably, Rapier would go
+        // over them all in the next step, asleep or not.)
+        let pushed = self.world.bodies.get(body).is_some_and(|b| b.user_force() != Vec3::ZERO || b.user_torque() != Vec3::ZERO);
+        if let Some(b) = self.world.bodies.get_mut(body).filter(|_| pushed) {
             b.reset_forces(false);
             b.reset_torques(false);
         }
@@ -869,14 +903,29 @@ impl Physics {
         self.world.bodies.get(body).is_some_and(|b| b.is_fixed())
     }
 
+    /// Asleep (out of the simulation until something touches it).
+    pub fn sleeping(&self, body: RigidBodyHandle) -> bool {
+        self.world.bodies.get(body).is_some_and(|b| b.is_sleeping())
+    }
+
     /// Hold `a` to `b` (or to the world) with a joint: their ends as given
     /// (the first's put against the second's, for those that snap).
     pub fn join(&mut self, kind: Joint, a: End, b: End, settings: &JointSettings) -> Option<ImpulseJointHandle> {
+        self.joint(kind, a, b, settings, true)
+    }
+
+    /// [`Physics::join`], for what's built: their ends already meet, so
+    /// nothing's moved (nor woken).
+    pub fn join_built(&mut self, kind: Joint, a: End, b: End, settings: &JointSettings) -> Option<ImpulseJointHandle> {
+        self.joint(kind, a, b, settings, false)
+    }
+
+    fn joint(&mut self, kind: Joint, a: End, b: End, settings: &JointSettings, wake: bool) -> Option<ImpulseJointHandle> {
         if a.body == b.body {
             return None;
         }
         let nb = b.normal.normalize_or(Vec3::Y);
-        if kind.snaps() {
+        if kind.snaps() && wake {
             // Face to face: the first turned so its surface faces back along
             // the second's normal, then moved so the points meet.
             let body = self.world.bodies.get_mut(a.body)?;
@@ -930,10 +979,10 @@ impl Physics {
                 SpringJointBuilder::new(rest, settings.stiffness, settings.damping).local_anchor1(la).local_anchor2(lb).build().data
             }
         };
-        if let Some(body) = self.world.bodies.get_mut(b.body) {
+        if let Some(body) = self.world.bodies.get_mut(b.body).filter(|_| wake) {
             body.wake_up(true);
         }
-        Some(self.world.insert_impulse_joint(a.body, b.body, joint))
+        Some(self.world.impulse_joints.insert(a.body, b.body, joint, wake))
     }
 
     /// The ends of a joint in the world, if it's still there.

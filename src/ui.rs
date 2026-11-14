@@ -898,7 +898,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                             MenuTab::Weapons => weapons_page(ui, p),
                             MenuTab::Creatures => creatures_page(ui, e),
                             MenuTab::Vehicles => vehicles_page(ui, p),
-                            MenuTab::Physics => physics_page(ui, physics, readout),
+                            MenuTab::Physics => physics_page(ui, physics, readout, s, game),
                             MenuTab::Camera => camera_page(ui, p, third_person),
                             MenuTab::Sky => sky_page(ui, p),
                             MenuTab::Effects => effects_page(ui, p, &mut game.models),
@@ -1562,8 +1562,9 @@ fn vehicles_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
 
 /// What the physics is doing (as it was going just before the menu paused
 /// it), and how Rapier does it: sleeping, the solver, sweeping, slowing.
-/// Each setting says what it trades.
-fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReadout) {
+/// Each setting says what it trades. Below them, the worlds made for
+/// testing them, at a click.
+fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReadout, maze: &mut MazeSettings, game: &mut GameState) {
     let t = r.average;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1689,6 +1690,19 @@ fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReado
         "Vehicles sleep and slow down as Rapier would, their wheels waking them; the solver is theirs too. The step stays \
          1/60 s: the vehicles are tuned to it.",
     );
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Test worlds").strong());
+    ui.horizontal_wrapped(|ui| {
+        for kind in [Kind::Towers, Kind::Proving] {
+            if ui.button(kind.name()).on_hover_text("Made now, with the World page's settings for it").clicked() {
+                maze.category = Category::Procedural;
+                maze.procedural.kind = kind;
+                game.regenerate = true;
+                game.menu_open = false;
+            }
+        }
+    });
+    note(ui, "Flat ground with things of props standing ready to knock down; F5 makes it afresh (with a new seed).");
 }
 
 /// First or third person, field of view, the mouse; how the body's steered from behind.
@@ -2086,6 +2100,61 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 "A road through the sky from the start pad (with the vehicles) to the finish. A car leaving a \
                  kicker at the jump speed clears its gap (faster lands further down the landing). Loops need \
                  speed, or sticky wheels (Settings › Vehicles).",
+            );
+            ui.end_row();
+        }
+        Kind::Towers => {
+            let t = &mut s.towers;
+            row(ui, "How many", |ui| {
+                ui.add(egui::Slider::new(&mut t.count, 1..=40));
+            });
+            row(ui, "Tallest", |ui| {
+                ui.add(egui::Slider::new(&mut t.height, 2.0..=24.0).suffix(" m").text("the rest down to half that"));
+            });
+            row(ui, "Bricks", |ui| {
+                ui.add(egui::Slider::new(&mut t.brick, 0.4..=2.0).suffix(" m").text("long; blocks and planks to match"));
+            });
+            row(ui, "Made of", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut t.stuff, None, "A mix");
+                    for stuff in Stuff::ALL {
+                        ui.selectable_value(&mut t.stuff, Some(stuff), stuff.name());
+                    }
+                });
+            });
+            row(ui, "Also", |ui| {
+                ui.checkbox(&mut t.walls, "Walls laid like brickwork, and pyramids");
+            });
+            ui.label("");
+            note(
+                ui,
+                "Towers of blocks, of planks laid across each other and of bricks laid like brickwork, asleep until \
+                 something touches them. At most 3000 pieces in all: past that, fewer are built. The Physics page's \
+                 \"Wake all\" tests whether they stand by themselves.",
+            );
+            ui.end_row();
+        }
+        Kind::Proving => {
+            let p = &mut s.proving;
+            row(ui, "Heap", |ui| {
+                ui.add(egui::Slider::new(&mut p.heap, 0..=300).text("crates"));
+            });
+            row(ui, "Dropped from", |ui| {
+                ui.add(egui::Slider::new(&mut p.drop, 0.0..=20.0).suffix(" m"));
+            });
+            row(ui, "Pyramid", |ui| {
+                ui.add(egui::Slider::new(&mut p.rows, 2..=14).text("crates along the bottom"));
+            });
+            row(ui, "Dominoes", |ui| {
+                ui.add(egui::Slider::new(&mut p.dominoes, 0..=150));
+            });
+            ui.label("");
+            note(
+                ui,
+                "A station for each test: a pyramid of crates; a heap dropped as the world's made (does it settle and \
+                 sleep?); dominoes to knock over; a slope with a block of each stuff and balls to roll; a bridge of \
+                 planks on hinges; balls hanging on ropes. All but the heap stand asleep: \"Wake all\" on the \
+                 Physics page sets them going.",
             );
             ui.end_row();
         }

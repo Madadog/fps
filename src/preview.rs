@@ -121,7 +121,14 @@ pub fn draw(settings: &MazeSettings) -> Result<Picture, String> {
                 _ => procedural::generate(&settings.procedural, settings.seed)?,
             };
             let (start, goal) = (w.nav.nodes[w.start as usize], w.nav.nodes[w.goal as usize]);
-            let image = relief(&w.collision, w.water, start, goal);
+            // (With the tops of what's built of props on it.)
+            let mut tris = w.collision.clone();
+            tris.extend(w.build.pieces.iter().flat_map(|p| {
+                let e = p.extent();
+                let c = |x: f32, z: f32| p.pos + Vec3::new(x * e.x, e.y, z * e.z);
+                [[c(-1.0, -1.0), c(-1.0, 1.0), c(1.0, 1.0)], [c(-1.0, -1.0), c(1.0, 1.0), c(1.0, -1.0)]]
+            }));
+            let image = relief(&tris, w.water, start, goal);
             Ok(Picture { image, caption: format!("{} · route {:.0} m", w.summary, w.route) })
         }
     }

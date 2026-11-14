@@ -58,14 +58,17 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
 //!   (descent); terrain: style,
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
 //!   block, over, under, tall; megastructure: floors, across, deep, parkour;
-//!   vehicles (0|1: parked near the start)
+//!   towers: towers (how many), towerheight (m), brick (m), material
+//!   (crate|wood|stone|steel|rubber|ice|foam|mix), walls (0|1: walls and
+//!   pyramids too); proving ground: heap (crates), drop (m), rows (of the
+//!   pyramid), dominoes; vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
 //!   opens it), shadows / lampshadows (0|1), dash (off, or on going
@@ -359,6 +362,8 @@ fn apply_preset(
             "megastructure" => Kind::Megastructure,
             "course" => Kind::Course,
             "surf" => Kind::Surf,
+            "towers" => Kind::Towers,
+            "proving" => Kind::Proving,
             _ => Kind::Islands,
         };
         if let Some(preset) = world.strip_prefix("preset:") {
@@ -369,9 +374,16 @@ fn apply_preset(
             s.procedural.islands.layout = IslandLayout::Descent;
         }
     }
+    if let Some(v) = shot.get("material") {
+        s.procedural.towers.stuff = Stuff::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(v));
+    }
+    if let Some(v) = shot.get("walls") {
+        s.procedural.towers.walls = v == "1";
+    }
     let pick = |i: f32, n: usize| i as usize % n;
     let ps = &mut s.procedural;
     let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
+    let (towers, proving) = (&mut ps.towers, &mut ps.proving);
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
@@ -404,6 +416,13 @@ fn apply_preset(
             "across" => mega.across = v as u32,
             "deep" => mega.deep = v as u32,
             "parkour" => mega.parkour = v,
+            "towers" => towers.count = v as u32,
+            "towerheight" => towers.height = v,
+            "brick" => towers.brick = v,
+            "heap" => proving.heap = v as u32,
+            "drop" => proving.drop = v,
+            "rows" => proving.rows = v as u32,
+            "dominoes" => proving.dominoes = v as u32,
             _ => {}
         }
     }
@@ -758,7 +777,8 @@ fn shoot(
              driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} props {} joins {} \
              note {:?} error {:?} \
              frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?} \
-             physics awake {} asleep {} {:.2} ms (rapier {:.2}, solver {:.2}) slowest {:.2}",
+             physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}) \
+             slowest {:.2}",
             shot.frame,
             player.pos,
             player.vel,
@@ -806,7 +826,11 @@ fn shoot(
             awake.1,
             readout.average.total,
             readout.average.rapier,
+            readout.average.broad,
+            readout.average.narrow,
             readout.average.solver,
+            readout.average.ccd,
+            readout.average.islands,
             readout.slowest,
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));

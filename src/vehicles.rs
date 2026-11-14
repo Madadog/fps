@@ -1408,7 +1408,8 @@ fn register(driving: Res<Driving>, mut cubes: ResMut<Props>, mut world: ResMut<C
     put_back(&mut world, &mut cubes, driving.vehicle, rides.iter().map(|(e, r)| (e, r.v.clone())));
 }
 
-/// Parked near the start of a new open-air world, if the settings say so.
+/// Parked near the start of a new open-air world, if the settings say so
+/// (clear of what the world's built of, as well as of the world).
 fn park(
     mut commands: Commands,
     current: Option<Res<CurrentWorld>>,
@@ -1422,7 +1423,11 @@ fn park(
         return;
     }
     let start = w.nav.nodes[w.start as usize];
-    for (kind, pos, rot) in parking(&mut world, start, w.facing, &Kind::ALL) {
+    let before = world.boxes.len();
+    world.boxes.extend(w.build.pieces.iter().map(|p| p.obb()));
+    let spots = parking(&mut world, start, w.facing, &Kind::ALL);
+    world.boxes.truncate(before);
+    for (kind, pos, rot) in spots {
         spawn(&mut commands, &assets, Vehicle::new(kind, pos, rot), &mut rng.0);
     }
 }
