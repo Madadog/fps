@@ -1,9 +1,11 @@
-//! The spawn menu (Q): pick something and it appears where the crosshair
-//! points, if there's room for it. Creatures come as enemies or allies, and
+//! The spawn menu (Q): pick something (its options show: how many, which
+//! side, what it carries...), and Spawn puts it where the crosshair points,
+//! if there's room for it; a double click on it, or its number key, picks it
+//! and spawns it at once. Creatures come as enemies or allies, and
 //! walkers, flies and ghosts with a weapon if one is picked (ghosts carry
 //! energy balls otherwise). While the menu is open
 //! a wireframe shows where; right click while playing spawns another of the
-//! last thing picked, and holding it keeps spawning, four a second (unless
+//! thing picked, and holding it keeps spawning, four a second (unless
 //! the javelin or energy balls are in hand: right click rides the one and
 //! calls back the other). Vehicles appear on the ground, facing the way
 //! the view does; weapons, ammunition and health float over it, to be
@@ -335,7 +337,8 @@ pub const RECENT: usize = 6;
 
 #[derive(Resource)]
 pub struct SpawnSettings {
-    /// What right click spawns.
+    /// What's picked: what the menu's options are for, and what its Spawn
+    /// button and right click spawn (or the tool right click uses).
     pub chosen: Spawnable,
     /// Side of new cubes, in metres.
     pub cube_size: f32,
@@ -362,15 +365,14 @@ pub struct SpawnSettings {
     pub page: SpawnPage,
     pub filter: String,
     pub recent: Vec<Spawnable>,
-    /// Spawn this now (set by the menu).
+    /// Spawn this now (set by the menu's Spawn button, a double click or a
+    /// number key; by right click), or use the tool.
     pub request: Option<Spawnable>,
     /// Remove everything spawned (set by the menu).
     pub clear: bool,
     /// What's been done, latest last, and take back the latest now (Z).
     pub history: Vec<Undo>,
     pub undo: bool,
-    /// What the pointer is over in the menu: previewed instead of `chosen`.
-    pub hover: Option<Spawnable>,
     /// Why the last spawn didn't happen, and for how much longer to say so.
     pub note: Option<(String, f32)>,
     /// How many spawned things there are of each kind (as in
@@ -400,7 +402,6 @@ impl Default for SpawnSettings {
             clear: false,
             history: Vec::new(),
             undo: false,
-            hover: None,
             note: None,
             counts: [0; Spawnable::COUNT],
         }
@@ -418,16 +419,21 @@ impl SpawnSettings {
         Spawnable::ALL.into_iter().filter(|k| k.name().to_lowercase().contains(&typed)).collect()
     }
 
-    /// `kind` picked (from the menu, or a key): what right click does from
-    /// now on (and spawned now, unless it's a tool); first among the recent.
+    /// `kind` picked (in the menu, or with a number key): what the options
+    /// are for and what right click does from now on; first among the
+    /// recent. Nothing's spawned yet ([`SpawnSettings::spawn_chosen`]).
     pub fn pick(&mut self, kind: Spawnable) {
         self.chosen = kind;
-        if !kind.tool() {
-            self.request = Some(kind);
-        }
         self.recent.retain(|k| *k != kind);
         self.recent.insert(0, kind);
         self.recent.truncate(RECENT);
+    }
+
+    /// Spawn what's picked, now (unless it's a tool: right click uses those).
+    pub fn spawn_chosen(&mut self) {
+        if !self.chosen.tool() {
+            self.request = Some(self.chosen);
+        }
     }
 
     /// The shape `kind` comes in (a crate, or one of the physics tools').
@@ -482,8 +488,9 @@ impl Plugin for SpawnPlugin {
     }
 }
 
-/// Number keys spawn while the menu is open; right click while it isn't
-/// (unless what's in hand uses it), again and again while it's held.
+/// Number keys pick and spawn at once while the menu is open; right click
+/// spawns what's picked while it isn't (unless what's in hand uses it), again
+/// and again while it's held.
 #[allow(clippy::too_many_arguments)]
 fn keys(
     time: Res<Time>,
@@ -521,6 +528,7 @@ fn keys(
         for (key, kind) in digits.into_iter().zip(settings.shown()) {
             if keys.just_pressed(key) {
                 settings.pick(kind);
+                settings.spawn_chosen();
             }
         }
     }
@@ -898,8 +906,9 @@ fn use_tool(
     }
 }
 
-/// While the menu is open: a wireframe of what would appear and where. With
-/// a joint tool, a line from the first thing picked to the crosshair.
+/// While the menu is open: a wireframe of what's picked, where Spawn would
+/// put it. With a joint tool, a line from the first thing picked to the
+/// crosshair.
 #[allow(clippy::too_many_arguments)]
 fn preview(
     mut gizmos: Gizmos,
@@ -915,7 +924,7 @@ fn preview(
     if !game.playing() {
         return;
     }
-    let kind = settings.hover.unwrap_or(settings.chosen);
+    let kind = settings.chosen;
     let good = Color::srgb(0.35, 1.0, 0.45);
     if let Some((first, at, _)) = settings.first
         && let Some((pos, rot)) = bodies.get(first).ok().and_then(|p| props.physics.pose(p.body))
@@ -996,15 +1005,21 @@ mod tests {
         s.filter = "ra".to_string();
         let names: Vec<&str> = s.shown().iter().map(|k| k.name()).collect();
         assert!(names.contains(&"Ramp") && names.contains(&"Grapple") && names.contains(&"Rail"), "{names:?}");
-        // The last six picked, latest first, none twice; a tool isn't spawned.
+        // The last six picked, latest first, none twice; picking spawns
+        // nothing.
         for kind in Spawnable::ALL.into_iter().take(8) {
             s.pick(kind);
         }
         s.pick(Spawnable::ALL[5]);
         assert_eq!(s.recent.len(), RECENT);
         assert_eq!(&s.recent[..3], &[Spawnable::ALL[5], Spawnable::ALL[7], Spawnable::ALL[6]]);
-        s.request = None;
+        assert!(s.chosen == Spawnable::ALL[5] && s.request.is_none());
+        // Spawn (or a double click, or a number key) spawns what's picked;
+        // a tool is only picked, for right click to use.
+        s.spawn_chosen();
+        assert_eq!(s.request.take(), Some(Spawnable::ALL[5]));
         s.pick(Spawnable::Grapple);
+        s.spawn_chosen();
         assert!(s.chosen == Spawnable::Grapple && s.request.is_none());
         // The main menu's pages by name.
         use crate::MenuTab;

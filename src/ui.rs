@@ -86,7 +86,6 @@ pub fn ui(
     if game.win_dialog {
         win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat);
     }
-    spawn.hover = None;
     if game.spawn_menu && game.playing() {
         spawn_menu(ctx, &mut spawn, &mut game);
     } else if game.playing()
@@ -480,8 +479,9 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
 /// Pick something to put where the crosshair points: a page of it at a
 /// time (or whatever's named like what's typed in the box, from every
-/// page), the last few picked to hand; and below, only the options that go
-/// with what's picked (or what the pointer's over).
+/// page), the last few picked to hand; and below, what's picked: what it
+/// is, the Spawn button, and only the options that go with it. A click
+/// picks; a double click (or a number key) picks and spawns at once.
 fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) {
     egui::Window::new("Spawn")
         .anchor(egui::Align2::RIGHT_CENTER, [-16.0, 0.0])
@@ -505,18 +505,22 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                     ui.label(egui::RichText::new("Recent").small().weak());
                     for kind in s.recent.clone() {
                         let button = ui.add(egui::Button::new(egui::RichText::new(kind.name()).small()).selected(s.chosen == kind));
-                        if button.hovered() {
-                            s.hover = Some(kind);
-                        }
+                        let button = button.on_hover_text(kind.about());
+                        // (Picked where it is: moved to the front, a double
+                        // click's second click would land on another.)
                         if button.clicked() {
-                            s.pick(kind);
+                            s.chosen = kind;
+                        }
+                        if button.double_clicked() {
+                            s.spawn_chosen();
                         }
                     }
                 }
             });
             ui.add_space(4.0);
-            // Four to a row; the first nine have keys. (Tools are only
-            // picked: right click uses them.)
+            // Four to a row; the first nine have keys. A click picks, a
+            // double click spawns too. (Tools are only picked: right click
+            // uses them.)
             let shown = s.shown();
             let rows = shown.len().div_ceil(4).max(SPAWN_ROWS);
             let height = rows as f32 * 28.0;
@@ -527,11 +531,11 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                         let name = if n < 9 { format!("{} {}", n + 1, kind.name()) } else { kind.name().to_string() };
                         let button = ui.add_sized([(SPAWN_WIDTH - 12.0) / 4.0, 24.0], egui::Button::new(name).selected(s.chosen == *kind));
                         let button = button.on_hover_text(kind.about());
-                        if button.hovered() {
-                            s.hover = Some(*kind);
-                        }
                         if button.clicked() {
                             s.pick(*kind);
+                        }
+                        if button.double_clicked() {
+                            s.spawn_chosen();
                         }
                         if n % 4 == 3 {
                             ui.end_row();
@@ -542,19 +546,20 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                     }
                 });
             });
-            let shown = s.hover.unwrap_or(s.chosen);
-            // Room for two lines, however many this one takes: the window
-            // keeps its height as the pointer goes over the buttons.
+            // What's picked (the pointer over another shows what that one is,
+            // beside it): room for two lines, however many this one takes, so the window
+            // keeps its height as the pick changes.
+            let chosen = s.chosen;
             let room = egui::vec2(ui.available_width(), 2.0 * ui.text_style_height(&egui::TextStyle::Small));
             ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_min_height(room.y);
-                ui.label(egui::RichText::new(format!("{}: {}", shown.name(), shown.about())).small());
+                ui.label(egui::RichText::new(format!("{}: {}", chosen.name(), chosen.about())).small());
             });
             ui.separator();
             let room = egui::vec2(ui.available_width(), SPAWN_OPTIONS);
             ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_min_height(room.y);
-                spawn_options(ui, s, shown);
+                spawn_options(ui, s, chosen);
             });
             if let Some((note, _)) = &s.note {
                 ui.colored_label(egui::Color32::from_rgb(255, 130, 110), note);
@@ -572,7 +577,8 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                     game.spawn_menu = false;
                 }
             });
-            let hint = "Click (or 1-9) to put it where the crosshair points; then right click spawns another (hold it to keep on).";
+            let hint = "Click one to pick it and set it up; Spawn (or a double click, or 1-9) puts it where the crosshair \
+                        points. With the menu shut, right click spawns another (hold it to keep on), or uses the tool.";
             ui.label(egui::RichText::new(hint).small().weak());
         });
 }
@@ -583,17 +589,23 @@ const SPAWN_WIDTH: f32 = 520.0;
 const SPAWN_ROWS: usize = 4;
 const SPAWN_OPTIONS: f32 = 150.0;
 
-/// The options that go with `kind`: how many always; a crate's size; a
-/// centipede's segments; a creature's side, and what it carries if it
-/// carries anything; a shape's stuff and the sizes it uses; a joint's own.
+/// The options that go with `kind`: the Spawn button and how many, for all
+/// but the tools; a crate's size; a centipede's segments; a creature's
+/// side, and what it carries if it carries anything; a shape's stuff and
+/// the sizes it uses; a joint's own.
 fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
     let mut note = None;
+    if !kind.tool() {
+        ui.horizontal(|ui| {
+            let spawn = egui::Button::new(egui::RichText::new("Spawn").strong()).min_size([96.0, 26.0].into());
+            if ui.add(spawn).on_hover_text("Put it where the crosshair points (a double click on it does too)").clicked() {
+                s.spawn_chosen();
+            }
+            ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
+        });
+        ui.add_space(2.0);
+    }
     egui::Grid::new("spawn_options").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        if !kind.tool() {
-            row(ui, "How many", |ui| {
-                ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
-            });
-        }
         match kind {
             Spawnable::Cube => {
                 row(ui, "Size", |ui| {
@@ -1993,4 +2005,106 @@ fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, c
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A screen this big (points), as the game's window often is.
+    const SCREEN: egui::Vec2 = egui::vec2(1600.0, 900.0);
+
+    /// One pass of `show` in an egui of its own, `wait` seconds after the
+    /// last, with `events` (the pointer moving, buttons going down and up).
+    fn pass_after(ctx: &egui::Context, wait: f64, events: Vec<egui::Event>, show: &mut dyn FnMut(&egui::Context)) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN);
+        let time = Some(ctx.input(|i| i.time) + wait);
+        ctx.begin_pass(egui::RawInput { screen_rect: Some(screen), time, events, ..default() });
+        show(ctx);
+        ctx.end_pass().drop_without_applying_deltas();
+    }
+
+    /// The next pass, a frame later.
+    fn pass(ctx: &egui::Context, events: Vec<egui::Event>, show: &mut dyn FnMut(&egui::Context)) {
+        pass_after(ctx, 1.0 / 60.0, events, show);
+    }
+
+    /// A context that keeps what its widgets are (to find them by their
+    /// text).
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+        ctx
+    }
+
+    /// The middle of the widget with this text (a button, a slider...), as
+    /// last shown.
+    fn find(ctx: &egui::Context, text: &str) -> Option<egui::Pos2> {
+        ctx.viewport(|v| {
+            let widgets = &v.prev_pass.widgets;
+            let all = widgets.layers().flat_map(|(_, rects)| rects.iter());
+            // (Not a label, nor the window: its title is that.)
+            let kind = |t: egui::WidgetType| !matches!(t, egui::WidgetType::Label | egui::WidgetType::Window);
+            let named = |w: &&egui::WidgetRect| widgets.info(w.id).is_some_and(|i| kind(i.typ) && i.label.as_deref() == Some(text));
+            all.filter(named).map(|w| w.rect.center()).next()
+        })
+    }
+
+    /// Clicks at `at` (twice: a double click), a while after the last: a
+    /// pass each for the pointer going there, and each button going down
+    /// and up.
+    fn click(ctx: &egui::Context, at: egui::Pos2, times: usize, show: &mut dyn FnMut(&egui::Context)) {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: default() };
+        pass_after(ctx, 1.0, vec![egui::Event::PointerMoved(at)], show);
+        for _ in 0..times {
+            pass(ctx, vec![button(true)], show);
+            pass(ctx, vec![button(false)], show);
+        }
+    }
+
+    #[test]
+    fn the_spawn_menu_picks_with_a_click_and_spawns_with_spawn_or_a_double_click() {
+        let ctx = context();
+        let mut s = SpawnSettings { page: SpawnPage::Creatures, ..default() };
+        let mut game = GameState { menu_open: false, spawn_menu: true, ..default() };
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        pass(&ctx, Vec::new(), &mut show);
+        pass(&ctx, Vec::new(), &mut show);
+        // A click picks the walker: its options show (Spawn, which side),
+        // nothing's spawned.
+        let walker = find(&ctx, "1 Walker").expect("no walker button");
+        click(&ctx, walker, 1, &mut show);
+        assert!(find(&ctx, "Ally").is_some() && find(&ctx, "Spawn").is_some(), "no walker options");
+        drop(show);
+        assert!(s.chosen == Spawnable::Creature(Species::Walker) && s.request.is_none() && s.recent[0] == s.chosen);
+        // Spawn spawns it.
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        let spawn = find(&ctx, "Spawn").expect("no Spawn button");
+        click(&ctx, spawn, 1, &mut show);
+        drop(show);
+        assert_eq!(s.request.take(), Some(Spawnable::Creature(Species::Walker)));
+        // A double click on the fly picks it and spawns it.
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        let fly = find(&ctx, "2 Fly").expect("no fly button");
+        click(&ctx, fly, 2, &mut show);
+        drop(show);
+        assert!(s.chosen == Spawnable::Creature(Species::Fly) && s.request.take() == Some(s.chosen), "{:?} {:?}", s.chosen, s.request);
+        // A tool is only picked, and has no Spawn button.
+        s.page = SpawnPage::Tools;
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        pass(&ctx, Vec::new(), &mut show);
+        let possess = find(&ctx, "1 Possess").expect("no possess button");
+        click(&ctx, possess, 2, &mut show);
+        assert!(find(&ctx, "Spawn").is_none(), "a tool with a Spawn button");
+        drop(show);
+        assert!(s.chosen == Spawnable::Possess && s.request.is_none());
+        // Picked from the recent row, it stays where it is there (so a
+        // double click's second click lands on it too).
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        let walker = find(&ctx, "Walker").expect("no recent walker");
+        click(&ctx, walker, 2, &mut show);
+        drop(show);
+        assert_eq!(s.recent[..3], [Spawnable::Possess, Spawnable::Creature(Species::Fly), Spawnable::Creature(Species::Walker)]);
+        assert!(s.chosen == Spawnable::Creature(Species::Walker) && s.request == Some(s.chosen));
+    }
 }
