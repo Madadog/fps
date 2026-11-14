@@ -24,8 +24,9 @@ mod valley;
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::OnceLock;
 
-use bevy::math::Vec3;
+use bevy::math::{Vec2, Vec3, Vec3Swizzles};
 
 pub use city::{CityLayout, CitySettings};
 pub use course::{Barrier, CourseSettings};
@@ -137,6 +138,69 @@ pub struct NavGraph {
     pub edges: Vec<NavEdge>,
     /// Per node: (edge, neighbour).
     pub adj: Vec<Vec<(u32, u32)>>,
+    /// The nodes binned by where they are across, for [`NavGraph::nearest`]:
+    /// made the first time it's wanted, and again once more are added.
+    grid: OnceLock<NodeGrid>,
+}
+
+/// Nav nodes binned into square columns by where they are across (x and z),
+/// those in each column by index, so [`NavGraph::nearest`] need only look
+/// in the columns about a point rather than at every node.
+struct NodeGrid {
+    /// How many nodes it was made for; none if any of them isn't finite.
+    count: Option<usize>,
+    /// The corner of the first column, how wide each is, and how many there
+    /// are each way.
+    min: Vec2,
+    cell: f32,
+    dims: (usize, usize),
+    /// Column `i`'s nodes are `items[starts[i]..starts[i + 1]]`.
+    starts: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl NodeGrid {
+    fn new(nodes: &[Vec3]) -> NodeGrid {
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for p in nodes {
+            lo = lo.min(p.xz());
+            hi = hi.max(p.xz());
+        }
+        let finite = !nodes.is_empty() && nodes.iter().all(|p| p.is_finite());
+        if !finite {
+            return NodeGrid { count: None, min: Vec2::ZERO, cell: 1.0, dims: (0, 0), starts: Vec::new(), items: Vec::new() };
+        }
+        // About four nodes to a column, spread evenly.
+        let size = (hi - lo).max(Vec2::ONE);
+        let cell = (size.x * size.y * 4.0 / nodes.len() as f32).sqrt().max(0.5);
+        let dims = (((size.x / cell) as usize + 1).min(4096), ((size.y / cell) as usize + 1).min(4096));
+        let mut grid = NodeGrid { count: Some(nodes.len()), min: lo, cell, dims, starts: vec![0; dims.0 * dims.1 + 1], items: Vec::new() };
+        let columns: Vec<usize> = nodes.iter().map(|p| grid.column(p.xz())).collect();
+        for &c in &columns {
+            grid.starts[c + 1] += 1;
+        }
+        for c in 0..dims.0 * dims.1 {
+            grid.starts[c + 1] += grid.starts[c];
+        }
+        let mut fill = grid.starts.clone();
+        grid.items = vec![0; nodes.len()];
+        for (k, &c) in columns.iter().enumerate() {
+            grid.items[fill[c] as usize] = k as u32;
+            fill[c] += 1;
+        }
+        grid
+    }
+
+    /// Which column `p` (across) is in, or the nearest one to it.
+    fn at(&self, p: Vec2) -> (usize, usize) {
+        let i = ((p - self.min) / self.cell).max(Vec2::ZERO);
+        ((i.x as usize).min(self.dims.0 - 1), (i.y as usize).min(self.dims.1 - 1))
+    }
+
+    fn column(&self, p: Vec2) -> usize {
+        let (x, z) = self.at(p);
+        z * self.dims.0 + x
+    }
 }
 
 #[derive(PartialEq)]
@@ -161,6 +225,7 @@ impl NavGraph {
     pub fn add_node(&mut self, p: Vec3) -> u32 {
         self.nodes.push(p);
         self.adj.push(Vec::new());
+        self.grid.take();
         (self.nodes.len() - 1) as u32
     }
 
@@ -243,8 +308,59 @@ impl NavGraph {
     }
 
     /// The node nearest to `p`, counting height differences double so the
-    /// ground under a bridge doesn't win over the bridge.
+    /// ground under a bridge doesn't win over the bridge (of those as near,
+    /// the first). It looks in the grid's columns about `p`, ring by ring
+    /// outwards, until those further out are further across than the
+    /// nearest found so far is all told.
     pub fn nearest(&self, p: Vec3) -> Option<u32> {
+        let grid = self.grid.get_or_init(|| NodeGrid::new(&self.nodes));
+        if grid.count != Some(self.nodes.len()) || !p.is_finite() {
+            return self.nearest_of_all(p);
+        }
+        let key = |n: &Vec3| {
+            let d = *n - p;
+            d.x * d.x + d.z * d.z + 4.0 * d.y * d.y
+        };
+        let (cx, cz) = grid.at(p.xz());
+        let (nx, nz) = (grid.dims.0 as isize, grid.dims.1 as isize);
+        let (cx, cz) = (cx as isize, cz as isize);
+        // (Allowing for rounding in where the columns' edges are.)
+        let slack = 1e-3 + grid.cell * 1e-3;
+        let mut best: Option<(f32, u32)> = None;
+        for r in 0.. {
+            let (x0, x1, z0, z1) = (cx - r, cx + r, cz - r, cz + r);
+            for z in z0.max(0)..=z1.min(nz - 1) {
+                // The ring: all of its first and last rows, the two ends of the others.
+                let step = if z == z0 || z == z1 { 1 } else { (x1 - x0).max(1) as usize };
+                for x in (x0..=x1).step_by(step).filter(|x| (0..nx).contains(x)) {
+                    let c = z as usize * grid.dims.0 + x as usize;
+                    for &k in &grid.items[grid.starts[c] as usize..grid.starts[c + 1] as usize] {
+                        let d = key(&self.nodes[k as usize]);
+                        if best.is_none_or(|(b, i)| d < b || (d == b && k < i)) {
+                            best = Some((d, k));
+                        }
+                    }
+                }
+            }
+            // How far across anything in the columns not looked in yet is.
+            let edge = |i: isize, axis: usize| grid.min[axis] + i as f32 * grid.cell;
+            let beyond = [
+                (x0 > 0).then(|| p.x - edge(x0, 0)),
+                (x1 < nx - 1).then(|| edge(x1 + 1, 0) - p.x),
+                (z0 > 0).then(|| p.z - edge(z0, 1)),
+                (z1 < nz - 1).then(|| edge(z1 + 1, 1) - p.z),
+            ];
+            let Some(gap) = beyond.into_iter().flatten().reduce(f32::min) else { break };
+            let gap = gap - slack;
+            if best.is_some_and(|(b, _)| gap > 0.0 && gap * gap > b) {
+                break;
+            }
+        }
+        best.map(|(_, k)| k)
+    }
+
+    /// [`NavGraph::nearest`], looking at every node.
+    fn nearest_of_all(&self, p: Vec3) -> Option<u32> {
         let key = |n: &Vec3| {
             let d = *n - p;
             d.x * d.x + d.z * d.z + 4.0 * d.y * d.y
@@ -504,6 +620,24 @@ mod tests {
                 for e in &w.nav.edges {
                     assert!(ys[e.a as usize] > ys[e.b as usize] + 2.0, "{label} seed {seed}: a drop up");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_nearest_node_through_the_grid_is_the_nearest_of_all() {
+        // Anywhere about the world and well outside it, on nodes (ties
+        // between those as near) and just off them, it's the same one.
+        let mut rng = crate::maze::Rng::new(5);
+        let mut r = |lo: f32, hi: f32| lo + (hi - lo) * (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        let worlds = variants().into_iter().step_by(3).map(|(label, s)| (label, generate(&s, 1).unwrap()));
+        for (label, w) in worlds.chain(Preset::ALL.map(|p| (p.name().to_string(), p.generate().unwrap()))) {
+            let (lo, hi) = (w.min - Vec3::splat(30.0), w.max + Vec3::splat(30.0));
+            let mut points: Vec<Vec3> = (0..2000).map(|_| Vec3::new(r(lo.x, hi.x), r(lo.y, hi.y), r(lo.z, hi.z))).collect();
+            points.extend(w.nav.nodes.iter().step_by(3).flat_map(|n| [*n, *n + Vec3::new(r(-2.0, 2.0), r(-1.0, 1.0), r(-2.0, 2.0))]));
+            points.extend([w.min - Vec3::splat(500.0), w.max + Vec3::new(900.0, 0.0, -700.0), Vec3::ZERO]);
+            for p in points {
+                assert_eq!(w.nav.nearest(p), w.nav.nearest_of_all(p), "{label}: at {p}");
             }
         }
     }
