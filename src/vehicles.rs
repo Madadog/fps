@@ -55,7 +55,7 @@ use crate::combat::{self, Combat, WeaponSet};
 use crate::gravity::{CRUSH, Grip, blow};
 use crate::spawn::{LIFT, LIFT_STEP};
 use crate::props::{PhysicsSet, Props};
-use crate::effects::{Burst, Effects, Struck};
+use crate::effects::{Burst, Debris, Effects, Struck};
 use crate::enemies::{Creature, Hitbox, Who};
 use crate::maze::Rng;
 use crate::models::{Shape, srgb};
@@ -1227,6 +1227,9 @@ pub struct Ride {
     pub health: f32,
     pub wrecked: Option<f32>,
     fumes: f32,
+    /// The last blow it took that came from somewhere (where, how hard),
+    /// to throw a wreck's pieces by as it falls apart.
+    blow: Option<(Vec3, f32)>,
     /// Its parts (body, paintwork, glass, lamps), which paint it's in, and
     /// how worn it looks (0 new to 3 a wreck).
     parts: [Entity; 4],
@@ -1238,9 +1241,12 @@ pub struct Ride {
 /// second) until it blows up.
 const BURNING: f32 = 0.15;
 const BURN_DOWN: f32 = 0.03;
-/// A wreck burns so long (s), then smokes so long.
+/// A wreck burns so long (s), then smokes so long, then falls apart (or
+/// sooner, if it takes so much more: a share of what wrecked it, as its
+/// health is).
 const WRECK_FIRE: f32 = 25.0;
 const WRECK_SMOKE: f32 = 90.0;
+const WRECK_HEALTH: f32 = 0.4;
 /// Running into something at more than this (m/s) dents it, the harder
 /// the more (so much per (m/s)² over).
 const CRASH_SAFE: f32 = 7.0;
@@ -1250,15 +1256,31 @@ const CRASH_WEAR: f32 = 0.6;
 const WRECK_BLAST: (f32, f32, f32) = (6.0, 80.0, 14.0);
 
 impl Ride {
-    /// It takes `damage` (shots, blows, blasts), as the settings say.
+    /// It takes `damage` (shots, blows, blasts), as the settings say: a
+    /// wreck too (but not from the blast that wrecked it).
     pub fn harm(&mut self, damage: f32, settings: &PlayerSettings) {
-        if settings.vehicle_damage && self.wrecked.is_none() && damage > 0.0 {
+        if settings.vehicle_damage && self.wrecked.is_none_or(|t| t > 0.25) && damage > 0.0 {
             self.health -= damage / (self.v.kind.toughness() * settings.vehicle_toughness.max(0.01));
         }
     }
 
+    /// As [`Ride::harm`], from `at` (a wreck falling apart under it is
+    /// thrown from there).
+    pub fn harm_at(&mut self, damage: f32, at: Vec3, settings: &PlayerSettings) {
+        self.harm(damage, settings);
+        self.blow = Some((at, damage));
+    }
+
     pub fn burning(&self) -> bool {
-        self.health < BURNING && self.wrecked.is_none_or(|t| t < WRECK_FIRE)
+        match self.wrecked {
+            Some(t) => t < WRECK_FIRE,
+            None => self.health < BURNING,
+        }
+    }
+
+    /// A wreck that's had its time, or taken all it can: it falls apart.
+    pub fn done(&self) -> bool {
+        self.wrecked.is_some_and(|t| t > 0.25 && (t >= WRECK_FIRE + WRECK_SMOKE || self.health <= 0.0))
     }
 }
 
@@ -1328,6 +1350,9 @@ pub struct VehicleAssets {
     charred: Handle<StandardMaterial>,
     /// A gauge's needle, a dial's radius long (pointing up, facing +z).
     needle: Handle<Mesh>,
+    /// Per kind, its wreck's pieces: each one's mesh (in the vehicle's
+    /// frame), its middle and how far it reaches.
+    wreck: [Vec<(Handle<Mesh>, Vec3, Vec3)>; 4],
 }
 
 /// Paints, and which suit each kind.
@@ -1463,6 +1488,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         health: 1.0,
         wrecked: None,
         fumes: 0.0,
+        blow: None,
         parts,
         paint,
         worn: 0,
@@ -1760,12 +1786,13 @@ fn wear(
     mut driving: ResMut<Driving>,
     mut rides: Query<(Entity, &mut Ride)>,
     (mut combat, mut blasts, mut effects): (ResMut<Combat>, ResMut<crate::explosives::Blasts>, ResMut<Effects>),
+    mut sfx: ResMut<Sfx>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let seated = driving.vehicle.filter(|_| player.seat.is_some());
-    for (e, _, damage) in std::mem::take(&mut props.dents) {
+    for (e, at, damage) in std::mem::take(&mut props.dents) {
         if let Ok((_, mut ride)) = rides.get_mut(e) {
-            ride.harm(damage, &settings);
+            ride.harm_at(damage, at, &settings);
         }
     }
     let covered = std::mem::take(&mut combat.covered);
@@ -1787,9 +1814,10 @@ fn wear(
         }
         if ride.health <= 0.0 && ride.wrecked.is_none() {
             // Blown up: the blast, the wreck jumping with it, its driver
-            // thrown out into it; burnt black, its glass gone.
+            // thrown out into it; burnt black, its glass gone. (The wreck
+            // can take so much more before it falls apart.)
             ride.wrecked = Some(0.0);
-            ride.health = 0.0;
+            ride.health = WRECK_HEALTH;
             let v = &mut ride.v;
             let at = v.pos + v.rot * (v.spec().com + Vec3::Y * 0.3);
             let (radius, damage, push) = WRECK_BLAST;
@@ -1814,6 +1842,18 @@ fn wear(
         }
         if let Some(t) = &mut ride.wrecked {
             *t += dt;
+        }
+        // A wreck's had its time, or taken all it can: in pieces.
+        if ride.done() {
+            if seated == Some(e) {
+                let v = &ride.v;
+                let out = v.way_out(&mut world).unwrap_or(v.pos + Vec3::Y * 2.5);
+                player.seat = None;
+                player.place(out + Vec3::Y * EYE, v.ahead());
+                driving.vehicle = None;
+            }
+            fall_apart(&mut commands, &assets, e, ride, &mut effects, &mut sfx);
+            continue;
         }
         // The paint, dulling as it goes.
         let worn = if ride.health < 0.33 { 2 } else if ride.health < 0.66 { 1 } else { 0 };
@@ -1919,6 +1959,11 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     let parts = builds.map(|build| build().map(|shape| meshes.add(shape.mesh())));
     let wheels = Kind::ALL.map(|k| meshes.add(wheel(k.spec().wheel).mesh()));
     let (rotor, tail) = rotors();
+    let wreck = std::array::from_fn(|k| {
+        // (Fewer for the motorcycle: it's small.)
+        let pieces = if Kind::ALL[k] == Kind::Motorcycle { 5 } else { 10 };
+        wreck_pieces(builds[k](), pieces).into_iter().map(|(shape, c, h)| (meshes.add(shape.mesh()), c, h)).collect()
+    });
     // One side drawn (insides are built as such): two would show both
     // where boxes meet.
     let solid = |base_color: Color, rough: f32, reflect: f32| StandardMaterial {
@@ -1960,7 +2005,64 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         paints,
         charred: materials.add(solid(srgb(30, 28, 27), 1.0, 0.05)),
         needle: meshes.add(needle.mesh()),
+        wreck,
     });
+}
+
+/// A vehicle's body, paintwork and lamps (`parts`, as its build makes
+/// them) broken into so many `pieces`, as its wreck falls apart: each closed over
+/// where it broke, with its middle and how far it reaches.
+fn wreck_pieces(parts: [Shape; 4], pieces: usize) -> Vec<(Shape, Vec3, Vec3)> {
+    let [mut body, paint, _, lamps] = parts;
+    body.append(paint);
+    body.append(lamps);
+    body.shatter(pieces, 7 * pieces as u64, srgb(40, 37, 35))
+}
+
+/// A wreck falls apart: its body in pieces, its wheels and rotors off, each
+/// flung out (gently if it just fell apart, from where it was hit if it was
+/// hit), with a puff of soot and a crash; and it's gone.
+fn fall_apart(commands: &mut Commands, assets: &VehicleAssets, e: Entity, ride: &Ride, effects: &mut Effects, sfx: &mut Sfx) {
+    let v = &ride.v;
+    let (pos, rot, k) = (v.pos, v.shown(), v.kind as usize);
+    let s = v.spec();
+    let middle = pos + rot * s.com;
+    let mut pieces: Vec<(Handle<Mesh>, Handle<StandardMaterial>, Vec3, Vec3)> =
+        assets.wreck[k].iter().map(|(mesh, c, h)| (mesh.clone(), assets.charred.clone(), *c, *h)).collect();
+    let wheel = Vec3::new(s.wheel.1 * 0.5, s.wheel.0, s.wheel.0);
+    pieces.extend(s.wheels.iter().map(|&(x, z)| (assets.wheels[k].clone(), assets.base.clone(), Vec3::new(x, s.wheel.0, z), wheel)));
+    if v.kind == Kind::Helicopter {
+        pieces.push((assets.rotor.clone(), assets.base.clone(), HUB, Vec3::new(1.0, 0.05, 1.0)));
+        pieces.push((assets.tail.clone(), assets.base.clone(), Vec3::new(0.14, 1.85, 5.15), Vec3::new(0.05, 0.4, 0.4)));
+    }
+    let n = crate::effects::budget(pieces.len());
+    let mut seed = e.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rand = || {
+        seed ^= seed >> 29;
+        seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    };
+    for (mesh, material, centre, half) in pieces.into_iter().take(n) {
+        let at = pos + rot * centre;
+        let out = (at - middle).normalize_or(Vec3::Y);
+        let vel = match ride.blow.filter(|_| ride.health <= 0.0) {
+            Some((from, damage)) => {
+                let away = (at - from).normalize_or(out);
+                v.vel + away * (2.0 + damage / 15.0).clamp(2.0, 12.0) * (0.7 + 0.3 * rand().abs()) + Vec3::Y * (1.0 + rand().abs())
+            }
+            // Slumping apart.
+            None => v.vel + out * (0.4 + 0.5 * rand().abs()) + Vec3::Y * 0.4 * rand().abs(),
+        };
+        let spin = Vec3::new(rand(), rand(), rand()) * if ride.blow.is_some() && ride.health <= 0.0 { 6.0 } else { 1.5 };
+        let radius = half.min_element().clamp(0.05, 0.4);
+        let debris = Debris::new(vel, spin, radius, 8.0 + 4.0 * rand().abs(), false);
+        crate::effects::tear_off(commands, (Mesh3d(mesh), MeshMaterial3d(material)), Transform::from_translation(-centre), (at, rot), debris);
+    }
+    for _ in 0..3 {
+        effects.burst(Burst::Soot, middle + Vec3::new(rand(), 0.3 * rand().abs(), rand()) * 0.8, Vec3::Y);
+    }
+    sfx.cue(Sound::Crash, Some(middle), 1.0, 0.8);
+    commands.entity(e).despawn();
 }
 
 /// A box from corner ranges.
@@ -3267,6 +3369,7 @@ mod tests {
             health: 1.0,
             wrecked: None,
             fumes: 0.0,
+            blow: None,
             parts: [e; 4],
             paint: 0,
             worn: 0,
@@ -3313,12 +3416,14 @@ mod tests {
             paints: vec![std::array::from_fn(|_| Handle::default())],
             charred: Handle::default(),
             needle: Handle::default(),
+            wreck: std::array::from_fn(|_| (0..3).map(|k| (Handle::default(), Vec3::X * k as f32, Vec3::splat(0.3))).collect()),
         });
         w.insert_resource(Props::default());
         w.insert_resource(floor(Vec::new()).world);
         w.insert_resource(Combat::default());
         w.insert_resource(crate::explosives::Blasts::default());
         w.insert_resource(Effects::default());
+        w.insert_resource(Sfx::default());
         let parts = [(); 4].map(|_| w.spawn_empty().id());
         let v = Vehicle::new(Kind::Sedan, Vec3::new(10.0, 0.0, 0.0), Quat::IDENTITY);
         let seat = v.seat();
@@ -3335,6 +3440,7 @@ mod tests {
             health,
             wrecked: None,
             fumes: 0.0,
+            blow: None,
             parts,
             paint: 0,
             worn: 0,
@@ -3365,6 +3471,42 @@ mod tests {
         w.run_system_once(wear).unwrap();
         assert!(w.get::<Ride>(e).unwrap().wrecked.is_some());
         assert_eq!(w.resource::<Player>().pos, start);
+    }
+
+    #[test]
+    fn wrecks_fall_apart_when_their_time_is_up_or_they_take_enough() {
+        use bevy::ecs::system::RunSystemOnce;
+        let pieces = |w: &mut World| w.query::<&Debris>().iter(w).count();
+        // A wreck that has smoked its last: in pieces (its body's, and its
+        // four wheels), slumping, and gone.
+        let (mut w, e) = wearing(0.3, false, Vec3::new(-50.0, 1.0, 0.0));
+        w.get_mut::<Ride>(e).unwrap().wrecked = Some(WRECK_FIRE + WRECK_SMOKE - 0.005);
+        w.run_system_once(wear).unwrap();
+        assert!(w.get_entity(e).is_err(), "still there");
+        assert_eq!(pieces(&mut w), 3 + 4);
+        let slow = w.query::<&Debris>().iter(&w).map(|d| d.vel.length()).fold(0.0, f32::max);
+        assert!(slow < 2.0, "{slow}");
+        // One that isn't yet: still there, burning then smoking.
+        let (mut w, e) = wearing(0.3, false, Vec3::new(-50.0, 1.0, 0.0));
+        w.get_mut::<Ride>(e).unwrap().wrecked = Some(WRECK_FIRE + 1.0);
+        w.run_system_once(wear).unwrap();
+        assert!(w.get_entity(e).is_ok() && pieces(&mut w) == 0);
+        // Shot to pieces: thrown from where it was hit, harder.
+        let mut ride = w.get_mut::<Ride>(e).unwrap();
+        ride.harm_at(10_000.0, Vec3::new(8.0, 0.5, 0.0), &PlayerSettings::default());
+        assert!(ride.done());
+        w.run_system_once(wear).unwrap();
+        assert!(w.get_entity(e).is_err());
+        let fast = w.query::<&Debris>().iter(&w).map(|d| d.vel.x).fold(0.0, f32::max);
+        assert!(fast > 2.0, "{fast}");
+        // A new wreck holds a share of a new vehicle's health, and its own
+        // blast doesn't take it.
+        let (mut w, e) = wearing(0.0, false, Vec3::new(-50.0, 1.0, 0.0));
+        w.run_system_once(wear).unwrap();
+        let mut ride = w.get_mut::<Ride>(e).unwrap();
+        assert_eq!((ride.wrecked.is_some(), ride.health), (true, WRECK_HEALTH));
+        ride.harm(1000.0, &PlayerSettings::default());
+        assert_eq!(ride.health, WRECK_HEALTH);
     }
 
     #[test]

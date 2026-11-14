@@ -436,7 +436,7 @@ pub fn detonate(
                 v.knock(nearest, thrown_dir(blast.at, v.pos + Vec3::Y * 0.6) * speed);
                 // (Blasts are what wreck vehicles best.)
                 if !blast.splat {
-                    ride.harm(blast.damage * f * BLAST_WEAR, &settings);
+                    ride.harm_at(blast.damage * f * BLAST_WEAR, blast.at, &settings);
                 }
             }
         }
