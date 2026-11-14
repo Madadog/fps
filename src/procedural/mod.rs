@@ -268,6 +268,13 @@ impl NavGraph {
 
     /// Cheapest cost to every node, and the edge it's reached by.
     pub fn dijkstra(&self, from: u32) -> (Vec<f32>, Vec<u32>) {
+        self.search(from, None)
+    }
+
+    /// [`NavGraph::dijkstra`], stopping once it gets to `until` if given:
+    /// by then the way there is settled (whatever it finds later is no
+    /// nearer), though the rest may not be.
+    fn search(&self, from: u32, until: Option<u32>) -> (Vec<f32>, Vec<u32>) {
         let n = self.nodes.len();
         let mut dist = vec![f32::INFINITY; n];
         let mut via = vec![u32::MAX; n];
@@ -277,6 +284,9 @@ impl NavGraph {
         while let Some(Queued(d, c)) = heap.pop() {
             if d > dist[c as usize] {
                 continue;
+            }
+            if Some(c) == until {
+                break;
             }
             for &(e, nb) in &self.adj[c as usize] {
                 let nd = d + self.edges[e as usize].cost;
@@ -292,7 +302,7 @@ impl NavGraph {
 
     /// Nodes along the cheapest way from `from` to `to` (empty if none).
     pub fn path(&self, from: u32, to: u32) -> Vec<u32> {
-        let (dist, via) = self.dijkstra(from);
+        let (dist, via) = self.search(from, Some(to));
         if !dist[to as usize].is_finite() {
             return Vec::new();
         }
@@ -639,6 +649,31 @@ mod tests {
             for p in points {
                 assert_eq!(w.nav.nearest(p), w.nav.nearest_of_all(p), "{label}: at {p}");
             }
+        }
+    }
+
+    #[test]
+    fn the_way_found_stopping_at_the_goal_is_the_way_over_the_whole_graph() {
+        let mut rng = crate::maze::Rng::new(6);
+        let worlds = variants().into_iter().step_by(3).map(|(label, s)| (label, generate(&s, 2).unwrap()));
+        for (label, w) in worlds.chain(Preset::ALL.map(|p| (p.name().to_string(), p.generate().unwrap()))) {
+            let n = w.nav.nodes.len();
+            for _ in 0..300 {
+                let (from, to) = (rng.below(n) as u32, rng.below(n) as u32);
+                let (dist, via) = w.nav.dijkstra(from);
+                let mut whole = Vec::new();
+                let mut c = to;
+                while dist[to as usize].is_finite() {
+                    whole.insert(0, c);
+                    if c == from {
+                        break;
+                    }
+                    let e = &w.nav.edges[via[c as usize] as usize];
+                    c = if e.a == c { e.b } else { e.a };
+                }
+                assert_eq!(w.nav.path(from, to), whole, "{label}: {from} to {to}");
+            }
+            assert_eq!(w.nav.path(w.start, w.start), vec![w.start], "{label}");
         }
     }
 

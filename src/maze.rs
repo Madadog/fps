@@ -114,12 +114,21 @@ impl Maze {
 
     /// Breadth-first search through open passages: (distance, parent).
     pub fn bfs(&self, from: u32) -> (Vec<u32>, Vec<u32>) {
+        self.search(from, None)
+    }
+
+    /// [`Maze::bfs`], stopping once it gets to `until` if given (its parent,
+    /// and theirs, are found by then; the rest may not be).
+    fn search(&self, from: u32, until: Option<u32>) -> (Vec<u32>, Vec<u32>) {
         let n = self.geo.cells.len();
         let mut dist = vec![u32::MAX; n];
         let mut parent = vec![u32::MAX; n];
         let mut q = VecDeque::from([from]);
         dist[from as usize] = 0;
         while let Some(c) = q.pop_front() {
+            if Some(c) == until {
+                break;
+            }
             for &(l, nb) in &self.adj[c as usize] {
                 if self.open[l as usize] && dist[nb as usize] == u32::MAX {
                     dist[nb as usize] = dist[c as usize] + 1;
@@ -131,8 +140,9 @@ impl Maze {
         (dist, parent)
     }
 
+    /// Cells along the shortest way from `from` to `to` (empty if none).
     pub fn path(&self, from: u32, to: u32) -> Vec<u32> {
-        let (dist, parent) = self.bfs(from);
+        let (dist, parent) = self.search(from, Some(to));
         if dist[to as usize] == u32::MAX {
             return Vec::new();
         }
@@ -389,6 +399,27 @@ mod tests {
                     assert!(dist.iter().all(|d| *d != u32::MAX), "{alg:?}: not connected");
                     assert_eq!(maze.solution.first(), Some(&maze.start));
                     assert_eq!(maze.solution.last(), Some(&maze.goal));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_way_found_stopping_at_the_goal_is_the_way_the_whole_search_finds() {
+        for (tiling, braid) in [(Tiling::Square, 0.0), (Tiling::Hexagonal, 0.6), (Tiling::TruncatedTrihexagonal, 1.0)] {
+            let p = GenParams { dim: Dim::Two, tiling, honeycomb: Honeycomb::default(), orientation: Orientation::Upright, size: [9, 1, 7], cell_size: 4.0 };
+            let maze = Maze::generate(generate(&p), Algorithm::Prim, braid, 3);
+            let n = maze.geo.cells.len() as u32;
+            for from in 0..n {
+                let (dist, parent) = maze.bfs(from);
+                for to in 0..n {
+                    let mut whole = vec![to];
+                    while *whole.last().unwrap() != from {
+                        whole.push(parent[*whole.last().unwrap() as usize]);
+                    }
+                    whole.reverse();
+                    assert!(dist[to as usize] != u32::MAX);
+                    assert_eq!(maze.path(from, to), whole, "{tiling:?}: {from} to {to}");
                 }
             }
         }
