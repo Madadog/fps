@@ -2243,7 +2243,9 @@ fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, c
         });
 }
 
-#[cfg(test)]
+// (Not in a release build: finding a widget by its text needs egui to keep
+// what its widgets are, which it only does with debug assertions on.)
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
 
