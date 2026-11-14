@@ -531,8 +531,10 @@ pub struct Physics {
     /// How it's simulating (see [`Physics::configure`]).
     settings: PhysicsSettings,
     /// Props built to stand still, to be put to sleep once what they stand
-    /// on is in ([`Physics::settle`]).
+    /// on is in ([`Physics::settle`]); and bodies being put to sleep, with
+    /// how many more steps to try ([`Physics::hush`]).
     standing: Vec<RigidBodyHandle>,
+    hushing: (Vec<RigidBodyHandle>, u32),
     /// How long the last frame's steps took.
     pub last: Timings,
 }
@@ -548,7 +550,7 @@ impl Physics {
         let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * GRAVITY, ..default() };
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
-        let mut physics = Physics { world, ground, mesh: None, panes: Vec::new(), settings: default(), standing: Vec::new(), last: default() };
+        let mut physics = Physics { world, ground, mesh: None, panes: Vec::new(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
         physics.configure(&PhysicsSettings::default());
         physics
     }
@@ -599,14 +601,51 @@ impl Physics {
 
     /// Wakes every prop and vehicle (`awake`), or puts them all to sleep.
     pub fn rouse(&mut self, awake: bool) {
-        for h in self.bodies(RigidBody::is_dynamic) {
-            let Some(b) = self.world.bodies.get_mut(h) else { continue };
-            if awake {
-                b.wake_up(true);
-            } else {
-                b.sleep();
+        let all = self.bodies(RigidBody::is_dynamic);
+        if awake {
+            self.hushing.0.clear();
+            for h in all {
+                if let Some(b) = self.world.bodies.get_mut(h) {
+                    b.wake_up(true);
+                }
             }
+        } else {
+            self.hush(all);
         }
+    }
+
+    /// `bodies` put to sleep, Rapier's way: each step (for half a second),
+    /// those still awake stopped where they are and let sleep at once, so
+    /// Rapier puts them to sleep a heap at a time as soon as it can (what's
+    /// falling, or hanging on joints, it may not). (Put to sleep straight
+    /// off, a heap Rapier wasn't ready to put to sleep yet would fall
+    /// through the floor.)
+    fn hush(&mut self, bodies: Vec<RigidBodyHandle>) {
+        if self.settings.sleep {
+            self.hushing.0.extend(bodies);
+            self.hushing.1 = 30;
+        }
+    }
+
+    /// One step's worth of [`Physics::hush`].
+    fn hushed(&mut self) {
+        let (list, left) = &mut self.hushing;
+        if list.is_empty() {
+            return;
+        }
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            list.clear();
+        }
+        let bodies = &mut self.world.bodies;
+        list.retain(|h| {
+            let Some(b) = bodies.get_mut(*h).filter(|b| !b.is_sleeping()) else { return false };
+            b.set_linvel(Vec3::ZERO, false);
+            b.set_angvel(Vec3::ZERO, false);
+            let a = b.activation_mut();
+            a.time_since_can_sleep = a.time_until_sleep;
+            true
+        });
     }
 
     /// Props and vehicles awake, and asleep.
@@ -690,7 +729,9 @@ impl Physics {
     /// first step, it would sink through what it stands on; after only
     /// one, what's on a slope would wake again as its contacts took hold.
     /// So it takes two steps first, coming down a few millimetres, or a few
-    /// centimetres down a slope.)
+    /// centimetres down a slope. Nothing's moving yet, so it can be put to
+    /// sleep straight off, unlike [`Physics::hush`]: and it must be, as
+    /// what hangs on joints is never still enough for Rapier to.)
     pub fn settle(&mut self) {
         if self.standing.is_empty() {
             return;
@@ -848,6 +889,7 @@ impl Physics {
         self.world.integration_parameters.dt = dt / n;
         for _ in 0..n as usize {
             before(self, dt / n);
+            self.hushed();
             self.world.step_with_events(&Hooks, &());
             took.add(&self.world.physics_pipeline.counters);
         }
@@ -1781,7 +1823,7 @@ mod tests {
         // Changed, they reach the solver, the props there are and those to
         // come, but not the vehicles; with sleeping off, what's asleep wakes
         // and stays awake.
-        let car = physics.add_vehicle(&[(Vec3::ZERO, Vec3::new(1.0, 0.5, 2.0))], None, 1200.0, Vec3::ZERO, Vec3::ONE * 900.0, Vec3::new(8.0, 0.6, 0.0), Quat::IDENTITY);
+        let car = physics.add_vehicle(&[(Vec3::ZERO, Vec3::new(1.0, 0.5, 2.0))], None, 1200.0, Vec3::ZERO, Vec3::ONE * 900.0, Vec3::new(0.0, 0.6, 4.0), Quat::IDENTITY);
         let car_then = (physics.world.bodies[car].linear_damping(), physics.world.bodies[car].activation().normalized_linear_threshold);
         run(&mut physics, 3.0);
         assert!(physics.world.bodies[a].is_sleeping(), "never slept");
@@ -1797,16 +1839,32 @@ mod tests {
         assert_eq!((physics.world.bodies[car].linear_damping(), physics.world.bodies[car].activation().normalized_linear_threshold), car_then);
         run(&mut physics, 3.0);
         assert!(!physics.world.bodies[a].is_sleeping() && !physics.world.bodies[b].is_sleeping(), "slept with sleeping off");
-        // The page's buttons: everything put to sleep at once (the vehicle
-        // too), and woken again.
-        physics.rouse(false);
-        assert_eq!(physics.awake(), (0, 3));
-        physics.rouse(true);
-        assert_eq!(physics.awake(), (3, 0));
         // Back as they were, they're as they were made.
         physics.configure(&PhysicsSettings::default());
         assert_eq!(physics.world.integration_parameters, IntegrationParameters { dt: STEP, ..default() });
         assert_eq!(made(&physics, b), then);
+        // The page's buttons: everything put to sleep (the vehicle too),
+        // and woken again.
+        physics.rouse(false);
+        run(&mut physics, 0.1);
+        assert_eq!(physics.awake(), (0, 3));
+        physics.rouse(true);
+        assert_eq!(physics.awake(), (3, 0));
+        // A heap: put to sleep while it's still landing, it stays on the
+        // floor (what's still tumbling, Rapier won't put to sleep yet);
+        // landed, it all goes to sleep.
+        let mut physics = world(floor(16, 1.0, 0.0));
+        let place = |k: usize| Vec3::new((k % 4) as f32 * 1.1 - 1.6, 1.0 + (k / 4) as f32 * 1.05, (k % 3) as f32 * 0.3);
+        let heap: Vec<RigidBodyHandle> = (0..40).map(|k| crate_at(&mut physics, place(k), 1.0)).collect();
+        run(&mut physics, 0.8);
+        physics.rouse(false);
+        run(&mut physics, 3.0);
+        assert!(heap.iter().all(|h| at(&physics, *h).y > 0.45), "fell through the floor");
+        run(&mut physics, 3.0);
+        physics.rouse(false);
+        run(&mut physics, 1.0);
+        assert!(heap.iter().all(|h| at(&physics, *h).y > 0.45), "fell through the floor");
+        assert_eq!(physics.world.islands.num_active_bodies(), 0);
         // Every setting can be set by its name (as the harness does).
         let names = [
             "sleep", "sleep_speed", "sleep_time", "iterations", "passes", "settle", "coulomb", "stiffness", "world_stiffness", "damping",

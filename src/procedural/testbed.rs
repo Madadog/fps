@@ -437,8 +437,3 @@ mod tests {
         assert!(up.y < 0.7, "the last domino's still up ({up})");
     }
 }
-
-
-
-
-
