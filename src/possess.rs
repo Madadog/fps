@@ -1,13 +1,17 @@
 //! Taking over a creature and driving it from afar: P (or right click with
 //! the spawn menu's "Possess" tool) on one under the crosshair, however far
-//! off. Then the keys move it (Shift faster, Space jumps, or climbs if it
-//! flies, C goes down), the mouse turns it, left click makes it attack as
-//! its kind does ([`Brain::pilot`]), right click does its kind's special
-//! move (a brute charges, a hopper leaps, a turtle pulls into its shell...:
-//! [`Species::special`]), and the view follows behind it. The player's own
-//! body stands where it was, the weapon put away, and can still be hurt
-//! (killed, it comes back to life at the start, and the driving goes on).
-//! P again comes back; so does the creature dying.
+//! off. Then it's driven as the player's own body is in third person: the
+//! mouse swings the view round it, and the keys move it by the view (Shift
+//! faster, Space jumps, or climbs if it flies, C goes down): it turns to go
+//! where they point, no faster than it can, and keeps facing as it was
+//! when they're let go. Left click makes it attack as its kind does, at
+//! the crosshair, turning it to where the view looks for a moment (a blow
+//! is wound up first, as it does of itself: [`Brain::pilot`]); right click
+//! does its kind's special move (a brute charges, a hopper leaps, a turtle
+//! pulls into its shell...: [`Species::special`]). The view follows behind
+//! it. The player's own body stands where it was, the weapon put away, and
+//! can still be hurt (killed, it comes back to life at the start, and the
+//! driving goes on). P again comes back; so does the creature dying.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -144,13 +148,19 @@ fn take(
         jump: keys.just_pressed(KeyCode::Space),
         ..default()
     };
-    // Where the crosshair points (past the creature itself).
+    // Where the crosshair points (past the creature itself): on a wall, or
+    // on whoever's in front of it (the player's own body too).
     let (eye, dir) = player.sight();
     let from = creatures.get(e).map_or(eye, |(_, c)| {
         let past = (c.brain.body.pos - eye).dot(dir).max(0.0) + c.brain.species.size() * 0.5;
         eye + dir * past
     });
-    let aim = world.ray(from, from + dir * REACH).map_or(from + dir * REACH, |h| from + dir * (REACH * h.t));
+    let wall = world.ray(from, from + dir * REACH).map_or(REACH, |h| REACH * h.t);
+    let mut boxes = vec![Hitbox::player(&player)];
+    for (other, c) in creatures.iter().filter(|(other, c)| *other != e && c.brain.alive()) {
+        c.brain.hitboxes(Who::Creature(other), &mut boxes);
+    }
+    let aim = from + dir * first_hit(&boxes, (Side::None, Who::Creature(e)), from, dir, wall).map_or(wall, |(_, t)| t);
     let attack = game.aiming() && grabbed && mouse.pressed(MouseButton::Left);
     let special = game.aiming() && right;
     p.controls = Pilot { input, yaw: player.yaw, pitch: player.pitch, attack, special, aim };

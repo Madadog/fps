@@ -1063,7 +1063,7 @@ fn wrap(a: f32) -> f32 {
 
 /// Turn the body towards `yaw`, no faster than `fastest` (rad/s), easing
 /// into the last few degrees.
-fn turn_towards(p: &mut Player, yaw: f32, fastest: f32, dt: f32) {
+pub fn turn_towards(p: &mut Player, yaw: f32, fastest: f32, dt: f32) {
     let error = wrap(yaw - p.heading);
     p.turn = (error / 0.03).clamp(-fastest, fastest);
     if (p.turn * dt).abs() > error.abs() {

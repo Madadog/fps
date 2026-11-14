@@ -248,7 +248,7 @@ fn possess_hud(ctx: &egui::Context, p: &Possession) {
         (Some(species), _) => (
             format!("Driving a {}", species.name().to_lowercase()),
             format!(
-                "WASD move · mouse turn · Shift faster · Space jump (up, flying) · C down · left click attack{} · P come back",
+                "WASD go (it turns that way) · mouse look round · Shift faster · Space jump (up, flying) · C down · left click attack where you look{} · P come back",
                 species.special().map_or(String::new(), |s| format!(" · right click {s}"))
             ),
         ),
