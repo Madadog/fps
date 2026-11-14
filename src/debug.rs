@@ -15,7 +15,8 @@
 //!   player's full health), armed (their
 //!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
-//!   gun=0|1 also works), weapons (all, or a list: the ones carried),
+//!   gun=0|1 also works), weapons (all, or a list: the ones carried, in
+//!   that order, as if picked up so),
 //!   gravity (unlimited, or REACH,STRENGTH, either maybe inf), steer
 //!   (camera: vehicles steer where it looks), grip and fade (vehicles'
 //!   handling), time (of day, hours), day (minutes a day takes: the time
@@ -57,7 +58,7 @@
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/Space/Esc, 0-9, -, = and
+//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/Y/Space/Esc, 0-9, -, = and
 //!   Backspace), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
@@ -205,16 +206,18 @@ fn apply_preset(
     if let Some(v) = shot.get("gun") {
         player_settings.weapon = if v == "1" { Weapon::Gun } else { Weapon::Empty };
     }
+    if let Some(v) = shot.get("weapons") {
+        // all, or a list: those carried (and nothing else), in that order.
+        player_settings.carried = match v {
+            "all" => Weapon::ALL.into_iter().skip(1).collect(),
+            _ => v.split(',').filter_map(Weapon::named).filter(|w| *w != Weapon::Empty).collect(),
+        };
+        player_settings.carried.dedup();
+    }
     if let Some(v) = shot.get("weapon") {
         let weapon = Weapon::named(v).unwrap_or(Weapon::Gun);
         player_settings.weapon = weapon;
-        player_settings.carried[weapon as usize] = true;
-    }
-    if let Some(v) = shot.get("weapons") {
-        // all, or a list: those carried (and nothing else).
-        for w in Weapon::ALL.into_iter().skip(1) {
-            player_settings.carried[w as usize] = v == "all" || v.split(',').any(|n| Weapon::named(n) == Some(w));
-        }
+        player_settings.give(weapon);
     }
     if let Some(v) = shot.get("gravity") {
         // unlimited, or REACH,STRENGTH (either may be "inf").
@@ -434,6 +437,7 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "-" => KeyCode::Minus,
         "=" => KeyCode::Equal,
         "Backspace" => KeyCode::Backspace,
+        "Y" => KeyCode::KeyY,
         _ => return None,
     })
 }

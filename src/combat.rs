@@ -106,7 +106,8 @@ impl Weapon {
         Weapon::Bow,
         Weapon::Hammer,
     ];
-    /// The keys picking each, in the order of [`Weapon::ALL`].
+    /// The number keys: the first for empty hands, then one for each
+    /// weapon carried, in the order they were picked up.
     pub const KEYS: [KeyCode; 13] = [
         KeyCode::Digit1,
         KeyCode::Digit2,
@@ -123,7 +124,7 @@ impl Weapon {
         KeyCode::Backspace,
     ];
 
-    /// What's on its key (in the order of [`Weapon::ALL`]), for the bar.
+    /// What's on each of [`Weapon::KEYS`], for the bar.
     pub const KEY_NAMES: [&'static str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "←"];
 
     pub fn name(self) -> &'static str {
@@ -195,22 +196,6 @@ impl Weapon {
     /// back energy balls, picks things up), rather than spawn.
     pub fn uses_right_click(self) -> bool {
         matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity)
-    }
-
-    /// `steps` further along the list (back if negative), round and round,
-    /// counting only those `kept` (empty hands always are).
-    pub fn cycle(self, steps: i32, kept: impl Fn(Weapon) -> bool) -> Weapon {
-        let n = Weapon::ALL.len() as i32;
-        let mut i = self as i32;
-        for _ in 0..steps.unsigned_abs() {
-            for _ in 0..n {
-                i = (i + steps.signum()).rem_euclid(n);
-                if i == 0 || kept(Weapon::ALL[i as usize]) {
-                    break;
-                }
-            }
-        }
-        Weapon::ALL[i as usize]
     }
 
     /// What it uses up, a round a shot.
@@ -569,17 +554,17 @@ fn switch_weapon(
         let steps = wheel.trunc();
         if steps != 0.0 {
             *wheel -= steps;
-            let next = settings.weapon.cycle(-steps as i32, |w| settings.carries(w));
-            settings.weapon = next;
+            settings.weapon = settings.cycle(-steps as i32);
         }
-        for (key, weapon) in Weapon::KEYS.into_iter().zip(Weapon::ALL) {
+        // 1 empty hands, then those carried in turn.
+        for (k, key) in Weapon::KEYS.into_iter().enumerate() {
             if !keys.just_pressed(key) {
                 continue;
             }
-            if settings.carries(weapon) {
-                settings.weapon = weapon;
-            } else {
-                arsenal.say(format!("No {}: spawn one (Q) or turn it on in the settings", weapon.name().to_lowercase()));
+            let slot = settings.slots().nth(k);
+            match slot {
+                Some(weapon) => settings.weapon = weapon,
+                None => arsenal.say(format!("Nothing on {}: carrying {}", Weapon::KEY_NAMES[k], settings.carried.len())),
             }
         }
     } else {
@@ -1071,26 +1056,28 @@ mod tests {
 
     #[test]
     fn the_scroll_wheel_goes_round_the_weapons() {
-        let all = |_| true;
-        assert_eq!(Weapon::Empty.cycle(1, all), Weapon::Gun);
-        assert_eq!(Weapon::Gun.cycle(1, all), Weapon::Javelin);
-        assert_eq!(Weapon::Javelin.cycle(1, all), Weapon::Energy);
-        assert_eq!(Weapon::Energy.cycle(1, all), Weapon::Shotgun);
-        assert_eq!(Weapon::Gravity.cycle(1, all), Weapon::Sword);
-        assert_eq!(Weapon::Bow.cycle(1, all), Weapon::Hammer);
-        assert_eq!(Weapon::Hammer.cycle(1, all), Weapon::Empty);
-        assert_eq!(Weapon::Empty.cycle(-1, all), Weapon::Hammer);
-        assert_eq!(Weapon::Gun.cycle(-14, all), Weapon::Empty);
-        assert_eq!(Weapon::Javelin.cycle(13, all), Weapon::Javelin);
-        // Only those carried: at first, the pistol and the gravity gun.
-        let settings = PlayerSettings::default();
-        let carried = |w| settings.carries(w);
-        assert_eq!(Weapon::Empty.cycle(1, carried), Weapon::Gun);
-        assert_eq!(Weapon::Gun.cycle(1, carried), Weapon::Gravity);
-        assert_eq!(Weapon::Gravity.cycle(1, carried), Weapon::Empty);
-        assert_eq!(Weapon::Gun.cycle(-2, carried), Weapon::Gravity);
-        assert_eq!(Weapon::Gun.cycle(3, carried), Weapon::Gun);
-        assert_eq!(Weapon::Javelin.cycle(1, |_| false), Weapon::Empty);
+        // Empty hands, then those carried in the order they were picked up:
+        // at first, the pistol and the gravity gun.
+        let mut s = PlayerSettings::default();
+        let from = |s: &mut PlayerSettings, w: Weapon, steps: i32| {
+            s.weapon = w;
+            s.cycle(steps)
+        };
+        assert_eq!(from(&mut s, Weapon::Empty, 1), Weapon::Gun);
+        assert_eq!(from(&mut s, Weapon::Gun, 1), Weapon::Gravity);
+        assert_eq!(from(&mut s, Weapon::Gravity, 1), Weapon::Empty);
+        assert_eq!(from(&mut s, Weapon::Gun, -2), Weapon::Gravity);
+        assert_eq!(from(&mut s, Weapon::Gun, 3), Weapon::Gun);
+        // Picked up later, later in the list, whatever its kind.
+        assert!(s.give(Weapon::Sword) && s.give(Weapon::Javelin));
+        assert_eq!(s.slots().collect::<Vec<_>>(), [Weapon::Empty, Weapon::Gun, Weapon::Gravity, Weapon::Sword, Weapon::Javelin]);
+        assert_eq!(from(&mut s, Weapon::Gravity, 1), Weapon::Sword);
+        assert_eq!(from(&mut s, Weapon::Javelin, 1), Weapon::Empty);
+        assert_eq!(from(&mut s, Weapon::Empty, -1), Weapon::Javelin);
+        assert_eq!(from(&mut s, Weapon::Gun, -12), Weapon::Javelin);
+        // Nothing carried: empty hands, round and round.
+        s.carried.clear();
+        assert_eq!(from(&mut s, Weapon::Empty, 3), Weapon::Empty);
         assert_eq!(Weapon::named("energy"), Some(Weapon::Energy));
         assert_eq!(Weapon::named("JAV"), Some(Weapon::Javelin));
         assert_eq!(Weapon::named(""), None);
@@ -1100,7 +1087,9 @@ mod tests {
             assert_eq!(Weapon::named(&w.short().to_lowercase()), Some(w));
         }
         assert_eq!([Weapon::named("gun"), Weapon::named("smg"), Weapon::named("rocket")], [Some(Weapon::Gun), Some(Weapon::Smg), Some(Weapon::Rocket)]);
-        assert_eq!(Weapon::KEYS.len(), Weapon::ALL.len());
+        // A key for empty hands and for each that can be carried.
+        assert_eq!(Weapon::KEYS.len(), 1 + crate::CARRY);
+        assert_eq!(Weapon::KEY_NAMES.len(), Weapon::KEYS.len());
         assert!(Weapon::ALL.iter().enumerate().all(|(k, w)| *w as usize == k));
     }
 

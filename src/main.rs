@@ -240,10 +240,11 @@ pub struct PlayerSettings {
     pub health: f32,
     /// What's in hand (the scroll wheel picks).
     pub weapon: Weapon,
-    /// Which weapons the player has, per [`Weapon`] (the wheel and the
-    /// number keys skip the rest; picking one up adds it). Empty hands
-    /// always.
-    pub carried: [bool; Weapon::ALL.len()],
+    /// The weapons the player has, in the order they were picked up (empty
+    /// hands always, not among them), at most [`CARRY`]: the wheel goes
+    /// through them in this order after empty hands, and the number keys
+    /// after 1 (empty hands) pick them in turn.
+    pub carried: Vec<Weapon>,
     /// Damage per shot.
     pub gun_damage: f32,
     /// Shots per second while the button is held.
@@ -407,7 +408,7 @@ impl Default for PlayerSettings {
             body: player::BodyShape::Capsule,
             health: 100.0,
             weapon: Weapon::Gun,
-            carried: Weapon::ALL.map(|w| matches!(w, Weapon::Empty | Weapon::Gun | Weapon::Gravity)),
+            carried: vec![Weapon::Gun, Weapon::Gravity],
             gun_damage: 25.0,
             fire_rate: 4.0,
             javelin_speed: 30.0,
@@ -490,10 +491,57 @@ impl Default for PlayerSettings {
     }
 }
 
+/// How many weapons can be carried at once (besides empty hands).
+pub const CARRY: usize = 12;
+
 impl PlayerSettings {
     /// The player has `weapon` (empty hands always).
     pub fn carries(&self, weapon: Weapon) -> bool {
-        weapon == Weapon::Empty || self.carried[weapon as usize]
+        weapon == Weapon::Empty || self.carried.contains(&weapon)
+    }
+
+    /// `weapon` carried from now on, after the others, if there's room for
+    /// it (no more than `most`): false if there isn't. (Already carried:
+    /// true, where it was.)
+    pub fn give_up_to(&mut self, weapon: Weapon, most: usize) -> bool {
+        if self.carries(weapon) {
+            return true;
+        }
+        if self.carried.len() >= most {
+            return false;
+        }
+        self.carried.push(weapon);
+        true
+    }
+
+    /// `weapon` carried from now on, if there's room ([`CARRY`]).
+    pub fn give(&mut self, weapon: Weapon) -> bool {
+        self.give_up_to(weapon, CARRY)
+    }
+
+    /// `weapon` no longer carried; if it was in hand, the one before it in
+    /// the list is (or empty hands). False if it wasn't carried.
+    pub fn drop_weapon(&mut self, weapon: Weapon) -> bool {
+        let Some(k) = self.carried.iter().position(|w| *w == weapon) else { return false };
+        self.carried.remove(k);
+        if self.weapon == weapon {
+            self.weapon = k.checked_sub(1).map_or(Weapon::Empty, |j| self.carried[j]);
+        }
+        true
+    }
+
+    /// What the wheel goes through, in order: empty hands, then those
+    /// carried.
+    pub fn slots(&self) -> impl Iterator<Item = Weapon> + '_ {
+        std::iter::once(Weapon::Empty).chain(self.carried.iter().copied())
+    }
+
+    /// `steps` further along [`PlayerSettings::slots`] from what's in hand
+    /// (back if negative), round and round.
+    pub fn cycle(&self, steps: i32) -> Weapon {
+        let slots: Vec<Weapon> = self.slots().collect();
+        let at = slots.iter().position(|w| *w == self.weapon).unwrap_or(0) as i32;
+        slots[(at + steps).rem_euclid(slots.len() as i32) as usize]
     }
 }
 

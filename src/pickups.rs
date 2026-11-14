@@ -3,7 +3,10 @@
 //! they die (what they carried, if they were armed). Walking over one picks
 //! it up, if there's room for what's in it; those there's no room for stay.
 //! Weapons too, from the spawn menu: one not carried yet is added to those
-//! that are, and comes to hand, with a box of what it shoots.
+//! that are (at the end of the list, if there's room: [`crate::CARRY`]),
+//! and comes to hand, with a box of what it shoots. Y drops the weapon in
+//! hand on the floor ahead ([`drop_weapon`]): picked up again, it brings no
+//! ammunition with it, and not until you've stepped away from it once.
 
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
@@ -11,7 +14,8 @@ use bevy::prelude::*;
 use crate::combat::{Ammo, Arsenal, Combat, Weapon, WeaponSet};
 use crate::enemies::{Creature, CreatureRng, Species};
 use crate::maze::Rng;
-use crate::player::{HALF, MoveMode, Player, RADIUS};
+use crate::collision::CollisionWorld;
+use crate::player::{EYE, HALF, MoveMode, Player, RADIUS};
 use crate::sfx::{Sfx, Sound};
 use crate::{CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
@@ -128,8 +132,14 @@ impl Loot {
     }
 
     /// Take it, if there's room for any of it: what to say of it. A weapon
-    /// not carried yet comes to hand.
-    pub fn take(self, arsenal: &mut Arsenal, combat: &mut Combat, settings: &mut PlayerSettings) -> Option<String> {
+    /// not carried yet comes to hand, if there's room for it; with a box of
+    /// what it shoots unless it's one the player dropped (`fresh` false).
+    pub fn take(self, arsenal: &mut Arsenal, combat: &mut Combat, settings: &mut PlayerSettings, fresh: bool) -> Option<String> {
+        self.take_up_to(arsenal, combat, settings, fresh, crate::CARRY)
+    }
+
+    /// As [`Loot::take`], carrying at most `most` weapons.
+    pub fn take_up_to(self, arsenal: &mut Arsenal, combat: &mut Combat, settings: &mut PlayerSettings, fresh: bool, most: usize) -> Option<String> {
         match self {
             Loot::Ammo(ammo) => {
                 let taken = arsenal.add(ammo, ammo.amounts().2);
@@ -137,9 +147,11 @@ impl Loot {
             }
             Loot::Weapon(weapon) => {
                 let new = !settings.carries(weapon);
-                let taken = weapon.ammo().map_or(0, |ammo| arsenal.add(ammo, ammo.amounts().2));
+                if new && !settings.give_up_to(weapon, most) {
+                    return None;
+                }
+                let taken = weapon.ammo().filter(|_| fresh).map_or(0, |ammo| arsenal.add(ammo, ammo.amounts().2));
                 if new {
-                    settings.carried[weapon as usize] = true;
                     settings.weapon = weapon;
                     return Some(format!("+ {}", weapon.name()));
                 }
@@ -166,6 +178,13 @@ pub struct Pickup {
     age: f32,
     /// Dropped by an enemy (the oldest of those go when there are many).
     dropped: bool,
+    /// Dropped by the player: gives no ammunition, and isn't taken until
+    /// the player has been out of its reach once (`waiting` till then).
+    own: bool,
+    waiting: bool,
+    /// Said why it can't be taken (too many weapons carried) since the
+    /// player came within its reach.
+    told: bool,
 }
 
 #[derive(Resource)]
@@ -183,7 +202,7 @@ impl Plugin for PickupPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, load).add_systems(
             Update,
-            (scatter.run_if(resource_exists_and_changed::<CurrentWorld>), drops, collect).chain().after(WeaponSet),
+            (scatter.run_if(resource_exists_and_changed::<CurrentWorld>), drop_weapon, drops, collect).chain().after(WeaponSet),
         );
     }
 }
@@ -208,7 +227,59 @@ pub fn spawn(commands: &mut Commands, assets: &PickupAssets, loot: Loot, floor: 
     let at = floor + Vec3::Y * FLOAT;
     let quad = if matches!(loot, Loot::Weapon(_)) { &assets.wide } else { &assets.quad };
     let look = (Mesh3d(quad.clone()), MeshMaterial3d(assets.looks[loot.index()].clone()));
-    commands.spawn((MazeEntity, look, Transform::from_translation(at), Pickup { loot, at, age: 0.0, dropped })).id()
+    let pickup = Pickup { loot, at, age: 0.0, dropped, own: false, waiting: false, told: false };
+    commands.spawn((MazeEntity, look, Transform::from_translation(at), pickup)).id()
+}
+
+/// How far ahead a dropped weapon lands (m), from and to (nearer if a wall's
+/// in the way).
+const DROP_AHEAD: (f32, f32) = (1.5, 2.5);
+
+/// Where a weapon dropped by someone with their eye at `eye`, facing
+/// `ahead` (level), lands: a way ahead (`ahead_by`), short of any wall, on
+/// the floor there (or level with their feet, `feet`, if there's none).
+pub fn drop_point(world: &mut CollisionWorld, eye: Vec3, ahead: Vec3, ahead_by: f32, feet: f32) -> Vec3 {
+    let from = Vec3::new(eye.x, feet + 0.5, eye.z);
+    let reach = world.ray(from, from + ahead * ahead_by).map_or(ahead_by, |hit| (hit.t * ahead_by - 0.4).max(0.0));
+    let over = from + ahead * reach;
+    let down = 4.0;
+    world.ray(over, over - Vec3::Y * down).map_or(Vec3::new(over.x, feet, over.z), |hit| over - Vec3::Y * (down * hit.t))
+}
+
+/// Y drops the weapon in hand (not empty hands, nor a javelin being ridden)
+/// on the floor ahead; what's in hand goes to the one before it in the
+/// list (or empty hands). What the gravity gun held, it puts down as it
+/// goes ([`crate::gravity::wield`] sees it put away).
+#[allow(clippy::too_many_arguments)]
+pub fn drop_weapon(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    game: Res<GameState>,
+    mut settings: ResMut<PlayerSettings>,
+    player: Res<Player>,
+    mut world: ResMut<CollisionWorld>,
+    assets: Option<Res<PickupAssets>>,
+    mut arsenal: ResMut<Arsenal>,
+    mut rng: Local<Option<Rng>>,
+) {
+    let Some(assets) = assets else { return };
+    if !keys.just_pressed(KeyCode::KeyY) || !game.aiming() || player.free.is_some() {
+        return;
+    }
+    let weapon = settings.weapon;
+    if weapon == Weapon::Empty || player.sling.is_some() {
+        return;
+    }
+    let rng = rng.get_or_insert_with(|| Rng::new(0xD20F));
+    let facing = if player.third_person { player.heading } else { player.yaw };
+    let ahead = Vec3::new(-facing.sin(), 0.0, -facing.cos());
+    let feet = player.pos.y - if player.mode == MoveMode::Walk { player.half() + RADIUS } else { EYE + HALF + RADIUS };
+    let by = DROP_AHEAD.0 + (DROP_AHEAD.1 - DROP_AHEAD.0) * (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+    let floor = drop_point(&mut world, player.eye(), ahead, by, feet);
+    settings.drop_weapon(weapon);
+    let e = spawn(&mut commands, &assets, Loot::Weapon(weapon), floor, false);
+    commands.entity(e).entry::<Pickup>().and_modify(|mut p| (p.own, p.waiting) = (true, true));
+    arsenal.say(format!("Dropped the {}", weapon.name().to_lowercase()));
 }
 
 /// Boxes scattered through a newly generated world, anywhere but the start.
@@ -297,9 +368,25 @@ fn collect(
         tf.translation = p.at + Vec3::Y * (0.1 * (2.4 * p.age).sin());
         tf.rotation = Quat::from_rotation_y(yaw);
         if !reaching || player.pos.distance(p.at) > near {
+            (p.waiting, p.told) = (false, false);
             continue;
         }
-        if let Some(said) = p.loot.take(&mut arsenal, &mut combat, &mut settings) {
+        if p.waiting {
+            continue;
+        }
+        // A new weapon with too many carried already: left lying (and said
+        // so, once while the player's there).
+        if let Loot::Weapon(w) = p.loot
+            && !settings.carries(w)
+            && settings.carried.len() >= crate::CARRY
+        {
+            if !p.told {
+                p.told = true;
+                arsenal.say(format!("Carrying {}: Y drops one", crate::CARRY));
+            }
+            continue;
+        }
+        if let Some(said) = p.loot.take(&mut arsenal, &mut combat, &mut settings, !p.own) {
             arsenal.say(said);
             let sound = match p.loot {
                 Loot::Health => Sound::PickupHealth,
@@ -322,29 +409,88 @@ mod tests {
         let mut settings = PlayerSettings { health: 100.0, ..default() };
         let s = &mut settings;
         // Health: none when it's full; up to full when it isn't.
-        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s), None);
+        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s, true), None);
         combat.health = 90.0;
-        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s).as_deref(), Some("+10 health"));
+        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s, true).as_deref(), Some("+10 health"));
         combat.health = 20.0;
-        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s).as_deref(), Some("+25 health"));
+        assert_eq!(Loot::Health.take(&mut arsenal, &mut combat, s, true).as_deref(), Some("+25 health"));
         assert_eq!(combat.health, 45.0);
         // Ammunition: a boxful, or what there's room for, or none.
         let shells = Loot::Ammo(Ammo::Shells);
-        assert_eq!(shells.take(&mut arsenal, &mut combat, s).as_deref(), Some("+8 shells"));
+        assert_eq!(shells.take(&mut arsenal, &mut combat, s, true).as_deref(), Some("+8 shells"));
         arsenal.ammo[Ammo::Shells as usize] = Ammo::Shells.amounts().1 - 3;
-        assert_eq!(shells.take(&mut arsenal, &mut combat, s).as_deref(), Some("+3 shells"));
-        assert_eq!(shells.take(&mut arsenal, &mut combat, s), None);
+        assert_eq!(shells.take(&mut arsenal, &mut combat, s, true).as_deref(), Some("+3 shells"));
+        assert_eq!(shells.take(&mut arsenal, &mut combat, s, true), None);
         // A weapon not carried: carried from then on, and in hand.
         let rockets = Loot::Weapon(Weapon::Rocket);
         assert!(!s.carries(Weapon::Rocket));
-        assert_eq!(rockets.take(&mut arsenal, &mut combat, s).as_deref(), Some("+ Rocket launcher"));
+        assert_eq!(rockets.take(&mut arsenal, &mut combat, s, true).as_deref(), Some("+ Rocket launcher"));
         assert!(s.carries(Weapon::Rocket) && s.weapon == Weapon::Rocket);
         // Another: what it shoots, while there's room for it.
-        assert_eq!(rockets.take(&mut arsenal, &mut combat, s).as_deref(), Some("+4 rockets"));
+        assert_eq!(rockets.take(&mut arsenal, &mut combat, s, true).as_deref(), Some("+4 rockets"));
         arsenal.ammo[Ammo::Rockets as usize] = Ammo::Rockets.amounts().1;
-        assert_eq!(rockets.take(&mut arsenal, &mut combat, s), None);
+        assert_eq!(rockets.take(&mut arsenal, &mut combat, s, true), None);
         // One that shoots nothing, carried: stays where it is.
-        assert_eq!(Loot::Weapon(Weapon::Gravity).take(&mut arsenal, &mut combat, s), None);
+        assert_eq!(Loot::Weapon(Weapon::Gravity).take(&mut arsenal, &mut combat, s, true), None);
+    }
+
+    #[test]
+    fn weapons_are_carried_in_the_order_picked_up_up_to_a_limit() {
+        let (mut arsenal, mut combat) = (Arsenal::default(), Combat::default());
+        let mut s = PlayerSettings::default();
+        assert_eq!(s.carried, [Weapon::Gun, Weapon::Gravity]);
+        // Each new one goes on the end, and comes to hand.
+        for w in [Weapon::Hammer, Weapon::Javelin] {
+            assert!(Loot::Weapon(w).take_up_to(&mut arsenal, &mut combat, &mut s, true, 4).is_some());
+            assert_eq!(s.weapon, w);
+        }
+        assert_eq!(s.carried, [Weapon::Gun, Weapon::Gravity, Weapon::Hammer, Weapon::Javelin]);
+        // At the limit, another is left lying (nothing changes); one already
+        // carried still gives what it shoots.
+        let bullets = arsenal.ammo[Ammo::Bullets as usize];
+        assert_eq!(Loot::Weapon(Weapon::Rocket).take_up_to(&mut arsenal, &mut combat, &mut s, true, 4), None);
+        assert!(!s.carries(Weapon::Rocket) && s.carried.len() == 4 && s.weapon == Weapon::Javelin);
+        assert!(Loot::Weapon(Weapon::Gun).take_up_to(&mut arsenal, &mut combat, &mut s, true, 4).is_some());
+        assert_eq!(arsenal.ammo[Ammo::Bullets as usize], bullets + Ammo::Bullets.amounts().2);
+        assert!(!s.give_up_to(Weapon::Bow, 4) && s.give_up_to(Weapon::Gun, 4));
+        // Dropping one: gone from the list, and the hand goes to the one
+        // before it (empty hands, from the first).
+        s.weapon = Weapon::Hammer;
+        assert!(s.drop_weapon(Weapon::Hammer) && !s.drop_weapon(Weapon::Hammer));
+        assert_eq!((s.carried.clone(), s.weapon), (vec![Weapon::Gun, Weapon::Gravity, Weapon::Javelin], Weapon::Gravity));
+        s.weapon = Weapon::Gun;
+        assert!(s.drop_weapon(Weapon::Gun));
+        assert_eq!(s.weapon, Weapon::Empty);
+        // Dropped, then taken again: back on the end, with nothing to shoot
+        // in it; a fresh one brings a box of what it shoots.
+        let shells = arsenal.ammo[Ammo::Shells as usize];
+        assert!(Loot::Weapon(Weapon::Shotgun).take(&mut arsenal, &mut combat, &mut s, true).is_some());
+        assert_eq!(arsenal.ammo[Ammo::Shells as usize], shells + Ammo::Shells.amounts().2);
+        assert!(s.drop_weapon(Weapon::Shotgun));
+        assert!(Loot::Weapon(Weapon::Shotgun).take(&mut arsenal, &mut combat, &mut s, false).is_some());
+        assert_eq!(arsenal.ammo[Ammo::Shells as usize], shells + Ammo::Shells.amounts().2);
+        assert_eq!(s.carried.last(), Some(&Weapon::Shotgun));
+        // Twelve at most: every weapon there is.
+        assert_eq!(crate::CARRY, Weapon::ALL.len() - 1);
+    }
+
+    #[test]
+    fn dropped_weapons_land_ahead_short_of_walls() {
+        // A floor at y = 0 and a wall across z = -2 (facing +z).
+        let tris = vec![
+            [Vec3::new(-9.0, 0.0, -9.0), Vec3::new(-9.0, 0.0, 9.0), Vec3::new(9.0, 0.0, 9.0)],
+            [Vec3::new(-9.0, 0.0, -9.0), Vec3::new(9.0, 0.0, 9.0), Vec3::new(9.0, 0.0, -9.0)],
+            [Vec3::new(-9.0, 0.0, -2.0), Vec3::new(9.0, 0.0, -2.0), Vec3::new(9.0, 3.0, -2.0)],
+            [Vec3::new(-9.0, 0.0, -2.0), Vec3::new(9.0, 3.0, -2.0), Vec3::new(-9.0, 3.0, -2.0)],
+        ];
+        let mut world = CollisionWorld::new(tris, 1.0);
+        let eye = Vec3::new(0.0, 1.7, 0.0);
+        // Away from the wall: as far ahead as asked, on the floor.
+        let at = drop_point(&mut world, eye, Vec3::Z, 2.0, 0.0);
+        assert!(at.distance(Vec3::new(0.0, 0.0, 2.0)) < 1e-3, "{at}");
+        // Towards it: short of it.
+        let at = drop_point(&mut world, eye, Vec3::NEG_Z, 2.5, 0.0);
+        assert!(at.z > -2.0 + 0.3 && at.z < -1.0 && at.y.abs() < 1e-3, "{at}");
     }
 
     #[test]

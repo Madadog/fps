@@ -358,11 +358,9 @@ fn weapon_bar(ctx: &egui::Context, settings: &crate::PlayerSettings, combat: &Co
             panel_frame().show(ui, |ui| {
                 ui.set_max_width((ctx.content_rect().width() - 40.0).max(200.0));
                 ui.horizontal_wrapped(|ui| {
-                    for (k, w) in Weapon::ALL.into_iter().enumerate() {
-                        if !settings.carries(w) {
-                            continue;
-                        }
-                        let key = Weapon::KEY_NAMES[k];
+                    // Empty hands, then those carried, as the keys go.
+                    for (k, w) in settings.slots().enumerate() {
+                        let key = Weapon::KEY_NAMES[k.min(Weapon::KEY_NAMES.len() - 1)];
                         let left = arsenal.left(w).filter(|_| !settings.unlimited_ammo);
                         let name = match (w, left) {
                             (Weapon::Energy, _) if w == weapon && out > 0 => format!("{key} {}  {balls} (+{out} out)", w.short()),
@@ -473,8 +471,8 @@ fn hud(
                              Space jump / up · Ctrl crouch · C walk slowly · Ctrl or C down (fly, swimming)\n\
                              Surfboard on: Ctrl rides it · Dash on: jump twice · Hang glider on: G opens / folds it\n\
                              F fly · N noclip · V third person · L free camera · K pause the simulation · H path to goal · B breadcrumbs · I flashlight\n\
-                             1-9, 0, -, =, backspace or scroll: weapon · left click shoot / throw / swing / draw · right click: ride the javelin,\n\
-                             call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool\n\
+                             1 empty hands · 2-9, 0, -, =, backspace or scroll: weapons carried · Y drop it · left click shoot / throw / swing / draw\n\
+                             right click: ride the javelin, call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool\n\
                              Q spawn menu · Z undo spawn / joint · E pick up / put down, get in / out of a vehicle · P drive a creature\n\
                              M 3D models · R new world · Esc menu · F1 hide help",
                         )
@@ -1088,18 +1086,28 @@ fn settings_tab(ui: &mut egui::Ui, p: &mut PlayerSettings, e: &mut EnemySettings
         ui.horizontal_wrapped(|ui| {
             ui.label("Carried");
             for w in Weapon::ALL.into_iter().skip(1) {
-                ui.checkbox(&mut p.carried[w as usize], w.short()).on_hover_text(format!("{}: {}", w.name(), w.about()));
+                let mut on = p.carries(w);
+                if ui.checkbox(&mut on, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about())).changed() {
+                    if on {
+                        p.give(w);
+                    } else {
+                        p.drop_weapon(w);
+                    }
+                }
             }
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("In hand");
-            let carried: Vec<Weapon> = Weapon::ALL.into_iter().filter(|w| p.carries(*w)).collect();
+            let carried: Vec<Weapon> = p.slots().collect();
             for w in carried {
                 ui.selectable_value(&mut p.weapon, w, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about()));
             }
         });
         ui.label(
-            egui::RichText::new("(the scroll wheel and the number keys change it, among those carried; walking over one spawned from the menu picks it up)")
+            egui::RichText::new(
+                "(the scroll wheel and the number keys change it, among those carried, in the order they were picked up; \
+                 walking over one spawned from the menu picks it up, at most 12; Y drops the one in hand)",
+            )
                 .small()
                 .weak(),
         );
