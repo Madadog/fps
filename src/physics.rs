@@ -15,6 +15,11 @@
 //! to each other or to the world. A prop can be frozen where it is: fixed,
 //! like part of the world, until let go.
 //!
+//! How Rapier does it is the menu's Physics page ([`PhysicsSettings`]): its
+//! solver for everything, sleeping, sweeping and slowing down for the props;
+//! the defaults are as it's always been. Each frame's steps are timed, all
+//! told and stage by stage ([`Timings`]).
+//!
 //! Also here: the box-overlap test ([`overlaps`]) used to find room for
 //! things.
 
@@ -22,10 +27,10 @@ use bevy::prelude::*;
 use rapier3d::parry::query::Ray;
 use rapier3d::parry::shape::TriMeshFlags;
 use rapier3d::prelude::{
-    ActiveHooks, Collider, ColliderBuilder, ColliderHandle, ContactModificationContext, GenericJoint,
+    ActiveHooks, Collider, ColliderBuilder, ColliderHandle, ContactModificationContext, FrictionModel, GenericJoint,
     GenericJointBuilder, Group, ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis,
-    MassProperties, PhysicsHooks, PhysicsWorld, Pose, QueryFilter, RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
-    RopeJointBuilder, SpringJointBuilder,
+    MassProperties, PhysicsHooks, PhysicsWorld, Pose, QueryFilter, RigidBody, RigidBodyBuilder, RigidBodyHandle,
+    RigidBodyType, RopeJointBuilder, SpringCoefficients, SpringJointBuilder,
 };
 
 use crate::collision::{CollisionWorld, Form, Obb, closest_segments, wedge_points};
@@ -43,7 +48,12 @@ const FACE_BIAS: f32 = 0.01;
 /// The same for a box's face against an edge.
 const EDGE_BIAS: f32 = 0.005;
 /// The longest step simulated at once (s): a frame takes as many as it needs.
+/// (Not a setting: the vehicles' tuning holds only at this, and shorter
+/// steps fail their tests.)
 const STEP: f32 = 1.0 / 60.0;
+/// What a prop's body is marked with ([`RigidBody::user_data`]), so the
+/// props' own settings reach them all and nothing else.
+const PROP: u128 = 1;
 /// Characters' capsules as the props see them are this much thinner than
 /// they are, so one leaning on a prop doesn't nudge it along.
 const SKIN: f32 = 0.015;
@@ -334,6 +344,166 @@ impl Default for JointSettings {
     }
 }
 
+/// How Rapier simulates, as the menu's Physics page has it. Sleeping,
+/// sweeping and slowing down are the props' (vehicles keep Rapier's own,
+/// their wheels waking them as they go); the solver's are for everything.
+/// The defaults are what it's always been (Rapier's own, but for the props'
+/// slowing turn and their sweeping).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct PhysicsSettings {
+    /// Props go to sleep (out of the simulation until something touches
+    /// them) once they've been slower than `sleep_speed` (m/s, at their
+    /// furthest point) for `sleep_time` (s). Rapier puts them to sleep a
+    /// heap at a time: only once every piece of it is that still.
+    pub sleep: bool,
+    pub sleep_speed: f32,
+    pub sleep_time: f32,
+    /// The solver: how many times a step it goes over everything (each a
+    /// substep, gravity shared among them); in each, how many passes it
+    /// makes at the contacts and joints, and how many more without pushing
+    /// apart what's sunk in (0: none).
+    pub iterations: u32,
+    pub passes: u32,
+    pub settle: u32,
+    /// Friction for each point of a contact, rather than once for each
+    /// patch of up to four (quicker, rougher).
+    pub coulomb: bool,
+    /// Contacts are stiff springs: how stiff (Hz) between moving things,
+    /// and against the world; and how damped (a ratio: 1 just stops it
+    /// ringing).
+    pub stiffness: f32,
+    pub world_stiffness: f32,
+    pub damping: f32,
+    /// The fastest what's sunk into something is pushed back out (m/s),
+    /// and how far apart things start to touch (m).
+    pub push_out: f32,
+    pub reach: f32,
+    /// Pairs that have hardly moved since the last step keep the contacts
+    /// they had, rather than having them worked out again.
+    pub reuse: bool,
+    /// Props swept along their way against moving things too (props,
+    /// vehicles), not only the world, so fast ones don't pass through each
+    /// other; and how many times in a step sweeping goes back over what's
+    /// hit at most (0: no sweeping at all, even against walls).
+    pub swept: bool,
+    pub ccd_steps: u32,
+    /// How quickly props slow down by themselves, going along and turning
+    /// (/s: at 1, they've about a third of their speed left after a second).
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    /// What the physics is doing, shown in a corner while playing.
+    pub readout: bool,
+}
+
+impl Default for PhysicsSettings {
+    fn default() -> Self {
+        PhysicsSettings {
+            sleep: true,
+            sleep_speed: 0.05,
+            sleep_time: 0.5,
+            iterations: 4,
+            passes: 1,
+            settle: 1,
+            coulomb: false,
+            stiffness: 30.0,
+            world_stiffness: 60.0,
+            damping: 10.0,
+            push_out: 3.0,
+            reach: 0.02,
+            reuse: true,
+            swept: true,
+            ccd_steps: 1,
+            linear_damping: 0.0,
+            angular_damping: 0.05,
+            readout: false,
+        }
+    }
+}
+
+impl PhysicsSettings {
+    /// Sets the one named `name` (as the fields are) to `value` (1 or 0 for
+    /// those on or off): false if there's none of that name.
+    pub fn set(&mut self, name: &str, value: f32) -> bool {
+        let (on, count) = (value != 0.0, value.max(0.0).round() as u32);
+        match name {
+            "sleep" => self.sleep = on,
+            "sleep_speed" => self.sleep_speed = value,
+            "sleep_time" => self.sleep_time = value,
+            "iterations" => self.iterations = count,
+            "passes" => self.passes = count,
+            "settle" => self.settle = count,
+            "coulomb" => self.coulomb = on,
+            "stiffness" => self.stiffness = value,
+            "world_stiffness" => self.world_stiffness = value,
+            "damping" => self.damping = value,
+            "push_out" => self.push_out = value,
+            "reach" => self.reach = value,
+            "reuse" => self.reuse = on,
+            "swept" => self.swept = on,
+            "ccd_steps" => self.ccd_steps = count,
+            "linear_damping" => self.linear_damping = value,
+            "angular_damping" => self.angular_damping = value,
+            "readout" => self.readout = on,
+            _ => return false,
+        }
+        true
+    }
+
+    /// A prop's body as these have it.
+    fn tune(&self, b: &mut RigidBody) {
+        b.set_linear_damping(self.linear_damping.max(0.0));
+        b.set_angular_damping(self.angular_damping.max(0.0));
+        b.enable_ccd(self.swept);
+        let a = b.activation_mut();
+        a.normalized_linear_threshold = if self.sleep { self.sleep_speed.max(0.0) } else { -1.0 };
+        a.time_until_sleep = self.sleep_time.max(0.0);
+    }
+}
+
+/// How long a frame's steps took (ms): all told (with the vehicles' pushing
+/// before each), and Rapier's own stages (finding what's near what, working
+/// out the contacts, solving, sweeping, the heaps that sleep); in how many
+/// steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Timings {
+    pub total: f32,
+    pub rapier: f32,
+    pub broad: f32,
+    pub narrow: f32,
+    pub solver: f32,
+    pub ccd: f32,
+    pub islands: f32,
+    pub steps: f32,
+}
+
+impl Timings {
+    /// Rapier's counters for the step just taken, added on.
+    fn add(&mut self, c: &rapier3d::counters::Counters) {
+        let ms = |t: &rapier3d::counters::Timer| t.time_ms() as f32;
+        self.rapier += ms(&c.step_time);
+        self.broad += ms(&c.cd.broad_phase_time) + ms(&c.cd.final_broad_phase_time);
+        self.narrow += ms(&c.cd.narrow_phase_time);
+        self.solver += ms(&c.stages.solver_time);
+        self.ccd += ms(&c.stages.ccd_time);
+        self.islands += ms(&c.stages.island_construction_time);
+        self.steps += 1.0;
+    }
+
+    /// The average of `all` (none: all nought).
+    pub fn mean<'a>(all: impl Iterator<Item = &'a Timings>) -> Timings {
+        let (mut sum, mut n) = ([0.0; 8], 0.0);
+        for t in all {
+            let parts = [t.total, t.rapier, t.broad, t.narrow, t.solver, t.ccd, t.islands, t.steps];
+            for (a, b) in sum.iter_mut().zip(parts) {
+                *a += b;
+            }
+            n += 1.0;
+        }
+        let [total, rapier, broad, narrow, solver, ccd, islands, steps] = sum.map(|a| if n > 0.0 { a / n } else { 0.0 });
+        Timings { total, rapier, broad, narrow, solver, ccd, islands, steps }
+    }
+}
+
 /// One end of a joint: a body, a point on it and the way out of its
 /// surface there (in the world).
 #[derive(Clone, Copy, Debug)]
@@ -356,6 +526,10 @@ pub struct Physics {
     /// with tens of thousands on it, had Rapier go over every one of them
     /// (and the world's mesh) in the next step.
     panes: Vec<Option<ColliderHandle>>,
+    /// How it's simulating (see [`Physics::configure`]).
+    settings: PhysicsSettings,
+    /// How long the last frame's steps took.
+    pub last: Timings,
 }
 
 impl Default for Physics {
@@ -369,7 +543,71 @@ impl Physics {
         let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * GRAVITY, ..default() };
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
-        Physics { world, ground, mesh: None, panes: Vec::new() }
+        let mut physics = Physics { world, ground, mesh: None, panes: Vec::new(), settings: default(), last: default() };
+        physics.configure(&PhysicsSettings::default());
+        physics
+    }
+
+    /// Simulates as `s` has it from now on: the solver at once, and every
+    /// prop, those there are and those to come. (Props kept from sleeping
+    /// are woken, so they don't lie asleep until touched.)
+    pub fn configure(&mut self, s: &PhysicsSettings) {
+        let p = &mut self.world.integration_parameters;
+        p.num_solver_iterations = s.iterations.max(1) as usize;
+        p.num_internal_pgs_iterations = s.passes.max(1) as usize;
+        p.num_internal_stabilization_iterations = s.settle as usize;
+        p.friction_model = if s.coulomb { FrictionModel::Coulomb } else { FrictionModel::Simplified };
+        p.contact_softness = SpringCoefficients::new(s.stiffness.max(0.1), s.damping.max(0.0));
+        p.static_contact_softness = SpringCoefficients::new(s.world_stiffness.max(0.1), s.damping.max(0.0));
+        p.normalized_max_corrective_velocity = s.push_out.max(0.0);
+        p.normalized_prediction_distance = s.reach.max(0.0);
+        p.contact_recycling = s.reuse;
+        p.max_ccd_substeps = s.ccd_steps as usize;
+        let props = s.linear_damping != self.settings.linear_damping
+            || s.angular_damping != self.settings.angular_damping
+            || s.swept != self.settings.swept
+            || s.sleep != self.settings.sleep
+            || s.sleep_speed != self.settings.sleep_speed
+            || s.sleep_time != self.settings.sleep_time;
+        if props {
+            for h in self.bodies(|b| b.user_data == PROP) {
+                let Some(b) = self.world.bodies.get_mut(h) else { continue };
+                s.tune(b);
+                if !s.sleep {
+                    b.wake_up(true);
+                }
+            }
+        }
+        self.settings = *s;
+    }
+
+    /// The bodies that `which` picks. (Borrowing them all mutably to look
+    /// would have Rapier take every one, the world's mesh's too, as changed.)
+    fn bodies(&self, which: impl Fn(&RigidBody) -> bool) -> Vec<RigidBodyHandle> {
+        self.world.bodies.iter().filter(|(_, b)| which(b)).map(|(h, _)| h).collect()
+    }
+
+    /// How it's simulating.
+    pub fn settings(&self) -> &PhysicsSettings {
+        &self.settings
+    }
+
+    /// Wakes every prop and vehicle (`awake`), or puts them all to sleep.
+    pub fn rouse(&mut self, awake: bool) {
+        for h in self.bodies(RigidBody::is_dynamic) {
+            let Some(b) = self.world.bodies.get_mut(h) else { continue };
+            if awake {
+                b.wake_up(true);
+            } else {
+                b.sleep();
+            }
+        }
+    }
+
+    /// Props and vehicles awake, and asleep.
+    pub fn awake(&self) -> (usize, usize) {
+        let moving = self.world.bodies.iter().filter(|(_, b)| b.is_dynamic());
+        moving.fold((0, 0), |(on, off), (_, b)| if b.is_sleeping() { (on, off + 1) } else { (on + 1, off) })
     }
 
     /// The world's surfaces (made here and now: see [`world_collider`]).
@@ -417,7 +655,17 @@ impl Physics {
 
     /// A prop: `shape` made of `stuff`, at `pos` turned `rot`.
     pub fn add(&mut self, shape: Shape, stuff: Stuff, pos: Vec3, rot: Quat) -> RigidBodyHandle {
-        let body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(pos, rot)).ccd_enabled(true).angular_damping(0.05);
+        self.add_asleep(shape, stuff, pos, rot, false)
+    }
+
+    /// [`Physics::add`], asleep from the start if `asleep` (until something
+    /// touches it): for what's built standing still.
+    pub fn add_asleep(&mut self, shape: Shape, stuff: Stuff, pos: Vec3, rot: Quat, asleep: bool) -> RigidBodyHandle {
+        let mut body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(pos, rot)).user_data(PROP).build();
+        self.settings.tune(&mut body);
+        if asleep && self.settings.sleep {
+            body.sleep();
+        }
         let collider = shape
             .collider()
             .density(stuff.density())
@@ -563,12 +811,17 @@ impl Physics {
         if dt <= 0.0 {
             return;
         }
+        let started = std::time::Instant::now();
+        let mut took = Timings::default();
         let n = (dt / STEP).ceil().clamp(1.0, 4.0);
         self.world.integration_parameters.dt = dt / n;
         for _ in 0..n as usize {
             before(self, dt / n);
             self.world.step_with_events(&Hooks, &());
+            took.add(&self.world.physics_pipeline.counters);
         }
+        took.total = started.elapsed().as_secs_f32() * 1000.0;
+        self.last = took;
     }
 
     /// A prop as the characters and rays see it.
@@ -1457,6 +1710,65 @@ mod tests {
         let mut p = player_at(Vec3::new(0.15, 1.0 + HALF + RADIUS + 0.05, 0.0), 0.0);
         play(&mut physics, tris, &[b], &mut p, MoveInput::default(), 2.0, false);
         assert!(at(&physics, b).y < -0.5, "didn't tip under the player's weight: {}", at(&physics, b));
+    }
+
+    #[test]
+    fn settings_are_as_they_always_were_by_default_and_reach_every_prop() {
+        use rapier3d::prelude::{IntegrationParameters, RigidBodyActivation};
+        // By default, Rapier's own (but for the step), and props as they
+        // were made before there were settings.
+        let mut physics = world(floor(6, 1.0, 0.0));
+        assert_eq!(physics.world.integration_parameters, IntegrationParameters { dt: STEP, ..default() });
+        let old = RigidBodyBuilder::dynamic().ccd_enabled(true).angular_damping(0.05).build();
+        let a = crate_at(&mut physics, Vec3::new(0.0, 0.5, 0.0), 1.0);
+        let made = |physics: &Physics, h: RigidBodyHandle| {
+            let b = &physics.world.bodies[h];
+            let s = b.activation();
+            (b.linear_damping(), b.angular_damping(), b.is_ccd_enabled(), s.normalized_linear_threshold, s.angular_threshold, s.time_until_sleep)
+        };
+        let s = RigidBodyActivation::active();
+        let then = (old.linear_damping(), old.angular_damping(), old.is_ccd_enabled(), s.normalized_linear_threshold, s.angular_threshold, s.time_until_sleep);
+        assert_eq!(made(&physics, a), then);
+        // Changed, they reach the solver, the props there are and those to
+        // come, but not the vehicles; with sleeping off, what's asleep wakes
+        // and stays awake.
+        let car = physics.add_vehicle(&[(Vec3::ZERO, Vec3::new(1.0, 0.5, 2.0))], None, 1200.0, Vec3::ZERO, Vec3::ONE * 900.0, Vec3::new(8.0, 0.6, 0.0), Quat::IDENTITY);
+        let car_then = (physics.world.bodies[car].linear_damping(), physics.world.bodies[car].activation().normalized_linear_threshold);
+        run(&mut physics, 3.0);
+        assert!(physics.world.bodies[a].is_sleeping(), "never slept");
+        let tuned = PhysicsSettings { sleep: false, iterations: 9, coulomb: true, swept: false, linear_damping: 0.5, angular_damping: 2.0, ..default() };
+        physics.configure(&tuned);
+        let b = crate_at(&mut physics, Vec3::new(3.0, 0.5, 0.0), 1.0);
+        let p = &physics.world.integration_parameters;
+        assert!(p.num_solver_iterations == 9 && p.friction_model == FrictionModel::Coulomb);
+        for h in [a, b] {
+            let (going, turning, swept, below, ..) = made(&physics, h);
+            assert!(going == 0.5 && turning == 2.0 && !swept && below < 0.0, "{:?}", made(&physics, h));
+        }
+        assert_eq!((physics.world.bodies[car].linear_damping(), physics.world.bodies[car].activation().normalized_linear_threshold), car_then);
+        run(&mut physics, 3.0);
+        assert!(!physics.world.bodies[a].is_sleeping() && !physics.world.bodies[b].is_sleeping(), "slept with sleeping off");
+        // The page's buttons: everything put to sleep at once (the vehicle
+        // too), and woken again.
+        physics.rouse(false);
+        assert_eq!(physics.awake(), (0, 3));
+        physics.rouse(true);
+        assert_eq!(physics.awake(), (3, 0));
+        // Back as they were, they're as they were made.
+        physics.configure(&PhysicsSettings::default());
+        assert_eq!(physics.world.integration_parameters, IntegrationParameters { dt: STEP, ..default() });
+        assert_eq!(made(&physics, b), then);
+        // Every setting can be set by its name (as the harness does).
+        let names = [
+            "sleep", "sleep_speed", "sleep_time", "iterations", "passes", "settle", "coulomb", "stiffness", "world_stiffness", "damping",
+            "push_out", "reach", "reuse", "swept", "ccd_steps", "linear_damping", "angular_damping", "readout",
+        ];
+        for name in names {
+            let mut s = PhysicsSettings::default();
+            let value = if matches!(name, "sleep" | "reuse" | "swept") { 0.0 } else { 7.0 };
+            assert!(s.set(name, value) && s != PhysicsSettings::default(), "{name}");
+        }
+        assert!(!PhysicsSettings::default().set("gravity", 1.0));
     }
 
     #[test]

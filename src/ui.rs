@@ -16,7 +16,8 @@ use crate::gravity::Grip;
 use crate::hands::Hands;
 use crate::possess::Possession;
 use crate::preview::MapPreview;
-use crate::physics::{Joint, Stuff};
+use crate::physics::{Joint, PhysicsSettings, Stuff};
+use crate::props::PhysicsReadout;
 use crate::spawn::{RECENT, SpawnPage, SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
@@ -43,6 +44,7 @@ pub fn ui(
     underwater: Res<Underwater>,
     (driving, hands, possession): (Res<Driving>, Res<Hands>, Res<Possession>),
     (mut exit, mut preview): (MessageWriter<AppExit>, ResMut<MapPreview>),
+    (mut physics, mut readout): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>),
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let fps = diagnostics
@@ -69,6 +71,9 @@ pub fn ui(
         possess_hud(ctx, &possession);
         modes_hud(ctx, &game, &player);
     }
+    if game.playing() && physics.readout {
+        physics_hud(ctx, &readout);
+    }
     if underwater.0 {
         // Behind everything else egui draws: over the world, under the HUD.
         let painter = ctx.layer_painter(egui::LayerId::background());
@@ -80,7 +85,8 @@ pub fn ui(
     pain(ctx, &combat);
     if game.menu_open {
         let third_person = &mut player.third_person;
-        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person };
+        let (physics, readout) = (&mut *physics, &mut *readout);
+        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person, physics, readout };
         if menu(ctx, s, &mut game, current.as_deref(), &mut preview) {
             exit.write(AppExit::Success);
         }
@@ -110,12 +116,14 @@ pub fn ui(
     Ok(())
 }
 
-/// Everything the menu edits.
+/// Everything the menu edits (and what the Physics page shows).
 struct Settings<'a> {
     maze: &'a mut MazeSettings,
     player: &'a mut PlayerSettings,
     enemies: &'a mut EnemySettings,
     third_person: &'a mut bool,
+    physics: &'a mut PhysicsSettings,
+    readout: &'a mut PhysicsReadout,
 }
 
 /// Red flash when hurt, and word of dying.
@@ -455,6 +463,23 @@ fn hud(
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(help_text()).color(egui::Color32::from_gray(200)).small());
                 }
+            });
+        });
+}
+
+/// What the physics is doing, in the top right corner while playing (if
+/// the Physics page says so).
+fn physics_hud(ctx: &egui::Context, r: &PhysicsReadout) {
+    egui::Area::new(egui::Id::new("physics_hud"))
+        .anchor(egui::Align2::RIGHT_TOP, [-10.0, 10.0])
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            panel_frame().show(ui, |ui| {
+                let text = |t: String| egui::RichText::new(t).color(egui::Color32::from_gray(225)).monospace().small();
+                let t = &r.average;
+                ui.label(text(format!("physics {:.2} ms ({:.1} steps) · slowest {:.2}", t.total, t.steps, r.slowest)));
+                ui.label(text(format!("{} awake · {} asleep · {} touching", r.awake, r.asleep, r.touching)));
             });
         });
 }
@@ -822,7 +847,7 @@ fn controls_page(ui: &mut egui::Ui) {
 
 /// The menu. True if "Quit" was clicked.
 fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: Option<&CurrentWorld>, preview: &mut MapPreview) -> bool {
-    let Settings { maze: s, player: p, enemies: e, third_person } = settings;
+    let Settings { maze: s, player: p, enemies: e, third_person, physics, readout } = settings;
     // As big as fits: pages down the side, the page beside them (scrolling
     // if it's long), the buttons always at the foot.
     // (Sized afresh every frame: egui would keep the size it first had,
@@ -873,6 +898,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                             MenuTab::Weapons => weapons_page(ui, p),
                             MenuTab::Creatures => creatures_page(ui, e),
                             MenuTab::Vehicles => vehicles_page(ui, p),
+                            MenuTab::Physics => physics_page(ui, physics, readout),
                             MenuTab::Camera => camera_page(ui, p, third_person),
                             MenuTab::Sky => sky_page(ui, p),
                             MenuTab::Effects => effects_page(ui, p, &mut game.models),
@@ -882,7 +908,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                 });
             });
             ui.separator();
-            menu_buttons(ui, game, current, p, e)
+            menu_buttons(ui, game, current, (p, e, physics))
         })
         .and_then(|r| r.inner)
         .unwrap_or(false)
@@ -970,7 +996,12 @@ fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&Curr
 /// Generate, resume or quit (true), on any page; on the settings' pages,
 /// put them all back as they were at the start (but for the weapons
 /// carried).
-fn menu_buttons(ui: &mut egui::Ui, game: &mut GameState, current: Option<&CurrentWorld>, p: &mut PlayerSettings, e: &mut EnemySettings) -> bool {
+fn menu_buttons(
+    ui: &mut egui::Ui,
+    game: &mut GameState,
+    current: Option<&CurrentWorld>,
+    (p, e, physics): (&mut PlayerSettings, &mut EnemySettings, &mut PhysicsSettings),
+) -> bool {
     let mut quit = false;
     ui.horizontal(|ui| {
         let generate = ui.add(egui::Button::new(egui::RichText::new("Generate").strong()).min_size([110.0, 28.0].into()));
@@ -992,6 +1023,7 @@ fn menu_buttons(ui: &mut egui::Ui, game: &mut GameState, current: Option<&Curren
                     let (carried, weapon) = (std::mem::take(&mut p.carried), p.weapon);
                     *p = PlayerSettings { carried, weapon, ..default() };
                     *e = EnemySettings::default();
+                    *physics = PhysicsSettings::default();
                 }
             });
         }
@@ -1525,6 +1557,137 @@ fn vehicles_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         )
         .small()
         .weak(),
+    );
+}
+
+/// What the physics is doing (as it was going just before the menu paused
+/// it), and how Rapier does it: sleeping, the solver, sweeping, slowing.
+/// Each setting says what it trades.
+fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReadout) {
+    let t = r.average;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::Grid::new("physics_readout").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            row(ui, "Bodies", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{} awake · {} asleep", r.awake, r.asleep));
+                    if ui.small_button("Wake all").clicked() {
+                        r.rouse = Some(true);
+                    }
+                    if ui.small_button("Put all to sleep").clicked() {
+                        r.rouse = Some(false);
+                    }
+                });
+            });
+            row(ui, "Also", |ui| {
+                note(ui, &format!("{} colliders · {} pairs touching · {} joints", r.colliders, r.touching, r.joints));
+            });
+            row(ui, "A frame", |ui| {
+                note(ui, &format!("{:.2} ms in {:.1} steps · slowest {:.2} ms", t.total, t.steps, r.slowest));
+            });
+            row(ui, "Rapier", |ui| {
+                let stages = format!(
+                    "{:.2} ms: finding pairs {:.2} · contacts {:.2} · solver {:.2} · sweeping {:.2} · sleeping {:.2}",
+                    t.rapier, t.broad, t.narrow, t.solver, t.ccd, t.islands
+                );
+                note(ui, &stages);
+            });
+        });
+        note(
+            ui,
+            "Times are averaged over the last 60 frames of play (the menu pauses it). Bodies are the props and vehicles; \
+             colliders count the world's mesh and its panes of glass too.",
+        );
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut s.readout);
+        ui.label("Show this in a corner while playing");
+    });
+    ui.add_space(6.0);
+    // A slider with a note under it saying what it trades.
+    let tuned = |ui: &mut egui::Ui, label: &str, slider: egui::Slider, trade: &str| {
+        ui.label(label);
+        ui.vertical(|ui| {
+            ui.add(slider);
+            note(ui, trade);
+        });
+        ui.end_row();
+    };
+    ui.label(egui::RichText::new("Sleeping (props)").strong());
+    ui.horizontal(|ui| {
+        switch(ui, &mut s.sleep);
+        ui.label("Props still for a while sleep until something touches them");
+    });
+    egui::Grid::new("physics_sleep").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.add_enabled_ui(s.sleep, |ui| ui.label("Slower than"));
+        ui.add_enabled_ui(s.sleep, |ui| {
+            ui.vertical(|ui| {
+                ui.add(egui::Slider::new(&mut s.sleep_speed, 0.001..=1.0).suffix(" m/s").logarithmic(true));
+                note(ui, "faster: heaps go to sleep sooner, but slow slides and tilts stop where they are");
+            });
+        });
+        ui.end_row();
+        ui.add_enabled_ui(s.sleep, |ui| ui.label("For"));
+        ui.add_enabled_ui(s.sleep, |ui| {
+            ui.vertical(|ui| {
+                ui.add(egui::Slider::new(&mut s.sleep_time, 0.05..=5.0).suffix(" s").logarithmic(true));
+                note(ui, "longer: nothing nods off mid-wobble, but heaps stay awake (and cost) longer");
+            });
+        });
+        ui.end_row();
+    });
+    note(ui, "A heap sleeps only once every piece of it is still: one crate jiggling keeps it all awake.");
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Solver (everything)").strong());
+    egui::Grid::new("physics_solver").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        tuned(ui, "Iterations", egui::Slider::new(&mut s.iterations, 1..=16).text("a step"), "more: steadier stacks and stiffer joints, less sinking; each about as slow as the first");
+        tuned(ui, "Passes", egui::Slider::new(&mut s.passes, 1..=8).text("in each"), "more: contacts and joints worked out more exactly in each iteration, at a cost");
+        tuned(ui, "Settling", egui::Slider::new(&mut s.settle, 0..=8).text("passes"), "takes out the speed pushing apart gave; 0: quicker, but things jump apart");
+        row(ui, "Friction", |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut s.coulomb, false, "Each patch");
+                    ui.selectable_value(&mut s.coulomb, true, "Each point");
+                });
+                note(ui, "each point: truer sliding and turning on what they rest on, slower");
+            });
+        });
+        tuned(ui, "Stiffness", egui::Slider::new(&mut s.stiffness, 1.0..=240.0).suffix(" Hz").text("between bodies").logarithmic(true), "stiffer: less sinking into each other under weight, more jitter");
+        tuned(ui, "", egui::Slider::new(&mut s.world_stiffness, 1.0..=480.0).suffix(" Hz").text("against the world").logarithmic(true), "the same for the ground and walls");
+        tuned(ui, "Damping", egui::Slider::new(&mut s.damping, 0.1..=50.0).logarithmic(true), "more: contacts soak up bounces and settle; less: they spring back");
+        tuned(ui, "Push-out", egui::Slider::new(&mut s.push_out, 0.1..=50.0).suffix(" m/s").text("at most").logarithmic(true), "faster: what's sunk in comes straight out (and may jump); slower: gently");
+        tuned(ui, "Reach", egui::Slider::new(&mut s.reach, 0.001..=0.2).suffix(" m").text("contacts made").logarithmic(true), "further: contacts ready sooner, fewer pass through; more pairs to work out");
+        row(ui, "Reuse", |ui| {
+            ui.horizontal(|ui| {
+                switch(ui, &mut s.reuse);
+                note(ui, "pairs that hardly moved keep last step's contacts: quicker at rest, a little stale");
+            });
+        });
+    });
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Sweeping fast things (continuous collision)").strong());
+    ui.horizontal(|ui| {
+        switch(ui, &mut s.swept);
+        ui.label("Props swept against props and vehicles too, not only the world");
+    });
+    egui::Grid::new("physics_ccd").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        tuned(ui, "Sweeps", egui::Slider::new(&mut s.ccd_steps, 0..=8).text("a step at most"), "more: fast things hitting one thing after another are caught each time; 0: none, even into walls");
+    });
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Slowing down (props)").strong());
+    egui::Grid::new("physics_damping").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        tuned(ui, "Going", egui::Slider::new(&mut s.linear_damping, 0.0..=5.0).suffix(" /s"), "more: they drift less and settle sooner, but fall as if through syrup (at 1, a third of their speed's left after a second)");
+        tuned(ui, "Turning", egui::Slider::new(&mut s.angular_damping, 0.0..=5.0).suffix(" /s"), "more: rolling and spinning die away sooner");
+        row(ui, "", |ui| {
+            if ui.button("Defaults").clicked() {
+                *s = PhysicsSettings { readout: s.readout, ..default() };
+            }
+        });
+    });
+    note(
+        ui,
+        "Vehicles sleep and slow down as Rapier would, their wheels waking them; the solver is theirs too. The step stays \
+         1/60 s: the vehicles are tuned to it.",
     );
 }
 
@@ -2206,12 +2369,18 @@ mod tests {
             for (k, maze) in menu_worlds().into_iter().enumerate().filter(|(k, _)| *k == 0 || tab == MenuTab::World) {
                 let ctx = context_at(scale);
                 let (mut maze, mut p, mut e, mut third) = (maze, PlayerSettings::default(), EnemySettings::default(), false);
+                let mut physics = PhysicsSettings::default();
+                let mut readout = PhysicsReadout::default();
+                (readout.awake, readout.asleep, readout.colliders, readout.touching, readout.joints) = (123_456, 123_456, 1_234_567, 123_456, 12_345);
+                readout.average = crate::physics::Timings { total: 123.45, rapier: 123.45, broad: 12.34, narrow: 12.34, solver: 123.45, ccd: 12.34, islands: 12.34, steps: 4.0 };
+                readout.slowest = 1234.5;
                 let error = "Too big: 3,200,000 cells is more than the 2,000,000 a maze can have, so it wasn't generated".to_string();
                 let mut game = GameState { menu_tab: tab, error: Some(error), ..default() };
                 let mut preview = MapPreview::default();
                 for _ in 0..3 {
                     pass(&ctx, Vec::new(), &mut |ctx| {
-                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, third_person: &mut third };
+                        let (physics, readout) = (&mut physics, &mut readout);
+                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, third_person: &mut third, physics, readout };
                         menu(ctx, s, &mut game, Some(&current), &mut preview);
                     });
                 }

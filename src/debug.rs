@@ -42,9 +42,15 @@
 //!   degrees at that frame, to aim the joint tool at one thing then another); press and hold also take Fire and Right
 //!   (the left and right mouse buttons; Middle is the middle one), wheel
 //!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
+//! * physics: rapier (NAME:VALUE,... the Physics page's settings by their
+//!   names in [`PhysicsSettings`]: sleep, sleep_speed, sleep_time,
+//!   iterations, passes, settle, coulomb, stiffness, world_stiffness,
+//!   damping, push_out, reach, reuse, swept, ccd_steps, linear_damping,
+//!   angular_damping, readout; 1 or 0 for those on or off, e.g.
+//!   rapier=sleep:0,iterations:8)
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open),
 //!   tab (a page of the menu by the start of its name: world, player,
-//!   mobility, weapons, creatures, vehicles, camera, sky, effects,
+//!   mobility, weapons, creatures, vehicles, physics, camera, sky, effects,
 //!   controls; settings is player; all: a page every 20 frames from frame
 //!   80, in that order), page (a page of the spawn menu by the start of its
 //!   name: creatures, wildlife, vehicles, weapons, supplies, props (or
@@ -81,7 +87,7 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
 use crate::combat::{Ammo, Arsenal, Combat, Weapon};
-use crate::props::{self, PropAssets, Props};
+use crate::props::{self, PhysicsReadout, PropAssets, Props};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, EnemySettings, Side, Species};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::energy::PlayerEnergy;
@@ -90,7 +96,7 @@ use crate::javelin::Quiver;
 use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, TerrainStyle};
-use crate::physics::Stuff;
+use crate::physics::{PhysicsSettings, Stuff};
 use crate::pickups::Loot;
 use crate::spawn::{SpawnPage, SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving, Vehicle, VehicleAssets};
@@ -149,7 +155,14 @@ fn apply_preset(
     mut enemy_settings: ResMut<EnemySettings>,
     mut spawn: ResMut<SpawnSettings>,
     mut windows: Query<&mut Window>,
+    mut physics: ResMut<PhysicsSettings>,
 ) {
+    for pair in shot.get("rapier").unwrap_or("").split(',') {
+        let Some((name, value)) = pair.split_once(':') else { continue };
+        if !value.parse().is_ok_and(|v| physics.set(name, v)) {
+            warn!("rapier: no setting {name} to set to {value}");
+        }
+    }
     if shot.get("creatures") == Some("0") {
         enemy_settings.count = [0; Species::COUNT];
     }
@@ -587,7 +600,7 @@ fn shoot(
     current: Option<Res<CurrentWorld>>,
     diagnostics: Res<DiagnosticsStore>,
     (combat, mut arsenal, grip): (Res<Combat>, ResMut<Arsenal>, Res<Grip>),
-    (quiver, energy): (Res<Quiver>, Res<PlayerEnergy>),
+    (quiver, energy, readout): (Res<Quiver>, Res<PlayerEnergy>, Res<PhysicsReadout>),
     settings: Res<PlayerSettings>,
     creature_assets: Option<Res<CreatureAssets>>,
     (cube_assets, vehicle_assets): (Option<Res<PropAssets>>, Option<Res<VehicleAssets>>),
@@ -736,6 +749,7 @@ fn shoot(
         // How wide the spawn menu and the menu are (points), as last shown.
         let mut width = |id: &str| egui.ctx_mut().ok().and_then(|ctx| ctx.memory(|m| m.area_rect(bevy_egui::egui::Id::new(id)))).map(|r| r.width());
         let menus = (width(crate::ui::SPAWN_MENU), width(crate::ui::MENU));
+        let awake = props.physics.awake();
         info!(
             "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
@@ -743,7 +757,8 @@ fn shoot(
              creatures {:?} spawned {:?} \
              driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} props {} joins {} \
              note {:?} error {:?} \
-             frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?}",
+             frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?} \
+             physics awake {} asleep {} {:.2} ms (rapier {:.2}, solver {:.2}) slowest {:.2}",
             shot.frame,
             player.pos,
             player.vel,
@@ -787,6 +802,12 @@ fn shoot(
             player.glider.map(|g| (g.airspeed, g.bank, g.attack)),
             player.rope.map(|r| (r.length, r.taut)),
             menus,
+            awake.0,
+            awake.1,
+            readout.average.total,
+            readout.average.rapier,
+            readout.average.solver,
+            readout.slowest,
         );
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
     }

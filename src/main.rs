@@ -569,6 +569,7 @@ pub enum MenuTab {
     Weapons,
     Creatures,
     Vehicles,
+    Physics,
     Camera,
     Sky,
     Effects,
@@ -576,13 +577,14 @@ pub enum MenuTab {
 }
 
 impl MenuTab {
-    pub const ALL: [MenuTab; 10] = [
+    pub const ALL: [MenuTab; 11] = [
         MenuTab::World,
         MenuTab::Player,
         MenuTab::Mobility,
         MenuTab::Weapons,
         MenuTab::Creatures,
         MenuTab::Vehicles,
+        MenuTab::Physics,
         MenuTab::Camera,
         MenuTab::Sky,
         MenuTab::Effects,
@@ -597,6 +599,7 @@ impl MenuTab {
             MenuTab::Weapons => "Weapons",
             MenuTab::Creatures => "Creatures",
             MenuTab::Vehicles => "Vehicles",
+            MenuTab::Physics => "Physics",
             MenuTab::Camera => "Camera",
             MenuTab::Sky => "Sky and light",
             MenuTab::Effects => "Effects",

@@ -11,8 +11,12 @@
 //! gravity gun ([`crate::gravity`]) carries them about and freezes them in
 //! place (they go pale, like ice). Joints made with the spawn menu's tool
 //! hold them to each other or to the world; ropes and springs show.
+//!
+//! How Rapier simulates is the menu's Physics page's ([`PhysicsSettings`]),
+//! put to the simulation as soon as it changes; and how it's going is kept
+//! for the page to show ([`PhysicsReadout`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use bevy::prelude::*;
@@ -22,11 +26,11 @@ use crate::collision::{CollisionWorld, Obb};
 use crate::effects::EffectGizmos;
 use crate::enemies::{Creature, CreatureSet};
 use crate::gravity::Grip;
-use crate::physics::{self, CHARACTER_MASS, Joint, Mover, PUSH_FORCE, Physics, Shape, Stuff};
+use crate::physics::{self, CHARACTER_MASS, Joint, Mover, PUSH_FORCE, Physics, PhysicsSettings, Shape, Stuff, Timings};
 use crate::player::{GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::sfx::{Sfx, Sound};
 use crate::vehicles::Ride;
-use crate::{CurrentWorld, GameState, MazeEntity};
+use crate::{CurrentWorld, GameState, MazeEntity, MenuTab};
 
 /// A prop whose speed changes by more than this in a frame (m/s) has hit
 /// something hard enough to hear; by more than this, hard enough to hurt it
@@ -165,6 +169,49 @@ impl Props {
     }
 }
 
+/// What the physics is doing, for the menu's Physics page and the readout
+/// in play: how long a frame's steps take, kept up while playing (the menu
+/// pauses it, so the page shows how it was going just before); what's in
+/// it, counted only while it's shown; and what the page asks of it.
+#[derive(Resource, Default)]
+pub struct PhysicsReadout {
+    /// A frame's steps, averaged over the last 60 frames of play, and the
+    /// slowest of them (ms).
+    pub average: Timings,
+    pub slowest: f32,
+    recent: VecDeque<Timings>,
+    /// Props and vehicles awake and asleep; colliders (the world's mesh and
+    /// panes of glass among them), pairs of them touching, joints.
+    pub awake: usize,
+    pub asleep: usize,
+    pub colliders: usize,
+    pub touching: usize,
+    pub joints: usize,
+    /// Asked for from the page: everything woken (true) or put to sleep.
+    pub rouse: Option<bool>,
+}
+
+impl PhysicsReadout {
+    /// A frame's steps, taken into the average.
+    fn record(&mut self, took: Timings) {
+        self.recent.push_back(took);
+        if self.recent.len() > 60 {
+            self.recent.pop_front();
+        }
+        self.average = Timings::mean(self.recent.iter());
+        self.slowest = self.recent.iter().map(|t| t.total).fold(0.0, f32::max);
+    }
+
+    /// What's in `physics` now.
+    fn count(&mut self, physics: &Physics) {
+        let w = &physics.world;
+        (self.awake, self.asleep) = physics.awake();
+        self.colliders = w.colliders.len();
+        self.touching = w.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()).count();
+        self.joints = w.impulse_joints.len();
+    }
+}
+
 /// `tf` (in the world) as seen from the prop at `obb`, for something stuck
 /// to it as its child.
 pub fn local(obb: &Obb, tf: Transform) -> Transform {
@@ -181,6 +228,8 @@ pub struct PropPlugin;
 impl Plugin for PropPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Props>()
+            .init_resource::<PhysicsSettings>()
+            .init_resource::<PhysicsReadout>()
             .add_systems(Startup, load)
             .add_systems(Update, simulate.after(PlayerSet).after(CreatureSet).in_set(PhysicsSet))
             .add_systems(Update, break_props.after(crate::combat::WeaponSet))
@@ -325,6 +374,7 @@ fn simulate(
     (grip, assets): (Res<Grip>, Option<Res<PropAssets>>),
     mut sfx: ResMut<Sfx>,
     mut removed: RemovedComponents<Prop>,
+    (settings, mut readout): (Res<PhysicsSettings>, ResMut<PhysicsReadout>),
 ) {
     let state = &mut *state;
     // A new world: its surfaces (the old props went with the old one), made
@@ -362,6 +412,19 @@ fn simulate(
     }
     let joints = &state.physics.world.impulse_joints;
     state.joins.retain(|j| joints.get(j.handle).is_some());
+    // The Physics page's settings, as soon as they change (the menu's open
+    // then), and what it asks for; what's in the simulation counted while
+    // it's shown.
+    if *settings != *state.physics.settings() {
+        state.physics.configure(&settings);
+    }
+    if let Some(awake) = readout.rouse.take() {
+        state.physics.rouse(awake);
+    }
+    let shown = if game.menu_open { game.menu_tab == MenuTab::Physics } else { settings.readout };
+    if shown {
+        readout.count(&state.physics);
+    }
     if !game.playing() {
         return;
     }
@@ -423,6 +486,7 @@ fn simulate(
         for ride in rides.iter_mut() {
             ride.v.follow(&state.physics);
         }
+        readout.record(state.physics.last);
     }
 
     let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
@@ -645,6 +709,8 @@ mod tests {
         w.insert_resource(Sfx::default());
         w.insert_resource(crate::effects::Effects::default());
         w.insert_resource(crate::effects::Gibs::default());
+        w.insert_resource(PhysicsSettings::default());
+        w.insert_resource(PhysicsReadout::default());
         w.insert_resource(Assets::<Mesh>::default());
         w.insert_resource(PropAssets { looks: Stuff::ALL.iter().map(|_| [Handle::default(), Handle::default()]).collect() });
         w.insert_resource(Props::default());
