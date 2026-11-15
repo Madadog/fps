@@ -1,5 +1,7 @@
-//! Creatures: the enemies scattered through the world, and more of them, or
-//! allies, put down from the spawn menu. Walkers wander from cell to cell
+//! Creatures: the enemies scattered through the world (if the settings
+//! have a new world made with them: [`EnemySettings::generate_enemies`];
+//! the wildlife likewise), and more of them, or allies, put down from the
+//! spawn menu. Walkers wander from cell to cell
 //! until something to go after comes into view, then chase it, through the
 //! maze when they can't see it. Flies buzz about, notice what's near (walls
 //! or no walls) and, with open sky above, float over the walls to get at it.
@@ -627,8 +629,13 @@ pub enum Who {
 
 #[derive(Resource, Clone, Debug, PartialEq)]
 pub struct EnemySettings {
-    /// How many of each [`Species`] a new world has, and how fast each goes
-    /// (m/s; hoppers: how far they leap, as a share).
+    /// Whether a new world has the fighting kinds in it (enemies), and the
+    /// wildlife (neutrals: turtles, sheep, pigeons).
+    pub generate_enemies: bool,
+    pub generate_neutrals: bool,
+    /// How many of each [`Species`] a new world has (if it has its kind at
+    /// all), and how fast each goes (m/s; hoppers: how far they leap, as a
+    /// share).
     pub count: [u32; Species::COUNT],
     pub speed: [f32; Species::COUNT],
     /// How many segments the world's centipedes have.
@@ -652,6 +659,8 @@ pub struct EnemySettings {
 impl Default for EnemySettings {
     fn default() -> Self {
         Self {
+            generate_enemies: false,
+            generate_neutrals: true,
             count: [6, 4, 2, 2, 1, 2, 1, 2, 1, 2, 4, 6],
             speed: [3.0, 4.0, 3.5, 3.5, 2.4, 5.5, 1.2, 1.0, 6.5, 0.6, 1.3, 7.0],
             centipede_length: LENGTH as u32,
@@ -3884,7 +3893,9 @@ fn populate(
     let anywhere: Vec<u32> = (0..current.cell_count() as u32).collect();
     let rng = &mut rng.0;
     let s = &*settings;
-    for species in Species::ALL {
+    // (Only the kinds switched on.)
+    let on = |species: Species| if species.fights() { s.generate_enemies } else { s.generate_neutrals };
+    for species in Species::ALL.into_iter().filter(|s| on(*s)) {
         // Where the flock is, for those that go about in one.
         let flock = if matches!(species, Species::Sheep | Species::Pigeon) { 4 } else { 1 };
         let mut home = 0;
@@ -6435,7 +6446,27 @@ mod tests {
         app
     }
 
-    /// A creature of `species` put down in `app` at `at`.
+    #[test]
+    fn new_worlds_have_enemies_and_wildlife_as_switched() {
+        use bevy::ecs::system::RunSystemOnce;
+        // By default the wildlife and no enemies; switched, either or both.
+        for (enemies, neutrals) in [(false, true), (true, true), (true, false), (false, false)] {
+            let mut app = ragdoll_app(Vec3::new(30.0, HALF + RADIUS, 0.0));
+            let w = app.world_mut();
+            {
+                let mut s = w.resource_mut::<EnemySettings>();
+                if (enemies, neutrals) != (false, true) {
+                    (s.generate_enemies, s.generate_neutrals) = (enemies, neutrals);
+                }
+            }
+            w.run_system_once(populate).unwrap();
+            let mut q = w.query::<&Creature>();
+            let (fighting, wild) = q.iter(w).fold((0, 0), |(f, n), c| if c.brain.species.fights() { (f + 1, n) } else { (f, n + 1) });
+            assert_eq!((fighting > 0, wild > 0), (enemies, neutrals), "{fighting} enemies, {wild} wildlife");
+        }
+    }
+
+    /// A creature of `species` put down in `app` at `at`.    /// A creature of `species` put down in `app` at `at`.
     fn put(app: &mut App, species: Species, at: Vec3) -> Entity {
         let mut rng = Rng::new(9);
         let brain = Brain::new(species, at, 1.0, &mut rng);

@@ -11,7 +11,9 @@
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
 //! * combat: walkers, flies, centipedes, ghosts, brutes, bombers, spitters,
 //!   hoppers, statues, turtles, sheep, pigeons (how many; creatures=0: none
-//!   of any), toughness (how many times as much they take), health (the
+//!   of any; any of these turns enemies on), enemies / neutrals (0|1: a new
+//!   world has the fighting kinds, the wildlife; enemies are off by
+//!   default), toughness (how many times as much they take), health (the
 //!   player's full health), armed (their
 //!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
@@ -169,13 +171,22 @@ fn apply_preset(
             warn!("rapier: no setting {name} to set to {value}");
         }
     }
+    // (Any count given: there are enemies, as many as it says.)
     if shot.get("creatures") == Some("0") {
         enemy_settings.count = [0; Species::COUNT];
+        enemy_settings.generate_enemies = true;
     }
     for species in Species::ALL {
         if let Some(n) = shot.num(&species.plural().to_lowercase()) {
             enemy_settings.count[species as usize] = n as u32;
+            enemy_settings.generate_enemies = true;
         }
+    }
+    if let Some(v) = shot.get("enemies") {
+        enemy_settings.generate_enemies = v != "0";
+    }
+    if let Some(v) = shot.get("neutrals") {
+        enemy_settings.generate_neutrals = v != "0";
     }
     if let Some(n) = shot.num("armed") {
         enemy_settings.armed = n;

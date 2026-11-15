@@ -1459,6 +1459,15 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
 
 /// How many of each creature, and how they go, see and fight.
 fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
+    ui.horizontal(|ui| {
+        switch(ui, &mut e.generate_enemies);
+        ui.label("Generate enemies: a new world has the fighting kinds in it");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut e.generate_neutrals);
+        ui.label("Generate neutrals: a new world has the wildlife (turtles, sheep, pigeons)");
+    });
+    ui.add_space(4.0);
     egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         // How many of each, and how fast it goes.
         for species in Species::ALL {
