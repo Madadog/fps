@@ -1,8 +1,8 @@
 //! Procedural worlds: floating islands, terrain, cities, a megastructure, a
 //! floating course, surf maps, a staircase of blocks in the sky, pillars
-//! hanging over far-off ground, and two for testing the physics on (a field
-//! of towers, a proving ground: [`testbed`]); and the hand-made ones
-//! ([`presets`]).
+//! hanging over far-off ground, a mountain with a path round it, and two for
+//! testing the physics on (a field of towers, a proving ground:
+//! [`testbed`]); and the hand-made ones ([`presets`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph (and some, props to stand on it: [`World::build`]). The graph's nodes play the part a maze's cells do: the
@@ -20,6 +20,7 @@ mod islands;
 mod megastructure;
 pub mod mesh;
 mod metro;
+mod mountain;
 mod noise;
 mod stairs;
 mod surf;
@@ -39,6 +40,7 @@ pub use course::{Barrier, CourseSettings};
 pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
 pub use megastructure::MegaSettings;
 pub use mesh::{MAT_COUNT, Mat, Pane};
+pub use mountain::MountainSettings;
 pub use stairs::{BlockShape, StairPattern, StairSettings};
 pub use surf::SurfSettings;
 pub use terrain::{TerrainSettings, TerrainStyle};
@@ -59,13 +61,14 @@ pub enum Kind {
     Surf,
     Staircase,
     Columns,
+    Mountain,
     /// For testing the physics on.
     Towers,
     Proving,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 11] = [
         Kind::Islands,
         Kind::Terrain,
         Kind::City,
@@ -74,6 +77,7 @@ impl Kind {
         Kind::Surf,
         Kind::Staircase,
         Kind::Columns,
+        Kind::Mountain,
         Kind::Towers,
         Kind::Proving,
     ];
@@ -88,6 +92,7 @@ impl Kind {
             Kind::Surf => "Surf",
             Kind::Staircase => "Staircase",
             Kind::Columns => "Columns",
+            Kind::Mountain => "Mountain",
             Kind::Towers => "Towers",
             Kind::Proving => "Proving ground",
         }
@@ -105,6 +110,7 @@ pub struct ProcSettings {
     pub surf: SurfSettings,
     pub stairs: StairSettings,
     pub columns: ColumnSettings,
+    pub mountain: MountainSettings,
     pub towers: TowerSettings,
     pub proving: ProvingSettings,
     /// Park a vehicle of each kind near the start, where there's room.
@@ -123,6 +129,7 @@ impl Default for ProcSettings {
             surf: SurfSettings::default(),
             stairs: StairSettings::default(),
             columns: ColumnSettings::default(),
+            mountain: MountainSettings::default(),
             towers: TowerSettings::default(),
             proving: ProvingSettings::default(),
             vehicles: true,
@@ -144,6 +151,7 @@ impl ProcSettings {
             Kind::Surf => Kind::Surf.name().to_string(),
             Kind::Staircase => format!("Staircase ({})", self.stairs.pattern.name()),
             Kind::Columns => Kind::Columns.name().to_string(),
+            Kind::Mountain => format!("Mountain ({:.0} m)", self.mountain.height),
             Kind::Towers | Kind::Proving => self.kind.name().to_string(),
         }
     }
@@ -667,6 +675,7 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Surf => surf::generate(&s.surf, seed),
         Kind::Staircase => stairs::generate(&s.stairs, seed),
         Kind::Columns => columns::generate(&s.columns, seed),
+        Kind::Mountain => mountain::generate(&s.mountain, seed),
         Kind::Towers => testbed::towers(&s.towers, seed),
         Kind::Proving => testbed::proving(&s.proving, seed),
     }
@@ -716,6 +725,10 @@ mod tests {
         for (count, gap, shape) in [(40, 1.8, BlockShape::Round), (150, 0.3, BlockShape::Square), (300, 14.0, BlockShape::Hexagon)] {
             let columns = ColumnSettings { count, gap, shape, ..ColumnSettings::default() };
             v.push((format!("columns {count} {gap}"), ProcSettings { kind: Kind::Columns, columns, ..ProcSettings::default() }));
+        }
+        for (height, friendliness) in [(400.0, 1.0), (150.0, 0.0), (900.0, 0.5)] {
+            let mountain = MountainSettings { height, friendliness, ..MountainSettings::default() };
+            v.push((format!("mountain {height} {friendliness}"), ProcSettings { kind: Kind::Mountain, mountain, ..ProcSettings::default() }));
         }
         for heap in [60, 0] {
             let proving = ProvingSettings { heap, ..ProvingSettings::default() };

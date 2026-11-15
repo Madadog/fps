@@ -214,6 +214,7 @@ fn show(
         settings.bypass_change_detection().time_of_day = (settings.time_of_day + hours).rem_euclid(24.0);
     }
     let enclosed = current.settings.enclosed();
+    let sight = current.sight().unwrap_or(0.0);
     let way = sun_way(settings.time_of_day);
     let up = way.y;
     let (day, dusk) = (daylight(up), twilight(up));
@@ -268,7 +269,8 @@ fn show(
             _ => (Vec3::ZERO, 1.05, 1.0, night > 0.01),
         };
         visible.set_if_neq(if shown && on { Visibility::Inherited } else { Visibility::Hidden });
-        let distance = DISTANCE * far;
+        // (Beyond all of a world that's to be seen further.)
+        let distance = DISTANCE.max(sight * 0.9) * far;
         if dir == Vec3::ZERO {
             // The stars turn slowly through the night.
             let turned = Quat::from_rotation_y(settings.time_of_day / 24.0 * TAU + PI);

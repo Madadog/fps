@@ -2318,6 +2318,30 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             );
             ui.end_row();
         }
+        Kind::Mountain => {
+            let m = &mut s.mountain;
+            row(ui, "Height", |ui| {
+                ui.add(egui::Slider::new(&mut m.height, 10.0..=10_000.0).suffix(" m").logarithmic(true));
+            });
+            row(ui, "Steepness", |ui| {
+                ui.add(egui::Slider::new(&mut m.steepness, 0.25..=2.5).text("up for each across (the foot widens as it's gentler)").fixed_decimals(2));
+            });
+            row(ui, "Path", |ui| {
+                ui.add(egui::Slider::new(&mut m.friendliness, 0.0..=1.0).text("rough … friendly").fixed_decimals(2))
+                    .on_hover_text("1: a road 6 m wide climbing 8%, railed, with lay-bys; 0: a metre-wide track of rough steps as steep as can be walked, broken by gaps to jump");
+            });
+            row(ui, "Trees", |ui| {
+                ui.add(egui::Slider::new(&mut m.trees, 0.0..=1.0).text("low down").fixed_decimals(2));
+            });
+            ui.label("");
+            note(
+                ui,
+                "One mountain, its path spiralling from the foot (the start) to the top (the goal). At 10 km it's tens \
+                 of kilometres across and the road about 100 km long. Vehicles are parked at the foot when the path's \
+                 wide enough to drive.",
+            );
+            ui.end_row();
+        }
         Kind::Surf => {
             let f = &mut s.surf;
             row(ui, "Stages", |ui| {

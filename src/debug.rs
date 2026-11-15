@@ -85,7 +85,7 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf|staircase|columns|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|staircase|columns|mountain|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -101,7 +101,9 @@
 //!   columns: pillars (how many), narrowest / widest (m), gap (m, the
 //!   least between them off the way across), vary (m, the tops), depth
 //!   (m, how far down they go), blocks (their shape), ground (m below the
-//!   lowest top); vehicles (0|1: parked near the start)
+//!   lowest top); mountain: height (m), steepness (up for each across),
+//!   friendly (the path, 0 to 1), trees; vehicles (0|1: parked near the
+//!   start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
 //!   opens it), shadows / lampshadows (0|1), lights (the lamps in
@@ -916,6 +918,7 @@ fn apply_preset(
             "surf" => Kind::Surf,
             "staircase" | "stairs" => Kind::Staircase,
             "columns" => Kind::Columns,
+            "mountain" => Kind::Mountain,
             "towers" => Kind::Towers,
             "proving" => Kind::Proving,
             _ => Kind::Islands,
@@ -946,7 +949,7 @@ fn apply_preset(
     let pick = |i: f32, n: usize| i as usize % n;
     let ps = &mut s.procedural;
     let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
-    let (towers, proving, stairs, columns) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs, &mut ps.columns);
+    let (towers, proving, stairs, columns, mountain) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs, &mut ps.columns, &mut ps.mountain);
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
@@ -969,11 +972,15 @@ fn apply_preset(
             "height" => {
                 ter.height = v;
                 isl.height = v;
+                mountain.height = v;
             }
+            "steepness" => mountain.steepness = v,
+            "friendly" => mountain.friendliness = v,
             "water" => ter.water = v,
             "trees" => {
                 ter.trees = v;
                 isl.trees = v;
+                mountain.trees = v;
             }
             "extent" => {
                 ter.size = v;

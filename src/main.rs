@@ -1,9 +1,9 @@
 //! Maze generator on tilings of regular polygons (2D) and honeycombs of
 //! polyhedra (3D), plus procedural worlds (floating islands, terrain,
 //! cities, a megastructure, a floating course, surf maps, a staircase of
-//! blocks, pillars in the air, and towers and a proving ground to test the
-//! physics on) and two hand-made ones (a valley with two bases, a city),
-//! explored in first or third person.
+//! blocks, pillars in the air, a mountain, and towers and a proving ground
+//! to test the physics on) and two hand-made ones (a valley with two bases,
+//! a city), explored in first or third person.
 
 mod bow;
 mod build;
@@ -1013,6 +1013,15 @@ impl CurrentWorld {
         }
     }
 
+    /// How far the world's to be seen, if it says (out to where the fog
+    /// hides everything: [`update_fog`]).
+    pub fn sight(&self) -> Option<f32> {
+        match &self.level {
+            Level::Procedural(w) => w.sight,
+            _ => None,
+        }
+    }
+
     /// Below this height the player has fallen off the world.
     pub fn fall_limit(&self) -> f32 {
         match &self.level {
@@ -1205,7 +1214,7 @@ fn setup(
                 near: 0.03,
                 // Only used for culling (the projection has no far plane);
                 // procedural worlds can be a few kilometres across.
-                far: 6000.0,
+                far: FAR,
                 ..default()
             }),
             DistanceFog::default(),
@@ -1556,13 +1565,22 @@ fn pause_on_focus_loss(mut focus: MessageReader<WindowFocused>, mut game: ResMut
     }
 }
 
-fn apply_fov(settings: Res<PlayerSettings>, mut cameras: Query<&mut Projection, With<MainCamera>>) {
-    if !settings.is_changed() {
+/// How far the camera sees (m), unless a world's to be seen further.
+const FAR: f32 = 6000.0;
+
+fn apply_fov(settings: Res<PlayerSettings>, current: Option<Res<CurrentWorld>>, mut cameras: Query<&mut Projection, With<MainCamera>>) {
+    let new_world = current.as_ref().is_some_and(|c| c.is_changed());
+    if !settings.is_changed() && !new_world {
         return;
     }
+    // (Out past the fog, however far the world's to be seen.)
+    let far = current.and_then(|c| c.sight()).map_or(FAR, |s| (s * 1.15).max(FAR));
     for mut projection in &mut cameras {
         if let Projection::Perspective(p) = projection.as_mut() {
             p.fov = settings.fov.to_radians();
+            if p.far != far {
+                p.far = far;
+            }
         }
     }
 }
@@ -1598,7 +1616,7 @@ fn update_fog(
     let (start, end) = match &current.level {
         _ if current.settings.enclosed() => (10.0, 60.0),
         // (As far as the world says it's to be seen.)
-        Level::Procedural(w) if let Some(sight) = w.sight => (50.0f32.min(sight * 0.2), sight),
+        Level::Procedural(w) if let Some(sight) = w.sight => (sight * 0.25, sight),
         _ => (50.0, ((hi - lo).length() * 1.5).max(220.0)),
     };
     let camera = cameras.iter().next().map_or(eye, |t| t.translation);
