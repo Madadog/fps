@@ -11,7 +11,6 @@
 //! get in.
 
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 use rapier3d::prelude::RigidBodyHandle;
 
 use crate::collision::CollisionWorld;
@@ -235,7 +234,7 @@ fn on_sight(world: &mut CollisionWorld, player: &Player, size: f32) -> Vec3 {
 #[allow(clippy::too_many_arguments)]
 fn carry(
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     game: Res<GameState>,
     mut settings: ResMut<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -252,7 +251,7 @@ fn carry(
         return;
     }
     let (_, dir) = player.sight();
-    let aiming = game.aiming() && cursor.grab_mode != CursorGrabMode::None;
+    let aiming = game.aiming() && captured.0;
     let click = mouse.pressed(MouseButton::Left);
     let throw = aiming && click && hands.armed;
     hands.armed |= aiming && !click;

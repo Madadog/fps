@@ -279,6 +279,12 @@ impl Ragdolls {
         c.map_or(Vec::new(), |c| c.pieces.iter().map(|p| (p.entity, p.part)).collect())
     }
 
+    /// The root body of the ragdoll laid last that's still lying (none:
+    /// none is).
+    pub fn newest(&self) -> Option<RigidBodyHandle> {
+        self.corpses.iter().rev().find_map(|c| c.bodies.first().copied())
+    }
+
     /// The root body of whoever's lying limp as `owner` (none: they aren't).
     pub fn root_of(&self, owner: Owner) -> Option<RigidBodyHandle> {
         self.corpses.iter().find(|c| c.owner == Some(owner) && c.rising.is_none()).and_then(|c| c.bodies.first().copied())

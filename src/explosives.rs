@@ -8,7 +8,6 @@
 //! little) sends you over a wall.
 
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::{CollisionWorld, closest_segment_box, closest_segments};
 use crate::combat::{Arsenal, Combat, Weapon};
@@ -157,7 +156,7 @@ fn placed(pos: Vec3, vel: Vec3, tumble: f32) -> Transform {
 pub fn wield(
     mut commands: Commands,
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -171,7 +170,7 @@ pub fn wield(
     if !matches!(weapon, Weapon::Rocket | Weapon::Grenade) {
         return;
     }
-    let held = mouse.pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
+    let held = mouse.pressed(MouseButton::Left) && captured.0;
     if !combat.trigger(game.aiming(), held) {
         return;
     }

@@ -1,11 +1,31 @@
 //! Scripted screenshots for checking the renderer and controller.
 //!
 //! Only active when `MAZE_SCREENSHOT=<file.png>` is set: the app skips the
-//! menu, applies `MAZE_PRESET`, saves a screenshot after a moment and exits.
-//! Time advances a fixed 1/60 s per frame, so runs are deterministic.
+//! menu, applies `MAZE_PRESET`, saves a screenshot after a moment and exits
+//! once every picture's saved. Time advances a fixed 1/60 s per frame, so
+//! runs are deterministic.
+//!
+//! No window opens: the main view (the HUD and menus on it) is drawn into a
+//! 1920×1080 image, frames 1/60 s apart, and the pictures are saved from
+//! that. `window=1` shows a window that size instead, not taking focus as it
+//! opens where the desktop allows (Wayland doesn't). Either way nothing from
+//! the desk gets in: the real keyboard, mouse, buttons and wheel are dropped
+//! before anything reads them (only `hold`, `press`, `turn`, `wheel`, `face`
+//! and `track` move things), the cursor is never taken, and the run is
+//! silent unless `sound=1`.
 //!
 //! `MAZE_PRESET` is a space-separated list of `key=value`, e.g.
 //! `dim=3 shape=3 size=4x3x4 orient=2 view=outside mode=fly walk=1.5 yaw=90`.
+//!
+//! Where a point is asked for (`eye`, `look`, `face`, `track`, `cam.`), it's
+//! `x,y,z` or a name: `player`, `start`, `goal`, `vehicle` (the one being
+//! driven), `a1`, `a2`... (what `ahead` put down, by its place in the list)
+//! or a name given it there with the extra `as=NAME`, `nearest:KIND` (the
+//! nearest living creature of that kind to the player), `corpse` (the
+//! ragdoll laid last), `held` (what the gravity gun or the hands hold); or
+//! `THING+dx,dy,dz` (a thing's place moved along the world's axes) or
+//! `THING^right,up,back` (moved in the thing's own frame). A name that finds
+//! nothing is said so in the log once, and what used it stays as it was.
 //!
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
@@ -27,8 +47,9 @@
 //!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), e.g. walker:5,fly:3,cube:4,
-//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7; any creature by the
-//!   start of its name; extras: ally, none,
+//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7:as=car; any
+//!   creature by the start of its name; extras: as=NAME (a name for it),
+//!   ally, none,
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, by any start of the name) stand
 //!   side on, or facing away with the extra `ahead`, worn down to a share of
@@ -80,20 +101,45 @@
 //!   knocked hard go limp), hitboxes / nav (0|1: drawn over the world, see
 //!   `crate::overlay`), view
 //!   (inside|outside|top|goal), eye /
-//!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
-//!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
+//!   look (points: noclip camera position and target), yaw / pitch (degrees,
+//!   added to the view), face (TARGET@FRAME,...: the view turned to a point
+//!   at that frame, e.g. face=a1@100,0,2,40@160), track (TARGET@FROM-TO,...:
+//!   kept turned to it over those frames), walk (seconds of holding W), press (KEY@FRAME,...
 //!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/Y/Space/Esc/F5, 0-9, -, =
 //!   and Backspace; R reloads, F5 makes a new world), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
 //!   screenshot frame, or frames a,b,c: one picture each, named file_N.png),
-//!   novsync (1 = uncapped frame rate), menu (1 = keep the menu open)
+//!   novsync (1 = frames as fast as they come; offscreen, what's drawn may
+//!   not be ready in time), menu (1 = keep the menu open), window (1 = a
+//!   window, see above), sound (1 = heard); cam.NAME=FROM>TARGET (up to
+//!   four: a camera at the point FROM, riding with a thing if it's one,
+//!   looking at the point TARGET; at each picture's frame it saves its own,
+//!   file_NAME_N.png, or file_NAME.png with one frame; it sees what a
+//!   bystander would: the player's body even in first person, not the
+//!   weapon in front of the eye, nor the HUD). The log line `screenshot N:`
+//!   ends with the files written.
 
+use std::collections::{HashMap, HashSet};
+
+use bevy::app::PluginGroupBuilder;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::RenderTarget;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::ecs::message::Messages;
+use bevy::ecs::system::SystemParam;
+use bevy::input::InputSystems;
+use bevy::input::gestures::{DoubleTapGesture, PanGesture, PinchGesture, RotationGesture};
+use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
+use bevy::input::touch::TouchInput;
+use bevy::light::ShadowFilteringMethod;
 use bevy::prelude::*;
+use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::transform::TransformSystems;
+use bevy::window::{CursorMoved, ExitCondition, Ime, WindowEvent, WindowFocused, WindowResolution};
 
 use crate::combat::{Ammo, Arsenal, Combat, Weapon};
 use crate::props::{self, PhysicsReadout, PropAssets, Props};
@@ -109,9 +155,76 @@ use crate::physics::{PhysicsSettings, Stuff};
 use crate::pickups::Loot;
 use crate::spawn::{SpawnPage, SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving, Vehicle, VehicleAssets};
-use crate::{Category, CurrentWorld, GameState, MazeSettings, MenuTab, PlayerSettings};
+use crate::models::{Avatar, BODY_LAYER, FIRST_LAYER, Onlookers};
+use crate::{Category, CurrentWorld, GameState, MainCamera, MazeSettings, MenuTab, PlayerSettings};
 
 pub struct DebugPlugin;
+
+/// How big the main view's pictures are (px), and the onlooking cameras'.
+const VIEW: (u32, u32) = (1920, 1080);
+const ONLOOKER: (u32, u32) = (1280, 720);
+/// How many onlooking cameras there may be.
+const CAMERAS: usize = 4;
+
+/// A scripted run, as the environment asks for one (`MAZE_SCREENSHOT`, and
+/// `MAZE_PRESET`'s keys).
+#[derive(Clone)]
+pub struct Run {
+    path: String,
+    preset: Vec<(String, String)>,
+}
+
+impl Run {
+    pub fn from_env() -> Option<Run> {
+        let path = std::env::var("MAZE_SCREENSHOT").ok()?;
+        let preset = std::env::var("MAZE_PRESET").unwrap_or_default();
+        Some(Run { path, preset: parse_preset(&preset) })
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.preset.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// Shown in a window (`window=1`), not drawn offscreen.
+    pub fn windowed(&self) -> bool {
+        self.get("window") == Some("1")
+    }
+
+    /// Heard (`sound=1`); else silent.
+    pub fn sound(&self) -> bool {
+        self.get("sound") == Some("1")
+    }
+
+    /// The default plugins as the run needs them: no window at all (nothing
+    /// to show it in, nothing coming from the desk), or with `window=1` one
+    /// the size of the pictures, not taking focus as it opens (where the
+    /// desktop lets it: Wayland doesn't).
+    pub fn plugins(&self, plugins: PluginGroupBuilder) -> PluginGroupBuilder {
+        if self.windowed() {
+            let resolution = WindowResolution::new(VIEW.0, VIEW.1).with_scale_factor_override(1.0);
+            let window = Window { title: "Polyhedral maze (scripted)".into(), resolution, focused: false, ..default() };
+            plugins.set(WindowPlugin { primary_window: Some(window), ..default() })
+        } else {
+            // (Frames 1/60 s apart, as a window's are; with `novsync=1`, as
+            // fast as they come. The simulation's time goes by 1/60 s a
+            // frame either way, but loading and readying what's drawn takes
+            // the time it takes.)
+            let windowless = WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, close_when_requested: false, ..default() };
+            let wait = if self.get("novsync") == Some("1") { 0.0 } else { 1.0 / 60.0 };
+            let run = bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::from_secs_f64(wait));
+            plugins.disable::<bevy::winit::WinitPlugin>().set(windowless).add(run)
+        }
+    }
+}
+
+/// `MAZE_PRESET`'s keys and values (space-separated `key=value`s).
+fn parse_preset(preset: &str) -> Vec<(String, String)> {
+    preset.split_whitespace().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect()
+}
+
+/// There's a scripted run going (see [`crate::sync_cursor`]).
+#[derive(Resource)]
+pub struct Scripted;
 
 #[derive(Resource)]
 struct Shot {
@@ -122,9 +235,29 @@ struct Shot {
     /// Whether the menu is open: as the preset says, then as Esc presses
     /// toggle it (losing focus doesn't).
     menu: bool,
+    /// What the main view's drawn into, with no window.
+    view: Option<Handle<Image>>,
+    /// Names for things (see [`Spot`]): those put in front by `ahead`, by
+    /// place (a1, a2...) and by name (as=NAME).
+    named: HashMap<String, Entity>,
+    /// Names that found nothing when last looked for (so it's said once).
+    lost: HashSet<String>,
+    /// Where `face` and `track` turn the view, and when.
+    face: Vec<(Spot, u32)>,
+    track: Vec<(Spot, u32, u32)>,
+    /// Pictures asked for and saved so far (the run ends once they're all
+    /// saved: frames can come faster than they're read back).
+    asked: usize,
+    saved: usize,
 }
 
 impl Shot {
+    fn new(run: Run) -> Shot {
+        let (face, track) = (faces(run.get("face").unwrap_or("")), tracks(run.get("track").unwrap_or("")));
+        let (named, lost) = (HashMap::new(), HashSet::new());
+        Shot { path: run.path, preset: run.preset, frame: 0, walk_frames: 0, menu: false, view: None, named, lost, face, track, asked: 0, saved: 0 }
+    }
+
     fn get(&self, key: &str) -> Option<&str> {
         self.preset.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
@@ -132,25 +265,408 @@ impl Shot {
     fn num(&self, key: &str) -> Option<f32> {
         self.get(key).and_then(|v| v.parse().ok())
     }
+
+    /// The frames pictures are taken at.
+    fn frames(&self) -> Vec<u32> {
+        match self.get("at") {
+            Some(at) => at.split(',').filter_map(|f| f.parse().ok()).collect(),
+            None => vec![self.num("wait").unwrap_or(90.0) as u32 + (self.num("walk").unwrap_or(0.0) * 60.0) as u32],
+        }
+    }
+
+    /// Where something's found (see [`Things::find`]), said once if it
+    /// isn't (until it's found again).
+    fn find(&mut self, things: &Things, player: &Player, spot: &Spot) -> Option<(Vec3, Quat)> {
+        let found = things.place(player, &self.named, spot);
+        let name = spot.name().unwrap_or_default().to_string();
+        match found {
+            Some(_) => {
+                self.lost.remove(&name);
+            }
+            // (What `ahead` puts down is there from the second frame.)
+            None if self.frame < 2 => {}
+            None => {
+                if self.lost.insert(name.clone()) {
+                    info!("harness: nothing called `{name}` at frame {}; what looks for it stays as it was", self.frame);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// A point given in the preset: `x,y,z`; a thing by name (see
+/// [`Things::find`]); or a thing's place moved by `THING+dx,dy,dz` (along
+/// the world's axes) or `THING^right,up,back` (in the thing's own frame).
+#[derive(Clone, Debug, PartialEq)]
+enum Spot {
+    At(Vec3),
+    Thing(String),
+    Near(String, Vec3),
+    Riding(String, Vec3),
+}
+
+impl Spot {
+    fn parse(text: &str) -> Option<Spot> {
+        if let Some((name, off)) = text.split_once('+') {
+            return Some(Spot::Near(name.to_string(), vec3(off)?));
+        }
+        if let Some((name, off)) = text.split_once('^') {
+            return Some(Spot::Riding(name.to_string(), vec3(off)?));
+        }
+        match vec3(text) {
+            Some(p) => Some(Spot::At(p)),
+            None if !text.is_empty() && !text.contains(',') => Some(Spot::Thing(text.to_string())),
+            None => None,
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Spot::At(_) => None,
+            Spot::Thing(n) | Spot::Near(n, _) | Spot::Riding(n, _) => Some(n),
+        }
+    }
+}
+
+/// `x,y,z`.
+fn vec3(text: &str) -> Option<Vec3> {
+    let v: Vec<f32> = text.split(',').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+}
+
+/// A comma-separated list of `WHAT@WHEN` cut into its items (a point's own
+/// commas, `x,y,z@100`, kept in its item).
+fn items(list: &str) -> Vec<(String, String)> {
+    let (mut out, mut part) = (Vec::new(), String::new());
+    for piece in list.split(',') {
+        if !part.is_empty() {
+            part.push(',');
+        }
+        part.push_str(piece);
+        if let Some((what, when)) = part.rsplit_once('@') {
+            out.push((what.to_string(), when.to_string()));
+            part.clear();
+        }
+    }
+    out
+}
+
+/// `face=TARGET@FRAME,...`: where to turn the view, and when.
+fn faces(list: &str) -> Vec<(Spot, u32)> {
+    items(list).into_iter().filter_map(|(what, when)| Some((Spot::parse(&what)?, when.parse().ok()?))).collect()
+}
+
+/// `track=TARGET@FROM-TO,...`: what to keep the view turned to, and over
+/// which frames.
+fn tracks(list: &str) -> Vec<(Spot, u32, u32)> {
+    let span = |when: &str| {
+        let (from, to) = when.split_once('-')?;
+        Some((from.parse().ok()?, to.parse().ok()?))
+    };
+    items(list).into_iter().filter_map(|(what, when)| Some((Spot::parse(&what)?, span(&when)?))).map(|(s, (a, b))| (s, a, b)).collect()
+}
+
+/// `cam.NAME=FROM>TARGET`s: each onlooking camera's name, where it is and
+/// what it looks at.
+fn cameras(preset: &[(String, String)]) -> Vec<(String, Spot, Spot)> {
+    let cam = |(key, value): &(String, String)| {
+        let name = key.strip_prefix("cam.")?;
+        let (from, to) = value.split_once('>')?;
+        Some((name.to_string(), Spot::parse(from)?, Spot::parse(to)?))
+    };
+    preset.iter().filter_map(cam).take(CAMERAS).collect()
+}
+
+/// What the names in a preset find (see [`Things::find`]).
+#[derive(SystemParam)]
+struct Things<'w, 's> {
+    current: Option<Res<'w, CurrentWorld>>,
+    driving: Res<'w, Driving>,
+    grip: Res<'w, Grip>,
+    hands: Res<'w, crate::hands::Hands>,
+    ragdolls: Res<'w, crate::ragdoll::Ragdolls>,
+    props: Res<'w, Props>,
+    creatures: Query<'w, 's, (Entity, &'static Creature)>,
+    places: Query<'w, 's, &'static Transform, Without<Camera>>,
+}
+
+impl Things<'_, '_> {
+    /// Where `name` is and which way it's turned: `player`, `start`, `goal`,
+    /// `vehicle` (the one driven), what `ahead` put in front (`a1`, `a2`...,
+    /// or as it was named with `as=`), `nearest:KIND` (the living creature
+    /// of that kind nearest the player), `corpse` (the ragdoll laid last),
+    /// `held` (what the gravity gun or the hands hold).
+    fn find(&self, player: &Player, named: &HashMap<String, Entity>, name: &str) -> Option<(Vec3, Quat)> {
+        let level = |q: f32| Quat::from_rotation_y(q);
+        let entity = |e: Entity| match self.creatures.get(e) {
+            Ok((_, c)) => c.brain.alive().then(|| (c.brain.body.pos, level(c.brain.body.yaw))),
+            Err(_) => self.places.get(e).ok().map(|t| (t.translation, t.rotation)),
+        };
+        match name {
+            "player" => Some((player.pos, level(player.yaw))),
+            "start" => self.current.as_ref().map(|c| (c.cell_eye(c.start()), level(0.0))),
+            "goal" => self.current.as_ref().map(|c| (c.goal_position(), level(0.0))),
+            "vehicle" => self.driving.vehicle.and_then(entity),
+            "corpse" => self.ragdolls.newest().and_then(|b| self.props.physics.pose(b)),
+            "held" => {
+                let hands = self.hands.held.map(|h| match h {
+                    crate::hands::Lifted::Prop(e) | crate::hands::Lifted::Creature(e) => e,
+                });
+                self.grip.held().or(hands).and_then(entity)
+            }
+            _ => match name.strip_prefix("nearest:") {
+                Some(kind) => {
+                    let species = Species::named(kind)?;
+                    let near = self.creatures.iter().filter(|(_, c)| c.brain.alive() && c.brain.species == species);
+                    let c = near.min_by(|a, b| a.1.brain.body.pos.distance_squared(player.pos).total_cmp(&b.1.brain.body.pos.distance_squared(player.pos)))?;
+                    Some((c.1.brain.body.pos, level(c.1.brain.body.yaw)))
+                }
+                None => named.get(name).copied().and_then(entity),
+            },
+        }
+    }
+
+    /// Where `spot` is, and which way what it's on is turned.
+    fn place(&self, player: &Player, named: &HashMap<String, Entity>, spot: &Spot) -> Option<(Vec3, Quat)> {
+        match spot {
+            Spot::At(p) => Some((*p, Quat::IDENTITY)),
+            Spot::Thing(name) => self.find(player, named, name),
+            Spot::Near(name, off) => self.find(player, named, name).map(|(p, q)| (p + *off, q)),
+            Spot::Riding(name, off) => self.find(player, named, name).map(|(p, q)| (p + q * Vec3::new(off.x, off.y, off.z), q)),
+        }
+    }
+}
+
+/// An onlooking camera (`cam.NAME=FROM>TARGET`): its name, where it is and
+/// what it looks at, and the picture it draws.
+#[derive(Component)]
+struct Onlooker {
+    name: String,
+    from: Spot,
+    to: Spot,
+    image: Handle<Image>,
 }
 
 impl Plugin for DebugPlugin {
     fn build(&self, app: &mut App) {
-        let Ok(path) = std::env::var("MAZE_SCREENSHOT") else { return };
-        let preset = std::env::var("MAZE_PRESET")
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
-            .collect();
+        let Some(run) = Run::from_env() else { return };
+        let shot = Shot::new(run);
         // Fixed 1/60 s steps so scripted runs behave the same at any frame rate.
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(
             1.0 / 60.0,
         )))
-        .insert_resource(Shot { path, preset, frame: 0, walk_frames: 0, menu: false })
+        .insert_resource(shot)
+            .insert_resource(Scripted)
+            // (The HUD on the main camera, not on whichever camera's found
+            // first: see `stage`.)
+            .insert_resource(bevy_egui::EguiGlobalSettings { auto_create_primary_context: false, ..default() })
             .add_systems(Startup, apply_preset)
-            // Keys go down as real ones would, before anything looks at them.
-            .add_systems(PreUpdate, hold_keys.after(bevy::input::InputSystems))
-            .add_systems(Update, shoot.after(PlayerSet));
+            .add_systems(PostStartup, stage)
+            // Nothing from the desk gets in; the script's keys go down as
+            // real ones would, before anything looks at them.
+            .add_systems(PreUpdate, (deaf.before(InputSystems), hold_keys.after(InputSystems)))
+            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet)))
+            .add_systems(PostUpdate, (layers, onlook).chain().before(TransformSystems::Propagate));
+    }
+}
+
+/// An image `size` big to draw a view into (and read back).
+fn canvas(images: &mut Assets<Image>, size: (u32, u32)) -> Handle<Image> {
+    let mut image = Image::new_target_texture(size.0, size.1, TextureFormat::Rgba8UnormSrgb, None);
+    image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    images.add(image)
+}
+
+/// With no window, the main view drawn into an image instead; the
+/// onlooking cameras set up, each drawing its own.
+fn stage(
+    mut commands: Commands,
+    mut shot: ResMut<Shot>,
+    mut images: ResMut<Assets<Image>>,
+    mut onlookers: ResMut<Onlookers>,
+    windows: Query<(), With<Window>>,
+    main: Single<(Entity, &Projection), With<MainCamera>>,
+) {
+    let (camera, projection) = *main;
+    commands.entity(camera).insert(bevy_egui::PrimaryEguiContext);
+    if windows.is_empty() {
+        let view = canvas(&mut images, VIEW);
+        commands.entity(camera).insert(RenderTarget::Image(view.clone().into()));
+        shot.view = Some(view);
+    }
+    let far = match projection {
+        Projection::Perspective(p) => p.far,
+        _ => 6000.0,
+    };
+    let cams = cameras(&shot.preset);
+    onlookers.any = !cams.is_empty();
+    if onlookers.any {
+        commands.entity(camera).insert(RenderLayers::from_layers(&[0, FIRST_LAYER]));
+    }
+    for (k, (name, from, to)) in cams.into_iter().enumerate() {
+        let image = canvas(&mut images, ONLOOKER);
+        let projection = Projection::Perspective(PerspectiveProjection { fov: 70f32.to_radians(), near: 0.05, far, ..default() });
+        commands.spawn((
+            Camera3d::default(),
+            Camera { order: 1 + k as isize, ..default() },
+            RenderTarget::Image(image.clone().into()),
+            projection,
+            DistanceFog::default(),
+            RenderLayers::from_layers(&[0, BODY_LAYER]),
+            Transform::default(),
+            Onlooker { name, from, to, image },
+        ));
+    }
+}
+
+/// Nothing from the desk gets in: keys, the mouse (moving, its buttons and
+/// wheel), touches and the window's own events are dropped before anything
+/// reads them, so only the script's keys, buttons, wheel and turns count.
+#[allow(clippy::type_complexity)]
+fn deaf(
+    (keys, focus, buttons, motion, wheel): (
+        Option<ResMut<Messages<KeyboardInput>>>,
+        Option<ResMut<Messages<KeyboardFocusLost>>>,
+        Option<ResMut<Messages<MouseButtonInput>>>,
+        Option<ResMut<Messages<MouseMotion>>>,
+        Option<ResMut<Messages<MouseWheel>>>,
+    ),
+    (moved, window, focused, ime, touch): (
+        Option<ResMut<Messages<CursorMoved>>>,
+        Option<ResMut<Messages<WindowEvent>>>,
+        Option<ResMut<Messages<WindowFocused>>>,
+        Option<ResMut<Messages<Ime>>>,
+        Option<ResMut<Messages<TouchInput>>>,
+    ),
+    (pinch, rotation, tap, pan): (
+        Option<ResMut<Messages<PinchGesture>>>,
+        Option<ResMut<Messages<RotationGesture>>>,
+        Option<ResMut<Messages<DoubleTapGesture>>>,
+        Option<ResMut<Messages<PanGesture>>>,
+    ),
+) {
+    fn clear<M: Message>(messages: Option<ResMut<Messages<M>>>) {
+        if let Some(mut m) = messages.filter(|m| !m.is_empty()) {
+            m.clear();
+        }
+    }
+    clear(keys);
+    clear(focus);
+    clear(buttons);
+    clear(motion);
+    clear(wheel);
+    clear(moved);
+    clear(window);
+    clear(focused);
+    clear(ime);
+    clear(touch);
+    clear(pinch);
+    clear(rotation);
+    clear(tap);
+    clear(pan);
+}
+
+/// The view the run starts with, once the world's there (frame 2): as
+/// `view` says, from `eye` looking at `look` (points, or things by name),
+/// turned by `yaw` and `pitch`. Then `face=` and `track=`: the view turned
+/// to a thing or a point.
+fn face(mut shot: ResMut<Shot>, mut player: ResMut<Player>, things: Things) {
+    let frame = shot.frame + 1;
+    if frame == 2
+        && let Some(current) = &things.current
+    {
+        let (lo, hi) = current.bounds();
+        let centre = (lo + hi) / 2.0;
+        let extent = hi - lo;
+        match shot.get("view") {
+            Some("outside") => {
+                player.set_mode(MoveMode::Noclip);
+                player.pos = hi + extent * Vec3::new(0.35, 0.6, 0.35) + Vec3::splat(4.0);
+                look_at(&mut player, centre);
+            }
+            Some("goal") => {
+                let eye = current.cell_eye(current.goal());
+                player.place(eye, Vec3::NEG_Z);
+            }
+            Some("top") => {
+                player.set_mode(MoveMode::Noclip);
+                player.pos = centre + Vec3::Y * (extent.x.max(extent.z) * 0.75 + extent.y);
+                player.yaw = 0.0;
+                player.pitch = -1.5;
+            }
+            _ => {}
+        }
+        let spot = |shot: &Shot, key: &str| shot.get(key).and_then(Spot::parse);
+        if let Some(eye) = spot(&shot, "eye").and_then(|s| shot.find(&things, &player, &s)) {
+            player.set_mode(MoveMode::Noclip);
+            player.pos = eye.0;
+        }
+        if let Some(target) = spot(&shot, "look").and_then(|s| shot.find(&things, &player, &s)) {
+            look_at(&mut player, target.0);
+        }
+        player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
+        player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
+    }
+    let wanted: Vec<Spot> = shot.face.iter().filter(|(_, f)| *f == frame).map(|(s, _)| s.clone()).chain(shot.track.iter().filter(|(_, a, b)| (*a..=*b).contains(&frame)).map(|(s, ..)| s.clone())).collect();
+    for spot in wanted {
+        if let Some((at, _)) = shot.find(&things, &player, &spot) {
+            look_at(&mut player, at);
+        }
+    }
+}
+
+/// While there are onlookers: the player's body on its own layer (seen by
+/// them, and by the main camera only when it's to be seen from it), what's
+/// hung in front of the main camera's eye on another (seen by it alone).
+fn layers(
+    mut commands: Commands,
+    onlookers: Res<Onlookers>,
+    fresh: Query<Entity, (Added<Mesh3d>, Without<RenderLayers>)>,
+    parents: Query<&ChildOf>,
+    bodies: Query<(), With<Avatar>>,
+    mut main: Query<&mut RenderLayers, (With<MainCamera>, Without<Mesh3d>)>,
+) {
+    if !onlookers.any {
+        return;
+    }
+    for e in &fresh {
+        let mut up = parents.iter_ancestors(e);
+        if let Some(top) = up.find(|a| bodies.contains(*a) || main.contains(*a)) {
+            commands.entity(e).insert(RenderLayers::layer(if bodies.contains(top) { BODY_LAYER } else { FIRST_LAYER }));
+        }
+    }
+    let wanted = if onlookers.main_sees { RenderLayers::from_layers(&[0, FIRST_LAYER, BODY_LAYER]) } else { RenderLayers::from_layers(&[0, FIRST_LAYER]) };
+    for mut l in &mut main {
+        if *l != wanted {
+            *l = wanted.clone();
+        }
+    }
+}
+
+/// The onlooking cameras put where they're asked to be, looking at what
+/// they're asked to (as they were, if a name finds nothing), seeing the
+/// fog and shadows as the main view does.
+#[allow(clippy::type_complexity)]
+fn onlook(
+    mut shot: ResMut<Shot>,
+    player: Res<Player>,
+    things: Things,
+    main: Single<(&DistanceFog, Option<&ShadowFilteringMethod>), (With<MainCamera>, Without<Onlooker>)>,
+    mut cams: Query<(Entity, &Onlooker, &mut Transform, &mut DistanceFog), (With<Camera>, Without<MainCamera>)>,
+    mut commands: Commands,
+) {
+    let (fog, filter) = *main;
+    for (e, cam, mut tf, mut own) in &mut cams {
+        if let (Some((from, _)), Some((to, _))) = (shot.find(&things, &player, &cam.from), shot.find(&things, &player, &cam.to))
+            && from.distance(to) > 1e-3
+        {
+            *tf = Transform::from_translation(from).looking_at(to, Vec3::Y);
+        }
+        *own = fog.clone();
+        if let Some(filter) = filter {
+            commands.entity(e).insert(*filter);
+        }
     }
 }
 
@@ -607,6 +1123,15 @@ fn hold_keys(
     shot.menu ^= toggled;
 }
 
+/// Where a picture's saved: the run's file, with the onlooking camera's name
+/// put in if it's one of theirs, and the frame if there are several.
+fn picture_path(path: &str, cam: Option<&str>, frame: Option<u32>) -> String {
+    let (stem, ext) = path.rsplit_once('.').unwrap_or((path, "png"));
+    let cam = cam.map_or(String::new(), |c| format!("_{c}"));
+    let frame = frame.map_or(String::new(), |f| format!("_{f}"));
+    format!("{stem}{cam}{frame}.{ext}")
+}
+
 /// The living creatures: side, species, segments (of a centipede), weapon
 /// and ! if hunting, for each, allies first.
 fn census(creatures: &Query<&Creature>) -> Vec<String> {
@@ -653,7 +1178,7 @@ fn shoot(
     (mut props, mut meshes): (ResMut<Props>, ResMut<Assets<Mesh>>),
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving): (ResMut<SpawnSettings>, Res<Driving>),
-    creatures: Query<&Creature>,
+    (creatures, onlookers): (Query<&Creature>, Query<&Onlooker>),
     (mut exit, mut egui): (MessageWriter<AppExit>, bevy_egui::EguiContexts),
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
@@ -667,43 +1192,7 @@ fn shoot(
     if shot.get("page") == Some("all") {
         spawn.page = SpawnPage::ALL[turn.min(SpawnPage::ALL.len() - 1)];
     }
-    if shot.frame == 2
-        && let Some(current) = &current
-    {
-        let (lo, hi) = current.bounds();
-        let centre = (lo + hi) / 2.0;
-        let extent = hi - lo;
-        match shot.get("view") {
-            Some("outside") => {
-                player.set_mode(MoveMode::Noclip);
-                player.pos = hi + extent * Vec3::new(0.35, 0.6, 0.35) + Vec3::splat(4.0);
-                look_at(&mut player, centre);
-            }
-            Some("goal") => {
-                let eye = current.cell_eye(current.goal());
-                player.place(eye, Vec3::NEG_Z);
-            }
-            Some("top") => {
-                player.set_mode(MoveMode::Noclip);
-                player.pos = centre + Vec3::Y * (extent.x.max(extent.z) * 0.75 + extent.y);
-                player.yaw = 0.0;
-                player.pitch = -1.5;
-            }
-            _ => {}
-        }
-        let vec3 = |key: &str| {
-            let v: Vec<f32> = shot.get(key)?.split(',').filter_map(|x| x.parse().ok()).collect();
-            (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
-        };
-        if let Some(eye) = vec3("eye") {
-            player.set_mode(MoveMode::Noclip);
-            player.pos = eye;
-        }
-        if let Some(target) = vec3("look") {
-            look_at(&mut player, target);
-        }
-        player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
-        player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
+    if shot.frame == 2 && current.is_some() {
         if let Some(n) = shot.num("ammo").filter(|n| *n > 0.0) {
             arsenal.ammo = [n as u32; Ammo::ALL.len()];
         }
@@ -714,8 +1203,16 @@ fn shoot(
             let size = shot.num("cube").unwrap_or(1.0);
             let feet = player.pos.y - if player.mode == MoveMode::Walk { HALF + RADIUS } else { 0.0 };
             let mut stacked: Vec<f32> = Vec::new();
-            for item in shot.get("ahead").unwrap_or("").split(',') {
-                let mut words = item.split(':');
+            let ahead: Vec<String> = shot.get("ahead").unwrap_or("").split(',').map(str::to_string).collect();
+            for (k, item) in ahead.iter().enumerate() {
+                // (Named by place, a1, a2..., and by `as=NAME` if given.)
+                let name = |shot: &mut Shot, e: Entity| {
+                    shot.named.insert(format!("a{}", k + 1), e);
+                    if let Some(given) = item.split(':').find_map(|w| w.strip_prefix("as=")) {
+                        shot.named.insert(given.to_string(), e);
+                    }
+                };
+                let mut words = item.split(':').filter(|w| !w.starts_with("as="));
                 let (Some(kind), Some(at)) = (words.next(), words.next()) else { continue };
                 let (metres, right) = at.split_once('@').unwrap_or((at, "0"));
                 let (Ok(metres), Ok(right)) = (metres.parse::<f32>(), right.parse::<f32>()) else { continue };
@@ -729,7 +1226,8 @@ fn shoot(
                     } else {
                         pos.y += size * below;
                     }
-                    props::spawn_crate(&mut commands, cube_assets, &mut meshes, &mut props, pos, Quat::from_rotation_y(player.yaw), size);
+                    let e = props::spawn_crate(&mut commands, cube_assets, &mut meshes, &mut props, pos, Quat::from_rotation_y(player.yaw), size);
+                    name(&mut shot, e);
                     continue;
                 }
                 // Vehicles on the floor, side on (facing right) unless
@@ -741,6 +1239,7 @@ fn shoot(
                     pos.y = feet;
                     let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
                     let e = vehicles::spawn(&mut commands, assets, v, &mut rng.0);
+                    name(&mut shot, e);
                     // (A number after it: worn down to that share of its health,
                     // as by shots all over it.)
                     if let Some(health) = rest.iter().find_map(|w| w.parse::<f32>().ok()) {
@@ -763,7 +1262,8 @@ fn shoot(
                 }
                 // Facing the player.
                 brain.body.yaw = player.yaw + std::f32::consts::PI;
-                enemies::spawn(&mut commands, assets, brain, &mut rng.0);
+                let e = enemies::spawn(&mut commands, assets, brain, &mut rng.0);
+                name(&mut shot, e);
             }
         }
     }
@@ -781,16 +1281,13 @@ fn shoot(
     if shot.frame > 2 && shot.walk_frames > 0 {
         shot.walk_frames -= 1;
     }
-    let frames: Vec<u32> = match shot.get("at") {
-        Some(at) => at.split(',').filter_map(|f| f.parse().ok()).collect(),
-        None => vec![shot.num("wait").unwrap_or(90.0) as u32 + (shot.num("walk").unwrap_or(0.0) * 60.0) as u32],
-    };
+    let frames = shot.frames();
     let last = frames.iter().copied().max().unwrap_or(90);
     if frames.contains(&shot.frame) {
-        let path = match shot.path.rsplit_once('.') {
-            Some((stem, ext)) if frames.len() > 1 => format!("{stem}_{}.{ext}", shot.frame),
-            _ => shot.path.clone(),
-        };
+        let frame = (frames.len() > 1).then_some(shot.frame);
+        let path = picture_path(&shot.path, None, frame);
+        let theirs: Vec<(String, Handle<Image>)> = onlookers.iter().map(|o| (picture_path(&shot.path, Some(&o.name), frame), o.image.clone())).collect();
+        let files: Vec<&str> = std::iter::once(path.as_str()).chain(theirs.iter().map(|t| t.0.as_str())).collect();
         let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let (cells, tris, ms) = current.as_ref().map_or((0, 0, 0.0), |c| (c.cell_count(), c.triangles, c.generation_ms));
         // How wide the spawn menu and the menu are (points), as last shown.
@@ -806,7 +1303,7 @@ fn shoot(
              note {:?} error {:?} \
              frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?} \
              physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}) \
-             slowest {:.2}",
+             slowest {:.2} files {:?}",
             shot.frame,
             player.pos,
             player.vel,
@@ -860,10 +1357,158 @@ fn shoot(
             readout.average.ccd,
             readout.average.islands,
             readout.slowest,
+            files,
         );
-        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+        let main = match &shot.view {
+            Some(view) => Screenshot::image(view.clone()),
+            None => Screenshot::primary_window(),
+        };
+        commands.spawn(main).observe(save_to_disk(path)).observe(saved);
+        for (path, image) in theirs {
+            commands.spawn(Screenshot::image(image)).observe(save_to_disk(path)).observe(saved);
+            shot.asked += 1;
+        }
+        shot.asked += 1;
     }
-    if shot.frame == last + 30 {
+    // Done once every picture's saved (or, failing that, after a while).
+    let done = shot.saved >= shot.asked && shot.frame >= last + 10;
+    if done || shot.frame == last + 600 {
+        if !done {
+            warn!("harness: only {} of {} pictures saved", shot.saved, shot.asked);
+        }
         exit.write(AppExit::Success);
+    }
+}
+
+/// A picture's been saved.
+fn saved(_: On<bevy::render::view::screenshot::ScreenshotCaptured>, mut shot: ResMut<Shot>) {
+    shot.saved += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn points_and_names_are_read() {
+        assert_eq!(Spot::parse("1,2.5,-3"), Some(Spot::At(Vec3::new(1.0, 2.5, -3.0))));
+        assert_eq!(Spot::parse("goal"), Some(Spot::Thing("goal".into())));
+        assert_eq!(Spot::parse("nearest:walker"), Some(Spot::Thing("nearest:walker".into())));
+        assert_eq!(Spot::parse("a2+0,1.5,-2"), Some(Spot::Near("a2".into(), Vec3::new(0.0, 1.5, -2.0))));
+        assert_eq!(Spot::parse("vehicle^1,2,6"), Some(Spot::Riding("vehicle".into(), Vec3::new(1.0, 2.0, 6.0))));
+        // Not a point, nor a name.
+        for bad in ["", "1,2", "1,2,x", "car+1,2"] {
+            assert_eq!(Spot::parse(bad), None, "{bad}");
+        }
+        assert_eq!(Spot::parse("corpse").unwrap().name(), Some("corpse"));
+        assert_eq!(Spot::parse("0,0,0").unwrap().name(), None);
+    }
+
+    #[test]
+    fn facing_and_tracking_lists_keep_points_whole() {
+        assert_eq!(faces("goal@100,4,1.5,-2@150,a1@200"), vec![
+            (Spot::Thing("goal".into()), 100),
+            (Spot::At(Vec3::new(4.0, 1.5, -2.0)), 150),
+            (Spot::Thing("a1".into()), 200)
+        ]);
+        assert_eq!(tracks("nearest:sheep@90-200,0,1,0@210-220"), vec![
+            (Spot::Thing("nearest:sheep".into()), 90, 200),
+            (Spot::At(Vec3::Y), 210, 220)
+        ]);
+        // (What doesn't read is left out.)
+        assert_eq!(faces("goal@x,a1@5"), vec![(Spot::Thing("a1".into()), 5)]);
+        assert_eq!(tracks("goal@5"), vec![]);
+    }
+
+    #[test]
+    fn cameras_are_read_from_their_keys() {
+        let preset = parse_preset("world=terrain cam.side=player^3,1,0>player cam.top=0,80,0>goal cam.bad=player at=100 cam.ride=car+0,3,8>car+0,1,0");
+        let cams = cameras(&preset);
+        assert_eq!(cams.len(), 3);
+        assert_eq!(cams[0], ("side".into(), Spot::Riding("player".into(), Vec3::new(3.0, 1.0, 0.0)), Spot::Thing("player".into())));
+        assert_eq!(cams[1], ("top".into(), Spot::At(Vec3::new(0.0, 80.0, 0.0)), Spot::Thing("goal".into())));
+        assert_eq!(cams[2].2, Spot::Near("car".into(), Vec3::Y));
+        // No more than so many.
+        let many = parse_preset(&(0..9).map(|k| format!("cam.c{k}=0,0,{k}>goal")).collect::<Vec<_>>().join(" "));
+        assert_eq!(cameras(&many).len(), CAMERAS);
+    }
+
+    #[test]
+    fn pictures_are_named_by_camera_and_frame() {
+        assert_eq!(picture_path("/x/shot.png", None, None), "/x/shot.png");
+        assert_eq!(picture_path("/x/shot.png", None, Some(120)), "/x/shot_120.png");
+        assert_eq!(picture_path("/x/shot.png", Some("side"), None), "/x/shot_side.png");
+        assert_eq!(picture_path("/x/shot.png", Some("side"), Some(120)), "/x/shot_side_120.png");
+    }
+
+    #[test]
+    fn names_find_things() {
+        // A sheep put down by `ahead` (named a1 and dolly), another
+        // further off, a crate: found by name, place and kind; what isn't
+        // there (nothing held, no corpse) found nowhere.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(Driving::default());
+        w.insert_resource(Grip::default());
+        w.insert_resource(crate::hands::Hands::default());
+        w.insert_resource(crate::ragdoll::Ragdolls::default());
+        w.insert_resource(Props::default());
+        let mut rng = crate::maze::Rng::new(1);
+        let mut sheep = |x: f32| Creature::bare(Brain::new(Species::Sheep, Vec3::new(x, 1.0, 0.0), 1.0, &mut rng));
+        let near = w.spawn(sheep(4.0)).id();
+        w.spawn(sheep(9.0));
+        let crate_ = w.spawn(Transform::from_xyz(0.0, 0.5, -3.0).with_rotation(Quat::from_rotation_y(FRAC_PI_2))).id();
+        let mut shot = Shot::new(Run { path: "x.png".into(), preset: Vec::new() });
+        shot.frame = 5;
+        shot.named = HashMap::from([("a1".to_string(), near), ("dolly".to_string(), near), ("a2".to_string(), crate_)]);
+        w.insert_resource(shot);
+        let found = w
+            .run_system_once(|mut shot: ResMut<Shot>, things: Things| {
+                let mut player = Player::default();
+                (player.pos, player.yaw) = (Vec3::new(0.0, 1.0, 0.0), FRAC_PI_2);
+                let at = |shot: &mut Shot, s: &str| shot.find(&things, &player, &Spot::parse(s).unwrap()).map(|f| f.0);
+                let names = ["a1", "dolly", "nearest:sheep", "player", "a2", "a2^1,0,2", "player^0,0,3", "held", "corpse", "a9", "start"];
+                let found: Vec<Option<Vec3>> = names.iter().map(|n| at(&mut shot, n)).collect();
+                (found, shot.lost.len())
+            })
+            .unwrap();
+        let (found, lost) = found;
+        let near = |a: Option<Vec3>, b: Vec3| a.is_some_and(|a| a.distance(b) < 1e-4);
+        assert!(near(found[0], Vec3::new(4.0, 1.0, 0.0)) && found[1] == found[0] && found[2] == found[0]);
+        assert!(near(found[3], Vec3::Y) && near(found[4], Vec3::new(0.0, 0.5, -3.0)));
+        // (Turned a quarter left: its right is -z, its back +x.)
+        assert!(near(found[5], Vec3::new(2.0, 0.5, -4.0)), "{:?}", found[5]);
+        assert!(near(found[6], Vec3::new(3.0, 1.0, 0.0)), "{:?}", found[6]);
+        assert!(found[7..].iter().all(Option::is_none) && lost == 4);
+    }
+
+    #[test]
+    fn nothing_from_the_desk_gets_in() {
+        // A key and a button from the desk, and the mouse moved: dropped
+        // before they're read; the script's own go down.
+        use bevy::input::ButtonState;
+        use bevy::input::mouse::AccumulatedMouseMotion;
+        let mut app = App::new();
+        app.add_plugins(bevy::input::InputPlugin).add_systems(PreUpdate, deaf.before(InputSystems)).add_systems(
+            PreUpdate,
+            (|mut keys: ResMut<ButtonInput<KeyCode>>| keys.press(KeyCode::KeyE)).after(InputSystems),
+        );
+        let window = Entity::PLACEHOLDER;
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyW,
+            logical_key: bevy::input::keyboard::Key::Character("w".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window,
+        });
+        app.world_mut().write_message(MouseButtonInput { button: MouseButton::Left, state: ButtonState::Pressed, window });
+        app.world_mut().write_message(MouseMotion { delta: Vec2::new(40.0, 5.0) });
+        app.update();
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        assert!(!keys.pressed(KeyCode::KeyW) && keys.pressed(KeyCode::KeyE));
+        assert!(!app.world().resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left));
+        assert_eq!(app.world().resource::<AccumulatedMouseMotion>().delta, Vec2::ZERO);
     }
 }

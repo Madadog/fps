@@ -82,10 +82,27 @@ pub struct AvatarSet;
 #[derive(Resource, Default)]
 pub struct AvatarHand(pub Option<Vec3>);
 
+/// Cameras besides the main one looking on (a scripted run's: see
+/// [`crate::debug`]). With any, the player's body is posed and shown for
+/// them even when the main view is first person: its parts are on
+/// [`BODY_LAYER`], which the main camera takes in only while the body's to
+/// be seen from it (`main_sees`, kept as the body's posed).
+#[derive(Resource, Default)]
+pub struct Onlookers {
+    pub any: bool,
+    pub main_sees: bool,
+}
+
+/// The render layers of the player's body and of what's hung in front of
+/// the main camera's eye, while there are [`Onlookers`].
+pub const BODY_LAYER: usize = 2;
+pub const FIRST_LAYER: usize = 3;
+
 impl Plugin for ModelPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FirstPersonHand>()
             .init_resource::<AvatarHand>()
+            .init_resource::<Onlookers>()
             .add_systems(Startup, load)
             .add_systems(PostStartup, (spawn_gun, spawn_javelin, spawn_arm, spawn_avatar))
             .add_systems(
@@ -3722,7 +3739,7 @@ fn stow(p: &mut Player, weapon: Weapon) -> Option<Weapon> {
 
 /// The player's walker (on the root of the model).
 #[derive(Component)]
-struct Avatar {
+pub(crate) struct Avatar {
     parts: Vec<Entity>,
     /// The weapons it can hold in its fist, in the order of [`ARMS`] (the
     /// one in hand showing; the bow in the left), the bow's string and
@@ -4354,7 +4371,7 @@ fn animate_avatar(
     combat: Res<Combat>,
     quiver: Res<Quiver>,
     (energy, grip, swing, bow): (Res<PlayerEnergy>, Res<Grip>, Res<Swing>, Res<Bow>),
-    (tools, mut left_hand, arsenal): (Res<crate::tools::Tools>, ResMut<AvatarHand>, Res<crate::combat::Arsenal>),
+    (tools, mut left_hand, arsenal, mut onlookers): (Res<crate::tools::Tools>, ResMut<AvatarHand>, Res<crate::combat::Arsenal>, ResMut<Onlookers>),
     mut world: ResMut<CollisionWorld>,
     mut avatars: Query<(Entity, &mut Avatar, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<Avatar>>,
@@ -4398,7 +4415,13 @@ fn animate_avatar(
     // (With sprites for the creatures, the player's one too: see
     // `crate::player_sprite`. But for sitting in a vehicle. Lying limp,
     // or getting up, it's posed but the ragdoll's seen instead.)
-    let seen = player.body_seen() && (game.models || player.seat.is_some());
+    // (Posed and shown for onlookers too, the main camera seeing it or
+    // not.)
+    let drawn = game.models || player.seat.is_some();
+    let seen = (player.body_seen() || onlookers.any) && drawn;
+    if onlookers.main_sees != (player.body_seen() && drawn) {
+        onlookers.main_sees = player.body_seen() && drawn;
+    }
     avatar.posed = seen;
     let hidden = player.knocked || player.limp || player.dead || player.rising > 0.0;
     visibility.set_if_neq(if seen && !hidden { Visibility::Inherited } else { Visibility::Hidden });
@@ -4844,6 +4867,7 @@ mod tests {
         w.insert_resource(Bow::default());
         w.insert_resource(crate::tools::Tools::default());
         w.insert_resource(AvatarHand::default());
+        w.insert_resource(Onlookers::default());
         w.insert_resource(crate::combat::Arsenal::default());
         w.insert_resource(CollisionWorld::new(Vec::new(), 2.0));
         w.insert_resource(crate::props::Props::default());

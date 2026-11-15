@@ -7,7 +7,6 @@
 //! would fly (as the same setting says).
 
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon};
@@ -104,7 +103,7 @@ pub fn wield(
     mut commands: Commands,
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -115,7 +114,7 @@ pub fn wield(
     let dt = time.delta_secs();
     let b = &mut *bow;
     b.since_loose += dt;
-    let held = mouse.pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
+    let held = mouse.pressed(MouseButton::Left) && captured.0;
     if !game.aiming() || settings.weapon != Weapon::Bow {
         (b.armed, b.draw) = (false, 0.0);
         return;

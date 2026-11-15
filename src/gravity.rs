@@ -22,7 +22,6 @@
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 
 use rapier3d::prelude::RigidBodyHandle;
 
@@ -194,12 +193,12 @@ fn hold_point(world: &mut CollisionWorld, eye: Vec3, dir: Vec3, distance: f32, s
 
 /// The mouse, the wheel and the keys.
 #[derive(SystemParam)]
-pub struct Hands<'w, 's> {
+pub struct Hands<'w> {
     keys: Res<'w, ButtonInput<KeyCode>>,
     mouse: Res<'w, ButtonInput<MouseButton>>,
     motion: Res<'w, AccumulatedMouseMotion>,
     scroll: Res<'w, AccumulatedMouseScroll>,
-    cursor: Single<'w, 's, &'static CursorOptions>,
+    captured: Res<'w, crate::Captured>,
 }
 
 /// The gravity gun in hand, each frame before the cubes take their step.
@@ -276,7 +275,7 @@ pub fn wield(
         g.armed = [false; 3];
         return;
     }
-    let aiming = game.aiming() && hands.cursor.grab_mode != CursorGrabMode::None;
+    let aiming = game.aiming() && hands.captured.0;
     let down = [
         hands.mouse.pressed(MouseButton::Left),
         hands.mouse.pressed(MouseButton::Right),

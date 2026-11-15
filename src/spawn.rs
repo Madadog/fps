@@ -29,7 +29,6 @@
 //! (Not while driving: Z changes gear then.)
 
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate};
 use crate::combat::Weapon;
@@ -498,7 +497,7 @@ fn keys(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     game: Res<GameState>,
     player_settings: Res<PlayerSettings>,
     possession: Res<crate::possess::Possession>,
@@ -537,7 +536,7 @@ fn keys(
     // (Driving a creature, right click is its special move.)
     let held = !game.spawn_menu
         && mouse.pressed(MouseButton::Right)
-        && cursor.grab_mode != CursorGrabMode::None
+        && captured.0
         && !player_settings.weapon.uses_right_click()
         && possession.creature.is_none();
     // The tools act once a click (possessing, the hook and blinking see to

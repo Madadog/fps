@@ -13,7 +13,6 @@ use std::f32::consts::TAU;
 
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
@@ -245,7 +244,7 @@ pub fn wield(
     mut commands: Commands,
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -269,7 +268,7 @@ pub fn wield(
     for (armed, held) in e.armed.iter_mut().zip(held) {
         *armed |= !held;
     }
-    if cursor.grab_mode == CursorGrabMode::None {
+    if !captured.0 {
         return;
     }
     if held[1] && e.armed[1] {

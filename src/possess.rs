@@ -14,7 +14,6 @@
 //! driving goes on). P again comes back; so does the creature dying.
 
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
 use crate::combat::{Weapon, WeaponSet};
@@ -69,7 +68,7 @@ fn take(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     game: Res<GameState>,
     (mut settings, spawn, hands): (ResMut<PlayerSettings>, Res<SpawnSettings>, Res<Hands>),
     mut player: ResMut<Player>,
@@ -95,7 +94,7 @@ fn take(
         p.controls = Pilot::default();
         return;
     }
-    let grabbed = cursor.grab_mode != CursorGrabMode::None;
+    let grabbed = captured.0;
     let right = !game.spawn_menu && grabbed && mouse.just_pressed(MouseButton::Right);
     // (Driving one, right click is its special move.)
     let tool = spawn.chosen == Spawnable::Possess && right && p.creature.is_none() && !settings.weapon.uses_right_click();

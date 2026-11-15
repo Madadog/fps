@@ -24,7 +24,6 @@
 //! flash as it goes.
 
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::{CollisionWorld, depenetrate};
 use crate::effects::{Burst, EffectGizmos, Effects};
@@ -302,12 +301,12 @@ fn left_hand(
 fn using(
     tool: Spawnable,
     (spawn, game, settings, possession): (&SpawnSettings, &GameState, &PlayerSettings, &Possession),
-    cursor: &CursorOptions,
+    captured: bool,
 ) -> bool {
     spawn.chosen == tool
         && game.aiming()
         && !game.spawn_menu
-        && cursor.grab_mode != CursorGrabMode::None
+        && captured
         && !settings.weapon.uses_right_click()
         && possession.creature.is_none()
 }
@@ -336,7 +335,7 @@ fn tow_point(v: &Vehicle) -> Vec3 {
 fn grapple(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     (game, spawn, settings, possession): (Res<GameState>, Res<SpawnSettings>, Res<PlayerSettings>, Res<Possession>),
     mut tools: ResMut<Tools>,
     mut player: ResMut<Player>,
@@ -347,7 +346,7 @@ fn grapple(
     (driving, mut rides, combat): (Res<Driving>, Query<&mut Ride>, Res<crate::combat::Combat>),
 ) {
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
-    let on = using(Spawnable::Grapple, (&*spawn, &*game, &*settings, &*possession), &cursor);
+    let on = using(Spawnable::Grapple, (&*spawn, &*game, &*settings, &*possession), captured.0);
     let held = mouse.pressed(MouseButton::Right);
     // Died: the hook's stowed and the rope dropped, and it waits for the
     // button to be let go before it's thrown again.
@@ -541,7 +540,7 @@ fn landing(world: &mut CollisionWorld, current: Option<&CurrentWorld>, (eye, dir
 fn blink(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     (game, spawn, settings, possession): (Res<GameState>, Res<SpawnSettings>, Res<PlayerSettings>, Res<Possession>),
     current: Option<Res<CurrentWorld>>,
     mut tools: ResMut<Tools>,
@@ -554,7 +553,7 @@ fn blink(
     if let Some((.., since)) = &mut tools.blinked {
         *since += time.delta_secs();
     }
-    let on = using(Spawnable::Blink, (&*spawn, &*game, &*settings, &*possession), &cursor);
+    let on = using(Spawnable::Blink, (&*spawn, &*game, &*settings, &*possession), captured.0);
     let held = mouse.pressed(MouseButton::Right);
     if !on || player.seat.is_some() || player.puppet {
         tools.blink = None;
@@ -690,7 +689,7 @@ mod tests {
         let mut mouse = ButtonInput::<MouseButton>::default();
         mouse.press(MouseButton::Right);
         w.insert_resource(mouse);
-        w.spawn(CursorOptions { grab_mode: CursorGrabMode::Locked, ..default() });
+        w.insert_resource(crate::Captured(true));
         w.insert_resource(GameState { menu_open: false, ..default() });
         w.insert_resource(SpawnSettings { chosen: Spawnable::Grapple, ..default() });
         w.insert_resource(PlayerSettings { weapon: crate::combat::Weapon::Empty, ..default() });

@@ -14,7 +14,6 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions};
 
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
@@ -361,7 +360,7 @@ pub fn launch(commands: &mut Commands, look: &JavelinLook, throw: Throw, owner: 
 pub fn wield(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    cursor: Single<&CursorOptions>,
+    captured: Res<crate::Captured>,
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
     mut player: ResMut<Player>,
@@ -418,7 +417,7 @@ pub fn wield(
     for (armed, held) in q.armed.iter_mut().zip(held) {
         *armed |= !held;
     }
-    if cursor.grab_mode == CursorGrabMode::None || !q.in_hand() {
+    if !captured.0 || !q.in_hand() {
         return;
     }
     let (eye, dir) = player.sight();

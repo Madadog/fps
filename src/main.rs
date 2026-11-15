@@ -63,17 +63,24 @@ use player::{DashMode, EYE, HALF, MoveMode, Player, PlayerPlugin, PlayerSet, RAD
 use procedural::{MAT_COUNT, Mat, ProcSettings};
 
 fn main() {
+    // (A scripted run, if the environment asks for one, has no window of
+    // its own unless it asks for that, and is silent: see `debug`.)
+    let run = debug::Run::from_env();
+    let silent = run.as_ref().is_some_and(|r| !r.sound());
+    let plugins = DefaultPlugins
+        .set(WindowPlugin { primary_window: Some(Window { title: "Polyhedral maze".into(), ..default() }), ..default() })
+        // Sounds fade with the square of distance; shrinking the world for
+        // the mixer lets them carry about 20 m.
+        .set(AudioPlugin {
+            default_spatial_scale: SpatialScale::new(sfx::SPATIAL_SCALE),
+            global_volume: if silent { bevy::audio::GlobalVolume::new(bevy::audio::Volume::SILENT) } else { default() },
+        });
+    let plugins = match &run {
+        Some(run) => run.plugins(plugins),
+        None => plugins,
+    };
     App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: Some(Window { title: "Polyhedral maze".into(), ..default() }),
-                    ..default()
-                })
-                // Sounds fade with the square of distance; shrinking the world
-                // for the mixer lets them carry about 20 m.
-                .set(AudioPlugin { default_spatial_scale: SpatialScale::new(sfx::SPATIAL_SCALE), ..default() }),
-        )
+        .add_plugins(plugins)
         .add_plugins((
             EguiPlugin::default(),
             FrameTimeDiagnosticsPlugin::default(),
@@ -98,6 +105,7 @@ fn main() {
         .init_resource::<CollisionWorld>()
         .init_resource::<CellTracker>()
         .init_resource::<Underwater>()
+        .init_resource::<Captured>()
         .add_systems(Startup, setup)
         .add_systems(
             Update,
@@ -1256,7 +1264,7 @@ fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Buil
 }
 
 #[allow(clippy::too_many_arguments)]
-fn regenerate(
+pub(crate) fn regenerate(
     mut commands: Commands,
     mut game: ResMut<GameState>,
     settings: Res<MazeSettings>,
@@ -1500,11 +1508,27 @@ fn draw_paths(
     }
 }
 
+/// Whether the game holds the cursor (taken from the desk and hidden, the
+/// mouse turning the view): what the weapons and tools need to work. Kept by
+/// [`sync_cursor`], which takes the window's cursor with it in play; in a
+/// scripted run ([`debug`]) only this is held, never the window's.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Captured(pub bool);
+
+/// The cursor held while aiming (the window's too, but in a scripted run),
+/// let go otherwise.
 fn sync_cursor(
     game: Res<GameState>,
     mouse: Res<ButtonInput<MouseButton>>,
-    mut cursor: Single<&mut CursorOptions>,
+    mut captured: ResMut<Captured>,
+    scripted: Option<Res<debug::Scripted>>,
+    mut cursor: Query<&mut CursorOptions>,
 ) {
+    captured.set_if_neq(Captured(game.aiming()));
+    if scripted.is_some() {
+        return;
+    }
+    let Ok(mut cursor) = cursor.single_mut() else { return };
     let grabbed = cursor.grab_mode != CursorGrabMode::None;
     if game.aiming() {
         if !grabbed || mouse.just_pressed(MouseButton::Left) {
