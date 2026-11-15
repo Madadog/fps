@@ -2193,7 +2193,11 @@ pub(crate) fn animate_creatures(
             }
         }
     }
+    // (With pictures, no ragdolls: a knock's forgotten.)
     if !game.models {
+        for (_, mut c, _) in &mut creatures {
+            c.brain.knocked = false;
+        }
         return;
     }
     // Frozen with the game while paused.
@@ -3906,13 +3910,14 @@ fn animate_avatar(
         p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
         p.knocked = false;
     }
+    // (Put away all the while: nothing's taken up meanwhile.)
     let away = p.limp || p.dead;
-    if away && p.stowed.is_none() {
-        p.stowed = Some(settings.weapon);
+    if away {
+        if p.stowed.is_none() {
+            p.stowed = Some(settings.weapon);
+        }
         settings.weapon = Weapon::Empty;
-    } else if !away && let Some(weapon) = p.stowed.take()
-        && settings.weapon == Weapon::Empty
-    {
+    } else if let Some(weapon) = p.stowed.take() {
         settings.weapon = weapon;
     }
     let player = &*player;

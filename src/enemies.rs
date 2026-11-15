@@ -1432,13 +1432,17 @@ impl Brain {
         self.health -= damage;
         self.knocked |= self.health > 0.0 && self.recent.0 > KNOCKED * self.full;
         if self.health <= 0.0 {
-            self.dead = true;
-            self.gibbed = self.tears();
             // (A bomber goes in its own blast.)
-            self.dying = if self.species == Species::Bomber { 0.12 } else { 0.6 };
+            self.die(if self.species == Species::Bomber { 0.12 } else { 0.6 });
             return true;
         }
         false
+    }
+
+    /// Dead, its model going in `dying` seconds: torn apart or not as the
+    /// death rule says ([`Brain::tears`]). Every way of dying comes here.
+    fn die(&mut self, dying: f32) {
+        (self.dead, self.dying, self.gibbed) = (true, dying, self.tears());
     }
 
     /// Wildlife taking fright at something at `from`: a turtle pulls in,
@@ -2755,7 +2759,8 @@ impl Brain {
             if left > dt {
                 self.act = Act::Fuse(left - dt);
             } else {
-                (self.dead, self.dying, self.burst) = (true, 0.12, true);
+                self.die(0.12);
+                self.burst = true;
                 out.attack = Some(Attack::Burst);
             }
             return;
@@ -3435,8 +3440,7 @@ impl Brain {
         let Some(first) = self.segments.iter().position(|s| s.health <= 0.0) else { return Vec::new() };
         let rest = self.segments.split_off(first);
         if self.segments.is_empty() {
-            self.dead = true;
-            self.dying = 0.0;
+            self.die(0.0);
         }
         rest.split(|s| s.health <= 0.0).filter(|run| !run.is_empty()).map(|run| self.piece(run, rng)).collect()
     }
@@ -3892,33 +3896,39 @@ fn think(
         if !c.thought {
             continue;
         }
-        let step = c.saved.min(0.1);
-        c.saved = 0.0;
-        let out = match piloted {
-            true => c.brain.pilot(&mut senses, &settings, &mut rng.0, &possession.controls, step),
-            false => c.brain.think(&mut senses, &settings, &mut rng.0, step),
-        };
-        let pos = c.brain.body.pos;
-        if out.spotted {
-            sfx.cry(c.brain.species, Cry::Spot, pos, 0.9);
-        }
-        if let Some(sound) = out.sound {
-            sfx.at(sound, pos);
-        }
-        // (A quiet hop.)
-        if std::mem::take(&mut c.brain.jumped) {
-            sfx.cue(Sound::Jump, Some(pos), 0.5, 1.15);
-        }
-        if let Some(attack) = out.attack {
-            if matches!(attack, Attack::Melee { .. }) {
+        // (Making up all the time since it last thought, in steps its
+        // body can take.)
+        let mut left = std::mem::take(&mut c.saved);
+        while left > 0.0 {
+            let step = left.min(THINK_STEP);
+            left -= step;
+            let out = match piloted {
+                true => c.brain.pilot(&mut senses, &settings, &mut rng.0, &possession.controls, step),
+                false => c.brain.think(&mut senses, &settings, &mut rng.0, step),
+            };
+            let pos = c.brain.body.pos;
+            if out.spotted {
+                sfx.cry(c.brain.species, Cry::Spot, pos, 0.9);
+            }
+            if let Some(sound) = out.sound {
+                sfx.at(sound, pos);
+            }
+            // (A quiet hop.)
+            if std::mem::take(&mut c.brain.jumped) {
+                sfx.cue(Sound::Jump, Some(pos), 0.5, 1.15);
+            }
+            if let Some(attack) = out.attack {
+                if matches!(attack, Attack::Melee { .. }) {
+                    c.swing = 0.35;
+                }
+                attacks.0.push((entity, c.brain.side, attack));
+            }
+            // (A blow that hit nothing swings all the same.)
+            if out.swung {
                 c.swing = 0.35;
             }
-            attacks.0.push((entity, c.brain.side, attack));
         }
-        // (A blow that hit nothing swings all the same.)
-        if out.swung {
-            c.swing = 0.35;
-        }
+        let pos = c.brain.body.pos;
         // Flies buzz while they can be heard (a little farther once they
         // are), change their tune when they start or stop hunting, and go
         // quiet when they die.
@@ -3952,6 +3962,11 @@ fn think(
         }
     }
 }
+
+/// The longest a creature's thought covers at once (s): one far off,
+/// thinking every so many frames, makes up the time between in steps of
+/// this.
+const THINK_STEP: f32 = 0.1;
 
 /// Whether a far creature staggered by `lod` thinks on `frame`, thinking
 /// every `every` frames.
@@ -4195,7 +4210,9 @@ pub fn split_centipedes(
     let Some(assets) = assets else { return };
     for (mut c, spawned) in &mut creatures {
         let c = &mut *c;
-        if c.brain.species != Species::Centipede || !c.brain.alive() {
+        // (Lying limp, it gets up first, and its model's posed where it
+        // lies: see [`crate::ragdoll`].)
+        if c.brain.species != Species::Centipede || !c.brain.alive() || c.brain.limp || c.brain.rising > 0.0 {
             continue;
         }
         c.lost.clear();
@@ -5675,6 +5692,8 @@ mod tests {
         let ((lit_at, lit_from), (burst_at, burst_from)) = (lit.expect("never lit"), burst.expect("never went off"));
         assert!(lit_from < FUSE.0 + 0.2 && (burst_at - lit_at - FUSE.1).abs() < 0.05, "lit {lit_from} m off at {lit_at}, burst at {burst_at}");
         assert!(burst_from < BOMB.0 * 0.5 && !bomber.alive(), "went off {burst_from} m away");
+        // (In pieces, as every bomber's death is: not lying as a corpse.)
+        assert!(bomber.gibbed);
         // Just the once.
         let mut senses = Senses::new(&mut world, &current, &player, None);
         assert!(bomber.think(&mut senses, &cfg, &mut rng, DT).attack.is_none());
@@ -6330,6 +6349,7 @@ mod tests {
             .insert_resource(Gibs::default())
             .insert_resource(physics)
             .insert_resource(crate::ragdoll::Ragdolls::default())
+            .insert_resource(Effects::default())
             .add_systems(Startup, models::load)
             .add_systems(
                 Update,
@@ -6337,6 +6357,7 @@ mod tests {
                     think,
                     |mut props: ResMut<Props>| props.physics.step(DT),
                     crate::ragdoll::follow,
+                    split_centipedes,
                     models::rig_new_creatures,
                     models::animate_creatures,
                 )
@@ -6359,6 +6380,48 @@ mod tests {
 
     fn brain(app: &App, e: Entity) -> &Brain {
         &app.world().get::<Creature>(e).expect("the creature").brain
+    }
+
+    #[test]
+    fn far_creatures_keep_time_however_seldom_they_think() {
+        // A bomber far off with its fuse lit for a second: gone off a second
+        // later, thinking every frame or every 16th.
+        for every in [1, 16] {
+            let ground = HALF + RADIUS;
+            let mut app = ragdoll_app(Vec3::new(120.0, ground, 0.0));
+            app.world_mut().resource_mut::<EnemySettings>().far_think = every;
+            let e = put(&mut app, Species::Bomber, Vec3::new(0.0, ground, 0.0));
+            app.update();
+            app.world_mut().get_mut::<Creature>(e).unwrap().brain.act = Act::Fuse(1.0);
+            let mut t = 0.0;
+            while brain(&app, e).alive() {
+                app.update();
+                t += DT;
+                assert!(t < 1.6, "every {every}: still alive after {t:.2} s");
+            }
+            assert!(t > 0.9, "every {every}: off after {t:.2} s");
+        }
+    }
+
+    #[test]
+    fn with_pictures_a_knock_is_forgotten() {
+        // Knocked with 3D models off: no ragdoll, and the knock doesn't wait
+        // for the models to come on.
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(12.0, ground, 0.0));
+        app.world_mut().resource_mut::<GameState>().models = false;
+        let e = put(&mut app, Species::Walker, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..10 {
+            app.update();
+        }
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+        app.update();
+        assert!(!brain(&app, e).knocked && !brain(&app, e).limp);
+        app.world_mut().resource_mut::<GameState>().models = true;
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(!brain(&app, e).limp && app.world().resource::<crate::ragdoll::Ragdolls>().count() == 0);
     }
 
     #[test]
@@ -6431,6 +6494,40 @@ mod tests {
         }
         for w in up.windows(2) {
             assert!(w[0].distance(w[1]) < SPACING * 1.6, "segments {} apart", w[0].distance(w[1]));
+        }
+    }
+
+    #[test]
+    fn a_limp_centipede_shot_apart_comes_apart_as_it_would_standing() {
+        // Lying limp, a middle segment shot dead: up at once, then in two
+        // (the back run a centipede of its own); its head shot dead: up,
+        // dead and in pieces, the rest crawling off. No ragdoll left.
+        for (shot, front, back) in [(4usize, Some(4usize), 5usize), (0, None, 9)] {
+            let ground = HALF + RADIUS;
+            let mut app = ragdoll_app(Vec3::new(20.0, ground, 0.0));
+            let e = put(&mut app, Species::Centipede, Vec3::new(0.0, ground, 0.0));
+            for _ in 0..30 {
+                app.update();
+            }
+            assert_eq!(brain(&app, e).segments.len(), 10);
+            app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+            app.update();
+            for _ in 0..20 {
+                app.update();
+            }
+            assert!(brain(&app, e).limp, "didn't go limp");
+            app.world_mut().get_mut::<Creature>(e).unwrap().brain.wound(shot, 1000.0, Who::Player);
+            for _ in 0..10 {
+                app.update();
+            }
+            assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().count(), 0, "shot {shot}: the ragdoll's still there");
+            let mut q = app.world_mut().query::<&Creature>();
+            let living: Vec<usize> = q.iter(app.world()).filter(|c| c.brain.alive()).map(|c| c.brain.segments.len()).collect();
+            match front {
+                Some(n) => assert!(living.contains(&n) && living.contains(&back), "shot {shot}: {living:?}"),
+                None => assert!(!brain(&app, e).alive() && living == [back], "shot {shot}: {living:?}"),
+            }
+            assert!(q.iter(app.world()).all(|c| !c.brain.limp));
         }
     }
 

@@ -1364,14 +1364,21 @@ impl Vehicle {
             Vec3::new(0.0, up, -along),
             Vec3::new(0.0, half.y * 2.0 + up, 0.0),
         ];
-        let rot = Quat::from_rotation_y(self.rot.to_euler(EulerRot::YXZ).0);
-        let seat = self.seat().eye;
-        let mut scratch = Vec::new();
-        spots.into_iter().map(|p| self.pos + rot * p).find(|p| {
-            let mut q = *p;
-            depenetrate(world, &mut scratch, &mut q, HALF, RADIUS, &mut Vec::new());
-            q.distance(*p) < 0.02 && world.clear(seat, *p)
-        })
+        spots.into_iter().map(|p| self.pos + self.heading() * p).find(|p| self.room_at(world, *p))
+    }
+
+    /// Its turn about the up only (its heading): what spots beside it are
+    /// placed by.
+    pub fn heading(&self) -> Quat {
+        Quat::from_rotation_y(self.rot.to_euler(EulerRot::YXZ).0)
+    }
+
+    /// Whether someone could stand at `p` (the middle of their body) having
+    /// got out: nothing in the way there, nor between there and the seat.
+    pub fn room_at(&self, world: &mut CollisionWorld, p: Vec3) -> bool {
+        let mut q = p;
+        depenetrate(world, &mut Vec::new(), &mut q, HALF, RADIUS, &mut Vec::new());
+        q.distance(p) < 0.02 && world.clear(self.seat().eye, p)
     }
 }
 
@@ -1769,7 +1776,7 @@ impl Boarding {
     /// From standing at `stand` (the body's middle, in the world) into `v`,
     /// or out of it to there.
     fn new(v: &Vehicle, stand: Vec3, out: bool) -> Boarding {
-        let stand = v.rot.inverse() * (stand - v.pos);
+        let stand = v.heading().inverse() * (stand - v.pos);
         Boarding { out, t: 0.0, stand, side: if stand.x < 0.0 { -1.0 } else { 1.0 } }
     }
 
@@ -1784,7 +1791,7 @@ impl Boarding {
     /// swinging a leg over it).
     fn seat(&self, v: &Vehicle, mut seat: Seat) -> Seat {
         let sitting = self.sitting();
-        let stand = v.pos + v.rot * self.stand;
+        let stand = v.pos + v.heading() * self.stand;
         let over = if v.kind == Kind::Motorcycle { Vec3::Y * SWING_OVER * (PI * sitting).sin() } else { Vec3::ZERO };
         seat.hips = stand.lerp(seat.hips, sitting) + over;
         seat.eye = (stand + Vec3::Y * EYE).lerp(seat.eye, sitting) + over;
@@ -2269,7 +2276,14 @@ fn ride_along(
         }
         seat = b.seat(v, seat);
         if b.t >= 1.0 {
-            let out = b.out.then(|| v.pos + v.rot * b.stand);
+            // (Where it's got to by now, if there's still room there; else
+            // wherever there's room; else they stay put.)
+            let out = b.out.then(|| v.pos + v.heading() * b.stand);
+            let out = out.and_then(|at| if v.room_at(&mut world, at) { Some(at) } else { v.way_out(&mut world) });
+            if b.out && out.is_none() {
+                driving.note = Some(("No room to get out".to_string(), 2.0));
+                seat = v.seat();
+            }
             driving.boarding = None;
             if let Some(at) = out {
                 p.seat = None;
@@ -4646,14 +4660,15 @@ mod tests {
 
     /// A world where E can be pressed by a sedan (with what [`drive`],
     /// [`ride_along`] and [`animate`] need, the game running), the player
-    /// standing on the floor at `at` (x, z: in the sedan's frame).
-    fn by_a_sedan(x: f32, z: f32) -> (World, Entity) {
+    /// standing on the floor at `at` (x, z: in the sedan's frame), and
+    /// `extra` in the world.
+    fn by_a_sedan(x: f32, z: f32, extra: Vec<[Vec3; 3]>) -> (World, Entity) {
         let mut w = World::new();
         w.insert_resource(Time::<()>::default());
         w.insert_resource(GameState { menu_open: false, ..default() });
         w.insert_resource(PlayerSettings::default());
         w.insert_resource(ButtonInput::<KeyCode>::default());
-        w.insert_resource(floor(Vec::new()).world);
+        w.insert_resource(floor(extra).world);
         let mut player = Player::default();
         player.pos = Vec3::new(x, HALF + RADIUS, z);
         w.insert_resource(player);
@@ -4684,7 +4699,7 @@ mod tests {
 
     #[test]
     fn getting_in_eases_into_the_seat_through_the_door_and_getting_out_ends_where_the_way_out_is() {
-        let (mut w, e) = by_a_sedan(-1.5, -0.3);
+        let (mut w, e) = by_a_sedan(-1.5, -0.3, Vec::new());
         let standing = w.resource::<Player>().eye();
         frame(&mut w, &[KeyCode::KeyE]);
         let door = |w: &World| {
@@ -4730,6 +4745,43 @@ mod tests {
         w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * 10.0;
         frame(&mut w, &[KeyCode::KeyE]);
         assert!(w.resource::<Player>().seat.is_none() && w.resource::<Driving>().boarding.is_none());
+    }
+
+    #[test]
+    fn getting_out_ends_where_theres_room_by_then() {
+        // A wall 3 m to the left: room to get out on the left at first; then,
+        // rolled over to it as they get out, not into it but out the other
+        // side.
+        let (mut w, e) = by_a_sedan(-1.5, -0.3, block(Vec3::new(-4.0, 0.0, -5.0), Vec3::new(-3.0, 3.0, 5.0)));
+        frame(&mut w, &[KeyCode::KeyE]);
+        for _ in 0..40 {
+            frame(&mut w, &[]);
+        }
+        assert!(w.resource::<Driving>().boarding.is_none() && w.resource::<Player>().seat.is_some());
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Driving>().boarding.is_some_and(|b| b.out && b.side < 0.0));
+        w.get_mut::<Ride>(e).unwrap().v.pos.x = -1.6;
+        for _ in 0..30 {
+            frame(&mut w, &[]);
+        }
+        let p = w.resource::<Player>();
+        assert!(p.seat.is_none() && p.pos.x > -3.0 + RADIUS && p.pos.x > -1.6, "out at {}", p.pos);
+        // With no room anywhere by then, still in it.
+        let (mut w, e) = by_a_sedan(-1.5, -0.3, Vec::new());
+        frame(&mut w, &[KeyCode::KeyE]);
+        for _ in 0..40 {
+            frame(&mut w, &[]);
+        }
+        frame(&mut w, &[KeyCode::KeyE]);
+        let shut = [block(Vec3::new(-4.0, 0.0, -9.0), Vec3::new(-1.0, 3.0, 9.0)), block(Vec3::new(1.0, 0.0, -9.0), Vec3::new(4.0, 3.0, 9.0))].concat();
+        let shut = [shut, block(Vec3::new(-4.0, 0.0, -9.0), Vec3::new(4.0, 3.0, -2.4)), block(Vec3::new(-4.0, 0.0, 2.4), Vec3::new(4.0, 3.0, 9.0))].concat();
+        let shut = [shut, block(Vec3::new(-4.0, 1.9, -9.0), Vec3::new(4.0, 2.2, 9.0))].concat();
+        w.insert_resource(floor(shut).world);
+        let _ = e;
+        for _ in 0..30 {
+            frame(&mut w, &[]);
+        }
+        assert!(w.resource::<Player>().seat.is_some() && w.resource::<Driving>().note.is_some());
     }
 
     #[test]

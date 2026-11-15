@@ -452,6 +452,9 @@ impl Arsenal {
     }
 }
 
+/// How long the player's untouchable after coming back to life (s).
+pub const GRACE: f32 = 3.0;
+
 #[derive(Resource)]
 pub struct Combat {
     pub health: f32,
@@ -461,7 +464,7 @@ pub struct Combat {
     pub flash: f32,
     /// Time left showing that the player died.
     pub died: f32,
-    /// Untouchable for a moment after coming back to life.
+    /// Untouchable for a moment after coming back to life ([`GRACE`]).
     pub grace: f32,
     /// Since the last shot, for the weapons' animations.
     pub since_shot: f32,
@@ -686,7 +689,8 @@ fn switch_weapon(
             arsenal.note = None;
         }
     }
-    if game.aiming() && player.sling.is_none() {
+    // (Not lying limp, nor dead: what was in hand is put away meanwhile.)
+    if game.aiming() && player.sling.is_none() && !player.limp && !player.dead {
         if !grip.holding() {
             *wheel += match scroll.unit {
                 MouseScrollUnit::Line => scroll.delta.y,
@@ -927,7 +931,7 @@ fn fire(
     combat.cooldown -= dt;
     combat.since_shot += dt;
     let weapon = settings.weapon;
-    if !weapon.hitscan() {
+    if !weapon.hitscan() || player.limp || player.dead {
         // The others see to their own triggers.
         return;
     }
@@ -1050,9 +1054,10 @@ fn suffer(
         sfx.play(if combat.health > 0.0 { Sound::Hurt } else { Sound::Death });
     }
     combat.health = combat.health.min(settings.health);
-    // Lain dead long enough: back.
+    // Lain dead long enough: back (safe a while from then).
     if player.dead && combat.died <= 0.0 {
         player.dead = false;
+        combat.grace = GRACE;
         respawn(&mut player, current.as_deref(), &mut creatures);
         return;
     }
@@ -1069,14 +1074,16 @@ fn suffer(
     // where it fell a while first, a ragdoll ([`crate::ragdoll`]).
     combat.deaths += 1;
     combat.died = 2.5;
-    combat.grace = 3.0;
     combat.health = settings.health;
     // (Any reload's given up, every clip full again.)
     arsenal.top_up();
+    // (Untouchable lying there, and a while after coming back.)
     if game.models && player.seat.is_none() && player.free.is_none() && !player.puppet {
         player.dead = true;
+        combat.grace = combat.died + GRACE;
         return;
     }
+    combat.grace = GRACE;
     respawn(&mut player, current.as_deref(), &mut creatures);
 }
 
@@ -1275,11 +1282,41 @@ mod tests {
         assert!((t - 2.5).abs() < 0.05, "back after {t} s");
         let start = w.resource::<CurrentWorld>().cell_eye(w.resource::<CurrentWorld>().start());
         assert!(w.resource::<Player>().eye().distance(start) < 0.01);
+        // Untouchable all the while it lay there, and for the grace from
+        // coming back.
+        assert!((w.resource::<Combat>().grace - GRACE).abs() < 0.05, "{}", w.resource::<Combat>().grace);
         // With pictures for the creatures: back at once, as before.
         let mut w = world(false);
         w.resource_mut::<Combat>().hurt(150.0);
         w.run_system_once(suffer).unwrap();
         assert!(!w.resource::<Player>().dead && w.resource::<Player>().eye().distance(start) < 0.01);
+    }
+
+    #[test]
+    fn no_weapon_comes_up_lying_limp_or_dead() {
+        use bevy::ecs::system::RunSystemOnce;
+        for (limp, dead) in [(true, false), (false, true), (false, false)] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(AccumulatedMouseScroll::default());
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(Weapon::KEYS[1]);
+            w.insert_resource(keys);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            let mut player = Player::default();
+            (player.limp, player.dead) = (limp, dead);
+            w.insert_resource(player);
+            w.insert_resource(Grip::default());
+            w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+            w.insert_resource(Combat::default());
+            w.insert_resource(Arsenal::default());
+            w.insert_resource(Sfx::default());
+            w.run_system_once(switch_weapon).unwrap();
+            let up = w.resource::<PlayerSettings>().weapon != Weapon::Empty;
+            assert_eq!(up, !limp && !dead, "limp {limp} dead {dead}");
+        }
     }
 
     fn wall_world() -> CollisionWorld {

@@ -788,8 +788,10 @@ fn movement(
         cam.pos += wish * settings.fly_speed * fast * dt;
     }
     // A vehicle moves the body; lying limp (or dead), the ragdoll does.
+    // (And it's landed on nothing: a fall's felt once.)
     player.rising = (player.rising - dt).max(0.0);
     if dt <= 0.0 || player.seat.is_some() || player.limp || player.dead {
+        player.landed = 0.0;
         return;
     }
     let mut input = Vec2::ZERO;
@@ -1858,6 +1860,34 @@ mod tests {
             tris.extend([[e, f, g], [e, g, h]]);
         }
         CollisionWorld::new(tris, 2.0)
+    }
+
+    #[test]
+    fn a_fall_is_felt_once_even_lying_limp_dead_or_seated() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Landed hard the step before going limp (dead, seated): that's
+        // gone by the next frame, not felt again every frame.
+        for how in 0..3 {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<KeyCode>::default());
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(floor_world(None));
+            w.insert_resource(PlayerSettings::default());
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(CellTracker::default());
+            let mut p = Player { landed: 20.0, ..default() };
+            match how {
+                0 => p.limp = true,
+                1 => p.dead = true,
+                _ => p.seat = Some(crate::vehicles::Vehicle::new(crate::vehicles::Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat()),
+            }
+            w.insert_resource(p);
+            w.run_system_once(movement).unwrap();
+            assert_eq!(w.resource::<Player>().landed, 0.0, "case {how}");
+        }
     }
 
     #[test]

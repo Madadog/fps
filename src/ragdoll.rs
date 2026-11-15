@@ -33,8 +33,11 @@
 //! it fits; if nowhere, it tries again), facing the way its torso points (a
 //! centipede following on from where its segments lie); the ragdoll's
 //! parts ease over [`RISE`] seconds into its model's, posed as it goes on.
-//! Killed while limp, the ragdoll stays as its corpse. The player goes
-//! limp the same way ([`crate::player::Player::limp`]).
+//! Killed while limp, the ragdoll stays as its corpse; a limp centipede
+//! with a segment shot dead gets up at once where it lies, to come apart as
+//! it would standing. The player goes limp the same way
+//! ([`crate::player::Player::limp`]); dead, the body lies on (the view kept
+//! on it) and never gets up.
 
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
@@ -345,6 +348,22 @@ pub(crate) fn follow(
                     if c.chain {
                         b.lie(&chain);
                     }
+                    // A limp centipede's segment killed: up at once where
+                    // its segments lie, to come apart as it would standing.
+                    if c.chain && b.segments.iter().any(|s| s.health <= 0.0) {
+                        b.get_up_chain(&chain);
+                        b.rising = POSED;
+                        for p in &c.pieces {
+                            commands.entity(p.entity).try_despawn();
+                        }
+                        for &body in &c.bodies {
+                            physics.remove(body);
+                        }
+                        if let Some(rig) = c.rig {
+                            commands.entity(rig).try_insert(Visibility::Inherited);
+                        }
+                        return false;
+                    }
                     // (Not while the gravity gun holds it.)
                     match rise(c, (pos, vel), floor, dt, &mut world, b.held) {
                         Some(at) => {
@@ -365,15 +384,18 @@ pub(crate) fn follow(
                     (c.owner, c.life) = (None, c.age + LIFE.0);
                     false
                 }
+                // (The creature's gone: so's its ragdoll.)
                 Err(_) => {
-                    c.life = 0.0;
+                    (c.owner, c.life) = (None, 0.0);
                     false
                 }
             },
-            (Some(Owner::Player), Some((body, pos, rot))) if player.limp => {
+            // The player limp: kept with it, up again in time; dead, kept
+            // with it (the view on it) but never up.
+            (Some(Owner::Player), Some((body, pos, rot))) if player.limp || player.dead => {
                 let vel = physics.velocity_at(body, pos);
                 (player.pos, player.vel) = (pos, vel);
-                match rise(c, (pos, vel), floor, dt, &mut world, false) {
+                match rise(c, (pos, vel), floor, dt, &mut world, false).filter(|_| !player.dead) {
                     Some(at) => {
                         let ahead = rot * Vec3::NEG_Z;
                         player.get_up(at, (-ahead.x).atan2(-ahead.z));
@@ -382,13 +404,13 @@ pub(crate) fn follow(
                     None => false,
                 }
             }
-            // (The player's died meanwhile, or the like: a corpse.)
+            // (Back at the start after dying, or the like: a corpse.)
             (Some(Owner::Player), Some(_)) => {
                 (c.owner, c.life) = (None, c.age + LIFE.0);
                 false
             }
             (Some(_), None) => {
-                c.life = 0.0;
+                (c.owner, c.life) = (None, 0.0);
                 false
             }
             (None, _) => false,
@@ -520,6 +542,60 @@ mod tests {
         assert!((up.y - (HALF + RADIUS)).abs() < 0.1, "stood at {up}");
         let mut low = CollisionWorld::new([quad(0.0), quad(1.0)].concat(), 2.0);
         assert_eq!(standing_room(&mut low, at(0.0, 0.2, 0.0)), None);
+    }
+
+    /// A walker ragdoll laid in `w` a metre up, owned by `owner`.
+    fn laid(w: &mut World, owner: Option<Owner>) {
+        use bevy::ecs::system::RunSystemOnce;
+        let made = w
+            .run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
+                let lay = Lay { limbs: walker(Vec3::Y), mass: 75.0, vel: Vec3::ZERO, build: Build::Jointed, owner, rig: None, chain: false };
+                super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay)
+            })
+            .unwrap();
+        assert!(made);
+    }
+
+    #[test]
+    fn a_ragdoll_goes_with_its_creature() {
+        // Lying limp when the creature's gone (a new world): the ragdoll
+        // goes too, bodies and all, its place free again.
+        let mut w = ground();
+        let gone = w.spawn_empty().id();
+        w.despawn(gone);
+        laid(&mut w, Some(Owner::Creature(gone)));
+        step(&mut w, 60);
+        assert_eq!(w.resource::<Ragdolls>().count(), 0);
+        assert_eq!(w.resource::<Props>().physics.world.bodies.len(), 1, "bodies left behind");
+    }
+
+    #[test]
+    fn the_dead_player_never_gets_up() {
+        // Killed standing (laid dead), or killed lying limp: the body lies
+        // on (the view kept on it) and never gets up; back at the start, a
+        // corpse, gone in time.
+        for limp in [false, true] {
+            let mut w = ground();
+            {
+                let mut p = w.resource_mut::<Player>();
+                (p.limp, p.dead) = (true, !limp);
+            }
+            laid(&mut w, Some(Owner::Player));
+            if limp {
+                step(&mut w, 30);
+                w.resource_mut::<Player>().dead = true;
+            }
+            step(&mut w, (LIMP * 60.0) as usize + 60);
+            let p = w.resource::<Player>();
+            assert!(p.limp && p.dead && p.rising == 0.0 && p.pos.y < 0.6, "limp {limp}: got up ({} at {})", p.rising, p.pos);
+            assert!(w.resource::<Ragdolls>().root_of(Owner::Player).is_some());
+            {
+                let mut p = w.resource_mut::<Player>();
+                (p.limp, p.dead) = (false, false);
+            }
+            step(&mut w, (LIFE.1 * 60.0) as usize + 60);
+            assert_eq!(w.resource::<Ragdolls>().count(), 0);
+        }
     }
 
     #[test]
