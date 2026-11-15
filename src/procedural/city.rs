@@ -13,7 +13,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
-use super::interior::{self, FLATS_GLASS, Glazing, OFFICE_GLASS, Shell};
+use super::interior::{self, FLATS_GLASS, Glazing, OFFICE_GLASS, Round, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, ngon, rand, scale, srgb, tree, vary};
 use super::noise::perlin;
 use super::{NavGraph, World, finish, plural};
@@ -925,10 +925,41 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
             let color = vary(pick(rng, &glass), rng, 0.05);
             let c = lot.centre();
             let r = lot.w.min(lot.dep) * 0.5;
-            let foot = ngon(c, r, 14, rand(rng, 0.0, 1.0));
-            b.prism(&foot, 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
-            let crown = ngon(c, r * 0.8, 14, 0.2);
-            b.prism(&crown, h, h + 3.0, Walls::plain(Mat::Plain, scale(color, 0.8)), Some((Mat::Plain, roof)), None, true);
+            let turn = rand(rng, 0.0, 1.0);
+            if inside {
+                // Gone into: the tower round its core of stairs, its door
+                // on the street; the crown a room on its roof, the stairs
+                // coming up into it, a door out onto the roof.
+                let (plaster, floor) = insides(kind, rng);
+                let storeys = (h / OFFICE.1).round() as usize;
+                let front = -lot.n;
+                let tower = Round {
+                    c,
+                    r,
+                    sides: 14,
+                    turn,
+                    front,
+                    storeys,
+                    storey: OFFICE.1,
+                    base: 0.0,
+                    outside: facade(Mat::Office, color, OFFICE),
+                    glazing: Some(OFFICE_GLASS),
+                    plaster,
+                    floor,
+                    flat_roof: Some((Mat::Plain, roof)),
+                    stairs: true,
+                    grounded: true,
+                };
+                let made = interior::build_round(b, &tower, rng);
+                (counts.rooms, counts.open) = (counts.rooms + made.rooms, counts.open + 1);
+                let crown = Round { r: r * 0.8, turn: 0.2, storeys: 1, storey: 3.0, base: h, outside: Walls::plain(Mat::Plain, scale(color, 0.8)), glazing: None, stairs: false, grounded: false, ..tower };
+                interior::build_round(b, &crown, rng);
+            } else {
+                let foot = ngon(c, r, 14, turn);
+                b.prism(&foot, 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
+                let crown = ngon(c, r * 0.8, 14, 0.2);
+                b.prism(&crown, h, h + 3.0, Walls::plain(Mat::Plain, scale(color, 0.8)), Some((Mat::Plain, roof)), None, true);
+            }
             if rng.chance(0.5) {
                 super::mesh::cone(b, at(c, h + 3.0), rand(rng, 8.0, 16.0), r * 0.3, 8, scale(roof, 1.2), true);
             }
