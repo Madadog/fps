@@ -46,7 +46,8 @@
 //!   (0: unlimited; N: that many of everything), pickups (how many boxes lie
 //!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
-//!   that far to the right (left if negative), e.g. walker:5,fly:3,cube:4,
+//!   that far to the right (left if negative), walking ones on the ground
+//!   there (within 6 m of the player's feet), e.g. walker:5,fly:3,cube:4,
 //!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7:as=car,
 //!   ball:4@2:wood; any creature by the start of its name, any of the spawn
 //!   menu's shapes (box, ball, capsule, cylinder, cone, ramp, plank, wheel,
@@ -1226,7 +1227,7 @@ fn shoot(
     settings: Res<PlayerSettings>,
     creature_assets: Option<Res<CreatureAssets>>,
     (cube_assets, vehicle_assets): (Option<Res<PropAssets>>, Option<Res<VehicleAssets>>),
-    (mut props, mut meshes): (ResMut<Props>, ResMut<Assets<Mesh>>),
+    (mut props, mut meshes, mut world): (ResMut<Props>, ResMut<Assets<Mesh>>, ResMut<crate::collision::CollisionWorld>),
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving): (ResMut<SpawnSettings>, Res<Driving>),
     (creatures, onlookers): (Query<&Creature>, Query<&Onlooker>),
@@ -1253,6 +1254,12 @@ fn shoot(
             let forward = player.look_rotation() * Vec3::NEG_Z;
             let size = shot.num("cube").unwrap_or(1.0);
             let feet = player.pos.y - if player.mode == MoveMode::Walk { HALF + RADIUS } else { 0.0 };
+            // (The ground where each goes, a few metres either way of the
+            // player's feet: on terrain or waves, it's not at their height.)
+            let mut ground = |p: Vec3| {
+                let (top, bottom) = (Vec3::new(p.x, feet + 6.0, p.z), Vec3::new(p.x, feet - 6.0, p.z));
+                world.raycast_static(top, bottom).map_or(feet, |(t, _)| top.y - 12.0 * t)
+            };
             let mut stacked: Vec<f32> = Vec::new();
             let ahead: Vec<String> = shot.get("ahead").unwrap_or("").split(',').map(str::to_string).collect();
             for (k, item) in ahead.iter().enumerate() {
@@ -1273,7 +1280,7 @@ fn shoot(
                     let below = stacked.iter().filter(|m| **m == metres).count() as f32;
                     stacked.push(metres);
                     if player.mode == MoveMode::Walk {
-                        pos.y = feet + size * (0.5 + below) + 0.002 * below;
+                        pos.y = ground(pos) + size * (0.5 + below) + 0.002 * below;
                     } else {
                         pos.y += size * below;
                     }
@@ -1290,7 +1297,7 @@ fn shoot(
                     let (_, half) = shape.form();
                     let up = (0..8).map(|k| (rot * (Vec3::new([-1.0, 1.0][k & 1], [-1.0, 1.0][(k >> 1) & 1], [-1.0, 1.0][k >> 2]) * half)).y).fold(0.0, f32::max);
                     if player.mode == MoveMode::Walk {
-                        pos.y = feet + up + 0.01;
+                        pos.y = ground(pos) + up + 0.01;
                     }
                     let e = props::spawn(&mut commands, cube_assets, &mut meshes, &mut props, shape, stuff, pos, rot);
                     name(&mut shot, e);
@@ -1302,7 +1309,7 @@ fn shoot(
                 if let (Some(vehicle), Some(assets)) = (vehicle, &vehicle_assets) {
                     let rest: Vec<&str> = words.collect();
                     let turn = if rest.contains(&"ahead") { 0.0 } else { -std::f32::consts::FRAC_PI_2 };
-                    pos.y = feet;
+                    pos.y = ground(pos);
                     let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
                     let e = vehicles::spawn(&mut commands, assets, v, &mut rng.0);
                     name(&mut shot, e);
@@ -1315,7 +1322,7 @@ fn shoot(
                 }
                 let species = Species::named(kind).unwrap_or(Species::Walker);
                 if species != Species::Fly {
-                    pos.y = player.pos.y;
+                    pos.y = ground(pos) + player.pos.y - feet;
                 }
                 let mut brain = Brain::new(species, pos, shot.num("toughness").unwrap_or(1.0), &mut rng.0);
                 for extra in words {
