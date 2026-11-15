@@ -52,6 +52,13 @@
 //! helicopter's: the rotor's, and how high it is). A car's steering wheel
 //! turns with the steering, up to 120° either way at full lock, its
 //! column running into the dashboard, the driver's hands turning with it.
+//! Its pedals go down as they're pressed, the right foot on whichever is
+//! (the brake slowing, the throttle pulling away or backing up); the
+//! handbrake comes up while it's held, and the gear stick goes through its
+//! gate as the gears change, the right hand going to each. The
+//! helicopter's cyclic leans as it tilts, its collective rises as it
+//! climbs and its pedals go with its turn; the motorcycle's bars, fork and
+//! front wheel turn together about its steering head.
 //!
 //! Their models are built in parts, each turning about its own pivot: the
 //! shell in three zones along it (front, cabin, back; the helicopter's
@@ -176,6 +183,13 @@ pub struct Spec {
     pub(crate) grips: [Vec3; 2],
     pub(crate) feet: [Vec3; 2],
     pub(crate) lean: f32,
+    /// The cab's controls: the floor its pedals hang over; where the gear
+    /// stick stands and its knob is, and where the handbrake's hinged (a
+    /// car's; the helicopter's cyclic and collective stand there, their
+    /// grips the hands').
+    pub(crate) floor: f32,
+    pub(crate) stick: (Vec3, Vec3),
+    pub(crate) lever: Vec3,
     camera: (f32, f32),
     /// Leans into its turns (the motorcycle), its rider keeping it up.
     leans: bool,
@@ -253,6 +267,9 @@ const MOTORCYCLE: Spec = Spec {
     grips: [Vec3::new(-0.3, 1.16, -0.42), Vec3::new(0.3, 1.16, -0.42)],
     feet: [Vec3::new(-0.22, 0.46, 0.02), Vec3::new(0.22, 0.46, 0.02)],
     lean: -0.5,
+    floor: 0.0,
+    stick: (Vec3::ZERO, Vec3::ZERO),
+    lever: Vec3::ZERO,
     camera: (1.6, 4.0),
     leans: true,
     weight: 0.6,
@@ -277,6 +294,9 @@ const SEDAN: Spec = Spec {
     grips: [Vec3::new(-0.54, 1.08, -0.21), Vec3::new(-0.22, 1.08, -0.21)],
     feet: [Vec3::new(-0.48, 0.47, -0.36), Vec3::new(-0.28, 0.47, -0.36)],
     lean: 0.25,
+    floor: 0.42,
+    stick: (Vec3::new(0.0, 0.62, -0.25), Vec3::new(0.0, 0.779, -0.307)),
+    lever: Vec3::new(0.0, 0.64, -0.02),
     camera: (1.9, 6.0),
     leans: false,
     weight: 1.0,
@@ -303,6 +323,9 @@ const JEEP: Spec = Spec {
     grips: [Vec3::new(-0.58, 1.42, -0.19), Vec3::new(-0.26, 1.42, -0.19)],
     feet: [Vec3::new(-0.52, 0.73, -0.32), Vec3::new(-0.32, 0.73, -0.32)],
     lean: 0.15,
+    floor: 0.68,
+    stick: (Vec3::new(-0.04, 0.68, -0.3), Vec3::new(-0.04, 1.04, -0.364)),
+    lever: Vec3::new(0.16, 0.7, -0.05),
     camera: (2.2, 6.5),
     leans: false,
     weight: 1.2,
@@ -327,6 +350,9 @@ const HELICOPTER: Spec = Spec {
     grips: [Vec3::new(-0.5, 0.82, -0.55), Vec3::new(-0.25, 0.98, -0.78)],
     feet: [Vec3::new(-0.35, 0.54, -0.92), Vec3::new(-0.15, 0.54, -0.92)],
     lean: 0.05,
+    floor: 0.5,
+    stick: (Vec3::new(-0.25, 0.5, -0.72), Vec3::new(-0.25, 0.98, -0.78)),
+    lever: Vec3::new(-0.5, 0.55, -0.25),
     camera: (2.6, 11.0),
     leans: false,
     weight: 0.8,
@@ -468,6 +494,8 @@ pub struct Vehicle {
     pub rotor: f32,
     pub spin: f32,
     veer: f32,
+    /// How the driver works the cab's controls (for show).
+    pub cab: Cab,
     /// The gear it's in (1 up; -1: reverse; 0: it has none), how long is
     /// left of changing it, and the engine's revs as a share of its red
     /// line.
@@ -492,6 +520,58 @@ pub struct Vehicle {
     dent: Vec3,
     /// How fast it should be going after the coming step, all else equal.
     expect: Option<Vec3>,
+}
+
+/// How the driver works the cab's controls, for show: each eased towards
+/// what's asked ([`Vehicle::work`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cab {
+    /// How far the pedals are pushed: a car's brake and throttle (0 up to 1
+    /// down); the helicopter's left and right (-1 back to 1 forward, one
+    /// coming back as the other goes forward). Where a car's driver's right
+    /// foot is: 0 on the throttle, 1 on the brake.
+    pub pedals: [f32; 2],
+    pub foot: f32,
+    /// The handbrake (0 down to 1 up); the gear stick's knob, in its gate
+    /// (across, and along: ahead below 0); where the right hand is: on the
+    /// wheel (0), or on the gear stick or the handbrake (1).
+    pub handbrake: f32,
+    pub knob: Vec2,
+    pub hand: f32,
+    /// The helicopter's collective (-1 down to 1 up).
+    pub collective: f32,
+}
+
+/// How far a pedal turns pushed down (or forward), the handbrake up and the
+/// collective up (rad); how far the cyclic leans as far as the helicopter
+/// tilts.
+const PEDAL_TRAVEL: f32 = 0.4;
+const LEVER_UP: f32 = 0.45;
+const COLLECTIVE_UP: f32 = 0.3;
+const CYCLIC_LEAN: f32 = 1.6;
+/// The gear stick's gate: where its knob goes for each gear (first up;
+/// reverse last), across and along (m).
+const GATE: [Vec2; 6] = [
+    Vec2::new(-0.035, -0.04),
+    Vec2::new(-0.035, 0.04),
+    Vec2::new(0.0, -0.04),
+    Vec2::new(0.0, 0.04),
+    Vec2::new(0.035, -0.04),
+    Vec2::new(0.035, 0.04),
+];
+/// How fast the knob goes through the gate (m/s).
+const KNOB_SPEED: f32 = 0.7;
+
+/// The knob of a gear stick at `knob` moved towards `to` by `step`, as the
+/// gate lets it: back to the middle, across, then on.
+fn through_gate(knob: Vec2, to: Vec2, step: f32) -> Vec2 {
+    if (knob.x - to.x).abs() > 1e-4 {
+        if knob.y.abs() > 1e-4 {
+            return Vec2::new(knob.x, toward(knob.y, 0.0, step));
+        }
+        return Vec2::new(toward(knob.x, to.x, step), 0.0);
+    }
+    Vec2::new(to.x, toward(knob.y, to.y, step))
 }
 
 /// `a` moved towards `b` by at most `step`.
@@ -571,6 +651,7 @@ impl Vehicle {
             rotor: 0.0,
             spin: 0.0,
             veer: 0.0,
+            cab: Cab::default(),
             gear: if kind == Kind::Helicopter { 0 } else { 1 },
             shifting: 0.0,
             rev: 0.0,
@@ -658,16 +739,110 @@ impl Vehicle {
         Some((hub, Quat::from_axis_angle(axis, -self.steer * WHEEL_LOCK)))
     }
 
+    /// The cab's controls worked as `c` asks (driven; or let be), for
+    /// `dt`: a car's pedals down, the right foot on whichever's pressed
+    /// (the brake when slowing, the throttle pulling away or backing up),
+    /// the handbrake up while it's held, the gear stick through its gate to
+    /// each gear (the right hand going to it to change, and to the
+    /// handbrake while that's held); the helicopter's pedals with its turn,
+    /// its collective with its climb.
+    pub fn work(&mut self, c: Controls, driven: bool, dt: f32) {
+        let ease = |rate: f32| 1.0 - (-rate * dt).exp();
+        let cab = &mut self.cab;
+        match self.kind {
+            Kind::Helicopter => {
+                let yaw = if driven { self.veer / TURN } else { 0.0 };
+                for (k, want) in [yaw, -yaw].into_iter().enumerate() {
+                    cab.pedals[k] += (want.clamp(-1.0, 1.0) - cab.pedals[k]) * ease(10.0);
+                }
+                let lift = if driven { c.lift.clamp(-1.0, 1.0) } else { 0.0 };
+                cab.collective += (lift - cab.collective) * ease(8.0);
+            }
+            Kind::Sedan | Kind::Jeep => {
+                let pressed = if driven { c.throttle.clamp(-1.0, 1.0) } else { 0.0 };
+                let braking = (pressed < 0.0 && self.gear > 0) || (pressed > 0.0 && self.gear < 0);
+                let want = [if braking { pressed.abs() } else { 0.0 }, if braking { 0.0 } else { pressed.abs() }];
+                for k in 0..2 {
+                    cab.pedals[k] += (want[k] - cab.pedals[k]) * ease(12.0);
+                }
+                // (The foot stays on the brake until it's let go.)
+                let foot = if braking || (cab.foot > 0.5 && pressed == 0.0 && cab.pedals[0] > 0.05) { 1.0 } else { 0.0 };
+                cab.foot += (foot - cab.foot) * ease(14.0);
+                let held = driven && c.handbrake;
+                cab.handbrake += (held as u8 as f32 - cab.handbrake) * ease(14.0);
+                // The hand to the stick, then the stick through the gate.
+                let gate = if self.gear < 0 { GATE[5] } else { GATE[(self.gear.max(1) as usize - 1).min(4)] };
+                let changing = self.shifting > 0.0 || cab.knob.distance(gate) > 1e-3;
+                if cab.hand > 0.7 || !driven {
+                    cab.knob = through_gate(cab.knob, gate, KNOB_SPEED * dt);
+                }
+                let hand = (driven && (changing || held)) as u8 as f32;
+                cab.hand += (hand - cab.hand) * ease(20.0);
+            }
+            Kind::Motorcycle => (),
+        }
+    }
+
+    /// Where a control (by its part's role) is hinged in its frame, and how
+    /// it's turned now: the steering wheel; the motorcycle's bars and
+    /// fork, about its steering head; the pedals, handbrake and gear stick;
+    /// the helicopter's cyclic, with how it tilts, and collective.
+    pub fn control(&self, role: Role) -> Option<(Vec3, Quat)> {
+        let s = self.spec();
+        let cab = &self.cab;
+        match role {
+            Role::Steering => self.wheel_turn(),
+            Role::Bars => {
+                let axis = (HEAD - AXLE).normalize();
+                Some((HEAD, Quat::from_axis_angle(axis, -self.steer * s.steer)))
+            }
+            Role::Pedal(k) => {
+                let f = s.feet[k];
+                Some((Vec3::new(f.x, s.floor + 0.14, f.z - 0.14), Quat::from_rotation_x(PEDAL_TRAVEL * cab.pedals[k])))
+            }
+            Role::Handbrake => Some((s.lever, Quat::from_rotation_x(-LEVER_UP * cab.handbrake))),
+            Role::Gear => {
+                let long = s.stick.0.distance(s.stick.1).max(0.05);
+                Some((s.stick.0, Quat::from_rotation_x(cab.knob.y / long) * Quat::from_rotation_z(-cab.knob.x / long)))
+            }
+            Role::Cyclic => Some((s.stick.0, Quat::from_rotation_x(self.tilt.x * CYCLIC_LEAN) * Quat::from_rotation_z(self.tilt.y * CYCLIC_LEAN))),
+            Role::Collective => Some((s.lever, Quat::from_rotation_x(COLLECTIVE_UP * cab.collective))),
+            _ => None,
+        }
+    }
+
+    /// `p` (in its frame) on the control `role`, where it is now.
+    fn on(&self, role: Role, p: Vec3) -> Vec3 {
+        self.control(role).map_or(p, |(at, turn)| at + turn * (p - at))
+    }
+
     pub fn seat(&self) -> Seat {
         let s = self.spec();
         let rot = self.shown();
-        // (Hands on the wheel, turning with it.)
-        let grips = match self.wheel_turn() {
-            Some((hub, turn)) => s.grips.map(|g| hub + turn * (g - hub)),
-            None => s.grips,
+        // The hands on what they hold, as it's turned: a car's wheel (the
+        // right going to the gear stick to change and to the handbrake while
+        // it's held); the motorcycle's bars; the helicopter's collective and
+        // cyclic. The feet on the pedals as they're pushed (a car's right
+        // on whichever's pressed, the left beside them), or the footpegs.
+        let cab = &self.cab;
+        let (grips, feet) = match self.kind {
+            Kind::Sedan | Kind::Jeep => {
+                let wheel = s.grips.map(|g| self.on(Role::Steering, g));
+                let lever = self.on(Role::Handbrake, s.lever + Vec3::new(0.0, 0.03, 0.2));
+                let other = if cab.handbrake > 0.01 { lever } else { self.on(Role::Gear, s.stick.1) };
+                let right = wheel[1].lerp(other, cab.hand.clamp(0.0, 1.0));
+                let pedal = |k: usize| self.on(Role::Pedal(k), s.feet[k]);
+                let rest = s.feet[0] + Vec3::new(-0.16, 0.0, 0.06);
+                ([wheel[0], right], [rest, pedal(1).lerp(pedal(0), cab.foot.clamp(0.0, 1.0))])
+            }
+            Kind::Motorcycle => (s.grips.map(|g| self.on(Role::Bars, g)), s.feet),
+            Kind::Helicopter => {
+                let feet = [0, 1].map(|k| self.on(Role::Pedal(k), s.feet[k]));
+                ([self.on(Role::Collective, s.grips[0]), self.on(Role::Cyclic, s.grips[1])], feet)
+            }
         };
         let [l, r] = grips.map(|g| g - s.hips);
-        let [lf, rf] = s.feet.map(|f| f - s.hips);
+        let [lf, rf] = feet.map(|f| f - s.hips);
         Seat {
             hips: self.pos + rot * s.hips,
             rot,
@@ -1437,11 +1612,6 @@ const CRASH_WEAR: f32 = 0.6;
 const WRECK_BLAST: (f32, f32, f32) = (6.0, 80.0, 14.0);
 
 impl Ride {
-    /// The first of its parts that's `role`.
-    fn piece(&self, role: Role) -> Option<&Piece> {
-        self.pieces.iter().find(|p| p.role == role)
-    }
-
     /// The share of its health `damage` takes, as the settings say (none:
     /// it doesn't take it; a wreck does, but not from the blast that
     /// wrecked it).
@@ -2326,6 +2496,9 @@ fn animate(
     let ease = 1.0 - (-10.0 * time.delta_secs()).exp();
     for (e, mut ride) in &mut rides {
         let ride = &mut *ride;
+        if dt > 0.0 {
+            ride.v.work(ride.controls, ride.driven, dt);
+        }
         // How things are pushed about in it (gravity, its speeding up and
         // slowing down and turning), and the wind of its going.
         let v = &ride.v;
@@ -2362,11 +2535,15 @@ fn animate(
         if let Ok(mut tf) = transforms.get_mut(e) {
             (tf.translation, tf.rotation) = (v.pos, v.shown());
         }
-        // The steering wheel turned as it steers.
-        if let (Some(wheel), Some((_, turn))) = (ride.piece(Role::Steering), v.wheel_turn())
-            && let Ok(mut tf) = transforms.get_mut(wheel.entity)
-        {
-            tf.rotation = turn;
+        // The controls as they're worked: the steering wheel (the
+        // motorcycle's bars) turned as it steers, the pedals, levers and
+        // sticks.
+        for p in ride.pieces.iter().filter(|p| !p.gone) {
+            if let Some((_, turn)) = v.control(p.role)
+                && let Ok(mut tf) = transforms.get_mut(p.entity)
+            {
+                tf.rotation = turn;
+            }
         }
         let s = v.spec();
         let fronts = s.wheels.len() / 2;
@@ -2375,7 +2552,12 @@ fn animate(
                 let steer = if k < fronts { -v.steer * s.steer } else { 0.0 };
                 let travel = v.travel[k].clamp(-REACH_DOWN, 0.25);
                 tf.translation = Vec3::new(x, s.wheel.0 + travel, z);
-                tf.rotation = Quat::from_rotation_y(steer) * Quat::from_rotation_x(-v.rolled);
+                // (The motorcycle's turns with its fork, about its head.)
+                let turned = match v.control(Role::Bars).filter(|_| k < fronts) {
+                    Some((_, turn)) => turn,
+                    None => Quat::from_rotation_y(steer),
+                };
+                tf.rotation = turned * Quat::from_rotation_x(-v.rolled);
             }
         }
         if let Some((main, tail)) = ride.rotors {
@@ -2770,10 +2952,12 @@ impl Model {
     }
 }
 
-/// Pedals under the feet (on a floor at `floor`): the left a brake, the
-/// right the throttle, each hinged along its top.
-fn pedals(m: &mut Model, feet: [Vec3; 2], floor: f32) {
-    for (k, f) in feet.into_iter().enumerate() {
+/// Pedals under the feet (over the cab's floor), each hinged at the top
+/// of its arm (where [`Vehicle::control`] has it): a car's left the brake,
+/// its right the throttle.
+fn pedals(m: &mut Model, s: &Spec) {
+    let floor = s.floor;
+    for (k, f) in s.feet.into_iter().enumerate() {
         let pivot = Vec3::new(f.x, floor + 0.14, f.z - 0.14);
         let pedal = &mut m.part(Role::Pedal(k), pivot)[BODY];
         pedal.cuboid(Vec3::new(f.x, floor + 0.05, f.z - 0.04), Vec3::new(0.045, 0.01, 0.075), Quat::from_rotation_x(-0.5), c(TRIM));
@@ -2781,15 +2965,18 @@ fn pedals(m: &mut Model, feet: [Vec3; 2], floor: f32) {
     }
 }
 
-/// A gear stick standing up from `base` to a knob at `top`.
-fn gear_stick(m: &mut Model, base: Vec3, top: Vec3) {
+/// A gear stick standing where the spec says, up to its knob.
+fn gear_stick(m: &mut Model, s: &Spec) {
+    let (base, knob) = s.stick;
     let stick = &mut m.part(Role::Gear, base)[BODY];
-    stick.tube(base, top, (0.012, 0.012), 5, c(METAL));
-    stick.ball(top + (top - base).normalize() * 0.02, Vec3::splat(0.03), 1, c(DARK));
+    stick.tube(base, knob - (knob - base).normalize() * 0.02, (0.012, 0.012), 5, c(METAL));
+    stick.ball(knob, Vec3::splat(0.03), 1, c(DARK));
 }
 
-/// A handbrake lever lying back from its pivot at `at` (lifted while on).
-fn handbrake(m: &mut Model, at: Vec3) {
+/// A handbrake lever lying back from its hinge where the spec says
+/// (lifted while on).
+fn handbrake(m: &mut Model, s: &Spec) {
+    let at = s.lever;
     let lever = &mut m.part(Role::Handbrake, at)[BODY];
     lever.cuboid(at + Vec3::new(0.0, 0.015, 0.1), Vec3::new(0.02, 0.015, 0.12), Quat::IDENTITY, c(DARK));
     lever.cuboid(at + Vec3::new(0.0, 0.02, 0.2), Vec3::new(0.022, 0.018, 0.035), Quat::IDENTITY, c(TRIM));
@@ -2940,9 +3127,9 @@ fn sedan() -> Vec<Part> {
     let hub = (s.grips[0] + s.grips[1]) * 0.5;
     steering_wheel_column(&mut body, hub, Vec3::new(-0.38, 1.03, -0.68));
     m.part(Role::Steering, hub)[BODY].append(steering_wheel().moved(hub));
-    pedals(&mut m, s.feet, 0.42);
-    gear_stick(&mut m, Vec3::new(0.0, 0.62, -0.25), Vec3::new(0.0, 0.76, -0.3));
-    handbrake(&mut m, Vec3::new(0.0, 0.64, -0.02));
+    pedals(&mut m, s);
+    gear_stick(&mut m, s);
+    handbrake(&mut m, s);
     for (k, x) in [-0.62f32, 0.62].into_iter().enumerate() {
         slab(&mut m.part(Role::Lamp(Some(k)), Vec3::new(x, 0.83, -2.255))[LAMPS], (x - 0.2, x + 0.2), (0.76, 0.9), (-2.265, -2.245), Color::WHITE);
         slab(&mut m.part(Role::Lamp(None), Vec3::new(x, 0.85, 2.255))[LAMPS], (x - 0.18, x + 0.18), (0.8, 0.9), (2.245, 2.265), srgb(220, 30, 30));
@@ -3065,9 +3252,9 @@ fn jeep() -> Vec<Part> {
     let hub = (s.grips[0] + s.grips[1]) * 0.5;
     steering_wheel_column(&mut body, hub, Vec3::new(-0.42, 1.3, -0.64));
     m.part(Role::Steering, hub)[BODY].append(steering_wheel().moved(hub));
-    pedals(&mut m, s.feet, 0.68);
-    gear_stick(&mut m, Vec3::new(-0.04, 0.68, -0.3), Vec3::new(-0.04, 1.02, -0.36));
-    handbrake(&mut m, Vec3::new(0.16, 0.7, -0.05));
+    pedals(&mut m, s);
+    gear_stick(&mut m, s);
+    handbrake(&mut m, s);
     jeep_details(&mut m, &mut body, &mut lamps);
     // Windscreen and its frame; the roll bar, and the cage over the seats
     // with a grille for a roof; bumpers and grille.
@@ -3302,15 +3489,14 @@ fn helicopter() -> Vec<Part> {
     slab(&mut body, (-0.35, 0.35), (0.85, 1.08), (-1.25, -1.12), c(DARK));
     let s = &HELICOPTER;
     let [lever, stick] = s.grips;
-    let cyclic = Vec3::new(stick.x, 0.5, stick.z + 0.06);
+    let (cyclic, collective) = (s.stick.0, s.lever);
     let part = &mut m.part(Role::Cyclic, cyclic)[BODY];
     part.tube(cyclic, stick, (0.022, 0.022), 5, c(DARK));
     part.ball(stick, Vec3::splat(0.035), 0, c(TRIM));
-    let collective = Vec3::new(lever.x, 0.55, -0.25);
     let part = &mut m.part(Role::Collective, collective)[BODY];
     part.tube(collective, lever, (0.022, 0.022), 5, c(DARK));
     part.ball(lever, Vec3::splat(0.035), 0, c(TRIM));
-    pedals(&mut m, s.feet, 0.5);
+    pedals(&mut m, s);
     // The bulkhead: low across the hull, then up into the dome as it is
     // there, closing the cabin off behind.
     slab(&mut body, (-0.5, 0.5), (0.55, RIM), (BULKHEAD, BULKHEAD + 0.05), c(DARK));
@@ -4235,6 +4421,121 @@ mod tests {
         }
         // The motorcycle and the helicopter have none.
         assert!(Vehicle::new(Kind::Motorcycle, Vec3::ZERO, Quat::IDENTITY).wheel_turn().is_none());
+    }
+
+    /// `v`'s cab worked as `c` asks (driven) for `secs`.
+    fn work(v: &mut Vehicle, c: Controls, secs: f32) {
+        for _ in 0..(secs * 60.0) as usize {
+            v.work(c, true, 1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn the_pedals_go_down_with_the_controls_and_the_right_foot_to_whichever_is_pressed() {
+        for kind in [Kind::Sedan, Kind::Jeep] {
+            let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+            let s = v.spec();
+            let foot = |v: &Vehicle| v.seat().reach[3] + s.hips;
+            let pad = |v: &Vehicle, k: usize| v.on(Role::Pedal(k), s.feet[k]);
+            // Pulling away: the throttle down, the foot on it.
+            work(&mut v, Controls { throttle: 1.0, ..default() }, 0.5);
+            assert!(v.cab.pedals[1] > 0.95 && v.cab.pedals[0] < 0.05, "{kind:?} {:?}", v.cab);
+            assert!(foot(&v).distance(pad(&v, 1)) < 1e-3 && pad(&v, 1).distance(s.feet[1]) > 0.02);
+            // Slowing (going ahead in a gear): the brake, the foot moving over.
+            work(&mut v, Controls { throttle: -1.0, ..default() }, 0.5);
+            assert!(v.cab.pedals[0] > 0.95 && v.cab.pedals[1] < 0.05 && foot(&v).distance(pad(&v, 0)) < 1e-2, "{kind:?} {:?}", v.cab);
+            // Backing up (in reverse), it's the throttle again.
+            v.gear = -1;
+            work(&mut v, Controls { throttle: -1.0, ..default() }, 0.5);
+            assert!(v.cab.pedals[1] > 0.95 && foot(&v).distance(pad(&v, 1)) < 1e-2, "{kind:?} {:?}", v.cab);
+            // Let go, they come up; the left foot rests beside them.
+            work(&mut v, Controls::default(), 0.5);
+            assert!(v.cab.pedals.iter().all(|p| *p < 0.01));
+            assert!((v.seat().reach[2] + s.hips).distance(s.feet[0]) > 0.1);
+        }
+    }
+
+    #[test]
+    fn the_handbrake_comes_up_with_the_right_hand_on_it_and_the_gear_stick_moves_through_its_gate() {
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        let s = v.spec();
+        let hand = |v: &Vehicle| v.seat().reach[1] + s.hips;
+        work(&mut v, Controls::default(), 0.5);
+        assert!(v.cab.knob.distance(GATE[0]) < 1e-3 && v.cab.hand < 0.01, "in first, the hand on the wheel: {:?}", v.cab);
+        let wheel = hand(&v);
+        // Held: up, the hand on it; let go, down, the hand back.
+        work(&mut v, Controls { handbrake: true, ..default() }, 0.5);
+        let grip = v.on(Role::Handbrake, s.lever + Vec3::new(0.0, 0.03, 0.2));
+        assert!(v.cab.handbrake > 0.95 && hand(&v).distance(grip) < 1e-2 && grip.y > s.lever.y + 0.08, "{:?}", v.cab);
+        work(&mut v, Controls::default(), 0.5);
+        assert!(v.cab.handbrake < 0.01 && hand(&v).distance(wheel) < 1e-2);
+        // Changing up: the hand to the stick, the knob back through the
+        // middle and on to second; then the hand back on the wheel.
+        (v.gear, v.shifting) = (2, s.shift);
+        let (mut middle, mut on_knob) = (false, false);
+        for _ in 0..30 {
+            v.work(Controls::default(), true, 1.0 / 60.0);
+            v.shifting = (v.shifting - 1.0 / 60.0).max(0.0);
+            middle |= v.cab.knob.y.abs() < 0.005;
+            on_knob |= hand(&v).distance(v.on(Role::Gear, s.stick.1)) < 0.03;
+        }
+        assert!(middle && on_knob && v.cab.knob.distance(GATE[1]) < 1e-3, "{:?}", v.cab);
+        work(&mut v, Controls::default(), 0.5);
+        assert!(hand(&v).distance(wheel) < 1e-2);
+        // The stick leans with its knob: second is back from first.
+        let knob = v.on(Role::Gear, s.stick.1);
+        assert!(knob.z > s.stick.1.z + 0.02, "{knob}");
+    }
+
+    #[test]
+    fn the_helicopter_cyclic_tilts_with_it_and_the_collective_and_pedals_go_with_its_climb_and_turn() {
+        let mut v = Vehicle::new(Kind::Helicopter, Vec3::ZERO, Quat::IDENTITY);
+        let s = v.spec();
+        let [lever, stick] = s.grips;
+        // Nose down (going ahead): the cyclic forward, the right hand with it.
+        v.tilt = Vec2::new(-0.2, 0.0);
+        let top = v.on(Role::Cyclic, stick);
+        assert!(top.z < stick.z - 0.05 && (v.seat().reach[1] + s.hips).distance(top) < 1e-4, "{top}");
+        // Banking left: it leans left.
+        v.tilt = Vec2::new(0.0, 0.2);
+        assert!(v.on(Role::Cyclic, stick).x < stick.x - 0.05);
+        // Climbing: the collective up, the left hand with it.
+        work(&mut v, Controls { lift: 1.0, ..default() }, 1.0);
+        let up = v.on(Role::Collective, lever);
+        assert!(up.y > lever.y + 0.05 && (v.seat().reach[0] + s.hips).distance(up) < 1e-4, "{up}");
+        // Turning left: the left pedal forward, the right back.
+        v.veer = TURN;
+        work(&mut v, Controls::default(), 1.0);
+        let feet = [0, 1].map(|k| v.on(Role::Pedal(k), s.feet[k]));
+        assert!(feet[0].z < s.feet[0].z - 0.02 && feet[1].z > s.feet[1].z + 0.02, "{feet:?}");
+        assert!((v.seat().reach[2] + s.hips).distance(feet[0]) < 1e-4);
+    }
+
+    #[test]
+    fn the_motorcycle_bars_fork_and_front_wheel_turn_as_one_with_the_hands_on_the_grips() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(16));
+        w.insert_resource(time);
+        w.insert_resource(Driving::default());
+        let mut v = Vehicle::new(Kind::Motorcycle, Vec3::ZERO, Quat::IDENTITY);
+        v.steer = 0.8;
+        let e = spawned(&mut w, v.clone());
+        w.run_system_once(animate).unwrap();
+        let ride = w.get::<Ride>(e).unwrap();
+        let (head, turn) = ride.v.control(Role::Bars).unwrap();
+        let bars = ride.pieces.iter().find(|p| p.role == Role::Bars).unwrap();
+        assert_eq!(bars.pivot, head);
+        assert!(w.get::<Transform>(bars.entity).unwrap().rotation.angle_between(turn) < 1e-3);
+        let wheel = w.get::<Transform>(ride.wheels[0]).unwrap().rotation * Quat::from_rotation_x(ride.v.rolled);
+        assert!(wheel.angle_between(turn) < 1e-3 && turn.angle_between(Quat::IDENTITY) > 0.3);
+        // About the steering head: the axle stays where it is; the grips
+        // turn with the bars, and the hands with them.
+        assert!((head + turn * (AXLE - head)).distance(AXLE) < 1e-4);
+        let s = v.spec();
+        let grip = head + turn * (s.grips[1] - head);
+        assert!(grip.distance(s.grips[1]) > 0.1 && (v.seat().reach[1] + s.hips).distance(grip) < 1e-4);
     }
 
     /// The models' assets, none of them made into meshes (each wreck in

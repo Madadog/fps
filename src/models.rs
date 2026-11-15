@@ -4302,11 +4302,13 @@ mod tests {
             // The model's root, in the vehicle's frame (the pelvis at the hips).
             let root = spec.hips - WALKER_JOINTS[walker::PELVIS].1;
             let at = |part: usize, p: Vec3| root + g[part].transform_point(p);
+            // (Where the seat puts them: on the grips, the pedals or beside them.)
             for side in 0..2 {
                 let hand = at(walker::FOREARMS[side], HAND);
                 let foot = at(walker::SHINS[side], FOOT);
-                assert!(hand.distance(spec.grips[side]) < 0.03, "{kind:?} hand {side} at {hand}, not {}", spec.grips[side]);
-                assert!(foot.distance(spec.feet[side]) < 0.03, "{kind:?} foot {side} at {foot}, not {}", spec.feet[side]);
+                let (grip, pedal) = (spec.hips + seat.reach[side], spec.hips + seat.reach[2 + side]);
+                assert!(hand.distance(grip) < 0.03, "{kind:?} hand {side} at {hand}, not {grip}");
+                assert!(foot.distance(pedal) < 0.03, "{kind:?} foot {side} at {foot}, not {pedal}");
                 // Knees forward of the hips; elbows down, below the shoulders.
                 let (knee, elbow) = (at(walker::SHINS[side], Vec3::ZERO), at(walker::FOREARMS[side], Vec3::ZERO));
                 let shoulder = at(walker::ARMS[side], Vec3::ZERO);
