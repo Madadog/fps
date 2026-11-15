@@ -110,6 +110,12 @@ pub enum Push {
 /// each point of damage, up to so fast.
 pub const SHOT: (f32, f32) = (0.05, 3.0);
 
+/// A body laid down by a hard landing (the player's, killed or knocked down
+/// by a fall) starts off going down into the ground as fast as it landed,
+/// up to this (m/s), so it slams down and crumples; any faster and it'd
+/// come apart at the joints.
+pub const SLAM: f32 = 15.0;
+
 /// A part of a model going limp: how it looks, where it's drawn (its
 /// global transform), the middle and half size of its mesh in its own
 /// frame, which part it hangs from (by index; none: the first, unless it's
@@ -906,6 +912,41 @@ mod tests {
         let head = w.resource::<Ragdolls>().corpses[0].bodies[1];
         let at = w.resource::<Props>().physics.pose(head).unwrap().0;
         assert!(at.y < 0.5, "head still {} m up", at.y);
+    }
+
+    #[test]
+    fn a_body_laid_by_a_hard_landing_slams_down_and_crumples() {
+        // Standing on the floor, going on across it at 3 m/s: laid as it
+        // lands (going down into it as fast as it fell, so far), it's down
+        // sooner than one laid at rest, carried on along the ground, in one
+        // piece, nothing under the floor.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut heads = Vec::new();
+        for down in [0.0, SLAM] {
+            let mut w = ground();
+            w.run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
+                let vel = Vec3::new(3.0, -down, 0.0);
+                let lay = Lay { limbs: walker(Vec3::Y * -0.19), mass: 80.0, vel, build: Build::Jointed, owner: None, rig: None, chain: false, push: None, full: 100.0 };
+                assert!(super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay));
+            })
+            .unwrap();
+            let mut low = Vec::new();
+            for _ in 0..90 {
+                step(&mut w, 1);
+                let r = w.resource::<Ragdolls>();
+                let props = w.resource::<Props>();
+                let at: Vec<Vec3> = r.corpses[0].bodies.iter().map(|b| props.physics.pose(*b).unwrap().0).collect();
+                assert!(at.iter().all(|p| p.y > -0.05 && p.distance(at[0]) < 1.3), "came apart or through the floor: {at:?}");
+                low.push(at[1].y);
+            }
+            let r = w.resource::<Ragdolls>();
+            let torso = w.resource::<Props>().physics.pose(r.corpses[0].bodies[0]).unwrap().0;
+            assert!(torso.x > 0.6, "didn't carry on: torso at {torso}");
+            heads.push(low);
+        }
+        // How soon the head's within half a metre of the floor (frames).
+        let down = |low: &Vec<f32>| low.iter().position(|y| *y < 0.5).unwrap_or(usize::MAX);
+        assert!(down(&heads[1]) + 10 < down(&heads[0]), "slammed down at frame {}, laid at rest at {}", down(&heads[1]), down(&heads[0]));
     }
 
     #[test]

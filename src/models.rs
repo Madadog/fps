@@ -4402,7 +4402,10 @@ fn animate_avatar(
                 Some(Limb { look, global: *global, centre, half, parent, fixed: k == walker::EYES, hang, at: global.translation(), part: Some(part), dead: None })
             })
             .collect();
-        let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel: p.vel, push: None, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false, full: settings.health });
+        // (Laid down by a hard landing: going into the ground as fast as
+        // it landed, so it slams down and crumples.)
+        let vel = p.vel - Vec3::Y * p.landed.min(crate::ragdoll::SLAM);
+        let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel, push: None, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false, full: settings.health });
         p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
         p.knocked = false;
     }

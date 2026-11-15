@@ -1068,8 +1068,9 @@ fn suffer(
         return;
     }
     if combat.health > 0.0 {
-        // A blow of more than three quarters of full health: knocked down.
-        if combat.blow.0 > crate::enemies::KNOCKED * settings.health && !player.dead {
+        // A blow of more than three quarters of full health (just now):
+        // knocked down.
+        if combat.blow.1 > 0.0 && combat.blow.0 > crate::enemies::KNOCKED * settings.health && !player.dead {
             (player.knocked, combat.blow.0) = (true, 0.0);
         }
         return;
@@ -1081,6 +1082,9 @@ fn suffer(
     combat.deaths += 1;
     combat.died = 2.5;
     combat.health = settings.health;
+    // (The blow that killed is spent: it doesn't knock down whoever comes
+    // back.)
+    combat.blow = (0.0, 0.0);
     // (Any reload's given up, every clip full again.)
     arsenal.top_up();
     // (Untouchable lying there, and a while after coming back.)
@@ -1291,6 +1295,13 @@ mod tests {
         // Untouchable all the while it lay there, and for the grace from
         // coming back.
         assert!((w.resource::<Combat>().grace - GRACE).abs() < 0.05, "{}", w.resource::<Combat>().grace);
+        // Back on its feet: the blow that killed it doesn't knock it down
+        // again.
+        for _ in 0..30 {
+            w.run_system_once(suffer).unwrap();
+            let p = w.resource::<Player>();
+            assert!(!p.knocked && !p.limp && !p.dead && !p.behind(), "down again after coming back");
+        }
         // With pictures for the creatures: back at once, as before.
         let mut w = world(false);
         w.resource_mut::<Combat>().hurt(150.0);
