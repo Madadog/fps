@@ -12,7 +12,9 @@
 //! or down while going forwards lifts or lowers it a little. With the dash
 //! on, jumping again in mid-air (on the board or not) dashes: where the
 //! camera looks steered by the keys, the way the body faces, where the
-//! camera looks or where the keys point, as set ([`DashMode`]).
+//! camera looks or where the keys point, as set ([`DashMode`]). Once a
+//! dash, until back on the ground (or the board's hover, or in the water),
+//! and no sooner than the cooldown after the last one started.
 //!
 //! Holding on to a javelin (right click, see [`crate::javelin`]) pulls the
 //! body along the javelin's arc, as fast as it was thrown and speeding up or
@@ -312,8 +314,10 @@ pub struct Player {
     pub dash: f32,
     pub dash_dir: Vec3,
     /// The dash hasn't been used since the last time on the ground (or on
-    /// the board's hover).
+    /// the board's hover, or in the water).
     can_dash: bool,
+    /// Time left before another dash can start (the cooldown, s).
+    pub dash_wait: f32,
     /// Going up from a jump off the board: the hover lets go until the top.
     hopping: bool,
     /// How hard looking up or down lifts the board (m/s², eased).
@@ -814,6 +818,7 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
     p.cylinder = settings.body == BodyShape::Cylinder;
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
+    p.dash_wait = (p.dash_wait - dt).max(0.0);
     p.landed = 0.0;
     p.swimming = false;
     // (The glider's only for walking, and not on a javelin.)
@@ -851,11 +856,12 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             if !board {
                 (p.hover, p.hopping, p.lift) = (None, false, 0.0);
             }
-            // Jumping again in mid-air: a dash, the way the setting says.
-            if settings.dash && jump && !held && p.can_dash && p.dash <= 0.0 {
+            // Jumping again in mid-air: a dash, the way the setting says (no
+            // sooner than the cooldown after the last one started).
+            if settings.dash && jump && !held && p.can_dash && p.dash <= 0.0 && p.dash_wait <= 0.0 {
                 let facing = if p.third_person { p.heading } else { p.yaw };
                 let ahead = Vec3::new(-facing.sin(), 0.0, -facing.cos());
-                p.dash = settings.dash_time;
+                (p.dash, p.dash_wait) = (settings.dash_time, settings.dash_cooldown);
                 p.dash_dir = settings.dash_mode.way(p.look_rotation() * Vec3::NEG_Z, p.yaw, ahead, input);
                 (p.can_dash, p.hopping, p.coast) = (false, false, false);
             }
@@ -1022,6 +1028,8 @@ fn swim(
     dt: f32,
 ) {
     p.swimming = true;
+    // (The water gives the dash back, as the ground does.)
+    p.can_dash = true;
     (p.grounded, p.ground_body, p.hover, p.riding, p.coast, p.hopping) = (false, None, None, false, false, false);
     (p.glider, p.rope) = (None, None);
     let mut wish = p.look_rotation() * Vec3::new(input.x, 0.0, -input.y);
@@ -2350,6 +2358,60 @@ mod tests {
             hold(&mut p, &mut world, &settings, MoveInput::default(), 12);
             hold(&mut p, &mut world, &settings, jump, 1);
             assert_eq!(p.dash > 0.0, dashes, "board {} dash {}", settings.surfboard, settings.dash);
+        }
+    }
+
+    #[test]
+    fn the_dash_waits_out_its_cooldown() {
+        // Jump held all along (on the ground it jumps, in the air it asks
+        // to dash): after the first dash and landing, the next starts as
+        // soon as the cooldown since the first one's start allows.
+        let mut world = floor_world(None);
+        let jump = MoveInput { up: true, jump: true, ..default() };
+        for cooldown in [0.0, 1.0, 2.0] {
+            let settings = PlayerSettings { dash: true, dash_cooldown: cooldown, ..default() };
+            let mut p = third_person_at(&mut world, 0.0, 0.0);
+            hold(&mut p, &mut world, &settings, jump, 1);
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 12);
+            hold(&mut p, &mut world, &settings, jump, 1);
+            assert!(p.dash > 0.0, "cooldown {cooldown}: no first dash");
+            let (mut t, mut landed) = (0.0, false);
+            while p.dash > 0.0 || !landed {
+                hold(&mut p, &mut world, &settings, MoveInput::default(), 1);
+                (t, landed) = (t + DT, landed || p.grounded);
+                assert!(t < 5.0, "cooldown {cooldown}: never landed");
+            }
+            while p.dash <= 0.0 {
+                hold(&mut p, &mut world, &settings, jump, 1);
+                t += DT;
+                assert!(t < 5.0, "cooldown {cooldown}: never dashed again");
+            }
+            // (Without a cooldown, as soon as it's off the ground again.)
+            let soonest = if cooldown > 0.0 { cooldown } else { 0.4 };
+            assert!(t > soonest - 1e-3 && t < soonest + 0.4, "cooldown {cooldown}: dashed again after {t:.3} s");
+        }
+    }
+
+    #[test]
+    fn the_water_gives_the_dash_back() {
+        // A pool 3 m deep: in the water, the dash comes back as on the
+        // ground; out of it straight into the air, a jump dashes.
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+        let at = |x: f32, z: f32| Vec3::new(x, -3.0, z);
+        let tris = quad(at(-50.0, -50.0), at(-50.0, 50.0), at(50.0, 50.0), at(50.0, -50.0)).to_vec();
+        let mut world = CollisionWorld::new(tris, 2.0);
+        world.water = -0.3;
+        let settings = PlayerSettings { dash: true, ..default() };
+        let jump = MoveInput { up: true, jump: true, ..default() };
+        for swum in [false, true] {
+            let mut p = Player { pos: Vec3::new(0.0, -1.5, 0.0), ..default() };
+            if swum {
+                hold(&mut p, &mut world, &settings, MoveInput::default(), 1);
+                assert!(p.swimming);
+            }
+            (p.pos, p.vel) = (Vec3::new(0.0, 6.0, 0.0), Vec3::ZERO);
+            hold(&mut p, &mut world, &settings, jump, 1);
+            assert_eq!(p.dash > 0.0, swum, "swum {swum}: dash {}", p.dash);
         }
     }
 

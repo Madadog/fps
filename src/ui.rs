@@ -1227,6 +1227,9 @@ fn mobility_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         row(ui, "Time", |ui| {
             ui.add(egui::Slider::new(&mut p.dash_time, 0.05..=1.0).suffix(" s"));
         });
+        row(ui, "Cooldown", |ui| {
+            ui.add(egui::Slider::new(&mut p.dash_cooldown, 0.0..=3.0).suffix(" s").text("from one dash's start to the next"));
+        });
     });
     ui.label(egui::RichText::new(format!("With the dash on, a jump in mid-air dashes, on the board or not: {}.", p.dash_mode.about().to_lowercase())).small().weak());
     ui.add_space(4.0);

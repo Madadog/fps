@@ -329,11 +329,13 @@ pub struct PlayerSettings {
     pub board_thrust: f32,
     pub board_friction: f32,
     /// The dash (jumping again in mid-air): on or off, which way it goes,
-    /// how fast (m/s), and for how long (s).
+    /// how fast (m/s), for how long (s), and how long after one starts the
+    /// next can (s).
     pub dash: bool,
     pub dash_mode: DashMode,
     pub dash_speed: f32,
     pub dash_time: f32,
+    pub dash_cooldown: f32,
     /// The hang glider: G opens it (and folds it). Its best glide ratio
     /// (metres on for each metre down), its wing's area (m²: bigger floats
     /// more slowly) and how far it banks into a turn at most (degrees).
@@ -466,6 +468,7 @@ impl Default for PlayerSettings {
             dash_mode: DashMode::LookKeys,
             dash_speed: 18.0,
             dash_time: 0.25,
+            dash_cooldown: 0.5,
             glider: false,
             glide_ratio: 8.0,
             wing_area: 14.0,
