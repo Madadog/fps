@@ -1,9 +1,10 @@
 //! Maze generator on tilings of regular polygons (2D) and honeycombs of
 //! polyhedra (3D), plus procedural worlds (floating islands, terrain,
 //! cities, a megastructure, a floating course, surf maps, a staircase of
-//! blocks, pillars in the air, a mountain, and towers and a proving ground
-//! to test the physics on) and two hand-made ones (a valley with two bases,
-//! a city), explored in first or third person.
+//! blocks, pillars in the air, a mountain, a floor of rolling waves, and
+//! towers and a proving ground to test the physics on) and two hand-made
+//! ones (a valley with two bases, a city), explored in first or third
+//! person.
 
 mod bow;
 mod build;
