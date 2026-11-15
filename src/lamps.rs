@@ -48,6 +48,7 @@ fn spawn_pool(mut commands: Commands) {
     for _ in 0..POOL {
         commands.spawn((
             Pooled,
+            crate::shadows::Shadowless,
             PointLight { intensity: 0.0, range: REACH, shadow_maps_enabled: false, affects_lightmapped_mesh_diffuse: false, ..default() },
             Transform::default(),
             Visibility::Hidden,

@@ -7,7 +7,9 @@
 //! The flashlight has its own setting ([`crate::flashlight`]).
 //!
 //! Nothing hung in front of the eye (the weapon in hand, the arm) casts
-//! one, nor the sky's sun, moon and stars, nor what flies off a blast.
+//! one, nor the sky's sun, moon and stars, nor what flies off a blast; and
+//! lights marked [`Shadowless`] (the pool of lights on the lamps in
+//! buildings: [`crate::lamps`]) never cast any.
 
 use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, NotShadowCaster, ShadowFilteringMethod};
 use bevy::prelude::*;
@@ -18,6 +20,10 @@ use crate::{CurrentWorld, MainCamera, PlayerSettings, Sun};
 pub const MAP_SIZES: [usize; 3] = [1024, 2048, 4096];
 
 pub struct ShadowsPlugin;
+
+/// A light that casts no shadows, whatever the settings say.
+#[derive(Component)]
+pub struct Shadowless;
 
 impl Plugin for ShadowsPlugin {
     fn build(&self, app: &mut App) {
@@ -35,8 +41,8 @@ fn cast(
     mut map: ResMut<DirectionalLightShadowMap>,
     mut sun: Query<(Entity, &mut DirectionalLight), With<Sun>>,
     camera: Query<Entity, With<MainCamera>>,
-    mut point: Query<&mut PointLight>,
-    mut spot: Query<&mut SpotLight, Without<crate::flashlight::Lamp>>,
+    mut point: Query<&mut PointLight, Without<Shadowless>>,
+    mut spot: Query<&mut SpotLight, (Without<crate::flashlight::Lamp>, Without<Shadowless>)>,
 ) {
     // (Only when the settings or the world change.)
     if !settings.is_changed() && !current.as_ref().is_some_and(|c| c.is_changed()) {
@@ -70,7 +76,12 @@ fn cast(
 
 /// Lamps lit since (a blast's flash, a vehicle's headlights) cast shadows
 /// as the settings say.
-fn lamps(settings: Res<PlayerSettings>, mut point: Query<&mut PointLight, Added<PointLight>>, mut spot: Query<&mut SpotLight, (Added<SpotLight>, Without<crate::flashlight::Lamp>)>) {
+#[allow(clippy::type_complexity)]
+fn lamps(
+    settings: Res<PlayerSettings>,
+    mut point: Query<&mut PointLight, (Added<PointLight>, Without<Shadowless>)>,
+    mut spot: Query<&mut SpotLight, (Added<SpotLight>, Without<crate::flashlight::Lamp>, Without<Shadowless>)>,
+) {
     for mut light in &mut point {
         light.shadow_maps_enabled = settings.lamp_shadows;
     }
@@ -97,6 +108,25 @@ fn uncast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadowless_lights_stay_so_with_lamp_shadows_on() {
+        // A lamp lit since and one of the lamps' pool: with lamp shadows on,
+        // the lamp casts them, the pooled light doesn't (new, or the
+        // settings changed).
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(PlayerSettings { lamp_shadows: true, ..default() });
+        w.insert_resource(DirectionalLightShadowMap::default());
+        let lamp = w.spawn(PointLight { shadow_maps_enabled: false, ..default() }).id();
+        let pooled = w.spawn((Shadowless, PointLight { shadow_maps_enabled: false, ..default() })).id();
+        let casts = |w: &World, e: Entity| w.get::<PointLight>(e).unwrap().shadow_maps_enabled;
+        w.run_system_once(lamps).unwrap();
+        assert!(casts(&w, lamp) && !casts(&w, pooled));
+        w.get_mut::<PointLight>(lamp).unwrap().shadow_maps_enabled = false;
+        w.run_system_once(cast).unwrap();
+        assert!(casts(&w, lamp) && !casts(&w, pooled));
+    }
 
     #[test]
     fn the_settings_offer_the_map_sizes() {

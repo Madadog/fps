@@ -45,9 +45,9 @@ pub fn ui(
     underwater: Res<Underwater>,
     (driving, hands, possession): (Res<Driving>, Res<Hands>, Res<Possession>),
     (mut exit, mut preview): (MessageWriter<AppExit>, ResMut<MapPreview>),
-    (mut physics, mut readout, thumbs): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>, Res<Thumbs>),
+    (mut physics, mut readout, thumbs, mut pictures): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>, Res<Thumbs>, Local<Pictures>),
 ) -> Result {
-    let pictures = Pictures::of(&thumbs, &mut contexts);
+    pictures.update(&thumbs, &mut contexts);
     let ctx = contexts.ctx_mut()?;
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
@@ -506,21 +506,22 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     response
 }
 
-/// Pick something to put where the crosshair points: a page of it at a
-/// time (or whatever's named like what's typed in the box, from every
-/// page), the last few picked to hand; and below, what's picked: what it
-/// is, the Spawn button, and only the options that go with it. A click
-/// picks; a double click (or a number key) picks and spawns at once.
 /// The spawn menu's pictures ([`crate::thumbs`]): each one's texture and
-/// the part of it that's that picture.
+/// the part of it that's that picture; and what they were made from (how
+/// many picture files, and whether the atlas was ready).
 #[derive(Default)]
-pub struct Pictures(std::collections::HashMap<Picture, (egui::TextureId, egui::Rect)>);
+pub struct Pictures(std::collections::HashMap<Picture, (egui::TextureId, egui::Rect)>, Option<(usize, bool)>);
 
 impl Pictures {
-    /// Those there are to show: the files' (once they're loaded), the
-    /// atlas's (once it's been drawn and found whole).
-    fn of(thumbs: &Thumbs, contexts: &mut EguiContexts) -> Pictures {
+    /// Those there are to show, made again only when that changes: the
+    /// files' (once they're known), the atlas's (once it's been drawn and
+    /// found whole).
+    fn update(&mut self, thumbs: &Thumbs, contexts: &mut EguiContexts) {
         use bevy_egui::EguiTextureHandle;
+        let made_of = Some((thumbs.files.len(), thumbs.ready && thumbs.atlas.is_some()));
+        if self.1 == made_of {
+            return;
+        }
         let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let mut all = std::collections::HashMap::new();
         for (picture, image) in &thumbs.files {
@@ -528,13 +529,12 @@ impl Pictures {
         }
         if let (Some(atlas), true) = (&thumbs.atlas, thumbs.ready) {
             let id = contexts.add_image(EguiTextureHandle::Strong(atlas.clone()));
-            for model in crate::thumbs::models() {
-                if let Some(r) = Thumbs::cell(model) {
-                    all.insert(Picture::Model(model), (id, egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y), egui::pos2(r.max.x, r.max.y))));
-                }
+            for (k, model) in crate::thumbs::models().into_iter().enumerate() {
+                let r = Thumbs::cell_at(k);
+                all.insert(Picture::Model(model), (id, egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y), egui::pos2(r.max.x, r.max.y))));
             }
         }
-        Pictures(all)
+        *self = Pictures(all, made_of);
     }
 }
 
@@ -558,6 +558,11 @@ fn picture_button(ui: &mut egui::Ui, size: egui::Vec2, picture: Option<&(egui::T
     response
 }
 
+/// Pick something to put where the crosshair points: a page of it at a
+/// time (or whatever's named like what's typed in the box, from every
+/// page), the last few picked to hand; and below, what's picked: what it
+/// is, the Spawn button, and only the options that go with it. A click
+/// picks; a double click (or a number key) picks and spawns at once.
 fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, pictures: &Pictures) {
     // Always as wide: everything in it fits (wrapped, or cut short), and
     // it's kept from growing for good should anything run over.

@@ -1057,6 +1057,22 @@ pub fn lob(from: Vec3, to: Vec3, gravity: f32, time: f32) -> Vec3 {
     (to - from) / time + Vec3::Y * (0.5 * gravity * time)
 }
 
+/// Whether a creature of `species` flying from `from` to `to` (its body's
+/// middle) runs into anything on the way: rays from the ends of its body as
+/// it is to the side of it facing the way it goes as it will be (its front,
+/// and its top going up), so nothing is passed through; what it only
+/// brushes beside it doesn't count.
+fn swept_into(world: &mut CollisionWorld, species: Species, from: Vec3, to: Vec3) -> bool {
+    let way = (to - from).normalize_or_zero();
+    if way == Vec3::ZERO {
+        return false;
+    }
+    let ((a, b, r), (a2, b2, _)) = (species.shape(from, false), species.shape(to, false));
+    let sides = [way, Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+    let ends = if a == b { &[(a, a2)][..] } else { &[(a, a2), (b, b2)][..] };
+    ends.iter().any(|&(start, end)| sides.iter().filter(|d| d.dot(way) > 0.2).any(|d| world.ray(start, end + *d * r).is_some()))
+}
+
 /// One creature's state and behaviour.
 pub struct Brain {
     pub species: Species,
@@ -1343,7 +1359,7 @@ impl Brain {
     /// Back on its feet at `pos` facing `yaw`, after lying limp: its way
     /// planned afresh, any blow it was winding up forgotten.
     pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
-        (self.limp, self.knocked, self.blow, self.landed) = (false, false, None, None);
+        (self.limp, self.knocked, self.blow, self.landed, self.bombing) = (false, false, None, None, None);
         (self.body.pos, self.body.vel, self.body.yaw) = (pos, Vec3::ZERO, yaw);
         (self.up, self.falling) = (Vec3::Y, true);
         self.route.clear();
@@ -1381,7 +1397,7 @@ impl Brain {
             let ahead = (head - next).with_y(0.0).normalize_or(self.ahead);
             (self.ahead, self.body.yaw) = (ahead, (-ahead.x).atan2(-ahead.z));
         }
-        (self.limp, self.knocked, self.blow, self.landed) = (false, false, None, None);
+        (self.limp, self.knocked, self.blow, self.landed, self.bombing) = (false, false, None, None, None);
         (self.up, self.falling, self.body.vel) = (Vec3::Y, true, Vec3::ZERO);
         self.route.clear();
         (self.replan, self.leaping) = (0.0, None);
@@ -1810,6 +1826,13 @@ impl Brain {
         self.bombing.filter(|(_, stage, _)| *stage != Bombing::Fetch).map(|(who, ..)| who)
     }
 
+    /// A walker stops throwing a bomber (driven by the player, or knocked
+    /// limp): the bomber, if it's in its hands, is dropped (it's let go of
+    /// once it's no longer held: see `think`).
+    pub fn stop_bombing(&mut self) -> Option<Who> {
+        self.bombing.take().filter(|(_, stage, _)| *stage != Bombing::Fetch).map(|(who, ..)| who)
+    }
+
     /// Where a walker holds a bomber's middle: lifted from in front of it
     /// to over its head, then thrown forward.
     pub fn hands_up(&self) -> Vec3 {
@@ -2112,6 +2135,11 @@ impl Brain {
             return self.think(s, cfg, rng, dt);
         }
         let mut out = Outcome::default();
+        // (Driven, it does nothing of its own: a bomber it was lifting is
+        // dropped.)
+        if let Some(bomber) = self.stop_bombing() {
+            out.bomb = Some((bomber, Toss::Drop));
+        }
         for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour] {
             *t -= dt;
         }
@@ -3019,8 +3047,10 @@ impl Brain {
         if self.lobbed {
             self.body.vel.y -= player::GRAVITY * dt;
             let next = pos + self.body.vel * dt;
-            // (Its foot as far below its middle as a creature's own.)
-            let landed = s.world.ray(pos, next - Vec3::Y * (HALF + RADIUS)).is_some();
+            // (Its foot as far below its middle as a creature's own; and
+            // the whole of it swept on its way, so going up it meets a
+            // ceiling rather than passing through.)
+            let landed = s.world.ray(pos, next - Vec3::Y * (HALF + RADIUS)).is_some() || swept_into(s.world, Species::Bomber, pos, next);
             let side = self.side;
             let hit = s.targets.iter().any(|t| t.side != side && t.pos.distance(next) < 1.1);
             if landed || hit {
@@ -3785,6 +3815,15 @@ pub struct Creature {
     buzz: Option<(Entity, bool)>,
     /// Drawn side-on: turned about to go left.
     flip: bool,
+}
+
+#[cfg(test)]
+impl Creature {
+    /// A creature that goes by `brain`, with nothing drawn for it.
+    pub fn bare(brain: Brain) -> Creature {
+        let (lost, sprites, frames) = (Vec::new(), Vec::new(), Vec::new());
+        Creature { brain, lost, torn: false, sprites, swing: 0.0, frames, anim: 0.0, lod: 0, saved: 0.0, far: false, thought: true, buzz: None, flip: false }
+    }
 }
 
 #[derive(Component)]
@@ -7013,6 +7052,34 @@ mod tests {
     }
 
     #[test]
+    fn a_lobbed_bomber_goes_off_under_a_ceiling_not_through_it() {
+        // Thrown up at a slab 3 m over the floor (indoors, at something
+        // down a corridor): it meets the slab and goes off under it, not on
+        // the floor above.
+        let (current, _) = maze_world(false, 2);
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let slab = |y: f32| [[at(-20.0, y, -20.0), at(20.0, y, 20.0), at(20.0, y, -20.0)], [at(-20.0, y, -20.0), at(-20.0, y, 20.0), at(20.0, y, 20.0)]];
+        let mut world = CollisionWorld::new([slab(0.0), slab(3.0)].concat(), 2.0);
+        let mut player = Player::default();
+        player.pos = Vec3::new(15.0, HALF + RADIUS, 15.0);
+        let (cfg, mut rng) = (EnemySettings::default(), Rng::new(3));
+        for up in [6.0, 11.0, 16.0] {
+            let mut b = Brain::new(Species::Bomber, Vec3::new(0.0, 1.6, 0.0), 1.0, &mut rng);
+            (b.lobbed, b.body.vel) = (true, Vec3::new(3.0, up, 0.0));
+            let mut top = b.body.pos.y;
+            for _ in 0..180 {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                b.think(&mut senses, &cfg, &mut rng, DT);
+                top = top.max(b.body.pos.y);
+                if !b.alive() {
+                    break;
+                }
+            }
+            assert!(!b.alive() && top < 3.0 && b.body.pos.y < 3.0, "thrown up at {up} m/s: went off at {} (highest {top})", b.body.pos);
+        }
+    }
+
+    #[test]
     fn a_walker_throws_a_bomber_of_its_side_at_what_it_cant_reach() {
         // A walker with empty hands, a bomber of its side by it, and an enemy
         // 12 m off (none of them walking): it lifts the bomber over its head
@@ -7048,6 +7115,58 @@ mod tests {
         let foe = brain(&app, enemy).body.pos;
         assert!(lifted, "never lifted over its head");
         assert!(Vec2::new(at.x - foe.x, at.z - foe.z).length() < 3.0, "went off at {at}, the enemy at {foe}");
+    }
+
+    #[test]
+    fn a_walker_driven_or_knocked_limp_mid_lift_drops_the_bomber() {
+        // A walker lifting a bomber over its head: driven by the player, or
+        // knocked limp, it drops it and is done with it (not pinned over its
+        // head, nor mimed on getting up).
+        for how in ["driven", "limp"] {
+            let ground = HALF + RADIUS;
+            let mut app = ragdoll_app(Vec3::new(0.0, ground, 60.0));
+            for species in [Species::Walker, Species::Bomber] {
+                app.world_mut().resource_mut::<EnemySettings>().speed[species as usize] = 0.0;
+            }
+            app.world_mut().resource_mut::<PlayerSettings>().ragdolls = true;
+            let walker = put(&mut app, Species::Walker, Vec3::new(0.0, ground, 0.0));
+            let bomber = put(&mut app, Species::Bomber, Vec3::new(0.9, ground, 0.0));
+            let enemy = put(&mut app, Species::Walker, Vec3::new(12.0, ground, 0.0));
+            app.update();
+            for e in [walker, bomber] {
+                let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+                c.brain.side = Side::Ally;
+                if e == walker {
+                    c.brain.hunt(Who::Creature(enemy));
+                }
+            }
+            let mut t = 0.0;
+            while t < 25.0 && brain(&app, bomber).carried.is_none() {
+                app.update();
+                t += DT;
+            }
+            assert_eq!(brain(&app, bomber).carried, Some(Who::Creature(walker)), "{how}: never lifted");
+            match how {
+                "driven" => app.world_mut().resource_mut::<crate::possess::Possession>().creature = Some(walker),
+                _ => app.world_mut().get_mut::<Creature>(walker).unwrap().brain.knocked = true,
+            }
+            for _ in 0..3 {
+                app.update();
+            }
+            let w = brain(&app, walker);
+            assert!(brain(&app, bomber).carried.is_none() && w.holding_bomb().is_none(), "{how}: still holding it");
+            assert_eq!(w.bombing_pose(), (0.0, 0.0), "{how}");
+            if how == "limp" {
+                assert!(w.limp, "never went limp");
+                let mut t = 0.0;
+                while t < crate::ragdoll::LIMP + 2.0 && (brain(&app, walker).limp || brain(&app, walker).rising > 0.0) {
+                    app.update();
+                    t += DT;
+                }
+                let w = brain(&app, walker);
+                assert!(!w.limp && w.bombing_pose() == (0.0, 0.0), "up again, miming the throw: {:?}", w.bombing_pose());
+            }
+        }
     }
 
     #[test]

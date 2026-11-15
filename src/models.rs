@@ -2538,7 +2538,9 @@ pub(crate) fn animate_creatures(
             b.limp = crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay);
             if b.limp {
                 // (The blow's taken; the model, hidden, back in its own
-                // colours, the hit's flash over.)
+                // colours, the hit's flash over; a bomber in its hands
+                // dropped.)
+                b.stop_bombing();
                 b.landed = None;
                 b.hurt = 0.0;
                 flash_model(rig, b, &assets, &mut parts, false);
@@ -2729,7 +2731,7 @@ fn limbs_of(
         let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).filter(|m| *m != assets.hurt).unwrap_or_else(|| skin(assets, b));
         let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
         let at = at.unwrap_or(global.translation());
-        Some(Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed, hang, at, part: Some(part) })
+        Some(Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed, hang, at, part: Some(part), dead: None })
     };
     if b.species == Species::Centipede {
         let mut limbs = Vec::new();
@@ -2753,11 +2755,15 @@ fn limbs_of(
         .enumerate()
         .map(|(k, &part)| {
             let mut limb = limb(part, joints.get(k).and_then(|j| j.0), glows(b.species, k), hang_of(b.species, k), None)?;
-            // Dead, its eyes shut: dull, and flattened to slits.
-            if dead && glows(b.species, k) {
-                limb.look.1 = MeshMaterial3d(assets.shut.clone());
+            // Dead, its eyes shut: dull, and flattened to slits (lying limp,
+            // once it's killed so).
+            if glows(b.species, k) {
                 let (at, flat) = (Transform::from_translation(limb.centre), Transform::from_scale(Vec3::new(1.0, SHUT, 1.0)));
-                limb.global = limb.global.mul_transform(at * flat * Transform::from_translation(-limb.centre));
+                let shape = at * flat * Transform::from_translation(-limb.centre);
+                match dead {
+                    true => (limb.look.1, limb.global) = (MeshMaterial3d(assets.shut.clone()), limb.global.mul_transform(shape)),
+                    false => limb.dead = Some((assets.shut.clone(), shape)),
+                }
             }
             Some(limb)
         })
@@ -3215,6 +3221,23 @@ struct GunModel {
     last_look: Vec2,
 }
 
+/// The shotgun's pump after a reload, as `gun` (`shown`, and `reloading`
+/// now) follows it `dt` on: begun as a reload ends, on for [`PUMP`] s. Out
+/// of view (put away, or the view behind) it's forgotten, so a reload
+/// broken off by switching away isn't pumped for on coming back.
+fn pump(gun: &mut GunModel, shown: bool, reloading: bool, dt: f32) {
+    if !shown {
+        (gun.was_reloading, gun.pump) = (false, None);
+        return;
+    }
+    gun.pump = match (gun.was_reloading && !reloading && gun.weapon == Weapon::Shotgun, gun.pump) {
+        (true, _) => Some(0.0),
+        (false, Some(t)) if t + dt < PUMP => Some(t + dt),
+        _ => None,
+    };
+    gun.was_reloading = reloading;
+}
+
 /// The flash at the muzzle of whichever is in hand, and its light.
 #[derive(Resource)]
 struct GunFlash {
@@ -3328,6 +3351,7 @@ fn animate_gun(
         let shown = first_person && weapon == gun.weapon;
         visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
         if !shown {
+            pump(&mut gun, false, false, dt);
             continue;
         }
         // Bob while walking, like the sprite.
@@ -3382,12 +3406,7 @@ fn animate_gun(
         // shell, or its pump once the last's in.
         let reloading = arsenal.reloading.zip(weapon.clip());
         let stage = stage_of(weapon, arsenal.reloading, gun.pump);
-        gun.pump = match (gun.was_reloading && reloading.is_none() && weapon == Weapon::Shotgun, gun.pump) {
-            (true, _) => Some(0.0),
-            (false, Some(t)) if t + dt < PUMP => Some(t + dt),
-            _ => None,
-        };
-        gun.was_reloading = reloading.is_some();
+        pump(&mut gun, true, reloading.is_some(), dt);
         let pose = stage.map_or(Reloading::REST, |s| reload_pose(weapon, s));
         let turned = Quat::IDENTITY.slerp(pose.turn, if matches!(stage, Some(Stage::Pump(_))) { 1.0 } else { dip });
         // (Turned about the grip, so the fist stays round it.)
@@ -3686,15 +3705,18 @@ fn animate_arm(
 
 /// What's in hand (`weapon`) put away while the player lies limp or dead,
 /// and until they're up again (the view back where it was): nothing's
-/// taken up meanwhile; then it's back in hand.
-fn stow(p: &mut Player, weapon: &mut Weapon) {
+/// taken up meanwhile, and what's given back meanwhile (the hands letting
+/// go of what they carried hand back the weapon they'd put away) is put
+/// away instead; then it's back in hand. The weapon in hand from now, if
+/// that's a change (so the settings are only touched when it is).
+fn stow(p: &mut Player, weapon: Weapon) -> Option<Weapon> {
     if p.limp || p.dead || p.rising > 0.0 {
-        if p.stowed.is_none() {
-            p.stowed = Some(*weapon);
+        if p.stowed.is_none() || weapon != Weapon::Empty {
+            p.stowed = Some(weapon);
         }
-        *weapon = Weapon::Empty;
-    } else if let Some(stowed) = p.stowed.take() {
-        *weapon = stowed;
+        (weapon != Weapon::Empty).then_some(Weapon::Empty)
+    } else {
+        p.stowed.take().filter(|w| *w != weapon)
     }
 }
 
@@ -4360,14 +4382,18 @@ fn animate_avatar(
                 let hang = if k == walker::EYES { Hang::Ball(0.0) } else { hang_of(Species::Walker, k) };
                 let parent = WALKER_JOINTS[k].0;
                 let look = (mesh.clone(), material.clone());
-                Some(Limb { look, global: *global, centre, half, parent, fixed: k == walker::EYES, hang, at: global.translation(), part: Some(part) })
+                Some(Limb { look, global: *global, centre, half, parent, fixed: k == walker::EYES, hang, at: global.translation(), part: Some(part), dead: None })
             })
             .collect();
         let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel: p.vel, push: None, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false, full: settings.health });
         p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
         p.knocked = false;
     }
-    stow(p, &mut settings.weapon);
+    // (The settings touched only for a change: whatever goes by their
+    // being changed would otherwise run every frame.)
+    if let Some(weapon) = stow(p, settings.weapon) {
+        settings.weapon = weapon;
+    }
     let player = &*player;
     // (With sprites for the creatures, the player's one too: see
     // `crate::player_sprite`. But for sitting in a vehicle. Lying limp,
@@ -4716,26 +4742,126 @@ mod tests {
     fn the_weapon_stays_away_until_the_view_is_back_in_first_person() {
         let mut p = Player::default();
         let mut weapon = Weapon::Gun;
+        let put = |p: &mut Player, weapon: &mut Weapon| {
+            if let Some(w) = stow(p, *weapon) {
+                *weapon = w;
+            }
+        };
         // Limp: put away; up again (easing back), still away, the view
         // still behind; up, back in hand, the view in first person.
         p.limp = true;
-        stow(&mut p, &mut weapon);
+        put(&mut p, &mut weapon);
         assert_eq!(weapon, Weapon::Empty);
         p.get_up(Vec3::ZERO, 0.0);
-        stow(&mut p, &mut weapon);
+        put(&mut p, &mut weapon);
         assert!(weapon == Weapon::Empty && p.behind());
         p.rising = 0.0;
-        stow(&mut p, &mut weapon);
+        put(&mut p, &mut weapon);
         assert!(weapon == Weapon::Gun && !p.behind());
         // Dead: away until back.
         p.dead = true;
-        stow(&mut p, &mut weapon);
-        weapon = Weapon::Rocket;
-        stow(&mut p, &mut weapon);
+        put(&mut p, &mut weapon);
         assert_eq!(weapon, Weapon::Empty);
         p.dead = false;
-        stow(&mut p, &mut weapon);
+        put(&mut p, &mut weapon);
         assert_eq!(weapon, Weapon::Gun);
+        // Nothing to change, nothing changed (the settings left alone).
+        assert_eq!(stow(&mut p, weapon), None);
+        p.limp = true;
+        assert_eq!(stow(&mut p, Weapon::Gun), Some(Weapon::Empty));
+        assert_eq!(stow(&mut p, Weapon::Empty), None);
+        p.limp = false;
+        assert_eq!(stow(&mut p, Weapon::Empty), Some(Weapon::Gun));
+    }
+
+    #[test]
+    fn a_shotgun_reload_broken_off_isnt_pumped_for_later() {
+        let e = Entity::PLACEHOLDER;
+        let fresh = || GunModel { weapon: Weapon::Shotgun, moving: e, third: e, loose: None, was_reloading: false, pump: None, bob: 0.0, sway: 0.0, lag: Vec2::ZERO, last_look: Vec2::ZERO };
+        let dt = 1.0 / 60.0;
+        // Reloaded through: pumped as it ends, for a while.
+        let mut gun = fresh();
+        pump(&mut gun, true, true, dt);
+        pump(&mut gun, true, false, dt);
+        assert_eq!(gun.pump, Some(0.0));
+        for _ in 0..(PUMP / dt) as usize + 2 {
+            pump(&mut gun, true, false, dt);
+        }
+        assert_eq!(gun.pump, None);
+        // Switched away mid-reload (it's broken off), and back later: no
+        // pump.
+        let mut gun = fresh();
+        pump(&mut gun, true, true, dt);
+        pump(&mut gun, false, false, dt);
+        pump(&mut gun, true, false, dt);
+        assert_eq!(gun.pump, None);
+    }
+
+    #[test]
+    fn knocked_limp_carrying_a_crate_the_player_gets_up_with_the_gun() {
+        // Carrying (the gun put away by the hands, nothing in hand), knocked
+        // limp: the crate drifts off and the hands give the gun back, which
+        // is put away with the rest; up again, it's in hand.
+        let mut p = Player::default();
+        let mut weapon = Weapon::Empty;
+        let put = |p: &mut Player, weapon: &mut Weapon| {
+            if let Some(w) = stow(p, *weapon) {
+                *weapon = w;
+            }
+        };
+        p.limp = true;
+        put(&mut p, &mut weapon);
+        assert_eq!(weapon, Weapon::Empty);
+        weapon = Weapon::Gun;
+        put(&mut p, &mut weapon);
+        assert_eq!(weapon, Weapon::Empty);
+        put(&mut p, &mut weapon);
+        p.limp = false;
+        put(&mut p, &mut weapon);
+        assert_eq!(weapon, Weapon::Gun);
+    }
+
+    #[test]
+    fn a_quiet_frame_leaves_the_settings_unchanged() {
+        // Posing the player's body frame after frame, nothing happening:
+        // the settings aren't touched (lights, the view and the world's
+        // materials are only redone when they change).
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Assets::<StandardMaterial>::default());
+        w.run_system_once(load).unwrap();
+        w.run_system_once(spawn_avatar).unwrap();
+        w.insert_resource(Time::<()>::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Gun, ..default() });
+        w.insert_resource(Player::default());
+        w.insert_resource(Combat::default());
+        w.insert_resource(Quiver::default());
+        w.insert_resource(PlayerEnergy::default());
+        w.insert_resource(Grip::default());
+        w.insert_resource(Swing::default());
+        w.insert_resource(Bow::default());
+        w.insert_resource(crate::tools::Tools::default());
+        w.insert_resource(AvatarHand::default());
+        w.insert_resource(crate::combat::Arsenal::default());
+        w.insert_resource(CollisionWorld::new(Vec::new(), 2.0));
+        w.insert_resource(crate::props::Props::default());
+        w.insert_resource(crate::ragdoll::Ragdolls::default());
+        w.insert_resource(Gibs::default());
+        for frame in 0..3 {
+            w.clear_trackers();
+            w.run_system_once(animate_avatar).expect("animate_avatar runs");
+            assert!(!w.is_resource_changed::<PlayerSettings>(), "frame {frame}: the settings changed");
+        }
+        // Limp, the weapon's put away (a change), and then left so.
+        w.resource_mut::<Player>().limp = true;
+        w.clear_trackers();
+        w.run_system_once(animate_avatar).unwrap();
+        assert!(w.is_resource_changed::<PlayerSettings>() && w.resource::<PlayerSettings>().weapon == Weapon::Empty);
+        w.clear_trackers();
+        w.run_system_once(animate_avatar).unwrap();
+        assert!(!w.is_resource_changed::<PlayerSettings>());
     }
 
     #[test]

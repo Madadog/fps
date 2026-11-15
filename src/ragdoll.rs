@@ -40,9 +40,11 @@
 //! it fits; if nowhere, it tries again), facing the way its torso points (a
 //! centipede following on from where its segments lie); the ragdoll's
 //! parts ease over [`RISE`] seconds into its model's, posed as it goes on.
-//! Hurt, it flashes as it would standing. Killed while limp, the ragdoll
-//! stays as its corpse (or comes apart from where it lies, if the blow
-//! tears it apart: [`crate::enemies::GIBS`]); a limp centipede
+//! Hurt, it flashes as it would standing; a blast or a shot pushes it by
+//! what it does to the creature ([`Ragdolls::shove`]), once, as it would
+//! push it standing. Killed while limp, the ragdoll stays as its corpse, in
+//! its own colours and its eyes shut (or comes apart from where it lies,
+//! if the blow tears it apart: [`crate::enemies::GIBS`]); a limp centipede
 //! with a segment shot dead gets up at once where it lies, to come apart as
 //! it would standing. The player goes limp the same way
 //! ([`crate::player::Player::limp`]); dead, the body lies on (the view kept
@@ -113,7 +115,9 @@ pub const SHOT: (f32, f32) = (0.05, 3.0);
 /// frame, which part it hangs from (by index; none: the first, unless it's
 /// the first), whether it stays fixed on that one rather than swinging
 /// (glowing bits), how it hangs and where (in the world), and the model's
-/// part it is (to ease back into).
+/// part it is (to ease back into); and, if it looks otherwise once what it
+/// was is dead (eyes shut), how: its material, and a change to its shape
+/// in its own frame.
 pub struct Limb {
     pub look: (Mesh3d, MeshMaterial3d<StandardMaterial>),
     pub global: GlobalTransform,
@@ -124,6 +128,7 @@ pub struct Limb {
     pub hang: Hang,
     pub at: Vec3,
     pub part: Option<Entity>,
+    pub dead: Option<(Handle<StandardMaterial>, Transform)>,
 }
 
 /// How a ragdoll's bodies are made: a body for each part, joined; or one
@@ -163,12 +168,15 @@ pub struct Lay {
 
 /// One part of a ragdoll, drawn as its body is: the entity, its body,
 /// where the entity is from the body, and the model's part it stands in
-/// for.
+/// for; its own material (not a hit's flash), and how it looks once what it
+/// was is dead, if otherwise (see [`Limb::dead`]).
 struct Piece {
     entity: Entity,
     body: RigidBodyHandle,
     offset: Transform,
     part: Option<Entity>,
+    own: Handle<StandardMaterial>,
+    dead: Option<(Handle<StandardMaterial>, Transform)>,
 }
 
 struct Corpse {
@@ -281,7 +289,9 @@ pub struct RagdollPlugin;
 
 impl Plugin for RagdollPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Ragdolls>().add_systems(Update, follow.after(PhysicsSet));
+        // (Before the models are posed: a creature killed lying limp is a
+        // corpse by then, so posing it can't leave its pieces flashing.)
+        app.init_resource::<Ragdolls>().add_systems(Update, follow.after(PhysicsSet).before(crate::models::AvatarSet));
     }
 }
 
@@ -360,7 +370,8 @@ pub fn lay(commands: &mut Commands, physics: &mut Physics, ragdolls: &mut Ragdol
         let placed = Transform::from_translation(at).with_rotation(rot).with_scale(scale);
         let offset = Transform::from_translation(pos).with_rotation(turn).compute_affine().inverse() * placed.compute_affine();
         let entity = commands.spawn((MazeEntity, l.look.clone(), placed, Visibility::default())).id();
-        pieces.push(Piece { entity, body, offset: Transform::from_matrix(offset.into()), part: l.part });
+        let (own, dead) = (l.look.1.0.clone(), l.dead.clone());
+        pieces.push(Piece { entity, body, offset: Transform::from_matrix(offset.into()), part: l.part, own, dead });
     }
     if let Some(rig) = rig {
         commands.entity(rig).insert(Visibility::Hidden);
@@ -400,10 +411,26 @@ fn apply(physics: &mut Physics, bodies: &[RigidBodyHandle], masses: &[f32], push
     }
 }
 
-/// `c` torn apart: each piece flung off as debris from where it is, on as
-/// its body was going and out from the middle (as many as may be made; the
-/// rest gone), its bodies taken out of the physics.
-fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &Corpse) {
+/// A ragdoll's pieces as they look dead: in their own colours (not a hit's
+/// flash), eyes shut.
+fn lifeless(commands: &mut Commands, c: &mut Corpse) {
+    for p in &mut c.pieces {
+        let material = match p.dead.take() {
+            Some((material, shape)) => {
+                p.offset = p.offset.mul_transform(shape);
+                material
+            }
+            None => p.own.clone(),
+        };
+        commands.entity(p.entity).try_insert(MeshMaterial3d(material));
+    }
+}
+
+/// `c` torn apart: each piece flung off as debris from where it is (as it
+/// looks dead), on as its body was going and out from the middle (as many
+/// as may be made; the rest gone), its bodies taken out of the physics.
+fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &mut Corpse) {
+    lifeless(commands, c);
     let poses: Vec<(Vec3, Quat)> = c.pieces.iter().filter_map(|p| physics.pose(p.body)).collect();
     let middle = poses.iter().map(|p| p.0).sum::<Vec3>() / poses.len().max(1) as f32;
     let n = gibs.budget(c.pieces.len());
@@ -458,9 +485,14 @@ pub(crate) fn follow(
     let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
     let ragdolls = &mut *ragdolls;
     // Blasts: every part reached thrown (not through walls); a corpse torn
-    // apart by one that would have torn apart what it was.
+    // apart by one that would have torn apart what it was. (A living
+    // creature lying limp is thrown by what its blast does to it, as it
+    // would be standing: see [`Ragdolls::shove`].)
     for (at, radius, damage, speed) in std::mem::take(&mut ragdolls.blasts) {
-        ragdolls.corpses.retain(|c| {
+        ragdolls.corpses.retain_mut(|c| {
+            if matches!(c.owner, Some(Owner::Creature(_))) {
+                return true;
+            }
             let poses: Vec<Vec3> = c.bodies.iter().filter_map(|b| physics.pose(*b).map(|p| p.0)).collect();
             let Some(nearest) = poses.iter().copied().min_by(|a, b| a.distance_squared(at).total_cmp(&b.distance_squared(at))) else { return true };
             let f = crate::explosives::felt(nearest.distance(at), radius);
@@ -476,12 +508,16 @@ pub(crate) fn follow(
         });
     }
     // Shots: the first part on the way nudged, a corpse torn by a violent
-    // one.
+    // one. (A living creature's pushed by where the shot struck it, as for
+    // a blast.)
     for (from, dir, reach, damage, violent) in std::mem::take(&mut ragdolls.shots) {
         let Some((t, body)) = physics.cast_limbs(from, dir, reach) else { continue };
         let point = from + dir * t;
         let Some(k) = ragdolls.corpses.iter().position(|c| c.bodies.contains(&body)) else { continue };
-        let c = &ragdolls.corpses[k];
+        let c = &mut ragdolls.corpses[k];
+        if matches!(c.owner, Some(Owner::Creature(_))) {
+            continue;
+        }
         if violent && c.owner.is_none() && c.rising.is_none() {
             tear(&mut commands, physics, &mut gibs, c);
             ragdolls.corpses.remove(k);
@@ -564,13 +600,15 @@ pub(crate) fn follow(
                         None => false,
                     }
                 }
-                // Killed: the corpse; or, by a blow that tears it apart,
-                // in pieces from where it lies.
+                // Killed: the corpse (as it looks dead, whatever's posing the
+                // creature made of it meanwhile); or, by a blow that tears it
+                // apart, in pieces from where it lies.
                 Ok(creature) if creature.brain.gibbed => {
                     tear(&mut commands, physics, &mut gibs, c);
                     return false;
                 }
                 Ok(_) => {
+                    lifeless(&mut commands, c);
                     (c.owner, c.life) = (None, c.age + LIFE.0);
                     false
                 }
@@ -683,6 +721,7 @@ mod tests {
             hang,
             at: at + pos,
             part: None,
+            dead: None,
         };
         let knee = Hang::Hinge { axis: Vec3::X, limits: (-2.4, 0.2), rest: true };
         vec![
@@ -745,6 +784,105 @@ mod tests {
             })
             .unwrap();
         assert!(made);
+    }
+
+    /// A walker ragdoll laid in `w` with its feet at `at`, owned by
+    /// `owner`, its limbs as `limbs` has them.
+    fn laid_at(w: &mut World, at: Vec3, owner: Option<Owner>, limbs: impl FnOnce(&mut [Limb])) {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut parts = walker(at);
+        limbs(&mut parts);
+        let mut parts = Some(parts);
+        let made = w
+            .run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
+                let limbs = parts.take().expect("laid once");
+                let lay = Lay { limbs, mass: 75.0, vel: Vec3::ZERO, build: Build::Jointed, owner, rig: None, chain: false, push: None, full: 100.0 };
+                super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay)
+            })
+            .unwrap();
+        assert!(made);
+    }
+
+    #[test]
+    fn a_blast_throws_a_limp_creature_as_hard_as_a_corpse() {
+        // A corpse and a living creature lying limp either side of a blast:
+        // the corpse thrown by the blast, the creature by what the blast did
+        // to it (the blow it took landing on its ragdoll); each once, as
+        // hard as the other.
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::enemies::{Brain, Species};
+        let mut w = ground();
+        let mut rng = crate::maze::Rng::new(1);
+        let who = w.spawn(Creature::bare(Brain::new(Species::Walker, Vec3::new(3.0, 1.0, 0.0), 1.0, &mut rng))).id();
+        laid_at(&mut w, Vec3::new(-3.0, 0.0, 0.0), None, |_| {});
+        laid_at(&mut w, Vec3::new(3.0, 0.0, 0.0), Some(Owner::Creature(who)), |_| {});
+        let (at, radius, speed) = (Vec3::new(0.0, 1.0, 0.0), 6.0, 10.0);
+        w.resource_mut::<Ragdolls>().blast(at, radius, 1.0, speed);
+        w.resource_scope(|w, mut r: Mut<Ragdolls>| r.shove(Owner::Creature(who), Push::Blast { at, radius, speed }, &mut w.resource_mut::<Props>().physics));
+        w.run_system_once(follow).unwrap();
+        let speeds: Vec<f32> = {
+            let (r, props) = (w.resource::<Ragdolls>(), w.resource::<Props>());
+            r.bodies().iter().map(|b| props.physics.velocity_at(b[0], props.physics.pose(b[0]).unwrap().0).length()).collect()
+        };
+        assert!(speeds[0] > 1.0 && (speeds[1] / speeds[0] - 1.0).abs() < 0.25, "corpse thrown at {} m/s, the creature at {}", speeds[0], speeds[1]);
+        // A shot through both: the corpse nudged by it, the creature left to
+        // the blow it took (which lands on it as the blast's did).
+        let mut w = ground();
+        let who = w.spawn(Creature::bare(Brain::new(Species::Walker, Vec3::new(3.0, 1.0, 0.0), 1.0, &mut rng))).id();
+        laid_at(&mut w, Vec3::new(-3.0, 0.0, 0.0), None, |_| {});
+        laid_at(&mut w, Vec3::new(3.0, 0.0, 0.0), Some(Owner::Creature(who)), |_| {});
+        step(&mut w, 1);
+        let going = |w: &World| -> Vec<Vec<Vec3>> {
+            let (r, props) = (w.resource::<Ragdolls>(), w.resource::<Props>());
+            r.bodies().iter().map(|b| b.iter().map(|b| props.physics.velocity_at(*b, props.physics.pose(*b).unwrap().0)).collect()).collect()
+        };
+        let before = going(&w);
+        for x in [-3.0, 3.0] {
+            w.resource_mut::<Ragdolls>().shot(Vec3::new(x, 1.2, -5.0), Vec3::Z, 10.0, 30.0, false);
+        }
+        w.run_system_once(follow).unwrap();
+        let nudged: Vec<bool> = going(&w).iter().zip(&before).map(|(now, was)| now.iter().zip(was).any(|(a, b)| a.distance(*b) > 0.5)).collect();
+        assert_eq!(nudged, [true, false]);
+    }
+
+    #[test]
+    fn killed_lying_limp_a_creature_is_a_corpse_in_its_own_colours_its_eyes_shut() {
+        // Lying limp and flashing from a hit (its pieces in the hit's
+        // material), then killed: its corpse is in its own material, its
+        // eyes in theirs and shut, whatever posing it did meanwhile.
+        use crate::enemies::{Brain, Species, Who};
+        let mut w = ground();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let [own, hurt, shut] = [(); 3].map(|_| materials.add(StandardMaterial::default()));
+        let mut rng = crate::maze::Rng::new(1);
+        let who = w.spawn(Creature::bare(Brain::new(Species::Walker, Vec3::new(0.0, 1.0, 0.0), 1.0, &mut rng))).id();
+        let squash = Transform::from_scale(Vec3::new(1.0, 0.2, 1.0));
+        laid_at(&mut w, Vec3::Y, Some(Owner::Creature(who)), |limbs| {
+            for (k, l) in limbs.iter_mut().enumerate() {
+                l.look.1 = MeshMaterial3d(own.clone());
+                if k == 2 {
+                    l.dead = Some((shut.clone(), squash));
+                }
+            }
+        });
+        step(&mut w, 2);
+        let pieces = w.resource::<Ragdolls>().pieces();
+        for &p in &pieces {
+            w.entity_mut(p).insert(MeshMaterial3d(hurt.clone()));
+        }
+        let eye = w.get::<Transform>(pieces[2]).unwrap().scale;
+        {
+            let mut c = w.get_mut::<Creature>(who).unwrap();
+            let health = c.brain.health;
+            assert!(c.brain.wound(0, health + 1.0, Who::Player) && !c.brain.gibbed);
+        }
+        step(&mut w, 2);
+        for (k, &p) in pieces.iter().enumerate() {
+            let material = &w.get::<MeshMaterial3d<StandardMaterial>>(p).unwrap().0;
+            assert_eq!(*material, if k == 2 { shut.clone() } else { own.clone() }, "piece {k}");
+        }
+        let shut_eye = w.get::<Transform>(pieces[2]).unwrap().scale;
+        assert!(shut_eye.y < eye.y * 0.3 && (shut_eye.x - eye.x).abs() < 1e-3, "the eye from {eye} to {shut_eye}");
     }
 
     #[test]

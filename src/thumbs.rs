@@ -5,7 +5,10 @@
 //! its own and nothing behind them: each model turned to be seen from in
 //! front, to one side and above, and fitted to its square. Once what's been
 //! drawn is read back and has every one of them in it, the camera and the
-//! models go, and nothing's drawn into it again. The rest have pictures of
+//! models go, and nothing's drawn into it again. It's read back a moment
+//! after it's set up, then again after longer and longer waits (the first
+//! drawing can wait on shaders being made); after a minute it's taken as it
+//! is and the studio put away all the same. The rest have pictures of
 //! their own: the pickups' for the weapons, ammunition and health, icons
 //! for the tools.
 
@@ -47,11 +50,13 @@ const AT: Vec3 = Vec3::new(0.0, -5000.0, 0.0);
 /// one side, tipped back to show its top.
 const YAW: f32 = std::f32::consts::PI - 0.62;
 const PITCH: f32 = 0.42;
-/// Frames to wait for what's been spawned to have its bounds, then to be
-/// drawn (its pipelines made), before reading it back; how often to try.
+/// Frames to wait for what's been spawned to have its bounds; then (in
+/// seconds, as the clock on the wall goes) how long until it's first read
+/// back, the longest wait between reads, and when to stop trying.
 const SETTLE: u32 = 3;
-const DRAWN: u32 = 12;
-const TRIES: u32 = 6;
+const FIRST: f32 = 0.2;
+const LONGEST: f32 = 4.0;
+const GIVE_UP: f32 = 60.0;
 
 /// The colours the creatures that take sides are drawn in: an enemy's, an
 /// ally's, and (for those on no side, each in a colour of its own) one of
@@ -144,22 +149,66 @@ pub struct Thumbs {
 
 impl Thumbs {
     /// Where `model` is in the atlas (from and to, 0 to 1 across and down).
+    #[cfg(test)]
     pub fn cell(model: Model) -> Option<Rect> {
-        let k = models().iter().position(|m| *m == model)? as u32;
-        let (c, r) = (k % COLUMNS, k / COLUMNS);
+        models().iter().position(|m| *m == model).map(Thumbs::cell_at)
+    }
+
+    /// Where the `k`th of [`models`] is in the atlas (from and to, 0 to 1
+    /// across and down).
+    pub fn cell_at(k: usize) -> Rect {
+        let (c, r) = (k as u32 % COLUMNS, k as u32 / COLUMNS);
         let (w, h) = (COLUMNS as f32, rows() as f32);
-        Some(Rect::new(c as f32 / w, r as f32 / h, (c + 1) as f32 / w, (r + 1) as f32 / h))
+        Rect::new(c as f32 / w, r as f32 / h, (c + 1) as f32 / w, (r + 1) as f32 / h)
     }
 }
 
-/// The models being drawn: the camera, its light, each model's root.
+/// The models being drawn: the camera, its light, each model's root; how
+/// many frames it's been up, and (once they're fitted) how long since and
+/// when to read the atlas back.
 struct Studio {
     camera: Entity,
     light: Entity,
     models: Vec<(Entity, Model)>,
     frames: u32,
-    fitted: bool,
-    tries: u32,
+    fitted: Option<Retry>,
+}
+
+/// When to read the atlas back, counted in seconds since the models were
+/// fitted: [`FIRST`], then after waits twice as long each time, up to
+/// [`LONGEST`]; until [`GIVE_UP`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Retry {
+    since: f32,
+    next: f32,
+    wait: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Wait,
+    Read,
+    GiveUp,
+}
+
+impl Retry {
+    fn new() -> Retry {
+        Retry { since: 0.0, next: FIRST, wait: FIRST }
+    }
+
+    /// `dt` seconds on: whether to read it back now, wait, or give up.
+    fn tick(&mut self, dt: f32) -> Step {
+        self.since += dt;
+        if self.since >= GIVE_UP {
+            Step::GiveUp
+        } else if self.since >= self.next {
+            self.wait = (self.wait * 2.0).min(LONGEST);
+            self.next = self.since + self.wait;
+            Step::Read
+        } else {
+            Step::Wait
+        }
+    }
 }
 
 /// Where square `k`'s middle is in the studio.
@@ -179,6 +228,7 @@ type Makings<'w> = (Option<Res<'w, ModelAssets>>, Option<Res<'w, VehicleAssets>>
 fn studio(
     mut commands: Commands,
     mut thumbs: ResMut<Thumbs>,
+    clock: Res<Time<Real>>,
     server: Res<AssetServer>,
     (creatures, vehicles, props): Makings,
     mut images: ResMut<Assets<Image>>,
@@ -261,13 +311,16 @@ fn studio(
             })
             .collect();
         thumbs.atlas = Some(atlas);
-        thumbs.studio = Some(Studio { camera, light, models, frames: 0, fitted: false, tries: 0 });
+        thumbs.studio = Some(Studio { camera, light, models, frames: 0, fitted: None });
         return;
     };
     studio.frames += 1;
     // Fitted: each model's bounds (as seen, across and up) made to fill its
     // square, about its middle.
-    if !studio.fitted && studio.frames >= SETTLE {
+    let Some(retry) = &mut studio.fitted else {
+        if studio.frames < SETTLE {
+            return;
+        }
         for (k, &(root, _)) in studio.models.iter().enumerate() {
             let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
             for part in std::iter::once(root).chain(children.iter_descendants(root)) {
@@ -289,31 +342,27 @@ fn studio(
             tf.scale = Vec3::splat(k_scale);
             tf.translation = square(k) + (at.xy() - middle).extend(0.0) * k_scale;
         }
-        studio.fitted = true;
-        studio.frames = 0;
+        studio.fitted = Some(Retry::new());
         return;
-    }
-    if !studio.fitted || studio.frames < DRAWN {
-        return;
-    }
-    match thumbs.checked.take() {
-        Some(true) => {
-            // Drawn and whole: put the studio away.
-            let studio = thumbs.studio.take().expect("a studio");
-            commands.entity(studio.camera).despawn();
-            commands.entity(studio.light).despawn();
-            for (root, _) in studio.models {
-                commands.entity(root).despawn();
-            }
-            thumbs.ready = true;
+    };
+    // Read back (again, after a while, as long as it isn't whole); found
+    // whole, or tried long enough, put away (as it is).
+    let step = retry.tick(clock.delta_secs());
+    let whole = thumbs.checked.take() == Some(true);
+    if whole || step == Step::GiveUp {
+        if !whole {
+            warn!("The spawn menu's pictures weren't all drawn after {GIVE_UP} s: taken as they are");
         }
-        Some(false) | None if studio.frames % DRAWN == 0 && studio.tries < TRIES => {
-            // Read it back (again, after a while, if it wasn't whole).
-            studio.tries += 1;
-            let atlas = thumbs.atlas.clone().expect("an atlas");
-            commands.spawn(Screenshot::image(atlas)).observe(check);
+        let studio = thumbs.studio.take().expect("a studio");
+        commands.entity(studio.camera).despawn();
+        commands.entity(studio.light).despawn();
+        for (root, _) in studio.models {
+            commands.entity(root).despawn();
         }
-        _ => {}
+        thumbs.ready = true;
+    } else if step == Step::Read {
+        let atlas = thumbs.atlas.clone().expect("an atlas");
+        commands.spawn(Screenshot::image(atlas)).observe(check);
     }
 }
 
@@ -388,6 +437,28 @@ mod tests {
             }
         }
         assert!(!whole(&image));
+    }
+
+    #[test]
+    fn the_atlas_is_read_back_less_and_less_often_until_it_gives_up() {
+        // At any frame rate: first read back a moment after it's set up, and
+        // on and on (not just a few times) after longer waits, no more than
+        // a few dozen times in all; then put away.
+        for fps in [30.0, 60.0, 1000.0] {
+            let mut retry = Retry::new();
+            let (mut reads, mut t, mut gave_up) = (Vec::new(), 0.0, None);
+            while gave_up.is_none() && t < 2.0 * GIVE_UP {
+                t += 1.0 / fps;
+                match retry.tick(1.0 / fps) {
+                    Step::Read => reads.push(t),
+                    Step::GiveUp => gave_up = Some(t),
+                    Step::Wait => {}
+                }
+            }
+            assert!(reads[0] < FIRST + 0.05 && reads.len() > 10 && reads.len() < 30, "{fps} fps: read at {reads:?}");
+            assert!(reads.windows(2).all(|w| w[1] - w[0] <= LONGEST + 0.05) && reads.last().is_some_and(|t| *t > GIVE_UP - LONGEST - 0.1));
+            assert!(gave_up.is_some_and(|t| (t - GIVE_UP).abs() < 0.05), "{fps} fps: gave up at {gave_up:?}");
+        }
     }
 
     fn data_mut(image: &mut Image) -> &mut Vec<u8> {
