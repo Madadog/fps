@@ -85,7 +85,7 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf|staircase|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|staircase|columns|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -98,7 +98,10 @@
 //!   pyramid), dominoes; staircase (or stairs): pattern (corner|pyramid|
 //!   bowl|spiral|zigzag|random terraces, by the start of the name), blocks
 //!   (square|hexagon|round), blockwidth (m), step (m), across (blocks);
-//!   vehicles (0|1: parked near the start)
+//!   columns: pillars (how many), narrowest / widest (m), gap (m, the
+//!   least between them off the way across), vary (m, the tops), depth
+//!   (m, how far down they go), blocks (their shape), ground (m below the
+//!   lowest top); vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
 //!   opens it), shadows / lampshadows (0|1), lights (the lamps in
@@ -912,6 +915,7 @@ fn apply_preset(
             "course" => Kind::Course,
             "surf" => Kind::Surf,
             "staircase" | "stairs" => Kind::Staircase,
+            "columns" => Kind::Columns,
             "towers" => Kind::Towers,
             "proving" => Kind::Proving,
             _ => Kind::Islands,
@@ -937,18 +941,28 @@ fn apply_preset(
     if let Some(v) = shot.get("blocks") {
         let found = BlockShape::ALL.into_iter().find(|k| k.name().to_lowercase().starts_with(&v.to_lowercase()));
         s.procedural.stairs.shape = found.unwrap_or_default();
+        s.procedural.columns.shape = found.unwrap_or_default();
     }
     let pick = |i: f32, n: usize| i as usize % n;
     let ps = &mut s.procedural;
     let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
-    let (towers, proving, stairs) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs);
+    let (towers, proving, stairs, columns) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs, &mut ps.columns);
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
             "count" => isl.count = v as u32,
             "shapes" => isl.shape = IslandShape::ALL[pick(v, IslandShape::ALL.len())],
             "paths" => isl.path = PathStyle::ALL[pick(v, PathStyle::ALL.len())],
-            "gap" => isl.gap = v,
+            "gap" => {
+                isl.gap = v;
+                columns.gap = v;
+            }
+            "pillars" => columns.count = v as u32,
+            "narrowest" => columns.narrowest = v,
+            "widest" => columns.widest = v,
+            "vary" => columns.vary = v,
+            "depth" => columns.depth = v,
+            "ground" => columns.ground = v,
             "rise" => isl.rise = v,
             "width" => isl.width = v,
             "style" => ter.style = TerrainStyle::ALL[pick(v, TerrainStyle::ALL.len())],

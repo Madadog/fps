@@ -1,9 +1,9 @@
 //! Maze generator on tilings of regular polygons (2D) and honeycombs of
 //! polyhedra (3D), plus procedural worlds (floating islands, terrain,
 //! cities, a megastructure, a floating course, surf maps, a staircase of
-//! blocks, and towers and a proving ground to test the physics on) and two
-//! hand-made ones (a valley with two bases, a city), explored in first or
-//! third person.
+//! blocks, pillars in the air, and towers and a proving ground to test the
+//! physics on) and two hand-made ones (a valley with two bases, a city),
+//! explored in first or third person.
 
 mod bow;
 mod build;
@@ -1595,10 +1595,11 @@ fn update_fog(
     let (lo, hi) = current.bounds();
     let eye = player.eye();
     let outside = (lo - eye).max(eye - hi).max(Vec3::ZERO).length();
-    let (start, end) = if current.settings.enclosed() {
-        (10.0, 60.0)
-    } else {
-        (50.0, ((hi - lo).length() * 1.5).max(220.0))
+    let (start, end) = match &current.level {
+        _ if current.settings.enclosed() => (10.0, 60.0),
+        // (As far as the world says it's to be seen.)
+        Level::Procedural(w) if let Some(sight) = w.sight => (50.0f32.min(sight * 0.2), sight),
+        _ => (50.0, ((hi - lo).length() * 1.5).max(220.0)),
     };
     let camera = cameras.iter().next().map_or(eye, |t| t.translation);
     under.0 = world.is_some_and(|w| camera.y < w.water);

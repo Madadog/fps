@@ -2278,6 +2278,46 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             );
             ui.end_row();
         }
+        Kind::Columns => {
+            let c = &mut s.columns;
+            row(ui, "Pillars", |ui| {
+                ui.add(egui::Slider::new(&mut c.count, 10..=2000).logarithmic(true));
+            });
+            row(ui, "Narrowest", |ui| {
+                ui.add(egui::Slider::new(&mut c.narrowest, 0.5..=30.0).suffix(" m").logarithmic(true));
+            });
+            row(ui, "Widest", |ui| {
+                ui.add(egui::Slider::new(&mut c.widest, 0.5..=30.0).suffix(" m").logarithmic(true));
+            });
+            c.widest = c.widest.max(c.narrowest);
+            row(ui, "Gaps", |ui| {
+                ui.add(egui::Slider::new(&mut c.gap, 0.2..=30.0).suffix(" m").logarithmic(true).text("a step … the rope only"))
+                    .on_hover_text("The least gap between pillars off the way across (a running jump carries about 3 m); the way across is always in hops");
+            });
+            row(ui, "Tops vary", |ui| {
+                ui.add(egui::Slider::new(&mut c.vary, 0.0..=60.0).suffix(" m").text("in height"));
+            });
+            row(ui, "Depth", |ui| {
+                ui.add(egui::Slider::new(&mut c.depth, 1.0..=400.0).suffix(" m").logarithmic(true).text("each goes down, about"));
+            });
+            row(ui, "Shape", |ui| {
+                ui.horizontal(|ui| {
+                    for k in BlockShape::ALL {
+                        ui.selectable_value(&mut c.shape, k, k.name());
+                    }
+                });
+            });
+            row(ui, "Ground", |ui| {
+                ui.add(egui::Slider::new(&mut c.ground, 10.0..=5000.0).suffix(" m").logarithmic(true).text("below the lowest top"));
+            });
+            ui.label("");
+            note(
+                ui,
+                "Pillars hanging in the air, a way across them in running jumps from the start to the goal. \
+                 The ground can't be reached: fall, and you're back on the last pillar you stood on.",
+            );
+            ui.end_row();
+        }
         Kind::Surf => {
             let f = &mut s.surf;
             row(ui, "Stages", |ui| {

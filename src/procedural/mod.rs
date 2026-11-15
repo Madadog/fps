@@ -1,7 +1,8 @@
 //! Procedural worlds: floating islands, terrain, cities, a megastructure, a
-//! floating course, surf maps, a staircase of blocks in the sky, and two for
-//! testing the physics on (a field of towers, a proving ground:
-//! [`testbed`]); and the hand-made ones ([`presets`]).
+//! floating course, surf maps, a staircase of blocks in the sky, pillars
+//! hanging over far-off ground, and two for testing the physics on (a field
+//! of towers, a proving ground: [`testbed`]); and the hand-made ones
+//! ([`presets`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph (and some, props to stand on it: [`World::build`]). The graph's nodes play the part a maze's cells do: the
@@ -10,6 +11,7 @@
 //! after a fall.
 
 mod city;
+mod columns;
 mod course;
 mod floorplan;
 pub mod lighting;
@@ -32,6 +34,7 @@ use std::sync::OnceLock;
 use bevy::math::{Vec2, Vec3, Vec3Swizzles};
 
 pub use city::{CityLayout, CitySettings};
+pub use columns::ColumnSettings;
 pub use course::{Barrier, CourseSettings};
 pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
 pub use megastructure::MegaSettings;
@@ -55,14 +58,25 @@ pub enum Kind {
     Course,
     Surf,
     Staircase,
+    Columns,
     /// For testing the physics on.
     Towers,
     Proving,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] =
-        [Kind::Islands, Kind::Terrain, Kind::City, Kind::Megastructure, Kind::Course, Kind::Surf, Kind::Staircase, Kind::Towers, Kind::Proving];
+    pub const ALL: [Kind; 10] = [
+        Kind::Islands,
+        Kind::Terrain,
+        Kind::City,
+        Kind::Megastructure,
+        Kind::Course,
+        Kind::Surf,
+        Kind::Staircase,
+        Kind::Columns,
+        Kind::Towers,
+        Kind::Proving,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -73,6 +87,7 @@ impl Kind {
             Kind::Course => "Floating course",
             Kind::Surf => "Surf",
             Kind::Staircase => "Staircase",
+            Kind::Columns => "Columns",
             Kind::Towers => "Towers",
             Kind::Proving => "Proving ground",
         }
@@ -89,6 +104,7 @@ pub struct ProcSettings {
     pub course: CourseSettings,
     pub surf: SurfSettings,
     pub stairs: StairSettings,
+    pub columns: ColumnSettings,
     pub towers: TowerSettings,
     pub proving: ProvingSettings,
     /// Park a vehicle of each kind near the start, where there's room.
@@ -106,6 +122,7 @@ impl Default for ProcSettings {
             course: CourseSettings::default(),
             surf: SurfSettings::default(),
             stairs: StairSettings::default(),
+            columns: ColumnSettings::default(),
             towers: TowerSettings::default(),
             proving: ProvingSettings::default(),
             vehicles: true,
@@ -126,6 +143,7 @@ impl ProcSettings {
             Kind::Course => format!("{} ({:.0} m)", Kind::Course.name(), self.course.length),
             Kind::Surf => Kind::Surf.name().to_string(),
             Kind::Staircase => format!("Staircase ({})", self.stairs.pattern.name()),
+            Kind::Columns => Kind::Columns.name().to_string(),
             Kind::Towers | Kind::Proving => self.kind.name().to_string(),
         }
     }
@@ -536,6 +554,9 @@ pub struct World {
     /// Below this height, whatever's fallen has fallen off the world (none:
     /// a way under the lowest of it, see [`crate::CurrentWorld::fall_limit`]).
     pub fall: Option<f32>,
+    /// How far it's to be seen, out to where the fog hides everything
+    /// (none: by its size).
+    pub sight: Option<f32>,
 }
 
 /// "1 bridge", "3 bridges".
@@ -591,6 +612,7 @@ fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary:
         lamps,
         park: true,
         fall: None,
+        sight: None,
     }
 }
 
@@ -644,6 +666,7 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Course => course::generate(&s.course, seed),
         Kind::Surf => surf::generate(&s.surf, seed),
         Kind::Staircase => stairs::generate(&s.stairs, seed),
+        Kind::Columns => columns::generate(&s.columns, seed),
         Kind::Towers => testbed::towers(&s.towers, seed),
         Kind::Proving => testbed::proving(&s.proving, seed),
     }
@@ -689,6 +712,10 @@ mod tests {
         for (pattern, shape) in [(StairPattern::Corner, BlockShape::Square), (StairPattern::Spiral, BlockShape::Round), (StairPattern::Terraces, BlockShape::Hexagon)] {
             let stairs = StairSettings { pattern, shape, ..StairSettings::default() };
             v.push((format!("staircase {pattern:?} {shape:?}"), ProcSettings { kind: Kind::Staircase, stairs, ..ProcSettings::default() }));
+        }
+        for (count, gap, shape) in [(40, 1.8, BlockShape::Round), (150, 0.3, BlockShape::Square), (300, 14.0, BlockShape::Hexagon)] {
+            let columns = ColumnSettings { count, gap, shape, ..ColumnSettings::default() };
+            v.push((format!("columns {count} {gap}"), ProcSettings { kind: Kind::Columns, columns, ..ProcSettings::default() }));
         }
         for heap in [60, 0] {
             let proving = ProvingSettings { heap, ..ProvingSettings::default() };

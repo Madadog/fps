@@ -132,7 +132,7 @@ fn colours() -> (LinearRgba, LinearRgba, LinearRgba) {
 
 /// A block's outline about `c`, `w` across: a square (along x and z), a
 /// hexagon with flat sides facing x (its neighbours at every 60°), or round.
-fn outline(shape: BlockShape, c: Vec2, w: f32, turn: f32) -> Vec<Vec2> {
+pub(super) fn outline(shape: BlockShape, c: Vec2, w: f32, turn: f32) -> Vec<Vec2> {
     match shape {
         BlockShape::Square => ngon(c, w * std::f32::consts::FRAC_1_SQRT_2, 4, turn + std::f32::consts::FRAC_PI_4),
         BlockShape::Hexagon => ngon(c, w / 3f32.sqrt(), 6, turn + std::f32::consts::PI / 6.0),
