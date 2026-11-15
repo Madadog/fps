@@ -2917,7 +2917,7 @@ fn animate_gun(
     let weapon = settings.weapon;
     // Reloading: dipped down, its nose down and rolled over.
     let dip = arsenal.dip * arsenal.dip * (3.0 - 2.0 * arsenal.dip);
-    let first_person = game.models && !player.third_person;
+    let first_person = game.models && !player.behind();
     let t = combat.since_shot;
     let firing = first_person && arm(weapon).is_some() && flashes(weapon) && t < 0.06;
     // The flash stays visible (just tiny between shots): something only
@@ -3102,7 +3102,7 @@ fn animate_javelin(
     mut hand: ResMut<FirstPersonHand>,
 ) {
     let Ok((mut j, mut tf)) = models.single_mut() else { return };
-    let shown = game.models && settings.weapon == Weapon::Javelin && !player.third_person;
+    let shown = game.models && settings.weapon == Weapon::Javelin && !player.behind();
     let held = quiver.in_hand() || quiver.ride.is_some();
     if !shown {
         tf.scale = Vec3::splat(1e-4);
@@ -3244,6 +3244,20 @@ fn animate_arm(
 
 // ---------------------------------------------------------------------------
 // The player's body (third person)
+
+/// What's in hand (`weapon`) put away while the player lies limp or dead,
+/// and until they're up again (the view back where it was): nothing's
+/// taken up meanwhile; then it's back in hand.
+fn stow(p: &mut Player, weapon: &mut Weapon) {
+    if p.limp || p.dead || p.rising > 0.0 {
+        if p.stowed.is_none() {
+            p.stowed = Some(*weapon);
+        }
+        *weapon = Weapon::Empty;
+    } else if let Some(stowed) = p.stowed.take() {
+        *weapon = stowed;
+    }
+}
 
 /// The player's walker (on the root of the model).
 #[derive(Component)]
@@ -3910,16 +3924,7 @@ fn animate_avatar(
         p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
         p.knocked = false;
     }
-    // (Put away all the while: nothing's taken up meanwhile.)
-    let away = p.limp || p.dead;
-    if away {
-        if p.stowed.is_none() {
-            p.stowed = Some(settings.weapon);
-        }
-        settings.weapon = Weapon::Empty;
-    } else if let Some(weapon) = p.stowed.take() {
-        settings.weapon = weapon;
-    }
+    stow(p, &mut settings.weapon);
     let player = &*player;
     // (With sprites for the creatures, the player's one too: see
     // `crate::player_sprite`. But for sitting in a vehicle. Lying limp,
@@ -4198,6 +4203,32 @@ fn animate_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_weapon_stays_away_until_the_view_is_back_in_first_person() {
+        let mut p = Player::default();
+        let mut weapon = Weapon::Gun;
+        // Limp: put away; up again (easing back), still away, the view
+        // still behind; up, back in hand, the view in first person.
+        p.limp = true;
+        stow(&mut p, &mut weapon);
+        assert_eq!(weapon, Weapon::Empty);
+        p.get_up(Vec3::ZERO, 0.0);
+        stow(&mut p, &mut weapon);
+        assert!(weapon == Weapon::Empty && p.behind());
+        p.rising = 0.0;
+        stow(&mut p, &mut weapon);
+        assert!(weapon == Weapon::Gun && !p.behind());
+        // Dead: away until back.
+        p.dead = true;
+        stow(&mut p, &mut weapon);
+        weapon = Weapon::Rocket;
+        stow(&mut p, &mut weapon);
+        assert_eq!(weapon, Weapon::Empty);
+        p.dead = false;
+        stow(&mut p, &mut weapon);
+        assert_eq!(weapon, Weapon::Gun);
+    }
 
     #[test]
     fn posing_creatures_runs() {
