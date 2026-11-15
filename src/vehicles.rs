@@ -1614,7 +1614,8 @@ fn drive(
     driving.overturned = near_ride.is_some_and(|(_, r)| r.v.overturned() && !r.v.flipping());
     // (Unless E picked something up or put it down, or the free camera's
     // out: the body's left be.)
-    if keys.just_pressed(KeyCode::KeyE) && !hands.took_e && player.free.is_none() {
+    // (Not lying limp, nor dead.)
+    if keys.just_pressed(KeyCode::KeyE) && !hands.took_e && player.free.is_none() && !player.limp && !player.dead {
         // Lying the wrong way up, near it or in it: turned back over.
         let upset = driving.vehicle.or(near.map(|(e, _)| e)).filter(|e| rides.get(*e).is_ok_and(|(_, r)| r.v.overturned() && !r.v.flipping()));
         match (upset, driving.vehicle) {
@@ -1722,6 +1723,7 @@ fn drive(
                 Who::Player => {
                     combat.hurt(damage * 0.5);
                     player.launch(throw * 0.6);
+                    player.knocked |= throw.length() * 0.6 >= crate::gravity::KNOCK_SPEED;
                 }
                 Who::Creature(who) => {
                     let Ok((_, mut c)) = creatures.get_mut(who) else { continue };

@@ -1111,8 +1111,10 @@ pub struct Brain {
     pub gibbed: bool,
     pub knocked: bool,
     /// Limp, a ragdoll ([`crate::ragdoll`]): it neither thinks nor moves
-    /// itself; its body goes where the ragdoll does.
+    /// itself; its body goes where the ragdoll does. Just up from it, how
+    /// long the ragdoll has yet to ease into its model (s).
     pub limp: bool,
+    pub rising: f32,
 }
 
 impl Brain {
@@ -1188,6 +1190,7 @@ impl Brain {
             gibbed: false,
             knocked: false,
             limp: false,
+            rising: 0.0,
         };
         brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
@@ -1246,6 +1249,43 @@ impl Brain {
         (self.limp, self.knocked, self.blow) = (false, false, None);
         (self.body.pos, self.body.vel, self.body.yaw) = (pos, Vec3::ZERO, yaw);
         (self.up, self.falling) = (Vec3::Y, true);
+        self.route.clear();
+        (self.replan, self.leaping) = (0.0, None);
+    }
+
+    /// A centipede lying limp: its segments where `points` (its ragdoll's,
+    /// head first) are, its body over the head.
+    pub fn lie(&mut self, points: &[Vec3]) {
+        for (s, p) in self.segments.iter_mut().zip(points) {
+            s.pos = *p;
+        }
+        if let Some(head) = points.first() {
+            self.body.pos = *head + Vec3::Y * (HALF + RADIUS - SEGMENT);
+        }
+    }
+
+    /// A centipede back on its feet from lying limp with its segments at
+    /// `points` (head first): its trail laid back along them, so it follows
+    /// on from where they lie; fallen, as after being carried, until it
+    /// finds its feet.
+    pub fn get_up_chain(&mut self, points: &[Vec3]) {
+        self.lie(points);
+        self.trail.clear();
+        for w in points.windows(2) {
+            let n = (w[0].distance(w[1]) / TRAIL_STEP).ceil().max(1.0) as usize;
+            for k in 0..n {
+                self.trail.push_back((w[0].lerp(w[1], k as f32 / n as f32), Vec3::Y));
+            }
+        }
+        if let Some(&last) = points.last() {
+            self.trail.push_back((last, Vec3::Y));
+        }
+        if let (Some(&head), Some(&next)) = (points.first(), points.get(1)) {
+            let ahead = (head - next).with_y(0.0).normalize_or(self.ahead);
+            (self.ahead, self.body.yaw) = (ahead, (-ahead.x).atan2(-ahead.z));
+        }
+        (self.limp, self.knocked, self.blow) = (false, false, None);
+        (self.up, self.falling, self.body.vel) = (Vec3::Y, true, Vec3::ZERO);
         self.route.clear();
         (self.replan, self.leaping) = (0.0, None);
     }
@@ -6249,6 +6289,149 @@ mod tests {
         // Aimed at a walker's head, it still hits.
         let head = (p(6.0, 0.1) + Vec3::Y * 0.75 - p(0.0, 0.0)).normalize();
         assert_eq!(first_hit(&boxes[1..2], (Side::Ally, Who::Player), p(0.0, 0.0), head, 50.0).map(|h| h.0.who), Some(who(2)));
+    }
+
+    /// An app with the creatures' thinking, their models' rigging and
+    /// posing, the physics' step and the ragdolls' upkeep, a frame of
+    /// 1/60 s at a time, on a floor 400 m across, the player at `player`.
+    fn ragdoll_app(player: Vec3) -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f32(DT)));
+        let (current, _) = maze_world(false, 2);
+        let mut physics = crate::props::Props::default();
+        let tris = floor().triangles().to_vec();
+        physics.physics.set_world(&tris);
+        let mut me = Player::default();
+        me.pos = player;
+        let assets = CreatureAssets {
+            quad: vec![Handle::default(); Species::COUNT],
+            looks: vec![vec![vec![Handle::default(); 8]; Species::COUNT]; COLORS.len()],
+            segment: vec![std::array::from_fn(|_| Handle::default()); COLORS.len()],
+            buzz: [Handle::default(), Handle::default()],
+            pieces: Vec::new(),
+            drawn: Vec::new(),
+            segment_drawn: Vec::new(),
+        };
+        app.insert_resource(GameState { menu_open: false, ..default() })
+            .insert_resource(EnemySettings::default())
+            .insert_resource(current)
+            .insert_resource(CellTracker::default())
+            .insert_resource(floor())
+            .insert_resource(me)
+            .insert_resource(CreatureRng(Rng::new(3)))
+            .insert_resource(assets)
+            .insert_resource(Attacks::default())
+            .insert_resource(Sfx::default())
+            .insert_resource(PlayerSettings::default())
+            .insert_resource(crate::possess::Possession::default())
+            .insert_resource(Gibs::default())
+            .insert_resource(physics)
+            .insert_resource(crate::ragdoll::Ragdolls::default())
+            .add_systems(Startup, models::load)
+            .add_systems(
+                Update,
+                (
+                    think,
+                    |mut props: ResMut<Props>| props.physics.step(DT),
+                    crate::ragdoll::follow,
+                    models::rig_new_creatures,
+                    models::animate_creatures,
+                )
+                    .chain(),
+            );
+        app.update();
+        app
+    }
+
+    /// A creature of `species` put down in `app` at `at`.
+    fn put(app: &mut App, species: Species, at: Vec3) -> Entity {
+        let mut rng = Rng::new(9);
+        let brain = Brain::new(species, at, 1.0, &mut rng);
+        let world = app.world_mut();
+        world.resource_scope(|world, assets: Mut<CreatureAssets>| {
+            let mut commands = world.commands();
+            spawn(&mut commands, &assets, brain, &mut rng)
+        })
+    }
+
+    fn brain(app: &App, e: Entity) -> &Brain {
+        &app.world().get::<Creature>(e).expect("the creature").brain
+    }
+
+    #[test]
+    fn a_knocked_walker_lies_limp_then_gets_up_and_goes_on() {
+        // An enemy walker after the player 12 m off: knocked flying, it goes
+        // limp, lands, lies still, gets up standing on the floor, eases
+        // back into its model (the ragdoll gone after), and goes on after
+        // the player.
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(12.0, ground, 0.0));
+        let e = put(&mut app, Species::Walker, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..10 {
+            app.update();
+        }
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            c.brain.alert(Who::Player);
+            (c.brain.knocked, c.brain.body.vel) = (true, Vec3::new(-6.0, 3.0, 0.0));
+        }
+        app.update();
+        assert!(brain(&app, e).limp, "didn't go limp");
+        assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().count(), 1);
+        let mut t = 0.0;
+        while brain(&app, e).limp {
+            app.update();
+            t += DT;
+            assert!(t < crate::ragdoll::LIMP + 1.0, "never got up");
+        }
+        let b = brain(&app, e);
+        assert!(t > 1.0 && (b.body.pos.y - ground).abs() < 0.3, "up after {t:.2} s at {}", b.body.pos);
+        let down = b.body.pos;
+        for _ in 0..30 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().count(), 0, "the ragdoll's still there");
+        for _ in 0..120 {
+            app.update();
+        }
+        let b = brain(&app, e);
+        assert!(b.alive() && !b.limp && b.hunting(), "not after the player");
+        assert!(b.body.pos.x > down.x + 2.0, "didn't go on: from {down} to {}", b.body.pos);
+    }
+
+    #[test]
+    fn a_knocked_centipede_gets_up_where_its_segments_lie() {
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(20.0, ground, 0.0));
+        let e = put(&mut app, Species::Centipede, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..30 {
+            app.update();
+        }
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            (c.brain.knocked, c.brain.body.vel) = (true, Vec3::new(0.0, 4.0, 3.0));
+        }
+        app.update();
+        assert!(brain(&app, e).limp, "didn't go limp");
+        let mut lying = Vec::new();
+        let mut t = 0.0;
+        while brain(&app, e).limp {
+            lying = brain(&app, e).segments.iter().map(|s| s.pos).collect();
+            app.update();
+            t += DT;
+            assert!(t < crate::ragdoll::LIMP + 1.0, "never got up");
+        }
+        // Its segments where they lay, and still a chain.
+        let up: Vec<Vec3> = brain(&app, e).segments.iter().map(|s| s.pos).collect();
+        for (k, (a, b)) in lying.iter().zip(&up).enumerate() {
+            assert!(a.distance(*b) < 0.3, "segment {k} jumped from {a} to {b}");
+        }
+        for w in up.windows(2) {
+            assert!(w[0].distance(w[1]) < SPACING * 1.6, "segments {} apart", w[0].distance(w[1]));
+        }
     }
 
     #[test]

@@ -480,6 +480,10 @@ pub struct Combat {
     /// [`crate::vehicles`] to wear it by).
     pub cover: f32,
     pub covered: f32,
+    /// The damage of the last moment ([`crate::enemies::BLOW`] seconds), as
+    /// one blow, and how long that has left: more than
+    /// [`crate::enemies::KNOCKED`] of full health knocks the player down.
+    blow: (f32, f32),
 }
 
 impl Default for Combat {
@@ -500,6 +504,7 @@ impl Default for Combat {
             hurt: false,
             cover: 0.0,
             covered: 0.0,
+            blow: (0.0, 0.0),
         }
     }
 }
@@ -522,6 +527,7 @@ impl Combat {
         self.health -= damage;
         self.flash = 0.5;
         self.hurt = true;
+        self.blow = (if self.blow.1 > 0.0 { self.blow.0 } else { 0.0 } + damage, crate::enemies::BLOW);
     }
 
     /// The trigger: true when `weapon` (in hand, and `held` down) fires now.
@@ -1030,35 +1036,57 @@ fn suffer(
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
     current: Option<Res<CurrentWorld>>,
-    mut sfx: ResMut<Sfx>,
+    (mut sfx, game): (ResMut<Sfx>, Res<GameState>),
     mut creatures: Query<&mut Creature>,
 ) {
     let dt = time.delta_secs();
     combat.flash = (combat.flash - dt).max(0.0);
     combat.died = (combat.died - dt).max(0.0);
     combat.grace = (combat.grace - dt).max(0.0);
+    combat.blow.1 -= dt;
     combat.hurt_through(fall_damage(player.landed, &settings));
     if combat.hurt {
         combat.hurt = false;
         sfx.play(if combat.health > 0.0 { Sound::Hurt } else { Sound::Death });
     }
     combat.health = combat.health.min(settings.health);
+    // Lain dead long enough: back.
+    if player.dead && combat.died <= 0.0 {
+        player.dead = false;
+        respawn(&mut player, current.as_deref(), &mut creatures);
+        return;
+    }
     if combat.health > 0.0 {
+        // A blow of more than three quarters of full health: knocked down.
+        if combat.blow.0 > crate::enemies::KNOCKED * settings.health && !player.dead {
+            (player.knocked, combat.blow.0) = (true, 0.0);
+        }
         return;
     }
     // Back to the start with full health (and enough to shoot with), and
     // the enemies' hunt is off. Any lurking at the start go back where they
-    // came from.
+    // came from. With 3D models (and not in a vehicle), the body lies dead
+    // where it fell a while first, a ragdoll ([`crate::ragdoll`]).
     combat.deaths += 1;
     combat.died = 2.5;
     combat.grace = 3.0;
     combat.health = settings.health;
     // (Any reload's given up, every clip full again.)
     arsenal.top_up();
+    if game.models && player.seat.is_none() && player.free.is_none() && !player.puppet {
+        player.dead = true;
+        return;
+    }
+    respawn(&mut player, current.as_deref(), &mut creatures);
+}
+
+/// Back to the start, and the enemies' hunt off: any lurking at the start go
+/// back where they came from.
+fn respawn(player: &mut Player, current: Option<&CurrentWorld>, creatures: &mut Query<&mut Creature>) {
     let Some(current) = current else { return };
     player.place(current.cell_eye(current.start()), current.start_facing());
     let start = player.pos;
-    for mut c in &mut creatures {
+    for mut c in creatures.iter_mut() {
         let b = &mut c.brain;
         if b.side == Side::Ally {
             continue;
@@ -1202,6 +1230,57 @@ const DIP: f32 = 9.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hard_blow_knocks_the_player_down_and_death_lies_a_while() {
+        use bevy::ecs::system::RunSystemOnce;
+        let world = |models: bool| {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(Combat::default());
+            w.insert_resource(Arsenal::default());
+            w.insert_resource(PlayerSettings::default());
+            let mut player = Player::default();
+            player.pos = Vec3::new(30.0, 1.0, 30.0);
+            w.insert_resource(player);
+            let s = crate::MazeSettings { size_2d: [4, 4], ..default() };
+            let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+            let bp = s.build_params();
+            w.insert_resource(CurrentWorld { level: crate::Level::Maze { maze, build: bp, polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 });
+            w.insert_resource(Sfx::default());
+            w.insert_resource(GameState { menu_open: false, models, ..default() });
+            w
+        };
+        // A blow of 70 of 100: no more than staggered; 80, knocked down.
+        for (blow, knocked) in [(70.0, false), (80.0, true)] {
+            let mut w = world(true);
+            w.resource_mut::<Combat>().hurt(blow);
+            w.run_system_once(suffer).unwrap();
+            assert_eq!(w.resource::<Player>().knocked, knocked, "a blow of {blow}");
+        }
+        // Killed, with 3D models: dead where it fell (to lie as a ragdoll)
+        // until the time showing it's died is up; then back at the start.
+        let mut w = world(true);
+        w.resource_mut::<Combat>().hurt(150.0);
+        w.run_system_once(suffer).unwrap();
+        assert!(w.resource::<Player>().dead && w.resource::<Player>().pos == Vec3::new(30.0, 1.0, 30.0));
+        let mut t = 0.0f32;
+        while w.resource::<Player>().dead {
+            w.run_system_once(suffer).unwrap();
+            t += 1.0 / 60.0;
+            assert!(t < 3.0, "never came back");
+        }
+        assert!((t - 2.5).abs() < 0.05, "back after {t} s");
+        let start = w.resource::<CurrentWorld>().cell_eye(w.resource::<CurrentWorld>().start());
+        assert!(w.resource::<Player>().eye().distance(start) < 0.01);
+        // With pictures for the creatures: back at once, as before.
+        let mut w = world(false);
+        w.resource_mut::<Combat>().hurt(150.0);
+        w.run_system_once(suffer).unwrap();
+        assert!(!w.resource::<Player>().dead && w.resource::<Player>().eye().distance(start) < 0.01);
+    }
 
     fn wall_world() -> CollisionWorld {
         // A wall across x = 5, 3 m high and 10 m wide.

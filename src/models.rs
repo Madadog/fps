@@ -514,7 +514,7 @@ mod centipede {
 }
 
 #[derive(Resource)]
-struct ModelAssets {
+pub(crate) struct ModelAssets {
     /// A ball 1 m round, for the blink's glow in the body's hand.
     orb: Handle<Mesh>,
     /// Per colour (of [`COLORS`]).
@@ -1588,7 +1588,7 @@ fn burst_mesh() -> Mesh {
     burst.mesh()
 }
 
-fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let mut add = |m: Mesh| meshes.add(m);
     let builds: [fn(Color) -> Vec<Mesh>; 3] = [walker_meshes, fly_meshes, centipede_meshes];
     let [walker, fly, centipede] =
@@ -1688,12 +1688,12 @@ pub struct Rig {
 }
 
 #[derive(Component)]
-struct RigRoot;
+pub(crate) struct RigRoot;
 
 /// A part of a model that moves (a centipede's segment has no mesh of its
 /// own, just its parts).
 #[derive(Component)]
-struct Part;
+pub(crate) struct Part;
 
 /// What an armed creature holds and how far it's raised (eased): the
 /// weapon in a walker model's hand, and one beside the sprite in its place.
@@ -1798,7 +1798,7 @@ fn centipede_segment(commands: &mut Commands, assets: &ModelAssets, colour: usiz
 
 /// Give every new creature its model, hidden or shown as the switch says,
 /// and an armed one its weapon.
-fn rig_new_creatures(
+pub(crate) fn rig_new_creatures(
     mut commands: Commands,
     assets: Option<Res<ModelAssets>>,
     game: Res<GameState>,
@@ -2062,7 +2062,8 @@ fn needs_pose(b: &Brain, (far, thought): (bool, bool), rig: &Rig, seen: bool) ->
         _ => (b.hurt > 0.0 && b.alive()) != rig.flashing,
     };
     let dying = !b.alive() && !rig.torn && b.species != Species::Centipede;
-    !rig.posed || dying || flash || (seen && (!far || thought))
+    // (Getting up from lying limp, it's eased into from the ragdoll.)
+    !rig.posed || dying || flash || b.rising > 0.0 || (seen && (!far || thought))
 }
 
 /// Whether any of a creature's model may be in `frustum`, wherever it's
@@ -2077,7 +2078,7 @@ fn in_view(frustum: &bevy::camera::primitives::Frustum, b: &Brain) -> bool {
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn animate_creatures(
+pub(crate) fn animate_creatures(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
@@ -2171,21 +2172,27 @@ fn animate_creatures(
     let frustum = camera.iter().next().map(|(tf, projection)| projection.compute_frustum(&GlobalTransform::from(*tf)));
     for (entity, mut c, mut rig) in &mut creatures {
         let rig = &mut *rig;
-        // Knocked hard: limp, a ragdoll, if it may be (and there's room).
+        // Knocked hard: limp, a ragdoll, if it may be (and there's room): a
+        // statue as one stone box, a fly and a bomber as one ball, a
+        // centipede as a chain of its segments, the rest joint by joint.
         let b = &mut c.brain;
-        let limps = !matches!(b.species, Species::Centipede | Species::Fly | Species::Bomber | Species::Statue);
-        if std::mem::take(&mut b.knocked) && settings.ragdolls && limps && !b.limp && !b.held && b.alive() && rig.posed
+        b.rising = (b.rising - dt).max(0.0);
+        if std::mem::take(&mut b.knocked) && settings.ragdolls && !b.limp && b.alive() && rig.posed
             && let Some(limbs) = limbs_of(rig, b, &assets, &looks, &parts)
         {
-            let mass = crate::gravity::weight(b.species);
-            b.limp = crate::ragdoll::knock(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, limbs, mass, b.body.vel, entity);
+            use crate::ragdoll::{Build, Lay, Owner};
+            let build = match b.species {
+                Species::Statue => Build::Box,
+                Species::Fly | Species::Bomber => Build::Ball,
+                _ => Build::Jointed,
+            };
+            let (mass, chain) = (crate::gravity::weight(b.species), b.species == Species::Centipede);
+            let lay = Lay { limbs, mass, vel: b.body.vel, build, owner: Some(Owner::Creature(entity)), rig: Some(rig.root), chain };
+            b.limp = crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay);
         }
         // Limp: the ragdoll's drawn instead (killed so, it's the corpse).
         if b.limp {
             rig.torn |= !b.alive();
-            if let Ok(mut tf) = roots.get_mut(rig.root) {
-                tf.scale = Vec3::splat(1e-4);
-            }
             continue;
         }
         let b = &c.brain;
@@ -2280,9 +2287,32 @@ fn animate_creatures(
     }
 }
 
+/// How far a centipede's segments may bend from each other lying limp
+/// (radians, about each axis): as far as they do crawling round an edge.
+const CHAIN_BEND: f32 = 1.4;
+
+/// How a model's part `k` of `species` hangs from its parent, limp: a
+/// walker's elbows and knees and a hopper's knees on hinges, bending only
+/// the way they do; a walker's shoulders swinging further and its neck
+/// less; anything else a ball joint swinging so far.
+pub(crate) fn hang_of(species: Species, k: usize) -> crate::ragdoll::Hang {
+    use crate::ragdoll::{Hang, SWING};
+    match species {
+        Species::Walker if walker::FOREARMS.contains(&k) => Hang::Hinge { axis: Vec3::X, limits: (-0.2, 2.6), rest: true },
+        Species::Walker if walker::SHINS.contains(&k) => Hang::Hinge { axis: Vec3::X, limits: (-2.6, 0.2), rest: true },
+        Species::Walker if walker::ARMS.contains(&k) => Hang::Ball(1.4),
+        Species::Walker if k == walker::HEAD => Hang::Ball(0.6),
+        // (A hopper's knees fold sideways sitting and back flying: about
+        // the way they're folded now.)
+        Species::Hopper if hopper::SHINS.contains(&k) => Hang::Hinge { axis: Vec3::Z, limits: (-1.2, 1.2), rest: false },
+        _ => Hang::Ball(SWING),
+    }
+}
+
 /// A creature's model's parts as a ragdoll takes them ([`crate::ragdoll`]):
 /// how each looks, where it's drawn, its mesh's bounds, what it hangs
-/// from. None if any part's missing.
+/// from and how; a centipede's segments one after another, each with its
+/// legs, fangs and eyes fixed on it. None if any part's missing.
 #[allow(clippy::type_complexity)]
 fn limbs_of(
     rig: &Rig,
@@ -2291,17 +2321,35 @@ fn limbs_of(
     looks: &Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
     parts: &Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
 ) -> Option<Vec<crate::ragdoll::Limb>> {
+    use crate::ragdoll::{Hang, Limb};
+    let limb = |part: Entity, parent: Option<usize>, fixed: bool, hang: Hang, at: Option<Vec3>| -> Option<Limb> {
+        let (global, mesh, bounds) = looks.get(part).ok()?;
+        let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(assets, b));
+        let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
+        let at = at.unwrap_or(global.translation());
+        Some(Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed, hang, at, part: Some(part) })
+    };
+    if b.species == Species::Centipede {
+        let mut limbs = Vec::new();
+        let mut last: Option<(usize, Vec3)> = None;
+        for s in &rig.segments {
+            let middle = looks.get(s.body).ok()?.0.translation();
+            // Hung from the one before halfway between them.
+            let at = last.map(|(_, p)| (p + middle) * 0.5);
+            let body = limbs.len();
+            limbs.push(limb(s.body, last.map(|l| l.0), false, Hang::Ball(CHAIN_BEND), at)?);
+            for bit in s.legs.into_iter().chain(s.fangs.into_iter().flatten()).chain(s.eyes) {
+                limbs.push(limb(bit, Some(body), true, Hang::Ball(0.0), None)?);
+            }
+            last = Some((body, middle));
+        }
+        return (!limbs.is_empty()).then_some(limbs);
+    }
     let joints = joints_of(b.species);
     rig.parts
         .iter()
         .enumerate()
-        .map(|(k, &part)| {
-            let (global, mesh, bounds) = looks.get(part).ok()?;
-            let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(assets, b));
-            let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
-            let parent = joints.get(k).and_then(|j| j.0);
-            Some(crate::ragdoll::Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed: glows(b.species, k) })
-        })
+        .map(|(k, &part)| limb(part, joints.get(k).and_then(|j| j.0), glows(b.species, k), hang_of(b.species, k), None))
         .collect()
 }
 
@@ -3200,6 +3248,8 @@ struct Avatar {
     /// Last frame's velocity, to lean into speeding up, braking and turning
     /// (and crouch as the hover pushes); time off the ground.
     last_vel: Vec3,
+    /// Posed last frame (where the body is), so it can go limp as it was.
+    posed: bool,
     falling: f32,
     /// The last shot seen, to roll the flash afresh for each.
     since_shot: f32,
@@ -3767,6 +3817,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         sling: 0.0,
         time: 0.0,
         last_vel: Vec3::ZERO,
+        posed: false,
         falling: 0.0,
         since_shot: 10.0,
         roll: 0.0,
@@ -3781,25 +3832,66 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
 /// up against it), and the surfboard under it, seen from either.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn animate_avatar(
+    mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
-    settings: Res<PlayerSettings>,
-    player: Res<Player>,
+    mut settings: ResMut<PlayerSettings>,
+    mut player: ResMut<Player>,
     combat: Res<Combat>,
     quiver: Res<Quiver>,
     (energy, grip, swing, bow): (Res<PlayerEnergy>, Res<Grip>, Res<Swing>, Res<Bow>),
     (tools, mut left_hand): (Res<crate::tools::Tools>, ResMut<AvatarHand>),
     mut world: ResMut<CollisionWorld>,
-    mut avatars: Query<(&mut Avatar, &mut Transform, &mut Visibility)>,
+    mut avatars: Query<(Entity, &mut Avatar, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<Avatar>>,
     mut shown: Query<&mut Visibility, Without<Avatar>>,
     mut lights: Query<&mut PointLight>,
+    looks: Query<(&GlobalTransform, &Mesh3d, &MeshMaterial3d<StandardMaterial>, Option<&Aabb>), Without<Avatar>>,
+    (mut props, mut ragdolls, mut gibs): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, ResMut<Gibs>),
 ) {
-    let Ok((mut avatar, mut root, mut visibility)) = avatars.single_mut() else { return };
+    let Ok((body, mut avatar, mut root, mut visibility)) = avatars.single_mut() else { return };
+    // Knocked hard (on foot, as the settings let it), or dead: the body
+    // goes limp, a ragdoll, as it was posed last; while it lies, and as it
+    // gets up again, the ragdoll's drawn instead, and the weapon's away.
+    let p = &mut *player;
+    let may = game.models && p.seat.is_none() && p.free.is_none() && !p.puppet && p.mode != MoveMode::Noclip;
+    p.knocked &= may && settings.ragdolls && !p.dead;
+    if (p.knocked || (p.dead && may)) && !p.limp && avatar.posed {
+        use crate::ragdoll::{Build, Hang, Lay, Limb, Owner};
+        let limbs: Option<Vec<Limb>> = avatar
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(k, &part)| {
+                let (global, mesh, material, bounds) = looks.get(part).ok()?;
+                let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
+                let hang = if k == walker::EYES { Hang::Ball(0.0) } else { hang_of(Species::Walker, k) };
+                let parent = WALKER_JOINTS[k].0;
+                let look = (mesh.clone(), material.clone());
+                Some(Limb { look, global: *global, centre, half, parent, fixed: k == walker::EYES, hang, at: global.translation(), part: Some(part) })
+            })
+            .collect();
+        let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel: p.vel, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false });
+        p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
+        p.knocked = false;
+    }
+    let away = p.limp || p.dead;
+    if away && p.stowed.is_none() {
+        p.stowed = Some(settings.weapon);
+        settings.weapon = Weapon::Empty;
+    } else if !away && let Some(weapon) = p.stowed.take()
+        && settings.weapon == Weapon::Empty
+    {
+        settings.weapon = weapon;
+    }
+    let player = &*player;
     // (With sprites for the creatures, the player's one too: see
-    // `crate::player_sprite`. But for sitting in a vehicle.)
+    // `crate::player_sprite`. But for sitting in a vehicle. Lying limp,
+    // or getting up, it's posed but the ragdoll's seen instead.)
     let seen = player.body_seen() && (game.models || player.seat.is_some());
-    visibility.set_if_neq(if seen { Visibility::Inherited } else { Visibility::Hidden });
+    avatar.posed = seen;
+    let hidden = player.knocked || player.limp || player.dead || player.rising > 0.0;
+    visibility.set_if_neq(if seen && !hidden { Visibility::Inherited } else { Visibility::Hidden });
     left_hand.0 = None;
     let tool = tools.shown();
     let t = combat.since_shot;

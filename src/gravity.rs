@@ -218,7 +218,7 @@ pub fn wield(
     mut sfx: ResMut<Sfx>,
     props: Query<&Prop>,
     mut creatures: Query<(Entity, &mut Creature)>,
-    mut rides: Query<(Entity, &mut Ride)>,
+    (mut rides, ragdolls): (Query<(Entity, &mut Ride)>, Res<crate::ragdoll::Ragdolls>),
 ) {
     let dt = time.delta_secs();
     let power = Power::of(&settings);
@@ -249,7 +249,9 @@ pub fn wield(
         match hold {
             Hold::Prop(e) => props.get(e).ok().map(|p| (Some(p.body), p.shape.size())),
             Hold::Vehicle(e) => rides.get(e).ok().map(|(_, r)| (r.v.body, r.v.size())),
-            Hold::Creature(e) => creatures.get(e).ok().map(|(_, c)| (None, c.brain.species.size())),
+            // (A creature lying limp is held by its ragdoll's root, as a
+            // prop is.)
+            Hold::Creature(e) => creatures.get(e).ok().map(|(_, c)| (ragdolls.root_of(crate::ragdoll::Owner::Creature(e)).filter(|_| c.brain.limp), c.brain.species.size())),
         }
     };
     let in_hand = settings.weapon == Weapon::Gravity && player.seat.is_none();
@@ -323,9 +325,11 @@ pub fn wield(
         }
         let target = hold_point(&mut world, eye, dir, g.distance, size);
         let Some(handle) = handle else {
-            // A creature: carried through the world as it would walk, not
-            // turned about; it can't be frozen (that puts it down).
+            // A creature: carried through the world as it would walk; turned
+            // (T), it goes limp, to be held by its ragdoll from then on; it
+            // can't be frozen (that puts it down).
             let Ok((_, mut c)) = creatures.get_mut(hold.entity()) else { return };
+            c.brain.knocked |= g.turning;
             let (pos, mass) = (c.brain.body.pos, weight(c.brain.species));
             let behind = pos.distance(target);
             g.strain = (behind / LET_GO).min(1.0);
@@ -350,6 +354,9 @@ pub fn wield(
             }
             return;
         };
+        // (A limp creature isn't frozen, just put down.)
+        let limp = matches!(hold, Hold::Creature(_));
+        let (freeze, grab) = if limp { (false, grab || freeze) } else { (freeze, grab) };
         if freeze {
             state.physics.freeze(handle, true);
         }
@@ -381,6 +388,10 @@ pub fn wield(
             // Carried: to where it's held, turned as it's held.
             body.set_linvel(power.carry(pos, target, player.vel, mass), true);
             body.set_angvel(turn_to(rot, facing * g.turn), true);
+        }
+        // Let go of, a limp creature's no longer held.
+        if limp && g.held.is_none() && let Ok((_, mut c)) = creatures.get_mut(hold.entity()) {
+            c.brain.held = false;
         }
         return;
     }
@@ -500,7 +511,7 @@ pub fn crush(
     game: Res<GameState>,
     world: Res<CollisionWorld>,
     mut state: ResMut<Props>,
-    player: Res<Player>,
+    mut player: ResMut<Player>,
     grip: Res<Grip>,
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
@@ -552,6 +563,8 @@ pub fn crush(
                         continue;
                     }
                     combat.hurt(damage * 0.5);
+                    // (Hit hard by it: knocked down.)
+                    player.knocked |= closing >= KNOCK_SPEED;
                 }
                 Who::Creature(entity) => {
                     let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };

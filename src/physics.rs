@@ -845,15 +845,22 @@ impl Physics {
     /// 4 cm), `mass` heavy, its middle at `pos` turned `rot`, going at
     /// `vel`; swept, so thin ones don't pass through walls.
     pub fn add_limb(&mut self, pos: Vec3, rot: Quat, half: Vec3, mass: f32, vel: Vec3) -> RigidBodyHandle {
+        self.add_limb_as(pos, rot, half, false, mass, vel)
+    }
+
+    /// [`Physics::add_limb`], round (`ball`: a ball as big as the box's
+    /// biggest half, slowed rolling so it comes to rest) or not.
+    pub fn add_limb_as(&mut self, pos: Vec3, rot: Quat, half: Vec3, ball: bool, mass: f32, vel: Vec3) -> RigidBodyHandle {
         let body = RigidBodyBuilder::dynamic()
             .pose(Pose::from_parts(pos, rot))
             .linvel(vel)
             .linear_damping(0.1)
-            .angular_damping(0.8)
+            .angular_damping(if ball { 4.0 } else { 0.8 })
             .ccd_enabled(true)
             .build();
         let half = half.max(Vec3::splat(0.02));
-        let collider = ColliderBuilder::cuboid(half.x, half.y, half.z)
+        let shape = if ball { ColliderBuilder::ball(half.max_element()) } else { ColliderBuilder::cuboid(half.x, half.y, half.z) };
+        let collider = shape
             .mass(mass.max(0.05))
             .friction(0.8)
             .restitution(0.05)
@@ -876,6 +883,32 @@ impl Physics {
             joint = joint.limits(axis, [-swing, swing]);
         }
         Some(self.world.impulse_joints.insert(a, b, joint.build(), true))
+    }
+
+    /// Hangs ragdoll part `b` from `a` by a hinge at `at` (in the world):
+    /// it turns about the x axis of each one's `frames` (rotations in its
+    /// own frame), the angle between them kept within `limits` (radians);
+    /// the two never touch.
+    pub fn hinge(&mut self, a: RigidBodyHandle, b: RigidBodyHandle, at: Vec3, frames: (Quat, Quat), limits: (f32, f32)) -> Option<ImpulseJointHandle> {
+        let (pa, pb) = (*self.world.bodies.get(a)?.position(), *self.world.bodies.get(b)?.position());
+        let (la, lb) = (pa.inverse_transform_point(at), pb.inverse_transform_point(at));
+        let joint = GenericJointBuilder::new(JointAxesMask::LOCKED_REVOLUTE_AXES)
+            .local_frame1(Pose::from_parts(la, frames.0))
+            .local_frame2(Pose::from_parts(lb, frames.1))
+            .contacts_enabled(false)
+            .limits(JointAxis::AngX, [limits.0, limits.1]);
+        Some(self.world.impulse_joints.insert(a, b, joint.build(), true))
+    }
+
+    /// The angle a hinge has turned to (radians, as its limits count).
+    #[cfg(test)]
+    pub fn hinge_angle(&self, joint: ImpulseJointHandle) -> Option<f32> {
+        let j = self.world.impulse_joints.get(joint)?;
+        let (a, b) = (self.world.bodies.get(j.body1())?, self.world.bodies.get(j.body2())?);
+        let f1 = a.position().rotation * j.data.local_frame1.rotation;
+        let f2 = b.position().rotation * j.data.local_frame2.rotation;
+        let (axis, angle) = (f1.inverse() * f2).to_axis_angle();
+        Some(if axis.x < 0.0 { -angle } else { angle })
     }
 
     /// Slows a body to no faster than `most` (m/s), so a light, thin part
@@ -1495,6 +1528,33 @@ mod tests {
     use crate::procedural::Pane;
 
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn a_ragdoll_hinge_bends_one_way_only_and_within_its_limits() {
+        // A shin hung from a thigh by a knee bending to -2 at most and to
+        // 0.1 the other way: spun forward and back, it stays within, and
+        // (counted from them lined up) starts where it's put.
+        let mut physics = Physics::new();
+        let thigh = physics.add_limb(Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY, Vec3::new(0.06, 0.2, 0.06), 6.0, Vec3::ZERO);
+        let shin = physics.add_limb(Vec3::new(0.0, 4.6, 0.0), Quat::from_rotation_x(-0.5), Vec3::new(0.05, 0.2, 0.05), 4.0, Vec3::ZERO);
+        let knee = physics.hinge(thigh, shin, Vec3::new(0.0, 4.8, 0.0), (Quat::IDENTITY, Quat::IDENTITY), (-2.0, 0.1)).expect("a knee");
+        assert!((physics.hinge_angle(knee).unwrap() + 0.5).abs() < 1e-3);
+        if let Some(b) = physics.world.bodies.get_mut(thigh) {
+            b.set_body_type(RigidBodyType::Fixed, true);
+        }
+        for (spin, worst) in [(Vec3::X * 40.0, 0.1), (Vec3::NEG_X * 120.0, -2.0)] {
+            physics.set_motion(shin, Vec3::new(0.0, 4.6, 0.0), Quat::from_rotation_x(-0.5), Vec3::ZERO, spin);
+            let mut furthest = -0.5f32;
+            for _ in 0..60 {
+                physics.step(DT);
+                let a = physics.hinge_angle(knee).unwrap();
+                furthest = if worst > 0.0 { furthest.max(a) } else { furthest.min(a) };
+            }
+            // (Swung well round, and no further than the limit.)
+            let within = if worst > 0.0 { furthest > 0.0 && furthest < worst + 0.1 } else { furthest < -1.2 && furthest > worst - 0.1 };
+            assert!(within, "spun {spin}: got to {furthest}, the limit's {worst}");
+        }
+    }
 
     /// A flat floor at height `y`, cut into squares of side `step`, each
     /// split along a diagonal: full of seams.

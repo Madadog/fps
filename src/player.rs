@@ -352,6 +352,16 @@ pub struct Player {
     /// How far it's crouched (m, up to [`CROUCH`]): its middle that much
     /// lower and that much shorter either way.
     pub crouch: f32,
+    /// Knocked hard (and not dead, nor in a vehicle): to go limp, a ragdoll
+    /// ([`crate::ragdoll`]); limp: no moving or fighting, the body where the
+    /// ragdoll is, seen from behind; how long the ragdoll has yet to ease
+    /// back into the body, up again; dead, lying as a corpse until coming
+    /// back; and the weapon put away meanwhile.
+    pub knocked: bool,
+    pub limp: bool,
+    pub rising: f32,
+    pub dead: bool,
+    pub stowed: Option<Weapon>,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -396,7 +406,9 @@ impl Player {
     /// The body can be seen: from behind it (in third person, or driving a
     /// creature), or from the free camera.
     pub fn body_seen(&self) -> bool {
-        self.free.is_some() || ((self.third_person || self.puppet) && self.boom > 0.6)
+        // (Knocked down, lying limp or dead, at once: it's posed to go limp
+        // as it is, or as the ragdoll's seen.)
+        self.free.is_some() || self.knocked || self.limp || self.dead || ((self.behind() || self.puppet) && self.boom > 0.6)
     }
 
     /// Walking along on the ground (not standing, flying or riding in a
@@ -448,6 +460,7 @@ impl Player {
     /// Put the player at `eye`, looking horizontally along `facing`.
     pub fn place(&mut self, eye: Vec3, facing: Vec3) {
         self.crouch = 0.0;
+        (self.knocked, self.limp, self.dead, self.rising) = (false, false, false, 0.0);
         self.pos = if self.mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
         self.vel = Vec3::ZERO;
         self.grounded = false;
@@ -466,6 +479,23 @@ impl Player {
         self.glider = None;
         self.rope = None;
         self.trail.clear();
+    }
+
+    /// Seen from behind: in third person, or lying limp (or dead, or getting
+    /// up), whatever the view was.
+    pub fn behind(&self) -> bool {
+        self.third_person || self.limp || self.knocked || self.dead || self.rising > 0.0
+    }
+
+    /// Up again where the ragdoll lay, at `pos`, facing `yaw`.
+    pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
+        (self.limp, self.knocked, self.rising) = (false, false, crate::ragdoll::RISE + 0.05);
+        let feet_up = if self.mode == MoveMode::Walk { pos } else { pos + Vec3::Y * EYE };
+        (self.pos, self.vel, self.grounded, self.ground_body, self.coast) = (feet_up, Vec3::ZERO, false, None, false);
+        (self.heading, self.turn) = (yaw, 0.0);
+        if !self.third_person {
+            self.yaw = yaw;
+        }
     }
 
     /// Gliding: the hang glider open, and off the ground.
@@ -755,8 +785,9 @@ fn movement(
         let fast = if pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) { 3.0 } else { 1.0 };
         cam.pos += wish * settings.fly_speed * fast * dt;
     }
-    // A vehicle moves the body.
-    if dt <= 0.0 || player.seat.is_some() {
+    // A vehicle moves the body; lying limp (or dead), the ragdoll does.
+    player.rising = (player.rising - dt).max(0.0);
+    if dt <= 0.0 || player.seat.is_some() || player.limp || player.dead {
         return;
     }
     let mut input = Vec2::ZERO;
@@ -1555,7 +1586,7 @@ pub fn view(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             (p.pivot, p.boom) = (seat.eye, 0.0);
             seat.eye
         }
-    } else if p.third_person {
+    } else if p.behind() {
         // Over the head, unless something's in the way.
         let reach = PIVOT + 0.15;
         let up = world.ray(eye, eye + Vec3::Y * reach).map_or(PIVOT, |h| (h.t * reach - 0.15).max(0.0));

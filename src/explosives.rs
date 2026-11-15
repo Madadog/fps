@@ -383,6 +383,8 @@ pub fn detonate(
                 let share = if own { settings.self_damage } else { 1.0 } * if seated { ARMOUR } else { 1.0 };
                 combat.hurt_through(damage * share);
                 if !seated {
+                    // (Thrown hard while off its feet: limp.)
+                    player.knocked |= !player.grounded && push.length() >= 8.0;
                     player.launch(push);
                 }
             }
