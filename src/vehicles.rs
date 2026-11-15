@@ -43,7 +43,9 @@
 //! the vehicle blows up, throwing its driver out, and leaves a burnt wreck
 //! no one can drive. The HUD shows what's left; so does the jeep's third
 //! gauge. The gauges' needles show the speed and the revs (the
-//! helicopter's: the rotor's, and how high it is).
+//! helicopter's: the rotor's, and how high it is). A car's steering wheel
+//! turns with the steering, up to 120° either way at full lock, its
+//! column running into the dashboard, the driver's hands turning with it.
 
 use std::f32::consts::{PI, TAU};
 
@@ -627,10 +629,28 @@ impl Vehicle {
     }
 
     /// Where the driver sits and sees from.
+    /// A car's steering wheel: its hub (in the car's frame), and how it's
+    /// turned with the steering (about its column, as far as
+    /// [`WHEEL_LOCK`] at full lock). None for those without one.
+    pub fn wheel_turn(&self) -> Option<(Vec3, Quat)> {
+        if !matches!(self.kind, Kind::Sedan | Kind::Jeep) {
+            return None;
+        }
+        let s = self.spec();
+        let hub = (s.grips[0] + s.grips[1]) * 0.5;
+        let axis = Quat::from_rotation_x(WHEEL_TILT) * Vec3::Y;
+        Some((hub, Quat::from_axis_angle(axis, -self.steer * WHEEL_LOCK)))
+    }
+
     pub fn seat(&self) -> Seat {
         let s = self.spec();
         let rot = self.shown();
-        let [l, r] = s.grips.map(|g| g - s.hips);
+        // (Hands on the wheel, turning with it.)
+        let grips = match self.wheel_turn() {
+            Some((hub, turn)) => s.grips.map(|g| hub + turn * (g - hub)),
+            None => s.grips,
+        };
+        let [l, r] = grips.map(|g| g - s.hips);
         let [lf, rf] = s.feet.map(|f| f - s.hips);
         Seat {
             hips: self.pos + rot * s.hips,
@@ -1221,6 +1241,8 @@ pub struct Ride {
     dust: f32,
     /// The gauges' needles: what each shows and where it points now.
     needles: Vec<(Entity, Dial, f32)>,
+    /// A car's steering wheel, turned as it steers.
+    steering: Option<Entity>,
     /// How much more it can take, as a share of new (wrecked at 0); how
     /// long it's been a wreck, if it is; until it next puffs smoke (or
     /// flames).
@@ -1341,6 +1363,8 @@ pub struct VehicleAssets {
     parts: [[Handle<Mesh>; 4]; 4],
     wheels: [Handle<Mesh>; 4],
     rotor: Handle<Mesh>,
+    /// A car's steering wheel (it turns with the steering).
+    steering: Handle<Mesh>,
     tail: Handle<Mesh>,
     base: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
@@ -1457,6 +1481,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
             (part(&assets.needle, &assets.lamps, tf), dial, -SWEEP)
         })
         .collect();
+    let steering = v.wheel_turn().map(|(at, turn)| part(&assets.steering, &assets.base, Transform::from_translation(at).with_rotation(turn)));
     let s = v.spec();
     let wheels =
         s.wheels.iter().map(|&(x, z)| part(&assets.wheels[k], &assets.base, Transform::from_xyz(x, s.wheel.0, z))).collect();
@@ -1490,6 +1515,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         struck: Vec::new(),
         dust: 0.0,
         needles,
+        steering,
         health: 1.0,
         wrecked: None,
         fumes: 0.0,
@@ -1930,6 +1956,12 @@ fn animate(
         if let Ok(mut tf) = transforms.get_mut(e) {
             (tf.translation, tf.rotation) = (v.pos, v.shown());
         }
+        // The steering wheel turned as it steers.
+        if let (Some(wheel), Some((_, turn))) = (ride.steering, v.wheel_turn())
+            && let Ok(mut tf) = transforms.get_mut(wheel)
+        {
+            tf.rotation = turn;
+        }
         let s = v.spec();
         let fronts = s.wheels.len() / 2;
         for (k, (&wheel, &(x, z))) in ride.wheels.iter().zip(s.wheels).enumerate() {
@@ -1997,6 +2029,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
         parts,
         wheels,
         rotor: meshes.add(rotor.mesh()),
+        steering: meshes.add(steering_wheel().mesh()),
         tail: meshes.add(tail.mesh()),
         base: materials.add(solid(Color::WHITE, 0.6, 0.3)),
         glass: materials.add(StandardMaterial {
@@ -2095,10 +2128,28 @@ fn wheel((r, w): (f32, f32)) -> Shape {
     s
 }
 
-/// A steering wheel facing the driver, its column running forward to `dash`.
-fn steering_wheel(s: &mut Shape, at: Vec3, dash: Vec3) {
-    s.ring(at, Quat::from_rotation_x(1.15), (0.17, 0.022), (16, 4), c(DARK));
+/// A steering wheel's column, from the wheel at `at` forward into the
+/// dashboard at `dash` (the wheel itself turns: [`steering_wheel`]).
+fn steering_wheel_column(s: &mut Shape, at: Vec3, dash: Vec3) {
     s.tube(at, dash, (0.025, 0.025), 5, c(DARK));
+}
+
+/// How a steering wheel is tilted towards the driver, and how far it turns
+/// either way at full lock (radians).
+const WHEEL_TILT: f32 = 1.15;
+const WHEEL_LOCK: f32 = 120.0 * PI / 180.0;
+
+/// A steering wheel, centred on its hub and tilted to the driver: a rim, a
+/// hub and three spokes (so it's seen to turn).
+fn steering_wheel() -> Shape {
+    let mut s = Shape::default();
+    let tilt = Quat::from_rotation_x(WHEEL_TILT);
+    s.ring(Vec3::ZERO, tilt, (0.17, 0.022), (16, 4), c(DARK));
+    s.ball(Vec3::ZERO, Vec3::splat(0.04), 0, c(DARK));
+    for spoke in [Vec3::X, Vec3::NEG_X, Vec3::Z] {
+        s.tube(Vec3::ZERO, tilt * (spoke * 0.16), (0.014, 0.01), 4, c(DARK));
+    }
+    s
 }
 
 /// How wide a seam is, either side of its line.
@@ -2223,7 +2274,7 @@ fn sedan() -> [Shape; 4] {
     slab(&mut body, (-0.7, 0.7), (0.8, 0.95), (1.0, 1.28), c(SEAT));
     slab(&mut body, (-0.7, 0.7), (0.8, 1.2), (1.28, 1.36), c(SEAT));
     let s = &SEDAN;
-    steering_wheel(&mut body, (s.grips[0] + s.grips[1]) * 0.5, Vec3::new(-0.38, 1.03, -0.62));
+    steering_wheel_column(&mut body, (s.grips[0] + s.grips[1]) * 0.5, Vec3::new(-0.38, 1.03, -0.62));
     pedals(&mut body, s.feet, 0.42);
     for x in [-0.62f32, 0.62] {
         slab(&mut lamps, (x - 0.2, x + 0.2), (0.76, 0.9), (-2.265, -2.245), Color::WHITE);
@@ -2332,7 +2383,7 @@ fn jeep() -> [Shape; 4] {
     slab(&mut body, (-0.58, 0.58), (0.68, 0.92), (1.05, 1.6), c(SEAT));
     slab(&mut body, (-0.58, 0.58), (0.68, 1.42), (1.6, 1.68), c(SEAT));
     let s = &JEEP;
-    steering_wheel(&mut body, (s.grips[0] + s.grips[1]) * 0.5, Vec3::new(-0.42, 1.3, -0.6));
+    steering_wheel_column(&mut body, (s.grips[0] + s.grips[1]) * 0.5, Vec3::new(-0.42, 1.3, -0.6));
     pedals(&mut body, s.feet, 0.68);
     jeep_details(&mut body, &mut lamps);
     // Windscreen and its frame; the roll bar; bumpers and grille.
@@ -3373,6 +3424,7 @@ mod tests {
             struck: Vec::new(),
             dust: 0.0,
             needles: Vec::new(),
+            steering: None,
             health: 1.0,
             wrecked: None,
             fumes: 0.0,
@@ -3403,6 +3455,29 @@ mod tests {
         assert!(!ride.burning());
     }
 
+    #[test]
+    fn the_steering_wheel_turns_with_the_steering_and_the_hands_with_it() {
+        for kind in [Kind::Sedan, Kind::Jeep] {
+            let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+            let (hub, straight) = v.wheel_turn().expect("a steering wheel");
+            let rest = v.seat().reach;
+            assert!(straight.angle_between(Quat::IDENTITY) < 1e-5, "{kind:?}: turned at rest");
+            for steer in [-1.0f32, -0.5, 0.5, 1.0] {
+                v.steer = steer;
+                let (_, turn) = v.wheel_turn().unwrap();
+                // About its column, as far as the steering goes (±120° at
+                // full lock); the grips turned round the hub likewise.
+                assert!((turn.angle_between(Quat::IDENTITY) - steer.abs() * WHEEL_LOCK).abs() < 1e-3, "{kind:?} steer {steer}");
+                let hips = v.spec().hips;
+                let grip = v.seat().reach[0] + hips;
+                let want = hub + turn * (rest[0] + hips - hub);
+                assert!(grip.distance(want) < 1e-4, "{kind:?} steer {steer}: left hand at {grip}, not {want}");
+            }
+        }
+        // The motorcycle and the helicopter have none.
+        assert!(Vehicle::new(Kind::Motorcycle, Vec3::ZERO, Quat::IDENTITY).wheel_turn().is_none());
+    }
+
     /// A world with what [`wear`] needs, the game running, a sedan in it
     /// worn to `health` (driven, if `seated`), and the player at `at`.
     fn wearing(health: f32, seated: bool, at: Vec3) -> (World, Entity) {
@@ -3416,6 +3491,7 @@ mod tests {
             parts: std::array::from_fn(|_| std::array::from_fn(|_| Handle::default())),
             wheels: std::array::from_fn(|_| Handle::default()),
             rotor: Handle::default(),
+            steering: Handle::default(),
             tail: Handle::default(),
             base: Handle::default(),
             glass: Handle::default(),
@@ -3445,6 +3521,7 @@ mod tests {
             struck: Vec::new(),
             dust: 0.0,
             needles: Vec::new(),
+            steering: None,
             health,
             wrecked: None,
             fumes: 0.0,
