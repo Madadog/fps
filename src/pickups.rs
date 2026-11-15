@@ -282,11 +282,12 @@ pub fn drop_weapon(
     arsenal.say(format!("Dropped the {}", weapon.name().to_lowercase()));
 }
 
-/// Boxes scattered through a newly generated world, anywhere but the start.
+/// Boxes scattered through a newly generated world, anywhere but the start
+/// (and out of doors).
 fn scatter(mut commands: Commands, current: Res<CurrentWorld>, settings: Res<PlayerSettings>, assets: Res<PickupAssets>) {
     let mut rng = Rng::new(current.settings.seed ^ 0xB0C5_0A44);
     let start = current.start();
-    let cells: Vec<u32> = (0..current.cell_count() as u32).filter(|c| *c != start).collect();
+    let cells: Vec<u32> = current.outdoor_cells().into_iter().filter(|c| *c != start).collect();
     if cells.is_empty() {
         return;
     }

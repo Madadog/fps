@@ -949,10 +949,23 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
                     flat_roof: Some((Mat::Plain, roof)),
                     stairs: true,
                     grounded: true,
+                    head: None,
                 };
                 let made = interior::build_round(b, &tower, rng);
                 (counts.rooms, counts.open) = (counts.rooms + made.rooms, counts.open + 1);
-                let crown = Round { r: r * 0.8, turn: 0.2, storeys: 1, storey: 3.0, base: h, outside: Walls::plain(Mat::Plain, scale(color, 0.8)), glazing: None, stairs: false, grounded: false, ..tower };
+                let crown = Round {
+                    r: r * 0.8,
+                    turn: 0.2,
+                    storeys: 1,
+                    storey: 3.0,
+                    base: h,
+                    outside: Walls::plain(Mat::Plain, scale(color, 0.8)),
+                    glazing: None,
+                    stairs: false,
+                    grounded: false,
+                    head: made.head,
+                    ..tower
+                };
                 interior::build_round(b, &crown, rng);
             } else {
                 let foot = ngon(c, r, 14, turn);
@@ -1540,6 +1553,8 @@ pub fn generate(s: &CitySettings, seed: u64) -> Result<World, String> {
     }
     let corner = Vec2::ZERO;
     let start = (0..net.nodes.len()).min_by(|&a, &c| net.nodes[a].distance(corner).total_cmp(&net.nodes[c].distance(corner))).unwrap_or(0) as u32;
+    // The ways about the buildings, joined to the streets.
+    super::floorplan::merge(&mut nav, &mut b);
 
     let overs = express.iter().filter(|e| e.over).count();
     let unders = express.len() - overs;

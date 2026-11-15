@@ -422,6 +422,8 @@ pub fn generate() -> Result<World, String> {
         plural(counts.houses, "house", "houses"),
         plural(counts.rooms, "room", "rooms"),
     );
+    // The ways about the buildings, joined to the streets.
+    super::floorplan::merge(&mut nav, &mut b);
     let mut world = finish(b, nav, start, Some(goal), summary, details);
     world.water = Some(WATER);
     world.facing = Vec3::NEG_Z;

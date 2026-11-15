@@ -11,6 +11,7 @@
 
 mod city;
 mod course;
+mod floorplan;
 mod interior;
 mod islands;
 mod megastructure;
@@ -129,6 +130,10 @@ pub struct NavEdge {
     pub cost: f32,
     /// Only to be got along by jumping (parkour).
     pub jumps: bool,
+    /// How wide the way is at its narrowest (m): through a doorway, along a
+    /// corridor (out of doors, as wide as can be). Those wider than that
+    /// don't plan through it.
+    pub width: f32,
 }
 
 /// Places the player can be (on the ground), and walkable ways between them.
@@ -138,6 +143,17 @@ pub struct NavGraph {
     pub edges: Vec<NavEdge>,
     /// Per node: (edge, neighbour).
     pub adj: Vec<Vec<(u32, u32)>>,
+    /// Per node: inside a building (or on its roof, or just outside its
+    /// door), where nothing's put down at the start, nor the start and the
+    /// goal.
+    pub indoor: Vec<bool>,
+    /// Per node: under a roof (indoors, not on a roof or outside a door),
+    /// where flies go by the routes rather than over everything.
+    pub covered: Vec<bool>,
+    /// Per node: which building it's in (all of one joined up inside, by
+    /// one of its nodes; none out of doors). A way from one place to
+    /// another goes through no other building.
+    pub building: Vec<u32>,
     /// The nodes binned by where they are across, for [`NavGraph::nearest`]:
     /// made the first time it's wanted, and again once more are added.
     grid: OnceLock<NodeGrid>,
@@ -225,6 +241,9 @@ impl NavGraph {
     pub fn add_node(&mut self, p: Vec3) -> u32 {
         self.nodes.push(p);
         self.adj.push(Vec::new());
+        self.indoor.push(false);
+        self.covered.push(false);
+        self.building.push(u32::MAX);
         self.grid.take();
         (self.nodes.len() - 1) as u32
     }
@@ -242,9 +261,15 @@ impl NavGraph {
 
     pub fn add_edge_cost(&mut self, a: u32, b: u32, via: Vec<Vec3>, cost: f32) {
         let e = self.edges.len() as u32;
-        self.edges.push(NavEdge { a, b, via, cost, jumps: false });
+        self.edges.push(NavEdge { a, b, via, cost, jumps: false, width: f32::INFINITY });
         self.adj[a as usize].push((e, b));
         self.adj[b as usize].push((e, a));
+    }
+
+    /// [`NavGraph::add_edge`], only so wide (m) at its narrowest.
+    pub fn add_narrow(&mut self, a: u32, b: u32, via: Vec<Vec3>, width: f32) {
+        self.add_edge(a, b, via);
+        self.edges.last_mut().unwrap().width = width;
     }
 
     /// An edge that takes jumps to get along (either way).
@@ -262,38 +287,53 @@ impl NavGraph {
             prev = *p;
         }
         let e = self.edges.len() as u32;
-        self.edges.push(NavEdge { a, b, via, cost, jumps: false });
+        self.edges.push(NavEdge { a, b, via, cost, jumps: false, width: f32::INFINITY });
         self.adj[a as usize].push((e, b));
     }
 
     /// Cheapest cost to every node, and the edge it's reached by.
     pub fn dijkstra(&self, from: u32) -> (Vec<f32>, Vec<u32>) {
-        self.search(from, None)
+        self.search(from, None, 0.0)
     }
 
     /// [`NavGraph::dijkstra`], stopping once it gets to `until` if given:
     /// by then the way there is settled (whatever it finds later is no
-    /// nearer), though the rest may not be.
-    fn search(&self, from: u32, until: Option<u32>) -> (Vec<f32>, Vec<u32>) {
+    /// nearer), though the rest may not be. Heading for `until`, those
+    /// nearer it in a straight line are looked at first (A*: no edge costs
+    /// less than the straight way along it), and only through the buildings
+    /// it starts or ends in ([`NavGraph::building`]).
+    /// (Only along edges at least `wide`.)
+    fn search(&self, from: u32, until: Option<u32>, wide: f32) -> (Vec<f32>, Vec<u32>) {
         let n = self.nodes.len();
+        let ends = until.map(|t| [from, t].map(|k| self.building.get(k as usize).copied().unwrap_or(u32::MAX)));
+        let through = |k: u32| ends.is_none_or(|e| self.building.get(k as usize).is_none_or(|b| *b == u32::MAX || e.contains(b)));
         let mut dist = vec![f32::INFINITY; n];
         let mut via = vec![u32::MAX; n];
+        let mut done = vec![false; n];
         let mut heap = BinaryHeap::new();
+        // (A shade under the straight way, for rounding.)
+        let goal = until.map(|t| self.nodes[t as usize]);
+        let left = |k: u32| goal.map_or(0.0, |g| self.nodes[k as usize].distance(g) * 0.999);
         dist[from as usize] = 0.0;
-        heap.push(Queued(0.0, from));
-        while let Some(Queued(d, c)) = heap.pop() {
-            if d > dist[c as usize] {
+        heap.push(Queued(left(from), from));
+        while let Some(Queued(_, c)) = heap.pop() {
+            if std::mem::replace(&mut done[c as usize], true) {
                 continue;
             }
             if Some(c) == until {
                 break;
             }
+            let d = dist[c as usize];
             for &(e, nb) in &self.adj[c as usize] {
-                let nd = d + self.edges[e as usize].cost;
+                let edge = &self.edges[e as usize];
+                if edge.width < wide || !through(nb) {
+                    continue;
+                }
+                let nd = d + edge.cost;
                 if nd < dist[nb as usize] {
                     dist[nb as usize] = nd;
                     via[nb as usize] = e;
-                    heap.push(Queued(nd, nb));
+                    heap.push(Queued(nd + left(nb), nb));
                 }
             }
         }
@@ -302,7 +342,13 @@ impl NavGraph {
 
     /// Nodes along the cheapest way from `from` to `to` (empty if none).
     pub fn path(&self, from: u32, to: u32) -> Vec<u32> {
-        let (dist, via) = self.search(from, Some(to));
+        self.path_for(from, to, 0.0)
+    }
+
+    /// [`NavGraph::path`] for something `wide` across: not through ways
+    /// narrower than that.
+    pub fn path_for(&self, from: u32, to: u32, wide: f32) -> Vec<u32> {
+        let (dist, via) = self.search(from, Some(to), wide);
         if !dist[to as usize].is_finite() {
             return Vec::new();
         }
@@ -323,9 +369,20 @@ impl NavGraph {
     /// outwards, until those further out are further across than the
     /// nearest found so far is all told.
     pub fn nearest(&self, p: Vec3) -> Option<u32> {
+        self.nearest_where(p, |_| true)
+    }
+
+    /// [`NavGraph::nearest`] of those out of doors (see
+    /// [`NavGraph::indoor`]).
+    pub fn nearest_outdoors(&self, p: Vec3) -> Option<u32> {
+        self.nearest_where(p, |k| !self.indoor[k as usize])
+    }
+
+    /// [`NavGraph::nearest`] of those that are `wanted`.
+    fn nearest_where(&self, p: Vec3, wanted: impl Fn(u32) -> bool) -> Option<u32> {
         let grid = self.grid.get_or_init(|| NodeGrid::new(&self.nodes));
         if grid.count != Some(self.nodes.len()) || !p.is_finite() {
-            return self.nearest_of_all(p);
+            return self.nearest_of_all(p, wanted);
         }
         let key = |n: &Vec3| {
             let d = *n - p;
@@ -344,7 +401,7 @@ impl NavGraph {
                 let step = if z == z0 || z == z1 { 1 } else { (x1 - x0).max(1) as usize };
                 for x in (x0..=x1).step_by(step).filter(|x| (0..nx).contains(x)) {
                     let c = z as usize * grid.dims.0 + x as usize;
-                    for &k in &grid.items[grid.starts[c] as usize..grid.starts[c + 1] as usize] {
+                    for &k in grid.items[grid.starts[c] as usize..grid.starts[c + 1] as usize].iter().filter(|k| wanted(**k)) {
                         let d = key(&self.nodes[k as usize]);
                         if best.is_none_or(|(b, i)| d < b || (d == b && k < i)) {
                             best = Some((d, k));
@@ -369,13 +426,38 @@ impl NavGraph {
         best.map(|(_, k)| k)
     }
 
-    /// [`NavGraph::nearest`], looking at every node.
-    fn nearest_of_all(&self, p: Vec3) -> Option<u32> {
+    /// The nodes within `reach` of `p` across (and as near up and down as
+    /// [`NavGraph::nearest`] counts it), nearest first.
+    pub fn near(&self, p: Vec3, reach: f32) -> Vec<u32> {
+        let grid = self.grid.get_or_init(|| NodeGrid::new(&self.nodes));
         let key = |n: &Vec3| {
             let d = *n - p;
             d.x * d.x + d.z * d.z + 4.0 * d.y * d.y
         };
-        (0..self.nodes.len()).min_by(|&a, &b| key(&self.nodes[a]).total_cmp(&key(&self.nodes[b]))).map(|i| i as u32)
+        let mut found: Vec<(f32, u32)> = Vec::new();
+        if grid.count != Some(self.nodes.len()) || !p.is_finite() {
+            found.extend((0..self.nodes.len() as u32).map(|k| (key(&self.nodes[k as usize]), k)));
+        } else {
+            let ((x0, z0), (x1, z1)) = (grid.at(p.xz() - Vec2::splat(reach)), grid.at(p.xz() + Vec2::splat(reach)));
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    let c = z * grid.dims.0 + x;
+                    found.extend(grid.items[grid.starts[c] as usize..grid.starts[c + 1] as usize].iter().map(|&k| (key(&self.nodes[k as usize]), k)));
+                }
+            }
+        }
+        found.retain(|(d, _)| *d <= reach * reach);
+        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        found.into_iter().map(|(_, k)| k).collect()
+    }
+
+    /// [`NavGraph::nearest_where`], looking at every node.
+    fn nearest_of_all(&self, p: Vec3, wanted: impl Fn(u32) -> bool) -> Option<u32> {
+        let key = |n: &Vec3| {
+            let d = *n - p;
+            d.x * d.x + d.z * d.z + 4.0 * d.y * d.y
+        };
+        (0..self.nodes.len() as u32).filter(|k| wanted(*k)).min_by(|&a, &b| key(&self.nodes[a as usize]).total_cmp(&key(&self.nodes[b as usize])))
     }
 
     fn edge_between(&self, a: u32, b: u32) -> Option<&NavEdge> {
@@ -447,9 +529,10 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 /// way there.
 fn finish(b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: String, details: String) -> World {
     let (dist, _) = nav.dijkstra(start);
+    // (Out of doors.)
     let goal = goal.unwrap_or_else(|| {
         (0..nav.nodes.len())
-            .filter(|&i| dist[i].is_finite())
+            .filter(|&i| dist[i].is_finite() && !nav.indoor[i])
             .max_by(|&x, &y| dist[x].total_cmp(&dist[y]))
             .unwrap_or(start as usize) as u32
     });
@@ -644,34 +727,38 @@ mod tests {
         for (label, w) in worlds.chain(Preset::ALL.map(|p| (p.name().to_string(), p.generate().unwrap()))) {
             let (lo, hi) = (w.min - Vec3::splat(30.0), w.max + Vec3::splat(30.0));
             let mut points: Vec<Vec3> = (0..2000).map(|_| Vec3::new(r(lo.x, hi.x), r(lo.y, hi.y), r(lo.z, hi.z))).collect();
-            points.extend(w.nav.nodes.iter().step_by(3).flat_map(|n| [*n, *n + Vec3::new(r(-2.0, 2.0), r(-1.0, 1.0), r(-2.0, 2.0))]));
+            let every = (w.nav.nodes.len() / 1000).max(3);
+            points.extend(w.nav.nodes.iter().step_by(every).flat_map(|n| [*n, *n + Vec3::new(r(-2.0, 2.0), r(-1.0, 1.0), r(-2.0, 2.0))]));
             points.extend([w.min - Vec3::splat(500.0), w.max + Vec3::new(900.0, 0.0, -700.0), Vec3::ZERO]);
             for p in points {
-                assert_eq!(w.nav.nearest(p), w.nav.nearest_of_all(p), "{label}: at {p}");
+                assert_eq!(w.nav.nearest(p), w.nav.nearest_of_all(p, |_| true), "{label}: at {p}");
             }
         }
     }
 
     #[test]
-    fn the_way_found_stopping_at_the_goal_is_the_way_over_the_whole_graph() {
+    fn the_way_found_stopping_at_the_goal_is_as_short_as_any_over_the_whole_graph() {
+        // (Heading for the goal: of ways as short, it may find another.)
         let mut rng = crate::maze::Rng::new(6);
         let worlds = variants().into_iter().step_by(3).map(|(label, s)| (label, generate(&s, 2).unwrap()));
         for (label, w) in worlds.chain(Preset::ALL.map(|p| (p.name().to_string(), p.generate().unwrap()))) {
             let n = w.nav.nodes.len();
-            for _ in 0..300 {
+            // (Fewer in a city full of buildings gone into.)
+            for _ in 0..if n > 20_000 { 40 } else { 300 } {
                 let (from, to) = (rng.below(n) as u32, rng.below(n) as u32);
-                let (dist, via) = w.nav.dijkstra(from);
-                let mut whole = Vec::new();
-                let mut c = to;
-                while dist[to as usize].is_finite() {
-                    whole.insert(0, c);
-                    if c == from {
-                        break;
-                    }
-                    let e = &w.nav.edges[via[c as usize] as usize];
-                    c = if e.a == c { e.b } else { e.a };
+                let (dist, _) = w.nav.dijkstra(from);
+                let path = w.nav.path(from, to);
+                if !dist[to as usize].is_finite() {
+                    assert!(path.is_empty(), "{label}: {from} to {to}, where there's no way");
+                    continue;
                 }
-                assert_eq!(w.nav.path(from, to), whole, "{label}: {from} to {to}");
+                assert!(path.first() == Some(&from) && path.last() == Some(&to), "{label}: {from} to {to}: {path:?}");
+                // (Each step along an edge from one to the next, the
+                // cheapest there is.)
+                let step = |a: u32, b: u32| w.nav.adj[a as usize].iter().filter(|(_, nb)| *nb == b).map(|(e, _)| w.nav.edges[*e as usize].cost).reduce(f32::min);
+                let cost: f32 = path.windows(2).map(|p| step(p[0], p[1]).expect("a step along no edge")).sum();
+                let best = dist[to as usize];
+                assert!((cost - best).abs() <= 1e-3 * best.max(1.0), "{label}: {from} to {to} costs {cost}, not {best}");
             }
             assert_eq!(w.nav.path(w.start, w.start), vec![w.start], "{label}");
         }

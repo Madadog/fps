@@ -729,7 +729,7 @@ fn mode_keys(
         && p.mode != MoveMode::Noclip
         && let Some(current) = current
         && !current.is_open_space(p.pos, &mut world)
-        && let Some(cell) = current.locate(p.pos, None)
+        && let Some(cell) = current.locate(p.pos, None, &mut world)
     {
         let eye = current.cell_eye(cell);
         let facing = p.look_rotation() * Vec3::NEG_Z;

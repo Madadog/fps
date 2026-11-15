@@ -734,6 +734,32 @@ pub struct CurrentWorld {
 /// Eye height of a player standing on the ground.
 const STAND: f32 = HALF + RADIUS + EYE + 0.02;
 
+/// How far about (m) [`place`] looks for nodes on the same level, and how
+/// many it looks for a clear way to.
+const PLACE: (f32, usize) = (8.0, 6);
+
+/// The node of `nav` that `pos` (the middle of a body) is at: the nearest,
+/// but by buildings, where the nearest can be one through a wall or a
+/// floor, the nearest on the same level (about where its feet are) that it
+/// has a clear way to; else the nearest it has a clear way to; else the
+/// one it was at (`prev`), if that's still near (halfway up a long flight
+/// of stairs); else (none in sight: the streets' nodes are far apart) the
+/// nearest out of doors.
+fn place(nav: &procedural::NavGraph, pos: Vec3, prev: Option<u32>, world: &mut CollisionWorld) -> Option<u32> {
+    let nearest = nav.nearest(pos)?;
+    let about = nav.near(pos, PLACE.0);
+    if !nav.indoor[nearest as usize] && !about.iter().any(|k| nav.indoor[*k as usize]) {
+        return Some(nearest);
+    }
+    let lift = Vec3::Y * (HALF + RADIUS);
+    let feet = pos.y - (HALF + RADIUS);
+    let level = |k: &u32| (nav.nodes[*k as usize].y - feet).abs() < 0.9;
+    let mut sees = |k: &u32| world.clear(pos, nav.nodes[*k as usize] + lift);
+    let found = about.iter().filter(|k| level(k)).take(PLACE.1).find(|k| sees(k)).or_else(|| about.iter().take(PLACE.1).find(|k| sees(k)));
+    let kept = prev.filter(|k| nav.nodes.get(*k as usize).is_some_and(|p| p.distance(pos) < PLACE.0 * 1.5));
+    found.copied().or(kept).or_else(|| nav.nearest_outdoors(pos)).or(Some(nearest))
+}
+
 impl CurrentWorld {
     pub fn maze(&self) -> Option<&Maze> {
         match &self.level {
@@ -824,11 +850,13 @@ impl CurrentWorld {
         }
     }
 
-    /// The cell `pos` is in, given the one it was in before.
-    pub fn locate(&self, pos: Vec3, prev: Option<u32>) -> Option<u32> {
+    /// The cell `pos` (the middle of a body standing, or flying) is in,
+    /// given the one it was in before (a procedural world's node: see
+    /// [`place`]; `world` to look by).
+    pub fn locate(&self, pos: Vec3, prev: Option<u32>, world: &mut CollisionWorld) -> Option<u32> {
         let maze = match &self.level {
             Level::Maze { maze, .. } => maze,
-            Level::Procedural(w) => return w.nav.nearest(pos),
+            Level::Procedural(w) => return place(&w.nav, pos, prev, world),
         };
         let geo = &maze.geo;
         let inside = |c: u32| (c as usize) < geo.cells.len() && geo.cell_contains(c as usize, pos, 1e-3);
@@ -858,19 +886,43 @@ impl CurrentWorld {
 
     /// Cells along the shortest way from `from` to `to` (empty if none).
     pub fn path(&self, from: u32, to: u32) -> Vec<u32> {
+        self.path_for(from, to, 0.0)
+    }
+
+    /// [`CurrentWorld::path`] for something `wide` across (m): not through
+    /// a way narrower than that (a doorway, in a building).
+    pub fn path_for(&self, from: u32, to: u32, wide: f32) -> Vec<u32> {
         match &self.level {
             Level::Maze { maze, .. } => maze.path(from, to),
-            Level::Procedural(w) => w.nav.path(from, to),
+            Level::Procedural(w) => w.nav.path_for(from, to, wide),
         }
     }
 
-    /// Cells one open passage away.
-    pub fn neighbours(&self, cell: u32) -> Vec<u32> {
+    /// Cells one open passage away (as wide as `wide`, at least).
+    pub fn neighbours(&self, cell: u32, wide: f32) -> Vec<u32> {
         match &self.level {
             Level::Maze { maze, .. } => {
                 maze.adj[cell as usize].iter().filter(|(l, _)| maze.open[*l as usize]).map(|(_, nb)| *nb).collect()
             }
-            Level::Procedural(w) => w.nav.adj[cell as usize].iter().map(|(_, nb)| *nb).collect(),
+            Level::Procedural(w) => w.nav.adj[cell as usize].iter().filter(|(e, _)| w.nav.edges[*e as usize].width >= wide).map(|(_, nb)| *nb).collect(),
+        }
+    }
+
+    /// Whether `cell` is in a building (or on its roof, or just outside its
+    /// door), where nothing's put at the start.
+    pub fn indoor(&self, cell: u32) -> bool {
+        match &self.level {
+            Level::Maze { .. } => false,
+            Level::Procedural(w) => w.nav.indoor.get(cell as usize).copied().unwrap_or(false),
+        }
+    }
+
+    /// Whether `cell` is under a roof (in a building): flies there go by
+    /// the routes, as under a maze's ceiling.
+    pub fn covered(&self, cell: u32) -> bool {
+        match &self.level {
+            Level::Maze { .. } => false,
+            Level::Procedural(w) => w.nav.covered.get(cell as usize).copied().unwrap_or(false),
         }
     }
 
@@ -883,7 +935,7 @@ impl CurrentWorld {
     }
 
     /// Cells enemies may appear in: a few passages and at least 10 m from
-    /// the start (any but the start if that leaves none).
+    /// the start (any but the start if that leaves none), out of doors.
     pub fn spawn_cells(&self) -> Vec<u32> {
         let start = self.start();
         let here = self.cell_floor(start);
@@ -892,13 +944,26 @@ impl CurrentWorld {
             Level::Maze { maze, .. } => maze.bfs(start).0.iter().map(|d| *d != u32::MAX && *d >= 3).collect(),
             Level::Procedural(w) => w.nav.dijkstra(start).0.iter().map(|d| d.is_finite() && *d >= 25.0).collect(),
         };
-        let cells: Vec<u32> = (0..n).filter(|c| far[*c as usize] && self.cell_floor(*c).distance(here) >= 10.0).collect();
-        if cells.is_empty() { (0..n).filter(|c| *c != start).collect() } else { cells }
+        let cells: Vec<u32> = (0..n).filter(|c| far[*c as usize] && self.cell_floor(*c).distance(here) >= 10.0 && !self.indoor(*c)).collect();
+        if cells.is_empty() { self.outdoor_cells().into_iter().filter(|c| *c != start).collect() } else { cells }
     }
 
-    /// Cells whose middle is within `radius` of `pos`.
+    /// All the cells out of doors (not in buildings: see
+    /// [`CurrentWorld::indoor`]).
+    pub fn outdoor_cells(&self) -> Vec<u32> {
+        (0..self.cell_count() as u32).filter(|c| !self.indoor(*c)).collect()
+    }
+
+    /// Cells whose middle is within `radius` of `pos`, not under a roof
+    /// (for flying over everything to).
     pub fn cells_near(&self, pos: Vec3, radius: f32) -> Vec<u32> {
-        (0..self.cell_count() as u32).filter(|c| self.cell_floor(*c).distance_squared(pos) < radius * radius).collect()
+        let near = |c: &u32| self.cell_floor(*c).distance_squared(pos) < radius * radius && !self.covered(*c);
+        match &self.level {
+            // (Those the nodes' grid finds, as near as it counts: heights
+            // twice over.)
+            Level::Procedural(w) => w.nav.near(pos, radius * 2.0).into_iter().filter(near).collect(),
+            Level::Maze { .. } => (0..self.cell_count() as u32).filter(near).collect(),
+        }
     }
 
     /// Points to draw a path of cells through, just above the ground.
@@ -1332,10 +1397,11 @@ fn track_cell(
     game: Res<GameState>,
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
+    mut world: ResMut<CollisionWorld>,
     mut tracker: ResMut<CellTracker>,
 ) {
     let Some(current) = current else { return };
-    let cell = current.locate(player.pos, tracker.cell);
+    let cell = current.locate(player.pos, tracker.cell, &mut world);
     if cell != tracker.cell {
         tracker.cell = cell;
         tracker.routed = false;

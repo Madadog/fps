@@ -65,6 +65,15 @@
 //! falls off the world comes back by the player rather than where it
 //! appeared.
 //!
+//! In a city they go into buildings, up their stairs and out onto their
+//! roofs by the ways laid through them (see `procedural::floorplan`),
+//! but none too wide for a doorway goes through one ([`Species::girth`]: a
+//! brute keeps to the corridors and the stairs). Flies under a roof go by
+//! the routes, as under a maze's ceiling, as do those after someone under
+//! one; by a building, it's something low in the way (the rail round a
+//! stairwell) that sends one round by its route, not only a drop. None are
+//! put down indoors at the start.
+//!
 //! The thinking lives in [`Brain`]: plain code on top of the player's own
 //! physics ([`player::step`]), so tests can run chases without the ECS. The
 //! systems here add sprites, sounds and bookkeeping, and carry out attacks.
@@ -511,6 +520,13 @@ impl Species {
         }
     }
 
+    /// How wide a way it takes to get through (m): its hitbox across, less
+    /// a little (a walker goes through a doorway, a brute doesn't).
+    pub fn girth(self) -> f32 {
+        let (_, _, r) = self.shape(Vec3::ZERO, false);
+        2.0 * r - 0.15
+    }
+
     /// How far above its body's middle its picture's middle is: the small
     /// ones stand on the floor, not in the middle of a body as tall as the
     /// player's.
@@ -731,7 +747,11 @@ pub struct Senses<'a> {
     pub me: Option<Who>,
     /// The player first (allies follow them), then the creatures.
     pub targets: Vec<Target>,
-    /// Nothing overhead: flies can go over walls.
+    /// Nothing overhead in this world (no maze ceiling): flies can go over
+    /// walls, but under a roof in it ([`CurrentWorld::covered`]).
+    pub sky: bool,
+    /// Nothing overhead where the one thinking is: [`Senses::sky`], and not
+    /// under a roof (set as it starts thinking).
     pub open_sky: bool,
     /// How high flies keep above route points, which lie on the floor
     /// except in 3D mazes.
@@ -751,6 +771,7 @@ impl<'a> Senses<'a> {
             level,
             me: None,
             targets: vec![Target::player(player, player_cell)],
+            sky: !level.settings.enclosed(),
             open_sky: !level.settings.enclosed(),
             hover: if three { 0.0 } else { 1.2 },
             watch: None,
@@ -2017,7 +2038,8 @@ impl Brain {
             self.reserve.gather(dt, BALL_EVERY, BALLS);
         }
         let pos = self.body.pos;
-        self.cell = s.level.locate(pos, self.cell).or(self.cell);
+        self.cell = s.level.locate(pos, self.cell, s.world).or(self.cell);
+        s.open_sky = s.sky && !self.cell.is_some_and(|c| s.level.covered(c));
         if !self.species.fights() {
             self.live_wild(s, cfg, rng, dt, &mut out);
             self.fallen(s);
@@ -2102,7 +2124,8 @@ impl Brain {
         if self.weapon == Weapon::Energy {
             self.reserve.gather(dt, BALL_EVERY, BALLS);
         }
-        self.cell = s.level.locate(self.body.pos, self.cell).or(self.cell);
+        self.cell = s.level.locate(self.body.pos, self.cell, s.world).or(self.cell);
+        s.open_sky = s.sky && !self.cell.is_some_and(|c| s.level.covered(c));
         (self.mind, self.quarry, self.focus) = (Mind::Wander, None, None);
         self.route.clear();
         if c.special {
@@ -3322,7 +3345,7 @@ impl Brain {
         let pos = self.body.pos;
         let cells = match (s.open_sky, self.cell) {
             (true, _) => s.level.cells_near(pos, 30.0),
-            (false, Some(cell)) => s.level.neighbours(cell),
+            (false, Some(cell)) => s.level.neighbours(cell, self.species.girth()),
             (false, None) => Vec::new(),
         };
         let spot = |c: u32, rng: &mut Rng| {
@@ -3460,9 +3483,11 @@ impl Brain {
         // falling past them: no going straight there on foot.)
         let level = self.body.mode != MoveMode::Walk || (self.body.grounded && (t.pos.y - self.body.pos.y).abs() < 1.5);
         // Going straight at it, it came to an edge (it's across a gap, or
-        // the straight way cuts a corner over a drop): by its route for a
-        // while instead.
-        if sees && level && (self.at_edge || !self.ground_toward(s.world, t.pos)) {
+        // the straight way cuts a corner over a drop), or, in or on a
+        // building, there's something low in the way it sees over (the rail
+        // round a stairwell): by its route for a while instead.
+        let building = self.body.mode == MoveMode::Walk && [self.cell, t.cell].into_iter().flatten().any(|c| s.level.indoor(c));
+        if sees && level && (self.at_edge || !self.ground_toward(s.world, t.pos) || (building && !s.world.clear(self.body.pos, t.pos))) {
             self.detour = DETOUR;
         }
         if sees && level && self.detour <= 0.0 {
@@ -3470,7 +3495,9 @@ impl Brain {
             self.route.clear();
             return Some(face);
         }
-        if self.species == Species::Fly && s.open_sky && self.climb < 30.0 {
+        // (Not after someone under a roof: by the routes in to them.)
+        let roofed = t.cell.is_some_and(|c| s.level.covered(c));
+        if self.species == Species::Fly && s.open_sky && !roofed && self.climb < 30.0 {
             // Over whatever is in the way: up above them, then down.
             if flat < 1.5 {
                 return Some(face);
@@ -3486,13 +3513,13 @@ impl Brain {
             self.route.clear();
             self.next = 0;
             if let (Some(from), Some(to)) = (self.cell, t.cell) {
-                let path = s.level.path(from, to);
+                let path = s.level.path_for(from, to, self.species.girth());
                 self.plan(s, &path);
                 // In the same cell, but not on ground it can walk straight
                 // over to them on (out along a path from an island): along
                 // the way out of it they're on.
                 if from == to && !self.ground_toward(s.world, t.pos)
-                    && let Some(nb) = s.level.neighbours(to).into_iter().min_by(|a, b| {
+                    && let Some(nb) = s.level.neighbours(to, self.species.girth()).into_iter().min_by(|a, b| {
                         let off = |nb: &u32| along_way(&s.level.route_points(&[to, *nb]), t.pos);
                         off(a).total_cmp(&off(b))
                     })
@@ -3527,8 +3554,10 @@ impl Brain {
     /// The route along `path` (cells, from the one it's in): from where it
     /// stands to the way out of its cell, not back to the cell's middle
     /// first, unless that's off an edge (an island's rim curving between
-    /// where it came on and where it goes off) or it got nowhere on its
-    /// last route; and not back to points it's already past.
+    /// where it came on and where it goes off), or there's something in the
+    /// way and the middle's close by (the rail round a stairwell it's coming
+    /// up), or it got nowhere on its last route; and not back to points
+    /// it's already past.
     fn plan(&mut self, s: &mut Senses, path: &[u32]) {
         let lift = self.lift(s);
         let points = s.level.route_points(path);
@@ -3537,7 +3566,9 @@ impl Brain {
         self.skip_passed();
         if self.next == 0
             && let (Some(&first), Some(&middle)) = (self.route.first(), points.first())
-            && (std::mem::take(&mut self.by_middle) || !self.ground_toward(s.world, first))
+            && (std::mem::take(&mut self.by_middle)
+                || !self.ground_toward(s.world, first)
+                || (middle.distance(self.body.pos) < 3.0 && !s.world.clear(self.body.pos, first)))
         {
             self.route.insert(0, middle + lift);
         }
@@ -3606,7 +3637,7 @@ impl Brain {
                 return self.next_point();
             }
         }
-        let mut options = s.level.neighbours(cell);
+        let mut options = s.level.neighbours(cell, self.species.girth());
         if self.species != Species::Fly {
             // Shafts and steep slopes are no good on foot.
             let here = s.level.cell_floor(cell);
@@ -4077,7 +4108,7 @@ fn populate(
     if cells.is_empty() {
         return;
     }
-    let anywhere: Vec<u32> = (0..current.cell_count() as u32).collect();
+    let anywhere = current.outdoor_cells();
     let rng = &mut rng.0;
     let s = &*settings;
     // (Only the kinds switched on.)
@@ -5088,7 +5119,7 @@ mod tests {
             let input = MoveInput { dir: if Vec2::new(d.x, d.z).length() > 0.1 { Vec2::Y } else { Vec2::ZERO }, ..default() };
             player::step(&mut player, world, &settings, input, DT);
             assert!(player.pos.y > current.fall_limit(), "the player fell off the world (the test's way is wrong): towards {aim} (point {next} of {}), last {:?}", route.len(), route.get(next.saturating_sub(2)..next));
-            let cell = current.locate(player.pos, None);
+            let cell = current.locate(player.pos, None, world);
             // (Each on its own: the two would only fight each other.)
             for (k, b) in [&mut ally, &mut enemy].into_iter().enumerate() {
                 let was = b.body.pos;
@@ -5135,6 +5166,273 @@ mod tests {
             assert!(run.fell[1] == 0 && run.at_edge[0] < 3.0, "cluster {seed}: {run:?}");
             assert!(run.apart[0] < 25.0 && run.behind[0] < 40.0, "cluster {seed}: the ally fell behind: {run:?}");
         }
+    }
+
+    /// A city as generated from `seed` (its buildings gone into), and its
+    /// collision world.
+    fn city_world(seed: u64) -> (CurrentWorld, CollisionWorld) {
+        use crate::procedural::{Kind, ProcSettings};
+        let procedural = ProcSettings { kind: Kind::City, ..default() };
+        let settings = MazeSettings { category: crate::Category::Procedural, procedural, seed, ..default() };
+        let mut w = crate::procedural::generate(&settings.procedural, seed).expect("a city");
+        let world = CollisionWorld::with_panes(std::mem::take(&mut w.collision), std::mem::take(&mut w.panes), w.cell);
+        (CurrentWorld { level: Level::Procedural(Box::new(w)), settings, generation_ms: 0.0, triangles: 0, vertices: 0 }, world)
+    }
+
+    fn nav(current: &CurrentWorld) -> &crate::procedural::NavGraph {
+        match &current.level {
+            Level::Procedural(w) => &w.nav,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Someone standing at node `cell`, on its floor (whatever storey).
+    fn on_node(current: &CurrentWorld, cell: u32) -> Player {
+        let mut p = Player::default();
+        p.pos = current.cell_floor(cell) + Vec3::Y * (HALF + RADIUS + 0.02);
+        p
+    }
+
+    /// Of the nodes `of`, a few (each in a different place, 40 m apart)
+    /// with a node out on the street `near` m away across that something
+    /// `girth` wide can find its way to and from, and those nodes.
+    fn pairs(current: &CurrentWorld, of: &[u32], near: (f32, f32), girth: f32) -> Vec<(u32, u32)> {
+        let nav = nav(current);
+        let mut found: Vec<(u32, u32)> = Vec::new();
+        for &k in of {
+            let p = nav.nodes[k as usize];
+            if found.len() == 4 || found.iter().any(|(f, _)| nav.nodes[*f as usize].xz().distance(p.xz()) < 40.0) {
+                continue;
+            }
+            let street = nav.near(p, near.1 * 1.5).into_iter().find(|&o| {
+                let flat = p.xz().distance(nav.nodes[o as usize].xz());
+                !nav.indoor[o as usize] && (near.0..near.1).contains(&flat) && !nav.path_for(o, k, girth).is_empty() && !nav.path_for(k, o, girth).is_empty()
+            });
+            found.extend(street.map(|o| (k, o)));
+        }
+        assert!(found.len() >= 3, "only {} such places", found.len());
+        found
+    }
+
+    /// `brain` thinking for up to `seconds` with the player standing at
+    /// `cell`, hearing them every few seconds (as it would gunfire): when it
+    /// first hit them (none: never).
+    fn chase_at(current: &CurrentWorld, world: &mut CollisionWorld, brain: &mut Brain, cell: u32, seconds: f32) -> Option<f32> {
+        let player = on_node(current, cell);
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(3);
+        for k in 0..(seconds / DT) as usize {
+            if k % 240 == 0 {
+                brain.alert(Who::Player);
+            }
+            let mut senses = Senses::new(world, current, &player, Some(cell));
+            if melee(&brain.think(&mut senses, &cfg, &mut rng, DT)) {
+                return Some(k as f32 * DT);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn walkers_go_into_buildings_up_their_stairs_and_out_again() {
+        let (current, mut world) = city_world(4);
+        let nav = nav(&current);
+        let girth = Species::Walker.girth();
+        let mut rng = Rng::new(7);
+        // A room three floors up (each storey 2.8 to 3.6 m), and a street a
+        // way off: the walker after the player finds its way in and up.
+        let rooms: Vec<u32> = (0..nav.nodes.len() as u32).filter(|k| nav.covered[*k as usize] && (8.3..11.0).contains(&nav.nodes[*k as usize].y)).collect();
+        for (room, street) in pairs(&current, &rooms, (25.0, 40.0), girth) {
+            let mut walker = Brain::new(Species::Walker, on_node(&current, street).pos, 1.0, &mut rng);
+            walker.alert(Who::Player);
+            let hit = chase_at(&current, &mut world, &mut walker, room, 60.0);
+            assert!(hit.is_some(), "never got from {} up to {}: ended at {}", nav.nodes[street as usize], nav.nodes[room as usize], walker.body.pos);
+        }
+        // Those on the first floor up, after the player out in the street.
+        let upstairs: Vec<u32> = (0..nav.nodes.len() as u32).filter(|k| nav.covered[*k as usize] && (2.7..3.7).contains(&nav.nodes[*k as usize].y)).collect();
+        for (inside, out) in pairs(&current, &upstairs, (15.0, 30.0), girth) {
+            let mut walker = Brain::new(Species::Walker, on_node(&current, inside).pos, 1.0, &mut rng);
+            walker.alert(Who::Player);
+            let hit = chase_at(&current, &mut world, &mut walker, out, 60.0);
+            assert!(hit.is_some(), "never got out from {} to {}: ended at {}", nav.nodes[inside as usize], nav.nodes[out as usize], walker.body.pos);
+        }
+    }
+
+    #[test]
+    fn allies_follow_the_player_up_onto_a_roof() {
+        let (current, mut world) = city_world(4);
+        let nav = nav(&current);
+        let girth = Species::Walker.girth();
+        let mut rng = Rng::new(8);
+        // On a roof (indoors, not under one, a storey or more up), not at
+        // the head of the stairs (where it'd stop short, on them).
+        let stairs = |k: u32| nav.adj[k as usize].iter().any(|(e, _)| !nav.edges[*e as usize].via.is_empty());
+        let roofs: Vec<u32> =
+            (0..nav.nodes.len() as u32).filter(|k| nav.indoor[*k as usize] && !nav.covered[*k as usize] && nav.nodes[*k as usize].y > 5.0 && !stairs(*k)).collect();
+        for (roof, street) in pairs(&current, &roofs, (15.0, 30.0), girth) {
+            let player = on_node(&current, roof);
+            let cfg = EnemySettings::default();
+            let mut ally = Brain::new(Species::Walker, on_node(&current, street).pos, 1.0, &mut rng).with_side(Side::Ally);
+            for _ in 0..(60.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, Some(roof));
+                ally.think(&mut senses, &cfg, &mut rng, DT);
+            }
+            let d = ally.body.pos - player.pos;
+            assert!(Vec2::new(d.x, d.z).length() < FOLLOW.0 + 1.0 && d.y.abs() < 1.0, "the ally ended up {d} from the player on the roof at {}", player.pos);
+        }
+    }
+
+    #[test]
+    fn whoever_is_in_a_building_is_placed_on_their_own_floor() {
+        // Standing anywhere in a building (a little way from its nodes):
+        // placed at a node on that floor in plain sight, not the nearest
+        // through a wall or a floor; out in the street by a building, at
+        // none inside it through its wall.
+        let (current, mut world) = city_world(4);
+        let nav = nav(&current);
+        let lift = Vec3::Y * (HALF + RADIUS);
+        let mut rng = Rng::new(5);
+        // (Where there's a floor to stand on, and room, about a node.)
+        let spot = |world: &mut CollisionWorld, k: u32, rng: &mut Rng| {
+            let p = nav.nodes[k as usize] + Vec3::new(rand(rng, -2.5, 2.5), 0.0, rand(rng, -2.5, 2.5));
+            let hit = world.ray(p + Vec3::Y, p - Vec3::Y * 0.3).filter(|h| h.normal.y > 0.99)?;
+            let feet = p + Vec3::Y * (1.0 - 1.3 * hit.t);
+            ((feet.y - p.y).abs() < 0.05 && !world.inside_solid(feet + lift) && !world.inside_solid(feet + Vec3::Y * 0.4)).then_some(feet)
+        };
+        let (mut wrong, mut of) = (Vec::new(), 0);
+        for k in (0..nav.nodes.len() as u32).filter(|k| nav.covered[*k as usize]).step_by(11) {
+            let Some(feet) = spot(&mut world, k, &mut rng).filter(|f| world.ray(*f + lift, *f + Vec3::Y * 5.0).is_some()) else { continue };
+            // (Not somewhere none are in sight: a storey no stairs go up to.)
+            let mut sees = nav.near(feet, 6.0).into_iter().filter(|n| (nav.nodes[*n as usize].y - feet.y).abs() < 0.1);
+            if !sees.any(|n| world.clear(feet + lift, nav.nodes[n as usize] + lift)) {
+                continue;
+            }
+            let at = current.locate(feet + lift, None, &mut world).unwrap();
+            let q = nav.nodes[at as usize];
+            of += 1;
+            if (q.y - feet.y).abs() > 0.1 || !world.clear(feet + lift, q + lift) {
+                wrong.push((feet, q));
+            }
+        }
+        assert!(of > 500 && wrong.is_empty(), "{} of {of} placed wrong, as (at, node) {:?}", wrong.len(), &wrong[..wrong.len().min(6)]);
+        let (mut inside, mut of) = (Vec::new(), 0);
+        let doors = (0..nav.nodes.len() as u32).filter(|k| nav.indoor[*k as usize] && !nav.covered[*k as usize] && nav.nodes[*k as usize].y < 0.5);
+        for k in doors {
+            let Some(feet) = spot(&mut world, k, &mut rng).filter(|f| world.ray(*f + lift, *f + Vec3::Y * 30.0).is_none()) else { continue };
+            let at = current.locate(feet + lift, None, &mut world).unwrap();
+            of += 1;
+            // (One just inside a door it's in front of will do.)
+            if nav.covered[at as usize] && !world.clear(feet + lift, nav.nodes[at as usize] + lift) {
+                inside.push((feet, nav.nodes[at as usize]));
+            }
+        }
+        assert!(of > 100 && inside.is_empty(), "{} of {of} in the street placed in a building through its wall, as (at, node) {:?}", inside.len(), &inside[..inside.len().min(6)]);
+    }
+
+    #[test]
+    #[ignore]
+    fn how_long_thinking_takes_in_the_city() {
+        // The city preset, 60 walkers from where they'd be put after the
+        // player (at the start, or upstairs in a building near it), hearing
+        // them every two seconds: how long their thinking takes a frame.
+        let mut w = crate::procedural::Preset::City.generate().unwrap();
+        let settings = MazeSettings { category: crate::Category::Preset, preset: crate::procedural::Preset::City, ..default() };
+        let mut world = CollisionWorld::with_panes(std::mem::take(&mut w.collision), std::mem::take(&mut w.panes), w.cell);
+        let current = CurrentWorld { level: Level::Procedural(Box::new(w)), settings, generation_ms: 0.0, triangles: 0, vertices: 0 };
+        let cfg = EnemySettings::default();
+        let start = current.start();
+        let here = current.cell_floor(start);
+        let upstairs = (0..current.cell_count() as u32).filter(|c| current.cell_floor(*c).y > 3.0).min_by(|a, b| current.cell_floor(*a).distance(here).total_cmp(&current.cell_floor(*b).distance(here)));
+        for (label, at) in [("at the start", Some(start)), ("upstairs nearby", upstairs)] {
+            let Some(at) = at else { continue };
+            let mut rng = Rng::new(1);
+            let cells = current.spawn_cells();
+            let mut brains: Vec<Brain> = (0..60).map(|_| Brain::new(Species::Walker, current.cell_eye(cells[rng.below(cells.len())]) - Vec3::Y * player::EYE, 1.0, &mut rng)).collect();
+            let mut player = Player::default();
+            player.pos = current.cell_floor(at) + Vec3::Y * (HALF + RADIUS + 0.02);
+            let t = std::time::Instant::now();
+            for frame in 0..1200 {
+                for b in &mut brains {
+                    if frame % 120 == 0 {
+                        b.alert(Who::Player);
+                    }
+                    let mut senses = Senses::new(&mut world, &current, &player, Some(at));
+                    b.think(&mut senses, &cfg, &mut rng, DT);
+                }
+            }
+            eprintln!("{label} ({}): {:.3} ms a frame", current.cell_floor(at), t.elapsed().as_secs_f32() * 1000.0 / 1200.0);
+        }
+    }
+
+    #[test]
+    fn nothing_starts_out_indoors() {
+        // The start, the goal, where creatures and boxes are put: all out
+        // of doors, though most of a city's nodes are in its buildings.
+        let (current, _) = city_world(4);
+        let nav = nav(&current);
+        assert!(nav.indoor.iter().filter(|i| **i).count() * 2 > nav.nodes.len());
+        assert!(!current.indoor(current.start()) && !current.indoor(current.goal()));
+        let (spawn, outdoors) = (current.spawn_cells(), current.outdoor_cells());
+        assert!(!spawn.is_empty() && spawn.iter().all(|c| !current.indoor(*c)));
+        assert!(!outdoors.is_empty() && outdoors.iter().all(|c| !current.indoor(*c)));
+    }
+
+    #[test]
+    fn flies_under_a_roof_go_by_the_routes() {
+        // A fly out in the street after the player in a room upstairs: in
+        // by the door and up the stairs, never up over the roof; and in
+        // there, it's under a roof (no going over the walls).
+        let (current, mut world) = city_world(4);
+        let nav = nav(&current);
+        let mut rng = Rng::new(9);
+        let rooms: Vec<u32> = (0..nav.nodes.len() as u32).filter(|k| nav.covered[*k as usize] && (2.7..3.7).contains(&nav.nodes[*k as usize].y)).collect();
+        for (room, street) in pairs(&current, &rooms, (15.0, 30.0), Species::Fly.girth()).into_iter().take(3) {
+            let mut fly = Brain::new(Species::Fly, current.cell_eye(street), 1.0, &mut rng);
+            fly.alert(Who::Player);
+            let player = on_node(&current, room);
+            let cfg = EnemySettings::default();
+            let (mut top, mut hit, mut roofed) = (0.0f32, false, false);
+            for k in 0..(40.0 / DT) as usize {
+                if k % 240 == 0 {
+                    fly.alert(Who::Player);
+                }
+                let mut senses = Senses::new(&mut world, &current, &player, Some(room));
+                hit = melee(&fly.think(&mut senses, &cfg, &mut rng, DT));
+                top = top.max(fly.body.pos.y);
+                roofed |= fly.cell.is_some_and(|c| nav.covered[c as usize]) && !senses.open_sky;
+                if hit {
+                    break;
+                }
+            }
+            let floor = nav.nodes[room as usize].y;
+            assert!(hit && roofed, "never got from {} to {} (hit {hit}, under a roof {roofed}): ended at {}", nav.nodes[street as usize], nav.nodes[room as usize], fly.body.pos);
+            assert!(top < floor + 4.0, "went up to {top} on the way to the floor at {floor}");
+        }
+    }
+
+    #[test]
+    fn brutes_dont_plan_through_doorways() {
+        // A doorway's a metre wide: a brute's way to a room round the back
+        // of a building goes no way a walker's can't, and no way narrower
+        // than it is.
+        let (current, _) = city_world(4);
+        let nav = nav(&current);
+        let (walker, brute) = (Species::Walker.girth(), Species::Brute.girth());
+        assert!(walker < 1.0 && brute > 1.0, "a walker {walker} m, a brute {brute} m");
+        let start = current.start();
+        let (mut narrow, mut kept_out) = (0, 0);
+        for k in (0..nav.nodes.len() as u32).filter(|k| nav.covered[*k as usize]).step_by(97) {
+            let path = nav.path_for(start, k, brute);
+            for pair in path.windows(2) {
+                let wide = nav.adj[pair[0] as usize].iter().filter(|(_, nb)| *nb == pair[1]).map(|(e, _)| nav.edges[*e as usize].width).fold(0.0, f32::max);
+                assert!(wide >= brute, "through a way {wide} m wide");
+            }
+            if path.is_empty() {
+                kept_out += 1;
+                narrow += !nav.path_for(start, k, walker).is_empty() as usize;
+            }
+        }
+        assert!(kept_out > 0 && narrow == kept_out, "{kept_out} rooms a brute can't get to, {narrow} of them a walker can");
     }
 
     #[test]

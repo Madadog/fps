@@ -34,10 +34,15 @@
 //! and the outside wall's inner face goes on up through each floor's
 //! thickness over them. Beside the strip runs the corridor, front to back;
 //! the rooms are off its other side, each with a doorway onto it.
+//!
+//! Each building lays its ways about as it goes ([`super::floorplan`]):
+//! storey by storey, up the flights, out of the door, over its roof; a
+//! crown plans round the stairs coming up into it from the tower below.
 
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
+use super::floorplan::{Floor, Wall, found};
 use super::mesh::{Builder, Mat, Uv, Walls, at, mix, rand, scale};
 use crate::maze::Rng;
 
@@ -110,11 +115,14 @@ pub struct Shell {
     pub stairs: bool,
 }
 
-/// What [`build`] made, for the count.
+/// What [`build`] made, for the count; and the node where its last flight
+/// comes up onto its roof, if it has one, and the well it comes up through
+/// (across), for a crown over it to plan round.
 #[derive(Default)]
 pub struct Made {
     pub rooms: usize,
     pub flights: usize,
+    pub head: Option<(u32, [Vec2; 4])>,
 }
 
 impl Shell {
@@ -171,6 +179,9 @@ fn block(b: &mut Builder, s: &Shell, (u0, u1): (f32, f32), (y0, y1): (f32, f32),
 fn partition(b: &mut Builder, s: &Shell, (a, c): (Vec2, Vec2), (y0, y1): (f32, f32), doors: &[(f32, f32, f32)], color: LinearRgba) {
     let len = a.distance(c);
     let Some(dir) = (c - a).try_normalize() else { return };
+    // (For the plan of the floor it stands on.)
+    let across = |p: Vec2| Vec2::new(s.p(p.x, 0.0, p.y).x, s.p(p.x, 0.0, p.y).z);
+    b.indoors.walls.push(Wall { a: across(a), b: across(c), y: (y0, y1), gaps: doors.to_vec() });
     let side = dir.perp() * (PARTITION * 0.5);
     let piece = |b: &mut Builder, t0: f32, t1: f32, h0: f32, h1: f32| {
         if t1 - t0 < 1e-3 || h1 - h0 < 1e-3 {
@@ -260,6 +271,9 @@ fn opening(b: &mut Builder, s: &Shell, strip: (f32, f32), (v0, v1): (f32, f32), 
 pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
     let mut made = Made::default();
     let top = s.base + s.height();
+    // (Of the walls put up so far, those on the roof it stands on, if it
+    // does: the rails round the stairs coming up onto it, for its plan.)
+    b.indoors.walls.retain(|w| s.base > 0.05 && (w.y.0 - s.base).abs() < 0.3);
     let stairs = s.stairs();
     let flights = if stairs.is_some() { s.flights() } else { 0 };
     let corners = [(0.0, 0.0), (s.w, 0.0), (s.w, s.dep), (0.0, s.dep)];
@@ -564,15 +578,25 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                 partition(b, s, (Vec2::new(u, THICK), Vec2::new(u, s.dep - THICK)), (y0, ceiling), &doors, s.plaster);
             }
             // Between the rooms, a doorway too, off to one side.
-            for &c in &cuts {
-                let door = rand(rng, 0.3, (width - DOOR.0 - 0.3).max(0.31));
-                partition(b, s, (Vec2::new(corridor, c), Vec2::new(s.w - THICK, c)), (y0, ceiling), &[(door, door + DOOR.0, DOOR.1)], s.plaster);
-            }
+            let doors: Vec<f32> = cuts.iter().map(|_| rand(rng, 0.3, (width - DOOR.0 - 0.3).max(0.31))).collect();
             // A wide floor's rooms split across too, a doorway through
             // each wall into the next.
             let columns = if width > 13.0 { ((width / rand(rng, 7.0, 10.0)).round() as usize).max(2) } else { 1 };
-            for k in 1..columns {
-                let u = between(corridor + width * k as f32 / columns as f32, bay_w, corridor + ROOM * 0.8, s.w - THICK - ROOM * 0.8);
+            let across: Vec<f32> = (1..columns)
+                .map(|k| between(corridor + width * k as f32 / columns as f32, bay_w, corridor + ROOM * 0.8, s.w - THICK - ROOM * 0.8))
+                .collect();
+            for (&c, &door) in cuts.iter().zip(&doors) {
+                // (Not where a wall across meets it: beside that.)
+                let mut door = door;
+                for &u in &across {
+                    let (lo, hi) = (u - corridor - PARTITION * 0.5 - 0.15, u - corridor + PARTITION * 0.5 + 0.15);
+                    if door < hi && door + DOOR.0 > lo {
+                        door = if lo - DOOR.0 >= 0.3 { lo - DOOR.0 } else { hi };
+                    }
+                }
+                partition(b, s, (Vec2::new(corridor, c), Vec2::new(s.w - THICK, c)), (y0, ceiling), &[(door, door + DOOR.0, DOOR.1)], s.plaster);
+            }
+            for u in across {
                 // (In front of the door, on the ground floor, it stops short
                 // of the wall: with no corridor, the middle's where the door
                 // is.)
@@ -595,7 +619,100 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
     } else {
         made.rooms += s.storeys;
     }
+    // Its ways about (see [`super::floorplan`]): storey by storey, the
+    // flights from one to the next, the door, the roof.
+    let flat = |u: f32, v: f32| {
+        let p = s.p(u, 0.0, v);
+        Vec2::new(p.x, p.z)
+    };
+    let rect = |(u0, u1): (f32, f32), (v0, v1): (f32, f32)| vec![flat(u0, v0), flat(u1, v0), flat(u1, v1), flat(u0, v1)];
+    let inside = |v: f32| if s.door_side == 2 { s.dep - v } else { v };
+    let (walk, way_in, way_out) = (rect(iu, iv), flat(u, inside(THICK + 0.8)), s.p(u, s.base, inside(-1.2)));
+    let mid = (strip.0 + strip.1) * 0.5;
+    let up = stairs.map(|(v0, v1)| (rect(strip, (v0, v1)), flat(mid, v0 - 0.6), flat(mid, v1 + 0.6), [mid, v0, v1]));
+    let well = up.as_ref().map(|u| [u.0[0], u.0[1], u.0[2], u.0[3]]);
+    let head = plan(b, (s.base, s.storey, s.storeys), walk, up, flights, (way_in, way_out, door_w), None, |u, y, v| s.p(u, y, v));
+    made.head = head.zip(well);
+    // The roof, if it's flat and the stairs come up onto it.
+    // (In from its edge as far as the walls under it are thick: the stairs
+    // come up by one.)
+    if let (Some((head, well)), Some(_)) = (made.head, s.flat_roof) {
+        roof_plan(b, top, rect((THICK, s.w - THICK), (THICK, s.dep - THICK)), well, head);
+    }
+    // (Those on its roof kept for what's built on it.)
+    b.indoors.walls.retain(|w| (w.y.0 - top).abs() < 0.3);
     made
+}
+
+/// The plan of a flat roof at `y` within `outline` (across), round the
+/// `well` its stairs come up through, onto it at `head`: laid when all's
+/// built (see [`super::floorplan::merge`]).
+fn roof_plan(b: &mut Builder, y: f32, outline: Vec<Vec2>, well: [Vec2; 4], head: u32) {
+    let roof = Floor { y, outline, holes: vec![well.to_vec()], wanted: Vec::new(), there: vec![head] };
+    let walls = b.indoors.walls.iter().filter(|w| (w.y.0 - y).abs() < 0.3).cloned().collect();
+    b.indoors.pending.push((roof, walls));
+}
+
+/// The nodes and edges about a building's storeys (see
+/// [`super::floorplan`]): each storey from `base`, `storey` apart, `walk`
+/// its floor's outline across; its stairs (where their flight is across,
+/// the foot and the head of each, and where it is in the building's frame:
+/// across, front, back) for `flights` flights up from the ground floor; its
+/// way in (inside it and outside, and how wide); a node already there on
+/// the ground floor (the head of a flight coming up into it from below)
+/// and the well that flight comes up through; `p` placing a point in its
+/// frame. The node at the head of the last flight (on its roof), if any.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn plan(
+    b: &mut Builder,
+    (base, storey, storeys): (f32, f32, usize),
+    walk: Vec<Vec2>,
+    stairs: Option<(Vec<Vec2>, Vec2, Vec2, [f32; 3])>,
+    flights: usize,
+    (way_in, way_out, door_w): (Vec2, Vec3, f32),
+    arrive: Option<(u32, [Vec2; 4])>,
+    p: impl Fn(f32, f32, f32) -> Vec3,
+) -> Option<u32> {
+    let walls = std::mem::take(&mut b.indoors.walls);
+    let mut head: Option<u32> = arrive.map(|a| a.0);
+    for k in 0..storeys {
+        let y = base + k as f32 * storey;
+        let mut wanted = Vec::new();
+        let mut holes = Vec::new();
+        if let Some((well, foot, _, _)) = &stairs {
+            // (A flight going up from it, or the well coming up into it.)
+            if k < flights || (k >= 1 && k <= flights) {
+                holes.push(well.clone());
+            }
+            if k < flights {
+                wanted.push(*foot);
+            }
+        }
+        if k == 0 {
+            wanted.push(way_in);
+            holes.extend(arrive.map(|a| a.1.to_vec()));
+        }
+        let floor = Floor { y, outline: walk.clone(), holes, wanted, there: head.into_iter().collect() };
+        let nodes = floor.lay(&mut b.indoors, &walls);
+        head = None;
+        if k == 0 && let Some(inside) = found(&nodes, way_in) {
+            let outside = b.indoors.node(way_out);
+            b.indoors.edge(outside, inside, Vec::new(), door_w);
+            b.indoors.doors.push(outside);
+        }
+        // Up the flight to the storey above (its head there before it's
+        // laid, to be joined into it).
+        if let Some((_, foot, top, [u, v0, v1])) = &stairs
+            && k < flights
+            && let Some(from) = found(&nodes, *foot)
+        {
+            let to = b.indoors.node(Vec3::new(top.x, y + storey, top.y));
+            b.indoors.edge(from, to, vec![p(*u, y, v0 + 0.05), p(*u, y + storey, v1 - 0.05)], STAIR);
+            head = Some(to);
+        }
+    }
+    b.indoors.walls = walls;
+    head
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +740,9 @@ pub struct Round {
     pub flat_roof: Option<(Mat, LinearRgba)>,
     pub stairs: bool,
     pub grounded: bool,
+    /// The node where the stairs below come up into it, and the well
+    /// they come up through, across (a crown's).
+    pub head: Option<(u32, [Vec2; 4])>,
 }
 
 /// A round tower's core: a rectangle in its middle, `CORE_W` across, with
@@ -718,6 +838,7 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
     let _ = rng;
     let mut made = Made::default();
     let top = s.base + s.height();
+    b.indoors.walls.retain(|w| s.base > 0.05 && (w.y.0 - s.base).abs() < 0.3);
     let (outer, inner) = (s.corners(false), s.corners(true));
     let n = outer.len();
     let front = s.front_facet();
@@ -905,7 +1026,6 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
             }
         }
     }
-    let _ = top;
 
     // The core: the stairs, walled on their open side and the corridor's
     // far side (a doorway through it on each storey).
@@ -970,6 +1090,31 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
         }
     }
     made.rooms += walls.max(1) * s.storeys;
+    // Its ways about (see [`super::floorplan`]): the floor inside its walls
+    // storey by storey, the core's flights, the door on the street.
+    let world = |p: Vec2| {
+        let q = core.p(p.x, 0.0, p.y);
+        Vec2::new(q.x, q.z)
+    };
+    let rect = |(u0, u1): (f32, f32), (v0, v1): (f32, f32)| vec![world(Vec2::new(u0, v0)), world(Vec2::new(u1, v0)), world(Vec2::new(u1, v1)), world(Vec2::new(u0, v1))];
+    let (a, c) = (outer[front], outer[(front + 1) % n]);
+    let (mid, out) = ((a + c) * 0.5, ((a + c) * 0.5 - s.c).normalize_or(Vec2::Y));
+    let dw = if a.distance(c) - 2.0 * margin >= door_w { door_w } else { DOOR.0 };
+    // (A crown's door's on the roof it stands on.)
+    let door = (mid - out * (THICK + 0.8), at(mid + out * 1.2, s.base), dw);
+    let half = STAIR * 0.5;
+    let up = stairs.map(|(v0, v1)| (rect(strip, (v0, v1)), world(Vec2::new(half, v0 - 0.6)), world(Vec2::new(half, v1 + 0.6)), [half, v0, v1]));
+    let well = up.as_ref().map(|u| [u.0[0], u.0[1], u.0[2], u.0[3]]);
+    let head = plan(b, (s.base, s.storey, s.storeys), inner.clone(), up, flights, door, s.head, |u, y, v| core.p(u, y, v));
+    made.head = head.zip(well);
+    // Its flat roof, if the stairs come up onto it (in from its edge; what
+    // goes up on it after, a crown, is allowed for then).
+    if let (Some((head, well)), Some(_)) = (made.head, s.flat_roof) {
+        let outline = outer.iter().map(|p| s.c + (*p - s.c) * ((s.r - 0.6) / s.r).max(0.0)).collect();
+        roof_plan(b, s.base + s.height(), outline, well, head);
+    }
+    // (Those on its roof kept for what's built on it.)
+    b.indoors.walls.retain(|w| (w.y.0 - top).abs() < 0.3);
     made
 }
 
@@ -977,6 +1122,7 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
 mod tests {
     use super::*;
     use crate::collision::CollisionWorld;
+    use crate::procedural::NavGraph;
     use crate::procedural::mesh::srgb;
 
     fn shell(storeys: usize, roof: bool) -> Shell {
@@ -998,6 +1144,94 @@ mod tests {
             wide_door: false,
             stairs: true,
         }
+    }
+
+    /// The building `build` puts up on the ground in `b`, its ways put in
+    /// with a street along `street` (z) to join, in the street's nav: the
+    /// nav, the collision world, and how many nodes were laid.
+    fn ways(mut b: Builder, street: f32) -> (NavGraph, CollisionWorld, usize) {
+        let laid = b.indoors.nodes.len() + b.indoors.pending.len();
+        let mut nav = NavGraph::default();
+        let (a, c) = (nav.add_node(Vec3::new(-60.0, 0.0, street)), nav.add_node(Vec3::new(60.0, 0.0, street)));
+        nav.add_edge(a, c, Vec::new());
+        let world = CollisionWorld::new(b.collision.clone(), 2.0);
+        super::super::floorplan::merge(&mut nav, &mut b);
+        (nav, world, laid)
+    }
+
+    /// Where in a building someone could stand (`at` heights, across
+    /// `lo` to `hi` every half metre) that no node on that floor is in clear
+    /// sight of, 6 m or nearer (a room without a way about it); and how
+    /// many places were looked at.
+    fn out_of_the_way(nav: &NavGraph, world: &mut CollisionWorld, at: &[f32], (lo, hi): (Vec2, Vec2)) -> (Vec<Vec3>, usize) {
+        use super::super::floorplan::room_for;
+        let mut near = Vec::new();
+        let mut lost = Vec::new();
+        let mut checked = 0;
+        for &y in at {
+            let (nx, nz) = (((hi.x - lo.x) / 0.5) as usize, ((hi.y - lo.y) / 0.5) as usize);
+            for (i, j) in (0..=nx).flat_map(|i| (0..=nz).map(move |j| (i, j))) {
+                let p = Vec3::new(lo.x + i as f32 * 0.5, y, lo.y + j as f32 * 0.5);
+                // On a floor there (not a ramp), under a roof, with room.
+                let Some(hit) = world.ray(p + Vec3::Y, p - Vec3::Y * 0.3) else { continue };
+                let feet = p + Vec3::Y * (1.0 - 1.3 * hit.t);
+                if hit.normal.y < 0.99 || (feet.y - y).abs() > 0.05 || world.ray(feet + Vec3::Y * 0.3, feet + Vec3::Y * 5.0).is_none() || !room_for(world, feet, &mut near) {
+                    continue;
+                }
+                checked += 1;
+                let seen = |world: &mut CollisionWorld, q: Vec3| [0.5, 1.3].iter().all(|h| world.clear(feet + Vec3::Y * *h, q + Vec3::Y * *h));
+                let mut by = nav.near(feet, 6.0).into_iter().filter(|k| (nav.nodes[*k as usize].y - feet.y).abs() < 0.1);
+                if !by.any(|k| seen(world, nav.nodes[k as usize])) {
+                    lost.push(feet);
+                }
+            }
+        }
+        (lost, checked)
+    }
+
+    #[test]
+    fn a_buildings_ways_go_from_the_street_to_every_room_storey_and_roof() {
+        // A street along the front (or the back, with the door there): every
+        // node's put in and reached from it, there are nodes on every storey
+        // and the roof, and wherever there's room to stand inside, one in
+        // sight close by.
+        let wide = Shell { w: 30.0, dep: 22.0, ..shell(3, true) };
+        for (s, street) in [(shell(3, true), -5.0), (Shell { door_side: 2, ..shell(4, true) }, 17.0), (wide, -5.0)] {
+            let mut b = Builder::default();
+            let g = [Vec3::new(-80.0, 0.0, -80.0), Vec3::new(80.0, 0.0, -80.0), Vec3::new(80.0, 0.0, 80.0), Vec3::new(-80.0, 0.0, 80.0)];
+            b.poly(Mat::Plain, &g, Vec3::Y, srgb(0.4, 0.5, 0.3), Uv::World, true);
+            build(&mut b, &s, &mut Rng::new(3));
+            let (nav, mut world, _) = ways(b, street);
+            let label = format!("{} by {}, door side {}", s.w, s.dep, s.door_side);
+            let (dist, _) = nav.dijkstra(0);
+            assert!(dist.iter().all(|d| d.is_finite()), "{label}: some can't be got to");
+            for k in 0..=s.storeys {
+                let on = (0..nav.nodes.len()).filter(|i| nav.indoor[*i] && (nav.nodes[*i].y - k as f32 * s.storey).abs() < 0.01).count();
+                assert!(on >= 4, "{label}: {on} on storey {k}");
+            }
+            let at: Vec<f32> = (0..s.storeys).map(|k| k as f32 * s.storey).collect();
+            let (lost, of) = out_of_the_way(&nav, &mut world, &at, (Vec2::splat(0.1), Vec2::new(s.w, s.dep) - 0.1));
+            assert!(lost.is_empty() && of > 300 * s.storeys, "{label}: {} of {of} places nowhere near a way: {:?}", lost.len(), &lost[..lost.len().min(8)]);
+        }
+        // A round tower and the crown on its roof: up through the tower,
+        // into the crown and out onto the roof round it.
+        let tower = round(3);
+        let mut b = Builder::default();
+        let g = [Vec3::new(-80.0, 0.0, -80.0), Vec3::new(80.0, 0.0, -80.0), Vec3::new(80.0, 0.0, 80.0), Vec3::new(-80.0, 0.0, 80.0)];
+        b.poly(Mat::Plain, &g, Vec3::Y, srgb(0.4, 0.5, 0.3), Uv::World, true);
+        let made = build_round(&mut b, &tower, &mut Rng::new(3));
+        let h = tower.height();
+        let crown = Round { r: 9.6, turn: 0.2, storeys: 1, storey: 3.0, base: h, glazing: None, stairs: false, grounded: false, head: made.head, ..tower };
+        build_round(&mut b, &crown, &mut Rng::new(3));
+        let (nav, mut world, _) = ways(b, -20.0);
+        let (dist, _) = nav.dijkstra(0);
+        assert!(dist.iter().all(|d| d.is_finite()), "round: some can't be got to");
+        let roofed = |k: usize, covered: bool| nav.indoor[k] && (nav.nodes[k].y - h).abs() < 0.01 && nav.covered[k] == covered;
+        let (inside, out) = ((0..nav.nodes.len()).filter(|k| roofed(*k, true)).count(), (0..nav.nodes.len()).filter(|k| roofed(*k, false)).count());
+        assert!(inside >= 3 && out >= 6, "round: {inside} in the crown, {out} on the roof round it");
+        let at: Vec<f32> = (0..=tower.storeys).map(|k| k as f32 * tower.storey).collect();
+        let (lost, of) = out_of_the_way(&nav, &mut world, &at, (Vec2::splat(-12.0), Vec2::splat(12.0)));
+        assert!(lost.is_empty() && of > 1500, "round: {} of {of} places nowhere near a way: {:?}", lost.len(), &lost[..lost.len().min(8)]);
     }
 
     /// The ground, as a city has it, and the shell on it.
@@ -1029,6 +1263,7 @@ mod tests {
             flat_roof: s.flat_roof,
             stairs: true,
             grounded: true,
+            head: None,
         }
     }
 

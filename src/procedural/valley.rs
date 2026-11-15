@@ -227,6 +227,8 @@ pub fn generate() -> Result<World, String> {
         plural(trees, "tree", "trees"),
         plural(rooms, "room", "rooms"),
     );
+    // The ways about the headquarters, joined to the road.
+    super::floorplan::merge(&mut nav, &mut b);
     let mut world = finish(b, nav, ends[0], Some(ends[1]), summary, details);
     world.water = Some(WATER);
     Ok(world)

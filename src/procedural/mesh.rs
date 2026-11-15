@@ -215,6 +215,9 @@ pub struct Builder {
     pub collision: Vec<[Vec3; 3]>,
     /// Panes of glass: in neither the meshes nor the collision.
     pub panes: Vec<Pane>,
+    /// The ways about the buildings that can be gone into
+    /// ([`super::floorplan`]).
+    pub indoors: super::floorplan::Indoors,
 }
 
 impl Builder {
