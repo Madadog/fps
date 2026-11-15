@@ -13,7 +13,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
-use super::interior::{self, FLATS_GLASS, Finish, Glazing, OFFICE_GLASS, Round, Shell};
+use super::interior::{self, FLATS_GLASS, Finish, Fixture, Glazing, OFFICE_GLASS, Round, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, ngon, rand, scale, srgb, tree, vary};
 use super::noise::perlin;
 use super::{NavGraph, World, finish, plural};
@@ -835,10 +835,10 @@ fn insides(kind: Kind, rng: &mut Rng) -> (LinearRgba, (Mat, LinearRgba), Finish)
     match kind {
         Kind::Tower | Kind::Stepped | Kind::Office | Kind::Round => {
             let carpet = pick(rng, &[srgb(0.42, 0.46, 0.52), srgb(0.5, 0.48, 0.44), srgb(0.36, 0.4, 0.38)]);
-            (srgb(0.9, 0.9, 0.88), (Mat::Carpet, carpet), Finish { ceiling: Mat::Panels, ..Finish::PLAIN })
+            (srgb(0.9, 0.9, 0.88), (Mat::Carpet, carpet), Finish { ceiling: Mat::Panels, lamps: Fixture::Panel, ..Finish::PLAIN })
         }
         Kind::Warehouse => (srgb(0.72, 0.72, 0.7), (Mat::Concrete, srgb(0.56, 0.56, 0.55)), Finish::BARE),
-        Kind::Civic => (srgb(0.94, 0.9, 0.82), (Mat::Ceramic, srgb(0.78, 0.74, 0.68)), Finish::PLAIN),
+        Kind::Civic => (srgb(0.94, 0.9, 0.82), (Mat::Ceramic, srgb(0.78, 0.74, 0.68)), Finish { lamps: Fixture::Panel, ..Finish::PLAIN }),
         _ => {
             let plaster = pick(rng, &[srgb(0.94, 0.9, 0.82), srgb(0.88, 0.9, 0.86), srgb(0.95, 0.88, 0.8), srgb(0.86, 0.88, 0.92)]);
             let wood = vary(srgb(0.62, 0.46, 0.32), rng, 0.1);

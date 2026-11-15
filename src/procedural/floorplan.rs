@@ -311,7 +311,7 @@ pub fn merge(nav: &mut NavGraph, b: &mut super::mesh::Builder) {
             let q = Vec3::new(p.x, floor.y, p.y);
             world.ray(q + Vec3::Y * 0.3, q + Vec3::Y * 4.0).is_none() && room_for(world, q, near)
         };
-        let nodes = floor.lay_where(&mut indoors, &walls, SPACING * 0.5, open);
+        let nodes = floor.lay_where(&mut indoors, &walls, SPACING * 0.75, open);
         indoors.roofs.extend(nodes.iter().map(|(_, k)| *k).filter(|k| !floor.there.contains(k)));
         indoors.heads.extend(&floor.there);
     }
@@ -588,6 +588,9 @@ mod timing {
         let w = super::super::Preset::City.generate().unwrap();
         let indoors = w.nav.indoor.iter().filter(|i| **i).count();
         eprintln!("city preset: {:.0} ms, {} nodes ({indoors} indoors), {} edges", t.elapsed().as_secs_f32() * 1000.0, w.nav.nodes.len(), w.nav.edges.len());
+        if let Some(l) = &w.lightmap {
+            eprintln!("  lightmap {}x{}, {} patches, {:.2} m a texel, baked in {:.0} ms; {} lamps", l.width, l.height, l.patches, l.texel, l.ms, w.lamps.len());
+        }
         let t = std::time::Instant::now();
         let w = super::super::Preset::Valley.generate().unwrap();
         let indoors = w.nav.indoor.iter().filter(|i| **i).count();

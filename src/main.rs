@@ -18,6 +18,7 @@ mod geometry;
 mod gravity;
 mod hands;
 mod javelin;
+mod lamps;
 mod maze;
 mod mesher;
 mod models;
@@ -89,7 +90,7 @@ fn main() {
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
         .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin, ragdoll::RagdollPlugin))
-        .add_plugins(overlay::OverlayPlugin)
+        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -371,6 +372,10 @@ pub struct PlayerSettings {
     /// Drawn over the world: hitboxes, and the nav ([`overlay`]).
     pub show_hitboxes: bool,
     pub show_nav: bool,
+    /// How bright the lamps in buildings are (1 as they're made; 0 off):
+    /// their baked light, their glow, the lights they shine on what moves
+    /// ([`lamps`]).
+    pub interior_lights: f32,
     /// Props break under shots, blasts, blows and hard knocks (crates,
     /// wood, ice and foam: [`physics::Stuff::strength`]).
     pub prop_damage: bool,
@@ -495,6 +500,7 @@ impl Default for PlayerSettings {
             ragdolls: true,
             show_hitboxes: false,
             show_nav: false,
+            interior_lights: 1.0,
             prop_damage: true,
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,
@@ -1111,6 +1117,9 @@ fn setup(
         })
     };
     let (office_cut, flats_cut) = (cut(&tex.office_cut), cut(&tex.flats_cut));
+    // What's lit up of a lamp: as bright as it is (dimmed with the lights:
+    // see [`lights`]).
+    let lamp = materials.add(StandardMaterial { base_color_texture: Some(tex.lamp.clone()), unlit: true, ..default() });
     let glass = materials.add(StandardMaterial {
         base_color: Color::srgba(0.6, 0.72, 0.8, 0.3),
         alpha_mode: AlphaMode::Blend,
@@ -1149,6 +1158,7 @@ fn setup(
         Mat::Concrete => surface(&tex.concrete),
         Mat::Panels => surface(&tex.panels),
         Mat::Parquet => surface(&tex.parquet),
+        Mat::Lamp => lamp.clone(),
     });
     let assets = MazeAssets {
         surfaces,
@@ -1258,6 +1268,7 @@ fn regenerate(
     mut fog: Query<&mut DistanceFog>,
     mut lamp: Query<&mut PointLight, With<PlayerLight>>,
     sky: Res<sky::Sky>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     if !game.regenerate {
         return;
@@ -1268,7 +1279,7 @@ fn regenerate(
         Category::Maze => build_maze(&settings, &assets),
         Category::Procedural | Category::Preset => build_procedural(&settings, &assets),
     };
-    let (level, surfaces, collision, panes, cell) = match built {
+    let (mut level, surfaces, collision, panes, cell) = match built {
         Ok(built) => built,
         Err(error) => {
             game.error = Some(error);
@@ -1283,9 +1294,20 @@ fn regenerate(
     for e in &old {
         commands.entity(e).despawn();
     }
+    // (The lamps' light baked, if there are lamps: on every mesh made for
+    // it, see `lamps`.)
+    let lightmap = match &mut level {
+        Level::Procedural(w) => w.lightmap.take().map(|baked| images.add(lamps::lightmap_image(&baked))),
+        Level::Maze { .. } => None,
+    };
     for (buf, material) in surfaces {
         if !buf.indices.is_empty() {
-            commands.spawn((MazeEntity, Mesh3d(meshes.add(buf.into_mesh())), MeshMaterial3d(material)));
+            let lit = buf.lightmapped();
+            let e = commands.spawn((MazeEntity, Mesh3d(meshes.add(buf.into_mesh())), MeshMaterial3d(material))).id();
+            if let (Some(image), true) = (&lightmap, lit) {
+                let uv_rect = Rect::new(0.0, 0.0, 1.0, 1.0);
+                commands.entity(e).insert(bevy::pbr::Lightmap { image: image.clone(), uv_rect, bicubic_sampling: false });
+            }
         }
     }
     let mut collision = CollisionWorld::with_panes(collision, panes, cell);

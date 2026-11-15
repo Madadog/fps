@@ -32,6 +32,8 @@ pub struct Textures {
     pub concrete: Handle<Image>,
     pub panels: Handle<Image>,
     pub parquet: Handle<Image>,
+    /// A lamp's diffuser.
+    pub lamp: Handle<Image>,
 }
 
 fn sampler() -> ImageSampler {
@@ -75,6 +77,7 @@ pub fn load(asset_server: &AssetServer) -> Textures {
         concrete: load("concrete"),
         panels: load("panels"),
         parquet: load("parquet"),
+        lamp: load("lamp"),
     }
 }
 

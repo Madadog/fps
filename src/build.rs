@@ -52,16 +52,26 @@ pub struct MeshBuf {
     pub uvs: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    /// Where each vertex is in a lightmap, if it's lit by one (none, or
+    /// one for every vertex).
+    pub uv1: Vec<[f32; 2]>,
 }
 
 impl MeshBuf {
+    /// Whether it's to be lit by a lightmap.
+    pub fn lightmapped(&self) -> bool {
+        !self.uv1.is_empty() && self.uv1.len() == self.positions.len()
+    }
+
     pub fn into_mesh(self) -> Mesh {
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        let lightmapped = self.lightmapped();
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
-            .with_inserted_indices(Indices::U32(self.indices))
+            .with_inserted_indices(Indices::U32(self.indices));
+        if lightmapped { mesh.with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, self.uv1) } else { mesh }
     }
 }
 

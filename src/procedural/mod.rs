@@ -12,6 +12,7 @@
 mod city;
 mod course;
 mod floorplan;
+pub mod lighting;
 mod interior;
 mod islands;
 mod megastructure;
@@ -517,6 +518,10 @@ pub struct World {
     /// Props it's built with, standing on it (or dropped onto it) when
     /// it's made: the world's own, gone with it.
     pub build: Build,
+    /// The lamps' light baked into an atlas (the meshes' second UVs point
+    /// into it), if there are lamps; and the lamps (see [`lighting`]).
+    pub lightmap: Option<lighting::Baked>,
+    pub lamps: Vec<lighting::Lamp>,
 }
 
 /// "1 bridge", "3 bridges".
@@ -527,7 +532,10 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 /// Wrap up a generator's output: the goal goes on `goal`, or else the node
 /// farthest from `start` along the graph, and the player looks along the
 /// way there.
-fn finish(b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: String, details: String) -> World {
+fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: String, details: String) -> World {
+    // The lamps' light, baked (if there are any).
+    let lightmap = lighting::bake(&mut b);
+    let lamps = std::mem::take(&mut b.lights.lamps);
     let (dist, _) = nav.dijkstra(start);
     // (Out of doors.)
     let goal = goal.unwrap_or_else(|| {
@@ -565,6 +573,8 @@ fn finish(b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: Str
         water: None,
         surf: false,
         build: Build::default(),
+        lightmap,
+        lamps,
     }
 }
 

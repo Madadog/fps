@@ -1793,6 +1793,12 @@ fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         .weak(),
     );
     ui.add_space(6.0);
+    egui::Grid::new("interior_lights").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Interior lights", |ui| {
+            ui.add(egui::Slider::new(&mut p.interior_lights, 0.0..=2.0).text("the lamps in buildings (0: off)"));
+        });
+    });
+    ui.add_space(6.0);
     ui.label(egui::RichText::new("Shadows").strong());
     ui.horizontal(|ui| {
         switch(ui, &mut p.shadows);

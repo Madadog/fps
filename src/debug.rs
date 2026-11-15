@@ -74,7 +74,8 @@
 //!   pyramid), dominoes; vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
-//!   opens it), shadows / lampshadows (0|1), dash (off, or on going
+//!   opens it), shadows / lampshadows (0|1), lights (the lamps in
+//!   buildings: 1 as they're made, 0 off), dash (off, or on going
 //!   lookkeys|facing|look|keys), ragdolls (0|1: creatures and the player
 //!   knocked hard go limp), hitboxes / nav (0|1: drawn over the world, see
 //!   `crate::overlay`), view
@@ -320,6 +321,9 @@ fn apply_preset(
     }
     if let Some(v) = shot.get("shadows") {
         player_settings.shadows = v == "1";
+    }
+    if let Some(n) = shot.num("lights") {
+        player_settings.interior_lights = n;
     }
     if let Some(v) = shot.get("lampshadows") {
         player_settings.lamp_shadows = v == "1";

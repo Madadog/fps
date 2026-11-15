@@ -48,9 +48,12 @@ pub enum Mat {
     Concrete,
     Panels,
     Parquet,
+    /// What's lit up of a lamp: drawn as bright as it is, whatever the
+    /// light.
+    Lamp,
 }
 
-pub const MAT_COUNT: usize = 19;
+pub const MAT_COUNT: usize = 20;
 
 impl Mat {
     pub const ALL: [Mat; MAT_COUNT] = [
@@ -73,6 +76,7 @@ impl Mat {
         Mat::Concrete,
         Mat::Panels,
         Mat::Parquet,
+        Mat::Lamp,
     ];
 
     /// The same facade with its windows cut out (others as they are).
@@ -236,6 +240,9 @@ pub struct Builder {
     /// The ways about the buildings that can be gone into
     /// ([`super::floorplan`]).
     pub indoors: super::floorplan::Indoors,
+    /// The lamps in them, the spaces they light, and the faces drawn (for
+    /// [`super::lighting::bake`]).
+    pub lights: super::lighting::Lights,
 }
 
 impl Builder {
@@ -295,6 +302,7 @@ impl Builder {
         let idx = |k: usize| if flip { m - 1 - k } else { k };
         let buf = &mut self.bufs[mat as usize];
         let base = buf.positions.len() as u32;
+        self.lights.polys[mat as usize].push((base, m as u32, self.lights.fitting));
         let (tu, tv) = uv_axes(n);
         for k in 0..m {
             let i = idx(k);

@@ -38,11 +38,19 @@
 //! Each building lays its ways about as it goes ([`super::floorplan`]):
 //! storey by storey, up the flights, out of the door, over its roof; a
 //! crown plans round the stairs coming up into it from the tower below.
+//!
+//! Inside, a building's done in a [`Finish`] that suits its kind (plaster,
+//! wallpaper or bare concrete; carpet, boards, parquet or tiles; suspended
+//! panels overhead in offices), and lit by lamps hung from its ceilings
+//! ([`Fixture`]): a strip at the foot of each flight, more along the
+//! corridors, and about one each 20 m² in every room, each lighting its own
+//! space ([`super::lighting`]).
 
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
 use super::floorplan::{Floor, Wall, found};
+use super::lighting::{Lamp, Space};
 use super::mesh::{Builder, Mat, Uv, Walls, at, mix, rand, scale, srgb};
 use crate::maze::Rng;
 
@@ -83,27 +91,53 @@ pub const FLATS_GLASS: Glazing = Glazing { across: (0.3125, 0.6875), up: (0.3437
 
 /// What a building's insides are done in, but for its walls' colour and
 /// its floors ([`Shell::plaster`], [`Shell::floor`]): its walls, its
-/// ceilings, and a room on each storey floored otherwise (tiled: a kitchen,
-/// a bathroom), if any is. The stairs are bare concrete, their landings
-/// tiled, whatever the rest.
+/// ceilings, a room on each storey floored otherwise (tiled: a kitchen,
+/// a bathroom), if any is, and its lamps. The stairs are bare concrete,
+/// their landings tiled, and lit by strips, whatever the rest.
 #[derive(Clone, Copy, Debug)]
 pub struct Finish {
     pub walls: Mat,
     pub ceiling: Mat,
     pub wet: Option<(Mat, LinearRgba)>,
+    pub lamps: Fixture,
+}
+
+/// A ceiling lamp's kind: a flat panel in a frame (offices), a pendant with
+/// a shade (homes), a strip (warehouses, stairs, plant rooms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixture {
+    Panel,
+    Pendant,
+    Strip,
+}
+
+impl Fixture {
+    /// Its light's colour, and how strong it is (the light straight below
+    /// it, 1 m down, in the lightmap's units: see [`super::lighting`]).
+    fn light(self) -> ([f32; 3], f32) {
+        match self {
+            Fixture::Panel => ([1.0, 0.97, 0.92], 2200.0),
+            Fixture::Pendant => ([1.0, 0.8, 0.6], 1900.0),
+            Fixture::Strip => ([0.94, 0.97, 1.0], 2000.0),
+        }
+    }
 }
 
 impl Finish {
-    /// Plastered walls and ceilings.
-    pub const PLAIN: Finish = Finish { walls: Mat::Plaster, ceiling: Mat::Plaster, wet: None };
-    /// Bare concrete: a warehouse, a plant room.
-    pub const BARE: Finish = Finish { walls: Mat::Concrete, ceiling: Mat::Concrete, wet: None };
+    /// Plastered walls and ceilings, pendant lamps.
+    pub const PLAIN: Finish = Finish { walls: Mat::Plaster, ceiling: Mat::Plaster, wet: None, lamps: Fixture::Pendant };
+    /// Bare concrete, strip lights: a warehouse, a plant room.
+    pub const BARE: Finish = Finish { walls: Mat::Concrete, ceiling: Mat::Concrete, wet: None, lamps: Fixture::Strip };
 
     /// What lines the windows and doors: plaster, unless it's all bare.
     fn lining(&self) -> Mat {
         if self.walls == Mat::Concrete { Mat::Concrete } else { Mat::Plaster }
     }
 }
+
+/// A rectangle in a shell's frame: from, to along the front; from, to in
+/// from it.
+type Rect = ((f32, f32), (f32, f32));
 
 /// The stairs' treads (concrete) and their landings' tiles.
 const TREADS: (Mat, f32, f32, f32) = (Mat::Concrete, 0.66, 0.65, 0.63);
@@ -193,15 +227,19 @@ impl Shell {
     }
 }
 
-/// A box over the rectangle `u0..u1` along the front, `v0..v1` in from it,
-/// from height `y0` to `y1`.
-#[allow(clippy::too_many_arguments)]
-fn block(b: &mut Builder, s: &Shell, (u0, u1): (f32, f32), (y0, y1): (f32, f32), (v0, v1): (f32, f32), mat: Mat, color: LinearRgba, solid: bool) {
+/// A storey's slab over `u` × `v` (in `s`'s frame) from `y0` up to `y1`:
+/// its underside (the ceiling below, drawn darker) and its sides; its top
+/// solid, not drawn (the floor laid on it is what's seen).
+fn slab(b: &mut Builder, s: &Shell, (u0, u1): (f32, f32), (y0, y1): (f32, f32), (v0, v1): (f32, f32), mat: Mat, color: LinearRgba) {
     if u1 - u0 < 1e-3 || y1 - y0 < 1e-3 || v1 - v0 < 1e-3 {
         return;
     }
-    let c = s.p((u0 + u1) * 0.5, (y0 + y1) * 0.5, (v0 + v1) * 0.5);
-    b.obox(mat, c, s.d3() * ((u1 - u0) * 0.5), Vec3::Y * ((y1 - y0) * 0.5), s.n3() * ((v1 - v0) * 0.5), color, solid);
+    let p = |u: f32, y: f32, v: f32| s.p(u, y, v);
+    b.poly(mat, &[p(u0, y0, v0), p(u1, y0, v0), p(u1, y0, v1), p(u0, y0, v1)], Vec3::NEG_Y, scale(color, 0.6), Uv::World, true);
+    for (a, c, out) in [((u0, v0), (u1, v0), -s.n3()), ((u1, v0), (u1, v1), s.d3()), ((u1, v1), (u0, v1), s.n3()), ((u0, v1), (u0, v0), -s.d3())] {
+        b.poly(mat, &[p(a.0, y0, a.1), p(c.0, y0, c.1), p(c.0, y1, c.1), p(a.0, y1, a.1)], out, scale(color, 0.85), Uv::World, true);
+    }
+    b.collide(&[p(u0, y1, v0), p(u1, y1, v0), p(u1, y1, v1), p(u0, y1, v1)], Vec3::Y);
 }
 
 /// A thin wall from `a` to `c` (in the shell's frame: (along, in)) between
@@ -298,6 +336,66 @@ fn opening(b: &mut Builder, s: &Shell, strip: (f32, f32), (v0, v1): (f32, f32), 
     }
     partition(b, s, (Vec2::new(strip.1 + PARTITION * 0.5, v0), Vec2::new(strip.1 + PARTITION * 0.5, v1)), (y, y + RAIL), &[], (Mat::Plain, rail));
     partition(b, s, (Vec2::new(strip.0, v0 - PARTITION * 0.5), Vec2::new(strip.1 + PARTITION, v0 - PARTITION * 0.5)), (y, y + RAIL), &[], (Mat::Plain, rail));
+}
+
+/// A lamp of `fixture` hanging from the ceiling at `ceiling` over `at`
+/// (across), its long side along `along`, lighting `space`: its fitting
+/// drawn (what's lit up of it in [`Mat::Lamp`]) and its light put up (see
+/// [`super::lighting`]).
+fn hang(b: &mut Builder, at: Vec2, ceiling: f32, along: Vec2, fixture: Fixture, space: u32) {
+    b.lights.fitting = true;
+    let d = Vec3::new(along.x, 0.0, along.y).normalize_or(Vec3::X);
+    let n = Vec3::Y.cross(d);
+    let frame = srgb(0.8, 0.8, 0.78);
+    let (glow, half) = match fixture {
+        Fixture::Panel => {
+            b.obox(Mat::Plain, Vec3::new(at.x, ceiling - 0.02, at.y), d * 0.63, Vec3::Y * 0.02, n * 0.33, frame, false);
+            (ceiling - 0.041, (0.6, 0.3))
+        }
+        Fixture::Strip => {
+            b.obox(Mat::Plain, Vec3::new(at.x, ceiling - 0.03, at.y), d * 0.72, Vec3::Y * 0.03, n * 0.08, frame, false);
+            (ceiling - 0.061, (0.7, 0.05))
+        }
+        Fixture::Pendant => {
+            let low = ceiling - 0.6;
+            b.beam(Mat::Plain, Vec3::new(at.x, ceiling, at.y), Vec3::new(at.x, low + 0.2, at.y), 0.008, srgb(0.15, 0.15, 0.15), false);
+            b.obox(Mat::Plain, Vec3::new(at.x, low + 0.1, at.y), d * 0.18, Vec3::Y * 0.1, n * 0.18, srgb(0.55, 0.42, 0.3), false);
+            (low - 0.001, (0.15, 0.15))
+        }
+    };
+    let c = Vec3::new(at.x, glow, at.y);
+    let lit = [c - d * half.0 - n * half.1, c + d * half.0 - n * half.1, c + d * half.0 + n * half.1, c - d * half.0 + n * half.1];
+    let (color, power) = fixture.light();
+    b.poly(Mat::Lamp, &lit, Vec3::NEG_Y, LinearRgba::rgb(color[0], color[1], color[2]), Uv::World, false);
+    b.lights.lamp(Lamp { at: c - Vec3::Y * 0.05, color, power, space });
+    b.lights.fitting = false;
+}
+
+/// A space to light in `s`'s frame: `u` along the front, `v` in from it,
+/// from height `ys.0` to `ys.1`.
+fn space(b: &mut Builder, s: &Shell, u: (f32, f32), v: (f32, f32), ys: (f32, f32)) -> u32 {
+    b.lights.space(Space { o: s.o, d: s.d, n: s.n, u, v, y: ys, round: None })
+}
+
+/// Lamps of `fixture` on the ceiling (at `ceiling`) over the floor `u` × `v`
+/// (in `s`'s frame, inside its walls), about one each 20 m², in a grid,
+/// lighting `space`.
+#[allow(clippy::too_many_arguments)]
+fn light_room(b: &mut Builder, s: &Shell, (u0, u1): (f32, f32), (v0, v1): (f32, f32), ceiling: f32, fixture: Fixture, space: u32) {
+    let (w, d) = (u1 - u0, v1 - v0);
+    if w < 0.5 || d < 0.5 {
+        return;
+    }
+    let n = (w * d / 20.0).round().max(1.0);
+    let nx = (n * w / d).sqrt().round().clamp(1.0, n);
+    let nz = (n / nx).ceil();
+    let along = if w >= d { s.d } else { s.n };
+    for i in 0..nx as usize {
+        for j in 0..nz as usize {
+            let p = s.p(u0 + w * (i as f32 + 0.5) / nx, 0.0, v0 + d * (j as f32 + 0.5) / nz);
+            hang(b, Vec2::new(p.x, p.z), ceiling, along, fixture, space);
+        }
+    }
 }
 
 /// Build the shell into `b`.
@@ -550,7 +648,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             } else {
                 // (A box's underside is drawn darker: the ceiling as light
                 // as the walls.) In the stairs' strip, a landing.
-                block(b, s, u, (y - SLAB, y), v, s.finish.ceiling, scale(s.plaster, 1.5), true);
+                slab(b, s, u, (y - SLAB, y), v, s.finish.ceiling, scale(s.plaster, 1.5));
                 let floor = if hole.is_some() && u == strip { landing } else { (fm, fc) };
                 over(b, u, v, y + 0.005, floor);
             }
@@ -589,9 +687,11 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
     }
 
     // Rooms: off the far side of the corridor, front to back, each with a
-    // doorway onto it. (No stairs: a few, one through to the next.)
+    // doorway onto it. (No stairs: a few, one through to the next.) Each
+    // storey's, inside their walls, for the lamps.
     let width = s.w - THICK - corridor;
     let depth = s.dep - 2.0 * THICK;
+    let mut rooms_of: Vec<Vec<Rect>> = Vec::new();
     if width >= ROOM && !s.wide_door {
         for k in 0..s.storeys {
             let y0 = s.base + k as f32 * s.storey;
@@ -663,14 +763,48 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             let mut us = vec![corridor];
             us.extend(&across);
             us.push(s.w - THICK);
-            let rooms: Vec<((f32, f32), (f32, f32))> = us.windows(2).flat_map(|u| edges.windows(2).map(move |v| ((u[0], u[1]), (v[0], v[1])))).collect();
+            let rooms: Vec<Rect> = us.windows(2).flat_map(|u| edges.windows(2).map(move |v| ((u[0], u[1]), (v[0], v[1])))).collect();
             if let (Some(wet), true) = (s.finish.wet, rooms.len() >= 2) {
                 let (u, v) = rooms[(k * 3 + 1) % rooms.len()];
                 over(b, u, v, y0 + if k == 0 { 0.025 } else { 0.01 }, wet);
             }
+            rooms_of.push(rooms);
         }
     } else {
         made.rooms += s.storeys;
+    }
+    // The lamps (see [`super::lighting`]), storey by storey: a strip at the
+    // foot of each flight, more along the corridor every few metres, and in
+    // each room (or the one hall a storey with none), each lighting its own
+    // space, from wall to wall (the rooms' out to the facade, for their
+    // windows' linings).
+    let wall_u = strip.1 + PARTITION * 0.5;
+    let hall = if stairs.is_some() { corridor - PARTITION * 0.5 } else { 0.0 };
+    for k in 0..s.storeys {
+        let y0 = s.base + k as f32 * s.storey;
+        let (ys, ceiling) = ((y0, y0 + s.storey), y0 + s.storey - SLAB);
+        if let Some((v0, _)) = stairs {
+            let id = space(b, s, (0.0, wall_u), (0.0, s.dep), ys);
+            let at = s.p((strip.0 + strip.1) * 0.5, 0.0, (v0 - 0.7).max(THICK + 0.3));
+            hang(b, Vec2::new(at.x, at.z), ceiling, s.d, Fixture::Strip, id);
+            let id = space(b, s, (wall_u, hall), (0.0, s.dep), ys);
+            let n = ((s.dep - 2.0 * THICK) / 5.0).round().max(1.0) as usize;
+            for j in 0..n {
+                let at = s.p((wall_u + hall) * 0.5, 0.0, THICK + (s.dep - 2.0 * THICK) * (j as f32 + 0.5) / n as f32);
+                hang(b, Vec2::new(at.x, at.z), ceiling, s.n, Fixture::Strip, id);
+            }
+        }
+        let rooms = rooms_of.get(k).cloned().unwrap_or_else(|| vec![((hall.max(THICK), s.w - THICK), (THICK, s.dep - THICK))]);
+        for ((u0, u1), (v0, v1)) in rooms {
+            // (Out to the walls' middles between rooms, to the facade at
+            // the outside walls, to the corridor's wall on its side.)
+            let edge = |x: f32, inner: f32, outer: f32| if (x - inner).abs() < 0.01 { outer } else { x };
+            let (bu0, bu1) = (if (u0 - corridor).abs() < 0.01 { hall } else { u0 }, edge(u1, s.w - THICK, s.w));
+            let (bv0, bv1) = (edge(v0, THICK, 0.0), edge(v1, s.dep - THICK, s.dep));
+            let id = space(b, s, (bu0, bu1), (bv0, bv1), ys);
+            let inside = |a: f32, z: f32| (a + PARTITION * 0.5, z - PARTITION * 0.5);
+            light_room(b, s, inside(u0, u1), inside(v0, v1), ceiling, s.finish.lamps, id);
+        }
     }
     // Its ways about (see [`super::floorplan`]): storey by storey, the
     // flights from one to the next, the door, the roof.
@@ -1060,7 +1194,8 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
         for piece in pieces(&inside, hole) {
             flat(b, &piece, y - SLAB, Vec3::NEG_Y, s.finish.ceiling, ceiling_c, true);
             if !roof {
-                flat(b, &piece, y, Vec3::Y, Mat::Plain, scale(s.plaster, 1.5), true);
+                let top: Vec<Vec3> = piece.iter().map(|p| core.p(p.x, y, p.y)).collect();
+                b.collide(&top, Vec3::Y);
                 flat(b, &piece, y + 0.005, Vec3::Y, fm, fc, false);
             }
         }
@@ -1145,6 +1280,33 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
         }
     }
     made.rooms += walls.max(1) * s.storeys;
+    // The lamps (see [`super::lighting`]): each storey a ring of them round
+    // the core (out of it), strips in the core at the stairs' foot and
+    // along its corridor, all lighting one space, the floor inside the
+    // walls.
+    let reach = s.r - THICK / (std::f32::consts::PI / n as f32).cos();
+    let (lo, hi) = outer.iter().map(|p| local(*p)).fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
+    let ring = (std::f32::consts::PI * reach * reach / 28.0).round().clamp(4.0, 24.0) as usize;
+    for k in 0..s.storeys {
+        let y0 = s.base + k as f32 * s.storey;
+        let ceiling = y0 + s.storey - SLAB;
+        let id = b.lights.space(Space { o: core.o, d: core.d, n: core.n, u: (lo.x, hi.x), v: (lo.y, hi.y), y: (y0, y0 + s.storey), round: Some((s.c, reach)) });
+        for j in 0..ring {
+            let a = s.turn + std::f32::consts::TAU * (j as f32 + 0.5) / ring as f32;
+            let p = s.c + Vec2::from_angle(a) * reach * 0.62;
+            let q = local(p);
+            if hub.is_some_and(|(h0, h1)| q.cmpge(h0 - Vec2::splat(0.5)).all() && q.cmple(h1 + Vec2::splat(0.5)).all()) {
+                continue;
+            }
+            hang(b, p, ceiling, Vec2::from_angle(a + std::f32::consts::FRAC_PI_2), s.finish.lamps, id);
+        }
+        if let Some((v0, v1)) = stairs {
+            let foot = core.p(STAIR * 0.5, 0.0, (v0 - 0.6).max(0.4));
+            hang(b, Vec2::new(foot.x, foot.z), ceiling, core.d, Fixture::Strip, id);
+            let along = core.p(STAIR + PARTITION + CORRIDOR * 0.5, 0.0, (v0 + v1) * 0.5);
+            hang(b, Vec2::new(along.x, along.z), ceiling, core.n, Fixture::Strip, id);
+        }
+    }
     // Its ways about (see [`super::floorplan`]): the floor inside its walls
     // storey by storey, the core's flights, the door on the street.
     let world = |p: Vec2| {
@@ -1288,6 +1450,44 @@ mod tests {
         let at: Vec<f32> = (0..=tower.storeys).map(|k| k as f32 * tower.storey).collect();
         let (lost, of) = out_of_the_way(&nav, &mut world, &at, (Vec2::splat(-12.0), Vec2::splat(12.0)));
         assert!(lost.is_empty() && of > 1500, "round: {} of {of} places nowhere near a way: {:?}", lost.len(), &lost[..lost.len().min(8)]);
+    }
+
+    #[test]
+    fn every_room_corridor_and_flight_has_a_lamp_and_its_light_stays_in() {
+        use crate::procedural::lighting::{bake, from_rgb9e5};
+        // A small building, a wide one (its floors split across too), a
+        // warehouse (one hall a storey) and a round tower: every space has
+        // a lamp, hanging in it, under its ceiling; baked, the walls inside
+        // are lit and the facade isn't.
+        let warehouse = Shell { wide_door: true, finish: Finish::BARE, ..shell(2, true) };
+        let shells = [shell(3, true), Shell { w: 30.0, dep: 22.0, ..shell(3, true) }, warehouse];
+        for (k, s) in shells.iter().enumerate() {
+            let mut b = Builder::default();
+            build(&mut b, s, &mut Rng::new(3));
+            let rooms = b.lights.spaces.len();
+            assert!(rooms >= s.storeys * 2, "building {k}: {rooms} spaces");
+            for (j, space) in b.lights.spaces.iter().enumerate() {
+                let lamps: Vec<_> = b.lights.lamps.iter().filter(|l| l.space == j as u32).collect();
+                assert!(!lamps.is_empty(), "building {k}: space {j} has no lamp");
+                assert!(lamps.iter().all(|l| space.contains(l.at) && l.at.y > space.y.1 - 1.2), "building {k}: a lamp outside space {j}");
+            }
+            let baked = bake(&mut b).expect("baked");
+            let light = |m: Mat| -> Vec<f32> {
+                let buf = &b.bufs[m as usize];
+                let at = |uv: [f32; 2]| ((uv[1] * baked.height as f32) as usize) * baked.width as usize + (uv[0] * baked.width as f32) as usize;
+                buf.uv1.iter().map(|uv| from_rgb9e5(baked.texels[at(*uv)])[0]).collect()
+            };
+            let walls = light(s.finish.walls);
+            let facade: Vec<f32> = [Mat::FlatsCut, Mat::FlatsBlank, Mat::Flats].into_iter().flat_map(light).collect();
+            // (Some, under partitions, face the floor they stand on.)
+            let lit = walls.iter().filter(|l| **l > 20.0).count();
+            assert!(lit * 10 > walls.len() * 9, "building {k}: {} of {} of the walls inside dark", walls.len() - lit, walls.len());
+            assert!(!facade.is_empty() && facade.iter().all(|l| *l == 0.0), "building {k}: the facade lit");
+        }
+        let mut b = Builder::default();
+        build_round(&mut b, &round(3), &mut Rng::new(3));
+        assert_eq!(b.lights.spaces.len(), 3);
+        assert!(b.lights.lamps.len() >= 3 * 5);
     }
 
     /// The ground, as a city has it, and the shell on it.

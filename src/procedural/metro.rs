@@ -23,7 +23,7 @@ use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
 use super::city::{self, Counts, Kind, Lot, OFFICE, Y_MARK, Y_PARK, Y_PAVE, Y_ROAD, pick, strip_decal};
-use super::interior::{self, FLATS_GLASS, Finish, OFFICE_GLASS, Shell};
+use super::interior::{self, FLATS_GLASS, Finish, Fixture, OFFICE_GLASS, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, cone, ngon, rand, scale, srgb, tree, vary};
 use super::{NavGraph, World, finish, plural};
 use crate::maze::Rng;
@@ -512,7 +512,7 @@ fn spire(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts)
     let roof = srgb(0.5, 0.5, 0.52);
     let storeys = 48;
     let outside = Walls { mat: Mat::Office, color: glass, foot: 0.72, facade: Some(OFFICE) };
-    let offices = ((Mat::Carpet, srgb(0.4, 0.44, 0.5)), Finish { ceiling: Mat::Panels, ..Finish::PLAIN });
+    let offices = ((Mat::Carpet, srgb(0.4, 0.44, 0.5)), Finish { ceiling: Mat::Panels, lamps: Fixture::Panel, ..Finish::PLAIN });
     let s = shell_on((lo, hi), Vec2::Y, storeys, OFFICE.1, outside, Some(OFFICE_GLASS), roof, offices);
     city::go_in(b, &s, rng, counts);
     counts.buildings += 1;
@@ -586,7 +586,7 @@ fn market(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
 fn school(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts) {
     let (lo, hi) = (Vec2::new(442.0, 856.0), Vec2::new(534.0, 876.0));
     let outside = Walls { mat: Mat::Flats, color: srgb(0.86, 0.66, 0.5), foot: 0.8, facade: Some((3.2, 3.4)) };
-    let s = shell_on((lo, hi), Vec2::NEG_Y, 3, 3.4, outside, Some(FLATS_GLASS), srgb(0.5, 0.5, 0.52), ((Mat::Parquet, srgb(0.66, 0.52, 0.38)), Finish::PLAIN));
+    let s = shell_on((lo, hi), Vec2::NEG_Y, 3, 3.4, outside, Some(FLATS_GLASS), srgb(0.5, 0.5, 0.52), ((Mat::Parquet, srgb(0.66, 0.52, 0.38)), Finish { lamps: Fixture::Panel, ..Finish::PLAIN }));
     city::go_in(b, &s, rng, counts);
     counts.buildings += 1;
     taken.add(&[lo, hi]);
