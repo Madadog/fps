@@ -1,8 +1,9 @@
 //! Maze generator on tilings of regular polygons (2D) and honeycombs of
 //! polyhedra (3D), plus procedural worlds (floating islands, terrain,
-//! cities, a megastructure, a floating course, surf maps, and towers and a
-//! proving ground to test the physics on) and two hand-made ones (a valley
-//! with two bases, a city), explored in first or third person.
+//! cities, a megastructure, a floating course, surf maps, a staircase of
+//! blocks, and towers and a proving ground to test the physics on) and two
+//! hand-made ones (a valley with two bases, a city), explored in first or
+//! third person.
 
 mod bow;
 mod build;
@@ -1014,7 +1015,10 @@ impl CurrentWorld {
 
     /// Below this height the player has fallen off the world.
     pub fn fall_limit(&self) -> f32 {
-        self.bounds().0.y - 40.0
+        match &self.level {
+            Level::Procedural(w) if let Some(fall) = w.fall => fall,
+            _ => self.bounds().0.y - 40.0,
+        }
     }
 
     pub fn at_goal(&self, pos: Vec3, cell: Option<u32>) -> bool {

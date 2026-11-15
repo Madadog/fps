@@ -7,7 +7,7 @@ use bevy_egui::{EguiContexts, egui};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{BodyShape, DashMode, MoveMode, Player};
-use crate::procedural::{Barrier, CityLayout, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, TerrainStyle};
+use crate::procedural::{Barrier, BlockShape, CityLayout, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::DENSITY;
 use crate::enemies::{EnemySettings, Side, Species};
@@ -2248,6 +2248,33 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                  sleep?); dominoes to knock over; a slope with a block of each stuff and balls to roll; a bridge of \
                  planks on hinges; balls hanging on ropes. All but the heap stand asleep: \"Wake all\" on the \
                  Physics page sets them going.",
+            );
+            ui.end_row();
+        }
+        Kind::Staircase => {
+            let t = &mut s.stairs;
+            row(ui, "Pattern", |ui| combo(ui, "stair_pattern", &mut t.pattern, &StairPattern::ALL, StairPattern::name));
+            row(ui, "Blocks", |ui| {
+                ui.horizontal(|ui| {
+                    for k in BlockShape::ALL {
+                        ui.selectable_value(&mut t.shape, k, k.name());
+                    }
+                });
+            });
+            row(ui, "Block width", |ui| {
+                ui.add(egui::Slider::new(&mut t.width, 0.1..=100.0).suffix(" m").logarithmic(true));
+            });
+            row(ui, "Step height", |ui| {
+                ui.add(egui::Slider::new(&mut t.step, 0.05..=1.1).suffix(" m").text("1 m: each step a hop"));
+            });
+            row(ui, "Across", |ui| {
+                ui.add(egui::Slider::new(&mut t.across, 2..=200).text("blocks (fewer if too many triangles)").logarithmic(true));
+            });
+            ui.label("");
+            note(
+                ui,
+                "Blocks in the sky, from the lowest (the start) to the highest (the goal). Steps up to 0.3 m are walked \
+                 up, higher ones jumped. Off the edge is a fall back to the last block stood on.",
             );
             ui.end_row();
         }

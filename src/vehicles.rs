@@ -1946,7 +1946,7 @@ fn park(
 ) {
     let (Some(current), Some(assets)) = (current, assets) else { return };
     let Level::Procedural(w) = &current.level else { return };
-    if !current.settings.procedural.vehicles {
+    if !current.settings.procedural.vehicles || !w.park {
         return;
     }
     let start = w.nav.nodes[w.start as usize];

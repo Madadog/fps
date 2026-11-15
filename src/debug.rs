@@ -85,7 +85,7 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|staircase|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -95,7 +95,10 @@
 //!   towers: towers (how many), towerheight (m), brick (m), material
 //!   (crate|wood|stone|steel|rubber|ice|foam|mix), walls (0|1: walls and
 //!   pyramids too); proving ground: heap (crates), drop (m), rows (of the
-//!   pyramid), dominoes; vehicles (0|1: parked near the start)
+//!   pyramid), dominoes; staircase (or stairs): pattern (corner|pyramid|
+//!   bowl|spiral|zigzag|random terraces, by the start of the name), blocks
+//!   (square|hexagon|round), blockwidth (m), step (m), across (blocks);
+//!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
 //!   opens it), shadows / lampshadows (0|1), lights (the lamps in
@@ -153,7 +156,7 @@ use crate::gravity::Grip;
 use crate::javelin::Quiver;
 use crate::maze::Algorithm;
 use crate::player::{DashMode, HALF, MoveMode, Player, PlayerSet, RADIUS};
-use crate::procedural::{CityLayout, IslandLayout, IslandShape, Kind, PathStyle, TerrainStyle};
+use crate::procedural::{BlockShape, CityLayout, IslandLayout, IslandShape, Kind, PathStyle, StairPattern, TerrainStyle};
 use crate::physics::{PhysicsSettings, Stuff};
 use crate::pickups::Loot;
 use crate::spawn::{SpawnPage, SpawnSettings, Spawnable};
@@ -908,6 +911,7 @@ fn apply_preset(
             "megastructure" => Kind::Megastructure,
             "course" => Kind::Course,
             "surf" => Kind::Surf,
+            "staircase" | "stairs" => Kind::Staircase,
             "towers" => Kind::Towers,
             "proving" => Kind::Proving,
             _ => Kind::Islands,
@@ -926,10 +930,18 @@ fn apply_preset(
     if let Some(v) = shot.get("walls") {
         s.procedural.towers.walls = v == "1";
     }
+    if let Some(v) = shot.get("pattern") {
+        let found = StairPattern::ALL.into_iter().find(|p| p.name().to_lowercase().split(' ').any(|w| w.starts_with(&v.to_lowercase())));
+        s.procedural.stairs.pattern = found.unwrap_or_default();
+    }
+    if let Some(v) = shot.get("blocks") {
+        let found = BlockShape::ALL.into_iter().find(|k| k.name().to_lowercase().starts_with(&v.to_lowercase()));
+        s.procedural.stairs.shape = found.unwrap_or_default();
+    }
     let pick = |i: f32, n: usize| i as usize % n;
     let ps = &mut s.procedural;
     let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
-    let (towers, proving) = (&mut ps.towers, &mut ps.proving);
+    let (towers, proving, stairs) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs);
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
@@ -959,7 +971,12 @@ fn apply_preset(
             "under" => city.underpasses = v as u32,
             "tall" => city.height = v,
             "floors" => mega.floors = v as u32,
-            "across" => mega.across = v as u32,
+            "across" => {
+                mega.across = v as u32;
+                stairs.across = v as u32;
+            }
+            "blockwidth" => stairs.width = v,
+            "step" => stairs.step = v,
             "deep" => mega.deep = v as u32,
             "parkour" => mega.parkour = v,
             "towers" => towers.count = v as u32,
