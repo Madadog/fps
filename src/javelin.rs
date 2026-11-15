@@ -306,7 +306,7 @@ impl Strike<'_, '_> {
             if brain.wound(h.part, owner.damage * times, owner.by) && owner.by == Who::Player {
                 self.combat.kills += 1;
             }
-            brain.body.vel += dir * SHOVE;
+            brain.struck(a + dir * d, dir, owner.damage * times, dir * SHOVE);
             self.sfx.cry(brain.species, Cry::Hurt, brain.body.pos, 1.0);
             self.effects.impact(a + dir * d, -dir, dir, Struck::Creature(h.side), false);
         }

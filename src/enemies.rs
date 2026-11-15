@@ -109,8 +109,8 @@ pub const BLOW: f32 = 0.15;
 /// health, or anything at least the second: blasts, the rail gun, a
 /// shotgun up close, props and vehicles at speed tear a walker apart;
 /// pistol and machine gun fire, arrows (a head shot too), energy balls
-/// and blows leave it whole. Bombers, centipedes, flies and statues always
-/// come apart.
+/// and blows leave it whole. Bombers, centipedes, flies, spitters and
+/// statues always come apart.
 pub const GIBS: (f32, f32) = (0.5, 1.5);
 /// Surviving a blow of more than this share of its full health knocks it
 /// down.
@@ -1115,6 +1115,19 @@ pub struct Brain {
     /// long the ragdoll has yet to ease into its model (s).
     pub limp: bool,
     pub rising: f32,
+    /// How the last blow landed (see [`Brain::struck`]): for a ragdoll it
+    /// makes, or lands on.
+    pub landed: Option<Landed>,
+}
+
+/// How a blow landed on a creature: how it pushes a ragdoll
+/// ([`crate::ragdoll::Push`]), how much of that it's thrown already (added
+/// to how it's going), and how long ago (s).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Landed {
+    pub push: crate::ragdoll::Push,
+    pub added: Vec3,
+    pub age: f32,
 }
 
 impl Brain {
@@ -1191,6 +1204,7 @@ impl Brain {
             knocked: false,
             limp: false,
             rising: 0.0,
+            landed: None,
         };
         brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
@@ -1246,7 +1260,7 @@ impl Brain {
     /// Back on its feet at `pos` facing `yaw`, after lying limp: its way
     /// planned afresh, any blow it was winding up forgotten.
     pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
-        (self.limp, self.knocked, self.blow) = (false, false, None);
+        (self.limp, self.knocked, self.blow, self.landed) = (false, false, None, None);
         (self.body.pos, self.body.vel, self.body.yaw) = (pos, Vec3::ZERO, yaw);
         (self.up, self.falling) = (Vec3::Y, true);
         self.route.clear();
@@ -1284,7 +1298,7 @@ impl Brain {
             let ahead = (head - next).with_y(0.0).normalize_or(self.ahead);
             (self.ahead, self.body.yaw) = (ahead, (-ahead.x).atan2(-ahead.z));
         }
-        (self.limp, self.knocked, self.blow) = (false, false, None);
+        (self.limp, self.knocked, self.blow, self.landed) = (false, false, None, None);
         (self.up, self.falling, self.body.vel) = (Vec3::Y, true, Vec3::ZERO);
         self.route.clear();
         (self.replan, self.leaping) = (0.0, None);
@@ -1298,7 +1312,7 @@ impl Brain {
 
     /// Whether the blow that just killed it tears it apart (see [`GIBS`]).
     fn tears(&self) -> bool {
-        let always = matches!(self.species, Species::Bomber | Species::Centipede | Species::Fly | Species::Statue);
+        let always = matches!(self.species, Species::Bomber | Species::Centipede | Species::Fly | Species::Statue | Species::Spitter);
         always || (self.violence > 0.0 && self.recent.0 >= GIBS.0 * self.full) || self.recent.0 >= GIBS.1 * self.full
     }
 
@@ -1437,6 +1451,29 @@ impl Brain {
             return true;
         }
         false
+    }
+
+    /// The blow just taken (its `damage`) landed at `at` going along `dir`,
+    /// and threw it `kick` (m/s, added to how it's going): remembered for a
+    /// ragdoll it makes or lands on, which takes the kick (or, if none, a
+    /// push from the damage: [`crate::ragdoll::SHOT`]) at that point. Blows
+    /// at once (a shotgun's pellets) push together.
+    pub fn struck(&mut self, at: Vec3, dir: Vec3, damage: f32, kick: Vec3) {
+        use crate::ragdoll::{Push, SHOT};
+        self.body.launch(kick);
+        let dv = if kick != Vec3::ZERO { kick } else { dir.normalize_or_zero() * (damage * SHOT.0).min(SHOT.1) };
+        let (dv, added) = match self.landed {
+            Some(Landed { push: Push::At { dv: was, .. }, added, age }) if age <= 0.0 => (was + dv, added + kick),
+            _ => (dv, kick),
+        };
+        self.landed = Some(Landed { push: Push::At { at, dv }, added, age: 0.0 });
+    }
+
+    /// Caught by a blast at `at` reaching `radius` and throwing at `speed`
+    /// at its middle, which threw it `launch`.
+    pub fn blasted(&mut self, at: Vec3, radius: f32, speed: f32, launch: Vec3) {
+        self.body.launch(launch);
+        self.landed = Some(Landed { push: crate::ragdoll::Push::Blast { at, radius, speed }, added: launch, age: 0.0 });
     }
 
     /// Dead, its model going in `dying` seconds: torn apart or not as the
@@ -2185,6 +2222,16 @@ impl Brain {
         self.body.vel = Vec3::ZERO;
         self.body.launch(vel);
         self.body.vel = vel;
+    }
+
+    /// Thrown from the gravity gun's hold at `vel`: let go of so, the throw
+    /// (from how it was carried) landing on its middle (a ragdoll it makes
+    /// takes it there, the rest following through the joints).
+    pub fn thrown(&mut self, vel: Vec3) {
+        let carried = self.body.vel;
+        self.release(vel);
+        let push = crate::ragdoll::Push::At { at: self.body.pos, dv: vel - carried };
+        self.landed = Some(Landed { push, added: vel - carried, age: 0.0 });
     }
 
     /// Moved `by` to keep it out of others' way: a centipede only as far as
@@ -3887,6 +3934,8 @@ fn think(
         // (The gravity gun moves what it holds.)
         if (c.brain.held || c.brain.limp) && c.brain.alive() && !piloted {
             (c.saved, c.far, c.thought) = (0.0, false, true);
+            // (A hit's flash still fades.)
+            c.brain.hurt = (c.brain.hurt - dt).max(0.0);
             tf.translation = c.brain.body.pos;
             continue;
         }
@@ -4075,7 +4124,8 @@ fn attack(
     }
     // Those hit this frame: whom (and where, of a centipede), how hard, by
     // whom, and how they're thrown.
-    let mut hits: Vec<((Who, usize), f32, Entity, Vec3)> = Vec::new();
+    // (Shots: where along the way, for where they land.)
+    let mut hits: Vec<((Who, usize), f32, Entity, Vec3, Option<(Vec3, Vec3)>)> = Vec::new();
     let mut push = Vec3::ZERO;
     for (by, side, attack) in std::mem::take(&mut attacks.0) {
         let owner = |damage: f32| Owner { by: Who::Creature(by), side, damage };
@@ -4084,9 +4134,9 @@ fn attack(
                 if who == Who::Player {
                     push += shove;
                 }
-                hits.push(((who, 0), damage, by, shove * 3.0));
+                hits.push(((who, 0), damage, by, shove * 3.0, None));
             }
-            Attack::Ram { who, damage, throw } => hits.push(((who, 0), damage, by, throw)),
+            Attack::Ram { who, damage, throw } => hits.push(((who, 0), damage, by, throw, None)),
             Attack::Shot { from, dir, damage, weapon } => {
                 let (sound, pellets, spread) = match weapon {
                     Weapon::Shotgun => (Sound::ShotgunFire, SHOTGUN.4, SHOTGUN.2),
@@ -4106,11 +4156,11 @@ fn attack(
                     if weapon == Weapon::Rail {
                         let (end, through) = combat::shoot_through(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
                         effects.beam(from, end);
-                        hits.extend(through.into_iter().map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO)));
+                        hits.extend(through.into_iter().map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO, Some((from, dir)))));
                     } else {
                         let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
                         effects.tracer(from, end);
-                        hits.extend(hit.map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO)));
+                        hits.extend(hit.map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO, Some((from, dir)))));
                     }
                 }
             }
@@ -4164,7 +4214,7 @@ fn attack(
             }
         }
     }
-    for ((who, part), damage, by, throw) in hits {
+    for ((who, part), damage, by, throw, line) in hits {
         match who {
             Who::Player => {
                 combat.hurt(damage);
@@ -4180,10 +4230,14 @@ fn attack(
                 if let Ok((_, mut c)) = creatures.get_mut(e) {
                     let b = &mut c.brain;
                     b.wound(part, damage, Who::Creature(by));
-                    match throw.y > 0.0 {
-                        true => b.body.launch(throw),
-                        false => b.body.vel += throw,
-                    }
+                    // (Where it landed: along the shot nearest its middle,
+                    // or a blow at its middle.)
+                    let middle = b.body.pos;
+                    let (at, dir) = match line {
+                        Some((from, dir)) => (from + dir * dir.dot(middle - from).max(0.0), dir),
+                        None => (middle, throw.normalize_or_zero()),
+                    };
+                    b.struck(at, dir, damage, throw);
                     sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                 }
             }
@@ -6359,6 +6413,8 @@ mod tests {
                     crate::ragdoll::follow,
                     split_centipedes,
                     models::rig_new_creatures,
+                    // (The parts' bounds, as the renderer would find them.)
+                    bevy::camera::visibility::calculate_bounds,
                     models::animate_creatures,
                 )
                     .chain(),
@@ -6380,6 +6436,227 @@ mod tests {
 
     fn brain(app: &App, e: Entity) -> &Brain {
         &app.world().get::<Creature>(e).expect("the creature").brain
+    }
+
+    #[test]
+    fn a_creature_killed_standing_still_crumples() {
+        // Killed where it stood by a blow that pushes it nowhere: two
+        // seconds later it's down, its highest part (a walker's head) near
+        // the floor.
+        for species in [Species::Walker, Species::Brute, Species::Hopper, Species::Sheep, Species::Ghost] {
+            let ground = HALF + RADIUS;
+            let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+            // (Standing quite still first.)
+            app.world_mut().resource_mut::<EnemySettings>().speed[species as usize] = 0.0;
+            let e = put(&mut app, species, Vec3::new(0.0, ground, 0.0));
+            for _ in 0..60 {
+                app.update();
+            }
+            {
+                let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+                let full = c.brain.full;
+                c.brain.body.vel = Vec3::ZERO;
+                assert!(c.brain.wound(0, full, Who::Player));
+                assert!(!c.brain.gibbed);
+            }
+            let mut first = None;
+            for _ in 0..120 {
+                app.update();
+                let bodies = app.world().resource::<crate::ragdoll::Ragdolls>().bodies();
+                let physics = &app.world().resource::<Props>().physics;
+                let top = bodies.iter().flatten().filter_map(|b| physics.pose(*b)).map(|(p, _)| p.y).fold(f32::MIN, f32::max);
+                first = first.or(Some(top));
+            }
+            let bodies = app.world().resource::<crate::ragdoll::Ragdolls>().bodies();
+            assert_eq!(bodies.len(), 1, "{species:?}: no corpse");
+            let physics = &app.world().resource::<Props>().physics;
+            let top = bodies[0].iter().filter_map(|b| physics.pose(*b)).map(|(p, _)| p.y).fold(f32::MIN, f32::max);
+            eprintln!("{species:?}: highest part from {first:?} to {top}");
+            assert!(top < 0.5, "{species:?}: still standing, its highest part {top} m up");
+        }
+    }
+
+    /// A walker put down in `app` at the middle (the player 30 m off),
+    /// stood still a second.
+    fn still_walker(app: &mut App) -> Entity {
+        let ground = HALF + RADIUS;
+        app.world_mut().resource_mut::<EnemySettings>().speed[Species::Walker as usize] = 0.0;
+        let e = put(app, Species::Walker, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..60 {
+            app.update();
+        }
+        e
+    }
+
+    /// Each body of the first ragdoll in `app`: where it is, how fast it's
+    /// going and turning, how heavy it is.
+    fn ragdoll_bodies(app: &App) -> Vec<(Vec3, Vec3, Vec3, f32)> {
+        let r = app.world().resource::<crate::ragdoll::Ragdolls>();
+        let physics = &app.world().resource::<Props>().physics;
+        let (bodies, masses) = (r.bodies(), r.masses());
+        bodies[0]
+            .iter()
+            .zip(&masses[0])
+            .map(|(b, m)| {
+                let body = &physics.world.bodies[*b];
+                (body.translation(), body.linvel(), body.angvel(), *m)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_blow_that_lays_a_creature_down_lands_where_it_hit() {
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        let e = still_walker(&mut app);
+        // Struck in the head from the side, thrown 8 m/s.
+        let head = brain(&app, e).body.pos + Vec3::Y * 0.6;
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            c.brain.struck(head, Vec3::X, 20.0, Vec3::X * 8.0);
+            c.brain.knocked = true;
+        }
+        app.update();
+        assert!(brain(&app, e).limp);
+        let bodies = ragdoll_bodies(&app);
+        let total: f32 = bodies.iter().map(|b| b.3).sum();
+        let momentum: Vec3 = bodies.iter().map(|b| b.1 * b.3).sum();
+        // As much as the knock gave the whole of it (going as it was before:
+        // standing), the head's part going fastest, set turning; the feet
+        // not going yet.
+        assert!((momentum / total - Vec3::X * 8.0).length() < 0.8, "{}", momentum / total);
+        let nearest = bodies.iter().min_by(|a, b| a.0.distance(head).total_cmp(&b.0.distance(head))).unwrap();
+        let lowest = bodies.iter().min_by(|a, b| a.0.y.total_cmp(&b.0.y)).unwrap();
+        assert!(nearest.1.x > 8.0 && lowest.1.length() < 1.0, "head {} feet {}", nearest.1, lowest.1);
+        // A blast below to one side: the parts nearer it thrown harder.
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        let e = still_walker(&mut app);
+        let at = brain(&app, e).body.pos + Vec3::new(-1.5, -0.9, 0.0);
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            let push = crate::explosives::thrown(at, c.brain.body.pos) * 12.0 * crate::explosives::felt(1.75, 5.0);
+            c.brain.blasted(at, 5.0, 12.0, push);
+            c.brain.knocked = true;
+        }
+        app.update();
+        let bodies = ragdoll_bodies(&app);
+        let near = bodies.iter().min_by(|a, b| a.0.distance(at).total_cmp(&b.0.distance(at))).unwrap();
+        let far = bodies.iter().max_by(|a, b| a.0.distance(at).total_cmp(&b.0.distance(at))).unwrap();
+        assert!(near.1.length() > far.1.length() + 1.0, "near {} far {}", near.1, far.1);
+    }
+
+    #[test]
+    fn thrown_from_the_hold_the_throw_goes_into_its_middle() {
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        let e = still_walker(&mut app);
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            c.brain.held = true;
+            c.brain.body.vel = Vec3::Y * 0.5;
+            c.brain.thrown(Vec3::NEG_Z * 12.0);
+            c.brain.knocked = true;
+        }
+        app.update();
+        let bodies = ragdoll_bodies(&app);
+        let middle = brain(&app, e).body.pos;
+        let held = bodies.iter().min_by(|a, b| a.0.distance(middle).total_cmp(&b.0.distance(middle))).unwrap();
+        let lowest = bodies.iter().min_by(|a, b| a.0.y.total_cmp(&b.0.y)).unwrap();
+        assert!(held.1.z < -12.0 && lowest.1.z > -1.0, "held {} feet {}", held.1, lowest.1);
+    }
+
+    #[test]
+    fn ragdolls_come_apart_as_the_death_rule_says() {
+        let ground = HALF + RADIUS;
+        let debris = |app: &mut App| app.world_mut().query::<&crate::effects::Debris>().iter(app.world()).count();
+        // Limp, then killed by a tearing blow: in pieces from where it lies,
+        // no ragdoll left, no bodies.
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        let e = still_walker(&mut app);
+        let bodies_before = app.world().resource::<Props>().physics.world.bodies.len();
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+        for _ in 0..30 {
+            app.update();
+        }
+        assert!(brain(&app, e).limp);
+        let lying = brain(&app, e).body.pos;
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            c.brain.violent();
+            c.brain.wound(0, 1000.0, Who::Player);
+            assert!(c.brain.gibbed);
+        }
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().count(), 0);
+        assert!(app.world().resource::<Props>().physics.world.bodies.len() <= bodies_before + 1);
+        let mut q = app.world_mut().query::<(&crate::effects::Debris, &Transform)>();
+        let pieces: Vec<Vec3> = q.iter(app.world()).map(|(_, t)| t.translation).collect();
+        assert!(pieces.len() >= 8 && pieces.iter().all(|p| p.distance(lying) < 2.5), "{} pieces round {lying}: {pieces:?}", pieces.len());
+        // A corpse: a weak blast far off shoves it; a strong one near tears
+        // it apart. A pistol shot nudges the part it hits; the rail tears.
+        for (case, far) in [(0, true), (1, false), (2, true), (3, false)] {
+            let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+            let e = still_walker(&mut app);
+            let full = brain(&app, e).full;
+            app.world_mut().get_mut::<Creature>(e).unwrap().brain.wound(0, full, Who::Player);
+            for _ in 0..90 {
+                app.update();
+            }
+            assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().count(), 1);
+            let lying = ragdoll_bodies(&app);
+            let middle = lying.iter().map(|b| b.0).sum::<Vec3>() / lying.len() as f32;
+            let before = debris(&mut app);
+            {
+                let mut r = app.world_mut().resource_mut::<crate::ragdoll::Ragdolls>();
+                match case {
+                    0 => r.blast(middle + Vec3::new(-4.0, 0.2, 0.0), 5.0, 100.0, 12.0),
+                    1 => r.blast(middle + Vec3::new(-0.5, 0.2, 0.0), 5.0, 100.0, 12.0),
+                    _ => r.shot(middle + Vec3::new(-5.0, 0.15, 0.0), Vec3::X, 20.0, 25.0, case == 3),
+                }
+            }
+            app.update();
+            let left = app.world().resource::<crate::ragdoll::Ragdolls>().count();
+            if far {
+                let moved = ragdoll_bodies(&app);
+                let fastest = moved.iter().map(|b| b.1.x).fold(f32::MIN, f32::max);
+                assert!(left == 1 && fastest > 0.5, "case {case}: not pushed ({fastest})");
+            } else {
+                assert!(left == 0 && debris(&mut app) > before + 5, "case {case}: not torn apart");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ragdoll_wears_its_own_colours_and_flashes_when_hurt() {
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        let e = still_walker(&mut app);
+        // Knocked while flashing from a hit: its parts in their own colours.
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            c.brain.wound(0, 5.0, Who::Player);
+        }
+        app.update();
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+        app.update();
+        app.update();
+        let hurt = app.world().resource::<models::ModelAssets>().hurt.clone();
+        let materials = |app: &mut App| {
+            let pieces = app.world().resource::<crate::ragdoll::Ragdolls>().pieces_of(crate::ragdoll::Owner::Creature(e));
+            pieces.iter().filter_map(|(p, _)| app.world().get::<MeshMaterial3d<StandardMaterial>>(*p).map(|m| m.0.clone())).collect::<Vec<_>>()
+        };
+        assert!(brain(&app, e).limp);
+        assert!(!materials(&mut app).contains(&hurt), "flashing still");
+        // Hurt lying there: it flashes, then stops.
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.wound(0, 5.0, Who::Player);
+        app.update();
+        app.update();
+        assert!(materials(&mut app).contains(&hurt), "not flashing");
+        for _ in 0..20 {
+            app.update();
+        }
+        assert!(!materials(&mut app).contains(&hurt), "flashing on");
     }
 
     #[test]
@@ -6560,8 +6837,8 @@ mod tests {
         assert!(dies(walker, &[(130.0, true)]));
         assert!(dies(walker, &[(63.0, false), (63.0, true)]));
         assert!(!dies(walker, &[(80.0, false), (30.0, true)]));
-        // Bombers, flies and statues always come apart.
-        for species in [Species::Bomber, Species::Fly, Species::Statue] {
+        // Bombers, flies, spitters and statues always come apart.
+        for species in [Species::Bomber, Species::Fly, Species::Spitter, Species::Statue] {
             assert!(dies(species, &[(500.0, false)]), "{species:?}");
         }
         // Surviving a blow of more than three quarters of its health knocks

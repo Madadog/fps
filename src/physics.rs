@@ -1003,6 +1003,28 @@ impl Physics {
         }
     }
 
+    /// A ragdoll's part (or anything else) struck at `point` with `impulse`,
+    /// even before its first step (when it doesn't know how heavy it is yet).
+    pub fn strike(&mut self, body: RigidBodyHandle, point: Vec3, impulse: Vec3) {
+        let colliders = &self.world.colliders;
+        if let Some(b) = self.world.bodies.get_mut(body)
+            && b.is_dynamic()
+        {
+            if b.mass() <= 0.0 {
+                b.recompute_mass_properties_from_colliders(colliders);
+            }
+            b.apply_impulse_at_point(impulse, point, true);
+        }
+    }
+
+    /// The first ragdoll's part a ray from `from` along `dir` (of unit
+    /// length) meets within `reach`: how far along, and its body.
+    pub fn cast_limbs(&self, from: Vec3, dir: Vec3, reach: f32) -> Option<(f32, RigidBodyHandle)> {
+        let filter = QueryFilter::default().groups(groups(PROPS, LIMBS));
+        let (collider, t) = self.world.cast_ray(&Ray::new(from, dir), reach, true, filter)?;
+        Some((t, self.world.colliders.get(collider)?.parent()?))
+    }
+
     /// Knock it at `point` with `impulse`.
     pub fn kick(&mut self, body: RigidBodyHandle, point: Vec3, impulse: Vec3) {
         if let Some(b) = self.world.bodies.get_mut(body)

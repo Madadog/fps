@@ -571,7 +571,7 @@ pub(crate) struct ModelAssets {
     /// Eyes: always bright.
     glow: Handle<StandardMaterial>,
     /// Flashing after being shot.
-    hurt: Handle<StandardMaterial>,
+    pub(crate) hurt: Handle<StandardMaterial>,
     /// The weapons held in a fist, in the order of [`ARMS`]: frame, moving
     /// part, glow; and the flash at a muzzle.
     arms: Vec<[Handle<Mesh>; 3]>,
@@ -2212,6 +2212,13 @@ pub(crate) fn animate_creatures(
         // centipede as a chain of its segments, the rest joint by joint.
         let b = &mut c.brain;
         b.rising = (b.rising - dt).max(0.0);
+        // How the last blow landed, if lately: a ragdoll it makes starts
+        // going as it was before it, and takes it where it landed.
+        let landed = b.landed.filter(|l| l.age < LANDED);
+        if let Some(l) = &mut b.landed {
+            l.age += dt;
+        }
+        let before = b.body.vel - landed.map_or(Vec3::ZERO, |l| l.added);
         if std::mem::take(&mut b.knocked) && settings.ragdolls && !b.limp && b.alive() && rig.posed
             && let Some(limbs) = limbs_of(rig, b, &assets, &looks, &parts)
         {
@@ -2222,11 +2229,34 @@ pub(crate) fn animate_creatures(
                 _ => Build::Jointed,
             };
             let (mass, chain) = (crate::gravity::weight(b.species), b.species == Species::Centipede);
-            let lay = Lay { limbs, mass, vel: b.body.vel, build, owner: Some(Owner::Creature(entity)), rig: Some(rig.root), chain };
+            let push = landed.map(|l| l.push);
+            let lay = Lay { limbs, mass, vel: before, push, build, owner: Some(Owner::Creature(entity)), rig: Some(rig.root), chain, full: b.full };
             b.limp = crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay);
+            if b.limp {
+                // (The blow's taken; the model, hidden, back in its own
+                // colours, the hit's flash over.)
+                b.landed = None;
+                b.hurt = 0.0;
+                flash_model(rig, b, &assets, &mut parts, false);
+            }
         }
-        // Limp: the ragdoll's drawn instead (killed so, it's the corpse).
+        // Limp: the ragdoll's drawn instead (killed so, it's the corpse). A
+        // blow landing on it pushes it; hurt, it flashes.
         if b.limp {
+            use crate::ragdoll::Owner;
+            if let Some(l) = b.landed.filter(|l| l.age <= dt) {
+                ragdolls.shove(Owner::Creature(entity), l.push, &mut props.physics);
+                b.landed = None;
+            }
+            let flash = b.hurt > 0.0 && b.alive();
+            if flash != rig.flashing {
+                rig.flashing = flash;
+                for (piece, part) in ragdolls.pieces_of(Owner::Creature(entity)) {
+                    if !part.is_some_and(|p| glowing(rig, b.species, p)) {
+                        commands.entity(piece).try_insert(MeshMaterial3d(if flash { assets.hurt.clone() } else { skin(&assets, b) }));
+                    }
+                }
+            }
             rig.torn |= !b.alive();
             continue;
         }
@@ -2249,14 +2279,7 @@ pub(crate) fn animate_creatures(
         let hurt = (b.hurt / 0.18).clamp(0.0, 1.0);
         let flash = b.hurt > 0.0 && b.alive();
         if flash != rig.flashing {
-            rig.flashing = flash;
-            for (k, &part) in rig.parts.iter().enumerate() {
-                if let Ok((_, Some(mut material))) = parts.get_mut(part)
-                    && !glows(b.species, k)
-                {
-                    material.0 = if flash { assets.hurt.clone() } else { skin(&assets, b) };
-                }
-            }
+            flash_model(rig, b, &assets, &mut parts, flash);
         }
         let mut pose: Vec<Transform> = joints_of(b.species).iter().map(|(_, at)| Transform::from_translation(*at)).collect();
         let mut root = Transform::default();
@@ -2281,9 +2304,12 @@ pub(crate) fn animate_creatures(
             // (Not torn apart by what killed it: limp, as a corpse, if
             // there's room for one.)
             let limp = !rig.torn && !b.gibbed && {
-                let mass = crate::gravity::weight(b.species);
-                limbs_of(rig, b, &assets, &looks, &parts)
-                    .is_some_and(|limbs| crate::ragdoll::corpse(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, limbs, mass, b.body.vel))
+                let (mass, push, full) = (crate::gravity::weight(b.species), landed.map(|l| l.push), b.full);
+                limbs_of(rig, b, &assets, &looks, &parts).is_some_and(|limbs| {
+                    let build = crate::ragdoll::Build::Jointed;
+                    let lay = crate::ragdoll::Lay { limbs, mass, vel: before, push, build, owner: None, rig: None, chain: false, full };
+                    crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay)
+                })
             };
             if limp {
                 rig.torn = true;
@@ -2326,6 +2352,37 @@ pub(crate) fn animate_creatures(
 /// (radians, about each axis): as far as they do crawling round an edge.
 const CHAIN_BEND: f32 = 1.4;
 
+/// How long a blow's landing is remembered for a ragdoll it makes (s).
+const LANDED: f32 = 0.3;
+
+/// A creature's model's parts flashing from a hit (`flash`), or back in
+/// their own colours (all but those that glow).
+#[allow(clippy::type_complexity)]
+fn flash_model(
+    rig: &mut Rig,
+    b: &Brain,
+    assets: &ModelAssets,
+    parts: &mut Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
+    flash: bool,
+) {
+    rig.flashing = flash;
+    for (k, &part) in rig.parts.iter().enumerate() {
+        if let Ok((_, Some(mut material))) = parts.get_mut(part)
+            && !glows(b.species, k)
+        {
+            material.0 = if flash { assets.hurt.clone() } else { skin(assets, b) };
+        }
+    }
+}
+
+/// Whether `part` of a creature's model glows (its eyes and the like).
+fn glowing(rig: &Rig, species: Species, part: Entity) -> bool {
+    match species {
+        Species::Centipede => rig.segments.iter().any(|s| s.eyes == Some(part)),
+        _ => rig.parts.iter().position(|p| *p == part).is_some_and(|k| glows(species, k)),
+    }
+}
+
 /// How a model's part `k` of `species` hangs from its parent, limp: a
 /// walker's elbows and knees and a hopper's knees on hinges, bending only
 /// the way they do; a walker's shoulders swinging further and its neck
@@ -2359,7 +2416,8 @@ fn limbs_of(
     use crate::ragdoll::{Hang, Limb};
     let limb = |part: Entity, parent: Option<usize>, fixed: bool, hang: Hang, at: Option<Vec3>| -> Option<Limb> {
         let (global, mesh, bounds) = looks.get(part).ok()?;
-        let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(assets, b));
+        // (In its own colours, not flashing from a hit.)
+        let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).filter(|m| *m != assets.hurt).unwrap_or_else(|| skin(assets, b));
         let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
         let at = at.unwrap_or(global.translation());
         Some(Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed, hang, at, part: Some(part) })
@@ -3920,7 +3978,7 @@ fn animate_avatar(
                 Some(Limb { look, global: *global, centre, half, parent, fixed: k == walker::EYES, hang, at: global.translation(), part: Some(part) })
             })
             .collect();
-        let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel: p.vel, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false });
+        let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel: p.vel, push: None, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false, full: settings.health });
         p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
         p.knocked = false;
     }

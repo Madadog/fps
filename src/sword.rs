@@ -201,7 +201,7 @@ pub fn wield(
             // ground rather than plough along it.)
             let lift = Vec3::Y * (0.15 * (force.min(60.0) - 1.0) / 59.0);
             let throw = ((sweep * 0.6 + flat).normalize_or(flat) + lift).normalize_or(flat) * (THROW * force).min(THROW_LIMIT);
-            c.brain.body.vel += throw;
+            c.brain.struck(eye + dir * d, dir, settings.sword_damage * times, throw);
             sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
             sfx.at(if hammer { Sound::HammerHit } else { Sound::SwordHit }, eye + dir * d);
             effects.impact(eye + dir * d, -dir, sweep, Struck::Creature(h.side), false);

@@ -356,7 +356,7 @@ pub fn detonate(
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Props>,
-    mut sfx: ResMut<Sfx>,
+    (mut sfx, mut ragdolls): (ResMut<Sfx>, ResMut<crate::ragdoll::Ragdolls>),
     mut creatures: Query<(Entity, &mut Creature)>,
     mut rides: Query<&mut Ride>,
 ) {
@@ -389,6 +389,10 @@ pub fn detonate(
                 }
             }
         }
+        // Ragdolls lying about (see [`crate::ragdoll`]).
+        if !blast.splat {
+            ragdolls.blast(blast.at, blast.radius, blast.damage, blast.push);
+        }
         // Creatures (each segment of a centipede).
         let mut boxes = Vec::new();
         for (entity, c) in &creatures {
@@ -411,7 +415,7 @@ pub fn detonate(
                 thrown.push(entity);
                 // (Thrown hard while off its feet: limp.)
                 b.knocked |= !b.body.grounded && push.length() >= 8.0;
-                b.body.launch(push);
+                b.blasted(blast.at, blast.radius, blast.push, push);
                 sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
             }
         }

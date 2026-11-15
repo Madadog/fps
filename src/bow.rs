@@ -209,7 +209,7 @@ pub fn fly(
                 if c.brain.wound(h.part, owner.damage * times, owner.by) && mine {
                     combat.kills += 1;
                 }
-                c.brain.body.vel += dir * SHOVE;
+                c.brain.struck(a + dir * d, dir, owner.damage * times, dir * SHOVE);
                 sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
                 sfx.at(Sound::SwordHit, a + dir * d);
             }

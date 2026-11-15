@@ -400,7 +400,7 @@ pub fn fly(
                         if b.wound(h.part, owner.damage * times, owner.by) && owner.by == Who::Player {
                             combat.kills += 1;
                         }
-                        b.body.vel += dir * 2.0;
+                        b.struck(at, dir, owner.damage * times, dir * 2.0);
                         sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                     }
                     effects.impact(at, -dir, dir, Struck::Creature(h.side), false);

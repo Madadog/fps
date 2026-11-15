@@ -2225,7 +2225,7 @@ fn drive(
                     if c.brain.wound(h.part, damage, Who::Player) {
                         combat.kills += 1;
                     }
-                    c.brain.body.vel += throw;
+                    c.brain.struck(at, throw.normalize_or_zero(), damage, throw);
                     c.brain.knocked |= throw.length() >= crate::gravity::KNOCK_SPEED;
                     effects.impact(at, -throw.normalize_or_zero(), throw.normalize_or_zero(), Struck::Creature(h.side), false);
                     sfx.cry(c.brain.species, Cry::Hurt, at, 1.0);

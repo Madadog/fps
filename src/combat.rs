@@ -923,7 +923,7 @@ fn fire(
     mut world: ResMut<CollisionWorld>,
     mut cubes: ResMut<Props>,
     mut effects: ResMut<Effects>,
-    mut sfx: ResMut<Sfx>,
+    (mut sfx, mut ragdolls): (ResMut<Sfx>, ResMut<crate::ragdoll::Ragdolls>),
     mut creatures: Query<(Entity, &mut Creature)>,
     mut rng: Local<Option<Rng>>,
 ) {
@@ -985,6 +985,10 @@ fn fire(
         if hits.is_empty() && end.distance(eye) < RANGE - 1.0 {
             sfx.cue(Sound::Ricochet, Some(end), 1.0, 0.9 + 0.3 * (rng.next_u64() % 100) as f32 / 100.0);
         }
+        // (A ragdoll's part on its way nudged; a corpse torn apart by a
+        // violent shot.)
+        let violent = matches!(weapon, Weapon::Shotgun | Weapon::Rail);
+        ragdolls.shot(eye, dir, end.distance(eye), burst.damage, violent);
         for h in hits {
             let Who::Creature(entity) = h.who else { continue };
             let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
@@ -999,6 +1003,9 @@ fn fire(
             if c.brain.wound(h.part, burst.damage * times, Who::Player) {
                 combat.kills += 1;
             }
+            // (Where it landed: along the shot, nearest its middle.)
+            let middle = (h.a + h.b) * 0.5;
+            c.brain.struck(eye + dir * dir.dot(middle - eye).max(0.0), dir, burst.damage * times, Vec3::ZERO);
             if !cried.contains(&entity) {
                 cried.push(entity);
                 sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);

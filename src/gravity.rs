@@ -335,7 +335,7 @@ pub fn wield(
             g.strain = (behind / LET_GO).min(1.0);
             let torn = power.lets_go && behind > LET_GO;
             if throw {
-                c.brain.release(dir * (THROW * power.heft(mass)) + player.vel);
+                c.brain.thrown(dir * (THROW * power.heft(mass)) + player.vel);
                 // (Thrown hard, it goes limp.)
                 c.brain.knocked |= c.brain.body.vel.length() >= KNOCK_SPEED;
                 g.let_go();
@@ -468,7 +468,8 @@ pub fn wield(
         if b.wound(h.part, 6.0, Who::Player) {
             combat.kills += 1;
         }
-        b.body.launch(dir * SHOVE + Vec3::Y * 4.0);
+        // (Where the crosshair is on it.)
+        b.struck(eye + dir * d, dir, 6.0, dir * SHOVE + Vec3::Y * 4.0);
         // (Sent flying, it goes limp.)
         b.knocked |= b.body.vel.length() >= KNOCK_SPEED;
         effects.burst(Burst::Zap, eye + dir * d, -dir);
@@ -573,7 +574,7 @@ pub fn crush(
                     if b.wound(h.part, damage, Who::Player) {
                         combat.kills += 1;
                     }
-                    b.body.launch(towards * (closing * 0.5) + Vec3::Y * 2.0);
+                    b.struck(on_body, towards, damage, towards * (closing * 0.5) + Vec3::Y * 2.0);
                     // (Hit hard by it, and alive: knocked down.)
                     b.knocked |= closing >= KNOCK_SPEED;
                     effects.impact(on_cube, towards, towards, crate::effects::Struck::Creature(h.side), false);
