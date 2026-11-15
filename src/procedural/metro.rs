@@ -457,6 +457,7 @@ fn shell_on((lo, hi): (Vec2, Vec2), front: Vec2, storeys: usize, storey: f32, ou
         flat_roof: Some((Mat::Plain, roof)),
         door_side: 0,
         wide_door: false,
+        stairs: true,
     }
 }
 

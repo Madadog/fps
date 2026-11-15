@@ -322,6 +322,7 @@ fn base(b: &mut Builder, team: Team, rng: &mut Rng) -> usize {
         flat_roof: Some((Mat::Plain, scale(color, 0.8))),
         door_side: 0,
         wide_door: false,
+        stairs: true,
     };
     let made = interior::build(b, &hq, rng);
     // The flag, on a pole in the yard.

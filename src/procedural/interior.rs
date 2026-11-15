@@ -1,6 +1,9 @@
 //! Buildings that can be gone into: a rectangular shell of walls a storey
 //! high after storey, a door at the front, floors with rooms off a
 //! corridor, and stairs up through them all (to the roof, if it's flat).
+//! A shell may start above the ground ([`Shell::base`]): a stepped tower's
+//! upper tiers stand on the roof below, and a room on a roof (a plant room,
+//! a hut) is a one-storey shell with no stairs, gone into from the roof.
 //!
 //! Outside, a shell's sides have its facade's texture, storey by storey and
 //! bay by bay: with the window cut out of it (an opening, solid only round
@@ -92,6 +95,9 @@ pub struct Shell {
     /// one (a warehouse's) or a door.
     pub door_side: usize,
     pub wide_door: bool,
+    /// Stairs up through it (none in a room on a roof, gone into from the
+    /// roof itself).
+    pub stairs: bool,
 }
 
 /// What [`build`] made, for the count.
@@ -124,7 +130,7 @@ impl Shell {
     fn stairs(&self) -> Option<(f32, f32)> {
         let run = self.storey / PITCH;
         let flights = self.flights();
-        if flights == 0 || self.dep < 2.0 * THICK + run + 2.0 || self.w < 2.0 * THICK + STAIR + CORRIDOR + 1.0 {
+        if !self.stairs || flights == 0 || self.dep < 2.0 * THICK + run + 2.0 || self.w < 2.0 * THICK + STAIR + CORRIDOR + 1.0 {
             return None;
         }
         // Room to step on at the front, and off at the back.
@@ -548,9 +554,19 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             let columns = if width > 13.0 { ((width / rand(rng, 7.0, 10.0)).round() as usize).max(2) } else { 1 };
             for k in 1..columns {
                 let u = between(corridor + width * k as f32 / columns as f32, bay_w, corridor + ROOM * 0.8, s.w - THICK - ROOM * 0.8);
+                // (In front of the door, on the ground floor, it stops short
+                // of the wall: with no corridor, the middle's where the door
+                // is.)
+                let at_door = y0 <= s.base + 1e-3 && (u - door_at).abs() < door_w * 0.5 + 0.2;
                 for e in edges.windows(2) {
                     let clear = |v: f32| if v > THICK + 0.01 && v < s.dep - THICK - 0.01 { PARTITION * 0.5 } else { 0.0 };
-                    let (v0, v1) = (e[0] + clear(e[0]), e[1] - clear(e[1]));
+                    let (mut v0, mut v1) = (e[0] + clear(e[0]), e[1] - clear(e[1]));
+                    if at_door && s.door_side == 0 && e[0] <= THICK + 0.01 {
+                        v0 += 1.5;
+                    }
+                    if at_door && s.door_side == 2 && e[1] >= s.dep - THICK - 0.01 {
+                        v1 -= 1.5;
+                    }
                     let mid = (v1 - v0) * 0.5;
                     partition(b, s, (Vec2::new(u, v0), Vec2::new(u, v1)), (y0, ceiling), &[(mid - DOOR.0 * 0.5, mid + DOOR.0 * 0.5, DOOR.1)], s.plaster);
                 }
@@ -586,6 +602,7 @@ mod tests {
             flat_roof: roof.then_some((Mat::Plain, srgb(0.5, 0.5, 0.5))),
             door_side: 0,
             wide_door: false,
+            stairs: true,
         }
     }
 

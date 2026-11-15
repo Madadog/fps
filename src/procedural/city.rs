@@ -861,6 +861,7 @@ pub(super) fn shell(lot: Lot, storeys: usize, storey: f32, outside: Walls, glazi
         flat_roof: roof.map(|c| (Mat::Plain, c)),
         door_side: 0,
         wide_door: false,
+        stairs: true,
     }
 }
 
@@ -891,7 +892,7 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
             } else {
                 b.prism(&lot.corners(), 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
             }
-            rooftop(b, lot, h, roof, rng);
+            rooftop(b, lot, h, roof, inside, rng);
         }
         Kind::Stepped => {
             counts.towers += 1;
@@ -903,15 +904,20 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
                 let share = [0.5, 0.3, 0.2][t.min(2)] * if tiers == 2 { 1.25 } else { 1.0 };
                 let top = if t + 1 == tiers { h } else { floors(base + h * share, OFFICE.1) };
                 let step = lot.inset(t as f32 * lot.w.min(lot.dep) * 0.14);
-                if inside && t == 0 {
-                    let s = shell(step, (top / OFFICE.1).round() as usize, OFFICE.1, facade(Mat::Office, color, OFFICE), Some(OFFICE_GLASS), insides(kind, rng), Some(roof));
-                    go_in(b, &s, rng, counts);
+                if inside {
+                    // Each tier a shell of its own, the upper ones standing
+                    // on the roof below (its terrace round them, the stairs
+                    // below coming up onto it), each with its own door at
+                    // that level and stairs on up.
+                    let storeys = ((top - base) / OFFICE.1).round() as usize;
+                    let s = shell(step, storeys, OFFICE.1, facade(Mat::Office, color, OFFICE), Some(OFFICE_GLASS), insides(kind, rng), Some(roof));
+                    go_in(b, &Shell { base, ..s }, rng, counts);
                 } else {
                     b.prism(&step.corners(), base, top, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
                 }
                 base = top;
             }
-            rooftop(b, lot.inset((tiers - 1) as f32 * lot.w.min(lot.dep) * 0.14), h, roof, rng);
+            rooftop(b, lot.inset((tiers - 1) as f32 * lot.w.min(lot.dep) * 0.14), h, roof, inside, rng);
         }
         Kind::Round => {
             counts.towers += 1;
@@ -936,7 +942,7 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
             } else {
                 b.prism(&lot.corners(), 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
             }
-            rooftop(b, lot, h, roof, rng);
+            rooftop(b, lot, h, roof, inside, rng);
         }
         Kind::Flats => {
             let h = floors((tallest * 0.3).clamp(9.0, 36.0) * rand(rng, 0.6, 1.0), FLATS.1);
@@ -948,7 +954,10 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
                 b.prism(&lot.corners(), 0.0, h, facade(Mat::Flats, color, FLATS), Some((Mat::Plain, roof)), None, true);
             }
             let hut = lot.inset(lot.w.min(lot.dep) * 0.38);
-            b.prism(&hut.corners(), h, h + 2.6, Walls::plain(Mat::Plain, scale(color, 0.85)), Some((Mat::Plain, roof)), None, true);
+            match inside {
+                true => roof_room(b, hut, h, 3.0, scale(color, 0.85), roof, rng),
+                false => b.prism(&hut.corners(), h, h + 2.6, Walls::plain(Mat::Plain, scale(color, 0.85)), Some((Mat::Plain, roof)), None, true),
+            }
         }
         Kind::LBlock => {
             let h = floors((tallest * 0.3).clamp(9.0, 36.0) * rand(rng, 0.6, 1.0), FLATS.1);
@@ -1047,14 +1056,28 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
     }
 }
 
-/// Plant room and maybe an antenna on a flat roof.
-pub(super) fn rooftop(b: &mut Builder, lot: Lot, h: f32, roof: LinearRgba, rng: &mut Rng) {
+/// Plant room and maybe an antenna on a flat roof: with the building
+/// gone into (`inside`), a room to walk into from the roof and an antenna
+/// that's solid; else a box and a mast to look at.
+pub(super) fn rooftop(b: &mut Builder, lot: Lot, h: f32, roof: LinearRgba, inside: bool, rng: &mut Rng) {
     let room = lot.inset(lot.w.min(lot.dep) * 0.3);
-    b.prism(&room.corners(), h, h + 4.0, Walls::plain(Mat::Plain, scale(roof, 0.9)), Some((Mat::Plain, roof)), None, true);
+    match inside {
+        true => roof_room(b, room, h, 4.0, scale(roof, 0.9), roof, rng),
+        false => b.prism(&room.corners(), h, h + 4.0, Walls::plain(Mat::Plain, scale(roof, 0.9)), Some((Mat::Plain, roof)), None, true),
+    }
     if rng.chance(0.35) {
         let c = room.centre();
-        b.beam(Mat::Plain, at(c, h + 4.0), at(c, h + 4.0 + rand(rng, 6.0, 16.0)), 0.15, srgb(0.75, 0.75, 0.78), false);
+        b.beam(Mat::Plain, at(c, h + 4.0), at(c, h + 4.0 + rand(rng, 6.0, 16.0)), 0.15, srgb(0.75, 0.75, 0.78), inside);
     }
+}
+
+/// A room on a roof at `h`, on `lot`, `high` tall: one storey, gone into
+/// by a door in its front from the roof (no stairs), a ceiling inside and
+/// a flat roof over it.
+fn roof_room(b: &mut Builder, lot: Lot, h: f32, high: f32, color: LinearRgba, roof: LinearRgba, rng: &mut Rng) {
+    let inside = (srgb(0.84, 0.84, 0.82), (Mat::Plain, srgb(0.46, 0.46, 0.48)));
+    let s = shell(lot, 1, high, Walls::plain(Mat::Plain, color), None, inside, Some(roof));
+    interior::build(b, &Shell { base: h, stairs: false, ..s }, rng);
 }
 
 /// Pitched roof over a house's walls, ridge along its longer side.
@@ -1539,6 +1562,65 @@ fn clip(poly: &[Vec2], axis: usize, lo: f32, hi: f32) -> Vec<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collision::CollisionWorld;
+
+    /// `kind` built on a 40 m lot at the origin, gone into, from `seed`.
+    fn built(kind: Kind, seed: u64) -> (CollisionWorld, Lot) {
+        let lot = Lot { o: Vec2::ZERO, d: Vec2::X, n: Vec2::Y, w: 40.0, dep: 36.0 };
+        let mut b = Builder::default();
+        building(&mut b, kind, lot, 90.0, true, &mut Rng::new(seed), &mut Counts::default());
+        (CollisionWorld::new(b.collision, 2.0), lot)
+    }
+
+    /// Floors, ceilings and roofs met going straight down from high above
+    /// `at` (across) to the ground, top first.
+    fn levels(w: &mut CollisionWorld, at: Vec2) -> Vec<f32> {
+        let (mut y, mut found) = (400.0, Vec::new());
+        while let Some(h) = w.ray(Vec3::new(at.x, y, at.y), Vec3::new(at.x, -1.0, at.y)) {
+            let hit = y - (y + 1.0) * h.t;
+            found.push(hit);
+            y = hit - 0.3;
+            if y < 0.0 {
+                break;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_tier_of_a_stepped_tower_can_be_gone_into() {
+        // Down through it, a floor (or ceiling) at least every storey all
+        // the way to the ground: an upper tier left a solid block would be
+        // a gap as tall as the tier.
+        for seed in 0..4 {
+            let (mut w, lot) = built(Kind::Stepped, seed);
+            let found = levels(&mut w, lot.centre() + Vec2::new(1.0, 0.7));
+            assert!(found.len() > 10, "seed {seed}: {found:?}");
+            let gap = found.windows(2).map(|p| p[0] - p[1]).fold(0.0, f32::max);
+            assert!(gap < OFFICE.1 + 0.6, "seed {seed}: a gap of {gap} m: {found:?}");
+        }
+    }
+
+    #[test]
+    fn rooms_on_roofs_have_a_door_from_the_roof() {
+        // A tower's plant room and a block of flats' hut: in at the door
+        // from the roof in front of it, a ceiling over the inside.
+        for kind in [Kind::Tower, Kind::Flats] {
+            for seed in 0..3 {
+                let (mut w, lot) = built(kind, seed);
+                // The room's roof, then its floor (off the middle,
+                // clear of any antenna).
+                let found = levels(&mut w, lot.centre() + Vec2::new(1.0, 0.7));
+                let (roof, floor) = (found[0], found.get(1).copied().unwrap_or(0.0));
+                assert!(roof - floor > 2.5 && roof - floor < 4.5, "{kind:?} seed {seed}: no room under the roof: {found:?}");
+                // From the roof in front, through the door, to just inside.
+                let room = lot.inset(lot.w.min(lot.dep) * if kind == Kind::Tower { 0.3 } else { 0.38 });
+                let (front, inside) = (room.o + room.d * (room.w * 0.5) - room.n * 2.0, room.o + room.d * (room.w * 0.5) + room.n * 1.0);
+                let hit = w.ray(at(front, floor + 1.4), at(inside, floor + 1.4)).map(|h| (at(front, floor + 1.4).lerp(at(inside, floor + 1.4), h.t), h.normal));
+                assert!(hit.is_none(), "{kind:?} seed {seed}: the door's shut: {hit:?} from {front} to {inside} at {}", floor + 1.4);
+            }
+        }
+    }
 
     #[test]
     fn grade_separated_roads_have_decks_and_trenches() {
