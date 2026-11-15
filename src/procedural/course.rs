@@ -646,7 +646,8 @@ fn road(b: &mut Builder, laid: &[Sample], (thick, barrier): (f32, Barrier), (tar
         }
     }
     // The ends of each stretch of road (at the pads, and either side of a
-    // gap): closed off.
+    // gap): closed off, the barriers along it too (else their ends are open,
+    // and seen into from the pads).
     for (k, s) in laid.iter().enumerate() {
         let before = k == 0 || !laid[k - 1].road;
         let after = k + 1 == laid.len() || !laid[k + 1].road;
@@ -656,6 +657,13 @@ fn road(b: &mut Builder, laid: &[Sample], (thick, barrier): (f32, Barrier), (tar
         let (l, r, d) = (s.pos - s.right() * s.half, s.pos + s.right() * s.half, s.up() * thick);
         let out = if before { -s.forward() } else { s.forward() };
         b.poly(Mat::Plain, &[l, r, r - d, l - d], out, under, Uv::World, true);
+        if height > 0.0 {
+            let h = s.up() * height;
+            for (p, side) in [(l, -1.0f32), (r, 1.0)] {
+                let o = s.right() * (side * wall);
+                b.poly(Mat::Plain, &[p - d, p + o - d, p + o + h, p + h], out, scale(rail, 0.85), Uv::World, true);
+            }
+        }
     }
 }
 
@@ -714,6 +722,24 @@ mod tests {
             // Jumps are crossed by jumping.
             let gaps = w.nav.edges.iter().filter(|e| e.jumps).count();
             assert!(gaps >= jumps as usize / 2, "seed {seed}: {gaps} gaps ({})", w.details);
+        }
+    }
+
+    #[test]
+    fn the_barriers_are_closed_where_the_road_meets_the_start_pad() {
+        // Along the inside of each barrier (rails, or walls) from the pad
+        // towards the road: its end is in the way, not open.
+        for barrier in [Barrier::Rails, Barrier::Walls] {
+            let s = CourseSettings { barrier, ..CourseSettings::default() };
+            let w = generate(&s, 1).expect("course");
+            let mut world = crate::collision::CollisionWorld::new(w.collision.clone(), w.cell);
+            let half = s.width * 0.5;
+            for side in [-1.0f32, 1.0] {
+                let x = side * (half + 0.17);
+                let (from, to) = (Vec3::new(x, ALTITUDE + 0.5, 3.0), Vec3::new(x, ALTITUDE + 0.5, -3.0));
+                let hit = world.ray(from, to).map(|h| from.lerp(to, h.t));
+                assert!(hit.is_some_and(|p| p.z.abs() < 0.05), "{barrier:?} side {side}: the ray went to {hit:?}");
+            }
         }
     }
 

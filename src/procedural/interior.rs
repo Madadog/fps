@@ -17,8 +17,10 @@
 //! along the left-hand wall (seen from the front), walled off from the
 //! rooms: each flight starts at the strip's front end and comes up at its
 //! back end onto the floor above, a storey over the start of the next.
-//! Beside the strip runs the corridor, front to back; the rooms are off
-//! its other side, each with a doorway onto it.
+//! Their sides are closed (they're seen through the windows beside them),
+//! and the outside wall's inner face goes on up through each floor's
+//! thickness over them. Beside the strip runs the corridor, front to back;
+//! the rooms are off its other side, each with a doorway onto it.
 
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
@@ -417,6 +419,13 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                 b.poly(fm, &pts, Vec3::Y, fc, Uv::World, false);
             }
         }
+        // Over the stairs, where there's no slab, the outside wall's inner
+        // face goes on up through the floor's thickness (the slabs round the
+        // hole close its other sides).
+        if let (Some((v0, v1)), false) = (hole, roof) {
+            let band = [s.p(strip.0, y, v1), s.p(strip.0, y, v0), s.p(strip.0, y - SLAB, v0), s.p(strip.0, y - SLAB, v1)];
+            b.poly(Mat::Plain, &band, s.d3(), s.plaster, Uv::World, true);
+        }
         if roof {
             let (rm, rc) = s.flat_roof.unwrap_or((Mat::Plain, ceiling_c));
             let mut tops = Vec::new();
@@ -466,6 +475,13 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                 let (ya, yb) = (if j == 0 { y } else { rise(j as f32 - 1.0) }, rise(j as f32));
                 b.poly(Mat::Stone, &[s.p(strip.0, yb, va), s.p(strip.1, yb, va), s.p(strip.1, yb, vb), s.p(strip.0, yb, vb)], Vec3::Y, tread, Uv::World, false);
                 b.poly(Mat::Stone, &[s.p(strip.0, ya, va), s.p(strip.1, ya, va), s.p(strip.1, yb, va), s.p(strip.0, yb, va)], -s.n3(), scale(tread, 0.8), Uv::World, false);
+                // Its sides, down to the underside (seen through the
+                // windows beside them), a hair in from the walls either side.
+                let under_at = |v: f32| (y + s.storey * (v - v0) / (v1 - v0) - 0.3).max(y);
+                for (u, out) in [(strip.0 + 0.01, -s.d3()), (strip.1 - 0.01, s.d3())] {
+                    let side = [s.p(u, yb, va), s.p(u, yb, vb), s.p(u, under_at(vb), vb), s.p(u, under_at(va), va)];
+                    b.poly(Mat::Stone, &side, out, scale(tread, 0.7), Uv::World, false);
+                }
             }
             let (lo, hi) = (s.p(strip.0, y, v0), s.p(strip.1, y + s.storey, v1));
             let ramp = [lo, s.p(strip.1, y, v0), hi, s.p(strip.0, y + s.storey, v1)];
@@ -605,6 +621,53 @@ mod tests {
         // The roof is shut but over the stairs.
         let over = s.p(s.w * 0.7, 20.0, s.dep * 0.5);
         assert!(w.ray(over, over - Vec3::Y * 30.0).is_some_and(|h| (20.0 - 30.0 * h.t - 9.0).abs() < 0.05));
+    }
+
+    #[test]
+    fn the_stairs_and_the_wall_by_them_have_no_holes() {
+        // Drawn: the stairs' sides (seen through the windows beside them),
+        // and the outside wall's inner face up through each floor's
+        // thickness where the floor is open over the stairs.
+        let s = shell(3, true);
+        let mut b = Builder::default();
+        build(&mut b, &s, &mut Rng::new(5));
+        let drawn: Vec<[Vec3; 3]> = b
+            .bufs
+            .iter()
+            .flat_map(|buf| buf.indices.chunks(3).map(|t| [0, 1, 2].map(|i| Vec3::from_array(buf.positions[t[i] as usize]))).collect::<Vec<_>>())
+            .collect();
+        let crosses = |a: Vec3, c: Vec3| {
+            drawn.iter().any(|t| {
+                let (e1, e2, d) = (t[1] - t[0], t[2] - t[0], c - a);
+                let p = d.cross(e2);
+                let det = e1.dot(p);
+                if det.abs() < 1e-9 {
+                    return false;
+                }
+                let o = a - t[0];
+                let (u, q) = (o.dot(p) / det, o.cross(e1));
+                let (v, w) = (d.dot(q) / det, e2.dot(q) / det);
+                u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&w)
+            })
+        };
+        let (v0, v1) = s.stairs().expect("stairs");
+        for k in 0..s.flights() {
+            let y = k as f32 * s.storey;
+            for f in [0.2, 0.5, 0.8] {
+                let v = v0 + (v1 - v0) * f;
+                // Between the underside and the treads, on either side (just
+                // in from the walls either side, not through them).
+                let mid = y + s.storey * f - 0.1;
+                for (from, to) in [(THICK + 0.005, THICK + 0.1), (THICK + STAIR - 0.005, THICK + STAIR - 0.1)] {
+                    assert!(crosses(s.p(from, mid, v), s.p(to, mid, v)), "flight {k}: no side at {f} along (from u {from})");
+                }
+            }
+            // The wall's face over the stairs, in the floor above's thickness.
+            let band = y + s.storey - SLAB * 0.5;
+            if k + 1 < s.storeys {
+                assert!(crosses(s.p(THICK + 0.2, band, (v0 + v1) * 0.5), s.p(THICK - 0.05, band, (v0 + v1) * 0.5)), "floor {}: the wall's open over the stairs", k + 1);
+            }
+        }
     }
 
     #[test]
