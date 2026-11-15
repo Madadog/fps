@@ -58,6 +58,9 @@ const GENTLE: f32 = 2.5;
 /// A cube (or a vehicle) hurts what it hits going at least this fast
 /// into it (m/s).
 pub const CRUSH: f32 = 6.0;
+/// A creature thrown (or hit, by a prop or a vehicle) at least this fast
+/// (m/s) goes limp ([`crate::ragdoll`]).
+pub const KNOCK_SPEED: f32 = 6.0;
 
 pub struct GravityPlugin;
 
@@ -329,6 +332,8 @@ pub fn wield(
             let torn = power.lets_go && behind > LET_GO;
             if throw {
                 c.brain.release(dir * (THROW * power.heft(mass)) + player.vel);
+                // (Thrown hard, it goes limp.)
+                c.brain.knocked |= c.brain.body.vel.length() >= KNOCK_SPEED;
                 g.let_go();
                 g.cooldown = PERIOD;
                 combat.since_shot = 0.0;
@@ -453,6 +458,8 @@ pub fn wield(
             combat.kills += 1;
         }
         b.body.launch(dir * SHOVE + Vec3::Y * 4.0);
+        // (Sent flying, it goes limp.)
+        b.knocked |= b.body.vel.length() >= KNOCK_SPEED;
         effects.burst(Burst::Zap, eye + dir * d, -dir);
         return;
     }
@@ -554,6 +561,8 @@ pub fn crush(
                         combat.kills += 1;
                     }
                     b.body.launch(towards * (closing * 0.5) + Vec3::Y * 2.0);
+                    // (Hit hard by it, and alive: knocked down.)
+                    b.knocked |= closing >= KNOCK_SPEED;
                     effects.impact(on_cube, towards, towards, crate::effects::Struck::Creature(h.side), false);
                     sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                 }

@@ -1852,6 +1852,10 @@ fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool) {
         switch(ui, models);
         ui.label("3D models for the creatures and the weapons (M); off, pictures");
     });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.ragdolls);
+        ui.label("Ragdoll living creatures: knocked hard, they go limp, then get up");
+    });
     ui.add_space(4.0);
     egui::Grid::new("gibs").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         row(ui, "Pieces kept", |ui| {

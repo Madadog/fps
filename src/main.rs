@@ -363,6 +363,9 @@ pub struct PlayerSettings {
     /// How many pieces of what's been torn apart (gibs) are kept at once:
     /// more, and the oldest go (none: none are made).
     pub gibs: u32,
+    /// Creatures go limp (ragdolls) when knocked hard, then get up
+    /// ([`ragdoll`]); off, they don't (corpses still fall limp).
+    pub ragdolls: bool,
     /// Props break under shots, blasts, blows and hard knocks (crates,
     /// wood, ice and foam: [`physics::Stuff::strength`]).
     pub prop_damage: bool,
@@ -484,6 +487,7 @@ impl Default for PlayerSettings {
             flashlight_beam: 45.0,
             flashlight_shadows: true,
             gibs: 400,
+            ragdolls: true,
             prop_damage: true,
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,

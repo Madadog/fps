@@ -2083,12 +2083,12 @@ fn animate_creatures(
     game: Res<GameState>,
     camera: Query<(&Transform, &Projection), (With<MainCamera>, Without<RigRoot>, Without<Part>)>,
     assets: Option<Res<ModelAssets>>,
-    mut creatures: Query<(&Creature, &mut Rig)>,
+    mut creatures: Query<(Entity, &mut Creature, &mut Rig)>,
     mut roots: Query<&mut Transform, (With<RigRoot>, Without<Part>)>,
     mut parts: Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
     looks: Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
     mut gibs: ResMut<Gibs>,
-    (mut props, mut ragdolls): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>),
+    (mut props, mut ragdolls, settings): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, Res<PlayerSettings>),
 ) {
     let Some(assets) = assets else { return };
     // A part flung off, from where it is now, as fast as `vel` and tumbling.
@@ -2130,7 +2130,7 @@ fn animate_creatures(
     // A centipede that came apart loses the segments it lost: those killed
     // are flung off in pieces (with the models shown), the rest go on as
     // centipedes of their own (with models of their own).
-    for (c, mut rig) in &mut creatures {
+    for (_, c, mut rig) in &mut creatures {
         let keep = c.brain.segments.len();
         if rig.segments.len() > keep {
             for (k, segment) in rig.segments.drain(keep..).enumerate().map(|(j, s)| (keep + j, s)) {
@@ -2169,8 +2169,25 @@ fn animate_creatures(
     // What the main camera sees now (its frustum as it is after this
     // frame's moves, not last frame's).
     let frustum = camera.iter().next().map(|(tf, projection)| projection.compute_frustum(&GlobalTransform::from(*tf)));
-    for (c, mut rig) in &mut creatures {
+    for (entity, mut c, mut rig) in &mut creatures {
         let rig = &mut *rig;
+        // Knocked hard: limp, a ragdoll, if it may be (and there's room).
+        let b = &mut c.brain;
+        let limps = !matches!(b.species, Species::Centipede | Species::Fly | Species::Bomber | Species::Statue);
+        if std::mem::take(&mut b.knocked) && settings.ragdolls && limps && !b.limp && !b.held && b.alive() && rig.posed
+            && let Some(limbs) = limbs_of(rig, b, &assets, &looks, &parts)
+        {
+            let mass = crate::gravity::weight(b.species);
+            b.limp = crate::ragdoll::knock(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, limbs, mass, b.body.vel, entity);
+        }
+        // Limp: the ragdoll's drawn instead (killed so, it's the corpse).
+        if b.limp {
+            rig.torn |= !b.alive();
+            if let Ok(mut tf) = roots.get_mut(rig.root) {
+                tf.scale = Vec3::splat(1e-4);
+            }
+            continue;
+        }
         let b = &c.brain;
         // Out of sight, or far off between its thoughts: left as it is,
         // the time kept for when it's next posed.
@@ -2202,10 +2219,10 @@ fn animate_creatures(
         let mut pose: Vec<Transform> = joints_of(b.species).iter().map(|(_, at)| Transform::from_translation(*at)).collect();
         let mut root = Transform::default();
         match b.species {
-            Species::Walker => walker_pose(rig, c, dt, hurt, &mut root, &mut pose),
+            Species::Walker => walker_pose(rig, &c, dt, hurt, &mut root, &mut pose),
             Species::Ghost => ghost_pose(rig, b, hurt, &mut root, &mut pose),
             Species::Fly => fly_pose(rig, b, dt, hurt, &mut root, &mut pose),
-            Species::Brute => brute_pose(rig, c, dt, hurt, &mut root, &mut pose),
+            Species::Brute => brute_pose(rig, &c, dt, hurt, &mut root, &mut pose),
             Species::Bomber => bomber_pose(rig, b, dt, hurt, &mut root, &mut pose),
             Species::Spitter => spitter_pose(rig, b, hurt, &mut root, &mut pose),
             Species::Hopper => hopper_pose(rig, b, dt, hurt, &mut root, &mut pose),
@@ -2222,21 +2239,9 @@ fn animate_creatures(
             // (Not torn apart by what killed it: limp, as a corpse, if
             // there's room for one.)
             let limp = !rig.torn && !b.gibbed && {
-                let limbs: Vec<crate::ragdoll::Limb> = rig
-                    .parts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, &part)| {
-                        let (global, mesh, bounds) = looks.get(part).ok()?;
-                        let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(&assets, b));
-                        let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
-                        let parent = joints_of(b.species)[k].0;
-                        Some(crate::ragdoll::Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed: glows(b.species, k) })
-                    })
-                    .collect();
-                let whole = limbs.len() == rig.parts.len();
                 let mass = crate::gravity::weight(b.species);
-                whole && crate::ragdoll::corpse(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, limbs, mass, b.body.vel)
+                limbs_of(rig, b, &assets, &looks, &parts)
+                    .is_some_and(|limbs| crate::ragdoll::corpse(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, limbs, mass, b.body.vel))
             };
             if limp {
                 rig.torn = true;
@@ -2273,6 +2278,31 @@ fn animate_creatures(
             }
         }
     }
+}
+
+/// A creature's model's parts as a ragdoll takes them ([`crate::ragdoll`]):
+/// how each looks, where it's drawn, its mesh's bounds, what it hangs
+/// from. None if any part's missing.
+#[allow(clippy::type_complexity)]
+fn limbs_of(
+    rig: &Rig,
+    b: &Brain,
+    assets: &ModelAssets,
+    looks: &Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
+    parts: &Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
+) -> Option<Vec<crate::ragdoll::Limb>> {
+    let joints = joints_of(b.species);
+    rig.parts
+        .iter()
+        .enumerate()
+        .map(|(k, &part)| {
+            let (global, mesh, bounds) = looks.get(part).ok()?;
+            let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(assets, b));
+            let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
+            let parent = joints.get(k).and_then(|j| j.0);
+            Some(crate::ragdoll::Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed: glows(b.species, k) })
+        })
+        .collect()
 }
 
 /// Walking, reaching out when hunting, swinging after a hit, recoiling
@@ -4050,6 +4080,7 @@ mod tests {
         w.insert_resource(Gibs::default());
         w.insert_resource(crate::props::Props::default());
         w.insert_resource(crate::ragdoll::Ragdolls::default());
+        w.insert_resource(PlayerSettings::default());
         w.run_system_once(animate_creatures).expect("animate_creatures runs");
     }
 

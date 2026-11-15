@@ -360,7 +360,8 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
     };
     put(None, player, player.mode != MoveMode::Noclip && player.seat.is_none());
     for (e, c) in creatures.iter() {
-        if c.brain.alive() {
+        // (Limp, its capsule's no longer in the way: the ragdoll is.)
+        if c.brain.alive() && !c.brain.limp {
             put(Some(e), &c.brain.body, true);
         }
     }

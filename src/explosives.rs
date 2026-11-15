@@ -407,6 +407,8 @@ pub fn detonate(
             }
             if !thrown.contains(&entity) {
                 thrown.push(entity);
+                // (Thrown hard while off its feet: limp.)
+                b.knocked |= !b.body.grounded && push.length() >= 8.0;
                 b.body.launch(push);
                 sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
             }

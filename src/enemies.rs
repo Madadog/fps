@@ -1110,6 +1110,9 @@ pub struct Brain {
     /// knocked down, though it lives.
     pub gibbed: bool,
     pub knocked: bool,
+    /// Limp, a ragdoll ([`crate::ragdoll`]): it neither thinks nor moves
+    /// itself; its body goes where the ragdoll does.
+    pub limp: bool,
 }
 
 impl Brain {
@@ -1184,6 +1187,7 @@ impl Brain {
             violence: 0.0,
             gibbed: false,
             knocked: false,
+            limp: false,
         };
         brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
@@ -1234,6 +1238,16 @@ impl Brain {
     /// Dead and done showing it.
     pub fn gone(&self) -> bool {
         self.dead && self.dying <= 0.0
+    }
+
+    /// Back on its feet at `pos` facing `yaw`, after lying limp: its way
+    /// planned afresh, any blow it was winding up forgotten.
+    pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
+        (self.limp, self.knocked, self.blow) = (false, false, None);
+        (self.body.pos, self.body.vel, self.body.yaw) = (pos, Vec3::ZERO, yaw);
+        (self.up, self.falling) = (Vec3::Y, true);
+        self.route.clear();
+        (self.replan, self.leaping) = (0.0, None);
     }
 
     /// What's about to hurt it is violent (a blast, a rail, a shotgun, a
@@ -3827,7 +3841,7 @@ fn think(
         c.saved += dt;
         let piloted = possession.creature == Some(entity);
         // (The gravity gun moves what it holds.)
-        if c.brain.held && c.brain.alive() && !piloted {
+        if (c.brain.held || c.brain.limp) && c.brain.alive() && !piloted {
             (c.saved, c.far, c.thought) = (0.0, false, true);
             tf.translation = c.brain.body.pos;
             continue;
@@ -3887,7 +3901,7 @@ fn think(
 
     // Keep creatures from piling into each other or the player.
     let bodies: Vec<(Entity, Vec3)> =
-        creatures.iter().filter(|(_, c, _)| c.brain.alive()).map(|(id, c, _)| (id, c.brain.body.pos)).collect();
+        creatures.iter().filter(|(_, c, _)| c.brain.alive() && !c.brain.limp).map(|(id, c, _)| (id, c.brain.body.pos)).collect();
     let moves = keep_apart(&bodies.iter().map(|b| b.1).collect::<Vec<_>>(), player.pos);
     for ((id, _), m) in bodies.iter().zip(moves) {
         if m != Vec3::ZERO
