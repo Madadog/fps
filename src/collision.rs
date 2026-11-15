@@ -560,6 +560,11 @@ impl CollisionWorld {
         self.raycast(a, b).is_none()
     }
 
+    /// Nothing but glass between `a` and `b` (in sight, through windows).
+    pub fn clear_past_glass(&mut self, a: Vec3, b: Vec3) -> bool {
+        self.ray_past_glass(a, b).is_none()
+    }
+
     /// Is `p` inside something solid? Looks straight up: seeing the back of
     /// the first surface above means it's the top of whatever `p` is in.
     /// Needs surfaces wound to face open space.

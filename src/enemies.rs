@@ -46,6 +46,10 @@
 //! which walk about slowly and peck in flocks and take off when approached,
 //! to come down somewhere else. Shots hit them like anything else.
 //!
+//! Windows don't hide anyone: creatures see (and notice, and are watched)
+//! through unbroken glass. Those armed shoot or throw through it, breaking
+//! it; the rest go round by their usual way rather than at the glass.
+//!
 //! Those that walk stop short of a drop deeper than [`SAFE_DROP`], unless
 //! their way goes down it on purpose (off the edge of an island onto the
 //! next, down a shaft).
@@ -977,9 +981,12 @@ pub struct Brain {
     replan: f32,
     look: f32,
     /// Noticed what it's after at the last look (walkers and centipedes see
-    /// it, flies hear it), and whether it's in plain view.
+    /// it, flies hear it), and whether it's in plain view: seen, and with
+    /// nothing in the way, or only through glass (`glass`), so it can be
+    /// shot at but not gone straight at.
     aware: bool,
     sees: bool,
+    glass: bool,
     /// An ally on its way back to the player.
     following: bool,
     cooldown: f32,
@@ -1079,6 +1086,7 @@ impl Brain {
             look: rand(rng, 0.0, 0.2),
             aware: false,
             sees: false,
+            glass: false,
             following: false,
             cooldown: 0.0,
             hurt: 0.0,
@@ -1264,7 +1272,7 @@ impl Brain {
         self.route.clear();
         self.climb = 0.0;
         self.aware = false;
-        self.sees = false;
+        (self.sees, self.glass) = (false, false);
         self.focus = None;
         self.aim = None;
     }
@@ -1580,7 +1588,7 @@ impl Brain {
     }
 
     /// Sees `eye` (someone's head) from its own, ahead and to the sides;
-    /// walls block.
+    /// walls block, glass doesn't.
     pub fn can_see(&self, world: &mut CollisionWorld, eye: Vec3, range: f32) -> bool {
         let own = self.eye();
         let to = eye - own;
@@ -1594,7 +1602,13 @@ impl Brain {
         if dist > 2.5 && ahead.dot(side) < 0.26 {
             return false;
         }
-        world.clear(own, eye)
+        world.clear_past_glass(own, eye)
+    }
+
+    /// In plain view, with nothing between, not even glass: what it's after
+    /// can be gone straight at.
+    fn in_the_open(&self) -> bool {
+        self.sees && !self.glass
     }
 
     /// The one on the other side it notices (walkers and centipedes by
@@ -1657,13 +1671,16 @@ impl Brain {
             self.look = rand(rng, 0.15, 0.25);
             let noticed = self.notice(s, cfg);
             self.aware = noticed.is_some();
-            self.sees = false;
+            (self.sees, self.glass) = (false, false);
             if let Some(t) = noticed {
+                // (Seen through a window, it's in view, but not to be gone
+                // straight at.)
+                let (from, to) = if self.species == Species::Fly { (pos, t.pos) } else { (self.eye(), t.head) };
                 self.sees = match self.species {
-                    Species::Fly => s.world.clear(pos, t.pos),
-                    Species::Spitter => s.world.clear(self.eye(), t.head),
+                    Species::Fly | Species::Spitter => s.world.clear_past_glass(from, to),
                     _ => true,
                 };
+                self.glass = self.sees && !s.world.clear(from, to);
                 out.spotted = !self.hunting();
                 self.hunt(t.who);
             }
@@ -2090,7 +2107,7 @@ impl Brain {
         let kiting = self.species == Species::Ghost && hunting && self.sees && to.length() < KITE.1;
         let target = match quarry {
             Some(_) if kiting || (shooting && to.length() < STAND_OFF) => None,
-            Some(q) => self.chase(s, &q, self.sees, flat),
+            Some(q) => self.chase(s, &q, self.in_the_open(), flat),
             None if self.side == Side::Ally => self.keep_up(s),
             None => self.wander(s, rng),
         };
@@ -2560,7 +2577,7 @@ impl Brain {
                     Some(q) => {
                         let to = q.pos - pos;
                         let flat = Vec2::new(to.x, to.z).length();
-                        let run = self.sees && (CHARGE_FROM.0..CHARGE_FROM.1).contains(&flat) && to.y.abs() < 1.5;
+                        let run = self.in_the_open() && (CHARGE_FROM.0..CHARGE_FROM.1).contains(&flat) && to.y.abs() < 1.5;
                         if run && self.blow.is_none() && self.cooldown <= 0.0 && s.world.clear(pos, q.pos) {
                             self.act = Act::WindUp(WIND_UP);
                             None
@@ -2570,7 +2587,7 @@ impl Brain {
                                 self.body.yaw = (-to.x).atan2(-to.z);
                                 None
                             } else {
-                                self.chase(s, &q, self.sees, flat)
+                                self.chase(s, &q, self.in_the_open(), flat)
                             }
                         }
                     }
@@ -2600,11 +2617,11 @@ impl Brain {
         let goal = match quarry {
             Some(q) => {
                 let to = q.pos - pos;
-                if self.sees && to.length() < FUSE.0 {
+                if self.in_the_open() && to.length() < FUSE.0 {
                     self.act = Act::Fuse(FUSE.1);
                     out.sound = Some(Sound::Fuse);
                 }
-                self.chase(s, &q, self.sees, Vec2::new(to.x, to.z).length())
+                self.chase(s, &q, self.in_the_open(), Vec2::new(to.x, to.z).length())
             }
             None => self.idle_goal(s, rng),
         };
@@ -2622,7 +2639,7 @@ impl Brain {
         self.aim = None;
         let Some(q) = quarry.filter(|q| q.pos.distance(pos) < SPIT.0 && (self.sees || s.open_sky)) else {
             let goal = match quarry {
-                Some(q) => self.chase(s, &q, self.sees, Vec2::new(q.pos.x - pos.x, q.pos.z - pos.z).length()),
+                Some(q) => self.chase(s, &q, self.in_the_open(), Vec2::new(q.pos.x - pos.x, q.pos.z - pos.z).length()),
                 None => self.idle_goal(s, rng),
             };
             self.go(s.world, goal, speed, dt);
@@ -2707,9 +2724,9 @@ impl Brain {
                         let to = q.pos - pos;
                         let flat = Vec2::new(to.x, to.z).length();
                         // Within a leap, straight at it (where it will be).
-                        match flat < reach && (self.sees || s.open_sky) {
+                        match flat < reach && (self.in_the_open() || s.open_sky) {
                             true => Some(q.pos + q.vel * 0.4),
-                            false => self.chase(s, &q, self.sees, flat),
+                            false => self.chase(s, &q, self.in_the_open(), flat),
                         }
                     }
                     None => self.idle_goal(s, rng),
@@ -2730,7 +2747,7 @@ impl Brain {
         let head = self.eye();
         let watched = s.watch.is_some_and(|(eye, dir, cos)| {
             let to = head - eye;
-            to.length() < 90.0 && to.normalize_or(dir).dot(dir) > cos && (s.world.clear(eye, head) || s.world.clear(eye, pos))
+            to.length() < 90.0 && to.normalize_or(dir).dot(dir) > cos && (s.world.clear_past_glass(eye, head) || s.world.clear_past_glass(eye, pos))
         });
         if watched {
             // (It still falls, if there's nothing under it.)
@@ -2750,7 +2767,7 @@ impl Brain {
                     self.body.yaw = (-to.x).atan2(-to.z);
                     None
                 } else {
-                    self.chase(s, &q, self.sees, flat)
+                    self.chase(s, &q, self.in_the_open(), flat)
                 }
             }
             None => {
@@ -2931,7 +2948,8 @@ impl Brain {
                     _ => (RAIL.0, RAIL.1, RAIL.2),
                 };
                 let from = self.muzzle(q.pos);
-                if !driven && !world.clear(from, q.pos) {
+                // (Through glass, which the shot breaks.)
+                if !driven && !world.clear_past_glass(from, q.pos) {
                     return None;
                 }
                 let dir = wobble((q.pos - from).normalize_or(Vec3::NEG_Z), spread, rng);
@@ -2941,7 +2959,7 @@ impl Brain {
                 // At its feet, where it will be (driven, at the crosshair).
                 let from = self.muzzle(q.pos);
                 let at = if driven { q.pos } else { q.pos + q.vel * (0.7 * from.distance(q.pos) / ROCKET.2) - Vec3::Y * 0.6 };
-                if !driven && !world.clear(from, q.pos) {
+                if !driven && !world.clear_past_glass(from, q.pos) {
                     return None;
                 }
                 let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * ROCKET.2;
@@ -2965,7 +2983,7 @@ impl Brain {
                 // The ball going round nearest that way, at where it will be.
                 let from = energy::throw_from(self.species, self.body.pos, q.pos);
                 let at = q.pos + q.vel * (from.distance(q.pos) / BALL_SPEED);
-                if (!driven && !world.clear(from, q.pos)) || !self.reserve.take() {
+                if (!driven && !world.clear_past_glass(from, q.pos)) || !self.reserve.take() {
                     return None;
                 }
                 let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * BALL_SPEED;
@@ -3209,7 +3227,7 @@ impl Brain {
         b.up = up;
         (b.side, b.colour, b.health) = (self.side, self.colour, self.health);
         (b.mind, b.quarry, b.cell) = (self.mind, self.quarry, self.cell);
-        (b.aware, b.sees) = (self.aware, self.sees);
+        (b.aware, b.sees, b.glass) = (self.aware, self.sees, self.glass);
         b.segments = run.to_vec();
         b.trail = run[1..].iter().map(|s| (s.pos, s.up)).collect();
         if let Some(behind) = run.get(1) {
@@ -4582,6 +4600,98 @@ mod tests {
             brain.think(&mut senses, &cfg, &mut rng, DT);
         }
         assert!(brain.body.pos.distance(player.pos) > 5.5, "came up to {}", brain.body.pos.distance(player.pos));
+    }
+
+    /// The floor with a window across it: a pane 6 m wide and 3 m high
+    /// across x = 10.
+    fn window() -> CollisionWorld {
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let (a, b, c, d) = (at(-200.0, -200.0), at(200.0, -200.0), at(200.0, 200.0), at(-200.0, 200.0));
+        let pane = crate::procedural::Pane { centre: Vec3::new(10.0, 1.5, 0.0), along: Vec3::Z * 3.0, up: Vec3::Y * 1.5, normal: Vec3::X };
+        CollisionWorld::with_panes(vec![[a, c, b], [a, d, c]], vec![pane], 2.0)
+    }
+
+    #[test]
+    fn armed_creatures_shoot_through_windows() {
+        // The player 8 m one side of the window, an armed walker (or ghost)
+        // 8 m the other: it sees them through it, and shoots or throws
+        // whatever it carries; and what it sends off goes through the glass
+        // to them, breaking it (shots straight, the rest along their arcs,
+        // which may go over it).
+        let (current, _) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut player = Player::default();
+        player.pos = Vec3::new(2.0, HALF + RADIUS, 0.0);
+        let weapons = [Weapon::Gun, Weapon::Shotgun, Weapon::Smg, Weapon::Rail, Weapon::Rocket, Weapon::Grenade, Weapon::Javelin, Weapon::Bow, Weapon::Energy];
+        for weapon in weapons {
+            let mut world = window();
+            let mut rng = Rng::new(4);
+            let species = if weapon == Weapon::Energy { Species::Ghost } else { Species::Walker };
+            let mut brain = Brain::new(species, Vec3::new(18.0, HALF + RADIUS, 0.0), 1.0, &mut rng).with_weapon(weapon);
+            brain.body.yaw = FRAC_PI_2;
+            let mut attack = None;
+            for _ in 0..(4.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                if let Some(a) = brain.think(&mut senses, &cfg, &mut rng, DT).attack {
+                    attack = Some(a);
+                    break;
+                }
+            }
+            assert!(brain.sees && brain.glass, "{weapon:?}: sees {} glass {}", brain.sees, brain.glass);
+            assert!(!world.pane_broken(0), "{weapon:?}: broke the glass getting there");
+            // Where it goes: a line, or an arc falling so (sampled finely).
+            let (from, vel, fall) = match attack {
+                Some(Attack::Shot { from, dir, .. }) => (from, dir * 400.0, 0.0),
+                Some(Attack::Shell { kind: ShellKind::Rocket, from, vel, .. } | Attack::Ball { from, vel, .. }) => (from, vel, 0.0),
+                Some(Attack::Shell { kind: ShellKind::Grenade, from, vel, .. }) => (from, vel, explosives::GRENADE.1),
+                Some(Attack::Throw { throw, .. }) => (throw.origin, throw.vel, throw.gravity),
+                Some(Attack::Arrow { from, vel, .. }) => (from, vel, crate::bow::FALL),
+                other => panic!("{weapon:?}: {other:?}"),
+            };
+            // (As near as its spread lets it come, the machine gun's widest.)
+            let at = |t: f32| from + vel * t - Vec3::Y * (0.5 * fall * t * t);
+            let mut nearest = f32::INFINITY;
+            for k in 0..800 {
+                let (a, b) = (at(k as f32 * 0.0025), at((k + 1) as f32 * 0.0025));
+                let wall = world.ray_breaking(a, b, b - a);
+                let end = wall.map_or(b, |w| a.lerp(b, w.t));
+                nearest = nearest.min(closest_segments(a, end, player.pos, player.pos).0.distance(player.pos));
+                if wall.is_some() || end.x < player.pos.x - 1.0 {
+                    break;
+                }
+            }
+            // (An arc may go over the window instead.)
+            let broke = world.pane_broken(0);
+            assert!(nearest < 1.2 && (broke || fall > 0.0), "{weapon:?}: came within {nearest} m, broke the glass {broke}");
+        }
+    }
+
+    #[test]
+    fn melee_creatures_go_round_windows() {
+        // The player right behind the window: a walker on the other side sees
+        // them, but neither winds up a blow through the glass nor goes
+        // straight at it, and the glass stays whole.
+        let (current, _) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut player = Player::default();
+        player.pos = Vec3::new(9.4, HALF + RADIUS, 0.0);
+        let mut world = window();
+        let mut rng = Rng::new(4);
+        let mut brain = Brain::new(Species::Walker, Vec3::new(12.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        brain.body.yaw = FRAC_PI_2;
+        for _ in 0..(3.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            let out = brain.think(&mut senses, &cfg, &mut rng, DT);
+            assert!(!matches!(out.attack, Some(Attack::Melee { .. })) && brain.blow.is_none(), "a blow through the glass");
+        }
+        assert!(brain.hunting() && brain.sees && !brain.in_the_open(), "hunting {} sees {}", brain.hunting(), brain.sees);
+        assert!(!world.pane_broken(0));
+        // With the window broken, it's in the open: straight at them.
+        world.break_pane(0, Vec3::new(10.0, 1.5, 0.0), Vec3::NEG_X);
+        brain.look = 0.0;
+        let mut senses = Senses::new(&mut world, &current, &player, None);
+        brain.think(&mut senses, &cfg, &mut rng, DT);
+        assert!(brain.in_the_open());
     }
 
     #[test]
