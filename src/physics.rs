@@ -267,10 +267,10 @@ impl Stuff {
     /// root of its volume); none: it doesn't break.
     pub fn strength(self) -> Option<f32> {
         match self {
-            Stuff::Crate => Some(60.0),
-            Stuff::Wood => Some(80.0),
-            Stuff::Ice => Some(40.0),
-            Stuff::Foam => Some(25.0),
+            Stuff::Crate => Some(120.0),
+            Stuff::Wood => Some(160.0),
+            Stuff::Ice => Some(80.0),
+            Stuff::Foam => Some(50.0),
             Stuff::Stone | Stuff::Steel | Stuff::Rubber => None,
         }
     }

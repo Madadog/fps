@@ -772,16 +772,17 @@ mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let (mut w, made) = yard(&[Stuff::Crate, Stuff::Steel]);
         let (wood, steel) = (made[0], made[1]);
-        // Shotgun pellets (9 each): six don't break a metre's crate, seven do.
+        // Shotgun pellets (9 each): thirteen don't break a metre's crate,
+        // fourteen do.
         let shoot = |w: &mut World, e: Entity, n: usize| {
             for _ in 0..n {
                 w.resource_mut::<Props>().hits.push((e, Vec3::ZERO, Vec3::X, 9.0));
             }
             w.run_system_once(break_props).unwrap();
         };
-        shoot(&mut w, wood, 6);
+        shoot(&mut w, wood, 13);
         assert!(w.get_entity(wood).is_ok());
-        assert!((w.get::<Prop>(wood).unwrap().health - 6.0).abs() < 1e-4);
+        assert!((w.get::<Prop>(wood).unwrap().health - 3.0).abs() < 1e-4);
         shoot(&mut w, wood, 1);
         assert!(w.get_entity(wood).is_err(), "the crate didn't break");
         // Steel takes anything.
@@ -833,10 +834,10 @@ mod tests {
                 assert!(h.min_element() > 0.0);
             }
         }
-        // What breaks and how much it takes: a metre's crate 60, half the size
-        // 30; stone, steel and rubber never.
-        assert_eq!(Prop::toughness(Shape::Box(Vec3::ONE), Stuff::Crate), 60.0);
-        assert!((Prop::toughness(Shape::Box(Vec3::splat(0.5)), Stuff::Crate) - 30.0).abs() < 1e-4);
+        // What breaks and how much it takes: a metre's crate 120, half the
+        // size 60; stone, steel and rubber never.
+        assert_eq!(Prop::toughness(Shape::Box(Vec3::ONE), Stuff::Crate), 120.0);
+        assert!((Prop::toughness(Shape::Box(Vec3::splat(0.5)), Stuff::Crate) - 60.0).abs() < 1e-4);
         for stuff in [Stuff::Stone, Stuff::Steel, Stuff::Rubber] {
             assert!(Prop::toughness(Shape::Ball(0.5), stuff).is_infinite());
         }
