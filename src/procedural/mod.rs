@@ -1,8 +1,8 @@
 //! Procedural worlds: floating islands, terrain, cities, a megastructure, a
 //! floating course, surf maps, a staircase of blocks in the sky, pillars
-//! hanging over far-off ground, a mountain with a path round it, and two for
-//! testing the physics on (a field of towers, a proving ground:
-//! [`testbed`]); and the hand-made ones ([`presets`]).
+//! hanging over far-off ground, a mountain with a path round it, a floor of
+//! rolling waves, and two for testing the physics on (a field of towers, a
+//! proving ground: [`testbed`]); and the hand-made ones ([`presets`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph (and some, props to stand on it: [`World::build`]). The graph's nodes play the part a maze's cells do: the
@@ -27,6 +27,7 @@ mod surf;
 mod terrain;
 mod testbed;
 mod valley;
+mod waves;
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -45,6 +46,7 @@ pub use stairs::{BlockShape, StairPattern, StairSettings};
 pub use surf::SurfSettings;
 pub use terrain::{TerrainSettings, TerrainStyle};
 pub use testbed::{ProvingSettings, TowerSettings};
+pub use waves::{Floor, WaveSettings};
 
 use crate::build::MeshBuf;
 use crate::structures::Build;
@@ -62,13 +64,14 @@ pub enum Kind {
     Staircase,
     Columns,
     Mountain,
+    Waves,
     /// For testing the physics on.
     Towers,
     Proving,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Islands,
         Kind::Terrain,
         Kind::City,
@@ -78,6 +81,7 @@ impl Kind {
         Kind::Staircase,
         Kind::Columns,
         Kind::Mountain,
+        Kind::Waves,
         Kind::Towers,
         Kind::Proving,
     ];
@@ -93,6 +97,7 @@ impl Kind {
             Kind::Staircase => "Staircase",
             Kind::Columns => "Columns",
             Kind::Mountain => "Mountain",
+            Kind::Waves => "Waves",
             Kind::Towers => "Towers",
             Kind::Proving => "Proving ground",
         }
@@ -111,6 +116,7 @@ pub struct ProcSettings {
     pub stairs: StairSettings,
     pub columns: ColumnSettings,
     pub mountain: MountainSettings,
+    pub waves: WaveSettings,
     pub towers: TowerSettings,
     pub proving: ProvingSettings,
     /// Park a vehicle of each kind near the start, where there's room.
@@ -130,6 +136,7 @@ impl Default for ProcSettings {
             stairs: StairSettings::default(),
             columns: ColumnSettings::default(),
             mountain: MountainSettings::default(),
+            waves: WaveSettings::default(),
             towers: TowerSettings::default(),
             proving: ProvingSettings::default(),
             vehicles: true,
@@ -152,6 +159,7 @@ impl ProcSettings {
             Kind::Staircase => format!("Staircase ({})", self.stairs.pattern.name()),
             Kind::Columns => Kind::Columns.name().to_string(),
             Kind::Mountain => format!("Mountain ({:.0} m)", self.mountain.height),
+            Kind::Waves => Kind::Waves.name().to_string(),
             Kind::Towers | Kind::Proving => self.kind.name().to_string(),
         }
     }
@@ -565,6 +573,21 @@ pub struct World {
     /// How far it's to be seen, out to where the fog hides everything
     /// (none: by its size).
     pub sight: Option<f32>,
+    /// A floor that moves (its triangles the first of [`World::collision`]:
+    /// see [`crate::swell`]).
+    pub floor: Option<Floor>,
+}
+
+impl World {
+    /// Where nav node `k` is, on the ground as it is now (where a floor
+    /// moves, its height there now: the nodes are at its middle height).
+    pub fn floor_at(&self, k: u32) -> Vec3 {
+        let p = self.nav.nodes[k as usize];
+        match &self.floor {
+            Some(floor) => Vec3::new(p.x, floor.height_now(Vec2::new(p.x, p.z)), p.z),
+            None => p,
+        }
+    }
 }
 
 /// "1 bridge", "3 bridges".
@@ -621,6 +644,7 @@ fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary:
         park: true,
         fall: None,
         sight: None,
+        floor: None,
     }
 }
 
@@ -676,6 +700,7 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Staircase => stairs::generate(&s.stairs, seed),
         Kind::Columns => columns::generate(&s.columns, seed),
         Kind::Mountain => mountain::generate(&s.mountain, seed),
+        Kind::Waves => waves::generate(&s.waves, seed),
         Kind::Towers => testbed::towers(&s.towers, seed),
         Kind::Proving => testbed::proving(&s.proving, seed),
     }
@@ -729,6 +754,10 @@ mod tests {
         for (height, friendliness) in [(400.0, 1.0), (150.0, 0.0), (900.0, 0.5)] {
             let mountain = MountainSettings { height, friendliness, ..MountainSettings::default() };
             v.push((format!("mountain {height} {friendliness}"), ProcSettings { kind: Kind::Mountain, mountain, ..ProcSettings::default() }));
+        }
+        for (trains, dynamic) in [(3, true), (1, false), (6, true)] {
+            let waves = WaveSettings { trains, dynamic, extent: 120.0, ..WaveSettings::default() };
+            v.push((format!("waves {trains} {dynamic}"), ProcSettings { kind: Kind::Waves, waves, ..ProcSettings::default() }));
         }
         for heap in [60, 0] {
             let proving = ProvingSettings { heap, ..ProvingSettings::default() };

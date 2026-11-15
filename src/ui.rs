@@ -2342,6 +2342,37 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             );
             ui.end_row();
         }
+        Kind::Waves => {
+            let w = &mut s.waves;
+            row(ui, "Moving", |ui| {
+                ui.checkbox(&mut w.dynamic, "The waves run (off: the floor holds still as they are at the start)");
+            });
+            row(ui, "Height", |ui| {
+                ui.add(egui::Slider::new(&mut w.amplitude, 0.0..=10.0).suffix(" m").text("the biggest, middle to crest"));
+            });
+            row(ui, "Length", |ui| {
+                ui.add(egui::Slider::new(&mut w.wavelength, 5.0..=200.0).suffix(" m").logarithmic(true).text("crest to crest"));
+            });
+            row(ui, "Speed", |ui| {
+                ui.add(egui::Slider::new(&mut w.speed, 0.0..=20.0).suffix(" m/s"));
+            });
+            row(ui, "Trains", |ui| {
+                ui.add(egui::Slider::new(&mut w.trains, 1..=6).text("of waves, each its own way"));
+            });
+            row(ui, "Size", |ui| {
+                ui.add(egui::Slider::new(&mut w.extent, 20.0..=2000.0).suffix(" m").logarithmic(true));
+            });
+            row(ui, "Grid", |ui| {
+                ui.add(egui::Slider::new(&mut w.cell, 1.0..=8.0).suffix(" m").text("between points (coarser on a big floor)"));
+            });
+            ui.label("");
+            note(
+                ui,
+                "A floor of solid ground rolling with waves: walk, drive and spawn props on it and ride them. Pausing (K) \
+                 holds them still. Off the edge is a fall.",
+            );
+            ui.end_row();
+        }
         Kind::Surf => {
             let f = &mut s.surf;
             row(ui, "Stages", |ui| {

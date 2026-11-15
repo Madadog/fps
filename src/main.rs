@@ -40,6 +40,7 @@ mod shadows;
 mod sky;
 mod spawn;
 mod structures;
+mod swell;
 mod sword;
 mod textures;
 mod thumbs;
@@ -817,7 +818,7 @@ impl CurrentWorld {
                     Dim::Three => c,
                 }
             }
-            Level::Procedural(w) => w.nav.nodes[cell as usize] + Vec3::Y * STAND,
+            Level::Procedural(w) => w.floor_at(cell) + Vec3::Y * STAND,
         }
     }
 
@@ -948,7 +949,7 @@ impl CurrentWorld {
     pub fn cell_floor(&self, cell: u32) -> Vec3 {
         match &self.level {
             Level::Maze { maze, .. } => maze.geo.cells[cell as usize].center,
-            Level::Procedural(w) => w.nav.nodes[cell as usize],
+            Level::Procedural(w) => w.floor_at(cell),
         }
     }
 
@@ -1333,6 +1334,13 @@ pub(crate) fn regenerate(
                 commands.entity(e).insert(bevy::pbr::Lightmap { image: image.clone(), uv_rect, bicubic_sampling: false });
             }
         }
+    }
+    // A floor that moves: drawn on its own (see `swell`).
+    if let Level::Procedural(w) = &level
+        && let Some(floor) = &w.floor
+    {
+        let look = assets.procedural[procedural::Mat::Plain as usize].clone();
+        commands.spawn((MazeEntity, swell::FloorMesh, Mesh3d(meshes.add(swell::floor_mesh(floor, 0.0))), MeshMaterial3d(look)));
     }
     let mut collision = CollisionWorld::with_panes(collision, panes, cell);
     if let Level::Procedural(w) = &level {
