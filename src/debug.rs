@@ -74,7 +74,8 @@
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
 //!   opens it), shadows / lampshadows (0|1), dash (off, or on going
 //!   lookkeys|facing|look|keys), ragdolls (0|1: creatures and the player
-//!   knocked hard go limp), view
+//!   knocked hard go limp), hitboxes / nav (0|1: drawn over the world, see
+//!   `crate::overlay`), view
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
@@ -282,6 +283,12 @@ fn apply_preset(
     }
     if let Some(v) = shot.get("ragdolls") {
         player_settings.ragdolls = v != "0";
+    }
+    if let Some(v) = shot.get("hitboxes") {
+        player_settings.show_hitboxes = v == "1";
+    }
+    if let Some(v) = shot.get("nav") {
+        player_settings.show_nav = v == "1";
     }
     if let Some(v) = shot.get("dash") {
         // (A mode turns it on, going that way; off turns it off.)

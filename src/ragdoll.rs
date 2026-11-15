@@ -244,6 +244,26 @@ impl Ragdolls {
         }
     }
 
+    /// Every ragdoll's parts as the physics has them: where each is, turned
+    /// how, how big (half each way), and whether it's a ball (as big round
+    /// as its half's x).
+    pub fn shapes(&self, physics: &Physics) -> Vec<(Vec3, Quat, Vec3, bool)> {
+        let mut out = Vec::new();
+        for &b in self.corpses.iter().flat_map(|c| &c.bodies) {
+            let Some(body) = physics.world.bodies.get(b) else { continue };
+            for &h in body.colliders() {
+                let Some(c) = physics.world.colliders.get(h) else { continue };
+                let (pos, rot) = (c.translation(), c.rotation());
+                if let Some(cuboid) = c.shape().as_cuboid() {
+                    out.push((pos, rot, cuboid.half_extents, false));
+                } else if let Some(ball) = c.shape().as_ball() {
+                    out.push((pos, rot, Vec3::splat(ball.radius), true));
+                }
+            }
+        }
+        out
+    }
+
     /// The pieces of whoever's lying limp as `owner`, and the model's part
     /// each stands in for.
     pub fn pieces_of(&self, owner: Owner) -> Vec<(Entity, Option<Entity>)> {

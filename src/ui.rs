@@ -1856,6 +1856,14 @@ fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool) {
         switch(ui, &mut p.ragdolls);
         ui.label("Ragdoll living creatures: knocked hard, they go limp, then get up");
     });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.show_hitboxes);
+        ui.label("Show hitboxes: creatures, the player, vehicles, props and ragdolls (nearby)");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.show_nav);
+        ui.label("Show the nav: the ways creatures find (jumps orange, drops purple) and their routes");
+    });
     ui.add_space(4.0);
     egui::Grid::new("gibs").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         row(ui, "Pieces kept", |ui| {

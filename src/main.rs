@@ -21,6 +21,7 @@ mod javelin;
 mod maze;
 mod mesher;
 mod models;
+mod overlay;
 mod physics;
 mod pickups;
 mod player;
@@ -88,6 +89,7 @@ fn main() {
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
         .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin, ragdoll::RagdollPlugin))
+        .add_plugins(overlay::OverlayPlugin)
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -366,6 +368,9 @@ pub struct PlayerSettings {
     /// Creatures go limp (ragdolls) when knocked hard, then get up
     /// ([`ragdoll`]); off, they don't (corpses still fall limp).
     pub ragdolls: bool,
+    /// Drawn over the world: hitboxes, and the nav ([`overlay`]).
+    pub show_hitboxes: bool,
+    pub show_nav: bool,
     /// Props break under shots, blasts, blows and hard knocks (crates,
     /// wood, ice and foam: [`physics::Stuff::strength`]).
     pub prop_damage: bool,
@@ -488,6 +493,8 @@ impl Default for PlayerSettings {
             flashlight_shadows: true,
             gibs: 400,
             ragdolls: true,
+            show_hitboxes: false,
+            show_nav: false,
             prop_damage: true,
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,

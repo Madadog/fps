@@ -1741,6 +1741,18 @@ impl Brain {
         along > 0.0 && (to - dir * along).length_squared() <= r * r
     }
 
+    /// Where its head is, as a shot through it counts (its middle and how
+    /// big round it is; none for those without, a turtle's in its shell).
+    pub fn head_sphere(&self) -> Option<(Vec3, f32)> {
+        let (at, r) = self.species.head().filter(|_| !matches!(self.act, Act::Shell(_)) && self.species != Species::Centipede)?;
+        Some((self.body.pos + Quat::from_rotation_y(self.body.yaw) * at, r))
+    }
+
+    /// The points it's on its way through (its route).
+    pub fn route(&self) -> &[Vec3] {
+        &self.route
+    }
+
     /// How much more a hit does for being a headshot (`times` as much), as
     /// [`Brain::headshot`] has it.
     pub fn head_hit(&self, part: usize, from: Vec3, dir: Vec3, times: f32) -> f32 {
