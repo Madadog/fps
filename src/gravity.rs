@@ -549,6 +549,7 @@ pub fn crush(
                 Who::Creature(entity) => {
                     let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
                     let b = &mut c.brain;
+                    b.violent();
                     if b.wound(h.part, damage, Who::Player) {
                         combat.kills += 1;
                     }

@@ -20,7 +20,9 @@
 //! their heads and legs, sheep put their heads down to graze, pigeons step
 //! along bobbing their heads, bend right down to peck at the ground, and
 //! flap. Winding up a blow, they draw back (arms over the head,
-//! fists raised, rearing up). Shot, they flash; killed, they fly apart:
+//! fists raised, rearing up). Shot, they flash; killed by a blow that
+//! doesn't tear them apart ([`crate::enemies::GIBS`]), they fall limp, a
+//! ragdoll ([`crate::ragdoll`]); else they fly apart:
 //! each part a piece flung off, bouncing off what it hits
 //! ([`crate::effects::Debris`]); a bomber's ball, a turtle's shell and a
 //! centipede's segments broken into chunks ([`Shape::shatter`]). Javelins
@@ -2086,6 +2088,7 @@ fn animate_creatures(
     mut parts: Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
     looks: Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
     mut gibs: ResMut<Gibs>,
+    (mut props, mut ragdolls): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>),
 ) {
     let Some(assets) = assets else { return };
     // A part flung off, from where it is now, as fast as `vel` and tumbling.
@@ -2216,6 +2219,28 @@ fn animate_creatures(
             // Killed: each part flung off from where it was (outwards and up,
             // tumbling, on with how it was going; a bomber's in its own blast,
             // harder), the model gone.
+            // (Not torn apart by what killed it: limp, as a corpse, if
+            // there's room for one.)
+            let limp = !rig.torn && !b.gibbed && {
+                let limbs: Vec<crate::ragdoll::Limb> = rig
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, &part)| {
+                        let (global, mesh, bounds) = looks.get(part).ok()?;
+                        let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(&assets, b));
+                        let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
+                        let parent = joints_of(b.species)[k].0;
+                        Some(crate::ragdoll::Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed: glows(b.species, k) })
+                    })
+                    .collect();
+                let whole = limbs.len() == rig.parts.len();
+                let mass = crate::gravity::weight(b.species);
+                whole && crate::ragdoll::corpse(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, limbs, mass, b.body.vel)
+            };
+            if limp {
+                rig.torn = true;
+            }
             if !rig.torn {
                 rig.torn = true;
                 let centre = b.body.pos + Vec3::Y * (b.species.size() * 0.4 + b.species.lift());
@@ -4023,6 +4048,8 @@ mod tests {
         w.insert_resource(Time::<()>::default());
         w.insert_resource(GameState::default());
         w.insert_resource(Gibs::default());
+        w.insert_resource(crate::props::Props::default());
+        w.insert_resource(crate::ragdoll::Ragdolls::default());
         w.run_system_once(animate_creatures).expect("animate_creatures runs");
     }
 

@@ -982,6 +982,10 @@ fn fire(
             if times > 1.0 {
                 sfx.play(Sound::Headshot);
             }
+            // (Shotgun pellets and the rail tear apart what they kill.)
+            if matches!(weapon, Weapon::Shotgun | Weapon::Rail) {
+                c.brain.violent();
+            }
             if c.brain.wound(h.part, burst.damage * times, Who::Player) {
                 combat.kills += 1;
             }

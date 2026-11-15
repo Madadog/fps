@@ -76,6 +76,12 @@ impl Gibs {
         if self.most == 0 { 0 } else { n.min((self.most / 4).max(1)).min(self.left()) }
     }
 
+    /// `n` pieces made this frame (another kind than [`tear_off`]'s: a
+    /// corpse's parts).
+    pub fn spend(&mut self, n: usize) {
+        self.made += n;
+    }
+
     /// A new frame: `most` kept, and as many may be made.
     fn renew(&mut self, most: usize) {
         (self.most, self.made) = (most, 0);

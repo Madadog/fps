@@ -61,11 +61,13 @@ const PROP: u128 = 1;
 const SKIN: f32 = 0.015;
 
 /// Who meets whom: props everything; characters only props; vehicles the
-/// world, props and each other.
+/// world, props and each other; the parts of ragdolls ([`crate::ragdoll`])
+/// the world, props and vehicles, but not characters nor each other.
 const PROPS: Group = Group::GROUP_1;
 const WORLD: Group = Group::GROUP_2;
 const CHARACTERS: Group = Group::GROUP_3;
 const VEHICLES: Group = Group::GROUP_4;
+const LIMBS: Group = Group::GROUP_5;
 
 fn groups(member: Group, filter: Group) -> InteractionGroups {
     InteractionGroups::new(member, filter, InteractionTestMode::And)
@@ -684,7 +686,7 @@ impl Physics {
             let c = ColliderBuilder::cuboid(half.x, half.y, half.z)
                 .position(Pose::from_parts(p.centre, rot))
                 .friction(0.5)
-                .collision_groups(groups(WORLD, PROPS | VEHICLES))
+                .collision_groups(groups(WORLD, PROPS | VEHICLES | LIMBS))
                 .build();
             self.panes.push(Some(self.world.insert_collider(c, None)));
         }
@@ -714,7 +716,7 @@ impl Physics {
             .density(stuff.density())
             .friction(stuff.friction())
             .restitution(stuff.bounce())
-            .collision_groups(groups(PROPS, PROPS | WORLD | CHARACTERS | VEHICLES));
+            .collision_groups(groups(PROPS, PROPS | WORLD | CHARACTERS | VEHICLES | LIMBS));
         let body = self.world.insert(body, collider).0;
         if standing {
             self.standing.push(body);
@@ -790,7 +792,7 @@ impl Physics {
         }
         for c in parts {
             // (Its weight is as given, not from what it's made of.)
-            let c = c.density(0.0).friction(0.35).restitution(0.1).collision_groups(groups(VEHICLES, PROPS | WORLD | VEHICLES));
+            let c = c.density(0.0).friction(0.35).restitution(0.1).collision_groups(groups(VEHICLES, PROPS | WORLD | VEHICLES | LIMBS));
             self.world.insert_collider(c, Some(body));
         }
         body
@@ -836,6 +838,53 @@ impl Physics {
         if let Some(b) = self.world.bodies.get_mut(body) {
             b.set_position(Pose::from_parts(pos, rot), false);
             b.set_next_kinematic_position(Pose::from_parts(pos, rot));
+        }
+    }
+
+    /// A part of a ragdoll: a box `half` across each way (no thinner than
+    /// 4 cm), `mass` heavy, its middle at `pos` turned `rot`, going at
+    /// `vel`; swept, so thin ones don't pass through walls.
+    pub fn add_limb(&mut self, pos: Vec3, rot: Quat, half: Vec3, mass: f32, vel: Vec3) -> RigidBodyHandle {
+        let body = RigidBodyBuilder::dynamic()
+            .pose(Pose::from_parts(pos, rot))
+            .linvel(vel)
+            .linear_damping(0.1)
+            .angular_damping(0.8)
+            .ccd_enabled(true)
+            .build();
+        let half = half.max(Vec3::splat(0.02));
+        let collider = ColliderBuilder::cuboid(half.x, half.y, half.z)
+            .mass(mass.max(0.05))
+            .friction(0.8)
+            .restitution(0.05)
+            .collision_groups(groups(LIMBS, PROPS | WORLD | VEHICLES));
+        self.world.insert(body, collider).0
+    }
+
+    /// Hangs ragdoll part `b` from `a` by a ball joint at `at` (in the
+    /// world): free to turn as they are now, up to `swing` (radians) about
+    /// each axis either way, and never touching each other.
+    pub fn hang(&mut self, a: RigidBodyHandle, b: RigidBodyHandle, at: Vec3, swing: f32) -> Option<ImpulseJointHandle> {
+        let (pa, pb) = (*self.world.bodies.get(a)?.position(), *self.world.bodies.get(b)?.position());
+        // Frames that meet now, so as posed is where it rests.
+        let frame = Pose::from_translation(at);
+        let mut joint = GenericJointBuilder::new(JointAxesMask::LOCKED_SPHERICAL_AXES)
+            .local_frame1(pa.inv_mul(&frame))
+            .local_frame2(pb.inv_mul(&frame))
+            .contacts_enabled(false);
+        for axis in [JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ] {
+            joint = joint.limits(axis, [-swing, swing]);
+        }
+        Some(self.world.impulse_joints.insert(a, b, joint.build(), true))
+    }
+
+    /// Slows a body to no faster than `most` (m/s), so a light, thin part
+    /// flung hard can't tunnel or fly off.
+    pub fn cap_speed(&mut self, body: RigidBodyHandle, most: f32) {
+        let fast = self.world.bodies.get(body).is_some_and(|b| b.linvel().length() > most);
+        if let Some(b) = self.world.bodies.get_mut(body).filter(|_| fast) {
+            let v = b.linvel();
+            b.set_linvel(v.clamp_length_max(most), true);
         }
     }
 
@@ -1083,7 +1132,7 @@ pub fn world_collider(tris: &[[Vec3; 3]]) -> Option<Collider> {
     // (Weightless: it's fixed, and Rapier would otherwise work out the
     // weight of a city's million and a half triangles twice over, a tenth
     // of a second in all, as it's put in and in the step after.)
-    Some(mesh.friction(0.7).density(0.0).collision_groups(groups(WORLD, PROPS | VEHICLES)).build())
+    Some(mesh.friction(0.7).density(0.0).collision_groups(groups(WORLD, PROPS | VEHICLES | LIMBS)).build())
 }
 
 /// What a mover is made of: a character's capsule (or cylinder).

@@ -101,6 +101,20 @@ pub const LENGTH: usize = 10;
 const TRAIL_STEP: f32 = 0.08;
 /// Those that walk won't step off an edge with more than this below (m).
 pub const SAFE_DROP: f32 = 3.0;
+/// Damage within this long of each other (s) is one blow, for whether it
+/// tears a creature apart or knocks it down.
+pub const BLOW: f32 = 0.15;
+/// Killed, it comes apart (rather than falling limp) when the blow was
+/// violent ([`Brain::violent`]) and at least the first share of its full
+/// health, or anything at least the second: blasts, the rail gun, a
+/// shotgun up close, props and vehicles at speed tear a walker apart;
+/// pistol and machine gun fire, arrows (a head shot too), energy balls
+/// and blows leave it whole. Bombers, centipedes, flies and statues always
+/// come apart.
+pub const GIBS: (f32, f32) = (0.5, 1.5);
+/// Surviving a blow of more than this share of its full health knocks it
+/// down.
+pub const KNOCKED: f32 = 0.75;
 /// Going straight at what it's after brought it to an edge: it goes by its
 /// route for so long instead (s).
 const DETOUR: f32 = 2.5;
@@ -1084,6 +1098,18 @@ pub struct Brain {
     noise: f32,
     /// In the gravity gun's hold: it doesn't move itself, or think.
     pub held: bool,
+    /// Its full health; the damage taken in the last [`BLOW`] seconds (a
+    /// shotgun's pellets are one blow) and how long that has left; how
+    /// long since something violent hit it (a blast, a rail, a shotgun, a
+    /// prop or a vehicle at speed: [`Brain::violent`]).
+    pub full: f32,
+    recent: (f32, f32),
+    violence: f32,
+    /// Killed by a blow that tears it apart (else it falls limp, as a
+    /// ragdoll, with 3D models: [`crate::ragdoll`]); hit hard enough to be
+    /// knocked down, though it lives.
+    pub gibbed: bool,
+    pub knocked: bool,
 }
 
 impl Brain {
@@ -1153,6 +1179,11 @@ impl Brain {
             pose: 0.0,
             noise: rand(rng, 2.0, 12.0),
             held: false,
+            full: species.health() * toughness.max(0.05),
+            recent: (0.0, 0.0),
+            violence: 0.0,
+            gibbed: false,
+            knocked: false,
         };
         brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
@@ -1203,6 +1234,18 @@ impl Brain {
     /// Dead and done showing it.
     pub fn gone(&self) -> bool {
         self.dead && self.dying <= 0.0
+    }
+
+    /// What's about to hurt it is violent (a blast, a rail, a shotgun, a
+    /// prop or a vehicle at speed): killed by it, it may come apart.
+    pub fn violent(&mut self) {
+        self.violence = BLOW;
+    }
+
+    /// Whether the blow that just killed it tears it apart (see [`GIBS`]).
+    fn tears(&self) -> bool {
+        let always = matches!(self.species, Species::Bomber | Species::Centipede | Species::Fly | Species::Statue);
+        always || (self.violence > 0.0 && self.recent.0 >= GIBS.0 * self.full) || self.recent.0 >= GIBS.1 * self.full
     }
 
     pub fn hunting(&self) -> bool {
@@ -1324,6 +1367,8 @@ impl Brain {
             self.startle(self.body.pos + Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z);
         }
         self.hurt = 0.18;
+        // (One blow: what's come in the last moment, together.)
+        self.recent = (if self.recent.1 > 0.0 { self.recent.0 } else { 0.0 } + damage, BLOW);
         if self.species == Species::Centipede {
             let Some(segment) = self.segments.get_mut(part).filter(|s| s.health > 0.0) else { return false };
             segment.health -= damage;
@@ -1331,8 +1376,10 @@ impl Brain {
             return segment.health <= 0.0;
         }
         self.health -= damage;
+        self.knocked |= self.health > 0.0 && self.recent.0 > KNOCKED * self.full;
         if self.health <= 0.0 {
             self.dead = true;
+            self.gibbed = self.tears();
             // (A bomber goes in its own blast.)
             self.dying = if self.species == Species::Bomber { 0.12 } else { 0.6 };
             return true;
@@ -1678,6 +1725,7 @@ impl Brain {
         for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour] {
             *t -= dt;
         }
+        (self.recent.1, self.violence) = (self.recent.1 - dt, self.violence - dt);
         for segment in &mut self.segments {
             segment.hurt -= dt;
         }
@@ -1759,6 +1807,7 @@ impl Brain {
         for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour] {
             *t -= dt;
         }
+        (self.recent.1, self.violence) = (self.recent.1 - dt, self.violence - dt);
         for segment in &mut self.segments {
             segment.hurt -= dt;
         }
@@ -6186,6 +6235,49 @@ mod tests {
         // Aimed at a walker's head, it still hits.
         let head = (p(6.0, 0.1) + Vec3::Y * 0.75 - p(0.0, 0.0)).normalize();
         assert_eq!(first_hit(&boxes[1..2], (Side::Ally, Who::Player), p(0.0, 0.0), head, 50.0).map(|h| h.0.who), Some(who(2)));
+    }
+
+    #[test]
+    fn what_kills_a_creature_decides_if_it_falls_limp_or_comes_apart() {
+        let mut rng = Rng::new(2);
+        // Blows (damage, violent?) a moment apart, until it's dead: whether
+        // it came apart.
+        let mut dies = |species: Species, blows: &[(f32, bool)]| {
+            let mut b = Brain::new(species, Vec3::ZERO, 1.0, &mut rng);
+            for &(damage, violent) in blows {
+                b.recent.1 = 0.0;
+                if violent {
+                    b.violent();
+                }
+                b.wound(0, damage, Who::Player);
+            }
+            assert!(!b.alive(), "{species:?} {blows:?}: still alive");
+            b.gibbed
+        };
+        let walker = Species::Walker;
+        // Pistol shots, arrows (a head shot too), a sword: limp.
+        assert!(!dies(walker, &[(25.0, false); 4]));
+        assert!(!dies(walker, &[(90.0, false), (90.0, false)]));
+        assert!(!dies(walker, &[(135.0, false)]));
+        assert!(!dies(walker, &[(55.0, false), (55.0, false)]));
+        // A rocket's blast, the rail gun, a shotgun's pellets all at once up
+        // close: apart. Finished off by a blast that's only a scratch: limp.
+        assert!(dies(walker, &[(90.0, true), (90.0, true)]));
+        assert!(dies(walker, &[(130.0, true)]));
+        assert!(dies(walker, &[(63.0, false), (63.0, true)]));
+        assert!(!dies(walker, &[(80.0, false), (30.0, true)]));
+        // Bombers, flies and statues always come apart.
+        for species in [Species::Bomber, Species::Fly, Species::Statue] {
+            assert!(dies(species, &[(500.0, false)]), "{species:?}");
+        }
+        // Surviving a blow of more than three quarters of its health knocks
+        // it down; less doesn't.
+        let mut b = Brain::new(walker, Vec3::ZERO, 1.0, &mut rng);
+        b.wound(0, 70.0, Who::Player);
+        assert!(!b.knocked);
+        let mut b = Brain::new(walker, Vec3::ZERO, 1.0, &mut rng);
+        b.wound(0, 80.0, Who::Player);
+        assert!(b.knocked && b.alive());
     }
 
     #[test]

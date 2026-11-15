@@ -1699,6 +1699,7 @@ fn drive(
                 }
                 Who::Creature(who) => {
                     let Ok((_, mut c)) = creatures.get_mut(who) else { continue };
+                    c.brain.violent();
                     if c.brain.wound(h.part, damage, Who::Player) {
                         combat.kills += 1;
                     }
