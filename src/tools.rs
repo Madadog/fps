@@ -8,7 +8,9 @@
 //! the body to it): up a wall, across a gap, swinging under a branch.
 //! What it's in feels the pull too: a light crate comes flying, a sheep is
 //! dragged over; the world, a vehicle, a brute hold. Letting go lets go,
-//! and the body flies on as it was going. Thrown from a vehicle's seat,
+//! and the body flies on as it was going. It works on foot, swimming and
+//! flying (not in noclip), and the player dying stows it, the rope gone,
+//! until right click is let go and pressed again. Thrown from a vehicle's seat,
 //! the rope's tied to the vehicle instead: it's the vehicle that's reeled
 //! in, swung and held (and what the hook's in feels a vehicle's weight).
 //!
@@ -99,6 +101,8 @@ pub struct Tools {
     /// the rope tied to it once the hook bites.
     towed: Option<Entity>,
     towing: Option<Rope>,
+    /// How many times the player had died when last looked (dying stows it).
+    deaths: u32,
     /// The left hand in first person: the hook held in it and the blink's
     /// glow; where the fist is (from the eye, at the default field of
     /// view, eased), how bright the glow is (eased), the flash after a
@@ -340,13 +344,21 @@ fn grapple(
     mut cubes: ResMut<Props>,
     mut sfx: ResMut<Sfx>,
     mut creatures: Query<(Entity, &mut Creature)>,
-    (driving, mut rides): (Res<Driving>, Query<&mut Ride>),
+    (driving, mut rides, combat): (Res<Driving>, Query<&mut Ride>, Res<crate::combat::Combat>),
 ) {
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
     let on = using(Spawnable::Grapple, (&*spawn, &*game, &*settings, &*possession), &cursor);
     let held = mouse.pressed(MouseButton::Right);
+    // Died: the hook's stowed and the rope dropped, and it waits for the
+    // button to be let go before it's thrown again.
+    if tools.deaths != combat.deaths {
+        tools.deaths = combat.deaths;
+        (tools.line, tools.towing, tools.armed, player.rope) = (Line::Stowed, None, false, None);
+        return;
+    }
     tools.armed |= !held || !on;
-    let able = player.mode == MoveMode::Walk && player.free.is_none() && !player.puppet;
+    // (On foot, swimming or flying: not in noclip.)
+    let able = player.mode != MoveMode::Noclip && player.free.is_none() && !player.puppet;
     // (Into a vehicle or out of one since it was thrown: it's let go.)
     let seat = driving.vehicle.filter(|_| player.seat.is_some());
     let moved = !matches!(tools.line, Line::Stowed) && tools.towed != seat;
@@ -428,7 +440,8 @@ fn grapple(
                 None => tools.line = Line::Out { at: to, dir, gone: gone + step },
             }
         }
-        // The rope's gone from the body's side (dying, swimming): so's the hook.
+        // The rope's gone from the body's side (noclip, a javelin, a seat):
+        // so's the hook.
         Line::In { .. } if player.rope.is_none() && tools.towing.is_none() => tools.line = Line::Stowed,
         Line::In { at, bite } => {
             // Where it is now, in whatever it's in; what that feels of the
@@ -664,6 +677,95 @@ mod tests {
         // Out of reach of anything: as far as it goes, in mid-air.
         let at = landing(&mut w, None, (eye, Vec3::new(-1.0, 0.3, 0.0).normalize()), 10.0, HALF).expect("room in the air");
         assert!((at.distance(eye) - 10.0).abs() < 0.6, "{at}");
+    }
+
+    /// A world with what [`grapple`] needs, the game running, the hook
+    /// picked and right click held, and the player at `at` in `mode`
+    /// looking along +x at the yard's wall.
+    fn hooking(world: CollisionWorld, at: Vec3, mode: MoveMode) -> World {
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Right);
+        w.insert_resource(mouse);
+        w.spawn(CursorOptions { grab_mode: CursorGrabMode::Locked, ..default() });
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(SpawnSettings { chosen: Spawnable::Grapple, ..default() });
+        w.insert_resource(PlayerSettings { weapon: crate::combat::Weapon::Empty, ..default() });
+        w.insert_resource(Possession::default());
+        w.insert_resource(Tools { armed: true, ..default() });
+        let mut player = Player::default();
+        player.mode = mode;
+        player.place(at, Vec3::X);
+        w.insert_resource(player);
+        w.insert_resource(world);
+        w.insert_resource(Props::default());
+        w.insert_resource(Sfx::default());
+        w.insert_resource(Driving::default());
+        w.insert_resource(crate::combat::Combat::default());
+        w
+    }
+
+    /// `frames` of the hook and then the body's movement (nothing pressed
+    /// but right click).
+    fn reel(w: &mut World, frames: usize) {
+        use bevy::ecs::system::RunSystemOnce;
+        for _ in 0..frames {
+            w.run_system_once(grapple).unwrap();
+            w.resource_scope(|w, mut world: Mut<CollisionWorld>| {
+                let settings = w.resource::<PlayerSettings>().clone();
+                let mut player = w.resource_mut::<Player>();
+                crate::player::step(&mut player, &mut world, &settings, crate::player::MoveInput::default(), 1.0 / 60.0);
+            });
+        }
+    }
+
+    #[test]
+    fn the_hook_bites_and_reels_in_flying_and_swimming() {
+        // Flying in the yard, and swimming in it flooded: thrown at the wall
+        // 8 m off, it bites and the body's reeled in to it.
+        let mut flooded = yard();
+        flooded.water = 3.0;
+        for (label, world, mode, at) in
+            [("flying", yard(), MoveMode::Fly, Vec3::new(0.0, 3.0, 0.0)), ("swimming", flooded, MoveMode::Walk, Vec3::new(0.0, 2.0, 0.0))]
+        {
+            let mut w = hooking(world, at, mode);
+            reel(&mut w, 8);
+            let tools = w.resource::<Tools>();
+            assert!(matches!(tools.line, Line::In { bite: Bite::World, .. }), "{label}: the hook's {:?}", tools.line);
+            let p = w.resource::<Player>();
+            assert!(p.rope.is_some(), "{label}: no rope");
+            assert_eq!(p.swimming, label == "swimming");
+            let start = p.pos.x;
+            assert!(start < 2.0, "{label}: already at {}", p.pos);
+            reel(&mut w, 90);
+            let p = w.resource::<Player>();
+            assert!(p.rope.is_some() && p.pos.x > 7.0, "{label}: from {start} to {}", p.pos);
+        }
+    }
+
+    #[test]
+    fn dying_stows_the_hook() {
+        // Hooked into the wall, or with the hook still flying out: the
+        // player dies and comes back elsewhere; nothing's hooked, and with
+        // the button still held, nothing's thrown again until it's let go.
+        for frames in [30, 2] {
+            let mut w = hooking(yard(), Vec3::new(0.0, 1.45, 0.0), MoveMode::Walk);
+            reel(&mut w, frames);
+            assert!(!matches!(w.resource::<Tools>().line, Line::Stowed), "after {frames}: not thrown");
+            w.resource_mut::<crate::combat::Combat>().deaths += 1;
+            w.resource_mut::<Player>().place(Vec3::new(-20.0, 1.45, 10.0), Vec3::NEG_X);
+            reel(&mut w, 60);
+            let (tools, p) = (w.resource::<Tools>(), w.resource::<Player>());
+            assert!(matches!(tools.line, Line::Stowed) && p.rope.is_none(), "after {frames}: the hook's {:?}", tools.line);
+            w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+            reel(&mut w, 1);
+            w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+            reel(&mut w, 1);
+            assert!(!matches!(w.resource::<Tools>().line, Line::Stowed), "after {frames}: not thrown again");
+        }
     }
 
     #[test]

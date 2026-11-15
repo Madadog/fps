@@ -27,7 +27,8 @@
 //! angle of attack, its area and the speed of the air; it banks to turn
 //! where the view looks, and stalls if it's too slow or nosed too high.
 //! Hanging on the grappling hook's rope ([`Rope`], [`crate::tools`]) holds
-//! the body no further from the hook than the rope is long, reeling it in.
+//! the body no further from the hook than the rope is long, reeling it in:
+//! on foot, swimming or flying (not in noclip).
 //!
 //! The free camera (L) leaves the body where it is (walking, or sitting in
 //! a vehicle) and flies off on its own, through walls: WASD, Space up, C
@@ -825,7 +826,9 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
     if !settings.glider || p.mode != MoveMode::Walk || p.sling.is_some() || p.seat.is_some() {
         p.glider = None;
     }
-    if p.mode != MoveMode::Walk || p.sling.is_some() || p.seat.is_some() {
+    // (The grappling hook's rope holds on foot, swimming and flying; not in
+    // noclip, on a javelin or in a seat.)
+    if p.mode == MoveMode::Noclip || p.sling.is_some() || p.seat.is_some() {
         p.rope = None;
     }
     if p.sling.is_some() {
@@ -987,6 +990,10 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             let speed = settings.fly_speed * if sprint { 2.5 } else { 1.0 } * if noclip { 1.5 } else { 1.0 };
             let wish = wish.normalize_or_zero() * speed;
             let mut v = p.vel.lerp(wish, 1.0 - (-8.0 * dt).exp());
+            // Flying on the grappling hook's rope: held to it, reeled in.
+            if let Some(rope) = &mut p.rope {
+                rope.hold(p.pos, &mut v, dt);
+            }
             if noclip {
                 p.pos += v * dt;
             } else {
@@ -1031,7 +1038,7 @@ fn swim(
     // (The water gives the dash back, as the ground does.)
     p.can_dash = true;
     (p.grounded, p.ground_body, p.hover, p.riding, p.coast, p.hopping) = (false, None, None, false, false, false);
-    (p.glider, p.rope) = (None, None);
+    p.glider = None;
     let mut wish = p.look_rotation() * Vec3::new(input.x, 0.0, -input.y);
     if up {
         wish += Vec3::Y;
@@ -1051,6 +1058,10 @@ fn swim(
         let side = p.contacts.iter().any(|c| c.normal.y.abs() < GROUND_Y);
         let height = if side { settings.jump_height + 0.6 } else { settings.jump_height * 0.6 };
         v.y = v.y.max((2.0 * GRAVITY * height).sqrt());
+    }
+    // On the grappling hook's rope: held to it and reeled in, as on land.
+    if let Some(rope) = &mut p.rope {
+        rope.hold(p.pos, &mut v, dt);
     }
     p.contacts.clear();
     let half = p.half();
