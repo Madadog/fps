@@ -72,7 +72,8 @@
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
 //!   opens it), shadows / lampshadows (0|1), dash (off, or on going
-//!   lookkeys|facing|look|keys), view
+//!   lookkeys|facing|look|keys), ragdolls (0|1: creatures and the player
+//!   knocked hard go limp), view
 //!   (inside|outside|top|goal), eye /
 //!   look (x,y,z: noclip camera position and target), yaw / pitch (degrees,
 //!   added to the view), walk (seconds of holding W), press (KEY@FRAME,...
@@ -277,6 +278,9 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("day") {
         (player_settings.day_cycle, player_settings.day_length) = (true, n);
+    }
+    if let Some(v) = shot.get("ragdolls") {
+        player_settings.ragdolls = v != "0";
     }
     if let Some(v) = shot.get("dash") {
         // (A mode turns it on, going that way; off turns it off.)
