@@ -837,15 +837,16 @@ pub fn tear_off(
     (at, rot): (Vec3, Quat),
     debris: Debris,
 ) -> bool {
-    tear_off_parts(commands, gibs, [look], offset, (at, rot), debris)
+    tear_off_parts(commands, gibs, (Some(look), None::<()>), offset, (at, rot), debris)
 }
 
-/// [`tear_off`], looking like all of `looks` (each placed `offset` from its
-/// middle).
-pub fn tear_off_parts(
+/// [`tear_off`], looking like both of `looks` that there are (each placed
+/// `offset` from its middle): an outside and an inside, say, of different
+/// materials.
+pub fn tear_off_parts<A: Bundle, B: Bundle>(
     commands: &mut Commands,
     gibs: &mut Gibs,
-    looks: impl IntoIterator<Item = (Mesh3d, MeshMaterial3d<StandardMaterial>)>,
+    looks: (Option<A>, Option<B>),
     offset: Transform,
     (at, rot): (Vec3, Quat),
     debris: Debris,
@@ -856,7 +857,10 @@ pub fn tear_off_parts(
     gibs.made += 1;
     let placed = Transform::from_translation(at).with_rotation(rot);
     let root = commands.spawn((MazeEntity, placed, Visibility::default(), debris)).id();
-    for look in looks {
+    if let Some(look) = looks.0 {
+        commands.spawn((look, offset, ChildOf(root)));
+    }
+    if let Some(look) = looks.1 {
         commands.spawn((look, offset, ChildOf(root)));
     }
     true

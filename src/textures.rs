@@ -36,7 +36,7 @@ pub struct Textures {
     pub lamp: Handle<Image>,
 }
 
-fn sampler() -> ImageSampler {
+pub fn sampler() -> ImageSampler {
     ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
@@ -154,13 +154,21 @@ fn generate_mips(image: &mut Image) {
         return;
     }
     let Some(data) = image.data.as_ref() else { return };
-    let (mut w, mut h) = (image.width() as usize, image.height() as usize);
+    let (out, count) = mip_chain(data, (image.width() as usize, image.height() as usize), srgb);
+    image.data = Some(out);
+    image.texture_descriptor.mip_level_count = count;
+}
+
+/// `data` (a picture `w` by `h`, four bytes a pixel, the colours in sRGB if
+/// `srgb`) followed by each of its mipmaps, halving down to a pixel; and
+/// how many levels that makes.
+pub fn mip_chain(data: &[u8], (mut w, mut h): (usize, usize), srgb: bool) -> (Vec<u8>, u32) {
     let decode = |b: u8, channel: usize| if srgb && channel < 3 { to_linear(b) } else { b as f32 / 255.0 };
     let encode = |v: f32, channel: usize| {
         if srgb && channel < 3 { to_srgb(v) } else { (v * 255.0).round().clamp(0.0, 255.0) as u8 }
     };
-    let mut level: Vec<f32> = data.iter().enumerate().map(|(i, b)| decode(*b, i % 4)).collect();
-    let mut out = data.clone();
+    let mut level: Vec<f32> = data[..w * h * 4].iter().enumerate().map(|(i, b)| decode(*b, i % 4)).collect();
+    let mut out = data[..w * h * 4].to_vec();
     let mut count = 1;
     while w > 1 || h > 1 {
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
@@ -184,6 +192,5 @@ fn generate_mips(image: &mut Image) {
         h = nh;
         count += 1;
     }
-    image.data = Some(out);
-    image.texture_descriptor.mip_level_count = count;
+    (out, count)
 }

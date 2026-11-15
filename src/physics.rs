@@ -201,7 +201,7 @@ impl Shape {
 }
 
 /// What a prop is made of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Stuff {
     /// A light wooden crate (hollow): 1 m across weighs 30 kg.
     #[default]

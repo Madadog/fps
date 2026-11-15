@@ -30,6 +30,7 @@ mod player_sprite;
 mod possess;
 mod preview;
 mod procedural;
+mod prop_looks;
 mod props;
 mod ragdoll;
 mod sfx;

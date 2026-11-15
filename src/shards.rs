@@ -8,7 +8,7 @@
 //! stuff's colour.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 /// A surface as triangles: each corner's place, the way it faces, and
@@ -22,28 +22,6 @@ pub struct Tris {
 }
 
 impl Tris {
-    /// A mesh's triangles (none, if it hasn't places, normals and a
-    /// picture's coordinates, or isn't triangles).
-    pub fn from_mesh(mesh: &Mesh) -> Tris {
-        let three = |name| match mesh.attribute(name) {
-            Some(VertexAttributeValues::Float32x3(v)) => v.iter().map(|p| Vec3::from_array(*p)).collect(),
-            _ => Vec::new(),
-        };
-        let (positions, normals): (Vec<Vec3>, Vec<Vec3>) = (three(Mesh::ATTRIBUTE_POSITION), three(Mesh::ATTRIBUTE_NORMAL));
-        let uvs: Vec<Vec2> = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
-            Some(VertexAttributeValues::Float32x2(v)) => v.iter().map(|p| Vec2::from_array(*p)).collect(),
-            _ => vec![Vec2::ZERO; positions.len()],
-        };
-        let indices: Vec<u32> = match mesh.indices() {
-            Some(i) => i.iter().map(|k| k as u32).collect(),
-            None => (0..positions.len() as u32).collect(),
-        };
-        if mesh.primitive_topology() != PrimitiveTopology::TriangleList || normals.len() != positions.len() || uvs.len() != positions.len() {
-            return Tris::default();
-        }
-        Tris { positions, normals, uvs, indices }
-    }
-
     pub fn mesh(&self) -> Mesh {
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions.iter().map(|p| p.to_array()).collect::<Vec<_>>())
@@ -275,8 +253,9 @@ pub fn shatter(parts: &[Tris], n: usize, seed: u64) -> Vec<Shard> {
 /// come apart as its sides: six panels `thick` (the top and bottom whole,
 /// the four sides between them, the two ends between those), in the order
 /// +x, -x, +y, -y, +z, -z, each split in two across the middle of the face
-/// (between boards) if `split` says so for it.
-pub fn panels(parts: &[Tris], size: Vec3, thick: f32, split: [bool; 6]) -> Vec<Shard> {
+/// if `split` gives it a way across (that of its boards, so it splits
+/// between them).
+pub fn panels(parts: &[Tris], size: Vec3, thick: f32, split: [Option<Vec3>; 6]) -> Vec<Shard> {
     let half = size * 0.5;
     let whole = Shard::whole(parts);
     let mut out = Vec::new();
@@ -295,12 +274,8 @@ pub fn panels(parts: &[Tris], size: Vec3, thick: f32, split: [bool; 6]) -> Vec<S
             let e = Vec3::AXES[b];
             panel = panel.cut(e * (half[b] - thick), e).cut(-e * (half[b] - thick), -e);
         }
-        // Split across the middle of the face, along its longer side (as
-        // its boards run).
-        if split[k] {
-            let others = [(a + 1) % 3, (a + 2) % 3];
-            let across = if size[others[0]] >= size[others[1]] { others[0] } else { others[1] };
-            let e = Vec3::AXES[across];
+        // Split across the middle of the face, between boards.
+        if let Some(e) = split[k] {
             out.push(panel.cut(Vec3::ZERO, e));
             out.push(panel.cut(Vec3::ZERO, -e));
         } else {
@@ -316,8 +291,9 @@ mod tests {
     use super::*;
     use crate::physics::Shape;
 
-    fn surface(shape: Shape) -> Vec<Tris> {
-        vec![Tris::from_mesh(&shape.mesh())]
+    /// A wooden `shape`'s surface, in its parts (see [`crate::prop_looks`]).
+    pub fn surface(shape: Shape) -> Vec<Tris> {
+        crate::prop_looks::surface(shape, crate::physics::Stuff::Wood).into_iter().map(|(t, _)| t).collect()
     }
 
     #[test]
@@ -355,9 +331,10 @@ mod tests {
         let thick = 0.05;
         let parts = surface(Shape::Box(size));
         let walls = size.x * size.y * size.z - (size.x - 2.0 * thick) * (size.y - 2.0 * thick) * (size.z - 2.0 * thick);
-        for split in [[false; 6], [true, false, true, false, false, true], [true; 6]] {
+        let (x, z) = (Some(Vec3::X), Some(Vec3::Z));
+        for split in [[None; 6], [z, None, x, None, None, x], [z, z, x, x, x, x]] {
             let pieces = panels(&parts, size, thick, split);
-            assert_eq!(pieces.len(), 6 + split.iter().filter(|s| **s).count());
+            assert_eq!(pieces.len(), 6 + split.iter().filter(|s| s.is_some()).count());
             let sum: f32 = pieces.iter().map(Shard::volume).sum();
             assert!((sum - walls).abs() < walls * 0.01, "{split:?}: {sum} of {walls}");
             // Each as thin as the wall one way, and within the crate.
@@ -377,14 +354,14 @@ mod timing {
     fn how_long_breaking_takes() {
         use crate::physics::Shape;
         for shape in [Shape::Ball(1.0), Shape::Box(Vec3::ONE), Shape::Capsule(0.4, 1.0), Shape::Wedge(Vec3::new(1.0, 1.0, 3.0))] {
-            let parts = vec![Tris::from_mesh(&shape.mesh())];
+            let parts = super::tests::surface(shape);
             let t = std::time::Instant::now();
             let p = shatter(&parts, 14, 1);
             eprintln!("{shape:?}: {} pieces in {:.2} ms", p.len(), t.elapsed().as_secs_f64() * 1000.0);
         }
-        let parts = vec![Tris::from_mesh(&Shape::Box(Vec3::ONE).mesh())];
+        let parts = super::tests::surface(Shape::Box(Vec3::ONE));
         let t = std::time::Instant::now();
-        let p = panels(&parts, Vec3::ONE, 0.06, [true; 6]);
+        let p = panels(&parts, Vec3::ONE, 0.06, [Some(Vec3::X), Some(Vec3::Z), Some(Vec3::X), Some(Vec3::X), Some(Vec3::X), Some(Vec3::X)]);
         eprintln!("crate walls: {} in {:.2} ms", p.len(), t.elapsed().as_secs_f64() * 1000.0);
     }
 }

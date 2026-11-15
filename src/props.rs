@@ -31,6 +31,7 @@ use crate::effects::EffectGizmos;
 use crate::enemies::{Creature, CreatureSet};
 use crate::gravity::Grip;
 use crate::physics::{self, CHARACTER_MASS, Joint, Mover, PUSH_FORCE, Physics, PhysicsSettings, Shape, Stuff, Timings};
+use crate::prop_looks::{self, PropMaterial, PropTiles, TileArray};
 use crate::player::{GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::sfx::{Sfx, Sound};
 use crate::structures::Piece;
@@ -75,14 +76,15 @@ impl Prop {
 
 #[derive(Resource)]
 pub struct PropAssets {
-    /// Per [`Stuff`]: as it is, and frozen in place.
-    looks: Vec<[Handle<StandardMaterial>; 2]>,
+    /// Per [`Stuff`]: as it is, and frozen in place (see
+    /// [`crate::prop_looks`]).
+    looks: Vec<[Handle<PropMaterial>; 2]>,
     /// Per [`Stuff`]: broken open, plain, in its colour.
     inner: Vec<Handle<StandardMaterial>>,
 }
 
 impl PropAssets {
-    pub(crate) fn look(&self, stuff: Stuff, frozen: bool) -> Handle<StandardMaterial> {
+    pub(crate) fn look(&self, stuff: Stuff, frozen: bool) -> Handle<PropMaterial> {
         self.looks[stuff as usize][frozen as usize].clone()
     }
 }
@@ -122,8 +124,8 @@ pub struct Props {
     pub joins: Vec<Join>,
     /// Each prop's speed last frame, to hear knocks by.
     speeds: HashMap<RigidBodyHandle, Vec3>,
-    meshes: HashMap<[u32; 4], Handle<Mesh>>,
-    shards: HashMap<([u32; 4], Way), Arc<Vec<ShardLook>>>,
+    meshes: HashMap<([u32; 4], Stuff), Handle<Mesh>>,
+    shards: HashMap<([u32; 4], Stuff, Way), Arc<Vec<ShardLook>>>,
     /// A new world's surfaces being made on another thread (a big world's
     /// take a while): props hold still until they're in.
     surfaces: Option<Arc<OnceLock<Option<Collider>>>>,
@@ -169,20 +171,23 @@ impl Props {
         self.order.iter().position(|e| *e == entity).map(|k| k as u32)
     }
 
-    /// The mesh for `shape` (made once for each size).
-    fn mesh(&mut self, meshes: &mut Assets<Mesh>, shape: Shape) -> Handle<Mesh> {
-        self.meshes.entry(key(shape)).or_insert_with(|| meshes.add(shape.mesh())).clone()
+    /// The mesh for `shape` made of `stuff` (made once for each size and
+    /// stuff: see [`crate::prop_looks`]).
+    fn mesh(&mut self, meshes: &mut Assets<Mesh>, shape: Shape, stuff: Stuff) -> Handle<Mesh> {
+        self.meshes.entry((key(shape), stuff)).or_insert_with(|| meshes.add(prop_looks::mesh(shape, stuff))).clone()
     }
 
-    /// What `shape` comes apart into (made once for each shape and way):
-    /// see [`shards`].
-    fn shards(&mut self, meshes: &mut Assets<Mesh>, shape: Shape, way: Way) -> Arc<Vec<ShardLook>> {
-        let made = self.shards.entry((key(shape), way)).or_insert_with(|| {
-            let parts = surface(shape);
+    /// What `shape` made of `stuff` comes apart into (made once for each
+    /// shape, stuff and way): see [`crate::shards`].
+    fn shards(&mut self, meshes: &mut Assets<Mesh>, shape: Shape, stuff: Stuff, way: Way) -> Arc<Vec<ShardLook>> {
+        let made = self.shards.entry((key(shape), stuff, way)).or_insert_with(|| {
+            let (parts, tiles): (Vec<_>, Vec<_>) = prop_looks::surface(shape, stuff).into_iter().unzip();
             let pieces = match (way, shape) {
                 (Way::Walls(split), Shape::Box(size)) => {
+                    // (A wall split in two splits between its boards.)
                     let thick = (size.min_element() * WALL.0).clamp(WALL.1, WALL.2);
-                    crate::shards::panels(&parts, size, thick, [split; 6])
+                    let boards = prop_looks::crate_boards(size);
+                    crate::shards::panels(&parts, size, thick, std::array::from_fn(|k| split.then_some(boards[k])))
                 }
                 (Way::Fragments(n, seed), _) => crate::shards::shatter(&parts, n.max(2) as usize, seed as u64),
                 (Way::Walls(_), _) => crate::shards::shatter(&parts, 6, 0),
@@ -192,11 +197,11 @@ impl Props {
                 .filter_map(|piece| {
                     let (middle, half) = piece.bounds()?;
                     let piece = piece.moved(-middle);
-                    let mut mesh = |t: &crate::shards::Tris| (!t.is_empty()).then(|| meshes.add(t.mesh()));
                     // (A panel's thin across its face.)
                     let thin = matches!(way, Way::Walls(_)).then(|| Vec3::AXES[half.min_position()]);
-                    let parts = piece.parts.iter().map(&mut mesh).collect();
-                    Some(ShardLook { parts, cut: mesh(&piece.cut), middle, half, thin })
+                    let outside = piece.parts.iter().any(|t| !t.is_empty()).then(|| meshes.add(prop_looks::worn(piece.parts.iter().zip(tiles.iter().copied()), stuff)));
+                    let cut = (!piece.cut.is_empty()).then(|| meshes.add(piece.cut.mesh()));
+                    Some(ShardLook { outside, cut, middle, half, thin })
                 })
                 .collect();
             Arc::new(looks)
@@ -217,12 +222,6 @@ fn key(shape: Shape) -> [u32; 4] {
     }
 }
 
-/// A prop's surface, in its parts (each with its own picture: see
-/// [`PropAssets::looks`]).
-fn surface(shape: Shape) -> Vec<crate::shards::Tris> {
-    vec![crate::shards::Tris::from_mesh(&shape.mesh())]
-}
-
 /// How a prop comes apart: a crate as its walls (each whole, or each split
 /// in two: see [`crate::shards::panels`]); anything else in so many
 /// fragments, one of a few ways.
@@ -232,12 +231,12 @@ enum Way {
     Fragments(u8, u8),
 }
 
-/// A piece of a broken prop, ready to show: the meshes of its outside, as
-/// the prop's parts, and of where it was broken open, all about its middle;
-/// where that middle was in the prop, and how far it reaches from there;
-/// which way it's thin, if it's a panel.
+/// A piece of a broken prop, ready to show: the meshes of its outside (as
+/// the prop looks there) and of where it was broken open, all about its
+/// middle; where that middle was in the prop, and how far it reaches from
+/// there; which way it's thin, if it's a panel.
 struct ShardLook {
-    parts: Vec<Option<Handle<Mesh>>>,
+    outside: Option<Handle<Mesh>>,
     cut: Option<Handle<Mesh>>,
     middle: Vec3,
     half: Vec3,
@@ -305,7 +304,9 @@ impl Plugin for PropPlugin {
         app.init_resource::<Props>()
             .init_resource::<PhysicsSettings>()
             .init_resource::<PhysicsReadout>()
+            .add_plugins(MaterialPlugin::<PropMaterial>::default())
             .add_systems(Startup, load)
+            .add_systems(Update, prop_looks::make_array)
             .add_systems(Update, furnish.run_if(resource_exists_and_changed::<CurrentWorld>).before(PhysicsSet))
             .add_systems(Update, simulate.after(PlayerSet).after(CreatureSet).in_set(PhysicsSet))
             .add_systems(Update, break_props.after(crate::combat::WeaponSet))
@@ -313,34 +314,37 @@ impl Plugin for PropPlugin {
     }
 }
 
-fn load(mut commands: Commands, server: Res<AssetServer>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let tile = |name: &str| crate::textures::tile(&server, name);
-    let (wood, planks, stone, noise) = (tile("crate"), tile("planks"), tile("cobblestone"), tile("noise"));
+fn load(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut worn: ResMut<Assets<PropMaterial>>,
+    images: Res<Assets<Image>>,
+) {
+    // (Their pictures are the props' tiles, picked part by part: see
+    // crate::prop_looks.)
+    let tiles = TileArray::load(&server, &images);
     let looks = Stuff::ALL
         .map(|stuff| {
-            let (texture, tint, rough, metal) = match stuff {
-                Stuff::Crate => (&wood, Color::WHITE, 0.85, 0.0),
-                Stuff::Wood => (&planks, Color::srgb(0.92, 0.78, 0.6), 0.8, 0.0),
-                Stuff::Stone => (&stone, Color::srgb(0.75, 0.74, 0.72), 0.95, 0.0),
-                Stuff::Steel => (&noise, Color::srgb(0.62, 0.66, 0.72), 0.35, 0.85),
-                Stuff::Rubber => (&noise, Color::srgb(0.85, 0.28, 0.16), 0.9, 0.0),
-                Stuff::Ice => (&noise, Color::srgb(0.78, 0.92, 1.0), 0.1, 0.0),
-                Stuff::Foam => (&noise, Color::srgb(1.0, 0.86, 0.45), 1.0, 0.0),
+            let (tint, rough, metal) = match stuff {
+                Stuff::Crate => (Color::WHITE, 0.85, 0.0),
+                Stuff::Wood => (Color::srgb(0.92, 0.78, 0.6), 0.8, 0.0),
+                Stuff::Stone => (Color::srgb(0.75, 0.74, 0.72), 0.95, 0.0),
+                Stuff::Steel => (Color::srgb(0.62, 0.66, 0.72), 0.35, 0.85),
+                Stuff::Rubber => (Color::srgb(0.85, 0.28, 0.16), 0.9, 0.0),
+                Stuff::Ice => (Color::srgb(0.78, 0.92, 1.0), 0.1, 0.0),
+                Stuff::Foam => (Color::srgb(1.0, 0.86, 0.45), 1.0, 0.0),
             };
-            let look = |tint: Color, glow: LinearRgba| StandardMaterial {
-                base_color: tint,
-                base_color_texture: Some(texture.clone()),
-                perceptual_roughness: rough,
-                metallic: metal,
-                reflectance: 0.25,
-                emissive: glow,
-                ..default()
+            let look = |tint: Color, glow: LinearRgba| PropMaterial {
+                base: StandardMaterial { base_color: tint, perceptual_roughness: rough, metallic: metal, reflectance: 0.25, emissive: glow, ..default() },
+                extension: PropTiles { tiles: tiles.array.clone() },
             };
             let (ice, t) = (Color::srgb(0.62, 0.82, 1.0).to_linear(), tint.to_linear());
             let icy = Color::from(LinearRgba::rgb(ice.red * t.red, ice.green * t.green, ice.blue * t.blue));
-            [materials.add(look(tint, LinearRgba::BLACK)), materials.add(look(icy, LinearRgba::rgb(0.02, 0.05, 0.09)))]
+            [worn.add(look(tint, LinearRgba::BLACK)), worn.add(look(icy, LinearRgba::rgb(0.02, 0.05, 0.09)))]
         })
         .to_vec();
+    commands.insert_resource(tiles);
     // Broken open: plain, the colour of what it's made of.
     let inner = Stuff::ALL
         .map(|stuff| {
@@ -380,7 +384,7 @@ pub fn spawn(
 fn make(commands: &mut Commands, assets: &PropAssets, meshes: &mut Assets<Mesh>, props: &mut Props, piece: &Piece) -> (Entity, RigidBodyHandle) {
     let &Piece { shape, stuff, pos, rot, asleep } = piece;
     let body = props.physics.add_built(shape, stuff, pos, rot, asleep);
-    let mesh = props.mesh(meshes, shape);
+    let mesh = props.mesh(meshes, shape, stuff);
     let look = (Mesh3d(mesh), MeshMaterial3d(assets.look(stuff, false)));
     let prop = Prop { body, shape, stuff, health: Prop::toughness(shape, stuff) };
     let entity = commands.spawn((MazeEntity, prop, look, Transform::from_translation(pos).with_rotation(rot))).id();
@@ -490,7 +494,7 @@ fn simulate(
     mut rides: Query<(Entity, &mut Ride)>,
     mut world: ResMut<CollisionWorld>,
     mut state: ResMut<Props>,
-    mut props: Query<(Entity, &Prop, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut props: Query<(Entity, &Prop, &mut Transform, &mut MeshMaterial3d<PropMaterial>)>,
     (grip, assets): (Res<Grip>, Option<Res<PropAssets>>),
     mut sfx: ResMut<Sfx>,
     mut removed: RemovedComponents<Prop>,
@@ -703,7 +707,7 @@ fn break_props(
                 while 6 + split.count_ones() as usize > gibs.budget(12).max(6) && split != 0 {
                     split &= split - 1;
                 }
-                pieces = vec![state.shards(&mut meshes, shape, Way::Walls(false)), state.shards(&mut meshes, shape, Way::Walls(true))];
+                pieces = vec![state.shards(&mut meshes, shape, stuff, Way::Walls(false)), state.shards(&mut meshes, shape, stuff, Way::Walls(true))];
                 let (whole, halves) = (&pieces[0], &pieces[1]);
                 match (whole.len(), halves.len()) {
                     (6, 12) => (0..6).flat_map(|k| if split & (1 << k) != 0 { vec![&halves[2 * k], &halves[2 * k + 1]] } else { vec![&whole[k]] }).collect(),
@@ -712,12 +716,11 @@ fn break_props(
             }
             _ => {
                 let n = ((FRAGMENTS.0 + FRAGMENTS.1 * shape.size()).round() as usize).clamp(3, FRAGMENTS.2);
-                pieces = vec![state.shards(&mut meshes, shape, Way::Fragments(gibs.budget(n).max(2) as u8, rng.below(WAYS as usize) as u8))];
+                pieces = vec![state.shards(&mut meshes, shape, stuff, Way::Fragments(gibs.budget(n).max(2) as u8, rng.below(WAYS as usize) as u8))];
                 pieces[0].iter().collect()
             }
         };
-        let looks = [assets.look(stuff, false)];
-        let inner = assets.inner[stuff as usize].clone();
+        let (look, inner) = (assets.look(stuff, false), assets.inner[stuff as usize].clone());
         for piece in chosen {
             let at = solid.pos + solid.rot * piece.middle;
             let out = (solid.rot * piece.middle).normalize_or(Vec3::Y);
@@ -727,10 +730,9 @@ fn break_props(
             if let Some(axis) = piece.thin {
                 debris = debris.thin(axis);
             }
-            let outside = piece.parts.iter().zip(&looks).filter_map(|(m, look)| m.clone().map(|m| (Mesh3d(m), MeshMaterial3d(look.clone()))));
+            let outside = piece.outside.clone().map(|m| (Mesh3d(m), MeshMaterial3d(look.clone())));
             let cut = piece.cut.clone().map(|m| (Mesh3d(m), MeshMaterial3d(inner.clone())));
-            let parts: Vec<_> = outside.chain(cut).collect();
-            crate::effects::tear_off_parts(&mut commands, &mut gibs, parts, Transform::IDENTITY, (at, solid.rot), debris);
+            crate::effects::tear_off_parts(&mut commands, &mut gibs, (outside, cut), Transform::IDENTITY, (at, solid.rot), debris);
         }
     }
 }

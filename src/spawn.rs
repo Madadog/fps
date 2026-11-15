@@ -462,7 +462,7 @@ impl SpawnSettings {
 
 /// How `kind` is turned when put down facing `yaw`: square to the view (a
 /// wheel on its edge, its axle across the view).
-fn turned(kind: Spawnable, yaw: f32) -> Quat {
+pub(crate) fn turned(kind: Spawnable, yaw: f32) -> Quat {
     let rot = Quat::from_rotation_y(yaw);
     if kind == Spawnable::Prop(PropKind::Wheel) { rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) } else { rot }
 }

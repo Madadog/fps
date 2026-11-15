@@ -47,8 +47,11 @@
 //!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), e.g. walker:5,fly:3,cube:4,
-//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7:as=car; any
-//!   creature by the start of its name; extras: as=NAME (a name for it),
+//!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7:as=car,
+//!   ball:4@2:wood; any creature by the start of its name, any of the spawn
+//!   menu's shapes (box, ball, capsule, cylinder, cone, ramp, plank, wheel,
+//!   as big as psize, radius and long say, standing on the floor, made of
+//!   the stuff an extra names, else stuff's); extras: as=NAME (a name for it),
 //!   ally, none,
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, by any start of the name) stand
@@ -1227,6 +1230,21 @@ fn shoot(
                         pos.y += size * below;
                     }
                     let e = props::spawn_crate(&mut commands, cube_assets, &mut meshes, &mut props, pos, Quat::from_rotation_y(player.yaw), size);
+                    name(&mut shot, e);
+                    continue;
+                }
+                // The spawn menu's shapes (as big as it says), standing on
+                // the floor, in what an extra names (else the menu's stuff).
+                if let Some(prop) = crate::spawn::PropKind::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(kind)) {
+                    let what = Spawnable::Prop(prop);
+                    let (shape, rot) = (spawn.shape(what), crate::spawn::turned(what, player.yaw));
+                    let stuff = words.clone().find_map(|w| Stuff::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(w))).unwrap_or(spawn.stuff(what));
+                    let (_, half) = shape.form();
+                    let up = (0..8).map(|k| (rot * (Vec3::new([-1.0, 1.0][k & 1], [-1.0, 1.0][(k >> 1) & 1], [-1.0, 1.0][k >> 2]) * half)).y).fold(0.0, f32::max);
+                    if player.mode == MoveMode::Walk {
+                        pos.y = feet + up + 0.01;
+                    }
+                    let e = props::spawn(&mut commands, cube_assets, &mut meshes, &mut props, shape, stuff, pos, rot);
                     name(&mut shot, e);
                     continue;
                 }

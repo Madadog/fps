@@ -300,7 +300,8 @@ fn studio(
                         let shape: Shape = settings.shape(kind);
                         // (A wheel stands on its edge, as it's put down.)
                         let stand = if kind == Spawnable::Prop(PropKind::Wheel) { Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) } else { Quat::IDENTITY };
-                        let look = (Mesh3d(meshes.add(shape.mesh())), MeshMaterial3d(props.look(settings.stuff(kind), false)));
+                        let stuff = settings.stuff(kind);
+                        let look = (Mesh3d(meshes.add(crate::prop_looks::mesh(shape, stuff))), MeshMaterial3d(props.look(stuff, false)));
                         let root = commands.spawn((Transform::default(), Visibility::default(), layers.clone())).id();
                         commands.spawn((look, Transform::from_rotation(stand), ChildOf(root), layers.clone()));
                         root
