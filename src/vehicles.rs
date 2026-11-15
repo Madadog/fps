@@ -1,6 +1,9 @@
 //! Vehicles: a motorcycle, a sedan, a jeep and a helicopter. Some are
 //! parked near the start of open-air worlds, and the spawn menu puts down
-//! more. E gets in (near one) and out.
+//! more. E gets in (near one) and out: through the door on that side,
+//! which opens and shuts again, the body easing between standing beside it
+//! and the seat (the motorcycle's rider swinging a leg over), the controls
+//! taken only once sat down; at once if it's going fast.
 //!
 //! Each is a rigid body in the simulation ([`crate::physics`]): its boxes
 //! meet the world, the props and the other vehicles, sliding and tumbling
@@ -851,6 +854,7 @@ impl Vehicle {
             eye: self.pos + rot * s.eye,
             pivot: self.pos + Vec3::Y * s.camera.0,
             distance: s.camera.1,
+            sitting: 1.0,
         }
     }
 
@@ -1737,6 +1741,61 @@ pub struct Driving {
     pub burning: bool,
     /// The heading last frame: the view turns as the vehicle does.
     heading: f32,
+    /// Getting in or out of the one driven.
+    pub boarding: Option<Boarding>,
+}
+
+/// Getting in or out of a vehicle (seated all the while, easing between
+/// the seat and standing beside it): which, how far through (0 to 1),
+/// where the body stands outside (its middle, in the vehicle's frame), and
+/// which side that is (-1 left, 1 right).
+#[derive(Clone, Copy, Debug)]
+pub struct Boarding {
+    pub out: bool,
+    pub t: f32,
+    pub stand: Vec3,
+    pub side: f32,
+}
+
+/// How long getting in takes, and out (s); faster than this (m/s), it's
+/// done at once; how wide a door opens meanwhile (rad); how high the
+/// motorcycle's rider swings a leg over it (m).
+const BOARD: (f32, f32) = (0.45, 0.35);
+const BOARD_SPEED: f32 = 6.0;
+const BOARD_DOOR: f32 = 1.0;
+const SWING_OVER: f32 = 0.3;
+
+impl Boarding {
+    /// From standing at `stand` (the body's middle, in the world) into `v`,
+    /// or out of it to there.
+    fn new(v: &Vehicle, stand: Vec3, out: bool) -> Boarding {
+        let stand = v.rot.inverse() * (stand - v.pos);
+        Boarding { out, t: 0.0, stand, side: if stand.x < 0.0 { -1.0 } else { 1.0 } }
+    }
+
+    /// How far sat down: easing in, or out.
+    fn sitting(&self) -> f32 {
+        let s = self.t * self.t * (3.0 - 2.0 * self.t);
+        if self.out { 1.0 - s } else { s }
+    }
+
+    /// `seat` (in `v`) as it is this far through: the hips and the eye
+    /// between where they'd be standing and sitting (the motorcycle's rider
+    /// swinging a leg over it).
+    fn seat(&self, v: &Vehicle, mut seat: Seat) -> Seat {
+        let sitting = self.sitting();
+        let stand = v.pos + v.rot * self.stand;
+        let over = if v.kind == Kind::Motorcycle { Vec3::Y * SWING_OVER * (PI * sitting).sin() } else { Vec3::ZERO };
+        seat.hips = stand.lerp(seat.hips, sitting) + over;
+        seat.eye = (stand + Vec3::Y * EYE).lerp(seat.eye, sitting) + over;
+        seat.sitting = sitting;
+        seat
+    }
+
+    /// How far open the door it goes through is: out, then shut again.
+    fn door(&self) -> f32 {
+        BOARD_DOOR * (PI * self.t).sin().max(0.0)
+    }
 }
 
 #[derive(Resource)]
@@ -2010,6 +2069,7 @@ fn drive(
     if driving.vehicle.is_some_and(|e| rides.get(e).is_err()) || player.seat.is_none() {
         driving.vehicle = None;
         player.seat = None;
+        driving.boarding = None;
     }
     if !game.playing() || dt <= 0.0 {
         return;
@@ -2029,8 +2089,9 @@ fn drive(
     driving.overturned = near_ride.is_some_and(|(_, r)| r.v.overturned() && !r.v.flipping());
     // (Unless E picked something up or put it down, or the free camera's
     // out: the body's left be.)
-    // (Not lying limp, nor dead.)
-    if keys.just_pressed(KeyCode::KeyE) && !hands.took_e && player.free.is_none() && !player.limp && !player.dead {
+    // (Not lying limp, nor dead; nor getting in or out already.)
+    let busy = player.limp || player.dead || driving.boarding.is_some();
+    if keys.just_pressed(KeyCode::KeyE) && !hands.took_e && player.free.is_none() && !busy {
         // Lying the wrong way up, near it or in it: turned back over.
         let upset = driving.vehicle.or(near.map(|(e, _)| e)).filter(|e| rides.get(*e).is_ok_and(|(_, r)| r.v.overturned() && !r.v.flipping()));
         match (upset, driving.vehicle) {
@@ -2042,7 +2103,10 @@ fn drive(
             }
             (None, Some(e)) => {
                 let Ok((_, ride)) = rides.get(e) else { return };
+                // Out the door (over the side), unless it's going too fast
+                // for that: then at once.
                 match ride.v.way_out(&mut world) {
+                    Some(at) if ride.v.vel.length() <= BOARD_SPEED => driving.boarding = Some(Boarding::new(&ride.v, at, true)),
                     Some(at) => {
                         let (v, facing) = (ride.v.vel, ride.v.ahead());
                         player.seat = None;
@@ -2060,10 +2124,14 @@ fn drive(
                     driving.vehicle = Some(e);
                     let ahead = ride.v.ahead();
                     driving.heading = (-ahead.x).atan2(-ahead.z);
+                    // In through the door on this side (over it), seated
+                    // from the start; at once, if it's going too fast.
+                    let slow = ride.v.vel.length() <= BOARD_SPEED;
+                    driving.boarding = slow.then(|| Boarding::new(&ride.v, player.pos, false));
                     let p = &mut *player;
                     p.set_mode(MoveMode::Walk);
                     (p.sling, p.coast, p.dash, p.riding, p.hover) = (None, false, 0.0, false, None);
-                    p.seat = Some(ride.v.seat());
+                    p.seat = Some(driving.boarding.map_or(ride.v.seat(), |b| b.seat(&ride.v, ride.v.seat())));
                 }
             }
         }
@@ -2101,7 +2169,8 @@ fn drive(
             sfx.cue(Sound::Crash, Some(v.pos + Vec3::Y), (crash / 16.0).clamp(0.25, 1.3), (1.2 - crash / 60.0).clamp(0.7, 1.2));
         }
         // What it's asked to do this frame.
-        let held = driven && player.free.is_none();
+        // (Not while getting in or out.)
+        let held = driven && player.free.is_none() && driving.boarding.is_none();
         let mut c = if held { controls(&keys, ride.v.kind, &settings) } else { Controls::default() };
         if held && settings.steer_by_camera {
             c.steer = ride.v.steer_toward(player.yaw);
@@ -2173,8 +2242,10 @@ fn drive(
 
 /// After the step: the driver sits where the seat is now, and sees from
 /// there (or from behind); the HUD's numbers.
+#[allow(clippy::too_many_arguments)]
 fn ride_along(
     time: Res<Time>,
+    game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut world: ResMut<CollisionWorld>,
     mut player: ResMut<Player>,
@@ -2185,10 +2256,29 @@ fn ride_along(
     driving.kind = None;
     let Some(ride) = driving.vehicle.and_then(|e| rides.get(e).ok()) else { return };
     let v = &ride.v;
-    let seat = v.seat();
+    let mut seat = v.seat();
     let p = &mut *player;
     if p.seat.is_none() {
         return;
+    }
+    // Getting in or out: on through it; in, it's done; out, they're
+    // standing beside it.
+    if let Some(b) = &mut driving.boarding {
+        if game.simulating() {
+            b.t = (b.t + time.delta_secs() / if b.out { BOARD.1 } else { BOARD.0 }).min(1.0);
+        }
+        seat = b.seat(v, seat);
+        if b.t >= 1.0 {
+            let out = b.out.then(|| v.pos + v.rot * b.stand);
+            driving.boarding = None;
+            if let Some(at) = out {
+                p.seat = None;
+                p.place(at + Vec3::Y * EYE, v.ahead());
+                p.vel = v.vel;
+                driving.vehicle = None;
+                return;
+            }
+        }
     }
     p.seat = Some(seat);
     p.pos = seat.eye - Vec3::Y * EYE;
@@ -2506,9 +2596,25 @@ fn animate(
         ride.was = v.vel;
         let back = v.shown().inverse();
         let (feel, wind) = (back * (Vec3::NEG_Y * GRAVITY - speeding), back * -v.vel);
-        for p in ride.pieces.iter_mut().filter(|p| p.hinge.is_some() && !p.gone) {
-            if dt > 0.0 {
-                p.swing(feel, wind, dt);
+        // The front door on the side someone's getting in or out by opens
+        // and shuts again (if it's still latched; loose, it swings as it
+        // will); any other latched one's shut.
+        let boarding = driving.boarding.filter(|_| driving.vehicle == Some(e));
+        let front = |side: f32| {
+            let doors = ride.pieces.iter().enumerate().filter(|(_, p)| p.role == Role::Door(side));
+            doors.min_by(|a, b| a.1.pivot.z.total_cmp(&b.1.pivot.z)).map(|(k, _)| k)
+        };
+        let door = boarding.and_then(|b| front(b.side).map(|k| (k, b.door())));
+        for (k, p) in ride.pieces.iter_mut().enumerate().filter(|(_, p)| p.hinge.is_some() && !p.gone) {
+            if p.loose {
+                if dt > 0.0 {
+                    p.swing(feel, wind, dt);
+                }
+            } else {
+                p.open = match door {
+                    Some((d, open)) if d == k => open,
+                    _ => toward(p.open, 0.0, 3.0 * dt),
+                };
             }
             if let Ok(mut tf) = transforms.get_mut(p.entity) {
                 tf.rotation = p.turned();
@@ -4536,6 +4642,109 @@ mod tests {
         let s = v.spec();
         let grip = head + turn * (s.grips[1] - head);
         assert!(grip.distance(s.grips[1]) > 0.1 && (v.seat().reach[1] + s.hips).distance(grip) < 1e-4);
+    }
+
+    /// A world where E can be pressed by a sedan (with what [`drive`],
+    /// [`ride_along`] and [`animate`] need, the game running), the player
+    /// standing on the floor at `at` (x, z: in the sedan's frame).
+    fn by_a_sedan(x: f32, z: f32) -> (World, Entity) {
+        let mut w = World::new();
+        w.insert_resource(Time::<()>::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(ButtonInput::<KeyCode>::default());
+        w.insert_resource(floor(Vec::new()).world);
+        let mut player = Player::default();
+        player.pos = Vec3::new(x, HALF + RADIUS, z);
+        w.insert_resource(player);
+        w.insert_resource(Driving::default());
+        w.insert_resource(Combat::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(Sfx::default());
+        w.insert_resource(crate::hands::Hands::default());
+        w.insert_resource(Grip::default());
+        let e = spawned(&mut w, Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY));
+        (w, e)
+    }
+
+    /// A frame of `w`, the keys `held` (each just pressed).
+    fn frame(w: &mut World, held: &[KeyCode]) {
+        use bevy::ecs::system::RunSystemOnce;
+        w.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        let mut keys = w.resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.release_all();
+        for k in held {
+            keys.press(*k);
+        }
+        w.run_system_once(drive).unwrap();
+        w.run_system_once(ride_along).unwrap();
+        w.run_system_once(animate).unwrap();
+    }
+
+    #[test]
+    fn getting_in_eases_into_the_seat_through_the_door_and_getting_out_ends_where_the_way_out_is() {
+        let (mut w, e) = by_a_sedan(-1.5, -0.3);
+        let standing = w.resource::<Player>().eye();
+        frame(&mut w, &[KeyCode::KeyE]);
+        let door = |w: &World| {
+            let ride = w.get::<Ride>(e).unwrap();
+            ride.pieces.iter().filter(|p| p.role == Role::Door(-1.0)).min_by(|a, b| a.pivot.z.total_cmp(&b.pivot.z)).unwrap().open
+        };
+        // Seated from the start, but standing where they were, easing in.
+        let p = w.resource::<Player>();
+        assert!(p.seat.is_some_and(|s| s.sitting < 0.1) && p.eye().distance(standing) < 0.2, "{}", p.eye());
+        assert!(w.resource::<Driving>().boarding.is_some_and(|b| !b.out && b.side < 0.0));
+        // Halfway: the driver's door wide, the keys not heeded (E nor W).
+        for _ in 0..13 {
+            frame(&mut w, &[KeyCode::KeyW, KeyCode::KeyE]);
+        }
+        assert!(door(&w) > 0.8, "{}", door(&w));
+        assert!(w.resource::<Driving>().boarding.is_some_and(|b| !b.out) && w.get::<Ride>(e).unwrap().controls.throttle == 0.0);
+        // Done in its time: sat down, the door shut, driving.
+        for _ in 0..15 {
+            frame(&mut w, &[]);
+        }
+        let seat = w.get::<Ride>(e).unwrap().v.seat();
+        let p = w.resource::<Player>();
+        assert!(w.resource::<Driving>().boarding.is_none() && p.seat.is_some_and(|s| s.sitting == 1.0) && p.eye().distance(seat.eye) < 1e-3);
+        assert!(door(&w) < 0.05, "{}", door(&w));
+        frame(&mut w, &[KeyCode::KeyW]);
+        assert!(w.get::<Ride>(e).unwrap().controls.throttle > 0.0);
+        // Out: still seated until it's done, then standing at the way out.
+        let v = w.get::<Ride>(e).unwrap().v.clone();
+        let out = v.way_out(&mut w.resource_mut::<CollisionWorld>()).unwrap();
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Player>().seat.is_some() && w.resource::<Driving>().boarding.is_some_and(|b| b.out));
+        for _ in 0..22 {
+            frame(&mut w, &[]);
+        }
+        let p = w.resource::<Player>();
+        assert!(p.seat.is_none() && w.resource::<Driving>().vehicle.is_none() && p.pos.distance(out) < 0.05, "{} {out}", p.pos);
+        // Going fast, out at once.
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Driving>().boarding.is_some());
+        for _ in 0..30 {
+            frame(&mut w, &[]);
+        }
+        w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * 10.0;
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Player>().seat.is_none() && w.resource::<Driving>().boarding.is_none());
+    }
+
+    #[test]
+    fn the_motorcycle_rider_swings_a_leg_over() {
+        let mut v = Vehicle::new(Kind::Motorcycle, Vec3::ZERO, Quat::IDENTITY);
+        v.steer = 0.0;
+        let stand = Vec3::new(-1.0, HALF + RADIUS, 0.2);
+        let mut b = Boarding::new(&v, stand, false);
+        let seat = v.seat();
+        b.t = 0.5;
+        let half = b.seat(&v, seat);
+        let straight = stand.lerp(seat.hips, b.sitting());
+        assert!(half.hips.y > straight.y + 0.2 && half.sitting > 0.4 && half.sitting < 0.6, "{} {}", half.hips, straight);
+        b.t = 1.0;
+        assert!(b.seat(&v, seat).hips.distance(seat.hips) < 1e-5 && b.door() < 1e-5);
     }
 
     /// The models' assets, none of them made into meshes (each wreck in

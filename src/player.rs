@@ -273,6 +273,8 @@ pub struct Seat {
     pub eye: Vec3,
     pub pivot: Vec3,
     pub distance: f32,
+    /// How far sat down (1), from standing beside it (0): getting in or out.
+    pub sitting: f32,
 }
 
 #[derive(Resource, Default)]

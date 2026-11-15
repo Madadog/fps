@@ -4052,10 +4052,11 @@ fn animate_avatar(
     if tool.arrived > 1e-3 && player.seat.is_none() {
         pose = pose.mix(&brace_pose(), ease_in_out(tool.arrived));
     }
+    // (Getting in or out: between standing and sitting.)
     let rot = match player.seat {
         Some(seat) => {
             *root = Transform::from_translation(seat.hips - seat.rot * WALKER_JOINTS[walker::PELVIS].1).with_rotation(seat.rot);
-            pose = seat_pose(&seat);
+            pose = pose.mix(&seat_pose(&seat), seat.sitting.clamp(0.0, 1.0));
             seat.rot
         }
         None => root.rotation,
