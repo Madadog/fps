@@ -568,8 +568,9 @@ pub(crate) struct ModelAssets {
     /// Per side: lit, coloured by the meshes (they don't glow: their eyes
     /// do).
     body: Vec<Handle<StandardMaterial>>,
-    /// Eyes: always bright.
+    /// Eyes: always bright; shut, on a corpse.
     glow: Handle<StandardMaterial>,
+    pub(crate) shut: Handle<StandardMaterial>,
     /// Flashing after being shot.
     pub(crate) hurt: Handle<StandardMaterial>,
     /// The weapons held in a fist, in the order of [`ARMS`]: frame, moving
@@ -1664,6 +1665,7 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
         // (Lit as anything else is: only the eyes glow.)
         body: (0..COLORS.len()).map(|_| materials.add(StandardMaterial { perceptual_roughness: 0.85, reflectance: 0.15, ..default() })).collect(),
         glow: materials.add(StandardMaterial { base_color: srgb(255, 214, 96), unlit: true, ..default() }),
+        shut: materials.add(StandardMaterial { base_color: srgb(40, 34, 30), perceptual_roughness: 0.9, ..default() }),
         hurt: materials.add(StandardMaterial { emissive: LinearRgba::rgb(6.0, 2.4, 2.2), ..default() }),
         arms,
         star,
@@ -2220,7 +2222,7 @@ pub(crate) fn animate_creatures(
         }
         let before = b.body.vel - landed.map_or(Vec3::ZERO, |l| l.added);
         if std::mem::take(&mut b.knocked) && settings.ragdolls && !b.limp && b.alive() && rig.posed
-            && let Some(limbs) = limbs_of(rig, b, &assets, &looks, &parts)
+            && let Some(limbs) = limbs_of(rig, b, &assets, &looks, &parts, false)
         {
             use crate::ragdoll::{Build, Lay, Owner};
             let build = match b.species {
@@ -2305,7 +2307,7 @@ pub(crate) fn animate_creatures(
             // there's room for one.)
             let limp = !rig.torn && !b.gibbed && {
                 let (mass, push, full) = (crate::gravity::weight(b.species), landed.map(|l| l.push), b.full);
-                limbs_of(rig, b, &assets, &looks, &parts).is_some_and(|limbs| {
+                limbs_of(rig, b, &assets, &looks, &parts, true).is_some_and(|limbs| {
                     let build = crate::ragdoll::Build::Jointed;
                     let lay = crate::ragdoll::Lay { limbs, mass, vel: before, push, build, owner: None, rig: None, chain: false, full };
                     crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay)
@@ -2354,6 +2356,9 @@ const CHAIN_BEND: f32 = 1.4;
 
 /// How long a blow's landing is remembered for a ragdoll it makes (s).
 const LANDED: f32 = 0.3;
+
+/// A corpse's eyes, shut: as tall as this share of open.
+const SHUT: f32 = 0.2;
 
 /// A creature's model's parts flashing from a hit (`flash`), or back in
 /// their own colours (all but those that glow).
@@ -2404,7 +2409,8 @@ pub(crate) fn hang_of(species: Species, k: usize) -> crate::ragdoll::Hang {
 /// A creature's model's parts as a ragdoll takes them ([`crate::ragdoll`]):
 /// how each looks, where it's drawn, its mesh's bounds, what it hangs
 /// from and how; a centipede's segments one after another, each with its
-/// legs, fangs and eyes fixed on it. None if any part's missing.
+/// legs, fangs and eyes fixed on it. A `dead` one's eyes are shut. None if
+/// any part's missing.
 #[allow(clippy::type_complexity)]
 fn limbs_of(
     rig: &Rig,
@@ -2412,6 +2418,7 @@ fn limbs_of(
     assets: &ModelAssets,
     looks: &Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
     parts: &Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
+    dead: bool,
 ) -> Option<Vec<crate::ragdoll::Limb>> {
     use crate::ragdoll::{Hang, Limb};
     let limb = |part: Entity, parent: Option<usize>, fixed: bool, hang: Hang, at: Option<Vec3>| -> Option<Limb> {
@@ -2442,7 +2449,16 @@ fn limbs_of(
     rig.parts
         .iter()
         .enumerate()
-        .map(|(k, &part)| limb(part, joints.get(k).and_then(|j| j.0), glows(b.species, k), hang_of(b.species, k), None))
+        .map(|(k, &part)| {
+            let mut limb = limb(part, joints.get(k).and_then(|j| j.0), glows(b.species, k), hang_of(b.species, k), None)?;
+            // Dead, its eyes shut: dull, and flattened to slits.
+            if dead && glows(b.species, k) {
+                limb.look.1 = MeshMaterial3d(assets.shut.clone());
+                let (at, flat) = (Transform::from_translation(limb.centre), Transform::from_scale(Vec3::new(1.0, SHUT, 1.0)));
+                limb.global = limb.global.mul_transform(at * flat * Transform::from_translation(-limb.centre));
+            }
+            Some(limb)
+        })
         .collect()
 }
 

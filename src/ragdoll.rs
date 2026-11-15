@@ -210,6 +210,12 @@ impl Ragdolls {
         self.corpses.iter().map(|c| c.bodies.clone()).collect()
     }
 
+    /// Every ragdoll's pieces.
+    #[cfg(test)]
+    pub fn pieces(&self) -> Vec<Entity> {
+        self.corpses.iter().flat_map(|c| c.pieces.iter().map(|p| p.entity)).collect()
+    }
+
     /// How heavy each of each ragdoll's bodies is.
     #[cfg(test)]
     pub fn masses(&self) -> Vec<Vec<f32>> {

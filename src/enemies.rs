@@ -6628,6 +6628,30 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_hopper_shuts_its_eyes() {
+        // Killed, lying as a corpse: its eyes dull and flattened to slits.
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        app.world_mut().resource_mut::<EnemySettings>().speed[Species::Hopper as usize] = 0.0;
+        let e = put(&mut app, Species::Hopper, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..30 {
+            app.update();
+        }
+        let full = brain(&app, e).full;
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.wound(0, full, Who::Player);
+        app.update();
+        app.update();
+        let shut = app.world().resource::<models::ModelAssets>().shut.clone();
+        let pieces = app.world().resource::<crate::ragdoll::Ragdolls>().pieces();
+        let eyes: Vec<Vec3> = pieces
+            .iter()
+            .filter(|p| app.world().get::<MeshMaterial3d<StandardMaterial>>(**p).is_some_and(|m| m.0 == shut))
+            .filter_map(|p| app.world().get::<Transform>(*p).map(|t| t.scale))
+            .collect();
+        assert!(!eyes.is_empty() && eyes.iter().all(|s| s.y < s.x * 0.5), "{eyes:?}");
+    }
+
+    #[test]
     fn a_ragdoll_wears_its_own_colours_and_flashes_when_hurt() {
         let ground = HALF + RADIUS;
         let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
