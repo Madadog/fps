@@ -252,11 +252,19 @@ pub struct Debris {
     /// A piece of a picture, facing the view: how far it's turned.
     pub flat: Option<f32>,
     pub resting: bool,
+    /// A board or a panel: the way it's thin (in its own frame), which
+    /// ends up straight up once it's come to rest, so it lies flat.
+    pub thin: Option<Vec3>,
 }
 
 impl Debris {
     pub fn new(vel: Vec3, spin: Vec3, radius: f32, life: f32, flat: bool) -> Debris {
-        Debris { vel, spin, radius, age: 0.0, life, flat: flat.then_some(0.0), resting: false }
+        Debris { vel, spin, radius, age: 0.0, life, flat: flat.then_some(0.0), resting: false, thin: None }
+    }
+
+    /// Thin along `axis` (in its own frame): it lies flat once it's down.
+    pub fn thin(self, axis: Vec3) -> Debris {
+        Debris { thin: Some(axis), ..self }
     }
 }
 
@@ -801,6 +809,12 @@ fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f3
             d.spin *= 0.6;
             if d.vel.length() < SETTLE && n.y > 0.6 {
                 (d.resting, d.vel) = (true, Vec3::ZERO);
+                // (Lying flat on what it came to rest on.)
+                if let Some(axis) = d.thin {
+                    let up = tf.rotation * axis;
+                    tf.rotation = Quat::from_rotation_arc(up, if up.dot(n) >= 0.0 { n } else { -n }) * tf.rotation;
+                    return;
+                }
             }
         }
         None => tf.translation += step,
@@ -823,13 +837,28 @@ pub fn tear_off(
     (at, rot): (Vec3, Quat),
     debris: Debris,
 ) -> bool {
+    tear_off_parts(commands, gibs, [look], offset, (at, rot), debris)
+}
+
+/// [`tear_off`], looking like all of `looks` (each placed `offset` from its
+/// middle).
+pub fn tear_off_parts(
+    commands: &mut Commands,
+    gibs: &mut Gibs,
+    looks: impl IntoIterator<Item = (Mesh3d, MeshMaterial3d<StandardMaterial>)>,
+    offset: Transform,
+    (at, rot): (Vec3, Quat),
+    debris: Debris,
+) -> bool {
     if gibs.made >= gibs.most {
         return false;
     }
     gibs.made += 1;
     let placed = Transform::from_translation(at).with_rotation(rot);
     let root = commands.spawn((MazeEntity, placed, Visibility::default(), debris)).id();
-    commands.spawn((look, offset, ChildOf(root)));
+    for look in looks {
+        commands.spawn((look, offset, ChildOf(root)));
+    }
     true
 }
 

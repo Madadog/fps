@@ -43,8 +43,14 @@ use crate::{CurrentWorld, GameState, Level, MazeEntity, MenuTab};
 const THUD: f32 = 4.5;
 const KNOCK_SAFE: f32 = 9.0;
 const KNOCK_HARM: f32 = 3.0;
-/// How many pieces a broken prop comes apart into, from and to.
-const CHUNKS: (usize, usize) = (6, 10);
+/// How many fragments a broken prop (not a crate) comes apart into: so
+/// many, and so many more for each metre of its size, up to so many.
+const FRAGMENTS: (f32, f32, usize) = (2.0, 5.0, 14);
+/// A crate's walls are so thick for each metre of its smallest side,
+/// within these (m).
+const WALL: (f32, f32, f32) = (0.06, 0.015, 0.1);
+/// Ways each shape may break, to pick from at random.
+const WAYS: u64 = 3;
 
 /// Light wooden crates (kg/m³): a 1 m cube weighs 30 kg.
 pub const DENSITY: f32 = 30.0;
@@ -71,6 +77,8 @@ impl Prop {
 pub struct PropAssets {
     /// Per [`Stuff`]: as it is, and frozen in place.
     looks: Vec<[Handle<StandardMaterial>; 2]>,
+    /// Per [`Stuff`]: broken open, plain, in its colour.
+    inner: Vec<Handle<StandardMaterial>>,
 }
 
 impl PropAssets {
@@ -115,6 +123,7 @@ pub struct Props {
     /// Each prop's speed last frame, to hear knocks by.
     speeds: HashMap<RigidBodyHandle, Vec3>,
     meshes: HashMap<[u32; 4], Handle<Mesh>>,
+    shards: HashMap<([u32; 4], Way), Arc<Vec<ShardLook>>>,
     /// A new world's surfaces being made on another thread (a big world's
     /// take a while): props hold still until they're in.
     surfaces: Option<Arc<OnceLock<Option<Collider>>>>,
@@ -162,16 +171,77 @@ impl Props {
 
     /// The mesh for `shape` (made once for each size).
     fn mesh(&mut self, meshes: &mut Assets<Mesh>, shape: Shape) -> Handle<Mesh> {
-        let key = match shape {
-            Shape::Box(s) => [0, s.x.to_bits(), s.y.to_bits(), s.z.to_bits()],
-            Shape::Ball(r) => [1, r.to_bits(), 0, 0],
-            Shape::Capsule(r, l) => [2, r.to_bits(), l.to_bits(), 0],
-            Shape::Cylinder(r, h) => [3, r.to_bits(), h.to_bits(), 0],
-            Shape::Cone(r, h) => [4, r.to_bits(), h.to_bits(), 0],
-            Shape::Wedge(s) => [5 | s.x.to_bits() << 3, s.y.to_bits(), s.z.to_bits(), 5],
-        };
-        self.meshes.entry(key).or_insert_with(|| meshes.add(shape.mesh())).clone()
+        self.meshes.entry(key(shape)).or_insert_with(|| meshes.add(shape.mesh())).clone()
     }
+
+    /// What `shape` comes apart into (made once for each shape and way):
+    /// see [`shards`].
+    fn shards(&mut self, meshes: &mut Assets<Mesh>, shape: Shape, way: Way) -> Arc<Vec<ShardLook>> {
+        let made = self.shards.entry((key(shape), way)).or_insert_with(|| {
+            let parts = surface(shape);
+            let pieces = match (way, shape) {
+                (Way::Walls(split), Shape::Box(size)) => {
+                    let thick = (size.min_element() * WALL.0).clamp(WALL.1, WALL.2);
+                    crate::shards::panels(&parts, size, thick, [split; 6])
+                }
+                (Way::Fragments(n, seed), _) => crate::shards::shatter(&parts, n.max(2) as usize, seed as u64),
+                (Way::Walls(_), _) => crate::shards::shatter(&parts, 6, 0),
+            };
+            let looks = pieces
+                .into_iter()
+                .filter_map(|piece| {
+                    let (middle, half) = piece.bounds()?;
+                    let piece = piece.moved(-middle);
+                    let mut mesh = |t: &crate::shards::Tris| (!t.is_empty()).then(|| meshes.add(t.mesh()));
+                    // (A panel's thin across its face.)
+                    let thin = matches!(way, Way::Walls(_)).then(|| Vec3::AXES[half.min_position()]);
+                    let parts = piece.parts.iter().map(&mut mesh).collect();
+                    Some(ShardLook { parts, cut: mesh(&piece.cut), middle, half, thin })
+                })
+                .collect();
+            Arc::new(looks)
+        });
+        made.clone()
+    }
+}
+
+/// A shape's key, for what's made once for each.
+fn key(shape: Shape) -> [u32; 4] {
+    match shape {
+        Shape::Box(s) => [0, s.x.to_bits(), s.y.to_bits(), s.z.to_bits()],
+        Shape::Ball(r) => [1, r.to_bits(), 0, 0],
+        Shape::Capsule(r, l) => [2, r.to_bits(), l.to_bits(), 0],
+        Shape::Cylinder(r, h) => [3, r.to_bits(), h.to_bits(), 0],
+        Shape::Cone(r, h) => [4, r.to_bits(), h.to_bits(), 0],
+        Shape::Wedge(s) => [5 | s.x.to_bits() << 3, s.y.to_bits(), s.z.to_bits(), 5],
+    }
+}
+
+/// A prop's surface, in its parts (each with its own picture: see
+/// [`PropAssets::looks`]).
+fn surface(shape: Shape) -> Vec<crate::shards::Tris> {
+    vec![crate::shards::Tris::from_mesh(&shape.mesh())]
+}
+
+/// How a prop comes apart: a crate as its walls (each whole, or each split
+/// in two: see [`crate::shards::panels`]); anything else in so many
+/// fragments, one of a few ways.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Way {
+    Walls(bool),
+    Fragments(u8, u8),
+}
+
+/// A piece of a broken prop, ready to show: the meshes of its outside, as
+/// the prop's parts, and of where it was broken open, all about its middle;
+/// where that middle was in the prop, and how far it reaches from there;
+/// which way it's thin, if it's a panel.
+struct ShardLook {
+    parts: Vec<Option<Handle<Mesh>>>,
+    cut: Option<Handle<Mesh>>,
+    middle: Vec3,
+    half: Vec3,
+    thin: Option<Vec3>,
 }
 
 /// What the physics is doing, for the menu's Physics page and the readout
@@ -271,7 +341,22 @@ fn load(mut commands: Commands, server: Res<AssetServer>, mut materials: ResMut<
             [materials.add(look(tint, LinearRgba::BLACK)), materials.add(look(icy, LinearRgba::rgb(0.02, 0.05, 0.09)))]
         })
         .to_vec();
-    commands.insert_resource(PropAssets { looks });
+    // Broken open: plain, the colour of what it's made of.
+    let inner = Stuff::ALL
+        .map(|stuff| {
+            let colour = match stuff {
+                Stuff::Crate => Color::srgb(0.86, 0.68, 0.45),
+                Stuff::Wood => Color::srgb(0.8, 0.6, 0.4),
+                Stuff::Stone => Color::srgb(0.6, 0.59, 0.57),
+                Stuff::Steel => Color::srgb(0.55, 0.58, 0.62),
+                Stuff::Rubber => Color::srgb(0.6, 0.2, 0.12),
+                Stuff::Ice => Color::srgb(0.8, 0.92, 1.0),
+                Stuff::Foam => Color::srgb(1.0, 0.9, 0.6),
+            };
+            materials.add(StandardMaterial { base_color: colour, perceptual_roughness: 0.95, reflectance: 0.2, ..default() })
+        })
+        .to_vec();
+    commands.insert_resource(PropAssets { looks, inner });
 }
 
 /// A prop: `shape`, made of `stuff`, at `pos` turned `rot`.
@@ -571,7 +656,9 @@ fn simulate(
 /// The blows the props took: with breaking on, they wear down those that
 /// can break, and those worn out break: gone (and their joints with them;
 /// whatever rested on them falls), with a burst of splinters, a crack, and
-/// their pieces flung out with how they were going and the blow.
+/// their pieces flung out with how they were going and the blow: a crate's
+/// walls, or fragments of anything else, more for bigger ones (as many as
+/// the pieces kept allow: [`crate::effects::Gibs`]; see [`crate::shards`]).
 #[allow(clippy::too_many_arguments)]
 fn break_props(
     mut commands: Commands,
@@ -602,55 +689,54 @@ fn break_props(
         let Ok(prop) = props.get(e) else { continue };
         let Some(solid) = state.physics.solid(prop.body, prop.shape) else { continue };
         commands.entity(e).despawn();
-        let (stuff, half) = (prop.stuff, prop.shape.form().1);
+        let (stuff, shape) = (prop.stuff, prop.shape);
         let burst = if matches!(stuff, Stuff::Crate | Stuff::Wood) { crate::effects::Burst::Splinters } else { crate::effects::Burst::Dust };
         effects.burst(burst, solid.pos, blow.normalize_or(Vec3::Y));
-        sfx.cue(Sound::CrateBreak, Some(solid.pos), 1.0, (1.0 / prop.shape.size().sqrt()).clamp(0.7, 1.4));
-        let n = CHUNKS.0 + rng.below(CHUNKS.1 - CHUNKS.0 + 1);
-        let n = gibs.budget(n);
+        sfx.cue(Sound::CrateBreak, Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
         let unit = |rng: &mut crate::maze::Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
-        let look = assets.look(stuff, false);
-        for (centre, h) in chunks(half, n, rng) {
-            let at = solid.pos + solid.rot * centre;
-            let out = (solid.rot * centre).normalize_or(Vec3::Y);
+        let pieces: Vec<Arc<Vec<ShardLook>>>;
+        let chosen: Vec<&ShardLook> = match (shape, stuff) {
+            // A crate: its six walls, a few split in two between boards
+            // (fewer if fewer pieces may be made).
+            (Shape::Box(_), Stuff::Crate) => {
+                let mut split = rng.below(64) as u8;
+                while 6 + split.count_ones() as usize > gibs.budget(12).max(6) && split != 0 {
+                    split &= split - 1;
+                }
+                pieces = vec![state.shards(&mut meshes, shape, Way::Walls(false)), state.shards(&mut meshes, shape, Way::Walls(true))];
+                let (whole, halves) = (&pieces[0], &pieces[1]);
+                match (whole.len(), halves.len()) {
+                    (6, 12) => (0..6).flat_map(|k| if split & (1 << k) != 0 { vec![&halves[2 * k], &halves[2 * k + 1]] } else { vec![&whole[k]] }).collect(),
+                    _ => whole.iter().collect(),
+                }
+            }
+            _ => {
+                let n = ((FRAGMENTS.0 + FRAGMENTS.1 * shape.size()).round() as usize).clamp(3, FRAGMENTS.2);
+                pieces = vec![state.shards(&mut meshes, shape, Way::Fragments(gibs.budget(n).max(2) as u8, rng.below(WAYS as usize) as u8))];
+                pieces[0].iter().collect()
+            }
+        };
+        let looks = [assets.look(stuff, false)];
+        let inner = assets.inner[stuff as usize].clone();
+        for piece in chosen {
+            let at = solid.pos + solid.rot * piece.middle;
+            let out = (solid.rot * piece.middle).normalize_or(Vec3::Y);
             let vel = solid.vel + blow + out * (1.5 + 2.0 * unit(rng)) + Vec3::Y * (1.0 + unit(rng));
-            let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 16.0;
-            let mesh = meshes.add(chunk_mesh(centre, h, half));
-            let debris = crate::effects::Debris::new(vel, spin, h.min_element().max(0.02), 5.0 + 3.0 * unit(rng), false);
-            crate::effects::tear_off(&mut commands, &mut gibs, (Mesh3d(mesh), MeshMaterial3d(look.clone())), Transform::IDENTITY, (at, solid.rot), debris);
+            let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 12.0;
+            let mut debris = crate::effects::Debris::new(vel, spin, piece.half.min_element().max(0.01), 5.0 + 3.0 * unit(rng), false);
+            if let Some(axis) = piece.thin {
+                debris = debris.thin(axis);
+            }
+            let outside = piece.parts.iter().zip(&looks).filter_map(|(m, look)| m.clone().map(|m| (Mesh3d(m), MeshMaterial3d(look.clone()))));
+            let cut = piece.cut.clone().map(|m| (Mesh3d(m), MeshMaterial3d(inner.clone())));
+            let parts: Vec<_> = outside.chain(cut).collect();
+            crate::effects::tear_off_parts(&mut commands, &mut gibs, parts, Transform::IDENTITY, (at, solid.rot), debris);
         }
     }
 }
 
-/// A piece of a box (`whole` half its size each way) `half` its size each
-/// way about `centre` (from the box's middle), its middle at the origin:
-/// each face showing its part of the box's picture, as it was on the box.
-fn chunk_mesh(centre: Vec3, half: Vec3, whole: Vec3) -> Mesh {
-    let mut mesh: Mesh = Cuboid::from_size(half * 2.0).into();
-    let positions: Vec<Vec3> = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-        Some(bevy::mesh::VertexAttributeValues::Float32x3(v)) => v.iter().map(|p| Vec3::from_array(*p)).collect(),
-        _ => return mesh,
-    };
-    let normals: Vec<Vec3> = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
-        Some(bevy::mesh::VertexAttributeValues::Float32x3(v)) => v.iter().map(|p| Vec3::from_array(*p)).collect(),
-        _ => return mesh,
-    };
-    // Across each face, along the box's other two sides.
-    let share = |p: Vec3, k: usize| (p[k] + whole[k]) / (2.0 * whole[k]).max(1e-4);
-    let uvs: Vec<[f32; 2]> = positions
-        .iter()
-        .zip(&normals)
-        .map(|(p, n)| {
-            let p = *p + centre;
-            let (u, v) = if n.x.abs() > 0.5 { (2, 1) } else if n.y.abs() > 0.5 { (0, 2) } else { (0, 1) };
-            [share(p, u), 1.0 - share(p, v)]
-        })
-        .collect();
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    mesh
-}
-
-/// A box `half` its size each way (about its middle) cut into `n` pieces:
+/// A box `half` its size each way (about its middle) cut into `n` pieces
+/// (a pane of glass broken: [`crate::windows`]):
 /// each time the biggest one so far cut across its longest side, somewhere
 /// near the middle. Each piece's middle and half its size.
 pub fn chunks(half: Vec3, n: usize, rng: &mut crate::maze::Rng) -> Vec<(Vec3, Vec3)> {
@@ -755,7 +841,7 @@ mod tests {
         w.insert_resource(PhysicsSettings::default());
         w.insert_resource(PhysicsReadout::default());
         w.insert_resource(Assets::<Mesh>::default());
-        w.insert_resource(PropAssets { looks: Stuff::ALL.iter().map(|_| [Handle::default(), Handle::default()]).collect() });
+        w.insert_resource(PropAssets { looks: Stuff::ALL.iter().map(|_| [Handle::default(), Handle::default()]).collect(), inner: vec![Handle::default(); Stuff::ALL.len()] });
         w.insert_resource(Props::default());
         let stuffs = stuffs.to_vec();
         let made = w
@@ -793,6 +879,63 @@ mod tests {
         w.resource_mut::<crate::PlayerSettings>().prop_damage = false;
         shoot(&mut w, made[0], 50);
         assert!(w.get_entity(made[0]).is_ok());
+    }
+
+    #[test]
+    fn broken_props_come_apart_into_their_own_pieces() {
+        // A crate: its six walls (some split in two), each its outside and
+        // where it broke; a second crate the same size breaks into the same
+        // meshes. A wooden ball: fragments of itself, more for a bigger one.
+        use crate::effects::Debris;
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, made) = yard(&[Stuff::Crate, Stuff::Crate]);
+        let pieces = |w: &mut World| -> Vec<usize> {
+            let mut q = w.query::<(&Debris, &Children)>();
+            q.iter(w).map(|(_, c)| c.len()).collect()
+        };
+        let smash = |w: &mut World, e: Entity| {
+            w.resource_mut::<Props>().hits.push((e, Vec3::ZERO, Vec3::X, 1000.0));
+            w.run_system_once(break_props).unwrap();
+            w.insert_resource(crate::effects::Gibs::default());
+        };
+        smash(&mut w, made[0]);
+        let first = pieces(&mut w);
+        assert!((6..=12).contains(&first.len()) && first.iter().all(|c| *c == 2), "{first:?}");
+        let meshes = w.resource::<Assets<Mesh>>().len();
+        smash(&mut w, made[1]);
+        assert!(pieces(&mut w).len() > first.len());
+        assert_eq!(w.resource::<Assets<Mesh>>().len(), meshes, "made the walls again");
+        let mut counts = Vec::new();
+        for r in [0.25, 1.0] {
+            let (mut w, _) = yard(&[]);
+            let ball = w
+                .run_system_once(move |mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                    spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Ball(r), Stuff::Wood, Vec3::Y * 2.0, Quat::IDENTITY)
+                })
+                .unwrap();
+            smash(&mut w, ball);
+            let made = pieces(&mut w);
+            assert!(made.len() >= 3 && made.iter().all(|c| *c == 2), "{made:?}");
+            counts.push(made.len());
+        }
+        assert!(counts[1] > counts[0], "{counts:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn how_long_breaking_fifty_crates_takes() {
+        // A blast in fifty crates (their walls made once, then shared).
+        use bevy::ecs::system::RunSystemOnce;
+        for round in 0..2 {
+            let (mut w, made) = yard(&[Stuff::Crate; 50]);
+            w.insert_resource(crate::effects::Gibs::new(1000));
+            for (k, e) in made.iter().enumerate() {
+                w.resource_mut::<Props>().hits.push((*e, Vec3::ZERO, Vec3::X, 1000.0 + k as f32));
+            }
+            let t = std::time::Instant::now();
+            w.run_system_once(break_props).unwrap();
+            eprintln!("round {round}: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     #[test]
@@ -834,6 +977,10 @@ mod tests {
                 assert!(h.min_element() > 0.0);
             }
         }
+    }
+
+    #[test]
+    fn what_breaks_and_how_much_it_takes() {
         // What breaks and how much it takes: a metre's crate 120, half the
         // size 60; stone, steel and rubber never.
         assert_eq!(Prop::toughness(Shape::Box(Vec3::ONE), Stuff::Crate), 120.0);

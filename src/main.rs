@@ -33,6 +33,7 @@ mod procedural;
 mod props;
 mod ragdoll;
 mod sfx;
+mod shards;
 mod shadows;
 mod sky;
 mod spawn;
