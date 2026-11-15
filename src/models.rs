@@ -31,6 +31,12 @@
 //! ghost. (Energy balls are always their sprites: a ball
 //! looks the same from anywhere.)
 //!
+//! A creature's model is posed only while it's in the main camera's view
+//! (a padded sphere round it tested against the view's frustum), and, far
+//! off, only on the frames it thinks; each pose catches up the time since
+//! the last. Killing one, and its hurt flash coming or going, are seen to
+//! whatever.
+//!
 //! In third person the player is a walker too, in the grey of the gun
 //! sprite's hand and holding the weapon. It stands about, walks and runs,
 //! blending between them with its speed; leans into turns, speeding up and
@@ -1674,6 +1680,9 @@ pub struct Rig {
     held: Option<Held>,
     /// A centipede's segments.
     segments: Vec<SegmentRig>,
+    /// Time since it was last posed (s), and whether it ever has been.
+    idle: f32,
+    posed: bool,
 }
 
 #[derive(Component)]
@@ -1854,7 +1863,7 @@ fn rig_new_creatures(
             .collect();
         let time = rand().abs() * 10.0;
         let (phase, hunt, gaze) = (0.0, 0.0, Quat::IDENTITY);
-        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, torn: false, gaze, held, segments };
+        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, torn: false, gaze, held, segments, idle: 0.0, posed: false };
         commands.entity(entity).insert(rig);
     }
 }
@@ -2040,11 +2049,37 @@ fn hold_weapons(
     }
 }
 
+/// Whether a creature's model needs posing this frame: out of the main
+/// camera's view (`seen` says whether its padded bounds are in it), or far
+/// off and not thinking this frame, it waits, unless something can't: it's
+/// never been posed, it's just been killed (tearing apart takes the pose),
+/// or its hurt flash comes or goes.
+fn needs_pose(b: &Brain, (far, thought): (bool, bool), rig: &Rig, seen: bool) -> bool {
+    let flash = match b.species {
+        Species::Centipede => rig.segments.iter().zip(&b.segments).any(|(s, seg)| (seg.hurt > 0.0) != s.flashing),
+        _ => (b.hurt > 0.0 && b.alive()) != rig.flashing,
+    };
+    let dying = !b.alive() && !rig.torn && b.species != Species::Centipede;
+    !rig.posed || dying || flash || (seen && (!far || thought))
+}
+
+/// Whether any of a creature's model may be in `frustum`, wherever it's
+/// posed: a sphere round it, padded (a weapon held out, a pose a step
+/// behind), a centipede's covering its whole length from the head.
+fn in_view(frustum: &bevy::camera::primitives::Frustum, b: &Brain) -> bool {
+    let (centre, radius) = match b.species {
+        Species::Centipede => (b.body.pos, b.segments.len() as f32 * crate::enemies::SPACING + 1.0),
+        species => (b.body.pos + Vec3::Y * species.lift(), species.size() * 0.75 + 1.0),
+    };
+    frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: centre.into(), radius }, true)
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn animate_creatures(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
+    camera: Query<(&Transform, &Projection), With<MainCamera>>,
     assets: Option<Res<ModelAssets>>,
     mut creatures: Query<(&Creature, &mut Rig)>,
     mut roots: Query<&mut Transform, (With<RigRoot>, Without<Part>)>,
@@ -2128,9 +2163,21 @@ fn animate_creatures(
     }
     // Frozen with the game while paused.
     let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
+    // What the main camera sees now (its frustum as it is after this
+    // frame's moves, not last frame's).
+    let frustum = camera.iter().next().map(|(tf, projection)| projection.compute_frustum(&GlobalTransform::from(*tf)));
     for (c, mut rig) in &mut creatures {
         let rig = &mut *rig;
         let b = &c.brain;
+        // Out of sight, or far off between its thoughts: left as it is,
+        // the time kept for when it's next posed.
+        let seen = frustum.as_ref().is_none_or(|f| in_view(f, b));
+        rig.idle += dt;
+        if !needs_pose(b, (c.far, c.thought), rig, seen) {
+            continue;
+        }
+        let dt = std::mem::take(&mut rig.idle);
+        rig.posed = true;
         rig.time += dt;
         rig.hunt += ((b.hunting() as u8 as f32) - rig.hunt) * (1.0 - (-5.0 * dt).exp());
         if b.species == Species::Centipede {
@@ -3967,6 +4014,59 @@ fn animate_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_are_posed_in_view_and_far_ones_when_they_think() {
+        // A camera 1.5 m up looking along -z.
+        let projection = Projection::Perspective(PerspectiveProjection { fov: 85f32.to_radians(), aspect_ratio: 16.0 / 9.0, ..default() });
+        let camera = Transform::from_xyz(0.0, 1.5, 0.0).looking_to(Vec3::NEG_Z, Vec3::Y);
+        let frustum = projection.compute_frustum(&GlobalTransform::from(camera));
+        let mut rng = crate::maze::Rng::new(5);
+        let mut brain = |species: Species, x: f32, z: f32| Brain::new(species, Vec3::new(x, 0.0, z), 1.0, &mut rng);
+        // Ahead, in view; behind, or well off to the side, not; just off the
+        // edge of the view, padded in.
+        assert!(in_view(&frustum, &brain(Species::Walker, 0.0, -10.0)));
+        assert!(!in_view(&frustum, &brain(Species::Walker, 0.0, 10.0)));
+        assert!(!in_view(&frustum, &brain(Species::Walker, -40.0, -10.0)));
+        assert!(in_view(&frustum, &brain(Species::Walker, -10.5, -10.0)));
+        // A long centipede with its head behind the camera may reach into
+        // view; a short one there doesn't.
+        assert!(in_view(&frustum, &brain(Species::Centipede, 0.0, 3.0).with_length(20)));
+        assert!(!in_view(&frustum, &brain(Species::Centipede, 0.0, 6.0).with_length(2)));
+        // Posed: in view and near, or far on a frame it thinks; never out
+        // of view or far between thoughts, unless it's never been posed, its
+        // hurt flash changes or it's just been killed.
+        let rig = |posed: bool, flashing: bool, torn: bool| Rig {
+            root: Entity::PLACEHOLDER,
+            parts: Vec::new(),
+            phase: 0.0,
+            hunt: 0.0,
+            ease: 0.0,
+            time: 0.0,
+            flashing,
+            scatter: Vec::new(),
+            torn,
+            gaze: Quat::IDENTITY,
+            held: None,
+            segments: Vec::new(),
+            idle: 0.0,
+            posed,
+        };
+        let b = brain(Species::Walker, 0.0, -10.0);
+        for (seen, far, thought, posed) in [(true, false, false, true), (true, true, false, false), (true, true, true, true), (false, false, true, false), (false, true, true, false)] {
+            assert_eq!(needs_pose(&b, (far, thought), &rig(true, false, false), seen), posed, "seen {seen} far {far} thought {thought}");
+        }
+        assert!(needs_pose(&b, (true, false), &rig(false, false, false), false));
+        let mut hurt = brain(Species::Walker, 0.0, 10.0);
+        hurt.wound(0, 1.0, crate::enemies::Who::Player);
+        assert!(needs_pose(&hurt, (true, false), &rig(true, false, false), false), "the flash coming");
+        assert!(!needs_pose(&hurt, (true, false), &rig(true, true, false), false));
+        let mut killed = brain(Species::Walker, 0.0, 10.0);
+        killed.wound(0, 1000.0, crate::enemies::Who::Player);
+        killed.hurt = 0.0;
+        assert!(needs_pose(&killed, (true, false), &rig(true, false, false), false), "the death frame");
+        assert!(!needs_pose(&killed, (true, false), &rig(true, false, true), false));
+    }
 
     fn moving(pace: f32, phase: f32) -> Motion {
         Motion { phase, pace, air: 0.0, rising: 0.5, flying: false, time: 3.0 }

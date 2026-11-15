@@ -53,6 +53,9 @@
 //! The thinking lives in [`Brain`]: plain code on top of the player's own
 //! physics ([`player::step`]), so tests can run chases without the ECS. The
 //! systems here add sprites, sounds and bookkeeping, and carry out attacks.
+//! Creatures further than [`FAR`] from the player think only every so many
+//! frames ([`EnemySettings::far_think`]), staggered, catching up the time
+//! they missed.
 
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_4, PI, TAU};
@@ -89,6 +92,9 @@ pub const LENGTH: usize = 10;
 const TRAIL_STEP: f32 = 0.08;
 /// Those that walk won't step off an edge with more than this below (m).
 pub const SAFE_DROP: f32 = 3.0;
+/// Creatures further than this from the player (m) think only every so
+/// many frames ([`EnemySettings::far_think`]), and so are posed.
+pub const FAR: f32 = 70.0;
 /// Creatures that jump: as high as the player does by default (m), no
 /// sooner than this after the last jump (s), and leaping a gap, at least
 /// this fast across (m/s).
@@ -601,6 +607,9 @@ pub struct EnemySettings {
     pub toughness: f32,
     /// Damage multiplier (enemies only).
     pub strength: f32,
+    /// Creatures further than [`FAR`] from the player think (and their
+    /// models are posed) only every this many frames (1: every frame).
+    pub far_think: u32,
 }
 
 impl Default for EnemySettings {
@@ -614,6 +623,7 @@ impl Default for EnemySettings {
             armed: 0.0,
             toughness: 1.0,
             strength: 1.0,
+            far_think: 4,
         }
     }
 }
@@ -3232,9 +3242,15 @@ pub struct Creature {
     /// Which frame each sprite shows.
     frames: Vec<usize>,
     anim: f32,
-    /// Far-away creatures think every fourth frame; this staggers them.
+    /// Far-away creatures think every so many frames
+    /// ([`EnemySettings::far_think`]); this staggers them (any number, so
+    /// any rate splits them evenly).
     lod: u32,
     saved: f32,
+    /// Further than [`FAR`] from the player, and whether it thought this
+    /// frame: its model's posed only when it has.
+    pub far: bool,
+    pub thought: bool,
     /// A fly's looping buzz, and whether it's the hunting one.
     buzz: Option<(Entity, bool)>,
     /// Drawn side-on: turned about to go left.
@@ -3513,10 +3529,11 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
             commands.spawn((sprite, Transform::from_translation(*at + lift), ChildOf(entity))).id()
         })
         .collect();
-    let (anim, lod) = (rand(rng, 0.0, 1.0), rng.below(4) as u32);
+    // (Divisible by every rate from 1 to 16, so the stagger's even at each.)
+    let (anim, lod) = (rand(rng, 0.0, 1.0), rng.below(720_720) as u32);
     let frames = vec![0; at.len()];
     let (lost, torn, saved, buzz, flip) = (Vec::new(), false, 0.0, None, false);
-    let creature = Creature { brain, lost, torn, sprites, swing: 0.0, frames, anim, lod, saved, buzz, flip };
+    let creature = Creature { brain, lost, torn, sprites, swing: 0.0, frames, anim, lod, saved, far: false, thought: true, buzz, flip };
     commands.entity(entity).insert(creature);
     entity
 }
@@ -3625,12 +3642,14 @@ fn think(
         let piloted = possession.creature == Some(entity);
         // (The gravity gun moves what it holds.)
         if c.brain.held && c.brain.alive() && !piloted {
-            c.saved = 0.0;
+            (c.saved, c.far, c.thought) = (0.0, false, true);
             tf.translation = c.brain.body.pos;
             continue;
         }
-        let far = c.brain.body.pos.distance_squared(player.pos) > 70.0 * 70.0;
-        if far && !piloted && !(*frame + c.lod).is_multiple_of(4) {
+        // Far off, every so many frames, staggered.
+        let far = !piloted && c.brain.body.pos.distance_squared(player.pos) > FAR * FAR;
+        (c.far, c.thought) = (far, !far || thinks_now(*frame, c.lod, settings.far_think));
+        if !c.thought {
             continue;
         }
         let step = c.saved.min(0.1);
@@ -3692,6 +3711,12 @@ fn think(
             tf.translation = c.brain.body.pos;
         }
     }
+}
+
+/// Whether a far creature staggered by `lod` thinks on `frame`, thinking
+/// every `every` frames.
+fn thinks_now(frame: u32, lod: u32, every: u32) -> bool {
+    frame.wrapping_add(lod).is_multiple_of(every.max(1))
 }
 
 /// How far to move each of `bodies` to keep them from piling into each
@@ -5781,6 +5806,27 @@ mod tests {
         // Aimed at a walker's head, it still hits.
         let head = (p(6.0, 0.1) + Vec3::Y * 0.75 - p(0.0, 0.0)).normalize();
         assert_eq!(first_hit(&boxes[1..2], (Side::Ally, Who::Player), p(0.0, 0.0), head, 50.0).map(|h| h.0.who), Some(who(2)));
+    }
+
+    #[test]
+    fn far_creatures_think_evenly_at_any_rate() {
+        // Staggered as spawning draws them, at each rate from every frame to
+        // every 16th: each thinks once in each run of that many frames, and
+        // each frame about as many of them think as any other.
+        let mut rng = Rng::new(3);
+        let lods: Vec<u32> = (0..4000).map(|_| rng.below(720_720) as u32).collect();
+        for every in 1..=16u32 {
+            let mut counts = vec![0u32; lods.len()];
+            for frame in 1000..1000 + every {
+                let thinking = lods.iter().enumerate().filter(|(_, lod)| thinks_now(frame, **lod, every)).map(|(k, _)| k).collect::<Vec<_>>();
+                let fair = lods.len() as f32 / every as f32;
+                assert!((thinking.len() as f32 - fair).abs() < 0.2 * fair + 10.0, "every {every}: {} on frame {frame}", thinking.len());
+                for k in thinking {
+                    counts[k] += 1;
+                }
+            }
+            assert!(counts.iter().all(|n| *n == 1), "every {every}: some thought twice or not at all");
+        }
     }
 
     #[test]

@@ -1494,6 +1494,10 @@ fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
         row(ui, "Strength", |ui| {
             ui.add(egui::Slider::new(&mut e.strength, 0.0..=5.0).text("× damage"));
         });
+        row(ui, "Far ones think", |ui| {
+            let every = egui::Slider::new(&mut e.far_think, 1..=16).prefix("every ").suffix(" frames").text("beyond 70 m (1: every frame)");
+            ui.add(every).on_hover_text("Creatures far from you think, and their models move, only so often: fewer is smoother, more is quicker");
+        });
     });
     ui.label(
         egui::RichText::new(
