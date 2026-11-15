@@ -2079,7 +2079,7 @@ fn animate_creatures(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
-    camera: Query<(&Transform, &Projection), With<MainCamera>>,
+    camera: Query<(&Transform, &Projection), (With<MainCamera>, Without<RigRoot>, Without<Part>)>,
     assets: Option<Res<ModelAssets>>,
     mut creatures: Query<(&Creature, &mut Rig)>,
     mut roots: Query<&mut Transform, (With<RigRoot>, Without<Part>)>,
@@ -4014,6 +4014,17 @@ fn animate_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posing_creatures_runs() {
+        // (Its queries mustn't clash, which only shows when it's run.)
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(Time::<()>::default());
+        w.insert_resource(GameState::default());
+        w.insert_resource(Gibs::default());
+        w.run_system_once(animate_creatures).expect("animate_creatures runs");
+    }
 
     #[test]
     fn models_are_posed_in_view_and_far_ones_when_they_think() {
