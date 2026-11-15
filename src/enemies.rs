@@ -52,7 +52,12 @@
 //!
 //! Those that walk stop short of a drop deeper than [`SAFE_DROP`], unless
 //! their way goes down it on purpose (off the edge of an island onto the
-//! next, down a shaft).
+//! next, down a shaft); falling off one, they keep their way and steer for
+//! where it lands. They go straight at what they're after only with it
+//! about level with them and ground underfoot all the way; seen across a
+//! drop or round an island's rim, they go by their route. An ally that
+//! falls off the world comes back by the player rather than where it
+//! appeared.
 //!
 //! The thinking lives in [`Brain`]: plain code on top of the player's own
 //! physics ([`player::step`]), so tests can run chases without the ECS. The
@@ -96,6 +101,20 @@ pub const LENGTH: usize = 10;
 const TRAIL_STEP: f32 = 0.08;
 /// Those that walk won't step off an edge with more than this below (m).
 pub const SAFE_DROP: f32 = 3.0;
+/// Going straight at what it's after brought it to an edge: it goes by its
+/// route for so long instead (s).
+const DETOUR: f32 = 2.5;
+
+/// How far `p` is from the way through `points`.
+fn along_way(points: &[Vec3], p: Vec3) -> f32 {
+    points.windows(2).map(|w| closest_segments(w[0], w[1], p, p).0.distance(p)).fold(f32::INFINITY, f32::min)
+}
+
+/// A surface met looking straight down (its normal either way round) that
+/// can be walked on: not a wall, nor the steep flank under an island.
+fn walkable(normal: Vec3) -> bool {
+    normal.y.abs() > player::GROUND_Y
+}
 /// Creatures further than this from the player (m) think only every so
 /// many frames ([`EnemySettings::far_think`]), and so are posed.
 pub const FAR: f32 = 70.0;
@@ -1002,8 +1021,15 @@ pub struct Brain {
     check: f32,
     effort: f32,
     progress: Vec3,
-    /// Held back at the top of a drop this step.
+    /// Held back at the top of a drop this step; and, held back so going
+    /// straight at what it's after, how long it goes by its route instead
+    /// (s).
     at_edge: bool,
+    detour: f32,
+    /// Got nowhere on its last route: the next goes by the middle of the
+    /// cell it's in first (caught on a bridge's posts coming at it from
+    /// the side, say).
+    by_middle: bool,
     /// Until it may jump again (s); whether it's in the air from a jump of
     /// its own (and how fast it means to go across, leaping a gap); that it
     /// jumped just now (for the sound); whether something low's in its way
@@ -1098,6 +1124,8 @@ impl Brain {
             effort: 0.0,
             progress: pos,
             at_edge: false,
+            detour: 0.0,
+            by_middle: false,
             leap: 0.0,
             leaping: None,
             jumped: false,
@@ -1647,7 +1675,7 @@ impl Brain {
             }
             return out;
         }
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour] {
             *t -= dt;
         }
         for segment in &mut self.segments {
@@ -1728,7 +1756,7 @@ impl Brain {
             return self.think(s, cfg, rng, dt);
         }
         let mut out = Outcome::default();
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour] {
             *t -= dt;
         }
         for segment in &mut self.segments {
@@ -2067,10 +2095,17 @@ impl Brain {
         self.body.pos += by;
     }
 
-    /// Off the bottom of the world: back where it appeared.
+    /// Off the bottom of the world: back where it appeared; an ally, by
+    /// the player instead (at the middle of where they are), so as not to
+    /// be left behind for good.
     fn fallen(&mut self, s: &Senses) {
         if self.body.pos.y < s.level.fall_limit() {
             self.reset_body();
+            if self.side == Side::Ally
+                && let Some(cell) = s.targets.first().and_then(|t| t.cell)
+            {
+                self.body.pos = s.level.cell_floor(cell) + Vec3::Y * (HALF + RADIUS + 0.05);
+            }
             self.route.clear();
             self.cell = None;
             self.act = Act::Usual;
@@ -2175,6 +2210,7 @@ impl Brain {
                     }
                 } else {
                     self.route.clear();
+                    self.by_middle = true;
                 }
                 // Backed into a corner: round the other way.
                 self.circle = -self.circle;
@@ -2295,7 +2331,7 @@ impl Brain {
         while d <= furthest {
             let p = from + way * d;
             let (top, bottom) = (Vec3::new(p.x, feet + 0.6, p.z), Vec3::new(p.x, feet - SAFE_DROP, p.z));
-            if let Some(hit) = world.raycast(top, bottom) {
+            if let Some(hit) = world.raycast(top, bottom).filter(|h| walkable(h.1)) {
                 let rise = top.y + (bottom.y - top.y) * hit.0 - feet;
                 let reach = 0.85 * run * flight(rise);
                 if rise <= 0.5 && d <= reach && up * up >= 2.0 * GRAVITY * rise {
@@ -2387,8 +2423,11 @@ impl Brain {
         }
         let feet = b.pos.y - HALF - RADIUS;
         let deepest = feet - SAFE_DROP;
-        let ground = world.ray(probe, Vec3::new(probe.x, deepest, probe.z)).is_some() || world.water > deepest;
-        let meant = self.route.get(self.next..).is_some_and(|r| r.iter().take(2).any(|p| p.y < feet - 1.0));
+        // (Ground to walk on, not the steep flank under an island's rim.)
+        let ground = world.ray(probe, Vec3::new(probe.x, deepest, probe.z)).is_some_and(|h| walkable(h.normal)) || world.water > deepest;
+        // (A drop's way goes to the edge, a step out past it and down: the
+        // next three points tell.)
+        let meant = self.route.get(self.next..).is_some_and(|r| r.iter().take(3).any(|p| p.y < feet - 1.0));
         // Somewhere to land across it: on, to jump at the edge.
         self.gap = (!ground && !meant && self.can_jump()).then(|| self.landing(world, way, speed)).flatten();
         if !ground && !meant && self.gap.is_none() {
@@ -2411,7 +2450,7 @@ impl Brain {
         }
         if stuck {
             self.route.clear();
-            self.replan = 0.0;
+            (self.replan, self.by_middle) = (0.0, true);
         }
         stuck
     }
@@ -3054,7 +3093,16 @@ impl Brain {
             Species::Fly => t.head - Vec3::Y * 0.3,
             _ => t.pos,
         };
-        if sees {
+        // (Seen, but well above or below, across a drop say, or seen while
+        // falling past them: no going straight there on foot.)
+        let level = self.body.mode != MoveMode::Walk || (self.body.grounded && (t.pos.y - self.body.pos.y).abs() < 1.5);
+        // Going straight at it, it came to an edge (it's across a gap, or
+        // the straight way cuts a corner over a drop): by its route for a
+        // while instead.
+        if sees && level && (self.at_edge || !self.ground_toward(s.world, t.pos)) {
+            self.detour = DETOUR;
+        }
+        if sees && level && self.detour <= 0.0 {
             self.climb = 0.0;
             self.route.clear();
             return Some(face);
@@ -3067,18 +3115,86 @@ impl Brain {
             let high = (t.pos.y + 3.0 + self.climb).max(self.body.pos.y);
             return Some(Vec3::new(t.pos.x, high, t.pos.z));
         }
-        // Through the maze to their cell (not while in the air from a jump).
-        if (self.replan <= 0.0 || self.route.is_empty()) && self.leaping.is_none() {
+        // Through the maze to their cell (not while in the air from a jump,
+        // or falling: off a drop, it holds its course for where it lands).
+        let aloft = self.body.mode == MoveMode::Walk && !self.body.grounded && !self.route.is_empty();
+        if (self.replan <= 0.0 || self.route.is_empty()) && self.leaping.is_none() && !aloft {
             self.replan = 1.0;
             self.route.clear();
             self.next = 0;
             if let (Some(from), Some(to)) = (self.cell, t.cell) {
                 let path = s.level.path(from, to);
-                let lift = self.lift(s);
-                self.route = s.level.route_points(&path).into_iter().skip(1).map(|p| p + lift).collect();
+                self.plan(s, &path);
+                // In the same cell, but not on ground it can walk straight
+                // over to them on (out along a path from an island): along
+                // the way out of it they're on.
+                if from == to && !self.ground_toward(s.world, t.pos)
+                    && let Some(nb) = s.level.neighbours(to).into_iter().min_by(|a, b| {
+                        let off = |nb: &u32| along_way(&s.level.route_points(&[to, *nb]), t.pos);
+                        off(a).total_cmp(&off(b))
+                    })
+                    && along_way(&s.level.route_points(&[to, nb]), t.pos) < 2.0
+                {
+                    self.plan(s, &[to, nb]);
+                }
             }
         }
         self.next_point().or(Some(t.pos))
+    }
+
+    /// Walking straight towards `to`, ground underfoot all the way over the
+    /// next few metres, rising or no more than a little lower (no ledge down
+    /// onto a narrow path, no corner cut over a drop). Walkers only; anyone
+    /// else, always.
+    fn ground_toward(&self, world: &mut CollisionWorld, to: Vec3) -> bool {
+        let b = &self.body;
+        if b.mode != MoveMode::Walk {
+            return true;
+        }
+        let feet = b.pos.y - HALF - RADIUS;
+        let flat = Vec2::new(to.x - b.pos.x, to.z - b.pos.z);
+        let (dist, way) = (flat.length(), flat.normalize_or_zero());
+        (1..=6).map(|k| k as f32).take_while(|d| *d < dist).all(|d| {
+            let p = Vec2::new(b.pos.x, b.pos.z) + way * d;
+            let (top, bottom) = (Vec3::new(p.x, feet + 0.8 + d, p.y), Vec3::new(p.x, feet - 1.2, p.y));
+            world.ray(top, bottom).is_some_and(|h| walkable(h.normal)) || world.water > bottom.y
+        })
+    }
+
+    /// The route along `path` (cells, from the one it's in): from where it
+    /// stands to the way out of its cell, not back to the cell's middle
+    /// first, unless that's off an edge (an island's rim curving between
+    /// where it came on and where it goes off) or it got nowhere on its
+    /// last route; and not back to points it's already past.
+    fn plan(&mut self, s: &mut Senses, path: &[u32]) {
+        let lift = self.lift(s);
+        let points = s.level.route_points(path);
+        self.route = points.iter().skip(1).map(|p| *p + lift).collect();
+        self.next = 0;
+        self.skip_passed();
+        if self.next == 0
+            && let (Some(&first), Some(&middle)) = (self.route.first(), points.first())
+            && (std::mem::take(&mut self.by_middle) || !self.ground_toward(s.world, first))
+        {
+            self.route.insert(0, middle + lift);
+        }
+    }
+
+    /// A fresh route may start behind it, at points it's already gone past
+    /// (stepping off a drop's edge, the point on the edge it walked over):
+    /// on from the first it isn't past yet, along the way to the next one
+    /// (on that stretch of it, not off to one side).
+    fn skip_passed(&mut self) {
+        let at = self.body.pos.xz();
+        while let (Some(a), Some(b)) = (self.route.get(self.next), self.route.get(self.next + 1)) {
+            let along = b.xz() - a.xz();
+            let off = at - a.xz();
+            let len = along.length();
+            if len < 1e-3 || off.dot(along) <= 0.0 || off.perp_dot(along / len).abs() > 1.0 {
+                break;
+            }
+            self.next += 1;
+        }
     }
 
     /// Allies with no one to fight keep near the player: they set off after
@@ -3147,8 +3263,7 @@ impl Brain {
         }
         let nb = options[rng.below(options.len())];
         self.came_from = Some(cell);
-        self.route = s.level.route_points(&[cell, nb]).into_iter().skip(1).map(|p| p + lift).collect();
-        self.next = 0;
+        self.plan(s, &[cell, nb]);
         self.next_point()
     }
 
@@ -4483,6 +4598,114 @@ mod tests {
             }
         }
         assert!(struck, "never went for the enemy (hunting {:?})", ally.quarry);
+    }
+
+    /// A floating-islands world laid out as `layout`, from `seed`.
+    fn islands_world(layout: crate::procedural::IslandLayout, seed: u64) -> (CurrentWorld, CollisionWorld) {
+        use crate::procedural::{IslandSettings, Kind, ProcSettings};
+        let procedural = ProcSettings { kind: Kind::Islands, islands: IslandSettings { layout, ..default() }, ..default() };
+        let settings = MazeSettings { category: crate::Category::Procedural, procedural, seed, ..default() };
+        let mut w = crate::procedural::generate(&settings.procedural, seed).expect("an islands world");
+        let world = CollisionWorld::with_panes(std::mem::take(&mut w.collision), std::mem::take(&mut w.panes), w.cell);
+        (CurrentWorld { level: Level::Procedural(Box::new(w)), settings, generation_ms: 0.0, triangles: 0, vertices: 0 }, world)
+    }
+
+    /// How a run across islands went: how far along the player's way it got
+    /// (and whether to the end), and for the ally and the enemy, how often
+    /// each fell off the world, how long each stood at an edge, how far each
+    /// ended up from the player, and how long each was more than 15 m off.
+    #[derive(Debug, Default)]
+    struct IslandRun {
+        reached: usize,
+        of: usize,
+        fell: [u32; 2],
+        at_edge: [f32; 2],
+        apart: [f32; 2],
+        behind: [f32; 2],
+    }
+
+    /// The player walking the islands' way from the start to the goal (off
+    /// each drop as the way goes), an ally walker following and an enemy
+    /// walker after them, for at most `seconds`.
+    fn island_run(current: &CurrentWorld, world: &mut CollisionWorld, seconds: f32, seed: u64) -> IslandRun {
+        let cfg = EnemySettings::default();
+        let settings = PlayerSettings::default();
+        let mut rng = Rng::new(seed);
+        let route = current.route_points(&current.path_to_goal(current.start()));
+        let start = current.cell_floor(current.start());
+        let mut player = Player::default();
+        player.pos = start + Vec3::Y * (HALF + RADIUS + 0.05);
+        let mut ally = Brain::new(Species::Walker, start + Vec3::new(1.5, HALF + RADIUS + 0.05, 1.0), 1.0, &mut rng).with_side(Side::Ally);
+        let mut enemy = Brain::new(Species::Walker, start + Vec3::new(-1.5, HALF + RADIUS + 0.05, 2.5), 1.0, &mut rng);
+        enemy.alert(Who::Player);
+        let mut run = IslandRun { of: route.len(), ..default() };
+        let mut next = 1;
+        for _ in 0..(seconds / DT) as usize {
+            // The player: at the next point of the way, on to the one after
+            // (or, fallen past it off a drop, likewise).
+            let feet = player.pos.y - HALF - RADIUS;
+            while let Some(p) = route.get(next)
+                && (Vec2::new(p.x - player.pos.x, p.z - player.pos.z).length() < 0.6 || (!player.grounded && feet < p.y - 1.5))
+            {
+                next += 1;
+            }
+            run.reached = next.min(route.len());
+            if next >= route.len() && player.grounded {
+                break;
+            }
+            let aim = route.get(next).copied().unwrap_or(player.pos);
+            let d = aim - player.pos;
+            player.yaw = (-d.x).atan2(-d.z);
+            let input = MoveInput { dir: if Vec2::new(d.x, d.z).length() > 0.1 { Vec2::Y } else { Vec2::ZERO }, ..default() };
+            player::step(&mut player, world, &settings, input, DT);
+            assert!(player.pos.y > current.fall_limit(), "the player fell off the world (the test's way is wrong): towards {aim} (point {next} of {}), last {:?}", route.len(), route.get(next.saturating_sub(2)..next));
+            let cell = current.locate(player.pos, None);
+            // (Each on its own: the two would only fight each other.)
+            for (k, b) in [&mut ally, &mut enemy].into_iter().enumerate() {
+                let was = b.body.pos;
+                let mut senses = Senses::new(world, current, &player, cell);
+                senses.me = Some(Who::Creature(Entity::from_raw_u32(k as u32 + 1).unwrap()));
+                b.think(&mut senses, &cfg, &mut rng, DT);
+                if b.body.pos.distance(was) > 5.0 {
+                    run.fell[k] += 1;
+                }
+                if b.at_edge {
+                    run.at_edge[k] += DT;
+                }
+                let apart = b.body.pos.distance(player.pos);
+                run.apart[k] = apart;
+                if apart > 15.0 {
+                    run.behind[k] += DT;
+                }
+            }
+        }
+        run
+    }
+
+    #[test]
+    fn allies_follow_the_player_across_islands() {
+        use crate::procedural::IslandLayout;
+        // Down a descent (off each drop the way goes): the ally keeps up,
+        // never falling, never left at an edge; the enemy never falls
+        // either (it may lose track of the player, quicker than it, and
+        // give up the hunt, as it would anywhere).
+        for seed in 1..=4 {
+            let (current, mut world) = islands_world(IslandLayout::Descent, seed);
+            let run = island_run(&current, &mut world, 90.0, seed);
+            assert!(run.reached > run.of * 3 / 4, "descent {seed}: the player only got {} of {} along: {run:?}", run.reached, run.of);
+            assert!(run.fell == [0, 0] && run.at_edge[0] < 1.0 && run.at_edge[1] < 3.0, "descent {seed}: {run:?}");
+            assert!(run.apart[0] < 20.0 && run.behind[0] < 15.0, "descent {seed}: the ally fell behind: {run:?}");
+        }
+        // Across a cluster, over bridges, stairs and stepping stones, to the
+        // goal: the ally ends up with the player (one that slips off an
+        // island comes back by them), and the enemy never falls.
+        for seed in 1..=6 {
+            let (current, mut world) = islands_world(IslandLayout::Cluster, seed);
+            let run = island_run(&current, &mut world, 90.0, seed);
+            assert_eq!(run.reached, run.of, "cluster {seed}: the player didn't get to the goal: {run:?}");
+            assert!(run.fell[1] == 0 && run.at_edge[0] < 3.0, "cluster {seed}: {run:?}");
+            assert!(run.apart[0] < 25.0 && run.behind[0] < 40.0, "cluster {seed}: the ally fell behind: {run:?}");
+        }
     }
 
     #[test]
