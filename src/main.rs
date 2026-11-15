@@ -1353,11 +1353,12 @@ pub(crate) fn regenerate(
     ));
     if !settings.enclosed() {
         // A beam of light marking the goal from anywhere in an open world,
-        // reaching well above everything else.
+        // reaching well above everything else. (Light: it casts no shadow.)
         let base = goal.y - 1.3;
         let height = (current.bounds().1.y - base + 60.0).max(120.0);
         commands.spawn((
             MazeEntity,
+            bevy::light::NotShadowCaster,
             Mesh3d(assets.beacon_mesh.clone()),
             MeshMaterial3d(assets.beacon_material.clone()),
             Transform::from_translation(Vec3::new(goal.x, base + height / 2.0, goal.z))
