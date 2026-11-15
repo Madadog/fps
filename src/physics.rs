@@ -525,6 +525,9 @@ pub struct Physics {
     /// hold to).
     pub ground: RigidBodyHandle,
     mesh: Option<ColliderHandle>,
+    /// A floor that moves, as a height field on no body (see
+    /// [`Physics::put_floor`]).
+    floor: Option<ColliderHandle>,
     /// The world's panes of glass, each its own thin box, fixed where it is
     /// (none, once broken). They're on no body: taking one off the ground,
     /// with tens of thousands on it, had Rapier go over every one of them
@@ -552,7 +555,8 @@ impl Physics {
         let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * GRAVITY, ..default() };
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
-        let mut physics = Physics { world, ground, mesh: None, panes: Vec::new(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
+        let mut physics =
+            Physics { world, ground, mesh: None, floor: None, panes: Vec::new(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
         physics.configure(&PhysicsSettings::default());
         physics
     }
@@ -670,6 +674,84 @@ impl Physics {
         }
         if let Some(mesh) = mesh {
             self.mesh = Some(self.world.insert_collider(mesh, Some(self.ground)));
+        }
+    }
+
+    /// A floor that moves ([`crate::swell`]) at these heights now (its
+    /// points', x fastest), at time `t`, `dt` on from last time: a height
+    /// field, put in, or put to them; whatever lies low enough to be on it
+    /// woken (asleep, it'd stay where it was as the floor moved away under
+    /// it, or up through it); and whatever touched it carried up as it
+    /// rises (going up at least as fast as the floor under it), rather than
+    /// sunk into it and then flung out. None: it goes.
+    pub fn put_floor(&mut self, floor: Option<(&crate::procedural::Floor, &[f32])>, (t, dt): (f32, f32)) {
+        let Some((floor, heights)) = floor else {
+            if let Some(old) = self.floor.take() {
+                self.world.remove_collider(old);
+            }
+            return;
+        };
+        let (nx, nz) = floor.size;
+        if heights.len() != nx * nz || nx < 2 || nz < 2 {
+            return;
+        }
+        // (A height field's rows go along z, its columns along x, a column
+        // after another.)
+        let mut data = vec![0.0; nx * nz];
+        for j in 0..nz {
+            for i in 0..nx {
+                data[j + i * nz] = heights[j * nx + i];
+            }
+        }
+        let extent = Vec3::new((nx - 1) as f32 * floor.cell, 1.0, (nz - 1) as f32 * floor.cell);
+        let shape = rapier3d::prelude::SharedShape::heightfield(rapier3d::parry::utils::Array2::new(nz, nx, data), extent);
+        match self.floor.and_then(|h| self.world.colliders.get_mut(h)) {
+            Some(c) => c.set_shape(shape),
+            None => {
+                let middle = floor.origin + Vec2::new(extent.x, extent.z) * 0.5;
+                let c = ColliderBuilder::new(shape)
+                    .translation(Vec3::new(middle.x, 0.0, middle.y))
+                    .friction(0.7)
+                    .collision_groups(groups(WORLD, PROPS | VEHICLES | LIMBS))
+                    .build();
+                self.floor = Some(self.world.insert_collider(c, None));
+            }
+        }
+        let top = floor.reach() + 4.0;
+        let low: Vec<RigidBodyHandle> =
+            self.world.bodies.iter().filter(|(_, b)| b.is_dynamic() && b.is_sleeping() && b.translation().y < top).map(|(h, _)| h).collect();
+        for h in low {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.wake_up(true);
+            }
+        }
+        // (Those touching it as of the last step.)
+        let Some(handle) = self.floor else { return };
+        if dt <= 0.0 {
+            return;
+        }
+        let on: Vec<RigidBodyHandle> = self
+            .world
+            .narrow_phase
+            .contact_pairs_with(handle)
+            .filter(|pair| pair.has_any_active_contact())
+            .filter_map(|pair| {
+                let other = if pair.collider1 == handle { pair.collider2 } else { pair.collider1 };
+                self.world.colliders.get(other)?.parent()
+            })
+            .collect();
+        for h in on {
+            let Some(b) = self.world.bodies.get_mut(h) else { continue };
+            if !b.is_dynamic() {
+                continue;
+            }
+            let p = b.translation();
+            let under = Vec2::new(p.x, p.z);
+            let rising = (floor.height(under, t) - floor.height(under, t - dt)) / dt;
+            let v = b.linvel();
+            if rising > v.y {
+                b.set_linvel(Vec3::new(v.x, rising, v.z), true);
+            }
         }
     }
 

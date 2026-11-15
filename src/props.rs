@@ -498,7 +498,7 @@ fn simulate(
     (grip, assets): (Res<Grip>, Option<Res<PropAssets>>),
     mut sfx: ResMut<Sfx>,
     mut removed: RemovedComponents<Prop>,
-    (settings, mut readout): (Res<PhysicsSettings>, ResMut<PhysicsReadout>),
+    (settings, mut readout, swell): (Res<PhysicsSettings>, ResMut<PhysicsReadout>, Option<ResMut<crate::swell::Swell>>),
 ) {
     let state = &mut *state;
     // A new world: its surfaces (the old props went with the old one), made
@@ -508,7 +508,9 @@ fn simulate(
         state.physics.put_world(None);
         state.physics.put_panes(world.panes());
         world.unsimulated.clear();
-        let (made, tris) = (Arc::new(OnceLock::new()), world.solid_triangles().to_vec());
+        // (Not a floor that moves: that's a height field of its own.)
+        state.physics.put_floor(None, (0.0, 0.0));
+        let (made, tris) = (Arc::new(OnceLock::new()), world.still_triangles().to_vec());
         let to = made.clone();
         std::thread::spawn(move || {
             let _ = to.set(physics::world_collider(&tris));
@@ -520,6 +522,15 @@ fn simulate(
     {
         state.physics.put_world(mesh.clone());
         state.surfaces = None;
+    }
+    // A floor that moves, as it is now (and what's on it carried up as it
+    // rises).
+    if let (Some(mut swell), Some(floor)) = (swell, current.as_ref().and_then(|c| c.floor()))
+        && swell.fresh
+    {
+        let step = if swell.time > 0.0 { time.delta_secs().min(0.05) } else { 0.0 };
+        state.physics.put_floor(Some((floor, &swell.heights)), (swell.time, step));
+        swell.fresh = false;
     }
     // Props that went (with the world, or removed): out of the simulation,
     // and the joints that held them.

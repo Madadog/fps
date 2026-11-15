@@ -157,6 +157,82 @@ mod tests {
     }
 
     #[test]
+    fn the_floor_holds_still_while_the_game_is_paused() {
+        // Its time goes on as the game does: not while paused (K), nor
+        // with the floor held still; going, the collision world follows.
+        for (frozen, dynamic) in [(false, true), (true, true), (false, false)] {
+            let (w, world) = waves(WaveSettings { dynamic, ..default() });
+            let mut app = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_millis(16));
+            app.insert_resource(time);
+            app.insert_resource(GameState { menu_open: false, frozen, ..default() });
+            app.insert_resource(world);
+            app.insert_resource(Assets::<Mesh>::default());
+            app.init_resource::<Swell>();
+            let first = w.collision[0];
+            app.insert_resource(CurrentWorld { level: Level::Procedural(Box::new(w)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 });
+            // (The first frame of a new world starts it at time zero. The
+            // same system each frame, so it sees the world's new only once.)
+            let system = app.register_system(roll);
+            for _ in 0..30 {
+                app.run_system(system).unwrap();
+                app.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+                app.clear_trackers();
+            }
+            let moved = app.resource::<Swell>().time > 0.4;
+            assert_eq!(moved, !frozen && dynamic, "frozen {frozen} dynamic {dynamic}");
+            assert_eq!(app.resource::<CollisionWorld>().triangles()[0] != first, moved);
+        }
+    }
+
+    #[test]
+    fn a_crate_rides_the_waves() {
+        // A crate put down on the floor stays on it for three periods of
+        // the biggest train: never into a rising crest, never left hanging
+        // over a falling trough (its lowest corner within a few centimetres
+        // of the floor under it; it slides, rocks and tumbles as the floor
+        // slopes under it).
+        use crate::physics::{Physics, Shape, Stuff};
+        let s = WaveSettings::default();
+        let period = s.wavelength / s.speed;
+        let (w, mut world) = waves(s);
+        let floor = w.floor.as_ref().unwrap();
+        let mut physics = Physics::new();
+        let mut heights = Vec::new();
+        floor.heights(0.0, &mut heights);
+        physics.put_floor(Some((floor, &heights)), (0.0, 0.0));
+        let start = w.nav.nodes[w.start as usize];
+        let crate_ = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, start + Vec3::Y * 0.6, Quat::IDENTITY);
+        let dt = 1.0 / 60.0;
+        let (mut t, mut worst) = (0.0f32, (f32::MAX, f32::MIN));
+        for frame in 0..(3.0 * period / dt) as usize {
+            t += dt;
+            floor.heights(t, &mut heights);
+            world.move_floor(&heights);
+            physics.put_floor(Some((floor, &heights)), (t, dt));
+            physics.step(dt);
+            // (Its lowest corner, and the floor under that.)
+            let (pos, rot) = physics.pose(crate_).unwrap();
+            let low = (0..8).map(|k| pos + rot * (Vec3::new([-0.5, 0.5][k & 1], [-0.5, 0.5][(k >> 1) & 1], [-0.5, 0.5][k >> 2]))).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+            let top = Vec3::new(low.x, 50.0, low.z);
+            let below = world.raycast(top, top - Vec3::Y * 100.0).map_or(f32::NAN, |(f, _)| 50.0 - 100.0 * f);
+            assert!(below.is_finite(), "off the floor at {low}");
+            // (Not while it's tumbling, turning over an edge: then a corner
+            // may leave the floor as it would.)
+            let turning = physics.world.bodies[crate_].angvel().length();
+            if frame > 60 {
+                worst.0 = worst.0.min(low.y - below);
+                if turning < 1.0 {
+                    worst.1 = worst.1.max(low.y - below);
+                }
+            }
+            assert!(!physics.sleeping(crate_) || frame < 60, "fell asleep on the waves");
+        }
+        assert!(worst.0 > -0.12 && worst.1 < 0.15, "its lowest corner from {} to {} above the floor", worst.0, worst.1);
+    }
+
+    #[test]
     fn a_walker_stays_on_the_waves() {
         // Standing, and walking, through three periods of the biggest
         // train: the feet never sink into a rising crest nor hang over a

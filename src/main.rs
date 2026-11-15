@@ -1014,6 +1014,14 @@ impl CurrentWorld {
         }
     }
 
+    /// Its floor that moves, if it has one.
+    pub fn floor(&self) -> Option<&procedural::Floor> {
+        match &self.level {
+            Level::Procedural(w) => w.floor.as_ref(),
+            _ => None,
+        }
+    }
+
     /// How far the world's to be seen, if it says (out to where the fog
     /// hides everything: [`update_fog`]).
     pub fn sight(&self) -> Option<f32> {
