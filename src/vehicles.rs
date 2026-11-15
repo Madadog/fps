@@ -150,11 +150,44 @@ impl Kind {
     }
 }
 
+/// A solid box of a vehicle, in its frame: its middle, its half size, and
+/// how it's turned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Solid {
+    pub at: Vec3,
+    pub half: Vec3,
+    pub turn: Quat,
+}
+
+impl Solid {
+    /// A box level with the vehicle.
+    const fn level(at: Vec3, half: Vec3) -> Solid {
+        Solid { at, half, turn: Quat::IDENTITY }
+    }
+
+    /// How far it reaches from the vehicle's middle each way (in the
+    /// vehicle's frame).
+    fn reach(&self) -> Vec3 {
+        let m = Mat3::from_quat(self.turn);
+        self.at.abs() + m.x_axis.abs() * self.half.x + m.y_axis.abs() * self.half.y + m.z_axis.abs() * self.half.z
+    }
+
+    /// The point of it nearest `p` (in the vehicle's frame).
+    fn nearest(&self, p: Vec3) -> Vec3 {
+        self.at + self.turn * (self.turn.inverse() * (p - self.at)).clamp(-self.half, self.half)
+    }
+
+    /// The point `p` of it (-1 to 1 each way across it).
+    fn point(&self, p: Vec3) -> Vec3 {
+        self.at + self.turn * (p * self.half)
+    }
+}
+
 /// How a kind of vehicle is built and handles. In its own frame: -z ahead,
 /// +x to the right, the origin on the ground under its middle.
 pub struct Spec {
-    /// What's solid of it: boxes (middle, half size).
-    pub boxes: &'static [(Vec3, Vec3)],
+    /// What's solid of it: boxes.
+    pub boxes: &'static [Solid],
     /// Solid only to the world and the props: the helicopter's skids.
     under: &'static [(Vec3, Vec3)],
     /// Where its weight is centred (low, so it takes a kerb or a knock to
@@ -215,7 +248,7 @@ impl Spec {
     /// solid, would be; the helicopter's rotor, spinning, keeps it from
     /// tipping (pitching or rolling) as much again many times over.
     fn inertia(&self) -> Vec3 {
-        let h2 = self.boxes[0].1 * self.boxes[0].1;
+        let h2 = self.boxes[0].half * self.boxes[0].half;
         let steady = if self.wheels.is_empty() { 8.0 } else { 1.0 };
         Vec3::new((h2.y + h2.z) * steady, h2.x + h2.z, (h2.x + h2.y) * steady) * (self.mass() / 3.0)
     }
@@ -252,7 +285,7 @@ fn torque(rev: f32, limit: f32) -> f32 {
 }
 
 const MOTORCYCLE: Spec = Spec {
-    boxes: &[(Vec3::new(0.0, 0.72, 0.0), Vec3::new(0.25, 0.4, 1.0))],
+    boxes: &[Solid::level(Vec3::new(0.0, 0.72, 0.0), Vec3::new(0.25, 0.4, 1.0))],
     under: &[],
     com: Vec3::new(0.0, 0.5, 0.2),
     wheels: &[(0.0, -0.72), (0.0, 0.72)],
@@ -279,7 +312,7 @@ const MOTORCYCLE: Spec = Spec {
 };
 
 const SEDAN: Spec = Spec {
-    boxes: &[(Vec3::new(0.0, 0.62, 0.0), Vec3::new(0.9, 0.4, 2.3)), (Vec3::new(0.0, 1.4, 0.25), Vec3::new(0.78, 0.38, 1.05))],
+    boxes: &[Solid::level(Vec3::new(0.0, 0.62, 0.0), Vec3::new(0.9, 0.4, 2.3)), Solid::level(Vec3::new(0.0, 1.4, 0.25), Vec3::new(0.78, 0.38, 1.05))],
     under: &[],
     com: Vec3::new(0.0, 0.5, -0.25),
     wheels: &[(-0.78, -1.38), (0.78, -1.38), (-0.78, 1.38), (0.78, 1.38)],
@@ -306,9 +339,13 @@ const SEDAN: Spec = Spec {
 };
 
 const JEEP: Spec = Spec {
-    // The tub, and over it the windscreen's frame and the roll bar (solid
-    // between them, as if roofed: upside down, it lands on them).
-    boxes: &[(Vec3::new(0.0, 0.98, 0.0), Vec3::new(0.95, 0.42, 2.05)), (Vec3::new(0.0, 1.745, -0.18), Vec3::new(0.91, 0.345, 0.84))],
+    // The tub, and over it the cage: from the windscreen's frame to the roll
+    // bar, under its grille roof (rising a little towards the back, as the
+    // roof does: upside down, it lands on it).
+    boxes: &[
+        Solid::level(Vec3::new(0.0, 0.98, 0.0), Vec3::new(0.95, 0.42, 2.05)),
+        Solid { at: Vec3::new(0.0, 1.722, -0.171), half: Vec3::new(0.91, 0.322, 0.846), turn: Quat::from_xyzw(-0.024797, 0.0, 0.0, 0.999693) },
+    ],
     under: &[],
     com: Vec3::new(0.0, 0.7, 0.0),
     wheels: &[(-0.88, -1.35), (0.88, -1.35), (-0.88, 1.35), (0.88, 1.35)],
@@ -335,7 +372,7 @@ const JEEP: Spec = Spec {
 };
 
 const HELICOPTER: Spec = Spec {
-    boxes: &[(Vec3::new(0.0, 1.05, -0.4), Vec3::new(0.9, 0.85, 1.6)), (Vec3::new(0.0, 1.4, 3.0), Vec3::new(0.2, 0.3, 2.2))],
+    boxes: &[Solid::level(Vec3::new(0.0, 1.05, -0.4), Vec3::new(0.9, 0.85, 1.6)), Solid::level(Vec3::new(0.0, 1.4, 3.0), Vec3::new(0.2, 0.3, 2.2))],
     under: &[(Vec3::new(-0.85, 0.06, -0.15), Vec3::new(0.05, 0.06, 1.45)), (Vec3::new(0.85, 0.06, -0.15), Vec3::new(0.05, 0.06, 1.45))],
     com: Vec3::new(0.0, 0.9, -0.2),
     wheels: &[],
@@ -715,16 +752,17 @@ impl Vehicle {
 
     /// Its biggest size across (m).
     pub fn size(&self) -> f32 {
-        let half = self.spec().boxes.iter().fold(Vec3::ZERO, |m, (c, h)| m.max(c.abs() + *h));
+        let half = self.spec().boxes.iter().fold(Vec3::ZERO, |m, b| m.max(b.reach()));
         half.max_element() * 2.0
     }
 
     /// Its solid boxes, moving as it does.
     pub fn boxes(&self) -> impl Iterator<Item = Obb> + '_ {
         let mid = self.pos + self.rot * self.spec().middle();
-        self.spec().boxes.iter().map(move |&(c, half)| {
-            let pos = self.pos + self.rot * c;
-            Obb { pos, rot: self.rot, half, vel: self.vel + self.ang.cross(pos - mid), spin: self.ang, mass: self.spec().mass(), form: Form::Cuboid }
+        self.spec().boxes.iter().map(move |b| {
+            let pos = self.pos + self.rot * b.at;
+            let (rot, half) = (self.rot * b.turn, b.half);
+            Obb { pos, rot, half, vel: self.vel + self.ang.cross(pos - mid), spin: self.ang, mass: self.spec().mass(), form: Form::Cuboid }
         })
     }
 
@@ -865,7 +903,8 @@ impl Vehicle {
             Some(b) => physics.set_motion(b, self.pos, self.rot, self.vel, self.ang),
             None => {
                 let s = self.spec();
-                let boxes: Vec<(Vec3, Vec3)> = s.boxes.iter().chain(s.under).copied().collect();
+                let level = s.under.iter().map(|&(at, half)| Solid::level(at, half));
+                let boxes: Vec<(Vec3, Vec3, Quat)> = s.boxes.iter().copied().chain(level).map(|b| (b.at, b.half, b.turn)).collect();
                 let disc = (self.kind == Kind::Helicopter).then_some((HUB, ROTOR));
                 let body = physics.add_vehicle(&boxes, disc, s.mass(), s.com, s.inertia(), self.pos, self.rot);
                 physics.set_motion(body, self.pos, self.rot, self.vel, self.ang);
@@ -978,9 +1017,9 @@ impl Vehicle {
     /// Where on it the hardest thing it ran into lately hit it (on its
     /// boxes, the side that met it).
     pub fn crashed_at(&self) -> Vec3 {
-        let (c, h) = self.spec().boxes[0];
+        let main = self.spec().boxes[0];
         let way = self.rot.inverse() * -self.dent.normalize_or(Vec3::NEG_Z);
-        self.pos + self.rot * (c + way * h.length()).clamp(c - h, c + h)
+        self.pos + self.rot * main.nearest(main.at + way * main.half.length())
     }
 
     /// The gearbox, left to itself: up a gear near the red line, down one
@@ -1353,7 +1392,7 @@ impl Vehicle {
     /// there's no room anywhere.
     pub fn way_out(&self, world: &mut CollisionWorld) -> Option<Vec3> {
         let s = self.spec();
-        let half = s.boxes.iter().fold(Vec3::ZERO, |m, (c, h)| m.max(c.abs() + *h));
+        let half = s.boxes.iter().fold(Vec3::ZERO, |m, b| m.max(b.reach()));
         let side = half.x + RADIUS + 0.3;
         let along = half.z + RADIUS + 0.3;
         let up = HALF + RADIUS + 0.05;
@@ -1658,13 +1697,13 @@ impl Ride {
         let mut unit = || (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
         let boxes = self.v.spec().boxes;
         while self.health > health {
-            let (c, h) = boxes[(unit() * boxes.len() as f32) as usize % boxes.len()];
+            let b = boxes[(unit() * boxes.len() as f32) as usize % boxes.len()];
             let mut p = Vec3::new(unit(), unit(), unit()) * 2.0 - Vec3::ONE;
             let axis = (unit() * 3.0) as usize % 3;
             p[axis] = if unit() < 0.5 && axis != 1 { -1.0 } else { 1.0 };
             let share = 0.05f32.min(self.health - health);
             self.health -= share;
-            self.dent(share, self.v.pos + self.v.rot * (c + p * h));
+            self.dent(share, self.v.pos + self.v.rot * b.point(p));
         }
     }
 
@@ -1673,8 +1712,7 @@ impl Ride {
     fn dent(&mut self, share: f32, at: Vec3) {
         let v = &self.v;
         let local = v.rot.inverse() * (at - v.pos);
-        let on = |(c, h): &(Vec3, Vec3)| local.clamp(*c - *h, *c + *h);
-        let at = v.spec().boxes.iter().map(on).min_by(|a, b| a.distance(local).total_cmp(&b.distance(local))).unwrap_or(local);
+        let at = v.spec().boxes.iter().map(|b| b.nearest(local)).min_by(|a, b| a.distance(local).total_cmp(&b.distance(local))).unwrap_or(local);
         let near = |middle: Vec3, half: Vec3| {
             let off = ((at - middle).abs() - half).max(Vec3::ZERO).length();
             share * NEAR.0 * (1.0 - off / NEAR.1).max(0.0)
@@ -4302,6 +4340,35 @@ mod tests {
     }
 
     #[test]
+    fn the_jeeps_cage_box_follows_its_roof() {
+        // The top of its upper box along the grille roof's rails, as drawn:
+        // lower at the windscreen's frame than at the roll bar.
+        let cage = JEEP.boxes[1];
+        let top = |z: f32| {
+            // (Where the box's top face is over z.)
+            let up = cage.turn * Vec3::Y;
+            let on = cage.at + up * cage.half.y;
+            on.y - (z - on.z) * up.z / up.y
+        };
+        for (z, rail) in [(-0.99f32, 1.97f32 + 0.033), (0.62, 2.05 + 0.04)] {
+            assert!((top(z) - rail).abs() < 0.03, "top {} over z {z}, rail at {rail}", top(z));
+        }
+        // Standing on the roof at its front, the player stands as high as it
+        // is there.
+        let v = Vehicle::new(Kind::Jeep, Vec3::ZERO, Quat::IDENTITY);
+        let mut world = floor(Vec::new()).world;
+        world.boxes_mut().extend(v.boxes());
+        let mut p = Player::default();
+        p.pos = Vec3::new(0.0, 3.5, -0.8);
+        let settings = PlayerSettings::default();
+        for _ in 0..120 {
+            player::step(&mut p, &mut world, &settings, player::MoveInput::default(), DT);
+        }
+        let feet = p.pos.y - HALF - RADIUS;
+        assert!(p.grounded && (feet - top(-0.8)).abs() < 0.05, "feet at {feet}, roof at {}", top(-0.8));
+    }
+
+    #[test]
     fn they_turn_faster_at_speed_with_more_grip() {
         // Flat out round a bend for a second: how far round it gets.
         let turned = |grip: f32| {
@@ -4967,11 +5034,11 @@ mod tests {
             // Shots from all round (not from under it), landing anywhere on it.
             let mut anywhere = || {
                 let boxes = SEDAN.boxes;
-                let (c, h) = boxes[(unit() * boxes.len() as f32) as usize % boxes.len()];
+                let b = boxes[(unit() * boxes.len() as f32) as usize % boxes.len()];
                 let mut p = Vec3::new(unit(), unit(), unit()) * 2.0 - Vec3::ONE;
                 let axis = (unit() * 3.0) as usize % 3;
                 p[axis] = if unit() < 0.5 && axis != 1 { -1.0 } else { 1.0 };
-                c + p * h
+                b.point(p)
             };
             let health = |w: &World| w.get::<Ride>(e).unwrap().health;
             while health(&w) > 0.5 {

@@ -766,14 +766,14 @@ impl Physics {
         body
     }
 
-    /// A vehicle: solid as `boxes` (middle, half size, in its own frame),
+    /// A vehicle: solid as `boxes` (middle, half size, turn, in its own frame),
     /// and the helicopter's rotor too, a thin disc (its middle, how far it
     /// reaches); `mass` heavy, its weight centred on `com`, as hard to turn
     /// about its own axes as `inertia`; at `pos`, turned `rot`.
     #[allow(clippy::too_many_arguments)]
     pub fn add_vehicle(
         &mut self,
-        boxes: &[(Vec3, Vec3)],
+        boxes: &[(Vec3, Vec3, Quat)],
         disc: Option<(Vec3, f32)>,
         mass: f32,
         com: Vec3,
@@ -786,7 +786,7 @@ impl Physics {
             .ccd_enabled(true)
             .additional_mass_properties(MassProperties::new(com, mass, inertia));
         let body = self.world.insert_body(body);
-        let mut parts: Vec<ColliderBuilder> = boxes.iter().map(|&(c, h)| ColliderBuilder::cuboid(h.x, h.y, h.z).translation(c)).collect();
+        let mut parts: Vec<ColliderBuilder> = boxes.iter().map(|&(c, h, q)| ColliderBuilder::cuboid(h.x, h.y, h.z).position(Pose::from_parts(c, q))).collect();
         if let Some((c, r)) = disc {
             parts.push(ColliderBuilder::cylinder(0.04, r).translation(c));
         }
@@ -1954,7 +1954,7 @@ mod tests {
         // Changed, they reach the solver, the props there are and those to
         // come, but not the vehicles; with sleeping off, what's asleep wakes
         // and stays awake.
-        let car = physics.add_vehicle(&[(Vec3::ZERO, Vec3::new(1.0, 0.5, 2.0))], None, 1200.0, Vec3::ZERO, Vec3::ONE * 900.0, Vec3::new(0.0, 0.6, 4.0), Quat::IDENTITY);
+        let car = physics.add_vehicle(&[(Vec3::ZERO, Vec3::new(1.0, 0.5, 2.0), Quat::IDENTITY)], None, 1200.0, Vec3::ZERO, Vec3::ONE * 900.0, Vec3::new(0.0, 0.6, 4.0), Quat::IDENTITY);
         let car_then = (physics.world.bodies[car].linear_damping(), physics.world.bodies[car].activation().normalized_linear_threshold);
         run(&mut physics, 3.0);
         assert!(physics.world.bodies[a].is_sleeping(), "never slept");

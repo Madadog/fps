@@ -625,7 +625,7 @@ pub fn show(
             Hold::Vehicle(e) => {
                 let v = &rides.get(e).ok()?.v;
                 v.boxes().for_each(|b| draw(&b));
-                Some(v.pos + v.rot * Vec3::Y * (v.spec().boxes[0].0.y))
+                Some(v.pos + v.rot * Vec3::Y * (v.spec().boxes[0].at.y))
             }
             Hold::Creature(e) => {
                 let c = creatures.get(e).ok()?;
