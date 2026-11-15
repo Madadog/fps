@@ -300,7 +300,7 @@ pub enum Fire {
 
 /// How long before a reload's done its sound starts (s), so the clip
 /// clacks home as it ends.
-const RELOAD_SOUND: f32 = 0.33;
+pub(crate) const RELOAD_SOUND: f32 = 0.33;
 
 /// The ammunition in hand.
 #[derive(Resource)]

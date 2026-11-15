@@ -13,7 +13,11 @@
 //! draws back with the arrow on it (arrows are always models); all are held
 //! in a grey fist, its forearm reaching in from the bottom right, as in the
 //! sprites (a sword's and a hammer's handle across it, as a hand with a
-//! thumb holds one; the bow in the left fist, the right drawing it). Brutes plod, stamp and put their heads down to charge; bombers
+//! thumb holds one; the bow in the left fist, the right drawing it). Those
+//! with a clip are reloaded in front of the eye, the left hand at work
+//! ([`reload_pose`]: a magazine out and a new one in, shells fed in, a cell
+//! changed, a rocket slid in, a grenade loaded); in third person the body's
+//! left hand goes to the weapon, tipped over to it. Brutes plod, stamp and put their heads down to charge; bombers
 //! scurry and swell as their fuses burn; spitters' necks stretch as they
 //! spit; hoppers fold their great legs and trail them in the air; statues
 //! only ever change how they stand when no one's looking; turtles pull in
@@ -576,6 +580,9 @@ pub(crate) struct ModelAssets {
     /// The weapons held in a fist, in the order of [`ARMS`]: frame, moving
     /// part, glow; and the flash at a muzzle.
     arms: Vec<[Handle<Mesh>; 3]>,
+    /// What's loaded into each (of [`ARMS`]) as it's reloaded, if anything
+    /// (see [`loose_mesh`]).
+    loose: Vec<Option<Handle<Mesh>>>,
     star: Handle<Mesh>,
     metal: Handle<StandardMaterial>,
     /// The railgun's and the gravity gun's glow.
@@ -1272,7 +1279,6 @@ fn arm_meshes(weapon: Weapon) -> [Mesh; 3] {
             // a stub of a stock; its bolt flicks back.
             frame.cuboid(at(0.014, -0.05), Vec3::new(0.016, 0.024, 0.085), Quat::IDENTITY, mid);
             frame.tube(at(0.014, -0.135), at(0.014, -0.215), (0.008, 0.008), 6, dark);
-            frame.cuboid(at(-0.062, -0.078), Vec3::new(0.01, 0.05, 0.016), Quat::from_rotation_x(0.12), deep);
             frame.cuboid(at(0.016, 0.07), Vec3::new(0.006, 0.006, 0.036), Quat::IDENTITY, dark);
             frame.cuboid(at(0.043, -0.1), Vec3::new(0.003, 0.006, 0.004), Quat::IDENTITY, dark);
             grip(&mut frame, dark);
@@ -1432,6 +1438,254 @@ fn arm_meshes(weapon: Weapon) -> [Mesh; 3] {
         }
     }
     [frame.mesh(), moving.mesh(), glow.mesh()]
+}
+
+/// What's loaded into `weapon` as it's reloaded, in the frame of its other
+/// parts ([`arm_meshes`]), about its middle: a magazine (the pistol's, the
+/// machine gun's, which shows ahead of its grip when it's in), a shell, a
+/// cell, a rocket, a grenade. None for those without a clip.
+fn loose_mesh(weapon: Weapon) -> Option<Mesh> {
+    let (light, dark, deep) = (srgb(190, 190, 190), srgb(95, 95, 95), srgb(60, 60, 64));
+    let (brass, red, olive) = (srgb(214, 172, 80), srgb(200, 52, 48), srgb(92, 108, 60));
+    let z = |a: f32, b: f32| (Vec3::new(0.0, 0.0, a), Vec3::new(0.0, 0.0, b));
+    let mut loose = Shape::default();
+    match weapon {
+        Weapon::Gun => {
+            loose.cuboid(Vec3::ZERO, Vec3::new(0.011, 0.04, 0.016), Quat::IDENTITY, deep);
+            loose.cuboid(Vec3::new(0.0, 0.041, 0.0), Vec3::new(0.008, 0.003, 0.012), Quat::IDENTITY, brass);
+        }
+        Weapon::Smg => {
+            loose.cuboid(Vec3::ZERO, Vec3::new(0.01, 0.05, 0.016), Quat::from_rotation_x(0.12), deep);
+            loose.cuboid(Vec3::new(0.0, 0.05, 0.006), Vec3::new(0.007, 0.003, 0.01), Quat::from_rotation_x(0.12), brass);
+        }
+        Weapon::Shotgun => {
+            let (a, b) = z(-0.028, 0.02);
+            loose.tube(a, b, (0.0095, 0.0095), 8, red);
+            let (a, b) = z(0.02, 0.03);
+            loose.tube(a, b, (0.01, 0.01), 8, brass);
+        }
+        Weapon::Rail => {
+            let (a, b) = z(-0.03, 0.03);
+            loose.tube(a, b, (0.011, 0.011), 8, light);
+            for at in [-0.03, 0.03] {
+                loose.tube(Vec3::new(0.0, 0.0, at - 0.004), Vec3::new(0.0, 0.0, at + 0.004), (0.012, 0.012), 8, dark);
+            }
+        }
+        Weapon::Rocket => {
+            let (a, b) = z(-0.21, 0.21);
+            loose.tube(a, b, (0.024, 0.024), 8, olive);
+            let (a, b) = z(-0.29, -0.21);
+            loose.tube(a, b, (0.003, 0.024), 8, red);
+            for k in 0..4 {
+                let side = Quat::from_rotation_z(TAU * k as f32 / 4.0) * Vec3::X;
+                loose.cuboid(Vec3::new(0.0, 0.0, 0.18) + side * 0.03, Vec3::new(0.012, 0.002, 0.03).abs(), Quat::from_rotation_z(TAU * k as f32 / 4.0), deep);
+            }
+        }
+        Weapon::Grenade => {
+            loose.ball(Vec3::new(0.0, 0.0, -0.01), Vec3::new(0.018, 0.018, 0.024), 1, olive);
+            let (a, b) = z(0.006, 0.022);
+            loose.tube(a, b, (0.019, 0.019), 8, brass);
+        }
+        _ => return None,
+    }
+    Some(loose.mesh())
+}
+
+/// Reloading as it looks in first person (see [`reload_pose`]): the
+/// weapon turned (about its grip) and moved, in its own frame; its moving
+/// part as the reload moves it (none: as firing has it); what's loaded
+/// (none: out of sight), and whether that's the spent one (a cell, still
+/// glowing); its own glow out (open); the left hand, in its frame (none:
+/// out of sight).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Reloading {
+    pub turn: Quat,
+    pub shift: Vec3,
+    pub moving: Option<Transform>,
+    pub loose: Option<Vec3>,
+    pub spent: bool,
+    pub dark: bool,
+    pub hand: Option<Vec3>,
+}
+
+impl Reloading {
+    /// Nothing going on: as it's held to fire.
+    pub(crate) const REST: Reloading =
+        Reloading { turn: Quat::IDENTITY, shift: Vec3::ZERO, moving: None, loose: None, spent: false, dark: false, hand: None };
+}
+
+/// How far a reload is, for [`reload_pose`]: the whole clip's, from 0 to 1;
+/// the shotgun's shell going in (each one's, 0 to 1), and its pump after
+/// the last.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Stage {
+    Whole(f32),
+    Shell(f32),
+    Pump(f32),
+}
+
+/// `x` from `a` to `b` (0 before, 1 after), eased in and out.
+fn span(x: f32, a: f32, b: f32) -> f32 {
+    smoothstep(a, b, x)
+}
+
+/// Where what's loaded into `weapon` sits when it's in: the machine gun's
+/// magazine ahead of its grip (the only one that shows), the rest inside it.
+fn loaded_at(weapon: Weapon) -> Vec3 {
+    match weapon {
+        Weapon::Gun => Vec3::new(0.0, -0.064, 0.012),
+        Weapon::Smg => Vec3::new(0.0, -0.062, -0.078),
+        Weapon::Shotgun => Vec3::new(0.0, 0.004, -0.07),
+        Weapon::Rail => Vec3::new(0.0, 0.016, -0.075),
+        Weapon::Rocket => Vec3::new(0.0, 0.004, -0.02),
+        Weapon::Grenade => Vec3::new(-0.05, 0.006, -0.038),
+        _ => Vec3::ZERO,
+    }
+}
+
+/// What reloading `weapon` looks like at `stage` (in first person): the
+/// pistol tips up, the magazine drops from its grip, the left hand brings
+/// a new one and pushes it home, the slide racks; the machine gun tips
+/// over, its magazine out, a new one in, the bolt pulled; the shotgun rolls
+/// on its side and the left hand feeds a shell in for each one loaded, then
+/// pumps it; the railgun's breech opens, the spent cell comes out glowing,
+/// a new one goes in, it shuts and its glow comes back; the rocket launcher
+/// comes down, a rocket's slid into the back of its tube, it goes back up;
+/// the grenade launcher's drum swings out, the spent case drops out, a new
+/// grenade goes in, it snaps shut. (The moment it's home is as the reload's
+/// sound has it: in its last third of a second, or so.)
+pub(crate) fn reload_pose(weapon: Weapon, stage: Stage) -> Reloading {
+    let mut out = Reloading::REST;
+    let home = loaded_at(weapon);
+    // The left hand under what it holds.
+    let under = |at: Vec3| at + Vec3::new(0.0, -0.035, 0.008);
+    // Brought from out of sight (`from`), to `near`, then pushed `home`.
+    let bring = |p: f32, (a, b, c): (f32, f32, f32), from: Vec3, near: Vec3| {
+        if p < b { from.lerp(near, span(p, a, b)) } else { near.lerp(home, span(p, b, c)) }
+    };
+    match (weapon, stage) {
+        (Weapon::Gun, Stage::Whole(p)) => {
+            let tip = span(p, 0.0, 0.15) * (1.0 - span(p, 0.86, 1.0));
+            out.turn = Quat::from_rotation_x(0.5 * tip) * Quat::from_rotation_z(-0.2 * tip);
+            if (0.06..0.34).contains(&p) {
+                let fall = span(p, 0.08, 0.32);
+                out.loose = Some(home + Vec3::new(0.0, -0.3 * fall * fall, 0.02 * fall));
+            } else if (0.36..0.8).contains(&p) {
+                let at = bring(p, (0.36, 0.66, 0.8), Vec3::new(-0.12, -0.3, 0.06), home + Vec3::new(0.0, -0.08, 0.0));
+                (out.loose, out.hand) = (Some(at), Some(under(at)));
+            }
+            // The slide racked, the hand on it.
+            if (0.8..0.97).contains(&p) {
+                let back = 0.045 * (span(p, 0.84, 0.9) - span(p, 0.9, 0.96));
+                out.moving = Some(Transform::from_xyz(0.0, 0.0, back));
+                out.hand = Some(Vec3::new(-0.02, 0.06, 0.03 + back).lerp(Vec3::new(-0.04, 0.0, 0.0), 1.0 - span(p, 0.8, 0.84)));
+            }
+        }
+        (Weapon::Smg, Stage::Whole(p)) => {
+            let tip = span(p, 0.0, 0.15) * (1.0 - span(p, 0.88, 1.0));
+            out.turn = Quat::from_rotation_z(0.55 * tip) * Quat::from_rotation_x(0.2 * tip);
+            out.loose = Some(home);
+            if (0.06..0.34).contains(&p) {
+                let fall = span(p, 0.08, 0.32);
+                out.loose = Some(home + Vec3::new(0.0, -0.32 * fall * fall, 0.02 * fall));
+            } else if (0.34..0.36).contains(&p) {
+                out.loose = None;
+            } else if (0.36..0.86).contains(&p) {
+                let at = bring(p, (0.36, 0.76, 0.86), Vec3::new(-0.13, -0.32, -0.02), home + Vec3::new(0.0, -0.08, 0.0));
+                (out.loose, out.hand) = (Some(at), Some(under(at)));
+            }
+            if (0.86..0.98).contains(&p) {
+                let back = 0.04 * (span(p, 0.89, 0.93) - span(p, 0.93, 0.97));
+                out.moving = Some(Transform::from_xyz(0.0, 0.0, back));
+                out.hand = Some(Vec3::new(0.045, 0.03, -0.03 + back));
+            }
+        }
+        // On its side; a shell from the hand into the port under it.
+        (Weapon::Shotgun, Stage::Shell(p)) => {
+            out.turn = Quat::from_rotation_z(-1.15) * Quat::from_rotation_x(0.15);
+            if p < 0.92 {
+                let at = bring(p, (0.0, 0.55, 0.9), Vec3::new(-0.06, -0.22, 0.04), home + Vec3::new(0.0, -0.05, 0.03));
+                (out.loose, out.hand) = (Some(at), Some(under(at)));
+            }
+        }
+        (Weapon::Shotgun, Stage::Pump(p)) => {
+            out.turn = Quat::from_rotation_z(-1.15 * (1.0 - span(p, 0.6, 1.0)));
+            let back = 0.07 * (span(p, 0.0, 0.45) - span(p, 0.45, 0.9));
+            out.moving = Some(Transform::from_xyz(0.0, 0.0, back));
+            out.hand = (p < 0.95).then_some(Vec3::new(0.0, -0.03, -0.2 + back));
+        }
+        // The breech up and back; the spent cell out of it, glowing.
+        (Weapon::Rail, Stage::Whole(p)) => {
+            let tip = span(p, 0.0, 0.12) * (1.0 - span(p, 0.9, 1.0));
+            out.turn = Quat::from_rotation_z(0.3 * tip) * Quat::from_rotation_x(0.15 * tip);
+            let open = span(p, 0.05, 0.18) * (1.0 - span(p, 0.84, 0.9));
+            out.moving = Some(Transform::from_xyz(0.0, 0.035 * open, 0.03 * open));
+            out.dark = (0.1..0.9).contains(&p);
+            if (0.14..0.42).contains(&p) {
+                let up = span(p, 0.15, 0.4);
+                (out.loose, out.spent) = (Some(home + Vec3::new(0.08 * up, 0.14 * up, 0.04 * up)), true);
+            } else if (0.44..0.86).contains(&p) {
+                let at = bring(p, (0.44, 0.72, 0.84), Vec3::new(-0.12, -0.2, 0.06), home + Vec3::new(0.0, 0.07, 0.0));
+                (out.loose, out.hand) = (Some(at), Some(under(at) + Vec3::Y * 0.01));
+            }
+        }
+        // Down, a rocket slid into the back of the tube, back up.
+        (Weapon::Rocket, Stage::Whole(p)) => {
+            let low = span(p, 0.0, 0.12) * (1.0 - span(p, 0.88, 1.0));
+            out.turn = Quat::from_rotation_x(-0.25 * low) * Quat::from_rotation_z(0.15 * low);
+            out.shift = Vec3::new(0.0, -0.06, 0.02) * low;
+            if (0.1..0.86).contains(&p) {
+                let at = bring(p, (0.1, 0.45, 0.85), Vec3::new(-0.12, -0.26, 0.4), home + Vec3::new(0.0, 0.0, 0.42));
+                (out.loose, out.hand) = (Some(at), Some(at + Vec3::new(0.0, -0.03, 0.2)));
+            }
+        }
+        // The drum out to the side; the case out, a grenade in, shut.
+        (Weapon::Grenade, Stage::Whole(p)) => {
+            let tip = span(p, 0.0, 0.12) * (1.0 - span(p, 0.88, 1.0));
+            out.turn = Quat::from_rotation_z(0.45 * tip);
+            let open = span(p, 0.05, 0.16) * (1.0 - span(p, 0.85, 0.9));
+            let swung = Transform::from_xyz(-0.05 * open, 0.0, 0.0).with_rotation(Quat::from_rotation_z(0.6 * open));
+            out.moving = Some(swung);
+            if (0.14..0.4).contains(&p) {
+                let fall = span(p, 0.15, 0.38);
+                out.loose = Some(home + Vec3::new(-0.04 * fall, -0.24 * fall * fall, 0.12 * fall));
+            } else if (0.44..0.86).contains(&p) {
+                let at = bring(p, (0.44, 0.74, 0.85), Vec3::new(-0.15, -0.26, 0.02), home + Vec3::new(-0.03, 0.0, 0.07));
+                (out.loose, out.hand) = (Some(at), Some(under(at)));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// How far the body's left hand has gone to the weapon in the other,
+/// reloading it at `stage` (third person: 0 to 1, there and back over the
+/// reload; the shotgun's there all through, feeding it shells).
+pub(crate) fn reaching(stage: Stage) -> f32 {
+    match stage {
+        Stage::Whole(p) => span(p, 0.08, 0.3) * (1.0 - span(p, 0.82, 0.98)),
+        Stage::Shell(_) => 1.0,
+        Stage::Pump(p) => 1.0 - span(p, 0.6, 1.0),
+    }
+}
+
+/// Where the reload's got to, for [`reload_pose`] (none: it isn't going
+/// on): `left` of it to go (the arsenal's), or the shotgun's pump `pump`
+/// seconds in after the last shell.
+fn stage_of(weapon: Weapon, left: Option<f32>, pump: Option<f32>) -> Option<Stage> {
+    match (left.zip(weapon.clip()), pump) {
+        (Some((left, clip)), _) if clip.one_by_one => Some(Stage::Shell(1.0 - left / clip.time)),
+        (Some((left, clip)), _) => Some(Stage::Whole(1.0 - left / clip.time)),
+        (None, Some(t)) if weapon == Weapon::Shotgun => Some(Stage::Pump(t / PUMP)),
+        _ => None,
+    }
+}
+
+/// What's loaded showing when it isn't being reloaded: the machine gun's
+/// magazine, ahead of its grip.
+fn loose_at_rest(weapon: Weapon) -> Option<Vec3> {
+    (weapon == Weapon::Smg).then(|| loaded_at(weapon))
 }
 
 /// How the moving part of `weapon` sits `t` seconds after a shot: the
@@ -1635,6 +1889,7 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
         })
         .collect();
     let arms = ARMS.iter().map(|w| arm_meshes(*w).map(&mut add)).collect();
+    let loose = ARMS.iter().map(|w| loose_mesh(*w).map(&mut add)).collect();
     let shards = shard_meshes(&mut add);
     let star = add(flash_mesh());
     let burst = add(burst_mesh());
@@ -1668,6 +1923,7 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
         shut: materials.add(StandardMaterial { base_color: srgb(40, 34, 30), perceptual_roughness: 0.9, ..default() }),
         hurt: materials.add(StandardMaterial { emissive: LinearRgba::rgb(6.0, 2.4, 2.2), ..default() }),
         arms,
+        loose,
         star,
         metal: materials.add(StandardMaterial { perceptual_roughness: 0.45, metallic: 0.2, reflectance: 0.5, ..default() }),
         cold: materials.add(StandardMaterial { base_color: srgb(120, 220, 255), unlit: true, ..default() }),
@@ -2943,9 +3199,15 @@ fn centipede_pose(
 #[derive(Component)]
 struct GunModel {
     weapon: Weapon,
-    /// The part that moves as it fires, and the third (see [`arm_meshes`]).
+    /// The part that moves as it fires, and the third (see [`arm_meshes`]);
+    /// what's loaded into it as it's reloaded, if anything.
     moving: Entity,
     third: Entity,
+    loose: Option<Entity>,
+    /// Whether it was being reloaded last time, and how far through the
+    /// shotgun's pump after it is (s; none: not pumping).
+    was_reloading: bool,
+    pump: Option<f32>,
     bob: f32,
     sway: f32,
     /// Lagging behind the view when turning.
@@ -2989,8 +3251,14 @@ fn spawn_gun(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<En
         part(frame, &assets.metal);
         let moving = part(moving, &assets.metal);
         let third = part(glow, third_material(&assets, weapon));
+        // (What's loaded: tiny while it's out of sight.)
+        let loose = assets.loose[k].as_ref().map(|mesh| part(mesh, &assets.metal));
+        if let Some(loose) = loose {
+            commands.entity(loose).insert(Transform::from_scale(Vec3::splat(1e-4)));
+        }
         let lag = Vec2::ZERO;
-        commands.entity(root).insert(GunModel { weapon, moving, third, bob: 0.0, sway: 0.0, lag, last_look: lag });
+        let gun = GunModel { weapon, moving, third, loose, was_reloading: false, pump: None, bob: 0.0, sway: 0.0, lag, last_look: lag };
+        commands.entity(root).insert(gun);
     }
     // The flash hangs off the camera rather than the gun: see `animate_gun`.
     let flash = (Mesh3d(assets.star.clone()), MeshMaterial3d(assets.flash.clone()), Visibility::Hidden, ChildOf(*camera));
@@ -3034,11 +3302,12 @@ fn animate_gun(
     mut shown_parts: Query<&mut Visibility, Without<GunModel>>,
     mut lights: Query<&mut PointLight>,
     mut hand: ResMut<FirstPersonHand>,
-    arsenal: Res<crate::combat::Arsenal>,
+    (arsenal, assets, mut looks): (Res<crate::combat::Arsenal>, Res<ModelAssets>, Query<&mut MeshMaterial3d<StandardMaterial>>),
 ) {
     let Some(mut shared) = shared else { return };
     let weapon = settings.weapon;
-    // Reloading: dipped down, its nose down and rolled over.
+    // Reloading: dipped down a little, and the weapon's own sequence (see
+    // `reload_pose`).
     let dip = arsenal.dip * arsenal.dip * (3.0 - 2.0 * arsenal.dip);
     let first_person = game.models && !player.behind();
     let t = combat.since_shot;
@@ -3101,14 +3370,55 @@ fn animate_gun(
             }
             _ => {}
         }
-        at += Vec3::new(0.015, -0.035, 0.015) * dip;
-        tf.rotation = Quat::from_rotation_z(0.5 * dip) * Quat::from_rotation_x(-0.55 * dip) * tf.rotation;
+        // (Brought up and in, towards the middle of the view, where what's
+        // done to it shows: a weapon with a clip, reloaded.)
+        if weapon.clip().is_some() {
+            at += RELOAD_AT * dip;
+        }
         tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
         // The fist stays its own size, whatever it holds.
         tf.scale = Vec3::splat(GUN_SCALE * fov);
+        // Where the reload's got to: the whole clip's, or the shotgun's
+        // shell, or its pump once the last's in.
+        let reloading = arsenal.reloading.zip(weapon.clip());
+        let stage = stage_of(weapon, arsenal.reloading, gun.pump);
+        gun.pump = match (gun.was_reloading && reloading.is_none() && weapon == Weapon::Shotgun, gun.pump) {
+            (true, _) => Some(0.0),
+            (false, Some(t)) if t + dt < PUMP => Some(t + dt),
+            _ => None,
+        };
+        gun.was_reloading = reloading.is_some();
+        let pose = stage.map_or(Reloading::REST, |s| reload_pose(weapon, s));
+        let turned = Quat::IDENTITY.slerp(pose.turn, if matches!(stage, Some(Stage::Pump(_))) { 1.0 } else { dip });
+        // (Turned about the grip, so the fist stays round it.)
+        let pivot = GRIP;
+        let about = Transform::from_translation(pivot + pose.shift * first_person_size(weapon)).with_rotation(turned) * Transform::from_translation(-pivot);
+        *tf = tf.mul_transform(about);
         let fist = *tf;
         hand.right = Some(tf.mul_transform(Transform::from_translation(GRIP)));
         tf.scale *= first_person_size(weapon);
+        // What's loaded, where it is (the spent cell glowing); the glow out
+        // while the breech is open; the left hand at work.
+        if let Some(loose) = gun.loose {
+            let at = if stage.is_some() { pose.loose } else { loose_at_rest(weapon) };
+            if let Ok(mut part) = parts.get_mut(loose) {
+                *part = at.map_or(Transform::from_scale(Vec3::splat(1e-4)), Transform::from_translation);
+            }
+            if let Ok(mut look) = looks.get_mut(loose) {
+                let wanted = if pose.spent { &assets.cold } else { &assets.metal };
+                if look.0 != *wanted {
+                    look.0 = wanted.clone();
+                }
+            }
+        }
+        if weapon != Weapon::Bow
+            && let Ok(mut third) = parts.get_mut(gun.third)
+        {
+            third.scale = Vec3::splat(if pose.dark { 1e-4 } else { 1.0 });
+        }
+        if let Some(at) = pose.hand {
+            hand.left = Some(Transform::from_translation(tf.transform_point(at)).with_scale(Vec3::splat(GUN_SCALE * fov)));
+        }
         match weapon {
             // A sword's handle across the fist: the forearm off at an angle
             // to the blade, as near the elbow's way as that lets it.
@@ -3140,7 +3450,7 @@ fn animate_gun(
                 *third = arrow;
             }
         } else if let Ok(mut moving) = parts.get_mut(gun.moving) {
-            *moving = moving_part(weapon, t, grip.holding());
+            *moving = pose.moving.unwrap_or_else(|| moving_part(weapon, t, grip.holding()));
         }
         muzzle = Some((tf.transform_point(muzzle_of(weapon)), GUN_SCALE * fov));
     }
@@ -3163,6 +3473,12 @@ fn animate_gun(
         flash.scale = Vec3::splat(if firing && flashes(weapon) { scale * 0.5 * size } else { 1e-4 });
     }
 }
+
+/// How long the shotgun's pump after a reload takes (s).
+const PUMP: f32 = 0.35;
+/// How far a weapon's brought up and in, from where it's held (at the
+/// default field of view), to be reloaded.
+const RELOAD_AT: Vec3 = Vec3::new(-0.045, 0.05, 0.015);
 
 /// How far (from the eye) a weapon in first person sits below its place
 /// when it has just come out, as it comes up.
@@ -3433,6 +3749,9 @@ struct Avatar {
     left_aim: Vec3,
     orb: Entity,
     glow: f32,
+    /// How far the left hand's gone to the weapon to reload it (see
+    /// [`reaching`]), eased.
+    reload: f32,
 }
 
 /// Walker feet: middle and radii, on the shin.
@@ -3997,6 +4316,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         left_aim: Vec3::NEG_Z,
         orb,
         glow: 0.0,
+        reload: 0.0,
     });
 }
 
@@ -4012,7 +4332,7 @@ fn animate_avatar(
     combat: Res<Combat>,
     quiver: Res<Quiver>,
     (energy, grip, swing, bow): (Res<PlayerEnergy>, Res<Grip>, Res<Swing>, Res<Bow>),
-    (tools, mut left_hand): (Res<crate::tools::Tools>, ResMut<AvatarHand>),
+    (tools, mut left_hand, arsenal): (Res<crate::tools::Tools>, ResMut<AvatarHand>, Res<crate::combat::Arsenal>),
     mut world: ResMut<CollisionWorld>,
     mut avatars: Query<(Entity, &mut Avatar, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<Avatar>>,
@@ -4265,6 +4585,22 @@ fn animate_avatar(
     if a.left > 0.01 {
         aim_limb(&mut local, 0, rot.inverse() * a.left_aim, None, a.left);
     }
+    // Reloading: the left hand to the weapon in the other and back, the
+    // weapon tipped over to it.
+    let reach = stage_of(weapon, arsenal.reloading, None).map_or(0.0, reaching);
+    a.reload += (reach - a.reload) * ease(12.0);
+    if a.reload > 0.01 {
+        let near = globals(&local);
+        let to = near[walker::FOREARMS[1]].transform_point(HAND) - near[walker::ARMS[0]].translation;
+        aim_limb(&mut local, 0, to.normalize_or(Vec3::NEG_Z), None, a.reload);
+    }
+    if let Some(k) = arm(weapon).filter(|_| weapon != Weapon::Bow)
+        && let Some(&held) = a.arms.get(k)
+        && let Ok(mut tf) = parts.get_mut(held)
+    {
+        let rest = weapon_grip(weapon, 0.0);
+        *tf = rest.with_rotation(rest.rotation * Quat::from_rotation_z(0.7 * a.reload) * Quat::from_rotation_x(0.35 * a.reload));
+    }
     let glowing = tool.aiming.is_some() && working;
     a.glow += ((glowing as u8 as f32) - a.glow) * ease(10.0);
     if let Ok(mut orb) = parts.get_mut(a.orb) {
@@ -4326,6 +4662,55 @@ fn animate_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloading_goes_from_how_its_held_and_back_the_new_one_home_with_the_sound() {
+        use crate::combat::RELOAD_SOUND;
+        let near = |a: Vec3, b: Vec3| a.distance(b) < 0.006;
+        for weapon in [Weapon::Gun, Weapon::Smg, Weapon::Rail, Weapon::Rocket, Weapon::Grenade] {
+            let clip = weapon.clip().expect("a clip");
+            let pose = |p: f32| reload_pose(weapon, Stage::Whole(p));
+            // Held as it is to fire at either end: no hand, nothing loose
+            // but the machine gun's magazine, in place.
+            for p in [0.0, 1.0] {
+                let r = pose(p);
+                assert!(r.turn.angle_between(Quat::IDENTITY) < 0.02 && r.shift.length() < 1e-3 && r.hand.is_none(), "{weapon:?} at {p}: {r:?}");
+                assert!(r.moving.is_none_or(|m| m.translation.length() < 1e-3 && m.rotation.angle_between(Quat::IDENTITY) < 1e-3), "{weapon:?} at {p}: {r:?}");
+                assert!(r.loose.is_none_or(|l| near(l, loaded_at(weapon))) && !r.dark, "{weapon:?} at {p}: {r:?}");
+            }
+            let steps: Vec<(f32, Reloading)> = (0..=400).map(|k| k as f32 / 400.0).map(|p| (p, pose(p))).collect();
+            // The spent one goes (a good way off where it was: a rocket's
+            // gone, fired), then the new one comes in the left hand (a
+            // rocket by its tail)...
+            let out = steps.iter().find(|(_, r)| r.hand.is_none() && r.loose.is_some_and(|l| l.distance(loaded_at(weapon)) > 0.1)).map(|s| s.0);
+            let grasp = if weapon == Weapon::Rocket { 0.22 } else { 0.06 };
+            let held = steps.iter().find(|(_, r)| r.hand.zip(r.loose).is_some_and(|(h, l)| h.distance(l) < grasp)).map(|s| s.0);
+            let spent = weapon != Weapon::Rocket;
+            assert!(held.is_some_and(|h| !spent || out.is_some_and(|o| o < h)), "{weapon:?}: out at {out:?}, in hand at {held:?}");
+            // ...and is home as the sound plays (it starts a third of a
+            // second before the reload's done), not before.
+            let home = steps.iter().filter(|(p, _)| Some(*p) > held).find(|(_, r)| r.loose.is_none_or(|l| near(l, loaded_at(weapon)))).map(|s| s.0);
+            let sound = 1.0 - RELOAD_SOUND / clip.time;
+            assert!(home.is_some_and(|h| h >= sound - 0.12 / clip.time), "{weapon:?}: home at {home:?}, the sound at {sound}");
+        }
+        // The railgun's spent cell comes out glowing, its own glow out
+        // while it's open.
+        assert!((15..40).map(|k| reload_pose(Weapon::Rail, Stage::Whole(k as f32 / 100.0))).any(|r| r.spent && r.dark));
+        // The shotgun: on its side, a shell from the hand into it each time;
+        // then the pump back and home again.
+        let shell = reload_pose(Weapon::Shotgun, Stage::Shell(0.4));
+        assert!(shell.turn.angle_between(Quat::IDENTITY) > 0.8 && shell.loose.zip(shell.hand).is_some_and(|(l, h)| l.distance(h) < 0.06));
+        assert!(reload_pose(Weapon::Shotgun, Stage::Shell(0.95)).loose.is_none());
+        let pumped = |p: f32| reload_pose(Weapon::Shotgun, Stage::Pump(p)).moving.map_or(0.0, |m| m.translation.z);
+        assert!(pumped(0.45) > 0.05 && pumped(1.0).abs() < 1e-3);
+        // What has no clip isn't reloaded.
+        for weapon in [Weapon::Sword, Weapon::Bow, Weapon::Javelin, Weapon::Gravity, Weapon::Empty] {
+            assert_eq!(stage_of(weapon, Some(0.5), None), None);
+            assert_eq!(reload_pose(weapon, Stage::Whole(0.5)), Reloading::REST);
+        }
+        // In third person the left hand goes there and back.
+        assert!(reaching(Stage::Whole(0.0)) < 1e-3 && reaching(Stage::Whole(0.55)) > 0.99 && reaching(Stage::Whole(1.0)) < 1e-3);
+    }
 
     #[test]
     fn the_weapon_stays_away_until_the_view_is_back_in_first_person() {
