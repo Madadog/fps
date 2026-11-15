@@ -39,6 +39,7 @@ mod spawn;
 mod structures;
 mod sword;
 mod textures;
+mod thumbs;
 mod tools;
 mod ui;
 mod vehicles;
@@ -90,7 +91,7 @@ fn main() {
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
         .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin, ragdoll::RagdollPlugin))
-        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin))
+        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())

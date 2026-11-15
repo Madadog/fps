@@ -1,5 +1,7 @@
-//! The spawn menu (Q): pick something (its options show: how many, which
-//! side, what it carries...), and Spawn puts it where the crosshair points,
+//! The spawn menu (Q): a picture of each thing over its name ([`crate::thumbs`]:
+//! a creature as it looks on the side picked); pick something (its options
+//! show: how many, which side, what it carries...), and Spawn puts it where
+//! the crosshair points,
 //! if there's room for it; a double click on it, or its number key, picks it
 //! and spawns it at once. Creatures come as enemies or allies, and
 //! walkers, flies and ghosts with a weapon if one is picked (ghosts carry
@@ -52,7 +54,7 @@ pub const LIFT: f32 = 5.0;
 pub const LIFT_STEP: f32 = 0.25;
 
 /// The physics tools' shapes (their sizes are settings).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PropKind {
     Box,
     Ball,

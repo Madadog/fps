@@ -1776,12 +1776,58 @@ fn glows(species: Species, k: usize) -> bool {
 /// What a creature's model is made of: its side's colours; a ghost's own;
 /// the wildlife's and the statues' as they're painted.
 fn skin(assets: &ModelAssets, b: &Brain) -> Handle<StandardMaterial> {
-    match b.species {
+    skin_of(assets, b.species, b.colour)
+}
+
+/// [`skin`] for `species` in colour `colour`.
+fn skin_of(assets: &ModelAssets, species: Species, colour: usize) -> Handle<StandardMaterial> {
+    match species {
         Species::Ghost => assets.ghost_skin.clone(),
         Species::Statue => assets.wild.clone(),
         species if !species.fights() => assets.wild.clone(),
-        _ => assets.body[b.colour].clone(),
+        _ => assets.body[colour].clone(),
     }
+}
+
+/// A creature's model standing still, in the pose its parts are built in
+/// (from the same meshes and joints as in play), in colour `colour` (of
+/// [`COLORS`]), facing -z, every part of it on `layers` (they aren't
+/// passed down): for a picture of it. A centipede's a head and a few
+/// segments. Its root.
+pub(crate) fn still_model(commands: &mut Commands, assets: &ModelAssets, species: Species, colour: usize, layers: &bevy::camera::visibility::RenderLayers) -> Entity {
+    let root = commands.spawn((Transform::default(), Visibility::default(), layers.clone())).id();
+    let colour = if species.tinted() { colour } else { 0 };
+    let mut spawned = Vec::new();
+    match species {
+        Species::Centipede => {
+            for k in 0..4 {
+                let s = centipede_segment(commands, assets, colour, k == 0, root);
+                commands.entity(s.root).insert(Transform::from_xyz(0.0, 0.0, k as f32 * crate::enemies::SPACING));
+                commands.entity(s.legs[1]).insert(Transform::from_rotation(Quat::from_rotation_y(PI)));
+                spawned.extend([s.root, s.body].into_iter().chain(s.eyes).chain(s.fangs.into_iter().flatten()).chain(s.legs));
+            }
+        }
+        species => {
+            let meshes: &[Handle<Mesh>] = match species {
+                Species::Walker => &assets.walker[colour],
+                Species::Ghost => &assets.ghost,
+                Species::Fly => &assets.fly[colour],
+                _ => &assets.kinds[species as usize][colour],
+            };
+            let mut parts: Vec<Entity> = Vec::new();
+            for (k, (parent, at)) in joints_of(species).iter().enumerate() {
+                let material = if glows(species, k) { assets.glow.clone() } else { skin_of(assets, species, colour) };
+                let parent = parent.map_or(root, |p| parts[p]);
+                let look = (Mesh3d(meshes[k].clone()), MeshMaterial3d(material));
+                parts.push(commands.spawn((look, Transform::from_translation(*at), ChildOf(parent))).id());
+            }
+            spawned = parts;
+        }
+    }
+    for e in spawned {
+        commands.entity(e).insert(layers.clone());
+    }
+    root
 }
 
 /// A weapon to hold as a child of `parent`: a gun or a launcher (its grip

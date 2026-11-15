@@ -1,0 +1,396 @@
+//! Pictures for the spawn menu ([`crate::ui`]). The creatures (each tinted
+//! kind in each side's look, the rest once), the cube, the physics shapes
+//! and the vehicles are drawn from their models once at startup into one
+//! atlas, by a camera of their own on a layer of their own, with a light of
+//! its own and nothing behind them: each model turned to be seen from in
+//! front, to one side and above, and fitted to its square. Once what's been
+//! drawn is read back and has every one of them in it, the camera and the
+//! models go, and nothing's drawn into it again. The rest have pictures of
+//! their own: the pickups' for the weapons, ammunition and health, icons
+//! for the tools.
+
+use std::collections::HashMap;
+
+use bevy::camera::primitives::Aabb;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{ClearColorConfig, RenderTarget, ScalingMode};
+use bevy::image::{ImageLoaderSettings, ImageSampler};
+use bevy::prelude::*;
+use bevy::render::render_resource::{TextureFormat, TextureUsages};
+use bevy::render::view::window::screenshot::{Screenshot, ScreenshotCaptured};
+
+use crate::enemies::{Side, Species};
+use crate::models::ModelAssets;
+use crate::physics::{Joint, Shape};
+use crate::props::PropAssets;
+use crate::spawn::{PropKind, SpawnSettings, Spawnable};
+use crate::vehicles::{Kind, VehicleAssets};
+
+pub struct ThumbsPlugin;
+
+impl Plugin for ThumbsPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Thumbs>().add_systems(Update, studio);
+    }
+}
+
+/// The studio's render layer; how big a picture is in the atlas (px), and
+/// how many to a row; how big a square is in the studio (m), what share of
+/// it a model fills, and where the studio is.
+const LAYER: usize = 9;
+const CELL: u32 = 128;
+const COLUMNS: u32 = 8;
+const SQUARE: f32 = 2.0;
+const FILL: f32 = 0.86;
+const AT: Vec3 = Vec3::new(0.0, -5000.0, 0.0);
+/// How a model's turned to be seen: its front to the camera and round to
+/// one side, tipped back to show its top.
+const YAW: f32 = std::f32::consts::PI - 0.62;
+const PITCH: f32 = 0.42;
+/// Frames to wait for what's been spawned to have its bounds, then to be
+/// drawn (its pipelines made), before reading it back; how often to try.
+const SETTLE: u32 = 3;
+const DRAWN: u32 = 12;
+const TRIES: u32 = 6;
+
+/// The colours the creatures that take sides are drawn in: an enemy's, an
+/// ally's, and (for those on no side, each in a colour of its own) one of
+/// theirs.
+pub const LOOKS: [usize; 3] = [0, 1, 4];
+
+/// What a picture in the atlas is of: a creature (in a colour of
+/// [`crate::enemies::COLORS`]), the cube, a physics shape, a vehicle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Model {
+    Creature(Species, usize),
+    Cube,
+    Prop(PropKind),
+    Vehicle(Kind),
+}
+
+/// Where a kind's picture is: in the atlas, or a pickup's picture or an
+/// icon (by file name, in `pickups` and `icons`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Picture {
+    Model(Model),
+    Pickup(&'static str),
+    Icon(&'static str),
+}
+
+/// The colour (of [`LOOKS`]) a creature on `side` is drawn in.
+pub fn look_of(side: Side) -> usize {
+    match side {
+        Side::Enemy => LOOKS[0],
+        Side::Ally => LOOKS[1],
+        Side::None | Side::Neutral => LOOKS[2],
+    }
+}
+
+/// The picture of `kind` (a creature as it looks on `side`).
+pub fn picture(kind: Spawnable, side: Side) -> Picture {
+    match kind {
+        Spawnable::Cube => Picture::Model(Model::Cube),
+        Spawnable::Creature(s) => Picture::Model(Model::Creature(s, if s.tinted() { look_of(side) } else { 0 })),
+        Spawnable::Vehicle(k) => Picture::Model(Model::Vehicle(k)),
+        Spawnable::Prop(p) => Picture::Model(Model::Prop(p)),
+        Spawnable::Loot(loot) => Picture::Pickup(loot.file()),
+        Spawnable::Joint(joint) => Picture::Icon(match joint {
+            Joint::Weld => "weld",
+            Joint::Hinge => "hinge",
+            Joint::Motor => "motor",
+            Joint::Ball => "ball_joint",
+            Joint::Slider => "slider",
+            Joint::Rope => "rope",
+            Joint::Spring => "spring",
+        }),
+        Spawnable::Unjoin => Picture::Icon("unjoin"),
+        Spawnable::Possess => Picture::Icon("possess"),
+        Spawnable::Grapple => Picture::Icon("grapple"),
+        Spawnable::Blink => Picture::Icon("blink"),
+    }
+}
+
+/// Every model in the atlas, in order (row by row).
+pub fn models() -> Vec<Model> {
+    let mut all = vec![Model::Cube];
+    for s in Species::ALL {
+        match s.tinted() {
+            true => all.extend(LOOKS.map(|c| Model::Creature(s, c))),
+            false => all.push(Model::Creature(s, 0)),
+        }
+    }
+    all.extend(PropKind::ALL.map(Model::Prop));
+    all.extend(Kind::ALL.map(Model::Vehicle));
+    all
+}
+
+/// How many rows the atlas has.
+fn rows() -> u32 {
+    (models().len() as u32).div_ceil(COLUMNS)
+}
+
+/// The spawn menu's pictures: the atlas (once it's been drawn and found
+/// whole), and the pictures of the pickups and the tools' icons.
+#[derive(Resource, Default)]
+pub struct Thumbs {
+    pub atlas: Option<Handle<Image>>,
+    pub ready: bool,
+    pub files: HashMap<Picture, Handle<Image>>,
+    studio: Option<Studio>,
+    /// What reading the atlas back found: whether every square has
+    /// something in it.
+    checked: Option<bool>,
+}
+
+impl Thumbs {
+    /// Where `model` is in the atlas (from and to, 0 to 1 across and down).
+    pub fn cell(model: Model) -> Option<Rect> {
+        let k = models().iter().position(|m| *m == model)? as u32;
+        let (c, r) = (k % COLUMNS, k / COLUMNS);
+        let (w, h) = (COLUMNS as f32, rows() as f32);
+        Some(Rect::new(c as f32 / w, r as f32 / h, (c + 1) as f32 / w, (r + 1) as f32 / h))
+    }
+}
+
+/// The models being drawn: the camera, its light, each model's root.
+struct Studio {
+    camera: Entity,
+    light: Entity,
+    models: Vec<(Entity, Model)>,
+    frames: u32,
+    fitted: bool,
+    tries: u32,
+}
+
+/// Where square `k`'s middle is in the studio.
+fn square(k: usize) -> Vec3 {
+    let (c, r) = ((k as u32 % COLUMNS) as f32, (k as u32 / COLUMNS) as f32);
+    let (w, h) = (COLUMNS as f32 * SQUARE, rows() as f32 * SQUARE);
+    AT + Vec3::new((c + 0.5) * SQUARE - w * 0.5, h * 0.5 - (r + 0.5) * SQUARE, -40.0)
+}
+
+/// What the models are made of, once it's loaded.
+type Makings<'w> = (Option<Res<'w, ModelAssets>>, Option<Res<'w, VehicleAssets>>, Option<Res<'w, PropAssets>>);
+
+/// Set up the studio once the models' makings are loaded; fit each model to
+/// its square once it has its bounds; read the atlas back once it's had
+/// time to be drawn, and once it's whole, put the studio away.
+#[allow(clippy::too_many_arguments)]
+fn studio(
+    mut commands: Commands,
+    mut thumbs: ResMut<Thumbs>,
+    server: Res<AssetServer>,
+    (creatures, vehicles, props): Makings,
+    mut images: ResMut<Assets<Image>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    children: Query<&Children>,
+    bounds: Query<(&GlobalTransform, &Aabb)>,
+    mut places: Query<&mut Transform>,
+) {
+    if thumbs.ready {
+        return;
+    }
+    let thumbs = &mut *thumbs;
+    if thumbs.files.is_empty() {
+        // The pickups' pictures and the icons, crisp.
+        let nearest = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
+        for kind in Spawnable::ALL {
+            let path = match picture(kind, Side::Enemy) {
+                Picture::Pickup(name) => format!("pickups/{name}.png"),
+                Picture::Icon(name) => format!("icons/{name}.png"),
+                Picture::Model(_) => continue,
+            };
+            thumbs.files.insert(picture(kind, Side::Enemy), server.load_builder().with_settings(nearest).load(path));
+        }
+    }
+    let Some(studio) = &mut thumbs.studio else {
+        let (Some(creatures), Some(vehicles), Some(props)) = (creatures, vehicles, props) else { return };
+        let mut image = Image::new_target_texture(COLUMNS * CELL, rows() * CELL, TextureFormat::Rgba8UnormSrgb, None);
+        image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        let atlas = images.add(image);
+        let layers = RenderLayers::layer(LAYER);
+        let projection = Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::Fixed { width: COLUMNS as f32 * SQUARE, height: rows() as f32 * SQUARE },
+            near: 0.0,
+            far: 100.0,
+            ..OrthographicProjection::default_3d()
+        });
+        let camera = commands
+            .spawn((
+                Camera3d::default(),
+                Camera { order: -10, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
+                RenderTarget::Image(atlas.clone().into()),
+                projection,
+                Msaa::Off,
+                Transform::from_translation(AT),
+                layers.clone(),
+            ))
+            .id();
+        let light = commands
+            .spawn((
+                DirectionalLight { illuminance: 9000.0, shadow_maps_enabled: false, ..default() },
+                Transform::from_translation(AT).looking_to(Vec3::new(0.5, -0.7, -0.6), Vec3::Y),
+                layers.clone(),
+            ))
+            .id();
+        let settings = SpawnSettings::default();
+        let turn = Quat::from_rotation_x(PITCH) * Quat::from_rotation_y(YAW);
+        let models = models()
+            .into_iter()
+            .enumerate()
+            .map(|(k, model)| {
+                let root = match model {
+                    Model::Creature(species, colour) => crate::models::still_model(&mut commands, &creatures, species, colour, &layers),
+                    Model::Vehicle(kind) => crate::vehicles::still_model(&mut commands, &vehicles, kind, &layers),
+                    Model::Cube | Model::Prop(_) => {
+                        let kind = match model {
+                            Model::Prop(p) => Spawnable::Prop(p),
+                            _ => Spawnable::Cube,
+                        };
+                        let shape: Shape = settings.shape(kind);
+                        // (A wheel stands on its edge, as it's put down.)
+                        let stand = if kind == Spawnable::Prop(PropKind::Wheel) { Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) } else { Quat::IDENTITY };
+                        let look = (Mesh3d(meshes.add(shape.mesh())), MeshMaterial3d(props.look(settings.stuff(kind), false)));
+                        let root = commands.spawn((Transform::default(), Visibility::default(), layers.clone())).id();
+                        commands.spawn((look, Transform::from_rotation(stand), ChildOf(root), layers.clone()));
+                        root
+                    }
+                };
+                commands.entity(root).insert(Transform::from_translation(square(k)).with_rotation(turn));
+                (root, model)
+            })
+            .collect();
+        thumbs.atlas = Some(atlas);
+        thumbs.studio = Some(Studio { camera, light, models, frames: 0, fitted: false, tries: 0 });
+        return;
+    };
+    studio.frames += 1;
+    // Fitted: each model's bounds (as seen, across and up) made to fill its
+    // square, about its middle.
+    if !studio.fitted && studio.frames >= SETTLE {
+        for (k, &(root, _)) in studio.models.iter().enumerate() {
+            let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+            for part in std::iter::once(root).chain(children.iter_descendants(root)) {
+                let Ok((tf, aabb)) = bounds.get(part) else { continue };
+                let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+                for corner in 0..8 {
+                    let s = Vec3::new([-1.0, 1.0][corner & 1], [-1.0, 1.0][(corner >> 1) & 1], [-1.0, 1.0][corner >> 2]);
+                    let p = tf.transform_point(c + h * s);
+                    (lo, hi) = (lo.min(p.xy()), hi.max(p.xy()));
+                }
+            }
+            let Ok(mut tf) = places.get_mut(root) else { continue };
+            if lo.x > hi.x {
+                continue;
+            }
+            let k_scale = SQUARE * FILL / (hi - lo).max_element().max(1e-3);
+            let middle = (lo + hi) * 0.5;
+            let at = tf.translation;
+            tf.scale = Vec3::splat(k_scale);
+            tf.translation = square(k) + (at.xy() - middle).extend(0.0) * k_scale;
+        }
+        studio.fitted = true;
+        studio.frames = 0;
+        return;
+    }
+    if !studio.fitted || studio.frames < DRAWN {
+        return;
+    }
+    match thumbs.checked.take() {
+        Some(true) => {
+            // Drawn and whole: put the studio away.
+            let studio = thumbs.studio.take().expect("a studio");
+            commands.entity(studio.camera).despawn();
+            commands.entity(studio.light).despawn();
+            for (root, _) in studio.models {
+                commands.entity(root).despawn();
+            }
+            thumbs.ready = true;
+        }
+        Some(false) | None if studio.frames % DRAWN == 0 && studio.tries < TRIES => {
+            // Read it back (again, after a while, if it wasn't whole).
+            studio.tries += 1;
+            let atlas = thumbs.atlas.clone().expect("an atlas");
+            commands.spawn(Screenshot::image(atlas)).observe(check);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the atlas read back has something in every square.
+fn check(captured: On<ScreenshotCaptured>, mut thumbs: ResMut<Thumbs>) {
+    thumbs.checked = Some(whole(&captured.image));
+}
+
+/// Whether every square of the atlas `image` (as read back) has something
+/// drawn in it: a few dozen pixels at least that aren't see-through.
+fn whole(image: &Image) -> bool {
+    let (Some(data), w) = (image.data.as_ref(), image.width() as usize) else { return false };
+    let drawn = |k: usize| {
+        let (c, r) = ((k as u32 % COLUMNS) as usize, (k as u32 / COLUMNS) as usize);
+        let side = CELL as usize;
+        (0..side).flat_map(|y| (0..side).map(move |x| ((r * side + y) * w + c * side + x) * 4 + 3)).filter(|&i| data.get(i).is_some_and(|a| *a > 0)).count()
+    };
+    (0..models().len()).all(|k| drawn(k) > 40)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_spawnable_has_a_picture_on_every_side() {
+        // A model in the atlas (each creature that takes sides in each
+        // side's look), or a picture file that's there.
+        let models = models();
+        for kind in Spawnable::ALL {
+            for side in [Side::Enemy, Side::Ally, Side::None] {
+                match picture(kind, side) {
+                    Picture::Model(m) => assert!(models.contains(&m) && Thumbs::cell(m).is_some(), "{kind:?} on {side:?}: {m:?}"),
+                    Picture::Pickup(name) => assert!(std::path::Path::new(&format!("assets/pickups/{name}.png")).exists(), "{kind:?}: {name}"),
+                    Picture::Icon(name) => assert!(std::path::Path::new(&format!("assets/icons/{name}.png")).exists(), "{kind:?}: {name}"),
+                }
+            }
+        }
+        // The creatures that take sides look different on each.
+        let walker = |side| picture(Spawnable::Creature(Species::Walker), side);
+        assert!(walker(Side::Enemy) != walker(Side::Ally) && walker(Side::Ally) != walker(Side::None));
+        assert_eq!(picture(Spawnable::Creature(Species::Sheep), Side::Enemy), picture(Spawnable::Creature(Species::Sheep), Side::Ally));
+    }
+
+    #[test]
+    fn the_atlas_squares_dont_overlap_and_a_blank_one_is_found() {
+        let cells: Vec<Rect> = models().into_iter().map(|m| Thumbs::cell(m).unwrap()).collect();
+        for (k, a) in cells.iter().enumerate() {
+            assert!(a.min.cmpge(Vec2::ZERO).all() && a.max.cmple(Vec2::ONE).all());
+            for b in &cells[k + 1..] {
+                assert!(a.intersect(*b).is_empty() || a.intersect(*b).width() * a.intersect(*b).height() < 1e-9, "{a:?} {b:?}");
+            }
+        }
+        // An atlas with something in every square is whole; one without
+        // anything in the last square isn't.
+        let (w, h) = (COLUMNS * CELL, rows() * CELL);
+        let mut image = Image::new_target_texture(w, h, TextureFormat::Rgba8UnormSrgb, None);
+        for k in 0..models().len() {
+            let (c, r) = (k as u32 % COLUMNS, k as u32 / COLUMNS);
+            for y in 50..60 {
+                for x in 50..60 {
+                    data_mut(&mut image)[(((r * CELL + y) * w + c * CELL + x) * 4 + 3) as usize] = 255;
+                }
+            }
+        }
+        assert!(whole(&image));
+        let k = models().len() as u32 - 1;
+        let (c, r) = (k % COLUMNS, k / COLUMNS);
+        for y in 0..CELL {
+            for x in 0..CELL {
+                data_mut(&mut image)[(((r * CELL + y) * w + c * CELL + x) * 4 + 3) as usize] = 0;
+            }
+        }
+        assert!(!whole(&image));
+    }
+
+    fn data_mut(image: &mut Image) -> &mut Vec<u8> {
+        image.data.as_mut().unwrap()
+    }
+}

@@ -19,6 +19,7 @@ use crate::preview::MapPreview;
 use crate::physics::{Joint, PhysicsSettings, Stuff};
 use crate::props::PhysicsReadout;
 use crate::spawn::{RECENT, SpawnPage, SpawnSettings, Spawnable};
+use crate::thumbs::{Picture, Thumbs};
 use crate::vehicles::{self, Driving};
 use crate::{Category, CellTracker, CurrentWorld, GameState, Level, MazeSettings, MenuTab, PlayerSettings, Underwater, random_seed};
 
@@ -44,8 +45,9 @@ pub fn ui(
     underwater: Res<Underwater>,
     (driving, hands, possession): (Res<Driving>, Res<Hands>, Res<Possession>),
     (mut exit, mut preview): (MessageWriter<AppExit>, ResMut<MapPreview>),
-    (mut physics, mut readout): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>),
+    (mut physics, mut readout, thumbs): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>, Res<Thumbs>),
 ) -> Result {
+    let pictures = Pictures::of(&thumbs, &mut contexts);
     let ctx = contexts.ctx_mut()?;
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
@@ -95,7 +97,7 @@ pub fn ui(
         win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat);
     }
     if game.spawn_menu && game.playing() {
-        spawn_menu(ctx, &mut spawn, &mut game);
+        spawn_menu(ctx, &mut spawn, &mut game, &pictures);
     } else if game.playing()
         && let Some((note, left)) = &spawn.note
     {
@@ -509,7 +511,54 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 /// page), the last few picked to hand; and below, what's picked: what it
 /// is, the Spawn button, and only the options that go with it. A click
 /// picks; a double click (or a number key) picks and spawns at once.
-fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) {
+/// The spawn menu's pictures ([`crate::thumbs`]): each one's texture and
+/// the part of it that's that picture.
+#[derive(Default)]
+pub struct Pictures(std::collections::HashMap<Picture, (egui::TextureId, egui::Rect)>);
+
+impl Pictures {
+    /// Those there are to show: the files' (once they're loaded), the
+    /// atlas's (once it's been drawn and found whole).
+    fn of(thumbs: &Thumbs, contexts: &mut EguiContexts) -> Pictures {
+        use bevy_egui::EguiTextureHandle;
+        let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let mut all = std::collections::HashMap::new();
+        for (picture, image) in &thumbs.files {
+            all.insert(*picture, (contexts.add_image(EguiTextureHandle::Strong(image.clone())), whole));
+        }
+        if let (Some(atlas), true) = (&thumbs.atlas, thumbs.ready) {
+            let id = contexts.add_image(EguiTextureHandle::Strong(atlas.clone()));
+            for model in crate::thumbs::models() {
+                if let Some(r) = Thumbs::cell(model) {
+                    all.insert(Picture::Model(model), (id, egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y), egui::pos2(r.max.x, r.max.y))));
+                }
+            }
+        }
+        Pictures(all)
+    }
+}
+
+/// A button `size` big with `kind`'s picture (if there is one: else the
+/// room for it) over its name, picked if `picked`.
+fn picture_button(ui: &mut egui::Ui, size: egui::Vec2, picture: Option<&(egui::TextureId, egui::Rect)>, name: &str, picked: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), picked, name));
+    if ui.is_rect_visible(rect) {
+        let look = ui.style().interact_selectable(&response, picked);
+        ui.painter().rect(rect, look.corner_radius, look.weak_bg_fill, look.bg_stroke, egui::StrokeKind::Inside);
+        let room = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 4.0 + PICTURE * 0.5), egui::vec2(PICTURE, PICTURE));
+        if let Some((texture, uv)) = picture {
+            ui.painter().image(*texture, room, *uv, egui::Color32::WHITE);
+        }
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let text = ui.painter().layout(name.to_string(), font, look.text_color(), rect.width() - 6.0);
+        let at = egui::pos2(rect.center().x - text.size().x * 0.5, rect.bottom() - 3.0 - text.size().y);
+        ui.painter().galley(at, text, look.text_color());
+    }
+    response
+}
+
+fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, pictures: &Pictures) {
     // Always as wide: everything in it fits (wrapped, or cut short), and
     // it's kept from growing for good should anything run over.
     let frame = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
@@ -557,19 +606,21 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
                 }
             });
             ui.add_space(4.0);
-            // Four to a row; the first nine have keys. A click picks, a
-            // double click spawns too. (Tools are only picked: right click
-            // uses them.)
+            // Four to a row, each its picture over its name (a creature as
+            // it looks on the side picked); the first nine have keys. A
+            // click picks, a double click spawns too. (Tools are only
+            // picked: right click uses them.)
             let shown = s.shown();
             let rows = shown.len().div_ceil(4).max(SPAWN_ROWS);
-            let height = rows as f32 * 28.0;
+            let height = rows as f32 * (TILE + 4.0);
             ui.allocate_ui(egui::vec2(SPAWN_WIDTH, height), |ui| {
                 ui.set_min_height(height);
                 egui::Grid::new("spawn_grid").num_columns(4).spacing([4.0, 4.0]).show(ui, |ui| {
                     for (n, kind) in shown.iter().enumerate() {
                         let name = if n < 9 { format!("{} {}", n + 1, kind.name()) } else { kind.name().to_string() };
-                        let button = egui::Button::new(name).selected(s.chosen == *kind).truncate();
-                        let button = ui.add_sized([(SPAWN_WIDTH - 12.0) / 4.0, 24.0], button);
+                        let picture = pictures.0.get(&crate::thumbs::picture(*kind, s.side));
+                        let size = egui::vec2((SPAWN_WIDTH - 12.0) / 4.0, TILE);
+                        let button = picture_button(ui, size, picture, &name, s.chosen == *kind);
                         let button = button.on_hover_text(kind.about());
                         if button.clicked() {
                             s.pick(*kind);
@@ -624,10 +675,13 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState) 
 }
 
 /// The spawn menu's window (its id), its width, the rows of buttons it
-/// always has room for, and how high its options are at least.
+/// always has room for, how high each is and its picture, and how high its
+/// options are at least.
 pub const SPAWN_MENU: &str = "spawn menu";
 const SPAWN_WIDTH: f32 = 520.0;
-const SPAWN_ROWS: usize = 4;
+const SPAWN_ROWS: usize = 3;
+const TILE: f32 = 70.0;
+const PICTURE: f32 = 48.0;
 const SPAWN_OPTIONS: f32 = 150.0;
 
 /// The options that go with `kind`: the Spawn button and how many, for all
@@ -2349,7 +2403,7 @@ mod tests {
         let ctx = context();
         let mut s = SpawnSettings { page: SpawnPage::Creatures, ..default() };
         let mut game = GameState { menu_open: false, spawn_menu: true, ..default() };
-        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
         pass(&ctx, Vec::new(), &mut show);
         pass(&ctx, Vec::new(), &mut show);
         // A click picks the walker: its options show (Spawn, which side),
@@ -2360,20 +2414,20 @@ mod tests {
         drop(show);
         assert!(s.chosen == Spawnable::Creature(Species::Walker) && s.request.is_none() && s.recent[0] == s.chosen);
         // Spawn spawns it.
-        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
         let spawn = find(&ctx, "Spawn").expect("no Spawn button");
         click(&ctx, spawn, 1, &mut show);
         drop(show);
         assert_eq!(s.request.take(), Some(Spawnable::Creature(Species::Walker)));
         // A double click on the fly picks it and spawns it.
-        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
         let fly = find(&ctx, "2 Fly").expect("no fly button");
         click(&ctx, fly, 2, &mut show);
         drop(show);
         assert!(s.chosen == Spawnable::Creature(Species::Fly) && s.request.take() == Some(s.chosen), "{:?} {:?}", s.chosen, s.request);
         // A tool is only picked, and has no Spawn button.
         s.page = SpawnPage::Tools;
-        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
         pass(&ctx, Vec::new(), &mut show);
         let possess = find(&ctx, "1 Possess").expect("no possess button");
         click(&ctx, possess, 2, &mut show);
@@ -2382,7 +2436,7 @@ mod tests {
         assert!(s.chosen == Spawnable::Possess && s.request.is_none());
         // Picked from the recent row, it stays where it is there (so a
         // double click's second click lands on it too).
-        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game);
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
         let walker = find(&ctx, "Walker").expect("no recent walker");
         click(&ctx, walker, 2, &mut show);
         drop(show);
@@ -2452,7 +2506,7 @@ mod tests {
                 let mut s = wide_spawn(kind, SpawnPage::of(kind), typed, recent, note);
                 let mut game = GameState { menu_open: false, spawn_menu: true, ..default() };
                 for _ in 0..3 {
-                    pass(&ctx, Vec::new(), &mut |ctx| spawn_menu(ctx, &mut s, &mut game));
+                    pass(&ctx, Vec::new(), &mut |ctx| spawn_menu(ctx, &mut s, &mut game, &Pictures::default()));
                 }
                 let (size, (reach, what)) = (window(&ctx, SPAWN_MENU).size(), reach(&ctx, SPAWN_MENU));
                 assert!((size.x - (SPAWN_WIDTH + frame)).abs() < 0.01, "{kind:?} {shows:?} at {scale}: {size:?}");

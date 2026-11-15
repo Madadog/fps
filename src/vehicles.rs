@@ -89,7 +89,7 @@ use crate::player::{self, EYE, GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIU
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, Level, MainCamera, MazeEntity, PlayerSettings};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Motorcycle,
     Sedan,
@@ -1957,6 +1957,36 @@ fn park(
     for (kind, pos, rot) in spots {
         spawn(&mut commands, &assets, Vehicle::new(kind, pos, rot), &mut rng.0);
     }
+}
+
+/// A vehicle of `kind`'s model standing still, at rest, in the first paint
+/// that suits it, facing -z, every part of it on `layers` (they aren't
+/// passed down): for a picture of it. Its root.
+pub fn still_model(commands: &mut Commands, assets: &VehicleAssets, kind: Kind, layers: &bevy::camera::visibility::RenderLayers) -> Entity {
+    let k = kind as usize;
+    let root = commands.spawn((Transform::default(), Visibility::default(), layers.clone())).id();
+    let materials = [&assets.base, &assets.paints[SUITS[k][0]][0], &assets.glass, &assets.lamps];
+    let mut part = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>, tf: Transform, on: Entity| {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), tf, ChildOf(on), layers.clone())).id()
+    };
+    for look in &assets.looks[k] {
+        for (n, mesh) in look.meshes.iter().enumerate() {
+            if let Some(mesh) = mesh {
+                part(mesh, materials[n], Transform::from_translation(look.pivot), root);
+            }
+        }
+    }
+    let v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+    let s = v.spec();
+    for &(x, z) in s.wheels {
+        let wheel = part(&assets.wheels[k], &assets.base, Transform::from_xyz(x, s.wheel.0, z), root);
+        part(&assets.rims[k], &assets.base, Transform::default(), wheel);
+    }
+    if kind == Kind::Helicopter {
+        part(&assets.rotor, &assets.base, Transform::from_translation(HUB), root);
+        part(&assets.tail, &assets.base, Transform::from_xyz(0.14, 1.85, 5.15), root);
+    }
+    root
 }
 
 /// Put a vehicle in the world, in a paint that suits it.
