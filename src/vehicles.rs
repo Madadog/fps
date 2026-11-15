@@ -38,11 +38,16 @@
 //!
 //! They wear out (unless the settings say not): shots, blasts, blows and
 //! crashes take off their health, and so does a share of whatever's aimed
-//! at whoever's in one (the rest gets through to them). The paint dulls,
-//! the engine smokes, then smokes black, then burns, burning down until
-//! the vehicle blows up, throwing its driver out, and leaves a burnt wreck
-//! no one can drive, which in time falls apart: its shell in pieces, what's
-//! still on it thrown whole. The HUD shows what's left; so does the jeep's
+//! at whoever's in one (the rest gets through to them). Each also wears
+//! the parts where it lands (a crash, the side that hit): their paint
+//! dulls, then is battered; glass shatters; lamps go dark; doors and lids
+//! come loose, swinging with how the vehicle moves (the wind lifts a
+//! bonnet at speed), then fall off; rims come off and roll away. The
+//! engine smokes, then smokes black, then burns, burning down until the
+//! vehicle blows up (its glass shattering, its doors and lids flung open,
+//! its rims off), throwing its driver out, and leaves a burnt wreck no one
+//! can drive, which in time falls apart: its shell in pieces, what's still
+//! on it thrown whole. The HUD shows what's left; so does the jeep's
 //! third gauge. The gauges' needles show the speed and the revs (the
 //! helicopter's: the rotor's, and how high it is). A car's steering wheel
 //! turns with the steering, up to 120° either way at full lock, its
@@ -65,7 +70,7 @@ use crate::combat::{self, Combat, WeaponSet};
 use crate::gravity::{CRUSH, Grip, blow};
 use crate::spawn::{LIFT, LIFT_STEP};
 use crate::props::{PhysicsSet, Props};
-use crate::effects::{Burst, Debris, Effects, Struck};
+use crate::effects::{Burst, Debris, Effects, Gibs, Struck};
 use crate::enemies::{Creature, Hitbox, Who};
 use crate::maze::Rng;
 use crate::models::{Shape, srgb};
@@ -481,8 +486,10 @@ pub struct Vehicle {
     /// Knocks for it at the next step: where, and the change in its speed.
     knocks: Vec<(Vec3, Vec3)>,
     /// How hard it ran into something since [`Vehicle::begin`] (m/s: the
-    /// change in its speed that its own wheels and gravity didn't make).
+    /// change in its speed that its own wheels and gravity didn't make), and
+    /// that change.
     pub crash: f32,
+    dent: Vec3,
     /// How fast it should be going after the coming step, all else equal.
     expect: Option<Vec3>,
 }
@@ -573,6 +580,7 @@ impl Vehicle {
             body: None,
             knocks: Vec::new(),
             crash: 0.0,
+            dent: Vec3::ZERO,
             expect: None,
         }
     }
@@ -739,7 +747,7 @@ impl Vehicle {
         let scale = b.gravity_scale();
         // What it ran into in the last step.
         if let Some(e) = self.expect.take() {
-            self.crash = self.crash.max(f.vel.distance(e));
+            self.crashed(f.vel - e);
         }
         let (vel, ang) = (f.vel, f.ang);
         for (point, dv) in self.knocks.drain(..) {
@@ -775,9 +783,25 @@ impl Vehicle {
         let Some(b) = self.body.and_then(|b| physics.world.bodies.get(b)) else { return };
         (self.pos, self.rot, self.vel, self.ang) = (b.translation(), *b.rotation(), b.linvel(), b.angvel());
         if let Some(e) = self.expect.take() {
-            self.crash = self.crash.max(self.vel.distance(e));
+            self.crashed(self.vel - e);
         }
         self.turning = self.ang.dot(self.rot * Vec3::Y);
+    }
+
+    /// Its speed changed by `dv` more than it would have: if that's the
+    /// hardest yet, that's how hard it ran into something.
+    fn crashed(&mut self, dv: Vec3) {
+        if dv.length() > self.crash {
+            (self.crash, self.dent) = (dv.length(), dv);
+        }
+    }
+
+    /// Where on it the hardest thing it ran into lately hit it (on its
+    /// boxes, the side that met it).
+    pub fn crashed_at(&self) -> Vec3 {
+        let (c, h) = self.spec().boxes[0];
+        let way = self.rot.inverse() * -self.dent.normalize_or(Vec3::NEG_Z);
+        self.pos + self.rot * (c + way * h.length()).clamp(c - h, c + h)
     }
 
     /// The gearbox, left to itself: up a gear near the red line, down one
@@ -1258,17 +1282,21 @@ pub struct Ride {
     /// The last blow it took that came from somewhere (where, how hard),
     /// to throw a wreck's pieces by as it falls apart.
     blow: Option<(Vec3, f32)>,
-    /// Its model's parts, which paint it's in, and how worn it looks (0
-    /// new to 3 a wreck).
+    /// Its model's parts (as its kind's [`Look`]s, in order) and its
+    /// wheels' rims, as they are; which paint it's in.
     pieces: Vec<Piece>,
+    rims: Vec<Rim>,
     paint: usize,
-    worn: u8,
+    /// How it was going last frame (what's loose on it swings as that
+    /// changes).
+    was: Vec3,
 }
 
 /// A part of a vehicle's model as it is: what it is, where it turns about
 /// (in the vehicle's frame), its entity there (turned as it moves) and its
 /// layers' (children of that, as it has them: body, paintwork, glass,
-/// lamps); its middle and half size (in the vehicle's frame).
+/// lamps); its middle and half size (in the vehicle's frame); how it opens,
+/// if it does (a door, a lid: the axis it turns about, and how far).
 struct Piece {
     role: Role,
     pivot: Vec3,
@@ -1276,14 +1304,119 @@ struct Piece {
     layers: [Option<Entity>; 4],
     middle: Vec3,
     half: Vec3,
+    hinge: Option<(Vec3, f32)>,
+    /// How much harm's come near it (a share of the vehicle's health: see
+    /// [`Ride::harm_at`]); what's come of it, only ever going on: its
+    /// paint (0 new, 1 worn, 2 battered), its glass shattered, (a lamp)
+    /// gone dark, (a door, a lid) its latch gone, and fallen off.
+    harm: f32,
+    worn: u8,
+    shattered: bool,
+    dark: bool,
+    loose: bool,
+    gone: bool,
+    /// How far open it is (radians), and how fast it's swinging.
+    open: f32,
+    swing: f32,
 }
 
-impl Ride {
-    /// The first of its parts that's `role`.
-    fn piece(&self, role: Role) -> Option<&Piece> {
-        self.pieces.iter().find(|p| p.role == role)
+impl Piece {
+    fn new(look: &Look, entity: Entity, layers: [Option<Entity>; 4]) -> Piece {
+        let (role, pivot, middle, half, hinge) = (look.role, look.pivot, look.middle, look.half, look.hinge);
+        let (harm, worn, open, swing) = (0.0, 0, 0.0, 0.0);
+        Piece { role, pivot, entity, layers, middle, half, hinge, harm, worn, shattered: false, dark: false, loose: false, gone: false, open, swing }
+    }
+
+    /// How it's turned about its pivot (open as far as it is).
+    fn turned(&self) -> Quat {
+        self.hinge.map_or(Quat::IDENTITY, |(axis, _)| Quat::from_axis_angle(axis, self.open))
+    }
+
+    /// Where `p` (on it, as it's built, in the vehicle's frame) is now.
+    fn moved(&self, p: Vec3) -> Vec3 {
+        self.pivot + self.turned() * (p - self.pivot)
+    }
+
+    /// Loose on its hinge, `feel` the way things are pushed in the
+    /// vehicle's frame (gravity and how it's speeding up and turning) and
+    /// `wind` the air going by: it swings with them for `dt`, banging to a
+    /// stop either end.
+    fn swing(&mut self, feel: Vec3, wind: Vec3, dt: f32) {
+        let Some((axis, most)) = self.hinge.filter(|_| self.loose && !self.gone) else { return };
+        let r = self.turned() * (self.middle - self.pivot);
+        // (As a plate turning about its edge, as far from it as its middle
+        // is; the wind pushing on it, the harder the faster; a bonnet's
+        // lifted at its front edge, less the higher it's lifted.)
+        let arm = r - axis * r.dot(axis);
+        let mut push = feel + wind * wind.length() * WIND;
+        if self.role == Role::Bonnet {
+            push += self.turned() * Vec3::Y * UPLIFT * wind.z.max(0.0).powi(2) * self.open.cos();
+        }
+        let speeding = r.cross(push).dot(axis) / (arm.length_squared() * 4.0 / 3.0).max(0.01);
+        self.swing += (speeding - SWING_DAMP * self.swing) * dt;
+        self.open += self.swing * dt;
+        if self.open < 0.0 || self.open > most {
+            self.open = self.open.clamp(0.0, most);
+            self.swing *= -BANG;
+        }
     }
 }
+
+/// A wheel's rim (on the wheel, as its entity is): its middle and half
+/// size in the vehicle's frame, how much harm's come near it, and whether
+/// it's come off.
+struct Rim {
+    entity: Entity,
+    middle: Vec3,
+    half: Vec3,
+    harm: f32,
+    off: bool,
+}
+
+/// How far doors open (radians), lids, and the jeep's tailgate (down flat).
+const DOOR_OPEN: f32 = 1.2;
+const LID_OPEN: f32 = 1.3;
+const GATE_OPEN: f32 = PI / 2.0;
+/// A loose door or lid: how quickly its swinging dies away (1/s), how much
+/// of it is left banging to a stop, and how hard the wind of its going
+/// pushes it back (per (m/s)²).
+const SWING_DAMP: f32 = 1.2;
+const BANG: f32 = 0.3;
+const WIND: f32 = 0.04;
+/// How hard the wind lifts a loose bonnet (per (m/s)²: above 20 m/s it's
+/// lifted against its weight).
+const UPLIFT: f32 = GRAVITY / 400.0;
+
+/// How a part opens (see [`Piece::hinge`]), its middle `r` from its pivot.
+fn hinge(role: Role, r: Vec3) -> Option<(Vec3, f32)> {
+    match role {
+        Role::Door(side) => Some((Vec3::Y * side, DOOR_OPEN)),
+        Role::Bonnet => Some((Vec3::X, LID_OPEN)),
+        // (A lid lying behind its hinge lifts at the back; the jeep's
+        // tailgate, standing on its hinge, falls back.)
+        Role::Boot if r.y > r.z.abs() => Some((Vec3::X, GATE_OPEN)),
+        Role::Boot => Some((Vec3::NEG_X, LID_OPEN)),
+        _ => None,
+    }
+}
+
+/// Damage by place: a hit counts this many times over at the parts where it
+/// lands, less the farther off they are, to nothing this far off (m); harm
+/// from nowhere in particular counts this share of itself on every part.
+const NEAR: (f32, f32) = (3.0, 1.5);
+const SPREAD: f32 = 0.3;
+/// The harm at which a part's paint is worn, then battered; its glass
+/// shatters; a lamp goes dark; a door's or a lid's latch goes, then it
+/// falls off; a rim comes off. (Whatever's been hit, worn below half its
+/// health it's worn all over, and burning, battered.)
+const WORN: [f32; 2] = [0.25, 0.6];
+const SHATTER: f32 = 0.33;
+const DIM: f32 = 0.25;
+const LOOSE: (f32, f32) = (0.55, 1.1);
+const RIM_OFF: f32 = 0.5;
+/// How many shards a pane breaks into, from and to, and how thick they are.
+const SHARDS: (usize, usize) = (6, 11);
+const THICK: f32 = 0.01;
 
 /// Below this share of its health it burns, and burns down (a share a
 /// second) until it blows up.
@@ -1304,19 +1437,73 @@ const CRASH_WEAR: f32 = 0.6;
 const WRECK_BLAST: (f32, f32, f32) = (6.0, 80.0, 14.0);
 
 impl Ride {
-    /// It takes `damage` (shots, blows, blasts), as the settings say: a
-    /// wreck too (but not from the blast that wrecked it).
+    /// The first of its parts that's `role`.
+    fn piece(&self, role: Role) -> Option<&Piece> {
+        self.pieces.iter().find(|p| p.role == role)
+    }
+
+    /// The share of its health `damage` takes, as the settings say (none:
+    /// it doesn't take it; a wreck does, but not from the blast that
+    /// wrecked it).
+    fn taken(&self, damage: f32, settings: &PlayerSettings) -> Option<f32> {
+        let takes = settings.vehicle_damage && self.wrecked.is_none_or(|t| t > 0.25) && damage > 0.0;
+        takes.then(|| damage / (self.v.kind.toughness() * settings.vehicle_toughness.max(0.01)))
+    }
+
+    /// It takes `damage` (shots, blows, blasts) from nowhere in particular:
+    /// off its health, and a little on each of its parts.
     pub fn harm(&mut self, damage: f32, settings: &PlayerSettings) {
-        if settings.vehicle_damage && self.wrecked.is_none_or(|t| t > 0.25) && damage > 0.0 {
-            self.health -= damage / (self.v.kind.toughness() * settings.vehicle_toughness.max(0.01));
+        let Some(share) = self.taken(damage, settings) else { return };
+        self.health -= share;
+        for harm in self.pieces.iter_mut().map(|p| &mut p.harm).chain(self.rims.iter_mut().map(|r| &mut r.harm)) {
+            *harm += share * SPREAD;
         }
     }
 
-    /// As [`Ride::harm`], from `at` (a wreck falling apart under it is
-    /// thrown from there).
+    /// As [`Ride::harm`], at `at` (in the world; from off it, at the
+    /// nearest place on it): the parts there take it, those near less, the
+    /// rest none. (A wreck falling apart under it is thrown from there.)
     pub fn harm_at(&mut self, damage: f32, at: Vec3, settings: &PlayerSettings) {
-        self.harm(damage, settings);
         self.blow = Some((at, damage));
+        let Some(share) = self.taken(damage, settings) else { return };
+        self.health -= share;
+        self.dent(share, at);
+    }
+
+    /// Worn down to `health` by shots from all round (not from under it)
+    /// landing anywhere on it, `seed` saying where.
+    pub fn worn_to(&mut self, health: f32, seed: u64) {
+        let mut rng = Rng::new(seed);
+        let mut unit = || (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        let boxes = self.v.spec().boxes;
+        while self.health > health {
+            let (c, h) = boxes[(unit() * boxes.len() as f32) as usize % boxes.len()];
+            let mut p = Vec3::new(unit(), unit(), unit()) * 2.0 - Vec3::ONE;
+            let axis = (unit() * 3.0) as usize % 3;
+            p[axis] = if unit() < 0.5 && axis != 1 { -1.0 } else { 1.0 };
+            let share = 0.05f32.min(self.health - health);
+            self.health -= share;
+            self.dent(share, self.v.pos + self.v.rot * (c + p * h));
+        }
+    }
+
+    /// `share` of its health taken at `at` (as [`Ride::harm_at`]): on its
+    /// parts there, and near.
+    fn dent(&mut self, share: f32, at: Vec3) {
+        let v = &self.v;
+        let local = v.rot.inverse() * (at - v.pos);
+        let on = |(c, h): &(Vec3, Vec3)| local.clamp(*c - *h, *c + *h);
+        let at = v.spec().boxes.iter().map(on).min_by(|a, b| a.distance(local).total_cmp(&b.distance(local))).unwrap_or(local);
+        let near = |middle: Vec3, half: Vec3| {
+            let off = ((at - middle).abs() - half).max(Vec3::ZERO).length();
+            share * NEAR.0 * (1.0 - off / NEAR.1).max(0.0)
+        };
+        for p in &mut self.pieces {
+            p.harm += near(p.middle, p.half);
+        }
+        for r in &mut self.rims {
+            r.harm += near(r.middle, r.half);
+        }
     }
 
     pub fn burning(&self) -> bool {
@@ -1393,6 +1580,9 @@ pub struct VehicleAssets {
     base: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     lamps: Handle<StandardMaterial>,
+    /// A lamp gone dark; a shard of glass (a unit box, scaled to its size).
+    dark: Handle<StandardMaterial>,
+    shard: Handle<Mesh>,
     /// Each paint new, worn and battered; and what a wreck's burnt to.
     paints: Vec<[Handle<StandardMaterial>; 3]>,
     charred: Handle<StandardMaterial>,
@@ -1412,6 +1602,10 @@ struct Look {
     meshes: [Option<Handle<Mesh>>; 4],
     middle: Vec3,
     half: Vec3,
+    hinge: Option<(Vec3, f32)>,
+    /// Places on its glass (in the vehicle's frame), and which way the glass
+    /// faces out there: where its shards fly from.
+    glass: Vec<(Vec3, Vec3)>,
 }
 
 /// Paints, and which suit each kind.
@@ -1507,7 +1701,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
             let mesh = look.meshes[n].clone()?;
             Some(commands.spawn((Mesh3d(mesh), MeshMaterial3d(materials[n].clone()), Transform::default(), ChildOf(entity))).id())
         });
-        pieces.push(Piece { role: look.role, pivot: look.pivot, entity, layers, middle: look.middle, half: look.half });
+        pieces.push(Piece::new(look, entity, layers));
     }
     let mut part = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>, tf: Transform, on: Entity| {
         commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), tf, ChildOf(on))).id()
@@ -1523,9 +1717,15 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
     let s = v.spec();
     let wheels: Vec<Entity> =
         s.wheels.iter().map(|&(x, z)| part(&assets.wheels[k], &assets.base, Transform::from_xyz(x, s.wheel.0, z), root)).collect();
-    for &wheel in &wheels {
-        part(&assets.rims[k], &assets.base, Transform::default(), wheel);
-    }
+    let rims = wheels
+        .iter()
+        .zip(s.wheels)
+        .map(|(&wheel, &(x, z))| {
+            let entity = part(&assets.rims[k], &assets.base, Transform::default(), wheel);
+            let (middle, half) = (Vec3::new(x, s.wheel.0, z), Vec3::new(s.wheel.1 * 0.5, s.wheel.0, s.wheel.0));
+            Rim { entity, middle, half, harm: 0.0, off: false }
+        })
+        .collect();
     if v.kind == Kind::Jeep
         && let Some(gate) = pieces.iter().find(|p| p.role == Role::Boot)
     {
@@ -1565,8 +1765,9 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         fumes: 0.0,
         blow: None,
         pieces,
+        rims,
         paint,
-        worn: 0,
+        was: Vec3::ZERO,
     };
     commands.entity(root).insert(ride).id()
 }
@@ -1715,10 +1916,13 @@ fn drive(
     for (e, mut ride) in &mut rides {
         let ride = &mut *ride;
         let driven = driving.vehicle == Some(e);
-        // Into something solid, fast: whoever's driving feels it, half as
-        // much as a fall that fast; and it's heard.
+        // Into something solid, fast: it's dented on the side that hit;
+        // whoever's driving feels it, half as much as a fall that fast; and
+        // it's heard.
         let crash = ride.v.crash;
-        ride.harm((crash - CRASH_SAFE).max(0.0).powi(2) * CRASH_WEAR, &settings);
+        if crash > CRASH_SAFE {
+            ride.harm_at((crash - CRASH_SAFE).powi(2) * CRASH_WEAR, ride.v.crashed_at(), &settings);
+        }
         if driven {
             combat.hurt_through(0.5 * combat::fall_damage(crash, &settings));
         }
@@ -1848,10 +2052,11 @@ fn ride_along(
 /// What wears vehicles down, and what comes of it: shots and blows at
 /// them, and the share of those aimed at whoever's driving that they keep
 /// off, take off their health (crashes and blasts do too: [`drive`],
-/// [`crate::explosives`]). The paint dulls as it goes; worn, a vehicle
-/// smokes from its engine, then black; nearly done, it burns, and burns
-/// down until it blows up, throwing its driver out, and leaves a burnt
-/// wreck that burns a while and smokes a while longer.
+/// [`crate::explosives`]), and wear the parts where they land
+/// ([`Ride::break_parts`]). Worn, a vehicle smokes from its engine, then
+/// black; nearly done, it burns, and burns down until it blows up,
+/// throwing its driver out, and leaves a burnt wreck that burns a while and
+/// smokes a while longer.
 #[allow(clippy::too_many_arguments)]
 fn wear(
     mut commands: Commands,
@@ -1865,9 +2070,10 @@ fn wear(
     mut driving: ResMut<Driving>,
     mut rides: Query<(Entity, &mut Ride)>,
     (mut combat, mut blasts, mut effects): (ResMut<Combat>, ResMut<crate::explosives::Blasts>, ResMut<Effects>),
-    (mut sfx, mut gibs): (ResMut<Sfx>, ResMut<crate::effects::Gibs>),
+    (mut sfx, mut gibs, mut rng): (ResMut<Sfx>, ResMut<Gibs>, Local<Option<Rng>>),
 ) {
     let dt = time.delta_secs().min(0.05);
+    let rng = rng.get_or_insert_with(|| Rng::new(0xCA75));
     let seated = driving.vehicle.filter(|_| player.seat.is_some());
     for (e, at, damage) in std::mem::take(&mut props.dents) {
         if let Ok((_, mut ride)) = rides.get_mut(e) {
@@ -1913,15 +2119,14 @@ fn wear(
                 player.vel = vel + Vec3::Y * 3.0;
                 driving.vehicle = None;
             }
-            for layers in ride.pieces.iter().map(|p| p.layers) {
+            // Its glass in shards, doors and lids flung open, rims off.
+            for layers in ride.pieces.iter().filter(|p| !p.gone).map(|p| p.layers) {
                 for e in [layers[BODY], layers[PAINT], layers[LAMPS]].into_iter().flatten() {
                     commands.entity(e).insert(MeshMaterial3d(assets.charred.clone()));
                 }
-                if let Some(e) = layers[GLASS] {
-                    commands.entity(e).insert(Visibility::Hidden);
-                }
             }
-            ride.worn = 3;
+            let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
+            ride.break_parts(&mut b, true);
         }
         if let Some(t) = &mut ride.wrecked {
             *t += dt;
@@ -1935,16 +2140,14 @@ fn wear(
                 player.place(out + Vec3::Y * EYE, v.ahead());
                 driving.vehicle = None;
             }
-            fall_apart(&mut commands, &assets, e, ride, (&mut effects, &mut gibs), &mut sfx);
+            let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
+            fall_apart(&mut b, e, ride);
             continue;
         }
-        // The paint, dulling as it goes.
-        let worn = if ride.health < 0.33 { 2 } else if ride.health < 0.66 { 1 } else { 0 };
-        if ride.worn < 3 && worn != ride.worn {
-            ride.worn = worn;
-            for e in ride.pieces.iter().filter_map(|p| p.layers[PAINT]) {
-                commands.entity(e).insert(MeshMaterial3d(assets.paints[ride.paint][worn as usize].clone()));
-            }
+        // Its parts, worn where it's been hit.
+        if ride.wrecked.is_none() {
+            let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
+            ride.break_parts(&mut b, false);
         }
         // Smoke from the engine, pale then black; flames; a wreck's from
         // all over it.
@@ -1973,9 +2176,145 @@ fn wear(
     }
 }
 
+/// What breaking a vehicle's parts takes: commands (to spawn what flies
+/// off), the models, the effects, the pieces that may be made, sounds, and
+/// dice.
+struct Breaking<'a, 'w, 's> {
+    commands: &'a mut Commands<'w, 's>,
+    assets: &'a VehicleAssets,
+    effects: &'a mut Effects,
+    gibs: &'a mut Gibs,
+    sfx: &'a mut Sfx,
+    rng: &'a mut Rng,
+}
+
+impl Breaking<'_, '_, '_> {
+    /// From 0 to 1.
+    fn unit(&mut self) -> f32 {
+        (self.rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// From -1 to 1, each way.
+    fn any(&mut self) -> Vec3 {
+        Vec3::new(self.unit(), self.unit(), self.unit()) * 2.0 - Vec3::ONE
+    }
+
+    /// `part` (an entity of a vehicle's) off it, whole: on a piece of debris
+    /// of its own placed at `at`, `offset` from it; or, if no more pieces
+    /// may be made this frame, gone.
+    fn throw(&mut self, part: Entity, offset: Transform, (at, rot): (Vec3, Quat), debris: Debris) {
+        if self.gibs.left() == 0 {
+            self.commands.entity(part).despawn();
+            return;
+        }
+        self.gibs.spend(1);
+        let root = self.commands.spawn((MazeEntity, Transform::from_translation(at).with_rotation(rot), Visibility::default(), debris)).id();
+        self.commands.entity(part).insert((ChildOf(root), offset));
+    }
+
+    /// `p`'s glass (as `look` has it), on a vehicle at `pos` turned `rot`
+    /// going at `vel`: gone, in shards flying out from where it was, with a
+    /// crash of glass.
+    fn shatter(&mut self, look: &Look, p: &Piece, (pos, rot, vel): (Vec3, Quat, Vec3)) {
+        if let Some(layer) = p.layers[GLASS] {
+            self.commands.entity(layer).insert(Visibility::Hidden);
+        }
+        let Some(&(first, _)) = look.glass.first() else { return };
+        let pitch = 0.95 + 0.2 * self.unit();
+        self.sfx.cue(Sound::GlassBreak, Some(pos + rot * p.moved(first)), 0.9, pitch);
+        let n = self.gibs.budget(SHARDS.0 + self.rng.below(SHARDS.1 - SHARDS.0 + 1));
+        for _ in 0..n {
+            let (on, out) = look.glass[self.rng.below(look.glass.len())];
+            let (at, out) = (pos + rot * p.moved(on), rot * (p.turned() * out));
+            let size = Vec3::new(0.05 + 0.1 * self.unit(), 0.05 + 0.1 * self.unit(), THICK);
+            let vel = vel + out * (0.8 + 1.8 * self.unit()) + self.any() * 0.6;
+            let debris = Debris::new(vel, self.any() * 9.0, THICK, 3.0 + 3.0 * self.unit(), false);
+            let look = (Mesh3d(self.assets.shard.clone()), MeshMaterial3d(self.assets.glass.clone()));
+            let turned = rot * Quat::from_scaled_axis(self.any() * PI);
+            crate::effects::tear_off(self.commands, self.gibs, look, Transform::from_scale(size), (at, turned), debris);
+        }
+    }
+}
+
+impl Ride {
+    /// Its parts, as they've come to harm ([`Ride::harm_at`]): the paint
+    /// worn, then battered (and all over, worn below half its health, and
+    /// battered burning); glass shattering; lamps going dark; doors and
+    /// lids coming loose, then falling off; rims coming off and rolling
+    /// away; each with a puff of sparks or dust. Blown up (`blown`): all its
+    /// glass shatters, its doors and lids spring open and its rims come off.
+    fn break_parts(&mut self, b: &mut Breaking, blown: bool) {
+        let floor = if self.burning() { 2 } else if self.health < 0.5 { 1 } else { 0 };
+        let (pos, rot, vel) = (self.v.pos, self.v.shown(), self.v.vel);
+        let com = self.v.spec().com;
+        let looks = &b.assets.looks[self.v.kind as usize];
+        for (p, look) in self.pieces.iter_mut().zip(looks) {
+            if p.gone {
+                continue;
+            }
+            let at = pos + rot * p.moved(p.middle);
+            let out = rot * (p.middle - com).normalize_or(Vec3::Y);
+            // (A puff where it was hit, not all over as it wears.)
+            let worn = (WORN.iter().filter(|w| p.harm >= **w).count() as u8).max(floor);
+            if let Some(layer) = p.layers[PAINT].filter(|_| worn > p.worn && self.wrecked.is_none()) {
+                if WORN.get(worn as usize - 1).is_some_and(|w| p.harm >= *w) {
+                    b.effects.burst(Burst::Dust, at, out);
+                }
+                p.worn = worn;
+                b.commands.entity(layer).insert(MeshMaterial3d(b.assets.paints[self.paint][worn as usize].clone()));
+            }
+            if p.layers[GLASS].is_some() && !p.shattered && (blown || p.harm >= SHATTER) {
+                p.shattered = true;
+                b.shatter(look, p, (pos, rot, vel));
+            }
+            if matches!(p.role, Role::Lamp(_)) && !p.dark && (blown || p.harm >= DIM) {
+                p.dark = true;
+                if let Some(layer) = p.layers[LAMPS].filter(|_| self.wrecked.is_none()) {
+                    b.commands.entity(layer).insert(MeshMaterial3d(b.assets.dark.clone()));
+                }
+                b.effects.burst(Burst::Sparks, at, out);
+                b.sfx.cue(Sound::GlassBreak, Some(at), 0.35, 1.6);
+            }
+            if p.hinge.is_none() {
+                continue;
+            }
+            // Its latch gone: ajar, swinging; blown, flung open.
+            if !p.loose && (blown || p.harm >= LOOSE.0) {
+                p.loose = true;
+                p.swing = if blown { 4.0 + 3.0 * b.unit() } else { 1.0 };
+                b.effects.burst(Burst::Sparks, at, out);
+            }
+            if !blown && p.harm >= LOOSE.1 {
+                p.gone = true;
+                let middle = p.moved(p.middle);
+                let offset = Transform::from_translation(p.pivot - middle).with_rotation(p.turned());
+                let debris = Debris::new(vel + out * 1.5 + Vec3::Y, b.any() * 2.0, p.half.min_element().max(0.05), 8.0, false);
+                b.throw(p.entity, offset, (pos + rot * middle, rot), debris);
+                b.effects.burst(Burst::Sparks, at, out);
+                b.sfx.cue(Sound::Thud, Some(at), 0.8, 1.1);
+            }
+        }
+        // A rim off its wheel, rolling away.
+        for r in &mut self.rims {
+            if r.off || !(blown || r.harm >= RIM_OFF) {
+                continue;
+            }
+            r.off = true;
+            let side = rot * Vec3::X * if r.middle.x < 0.0 { -1.0 } else { 1.0 };
+            let at = pos + rot * r.middle + side * r.half.x;
+            let roll = vel + side * (1.0 + b.unit()) + rot * Vec3::Z * (b.unit() - 0.5) * 3.0;
+            let debris = Debris::new(roll, side * 12.0, r.half.y * 0.55, 6.0 + 2.0 * b.unit(), false);
+            b.commands.entity(r.entity).despawn();
+            let look = (Mesh3d(b.assets.rims[self.v.kind as usize].clone()), MeshMaterial3d(b.assets.base.clone()));
+            crate::effects::tear_off(b.commands, b.gibs, look, Transform::IDENTITY, (at, rot), debris);
+            b.effects.burst(Burst::Sparks, at, side);
+        }
+    }
+}
+
 /// The models: where they are, wheels turning (and steering, and riding up
 /// and down), rotors spinning, the gauges' needles moving, lights on while
-/// driven.
+/// driven (and their lamps whole), loose doors and lids swinging.
 fn animate(
     time: Res<Time>,
     driving: Res<Driving>,
@@ -1983,10 +2322,25 @@ fn animate(
     mut transforms: Query<&mut Transform>,
     mut lights: Query<&mut SpotLight>,
 ) {
+    let dt = time.delta_secs().min(0.05);
     let ease = 1.0 - (-10.0 * time.delta_secs()).exp();
     for (e, mut ride) in &mut rides {
         let ride = &mut *ride;
+        // How things are pushed about in it (gravity, its speeding up and
+        // slowing down and turning), and the wind of its going.
         let v = &ride.v;
+        let speeding = if dt > 0.0 { ((v.vel - ride.was) / dt).clamp_length_max(60.0) } else { Vec3::ZERO };
+        ride.was = v.vel;
+        let back = v.shown().inverse();
+        let (feel, wind) = (back * (Vec3::NEG_Y * GRAVITY - speeding), back * -v.vel);
+        for p in ride.pieces.iter_mut().filter(|p| p.hinge.is_some() && !p.gone) {
+            if dt > 0.0 {
+                p.swing(feel, wind, dt);
+            }
+            if let Ok(mut tf) = transforms.get_mut(p.entity) {
+                tf.rotation = p.turned();
+            }
+        }
         // The gauges: how fast it's going (up to a little over its top
         // speed), the revs (the rotor's), what it can take yet, how high
         // it's flying (up to 150 m); a wreck's all at rest.
@@ -2034,9 +2388,10 @@ fn animate(
         }
         // (A pair each a little less bright than one alone.)
         let bright = if ride.lights.len() > 1 { 2.2e6 } else { 3.0e6 };
-        for &light in &ride.lights {
+        for (k, &light) in ride.lights.iter().enumerate() {
+            let whole = !ride.pieces.iter().any(|p| p.role == Role::Lamp(Some(k)) && (p.dark || p.gone));
             if let Ok(mut light) = lights.get_mut(light) {
-                light.intensity = if driving.vehicle == Some(e) { bright } else { 0.0 };
+                light.intensity = if driven && whole { bright } else { 0.0 };
             }
         }
     }
@@ -2061,8 +2416,11 @@ fn assets(
         let look = |part: Part| {
             let bounds = part.layers.iter().filter_map(|l| l.bounds()).map(|(c, h)| (c - h, c + h));
             let (lo, hi) = bounds.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
+            let middle = (lo + hi) * 0.5;
+            let glass = on_glass(&part.layers[GLASS]);
+            let hinge = hinge(part.role, middle - part.pivot);
             let meshes = part.layers.map(|l| (!l.is_empty()).then(|| mesh(l.moved(-part.pivot).mesh())));
-            Look { role: part.role, pivot: part.pivot, meshes, middle: (lo + hi) * 0.5, half: (hi - lo) * 0.5 }
+            Look { role: part.role, pivot: part.pivot, meshes, middle, half: (hi - lo) * 0.5, hinge, glass }
         };
         build().into_iter().map(look).collect()
     });
@@ -2113,11 +2471,33 @@ fn assets(
             ..default()
         }),
         lamps: material(StandardMaterial { unlit: true, ..default() }),
+        dark: material(solid(srgb(90, 90, 92), 0.25, 0.5)),
+        shard: mesh(Cuboid::from_size(Vec3::ONE).into()),
         paints,
         charred: material(solid(srgb(30, 28, 27), 1.0, 0.05)),
         needle: mesh(needle.mesh()),
         wreck,
     }
+}
+
+/// Places on `glass` (a part's), spread over it, and which way it faces
+/// there (out, as built).
+fn on_glass(glass: &Shape) -> Vec<(Vec3, Vec3)> {
+    let tris = glass.triangles();
+    let area = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).length() * 0.5;
+    let whole: f32 = tris.iter().map(area).sum();
+    let mut out = Vec::new();
+    // (A place a step apart over each triangle, the big ones more.)
+    for t in &tris {
+        let n = ((area(t) / whole.max(1e-6)) * 24.0).round().max(1.0) as usize;
+        let face = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or(Vec3::Y);
+        for k in 0..n {
+            let (a, b) = ((k as f32 + 0.5) / n as f32, ((k * 7 + 3) % (n + 1)) as f32 / (n + 1) as f32);
+            let (a, b) = if a + b > 1.0 { (1.0 - a, 1.0 - b) } else { (a, b) };
+            out.push((t[0] + (t[1] - t[0]) * a + (t[2] - t[0]) * b, face));
+        }
+    }
+    out
 }
 
 /// A vehicle's shell (its body, paintwork and lamps, as its build makes
@@ -2135,8 +2515,8 @@ fn wreck_pieces(parts: &[Part], pieces: usize) -> Vec<(Shape, Vec3, Vec3)> {
 }
 
 /// What a wreck throws as it falls apart: a piece of its shell (its mesh
-/// and material), or something of it whole (its entity, turned so about its
-/// pivot); where its middle is in the wreck's frame, and how far it reaches.
+/// and material), or something of it whole (its entity, placed so from its
+/// middle).
 enum Thrown {
     Piece(Handle<Mesh>, Handle<StandardMaterial>),
     Whole(Entity, Transform),
@@ -2146,13 +2526,14 @@ enum Thrown {
 /// lids, wheels, rotors) whole, each flung out (gently if it just fell
 /// apart, from where it was hit if it was hit), with a puff of soot and a
 /// crash; and it's gone.
-fn fall_apart(commands: &mut Commands, assets: &VehicleAssets, e: Entity, ride: &Ride, (effects, gibs): (&mut Effects, &mut crate::effects::Gibs), sfx: &mut Sfx) {
+fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     let v = &ride.v;
     let (pos, rot, k) = (v.pos, v.shown(), v.kind as usize);
     let s = v.spec();
     let middle = pos + rot * s.com;
+    let charred = &b.assets.charred;
     let mut thrown: Vec<(Thrown, Vec3, Vec3)> =
-        assets.wreck[k].iter().map(|(mesh, c, h)| (Thrown::Piece(mesh.clone(), assets.charred.clone()), *c, *h)).collect();
+        b.assets.wreck[k].iter().map(|(mesh, c, h)| (Thrown::Piece(mesh.clone(), charred.clone()), *c, *h)).collect();
     let wheel = Vec3::new(s.wheel.1 * 0.5, s.wheel.0, s.wheel.0);
     thrown.extend(ride.wheels.iter().zip(s.wheels).map(|(&w, &(x, z))| (Thrown::Whole(w, Transform::IDENTITY), Vec3::new(x, s.wheel.0, z), wheel)));
     if let Some((main, tail)) = ride.rotors {
@@ -2160,12 +2541,13 @@ fn fall_apart(commands: &mut Commands, assets: &VehicleAssets, e: Entity, ride: 
         thrown.push((Thrown::Whole(tail, Transform::IDENTITY), Vec3::new(0.14, 1.85, 5.15), Vec3::new(0.05, 0.4, 0.4)));
     }
     // (The doors and lids before what's inside.)
-    let mut whole: Vec<&Piece> = ride.pieces.iter().filter(|p| !matches!(p.role, Role::Shell(_) | Role::Pane)).collect();
-    whole.sort_by_key(|p| !matches!(p.role, Role::Door(_) | Role::Bonnet | Role::Boot));
+    let mut whole: Vec<&Piece> = ride.pieces.iter().filter(|p| !p.gone && !matches!(p.role, Role::Shell(_) | Role::Pane)).collect();
+    whole.sort_by_key(|p| p.hinge.is_none());
     for p in whole {
-        thrown.push((Thrown::Whole(p.entity, Transform::from_translation(p.pivot - p.middle)), p.middle, p.half));
+        let centre = p.moved(p.middle);
+        thrown.push((Thrown::Whole(p.entity, Transform::from_translation(p.pivot - centre).with_rotation(p.turned())), centre, p.half));
     }
-    let n = gibs.budget(thrown.len());
+    let n = b.gibs.budget(thrown.len());
     let mut seed = e.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut rand = || {
         seed ^= seed >> 29;
@@ -2188,22 +2570,16 @@ fn fall_apart(commands: &mut Commands, assets: &VehicleAssets, e: Entity, ride: 
         let debris = Debris::new(vel, spin, radius, 8.0 + 4.0 * rand().abs(), false);
         match what {
             Thrown::Piece(mesh, material) => {
-                crate::effects::tear_off(commands, gibs, (Mesh3d(mesh), MeshMaterial3d(material)), Transform::from_translation(-centre), (at, rot), debris);
+                crate::effects::tear_off(b.commands, b.gibs, (Mesh3d(mesh), MeshMaterial3d(material)), Transform::from_translation(-centre), (at, rot), debris);
             }
-            // (Off the wreck, on a piece of debris of its own.)
-            Thrown::Whole(part, offset) => {
-                gibs.spend(1);
-                let placed = Transform::from_translation(at).with_rotation(rot);
-                let root = commands.spawn((MazeEntity, placed, Visibility::default(), debris)).id();
-                commands.entity(part).insert((ChildOf(root), offset));
-            }
+            Thrown::Whole(part, offset) => b.throw(part, offset, (at, rot), debris),
         }
     }
     for _ in 0..3 {
-        effects.burst(Burst::Soot, middle + Vec3::new(rand(), 0.3 * rand().abs(), rand()) * 0.8, Vec3::Y);
+        b.effects.burst(Burst::Soot, middle + Vec3::new(rand(), 0.3 * rand().abs(), rand()) * 0.8, Vec3::Y);
     }
-    sfx.cue(Sound::Crash, Some(middle), 1.0, 0.8);
-    commands.entity(e).despawn();
+    b.sfx.cue(Sound::Crash, Some(middle), 1.0, 0.8);
+    b.commands.entity(e).despawn();
 }
 
 /// A box from corner ranges.
@@ -3812,8 +4188,9 @@ mod tests {
             fumes: 0.0,
             blow: None,
             pieces: Vec::new(),
+            rims: Vec::new(),
             paint: 0,
-            worn: 0,
+            was: Vec3::ZERO,
         };
         // Ten pistol shots' worth, and nothing from a bump.
         ride.harm(10.0 * settings.gun_damage, &settings);
@@ -3927,6 +4304,196 @@ mod tests {
         w.run_system_once(wear).unwrap();
         assert!(w.get::<Ride>(e).unwrap().wrecked.is_some());
         assert_eq!(w.resource::<Player>().pos, start);
+    }
+
+    /// The sedan's part that's `role`, nearest `near` (its pivot).
+    fn part_of(ride: &Ride, role: Role, near: Vec3) -> &Piece {
+        let parts = ride.pieces.iter().filter(|p| p.role == role);
+        parts.min_by(|a, b| a.pivot.distance(near).total_cmp(&b.pivot.distance(near))).expect("no such part")
+    }
+
+    /// A pistol shot into the vehicle `e` at `local` (in its frame), and what
+    /// comes of it.
+    fn shoot(w: &mut World, e: Entity, local: Vec3) {
+        use bevy::ecs::system::RunSystemOnce;
+        let settings = PlayerSettings::default();
+        let mut ride = w.get_mut::<Ride>(e).unwrap();
+        let at = ride.v.pos + ride.v.rot * local;
+        ride.harm_at(settings.gun_damage, at, &settings);
+        w.run_system_once(wear).unwrap();
+    }
+
+    #[test]
+    fn a_hit_on_the_left_door_wears_it_more_than_the_right() {
+        let (mut w, e) = wearing(1.0, false, Vec3::new(-50.0, 1.0, 0.0));
+        let settings = PlayerSettings::default();
+        let mut ride = w.get_mut::<Ride>(e).unwrap();
+        let at = ride.v.pos + Vec3::new(-0.9, 0.7, -0.3);
+        ride.harm_at(settings.gun_damage, at, &settings);
+        let door = |side: f32| part_of(&ride, Role::Door(side), Vec3::new(side, 0.7, -0.9)).harm;
+        let (left, right) = (door(-1.0), door(1.0));
+        assert!(left > 0.1 && right < left * 0.2, "{left} {right}");
+        // Nothing at the far end; from a blast off to the left, the nearest
+        // side of it; from nowhere in particular, a little everywhere.
+        let boot = |ride: &Ride| part_of(ride, Role::Boot, Vec3::ZERO).harm;
+        assert_eq!(boot(&ride), 0.0);
+        let left_back = |ride: &Ride| part_of(ride, Role::Door(-1.0), Vec3::new(-1.0, 0.7, 0.3)).harm;
+        let (before, right) = (left_back(&ride), door(1.0));
+        let off = ride.v.pos + Vec3::new(-4.0, 0.7, 0.6);
+        ride.harm_at(settings.gun_damage, off, &settings);
+        let door = |side: f32| part_of(&ride, Role::Door(side), Vec3::new(side, 0.7, -0.9)).harm;
+        assert!(left_back(&ride) > before + 0.1 && boot(&ride) < left_back(&ride) * 0.5 && door(1.0) == right, "{}", left_back(&ride));
+        ride.harm(settings.gun_damage, &settings);
+        assert!(boot(&ride) > 0.0 && boot(&ride) < 0.1, "{}", boot(&ride));
+    }
+
+    #[test]
+    fn parts_break_in_stages_that_only_go_forward() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, e) = wearing(1.0, false, Vec3::new(-50.0, 1.0, 0.0));
+        let shards = |w: &mut World| w.query::<&Debris>().iter(w).count();
+        let door = |w: &World| {
+            let p = part_of(w.get::<Ride>(e).unwrap(), Role::Door(-1.0), Vec3::new(-1.0, 0.7, -0.9));
+            (p.worn, p.shattered, p.loose, p.gone)
+        };
+        // The driver's door's window: whole after one shot, after two in
+        // shards.
+        let window = Vec3::new(-0.8, 1.3, -0.4);
+        shoot(&mut w, e, window);
+        assert_eq!((door(&w), shards(&mut w)), ((0, false, false, false), 0));
+        shoot(&mut w, e, window);
+        assert!(door(&w).1 && shards(&mut w) > 3, "{:?}", door(&w));
+        // On: the paint battered, the latch gone (it swings), then off it
+        // (whole, on debris of its own).
+        while !door(&w).2 {
+            shoot(&mut w, e, window);
+        }
+        assert_eq!(door(&w).0, 2);
+        while !door(&w).3 {
+            shoot(&mut w, e, window);
+        }
+        let gone = part_of(w.get::<Ride>(e).unwrap(), Role::Door(-1.0), Vec3::new(-1.0, 0.7, -0.9)).entity;
+        let on = w.get::<ChildOf>(gone).unwrap().parent();
+        assert!(on != e && w.get::<Debris>(on).is_some());
+        // A headlight shot out goes dark, its light with it.
+        let lamp = Vec3::new(-0.62, 0.83, -2.3);
+        shoot(&mut w, e, lamp);
+        shoot(&mut w, e, lamp);
+        let ride = w.get::<Ride>(e).unwrap();
+        assert!(part_of(ride, Role::Lamp(Some(0)), lamp).dark && !part_of(ride, Role::Lamp(Some(1)), lamp).dark);
+        w.resource_mut::<Driving>().vehicle = Some(e);
+        w.run_system_once(animate).unwrap();
+        let ride = w.get::<Ride>(e).unwrap();
+        let lit = ride.lights.iter().map(|l| w.get::<SpotLight>(*l).unwrap().intensity > 0.0).collect::<Vec<_>>();
+        assert_eq!(lit, [false, true]);
+        // Only forward: all that harm forgotten, they stay as they came to be.
+        let was: Vec<_> = ride.pieces.iter().map(|p| (p.worn, p.shattered, p.dark, p.loose, p.gone)).collect();
+        for p in &mut w.get_mut::<Ride>(e).unwrap().pieces {
+            p.harm = 0.0;
+        }
+        w.run_system_once(wear).unwrap();
+        let now: Vec<_> = w.get::<Ride>(e).unwrap().pieces.iter().map(|p| (p.worn, p.shattered, p.dark, p.loose, p.gone)).collect();
+        assert_eq!(was, now);
+    }
+
+    #[test]
+    fn a_half_worn_vehicle_shows_several_broken_things_and_a_burning_one_is_battered_all_over() {
+        for seed in 1..9 {
+            let (mut w, e) = wearing(1.0, false, Vec3::new(-50.0, 1.0, 0.0));
+            let mut rng = Rng::new(seed);
+            let mut unit = || (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+            // Shots from all round (not from under it), landing anywhere on it.
+            let mut anywhere = || {
+                let boxes = SEDAN.boxes;
+                let (c, h) = boxes[(unit() * boxes.len() as f32) as usize % boxes.len()];
+                let mut p = Vec3::new(unit(), unit(), unit()) * 2.0 - Vec3::ONE;
+                let axis = (unit() * 3.0) as usize % 3;
+                p[axis] = if unit() < 0.5 && axis != 1 { -1.0 } else { 1.0 };
+                c + p * h
+            };
+            let health = |w: &World| w.get::<Ride>(e).unwrap().health;
+            while health(&w) > 0.5 {
+                shoot(&mut w, e, anywhere());
+            }
+            let ride = w.get::<Ride>(e).unwrap();
+            let broken = ride.pieces.iter().filter(|p| p.shattered || p.dark || p.loose).count() + ride.rims.iter().filter(|r| r.off).count();
+            assert!(broken >= 3, "seed {seed}: {broken} broken at half");
+            while !w.get::<Ride>(e).unwrap().burning() {
+                shoot(&mut w, e, anywhere());
+            }
+            let ride = w.get::<Ride>(e).unwrap();
+            assert!(ride.pieces.iter().filter(|p| p.layers[PAINT].is_some() && !p.gone).all(|p| p.worn == 2));
+        }
+    }
+
+    #[test]
+    fn blown_up_its_glass_shatters_its_doors_spring_open_and_its_rims_come_off() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, e) = wearing(0.0, false, Vec3::new(-50.0, 1.0, 0.0));
+        w.run_system_once(wear).unwrap();
+        let ride = w.get::<Ride>(e).unwrap();
+        assert!(ride.wrecked.is_some());
+        assert!(ride.pieces.iter().filter(|p| p.layers[GLASS].is_some()).all(|p| p.shattered));
+        assert!(ride.pieces.iter().filter(|p| p.hinge.is_some()).all(|p| p.loose && p.swing > 3.0));
+        assert!(ride.rims.len() == 4 && ride.rims.iter().all(|r| r.off));
+        // And they swing open.
+        w.run_system_once(animate).unwrap();
+        let ride = w.get::<Ride>(e).unwrap();
+        assert!(ride.pieces.iter().filter(|p| p.hinge.is_some()).all(|p| p.open > 0.0));
+    }
+
+    #[test]
+    fn loose_doors_and_lids_swing_with_how_it_moves() {
+        let assets = fake_assets();
+        let looks = &assets.looks[Kind::Sedan as usize];
+        let loose = |role: Role, near: Vec3| {
+            let look = looks.iter().filter(|l| l.role == role).min_by(|a, b| a.pivot.distance(near).total_cmp(&b.pivot.distance(near))).unwrap();
+            let mut p = Piece::new(look, Entity::PLACEHOLDER, [None; 4]);
+            p.loose = true;
+            p
+        };
+        let run = |p: &mut Piece, feel: Vec3, wind: Vec3| {
+            for _ in 0..60 {
+                p.swing(feel, wind, 1.0 / 60.0);
+            }
+            p.open
+        };
+        let parked = Vec3::NEG_Y * GRAVITY;
+        // Parked level, a door stays shut and the bonnet down.
+        let mut door = loose(Role::Door(1.0), Vec3::new(1.0, 0.7, -0.9));
+        let mut bonnet = loose(Role::Bonnet, Vec3::ZERO);
+        assert_eq!((run(&mut door, parked, Vec3::ZERO), run(&mut bonnet, parked, Vec3::ZERO)), (0.0, 0.0));
+        // Ajar, braking hard (pushed forwards, -z), the doors swing open;
+        // turning left (pushed right, +x), the right one does.
+        let mut left = loose(Role::Door(-1.0), Vec3::new(-1.0, 0.7, -0.9));
+        (door.open, left.open) = (0.15, 0.15);
+        let braking = parked + Vec3::NEG_Z * 8.0;
+        assert!(run(&mut door, braking, Vec3::ZERO) > 0.5 && run(&mut left, braking, Vec3::ZERO) > 0.5);
+        let mut door = loose(Role::Door(1.0), Vec3::new(1.0, 0.7, -0.9));
+        door.open = 0.15;
+        assert!(run(&mut door, parked + Vec3::X * 6.0, Vec3::ZERO) > 0.5);
+        // At speed the wind lifts a loose bonnet ajar; the doors it pushes
+        // shut.
+        bonnet.open = 0.05;
+        assert!(run(&mut bonnet, parked, Vec3::Z * 25.0) > 0.3, "{}", bonnet.open);
+        let mut door = loose(Role::Door(1.0), Vec3::new(1.0, 0.7, -0.9));
+        door.open = 0.8;
+        assert!(run(&mut door, parked, Vec3::Z * 25.0) < 0.3);
+        // Never past its stops.
+        assert!(door.open >= 0.0 && bonnet.open <= LID_OPEN);
+    }
+
+    #[test]
+    fn a_crash_dents_the_side_that_hit() {
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::new(5.0, 0.0, 0.0), Quat::IDENTITY);
+        // Thrown back (+z): it hit something ahead.
+        v.crashed(Vec3::Z * 12.0);
+        let at = v.crashed_at() - v.pos;
+        assert!(at.z < -2.0 && at.x.abs() < 0.5, "{at}");
+        v.crashed(Vec3::X * 3.0);
+        assert!(v.crashed_at().z - v.pos.z < -2.0, "the hardest one counts");
+        v.crashed(Vec3::NEG_X * 20.0);
+        assert!(v.crashed_at().x - v.pos.x > 0.8, "{}", v.crashed_at());
     }
 
     #[test]

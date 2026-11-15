@@ -30,7 +30,8 @@
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, by any start of the name) stand
 //!   side on, or facing away with the extra `ahead`, worn down to a share of
-//!   their health with a number (sedan:7:ahead:0.3); cubes at the same
+//!   their health with a number, as by shots all over them
+//!   (sedan:7:ahead:0.3); cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
 //!   guide), ride (the ride acceleration); spawn (any spawn menu item's name:
 //!   what right click spawns: a weapon by its short name, box:NAME for
@@ -718,9 +719,10 @@ fn shoot(
                     pos.y = feet;
                     let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
                     let e = vehicles::spawn(&mut commands, assets, v, &mut rng.0);
-                    // (A number after it: worn down to that share of its health.)
+                    // (A number after it: worn down to that share of its health,
+                    // as by shots all over it.)
                     if let Some(health) = rest.iter().find_map(|w| w.parse::<f32>().ok()) {
-                        commands.entity(e).entry::<vehicles::Ride>().and_modify(move |mut r| r.health = health);
+                        commands.entity(e).entry::<vehicles::Ride>().and_modify(move |mut r| r.worn_to(health, e.to_bits()));
                     }
                     continue;
                 }

@@ -143,6 +143,8 @@ pub enum Burst {
     Flames,
     /// A crate breaking.
     Splinters,
+    /// Sparks and a puff of dust (a vehicle's part breaking, coming loose).
+    Sparks,
 }
 
 /// Effects asked for this frame, the lines still showing and the holes.
@@ -445,6 +447,7 @@ fn burst(
             Burst::Soot => &[(Bit::Soot, 1, 0.3)],
             Burst::Flames => &[(Bit::Flame, 3, 0.45), (Bit::Soot, 1, 0.3)],
             Burst::Splinters => &[(Bit::Splinter, 26, 1.1), (Bit::Dust, 8, 1.0)],
+            Burst::Sparks => &[(Bit::Spark, 9, 0.9), (Bit::Dust, 2, 0.8)],
         };
         for &(bit, count, spread) in bursts {
             // (The smoke over a fire comes off its top, not over it.)

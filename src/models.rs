@@ -443,8 +443,7 @@ impl Shape {
         self.0.indices.extend(o.indices.into_iter().map(|i| i + base));
     }
 
-    /// Its triangles, for tests.
-    #[cfg(test)]
+    /// Its triangles.
     pub(crate) fn triangles(&self) -> Vec<[Vec3; 3]> {
         self.0.indices.chunks(3).map(|t| [0, 1, 2].map(|k| Vec3::from_array(self.0.positions[t[k] as usize]))).collect()
     }
