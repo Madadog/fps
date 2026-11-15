@@ -37,9 +37,20 @@ pub enum Mat {
     Glass,
     OfficeBlank,
     FlatsBlank,
+    /// Inside buildings: plaster (walls, ceilings), striped wallpaper,
+    /// carpet (offices), ceramic tiles (floors of civic buildings, some
+    /// rooms, landings), concrete (warehouses, plant rooms, the stairs and
+    /// their walls), suspended ceiling panels (offices), parquet.
+    Plaster,
+    Wallpaper,
+    Carpet,
+    Ceramic,
+    Concrete,
+    Panels,
+    Parquet,
 }
 
-pub const MAT_COUNT: usize = 12;
+pub const MAT_COUNT: usize = 19;
 
 impl Mat {
     pub const ALL: [Mat; MAT_COUNT] = [
@@ -55,6 +66,13 @@ impl Mat {
         Mat::Glass,
         Mat::OfficeBlank,
         Mat::FlatsBlank,
+        Mat::Plaster,
+        Mat::Wallpaper,
+        Mat::Carpet,
+        Mat::Ceramic,
+        Mat::Concrete,
+        Mat::Panels,
+        Mat::Parquet,
     ];
 
     /// The same facade with its windows cut out (others as they are).

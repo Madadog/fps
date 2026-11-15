@@ -736,7 +736,7 @@ const STAND: f32 = HALF + RADIUS + EYE + 0.02;
 
 /// How far about (m) [`place`] looks for nodes on the same level, and how
 /// many it looks for a clear way to.
-const PLACE: (f32, usize) = (8.0, 6);
+const PLACE: (f32, usize) = (8.0, 12);
 
 /// The node of `nav` that `pos` (the middle of a body) is at: the nearest,
 /// but by buildings, where the nearest can be one through a wall or a
@@ -1142,6 +1142,13 @@ fn setup(
         Mat::Glass => glass.clone(),
         Mat::OfficeBlank => surface(&tex.office_blank),
         Mat::FlatsBlank => surface(&tex.flats_blank),
+        Mat::Plaster => surface(&tex.plaster),
+        Mat::Wallpaper => surface(&tex.wallpaper),
+        Mat::Carpet => surface(&tex.carpet),
+        Mat::Ceramic => surface(&tex.ceramic),
+        Mat::Concrete => surface(&tex.concrete),
+        Mat::Panels => surface(&tex.panels),
+        Mat::Parquet => surface(&tex.parquet),
     });
     let assets = MazeAssets {
         surfaces,

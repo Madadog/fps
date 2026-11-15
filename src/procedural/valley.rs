@@ -14,7 +14,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
-use super::interior::{self, FLATS_GLASS, Shell};
+use super::interior::{self, FLATS_GLASS, Finish, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, mix, ngon, rand, scale, srgb, tree, vary};
 use super::noise::perlin;
 use super::{NavGraph, World, finish, plural};
@@ -320,7 +320,8 @@ fn base(b: &mut Builder, team: Team, rng: &mut Rng) -> usize {
         outside: Walls { mat: Mat::Flats, color: mix(srgb(0.86, 0.85, 0.82), color, 0.18), foot: 0.8, facade: Some((3.2, 3.4)) },
         glazing: Some(FLATS_GLASS),
         plaster: srgb(0.9, 0.9, 0.88),
-        floor: (Mat::Plain, srgb(0.5, 0.5, 0.52)),
+        floor: (Mat::Concrete, srgb(0.5, 0.5, 0.52)),
+        finish: Finish::PLAIN,
         flat_roof: Some((Mat::Plain, scale(color, 0.8))),
         door_side: 0,
         wide_door: false,

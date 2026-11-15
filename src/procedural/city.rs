@@ -13,7 +13,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
-use super::interior::{self, FLATS_GLASS, Glazing, OFFICE_GLASS, Round, Shell};
+use super::interior::{self, FLATS_GLASS, Finish, Glazing, OFFICE_GLASS, Round, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, ngon, rand, scale, srgb, tree, vary};
 use super::noise::perlin;
 use super::{NavGraph, World, finish, plural};
@@ -827,24 +827,32 @@ pub(super) struct Counts {
 }
 
 /// How a building's insides look: (walls, floors).
-fn insides(kind: Kind, rng: &mut Rng) -> (LinearRgba, (Mat, LinearRgba)) {
+/// What a building of `kind` is done in inside: its walls' colour, its
+/// floors, and the rest ([`Finish`]): offices carpeted under suspended
+/// ceilings, warehouses bare concrete, civic buildings tiled, homes in
+/// boards or parquet with a tiled room, papered now and then.
+fn insides(kind: Kind, rng: &mut Rng) -> (LinearRgba, (Mat, LinearRgba), Finish) {
     match kind {
-        Kind::Tower | Kind::Stepped | Kind::Office => {
+        Kind::Tower | Kind::Stepped | Kind::Office | Kind::Round => {
             let carpet = pick(rng, &[srgb(0.42, 0.46, 0.52), srgb(0.5, 0.48, 0.44), srgb(0.36, 0.4, 0.38)]);
-            (srgb(0.9, 0.9, 0.88), (Mat::Plain, carpet))
+            (srgb(0.9, 0.9, 0.88), (Mat::Carpet, carpet), Finish { ceiling: Mat::Panels, ..Finish::PLAIN })
         }
-        Kind::Warehouse => (srgb(0.72, 0.72, 0.7), (Mat::Plain, srgb(0.56, 0.56, 0.55))),
-        Kind::Civic => (srgb(0.94, 0.9, 0.82), (Mat::Stone, srgb(0.78, 0.74, 0.68))),
+        Kind::Warehouse => (srgb(0.72, 0.72, 0.7), (Mat::Concrete, srgb(0.56, 0.56, 0.55)), Finish::BARE),
+        Kind::Civic => (srgb(0.94, 0.9, 0.82), (Mat::Ceramic, srgb(0.78, 0.74, 0.68)), Finish::PLAIN),
         _ => {
             let plaster = pick(rng, &[srgb(0.94, 0.9, 0.82), srgb(0.88, 0.9, 0.86), srgb(0.95, 0.88, 0.8), srgb(0.86, 0.88, 0.92)]);
-            (plaster, (Mat::Planks, vary(srgb(0.62, 0.46, 0.32), rng, 0.1)))
+            let wood = vary(srgb(0.62, 0.46, 0.32), rng, 0.1);
+            let floor = if rng.chance(0.35) { (Mat::Parquet, wood) } else { (Mat::Planks, wood) };
+            let walls = if rng.chance(0.3) { Mat::Wallpaper } else { Mat::Plaster };
+            let tiles = pick(rng, &[srgb(0.86, 0.86, 0.84), srgb(0.78, 0.84, 0.86), srgb(0.88, 0.82, 0.74)]);
+            (plaster, floor, Finish { walls, wet: Some((Mat::Ceramic, tiles)), ..Finish::PLAIN })
         }
     }
 }
 
 /// A building on `lot` to be gone into, `storeys` of `storey` each.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn shell(lot: Lot, storeys: usize, storey: f32, outside: Walls, glazing: Option<Glazing>, inside: (LinearRgba, (Mat, LinearRgba)), roof: Option<LinearRgba>) -> Shell {
+pub(super) fn shell(lot: Lot, storeys: usize, storey: f32, outside: Walls, glazing: Option<Glazing>, inside: (LinearRgba, (Mat, LinearRgba), Finish), roof: Option<LinearRgba>) -> Shell {
     Shell {
         o: lot.o,
         d: lot.d,
@@ -858,6 +866,7 @@ pub(super) fn shell(lot: Lot, storeys: usize, storey: f32, outside: Walls, glazi
         glazing,
         plaster: inside.0,
         floor: inside.1,
+        finish: inside.2,
         flat_roof: roof.map(|c| (Mat::Plain, c)),
         door_side: 0,
         wide_door: false,
@@ -900,9 +909,15 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
             let color = vary(pick(rng, &glass), rng, 0.05);
             let tiers = 2 + rng.below(2);
             let mut base = 0.0;
+            let mut last = 0;
             for t in 0..tiers {
                 let share = [0.5, 0.3, 0.2][t.min(2)] * if tiers == 2 { 1.25 } else { 1.0 };
-                let top = if t + 1 == tiers { h } else { floors(base + h * share, OFFICE.1) };
+                let top = if t + 1 == tiers { h } else { floors(base + h * share, OFFICE.1).min(h) };
+                // (Nothing left over for it: the one below is the top.)
+                if top - base < OFFICE.1 * 0.5 {
+                    break;
+                }
+                last = t;
                 let step = lot.inset(t as f32 * lot.w.min(lot.dep) * 0.14);
                 if inside {
                     // Each tier a shell of its own, the upper ones standing
@@ -917,7 +932,7 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
                 }
                 base = top;
             }
-            rooftop(b, lot.inset((tiers - 1) as f32 * lot.w.min(lot.dep) * 0.14), h, roof, inside, rng);
+            rooftop(b, lot.inset(last as f32 * lot.w.min(lot.dep) * 0.14), base, roof, inside, rng);
         }
         Kind::Round => {
             counts.towers += 1;
@@ -930,7 +945,7 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
                 // Gone into: the tower round its core of stairs, its door
                 // on the street; the crown a room on its roof, the stairs
                 // coming up into it, a door out onto the roof.
-                let (plaster, floor) = insides(kind, rng);
+                let (plaster, floor, finish) = insides(kind, rng);
                 let storeys = (h / OFFICE.1).round() as usize;
                 let front = -lot.n;
                 let tower = Round {
@@ -946,6 +961,7 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
                     glazing: Some(OFFICE_GLASS),
                     plaster,
                     floor,
+                    finish,
                     flat_roof: Some((Mat::Plain, roof)),
                     stairs: true,
                     grounded: true,
@@ -1119,7 +1135,7 @@ pub(super) fn rooftop(b: &mut Builder, lot: Lot, h: f32, roof: LinearRgba, insid
 /// by a door in its front from the roof (no stairs), a ceiling inside and
 /// a flat roof over it.
 fn roof_room(b: &mut Builder, lot: Lot, h: f32, high: f32, color: LinearRgba, roof: LinearRgba, rng: &mut Rng) {
-    let inside = (srgb(0.84, 0.84, 0.82), (Mat::Plain, srgb(0.46, 0.46, 0.48)));
+    let inside = (srgb(0.84, 0.84, 0.82), (Mat::Concrete, srgb(0.46, 0.46, 0.48)), Finish::BARE);
     let s = shell(lot, 1, high, Walls::plain(Mat::Plain, color), None, inside, Some(roof));
     interior::build(b, &Shell { base: h, stairs: false, ..s }, rng);
 }
@@ -1631,6 +1647,37 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn insides_are_done_in_what_suits_the_kind_of_building() {
+        // How much of each finish a building of a kind has inside (m², up
+        // facing or not).
+        let area = |kind: Kind, seed: u64, mat: Mat| {
+            let lot = Lot { o: Vec2::ZERO, d: Vec2::X, n: Vec2::Y, w: 24.0, dep: 18.0 };
+            let mut b = Builder::default();
+            building(&mut b, kind, lot, 40.0, true, &mut Rng::new(seed), &mut Counts::default());
+            let buf = &b.bufs[mat as usize];
+            let at = |i: u32| Vec3::from_array(buf.positions[i as usize]);
+            buf.indices.chunks(3).map(|t| (at(t[1]) - at(t[0])).cross(at(t[2]) - at(t[0])).length() * 0.5).sum::<f32>()
+        };
+        for seed in 0..3 {
+            // Offices carpeted under panels, their stairs bare, landings tiled.
+            for mat in [Mat::Carpet, Mat::Panels, Mat::Plaster, Mat::Concrete, Mat::Ceramic] {
+                assert!(area(Kind::Office, seed, mat) > 4.0, "seed {seed}: an office without {mat:?}");
+            }
+            assert_eq!(area(Kind::Office, seed, Mat::Planks), 0.0);
+            // A warehouse all bare concrete; civic buildings tiled.
+            assert!(area(Kind::Warehouse, seed, Mat::Concrete) > 100.0 && area(Kind::Warehouse, seed, Mat::Plaster) == 0.0);
+            assert!(area(Kind::Civic, seed, Mat::Ceramic) > 100.0);
+            // Flats in boards or parquet, a room on each storey tiled, and
+            // a wall's paper now and then (over a few).
+            let wood = area(Kind::Flats, seed, Mat::Planks) + area(Kind::Flats, seed, Mat::Parquet);
+            let (tiled, wood_floors) = (area(Kind::Flats, seed, Mat::Ceramic), wood);
+            assert!(wood_floors > 100.0 && tiled > 8.0 && tiled < wood_floors * 0.5, "seed {seed}: flats with {wood_floors} m² of wood, {tiled} tiled");
+        }
+        let papered = (0..12).filter(|seed| area(Kind::Flats, *seed, Mat::Wallpaper) > 0.0).count();
+        assert!((1..12).contains(&papered), "{papered} of 12 flats papered");
     }
 
     #[test]

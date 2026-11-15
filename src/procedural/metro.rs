@@ -23,7 +23,7 @@ use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
 use super::city::{self, Counts, Kind, Lot, OFFICE, Y_MARK, Y_PARK, Y_PAVE, Y_ROAD, pick, strip_decal};
-use super::interior::{self, FLATS_GLASS, OFFICE_GLASS, Shell};
+use super::interior::{self, FLATS_GLASS, Finish, OFFICE_GLASS, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, cone, ngon, rand, scale, srgb, tree, vary};
 use super::{NavGraph, World, finish, plural};
 use crate::maze::Rng;
@@ -432,7 +432,7 @@ pub fn generate() -> Result<World, String> {
 
 /// A shell on the rectangle `lo..hi`, its front on the side facing `front`.
 #[allow(clippy::too_many_arguments)]
-fn shell_on((lo, hi): (Vec2, Vec2), front: Vec2, storeys: usize, storey: f32, outside: Walls, glazing: Option<interior::Glazing>, roof: LinearRgba) -> Shell {
+fn shell_on((lo, hi): (Vec2, Vec2), front: Vec2, storeys: usize, storey: f32, outside: Walls, glazing: Option<interior::Glazing>, roof: LinearRgba, (floor, finish): ((Mat, LinearRgba), Finish)) -> Shell {
     // The front's left corner (seen from outside), along it, into the rest.
     let (o, d, n, w, dep) = if front == Vec2::NEG_Y {
         (Vec2::new(hi.x, lo.y), Vec2::NEG_X, Vec2::Y, hi.x - lo.x, hi.y - lo.y)
@@ -455,7 +455,8 @@ fn shell_on((lo, hi): (Vec2, Vec2), front: Vec2, storeys: usize, storey: f32, ou
         outside,
         glazing,
         plaster: srgb(0.9, 0.9, 0.87),
-        floor: (Mat::Plain, srgb(0.48, 0.48, 0.5)),
+        floor,
+        finish,
         flat_roof: Some((Mat::Plain, roof)),
         door_side: 0,
         wide_door: false,
@@ -511,7 +512,8 @@ fn spire(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts)
     let roof = srgb(0.5, 0.5, 0.52);
     let storeys = 48;
     let outside = Walls { mat: Mat::Office, color: glass, foot: 0.72, facade: Some(OFFICE) };
-    let s = shell_on((lo, hi), Vec2::Y, storeys, OFFICE.1, outside, Some(OFFICE_GLASS), roof);
+    let offices = ((Mat::Carpet, srgb(0.4, 0.44, 0.5)), Finish { ceiling: Mat::Panels, ..Finish::PLAIN });
+    let s = shell_on((lo, hi), Vec2::Y, storeys, OFFICE.1, outside, Some(OFFICE_GLASS), roof, offices);
     city::go_in(b, &s, rng, counts);
     counts.buildings += 1;
     counts.towers += 1;
@@ -534,7 +536,7 @@ fn cathedral(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Cou
     let (lo, hi) = (Vec2::new(84.0, 312.0), Vec2::new(144.0, 368.0));
     let stone = srgb(0.86, 0.82, 0.72);
     let outside = Walls { mat: Mat::Flats, color: stone, foot: 0.8, facade: Some((3.6, 5.0)) };
-    let s = shell_on((lo, hi), Vec2::X, 2, 5.0, outside, Some(FLATS_GLASS), scale(stone, 0.8));
+    let s = shell_on((lo, hi), Vec2::X, 2, 5.0, outside, Some(FLATS_GLASS), scale(stone, 0.8), ((Mat::Ceramic, srgb(0.74, 0.7, 0.64)), Finish::PLAIN));
     city::go_in(b, &s, rng, counts);
     counts.buildings += 1;
     taken.add(&[lo, hi]);
@@ -584,7 +586,7 @@ fn market(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
 fn school(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts) {
     let (lo, hi) = (Vec2::new(442.0, 856.0), Vec2::new(534.0, 876.0));
     let outside = Walls { mat: Mat::Flats, color: srgb(0.86, 0.66, 0.5), foot: 0.8, facade: Some((3.2, 3.4)) };
-    let s = shell_on((lo, hi), Vec2::NEG_Y, 3, 3.4, outside, Some(FLATS_GLASS), srgb(0.5, 0.5, 0.52));
+    let s = shell_on((lo, hi), Vec2::NEG_Y, 3, 3.4, outside, Some(FLATS_GLASS), srgb(0.5, 0.5, 0.52), ((Mat::Parquet, srgb(0.66, 0.52, 0.38)), Finish::PLAIN));
     city::go_in(b, &s, rng, counts);
     counts.buildings += 1;
     taken.add(&[lo, hi]);

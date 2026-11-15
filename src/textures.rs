@@ -24,6 +24,14 @@ pub struct Textures {
     pub flats_blank: Handle<Image>,
     /// Four wooden planks.
     pub planks: Handle<Image>,
+    /// Inside buildings (see [`crate::procedural::Mat`]).
+    pub plaster: Handle<Image>,
+    pub wallpaper: Handle<Image>,
+    pub carpet: Handle<Image>,
+    pub ceramic: Handle<Image>,
+    pub concrete: Handle<Image>,
+    pub panels: Handle<Image>,
+    pub parquet: Handle<Image>,
 }
 
 fn sampler() -> ImageSampler {
@@ -60,6 +68,13 @@ pub fn load(asset_server: &AssetServer) -> Textures {
         office_blank: load("office_blank"),
         flats_blank: load("flats_blank"),
         planks: load("planks"),
+        plaster: load("plaster"),
+        wallpaper: load("wallpaper"),
+        carpet: load("carpet"),
+        ceramic: load("ceramic"),
+        concrete: load("concrete"),
+        panels: load("panels"),
+        parquet: load("parquet"),
     }
 }
 

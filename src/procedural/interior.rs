@@ -43,7 +43,7 @@ use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
 
 use super::floorplan::{Floor, Wall, found};
-use super::mesh::{Builder, Mat, Uv, Walls, at, mix, rand, scale};
+use super::mesh::{Builder, Mat, Uv, Walls, at, mix, rand, scale, srgb};
 use crate::maze::Rng;
 
 /// The walls' thickness (outside), and the partitions'.
@@ -81,6 +81,34 @@ pub const OFFICE_GLASS: Glazing = Glazing { across: (0.0625, 1.0), up: (0.1875, 
 /// The flats' texture: a window in the middle of each bay (likewise).
 pub const FLATS_GLASS: Glazing = Glazing { across: (0.3125, 0.6875), up: (0.34375, 0.78125) };
 
+/// What a building's insides are done in, but for its walls' colour and
+/// its floors ([`Shell::plaster`], [`Shell::floor`]): its walls, its
+/// ceilings, and a room on each storey floored otherwise (tiled: a kitchen,
+/// a bathroom), if any is. The stairs are bare concrete, their landings
+/// tiled, whatever the rest.
+#[derive(Clone, Copy, Debug)]
+pub struct Finish {
+    pub walls: Mat,
+    pub ceiling: Mat,
+    pub wet: Option<(Mat, LinearRgba)>,
+}
+
+impl Finish {
+    /// Plastered walls and ceilings.
+    pub const PLAIN: Finish = Finish { walls: Mat::Plaster, ceiling: Mat::Plaster, wet: None };
+    /// Bare concrete: a warehouse, a plant room.
+    pub const BARE: Finish = Finish { walls: Mat::Concrete, ceiling: Mat::Concrete, wet: None };
+
+    /// What lines the windows and doors: plaster, unless it's all bare.
+    fn lining(&self) -> Mat {
+        if self.walls == Mat::Concrete { Mat::Concrete } else { Mat::Plaster }
+    }
+}
+
+/// The stairs' treads (concrete) and their landings' tiles.
+const TREADS: (Mat, f32, f32, f32) = (Mat::Concrete, 0.66, 0.65, 0.63);
+const LANDINGS: (Mat, f32, f32, f32) = (Mat::Ceramic, 0.8, 0.78, 0.74);
+
 /// A building to be gone into.
 #[derive(Clone, Copy)]
 pub struct Shell {
@@ -100,9 +128,11 @@ pub struct Shell {
     /// high), and where the windows are in it (none: blank walls).
     pub outside: Walls,
     pub glazing: Option<Glazing>,
-    /// Inside: the walls and ceilings, and the floors.
+    /// Inside: the walls' and ceilings' colour, the floors, and what the
+    /// walls and ceilings are.
     pub plaster: LinearRgba,
     pub floor: (Mat, LinearRgba),
+    pub finish: Finish,
     /// The roof: flat (the stairs come up through it), or left open for
     /// something else to go on (closed over the top storey by a ceiling).
     pub flat_roof: Option<(Mat, LinearRgba)>,
@@ -175,8 +205,9 @@ fn block(b: &mut Builder, s: &Shell, (u0, u1): (f32, f32), (y0, y1): (f32, f32),
 }
 
 /// A thin wall from `a` to `c` (in the shell's frame: (along, in)) between
-/// heights `ys`, with doorways (from, to along it, and how high).
-fn partition(b: &mut Builder, s: &Shell, (a, c): (Vec2, Vec2), (y0, y1): (f32, f32), doors: &[(f32, f32, f32)], color: LinearRgba) {
+/// heights `ys`, with doorways (from, to along it, and how high), done in
+/// `(mat, color)`.
+fn partition(b: &mut Builder, s: &Shell, (a, c): (Vec2, Vec2), (y0, y1): (f32, f32), doors: &[(f32, f32, f32)], (mat, color): (Mat, LinearRgba)) {
     let len = a.distance(c);
     let Some(dir) = (c - a).try_normalize() else { return };
     // (For the plan of the floor it stands on.)
@@ -191,7 +222,7 @@ fn partition(b: &mut Builder, s: &Shell, (a, c): (Vec2, Vec2), (y0, y1): (f32, f
         let centre = s.p(m.x, (h0 + h1) * 0.5, m.y);
         let along = s.d3() * dir.x + s.n3() * dir.y;
         let across = s.d3() * side.x + s.n3() * side.y;
-        b.obox(Mat::Plain, centre, along * ((t1 - t0) * 0.5), Vec3::Y * ((h1 - h0) * 0.5), across, color, true);
+        b.obox(mat, centre, along * ((t1 - t0) * 0.5), Vec3::Y * ((h1 - h0) * 0.5), across, color, true);
     };
     let mut t = 0.0;
     let mut doors: Vec<(f32, f32, f32)> = doors.iter().map(|&(t0, t1, h)| (t0.max(0.0), t1.min(len), h)).filter(|d| d.1 > d.0).collect();
@@ -211,8 +242,10 @@ fn partition(b: &mut Builder, s: &Shell, (a, c): (Vec2, Vec2), (y0, y1): (f32, f
 /// the last comes up through walled and railed off. How many flights.
 fn climb(b: &mut Builder, s: &Shell, strip: (f32, f32), (v0, v1): (f32, f32), count: usize) -> usize {
     let steps = (s.storey / RISER).ceil() as usize;
-    let tread = scale(s.floor.1, 0.9);
-    let under = scale(s.plaster, 0.85);
+    let (concrete, tread) = (TREADS.0, srgb(TREADS.1, TREADS.2, TREADS.3));
+    let under = scale(tread, 0.95);
+    // (The walls round them bare too.)
+    let stairwell = (Mat::Concrete, scale(s.plaster, 0.9));
     for k in 0..count {
         let y = s.base + k as f32 * s.storey;
         for j in 0..steps {
@@ -221,14 +254,14 @@ fn climb(b: &mut Builder, s: &Shell, strip: (f32, f32), (v0, v1): (f32, f32), co
             // (Each tread's middle on the slope walked up.)
             let rise = |j: f32| y + s.storey * ((j + 0.5) / steps as f32).clamp(0.0, 1.0);
             let (ya, yb) = (if j == 0 { y } else { rise(j as f32 - 1.0) }, rise(j as f32));
-            b.poly(Mat::Stone, &[s.p(strip.0, yb, va), s.p(strip.1, yb, va), s.p(strip.1, yb, vb), s.p(strip.0, yb, vb)], Vec3::Y, tread, Uv::World, false);
-            b.poly(Mat::Stone, &[s.p(strip.0, ya, va), s.p(strip.1, ya, va), s.p(strip.1, yb, va), s.p(strip.0, yb, va)], -s.n3(), scale(tread, 0.8), Uv::World, false);
+            b.poly(concrete, &[s.p(strip.0, yb, va), s.p(strip.1, yb, va), s.p(strip.1, yb, vb), s.p(strip.0, yb, vb)], Vec3::Y, tread, Uv::World, false);
+            b.poly(concrete, &[s.p(strip.0, ya, va), s.p(strip.1, ya, va), s.p(strip.1, yb, va), s.p(strip.0, yb, va)], -s.n3(), scale(tread, 0.8), Uv::World, false);
             // Its sides, down to the underside (seen through the windows
             // beside them), a hair in from the walls either side.
             let under_at = |v: f32| (y + s.storey * (v - v0) / (v1 - v0) - 0.3).max(y);
             for (u, out) in [(strip.0 + 0.01, -s.d3()), (strip.1 - 0.01, s.d3())] {
                 let side = [s.p(u, yb, va), s.p(u, yb, vb), s.p(u, under_at(vb), vb), s.p(u, under_at(va), va)];
-                b.poly(Mat::Stone, &side, out, scale(tread, 0.7), Uv::World, false);
+                b.poly(concrete, &side, out, scale(tread, 0.7), Uv::World, false);
             }
         }
         let (lo, hi) = (s.p(strip.0, y, v0), s.p(strip.1, y + s.storey, v1));
@@ -237,16 +270,16 @@ fn climb(b: &mut Builder, s: &Shell, strip: (f32, f32), (v0, v1): (f32, f32), co
         // Its underside, a little under the treads' noses.
         let down = Vec3::Y * 0.3;
         let below = [lo - down, s.p(strip.1, y, v0) - down, hi - down, s.p(strip.0, y + s.storey, v1) - down];
-        b.poly(Mat::Plain, &below, Vec3::NEG_Y, under, Uv::World, true);
+        b.poly(concrete, &below, Vec3::NEG_Y, under, Uv::World, true);
         // The wall between it and the corridor.
         let wall_u = strip.1 + PARTITION * 0.5;
-        partition(b, s, (Vec2::new(wall_u, v0), Vec2::new(wall_u, v1)), (y, y + s.storey - SLAB), &[], s.plaster);
+        partition(b, s, (Vec2::new(wall_u, v0), Vec2::new(wall_u, v1)), (y, y + s.storey - SLAB), &[], stairwell);
     }
     if count < s.storeys {
         let y = s.base + count as f32 * s.storey;
         let wall_u = strip.1 + PARTITION * 0.5;
-        partition(b, s, (Vec2::new(wall_u, v0), Vec2::new(wall_u, v1)), (y, y + s.storey - SLAB), &[], s.plaster);
-        partition(b, s, (Vec2::new(strip.0, v0 - PARTITION * 0.5), Vec2::new(strip.1 + PARTITION, v0 - PARTITION * 0.5)), (y, y + RAIL), &[], s.plaster);
+        partition(b, s, (Vec2::new(wall_u, v0), Vec2::new(wall_u, v1)), (y, y + s.storey - SLAB), &[], stairwell);
+        partition(b, s, (Vec2::new(strip.0, v0 - PARTITION * 0.5), Vec2::new(strip.1 + PARTITION, v0 - PARTITION * 0.5)), (y, y + RAIL), &[], stairwell);
     }
     count
 }
@@ -261,10 +294,10 @@ fn opening(b: &mut Builder, s: &Shell, strip: (f32, f32), (v0, v1): (f32, f32), 
         (s.p(strip.0, y, v0), s.p(strip.1, y, v0), s.n3()),
         (s.p(strip.1, y, v1), s.p(strip.0, y, v1), -s.n3()),
     ] {
-        b.poly(Mat::Plain, &[p, q, q - Vec3::Y * SLAB, p - Vec3::Y * SLAB], want, side, Uv::World, true);
+        b.poly(Mat::Concrete, &[p, q, q - Vec3::Y * SLAB, p - Vec3::Y * SLAB], want, side, Uv::World, true);
     }
-    partition(b, s, (Vec2::new(strip.1 + PARTITION * 0.5, v0), Vec2::new(strip.1 + PARTITION * 0.5, v1)), (y, y + RAIL), &[], rail);
-    partition(b, s, (Vec2::new(strip.0, v0 - PARTITION * 0.5), Vec2::new(strip.1 + PARTITION, v0 - PARTITION * 0.5)), (y, y + RAIL), &[], rail);
+    partition(b, s, (Vec2::new(strip.1 + PARTITION * 0.5, v0), Vec2::new(strip.1 + PARTITION * 0.5, v1)), (y, y + RAIL), &[], (Mat::Plain, rail));
+    partition(b, s, (Vec2::new(strip.0, v0 - PARTITION * 0.5), Vec2::new(strip.1 + PARTITION, v0 - PARTITION * 0.5)), (y, y + RAIL), &[], (Mat::Plain, rail));
 }
 
 /// Build the shell into `b`.
@@ -440,7 +473,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                     return;
                 }
                 let pts = [start + along * t0 + Vec3::Y * (h0 - s.base), start + along * t1 + Vec3::Y * (h0 - s.base), start + along * t1 + Vec3::Y * (h1 - s.base), start + along * t0 + Vec3::Y * (h1 - s.base)];
-                b.poly(Mat::Plain, &pts, inward, s.plaster, Uv::World, true);
+                b.poly(s.finish.walls, &pts, inward, s.plaster, Uv::World, true);
             };
             // Under and over the gaps, all along; between them, piers.
             let (lo, hi) = gaps.iter().fold((ceiling, y0), |(lo, hi), g| (lo.min(g.2), hi.max(g.3)));
@@ -470,7 +503,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                     if h0 <= y0 + 1e-3 && want == Vec3::Y {
                         continue;
                     }
-                    b.poly(Mat::Plain, &[p, q, q + deep, p + deep], want, lining, Uv::World, true);
+                    b.poly(s.finish.lining(), &[p, q, q + deep, p + deep], want, lining, Uv::World, true);
                 }
             }
             face(b, t, inner, lo, hi);
@@ -485,6 +518,16 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
     let (iu, iv) = ((THICK, s.w - THICK), (THICK, s.dep - THICK));
     let ground = [s.p(iu.0, s.base + 0.02, iv.0), s.p(iu.1, s.base + 0.02, iv.0), s.p(iu.1, s.base + 0.02, iv.1), s.p(iu.0, s.base + 0.02, iv.1)];
     b.poly(fm, &ground, Vec3::Y, fc, Uv::World, s.base > 0.05);
+    // (Floored otherwise, a little over the floor: a landing, a tiled
+    // room.)
+    let over = |b: &mut Builder, (u0, u1): (f32, f32), (v0, v1): (f32, f32), y: f32, (mat, color): (Mat, LinearRgba)| {
+        let pts = [s.p(u0, y, v0), s.p(u1, y, v0), s.p(u1, y, v1), s.p(u0, y, v1)];
+        b.poly(mat, &pts, Vec3::Y, color, Uv::World, false);
+    };
+    let landing = (LANDINGS.0, srgb(LANDINGS.1, LANDINGS.2, LANDINGS.3));
+    if let Some((v0, _)) = stairs {
+        over(b, strip, (iv.0, v0), s.base + 0.025, landing);
+    }
     for k in 1..=s.storeys {
         let y = s.base + k as f32 * s.storey;
         let roof = k == s.storeys;
@@ -503,13 +546,13 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
             if roof {
                 // The ceiling under it; the roof over it (and over the walls).
                 let pts = [s.p(u.0, y - SLAB, v.0), s.p(u.1, y - SLAB, v.0), s.p(u.1, y - SLAB, v.1), s.p(u.0, y - SLAB, v.1)];
-                b.poly(Mat::Plain, &pts, Vec3::NEG_Y, ceiling_c, Uv::World, true);
+                b.poly(s.finish.ceiling, &pts, Vec3::NEG_Y, ceiling_c, Uv::World, true);
             } else {
                 // (A box's underside is drawn darker: the ceiling as light
-                // as the walls.)
-                block(b, s, u, (y - SLAB, y), v, Mat::Plain, scale(s.plaster, 1.5), true);
-                let pts = [s.p(u.0, y + 0.005, v.0), s.p(u.1, y + 0.005, v.0), s.p(u.1, y + 0.005, v.1), s.p(u.0, y + 0.005, v.1)];
-                b.poly(fm, &pts, Vec3::Y, fc, Uv::World, false);
+                // as the walls.) In the stairs' strip, a landing.
+                block(b, s, u, (y - SLAB, y), v, s.finish.ceiling, scale(s.plaster, 1.5), true);
+                let floor = if hole.is_some() && u == strip { landing } else { (fm, fc) };
+                over(b, u, v, y + 0.005, floor);
             }
         }
         // Over the stairs, where there's no slab, the outside wall's inner
@@ -517,7 +560,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
         // hole close its other sides).
         if let (Some((v0, v1)), false) = (hole, roof) {
             let band = [s.p(strip.0, y, v1), s.p(strip.0, y, v0), s.p(strip.0, y - SLAB, v0), s.p(strip.0, y - SLAB, v1)];
-            b.poly(Mat::Plain, &band, s.d3(), s.plaster, Uv::World, true);
+            b.poly(Mat::Concrete, &band, s.d3(), scale(s.plaster, 0.9), Uv::World, true);
         }
         if roof {
             let (rm, rc) = s.flat_roof.unwrap_or((Mat::Plain, ceiling_c));
@@ -575,7 +618,7 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                     })
                     .collect();
                 let u = corridor - PARTITION * 0.5;
-                partition(b, s, (Vec2::new(u, THICK), Vec2::new(u, s.dep - THICK)), (y0, ceiling), &doors, s.plaster);
+                partition(b, s, (Vec2::new(u, THICK), Vec2::new(u, s.dep - THICK)), (y0, ceiling), &doors, (s.finish.walls, s.plaster));
             }
             // Between the rooms, a doorway too, off to one side.
             let doors: Vec<f32> = cuts.iter().map(|_| rand(rng, 0.3, (width - DOOR.0 - 0.3).max(0.31))).collect();
@@ -594,9 +637,9 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                         door = if lo - DOOR.0 >= 0.3 { lo - DOOR.0 } else { hi };
                     }
                 }
-                partition(b, s, (Vec2::new(corridor, c), Vec2::new(s.w - THICK, c)), (y0, ceiling), &[(door, door + DOOR.0, DOOR.1)], s.plaster);
+                partition(b, s, (Vec2::new(corridor, c), Vec2::new(s.w - THICK, c)), (y0, ceiling), &[(door, door + DOOR.0, DOOR.1)], (s.finish.walls, s.plaster));
             }
-            for u in across {
+            for &u in &across {
                 // (In front of the door, on the ground floor, it stops short
                 // of the wall: with no corridor, the middle's where the door
                 // is.)
@@ -611,10 +654,20 @@ pub fn build(b: &mut Builder, s: &Shell, rng: &mut Rng) -> Made {
                         v1 -= 1.5;
                     }
                     let mid = (v1 - v0) * 0.5;
-                    partition(b, s, (Vec2::new(u, v0), Vec2::new(u, v1)), (y0, ceiling), &[(mid - DOOR.0 * 0.5, mid + DOOR.0 * 0.5, DOOR.1)], s.plaster);
+                    partition(b, s, (Vec2::new(u, v0), Vec2::new(u, v1)), (y0, ceiling), &[(mid - DOOR.0 * 0.5, mid + DOOR.0 * 0.5, DOOR.1)], (s.finish.walls, s.plaster));
                 }
             }
             made.rooms += (edges.len() - 1) * columns;
+            // One room a storey floored otherwise, if any is (tiled, a
+            // flat's kitchen), never the same one storey after storey.
+            let mut us = vec![corridor];
+            us.extend(&across);
+            us.push(s.w - THICK);
+            let rooms: Vec<((f32, f32), (f32, f32))> = us.windows(2).flat_map(|u| edges.windows(2).map(move |v| ((u[0], u[1]), (v[0], v[1])))).collect();
+            if let (Some(wet), true) = (s.finish.wet, rooms.len() >= 2) {
+                let (u, v) = rooms[(k * 3 + 1) % rooms.len()];
+                over(b, u, v, y0 + if k == 0 { 0.025 } else { 0.01 }, wet);
+            }
         }
     } else {
         made.rooms += s.storeys;
@@ -737,6 +790,7 @@ pub struct Round {
     pub glazing: Option<Glazing>,
     pub plaster: LinearRgba,
     pub floor: (Mat, LinearRgba),
+    pub finish: Finish,
     pub flat_roof: Option<(Mat, LinearRgba)>,
     pub stairs: bool,
     pub grounded: bool,
@@ -797,6 +851,7 @@ impl Round {
             glazing: None,
             plaster: self.plaster,
             floor: self.floor,
+            finish: self.finish,
             flat_roof: self.flat_roof,
             door_side: 0,
             wide_door: false,
@@ -933,7 +988,7 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
                     return;
                 }
                 let p = |t: f32, h: f32| start + along * t + Vec3::Y * (h - s.base);
-                b.poly(Mat::Plain, &[p(t0, h0), p(t1, h0), p(t1, h1), p(t0, h1)], inward, s.plaster, Uv::World, true);
+                b.poly(s.finish.walls, &[p(t0, h0), p(t1, h0), p(t1, h1), p(t0, h1)], inward, s.plaster, Uv::World, true);
             };
             let (lo, hi) = gaps.iter().fold((ceiling, y0), |(lo, hi), g| (lo.min(g.2), hi.max(g.3)));
             if gaps.is_empty() {
@@ -960,7 +1015,7 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
                     if h0 <= y0 + 1e-3 && want == Vec3::Y {
                         continue;
                     }
-                    b.poly(Mat::Plain, &[p, q, q + deep, p + deep], want, lining, Uv::World, true);
+                    b.poly(s.finish.lining(), &[p, q, q + deep, p + deep], want, lining, Uv::World, true);
                 }
             }
             wall(b, t, inner_len, lo, hi);
@@ -1003,7 +1058,7 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
         let roof = k == s.storeys;
         let hole = stairs.filter(|_| k <= flights);
         for piece in pieces(&inside, hole) {
-            flat(b, &piece, y - SLAB, Vec3::NEG_Y, Mat::Plain, ceiling_c, true);
+            flat(b, &piece, y - SLAB, Vec3::NEG_Y, s.finish.ceiling, ceiling_c, true);
             if !roof {
                 flat(b, &piece, y, Vec3::Y, Mat::Plain, scale(s.plaster, 1.5), true);
                 flat(b, &piece, y + 0.005, Vec3::Y, fm, fc, false);
@@ -1013,7 +1068,7 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
             // The stairwell's sides, through the slab.
             for (p, q, want) in [((strip.1, v0), (strip.1, v1), -core.d3()), ((strip.0, v1), (strip.0, v0), core.d3()), ((strip.0, v0), (strip.1, v0), core.n3()), ((strip.1, v1), (strip.0, v1), -core.n3())] {
                 let (p, q) = (core.p(p.0, y, p.1), core.p(q.0, y, q.1));
-                b.poly(Mat::Plain, &[p, q, q - Vec3::Y * SLAB, p - Vec3::Y * SLAB], want, ceiling_c, Uv::World, true);
+                b.poly(Mat::Concrete, &[p, q, q - Vec3::Y * SLAB, p - Vec3::Y * SLAB], want, ceiling_c, Uv::World, true);
             }
         }
         if roof {
@@ -1034,9 +1089,9 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
         for k in 0..s.storeys.min(flights + 1) {
             let y = s.base + k as f32 * s.storey;
             let ceiling = y + s.storey - SLAB;
-            partition(b, &core, (Vec2::new(-PARTITION * 0.5, v0), Vec2::new(-PARTITION * 0.5, v1)), (y, ceiling), &[], s.plaster);
+            partition(b, &core, (Vec2::new(-PARTITION * 0.5, v0), Vec2::new(-PARTITION * 0.5, v1)), (y, ceiling), &[], (Mat::Concrete, scale(s.plaster, 0.9)));
             let mid = (v1 - v0) * 0.5;
-            partition(b, &core, (Vec2::new(CORE_W + PARTITION * 0.5, v0), Vec2::new(CORE_W + PARTITION * 0.5, v1)), (y, ceiling), &[(mid - DOOR.0 * 0.5, mid + DOOR.0 * 0.5, DOOR.1)], s.plaster);
+            partition(b, &core, (Vec2::new(CORE_W + PARTITION * 0.5, v0), Vec2::new(CORE_W + PARTITION * 0.5, v1)), (y, ceiling), &[(mid - DOOR.0 * 0.5, mid + DOOR.0 * 0.5, DOOR.1)], (s.finish.walls, s.plaster));
         }
     }
 
@@ -1086,7 +1141,7 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
         for k in 0..s.storeys {
             let y = s.base + k as f32 * s.storey;
             let mid = len * 0.5;
-            partition(b, &core, (from, to), (y, y + s.storey - SLAB), &[(mid - DOOR.0 * 0.5, mid + DOOR.0 * 0.5, DOOR.1)], s.plaster);
+            partition(b, &core, (from, to), (y, y + s.storey - SLAB), &[(mid - DOOR.0 * 0.5, mid + DOOR.0 * 0.5, DOOR.1)], (s.finish.walls, s.plaster));
         }
     }
     made.rooms += walls.max(1) * s.storeys;
@@ -1139,6 +1194,7 @@ mod tests {
             glazing: Some(FLATS_GLASS),
             plaster: srgb(0.9, 0.9, 0.86),
             floor: (Mat::Planks, srgb(0.6, 0.45, 0.3)),
+            finish: Finish::PLAIN,
             flat_roof: roof.then_some((Mat::Plain, srgb(0.5, 0.5, 0.5))),
             door_side: 0,
             wide_door: false,
@@ -1260,6 +1316,7 @@ mod tests {
             glazing: Some(OFFICE_GLASS),
             plaster: s.plaster,
             floor: s.floor,
+            finish: s.finish,
             flat_roof: s.flat_roof,
             stairs: true,
             grounded: true,
@@ -1429,7 +1486,8 @@ mod tests {
             let s = Shell { w, dep, door_side, ..shell(storeys, true) };
             let mut b = Builder::default();
             build(&mut b, &s, &mut Rng::new(5));
-            let (cut, walls) = (tris(&b, Mat::FlatsCut), tris(&b, Mat::Plain));
+            let cut = tris(&b, Mat::FlatsCut);
+            let walls: Vec<[Vec3; 3]> = [Mat::Plain, Mat::Plaster, Mat::Concrete].into_iter().flat_map(|m| tris(&b, m)).collect();
             let g = s.glazing.expect("windows");
             let centre = s.p(s.w * 0.5, 0.0, s.dep * 0.5);
             let corners = [(0.0, 0.0), (s.w, 0.0), (s.w, s.dep), (0.0, s.dep)];
@@ -1551,7 +1609,7 @@ mod tests {
             let facade: Vec<bool> = [Mat::FlatsCut, Mat::FlatsBlank].into_iter().flat_map(out).collect();
             assert!(!facade.is_empty() && facade.iter().all(|o| *o), "a facade faces in ({n})");
             // Inside, the walls' faces (and the partitions') mostly face in.
-            let inner = out(Mat::Plain);
+            let inner = out(s.finish.walls);
             let facing_in = inner.iter().filter(|o| !**o).count();
             assert!(facing_in * 2 > inner.len(), "{facing_in} of {} face in ({n})", inner.len());
         }
