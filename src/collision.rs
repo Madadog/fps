@@ -161,18 +161,41 @@ pub struct CollisionWorld {
     broken: Vec<bool>,
     pub breaks: Vec<Broken>,
     pub(crate) unsimulated: Vec<u32>,
+    /// A floor that moves (see [`crate::swell`]): its triangles the first
+    /// so many, binned over all the heights they reach, rewritten as it
+    /// moves.
+    floor: Option<FloorTris>,
+}
+
+/// A moving floor's triangles: where its points are across, and each
+/// triangle's corners among them.
+#[derive(Clone, Debug, Default)]
+pub struct FloorTris {
+    pub across: Vec<Vec2>,
+    pub corners: Vec<[u32; 3]>,
+    /// How far it reaches above and below the height it's at in the middle
+    /// (and that height).
+    pub reach: f32,
+    pub middle: f32,
 }
 
 impl CollisionWorld {
     /// A world of `tris` and `panes` of glass, its broad phase's cells
     /// `cell` across.
-    pub fn with_panes(mut tris: Vec<[Vec3; 3]>, panes: Vec<Pane>, cell: f32) -> Self {
+    pub fn with_panes(tris: Vec<[Vec3; 3]>, panes: Vec<Pane>, cell: f32) -> Self {
+        Self::with_floor(tris, panes, cell, None)
+    }
+
+    /// [`CollisionWorld::with_panes`], the first of `tris` a floor that
+    /// moves, as `floor` says.
+    pub fn with_floor(mut tris: Vec<[Vec3; 3]>, panes: Vec<Pane>, cell: f32, floor: Option<FloorTris>) -> Self {
         let pane_first = tris.len() as u32;
         for p in &panes {
             let [a, b, c, d] = p.corners();
             tris.extend([[a, b, c], [a, c, d], [a, c, b], [a, d, c]]);
         }
-        let mut world = Self::new(tris, cell);
+        let mut world = Self::binned(tris, cell, floor.as_ref().map(|f| (f.corners.len(), f.middle - f.reach, f.middle + f.reach)));
+        world.floor = floor;
         world.pane_first = pane_first;
         world.broken = vec![false; panes.len()];
         world.panes = panes;
@@ -180,13 +203,27 @@ impl CollisionWorld {
     }
 
     pub fn new(tris: Vec<[Vec3; 3]>, cell: f32) -> Self {
+        Self::binned(tris, cell, None)
+    }
+
+    /// A world of `tris`, the first so many of them (if `moving` says) a
+    /// floor that moves between two heights: binned over all of them.
+    fn binned(tris: Vec<[Vec3; 3]>, cell: f32, moving: Option<(usize, f32, f32)>) -> Self {
+        let (moving, low, high) = moving.unwrap_or((0, 0.0, 0.0));
+        // (Each triangle's reach: a moving one's as high and low as it goes.)
+        let span = |k: usize, t: &[Vec3; 3]| {
+            let (mut lo, mut hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+            if k < moving {
+                (lo.y, hi.y) = (lo.y.min(low), hi.y.max(high));
+            }
+            (lo, hi)
+        };
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
-        for t in &tris {
-            for v in t {
-                min = min.min(*v);
-                max = max.max(*v);
-            }
+        for (k, t) in tris.iter().enumerate() {
+            let (lo, hi) = span(k, t);
+            min = min.min(lo);
+            max = max.max(hi);
         }
         if tris.is_empty() {
             min = Vec3::ZERO;
@@ -214,14 +251,15 @@ impl CollisionWorld {
             broken: Vec::new(),
             breaks: Vec::new(),
             unsimulated: Vec::new(),
+            floor: None,
         };
         let ncells = (dims.x * dims.y * dims.z) as usize;
         let mut counts = vec![0u32; ncells + 1];
         let ranges: Vec<Option<(IVec3, IVec3)>> = tris
             .iter()
-            .map(|t| {
-                let lo = t[0].min(t[1]).min(t[2]);
-                let hi = t[0].max(t[1]).max(t[2]);
+            .enumerate()
+            .map(|(k, t)| {
+                let (lo, hi) = span(k, t);
                 world.cell_range(lo, hi)
             })
             .collect();
@@ -329,6 +367,30 @@ impl CollisionWorld {
     /// Its triangles but the panes of glass'.
     pub fn solid_triangles(&self) -> &[[Vec3; 3]] {
         &self.tris[..self.pane_first as usize]
+    }
+
+    /// Those that stay put: not the panes of glass, nor a moving floor's.
+    pub fn still_triangles(&self) -> &[[Vec3; 3]] {
+        let first = self.floor.as_ref().map_or(0, |f| f.corners.len());
+        &self.tris[first..self.pane_first as usize]
+    }
+
+    /// The moving floor, if there is one.
+    pub fn floor(&self) -> Option<&FloorTris> {
+        self.floor.as_ref()
+    }
+
+    /// The moving floor's points at these heights now (in the order of
+    /// [`FloorTris::across`]): its triangles rewritten where they are.
+    pub fn move_floor(&mut self, heights: &[f32]) {
+        let Some(floor) = &self.floor else { return };
+        let at = |v: u32| {
+            let p = floor.across[v as usize];
+            Vec3::new(p.x, heights.get(v as usize).copied().unwrap_or(floor.middle).clamp(floor.middle - floor.reach, floor.middle + floor.reach), p.y)
+        };
+        for (t, c) in self.tris.iter_mut().zip(&floor.corners) {
+            *t = c.map(at);
+        }
     }
 
     /// Its panes of glass, broken or not.

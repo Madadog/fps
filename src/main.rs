@@ -102,7 +102,7 @@ fn main() {
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
         .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin, ragdoll::RagdollPlugin))
-        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin))
+        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -1340,9 +1340,14 @@ pub(crate) fn regenerate(
         && let Some(floor) = &w.floor
     {
         let look = assets.procedural[procedural::Mat::Plain as usize].clone();
-        commands.spawn((MazeEntity, swell::FloorMesh, Mesh3d(meshes.add(swell::floor_mesh(floor, 0.0))), MeshMaterial3d(look)));
+        let mesh = Mesh3d(meshes.add(swell::floor_mesh(floor, 0.0)));
+        commands.spawn((MazeEntity, swell::FloorMesh, mesh, MeshMaterial3d(look), swell::floor_bounds(floor)));
     }
-    let mut collision = CollisionWorld::with_panes(collision, panes, cell);
+    let floor = match &level {
+        Level::Procedural(w) => w.floor.as_ref().map(swell::floor_tris),
+        Level::Maze { .. } => None,
+    };
+    let mut collision = CollisionWorld::with_floor(collision, panes, cell, floor);
     if let Level::Procedural(w) = &level {
         collision.water = w.water.unwrap_or(f32::NEG_INFINITY);
         collision.surf = w.surf;

@@ -1,16 +1,116 @@
-//! A floor that moves (the waves world's: [`crate::procedural::Floor`]):
-//! drawn as a mesh of its own, its heights at the simulation's time.
+//! A floor that moves (the waves world's: [`crate::procedural::Floor`]).
+//! Its time is the simulation's: it goes on while the game does and holds
+//! while it's paused (K) or in the menu. Each frame, before anyone moves,
+//! its heights now are worked out once and put to everything that meets
+//! it: the collision world (what the player and the creatures move
+//! against: its triangles, binned once over all the heights they reach,
+//! rewritten in place), its mesh (heights and facings, on the CPU; its
+//! bounds cover the most it rises and falls), and the props' simulation
+//! (see [`crate::physics::Physics::put_floor`]).
 
 use bevy::asset::RenderAssetUsages;
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::camera::primitives::Aabb;
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 
+use crate::collision::{CollisionWorld, FloorTris};
+use crate::enemies::CreatureSet;
+use crate::player::PlayerSet;
 use crate::procedural::Floor;
 use crate::procedural::mesh::{TEX, scale};
+use crate::props::PhysicsSet;
+use crate::{CurrentWorld, GameState, Level};
 
 /// The moving floor's mesh.
 #[derive(Component)]
 pub struct FloorMesh;
+
+/// The moving floor's time now, and its points' heights then (x fastest).
+#[derive(Resource, Default)]
+pub struct Swell {
+    pub time: f32,
+    pub heights: Vec<f32>,
+    /// They've changed since the props' simulation last had them.
+    pub fresh: bool,
+}
+
+pub struct SwellPlugin;
+
+impl Plugin for SwellPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Swell>().add_systems(Update, roll.after(crate::regenerate).before(PlayerSet).before(CreatureSet).before(PhysicsSet));
+    }
+}
+
+/// The floor's triangles for the collision world: its points across, its
+/// triangles' corners, how far it rises and falls.
+pub fn floor_tris(floor: &Floor) -> FloorTris {
+    let (nx, nz) = floor.size;
+    let across = (0..nz).flat_map(|j| (0..nx).map(move |i| (i, j))).map(|(i, j)| floor.point(i, j)).collect();
+    FloorTris { across, corners: floor.corners(), reach: floor.reach() + 0.01, middle: 0.0 }
+}
+
+/// The floor's mesh's bounds: all of it, as high and low as it goes.
+pub fn floor_bounds(floor: &Floor) -> Aabb {
+    let (nx, nz) = floor.size;
+    let far = floor.point(nx - 1, nz - 1);
+    let reach = floor.reach() + 0.01;
+    Aabb::from_min_max(Vec3::new(floor.origin.x, -reach, floor.origin.y), Vec3::new(far.x, reach, far.y))
+}
+
+/// On with the floor's time (if it's moving and the game's going), and
+/// everything that meets it put to its heights now.
+fn roll(
+    time: Res<Time>,
+    game: Res<GameState>,
+    current: Option<Res<CurrentWorld>>,
+    mut swell: ResMut<Swell>,
+    world: Option<ResMut<CollisionWorld>>,
+    floors: Query<&Mesh3d, With<FloorMesh>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let Some(current) = current else { return };
+    let Level::Procedural(w) = &current.level else { return };
+    let Some(floor) = &w.floor else { return };
+    if current.is_changed() {
+        swell.time = 0.0;
+        floor.set_now(0.0);
+        floor.heights(0.0, &mut swell.heights);
+        swell.fresh = true;
+        return;
+    }
+    let (Some(mut world), true, true) = (world, floor.dynamic, game.simulating()) else { return };
+    swell.time += time.delta_secs().min(0.05);
+    let t = swell.time;
+    floor.set_now(t);
+    let mut heights = std::mem::take(&mut swell.heights);
+    floor.heights(t, &mut heights);
+    world.move_floor(&heights);
+    for mesh in &floors {
+        if let Some(mesh) = meshes.get_mut(&mesh.0) {
+            reshape(mesh.into_inner(), floor, &heights, t);
+        }
+    }
+    swell.heights = heights;
+    swell.fresh = true;
+}
+
+/// `mesh` (made by [`floor_mesh`]) put to `heights`, facing as the floor
+/// slopes at `t`.
+fn reshape(mesh: &mut Mesh, floor: &Floor, heights: &[f32], t: f32) {
+    if let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+        for (p, h) in positions.iter_mut().zip(heights) {
+            p[1] = *h;
+        }
+    }
+    let (nx, _) = floor.size;
+    if let Some(VertexAttributeValues::Float32x3(normals)) = mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL) {
+        for (k, n) in normals.iter_mut().enumerate() {
+            let s = floor.slope(floor.point(k % nx, k / nx), t);
+            *n = Vec3::new(-s.x, 1.0, -s.y).normalize().to_array();
+        }
+    }
+}
 
 /// `floor`'s mesh as it is at time `t`: its grid's points (a pattern of
 /// patches in its colour, fixed where they are, so the waves are seen to
@@ -40,4 +140,63 @@ pub fn floor_mesh(floor: &Floor, t: f32) -> Mesh {
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colours)
         .with_inserted_indices(Indices::U32(indices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::{HALF, MoveInput, Player, RADIUS, step};
+    use crate::procedural::{self, Kind, ProcSettings, WaveSettings};
+
+    /// The waves world as `s` makes it, and its collision world.
+    fn waves(s: WaveSettings) -> (procedural::World, CollisionWorld) {
+        let w = procedural::generate(&ProcSettings { kind: Kind::Waves, waves: s, ..default() }, 1).unwrap();
+        let floor = w.floor.as_ref().unwrap();
+        let world = CollisionWorld::with_floor(w.collision.clone(), Vec::new(), w.cell, Some(floor_tris(floor)));
+        (w, world)
+    }
+
+    #[test]
+    fn a_walker_stays_on_the_waves() {
+        // Standing, and walking, through three periods of the biggest
+        // train: the feet never sink into a rising crest nor hang over a
+        // falling trough; on the waves as they are by default, and on twice
+        // as high. (Not where the floor falls away quicker than things
+        // fall: there they're thrown, as they would be.)
+        for (s, walking) in [(WaveSettings::default(), false), (WaveSettings::default(), true), (WaveSettings { amplitude: 3.0, ..default() }, true)] {
+        let period = s.wavelength / s.speed;
+        let (w, mut world) = waves(s.clone());
+        let floor = w.floor.as_ref().unwrap();
+        let settings = crate::PlayerSettings::default();
+        let dt = 1.0 / 60.0;
+        let falls: f32 = floor.trains.iter().map(|k| k.amplitude * (std::f32::consts::TAU * k.speed / k.length).powi(2)).sum();
+        assert!(falls < crate::player::GRAVITY, "{falls}");
+        {
+            let start = w.nav.nodes[w.start as usize];
+            let mut p = Player::default();
+            p.place(start + Vec3::Y * 1.8, Vec3::new(1.0, 0.0, 1.0).normalize());
+            let (mut t, mut worst) = (0.0f32, (0.0f32, 0.0f32));
+            let input = MoveInput { dir: Vec2::new(0.0, if walking { 1.0 } else { 0.0 }), ..MoveInput::default() };
+            let mut heights = Vec::new();
+            for frame in 0..(3.0 * period / dt) as usize {
+                t += dt;
+                floor.heights(t, &mut heights);
+                world.move_floor(&heights);
+                step(&mut p, &mut world, &settings, input, dt);
+                // (The floor as it's built: its triangles, not the waves'
+                // curves they stand for.)
+                let top = Vec3::new(p.pos.x, 50.0, p.pos.z);
+                let under = world.raycast(top, top - Vec3::Y * 100.0).map_or(f32::NAN, |(f, _)| 50.0 - 100.0 * f);
+                let off = p.pos.y - HALF - RADIUS - under;
+                if frame > 60 {
+                    worst = (worst.0.min(off), worst.1.max(off));
+                }
+            }
+            assert!(worst.0 > -0.1 && worst.1 < 0.15, "walking {walking}: feet from {} to {} off the floor", worst.0, worst.1);
+            if walking {
+                assert!(p.pos.distance(start) > 50.0, "didn't get anywhere: {}", p.pos);
+            }
+        }
+        }
+    }
 }
