@@ -277,13 +277,18 @@ impl Shape {
     }
 
     /// Only what's on the side of the plane through `at` that `n` points
-    /// away from: triangles across it are cut along it.
+    /// away from: triangles across it are cut along it. (Those lying in it
+    /// are kept if they face the way `n` points: so of two clips either side
+    /// of a plane, one keeps each.)
     pub(crate) fn clip(self, at: Vec3, n: Vec3) -> Shape {
         let m = self.0;
         let mut out = Shape::default();
         for t in m.indices.chunks(3) {
             let pts = [0, 1, 2].map(|k| Vec3::from_array(m.positions[t[k] as usize]));
             let d = pts.map(|p| (p - at).dot(n));
+            if d == [0.0; 3] && Vec3::from_array(m.normals[t[0] as usize]).dot(n) <= 0.0 {
+                continue;
+            }
             let mut poly = Vec::new();
             for k in 0..3 {
                 let j = (k + 1) % 3;
@@ -296,6 +301,11 @@ impl Shape {
             }
             let (normal, color) = (m.normals[t[0] as usize], m.colors[t[0] as usize]);
             for k in 1..poly.len().saturating_sub(1) {
+                // (Not the slivers left where a corner lay all but on the
+                // plane: facing any way, they'd lie over what's beside them.)
+                if (poly[k] - poly[0]).cross(poly[k + 1] - poly[0]).length_squared() < 1e-12 {
+                    continue;
+                }
                 let base = out.0.positions.len() as u32;
                 for p in [poly[0], poly[k], poly[k + 1]] {
                     out.0.positions.push(p.to_array());
@@ -398,6 +408,28 @@ impl Shape {
             out.push((piece, (lo + hi) * 0.5, (hi - lo) * 0.5));
         }
         out
+    }
+
+    /// The same, moved by `by`.
+    pub(crate) fn moved(mut self, by: Vec3) -> Shape {
+        for p in &mut self.0.positions {
+            *p = (Vec3::from_array(*p) + by).to_array();
+        }
+        self
+    }
+
+    /// Nothing to it.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.indices.is_empty()
+    }
+
+    /// Its middle and how far it reaches from there along each axis (none:
+    /// it's empty).
+    pub(crate) fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let mut ps = self.0.positions.iter().map(|p| Vec3::from_array(*p));
+        let first = ps.next()?;
+        let (lo, hi) = ps.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        Some(((lo + hi) * 0.5, (hi - lo) * 0.5))
     }
 
     /// Add `other`'s triangles to these.
