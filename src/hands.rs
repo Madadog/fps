@@ -1,10 +1,14 @@
-//! Picking things up by hand (E): a prop light enough to lift, or a turtle
-//! (which pulls into its shell). While it's carried, whatever weapon was in
-//! hand is put away; it's held in front, following the view, turned as it
-//! was picked up, stopping short of walls (and let go of if it's caught
-//! behind something). E puts it down; left click throws it; changing weapon
-//! drops it. E is for picking up before it's for vehicles: aimed at
-//! something to lift, it picks that up, not get in.
+//! Picking things up by hand (E): a prop light enough to lift, a turtle
+//! (which pulls into its shell), or a bomber on the player's side (which
+//! does nothing while carried, its fuse unlit). While it's carried,
+//! whatever weapon was in hand is put away; it's held in front, following
+//! the view (a creature with its model's middle on the crosshair), turned
+//! as it was picked up, stopping short of walls (and let go of if it's
+//! caught behind something). E puts it down (a bomber carries on as
+//! before); left click throws it (a bomber goes off where it lands, or on
+//! whoever it hits); changing weapon drops it. E is for picking up before
+//! it's for vehicles: aimed at something to lift, it picks that up, not
+//! get in.
 
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -99,8 +103,11 @@ fn let_go(hands: &mut Hands, settings: &mut PlayerSettings, props: &mut Props, b
         }
         Some(Lifted::Creature(e)) => {
             if let Ok((_, mut c)) = creatures.get_mut(e) {
+                c.brain.carried = None;
                 c.brain.body.vel = Vec3::ZERO;
                 c.brain.body.launch(vel);
+                // (A bomber thrown goes off where it lands.)
+                c.brain.lobbed = c.brain.species == Species::Bomber && vel.length() > THROW * 0.5;
             }
         }
         None => return,
@@ -111,7 +118,7 @@ fn let_go(hands: &mut Hands, settings: &mut PlayerSettings, props: &mut Props, b
 }
 
 /// What the crosshair's on within reach that could be picked up: a prop
-/// (its body and weight) or a turtle.
+/// (its body and weight), a turtle, or a bomber on the player's side.
 fn within_reach(
     world: &mut CollisionWorld,
     player: &Player,
@@ -126,8 +133,9 @@ fn within_reach(
     let near = wall.map_or(REACH, |w| w.t * REACH);
     let mut boxes = Vec::new();
     for (e, c) in creatures.iter() {
-        if c.brain.alive() && c.brain.species == Species::Turtle {
-            c.brain.hitboxes(Who::Creature(e), &mut boxes);
+        let b = &c.brain;
+        if (b.alive() && b.species == Species::Turtle) || (b.ready() && b.side == Side::Ally) {
+            b.hitboxes(Who::Creature(e), &mut boxes);
         }
     }
     let turtle: Option<(Hitbox, f32)> = first_hit(&boxes, (Side::None, Who::Player), eye, dir, near);
@@ -182,6 +190,7 @@ fn grab(
     }
     let Some((lifted, body, mass)) = within_reach(&mut world, &player, &props, &bodies, &creatures) else { return };
     let name = match lifted {
+        Lifted::Creature(e) if creatures.get(e).is_ok_and(|(_, c)| c.brain.species == Species::Bomber) => "bomber",
         Lifted::Creature(_) => "turtle",
         Lifted::Prop(e) => bodies.get(e).map_or("thing", |p| if p.stuff == crate::physics::Stuff::Crate { "crate" } else { "thing" }),
     };
@@ -204,7 +213,22 @@ fn grab(
         _ => Quat::IDENTITY,
     };
     hands.turn = Quat::from_rotation_y(-player.yaw) * rot;
+    if let Lifted::Creature(e) = lifted
+        && let Ok((_, mut c)) = creatures.get_mut(e)
+    {
+        c.brain.carried = Some(Who::Player);
+    }
     sfx.play(Sound::GravityGrab);
+}
+
+/// Where a creature `size` across that's carried has its model's middle:
+/// on the crosshair, in front, short of any wall in the way.
+fn on_sight(world: &mut CollisionWorld, player: &Player, size: f32) -> Vec3 {
+    let (eye, dir) = player.sight();
+    let eye = if player.third_person { player.eye() } else { eye };
+    let reach = 0.75 + size * 0.5;
+    let room = world.raycast_static(eye, eye + dir * (reach + size * 0.5)).map_or(reach, |(t, _)| (t * (reach + size * 0.5) - size * 0.5).max(0.3));
+    eye + dir * room.min(reach)
 }
 
 /// What's carried follows the view; left click throws it.
@@ -273,11 +297,15 @@ fn carry(
                 }
                 return;
             }
-            let target = hold_point(&mut world, &player, 0.8);
             if let Ok((_, mut c)) = creatures.get_mut(e) {
                 let b = &mut c.brain;
-                // Tucked in its shell while it's carried.
-                b.act = Act::Shell(1.5);
+                // Its model's middle on the crosshair; a turtle tucked in
+                // its shell while it's carried.
+                let target = on_sight(&mut world, &player, b.species.size()) - Vec3::Y * b.species.lift();
+                if b.species == Species::Turtle {
+                    b.act = Act::Shell(1.5);
+                }
+                b.carried = Some(Who::Player);
                 b.body.pos = target;
                 b.body.vel = vel;
                 b.body.yaw = player.yaw + hands.turn.to_euler(EulerRot::YXZ).0;
@@ -307,5 +335,13 @@ mod tests {
         p.pos.z = -1.4;
         let held = hold_point(&mut world, &p, 0.6);
         assert!(held.z > -2.0 + 0.25, "{held}");
+        // A creature carried: its middle on the crosshair, short of the wall.
+        p.pos.z = 3.0;
+        p.pitch = -0.3;
+        let (eye, dir) = p.sight();
+        let on = on_sight(&mut world, &p, 0.8);
+        assert!((on - eye).cross(dir).length() < 1e-3 && (on - eye).dot(dir) > 0.5, "{on}");
+        p.pos.z = -1.2;
+        assert!(on_sight(&mut world, &p, 0.8).z > -2.0 + 0.3);
     }
 }

@@ -18,7 +18,11 @@
 //! they stamp, put their heads down and charge, throwing whoever's in the
 //! way and stunning themselves on any wall they meet instead. Bombers run
 //! straight at what they're after, light their fuse close by and blow up,
-//! as they do when they're killed, each other included. Spitters barely
+//! as they do when they're killed, each other included. A walker with
+//! empty hands, after something it sees out of its reach, now and then
+//! lifts a bomber of its side over its head and lobs it there; thrown (by
+//! a walker or the player), a bomber goes off where it lands or on whoever
+//! it hits. Spitters barely
 //! move: they lob globs in a high arc, over walls under an open sky, that
 //! splash where they land. Hoppers go only in leaps, crouching first, and
 //! come down on what they're after, over a wall if it's near enough.
@@ -707,12 +711,15 @@ pub struct Target {
     /// (wildlife: the others of its kind nearby do too).
     pub species: Option<Species>,
     pub afraid: bool,
+    /// A bomber that may be picked up and thrown: living, not lit, not
+    /// carried or flying.
+    pub ready: bool,
 }
 
 impl Target {
     pub fn player(player: &Player, cell: Option<u32>) -> Target {
         let (pos, head, vel) = (player.pos, player.eye(), player.vel);
-        Target { who: Who::Player, side: Side::Ally, pos, head, vel, cell, species: None, afraid: false }
+        Target { who: Who::Player, side: Side::Ally, pos, head, vel, cell, species: None, afraid: false, ready: false }
     }
 }
 
@@ -798,12 +805,45 @@ pub struct Pilot {
 pub struct Outcome {
     /// Just noticed someone to go after.
     pub spotted: bool,
+    /// A walker lifting a bomber, throwing it (so fast), or dropping it.
+    pub bomb: Option<(Who, Toss)>,
     /// A blow fell just now (whether it hit anyone or not).
     pub swung: bool,
     pub attack: Option<Attack>,
     /// A noise it made.
     pub sound: Option<Sound>,
 }
+
+/// What a walker does with a bomber of its side ([`Brain::bombing`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Toss {
+    Lift,
+    Throw(Vec3),
+    Drop,
+}
+
+/// A walker throwing a bomber: going to it, lifting it over its head,
+/// turning and throwing it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bombing {
+    Fetch,
+    Lift,
+    Throw,
+}
+
+/// Walkers throwing bombers: they do so at what they're after this far off
+/// or more (m), with a bomber of their side this near (m); one time in so
+/// many they think of it (and again so long after: s), and not again for so
+/// long after a throw (s). Lifting it over the head takes so long (s), and
+/// turning to throw it so long, letting go so far through that; it's held so
+/// far over the walker's middle (m), and flies so long a way (s per m, and
+/// at least, at most).
+const BOMB_THROW: (f32, f32) = (5.0, 6.0);
+const BOMB_CHANCE: (f32, f32, f32) = (3.0, 1.5, 8.0);
+const BOMB_LIFT: f32 = 0.6;
+const BOMB_TURN: (f32, f32) = (0.5, 0.3);
+const BOMB_HELD: f32 = 1.15;
+const BOMB_FLIGHT: (f32, f32, f32) = (0.09, 0.6, 1.5);
 
 /// How a driven centipede was being steered ([`Brain::steer`]): forward,
 /// on which face, where the camera looked and which keys were held when it
@@ -1107,6 +1147,15 @@ pub struct Brain {
     noise: f32,
     /// In the gravity gun's hold: it doesn't move itself, or think.
     pub held: bool,
+    /// Carried in someone's hands (the player's, or a walker's over its
+    /// head): it neither thinks nor moves itself. A bomber thrown, flying
+    /// until it lands or hits someone, when it goes off.
+    pub carried: Option<Who>,
+    pub lobbed: bool,
+    /// A walker throwing a bomber: which, at what stage and how long it's
+    /// been at it; until it may think of doing so again.
+    bombing: Option<(Who, Bombing, f32)>,
+    bomb_wait: f32,
     /// Its full health; the damage taken in the last [`BLOW`] seconds (a
     /// shotgun's pellets are one blow) and how long that has left; how
     /// long since something violent hit it (a blast, a rail, a shotgun, a
@@ -1206,6 +1255,10 @@ impl Brain {
             pose: 0.0,
             noise: rand(rng, 2.0, 12.0),
             held: false,
+            carried: None,
+            lobbed: false,
+            bombing: None,
+            bomb_wait: 0.0,
             full: species.health() * toughness.max(0.05),
             recent: (0.0, 0.0),
             violence: 0.0,
@@ -1721,7 +1774,120 @@ impl Brain {
             _ => self.body.pos,
         };
         let (side, head, vel, cell) = (self.side, self.eye(), self.body.vel, self.cell);
-        Target { who, side, pos, head, vel, cell, species: Some(self.species), afraid: self.afraid() }
+        Target { who, side, pos, head, vel, cell, species: Some(self.species), afraid: self.afraid(), ready: self.ready() }
+    }
+
+    /// A bomber that may be picked up and thrown: living, not lit, not
+    /// carried or flying, nor held or lying limp.
+    pub fn ready(&self) -> bool {
+        let lit = matches!(self.act, Act::Fuse(_));
+        self.species == Species::Bomber && self.alive() && !lit && self.carried.is_none() && !self.lobbed && !self.held && !self.limp
+    }
+
+    /// The bomber a walker has in its hands, if it has one.
+    pub fn holding_bomb(&self) -> Option<Who> {
+        self.bombing.filter(|(_, stage, _)| *stage != Bombing::Fetch).map(|(who, ..)| who)
+    }
+
+    /// Where a walker holds a bomber's middle: lifted from in front of it
+    /// to over its head, then thrown forward.
+    pub fn hands_up(&self) -> Vec3 {
+        let (lift, throw) = self.bombing_pose();
+        let lift = lift * lift * (3.0 - 2.0 * lift);
+        let ahead = Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z;
+        let low = self.body.pos + ahead * 0.55 - Vec3::Y * 0.2;
+        let high = self.body.pos + Vec3::Y * BOMB_HELD + ahead * 0.05;
+        low.lerp(high, lift) + ahead * (0.45 * throw) - Vec3::Y * (0.25 * throw)
+    }
+
+    /// A walker throwing a bomber, for its model: how far its arms are up
+    /// (0 to 1), and how far through the throw it is (0 to 1).
+    pub fn bombing_pose(&self) -> (f32, f32) {
+        match self.bombing {
+            Some((_, Bombing::Lift, t)) => ((t / BOMB_LIFT).min(1.0), 0.0),
+            Some((_, Bombing::Throw, t)) => (1.0, (t / BOMB_TURN.0).min(1.0)),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// A walker with empty hands, after something it sees out of its reach,
+    /// with a bomber of its side near it that's ready: on a chance, it goes
+    /// to it, lifts it over its head, turns and throws it to land on what
+    /// it's after. True while it's at it (it does nothing else). It drops it
+    /// if it loses what it's after.
+    fn bombs(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) -> bool {
+        self.bomb_wait -= dt;
+        let pos = self.body.pos;
+        let quarry = quarry.filter(|_| self.sees && self.weapon == Weapon::Empty);
+        if let Some((who, stage, t)) = self.bombing {
+            let bomber = s.find(who);
+            let (Some(q), Some(bomber)) = (quarry, bomber) else {
+                // (Lost what it was after, or the bomber's gone.)
+                if stage != Bombing::Fetch {
+                    out.bomb = Some((who, Toss::Drop));
+                }
+                self.bombing = None;
+                return false;
+            };
+            let face = |b: &mut Brain| {
+                let d = q.pos - b.body.pos;
+                b.body.yaw = (-d.x).atan2(-d.z);
+            };
+            let t = t + dt;
+            match stage {
+                Bombing::Fetch => {
+                    if !bomber.ready {
+                        self.bombing = None;
+                        return false;
+                    }
+                    if Vec2::new(bomber.pos.x - pos.x, bomber.pos.z - pos.z).length() < 1.2 {
+                        self.bombing = Some((who, Bombing::Lift, 0.0));
+                        out.bomb = Some((who, Toss::Lift));
+                        self.go(s.world, None, 0.0, dt);
+                    } else {
+                        self.bombing = Some((who, Bombing::Fetch, t));
+                        self.go(s.world, Some(bomber.pos), cfg.speed(Species::Walker), dt);
+                    }
+                }
+                Bombing::Lift => {
+                    self.bombing = Some((who, if t >= BOMB_LIFT { Bombing::Throw } else { Bombing::Lift }, if t >= BOMB_LIFT { 0.0 } else { t }));
+                    self.go(s.world, None, 0.0, dt);
+                }
+                Bombing::Throw => {
+                    face(self);
+                    self.go(s.world, None, 0.0, dt);
+                    if t >= BOMB_TURN.1 {
+                        // Lobbed to come down on it.
+                        let from = self.hands_up();
+                        let flat = Vec2::new(q.pos.x - from.x, q.pos.z - from.z).length();
+                        let time = (flat * BOMB_FLIGHT.0).clamp(BOMB_FLIGHT.1, BOMB_FLIGHT.2);
+                        out.bomb = Some((who, Toss::Throw(lob(from, q.pos, player::GRAVITY, time))));
+                        out.swung = true;
+                        self.bombing = None;
+                        self.bomb_wait = BOMB_CHANCE.2;
+                    } else {
+                        self.bombing = Some((who, Bombing::Throw, t));
+                    }
+                }
+            }
+            return true;
+        }
+        // Thinking of it: one of its side's bombers near, what it's after
+        // out of its reach.
+        let Some(q) = quarry.filter(|q| Vec2::new(q.pos.x - pos.x, q.pos.z - pos.z).length() > BOMB_THROW.0) else { return false };
+        if self.bomb_wait > 0.0 {
+            return false;
+        }
+        let side = self.side;
+        let mine = s.targets.iter().filter(|t| t.ready && t.side == side && t.pos.distance(pos) < BOMB_THROW.1);
+        let Some(bomber) = mine.min_by(|a, b| a.pos.distance(pos).total_cmp(&b.pos.distance(pos))).copied() else { return false };
+        self.bomb_wait = BOMB_CHANCE.1;
+        let _ = q;
+        if rand(rng, 0.0, BOMB_CHANCE.0) >= 1.0 {
+            return false;
+        }
+        self.bombing = Some((bomber.who, Bombing::Fetch, 0.0));
+        self.bombs(s, cfg, rng, quarry, 0.0, out)
     }
 
     /// What of it can be hit.
@@ -1893,6 +2059,10 @@ impl Brain {
             self.blow = None;
         }
         self.focus = quarry.map(|q| q.head);
+        if self.species == Species::Walker && self.bombs(s, cfg, rng, quarry, dt, &mut out) {
+            self.fallen(s);
+            return out;
+        }
         match self.species {
             Species::Brute => self.think_brute(s, cfg, rng, quarry, dt, &mut out),
             Species::Bomber => self.think_bomber(s, cfg, rng, quarry, dt, &mut out),
@@ -2199,7 +2369,7 @@ impl Brain {
         // Where the crosshair points, a little short of the surface.
         let from = self.eye();
         let at = c.aim - (c.aim - from).normalize_or_zero() * 0.1;
-        let q = Target { who: Who::Player, side: Side::None, pos: at, head: at, vel: Vec3::ZERO, cell: None, species: None, afraid: false };
+        let q = Target { who: Who::Player, side: Side::None, pos: at, head: at, vel: Vec3::ZERO, cell: None, species: None, afraid: false, ready: false };
         match self.species {
             Species::Bomber => {
                 self.act = Act::Fuse(FUSE.1);
@@ -2822,6 +2992,23 @@ impl Brain {
     fn think_bomber(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
         let speed = cfg.speed(Species::Bomber);
         let pos = self.body.pos;
+        // Thrown: flying until it lands, or hits someone, and goes off.
+        if self.lobbed {
+            self.body.vel.y -= player::GRAVITY * dt;
+            let next = pos + self.body.vel * dt;
+            // (Its foot as far below its middle as a creature's own.)
+            let landed = s.world.ray(pos, next - Vec3::Y * (HALF + RADIUS)).is_some();
+            let side = self.side;
+            let hit = s.targets.iter().any(|t| t.side != side && t.pos.distance(next) < 1.1);
+            if landed || hit {
+                self.die(0.12);
+                self.burst = true;
+                out.attack = Some(Attack::Burst);
+            } else {
+                self.body.pos = next;
+            }
+            return;
+        }
         if let Act::Fuse(left) = self.act {
             self.go(s.world, quarry.map(|q| q.pos), speed * 0.6, dt);
             if left > dt {
@@ -3947,6 +4134,7 @@ fn think(
     senses.watch = Some((eye, dir, (player_settings.fov.to_radians() * 0.68).cos()));
     let living = creatures.iter().filter(|(_, c, _)| c.brain.alive());
     senses.targets.extend(living.map(|(e, c, _)| c.brain.target(Who::Creature(e))));
+    let mut tosses: Vec<(Entity, Who, Toss)> = Vec::new();
     for (entity, mut c, mut tf) in &mut creatures {
         senses.me = Some(Who::Creature(entity));
         if c.brain.weapon == Weapon::Energy {
@@ -3955,7 +4143,7 @@ fn think(
         c.saved += dt;
         let piloted = possession.creature == Some(entity);
         // (The gravity gun moves what it holds.)
-        if (c.brain.held || c.brain.limp) && c.brain.alive() && !piloted {
+        if (c.brain.held || c.brain.limp || c.brain.carried.is_some()) && c.brain.alive() && !piloted {
             (c.saved, c.far, c.thought) = (0.0, false, true);
             // (A hit's flash still fades.)
             c.brain.hurt = (c.brain.hurt - dt).max(0.0);
@@ -3995,6 +4183,9 @@ fn think(
                 }
                 attacks.0.push((entity, c.brain.side, attack));
             }
+            if let Some((bomber, toss)) = out.bomb {
+                tosses.push((entity, bomber, toss));
+            }
             // (A blow that hit nothing swings all the same.)
             if out.swung {
                 c.swing = 0.35;
@@ -4021,9 +4212,50 @@ fn think(
         tf.translation = pos;
     }
 
+    // Bombers lifted, thrown and dropped by walkers; those carried kept
+    // over their heads (dropped if their walker's no longer at it).
+    for (walker, bomber, toss) in tosses {
+        let Who::Creature(b) = bomber else { continue };
+        let taken = creatures.get(b).is_ok_and(|(_, c, _)| c.brain.ready());
+        let Ok((_, mut c, _)) = creatures.get_mut(b) else { continue };
+        let brain = &mut c.brain;
+        match toss {
+            Toss::Lift if taken => brain.carried = Some(Who::Creature(walker)),
+            Toss::Lift => {
+                if let Ok((_, mut w, _)) = creatures.get_mut(walker) {
+                    w.brain.bombing = None;
+                }
+            }
+            Toss::Throw(vel) if brain.carried == Some(Who::Creature(walker)) => {
+                (brain.carried, brain.lobbed, brain.body.vel) = (None, true, vel);
+            }
+            Toss::Drop if brain.carried == Some(Who::Creature(walker)) => (brain.carried, brain.body.vel) = (None, Vec3::ZERO),
+            _ => {}
+        }
+    }
+    let carriers: Vec<(Entity, Option<Vec3>)> = creatures
+        .iter()
+        .filter_map(|(e, c, _)| match c.brain.carried {
+            Some(Who::Creature(w)) => {
+                let held = creatures.get(w).ok().filter(|(_, wc, _)| wc.brain.alive() && !wc.brain.limp && wc.brain.holding_bomb() == Some(Who::Creature(e)));
+                Some((e, held.map(|(_, wc, _)| wc.brain.hands_up() - Vec3::Y * Species::Bomber.lift())))
+            }
+            _ => None,
+        })
+        .collect();
+    for (e, at) in carriers {
+        if let Ok((_, mut c, mut tf)) = creatures.get_mut(e) {
+            match at {
+                Some(at) => (c.brain.body.pos, c.brain.body.vel) = (at, Vec3::ZERO),
+                None => c.brain.carried = None,
+            }
+            tf.translation = c.brain.body.pos;
+        }
+    }
+
     // Keep creatures from piling into each other or the player.
     let bodies: Vec<(Entity, Vec3)> =
-        creatures.iter().filter(|(_, c, _)| c.brain.alive() && !c.brain.limp).map(|(id, c, _)| (id, c.brain.body.pos)).collect();
+        creatures.iter().filter(|(_, c, _)| c.brain.alive() && !c.brain.limp && c.brain.carried.is_none()).map(|(id, c, _)| (id, c.brain.body.pos)).collect();
     let moves = keep_apart(&bodies.iter().map(|b| b.1).collect::<Vec<_>>(), player.pos);
     for ((id, _), m) in bodies.iter().zip(moves) {
         if m != Vec3::ZERO
@@ -4755,7 +4987,7 @@ mod tests {
         let p = standing(current, cell);
         let who = Who::Creature(Entity::from_raw_u32(id).unwrap());
         let (pos, head) = (p.pos, p.eye());
-        Target { who, side, pos, head, vel: Vec3::ZERO, cell: Some(cell), species: Some(Species::Walker), afraid: false }
+        Target { who, side, pos, head, vel: Vec3::ZERO, cell: Some(cell), species: Some(Species::Walker), afraid: false, ready: false }
     }
 
     #[test]
@@ -5208,7 +5440,7 @@ mod tests {
     /// One standing at `at` (on the floor) on `side`, to be hit.
     fn someone(at: Vec3, side: Side, id: u32) -> Target {
         let (who, pos) = (Who::Creature(Entity::from_raw_u32(id).unwrap()), Vec3::new(at.x, HALF + RADIUS, at.z));
-        Target { who, side, pos, head: pos + Vec3::Y * 0.6, vel: Vec3::ZERO, cell: None, species: Some(Species::Walker), afraid: false }
+        Target { who, side, pos, head: pos + Vec3::Y * 0.6, vel: Vec3::ZERO, cell: None, species: Some(Species::Walker), afraid: false, ready: false }
     }
 
     #[test]
@@ -5392,7 +5624,7 @@ mod tests {
         let cfg = EnemySettings::default();
         let mut rng = Rng::new(5);
         let player = player_at(Vec3::new(0.0, 0.0, 30.0));
-        let foe = |at: Vec3| Target { who: Who::Creature(Entity::from_raw_u32(7).unwrap()), side: Side::Enemy, pos: at, head: at + Vec3::Y * 0.6, vel: Vec3::ZERO, cell: None, species: Some(Species::Walker), afraid: false };
+        let foe = |at: Vec3| Target { who: Who::Creature(Entity::from_raw_u32(7).unwrap()), side: Side::Enemy, pos: at, head: at + Vec3::Y * 0.6, vel: Vec3::ZERO, cell: None, species: Some(Species::Walker), afraid: false, ready: false };
         // Driven for `seconds`, `first` the first frame and `then` after,
         // with `targets` about: what came of it.
         let mut drive = |b: &mut Brain, first: Pilot, then: Pilot, seconds: f32, targets: &[Target]| {
@@ -6249,6 +6481,7 @@ mod tests {
             cell: None,
             species: None,
             afraid: false,
+            ready: false,
         };
         // On the ceiling, the player right underneath; on the wall, the
         // player a few metres off its foot.
@@ -6479,6 +6712,44 @@ mod tests {
 
     fn brain(app: &App, e: Entity) -> &Brain {
         &app.world().get::<Creature>(e).expect("the creature").brain
+    }
+
+    #[test]
+    fn a_walker_throws_a_bomber_of_its_side_at_what_it_cant_reach() {
+        // A walker with empty hands, a bomber of its side by it, and an enemy
+        // 12 m off (none of them walking): it lifts the bomber over its head
+        // and lobs it, and the bomber goes off by the enemy.
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(0.0, ground, 60.0));
+        for species in [Species::Walker, Species::Bomber] {
+            app.world_mut().resource_mut::<EnemySettings>().speed[species as usize] = 0.0;
+        }
+        let walker = put(&mut app, Species::Walker, Vec3::new(0.0, ground, 0.0));
+        let bomber = put(&mut app, Species::Bomber, Vec3::new(0.9, ground, 0.0));
+        let enemy = put(&mut app, Species::Walker, Vec3::new(12.0, ground, 0.0));
+        app.update();
+        for e in [walker, bomber] {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            c.brain.side = Side::Ally;
+            // (After the enemy, as it would be once it saw it.)
+            if e == walker {
+                c.brain.hunt(Who::Creature(enemy));
+            }
+        }
+        let (mut t, mut lifted, mut went) = (0.0, false, None);
+        while t < 25.0 && went.is_none() {
+            app.update();
+            t += DT;
+            let b = brain(&app, bomber);
+            lifted |= b.carried == Some(Who::Creature(walker)) && b.body.pos.y > ground + 0.8;
+            if !b.alive() {
+                went = Some(b.body.pos);
+            }
+        }
+        let at = went.expect("the bomber never went off");
+        let foe = brain(&app, enemy).body.pos;
+        assert!(lifted, "never lifted over its head");
+        assert!(Vec2::new(at.x - foe.x, at.z - foe.z).length() < 3.0, "went off at {at}, the enemy at {foe}");
     }
 
     #[test]

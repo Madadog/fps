@@ -2475,8 +2475,11 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Trans
     let hunt = rig.hunt;
     let swing = (c.swing / 0.35).clamp(0.0, 1.0);
     // Winding up a blow: arms up over its head, leaning back; then down
-    // they come.
-    let wind = ease_in_out(b.winding());
+    // they come. Lifting a bomber, the same: up, holding it overhead;
+    // throwing it, forward and down.
+    let (lift, throw) = b.bombing_pose();
+    let wind = ease_in_out(b.winding()).max(ease_in_out(lift) * (1.0 - throw));
+    let swing = swing.max(ease_in_out(throw));
     let t = rig.time;
     root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.35 * hurt);
     pose[PELVIS].translation.y += 0.035 * stride * co.abs() - 0.02 * stride;
