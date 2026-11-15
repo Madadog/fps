@@ -2254,13 +2254,17 @@ impl Brain {
     }
 
     /// Something low in its way along `way` within `reach` (a kerb, a low
-    /// wall, a crate), with room above it and overhead to hop over.
+    /// wall, a crate), with room above it and overhead to hop over. Ground
+    /// rising no more steeply than can be walked up (a ramp, a hill, stairs,
+    /// which are ramps underfoot) isn't in the way.
     fn low_ahead(&self, world: &mut CollisionWorld, way: Vec3, reach: f32) -> bool {
         let b = &self.body;
         let feet = b.pos.y - HALF - RADIUS;
         let (shin, knee) = (Vec3::new(b.pos.x, feet + 0.25, b.pos.z), Vec3::new(b.pos.x, feet + 1.15, b.pos.z));
         let head = b.pos + Vec3::Y * (HALF + RADIUS);
-        world.ray(shin, shin + way * reach).is_some() && world.clear(knee, knee + way * (reach + 0.3)) && world.clear(head, head + Vec3::Y * 1.2)
+        // (The side faced, whichever way round the surface is.)
+        let steep = world.ray(shin, shin + way * reach).is_some_and(|hit| hit.normal.y.abs() < player::GROUND_Y);
+        steep && world.clear(knee, knee + way * (reach + 0.3)) && world.clear(head, head + Vec3::Y * 1.2)
     }
 
     /// Across a gap along `way` (going at `speed`, at the top of a drop
@@ -5222,6 +5226,49 @@ mod tests {
         // Over its head: not (no way round, either).
         let (p, furthest) = chase(wall(2.5), Vec3::new(0.0, ground, 0.0), Vec3::new(12.0, ground, 0.0), 5.0);
         assert!(furthest < 3.0, "got over 2.5 m: at {p}");
+    }
+
+    #[test]
+    fn walkers_walk_up_ramps_and_hills_without_jumping() {
+        // Ground rising along x as `height` says, 60 m across, from x = 0
+        // to 30: walking up after the player at the top, it never jumps.
+        let surface = |height: &dyn Fn(f32) -> f32| {
+            let at = |x: f32, z: f32| Vec3::new(x, height(x), z);
+            let mut tris = Vec::new();
+            let xs: Vec<f32> = (-40..=120).map(|k| k as f32 * 0.25).collect();
+            for x in xs.windows(2) {
+                let (a, b, c, d) = (at(x[0], -30.0), at(x[1], -30.0), at(x[1], 30.0), at(x[0], 30.0));
+                tris.extend([[a, c, b], [a, d, c]]);
+            }
+            tris
+        };
+        let ground = HALF + RADIUS;
+        // Ramps of so many degrees from x = 2 to 12, or (none) hills 2.4 m
+        // high, 10 m apart.
+        for (label, degrees) in [("15°", Some(15f32)), ("30°", Some(30.0)), ("45°", Some(45.0)), ("hills", None)] {
+            let height = move |x: f32| match degrees {
+                Some(d) => (x.clamp(2.0, 12.0) - 2.0) * d.to_radians().tan(),
+                None => 1.2 * (1.0 - (x.clamp(0.0, 30.0) * TAU / 10.0).cos()),
+            };
+            let (current, _) = maze_world(false, 2);
+            let mut world = CollisionWorld::new(surface(&height), 2.0);
+            let cfg = EnemySettings { sight: 100.0, ..default() };
+            let mut target = Player::default();
+            target.pos = Vec3::new(28.0, height(28.0) + ground, 0.0);
+            let mut rng = Rng::new(11);
+            let mut brain = Brain::new(Species::Walker, Vec3::new(0.0, height(0.0) + ground, 0.0), 1.0, &mut rng);
+            brain.body.yaw = -FRAC_PI_2;
+            brain.alert(Who::Player);
+            let mut jumps = 0;
+            for _ in 0..(12.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &target, None);
+                brain.think(&mut senses, &cfg, &mut rng, DT);
+                jumps += std::mem::take(&mut brain.jumped) as u32;
+            }
+            let p = brain.body.pos;
+            assert!(p.x > 24.0, "{label}: only got to {p}");
+            assert_eq!(jumps, 0, "{label}: jumped {jumps} times on the way");
+        }
     }
 
     #[test]

@@ -909,9 +909,15 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                     } else {
                         // Follow the slope, and lean into it to keep contact:
                         // the same way and pace across the ground, up or down
-                        // (GROUND_Y already says how steep is too steep).
-                        let rise = -(n.x * horiz.x + n.z * horiz.z) / n.y;
-                        v = horiz + Vec3::Y * rise - n * 2.0;
+                        // (GROUND_Y already says how steep is too steep). At
+                        // the foot of a slope, touching it and the flat
+                        // before it, the one rising most the way it goes: up
+                        // the slope (leaning into the flat there would slide
+                        // it back off the slope's foot when walking slowly).
+                        let rise_on = |n: Vec3| -(n.x * horiz.x + n.z * horiz.z) / n.y;
+                        let level = if world.surf { SURF_GROUND_Y } else { GROUND_Y };
+                        let n = p.contacts.iter().map(|c| c.normal).filter(|m| m.y > level).fold(n, |n, m| if rise_on(m) > rise_on(n) { m } else { n });
+                        v = horiz + Vec3::Y * rise_on(n) - n * 2.0;
                     }
                 } else {
                     v.x = horiz.x;
@@ -1968,6 +1974,32 @@ mod tests {
                 let want = Vec2::new(-yaw.sin(), -yaw.cos());
                 assert!(went.normalize().angle_to(want).abs() < 0.02, "third {third_person} yaw {yaw}: went {went}");
                 assert!(p.grounded && (ground_speed(&p) - settings.walk_speed).abs() < 0.05, "pace {}", ground_speed(&p));
+            }
+        }
+    }
+
+    #[test]
+    fn walking_slowly_onto_a_steep_ramp_climbs_it() {
+        // Flat ground, then a ramp up along +x from x = 2: at a stroll as at
+        // a run, it goes from the flat onto the ramp and up (it used to
+        // stick at the foot of steep ones, the lean into the flat sliding it
+        // back off the slope).
+        for degrees in [25.0f32, 40.0, 50.0, 58.0] {
+            let slope = degrees.to_radians().tan();
+            let at = |x: f32, z: f32| Vec3::new(x, (x.clamp(2.0, 30.0) - 2.0) * slope, z);
+            let quad = |x0: f32, x1: f32| {
+                let (a, b, c, d) = (at(x0, -30.0), at(x1, -30.0), at(x1, 30.0), at(x0, 30.0));
+                [[a, c, b], [a, d, c]]
+            };
+            let mut world = CollisionWorld::new([quad(-20.0, 2.0), quad(2.0, 30.0)].concat(), 2.0);
+            for speed in [1.5f32, 3.0, 5.0] {
+                let settings = PlayerSettings { walk_speed: speed, ..default() };
+                let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS + 0.01, 0.0), yaw: -FRAC_PI_2, heading: -FRAC_PI_2, ..default() };
+                for _ in 0..240 {
+                    step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                }
+                let want = 4.0 * speed - 1.0;
+                assert!(p.grounded && p.pos.x > want.min(25.0), "{degrees}° at {speed} m/s: got to {}", p.pos);
             }
         }
     }
