@@ -39,7 +39,8 @@
 //! seconds whatever, it gets up where the root lies (pushed out to where
 //! it fits; if nowhere, it tries again), facing the way its torso points (a
 //! centipede following on from where its segments lie); the ragdoll's
-//! parts ease over [`RISE`] seconds into its model's, posed as it goes on.
+//! parts ease over [`RISE`] seconds into its model's, posed as it goes on
+//! (knocked or killed meanwhile, it falls from where they are).
 //! Hurt, it flashes as it would standing; a blast or a shot pushes it by
 //! what it does to the creature ([`Ragdolls::shove`]), once, as it would
 //! push it standing. Killed while limp, the ragdoll stays as its corpse, in
@@ -50,6 +51,7 @@
 //! ([`crate::player::Player::limp`]); dead, the body lies on (the view kept
 //! on it) and never gets up.
 
+use bevy::math::Affine3A;
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
 
@@ -295,6 +297,24 @@ impl Ragdolls {
     pub fn root_of(&self, owner: Owner) -> Option<RigidBodyHandle> {
         self.corpses.iter().find(|c| c.owner == Some(owner) && c.rising.is_none()).and_then(|c| c.bodies.first().copied())
     }
+
+    /// A creature torn apart as it gets up: the ragdoll easing into its
+    /// model (`rig`) goes at once, not on into the model's parts as they go.
+    pub fn torn(&mut self, commands: &mut Commands, rig: Entity) {
+        self.unrise(commands, rig);
+    }
+
+    /// The ragdoll still easing into `rig` (getting up), if there's one,
+    /// taken out, its pieces gone (its bodies went as it began to get up),
+    /// the model left as it is.
+    fn unrise(&mut self, commands: &mut Commands, rig: Entity) -> Option<Corpse> {
+        let k = self.corpses.iter().position(|c| c.rig == Some(rig) && c.rising.is_some())?;
+        let c = self.corpses.remove(k);
+        for p in &c.pieces {
+            commands.entity(p.entity).try_despawn();
+        }
+        Some(c)
+    }
 }
 
 pub struct RagdollPlugin;
@@ -308,13 +328,19 @@ impl Plugin for RagdollPlugin {
 }
 
 /// A ragdoll laid down as `lay` says, if there's room for one: else false,
-/// and nothing's made.
+/// and nothing's made. Laid for a model that's getting up (knocked or
+/// killed before its ragdoll's eased into it), it takes that one's place,
+/// from where that one's drawn.
 pub fn lay(commands: &mut Commands, physics: &mut Physics, ragdolls: &mut Ragdolls, gibs: &mut Gibs, lay: Lay) -> bool {
-    let Lay { limbs, mass, vel, push, build, owner, rig, chain, full } = lay;
-    if limbs.is_empty() || ragdolls.count() >= MOST || gibs.budget(limbs.len()) < limbs.len() {
+    let Lay { mut limbs, mass, vel, push, build, owner, rig, chain, full } = lay;
+    let rising = rig.is_some_and(|r| ragdolls.corpses.iter().any(|c| c.rig == Some(r) && c.rising.is_some()));
+    if limbs.is_empty() || ragdolls.count() - rising as usize >= MOST || gibs.budget(limbs.len()) < limbs.len() {
         return false;
     }
     gibs.spend(limbs.len());
+    if let Some(old) = rig.and_then(|r| ragdolls.unrise(commands, r)) {
+        as_drawn(&mut limbs, &old);
+    }
     // Each part's size in the world, and its share of the weight by that.
     let size = |l: &Limb| {
         let (scale, ..) = l.global.to_scale_rotation_translation();
@@ -397,6 +423,40 @@ pub fn lay(commands: &mut Commands, physics: &mut Physics, ragdolls: &mut Ragdol
     };
     ragdolls.corpses.push(Corpse { pieces, bodies: own, masses, full, age: 0.0, life, owner, still: 0.0, rig, rising: None, chain });
     true
+}
+
+/// How far a ragdoll getting up has eased into its model `t` s since it
+/// began (0 to 1).
+fn eased(t: f32) -> f32 {
+    let k = ((t - POSED) / RISE).clamp(0.0, 1.0);
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// A part `k` of the way from `from` to `to`.
+fn between(from: &Transform, to: &Transform, k: f32) -> Transform {
+    let (translation, scale) = (from.translation.lerp(to.translation, k), from.scale.lerp(to.scale, k));
+    Transform { translation, rotation: from.rotation.slerp(to.rotation, k), scale }
+}
+
+/// `limbs` (posed as their model is) moved to where `old`'s pieces are
+/// drawn as it eases into that model: each where its piece is, what's fixed
+/// on one moved with it (eyes, shut or not), the joints with them.
+fn as_drawn(limbs: &mut [Limb], old: &Corpse) {
+    let Some((t, from)) = &old.rising else { return };
+    let k = eased(*t);
+    let mut moved: Vec<Affine3A> = Vec::with_capacity(limbs.len());
+    for (n, l) in limbs.iter_mut().enumerate() {
+        let parent = l.parent.or((n > 0).then_some(0)).and_then(|p| moved.get(p).copied());
+        let piece = old.pieces.iter().zip(from).find(|(p, _)| p.part.is_some() && p.part == l.part);
+        let by = match (l.fixed, parent, piece) {
+            (true, Some(p), _) => p,
+            (_, _, Some((_, from))) => between(from, &l.global.compute_transform(), k).compute_affine() * l.global.affine().inverse(),
+            (_, p, None) => p.unwrap_or(Affine3A::IDENTITY),
+        };
+        l.global = GlobalTransform::from(by * l.global.affine());
+        l.at = by.transform_point3(l.at);
+        moved.push(by);
+    }
 }
 
 /// `push` given to a ragdoll's `bodies` (`masses` heavy): at a point, to
@@ -544,8 +604,7 @@ pub(crate) fn follow(
         // now stands; then the model shown again.
         if let Some((t, from)) = &mut c.rising {
             *t += dt;
-            let k = ((*t - POSED) / RISE).clamp(0.0, 1.0);
-            let k = k * k * (3.0 - 2.0 * k);
+            let k = eased(*t);
             if *t >= POSED + RISE {
                 for p in &c.pieces {
                     commands.entity(p.entity).try_despawn();
@@ -557,12 +616,7 @@ pub(crate) fn follow(
             }
             for (p, from) in c.pieces.iter().zip(from.iter()) {
                 let (Some(to), Ok(mut tf)) = (p.part.and_then(|e| globals.get(e).ok()), transforms.get_mut(p.entity)) else { continue };
-                let to = to.compute_transform();
-                *tf = Transform {
-                    translation: from.translation.lerp(to.translation, k),
-                    rotation: from.rotation.slerp(to.rotation, k),
-                    scale: from.scale.lerp(to.scale, k),
-                };
+                *tf = between(from, &to.compute_transform(), k);
             }
             return true;
         }

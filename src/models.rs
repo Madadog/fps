@@ -2651,7 +2651,7 @@ pub(crate) fn animate_creatures(
                 let (mass, push, full) = (crate::gravity::weight(b.species), landed.map(|l| l.push), b.full);
                 limbs_of(rig, b, &assets, &looks, &parts, true).is_some_and(|limbs| {
                     let build = crate::ragdoll::Build::Jointed;
-                    let lay = crate::ragdoll::Lay { limbs, mass, vel: before, push, build, owner: None, rig: None, chain: false, full };
+                    let lay = crate::ragdoll::Lay { limbs, mass, vel: before, push, build, owner: None, rig: Some(rig.root), chain: false, full };
                     crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay)
                 })
             };
@@ -2660,6 +2660,7 @@ pub(crate) fn animate_creatures(
             }
             if !rig.torn {
                 rig.torn = true;
+                ragdolls.torn(&mut commands, rig.root);
                 let centre = b.body.pos + Vec3::Y * (b.species.size() * 0.4 + b.species.lift());
                 let hard = if b.species == Species::Bomber { 2.0 } else { 1.0 };
                 // (Its largest part, for some, in pieces; a statue's all; as

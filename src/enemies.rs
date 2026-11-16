@@ -7556,6 +7556,63 @@ mod tests {
     }
 
     #[test]
+    fn knocked_or_killed_as_it_gets_up_a_walker_falls_from_there() {
+        // Up from lying limp, its ragdoll halfway eased into its model, then
+        // knocked again (or killed): one ragdoll, laid from where the old one
+        // was drawn; and once the old one would have eased into the model,
+        // still the one, the model still hidden.
+        use crate::ragdoll::{LIMP, RISE, Ragdolls};
+        for how in ["knocked", "killed"] {
+            let ground = HALF + RADIUS;
+            let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+            let e = still_walker(&mut app);
+            app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+            app.update();
+            assert!(brain(&app, e).limp, "{how}: didn't go limp");
+            let mut t = 0.0;
+            while brain(&app, e).limp {
+                app.update();
+                t += DT;
+                assert!(t < LIMP + 1.0, "{how}: never got up");
+            }
+            for _ in 0..(RISE * 0.6 / DT) as usize {
+                app.update();
+            }
+            // (Each piece's mesh's middle: a corpse's eyes are shut about it.)
+            let at = |app: &App| -> (Vec<Entity>, Vec<(Transform, Vec3)>) {
+                let pieces = app.world().resource::<Ragdolls>().pieces();
+                let middle = |p: Entity| app.world().get::<bevy::camera::primitives::Aabb>(p).map_or(Vec3::ZERO, |a| Vec3::from(a.center));
+                let at = pieces.iter().map(|p| (app.world().get::<Transform>(*p).copied().unwrap_or_default(), middle(*p))).collect();
+                (pieces, at)
+            };
+            assert_eq!(app.world().resource::<Ragdolls>().count(), 1, "{how}: not getting up");
+            match how {
+                "knocked" => app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true,
+                _ => {
+                    let full = brain(&app, e).full;
+                    app.world_mut().get_mut::<Creature>(e).unwrap().brain.wound(0, full, Who::Player);
+                }
+            }
+            // (A frame's easing between: as far as it goes in a frame.)
+            let (old, rising) = at(&app);
+            app.update();
+            assert_eq!(app.world().resource::<Ragdolls>().count(), 1, "{how}: two ragdolls");
+            let (new, laid) = at(&app);
+            assert!(new.iter().all(|p| !old.contains(p)), "{how}: not laid again");
+            assert_eq!(laid.len(), rising.len(), "{how}: pieces");
+            let far = rising.iter().zip(&laid).map(|((a, m), (b, _))| a.transform_point(*m).distance(b.transform_point(*m))).fold(0.0, f32::max);
+            assert!(far < 0.1, "{how}: laid {far:.2} m from where it was drawn");
+            for _ in 0..(RISE / DT) as usize + 10 {
+                app.update();
+            }
+            assert_eq!(app.world().resource::<Ragdolls>().count(), 1, "{how}: the ragdoll's gone");
+            assert_eq!(app.world().resource::<Ragdolls>().pieces().len(), laid.len(), "{how}: pieces");
+            let mut roots = app.world_mut().query_filtered::<&Visibility, With<models::RigRoot>>();
+            assert!(roots.iter(app.world()).all(|v| *v == Visibility::Hidden), "{how}: the model's shown");
+        }
+    }
+
+    #[test]
     fn a_knocked_centipede_gets_up_where_its_segments_lie() {
         let ground = HALF + RADIUS;
         let mut app = ragdoll_app(Vec3::new(20.0, ground, 0.0));
