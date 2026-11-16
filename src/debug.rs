@@ -44,7 +44,8 @@
 //!   handling), time (of day, hours), day (minutes a day takes: the time
 //!   goes round), ammo
 //!   (0: unlimited; N: that many of everything), pickups (how many boxes lie
-//!   about), gears (manual: Z and X change gear), ahead
+//!   about), gears (manual: Z and X change gear), indicators (1: they
+//!   flash by themselves while turning slowly; off by default), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), walking ones on the ground
 //!   there as it'd be walked to from the player's feet (up rises, down
@@ -786,6 +787,9 @@ fn apply_preset(
     }
     if shot.get("gears") == Some("manual") {
         player_settings.manual_gears = true;
+    }
+    if let Some(n) = shot.num("indicators") {
+        player_settings.auto_indicators = n != 0.0;
     }
     match shot.get("side") {
         Some("ally") => spawn.side = Side::Ally,

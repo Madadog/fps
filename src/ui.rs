@@ -1595,6 +1595,10 @@ fn vehicles_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         ui.label("Steer themselves the way the camera looks (no A/D)");
     });
     ui.horizontal(|ui| {
+        switch(ui, &mut p.auto_indicators);
+        ui.label("Indicators flash by themselves while turning slowly");
+    });
+    ui.horizontal(|ui| {
         switch(ui, &mut p.sticky_wheels);
         ui.label("Wheels pull towards the surface they're on (up walls)");
     });

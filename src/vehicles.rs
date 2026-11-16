@@ -77,7 +77,8 @@
 //! has the rest of a car's: brake lamps (and a high one in the rear
 //! window) lit while it brakes, reversing lamps while it backs up,
 //! indicators that flash by themselves while the steering's held over at
-//! low speed (their relay ticking for the driver), a dashboard that lights
+//! low speed, if the settings say so (their relay ticking for the driver;
+//! off by default), a dashboard that lights
 //! up with someone in it (its dials, its screen, and tell-tales for the
 //! lights, the indicators, the handbrake and a beaten engine), and a light
 //! in the roof that's on while a door's open. J sounds the horn of anything on wheels: wildlife in
@@ -558,6 +559,9 @@ pub struct Controls {
     /// push off it (the setting: every vehicle, driven or not), this many
     /// times as hard as [`STICK`] says (0: they don't).
     pub stick: f32,
+    /// Its indicators flash by themselves while the steering's held over
+    /// at low speed (the setting; off, they don't: [`Ride::indicate`]).
+    pub indicate: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2025,9 +2029,10 @@ impl Ride {
 
     /// Its indicators, for `dt`: the steering held well over for a moment
     /// while it's going slowly starts them flashing that way; let go for a
-    /// moment, they stop. (Only if its model has them.)
+    /// moment, they stop. (Only if its model has them, and the settings
+    /// have them flash by themselves: [`Controls::indicate`].)
     fn indicate(&mut self, dt: f32) {
-        let turns = self.pieces.iter().any(|p| matches!(p.role, Role::Lamp(Lamp::Turn(_))));
+        let turns = self.controls.indicate && self.pieces.iter().any(|p| matches!(p.role, Role::Lamp(Lamp::Turn(_))));
         let steer = self.controls.steer;
         let asked = self.driven && turns && steer.abs() > INDICATE.0 && self.v.vel.length() < INDICATE.2;
         self.blink += dt;
@@ -2688,6 +2693,7 @@ fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, settings: &PlayerSettings) 
         manual: settings.manual_gears,
         handling: settings.handling,
         stick: stick(settings),
+        indicate: settings.auto_indicators,
     }
 }
 
@@ -5014,6 +5020,7 @@ mod tests {
         manual: false,
         handling: Handling::DEFAULT,
         stick: 0.0,
+        indicate: false,
     };
     const BRAKE: Controls = Controls { throttle: -1.0, ..AHEAD };
     const NOTHING: Controls = Controls { throttle: 0.0, ..AHEAD };
@@ -6434,7 +6441,13 @@ mod tests {
         assert!([Head(0), Head(1), Tail].iter().all(|l| all(&w, *l, false)) && beams(&w) == [false, false] && all(&w, Dash, true));
         frame(&mut w, &[KeyCode::KeyO]);
         assert!([Head(0), Head(1), Tail].iter().all(|l| all(&w, *l, true)) && beams(&w) == [true, true]);
-        // The steering held over to the left: after a moment the left
+        // The steering held over: as the settings are at first, the
+        // indicators don't flash by themselves.
+        frames(&mut w, &[KeyCode::KeyA], 90);
+        assert!(w.get::<Ride>(e).unwrap().signal == 0.0 && all(&w, Turn(-1.0), false) && all(&w, Turn(1.0), false));
+        frames(&mut w, &[], (INDICATE_OFF * 60.0) as usize + 2);
+        w.resource_mut::<PlayerSettings>().auto_indicators = true;
+        // Set to: held over to the left, after a moment the left
         // indicators flash, all four together (front, back, side, and the
         // arrow on the dashboard); never the right ones.
         frames(&mut w, &[KeyCode::KeyA], 6);

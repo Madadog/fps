@@ -400,6 +400,9 @@ pub struct PlayerSettings {
     /// turn with them).
     pub handling: vehicles::Handling,
     pub steer_by_camera: bool,
+    /// Vehicles: their indicators flash by themselves while the steering's
+    /// held well over at low speed (off: they don't flash at all).
+    pub auto_indicators: bool,
     /// Vehicles: their wheels pull towards whatever surface they're over,
     /// as well as push off it (hard enough to drive up walls), so many
     /// times as hard as usual.
@@ -518,6 +521,7 @@ impl Default for PlayerSettings {
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,
+            auto_indicators: false,
             sticky_wheels: false,
             sticky_strength: 1.0,
             vehicle_damage: true,
