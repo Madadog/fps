@@ -118,7 +118,7 @@ fn main() {
                 regenerate.before(PlayerSet),
                 global_keys,
                 (track_cell, game_clock).chain().after(PlayerSet),
-                animate_goal,
+                animate_goal.after(PlayerSet),
                 draw_paths,
                 sync_cursor,
                 pause_on_focus_loss,
@@ -851,7 +851,8 @@ impl CurrentWorld {
                     Dim::Three => c,
                 }
             }
-            Level::Procedural(w) => w.nav.nodes[w.goal as usize] + Vec3::Y * 1.3,
+            // (Where a floor moves, on it as it is now.)
+            Level::Procedural(w) => w.floor_at(w.goal) + Vec3::Y * 1.3,
         }
     }
 
@@ -990,7 +991,14 @@ impl CurrentWorld {
     pub fn route_points(&self, path: &[u32]) -> Vec<Vec3> {
         let maze = match &self.level {
             Level::Maze { maze, .. } => maze,
-            Level::Procedural(w) => return w.nav.route_points(path).into_iter().map(|p| p + Vec3::Y * 0.3).collect(),
+            Level::Procedural(w) => {
+                // (Where a floor moves, on it as it is now.)
+                let on = |p: Vec3| match &w.floor {
+                    Some(floor) => Vec3::new(p.x, floor.height_now(Vec2::new(p.x, p.z)), p.z),
+                    None => p,
+                };
+                return w.nav.route_points(path).into_iter().map(|p| on(p) + Vec3::Y * 0.3).collect();
+            }
         };
         let lift = if maze.geo.dim == Dim::Two { Vec3::Y * 0.12 } else { Vec3::ZERO };
         let cells = &maze.geo.cells;
@@ -1110,6 +1118,10 @@ pub struct MazeEntity;
 struct Goal {
     base: Vec3,
 }
+
+/// The goal's beacon, so tall.
+#[derive(Component)]
+struct Beacon(f32);
 
 pub fn random_seed() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1395,6 +1407,7 @@ pub(crate) fn regenerate(
         let height = (current.bounds().1.y - base + 60.0).max(120.0);
         commands.spawn((
             MazeEntity,
+            Beacon(height),
             bevy::light::NotShadowCaster,
             Mesh3d(assets.beacon_mesh.clone()),
             MeshMaterial3d(assets.beacon_material.clone()),
@@ -1522,11 +1535,28 @@ fn game_clock(
     }
 }
 
-fn animate_goal(time: Res<Time>, mut goals: Query<(&Goal, &mut Transform)>) {
+/// The goal bobbing and turning; where a floor moves, the goal and its
+/// beacon riding it.
+#[allow(clippy::type_complexity)]
+fn animate_goal(
+    time: Res<Time>,
+    current: Option<Res<CurrentWorld>>,
+    mut goals: Query<(&mut Goal, &mut Transform), Without<Beacon>>,
+    mut beacons: Query<(&Beacon, &mut Transform), Without<Goal>>,
+) {
     let t = time.elapsed_secs();
-    for (goal, mut tf) in &mut goals {
+    let riding = current.as_ref().filter(|c| c.floor().is_some()).map(|c| c.goal_position());
+    for (mut goal, mut tf) in &mut goals {
+        if let Some(at) = riding {
+            goal.base = at;
+        }
         tf.translation = goal.base + Vec3::Y * (t * 2.0).sin() * 0.15;
         tf.rotation = Quat::from_euler(EulerRot::YXZ, t * 0.9, t * 0.6, 0.0);
+    }
+    if let Some(at) = riding {
+        for (beacon, mut tf) in &mut beacons {
+            tf.translation.y = at.y - 1.3 + beacon.0 / 2.0;
+        }
     }
 }
 

@@ -194,8 +194,12 @@ pub fn generate(s: &WaveSettings, seed: u64) -> Result<World, String> {
 
     // The ways about it: a grid of nodes at its middle height.
     let mut nav = NavGraph::default();
+    // (Well in from the edge: half a spacing, three grid squares, and 4 m
+    // at least, so what's put down about a node isn't off it.)
     let spacing = (extent / 24.0).max(4.0);
-    let m = (extent / spacing).floor() as usize;
+    let margin = (spacing * 0.5).max(3.0 * cell).max(4.0).min(extent * 0.3);
+    let m = ((extent - 2.0 * margin) / spacing).floor().max(1.0) as usize;
+    let spacing = spacing.min((extent - 2.0 * margin) / m as f32);
     let inset = (extent - m as f32 * spacing) * 0.5 + floor.origin.x;
     let mut id = vec![0u32; (m + 1) * (m + 1)];
     for c in 0..=m {
@@ -256,6 +260,26 @@ mod tests {
         let still = generate(&WaveSettings { dynamic: false, ..WaveSettings::default() }, 1).unwrap();
         let f = still.floor.unwrap();
         assert_eq!(f.height(p, 0.0), f.height(p, 37.0));
+    }
+
+    #[test]
+    fn every_node_is_well_inside_the_floor() {
+        // At any size and grid: no node within a few metres of the edge
+        // (three grid squares, at least 4 m, as far as there's room), the
+        // start and goal far apart.
+        for (extent, cell) in [(240.0, 2.0), (20.0, 1.0), (100.0, 8.0), (2000.0, 1.0), (330.0, 3.0), (45.0, 8.0)] {
+            let w = generate(&WaveSettings { extent, cell, ..WaveSettings::default() }, 1).unwrap();
+            let f = w.floor.as_ref().unwrap();
+            let (lo, hi) = (f.origin, f.point(f.size.0 - 1, f.size.1 - 1));
+            // (On a small floor of big squares, as far in as there's room.)
+            let margin = (3.0 * f.cell).max(4.0).min((hi.x - lo.x) * 0.3 - 0.01);
+            for p in &w.nav.nodes {
+                let inside = (p.x - lo.x).min(hi.x - p.x).min(p.z - lo.y).min(hi.y - p.z);
+                assert!(inside >= margin, "{extent} m by {cell} m: a node {inside} m in, at {p}");
+            }
+            let (s, g) = (w.nav.nodes[w.start as usize], w.nav.nodes[w.goal as usize]);
+            assert!(Vec2::new(s.x - g.x, s.z - g.z).length() > (hi.x - lo.x) * 0.4, "{extent}: start {s}, goal {g}");
+        }
     }
 
     #[test]

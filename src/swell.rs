@@ -157,6 +157,32 @@ mod tests {
     }
 
     #[test]
+    fn the_goal_and_the_ways_ride_the_floor() {
+        // Standing on the goal counts in a trough and on a crest, at the
+        // highest waves allowed; the goal (and its marker) and the points
+        // of a way are on the floor as it is.
+        let (w, _) = waves(WaveSettings { amplitude: 10.0, ..default() });
+        let current = CurrentWorld { level: Level::Procedural(Box::new(w)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 };
+        let floor = current.floor().unwrap().clone();
+        let g = current.cell_floor(current.goal());
+        let at = Vec2::new(g.x, g.z);
+        let times: Vec<f32> = (0..400).map(|k| k as f32 * 0.05).collect();
+        let low = times.iter().copied().min_by(|a, b| floor.height(at, *a).total_cmp(&floor.height(at, *b))).unwrap();
+        let high = times.iter().copied().max_by(|a, b| floor.height(at, *a).total_cmp(&floor.height(at, *b))).unwrap();
+        assert!(floor.height(at, high) - floor.height(at, low) > 10.0);
+        for t in [low, high] {
+            floor.set_now(t);
+            let standing = Vec3::new(g.x, floor.height(at, t) + HALF + RADIUS, g.z);
+            assert!(current.at_goal(standing, None), "on the goal at {t} s, the floor {} there, the goal at {}", floor.height(at, t), current.goal_position());
+            assert!((current.goal_position().y - floor.height(at, t) - 1.3).abs() < 1e-3);
+            let path = current.path_to_goal(current.start());
+            for p in current.route_points(&path) {
+                assert!((p.y - floor.height(Vec2::new(p.x, p.z), t) - 0.3).abs() < 1e-3, "a way's point at {p}");
+            }
+        }
+    }
+
+    #[test]
     fn the_floor_holds_still_while_the_game_is_paused() {
         // Its time goes on as the game does: not while paused (K), nor
         // with the floor held still; going, the collision world follows.

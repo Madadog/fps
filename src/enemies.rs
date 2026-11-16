@@ -5272,6 +5272,63 @@ mod tests {
         None
     }
 
+    /// The waves world (its floor running as the test goes) and its
+    /// collision world.
+    fn waves_world(seed: u64, waves: crate::procedural::WaveSettings) -> (CurrentWorld, CollisionWorld) {
+        use crate::procedural::{Kind, ProcSettings};
+        let procedural = ProcSettings { kind: Kind::Waves, waves, ..default() };
+        let settings = MazeSettings { category: crate::Category::Procedural, procedural, seed, ..default() };
+        let mut w = crate::procedural::generate(&settings.procedural, seed).expect("waves");
+        let floor = w.floor.as_ref().map(crate::swell::floor_tris);
+        let world = CollisionWorld::with_floor(std::mem::take(&mut w.collision), Vec::new(), w.cell, floor);
+        (CurrentWorld { level: Level::Procedural(Box::new(w)), settings, generation_ms: 0.0, triangles: 0, vertices: 0 }, world)
+    }
+
+    #[test]
+    fn walkers_go_by_their_routes_over_the_waves() {
+        // A walker after the player far across the waves as they roll (out
+        // of its sight: by the routes from node to node), planning a route
+        // about once a second, as it does anywhere, and getting there; not
+        // planning afresh every few frames, nor stuck, for want of a clear
+        // way to points under the crests.
+        let (current, mut world) = waves_world(3, crate::procedural::WaveSettings { amplitude: 3.0, ..default() });
+        let floor = current.floor().unwrap().clone();
+        let cfg = EnemySettings { sight: 0.3, ..default() };
+        let mut rng = Rng::new(5);
+        let start = current.cell_floor(current.start()) + Vec3::Y * (HALF + RADIUS + 0.05);
+        let mut brain = Brain::new(Species::Walker, start, 1.0, &mut rng);
+        brain.alert(Who::Player);
+        // (Some 55 m off.)
+        let goal = (0..current.cell_count() as u32).min_by(|a, b| {
+            let off = |c: &u32| (current.cell_floor(*c).distance(start + Vec3::new(40.0, 0.0, 40.0)) * 100.0) as i64;
+            off(a).cmp(&off(b))
+        }).unwrap();
+        let (mut t, mut heights, mut plans, mut last) = (0.0, Vec::new(), 0, brain.replan);
+        let mut reached = None;
+        for k in 0..(60.0 / DT) as usize {
+            t += DT;
+            floor.set_now(t);
+            floor.heights(t, &mut heights);
+            world.move_floor(&heights);
+            if k % 240 == 0 {
+                brain.alert(Who::Player);
+            }
+            let player = on_node(&current, goal);
+            let mut senses = Senses::new(&mut world, &current, &player, Some(goal));
+            let outcome = brain.think(&mut senses, &cfg, &mut rng, DT);
+            if brain.replan > last + 0.5 {
+                plans += 1;
+            }
+            last = brain.replan;
+            if melee(&outcome) || brain.body.pos.distance(player.pos) < 2.5 {
+                reached = Some(t);
+                break;
+            }
+        }
+        let took = reached.unwrap_or_else(|| panic!("never got there: at {} after {plans} routes", brain.body.pos));
+        assert!((plans as f32) < took * 1.3 + 2.0, "{plans} routes planned in {took} s");
+    }
+
     #[test]
     fn walkers_go_into_buildings_up_their_stairs_and_out_again() {
         let (current, mut world) = city_world(4);
