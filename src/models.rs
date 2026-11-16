@@ -3245,16 +3245,18 @@ struct GunModel {
     /// Lagging behind the view when turning.
     lag: Vec2,
     last_look: Vec2,
-    /// The bow: how far it was drawn when last it was, and how long ago
-    /// that was (s), for the hand that drew it.
+    /// The bow: how far it was drawn when last it was, how far up to the
+    /// string the hand that drew it had come by then (0 to 1), and how long
+    /// ago that was (s).
     drawn: f32,
+    reached: f32,
     since_draw: f32,
 }
 
 impl GunModel {
     fn new(weapon: Weapon, moving: Entity, third: Entity, loose: Option<Entity>) -> GunModel {
         let (turn, lag) = (Quat::IDENTITY, Vec2::ZERO);
-        GunModel { weapon, moving, third, loose, was_reloading: false, pump: None, turn, bob: 0.0, sway: 0.0, lag, last_look: lag, drawn: 0.0, since_draw: 10.0 }
+        GunModel { weapon, moving, third, loose, was_reloading: false, pump: None, turn, bob: 0.0, sway: 0.0, lag, last_look: lag, drawn: 0.0, reached: 0.0, since_draw: 10.0 }
     }
 }
 
@@ -3508,11 +3510,13 @@ fn animate_gun(
             Weapon::Bow => {
                 hand.left = Some(fist);
                 if bow.draw > 0.0 {
-                    (gun.drawn, gun.since_draw) = (bow.draw, 0.0);
+                    (gun.drawn, gun.reached, gun.since_draw) = (bow.draw, smoothstep(0.0, 0.12, bow.draw), 0.0);
                 } else {
                     gun.since_draw += dt;
                 }
-                let reach = if bow.draw > 0.0 { smoothstep(0.0, 0.12, bow.draw) } else { 1.0 - smoothstep(0.04, 0.2, gun.since_draw) };
+                // (From as far up as it had come: a tap that barely draws
+                // doesn't bring it all the way up to let go.)
+                let reach = gun.reached * (1.0 - smoothstep(0.04, 0.2, gun.since_draw));
                 let nock = tf.transform_point(Vec3::Z * (BOW_STRING + BOW_PULL * gun.drawn));
                 let elbow = Vec3::new(DRAW_ELBOW.x * fov, DRAW_ELBOW.y * fov, DRAW_ELBOW.z);
                 // (From just under the view, on the way to the elbow.)
