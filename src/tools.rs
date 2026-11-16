@@ -275,13 +275,17 @@ fn left_hand(
     // Same size on screen at any field of view, as the right arm is.
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     let place = |p: Vec3| Vec3::new(p.x * fov, p.y * fov, p.z);
-    let at = place(tools.fist + bob);
+    // (Dipped by a landing as what the right hand holds is.)
+    let at = place(tools.fist + bob - Vec3::Y * hand.dip());
     let fist_size = crate::models::FIST * 0.5 * fov;
+    // (What the fist holds is put away while it's off at other work, a
+    // reload, and until it's back: not left hanging where it was.)
+    let here = hand.left_is_at(at);
     hand.left_at(at, fov);
     // The hook, held out of the top of the fist pointing ahead, while it's
     // in hand.
     if let Ok(mut tf) = parts.get_mut(hook) {
-        let held = !blink && matches!(tools.line, Line::Stowed);
+        let held = !blink && matches!(tools.line, Line::Stowed) && here;
         let ahead = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(0.25, 0.15, -1.0).normalize());
         *tf = Transform::from_translation(at + ahead * Vec3::new(0.0, 0.0, -0.03) * fov)
             .with_rotation(ahead)
@@ -291,7 +295,7 @@ fn left_hand(
     // it's aimed, a burst as it goes.
     if let Ok(mut tf) = parts.get_mut(orb) {
         let pulse = 1.0 + 0.18 * (t * 12.0).sin() * tools.glow;
-        let size = if blink { (0.4 + 0.6 * tools.glow) * pulse * 0.6 * fist_size + 2.5 * fist_size * tools.flash.powi(2) } else { 0.0 };
+        let size = if blink && here { (0.4 + 0.6 * tools.glow) * pulse * 0.6 * fist_size + 2.5 * fist_size * tools.flash.powi(2) } else { 0.0 };
         *tf = Transform::from_translation(at + Vec3::new(0.7, 0.5, -0.6) * fist_size).with_scale(Vec3::splat(size.max(1e-4)));
     }
 }
@@ -760,14 +764,24 @@ mod tests {
         // view; lying limp (the view behind the body), not.
         let hook = w.spawn(Transform::default()).id();
         let orb = w.spawn(Transform::default()).id();
-        w.resource_mut::<Tools>().left = Some([hook, orb]);
+        let mut tools = w.resource_mut::<Tools>();
+        (tools.left, tools.fist) = (Some([hook, orb]), FIST_REST);
         w.insert_resource(crate::models::FirstPersonHand::default());
+        // (The fist, and the hook in it: there once the fist's been drawn
+        // where the tool has it, not before, as when it's on its way back
+        // from other work.)
         let shown = |w: &mut World, limp: bool| {
             w.resource_mut::<Player>().limp = limp;
             w.run_system_once(left_hand).unwrap();
-            w.get::<Transform>(hook).unwrap().scale.x > 0.01
+            let before = w.get::<Transform>(hook).unwrap().scale.x > 0.01;
+            let fist = w.resource_mut::<crate::models::FirstPersonHand>().settle_left();
+            w.run_system_once(left_hand).unwrap();
+            w.resource_mut::<crate::models::FirstPersonHand>().settle_left();
+            (fist, before, w.get::<Transform>(hook).unwrap().scale.x > 0.01)
         };
-        assert!(shown(&mut w, false) && !shown(&mut w, true) && shown(&mut w, false));
+        assert_eq!(shown(&mut w, false), (true, false, true));
+        assert_eq!(shown(&mut w, true), (false, false, false));
+        assert_eq!(shown(&mut w, false), (true, false, true));
         // A blink isn't aimed lying limp.
         w.resource_mut::<SpawnSettings>().chosen = Spawnable::Blink;
         w.insert_resource(Effects::default());

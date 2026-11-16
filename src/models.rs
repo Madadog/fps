@@ -109,7 +109,7 @@ impl Plugin for ModelPlugin {
                 Update,
                 (
                     (rig_new_creatures, switch, hold_weapons, animate_creatures).chain(),
-                    (animate_gun, animate_javelin, animate_arm, animate_avatar).chain(),
+                    (sway, animate_gun, animate_javelin, animate_arm, animate_avatar).chain(),
                 )
                     .chain()
                     .in_set(AvatarSet)
@@ -1643,8 +1643,10 @@ pub(crate) fn reload_pose(weapon: Weapon, stage: Stage) -> Reloading {
             out.moving = Some(Transform::from_xyz(0.0, 0.035 * open, 0.03 * open));
             out.dark = (0.1..0.9).contains(&p);
             if (0.14..0.42).contains(&p) {
-                let up = span(p, 0.15, 0.4);
-                (out.loose, out.spent) = (Some(home + Vec3::new(0.08 * up, 0.14 * up, 0.04 * up)), true);
+                // (Flicked up out of the breech and off to the side, falling
+                // out of sight.)
+                let u = ((p - 0.15) / 0.25).clamp(0.0, 1.0);
+                (out.loose, out.spent) = (Some(home + Vec3::new(0.26 * u, 0.5 * u - 1.1 * u * u, 0.05 * u)), true);
             } else if (0.44..0.86).contains(&p) {
                 let at = bring(p, (0.44, 0.72, 0.84), Vec3::new(-0.12, -0.2, 0.06), home + Vec3::new(0.0, 0.07, 0.0));
                 (out.loose, out.hand) = (Some(at), Some(under(at) + Vec3::Y * 0.01));
@@ -3235,23 +3237,40 @@ struct GunModel {
     /// shotgun's pump after it is (s; none: not pumping).
     was_reloading: bool,
     pump: Option<f32>,
+    /// How the shotgun's turned to be loaded just now (eased: onto its
+    /// side, and back upright).
+    turn: Quat,
     bob: f32,
     sway: f32,
     /// Lagging behind the view when turning.
     lag: Vec2,
     last_look: Vec2,
+    /// The bow: how far it was drawn when last it was, and how long ago
+    /// that was (s), for the hand that drew it.
+    drawn: f32,
+    since_draw: f32,
+}
+
+impl GunModel {
+    fn new(weapon: Weapon, moving: Entity, third: Entity, loose: Option<Entity>) -> GunModel {
+        let (turn, lag) = (Quat::IDENTITY, Vec2::ZERO);
+        GunModel { weapon, moving, third, loose, was_reloading: false, pump: None, turn, bob: 0.0, sway: 0.0, lag, last_look: lag, drawn: 0.0, since_draw: 10.0 }
+    }
 }
 
 /// The shotgun's pump after a reload, as `gun` (`shown`, and `reloading`
 /// now) follows it `dt` on: begun as a reload ends, on for [`PUMP`] s. Out
 /// of view (put away, or the view behind) it's forgotten, so a reload
-/// broken off by switching away isn't pumped for on coming back.
-fn pump(gun: &mut GunModel, shown: bool, reloading: bool, dt: f32) {
+/// broken off by switching away isn't pumped for on coming back. Nor is
+/// one cut short by a shot (`fired`, just now), or a pump a shot comes in
+/// the middle of: the shot's own pump follows it.
+fn pump(gun: &mut GunModel, shown: bool, reloading: bool, fired: bool, dt: f32) {
     if !shown {
         (gun.was_reloading, gun.pump) = (false, None);
         return;
     }
     gun.pump = match (gun.was_reloading && !reloading && gun.weapon == Weapon::Shotgun, gun.pump) {
+        _ if fired => None,
         (true, _) => Some(0.0),
         (false, Some(t)) if t + dt < PUMP => Some(t + dt),
         _ => None,
@@ -3300,9 +3319,7 @@ fn spawn_gun(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<En
         if let Some(loose) = loose {
             commands.entity(loose).insert(Transform::from_scale(Vec3::splat(1e-4)));
         }
-        let lag = Vec2::ZERO;
-        let gun = GunModel { weapon, moving, third, loose, was_reloading: false, pump: None, bob: 0.0, sway: 0.0, lag, last_look: lag };
-        commands.entity(root).insert(gun);
+        commands.entity(root).insert(GunModel::new(weapon, moving, third, loose));
     }
     // The flash hangs off the camera rather than the gun: see `animate_gun`.
     let flash = (Mesh3d(assets.star.clone()), MeshMaterial3d(assets.flash.clone()), Visibility::Hidden, ChildOf(*camera));
@@ -3366,13 +3383,20 @@ fn animate_gun(
         light.color = if cold(weapon) { srgb(150, 225, 255) } else { srgb(255, 214, 140) };
         light.intensity = if firing { 60_000.0 * (1.0 - t / 0.06) } else { 0.0 };
     }
-    let dt = time.delta_secs();
+    // (Still while the game's paused, as the body is.)
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    // (A shot this frame: the time since is still nothing.)
+    let fired = t < 1e-6;
+    let look = Vec2::new(player.yaw, player.pitch);
     let mut muzzle = None;
     for (mut gun, mut tf, mut visibility) in &mut guns {
         let shown = first_person && weapon == gun.weapon;
         visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
         if !shown {
-            pump(&mut gun, false, false, dt);
+            // (Put away: at rest, for when it's next out; the view's turns
+            // meanwhile aren't its to lag behind.)
+            pump(&mut gun, false, false, false, dt);
+            (gun.last_look, gun.lag, gun.turn, gun.since_draw) = (look, Vec2::ZERO, Quat::IDENTITY, 10.0);
             continue;
         }
         // Bob while walking, like the sprite.
@@ -3380,7 +3404,6 @@ fn animate_gun(
         gun.bob += dt * speed * 1.3;
         gun.sway += ((player.striding() as u8 as f32) - gun.sway) * (1.0 - (-8.0 * dt).exp());
         // Lag behind turns a little.
-        let look = Vec2::new(player.yaw, player.pitch);
         let turned = (look - gun.last_look).clamp(Vec2::splat(-0.2), Vec2::splat(0.2));
         gun.last_look = look;
         gun.lag = (gun.lag + turned) * (-12.0 * dt).exp();
@@ -3396,7 +3419,8 @@ fn animate_gun(
         let strain = if weapon == Weapon::Gravity && grip.holding() { 0.0015 + 0.004 * grip.strain() } else { 0.0 };
         let shake = Vec3::new((time.elapsed_secs() * 71.0).sin(), (time.elapsed_secs() * 53.0).cos(), 0.0) * strain;
         let at = GUN_AT + bob + shake + Vec3::new(-gun.lag.x * 0.04, -gun.lag.y * 0.04, 0.0) + Vec3::new(0.0, 0.004, 0.028) * kick;
-        let mut at = at - Vec3::Y * (RAISE_DROP * raising(combat.since_switch));
+        // (Coming up after a change; dipped by a landing: see `sway`.)
+        let mut at = at - Vec3::Y * (RAISE_DROP * raising(combat.since_switch) + hand.dip);
         let lag = Quat::from_rotation_y(gun.lag.x * 0.5) * Quat::from_rotation_x(gun.lag.y * 0.4);
         tf.rotation = Quat::from_rotation_y(0.07) * Quat::from_rotation_x(0.04 + 0.32 * kick) * lag;
         match weapon {
@@ -3426,10 +3450,18 @@ fn animate_gun(
         // Where the reload's got to: the whole clip's, or the shotgun's
         // shell, or its pump once the last's in.
         let reloading = arsenal.reloading.zip(weapon.clip());
+        pump(&mut gun, true, reloading.is_some(), fired, dt);
         let stage = stage_of(weapon, arsenal.reloading, gun.pump);
-        pump(&mut gun, true, reloading.is_some(), dt);
         let pose = stage.map_or(Reloading::REST, |s| reload_pose(weapon, s));
-        let turned = Quat::IDENTITY.slerp(pose.turn, if matches!(stage, Some(Stage::Pump(_))) { 1.0 } else { dip });
+        // (The shotgun's rolled onto its side for as long as shells go in,
+        // and back as it's pumped: eased, so a reload cut short by a shot,
+        // or the pump after one shell, brings it round rather than snapping.)
+        let turned = if weapon == Weapon::Shotgun {
+            gun.turn = gun.turn.slerp(pose.turn, 1.0 - (-SIDE_RATE * dt).exp());
+            gun.turn
+        } else {
+            Quat::IDENTITY.slerp(pose.turn, dip)
+        };
         // (Turned about the grip, so the fist stays round it.)
         let pivot = GRIP;
         let about = Transform::from_translation(pivot + pose.shift * first_person_size(weapon)).with_rotation(turned) * Transform::from_translation(-pivot);
@@ -3470,14 +3502,23 @@ fn animate_gun(
                 let side = (elbow - blade * blade.dot(elbow)).normalize_or(Vec3::NEG_Y);
                 hand.toward = Some(blade * CROSS.cos() + side * CROSS.sin());
             }
-            // The bow in the left fist by its middle; the right on the
-            // string, drawn back with it.
+            // The bow in the left fist by its middle; the right comes up
+            // to the string as the draw begins and back with it; let go,
+            // it stays where it loosed a moment, then drops away.
             Weapon::Bow => {
                 hand.left = Some(fist);
-                let nock = tf.transform_point(Vec3::Z * (BOW_STRING + BOW_PULL * bow.draw));
-                hand.right = (bow.draw > 0.02).then(|| fist.with_translation(nock));
+                if bow.draw > 0.0 {
+                    (gun.drawn, gun.since_draw) = (bow.draw, 0.0);
+                } else {
+                    gun.since_draw += dt;
+                }
+                let reach = if bow.draw > 0.0 { smoothstep(0.0, 0.12, bow.draw) } else { 1.0 - smoothstep(0.04, 0.2, gun.since_draw) };
+                let nock = tf.transform_point(Vec3::Z * (BOW_STRING + BOW_PULL * gun.drawn));
                 let elbow = Vec3::new(DRAW_ELBOW.x * fov, DRAW_ELBOW.y * fov, DRAW_ELBOW.z);
-                hand.toward = Some((elbow - nock).normalize_or(Vec3::NEG_Y));
+                // (From just under the view, on the way to the elbow.)
+                let at = nock.lerp(elbow, 0.55).lerp(nock, reach);
+                hand.right = (reach > 0.01).then(|| fist.with_translation(at));
+                hand.toward = Some((elbow - at).normalize_or(Vec3::NEG_Y));
             }
             _ => {}
         }
@@ -3514,8 +3555,10 @@ fn animate_gun(
     }
 }
 
-/// How long the shotgun's pump after a reload takes (s).
+/// How long the shotgun's pump after a reload takes (s), and how quickly
+/// it rolls onto its side to be loaded and back (1/s).
 const PUMP: f32 = 0.35;
+const SIDE_RATE: f32 = 14.0;
 /// How far a weapon's brought up and in, from where it's held (at the
 /// default field of view), to be reloaded.
 const RELOAD_AT: Vec3 = Vec3::new(-0.045, 0.05, 0.015);
@@ -3587,7 +3630,8 @@ fn animate_javelin(
         tf.scale = Vec3::splat(1e-4);
         return;
     }
-    let dt = time.delta_secs();
+    // (Still while the game's paused.)
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     j.time += dt;
     let speed = Vec2::new(player.vel.x, player.vel.z).length();
     j.bob += dt * speed * 1.3;
@@ -3611,7 +3655,7 @@ fn animate_javelin(
         ((quiver.since_throw - 0.12) / 0.2).clamp(0.0, 1.0).powi(2) * 1.6
     };
     let follow = if held { 0.0 } else { (quiver.since_throw / 0.05).min(1.0) };
-    let at = at + Vec3::new(-0.05, 0.03, -0.05) * follow - Vec3::Y * (RAISE_DROP * up);
+    let at = at + Vec3::new(-0.05, 0.03, -0.05) * follow - Vec3::Y * (RAISE_DROP * up + hand.dip);
     // Same size on screen at any field of view.
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
@@ -3636,6 +3680,14 @@ pub(crate) struct FirstPersonHand {
     right: Option<Transform>,
     toward: Option<Vec3>,
     left: Option<Transform>,
+    /// What's in hand has some weight to it ([`sway`]): how far it's
+    /// dipped just now (m, at the default field of view; above where it's
+    /// held, below 0), and how fast that's changing.
+    dip: f32,
+    dip_vel: f32,
+    /// Where the left fist was drawn last frame (none: out of sight): at
+    /// its own work, or on the way there or back.
+    left_drawn: Option<Vec3>,
 }
 
 impl FirstPersonHand {
@@ -3644,17 +3696,95 @@ impl FirstPersonHand {
     pub(crate) fn left_at(&mut self, at: Vec3, fov: f32) {
         self.left = Some(Transform::from_translation(at).with_scale(Vec3::splat(GUN_SCALE * fov)));
     }
+
+    /// How far what's held is dipped just now (see [`sway`]).
+    pub(crate) fn dip(&self) -> f32 {
+        self.dip
+    }
+
+    /// Whether the left fist was drawn at `at` (or as good as) last frame:
+    /// what it holds there is in it, not left behind while it's off at
+    /// other work (reloading) or on its way.
+    pub(crate) fn left_is_at(&self, at: Vec3) -> bool {
+        self.left_drawn.is_some_and(|drawn| drawn.distance(at) < 0.03)
+    }
+
+    /// As [`animate_arm`] leaves it with the left fist already where it's
+    /// wanted: drawn there (or nowhere). Whether it was wanted.
+    #[cfg(test)]
+    pub(crate) fn settle_left(&mut self) -> bool {
+        self.left_drawn = self.left.take().map(|t| t.translation);
+        self.left_drawn.is_some()
+    }
+}
+
+/// What's held in first person on its spring: how fast it bounces (rad/s)
+/// and how much of that's damped (1: none of it's left); how far a landing
+/// dips it, for each m/s it lands at, up to so fast a landing; and, in the
+/// air, how far it floats against the way the body's going for each m/s
+/// (up as it falls, down as it rises), up to so far either way (m).
+const HELD_SPRING: (f32, f32) = (17.0, 0.5);
+const HELD_LANDING: (f32, f32) = (0.055, 14.0);
+const HELD_FLOAT: (f32, f32) = (0.0011, 0.012);
+
+/// What's held in first person has some weight to it: landing dips it (the
+/// harder, the further) and it comes back up on a spring; off the ground it
+/// floats up a little as the body falls, and lags below as it goes up. On
+/// foot only (not in a seat, flying or in the water).
+fn sway(time: Res<Time>, game: Res<GameState>, player: Res<Player>, mut hand: ResMut<FirstPersonHand>) {
+    let dt = if game.playing() { time.delta_secs().min(0.05) } else { 0.0 };
+    if dt <= 0.0 {
+        return;
+    }
+    let afoot = player.mode == MoveMode::Walk && player.seat.is_none() && !player.swimming && !player.limp && !player.dead;
+    let aloft = afoot && !player.grounded && player.hover.is_none() && player.sling.is_none();
+    let rest = if aloft { (player.vel.y * HELD_FLOAT.0).clamp(-HELD_FLOAT.1, HELD_FLOAT.1) } else { 0.0 };
+    if afoot {
+        hand.dip_vel += HELD_LANDING.0 * player.landed.min(HELD_LANDING.1);
+    }
+    let (rate, damping) = HELD_SPRING;
+    let pull = -rate * rate * (hand.dip - rest) - 2.0 * damping * rate * hand.dip_vel;
+    hand.dip_vel += pull * dt;
+    hand.dip += hand.dip_vel * dt;
 }
 
 /// How big a fist is drawn in first person (m across, at the default field
 /// of view).
 pub(crate) const FIST: f32 = 2.0 * 0.065 / HAND_GUN * GUN_SCALE;
 
-/// The fist (on its entity), and the forearm; the left hand's likewise.
+/// The fist (on its entity), and the forearm; the left hand's likewise,
+/// and where that was drawn last (none: out of sight).
 #[derive(Component)]
 struct Arm {
     forearm: Entity,
     left: [Entity; 2],
+    left_last: Option<Transform>,
+}
+
+/// How fast the left hand goes from one job to the next (m/s, as seen at
+/// the default field of view), and how fast it drops out of sight when it
+/// has none.
+const LEFT_SPEED: (f32, f32) = (2.5, 1.2);
+
+/// Where the left fist is drawn this frame, having been at `last` (none:
+/// out of sight) and wanted at `want` now (none: nowhere), moving no more
+/// than the steps `reach` (to a job, and dropping away) allow: it turns up
+/// where it's first wanted (its jobs bring it in from out of sight
+/// themselves), goes from one place to another no faster than a hand does,
+/// and with nothing to do drops away towards `elbow` (out of sight) rather
+/// than vanishing where it was.
+fn left_fist(last: Option<Transform>, want: Option<Transform>, elbow: Vec3, reach: (f32, f32)) -> Option<Transform> {
+    match (last, want) {
+        (None, want) => want,
+        (Some(last), Some(want)) => {
+            let to = want.translation - last.translation;
+            Some(want.with_translation(last.translation + to.clamp_length_max(reach.0)))
+        }
+        (Some(last), None) => {
+            let to = elbow - last.translation;
+            (to.length() > reach.1 + 0.03).then(|| last.with_translation(last.translation + to.normalize_or_zero() * reach.1))
+        }
+    }
 }
 
 /// Where the forearm comes from, below the bottom right of the view (at the
@@ -3677,27 +3807,49 @@ fn spawn_arm(mut commands: Commands, assets: Res<ModelAssets>, camera: Single<En
     let forearm = part(&mut commands, &assets.arm[1]);
     let fist = part(&mut commands, &assets.arm[0]);
     let left = [part(&mut commands, &assets.arm[0]), part(&mut commands, &assets.arm[1])];
-    commands.entity(fist).insert(Arm { forearm, left });
+    commands.entity(fist).insert(Arm { forearm, left, left_last: None });
 }
 
 /// The fist where the weapon's held, and the forearm from the wrist to the
-/// elbow out of sight.
+/// elbow out of sight; the left one where its work is, getting there and
+/// away again as a hand does ([`left_fist`]).
+#[allow(clippy::too_many_arguments)]
 fn animate_arm(
+    time: Res<Time>,
+    game: Res<GameState>,
+    player: Res<Player>,
     settings: Res<PlayerSettings>,
     mut hand: ResMut<FirstPersonHand>,
-    arms: Query<(Entity, &Arm)>,
-    mut parts: Query<&mut Transform>,
+    mut arms: Query<(Entity, &mut Arm)>,
+    mut parts: Query<&mut Transform, Without<Arm>>,
+    mut fists: Query<&mut Transform, With<Arm>>,
 ) {
-    let Ok((fist, arm)) = arms.single() else { return };
+    let Ok((fist, mut arm)) = arms.single_mut() else { return };
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     let toward = hand.toward.take();
-    let hands = [(hand.right.take(), [fist, arm.forearm], ELBOW, toward), (hand.left.take(), arm.left, LEFT_ELBOW, None)];
+    // (With the view behind the body, or sprites for hands, there's none
+    // to see: gone at once, not dropping away over a view it isn't in.)
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    let elbow = Vec3::new(LEFT_ELBOW.x * fov, LEFT_ELBOW.y * fov, LEFT_ELBOW.z);
+    let first_person = game.models && !player.behind() && player.free.is_none();
+    let left = left_fist(arm.left_last.filter(|_| first_person), hand.left.take().filter(|_| first_person), elbow, (LEFT_SPEED.0 * fov * dt, LEFT_SPEED.1 * fov * dt));
+    if arm.left_last != left {
+        arm.left_last = left;
+    }
+    hand.left_drawn = left.map(|t| t.translation);
+    let hands = [(hand.right.take(), [fist, arm.forearm], ELBOW, toward), (left, arm.left, LEFT_ELBOW, None)];
     for (at, [fist, forearm], elbow, toward) in hands {
+        // (The right fist carries the arm; the rest are plain parts.)
+        let mut place = |e: Entity, to: &dyn Fn(&mut Transform)| {
+            if let Ok(mut tf) = parts.get_mut(e) {
+                to(&mut tf);
+            } else if let Ok(mut tf) = fists.get_mut(e) {
+                to(&mut tf);
+            }
+        };
         let Some(at) = at else {
             for e in [fist, forearm] {
-                if let Ok(mut tf) = parts.get_mut(e) {
-                    tf.scale = Vec3::splat(1e-4);
-                }
+                place(e, &|tf| tf.scale = Vec3::splat(1e-4));
             }
             continue;
         };
@@ -3709,15 +3861,13 @@ fn animate_arm(
         };
         // From inside the fist, so the end of the wrist doesn't show.
         let wrist = at.translation + (elbow - at.translation).normalize_or_zero() * (0.03 * at.scale.x);
-        if let Ok(mut tf) = parts.get_mut(fist) {
-            *tf = at;
-        }
-        if let Ok(mut tf) = parts.get_mut(forearm) {
-            let along = elbow - wrist;
+        place(fist, &|tf| *tf = at);
+        let along = elbow - wrist;
+        place(forearm, &|tf| {
             tf.translation = wrist;
             tf.rotation = Quat::from_rotation_arc(Vec3::Z, along.normalize_or(Vec3::Z));
             tf.scale = Vec3::new(WRIST * fov, WRIST * fov, along.length());
-        }
+        });
     }
 }
 
@@ -4815,24 +4965,130 @@ mod tests {
     #[test]
     fn a_shotgun_reload_broken_off_isnt_pumped_for_later() {
         let e = Entity::PLACEHOLDER;
-        let fresh = || GunModel { weapon: Weapon::Shotgun, moving: e, third: e, loose: None, was_reloading: false, pump: None, bob: 0.0, sway: 0.0, lag: Vec2::ZERO, last_look: Vec2::ZERO };
+        let fresh = || GunModel::new(Weapon::Shotgun, e, e, None);
         let dt = 1.0 / 60.0;
         // Reloaded through: pumped as it ends, for a while.
         let mut gun = fresh();
-        pump(&mut gun, true, true, dt);
-        pump(&mut gun, true, false, dt);
+        pump(&mut gun, true, true, false, dt);
+        pump(&mut gun, true, false, false, dt);
         assert_eq!(gun.pump, Some(0.0));
         for _ in 0..(PUMP / dt) as usize + 2 {
-            pump(&mut gun, true, false, dt);
+            pump(&mut gun, true, false, false, dt);
         }
         assert_eq!(gun.pump, None);
         // Switched away mid-reload (it's broken off), and back later: no
         // pump.
         let mut gun = fresh();
-        pump(&mut gun, true, true, dt);
-        pump(&mut gun, false, false, dt);
-        pump(&mut gun, true, false, dt);
+        pump(&mut gun, true, true, false, dt);
+        pump(&mut gun, false, false, false, dt);
+        pump(&mut gun, true, false, false, dt);
         assert_eq!(gun.pump, None);
+        // Cut short by a shot: no pump by hand (the shot's own follows);
+        // nor is one gone on with when a shot comes in the middle of it.
+        let mut gun = fresh();
+        pump(&mut gun, true, true, false, dt);
+        pump(&mut gun, true, false, true, dt);
+        assert_eq!(gun.pump, None);
+        pump(&mut gun, true, false, false, dt);
+        assert_eq!(gun.pump, None);
+        let mut gun = fresh();
+        pump(&mut gun, true, true, false, dt);
+        pump(&mut gun, true, false, false, dt);
+        pump(&mut gun, true, false, false, dt);
+        assert!(gun.pump.is_some());
+        pump(&mut gun, true, false, true, dt);
+        assert_eq!(gun.pump, None);
+    }
+
+    #[test]
+    fn the_left_hand_goes_to_its_work_and_away_without_vanishing() {
+        let at = |x: f32, y: f32| Some(Transform::from_xyz(x, y, -0.2).with_scale(Vec3::splat(0.5)));
+        let elbow = Vec3::new(-0.22, -0.32, -0.12);
+        let reach = (2.5 / 60.0, 1.2 / 60.0);
+        // Out of sight, it turns up where it's first wanted; wanted nearby
+        // next, it's there; with nothing wanted from nowhere, nowhere.
+        assert_eq!(left_fist(None, at(0.0, 0.0), elbow, reach), at(0.0, 0.0));
+        assert_eq!(left_fist(at(0.0, 0.0), at(0.01, 0.0), elbow, reach), at(0.01, 0.0));
+        assert_eq!(left_fist(None, None, elbow, reach), None);
+        // Wanted somewhere else all at once (from a tool's rest to a
+        // magazine, say): it goes there over a few frames, no further than
+        // a hand's reach in each.
+        let (mut fist, mut frames) = (at(0.0, 0.0), 0);
+        while fist != at(0.1, -0.1) {
+            let next = left_fist(fist, at(0.1, -0.1), elbow, reach);
+            let moved = next.unwrap().translation.distance(fist.unwrap().translation);
+            assert!(moved <= reach.0 + 1e-5 && moved > 0.0, "moved {moved}");
+            (fist, frames) = (next, frames + 1);
+            assert!(frames < 10);
+        }
+        assert!(frames >= 3);
+        // No longer wanted: it drops away towards the elbow, a little a
+        // frame, and is gone only once it's there (out of sight).
+        let (mut fist, mut frames) = (at(0.0, 0.0), 0);
+        let mut last = fist.unwrap().translation;
+        while let Some(f) = left_fist(fist, None, elbow, reach) {
+            assert!(f.translation.distance(last) <= reach.1 + 1e-5 && f.translation.distance(elbow) < last.distance(elbow) && f.scale == Vec3::splat(0.5));
+            (fist, last, frames) = (Some(f), f.translation, frames + 1);
+            assert!(frames < 60);
+        }
+        assert!(frames > 8 && last.distance(elbow) < 0.06, "gone after {frames} frames, {} m from the elbow", last.distance(elbow));
+        // Paused (no time's gone by), it stays where it is.
+        assert_eq!(left_fist(at(0.0, 0.0), None, elbow, (0.0, 0.0)), at(0.0, 0.0));
+    }
+
+    #[test]
+    fn what_is_held_dips_as_the_body_lands_and_comes_back() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(FirstPersonHand::default());
+        let mut player = Player::default();
+        player.grounded = true;
+        w.insert_resource(player);
+        // At rest: still.
+        w.run_system_once(sway).unwrap();
+        assert_eq!(w.resource::<FirstPersonHand>().dip(), 0.0);
+        // Falling: floats up a little, no further than its most.
+        {
+            let mut p = w.resource_mut::<Player>();
+            (p.grounded, p.vel) = (false, Vec3::NEG_Y * 30.0);
+        }
+        for _ in 0..60 {
+            w.run_system_once(sway).unwrap();
+        }
+        let up = w.resource::<FirstPersonHand>().dip();
+        assert!(up < -0.005 && up >= -HELD_FLOAT.1 - 1e-4, "{up}");
+        // Landing (off a jump, and hard): dips, the harder the further (but
+        // not out of the view), and is back at rest within the second.
+        let mut deepest = [0.0f32; 2];
+        for (k, landed) in [7.3, 40.0].into_iter().enumerate() {
+            {
+                let mut p = w.resource_mut::<Player>();
+                (p.grounded, p.vel, p.landed) = (true, Vec3::ZERO, landed);
+            }
+            for frame in 0..60 {
+                w.run_system_once(sway).unwrap();
+                w.resource_mut::<Player>().landed = 0.0;
+                let dip = w.resource::<FirstPersonHand>().dip();
+                deepest[k] = deepest[k].max(dip);
+                assert!(frame < 40 || dip.abs() < 0.002, "landing at {landed}: still {dip} out after {frame} frames");
+            }
+        }
+        assert!(deepest[0] > 0.006 && deepest[0] < 0.02 && deepest[1] > deepest[0] * 1.5 && deepest[1] < 0.04, "{deepest:?}");
+        // Not in a seat (the vehicle's bumps aren't landings), nor paused.
+        w.resource_mut::<Player>().seat = Some(crate::vehicles::Vehicle::new(crate::vehicles::Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat());
+        w.resource_mut::<Player>().landed = 12.0;
+        let before = w.resource::<FirstPersonHand>().dip();
+        w.run_system_once(sway).unwrap();
+        assert!((w.resource::<FirstPersonHand>().dip() - before).abs() < 1e-3);
+        w.resource_mut::<Player>().seat = None;
+        w.resource_mut::<GameState>().menu_open = true;
+        let before = w.resource::<FirstPersonHand>().dip();
+        w.run_system_once(sway).unwrap();
+        assert_eq!(w.resource::<FirstPersonHand>().dip(), before);
     }
 
     #[test]

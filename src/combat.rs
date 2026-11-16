@@ -1176,7 +1176,7 @@ fn show_weapon(
     settings: Res<PlayerSettings>,
     player: Res<Player>,
     assets: Option<Res<WeaponAssets>>,
-    arsenal: Res<Arsenal>,
+    (arsenal, hand): (Res<Arsenal>, Res<models::FirstPersonHand>),
     mut sprites: Query<(&mut Held, &mut ImageNode, &mut Node, &mut UiTransform, &mut Visibility)>,
 ) {
     let (Some(assets), Ok((mut held, mut image, mut node, mut turned, mut visibility))) = (assets, sprites.single_mut()) else { return };
@@ -1222,7 +1222,8 @@ fn show_weapon(
     if image.image != *frame {
         image.image = frame.clone();
     }
-    let dt = time.delta_secs();
+    // (Still while the game's paused, as the models are.)
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     held.time += dt;
     let speed = Vec2::new(player.vel.x, player.vel.z).length();
     held.bob += dt * speed * 1.3;
@@ -1235,7 +1236,9 @@ fn show_weapon(
     // Reloading: dipped down and tilted over.
     let dip = arsenal.dip * arsenal.dip * (3.0 - 2.0 * arsenal.dip);
     node.margin.left = Val::Vh(-GUN_SIZE / 2.0 + held.bob.sin() * 1.6 * held.sway + jitter.x + 4.0 * dip);
-    node.bottom = Val::Vh(-(held.bob * 2.0).cos().abs() * 1.2 * held.sway - kick - drop * GUN_SIZE + jitter.y - DIP * dip);
+    // (Dipped by a landing as the models are: see `models::sway`.)
+    let landed = hand.dip() * LANDED;
+    node.bottom = Val::Vh(-(held.bob * 2.0).cos().abs() * 1.2 * held.sway - kick - drop * GUN_SIZE + jitter.y - DIP * dip - landed);
     let tilt = Rot2::radians(0.45 * dip);
     if turned.rotation != tilt {
         turned.rotation = tilt;
@@ -1245,6 +1248,9 @@ fn show_weapon(
 /// How far the weapon sprite dips while reloading (a share of the window's
 /// height, in hundredths).
 const DIP: f32 = 9.0;
+/// How far a landing dips it, for each metre the model in its place would
+/// dip (hundredths of the window's height: the model's 0.17 m from the eye).
+const LANDED: f32 = 320.0;
 
 #[cfg(test)]
 mod tests {
