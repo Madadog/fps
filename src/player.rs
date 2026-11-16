@@ -511,6 +511,15 @@ impl Player {
         self.third_person || self.limp || self.knocked || self.dead || self.rising > 0.0
     }
 
+    /// Going limp, or dying where it stands: whatever it was up to is over
+    /// (a javelin ridden, a dash, the board, the glider, the hook's rope),
+    /// so none of it's there over the body as it lies, nor taken up again
+    /// as it gets up.
+    pub fn collapse(&mut self) {
+        (self.sling, self.rope, self.glider) = (None, None, None);
+        (self.dash, self.riding, self.hover, self.hopping, self.lift) = (0.0, false, None, false, 0.0);
+    }
+
     /// Up again where the ragdoll lay, at `pos`, facing `yaw`.
     pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
         (self.limp, self.knocked, self.rising) = (false, false, crate::ragdoll::RISE + 0.05);
@@ -697,7 +706,8 @@ fn mode_keys(
     }
     // G: the hang glider open, or folded. (Holding something with the
     // gravity gun, G squares it up instead.)
-    let can_glide = settings.glider && player.mode == MoveMode::Walk && player.seat.is_none() && player.sling.is_none();
+    // (Not lying limp, nor dead.)
+    let can_glide = settings.glider && player.mode == MoveMode::Walk && player.seat.is_none() && player.sling.is_none() && !player.limp && !player.dead;
     if keys.just_pressed(KeyCode::KeyG) && can_glide && !player.puppet && player.free.is_none() && !grip.holding() && !player.swimming {
         player.glider = match player.glider {
             Some(_) => None,
@@ -1882,6 +1892,31 @@ mod tests {
             tris.extend([[e, f, g], [e, g, h]]);
         }
         CollisionWorld::new(tris, 2.0)
+    }
+
+    #[test]
+    fn knocked_down_what_it_was_up_to_is_over() {
+        // Riding a javelin, dashing, on the board, under the glider and on
+        // the hook's rope, all at once (as none could be): knocked limp, all
+        // of it's let go of; up again, it just stands there.
+        let mut world = floor_world(None);
+        let settings = PlayerSettings { dash: true, glider: true, surfboard: true, ..default() };
+        let mut p = Player { pos: Vec3::new(0.0, 6.0, 0.0), ..default() };
+        let throw = crate::javelin::Throw { origin: p.pos, vel: Vec3::new(30.0, 5.0, 0.0), gravity: 12.0 };
+        let flight = Flight::new(&mut world, throw, -100.0);
+        p.sling = Some(Sling { flight, s: 3.0, speed: 30.0, accel: 5.0, offset: Vec3::ZERO });
+        (p.dash, p.dash_dir, p.riding, p.hover, p.hopping) = (0.2, Vec3::X, true, Some(0.3), true);
+        p.glider = Some(Glider::new(0.0));
+        p.rope = Some(Rope { anchor: Vec3::new(20.0, 9.0, 0.0), length: 5.0, reel: 14.0, taut: true, pull: Vec3::ZERO, shortest: SHORTEST });
+        (p.knocked, p.limp) = (false, true);
+        p.collapse();
+        assert!(p.sling.is_none() && p.rope.is_none() && p.glider.is_none() && p.dash == 0.0 && !p.riding && p.hover.is_none());
+        // Up where the ragdoll lay: not flung off anywhere.
+        p.get_up(Vec3::new(4.0, HALF + RADIUS, 0.0), 0.3);
+        for _ in 0..30 {
+            step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+        }
+        assert!(p.grounded && p.vel.length() < 0.1 && (p.pos.x - 4.0).abs() < 0.05, "at {} going {}", p.pos, p.vel);
     }
 
     #[test]

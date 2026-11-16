@@ -169,9 +169,11 @@ fn grab(
         return;
     }
     let e = keys.just_pressed(KeyCode::KeyE);
+    // (Lying limp, or dead, the hands hold nothing and take nothing up.)
+    let down = player.limp || player.dead;
     if hands.held.is_some() {
         // Another weapon taken up, or into a vehicle: dropped.
-        if e || settings.weapon != Weapon::Empty || player.seat.is_some() || player.mode == MoveMode::Noclip {
+        if e || settings.weapon != Weapon::Empty || player.seat.is_some() || player.mode == MoveMode::Noclip || down {
             let vel = player.vel;
             let hands = &mut *hands;
             let keep = settings.weapon;
@@ -184,7 +186,7 @@ fn grab(
         }
         return;
     }
-    if player.seat.is_some() || player.mode == MoveMode::Noclip || player.free.is_some() {
+    if player.seat.is_some() || player.mode == MoveMode::Noclip || player.free.is_some() || down {
         return;
     }
     let Some((lifted, body, mass)) = within_reach(&mut world, &player, &props, &bodies, &creatures) else { return };
@@ -315,6 +317,41 @@ fn carry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lying_limp_the_hands_let_go_and_take_nothing_up() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyE);
+        w.insert_resource(keys);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+        let mut player = Player::default();
+        (player.pos, player.mode, player.limp) = (Vec3::new(0.0, 0.85, 3.0), MoveMode::Walk, true);
+        w.insert_resource(player);
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        w.insert_resource(CollisionWorld::new(vec![[at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)]], 2.0));
+        w.insert_resource(Props::default());
+        w.insert_resource(Sfx::default());
+        // Carrying something (the pistol put away for it), knocked limp:
+        // it's let go of, and the pistol's back (to be put away with the
+        // rest: see `crate::models`).
+        let thing = w.spawn_empty().id();
+        w.insert_resource(Hands { held: Some(Lifted::Prop(thing)), stowed: Weapon::Gun, ..default() });
+        w.run_system_once(grab).unwrap();
+        assert!(w.resource::<Hands>().held.is_none() && w.resource::<PlayerSettings>().weapon == Weapon::Gun);
+        // And nothing's offered to pick up, nor E taken for it.
+        w.run_system_once(grab).unwrap();
+        let hands = w.resource::<Hands>();
+        assert!(hands.held.is_none() && hands.offer.is_none() && !hands.took_e);
+        // Dead, likewise.
+        let mut p = w.resource_mut::<Player>();
+        (p.limp, p.dead) = (false, true);
+        w.resource_mut::<Hands>().held = Some(Lifted::Prop(thing));
+        w.run_system_once(grab).unwrap();
+        assert!(w.resource::<Hands>().held.is_none());
+    }
 
     #[test]
     fn carried_things_are_held_in_front_and_short_of_walls() {

@@ -4412,6 +4412,10 @@ fn animate_avatar(
         let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel, push: None, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false, full: settings.health });
         p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
         p.knocked = false;
+        // (Whatever it was riding, or flying under, is let go of.)
+        if p.limp {
+            p.collapse();
+        }
     }
     // (The settings touched only for a change: whatever goes by their
     // being changed would otherwise run every frame.)

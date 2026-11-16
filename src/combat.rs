@@ -1090,6 +1090,8 @@ fn suffer(
     // (Untouchable lying there, and a while after coming back.)
     if game.models && player.seat.is_none() && player.free.is_none() && !player.puppet {
         player.dead = true;
+        // (What it was riding, or flying under, is let go of.)
+        player.collapse();
         combat.grace = combat.died + GRACE;
         return;
     }

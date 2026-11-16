@@ -231,8 +231,9 @@ fn left_hand(
     let Some([hook, orb]) = tools.left else { return };
     let tool = spawn.chosen;
     let blink = tool == Spawnable::Blink;
+    // (Not while the view's behind the body: in third person, or lying limp.)
     let shown = game.models
-        && !player.third_person
+        && !player.behind()
         && player.free.is_none()
         && possession.creature.is_none()
         && settings.weapon != crate::combat::Weapon::Bow
@@ -309,7 +310,7 @@ fn using(tool: Spawnable, (spawn, game, settings, possession): (&SpawnSettings, 
 /// Where the rope leaves the body: the hand, out in front (in first person
 /// the left one, as it's drawn: [`left_hand`]).
 fn hand(player: &Player, tools: &Tools, fov: f32) -> Vec3 {
-    if player.third_person || player.free.is_some() {
+    if player.behind() || player.free.is_some() {
         let right = Quat::from_rotation_y(player.heading) * Vec3::X;
         return player.pos + Vec3::Y * 0.45 + right * 0.25;
     }
@@ -350,8 +351,8 @@ fn grapple(
         return;
     }
     tools.armed |= !held || !on;
-    // (On foot, swimming or flying: not in noclip.)
-    let able = player.mode != MoveMode::Noclip && player.free.is_none() && !player.puppet;
+    // (On foot, swimming or flying: not in noclip, nor lying limp or dead.)
+    let able = player.mode != MoveMode::Noclip && player.free.is_none() && !player.puppet && !player.limp && !player.dead;
     // (Into a vehicle or out of one since it was thrown: it's let go.)
     let seat = driving.vehicle.filter(|_| player.seat.is_some());
     let moved = !matches!(tools.line, Line::Stowed) && tools.towed != seat;
@@ -548,7 +549,8 @@ fn blink(
     }
     let on = using(Spawnable::Blink, (&*spawn, &*game, &*settings, &*possession));
     let held = mouse.pressed(MouseButton::Right);
-    if !on || player.seat.is_some() || player.puppet {
+    // (Not from a seat, nor lying limp or dead.)
+    if !on || player.seat.is_some() || player.puppet || player.limp || player.dead {
         tools.blink = None;
         return;
     }
@@ -593,7 +595,7 @@ fn draw(
         return;
     };
     // (In third person, from the body's left hand.)
-    let from = held.0.filter(|_| player.third_person && player.free.is_none()).unwrap_or_else(|| hand(&player, &tools, settings.fov));
+    let from = held.0.filter(|_| player.behind() && player.free.is_none()).unwrap_or_else(|| hand(&player, &tools, settings.fov));
     let way = (at - from).normalize_or(Vec3::NEG_Z);
     if let Ok(mut tf) = transforms.get_mut(rope) {
         let rotation = Quat::from_rotation_arc(Vec3::Y, way);
@@ -611,7 +613,7 @@ fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Pl
     // to where it landed, fading fast.
     if let Some((from, to, since)) = tools.blinked
         && since < STREAK
-        && (player.third_person || player.free.is_some())
+        && (player.behind() || player.free.is_some())
     {
         let fade = 1.0 - since / STREAK;
         let side = (to - from).cross(Vec3::Y).normalize_or(Vec3::X) * 0.12;
@@ -735,6 +737,46 @@ mod tests {
             let p = w.resource::<Player>();
             assert!(p.rope.is_some() && p.pos.x > 7.0, "{label}: from {start} to {}", p.pos);
         }
+    }
+
+    #[test]
+    fn lying_limp_the_hook_lets_go_and_the_left_hand_is_out_of_view() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Hooked into the wall, then knocked limp: the hook's let go of, the
+        // rope gone, and it isn't thrown again while lying there (nor, the
+        // button still held, on getting up).
+        let mut w = hooking(yard(), Vec3::new(0.0, 1.45, 0.0), MoveMode::Walk);
+        reel(&mut w, 30);
+        assert!(matches!(w.resource::<Tools>().line, Line::In { .. }));
+        w.resource_mut::<Player>().limp = true;
+        w.run_system_once(grapple).unwrap();
+        assert!(matches!(w.resource::<Tools>().line, Line::Stowed) && w.resource::<Player>().rope.is_none());
+        w.run_system_once(grapple).unwrap();
+        assert!(matches!(w.resource::<Tools>().line, Line::Stowed));
+        w.resource_mut::<Player>().limp = false;
+        w.run_system_once(grapple).unwrap();
+        assert!(matches!(w.resource::<Tools>().line, Line::Stowed), "thrown again with the button never let go");
+        // The left hand in first person, with the hook picked: there in
+        // view; lying limp (the view behind the body), not.
+        let hook = w.spawn(Transform::default()).id();
+        let orb = w.spawn(Transform::default()).id();
+        w.resource_mut::<Tools>().left = Some([hook, orb]);
+        w.insert_resource(crate::models::FirstPersonHand::default());
+        let shown = |w: &mut World, limp: bool| {
+            w.resource_mut::<Player>().limp = limp;
+            w.run_system_once(left_hand).unwrap();
+            w.get::<Transform>(hook).unwrap().scale.x > 0.01
+        };
+        assert!(shown(&mut w, false) && !shown(&mut w, true) && shown(&mut w, false));
+        // A blink isn't aimed lying limp.
+        w.resource_mut::<SpawnSettings>().chosen = Spawnable::Blink;
+        w.insert_resource(Effects::default());
+        w.resource_mut::<Player>().limp = true;
+        w.run_system_once(blink).unwrap();
+        assert!(w.resource::<Tools>().blink.is_none());
+        w.resource_mut::<Player>().limp = false;
+        w.run_system_once(blink).unwrap();
+        assert!(w.resource::<Tools>().blink.is_some());
     }
 
     #[test]
