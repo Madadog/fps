@@ -47,7 +47,9 @@
 //!   about), gears (manual: Z and X change gear), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), walking ones on the ground
-//!   there (within 6 m of the player's feet), e.g. walker:5,fly:3,cube:4,
+//!   there as it'd be walked to from the player's feet (up rises, down
+//!   drops, under a roof on the floor, not the roof; with none found, at
+//!   the feet, a creature at the eye), e.g. walker:5,fly:3,cube:4,
 //!   centipede:6:12:ally,walker:9@-2:gun,ghost:10,sedan:7:as=car,
 //!   ball:4@2:wood; any creature by the start of its name, any of the spawn
 //!   menu's shapes (box, ball, capsule, cylinder, cone, ramp, plank, wheel,
@@ -154,6 +156,7 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::transform::TransformSystems;
 use bevy::window::{CursorMoved, ExitCondition, Ime, WindowEvent, WindowFocused, WindowResolution};
 
+use crate::collision::CollisionWorld;
 use crate::combat::{Ammo, Arsenal, Combat, Weapon};
 use crate::props::{self, PhysicsReadout, PropAssets, Props};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, EnemySettings, Side, Species};
@@ -1208,6 +1211,28 @@ fn census(creatures: &Query<&Creature>) -> Vec<String> {
     all
 }
 
+/// The height of the ground at `to` (across) as it'd be walked to from
+/// `from` (a point at the feet): followed along the way in steps, up rises
+/// and down drops of a few metres, never up onto what's overhead (a
+/// ceiling, the storey above). None: no ground anywhere on the way.
+fn ground_toward(world: &mut CollisionWorld, from: Vec3, to: Vec2) -> Option<f32> {
+    // (Each step looks from a metre above where the ground was to 6 m
+    // below it.)
+    const STEP: f32 = 0.5;
+    let start = Vec2::new(from.x, from.z);
+    let steps = ((to - start).length() / STEP).ceil().max(1.0) as usize;
+    let (mut height, mut found) = (from.y, false);
+    for k in 1..=steps {
+        let q = start.lerp(to, k as f32 / steps as f32);
+        let (top, bottom) = (Vec3::new(q.x, height + 1.0, q.y), Vec3::new(q.x, height - 6.0, q.y));
+        if let Some((t, _)) = world.raycast_static(top, bottom) {
+            height = top.y - 7.0 * t;
+            found = true;
+        }
+    }
+    found.then_some(height)
+}
+
 fn look_at(player: &mut Player, target: Vec3) {
     let d = (target - player.eye()).normalize();
     player.yaw = (-d.x).atan2(-d.z);
@@ -1227,7 +1252,7 @@ fn shoot(
     settings: Res<PlayerSettings>,
     creature_assets: Option<Res<CreatureAssets>>,
     (cube_assets, vehicle_assets): (Option<Res<PropAssets>>, Option<Res<VehicleAssets>>),
-    (mut props, mut meshes, mut world): (ResMut<Props>, ResMut<Assets<Mesh>>, ResMut<crate::collision::CollisionWorld>),
+    (mut props, mut meshes, mut world): (ResMut<Props>, ResMut<Assets<Mesh>>, ResMut<CollisionWorld>),
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving): (ResMut<SpawnSettings>, Res<Driving>),
     (creatures, onlookers): (Query<&Creature>, Query<&Onlooker>),
@@ -1254,12 +1279,11 @@ fn shoot(
             let forward = player.look_rotation() * Vec3::NEG_Z;
             let size = shot.num("cube").unwrap_or(1.0);
             let feet = player.pos.y - if player.mode == MoveMode::Walk { HALF + RADIUS } else { 0.0 };
-            // (The ground where each goes, a few metres either way of the
-            // player's feet: on terrain or waves, it's not at their height.)
-            let mut ground = |p: Vec3| {
-                let (top, bottom) = (Vec3::new(p.x, feet + 6.0, p.z), Vec3::new(p.x, feet - 6.0, p.z));
-                world.raycast_static(top, bottom).map_or(feet, |(t, _)| top.y - 12.0 * t)
-            };
+            // (The ground where each goes, as it'd be walked to from the
+            // player's feet: on terrain or waves, not at their height; under
+            // a roof, the floor, not the roof.)
+            let from = Vec3::new(player.pos.x, feet, player.pos.z);
+            let mut ground = |p: Vec3| ground_toward(&mut world, from, Vec2::new(p.x, p.z));
             let mut stacked: Vec<f32> = Vec::new();
             let ahead: Vec<String> = shot.get("ahead").unwrap_or("").split(',').map(str::to_string).collect();
             for (k, item) in ahead.iter().enumerate() {
@@ -1280,7 +1304,7 @@ fn shoot(
                     let below = stacked.iter().filter(|m| **m == metres).count() as f32;
                     stacked.push(metres);
                     if player.mode == MoveMode::Walk {
-                        pos.y = ground(pos) + size * (0.5 + below) + 0.002 * below;
+                        pos.y = ground(pos).unwrap_or(feet) + size * (0.5 + below) + 0.002 * below;
                     } else {
                         pos.y += size * below;
                     }
@@ -1297,7 +1321,7 @@ fn shoot(
                     let (_, half) = shape.form();
                     let up = (0..8).map(|k| (rot * (Vec3::new([-1.0, 1.0][k & 1], [-1.0, 1.0][(k >> 1) & 1], [-1.0, 1.0][k >> 2]) * half)).y).fold(0.0, f32::max);
                     if player.mode == MoveMode::Walk {
-                        pos.y = ground(pos) + up + 0.01;
+                        pos.y = ground(pos).unwrap_or(feet) + up + 0.01;
                     }
                     let e = props::spawn(&mut commands, cube_assets, &mut meshes, &mut props, shape, stuff, pos, rot);
                     name(&mut shot, e);
@@ -1309,7 +1333,7 @@ fn shoot(
                 if let (Some(vehicle), Some(assets)) = (vehicle, &vehicle_assets) {
                     let rest: Vec<&str> = words.collect();
                     let turn = if rest.contains(&"ahead") { 0.0 } else { -std::f32::consts::FRAC_PI_2 };
-                    pos.y = ground(pos);
+                    pos.y = ground(pos).unwrap_or(feet);
                     let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
                     let e = vehicles::spawn(&mut commands, assets, v, &mut rng.0);
                     name(&mut shot, e);
@@ -1321,8 +1345,10 @@ fn shoot(
                     continue;
                 }
                 let species = Species::named(kind).unwrap_or(Species::Walker);
+                // (Those that walk standing on the ground there, if there's
+                // any; else at the eye's height, to drop.)
                 if species != Species::Fly {
-                    pos.y = ground(pos) + player.pos.y - feet;
+                    pos.y = ground(pos).map_or(player.pos.y, |g| g + HALF + RADIUS + 0.02);
                 }
                 let mut brain = Brain::new(species, pos, shot.num("toughness").unwrap_or(1.0), &mut rng.0);
                 for extra in words {
@@ -1461,6 +1487,42 @@ fn saved(_: On<bevy::render::view::screenshot::ScreenshotCaptured>, mut shot: Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ahead_things_go_on_the_floor_they_would_be_walked_to() {
+        // A floor at 0 under a roof at 3 m (and a storey floor at 6 m):
+        // the floor, not the roof, from the floor; the storey's floor from
+        // it. A slope up and one down: the ground there. Nothing: none.
+        let square = |y: f32, lo: f32, hi: f32| {
+            let (a, b, c, d) = (Vec3::new(lo, y, lo), Vec3::new(hi, y, lo), Vec3::new(hi, y, hi), Vec3::new(lo, y, hi));
+            vec![[a, c, b], [a, d, c]]
+        };
+        let mut tris = square(0.0, -20.0, 20.0);
+        // (The roof's underside, facing down, and its top.)
+        tris.extend(square(3.0, -20.0, 20.0).into_iter().map(|[a, b, c]| [a, c, b]));
+        tris.extend(square(6.0, -20.0, 20.0));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let on = |g: Option<f32>, y: f32| g.is_some_and(|g| (g - y).abs() < 1e-3);
+        assert!(on(ground_toward(&mut world, Vec3::ZERO, Vec2::new(6.0, 3.0)), 0.0));
+        assert!(on(ground_toward(&mut world, Vec3::new(0.0, 6.0, 0.0), Vec2::new(6.0, 3.0)), 6.0));
+        // A slope rising 0.4 for each metre along x, from x = 2.
+        let slope = |rise: f32| {
+            let h = |x: f32| (x - 2.0).max(0.0) * rise;
+            let mut tris = Vec::new();
+            for k in 0..20 {
+                let (x0, x1) = (k as f32, k as f32 + 1.0);
+                let (a, b, c, d) = (Vec3::new(x0, h(x0), -5.0), Vec3::new(x1, h(x1), -5.0), Vec3::new(x1, h(x1), 5.0), Vec3::new(x0, h(x0), 5.0));
+                tris.extend([[a, c, b], [a, d, c]]);
+            }
+            CollisionWorld::new(tris, 2.0)
+        };
+        let up = ground_toward(&mut slope(0.4), Vec3::ZERO, Vec2::new(12.0, 0.0)).unwrap();
+        assert!((up - 4.0).abs() < 0.01, "{up}");
+        let down = ground_toward(&mut slope(-0.5), Vec3::ZERO, Vec2::new(12.0, 0.0)).unwrap();
+        assert!((down + 5.0).abs() < 0.01, "{down}");
+        // High over it all (flying, or a camera put up there): none.
+        assert_eq!(ground_toward(&mut world, Vec3::new(0.0, 40.0, 0.0), Vec2::new(6.0, 3.0)), None);
+    }
     use std::f32::consts::FRAC_PI_2;
 
     #[test]
