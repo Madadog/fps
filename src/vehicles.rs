@@ -74,25 +74,29 @@
 //! Their lamps are lit as they're used ([`Signals`]): the lights (and the
 //! beams they cast) while someone's in it, unless O has switched them off;
 //! unlit, a lamp shows its lens, and broken it's dark for good. The sedan
-//! has the rest of a car's: brake lamps (and a high one in the rear
-//! window) lit while it brakes, reversing lamps while it backs up,
-//! indicators that flash by themselves while the steering's held over at
-//! low speed, if the settings say so (their relay ticking for the driver;
-//! off by default), a dashboard that lights
-//! up with someone in it (its dials, its screen, and tell-tales for the
-//! lights, the indicators, the handbrake and a beaten engine), and a light
-//! in the roof that's on while a door's open. J sounds the horn of anything on wheels: wildlife in
-//! earshot takes fright. The sedan's exhaust puffs as it ticks over and
-//! pulls away, and the aerial on its roof whips as it speeds up and slows.
+//! and the jeep have the rest of a car's: brake lamps (the sedan's with a
+//! high one in its rear window) lit while it brakes, reversing lamps while
+//! it backs up, indicators that flash by themselves while the steering's
+//! held over at low speed, if the settings say so (their relay ticking for
+//! the driver; off by default), a dashboard that lights up with someone in
+//! it (its dials, the sedan's screen, and tell-tales for the lights, the
+//! indicators, the handbrake and a beaten engine); the sedan a light in
+//! the roof that's on while a door's open. J sounds the horn of anything
+//! on wheels: wildlife in earshot takes fright. The cars' exhausts puff as
+//! they tick over and pull away, and their aerials (on the sedan's roof,
+//! on a spring at the jeep's back corner) whip as they speed up and slow.
 //!
 //! Their models are built in parts, each turning about its own pivot: the
 //! shell in three zones along it (front, cabin, back; the helicopter's
 //! nose, cabin and tail), the doors (hinged at their front edges, the
 //! windows on them, trimmed inside; the sedan's windows framed, with a
 //! rubber seal, and its mirrors on its front doors), the bonnet (an engine
-//! under it) and the boot lid (a floor under it; the jeep's tailgate, with
-//! the spare), each pane of glass, each lamp, a rim on each wheel, and the
-//! controls.
+//! under it) and the boot lid (a floor under it; the jeep's tailgate,
+//! hinged at its side and swinging out, with the spare on it), each pane
+//! of glass, each lamp, a rim on each wheel, and the controls. The jeep's
+//! open top has a cage over it, from its windscreen's frame (leaning back,
+//! a mirror either side) to the roll bar; its frame, axles, springs and
+//! driveline are seen under it.
 
 use std::f32::consts::{PI, TAU};
 
@@ -176,7 +180,11 @@ impl Kind {
     /// Where its tailpipe ends (in its own frame), if its model has one:
     /// where its exhaust puffs from.
     fn exhaust(self) -> Option<Vec3> {
-        (self == Kind::Sedan).then_some(Vec3::new(0.5, 0.22, 2.37))
+        match self {
+            Kind::Sedan => Some(Vec3::new(0.5, 0.22, 2.37)),
+            Kind::Jeep => Some(Vec3::new(0.3, 0.43, 2.18)),
+            _ => None,
+        }
     }
 
     /// What its lid at the back is called (the front one's a bonnet).
@@ -401,7 +409,7 @@ const JEEP: Spec = Spec {
     // roof does: upside down, it lands on it).
     boxes: &[
         Solid::level(Vec3::new(0.0, 0.98, 0.0), Vec3::new(0.95, 0.42, 2.05)),
-        Solid { at: Vec3::new(0.0, 1.722, -0.171), half: Vec3::new(0.91, 0.322, 0.846), turn: Quat::from_xyzw(-0.024797, 0.0, 0.0, 0.999693) },
+        Solid { at: Vec3::new(0.0, 1.73, -0.0675), half: Vec3::new(0.91, 0.331, 0.7425), turn: Quat::from_xyzw(-0.021036, 0.0, 0.0, 0.999779) },
     ],
     under: &[],
     com: Vec3::new(0.0, 0.7, 0.0),
@@ -1785,10 +1793,11 @@ struct Rim {
     off: bool,
 }
 
-/// How far doors open (radians), lids, and the jeep's tailgate (down flat).
+/// How far doors open (radians), lids, and the jeep's tailgate (swung out
+/// past square to the back).
 const DOOR_OPEN: f32 = 1.2;
 const LID_OPEN: f32 = 1.3;
-const GATE_OPEN: f32 = PI / 2.0;
+const GATE_OPEN: f32 = 1.75;
 /// A loose door or lid: how quickly its swinging dies away (1/s), how much
 /// of it is left banging to a stop, and how hard the wind of its going
 /// pushes it back (per (m/s)²).
@@ -1805,8 +1814,8 @@ fn hinge(role: Role, r: Vec3) -> Option<(Vec3, f32)> {
         Role::Door(side) => Some((Vec3::Y * side, DOOR_OPEN)),
         Role::Bonnet => Some((Vec3::X, LID_OPEN)),
         // (A lid lying behind its hinge lifts at the back; the jeep's
-        // tailgate, standing on its hinge, falls back.)
-        Role::Boot if r.y > r.z.abs() => Some((Vec3::X, GATE_OPEN)),
+        // tailgate, hinged at its side, swings out round it.)
+        Role::Boot if r.x.abs() > r.z.abs() => Some((Vec3::Y * -r.x.signum(), GATE_OPEN)),
         Role::Boot => Some((Vec3::NEG_X, LID_OPEN)),
         _ => None,
     }
@@ -2623,14 +2632,6 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
             Rim { entity, middle, half, harm: 0.0, off: false }
         })
         .collect();
-    if v.kind == Kind::Jeep
-        && let Some(gate) = pieces.iter().find(|p| p.role == Role::Boot)
-    {
-        // The spare on the back, on the tailgate.
-        let tf = Transform::from_translation(Vec3::new(0.0, 1.0, 2.2) - gate.pivot).with_rotation(Quat::from_rotation_y(PI / 2.0));
-        let spare = part(&assets.wheels[k], &assets.base, tf, gate.entity);
-        part(&assets.rims[k], &assets.base, Transform::default(), spare);
-    }
     let rotors = (v.kind == Kind::Helicopter).then(|| {
         let main = part(&assets.rotor, &assets.base, Transform::from_translation(HUB), root);
         let tail = part(&assets.tail, &assets.base, Transform::from_xyz(0.14, 1.85, 5.15), root);
@@ -2641,7 +2642,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
     let (at, down): (&[Vec3], f32) = match v.kind {
         Kind::Motorcycle => (&[Vec3::new(0.0, 1.0, -0.78)], 0.1),
         Kind::Sedan => (&[Vec3::new(-0.61, 0.79, -2.29), Vec3::new(0.61, 0.79, -2.29)], 0.1),
-        Kind::Jeep => (&[Vec3::new(-0.55, 1.02, -2.18), Vec3::new(0.55, 1.02, -2.18)], 0.1),
+        Kind::Jeep => (&[Vec3::new(-0.55, 1.02, -2.12), Vec3::new(0.55, 1.02, -2.12)], 0.1),
         Kind::Helicopter => (&[Vec3::new(0.0, 0.42, -1.58)], 0.7),
     };
     let lamp = SpotLight { intensity: 0.0, range: 50.0, outer_angle: 0.6, inner_angle: 0.35, shadow_maps_enabled: false, ..default() };
@@ -3734,8 +3735,9 @@ fn prism(s: &mut Shape, outline: &[Vec3], back: Vec3, color: Color) {
 /// A wing over a wheel: a panel from `x.0` (its inside) out to `x.1`, from
 /// `z.0` to `z.1` along and from `y.0` up to `y.1`, with an arch cut
 /// through it round the wheel at `hub` (along, up), `r` in radius: no
-/// wider than the panel, nor higher. (Its top and its ends, against the
-/// body, are left open.)
+/// wider than the panel, its top as high as the panel's (the panel's
+/// fanned to it from its top corners: lower, and a gap's left over it).
+/// (Its top and its ends, against the body, are left open.)
 fn wing(s: &mut Shape, x: (f32, f32), z: (f32, f32), y: (f32, f32), hub: (f32, f32), r: f32, color: Color) {
     const STEPS: usize = 8;
     let at = |x: f32, p: Vec2| Vec3::new(x, p.y, p.x);
@@ -3794,6 +3796,48 @@ fn wheel(kind: Kind) -> (Shape, Shape) {
                 let a = TAU * k as f32 / 8.0;
                 let at = |r: f32, da: f32| Vec3::new((h + 0.0005) * side, r * (a + da).cos(), r * (a + da).sin());
                 rim.quad([at(0.08, -0.16), at(0.08, 0.16), at(0.135, 0.13), at(0.135, -0.13)], Vec3::ZERO, c((18, 18, 20)));
+            }
+        }
+        return (tyre, rim);
+    }
+    if kind == Kind::Jeep {
+        // A knobbly tyre: square-shouldered, the blocks of its tread in
+        // two rows round it, each a half step on from the other's. In it a
+        // steel wheel, its middle sunk well in: a cap over the hub, five
+        // nuts round it, a flat ring with holes round it, the rim's flange.
+        let h = w * 0.5;
+        let bore = r * 0.56;
+        let carcass = r - 0.025;
+        let rubber = c((28, 28, 30));
+        let outline = [(-h, bore), (-h, r * 0.8), (-h + 0.02, carcass - 0.012), (-h + 0.035, carcass), (h - 0.035, carcass), (h - 0.02, carcass - 0.012), (h, r * 0.8), (h, bore), (-h, bore)];
+        lathe(&mut tyre, Vec3::ZERO, &outline, 16, |_| rubber);
+        for k in 0..18 {
+            for (row, x) in [(0.0f32, -0.07f32), (0.5, 0.07)] {
+                let turn = Quat::from_rotation_x(TAU * (k as f32 + row) / 18.0);
+                tyre.cuboid(turn * Vec3::new(x, carcass + 0.01, 0.0), Vec3::new(0.06, 0.016, 0.035), turn, rubber);
+            }
+        }
+        tyre.tube(Vec3::X * -0.05, Vec3::X * 0.05, (bore, bore), 16, c((52, 52, 56)));
+        let face = [(h - 0.03, 0.0), (h - 0.03, 0.045), (h - 0.055, 0.06), (h - 0.055, 0.12), (h - 0.025, 0.15), (h - 0.025, 0.2), (h + 0.004, bore - 0.012), (h + 0.004, bore - 0.002), (h - 0.012, bore + 0.003)];
+        let mut outline: Vec<(f32, f32)> = face.iter().map(|&(x, r)| (-x, r)).collect();
+        outline.extend(face.iter().rev());
+        let n = outline.len() - 2;
+        lathe(&mut rim, Vec3::ZERO, &outline, 16, |k| c(if k == 0 || k == n { METAL } else { (104, 106, 108) }));
+        for side in [-1.0f32, 1.0] {
+            for k in 0..5 {
+                let a = TAU * k as f32 / 5.0;
+                let at = |x: f32, r: f32| Vec3::new(x * side, r * a.cos(), r * a.sin());
+                rim.tube(at(h - 0.055, 0.09), at(h - 0.04, 0.09), (0.011, 0.011), 6, c(METAL));
+                // A hole, between two nuts.
+                let (a, hole) = (a + TAU / 10.0, at(h - 0.022, 0.0));
+                let round = |j: usize| {
+                    let t = TAU * j as f32 / 8.0;
+                    hole + Vec3::new(0.0, 0.175 * a.cos() + 0.018 * t.cos(), 0.175 * a.sin() + 0.018 * t.sin())
+                };
+                let middle = hole + Vec3::new(0.0, 0.175 * a.cos(), 0.175 * a.sin());
+                for j in 0..8 {
+                    rim.tri(middle, round(j), round(j + 1), middle - Vec3::X * side, c((18, 18, 20)));
+                }
             }
         }
         return (tyre, rim);
@@ -4584,104 +4628,212 @@ fn sedan_cabin(m: &mut Model, body: &mut Shape, s: &Spec) {
     slab(&mut m.part(Role::Lamp(Lamp::Brake), high)[LAMPS], (-0.12, 0.12), (1.005, 1.042), (1.5, 1.504), c(BRAKE_RED));
 }
 
+/// The jeep's rear arches: how big round they are; how far out the
+/// flares round them reach, and how wide they are.
+const JEEP_ARCH: f32 = 0.52;
+const FLARE: (f32, f32) = (1.06, 0.08);
+/// Its windscreen: where its foot is (up, along: on the cowl), and how
+/// far back it leans for each metre it rises.
+const SCREEN: (f32, f32, f32) = (1.38, -0.86, 0.2034);
+/// Its tailgate's hinge, out from its left edge (it swings out round it).
+const GATE_HINGE: Vec3 = Vec3::new(-0.74, 1.04, 2.09);
+/// The warm light of its dials.
+const DIAL_WARM: (u8, u8, u8) = (255, 236, 196);
+
+/// The point `x` across and `y` up on the jeep's windscreen.
+fn screen(x: f32, y: f32) -> Vec3 {
+    Vec3::new(x, y, SCREEN.1 + (y - SCREEN.0) * SCREEN.2)
+}
+
+/// Which way the jeep's windscreen faces out (ahead, a little up).
+fn screen_out() -> Vec3 {
+    Vec3::new(0.0, SCREEN.2, -1.0).normalize()
+}
+
+/// A flare round a wheel's arch, out from a panel at `x.0` to `x.1`: a
+/// band round the wheel at `hub` (along, up) from `r.0` out to `r.1`, from
+/// where the arch meets the panel's foot at `foot` up over the wheel and
+/// down again. (Its face against the panel is left open; its lip lies as
+/// [`wing`]'s does, on from it.)
+fn flare(s: &mut Shape, x: (f32, f32), hub: (f32, f32), r: (f32, f32), foot: f32, color: Color) {
+    const STEPS: usize = 16;
+    let from = ((foot - hub.1) / r.0).clamp(-1.0, 1.0).asin();
+    let angle = |k: usize| from + (PI - 2.0 * from) * k as f32 / STEPS as f32;
+    let at = |x: f32, r: f32, a: f32| Vec3::new(x, hub.1 + r * a.sin(), hub.0 + r * a.cos());
+    let (middle, round) = ((x.0 + x.1) * 0.5, (r.0 + r.1) * 0.5);
+    let centre = Vec3::new(middle, hub.1, hub.0);
+    for k in 0..STEPS {
+        let (a, b) = (angle(k), angle(k + 1));
+        let mid = at(middle, round, (a + b) * 0.5);
+        // Its face, the lip facing the wheel, and the rim facing out.
+        s.quad([at(x.1, r.0, a), at(x.1, r.1, a), at(x.1, r.1, b), at(x.1, r.0, b)], mid - Vec3::X * (x.1 - x.0), color);
+        s.quad([at(x.0, r.0, a), at(x.1, r.0, a), at(x.1, r.0, b), at(x.0, r.0, b)], mid, color);
+        s.quad([at(x.0, r.1, a), at(x.1, r.1, a), at(x.1, r.1, b), at(x.0, r.1, b)], centre, color);
+    }
+    for a in [angle(0), angle(STEPS)] {
+        s.quad([at(x.0, r.0, a), at(x.1, r.0, a), at(x.1, r.1, a), at(x.0, r.1, a)], at(middle, round, PI * 0.5), color);
+    }
+}
+
 fn jeep() -> Vec<Part> {
     let mut m = Model::default();
-    let [mut body, mut paint, glass, mut lamps] = [(); 4].map(|_| Shape::default());
+    let [mut body, mut paint, glass, lamps] = [(); 4].map(|_| Shape::default());
     let w = Color::WHITE;
     let s = &JEEP;
-    // The open tub: its sides (up over the rear wheels), a door each side
-    // (hinged at the front), the tailgate (hinged at its foot); the bonnet
-    // between the front wheels, flat wings over them.
+    // The open tub: its sides arched over the rear wheels, a door each
+    // side (hinged at the front), the tailgate between its back corners
+    // over a sill (hinged at its left edge); the cowl across before the
+    // doors, under the windscreen; the bonnet over its bay between the
+    // front wheels, flat wings over those sloping down to the bumper.
+    let hub = s.wheels[2].1;
     for side in [-1.0f32, 1.0] {
-        let x = if side < 0.0 { (-0.92, -0.86) } else { (0.86, 0.92) };
+        let x = span(0.86 * side, 0.92 * side);
         slab(&mut paint, x, (0.58, 1.38), (-0.82, -0.8), w);
-        slab(&mut paint, x, (0.58, 1.38), (0.52, 0.85), w);
-        slab(&mut paint, x, (0.95, 1.38), (0.85, 1.85), w);
-        slab(&mut paint, x, (0.58, 1.38), (1.85, 2.05), w);
+        slab(&mut paint, x, (0.58, 1.38), (0.52, 0.8), w);
+        // (The arch's top as high as the panel it's cut through: the panel
+        // is fanned to it from its corners.)
+        let top = s.wheel.0 + JEEP_ARCH;
+        wing(&mut paint, (0.86 * side, 0.92 * side), (0.8, 1.9), (0.58, top), (hub, s.wheel.0), JEEP_ARCH, w);
+        slab(&mut paint, x, (top, 1.38), (0.8, 1.9), w);
+        slab(&mut paint, x, (0.58, 1.38), (1.9, 2.05), w);
+        slab(&mut paint, span(0.7 * side, 0.86 * side), (0.58, 1.38), (1.97, 2.05), w);
         let door = m.part(Role::Door(side), Vec3::new(0.89 * side, 0.98, -0.8));
         slab(&mut door[PAINT], x, (0.58, 1.38), (-0.8, 0.52), w);
         door_inside(&mut door[BODY], side, 0.86 * side, (0.68, 1.36), (-0.8, 0.52), true);
+        // Before the door the cowl's side, down to the wing; the wing, its
+        // nose sloping down to the bumper.
+        slab(&mut paint, span(0.68 * side, 0.92 * side), (0.58, 1.22), (-0.84, -0.82), w);
+        slab(&mut paint, span(0.68 * side, 1.08 * side), (0.96, 1.02), (-1.86, -0.84), w);
+        let nose = [(-1.86, 1.02), (-2.04, 0.7), (-1.99, 0.7), (-1.86, 0.96)].map(|(z, y)| Vec3::new(0.68 * side, y, z));
+        prism(&mut paint, &nose, Vec3::X * (0.4 * side), w);
     }
-    slab(&mut m.part(Role::Boot, Vec3::new(0.0, 0.58, 2.05))[PAINT], (-0.86, 0.86), (0.58, 1.38), (1.97, 2.05), w);
+    slab(&mut paint, (-0.7, 0.7), (0.58, 0.68), (1.97, 2.05), w);
+    slab(&mut m.part(Role::Boot, GATE_HINGE)[PAINT], (-0.7, 0.7), (0.68, 1.38), (1.97, 2.05), w);
+    slab(&mut paint, (-0.92, 0.92), (1.22, 1.38), (-0.9, -0.82), w);
     bay(&mut paint, (-0.68, 0.68), (0.58, 1.22), (-2.05, -0.82), 0.05, w);
-    slab(&mut m.part(Role::Bonnet, Vec3::new(0.0, 1.25, -0.82))[PAINT], (-0.68, 0.68), (1.22, 1.25), (-2.05, -0.82), w);
-    engine(&mut body, Vec3::new(0.0, 0.63, -1.5), Vec3::new(0.3, 0.2, 0.4));
-    for x in [(-1.08, -0.68), (0.68, 1.08)] {
-        slab(&mut paint, x, (0.96, 1.02), (-1.9, -0.82), w);
-    }
-    // Inside: the floor (between the rear tyres, clear of them), the rear
-    // wheels' housings over them, firewall and dashboard, seats front and
-    // back, the wheel and pedals.
-    for z in [(-0.82, 0.88), (1.82, 1.97)] {
-        slab(&mut body, (-0.86, 0.86), (0.58, 0.68), z, c(DARK));
-    }
-    slab(&mut body, (-0.6, 0.6), (0.58, 0.68), (0.88, 1.82), c(DARK));
+    slab(&mut m.part(Role::Bonnet, Vec3::new(0.0, 1.25, -0.9))[PAINT], (-0.68, 0.68), (1.22, 1.25), (-2.05, -0.9), w);
+    // Inside: the floor, up over the rear wheels' housings (lined, ends
+    // and all, so the arches show nothing of the tub through them).
+    slab(&mut body, (-0.86, 0.86), (0.58, 0.68), (-0.82, 0.82), c(DARK));
+    slab(&mut body, (-0.6, 0.6), (0.58, 0.68), (0.82, 1.88), c(DARK));
+    slab(&mut body, (-0.86, 0.86), (0.58, 0.68), (1.88, 1.97), c(DARK));
     for side in [-1.0f32, 1.0] {
-        let x = |a: f32, b: f32| if side < 0.0 { (-b, -a) } else { (a, b) };
-        slab(&mut body, x(0.6, 0.66), (0.58, 0.98), (0.88, 1.82), c(DARK));
-        slab(&mut body, x(0.66, 0.86), (0.94, 0.98), (0.88, 1.82), c(DARK));
+        let x = |a: f32, b: f32| span(a * side, b * side);
+        slab(&mut body, x(0.6, 0.66), (0.58, 1.04), (0.82, 1.88), c(DARK));
+        slab(&mut body, x(0.66, 0.86), (1.0, 1.04), (0.82, 1.88), c(DARK));
+        for z in [(0.82, 0.84), (1.86, 1.88)] {
+            slab(&mut body, x(0.66, 0.86), (0.58, 1.0), z, c(DARK));
+        }
     }
-    // (Inside the doors' trim.)
-    slab(&mut body, (-0.84, 0.84), (0.68, 1.1), (-0.82, -0.76), c(DARK));
-    slab(&mut body, (-0.84, 0.84), (1.1, 1.36), (-0.82, -0.58), c(DARK));
-    for x in [-0.42f32, 0.42] {
-        slab(&mut body, (x - 0.22, x + 0.22), (0.68, 0.94), (-0.1, 0.48), c(SEAT));
-        slab(&mut body, (x - 0.22, x + 0.22), (0.68, 1.62), (0.48, 0.56), c(SEAT));
+    // The windscreen, leaning back, its glass held in a painted frame.
+    let out = screen_out();
+    let mut frame = |(x0, x1): (f32, f32), (y0, y1): (f32, f32)| {
+        let face = [screen(x0, y0), screen(x1, y0), screen(x1, y1), screen(x0, y1)].map(|p| p - out * 0.02);
+        prism(&mut paint, &face, out * 0.04, w);
+    };
+    for side in [-1.0f32, 1.0] {
+        frame(span(0.82 * side, 0.9 * side), (1.38, 1.97));
     }
-    slab(&mut body, (-0.58, 0.58), (0.68, 0.92), (1.05, 1.6), c(SEAT));
-    slab(&mut body, (-0.58, 0.58), (0.68, 1.42), (1.6, 1.68), c(SEAT));
-    let hub = (s.grips[0] + s.grips[1]) * 0.5;
-    steering_wheel_column(&mut body, hub, Vec3::new(-0.42, 1.3, -0.64));
-    m.part(Role::Steering, hub)[BODY].append(steering_wheel().moved(hub));
-    pedals(&mut m, s);
-    gear_stick(&mut m, s);
-    handbrake(&mut m, s);
-    jeep_details(&mut m, &mut body, &mut lamps);
-    // Windscreen and its frame; the roll bar, and the cage over the seats
-    // with a grille for a roof; bumpers and grille.
-    let (a, b) = (Vec3::new(0.84, 1.38, -0.84), Vec3::new(0.84, 1.95, -0.98));
-    let flip = Vec3::new(-1.0, 1.0, 1.0);
-    m.part(Role::Pane, Vec3::new(0.0, 1.66, -0.91))[GLASS].quad([a * flip, a, b, b * flip], Vec3::new(0.0, 1.6, 0.0), w);
-    for x in [-0.87f32, 0.87] {
-        body.tube(Vec3::new(x, 1.38, -0.84), Vec3::new(x, 1.97, -0.99), (0.035, 0.035), 5, c(DARK));
-        body.tube(Vec3::new(x, 1.38, 0.62), Vec3::new(x, 2.05, 0.62), (0.045, 0.045), 6, c(DARK));
-        // The cage's rails, from the windscreen's frame back to the roll bar.
-        body.tube(Vec3::new(x, 1.97, -0.99), Vec3::new(x, 2.05, 0.62), (0.033, 0.033), 5, c(DARK));
-    }
-    // The crossbars a hair thinner than the uprights they join.
-    body.tube(Vec3::new(-0.87, 1.97, -0.99), Vec3::new(0.87, 1.97, -0.99), (0.031, 0.031), 5, c(DARK));
-    body.tube(Vec3::new(-0.87, 2.05, 0.62), Vec3::new(0.87, 2.05, 0.62), (0.04, 0.04), 6, c(DARK));
-    // The grille roof between the rails: bars across, and along.
-    for k in 1..8 {
-        let t = k as f32 / 8.0;
-        let (y, z) = (1.97 + 0.08 * t, -0.99 + 1.61 * t);
-        body.tube(Vec3::new(-0.86, y, z), Vec3::new(0.86, y, z), (0.014, 0.014), 4, c(DARK));
-    }
-    for x in [-0.43f32, 0.0, 0.43] {
-        body.tube(Vec3::new(x, 1.975, -0.99), Vec3::new(x, 2.055, 0.62), (0.012, 0.012), 4, c(DARK));
-    }
-    for z in [(-2.15, -2.05), (2.05, 2.12)] {
-        slab(&mut body, (-0.95, 0.95), (0.5, 0.68), z, c(DARK));
-    }
-    slab(&mut body, (-0.5, 0.5), (0.75, 1.15), (-2.07, -2.05), c(DARK));
-    for (k, x) in [-0.55f32, 0.55].into_iter().enumerate() {
-        m.part(Role::Lamp(Lamp::Head(k)), Vec3::new(x, 1.02, -2.08))[LAMPS].ball(Vec3::new(x, 1.02, -2.08), Vec3::splat(0.09), 1, Color::WHITE);
-        slab(&mut m.part(Role::Lamp(Lamp::Tail), Vec3::new(x, 0.85, 2.13))[LAMPS], (x - 0.12, x + 0.12), (0.8, 0.9), (2.12, 2.14), srgb(220, 30, 30));
-    }
-    m.shell([body, paint, glass, lamps], (-0.82, 0.88));
+    frame((-0.82, 0.82), (1.38, 1.43));
+    frame((-0.82, 0.82), (1.91, 1.97));
+    let pane = [screen(-0.83, 1.425), screen(0.83, 1.425), screen(0.83, 1.915), screen(-0.83, 1.915)];
+    m.part(Role::Pane, screen(0.0, 1.67))[GLASS].quad(pane, Vec3::new(0.0, 1.6, 0.0), w);
+    jeep_ends(&mut m, &mut body);
+    jeep_sides(&mut m, &mut body);
+    jeep_cage(&mut body);
+    jeep_under(&mut body);
+    jeep_bay(&mut body);
+    jeep_cabin(&mut m, &mut body, &mut paint, s);
+    m.shell([body, paint, glass, lamps], (-0.84, 0.82));
     m.done()
 }
 
-/// The jeep's finer points. Outside: the bonnet's seams, the clamps
-/// holding it down and louvres down its sides; each door's outline and
-/// hinges, its handle; the tailgate's outline and the spare tyre on it;
-/// number plates. Inside: gauges in the dashboard, the glovebox, a grab
-/// handle for the passenger; the transfer case's lever beside the gears.
-fn jeep_details(m: &mut Model, body: &mut Shape, lamps: &mut Shape) {
-    let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
-    panel(&mut m.part(Role::Bonnet, v(0.0, 1.25, -0.82))[BODY], [v(-0.64, 1.25, -2.02), v(0.64, 1.25, -2.02), v(0.64, 1.25, -0.86), v(-0.64, 1.25, -0.86)], Vec3::Y);
+/// The jeep's nose and tail. In front: slots down the grille between the
+/// headlamps, each in its ring, an indicator under each; the bumper, a
+/// tow hook either end of it, the plate. Behind: each back corner's lamps
+/// in a column in their housing (indicator, tail, brake, reversing); the
+/// bumper, the plate to the left of the hitch under it; the tailgate's
+/// outline, its hinges at its left edge and its latch at its right, the
+/// spare on its carrier.
+fn jeep_ends(m: &mut Model, body: &mut Shape) {
+    let v = Vec3::new;
+    for k in 0..9 {
+        let x = -0.32 + k as f32 * 0.08;
+        slab(body, (x - 0.022, x + 0.022), (0.74, 1.14), (-2.055, -2.05), c((16, 16, 18)));
+    }
+    for (k, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+        let at = v(0.55 * side, 1.02, -2.05);
+        body.tube(at, at - Vec3::Z * 0.03, (0.1, 0.1), 14, c(METAL));
+        let head = &mut m.part(Role::Lamp(Lamp::Head(k)), at - Vec3::Z * 0.04)[LAMPS];
+        head.tube(at - Vec3::Z * 0.026, at - Vec3::Z * 0.04, (0.084, 0.084), 14, Color::WHITE);
+        head.ball(at - Vec3::Z * 0.04, v(0.08, 0.08, 0.02), 1, Color::WHITE);
+        let turn = v(0.55 * side, 0.83, -2.05);
+        body.tube(turn, turn - Vec3::Z * 0.012, (0.05, 0.05), 10, c(DARK));
+        m.part(Role::Lamp(Lamp::Turn(side)), turn - Vec3::Z * 0.02)[LAMPS].tube(turn - Vec3::Z * 0.01, turn - Vec3::Z * 0.026, (0.04, 0.04), 10, c(AMBER));
+        body.ring(v(0.62 * side, 0.59, -2.16), Quat::from_rotation_z(PI / 2.0), (0.035, 0.012), (8, 4), c(METAL));
+    }
+    slab(body, (-0.95, 0.95), (0.5, 0.68), (-2.15, -2.05), c(DARK));
+    plate(body, v(0.0, 0.59, -2.15), -1.0);
+    // Behind.
+    slab(body, (-0.95, 0.95), (0.5, 0.68), (2.05, 2.12), c(DARK));
+    plate(body, v(-0.5, 0.59, 2.12), 1.0);
+    slab(body, (-0.04, 0.04), (0.42, 0.5), (1.95, 2.2), c(DARK));
+    body.tube(v(0.0, 0.5, 2.17), v(0.0, 0.53, 2.17), (0.012, 0.012), 6, c(METAL));
+    body.ball(v(0.0, 0.55, 2.17), Vec3::splat(0.025), 1, c(METAL));
     for side in [-1.0f32, 1.0] {
+        slab(body, span(0.71 * side, 0.91 * side), (0.86, 1.24), (2.05, 2.058), c(DARK));
+        let x = span(0.73 * side, 0.89 * side);
+        for (lamp, y, color) in [(Lamp::Turn(side), 1.19, c(AMBER)), (Lamp::Tail, 1.1, c(TAIL_RED)), (Lamp::Brake, 1.0, c(BRAKE_RED)), (Lamp::Reverse, 0.91, srgb(236, 238, 240))] {
+            slab(&mut m.part(Role::Lamp(lamp), v(0.81 * side, y, 2.06))[LAMPS], x, (y - 0.04, y + 0.04), (2.058, 2.068), color);
+        }
+    }
+    // The tailgate's hinges: their knuckles on the body, the straps on it.
+    // (What's on it sunk into it, through its seams' backs.)
+    let gate = &mut m.part(Role::Boot, GATE_HINGE)[BODY];
+    for y in [0.76f32, 1.3] {
+        let knuckle = v(GATE_HINGE.x, y, GATE_HINGE.z);
+        body.tube(knuckle - Vec3::Y * 0.04, knuckle + Vec3::Y * 0.04, (0.018, 0.018), 8, c(METAL));
+        slab(body, (-0.79, -0.755), (y - 0.03, y + 0.03), (2.05, 2.09), c(DARK));
+        slab(gate, (-0.74, -0.42), (y - 0.025, y + 0.025), (2.045, 2.058), c(DARK));
+        slab(gate, (-0.74, -0.71), (y - 0.025, y + 0.025), (2.058, 2.09), c(DARK));
+    }
+    panel(gate, [v(-0.66, 0.72, 2.05), v(0.66, 0.72, 2.05), v(0.66, 1.34, 2.05), v(-0.66, 1.34, 2.05)], Vec3::Z);
+    slab(gate, (0.56, 0.66), (1.0, 1.12), (2.045, 2.06), c(DARK));
+    slab(gate, (0.58, 0.64), (1.03, 1.09), (2.06, 2.075), c(METAL));
+    // The spare, on its carrier.
+    slab(gate, (-0.1, 0.1), (0.93, 1.11), (2.05, 2.08), c(DARK));
+    gate.tube(v(0.0, 1.02, 2.08), v(0.0, 1.02, 2.17), (0.04, 0.04), 8, c(DARK));
+    let (tyre, rim) = wheel(Kind::Jeep);
+    for shape in [tyre, rim] {
+        gate.append(shape.turned(Quat::from_rotation_y(PI / 2.0)).moved(v(0.0, 1.02, 2.31)));
+    }
+}
+
+/// The jeep's sides. Each door's outline, its hinges, its handle in a
+/// recess, a rubber capping along its top; the capping along the tub's
+/// top behind it and over the back corner; a flare round the rear arch, a
+/// mud flap behind it; the bonnet's clamps and the louvres down its sides,
+/// a repeater on each wing. The bonnet's seams, two ribs along it and its
+/// hinges; the filler's cap; the aerial on its spring at the left back
+/// corner.
+fn jeep_sides(m: &mut Model, body: &mut Shape) {
+    let v = Vec3::new;
+    let s = &JEEP;
+    for side in [-1.0f32, 1.0] {
+        let x = 0.92 * side;
         let out = Vec3::X * side;
+        let door = &mut m.part(Role::Door(side), v(0.89 * side, 0.98, -0.8))[BODY];
+        panel(door, [v(x, 0.62, -0.8), v(x, 0.62, 0.52), v(x, 1.37, 0.52), v(x, 1.37, -0.8)], out);
+        for y in [0.8f32, 1.2] {
+            slab(door, span(x, x + 0.02 * side), (y - 0.05, y + 0.05), (-0.79, -0.71), c(METAL));
+        }
+        slab(door, span(x, x + 0.004 * side), (1.16, 1.23), (0.28, 0.46), c(DARK));
+        slab(door, span(x + 0.004 * side, x + 0.018 * side), (1.18, 1.205), (0.3, 0.44), c(METAL));
+        slab(door, span(0.855 * side, 0.925 * side), (1.38, 1.392), (-0.79, 0.51), c(DARK));
+        slab(body, span(0.855 * side, 0.925 * side), (1.38, 1.392), (0.53, 2.05), c(DARK));
+        slab(body, span(0.7 * side, 0.855 * side), (1.38, 1.392), (1.97, 2.05), c(DARK));
+        flare(body, (0.92 * side, FLARE.0 * side), (s.wheels[2].1, s.wheel.0), (JEEP_ARCH, JEEP_ARCH + FLARE.1), 0.58, c(DARK));
+        slab(body, span(0.72 * side, 1.02 * side), (0.24, 0.58), (1.95, 1.965), c((20, 20, 22)));
         for z in [-1.75f32, -1.1] {
             slab(body, span(0.68 * side, 0.705 * side), (1.08, 1.24), (z - 0.03, z + 0.03), c(METAL));
         }
@@ -4689,33 +4841,240 @@ fn jeep_details(m: &mut Model, body: &mut Shape, lamps: &mut Shape) {
             let z = -1.62 + k as f32 * 0.1;
             slab(body, span(0.68 * side, 0.69 * side), (1.05, 1.19), (z - 0.025, z + 0.025), c((20, 20, 22)));
         }
-        // The door, from just behind the wing to the seat's back.
-        let x = 0.92 * side;
-        let door = &mut m.part(Role::Door(side), v(0.89 * side, 0.98, -0.8))[BODY];
-        panel(door, [v(x, 0.62, -0.8), v(x, 0.62, 0.52), v(x, 1.37, 0.52), v(x, 1.37, -0.8)], out);
-        for y in [0.8f32, 1.2] {
-            slab(door, span(x, x + 0.02 * side), (y - 0.05, y + 0.05), (-0.79, -0.71), c(METAL));
+        let repeater = &mut m.part(Role::Lamp(Lamp::Turn(side)), v(1.085 * side, 0.99, -1.15))[LAMPS];
+        slab(repeater, span(1.08 * side, 1.09 * side), (0.968, 1.012), (-1.2, -1.1), c(AMBER));
+    }
+    let bonnet = m.part(Role::Bonnet, v(0.0, 1.25, -0.9));
+    panel(&mut bonnet[BODY], [v(-0.64, 1.25, -2.02), v(0.64, 1.25, -2.02), v(0.64, 1.25, -0.94), v(-0.64, 1.25, -0.94)], Vec3::Y);
+    for x in [-0.3f32, 0.3] {
+        slab(&mut bonnet[PAINT], (x - 0.025, x + 0.025), (1.25, 1.256), (-1.98, -0.98), Color::WHITE);
+        body.tube(v(x - 0.05, 1.25, -0.905), v(x + 0.05, 1.25, -0.905), (0.012, 0.012), 6, c(METAL));
+    }
+    body.tube(v(-0.92, 1.2, 1.62), v(-0.935, 1.2, 1.62), (0.06, 0.06), 10, c(DARK));
+    body.tube(v(-0.935, 1.2, 1.62), v(-0.95, 1.2, 1.62), (0.045, 0.045), 10, c(METAL));
+    slab(body, (-0.97, -0.92), (1.2, 1.28), (1.95, 2.01), c(DARK));
+    let foot = v(-0.945, 1.28, 1.98);
+    let aerial = &mut m.part(Role::Aerial, foot)[BODY];
+    aerial.tube(foot, foot + Vec3::Y * 0.08, (0.012, 0.012), 6, c(DARK));
+    aerial.tube(foot + Vec3::Y * 0.08, foot + v(0.0, 1.3, 0.1), (0.006, 0.003), 4, c(DARK));
+}
+
+/// The jeep's cage: the roll bar behind the front seats (padded across its
+/// top, on plates on the tub's capping), stays from it back to the tail,
+/// rails from it forward to the windscreen's frame and a grid of bars
+/// between them for a roof. The windscreen's hinges at its foot, a mirror
+/// on its frame either side, the wipers hanging from its top.
+fn jeep_cage(body: &mut Shape) {
+    let v = Vec3::new;
+    let front = screen(0.0, 2.0).z;
+    for x in [-0.87f32, 0.87] {
+        for z in [(0.56, 0.68), (1.84, 1.96)] {
+            slab(body, (x - 0.06, x + 0.06), (1.392, 1.402), z, c(DARK));
         }
-        slab(door, span(x, x + 0.016 * side), (1.18, 1.21), (0.3, 0.44), c(METAL));
+        body.tube(v(x, 1.402, 0.62), v(x, 2.05, 0.62), (0.045, 0.045), 6, c(DARK));
+        body.tube(v(x, 1.96, 0.66), v(x, 1.402, 1.9), (0.03, 0.03), 6, c(DARK));
+        body.tube(screen(x, 2.0), v(x, 2.05, 0.62), (0.033, 0.033), 5, c(DARK));
     }
-    // The tailgate, and the spare on it.
-    let gate = &mut m.part(Role::Boot, v(0.0, 0.58, 2.05))[BODY];
-    panel(gate, [v(-0.82, 0.73, 2.05), v(0.82, 0.73, 2.05), v(0.82, 1.35, 2.05), v(-0.82, 1.35, 2.05)], Vec3::Z);
-    gate.tube(v(0.0, 1.08, 2.06), v(0.0, 1.08, 2.3), (0.4, 0.4), 14, c((28, 28, 30)));
-    gate.tube(v(0.0, 1.08, 2.3), v(0.0, 1.08, 2.31), (0.22, 0.22), 10, c(METAL));
-    plate(body, v(0.0, 0.59, -2.15), -1.0);
-    plate(body, v(0.0, 0.59, 2.12), 1.0);
-    // The dashboard: gauges before the wheel, a glovebox, a grab handle.
+    body.tube(screen(-0.87, 2.0), screen(0.87, 2.0), (0.031, 0.031), 5, c(DARK));
+    body.tube(v(-0.87, 2.05, 0.62), v(0.87, 2.05, 0.62), (0.04, 0.04), 6, c(DARK));
+    body.tube(v(-0.5, 2.05, 0.62), v(0.5, 2.05, 0.62), (0.065, 0.065), 8, c((24, 24, 26)));
+    for k in 1..8 {
+        let t = k as f32 / 8.0;
+        let (y, z) = (2.0 + 0.05 * t, front + (0.62 - front) * t);
+        body.tube(v(-0.86, y, z), v(0.86, y, z), (0.014, 0.014), 4, c(DARK));
+    }
+    for x in [-0.43f32, 0.0, 0.43] {
+        body.tube(v(x, 2.005, front), v(x, 2.055, 0.62), (0.012, 0.012), 4, c(DARK));
+    }
+    let out = screen_out();
+    for side in [-1.0f32, 1.0] {
+        let foot = screen(0.86 * side, 1.38) + out * 0.03;
+        body.tube(foot - Vec3::X * 0.05, foot + Vec3::X * 0.05, (0.016, 0.016), 6, c(METAL));
+        // The mirror, on an arm out from the frame, looking back.
+        let arm = screen(0.9 * side, 1.66);
+        let head = v(1.09 * side, 1.66, arm.z - 0.01);
+        body.tube(arm, head - Vec3::X * (0.06 * side), (0.012, 0.012), 5, c(DARK));
+        slab(body, span(1.03 * side, 1.15 * side), (1.61, 1.71), (head.z - 0.035, head.z + 0.005), c(DARK));
+        slab(body, span(1.04 * side, 1.14 * side), (1.62, 1.7), (head.z + 0.005, head.z + 0.01), srgb(150, 168, 186));
+    }
+    let on = |x: f32, y: f32, off: f32| screen(x, y) + out * off;
+    for x in [-0.46f32, 0.12] {
+        body.tube(on(x, 1.94, 0.02), on(x, 1.94, 0.04), (0.012, 0.01), 6, c(DARK));
+        body.tube(on(x, 1.94, 0.035), on(x + 0.03, 1.62, 0.028), (0.006, 0.006), 4, c(DARK));
+        body.tube(on(x + 0.02, 1.89, 0.022), on(x + 0.035, 1.53, 0.022), (0.009, 0.009), 4, c((20, 20, 22)));
+    }
+}
+
+/// Under the jeep: its frame (a rail either side, crossmembers between),
+/// an axle under each end on its springs, its differential off the middle;
+/// the front wheels' knuckles and the rod between them; shock absorbers;
+/// the gearbox and the transfer case behind it, under a skid plate, and
+/// the shafts from that to each axle; the sump; the exhaust down the right
+/// by way of the silencer, over the rear axle and out under the bumper;
+/// the tank behind the rear axle.
+fn jeep_under(body: &mut Shape) {
+    let v = Vec3::new;
+    let steel = c((64, 62, 62));
+    for side in [-1.0f32, 1.0] {
+        slab(body, span(0.36 * side, 0.44 * side), (0.53, 0.58), (-2.05, 2.05), steel);
+    }
+    for z in [(-2.05, -1.97), (-0.1, 0.0), (1.97, 2.05)] {
+        slab(body, (-0.36, 0.36), (0.53, 0.58), z, steel);
+    }
+    for z in [-1.35f32, 1.35] {
+        body.tube(v(-0.7, 0.45, z), v(0.7, 0.45, z), (0.04, 0.04), 8, steel);
+        body.ball(v(0.16, 0.45, z), v(0.13, 0.13, 0.11), 1, steel);
+        for side in [-1.0f32, 1.0] {
+            // (Each leaf shorter than the one over it.)
+            slab(body, span(0.37 * side, 0.43 * side), (0.51, 0.53), (z - 0.42, z + 0.42), c(DARK));
+            slab(body, span(0.37 * side, 0.43 * side), (0.494, 0.51), (z - 0.26, z + 0.26), c(DARK));
+        }
+    }
+    for side in [-1.0f32, 1.0] {
+        body.ball(v(0.69 * side, 0.45, -1.35), Vec3::splat(0.06), 1, steel);
+        body.tube(v(0.69 * side, 0.42, -1.33), v(0.62 * side, 0.39, -1.18), (0.014, 0.014), 5, steel);
+        body.tube(v(0.52 * side, 0.47, -1.25), v(0.47 * side, 0.57, -1.15), (0.022, 0.022), 6, c(DARK));
+        body.tube(v(0.55 * side, 0.46, 1.48), v(0.5 * side, 0.575, 1.66), (0.022, 0.022), 6, c(DARK));
+    }
+    body.tube(v(-0.62, 0.39, -1.18), v(0.62, 0.39, -1.18), (0.016, 0.016), 6, steel);
+    slab(body, (-0.1, 0.1), (0.47, 0.58), (-0.82, -0.42), steel);
+    slab(body, (0.0, 0.26), (0.44, 0.58), (-0.42, -0.12), steel);
+    slab(body, (-0.12, 0.34), (0.41, 0.43), (-0.5, -0.04), c(TRIM));
+    body.tube(v(0.16, 0.48, -0.42), v(0.16, 0.45, -1.24), (0.025, 0.025), 6, c(DARK));
+    body.tube(v(0.16, 0.48, -0.12), v(0.16, 0.45, 1.24), (0.025, 0.025), 6, c(DARK));
+    slab(body, (-0.28, 0.02), (0.49, 0.58), (-1.25, -0.95), steel);
+    let pipe = c(TRIM);
+    body.tube(v(0.38, 0.79, -1.24), v(0.3, 0.505, -1.0), (0.024, 0.024), 6, pipe);
+    body.tube(v(0.3, 0.505, -1.0), v(0.3, 0.505, 0.1), (0.022, 0.022), 6, pipe);
+    body.tube(v(0.3, 0.505, 0.1), v(0.3, 0.505, 0.6), (0.06, 0.06), 8, pipe);
+    body.tube(v(0.3, 0.505, 0.6), v(0.3, 0.52, 1.6), (0.022, 0.022), 6, pipe);
+    body.tube(v(0.3, 0.52, 1.6), v(0.3, 0.43, 1.85), (0.022, 0.022), 6, pipe);
+    body.tube(v(0.3, 0.43, 1.85), v(0.3, 0.43, 2.16), (0.026, 0.026), 8, c(METAL));
+    body.tube(v(0.3, 0.43, 2.159), v(0.3, 0.43, 2.163), (0.019, 0.019), 8, c((14, 14, 15)));
+    slab(body, (-0.34, 0.2), (0.46, 0.58), (1.6, 1.95), steel);
+}
+
+/// Under the jeep's bonnet: the engine, the exhaust's pipes gathered down
+/// its right; the radiator behind the grille with its cap, the fan before
+/// the engine and a hose to it; the air cleaner's drum on its stand on the
+/// left, piped in; the battery on the right; the brake's master cylinder
+/// on the firewall before the driver.
+fn jeep_bay(body: &mut Shape) {
+    let v = Vec3::new;
+    engine(body, v(0.0, 0.63, -1.5), v(0.3, 0.2, 0.4));
+    body.tube(v(0.38, 0.79, -1.78), v(0.38, 0.79, -1.24), (0.03, 0.03), 6, c(TRIM));
+    slab(body, (-0.42, 0.42), (0.63, 1.15), (-1.99, -1.95), c((30, 30, 33)));
+    slab(body, (-0.44, 0.44), (1.15, 1.17), (-2.0, -1.94), c(METAL));
+    body.tube(v(0.0, 1.17, -1.97), v(0.0, 1.19, -1.97), (0.025, 0.025), 8, c(METAL));
+    body.tube(v(0.0, 0.85, -1.945), v(0.0, 0.85, -1.93), (0.17, 0.17), 10, c(DARK));
+    body.tube(v(0.2, 1.08, -1.95), v(0.15, 0.98, -1.9), (0.026, 0.026), 6, c((20, 20, 22)));
+    body.tube(v(-0.47, 0.63, -1.15), v(-0.47, 0.95, -1.15), (0.03, 0.03), 6, c(DARK));
+    body.tube(v(-0.47, 0.95, -1.15), v(-0.47, 1.09, -1.15), (0.12, 0.12), 10, c(METAL));
+    body.tube(v(-0.47, 1.09, -1.15), v(-0.47, 1.105, -1.15), (0.1, 0.1), 10, c(DARK));
+    body.tube(v(-0.36, 1.0, -1.15), v(-0.24, 0.98, -1.3), (0.035, 0.035), 6, c(DARK));
+    slab(body, (0.4, 0.6), (0.63, 0.8), (-1.12, -0.92), c((30, 30, 33)));
+    for (x, colour) in [(0.45f32, (190, 40, 34)), (0.55, (40, 40, 44))] {
+        body.tube(v(x, 0.8, -1.02), v(x, 0.82, -1.02), (0.016, 0.016), 6, c(colour));
+    }
+    body.tube(v(-0.42, 1.05, -0.87), v(-0.42, 1.05, -0.98), (0.035, 0.035), 8, c(METAL));
+    slab(body, (-0.47, -0.37), (1.085, 1.14), (-0.97, -0.9), srgb(214, 220, 226));
+}
+
+/// The jeep's cabin. The firewall; the dashboard, painted, a padded roll
+/// along its top with a grab handle on it for the passenger: its dials and
+/// the tell-tales beside them (lit while someone's in it), switches under
+/// them, the glovebox. The steering wheel on its column (along its own
+/// axis, into the dashboard), shrouded, with its stalks; the pedals; a
+/// tunnel down the middle, the gear stick and the transfer case's lever
+/// through it in their boots, the handbrake beside it; mats. The front
+/// seats on their bases, their backs leaning, headrests on them; the bench
+/// behind, a can behind that.
+fn jeep_cabin(m: &mut Model, body: &mut Shape, paint: &mut Shape, s: &Spec) {
+    let v = Vec3::new;
+    slab(body, (-0.84, 0.84), (0.68, 1.08), (-0.82, -0.76), c(DARK));
+    slab(paint, (-0.84, 0.84), (1.08, 1.32), (-0.82, -0.58), Color::WHITE);
+    slab(body, (-0.84, 0.84), (1.32, 1.38), (-0.82, -0.57), c(DARK));
+    body.tube(v(-0.835, 1.35, -0.57), v(0.835, 1.35, -0.57), (0.03, 0.03), 6, c(DARK));
+    for x in [0.26f32, 0.62] {
+        body.tube(v(x, 1.38, -0.7), v(x, 1.46, -0.72), (0.014, 0.014), 5, c(DARK));
+    }
+    body.tube(v(0.24, 1.46, -0.72), v(0.64, 1.46, -0.72), (0.016, 0.016), 6, c(DARK));
+    let dash = v(-0.3, 1.23, -0.58);
     for &(at, r, _) in DIALS[Kind::Jeep as usize] {
-        gauge(body, lamps, at, r, srgb(255, 236, 196));
+        gauge(body, &mut m.part(Role::Lamp(Lamp::Dash), dash)[LAMPS], at, r, c(DIAL_WARM));
     }
-    panel(body, [v(0.22, 1.13, -0.58), v(0.66, 1.13, -0.58), v(0.66, 1.3, -0.58), v(0.22, 1.3, -0.58)], Vec3::Z);
-    body.tube(v(0.26, 1.36, -0.6), v(0.26, 1.44, -0.62), (0.014, 0.014), 5, c(DARK));
-    body.tube(v(0.62, 1.36, -0.6), v(0.62, 1.44, -0.62), (0.014, 0.014), 5, c(DARK));
-    body.tube(v(0.24, 1.44, -0.62), v(0.64, 1.44, -0.62), (0.016, 0.016), 6, c(DARK));
-    // The transfer case's lever, beside the gear stick.
-    body.tube(v(0.08, 0.68, -0.3), v(0.08, 0.94, -0.36), (0.013, 0.013), 5, c(METAL));
-    body.ball(v(0.08, 0.96, -0.365), Vec3::splat(0.03), 1, c(DARK));
+    let green = srgb(70, 230, 110);
+    let lit = |m: &mut Model, lamp: Lamp, x: f32, color: Color| {
+        let at = v(x, 1.23, -0.58);
+        let part = &mut m.part(Role::Lamp(lamp), at)[LAMPS];
+        match lamp {
+            // (An arrow, pointing the way it turns.)
+            Lamp::Turn(side) => prism(part, &[at + v(0.014 * side, 0.0, 0.0), at + v(-0.01 * side, 0.012, 0.0), at + v(-0.01 * side, -0.012, 0.0)], Vec3::Z * 0.004, color),
+            _ => slab(part, (x - 0.011, x + 0.011), (1.219, 1.241), (-0.58, -0.576), color),
+        }
+    };
+    lit(m, Lamp::Turn(-1.0), -0.02, green);
+    lit(m, Lamp::Tail, 0.03, srgb(90, 170, 255));
+    lit(m, Lamp::Handbrake, 0.08, c(BRAKE_RED));
+    lit(m, Lamp::Warning, 0.13, c(AMBER));
+    lit(m, Lamp::Turn(1.0), 0.18, green);
+    for (x, colour) in [(-0.62f32, DARK), (-0.2, DARK), (-0.12, METAL)] {
+        body.tube(v(x, 1.13, -0.58), v(x, 1.13, -0.562), (0.016, 0.014), 8, c(colour));
+    }
+    panel(body, [v(0.24, 1.12, -0.58), v(0.66, 1.12, -0.58), v(0.66, 1.29, -0.58), v(0.24, 1.29, -0.58)], Vec3::Z);
+    body.tube(v(0.45, 1.25, -0.58), v(0.45, 1.25, -0.566), (0.014, 0.014), 6, c(METAL));
+    // The wheel on its column, a shroud behind the wheel with a stalk
+    // either side.
+    let hub = (s.grips[0] + s.grips[1]) * 0.5;
+    let along = Quat::from_rotation_x(WHEEL_TILT) * Vec3::NEG_Y;
+    steering_wheel_column(body, hub, hub + along * 0.5);
+    body.tube(hub + along * 0.05, hub + along * 0.2, (0.045, 0.05), 6, c((28, 28, 31)));
+    for side in [-1.0f32, 1.0] {
+        let from = hub + along * 0.12;
+        let to = from + v(0.15 * side, 0.025, -0.01);
+        body.tube(from, to, (0.009, 0.007), 4, c(DARK));
+        body.ball(to, Vec3::splat(0.013), 0, c(DARK));
+    }
+    m.part(Role::Steering, hub)[BODY].append(steering_wheel().moved(hub));
+    pedals(m, s);
+    gear_stick(m, s);
+    handbrake(m, s);
+    let boot = c((24, 24, 26));
+    slab(body, (-0.12, 0.12), (0.68, 0.8), (-0.76, 0.0), c(DARK));
+    let (base, knob) = s.stick;
+    m.part(Role::Gear, base)[BODY].tube(base.lerp(knob, 0.33), base.lerp(knob, 0.53), (0.04, 0.015), 6, boot);
+    let lever = (v(0.08, 0.68, -0.3), v(0.08, 0.94, -0.36));
+    body.tube(lever.0, lever.1, (0.013, 0.013), 5, c(METAL));
+    body.ball(lever.1 + v(0.0, 0.02, -0.005), Vec3::splat(0.03), 1, c(DARK));
+    body.tube(lever.0.lerp(lever.1, 0.46), lever.0.lerp(lever.1, 0.7), (0.036, 0.014), 6, boot);
+    for side in [-1.0f32, 1.0] {
+        slab(body, span(0.14 * side, 0.8 * side), (0.683, 0.69), (-0.74, -0.14), c((44, 44, 46)));
+    }
+    // The front seats: a base on the floor, the cushion, the back leaning
+    // as whoever's in it does, a headrest on two stems.
+    let lean = Quat::from_rotation_x(0.12);
+    for x in [-0.42f32, 0.42] {
+        slab(body, (x - 0.18, x + 0.18), (0.68, 0.78), (-0.06, 0.44), c(DARK));
+        slab(body, (x - 0.23, x + 0.23), (0.78, 0.92), (-0.12, 0.46), c(SEAT));
+        let back = v(x, 1.23, 0.515);
+        body.cuboid(back, Vec3::new(0.23, 0.31, 0.045), lean, c(SEAT));
+        let top = back + lean * Vec3::Y * 0.31;
+        for post in [-0.07f32, 0.07] {
+            body.tube(top + v(post, -0.01, 0.0), top + v(post, 0.0, 0.0) + lean * Vec3::Y * 0.07, (0.008, 0.008), 4, c(METAL));
+        }
+        body.cuboid(top + lean * Vec3::Y * 0.13, Vec3::new(0.12, 0.07, 0.04), lean, c(SEAT));
+    }
+    // The bench, and a can stood behind it.
+    slab(body, (-0.56, 0.56), (0.68, 0.78), (1.1, 1.55), c(DARK));
+    slab(body, (-0.58, 0.58), (0.78, 0.92), (1.05, 1.6), c(SEAT));
+    body.cuboid(v(0.0, 1.17, 1.65), Vec3::new(0.57, 0.25, 0.04), Quat::from_rotation_x(0.15), c(SEAT));
+    let can = srgb(64, 96, 60);
+    slab(body, (0.16, 0.5), (0.68, 1.14), (1.74, 1.9), can);
+    for x in [0.22f32, 0.4] {
+        body.tube(v(x, 1.14, 1.82), v(x, 1.165, 1.82), (0.01, 0.01), 4, can);
+    }
+    body.tube(v(0.2, 1.17, 1.82), v(0.42, 1.17, 1.82), (0.012, 0.012), 5, can);
+    body.tube(v(0.46, 1.14, 1.86), v(0.46, 1.175, 1.86), (0.018, 0.018), 6, c(METAL));
 }
 
 /// Where the motorcycle's steering head is (its fork turns about the line
@@ -5634,7 +5993,7 @@ mod tests {
             let on = cage.at + up * cage.half.y;
             on.y - (z - on.z) * up.z / up.y
         };
-        for (z, rail) in [(-0.99f32, 1.97f32 + 0.033), (0.62, 2.05 + 0.04)] {
+        for (z, rail) in [(screen(0.0, 2.0).z, 2.0f32 + 0.033), (0.62, 2.05 + 0.04)] {
             assert!((top(z) - rail).abs() < 0.03, "top {} over z {z}, rail at {rail}", top(z));
         }
         // Standing on the roof at its front, the player stands as high as it
@@ -5643,13 +6002,13 @@ mod tests {
         let mut world = floor(Vec::new()).world;
         world.boxes_mut().extend(v.boxes());
         let mut p = Player::default();
-        p.pos = Vec3::new(0.0, 3.5, -0.8);
+        p.pos = Vec3::new(0.0, 3.5, -0.6);
         let settings = PlayerSettings::default();
         for _ in 0..120 {
             player::step(&mut p, &mut world, &settings, player::MoveInput::default(), DT);
         }
         let feet = p.pos.y - HALF - RADIUS;
-        assert!(p.grounded && (feet - top(-0.8)).abs() < 0.05, "feet at {feet}, roof at {}", top(-0.8));
+        assert!(p.grounded && (feet - top(-0.6)).abs() < 0.05, "feet at {feet}, roof at {}", top(-0.6));
     }
 
     #[test]
@@ -6633,6 +6992,61 @@ mod tests {
             assert!(at.z == -0.6 && at.y + r * 1.18 < 1.115 && at.y - r * 1.18 > 0.935, "dial {k}");
             assert!(dials.iter().skip(k + 1).all(|(o, q, _)| o.distance(*at) > (r + q) * 1.18));
         }
+    }
+
+    #[test]
+    fn the_jeep_has_its_lamps_its_spare_on_its_tailgate_and_its_tyres_clear_of_it() {
+        use Lamp::*;
+        let parts = jeep();
+        let count = |lamp: Lamp| parts.iter().filter(|p| p.role == Role::Lamp(lamp)).count();
+        // Headlamps; tail lamps (and their light on the dashboard); brake
+        // and reversing lamps; each side's indicators (front, back, on the
+        // wing, and the arrow on the dashboard); no light in its open top.
+        assert_eq!([count(Head(0)), count(Head(1)), count(Tail), count(Brake), count(Reverse), count(Turn(-1.0)), count(Turn(1.0))], [1, 1, 3, 2, 2, 4, 4]);
+        assert_eq!([count(Dash), count(Handbrake), count(Warning), count(Cabin)], [1, 1, 1, 0]);
+        for p in parts.iter().filter(|p| matches!(p.role, Role::Lamp(_))) {
+            assert!(p.layers[BODY].is_empty() && p.layers[PAINT].is_empty() && !p.layers[LAMPS].is_empty(), "{:?}", p.role);
+        }
+        // Parked, nothing of either car glows: all that's lit is its lamps'.
+        for (kind, parts) in [(Kind::Sedan, sedan()), (Kind::Jeep, jeep())] {
+            assert!(parts.iter().filter(|p| !matches!(p.role, Role::Lamp(_))).all(|p| p.layers[LAMPS].is_empty()), "{kind:?}");
+        }
+        // Nothing of it in the way of a tyre (the axles' ends and knuckles,
+        // in the wheel's middle, aside).
+        let s = &JEEP;
+        let shell: Vec<Vec3> = parts.iter().filter(|p| p.role != Role::Boot).flat_map(|p| p.layers.iter().flat_map(|l| l.triangles())).flatten().collect();
+        for &(x, z) in s.wheels {
+            for p in &shell {
+                let round = Vec2::new(p.z - z, p.y - s.wheel.0).length();
+                let beside = (p.x - x).abs() < s.wheel.1 * 0.5 + 0.02;
+                assert!(!beside || round < s.wheel.0 * 0.56 || round > s.wheel.0 + 0.02, "wheel at {x}, {z}: {p} is {round} from its hub");
+            }
+        }
+        assert!(JEEP_ARCH > s.wheel.0 + 0.05);
+        // The steering column runs along the wheel's own axis, into the
+        // dashboard; the dials are on its face, clear of each other.
+        let v = Vehicle::new(Kind::Jeep, Vec3::ZERO, Quat::IDENTITY);
+        let (hub, _) = v.wheel_turn().unwrap();
+        let end = hub - Quat::from_rotation_x(WHEEL_TILT) * Vec3::Y * 0.5;
+        assert!(end.z < -0.58 && (1.08..1.32).contains(&end.y), "{end}");
+        let dials = DIALS[Kind::Jeep as usize];
+        for (k, (at, r, _)) in dials.iter().enumerate() {
+            assert!(at.z == -0.58 && at.y + r * 1.18 < 1.32 && at.y - r * 1.18 > 1.08, "dial {k}");
+            assert!(dials.iter().skip(k + 1).all(|(o, q, _)| o.distance(*at) > (r + q) * 1.18));
+        }
+        // The windscreen leans back, its top behind its foot.
+        let glass = parts.iter().find(|p| p.role == Role::Pane).unwrap().layers[GLASS].triangles();
+        let (low, high) = glass.iter().flatten().fold((Vec3::splat(9.0), Vec3::splat(-9.0)), |(l, h), p| (if p.y < l.y { *p } else { l }, if p.y > h.y { *p } else { h }));
+        assert!(high.z > low.z + 0.05, "foot {low}, top {high}");
+        // The spare's on the tailgate, which swings out round its left
+        // edge (not down, which would put the spare through the bumper).
+        let gate = parts.iter().find(|p| p.role == Role::Boot).unwrap();
+        let (middle, half) = gate.layers[BODY].bounds().unwrap();
+        assert!(middle.z + half.z > 2.4 && half.y > 0.4, "{middle} {half}");
+        let (axis, _) = hinge(Role::Boot, middle - gate.pivot).unwrap();
+        assert!(axis.y.abs() > 0.99 && gate.pivot.x < -0.7);
+        let swung = gate.pivot + Quat::from_axis_angle(axis, GATE_OPEN) * (Vec3::new(0.7, 1.0, 2.05) - gate.pivot);
+        assert!(swung.z > 2.5, "the gate's free edge swings to {swung}");
     }
 
     #[test]

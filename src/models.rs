@@ -439,6 +439,14 @@ impl Shape {
         self
     }
 
+    /// The same, turned by `rot` about the origin.
+    pub(crate) fn turned(mut self, rot: Quat) -> Shape {
+        for p in self.0.positions.iter_mut().chain(&mut self.0.normals) {
+            *p = (rot * Vec3::from_array(*p)).to_array();
+        }
+        self
+    }
+
     /// Nothing to it.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.indices.is_empty()
