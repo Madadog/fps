@@ -4150,7 +4150,9 @@ fn swim_pose(phase: f32, going: f32) -> Pose {
         let reach = 0.5 + 0.5 * su;
         crawl.turns[ARMS[side]] = Vec3::new(0.5 + 2.3 * reach, 0.0, out * 0.12);
         crawl.turns[FOREARMS[side]] = Vec3::new(0.15 + 0.9 * cu.max(0.0), 0.0, 0.0);
-        let (kick, bend) = (2.0 * TAU * (phase + 0.5 * side as f32)).sin_cos();
+        // (Twice to a stroke, the one leg up as the other's down: half a
+        // kick apart, which is a quarter of a stroke.)
+        let (kick, bend) = (2.0 * TAU * (phase + 0.25 * side as f32)).sin_cos();
         crawl.turns[THIGHS[side]] = Vec3::new(0.05 + 0.28 * kick, 0.0, out * 0.04);
         crawl.turns[SHINS[side]] = Vec3::new(-0.25 + 0.2 * bend, 0.0, 0.0);
     }
@@ -5455,6 +5457,20 @@ mod tests {
             let hand = |side: usize| g[FOREARMS[side]].transform_point(HAND);
             let head = g[HEAD].transform_point(Vec3::new(0.0, 0.27, 0.0));
             assert!(hand(ahead).y > head.y + 0.1 && hand(1 - ahead).y < g[TORSO].translation.y + 0.2, "phase {phase}: hands at {} and {}, the head at {head}", hand(0), hand(1));
+        }
+        // The legs kick in turn, treading and in the crawl: one's forward
+        // of where it kicks about while the other's behind it, all the way
+        // through the stroke (but as they pass).
+        for going in [0.0, 1.0] {
+            let thighs = |phase: f32| THIGHS.map(|k| swim_pose(phase, going).turns[k].x);
+            let middle = (0..100).map(|k| thighs(k as f32 / 100.0)[0]).sum::<f32>() / 100.0;
+            let (mut apart, mut opposed) = (0.0f32, 0);
+            for k in 0..100 {
+                let [l, r] = thighs(k as f32 / 100.0);
+                apart = apart.max((l - r).abs());
+                opposed += ((l - middle) * (r - middle) <= 1e-4) as usize;
+            }
+            assert!(apart > 0.4 && opposed == 100, "going {going}: the thighs {apart} rad apart at the most, opposed {opposed}% of the stroke");
         }
         // Nothing jumps as the stroke comes round, or goes on, however far
         // between treading and the crawl.
