@@ -1053,7 +1053,6 @@ fn suffer(
     combat.flash = (combat.flash - dt).max(0.0);
     combat.died = (combat.died - dt).max(0.0);
     combat.grace = (combat.grace - dt).max(0.0);
-    combat.blow.1 -= dt;
     combat.hurt_through(fall_damage(player.landed, &settings));
     if combat.hurt {
         combat.hurt = false;
@@ -1069,10 +1068,12 @@ fn suffer(
     }
     if combat.health > 0.0 {
         // A blow of more than three quarters of full health (just now):
-        // knocked down.
+        // knocked down. (Its moment runs out after it's looked at, so a
+        // frame longer than the moment doesn't let it pass.)
         if combat.blow.1 > 0.0 && combat.blow.0 > crate::enemies::KNOCKED * settings.health && !player.dead {
             (player.knocked, combat.blow.0) = (true, 0.0);
         }
+        combat.blow.1 -= dt;
         return;
     }
     // Back to the start with full health (and enough to shoot with), and
@@ -1270,12 +1271,36 @@ mod tests {
             w.insert_resource(GameState { menu_open: false, models, ..default() });
             w
         };
-        // A blow of 70 of 100: no more than staggered; 80, knocked down.
-        for (blow, knocked) in [(70.0, false), (80.0, true)] {
+        // A blow of 70 of 100: no more than staggered; 80, knocked down;
+        // however long the frame it comes in (a hitch of a fifth of a
+        // second, or half of one, as much as the blow's moment).
+        for frame in [1.0 / 60.0, 0.2, 0.5] {
+            for (blow, knocked) in [(70.0, false), (80.0, true)] {
+                let mut w = world(true);
+                let mut time = Time::<()>::default();
+                time.advance_by(std::time::Duration::from_secs_f32(frame));
+                w.insert_resource(time);
+                w.resource_mut::<Combat>().hurt(blow);
+                w.run_system_once(suffer).unwrap();
+                assert_eq!(w.resource::<Player>().knocked, knocked, "a blow of {blow} in a frame of {frame} s");
+                // (And not again the frame after.)
+                w.resource_mut::<Player>().knocked = false;
+                w.run_system_once(suffer).unwrap();
+                assert!(!w.resource::<Player>().knocked, "knocked down twice by a blow of {blow}");
+            }
+        }
+        // Blows a moment apart are one blow, a long frame or not: two of 45
+        // knock down; two of 45 further apart than that don't.
+        for (apart, knocked) in [(0.1, true), (0.3, false)] {
             let mut w = world(true);
-            w.resource_mut::<Combat>().hurt(blow);
+            w.resource_mut::<Combat>().hurt(45.0);
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(apart));
+            w.insert_resource(time);
             w.run_system_once(suffer).unwrap();
-            assert_eq!(w.resource::<Player>().knocked, knocked, "a blow of {blow}");
+            w.resource_mut::<Combat>().hurt(45.0);
+            w.run_system_once(suffer).unwrap();
+            assert_eq!(w.resource::<Player>().knocked, knocked, "two blows of 45, {apart} s apart");
         }
         // Killed, with 3D models: dead where it fell (to lie as a ragdoll)
         // until the time showing it's died is up; then back at the start.
