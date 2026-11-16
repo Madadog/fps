@@ -261,6 +261,9 @@ struct Shot {
     /// Where `face` and `track` turn the view, and when.
     face: Vec<(Spot, u32)>,
     track: Vec<(Spot, u32, u32)>,
+    /// `eye` and `look` still to be put to the view (they may name what
+    /// `ahead` puts down, which is there a frame later).
+    placing: bool,
     /// Pictures asked for and saved so far (the run ends once they're all
     /// saved: frames can come faster than they're read back).
     asked: usize,
@@ -271,7 +274,7 @@ impl Shot {
     fn new(run: Run) -> Shot {
         let (face, track) = (faces(run.get("face").unwrap_or("")), tracks(run.get("track").unwrap_or("")));
         let (named, lost) = (HashMap::new(), HashSet::new());
-        Shot { path: run.path, preset: run.preset, frame: 0, walk_frames: 0, menu: false, view: None, named, lost, face, track, asked: 0, saved: 0 }
+        Shot { path: run.path, preset: run.preset, frame: 0, walk_frames: 0, menu: false, view: None, named, lost, face, track, placing: false, asked: 0, saved: 0 }
     }
 
     fn get(&self, key: &str) -> Option<&str> {
@@ -584,9 +587,10 @@ fn deaf(
 }
 
 /// The view the run starts with, once the world's there (frame 2): as
-/// `view` says, from `eye` looking at `look` (points, or things by name),
-/// turned by `yaw` and `pitch`. Then `face=` and `track=`: the view turned
-/// to a thing or a point.
+/// `view` says, from `eye` looking at `look` (points, or things by name:
+/// what `ahead` puts down is there from frame 3, so a name waits for it, up
+/// to frame 10, then said so), turned by `yaw` and `pitch`. Then `face=` and
+/// `track=`: the view turned to a thing or a point.
 fn face(mut shot: ResMut<Shot>, mut player: ResMut<Player>, things: Things) {
     let frame = shot.frame + 1;
     if frame == 2
@@ -613,16 +617,26 @@ fn face(mut shot: ResMut<Shot>, mut player: ResMut<Player>, things: Things) {
             }
             _ => {}
         }
+        shot.placing = true;
+    }
+    if shot.placing && things.current.is_some() {
         let spot = |shot: &Shot, key: &str| shot.get(key).and_then(Spot::parse);
-        if let Some(eye) = spot(&shot, "eye").and_then(|s| shot.find(&things, &player, &s)) {
-            player.set_mode(MoveMode::Noclip);
-            player.pos = eye.0;
+        let (eye, look) = (spot(&shot, "eye"), spot(&shot, "look"));
+        let eye_at = eye.as_ref().map(|s| shot.find(&things, &player, s));
+        let look_at_ = look.as_ref().map(|s| shot.find(&things, &player, s));
+        // (All found, or as long as it's worth waiting.)
+        if eye_at.is_none_or(|f| f.is_some()) && look_at_.is_none_or(|f| f.is_some()) || frame >= 10 {
+            if let Some(eye) = eye_at.flatten() {
+                player.set_mode(MoveMode::Noclip);
+                player.pos = eye.0;
+            }
+            if let Some(target) = look_at_.flatten() {
+                look_at(&mut player, target.0);
+            }
+            player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
+            player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
+            shot.placing = false;
         }
-        if let Some(target) = spot(&shot, "look").and_then(|s| shot.find(&things, &player, &s)) {
-            look_at(&mut player, target.0);
-        }
-        player.yaw += shot.num("yaw").unwrap_or(0.0).to_radians();
-        player.pitch += shot.num("pitch").unwrap_or(0.0).to_radians();
     }
     let wanted: Vec<Spot> = shot.face.iter().filter(|(_, f)| *f == frame).map(|(s, _)| s.clone()).chain(shot.track.iter().filter(|(_, a, b)| (*a..=*b).contains(&frame)).map(|(s, ..)| s.clone())).collect();
     for spot in wanted {
