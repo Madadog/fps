@@ -141,6 +141,7 @@ sounds! {
     Crash = "crash" @ 0.8,
     GearChange = "gear_change" @ 0.35,
     Door = "door" @ 0.5,
+    Horn = "horn" @ 0.7,
     // Going on and on.
     Engine = "engine" @ 0.5,
     Skid = "skid" @ 0.4,

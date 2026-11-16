@@ -137,6 +137,8 @@ pub enum Burst {
     Zap,
     /// Dust kicked up (tyres sliding, something heavy landing).
     Dust,
+    /// A puff from a running engine's exhaust: small, grey, soon gone.
+    Exhaust,
     /// A worn vehicle's engine smoking: pale, then black; flames, burning.
     Fumes,
     Soot,
@@ -451,6 +453,7 @@ fn burst(
             Burst::Trail => &[(Bit::Smoke, 1, 0.5), (Bit::Ember, 1, 0.4)],
             Burst::Zap => &[(Bit::Zap, 8, 1.0)],
             Burst::Dust => &[(Bit::Dust, 3, 0.9)],
+            Burst::Exhaust => &[(Bit::Dust, 2, 0.3)],
             Burst::Fumes => &[(Bit::Fume, 2, 0.3)],
             Burst::Soot => &[(Bit::Soot, 1, 0.3)],
             Burst::Flames => &[(Bit::Flame, 3, 0.45), (Bit::Soot, 1, 0.3)],

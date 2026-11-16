@@ -7,7 +7,9 @@
 //! seat, and sits back (across to it, from the side away from it; the
 //! motorcycle's rider swings a leg over), the controls taken only once sat
 //! down; out is the same the other way, the door shutting by itself after.
-//! At once, if it's going fast.
+//! At once, if it's going fast. Stood before a car's nose or behind its
+//! tail, E opens its bonnet or its boot instead (the jeep's tailgate), to
+//! stay open until it's shut the same way.
 //!
 //! Each is a rigid body in the simulation ([`crate::physics`]): its boxes
 //! meet the world, the props and the other vehicles, sliding and tumbling
@@ -55,24 +57,40 @@
 //! its rims off), throwing its driver out, and leaves a burnt wreck no one
 //! can drive, which in time falls apart: its shell in pieces, what's still
 //! on it thrown whole. The HUD shows what's left; so does the jeep's
-//! third gauge. The gauges' needles show the speed and the revs (the
-//! helicopter's: the rotor's, and how high it is). A car's steering wheel
+//! third gauge, and the sedan's small one. The gauges' needles show the
+//! speed and the revs (the helicopter's: the rotor's, and how high it is).
+//! A car's steering wheel
 //! turns with the steering, up to 120° either way at full lock, its
 //! column running into the dashboard, the driver's hands turning with it.
 //! Its pedals go down as they're pressed, the right foot on whichever is
 //! (the brake slowing, the throttle pulling away or backing up); the
 //! handbrake comes up while it's held, and the gear stick goes through its
-//! gate as the gears change, the right hand going to each. The
+//! gate as the gears change, the right hand going to each, the left foot
+//! pushing the clutch down while it does. The
 //! helicopter's cyclic leans as it tilts, its collective rises as it
 //! climbs and its pedals go with its turn; the motorcycle's bars, fork and
 //! front wheel turn together about its steering head.
 //!
+//! Their lamps are lit as they're used ([`Signals`]): the lights (and the
+//! beams they cast) while someone's in it, unless O has switched them off;
+//! unlit, a lamp shows its lens, and broken it's dark for good. The sedan
+//! has the rest of a car's: brake lamps (and a high one in the rear
+//! window) lit while it brakes, reversing lamps while it backs up,
+//! indicators that flash by themselves while the steering's held over at
+//! low speed, a dashboard that lights up with someone in it (its dials,
+//! its screen, and tell-tales for the lights, the indicators, the
+//! handbrake and a beaten engine), and a light in the roof that's on while
+//! a door's open. J sounds the horn of anything on wheels: wildlife in
+//! earshot takes fright. The sedan's exhaust puffs as it ticks over and
+//! pulls away, and the aerial on its roof whips as it speeds up and slows.
+//!
 //! Their models are built in parts, each turning about its own pivot: the
 //! shell in three zones along it (front, cabin, back; the helicopter's
 //! nose, cabin and tail), the doors (hinged at their front edges, the
-//! windows on them, trimmed inside), the bonnet (an engine under it) and
-//! the boot lid (a floor under it; the jeep's tailgate, with the spare),
-//! each pane of glass, each lamp, a rim on each wheel, and the controls.
+//! windows on them, trimmed inside; the sedan's mirrors on its front ones),
+//! the bonnet (an engine under it) and the boot lid (a floor under it; the
+//! jeep's tailgate, with the spare), each pane of glass, each lamp, a rim
+//! on each wheel, and the controls.
 
 use std::f32::consts::{PI, TAU};
 
@@ -126,6 +144,15 @@ impl Kind {
         }
     }
 
+    /// How high its horn sounds (the sedan's as it's recorded).
+    fn horn(self) -> f32 {
+        match self {
+            Kind::Motorcycle => 1.4,
+            Kind::Jeep => 0.8,
+            _ => 1.0,
+        }
+    }
+
     pub fn cover(self) -> f32 {
         match self {
             Kind::Motorcycle => 0.15,
@@ -142,6 +169,17 @@ impl Kind {
             Kind::Jeep => Vec3::new(0.0, 1.3, -1.5),
             Kind::Helicopter => Vec3::new(0.0, 2.05, 0.8),
         }
+    }
+
+    /// Where its tailpipe ends (in its own frame), if its model has one:
+    /// where its exhaust puffs from.
+    fn exhaust(self) -> Option<Vec3> {
+        (self == Kind::Sedan).then_some(Vec3::new(0.5, 0.22, 2.37))
+    }
+
+    /// What its lid at the back is called (the front one's a bonnet).
+    fn boot(self) -> &'static str {
+        if self == Kind::Jeep { "tailgate" } else { "boot" }
     }
 
     pub(crate) fn spec(self) -> &'static Spec {
@@ -238,6 +276,19 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// Where the foot goes on pedal `k`: a car's brake (0) and throttle
+    /// (1), under the feet, and its clutch (2), left of them (the
+    /// helicopter's: left and right); and where that pedal's hinged, at the
+    /// top of its arm.
+    pub(crate) fn pedal(&self, k: usize) -> Vec3 {
+        if k < 2 { self.feet[k] } else { self.feet[0] + Vec3::new(-0.17, 0.0, 0.0) }
+    }
+
+    fn pedal_hinge(&self, k: usize) -> Vec3 {
+        let f = self.pedal(k);
+        Vec3::new(f.x, self.floor + 0.14, f.z - 0.14)
+    }
+
     /// Its middle, where its weight is centred, which it turns about.
     fn middle(&self) -> Vec3 {
         self.com
@@ -581,6 +632,9 @@ pub struct Cab {
     /// foot is: 0 on the throttle, 1 on the brake.
     pub pedals: [f32; 2],
     pub foot: f32,
+    /// A car's clutch (0 up to 1 down): down while the gear's changed, the
+    /// left foot on it.
+    pub clutch: f32,
     /// The handbrake (0 down to 1 up); the gear stick's knob, in its gate
     /// (across, and along: ahead below 0); where the right hand is: on the
     /// wheel (0), or on the gear stick or the handbrake (1).
@@ -775,7 +829,6 @@ impl Vehicle {
         })
     }
 
-    /// Where the driver sits and sees from.
     /// A car's steering wheel: its hub (in the car's frame), and how it's
     /// turned with the steering (about its column, as far as
     /// [`WHEEL_LOCK`] at full lock). None for those without one.
@@ -826,6 +879,7 @@ impl Vehicle {
                 if cab.hand > 0.7 || !driven {
                     cab.knob = through_gate(cab.knob, gate, KNOB_SPEED * dt);
                 }
+                cab.clutch += ((driven && changing) as u8 as f32 - cab.clutch) * ease(18.0);
                 let hand = (driven && (changing || held)) as u8 as f32;
                 cab.hand += (hand - cab.hand) * ease(20.0);
             }
@@ -847,8 +901,8 @@ impl Vehicle {
                 Some((HEAD, Quat::from_axis_angle(axis, -self.steer * s.steer)))
             }
             Role::Pedal(k) => {
-                let f = s.feet[k];
-                Some((Vec3::new(f.x, s.floor + 0.14, f.z - 0.14), Quat::from_rotation_x(PEDAL_TRAVEL * cab.pedals[k])))
+                let pushed = if k < 2 { cab.pedals[k] } else { cab.clutch };
+                Some((s.pedal_hinge(k), Quat::from_rotation_x(PEDAL_TRAVEL * pushed)))
             }
             Role::Handbrake => Some((s.lever, Quat::from_rotation_x(-LEVER_UP * cab.handbrake))),
             Role::Gear => {
@@ -866,6 +920,8 @@ impl Vehicle {
         self.control(role).map_or(p, |(at, turn)| at + turn * (p - at))
     }
 
+    /// Where the driver sits and sees from, and where their hands and feet
+    /// are on its controls now.
     pub fn seat(&self) -> Seat {
         let s = self.spec();
         let rot = self.shown();
@@ -881,13 +937,14 @@ impl Vehicle {
                 let lever = self.on(Role::Handbrake, s.lever + Vec3::new(0.0, 0.03, 0.2));
                 let other = if cab.handbrake > 0.01 { lever } else { self.on(Role::Gear, s.stick.1) };
                 let right = wheel[1].lerp(other, cab.hand.clamp(0.0, 1.0));
-                let pedal = |k: usize| self.on(Role::Pedal(k), s.feet[k]);
-                let rest = s.feet[0] + Vec3::new(-0.16, 0.0, 0.06);
-                ([wheel[0], right], [rest, pedal(1).lerp(pedal(0), cab.foot.clamp(0.0, 1.0))])
+                let pedal = |k: usize| self.on(Role::Pedal(k), s.pedal(k));
+                // (The left foot waits over the clutch, a little back.)
+                let rest = s.pedal(2) + Vec3::new(0.0, 0.0, 0.06);
+                ([wheel[0], right], [rest.lerp(pedal(2), cab.clutch.clamp(0.0, 1.0)), pedal(1).lerp(pedal(0), cab.foot.clamp(0.0, 1.0))])
             }
             Kind::Motorcycle => (s.grips.map(|g| self.on(Role::Bars, g)), s.feet),
             Kind::Helicopter => {
-                let feet = [0, 1].map(|k| self.on(Role::Pedal(k), s.feet[k]));
+                let feet = [0, 1].map(|k| self.on(Role::Pedal(k), s.pedal(k)));
                 ([self.on(Role::Collective, s.grips[0]), self.on(Role::Cyclic, s.grips[1])], feet)
             }
         };
@@ -1621,6 +1678,20 @@ pub struct Ride {
     /// How it was going last frame (what's loose on it swings as that
     /// changes).
     was: Vec3,
+    /// Its lights' switch (on: they're lit while someone's in it). Which
+    /// way it's indicating (-1 left, 1 right; 0: it isn't), how far towards
+    /// starting to the steering's been held over (-1 to 1) and how long
+    /// it's been flashing (s).
+    pub lamps: bool,
+    pub signal: f32,
+    aim: f32,
+    blink: f32,
+    /// How long the light in its roof stays on yet (s), and that light (if
+    /// its model has the lamp).
+    cabin: f32,
+    glow: Option<Entity>,
+    /// Until its exhaust next puffs (s).
+    puff: f32,
 }
 
 /// A part of a vehicle's model as it is: what it is, where it turns about
@@ -1646,16 +1717,21 @@ struct Piece {
     dark: bool,
     loose: bool,
     gone: bool,
-    /// How far open it is (radians), and how fast it's swinging.
+    /// How far open it is (radians), and how fast it's swinging (an
+    /// aerial: how far it's bent back, and how fast it's whipping).
     open: f32,
     swing: f32,
+    /// (A lamp) lit just now; (a lid) opened by hand, staying open.
+    lit: bool,
+    held: bool,
 }
 
 impl Piece {
     fn new(look: &Look, entity: Entity, layers: [Option<Entity>; 4]) -> Piece {
         let (role, pivot, middle, half, hinge) = (look.role, look.pivot, look.middle, look.half, look.hinge);
         let (harm, worn, open, swing) = (0.0, 0, 0.0, 0.0);
-        Piece { role, pivot, entity, layers, middle, half, hinge, harm, worn, shattered: false, dark: false, loose: false, gone: false, open, swing }
+        let (shattered, dark, loose, gone, lit, held) = (false, false, false, false, false, false);
+        Piece { role, pivot, entity, layers, middle, half, hinge, harm, worn, shattered, dark, loose, gone, open, swing, lit, held }
     }
 
     /// How it's turned about its pivot (open as far as it is).
@@ -1728,6 +1804,72 @@ fn hinge(role: Role, r: Vec3) -> Option<(Vec3, f32)> {
         Role::Boot if r.y > r.z.abs() => Some((Vec3::X, GATE_OPEN)),
         Role::Boot => Some((Vec3::NEG_X, LID_OPEN)),
         _ => None,
+    }
+}
+
+/// How fast a lid opens by hand, and shuts (rad/s).
+const LID_SPEED: (f32, f32) = (2.6, 3.4);
+/// Indicating: how far over the steering's held (a share of full lock) and
+/// for how long (s) before it starts, slower than so fast (m/s); how long
+/// after the steering's let go it stops (s); and how often it flashes (a
+/// second).
+const INDICATE: (f32, f32, f32) = (0.6, 0.3, 16.0);
+const INDICATE_OFF: f32 = 0.7;
+const FLASH: f32 = 1.5;
+/// The light in the roof: how long it stays on after the doors are shut
+/// (s), fading over the last of it; how bright it is.
+const CABIN_STAYS: (f32, f32) = (2.5, 0.6);
+const CABIN_LIGHT: f32 = 16_000.0;
+/// An aerial whipping: how far it bends for each m/s² (rad) and for each
+/// (m/s)² of wind; how fast it springs back (rad/s) and how much of that
+/// dies away; the furthest it bends (rad).
+const WHIP: (f32, f32) = (0.012, 0.0003);
+const WHIP_SPRING: (f32, f32) = (19.0, 0.1);
+const WHIP_MOST: f32 = 0.7;
+/// A horn's heard by wildlife this far off (m), which takes fright.
+const HORN: f32 = 18.0;
+/// The exhaust puffs this often pulling away (below so fast, m/s) or
+/// changing gear, and this often ticking over (s).
+const PUFF: (f32, f32, f32) = (0.12, 5.0, 1.4);
+
+/// What a vehicle's lamps go by, this frame: its lights on; braking;
+/// backing up; the side whose indicators are lit just now (0: neither);
+/// someone in it (its dashboard lit); the handbrake on; the engine having
+/// had a beating; the light in the roof on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Signals {
+    pub lights: bool,
+    pub braking: bool,
+    pub reversing: bool,
+    pub flash: f32,
+    pub ignition: bool,
+    pub handbrake: bool,
+    pub warning: bool,
+    pub cabin: bool,
+}
+
+impl Signals {
+    /// As a letter for each that's on, in order: L(ights), B(raking),
+    /// R(eversing), < or > (an indicator lit just now), D(ashboard),
+    /// H(andbrake), W(arning), C(abin light). For the log.
+    pub fn letters(&self) -> String {
+        let flash = if self.flash < 0.0 { '<' } else { '>' };
+        let on = [(self.lights, 'L'), (self.braking, 'B'), (self.reversing, 'R'), (self.flash != 0.0, flash), (self.ignition, 'D'), (self.handbrake, 'H'), (self.warning, 'W'), (self.cabin, 'C')];
+        on.into_iter().filter(|(on, _)| *on).map(|(_, letter)| letter).collect()
+    }
+
+    /// Whether `lamp` is lit.
+    pub fn shines(&self, lamp: Lamp) -> bool {
+        match lamp {
+            Lamp::Head(_) | Lamp::Tail => self.lights,
+            Lamp::Brake => self.braking,
+            Lamp::Reverse => self.reversing,
+            Lamp::Turn(side) => self.flash == side,
+            Lamp::Dash => self.ignition,
+            Lamp::Handbrake => self.handbrake,
+            Lamp::Warning => self.warning,
+            Lamp::Cabin => self.cabin,
+        }
     }
 }
 
@@ -1838,6 +1980,75 @@ impl Ride {
         }
     }
 
+    /// What its lamps go by now ([`Signals`]), `driven` if someone's in it:
+    /// a wreck's are all out.
+    pub fn signals(&self, driven: bool) -> Signals {
+        let v = &self.v;
+        let whole = self.wrecked.is_none();
+        let on = driven && whole;
+        let car = matches!(v.kind, Kind::Sedan | Kind::Jeep);
+        Signals {
+            lights: on && self.lamps,
+            braking: on && car && v.cab.pedals[0] > 0.1,
+            reversing: on && v.gear < 0,
+            flash: if on && (self.blink * FLASH).fract() < 0.5 { self.signal } else { 0.0 },
+            ignition: on,
+            handbrake: on && v.cab.handbrake > 0.3,
+            warning: on && self.health < 0.6,
+            cabin: whole && self.cabin > 0.0,
+        }
+    }
+
+    /// Which of its lamps of the kind `lamp` are lit (each of its parts
+    /// that's one, in order): for checking.
+    #[cfg(test)]
+    fn lit(&self, lamp: Lamp) -> Vec<bool> {
+        self.pieces.iter().filter(|p| p.role == Role::Lamp(lamp)).map(|p| p.lit).collect()
+    }
+
+    /// The lid someone at `pos` (the middle of their body) is stood by:
+    /// the bonnet from before its nose, the boot from behind its tail (not
+    /// from its sides, where it's got into); which of its parts that is, if
+    /// it has one there still latched, and whether it's open.
+    pub fn lid_by(&self, pos: Vec3) -> Option<(usize, bool)> {
+        let v = &self.v;
+        let main = v.spec().boxes[0];
+        let p = v.heading().inverse() * (pos - v.pos) - main.at;
+        if v.beside(pos).is_some() || p.z.abs() < main.half.z {
+            return None;
+        }
+        let role = if p.z < 0.0 { Role::Bonnet } else { Role::Boot };
+        let k = self.pieces.iter().position(|q| q.role == role && !q.gone && !q.loose)?;
+        Some((k, self.pieces[k].held))
+    }
+
+    /// Its indicators, for `dt`: the steering held well over for a moment
+    /// while it's going slowly starts them flashing that way; let go for a
+    /// moment, they stop. (Only if its model has them.)
+    fn indicate(&mut self, dt: f32) {
+        let turns = self.pieces.iter().any(|p| matches!(p.role, Role::Lamp(Lamp::Turn(_))));
+        let steer = self.controls.steer;
+        let asked = self.driven && turns && steer.abs() > INDICATE.0 && self.v.vel.length() < INDICATE.2;
+        self.blink += dt;
+        if !self.driven || !turns {
+            (self.aim, self.signal) = (0.0, 0.0);
+        } else if asked {
+            let way = steer.signum();
+            if self.aim * way < 0.0 {
+                self.aim = 0.0;
+            }
+            self.aim = (self.aim + way * dt / INDICATE.1).clamp(-1.0, 1.0);
+            if self.aim.abs() >= 1.0 && self.signal != way {
+                (self.signal, self.blink) = (way, 0.0);
+            }
+        } else {
+            self.aim = toward(self.aim, 0.0, dt / INDICATE_OFF);
+            if self.aim == 0.0 {
+                self.signal = 0.0;
+            }
+        }
+    }
+
     /// A wreck that's had its time, or taken all it can: it falls apart.
     pub fn done(&self) -> bool {
         self.wrecked.is_some_and(|t| t > 0.25 && (t >= WRECK_FIRE + WRECK_SMOKE || self.health <= 0.0))
@@ -1858,7 +2069,7 @@ enum Dial {
 /// round it is, what it shows.
 const DIALS: [&[(Vec3, f32, Dial)]; 4] = [
     &[(Vec3::new(0.0, 1.17, -0.575), 0.042, Dial::Speed)],
-    &[(Vec3::new(-0.49, 1.03, -0.62), 0.042, Dial::Revs), (Vec3::new(-0.27, 1.03, -0.62), 0.042, Dial::Speed)],
+    &[(Vec3::new(-0.49, 1.03, -0.6), 0.042, Dial::Revs), (Vec3::new(-0.27, 1.03, -0.6), 0.042, Dial::Speed), (Vec3::new(-0.38, 1.06, -0.6), 0.022, Dial::Health)],
     &[(Vec3::new(-0.53, 1.23, -0.58), 0.04, Dial::Revs), (Vec3::new(-0.31, 1.23, -0.58), 0.05, Dial::Speed), (Vec3::new(-0.12, 1.23, -0.58), 0.04, Dial::Health)],
     &[(Vec3::new(-0.22, 0.915, -1.12), 0.038, Dial::Revs), (Vec3::new(0.0, 0.915, -1.12), 0.038, Dial::Speed), (Vec3::new(0.22, 0.915, -1.12), 0.038, Dial::Height)],
 ];
@@ -1885,6 +2096,11 @@ pub struct Driving {
     /// What's near is near by one of its sides: E gets in there (it's not
     /// got into over its nose or its tail).
     pub door: bool,
+    /// What's near is near by its nose or its tail, where it has a lid to
+    /// open or shut with E: what the lid's called, and whether it's open.
+    pub lid: Option<(&'static str, bool)>,
+    /// What the lamps of the one driven go by just now.
+    pub signals: Signals,
     /// What's near (or driven) lies the wrong way up: E turns it over.
     pub overturned: bool,
     /// Why getting out didn't work, for a moment.
@@ -2203,7 +2419,11 @@ pub struct VehicleAssets {
     base: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     lamps: Handle<StandardMaterial>,
-    /// A lamp gone dark; a shard of glass (a unit box, scaled to its size).
+    /// A lamp that isn't lit (its lens, in its own colour; a light on the
+    /// dashboard, all but black); one gone dark; a shard of glass (a unit
+    /// box, scaled to its size).
+    lens: Handle<StandardMaterial>,
+    unlit: Handle<StandardMaterial>,
     dark: Handle<StandardMaterial>,
     shard: Handle<Mesh>,
     /// Each paint new, worn and battered; and what a wreck's burnt to.
@@ -2214,6 +2434,15 @@ pub struct VehicleAssets {
     /// Per kind, its wreck's pieces: each one's mesh (in the vehicle's
     /// frame), its middle and how far it reaches.
     wreck: [Vec<(Handle<Mesh>, Vec3, Vec3)>; 4],
+}
+
+impl VehicleAssets {
+    /// What a lamp `half` in size (its half size) is made of while it isn't
+    /// lit: its lens; the smallest (the lights on a dashboard), all but
+    /// black.
+    fn off(&self, half: Vec3) -> &Handle<StandardMaterial> {
+        if half.max_element() > SPECK { &self.lens } else { &self.unlit }
+    }
 }
 
 /// A part of a kind's model, as made: what it is, where it turns about, a
@@ -2350,12 +2579,21 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
     let mut pieces = Vec::new();
     for look in &assets.looks[k] {
         let entity = commands.spawn((Transform::from_translation(look.pivot), Visibility::default(), ChildOf(root))).id();
+        // (A lamp starts unlit: [`animate`] lights it.)
+        let lamp = matches!(look.role, Role::Lamp(_));
         let layers = std::array::from_fn(|n| {
             let mesh = look.meshes[n].clone()?;
-            Some(commands.spawn((Mesh3d(mesh), MeshMaterial3d(materials[n].clone()), Transform::default(), ChildOf(entity))).id())
+            let material = if lamp && n == LAMPS { assets.off(look.half) } else { materials[n] };
+            Some(commands.spawn((Mesh3d(mesh), MeshMaterial3d(material.clone()), Transform::default(), ChildOf(entity))).id())
         });
         pieces.push(Piece::new(look, entity, layers));
     }
+    // The light in the roof, under its lamp.
+    let glow = pieces.iter().find(|p| p.role == Role::Lamp(Lamp::Cabin)).map(|p| {
+        // (It doesn't reach the ground under the car: nothing's in its way.)
+        let light = PointLight { intensity: 0.0, range: 1.6, color: Color::srgb(1.0, 0.94, 0.8), shadow_maps_enabled: false, ..default() };
+        commands.spawn((light, Transform::from_translation(p.middle - Vec3::Y * 0.06), ChildOf(root))).id()
+    });
     let mut part = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>, tf: Transform, on: Entity| {
         commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), tf, ChildOf(on))).id()
     };
@@ -2396,7 +2634,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
     // it's driven.
     let (at, down): (&[Vec3], f32) = match v.kind {
         Kind::Motorcycle => (&[Vec3::new(0.0, 1.0, -0.78)], 0.1),
-        Kind::Sedan => (&[Vec3::new(-0.62, 0.83, -2.29), Vec3::new(0.62, 0.83, -2.29)], 0.1),
+        Kind::Sedan => (&[Vec3::new(-0.61, 0.79, -2.29), Vec3::new(0.61, 0.79, -2.29)], 0.1),
         Kind::Jeep => (&[Vec3::new(-0.55, 1.02, -2.18), Vec3::new(0.55, 1.02, -2.18)], 0.1),
         Kind::Helicopter => (&[Vec3::new(0.0, 0.42, -1.58)], 0.7),
     };
@@ -2421,6 +2659,13 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         rims,
         paint,
         was: Vec3::ZERO,
+        lamps: true,
+        signal: 0.0,
+        aim: 0.0,
+        blink: 0.0,
+        cabin: 0.0,
+        glow,
+        puff: 0.0,
     };
     commands.entity(root).insert(ride).id()
 }
@@ -2510,6 +2755,11 @@ fn drive(
     let near_ride = near.and_then(|(e, _)| rides.get(e).ok()).filter(|_| driving.vehicle.is_none());
     driving.near = near_ride.map(|(_, r)| r.v.kind);
     driving.door = near_ride.is_some_and(|(_, r)| r.v.beside(player.pos).is_some());
+    let lid = near_ride.and_then(|(e, r)| r.lid_by(player.pos).map(|(k, open)| (e, k, open)));
+    driving.lid = lid.and_then(|(e, k, open)| {
+        let (_, r) = rides.get(e).ok()?;
+        Some((if r.pieces[k].role == Role::Bonnet { "bonnet" } else { r.v.kind.boot() }, open))
+    });
     (driving.health, driving.burning) = near_ride.map_or((1.0, false), |(_, r)| (r.health, r.burning()));
     driving.overturned = near_ride.is_some_and(|(_, r)| r.v.overturned() && !r.v.flipping());
     // (Unless E picked something up or put it down, or the free camera's
@@ -2540,9 +2790,17 @@ fn drive(
                 }
             }
             (None, None) => {
-                // By one of its sides (it isn't got into over its nose or
-                // its tail), with room to stand at the door there.
-                if let Some((e, _)) = near
+                // By its nose or its tail: the bonnet, or the boot, opened
+                // (to stay open) or shut. By one of its sides (it isn't got
+                // into over its nose or its tail), with room to stand at
+                // the door there: in.
+                if let Some((e, k, open)) = lid {
+                    if let Ok((_, mut ride)) = rides.get_mut(e) {
+                        ride.pieces[k].held = !open;
+                        let at = ride.v.pos + ride.v.rot * ride.pieces[k].middle;
+                        sfx.cue(Sound::Door, Some(at), 0.8, if open { 0.8 } else { 1.15 });
+                    }
+                } else if let Some((e, _)) = near
                     && let Ok((_, ride)) = rides.get(e)
                     && let Some(side) = ride.v.beside(player.pos)
                 {
@@ -2614,6 +2872,19 @@ fn drive(
         (c.handling, c.stick) = (settings.handling, stick(&settings));
         (ride.controls, ride.driven) = (c, driven);
         ride.v.begin(c);
+        // Its horn (J: wildlife in earshot takes fright), and its lights'
+        // switch (O).
+        if held && keys.just_pressed(KeyCode::KeyJ) && ride.v.kind != Kind::Helicopter {
+            let at = ride.v.pos + ride.v.rot * Vec3::new(0.0, 0.8, -1.5);
+            sfx.cue(Sound::Horn, Some(at), 1.0, ride.v.kind.horn());
+            for (_, mut c) in creatures.iter_mut().filter(|(_, c)| c.brain.alive() && c.brain.body.pos.distance(at) < HORN) {
+                c.brain.startle(at);
+            }
+        }
+        if held && keys.just_pressed(KeyCode::KeyO) {
+            ride.lamps = !ride.lamps;
+            sfx.cue(Sound::Flashlight, None, 0.8, if ride.lamps { 1.0 } else { 0.85 });
+        }
         // (Paused, it stands still: no dust, no running into anyone.)
         if !game.simulating() {
             continue;
@@ -2626,6 +2897,18 @@ fn drive(
             ride.dust = 0.05;
             for (k, &(x, z)) in v.spec().wheels.iter().enumerate().filter(|(k, _)| v.skids[*k] > 4.0) {
                 effects.burst(Burst::Dust, v.pos + v.rot * Vec3::new(x, v.travel[k] + 0.05, z), Vec3::Y - v.vel.normalize_or_zero() * 0.5);
+            }
+        }
+        // Its exhaust: a puff now and then ticking over, more pulling away
+        // and at each change of gear (not with the pipe under water).
+        ride.puff -= dt;
+        if driven && ride.puff <= 0.0 && ride.wrecked.is_none()
+            && let Some(pipe) = v.kind.exhaust()
+        {
+            let working = c.throttle != 0.0 && (v.speed().abs() < PUFF.1 || v.shifting > 0.0);
+            ride.puff = if working { PUFF.0 } else { PUFF.2 };
+            if v.wet < 0.2 && v.rev > 0.05 {
+                effects.burst(Burst::Exhaust, v.pos + v.rot * pipe, v.rot * Vec3::Z + Vec3::Y * 0.2);
             }
         }
         // Whoever it runs into fast gets hurt, and thrown (driven or not, as
@@ -2689,7 +2972,7 @@ fn ride_along(
     rides: Query<&Ride>,
     mut cameras: Query<&mut Transform, With<MainCamera>>,
 ) {
-    driving.kind = None;
+    (driving.kind, driving.signals) = (None, Signals::default());
     let Some(ride) = driving.vehicle.and_then(|e| rides.get(e).ok()) else { return };
     let v = &ride.v;
     let mut seat = v.seat();
@@ -2749,6 +3032,7 @@ fn ride_along(
         p.pitch -= p.pitch * settle;
     }
     driving.kind = Some(v.kind);
+    driving.signals = ride.signals(true);
     driving.overturned = v.overturned() && !v.flipping();
     driving.speed = v.speed();
     driving.rotor = v.rotor;
@@ -3023,15 +3307,22 @@ impl Ride {
 }
 
 /// The models: where they are, wheels turning (and steering, and riding up
-/// and down), rotors spinning, the gauges' needles moving, lights on while
-/// driven (and their lamps whole), loose doors and lids swinging.
+/// and down), rotors spinning, the gauges' needles moving, loose doors and
+/// lids swinging, lids opened by hand staying open, the aerial whipping;
+/// each lamp lit as it should be ([`Signals`]: the lights on while driven
+/// unless they're switched off, brake lamps, reversing lamps, indicators,
+/// the dashboard, the light in the roof), the headlights' beams with them.
+#[allow(clippy::too_many_arguments)]
 fn animate(
     time: Res<Time>,
     game: Res<GameState>,
     driving: Res<Driving>,
+    assets: Option<Res<VehicleAssets>>,
     mut rides: Query<(Entity, &mut Ride)>,
     mut transforms: Query<&mut Transform>,
     mut lights: Query<&mut SpotLight>,
+    mut glows: Query<&mut PointLight>,
+    mut materials: Query<&mut MeshMaterial3d<StandardMaterial>>,
 ) {
     // (With the simulation paused they stand as they are: no loose door
     // swings on, no needle or pedal settles.)
@@ -3041,6 +3332,7 @@ fn animate(
         let ride = &mut *ride;
         if dt > 0.0 {
             ride.v.work(ride.controls, ride.driven, dt);
+            ride.indicate(dt);
         }
         // How things are pushed about in it (gravity, its speeding up and
         // slowing down and turning), and the wind of its going.
@@ -3064,14 +3356,32 @@ fn animate(
                     p.swing(feel, wind, dt);
                 }
             } else {
-                p.open = match door {
-                    Some((d, open)) if d == k => open,
-                    _ => toward(p.open, 0.0, 3.0 * dt),
+                p.open = match (door, p.hinge) {
+                    (Some((d, open)), _) if d == k => open,
+                    (_, Some((_, most))) if p.held => toward(p.open, most, LID_SPEED.0 * dt),
+                    _ => toward(p.open, 0.0, if p.held { LID_SPEED.1 } else { 3.0 } * dt),
                 };
             }
             if let Ok(mut tf) = transforms.get_mut(p.entity) {
                 tf.rotation = p.turned();
             }
+        }
+        // The aerial whips back as it speeds up and forward as it slows,
+        // and leans back in the wind of its going.
+        for p in ride.pieces.iter_mut().filter(|p| p.role == Role::Aerial && !p.gone) {
+            let rest = (feel.z * WHIP.0 + wind.z * wind.z.abs() * WHIP.1).clamp(-WHIP_MOST, WHIP_MOST);
+            let (spring, damp) = WHIP_SPRING;
+            p.swing += (spring * spring * (rest - p.open) - 2.0 * damp * spring * p.swing) * dt;
+            p.open = (p.open + p.swing * dt).clamp(-WHIP_MOST, WHIP_MOST);
+            if let Ok(mut tf) = transforms.get_mut(p.entity) {
+                tf.rotation = Quat::from_rotation_x(p.open);
+            }
+        }
+        // The light in the roof: on while a door's open, and a while after.
+        if ride.pieces.iter().any(|p| matches!(p.role, Role::Door(_)) && !p.gone && p.open > 0.03) {
+            ride.cabin = CABIN_STAYS.0;
+        } else {
+            ride.cabin = (ride.cabin - dt).max(0.0);
         }
         // The gauges: how fast it's going (up to a little over its top
         // speed), the revs (the rotor's), what it can take yet, how high
@@ -3127,13 +3437,37 @@ fn animate(
                 tf.rotation = Quat::from_rotation_x(v.spin * TAIL);
             }
         }
-        // (A pair each a little less bright than one alone.)
+        // Each lamp lit or not, as it should be now (one that's broken stays
+        // dark; a wreck's are burnt with the rest of it).
+        let signals = ride.signals(driven);
+        let whole = ride.wrecked.is_none();
+        for p in ride.pieces.iter_mut().filter(|p| !p.gone) {
+            let Role::Lamp(lamp) = p.role else { continue };
+            let works = whole && !p.dark;
+            let lit = works && signals.shines(lamp);
+            if lit != p.lit
+                && works
+                && let Some(assets) = &assets
+                && let Some(mut material) = p.layers[LAMPS].and_then(|layer| materials.get_mut(layer).ok())
+            {
+                material.0 = if lit { assets.lamps.clone() } else { assets.off(p.half).clone() };
+            }
+            p.lit = lit;
+        }
+        // The headlights' beams, each while its lamp's lit and whole. (A
+        // pair each a little less bright than one alone.)
         let bright = if ride.lights.len() > 1 { 2.2e6 } else { 3.0e6 };
         for (k, &light) in ride.lights.iter().enumerate() {
-            let whole = !ride.pieces.iter().any(|p| p.role == Role::Lamp(Some(k)) && (p.dark || p.gone));
+            let whole = !ride.pieces.iter().any(|p| p.role == Role::Lamp(Lamp::Head(k)) && (p.dark || p.gone));
             if let Ok(mut light) = lights.get_mut(light) {
-                light.intensity = if driven && whole { bright } else { 0.0 };
+                light.intensity = if signals.lights && whole { bright } else { 0.0 };
             }
+        }
+        // The light in the roof (fading out), while its lamp's whole.
+        if let Some(mut glow) = ride.glow.and_then(|e| glows.get_mut(e).ok()) {
+            let whole = !ride.pieces.iter().any(|p| p.role == Role::Lamp(Lamp::Cabin) && (p.dark || p.gone));
+            let on = if signals.cabin && whole { (ride.cabin / CABIN_STAYS.1).min(1.0) } else { 0.0 };
+            glow.intensity = CABIN_LIGHT * on;
         }
     }
 }
@@ -3165,7 +3499,7 @@ fn assets(
         };
         build().into_iter().map(look).collect()
     });
-    let wheels = Kind::ALL.map(|k| wheel(k.spec().wheel));
+    let wheels = Kind::ALL.map(wheel);
     let (rotor, tail) = rotors();
     let wreck = std::array::from_fn(|k| {
         // (Fewer for the motorcycle: it's small.)
@@ -3212,6 +3546,8 @@ fn assets(
             ..default()
         }),
         lamps: material(StandardMaterial { unlit: true, ..default() }),
+        lens: material(solid(srgb(150, 150, 158), 0.12, 0.6)),
+        unlit: material(solid(srgb(46, 46, 50), 0.4, 0.3)),
         dark: material(solid(srgb(90, 90, 92), 0.25, 0.5)),
         shard: mesh(Cuboid::from_size(Vec3::ONE).into()),
         paints,
@@ -3255,6 +3591,11 @@ fn wreck_pieces(parts: &[Part], pieces: usize) -> Vec<(Shape, Vec3, Vec3)> {
     shell.shatter(pieces, 7 * pieces as u64, srgb(40, 37, 35))
 }
 
+/// A part smaller than this (its half size, m) is one of the lights on a
+/// dashboard: black while it isn't lit, and not thrown as a wreck falls
+/// apart.
+const SPECK: f32 = 0.03;
+
 /// What a wreck throws as it falls apart: a piece of its shell (its mesh
 /// and material), or something of it whole (its entity, placed so from its
 /// middle).
@@ -3282,7 +3623,9 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
         thrown.push((Thrown::Whole(tail, Transform::IDENTITY), Vec3::new(0.14, 1.85, 5.15), Vec3::new(0.05, 0.4, 0.4)));
     }
     // (The doors and lids before what's inside.)
-    let mut whole: Vec<&Piece> = ride.pieces.iter().filter(|p| !p.gone && !matches!(p.role, Role::Shell(_) | Role::Pane)).collect();
+    // (Not the smallest of them, the lights on the dashboard: too small to see go.)
+    let mut whole: Vec<&Piece> =
+        ride.pieces.iter().filter(|p| !p.gone && !matches!(p.role, Role::Shell(_) | Role::Pane) && p.half.max_element() > SPECK).collect();
     whole.sort_by_key(|p| p.hinge.is_none());
     for p in whole {
         let centre = p.moved(p.middle);
@@ -3338,9 +3681,116 @@ fn c((r, g, b): (u8, u8, u8)) -> Color {
     srgb(r, g, b)
 }
 
-/// A tyre and its rim, the axle along x.
-fn wheel((r, w): (f32, f32)) -> (Shape, Shape) {
+/// A solid turned about the x axis through `at`: `profile` its outline, as
+/// (along the axis, out from it), going round it with the outside on its
+/// left; `sides` sided; each stretch of the outline in the colour `color`
+/// gives it.
+fn lathe(s: &mut Shape, at: Vec3, profile: &[(f32, f32)], sides: usize, color: impl Fn(usize) -> Color) {
+    let ring = |x: f32, r: f32, k: usize| {
+        let t = TAU * k as f32 / sides as f32;
+        at + Vec3::new(x, r * t.cos(), r * t.sin())
+    };
+    for (n, pair) in profile.windows(2).enumerate() {
+        let ((x0, r0), (x1, r1)) = (pair[0], pair[1]);
+        for k in 0..sides {
+            let t = TAU * (k as f32 + 0.5) / sides as f32;
+            let out = Vec3::new(r0 - r1, (x1 - x0) * t.cos(), (x1 - x0) * t.sin()).normalize_or_zero();
+            let q = [ring(x0, r0, k), ring(x0, r0, k + 1), ring(x1, r1, k + 1), ring(x1, r1, k)];
+            let inside = (q[0] + q[1] + q[2] + q[3]) * 0.25 - out;
+            // (On the axis, a ring's a point.)
+            if r0 <= 0.0 {
+                s.tri(q[0], q[2], q[3], inside, color(n));
+            } else if r1 <= 0.0 {
+                s.tri(q[0], q[1], q[2], inside, color(n));
+            } else {
+                s.quad(q, inside, color(n));
+            }
+        }
+    }
+}
+
+/// A flat piece: `outline` one face of it (a convex one, its corners in
+/// order round it), the other `back` from that; closed round its edge.
+fn prism(s: &mut Shape, outline: &[Vec3], back: Vec3, color: Color) {
+    let n = outline.len();
+    let middle = outline.iter().sum::<Vec3>() / n as f32 + back * 0.5;
+    for k in 1..n - 1 {
+        s.tri(outline[0], outline[k], outline[k + 1], middle, color);
+        s.tri(outline[0] + back, outline[k] + back, outline[k + 1] + back, middle, color);
+    }
+    for k in 0..n {
+        let (a, b) = (outline[k], outline[(k + 1) % n]);
+        s.quad([a, b, b + back, a + back], middle, color);
+    }
+}
+
+/// A wing over a wheel: a panel from `x.0` (its inside) out to `x.1`, from
+/// `z.0` to `z.1` along and from `y.0` up to `y.1`, with an arch cut
+/// through it round the wheel at `hub` (along, up), `r` in radius: no
+/// wider than the panel, nor higher. (Its top and its ends, against the
+/// body, are left open.)
+fn wing(s: &mut Shape, x: (f32, f32), z: (f32, f32), y: (f32, f32), hub: (f32, f32), r: f32, color: Color) {
+    const STEPS: usize = 8;
+    let at = |x: f32, p: Vec2| Vec3::new(x, p.y, p.x);
+    // Where the arch meets the panel's foot, as an angle up from level.
+    let foot = ((y.0 - hub.1) / r).clamp(-1.0, 1.0).asin();
+    let middle = (x.0 + x.1) * 0.5;
+    for (end, from) in [(z.0, PI - foot), (z.1, foot)] {
+        // From the foot of the arch on this side up to its top, and the
+        // corner of the panel over it: the panel's a fan from there.
+        let arc: Vec<Vec2> = (0..=STEPS)
+            .map(|k| {
+                let a = from + (PI * 0.5 - from) * k as f32 / STEPS as f32;
+                Vec2::new(hub.0 + r * a.cos(), hub.1 + r * a.sin())
+            })
+            .collect();
+        let (corner, low) = (Vec2::new(end, y.1), Vec2::new(end, y.0));
+        let mut fan = vec![low];
+        fan.extend(&arc);
+        for pair in fan.windows(2).filter(|p| p[0].distance(p[1]) > 2e-3) {
+            for (face, behind) in [(x.1, x.0), (x.0, x.1)] {
+                s.tri(at(face, corner), at(face, pair[0]), at(face, pair[1]), at(behind, (corner + pair[0] + pair[1]) / 3.0), color);
+            }
+        }
+        // The arch's lip, facing the wheel; the panel's foot, facing down.
+        for pair in arc.windows(2) {
+            let mid = at(middle, (pair[0] + pair[1]) * 0.5);
+            let away = mid * 2.0 - at(middle, Vec2::new(hub.0, hub.1));
+            s.quad([at(x.0, pair[0]), at(x.1, pair[0]), at(x.1, pair[1]), at(x.0, pair[1])], away, color);
+        }
+        if low.distance(arc[0]) > 2e-3 {
+            let mid = at(middle, (low + arc[0]) * 0.5);
+            s.quad([at(x.0, low), at(x.1, low), at(x.1, arc[0]), at(x.0, arc[0])], mid + Vec3::Y, color);
+        }
+    }
+}
+
+/// A kind's tyre and its rim, the axle along x.
+fn wheel(kind: Kind) -> (Shape, Shape) {
+    let (r, w) = kind.spec().wheel;
     let (mut tyre, mut rim) = (Shape::default(), Shape::default());
+    if kind == Kind::Sedan {
+        // The tyre, its shoulders rounded off, round a steel wheel; over
+        // that a cap either side (the rim that comes off): dished, slotted
+        // (so it's seen to turn), a boss in its middle.
+        let h = w * 0.5;
+        let bore = r * 0.58;
+        lathe(&mut tyre, Vec3::ZERO, &[(-h, bore), (-h, r * 0.9), (-h * 0.7, r), (h * 0.7, r), (h, r * 0.9), (h, bore), (-h, bore)], 16, |_| c((28, 28, 30)));
+        tyre.tube(Vec3::X * -0.03, Vec3::X * 0.03, (bore, bore), 16, c((52, 52, 56)));
+        let face = [(h + 0.004, 0.0), (h + 0.004, 0.036), (h - 0.002, 0.046), (h - 0.005, 0.15), (h + 0.002, 0.168), (h + 0.002, bore - 0.004), (h - 0.012, bore + 0.003)];
+        let mut outline: Vec<(f32, f32)> = face.iter().map(|&(x, r)| (-x, r)).collect();
+        outline.extend(face.iter().rev());
+        let n = outline.len() - 1;
+        lathe(&mut rim, Vec3::ZERO, &outline, 16, |k| c(if k == 2 || k == n - 3 { (126, 128, 134) } else { METAL }));
+        for side in [-1.0f32, 1.0] {
+            for k in 0..8 {
+                let a = TAU * k as f32 / 8.0;
+                let at = |r: f32, da: f32| Vec3::new((h + 0.0005) * side, r * (a + da).cos(), r * (a + da).sin());
+                rim.quad([at(0.08, -0.16), at(0.08, 0.16), at(0.135, 0.13), at(0.135, -0.13)], Vec3::ZERO, c((18, 18, 20)));
+            }
+        }
+        return (tyre, rim);
+    }
     tyre.tube(Vec3::X * (-w * 0.5), Vec3::X * (w * 0.5), (r, r), 14, c((28, 28, 30)));
     rim.tube(Vec3::X * (-w * 0.5 - 0.006), Vec3::X * (w * 0.5 + 0.006), (r * 0.55, r * 0.55), 10, c(METAL));
     (tyre, rim)
@@ -3443,8 +3893,8 @@ pub enum Role {
     Boot,
     /// A pane of glass.
     Pane,
-    /// A lamp, and which of the vehicle's lights it casts (if any).
-    Lamp(Option<usize>),
+    /// A lamp, and what it's for (which says when it's lit).
+    Lamp(Lamp),
     /// The controls: a car's steering wheel; the motorcycle's handlebar
     /// with its fork; a pedal (a car's brake 0 and throttle 1; the
     /// helicopter's left 0 and right 1); the handbrake; the gear stick; the
@@ -3456,9 +3906,35 @@ pub enum Role {
     Gear,
     Cyclic,
     Collective,
+    /// A radio aerial, standing on its foot (its pivot), whipping back and
+    /// forth as the vehicle speeds up and slows.
+    Aerial,
 }
 
-/// A part of a vehicle's model: what it is, what it turns about (its pivot,
+/// What a lamp is for: when it's lit ([`Ride::shines`]). Unlit, its lens
+/// shows; broken, it's dark for good.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lamp {
+    /// A headlight (the helicopter's searchlight), casting that one of the
+    /// vehicle's lights: lit with the lights.
+    Head(usize),
+    /// A tail lamp, or any other that's lit with the lights (the
+    /// helicopter's at its sides and tail, the dashboard's tell-tale).
+    Tail,
+    /// Lit while it brakes; while it's backing up; flashing as it turns to
+    /// side `.0` (-1 left, 1 right: outside, and the arrow on the dashboard).
+    Brake,
+    Reverse,
+    Turn(f32),
+    /// The dashboard's dials and its screen: lit while someone's in it.
+    Dash,
+    /// The dashboard's warnings: the handbrake's on; the engine's had a
+    /// beating.
+    Handbrake,
+    Warning,
+    /// The light in the roof: on while a door's open, and a little after.
+    Cabin,
+}
 /// in the vehicle's frame), and its four layers (body, paintwork, glass,
 /// lamps), built in the vehicle's frame.
 pub(crate) struct Part {
@@ -3512,15 +3988,23 @@ impl Model {
 }
 
 /// Pedals under the feet (over the cab's floor), each hinged at the top
-/// of its arm (where [`Vehicle::control`] has it): a car's left the brake,
-/// its right the throttle.
+/// of its arm (where [`Vehicle::control`] has it): a car's the brake, the
+/// throttle right of it and the clutch left of it, each on a bracket
+/// standing on the floor.
 fn pedals(m: &mut Model, s: &Spec) {
     let floor = s.floor;
-    for (k, f) in s.feet.into_iter().enumerate() {
-        let pivot = Vec3::new(f.x, floor + 0.14, f.z - 0.14);
+    let car = !s.gears.is_empty();
+    for k in 0..if car { 3 } else { 2 } {
+        let f = s.pedal(k);
+        let pivot = s.pedal_hinge(k);
         let pedal = &mut m.part(Role::Pedal(k), pivot)[BODY];
         pedal.cuboid(Vec3::new(f.x, floor + 0.05, f.z - 0.04), Vec3::new(0.045, 0.01, 0.075), Quat::from_rotation_x(-0.5), c(TRIM));
         pedal.tube(Vec3::new(f.x, floor + 0.07, f.z - 0.1), pivot, (0.01, 0.01), 4, c(DARK));
+        if car {
+            let bracket = &mut m.part(Role::Shell(1), Vec3::ZERO)[BODY];
+            slab(bracket, (f.x - 0.016, f.x + 0.016), (floor, pivot.y + 0.012), (pivot.z - 0.03, pivot.z - 0.012), c(DARK));
+            bracket.tube(pivot - Vec3::X * 0.024, pivot + Vec3::X * 0.024, (0.007, 0.007), 4, c(METAL));
+        }
     }
 }
 
@@ -3597,17 +4081,34 @@ fn window_part(glass: &Shape, (z0, z1): (f32, f32)) -> Shape {
     glass.clone().clip(Vec3::Z * z0, Vec3::NEG_Z).clip(Vec3::Z * z1, Vec3::Z)
 }
 
+/// The sedan's doors on each side, front then back: from and to along it,
+/// and whether the window's wound by hand.
+const SEDAN_DOORS: [(f32, f32, bool); 2] = [(-0.93, 0.22, false), (0.25, 0.98, true)];
+/// How big round the arches over its wheels are.
+const ARCH: f32 = 0.38;
+/// Its lamps' colours: indicators, tail lamps, brake lamps, the dials.
+const AMBER: (u8, u8, u8) = (255, 168, 40);
+const TAIL_RED: (u8, u8, u8) = (176, 24, 24);
+const BRAKE_RED: (u8, u8, u8) = (255, 52, 40);
+const DIAL: (u8, u8, u8) = (210, 236, 255);
+
+/// A door of the sedan's: its part's pivot (its hinge, at its front edge).
+fn sedan_door(side: f32, z0: f32) -> (Role, Vec3) {
+    (Role::Door(side), Vec3::new(0.86 * side, 0.66, z0))
+}
+
 fn sedan() -> Vec<Part> {
     let mut m = Model::default();
-    let [mut body, mut paint, glass, mut lamps] = [(); 4].map(|_| Shape::default());
+    let [mut body, mut paint, glass, lamps] = [(); 4].map(|_| Shape::default());
     let w = Color::WHITE;
     let s = &SEDAN;
     // The engine bay and the boot, open on top (their lids are parts of
-    // their own), down to the wheel wells and the underside; the doors
-    // between them parts of their own, the pillars between those the
-    // shell's; the roof on its pillars, high enough for a head.
+    // their own), down to the wheel wells and the underside; the wings
+    // between, arched over the wheels; the doors parts of their own, the
+    // pillars between those the shell's; the roof on its pillars, high
+    // enough for a head.
     // (Their floors above the wheels, solid down to the underside beyond.)
-    for z in [(-2.25, -1.75), (1.75, 2.25)] {
+    for z in [(-2.25, -1.76), (1.76, 2.25)] {
         slab(&mut paint, (-0.9, 0.9), (0.32, 0.72), z, w);
     }
     bay(&mut paint, (-0.9, 0.9), (0.72, 0.97), (-2.25, -0.95), 0.06, w);
@@ -3619,9 +4120,19 @@ fn sedan() -> Vec<Part> {
             slab(&mut paint, x, (0.32, 1.0), z, w);
         }
         slab(&mut paint, x, (0.72, 1.0), (1.0, 1.55), w);
+        // The wings, and the wells behind them lined: over the tyre, and
+        // before and behind it.
+        let lined = span(0.62 * side, 0.82 * side);
+        for (z, hub) in [((-1.76, -0.95), s.wheels[0].1), ((1.0, 1.76), s.wheels[2].1)] {
+            wing(&mut paint, (0.82 * side, 0.9 * side), z, (0.32, 0.72), (hub, s.wheel.0), ARCH, w);
+            slab(&mut body, lined, (0.7, 0.72), z, c(DARK));
+            slab(&mut body, lined, (0.32, 0.7), (z.0, z.0 + 0.015), c(DARK));
+            slab(&mut body, lined, (0.32, 0.7), (z.1 - 0.015, z.1), c(DARK));
+        }
         // The doors, hinged along their front edges.
-        for (z0, z1, crank) in [(-0.93, 0.22, false), (0.25, 0.98, true)] {
-            let door = m.part(Role::Door(side), Vec3::new(0.86 * side, 0.66, z0));
+        for (z0, z1, crank) in SEDAN_DOORS {
+            let (role, pivot) = sedan_door(side, z0);
+            let door = m.part(role, pivot);
             slab(&mut door[PAINT], x, (0.32, 1.0), (z0, z1), w);
             door_inside(&mut door[BODY], side, 0.82 * side, (0.42, 0.98), (z0, z1), crank);
         }
@@ -3635,9 +4146,6 @@ fn sedan() -> Vec<Part> {
     // The lids: the bonnet hinged at the windscreen, the boot at its front.
     slab(&mut m.part(Role::Bonnet, Vec3::new(0.0, 1.0, -0.95))[PAINT], (-0.9, 0.9), (0.97, 1.0), (-2.25, -0.95), w);
     slab(&mut m.part(Role::Boot, Vec3::new(0.0, 1.0, 1.6))[PAINT], (-0.9, 0.9), (0.97, 1.0), (1.6, 2.25), w);
-    // Under the bonnet the engine; in the boot, its floor.
-    engine(&mut body, Vec3::new(0.0, 0.78, -1.65), Vec3::new(0.32, 0.06, 0.38));
-    slab(&mut body, (-0.84, 0.84), (0.78, 0.8), (1.66, 2.19), c(TRIM));
     let inside = Vec3::new(0.0, 1.3, 0.25);
     // Windscreen and rear window: wide at the bottom, sloping in; the side
     // windows, each door's riding on it.
@@ -3650,116 +4158,334 @@ fn sedan() -> Vec<Part> {
         let x = 0.785 * side;
         let mut window = Shape::default();
         window.quad([Vec3::new(x, 1.0, -0.93), Vec3::new(x, 1.0, 1.53), Vec3::new(x * 0.96, 1.72, 1.08), Vec3::new(x * 0.96, 1.72, -0.58)], inside, w);
-        for (z0, z1) in [(-0.93, 0.22), (0.25, 0.98)] {
-            m.part(Role::Door(side), Vec3::new(0.86 * side, 0.66, z0))[GLASS].append(window_part(&window, (z0, z1)));
+        for (z0, z1, _) in SEDAN_DOORS {
+            let (role, pivot) = sedan_door(side, z0);
+            m.part(role, pivot)[GLASS].append(window_part(&window, (z0, z1)));
         }
         m.part(Role::Pane, Vec3::new(x, 1.3, 1.2))[GLASS].append(window_part(&window, (0.98, 1.53)));
     }
-    // Underneath (the whole width but where the tyres are), bumpers,
-    // grille, the wheel wells (between the tyres, down to the underside).
-    for z in [(-2.1, -1.75), (-0.95, 1.0), (1.75, 2.1)] {
-        slab(&mut body, (-0.86, 0.86), (0.26, 0.32), z, c(DARK));
-    }
-    for z in [(-2.3, -2.25), (2.25, 2.3)] {
-        slab(&mut body, (-0.88, 0.88), (0.36, 0.56), z, c(TRIM));
-    }
-    slab(&mut body, (-0.42, 0.42), (0.62, 0.8), (-2.26, -2.25), c(DARK));
-    for z in [(-1.75, -0.95), (1.0, 1.75)] {
-        slab(&mut body, (-0.62, 0.62), (0.26, 0.72), z, c(DARK));
-    }
-    // Inside: the floor (up over the rear wheels), the firewall, the
-    // dashboard (inside the glass), the lining under the roof, seats, the
-    // wheel's column into the dashboard, pedals, the gear stick and the
-    // handbrake between the seats.
-    slab(&mut body, (-0.82, 0.82), (0.32, 0.42), (-0.95, 1.0), c(DARK));
-    slab(&mut body, (-0.82, 0.82), (0.72, 0.8), (1.0, 1.55), c(DARK));
-    slab(&mut body, (-0.82, 0.82), (0.42, 0.99), (-0.95, -0.93), c(DARK));
-    slab(&mut body, (-0.76, 0.76), (1.0, 1.12), (-0.86, -0.62), c(DARK));
-    slab(&mut body, (-0.74, 0.74), (1.69, 1.72), (-0.58, 1.08), c(TRIM));
-    for x in [-0.38f32, 0.38] {
-        slab(&mut body, (x - 0.25, x + 0.25), (0.42, 0.6), (-0.15, 0.45), c(SEAT));
-        slab(&mut body, (x - 0.25, x + 0.25), (0.42, 1.25), (0.45, 0.53), c(SEAT));
-    }
-    // (The back seat's back stays clear of the rear window sloping in over it.)
-    slab(&mut body, (-0.7, 0.7), (0.8, 0.95), (1.0, 1.28), c(SEAT));
-    slab(&mut body, (-0.7, 0.7), (0.8, 1.2), (1.28, 1.36), c(SEAT));
-    let hub = (s.grips[0] + s.grips[1]) * 0.5;
-    steering_wheel_column(&mut body, hub, Vec3::new(-0.38, 1.03, -0.68));
-    m.part(Role::Steering, hub)[BODY].append(steering_wheel().moved(hub));
-    pedals(&mut m, s);
-    gear_stick(&mut m, s);
-    handbrake(&mut m, s);
-    for (k, x) in [-0.62f32, 0.62].into_iter().enumerate() {
-        slab(&mut m.part(Role::Lamp(Some(k)), Vec3::new(x, 0.83, -2.255))[LAMPS], (x - 0.2, x + 0.2), (0.76, 0.9), (-2.265, -2.245), Color::WHITE);
-        slab(&mut m.part(Role::Lamp(None), Vec3::new(x, 0.85, 2.255))[LAMPS], (x - 0.18, x + 0.18), (0.8, 0.9), (2.245, 2.265), srgb(220, 30, 30));
-    }
-    sedan_details(&mut m, &mut body, &mut lamps);
+    sedan_ends(&mut m, &mut body);
+    sedan_sides(&mut m, &mut body);
+    sedan_under(&mut body);
+    sedan_bays(&mut body);
+    sedan_cabin(&mut m, &mut body, s);
     m.shell([body, paint, glass, lamps], (-0.95, 1.55));
     m.done()
 }
 
-/// The sedan's finer points. Outside: the bonnet's and the boot's seams,
-/// a badge on each and a handle on the boot; each door's outline, its
-/// handle, the trim along the windows' foot, mirrors on the front doors;
-/// number plates. Inside: the dashboard's gauges under their hood, its
-/// vents, the glovebox; the console down the middle with its screen.
-fn sedan_details(m: &mut Model, body: &mut Shape, lamps: &mut Shape) {
-    let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
-    // Bonnet and boot lids, on top.
+/// The sedan's nose and tail. Bumpers wrapped round the corners, a rubber
+/// strip along each, an air dam under the front one; the grille's slats in
+/// their frame, with a badge; the headlamps in their bezels, fluted, and
+/// the indicators round the corners beside them; behind, the lamps in a
+/// row each side (indicator, tail over brake, reversing), the boot's
+/// handle and badge; number plates; the lids' seams, the washers' jets,
+/// the wipers lying on the windscreen's foot.
+fn sedan_ends(m: &mut Model, body: &mut Shape) {
+    let v = Vec3::new;
+    for (out, z) in [(-1.0f32, -2.25f32), (1.0, 2.25)] {
+        let far = z + 0.05 * out;
+        slab(body, (-0.9, 0.9), (0.36, 0.56), span(z, far), c(TRIM));
+        for side in [-1.0f32, 1.0] {
+            slab(body, span(0.9 * side, 0.925 * side), (0.38, 0.54), span(far, z - 0.23 * out), c(TRIM));
+            // (The strip stops short of the front plate, which is on it.)
+            let from = if out < 0.0 { 0.3 } else { 0.0 };
+            slab(body, span(from * side, 0.9 * side), (0.44, 0.48), span(far, far + 0.008 * out), c(DARK));
+        }
+    }
+    slab(body, (-0.84, 0.84), (0.2, 0.32), (-2.24, -2.1), c(DARK));
+    plate(body, v(0.0, 0.46, -2.3), -1.0);
+    plate(body, v(0.0, 0.64, 2.25), 1.0);
+    // The grille between the headlamps.
+    slab(body, (-0.4, 0.4), (0.66, 0.88), (-2.262, -2.25), c((20, 20, 22)));
+    for k in 0..4 {
+        let y = 0.695 + k as f32 * 0.05;
+        slab(body, (-0.39, 0.39), (y - 0.008, y + 0.008), (-2.27, -2.262), c(METAL));
+    }
+    for y in [(0.645, 0.66), (0.88, 0.895)] {
+        slab(body, (-0.415, 0.415), y, (-2.268, -2.25), c(METAL));
+    }
+    body.tube(v(0.0, 0.77, -2.256), v(0.0, 0.77, -2.278), (0.05, 0.05), 10, c(METAL));
+    for (k, side) in [-1.0f32, 1.0].into_iter().enumerate() {
+        // In front: a headlamp, and the indicator round the corner.
+        slab(body, span(0.42 * side, 0.8 * side), (0.68, 0.9), (-2.258, -2.25), c(DARK));
+        let head = &mut m.part(Role::Lamp(Lamp::Head(k)), v(0.61 * side, 0.79, -2.26))[LAMPS];
+        slab(head, span(0.44 * side, 0.78 * side), (0.7, 0.88), (-2.27, -2.258), Color::WHITE);
+        for x in [0.525f32, 0.61, 0.695] {
+            slab(head, span((x - 0.006) * side, (x + 0.006) * side), (0.71, 0.87), (-2.273, -2.27), srgb(196, 208, 226));
+        }
+        let turn = &mut m.part(Role::Lamp(Lamp::Turn(side)), v(0.86 * side, 0.79, -2.25))[LAMPS];
+        slab(turn, span(0.805 * side, 0.9 * side), (0.7, 0.88), (-2.27, -2.25), c(AMBER));
+        slab(turn, span(0.9 * side, 0.912 * side), (0.7, 0.88), (-2.27, -2.13), c(AMBER));
+        // Behind: the lamps in their surround, from the corner in.
+        slab(body, span(0.4 * side, 0.9 * side), (0.72, 0.92), (2.25, 2.256), c(DARK));
+        let turn = &mut m.part(Role::Lamp(Lamp::Turn(side)), v(0.83 * side, 0.82, 2.26))[LAMPS];
+        slab(turn, span(0.74 * side, 0.9 * side), (0.74, 0.9), (2.256, 2.27), c(AMBER));
+        slab(turn, span(0.9 * side, 0.912 * side), (0.74, 0.9), (2.14, 2.27), c(AMBER));
+        let x = span(0.58 * side, 0.74 * side);
+        slab(&mut m.part(Role::Lamp(Lamp::Tail), v(0.66 * side, 0.86, 2.26))[LAMPS], x, (0.82, 0.9), (2.256, 2.268), c(TAIL_RED));
+        slab(&mut m.part(Role::Lamp(Lamp::Brake), v(0.66 * side, 0.78, 2.26))[LAMPS], x, (0.74, 0.82), (2.256, 2.268), c(BRAKE_RED));
+        let back = &mut m.part(Role::Lamp(Lamp::Reverse), v(0.51 * side, 0.82, 2.26))[LAMPS];
+        slab(back, span(0.44 * side, 0.58 * side), (0.74, 0.9), (2.256, 2.266), srgb(236, 238, 240));
+    }
+    // The boot's handle over the plate, its badge and its name.
+    slab(body, (-0.16, 0.16), (0.72, 0.745), (2.25, 2.262), c(METAL));
+    body.tube(v(0.0, 0.84, 2.25), v(0.0, 0.84, 2.262), (0.035, 0.035), 10, c(METAL));
+    slab(body, (-0.34, -0.2), (0.8, 0.826), (2.25, 2.257), c(METAL));
+    // The lids, on top.
     let bonnet = &mut m.part(Role::Bonnet, v(0.0, 1.0, -0.95))[BODY];
     panel(bonnet, [v(-0.86, 1.0, -2.22), v(0.86, 1.0, -2.22), v(0.86, 1.0, -1.0), v(-0.86, 1.0, -1.0)], Vec3::Y);
-    bonnet.tube(v(0.0, 1.0, -2.1), v(0.0, 1.012, -2.1), (0.04, 0.04), 10, c(METAL));
+    for x in [-0.32f32, 0.32] {
+        bonnet.tube(v(x, 1.0, -1.1), v(x, 1.012, -1.095), (0.014, 0.01), 5, c(DARK));
+    }
     panel(&mut m.part(Role::Boot, v(0.0, 1.0, 1.6))[BODY], [v(-0.86, 1.0, 1.64), v(0.86, 1.0, 1.64), v(0.86, 1.0, 2.22), v(-0.86, 1.0, 2.22)], Vec3::Y);
-    body.tube(v(0.0, 0.84, 2.25), v(0.0, 0.84, 2.262), (0.035, 0.035), 10, c(METAL));
-    slab(body, (-0.16, 0.16), (0.72, 0.745), (2.25, 2.262), c(METAL));
+    // The wipers: each an arm from its spindle at the windscreen's foot, the
+    // blade lying along it, a little off the glass.
+    let on_glass = |x: f32, up: f32| v(x, 1.0 + up * 0.899, -0.95 + up * 0.437) + v(0.0, 0.437, -0.899) * 0.014;
+    for x in [-0.5f32, 0.08] {
+        body.tube(v(x, 0.995, -0.955), on_glass(x, 0.02), (0.016, 0.012), 5, c(DARK));
+        body.tube(on_glass(x, 0.02), on_glass(x + 0.3, 0.055), (0.006, 0.006), 4, c(DARK));
+        body.tube(on_glass(x + 0.08, 0.05), on_glass(x + 0.52, 0.06), (0.011, 0.011), 4, c((20, 20, 22)));
+    }
+}
+
+/// The sedan's sides, its roof and what hangs under them. Each door's
+/// outline, its handle in a recess, a keyhole (the front ones), a rubbing
+/// strip along it and on over the wings, the trim along the windows' foot;
+/// a mirror on each front door, in the corner of its window; the bonnet's
+/// line down the wings, a repeater on each; the filler's flap; mud flaps
+/// behind the wheels; gutters along the roof, and an aerial on it.
+fn sedan_sides(m: &mut Model, body: &mut Shape) {
+    let v = Vec3::new;
     for side in [-1.0f32, 1.0] {
         let x = 0.9 * side;
         let out = Vec3::X * side;
-        // The doors: front and back, from the sill up to the windows.
-        for (z0, z1) in [(-0.93, 0.22), (0.25, 0.98)] {
-            let door = &mut m.part(Role::Door(side), v(0.86 * side, 0.66, z0))[BODY];
+        let proud = |by: f32| span(x, x + by * side);
+        for (k, (z0, z1, _)) in SEDAN_DOORS.into_iter().enumerate() {
+            let (role, pivot) = sedan_door(side, z0);
+            let door = &mut m.part(role, pivot)[BODY];
             panel(door, [v(x, 0.37, z0), v(x, 0.37, z1), v(x, 0.97, z1), v(x, 0.97, z0)], out);
             let handle = z1 - 0.2;
-            slab(door, span(x, x + 0.014 * side), (0.84, 0.865), (handle - 0.07, handle + 0.07), c(METAL));
-            slab(door, span(x, x + 0.008 * side), (0.985, 1.0), (z0, z1), c(TRIM));
+            slab(door, proud(0.004), (0.825, 0.89), (handle - 0.09, handle + 0.09), c(DARK));
+            slab(door, span(x + 0.004 * side, x + 0.018 * side), (0.85, 0.875), (handle - 0.07, handle + 0.07), c(METAL));
+            slab(door, proud(0.008), (0.985, 1.0), (z0, z1), c(TRIM));
+            slab(door, proud(0.007), (0.6, 0.632), (z0 + 0.03, z1 - 0.03), c(DARK));
+            // Inside, a capping along the window's foot (from behind the
+            // dashboard), with the lock's pin.
+            let from = z0 + if k == 0 { 0.2 } else { 0.06 };
+            slab(door, span(0.76 * side, 0.82 * side), (0.98, 1.0), (from, z1 - 0.03), c(DARK));
+            door.tube(v(0.772 * side, 1.0, z1 - 0.12), v(0.772 * side, 1.035, z1 - 0.12), (0.007, 0.007), 5, c(METAL));
+            if k > 0 {
+                continue;
+            }
+            door.tube(v(x, 0.79, handle + 0.05), v(x + 0.007 * side, 0.79, handle + 0.05), (0.012, 0.012), 6, c(METAL));
+            // The mirror, on a black corner piece where the window meets
+            // the pillar: its stalk, its shell, its glass looking back.
+            // (The corner piece either side of the glass, not in its plane.)
+            let glass = 0.779 * side;
+            prism(door, &[v(glass, 1.0, -0.925), v(glass, 1.0, -0.77), v(glass - 0.005 * side, 1.13, -0.862)], out * 0.012, c(DARK));
+            door.tube(v(glass + 0.01 * side, 1.045, -0.86), v(0.97 * side, 1.075, -0.82), (0.02, 0.018), 5, c(DARK));
+            slab(door, span(0.96 * side, 1.09 * side), (1.02, 1.14), (-0.87, -0.77), c(DARK));
+            slab(door, span(0.97 * side, 1.08 * side), (1.03, 1.13), (-0.77, -0.765), srgb(150, 168, 186));
         }
         for z in [(0.22, 0.25), (0.98, 1.53)] {
-            slab(body, span(x, x + 0.008 * side), (0.985, 1.0), z, c(TRIM));
+            slab(body, proud(0.008), (0.985, 1.0), z, c(TRIM));
         }
-        // The fronts' bonnet line down the wings.
-        seam(body, v(x, 0.97, -1.0), v(x, 0.74, -1.0), out);
-        // A mirror on a stalk where the windscreen meets the door.
-        body.tube(v(0.88 * side, 1.04, -0.84), v(0.99 * side, 1.08, -0.8), (0.018, 0.018), 5, c(DARK));
-        slab(body, span(0.97 * side, 1.1 * side), (1.03, 1.15), (-0.86, -0.76), c(DARK));
-        slab(body, span(0.98 * side, 1.09 * side), (1.04, 1.14), (-0.762, -0.756), c(METAL));
+        // The strip, on over the wings (clear of the arches) to the ends.
+        for z in [(-2.2, -1.66), (-1.1, -0.95), (1.0, 1.1), (1.66, 2.2)] {
+            slab(body, proud(0.007), (0.6, 0.632), z, c(DARK));
+        }
+        seam(body, v(x, 0.962, -1.0), v(x, 0.74, -1.0), out);
+        let repeater = &mut m.part(Role::Lamp(Lamp::Turn(side)), v(x, 0.84, -1.2))[LAMPS];
+        slab(repeater, proud(0.01), (0.82, 0.86), (-1.25, -1.15), c(AMBER));
+        for z in [(-0.965, -0.95), (1.745, 1.76)] {
+            slab(body, span(0.66 * side, 0.9 * side), (0.17, 0.32), z, c((20, 20, 22)));
+        }
+        slab(body, span(0.76 * side, 0.778 * side), (1.742, 1.766), (-0.58, 1.08), c(DARK));
     }
-    plate(body, v(0.0, 0.46, -2.3), -1.0);
-    plate(body, v(0.0, 0.64, 2.25), 1.0);
-    // The dashboard: a hood over the gauges in front of the wheel, the
-    // gauges, vents across the middle and at the ends, a glovebox; under
-    // it a knee panel.
-    slab(body, (-0.64, -0.12), (1.12, 1.15), (-0.8, -0.6), c(TRIM));
-    for &(at, r, _) in DIALS[Kind::Sedan as usize] {
-        gauge(body, lamps, at, r, srgb(210, 236, 255));
+    panel(body, [v(0.9, 0.8, 1.14), v(0.9, 0.8, 1.32), v(0.9, 0.93, 1.32), v(0.9, 0.93, 1.14)], Vec3::X);
+    // The aerial, on its foot at the back of the roof.
+    let foot = v(0.45, 1.78, 0.92);
+    slab(body, (foot.x - 0.03, foot.x + 0.03), (1.78, 1.792), (foot.z - 0.04, foot.z + 0.04), c(DARK));
+    m.part(Role::Aerial, foot)[BODY].tube(foot, foot + v(0.0, 0.52, 0.3), (0.006, 0.003), 4, c(DARK));
+}
+
+/// Under the sedan: the floor between the wheels, their wells (between the
+/// tyres, down to the underside), the sump under the engine; the exhaust
+/// from there back, by way of a box under the cabin, to the silencer
+/// across the tail and out by the tailpipe; the tank beside that.
+fn sedan_under(body: &mut Shape) {
+    let v = Vec3::new;
+    for z in [(-2.1, -1.76), (-0.95, 1.0), (1.76, 2.1)] {
+        slab(body, (-0.86, 0.86), (0.26, 0.32), z, c(DARK));
     }
-    for (x0, x1) in [(-0.1, 0.1), (-0.74, -0.64), (0.64, 0.74)] {
+    for z in [(-1.76, -0.95), (1.0, 1.76)] {
+        slab(body, (-0.62, 0.62), (0.26, 0.72), z, c(DARK));
+    }
+    let steel = c((64, 62, 62));
+    slab(body, (-0.2, 0.16), (0.19, 0.26), (-1.74, -1.36), steel);
+    body.tube(v(0.3, 0.225, -1.4), v(0.3, 0.225, 1.84), (0.022, 0.022), 6, c(TRIM));
+    body.tube(v(0.16, 0.225, -1.5), v(0.3, 0.225, -1.4), (0.024, 0.024), 6, c(TRIM));
+    body.tube(v(0.3, 0.225, 0.1), v(0.3, 0.225, 0.62), (0.045, 0.045), 8, c(TRIM));
+    slab(body, (0.08, 0.6), (0.18, 0.258), (1.84, 2.06), c(TRIM));
+    body.tube(v(0.5, 0.22, 2.06), v(0.5, 0.22, 2.35), (0.03, 0.03), 8, c(METAL));
+    body.tube(v(0.5, 0.22, 2.349), v(0.5, 0.22, 2.353), (0.022, 0.022), 8, c((14, 14, 15)));
+    slab(body, (-0.56, -0.02), (0.2, 0.26), (1.8, 2.08), steel);
+}
+
+/// Under the sedan's lids. The engine in its bay: its block and cover, the
+/// air cleaner's drum beside it, the radiator across the front with a hose
+/// back to the engine, the battery, the washers' bottle, the tops of the
+/// front struts. In the boot: its floor, a spare wheel sunk in it, a
+/// toolbox and a can.
+fn sedan_bays(body: &mut Shape) {
+    let v = Vec3::new;
+    engine(body, v(0.0, 0.78, -1.65), v(0.3, 0.06, 0.36));
+    body.tube(v(-0.56, 0.78, -1.64), v(-0.56, 0.87, -1.64), (0.15, 0.15), 10, c(METAL));
+    body.tube(v(-0.56, 0.87, -1.64), v(-0.56, 0.885, -1.64), (0.12, 0.12), 10, c(DARK));
+    body.tube(v(-0.41, 0.84, -1.64), v(-0.3, 0.86, -1.66), (0.035, 0.035), 6, c(DARK));
+    slab(body, (-0.36, 0.36), (0.78, 0.94), (-2.17, -2.11), c((30, 30, 33)));
+    slab(body, (-0.38, 0.38), (0.94, 0.958), (-2.18, -2.1), c(METAL));
+    body.tube(v(0.2, 0.9, -2.11), v(0.16, 0.9, -1.98), (0.028, 0.028), 6, c((20, 20, 22)));
+    slab(body, (0.46, 0.74), (0.78, 0.93), (-1.27, -1.05), c((30, 30, 33)));
+    for (x, colour) in [(0.53f32, (190, 40, 34)), (0.67, (40, 40, 44))] {
+        body.tube(v(x, 0.93, -1.16), v(x, 0.952, -1.16), (0.016, 0.016), 6, c(colour));
+    }
+    slab(body, (0.5, 0.76), (0.78, 0.9), (-2.1, -1.9), srgb(214, 220, 226));
+    body.tube(v(0.63, 0.9, -2.0), v(0.63, 0.92, -2.0), (0.035, 0.035), 8, srgb(40, 90, 200));
+    for x in [-0.7f32, 0.7] {
+        body.tube(v(x, 0.78, -1.38), v(x, 0.815, -1.38), (0.085, 0.085), 8, c(TRIM));
+        body.tube(v(x, 0.815, -1.38), v(x, 0.835, -1.38), (0.03, 0.03), 6, c(METAL));
+    }
+    // The boot.
+    slab(body, (-0.84, 0.84), (0.78, 0.8), (1.66, 2.19), c(TRIM));
+    let spare = v(-0.5, 0.8, 1.93);
+    body.tube(spare, spare + Vec3::Y * 0.09, (0.24, 0.24), 14, c((28, 28, 30)));
+    body.tube(spare + Vec3::Y * 0.09, spare + Vec3::Y * 0.098, (0.13, 0.13), 10, c(METAL));
+    body.tube(spare + Vec3::Y * 0.098, spare + Vec3::Y * 0.108, (0.035, 0.035), 6, c(DARK));
+    slab(body, (0.3, 0.68), (0.8, 0.91), (1.74, 1.94), srgb(176, 44, 36));
+    slab(body, (0.42, 0.56), (0.91, 0.925), (1.82, 1.86), c(METAL));
+    slab(body, (-0.08, 0.14), (0.8, 0.94), (1.98, 2.14), srgb(64, 96, 60));
+    body.tube(v(0.08, 0.94, 2.06), v(0.08, 0.958, 2.06), (0.025, 0.025), 6, c(DARK));
+}
+
+/// The sedan's cabin. The floor (up over the rear wheels) with its mats,
+/// the firewall, the lining under the roof with the sun visors, the mirror
+/// and the light; the dashboard inside the glass, with the dials and
+/// tell-tales in their binnacle under a hood before the driver, vents, the
+/// glovebox, and the console down the middle with its screen, buttons and
+/// knobs; the steering wheel on its column, shrouded, with its stalks;
+/// pedals, the gear stick and the handbrake; the front seats on their
+/// bases, their backs leaning, headrests on them; the bench behind, the
+/// shelf behind that with its speakers and the high brake lamp.
+fn sedan_cabin(m: &mut Model, body: &mut Shape, s: &Spec) {
+    let v = Vec3::new;
+    slab(body, (-0.82, 0.82), (0.32, 0.42), (-0.95, 1.0), c(DARK));
+    slab(body, (-0.82, 0.82), (0.72, 0.8), (1.0, 1.55), c(DARK));
+    slab(body, (-0.82, 0.82), (0.42, 0.99), (-0.95, -0.93), c(DARK));
+    slab(body, (-0.76, 0.76), (1.0, 1.12), (-0.86, -0.62), c(DARK));
+    slab(body, (-0.74, 0.74), (1.69, 1.72), (-0.58, 1.08), c(TRIM));
+    let mat = c((58, 54, 52));
+    for side in [-1.0f32, 1.0] {
+        slab(body, span(0.14 * side, 0.78 * side), (0.423, 0.43), (-0.9, -0.18), mat);
+        slab(body, span(0.14 * side, 0.78 * side), (0.423, 0.43), (0.58, 0.97), mat);
+        slab(body, span(0.16 * side, 0.62 * side), (1.652, 1.684), (-0.56, -0.38), c((104, 104, 110)));
+    }
+    body.tube(v(0.0, 1.69, -0.545), v(0.0, 1.625, -0.532), (0.012, 0.012), 4, c(DARK));
+    slab(body, (-0.11, 0.11), (1.57, 1.64), (-0.545, -0.52), c(DARK));
+    slab(body, (-0.1, 0.1), (1.58, 1.63), (-0.52, -0.516), srgb(150, 168, 186));
+    slab(&mut m.part(Role::Lamp(Lamp::Cabin), v(0.0, 1.68, 0.3))[LAMPS], (-0.05, 0.05), (1.674, 1.69), (0.24, 0.36), srgb(255, 244, 214));
+    // The dashboard: under it a knee panel with the glovebox; vents across
+    // the middle and at the ends, and slots at the windscreen's foot.
+    slab(body, (-0.79, 0.79), (0.72, 1.0), (-0.93, -0.74), c(DARK));
+    panel(body, [v(0.22, 0.8, -0.74), v(0.62, 0.8, -0.74), v(0.62, 0.95, -0.74), v(0.22, 0.95, -0.74)], Vec3::Z);
+    slab(body, (0.38, 0.46), (0.87, 0.89), (-0.74, -0.728), c(METAL));
+    for (x0, x1) in [(-0.1, 0.1), (-0.74, -0.66), (0.64, 0.74)] {
         slab(body, (x0, x1), (1.04, 1.09), (-0.62, -0.612), c((20, 20, 22)));
         for y in [1.055, 1.075] {
             slab(body, (x0, x1), (y - 0.004, y + 0.004), (-0.612, -0.608), c(TRIM));
         }
     }
-    slab(body, (-0.79, 0.79), (0.72, 1.0), (-0.93, -0.74), c(DARK));
-    panel(body, [v(0.22, 0.8, -0.74), v(0.62, 0.8, -0.74), v(0.62, 0.95, -0.74), v(0.22, 0.95, -0.74)], Vec3::Z);
-    slab(body, (0.38, 0.46), (0.87, 0.89), (-0.74, -0.728), c(METAL));
-    // The console: up into the dashboard with its screen and buttons, and
-    // on between the seats.
+    for x in [-0.4f32, 0.4] {
+        slab(body, (x - 0.2, x + 0.2), (1.12, 1.124), (-0.84, -0.815), c((20, 20, 22)));
+    }
+    // The binnacle: the dials and the tell-tales under them, lit while
+    // someone's in it; the hood over them.
+    slab(body, (-0.64, -0.12), (0.935, 1.115), (-0.7, -0.6), c((28, 28, 31)));
+    slab(body, (-0.66, -0.1), (1.12, 1.15), (-0.8, -0.555), c(TRIM));
+    let dash = v(-0.38, 1.03, -0.6);
+    for &(at, r, _) in DIALS[Kind::Sedan as usize] {
+        gauge(body, &mut m.part(Role::Lamp(Lamp::Dash), dash)[LAMPS], at, r, c(DIAL));
+    }
+    let green = srgb(70, 230, 110);
+    let lit = |m: &mut Model, lamp: Lamp, x: f32, color: Color| {
+        let at = v(x, 0.962, -0.6);
+        let part = &mut m.part(Role::Lamp(lamp), at)[LAMPS];
+        match lamp {
+            // (An arrow, pointing the way it turns.)
+            Lamp::Turn(side) => prism(part, &[at + v(0.014 * side, 0.0, 0.0), at + v(-0.01 * side, 0.012, 0.0), at + v(-0.01 * side, -0.012, 0.0)], Vec3::Z * 0.004, color),
+            _ => slab(part, (x - 0.011, x + 0.011), (0.951, 0.973), (-0.6, -0.596), color),
+        }
+    };
+    lit(m, Lamp::Turn(-1.0), -0.5, green);
+    lit(m, Lamp::Tail, -0.44, srgb(90, 170, 255));
+    lit(m, Lamp::Handbrake, -0.38, c(BRAKE_RED));
+    lit(m, Lamp::Warning, -0.32, c(AMBER));
+    lit(m, Lamp::Turn(1.0), -0.26, green);
+    // The console: up into the dashboard with its screen, buttons and the
+    // heater's knobs, and on between the seats.
     slab(body, (-0.12, 0.12), (0.42, 0.99), (-0.745, -0.56), c(TRIM));
-    lamps.cuboid(v(0.0, 0.9, -0.556), Vec3::new(0.09, 0.05, 0.004), Quat::from_rotation_x(-0.15), srgb(120, 190, 255));
+    m.part(Role::Lamp(Lamp::Dash), dash)[LAMPS].cuboid(v(0.0, 0.9, -0.556), Vec3::new(0.09, 0.05, 0.004), Quat::from_rotation_x(-0.15), srgb(120, 190, 255));
     for k in 0..4 {
         let x = -0.075 + k as f32 * 0.05;
         slab(body, (x - 0.015, x + 0.015), (0.79, 0.81), (-0.56, -0.552), c(DARK));
     }
+    for x in [-0.065f32, 0.0, 0.065] {
+        body.tube(v(x, 0.71, -0.56), v(x, 0.71, -0.544), (0.02, 0.018), 8, c(DARK));
+        slab(body, (x - 0.003, x + 0.003), (0.712, 0.728), (-0.544, -0.541), c(METAL));
+    }
     slab(body, (-0.11, 0.11), (0.42, 0.62), (-0.56, 0.35), c(DARK));
+    // The wheel on its column (along the wheel's own axis, down into the
+    // knee panel), a shroud behind the wheel with a stalk either side.
+    let hub = (s.grips[0] + s.grips[1]) * 0.5;
+    let along = Quat::from_rotation_x(WHEEL_TILT) * Vec3::NEG_Y;
+    steering_wheel_column(body, hub, hub + along * 0.61);
+    body.tube(hub + along * 0.05, hub + along * 0.2, (0.045, 0.05), 6, c((28, 28, 31)));
+    for side in [-1.0f32, 1.0] {
+        let from = hub + along * 0.12;
+        let to = from + v(0.15 * side, 0.025, -0.01);
+        body.tube(from, to, (0.009, 0.007), 4, c(DARK));
+        body.ball(to, Vec3::splat(0.013), 0, c(DARK));
+    }
+    m.part(Role::Steering, hub)[BODY].append(steering_wheel().moved(hub));
+    pedals(m, s);
+    gear_stick(m, s);
+    m.part(Role::Gear, s.stick.0)[BODY].tube(s.stick.0.lerp(s.stick.1, -0.05), s.stick.0.lerp(s.stick.1, 0.42), (0.04, 0.016), 6, c((24, 24, 26)));
+    handbrake(m, s);
+    // The front seats: a base on the floor, the cushion, the back leaning
+    // as whoever's in it does, a headrest on two stems.
+    let lean = Quat::from_rotation_x(0.22);
+    for x in [-0.38f32, 0.38] {
+        slab(body, (x - 0.22, x + 0.22), (0.42, 0.5), (-0.1, 0.42), c(DARK));
+        slab(body, (x - 0.25, x + 0.25), (0.5, 0.6), (-0.15, 0.45), c(SEAT));
+        let back = v(x, 0.92, 0.525);
+        body.cuboid(back, Vec3::new(0.24, 0.34, 0.045), lean, c(SEAT));
+        let top = back + lean * Vec3::Y * 0.34;
+        for post in [-0.07f32, 0.07] {
+            body.tube(top + v(post, -0.01, 0.0), top + v(post, 0.0, 0.0) + lean * Vec3::Y * 0.07, (0.008, 0.008), 4, c(METAL));
+        }
+        body.cuboid(top + lean * Vec3::Y * 0.14, Vec3::new(0.13, 0.08, 0.04), lean, c(SEAT));
+    }
+    // The bench (its back clear of the rear window sloping in over it),
+    // and the shelf from it to the window's foot.
+    slab(body, (-0.7, 0.7), (0.8, 0.95), (1.0, 1.28), c(SEAT));
+    body.cuboid(v(0.0, 1.035, 1.33), Vec3::new(0.69, 0.17, 0.04), Quat::from_rotation_x(0.2), c(SEAT));
+    slab(body, (-0.8, 0.8), (0.965, 0.995), (1.36, 1.55), c(TRIM));
+    for x in [-0.5f32, 0.5] {
+        body.tube(v(x, 0.995, 1.46), v(x, 0.999, 1.46), (0.07, 0.07), 10, c((20, 20, 22)));
+    }
+    let high = v(0.0, 1.025, 1.47);
+    slab(body, (-0.13, 0.13), (0.995, 1.05), (1.44, 1.5), c(DARK));
+    slab(&mut m.part(Role::Lamp(Lamp::Brake), high)[LAMPS], (-0.12, 0.12), (1.005, 1.042), (1.5, 1.504), c(BRAKE_RED));
 }
 
 fn jeep() -> Vec<Part> {
@@ -3843,8 +4569,8 @@ fn jeep() -> Vec<Part> {
     }
     slab(&mut body, (-0.5, 0.5), (0.75, 1.15), (-2.07, -2.05), c(DARK));
     for (k, x) in [-0.55f32, 0.55].into_iter().enumerate() {
-        m.part(Role::Lamp(Some(k)), Vec3::new(x, 1.02, -2.08))[LAMPS].ball(Vec3::new(x, 1.02, -2.08), Vec3::splat(0.09), 1, Color::WHITE);
-        slab(&mut m.part(Role::Lamp(None), Vec3::new(x, 0.85, 2.13))[LAMPS], (x - 0.12, x + 0.12), (0.8, 0.9), (2.12, 2.14), srgb(220, 30, 30));
+        m.part(Role::Lamp(Lamp::Head(k)), Vec3::new(x, 1.02, -2.08))[LAMPS].ball(Vec3::new(x, 1.02, -2.08), Vec3::splat(0.09), 1, Color::WHITE);
+        slab(&mut m.part(Role::Lamp(Lamp::Tail), Vec3::new(x, 0.85, 2.13))[LAMPS], (x - 0.12, x + 0.12), (0.8, 0.9), (2.12, 2.14), srgb(220, 30, 30));
     }
     m.shell([body, paint, glass, lamps], (-0.82, 0.88));
     m.done()
@@ -3946,13 +4672,13 @@ fn motorcycle() -> Vec<Part> {
         Vec3::new(0.0, 1.2, 0.0),
         w,
     );
-    m.part(Role::Lamp(Some(0)), Vec3::new(0.0, 1.0, -0.7))[LAMPS].ball(Vec3::new(0.0, 1.0, -0.7), Vec3::splat(0.075), 1, Color::WHITE);
+    m.part(Role::Lamp(Lamp::Head(0)), Vec3::new(0.0, 1.0, -0.7))[LAMPS].ball(Vec3::new(0.0, 1.0, -0.7), Vec3::splat(0.075), 1, Color::WHITE);
     // The speedometer above the lamp, facing the rider.
     body.tube(Vec3::new(0.0, 1.15, -0.6), Vec3::new(0.0, 1.17, -0.58), (0.05, 0.055), 10, c(DARK));
     for &(at, r, _) in DIALS[Kind::Motorcycle as usize] {
         gauge(&mut body, &mut lamps, at, r, srgb(210, 236, 255));
     }
-    slab(&mut m.part(Role::Lamp(None), Vec3::new(0.0, 0.945, 0.85))[LAMPS], (-0.06, 0.06), (0.92, 0.97), (0.84, 0.86), srgb(220, 30, 30));
+    slab(&mut m.part(Role::Lamp(Lamp::Tail), Vec3::new(0.0, 0.945, 0.85))[LAMPS], (-0.06, 0.06), (0.92, 0.97), (0.84, 0.86), srgb(220, 30, 30));
     m.shell([body, paint, glass, lamps], (-0.45, 0.45));
     m.done()
 }
@@ -4075,12 +4801,12 @@ fn helicopter() -> Vec<Part> {
     }
     // (Its lights either side ahead of the doors.)
     for (x, color) in [(-0.8f32, srgb(230, 30, 30)), (0.8, srgb(40, 220, 60))] {
-        m.part(Role::Lamp(None), Vec3::new(x, 0.9, -0.75))[LAMPS].ball(Vec3::new(x, 0.9, -0.75), Vec3::splat(0.05), 0, color);
+        m.part(Role::Lamp(Lamp::Tail), Vec3::new(x, 0.9, -0.75))[LAMPS].ball(Vec3::new(x, 0.9, -0.75), Vec3::splat(0.05), 0, color);
     }
-    m.part(Role::Lamp(None), Vec3::new(0.0, 1.6, 5.2))[LAMPS].ball(Vec3::new(0.0, 1.6, 5.2), Vec3::splat(0.05), 0, Color::WHITE);
+    m.part(Role::Lamp(Lamp::Tail), Vec3::new(0.0, 1.6, 5.2))[LAMPS].ball(Vec3::new(0.0, 1.6, 5.2), Vec3::splat(0.05), 0, Color::WHITE);
     // The searchlight under the nose.
     body.ball(Vec3::new(0.0, 0.48, -1.48), Vec3::splat(0.1), 1, c(DARK));
-    m.part(Role::Lamp(Some(0)), Vec3::new(0.0, 0.44, -1.53))[LAMPS].ball(Vec3::new(0.0, 0.44, -1.53), Vec3::splat(0.07), 1, Color::WHITE);
+    m.part(Role::Lamp(Lamp::Head(0)), Vec3::new(0.0, 0.44, -1.53))[LAMPS].ball(Vec3::new(0.0, 0.44, -1.53), Vec3::splat(0.07), 1, Color::WHITE);
     m.shell([body, paint, glass, lamps], (-0.95, 0.45));
     m.done()
 }
@@ -4955,8 +5681,10 @@ mod tests {
                     .iter()
                     .map(|t| {
                         let c = (t[0] + t[1] + t[2]) / 3.0;
+                        // (Drawn in a little from its edges, so those sharing
+                        // one don't count: a small one by a share of itself.)
                         t.map(|p| {
-                            let p = p + (c - p).normalize_or_zero() * 0.005;
+                            let p = p + (c - p) * (0.005 / (c - p).length().max(1e-6)).min(0.3);
                             Vec2::new(p.dot(u), p.dot(v))
                         })
                     })
@@ -5025,6 +5753,13 @@ mod tests {
             rims: Vec::new(),
             paint: 0,
             was: Vec3::ZERO,
+            lamps: true,
+            signal: 0.0,
+            aim: 0.0,
+            blink: 0.0,
+            cabin: 0.0,
+            glow: None,
+            puff: 0.0,
         };
         // Ten pistol shots' worth, and nothing from a bump.
         ride.harm(10.0 * settings.gun_damage, &settings);
@@ -5554,6 +6289,276 @@ mod tests {
         }
     }
 
+    /// `n` frames of `w`, the keys `held` each one.
+    fn frames(w: &mut World, held: &[KeyCode], n: usize) {
+        for _ in 0..n {
+            frame(w, held);
+        }
+    }
+
+    #[test]
+    fn its_lamps_are_lit_as_it_is_driven() {
+        use Lamp::*;
+        let (mut w, e) = by_a_sedan(-1.5, -0.3, Vec::new());
+        // Every lamp of that kind is lit (or none is).
+        let all = |w: &World, lamp: Lamp, on: bool| {
+            let lit = w.get::<Ride>(e).unwrap().lit(lamp);
+            !lit.is_empty() && lit.iter().all(|l| *l == on)
+        };
+        let beams = |w: &World| w.get::<Ride>(e).unwrap().lights.iter().map(|l| w.get::<SpotLight>(*l).unwrap().intensity > 0.0).collect::<Vec<_>>();
+        let glow = |w: &World| w.get::<PointLight>(w.get::<Ride>(e).unwrap().glow.unwrap()).unwrap().intensity;
+        let every = [Head(0), Head(1), Tail, Brake, Reverse, Turn(-1.0), Turn(1.0), Dash, Handbrake, Warning, Cabin];
+        // Parked: all out.
+        frame(&mut w, &[]);
+        assert!(every.iter().all(|l| all(&w, *l, false)) && beams(&w) == [false, false] && glow(&w) == 0.0);
+        // Getting in: the light in the roof comes on as the door opens.
+        frame(&mut w, &[KeyCode::KeyE]);
+        until_done(&mut w, &[]);
+        assert!(all(&w, Cabin, true) && glow(&w) > 0.0);
+        // Sat in it: its lights on (their beams with them), the dashboard
+        // lit; no brake lamps, reversing lamps, indicators nor warnings.
+        assert!([Head(0), Head(1), Tail, Dash].iter().all(|l| all(&w, *l, true)) && beams(&w) == [true, true]);
+        assert!([Brake, Reverse, Turn(-1.0), Turn(1.0), Handbrake, Warning].iter().all(|l| all(&w, *l, false)));
+        // The door shut, the light in the roof stays on a while, then goes out.
+        frames(&mut w, &[], 30);
+        assert!(all(&w, Cabin, true));
+        frames(&mut w, &[], (CABIN_STAYS.0 * 60.0) as usize);
+        assert!(all(&w, Cabin, false) && glow(&w) == 0.0);
+        // Braking (S, in a gear ahead): the brake lamps, all three; let go, out.
+        frames(&mut w, &[KeyCode::KeyS], 12);
+        assert!(all(&w, Brake, true) && w.get::<Ride>(e).unwrap().lit(Brake).len() == 3 && all(&w, Reverse, false));
+        frames(&mut w, &[], 30);
+        assert!(all(&w, Brake, false));
+        // Backing up: the reversing lamps, and S is the throttle (no brake lamps).
+        w.get_mut::<Ride>(e).unwrap().v.gear = -1;
+        frames(&mut w, &[KeyCode::KeyS], 12);
+        assert!(all(&w, Reverse, true) && all(&w, Brake, false));
+        w.get_mut::<Ride>(e).unwrap().v.gear = 1;
+        // The handbrake held: its light on the dashboard.
+        frames(&mut w, &[KeyCode::Space], 12);
+        assert!(all(&w, Handbrake, true) && all(&w, Reverse, false));
+        frames(&mut w, &[], 30);
+        assert!(all(&w, Handbrake, false));
+        // O switches the lights off, and on again: the dashboard stays lit.
+        frame(&mut w, &[KeyCode::KeyO]);
+        assert!([Head(0), Head(1), Tail].iter().all(|l| all(&w, *l, false)) && beams(&w) == [false, false] && all(&w, Dash, true));
+        frame(&mut w, &[KeyCode::KeyO]);
+        assert!([Head(0), Head(1), Tail].iter().all(|l| all(&w, *l, true)) && beams(&w) == [true, true]);
+        // The steering held over to the left: after a moment the left
+        // indicators flash, all four together (front, back, side, and the
+        // arrow on the dashboard); never the right ones.
+        frames(&mut w, &[KeyCode::KeyA], 6);
+        assert!(w.get::<Ride>(e).unwrap().signal == 0.0, "at a touch");
+        let (mut on, mut off) = (0, 0);
+        for _ in 0..90 {
+            frame(&mut w, &[KeyCode::KeyA]);
+            assert!(all(&w, Turn(1.0), false) && w.get::<Ride>(e).unwrap().lit(Turn(-1.0)).len() == 4);
+            on += all(&w, Turn(-1.0), true) as usize;
+            off += all(&w, Turn(-1.0), false) as usize;
+        }
+        assert!(on > 25 && off > 25 && on + off == 90, "lit {on} frames, unlit {off}");
+        // Let go, they stop soon after; to the right, the right ones.
+        frames(&mut w, &[], (INDICATE_OFF * 60.0) as usize + 2);
+        assert!(w.get::<Ride>(e).unwrap().signal == 0.0 && all(&w, Turn(-1.0), false));
+        frames(&mut w, &[KeyCode::KeyD], 30);
+        assert!(w.get::<Ride>(e).unwrap().signal == 1.0 && all(&w, Turn(-1.0), false));
+        // Worn, the engine's warning; a lamp that's broken stays dark.
+        w.get_mut::<Ride>(e).unwrap().health = 0.5;
+        let mut ride = w.get_mut::<Ride>(e).unwrap();
+        let head = ride.pieces.iter().position(|p| p.role == Role::Lamp(Head(0))).unwrap();
+        ride.pieces[head].dark = true;
+        frame(&mut w, &[]);
+        assert!(all(&w, Warning, true) && all(&w, Head(0), false) && all(&w, Head(1), true) && beams(&w) == [false, true]);
+        // Out of it: all out again, but the light in the roof.
+        frame(&mut w, &[KeyCode::KeyE]);
+        until_done(&mut w, &[]);
+        frame(&mut w, &[]);
+        assert!(every.iter().filter(|l| **l != Cabin).all(|l| all(&w, *l, false)) && beams(&w) == [false, false]);
+        assert!(all(&w, Cabin, true));
+    }
+
+    #[test]
+    fn its_bonnet_and_boot_are_opened_and_shut_from_its_ends() {
+        let open = |w: &World, e: Entity, role: Role| w.get::<Ride>(e).unwrap().pieces.iter().find(|p| p.role == role).unwrap().open;
+        // Stood behind its tail: E opens the boot, which stays open; no
+        // one's got in.
+        let (mut w, e) = by_a_sedan(0.3, 3.0, Vec::new());
+        frame(&mut w, &[]);
+        assert_eq!((w.resource::<Driving>().lid, w.resource::<Driving>().door), (Some(("boot", false)), false));
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Driving>().vehicle.is_none() && w.resource::<Player>().seat.is_none());
+        assert!(w.resource::<Sfx>().asked(Sound::Door));
+        frames(&mut w, &[], 60);
+        assert!((open(&w, e, Role::Boot) - LID_OPEN).abs() < 1e-4 && open(&w, e, Role::Bonnet) == 0.0);
+        assert_eq!(w.resource::<Driving>().lid, Some(("boot", true)));
+        // Again: shut.
+        frame(&mut w, &[KeyCode::KeyE]);
+        frames(&mut w, &[], 60);
+        assert!(open(&w, e, Role::Boot) == 0.0 && w.resource::<Driving>().lid == Some(("boot", false)));
+        // Before its nose: the bonnet.
+        w.resource_mut::<Player>().pos = Vec3::new(-0.2, HALF + RADIUS, -3.0);
+        frame(&mut w, &[]);
+        assert_eq!(w.resource::<Driving>().lid, Some(("bonnet", false)));
+        frame(&mut w, &[KeyCode::KeyE]);
+        frames(&mut w, &[], 60);
+        assert!((open(&w, e, Role::Bonnet) - LID_OPEN).abs() < 1e-4 && open(&w, e, Role::Boot) == 0.0);
+        // Its latch gone, it's not opened or shut by hand: it swings as it will.
+        let mut ride = w.get_mut::<Ride>(e).unwrap();
+        let bonnet = ride.pieces.iter().position(|p| p.role == Role::Bonnet).unwrap();
+        ride.pieces[bonnet].loose = true;
+        frame(&mut w, &[]);
+        assert_eq!(w.resource::<Driving>().lid, None);
+        // By its side there's no lid to open: E gets in. (The jeep's is a
+        // tailgate; the motorcycle has none.)
+        w.resource_mut::<Player>().pos = Vec3::new(-1.5, HALF + RADIUS, -0.3);
+        frame(&mut w, &[]);
+        assert!(w.resource::<Driving>().lid.is_none() && w.resource::<Driving>().door);
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Driving>().vehicle == Some(e));
+        for (kind, lid) in [(Kind::Jeep, Some(("tailgate", false))), (Kind::Motorcycle, None)] {
+            let (mut w, e) = by_a_sedan(0.3, 3.0, Vec::new());
+            w.despawn(e);
+            let v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+            w.resource_mut::<Player>().pos.z = v.spec().boxes[0].half.z + 0.6;
+            spawned(&mut w, v);
+            frame(&mut w, &[]);
+            assert_eq!((w.resource::<Driving>().near, w.resource::<Driving>().lid), (Some(kind), lid));
+        }
+    }
+
+    #[test]
+    fn the_horn_is_heard_and_frightens_wildlife_in_earshot() {
+        use crate::enemies::{Brain, Species};
+        let (mut w, _) = by_a_sedan(-1.5, -0.3, Vec::new());
+        let mut rng = Rng::new(3);
+        let mut sheep = |w: &mut World, at: Vec3| w.spawn(Creature::bare(Brain::new(Species::Sheep, at, 1.0, &mut rng))).id();
+        let (near, far) = (sheep(&mut w, Vec3::new(4.0, 0.5, -8.0)), sheep(&mut w, Vec3::new(4.0, 0.5, -8.0 - 2.0 * HORN)));
+        // Not from outside it.
+        frame(&mut w, &[KeyCode::KeyJ]);
+        assert!(!w.resource::<Sfx>().asked(Sound::Horn));
+        frame(&mut w, &[KeyCode::KeyE]);
+        until_done(&mut w, &[]);
+        frame(&mut w, &[KeyCode::KeyJ]);
+        assert!(w.resource::<Sfx>().asked(Sound::Horn));
+        assert!(w.get::<Creature>(near).unwrap().brain.afraid() && !w.get::<Creature>(far).unwrap().brain.afraid());
+    }
+
+    #[test]
+    fn the_clutch_goes_down_for_each_change_of_gear_with_the_left_foot_on_it() {
+        for kind in [Kind::Sedan, Kind::Jeep] {
+            let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+            let s = v.spec();
+            let left = |v: &Vehicle| v.seat().reach[2] + s.hips;
+            let pad = |v: &Vehicle| v.on(Role::Pedal(2), s.pedal(2));
+            let pulling = Controls { throttle: 1.0, ..default() };
+            // In gear: up, the foot waiting over it.
+            work(&mut v, pulling, 0.5);
+            assert!(v.cab.clutch < 0.01 && pad(&v).distance(s.pedal(2)) < 1e-3 && left(&v).distance(pad(&v)) > 0.04, "{kind:?} {:?}", v.cab);
+            // Changing: down, the foot on it.
+            (v.gear, v.shifting) = (2, s.shift);
+            work(&mut v, pulling, 0.2);
+            assert!(v.cab.clutch > 0.9 && pad(&v).distance(s.pedal(2)) > 0.02 && left(&v).distance(pad(&v)) < 0.01, "{kind:?} {:?}", v.cab);
+            // Changed (the stick in its place): up again.
+            v.shifting = 0.0;
+            work(&mut v, pulling, 0.6);
+            assert!(v.cab.clutch < 0.01 && v.cab.knob.distance(GATE[1]) < 1e-3, "{kind:?} {:?}", v.cab);
+        }
+        // Their models have it, left of the brake; the helicopter's two only.
+        let builds: [fn() -> Vec<Part>; 4] = [motorcycle, sedan, jeep, helicopter];
+        for (kind, pedals) in [(Kind::Sedan, 3), (Kind::Jeep, 3), (Kind::Helicopter, 2), (Kind::Motorcycle, 0)] {
+            let parts = builds[kind as usize]();
+            assert_eq!(parts.iter().filter(|p| matches!(p.role, Role::Pedal(_))).count(), pedals, "{kind:?}");
+            if let Some(clutch) = parts.iter().find(|p| p.role == Role::Pedal(2)) {
+                assert!(clutch.pivot.x < kind.spec().pedal_hinge(0).x - 0.1 && clutch.pivot == kind.spec().pedal_hinge(2));
+            }
+        }
+    }
+
+    #[test]
+    fn the_sedan_has_its_lamps_its_mirrors_on_its_doors_and_its_arches_clear_of_its_tyres() {
+        use Lamp::*;
+        let parts = sedan();
+        let count = |lamp: Lamp| parts.iter().filter(|p| p.role == Role::Lamp(lamp)).count();
+        // Headlamps; tail lamps (and their light on the dashboard); brake
+        // lamps (and the high one); reversing lamps; each side's indicators
+        // (front, back, on the wing, and the arrow on the dashboard).
+        assert_eq!([count(Head(0)), count(Head(1)), count(Tail), count(Brake), count(Reverse), count(Turn(-1.0)), count(Turn(1.0))], [1, 1, 3, 3, 2, 4, 4]);
+        assert_eq!([count(Dash), count(Handbrake), count(Warning), count(Cabin)], [1; 4]);
+        let reach = |part: &Part, layer: usize| part.layers[layer].bounds().map_or(Vec3::ZERO, |(c, h)| c.abs() + h);
+        for part in &parts {
+            match part.role {
+                // A lamp's all lamp (nothing of it stays as it is when it's lit);
+                // the dashboard's lights are the small ones.
+                Role::Lamp(lamp) => {
+                    assert!(part.layers[BODY].is_empty() && part.layers[PAINT].is_empty() && !part.layers[LAMPS].is_empty(), "{lamp:?}");
+                    let small = part.layers[LAMPS].bounds().unwrap().1.max_element() <= SPECK;
+                    assert_eq!(small, matches!(lamp, Handbrake | Warning) || (small && matches!(lamp, Tail | Turn(_))), "{lamp:?}");
+                }
+                // The mirrors are on the front doors (and go with them), out
+                // beyond the car's sides; nothing of the shell's that far out.
+                Role::Door(side) => assert_eq!(reach(part, BODY).x > 1.05, part.pivot.z == SEDAN_DOORS[0].0, "door {side} at {}", part.pivot.z),
+                Role::Shell(zone) => assert!(reach(part, BODY).x < 0.95 && reach(part, PAINT).x < 0.91, "zone {zone}"),
+                _ => {}
+            }
+        }
+        assert_eq!(parts.iter().filter(|p| p.role == Role::Aerial).count(), 1);
+        // The wings come down over the wheels, and none of the paintwork's
+        // inside the arches: clear of the tyres all round.
+        let s = &SEDAN;
+        assert!(ARCH > s.wheel.0 + 0.03 && ARCH < s.wheel.0 + 0.08);
+        let paint: Vec<Vec3> = parts.iter().filter(|p| matches!(p.role, Role::Shell(_))).flat_map(|p| p.layers[PAINT].triangles()).flatten().collect();
+        for &(x, z) in s.wheels {
+            let hub = Vec2::new(z, s.wheel.0);
+            let by = |p: &&Vec3| (p.x - x).abs() < 0.15 && p.y < 0.75;
+            let nearest = paint.iter().filter(by).map(|p| Vec2::new(p.z, p.y).distance(hub)).fold(f32::MAX, f32::min);
+            // (The arch is so many straight pieces: a hair inside the round.)
+            assert!(nearest > ARCH - 0.003 && nearest < ARCH + 1e-3, "wheel at {x}, {z}: paint {nearest} from its hub");
+            let low = paint.iter().filter(by).filter(|p| (p.z - z).abs() > ARCH).map(|p| p.y).fold(f32::MAX, f32::min);
+            assert!(low < s.wheel.0, "wheel at {x}, {z}: the wing comes down to {low}");
+        }
+        // The steering column runs along the wheel's own axis.
+        let v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        let (hub, _) = v.wheel_turn().unwrap();
+        let axis = Quat::from_rotation_x(WHEEL_TILT) * Vec3::Y;
+        let shell: Vec<Vec3> = parts.iter().filter(|p| p.role == Role::Shell(1)).flat_map(|p| p.layers[BODY].triangles()).flatten().collect();
+        // (Its far end is there, down in the knee panel under the dials.)
+        let end = hub - axis * 0.61;
+        assert!(shell.iter().any(|p| p.distance(end) < 0.03) && end.z < -0.74 && end.y < 0.9, "{end}");
+        // The dials sit on the binnacle's face, clear of each other.
+        let dials = DIALS[Kind::Sedan as usize];
+        for (k, (at, r, _)) in dials.iter().enumerate() {
+            assert!(at.z == -0.6 && at.y + r * 1.18 < 1.115 && at.y - r * 1.18 > 0.935, "dial {k}");
+            assert!(dials.iter().skip(k + 1).all(|(o, q, _)| o.distance(*at) > (r + q) * 1.18));
+        }
+    }
+
+    #[test]
+    fn the_aerial_whips_back_as_it_pulls_away_and_stands_again() {
+        let (mut w, e) = by_a_sedan(-4.0, 6.0, Vec::new());
+        let bent = |w: &World| w.get::<Ride>(e).unwrap().pieces.iter().find(|p| p.role == Role::Aerial).unwrap().open;
+        frames(&mut w, &[], 10);
+        assert!(bent(&w).abs() < 1e-3, "{}", bent(&w));
+        // Speeding up ahead at 12 m/s² for a third of a second: bent back.
+        let mut most = 0.0f32;
+        for k in 1..=20 {
+            w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * (0.2 * k as f32);
+            frame(&mut w, &[]);
+            most = most.max(bent(&w));
+        }
+        assert!(most > 0.1 && most < WHIP_MOST, "{most}");
+        // Going steadily, it settles (leaning a little in the wind).
+        frames(&mut w, &[], 240);
+        assert!(bent(&w).abs() < 0.02, "{}", bent(&w));
+        // Slowing hard: forward.
+        let mut least = 0.0f32;
+        for k in (0..20).rev() {
+            w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * (0.2 * k as f32);
+            frame(&mut w, &[]);
+            least = least.min(bent(&w));
+        }
+        assert!(least < -0.1, "{least}");
+    }
+
     #[test]
     fn getting_out_ends_where_theres_room_by_then() {
         // A wall 3 m to the left: room to get out on the left at first; then,
@@ -5772,7 +6777,7 @@ mod tests {
         shoot(&mut w, e, lamp);
         shoot(&mut w, e, lamp);
         let ride = w.get::<Ride>(e).unwrap();
-        assert!(part_of(ride, Role::Lamp(Some(0)), lamp).dark && !part_of(ride, Role::Lamp(Some(1)), lamp).dark);
+        assert!(part_of(ride, Role::Lamp(Lamp::Head(0)), lamp).dark && !part_of(ride, Role::Lamp(Lamp::Head(1)), lamp).dark);
         w.resource_mut::<Driving>().vehicle = Some(e);
         w.run_system_once(animate).unwrap();
         let ride = w.get::<Ride>(e).unwrap();
@@ -5923,12 +6928,15 @@ mod tests {
         // four wheels), slumping, and gone.
         let (mut w, e) = wearing(0.3, false, Vec3::new(-50.0, 1.0, 0.0));
         w.get_mut::<Ride>(e).unwrap().wrecked = Some(WRECK_FIRE + WRECK_SMOKE - 0.005);
-        let whole = w.get::<Ride>(e).unwrap().pieces.iter().filter(|p| !matches!(p.role, Role::Shell(_) | Role::Pane)).count();
+        let on_it = |p: &&Piece| !matches!(p.role, Role::Shell(_) | Role::Pane);
+        let ride = w.get::<Ride>(e).unwrap();
+        let (whole, specks) = (ride.pieces.iter().filter(on_it).count(), ride.pieces.iter().filter(on_it).filter(|p| p.half.max_element() <= SPECK).count());
         w.run_system_once(wear).unwrap();
         assert!(w.get_entity(e).is_err(), "still there");
         // (Its shell in pieces, and what's on it whole: its wheels; its
-        // doors, lids and lamps, and the controls inside.)
-        assert_eq!((whole, pieces(&mut w)), (15, 3 + 4 + 15));
+        // doors, lids and lamps, the aerial, and the controls inside; all
+        // but the lights on the dashboard, too small to see go.)
+        assert_eq!((whole, specks, pieces(&mut w)), (35, 5, 3 + 4 + 30));
         let slow = w.query::<&Debris>().iter(&w).map(|d| d.vel.length()).fold(0.0, f32::max);
         assert!(slow < 2.0, "{slow}");
         // One that isn't yet: still there, burning then smoking.

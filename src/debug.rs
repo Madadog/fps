@@ -123,7 +123,7 @@
 //!   added to the view), face (TARGET@FRAME,...: the view turned to a point
 //!   at that frame, e.g. face=a1@100,0,2,40@160), track (TARGET@FROM-TO,...:
 //!   kept turned to it over those frames), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/Y/Space/Esc/F5, 0-9, -, =
+//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/J/O/Y/Space/Esc/F5, 0-9, -, =
 //!   and Backspace; R reloads, F5 makes a new world), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
@@ -138,7 +138,12 @@
 //!   bystander would: the player's body even in first person, not the
 //!   weapon in front of the eye, nor the HUD; the body's shadow is as with
 //!   no cameras, so in first person there's none). The log line
-//!   `screenshot N:` ends with the files written.
+//!   `screenshot N:` ends with the files written. (Of a vehicle driven it
+//!   has `lamps`, a letter for each that's on: L its lights, B braking, R
+//!   reversing, < or > an indicator lit just now, D its dashboard, H the
+//!   handbrake's light, W the engine's warning, C the light in its roof;
+//!   and near one, `lid`: the bonnet or boot E would open, and whether
+//!   it's open.)
 
 use std::collections::{HashMap, HashSet};
 
@@ -1113,6 +1118,8 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "K" => KeyCode::KeyK,
         "L" => KeyCode::KeyL,
         "I" => KeyCode::KeyI,
+        "J" => KeyCode::KeyJ,
+        "O" => KeyCode::KeyO,
         "0" => KeyCode::Digit0,
         "-" => KeyCode::Minus,
         "=" => KeyCode::Equal,
@@ -1442,7 +1449,8 @@ fn shoot(
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
              weapon {:?} ammo {:?} clip {:?} reloading {:.2?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} \
              creatures {:?} spawned {:?} \
-             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} props {} joins {} \
+             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} lamps {:?} lid {:?} \
+             props {} joins {} \
              note {:?} error {:?} \
              frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?} \
              physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}) \
@@ -1481,6 +1489,8 @@ fn shoot(
             driving.near,
             driving.health,
             driving.burning,
+            driving.signals.letters(),
+            driving.lid,
             props.count(),
             props.joins.len(),
             spawn.note.as_ref().map(|n| n.0.as_str()),

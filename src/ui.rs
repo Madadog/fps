@@ -165,22 +165,25 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) 
                 vehicles::Kind::Helicopter => {
                     let rotor = if d.rotor < 0.6 { "  · rotor spinning up" } else { "" };
                     let turn = if by_camera { "mouse turn" } else { "A/D turn" };
-                    (format!("{speed}  {:>4.0} m up{rotor}", d.height), format!("W/S ahead / back · {turn} · Space up · C or Ctrl down · Shift faster · E get out"))
+                    (format!("{speed}  {:>4.0} m up{rotor}", d.height), format!("W/S ahead / back · {turn} · Space up · C or Ctrl down · Shift faster · O lights · E get out"))
                 }
                 _ => {
                     // The gear, and the revs as a bar up to the red line.
                     let gear = if d.gear < 0 { "R".to_string() } else { d.gear.to_string() };
                     let bar: String = (0..10).map(|k| if (k as f32 + 0.5) / 10.0 < d.rev { '■' } else { '·' }).collect();
                     let gears = if manual { " · Z/X gear down / up" } else { "" };
-                    let help = format!("W/S throttle / brake, reverse · {steer}{gears} · Space handbrake · Shift faster · E get out");
+                    let help = format!("W/S throttle / brake, reverse · {steer}{gears} · Space handbrake · Shift faster · J horn · O lights · E get out");
                     (format!("{speed}   {gear}  {bar}"), help)
                 }
             }
         }
         (None, Some(kind)) if d.overturned => (format!("E  turn the {} back over", kind.name().to_lowercase()), String::new()),
         (None, Some(kind)) if d.door => (format!("E  get in the {}", kind.name().to_lowercase()), String::new()),
-        // (Not over its nose or its tail.)
-        (None, Some(kind)) => (format!("Get in the {} by its side", kind.name().to_lowercase()), String::new()),
+        // (Not over its nose or its tail: there, its bonnet or its boot.)
+        (None, Some(kind)) => match d.lid {
+            Some((lid, open)) => (format!("E  {} the {lid}", if open { "shut" } else { "open" }), format!("Get in the {} by its side", kind.name().to_lowercase())),
+            None => (format!("Get in the {} by its side", kind.name().to_lowercase()), String::new()),
+        },
         (None, None) => return,
     };
     // How much more it can take, as a bar going from green to red; on
@@ -865,7 +868,7 @@ const CONTROLS: &[(&str, &[(&str, &str)])] = &[
     ("", &[("right click", "ride the javelin, call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool")]),
     (
         "Things",
-        &[("Q", "spawn menu"), ("Z", "undo spawn / joint"), ("E", "pick up / put down, get in / out of a vehicle"), ("P", "drive a creature")],
+        &[("Q", "spawn menu"), ("Z", "undo spawn / joint"), ("E", "pick up / put down, get in / out of a vehicle, open its bonnet or boot"), ("P", "drive a creature")],
     ),
     ("", &[("M", "3D models"), ("F5", "new world"), ("Esc", "menu"), ("F1", "hide help")]),
 ];
@@ -2267,10 +2270,10 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 ui.add(egui::Slider::new(&mut t.width, 0.1..=100.0).suffix(" m").logarithmic(true));
             });
             row(ui, "Step height", |ui| {
-                ui.add(egui::Slider::new(&mut t.step, 0.05..=1.1).suffix(" m").text("1 m: each step a hop"));
+                ui.add(egui::Slider::new(&mut t.step, 0.05..=100.0).suffix(" m").text("1 m: each step a hop"));
             });
             row(ui, "Across", |ui| {
-                ui.add(egui::Slider::new(&mut t.across, 2..=200).text("blocks (fewer if too many triangles)").logarithmic(true));
+                ui.add(egui::Slider::new(&mut t.across, 2..=2000).text("blocks (fewer if too many triangles)").logarithmic(true));
             });
             ui.label("");
             note(

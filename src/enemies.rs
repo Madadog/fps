@@ -1581,9 +1581,10 @@ impl Brain {
         (self.dead, self.dying, self.gibbed) = (true, dying, self.tears());
     }
 
-    /// Wildlife taking fright at something at `from`: a turtle pulls in,
-    /// the rest run (or fly) from it.
-    fn startle(&mut self, from: Vec3) {
+    /// Wildlife taking fright at something at `from` (a car's horn, as
+    /// well as what comes too near): a turtle pulls in, the rest run (or
+    /// fly) from it.
+    pub(crate) fn startle(&mut self, from: Vec3) {
         // What it drew last tells how long for.
         let long = (self.rest * 7.3).rem_euclid(1.0);
         match (self.species, self.act) {
