@@ -862,7 +862,13 @@ fn movement(
         let points = [p.pos, p.pos + Vec3::Y * p.half(), p.pos - Vec3::Y * p.half()];
         world.smash(&points, going, dt, RADIUS + 0.3, SMASH);
     }
+    // (Driving a creature, the view goes round that: the body left standing
+    // keeps facing as it was, whichever way the view's turned.)
+    let facing = p.puppet.then_some(p.heading);
     step(p, &mut world, &settings, input, dt);
+    if let Some(heading) = facing {
+        (p.heading, p.turn) = (heading, 0.0);
+    }
 
     // Fell out of the world: back to the start of a maze, or to the last
     // place stood on.
@@ -1917,6 +1923,39 @@ mod tests {
             step(&mut p, &mut world, &settings, MoveInput::default(), DT);
         }
         assert!(p.grounded && p.vel.length() < 0.1 && (p.pos.x - 4.0).abs() < 0.05, "at {} going {}", p.pos, p.vel);
+    }
+
+    #[test]
+    fn driving_a_creature_the_body_left_standing_keeps_facing_as_it_was() {
+        use bevy::ecs::system::RunSystemOnce;
+        // The view (and so the yaw) is the creature's while it's driven: in
+        // first person the body would turn with it, standing there seen
+        // from outside. It doesn't; back in the body, it faces the view again.
+        for third_person in [false, true] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<KeyCode>::default());
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(floor_world(None));
+            w.insert_resource(PlayerSettings::default());
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(CellTracker::default());
+            let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS, 0.0), third_person, ..default() };
+            (p.yaw, p.heading, p.puppet, p.aim_hold) = (0.4, 0.4, true, AIM_HOLD);
+            w.insert_resource(p);
+            for k in 0..20 {
+                w.resource_mut::<Player>().yaw = 0.4 + 0.1 * k as f32;
+                w.run_system_once(movement).unwrap();
+                let p = w.resource::<Player>();
+                assert!((p.heading - 0.4).abs() < 1e-6 && p.turn == 0.0, "third person {third_person}, frame {k}: heading {}", p.heading);
+            }
+            w.resource_mut::<Player>().puppet = false;
+            w.run_system_once(movement).unwrap();
+            let p = w.resource::<Player>();
+            assert_eq!((p.heading - p.yaw).abs() < 1e-6, !third_person);
+        }
     }
 
     #[test]
