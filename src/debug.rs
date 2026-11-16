@@ -133,8 +133,9 @@
 //!   looking at the point TARGET; at each picture's frame it saves its own,
 //!   file_NAME_N.png, or file_NAME.png with one frame; it sees what a
 //!   bystander would: the player's body even in first person, not the
-//!   weapon in front of the eye, nor the HUD). The log line `screenshot N:`
-//!   ends with the files written.
+//!   weapon in front of the eye, nor the HUD; the body's shadow is as with
+//!   no cameras, so in first person there's none). The log line
+//!   `screenshot N:` ends with the files written.
 
 use std::collections::{HashMap, HashSet};
 
@@ -149,7 +150,7 @@ use bevy::input::gestures::{DoubleTapGesture, PanGesture, PinchGesture, Rotation
 use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchInput;
-use bevy::light::ShadowFilteringMethod;
+use bevy::light::{NotShadowCaster, ShadowFilteringMethod};
 use bevy::prelude::*;
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
@@ -649,6 +650,10 @@ fn face(mut shot: ResMut<Shot>, mut player: ResMut<Player>, things: Things) {
 /// While there are onlookers: the player's body on its own layer (seen by
 /// them, and by the main camera only when it's to be seen from it), what's
 /// hung in front of the main camera's eye on another (seen by it alone).
+/// The lights on the body's layer too, so it casts its shadow as it would
+/// with no onlookers: when the main view sees it (third person), not when
+/// it doesn't (in first person there's no body to cast one).
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn layers(
     mut commands: Commands,
     onlookers: Res<Onlookers>,
@@ -656,9 +661,24 @@ fn layers(
     parents: Query<&ChildOf>,
     bodies: Query<(), With<Avatar>>,
     mut main: Query<&mut RenderLayers, (With<MainCamera>, Without<Mesh3d>)>,
+    lights: Query<Entity, (Or<(With<DirectionalLight>, With<PointLight>, With<SpotLight>)>, Without<RenderLayers>)>,
+    parts: Query<(Entity, &RenderLayers, Has<NotShadowCaster>), With<Mesh3d>>,
 ) {
     if !onlookers.any {
         return;
+    }
+    for e in &lights {
+        commands.entity(e).insert(RenderLayers::from_layers(&[0, BODY_LAYER]));
+    }
+    let body = RenderLayers::layer(BODY_LAYER);
+    for (e, l, shadowless) in &parts {
+        if *l == body && shadowless == onlookers.main_sees {
+            if onlookers.main_sees {
+                commands.entity(e).remove::<NotShadowCaster>();
+            } else {
+                commands.entity(e).insert(NotShadowCaster);
+            }
+        }
     }
     for e in &fresh {
         let mut up = parents.iter_ancestors(e);
