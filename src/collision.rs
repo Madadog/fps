@@ -384,12 +384,15 @@ impl CollisionWorld {
     /// [`FloorTris::across`]): its triangles rewritten where they are.
     pub fn move_floor(&mut self, heights: &[f32]) {
         let Some(floor) = &self.floor else { return };
-        let at = |v: u32| {
-            let p = floor.across[v as usize];
-            Vec3::new(p.x, heights.get(v as usize).copied().unwrap_or(floor.middle).clamp(floor.middle - floor.reach, floor.middle + floor.reach), p.y)
-        };
+        if heights.len() != floor.across.len() {
+            return;
+        }
+        // (Only its heights change; kept within those it was binned for.)
+        let (lo, hi) = (floor.middle - floor.reach, floor.middle + floor.reach);
         for (t, c) in self.tris.iter_mut().zip(&floor.corners) {
-            *t = c.map(at);
+            for (v, k) in t.iter_mut().zip(c) {
+                v.y = heights[*k as usize].clamp(lo, hi);
+            }
         }
     }
 

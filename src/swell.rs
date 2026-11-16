@@ -25,11 +25,13 @@ use crate::{CurrentWorld, GameState, Level};
 #[derive(Component)]
 pub struct FloorMesh;
 
-/// The moving floor's time now, and its points' heights then (x fastest).
+/// The moving floor's time now, and its points' heights then and how it
+/// slopes there (x fastest).
 #[derive(Resource, Default)]
 pub struct Swell {
     pub time: f32,
     pub heights: Vec<f32>,
+    pub slopes: Vec<Vec2>,
     /// They've changed since the props' simulation last had them.
     pub fresh: bool,
 }
@@ -83,30 +85,26 @@ fn roll(
     swell.time += time.delta_secs().min(0.05);
     let t = swell.time;
     floor.set_now(t);
-    let mut heights = std::mem::take(&mut swell.heights);
-    floor.heights(t, &mut heights);
-    world.move_floor(&heights);
+    let Swell { heights, slopes, .. } = &mut *swell;
+    floor.surface(t, heights, slopes);
+    world.move_floor(heights);
     for mesh in &floors {
         if let Some(mesh) = meshes.get_mut(&mesh.0) {
-            reshape(mesh.into_inner(), floor, &heights, t);
+            reshape(mesh.into_inner(), heights, slopes);
         }
     }
-    swell.heights = heights;
     swell.fresh = true;
 }
 
-/// `mesh` (made by [`floor_mesh`]) put to `heights`, facing as the floor
-/// slopes at `t`.
-fn reshape(mesh: &mut Mesh, floor: &Floor, heights: &[f32], t: f32) {
+/// `mesh` (made by [`floor_mesh`]) put to `heights`, facing as `slopes` say.
+fn reshape(mesh: &mut Mesh, heights: &[f32], slopes: &[Vec2]) {
     if let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
         for (p, h) in positions.iter_mut().zip(heights) {
             p[1] = *h;
         }
     }
-    let (nx, _) = floor.size;
     if let Some(VertexAttributeValues::Float32x3(normals)) = mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL) {
-        for (k, n) in normals.iter_mut().enumerate() {
-            let s = floor.slope(floor.point(k % nx, k / nx), t);
+        for (n, s) in normals.iter_mut().zip(slopes) {
             *n = Vec3::new(-s.x, 1.0, -s.y).normalize().to_array();
         }
     }
@@ -213,10 +211,84 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn how_long_moving_the_floor_takes() {
+        // A frame's work for the floor (its heights and facings, the
+        // collision world's triangles, the mesh, the props' height field
+        // with a crate on it), at the default grid and the largest (401 by
+        // 401 points, six trains).
+        use crate::physics::{Physics, Shape, Stuff};
+        for s in [WaveSettings::default(), WaveSettings { extent: 800.0, cell: 2.0, trains: 6, ..default() }] {
+            let (w, mut world) = waves(s.clone());
+            let floor = w.floor.as_ref().unwrap();
+            let mut mesh = floor_mesh(floor, 0.0);
+            let mut physics = Physics::new();
+            let (mut heights, mut slopes) = (Vec::new(), Vec::new());
+            floor.heights(0.0, &mut heights);
+            physics.put_floor(Some((floor, &heights)), (0.0, 0.0));
+            physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.0, 3.0, 0.0), Quat::IDENTITY);
+            let mut took = [0.0f64; 4];
+            let frames = 30;
+            for k in 1..=frames {
+                let t = k as f32 / 60.0;
+                let clock = std::time::Instant::now();
+                floor.surface(t, &mut heights, &mut slopes);
+                took[0] += clock.elapsed().as_secs_f64();
+                let clock = std::time::Instant::now();
+                world.move_floor(&heights);
+                took[1] += clock.elapsed().as_secs_f64();
+                let clock = std::time::Instant::now();
+                reshape(&mut mesh, &heights, &slopes);
+                took[2] += clock.elapsed().as_secs_f64();
+                let clock = std::time::Instant::now();
+                physics.put_floor(Some((floor, &heights)), (t, 1.0 / 60.0));
+                took[3] += clock.elapsed().as_secs_f64();
+            }
+            let ms = took.map(|t| t * 1000.0 / frames as f64);
+            eprintln!(
+                "{:?} points, {} trains: heights {:.2} ms, collision {:.2} ms, mesh {:.2} ms, props {:.2} ms, all {:.2} ms a frame",
+                floor.size,
+                floor.trains.len(),
+                ms[0],
+                ms[1],
+                ms[2],
+                ms[3],
+                ms.iter().sum::<f64>()
+            );
+        }
+    }
+
+    #[test]
+    fn the_props_floor_is_the_walkers_floor() {
+        // The props' height field and the collision world's floor are the
+        // same surface (split the same way), anywhere, as the waves roll.
+        use crate::physics::Physics;
+        let (w, mut world) = waves(WaveSettings { amplitude: 2.0, ..default() });
+        let floor = w.floor.as_ref().unwrap();
+        let mut physics = Physics::new();
+        let mut heights = Vec::new();
+        let mut rng = crate::maze::Rng::new(1);
+        for t in [0.0, 5.3] {
+            floor.heights(t, &mut heights);
+            world.move_floor(&heights);
+            physics.put_floor(Some((floor, &heights)), (t, 0.0));
+            physics.step(1.0 / 60.0);
+            let mut worst = 0.0f32;
+            for _ in 0..300 {
+                let p = Vec3::new(crate::procedural::mesh::rand(&mut rng, -100.0, 100.0), 30.0, crate::procedural::mesh::rand(&mut rng, -100.0, 100.0));
+                let ours = world.raycast(p, p - Vec3::Y * 60.0).map(|(f, _)| 30.0 - 60.0 * f).unwrap();
+                let theirs = physics.cast(p, Vec3::NEG_Y, 60.0, physics.ground).map(|(d, ..)| 30.0 - d).unwrap();
+                worst = worst.max((ours - theirs).abs());
+            }
+            assert!(worst < 0.01, "at {t} s they differ by {worst} m");
+        }
+    }
+
+    #[test]
     fn a_crate_rides_the_waves() {
         // A crate put down on the floor stays on it for three periods of
         // the biggest train: never into a rising crest, never left hanging
-        // over a falling trough (its lowest corner within a few centimetres
+        // over a falling trough (its nearest corner within a few centimetres
         // of the floor under it; it slides, rocks and tumbles as the floor
         // slopes under it).
         use crate::physics::{Physics, Shape, Stuff};
@@ -238,24 +310,30 @@ mod tests {
             world.move_floor(&heights);
             physics.put_floor(Some((floor, &heights)), (t, dt));
             physics.step(dt);
-            // (Its lowest corner, and the floor under that.)
+            // (The corner nearest the floor under it: on a slope, not
+            // always the lowest.)
             let (pos, rot) = physics.pose(crate_).unwrap();
-            let low = (0..8).map(|k| pos + rot * (Vec3::new([-0.5, 0.5][k & 1], [-0.5, 0.5][(k >> 1) & 1], [-0.5, 0.5][k >> 2]))).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
-            let top = Vec3::new(low.x, 50.0, low.z);
-            let below = world.raycast(top, top - Vec3::Y * 100.0).map_or(f32::NAN, |(f, _)| 50.0 - 100.0 * f);
-            assert!(below.is_finite(), "off the floor at {low}");
+            let corners = (0..8).map(|k| pos + rot * (Vec3::new([-0.5, 0.5][k & 1], [-0.5, 0.5][(k >> 1) & 1], [-0.5, 0.5][k >> 2])));
+            let gap = corners
+                .map(|c| {
+                    let top = Vec3::new(c.x, 50.0, c.z);
+                    let below = world.raycast(top, top - Vec3::Y * 100.0).map_or(f32::NAN, |(f, _)| 50.0 - 100.0 * f);
+                    assert!(below.is_finite(), "off the floor at {c}");
+                    c.y - below
+                })
+                .fold(f32::MAX, f32::min);
             // (Not while it's tumbling, turning over an edge: then a corner
             // may leave the floor as it would.)
             let turning = physics.world.bodies[crate_].angvel().length();
             if frame > 60 {
-                worst.0 = worst.0.min(low.y - below);
+                worst.0 = worst.0.min(gap);
                 if turning < 1.0 {
-                    worst.1 = worst.1.max(low.y - below);
+                    worst.1 = worst.1.max(gap);
                 }
             }
             assert!(!physics.sleeping(crate_) || frame < 60, "fell asleep on the waves");
         }
-        assert!(worst.0 > -0.12 && worst.1 < 0.15, "its lowest corner from {} to {} above the floor", worst.0, worst.1);
+        assert!(worst.0 > -0.12 && worst.1 < 0.15, "its nearest corner from {} to {} above the floor", worst.0, worst.1);
     }
 
     #[test]

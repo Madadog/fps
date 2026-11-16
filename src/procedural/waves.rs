@@ -113,21 +113,46 @@ impl Floor {
 
     /// Every grid point's height at `t` (x fastest).
     pub fn heights(&self, t: f32, out: &mut Vec<f32>) {
-        out.clear();
+        self.surface(t, out, &mut Vec::new());
+    }
+
+    /// Every grid point's height at `t`, and how it slopes there (x
+    /// fastest). (A train's wave at a point is the sine of how far along x
+    /// plus how far along z it is: so its sine and cosine at each column
+    /// and each row will do, put together, not one for every point.)
+    pub fn surface(&self, t: f32, heights: &mut Vec<f32>, slopes: &mut Vec<Vec2>) {
+        let t = if self.dynamic { t } else { 0.0 };
         let (nx, nz) = self.size;
-        out.extend((0..nz).flat_map(|j| (0..nx).map(move |i| (i, j))).map(|(i, j)| self.height(self.point(i, j), t)));
+        heights.clear();
+        heights.resize(nx * nz, 0.0);
+        slopes.clear();
+        slopes.resize(nx * nz, Vec2::ZERO);
+        for w in &self.trains {
+            let k = TAU / w.length;
+            let across: Vec<(f32, f32)> = (0..nx).map(|i| (k * w.way.x * (self.origin.x + i as f32 * self.cell)).sin_cos()).collect();
+            let down: Vec<(f32, f32)> = (0..nz).map(|j| (k * (w.way.y * (self.origin.y + j as f32 * self.cell) - w.speed * t) + w.phase).sin_cos()).collect();
+            let rise = w.way * (w.amplitude * k);
+            for ((hs, ss), &(sb, cb)) in heights.chunks_mut(nx).zip(slopes.chunks_mut(nx)).zip(&down) {
+                for ((h, s), &(sa, ca)) in hs.iter_mut().zip(ss.iter_mut()).zip(&across) {
+                    *h += w.amplitude * (sa * cb + ca * sb);
+                    *s += rise * (ca * cb - sa * sb);
+                }
+            }
+        }
     }
 
     /// Its triangles, as corners in the grid (x fastest): two to each
-    /// square, split from its first corner to its last, facing up.
+    /// square, facing up, split across it from its corner a step along z to
+    /// the one a step along x, as the props' simulation splits its height
+    /// field's (so the two floors are one).
     pub fn corners(&self) -> Vec<[u32; 3]> {
         let (nx, nz) = self.size;
         let mut out = Vec::with_capacity((nx - 1) * (nz - 1) * 2);
         for j in 0..nz - 1 {
             for i in 0..nx - 1 {
                 let v = |di: usize, dj: usize| ((j + dj) * nx + i + di) as u32;
-                out.push([v(0, 0), v(0, 1), v(1, 1)]);
-                out.push([v(0, 0), v(1, 1), v(1, 0)]);
+                out.push([v(0, 0), v(0, 1), v(1, 0)]);
+                out.push([v(0, 1), v(1, 1), v(1, 0)]);
             }
         }
         out
@@ -260,6 +285,21 @@ mod tests {
         let still = generate(&WaveSettings { dynamic: false, ..WaveSettings::default() }, 1).unwrap();
         let f = still.floor.unwrap();
         assert_eq!(f.height(p, 0.0), f.height(p, 37.0));
+    }
+
+    #[test]
+    fn the_whole_floor_at_once_is_each_point_of_it() {
+        // Its heights and slopes all together are those at each point.
+        let w = generate(&WaveSettings { trains: 6, ..WaveSettings::default() }, 4).unwrap();
+        let f = w.floor.as_ref().unwrap();
+        let (mut heights, mut slopes) = (Vec::new(), Vec::new());
+        for t in [0.0, 3.7, 41.0] {
+            f.surface(t, &mut heights, &mut slopes);
+            for (k, (h, s)) in heights.iter().zip(&slopes).enumerate().step_by(97) {
+                let p = f.point(k % f.size.0, k / f.size.0);
+                assert!((h - f.height(p, t)).abs() < 1e-3 && (*s - f.slope(p, t)).length() < 1e-3, "at {p}, {t} s");
+            }
+        }
     }
 
     #[test]
