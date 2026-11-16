@@ -54,12 +54,13 @@ impl MaterialExtension for PropTiles {
 }
 
 /// The pictures the props wear, as layers of one picture (in the order of
-/// [`Tile`], a stuff's own after: see [`Tile::layer`]), made once they're
-/// all loaded; until then the props aren't drawn.
+/// [`Tile`], a stuff's own after: see [`Tile::layer`]), made once they've
+/// all loaded or failed to (one that failed is left grey); until then the
+/// props aren't drawn.
 #[derive(Resource)]
 pub struct TileArray {
     pub array: Handle<Image>,
-    layers: Vec<Handle<Image>>,
+    layers: Vec<(String, Handle<Image>)>,
     made: bool,
 }
 
@@ -70,25 +71,45 @@ const LAYERS: [&str; 12] = ["crate", "crate_long", "planks", "grain", "endgrain"
 impl TileArray {
     /// Asks for the tiles, and keeps a place for the picture they'll make.
     pub fn load(server: &AssetServer, images: &Assets<Image>) -> TileArray {
-        TileArray { array: images.reserve_handle(), layers: LAYERS.map(|name| crate::textures::tile(server, name)).to_vec(), made: false }
+        TileArray::load_named(server, images, &LAYERS)
+    }
+
+    fn load_named(server: &AssetServer, images: &Assets<Image>, names: &[&str]) -> TileArray {
+        let layers = names.iter().map(|name| (name.to_string(), crate::textures::tile(server, name))).collect();
+        TileArray { array: images.reserve_handle(), layers, made: false }
     }
 }
 
-/// Once every tile's loaded: the tiles made into one picture of layers,
-/// each with its mipmaps (the props are drawn from then on).
-pub fn make_array(mut tiles: ResMut<TileArray>, mut images: ResMut<Assets<Image>>) {
+/// Once every tile's loaded (or failed to): the tiles made into one
+/// picture of layers, each with its mipmaps (the props are drawn from then
+/// on). One that can't be had, or used, is plain grey, and said so.
+pub fn make_array(mut tiles: ResMut<TileArray>, mut images: ResMut<Assets<Image>>, server: Res<AssetServer>) {
     if tiles.made {
         return;
     }
-    let Some(loaded) = tiles.layers.iter().map(|h| images.get(h)).collect::<Option<Vec<&Image>>>() else { return };
-    let (w, h) = (loaded[0].width(), loaded[0].height());
+    let mut loaded: Vec<Option<&Image>> = Vec::with_capacity(tiles.layers.len());
+    for (_, handle) in &tiles.layers {
+        match images.get(handle) {
+            Some(image) => loaded.push(Some(image)),
+            None if matches!(server.load_state(handle), bevy::asset::LoadState::Failed(_)) => loaded.push(None),
+            None => return,
+        }
+    }
+    // (As big as the first there is.)
+    let (w, h) = loaded.iter().flatten().next().map_or((32, 32), |i| (i.width(), i.height()));
     let mut data = Vec::new();
     let mut levels = 1;
-    for (image, name) in loaded.iter().zip(LAYERS) {
+    let grey = vec![160; (w * h * 4) as usize];
+    for (image, (name, _)) in loaded.iter().zip(&tiles.layers) {
+        let Some(image) = image else {
+            warn!("tile {name} didn't load: a prop tile left grey");
+            let (chain, count) = crate::textures::mip_chain(&grey, (w as usize, h as usize), true);
+            data.extend(chain);
+            levels = count;
+            continue;
+        };
         let pixels = image.data.as_ref().filter(|d| d.len() >= (w * h * 4) as usize);
         let fits = image.width() == w && image.height() == h && image.texture_descriptor.format == TextureFormat::Rgba8UnormSrgb;
-        // (One that can't be used: plain grey, said so.)
-        let grey = vec![160; (w * h * 4) as usize];
         let base = match pixels.filter(|_| fits) {
             Some(d) => &d[..(w * h * 4) as usize],
             None => {
@@ -100,7 +121,7 @@ pub fn make_array(mut tiles: ResMut<TileArray>, mut images: ResMut<Assets<Image>
         data.extend(chain);
         levels = count;
     }
-    let size = Extent3d { width: w, height: h, depth_or_array_layers: LAYERS.len() as u32 };
+    let size = Extent3d { width: w, height: h, depth_or_array_layers: tiles.layers.len() as u32 };
     let mut array = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::RENDER_WORLD);
     array.data = Some(data);
     array.texture_descriptor.mip_level_count = levels;
@@ -552,6 +573,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_tile_that_wont_load_is_grey_and_the_rest_are_made() {
+        // One tile there's no file for: said so, and grey; the array made
+        // all the same, the others as they are.
+        use bevy::image::{CompressedImageFormats, ImageLoader};
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .register_asset_loader(ImageLoader::new(CompressedImageFormats::NONE))
+            .add_systems(Update, make_array);
+        let tiles = {
+            let world = app.world();
+            TileArray::load_named(world.resource::<AssetServer>(), world.resource::<Assets<Image>>(), &["crate", "no_such_tile", "grain"])
+        };
+        let array = tiles.array.clone();
+        app.insert_resource(tiles);
+        let start = std::time::Instant::now();
+        while !app.world().resource::<TileArray>().made {
+            assert!(start.elapsed().as_secs() < 10, "the array was never made");
+            app.update();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let images = app.world().resource::<Assets<Image>>();
+        let image = images.get(&array).unwrap();
+        assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 3);
+        let data = image.data.as_ref().unwrap();
+        // (Each layer its mipmaps: 32 by 32 down to 1.)
+        let layer: usize = (0..6).map(|k| (32usize >> k).pow(2) * 4).sum();
+        assert!(data[layer..layer + 32 * 32 * 4].iter().all(|b| *b == 160), "the missing one isn't grey");
+        assert!(data[..32 * 32 * 4].iter().any(|b| *b != 160) && data[2 * layer..2 * layer + 32 * 32 * 4].iter().any(|b| *b != 160));
     }
 
     #[test]
