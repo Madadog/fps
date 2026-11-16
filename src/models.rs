@@ -582,6 +582,9 @@ mod centipede {
     /// (1/s).
     pub const SETTLE: f32 = 0.35;
     pub const SMOOTH: f32 = 12.0;
+    /// Lying limp, its legs wriggle on as it crawls, quicker (rad/s through
+    /// the ripple) and further (rad each way).
+    pub const WRIGGLE: (f32, f32) = (24.0, 0.6);
 }
 
 #[derive(Resource)]
@@ -2628,6 +2631,22 @@ pub(crate) fn animate_creatures(
                         commands.entity(piece).try_insert(MeshMaterial3d(if flash { assets.hurt.clone() } else { skin(&assets, b) }));
                     }
                 }
+            }
+            // A centipede's legs wriggle on, rippling from the head down:
+            // each leg's piece turned from as its part was when it was laid
+            // (the model's not posed meanwhile).
+            if b.species == Species::Centipede && b.alive() {
+                rig.phase = (rig.phase + centipede::WRIGGLE.0 * dt) % (TAU * 100.0);
+                let mut turns = Vec::with_capacity(rig.segments.len() * 2);
+                for (k, s) in rig.segments.iter().enumerate() {
+                    let wave = rig.phase - k as f32 * 1.1;
+                    for (side, &leg) in s.legs.iter().enumerate() {
+                        let Ok((was, _)) = parts.get(leg) else { continue };
+                        let now = Quat::from_rotation_y(PI * side as f32 + centipede::WRIGGLE.1 * wave.sin());
+                        turns.push((leg, was.rotation.inverse() * now));
+                    }
+                }
+                ragdolls.twist(Owner::Creature(entity), &turns);
             }
             // Killed by a blow that tears it apart: it comes apart as it
             // would standing, from where its ragdoll's pieces lie (the

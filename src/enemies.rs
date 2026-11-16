@@ -21,13 +21,15 @@
 //! as they do when they're killed, each other included. A walker with
 //! empty hands, after something it sees out of its reach, now and then
 //! lifts a bomber of its side over its head and lobs it there; thrown (by
-//! a walker or the player), a bomber goes off where it lands or on whoever
-//! it hits. Spitters barely
+//! a walker or the player), a bomber goes off on whoever it's against that
+//! it hits, or where it lands with any of them near enough to be caught in
+//! it; else it comes down on its feet and carries on. Spitters barely
 //! move: they lob globs in a high arc, over walls under an open sky, that
 //! splash where they land. Hoppers go only in leaps, crouching first, and
 //! come down on what they're after, over a wall if it's near enough.
 //! Statues stand like stone while the player is looking at them (and are
-//! as hard to hurt), and come quickly when they aren't.
+//! as hard to hurt), and come quickly when they aren't; knocked down,
+//! they lie as stone while looked at, and get up only once they aren't.
 //!
 //! Walkers, flies and ghosts may carry a weapon (a gun of some kind,
 //! javelins, a bow, energy balls, rockets or grenades), and keep their
@@ -3044,20 +3046,31 @@ impl Brain {
     fn think_bomber(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
         let speed = cfg.speed(Species::Bomber);
         let pos = self.body.pos;
-        // Thrown: flying until it lands, or hits someone, and goes off.
+        // Thrown: flying until it meets something, or hits someone it's
+        // against. It goes off on them, or where it meets something with
+        // any of them near enough to be caught in it (nothing in the way);
+        // else it drops from a ceiling or a wall, and, down on its feet,
+        // carries on.
         if self.lobbed {
             self.body.vel.y -= player::GRAVITY * dt;
             let next = pos + self.body.vel * dt;
             // (Its foot as far below its middle as a creature's own; and
             // the whole of it swept on its way, so going up it meets a
             // ceiling rather than passing through.)
-            let landed = s.world.ray(pos, next - Vec3::Y * (HALF + RADIUS)).is_some() || swept_into(s.world, Species::Bomber, pos, next);
+            let landed = s.world.ray(pos, next - Vec3::Y * (HALF + RADIUS)).is_some();
+            let met = landed || swept_into(s.world, Species::Bomber, pos, next);
             let side = self.side;
-            let hit = s.targets.iter().any(|t| t.side != side && t.pos.distance(next) < 1.1);
-            if landed || hit {
+            let mut foes = s.targets.iter().filter(|t| t.side != side && side.hostile(t.side));
+            let hit = foes.clone().any(|t| t.pos.distance(next) < 1.1);
+            let near = met && foes.any(|t| t.pos.distance(pos) < BOMB.0 && s.world.clear(pos, t.pos));
+            if hit || near {
                 self.die(0.12);
                 self.burst = true;
                 out.attack = Some(Attack::Burst);
+            } else if landed {
+                self.lobbed = false;
+            } else if met {
+                self.body.vel = Vec3::Y * self.body.vel.y.min(0.0);
             } else {
                 self.body.pos = next;
             }
@@ -3199,17 +3212,35 @@ impl Brain {
         }
     }
 
+    /// Whether the player's looking at it: its head in view and not too far
+    /// off, and it or its feet in sight.
+    fn watched(&self, s: &mut Senses) -> bool {
+        let (pos, head) = (self.body.pos, self.eye());
+        s.watch.is_some_and(|(eye, dir, cos)| {
+            let to = head - eye;
+            to.length() < 90.0 && to.normalize_or(dir).dot(dir) > cos && (s.world.clear_past_glass(eye, head) || s.world.clear_past_glass(eye, pos))
+        })
+    }
+
+    /// A statue lying limp: stone while the player's looking at it (as hard
+    /// to hurt, and it doesn't get up), not when they aren't.
+    pub fn lie_watched(&mut self, s: &mut Senses) {
+        if self.species == Species::Statue && self.alive() {
+            self.act = if self.watched(s) { Act::Stone } else { Act::Usual };
+        }
+    }
+
+    /// Stone (a statue being watched).
+    pub fn stone(&self) -> bool {
+        self.act == Act::Stone
+    }
+
     /// A statue: stone while the player's looking at it; when they aren't,
     /// quickly after `quarry`, and a heavy blow when it gets there.
     fn think_statue(&mut self, s: &mut Senses, cfg: &EnemySettings, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
         let speed = cfg.speed(Species::Statue);
         let pos = self.body.pos;
-        let head = self.eye();
-        let watched = s.watch.is_some_and(|(eye, dir, cos)| {
-            let to = head - eye;
-            to.length() < 90.0 && to.normalize_or(dir).dot(dir) > cos && (s.world.clear_past_glass(eye, head) || s.world.clear_past_glass(eye, pos))
-        });
-        if watched {
+        if self.watched(s) {
             // (It still falls, if there's nothing under it.)
             self.act = Act::Stone;
             player::step(&mut self.body, s.world, &PlayerSettings::default(), MoveInput::default(), dt);
@@ -4216,8 +4247,12 @@ fn think(
         // (The gravity gun moves what it holds.)
         if (c.brain.held || c.brain.limp || c.brain.carried.is_some()) && c.brain.alive() && !piloted {
             (c.saved, c.far, c.thought) = (0.0, false, true);
-            // (A hit's flash still fades.)
+            // (A hit's flash still fades; a statue lying limp is stone
+            // while it's watched.)
             c.brain.hurt = (c.brain.hurt - dt).max(0.0);
+            if c.brain.limp {
+                c.brain.lie_watched(&mut senses);
+            }
             tf.translation = c.brain.body.pos;
             continue;
         }
@@ -7111,29 +7146,92 @@ mod tests {
 
     #[test]
     fn a_lobbed_bomber_goes_off_under_a_ceiling_not_through_it() {
-        // Thrown up at a slab 3 m over the floor (indoors, at something
+        // Thrown up at a slab 3 m over the floor (indoors, at the player
         // down a corridor): it meets the slab and goes off under it, not on
-        // the floor above.
+        // the floor above (or, if the player's not near enough there to be
+        // caught in it, where it drops to). With the player too far off to
+        // be caught in it, it comes down under the slab, whole, and stands.
         let (current, _) = maze_world(false, 2);
         let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
         let slab = |y: f32| [[at(-20.0, y, -20.0), at(20.0, y, 20.0), at(20.0, y, -20.0)], [at(-20.0, y, -20.0), at(-20.0, y, 20.0), at(20.0, y, 20.0)]];
         let mut world = CollisionWorld::new([slab(0.0), slab(3.0)].concat(), 2.0);
-        let mut player = Player::default();
-        player.pos = Vec3::new(15.0, HALF + RADIUS, 15.0);
         let (cfg, mut rng) = (EnemySettings::default(), Rng::new(3));
-        for up in [6.0, 11.0, 16.0] {
+        for near in [true, false] {
+            let mut player = Player::default();
+            player.pos = if near { Vec3::new(4.0, HALF + RADIUS, 0.0) } else { Vec3::new(15.0, HALF + RADIUS, 15.0) };
+            for up in [6.0, 11.0, 16.0] {
+                let mut b = Brain::new(Species::Bomber, Vec3::new(0.0, 1.6, 0.0), 1.0, &mut rng);
+                (b.lobbed, b.body.vel) = (true, Vec3::new(3.0, up, 0.0));
+                let mut top = b.body.pos.y;
+                for _ in 0..180 {
+                    let mut senses = Senses::new(&mut world, &current, &player, None);
+                    b.think(&mut senses, &cfg, &mut rng, DT);
+                    top = top.max(b.body.pos.y);
+                    if !b.alive() {
+                        break;
+                    }
+                }
+                let p = b.body.pos;
+                assert!(top < 3.0 && p.y < 3.0, "near {near}, thrown up at {up} m/s: at {p} (highest {top})");
+                match near {
+                    true => assert!(!b.alive(), "thrown up at {up} m/s: never went off"),
+                    false => assert!(b.alive() && !b.lobbed && b.body.grounded && p.y < HALF + RADIUS + 0.1, "thrown up at {up} m/s: at {p}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_thrown_bomber_goes_off_only_with_someone_its_against_near() {
+        // Lobbed onto open floor: with an enemy of its by where it lands (an
+        // ally of its own, or wildlife, no matter), it goes off; with none,
+        // it lands on its feet, ready to be thrown again, and carries on.
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let (cfg, mut rng) = (EnemySettings::default(), Rng::new(5));
+        let who = |k: u32| Who::Creature(Entity::from_raw_u32(k).unwrap());
+        let other = |k: u32, side: Side, at: Vec3| Target {
+            who: who(k),
+            side,
+            pos: at,
+            head: at + Vec3::Y * 0.6,
+            vel: Vec3::ZERO,
+            cell: None,
+            species: Some(Species::Walker),
+            afraid: false,
+            ready: false,
+        };
+        let mut player = Player::default();
+        player.pos = Vec3::new(0.0, HALF + RADIUS, 40.0);
+        // Thrown along x from 1.6 m up, with one other (of a side) a little
+        // past where it lands (none: where it landed with none about).
+        let mut landing = None;
+        let cases = [(None, false), (Some(Side::Enemy), false), (Some(Side::Neutral), false), (Some(Side::Ally), true), (Some(Side::None), true)];
+        for (side, goes) in cases {
             let mut b = Brain::new(Species::Bomber, Vec3::new(0.0, 1.6, 0.0), 1.0, &mut rng);
-            (b.lobbed, b.body.vel) = (true, Vec3::new(3.0, up, 0.0));
-            let mut top = b.body.pos.y;
-            for _ in 0..180 {
+            (b.lobbed, b.body.vel) = (true, Vec3::new(4.0, 3.0, 0.0));
+            let mut landed = None;
+            let by = landing.unwrap_or(Vec3::ZERO) + Vec3::new(2.5, 0.0, 1.0);
+            for _ in 0..120 {
                 let mut senses = Senses::new(&mut world, &current, &player, None);
+                senses.targets.extend(side.map(|s| other(2, s, by)));
+                senses.me = Some(who(1));
+                let was = b.lobbed;
                 b.think(&mut senses, &cfg, &mut rng, DT);
-                top = top.max(b.body.pos.y);
+                if was && (!b.lobbed || !b.alive()) {
+                    landed = Some(b.body.pos);
+                }
                 if !b.alive() {
                     break;
                 }
             }
-            assert!(!b.alive() && top < 3.0 && b.body.pos.y < 3.0, "thrown up at {up} m/s: went off at {} (highest {top})", b.body.pos);
+            let at = landed.expect("never came down");
+            let first = *landing.get_or_insert(at);
+            assert!(at.x > 1.0 && at.distance(first) < 0.05, "{side:?}: came down at {at}, not {first}");
+            match goes {
+                true => assert!(!b.alive(), "{side:?}: never went off"),
+                false => assert!(b.alive() && b.body.grounded && b.ready(), "{side:?}: at {}", b.body.pos),
+            }
         }
     }
 
@@ -7680,6 +7778,92 @@ mod tests {
         for w in up.windows(2) {
             assert!(w[0].distance(w[1]) < SPACING * 1.6, "segments {} apart", w[0].distance(w[1]));
         }
+    }
+
+    #[test]
+    fn a_limp_centipede_wriggles_its_legs() {
+        // Lying limp, each leg keeps turning against its segment, the
+        // segments' other parts (fangs, eyes) staying as they are on them;
+        // up again, it crawls on as before.
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(20.0, ground, 0.0));
+        let e = put(&mut app, Species::Centipede, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..30 {
+            app.update();
+        }
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+        app.update();
+        assert!(brain(&app, e).limp, "didn't go limp");
+        // Each piece riding on a segment's body, turned against the first
+        // piece on it (the segment itself).
+        let turns = |app: &App| -> Vec<Quat> {
+            let pieces = app.world().resource::<crate::ragdoll::Ragdolls>().piece_bodies();
+            let turn = |e: Entity| app.world().get::<Transform>(e).unwrap().rotation;
+            let firsts: Vec<_> = pieces.iter().enumerate().filter(|(k, p)| pieces[..*k].iter().all(|q| q.1 != p.1)).map(|(_, p)| *p).collect();
+            let riders = pieces.iter().filter(|p| !firsts.contains(p));
+            riders.map(|p| turn(firsts.iter().find(|f| f.1 == p.1).unwrap().0).inverse() * turn(p.0)).collect()
+        };
+        let mut most: Vec<f32> = Vec::new();
+        let start = turns(&app);
+        for _ in 0..30 {
+            app.update();
+            let now = turns(&app);
+            most.resize(now.len(), 0.0);
+            for (m, (a, b)) in most.iter_mut().zip(now.iter().zip(&start)) {
+                *m = m.max(a.angle_between(*b));
+            }
+        }
+        assert!(brain(&app, e).limp, "got up");
+        // (Its legs, two a segment, and the head's fangs and eyes.)
+        let segments = brain(&app, e).segments.len();
+        assert_eq!(most.len(), 2 * segments + 3, "pieces on the segments: {most:?}");
+        let wriggling = most.iter().filter(|m| **m > 0.3 && **m < 1.5).count();
+        let still = most.iter().filter(|m| **m < 0.01).count();
+        assert!(wriggling == 2 * segments && still == 3, "{wriggling} legs wriggling, {still} parts still: {most:?}");
+        let mut t = 0.0;
+        while brain(&app, e).limp {
+            app.update();
+            t += DT;
+            assert!(t < crate::ragdoll::LIMP + 1.0, "never got up");
+        }
+    }
+
+    #[test]
+    fn a_statue_knocked_down_lies_as_stone_while_its_watched() {
+        // Knocked down with the player looking at it: it lies as stone (as
+        // hard to hurt) well past when it would have got up; looked away
+        // from, it's up at once.
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(8.0, ground, 0.0));
+        app.world_mut().resource_mut::<Player>().yaw = FRAC_PI_2;
+        app.world_mut().resource_mut::<EnemySettings>().speed[Species::Statue as usize] = 0.0;
+        let e = put(&mut app, Species::Statue, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..30 {
+            app.update();
+        }
+        assert!(brain(&app, e).stone(), "not stone looked at");
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+        let mut t = 0.0;
+        while t < crate::ragdoll::LIMP + 2.0 {
+            app.update();
+            t += DT;
+            let b = brain(&app, e);
+            assert!(b.limp && b.stone(), "up after {t} s, looked at");
+        }
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            let before = c.brain.health;
+            c.brain.wound(0, 40.0, Who::Player);
+            assert!((before - c.brain.health - 40.0 * STONE).abs() < 1e-3, "hurt {}", before - c.brain.health);
+        }
+        app.world_mut().resource_mut::<Player>().yaw = -FRAC_PI_2;
+        let mut t = 0.0;
+        while brain(&app, e).limp {
+            app.update();
+            t += DT;
+            assert!(t < 0.25, "still lying {t} s after it was looked away from");
+        }
+        assert!(!brain(&app, e).stone());
     }
 
     #[test]

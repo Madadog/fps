@@ -105,7 +105,8 @@ fn let_go(hands: &mut Hands, settings: &mut PlayerSettings, props: &mut Props, b
                 c.brain.carried = None;
                 c.brain.body.vel = Vec3::ZERO;
                 c.brain.body.launch(vel);
-                // (A bomber thrown goes off where it lands.)
+                // (A bomber thrown goes off where it lands, with an enemy
+                // near.)
                 c.brain.lobbed = c.brain.species == Species::Bomber && vel.length() > THROW * 0.5;
             }
         }

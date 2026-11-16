@@ -33,11 +33,13 @@
 //! the settings let it ([`crate::PlayerSettings::ragdolls`]): a statue
 //! falls as one stone box, a fly and a bomber as one ball. It neither
 //! thinks nor moves while its model lies limp (hidden, the ragdoll drawn in
-//! its place), its body kept where the ragdoll's root part is (a
-//! centipede's segments where its segments lie) so it can still be seen,
-//! hit and hurt. Once the root has lain still a moment, or after [`LIMP`]
-//! seconds whatever, it gets up where the root lies (pushed out to where
-//! it fits; if nowhere, it tries again), facing the way its torso points (a
+//! its place; a centipede's legs still wriggle: [`Ragdolls::twist`]), its
+//! body kept where the ragdoll's root part is (a centipede's segments where
+//! its segments lie) so it can still be seen, hit and hurt. Once the root
+//! has lain still a moment, or after [`LIMP`] seconds whatever, it gets up
+//! (a statue not while it's watched: it lies as stone, as it would stand)
+//! where the root lies (pushed out to where it fits; if nowhere, it tries
+//! again), facing the way its torso points (a
 //! centipede following on from where its segments lie); the ragdoll's
 //! parts ease over [`RISE`] seconds into its model's, posed as it goes on
 //! (knocked or killed meanwhile, it falls from where they are).
@@ -178,7 +180,8 @@ pub struct Lay {
 /// One part of a ragdoll, drawn as its body is: the entity, its body,
 /// where the entity is from the body, and the model's part it stands in
 /// for; its own material (not a hit's flash), and how it looks once what it
-/// was is dead, if otherwise (see [`Limb::dead`]).
+/// was is dead, if otherwise (see [`Limb::dead`]); how it's turned in its
+/// own frame from as it was laid (see [`Ragdolls::twist`]).
 struct Piece {
     entity: Entity,
     body: RigidBodyHandle,
@@ -186,6 +189,14 @@ struct Piece {
     part: Option<Entity>,
     own: Handle<StandardMaterial>,
     dead: Option<(Handle<StandardMaterial>, Transform)>,
+    twist: Quat,
+}
+
+impl Piece {
+    /// Where it's drawn from its body, turned as it is.
+    fn drawn(&self) -> Transform {
+        self.offset.mul_transform(Transform::from_rotation(self.twist))
+    }
 }
 
 struct Corpse {
@@ -231,6 +242,12 @@ impl Ragdolls {
     #[cfg(test)]
     pub fn pieces(&self) -> Vec<Entity> {
         self.corpses.iter().flat_map(|c| c.pieces.iter().map(|p| p.entity)).collect()
+    }
+
+    /// Every ragdoll's pieces, each with the body it's drawn on.
+    #[cfg(test)]
+    pub fn piece_bodies(&self) -> Vec<(Entity, RigidBodyHandle)> {
+        self.corpses.iter().flat_map(|c| c.pieces.iter().map(|p| (p.entity, p.body))).collect()
     }
 
     /// How heavy each of each ragdoll's bodies is.
@@ -281,6 +298,18 @@ impl Ragdolls {
         out
     }
 
+    /// Whoever's lying limp as `owner`: each piece standing in for one of
+    /// `turns`' parts turned as it says, in its own frame from as it was
+    /// laid (a centipede's legs wriggling); the rest left as they are.
+    pub fn twist(&mut self, owner: Owner, turns: &[(Entity, Quat)]) {
+        let Some(c) = self.corpses.iter_mut().find(|c| c.owner == Some(owner) && c.rising.is_none()) else { return };
+        for p in &mut c.pieces {
+            if let Some((_, turn)) = turns.iter().find(|(part, _)| p.part == Some(*part)) {
+                p.twist = *turn;
+            }
+        }
+    }
+
     /// The pieces of whoever's lying limp as `owner`, and the model's part
     /// each stands in for.
     pub fn pieces_of(&self, owner: Owner) -> Vec<(Entity, Option<Entity>)> {
@@ -315,7 +344,7 @@ impl Ragdolls {
         let mut drawn = Vec::with_capacity(c.pieces.len());
         for p in &c.pieces {
             if let (Some(part), Some((pos, rot))) = (p.part, physics.pose(p.body)) {
-                drawn.push((part, GlobalTransform::from(Transform::from_translation(pos).with_rotation(rot).mul_transform(p.offset))));
+                drawn.push((part, GlobalTransform::from(Transform::from_translation(pos).with_rotation(rot).mul_transform(p.drawn()))));
             }
             commands.entity(p.entity).try_despawn();
         }
@@ -430,7 +459,7 @@ pub fn lay(commands: &mut Commands, physics: &mut Physics, ragdolls: &mut Ragdol
         let offset = Transform::from_translation(pos).with_rotation(turn).compute_affine().inverse() * placed.compute_affine();
         let entity = commands.spawn((MazeEntity, l.look.clone(), placed, Visibility::default())).id();
         let (own, dead) = (l.look.1.0.clone(), l.dead.clone());
-        pieces.push(Piece { entity, body, offset: Transform::from_matrix(offset.into()), part: l.part, own, dead });
+        pieces.push(Piece { entity, body, offset: Transform::from_matrix(offset.into()), part: l.part, own, dead, twist: Quat::IDENTITY });
     }
     if let Some(rig) = rig {
         commands.entity(rig).insert(Visibility::Hidden);
@@ -536,7 +565,7 @@ fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &mut
         let spin = Vec3::new((k as f32 * 1.7).sin(), (k as f32 * 2.3).cos(), (k as f32 * 3.1).sin()) * 9.0;
         let vel = physics.velocity_at(p.body, pos) + (pos - middle).normalize_or(Vec3::Y) * 2.5 + Vec3::Y * 2.0;
         let root = commands.spawn((MazeEntity, Transform::from_translation(pos).with_rotation(rot), Visibility::default(), Debris::new(vel, spin, 0.08, 6.0 + (k % 4) as f32, false))).id();
-        commands.entity(p.entity).try_insert((ChildOf(root), p.offset));
+        commands.entity(p.entity).try_insert((ChildOf(root), p.drawn()));
     }
     for &b in &c.bodies {
         physics.remove(b);
@@ -671,8 +700,9 @@ pub(crate) fn follow(
                         }
                         return false;
                     }
-                    // (Not while the gravity gun holds it.)
-                    match rise(c, (pos, vel), floor, dt, &mut world, b.held) {
+                    // (Not while the gravity gun holds it, nor a statue
+                    // while it's watched.)
+                    match rise(c, (pos, vel), floor, dt, &mut world, b.held, b.stone()) {
                         Some(at) => {
                             match c.chain {
                                 true => b.get_up_chain(&chain),
@@ -715,7 +745,7 @@ pub(crate) fn follow(
             (Some(Owner::Player), Some((body, pos, rot))) if player.limp || player.dead => {
                 let vel = physics.velocity_at(body, pos);
                 (player.pos, player.vel) = (pos, vel);
-                match rise(c, (pos, vel), floor, dt, &mut world, false).filter(|_| !player.dead) {
+                match rise(c, (pos, vel), floor, dt, &mut world, false, false).filter(|_| !player.dead) {
                     Some(at) => {
                         let ahead = rot * Vec3::NEG_Z;
                         player.get_up(at, (-ahead.x).atan2(-ahead.z));
@@ -766,14 +796,15 @@ pub(crate) fn follow(
 
 /// Whether a living ragdoll whose root is at `pos` going at `vel` gets up
 /// now, and where: lain still long enough (or long enough whatever) and
-/// with room to stand, unless it's `held` (by the gravity gun); or fallen
-/// off the world (up at once, to fall on).
-fn rise(c: &mut Corpse, (pos, vel): (Vec3, Vec3), floor: f32, dt: f32, world: &mut CollisionWorld, held: bool) -> Option<Vec3> {
+/// with room to stand, unless it's `held` (by the gravity gun) or `stone`
+/// (a statue watched: lying still all the same, it's up once it isn't); or
+/// fallen off the world (up at once, to fall on).
+fn rise(c: &mut Corpse, (pos, vel): (Vec3, Vec3), floor: f32, dt: f32, world: &mut CollisionWorld, held: bool, stone: bool) -> Option<Vec3> {
     c.still = if vel.length() < STILL.0 && !held { c.still + dt } else { 0.0 };
     let rested = c.still >= STILL.1 && c.age >= STILL.2;
     if pos.y < floor {
         Some(pos)
-    } else if !held && (rested || c.age >= LIMP) {
+    } else if !held && !stone && (rested || c.age >= LIMP) {
         standing_room(world, pos)
     } else {
         None
@@ -788,7 +819,7 @@ fn keep(c: &Corpse, physics: &mut Physics, transforms: &mut Query<&mut Transform
     }
     for p in &c.pieces {
         let (Some((pos, rot)), Ok(mut tf)) = (physics.pose(p.body), transforms.get_mut(p.entity)) else { continue };
-        let mut placed = Transform::from_translation(pos).with_rotation(rot).mul_transform(p.offset);
+        let mut placed = Transform::from_translation(pos).with_rotation(rot).mul_transform(p.drawn());
         placed.scale *= shrink.max(1e-4);
         *tf = placed;
     }
