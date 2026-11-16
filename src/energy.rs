@@ -244,7 +244,6 @@ pub fn wield(
     mut commands: Commands,
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    captured: Res<crate::Captured>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -268,7 +267,7 @@ pub fn wield(
     for (armed, held) in e.armed.iter_mut().zip(held) {
         *armed |= !held;
     }
-    if !captured.0 {
+    if !game.aiming() {
         return;
     }
     if held[1] && e.armed[1] {

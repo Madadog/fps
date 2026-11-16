@@ -914,7 +914,6 @@ fn burst(weapon: Weapon, s: &PlayerSettings, bloom: f32) -> Option<Burst> {
 fn fire(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    captured: Res<crate::Captured>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -934,7 +933,7 @@ fn fire(
         // The others see to their own triggers.
         return;
     }
-    let held = mouse.pressed(MouseButton::Left) && captured.0;
+    let held = mouse.pressed(MouseButton::Left) && game.aiming();
     if !combat.trigger(game.aiming(), held) {
         return;
     }

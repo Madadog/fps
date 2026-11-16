@@ -234,7 +234,6 @@ fn on_sight(world: &mut CollisionWorld, player: &Player, size: f32) -> Vec3 {
 #[allow(clippy::too_many_arguments)]
 fn carry(
     mouse: Res<ButtonInput<MouseButton>>,
-    captured: Res<crate::Captured>,
     game: Res<GameState>,
     mut settings: ResMut<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -251,7 +250,7 @@ fn carry(
         return;
     }
     let (_, dir) = player.sight();
-    let aiming = game.aiming() && captured.0;
+    let aiming = game.aiming();
     let click = mouse.pressed(MouseButton::Left);
     let throw = aiming && click && hands.armed;
     hands.armed |= aiming && !click;

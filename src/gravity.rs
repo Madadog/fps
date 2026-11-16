@@ -198,7 +198,6 @@ pub struct Hands<'w> {
     mouse: Res<'w, ButtonInput<MouseButton>>,
     motion: Res<'w, AccumulatedMouseMotion>,
     scroll: Res<'w, AccumulatedMouseScroll>,
-    captured: Res<'w, crate::Captured>,
 }
 
 /// The gravity gun in hand, each frame before the cubes take their step.
@@ -275,7 +274,7 @@ pub fn wield(
         g.armed = [false; 3];
         return;
     }
-    let aiming = game.aiming() && hands.captured.0;
+    let aiming = game.aiming();
     let down = [
         hands.mouse.pressed(MouseButton::Left),
         hands.mouse.pressed(MouseButton::Right),

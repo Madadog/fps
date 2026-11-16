@@ -497,7 +497,6 @@ fn keys(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    captured: Res<crate::Captured>,
     game: Res<GameState>,
     player_settings: Res<PlayerSettings>,
     possession: Res<crate::possess::Possession>,
@@ -536,7 +535,7 @@ fn keys(
     // (Driving a creature, right click is its special move.)
     let held = !game.spawn_menu
         && mouse.pressed(MouseButton::Right)
-        && captured.0
+        && game.aiming()
         && !player_settings.weapon.uses_right_click()
         && possession.creature.is_none();
     // The tools act once a click (possessing, the hook and blinking see to

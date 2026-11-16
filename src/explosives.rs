@@ -156,7 +156,6 @@ fn placed(pos: Vec3, vel: Vec3, tumble: f32) -> Transform {
 pub fn wield(
     mut commands: Commands,
     mouse: Res<ButtonInput<MouseButton>>,
-    captured: Res<crate::Captured>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -170,7 +169,7 @@ pub fn wield(
     if !matches!(weapon, Weapon::Rocket | Weapon::Grenade) {
         return;
     }
-    let held = mouse.pressed(MouseButton::Left) && captured.0;
+    let held = mouse.pressed(MouseButton::Left) && game.aiming();
     if !combat.trigger(game.aiming(), held) {
         return;
     }

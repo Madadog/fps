@@ -122,7 +122,6 @@ pub fn reset(mut swing: ResMut<Swing>) {
 pub fn wield(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    captured: Res<crate::Captured>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -143,7 +142,7 @@ pub fn wield(
     }
     let hammer = weapon == Weapon::Hammer;
     // A new swing, the other way from the last.
-    let held = mouse.pressed(MouseButton::Left) && captured.0;
+    let held = mouse.pressed(MouseButton::Left) && game.aiming();
     if combat.trigger(game.aiming(), held) {
         combat.cooldown = SWING + PAUSE;
         combat.since_shot = 0.0;

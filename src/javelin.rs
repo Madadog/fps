@@ -360,7 +360,6 @@ pub fn launch(commands: &mut Commands, look: &JavelinLook, throw: Throw, owner: 
 pub fn wield(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
-    captured: Res<crate::Captured>,
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
     mut player: ResMut<Player>,
@@ -417,7 +416,7 @@ pub fn wield(
     for (armed, held) in q.armed.iter_mut().zip(held) {
         *armed |= !held;
     }
-    if !captured.0 || !q.in_hand() {
+    if !q.in_hand() {
         return;
     }
     let (eye, dir) = player.sight();

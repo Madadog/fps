@@ -68,7 +68,6 @@ fn take(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    captured: Res<crate::Captured>,
     game: Res<GameState>,
     (mut settings, spawn, hands): (ResMut<PlayerSettings>, Res<SpawnSettings>, Res<Hands>),
     mut player: ResMut<Player>,
@@ -94,8 +93,7 @@ fn take(
         p.controls = Pilot::default();
         return;
     }
-    let grabbed = captured.0;
-    let right = !game.spawn_menu && grabbed && mouse.just_pressed(MouseButton::Right);
+    let right = game.aiming() && mouse.just_pressed(MouseButton::Right);
     // (Driving one, right click is its special move.)
     let tool = spawn.chosen == Spawnable::Possess && right && p.creature.is_none() && !settings.weapon.uses_right_click();
     if (keys.just_pressed(KeyCode::KeyP) || tool) && player.free.is_some() {
@@ -160,7 +158,7 @@ fn take(
         c.brain.hitboxes(Who::Creature(other), &mut boxes);
     }
     let aim = from + dir * first_hit(&boxes, (Side::None, Who::Creature(e)), from, dir, wall).map_or(wall, |(_, t)| t);
-    let attack = game.aiming() && grabbed && mouse.pressed(MouseButton::Left);
+    let attack = game.aiming() && mouse.pressed(MouseButton::Left);
     let special = game.aiming() && right;
     p.controls = Pilot { input, yaw: player.yaw, pitch: player.pitch, attack, special, aim };
 }

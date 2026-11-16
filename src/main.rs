@@ -110,7 +110,6 @@ fn main() {
         .init_resource::<CollisionWorld>()
         .init_resource::<CellTracker>()
         .init_resource::<Underwater>()
-        .init_resource::<Captured>()
         .add_systems(Startup, setup)
         .add_systems(
             Update,
@@ -1576,23 +1575,14 @@ fn draw_paths(
     }
 }
 
-/// Whether the game holds the cursor (taken from the desk and hidden, the
-/// mouse turning the view): what the weapons and tools need to work. Kept by
-/// [`sync_cursor`], which takes the window's cursor with it in play; in a
-/// scripted run ([`debug`]) only this is held, never the window's.
-#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Captured(pub bool);
-
-/// The cursor held while aiming (the window's too, but in a scripted run),
-/// let go otherwise.
+/// The window's cursor held while aiming ([`GameState::aiming`], what the
+/// weapons and tools go by), let go otherwise; never in a scripted run.
 fn sync_cursor(
     game: Res<GameState>,
     mouse: Res<ButtonInput<MouseButton>>,
-    mut captured: ResMut<Captured>,
     scripted: Option<Res<debug::Scripted>>,
     mut cursor: Query<&mut CursorOptions>,
 ) {
-    captured.set_if_neq(Captured(game.aiming()));
     if scripted.is_some() {
         return;
     }
