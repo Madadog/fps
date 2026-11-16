@@ -3949,8 +3949,10 @@ pub(crate) struct Avatar {
     /// How far the left hand's gone to the weapon to reload it (see
     /// [`reaching`]), eased.
     reload: f32,
-    /// How hard it last landed (0 to 1), wearing off: the knees give.
+    /// How hard it last landed (0 to 1), wearing off, and how far the
+    /// knees have given under it (following that, over a few frames).
     landing: f32,
+    give: f32,
     /// Swimming: how much (eased), through the stroke (0..1 each arm's),
     /// and how far over it lies along its way (rad from upright, eased).
     swim: f32,
@@ -4603,6 +4605,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         glow: 0.0,
         reload: 0.0,
         landing: 0.0,
+        give: 0.0,
         swim: 0.0,
         stroke: 0.0,
         lie: 0.0,
@@ -4715,8 +4718,10 @@ fn animate_avatar(
     let pace = if flying || riding || seated { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
     a.pace += (pace - a.pace) * ease(10.0);
     a.phase = (a.phase + a.pace / stride(a.pace) * dt).fract();
-    // (A landing's felt in the knees for a moment: seen or not, it wears off.)
+    // (A landing's felt in the knees for a moment: seen or not, it wears
+    // off. They give over a few frames, not all at once.)
     a.landing = (a.landing * (-LANDING.1 * dt).exp()).max((player.landed / LANDING.0).min(1.0));
+    a.give += (a.landing - a.give) * ease(25.0);
     // In the water (on foot: not in a seat sunk in it): swimming.
     let swimming = player.swimming && !seated && !flying;
     a.swim += ((swimming as u8 as f32) - a.swim) * ease(6.0);
@@ -4811,7 +4816,7 @@ fn animate_avatar(
     }
     // Crouching: right down in a squat, as far as the body is; and for a
     // moment as it lands, the knees giving under it, the harder the more.
-    let down = (player.crouch / crate::player::CROUCH).max(LANDING.2 * a.landing * (1.0 - a.surf));
+    let down = (player.crouch / crate::player::CROUCH).max(LANDING.2 * a.give * (1.0 - a.surf));
     if down > 1e-3 {
         pose = crouched(pose, down);
     }
