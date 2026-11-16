@@ -3945,7 +3945,18 @@ pub(crate) struct Avatar {
     /// How far the left hand's gone to the weapon to reload it (see
     /// [`reaching`]), eased.
     reload: f32,
+    /// How hard it last landed (0 to 1), wearing off: the knees give.
+    landing: f32,
+    /// Swimming: how much (eased), through the stroke (0..1 each arm's),
+    /// and how far over it lies along its way (rad from upright, eased).
+    swim: f32,
+    stroke: f32,
+    lie: f32,
 }
+
+/// Landing: how fast (m/s) bends the knees all they bend for one, how
+/// quickly that wears off (1/s), and how far down a squat that is.
+const LANDING: (f32, f32, f32) = (16.0, 7.0, 0.55);
 
 /// Walker feet: middle and radii, on the shin.
 const FOOT: Vec3 = Vec3::new(0.0, -0.33, -0.05);
@@ -4110,6 +4121,58 @@ fn hover_pose(t: f32) -> Pose {
     p
 }
 
+/// Swimming, `phase` through a stroke of each arm. Treading water (`going`
+/// 0), upright: the legs kicking under it in turn, the arms out to the
+/// sides, sculling. Going along (`going` 1), lying along its way (the body
+/// laid down by whoever poses it): a crawl, each arm in turn stretched out
+/// ahead past the head and pulled back down under the body to the hip,
+/// the shoulders rolling with it, the legs fluttering twice to a stroke,
+/// the head held up to see ahead.
+fn swim_pose(phase: f32, going: f32) -> Pose {
+    use walker::*;
+    let (mut tread, mut crawl) = (Pose::default(), Pose::default());
+    let (scull, sweep) = (TAU * phase).sin_cos();
+    for side in 0..2 {
+        let out = outwards(side);
+        let (su, cu) = (TAU * (phase + 0.5 * side as f32)).sin_cos();
+        tread.turns[THIGHS[side]] = Vec3::new(0.45 + 0.3 * su, 0.0, out * 0.22);
+        tread.turns[SHINS[side]] = Vec3::new(-0.8 + 0.35 * cu, 0.0, 0.0);
+        tread.turns[ARMS[side]] = Vec3::new(0.25 + 0.3 * scull, 0.0, out * (1.05 + 0.12 * sweep));
+        tread.turns[FOREARMS[side]] = Vec3::new(0.55 + 0.25 * sweep, 0.0, 0.0);
+        // (Forwards and up from hanging: past the head is ahead, lying
+        // down. Bent at the elbow on the way out, straight pulling back.)
+        let reach = 0.5 + 0.5 * su;
+        crawl.turns[ARMS[side]] = Vec3::new(0.5 + 2.3 * reach, 0.0, out * 0.12);
+        crawl.turns[FOREARMS[side]] = Vec3::new(0.15 + 0.9 * cu.max(0.0), 0.0, 0.0);
+        let (kick, bend) = (2.0 * TAU * (phase + 0.5 * side as f32)).sin_cos();
+        crawl.turns[THIGHS[side]] = Vec3::new(0.05 + 0.28 * kick, 0.0, out * 0.04);
+        crawl.turns[SHINS[side]] = Vec3::new(-0.25 + 0.2 * bend, 0.0, 0.0);
+    }
+    tread.turns[TORSO] = Vec3::new(-0.08, 0.0, 0.0);
+    tread.turns[HEAD] = Vec3::new(0.1, 0.0, 0.0);
+    crawl.turns[PELVIS] = Vec3::new(0.0, 0.1 * scull, 0.0);
+    crawl.turns[TORSO] = Vec3::new(0.12, -0.3 * scull, 0.0);
+    crawl.turns[HEAD] = Vec3::new(0.75, 0.2 * scull, 0.0);
+    tread.mix(&crawl, going.clamp(0.0, 1.0))
+}
+
+/// Swimming: how far over the body lies going flat out along the level
+/// (rad from upright), the most at the surface (the head kept out) and
+/// under it (head first, diving), and how far it's lifted lying at the
+/// surface (m).
+const SWIM_LIE: (f32, f32, f32) = (1.05, 2.4, 0.1);
+
+/// How far over a swimmer lies (rad from upright, forwards), going at
+/// `vel` and facing along `forward` (level): upright treading water, going
+/// straight up or down, or backwards; the faster forwards the further
+/// over, along the way it goes (diving, head first), but no further than
+/// `most`.
+fn swim_lie(vel: Vec3, forward: Vec3, most: f32) -> f32 {
+    let ahead = vel.dot(forward);
+    let climb = vel.y.atan2(ahead.abs().max(1e-3));
+    smoothstep(0.4, 2.2, ahead) * (FRAC_PI_2 - climb).clamp(0.3, most)
+}
+
 /// Riding the board side-on, right foot forward (+x, which goes towards the
 /// nose) and facing the board's left: knees bent by `crouch` (0 to 1), hips
 /// back to keep the feet in the middle of the board, arms out for balance,
@@ -4137,22 +4200,47 @@ fn ride_pose(t: f32, crouch: f32, air: f32, ahead: f32) -> Pose {
     p
 }
 
-/// Crouched down: thighs forward, shins back, the feet flat under the
-/// knees, leaning forward over them.
+/// Crouched right down, a squat: the knees up in front, the heels under
+/// the hips, leaning forward over them, the head up. (Mixed in by
+/// [`SQUAT`] at the most, it's as tall as the body is crouched: see
+/// [`crouched`].)
 fn crouch_pose() -> Pose {
     use walker::*;
     let mut p = Pose::default();
     for side in 0..2 {
         let out = outwards(side);
-        p.turns[THIGHS[side]] = Vec3::new(1.4, 0.0, out * 0.12);
-        p.turns[SHINS[side]] = Vec3::new(-2.2, 0.0, 0.0);
-        p.turns[ARMS[side]] = Vec3::new(0.5, 0.0, out * 0.25);
-        p.turns[FOREARMS[side]] = Vec3::new(0.6, 0.0, 0.0);
+        p.turns[THIGHS[side]] = Vec3::new(2.4, 0.0, out * 0.16);
+        p.turns[SHINS[side]] = Vec3::new(-3.3, 0.0, 0.0);
+        p.turns[ARMS[side]] = Vec3::new(0.6, 0.0, out * 0.25);
+        p.turns[FOREARMS[side]] = Vec3::new(0.8, 0.0, 0.0);
     }
-    p.turns[TORSO] = Vec3::new(-0.45, 0.0, 0.0);
-    p.turns[HEAD] = Vec3::new(0.35, 0.0, 0.0);
+    p.turns[TORSO] = Vec3::new(-0.6, 0.0, 0.0);
+    p.turns[HEAD] = Vec3::new(0.51, 0.0, 0.0);
+    // (Sat back, so the head isn't far out in front of where the body is.)
+    p.back = 0.2;
     p.rise = plant(&p);
     p
+}
+
+/// How much of [`crouch_pose`] a body crouched right down takes on (the
+/// rest is still whatever it was up to: its steps, shuffling along).
+const SQUAT: f32 = 0.85;
+
+/// `pose` crouched down by `c` (0 to 1): the squat mixed in, standing on
+/// its feet however far down it is (a mix of two poses that stand on the
+/// floor doesn't by itself: it sank into it part-way down), whatever
+/// height `pose` had over the floor (a running step's) going as it does.
+/// Right down, the eyes are where the view is from, crouched
+/// ([`crate::player::CROUCH`]), and the head under what the body fits under.
+fn crouched(pose: Pose, c: f32) -> Pose {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0 {
+        return pose;
+    }
+    let over = pose.rise - plant(&pose);
+    let mut out = pose.mix(&crouch_pose(), c * SQUAT);
+    out.rise = plant(&out) + over * (1.0 - c);
+    out
 }
 
 /// The walker's limbs: upper arm and thigh lengths (to the next joint), and
@@ -4510,6 +4598,10 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         orb,
         glow: 0.0,
         reload: 0.0,
+        landing: 0.0,
+        swim: 0.0,
+        stroke: 0.0,
+        lie: 0.0,
     });
 }
 
@@ -4619,9 +4711,14 @@ fn animate_avatar(
     let pace = if flying || riding || seated { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
     a.pace += (pace - a.pace) * ease(10.0);
     a.phase = (a.phase + a.pace / stride(a.pace) * dt).fract();
+    // In the water (on foot: not in a seat sunk in it): swimming.
+    let swimming = player.swimming && !seated && !flying;
+    a.swim += ((swimming as u8 as f32) - a.swim) * ease(6.0);
+    a.stroke = (a.stroke + (0.55 + 0.3 * player.vel.length()) * dt).fract();
     // Jumping shows at once; walking off a ledge after a moment, so as not
-    // to on every bump. The board's hover holds it up like the ground.
-    let held = player.grounded || player.hover.is_some() || seated;
+    // to on every bump. The board's hover holds it up like the ground, and
+    // the water does.
+    let held = player.grounded || player.hover.is_some() || seated || swimming;
     a.falling = if held || flying { 0.0 } else { a.falling + dt };
     let airborne = a.falling > 0.12 || (a.falling > 0.0 && player.vel.y > 1.0);
     a.air += ((airborne as u8 as f32) - a.air) * ease(12.0);
@@ -4633,7 +4730,11 @@ fn animate_avatar(
     let left = Vec3::new(forward.z, 0.0, -forward.x);
     let ahead = if flying { -0.03 * speed } else { -0.012 * speeding }.clamp(-0.4, 0.2);
     let side = (0.8 * speed * player.turn / GRAVITY).clamp(-0.35, 0.35);
-    let on_foot = Vec2::new(ahead - 0.3 * a.dash.max(a.sling), side) * (1.0 - 0.7 * a.air);
+    let on_foot = Vec2::new(ahead - 0.3 * a.dash.max(a.sling), side) * (1.0 - 0.7 * a.air) * (1.0 - a.swim);
+    // Swimming: lying along the way it goes, the faster the further over.
+    let surface = player.pos.y > world.water - 0.7;
+    let lie = if swimming { swim_lie(player.vel, forward, if surface { SWIM_LIE.0 } else { SWIM_LIE.1 }) } else { 0.0 };
+    a.lie += (lie - a.lie) * ease(5.0);
     // On the grappling hook's rope, pulled tight: leaning with the pull.
     let hooked = tool.hook.filter(|(_, bit)| *bit && player.rope.is_some_and(|r| r.taut)).map(|(at, _)| at);
     let pull = hooked.map_or(Vec2::ZERO, |at| {
@@ -4685,16 +4786,29 @@ fn animate_avatar(
     *root = Transform::from_translation(feet + rot * Vec3::Y * FLOOR).with_rotation(rot);
     let motion = Motion { phase: a.phase, pace: a.pace, air: a.air, rising, flying, time: a.time };
     let mut pose = body_pose(&motion);
+    // Swimming: treading water upright, bobbing; going along, laid over
+    // about its middle along its way (lifted a little at the surface, to
+    // keep the head out), in a crawl.
+    if a.swim > 1e-3 {
+        let along = (a.lie / SWIM_LIE.0).min(1.0);
+        let lying = Quat::from_rotation_y(player.heading) * Quat::from_rotation_x(-a.lie);
+        let lift = if surface { SWIM_LIE.2 * along } else { 0.0 } + 0.025 * (TAU * a.stroke).sin() * (1.0 - along);
+        root.rotation = root.rotation.slerp(lying, a.swim);
+        root.translation = root.translation.lerp(player.pos + Vec3::Y * lift, a.swim);
+        pose = pose.mix(&swim_pose(a.stroke, along), a.swim);
+    }
     // Crouching on the board as the hover pushes up, and in the air.
     let crouch = (0.35 + 0.35 * accel.y / GRAVITY + 0.5 * a.air).clamp(0.0, 1.0);
     a.crouch += (crouch - a.crouch) * ease(10.0);
     if a.surf > 1e-3 {
         pose = pose.mix(&ride_pose(a.time, a.crouch, a.air, 1.0 - a.aim), a.surf);
     }
-    // Crouching: knees bent deep, leaning forward.
-    let crouched = player.crouch / crate::player::CROUCH;
-    if crouched > 1e-3 {
-        pose = pose.mix(&crouch_pose(), crouched * 0.85);
+    // Crouching: right down in a squat, as far as the body is; and for a
+    // moment as it lands, the knees giving under it, the harder the more.
+    a.landing = (a.landing * (-LANDING.1 * dt).exp()).max((player.landed / LANDING.0).min(1.0));
+    let down = (player.crouch / crate::player::CROUCH).max(LANDING.2 * a.landing * (1.0 - a.surf));
+    if down > 1e-3 {
+        pose = crouched(pose, down);
     }
     if a.dash > 1e-3 {
         pose = pose.mix(&dash_pose(a.surf), a.dash);
@@ -5313,6 +5427,134 @@ mod tests {
         for leg in LEGS {
             let sole = world[leg].transform_point(Vec3::new(0.0, -LEG, 0.0));
             assert!((sole.y - ground).abs() < 0.005, "a foot {} m off the ground", sole.y - ground);
+        }
+    }
+
+    #[test]
+    fn swimming_it_treads_water_upright_and_crawls_along_its_way() {
+        use walker::*;
+        // Treading: the arms out to the sides, the legs kicking in turn.
+        let tread = swim_pose(0.25, 0.0);
+        assert!(tread.turns[ARMS[0]].z < -0.8 && tread.turns[ARMS[1]].z > 0.8);
+        assert!((tread.turns[THIGHS[0]].x - tread.turns[THIGHS[1]].x).abs() > 0.4);
+        // The crawl: one arm stretched out ahead (past the head, as the
+        // body lies) while the other's back at the hip; half a stroke on,
+        // the other way round.
+        for (phase, ahead) in [(0.25, 0), (0.75, 1)] {
+            let g = globals(&part_transforms(&swim_pose(phase, 1.0)));
+            let hand = |side: usize| g[FOREARMS[side]].transform_point(HAND);
+            let head = g[HEAD].transform_point(Vec3::new(0.0, 0.27, 0.0));
+            assert!(hand(ahead).y > head.y + 0.1 && hand(1 - ahead).y < g[TORSO].translation.y + 0.2, "phase {phase}: hands at {} and {}, the head at {head}", hand(0), hand(1));
+        }
+        // Nothing jumps as the stroke comes round, or goes on, however far
+        // between treading and the crawl.
+        for going in [0.0, 0.4, 1.0] {
+            for k in 0..100 {
+                let (a, b) = (swim_pose(k as f32 / 100.0, going), swim_pose(((k + 1) % 100) as f32 / 100.0, going));
+                let step = a.turns.iter().zip(&b.turns).map(|(a, b)| (*a - *b).abs().max_element()).fold(0.0, f32::max);
+                assert!(step < 0.12 && a.turns.iter().all(|t| t.is_finite()), "going {going}, {k}%: a joint turned {step} in a hundredth of a stroke");
+            }
+        }
+        // How it lies: upright still, or going straight up or down, or
+        // backwards; over along the level going ahead (no further than the
+        // surface lets it); head first going down ahead; less going up.
+        let ahead = Vec3::NEG_Z;
+        let lie = |x: f32, y: f32, most: f32| swim_lie(Vec3::new(0.0, y, -x), ahead, most);
+        assert_eq!((lie(0.0, 0.0, 2.4), lie(0.0, 3.0, 2.4), lie(0.0, -3.0, 2.4), lie(-3.0, 0.0, 2.4)), (0.0, 0.0, 0.0, 0.0));
+        assert!((lie(3.5, 0.0, 2.4) - FRAC_PI_2).abs() < 1e-3 && (lie(3.5, 0.0, SWIM_LIE.0) - SWIM_LIE.0).abs() < 1e-3);
+        assert!(lie(2.5, -2.5, 2.4) > 2.2 && lie(2.5, 2.5, 2.4) < 0.9 && lie(1.0, 0.0, 2.4) < lie(2.0, 0.0, 2.4));
+    }
+
+    #[test]
+    fn the_body_is_laid_along_its_way_in_the_water() {
+        // Swimming ahead under the surface, the player's body (seen from
+        // outside) comes to lie along its way, about its middle; back on
+        // its feet, it stands up again.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Assets::<StandardMaterial>::default());
+        w.run_system_once(load).unwrap();
+        w.run_system_once(spawn_avatar).unwrap();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+        let mut player = Player::default();
+        (player.pos, player.vel, player.swimming, player.third_person, player.boom) = (Vec3::new(0.0, -3.0, 0.0), Vec3::NEG_Z * 3.5, true, true, 3.0);
+        w.insert_resource(player);
+        w.insert_resource(Combat::default());
+        w.insert_resource(Quiver::default());
+        w.insert_resource(PlayerEnergy::default());
+        w.insert_resource(Grip::default());
+        w.insert_resource(Swing::default());
+        w.insert_resource(Bow::default());
+        w.insert_resource(crate::tools::Tools::default());
+        w.insert_resource(AvatarHand::default());
+        w.insert_resource(Onlookers::default());
+        w.insert_resource(crate::combat::Arsenal::default());
+        let mut world = CollisionWorld::new(Vec::new(), 2.0);
+        world.water = 0.0;
+        w.insert_resource(world);
+        w.insert_resource(crate::props::Props::default());
+        w.insert_resource(crate::ragdoll::Ragdolls::default());
+        w.insert_resource(Gibs::default());
+        let root = |w: &mut World| {
+            let mut q = w.query_filtered::<&Transform, With<Avatar>>();
+            *q.single(w).unwrap()
+        };
+        for _ in 0..90 {
+            w.run_system_once(animate_avatar).unwrap();
+        }
+        let lying = root(&mut w);
+        let head = lying.rotation * Vec3::Y;
+        assert!(head.z < -0.95 && head.y.abs() < 0.2 && lying.translation.distance(Vec3::new(0.0, -3.0, 0.0)) < 0.05, "head towards {head}, at {}", lying.translation);
+        {
+            let mut p = w.resource_mut::<Player>();
+            (p.pos, p.vel, p.swimming, p.grounded) = (Vec3::new(0.0, FLOOR, 0.0), Vec3::ZERO, false, true);
+        }
+        for _ in 0..90 {
+            w.run_system_once(animate_avatar).unwrap();
+        }
+        let standing = root(&mut w);
+        assert!((standing.rotation * Vec3::Y).y > 0.999 && standing.translation.distance(Vec3::new(0.0, FLOOR, 0.0)) < 0.01, "{standing:?}");
+    }
+
+    #[test]
+    fn crouched_it_stands_on_its_feet_as_tall_as_the_body_is() {
+        use crate::player::CROUCH;
+        // However far down, standing still or shuffling along: its feet on
+        // the floor (the lower one just touching it), nothing under it.
+        for k in 0..=10 {
+            let c = k as f32 / 10.0;
+            for pace in [0.0, 0.8, 1.5] {
+                for phase in 0..8 {
+                    let pose = crouched(body_pose(&moving(pace, phase as f32 / 8.0)), c);
+                    let feet = soles(&pose);
+                    let low = feet[0].min(feet[1]);
+                    assert!(low.abs() < 2e-3 && pose.rise.is_finite(), "crouched {c} at pace {pace}, phase {phase}/8: the lower foot {low:.3} m off the floor");
+                }
+            }
+        }
+        // Not crouched, it's as it was; a running step keeps its height over
+        // the floor as it starts to crouch.
+        let running = body_pose(&moving(6.0, 0.25));
+        assert!(soles(&running)[0].min(soles(&running)[1]) > 0.05);
+        assert_eq!(crouched(running, 0.0).rise, running.rise);
+        assert!((crouched(running, 0.02).rise - running.rise).abs() < 0.02);
+        // Right down: the eyes where the view's from, crouched (the body
+        // twice [`CROUCH`] shorter), and the head under what the body fits
+        // under; halfway, halfway (near enough).
+        for (c, slack) in [(1.0, 0.04), (0.5, 0.12), (0.0, 0.04)] {
+            let g = globals(&part_transforms(&crouched(body_pose(&moving(0.0, 0.0)), c)));
+            let eye = g[walker::HEAD].transform_point(Vec3::new(0.0, 0.3, -0.215));
+            let top = g[walker::HEAD].transform_point(Vec3::new(0.0, 0.27, 0.0)).y + 0.25 + FLOOR;
+            let (view, tall) = (EYE + FLOOR - 2.0 * CROUCH * c, 2.0 * FLOOR - 2.0 * CROUCH * c);
+            assert!((eye.y + FLOOR - view).abs() < slack, "crouched {c}: the eyes {:.3} m up, the view {view:.3}", eye.y + FLOOR);
+            assert!(top < tall + slack, "crouched {c}: the head's top {top:.3} m up, the body {tall:.3} tall");
+            // (And not far out in front of where the body is.)
+            assert!(eye.z > -0.3, "crouched {c}: the eyes {:.2} m out in front", -eye.z);
         }
     }
 
