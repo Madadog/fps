@@ -269,9 +269,12 @@ fn left_hand(
     let (fist_at, glowing) = (tools.fist, tools.glow);
     tools.fist = fist_at + (want - fist_at) * ease(quick);
     tools.glow = glowing + (glow - glowing) * ease(10.0);
-    // (Walking, it bobs a little.)
+    // (Walking, it bobs a little: on its own feet, not carried along in a
+    // seat, where the body's speed and its standing on the ground are the
+    // vehicle's.)
+    let afoot = player.grounded && player.seat.is_none() && player.mode == MoveMode::Walk;
     let speed = Vec2::new(player.vel.x, player.vel.z).length().min(8.0);
-    let bob = Vec3::new(0.004 * (t * 7.0).sin(), -0.005 * (t * 14.0).cos().abs(), 0.0) * (speed / 8.0) * (player.grounded as u8 as f32);
+    let bob = Vec3::new(0.004 * (t * 7.0).sin(), -0.005 * (t * 14.0).cos().abs(), 0.0) * (speed / 8.0) * (afoot as u8 as f32);
     // Same size on screen at any field of view, as the right arm is.
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     let place = |p: Vec3| Vec3::new(p.x * fov, p.y * fov, p.z);
@@ -782,6 +785,26 @@ mod tests {
         assert_eq!(shown(&mut w, false), (true, false, true));
         assert_eq!(shown(&mut w, true), (false, false, false));
         assert_eq!(shown(&mut w, false), (true, false, true));
+        // Walking, the fist bobs; sat in a vehicle going just as fast, it
+        // doesn't (it's the vehicle that's going).
+        let fist = |w: &mut World| {
+            let mut at = Vec::new();
+            for _ in 0..12 {
+                w.run_system_once(left_hand).unwrap();
+                at.push(w.get::<Transform>(hook).unwrap().translation);
+                w.resource_mut::<crate::models::FirstPersonHand>().settle_left();
+            }
+            at.iter().map(|p| p.y).fold(f32::MIN, f32::max) - at.iter().map(|p| p.y).fold(f32::MAX, f32::min)
+        };
+        {
+            let mut p = w.resource_mut::<Player>();
+            (p.vel, p.grounded) = (Vec3::X * 8.0, true);
+        }
+        let walking = fist(&mut w);
+        w.resource_mut::<Player>().seat = Some(Vehicle::new(crate::vehicles::Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat());
+        let driving = fist(&mut w);
+        w.resource_mut::<Player>().seat = None;
+        assert!(walking > 1e-3 && driving < 1e-5, "the fist went up and down {walking} m walking, {driving} m driving");
         // A blink isn't aimed lying limp.
         w.resource_mut::<SpawnSettings>().chosen = Spawnable::Blink;
         w.insert_resource(Effects::default());
