@@ -1,9 +1,13 @@
 //! Vehicles: a motorcycle, a sedan, a jeep and a helicopter. Some are
 //! parked near the start of open-air worlds, and the spawn menu puts down
-//! more. E gets in (near one) and out: through the door on that side,
-//! which opens and shuts again, the body easing between standing beside it
-//! and the seat (the motorcycle's rider swinging a leg over), the controls
-//! taken only once sat down; at once if it's going fast.
+//! more. E gets in (stood by one of its sides: not over its nose or its
+//! tail) and out, by the door on that side ([`Boarding`]): the body goes to
+//! stand by it, clear of its swing as it opens, steps round into the
+//! doorway, stoops in under the roof and between the pillars onto the
+//! seat, and sits back (across to it, from the side away from it; the
+//! motorcycle's rider swings a leg over), the controls taken only once sat
+//! down; out is the same the other way, the door shutting by itself after.
+//! At once, if it's going fast.
 //!
 //! Each is a rigid body in the simulation ([`crate::physics`]): its boxes
 //! meet the world, the props and the other vehicles, sliding and tumbling
@@ -75,7 +79,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
 
-use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate};
+use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate, ray_box};
 use crate::combat::{self, Combat, WeaponSet};
 use crate::gravity::{CRUSH, Grip, blow};
 use crate::spawn::{LIFT, LIFT_STEP};
@@ -899,6 +903,7 @@ impl Vehicle {
             distance: s.camera.1,
             sitting: 1.0,
             turned: 0.0,
+            stoop: 0.0,
         }
     }
 
@@ -1443,17 +1448,57 @@ impl Vehicle {
     pub fn way_out(&self, world: &mut CollisionWorld) -> Option<Vec3> {
         let s = self.spec();
         let half = s.boxes.iter().fold(Vec3::ZERO, |m, b| m.max(b.reach()));
-        let side = half.x + RADIUS + 0.3;
         let along = half.z + RADIUS + 0.3;
-        let up = HALF + RADIUS + 0.05;
-        let spots = [
-            Vec3::new(-side, up, s.hips.z),
-            Vec3::new(side, up, s.hips.z),
-            Vec3::new(0.0, up, along),
-            Vec3::new(0.0, up, -along),
-            Vec3::new(0.0, half.y * 2.0 + up, 0.0),
-        ];
-        spots.into_iter().map(|p| self.pos + self.heading() * p).find(|p| self.room_at(world, *p))
+        // (By a door: where they'd stand to open it, out by its doorway.)
+        if let Some(by) = [-1.0, 1.0].into_iter().find_map(|side| self.by_door(world, side)) {
+            return Some(by);
+        }
+        let ends = [along, -along].map(|z| self.stand_by(world, 0.0, z));
+        let top = self.pos + Vec3::Y * (half.y * 2.0 + HALF + RADIUS + 0.05);
+        ends.into_iter().chain([top]).find(|p| self.room_at(world, *p))
+    }
+
+    /// Where someone stands by the door on `side` (the middle of their
+    /// body), to open it or having got out of it, if there's room: on the
+    /// ground there, or a little further out from the vehicle if it leans
+    /// out over that (on a slope: its boxes are solid to them). Not nearer
+    /// it, nor along it: the door's swing wouldn't be clear of them.
+    fn by_door(&self, world: &mut CollisionWorld, side: f32) -> Option<Vec3> {
+        let by = self.kind.doorway().by;
+        let spot = self.stand_by(world, by.0 * side, by.1);
+        let mut out = spot;
+        depenetrate(world, &mut Vec::new(), &mut out, HALF, RADIUS, &mut Vec::new());
+        let moved = self.heading().inverse() * (out - spot);
+        let spot = if moved.length() < 0.02 { spot } else { out };
+        (moved.length() < STAND_OUT && moved.x * side > -0.02 && moved.z.abs() < 0.05 && self.room_at(world, spot)).then_some(spot)
+    }
+
+    /// Where someone stands `x` to its right and `z` behind its middle (the
+    /// middle of their body, just clear of the ground): on the ground as
+    /// it is there, if that's within a step ([`STAND_STEP`]) of where the
+    /// vehicle's on it; else level with that.
+    fn stand_by(&self, world: &mut CollisionWorld, x: f32, z: f32) -> Vec3 {
+        let over = self.pos + self.heading() * Vec3::new(x, 0.0, z);
+        let (top, reach) = (over + Vec3::Y * STAND_STEP, 2.0 * STAND_STEP);
+        let ground = world.ray(top, top - Vec3::Y * reach).map_or(over.y, |h| top.y - h.t * reach);
+        Vec3::new(over.x, ground + HALF + RADIUS + 0.05, over.z)
+    }
+
+    /// Which of its sides `pos` (the middle of a body) is by, if either
+    /// (-1 left, 1 right): out beyond it, and not past its ends (in front
+    /// of its nose or behind its tail). It's got into, and out of, by its
+    /// sides: from there the way to its door goes round nothing of it.
+    pub fn beside(&self, pos: Vec3) -> Option<f32> {
+        let main = self.spec().boxes[0];
+        let p = self.heading().inverse() * (pos - self.pos) - main.at;
+        (p.x.abs() > main.half.x - 0.05 && p.z.abs() < main.half.z + 0.25).then(|| p.x.signum())
+    }
+
+    /// Where someone at `from` stands to get in by the door on `side` (the
+    /// middle of their body, both), if there's room to stand there and
+    /// nothing between them and it.
+    pub fn door_spot(&self, world: &mut CollisionWorld, side: f32, from: Vec3) -> Option<Vec3> {
+        self.by_door(world, side).filter(|spot| world.clear(from, *spot))
     }
 
     /// Its turn about the up only (its heading): what spots beside it are
@@ -1469,11 +1514,16 @@ impl Vehicle {
     }
 
     /// Whether someone could stand at `p` (the middle of their body) having
-    /// got out: nothing in the way there, nor between there and the seat.
+    /// got out, or to get in: nothing in the way there, nor between there
+    /// and the seat: no wall, and nothing else solid but the vehicle itself
+    /// (its own boxes are among the world's, unless it's the one driven: as
+    /// far in as those, then).
     pub fn room_at(&self, world: &mut CollisionWorld, p: Vec3) -> bool {
         let mut q = p;
         depenetrate(world, &mut Vec::new(), &mut q, HALF, RADIUS, &mut Vec::new());
-        q.distance(p) < 0.02 && world.clear(self.seat().eye, p)
+        let eye = self.seat().eye;
+        let own = self.boxes().filter_map(|b| ray_box(&b, p, eye - p)).map(|(t, _)| t).fold(1.0, f32::min);
+        q.distance(p) < 0.02 && world.raycast_static(eye, p).is_none() && world.clear(p, p + (eye - p) * (own - 0.02).max(0.0))
     }
 }
 
@@ -1832,6 +1882,9 @@ pub struct Driving {
     pub rev: f32,
     pub slide: f32,
     pub near: Option<Kind>,
+    /// What's near is near by one of its sides: E gets in there (it's not
+    /// got into over its nose or its tail).
+    pub door: bool,
     /// What's near (or driven) lies the wrong way up: E turns it over.
     pub overturned: bool,
     /// Why getting out didn't work, for a moment.
@@ -1846,66 +1899,296 @@ pub struct Driving {
     pub boarding: Option<Boarding>,
 }
 
-/// Getting in or out of a vehicle (seated all the while, easing between
-/// the seat and standing beside it): which, how far through (0 to 1),
-/// where the body stands outside (its middle, in the vehicle's frame),
-/// which side that is (-1 left, 1 right), and which way the body faces
-/// standing there, from the way the vehicle does (a yaw, left positive).
+/// A moment of getting in (or, taken the other way, out), in the vehicle's
+/// frame: where the hips and the eyes are, how far round from the way the
+/// seat faces the body's turned (a yaw, left positive), how far sat down
+/// (0 standing, 1 as the seat has it) and stooped (0 to 1: bent to get in
+/// under what's over the doorway), and how far open the door is (0 to 1);
+/// how long getting here from the moment before takes (s), and whether
+/// it's gone on through without stopping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Key {
+    pub hips: Vec3,
+    pub eye: Vec3,
+    pub turned: f32,
+    pub sitting: f32,
+    pub stoop: f32,
+    pub door: f32,
+    pub time: f32,
+    pub through: bool,
+}
+
+impl Key {
+    /// Standing, the hips at `hips` and the eyes at `eye`, turned `turned`.
+    fn standing(hips: Vec3, eye: Vec3, turned: f32) -> Key {
+        Key { hips, eye, turned, sitting: 0.0, stoop: 0.0, door: 0.0, time: 0.0, through: false }
+    }
+
+    /// All that changes from one moment to the next, as numbers.
+    fn numbers(&self) -> [f32; 10] {
+        let (h, e) = (self.hips, self.eye);
+        [h.x, h.y, h.z, e.x, e.y, e.z, self.turned, self.sitting, self.stoop, self.door]
+    }
+
+    /// This moment with what changes as `n` has it ([`Key::numbers`]; how
+    /// far sat, stooped and open kept between none and all the way).
+    fn with(&self, n: [f32; 10]) -> Key {
+        let within = |x: f32| x.clamp(0.0, 1.0);
+        Key { hips: Vec3::new(n[0], n[1], n[2]), eye: Vec3::new(n[3], n[4], n[5]), turned: n[6], sitting: within(n[7]), stoop: within(n[8]), door: within(n[9]), ..*self }
+    }
+}
+
+/// How a kind is got into by its side, the same on either (so `x` here is
+/// out from its middle to that side, and turns are towards it): how wide
+/// its door opens for it (rad; none: it has no door, and a leg's swung over
+/// it). Where the body stands by to open the door, clear of its swing (out
+/// and back, the height being the ground's), and how far round towards the
+/// vehicle it's turned there; where it then steps to, square to the
+/// doorway in the angle of the open door (out and back). In the doorway:
+/// where its hips are (still outside), how far round it's turned, how far
+/// stooped and how far sat, its head then in under the roof, between the
+/// pillars. Inside: on the front of the seat on that side, likewise (the
+/// head kept forward of the pillar behind until it's well in); from there
+/// it sits back, or, from the side away from the driver's seat, across.
+struct Doorway {
+    door: Option<f32>,
+    by: (f32, f32, f32),
+    square: (f32, f32),
+    way: (Vec3, f32, f32, f32),
+    inside: (Vec3, f32, f32, f32),
+}
+
+impl Kind {
+    fn doorway(self) -> Doorway {
+        let v = Vec3::new;
+        match self {
+            Kind::Sedan => Doorway {
+                door: Some(BOARD_DOOR),
+                by: (1.42, 0.45, 0.3),
+                square: (1.45, -0.09),
+                way: (v(0.93, 0.7, -0.02), 1.5, 0.9, 0.2),
+                inside: (v(0.45, 0.66, 0.1), 1.5, 0.5, 0.6),
+            },
+            Kind::Jeep => Doorway {
+                door: Some(BOARD_DOOR),
+                by: (1.3, 0.75, 0.3),
+                square: (1.5, 0.2),
+                way: (v(0.95, 0.85, 0.24), 1.5, 1.0, 0.2),
+                inside: (v(0.49, 1.0, 0.17), 1.5, 0.4, 0.6),
+            },
+            // (Its door, a deep scoop of hull and dome hinged at its outer
+            // front edge, opens right round forwards, against the nose:
+            // any less, and its top's still across the doorway.)
+            Kind::Helicopter => Doorway {
+                door: Some(2.9),
+                by: (1.4, 0.55, 0.3),
+                square: (1.3, -0.3),
+                way: (v(0.86, 0.72, -0.36), 1.5, 1.0, 0.2),
+                inside: (v(0.3, 0.8, -0.45), 1.5, 1.0, 0.8),
+            },
+            // (No door: a leg swung over it, the hips up over the seat.)
+            Kind::Motorcycle => Doorway { door: None, by: (0.66, 0.25, 0.0), square: (0.66, 0.25), way: (v(0.22, 1.34, 0.22), 0.0, 0.0, 0.55), inside: (Vec3::ZERO, 0.0, 0.0, 0.0) },
+        }
+    }
+}
+
+/// Getting in or out of a vehicle (seated all the while): which, how far
+/// through (0 to 1, of all its moments' times together), which side it's by
+/// (-1 left, 1 right), and its moments in order (the first `count`). In:
+/// from standing where E was pressed to standing by the door, clear of its
+/// swing; the door opened; a step round square to the doorway; stooped in
+/// it, the head in under the roof and between the pillars; onto the front
+/// of the seat; sat back (or, from the side away from the seat, across to
+/// it). Out, the other way, as far as standing by clear of the open door
+/// (which shuts by itself after, as it does behind whoever's got in).
+/// With no room by either side, out is straight to wherever there's room.
 #[derive(Clone, Copy, Debug)]
 pub struct Boarding {
     pub out: bool,
     pub t: f32,
-    pub stand: Vec3,
     pub side: f32,
-    pub facing: f32,
+    keys: [Key; KEYS],
+    count: usize,
 }
 
-/// How long getting in takes, and out (s); faster than this (m/s), it's
-/// done at once; how wide a door opens meanwhile (rad); how high the
-/// motorcycle's rider swings a leg over it (m).
-const BOARD: (f32, f32) = (0.45, 0.35);
+/// How many moments getting in or out has at the most.
+const KEYS: usize = 8;
+
+/// How far above or below where a vehicle's on the ground the ground
+/// beside it can be for someone to stand on it there, getting in or out
+/// (m); and how much further out from it than they would they can stand by
+/// its door, where it leans out over that.
+const STAND_STEP: f32 = 0.7;
+const STAND_OUT: f32 = 0.3;
+
+/// Faster than this (m/s), getting in or out is done at once; how wide a
+/// door opens for it (rad), unless its kind says otherwise.
 const BOARD_SPEED: f32 = 6.0;
 const BOARD_DOOR: f32 = 1.0;
-const SWING_OVER: f32 = 0.3;
+/// Getting in: how fast the body goes to stand by the door (m/s), and the
+/// least and the most that takes (s); how long opening the door takes (as
+/// wide as [`BOARD_DOOR`]: wider, longer), stepping round square to the
+/// doorway, stooping into it, getting onto the seat's front and sitting
+/// back (s; across from the far side, longer by so much for each metre);
+/// and how long straight out takes, with no room by the sides.
+const BOARD_WALK: (f32, f32, f32) = (3.2, 0.1, 0.9);
+const BOARD_TIMES: [f32; 5] = [0.16, 0.16, 0.22, 0.18, 0.22];
+const BOARD_ACROSS: f32 = 0.2;
+const BOARD_STRAIGHT: f32 = 0.35;
+/// The motorcycle: how long swinging a leg up over it takes, and settling
+/// onto the seat from there (s).
+const BOARD_OVER: (f32, f32) = (0.3, 0.24);
+/// Where the eyes are from the hips, standing (up), and stooped right over
+/// (up, and out ahead the way the body faces).
+const STAND_EYE: f32 = HIPS + EYE;
+const STOOP_EYE: (f32, f32) = (0.56, 0.45);
 
 impl Boarding {
-    /// From standing at `stand` (the body's middle, in the world) facing
-    /// `yaw` into `v`, or out of it to there.
-    fn new(v: &Vehicle, stand: Vec3, yaw: f32, out: bool) -> Boarding {
-        let stand = v.heading().inverse() * (stand - v.pos);
-        Boarding { out, t: 0.0, stand, side: if stand.x < 0.0 { -1.0 } else { 1.0 }, facing: wrap(yaw - v.yaw()) }
+    /// Into `v` from standing at `stand` (the body's middle, in the world;
+    /// the eyes at `eye`) facing `yaw`, by way of standing at `door` (the
+    /// same: [`Vehicle::door_spot`]; none: by the door, level with `stand`);
+    /// or out of it to `stand`.
+    fn new(v: &Vehicle, stand: Vec3, eye: Vec3, yaw: f32, door: Option<Vec3>, out: bool) -> Boarding {
+        let s = v.spec();
+        // (In its own frame, as it lies: the way in goes with it.)
+        let frame = v.shown();
+        let local = |p: Vec3| frame.inverse() * (p - v.pos);
+        let side = v.beside(stand);
+        let feet = Key::standing(local(stand - Vec3::Y * HIPS), local(eye), wrap(yaw - v.yaw()));
+        let stand = local(stand);
+        let sat = Key { hips: s.hips, eye: s.eye, turned: 0.0, sitting: 1.0, stoop: 0.0, door: 0.0, time: 0.0, through: false };
+        let mut keys: Vec<Key> = Vec::new();
+        match side {
+            // By a side: through its doorway.
+            Some(side) => {
+                let d = v.kind.doorway();
+                let open = d.door.is_some() as u8 as f32;
+                // (Standing by: on the ground as it is at the door, as far
+                // as that's known; else as it is where they stand.)
+                let ground = door.map_or(feet.hips, |at| local(at - Vec3::Y * HIPS));
+                let standing = |x: f32, z: f32, turn: f32, stoop: f32| {
+                    let hips = Vec3::new(x * side, ground.y, z);
+                    Key { stoop, door: open, ..Key::standing(hips, hips + Vec3::Y * STAND_EYE, turn * side) }
+                };
+                let by = match door {
+                    Some(_) => Key { door: open, ..Key::standing(ground, ground + Vec3::Y * STAND_EYE, d.by.2 * side) },
+                    None => standing(d.by.0, d.by.1, d.by.2, 0.0),
+                };
+                let square = Key { through: true, ..standing(d.square.0, d.square.1, d.way.1, 0.1) };
+                // Bent in at the doorway, then on the seat's front: the
+                // eyes out ahead of the hips as far as it's stooped, and on
+                // towards where they'll be sat.
+                let bent = |(hips, turned, stoop, sitting): (Vec3, f32, f32, f32)| {
+                    let (hips, turned) = (Vec3::new(hips.x * side, hips.y, hips.z), turned * side);
+                    let ahead = Quat::from_rotation_y(turned) * Vec3::NEG_Z;
+                    let over = (Vec3::Y * STAND_EYE).lerp(Vec3::Y * STOOP_EYE.0 + ahead * STOOP_EYE.1, stoop).lerp(s.eye - s.hips, sitting);
+                    Key { hips, eye: hips + over, turned, sitting, stoop, door: open, time: 0.0, through: true }
+                };
+                let (way, inside) = (bent(d.way), bent(d.inside));
+                let [door, step, stoop, seat, sit] = BOARD_TIMES;
+                // (A door that opens wider takes longer about it.)
+                let door = door * (d.door.unwrap_or(BOARD_DOOR) / BOARD_DOOR).max(1.0).sqrt();
+                let at = |key: Key, time: f32| Key { time, ..key };
+                let walk = |a: &Key, b: &Key| (a.hips.distance(b.hips) / BOARD_WALK.0).clamp(BOARD_WALK.1, BOARD_WALK.2);
+                match (d.door.is_some(), out) {
+                    (true, false) => {
+                        // (From the side away from the seat: across to it.)
+                        let sit = sit + BOARD_ACROSS * (inside.hips.x - s.hips.x).abs();
+                        keys.extend([feet, at(Key { door: 0.0, ..by }, walk(&feet, &by)), at(by, door), at(square, step), at(way, stoop), at(inside, seat), at(Key { door: 1.0, ..sat }, sit)]);
+                    }
+                    (true, true) => {
+                        let sit = sit + BOARD_ACROSS * (inside.hips.x - s.hips.x).abs();
+                        keys.extend([sat, at(Key { door: 1.0, ..sat }, door * 0.75), at(inside, sit), at(way, seat), at(square, stoop), at(Key { door: 1.0, ..feet }, step.max(walk(&square, &feet)))]);
+                    }
+                    // (No door: up over the seat and down onto it, or off.)
+                    (false, false) => keys.extend([feet, at(by, walk(&feet, &by)), at(way, BOARD_OVER.0), at(sat, BOARD_OVER.1)]),
+                    (false, true) => keys.extend([sat, at(way, BOARD_OVER.1), at(feet, BOARD_OVER.0)]),
+                }
+            }
+            // No side to go by (out, with no room by either): straight there.
+            None if out => keys.extend([sat, Key { time: BOARD_STRAIGHT, ..feet }]),
+            None => keys.extend([feet, Key { time: BOARD_STRAIGHT, ..sat }]),
+        }
+        let count = keys.len().min(KEYS);
+        let side = side.unwrap_or(if stand.x < 0.0 { -1.0 } else { 1.0 });
+        Boarding { out, t: 0.0, side, keys: std::array::from_fn(|k| keys[k.min(count - 1)]), count }
     }
 
-    /// How far sat down: easing in, or out.
+    /// How long it all takes (s).
+    fn total(&self) -> f32 {
+        self.keys[1..self.count].iter().map(|k| k.time).sum::<f32>().max(1e-3)
+    }
+
+    /// Where it's got to, between two of its moments: on a curve through
+    /// them all, at rest at each one it stops at and going through each of
+    /// the others as fast as takes it from the one before to the one after
+    /// in the time between (so nothing about it starts or stops short, or
+    /// turns a corner, but where it's meant to stand a moment).
+    fn at(&self) -> Key {
+        let n = self.count;
+        if self.t >= 1.0 {
+            return self.keys[n - 1];
+        }
+        let mut left = self.t.clamp(0.0, 1.0) * self.total();
+        for k in 1..n {
+            let (from, to) = (&self.keys[k - 1], &self.keys[k]);
+            if left > to.time && k + 1 < n {
+                left -= to.time;
+                continue;
+            }
+            // How fast each number's changing through moment `i` (a second).
+            let speed = |i: usize| -> [f32; 10] {
+                if !self.keys[i].through || i == 0 || i + 1 >= n {
+                    return [0.0; 10];
+                }
+                let (before, after) = (self.keys[i - 1].numbers(), self.keys[i + 1].numbers());
+                let time = (self.keys[i].time + self.keys[i + 1].time).max(1e-4);
+                std::array::from_fn(|j| (after[j] - before[j]) / time)
+            };
+            let time = to.time.max(1e-4);
+            let u = (left / time).clamp(0.0, 1.0);
+            let (a, b, va, vb) = (from.numbers(), to.numbers(), speed(k - 1), speed(k));
+            let (u2, u3) = (u * u, u * u * u);
+            let (h00, h10, h01, h11) = (2.0 * u3 - 3.0 * u2 + 1.0, u3 - 2.0 * u2 + u, 3.0 * u2 - 2.0 * u3, u3 - u2);
+            return to.with(std::array::from_fn(|j| h00 * a[j] + h10 * time * va[j] + h01 * b[j] + h11 * time * vb[j]));
+        }
+        self.keys[0]
+    }
+
+    /// How far sat down.
     fn sitting(&self) -> f32 {
-        let s = self.t * self.t * (3.0 - 2.0 * self.t);
-        if self.out { 1.0 - s } else { s }
+        self.at().sitting
     }
 
-    /// `seat` (in `v`) as it is this far through: the hips and the eye
-    /// between where they'd be standing and sitting (the motorcycle's rider
-    /// swinging a leg over it); the body upright and turned as it stood
-    /// beside it, coming round to the seat's way and the vehicle's lean (and
-    /// the view tipping with the vehicle) as it sits down; in third person
-    /// the camera going from behind the body (`afoot` m behind, as on foot)
-    /// to behind the vehicle.
+    /// Where it ends (the last of its moments).
+    fn last(&self) -> &Key {
+        &self.keys[self.count - 1]
+    }
+
+    /// `seat` (in `v`) as it is this far through: the hips and the eyes
+    /// where this moment has them; the body upright standing by (turned as
+    /// it stands there), coming to the vehicle's lean (and the view tipping
+    /// with it) as it bends in at the doorway and sits down (so it goes in
+    /// under the roof of one lying on a slope as it does on the level); in
+    /// third person the camera going from behind the body (`afoot` m
+    /// behind, as on foot) to behind the vehicle.
     fn seat(&self, v: &Vehicle, mut seat: Seat, afoot: f32) -> Seat {
-        let sitting = self.sitting();
-        let stand = v.pos + v.heading() * self.stand;
-        let over = if v.kind == Kind::Motorcycle { Vec3::Y * SWING_OVER * (PI * sitting).sin() } else { Vec3::ZERO };
-        seat.hips = (stand - Vec3::Y * HIPS).lerp(seat.hips, sitting) + over;
-        seat.eye = (stand + Vec3::Y * EYE).lerp(seat.eye, sitting) + over;
-        seat.pivot = (stand + Vec3::Y * (EYE + PIVOT)).lerp(seat.pivot, sitting);
-        seat.distance = afoot + (seat.distance - afoot) * sitting;
-        seat.rot = v.heading().slerp(seat.rot, sitting);
-        seat.turned = self.facing * (1.0 - sitting);
-        seat.sitting = sitting;
+        let key = self.at();
+        let place = |p: Vec3| v.pos + v.shown() * p;
+        (seat.hips, seat.eye) = (place(key.hips), place(key.eye));
+        let through = self.t * self.t * (3.0 - 2.0 * self.t);
+        let driving = if self.out { 1.0 - through } else { through };
+        seat.pivot = (seat.eye + Vec3::Y * PIVOT).lerp(seat.pivot, driving);
+        seat.distance = afoot + (seat.distance - afoot) * driving;
+        seat.rot = v.heading().slerp(seat.rot, key.sitting.max(key.stoop));
+        (seat.turned, seat.sitting, seat.stoop) = (key.turned, key.sitting, key.stoop);
         seat
     }
 
-    /// How far open the door it goes through is: out, then shut again.
+    /// How far open the door it goes through is (0 to 1 of how wide it
+    /// opens for this).
     fn door(&self) -> f32 {
-        BOARD_DOOR * (PI * self.t).sin().max(0.0)
+        self.at().door
     }
 }
 
@@ -2226,6 +2509,7 @@ fn drive(
         .flatten();
     let near_ride = near.and_then(|(e, _)| rides.get(e).ok()).filter(|_| driving.vehicle.is_none());
     driving.near = near_ride.map(|(_, r)| r.v.kind);
+    driving.door = near_ride.is_some_and(|(_, r)| r.v.beside(player.pos).is_some());
     (driving.health, driving.burning) = near_ride.map_or((1.0, false), |(_, r)| (r.health, r.burning()));
     driving.overturned = near_ride.is_some_and(|(_, r)| r.v.overturned() && !r.v.flipping());
     // (Unless E picked something up or put it down, or the free camera's
@@ -2247,7 +2531,7 @@ fn drive(
                 // Out the door (over the side), unless it's going too fast
                 // for that: then at once.
                 match ride.v.way_out(&mut world) {
-                    Some(at) if ride.v.vel.length() <= BOARD_SPEED => driving.boarding = Some(Boarding::new(&ride.v, at, ride.v.yaw(), true)),
+                    Some(at) if ride.v.vel.length() <= BOARD_SPEED => driving.boarding = Some(Boarding::new(&ride.v, at, at + Vec3::Y * EYE, ride.v.yaw(), None, true)),
                     Some(at) => {
                         player.alight(at, ride.v.yaw(), ride.v.vel);
                         driving.vehicle = None;
@@ -2256,23 +2540,34 @@ fn drive(
                 }
             }
             (None, None) => {
+                // By one of its sides (it isn't got into over its nose or
+                // its tail), with room to stand at the door there.
                 if let Some((e, _)) = near
                     && let Ok((_, ride)) = rides.get(e)
+                    && let Some(side) = ride.v.beside(player.pos)
                 {
-                    driving.vehicle = Some(e);
-                    driving.heading = ride.v.yaw();
-                    // (On foot from here: what was being ridden's let go of,
-                    // the glider folded. A crouch is stood up out of on the
-                    // way in: the body's middle is where it'd be standing.)
-                    let p = &mut *player;
-                    p.set_mode(MoveMode::Walk);
-                    (p.sling, p.coast, p.dash, p.riding, p.hover, p.glider) = (None, false, 0.0, false, None, None);
-                    let stand = p.pos + Vec3::Y * p.crouch;
-                    // In through the door on this side (over it), seated
-                    // from the start; at once, if it's going too fast.
                     let slow = ride.v.vel.length() <= BOARD_SPEED;
-                    driving.boarding = slow.then(|| Boarding::new(&ride.v, stand, p.heading, false));
-                    p.seat = Some(driving.boarding.map_or(ride.v.seat(), |b| b.seat(&ride.v, ride.v.seat(), settings.camera_distance)));
+                    let door = ride.v.door_spot(&mut world, side, player.pos);
+                    if slow && door.is_none() {
+                        driving.note = Some(("No room at the door".to_string(), 2.0));
+                    } else {
+                        driving.vehicle = Some(e);
+                        driving.heading = ride.v.yaw();
+                        // (On foot from here: what was being ridden's let go
+                        // of, the glider folded. A crouch is stood up out of
+                        // on the way in: the body's middle is where it'd be
+                        // standing.)
+                        let p = &mut *player;
+                        let eye = p.eye();
+                        p.set_mode(MoveMode::Walk);
+                        (p.sling, p.coast, p.dash, p.riding, p.hover, p.glider) = (None, false, 0.0, false, None, None);
+                        let stand = p.pos + Vec3::Y * p.crouch;
+                        // To the door on this side, in through it and sat
+                        // down, seated from the start; at once, if it's
+                        // going too fast.
+                        driving.boarding = slow.then(|| Boarding::new(&ride.v, stand, eye, p.heading, door, false));
+                        p.seat = Some(driving.boarding.map_or(ride.v.seat(), |b| b.seat(&ride.v, ride.v.seat(), settings.camera_distance)));
+                    }
                 }
             }
         }
@@ -2408,18 +2703,16 @@ fn ride_along(
     let mut settle = 0.0;
     if let Some(b) = &mut driving.boarding {
         let was = b.sitting();
-        b.t = (b.t + dt / if b.out { BOARD.1 } else { BOARD.0 }).min(1.0);
+        b.t = (b.t + dt / b.total()).min(1.0);
         // (Getting in: this much of what's left of the way to sat down.)
         if !b.out {
             settle = ((b.sitting() - was) / (1.0 - was).max(1e-4)).clamp(0.0, 1.0);
         }
         seat = b.seat(v, seat, settings.camera_distance);
-        // (Got in crouching: the eye's that much lower yet, coming up.)
-        seat.eye.y -= 2.0 * p.crouch * (1.0 - seat.sitting);
         if b.t >= 1.0 {
             // (Where it's got to by now, if there's still room there; else
             // wherever there's room; else they stay put.)
-            let out = b.out.then(|| v.pos + v.heading() * b.stand);
+            let out = b.out.then(|| v.pos + v.shown() * b.last().hips + Vec3::Y * HIPS);
             let out = out.and_then(|at| if v.room_at(&mut world, at) { Some(at) } else { v.way_out(&mut world) });
             if b.out && out.is_none() {
                 driving.note = Some(("No room to get out".to_string(), 2.0));
@@ -2764,7 +3057,7 @@ fn animate(
             let doors = ride.pieces.iter().enumerate().filter(|(_, p)| p.role == Role::Door(side));
             doors.min_by(|a, b| a.1.pivot.z.total_cmp(&b.1.pivot.z)).map(|(k, _)| k)
         };
-        let door = boarding.and_then(|b| front(b.side).map(|k| (k, b.door())));
+        let door = boarding.and_then(|b| front(b.side).map(|k| (k, b.door() * v.kind.doorway().door.unwrap_or(0.0))));
         for (k, p) in ride.pieces.iter_mut().enumerate().filter(|(_, p)| p.hinge.is_some() && !p.gone) {
             if p.loose {
                 if dt > 0.0 {
@@ -4914,7 +5207,10 @@ mod tests {
         w.insert_resource(Sfx::default());
         w.insert_resource(crate::hands::Hands::default());
         w.insert_resource(Grip::default());
+        w.insert_resource(Props::default());
         let e = spawned(&mut w, Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY));
+        // (Its boxes among the world's, as they are from its first frame.)
+        bevy::ecs::system::RunSystemOnce::run_system_once(&mut w, register).unwrap();
         (w, e)
     }
 
@@ -4929,12 +5225,25 @@ mod tests {
             keys.press(*k);
         }
         w.run_system_once(drive).unwrap();
+        w.run_system_once(register).unwrap();
         w.run_system_once(ride_along).unwrap();
         w.run_system_once(animate).unwrap();
     }
 
+    /// Frames of `w` (the keys `held` each one) until whoever's getting in
+    /// or out of a vehicle is done: how many it took.
+    fn until_done(w: &mut World, held: &[KeyCode]) -> usize {
+        let mut frames = 0;
+        while w.resource::<Driving>().boarding.is_some() {
+            frame(w, held);
+            frames += 1;
+            assert!(frames < 200, "never done getting in (or out)");
+        }
+        frames
+    }
+
     #[test]
-    fn getting_in_eases_into_the_seat_through_the_door_and_getting_out_ends_where_the_way_out_is() {
+    fn getting_in_goes_by_the_door_and_getting_out_ends_where_the_way_out_is() {
         let (mut w, e) = by_a_sedan(-1.5, -0.3, Vec::new());
         let standing = w.resource::<Player>().eye();
         frame(&mut w, &[KeyCode::KeyE]);
@@ -4942,45 +5251,116 @@ mod tests {
             let ride = w.get::<Ride>(e).unwrap();
             ride.pieces.iter().filter(|p| p.role == Role::Door(-1.0)).min_by(|a, b| a.pivot.z.total_cmp(&b.pivot.z)).unwrap().open
         };
-        // Seated from the start, but standing where they were, easing in.
+        // Seated from the start, but standing where they were.
         let p = w.resource::<Player>();
         assert!(p.seat.is_some_and(|s| s.sitting < 0.1) && p.eye().distance(standing) < 0.2, "{}", p.eye());
         assert!(w.resource::<Driving>().boarding.is_some_and(|b| !b.out && b.side < 0.0));
-        // Halfway: the driver's door wide, the keys not heeded (E nor W).
-        for _ in 0..13 {
+        // On the way in: first to the door, standing clear of it as it
+        // opens (not past the car's side until it's wide); then stooped in
+        // through the doorway; the keys not heeded (E nor W) till it's done.
+        let (mut stooped, mut frames) = (false, 0);
+        while w.resource::<Driving>().boarding.is_some() {
             frame(&mut w, &[KeyCode::KeyW, KeyCode::KeyE]);
+            frames += 1;
+            let seat = w.resource::<Player>().seat.expect("seated");
+            if seat.hips.x > -1.2 {
+                assert!(door(&w) > 0.9, "in at the doorway (hips at {}) with the door {} rad open", seat.hips, door(&w));
+            }
+            stooped |= seat.stoop > 0.8 && seat.hips.x < -0.85;
+            let boarding = w.resource::<Driving>().boarding.is_some();
+            assert!(!boarding || w.get::<Ride>(e).unwrap().controls.throttle == 0.0);
+            assert!(frames < 200);
         }
-        assert!(door(&w) > 0.8, "{}", door(&w));
-        assert!(w.resource::<Driving>().boarding.is_some_and(|b| !b.out) && w.get::<Ride>(e).unwrap().controls.throttle == 0.0);
-        // Done in its time: sat down, the door shut, driving.
-        for _ in 0..15 {
-            frame(&mut w, &[]);
-        }
+        assert!(stooped && frames > 50, "in after {frames} frames, stooped at the doorway: {stooped}");
+        // Done in its time: sat down, driving; the door shuts behind.
         let seat = w.get::<Ride>(e).unwrap().v.seat();
         let p = w.resource::<Player>();
-        assert!(w.resource::<Driving>().boarding.is_none() && p.seat.is_some_and(|s| s.sitting == 1.0) && p.eye().distance(seat.eye) < 1e-3);
-        assert!(door(&w) < 0.05, "{}", door(&w));
+        assert!(p.seat.is_some_and(|s| s.sitting == 1.0 && s.stoop == 0.0) && p.eye().distance(seat.eye) < 1e-3);
         frame(&mut w, &[KeyCode::KeyW]);
         assert!(w.get::<Ride>(e).unwrap().controls.throttle > 0.0);
-        // Out: still seated until it's done, then standing at the way out.
+        for _ in 0..40 {
+            frame(&mut w, &[]);
+        }
+        assert!(door(&w) < 0.05, "{}", door(&w));
+        // Out: still seated until it's done, then standing at the way out,
+        // by the door (clear of it: it's open still, and shuts by itself).
         let v = w.get::<Ride>(e).unwrap().v.clone();
         let out = v.way_out(&mut w.resource_mut::<CollisionWorld>()).unwrap();
+        assert_eq!(v.beside(out), Some(-1.0));
         frame(&mut w, &[KeyCode::KeyE]);
         assert!(w.resource::<Player>().seat.is_some() && w.resource::<Driving>().boarding.is_some_and(|b| b.out));
-        for _ in 0..22 {
-            frame(&mut w, &[]);
-        }
+        until_done(&mut w, &[]);
         let p = w.resource::<Player>();
         assert!(p.seat.is_none() && w.resource::<Driving>().vehicle.is_none() && p.pos.distance(out) < 0.05, "{} {out}", p.pos);
-        // Going fast, out at once.
-        frame(&mut w, &[KeyCode::KeyE]);
-        assert!(w.resource::<Driving>().boarding.is_some());
-        for _ in 0..30 {
+        assert!(door(&w) > 0.5);
+        for _ in 0..40 {
             frame(&mut w, &[]);
         }
+        assert!(door(&w) < 0.05);
+        // Going fast, in and out at once.
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Driving>().boarding.is_some());
+        until_done(&mut w, &[]);
         w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * 10.0;
         frame(&mut w, &[KeyCode::KeyE]);
         assert!(w.resource::<Player>().seat.is_none() && w.resource::<Driving>().boarding.is_none());
+    }
+
+    #[test]
+    fn it_is_got_into_by_its_sides_only_with_room_at_the_door() {
+        // In front of its nose, or behind its tail, near as it is: E does
+        // nothing (and the hint says to go round).
+        for (x, z) in [(0.3, -3.2), (-0.4, 3.2)] {
+            let (mut w, _) = by_a_sedan(x, z, Vec::new());
+            frame(&mut w, &[KeyCode::KeyE]);
+            let d = w.resource::<Driving>();
+            assert!(d.near == Some(Kind::Sedan) && !d.door && d.vehicle.is_none() && w.resource::<Player>().seat.is_none(), "at {x}, {z}");
+        }
+        // By either side: in, by that side's door.
+        for (x, side) in [(-1.5, -1.0), (1.5, 1.0)] {
+            let (mut w, _) = by_a_sedan(x, 1.2, Vec::new());
+            frame(&mut w, &[]);
+            assert!(w.resource::<Driving>().door);
+            frame(&mut w, &[KeyCode::KeyE]);
+            assert!(w.resource::<Driving>().boarding.is_some_and(|b| b.side == side) && w.resource::<Player>().seat.is_some());
+            until_done(&mut w, &[]);
+            assert!(w.resource::<Player>().seat.is_some_and(|s| s.sitting == 1.0));
+        }
+        // A wall where they'd stand to open the door (they're beside its
+        // nose, this side of the wall): no room, said so; not in.
+        let (mut w, _) = by_a_sedan(-1.4, -1.6, block(Vec3::new(-3.0, 0.0, -0.4), Vec3::new(-1.0, 3.0, 1.4)));
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Player>().seat.is_none() && w.resource::<Driving>().note.is_some());
+        // Every kind, either side, on the level and lying on a slope (rolled
+        // over towards one side), its own boxes solid in the world as any's
+        // are that isn't being driven: room at its door, clear of it.
+        for kind in Kind::ALL {
+            for roll in [0.0f32, 0.2] {
+                let slope = |x: f32, z: f32| Vec3::new(x, -roll.tan() * x, z);
+                let (a, b, c, d) = (slope(-50.0, -50.0), slope(50.0, -50.0), slope(50.0, 50.0), slope(-50.0, 50.0));
+                let mut rig = Rig::new(vec![[a, c, b], [a, d, c]]);
+                let v = Vehicle::new(kind, Vec3::ZERO, Quat::from_rotation_z(-roll));
+                rig.world.boxes_mut().extend(v.boxes());
+                for side in [-1.0f32, 1.0] {
+                    let from = slope(side * (kind.doorway().by.0 + 0.5), -0.4) + Vec3::Y * (HALF + RADIUS);
+                    let spot = v.door_spot(&mut rig.world, side, from);
+                    assert!(spot.is_some_and(|p| v.beside(p) == Some(side)), "{kind:?}, rolled {roll}, side {side}: {spot:?}");
+                    let spot = spot.unwrap();
+                    let (near, _) = v.boxes().map(|o| closest_segment_box(spot - Vec3::Y * HALF, spot + Vec3::Y * HALF, &o)).map(|(p, q)| (p.distance(q), 0)).fold((f32::MAX, 0), |m, d| if d.0 < m.0 { d } else { m });
+                    assert!(near > RADIUS - 0.03, "{kind:?}, rolled {roll}, side {side}: {near} m from it");
+                }
+                // (And out again by the driver's door, driven: rays go
+                // through it then.)
+                rig.world.skip = 0..rig.world.boxes().len();
+                assert!(v.way_out(&mut rig.world).is_some_and(|p| v.beside(p) == Some(-1.0)), "{kind:?}, rolled {roll}: out at {:?}", v.way_out(&mut rig.world));
+            }
+        }
+        // A thin wall between them and the door (room at it, the other
+        // side): the same.
+        let (mut w, _) = by_a_sedan(-2.35, 0.45, block(Vec3::new(-2.0, 0.0, -2.0), Vec3::new(-1.9, 3.0, 3.0)));
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Driving>().near == Some(Kind::Sedan) && w.resource::<Driving>().door);
+        assert!(w.resource::<Player>().seat.is_none() && w.resource::<Driving>().note.is_some());
     }
 
     #[test]
@@ -5014,12 +5394,12 @@ mod tests {
         // On in: nothing moves far in a frame (the eye, the hips, the way
         // the body's turned, the view), and it's up out of the crouch soon.
         let mut last = (seat, p.yaw, p.pitch);
-        for k in 0..40 {
+        for k in 0..100 {
             frame(&mut w, &[]);
             let p = w.resource::<Player>();
             let seat = p.seat.expect("seated");
             assert!(seat.eye.distance(last.0.eye) < 0.12 && seat.hips.distance(last.0.hips) < 0.1, "frame {k}: the eye {} m, the hips {} m", seat.eye.distance(last.0.eye), seat.hips.distance(last.0.hips));
-            assert!((seat.turned - last.0.turned).abs() < 0.15 && wrap(p.yaw - last.1).abs() < 0.15 && (p.pitch - last.2).abs() < 0.05, "frame {k}");
+            assert!((seat.turned - last.0.turned).abs() < 0.2 && wrap(p.yaw - last.1).abs() < 0.15 && (p.pitch - last.2).abs() < 0.05, "frame {k}: turned {} from {}", seat.turned, last.0.turned);
             last = (seat, p.yaw, p.pitch);
         }
         // Sat down: facing as the seat does, the view ahead and level (first
@@ -5037,9 +5417,7 @@ mod tests {
         }
         let look = (w.resource::<Player>().yaw, 0.3);
         frame(&mut w, &[KeyCode::KeyE]);
-        for _ in 0..30 {
-            frame(&mut w, &[]);
-        }
+        until_done(&mut w, &[]);
         let p = w.resource::<Player>();
         assert!(p.seat.is_none() && (p.yaw, p.pitch) == look && p.trail.len() == 1, "yaw {} pitch {} (was {look:?})", p.yaw, p.pitch);
         // In third person the view's left alone getting in, too; the body
@@ -5050,15 +5428,11 @@ mod tests {
             (p.third_person, p.yaw, p.heading, p.pitch) = (true, 2.0, facing, -0.4);
         }
         frame(&mut w, &[KeyCode::KeyE]);
-        for _ in 0..40 {
-            frame(&mut w, &[]);
-        }
+        until_done(&mut w, &[]);
         let p = w.resource::<Player>();
         assert!(p.seat.is_some() && (p.yaw, p.pitch) == (2.0, -0.4));
         frame(&mut w, &[KeyCode::KeyE]);
-        for _ in 0..30 {
-            frame(&mut w, &[]);
-        }
+        until_done(&mut w, &[]);
         let p = w.resource::<Player>();
         assert!(p.seat.is_none() && (p.yaw, p.pitch) == (2.0, -0.4) && wrap(p.heading - w.get::<Ride>(e).unwrap().v.yaw()).abs() < 1e-3);
     }
@@ -5072,7 +5446,7 @@ mod tests {
         v.vel = Vec3::ZERO;
         let stand = Vec3::new(-1.5, HALF + RADIUS, 0.2);
         for out in [false, true] {
-            let mut b = Boarding::new(&v, stand, 0.4, out);
+            let mut b = Boarding::new(&v, stand, stand + Vec3::Y * EYE, 0.4, None, out);
             let standing = if out { 1.0 } else { 0.0 };
             b.t = standing;
             let seat = b.seat(&v, v.seat(), 3.5);
@@ -5084,6 +5458,102 @@ mod tests {
         }
     }
 
+    /// The triangles of `kind`'s model that a body getting in by `side`
+    /// mustn't go through, the front door on that side open by `open`
+    /// (rad): its bodywork (the paint: sides, pillars, roof, the doors),
+    /// its glass, its steering wheel, and what's over the cab (of the
+    /// shell's own layer, what's all above `over`: a roof's lining, a
+    /// cage's bars; not the seats, the floor and the dashboard, which
+    /// whoever's in it sits up against).
+    fn in_the_way(kind: Kind, side: f32, open: f32, over: f32) -> Vec<[Vec3; 3]> {
+        let builds: [fn() -> Vec<Part>; 4] = [motorcycle, sedan, jeep, helicopter];
+        let parts = builds[kind as usize]();
+        let front = parts.iter().filter(|p| p.role == Role::Door(side)).map(|p| p.pivot.z).fold(f32::MAX, f32::min);
+        let mut tris = Vec::new();
+        for part in &parts {
+            let turn = match part.role {
+                Role::Door(s) if s == side && part.pivot.z == front => Quat::from_axis_angle(Vec3::Y * side, open),
+                _ => Quat::IDENTITY,
+            };
+            let placed = |t: [Vec3; 3]| t.map(|p| part.pivot + turn * (p - part.pivot));
+            let layers: &[usize] = match part.role {
+                Role::Shell(_) | Role::Door(_) | Role::Bonnet | Role::Boot | Role::Pane => &[BODY, PAINT, GLASS],
+                Role::Steering | Role::Bars => &[BODY],
+                _ => &[],
+            };
+            for &layer in layers {
+                let inside = layer == BODY && matches!(part.role, Role::Shell(_));
+                tris.extend(part.layers[layer].triangles().into_iter().filter(|t| !inside || t.iter().all(|p| p.y > over)).map(placed));
+            }
+        }
+        tris
+    }
+
+    /// How far `p` is from the nearest of `tris`.
+    fn clear_of(tris: &[[Vec3; 3]], p: Vec3) -> f32 {
+        tris.iter().map(|[a, b, c]| crate::collision::closest_point_triangle(p, *a, *b, *c).distance(p)).fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn the_way_in_and_out_goes_through_the_doorway() {
+        use crate::models::{HEAD_ROUND, body_in};
+        for kind in Kind::ALL {
+            let v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+            let (way, main) = (kind.doorway(), v.spec().boxes[0]);
+            let wide = way.door.unwrap_or(0.0);
+            let over = v.spec().eye.y - 0.05;
+            // How it sits when it's in: the head as near what's over it as
+            // it'll be (in the helicopter, a little through its low dome).
+            let sat = clear_of(&in_the_way(kind, 1.0, 0.0, over), body_in(&v.seat())[0]) - HEAD_ROUND;
+            for side in [-1.0f32, 1.0] {
+                let middle = |x: f32, z: f32| Vec3::new(side * x, HALF + RADIUS, z);
+                // In from by the door, from up by its nose and from back by
+                // its tail; out to where it's stood by.
+                let ways = [
+                    ("in", false, middle(way.by.0 + 0.15, way.by.1 - 0.5)),
+                    ("in from the nose", false, middle(way.by.0, main.at.z - main.half.z)),
+                    ("in from the tail", false, middle(way.by.0 + 0.3, main.at.z + main.half.z)),
+                    ("out", true, middle(way.by.0, way.by.1)),
+                ];
+                for (label, out, stand) in ways {
+                    let label = format!("{kind:?}, side {side}, {label}");
+                    assert_eq!(v.beside(stand), Some(side), "{label}");
+                    let mut b = Boarding::new(&v, stand, stand + Vec3::Y * EYE, v.yaw() + 0.4 * side, None, out);
+                    assert!(b.count >= 3 && b.total() < 2.2, "{label}: {} moments, {} s", b.count, b.total());
+                    let frames = (b.total() * 60.0).ceil() as usize;
+                    let mut last: Option<Seat> = None;
+                    for k in 0..=frames {
+                        b.t = k as f32 / frames as f32;
+                        let seat = b.seat(&v, v.seat(), 3.5);
+                        let [head, hips] = body_in(&seat);
+                        let tris = in_the_way(kind, side, b.door() * wide, over);
+                        // The head through nothing (no further than it is
+                        // sat), nor the hips; the view's own point well
+                        // clear of everything.
+                        let (head, hips, view) = (clear_of(&tris, head) - HEAD_ROUND, clear_of(&tris, hips) - 0.08, clear_of(&tris, seat.eye));
+                        assert!(head > sat.min(0.0) - 0.02, "{label}, {:.0}% through: the head's {:.3} m into something", b.t * 100.0, -head);
+                        assert!(hips > 0.0 && view > 0.08, "{label}, {:.0}% through: hips {hips:.3}, view {view:.3}", b.t * 100.0);
+                        // Nothing jumps from one frame to the next.
+                        if let Some(was) = last {
+                            let moved = (seat.hips.distance(was.hips), seat.eye.distance(was.eye), (seat.turned - was.turned).abs());
+                            assert!(moved.0 < 0.13 && moved.1 < 0.13 && moved.2 < 0.3, "{label}, {:.0}% through: moved {moved:?} in a frame", b.t * 100.0);
+                        }
+                        last = Some(seat);
+                    }
+                    // It starts and ends standing there, or sat.
+                    let (first, end) = ({ b.t = 0.0; b.seat(&v, v.seat(), 3.5) }, last.unwrap());
+                    let (afoot, sat) = if out { (end, first) } else { (first, end) };
+                    assert!((afoot.hips + Vec3::Y * HIPS).distance(stand) < 1e-4 && afoot.sitting == 0.0 && afoot.stoop == 0.0, "{label}: standing at {}", afoot.hips);
+                    assert!(sat.hips.distance(v.seat().hips) < 1e-4 && sat.eye.distance(v.seat().eye) < 1e-4 && sat.sitting == 1.0 && sat.stoop == 0.0 && sat.turned == 0.0, "{label}");
+                }
+            }
+            // Not from in front of its nose, behind its tail or on top of it.
+            for at in [Vec3::new(0.3, 0.85, main.at.z - main.half.z - 0.8), Vec3::new(-0.3, 0.85, main.at.z + main.half.z + 0.8), Vec3::new(0.2, 2.6, 0.0)] {
+                assert_eq!(v.beside(at), None, "{kind:?}: beside it at {at}");
+            }
+        }
+    }
+
     #[test]
     fn getting_out_ends_where_theres_room_by_then() {
         // A wall 3 m to the left: room to get out on the left at first; then,
@@ -5091,34 +5561,58 @@ mod tests {
         // side.
         let (mut w, e) = by_a_sedan(-1.5, -0.3, block(Vec3::new(-4.0, 0.0, -5.0), Vec3::new(-3.0, 3.0, 5.0)));
         frame(&mut w, &[KeyCode::KeyE]);
-        for _ in 0..40 {
-            frame(&mut w, &[]);
-        }
+        until_done(&mut w, &[]);
         assert!(w.resource::<Driving>().boarding.is_none() && w.resource::<Player>().seat.is_some());
         frame(&mut w, &[KeyCode::KeyE]);
         assert!(w.resource::<Driving>().boarding.is_some_and(|b| b.out && b.side < 0.0));
         w.get_mut::<Ride>(e).unwrap().v.pos.x = -1.6;
-        for _ in 0..30 {
-            frame(&mut w, &[]);
-        }
+        until_done(&mut w, &[]);
         let p = w.resource::<Player>();
         assert!(p.seat.is_none() && p.pos.x > -3.0 + RADIUS && p.pos.x > -1.6, "out at {}", p.pos);
         // With no room anywhere by then, still in it.
         let (mut w, e) = by_a_sedan(-1.5, -0.3, Vec::new());
         frame(&mut w, &[KeyCode::KeyE]);
-        for _ in 0..40 {
-            frame(&mut w, &[]);
-        }
+        until_done(&mut w, &[]);
         frame(&mut w, &[KeyCode::KeyE]);
         let shut = [block(Vec3::new(-4.0, 0.0, -9.0), Vec3::new(-1.0, 3.0, 9.0)), block(Vec3::new(1.0, 0.0, -9.0), Vec3::new(4.0, 3.0, 9.0))].concat();
         let shut = [shut, block(Vec3::new(-4.0, 0.0, -9.0), Vec3::new(4.0, 3.0, -2.4)), block(Vec3::new(-4.0, 0.0, 2.4), Vec3::new(4.0, 3.0, 9.0))].concat();
         let shut = [shut, block(Vec3::new(-4.0, 1.9, -9.0), Vec3::new(4.0, 2.2, 9.0))].concat();
         w.insert_resource(floor(shut).world);
         let _ = e;
-        for _ in 0..30 {
-            frame(&mut w, &[]);
-        }
+        until_done(&mut w, &[]);
         assert!(w.resource::<Player>().seat.is_some() && w.resource::<Driving>().note.is_some());
+    }
+
+    #[test]
+    fn on_a_slope_the_door_is_stood_by_on_the_ground_as_it_is_there() {
+        // Ground rising to its left (0.15 m a metre), the sedan lying on it.
+        let slope = |x: f32, z: f32| Vec3::new(x, -0.15 * x, z);
+        let (a, b, c, d) = (slope(-50.0, -50.0), slope(50.0, -50.0), slope(50.0, 50.0), slope(-50.0, 50.0));
+        let mut rig = Rig::new(vec![[a, c, b], [a, d, c]]);
+        let v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::from_rotation_z(-(0.15f32).atan()));
+        let standing = |at: Vec3| at.y - slope(at.x, at.z).y - (HALF + RADIUS);
+        for side in [-1.0f32, 1.0] {
+            // Room at either door, stood on the ground there: up the slope
+            // and down it (not level with the vehicle's middle, in the
+            // ground or over it).
+            let from = slope(side * 1.9, -1.2) + Vec3::Y * (HALF + RADIUS);
+            let spot = v.door_spot(&mut rig.world, side, from).expect("room at the door");
+            assert!(v.beside(spot) == Some(side) && (0.0..0.1).contains(&standing(spot)), "side {side}: {spot}, {} m over standing there", standing(spot));
+            // The way in stands them there (not floating, nor sunk in).
+            let mut b = Boarding::new(&v, from, from + Vec3::Y * EYE, 0.0, Some(spot), false);
+            b.t = b.keys[1].time / b.total();
+            let by = b.seat(&v, v.seat(), 3.5);
+            assert!((by.hips + Vec3::Y * HIPS).distance(spot) < 1e-3 && by.sitting == 0.0, "side {side}: hips {} by the door at {spot}", by.hips);
+        }
+        // Out by the driver's door likewise, though the ground's higher there.
+        let out = v.way_out(&mut rig.world).expect("room");
+        assert!(v.beside(out) == Some(-1.0) && (0.0..0.1).contains(&standing(out)), "out at {out}");
+        // Past a drop too far to step down, it's level with the vehicle.
+        let ledge = block(Vec3::new(-1.2, -3.0, -4.0), Vec3::new(50.0, 0.0, 4.0));
+        let mut rig = Rig::new(ledge);
+        let v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        assert!((v.stand_by(&mut rig.world, -1.42, 0.45).y - (HALF + RADIUS + 0.05)).abs() < 1e-4);
+        assert!((v.stand_by(&mut rig.world, 1.42, 0.45).y - (HALF + RADIUS + 0.05)).abs() < 1e-4);
     }
 
     #[test]
@@ -5126,12 +5620,11 @@ mod tests {
         let mut v = Vehicle::new(Kind::Motorcycle, Vec3::ZERO, Quat::IDENTITY);
         v.steer = 0.0;
         let stand = Vec3::new(-1.0, HALF + RADIUS, 0.2);
-        let mut b = Boarding::new(&v, stand, 0.0, false);
+        let mut b = Boarding::new(&v, stand, stand + Vec3::Y * EYE, 0.0, None, false);
         let seat = v.seat();
-        b.t = 0.5;
-        let half = b.seat(&v, seat, 3.5);
-        let straight = (stand - Vec3::Y * HIPS).lerp(seat.hips, b.sitting());
-        assert!(half.hips.y > straight.y + 0.2 && half.sitting > 0.4 && half.sitting < 0.6, "{} {}", half.hips, straight);
+        // Over the seat on the way: the hips well above where they end up.
+        let highest = (0..=100).map(|k| { b.t = k as f32 / 100.0; b.seat(&v, seat, 3.5).hips.y }).fold(f32::MIN, f32::max);
+        assert!(highest > seat.hips.y + 0.2, "{highest} over a seat at {}", seat.hips.y);
         b.t = 1.0;
         assert!(b.seat(&v, seat, 3.5).hips.distance(seat.hips) < 1e-5 && b.door() < 1e-5);
     }

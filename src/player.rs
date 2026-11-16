@@ -277,8 +277,10 @@ pub struct Seat {
     pub sitting: f32,
     /// Getting in or out, how far round the body's still turned from the
     /// way the seat faces (about its own up, radians, left positive): as it
-    /// stood beside it, coming to 0 as it sits down.
+    /// stood beside it, coming to 0 as it sits down. And how far it's
+    /// stooped (0 to 1), getting in under the roof.
     pub turned: f32,
+    pub stoop: f32,
 }
 
 #[derive(Resource, Default)]

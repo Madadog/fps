@@ -58,7 +58,10 @@
 //!   ally, none,
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, by any start of the name) stand
-//!   side on, or facing away with the extra `ahead`, worn down to a share of
+//!   side on facing right (the side away from the driver's seat towards the
+//!   player), facing left with the extra `left` (the driver's door towards
+//!   them) or away with `ahead` (they're got into by their sides only: E
+//!   behind one does nothing), worn down to a share of
 //!   their health with a number, as by shots all over them
 //!   (sedan:7:ahead:0.3); cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
@@ -1361,12 +1364,19 @@ fn shoot(
                     name(&mut shot, e);
                     continue;
                 }
-                // Vehicles on the floor, side on (facing right) unless
-                // `ahead` follows the kind (facing away, as the view does).
+                // Vehicles on the floor, side on (facing right, or left if
+                // `left` follows the kind) unless `ahead` does (facing away,
+                // as the view does).
                 let vehicle = vehicles::Kind::ALL.into_iter().find(|k| k.name().to_lowercase().starts_with(kind));
                 if let (Some(vehicle), Some(assets)) = (vehicle, &vehicle_assets) {
                     let rest: Vec<&str> = words.collect();
-                    let turn = if rest.contains(&"ahead") { 0.0 } else { -std::f32::consts::FRAC_PI_2 };
+                    let turn = if rest.contains(&"ahead") {
+                        0.0
+                    } else if rest.contains(&"left") {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        -std::f32::consts::FRAC_PI_2
+                    };
                     pos.y = ground(pos).unwrap_or(feet);
                     let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
                     let e = vehicles::spawn(&mut commands, assets, v, &mut rng.0);

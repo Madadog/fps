@@ -657,7 +657,7 @@ fn walker_meshes(skin: Color) -> Vec<Mesh> {
     parts[walker::TORSO].tube(Vec3::new(-0.1, 0.38, 0.0), Vec3::new(0.1, 0.38, 0.0), (0.045, 0.045), 6, skin);
     let head = &mut parts[walker::HEAD];
     head.tube(Vec3::ZERO, Vec3::new(0.0, 0.08, 0.0), (0.04, 0.04), 6, skin);
-    head.ball(Vec3::new(0.0, 0.27, 0.0), Vec3::splat(0.25), 1, skin);
+    head.ball(HEAD_AT, Vec3::splat(HEAD_ROUND), 1, skin);
     head.tube(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 0.62, 0.0), (0.018, 0.014), 5, skin);
     head.ball(Vec3::new(0.0, 0.64, 0.0), Vec3::splat(0.035), 0, skin);
     for x in [-0.085, 0.085] {
@@ -3953,6 +3953,9 @@ pub(crate) struct Avatar {
     /// knees have given under it (following that, over a few frames).
     landing: f32,
     give: f32,
+    /// Where the hips were last frame, getting into a seat or sat in it
+    /// (none: on foot).
+    hips: Option<Vec3>,
     /// Swimming: how much (eased), through the stroke (0..1 each arm's),
     /// and how far over it lies along its way (rad from upright, eased).
     swim: f32,
@@ -4295,6 +4298,66 @@ fn seat_pose(seat: &crate::player::Seat) -> Pose {
     p
 }
 
+/// Bent to get in at a doorway, under what's over it: leaning well
+/// forward from the hips, the head down with it, the arms out ahead, a leg
+/// (`lead`: 0 the left, 1 the right) lifted to step in.
+fn stoop_pose(lead: usize) -> Pose {
+    use walker::*;
+    let mut p = Pose::default();
+    for side in 0..2 {
+        let (out, up) = (outwards(side), side == lead);
+        p.turns[THIGHS[side]] = Vec3::new(if up { 0.95 } else { 0.1 }, 0.0, out * 0.06);
+        p.turns[SHINS[side]] = Vec3::new(if up { -1.05 } else { -0.2 }, 0.0, 0.0);
+        p.turns[ARMS[side]] = Vec3::new(0.95, 0.0, out * 0.2);
+        p.turns[FOREARMS[side]] = Vec3::new(0.4, 0.0, 0.0);
+    }
+    p.turns[TORSO] = Vec3::new(-0.6, 0.0, 0.0);
+    p.turns[HEAD] = Vec3::new(0.1, 0.0, 0.0);
+    p.rise = 0.04;
+    p
+}
+
+/// `pose` (the body as it'd stand) getting into `seat`, or sat in it:
+/// stooped as far as it's stooped there (the leg it turns towards the
+/// vehicle with stepping in), then as the seat has it as far as it's sat,
+/// its back and head still bent as far as it's stooped.
+fn in_seat(pose: Pose, seat: &crate::player::Seat) -> Pose {
+    let lead = if seat.turned < 0.0 { 1 } else { 0 };
+    let (stoop, sitting) = (seat.stoop.clamp(0.0, 1.0), seat.sitting.clamp(0.0, 1.0));
+    let bent = stoop_pose(lead);
+    let mut out = pose.mix(&bent, stoop).mix(&seat_pose(seat), sitting);
+    // (Sat or not, it's bent over as far as it's stooped: sitting down
+    // doesn't straighten it up while its head's still under the doorway.)
+    for part in [walker::TORSO, walker::HEAD] {
+        out.turns[part] = out.turns[part].lerp(bent.turns[part], stoop);
+    }
+    out
+}
+
+/// Where the model's root is for a body getting into `seat` or sat in it,
+/// and how it's turned: its hips where the seat has them.
+fn seat_root(seat: &crate::player::Seat) -> Transform {
+    let rot = seat.rot * Quat::from_rotation_y(seat.turned);
+    Transform::from_translation(seat.hips - rot * WALKER_JOINTS[walker::PELVIS].1).with_rotation(rot)
+}
+
+/// A walker's head: how far up its middle is from its neck, and how big
+/// round it is (m).
+pub(crate) const HEAD_AT: Vec3 = Vec3::new(0.0, 0.27, 0.0);
+pub(crate) const HEAD_ROUND: f32 = 0.25;
+
+/// Where a body getting into `seat` (or sat in it) has its head's middle
+/// and its hips, in the world (standing still, but for what the seat has
+/// of it): for checking the way in against what it's getting into.
+#[cfg(test)]
+pub(crate) fn body_in(seat: &crate::player::Seat) -> [Vec3; 2] {
+    let standing = Motion { phase: 0.0, pace: 0.0, air: 0.0, rising: 0.5, flying: false, time: 0.0 };
+    let g = globals(&part_transforms(&in_seat(body_pose(&standing), seat)));
+    let root = seat_root(seat);
+    let at = |part: usize, p: Vec3| root.transform_point(g[part].transform_point(p));
+    [at(walker::HEAD, HEAD_AT), at(walker::PELVIS, Vec3::ZERO)]
+}
+
 /// Landing from a blink: knees bent, leaning into it, arms out.
 fn brace_pose() -> Pose {
     use walker::*;
@@ -4608,6 +4671,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         reload: 0.0,
         landing: 0.0,
         give: 0.0,
+        hips: None,
         swim: 0.0,
         stroke: 0.0,
         lie: 0.0,
@@ -4715,9 +4779,18 @@ fn animate_avatar(
     };
     a.last_vel = player.vel;
     // Turning on the spot shuffles the feet. (In a seat, it's the vehicle
-    // that's going: the legs are at rest for when they step out.)
+    // that's going: the legs are at rest, but for walking to its door, or
+    // away from it, still standing: as fast as the hips go by it.)
     let seated = player.seat.is_some();
-    let pace = if flying || riding || seated { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
+    let walked = match (player.seat, a.hips.filter(|_| dt > 0.0)) {
+        (Some(seat), Some(last)) => {
+            let by = (seat.hips - last) / dt - player.vel;
+            Vec2::new(by.x, by.z).length().min(4.0) * (1.0 - seat.sitting) * (1.0 - seat.stoop)
+        }
+        _ => 0.0,
+    };
+    a.hips = player.seat.map(|seat| seat.hips);
+    let pace = if flying || riding { 0.0 } else if seated { walked } else { speed.max(player.turn.abs() * 0.35) };
     a.pace += (pace - a.pace) * ease(10.0);
     a.phase = (a.phase + a.pace / stride(a.pace) * dt).fract();
     // (A landing's felt in the knees for a moment: seen or not, it wears
@@ -4847,10 +4920,9 @@ fn animate_avatar(
     // part of the way it stood beside it.)
     let rot = match player.seat {
         Some(seat) => {
-            let rot = seat.rot * Quat::from_rotation_y(seat.turned);
-            *root = Transform::from_translation(seat.hips - rot * WALKER_JOINTS[walker::PELVIS].1).with_rotation(rot);
-            pose = pose.mix(&seat_pose(&seat), seat.sitting.clamp(0.0, 1.0));
-            rot
+            *root = seat_root(&seat);
+            pose = in_seat(pose, &seat);
+            root.rotation
         }
         None => root.rotation,
     };

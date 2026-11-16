@@ -178,7 +178,9 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) 
             }
         }
         (None, Some(kind)) if d.overturned => (format!("E  turn the {} back over", kind.name().to_lowercase()), String::new()),
-        (None, Some(kind)) => (format!("E  get in the {}", kind.name().to_lowercase()), String::new()),
+        (None, Some(kind)) if d.door => (format!("E  get in the {}", kind.name().to_lowercase()), String::new()),
+        // (Not over its nose or its tail.)
+        (None, Some(kind)) => (format!("Get in the {} by its side", kind.name().to_lowercase()), String::new()),
         (None, None) => return,
     };
     // How much more it can take, as a bar going from green to red; on
