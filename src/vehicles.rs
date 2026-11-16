@@ -399,11 +399,13 @@ const HELICOPTER: Spec = Spec {
 };
 
 /// The helicopter: how fast it climbs (m/s), turns (rad/s), and how far its
-/// rotor reaches (from its hub, here).
+/// rotor reaches (from its hub, here); how many times its tail rotor turns
+/// to the main one's once.
 const CLIMB: f32 = 8.0;
 const TURN: f32 = 1.4;
 pub const ROTOR: f32 = 4.6;
 const HUB: Vec3 = Vec3::new(0.0, 2.42, -0.1);
+const TAIL: f32 = 2.7;
 /// The helicopter's model: the hull's open top, and the bulkhead behind
 /// the cabin.
 const RIM: f32 = 0.98;
@@ -519,10 +521,13 @@ pub struct Vehicle {
     flipping: bool,
     /// At least half its wheels on something, or the helicopter on its skids.
     pub grounded: bool,
-    /// Steering, eased (-1 to 1); how far the wheels have rolled (rad); how
-    /// far each is pushed up from resting (m).
+    /// Steering, eased (-1 to 1); how far each wheel has turned (rad) and
+    /// how fast it's turning (rad/s: rolling over the ground, spinning as
+    /// it pulls away, locked under the handbrake or hard braking, turning
+    /// on freely in the air); how far each is pushed up from resting (m).
     pub steer: f32,
-    pub rolled: f32,
+    pub rolled: [f32; 4],
+    pub spins: [f32; 4],
     pub travel: [f32; 4],
     /// The motorcycle leaning into a turn (for show); the helicopter
     /// tilting into its flight (pitch, roll), as it means to.
@@ -684,7 +689,8 @@ impl Vehicle {
             flipping: false,
             grounded: false,
             steer: 0.0,
-            rolled: 0.0,
+            rolled: [0.0; 4],
+            spins: [0.0; 4],
             travel: [0.0; 4],
             lean: 0.0,
             tilt: Vec2::ZERO,
@@ -1133,6 +1139,7 @@ impl Vehicle {
             // In the air: the wheels spin free.
             self.slide = 0.0;
             self.rev_to(if c.throttle != 0.0 { 0.9 * limit } else { IDLE }, power > 0.0, h);
+            self.roll_wheels(&[], c, power, h);
             return;
         }
 
@@ -1246,7 +1253,17 @@ impl Vehicle {
         // Wheels spinning: how much faster they turn than it goes (m/s).
         let spin = if asked > 0.0 { spin / mass / h } else { 0.0 };
         self.slide = slide.max(spin * 0.4).max(self.skids.iter().copied().fold(0.0, f32::max));
-        self.rolled = (self.rolled + (vf + spin.min(15.0) * throttle.signum()) / s.wheel.0 * h) % (TAU * 1000.0);
+        // Each wheel on the ground turns as fast as it rolls over it (the
+        // ones the engine's spinning, faster; locked ones not at all).
+        let rolling: Vec<(usize, f32)> = touching
+            .iter()
+            .map(|w| {
+                let over = (f.point_vel(w.at) - w.ground).dot(w.along);
+                let spun = if w.driven && spun[w.index] > 0.0 { spin.min(15.0) * throttle.signum() } else { 0.0 };
+                (w.index, if locked[w.index] { 0.0 } else { (over + spun) / s.wheel.0 })
+            })
+            .collect();
+        self.roll_wheels(&rolling, c, power, h);
         self.turning = f.ang.dot(up);
         if s.leans {
             // Leaning into the turn as hard as it pulls sideways; and the
@@ -1259,6 +1276,37 @@ impl Vehicle {
             if over.abs() < BALANCE.1 {
                 f.ang += fwd * (-over * BALANCE.0 - f.ang.dot(fwd));
             }
+        }
+    }
+
+    /// The wheels turned on by a step of `h`: those on the ground (`rolling`:
+    /// which, and how fast each turns, rad/s) as they roll; those in the
+    /// air freely: the ones the engine drives spun up to what it turns
+    /// them at in the gear it's in, while the throttle's down (`power`: how
+    /// much the engine has to give); stopped by the brakes (the throttle
+    /// against the gear) or, the back ones, by the handbrake; else turning
+    /// on as they were, slowing little by little.
+    fn roll_wheels(&mut self, rolling: &[(usize, f32)], c: Controls, power: f32, h: f32) {
+        let s = self.spec();
+        let n = s.wheels.len();
+        let throttle = c.throttle.clamp(-1.0, 1.0);
+        let reversing = self.gear < 0;
+        let span = if reversing { s.reverse / 0.9 } else { s.gears[self.gear.max(1) as usize - 1] };
+        for k in 0..n.min(4) {
+            if let Some(&(_, rate)) = rolling.iter().find(|(on, _)| *on == k) {
+                self.spins[k] = rate;
+            } else {
+                let braking = throttle != 0.0 && (throttle < 0.0) != reversing;
+                let (to, rate) = if braking || (c.handbrake && k >= n / 2) {
+                    (0.0, 14.0)
+                } else if s.driven.contains(&k) && throttle != 0.0 && power > 0.0 {
+                    (throttle.signum() * self.rev * span / s.wheel.0, 5.0)
+                } else {
+                    (0.0, 0.35)
+                };
+                self.spins[k] += (to - self.spins[k]) * (1.0 - (-rate * h).exp());
+            }
+            self.rolled[k] = (self.rolled[k] + self.spins[k] * h) % (TAU * 1000.0);
         }
     }
 
@@ -1288,7 +1336,9 @@ impl Vehicle {
         let sunk = ((self.wet - 0.6) / 0.8).clamp(0.0, 1.0);
         let turning = driven && sunk < 1.0;
         self.rotor = toward(self.rotor, turning as u8 as f32, if turning { 0.45 } else { 0.2 + sunk } * h);
-        self.spin = (self.spin + self.rotor * 28.0 * h) % TAU;
+        // (Round once the tail rotor's come round too: it turns [`TAIL`]
+        // times to the main one's once, a whole number of turns in ten.)
+        self.spin = (self.spin + self.rotor * 28.0 * h) % (TAU * 10.0);
         self.rev = self.rotor;
         let lift = self.rotor * (1.0 - sunk);
         // Down on its skids (either end of either)?
@@ -2684,13 +2734,16 @@ impl Ride {
 /// driven (and their lamps whole), loose doors and lids swinging.
 fn animate(
     time: Res<Time>,
+    game: Res<GameState>,
     driving: Res<Driving>,
     mut rides: Query<(Entity, &mut Ride)>,
     mut transforms: Query<&mut Transform>,
     mut lights: Query<&mut SpotLight>,
 ) {
-    let dt = time.delta_secs().min(0.05);
-    let ease = 1.0 - (-10.0 * time.delta_secs()).exp();
+    // (With the simulation paused they stand as they are: no loose door
+    // swings on, no needle or pedal settles.)
+    let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
+    let ease = 1.0 - (-10.0 * dt).exp();
     for (e, mut ride) in &mut rides {
         let ride = &mut *ride;
         if dt > 0.0 {
@@ -2770,7 +2823,7 @@ fn animate(
                     Some((_, turn)) => turn,
                     None => Quat::from_rotation_y(steer),
                 };
-                tf.rotation = turned * Quat::from_rotation_x(-v.rolled);
+                tf.rotation = turned * Quat::from_rotation_x(-v.rolled[k]);
             }
         }
         if let Some((main, tail)) = ride.rotors {
@@ -2778,7 +2831,7 @@ fn animate(
                 tf.rotation = Quat::from_rotation_y(v.spin);
             }
             if let Ok(mut tf) = transforms.get_mut(tail) {
-                tf.rotation = Quat::from_rotation_x(v.spin * 2.7);
+                tf.rotation = Quat::from_rotation_x(v.spin * TAIL);
             }
         }
         // (A pair each a little less bright than one alone.)
@@ -4374,6 +4427,66 @@ mod tests {
     }
 
     #[test]
+    fn each_wheel_turns_as_it_rolls_spins_or_is_held() {
+        // Rolling along: every wheel turning as fast as it goes over the
+        // ground (the sedan's are 0.34 m: v / r).
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, AHEAD, 3.0);
+        run(&mut v, &mut world, NOTHING, 0.5);
+        let rate = v.speed() / 0.34;
+        assert!(v.speed() > 8.0 && v.spins.iter().all(|s| (s - rate).abs() < 0.05 * rate), "{:?} at {} m/s", v.spins, v.speed());
+        let before = v.rolled;
+        run(&mut v, &mut world, NOTHING, 0.1);
+        assert!((0..4).all(|k| v.rolled[k] > before[k] + 0.05 * rate), "{:?} from {before:?}", v.rolled);
+        // The handbrake locks the back ones: they slide, not turning; the
+        // front ones roll on.
+        run(&mut v, &mut world, Controls { handbrake: true, ..NOTHING }, 0.2);
+        assert!(v.speed() > 4.0 && v.spins[2] == 0.0 && v.spins[3] == 0.0 && v.spins[0] > 0.5 * v.speed() / 0.34, "{:?} at {} m/s", v.spins, v.speed());
+        // Off the ground with the throttle down: the wheels the engine
+        // drives (the sedan's front ones) spin up; the back ones don't.
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::new(0.0, 40.0, 0.0), Quat::IDENTITY);
+        world.put(&mut v);
+        run(&mut v, &mut world, AHEAD, 0.6);
+        assert!(!v.grounded && v.spins[0] > 15.0 && v.spins[1] > 15.0 && v.spins[2].abs() < 0.1 && v.rolled[0] > 3.0 && v.rolled[2].abs() < 0.1, "{:?}", v.spins);
+        // Let go, they turn on, slowing only little by little; braked, they stop.
+        let fast = v.spins[0];
+        run(&mut v, &mut world, NOTHING, 0.3);
+        assert!(!v.grounded && v.spins[0] > 0.8 * fast && v.spins[0] < fast, "{} from {fast}", v.spins[0]);
+        run(&mut v, &mut world, BRAKE, 0.3);
+        assert!(!v.grounded && v.spins[0].abs() < 0.05 * fast, "{}", v.spins[0]);
+        // Driving off an edge at speed, they're still turning in the air.
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Jeep, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, AHEAD, 3.0);
+        let rate = v.spins[2];
+        v.pos.y += 30.0;
+        world.put(&mut v);
+        run(&mut v, &mut world, NOTHING, 0.2);
+        assert!(!v.grounded && rate > 10.0 && v.spins.iter().all(|s| *s > 0.8 * rate), "{:?} from {rate}", v.spins);
+    }
+
+    #[test]
+    fn the_tail_rotor_turns_evenly_all_the_way_round() {
+        // The main rotor's turn is kept within so many turns; the tail
+        // rotor's is that times [`TAIL`]: where the one wraps round, the
+        // other must come round whole too, not jump.
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Helicopter, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, NOTHING, 3.0);
+        let tail = |v: &Vehicle| Quat::from_rotation_x(v.spin * TAIL);
+        let (mut last, mut wrapped) = ((v.spin, tail(&v)), false);
+        for _ in 0..600 {
+            world.frame(&mut v, NOTHING, true);
+            let turned = last.1.angle_between(tail(&v));
+            assert!((turned - v.rotor * 28.0 * DT * TAIL).abs() < 0.02, "the tail rotor turned {turned} in a frame at {}", v.rotor);
+            wrapped |= v.spin < last.0;
+            last = (v.spin, tail(&v));
+        }
+        assert!(wrapped && v.rotor > 0.99);
+    }
+
+    #[test]
     fn upside_down_they_stay_until_turned_back_over() {
         for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep] {
             let mut world = floor(Vec::new());
@@ -4760,6 +4873,7 @@ mod tests {
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_millis(16));
         w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
         w.insert_resource(Driving::default());
         let mut v = Vehicle::new(Kind::Motorcycle, Vec3::ZERO, Quat::IDENTITY);
         v.steer = 0.8;
@@ -4770,7 +4884,7 @@ mod tests {
         let bars = ride.pieces.iter().find(|p| p.role == Role::Bars).unwrap();
         assert_eq!(bars.pivot, head);
         assert!(w.get::<Transform>(bars.entity).unwrap().rotation.angle_between(turn) < 1e-3);
-        let wheel = w.get::<Transform>(ride.wheels[0]).unwrap().rotation * Quat::from_rotation_x(ride.v.rolled);
+        let wheel = w.get::<Transform>(ride.wheels[0]).unwrap().rotation * Quat::from_rotation_x(ride.v.rolled[0]);
         assert!(wheel.angle_between(turn) < 1e-3 && turn.angle_between(Quat::IDENTITY) > 0.3);
         // About the steering head: the axle stays where it is; the grips
         // turn with the bars, and the hands with them.
@@ -5266,6 +5380,33 @@ mod tests {
         assert!(run(&mut door, parked, Vec3::Z * 25.0) < 0.3);
         // Never past its stops.
         assert!(door.open >= 0.0 && bonnet.open <= LID_OPEN);
+    }
+
+    #[test]
+    fn with_the_simulation_paused_nothing_on_them_moves() {
+        use bevy::ecs::system::RunSystemOnce;
+        // A loose bonnet lifted (as by the wind at speed), the car now
+        // standing: it falls shut; but not while the simulation's paused.
+        let (mut w, e) = wearing(1.0, false, Vec3::new(-50.0, 1.0, 0.0));
+        let lifted = |w: &mut World| {
+            let mut ride = w.get_mut::<Ride>(e).unwrap();
+            let bonnet = ride.pieces.iter_mut().find(|p| p.role == Role::Bonnet).unwrap();
+            if !bonnet.loose {
+                (bonnet.loose, bonnet.open) = (true, 0.6);
+            }
+            bonnet.open
+        };
+        lifted(&mut w);
+        w.resource_mut::<GameState>().frozen = true;
+        for _ in 0..30 {
+            w.run_system_once(animate).unwrap();
+        }
+        assert_eq!(lifted(&mut w), 0.6);
+        w.resource_mut::<GameState>().frozen = false;
+        for _ in 0..30 {
+            w.run_system_once(animate).unwrap();
+        }
+        assert!(lifted(&mut w) < 0.5, "{}", lifted(&mut w));
     }
 
     #[test]
