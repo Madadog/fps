@@ -4513,11 +4513,11 @@ fn walker_blade(wind: f32, since: f32) -> (Vec3, Vec3) {
 }
 
 /// Where the muzzle of the `weapon` the body holds up at `target` is (third
-/// person): posed standing, which is near enough while it moves too. For
-/// the line along a shot.
+/// person): posed standing, which is near enough while it moves too
+/// (crouched, as much lower as its eyes are). For the line along a shot.
 pub fn avatar_muzzle(player: &Player, target: Vec3, weapon: Weapon) -> Vec3 {
     let feet = player.pos - Vec3::Y * if player.mode == MoveMode::Walk { FLOOR - player.crouch } else { EYE + FLOOR };
-    walker_muzzle(feet + Vec3::Y * FLOOR, player.heading, target, weapon)
+    walker_muzzle(feet + Vec3::Y * (FLOOR - 2.0 * player.crouch), player.heading, target, weapon)
 }
 
 fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
@@ -4711,6 +4711,8 @@ fn animate_avatar(
     let pace = if flying || riding || seated { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
     a.pace += (pace - a.pace) * ease(10.0);
     a.phase = (a.phase + a.pace / stride(a.pace) * dt).fract();
+    // (A landing's felt in the knees for a moment: seen or not, it wears off.)
+    a.landing = (a.landing * (-LANDING.1 * dt).exp()).max((player.landed / LANDING.0).min(1.0));
     // In the water (on foot: not in a seat sunk in it): swimming.
     let swimming = player.swimming && !seated && !flying;
     a.swim += ((swimming as u8 as f32) - a.swim) * ease(6.0);
@@ -4805,7 +4807,6 @@ fn animate_avatar(
     }
     // Crouching: right down in a squat, as far as the body is; and for a
     // moment as it lands, the knees giving under it, the harder the more.
-    a.landing = (a.landing * (-LANDING.1 * dt).exp()).max((player.landed / LANDING.0).min(1.0));
     let down = (player.crouch / crate::player::CROUCH).max(LANDING.2 * a.landing * (1.0 - a.surf));
     if down > 1e-3 {
         pose = crouched(pose, down);
@@ -5643,13 +5644,17 @@ mod tests {
         // target, wherever that is.
         let mut player = Player::default();
         (player.pos, player.heading, player.third_person) = (Vec3::new(1.0, FLOOR, 2.0), 0.4, true);
-        let shoulder = player.eye() + Quat::from_rotation_y(0.4) * Vec3::new(0.09, -0.4, 0.0);
-        for target in [Vec3::new(-3.0, 1.5, -8.0), Vec3::new(5.0, 6.0, -4.0), Vec3::new(0.0, 0.0, -3.0)] {
-            let muzzle = avatar_muzzle(&player, target, Weapon::Gun);
-            let reach = muzzle - shoulder;
-            assert!((0.6..1.0).contains(&reach.length()), "{target}: muzzle {:.2} m from the shoulder", reach.length());
-            let towards = reach.normalize().dot((target - shoulder).normalize());
-            assert!(towards > 0.85, "{target}: muzzle at {muzzle}, not out towards it ({towards:.2})");
+        // (Standing, then crouched right down: as much lower as its eyes.)
+        for crouch in [0.0, crate::player::CROUCH] {
+            (player.crouch, player.pos.y) = (crouch, FLOOR - crouch);
+            let shoulder = player.eye() + Quat::from_rotation_y(0.4) * Vec3::new(0.09, -0.4, 0.0);
+            for target in [Vec3::new(-3.0, 1.5, -8.0), Vec3::new(5.0, 6.0, -4.0), Vec3::new(0.0, 0.0, -3.0)] {
+                let muzzle = avatar_muzzle(&player, target, Weapon::Gun);
+                let reach = muzzle - shoulder;
+                assert!((0.6..1.0).contains(&reach.length()), "{target}: muzzle {:.2} m from the shoulder", reach.length());
+                let towards = reach.normalize().dot((target - shoulder).normalize());
+                assert!(towards > 0.85, "{target}: muzzle at {muzzle}, not out towards it ({towards:.2})");
+            }
         }
     }
 
