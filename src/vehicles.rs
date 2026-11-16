@@ -92,8 +92,12 @@
 //! lights up with someone in it (its dials, the sedan's screen, and
 //! tell-tales for the lights, the indicators, the handbrake and a beaten
 //! engine); the sedan a light in the roof that's on while a door's open.
-//! J sounds the horn of anything on wheels: wildlife in earshot takes
-//! fright. The exhausts of those on wheels puff as they tick over and pull
+//! The helicopter's lights are its searchlight under its nose, red and
+//! green on its stabiliser's tips and white on its tail; its panel lights
+//! up with someone in it, and its beacons (on top and under its belly)
+//! flash while it runs, its lights on or not. J sounds the horn of
+//! anything on wheels: wildlife in earshot takes fright. The exhausts (the
+//! helicopter's too, out of its cowling) puff as they tick over and pull
 //! away, and the cars' aerials (on the sedan's roof, on a spring at the
 //! jeep's back corner) whip as they speed up and slow.
 //!
@@ -109,7 +113,10 @@
 //! a mirror either side) to the roll bar; its frame, axles, springs and
 //! driveline are seen under it. The motorcycle's fork, swingarm (with the
 //! chain), levers and side stand are parts of their own; its frame, engine
-//! and pipes are in the open.
+//! and pipes are in the open. The helicopter's pod is glass in front (down
+//! to its chin) and over its roof, its doors glazed above their sills; its
+//! main rotor's blades hang on their hinges on its hub, drooping at rest
+//! and coning up as the rotor spins up.
 
 use std::f32::consts::{PI, TAU};
 
@@ -197,7 +204,7 @@ impl Kind {
             Kind::Motorcycle => Some(Vec3::new(0.2, 0.395, 0.945)),
             Kind::Sedan => Some(Vec3::new(0.5, 0.22, 2.37)),
             Kind::Jeep => Some(Vec3::new(0.3, 0.43, 2.18)),
-            Kind::Helicopter => None,
+            Kind::Helicopter => Some(HELI_EXHAUST),
         }
     }
 
@@ -491,9 +498,7 @@ const TURN: f32 = 1.4;
 pub const ROTOR: f32 = 4.6;
 const HUB: Vec3 = Vec3::new(0.0, 2.42, -0.1);
 const TAIL: f32 = 2.7;
-/// The helicopter's model: the hull's open top, and the bulkhead behind
-/// the cabin.
-const RIM: f32 = 0.98;
+/// The helicopter's model: the bulkhead behind the cabin.
 const BULKHEAD: f32 = 0.4;
 /// What slows it with nothing pressed (m/s²): the wheels' rolling, and the
 /// engine turning over, as hard as this in first gear at the red line.
@@ -836,6 +841,21 @@ impl Vehicle {
         let arm = rest - SWINGARM;
         let y = arm.y + travel;
         SWINGARM + Vec3::new(arm.x, y, (arm.length_squared() - y * y).max(0.0).sqrt())
+    }
+
+    /// How far the helicopter's main rotor's blades rise from level at
+    /// their hinges (rad): drooping under their own weight at rest, coning
+    /// up as the rotor spins up to speed, more as the collective lifts.
+    pub fn flap(&self) -> f32 {
+        let spun = self.rotor.clamp(0.0, 1.0).powi(2);
+        DROOP * (1.0 - spun) + (CONING.0 + CONING.1 * self.cab.collective) * spun
+    }
+
+    /// Where the helicopter's main rotor's blade `k` is on its hub: out at
+    /// its hinge, turned round to its place and up as far as it rises.
+    fn blade(&self, k: usize) -> Transform {
+        let round = Quat::from_rotation_y(TAU * k as f32 / BLADES as f32);
+        Transform::from_translation(round * Vec3::X * BLADE_ROOT).with_rotation(round * Quat::from_rotation_z(self.flap()))
     }
 
     /// The way it faces, and how fast it goes that way.
@@ -1790,8 +1810,10 @@ pub struct Ride {
     pub controls: Controls,
     pub driven: bool,
     wheels: Vec<Entity>,
-    /// The helicopter's rotors: main and tail.
+    /// The helicopter's rotors: main and tail; the main one's blades (on
+    /// it, each turned about its hinge as it droops or rises).
     rotors: Option<(Entity, Entity)>,
+    blades: Vec<Entity>,
     /// Its headlights (the helicopter's searchlight).
     lights: Vec<Entity>,
     /// Who it hit just now, not to be hit again at once.
@@ -1968,6 +1990,8 @@ const WHIP_SPRING: (f32, f32) = (19.0, 0.1);
 const WHIP_MOST: f32 = 0.7;
 /// A horn's heard by wildlife this far off (m), which takes fright.
 const HORN: f32 = 18.0;
+/// The beacons flash so many times a second, lit for this share of each.
+const BEACON: (f32, f32) = (1.1, 0.18);
 /// The exhaust puffs this often pulling away (below so fast, m/s) or
 /// changing gear, and this often ticking over (s).
 const PUFF: (f32, f32, f32) = (0.12, 5.0, 1.4);
@@ -1975,7 +1999,7 @@ const PUFF: (f32, f32, f32) = (0.12, 5.0, 1.4);
 /// What a vehicle's lamps go by, this frame: its lights on; braking;
 /// backing up; the side whose indicators are lit just now (0: neither);
 /// someone in it (its dashboard lit); the handbrake on; the engine having
-/// had a beating; the light in the roof on.
+/// had a beating; the light in the roof on; its beacon flashing just now.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Signals {
     pub lights: bool,
@@ -1986,15 +2010,27 @@ pub struct Signals {
     pub handbrake: bool,
     pub warning: bool,
     pub cabin: bool,
+    pub beacon: bool,
 }
 
 impl Signals {
     /// As a letter for each that's on, in order: L(ights), B(raking),
     /// R(eversing), < or > (an indicator lit just now), D(ashboard),
-    /// H(andbrake), W(arning), C(abin light). For the log.
+    /// H(andbrake), W(arning), C(abin light), A (the beacon, lit just now).
+    /// For the log.
     pub fn letters(&self) -> String {
         let flash = if self.flash < 0.0 { '<' } else { '>' };
-        let on = [(self.lights, 'L'), (self.braking, 'B'), (self.reversing, 'R'), (self.flash != 0.0, flash), (self.ignition, 'D'), (self.handbrake, 'H'), (self.warning, 'W'), (self.cabin, 'C')];
+        let on = [
+            (self.lights, 'L'),
+            (self.braking, 'B'),
+            (self.reversing, 'R'),
+            (self.flash != 0.0, flash),
+            (self.ignition, 'D'),
+            (self.handbrake, 'H'),
+            (self.warning, 'W'),
+            (self.cabin, 'C'),
+            (self.beacon, 'A'),
+        ];
         on.into_iter().filter(|(on, _)| *on).map(|(_, letter)| letter).collect()
     }
 
@@ -2009,6 +2045,7 @@ impl Signals {
             Lamp::Handbrake => self.handbrake,
             Lamp::Warning => self.warning,
             Lamp::Cabin => self.cabin,
+            Lamp::Beacon => self.beacon,
         }
     }
 }
@@ -2137,6 +2174,7 @@ impl Ride {
             handbrake: on && v.cab.handbrake > 0.3,
             warning: on && self.health < 0.6,
             cabin: whole && self.cabin > 0.0,
+            beacon: on && (self.blink * BEACON.0).fract() < BEACON.1,
         }
     }
 
@@ -2213,12 +2251,19 @@ const DIALS: [&[(Vec3, f32, Dial)]; 4] = [
     &[(Vec3::new(-0.062, 1.13, -0.53), 0.04, Dial::Speed), (Vec3::new(0.062, 1.13, -0.53), 0.04, Dial::Revs)],
     &[(Vec3::new(-0.49, 1.03, -0.6), 0.042, Dial::Revs), (Vec3::new(-0.27, 1.03, -0.6), 0.042, Dial::Speed), (Vec3::new(-0.38, 1.06, -0.6), 0.022, Dial::Health)],
     &[(Vec3::new(-0.53, 1.23, -0.58), 0.04, Dial::Revs), (Vec3::new(-0.31, 1.23, -0.58), 0.05, Dial::Speed), (Vec3::new(-0.12, 1.23, -0.58), 0.04, Dial::Health)],
-    &[(Vec3::new(-0.22, 0.915, -1.12), 0.038, Dial::Revs), (Vec3::new(0.0, 0.915, -1.12), 0.038, Dial::Speed), (Vec3::new(0.22, 0.915, -1.12), 0.038, Dial::Height)],
+    // (On the helicopter's panel, leaning back: [`PANEL`].)
+    &[
+        (Vec3::new(-0.29, 1.012_54, -1.186_25), 0.048, Dial::Speed),
+        (Vec3::new(-0.165, 1.012_54, -1.186_25), 0.048, Dial::Height),
+        (Vec3::new(-0.29, 0.897_90, -1.150_79), 0.048, Dial::Revs),
+        (Vec3::new(-0.165, 0.897_90, -1.150_79), 0.048, Dial::Health),
+    ],
 ];
 
 /// How far each kind's dials lean back from facing straight back at the
-/// driver (rad): the motorcycle's look up at its rider from its bars.
-const DIAL_TILT: [f32; 4] = [0.75, 0.0, 0.0, 0.0];
+/// driver (rad): the motorcycle's look up at its rider from its bars, the
+/// helicopter's panel leans back a little.
+const DIAL_TILT: [f32; 4] = [0.75, 0.0, 0.0, 0.3];
 
 /// How a kind's dials face: turned from facing +z as far as they lean back.
 fn dial_face(kind: Kind) -> Quat {
@@ -2584,7 +2629,9 @@ pub struct VehicleAssets {
     looks: [Vec<Look>; 4],
     wheels: [[Handle<Mesh>; 2]; 4],
     rims: [Handle<Mesh>; 4],
+    /// The helicopter's main rotor's hub, one of its blades, its tail rotor.
     rotor: Handle<Mesh>,
+    blade: Handle<Mesh>,
     tail: Handle<Mesh>,
     base: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
@@ -2731,8 +2778,11 @@ pub fn still_model(commands: &mut Commands, assets: &VehicleAssets, kind: Kind, 
         part(&assets.rims[k], &assets.base, Transform::default(), wheel);
     }
     if kind == Kind::Helicopter {
-        part(&assets.rotor, &assets.base, Transform::from_translation(HUB), root);
-        part(&assets.tail, &assets.base, Transform::from_xyz(0.14, 1.85, 5.15), root);
+        let main = part(&assets.rotor, &assets.base, Transform::from_translation(HUB), root);
+        for k in 0..BLADES {
+            part(&assets.blade, &assets.base, v.blade(k), main);
+        }
+        part(&assets.tail, &assets.base, Transform::from_translation(TAIL_HUB), root);
     }
     root
 }
@@ -2792,16 +2842,20 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         .collect();
     let rotors = (v.kind == Kind::Helicopter).then(|| {
         let main = part(&assets.rotor, &assets.base, Transform::from_translation(HUB), root);
-        let tail = part(&assets.tail, &assets.base, Transform::from_xyz(0.14, 1.85, 5.15), root);
+        let tail = part(&assets.tail, &assets.base, Transform::from_translation(TAIL_HUB), root);
         (main, tail)
     });
+    let blades = match rotors {
+        Some((main, _)) => (0..BLADES).map(|k| part(&assets.blade, &assets.base, v.blade(k), main)).collect(),
+        None => Vec::new(),
+    };
     // A light from each headlight (the helicopter's searchlight), on while
     // it's driven.
     let (at, down): (&[Vec3], f32) = match v.kind {
         Kind::Motorcycle => (&[Vec3::new(0.0, 0.98, -0.7)], 0.1),
         Kind::Sedan => (&[Vec3::new(-0.61, 0.79, -2.29), Vec3::new(0.61, 0.79, -2.29)], 0.1),
         Kind::Jeep => (&[Vec3::new(-0.55, 1.02, -2.12), Vec3::new(0.55, 1.02, -2.12)], 0.1),
-        Kind::Helicopter => (&[Vec3::new(0.0, 0.42, -1.58)], 0.7),
+        Kind::Helicopter => (&[SEARCHLIGHT.0 + Quat::from_rotation_x(-SEARCHLIGHT.1) * Vec3::NEG_Z * 0.085], SEARCHLIGHT.1),
     };
     let lamp = SpotLight { intensity: 0.0, range: 50.0, outer_angle: 0.6, inner_angle: 0.35, shadow_maps_enabled: false, ..default() };
     let aim = |at: Vec3| Transform::from_translation(at).with_rotation(Quat::from_rotation_x(-down));
@@ -2812,6 +2866,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         driven: false,
         wheels,
         rotors,
+        blades,
         lights,
         struck: Vec::new(),
         dust: 0.0,
@@ -3619,6 +3674,11 @@ fn animate(
                 tf.rotation = Quat::from_rotation_x(v.spin * TAIL);
             }
         }
+        for (k, &blade) in ride.blades.iter().enumerate() {
+            if let Ok(mut tf) = transforms.get_mut(blade) {
+                *tf = v.blade(k);
+            }
+        }
         // Each lamp lit or not, as it should be now (one that's broken stays
         // dark; a wreck's are burnt with the rest of it).
         let signals = ride.signals(driven);
@@ -3682,7 +3742,7 @@ fn assets(
         build().into_iter().map(look).collect()
     });
     let wheels = Kind::ALL.map(|kind| [false, true].map(|back| wheel(kind, back)));
-    let (rotor, tail) = rotors();
+    let (rotor, blade, tail) = rotors();
     let wreck = std::array::from_fn(|k| {
         // (Fewer for the motorcycle: it's small.)
         let pieces = if Kind::ALL[k] == Kind::Motorcycle { 5 } else { 10 };
@@ -3716,6 +3776,7 @@ fn assets(
         wheels: wheels.clone().map(|pair| pair.map(|(tyre, _)| mesh(tyre.mesh()))),
         rims: wheels.map(|[(_, rim), _]| mesh(rim.mesh())),
         rotor: mesh(rotor.mesh()),
+        blade: mesh(blade.mesh()),
         tail: mesh(tail.mesh()),
         base: material(solid(Color::WHITE, 0.6, 0.3)),
         glass: material(StandardMaterial {
@@ -3802,7 +3863,7 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     thrown.extend(ride.wheels.iter().zip(s.wheels).map(|(&w, &(x, z))| (Thrown::Whole(w, Transform::IDENTITY), Vec3::new(x, s.wheel.0, z), wheel)));
     if let Some((main, tail)) = ride.rotors {
         thrown.push((Thrown::Whole(main, Transform::IDENTITY), HUB, Vec3::new(1.0, 0.05, 1.0)));
-        thrown.push((Thrown::Whole(tail, Transform::IDENTITY), Vec3::new(0.14, 1.85, 5.15), Vec3::new(0.05, 0.4, 0.4)));
+        thrown.push((Thrown::Whole(tail, Transform::IDENTITY), TAIL_HUB, Vec3::new(0.05, 0.6, 0.6)));
     }
     // (The doors and lids before what's inside.)
     // (Not the smallest of them, the lights on the dashboard: too small to see go.)
@@ -4175,6 +4236,9 @@ pub enum Lamp {
     Warning,
     /// The light in the roof: on while a door's open, and a little after.
     Cabin,
+    /// The helicopter's anti-collision beacons: flashing while it's
+    /// running (whether its lights are on or not).
+    Beacon,
 }
 /// in the vehicle's frame), and its four layers (body, paintwork, glass,
 /// lamps), built in the vehicle's frame.
@@ -5873,12 +5937,244 @@ fn bike_back(m: &mut Model, body: &mut Shape) {
 
 /// The helicopter's doors either side of the cabin: from just behind the
 /// windscreen (their hinges) to the bulkhead, from the floor up into the
-/// dome; and the line its windscreen ends at.
+/// roof (as far in as `ROOF_RAIL`).
 const CABIN_DOOR: (f32, f32) = (-0.62, 0.36);
 const CABIN_SILL: f32 = 0.5;
+const ROOF_RAIL: f32 = 0.45;
+
+/// The helicopter's canopy: the line its glass comes down to on the doors
+/// (their windows' sills), sloping down from the doors' front to its chin
+/// (where along, how high), and along the chin round the nose; where the
+/// glass over the roof ends behind.
+const BELT: f32 = 0.98;
+const CHIN: (f32, f32) = (-1.25, 0.58);
+const ROOF_GLASS: f32 = -0.36;
+
+/// The helicopter's pod: sections along it, nose first (each where it is
+/// along, the height it's widest at, its half width there, and how far it
+/// reaches down and up from there), a bubble in front, its belly flat,
+/// tapering behind the cabin into the boom; how square it is round below
+/// its widest and above. Lined inside this far in.
+const POD: [(f32, f32, f32, f32, f32); 15] = [
+    (-1.95, 0.71, 0.015, 0.01, 0.01),
+    (-1.935, 0.71, 0.16, 0.11, 0.15),
+    (-1.9, 0.71, 0.29, 0.18, 0.26),
+    (-1.83, 0.72, 0.43, 0.25, 0.4),
+    (-1.72, 0.73, 0.55, 0.3, 0.55),
+    (-1.55, 0.75, 0.655, 0.355, 0.7),
+    (-1.3, 0.775, 0.735, 0.405, 0.835),
+    (-0.95, 0.8, 0.785, 0.44, 0.94),
+    (-0.5, 0.815, 0.81, 0.455, 0.995),
+    (0.0, 0.83, 0.815, 0.46, 1.01),
+    (0.4, 0.85, 0.79, 0.45, 0.96),
+    (0.75, 0.93, 0.65, 0.4, 0.78),
+    (1.05, 1.07, 0.45, 0.31, 0.53),
+    (1.3, 1.24, 0.26, 0.24, 0.26),
+    (1.5, 1.31, 0.11, 0.13, 0.11),
+];
+const POD_SQUARE: (f32, f32) = (3.0, 2.2);
+const LINING: f32 = 0.025;
+
+/// The cowling over the engine on the pod's back: along it, how high its
+/// edges are (where they sink into the pod or the boom) and its top.
+const COWL: [(f32, f32, f32); 10] = [
+    (-0.34, 1.81, 1.835),
+    (-0.26, 1.79, 1.9),
+    (-0.14, 1.77, 1.99),
+    (0.05, 1.75, 2.05),
+    (0.4, 1.72, 2.06),
+    (0.75, 1.6, 2.02),
+    (1.05, 1.45, 1.92),
+    (1.3, 1.32, 1.79),
+    (1.5, 1.34, 1.66),
+    (1.68, 1.36, 1.5),
+];
+
+/// The tail boom: from its root in the pod to its end (its middle, how
+/// big round), where it narrows to the tail light.
+const BOOM: [(Vec3, f32); 2] = [(Vec3::new(0.0, 1.3, 0.95), 0.205), (Vec3::new(0.0, 1.585, 5.05), 0.085)];
+
+/// The darker paint under its belly: up to this high along the cabin,
+/// then rising behind the bulkhead this steeply to the boom's underside.
+const BELLY: (f32, f32) = (0.49, 0.711);
+const BELLY_TINT: (u8, u8, u8) = (80, 80, 84);
+
+/// The canopy's frame, the skids and the cross tubes they hang from.
+const CANOPY_FRAME: (u8, u8, u8) = (30, 30, 33);
+const SKID: (u8, u8, u8) = (128, 130, 136);
+
+/// The middle of the helicopter's instrument panel's face (it leans back
+/// as [`DIAL_TILT`] says).
+const PANEL: Vec3 = Vec3::new(0.0, 0.96, -1.17);
+
+/// The main rotor: how many blades, how far out from the hub their
+/// hinges are; how far they droop at rest (rad, from level) and rise
+/// (coning) spun up, more as the collective lifts.
+const BLADES: usize = 3;
+const BLADE_ROOT: f32 = 0.3;
+const DROOP: f32 = -0.035;
+const CONING: (f32, f32) = (0.03, 0.012);
+/// The tail rotor's hub, and the end of the exhaust (in its frame).
+const TAIL_HUB: Vec3 = Vec3::new(0.16, 1.8, 5.16);
+const HELI_EXHAUST: Vec3 = Vec3::new(0.15, 1.9, 1.34);
+/// The searchlight under the nose: its middle, and how far down from
+/// ahead it looks (rad).
+const SEARCHLIGHT: (Vec3, f32) = (Vec3::new(0.0, 0.27, -1.5), 0.7);
+
+/// A rounded body along z, smooth through its sections (each where it is
+/// along, the height it's widest at, its half width there, and how far it
+/// reaches down and up from there): round each a superellipse, `square`
+/// below its widest and above (2 an ellipse, more for squarer).
+struct Pod {
+    sections: Vec<(f32, f32, f32, f32, f32)>,
+    square: (f32, f32),
+}
+
+impl Pod {
+    /// Its section at `z`, `inset` in from its skin: the height it's
+    /// widest at, its half width, how far it reaches down and up. (Between
+    /// its sections, a curve through them that never swells past either.)
+    fn at(&self, z: f32, inset: f32) -> (f32, f32, f32, f32) {
+        let s = &self.sections;
+        let n = s.len();
+        let k = s.iter().rposition(|p| p.0 <= z).unwrap_or(0).min(n - 2);
+        let (z0, z1) = (s[k].0, s[k + 1].0);
+        let t = ((z - z0) / (z1 - z0)).clamp(0.0, 1.0);
+        let get = |j: usize, f: usize| [s[j].1, s[j].2, s[j].3, s[j].4][f];
+        let secant = |j: usize, f: usize| (get(j + 1, f) - get(j, f)) / (s[j + 1].0 - s[j].0);
+        // How steep it is at section `j`: between the stretches either
+        // side, level where it turns.
+        let slope = |j: usize, f: usize| {
+            let (a, b) = (secant(j.saturating_sub(1), f), secant(j.min(n - 2), f));
+            let most = 3.0 * a.abs().min(b.abs());
+            if a * b <= 0.0 { 0.0 } else { ((a + b) * 0.5).clamp(-most, most) }
+        };
+        let h = z1 - z0;
+        let (t2, t3) = (t * t, t * t * t);
+        let value = |f: usize| {
+            (2.0 * t3 - 3.0 * t2 + 1.0) * get(k, f) + (t3 - 2.0 * t2 + t) * h * slope(k, f) + (3.0 * t2 - 2.0 * t3) * get(k + 1, f) + (t3 - t2) * h * slope(k + 1, f)
+        };
+        (value(0), (value(1) - inset).max(0.0), (value(2) - inset).max(0.0), (value(3) - inset).max(0.0))
+    }
+
+    /// The point on it at `z`, `t` round its section from its widest on
+    /// the right (π/2 its top, -π/2 its foot), `inset` in.
+    fn point(&self, z: f32, t: f32, inset: f32) -> Vec3 {
+        let (mid, w, down, up) = self.at(z, inset);
+        let (s, c) = t.sin_cos();
+        let (h, square) = if s >= 0.0 { (up, self.square.1) } else { (down, self.square.0) };
+        let e = 2.0 / square;
+        Vec3::new(w * c.signum() * c.abs().powf(e), mid + h * s.signum() * s.abs().powf(e), z)
+    }
+
+    /// Which way it faces at `z`, `t` round (out).
+    fn normal(&self, z: f32, t: f32) -> Vec3 {
+        let (dt, dz) = (0.01, 0.01);
+        let round = self.point(z, t + dt, 0.0) - self.point(z, t - dt, 0.0);
+        let along = self.point(z + dz, t, 0.0) - self.point(z - dz, t, 0.0);
+        round.cross(along).normalize_or(Vec3::X)
+    }
+
+    /// How far round its section at `z` it's as high as `y`, on the side
+    /// `side` (-1 left, 1 right).
+    fn round_to_y(&self, z: f32, y: f32, side: f32, inset: f32) -> f32 {
+        let (mid, _, down, up) = self.at(z, inset);
+        let s = if y >= mid {
+            ((y - mid) / up.max(1e-6)).clamp(0.0, 1.0).powf(self.square.1 / 2.0)
+        } else {
+            -((mid - y) / down.max(1e-6)).clamp(0.0, 1.0).powf(self.square.0 / 2.0)
+        };
+        if side > 0.0 { s.asin() } else { PI - s.asin() }
+    }
+
+    /// How far round its section at `z` it's out as far as `x` (on that
+    /// side), over its top (or under its foot, if `low`).
+    fn round_to_x(&self, z: f32, x: f32, low: bool, inset: f32) -> f32 {
+        let (_, w, ..) = self.at(z, inset);
+        let square = if low { self.square.0 } else { self.square.1 };
+        let t = (x.abs() / w.max(1e-6)).clamp(0.0, 1.0).powf(square / 2.0).acos();
+        let t = if low { -t } else { t };
+        if x >= 0.0 { t } else { PI - t }
+    }
+
+    /// Its skin, `inset` in, in rings along it a step or so apart, `sides`
+    /// round; its ends closed. Only over its top (from its widest on one
+    /// side to the other's), if `arch`: open below.
+    fn shape(&self, inset: f32, sides: usize, arch: bool, color: Color) -> Shape {
+        let s = &self.sections;
+        let mut zs = vec![s[0].0];
+        for pair in s.windows(2) {
+            let n = ((pair[1].0 - pair[0].0) / 0.08).ceil().max(1.0) as usize;
+            zs.extend((1..=n).map(|k| pair[0].0 + (pair[1].0 - pair[0].0) * k as f32 / n as f32));
+        }
+        let (round, count) = if arch { (PI, sides + 1) } else { (TAU, sides) };
+        let rings: Vec<Vec<Vec3>> = zs.iter().map(|&z| (0..count).map(|k| self.point(z, round * k as f32 / sides as f32, inset)).collect()).collect();
+        let middle = |k: usize| Vec3::new(0.0, self.at(zs[k], inset).0, zs[k]);
+        let mut out = Shape::default();
+        for k in 0..rings.len() - 1 {
+            let inside = (middle(k) + middle(k + 1)) * 0.5;
+            for j in 0..sides {
+                let i = (j + 1) % count;
+                out.quad([rings[k][j], rings[k][i], rings[k + 1][i], rings[k + 1][j]], inside, color);
+            }
+        }
+        for (k, toward) in [(0, 1), (rings.len() - 1, rings.len() - 2)] {
+            let inside = middle(k).lerp(middle(toward), 0.1);
+            for j in 0..sides {
+                out.tri(middle(k), rings[k][j], rings[k][(j + 1) % count], inside, color);
+            }
+        }
+        out
+    }
+}
+
+/// The helicopter's pod.
+fn pod() -> Pod {
+    Pod { sections: POD.to_vec(), square: POD_SQUARE }
+}
+
+/// The boom's middle and how big round it is at `z`.
+fn boom_at(z: f32) -> (Vec3, f32) {
+    let [(a, ra), (b, rb)] = BOOM;
+    let t = (z - a.z) / (b.z - a.z);
+    (a.lerp(b, t), ra + (rb - ra) * t)
+}
+
+/// The helicopter's cowling: an arch over the pod's back, its edges just
+/// inside the pod's skin (or the boom's) where they meet it.
+fn cowl(pod: &Pod) -> Pod {
+    let sections = COWL
+        .iter()
+        .map(|&(z, edge, top)| {
+            let on_pod = if z <= POD[POD.len() - 1].0 { pod.point(z, pod.round_to_y(z, edge, 1.0, 0.0), 0.0).x } else { 0.0 };
+            let (middle, r) = boom_at(z);
+            let on_boom = (r * r - (edge - middle.y).powi(2)).max(0.0).sqrt() * (PI / 14.0).cos();
+            (z, edge, on_pod.max(on_boom) - 0.006, 0.0, top - edge)
+        })
+        .collect();
+    Pod { sections, square: (2.0, 2.6) }
+}
+
+/// The two sides of the plane through `at` facing `n`: behind it, and
+/// before it.
+fn split(shape: Shape, at: Vec3, n: Vec3) -> (Shape, Shape) {
+    (shape.clone().clip(at, n), shape.clip(at, -n))
+}
+
+/// The helicopter's belt line, ahead of the doors: which way the plane of
+/// it faces (up and forward).
+fn belt_normal() -> Vec3 {
+    Vec3::new(0.0, CABIN_DOOR.0 - CHIN.0, -(BELT - CHIN.1)).normalize()
+}
+
+/// How high the helicopter's belt line is at `z` ahead of the doors (along
+/// its chin, ahead of where that starts).
+fn belt_at(z: f32) -> f32 {
+    CHIN.1 + (z - CHIN.0).max(0.0) * (BELT - CHIN.1) / (CABIN_DOOR.0 - CHIN.0)
+}
 
 /// What of `shape` is on the helicopter's door on `side`: out beyond
-/// `x`, between the door's front and back, above its sill.
+/// `x`, between the door's front and back, above its sill; and the rest.
 fn door_cut(shape: &Shape, side: f32, x: f32) -> (Shape, Shape) {
     let out = Vec3::X * side;
     let door = shape
@@ -5897,123 +6193,544 @@ fn door_cut(shape: &Shape, side: f32, x: f32) -> (Shape, Shape) {
     (door, rest)
 }
 
+/// What of the helicopter's pod (as it's left once its doors are cut from
+/// it) is glass, and the rest: ahead of the doors, down to the belt line
+/// and along the chin; over the cabin between the doors' tops, back to
+/// where the roof's glass ends.
+fn canopy(shape: Shape) -> (Shape, Shape) {
+    let (front, back) = split(shape, Vec3::Z * CABIN_DOOR.0, Vec3::Z);
+    let (low, upper) = split(front, Vec3::new(0.0, CHIN.1, CHIN.0), belt_normal());
+    let (chin, mut glass) = split(upper, Vec3::Y * CHIN.1, Vec3::Y);
+    let (roof, mut rest) = split(back, Vec3::Z * ROOF_GLASS, Vec3::Z);
+    let (under, over) = split(roof, Vec3::Y * 1.2, Vec3::Y);
+    glass.append(over);
+    for piece in [low, chin, under] {
+        rest.append(piece);
+    }
+    (glass, rest)
+}
+
+/// The helicopter's paint, darker under its belly line.
+fn two_tone(shape: Shape) -> Shape {
+    let (low, high) = split(shape, Vec3::Y * BELLY.0, Vec3::Y);
+    let (under, mut out) = split(high, Vec3::new(0.0, BELLY.0, BULKHEAD), Vec3::new(0.0, 1.0, -BELLY.1).normalize());
+    out.append(low.coloured(c(BELLY_TINT)));
+    out.append(under.coloured(c(BELLY_TINT)));
+    out
+}
+
+/// A rod along `points` (a smooth enough line of them), `r` round, `sides`
+/// sided, its ends closed.
+fn sweep(s: &mut Shape, points: &[Vec3], r: f32, sides: usize, color: Color) {
+    let n = points.len();
+    if n < 2 {
+        return;
+    }
+    let along = |k: usize| (points[(k + 1).min(n - 1)] - points[k.saturating_sub(1)]).normalize_or(Vec3::Z);
+    // Round each point, square to the line there, turning no more than it
+    // does from one to the next.
+    let mut across = along(0).any_orthonormal_vector();
+    let mut rings = Vec::with_capacity(n);
+    for (k, &p) in points.iter().enumerate() {
+        let t = along(k);
+        if k > 0 {
+            across = Quat::from_rotation_arc(along(k - 1), t) * across;
+        }
+        across = (across - t * across.dot(t)).normalize_or(t.any_orthonormal_vector());
+        let other = t.cross(across);
+        let round = |j: usize| (TAU * j as f32 / sides as f32).sin_cos();
+        rings.push((0..sides).map(|j| p + (across * round(j).1 + other * round(j).0) * r).collect::<Vec<_>>());
+    }
+    for k in 0..n - 1 {
+        let inside = (points[k] + points[k + 1]) * 0.5;
+        for j in 0..sides {
+            let i = (j + 1) % sides;
+            s.quad([rings[k][j], rings[k][i], rings[k + 1][i], rings[k + 1][j]], inside, color);
+        }
+    }
+    for (k, toward) in [(0, 1), (n - 1, n - 2)] {
+        let inside = points[k].lerp(points[toward], 0.1);
+        for j in 1..sides - 1 {
+            s.tri(rings[k][0], rings[k][j], rings[k][j + 1], inside, color);
+        }
+    }
+}
+
+/// From `a` to `b` in `n` steps (both ends).
+fn steps(a: f32, b: f32, n: usize) -> impl Iterator<Item = f32> {
+    (0..=n).map(move |k| a + (b - a) * k as f32 / n as f32)
+}
+
+/// How far in from the pod's skin its canopy's and doors' frames run
+/// (between it and its lining), and how thick they are.
+const FRAME_IN: f32 = 0.012;
+const FRAME_R: (f32, f32) = (0.022, 0.02);
+
+/// Round the pod at `z` on the side `side`, from as high as `y` up to as
+/// far in as `x` over its top: a doorway's edge.
+fn edge_up(pod: &Pod, z: f32, y: f32, x: f32, side: f32) -> Vec<Vec3> {
+    let (t0, t1) = (pod.round_to_y(z, y, side, FRAME_IN), pod.round_to_x(z, x * side, false, FRAME_IN));
+    steps(t0, t1, 18).map(|t| pod.point(z, t, FRAME_IN)).collect()
+}
+
+/// Along the pod from `z0` to `z1` on the side `side`, as high as `y`.
+fn edge_along_y(pod: &Pod, (z0, z1): (f32, f32), y: f32, side: f32) -> Vec<Vec3> {
+    steps(z0, z1, 16).map(|z| pod.point(z, pod.round_to_y(z, y, side, FRAME_IN), FRAME_IN)).collect()
+}
+
+/// Along the pod from `z0` to `z1` over its top, as far out as `x`.
+fn edge_along_x(pod: &Pod, (z0, z1): (f32, f32), x: f32) -> Vec<Vec3> {
+    steps(z0, z1, 16).map(|z| pod.point(z, pod.round_to_x(z, x, false, FRAME_IN), FRAME_IN)).collect()
+}
+
+/// The canopy's frame (the pod's own, round its glass and its doorways):
+/// the post down the middle of the windscreen from the roof's glass over
+/// the nose to the chin; the line along the chin and up to the doors;
+/// each doorway's edge (its front the windscreen's pillar), the rail over
+/// it and its sill; the bow across the roof where its glass ends.
+fn canopy_frame(s: &mut Shape, pod: &Pod) {
+    let frame = c(CANOPY_FRAME);
+    let r = FRAME_R.0;
+    // Where the chin line meets the middle, under the nose.
+    let (mut lo, mut hi) = (POD[0].0, CHIN.0);
+    for _ in 0..30 {
+        let z = (lo + hi) * 0.5;
+        let (mid, _, down, _) = pod.at(z, FRAME_IN);
+        if mid - down > CHIN.1 { lo = z } else { hi = z }
+    }
+    let nose = hi;
+    // (Closer together towards the nose, where it rounds over fastest.)
+    let mut post: Vec<Vec3> = steps(0.0, 1.0, 40).map(|u| pod.point(ROOF_GLASS + (POD[0].0 - ROOF_GLASS) * (1.0 - (1.0 - u).powi(3)), PI / 2.0, FRAME_IN)).collect();
+    post.extend(steps(0.0, 1.0, 6).skip(1).map(|u| pod.point(POD[0].0 + (nose - POD[0].0) * u, -PI / 2.0, FRAME_IN)));
+    post.dedup_by(|a, b| a.distance(*b) < 1e-3);
+    sweep(s, &post, r, 6, frame);
+    let door = (CABIN_DOOR.0 - 0.023, CABIN_DOOR.1 + 0.023);
+    let mut chin: Vec<Vec3> = steps(door.0, CHIN.0, 12).map(|z| pod.point(z, pod.round_to_y(z, belt_at(z), 1.0, FRAME_IN), FRAME_IN)).collect();
+    chin.extend(steps(0.0, 1.0, 14).skip(1).map(|u| {
+        let z = CHIN.0 + (nose - CHIN.0) * (1.0 - (1.0 - u).powi(2));
+        pod.point(z, pod.round_to_y(z, CHIN.1, 1.0, FRAME_IN), FRAME_IN)
+    }));
+    let mut round: Vec<Vec3> = chin.iter().rev().map(|p| Vec3::new(-p.x, p.y, p.z)).collect();
+    round.extend(chin.iter().skip(1));
+    round.dedup_by(|a, b| a.distance(*b) < 1e-3);
+    sweep(s, &round, r, 6, frame);
+    for side in [-1.0f32, 1.0] {
+        let x = ROOF_RAIL - 0.022;
+        for z in [door.0, door.1] {
+            sweep(s, &edge_up(pod, z, CABIN_SILL - 0.015, x, side), r, 6, frame);
+        }
+        sweep(s, &edge_along_y(pod, door, CABIN_SILL - 0.015, side), r, 6, frame);
+        sweep(s, &edge_along_x(pod, door, x * side), r, 6, frame);
+        // The door's hinges, on the pillar.
+        for y in [0.62f32, 0.92] {
+            s.tube(Vec3::new(0.8 * side, y - 0.03, CABIN_DOOR.0), Vec3::new(0.8 * side, y + 0.03, CABIN_DOOR.0), (0.014, 0.014), 8, c(METAL));
+        }
+    }
+    let x = ROOF_RAIL - 0.022;
+    let (t0, t1) = (pod.round_to_x(ROOF_GLASS, x, false, FRAME_IN), pod.round_to_x(ROOF_GLASS, -x, false, FRAME_IN));
+    sweep(s, &steps(t0, t1, 12).map(|t| pod.point(ROOF_GLASS, t, FRAME_IN)).collect::<Vec<_>>(), r, 6, frame);
+}
+
+/// The frame round the helicopter's door on `side` (as it is shut): its
+/// edges, and its window's sill; its handle outside.
+fn door_frame(s: &mut Shape, pod: &Pod, side: f32) {
+    let frame = c(CANOPY_FRAME);
+    let r = FRAME_R.1;
+    let door = (CABIN_DOOR.0 + 0.023, CABIN_DOOR.1 - 0.023);
+    let x = ROOF_RAIL + 0.022;
+    for z in [door.0, door.1] {
+        sweep(s, &edge_up(pod, z, CABIN_SILL + 0.015, x, side), r, 6, frame);
+    }
+    sweep(s, &edge_along_y(pod, door, CABIN_SILL + 0.015, side), r, 6, frame);
+    sweep(s, &edge_along_y(pod, door, BELT, side), r, 6, frame);
+    sweep(s, &edge_along_x(pod, door, x * side), r, 6, frame);
+    // The handle: a bar on two stand-offs, under the window towards the back.
+    let (z, y) = (CABIN_DOOR.1 - 0.17, BELT - 0.07);
+    let t = pod.round_to_y(z, y, side, 0.0);
+    let (at, out) = (pod.point(z, t, 0.0), pod.normal(z, t));
+    for dz in [-0.05f32, 0.05] {
+        s.tube(at + Vec3::Z * dz - out * 0.005, at + Vec3::Z * dz + out * 0.025, (0.007, 0.007), 6, c(METAL));
+    }
+    s.tube(at + out * 0.03 - Vec3::Z * 0.065, at + out * 0.03 + Vec3::Z * 0.065, (0.011, 0.011), 8, c(METAL));
+}
+
+/// A plate lying flat from `y0` up to `y1`: along z through `zs`, as wide
+/// either side as `half` says at each.
+fn deck(s: &mut Shape, zs: &[f32], half: impl Fn(f32) -> f32, (y0, y1): (f32, f32), color: Color) {
+    let at = |z: f32, side: f32, y: f32| Vec3::new(half(z) * side, y, z);
+    let mid = (y0 + y1) * 0.5;
+    for pair in zs.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let inside = Vec3::new(0.0, mid, (a + b) * 0.5);
+        for y in [y0, y1] {
+            s.quad([at(a, -1.0, y), at(a, 1.0, y), at(b, 1.0, y), at(b, -1.0, y)], inside, color);
+        }
+        for side in [-1.0f32, 1.0] {
+            s.quad([at(a, side, y0), at(b, side, y0), at(b, side, y1), at(a, side, y1)], inside, color);
+        }
+    }
+    for (z, toward) in [(zs[0], zs[1]), (zs[zs.len() - 1], zs[zs.len() - 2])] {
+        s.quad([at(z, -1.0, y0), at(z, 1.0, y0), at(z, 1.0, y1), at(z, -1.0, y1)], Vec3::new(0.0, mid, toward), color);
+    }
+}
+
+/// A lamp's lens, `r` round, bulging out from `at` along `out`.
+fn dome(s: &mut Shape, at: Vec3, r: f32, out: Vec3, color: Color) {
+    let mut lens = Shape::default();
+    lathe(&mut lens, Vec3::ZERO, &[(-0.002, r), (r * 0.4, r * 0.8), (r * 0.7, 0.0)], 12, |_| color);
+    s.append(lens.turned(Quat::from_rotation_arc(Vec3::X, out)).moved(at));
+}
+
+/// The helicopter: a light two-seater. Its pod a bubble of glass in front
+/// (down to its chin, over the roof, a post down its middle), its doors
+/// glazed above their sills, its paint darker under the belly line; an
+/// arched cowling over the engine on its back, the mast out of it; the
+/// boom tapering back to the fins, a stabiliser across it, the tail
+/// rotor on the right of the fin; skids on arched cross tubes. Its
+/// doors, cyclic, collective and pedals are parts of their own; its
+/// rotors are made apart ([`rotors`]).
 fn helicopter() -> Vec<Part> {
     let mut m = Model::default();
-    let [mut body, mut paint, glass, mut lamps] = [(); 4].map(|_| Shape::default());
+    let [mut body, mut paint, glass, lamps] = [(); 4].map(|_| Shape::default());
+    let v = Vec3::new;
     let w = Color::WHITE;
-    // The hull low, open above the seats; over it a dome on the same
-    // footprint, glass over the cabin (to see out of, and in) and painted
-    // behind it; the engine behind carrying the mast and the tail. A door
-    // each side, glazed above, hinged at its front.
-    let (hull, size) = (Vec3::new(0.0, 0.75, -0.2), Vec3::new(0.9, 0.45, 1.6));
-    let rim = Vec3::new(0.0, RIM, 0.0);
-    let mut shell = Shape::default();
-    shell.ball(hull, size, 2, w);
-    let mut hull_paint = shell.clip(rim, Vec3::Y);
-    // (Through the hull's rim, as wide as it is there.)
-    let wide = (1.0 - ((RIM - hull.y) / size.y).powi(2)).sqrt();
-    let (top, dome) = (Vec3::new(size.x * wide, 0.75, size.z * wide), Vec3::new(hull.x, RIM, hull.z));
-    let half_dome = |keep: Vec3| {
-        let mut d = Shape::default();
-        d.ball(dome, top, 2, w);
-        d.clip(rim, Vec3::NEG_Y).clip(Vec3::new(0.0, 0.0, BULKHEAD), keep)
-    };
-    paint.append(half_dome(Vec3::NEG_Z));
-    let mut dome_glass = half_dome(Vec3::Z);
-    // (Lined inside.)
-    let mut lining = Shape::default();
-    lining.ball(hull, size * 0.97, 2, c(TRIM));
-    let mut lining = lining.clip(rim, Vec3::Y).inside_out();
+    let pod = pod();
+    // The pod, lined inside (back to the bulkhead) where it isn't glass;
+    // a door each side, hinged at its front, glazed above its sill.
+    let mut skin = pod.shape(0.0, 40, false, w);
+    let mut lining = pod.shape(LINING, 40, false, c(TRIM)).inside_out().clip(Vec3::Z * (BULKHEAD + 0.02), Vec3::Z);
     for side in [-1.0f32, 1.0] {
-        let door = m.part(Role::Door(side), Vec3::new(0.8 * side, 0.9, CABIN_DOOR.0));
-        for (k, whole) in [(PAINT, &mut hull_paint), (GLASS, &mut dome_glass), (BODY, &mut lining)] {
-            let (cut, rest) = door_cut(whole, side, 0.45);
-            door[k].append(cut);
-            *whole = rest;
-        }
-        // Its inside, on the lining.
-        door_inside(&mut door[BODY], side, 0.7 * side, (0.6, 0.9), (CABIN_DOOR.0 + 0.12, CABIN_DOOR.1 - 0.08), false);
+        let door = m.part(Role::Door(side), v(0.8 * side, 0.9, CABIN_DOOR.0));
+        let (cut, rest) = door_cut(&skin, side, ROOF_RAIL);
+        skin = rest;
+        let (low, high) = split(cut, Vec3::Y * BELT, Vec3::Y);
+        door[PAINT].append(two_tone(low));
+        door[GLASS].append(high);
+        let (cut, rest) = door_cut(&lining, side, ROOF_RAIL);
+        lining = rest;
+        door[BODY].append(cut.clip(Vec3::Y * BELT, Vec3::Y));
+        door_frame(&mut door[BODY], &pod, side);
+        door_inside(&mut door[BODY], side, 0.73 * side, (0.6, 0.9), (CABIN_DOOR.0 + 0.12, CABIN_DOOR.1 - 0.08), false);
     }
-    paint.append(hull_paint);
-    body.append(lining);
-    m.part(Role::Pane, Vec3::new(0.0, 1.3, -1.2))[GLASS].append(dome_glass);
-    paint.ball(Vec3::new(0.0, 1.25, 0.8), Vec3::new(0.6, 0.45, 0.7), 1, w);
-    paint.tube(Vec3::new(0.0, 1.2, 1.3), Vec3::new(0.0, 1.55, 5.15), (0.26, 0.1), 8, w);
-    paint.cuboid(Vec3::new(0.0, 1.95, 5.05), Vec3::new(0.03, 0.42, 0.26), Quat::from_rotation_x(-0.25), w);
-    paint.cuboid(Vec3::new(0.0, 1.48, 4.5), Vec3::new(0.55, 0.025, 0.14), Quat::IDENTITY, w);
-    paint.cuboid(Vec3::new(0.0, 1.66, 0.6), Vec3::new(0.3, 0.12, 0.45), Quat::IDENTITY, w);
-    // Skids and their struts, the mast.
-    for x in [-0.85f32, 0.85] {
-        body.tube(Vec3::new(x, 0.05, -1.6), Vec3::new(x, 0.05, 1.3), (0.045, 0.045), 6, c(DARK));
-        body.tube(Vec3::new(x, 0.05, -1.6), Vec3::new(x, 0.22, -1.85), (0.041, 0.041), 6, c(DARK));
-        for z in [-0.8f32, 0.7] {
-            body.tube(Vec3::new(x, 0.05, z), Vec3::new(x * 0.62, 0.5, z + 0.1), (0.035, 0.035), 5, c(DARK));
-        }
-    }
-    body.tube(Vec3::new(0.0, 1.72, -0.1), Vec3::new(0.0, 2.36, -0.1), (0.06, 0.06), 6, c(DARK));
-    // The cabin: a floor, two seats, the panel and its gauges, the cyclic
-    // between the pilot's knees and the collective by their side, pedals,
-    // and a bulkhead behind.
-    slab(&mut body, (-0.3, 0.3), (0.47, 0.5), (-0.95, 0.4), c(DARK));
-    for x in [-0.25f32, 0.25] {
-        slab(&mut body, (x - 0.2, x + 0.2), (0.5, 0.7), (-0.65, -0.25), c(SEAT));
-        slab(&mut body, (x - 0.2, x + 0.2), (0.5, 1.3), (-0.25, -0.17), c(SEAT));
-    }
-    slab(&mut body, (-0.35, 0.35), (0.85, 1.08), (-1.25, -1.12), c(DARK));
-    let s = &HELICOPTER;
-    let [lever, stick] = s.grips;
-    let (cyclic, collective) = (s.stick.0, s.lever);
-    let part = &mut m.part(Role::Cyclic, cyclic)[BODY];
-    part.tube(cyclic, stick, (0.022, 0.022), 5, c(DARK));
-    part.ball(stick, Vec3::splat(0.035), 0, c(TRIM));
-    let part = &mut m.part(Role::Collective, collective)[BODY];
-    part.tube(collective, lever, (0.022, 0.022), 5, c(DARK));
-    part.ball(lever, Vec3::splat(0.035), 0, c(TRIM));
-    pedals(&mut m, s);
-    // The bulkhead: low across the hull, then up into the dome as it is
-    // there, closing the cabin off behind.
-    slab(&mut body, (-0.5, 0.5), (0.55, RIM), (BULKHEAD, BULKHEAD + 0.05), c(DARK));
-    let across = ((1.0 - ((BULKHEAD - dome.z) / top.z).powi(2)).max(0.0)).sqrt() * 0.97;
-    let arc = |k: usize| {
-        let t = PI * k as f32 / 12.0;
-        Vec3::new(t.cos() * top.x * across, RIM + t.sin() * top.y * across, BULKHEAD + 0.02)
-    };
-    for k in 0..12 {
-        body.tri(Vec3::new(0.0, RIM, BULKHEAD + 0.02), arc(k), arc(k + 1), Vec3::new(0.0, RIM, 2.0), c(DARK));
-    }
-    for x in [-0.3f32, -0.15, 0.0, 0.15] {
-        lamps.ball(Vec3::new(x, 1.0, -1.11), Vec3::splat(0.03), 0, if x < 0.0 { srgb(120, 230, 140) } else { Color::WHITE });
-    }
-    for &(at, r, _) in DIALS[Kind::Helicopter as usize] {
-        gauge(&mut body, &mut lamps, at, r, srgb(255, 236, 196), Quat::IDENTITY);
-    }
-    // (Its lights either side ahead of the doors.)
-    for (x, color) in [(-0.8f32, srgb(230, 30, 30)), (0.8, srgb(40, 220, 60))] {
-        m.part(Role::Lamp(Lamp::Tail), Vec3::new(x, 0.9, -0.75))[LAMPS].ball(Vec3::new(x, 0.9, -0.75), Vec3::splat(0.05), 0, color);
-    }
-    m.part(Role::Lamp(Lamp::Tail), Vec3::new(0.0, 1.6, 5.2))[LAMPS].ball(Vec3::new(0.0, 1.6, 5.2), Vec3::splat(0.05), 0, Color::WHITE);
-    // The searchlight under the nose.
-    body.ball(Vec3::new(0.0, 0.48, -1.48), Vec3::splat(0.1), 1, c(DARK));
-    m.part(Role::Lamp(Lamp::Head(0)), Vec3::new(0.0, 0.44, -1.53))[LAMPS].ball(Vec3::new(0.0, 0.44, -1.53), Vec3::splat(0.07), 1, Color::WHITE);
+    let (screen, rest) = canopy(skin);
+    m.part(Role::Pane, v(0.0, 1.3, -1.2))[GLASS].append(screen);
+    paint.append(two_tone(rest));
+    body.append(canopy(lining).1);
+    canopy_frame(&mut body, &pod);
+    heli_cabin(&mut m, &mut body, &pod);
+    heli_top(&mut m, &mut body, &mut paint, &pod);
+    heli_tail(&mut m, &mut body, &mut paint);
+    heli_under(&mut m, &mut body, &pod);
     m.shell([body, paint, glass, lamps], (-0.95, 0.45));
     m.done()
 }
 
-/// The helicopter's rotors: three long blades round a hub (turning about
-/// y), and the tail's two (about x).
-fn rotors() -> (Shape, Shape) {
-    let mut main = Shape::default();
-    main.ball(Vec3::ZERO, Vec3::new(0.16, 0.08, 0.16), 1, c(DARK));
-    for k in 0..3 {
-        let rot = Quat::from_rotation_y(k as f32 * TAU / 3.0);
-        main.cuboid(rot * Vec3::X * (ROTOR * 0.5 + 0.1), Vec3::new(ROTOR * 0.5, 0.015, 0.12), rot, c(DARK));
+/// The helicopter's cabin: the floor, mats in front of the seats; the
+/// instrument panel on its pedestal between them, under a glare shield (the
+/// dials, the map's screen, the radios under it, tell-tales, switches,
+/// breakers and a clock); the seats, a harness on each; the cyclic between
+/// the pilot's knees, the collective by their side, the pedals on a bar;
+/// the bulkhead behind, a bag and an extinguisher stowed before it.
+fn heli_cabin(m: &mut Model, body: &mut Shape, pod: &Pod) {
+    let v = Vec3::new;
+    let s = &HELICOPTER;
+    let floor = s.floor;
+    let zs: Vec<f32> = steps(-1.62, BULKHEAD, 20).collect();
+    let inset = LINING + 0.012;
+    deck(body, &zs, |z| pod.point(z, pod.round_to_y(z, floor, 1.0, inset), inset).x, (floor - 0.03, floor), c(DARK));
+    for x in [-0.25f32, 0.25] {
+        slab(body, (x - 0.13, x + 0.13), (floor, floor + 0.006), (-1.14, -0.72), c((30, 30, 32)));
     }
+    // The panel, leaning back, on its pedestal; the glare shield over it.
+    let face = dial_face(Kind::Helicopter);
+    let at = |x: f32, y: f32, out: f32| PANEL + face * v(x, y, out);
+    body.cuboid(at(0.0, 0.0, -0.025), v(0.42, 0.17, 0.025), face, c(DARK));
+    body.cuboid(at(0.0, 0.18, 0.012), v(0.43, 0.01, 0.05), face * Quat::from_rotation_x(0.12), c((44, 44, 48)));
+    slab(body, (-0.085, 0.085), (floor - 0.02, 0.82), (-1.28, -1.1), c(DARK));
+    let (dash, mut dials) = (at(0.0, 0.0, 0.0), Shape::default());
+    for &(centre, r, _) in DIALS[Kind::Helicopter as usize] {
+        gauge(body, &mut dials, centre, r, c(DIAL_WARM), face);
+    }
+    // The map's screen in its bezel: land, a lake, the track, the aircraft.
+    body.cuboid(at(0.0, 0.05, 0.006), v(0.085, 0.062, 0.006), face, c((20, 20, 22)));
+    let flat = |s: &mut Shape, corners: &[(f32, f32)], out: f32, color: Color| {
+        let pts: Vec<Vec3> = corners.iter().map(|&(x, y)| at(x, y, out)).collect();
+        for k in 1..pts.len() - 1 {
+            s.tri(pts[0], pts[k], pts[k + 1], at(0.0, 0.05, out - 0.01), color);
+        }
+    };
+    flat(&mut dials, &[(-0.07, 0.0), (0.07, 0.0), (0.07, 0.1), (-0.07, 0.1)], 0.0155, srgb(52, 104, 70));
+    flat(&mut dials, &[(-0.065, 0.06), (-0.035, 0.05), (-0.01, 0.065), (-0.015, 0.09), (-0.05, 0.095), (-0.066, 0.08)], 0.0185, srgb(60, 110, 190));
+    flat(&mut dials, &[(-0.004, 0.0), (0.004, 0.0), (0.05, 0.1), (0.042, 0.1)], 0.0185, srgb(220, 60, 200));
+    flat(&mut dials, &[(0.019, 0.034), (0.033, 0.034), (0.026, 0.056)], 0.0215, Color::WHITE);
+    // The radios in the pedestal, their windows lit with the panel.
+    for y in [0.75f32, 0.67] {
+        slab(body, (-0.075, 0.075), (y - 0.032, y + 0.032), (-1.1, -1.094), c((48, 48, 52)));
+        slab(&mut dials, (-0.04, 0.03), (y + 0.004, y + 0.02), (-1.094, -1.091), c(AMBER));
+        for x in [-0.055f32, 0.05] {
+            body.tube(v(x, y - 0.012, -1.094), v(x, y - 0.012, -1.078), (0.009, 0.009), 8, c(METAL));
+        }
+    }
+    m.part(Role::Lamp(Lamp::Dash), dash)[LAMPS].append(dials);
+    // The tell-tales: the lights on, the engine's had a beating.
+    for (lamp, x, color) in [(Lamp::Tail, 0.12, srgb(70, 230, 110)), (Lamp::Warning, 0.16, c(AMBER))] {
+        m.part(Role::Lamp(lamp), at(x, 0.13, 0.0))[LAMPS].cuboid(at(x, 0.13, 0.004), v(0.011, 0.011, 0.004), face, color);
+    }
+    // Switches; breakers in rows; the clock, its hands at ten to two.
+    for k in 0..6 {
+        let x = 0.14 + 0.04 * k as f32;
+        body.cuboid(at(x, -0.02, 0.004), v(0.009, 0.013, 0.004), face, c(METAL));
+        body.tube(at(x, -0.02, 0.008), at(x, -0.01, 0.026), (0.003, 0.003), 4, c(METAL));
+        for y in [-0.085f32, -0.12] {
+            body.tube(at(x, y, 0.0), at(x, y, 0.009), (0.007, 0.007), 6, c((14, 14, 15)));
+        }
+    }
+    body.tube(at(0.3, 0.08, 0.0), at(0.3, 0.08, 0.01), (0.04, 0.04), 12, c(DARK));
+    body.tube(at(0.3, 0.08, 0.01), at(0.3, 0.08, 0.013), (0.033, 0.033), 12, srgb(226, 222, 206));
+    for (a, long) in [(-1.05f32, 0.02), (1.05, 0.028)] {
+        let tip = at(0.3 + a.sin() * long, 0.08 + a.cos() * long, 0.016);
+        body.tube(at(0.3, 0.08, 0.016), tip, (0.0018, 0.0018), 4, c((14, 14, 15)));
+    }
+    // The seats: a box under each, the cushion, the back leaning as whoever's
+    // in it does; a harness on each, its buckle on the cushion.
+    let cushion = [(-0.7, 0.645, 0.17, 0.035), (-0.67, 0.655, 0.2, 0.05), (-0.4, 0.66, 0.2, 0.055), (-0.17, 0.655, 0.2, 0.05), (-0.13, 0.64, 0.18, 0.035)];
+    let back = [(0.0, 0.0, 0.18, 0.03), (0.04, 0.0, 0.2, 0.045), (0.56, 0.0, 0.2, 0.045), (0.63, 0.0, 0.17, 0.03)];
+    let lean = Quat::from_rotation_x(0.1) * Quat::from_rotation_x(-PI / 2.0);
+    for x in [-0.25f32, 0.25] {
+        slab(body, (x - 0.2, x + 0.2), (floor - 0.01, 0.62), (-0.68, -0.12), c(TRIM));
+        body.append(loft(&cushion, 3.5, 16, c(SEAT)).moved(Vec3::X * x));
+        let mut rest = loft(&back, 3.5, 16, c(SEAT));
+        for strap in [-0.07f32, 0.07] {
+            rest.cuboid(v(strap, 0.049, 0.32), v(0.022, 0.003, 0.28), Quat::IDENTITY, c((32, 32, 36)));
+        }
+        body.append(rest.turned(lean).moved(v(x, 0.66, -0.1)));
+        body.cuboid(v(x, 0.715, -0.4), v(0.035, 0.006, 0.025), Quat::IDENTITY, c(METAL));
+    }
+    // The cyclic: a boot over its foot, the stick, the grip with its
+    // trigger and button.
+    let (foot, grip) = s.stick;
+    let up = (grip - foot).normalize();
+    let cyclic = &mut m.part(Role::Cyclic, foot)[BODY];
+    cyclic.tube(foot - up * 0.02, foot + up * 0.12, (0.055, 0.02), 8, c((24, 24, 26)));
+    cyclic.tube(foot + up * 0.1, grip - up * 0.06, (0.012, 0.012), 6, c(DARK));
+    cyclic.tube(grip - up * 0.07, grip + up * 0.045, (0.019, 0.017), 8, c((24, 24, 26)));
+    cyclic.ball(grip + up * 0.05, Vec3::splat(0.008), 1, srgb(190, 30, 30));
+    cyclic.cuboid(grip + up * 0.01 + Vec3::NEG_Z * 0.022, v(0.006, 0.012, 0.008), Quat::IDENTITY, c(DARK));
+    // The collective: hinged by the seat, its throttle a twist grip, the
+    // switch box on its end.
+    let (hinge, hand) = (s.lever, s.grips[0]);
+    let along = (hand - hinge).normalize();
+    let turn = Quat::from_rotation_arc(Vec3::Z, along);
+    slab(body, (hinge.x - 0.035, hinge.x + 0.035), (floor - 0.01, hinge.y + 0.02), (hinge.z - 0.06, hinge.z + 0.04), c(DARK));
+    let collective = &mut m.part(Role::Collective, hinge)[BODY];
+    collective.tube(hinge - Vec3::X * 0.04, hinge + Vec3::X * 0.04, (0.012, 0.012), 6, c(METAL));
+    collective.tube(hinge, hand - along * 0.06, (0.015, 0.015), 6, c(DARK));
+    collective.tube(hand - along * 0.065, hand + along * 0.05, (0.022, 0.022), 8, c((24, 24, 26)));
+    collective.cuboid(hand + along * 0.085, v(0.024, 0.026, 0.036), turn, c(DARK));
+    collective.ball(hand + along * 0.085 + turn * v(0.0, 0.028, 0.0), Vec3::splat(0.007), 1, srgb(190, 30, 30));
+    // The pedals, on a bar between brackets off the floor.
+    pedals(m, s);
+    let bar = s.pedal_hinge(0).y;
+    let (x0, x1) = (s.pedal(0).x - 0.07, s.pedal(1).x + 0.07);
+    let z = s.pedal_hinge(0).z - 0.012;
+    body.tube(v(x0, bar, z), v(x1, bar, z), (0.012, 0.012), 6, c(DARK));
+    for x in [x0, x1] {
+        slab(body, (x - 0.012, x + 0.012), (floor - 0.015, bar + 0.01), (z - 0.03, z + 0.02), c(DARK));
+    }
+    // The bulkhead (where the lining ends behind), and before it a bag
+    // and an extinguisher in its bracket.
+    let middle = v(0.0, pod.at(BULKHEAD, LINING).0, BULKHEAD);
+    let ring: Vec<Vec3> = steps(0.0, TAU, 40).map(|t| pod.point(BULKHEAD, t, LINING)).collect();
+    for pair in ring.windows(2) {
+        body.tri(middle, pair[0], pair[1], middle + Vec3::Z, c(TRIM));
+    }
+    let bag = [(0.0, 0.0, 0.16, 0.09), (0.05, 0.0, 0.2, 0.12), (0.3, 0.0, 0.2, 0.12), (0.35, 0.0, 0.16, 0.09)];
+    body.append(loft(&bag, 2.4, 12, srgb(70, 80, 56)).turned(Quat::from_rotation_y(PI / 2.0)).moved(v(0.08, floor + 0.11, 0.18)));
+    body.tube(v(0.0, floor + 0.235, 0.18), v(0.24, floor + 0.235, 0.18), (0.008, 0.008), 5, c(DARK));
+    body.tube(v(-0.5, floor + 0.01, 0.3), v(-0.5, floor + 0.36, 0.3), (0.05, 0.05), 10, srgb(190, 30, 28));
+    body.tube(v(-0.5, floor + 0.36, 0.3), v(-0.5, floor + 0.42, 0.3), (0.03, 0.022), 8, c(DARK));
+    body.tube(v(-0.5, floor + 0.405, 0.3), v(-0.5, floor + 0.39, 0.24), (0.008, 0.008), 5, c(DARK));
+    for y in [0.12f32, 0.28] {
+        slab(body, (-0.556, -0.444), (floor + y, floor + y + 0.025), (0.245, 0.355), c(METAL));
+    }
+}
+
+/// On the helicopter's back: the cowling (intakes either side, the exhaust
+/// out behind, the beacon and an aerial on top); the mast up out of its
+/// fairing, the swashplate's still half round it; the fuel's filler.
+fn heli_top(m: &mut Model, body: &mut Shape, paint: &mut Shape, pod: &Pod) {
+    let v = Vec3::new;
+    let cowl = cowl(pod);
+    paint.append(cowl.shape(0.0, 24, true, Color::WHITE));
+    for side in [-1.0f32, 1.0] {
+        // (A plane leaning in as the cowling's side does there.)
+        let (z0, z1, y0, y1) = (0.1, 0.42, 1.8, 1.93);
+        let x = |y: f32| cowl.point(0.26, cowl.round_to_y(0.26, y, 1.0, 0.0), 0.0).x + 0.004;
+        let corners = [v(x(y0) * side, y0, z0), v(x(y0) * side, y0, z1), v(x(y1) * side, y1, z1), v(x(y1) * side, y1, z0)];
+        prism(body, &corners, Vec3::X * (-0.014 * side), c((20, 20, 22)));
+        for k in 0..4 {
+            let y = y0 + (y1 - y0) * (k as f32 + 0.5) / 4.0;
+            let p = v(x(y) * side + 0.004 * side, y, (z0 + z1) * 0.5);
+            body.cuboid(p, v(0.004, 0.006, (z1 - z0) * 0.5 - 0.01), Quat::from_rotation_z(0.3 * side), c(METAL));
+        }
+    }
+    let soot = c((52, 50, 48));
+    body.tube(v(0.1, 1.8, 0.98), HELI_EXHAUST - Vec3::Z * 0.04, (0.06, 0.062), 12, soot);
+    body.tube(HELI_EXHAUST - Vec3::Z * 0.045, HELI_EXHAUST, (0.07, 0.07), 12, soot);
+    body.tube(HELI_EXHAUST - Vec3::Z * 0.003, HELI_EXHAUST + Vec3::Z * 0.004, (0.056, 0.056), 12, c((14, 13, 12)));
+    // The mast's fairing, the mast, the swashplate's still half.
+    let mut fairing = Shape::default();
+    lathe(&mut fairing, Vec3::ZERO, &[(0.0, 0.0), (0.0, 0.15), (0.06, 0.12), (0.12, 0.075), (0.125, 0.0)], 16, |_| Color::WHITE);
+    paint.append(fairing.turned(Quat::from_rotation_z(PI / 2.0)).moved(v(HUB.x, 1.97, HUB.z)));
+    body.tube(v(HUB.x, 2.05, HUB.z), v(HUB.x, HUB.y - 0.03, HUB.z), (0.042, 0.042), 10, c(METAL));
+    let mut plate = Shape::default();
+    lathe(&mut plate, Vec3::ZERO, &[(2.15, 0.05), (2.15, 0.1), (2.175, 0.1), (2.175, 0.05), (2.15, 0.05)], 14, |_| c(ALLOY));
+    body.append(plate.turned(Quat::from_rotation_z(PI / 2.0)).moved(v(HUB.x, 0.0, HUB.z)));
+    // The beacon on the cowling, an aerial behind it.
+    let top = |z: f32| cowl.point(z, PI / 2.0, 0.0).y;
+    let beacon = v(0.0, top(0.75) + 0.01, 0.75);
+    body.tube(beacon - Vec3::Y * 0.03, beacon, (0.03, 0.034), 10, c(DARK));
+    dome(&mut m.part(Role::Lamp(Lamp::Beacon), beacon)[LAMPS], beacon, 0.032, Vec3::Y, srgb(240, 40, 30));
+    let foot = top(1.15);
+    prism(body, &[v(-0.004, foot - 0.02, 1.08), v(-0.004, foot - 0.02, 1.2), v(-0.004, foot + 0.12, 1.25), v(-0.004, foot + 0.12, 1.21)], Vec3::X * 0.008, c(DARK));
+    // The filler, behind the left door.
+    let t = pod.round_to_y(0.58, 1.12, -1.0, 0.0);
+    let (at, out) = (pod.point(0.58, t, 0.0), pod.normal(0.58, t));
+    body.tube(at - out * 0.01, at + out * 0.008, (0.045, 0.045), 12, c(METAL));
+    body.tube(at + out * 0.006, at + out * 0.014, (0.02, 0.02), 6, c(DARK));
+}
+
+/// The helicopter's tail: the boom, narrowing to a cone with the tail light
+/// on its end; the stabiliser across it, an end plate on each tip with a
+/// light on it (red on the left, green on the right); the fin over its
+/// end and the one under it, the stinger off that guarding the tail
+/// rotor; the tail rotor's gearbox on the right of the fin.
+fn heli_tail(m: &mut Model, body: &mut Shape, paint: &mut Shape) {
+    let v = Vec3::new;
+    let w = Color::WHITE;
+    let [(root, r0), (end, r1)] = BOOM;
+    paint.tube(root, end, (r0, r1), 14, w);
+    let tip = v(0.0, 1.6, 5.45);
+    paint.tube(end, tip, (r1, 0.03), 14, w);
+    lens(&mut m.part(Role::Lamp(Lamp::Tail), tip)[LAMPS], tip, 0.032, 1.0, Color::WHITE);
+    let (y0, y1) = (1.512, 1.54);
+    prism(paint, &[v(-0.62, y1, 4.16), v(0.0, y1, 4.06), v(0.62, y1, 4.16), v(0.62, y1, 4.36), v(-0.62, y1, 4.36)], Vec3::Y * (y0 - y1), w);
+    for (side, color) in [(-1.0f32, srgb(230, 30, 30)), (1.0, srgb(40, 220, 60))] {
+        let x = 0.62 * side;
+        prism(paint, &[v(x, 1.42, 4.12), v(x, 1.42, 4.4), v(x, 1.72, 4.43), v(x, 1.72, 4.22)], Vec3::X * (0.02 * side), w);
+        let light = v(0.64 * side, 1.62, 4.3);
+        dome(&mut m.part(Role::Lamp(Lamp::Tail), light)[LAMPS], light, 0.032, Vec3::X * side, color);
+    }
+    prism(paint, &[v(-0.016, 1.58, 4.66), v(-0.016, 2.3, 5.16), v(-0.016, 2.3, 5.4), v(-0.016, 1.58, 5.36)], Vec3::X * 0.032, w);
+    prism(paint, &[v(-0.013, 1.62, 4.98), v(-0.013, 1.62, 5.36), v(-0.013, 1.16, 5.38), v(-0.013, 1.16, 5.26)], Vec3::X * 0.026, w);
+    body.tube(v(0.0, 1.2, 5.3), v(0.0, 1.06, 5.6), (0.016, 0.014), 6, c(SKID));
+    body.ball(v(0.0, 1.06, 5.6), Vec3::splat(0.02), 1, c(SKID));
+    body.cuboid(v(0.044, TAIL_HUB.y, TAIL_HUB.z), v(0.03, 0.055, 0.075), Quat::IDENTITY, c(ALLOY));
+    body.tube(v(0.07, TAIL_HUB.y, TAIL_HUB.z), v(TAIL_HUB.x - 0.015, TAIL_HUB.y, TAIL_HUB.z), (0.016, 0.016), 8, c(METAL));
+}
+
+/// Under the helicopter: the skids, turned up in front, on their shoes;
+/// the cross tubes arching up into the belly, clamped to them, a step on
+/// the front one by each door; the searchlight hung under the nose, the
+/// pitot tube out of it; the beacon under the belly.
+fn heli_under(m: &mut Model, body: &mut Shape, pod: &Pod) {
+    let v = Vec3::new;
+    let skid = c(SKID);
+    for side in [-1.0f32, 1.0] {
+        let x = 0.85 * side;
+        let line = [v(x, 0.29, -2.02), v(x, 0.2, -1.93), v(x, 0.09, -1.76), v(x, 0.045, -1.55), v(x, 0.045, 1.2), v(x, 0.062, 1.36), v(x, 0.09, 1.43)];
+        sweep(body, &smooth(&line, 4), 0.038, 8, skid);
+        for (z0, z1) in [(-1.4f32, -0.6f32), (0.2, 1.0)] {
+            slab(body, (x - 0.018, x + 0.018), (0.004, 0.016), (z0, z1), c(METAL));
+        }
+    }
+    for (z, middle) in [(-0.9f32, 0.42f32), (0.65, 0.48)] {
+        let half = [v(0.85, 0.06, z), v(0.84, 0.2, z), v(0.77, 0.33, z), v(0.62, middle - 0.05, z), v(0.35, middle - 0.01, z), v(0.0, middle, z)];
+        let mut line: Vec<Vec3> = half.iter().map(|p| v(-p.x, p.y, p.z)).collect();
+        line.extend(half.iter().rev().skip(1));
+        sweep(body, &smooth(&line, 4), 0.033, 8, skid);
+        for x in [-0.85f32, 0.85] {
+            body.tube(v(x, 0.05, z - 0.075), v(x, 0.05, z + 0.075), (0.05, 0.05), 10, c(ALLOY));
+        }
+    }
+    for side in [-1.0f32, 1.0] {
+        slab(body, span(0.69 * side, 0.83 * side), (0.3, 0.312), (-0.9, -0.74), c(METAL));
+        body.tube(v(0.76 * side, 0.3, -0.76), v(0.77 * side, 0.27, -0.88), (0.008, 0.008), 5, c(METAL));
+    }
+    // The searchlight: in a yoke off a post under the nose, looking ahead
+    // and down.
+    let (light, down) = SEARCHLIGHT;
+    let aim = Quat::from_rotation_x(-down) * Vec3::NEG_Z;
+    let bottom = pod.point(light.z, -PI / 2.0, 0.0).y;
+    body.tube(v(0.0, bottom + 0.03, light.z), v(0.0, light.y + 0.06, light.z), (0.02, 0.02), 8, c(DARK));
+    body.tube(v(-0.088, light.y + 0.06, light.z), v(0.088, light.y + 0.06, light.z), (0.012, 0.012), 6, c(DARK));
+    for x in [-0.088f32, 0.088] {
+        body.tube(v(x, light.y + 0.066, light.z), v(x, light.y, light.z), (0.011, 0.011), 8, c(DARK));
+    }
+    body.tube(v(-0.092, light.y, light.z), v(0.092, light.y, light.z), (0.009, 0.009), 6, c(METAL));
+    let mut lamp = Shape::default();
+    lathe(&mut lamp, Vec3::ZERO, &[(-0.07, 0.0), (-0.07, 0.04), (-0.04, 0.065), (0.06, 0.068), (0.072, 0.074), (0.072, 0.06), (0.06, 0.06), (0.06, 0.0)], 16, |k| c(if k >= 3 { CHROME } else { DARK }));
+    body.append(lamp.turned(Quat::from_rotation_arc(Vec3::X, aim)).moved(light));
+    dome(&mut m.part(Role::Lamp(Lamp::Head(0)), light)[LAMPS], light + aim * 0.06, 0.06, aim, Color::WHITE);
+    // The pitot tube, out of the chin.
+    let nose = v(0.0, 0.545, -1.88);
+    body.tube(nose, nose + Vec3::NEG_Z * 0.1, (0.014, 0.01), 6, c(METAL));
+    body.tube(nose + Vec3::NEG_Z * 0.1, nose + Vec3::NEG_Z * 0.17, (0.006, 0.006), 6, c(METAL));
+    // The beacon under the belly.
+    let beacon = v(0.0, pod.point(0.15, -PI / 2.0, 0.0).y - 0.01, 0.15);
+    body.tube(beacon + Vec3::Y * 0.03, beacon, (0.034, 0.03), 10, c(DARK));
+    dome(&mut m.part(Role::Lamp(Lamp::Beacon), beacon)[LAMPS], beacon, 0.032, Vec3::NEG_Y, srgb(240, 40, 30));
+}
+
+/// The helicopter's rotors: the main one's hub (turning about y; its
+/// grips, their hinges and pitch horns, the links down to the swashplate's
+/// turning half); one of its blades (from its hinge out along x, its
+/// leading edge ahead of it as it turns, -z; a doubler at its root, its
+/// tip striped); and the tail rotor (turning about x: its hub, two
+/// blades striped red and white at their tips).
+fn rotors() -> (Shape, Shape, Shape) {
+    let v = Vec3::new;
+    let mut hub = Shape::default();
+    let mut boss = Shape::default();
+    lathe(&mut boss, Vec3::ZERO, &[(-0.05, 0.0), (-0.05, 0.08), (-0.03, 0.11), (0.03, 0.11), (0.045, 0.08), (0.06, 0.05), (0.085, 0.0)], 14, |_| c(ALLOY));
+    lathe(&mut boss, Vec3::ZERO, &[(-0.235, 0.055), (-0.235, 0.11), (-0.205, 0.11), (-0.205, 0.055), (-0.235, 0.055)], 14, |_| c(METAL));
+    hub.append(boss.turned(Quat::from_rotation_z(PI / 2.0)));
+    for k in 0..BLADES {
+        let turn = Quat::from_rotation_y(TAU * k as f32 / BLADES as f32);
+        let (out, ahead) = (turn * Vec3::X, turn * Vec3::NEG_Z);
+        hub.tube(out * 0.09, out * BLADE_ROOT, (0.032, 0.028), 8, c(ALLOY));
+        hub.tube(out * BLADE_ROOT + ahead * 0.035, out * BLADE_ROOT - ahead * 0.035, (0.02, 0.02), 8, c(METAL));
+        let horn = out * 0.17 + ahead * 0.075 - Vec3::Y * 0.02;
+        hub.tube(out * 0.17, horn, (0.012, 0.01), 6, c(ALLOY));
+        hub.ball(horn, Vec3::splat(0.014), 1, c(METAL));
+        let foot = turn * v(0.08, -0.215, -0.06);
+        hub.tube(horn - Vec3::Y * 0.01, foot, (0.008, 0.008), 6, c(METAL));
+    }
+    // A blade: its section an aerofoil, its root in a cuff, a doubler over
+    // that; a white stripe short of its tip.
+    let long = ROTOR - BLADE_ROOT;
+    let section = [(-0.06, 0.0), (-0.045, 0.009), (-0.01, 0.013), (0.06, 0.008), (0.14, 0.0), (0.06, -0.005), (-0.01, -0.008), (-0.045, -0.007)];
+    let mut blade = Shape::default();
+    let cut = |x: f32, scale: Vec2| section.map(|(z, y)| v(x, y * scale.y, z * scale.x)).to_vec();
+    blade.tube(v(-0.035, 0.0, 0.0), v(0.2, 0.0, 0.0), (0.03, 0.026), 8, c(METAL));
+    prism(&mut blade, &cut(0.12, Vec2::new(1.06, 1.6)), Vec3::X * 0.42, c((60, 60, 64)));
+    for (x0, x1, color) in [(0.16, long - 0.3, DARK), (long - 0.3, long - 0.16, (228, 228, 220)), (long - 0.16, long, DARK)] {
+        prism(&mut blade, &cut(x0, Vec2::ONE), Vec3::X * (x1 - x0), c(color));
+    }
+    // The tail rotor: its hub, a cap on it; the blades pitched a little.
     let mut tail = Shape::default();
-    for k in 0..2 {
-        // A hair apart, so their sides aren't drawn in one place.
-        tail.cuboid(Vec3::X * (0.01 * k as f32), Vec3::new(0.02, 0.6, 0.06), Quat::from_rotation_x(k as f32 * PI / 2.0), c(DARK));
+    tail.tube(v(-0.02, 0.0, 0.0), v(0.045, 0.0, 0.0), (0.035, 0.035), 10, c(ALLOY));
+    tail.tube(v(0.045, 0.0, 0.0), v(0.08, 0.0, 0.0), (0.028, 0.006), 10, c(ALLOY));
+    let section = [(0.03, 0.0), (0.02, 0.006), (-0.01, 0.007), (-0.06, 0.0), (-0.01, -0.005), (0.02, -0.005)];
+    let pitch = Quat::from_rotation_y(0.15);
+    let mut one = Shape::default();
+    for (y0, y1, color) in [(0.03, 0.42, DARK), (0.42, 0.48, (228, 228, 220)), (0.48, 0.54, (200, 30, 30)), (0.54, 0.62, (228, 228, 220))] {
+        let outline: Vec<Vec3> = section.iter().map(|&(z, x)| pitch * v(x, y0, z) + v(0.01, 0.0, 0.0)).collect();
+        prism(&mut one, &outline, Vec3::Y * (y1 - y0), c(color));
     }
-    (main, tail)
+    tail.append(one.clone());
+    tail.append(one.turned(Quat::from_rotation_x(PI)));
+    (hub, blade, tail)
 }
 
 #[cfg(test)]
@@ -6930,6 +7647,7 @@ mod tests {
             driven: false,
             wheels: Vec::new(),
             rotors: None,
+            blades: Vec::new(),
             lights: Vec::new(),
             struck: Vec::new(),
             dust: 0.0,
@@ -8058,6 +8776,98 @@ mod tests {
         }
         // Its stand's foot is flat on the ground as it leans on it.
         assert!((Quat::from_rotation_z(STAND_LEAN) * STAND.1).y.abs() < 0.002);
+    }
+
+    #[test]
+    fn the_helicopter_has_its_lamps_its_dials_on_its_panel_and_its_rotors_clear_of_it() {
+        use Lamp::*;
+        let parts = helicopter();
+        let count = |lamp: Lamp| parts.iter().filter(|p| p.role == Role::Lamp(lamp)).count();
+        // The searchlight; the lights on the stabiliser's tips and the
+        // tail, and the lights' tell-tale; the dials (and the map's screen
+        // and the radios' windows); the engine's warning; a beacon on top
+        // and one under.
+        let lamps = [Head(0), Tail, Brake, Reverse, Turn(-1.0), Turn(1.0), Dash, Handbrake, Warning, Cabin, Beacon];
+        assert_eq!(lamps.map(count), [1, 4, 0, 0, 0, 0, 1, 0, 1, 0, 2]);
+        for p in &parts {
+            let lamp = matches!(p.role, Role::Lamp(_));
+            assert!(!lamp || (p.layers[BODY].is_empty() && p.layers[PAINT].is_empty()), "{:?}", p.role);
+            assert_eq!(lamp, !p.layers[LAMPS].is_empty(), "{:?}", p.role);
+        }
+        // Unlit, all but the tell-tales show their lenses.
+        let big = |p: &&Part| p.layers[LAMPS].bounds().is_some_and(|(_, half)| half.max_element() > SPECK);
+        assert_eq!(parts.iter().filter(|p| matches!(p.role, Role::Lamp(_))).filter(big).count(), 7);
+        // The dials are on the panel's face, looking at the pilot's eyes.
+        let s = &HELICOPTER;
+        let out = dial_face(Kind::Helicopter) * Vec3::Z;
+        for &(at, _, _) in DIALS[Kind::Helicopter as usize] {
+            assert!((at - PANEL).dot(out).abs() < 1e-4, "{at}");
+            assert!(out.dot((s.eye - at).normalize()) > 0.8, "{at}");
+        }
+        // Nothing of it is in the main rotor's way, even with its blades
+        // drooping at rest (their tips lowest), nor in the tail rotor's
+        // (however it's turned); and the two never meet.
+        let (_, _, tail) = rotors();
+        let tail: Vec<Vec3> = tail.triangles().into_iter().flatten().filter(|p| Vec2::new(p.y, p.z).length() > 0.05).collect();
+        let (lo, hi) = tail.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
+        let reach = tail.iter().map(|p| Vec2::new(p.y, p.z).length()).fold(0.0, f32::max);
+        assert!(Vec2::new(TAIL_HUB.x - HUB.x, TAIL_HUB.z - reach - HUB.z).length() > ROTOR);
+        for part in &parts {
+            for p in part.layers.iter().flat_map(|l| l.triangles()).flatten() {
+                let out = Vec2::new(p.x - HUB.x, p.z - HUB.z).length();
+                let under = HUB.y + (out - BLADE_ROOT) * DROOP.tan() - 0.04;
+                assert!(out < BLADE_ROOT + 0.1 || out > ROTOR || p.y < under, "{:?} at {p} is in the blades' way", part.role);
+                let q = p - TAIL_HUB;
+                let round = Vec2::new(q.y, q.z).length();
+                assert!(round < 0.05 || round > reach + 0.01 || q.x < lo - 0.01 || q.x > hi + 0.01, "{:?} at {p} is in the tail rotor's way", part.role);
+            }
+        }
+        // The blades droop parked, and cone up spun up, the more as the
+        // collective lifts.
+        let mut v = Vehicle::new(Kind::Helicopter, Vec3::ZERO, Quat::IDENTITY);
+        assert!(v.flap() < -0.03);
+        v.rotor = 1.0;
+        let level = v.flap();
+        v.cab.collective = 1.0;
+        assert!(level > 0.02 && v.flap() > level, "{level}, {}", v.flap());
+        let tip = |v: &Vehicle| v.blade(1).transform_point(Vec3::X * (ROTOR - BLADE_ROOT));
+        assert!(tip(&v).y > 0.1 && Vec2::new(tip(&v).x, tip(&v).z).length() > ROTOR - 0.01, "{}", tip(&v));
+    }
+
+    #[test]
+    fn the_helicopters_beacons_flash_while_it_runs_and_its_blades_follow_its_rotor() {
+        use Lamp::*;
+        let (mut w, e) = by_a(Kind::Helicopter, -1.8, -0.2, Vec::new());
+        let lit = |w: &World| w.get::<Ride>(e).unwrap().lit(Beacon);
+        let tip = |w: &World| {
+            let ride = w.get::<Ride>(e).unwrap();
+            (w.get::<Transform>(ride.blades[0]).unwrap().rotation * Vec3::X).y
+        };
+        frame(&mut w, &[]);
+        assert!(lit(&w) == [false, false] && tip(&w) < -0.03, "{}", tip(&w));
+        frame(&mut w, &[KeyCode::KeyE]);
+        until_done(&mut w, &[]);
+        // In it: both flash together, about once a second, briefly; with its
+        // lights switched off too.
+        let (mut on, mut flashes, mut was) = (0, 0, false);
+        for k in 0..240 {
+            frame(&mut w, if k == 120 { &[KeyCode::KeyO] } else { &[] });
+            let now = lit(&w);
+            assert_eq!(now[0], now[1]);
+            flashes += (now[0] && !was) as usize;
+            (on, was) = (on + now[0] as usize, now[0]);
+        }
+        assert!((4..=5).contains(&flashes) && (25..70).contains(&on), "{flashes} flashes, lit {on} frames");
+        assert!(!w.get::<Ride>(e).unwrap().lamps);
+        // Spun up (as it would be by now, flying), the blades rise.
+        w.get_mut::<Ride>(e).unwrap().v.rotor = 1.0;
+        frame(&mut w, &[]);
+        assert!(tip(&w) > 0.02, "{}", tip(&w));
+        // Out of it, they're dark.
+        frame(&mut w, &[KeyCode::KeyE]);
+        until_done(&mut w, &[]);
+        frame(&mut w, &[]);
+        assert_eq!(lit(&w), [false, false]);
     }
 
     /// The models' assets, none of them made into meshes (each wreck in

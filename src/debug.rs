@@ -142,9 +142,9 @@
 //!   `screenshot N:` ends with the files written. (Of a vehicle driven it
 //!   has `lamps`, a letter for each that's on: L its lights, B braking, R
 //!   reversing, < or > an indicator lit just now, D its dashboard, H the
-//!   handbrake's light, W the engine's warning, C the light in its roof;
-//!   and near one, `lid`: the bonnet or boot E would open, and whether
-//!   it's open.)
+//!   handbrake's light, W the engine's warning, C the light in its roof,
+//!   A the helicopter's beacons, flashing; and near one, `lid`: the bonnet
+//!   or boot E would open, and whether it's open.)
 
 use std::collections::{HashMap, HashSet};
 

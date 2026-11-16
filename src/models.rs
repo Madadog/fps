@@ -447,6 +447,13 @@ impl Shape {
         self
     }
 
+    /// The same, all in `color`.
+    pub(crate) fn coloured(mut self, color: Color) -> Shape {
+        let rgba = color.to_linear().to_f32_array();
+        self.0.colors.fill(rgba);
+        self
+    }
+
     /// Nothing to it.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.indices.is_empty()
