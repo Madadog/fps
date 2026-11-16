@@ -172,13 +172,14 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) 
                     let gear = if d.gear < 0 { "R".to_string() } else { d.gear.to_string() };
                     let bar: String = (0..10).map(|k| if (k as f32 + 0.5) / 10.0 < d.rev { '■' } else { '·' }).collect();
                     let gears = if manual { " · Z/X gear down / up" } else { "" };
-                    let help = format!("W/S throttle / brake, reverse · {steer}{gears} · Space handbrake · Shift faster · J horn · O lights · E get out");
+                    let brake = if kind == vehicles::Kind::Motorcycle { "back brake" } else { "handbrake" };
+                    let help = format!("W/S throttle / brake, reverse · {steer}{gears} · Space {brake} · Shift faster · J horn · O lights · E {}", kind.get().1);
                     (format!("{speed}   {gear}  {bar}"), help)
                 }
             }
         }
         (None, Some(kind)) if d.overturned => (format!("E  turn the {} back over", kind.name().to_lowercase()), String::new()),
-        (None, Some(kind)) if d.door => (format!("E  get in the {}", kind.name().to_lowercase()), String::new()),
+        (None, Some(kind)) if d.door => (format!("E  {} the {}", kind.get().0, kind.name().to_lowercase()), String::new()),
         // (Not over its nose or its tail: there, its bonnet or its boot.)
         (None, Some(kind)) => match d.lid {
             Some((lid, open)) => (format!("E  {} the {lid}", if open { "shut" } else { "open" }), format!("Get in the {} by its side", kind.name().to_lowercase())),
