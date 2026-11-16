@@ -2279,7 +2279,8 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             note(
                 ui,
                 "Blocks in the sky, from the lowest (the start) to the highest (the goal). Steps up to 0.3 m are walked \
-                 up, higher ones jumped. Off the edge is a fall back to the last block stood on.",
+                 up, higher ones jumped, up to 1.1 m; higher than that, it's a climb for the grapple, a blink or a rocket. \
+                 Off the edge is a fall back to the last block stood on.",
             );
             ui.end_row();
         }

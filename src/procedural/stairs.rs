@@ -17,7 +17,9 @@
 //! lowest block, the goal on the highest. The nav graph has a node on each
 //! block's top: plain edges to a neighbour that can be walked up to, jump
 //! edges to one that can be jumped up to, and one-way drops down to one
-//! within the safe drop.
+//! within the safe drop. Steps higher than a jump are built all the same,
+//! but leave no way up on foot (it's a climb for the grapple, a blink or a
+//! rocket), and the details say so.
 
 use bevy::color::LinearRgba;
 use bevy::math::{Vec2, Vec3};
@@ -92,9 +94,10 @@ impl Default for StairSettings {
 }
 
 /// The most triangles it's built of: past that, fewer blocks across.
-pub const BUDGET: usize = 600_000;
+pub const BUDGET: usize = 1_000_000;
 /// Steps no higher than this are walked up (as the body steps up); up to
-/// this, jumped (a jump goes 1.2 m).
+/// this, jumped (a jump goes 1.2 m). Higher, there's no way up them on
+/// foot.
 const WALK: f32 = 0.3;
 const HOP: f32 = 1.1;
 /// Room over the spiral's blocks under the turn above.
@@ -125,9 +128,10 @@ struct Layout {
     core: Option<(Vec<Vec2>, f32, f32)>,
 }
 
-/// Q*bert's colours: tops blue, sides facing x sand, facing z slate.
+/// Its colours: tops a pale slate blue, sides facing x a deep blue, facing
+/// z between.
 fn colours() -> (LinearRgba, LinearRgba, LinearRgba) {
-    (srgb(0.33, 0.47, 0.86), srgb(0.92, 0.78, 0.52), srgb(0.42, 0.45, 0.55))
+    (srgb(0.4, 0.4, 0.6), srgb(0.25, 0.25, 0.45), srgb(0.3, 0.3, 0.5))
 }
 
 /// A block's outline about `c`, `w` across: a square (along x and z), a
@@ -424,24 +428,29 @@ fn count(l: &Layout, step: f32) -> usize {
 }
 
 pub fn generate(s: &StairSettings, seed: u64) -> Result<World, String> {
-    let s = StairSettings { width: s.width.clamp(0.1, 100.0), step: s.step.clamp(0.05, 50.0), across: s.across.clamp(2, 200), ..s.clone() };
-    if s.step > HOP {
-        return Err(format!("Steps {:.1} m high can't be jumped up (a jump goes 1.2 m): make them lower", s.step));
-    }
+    let s = StairSettings { width: s.width.clamp(0.1, 100.0), step: s.step.clamp(0.05, 100.0), across: s.across.clamp(2, 2000), ..s.clone() };
     let lay = |n: usize| match s.pattern {
         StairPattern::Spiral | StairPattern::Zigzag => flight(&s, n),
         _ => stacks(&s, n, seed),
     };
-    // As many across as fit the budget (the most that do, found by halves).
-    let mut n = s.across as usize;
-    if count(&lay(n), s.step) > BUDGET {
-        let (mut fits, mut over) = (2, n);
-        while over - fits > 1 {
-            let mid = (fits + over) / 2;
-            if count(&lay(mid), s.step) <= BUDGET { fits = mid } else { over = mid }
-        }
-        n = fits;
+    // As many across as fit the budget: doubling up from a few till it's
+    // too many (so as never to lay out many more than fit: thousands across
+    // would be millions of blocks), then the most that do, found by halves.
+    let want = s.across as usize;
+    let fits = |n: usize| count(&lay(n), s.step) <= BUDGET;
+    let (mut fit, mut over) = (2, 2);
+    while over < want && fits(over) {
+        (fit, over) = (over, (over * 2).min(want));
     }
+    let n = if over == want && fits(want) {
+        want
+    } else {
+        while over - fit > 1 {
+            let mid = (fit + over) / 2;
+            if fits(mid) { fit = mid } else { over = mid }
+        }
+        fit
+    };
     let layout = lay(n);
     let mut b = Builder::default();
     build(&mut b, &layout, s.step);
@@ -457,21 +466,29 @@ pub fn generate(s: &StairSettings, seed: u64) -> Result<World, String> {
         let (dist, _) = nav.dijkstra(from);
         (0..tops.len()).filter(|k| tops[*k] >= highest - 1e-3).max_by(|a, b| dist[*a].total_cmp(&dist[*b]).then(b.cmp(a))).unwrap_or(0)
     });
+    // (Those it can get up from on foot: a way leads up from a low block,
+    // but drops don't lead back. With steps higher than a jump, none: then
+    // the lowest furthest from the goal.)
+    let up = climbs_to(&nav, goal as u32);
     let start = layout.start.unwrap_or_else(|| {
         let (dist, _) = nav.dijkstra(goal as u32);
-        // (Those it can get up from: a way leads up from a low block, but
-        // drops don't lead back.)
-        let up = |k: usize| !nav.path(k as u32, goal as u32).is_empty();
-        (0..tops.len()).filter(|k| tops[*k] <= lowest + 1e-3 && up(*k)).max_by(|a, b| dist[*a].total_cmp(&dist[*b]).then(b.cmp(a))).unwrap_or(0)
+        let far = |k: usize| (up[k], if up[k] { dist[k] } else { nav.nodes[k].distance(nav.nodes[goal]) });
+        let lows = (0..tops.len()).filter(|k| tops[*k] <= lowest + 1e-3);
+        lows.max_by(|a, b| {
+            let ((ua, da), (ub, db)) = (far(*a), far(*b));
+            ua.cmp(&ub).then(da.total_cmp(&db)).then(b.cmp(a))
+        })
+        .unwrap_or(0)
     });
-    if start == goal || nav.path(start as u32, goal as u32).is_empty() {
+    if start == goal {
         return Err("No way up these blocks: try more across".into());
     }
+    let afoot = if up[start] { "" } else { " · no way up on foot: steps higher than a jump" };
     let count = layout.blocks.len();
     let summary = plural(count, "block", "blocks");
     let shrunk = if n < s.across as usize { format!(" (cut from {} to fit)", s.across) } else { String::new() };
     let details = format!(
-        "{} · {}, {} across{shrunk} · {:.1} m {} blocks, {:.2} m steps · {:.0} m from bottom to top",
+        "{} · {}, {} across{shrunk} · {:.1} m {} blocks, {:.2} m steps · {:.0} m from bottom to top{afoot}",
         plural(count, "block", "blocks"),
         s.pattern.name(),
         n,
@@ -483,6 +500,29 @@ pub fn generate(s: &StairSettings, seed: u64) -> Result<World, String> {
     let mut w = finish(b, nav, start as u32, Some(goal as u32), summary, details);
     w.park = false;
     Ok(w)
+}
+
+/// Which of `nav`'s nodes there's a way to `to` from (along its edges,
+/// drops only down them).
+fn climbs_to(nav: &NavGraph, to: u32) -> Vec<bool> {
+    let mut back = vec![Vec::new(); nav.nodes.len()];
+    for (from, ways) in nav.adj.iter().enumerate() {
+        for &(_, next) in ways {
+            back[next as usize].push(from as u32);
+        }
+    }
+    let mut reached = vec![false; nav.nodes.len()];
+    reached[to as usize] = true;
+    let mut todo = vec![to];
+    while let Some(k) = todo.pop() {
+        for &from in &back[k as usize] {
+            if !reached[from as usize] {
+                reached[from as usize] = true;
+                todo.push(from);
+            }
+        }
+    }
+    reached
 }
 
 #[cfg(test)]
@@ -510,8 +550,8 @@ mod tests {
         assert!((goal.y - start.y - 6.0).abs() < 1e-4, "{start} {goal}");
         assert_eq!((goal.x, goal.z), (0.0, 0.0));
         assert_eq!((start.x, start.z), (6.0, 6.0));
-        // Its faces: the tops blue, the sides facing x and facing z sand and
-        // slate.
+        // Its faces: the tops pale, the sides facing x and facing z in two
+        // deeper blues.
         let colours: std::collections::HashSet<[u32; 3]> =
             w.meshes[Mat::Plain as usize].colors.iter().map(|c| [c[0], c[1], c[2]].map(|v| (v * 1000.0) as u32)).collect();
         assert!(colours.len() >= 5, "{}", colours.len());
@@ -574,7 +614,20 @@ mod tests {
             let w = generate(&s, 1).unwrap();
             assert!(!w.nav.path(w.start, w.goal).is_empty(), "{width} {step}");
         }
-        // Steps too high to jump: said so.
-        assert!(generate(&StairSettings { step: 2.0, ..StairSettings::default() }, 1).is_err());
+        // Steps too high to jump: still a staircase, from the lowest to the
+        // highest, but with no way up it on foot (and none of its ways
+        // claims a jump that high); the details say so.
+        for step in [2.0, 40.0] {
+            let w = generate(&StairSettings { step, ..StairSettings::default() }, 1).unwrap_or_else(|e| panic!("{step}: {e}"));
+            let ys: Vec<f32> = w.nav.nodes.iter().map(|p| p.y).collect();
+            assert!((ys[w.goal as usize] - ys[w.start as usize] - 6.0 * step).abs() < 1e-3, "{step}: {ys:?}");
+            assert!(w.nav.path(w.start, w.goal).is_empty() && w.details.contains("no way up on foot"), "{step}: {}", w.details);
+            for e in &w.nav.edges {
+                let one_way = !w.nav.adj[e.b as usize].iter().any(|(_, nb)| *nb == e.a);
+                assert!(one_way || (ys[e.a as usize] - ys[e.b as usize]).abs() <= HOP + 1e-3, "{step}");
+            }
+        }
+        let w = generate(&StairSettings::default(), 1).unwrap();
+        assert!(!w.details.contains("on foot"), "{}", w.details);
     }
 }
