@@ -7355,6 +7355,44 @@ mod tests {
     }
 
     #[test]
+    fn killed_lying_limp_it_comes_apart_as_it_would_standing() {
+        // A bomber (its ball bursting in its own blast) and a statue (every
+        // part shattering), killed standing and killed lying limp: as many
+        // pieces either way, thrown as hard, from round where it was; no
+        // ragdoll left.
+        let ground = HALF + RADIUS;
+        for species in [Species::Bomber, Species::Statue] {
+            let torn = [false, true].map(|limp| {
+                let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+                app.world_mut().resource_mut::<EnemySettings>().speed[species as usize] = 0.0;
+                let e = put(&mut app, species, Vec3::new(0.0, ground, 0.0));
+                for _ in 0..60 {
+                    app.update();
+                }
+                if limp {
+                    app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+                    for _ in 0..30 {
+                        app.update();
+                    }
+                    assert!(brain(&app, e).limp, "{species:?} didn't go limp");
+                }
+                let at = brain(&app, e).body.pos;
+                app.world_mut().get_mut::<Creature>(e).unwrap().brain.wound(0, 1000.0, Who::Player);
+                app.update();
+                app.update();
+                assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().count(), 0, "{species:?} limp {limp}: a ragdoll left");
+                let mut q = app.world_mut().query::<(&crate::effects::Debris, &Transform)>();
+                let pieces: Vec<(f32, f32)> = q.iter(app.world()).map(|(d, t)| (d.vel.length(), t.translation.distance(at))).collect();
+                assert!(pieces.iter().all(|p| p.1 < 1.5), "{species:?} limp {limp}: pieces far from {at}: {pieces:?}");
+                (pieces.len(), pieces.iter().map(|p| p.0).sum::<f32>() / pieces.len().max(1) as f32)
+            });
+            let [(standing, fast), (lying, flung)] = torn;
+            assert!(standing > 8 && lying == standing, "{species:?}: {standing} pieces standing, {lying} lying limp");
+            assert!((flung / fast - 1.0).abs() < 0.3, "{species:?}: thrown at {fast} m/s standing, {flung} lying limp");
+        }
+    }
+
+    #[test]
     fn ragdolls_come_apart_as_the_death_rule_says() {
         let ground = HALF + RADIUS;
         let debris = |app: &mut App| app.world_mut().query::<&crate::effects::Debris>().iter(app.world()).count();

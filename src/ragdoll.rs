@@ -44,8 +44,9 @@
 //! Hurt, it flashes as it would standing; a blast or a shot pushes it by
 //! what it does to the creature ([`Ragdolls::shove`]), once, as it would
 //! push it standing. Killed while limp, the ragdoll stays as its corpse, in
-//! its own colours and its eyes shut (or comes apart from where it lies,
-//! if the blow tears it apart: [`crate::enemies::GIBS`]); a limp centipede
+//! its own colours and its eyes shut (or, if the blow tears it apart:
+//! [`crate::enemies::GIBS`], the creature comes apart from where it lies,
+//! as it would standing: [`Ragdolls::tear_out`]); a limp centipede
 //! with a segment shot dead gets up at once where it lies, to come apart as
 //! it would standing. The player goes limp the same way
 //! ([`crate::player::Player::limp`]); dead, the body lies on (the view kept
@@ -302,6 +303,26 @@ impl Ragdolls {
     /// model (`rig`) goes at once, not on into the model's parts as they go.
     pub fn torn(&mut self, commands: &mut Commands, rig: Entity) {
         self.unrise(commands, rig);
+    }
+
+    /// Whoever's lying limp as `owner`, killed by a blow that tears them
+    /// apart: their ragdoll taken out, its pieces and bodies gone; where each
+    /// piece was drawn, by the model's part it stood in for, for the model
+    /// to come apart from there, its own way (see [`follow`]).
+    pub fn tear_out(&mut self, commands: &mut Commands, physics: &mut Physics, owner: Owner) -> Vec<(Entity, GlobalTransform)> {
+        let Some(k) = self.corpses.iter().position(|c| c.owner == Some(owner) && c.rising.is_none()) else { return Vec::new() };
+        let c = self.corpses.remove(k);
+        let mut drawn = Vec::with_capacity(c.pieces.len());
+        for p in &c.pieces {
+            if let (Some(part), Some((pos, rot))) = (p.part, physics.pose(p.body)) {
+                drawn.push((part, GlobalTransform::from(Transform::from_translation(pos).with_rotation(rot).mul_transform(p.offset))));
+            }
+            commands.entity(p.entity).try_despawn();
+        }
+        for &b in &c.bodies {
+            physics.remove(b);
+        }
+        drawn
     }
 
     /// The ragdoll still easing into `rig` (getting up), if there's one,
@@ -668,7 +689,12 @@ pub(crate) fn follow(
                 }
                 // Killed: the corpse (as it looks dead, whatever's posing the
                 // creature made of it meanwhile); or, by a blow that tears it
-                // apart, in pieces from where it lies.
+                // apart, left lying as it is for its model to come apart from
+                // there as it would standing ([`Ragdolls::tear_out`]: a
+                // bomber's ball bursting, a statue shattering); a centipede's
+                // chain (which its model doesn't tear) in pieces from where
+                // it lies.
+                Ok(creature) if creature.brain.gibbed && !c.chain => false,
                 Ok(creature) if creature.brain.gibbed => {
                     tear(&mut commands, physics, &mut gibs, c);
                     return false;

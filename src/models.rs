@@ -2465,9 +2465,12 @@ pub(crate) fn animate_creatures(
     (mut props, mut ragdolls, settings): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, Res<PlayerSettings>),
 ) {
     let Some(assets) = assets else { return };
-    // A part flung off, from where it is now, as fast as `vel` and tumbling.
-    let fling = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, material: Handle<StandardMaterial>, vel: Vec3, spin: Vec3| {
-        let Ok((global, mesh, bounds)) = looks.get(part) else { return };
+    // Where a part's drawn, posed as it is.
+    let posed = |part: Entity| looks.get(part).ok().map(|(global, ..)| *global);
+    // A part flung off, from where it's drawn (`global`), as fast as `vel`
+    // and tumbling.
+    let fling = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, global: GlobalTransform, material: Handle<StandardMaterial>, vel: Vec3, spin: Vec3| {
+        let Ok((_, mesh, bounds)) = looks.get(part) else { return };
         let (scale, rot, at) = global.to_scale_rotation_translation();
         let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |b| (Vec3::from(b.center), Vec3::from(b.half_extents)));
         let middle = at + rot * (centre * scale);
@@ -2479,8 +2482,7 @@ pub(crate) fn animate_creatures(
     };
     // A part broken into `shards` instead, each flung out from its middle
     // (as hard as `hard`), on as fast as `vel`, tumbling.
-    let shatter = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, shards: &Shards, material: Handle<StandardMaterial>, vel: Vec3, hard: f32| {
-        let Ok((global, ..)) = looks.get(part) else { return };
+    let shatter = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, global: GlobalTransform, shards: &Shards, material: Handle<StandardMaterial>, vel: Vec3, hard: f32| {
         let (scale, rot, at) = global.to_scale_rotation_translation();
         let mut seed = part.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut rand = || {
@@ -2501,6 +2503,30 @@ pub(crate) fn animate_creatures(
             effects::tear_off(commands, gibs, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
         }
     };
+    // A creature torn apart: each part flung off from where it's drawn
+    // (`at`: posed, or lying limp where its ragdoll's piece lies), out from
+    // `centre` and up, tumbling, on with how it was going (a bomber's in its
+    // own blast, harder), in its material as it is; for some, its largest
+    // part in pieces (a statue's every part; as many as the pieces kept
+    // allow, the rest whole).
+    let come_apart = |commands: &mut Commands, gibs: &mut Gibs, (rig, b): (&Rig, &Brain), at: &dyn Fn(Entity) -> Option<GlobalTransform>, centre: Vec3, material: &dyn Fn(Entity) -> Option<Handle<StandardMaterial>>| {
+        let hard = if b.species == Species::Bomber { 2.0 } else { 1.0 };
+        let colour = if b.species.tinted() { b.colour } else { 0 };
+        let mut left = gibs.budget(shattering(b.species).iter().map(|(_, n)| n).sum());
+        for (k, (&part, &(out, spin))) in rig.parts.iter().zip(&rig.scatter).enumerate() {
+            let Some(global) = at(part) else { continue };
+            let material = material(part).unwrap_or_else(|| skin(&assets, b));
+            let breaks = shattering(b.species).iter().any(|(at, _)| *at == k);
+            if let Some(shards) = assets.shards.get(&(b.species, colour, k)).filter(|s| breaks && s.len() <= left) {
+                left -= shards.len();
+                shatter(commands, gibs, part, global, shards, material, b.body.vel * 0.5, hard);
+                continue;
+            }
+            let from = (global.translation() - centre).normalize_or_zero();
+            let vel = b.body.vel * 0.5 + (out * 1.4 + from * 1.5) * hard;
+            fling(commands, gibs, part, global, material, vel, spin);
+        }
+    };
     // A centipede that came apart loses the segments it lost: those killed
     // are flung off in pieces (with the models shown), the rest go on as
     // centipedes of their own (with models of their own).
@@ -2519,8 +2545,8 @@ pub(crate) fn animate_creatures(
                     // Its body (or head) in pieces, the rest whole.
                     let kind = if segment.eyes.is_some() { centipede::HEAD } else { centipede::BODY };
                     let mut pieces = vec![(segment.legs[0], skin.clone()), (segment.legs[1], skin.clone())];
-                    match assets.shards.get(&(Species::Centipede, c.brain.colour, kind)) {
-                        Some(shards) => shatter(&mut commands, &mut gibs, segment.body, shards, skin.clone(), Vec3::Y * 0.5, 1.0),
+                    match assets.shards.get(&(Species::Centipede, c.brain.colour, kind)).zip(posed(segment.body)) {
+                        Some((shards, at)) => shatter(&mut commands, &mut gibs, segment.body, at, shards, skin.clone(), Vec3::Y * 0.5, 1.0),
                         None => pieces.push((segment.body, skin.clone())),
                     }
                     pieces.extend(segment.eyes.map(|e| (e, assets.glow.clone())));
@@ -2528,7 +2554,9 @@ pub(crate) fn animate_creatures(
                     for (part, material) in pieces {
                         let vel = Vec3::new(rand() * 2.5, 2.0 + rand().abs() * 2.5, rand() * 2.5);
                         let spin = Vec3::new(rand(), rand(), rand()) * 10.0;
-                        fling(&mut commands, &mut gibs, part, material, vel, spin);
+                        if let Some(at) = posed(part) {
+                            fling(&mut commands, &mut gibs, part, at, material, vel, spin);
+                        }
                     }
                 }
                 commands.entity(segment.root).despawn();
@@ -2601,6 +2629,16 @@ pub(crate) fn animate_creatures(
                     }
                 }
             }
+            // Killed by a blow that tears it apart: it comes apart as it
+            // would standing, from where its ragdoll's pieces lie (the
+            // ragdoll gone).
+            if !b.alive() && b.gibbed && !rig.torn {
+                let drawn = ragdolls.tear_out(&mut commands, &mut props.physics, Owner::Creature(entity));
+                let centre = drawn.iter().map(|(_, g)| g.translation()).sum::<Vec3>() / drawn.len().max(1) as f32;
+                let at = |part: Entity| drawn.iter().find(|(p, _)| *p == part).map(|(_, g)| *g);
+                let material = |part: Entity| parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone()));
+                come_apart(&mut commands, &mut gibs, (&*rig, &*b), &at, centre, &material);
+            }
             rig.torn |= !b.alive();
             continue;
         }
@@ -2642,9 +2680,7 @@ pub(crate) fn animate_creatures(
             Species::Centipede => {}
         }
         if !b.alive() {
-            // Killed: each part flung off from where it was (outwards and up,
-            // tumbling, on with how it was going; a bomber's in its own blast,
-            // harder), the model gone.
+            // Killed: torn apart from where it's posed, the model gone.
             // (Not torn apart by what killed it: limp, as a corpse, if
             // there's room for one.)
             let limp = !rig.torn && !b.gibbed && {
@@ -2662,23 +2698,8 @@ pub(crate) fn animate_creatures(
                 rig.torn = true;
                 ragdolls.torn(&mut commands, rig.root);
                 let centre = b.body.pos + Vec3::Y * (b.species.size() * 0.4 + b.species.lift());
-                let hard = if b.species == Species::Bomber { 2.0 } else { 1.0 };
-                // (Its largest part, for some, in pieces; a statue's all; as
-                // many as the pieces kept allow, the rest whole.)
-                let colour = if b.species.tinted() { b.colour } else { 0 };
-                let mut left = gibs.budget(shattering(b.species).iter().map(|(_, n)| n).sum());
-                for (k, (&part, &(out, spin))) in rig.parts.iter().zip(&rig.scatter).enumerate() {
-                    let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).unwrap_or_else(|| skin(&assets, b));
-                    let breaks = shattering(b.species).iter().any(|(at, _)| *at == k);
-                    if let Some(shards) = assets.shards.get(&(b.species, colour, k)).filter(|s| breaks && s.len() <= left) {
-                        left -= shards.len();
-                        shatter(&mut commands, &mut gibs, part, shards, material, b.body.vel * 0.5, hard);
-                        continue;
-                    }
-                    let from = looks.get(part).map_or(Vec3::ZERO, |(g, ..)| (g.translation() - centre).normalize_or_zero());
-                    let vel = b.body.vel * 0.5 + (out * 1.4 + from * 1.5) * hard;
-                    fling(&mut commands, &mut gibs, part, material, vel, spin);
-                }
+                let material = |part: Entity| parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone()));
+                come_apart(&mut commands, &mut gibs, (&*rig, b), &posed, centre, &material);
             }
             root.scale = Vec3::splat(1e-4);
         }
