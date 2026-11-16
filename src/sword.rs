@@ -132,7 +132,9 @@ pub fn wield(
     mut sfx: ResMut<Sfx>,
     mut creatures: Query<(Entity, &mut Creature)>,
 ) {
-    let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
+    // (The player's own arm: it swings on with the simulation paused, as
+    // the guns shoot and the bow draws; only what's in flight stands still.)
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     let s = &mut *swing;
     s.t += dt;
     let weapon = settings.weapon;
@@ -276,6 +278,49 @@ mod tests {
         }
         assert_eq!((Swing::progress(0.0), Swing::progress(SWING)), (0.0, 1.0));
         assert!(Swing::progress((CUT.0 + CUT.1) * 0.5) > 0.4 && Swing::progress((CUT.0 + CUT.1) * 0.5) < 0.6);
+    }
+
+    #[test]
+    fn a_swing_goes_through_with_the_simulation_paused() {
+        use bevy::ecs::system::RunSystemOnce;
+        // The simulation paused (K), the player still goes about: a click
+        // swings the sword all the way across and back to rest (it used to
+        // start, with its whoosh, and hang there, again at every click).
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+        w.insert_resource(mouse);
+        w.insert_resource(GameState { menu_open: false, frozen: true, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Sword, ..default() });
+        w.insert_resource(Player::default());
+        let mut combat = Combat::default();
+        combat.armed = true;
+        w.insert_resource(combat);
+        w.insert_resource(Swing::default());
+        w.insert_resource(CollisionWorld::new(Vec::new(), 2.0));
+        w.insert_resource(Props::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(Sfx::default());
+        w.run_system_once(wield).unwrap();
+        assert!(w.resource::<Swing>().swinging() && w.resource::<Swing>().t < 0.02);
+        w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+        let (mut across, mut frames) = (0.0f32, 0);
+        while w.resource::<Swing>().swinging() {
+            w.run_system_once(wield).unwrap();
+            across = across.max(Swing::progress(w.resource::<Swing>().t));
+            frames += 1;
+            assert!(frames < 60, "the swing never ends");
+        }
+        assert!(across > 0.99 && (frames as f32 / 60.0 - SWING).abs() < 0.05, "across {across} in {frames} frames");
+        // With the menu up, it waits.
+        let mut swing = w.resource_mut::<Swing>();
+        swing.t = 0.1;
+        w.resource_mut::<GameState>().menu_open = true;
+        w.run_system_once(wield).unwrap();
+        assert_eq!(w.resource::<Swing>().t, 0.1);
     }
 
     #[test]
