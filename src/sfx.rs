@@ -142,6 +142,7 @@ sounds! {
     GearChange = "gear_change" @ 0.35,
     Door = "door" @ 0.5,
     Horn = "horn" @ 0.7,
+    Indicator = "indicator" @ 0.3,
     // Going on and on.
     Engine = "engine" @ 0.5,
     Skid = "skid" @ 0.4,
@@ -375,12 +376,14 @@ enum Loop {
 struct Steps {
     walked: f32,
     left: bool,
-    /// Last frame: in the air, in the water, dashing, in what gear.
+    /// Last frame: in the air, in the water, dashing, in what gear, which
+    /// way the indicators were lit (0: they weren't).
     air: bool,
     wet: bool,
     dashing: bool,
     gear: i8,
     seated: bool,
+    flash: f32,
 }
 
 pub struct SfxPlugin;
@@ -465,7 +468,8 @@ fn start(
 
 /// The player's own noises, from how they move: footsteps (quicker running),
 /// jumping and landing (harder from higher), dashing, splashing into water;
-/// and in a vehicle, its door and its gears.
+/// and in a vehicle, its door, its gears, and its indicators' relay ticking
+/// as they flash (higher as they light, lower as they go out).
 fn footsteps(
     time: Res<Time>,
     game: Res<GameState>,
@@ -488,10 +492,15 @@ fn footsteps(
             sfx.cue(Sound::GearChange, None, 1.0, if driving.gear > steps.gear { 1.0 } else { 0.85 });
         }
         steps.gear = driving.gear;
+        let flash = driving.signals.flash;
+        if flash != steps.flash {
+            sfx.cue(Sound::Indicator, None, 1.0, if flash != 0.0 { 1.0 } else { 0.8 });
+        }
+        steps.flash = flash;
         (steps.air, steps.walked) = (false, 0.0);
         return;
     }
-    steps.gear = 1;
+    (steps.gear, steps.flash) = (1, 0.0);
     let walking = p.mode == MoveMode::Walk;
     let held = p.grounded || p.hover.is_some();
     let air = walking && !held && !p.swimming && p.sling.is_none();
@@ -676,6 +685,38 @@ mod tests {
         let pcm = app.world().resource::<Assets<Pcm>>().get(&handle).unwrap();
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/sfx");
         assert_eq!(pcm.0, decode(std::fs::read(dir.join("step.ogg")).unwrap()).0);
+    }
+
+    #[test]
+    fn the_indicators_relay_ticks_as_they_flash_while_driving() {
+        use crate::vehicles::{Kind, Vehicle};
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(Time::<()>::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        let mut player = Player::default();
+        player.seat = Some(Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat());
+        w.insert_resource(player);
+        w.insert_resource(Driving::default());
+        w.insert_resource(Steps::default());
+        // A frame with the indicators lit this way (0: not): whether it
+        // ticked, and how high.
+        let frame = |w: &mut World, flash: f32| {
+            w.insert_resource(Sfx::default());
+            w.resource_mut::<Driving>().signals.flash = flash;
+            w.run_system_once(footsteps).unwrap();
+            w.resource::<Sfx>().cues.iter().find(|c| c.clip == Sound::Indicator as usize).map(|c| c.speed)
+        };
+        assert_eq!(frame(&mut w, 0.0), None);
+        // Lit: a tick; still lit, nothing more; out: a lower tock.
+        assert_eq!(frame(&mut w, -1.0), Some(1.0));
+        assert_eq!(frame(&mut w, -1.0), None);
+        assert_eq!(frame(&mut w, 0.0), Some(0.8));
+        assert_eq!(frame(&mut w, 1.0), Some(1.0));
+        // Not heard once out of it.
+        w.resource_mut::<Player>().seat = None;
+        assert_eq!(frame(&mut w, 0.0), None);
+        assert_eq!(frame(&mut w, 1.0), None);
     }
 
     #[test]

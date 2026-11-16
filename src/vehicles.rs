@@ -77,20 +77,21 @@
 //! has the rest of a car's: brake lamps (and a high one in the rear
 //! window) lit while it brakes, reversing lamps while it backs up,
 //! indicators that flash by themselves while the steering's held over at
-//! low speed, a dashboard that lights up with someone in it (its dials,
-//! its screen, and tell-tales for the lights, the indicators, the
-//! handbrake and a beaten engine), and a light in the roof that's on while
-//! a door's open. J sounds the horn of anything on wheels: wildlife in
+//! low speed (their relay ticking for the driver), a dashboard that lights
+//! up with someone in it (its dials, its screen, and tell-tales for the
+//! lights, the indicators, the handbrake and a beaten engine), and a light
+//! in the roof that's on while a door's open. J sounds the horn of anything on wheels: wildlife in
 //! earshot takes fright. The sedan's exhaust puffs as it ticks over and
 //! pulls away, and the aerial on its roof whips as it speeds up and slows.
 //!
 //! Their models are built in parts, each turning about its own pivot: the
 //! shell in three zones along it (front, cabin, back; the helicopter's
 //! nose, cabin and tail), the doors (hinged at their front edges, the
-//! windows on them, trimmed inside; the sedan's mirrors on its front ones),
-//! the bonnet (an engine under it) and the boot lid (a floor under it; the
-//! jeep's tailgate, with the spare), each pane of glass, each lamp, a rim
-//! on each wheel, and the controls.
+//! windows on them, trimmed inside; the sedan's windows framed, with a
+//! rubber seal, and its mirrors on its front doors), the bonnet (an engine
+//! under it) and the boot lid (a floor under it; the jeep's tailgate, with
+//! the spare), each pane of glass, each lamp, a rim on each wheel, and the
+//! controls.
 
 use std::f32::consts::{PI, TAU};
 
@@ -4092,6 +4093,90 @@ const TAIL_RED: (u8, u8, u8) = (176, 24, 24);
 const BRAKE_RED: (u8, u8, u8) = (255, 52, 40);
 const DIAL: (u8, u8, u8) = (210, 236, 255);
 
+/// The sedan's side glass on side `side`: where its point `z` along and
+/// `y` up is (it leans in as it rises), and which way it faces out.
+fn side_glass(side: f32, z: f32, y: f32) -> Vec3 {
+    Vec3::new(side * (0.785 - 0.0314 * (y - 1.0) / 0.72), y, z)
+}
+
+fn side_glass_out(side: f32) -> Vec3 {
+    Vec3::new(side, 0.0314 / 0.72, 0.0).normalize()
+}
+
+/// The outline of the glass in the sedan's door `k` (0 the front), round it
+/// from where it comes up out of the door at the front to where it goes
+/// back in, as (along, up): the front door's leaning back along the
+/// windscreen's pillar.
+fn sedan_door_glass(k: usize) -> [Vec2; 4] {
+    let (z0, z1, _) = SEDAN_DOORS[k];
+    let front = if k == 0 { Vec2::new(-0.58, 1.72) } else { Vec2::new(z0, 1.72) };
+    [Vec2::new(z0, 1.0), front, Vec2::new(z1, 1.72), Vec2::new(z1, 1.0)]
+}
+
+/// A frame round a window, inside its edges: the band from `from` to `to`
+/// in from each edge of `outline` (the window's corners, round it from
+/// where it comes up out of the door to where it goes back in, as (along,
+/// up)), mitred at the corners and cut off level at the door's top (`foot`),
+/// `deep` thick across the glass: `on` puts a point of the outline on the
+/// glass, which faces `out`. Its rubber seal, `seal` wide along the frame's
+/// inner edge, lines that edge and both its faces there (3 mm proud of
+/// them), in `rubber`.
+#[allow(clippy::too_many_arguments)]
+fn window_frame(
+    (s, rubber): (&mut [Shape; 4], Color),
+    outline: &[Vec2],
+    (from, to, seal): (f32, f32, f32),
+    foot: f32,
+    deep: f32,
+    on: impl Fn(Vec2) -> Vec3,
+    out: Vec3,
+    color: Color,
+) {
+    let n = outline.len();
+    let centre = outline.iter().sum::<Vec2>() / n as f32;
+    let along: Vec<Vec2> = (0..n - 1).map(|k| (outline[k + 1] - outline[k]).normalize()).collect();
+    let inward: Vec<Vec2> = (0..n - 1)
+        .map(|k| {
+            let m = along[k].perp();
+            if m.dot(centre - outline[k]) < 0.0 { -m } else { m }
+        })
+        .collect();
+    // Where the band's edge `t` in is at corner `k`: mitred between the
+    // edges either side of it; at either end, where it meets the door.
+    let at = |k: usize, t: f32| {
+        if k == 0 || k == n - 1 {
+            let e = if k == 0 { 0 } else { n - 2 };
+            let p = outline[k] + inward[e] * t;
+            p + along[e] * ((foot - p.y) / along[e].y)
+        } else {
+            let (a, b) = (inward[k - 1], inward[k]);
+            outline[k] + (a + b) * (t / (1.0 + a.dot(b)))
+        }
+    };
+    let proud = 0.003;
+    for k in 0..n - 1 {
+        let quad = [at(k, from), at(k + 1, from), at(k + 1, to), at(k, to)].map(|p| on(p) - out * (deep * 0.5));
+        prism(&mut s[PAINT], &quad, out * deep, color);
+        // The seal: on each face, and along the inner edge between them.
+        let strip = [at(k, to - seal), at(k + 1, to - seal), at(k + 1, to), at(k, to)].map(&on);
+        let middle = strip.iter().sum::<Vec3>() / 4.0;
+        for way in [1.0f32, -1.0] {
+            let lift = out * way * (deep * 0.5 + proud);
+            s[BODY].quad(strip.map(|p| p + lift), middle, rubber);
+        }
+        let edge = [at(k, to + proud), at(k + 1, to + proud)].map(&on);
+        let across = out * (deep * 0.5);
+        s[BODY].quad([edge[0] - across, edge[1] - across, edge[1] + across, edge[0] + across], middle, rubber);
+    }
+}
+
+/// How a door's window frame lies in from the glass's edges (m), and how
+/// wide its seal is along its inner edge; how thick it is across the
+/// glass; where its foot is, down in the door.
+const FRAME: (f32, f32, f32) = (-0.01, 0.04, 0.008);
+const FRAME_DEEP: f32 = 0.032;
+const FRAME_FOOT: f32 = 0.995;
+
 /// A door of the sedan's: its part's pivot (its hinge, at its front edge).
 fn sedan_door(side: f32, z0: f32) -> (Role, Vec3) {
     (Role::Door(side), Vec3::new(0.86 * side, 0.66, z0))
@@ -4157,7 +4242,8 @@ fn sedan() -> Vec<Part> {
     for side in [-1.0f32, 1.0] {
         let x = 0.785 * side;
         let mut window = Shape::default();
-        window.quad([Vec3::new(x, 1.0, -0.93), Vec3::new(x, 1.0, 1.53), Vec3::new(x * 0.96, 1.72, 1.08), Vec3::new(x * 0.96, 1.72, -0.58)], inside, w);
+        let glass = |z: f32, y: f32| side_glass(side, z, y);
+        window.quad([glass(-0.93, 1.0), glass(1.53, 1.0), glass(1.08, 1.72), glass(-0.58, 1.72)], inside, w);
         for (z0, z1, _) in SEDAN_DOORS {
             let (role, pivot) = sedan_door(side, z0);
             m.part(role, pivot)[GLASS].append(window_part(&window, (z0, z1)));
@@ -4249,8 +4335,9 @@ fn sedan_ends(m: &mut Model, body: &mut Shape) {
 }
 
 /// The sedan's sides, its roof and what hangs under them. Each door's
-/// outline, its handle in a recess, a keyhole (the front ones), a rubbing
-/// strip along it and on over the wings, the trim along the windows' foot;
+/// outline, the frame round its window (in its paint, a rubber seal inside
+/// it), its handle in a recess, a keyhole (the front ones), a rubbing strip
+/// along it and on over the wings, the trim along the windows' foot;
 /// a mirror on each front door, in the corner of its window; the bonnet's
 /// line down the wings, a repeater on each; the filler's flap; mud flaps
 /// behind the wheels; gutters along the roof, and an aerial on it.
@@ -4262,7 +4349,10 @@ fn sedan_sides(m: &mut Model, body: &mut Shape) {
         let proud = |by: f32| span(x, x + by * side);
         for (k, (z0, z1, _)) in SEDAN_DOORS.into_iter().enumerate() {
             let (role, pivot) = sedan_door(side, z0);
-            let door = &mut m.part(role, pivot)[BODY];
+            let parts = m.part(role, pivot);
+            let (outline, glass) = (sedan_door_glass(k), |p: Vec2| side_glass(side, p.x, p.y));
+            window_frame((parts, c(DARK)), &outline, FRAME, FRAME_FOOT, FRAME_DEEP, glass, side_glass_out(side), Color::WHITE);
+            let door = &mut parts[BODY];
             panel(door, [v(x, 0.37, z0), v(x, 0.37, z1), v(x, 0.97, z1), v(x, 0.97, z0)], out);
             let handle = z1 - 0.2;
             slab(door, proud(0.004), (0.825, 0.89), (handle - 0.09, handle + 0.09), c(DARK));
