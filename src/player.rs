@@ -74,7 +74,7 @@ const SURF_ACCEL: f32 = 100.0;
 /// How far above the eye the third-person camera turns about. Shots and
 /// spawns are aimed from there too: over the head, so the body isn't in the
 /// way of the crosshair.
-const PIVOT: f32 = 0.4;
+pub const PIVOT: f32 = 0.4;
 /// Walking pace (C, or Ctrl with the surfboard off), as a share of the
 /// walking speed setting (which is a run for these legs).
 const STROLL: f32 = 0.3;
@@ -275,6 +275,10 @@ pub struct Seat {
     pub distance: f32,
     /// How far sat down (1), from standing beside it (0): getting in or out.
     pub sitting: f32,
+    /// Getting in or out, how far round the body's still turned from the
+    /// way the seat faces (about its own up, radians, left positive): as it
+    /// stood beside it, coming to 0 as it sits down.
+    pub turned: f32,
 }
 
 #[derive(Resource, Default)]
@@ -481,6 +485,24 @@ impl Player {
         self.glider = None;
         self.rope = None;
         self.trail.clear();
+    }
+
+    /// Out of a seat (stepped out, or thrown from it): standing with the
+    /// body's middle at `at`, facing `heading` (yaw) and going at `vel`. The
+    /// view's left looking where it looked (in first person the body faces
+    /// that way, as ever), and the trail as it was.
+    pub fn alight(&mut self, at: Vec3, heading: f32, vel: Vec3) {
+        self.seat = None;
+        self.crouch = 0.0;
+        (self.pos, self.vel) = (at, vel);
+        (self.grounded, self.ground_body, self.coast) = (false, None, false);
+        (self.heading, self.turn) = (if self.third_person { heading } else { self.yaw }, 0.0);
+    }
+
+    /// Up out of a crouch where nothing's walked (sat in a seat): a little
+    /// at a time, as fast as on foot.
+    pub fn uncrouch(&mut self, dt: f32) {
+        self.crouch = (self.crouch - CROUCH / CROUCH_TIME * dt).max(0.0);
     }
 
     /// Seen from behind: in third person, or lying limp (or dead, or getting
@@ -1117,7 +1139,7 @@ fn swim(
 }
 
 /// `a` wrapped into -π..π.
-fn wrap(a: f32) -> f32 {
+pub(crate) fn wrap(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
 }
 

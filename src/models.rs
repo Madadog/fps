@@ -513,8 +513,12 @@ mod fly {
 /// for the model's root).
 type Joints = [(Option<usize>, Vec3)];
 
+/// How far below the middle of a walker's body (the player's too) its hips
+/// are, standing (m).
+pub const HIPS: f32 = 0.18;
+
 const WALKER_JOINTS: [(Option<usize>, Vec3); walker::COUNT] = [
-    (None, Vec3::new(0.0, -0.18, 0.0)),
+    (None, Vec3::new(0.0, -HIPS, 0.0)),
     (Some(walker::PELVIS), Vec3::ZERO),
     (Some(walker::TORSO), Vec3::new(0.0, 0.44, 0.0)),
     (Some(walker::HEAD), Vec3::ZERO),
@@ -4455,13 +4459,15 @@ fn animate_avatar(
         false => (Vec3::ZERO, 0.0),
     };
     a.last_vel = player.vel;
-    // Turning on the spot shuffles the feet.
-    let pace = if flying || riding { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
+    // Turning on the spot shuffles the feet. (In a seat, it's the vehicle
+    // that's going: the legs are at rest for when they step out.)
+    let seated = player.seat.is_some();
+    let pace = if flying || riding || seated { 0.0 } else { speed.max(player.turn.abs() * 0.35) };
     a.pace += (pace - a.pace) * ease(10.0);
     a.phase = (a.phase + a.pace / stride(a.pace) * dt).fract();
     // Jumping shows at once; walking off a ledge after a moment, so as not
     // to on every bump. The board's hover holds it up like the ground.
-    let held = player.grounded || player.hover.is_some();
+    let held = player.grounded || player.hover.is_some() || seated;
     a.falling = if held || flying { 0.0 } else { a.falling + dt };
     let airborne = a.falling > 0.12 || (a.falling > 0.0 && player.vel.y > 1.0);
     a.air += ((airborne as u8 as f32) - a.air) * ease(12.0);
@@ -4557,12 +4563,14 @@ fn animate_avatar(
     if tool.arrived > 1e-3 && player.seat.is_none() {
         pose = pose.mix(&brace_pose(), ease_in_out(tool.arrived));
     }
-    // (Getting in or out: between standing and sitting.)
+    // (Getting in or out: between standing and sitting, still turned
+    // part of the way it stood beside it.)
     let rot = match player.seat {
         Some(seat) => {
-            *root = Transform::from_translation(seat.hips - seat.rot * WALKER_JOINTS[walker::PELVIS].1).with_rotation(seat.rot);
+            let rot = seat.rot * Quat::from_rotation_y(seat.turned);
+            *root = Transform::from_translation(seat.hips - rot * WALKER_JOINTS[walker::PELVIS].1).with_rotation(rot);
             pose = pose.mix(&seat_pose(&seat), seat.sitting.clamp(0.0, 1.0));
-            seat.rot
+            rot
         }
         None => root.rotation,
     };
