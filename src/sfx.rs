@@ -13,7 +13,9 @@
 //! A few sounds go on and on, louder and higher as what makes them does: the
 //! engine of whatever's being driven (by its revs), its tyres sliding, the
 //! helicopter's rotor, the surfboard's hum and the gravity gun's. Those play
-//! all the time, silent (and paused) while there's nothing to hear.
+//! all the time, silent (and paused) while there's nothing to hear. The
+//! vehicles creatures drive are heard from where they are ([`engines`]),
+//! while they're in earshot.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +23,7 @@ use std::time::Duration;
 use bevy::asset::io::Reader;
 use bevy::asset::{AssetLoader, LoadContext};
 use bevy::audio::{
-    AddAudioSource, AudioSink, AudioSinkPlayback, ChannelCount, Decodable, Sample, SampleRate, Source, Volume,
+    AddAudioSource, AudioSink, AudioSinkPlayback, ChannelCount, Decodable, Sample, SampleRate, Source, SpatialAudioSink, Volume,
 };
 use bevy::prelude::*;
 
@@ -29,7 +31,7 @@ use crate::combat::WeaponSet;
 use crate::enemies::Species;
 use crate::gravity::Grip;
 use crate::player::{MoveMode, Player};
-use crate::vehicles::{Driving, Kind};
+use crate::vehicles::{Driving, Kind, Ride};
 use crate::{GameState, PlayerSettings};
 
 /// How much the mixer shrinks the world: sounds are as loud as they are
@@ -351,7 +353,15 @@ fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
 /// Every file: the [`Sound`]s, then each species' cries (see
 /// [`clip_of_cry`]).
 #[derive(Resource)]
-struct SfxAssets(Vec<Handle<Pcm>>);
+pub(crate) struct SfxAssets(Vec<Handle<Pcm>>);
+
+#[cfg(test)]
+impl SfxAssets {
+    /// A handle for every file, none of them loaded.
+    pub(crate) fn none() -> SfxAssets {
+        SfxAssets(vec![Handle::default(); Sound::ALL.len() + 2 * Species::COUNT])
+    }
+}
 
 /// A one-off sound playing: which file, since when.
 #[derive(Component)]
@@ -395,7 +405,7 @@ impl Plugin for SfxPlugin {
             .init_resource::<Sfx>()
             .init_resource::<Steps>()
             .add_systems(Startup, load)
-            .add_systems(Update, ((footsteps, loops), start).chain().after(WeaponSet).after(crate::props::PhysicsSet));
+            .add_systems(Update, ((footsteps, loops, engines), start).chain().after(WeaponSet).after(crate::props::PhysicsSet));
     }
 }
 
@@ -608,6 +618,69 @@ fn loops(
         if sink.is_paused() {
             sink.play();
         }
+    }
+}
+
+/// The engine (or rotor) of a vehicle a creature drives, heard from it:
+/// which vehicle that is.
+#[derive(Component)]
+pub(crate) struct Engine(pub Entity);
+
+/// How loud (of full, as by itself) and how fast the engine of `ride` runs
+/// now: louder and higher with its revs (higher on the motorcycle, higher
+/// still the arthropod's motors, lower the jeep's); the helicopter's rotor
+/// with how fast it spins.
+fn engine_of(ride: &Ride) -> (Sound, f32, f32) {
+    let v = &ride.v;
+    match v.kind {
+        Kind::Helicopter => (Sound::Rotor, v.rotor.min(1.0), 0.4 + 0.6 * v.rotor),
+        kind => {
+            let pitch = match kind {
+                Kind::Motorcycle => 1.5,
+                Kind::Jeep => 0.85,
+                Kind::Arthropod => 1.9,
+                _ => 1.0,
+            };
+            (Sound::Engine, 0.35 + 0.65 * v.rev, (0.45 + 1.5 * v.rev) * pitch)
+        }
+    }
+}
+
+/// The vehicles creatures drive, heard from where they are (the player's
+/// own is heard from the seat: [`Loop::Engine`], [`Loop::Rotor`]): their
+/// engines started as they come into earshot with someone in them, louder
+/// and higher with their revs ([`engine_of`]), stopped once they're out of
+/// it, or empty, or wrecked; silent while the game's paused.
+pub(crate) fn engines(
+    mut commands: Commands,
+    game: Res<GameState>,
+    sfx: Res<Sfx>,
+    assets: Option<Res<SfxAssets>>,
+    rides: Query<(Entity, &Ride)>,
+    mut running: Query<(Entity, &Engine, Option<&mut SpatialAudioSink>)>,
+) {
+    let Some(assets) = assets else { return };
+    let heard = |ride: &Ride| {
+        let (sound, volume, _) = engine_of(ride);
+        ride.crew.is_some() && ride.wrecked.is_none() && sfx.audible(volume * sound.volume(), ride.v.pos)
+    };
+    let mut have = Vec::new();
+    for (e, engine, sink) in &mut running {
+        let Some(ride) = rides.get(engine.0).ok().filter(|(_, r)| heard(r)).map(|(_, r)| r) else {
+            commands.entity(e).despawn();
+            continue;
+        };
+        have.push(engine.0);
+        let Some(mut sink) = sink else { continue };
+        let (sound, volume, speed) = engine_of(ride);
+        let volume = if game.simulating() { volume } else { 0.0 };
+        sink.set_volume(Volume::Linear(volume * sound.volume()));
+        sink.set_speed(speed.clamp(0.3, 3.0));
+    }
+    for (e, ride) in rides.iter().filter(|(e, r)| !have.contains(e) && heard(r)) {
+        let (sound, ..) = engine_of(ride);
+        let settings = PlaybackSettings::LOOP.with_spatial(true).with_volume(Volume::Linear(0.0));
+        commands.spawn((Engine(e), AudioPlayer(assets.0[sound as usize].clone()), settings, Transform::from_xyz(0.0, 0.8, 0.0), ChildOf(e)));
     }
 }
 

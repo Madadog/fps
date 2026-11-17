@@ -66,14 +66,17 @@
 //! drives it where it means to go ([`Vehicle::autopilot`]): a car (or the
 //! motorcycle) brought round towards it, no faster than lets it stop short
 //! of it, take the turn and stop short of a wall, going round what's in
-//! the way to the clearer side and stopping short of a drop, backing up
-//! when it gets nowhere and giving up after a few tries; the helicopter
-//! spun up, up over the ground (higher over what's ahead), there and down
-//! well short of it; the arthropod turned to it and walked there. To get
-//! out, it stops (the helicopter lands, the arthropod lets itself down)
-//! and goes out by the door; a wreck throws it out. Whoever it runs into,
-//! it hurts; into a wall, it's hurt. The player can't get into one that's
-//! driven so.
+//! the way to the clearer side and round those on its own side (slowing
+//! for them), stopping short of a drop, backing up when it gets nowhere
+//! and giving up after a few tries; running someone down, at where they'll
+//! be, fast, on past and round again; the helicopter spun up, up over the
+//! ground (higher over what's ahead), there and down well short of it; the
+//! arthropod turned to it and walked there, standing off from someone
+//! it's after with its guns at them ([`gunnery`]). Its engine's heard from
+//! where it is ([`crate::sfx::engines`]). To get out, it stops (the
+//! helicopter lands, the arthropod lets itself down) and goes out by the
+//! door; a wreck throws it out. Whoever it runs into, it hurts; into a
+//! wall, it's hurt. The player can't get into one that's driven so.
 //!
 //! Characters don't meet them in the simulation: a vehicle's boxes join the
 //! world's moving boxes, to stand on, walk into and shoot at, and they
@@ -158,7 +161,7 @@
 //! legs; one in a hundred is as it was first drawn (teal, a lime belly,
 //! lavender inside, pink legs and brass turrets).
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
@@ -2157,38 +2160,43 @@ impl Vehicle {
         q.distance(p) < 0.02 && world.raycast_static(eye, p).is_none() && world.clear(p, p + (eye - p) * (own - 0.02).max(0.0))
     }
 
-    /// What a creature driving it asks of it, for `dt`, to get to `to`
-    /// (none: to stop; the helicopter, to come down and land), as `a` has
-    /// its driving gone so far. On wheels: its nose brought round towards
-    /// it, going no faster than lets it stop short of it, take the turn and
-    /// stop short of a wall ahead, steering away from that wall (to the
-    /// clearer side) and stopping short of a drop; getting nowhere, or going
-    /// round and round near it, it backs up a moment and tries again, and,
-    /// getting no nearer for all that, it gives up ([`Autopilot::beaten`]).
-    /// The helicopter waits on its skids for its rotor to come up to speed,
-    /// climbs to fly over the ground (higher over what's ahead), turns to
-    /// it and flies there, and comes down near it. The arthropod turns to
-    /// face it and walks there.
-    pub fn autopilot(&self, world: &mut CollisionWorld, to: Option<Vec3>, a: &mut Autopilot, dt: f32) -> Controls {
+    /// What a creature driving it asks of it, for `dt`, to go as `goal`
+    /// says (none: to stop; the helicopter, to come down and land), keeping
+    /// clear of those at `clear` (where, and how far round they reach), as
+    /// `a` has its driving gone so far. On wheels: its nose brought round
+    /// towards it, going no faster than lets it stop short of it (on past
+    /// a point on the way; running someone down, at where they'll be, as
+    /// fast as it dares), take the turn, stop short of a wall ahead or one
+    /// of those it keeps clear of, steering away from that wall (to the
+    /// clearer side) and round them, and stopping short of a drop; getting
+    /// nowhere, or going round and round near it, it backs up a moment and
+    /// tries again, and, getting no nearer for all that (or gone by someone
+    /// it's running down so many times), it gives up
+    /// ([`Autopilot::beaten`]). The helicopter waits on its skids for its
+    /// rotor to come up to speed, climbs to fly over the ground (higher over
+    /// what's ahead), turns to it and flies there, and comes down near it.
+    /// The arthropod turns to face it and walks there, stopping short of it
+    /// (still turning to face it).
+    pub fn autopilot(&self, world: &mut CollisionWorld, goal: Option<Goal>, clear: &[(Vec3, f32)], a: &mut Autopilot, dt: f32) -> Controls {
         let mut c = Controls::default();
         match self.kind {
-            Kind::Helicopter => self.fly_to(world, to, &mut c),
-            Kind::Arthropod => self.walk_to(to, a, &mut c, dt),
-            _ => self.drive_to(world, to, a, &mut c, dt),
+            Kind::Helicopter => self.fly_to(world, goal, &mut c),
+            Kind::Arthropod => self.walk_to(goal, clear, a, &mut c, dt),
+            _ => self.drive_to(world, goal, clear, a, &mut c, dt),
         }
         c
     }
 
     /// Whether, as `a` has it, getting no nearer to `dist` away it should
     /// back up and try again (`stuck`: trying to go and going nowhere;
-    /// `trying`: trying to go at all): if so it counts a try, and too many
-    /// give up.
-    fn retry(a: &mut Autopilot, dist: f32, stuck: bool, trying: bool, dt: f32) -> bool {
+    /// `circling`: trying to go, near it but not there): if so it counts a
+    /// try, and too many give up.
+    fn retry(a: &mut Autopilot, dist: f32, stuck: bool, circling: bool, dt: f32) -> bool {
         if a.nearest.is_none_or(|n| dist < n - 2.0) {
             (a.nearest, a.tries, a.since) = (Some(dist), 0, 0.0);
         }
         a.stuck = if stuck { a.stuck + dt } else { (a.stuck - dt).max(0.0) };
-        a.since = if trying && dist > ARRIVE.0 + 2.0 && dist < STUCK.3 { a.since + dt } else { 0.0 };
+        a.since = if circling && dist < STUCK.3 { a.since + dt } else { 0.0 };
         if a.stuck < STUCK.0 && a.since < STUCK.2 {
             return false;
         }
@@ -2197,11 +2205,29 @@ impl Vehicle {
         true
     }
 
+    /// Of those at `clear` (where, and how far round they reach), the
+    /// nearest in its way ahead of `nose` within `feel` (along `fwd`, as wide
+    /// as it is either side, `half`), and which way to steer round them all
+    /// (left below 0), the nearer the harder.
+    fn in_the_way(clear: &[(Vec3, f32)], nose: Vec3, fwd: Vec3, half: f32, feel: f32) -> (f32, f32) {
+        let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+        let (mut near, mut dodge) = (feel, 0.0);
+        for &(p, r) in clear {
+            let rel = p - nose;
+            let (along, across) = (rel.dot(fwd), rel.dot(right));
+            if along > -1.0 && along < feel && across.abs() < half + r + 0.6 && rel.y.abs() < 3.0 {
+                near = near.min(along.max(0.0));
+                dodge += if across > 0.0 { -1.0 } else { 1.0 } * (1.0 - along.max(0.0) / feel);
+            }
+        }
+        (near, dodge)
+    }
+
     /// On wheels ([`Vehicle::autopilot`]).
-    fn drive_to(&self, world: &mut CollisionWorld, to: Option<Vec3>, a: &mut Autopilot, c: &mut Controls, dt: f32) {
+    fn drive_to(&self, world: &mut CollisionWorld, goal: Option<Goal>, clear: &[(Vec3, f32)], a: &mut Autopilot, c: &mut Controls, dt: f32) {
         let speed = self.speed();
         // Stopping: braking (backing up, the other way), then held.
-        let Some(to) = to else {
+        let Some(goal) = goal else {
             match speed {
                 s if s > 0.5 => c.throttle = -1.0,
                 s if s < -0.5 => c.throttle = 1.0,
@@ -2209,6 +2235,35 @@ impl Vehicle {
             }
             (a.stuck, a.backing) = (0.0, 0.0);
             return;
+        };
+        let s = self.spec();
+        // Running someone down: at where they'll be by the time it gets
+        // there; on them (or past them, near), it runs on straight till
+        // it's well clear, then comes round for another go; gone by them so
+        // many times, it gives up.
+        let ram = goal.how == Approach::Ram;
+        let to = match ram {
+            true => {
+                let d = goal.at - self.pos;
+                let near = d.xz().length();
+                let behind = wrap((-d.x).atan2(-d.z) - self.yaw()).abs() > FRAC_PI_2;
+                if near < RAM_BY.0 || (near < RAM_BY.0 * 2.0 && behind) {
+                    a.close = true;
+                } else if a.close && near > RAM_BY.1 {
+                    a.close = false;
+                    a.passes += 1;
+                    a.beaten |= a.passes >= RAM_GOES;
+                }
+                match a.close {
+                    true => self.pos + self.heading() * Vec3::NEG_Z * RAM_BY.1 * 2.0,
+                    false => goal.at + goal.vel * (near / speed.abs().max(4.0)).min(1.5),
+                }
+            }
+            false => goal.at,
+        };
+        let short = match goal.how {
+            Approach::Stop(short) => short,
+            _ => 0.0,
         };
         let d = to - self.pos;
         let dist = d.xz().length();
@@ -2222,7 +2277,6 @@ impl Vehicle {
             c.steer = if a.round != 0.0 { a.round } else { self.steer_toward(want) };
             return;
         }
-        let s = self.spec();
         let main = s.boxes[0];
         let heading = self.heading();
         let fwd = heading * Vec3::NEG_Z;
@@ -2244,55 +2298,62 @@ impl Vehicle {
         }
         let over = nose + fwd * (2.0 + 0.5 * speed.max(0.0)) + Vec3::Y * 0.5;
         let ground = world.raycast_static(over, over - Vec3::Y * (1.3 + DROP)).is_some();
-        // How fast: no faster than lets it stop short of where it's going,
-        // round the turn it's taking, and short of a wall; not over a drop.
+        // Those it keeps clear of, in its way.
+        let (them, dodge) = Self::in_the_way(clear, nose, fwd, main.half.x, feel);
+        // How fast: no faster than lets it stop short of where it's going
+        // (if it stops there), round the turn it's taking, and short of a
+        // wall or those in its way; not over a drop.
         let want = want + a.round * 1.2;
         let off = wrap(want - self.yaw());
-        let top = s.top * CRUISE;
-        let arrive = (2.0 * ARRIVE.1 * (dist - ARRIVE.0).max(0.0)).sqrt();
+        let top = if ram { (s.top * CRUISE).min(RAM) } else { s.top * CRUISE };
+        let arrive = if matches!(goal.how, Approach::Stop(_)) { (2.0 * ARRIVE.1 * (dist - short).max(0.0)).sqrt() } else { top };
         let round = (top * (1.0 - off.abs() / PI).powi(2)).max(4.0);
-        let room = (2.0 * ARRIVE.2 * (ahead - 2.0).max(0.0)).sqrt();
-        let go = if ground { top.min(arrive).min(round).min(room.max(1.5)) } else { 0.0 };
-        // Steering towards it (or round what's in the way), and away from a
-        // wall ahead (the way it's going round, or to the clearer side).
+        let room = (2.0 * ARRIVE.2 * (ahead.min(them) - 2.0).max(0.0)).sqrt();
+        let go = if ground { top.min(arrive).min(round).min(if them < ahead { room } else { room.max(1.5) }) } else { 0.0 };
+        // Steering towards it (or round what's in the way), away from a wall
+        // ahead (the way it's going round, or to the clearer side), and round
+        // those in its way.
         let mut steer = self.steer_toward(want);
         if ahead < feel {
             let away = if a.round != 0.0 { -a.round } else if left > right { -1.0 } else { 1.0 };
-            steer = (steer + away * 2.0 * (1.0 - ahead / feel)).clamp(-1.0, 1.0);
+            steer += away * 2.0 * (1.0 - ahead / feel);
         }
-        c.steer = steer;
+        c.steer = (steer + 1.5 * dodge).clamp(-1.0, 1.0);
         // (Only forward: slowing, it brakes no further than to a stop.)
         let push = (go - speed) * 0.5;
         c.throttle = if speed > 0.5 { push.clamp(-1.0, 1.0) } else { push.clamp(0.0, 1.0) };
         if go < 0.3 && speed.abs() < 0.5 {
             (c.throttle, c.handbrake) = (0.0, true);
         }
-        let blocked = (go > 1.0 && speed.abs() < 0.6) || (!ground && dist > ARRIVE.0 && speed.abs() < 0.5);
-        if Self::retry(a, dist, blocked, go > 1.0, dt) {
+        let blocked = (go > 1.0 && speed.abs() < 0.6) || (!ground && dist > short && speed.abs() < 0.5);
+        // (Running someone down, it goes round and round them on purpose.)
+        let circling = go > 1.0 && !ram && dist > short + 2.0;
+        if Self::retry(a, dist, blocked, circling, dt) {
             a.backing = STUCK.1;
         }
     }
 
     /// The helicopter ([`Vehicle::autopilot`]).
-    fn fly_to(&self, world: &mut CollisionWorld, to: Option<Vec3>, c: &mut Controls) {
+    fn fly_to(&self, world: &mut CollisionWorld, goal: Option<Goal>, c: &mut Controls) {
         // How high it is over the ground (or what's under it).
         let below = self.pos + Vec3::Y * 0.1;
         let high = world.raycast_static(below, below - Vec3::Y * 300.0).map_or(300.0, |(t, _)| t * 300.0);
         // Coming down: fast high up, gently near the ground, then sat there.
         let land = |c: &mut Controls| c.lift = if self.grounded { 0.0 } else { -(0.3 + high / 15.0).min(1.0) };
-        let Some(to) = to else { return land(c) };
+        let Some(goal) = goal else { return land(c) };
         // (Waiting on its skids for its rotor.)
         if self.rotor < 0.9 {
             return;
         }
-        let d = to - self.pos;
+        let d = goal.at - self.pos;
         let dist = d.xz().length();
         let want = (-d.x).atan2(-d.z);
         c.steer = self.steer_toward(want);
         // Near: slowing (flying back against how fast it's closing), coming
-        // down; from far enough off to stop short of it, not on it.
+        // down; from far enough off to stop short of it, not on it (on past
+        // a point on the way).
         let closing = self.vel.dot(Vec3::new(d.x, 0.0, d.z).normalize_or_zero());
-        if dist < ARRIVE.0 * 2.0 + closing.max(0.0) * 1.5 {
+        if goal.how != Approach::Pass && dist < ARRIVE.0 * 2.0 + closing.max(0.0) * 1.5 {
             c.throttle = (-0.2 * closing).clamp(-1.0, 0.0);
             return land(c);
         }
@@ -2307,13 +2368,20 @@ impl Vehicle {
     }
 
     /// The arthropod ([`Vehicle::autopilot`]).
-    fn walk_to(&self, to: Option<Vec3>, a: &mut Autopilot, c: &mut Controls, dt: f32) {
-        let Some(to) = to else { return };
-        let d = to - self.pos;
+    fn walk_to(&self, goal: Option<Goal>, clear: &[(Vec3, f32)], a: &mut Autopilot, c: &mut Controls, dt: f32) {
+        let Some(goal) = goal else { return };
+        let d = goal.at - self.pos;
         let dist = d.xz().length();
+        let short = match goal.how {
+            Approach::Stop(short) => short,
+            _ => 0.0,
+        };
         c.turn = wrap((-d.x).atan2(-d.z) - self.facing);
-        let go = ((dist - ARRIVE.0) / 4.0).clamp(0.0, 1.0);
-        c.throttle = go * (1.0 - c.turn.abs() / 0.8).clamp(0.0, 1.0);
+        let go = ((dist - short) / 4.0).clamp(0.0, 1.0);
+        // (Stood still for those in its way.)
+        let fwd = self.heading() * Vec3::NEG_Z;
+        let (them, _) = Self::in_the_way(clear, self.pos + fwd * self.spec().boxes[0].half.z, fwd, self.spec().boxes[0].half.x, 3.0);
+        c.throttle = if them < 3.0 { 0.0 } else { go * (1.0 - c.turn.abs() / 0.8).clamp(0.0, 1.0) };
         // Getting nowhere: back a moment.
         if a.backing > 0.0 {
             a.backing -= dt;
@@ -2321,7 +2389,7 @@ impl Vehicle {
             return;
         }
         let blocked = c.throttle > 0.5 && self.vel.length() < 0.3 && self.fold >= 1.0;
-        if Self::retry(a, dist, blocked, go > 0.5, dt) {
+        if Self::retry(a, dist, blocked, go > 0.5 && dist > short + 2.0, dt) {
             a.backing = STUCK.1;
         }
     }
@@ -2453,8 +2521,9 @@ pub struct Ride {
 
 /// A creature driving a vehicle ([`crate::enemies::Brain::vehicle`]): who;
 /// getting in or out, if it is; letting the arthropod down onto its belly
-/// to get out; how it's driving ([`Autopilot`]); and where it's to be put
-/// out at once, if it is (thrown out, or getting out off a wall).
+/// to get out; how it's driving ([`Autopilot`]); where it's to be put out
+/// at once, if it is (thrown out, or getting out off a wall); and how its
+/// firing's going.
 #[derive(Clone, Copy, Debug)]
 pub struct Crew {
     pub who: Entity,
@@ -2462,6 +2531,29 @@ pub struct Crew {
     kneeling: bool,
     pilot: Autopilot,
     out: Option<Vec3>,
+    /// At the arthropod's guns: how long it fires them yet, in this burst
+    /// (s; below 0, how long since it stopped).
+    burst: f32,
+}
+
+/// Where a creature driving means to go ([`Vehicle::autopilot`]): to `at`
+/// (someone there going at `vel`, maybe), and how.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Goal {
+    pub at: Vec3,
+    pub vel: Vec3,
+    pub how: Approach,
+}
+
+/// How a creature driving goes where it's going: to stop so far short of it
+/// (m); on past it (a point on the way there); or into it (someone to run
+/// down: where they'll be by then, as fast as it dares, and round again for
+/// another go).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Approach {
+    Stop(f32),
+    Pass,
+    Ram,
 }
 
 /// How a creature's driving is going ([`Vehicle::autopilot`]): how long
@@ -2469,7 +2561,9 @@ pub struct Crew {
 /// that yet (s); which way it's going round what's in its way (1 left, -1
 /// right; 0: nothing is); how many times it's backed out since it last got
 /// any nearer where it's going, the nearest it's got (m) and how long
-/// since, near it (s); and whether it's given up on getting there.
+/// since, near it (s); running someone down, whether it's close to them
+/// now and how many times it's gone by them; and whether it's given up on
+/// getting there (or on running them down).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Autopilot {
     stuck: f32,
@@ -2478,8 +2572,17 @@ pub struct Autopilot {
     tries: u32,
     nearest: Option<f32>,
     since: f32,
+    close: bool,
+    passes: u32,
     pub beaten: bool,
 }
+
+/// Running someone down: no faster than this (m/s); within the first of them
+/// (m) it's on them, and once it's further than the second again it's gone
+/// by; so many goes and it gives up (gets out to fight on foot).
+const RAM: f32 = 16.0;
+const RAM_BY: (f32, f32) = (3.5, 14.0);
+const RAM_GOES: u32 = 3;
 
 /// How creatures drive ([`Vehicle::autopilot`]): they stop this far short of
 /// where they're going (m), slowing for it no harder than this (m/s²), and
@@ -3891,21 +3994,26 @@ fn drive(
         }
         let boarding = Boarding::new(v, b.body.pos, b.eye(), b.body.yaw, door, false);
         b.got_in(e, boarding.seat(v, v.seat(), 0.0));
-        ride.crew = Some(Crew { who, boarding: Some(boarding), kneeling: false, pilot: Autopilot::default(), out: None });
+        ride.crew = Some(Crew { who, boarding: Some(boarding), kneeling: false, pilot: Autopilot::default(), out: None, burst: BURST.0 });
         sfx.cue(Sound::Door, Some(v.pos + Vec3::Y), 0.7, 1.0);
     }
 
     // Who can be run into (the player, unless in a vehicle; creatures, but
     // those in one), and how they're moving.
+    // (And where each of them is, how far round it, and on whose side: for
+    // creatures driving to keep clear of those they wouldn't go after.)
     let mut boxes = Vec::new();
+    let mut bodies: Vec<(Who, crate::enemies::Side, Vec3, f32)> = Vec::new();
     if player.seat.is_none() && player.mode != MoveMode::Noclip {
         boxes.push((Hitbox::player(&player), player.vel));
+        bodies.push((Who::Player, crate::enemies::Side::Ally, player.pos, RADIUS));
     }
     for (e, c) in &creatures {
         if c.brain.alive() && !c.brain.in_vehicle() {
             let mut own = Vec::new();
             c.brain.hitboxes(Who::Creature(e), &mut own);
             boxes.extend(own.into_iter().map(|h| (h, c.brain.body.vel)));
+            bodies.push((Who::Creature(e), c.brain.side, c.brain.body.pos, c.brain.species.girth() * 0.5));
         }
     }
     let limit = current.as_ref().map_or(f32::NEG_INFINITY, |c| c.fall_limit());
@@ -3948,11 +4056,18 @@ fn drive(
         // out (the helicopter landing first, the arthropod letting itself
         // down; off a wall, the arthropod's let go of at once, out over its
         // rim). (Nothing asked of it while it gets in or out.)
+        // It keeps clear of those it wouldn't go after (but whoever it's
+        // after: it runs them down).
         let mut npc = None;
         if let Some(crew) = &mut ride.crew {
-            let ask = creatures.get(crew.who).ok().map(|(_, c)| (c.brain.drive_to, c.brain.alight));
-            let (to, leave) = ask.unwrap_or((None, true));
+            let ask = creatures.get(crew.who).ok().map(|(_, c)| (c.brain.drive, c.brain.alight, c.brain.side, c.brain.quarry));
+            let (goal, leave, side, quarry) = ask.unwrap_or((None, true, crate::enemies::Side::None, None));
             let leave = leave || crew.pilot.beaten || !cfg.drive;
+            let clear: Vec<(Vec3, f32)> = bodies
+                .iter()
+                .filter(|(who, other, ..)| *who != Who::Creature(crew.who) && Some(*who) != quarry && !side.hostile(*other))
+                .map(|(_, _, at, r)| (*at, *r))
+                .collect();
             let v = &mut ride.v;
             if v.kind.walks() {
                 v.facing = v.yaw();
@@ -3979,8 +4094,8 @@ fn drive(
                 sfx.cue(Sound::Door, Some(v.pos + Vec3::Y), 0.7, 0.9);
             }
             let busy = crew.boarding.is_some() || crew.kneeling;
-            let to = to.filter(|_| !leave);
-            npc = Some((if busy { Controls::default() } else { v.autopilot(&mut world, to, &mut crew.pilot, dt) }, busy));
+            let goal = goal.filter(|_| !leave);
+            npc = Some((if busy { Controls::default() } else { v.autopilot(&mut world, goal, &clear, &mut crew.pilot, dt) }, busy));
         }
         let held = driven && player.free.is_none() && driving.boarding.is_none() && !driving.kneeling;
         let mut c = if held { controls(&keys, ride.v.kind, &settings) } else { npc.map_or_else(Controls::default, |(c, _)| c) };
@@ -4721,6 +4836,14 @@ fn animate(
 /// long a flash shows at a muzzle (s).
 const GUNS: (f32, f32, f32, f32) = (0.1, 14.0, 0.012, 250.0);
 const MUZZLE_FLASH: f32 = 0.05;
+/// A creature at them: how often it fires them, by turns (s); what a shot
+/// does (for an enemy, as strong as the settings make them), how widely
+/// they scatter (rad), how far off it fires at what it's after (m); in
+/// bursts so long, so long apart (s); once they're round to it as near as
+/// this (rad).
+const CREW_GUNS: (f32, f32, f32, f32) = (0.2, 6.0, 0.03, 45.0);
+const BURST: (f32, f32) = (1.2, 1.8);
+const ON_TARGET: f32 = 0.1;
 
 /// The arthropod's guns. While someone's in it, whatever they had in hand
 /// is put away (its seat is [`player::Seat::armed`]: their hands are on its
@@ -4728,7 +4851,11 @@ const MUZZLE_FLASH: f32 = 0.05;
 /// together, as far as they turn, to aim at what's under its driver's
 /// crosshair (straight ahead, with no one in it); left click, held, fires
 /// them by turns, each from its muzzle at that (once they're round to it;
-/// till then, where they point), a flash at it and a tracer from it.
+/// till then, where they point), a flash at it and a tracer from it. A
+/// creature driving it aims them at the head of what it's after, and fires
+/// them at it in bursts once they're round to it, while it's near enough
+/// and in plain sight of the muzzle (glass aside): its shots fly as a
+/// creature's do ([`crate::enemies::Attacks`]).
 #[allow(clippy::too_many_arguments)]
 fn gunnery(
     time: Res<Time>,
@@ -4739,6 +4866,7 @@ fn gunnery(
     mut creatures: Query<(Entity, &mut Creature)>,
     (mut world, mut cubes, mut effects): (ResMut<CollisionWorld>, ResMut<Props>, ResMut<Effects>),
     (mut combat, mut sfx, mut ragdolls): (ResMut<Combat>, ResMut<Sfx>, ResMut<crate::ragdoll::Ragdolls>),
+    (cfg, mut attacks): (Res<crate::enemies::EnemySettings>, ResMut<crate::enemies::Attacks>),
     mut rng: Local<Option<Rng>>,
 ) {
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
@@ -4767,12 +4895,20 @@ fn gunnery(
             *left = (*left - dt).max(0.0);
         }
         ride.reload = (ride.reload - dt).max(0.0);
-        // At what's under the crosshair, from between them.
+        // At what's under the crosshair, from between them; a creature at
+        // them, at the head of what it's after.
         let (pos, rot) = (ride.v.pos, ride.v.shown());
-        let target = (aiming == Some(e)).then(|| {
-            let (eye, dir) = player.sight();
-            eye + dir * world.ray(eye, eye + dir * GUNS.3).map_or(GUNS.3, |h| h.t * GUNS.3)
-        });
+        let gunner = ride.crew.filter(|c| c.boarding.is_none() && !c.kneeling && ride.wrecked.is_none());
+        let gunner = gunner.and_then(|c| creatures.get(c.who).ok()).filter(|(_, c)| c.brain.alive() && c.brain.hunting());
+        let gunner = gunner.and_then(|(who, c)| c.brain.focus.map(|at| (who, c.brain.side, c.brain.strength(&cfg), at)));
+        let target = match (aiming == Some(e), gunner) {
+            (true, _) => {
+                let (eye, dir) = player.sight();
+                Some(eye + dir * world.ray(eye, eye + dir * GUNS.3).map_or(GUNS.3, |h| h.t * GUNS.3))
+            }
+            (false, Some((.., at))) => Some(at),
+            (false, None) => None,
+        };
         let want = target.map_or(Vec2::ZERO, |t| {
             let d = rot.inverse() * (t - pos) - (TURRETS[0] + TURRETS[1]) * 0.5;
             Vec2::new((-d.x).atan2(-d.z).clamp(-TRAVERSE.0, TRAVERSE.0), d.y.atan2(d.xz().length()).clamp(TRAVERSE.1, TRAVERSE.2))
@@ -4780,6 +4916,32 @@ fn gunnery(
         let aim = &mut ride.v.aim;
         *aim = Vec2::new(toward(aim.x, want.x, SWIVEL * dt), toward(aim.y, want.y, SWIVEL * dt));
         let Some(target) = target else { continue };
+        // A creature at them: in bursts, once they're round to it, near
+        // enough and in plain sight.
+        if let Some((who, side, strength, _)) = gunner {
+            let Some(crew) = &mut ride.crew else { continue };
+            crew.burst -= dt;
+            if crew.burst <= -BURST.1 {
+                crew.burst = BURST.0;
+            }
+            let k = ride.gun;
+            let v = &ride.v;
+            let muzzle = pos + rot * v.on(Role::Turret(k), TURRETS[k] + Vec3::NEG_Z * BARREL);
+            let barrel = rot * (Quat::from_rotation_y(v.aim.x) * Quat::from_rotation_x(v.aim.y) * Vec3::NEG_Z);
+            let at = (target - muzzle).normalize_or(barrel);
+            let ready = crew.burst > 0.0 && ride.reload <= 0.0 && dt > 0.0 && at.angle_between(barrel) < ON_TARGET;
+            if !ready || target.distance(muzzle) > CREW_GUNS.3 || !world.clear_past_glass(muzzle, target) {
+                continue;
+            }
+            (ride.gun, ride.reload) = (1 - k, CREW_GUNS.0);
+            let dir = combat::scatter(at, CREW_GUNS.2, rng);
+            attacks.push(who, side, crate::enemies::Attack::Shot { from: muzzle, dir, damage: CREW_GUNS.1 * strength, weapon: Weapon::Gun });
+            if let Some(flash) = ride.flashes.get_mut(k) {
+                flash.1 = MUZZLE_FLASH;
+            }
+            ride.v.knock(muzzle, -dir * 0.02);
+            continue;
+        }
         if !mouse.pressed(MouseButton::Left) || ride.reload > 0.0 || ride.wrecked.is_some() || dt <= 0.0 {
             continue;
         }
@@ -9294,15 +9456,17 @@ mod tests {
         assert!(v.grounded && v.pos.y.abs() < 0.05 && v.rotor < 0.01, "at {} rotor {}", v.pos, v.rotor);
     }
 
-    /// `seconds` of a creature driving `v` towards `to` (none: to stop), as
-    /// `a` has its driving gone, as [`drive`] has it (the arthropod's facing
-    /// its yaw): true once it's there (near it, and still), as soon as it is.
+    /// `seconds` of a creature driving `v` to stop short of `to` (none: to
+    /// stop), as `a` has its driving gone, as [`drive`] has it (the
+    /// arthropod's facing its yaw): true once it's there (near it, and
+    /// still), as soon as it is.
     fn chauffeur(v: &mut Vehicle, rig: &mut Rig, to: Option<Vec3>, a: &mut Autopilot, seconds: f32) -> bool {
         for _ in 0..(seconds / DT) as usize {
             if v.kind.walks() {
                 v.facing = v.yaw();
             }
-            let mut c = v.autopilot(&mut rig.world, to, a, DT);
+            let goal = to.map(|at| Goal { at, vel: Vec3::ZERO, how: Approach::Stop(ARRIVE.0) });
+            let mut c = v.autopilot(&mut rig.world, goal, &[], a, DT);
             c.handling = Handling::DEFAULT;
             rig.frame(v, c, true);
             // (The helicopter lands well short of it, clear of its rotor.)
@@ -9337,6 +9501,58 @@ mod tests {
             let low = v.pos.y < if kind.walks() { STANCE.1 + 0.2 } else { 0.3 };
             assert!(v.pos.distance(at) < 0.1 && v.grounded && low, "{kind:?} went on from {at} to {}", v.pos);
         }
+    }
+
+    /// `seconds` of a creature driving `v` as `goal` says, keeping clear of
+    /// those at `clear`, `each` told how it is after every frame.
+    fn drive_for(v: &mut Vehicle, rig: &mut Rig, goal: Goal, clear: &[(Vec3, f32)], a: &mut Autopilot, seconds: f32, mut each: impl FnMut(&Vehicle, &Autopilot)) {
+        for _ in 0..(seconds / DT) as usize {
+            let mut c = v.autopilot(&mut rig.world, Some(goal), clear, a, DT);
+            c.handling = Handling::DEFAULT;
+            rig.frame(v, c, true);
+            each(v, a);
+        }
+    }
+
+    /// How near `v`'s boxes come to someone standing at `at` (their feet).
+    fn gap(v: &Vehicle, at: Vec3) -> f32 {
+        v.boxes().map(|b| closest_segment_box(at, at + Vec3::Y * 1.6, &b)).map(|(p, q)| p.distance(q)).fold(f32::INFINITY, f32::min)
+    }
+
+    #[test]
+    fn creatures_run_down_whoever_theyre_after_and_go_round_their_own() {
+        for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep] {
+            // Someone standing 40 m off: into them fast enough to hurt, on
+            // past, round and back again; so many goes and it gives up.
+            let mut rig = floor(Vec::new());
+            let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+            let mut a = Autopilot::default();
+            let them = Vec3::new(10.0, 0.0, -40.0);
+            let goal = Goal { at: them, vel: Vec3::ZERO, how: Approach::Ram };
+            let mut hits: Vec<f32> = Vec::new();
+            let mut on = false;
+            drive_for(&mut v, &mut rig, goal, &[], &mut a, 60.0, |v, a| {
+                let near = gap(v, them);
+                if near < 0.4 && !on && !a.beaten {
+                    hits.push(v.vel.length());
+                }
+                on = near < 0.4;
+            });
+            assert!(a.beaten && hits.len() >= 2, "{kind:?}: {} goes, hit {hits:?}", a.passes);
+            assert!(hits.iter().all(|s| *s > crate::gravity::CRUSH && *s < RAM + 2.0), "{kind:?}: hit at {hits:?} m/s");
+        }
+        // Someone of its own standing in its way: round them, not into them,
+        // on to where it's going.
+        let mut rig = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        let mut a = Autopilot::default();
+        let friend = Vec3::new(0.3, 0.0, -25.0);
+        let goal = Goal { at: Vec3::new(0.0, 0.0, -70.0), vel: Vec3::ZERO, how: Approach::Stop(ARRIVE.0) };
+        let mut nearest = f32::INFINITY;
+        drive_for(&mut v, &mut rig, goal, &[(friend + Vec3::Y * 0.9, RADIUS)], &mut a, 30.0, |v, _| {
+            nearest = nearest.min(gap(v, friend));
+        });
+        assert!(nearest > 0.5 && (goal.at - v.pos).xz().length() < ARRIVE.0 * 1.5, "came within {nearest} m of them, ended at {}", v.pos);
     }
 
     #[test]
@@ -9859,6 +10075,7 @@ mod tests {
         w.insert_resource(ButtonInput::<MouseButton>::default());
         w.insert_resource(crate::ragdoll::Ragdolls::default());
         w.insert_resource(crate::enemies::EnemySettings::default());
+        w.insert_resource(crate::enemies::Attacks::default());
         let e = spawned(&mut w, Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY));
         // (Its boxes among the world's, as they are from its first frame.)
         bevy::ecs::system::RunSystemOnce::run_system_once(&mut w, register).unwrap();
@@ -9988,7 +10205,7 @@ mod tests {
         assert!(w.get::<Ride>(e).unwrap().crew.is_some_and(|c| c.who == who && c.boarding.is_some()));
         let b = brain(&mut w, who);
         assert!(b.vehicle == Some(e) && b.mount.is_none() && b.body.seat.is_some_and(|s| s.sitting < 0.1), "{:?}", b.body.seat);
-        brain(&mut w, who).drive_to = Some(Vec3::new(0.0, 0.0, -60.0));
+        brain(&mut w, who).drive = Some(Goal { at: Vec3::new(0.0, 0.0, -60.0), vel: Vec3::ZERO, how: Approach::Stop(ARRIVE.0) });
         let (mut opened, mut frames_in) = (0.0f32, 0);
         while w.get::<Ride>(e).unwrap().crew.is_some_and(|c| c.boarding.is_some()) {
             let ride = w.get::<Ride>(e).unwrap();
@@ -10006,6 +10223,14 @@ mod tests {
         frame(&mut w, &[]);
         let ride = w.get::<Ride>(e).unwrap();
         assert!(ride.driven && ride.controls.throttle > 0.0 && ride.lit(Lamp::Head(0)).iter().all(|l| *l), "{:?}", ride.controls);
+        // Its engine heard from it.
+        w.insert_resource(crate::sfx::SfxAssets::none());
+        let engines = |w: &mut World| {
+            bevy::ecs::system::RunSystemOnce::run_system_once(&mut *w, crate::sfx::engines).unwrap();
+            w.query::<&crate::sfx::Engine>().iter(w).filter(|on| on.0 == e).count()
+        };
+        assert_eq!(engines(&mut w), 1);
+        assert_eq!(engines(&mut w), 1);
         // Not to be got into by the player meanwhile.
         w.resource_mut::<Player>().pos = Vec3::new(1.5, HALF + RADIUS, -0.3);
         frame(&mut w, &[KeyCode::KeyE]);
@@ -10025,6 +10250,7 @@ mod tests {
         let v = w.get::<Ride>(e).unwrap().v.clone();
         let b = brain(&mut w, who);
         assert!(b.vehicle.is_none() && b.body.seat.is_none() && v.beside(b.body.pos) == Some(-1.0), "out at {}", b.body.pos);
+        assert_eq!(engines(&mut w), 0);
         frame(&mut w, &[]);
         assert!(!w.get::<Ride>(e).unwrap().driven);
         // In again, and killed in it: left where it sat, the vehicle let go.
@@ -10035,6 +10261,45 @@ mod tests {
         frame(&mut w, &[]);
         let b = brain(&mut w, who);
         assert!(b.vehicle.is_none() && b.body.seat.is_some() && w.get::<Ride>(e).unwrap().crew.is_none());
+    }
+
+    #[test]
+    fn a_creature_in_the_arthropod_fires_its_guns_at_what_its_after_in_bursts() {
+        let (mut w, e) = by_a(Kind::Arthropod, 6.0, 6.0, Vec::new());
+        let who = walker_by(&mut w, (-2.0, 0.0), e, true);
+        let mut frames_in = 0;
+        while !(brain(&mut w, who).vehicle == Some(e) && w.get::<Ride>(e).unwrap().crew.is_some_and(|c| c.boarding.is_none())) {
+            frame(&mut w, &[]);
+            frames_in += 1;
+            assert!(frames_in < 300, "never in");
+        }
+        // After someone 20 m ahead: its guns at them, by turns, in bursts.
+        let target = Vec3::new(0.0, 1.5, -20.0);
+        {
+            let mut b = brain(&mut w, who);
+            b.alert(Who::Player);
+            b.focus = Some(target);
+        }
+        let mut shots = Vec::new();
+        for k in 0..180 {
+            frame(&mut w, &[]);
+            let fired = std::mem::take(&mut w.resource_mut::<crate::enemies::Attacks>().0);
+            shots.extend(fired.into_iter().map(|(by, side, attack)| (k, by, side, attack)));
+        }
+        let (pos, rot) = (w.get::<Ride>(e).unwrap().v.pos, w.get::<Ride>(e).unwrap().v.shown());
+        for (_, by, side, attack) in &shots {
+            let crate::enemies::Attack::Shot { from, dir, .. } = *attack else { panic!("{attack:?}") };
+            let off = dir.angle_between(target - from);
+            let turret = TURRETS.iter().map(|t| from.distance(pos + rot * *t)).fold(f32::INFINITY, f32::min);
+            assert!(*by == who && *side == crate::enemies::Side::Enemy && off < 0.12 && turret < BARREL + 0.1, "off {off} rad, {turret} m from a turret");
+        }
+        // (Three seconds: one burst and some of the next; never two at once.)
+        let firing = BURST.0 / CREW_GUNS.0;
+        assert!(shots.len() as f32 > firing * 0.8 && (shots.len() as f32) < 3.0 / CREW_GUNS.0 * 0.8, "{} shots", shots.len());
+        // Nothing to go after: they're quiet.
+        brain(&mut w, who).calm();
+        frames(&mut w, &[], 30);
+        assert!(w.resource::<crate::enemies::Attacks>().0.is_empty());
     }
 
     #[test]
