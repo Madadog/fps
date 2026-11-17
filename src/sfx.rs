@@ -562,7 +562,7 @@ fn loops(
         let skids = wheels.filter(|k| *k != Kind::Arthropod);
         // (How loud, how fast.)
         let (volume, speed) = match kind {
-            Loop::Engine => match wheels {
+            Loop::Engine => match wheels.filter(|_| driving.running) {
                 // Higher on the motorcycle; louder pulling.
                 Some(kind) => {
                     let pitch = match kind {
@@ -646,8 +646,8 @@ fn engine_of(ride: &Ride) -> (Sound, f32, f32) {
     }
 }
 
-/// The vehicles creatures drive, heard from where they are (the player's
-/// own is heard from the seat: [`Loop::Engine`], [`Loop::Rotor`]): their
+/// The vehicles creatures drive, heard from where they are (the one the
+/// player's in is heard from the seat: [`Loop::Engine`], [`Loop::Rotor`]): their
 /// engines started as they come into earshot with someone in them, louder
 /// and higher with their revs ([`engine_of`]), stopped once they're out of
 /// it, or empty, or wrecked; silent while the game's paused.
@@ -662,7 +662,7 @@ pub(crate) fn engines(
     let Some(assets) = assets else { return };
     let heard = |ride: &Ride| {
         let (sound, volume, _) = engine_of(ride);
-        ride.crew.is_some() && ride.wrecked.is_none() && sfx.audible(volume * sound.volume(), ride.v.pos)
+        ride.driver().is_some() && ride.player.is_none() && ride.wrecked.is_none() && sfx.audible(volume * sound.volume(), ride.v.pos)
     };
     let mut have = Vec::new();
     for (e, engine, sink) in &mut running {

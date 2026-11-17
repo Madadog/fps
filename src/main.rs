@@ -403,6 +403,9 @@ pub struct PlayerSettings {
     /// Vehicles: their indicators flash by themselves while the steering's
     /// held well over at low speed (off: they don't flash at all).
     pub auto_indicators: bool,
+    /// Vehicles: which seat E gets into, of those free: the nearest, or the
+    /// driver's unless the crosshair's on another ([`vehicles::SeatPick`]).
+    pub seat_pick: vehicles::SeatPick,
     /// Vehicles: their wheels pull towards whatever surface they're over,
     /// as well as push off it (hard enough to drive up walls), so many
     /// times as hard as usual.
@@ -522,6 +525,7 @@ impl Default for PlayerSettings {
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,
             auto_indicators: false,
+            seat_pick: vehicles::SeatPick::Aimed,
             sticky_wheels: false,
             sticky_strength: 1.0,
             vehicle_damage: true,

@@ -47,7 +47,9 @@
 //!   goes round), ammo
 //!   (0: unlimited; N: that many of everything), pickups (how many boxes lie
 //!   about), gears (manual: Z and X change gear), indicators (1: they
-//!   flash by themselves while turning slowly; off by default), ahead
+//!   flash by themselves while turning slowly; off by default), seats
+//!   (nearest: E gets into the nearest free seat; aimed, the default: the
+//!   driver's, or the one the crosshair's on), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
 //!   that far to the right (left if negative), walking ones on the ground
 //!   there as it'd be walked to from the player's feet (up rises, down
@@ -800,6 +802,11 @@ fn apply_preset(
     if let Some(n) = shot.num("indicators") {
         player_settings.auto_indicators = n != 0.0;
     }
+    match shot.get("seats") {
+        Some("nearest") => player_settings.seat_pick = vehicles::SeatPick::Nearest,
+        Some("aimed") => player_settings.seat_pick = vehicles::SeatPick::Aimed,
+        _ => {}
+    }
     match shot.get("side") {
         Some("ally") => spawn.side = Side::Ally,
         Some("none") => spawn.side = Side::None,
@@ -1271,8 +1278,15 @@ fn census(creatures: &Query<&Creature>) -> Vec<String> {
                 enemies::Act::Usual => String::new(),
                 act => format!("~{}", format!("{act:?}").split('(').next().unwrap_or("")),
             };
-            // In a vehicle (@), on its way to one (>).
-            let car = if b.in_vehicle() { "@" } else if b.mount.is_some() { ">" } else { "" };
+            // In a vehicle driving it (@) or riding along (&), on its way
+            // to one (>, or >& to ride along).
+            let car = match (b.in_vehicle(), b.mount.is_some(), b.passenger) {
+                (true, _, false) => "@",
+                (true, _, true) => "&",
+                (false, true, false) => ">",
+                (false, true, true) => ">&",
+                (false, false, _) => "",
+            };
             format!("{:?}{:?}{len}{weapon}{hunting}{act}{car}", b.side, b.species)
         })
         .collect();
@@ -1475,7 +1489,7 @@ fn shoot(
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
              weapon {:?} ammo {:?} clip {:?} reloading {:.2?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} \
              creatures {:?} spawned {:?} \
-             driving {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} lamps {:?} lid {:?} \
+             driving {:?} seat {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} lamps {:?} lid {:?} \
              props {} joins {} \
              note {:?} error {:?} \
              frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?} \
@@ -1508,6 +1522,7 @@ fn shoot(
             census(&creatures),
             spawn.counts,
             driving.kind,
+            driving.place,
             driving.speed,
             driving.gear,
             driving.rev,

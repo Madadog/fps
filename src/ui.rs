@@ -82,7 +82,7 @@ pub fn ui(
         painter.rect_filled(ctx.content_rect(), 0.0, egui::Color32::from_rgba_unmultiplied(20, 90, 130, 90));
     }
     if game.playing() {
-        vehicle_hud(ctx, &driving, player_settings.manual_gears, player_settings.steer_by_camera);
+        vehicle_hud(ctx, &driving, player_settings.manual_gears, player_settings.steer_by_camera, player_settings.seat_pick == vehicles::SeatPick::Aimed);
     }
     pain(ctx, &combat);
     if game.menu_open {
@@ -153,12 +153,23 @@ fn panel_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(8))
 }
 
-/// Near a vehicle, how to get in; in one, how fast it's going (and how
-/// high, flying) and how it's driven.
-fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) {
+/// Near a vehicle, how to get in (and into which seat, if not the
+/// driver's); in one, how fast it's going (and how high, flying) and how
+/// it's driven, or riding along, how to get out.
+fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, aimed: bool) {
     let steer = if by_camera { "mouse steer" } else { "A/D steer" };
+    // (Which seat, if it isn't the driver's.)
+    let seat = |driver: bool| match d.place.filter(|_| !driver) {
+        Some(place) => format!("  · {place}"),
+        None => String::new(),
+    };
     let (title, help) = match (d.kind, d.near) {
         (Some(kind), _) if d.overturned => (format!("{}  upside down", kind.name()), "E turn it back over".to_string()),
+        // Riding along: how fast, and whether anyone's driving.
+        (Some(kind), _) if d.seat > 0 => {
+            let driven = if d.running { "" } else { "  · no one's driving" };
+            (format!("{}  {:>3.0} km/h{}{driven}", kind.name(), d.speed.abs() * 3.6, seat(false)), format!("E {}", kind.get().1))
+        }
         (Some(kind), _) => {
             let speed = format!("{}  {:>3.0} km/h", kind.name(), d.speed.abs() * 3.6);
             match kind {
@@ -184,7 +195,12 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) 
             }
         }
         (None, Some(kind)) if d.overturned => (format!("E  turn the {} back over", kind.name().to_lowercase()), String::new()),
-        (None, Some(kind)) if d.door => (format!("E  {} the {}", kind.get().0, kind.name().to_lowercase()), String::new()),
+        (None, Some(kind)) if d.door && d.place.is_none() => (format!("No seat free in the {}", kind.name().to_lowercase()), String::new()),
+        (None, Some(kind)) if d.door => {
+            let driver = kind.seats().first().is_some_and(|s| Some(s.name) == d.place);
+            let others = if aimed && driver && d.others { "Look at another seat to get in there" } else { "" };
+            (format!("E  {} the {}{}", kind.get().0, kind.name().to_lowercase(), seat(driver)), others.to_string())
+        }
         // (Not over its nose or its tail: there, its bonnet or its boot.)
         (None, Some(kind)) => match d.lid {
             Some((lid, open)) => (format!("E  {} the {lid}", if open { "shut" } else { "open" }), format!("Get in the {} by its side", kind.name().to_lowercase())),
@@ -1610,6 +1626,11 @@ fn vehicles_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
     ui.horizontal(|ui| {
         switch(ui, &mut p.auto_indicators);
         ui.label("Indicators flash by themselves while turning slowly");
+    });
+    ui.horizontal(|ui| {
+        ui.label("E gets into");
+        ui.selectable_value(&mut p.seat_pick, vehicles::SeatPick::Aimed, "the driver's seat, or the one aimed at");
+        ui.selectable_value(&mut p.seat_pick, vehicles::SeatPick::Nearest, "the nearest free seat");
     });
     ui.horizontal(|ui| {
         switch(ui, &mut p.sticky_wheels);

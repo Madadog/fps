@@ -5529,33 +5529,40 @@ mod tests {
         use crate::vehicles::{Kind, Vehicle};
         let mut wrong = Vec::new();
         for kind in Kind::ALL {
-            let spec = kind.spec();
-            let seat = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY).seat();
-            let g = globals(&part_transforms(&seat_pose(&seat)));
-            // The model's root, in the vehicle's frame (the pelvis at the hips).
-            let root = spec.hips - WALKER_JOINTS[walker::PELVIS].1;
-            let at = |part: usize, p: Vec3| root + g[part].transform_point(p);
-            // (Where the seat puts them: on the grips, the pedals or beside them.)
-            for side in 0..2 {
-                let hand = at(walker::FOREARMS[side], HAND);
-                let foot = at(walker::SHINS[side], FOOT);
-                let (grip, pedal) = (spec.hips + seat.reach[side], spec.hips + seat.reach[2 + side]);
-                assert!(hand.distance(grip) < 0.03, "{kind:?} hand {side} at {hand}, not {grip}");
-                assert!(foot.distance(pedal) < 0.03, "{kind:?} foot {side} at {foot}, not {pedal}");
-                // Knees forward of the hips; elbows down, below the shoulders.
-                let (knee, elbow) = (at(walker::SHINS[side], Vec3::ZERO), at(walker::FOREARMS[side], Vec3::ZERO));
-                let shoulder = at(walker::ARMS[side], Vec3::ZERO);
-                assert!(knee.z < spec.hips.z && elbow.y < shoulder.y - 0.05, "{kind:?}: knee {knee}, elbow {elbow}");
-            }
-            let eye = at(walker::HEAD, Vec3::new(0.0, 0.3, -0.215));
-            let top = at(walker::HEAD, Vec3::new(0.0, 0.27, 0.0)).y + 0.25;
-            eprintln!("{kind:?}: eye {eye} (spec {}), head top {top}", spec.eye);
-            // The head (and its antenna, 0.16 above) under a roof.
-            if kind == Kind::Sedan {
-                assert!(top + 0.16 < 1.78, "head through the roof: {top}");
-            }
-            if eye.distance(spec.eye) > 0.06 {
-                wrong.push(format!("{kind:?}: eye at {eye}, the camera at {}", spec.eye));
+            // Every seat of it: the driver's hands on its controls, the
+            // others' at rest.
+            for (k, place) in kind.seats().iter().enumerate() {
+                let label = format!("{kind:?} {}", place.name);
+                let seat = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY).seat_at(k);
+                let g = globals(&part_transforms(&seat_pose(&seat)));
+                // The model's root, in the vehicle's frame (the pelvis at the hips).
+                let root = place.hips - WALKER_JOINTS[walker::PELVIS].1;
+                let at = |part: usize, p: Vec3| root + g[part].transform_point(p);
+                // (Where the seat puts them: on the grips, the pedals or beside them.)
+                for side in 0..2 {
+                    let hand = at(walker::FOREARMS[side], HAND);
+                    let foot = at(walker::SHINS[side], FOOT);
+                    let (grip, pedal) = (place.hips + seat.reach[side], place.hips + seat.reach[2 + side]);
+                    if hand.distance(grip) > 0.03 || foot.distance(pedal) > 0.03 {
+                        wrong.push(format!("{label}: hand {side} at {hand}, not {grip}; foot at {foot}, not {pedal}"));
+                    }
+                    // Knees forward of the hips; elbows down, below the shoulders.
+                    let (knee, elbow) = (at(walker::SHINS[side], Vec3::ZERO), at(walker::FOREARMS[side], Vec3::ZERO));
+                    let shoulder = at(walker::ARMS[side], Vec3::ZERO);
+                    if knee.z > place.hips.z || elbow.y > shoulder.y - 0.05 {
+                        wrong.push(format!("{label}: knee {knee}, elbow {elbow} (shoulder {shoulder})"));
+                    }
+                }
+                let eye = at(walker::HEAD, Vec3::new(0.0, 0.3, -0.215));
+                let top = at(walker::HEAD, Vec3::new(0.0, 0.27, 0.0)).y + 0.25;
+                eprintln!("{label}: eye {eye} (seat's {}), head top {top}", place.eye);
+                // The head (and its antenna, 0.16 above) under a roof.
+                if kind == Kind::Sedan && place.row == 0 {
+                    assert!(top + 0.16 < 1.78, "{label}: head through the roof: {top}");
+                }
+                if eye.distance(place.eye) > 0.06 {
+                    wrong.push(format!("{label}: eye at {eye}, the camera at {}", place.eye));
+                }
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
