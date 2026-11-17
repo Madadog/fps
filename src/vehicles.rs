@@ -54,8 +54,10 @@
 //! crosshair and left click fires them by turns ([`gunnery`]); whatever's in
 //! hand is put away while someone's in it. Empty, its legs fold and it lies
 //! on its belly (letting go of any wall), and it's got into so; to get out,
-//! it lets itself down first. Its legs step three at a time ([`stride`]),
-//! each planted until it's too far from where it would stand.
+//! it lets itself down first. Its legs step three at a time
+//! ([`Vehicle::tread`]), each planted until it's too far from where it would
+//! stand, and it goes no faster than lets them keep up without reaching
+//! further than they can: high up, where they reach less far, it's slower.
 //!
 //! Characters don't meet them in the simulation: a vehicle's boxes join the
 //! world's moving boxes, to stand on, walk into and shoot at, and they
@@ -747,6 +749,8 @@ pub struct Vehicle {
     pub height: f32,
     pub facing: f32,
     pub aim: Vec2,
+    /// The arthropod's feet (see [`Foot`]), in the order of [`leg`].
+    pub feet: [Foot; 6],
     /// How the driver works the cab's controls (for show).
     pub cab: Cab,
     /// The gear it's in (1 up; -1: reverse; 0: it has none), how long is
@@ -890,6 +894,18 @@ impl Frame {
     }
 }
 
+/// One of the arthropod's feet: where it is (in the world); stepping,
+/// where from and how far through (0 to 1); and whether it's planted on
+/// something in its leg's reach (bearing its share, and keeping it from
+/// going further than its leg reaches).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Foot {
+    pub at: Vec3,
+    from: Vec3,
+    pub step: Option<f32>,
+    planted: bool,
+}
+
 /// A wheel on something, this step.
 struct Wheel {
     at: Vec3,
@@ -935,6 +951,14 @@ impl Vehicle {
             height: 0.0,
             facing: yaw_of(rot),
             aim: Vec2::ZERO,
+            feet: match kind.walks() {
+                true => std::array::from_fn(|k| {
+                    let (_, _, folded) = leg(k);
+                    let at = pos + rot * Vec3::new(folded.x, 0.0, folded.y);
+                    Foot { at, from: at, step: None, planted: false }
+                }),
+                false => [Foot::default(); 6],
+            },
             cab: Cab::default(),
             gear: if kind.spec().gears.is_empty() { 0 } else { 1 },
             shifting: 0.0,
@@ -1795,6 +1819,10 @@ impl Vehicle {
             true => ((along(fwd) * throttle * back + along(right) * aside * WALK.2) * fast).clamp_length_max(fast),
             false => Vec3::ZERO,
         };
+        // Its feet step as they must; it goes only as fast as lets them keep
+        // up (what's asked of its walking and its turning, both).
+        let yaw = if driven { (c.turn * FACE.0).clamp(-FACE.1, FACE.1) } else { 0.0 };
+        let pace = self.tread(physics, me, f, held, (want, yaw), h);
         // Which way up it means to be: as what it's on; walking into
         // something steep, coming round onto it as it nears it; over an
         // edge, round it as far as its middle's past it.
@@ -1827,8 +1855,10 @@ impl Vehicle {
             let lift = (stiff * stiff * (stand - self.height) - 2.0 * damp * stiff * rel.dot(up)).clamp(-most, most);
             let push = up * lift + Vec3::Y * f.gravity;
             f.vel += push * h;
+            // (Its feet planted, it can stop quicker than it gets going.)
             let flat = rel - up * rel.dot(up);
-            f.vel += (want - flat).clamp_length_max(STRIDE * h);
+            let change = want * pace - flat;
+            f.vel += change.clamp_length_max(STRIDE * h * if change.dot(flat) < 0.0 { 2.0 } else { 1.0 });
             for u in &under {
                 if let Some(o) = u.3 {
                     others.push((o, -push * (s.mass() * h / felt as f32), u.0));
@@ -1846,12 +1876,101 @@ impl Vehicle {
         if self.fold > 0.0 {
             let (axis, angle) = Quat::from_rotation_arc(up, if held { aim } else { Vec3::Y }).to_axis_angle();
             let tilt = (axis * angle * if held { SETTLE.0 } else { SETTLE.2 }).clamp_length_max(SETTLE.1);
-            let yaw = if driven { (c.turn * FACE.0).clamp(-FACE.1, FACE.1) } else { 0.0 };
-            f.ang = f.ang.lerp(tilt + up * yaw, 1.0 - (-15.0 * h).exp());
+            f.ang = f.ang.lerp(tilt + up * yaw * pace, 1.0 - (-15.0 * h).exp());
         }
         // (Its motors, for the sound of them: busier walking and turning.)
         let busy = (want.length() / WALK.0).min(1.5) * 0.5 + (c.turn.abs() * 0.4).min(0.3) + c.lift.abs() * 0.15;
         self.rev_to(0.12 + busy, driven, h);
+    }
+
+    /// The arthropod's feet, for a step of `h`. Standing (`standing`), each
+    /// stays planted where it is until it's too far from where it would
+    /// stand (under its rest, a little ahead the way it's going, drawn in
+    /// as far as its leg reaches), or its hip would take it out of its
+    /// leg's reach within a step's time; then it steps there, lifted on the
+    /// way, three at a time (the front and back on one side and the middle
+    /// on the other) by turns. Where there's nothing in its reach to stand
+    /// on, it hangs towards it. Off its feet, or folded, they go to how they
+    /// rest (hanging, or drawn in against it). How much of what's asked of
+    /// it (its walking, and its turning: `asked`) it can do for them: as
+    /// much as keeps each foot that's waiting to step in its leg's reach
+    /// till it can.
+    fn tread(&mut self, physics: &Physics, me: RigidBodyHandle, f: &Frame, standing: bool, asked: (Vec3, f32), h: f32) -> f32 {
+        let (pos, rot, up) = (f.pos, f.rot, f.rot * Vec3::Y);
+        let (middle, height, stance) = (self.spec().boxes[0].at.y, self.height, self.stance);
+        let unfolded = self.fold * self.fold * (3.0 - 2.0 * self.fold);
+        let going = f.vel - up * f.vel.dot(up);
+        let time = GAIT.1 / (1.0 + going.length() / 4.0);
+        let reach = THIGH + SHIN - LEG_SPARE.0;
+        let hip = |k: usize| pos + rot * leg(k).0;
+        // How the hip of leg `k`'s asked to go: with its walking and its
+        // turning about its middle.
+        let (want, yaw) = asked;
+        let moving = |k: usize| want + (up * yaw).cross(hip(k) - f.com);
+        let mut stepping = [0, 1].map(|g| (0..6).any(|k| tripod(k) == g && self.feet[k].step.is_some()));
+        for k in 0..6 {
+            let (_, stand, folded) = leg(k);
+            let rest = folded.lerp(stand, unfolded);
+            let hang = pos + rot * Vec3::new(rest.x, -stance * unfolded, rest.y);
+            let foot = &mut self.feet[k];
+            // (Somewhere else altogether: put there by hand, say.)
+            if foot.at.distance(hip(k)) > 2.0 * (THIGH + SHIN) {
+                *foot = Foot { at: hang, from: hang, step: None, planted: false };
+            }
+            let ease = 1.0 - (-GAIT.4 * h).exp();
+            if !standing {
+                (foot.step, foot.planted) = (None, false);
+                foot.at = foot.at.lerp(hang, ease);
+                continue;
+            }
+            // Where it would stand.
+            let from = pos + rot * Vec3::new(rest.x, middle, rest.y);
+            let below = physics.cast(from, -up, middle + height + REACH + 0.5, me);
+            let (spot, grips) = match below {
+                Some((t, normal, _)) => within_reach(hip(k), from - up * t + going * (time * GAIT.3), normal, reach * LEG_SPARE.1),
+                None => (hang, false),
+            };
+            if !grips {
+                (foot.step, foot.planted) = (None, false);
+                foot.at = foot.at.lerp(spot, ease);
+                continue;
+            }
+            match &mut foot.step {
+                Some(t) => {
+                    *t += h / time;
+                    if *t >= 1.0 {
+                        (foot.at, foot.step, foot.planted) = (spot, None, true);
+                    } else {
+                        let u = *t * *t * (3.0 - 2.0 * *t);
+                        foot.at = foot.from.lerp(spot, u) + up * (GAIT.2 * (PI * *t).sin());
+                    }
+                }
+                None => {
+                    // (As its hip's going now: how it's asked to go waits on
+                    // its feet.)
+                    let u = f.point_vel(hip(k));
+                    let u = u - up * u.dot(up);
+                    let short = u.length() > 1e-3 && room(foot.at, hip(k), u.normalize(), reach) < u.length() * (time + LEG_SPARE.2);
+                    let due = foot.at.distance(spot) > GAIT.0 || !foot.planted || short;
+                    if due && !stepping[1 - tripod(k)] {
+                        (foot.from, foot.step) = (foot.at, Some(0.0));
+                        stepping[tripod(k)] = true;
+                    }
+                }
+            }
+        }
+        // As fast as lets each foot that's planted and waiting for the other
+        // three to land stay in reach until they have (and a moment more).
+        let wait = |g: usize| (0..6).filter(|j| tripod(*j) == g).filter_map(|j| self.feet[j].step).map(|t| (1.0 - t) * time).fold(0.0, f32::max);
+        let mut pace = 1.0f32;
+        for k in (0..6).filter(|k| standing && self.feet[*k].planted && self.feet[*k].step.is_none()) {
+            let u = moving(k);
+            if u.length() > 1e-3 {
+                let room = room(self.feet[k].at, hip(k), u.normalize(), reach);
+                pace = pace.min(room / (u.length() * (wait(1 - tripod(k)) + LEG_SPARE.2)));
+            }
+        }
+        pace.clamp(0.0, 1.0)
     }
 
     /// Who it's running into (of `bodies`, which move as they say, by
@@ -2145,15 +2264,13 @@ pub struct Ride {
     look: usize,
 }
 
-/// One of the arthropod's legs as it goes: its thigh's entity and its
-/// shin's; where its foot is (in the world: planted where it stands, or on
-/// its way); stepping, where from and how far through (0 to 1).
+/// One of the arthropod's legs as it's shown: its thigh's entity and its
+/// shin's (placed to reach its foot: [`Vehicle::feet`]); whether its foot
+/// was stepping last frame (its tread's heard as it lands).
 struct Leg {
     thigh: Entity,
     shin: Entity,
-    foot: Vec3,
-    from: Vec3,
-    step: Option<f32>,
+    stepping: bool,
 }
 
 /// A part of a vehicle's model as it is: what it is, where it turns about
@@ -3199,13 +3316,10 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
     let legs = match v.kind.walks() {
         true => (0..6)
             .map(|k| {
-                let (_, _, folded) = leg(k);
-                let foot = Vec3::new(folded.x, 0.0, folded.y);
-                let (upper, lower) = leg_pose(k, foot);
+                let (upper, lower) = leg_pose(k, v.rot.inverse() * (v.feet[k].at - v.pos));
                 let thigh = part(&assets.legs[drawn as usize][0], &assets.base, upper, root);
                 let shin = part(&assets.legs[drawn as usize][1], &assets.base, lower, root);
-                let foot = v.pos + v.rot * foot;
-                Leg { thigh, shin, foot, from: foot, step: None }
+                Leg { thigh, shin, stepping: false }
             })
             .collect(),
         false => Vec::new(),
@@ -4258,28 +4372,49 @@ fn gunnery(
 /// its feet go to how they rest off the ground, hanging or folded (1/s).
 const GAIT: (f32, f32, f32, f32, f32) = (0.45, 0.3, 0.26, 1.0, 10.0);
 
+/// How far short of straight the arthropod's legs reach, standing (m); how
+/// much of that a foot's set down within, leaving it room to go; how long
+/// a foot waiting to step keeps in reach before it can, to spare (s).
+const LEG_SPARE: (f32, f32, f32) = (0.08, 0.92, 0.08);
+
+/// How far a hip at `hip` can go along `way` (a unit) before a foot planted
+/// at `foot` is out of its leg's `reach`: none, if it is already (unless it's
+/// going back towards it).
+fn room(foot: Vec3, hip: Vec3, way: Vec3, reach: f32) -> f32 {
+    let d = hip - foot;
+    let (b, c) = (d.dot(way), d.length_squared() - reach * reach);
+    if c > 0.0 {
+        return if b < 0.0 { f32::INFINITY } else { 0.0 };
+    }
+    -b + (b * b - c).max(0.0).sqrt()
+}
+
+/// The nearest place to `spot` on the surface there (facing `normal`) that
+/// a leg hinged at `hip` reaches (`reach`): drawn in towards under the hip,
+/// as far as it must; and whether it reaches the surface at all.
+fn within_reach(hip: Vec3, spot: Vec3, normal: Vec3, reach: f32) -> (Vec3, bool) {
+    if hip.distance(spot) <= reach {
+        return (spot, true);
+    }
+    let high = (hip - spot).dot(normal);
+    if high.abs() >= reach {
+        return (spot, false);
+    }
+    let under = hip - normal * high;
+    (under + (spot - under).normalize_or_zero() * (reach * reach - high * high).sqrt(), true)
+}
+
 /// Which three of the arthropod's legs step together (0 or 1): the front
 /// and back on one side and the middle on the other.
 fn tripod(k: usize) -> usize {
     (k / 2 + k % 2) % 2
 }
 
-/// The arthropod's legs as it goes. Standing, each foot stays planted
-/// where it is until it's too far from where it would stand under it (or
-/// out of its leg's reach), then steps there (a little ahead the way it's
-/// going), lifted on the way, landing with a tread: three at a time, by
-/// turns. Off its feet, they hang; folded, they're drawn in against it,
-/// its feet on what it lies on. Each leg's knee bent up from its hip and
-/// foot. And the flashes at its turrets' muzzles, while they show.
-fn stride(
-    time: Res<Time>,
-    game: Res<GameState>,
-    mut world: ResMut<CollisionWorld>,
-    mut sfx: ResMut<Sfx>,
-    mut rides: Query<&mut Ride>,
-    mut transforms: Query<&mut Transform>,
-) {
-    let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
+/// The arthropod's legs as it goes: each thigh and shin placed to reach its
+/// foot where it is ([`Vehicle::feet`]: its steps are taken with the
+/// simulation), the knee bent up between; a tread heard as each foot lands.
+/// And the flashes at its turrets' muzzles, while they show.
+fn stride(game: Res<GameState>, mut sfx: ResMut<Sfx>, mut rides: Query<&mut Ride>, mut transforms: Query<&mut Transform>) {
     for mut ride in &mut rides {
         let ride = &mut *ride;
         if ride.legs.is_empty() {
@@ -4287,55 +4422,13 @@ fn stride(
         }
         let v = &ride.v;
         let (pos, rot) = (v.pos, v.shown());
-        let up = rot * Vec3::Y;
-        let standing = v.fold > 0.0 && v.grounded;
-        let unfolded = v.fold * v.fold * (3.0 - 2.0 * v.fold);
-        let flat = v.vel - up * v.vel.dot(up);
-        let time = GAIT.1 / (1.0 + flat.length() / 4.0);
-        let middle = v.spec().boxes[0].at.y;
-        let mut stepping = [0, 1].map(|g| ride.legs.iter().enumerate().any(|(k, l)| tripod(k) == g && l.step.is_some()));
         for (k, leg) in ride.legs.iter_mut().enumerate() {
-            let (hip, stand, folded) = self::leg(k);
-            let rest = folded.lerp(stand, unfolded);
-            let hang = pos + rot * Vec3::new(rest.x, -v.stance * unfolded, rest.y);
-            // (Somewhere else altogether: put there by hand, say.)
-            if leg.foot.distance(pos + rot * hip) > 2.0 * (THIGH + SHIN) {
-                (leg.foot, leg.step) = (hang, None);
+            let foot = v.feet[k];
+            if leg.stepping && foot.step.is_none() && foot.planted && game.simulating() {
+                sfx.cue(Sound::Step, Some(foot.at), 0.3, 0.55);
             }
-            if dt <= 0.0 {
-                continue;
-            }
-            if !standing {
-                leg.step = None;
-                leg.foot = leg.foot.lerp(hang, 1.0 - (-GAIT.4 * dt).exp());
-                continue;
-            }
-            // Where it would stand: on what's under that spot.
-            let from = pos + rot * Vec3::new(rest.x, middle, rest.y);
-            let reach = middle + v.height + REACH + 0.5;
-            let spot = world.ray(from, from - up * reach).map_or(hang, |h| from - up * (h.t * reach)) + flat * (time * GAIT.3);
-            match &mut leg.step {
-                Some(t) => {
-                    *t += dt / time;
-                    if *t >= 1.0 {
-                        (leg.foot, leg.step) = (spot, None);
-                        sfx.cue(Sound::Step, Some(spot), 0.3, 0.55);
-                    } else {
-                        let u = *t * *t * (3.0 - 2.0 * *t);
-                        leg.foot = leg.from.lerp(spot, u) + up * (GAIT.2 * (PI * *t).sin());
-                    }
-                }
-                None => {
-                    let far = leg.foot.distance(spot) > GAIT.0 || leg.foot.distance(pos + rot * hip) > THIGH + SHIN;
-                    if far && !stepping[1 - tripod(k)] {
-                        (leg.from, leg.step) = (leg.foot, Some(0.0));
-                        stepping[tripod(k)] = true;
-                    }
-                }
-            }
-        }
-        for (k, leg) in ride.legs.iter().enumerate() {
-            let (upper, lower) = leg_pose(k, rot.inverse() * (leg.foot - pos));
+            leg.stepping = foot.step.is_some();
+            let (upper, lower) = leg_pose(k, rot.inverse() * (foot.at - pos));
             for (e, tf) in [(leg.thigh, upper), (leg.shin, lower)] {
                 if let Ok(mut t) = transforms.get_mut(e) {
                     *t = tf;
@@ -4508,7 +4601,7 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     }
     // (The arthropod's legs, each thigh and shin whole.)
     for (k, leg) in ride.legs.iter().enumerate() {
-        let (upper, lower) = leg_pose(k, rot.inverse() * (leg.foot - pos));
+        let (upper, lower) = leg_pose(k, rot.inverse() * (v.feet[k].at - pos));
         for (part, at, long) in [(leg.thigh, upper, THIGH), (leg.shin, lower, SHIN)] {
             let centre = at.transform_point(Vec3::Z * long * 0.5);
             let offset = Transform::from_translation(at.translation - centre).with_rotation(at.rotation);
@@ -8777,6 +8870,45 @@ mod tests {
             let out = (hip * Vec3::new(1.0, 0.0, 1.0)).normalize();
             let base = hip - out * COXA;
             assert!(on(base, Vec3::Y * hip.y, out) < 2e-3, "hip {k} at {hip}, the shell at {}", pod.exit(Vec3::Y * hip.y, out, 0.0));
+        }
+    }
+
+    #[test]
+    fn the_arthropods_legs_hold_it_back_rather_than_overreach() {
+        // Walking every way (and turning), low down, as high as it starts and
+        // as high as it goes: no foot planted is ever further from its hip
+        // than its leg reaches. Down low and as high as it starts it walks as
+        // fast as it's asked (Shift too); right up, its feet can't keep up
+        // with it going ahead, and it goes slower, but it still goes (any
+        // way).
+        let fast = |c: &Controls| WALK.0 * if c.throttle < 0.0 { WALK.1 } else if c.throttle == 0.0 { WALK.2 } else { 1.0 } * if c.boost { WALK.3 } else { 1.0 };
+        let turning = Controls { turn: 1.0, ..NOTHING };
+        for stance in [STANCE.0, STANCE.1, STANCE.2] {
+            for c in [AHEAD, Controls { boost: true, ..AHEAD }, Controls { steer: 1.0, ..NOTHING }, BRAKE, turning] {
+                let mut world = floor(Vec::new());
+                let mut v = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY);
+                v.stance = stance;
+                walk(&mut v, &mut world, NOTHING, 2.5, false);
+                let (mut speed, mut worst, from) = (0.0, 0.0f32, v.pos);
+                for k in 0..240 {
+                    let c = Controls { turn: if c.turn != 0.0 { 1.0 } else { 0.0 }, ..c };
+                    world.frame(&mut v, c, true);
+                    speed += if k >= 120 { v.vel.length() / 120.0 } else { 0.0 };
+                    for (k, foot) in v.feet.iter().enumerate().filter(|(_, f)| f.planted && f.step.is_none()) {
+                        worst = worst.max(foot.at.distance(v.pos + v.rot * leg(k).0));
+                    }
+                }
+                let label = format!("stance {stance} {c:?}");
+                assert!(worst < THIGH + SHIN - LEG_SPARE.0 + 0.01, "{label}: a foot {worst} m from its hip");
+                if c.turn != 0.0 {
+                    assert!(v.pos.distance(from) < 0.5, "{label}: wandered to {}", v.pos);
+                } else if stance < STANCE.2 {
+                    assert!((speed - fast(&c)).abs() < 0.05, "{label}: going {speed}");
+                } else {
+                    let most = if c.throttle > 0.0 { 0.7 } else { 1.0 } * fast(&c);
+                    assert!(speed > 1.0 && speed < most, "{label}: going {speed}");
+                }
+            }
         }
     }
 
