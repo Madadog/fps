@@ -1,4 +1,5 @@
-//! Vehicles: a motorcycle, a sedan, a jeep and a helicopter. Some are
+//! Vehicles: a motorcycle, a sedan, a jeep, a helicopter and the
+//! arthropod (a walker on six legs). Some are
 //! parked near the start of open-air worlds, and the spawn menu puts down
 //! more. E gets in (stood by one of its sides: not over its nose or its
 //! tail) and out, by the door on that side ([`Boarding`]): the body goes to
@@ -42,6 +43,19 @@
 //! leans into its turns. The helicopter's rotor spins up when someone's in
 //! it and lifts it, then it climbs and sinks, turns, flies forwards and
 //! back, tilting into it; empty, it winds down and drops.
+//!
+//! The arthropod walks ([`Vehicle::walk`]): its legs feel for what's under
+//! it and hold it up off that, as high as Space and C ask, on a wall or a
+//! ceiling as on a floor: walking into a wall it climbs onto it, and over
+//! an edge with nothing in reach beyond, down the far side. It always faces
+//! where its driver looks (W/S walk it ahead and back, A/D sideways), and
+//! the view's held in its frame, third person too ([`player::Seat::framed`]):
+//! on a wall, the wall's the floor. Its two turrets aim at what's under the
+//! crosshair and left click fires them by turns ([`gunnery`]); whatever's in
+//! hand is put away while someone's in it. Empty, its legs fold and it lies
+//! on its belly (letting go of any wall), and it's got into so; to get out,
+//! it lets itself down first. Its legs step three at a time ([`stride`]),
+//! each planted until it's too far from where it would stand.
 //!
 //! Characters don't meet them in the simulation: a vehicle's boxes join the
 //! world's moving boxes, to stand on, walk into and shoot at, and they
@@ -116,7 +130,11 @@
 //! and pipes are in the open. The helicopter's pod is glass in front (down
 //! to its chin) and over its roof, its doors glazed above their sills; its
 //! main rotor's blades hang on their hinges on its hub, drooping at rest
-//! and coning up as the rotor spins up.
+//! and coning up as the rotor spins up. The arthropod's egg of a shell is
+//! open on top, a door in either side; its spotlights, eyes and turrets
+//! are on its front, its exhausts up out of its back, and its sticks (and
+//! its turrets) move as they're worked; its legs are entities of their
+//! own, each a thigh and a shin bent at the knee to reach its foot.
 
 use std::f32::consts::{PI, TAU};
 
@@ -124,7 +142,7 @@ use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
 
 use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate, ray_box};
-use crate::combat::{self, Combat, WeaponSet};
+use crate::combat::{self, Combat, Weapon, WeaponSet};
 use crate::gravity::{CRUSH, Grip, blow};
 use crate::spawn::{LIFT, LIFT_STEP};
 use crate::props::{PhysicsSet, Props};
@@ -143,10 +161,11 @@ pub enum Kind {
     Sedan,
     Jeep,
     Helicopter,
+    Arthropod,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter];
+    pub const ALL: [Kind; 5] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter, Kind::Arthropod];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -154,6 +173,7 @@ impl Kind {
             Kind::Sedan => "Sedan",
             Kind::Jeep => "Jeep",
             Kind::Helicopter => "Helicopter",
+            Kind::Arthropod => "Arthropod",
         }
     }
 
@@ -167,6 +187,7 @@ impl Kind {
             Kind::Sedan => 450.0,
             Kind::Jeep => 600.0,
             Kind::Helicopter => 380.0,
+            Kind::Arthropod => 520.0,
         }
     }
 
@@ -185,6 +206,7 @@ impl Kind {
             Kind::Sedan => 0.6,
             Kind::Jeep => 0.45,
             Kind::Helicopter => 0.6,
+            Kind::Arthropod => 0.45,
         }
     }
 
@@ -194,6 +216,7 @@ impl Kind {
             Kind::Sedan => Vec3::new(0.0, 1.05, -1.7),
             Kind::Jeep => Vec3::new(0.0, 1.3, -1.5),
             Kind::Helicopter => Vec3::new(0.0, 2.05, 0.8),
+            Kind::Arthropod => Vec3::new(0.0, 0.75, 0.82),
         }
     }
 
@@ -205,6 +228,7 @@ impl Kind {
             Kind::Sedan => Some(Vec3::new(0.5, 0.22, 2.37)),
             Kind::Jeep => Some(Vec3::new(0.3, 0.43, 2.18)),
             Kind::Helicopter => Some(HELI_EXHAUST),
+            Kind::Arthropod => Some(PIPES[1].1),
         }
     }
 
@@ -225,7 +249,13 @@ impl Kind {
             Kind::Sedan => &SEDAN,
             Kind::Jeep => &JEEP,
             Kind::Helicopter => &HELICOPTER,
+            Kind::Arthropod => &ARTHROPOD,
         }
+    }
+
+    /// Whether it walks (the arthropod) rather than rolls or flies.
+    pub fn walks(self) -> bool {
+        self == Kind::Arthropod
     }
 }
 
@@ -490,6 +520,63 @@ const HELICOPTER: Spec = Spec {
     weight: 0.8,
 };
 
+const ARTHROPOD: Spec = Spec {
+    // (Its egg of a body, from its belly to its rim; its legs aren't solid.)
+    boxes: &[Solid::level(Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.78, 0.6, 1.02))],
+    under: &[],
+    com: Vec3::new(0.0, 0.5, 0.05),
+    wheels: &[],
+    wheel: (0.0, 0.0),
+    driven: &[],
+    top: WALK.0,
+    reverse: WALK.0 * WALK.1,
+    accel: 0.0,
+    brake: 0.0,
+    gears: &[],
+    shift: 0.0,
+    steer: 0.0,
+    hips: Vec3::new(0.0, 0.5, 0.36),
+    eye: Vec3::new(0.0, 1.24, 0.25),
+    grips: [STICKS[0].1, STICKS[1].1],
+    feet: [Vec3::new(-0.16, 0.33, -0.27), Vec3::new(0.16, 0.33, -0.27)],
+    lean: 0.15,
+    floor: 0.28,
+    stick: (Vec3::ZERO, Vec3::ZERO),
+    lever: Vec3::ZERO,
+    camera: (2.2, 7.0),
+    leans: false,
+    weight: 1.4,
+};
+
+/// The arthropod walking: how fast ahead (m/s), backing up and sideways
+/// (shares of that), and how much faster with Shift; how quickly it gets
+/// to that (m/s²).
+const WALK: (f32, f32, f32, f32) = (5.0, 0.6, 0.75, 1.7);
+const STRIDE: f32 = 14.0;
+/// How high it stands its belly off what it's on: the lowest it's let down
+/// to, how high it stands to start with, the highest it's lifted (m); how
+/// fast Space and C lift and lower it (m/s); how much further than it
+/// stands its legs reach for something to stand on; how long folding or
+/// unfolding them takes (s).
+const STANCE: (f32, f32, f32) = (0.45, 1.15, 1.85);
+const LIFTING: f32 = 1.0;
+const REACH: f32 = 1.0;
+const FOLDING: f32 = 0.9;
+/// Its legs hold it up: how stiffly (rad/s), how much of its bouncing they
+/// take (1: all), and at the most how hard (m/s², besides its weight).
+const HOLD_UP: (f32, f32, f32) = (7.0, 0.85, 25.0);
+/// How fast it turns to face where its driver looks (1/s: of how far it has
+/// to turn, a second) and at the most (rad/s); how fast it comes round onto
+/// a surface (1/s) and at the most (rad/s), and in the air back upright.
+const FACE: (f32, f32) = (7.0, 3.5);
+const SETTLE: (f32, f32, f32) = (6.0, 3.0, 2.0);
+/// Where it feels for what's under it, from its middle's height (x, z in
+/// its frame): under its middle and out towards each side and end.
+const FEELERS: [(f32, f32); 5] = [(0.0, 0.0), (-0.62, 0.0), (0.62, 0.0), (0.0, -0.85), (0.0, 0.85)];
+/// Walking into something steep, it starts to climb onto it this far off
+/// (m, beyond its body), wholly on it by the time it's against it.
+const CLIMB_AHEAD: f32 = 0.9;
+
 /// The helicopter: how fast it climbs (m/s), turns (rad/s), and how far its
 /// rotor reaches (from its hub, here); how many times its tail rotor turns
 /// to the main one's once.
@@ -595,6 +682,11 @@ pub struct Controls {
     /// Its indicators flash by themselves while the steering's held over
     /// at low speed (the setting; off, they don't: [`Ride::indicate`]).
     pub indicate: bool,
+    /// The arthropod: how far round from the way it faces its driver looks
+    /// (rad, left positive), which it turns to; and down on its belly, its
+    /// legs folded (to be got out of).
+    pub turn: f32,
+    pub kneel: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -635,6 +727,18 @@ pub struct Vehicle {
     pub rotor: f32,
     pub spin: f32,
     veer: f32,
+    /// The arthropod: how far its legs are unfolded (0 folded, its belly on
+    /// what it's on, to 1); how high it's asked to stand (its belly off
+    /// what's under it, m: see [`STANCE`]) and how high it stands now, felt
+    /// along its own down (m); the way it faces in its own frame (a yaw
+    /// about its own up, its driver's view turning with it: on a wall,
+    /// where a yaw about the world's up means nothing); how its turrets are
+    /// turned (yaw, left positive, and pitch, up positive, in its frame).
+    pub fold: f32,
+    pub stance: f32,
+    pub height: f32,
+    pub facing: f32,
+    pub aim: Vec2,
     /// How the driver works the cab's controls (for show).
     pub cab: Cab,
     /// The gear it's in (1 up; -1: reverse; 0: it has none), how long is
@@ -684,6 +788,10 @@ pub struct Cab {
     pub hand: f32,
     /// The helicopter's collective (-1 down to 1 up).
     pub collective: f32,
+    /// The arthropod's sticks (left, right), how far over each is pushed
+    /// (right, and ahead: -1 to 1): the left with how it's asked to walk,
+    /// the right with how it's turning and asked up or down.
+    pub sticks: [Vec2; 2],
 }
 
 /// How far a pedal turns pushed down (or forward), the handbrake up and the
@@ -693,6 +801,8 @@ const PEDAL_TRAVEL: f32 = 0.4;
 const LEVER_UP: f32 = 0.45;
 const COLLECTIVE_UP: f32 = 0.3;
 const CYCLIC_LEAN: f32 = 1.6;
+/// How far the arthropod's sticks lean pushed right over (rad).
+const STICK_LEAN: f32 = 0.35;
 /// The gear stick's gate: where its knob goes for each gear (first up;
 /// reverse last), across and along (m).
 const GATE: [Vec2; 6] = [
@@ -718,6 +828,18 @@ fn through_gate(knob: Vec2, to: Vec2, step: f32) -> Vec2 {
     Vec2::new(to.x, toward(knob.y, to.y, step))
 }
 
+/// `a` (a unit vector) turned towards `b` (another) by the share `t` of
+/// the way.
+fn turned_toward(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Quat::IDENTITY.slerp(Quat::from_rotation_arc(a, b), t) * a
+}
+
+/// Which way something turned `rot` faces (its -z), as a yaw.
+fn yaw_of(rot: Quat) -> f32 {
+    let ahead = rot * Vec3::NEG_Z;
+    (-ahead.x).atan2(-ahead.z)
+}
+
 /// `a` moved towards `b` by at most `step`.
 fn toward(a: f32, b: f32, step: f32) -> f32 {
     a + (b - a).clamp(-step, step)
@@ -733,6 +855,9 @@ struct Frame {
     inv_mass: f32,
     /// One over how hard it is to turn about each of its own axes.
     inv_inertia: Vec3,
+    /// How hard gravity pulls it down (m/s²: none while the gravity gun
+    /// holds it).
+    gravity: f32,
 }
 
 impl Frame {
@@ -797,8 +922,13 @@ impl Vehicle {
             rotor: 0.0,
             spin: 0.0,
             veer: 0.0,
+            fold: 0.0,
+            stance: STANCE.1,
+            height: 0.0,
+            facing: yaw_of(rot),
+            aim: Vec2::ZERO,
             cab: Cab::default(),
-            gear: if kind == Kind::Helicopter { 0 } else { 1 },
+            gear: if kind.spec().gears.is_empty() { 0 } else { 1 },
             shifting: 0.0,
             rev: 0.0,
             slide: 0.0,
@@ -942,6 +1072,14 @@ impl Vehicle {
                 let lift = if driven { c.lift.clamp(-1.0, 1.0) } else { 0.0 };
                 cab.collective += (lift - cab.collective) * ease(8.0);
             }
+            Kind::Arthropod => {
+                let walking = Vec2::new(c.steer, c.throttle).clamp(Vec2::NEG_ONE, Vec2::ONE);
+                let turning = Vec2::new(-c.turn * 2.0, c.lift).clamp(Vec2::NEG_ONE, Vec2::ONE);
+                for (k, want) in [walking, turning].into_iter().enumerate() {
+                    let want = if driven { want } else { Vec2::ZERO };
+                    cab.sticks[k] += (want - cab.sticks[k]) * ease(10.0);
+                }
+            }
             Kind::Sedan | Kind::Jeep | Kind::Motorcycle => {
                 let pressed = if driven { c.throttle.clamp(-1.0, 1.0) } else { 0.0 };
                 let braking = (pressed < 0.0 && self.gear > 0) || (pressed > 0.0 && self.gear < 0);
@@ -1009,6 +1147,11 @@ impl Vehicle {
             }
             Role::Cyclic => Some((s.stick.0, Quat::from_rotation_x(self.tilt.x * CYCLIC_LEAN) * Quat::from_rotation_z(self.tilt.y * CYCLIC_LEAN))),
             Role::Collective => Some((s.lever, Quat::from_rotation_x(COLLECTIVE_UP * cab.collective))),
+            Role::Stick(k) => {
+                let lean = cab.sticks[k] * STICK_LEAN;
+                Some((STICKS[k].0, Quat::from_rotation_x(-lean.y) * Quat::from_rotation_z(-lean.x)))
+            }
+            Role::Turret(k) => Some((TURRETS[k], Quat::from_rotation_y(self.aim.x) * Quat::from_rotation_x(self.aim.y))),
             _ => None,
         }
     }
@@ -1066,20 +1209,27 @@ impl Vehicle {
                 let feet = [0, 1].map(|k| self.on(Role::Pedal(k), s.pedal(k)));
                 ([self.on(Role::Collective, s.grips[0]), self.on(Role::Cyclic, s.grips[1])], feet)
             }
+            Kind::Arthropod => ([0, 1].map(|k| self.on(Role::Stick(k), s.grips[k])), s.feet),
         };
         let [l, r] = grips.map(|g| g - s.hips);
         let [lf, rf] = feet.map(|f| f - s.hips);
+        // (The arthropod holds the view in its frame: its third-person
+        // camera's over it as it lies, on a wall or a ceiling too.)
+        let walks = self.kind.walks();
+        let over = if walks { rot * Vec3::Y } else { Vec3::Y };
         Seat {
             hips: self.pos + rot * s.hips,
             rot,
             reach: [l, r, lf, rf],
             lean: s.lean,
             eye: self.pos + rot * s.eye,
-            pivot: self.pos + Vec3::Y * s.camera.0,
+            pivot: self.pos + over * s.camera.0,
             distance: s.camera.1,
             sitting: 1.0,
             turned: 0.0,
             stoop: 0.0,
+            framed: walks,
+            armed: walks,
         }
     }
 
@@ -1134,7 +1284,7 @@ impl Vehicle {
         let Some(b) = physics.world.bodies.get_mut(me).filter(|b| b.is_dynamic()) else { return };
         b.reset_forces(false);
         b.reset_torques(false);
-        let busy = driven || self.flipping || self.rotor > 0.0 || self.rev > 0.01 || !self.knocks.is_empty();
+        let busy = driven || self.flipping || self.rotor > 0.0 || self.rev > 0.01 || self.fold > 0.0 || !self.knocks.is_empty();
         if b.is_sleeping() && !busy {
             self.expect = None;
             return;
@@ -1148,6 +1298,7 @@ impl Vehicle {
             com: b.center_of_mass(),
             inv_mass: 1.0 / s.mass(),
             inv_inertia: s.inertia().recip(),
+            gravity: GRAVITY * b.gravity_scale(),
         };
         let scale = b.gravity_scale();
         // What it ran into in the last step.
@@ -1165,6 +1316,7 @@ impl Vehicle {
         let mut others = Vec::new();
         match self.kind {
             Kind::Helicopter => self.fly(physics, me, &mut f, c, driven, h),
+            Kind::Arthropod => self.walk(physics, me, &mut f, c, driven, h, &mut others),
             _ => self.drive(physics, me, &mut f, c, driven, h, &mut others),
         }
         if self.flipping {
@@ -1186,7 +1338,11 @@ impl Vehicle {
     /// After the steps: where it is and how it's moving now.
     pub fn follow(&mut self, physics: &Physics) {
         let Some(b) = self.body.and_then(|b| physics.world.bodies.get(b)) else { return };
+        let was = self.rot;
         (self.pos, self.rot, self.vel, self.ang) = (b.translation(), *b.rotation(), b.linvel(), b.angvel());
+        // (Its facing goes round as it's turned about its own up.)
+        let d = was.inverse() * self.rot;
+        self.facing = wrap(self.facing + 2.0 * d.y.atan2(d.w));
         if let Some(e) = self.expect.take() {
             self.crashed(self.vel - e);
         }
@@ -1573,6 +1729,122 @@ impl Vehicle {
         }
     }
 
+    /// The arthropod. Its legs feel for what's under it along its own down
+    /// (from its middle's height: under its middle and out towards each
+    /// side and end), and hold it up off that as high as it's asked, its
+    /// weight off them, on a wall or a ceiling as on a floor. Its up comes
+    /// round to what they're on; walking into something steep (a wall, a
+    /// ceiling at a wall's top), round onto that; walking over an edge with
+    /// nothing in their reach beyond it, round the edge and down its far
+    /// side. It walks as it's asked, ahead, back and sideways, turning to
+    /// face where its driver looks. With nothing in their reach it falls,
+    /// coming upright. Folded (with no one in it), they let go: it lies on
+    /// its belly, held where it lies on anything not too steep. What it
+    /// stands on bears it (pushes into `others`).
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        &mut self,
+        physics: &Physics,
+        me: RigidBodyHandle,
+        f: &mut Frame,
+        c: Controls,
+        driven: bool,
+        h: f32,
+        others: &mut Vec<(RigidBodyHandle, Vec3, Vec3)>,
+    ) {
+        let s = self.spec();
+        let (up, fwd, right) = (f.rot * Vec3::Y, f.rot * Vec3::NEG_Z, f.rot * Vec3::X);
+        // Unfolding with someone in it (not while it's let down for them to
+        // get out); lifted and lowered as asked.
+        self.fold = toward(self.fold, (driven && !c.kneel) as u8 as f32, h / FOLDING);
+        if driven {
+            self.stance = (self.stance + c.lift.clamp(-1.0, 1.0) * LIFTING * h).clamp(STANCE.0, STANCE.2);
+        }
+        let stand = self.stance * self.fold * self.fold * (3.0 - 2.0 * self.fold);
+        // What's under it: where, which way it faces, how far under its
+        // belly, and whose it is if it moves.
+        let middle = s.boxes[0].at.y;
+        let reach = middle + self.height.max(stand) + REACH;
+        let mut under: Vec<(Vec3, Vec3, f32, Option<RigidBodyHandle>)> = Vec::new();
+        for &(x, z) in &FEELERS {
+            let from = f.pos + f.rot * Vec3::new(x, middle, z);
+            if let Some((t, n, o)) = physics.cast(from, -up, reach, me).filter(|(_, n, _)| n.dot(up) > 0.2) {
+                under.push((from - up * t, n, t - middle, o));
+            }
+        }
+        let felt = under.len();
+        let held = self.fold > 0.0 && felt >= 2;
+        self.grounded = if self.fold > 0.0 { held } else { up.y > 0.3 && under.iter().any(|u| u.2 < 0.25) };
+        let ground = under.iter().map(|u| u.1).sum::<Vec3>().normalize_or(up);
+        self.height = if felt > 0 { under.iter().map(|u| u.2).sum::<f32>() / felt as f32 } else { reach - middle };
+        let moving = under.iter().filter_map(|u| u.3.map(|o| physics.velocity_at(o, u.0))).sum::<Vec3>() / felt.max(1) as f32;
+        // How it's asked to walk, along what it's on.
+        let along = |v: Vec3| (v - ground * v.dot(ground)).normalize_or_zero();
+        let (throttle, aside) = (c.throttle.clamp(-1.0, 1.0), c.steer.clamp(-1.0, 1.0));
+        let fast = WALK.0 * if c.boost { WALK.3 } else { 1.0 };
+        let back = if throttle < 0.0 { WALK.1 } else { 1.0 };
+        let want = match driven && held {
+            true => ((along(fwd) * throttle * back + along(right) * aside * WALK.2) * fast).clamp_length_max(fast),
+            false => Vec3::ZERO,
+        };
+        // Which way up it means to be: as what it's on; walking into
+        // something steep, coming round onto it as it nears it; over an
+        // edge, round it as far as its middle's past it.
+        let mut aim = ground;
+        if held && want.length() > 0.1 {
+            let way = want.normalize();
+            let local = f.rot.inverse() * way;
+            let half = s.boxes[0].half;
+            let extent = local.x.abs() * half.x + local.z.abs() * half.z;
+            let centre = f.pos + up * middle;
+            let steep = physics.cast(centre, way, extent + CLIMB_AHEAD, me).filter(|(_, n, _)| n.dot(way) < -0.5 && n.dot(ground) < 0.8);
+            if let Some((t, n, _)) = steep {
+                aim = turned_toward(aim, n, (1.0 - (t - extent) / CLIMB_AHEAD).clamp(0.0, 1.0));
+            } else {
+                let front = centre + way * extent;
+                if physics.cast(front, -up, reach, me).is_none() {
+                    let below = front - up * (middle + self.height + 0.3);
+                    if let Some((t, n, _)) = physics.cast(below, -way, extent * 2.0, me).filter(|(_, n, _)| n.dot(way) > 0.3) {
+                        aim = turned_toward(aim, n, (t / extent).clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+        if held {
+            // Held up off it as high as it's asked (its weight off it, however
+            // it lies), walking along it.
+            let rel = f.vel - moving;
+            let (stiff, damp, most) = HOLD_UP;
+            let lift = (stiff * stiff * (stand - self.height) - 2.0 * damp * stiff * rel.dot(up)).clamp(-most, most);
+            let push = up * lift + Vec3::Y * f.gravity;
+            f.vel += push * h;
+            let flat = rel - up * rel.dot(up);
+            f.vel += (want - flat).clamp_length_max(STRIDE * h);
+            for u in &under {
+                if let Some(o) = u.3 {
+                    others.push((o, -push * (s.mass() * h / felt as f32), u.0));
+                }
+            }
+        } else if self.grounded {
+            // Lying on its belly: held where it lies, as a parked car is,
+            // soon still.
+            let flat = f.vel - moving - up * (f.vel - moving).dot(up);
+            f.vel -= flat.clamp_length_max(HOLD * f.gravity * h);
+            f.ang *= (-4.0 * h).exp();
+        }
+        // Its up round to what it's on (in the air, upright), turning to
+        // face where its driver looks, while its legs are out.
+        if self.fold > 0.0 {
+            let (axis, angle) = Quat::from_rotation_arc(up, if held { aim } else { Vec3::Y }).to_axis_angle();
+            let tilt = (axis * angle * if held { SETTLE.0 } else { SETTLE.2 }).clamp_length_max(SETTLE.1);
+            let yaw = if driven { (c.turn * FACE.0).clamp(-FACE.1, FACE.1) } else { 0.0 };
+            f.ang = f.ang.lerp(tilt + up * yaw, 1.0 - (-15.0 * h).exp());
+        }
+        // (Its motors, for the sound of them: busier walking and turning.)
+        let busy = (want.length() / WALK.0).min(1.5) * 0.5 + (c.turn.abs() * 0.4).min(0.3) + c.lift.abs() * 0.15;
+        self.rev_to(0.12 + busy, driven, h);
+    }
+
     /// Who it's running into (of `bodies`, which move as they say, by
     /// index), how hard they're hit and which way they're thrown: as a prop
     /// would hit them ([`crate::gravity::blow`]), going fast into them. And
@@ -1725,8 +1997,7 @@ impl Vehicle {
 
     /// Which way it faces, as a yaw (as [`Player::heading`] is).
     pub fn yaw(&self) -> f32 {
-        let ahead = self.ahead();
-        (-ahead.x).atan2(-ahead.z)
+        yaw_of(self.rot)
     }
 
     /// Whether someone could stand at `p` (the middle of their body) having
@@ -1853,6 +2124,24 @@ pub struct Ride {
     glow: Option<Entity>,
     /// Until its exhaust next puffs (s).
     puff: f32,
+    /// The arthropod's legs, as they go; the flash at each of its turrets'
+    /// muzzles, and how long it shows yet (s); which turret fires next, and
+    /// how long until it can (s).
+    legs: Vec<Leg>,
+    flashes: Vec<(Entity, f32)>,
+    gun: usize,
+    reload: f32,
+}
+
+/// One of the arthropod's legs as it goes: its thigh's entity and its
+/// shin's; where its foot is (in the world: planted where it stands, or on
+/// its way); stepping, where from and how far through (0 to 1).
+struct Leg {
+    thigh: Entity,
+    shin: Entity,
+    foot: Vec3,
+    from: Vec3,
+    step: Option<f32>,
 }
 
 /// A part of a vehicle's model as it is: what it is, where it turns about
@@ -2247,7 +2536,7 @@ enum Dial {
 
 /// Each kind's gauges, as its model has them: the dial's middle, how big
 /// round it is, what it shows.
-const DIALS: [&[(Vec3, f32, Dial)]; 4] = [
+const DIALS: [&[(Vec3, f32, Dial)]; 5] = [
     &[(Vec3::new(-0.062, 1.13, -0.53), 0.04, Dial::Speed), (Vec3::new(0.062, 1.13, -0.53), 0.04, Dial::Revs)],
     &[(Vec3::new(-0.49, 1.03, -0.6), 0.042, Dial::Revs), (Vec3::new(-0.27, 1.03, -0.6), 0.042, Dial::Speed), (Vec3::new(-0.38, 1.06, -0.6), 0.022, Dial::Health)],
     &[(Vec3::new(-0.53, 1.23, -0.58), 0.04, Dial::Revs), (Vec3::new(-0.31, 1.23, -0.58), 0.05, Dial::Speed), (Vec3::new(-0.12, 1.23, -0.58), 0.04, Dial::Health)],
@@ -2258,12 +2547,14 @@ const DIALS: [&[(Vec3, f32, Dial)]; 4] = [
         (Vec3::new(-0.29, 0.897_90, -1.150_79), 0.048, Dial::Revs),
         (Vec3::new(-0.165, 0.897_90, -1.150_79), 0.048, Dial::Health),
     ],
+    // (The arthropod has none: its eyes light up instead.)
+    &[],
 ];
 
 /// How far each kind's dials lean back from facing straight back at the
 /// driver (rad): the motorcycle's look up at its rider from its bars, the
 /// helicopter's panel leans back a little.
-const DIAL_TILT: [f32; 4] = [0.75, 0.0, 0.0, 0.3];
+const DIAL_TILT: [f32; 5] = [0.75, 0.0, 0.0, 0.3, 0.0];
 
 /// How a kind's dials face: turned from facing +z as far as they lean back.
 fn dial_face(kind: Kind) -> Quat {
@@ -2307,8 +2598,13 @@ pub struct Driving {
     pub burning: bool,
     /// The heading last frame: the view turns as the vehicle does.
     heading: f32,
-    /// Getting in or out of the one driven.
+    /// Getting in or out of the one driven; getting out of the arthropod,
+    /// waiting for it to let itself down onto its belly first.
     pub boarding: Option<Boarding>,
+    pub kneeling: bool,
+    /// What was in hand before getting into the arthropod (its guns are
+    /// worked from its seat), to be taken up again getting out.
+    pub stowed: Option<Weapon>,
 }
 
 /// A moment of getting in (or, taken the other way, out), in the vehicle's
@@ -2397,6 +2693,16 @@ impl Kind {
                 square: (1.3, -0.3),
                 way: (v(0.86, 0.72, -0.36), 1.5, 1.0, 0.2),
                 inside: (v(0.3, 0.8, -0.45), 1.5, 1.0, 0.8),
+            },
+            // (Folded down on its belly: its door's sill is low, and the
+            // seat's in its middle, across from either side. The door
+            // swings right round forwards, out of the way.)
+            Kind::Arthropod => Doorway {
+                door: Some(1.6),
+                by: (1.45, 0.55, 0.3),
+                square: (1.3, 0.25),
+                way: (v(0.85, 0.68, 0.15), 1.5, 0.5, 0.2),
+                inside: (v(0.3, 0.55, 0.3), 1.5, 0.3, 0.6),
             },
             // (No door: a leg swung over it, the hips up over the seat.)
             Kind::Motorcycle => Doorway { door: None, by: (0.66, 0.25, 0.0), square: (0.66, 0.25), way: (v(0.22, 1.34, 0.22), 0.0, 0.0, 0.55), inside: (Vec3::ZERO, 0.0, 0.0, 0.0) },
@@ -2626,9 +2932,9 @@ impl Boarding {
 pub struct VehicleAssets {
     /// Per kind: its model's parts; its wheels' tyres (a front one's and a
     /// back one's: the motorcycle's back one has the sprocket) and rim.
-    looks: [Vec<Look>; 4],
-    wheels: [[Handle<Mesh>; 2]; 4],
-    rims: [Handle<Mesh>; 4],
+    looks: [Vec<Look>; 5],
+    wheels: [[Handle<Mesh>; 2]; 5],
+    rims: [Handle<Mesh>; 5],
     /// The helicopter's main rotor's hub, one of its blades, its tail rotor.
     rotor: Handle<Mesh>,
     blade: Handle<Mesh>,
@@ -2650,7 +2956,12 @@ pub struct VehicleAssets {
     needle: Handle<Mesh>,
     /// Per kind, its wreck's pieces: each one's mesh (in the vehicle's
     /// frame), its middle and how far it reaches.
-    wreck: [Vec<(Handle<Mesh>, Vec3, Vec3)>; 4],
+    wreck: [Vec<(Handle<Mesh>, Vec3, Vec3)>; 5],
+    /// The arthropod's legs: a thigh, from its hip along z to its knee, and
+    /// a shin, from its knee along z to the tip of its foot (each hinged
+    /// about its x); the flash at a turret's muzzle.
+    legs: [Handle<Mesh>; 2],
+    flash: Handle<Mesh>,
 }
 
 impl VehicleAssets {
@@ -2678,7 +2989,7 @@ struct Look {
 }
 
 /// Paints, and which suit each kind.
-const PAINTS: [[u8; 3]; 10] = [
+const PAINTS: [[u8; 3]; 11] = [
     [196, 32, 38],
     [36, 84, 170],
     [200, 202, 206],
@@ -2689,8 +3000,9 @@ const PAINTS: [[u8; 3]; 10] = [
     [240, 186, 30],
     [232, 110, 30],
     [40, 120, 80],
+    [70, 206, 200],
 ];
-const SUITS: [&[usize]; 4] = [&[0, 1, 4, 8], &[0, 1, 2, 3, 4, 9], &[5, 6, 4, 0], &[7, 0, 1, 3]];
+const SUITS: [&[usize]; 5] = [&[0, 1, 4, 8], &[0, 1, 2, 3, 4, 9], &[5, 6, 4, 0], &[7, 0, 1, 3], &[10, 10, 3, 1]];
 
 pub struct VehiclePlugin;
 
@@ -2702,7 +3014,7 @@ impl Plugin for VehiclePlugin {
                 Update,
                 (park.run_if(resource_exists_and_changed::<CurrentWorld>), drive).chain().after(crate::hands::GrabSet).before(PlayerSet),
             )
-            .add_systems(Update, (register, ride_along, animate).chain().after(PhysicsSet).before(WeaponSet))
+            .add_systems(Update, (register, ride_along, gunnery, animate, stride).chain().after(PhysicsSet).before(WeaponSet))
             .add_systems(Update, wear.after(WeaponSet));
     }
 }
@@ -2784,6 +3096,15 @@ pub fn still_model(commands: &mut Commands, assets: &VehicleAssets, kind: Kind, 
         }
         part(&assets.tail, &assets.base, Transform::from_translation(TAIL_HUB), root);
     }
+    // (The arthropod up on its legs, as it stands.)
+    if kind.walks() {
+        for k in 0..6 {
+            let (_, stand, _) = leg(k);
+            let (upper, lower) = leg_pose(k, Vec3::new(stand.x, -STANCE.1, stand.y));
+            part(&assets.legs[0], &assets.base, upper, root);
+            part(&assets.legs[1], &assets.base, lower, root);
+        }
+    }
     root
 }
 
@@ -2849,6 +3170,27 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         Some((main, _)) => (0..BLADES).map(|k| part(&assets.blade, &assets.base, v.blade(k), main)).collect(),
         None => Vec::new(),
     };
+    // The arthropod's legs (folded, as it lies), and the flash at each of
+    // its turrets' muzzles (there all along, all but nothing while it isn't
+    // firing: so it shows the first time it is).
+    let legs = match v.kind.walks() {
+        true => (0..6)
+            .map(|k| {
+                let (_, _, folded) = leg(k);
+                let foot = Vec3::new(folded.x, 0.0, folded.y);
+                let (upper, lower) = leg_pose(k, foot);
+                let thigh = part(&assets.legs[0], &assets.base, upper, root);
+                let shin = part(&assets.legs[1], &assets.base, lower, root);
+                let foot = v.pos + v.rot * foot;
+                Leg { thigh, shin, foot, from: foot, step: None }
+            })
+            .collect(),
+        false => Vec::new(),
+    };
+    let flashes = (0..2)
+        .filter_map(|k| pieces.iter().find(|p| p.role == Role::Turret(k)))
+        .map(|p| (part(&assets.flash, &assets.lamps, Transform::from_translation(Vec3::NEG_Z * BARREL).with_scale(Vec3::splat(1e-4)), p.entity), 0.0))
+        .collect();
     // A light from each headlight (the helicopter's searchlight), on while
     // it's driven.
     let (at, down): (&[Vec3], f32) = match v.kind {
@@ -2856,6 +3198,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         Kind::Sedan => (&[Vec3::new(-0.61, 0.79, -2.29), Vec3::new(0.61, 0.79, -2.29)], 0.1),
         Kind::Jeep => (&[Vec3::new(-0.55, 1.02, -2.12), Vec3::new(0.55, 1.02, -2.12)], 0.1),
         Kind::Helicopter => (&[SEARCHLIGHT.0 + Quat::from_rotation_x(-SEARCHLIGHT.1) * Vec3::NEG_Z * 0.085], SEARCHLIGHT.1),
+        Kind::Arthropod => (&SPOTLIGHTS, 0.15),
     };
     let lamp = SpotLight { intensity: 0.0, range: 50.0, outer_angle: 0.6, inner_angle: 0.35, shadow_maps_enabled: false, ..default() };
     let aim = |at: Vec3| Transform::from_translation(at).with_rotation(Quat::from_rotation_x(-down));
@@ -2886,6 +3229,10 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         cabin: 0.0,
         glow,
         puff: 0.0,
+        legs,
+        flashes,
+        gun: 0,
+        reload: 0.0,
     };
     commands.entity(root).insert(ride).id()
 }
@@ -2901,13 +3248,15 @@ fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, settings: &PlayerSettings) 
         throttle: axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown]),
         steer: axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]),
         lift: up as u8 as f32 - pressed(&[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]) as u8 as f32,
-        handbrake: up && kind != Kind::Helicopter,
+        handbrake: up && !matches!(kind, Kind::Helicopter | Kind::Arthropod),
         boost: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
         shift: keys.just_pressed(KeyCode::KeyX) as i8 - keys.just_pressed(KeyCode::KeyZ) as i8,
         manual: settings.manual_gears,
         handling: settings.handling,
         stick: stick(settings),
         indicate: settings.auto_indicators,
+        turn: 0.0,
+        kneel: false,
     }
 }
 
@@ -2961,6 +3310,9 @@ fn drive(
         player.seat = None;
         driving.boarding = None;
     }
+    if driving.vehicle.is_none() {
+        driving.kneeling = false;
+    }
     if !game.playing() || dt <= 0.0 {
         return;
     }
@@ -2986,7 +3338,7 @@ fn drive(
     // (Unless E picked something up or put it down, or the free camera's
     // out: the body's left be.)
     // (Not lying limp, nor dead; nor getting in or out already.)
-    let busy = player.limp || player.dead || driving.boarding.is_some();
+    let busy = player.limp || player.dead || driving.boarding.is_some() || driving.kneeling;
     if keys.just_pressed(KeyCode::KeyE) && !hands.took_e && player.free.is_none() && !busy {
         // Lying the wrong way up, near it or in it: turned back over.
         let upset = driving.vehicle.or(near.map(|(e, _)| e)).filter(|e| rides.get(*e).is_ok_and(|(_, r)| r.v.overturned() && !r.v.flipping()));
@@ -2999,6 +3351,27 @@ fn drive(
             }
             (None, Some(e)) => {
                 let Ok((_, ride)) = rides.get(e) else { return };
+                let v = &ride.v;
+                // (Out of the arthropod: on a floor, it lets itself down
+                // onto its belly first, and they get out once it's down; on
+                // a wall or a ceiling, they let go and drop off it at once,
+                // out over its rim, and it lets go too.)
+                if v.kind.walks() && (v.rot * Vec3::Y).y > 0.6 && v.fold > 0.0 {
+                    driving.kneeling = true;
+                } else if v.kind.walks() && (v.rot * Vec3::Y).y <= 0.6 {
+                    let over = v.pos + v.rot * Vec3::new(0.0, v.spec().eye.y + 0.4, v.spec().hips.z);
+                    match Some(over).filter(|at| v.room_at(&mut world, *at)).or_else(|| v.way_out(&mut world)) {
+                        Some(at) => {
+                            player.alight(at, v.yaw(), v.vel);
+                            driving.vehicle = None;
+                        }
+                        None => driving.note = Some(("No room to get out".to_string(), 2.0)),
+                    }
+                    return;
+                }
+                if driving.kneeling {
+                    return;
+                }
                 // Out the door (over the side), unless it's going too fast
                 // for that: then at once.
                 match ride.v.way_out(&mut world) {
@@ -3091,17 +3464,38 @@ fn drive(
         }
         // What it's asked to do this frame.
         // (Not while getting in or out.)
-        let held = driven && player.free.is_none() && driving.boarding.is_none();
+        // The arthropod let down on its belly to be got out of: out of it
+        // now, by the door.
+        if driven && driving.kneeling && ride.v.fold == 0.0 {
+            driving.kneeling = false;
+            let v = &ride.v;
+            match v.way_out(&mut world) {
+                Some(at) => driving.boarding = Some(Boarding::new(v, at, at + Vec3::Y * EYE, v.yaw(), None, true)),
+                None => driving.note = Some(("No room to get out".to_string(), 2.0)),
+            }
+        }
+        let held = driven && player.free.is_none() && driving.boarding.is_none() && !driving.kneeling;
         let mut c = if held { controls(&keys, ride.v.kind, &settings) } else { Controls::default() };
-        if held && settings.steer_by_camera {
+        let walks = ride.v.kind.walks();
+        if held && settings.steer_by_camera && !walks {
             c.steer = ride.v.steer_toward(player.yaw);
+        }
+        // (The arthropod turns to face where its driver looks; let down on
+        // its belly while they get in or out. Empty, its facing's its yaw:
+        // as it is when someone gets in.)
+        if walks {
+            c.turn = if held { wrap(player.yaw - ride.v.facing) } else { 0.0 };
+            c.kneel = driven && (driving.boarding.is_some() || driving.kneeling);
+            if !driven {
+                ride.v.facing = ride.v.yaw();
+            }
         }
         (c.handling, c.stick) = (settings.handling, stick(&settings));
         (ride.controls, ride.driven) = (c, driven);
         ride.v.begin(c);
         // Its horn (J: wildlife in earshot takes fright), and its lights'
         // switch (O).
-        if held && keys.just_pressed(KeyCode::KeyJ) && ride.v.kind != Kind::Helicopter {
+        if held && keys.just_pressed(KeyCode::KeyJ) && !matches!(ride.v.kind, Kind::Helicopter | Kind::Arthropod) {
             let at = ride.v.pos + ride.v.rot * Vec3::new(0.0, 0.8, -1.5);
             sfx.cue(Sound::Horn, Some(at), 1.0, ride.v.kind.horn());
             for (_, mut c) in creatures.iter_mut().filter(|(_, c)| c.brain.alive() && c.brain.body.pos.distance(at) < HORN) {
@@ -3196,11 +3590,24 @@ fn ride_along(
     mut world: ResMut<CollisionWorld>,
     mut player: ResMut<Player>,
     mut driving: ResMut<Driving>,
-    rides: Query<&Ride>,
+    mut rides: Query<&mut Ride>,
     mut cameras: Query<&mut Transform, With<MainCamera>>,
 ) {
     (driving.kind, driving.signals) = (None, Signals::default());
-    let Some(ride) = driving.vehicle.and_then(|e| rides.get(e).ok()) else { return };
+    let Some(mut ride) = driving.vehicle.and_then(|e| rides.get_mut(e).ok()) else { return };
+    let walks = ride.v.kind.walks();
+    // (The arthropod holds the view in its frame, about its facing: the
+    // way it faces about its own up, the view not turning with it, as it
+    // turns to face the view. Upright, its facing's its yaw: brought round
+    // to that, the view's kept where it looks.)
+    if walks && player.seat.is_some() && (ride.v.rot * Vec3::Y).y > 0.6 {
+        let drift = wrap(ride.v.yaw() - ride.v.facing);
+        if drift != 0.0 {
+            ride.v.facing = wrap(ride.v.facing + drift);
+            player.yaw += drift;
+        }
+    }
+    let ride = &*ride;
     let v = &ride.v;
     let mut seat = v.seat();
     let p = &mut *player;
@@ -3243,11 +3650,12 @@ fn ride_along(
     p.touches.clear();
     // (Got in crouching: up out of it.)
     p.uncrouch(dt);
-    p.heading = v.yaw();
+    p.heading = if walks { v.facing } else { v.yaw() };
     p.turn = 0.0;
-    // The view turns with it (unless it's steering where the view looks).
+    // The view turns with it (unless it's steering where the view looks,
+    // or it turns to face where the view looks).
     let turned = wrap(p.heading - driving.heading);
-    if !settings.steer_by_camera {
+    if !settings.steer_by_camera && !walks {
         p.yaw += turned;
     }
     driving.heading = p.heading;
@@ -3266,7 +3674,7 @@ fn ride_along(
     (driving.health, driving.burning) = (ride.health, ride.burning());
     (driving.gear, driving.rev, driving.slide) = (v.gear, v.rev, v.slide);
     let below = v.pos + Vec3::Y * 0.1;
-    driving.height = world.ray(below, below - Vec3::Y * 500.0).map_or(500.0, |h| h.t * 500.0);
+    driving.height = if walks { v.height } else { world.ray(below, below - Vec3::Y * 500.0).map_or(500.0, |h| h.t * 500.0) };
     let at = player::view(p, &mut world, &settings, time.delta_secs());
     // (Unless the free camera's out.)
     for mut t in cameras.iter_mut().filter(|_| p.free.is_none()) {
@@ -3714,6 +4122,212 @@ fn animate(
     }
 }
 
+/// The arthropod's guns: how often they fire, by turns (s); what a shot
+/// does, how widely they scatter (rad), and how far they reach (m); how
+/// long a flash shows at a muzzle (s).
+const GUNS: (f32, f32, f32, f32) = (0.1, 14.0, 0.012, 250.0);
+const MUZZLE_FLASH: f32 = 0.05;
+
+/// The arthropod's guns. While someone's in it, whatever they had in hand
+/// is put away (its seat is [`player::Seat::armed`]: their hands are on its
+/// sticks), to be taken up again once they're out. Its turrets swivel
+/// together, as far as they turn, to aim at what's under its driver's
+/// crosshair (straight ahead, with no one in it); left click, held, fires
+/// them by turns, each from its muzzle at that (once they're round to it;
+/// till then, where they point), a flash at it and a tracer from it.
+#[allow(clippy::too_many_arguments)]
+fn gunnery(
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    game: Res<GameState>,
+    (mut settings, player, mut driving): (ResMut<PlayerSettings>, Res<Player>, ResMut<Driving>),
+    mut rides: Query<(Entity, &mut Ride)>,
+    mut creatures: Query<(Entity, &mut Creature)>,
+    (mut world, mut cubes, mut effects): (ResMut<CollisionWorld>, ResMut<Props>, ResMut<Effects>),
+    (mut combat, mut sfx, mut ragdolls): (ResMut<Combat>, ResMut<Sfx>, ResMut<crate::ragdoll::Ragdolls>),
+    mut rng: Local<Option<Rng>>,
+) {
+    let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
+    // What was in hand put away while seated, and back after.
+    let armed = player.seat.is_some_and(|s| s.armed);
+    if armed {
+        if driving.stowed.is_none() {
+            driving.stowed = Some(settings.weapon);
+        }
+        if settings.weapon != Weapon::Empty {
+            settings.weapon = Weapon::Empty;
+        }
+    } else if let Some(weapon) = driving.stowed.take()
+        && settings.weapon == Weapon::Empty
+    {
+        settings.weapon = weapon;
+    }
+    let aiming = driving.vehicle.filter(|_| armed && driving.boarding.is_none() && !driving.kneeling && game.aiming() && player.free.is_none());
+    let rng = rng.get_or_insert_with(|| Rng::new(0x007A_27E7));
+    for (e, mut ride) in &mut rides {
+        let ride = &mut *ride;
+        if !ride.v.kind.walks() {
+            continue;
+        }
+        for (_, left) in &mut ride.flashes {
+            *left = (*left - dt).max(0.0);
+        }
+        ride.reload = (ride.reload - dt).max(0.0);
+        // At what's under the crosshair, from between them.
+        let (pos, rot) = (ride.v.pos, ride.v.shown());
+        let target = (aiming == Some(e)).then(|| {
+            let (eye, dir) = player.sight();
+            eye + dir * world.ray(eye, eye + dir * GUNS.3).map_or(GUNS.3, |h| h.t * GUNS.3)
+        });
+        let want = target.map_or(Vec2::ZERO, |t| {
+            let d = rot.inverse() * (t - pos) - (TURRETS[0] + TURRETS[1]) * 0.5;
+            Vec2::new((-d.x).atan2(-d.z).clamp(-TRAVERSE.0, TRAVERSE.0), d.y.atan2(d.xz().length()).clamp(TRAVERSE.1, TRAVERSE.2))
+        });
+        let aim = &mut ride.v.aim;
+        *aim = Vec2::new(toward(aim.x, want.x, SWIVEL * dt), toward(aim.y, want.y, SWIVEL * dt));
+        let Some(target) = target else { continue };
+        if !mouse.pressed(MouseButton::Left) || ride.reload > 0.0 || ride.wrecked.is_some() || dt <= 0.0 {
+            continue;
+        }
+        let k = ride.gun;
+        (ride.gun, ride.reload) = (1 - k, GUNS.0);
+        let v = &ride.v;
+        let muzzle = pos + rot * v.on(Role::Turret(k), TURRETS[k] + Vec3::NEG_Z * BARREL);
+        let barrel = rot * (Quat::from_rotation_y(v.aim.x) * Quat::from_rotation_x(v.aim.y) * Vec3::NEG_Z);
+        let at = (target - muzzle).normalize_or(barrel);
+        let dir = combat::scatter(if at.dot(barrel) > 0.995 { at } else { barrel }, GUNS.2, rng);
+        let mut boxes = Vec::new();
+        for (entity, c) in &creatures {
+            if c.brain.alive() {
+                c.brain.hitboxes(Who::Creature(entity), &mut boxes);
+            }
+        }
+        let by = (crate::enemies::Side::Ally, Who::Player);
+        let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by, muzzle, dir, GUNS.1);
+        effects.tracer(muzzle, end);
+        sfx.cue(Sound::GunFire, None, 0.9, 0.68 + 0.08 * k as f32);
+        ragdolls.shot(muzzle, dir, end.distance(muzzle), GUNS.1, false);
+        if let Some(h) = hit
+            && let Who::Creature(entity) = h.who
+            && let Ok((_, mut c)) = creatures.get_mut(entity)
+        {
+            let times = c.brain.head_hit(h.part, muzzle, dir, settings.headshot);
+            if c.brain.wound(h.part, GUNS.1 * times, Who::Player) {
+                combat.kills += 1;
+            }
+            let middle = (h.a + h.b) * 0.5;
+            c.brain.struck(muzzle + dir * dir.dot(middle - muzzle).max(0.0), dir, GUNS.1 * times, Vec3::ZERO);
+            sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
+        }
+        if let Some(flash) = ride.flashes.get_mut(k) {
+            flash.1 = MUZZLE_FLASH;
+        }
+        ride.v.knock(muzzle, -dir * 0.02);
+        combat::alert(&mut creatures, pos);
+    }
+}
+
+/// How the arthropod steps: how far a foot gets from where it would stand
+/// before it steps there (m); how long a step takes (s, less the faster it
+/// goes) and how high the foot's lifted; how far ahead the way it's going
+/// it steps (as a share of how far it goes in a step's time); how quickly
+/// its feet go to how they rest off the ground, hanging or folded (1/s).
+const GAIT: (f32, f32, f32, f32, f32) = (0.45, 0.3, 0.26, 1.0, 10.0);
+
+/// Which three of the arthropod's legs step together (0 or 1): the front
+/// and back on one side and the middle on the other.
+fn tripod(k: usize) -> usize {
+    (k / 2 + k % 2) % 2
+}
+
+/// The arthropod's legs as it goes. Standing, each foot stays planted
+/// where it is until it's too far from where it would stand under it (or
+/// out of its leg's reach), then steps there (a little ahead the way it's
+/// going), lifted on the way, landing with a tread: three at a time, by
+/// turns. Off its feet, they hang; folded, they're drawn in against it,
+/// its feet on what it lies on. Each leg's knee bent up from its hip and
+/// foot. And the flashes at its turrets' muzzles, while they show.
+fn stride(
+    time: Res<Time>,
+    game: Res<GameState>,
+    mut world: ResMut<CollisionWorld>,
+    mut sfx: ResMut<Sfx>,
+    mut rides: Query<&mut Ride>,
+    mut transforms: Query<&mut Transform>,
+) {
+    let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
+    for mut ride in &mut rides {
+        let ride = &mut *ride;
+        if ride.legs.is_empty() {
+            continue;
+        }
+        let v = &ride.v;
+        let (pos, rot) = (v.pos, v.shown());
+        let up = rot * Vec3::Y;
+        let standing = v.fold > 0.0 && v.grounded;
+        let unfolded = v.fold * v.fold * (3.0 - 2.0 * v.fold);
+        let flat = v.vel - up * v.vel.dot(up);
+        let time = GAIT.1 / (1.0 + flat.length() / 4.0);
+        let middle = v.spec().boxes[0].at.y;
+        let mut stepping = [0, 1].map(|g| ride.legs.iter().enumerate().any(|(k, l)| tripod(k) == g && l.step.is_some()));
+        for (k, leg) in ride.legs.iter_mut().enumerate() {
+            let (hip, stand, folded) = self::leg(k);
+            let rest = folded.lerp(stand, unfolded);
+            let hang = pos + rot * Vec3::new(rest.x, -v.stance * unfolded, rest.y);
+            // (Somewhere else altogether: put there by hand, say.)
+            if leg.foot.distance(pos + rot * hip) > 2.0 * (THIGH + SHIN) {
+                (leg.foot, leg.step) = (hang, None);
+            }
+            if dt <= 0.0 {
+                continue;
+            }
+            if !standing {
+                leg.step = None;
+                leg.foot = leg.foot.lerp(hang, 1.0 - (-GAIT.4 * dt).exp());
+                continue;
+            }
+            // Where it would stand: on what's under that spot.
+            let from = pos + rot * Vec3::new(rest.x, middle, rest.y);
+            let reach = middle + v.height + REACH + 0.5;
+            let spot = world.ray(from, from - up * reach).map_or(hang, |h| from - up * (h.t * reach)) + flat * (time * GAIT.3);
+            match &mut leg.step {
+                Some(t) => {
+                    *t += dt / time;
+                    if *t >= 1.0 {
+                        (leg.foot, leg.step) = (spot, None);
+                        sfx.cue(Sound::Step, Some(spot), 0.3, 0.55);
+                    } else {
+                        let u = *t * *t * (3.0 - 2.0 * *t);
+                        leg.foot = leg.from.lerp(spot, u) + up * (GAIT.2 * (PI * *t).sin());
+                    }
+                }
+                None => {
+                    let far = leg.foot.distance(spot) > GAIT.0 || leg.foot.distance(pos + rot * hip) > THIGH + SHIN;
+                    if far && !stepping[1 - tripod(k)] {
+                        (leg.from, leg.step) = (leg.foot, Some(0.0));
+                        stepping[tripod(k)] = true;
+                    }
+                }
+            }
+        }
+        for (k, leg) in ride.legs.iter().enumerate() {
+            let (upper, lower) = leg_pose(k, rot.inverse() * (leg.foot - pos));
+            for (e, tf) in [(leg.thigh, upper), (leg.shin, lower)] {
+                if let Ok(mut t) = transforms.get_mut(e) {
+                    *t = tf;
+                }
+            }
+        }
+        // (A flash's turned a different way round each time it shows.)
+        for (k, &(flash, left)) in ride.flashes.iter().enumerate() {
+            if let Ok(mut t) = transforms.get_mut(flash) {
+                let roll = Quat::from_rotation_z((ride.blink * 37.0 + k as f32 * 2.0) % TAU);
+                (t.scale, t.rotation) = if left > 0.0 { (Vec3::ONE, roll) } else { (Vec3::splat(1e-4), Quat::IDENTITY) };
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Models, built from boxes, tubes and balls in their own frames.
 
@@ -3728,7 +4342,7 @@ fn assets(
     material: &mut impl FnMut(StandardMaterial) -> Handle<StandardMaterial>,
     wrecks: bool,
 ) -> VehicleAssets {
-    let builds: [fn() -> Vec<Part>; 4] = [motorcycle, sedan, jeep, helicopter];
+    let builds: [fn() -> Vec<Part>; 5] = [motorcycle, sedan, jeep, helicopter, arthropod];
     let looks = builds.map(|build| {
         let look = |part: Part| {
             let bounds = part.layers.iter().filter_map(|l| l.bounds()).map(|(c, h)| (c - h, c + h));
@@ -3743,6 +4357,7 @@ fn assets(
     });
     let wheels = Kind::ALL.map(|kind| [false, true].map(|back| wheel(kind, back)));
     let (rotor, blade, tail) = rotors();
+    let legs = arthropod_legs();
     let wreck = std::array::from_fn(|k| {
         // (Fewer for the motorcycle: it's small.)
         let pieces = if Kind::ALL[k] == Kind::Motorcycle { 5 } else { 10 };
@@ -3797,6 +4412,8 @@ fn assets(
         charred: material(solid(srgb(30, 28, 27), 1.0, 0.05)),
         needle: mesh(needle.mesh()),
         wreck,
+        legs: legs.map(|l| mesh(l.mesh())),
+        flash: mesh(muzzle_flash().mesh()),
     }
 }
 
@@ -3864,6 +4481,15 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     if let Some((main, tail)) = ride.rotors {
         thrown.push((Thrown::Whole(main, Transform::IDENTITY), HUB, Vec3::new(1.0, 0.05, 1.0)));
         thrown.push((Thrown::Whole(tail, Transform::IDENTITY), TAIL_HUB, Vec3::new(0.05, 0.6, 0.6)));
+    }
+    // (The arthropod's legs, each thigh and shin whole.)
+    for (k, leg) in ride.legs.iter().enumerate() {
+        let (upper, lower) = leg_pose(k, rot.inverse() * (leg.foot - pos));
+        for (part, at, long) in [(leg.thigh, upper, THIGH), (leg.shin, lower, SHIN)] {
+            let centre = at.transform_point(Vec3::Z * long * 0.5);
+            let offset = Transform::from_translation(at.translation - centre).with_rotation(at.rotation);
+            thrown.push((Thrown::Whole(part, offset), centre, Vec3::new(0.07, 0.07, long * 0.5)));
+        }
     }
     // (The doors and lids before what's inside.)
     // (Not the smallest of them, the lights on the dashboard: too small to see go.)
@@ -4211,6 +4837,11 @@ pub enum Role {
     /// A radio aerial, standing on its foot (its pivot), whipping back and
     /// forth as the vehicle speeds up and slows.
     Aerial,
+    /// The arthropod's: a stick in its cab (0 the left, that it walks by;
+    /// 1 the right, that turns it), leaning on its foot as it's pushed; a
+    /// turret (0 the left, 1 the right) on its ball, turned as it aims.
+    Stick(usize),
+    Turret(usize),
 }
 
 /// What a lamp is for: when it's lit ([`Ride::shines`]). Unlit, its lens
@@ -6097,6 +6728,38 @@ impl Pod {
         if x >= 0.0 { t } else { PI - t }
     }
 
+    /// Whether `p` is inside it (`inset` in from its skin).
+    fn inside(&self, p: Vec3, inset: f32) -> bool {
+        let s = &self.sections;
+        if p.z < s[0].0 || p.z > s[s.len() - 1].0 {
+            return false;
+        }
+        let (mid, w, down, up) = self.at(p.z, inset);
+        let (h, square) = if p.y >= mid { (up, self.square.1) } else { (down, self.square.0) };
+        (p.x.abs() / w.max(1e-6)).powf(square) + ((p.y - mid).abs() / h.max(1e-6)).powf(square) <= 1.0
+    }
+
+    /// Where a line out from `from` (inside it) along `dir` comes out
+    /// through its skin, `inset` in.
+    fn exit(&self, from: Vec3, dir: Vec3, inset: f32) -> Vec3 {
+        let (mut lo, mut hi) = (0.0, 4.0);
+        for _ in 0..40 {
+            let t = (lo + hi) * 0.5;
+            if self.inside(from + dir * t, inset) { lo = t } else { hi = t }
+        }
+        from + dir * lo
+    }
+
+    /// Which way it faces (out) where a line out from `from` along `dir`
+    /// comes out through it.
+    fn exit_normal(&self, from: Vec3, dir: Vec3) -> Vec3 {
+        let p = self.exit(from, dir, 0.0);
+        let (u, v) = (dir.any_orthonormal_vector(), dir.cross(dir.any_orthonormal_vector()));
+        let at = |d: Vec3| self.exit(from + d * 0.01, dir, 0.0);
+        let n = (at(u) - at(-u)).cross(at(v) - at(-v)).normalize_or(dir);
+        if n.dot(p - from) < 0.0 { -n } else { n }
+    }
+
     /// Its skin, `inset` in, in rings along it a step or so apart, `sides`
     /// round; its ends closed. Only over its top (from its widest on one
     /// side to the other's), if `arch`: open below.
@@ -6733,6 +7396,434 @@ fn rotors() -> (Shape, Shape, Shape) {
     (hub, blade, tail)
 }
 
+/// The arthropod's shell, an egg on its side: sections along it, nose
+/// first (as [`Pod`]'s); how square it is round below its widest and
+/// above; lined inside this far in.
+const SHELL: [(f32, f32, f32, f32, f32); 15] = [
+    (-1.0, 0.55, 0.015, 0.012, 0.012),
+    (-0.985, 0.55, 0.17, 0.15, 0.17),
+    (-0.95, 0.55, 0.32, 0.27, 0.31),
+    (-0.88, 0.55, 0.46, 0.36, 0.41),
+    (-0.76, 0.55, 0.58, 0.42, 0.47),
+    (-0.58, 0.55, 0.68, 0.45, 0.5),
+    (-0.32, 0.55, 0.75, 0.46, 0.51),
+    (0.0, 0.55, 0.78, 0.46, 0.51),
+    (0.32, 0.55, 0.77, 0.46, 0.5),
+    (0.58, 0.55, 0.71, 0.44, 0.47),
+    (0.78, 0.55, 0.6, 0.39, 0.41),
+    (0.91, 0.55, 0.44, 0.3, 0.31),
+    (0.975, 0.55, 0.26, 0.19, 0.19),
+    (0.995, 0.55, 0.1, 0.08, 0.08),
+    (1.0, 0.55, 0.015, 0.012, 0.012),
+];
+const SHELL_SQUARE: (f32, f32) = (2.3, 2.2);
+
+/// The arthropod's shell.
+fn shell() -> Pod {
+    Pod { sections: SHELL.to_vec(), square: SHELL_SQUARE }
+}
+
+/// The arthropod's sticks (left, right): where each stands on its console
+/// (it leans about there), and its knob, where the hand grips it.
+const STICKS: [(Vec3, Vec3); 2] = [(Vec3::new(-0.37, 0.5, -0.07), Vec3::new(-0.37, 0.77, -0.1)), (Vec3::new(0.37, 0.5, -0.07), Vec3::new(0.37, 0.77, -0.1))];
+/// Its turrets (left, right): each one's ball, which it turns about, set
+/// a little out from the shell low on its front; how far its muzzle is
+/// ahead of that, and how far either way it turns (yaw) and down and up
+/// (rad); how fast (rad/s).
+const TURRETS: [Vec3; 2] = [Vec3::new(-0.206, 0.255, -0.952), Vec3::new(0.206, 0.255, -0.952)];
+const BARREL: f32 = 0.5;
+const TRAVERSE: (f32, f32, f32) = (0.7, -0.6, 0.75);
+const SWIVEL: f32 = 4.0;
+/// Its spotlights (left, right): where each is on its front, and its bulb
+/// (sunk in it, the glass bulging out over it).
+const SPOTS: [Vec3; 2] = [Vec3::new(-0.34, 0.62, -0.941), Vec3::new(0.34, 0.62, -0.941)];
+const SPOTLIGHTS: [Vec3; 2] = [Vec3::new(-0.347, 0.621, -0.96), Vec3::new(0.347, 0.621, -0.96)];
+/// Its eyes, over its spotlights (left, right).
+const EYES: [Vec3; 2] = [Vec3::new(-0.14, 0.86, -0.941), Vec3::new(0.14, 0.86, -0.941)];
+/// Its exhausts (left, right): where each pipe comes up out of its back,
+/// and where it ends.
+const PIPES: [(Vec3, Vec3); 2] = [(Vec3::new(-0.3, 0.75, 0.82), Vec3::new(-0.48, 1.3, 1.14)), (Vec3::new(0.3, 0.75, 0.82), Vec3::new(0.48, 1.3, 1.14))];
+/// Its legs, the right ones (the left ones mirror them), front to back:
+/// where each is hinged, under its belly's edge; where its foot goes as it
+/// stands, and folded (out to the side, and back, from its middle). How
+/// long a thigh is (hip to knee), and a shin (knee to the tip of its
+/// foot).
+const LEGS: [(Vec3, Vec2, Vec2); 3] = [
+    (Vec3::new(0.491, 0.22, -0.618), Vec2::new(1.55, -1.65), Vec2::new(1.25, -1.15)),
+    (Vec3::new(0.594, 0.22, 0.012), Vec2::new(2.1, 0.0), Vec2::new(1.6, -0.15)),
+    (Vec3::new(0.496, 0.22, 0.624), Vec2::new(1.55, 1.75), Vec2::new(1.25, 1.2)),
+];
+const THIGH: f32 = 1.3;
+const SHIN: f32 = 1.3;
+
+/// The rim of the arthropod's open top, along it (where, how high): its
+/// shell's cut away over it. High over its front, its cowl, and dropping
+/// steeply behind that; low along its doors; up again behind the seat,
+/// over its back.
+const RIM: [(f32, f32); 10] = [(-1.2, 2.0), (-0.56, 2.0), (-0.46, 0.98), (-0.36, 0.78), (-0.22, 0.68), (0.36, 0.66), (0.56, 0.74), (0.74, 0.9), (0.86, 1.2), (1.2, 2.0)];
+/// Its doors: from and to along it (hinged at the front), their sills, how
+/// far out from its middle they're cut from its shell, and how wide the
+/// gap round them is.
+const HATCH: (f32, f32, f32, f32, f32) = (-0.22, 0.42, 0.38, 0.37, 0.022);
+/// The green of its belly comes up to this high round it, waving up and
+/// down so far, so many times round.
+const BELLY_LINE: (f32, f32, usize) = (0.31, 0.03, 14);
+
+/// How high the rim of the arthropod's open top is at `z`.
+fn rim_at(z: f32) -> f32 {
+    let k = RIM.iter().rposition(|r| r.0 <= z).unwrap_or(0).min(RIM.len() - 2);
+    let ((z0, y0), (z1, y1)) = (RIM[k], RIM[k + 1]);
+    y0 + (y1 - y0) * ((z - z0) / (z1 - z0)).clamp(0.0, 1.0)
+}
+
+/// What of `shape` is under the rim of the arthropod's open top.
+fn under_rim(shape: Shape) -> Shape {
+    let mut out = Shape::default();
+    for pair in RIM.windows(2) {
+        let ((z0, y0), (z1, y1)) = (pair[0], pair[1]);
+        let slab = shape.clone().clip(Vec3::Z * z0, Vec3::NEG_Z).clip(Vec3::Z * z1, Vec3::Z);
+        out.append(slab.clip(Vec3::new(0.0, y0, z0), Vec3::new(0.0, z1 - z0, -(y1 - y0)).normalize()));
+    }
+    out
+}
+
+/// Along the rim of the arthropod's open top on its right, `inset` in from
+/// its shell, from where it starts at the front (over the middle) to where
+/// it ends at the back: points about a step apart (closer where it turns
+/// fast).
+fn rim_edge(pod: &Pod, inset: f32) -> Vec<Vec3> {
+    // Where the rim's as high as the top of the shell: its ends.
+    let top = |z: f32| {
+        let (mid, _, _, up) = pod.at(z, inset);
+        rim_at(z) - (mid + up)
+    };
+    let end = |(mut a, mut b): (f32, f32)| {
+        for _ in 0..40 {
+            let z = (a + b) * 0.5;
+            if (top(z) > 0.0) == (top(a) > 0.0) { a = z } else { b = z }
+        }
+        (a + b) * 0.5
+    };
+    let (front, back) = (end((-0.56, -0.36)), end((0.74, 0.86)));
+    let at = |z: f32| pod.point(z, pod.round_to_y(z, rim_at(z).min(rim_at(z) - top(z) - 1e-4), 1.0, inset), inset);
+    let mut out = vec![at(front)];
+    let mut z = front;
+    while z < back {
+        z = (z + 0.0005).min(back);
+        let p = at(z);
+        if p.distance(out[out.len() - 1]) > 0.02 || z >= back {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// What of `shape` is on the arthropod's door on `side`, and the rest.
+fn hatch_cut(shape: &Shape, side: f32) -> (Shape, Shape) {
+    let out = Vec3::X * side;
+    let (z0, z1, sill, x, _) = HATCH;
+    let beyond = shape.clone().clip(out * x, -out);
+    let door = beyond.clone().clip(Vec3::Z * z0, Vec3::NEG_Z).clip(Vec3::Z * z1, Vec3::Z).clip(Vec3::Y * sill, Vec3::NEG_Y);
+    let mut rest = shape.clone().clip(out * x, out);
+    rest.append(beyond.clone().clip(Vec3::Z * z0, Vec3::Z));
+    rest.append(beyond.clone().clip(Vec3::Z * z1, Vec3::NEG_Z));
+    rest.append(beyond.clip(Vec3::Z * z0, Vec3::NEG_Z).clip(Vec3::Z * z1, Vec3::Z).clip(Vec3::Y * sill, Vec3::Y));
+    (door, rest)
+}
+
+/// What of `shape` (the arthropod's shell) is under the line of its green
+/// belly, waving round it, and the rest: in narrow wedges round its middle,
+/// each cut by the plane through its middle and where the line meets its
+/// skin either side of the wedge.
+fn belly_cut(pod: &Pod, shape: Shape) -> (Shape, Shape) {
+    let (low, mut high) = split(shape, Vec3::Y * (BELLY_LINE.0 + 0.12), Vec3::Y);
+    let mut green = Shape::default();
+    let wedges = BELLY_LINE.2 * 4;
+    let middle = Vec3::Y * SHELL[7].1;
+    let round = |k: usize| TAU * k as f32 / wedges as f32;
+    let way = |a: f32| Vec3::new(a.sin(), 0.0, a.cos());
+    let line = |a: f32| {
+        let y = BELLY_LINE.0 + BELLY_LINE.1 * (a * BELLY_LINE.2 as f32).sin();
+        pod.exit(Vec3::Y * y, way(a), 0.0)
+    };
+    for k in 0..wedges {
+        let (a, b) = (round(k), round(k + 1));
+        let past = |t: f32| Vec3::new(t.cos(), 0.0, -t.sin());
+        let wedge = low.clone().clip(Vec3::ZERO, -past(a)).clip(Vec3::ZERO, past(b));
+        let (pa, pb) = (line(a), line(b));
+        let n = (pa - middle).cross(pb - middle).normalize();
+        let n = if n.y < 0.0 { -n } else { n };
+        let (under, over) = split(wedge, middle, n);
+        green.append(under);
+        high.append(over);
+    }
+    (green, high)
+}
+
+/// The arthropod: an egg of a body on six legs, open on top. Its shell
+/// painted over its green belly (the line between them waving round it),
+/// lined inside; a door in either side, under the rim's dip there; its
+/// spotlights low on its front, glass bulging over each sunk bulb, its eyes
+/// over them; its two turrets under them on their balls; two exhausts up
+/// out of its back. In its cab: the seat in its middle, its back standing
+/// up out of the top; a console either side with a stick on it (the left
+/// to walk with, the right to turn), a screen ahead, a footrest. Its legs
+/// are made apart ([`arthropod_legs`]), each in its socket under its
+/// belly's edge.
+fn arthropod() -> Vec<Part> {
+    let mut m = Model::default();
+    let [mut body, mut paint, glass, lamps] = [(); 4].map(|_| Shape::default());
+    let v = Vec3::new;
+    let pod = shell();
+    let mut skin = under_rim(pod.shape(0.0, 48, false, Color::WHITE));
+    let mut lining = under_rim(pod.shape(LINING, 48, false, c(LAVENDER)).inside_out());
+    // The rim round the top, its edge between the skin and the lining:
+    // the doors' stretches of it on them, the rest on the shell.
+    let edge = rim_edge(&pod, LINING * 0.5);
+    let (z0, z1, sill, _, gap) = HATCH;
+    let along = |from: f32, to: f32, side: f32| -> Vec<Vec3> {
+        edge.iter().filter(|p| p.z >= from && p.z <= to).map(|p| v(p.x * side, p.y, p.z)).collect()
+    };
+    let mut front: Vec<Vec3> = along(-2.0, z0 - gap, -1.0).into_iter().rev().collect();
+    front.extend(along(-2.0, z0 - gap, 1.0).into_iter().skip(1));
+    let mut back = along(z1 + gap, 2.0, 1.0);
+    back.extend(along(z1 + gap, 2.0, -1.0).into_iter().rev().skip(1));
+    for rod in [front, back] {
+        sweep(&mut body, &rod, FRAME_R.0, 6, c(TRIM));
+    }
+    for side in [-1.0f32, 1.0] {
+        let hinge = pod.point(z0, pod.round_to_y(z0, (sill + rim_at(z0)) * 0.5, side, 0.0), 0.0);
+        let door = m.part(Role::Door(side), hinge);
+        let (cut, rest) = hatch_cut(&skin, side);
+        skin = rest;
+        door[PAINT].append(cut);
+        let (cut, rest) = hatch_cut(&lining, side);
+        lining = rest;
+        door[BODY].append(cut);
+        sweep(&mut door[BODY], &along(z0 + gap, z1 - gap, side), FRAME_R.0, 6, c(TRIM));
+        hatch_frame(&mut door[BODY], &pod, side, gap);
+        hatch_frame(&mut body, &pod, side, -gap);
+        // Its handle: a bar on two stand-offs, outside towards the back.
+        let (z, y) = (z1 - 0.12, rim_at(z1) - 0.09);
+        let t = pod.round_to_y(z, y, side, 0.0);
+        let (at, out) = (pod.point(z, t, 0.0), pod.normal(z, t));
+        for dz in [-0.045f32, 0.045] {
+            door[BODY].tube(at + Vec3::Z * dz - out * 0.005, at + Vec3::Z * dz + out * 0.025, (0.007, 0.007), 6, c(METAL));
+        }
+        door[BODY].tube(at + out * 0.03 - Vec3::Z * 0.06, at + out * 0.03 + Vec3::Z * 0.06, (0.011, 0.011), 8, c(METAL));
+    }
+    let (green, top) = belly_cut(&pod, skin);
+    body.append(green.coloured(c(BELLY_GREEN)));
+    paint.append(top);
+    body.append(lining);
+    arthropod_front(&mut m, &mut body, &pod);
+    arthropod_cab(&mut m, &mut body, &pod);
+    // The exhausts, up out of its back: each pipe a darker band near its
+    // end, its mouth sooty.
+    for (from, to) in PIPES {
+        let way = (to - from).normalize();
+        body.tube(from, to - way * 0.1, (0.05, 0.05), 10, c(PIPE));
+        body.tube(to - way * 0.1, to - way * 0.06, (0.056, 0.056), 10, c(TRIM));
+        body.tube(to - way * 0.06, to, (0.05, 0.05), 10, c(PIPE));
+        body.tube(to - way * 0.01, to + way * 0.003, (0.038, 0.038), 10, c((20, 20, 22)));
+    }
+    // A socket under its belly's edge for each leg.
+    for k in 0..6 {
+        let (hip, ..) = leg(k);
+        let out = pod.exit_normal(Vec3::Y * hip.y, (hip * Vec3::new(1.0, 0.0, 1.0)).normalize());
+        body.tube(hip - out * 0.02, hip + out * 0.025, (0.105, 0.105), 12, c(JOINT));
+    }
+    m.shell([body, paint, glass, lamps], (-0.5, 0.5));
+    m.done()
+}
+
+/// The frame round the arthropod's door on `side`: rods up its front and
+/// back edges and along its sill, `gap` out from them into the door (or
+/// back into the shell, where it's negative) between its skin and lining.
+fn hatch_frame(s: &mut Shape, pod: &Pod, side: f32, gap: f32) {
+    let (z0, z1, sill, ..) = HATCH;
+    let inset = LINING * 0.5;
+    let up = |z: f32, from: f32| steps(0.0, 1.0, 14).map(|u| {
+        let y = from + (rim_at(z) - from) * u;
+        pod.point(z, pod.round_to_y(z, y, side, inset), inset)
+    }).collect::<Vec<Vec3>>();
+    let sill = sill + gap;
+    sweep(s, &up(z0 + gap, sill), FRAME_R.1, 6, c(TRIM));
+    sweep(s, &up(z1 - gap, sill), FRAME_R.1, 6, c(TRIM));
+    let low: Vec<Vec3> = steps(z0 + gap, z1 - gap, 16).map(|z| pod.point(z, pod.round_to_y(z, sill, side, inset), inset)).collect();
+    sweep(s, &low, FRAME_R.1, 6, c(TRIM));
+}
+
+/// The arthropod's front: its spotlights (a ring standing out from the
+/// shell round a bowl sunk in it, its bulb in that, glass bulging out over
+/// it), its eyes over them (lit while someone's in it), and its turrets
+/// low under them, each a barrel on a ball in a socket.
+fn arthropod_front(m: &mut Model, body: &mut Shape, pod: &Pod) {
+    for k in 0..2 {
+        let at = SPOTS[k];
+        let out = pod.exit_normal(at * Vec3::new(1.0, 1.0, 0.0), Vec3::NEG_Z);
+        let lamp = m.part(Role::Lamp(Lamp::Head(k)), at);
+        let place = |shape: Shape| shape.turned(Quat::from_rotation_arc(Vec3::X, out)).moved(at);
+        let mut ring = Shape::default();
+        lathe(&mut ring, Vec3::ZERO, &[(-0.005, 0.112), (-0.005, 0.135), (0.045, 0.135), (0.05, 0.128), (0.05, 0.112), (-0.005, 0.112)], 20, |_| c(TRIM));
+        lamp[BODY].append(place(ring));
+        let mut bowl = Shape::default();
+        lathe(&mut bowl, Vec3::ZERO, &[(0.04, 0.113), (0.002, 0.03), (-0.003, 0.0)], 20, |_| c((250, 246, 228)));
+        bowl.ball(Vec3::X * 0.018, Vec3::splat(0.022), 1, c((255, 250, 235)));
+        lamp[LAMPS].append(place(bowl));
+        let mut lens = Shape::default();
+        dome(&mut lens, Vec3::X * 0.05, 0.12, Vec3::X, c((210, 225, 235)));
+        lamp[GLASS].append(place(lens));
+        // An eye: a red lens in a dark ring.
+        let eye = EYES[k];
+        let out = pod.exit_normal(eye * Vec3::new(1.0, 1.0, 0.0), Vec3::NEG_Z);
+        body.tube(eye - out * 0.004, eye + out * 0.018, (0.07, 0.07), 14, c(DARK));
+        dome(&mut m.part(Role::Lamp(Lamp::Dash), (EYES[0] + EYES[1]) * 0.5)[LAMPS], eye + out * 0.016, 0.052, out, c((255, 64, 52)));
+        // A turret: in its socket, a ball with the barrel on it, a collar
+        // round the barrel and a ring round its muzzle, its bore dark.
+        let at = TURRETS[k];
+        let out = pod.exit_normal(at * Vec3::new(1.0, 1.0, 0.0), Vec3::NEG_Z);
+        let skin = pod.exit(at * Vec3::new(1.0, 1.0, 0.0), Vec3::NEG_Z, 0.0);
+        body.tube(skin - out * 0.005, skin + out * 0.02, (0.125, 0.125), 16, c(DARK));
+        let turret = &mut m.part(Role::Turret(k), at)[BODY];
+        turret.ball(at, Vec3::splat(0.092), 2, c((120, 84, 44)));
+        let ahead = |d: f32| at + Vec3::NEG_Z * d;
+        turret.tube(ahead(0.06), ahead(BARREL - 0.06), (0.038, 0.034), 12, c(BRASS));
+        turret.tube(ahead(0.1), ahead(0.16), (0.058, 0.058), 12, c(BRASS));
+        turret.tube(ahead(BARREL - 0.07), ahead(BARREL), (0.047, 0.047), 12, c(BRASS));
+        turret.tube(ahead(BARREL - 0.02), ahead(BARREL + 0.003), (0.024, 0.024), 10, c((24, 22, 20)));
+    }
+}
+
+/// The arthropod's cab: its floor, a footrest at its front; the seat in its
+/// middle, its back standing up out of the top, rounded; a console either
+/// side, a stick on each (parts of their own, leaning as they're pushed);
+/// a screen across its front, under the cowl.
+fn arthropod_cab(m: &mut Model, body: &mut Shape, pod: &Pod) {
+    let v = Vec3::new;
+    let floor = ARTHROPOD.floor;
+    let inset = LINING + 0.01;
+    let zs: Vec<f32> = steps(-0.74, 0.66, 20).collect();
+    deck(body, &zs, |z| pod.point(z, pod.round_to_y(z, floor, 1.0, inset), inset).x, (floor - 0.03, floor), c(DARK));
+    body.cuboid(v(0.0, floor + 0.035, -0.34), v(0.26, 0.015, 0.075), Quat::from_rotation_x(0.5), c(TRIM));
+    // The seat: its cushion on a pedestal, its back rounded off at the top.
+    let seat = c((150, 140, 184));
+    slab(body, (-0.16, 0.16), (floor, 0.33), (0.18, 0.5), c(DARK));
+    body.append(loft(&[(0.1, 0.38, 0.2, 0.05), (0.13, 0.39, 0.245, 0.065), (0.52, 0.39, 0.245, 0.065), (0.56, 0.38, 0.2, 0.05)], 3.0, 16, seat));
+    let back = loft(&[(0.0, 0.0, 0.23, 0.05), (0.03, 0.0, 0.245, 0.065), (0.7, 0.0, 0.245, 0.065), (0.84, 0.0, 0.22, 0.065), (0.92, 0.0, 0.16, 0.06), (0.96, 0.0, 0.06, 0.04)], 3.0, 16, seat);
+    body.append(back.turned(Quat::from_rotation_x(0.2) * Quat::from_rotation_x(-PI / 2.0)).moved(v(0.0, 0.43, 0.6)));
+    // The consoles, and the sticks on them, each in its boot.
+    for (k, &(foot, knob)) in STICKS.iter().enumerate() {
+        let x = foot.x;
+        slab(body, span(x - 0.09, x + 0.09), (floor, foot.y - 0.01), (-0.34, 0.1), c((128, 120, 160)));
+        body.tube(foot - Vec3::Y * 0.012, foot + Vec3::Y * 0.02, (0.045, 0.032), 10, c(DARK));
+        let stick = &mut m.part(Role::Stick(k), foot)[BODY];
+        stick.tube(foot, knob - (knob - foot).normalize() * 0.025, (0.014, 0.012), 8, c(METAL));
+        stick.ball(knob, Vec3::new(0.034, 0.042, 0.034), 1, c(DARK));
+        stick.cuboid(knob + v(0.0, 0.0, -0.035), v(0.008, 0.012, 0.01), Quat::IDENTITY, c((190, 40, 36)));
+    }
+    // The screen, on a panel across its front under the cowl.
+    let tilt = Quat::from_rotation_x(-0.45);
+    body.cuboid(v(0.0, 0.74, -0.5), v(0.36, 0.11, 0.02), tilt, c(DARK));
+    // (A map of what's about on it: rings round the middle, lines across.)
+    let at = |x: f32, y: f32, out: f32| v(0.0, 0.74, -0.5) + tilt * v(x, y, out);
+    let screen = &mut m.part(Role::Lamp(Lamp::Dash), v(0.0, 0.74, -0.5))[LAMPS];
+    screen.cuboid(at(0.0, 0.0, 0.022), v(0.2, 0.075, 0.003), tilt, c((90, 220, 196)));
+    let line = c((30, 110, 100));
+    for x in [-0.13f32, -0.065, 0.065, 0.13] {
+        screen.cuboid(at(x, 0.0, 0.0255), v(0.0025, 0.07, 0.0005), tilt, line);
+    }
+    screen.cuboid(at(0.0, 0.0, 0.0295), v(0.195, 0.0025, 0.0005), tilt, line);
+    for r in [0.03f32, 0.06] {
+        screen.ring(at(0.0, 0.0, 0.034), tilt * Quat::from_rotation_x(PI / 2.0), (r, 0.0025), (24, 3), line);
+    }
+}
+
+/// The arthropod's leg `k` (0 the left front, 1 the right front, then the
+/// middle ones and the back ones): its hip, and where its foot goes
+/// standing and folded (out, back).
+fn leg(k: usize) -> (Vec3, Vec2, Vec2) {
+    let (hip, stand, folded) = LEGS[k / 2];
+    let side = if k.is_multiple_of(2) { -1.0 } else { 1.0 };
+    (hip * Vec3::new(side, 1.0, 1.0), stand * Vec2::new(side, 1.0), folded * Vec2::new(side, 1.0))
+}
+
+/// Where a leg hinged at `hip` with its foot at `foot` has its knee (both
+/// in its frame, and the knee): bent up (towards `up`), its thigh and shin
+/// as long as they are; with the foot out of its reach, straight out
+/// towards it.
+fn knee(hip: Vec3, foot: Vec3, up: Vec3) -> Vec3 {
+    let d = (foot - hip).length().clamp((SHIN - THIGH).abs() + 1e-3, THIGH + SHIN - 1e-3);
+    let way = (foot - hip).normalize_or(-up);
+    let bend = (up - way * up.dot(way)).normalize_or(way.any_orthonormal_vector());
+    let along = (THIGH * THIGH - SHIN * SHIN + d * d) / (2.0 * d);
+    hip + way * along + bend * (THIGH * THIGH - along * along).max(0.0).sqrt()
+}
+
+/// Where the arthropod's leg `k`'s thigh and shin are (each placed where
+/// it's hinged and turned along it), its foot at `foot` (all in its frame).
+fn leg_pose(k: usize, foot: Vec3) -> (Transform, Transform) {
+    let (hip, ..) = leg(k);
+    let knee = knee(hip, foot, Vec3::Y);
+    let (upper, lower) = limbs(hip, knee, foot);
+    (Transform::from_translation(hip).with_rotation(upper), Transform::from_translation(knee).with_rotation(lower))
+}
+
+/// How a leg's thigh and shin are turned to go from `hip` through `knee`
+/// to `foot` (each lying along its own z from where it's hinged, its x the
+/// hinge's axis).
+fn limbs(hip: Vec3, knee: Vec3, foot: Vec3) -> (Quat, Quat) {
+    let hinge = (knee - hip).cross(foot - knee).normalize_or((knee - hip).any_orthonormal_vector());
+    let along = |a: Vec3, b: Vec3| {
+        let z = (b - a).normalize_or(Vec3::NEG_Y);
+        let x = (hinge - z * hinge.dot(z)).normalize_or(z.any_orthonormal_vector());
+        Quat::from_mat3(&Mat3::from_cols(x, z.cross(x), z))
+    };
+    (along(hip, knee), along(knee, foot))
+}
+
+/// The arthropod's colours: its belly, its lining, its legs and their
+/// joints, its turrets, its pipes.
+const BELLY_GREEN: (u8, u8, u8) = (118, 176, 64);
+const LAVENDER: (u8, u8, u8) = (178, 172, 206);
+const LEG_PINK: (u8, u8, u8) = (226, 176, 186);
+const JOINT: (u8, u8, u8) = (150, 112, 124);
+const BRASS: (u8, u8, u8) = (214, 146, 64);
+const PIPE: (u8, u8, u8) = (150, 152, 156);
+
+/// The arthropod's legs (see [`VehicleAssets::legs`]): a thigh, its ball
+/// at the hip, tapering out to the ball of its knee, a collar round it
+/// short of that; a shin, tapering from the knee to its ankle (a collar
+/// round it there), then its foot to a point.
+fn arthropod_legs() -> [Shape; 2] {
+    let along = |z: f32| Vec3::Z * z;
+    let mut thigh = Shape::default();
+    thigh.ball(Vec3::ZERO, Vec3::splat(0.085), 1, c(JOINT));
+    thigh.tube(along(0.04), along(THIGH - 0.05), (0.072, 0.056), 10, c(LEG_PINK));
+    thigh.tube(along(THIGH - 0.2), along(THIGH - 0.16), (0.068, 0.068), 12, c(JOINT));
+    thigh.ball(along(THIGH), Vec3::splat(0.078), 1, c(JOINT));
+    let mut shin = Shape::default();
+    let ankle = SHIN - 0.34;
+    shin.tube(along(0.05), along(SHIN - 0.1), (0.056, 0.03), 10, c(LEG_PINK));
+    shin.tube(along(ankle - 0.025), along(ankle + 0.025), (0.06, 0.06), 12, c(JOINT));
+    shin.tube(along(SHIN - 0.12), along(SHIN), (0.034, 0.003), 8, c(JOINT));
+    [thigh, shin]
+}
+
+/// The flash at a turret's muzzle (its middle on it, out along -z).
+fn muzzle_flash() -> Shape {
+    let mut s = Shape::default();
+    let hot = srgb(255, 226, 150);
+    for k in 0..3 {
+        let turn = Quat::from_rotation_z(PI * k as f32 / 3.0);
+        let (a, b) = (turn * Vec3::new(-0.07, 0.0, 0.0), turn * Vec3::new(0.07, 0.0, 0.0));
+        s.quad([a, b, b + Vec3::NEG_Z * 0.04, a + Vec3::NEG_Z * 0.04], turn * Vec3::Y, hot);
+        s.quad([a, b, b + Vec3::NEG_Z * 0.04, a + Vec3::NEG_Z * 0.04], turn * Vec3::NEG_Y, hot);
+    }
+    s.tube(Vec3::ZERO, Vec3::NEG_Z * 0.2, (0.05, 0.0), 6, hot);
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6830,6 +7921,8 @@ mod tests {
         handling: Handling::DEFAULT,
         stick: 0.0,
         indicate: false,
+        turn: 0.0,
+        kneel: false,
     };
     const BRAKE: Controls = Controls { throttle: -1.0, ..AHEAD };
     const NOTHING: Controls = Controls { throttle: 0.0, ..AHEAD };
@@ -7536,6 +8629,114 @@ mod tests {
         assert!(v.grounded && v.pos.y.abs() < 0.05 && v.rotor < 0.01, "at {} rotor {}", v.pos, v.rotor);
     }
 
+    /// `v` (an arthropod) driven for `seconds`, asked to do `c`, eprinting
+    /// where it is now and then if `log`.
+    fn walk(v: &mut Vehicle, world: &mut Rig, c: Controls, seconds: f32, log: bool) {
+        for k in 0..(seconds / DT).round() as usize {
+            world.frame(v, c, true);
+            if log && k % 15 == 0 {
+                eprintln!("at {:.2} up {:.2} ahead {:.2} height {:.2} held {} vel {:.2}", v.pos, v.rot * Vec3::Y, v.ahead(), v.height, v.grounded, v.vel);
+            }
+        }
+    }
+
+    #[test]
+    fn the_arthropod_stands_walks_turns_and_folds() {
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY);
+        // Empty, it lies on its belly.
+        for _ in 0..30 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(v.grounded && v.pos.y.abs() < 0.02 && v.fold == 0.0, "at {}", v.pos);
+        // Someone in it: up on its legs, as high as it's asked.
+        walk(&mut v, &mut world, NOTHING, 2.5, false);
+        assert!(v.grounded && v.fold == 1.0 && (v.pos.y - STANCE.1).abs() < 0.05 && v.vel.length() < 0.05, "at {} going {}", v.pos, v.vel);
+        // Space lifts it, C lets it down, within limits.
+        walk(&mut v, &mut world, Controls { lift: 1.0, ..NOTHING }, 2.0, false);
+        walk(&mut v, &mut world, NOTHING, 1.0, false);
+        assert!((v.stance - STANCE.2).abs() < 1e-4 && (v.pos.y - STANCE.2).abs() < 0.05, "at {}", v.pos);
+        walk(&mut v, &mut world, Controls { lift: -1.0, ..NOTHING }, 3.0, false);
+        walk(&mut v, &mut world, NOTHING, 1.0, false);
+        assert!((v.stance - STANCE.0).abs() < 1e-4 && (v.pos.y - STANCE.0).abs() < 0.05, "at {}", v.pos);
+        // Walking ahead, back, sideways: as fast as it walks that way, level.
+        for (c, speed) in [(AHEAD, WALK.0), (BRAKE, WALK.0 * WALK.1), (Controls { steer: 1.0, ..NOTHING }, WALK.0 * WALK.2)] {
+            walk(&mut v, &mut world, c, 2.0, false);
+            assert!((v.vel.length() - speed).abs() < 0.1 && (v.rot * Vec3::Y).y > 0.999 && (v.pos.y - STANCE.0).abs() < 0.05, "{c:?}: going {} at {}", v.vel, v.pos);
+        }
+        assert!(v.vel.x > 0.0);
+        walk(&mut v, &mut world, NOTHING, 1.0, false);
+        assert!(v.vel.length() < 0.05);
+        // Asked to turn left (its driver looking that way), it comes round
+        // to face there; its facing goes round with it.
+        let (yaw, facing) = (v.yaw(), v.facing);
+        for _ in 0..90 {
+            let turn = wrap(yaw + 1.0 - v.facing);
+            world.frame(&mut v, Controls { turn, ..NOTHING }, true);
+        }
+        assert!((wrap(v.yaw() - yaw) - 1.0).abs() < 0.02 && (wrap(v.facing - facing) - 1.0).abs() < 0.02, "yaw {} facing {}", v.yaw(), v.facing);
+        // Let down to get out of: folded, on its belly; and so with no one in it.
+        walk(&mut v, &mut world, Controls { kneel: true, ..NOTHING }, 1.5, false);
+        assert!(v.fold == 0.0 && v.pos.y.abs() < 0.03, "at {}", v.pos);
+        walk(&mut v, &mut world, NOTHING, 2.0, false);
+        for _ in 0..120 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(v.fold == 0.0 && v.pos.y.abs() < 0.03 && v.grounded && v.vel.length() < 0.05, "at {}", v.pos);
+    }
+
+    #[test]
+    fn the_arthropod_climbs_a_wall_onto_the_ceiling_and_hangs_there() {
+        // A wall ahead (its face at z = -6), a ceiling out from its top (its
+        // underside 8 m up).
+        let mut tris = block(Vec3::new(-20.0, 0.0, -10.0), Vec3::new(20.0, 12.0, -6.0));
+        tris.extend(block(Vec3::new(-20.0, 8.0, -6.0), Vec3::new(20.0, 9.0, 20.0)));
+        let mut world = floor(tris);
+        let mut v = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY);
+        walk(&mut v, &mut world, NOTHING, 2.0, false);
+        // Up the wall...
+        let mut on_wall = false;
+        for _ in 0..240 {
+            world.frame(&mut v, AHEAD, true);
+            let up = v.rot * Vec3::Y;
+            on_wall |= up.z > 0.98 && v.pos.y > 3.0 && v.grounded;
+        }
+        assert!(on_wall, "at {} up {}", v.pos, v.rot * Vec3::Y);
+        // ...and onto the ceiling, walking along it upside down.
+        walk(&mut v, &mut world, AHEAD, 2.5, false);
+        let up = v.rot * Vec3::Y;
+        assert!(up.y < -0.98 && v.grounded && v.pos.z > 0.0 && v.pos.z < 15.0 && (v.pos.y - (8.0 - STANCE.1)).abs() < 0.1, "at {} up {up}", v.pos);
+        // Let go of the keys, it hangs there.
+        walk(&mut v, &mut world, NOTHING, 2.0, false);
+        let at = v.pos;
+        walk(&mut v, &mut world, NOTHING, 2.0, false);
+        assert!(v.pos.distance(at) < 0.02 && v.grounded, "from {at} to {}", v.pos);
+        // With no one in it, it lets go and drops.
+        for _ in 0..240 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(v.pos.y < 2.0, "still up at {}", v.pos);
+    }
+
+    #[test]
+    fn the_arthropod_walks_round_an_edge_and_down_the_far_side() {
+        // A block 5 m high, the arthropod on top of it, walking off its end
+        // (at z = -4): round the edge, down its face to the floor.
+        let mut world = floor(block(Vec3::new(-10.0, 0.0, -4.0), Vec3::new(10.0, 5.0, 10.0)));
+        let mut v = Vehicle::new(Kind::Arthropod, Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY);
+        walk(&mut v, &mut world, NOTHING, 2.0, false);
+        assert!((v.pos.y - 5.0 - STANCE.1).abs() < 0.05);
+        let mut on_face = false;
+        for _ in 0..360 {
+            world.frame(&mut v, AHEAD, true);
+            let up = v.rot * Vec3::Y;
+            on_face |= up.z < -0.98 && v.grounded && v.pos.y < 4.0;
+            assert!(v.grounded || v.pos.y > 4.5, "let go at {} up {up}", v.pos);
+        }
+        let up = v.rot * Vec3::Y;
+        assert!(on_face && up.y > 0.98 && v.pos.y < STANCE.1 + 0.2 && v.pos.z < -6.0, "at {} up {up}", v.pos);
+    }
+
     /// Do two triangles in one plane (in its coordinates) overlap by more
     /// than their edges?
     fn overlap(a: &[Vec2; 3], b: &[Vec2; 3]) -> bool {
@@ -7559,7 +8760,7 @@ mod tests {
     fn nothing_in_the_models_is_drawn_twice() {
         // Faces in one plane, facing one way (glass both ways, as it's
         // drawn), overlapping: they'd flicker.
-        let builds: [fn() -> Vec<Part>; 4] = [motorcycle, sedan, jeep, helicopter];
+        let builds: [fn() -> Vec<Part>; 5] = [motorcycle, sedan, jeep, helicopter, arthropod];
         let mut wrong = Vec::new();
         for (kind, build) in Kind::ALL.into_iter().zip(builds) {
             let mut tris: Vec<[Vec3; 3]> = Vec::new();
@@ -7667,6 +8868,10 @@ mod tests {
             cabin: 0.0,
             glow: None,
             puff: 0.0,
+            legs: Vec::new(),
+            flashes: Vec::new(),
+            gun: 0,
+            reload: 0.0,
         };
         // Ten pistol shots' worth, and nothing from a bump.
         ride.harm(10.0 * settings.gun_damage, &settings);
@@ -7855,6 +9060,8 @@ mod tests {
         w.insert_resource(crate::hands::Hands::default());
         w.insert_resource(Grip::default());
         w.insert_resource(Props::default());
+        w.insert_resource(ButtonInput::<MouseButton>::default());
+        w.insert_resource(crate::ragdoll::Ragdolls::default());
         let e = spawned(&mut w, Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY));
         // (Its boxes among the world's, as they are from its first frame.)
         bevy::ecs::system::RunSystemOnce::run_system_once(&mut w, register).unwrap();
@@ -7874,7 +9081,9 @@ mod tests {
         w.run_system_once(drive).unwrap();
         w.run_system_once(register).unwrap();
         w.run_system_once(ride_along).unwrap();
+        w.run_system_once(gunnery).unwrap();
         w.run_system_once(animate).unwrap();
+        w.run_system_once(stride).unwrap();
     }
 
     /// Frames of `w` (the keys `held` each one) until whoever's getting in
@@ -8113,7 +9322,7 @@ mod tests {
     /// cage's bars; not the seats, the floor and the dashboard, which
     /// whoever's in it sits up against).
     fn in_the_way(kind: Kind, side: f32, open: f32, over: f32) -> Vec<[Vec3; 3]> {
-        let builds: [fn() -> Vec<Part>; 4] = [motorcycle, sedan, jeep, helicopter];
+        let builds: [fn() -> Vec<Part>; 5] = [motorcycle, sedan, jeep, helicopter, arthropod];
         let parts = builds[kind as usize]();
         let front = parts.iter().filter(|p| p.role == Role::Door(side)).map(|p| p.pivot.z).fold(f32::MAX, f32::min);
         let mut tris = Vec::new();
@@ -8208,6 +9417,106 @@ mod tests {
                 assert_eq!(v.way_in(at).is_some(), kind == Kind::Motorcycle, "{kind:?}: in from {at}");
             }
         }
+    }
+
+    #[test]
+    fn the_arthropod_is_got_into_folded_its_guns_in_hand_and_lets_itself_down_to_be_got_out_of() {
+        let (mut w, e) = by_a(Kind::Arthropod, -1.6, 0.3, Vec::new());
+        w.resource_mut::<PlayerSettings>().weapon = Weapon::Gun;
+        let ride = |w: &World| w.get::<Ride>(e).unwrap().v.clone();
+        let controls = |w: &World| w.get::<Ride>(e).unwrap().controls;
+        // Got into folded, by its door: kept folded down meanwhile, the gun
+        // put away (the hands are for its sticks).
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Driving>().boarding.is_some_and(|b| !b.out && b.side < 0.0));
+        assert!(controls(&w).kneel && w.resource::<Player>().seat.is_some_and(|s| s.armed && s.framed));
+        until_done(&mut w, &[]);
+        assert!(w.resource::<PlayerSettings>().weapon == Weapon::Empty && w.resource::<Driving>().stowed == Some(Weapon::Gun));
+        frame(&mut w, &[KeyCode::KeyW]);
+        assert!(!controls(&w).kneel && controls(&w).throttle == 1.0);
+        // Stood up: E lets it down on its belly first (its keys let go of
+        // meanwhile), and once it's down, out by the door.
+        w.get_mut::<Ride>(e).unwrap().v.fold = 1.0;
+        frame(&mut w, &[KeyCode::KeyE]);
+        assert!(w.resource::<Driving>().kneeling && w.resource::<Driving>().boarding.is_none() && w.resource::<Player>().seat.is_some());
+        frame(&mut w, &[KeyCode::KeyW, KeyCode::KeyE]);
+        assert!(controls(&w).kneel && controls(&w).throttle == 0.0 && w.resource::<Driving>().kneeling);
+        w.get_mut::<Ride>(e).unwrap().v.fold = 0.0;
+        frame(&mut w, &[]);
+        assert!(!w.resource::<Driving>().kneeling && w.resource::<Driving>().boarding.is_some_and(|b| b.out));
+        until_done(&mut w, &[]);
+        frame(&mut w, &[]);
+        let p = w.resource::<Player>();
+        assert!(p.seat.is_none() && ride(&w).beside(p.pos) == Some(-1.0), "out at {}", p.pos);
+        assert!(w.resource::<PlayerSettings>().weapon == Weapon::Gun && w.resource::<Driving>().stowed.is_none());
+    }
+
+    #[test]
+    fn the_arthropod_holds_the_view_in_its_frame_and_aims_and_fires_its_guns_where_it_looks() {
+        let (mut w, e) = by_a(Kind::Arthropod, -1.6, 0.3, Vec::new());
+        frame(&mut w, &[KeyCode::KeyE]);
+        until_done(&mut w, &[]);
+        // Up a wall (its nose straight up, its belly to the wall at its
+        // back): the view, ahead and level in its frame, looks up the wall,
+        // in third person as in first; and a little to its left, as far
+        // round in its frame.
+        let wall = Quat::from_rotation_x(PI / 2.0);
+        for third in [false, true] {
+            w.resource_mut::<Player>().third_person = third;
+            {
+                let mut ride = w.get_mut::<Ride>(e).unwrap();
+                (ride.v.rot, ride.v.facing) = (wall, 0.7);
+            }
+            let mut p = w.resource_mut::<Player>();
+            (p.yaw, p.pitch) = (0.7, 0.0);
+            frame(&mut w, &[]);
+            let p = w.resource::<Player>();
+            assert!((p.look_rotation() * Vec3::NEG_Z).distance(Vec3::Y) < 1e-3, "third {third}: looking {}", p.look_rotation() * Vec3::NEG_Z);
+            assert!((p.heading - 0.7).abs() < 1e-5 && w.get::<Ride>(e).unwrap().controls.turn.abs() < 1e-5);
+            w.resource_mut::<Player>().yaw = 0.9;
+            frame(&mut w, &[]);
+            let p = w.resource::<Player>();
+            let look = p.look_rotation() * Vec3::NEG_Z;
+            assert!((look - Vec3::new(-0.2f32.sin(), 0.2f32.cos(), 0.0)).length() < 1e-3, "{look}");
+            assert!((w.get::<Ride>(e).unwrap().controls.turn - 0.2).abs() < 1e-4);
+        }
+        // Back upright, its facing comes to its yaw, the view kept where it
+        // looks.
+        {
+            let mut ride = w.get_mut::<Ride>(e).unwrap();
+            (ride.v.rot, ride.v.facing) = (Quat::from_rotation_y(0.3), 1.0);
+        }
+        w.resource_mut::<Player>().third_person = false;
+        frame(&mut w, &[]);
+        let before = w.resource::<Player>().look_rotation() * Vec3::NEG_Z;
+        frame(&mut w, &[]);
+        let (v, p) = (w.get::<Ride>(e).unwrap().v.clone(), w.resource::<Player>());
+        assert!((v.facing - 0.3).abs() < 1e-4 && (p.look_rotation() * Vec3::NEG_Z).distance(before) < 1e-4);
+        // Looking down and to its right: its turrets come round to that
+        // (together, as far as they go: at the ground where the view meets
+        // it, from low on its front, a little down); holding the trigger,
+        // they fire by turns, each with a flash.
+        {
+            let mut p = w.resource_mut::<Player>();
+            (p.yaw, p.pitch) = (v.facing - 0.3, -0.25);
+        }
+        for _ in 0..30 {
+            frame(&mut w, &[]);
+        }
+        let aim = w.get::<Ride>(e).unwrap().v.aim;
+        assert!(aim.x < -0.3 && aim.y < -0.04 && aim.y > TRAVERSE.1, "{aim}");
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        let mut fired = [0usize; 2];
+        for _ in 0..30 {
+            let was = w.get::<Ride>(e).unwrap().gun;
+            frame(&mut w, &[]);
+            let ride = w.get::<Ride>(e).unwrap();
+            if ride.gun != was {
+                fired[was] += 1;
+                assert!(ride.flashes[was].1 > 0.0);
+            }
+        }
+        assert!(fired[0] >= 2 && fired[1] >= 2 && fired[0].abs_diff(fired[1]) <= 1, "{fired:?}");
     }
 
     /// `n` frames of `w`, the keys `held` each one.
@@ -8391,7 +9700,7 @@ mod tests {
             assert!(v.cab.clutch < 0.01 && v.cab.knob.distance(GATE[1]) < 1e-3, "{kind:?} {:?}", v.cab);
         }
         // Their models have it, left of the brake; the helicopter's two only.
-        let builds: [fn() -> Vec<Part>; 4] = [motorcycle, sedan, jeep, helicopter];
+        let builds: [fn() -> Vec<Part>; 5] = [motorcycle, sedan, jeep, helicopter, arthropod];
         for (kind, pedals) in [(Kind::Sedan, 3), (Kind::Jeep, 3), (Kind::Helicopter, 2), (Kind::Motorcycle, 0)] {
             let parts = builds[kind as usize]();
             assert_eq!(parts.iter().filter(|p| matches!(p.role, Role::Pedal(_))).count(), pedals, "{kind:?}");
@@ -9215,7 +10524,7 @@ mod tests {
         // A big block beside the start, and the start on the floor.
         let mut world = floor(block(Vec3::new(3.0, 0.0, -20.0), Vec3::new(30.0, 4.0, 20.0))).world;
         let spots = parking(&mut world, Vec3::ZERO, Vec3::NEG_Z, &Kind::ALL);
-        assert_eq!(spots.len(), 4, "{spots:?}");
+        assert_eq!(spots.len(), Kind::ALL.len(), "{spots:?}");
         let mut scratch = Vec::new();
         for (k, (kind, at, rot)) in spots.iter().enumerate() {
             assert!(at.y.abs() < 0.01 && at.length() > 5.0, "{kind:?} at {at}");
@@ -9245,7 +10554,7 @@ mod tests {
         }
         let mut world = floor(tris).world;
         let spots = parking(&mut world, Vec3::ZERO, Vec3::NEG_Z, &Kind::ALL);
-        assert_eq!(spots.len(), 4, "{spots:?}");
+        assert_eq!(spots.len(), Kind::ALL.len(), "{spots:?}");
         let mut scratch = Vec::new();
         for (kind, at, rot) in &spots {
             assert!(at.y > 0.29 && at.y < LIFT, "{kind:?} at {at}");

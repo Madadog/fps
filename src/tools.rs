@@ -237,6 +237,7 @@ fn left_hand(
         && player.free.is_none()
         && possession.creature.is_none()
         && settings.weapon != crate::combat::Weapon::Bow
+        && !player.seat.is_some_and(|s| s.armed)
         && (tool == Spawnable::Grapple || (blink && player.seat.is_none()));
     if !shown {
         for e in [hook, orb] {
@@ -358,8 +359,10 @@ fn grapple(
         return;
     }
     tools.armed |= !held || !on;
-    // (On foot, swimming or flying: not in noclip, nor lying limp or dead.)
-    let able = player.mode != MoveMode::Noclip && player.free.is_none() && !player.puppet && !player.limp && !player.dead;
+    // (On foot, swimming or flying: not in noclip, nor lying limp or dead;
+    // nor with the hands on the arthropod's sticks.)
+    let armed = player.seat.is_some_and(|s| s.armed);
+    let able = player.mode != MoveMode::Noclip && player.free.is_none() && !player.puppet && !player.limp && !player.dead && !armed;
     // (Into a vehicle or out of one since it was thrown: it's let go.)
     let seat = driving.vehicle.filter(|_| player.seat.is_some());
     let moved = !matches!(tools.line, Line::Stowed) && tools.towed != seat;

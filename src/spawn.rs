@@ -104,7 +104,7 @@ pub enum Spawnable {
 }
 
 impl Spawnable {
-    pub const COUNT: usize = 1 + Species::COUNT + 4 + Loot::EVERY.len() + PropKind::ALL.len() + Joint::ALL.len() + 4;
+    pub const COUNT: usize = 1 + Species::COUNT + Kind::ALL.len() + Loot::EVERY.len() + PropKind::ALL.len() + Joint::ALL.len() + 4;
     /// In the order of the number keys (for the first nine).
     pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
@@ -116,6 +116,7 @@ impl Spawnable {
         Spawnable::Vehicle(Kind::Sedan),
         Spawnable::Vehicle(Kind::Jeep),
         Spawnable::Vehicle(Kind::Helicopter),
+        Spawnable::Vehicle(Kind::Arthropod),
         Spawnable::Creature(Species::Brute),
         Spawnable::Creature(Species::Bomber),
         Spawnable::Creature(Species::Spitter),
@@ -191,6 +192,7 @@ impl Spawnable {
             Spawnable::Vehicle(Kind::Sedan) => "fast on the flat (E to get in; Space: handbrake)",
             Spawnable::Vehicle(Kind::Jeep) => "big wheels, all of them driven, for rough ground and slopes",
             Spawnable::Vehicle(Kind::Helicopter) => "Space up, C down; the rotor needs a moment to spin up",
+            Spawnable::Vehicle(Kind::Arthropod) => "six legs, up walls and over ceilings; it faces where you look, left click fires its guns",
             Spawnable::Loot(Loot::Weapon(_)) => "walk over it to carry it from then on, with a box of what it shoots",
             Spawnable::Loot(Loot::Health) => "walk over it for 25 health",
             Spawnable::Loot(Loot::Ammo(_)) => "a box of it: walk over it to pick it up",

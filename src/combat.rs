@@ -688,8 +688,10 @@ fn switch_weapon(
             arsenal.note = None;
         }
     }
-    // (Not lying limp, nor dead: what was in hand is put away meanwhile.)
-    if game.aiming() && player.sling.is_none() && !player.limp && !player.dead {
+    // (Not lying limp, nor dead: what was in hand is put away meanwhile;
+    // nor with the hands on a vehicle's own guns.)
+    let armed = player.seat.is_some_and(|s| s.armed);
+    if game.aiming() && player.sling.is_none() && !player.limp && !player.dead && !armed {
         if !grip.holding() {
             *wheel += match scroll.unit {
                 MouseScrollUnit::Line => scroll.delta.y,

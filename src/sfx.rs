@@ -548,17 +548,24 @@ fn loops(
     let playing = game.playing();
     for (kind, mut sink) in &mut sinks {
         let wheels = driving.kind.filter(|k| *k != Kind::Helicopter);
+        // (The arthropod's motors whine; its feet don't skid.)
+        let skids = wheels.filter(|k| *k != Kind::Arthropod);
         // (How loud, how fast.)
         let (volume, speed) = match kind {
             Loop::Engine => match wheels {
                 // Higher on the motorcycle; louder pulling.
                 Some(kind) => {
-                    let pitch = if kind == Kind::Motorcycle { 1.5 } else if kind == Kind::Jeep { 0.85 } else { 1.0 };
+                    let pitch = match kind {
+                        Kind::Motorcycle => 1.5,
+                        Kind::Jeep => 0.85,
+                        Kind::Arthropod => 1.9,
+                        _ => 1.0,
+                    };
                     (0.35 + 0.65 * driving.rev, (0.45 + 1.5 * driving.rev) * pitch)
                 }
                 None => (0.0, 1.0),
             },
-            Loop::Skid => match wheels {
+            Loop::Skid => match skids {
                 Some(_) => (((driving.slide - 2.5) / 6.0).clamp(0.0, 1.0), 0.9 + 0.02 * driving.slide.min(15.0)),
                 None => (0.0, 1.0),
             },

@@ -57,9 +57,9 @@ pub fn ui(
     let fighting = enemy_settings.fighters() > 0 || creatures > 0;
     let armed = fighting.then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
-    // (Driving a creature, or flying the free camera, the player's weapons
-    // are put away.)
-    if current.is_some() && possession.creature.is_none() && player.free.is_none() {
+    // (Driving a creature, or flying the free camera, or in a vehicle with
+    // guns of its own, the player's weapons are put away.)
+    if current.is_some() && possession.creature.is_none() && player.free.is_none() && !player.seat.is_some_and(|s| s.armed) {
         let balls = (energy.reserve.balls, energy.reserve.out);
         weapon_bar(ctx, &player_settings, &combat, &arsenal, balls);
     }
@@ -162,6 +162,11 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool) 
         (Some(kind), _) => {
             let speed = format!("{}  {:>3.0} km/h", kind.name(), d.speed.abs() * 3.6);
             match kind {
+                vehicles::Kind::Arthropod => {
+                    let help = "W/S walk · A/D sideways · mouse turn and aim · left click fire · Space up · C or Ctrl down · Shift faster · O lights · E get out";
+                    let kneeling = if d.kneeling { "  · letting itself down" } else { "" };
+                    (format!("{speed}  {:>4.1} m up{kneeling}", d.height), help.to_string())
+                }
                 vehicles::Kind::Helicopter => {
                     let rotor = if d.rotor < 0.6 { "  · rotor spinning up" } else { "" };
                     let turn = if by_camera { "mouse turn" } else { "A/D turn" };

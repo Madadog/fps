@@ -58,7 +58,8 @@
 //!   the stuff an extra names, else stuff's); extras: as=NAME (a name for it),
 //!   ally, none,
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
-//!   (motorcycle, sedan, jeep, helicopter, by any start of the name) stand
+//!   (motorcycle, sedan, jeep, helicopter, arthropod, by any start of the
+//!   name) stand
 //!   side on facing right (the side away from the driver's seat towards the
 //!   player), facing left with the extra `left` (the driver's door towards
 //!   them) or away with `ahead` (they're got into by their sides only: E
