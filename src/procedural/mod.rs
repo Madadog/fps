@@ -743,7 +743,12 @@ mod tests {
             let towers = TowerSettings { count, walls, stuff, ..TowerSettings::default() };
             v.push((format!("towers {count} {walls}"), ProcSettings { kind: Kind::Towers, towers, ..ProcSettings::default() }));
         }
-        for (pattern, shape) in [(StairPattern::Corner, BlockShape::Square), (StairPattern::Spiral, BlockShape::Round), (StairPattern::Terraces, BlockShape::Hexagon)] {
+        for (pattern, shape) in [
+            (StairPattern::Corner, BlockShape::Square),
+            (StairPattern::Spiral, BlockShape::Round),
+            (StairPattern::Stairwell, BlockShape::Hexagon),
+            (StairPattern::Terraces, BlockShape::Hexagon),
+        ] {
             let stairs = StairSettings { pattern, shape, ..StairSettings::default() };
             v.push((format!("staircase {pattern:?} {shape:?}"), ProcSettings { kind: Kind::Staircase, stairs, ..ProcSettings::default() }));
         }

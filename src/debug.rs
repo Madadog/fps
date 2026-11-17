@@ -103,8 +103,9 @@
 //!   (crate|wood|stone|steel|rubber|ice|foam|mix), walls (0|1: walls and
 //!   pyramids too); proving ground: heap (crates), drop (m), rows (of the
 //!   pyramid), dominoes; staircase (or stairs): pattern (corner|pyramid|
-//!   bowl|spiral|zigzag|random terraces, by the start of the name), blocks
-//!   (square|hexagon|round), blockwidth (m), step (m), across (blocks);
+//!   bowl|spiral|stairwell|zigzag|random terraces, by the start of the
+//!   name), blocks (square|staggered|hexagon|round), blockwidth (m), step
+//!   (m), across (blocks), high (steps), reverse (0|1);
 //!   columns: pillars (how many), narrowest / widest (m), gap (m, the
 //!   least between them off the way across), vary (m, the tops), depth
 //!   (m, how far down they go), blocks (their shape), ground (m below the
@@ -994,8 +995,11 @@ fn apply_preset(
         s.procedural.stairs.pattern = found.unwrap_or_default();
     }
     if let Some(v) = shot.get("blocks") {
+        // ("staggered": square ones, staggered.)
+        let staggered = v.to_lowercase().starts_with("stag");
         let found = BlockShape::ALL.into_iter().find(|k| k.name().to_lowercase().starts_with(&v.to_lowercase()));
         s.procedural.stairs.shape = found.unwrap_or_default();
+        s.procedural.stairs.staggered = staggered;
         s.procedural.columns.shape = found.unwrap_or_default();
     }
     let pick = |i: f32, n: usize| i as usize % n;
@@ -1058,6 +1062,8 @@ fn apply_preset(
             }
             "blockwidth" => stairs.width = v,
             "step" => stairs.step = v,
+            "high" => stairs.high = v as u32,
+            "reverse" => stairs.reverse = v != 0.0,
             "deep" => mega.deep = v as u32,
             "parkour" => mega.parkour = v,
             "towers" => towers.count = v as u32,

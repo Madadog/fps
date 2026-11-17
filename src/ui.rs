@@ -2266,26 +2266,51 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             row(ui, "Pattern", |ui| combo(ui, "stair_pattern", &mut t.pattern, &StairPattern::ALL, StairPattern::name));
             row(ui, "Blocks", |ui| {
                 ui.horizontal(|ui| {
+                    // (Square ones staggered as well, where the pattern can be.)
+                    let staggers = t.pattern.staggers();
                     for k in BlockShape::ALL {
-                        ui.selectable_value(&mut t.shape, k, k.name());
+                        let square = k == BlockShape::Square && staggers;
+                        if ui.selectable_label(t.shape == k && !(square && t.staggered), k.name()).clicked() {
+                            (t.shape, t.staggered) = (k, false);
+                        }
+                        if square && ui.selectable_label(t.shape == k && t.staggered, "Square (staggered)").clicked() {
+                            (t.shape, t.staggered) = (k, true);
+                        }
                     }
-                });
+                })
+                .response
+                .on_hover_text("Staggered: each block a step from each beside it, in rings diagonally round the middle, as the corner stack's are");
             });
             row(ui, "Block width", |ui| {
                 ui.add(egui::Slider::new(&mut t.width, 0.1..=100.0).suffix(" m").logarithmic(true));
             });
             row(ui, "Step height", |ui| {
-                ui.add(egui::Slider::new(&mut t.step, 0.05..=100.0).suffix(" m").text("1 m: each step a hop"));
+                ui.add(egui::Slider::new(&mut t.step, 0.05..=100.0).suffix(" m").logarithmic(true).text("1 m: each step a hop"));
             });
-            row(ui, "Across", |ui| {
-                ui.add(egui::Slider::new(&mut t.across, 2..=2000).text("blocks (fewer if too many triangles)").logarithmic(true));
+            let across = match t.pattern {
+                StairPattern::Zigzag => "blocks to a run",
+                StairPattern::Stairwell => "blocks to a side",
+                _ => "blocks across",
+            };
+            row(ui, "Pattern width", |ui| {
+                ui.add(egui::Slider::new(&mut t.across, 2..=2000).text(across).logarithmic(true));
+            });
+            if t.pattern.sets_height() {
+                let up = if t.pattern == StairPattern::Terraces { "steps up at most" } else { "steps up" };
+                row(ui, "Pattern height", |ui| {
+                    ui.add(egui::Slider::new(&mut t.high, 1..=10_000).text(up).logarithmic(true));
+                });
+            }
+            row(ui, "Reverse", |ui| {
+                ui.checkbox(&mut t.reverse, "Start on the highest block, the goal on the lowest");
             });
             ui.label("");
             note(
                 ui,
-                "Blocks in the sky, from the lowest (the start) to the highest (the goal). Steps up to 0.3 m are walked \
-                 up, higher ones jumped, up to 1.1 m; higher than that, it's a climb for the grapple, a blink or a rocket. \
-                 Off the edge is a fall back to the last block stood on.",
+                "Blocks in the sky, from the lowest (the start) to the highest (the goal), or reversed, from the highest \
+                 down. Steps up to 0.3 m are walked up, higher ones jumped, up to 1.1 m; higher than that, it's a climb \
+                 for the grapple, a blink or a rocket. Off the edge is a fall back to the last block stood on. Smaller, \
+                 if it's too many triangles.",
             );
             ui.end_row();
         }
