@@ -106,9 +106,10 @@ fn take(
             p.note = Some(("Put down what you're carrying first".to_string(), 2.0));
         } else if player.seat.is_none() {
             let (eye, dir) = player.sight();
+            // (Not one in a vehicle: it's driving.)
             let mut boxes: Vec<Hitbox> = Vec::new();
             for (e, c) in &creatures {
-                if c.brain.alive() {
+                if c.brain.alive() && !c.brain.in_vehicle() {
                     c.brain.hitboxes(Who::Creature(e), &mut boxes);
                 }
             }

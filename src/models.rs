@@ -2438,8 +2438,9 @@ fn needs_pose(b: &Brain, (far, thought): (bool, bool), rig: &Rig, seen: bool) ->
         _ => (b.hurt > 0.0 && b.alive()) != rig.flashing,
     };
     let dying = !b.alive() && !rig.torn && b.species != Species::Centipede;
-    // (Getting up from lying limp, it's eased into from the ragdoll.)
-    !rig.posed || dying || flash || b.rising > 0.0 || (seen && (!far || thought))
+    // (Getting up from lying limp, it's eased into from the ragdoll; in a
+    // vehicle, it's turned with it.)
+    !rig.posed || dying || flash || b.rising > 0.0 || (seen && (!far || thought || b.body.seat.is_some()))
 }
 
 /// Whether any of a creature's model may be in `frustum`, wherever it's
@@ -2592,7 +2593,8 @@ pub(crate) fn animate_creatures(
             l.age += dt;
         }
         let before = b.body.vel - landed.map_or(Vec3::ZERO, |l| l.added);
-        if std::mem::take(&mut b.knocked) && settings.ragdolls && !b.limp && b.alive() && rig.posed
+        // (Not in a vehicle: there's no lying limp in a seat.)
+        if std::mem::take(&mut b.knocked) && settings.ragdolls && !b.limp && b.alive() && rig.posed && b.body.seat.is_none()
             && let Some(limbs) = limbs_of(rig, b, &assets, &looks, &parts, false)
         {
             use crate::ragdoll::{Build, Lay, Owner};
@@ -2701,8 +2703,9 @@ pub(crate) fn animate_creatures(
         if !b.alive() {
             // Killed: torn apart from where it's posed, the model gone.
             // (Not torn apart by what killed it: limp, as a corpse, if
-            // there's room for one.)
-            let limp = !rig.torn && !b.gibbed && {
+            // there's room for one; not killed in a vehicle, where there's
+            // none.)
+            let limp = !rig.torn && !b.gibbed && b.body.seat.is_none() && {
                 let (mass, push, full) = (crate::gravity::weight(b.species), landed.map(|l| l.push), b.full);
                 limbs_of(rig, b, &assets, &looks, &parts, true).is_some_and(|limbs| {
                     let build = crate::ragdoll::Build::Jointed;
@@ -2850,10 +2853,20 @@ fn limbs_of(
 }
 
 /// Walking, reaching out when hunting, swinging after a hit, recoiling
-/// when shot; armed, raising the weapon at what it's aiming at.
+/// when shot; armed, raising the weapon at what it's aiming at. In a
+/// vehicle (getting in or out), as the player's body is in one.
 fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
     use walker::*;
     let b = &c.brain;
+    if let Some(seat) = b.body.seat {
+        let standing = Motion { phase: 0.0, pace: 0.0, air: 0.0, rising: 0.5, flying: false, time: rig.time };
+        let at = seat_root(&seat);
+        *root = Transform::from_translation(at.translation - b.body.pos).with_rotation(at.rotation);
+        for (p, local) in pose.iter_mut().zip(part_transforms(&in_seat(body_pose(&standing), &seat))) {
+            *p = local;
+        }
+        return;
+    }
     let speed = Vec2::new(b.body.vel.x, b.body.vel.z).length();
     // A full stride (two steps) every 1.7 m.
     rig.phase = (rig.phase + speed * dt * TAU / 1.7) % TAU;

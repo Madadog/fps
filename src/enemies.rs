@@ -48,6 +48,16 @@
 //! with none about, allies keep near the player. No one hurts their own side,
 //! except those on no side: each in a colour of its own, they go for anyone.
 //!
+//! Walkers drive, if the settings say so ([`EnemySettings::drive`]): after
+//! someone well off (or, an ally, the player gone well off or driving
+//! away), with a vehicle free nearer them than that, they go to it, get in
+//! by its side as the player does, and drive it there ([`crate::vehicles`]
+//! steers it: [`crate::vehicles::Vehicle::autopilot`]), getting out once
+//! they're near and whoever it is is on foot (the helicopter landed first,
+//! the arthropod let down), or with nothing left to go after, or the
+//! vehicle no good any more, or stuck. In one, they're out of reach of
+//! most blows and shots (it takes them), and a wreck throws them out.
+//!
 //! And there's wildlife, on nobody's side and after no one: turtles, which
 //! amble about and pull into their shells when anything comes near; sheep,
 //! which graze together and bolt from whatever frightens them; and pigeons,
@@ -103,9 +113,10 @@ use crate::geometry::Dim;
 use crate::javelin::{self, Owner, Throw};
 use crate::maze::Rng;
 use crate::models::{self, JavelinLook};
-use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS};
+use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS, Seat};
 use crate::sfx::{Cry, Pcm, Sfx, Sound};
 use crate::spawn::Spawned;
+use crate::vehicles::Car;
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
 /// Centipedes: how big each segment is (radius, m; it rests on the floor),
@@ -135,6 +146,19 @@ pub const KNOCKED: f32 = 0.75;
 /// Going straight at what it's after brought it to an edge: it goes by its
 /// route for so long instead (s).
 const DETOUR: f32 = 2.5;
+/// Walkers driving ([`EnemySettings::drive`]): after someone further off
+/// than this (m; or, someone going faster than [`ON_FOOT`], further than
+/// the third), they go for a vehicle free within the second (and nearer
+/// than half the way there); in one, they get out within the third of
+/// whoever it is, once they're on foot.
+const DRIVE: (f32, f32, f32) = (20.0, 15.0, 10.0);
+/// Going faster than this (m/s), someone's driving (or flying), not on foot.
+const ON_FOOT: f32 = 6.0;
+/// How long a walker keeps on its way to a vehicle before it gives up on
+/// it (s); how long after giving up on one, or getting out of one, before
+/// it goes for one again (s).
+const MOUNT_TIME: f32 = 12.0;
+const RIDE_WAIT: f32 = 8.0;
 
 /// How far `p` is from the way through `points`.
 fn along_way(points: &[Vec3], p: Vec3) -> f32 {
@@ -469,6 +493,12 @@ impl Species {
         matches!(self, Species::Walker | Species::Brute | Species::Bomber | Species::Spitter | Species::Statue | Species::Sheep)
     }
 
+    /// Gets into vehicles and drives them (shaped as the player is, it sits
+    /// as they do).
+    pub fn drives(self) -> bool {
+        self == Species::Walker
+    }
+
     /// Takes sides and goes after others (not the wildlife).
     pub fn fights(self) -> bool {
         !matches!(self, Species::Turtle | Species::Sheep | Species::Pigeon)
@@ -676,6 +706,9 @@ pub struct EnemySettings {
     /// Creatures further than [`FAR`] from the player think (and their
     /// models are posed) only every this many frames (1: every frame).
     pub far_think: u32,
+    /// Walkers get into vehicles and drive them, to go after someone far off
+    /// (allies, to keep up with the player).
+    pub drive: bool,
 }
 
 impl Default for EnemySettings {
@@ -692,6 +725,7 @@ impl Default for EnemySettings {
             toughness: 1.0,
             strength: 1.0,
             far_think: 4,
+            drive: true,
         }
     }
 }
@@ -762,6 +796,8 @@ pub struct Senses<'a> {
     /// of how far off that anything still counts as looked at (none: no
     /// one's looking). Statues stand still under it.
     pub watch: Option<(Vec3, Vec3, f32)>,
+    /// The vehicles, for walkers to drive.
+    pub vehicles: Vec<Car>,
 }
 
 impl<'a> Senses<'a> {
@@ -777,6 +813,7 @@ impl<'a> Senses<'a> {
             open_sky: !level.settings.enclosed(),
             hover: if three { 0.0 } else { 1.2 },
             watch: None,
+            vehicles: Vec::new(),
         }
     }
 
@@ -1215,6 +1252,18 @@ pub struct Brain {
     /// How the last blow landed (see [`Brain::struck`]): for a ragdoll it
     /// makes, or lands on.
     pub landed: Option<Landed>,
+    /// A walker driving ([`EnemySettings::drive`]): the vehicle it's in
+    /// (getting in, driving it or getting out: [`crate::vehicles`] moves its
+    /// body meanwhile, sat in its seat as [`Player::seat`] says); the one
+    /// it's on its way to get into, and for how long (s); in one, where it
+    /// means to drive to (none: it stops) and whether it means to get out;
+    /// until it may go for one again (s).
+    pub vehicle: Option<Entity>,
+    pub mount: Option<Entity>,
+    mount_time: f32,
+    pub drive_to: Option<Vec3>,
+    pub alight: bool,
+    ride_wait: f32,
 }
 
 /// How a blow landed on a creature: how it pushes a ragdoll
@@ -1306,6 +1355,12 @@ impl Brain {
             limp: false,
             rising: 0.0,
             landed: None,
+            vehicle: None,
+            mount: None,
+            mount_time: 0.0,
+            drive_to: None,
+            alight: false,
+            ride_wait: 0.0,
         };
         brain.with_weapon(species.weapon()).with_length(LENGTH)
     }
@@ -1366,6 +1421,32 @@ impl Brain {
         (self.up, self.falling) = (Vec3::Y, true);
         self.route.clear();
         (self.replan, self.leaping) = (0.0, None);
+    }
+
+    /// Getting into `vehicle` (seated in it from the start, as `seat` has
+    /// it, the way in on from where it stands): it drives it once it's in.
+    pub fn got_in(&mut self, vehicle: Entity, seat: Seat) {
+        (self.vehicle, self.mount, self.drive_to, self.alight) = (Some(vehicle), None, None, false);
+        (self.blow, self.aim, self.bombing) = (None, None, None);
+        self.body.seat = Some(seat);
+        self.route.clear();
+    }
+
+    /// Out of the vehicle it was in (got out, or thrown out): standing with
+    /// its middle at `at`, facing `yaw` and going at `vel`, its way planned
+    /// afresh; it doesn't go for another for a while.
+    pub fn got_out(&mut self, at: Vec3, yaw: f32, vel: Vec3) {
+        self.body.alight(at, yaw, vel);
+        (self.body.yaw, self.body.pitch, self.body.heading) = (yaw, 0.0, yaw);
+        (self.vehicle, self.drive_to, self.alight, self.ride_wait) = (None, None, false, RIDE_WAIT);
+        self.route.clear();
+        (self.replan, self.leaping) = (0.0, None);
+        self.progress = at;
+    }
+
+    /// In a vehicle (getting in, driving or getting out).
+    pub fn in_vehicle(&self) -> bool {
+        self.vehicle.is_some()
     }
 
     /// A centipede lying limp: its segments where `points` (its ragdoll's,
@@ -1455,6 +1536,10 @@ impl Brain {
     /// Has its weapon in hand: always a gun or a launcher, a javelin unless
     /// one was thrown just now (energy balls go round it instead).
     pub fn holding(&self) -> bool {
+        // (Not in a vehicle: its hands are on the wheel.)
+        if self.vehicle.is_some() {
+            return false;
+        }
         match self.weapon {
             Weapon::Javelin => self.since_attack > THROW_RELOAD,
             Weapon::Empty | Weapon::Energy => false,
@@ -2051,7 +2136,7 @@ impl Brain {
             }
             return out;
         }
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour, &mut self.ride_wait] {
             *t -= dt;
         }
         (self.recent.1, self.violence) = (self.recent.1 - dt, self.violence - dt);
@@ -2107,6 +2192,11 @@ impl Brain {
             self.blow = None;
         }
         self.focus = quarry.map(|q| q.head);
+        // In a vehicle: driving it (it carries the body).
+        if self.vehicle.is_some() {
+            self.think_driving(s, cfg, quarry);
+            return out;
+        }
         if self.species == Species::Walker && self.bombs(s, cfg, rng, quarry, dt, &mut out) {
             self.fallen(s);
             return out;
@@ -2159,6 +2249,8 @@ impl Brain {
         s.open_sky = s.sky && !self.cell.is_some_and(|c| s.level.covered(c));
         (self.mind, self.quarry, self.focus) = (Mind::Wander, None, None);
         self.route.clear();
+        // (Not on its way to a vehicle of its own accord.)
+        self.mount = None;
         if c.special {
             self.special(c, &mut out);
             if matches!(self.act, Act::Fuse(_)) {
@@ -2539,7 +2631,10 @@ impl Brain {
         let shooting = hunting && self.sees && to.length() < range;
         // Ghosts keep their distance from what they're after while they see it.
         let kiting = self.species == Species::Ghost && hunting && self.sees && to.length() < KITE.1;
+        // (A walker after someone far off: to a vehicle near it first.)
+        let car = self.go_for_vehicle(s, cfg, quarry, dt);
         let target = match quarry {
+            _ if car.is_some() => car,
             Some(_) if kiting || (shooting && to.length() < STAND_OFF) => None,
             Some(q) => self.chase(s, &q, self.in_the_open(), flat),
             None if self.side == Side::Ally => self.keep_up(s),
@@ -2645,6 +2740,83 @@ impl Brain {
             out.attack = Some(Attack::Recall);
         }
 
+    }
+
+    /// Who a walker would drive after, if it drove: what it's after, or, an
+    /// ally with no one to fight, the player.
+    fn drive_after(&self, s: &Senses, quarry: Option<Target>) -> Option<Target> {
+        match quarry {
+            Some(q) => Some(q),
+            None if self.side == Side::Ally => s.targets.first().copied(),
+            None => None,
+        }
+    }
+
+    /// A walker after someone well off (or driving off), with a vehicle free
+    /// near it and nearer than half the way there (any near it, after
+    /// someone driving off: [`DRIVE`]): on its way
+    /// to it, to get in by the door on the nearer side (round its end
+    /// first, from before or behind it); where to walk to. It gives up on
+    /// one taken meanwhile, or after a while getting nowhere, and goes for
+    /// none for a while after.
+    fn go_for_vehicle(&mut self, s: &Senses, cfg: &EnemySettings, quarry: Option<Target>, dt: f32) -> Option<Vec3> {
+        let able = cfg.drive && self.species.drives() && self.bombing.is_none() && self.act == Act::Usual;
+        let pos = self.body.pos;
+        let goal = self.drive_after(s, quarry).filter(|g| {
+            let d = (g.pos - pos).xz().length();
+            d > DRIVE.0 || (g.vel.length() > ON_FOOT && d > DRIVE.2)
+        });
+        let Some(goal) = goal.filter(|_| able) else {
+            self.mount = None;
+            return None;
+        };
+        let me = s.me.and_then(|w| match w {
+            Who::Creature(e) => Some(e),
+            Who::Player => None,
+        });
+        let free = |c: &&Car| c.free && c.claimed.is_none_or(|by| Some(by) == me);
+        if let Some(e) = self.mount {
+            self.mount_time += dt;
+            match s.vehicles.iter().filter(free).find(|c| c.entity == e) {
+                Some(c) if self.mount_time < MOUNT_TIME => return Some(c.way_in(pos)),
+                _ => {
+                    self.mount = None;
+                    self.ride_wait = RIDE_WAIT;
+                    return None;
+                }
+            }
+        }
+        if self.ride_wait > 0.0 || !self.body.grounded {
+            return None;
+        }
+        // (Nearer than half the way to them; any in reach, if they're
+        // driving off.)
+        let far = if goal.vel.length() > ON_FOOT { f32::INFINITY } else { goal.pos.distance(pos) };
+        let (car, _) = s
+            .vehicles
+            .iter()
+            .filter(free)
+            .map(|c| (c, c.pos.distance(pos)))
+            .filter(|(_, d)| *d < DRIVE.1 && *d < far * 0.5)
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (self.mount, self.mount_time) = (Some(car.entity), 0.0);
+        Some(car.way_in(pos))
+    }
+
+    /// Driving a vehicle (it carries the body): where to (after what it's
+    /// after; an ally with no one to fight, after the player), and whether
+    /// to get out: near them, once they're on foot; with nothing to go
+    /// after; or the vehicle no good any more (wrecked, burning, on its
+    /// roof, drowned) or gone.
+    fn think_driving(&mut self, s: &Senses, cfg: &EnemySettings, quarry: Option<Target>) {
+        let car = self.vehicle.and_then(|e| s.vehicles.iter().find(|c| c.entity == e));
+        let pos = self.body.pos;
+        let goal = self.drive_after(s, quarry);
+        self.drive_to = goal.map(|g| g.pos);
+        // (The helicopter comes down further off: its rotor's wide.)
+        let reach = if car.is_some_and(|c| c.kind == crate::vehicles::Kind::Helicopter) { DRIVE.2 * 2.0 } else { DRIVE.2 };
+        let near = goal.is_none_or(|g| (g.pos - pos).xz().length() < reach && g.vel.length() < ON_FOOT);
+        self.alight = !cfg.drive || near || car.is_none_or(|c| !c.fit);
     }
 
     /// Walk (or fly) towards `goal` (none: stay put) at `speed`. True if
@@ -4206,7 +4378,7 @@ fn populate(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn think(
     mut commands: Commands,
     time: Res<Time>,
@@ -4220,6 +4392,7 @@ fn think(
     assets: Res<CreatureAssets>,
     mut attacks: ResMut<Attacks>,
     (mut sfx, player_settings, possession): (ResMut<Sfx>, Res<PlayerSettings>, Res<crate::possess::Possession>),
+    (rides, cubes, grip): (Query<(Entity, &crate::vehicles::Ride)>, Res<Props>, Option<Res<crate::gravity::Grip>>),
     balls: Query<&Ball>,
     mut creatures: Query<(Entity, &mut Creature, &mut Transform)>,
     mut frame: Local<u32>,
@@ -4236,9 +4409,15 @@ fn think(
     senses.watch = Some((eye, dir, (player_settings.fov.to_radians() * 0.68).cos()));
     let living = creatures.iter().filter(|(_, c, _)| c.brain.alive());
     senses.targets.extend(living.map(|(e, c, _)| c.brain.target(Who::Creature(e))));
+    // The vehicles (those creatures are on their way to, claimed).
+    let claimed: Vec<(Entity, Entity)> = creatures.iter().filter_map(|(e, c, _)| c.brain.mount.map(|v| (v, e))).collect();
+    senses.vehicles = crate::vehicles::cars(rides.iter(), &cubes, grip.and_then(|g| g.held()), &claimed);
     let mut tosses: Vec<(Entity, Who, Toss)> = Vec::new();
     for (entity, mut c, mut tf) in &mut creatures {
         senses.me = Some(Who::Creature(entity));
+        // (In a vehicle, it sees out of it: not its own boxes.)
+        let inside = c.brain.vehicle.and_then(|e| senses.vehicles.iter().find(|v| v.entity == e)).map(|v| v.boxes.clone());
+        senses.world.inside = inside.unwrap_or(0..0);
         if c.brain.weapon == Weapon::Energy {
             c.brain.reserve.out = balls.iter().filter(|b| b.owned_by(Who::Creature(entity))).count() as u32;
         }
@@ -4317,6 +4496,7 @@ fn think(
         }
         tf.translation = pos;
     }
+    senses.world.inside = 0..0;
 
     // Bombers lifted, thrown and dropped by walkers; those carried kept
     // over their heads (dropped if their walker's no longer at it).
@@ -4359,9 +4539,10 @@ fn think(
         }
     }
 
-    // Keep creatures from piling into each other or the player.
-    let bodies: Vec<(Entity, Vec3)> =
-        creatures.iter().filter(|(_, c, _)| c.brain.alive() && !c.brain.limp && c.brain.carried.is_none()).map(|(id, c, _)| (id, c.brain.body.pos)).collect();
+    // Keep creatures from piling into each other or the player (not those
+    // in vehicles: where they sit's the vehicle's affair).
+    let afoot = |c: &Creature| c.brain.alive() && !c.brain.limp && c.brain.carried.is_none() && !c.brain.in_vehicle();
+    let bodies: Vec<(Entity, Vec3)> = creatures.iter().filter(|(_, c, _)| afoot(c)).map(|(id, c, _)| (id, c.brain.body.pos)).collect();
     let moves = keep_apart(&bodies.iter().map(|b| b.1).collect::<Vec<_>>(), player.pos);
     for ((id, _), m) in bodies.iter().zip(moves) {
         if m != Vec3::ZERO
@@ -4808,6 +4989,12 @@ fn animate(
             _ => 0.0,
         };
         tf.translation = ahead * (0.3 * blow) + Vec3::Y * (species.lift() + float + species.size() * 0.09 * (stretch.y - 1.0));
+        // In a vehicle: smaller, about its eyes (its head and shoulders seen
+        // over the door).
+        if b.in_vehicle() && b.alive() {
+            tf.scale *= 0.55;
+            tf.translation = Vec3::Y * (player::EYE - 0.3);
+        }
     }
 }
 
@@ -5639,6 +5826,109 @@ mod tests {
         let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
         let (a, b, c, d) = (at(-200.0, -200.0), at(200.0, -200.0), at(200.0, 200.0), at(-200.0, 200.0));
         CollisionWorld::new(vec![[a, c, b], [a, d, c]], 2.0)
+    }
+
+    /// A sedan standing at `at` facing -z, as creatures see it: free to be
+    /// got into.
+    fn car_at(at: Vec3, id: u32) -> Car {
+        let entity = Entity::from_raw_u32(id).unwrap();
+        Car { entity, kind: crate::vehicles::Kind::Sedan, pos: Vec3::new(at.x, 0.0, at.z), rot: Quat::IDENTITY, fit: true, free: true, claimed: None, boxes: 0..0 }
+    }
+
+    /// `seconds` of `brain` thinking, the player at `player` and `cars`
+    /// about (each as `cars` has it then, given the time so far).
+    fn think_with_cars(brain: &mut Brain, cfg: &EnemySettings, player: &Player, cars: &dyn Fn(f32) -> Vec<Car>, seconds: f32) {
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let mut rng = Rng::new(4);
+        for k in 0..(seconds / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, player, None);
+            senses.vehicles = cars(k as f32 * DT);
+            brain.think(&mut senses, cfg, &mut rng, DT);
+        }
+    }
+
+    #[test]
+    fn walkers_go_for_a_vehicle_near_them_to_go_after_someone_far_off() {
+        let cfg = EnemySettings { sight: 100.0, ..default() };
+        let walker = |at: Vec3, side: Side| {
+            let mut b = Brain::new(Species::Walker, Vec3::new(at.x, HALF + RADIUS, at.z), 1.0, &mut Rng::new(1)).with_side(side);
+            b.body.yaw = 0.0;
+            b
+        };
+        let car = car_at(Vec3::new(5.0, 0.0, 0.0), 77);
+        let way = car.way_in(Vec3::new(0.0, HALF + RADIUS, 0.0));
+        // After the player 60 m off, a sedan free 5 m away: to it, by the
+        // door on its near side.
+        let far = player_at(Vec3::new(0.0, 0.0, -60.0));
+        let mut b = walker(Vec3::ZERO, Side::Enemy);
+        b.alert(Who::Player);
+        think_with_cars(&mut b, &cfg, &far, &|_| vec![car.clone()], 2.5);
+        assert!(b.mount == Some(car.entity) && b.body.pos.xz().distance(way.xz()) < 1.0, "going for {:?}, at {} (the way in {way})", b.mount, b.body.pos);
+        assert!(way.x < car.pos.x - 1.0, "the way in {way}");
+        // Not if it's taken meanwhile: it gives up on it, and on any for a
+        // while (though that one's free again).
+        let mut b = walker(Vec3::ZERO, Side::Enemy);
+        b.alert(Who::Player);
+        think_with_cars(&mut b, &cfg, &far, &|t| vec![Car { free: t < 1.0, ..car.clone() }], 1.5);
+        assert!(b.mount.is_none() && b.ride_wait > 0.0);
+        think_with_cars(&mut b, &cfg, &far, &|_| vec![car.clone()], 1.5);
+        assert!(b.mount.is_none() && b.body.pos.z < -2.0, "at {}", b.body.pos);
+        // Not with the setting off, nor after someone near, nor for a
+        // vehicle taken, claimed by another, too far off, or further than
+        // half the way to them: straight after them on foot.
+        let (near, off) = (player_at(Vec3::new(0.0, 0.0, -15.0)), player_at(Vec3::new(0.0, 0.0, -25.0)));
+        let other = Some(Entity::from_raw_u32(5).unwrap());
+        let cases = [
+            (EnemySettings { drive: false, ..cfg.clone() }, &far, car.clone()),
+            (cfg.clone(), &near, car.clone()),
+            (cfg.clone(), &far, Car { free: false, ..car.clone() }),
+            (cfg.clone(), &far, Car { claimed: other, ..car.clone() }),
+            (cfg.clone(), &far, car_at(Vec3::new(18.0, 0.0, 0.0), 77)),
+            (cfg.clone(), &off, car_at(Vec3::new(0.0, 0.0, 13.0), 77)),
+        ];
+        for (k, (cfg, player, car)) in cases.into_iter().enumerate() {
+            let mut b = walker(Vec3::ZERO, Side::Enemy);
+            b.alert(Who::Player);
+            think_with_cars(&mut b, &cfg, player, &|_| vec![car.clone()], 1.0);
+            assert!(b.mount.is_none() && b.body.pos.z < -2.0, "case {k}: going for {:?}, at {}", b.mount, b.body.pos);
+        }
+        // An ally with no one to fight, the player gone well off: by car too.
+        let mut b = walker(Vec3::ZERO, Side::Ally);
+        think_with_cars(&mut b, &cfg, &far, &|_| vec![car.clone()], 1.0);
+        assert_eq!(b.mount, Some(car.entity));
+    }
+
+    #[test]
+    fn walkers_in_a_vehicle_drive_after_whoever_it_is_and_get_out_near_them_on_foot() {
+        let cfg = EnemySettings { sight: 100.0, ..default() };
+        let car = car_at(Vec3::new(0.0, 0.0, 0.0), 77);
+        let driver = |player: &Player, car: &Car| {
+            let mut b = Brain::new(Species::Walker, Vec3::new(0.0, 1.2, 0.0), 1.0, &mut Rng::new(1));
+            b.got_in(car.entity, crate::vehicles::Vehicle::new(crate::vehicles::Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat());
+            b.alert(Who::Player);
+            let cars = [car.clone()];
+            think_with_cars(&mut b, &cfg, player, &|_| cars.to_vec(), 0.5);
+            b
+        };
+        // Far off: after them, staying in (the body left where the vehicle
+        // has it).
+        let far = player_at(Vec3::new(0.0, 0.0, -60.0));
+        let b = driver(&far, &car);
+        assert!(b.drive_to == Some(far.pos) && !b.alight && b.body.pos == Vec3::new(0.0, 1.2, 0.0), "{:?} {}", b.drive_to, b.alight);
+        // Near, on foot: out. Near, driving off: after them still.
+        let mut near = player_at(Vec3::new(0.0, 0.0, -8.0));
+        assert!(driver(&near, &car).alight);
+        near.vel = Vec3::NEG_Z * 15.0;
+        assert!(!driver(&near, &car).alight);
+        // The vehicle no good any more: out.
+        assert!(driver(&far, &Car { fit: false, ..car.clone() }).alight);
+        // With no one to go after (an enemy): out.
+        let mut b = driver(&far, &car);
+        b.calm();
+        let cars = [car.clone()];
+        think_with_cars(&mut b, &EnemySettings { sight: 0.5, ..cfg.clone() }, &far, &|_| cars.to_vec(), 0.2);
+        assert!(b.alight && b.drive_to.is_none());
     }
 
     #[test]

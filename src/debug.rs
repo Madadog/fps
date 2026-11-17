@@ -33,7 +33,9 @@
 //!   hoppers, statues, turtles, sheep, pigeons (how many; creatures=0: none
 //!   of any; any of these turns enemies on), enemies / neutrals (0|1: a new
 //!   world has the fighting kinds, the wildlife; enemies are off by
-//!   default), toughness (how many times as much they take), health (the
+//!   default), drive (0|1: walkers get into vehicles and drive them; on by
+//!   default; the census marks one in a vehicle `@`, one on its way to one
+//!   `>`), toughness (how many times as much they take), health (the
 //!   player's full health), armed (their
 //!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
@@ -774,6 +776,9 @@ fn apply_preset(
     if let Some(n) = shot.num("toughness") {
         enemy_settings.toughness = n;
     }
+    if let Some(n) = shot.num("drive") {
+        enemy_settings.drive = n != 0.0;
+    }
     if let Some(v) = shot.get("spawn") {
         // (box:NAME for ammunition or health: rockets alone is the launcher.)
         let (boxed, v) = v.strip_prefix("box:").map_or((false, v), |v| (true, v));
@@ -1266,7 +1271,9 @@ fn census(creatures: &Query<&Creature>) -> Vec<String> {
                 enemies::Act::Usual => String::new(),
                 act => format!("~{}", format!("{act:?}").split('(').next().unwrap_or("")),
             };
-            format!("{:?}{:?}{len}{weapon}{hunting}{act}", b.side, b.species)
+            // In a vehicle (@), on its way to one (>).
+            let car = if b.in_vehicle() { "@" } else if b.mount.is_some() { ">" } else { "" };
+            format!("{:?}{:?}{len}{weapon}{hunting}{act}{car}", b.side, b.species)
         })
         .collect();
     all.sort();

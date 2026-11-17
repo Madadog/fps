@@ -143,6 +143,9 @@ pub struct CollisionWorld {
     /// everything else): the vehicle being driven, which its driver sees
     /// and shoots out of from inside.
     pub skip: std::ops::Range<usize>,
+    /// More of them that rays go through for now: the vehicle a creature
+    /// sits in, while it looks out of it ([`crate::enemies`]).
+    pub inside: std::ops::Range<usize>,
     tris: Vec<[Vec3; 3]>,
     origin: Vec3,
     inv_cell: f32,
@@ -236,6 +239,7 @@ impl CollisionWorld {
             surf: false,
             boxes: Vec::new(),
             skip: 0..0,
+            inside: 0..0,
             tris: Vec::new(),
             origin,
             inv_cell: 1.0 / cell,
@@ -529,7 +533,7 @@ impl CollisionWorld {
         self.boxes_about(from.xz().min(to.xz()), from.xz().max(to.xz()), &mut near);
         for &i in &near {
             let (i, b) = (i as usize, &self.boxes[i as usize]);
-            if self.skip.contains(&i) || !passes_within(from, to - from, b.pos, b.half.length()) {
+            if self.skip.contains(&i) || self.inside.contains(&i) || !passes_within(from, to - from, b.pos, b.half.length()) {
                 continue;
             }
             if let Some((t, normal)) = ray_box(b, from, to - from)

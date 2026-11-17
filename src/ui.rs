@@ -1537,6 +1537,13 @@ fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
         switch(ui, &mut e.generate_neutrals);
         ui.label("Generate neutrals: a new world has the wildlife (turtles, sheep, pigeons)");
     });
+    ui.horizontal(|ui| {
+        switch(ui, &mut e.drive);
+        ui.label("Drive vehicles: walkers take one near them after someone far off").on_hover_text(
+            "Enemies drive after whoever they're hunting, allies after you once you've gone well off or driven away; \
+             they get out near them",
+        );
+    });
     ui.add_space(4.0);
     egui::Grid::new("enemy_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         // How many of each, and how fast it goes.
