@@ -1,7 +1,7 @@
 //! Vehicles: a motorcycle, a sedan, a jeep, a helicopter and the
-//! arthropod (a walker on six legs). Some are
-//! parked near the start of open-air worlds, and the spawn menu puts down
-//! more. E gets in (stood by one of its sides: not over its nose or its
+//! arthropod (a walker on six legs). Some are parked near the start of
+//! open-air worlds (not the arthropod), and the spawn menu puts down more.
+//! E gets in (stood by one of its sides: not over its nose or its
 //! tail) and out, by the door on that side ([`Boarding`]): the body goes to
 //! stand by it, clear of its swing as it opens, steps round into the
 //! doorway, stoops in under the roof and between the pillars onto the
@@ -130,11 +130,15 @@
 //! and pipes are in the open. The helicopter's pod is glass in front (down
 //! to its chin) and over its roof, its doors glazed above their sills; its
 //! main rotor's blades hang on their hinges on its hub, drooping at rest
-//! and coning up as the rotor spins up. The arthropod's egg of a shell is
-//! open on top, a door in either side; its spotlights, eyes and turrets
-//! are on its front, its exhausts up out of its back, and its sticks (and
-//! its turrets) move as they're worked; its legs are entities of their
-//! own, each a thigh and a shin bent at the knee to reach its foot.
+//! and coning up as the rotor spins up. The arthropod's all but a ball of
+//! a shell (a thick one, its doors too) is open on top, a door in either
+//! side; its spotlights, eyes and turrets are on its front, its exhausts up
+//! out of its back, and its sticks (and its turrets) move as they're
+//! worked; its legs are entities of their own, each hinged at the end of a
+//! stub out from its side, a thigh and a shin bent at the knee to reach
+//! its foot. It's painted as a car is, over plain dark parts and steel
+//! legs; one in a hundred is as it was first drawn (teal, a lime belly,
+//! lavender inside, pink legs and brass turrets).
 
 use std::f32::consts::{PI, TAU};
 
@@ -166,6 +170,9 @@ pub enum Kind {
 
 impl Kind {
     pub const ALL: [Kind; 5] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter, Kind::Arthropod];
+    /// Those parked near the start of a new open-air world (not the
+    /// arthropod: it's only had from the spawn menu).
+    pub const PARKED: [Kind; 4] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -521,10 +528,10 @@ const HELICOPTER: Spec = Spec {
 };
 
 const ARTHROPOD: Spec = Spec {
-    // (Its egg of a body, from its belly to its rim; its legs aren't solid.)
-    boxes: &[Solid::level(Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.78, 0.6, 1.02))],
+    // (Its ball of a body; its legs aren't solid.)
+    boxes: &[Solid::level(Vec3::new(0.0, 0.87, 0.0), Vec3::new(0.95, 0.87, 1.1))],
     under: &[],
-    com: Vec3::new(0.0, 0.5, 0.05),
+    com: Vec3::new(0.0, 0.7, 0.05),
     wheels: &[],
     wheel: (0.0, 0.0),
     driven: &[],
@@ -535,17 +542,17 @@ const ARTHROPOD: Spec = Spec {
     gears: &[],
     shift: 0.0,
     steer: 0.0,
-    hips: Vec3::new(0.0, 0.57, 0.36),
-    eye: Vec3::new(0.0, 1.31, 0.25),
+    hips: Vec3::new(0.0, 1.08, 0.36),
+    eye: Vec3::new(0.0, 1.82, 0.25),
     grips: [STICKS[0].1, STICKS[1].1],
-    feet: [Vec3::new(-0.16, 0.36, -0.28), Vec3::new(0.16, 0.36, -0.28)],
+    feet: [Vec3::new(-0.16, 0.87, -0.28), Vec3::new(0.16, 0.87, -0.28)],
     lean: 0.15,
-    floor: 0.28,
+    floor: 0.79,
     stick: (Vec3::ZERO, Vec3::ZERO),
     lever: Vec3::ZERO,
-    camera: (2.2, 7.0),
+    camera: (2.6, 8.0),
     leans: false,
-    weight: 1.4,
+    weight: 1.8,
 };
 
 /// The arthropod walking: how fast ahead (m/s), backing up and sideways
@@ -558,7 +565,7 @@ const STRIDE: f32 = 14.0;
 /// fast Space and C lift and lower it (m/s); how much further than it
 /// stands its legs reach for something to stand on; how long folding or
 /// unfolding them takes (s).
-const STANCE: (f32, f32, f32) = (0.45, 1.15, 1.85);
+const STANCE: (f32, f32, f32) = (0.5, 1.2, 2.1);
 const LIFTING: f32 = 1.0;
 const REACH: f32 = 1.0;
 const FOLDING: f32 = 0.9;
@@ -572,7 +579,7 @@ const FACE: (f32, f32) = (7.0, 3.5);
 const SETTLE: (f32, f32, f32) = (6.0, 4.0, 2.0);
 /// Where it feels for what's under it, from its middle's height (x, z in
 /// its frame): under its middle and out towards each side and end.
-const FEELERS: [(f32, f32); 5] = [(0.0, 0.0), (-0.62, 0.0), (0.62, 0.0), (0.0, -0.85), (0.0, 0.85)];
+const FEELERS: [(f32, f32); 5] = [(0.0, 0.0), (-0.8, 0.0), (0.8, 0.0), (0.0, -1.0), (0.0, 1.0)];
 /// Walking into something steep, it starts to climb onto it this far off
 /// (m, beyond its body), and further the faster it's going (so much more for
 /// each m/s), wholly on it by the time it's against it.
@@ -2133,6 +2140,9 @@ pub struct Ride {
     flashes: Vec<(Entity, f32)>,
     gun: usize,
     reload: f32,
+    /// Which looks its model's parts are (its kind's, or the arthropod as
+    /// it was first drawn: [`DRAWN_LOOKS`]).
+    look: usize,
 }
 
 /// One of the arthropod's legs as it goes: its thigh's entity and its
@@ -2701,10 +2711,10 @@ impl Kind {
             // swings right round forwards, out of the way.)
             Kind::Arthropod => Doorway {
                 door: Some(1.6),
-                by: (1.45, 0.55, 0.3),
-                square: (1.3, 0.25),
-                way: (v(0.85, 0.7, 0.15), 1.5, 0.5, 0.2),
-                inside: (v(0.3, 0.6, 0.3), 1.5, 0.3, 0.6),
+                by: (1.8, 0.75, 0.3),
+                square: (1.55, 0.35),
+                way: (v(1.05, 1.13, 0.2), 1.5, 0.5, 0.2),
+                inside: (v(0.38, 1.11, 0.3), 1.5, 0.3, 0.6),
             },
             // (No door: a leg swung over it, the hips up over the seat.)
             Kind::Motorcycle => Doorway { door: None, by: (0.66, 0.25, 0.0), square: (0.66, 0.25), way: (v(0.22, 1.34, 0.22), 0.0, 0.0, 0.55), inside: (Vec3::ZERO, 0.0, 0.0, 0.0) },
@@ -2932,9 +2942,10 @@ impl Boarding {
 
 #[derive(Resource)]
 pub struct VehicleAssets {
-    /// Per kind: its model's parts; its wheels' tyres (a front one's and a
-    /// back one's: the motorcycle's back one has the sprocket) and rim.
-    looks: [Vec<Look>; 5],
+    /// Per kind: its model's parts (and after them, the arthropod's as it
+    /// was first drawn: [`DRAWN_LOOKS`]); its wheels' tyres (a front one's
+    /// and a back one's: the motorcycle's back one has the sprocket) and rim.
+    looks: Vec<Vec<Look>>,
     wheels: [[Handle<Mesh>; 2]; 5],
     rims: [Handle<Mesh>; 5],
     /// The helicopter's main rotor's hub, one of its blades, its tail rotor.
@@ -2959,10 +2970,11 @@ pub struct VehicleAssets {
     /// Per kind, its wreck's pieces: each one's mesh (in the vehicle's
     /// frame), its middle and how far it reaches.
     wreck: [Vec<(Handle<Mesh>, Vec3, Vec3)>; 5],
-    /// The arthropod's legs: a thigh, from its hip along z to its knee, and
-    /// a shin, from its knee along z to the tip of its foot (each hinged
-    /// about its x); the flash at a turret's muzzle.
-    legs: [Handle<Mesh>; 2],
+    /// The arthropod's legs (as it usually is, and as first drawn): a
+    /// thigh, from its hip along z to its knee, and a shin, from its knee
+    /// along z to the tip of its foot (each hinged about its x); the flash
+    /// at a turret's muzzle.
+    legs: [[Handle<Mesh>; 2]; 2],
     flash: Handle<Mesh>,
 }
 
@@ -3004,7 +3016,7 @@ const PAINTS: [[u8; 3]; 11] = [
     [40, 120, 80],
     [70, 206, 200],
 ];
-const SUITS: [&[usize]; 5] = [&[0, 1, 4, 8], &[0, 1, 2, 3, 4, 9], &[5, 6, 4, 0], &[7, 0, 1, 3], &[10, 10, 3, 1]];
+const SUITS: [&[usize]; 5] = [&[0, 1, 4, 8], &[0, 1, 2, 3, 4, 9], &[5, 6, 4, 0], &[7, 0, 1, 3], &[0, 1, 2, 3, 4, 7, 8, 9]];
 
 pub struct VehiclePlugin;
 
@@ -3061,7 +3073,7 @@ fn park(
     let start = w.nav.nodes[w.start as usize];
     let before = world.boxes().len();
     world.boxes_mut().extend(w.build.pieces.iter().map(|p| p.obb()));
-    let spots = parking(&mut world, start, w.facing, &Kind::ALL);
+    let spots = parking(&mut world, start, w.facing, &Kind::PARKED);
     world.boxes_mut().truncate(before);
     for (kind, pos, rot) in spots {
         spawn(&mut commands, &assets, Vehicle::new(kind, pos, rot), &mut rng.0);
@@ -3103,24 +3115,33 @@ pub fn still_model(commands: &mut Commands, assets: &VehicleAssets, kind: Kind, 
         for k in 0..6 {
             let (_, stand, _) = leg(k);
             let (upper, lower) = leg_pose(k, Vec3::new(stand.x, -STANCE.1, stand.y));
-            part(&assets.legs[0], &assets.base, upper, root);
-            part(&assets.legs[1], &assets.base, lower, root);
+            part(&assets.legs[0][0], &assets.base, upper, root);
+            part(&assets.legs[0][1], &assets.base, lower, root);
         }
     }
     root
 }
 
-/// Put a vehicle in the world, in a paint that suits it.
+/// Put a vehicle in the world, in a paint that suits it (the arthropod, one
+/// in so many, as it was first drawn: [`DRAWN_ONE_IN`]).
 pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &mut Rng) -> Entity {
+    spawn_as(commands, assets, v, rng, None)
+}
+
+/// As [`spawn`]; the arthropod as it was first drawn or not as `drawn` says,
+/// if it does.
+pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &mut Rng, drawn: Option<bool>) -> Entity {
     let k = v.kind as usize;
+    let drawn = v.kind.walks() && drawn.unwrap_or_else(|| rng.below(DRAWN_ONE_IN) == 0);
     let suits = SUITS[k];
-    let paint = suits[rng.below(suits.len())];
+    let paint = if drawn { DRAWN_PAINT } else { suits[rng.below(suits.len())] };
+    let look = if drawn { DRAWN_LOOKS } else { k };
     let placed = Transform::from_translation(v.pos).with_rotation(v.shown());
     let root = commands.spawn((MazeEntity, placed, Visibility::default())).id();
     // Each part at its pivot, its layers on it.
     let materials = [&assets.base, &assets.paints[paint][0], &assets.glass, &assets.lamps];
     let mut pieces = Vec::new();
-    for look in &assets.looks[k] {
+    for look in &assets.looks[look] {
         let entity = commands.spawn((Transform::from_translation(look.pivot), Visibility::default(), ChildOf(root))).id();
         // (A lamp starts unlit: [`animate`] lights it.)
         let lamp = matches!(look.role, Role::Lamp(_));
@@ -3181,8 +3202,8 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
                 let (_, _, folded) = leg(k);
                 let foot = Vec3::new(folded.x, 0.0, folded.y);
                 let (upper, lower) = leg_pose(k, foot);
-                let thigh = part(&assets.legs[0], &assets.base, upper, root);
-                let shin = part(&assets.legs[1], &assets.base, lower, root);
+                let thigh = part(&assets.legs[drawn as usize][0], &assets.base, upper, root);
+                let shin = part(&assets.legs[drawn as usize][1], &assets.base, lower, root);
                 let foot = v.pos + v.rot * foot;
                 Leg { thigh, shin, foot, from: foot, step: None }
             })
@@ -3235,6 +3256,7 @@ pub fn spawn(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng: &
         flashes,
         gun: 0,
         reload: 0.0,
+        look,
     };
     commands.entity(root).insert(ride).id()
 }
@@ -3878,7 +3900,7 @@ impl Ride {
         let floor = if self.burning() { 2 } else if self.health < 0.5 { 1 } else { 0 };
         let (pos, rot, vel) = (self.v.pos, self.v.shown(), self.v.vel);
         let com = self.v.spec().com;
-        let looks = &b.assets.looks[self.v.kind as usize];
+        let looks = &b.assets.looks[self.look];
         for (p, look) in self.pieces.iter_mut().zip(looks) {
             if p.gone {
                 continue;
@@ -4344,7 +4366,7 @@ fn assets(
     material: &mut impl FnMut(StandardMaterial) -> Handle<StandardMaterial>,
     wrecks: bool,
 ) -> VehicleAssets {
-    let builds: [fn() -> Vec<Part>; 5] = [motorcycle, sedan, jeep, helicopter, arthropod];
+    let builds: [fn() -> Vec<Part>; 6] = [motorcycle, sedan, jeep, helicopter, arthropod, arthropod_drawn];
     let looks = builds.map(|build| {
         let look = |part: Part| {
             let bounds = part.layers.iter().filter_map(|l| l.bounds()).map(|(c, h)| (c - h, c + h));
@@ -4355,11 +4377,11 @@ fn assets(
             let meshes = part.layers.map(|l| (!l.is_empty()).then(|| mesh(l.moved(-part.pivot).mesh())));
             Look { role: part.role, pivot: part.pivot, meshes, middle, half: (hi - lo) * 0.5, hinge, glass }
         };
-        build().into_iter().map(look).collect()
+        build().into_iter().map(look).collect::<Vec<Look>>()
     });
     let wheels = Kind::ALL.map(|kind| [false, true].map(|back| wheel(kind, back)));
     let (rotor, blade, tail) = rotors();
-    let legs = arthropod_legs();
+    let legs = [&PLAIN, &DRAWN].map(arthropod_legs);
     let wreck = std::array::from_fn(|k| {
         // (Fewer for the motorcycle: it's small.)
         let pieces = if Kind::ALL[k] == Kind::Motorcycle { 5 } else { 10 };
@@ -4389,7 +4411,7 @@ fn assets(
     let mut needle = Shape::default();
     needle.quad([Vec3::new(-0.12, -0.15, 0.0), Vec3::new(0.12, -0.15, 0.0), Vec3::new(0.036, 0.85, 0.0), Vec3::new(-0.036, 0.85, 0.0)], Vec3::NEG_Z, srgb(240, 70, 45));
     VehicleAssets {
-        looks,
+        looks: looks.into(),
         wheels: wheels.clone().map(|pair| pair.map(|(tyre, _)| mesh(tyre.mesh()))),
         rims: wheels.map(|[(_, rim), _]| mesh(rim.mesh())),
         rotor: mesh(rotor.mesh()),
@@ -4414,7 +4436,7 @@ fn assets(
         charred: material(solid(srgb(30, 28, 27), 1.0, 0.05)),
         needle: mesh(needle.mesh()),
         wreck,
-        legs: legs.map(|l| mesh(l.mesh())),
+        legs: legs.map(|pair| pair.map(|l| mesh(l.mesh()))),
         flash: mesh(muzzle_flash().mesh()),
     }
 }
@@ -7398,84 +7420,89 @@ fn rotors() -> (Shape, Shape, Shape) {
     (hub, blade, tail)
 }
 
-/// The arthropod's shell, an egg on its side: sections along it, nose
-/// first (as [`Pod`]'s); how square it is round below its widest and
-/// above; lined inside this far in.
-const SHELL: [(f32, f32, f32, f32, f32); 15] = [
-    (-1.0, 0.55, 0.015, 0.012, 0.012),
-    (-0.985, 0.55, 0.17, 0.15, 0.16),
-    (-0.95, 0.55, 0.32, 0.27, 0.29),
-    (-0.88, 0.55, 0.46, 0.36, 0.38),
-    (-0.76, 0.55, 0.58, 0.42, 0.43),
-    (-0.58, 0.55, 0.68, 0.45, 0.45),
-    (-0.32, 0.55, 0.75, 0.46, 0.46),
-    (0.0, 0.55, 0.78, 0.46, 0.46),
-    (0.32, 0.55, 0.77, 0.46, 0.45),
-    (0.58, 0.55, 0.71, 0.44, 0.43),
-    (0.78, 0.55, 0.6, 0.39, 0.38),
-    (0.91, 0.55, 0.44, 0.3, 0.29),
-    (0.975, 0.55, 0.26, 0.19, 0.18),
-    (0.995, 0.55, 0.1, 0.08, 0.08),
-    (1.0, 0.55, 0.015, 0.012, 0.012),
-];
-const SHELL_SQUARE: (f32, f32) = (2.3, 2.2);
+/// The arthropod's shell, all but a ball (an egg on its side, a little
+/// wider behind): how far it reaches along (either way from its middle),
+/// out to either side, how high its middle is, and how far it reaches down
+/// and up from there; how square it is round below its widest and above.
+/// It's this thick (its lining this far in from its skin).
+const SHELL: (f32, f32, f32, f32, f32) = (1.1, 0.92, 0.88, 0.8, 0.84);
+const SHELL_SQUARE: (f32, f32) = (2.2, 2.1);
+const SHELL_THICK: f32 = 0.075;
 
-/// The arthropod's shell.
+/// The arthropod's shell: sections along it, closer together towards its
+/// ends, where it rounds off fastest.
 fn shell() -> Pod {
-    Pod { sections: SHELL.to_vec(), square: SHELL_SQUARE }
+    let (long, wide, mid, down, up) = SHELL;
+    let n = 28;
+    let sections = (0..=n)
+        .map(|k| {
+            let z = -long * (PI * k as f32 / n as f32).cos();
+            let f = (1.0 - (z / long).powi(2)).max(0.0).sqrt().max(0.012);
+            (z, mid, wide * f * (1.0 + 0.05 * z / long), down * f, up * f)
+        })
+        .collect();
+    Pod { sections, square: SHELL_SQUARE }
 }
 
 /// The arthropod's sticks (left, right): where each stands on its console
 /// (it leans about there), and its knob, where the hand grips it.
-const STICKS: [(Vec3, Vec3); 2] = [(Vec3::new(-0.37, 0.56, -0.07), Vec3::new(-0.37, 0.83, -0.1)), (Vec3::new(0.37, 0.56, -0.07), Vec3::new(0.37, 0.83, -0.1))];
+const STICKS: [(Vec3, Vec3); 2] = [(Vec3::new(-0.37, 1.07, -0.07), Vec3::new(-0.37, 1.34, -0.1)), (Vec3::new(0.37, 1.07, -0.07), Vec3::new(0.37, 1.34, -0.1))];
 /// Its turrets (left, right): each one's ball, which it turns about, set
 /// a little out from the shell low on its front; how far its muzzle is
 /// ahead of that, and how far either way it turns (yaw) and down and up
 /// (rad); how fast (rad/s).
-const TURRETS: [Vec3; 2] = [Vec3::new(-0.206, 0.255, -0.952), Vec3::new(0.206, 0.255, -0.952)];
-const BARREL: f32 = 0.5;
+const TURRETS: [Vec3; 2] = [Vec3::new(-0.2696, 0.3963, -0.877), Vec3::new(0.2696, 0.3963, -0.877)];
+const BARREL: f32 = 0.58;
 const TRAVERSE: (f32, f32, f32) = (0.7, -0.6, 0.75);
 const SWIVEL: f32 = 4.0;
 /// Its spotlights (left, right): where each is on its front, and its bulb
 /// (sunk in it, the glass bulging out over it).
-const SPOTS: [Vec3; 2] = [Vec3::new(-0.34, 0.62, -0.941), Vec3::new(0.34, 0.62, -0.941)];
-const SPOTLIGHTS: [Vec3; 2] = [Vec3::new(-0.347, 0.621, -0.96), Vec3::new(0.347, 0.621, -0.96)];
+const SPOTS: [Vec3; 2] = [Vec3::new(-0.4, 0.88, -0.9796), Vec3::new(0.4, 0.88, -0.9796)];
+const SPOTLIGHTS: [Vec3; 2] = [Vec3::new(-0.4133, 0.88, -1.0008), Vec3::new(0.4133, 0.88, -1.0008)];
 /// Its eyes, over its spotlights (left, right).
-const EYES: [Vec3; 2] = [Vec3::new(-0.14, 0.84, -0.941), Vec3::new(0.14, 0.84, -0.941)];
+const EYES: [Vec3; 2] = [Vec3::new(-0.16, 1.2, -0.9995), Vec3::new(0.16, 1.2, -0.9995)];
 /// Its exhausts (left, right): where each pipe comes up out of its back,
 /// and where it ends.
-const PIPES: [(Vec3, Vec3); 2] = [(Vec3::new(-0.3, 0.75, 0.82), Vec3::new(-0.48, 1.3, 1.14)), (Vec3::new(0.3, 0.75, 0.82), Vec3::new(0.48, 1.3, 1.14))];
+const PIPES: [(Vec3, Vec3); 2] = [(Vec3::new(-0.24, 1.15, 0.88), Vec3::new(-0.5, 1.82, 1.3)), (Vec3::new(0.24, 1.15, 0.88), Vec3::new(0.5, 1.82, 1.3))];
 /// Its legs, the right ones (the left ones mirror them), front to back:
-/// where each is hinged, under its belly's edge; where its foot goes as it
-/// stands, and folded (out to the side, and back, from its middle). How
-/// long a thigh is (hip to knee), and a shin (knee to the tip of its
-/// foot).
+/// where each is hinged, at the end of a stub standing out from its side
+/// low down (how far out from its shell); where its foot goes as it stands,
+/// and folded (out to the side, and back, from its middle). How long a
+/// thigh is (hip to knee), and a shin (knee to the tip of its foot).
 const LEGS: [(Vec3, Vec2, Vec2); 3] = [
-    (Vec3::new(0.491, 0.22, -0.618), Vec2::new(1.55, -1.65), Vec2::new(1.25, -1.15)),
-    (Vec3::new(0.594, 0.22, 0.012), Vec2::new(2.1, 0.0), Vec2::new(1.6, -0.15)),
-    (Vec3::new(0.496, 0.22, 0.624), Vec2::new(1.55, 1.75), Vec2::new(1.25, 1.2)),
+    (Vec3::new(0.6529, 0.45, -0.8214), Vec2::new(1.9, -2.0), Vec2::new(1.5, -1.42)),
+    (Vec3::new(0.9846, 0.45, 0.0197), Vec2::new(2.55, 0.0), Vec2::new(1.95, -0.2)),
+    (Vec3::new(0.6688, 0.45, 0.8414), Vec2::new(1.9, 2.1), Vec2::new(1.5, 1.52)),
 ];
-const THIGH: f32 = 1.3;
-const SHIN: f32 = 1.3;
+const COXA: f32 = 0.18;
+const THIGH: f32 = 1.55;
+const SHIN: f32 = 1.55;
 
 /// The rim of the arthropod's open top, along it (where, how high): its
 /// shell's cut away over it. High over its front, its cowl, and dropping
 /// steeply behind that; low along its doors; up again behind the seat,
 /// over its back.
-const RIM: [(f32, f32); 10] = [(-1.2, 2.0), (-0.7, 2.0), (-0.62, 0.93), (-0.46, 0.76), (-0.24, 0.68), (0.36, 0.66), (0.56, 0.74), (0.74, 0.88), (0.86, 1.2), (1.2, 2.0)];
-/// Its doors: from and to along it (hinged at the front), their sills, how
-/// far out from its middle they're cut from its shell, and how wide the
-/// gap round them is.
-const HATCH: (f32, f32, f32, f32, f32) = (-0.22, 0.42, 0.38, 0.37, 0.022);
-/// The green of its belly comes up to this high round it, waving up and
+const RIM: [(f32, f32); 10] = [(-1.5, 3.0), (-0.92, 3.0), (-0.84, 1.4), (-0.62, 1.27), (-0.4, 1.22), (0.5, 1.22), (0.7, 1.32), (0.85, 1.5), (0.95, 1.9), (1.5, 3.0)];
+/// Its doors: from and to along it (hinged at the front), their sills, and
+/// how far out from its middle they're cut from its shell.
+const HATCH: (f32, f32, f32, f32) = (-0.4, 0.5, 0.6, 0.45);
+/// The line of its belly comes up to this high round it, waving up and
 /// down so far, so many times round.
-const BELLY_LINE: (f32, f32, usize) = (0.31, 0.03, 14);
+const BELLY_LINE: (f32, f32, usize) = (0.5, 0.035, 14);
 
 /// How high the rim of the arthropod's open top is at `z`.
 fn rim_at(z: f32) -> f32 {
     let k = RIM.iter().rposition(|r| r.0 <= z).unwrap_or(0).min(RIM.len() - 2);
     let ((z0, y0), (z1, y1)) = (RIM[k], RIM[k + 1]);
     y0 + (y1 - y0) * ((z - z0) / (z1 - z0)).clamp(0.0, 1.0)
+}
+
+/// Which way the face of the cut at the arthropod's rim looks at `z` (up,
+/// out of the shell).
+fn rim_normal(z: f32) -> Vec3 {
+    let k = RIM.iter().rposition(|r| r.0 <= z).unwrap_or(0).min(RIM.len() - 2);
+    let ((z0, y0), (z1, y1)) = (RIM[k], RIM[k + 1]);
+    Vec3::new(0.0, z1 - z0, -(y1 - y0)).normalize()
 }
 
 /// What of `shape` is under the rim of the arthropod's open top.
@@ -7489,32 +7516,56 @@ fn under_rim(shape: Shape) -> Shape {
     out
 }
 
-/// Along the rim of the arthropod's open top on its right, `inset` in from
-/// its shell, from where it starts at the front (over the middle) to where
-/// it ends at the back: points about a step apart (closer where it turns
-/// fast).
-fn rim_edge(pod: &Pod, inset: f32) -> Vec<Vec3> {
-    // Where the rim's as high as the top of the shell: its ends.
-    let top = |z: f32| {
+/// Where the rim of the arthropod's open top starts (at its front) and ends
+/// (at its back) on its shell `inset` in from its skin: where the rim's as
+/// high as the shell's top.
+fn rim_ends(pod: &Pod, inset: f32) -> (f32, f32) {
+    let over = |z: f32| {
         let (mid, _, _, up) = pod.at(z, inset);
         rim_at(z) - (mid + up)
     };
     let end = |(mut a, mut b): (f32, f32)| {
         for _ in 0..40 {
             let z = (a + b) * 0.5;
-            if (top(z) > 0.0) == (top(a) > 0.0) { a = z } else { b = z }
+            if (over(z) > 0.0) == (over(a) > 0.0) { a = z } else { b = z }
         }
         (a + b) * 0.5
     };
-    let (front, back) = (end((-0.7, -0.46)), end((0.74, 0.86)));
-    let at = |z: f32| pod.point(z, pod.round_to_y(z, rim_at(z).min(rim_at(z) - top(z) - 1e-4), 1.0, inset), inset);
-    let mut out = vec![at(front)];
-    let mut z = front;
-    while z < back {
-        z = (z + 0.0005).min(back);
-        let p = at(z);
-        if p.distance(out[out.len() - 1]) > 0.02 || z >= back {
-            out.push(p);
+    (end((RIM[1].0, RIM[3].0)), end((RIM[6].0, RIM[8].0)))
+}
+
+/// The face of the cut through the arthropod's shell at its rim, on its
+/// right (or, `side` -1, its left), from `z0` to `z1` along it: across the
+/// shell's thickness from its skin in to its lining (and where the lining's
+/// all under the rim, near its ends, on across to its middle, closing it
+/// over).
+fn rim_cap(pod: &Pod, (z0, z1): (f32, f32), side: f32, color: Color) -> Shape {
+    let (skin, lining) = (rim_ends(pod, 0.0), rim_ends(pod, SHELL_THICK));
+    let (z0, z1) = (z0.max(skin.0), z1.min(skin.1));
+    let at = |z: f32, inset: f32| pod.point(z, pod.round_to_y(z, rim_at(z), 1.0, inset), inset);
+    let across = |z: f32| {
+        let inner = if z > lining.0 && z < lining.1 { at(z, SHELL_THICK) } else { Vec3::new(0.0, rim_at(z), z) };
+        [at(z, 0.0), inner].map(|p| Vec3::new(p.x * side, p.y, p.z))
+    };
+    // (Close together, the rim's corners and the lining's ends among them.)
+    let mut zs: Vec<f32> = steps(z0, z1, ((z1 - z0) / 0.003).ceil() as usize).collect();
+    zs.extend(RIM.iter().map(|r| r.0).chain([lining.0, lining.1]).filter(|z| *z > z0 && *z < z1));
+    zs.sort_by(f32::total_cmp);
+    let mut kept: Vec<f32> = Vec::new();
+    for (k, &z) in zs.iter().enumerate() {
+        let corner = RIM.iter().any(|r| r.0 == z) || z == lining.0 || z == lining.1 || k + 1 == zs.len();
+        if kept.last().is_none_or(|&last| corner || across(z)[0].distance(across(last)[0]) > 0.02) {
+            kept.push(z);
+        }
+    }
+    let mut out = Shape::default();
+    for pair in kept.windows(2) {
+        let ([a, b], [c, d]) = (across(pair[0]), across(pair[1]));
+        let middle = (a + b + c + d) * 0.25 - rim_normal((pair[0] + pair[1]) * 0.5) * 0.05;
+        for t in [[a, c, d], [a, d, b]] {
+            if (t[1] - t[0]).cross(t[2] - t[0]).length() > 1e-7 {
+                out.tri(t[0], t[1], t[2], middle, color);
+            }
         }
     }
     out
@@ -7523,7 +7574,7 @@ fn rim_edge(pod: &Pod, inset: f32) -> Vec<Vec3> {
 /// What of `shape` is on the arthropod's door on `side`, and the rest.
 fn hatch_cut(shape: &Shape, side: f32) -> (Shape, Shape) {
     let out = Vec3::X * side;
-    let (z0, z1, sill, x, _) = HATCH;
+    let (z0, z1, sill, x) = HATCH;
     let beyond = shape.clone().clip(out * x, -out);
     let door = beyond.clone().clip(Vec3::Z * z0, Vec3::NEG_Z).clip(Vec3::Z * z1, Vec3::Z).clip(Vec3::Y * sill, Vec3::NEG_Y);
     let mut rest = shape.clone().clip(out * x, out);
@@ -7533,15 +7584,39 @@ fn hatch_cut(shape: &Shape, side: f32) -> (Shape, Shape) {
     (door, rest)
 }
 
-/// What of `shape` (the arthropod's shell) is under the line of its green
-/// belly, waving round it, and the rest: in narrow wedges round its middle,
-/// each cut by the plane through its middle and where the line meets its
-/// skin either side of the wedge.
+/// The faces of the cuts through the arthropod's shell round its door on
+/// `side` (across its thickness, from its skin in to its lining): up its
+/// front and back from its sill to the rim, and along its sill. The door's
+/// own (`door`: looking out of it), or the doorway's (looking into it).
+fn hatch_caps(pod: &Pod, side: f32, door: bool, color: Color) -> Shape {
+    let (z0, z1, sill, _) = HATCH;
+    let across = |z: f32, y: f32| [0.0, SHELL_THICK].map(|inset| pod.point(z, pod.round_to_y(z, y, side, inset), inset));
+    let mut out = Shape::default();
+    let strip = |out: &mut Shape, edge: &[[Vec3; 2]], looks: Vec3| {
+        for pair in edge.windows(2) {
+            let ([a, b], [c, d]) = (pair[0], pair[1]);
+            out.quad([a, c, d, b], (a + b + c + d) * 0.25 - looks * 0.05, color);
+        }
+    };
+    let away = if door { 1.0 } else { -1.0 };
+    for (z, ahead) in [(z0, -1.0), (z1, 1.0)] {
+        let edge: Vec<[Vec3; 2]> = steps(sill, rim_at(z), 14).map(|y| across(z, y)).collect();
+        strip(&mut out, &edge, Vec3::Z * ahead * away);
+    }
+    let edge: Vec<[Vec3; 2]> = steps(z0, z1, 18).map(|z| across(z, sill)).collect();
+    strip(&mut out, &edge, Vec3::NEG_Y * away);
+    out
+}
+
+/// What of `shape` (the arthropod's shell) is under the line of its belly,
+/// waving round it, and the rest: in narrow wedges round its middle, each
+/// cut by the plane through its middle and where the line meets its skin
+/// either side of the wedge.
 fn belly_cut(pod: &Pod, shape: Shape) -> (Shape, Shape) {
     let (low, mut high) = split(shape, Vec3::Y * (BELLY_LINE.0 + 0.12), Vec3::Y);
-    let mut green = Shape::default();
+    let mut belly = Shape::default();
     let wedges = BELLY_LINE.2 * 4;
-    let middle = Vec3::Y * SHELL[7].1;
+    let middle = Vec3::Y * SHELL.2;
     let round = |k: usize| TAU * k as f32 / wedges as f32;
     let way = |a: f32| Vec3::new(a.sin(), 0.0, a.cos());
     let line = |a: f32| {
@@ -7556,44 +7631,95 @@ fn belly_cut(pod: &Pod, shape: Shape) -> (Shape, Shape) {
         let n = (pa - middle).cross(pb - middle).normalize();
         let n = if n.y < 0.0 { -n } else { n };
         let (under, over) = split(wedge, middle, n);
-        green.append(under);
+        belly.append(under);
         high.append(over);
     }
-    (green, high)
+    (belly, high)
 }
 
-/// The arthropod: an egg of a body on six legs, open on top. Its shell
-/// painted over its green belly (the line between them waving round it),
-/// lined inside; a door in either side, under the rim's dip there; its
-/// spotlights low on its front, glass bulging over each sunk bulb, its eyes
-/// over them; its two turrets under them on their balls; two exhausts up
-/// out of its back. In its cab: the seat in its middle, its back standing
-/// up out of the top; a console either side with a stick on it (the left
-/// to walk with, the right to turn), a screen ahead, a footrest. Its legs
-/// are made apart ([`arthropod_legs`]), each in its socket under its
-/// belly's edge.
+/// What the arthropod's made of besides its paint: its belly, its lining,
+/// its seat and consoles, its legs and their joints, its turrets (their
+/// barrels, and the balls they're on), its pipes.
+struct Livery {
+    belly: (u8, u8, u8),
+    lining: (u8, u8, u8),
+    seat: (u8, u8, u8),
+    console: (u8, u8, u8),
+    leg: (u8, u8, u8),
+    joint: (u8, u8, u8),
+    barrel: (u8, u8, u8),
+    ball: (u8, u8, u8),
+    pipe: (u8, u8, u8),
+}
+
+/// As it usually is: dark underneath and inside, steel legs, gunmetal
+/// turrets (its paint a car's).
+const PLAIN: Livery = Livery {
+    belly: (50, 52, 56),
+    lining: (96, 96, 102),
+    seat: (58, 58, 64),
+    console: (78, 78, 84),
+    leg: (150, 152, 158),
+    joint: (62, 62, 68),
+    barrel: (100, 102, 108),
+    ball: (66, 68, 74),
+    pipe: (150, 152, 156),
+};
+
+/// As it was first drawn (now and then: [`DRAWN_ONE_IN`]): a lime belly,
+/// lavender inside, pink legs, brass turrets (its paint teal).
+const DRAWN: Livery = Livery {
+    belly: (118, 176, 64),
+    lining: (178, 172, 206),
+    seat: (150, 140, 184),
+    console: (128, 120, 160),
+    leg: (226, 176, 186),
+    joint: (150, 112, 124),
+    barrel: (214, 146, 64),
+    ball: (120, 84, 44),
+    pipe: (150, 152, 156),
+};
+
+/// One arthropod in so many is as it was first drawn ([`DRAWN`]), in its
+/// own paint; where its looks are among the kinds'.
+const DRAWN_ONE_IN: usize = 100;
+const DRAWN_PAINT: usize = 10;
+const DRAWN_LOOKS: usize = 5;
+
+/// The arthropod, as it usually is.
 fn arthropod() -> Vec<Part> {
+    arthropod_in(&PLAIN)
+}
+
+/// The arthropod, as it was first drawn.
+fn arthropod_drawn() -> Vec<Part> {
+    arthropod_in(&DRAWN)
+}
+
+/// The arthropod (in `livery`): all but a ball of a body on six legs, open
+/// on top. Its shell (thick: its cut edges closed across) painted over its
+/// belly (the line between them waving round it), lined inside; a door in
+/// either side under the rim's dip there; its spotlights on its front,
+/// glass bulging over each sunk bulb, its eyes over them; its two turrets
+/// low under them on their balls; two exhausts up out of its back. In its
+/// cab: the seat in its middle, its back standing up out of the top; a
+/// console either side with a stick on it (the left to walk with, the
+/// right to turn), a screen ahead, a footrest. Its legs are made apart
+/// ([`arthropod_legs`]), each hinged at the end of a stub out from its side.
+fn arthropod_in(livery: &Livery) -> Vec<Part> {
     let mut m = Model::default();
     let [mut body, mut paint, glass, lamps] = [(); 4].map(|_| Shape::default());
-    let v = Vec3::new;
+    let w = Color::WHITE;
     let pod = shell();
-    let mut skin = under_rim(pod.shape(0.0, 48, false, Color::WHITE));
-    let mut lining = under_rim(pod.shape(LINING, 48, false, c(LAVENDER)).inside_out());
-    // The rim round the top, its edge between the skin and the lining:
-    // the doors' stretches of it on them, the rest on the shell.
-    let edge = rim_edge(&pod, LINING * 0.5);
-    let (z0, z1, sill, _, gap) = HATCH;
-    let along = |from: f32, to: f32, side: f32| -> Vec<Vec3> {
-        edge.iter().filter(|p| p.z >= from && p.z <= to).map(|p| v(p.x * side, p.y, p.z)).collect()
-    };
-    let mut front: Vec<Vec3> = along(-2.0, z0 - gap, -1.0).into_iter().rev().collect();
-    front.extend(along(-2.0, z0 - gap, 1.0).into_iter().skip(1));
-    let mut back = along(z1 + gap, 2.0, 1.0);
-    back.extend(along(z1 + gap, 2.0, -1.0).into_iter().rev().skip(1));
-    for rod in [front, back] {
-        sweep(&mut body, &rod, FRAME_R.0, 6, c(TRIM));
-    }
+    let mut skin = under_rim(pod.shape(0.0, 56, false, w));
+    let mut lining = under_rim(pod.shape(SHELL_THICK, 56, false, c(livery.lining)).inside_out());
+    let (z0, z1, sill, _) = HATCH;
     for side in [-1.0f32, 1.0] {
+        // The shell's cut at its rim, before and behind the door.
+        paint.append(rim_cap(&pod, (-2.0, z0), side, w));
+        paint.append(rim_cap(&pod, (z1, 2.0), side, w));
+        paint.append(hatch_caps(&pod, side, false, w));
+        // The door, hinged at its front edge (and the cut along its top).
         let hinge = pod.point(z0, pod.round_to_y(z0, (sill + rim_at(z0)) * 0.5, side, 0.0), 0.0);
         let door = m.part(Role::Door(side), hinge);
         let (cut, rest) = hatch_cut(&skin, side);
@@ -7602,132 +7728,126 @@ fn arthropod() -> Vec<Part> {
         let (cut, rest) = hatch_cut(&lining, side);
         lining = rest;
         door[BODY].append(cut);
-        sweep(&mut door[BODY], &along(z0 + gap, z1 - gap, side), FRAME_R.0, 6, c(TRIM));
-        hatch_frame(&mut door[BODY], &pod, side, gap);
-        hatch_frame(&mut body, &pod, side, -gap);
+        door[PAINT].append(rim_cap(&pod, (z0, z1), side, w));
+        door[PAINT].append(hatch_caps(&pod, side, true, w));
         // Its handle: a bar on two stand-offs, outside towards the back.
-        let (z, y) = (z1 - 0.12, rim_at(z1) - 0.09);
+        let (z, y) = (z1 - 0.15, rim_at(z1) - 0.12);
         let t = pod.round_to_y(z, y, side, 0.0);
         let (at, out) = (pod.point(z, t, 0.0), pod.normal(z, t));
-        for dz in [-0.045f32, 0.045] {
-            door[BODY].tube(at + Vec3::Z * dz - out * 0.005, at + Vec3::Z * dz + out * 0.025, (0.007, 0.007), 6, c(METAL));
+        for dz in [-0.05f32, 0.05] {
+            door[BODY].tube(at + Vec3::Z * dz - out * 0.005, at + Vec3::Z * dz + out * 0.03, (0.008, 0.008), 6, c(METAL));
         }
-        door[BODY].tube(at + out * 0.03 - Vec3::Z * 0.06, at + out * 0.03 + Vec3::Z * 0.06, (0.011, 0.011), 8, c(METAL));
+        door[BODY].tube(at + out * 0.035 - Vec3::Z * 0.07, at + out * 0.035 + Vec3::Z * 0.07, (0.013, 0.013), 8, c(METAL));
     }
-    let (green, top) = belly_cut(&pod, skin);
-    body.append(green.coloured(c(BELLY_GREEN)));
+    let (belly, top) = belly_cut(&pod, skin);
+    body.append(belly.coloured(c(livery.belly)));
     paint.append(top);
     body.append(lining);
-    arthropod_front(&mut m, &mut body, &pod);
-    arthropod_cab(&mut m, &mut body, &pod);
+    arthropod_front(&mut m, &mut body, &pod, livery);
+    arthropod_cab(&mut m, &mut body, &pod, livery);
     // The exhausts, up out of its back: each pipe a darker band near its
     // end, its mouth sooty.
     for (from, to) in PIPES {
         let way = (to - from).normalize();
-        body.tube(from, to - way * 0.1, (0.05, 0.05), 10, c(PIPE));
-        body.tube(to - way * 0.1, to - way * 0.06, (0.056, 0.056), 10, c(TRIM));
-        body.tube(to - way * 0.06, to, (0.05, 0.05), 10, c(PIPE));
-        body.tube(to - way * 0.01, to + way * 0.003, (0.038, 0.038), 10, c((20, 20, 22)));
+        body.tube(from, to - way * 0.12, (0.06, 0.06), 10, c(livery.pipe));
+        body.tube(to - way * 0.12, to - way * 0.07, (0.067, 0.067), 10, c(TRIM));
+        body.tube(to - way * 0.07, to, (0.06, 0.06), 10, c(livery.pipe));
+        body.tube(to - way * 0.01, to + way * 0.003, (0.045, 0.045), 10, c((20, 20, 22)));
     }
-    // A socket under its belly's edge for each leg.
+    // A stub out from its side for each leg, a collar at its end, where the
+    // leg's hinged.
     for k in 0..6 {
         let (hip, ..) = leg(k);
-        let out = pod.exit_normal(Vec3::Y * hip.y, (hip * Vec3::new(1.0, 0.0, 1.0)).normalize());
-        body.tube(hip - out * 0.02, hip + out * 0.025, (0.105, 0.105), 12, c(JOINT));
+        let out = (hip * Vec3::new(1.0, 0.0, 1.0)).normalize();
+        let base = hip - out * (COXA + 0.08);
+        body.tube(base, hip - out * 0.04, (0.11, 0.095), 12, c(livery.joint));
+        body.tube(hip - out * 0.075, hip - out * 0.035, (0.13, 0.13), 14, c(livery.belly));
     }
-    m.shell([body, paint, glass, lamps], (-0.5, 0.5));
+    m.shell([body, paint, glass, lamps], (-0.6, 0.6));
     m.done()
-}
-
-/// The frame round the arthropod's door on `side`: rods up its front and
-/// back edges and along its sill, `gap` out from them into the door (or
-/// back into the shell, where it's negative) between its skin and lining.
-fn hatch_frame(s: &mut Shape, pod: &Pod, side: f32, gap: f32) {
-    let (z0, z1, sill, ..) = HATCH;
-    let inset = LINING * 0.5;
-    let up = |z: f32, from: f32| steps(0.0, 1.0, 14).map(|u| {
-        let y = from + (rim_at(z) - from) * u;
-        pod.point(z, pod.round_to_y(z, y, side, inset), inset)
-    }).collect::<Vec<Vec3>>();
-    let sill = sill + gap;
-    sweep(s, &up(z0 + gap, sill), FRAME_R.1, 6, c(TRIM));
-    sweep(s, &up(z1 - gap, sill), FRAME_R.1, 6, c(TRIM));
-    let low: Vec<Vec3> = steps(z0 + gap, z1 - gap, 16).map(|z| pod.point(z, pod.round_to_y(z, sill, side, inset), inset)).collect();
-    sweep(s, &low, FRAME_R.1, 6, c(TRIM));
 }
 
 /// The arthropod's front: its spotlights (a ring standing out from the
 /// shell round a bowl sunk in it, its bulb in that, glass bulging out over
 /// it), its eyes over them (lit while someone's in it), and its turrets
 /// low under them, each a barrel on a ball in a socket.
-fn arthropod_front(m: &mut Model, body: &mut Shape, pod: &Pod) {
+fn arthropod_front(m: &mut Model, body: &mut Shape, pod: &Pod, livery: &Livery) {
+    let ahead = |p: Vec3| p * Vec3::new(1.0, 1.0, 0.0);
     for k in 0..2 {
         let at = SPOTS[k];
-        let out = pod.exit_normal(at * Vec3::new(1.0, 1.0, 0.0), Vec3::NEG_Z);
+        let out = pod.exit_normal(ahead(at), Vec3::NEG_Z);
         let lamp = m.part(Role::Lamp(Lamp::Head(k)), at);
         let place = |shape: Shape| shape.turned(Quat::from_rotation_arc(Vec3::X, out)).moved(at);
         let mut ring = Shape::default();
-        lathe(&mut ring, Vec3::ZERO, &[(-0.005, 0.112), (-0.005, 0.135), (0.045, 0.135), (0.05, 0.128), (0.05, 0.112), (-0.005, 0.112)], 20, |_| c(TRIM));
+        lathe(&mut ring, Vec3::ZERO, &[(-0.005, 0.135), (-0.005, 0.162), (0.054, 0.162), (0.06, 0.154), (0.06, 0.135), (-0.005, 0.135)], 24, |_| c(TRIM));
         lamp[BODY].append(place(ring));
         let mut bowl = Shape::default();
-        lathe(&mut bowl, Vec3::ZERO, &[(0.04, 0.113), (0.002, 0.03), (-0.003, 0.0)], 20, |_| c((250, 246, 228)));
-        bowl.ball(Vec3::X * 0.018, Vec3::splat(0.022), 1, c((255, 250, 235)));
+        lathe(&mut bowl, Vec3::ZERO, &[(0.048, 0.136), (0.002, 0.036), (-0.003, 0.0)], 24, |_| c((250, 246, 228)));
+        bowl.ball(Vec3::X * 0.022, Vec3::splat(0.026), 1, c((255, 250, 235)));
         lamp[LAMPS].append(place(bowl));
         let mut lens = Shape::default();
-        dome(&mut lens, Vec3::X * 0.05, 0.12, Vec3::X, c((210, 225, 235)));
+        dome(&mut lens, Vec3::X * 0.06, 0.145, Vec3::X, c((210, 225, 235)));
         lamp[GLASS].append(place(lens));
         // An eye: a red lens in a dark ring.
         let eye = EYES[k];
-        let out = pod.exit_normal(eye * Vec3::new(1.0, 1.0, 0.0), Vec3::NEG_Z);
-        body.tube(eye - out * 0.004, eye + out * 0.018, (0.07, 0.07), 14, c(DARK));
-        dome(&mut m.part(Role::Lamp(Lamp::Dash), (EYES[0] + EYES[1]) * 0.5)[LAMPS], eye + out * 0.016, 0.052, out, c((255, 64, 52)));
+        let out = pod.exit_normal(ahead(eye), Vec3::NEG_Z);
+        body.tube(eye - out * 0.004, eye + out * 0.022, (0.085, 0.085), 14, c(DARK));
+        dome(&mut m.part(Role::Lamp(Lamp::Dash), (EYES[0] + EYES[1]) * 0.5)[LAMPS], eye + out * 0.02, 0.064, out, c((255, 64, 52)));
         // A turret: in its socket, a ball with the barrel on it, a collar
         // round the barrel and a ring round its muzzle, its bore dark.
         let at = TURRETS[k];
-        let out = pod.exit_normal(at * Vec3::new(1.0, 1.0, 0.0), Vec3::NEG_Z);
-        let skin = pod.exit(at * Vec3::new(1.0, 1.0, 0.0), Vec3::NEG_Z, 0.0);
-        body.tube(skin - out * 0.005, skin + out * 0.02, (0.125, 0.125), 16, c(DARK));
+        let out = pod.exit_normal(ahead(at), Vec3::NEG_Z);
+        let skin = at - out * 0.035;
+        body.tube(skin - out * 0.005, skin + out * 0.025, (0.15, 0.15), 18, c(DARK));
         let turret = &mut m.part(Role::Turret(k), at)[BODY];
-        turret.ball(at, Vec3::splat(0.092), 2, c((120, 84, 44)));
-        let ahead = |d: f32| at + Vec3::NEG_Z * d;
-        turret.tube(ahead(0.06), ahead(BARREL - 0.06), (0.038, 0.034), 12, c(BRASS));
-        turret.tube(ahead(0.1), ahead(0.16), (0.058, 0.058), 12, c(BRASS));
-        turret.tube(ahead(BARREL - 0.07), ahead(BARREL), (0.047, 0.047), 12, c(BRASS));
-        turret.tube(ahead(BARREL - 0.02), ahead(BARREL + 0.003), (0.024, 0.024), 10, c((24, 22, 20)));
+        turret.ball(at, Vec3::splat(0.11), 2, c(livery.ball));
+        let along = |d: f32| at + Vec3::NEG_Z * d;
+        turret.tube(along(0.07), along(BARREL - 0.07), (0.045, 0.04), 12, c(livery.barrel));
+        turret.tube(along(0.12), along(0.19), (0.068, 0.068), 12, c(livery.barrel));
+        turret.tube(along(BARREL - 0.08), along(BARREL), (0.055, 0.055), 12, c(livery.barrel));
+        turret.tube(along(BARREL - 0.02), along(BARREL + 0.003), (0.028, 0.028), 10, c((24, 22, 20)));
     }
 }
 
-/// The arthropod's cab: its floor, a footrest at its front; the seat in its
-/// middle, its back standing up out of the top, rounded; a console either
-/// side, a stick on each (parts of their own, leaning as they're pushed);
-/// a screen across its front, under the cowl.
-fn arthropod_cab(m: &mut Model, body: &mut Shape, pod: &Pod) {
+/// The arthropod's cab: its floor (and under it, at either door, a panel
+/// down to the sill), a footrest at its front; the seat in its middle, its
+/// back standing up out of the top, rounded; a console either side, a
+/// stick on each (parts of their own, leaning as they're pushed); a screen
+/// across its front.
+fn arthropod_cab(m: &mut Model, body: &mut Shape, pod: &Pod, livery: &Livery) {
     let v = Vec3::new;
     let floor = ARTHROPOD.floor;
-    let inset = LINING + 0.01;
-    let zs: Vec<f32> = steps(-0.74, 0.66, 20).collect();
+    let inset = SHELL_THICK + 0.01;
+    let zs: Vec<f32> = steps(-0.8, 0.82, 24).collect();
     deck(body, &zs, |z| pod.point(z, pod.round_to_y(z, floor, 1.0, inset), inset).x, (floor - 0.03, floor), c(DARK));
+    let (z0, z1, sill, _) = HATCH;
+    let x = steps(z0, z1, 8).map(|z| pod.point(z, pod.round_to_y(z, sill, 1.0, inset), inset).x).fold(f32::MAX, f32::min);
+    for side in [-1.0f32, 1.0] {
+        slab(body, span(side * (x - 0.03), side * x), (sill - 0.01, floor - 0.03), (z0 + 0.01, z1 - 0.01), c(livery.console));
+    }
     body.cuboid(v(0.0, floor + 0.065, -0.35), v(0.26, 0.015, 0.075), Quat::from_rotation_x(0.5), c(TRIM));
     slab(body, (-0.24, 0.24), (floor, floor + 0.055), (-0.4, -0.3), c(DARK));
     // The seat: its cushion on a pedestal, its back rounded off at the top.
-    let seat = c((150, 140, 184));
-    slab(body, (-0.16, 0.16), (floor, 0.4), (0.18, 0.5), c(DARK));
-    body.append(loft(&[(0.1, 0.45, 0.2, 0.05), (0.13, 0.46, 0.245, 0.065), (0.52, 0.46, 0.245, 0.065), (0.56, 0.45, 0.2, 0.05)], 3.0, 16, seat));
+    let seat = c(livery.seat);
+    let hips = ARTHROPOD.hips.y;
+    slab(body, (-0.16, 0.16), (floor, hips - 0.17), (0.18, 0.5), c(DARK));
+    let cushion = hips - 0.11;
+    body.append(loft(&[(0.1, cushion, 0.2, 0.05), (0.13, cushion + 0.01, 0.245, 0.065), (0.52, cushion + 0.01, 0.245, 0.065), (0.56, cushion, 0.2, 0.05)], 3.0, 16, seat));
     let back = loft(&[(0.0, 0.0, 0.23, 0.05), (0.03, 0.0, 0.245, 0.065), (0.7, 0.0, 0.245, 0.065), (0.84, 0.0, 0.22, 0.065), (0.92, 0.0, 0.16, 0.06), (0.96, 0.0, 0.06, 0.04)], 3.0, 16, seat);
-    body.append(back.turned(Quat::from_rotation_x(0.2) * Quat::from_rotation_x(-PI / 2.0)).moved(v(0.0, 0.5, 0.6)));
+    body.append(back.turned(Quat::from_rotation_x(0.2) * Quat::from_rotation_x(-PI / 2.0)).moved(v(0.0, hips - 0.07, 0.6)));
     // The consoles, and the sticks on them, each in its boot.
     for (k, &(foot, knob)) in STICKS.iter().enumerate() {
         let x = foot.x;
-        slab(body, span(x - 0.09, x + 0.09), (floor, foot.y - 0.01), (-0.34, 0.1), c((128, 120, 160)));
+        slab(body, span(x - 0.09, x + 0.09), (floor, foot.y - 0.01), (-0.34, 0.1), c(livery.console));
         body.tube(foot - Vec3::Y * 0.012, foot + Vec3::Y * 0.02, (0.045, 0.032), 10, c(DARK));
         let stick = &mut m.part(Role::Stick(k), foot)[BODY];
         stick.tube(foot, knob - (knob - foot).normalize() * 0.025, (0.014, 0.012), 8, c(METAL));
         stick.ball(knob, Vec3::new(0.034, 0.042, 0.034), 1, c(DARK));
         stick.cuboid(knob + v(0.0, 0.0, -0.035), v(0.008, 0.012, 0.01), Quat::IDENTITY, c((190, 40, 36)));
     }
-    // The screen, on a panel across its front under the cowl.
+    // The screen, on a panel across its front.
     let tilt = Quat::from_rotation_x(-0.45);
-    let panel = v(0.0, 0.69, -0.6);
+    let panel = v(0.0, 1.2, -0.68);
     body.cuboid(panel, v(0.32, 0.09, 0.02), tilt, c(DARK));
     // (A map of what's about on it: rings round the middle, lines across.)
     let at = |x: f32, y: f32, out: f32| panel + tilt * v(x, y, out);
@@ -7735,11 +7855,11 @@ fn arthropod_cab(m: &mut Model, body: &mut Shape, pod: &Pod) {
     screen.cuboid(at(0.0, 0.0, 0.022), v(0.2, 0.065, 0.003), tilt, c((90, 220, 196)));
     let line = c((30, 110, 100));
     for x in [-0.13f32, -0.065, 0.065, 0.13] {
-        screen.cuboid(at(x, 0.0, 0.0255), v(0.0025, 0.06, 0.0005), tilt, line);
+        screen.cuboid(at(x, 0.0, 0.0285), v(0.0025, 0.06, 0.0005), tilt, line);
     }
-    screen.cuboid(at(0.0, 0.0, 0.0295), v(0.195, 0.0025, 0.0005), tilt, line);
+    screen.cuboid(at(0.0, 0.0, 0.0325), v(0.195, 0.0025, 0.0005), tilt, line);
     for r in [0.03f32, 0.06] {
-        screen.ring(at(0.0, 0.0, 0.034), tilt * Quat::from_rotation_x(PI / 2.0), (r, 0.0025), (24, 3), line);
+        screen.ring(at(0.0, 0.0, 0.038), tilt * Quat::from_rotation_x(PI / 2.0), (r, 0.0025), (24, 3), line);
     }
 }
 
@@ -7786,31 +7906,23 @@ fn limbs(hip: Vec3, knee: Vec3, foot: Vec3) -> (Quat, Quat) {
     (along(hip, knee), along(knee, foot))
 }
 
-/// The arthropod's colours: its belly, its lining, its legs and their
-/// joints, its turrets, its pipes.
-const BELLY_GREEN: (u8, u8, u8) = (118, 176, 64);
-const LAVENDER: (u8, u8, u8) = (178, 172, 206);
-const LEG_PINK: (u8, u8, u8) = (226, 176, 186);
-const JOINT: (u8, u8, u8) = (150, 112, 124);
-const BRASS: (u8, u8, u8) = (214, 146, 64);
-const PIPE: (u8, u8, u8) = (150, 152, 156);
-
-/// The arthropod's legs (see [`VehicleAssets::legs`]): a thigh, its ball
-/// at the hip, tapering out to the ball of its knee, a collar round it
-/// short of that; a shin, tapering from the knee to its ankle (a collar
-/// round it there), then its foot to a point.
-fn arthropod_legs() -> [Shape; 2] {
+/// The arthropod's legs (in `livery`; see [`VehicleAssets::legs`]): a
+/// thigh, its ball at the hip, tapering out to the ball of its knee, a
+/// collar round it short of that; a shin, tapering from the knee to its
+/// ankle (a collar round it there), then its foot to a point.
+fn arthropod_legs(livery: &Livery) -> [Shape; 2] {
     let along = |z: f32| Vec3::Z * z;
+    let (leg, joint) = (c(livery.leg), c(livery.joint));
     let mut thigh = Shape::default();
-    thigh.ball(Vec3::ZERO, Vec3::splat(0.085), 1, c(JOINT));
-    thigh.tube(along(0.04), along(THIGH - 0.05), (0.072, 0.056), 10, c(LEG_PINK));
-    thigh.tube(along(THIGH - 0.2), along(THIGH - 0.16), (0.068, 0.068), 12, c(JOINT));
-    thigh.ball(along(THIGH), Vec3::splat(0.078), 1, c(JOINT));
+    thigh.ball(Vec3::ZERO, Vec3::splat(0.1), 1, joint);
+    thigh.tube(along(0.05), along(THIGH - 0.06), (0.085, 0.066), 10, leg);
+    thigh.tube(along(THIGH - 0.24), along(THIGH - 0.19), (0.08, 0.08), 12, joint);
+    thigh.ball(along(THIGH), Vec3::splat(0.092), 1, joint);
     let mut shin = Shape::default();
-    let ankle = SHIN - 0.34;
-    shin.tube(along(0.05), along(SHIN - 0.1), (0.056, 0.03), 10, c(LEG_PINK));
-    shin.tube(along(ankle - 0.025), along(ankle + 0.025), (0.06, 0.06), 12, c(JOINT));
-    shin.tube(along(SHIN - 0.12), along(SHIN), (0.034, 0.003), 8, c(JOINT));
+    let ankle = SHIN - 0.4;
+    shin.tube(along(0.06), along(SHIN - 0.12), (0.066, 0.034), 10, leg);
+    shin.tube(along(ankle - 0.03), along(ankle + 0.03), (0.07, 0.07), 12, joint);
+    shin.tube(along(SHIN - 0.14), along(SHIN), (0.04, 0.003), 8, joint);
     [thigh, shin]
 }
 
@@ -8656,13 +8768,15 @@ mod tests {
             assert!(on(at, ahead(at), Vec3::NEG_Z) < 2e-3, "{name} at {at}, the shell at {}", pod.exit(ahead(at), Vec3::NEG_Z, 0.0));
         }
         // (A turret's ball stands out a little from the shell.)
-        let skin = TURRETS[1] - pod.exit_normal(ahead(TURRETS[1]), Vec3::NEG_Z) * 0.03;
+        let skin = TURRETS[1] - pod.exit_normal(ahead(TURRETS[1]), Vec3::NEG_Z) * 0.035;
         assert!(on(skin, ahead(skin), Vec3::NEG_Z) < 2e-3, "turret at {}, the shell under it at {}", TURRETS[1], pod.exit(ahead(skin), Vec3::NEG_Z, 0.0));
-        let bulb = SPOTS[1] + pod.exit_normal(ahead(SPOTS[1]), Vec3::NEG_Z) * 0.02;
+        let bulb = SPOTS[1] + pod.exit_normal(ahead(SPOTS[1]), Vec3::NEG_Z) * 0.025;
         assert!(bulb.distance(SPOTLIGHTS[1]) < 2e-3, "bulb at {}, not {bulb}", SPOTLIGHTS[1]);
+        // (A leg's hinged at the end of a stub standing out from the shell.)
         for (k, &(hip, ..)) in LEGS.iter().enumerate() {
             let out = (hip * Vec3::new(1.0, 0.0, 1.0)).normalize();
-            assert!(on(hip, Vec3::Y * hip.y, out) < 2e-3, "hip {k} at {hip}, the shell at {}", pod.exit(Vec3::Y * hip.y, out, 0.0));
+            let base = hip - out * COXA;
+            assert!(on(base, Vec3::Y * hip.y, out) < 2e-3, "hip {k} at {hip}, the shell at {}", pod.exit(Vec3::Y * hip.y, out, 0.0));
         }
     }
 
@@ -8900,6 +9014,7 @@ mod tests {
             flashes: Vec::new(),
             gun: 0,
             reload: 0.0,
+            look: Kind::Sedan as usize,
         };
         // Ten pistol shots' worth, and nothing from a bump.
         ride.harm(10.0 * settings.gun_damage, &settings);
