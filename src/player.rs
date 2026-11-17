@@ -287,6 +287,11 @@ pub struct Seat {
     /// Its own guns are worked from the seat: whatever's in hand is put
     /// away meanwhile.
     pub armed: bool,
+    /// How far the body's thrown over in it by its going
+    /// ([`crate::vehicles::Sway`]), from as it sits: its back forward
+    /// (below 0) or back, and over to the left (above 0) or right, about the
+    /// hips (radians).
+    pub sway: Vec2,
 }
 
 #[derive(Resource, Default)]

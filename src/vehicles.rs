@@ -32,6 +32,13 @@
 //! seat it goes nowhere. The motorcycle's pillion is left be with no one on
 //! it to ride behind: no one gets onto the back of it by mistake.
 //!
+//! Whoever's in a seat is thrown about in it as the vehicle goes
+//! ([`Sway`]): forward as it slows, back into the seat as it speeds up, out
+//! of a turn (on the motorcycle, into it, leaning with it), pressed down
+//! into the seat and slumping as it lands and lifted off it as it drops,
+//! hardest in a crash, swinging back and settling after; as far as they
+//! can without letting go of what they hold. The view goes with their head.
+//!
 //! Each is a rigid body in the simulation ([`crate::physics`]): its boxes
 //! meet the world, the props and the other vehicles, sliding and tumbling
 //! as anything else does (on its roof it scrapes to a stop), and it can be
@@ -307,6 +314,21 @@ impl Kind {
     }
 
     /// Its seats, the driver's first ([`Place`]).
+    /// How far whoever's in seat `k` ([`Kind::seats`]) can be thrown over
+    /// in it ([`Sway`]): forward, back, and to either side (radians), their
+    /// hands still on what they hold. A seat's back stops them going back
+    /// far (on the motorcycle, with none, the bars do; the pillion, holding
+    /// its rail, goes further); holding the arthropod's two sticks, they
+    /// hardly go over to the side at all.
+    pub fn sways(self, k: usize) -> (f32, f32, f32) {
+        match (self, k) {
+            (Kind::Motorcycle, 0) => (0.5, 0.06, 0.3),
+            (Kind::Motorcycle, _) => (0.5, 0.3, 0.5),
+            (Kind::Arthropod, _) => (0.5, 0.03, 0.1),
+            _ => (0.5, 0.06, 0.4),
+        }
+    }
+
     pub fn seats(self) -> &'static [Place] {
         match self {
             Kind::Motorcycle => &MOTORCYCLE_SEATS,
@@ -1428,6 +1450,7 @@ impl Vehicle {
             stoop: 0.0,
             framed: walks,
             armed: walks,
+            sway: Vec2::ZERO,
         }
     }
 
@@ -2684,6 +2707,8 @@ pub struct Ride {
     /// The seat the player's in, if they're in it (as [`Driving`] has it,
     /// from the start of each frame's [`drive`]).
     pub player: Option<usize>,
+    /// How whoever's in each seat (as [`Kind::seats`]) is thrown about in it.
+    pub sways: Vec<Sway>,
 }
 
 /// A creature in a vehicle ([`crate::enemies::Brain::vehicle`]): who, and
@@ -2709,6 +2734,105 @@ pub struct Crew {
 impl Crew {
     fn new(who: Entity, seat: usize, boarding: Option<Boarding>) -> Crew {
         Crew { who, seat, boarding, kneeling: false, pilot: Autopilot::default(), out: None, burst: BURST.0, waited: 0.0 }
+    }
+}
+
+/// How whoever's in a seat is thrown about in it ([`Sway`]): how far their
+/// back goes over (radians) for each g they're pushed forward, back or
+/// sideways, and forward (slumping) for each g more they're pressed down
+/// into the seat; and how far they sink into it (m) for each g more.
+const SWAY: (f32, f32) = (0.25, 0.08);
+const SINK: f32 = 0.03;
+/// How quickly the back and the hips come back (as springs: rad/s, about
+/// twice a second and three and a half times), and how damped (1: they'd
+/// settle without swinging past; less, they swing to and fro a little).
+const SWAY_SPRING: (f32, f32) = (13.0, 0.4);
+const SINK_SPRING: (f32, f32) = (22.0, 0.35);
+/// The furthest the hips sink into the seat and lift off it (m).
+const SINK_MOST: (f32, f32) = (0.06, 0.05);
+/// The most a seat's speed is felt to change in a frame (m/s: a crash
+/// harder than that, as that).
+const JOLT: f32 = 30.0;
+
+/// How whoever's in a seat of a vehicle is thrown about in it as it goes
+/// ([`Ride::sways`], one for each seat, sat in or not; [`Seat::sway`]):
+/// their back forward (below 0) or back, and over to the left (above 0)
+/// or right, about the hips (radians); how far down they're pressed into
+/// the seat (m); how fast each is going; and how fast the seat was going
+/// last frame (none yet at first).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sway {
+    pub over: Vec2,
+    pub sink: f32,
+    swing: Vec2,
+    sinking: f32,
+    was: Option<Vec3>,
+}
+
+impl Sway {
+    /// Seat `k` of `v` gone on `dt`: what's felt there, in its frame
+    /// (gravity, less how it's speeding up, slowing and turning; the
+    /// arthropod's along its own down, on a wall too, as its view is) pushes
+    /// the body over, and the seat and the body's own back push it back
+    /// again, as springs: thrown forward as it slows, back into the seat as
+    /// it speeds up, out of a turn; slumped and pressed down into the seat
+    /// over a bump, lifted off it as it drops. Riding the motorcycle, they
+    /// lean into a turn instead, as the pull has it (as far as the bike
+    /// doesn't lean).
+    fn feel(&mut self, v: &Vehicle, k: usize, dt: f32) {
+        let Some(place) = v.kind.seats().get(k).filter(|_| dt > 0.0) else { return };
+        let going = v.vel + v.ang.cross(v.rot * (place.hips - v.spec().com));
+        let was = self.was.replace(going).unwrap_or(going);
+        let speeding = (going - was).clamp_length_max(JOLT) / dt;
+        let down = if v.kind.walks() { v.rot * Vec3::NEG_Y } else { Vec3::NEG_Y };
+        let felt = v.shown().inverse() * (down * GRAVITY - speeding);
+        // (Pressed down harder than by gravity alone, above 0; less, below.)
+        let pressed = -felt.y / GRAVITY - 1.0;
+        let bike = v.kind == Kind::Motorcycle;
+        let side = if bike { (felt.x / (-felt.y).max(0.5 * GRAVITY)).atan() } else { -SWAY.0 * felt.x / GRAVITY };
+        let want = Vec2::new(SWAY.0 * felt.z / GRAVITY - SWAY.1 * pressed.max(0.0), side);
+        let most = v.kind.sways(k);
+        let ((w, z), (ws, zs)) = (SWAY_SPRING, SINK_SPRING);
+        // (In steps short enough for the stiffest spring, however long the
+        // frame: stopped dead at the furthest each goes.)
+        let dt = dt.min(0.05);
+        let n = (dt * 240.0).ceil().max(1.0);
+        let h = dt / n;
+        for _ in 0..n as usize {
+            self.swing += (w * w * (want - self.over) - 2.0 * z * w * self.swing) * h;
+            self.over += self.swing * h;
+            self.sinking += (ws * ws * (SINK * pressed - self.sink) - 2.0 * zs * ws * self.sinking) * h;
+            self.sink += self.sinking * h;
+            let stop = |at: &mut f32, going: &mut f32, low: f32, high: f32| {
+                if *at < low || *at > high {
+                    *at = at.clamp(low, high);
+                    *going = 0.0;
+                }
+            };
+            stop(&mut self.over.x, &mut self.swing.x, -most.0, most.1);
+            stop(&mut self.over.y, &mut self.swing.y, -most.2, most.2);
+            stop(&mut self.sink, &mut self.sinking, -SINK_MOST.1, SINK_MOST.0);
+        }
+    }
+
+    /// `seat` with whoever's in it thrown about in it now (as far as
+    /// they're sat down in it, getting in or out): the hips pressed down
+    /// into it (their hands and feet left where they are), the back over,
+    /// and the eyes going with the head ([`crate::models::thrown`]).
+    pub fn on(&self, mut seat: Seat) -> Seat {
+        let sat = seat.sitting.clamp(0.0, 1.0) * (1.0 - seat.stoop.clamp(0.0, 1.0));
+        if sat <= 0.0 {
+            return seat;
+        }
+        seat.sway = self.over * sat;
+        let sink = self.sink * sat;
+        let rot = seat.rot * Quat::from_rotation_y(seat.turned);
+        seat.hips -= rot * Vec3::Y * sink;
+        for r in &mut seat.reach {
+            r.y += sink;
+        }
+        seat.eye += rot * (crate::models::thrown(seat.lean, seat.sway) - Vec3::Y * sink);
+        seat
     }
 }
 
@@ -3889,7 +4013,7 @@ impl Plugin for VehiclePlugin {
                 Update,
                 (park.run_if(resource_exists_and_changed::<CurrentWorld>), drive).chain().after(crate::hands::GrabSet).before(PlayerSet),
             )
-            .add_systems(Update, (register, ride_along, carry, gunnery, animate, stride).chain().after(PhysicsSet).before(WeaponSet))
+            .add_systems(Update, (register, jostle, ride_along, carry, gunnery, animate, stride).chain().after(PhysicsSet).before(WeaponSet))
             .add_systems(Update, wear.after(WeaponSet));
     }
 }
@@ -3915,6 +4039,19 @@ fn put_back(world: &mut CollisionWorld, cubes: &mut Props, driven: Option<Entity
 /// go back in.
 fn register(driving: Res<Driving>, mut cubes: ResMut<Props>, mut world: ResMut<CollisionWorld>, rides: Query<(Entity, &Ride)>) {
     put_back(&mut world, &mut cubes, driving.vehicle, rides.iter().map(|(e, r)| (e, r.v.clone())));
+}
+
+/// After the step: whoever's in each seat of each vehicle (or would be)
+/// thrown about in it as it's gone ([`Sway`]).
+fn jostle(time: Res<Time>, game: Res<GameState>, mut rides: Query<&mut Ride>) {
+    let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
+    for mut ride in &mut rides {
+        let Ride { v, sways, .. } = &mut *ride;
+        sways.resize(v.kind.seats().len(), Sway::default());
+        for (k, sway) in sways.iter_mut().enumerate() {
+            sway.feel(v, k, dt);
+        }
+    }
 }
 
 /// Parked near the start of a new open-air world, if the settings say so
@@ -4117,6 +4254,7 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
         look,
         crew: Vec::new(),
         player: None,
+        sways: Vec::new(),
     };
     commands.entity(root).insert(ride).id()
 }
@@ -4679,6 +4817,8 @@ fn ride_along(
             }
         }
     }
+    // (Thrown about in it as it goes.)
+    let seat = ride.sways.get(k).copied().unwrap_or_default().on(seat);
     p.seat = Some(seat);
     p.pos = seat.eye - Vec3::Y * EYE;
     p.vel = v.vel;
@@ -4736,7 +4876,7 @@ fn carry(
 ) {
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
     for (_, mut ride) in &mut rides {
-        let Ride { v, crew, wrecked, .. } = &mut *ride;
+        let Ride { v, crew, wrecked, sways, .. } = &mut *ride;
         let wrecked = wrecked.is_some();
         crew.retain_mut(|crew| {
             let Ok((_, mut c, mut tf)) = creatures.get_mut(crew.who) else { return false };
@@ -4780,6 +4920,7 @@ fn carry(
                     }
                 }
             }
+            let seat = sways.get(k).copied().unwrap_or_default().on(seat);
             let body = &mut b.body;
             body.seat = Some(seat);
             (body.pos, body.vel, body.grounded) = (seat.eye - Vec3::Y * EYE, v.vel, v.grounded);
@@ -10310,6 +10451,7 @@ mod tests {
             look: Kind::Sedan as usize,
             crew: Vec::new(),
             player: None,
+            sways: Vec::new(),
         };
         // Ten pistol shots' worth, and nothing from a bump.
         ride.harm(10.0 * settings.gun_damage, &settings);
@@ -10520,6 +10662,7 @@ mod tests {
         }
         w.run_system_once(drive).unwrap();
         w.run_system_once(register).unwrap();
+        w.run_system_once(jostle).unwrap();
         w.run_system_once(ride_along).unwrap();
         w.run_system_once(carry).unwrap();
         w.run_system_once(gunnery).unwrap();
@@ -10601,6 +10744,94 @@ mod tests {
         w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * 10.0;
         frame(&mut w, &[KeyCode::KeyE]);
         assert!(w.resource::<Player>().seat.is_none() && w.resource::<Driving>().boarding.is_none());
+    }
+
+    /// `sway` in seat `k` of `v` on for `secs` of frames, `go` putting it
+    /// where it is and how it's going each (by the time since they began).
+    fn sway_for(sway: &mut Sway, v: &mut Vehicle, k: usize, secs: f32, go: impl Fn(&mut Vehicle, f32)) {
+        for n in 0..(secs * 60.0).round() as usize {
+            go(v, n as f32 / 60.0);
+            sway.feel(v, k, 1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn riders_are_thrown_about_as_it_goes() {
+        let car = || Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        let thrown = |v: &mut Vehicle, k: usize, secs: f32, go: &dyn Fn(&mut Vehicle, f32)| {
+            let mut sway = Sway::default();
+            sway_for(&mut sway, v, k, secs, go);
+            sway
+        };
+        // Standing still: sat as the seat has it.
+        let still = thrown(&mut car(), 0, 1.0, &|_, _| {});
+        assert!(still.over.length() < 1e-5 && still.sink.abs() < 1e-5, "{still:?}");
+        // Braking hard (0.8 g): thrown forward, the driver and those behind.
+        for k in [0, 2] {
+            let braking = thrown(&mut car(), k, 0.6, &|v, t| v.vel = Vec3::NEG_Z * (20.0 - 0.8 * GRAVITY * t));
+            assert!(braking.over.x < -0.12 && braking.over.y.abs() < 1e-3 && braking.sink.abs() < 1e-3, "seat {k}: {braking:?}");
+        }
+        // Speeding up: back into the seat's back, and no further.
+        let speeding = thrown(&mut car(), 0, 0.6, &|v, t| v.vel = Vec3::NEG_Z * 0.5 * GRAVITY * t);
+        assert!(speeding.over.x > 0.05 && speeding.over.x <= Kind::Sedan.sways(0).1, "{speeding:?}");
+        // Round a bend to the left (15 m/s, pulled 0.6 g sideways): thrown out
+        // of it, to the right.
+        let bend = |v: &mut Vehicle, t: f32| {
+            let turning = 0.6 * GRAVITY / 15.0;
+            v.rot = Quat::from_rotation_y(turning * t);
+            (v.vel, v.ang) = (v.rot * Vec3::NEG_Z * 15.0, Vec3::Y * turning);
+        };
+        let out = thrown(&mut car(), 0, 1.0, &bend);
+        assert!(out.over.y < -0.09 && out.over.x.abs() < 0.02, "{out:?}");
+        // On the motorcycle, leaning into the bend (half as far as it
+        // pulls, as it does): the rider leans in further.
+        let bike = &|v: &mut Vehicle, t: f32| {
+            bend(v, t);
+            v.lean = (15.0 * v.ang.y / GRAVITY).atan() * 0.5;
+        };
+        let rider = thrown(&mut Vehicle::new(Kind::Motorcycle, Vec3::ZERO, Quat::IDENTITY), 0, 1.0, bike);
+        assert!(rider.over.y > 0.1, "{rider:?}");
+        // Dropping, lifted off the seat; landing, pressed into it, slumped.
+        let (mut sway, mut v) = (Sway::default(), car());
+        sway_for(&mut sway, &mut v, 0, 0.3, |v, t| v.vel = Vec3::NEG_Y * GRAVITY * t);
+        assert!(sway.sink < -0.02 && sway.over.length() < 0.02, "{sway:?}");
+        sway_for(&mut sway, &mut v, 0, 0.05, |v, _| v.vel = Vec3::ZERO);
+        assert!(sway.sink > 0.02 && sway.over.x < -0.02, "{sway:?}");
+        // Settling back as it was.
+        sway_for(&mut sway, &mut v, 0, 3.0, |_, _| {});
+        assert!(sway.over.length() < 1e-3 && sway.sink.abs() < 1e-3, "{sway:?}");
+        // The arthropod up a wall: its own down's the floor.
+        let wall = Quat::from_rotation_z(FRAC_PI_2);
+        let up = thrown(&mut Vehicle::new(Kind::Arthropod, Vec3::ZERO, wall), 0, 1.0, &|_, _| {});
+        assert!(up.over.length() < 1e-4 && up.sink.abs() < 1e-4, "{up:?}");
+    }
+
+    #[test]
+    fn whoever_rides_in_it_is_thrown_about_in_their_seat() {
+        let brake = |w: &mut World, e: Entity| {
+            for n in 0..30 {
+                w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * (20.0 - 0.8 * GRAVITY * n as f32 / 60.0);
+                frame(w, &[]);
+            }
+        };
+        // The player at the wheel: forward, the view with their head.
+        let (mut w, e) = by_a_sedan(-1.5, -0.3, Vec::new());
+        frame(&mut w, &[KeyCode::KeyE]);
+        until_done(&mut w, &[]);
+        assert_eq!(w.resource::<Driving>().vehicle, Some(e));
+        brake(&mut w, e);
+        let (seat, sat) = (w.resource::<Player>().seat.unwrap(), w.get::<Ride>(e).unwrap().v.seat());
+        assert!(seat.sway.x < -0.1 && seat.eye.z < sat.eye.z - 0.05, "{:?}: eye at {}, not {}", seat.sway, seat.eye, sat.eye);
+        // A walker at the wheel: the same.
+        let (mut w, e) = by_a_sedan(6.0, 6.0, Vec::new());
+        let who = walker_by(&mut w, (-1.5, -0.3), e, true);
+        for _ in 0..200 {
+            frame(&mut w, &[]);
+        }
+        assert!(w.get::<Ride>(e).unwrap().crew.iter().any(|c| c.who == who && c.boarding.is_none()));
+        brake(&mut w, e);
+        let seat = brain(&mut w, who).body.seat.unwrap();
+        assert!(seat.sway.x < -0.1, "{:?}", seat.sway);
     }
 
     /// A walker standing at `at` (x, z: in the vehicle's frame) in `w`,

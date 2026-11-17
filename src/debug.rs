@@ -151,8 +151,10 @@
 //!   has `lamps`, a letter for each that's on: L its lights, B braking, R
 //!   reversing, < or > an indicator lit just now, D its dashboard, H the
 //!   handbrake's light, W the engine's warning, C the light in its roof,
-//!   A the helicopter's beacons, flashing; and near one, `lid`: the bonnet
-//!   or boot E would open, and whether it's open.)
+//!   A the helicopter's beacons, flashing; `sway`, how far the player's
+//!   thrown over in their seat, forward (below 0) or back and to the left
+//!   (above 0) or right; and near one, `lid`: the bonnet or boot E would
+//!   open, and whether it's open.)
 
 use std::collections::{HashMap, HashSet};
 
@@ -1489,7 +1491,7 @@ fn shoot(
              turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
              weapon {:?} ammo {:?} clip {:?} reloading {:.2?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} \
              creatures {:?} spawned {:?} \
-             driving {:?} seat {:?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} lamps {:?} lid {:?} \
+             driving {:?} seat {:?} sway {:.2?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} lamps {:?} lid {:?} \
              props {} joins {} \
              note {:?} error {:?} \
              frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?} \
@@ -1523,6 +1525,7 @@ fn shoot(
             spawn.counts,
             driving.kind,
             driving.place,
+            player.seat.map(|s| s.sway),
             driving.speed,
             driving.gear,
             driving.rev,

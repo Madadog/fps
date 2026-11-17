@@ -4348,14 +4348,15 @@ fn limb(t: Vec3, upper: f32, end: Vec3, bend: f32) -> (Vec3, Vec3) {
 }
 
 /// Sitting in a vehicle (or astride a motorcycle), leaning as its seat
-/// has it, hands reaching for the wheel (handlebars, controls) and feet for
-/// the pedals (footpegs), where the seat says.
+/// has it and thrown over as its going has it, hands reaching for the
+/// wheel (handlebars, controls) and feet for the pedals (footpegs), where
+/// the seat says.
 fn seat_pose(seat: &crate::player::Seat) -> Pose {
     use walker::*;
     let mut p = Pose::default();
-    p.turns[TORSO] = Vec3::new(seat.lean, 0.0, 0.0);
-    p.turns[HEAD] = Vec3::new(-seat.lean * 0.8, 0.0, 0.0);
-    let torso = Quat::from_rotation_x(seat.lean);
+    let (back, head) = sat(seat.lean, seat.sway);
+    (p.turns[TORSO], p.turns[HEAD]) = (back, head);
+    let torso = turn(back.x, back.y, back.z);
     for side in 0..2 {
         // From the hips to the feet; from the shoulders (on the leaning
         // torso) to the hands.
@@ -4365,6 +4366,30 @@ fn seat_pose(seat: &crate::player::Seat) -> Pose {
         (p.turns[ARMS[side]], p.turns[FOREARMS[side]]) = limb(torso.inverse() * seat.reach[side] - shoulder, ARM, HAND, 1.0);
     }
     p
+}
+
+/// How much of how far the body's thrown over in a seat its head holds
+/// itself back from (keeping its eyes nearer level).
+const HEAD_HOLD: f32 = 0.5;
+
+/// Sat leaning back `lean` and thrown over as far as `sway`
+/// ([`crate::player::Seat::sway`]): how the back's turned about the hips,
+/// and the head on it (held up nearly level: turned forward on it most of
+/// the way the seat leans it back, and against the way it's thrown, half
+/// as far).
+fn sat(lean: f32, sway: Vec2) -> (Vec3, Vec3) {
+    let back = Vec3::new(lean + sway.x, 0.0, sway.y);
+    (back, Vec3::new(-0.8 * lean - HEAD_HOLD * sway.x, 0.0, -HEAD_HOLD * sway.y))
+}
+
+/// How far the eyes of someone sat leaning back `lean` go, in the seat's
+/// frame, thrown over as far as `sway` in it (the view goes with them).
+pub(crate) fn thrown(lean: f32, sway: Vec2) -> Vec3 {
+    let eyes = |sway: Vec2| {
+        let (back, head) = sat(lean, sway);
+        turn(back.x, back.y, back.z) * (WALKER_JOINTS[walker::HEAD].1 + turn(head.x, head.y, head.z) * EYES_AT)
+    };
+    eyes(sway) - eyes(Vec2::ZERO)
 }
 
 /// Bent to get in at a doorway, under what's over it: leaning well
@@ -4414,6 +4439,8 @@ fn seat_root(seat: &crate::player::Seat) -> Transform {
 /// round it is (m).
 pub(crate) const HEAD_AT: Vec3 = Vec3::new(0.0, 0.27, 0.0);
 pub(crate) const HEAD_ROUND: f32 = 0.25;
+/// Where its eyes are, from its neck (between the two).
+const EYES_AT: Vec3 = Vec3::new(0.0, 0.3, -0.215);
 
 /// Where a body getting into `seat` (or sat in it) has its head's middle
 /// and its hips, in the world (standing still, but for what the seat has
@@ -5525,6 +5552,42 @@ mod tests {
     }
 
     #[test]
+    fn thrown_about_in_a_seat_hands_and_feet_stay_and_the_eyes_go_with_the_head() {
+        use crate::vehicles::{Kind, Vehicle};
+        let mut wrong = Vec::new();
+        for kind in Kind::ALL {
+            for (k, place) in kind.seats().iter().enumerate() {
+                let seat = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY).seat_at(k);
+                let root = place.hips - WALKER_JOINTS[walker::PELVIS].1;
+                let parts = |seat: &crate::player::Seat| globals(&part_transforms(&seat_pose(seat)));
+                let eyes = |seat: &crate::player::Seat| root + parts(seat)[walker::HEAD].transform_point(EYES_AT);
+                // As far over as it goes each way (forward, back, either side).
+                let (ahead, back, side) = kind.sways(k);
+                for sway in [(-ahead, side), (-ahead, -side), (back, side), (back, -side)].map(|(x, y)| Vec2::new(x, y)) {
+                    let label = format!("{kind:?} {} thrown {sway}", place.name);
+                    let thrown_seat = crate::player::Seat { sway, ..seat };
+                    let g = parts(&thrown_seat);
+                    for side in 0..2 {
+                        let (hand, foot) = (root + g[walker::FOREARMS[side]].transform_point(HAND), root + g[walker::SHINS[side]].transform_point(FOOT));
+                        let (grip, pedal) = (place.hips + seat.reach[side], place.hips + seat.reach[2 + side]);
+                        if hand.distance(grip) > 0.03 || foot.distance(pedal) > 0.03 {
+                            wrong.push(format!("{label}: hand {side} at {hand}, not {grip}; foot at {foot}, not {pedal}"));
+                        }
+                    }
+                    // (The eyes as the view has them; forward thrown forward,
+                    // over to the side thrown over.)
+                    let moved = eyes(&thrown_seat) - eyes(&seat);
+                    let view = thrown(seat.lean, sway);
+                    if moved.distance(view) > 1e-4 || moved.z * sway.x < 0.0 || moved.x * sway.y > 0.0 {
+                        wrong.push(format!("{label}: eyes moved {moved}, the view {view}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
     fn seated_hands_and_feet_reach_the_controls() {
         use crate::vehicles::{Kind, Vehicle};
         let mut wrong = Vec::new();
@@ -5553,7 +5616,7 @@ mod tests {
                         wrong.push(format!("{label}: knee {knee}, elbow {elbow} (shoulder {shoulder})"));
                     }
                 }
-                let eye = at(walker::HEAD, Vec3::new(0.0, 0.3, -0.215));
+                let eye = at(walker::HEAD, EYES_AT);
                 let top = at(walker::HEAD, Vec3::new(0.0, 0.27, 0.0)).y + 0.25;
                 eprintln!("{label}: eye {eye} (seat's {}), head top {top}", place.eye);
                 // The head (and its antenna, 0.16 above) under a roof.
