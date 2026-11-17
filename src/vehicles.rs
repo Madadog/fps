@@ -535,10 +535,10 @@ const ARTHROPOD: Spec = Spec {
     gears: &[],
     shift: 0.0,
     steer: 0.0,
-    hips: Vec3::new(0.0, 0.5, 0.36),
-    eye: Vec3::new(0.0, 1.24, 0.25),
+    hips: Vec3::new(0.0, 0.57, 0.36),
+    eye: Vec3::new(0.0, 1.31, 0.25),
     grips: [STICKS[0].1, STICKS[1].1],
-    feet: [Vec3::new(-0.16, 0.33, -0.27), Vec3::new(0.16, 0.33, -0.27)],
+    feet: [Vec3::new(-0.16, 0.36, -0.28), Vec3::new(0.16, 0.36, -0.28)],
     lean: 0.15,
     floor: 0.28,
     stick: (Vec3::ZERO, Vec3::ZERO),
@@ -569,13 +569,14 @@ const HOLD_UP: (f32, f32, f32) = (7.0, 0.85, 25.0);
 /// to turn, a second) and at the most (rad/s); how fast it comes round onto
 /// a surface (1/s) and at the most (rad/s), and in the air back upright.
 const FACE: (f32, f32) = (7.0, 3.5);
-const SETTLE: (f32, f32, f32) = (6.0, 3.0, 2.0);
+const SETTLE: (f32, f32, f32) = (6.0, 4.0, 2.0);
 /// Where it feels for what's under it, from its middle's height (x, z in
 /// its frame): under its middle and out towards each side and end.
 const FEELERS: [(f32, f32); 5] = [(0.0, 0.0), (-0.62, 0.0), (0.62, 0.0), (0.0, -0.85), (0.0, 0.85)];
 /// Walking into something steep, it starts to climb onto it this far off
-/// (m, beyond its body), wholly on it by the time it's against it.
-const CLIMB_AHEAD: f32 = 0.9;
+/// (m, beyond its body), and further the faster it's going (so much more for
+/// each m/s), wholly on it by the time it's against it.
+const CLIMB_AHEAD: (f32, f32) = (0.9, 0.3);
 
 /// The helicopter: how fast it climbs (m/s), turns (rad/s), and how far its
 /// rotor reaches (from its hub, here); how many times its tail rotor turns
@@ -1797,9 +1798,10 @@ impl Vehicle {
             let half = s.boxes[0].half;
             let extent = local.x.abs() * half.x + local.z.abs() * half.z;
             let centre = f.pos + up * middle;
-            let steep = physics.cast(centre, way, extent + CLIMB_AHEAD, me).filter(|(_, n, _)| n.dot(way) < -0.5 && n.dot(ground) < 0.8);
+            let ahead = CLIMB_AHEAD.0 + CLIMB_AHEAD.1 * (f.vel - moving).dot(way).max(0.0);
+            let steep = physics.cast(centre, way, extent + ahead, me).filter(|(_, n, _)| n.dot(way) < -0.5 && n.dot(ground) < 0.8);
             if let Some((t, n, _)) = steep {
-                aim = turned_toward(aim, n, (1.0 - (t - extent) / CLIMB_AHEAD).clamp(0.0, 1.0));
+                aim = turned_toward(aim, n, (1.0 - (t - extent) / ahead).clamp(0.0, 1.0));
             } else {
                 let front = centre + way * extent;
                 if physics.cast(front, -up, reach, me).is_none() {
@@ -2701,8 +2703,8 @@ impl Kind {
                 door: Some(1.6),
                 by: (1.45, 0.55, 0.3),
                 square: (1.3, 0.25),
-                way: (v(0.85, 0.68, 0.15), 1.5, 0.5, 0.2),
-                inside: (v(0.3, 0.55, 0.3), 1.5, 0.3, 0.6),
+                way: (v(0.85, 0.7, 0.15), 1.5, 0.5, 0.2),
+                inside: (v(0.3, 0.6, 0.3), 1.5, 0.3, 0.6),
             },
             // (No door: a leg swung over it, the hips up over the seat.)
             Kind::Motorcycle => Doorway { door: None, by: (0.66, 0.25, 0.0), square: (0.66, 0.25), way: (v(0.22, 1.34, 0.22), 0.0, 0.0, 0.55), inside: (Vec3::ZERO, 0.0, 0.0, 0.0) },
@@ -7401,18 +7403,18 @@ fn rotors() -> (Shape, Shape, Shape) {
 /// above; lined inside this far in.
 const SHELL: [(f32, f32, f32, f32, f32); 15] = [
     (-1.0, 0.55, 0.015, 0.012, 0.012),
-    (-0.985, 0.55, 0.17, 0.15, 0.17),
-    (-0.95, 0.55, 0.32, 0.27, 0.31),
-    (-0.88, 0.55, 0.46, 0.36, 0.41),
-    (-0.76, 0.55, 0.58, 0.42, 0.47),
-    (-0.58, 0.55, 0.68, 0.45, 0.5),
-    (-0.32, 0.55, 0.75, 0.46, 0.51),
-    (0.0, 0.55, 0.78, 0.46, 0.51),
-    (0.32, 0.55, 0.77, 0.46, 0.5),
-    (0.58, 0.55, 0.71, 0.44, 0.47),
-    (0.78, 0.55, 0.6, 0.39, 0.41),
-    (0.91, 0.55, 0.44, 0.3, 0.31),
-    (0.975, 0.55, 0.26, 0.19, 0.19),
+    (-0.985, 0.55, 0.17, 0.15, 0.16),
+    (-0.95, 0.55, 0.32, 0.27, 0.29),
+    (-0.88, 0.55, 0.46, 0.36, 0.38),
+    (-0.76, 0.55, 0.58, 0.42, 0.43),
+    (-0.58, 0.55, 0.68, 0.45, 0.45),
+    (-0.32, 0.55, 0.75, 0.46, 0.46),
+    (0.0, 0.55, 0.78, 0.46, 0.46),
+    (0.32, 0.55, 0.77, 0.46, 0.45),
+    (0.58, 0.55, 0.71, 0.44, 0.43),
+    (0.78, 0.55, 0.6, 0.39, 0.38),
+    (0.91, 0.55, 0.44, 0.3, 0.29),
+    (0.975, 0.55, 0.26, 0.19, 0.18),
     (0.995, 0.55, 0.1, 0.08, 0.08),
     (1.0, 0.55, 0.015, 0.012, 0.012),
 ];
@@ -7425,7 +7427,7 @@ fn shell() -> Pod {
 
 /// The arthropod's sticks (left, right): where each stands on its console
 /// (it leans about there), and its knob, where the hand grips it.
-const STICKS: [(Vec3, Vec3); 2] = [(Vec3::new(-0.37, 0.5, -0.07), Vec3::new(-0.37, 0.77, -0.1)), (Vec3::new(0.37, 0.5, -0.07), Vec3::new(0.37, 0.77, -0.1))];
+const STICKS: [(Vec3, Vec3); 2] = [(Vec3::new(-0.37, 0.56, -0.07), Vec3::new(-0.37, 0.83, -0.1)), (Vec3::new(0.37, 0.56, -0.07), Vec3::new(0.37, 0.83, -0.1))];
 /// Its turrets (left, right): each one's ball, which it turns about, set
 /// a little out from the shell low on its front; how far its muzzle is
 /// ahead of that, and how far either way it turns (yaw) and down and up
@@ -7439,7 +7441,7 @@ const SWIVEL: f32 = 4.0;
 const SPOTS: [Vec3; 2] = [Vec3::new(-0.34, 0.62, -0.941), Vec3::new(0.34, 0.62, -0.941)];
 const SPOTLIGHTS: [Vec3; 2] = [Vec3::new(-0.347, 0.621, -0.96), Vec3::new(0.347, 0.621, -0.96)];
 /// Its eyes, over its spotlights (left, right).
-const EYES: [Vec3; 2] = [Vec3::new(-0.14, 0.86, -0.941), Vec3::new(0.14, 0.86, -0.941)];
+const EYES: [Vec3; 2] = [Vec3::new(-0.14, 0.84, -0.941), Vec3::new(0.14, 0.84, -0.941)];
 /// Its exhausts (left, right): where each pipe comes up out of its back,
 /// and where it ends.
 const PIPES: [(Vec3, Vec3); 2] = [(Vec3::new(-0.3, 0.75, 0.82), Vec3::new(-0.48, 1.3, 1.14)), (Vec3::new(0.3, 0.75, 0.82), Vec3::new(0.48, 1.3, 1.14))];
@@ -7460,7 +7462,7 @@ const SHIN: f32 = 1.3;
 /// shell's cut away over it. High over its front, its cowl, and dropping
 /// steeply behind that; low along its doors; up again behind the seat,
 /// over its back.
-const RIM: [(f32, f32); 10] = [(-1.2, 2.0), (-0.56, 2.0), (-0.46, 0.98), (-0.36, 0.78), (-0.22, 0.68), (0.36, 0.66), (0.56, 0.74), (0.74, 0.9), (0.86, 1.2), (1.2, 2.0)];
+const RIM: [(f32, f32); 10] = [(-1.2, 2.0), (-0.7, 2.0), (-0.62, 0.93), (-0.46, 0.76), (-0.24, 0.68), (0.36, 0.66), (0.56, 0.74), (0.74, 0.88), (0.86, 1.2), (1.2, 2.0)];
 /// Its doors: from and to along it (hinged at the front), their sills, how
 /// far out from its middle they're cut from its shell, and how wide the
 /// gap round them is.
@@ -7504,7 +7506,7 @@ fn rim_edge(pod: &Pod, inset: f32) -> Vec<Vec3> {
         }
         (a + b) * 0.5
     };
-    let (front, back) = (end((-0.56, -0.36)), end((0.74, 0.86)));
+    let (front, back) = (end((-0.7, -0.46)), end((0.74, 0.86)));
     let at = |z: f32| pod.point(z, pod.round_to_y(z, rim_at(z).min(rim_at(z) - top(z) - 1e-4), 1.0, inset), inset);
     let mut out = vec![at(front)];
     let mut z = front;
@@ -7705,13 +7707,14 @@ fn arthropod_cab(m: &mut Model, body: &mut Shape, pod: &Pod) {
     let inset = LINING + 0.01;
     let zs: Vec<f32> = steps(-0.74, 0.66, 20).collect();
     deck(body, &zs, |z| pod.point(z, pod.round_to_y(z, floor, 1.0, inset), inset).x, (floor - 0.03, floor), c(DARK));
-    body.cuboid(v(0.0, floor + 0.035, -0.34), v(0.26, 0.015, 0.075), Quat::from_rotation_x(0.5), c(TRIM));
+    body.cuboid(v(0.0, floor + 0.065, -0.35), v(0.26, 0.015, 0.075), Quat::from_rotation_x(0.5), c(TRIM));
+    slab(body, (-0.24, 0.24), (floor, floor + 0.055), (-0.4, -0.3), c(DARK));
     // The seat: its cushion on a pedestal, its back rounded off at the top.
     let seat = c((150, 140, 184));
-    slab(body, (-0.16, 0.16), (floor, 0.33), (0.18, 0.5), c(DARK));
-    body.append(loft(&[(0.1, 0.38, 0.2, 0.05), (0.13, 0.39, 0.245, 0.065), (0.52, 0.39, 0.245, 0.065), (0.56, 0.38, 0.2, 0.05)], 3.0, 16, seat));
+    slab(body, (-0.16, 0.16), (floor, 0.4), (0.18, 0.5), c(DARK));
+    body.append(loft(&[(0.1, 0.45, 0.2, 0.05), (0.13, 0.46, 0.245, 0.065), (0.52, 0.46, 0.245, 0.065), (0.56, 0.45, 0.2, 0.05)], 3.0, 16, seat));
     let back = loft(&[(0.0, 0.0, 0.23, 0.05), (0.03, 0.0, 0.245, 0.065), (0.7, 0.0, 0.245, 0.065), (0.84, 0.0, 0.22, 0.065), (0.92, 0.0, 0.16, 0.06), (0.96, 0.0, 0.06, 0.04)], 3.0, 16, seat);
-    body.append(back.turned(Quat::from_rotation_x(0.2) * Quat::from_rotation_x(-PI / 2.0)).moved(v(0.0, 0.43, 0.6)));
+    body.append(back.turned(Quat::from_rotation_x(0.2) * Quat::from_rotation_x(-PI / 2.0)).moved(v(0.0, 0.5, 0.6)));
     // The consoles, and the sticks on them, each in its boot.
     for (k, &(foot, knob)) in STICKS.iter().enumerate() {
         let x = foot.x;
@@ -7724,14 +7727,15 @@ fn arthropod_cab(m: &mut Model, body: &mut Shape, pod: &Pod) {
     }
     // The screen, on a panel across its front under the cowl.
     let tilt = Quat::from_rotation_x(-0.45);
-    body.cuboid(v(0.0, 0.74, -0.5), v(0.36, 0.11, 0.02), tilt, c(DARK));
+    let panel = v(0.0, 0.69, -0.6);
+    body.cuboid(panel, v(0.32, 0.09, 0.02), tilt, c(DARK));
     // (A map of what's about on it: rings round the middle, lines across.)
-    let at = |x: f32, y: f32, out: f32| v(0.0, 0.74, -0.5) + tilt * v(x, y, out);
-    let screen = &mut m.part(Role::Lamp(Lamp::Dash), v(0.0, 0.74, -0.5))[LAMPS];
-    screen.cuboid(at(0.0, 0.0, 0.022), v(0.2, 0.075, 0.003), tilt, c((90, 220, 196)));
+    let at = |x: f32, y: f32, out: f32| panel + tilt * v(x, y, out);
+    let screen = &mut m.part(Role::Lamp(Lamp::Dash), panel)[LAMPS];
+    screen.cuboid(at(0.0, 0.0, 0.022), v(0.2, 0.065, 0.003), tilt, c((90, 220, 196)));
     let line = c((30, 110, 100));
     for x in [-0.13f32, -0.065, 0.065, 0.13] {
-        screen.cuboid(at(x, 0.0, 0.0255), v(0.0025, 0.07, 0.0005), tilt, line);
+        screen.cuboid(at(x, 0.0, 0.0255), v(0.0025, 0.06, 0.0005), tilt, line);
     }
     screen.cuboid(at(0.0, 0.0, 0.0295), v(0.195, 0.0025, 0.0005), tilt, line);
     for r in [0.03f32, 0.06] {
@@ -8641,6 +8645,28 @@ mod tests {
     }
 
     #[test]
+    fn the_arthropods_fittings_sit_on_its_shell() {
+        // Its spotlights, eyes and turrets' sockets on its front (where a
+        // line straight ahead through them leaves the shell), and its legs'
+        // hips under its belly's edge (out from its middle).
+        let pod = shell();
+        let on = |at: Vec3, from: Vec3, dir: Vec3| pod.exit(from, dir, 0.0).distance(at);
+        let ahead = |p: Vec3| p * Vec3::new(1.0, 1.0, 0.0);
+        for (name, at) in [("spotlight", SPOTS[1]), ("eye", EYES[1])] {
+            assert!(on(at, ahead(at), Vec3::NEG_Z) < 2e-3, "{name} at {at}, the shell at {}", pod.exit(ahead(at), Vec3::NEG_Z, 0.0));
+        }
+        // (A turret's ball stands out a little from the shell.)
+        let skin = TURRETS[1] - pod.exit_normal(ahead(TURRETS[1]), Vec3::NEG_Z) * 0.03;
+        assert!(on(skin, ahead(skin), Vec3::NEG_Z) < 2e-3, "turret at {}, the shell under it at {}", TURRETS[1], pod.exit(ahead(skin), Vec3::NEG_Z, 0.0));
+        let bulb = SPOTS[1] + pod.exit_normal(ahead(SPOTS[1]), Vec3::NEG_Z) * 0.02;
+        assert!(bulb.distance(SPOTLIGHTS[1]) < 2e-3, "bulb at {}, not {bulb}", SPOTLIGHTS[1]);
+        for (k, &(hip, ..)) in LEGS.iter().enumerate() {
+            let out = (hip * Vec3::new(1.0, 0.0, 1.0)).normalize();
+            assert!(on(hip, Vec3::Y * hip.y, out) < 2e-3, "hip {k} at {hip}, the shell at {}", pod.exit(Vec3::Y * hip.y, out, 0.0));
+        }
+    }
+
+    #[test]
     fn the_arthropod_stands_walks_turns_and_folds() {
         let mut world = floor(Vec::new());
         let mut v = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY);
@@ -8694,18 +8720,20 @@ mod tests {
         let mut world = floor(tris);
         let mut v = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY);
         walk(&mut v, &mut world, NOTHING, 2.0, false);
-        // Up the wall...
-        let mut on_wall = false;
-        for _ in 0..240 {
+        // Up the wall, not stopping at its foot...
+        let (mut on_wall, mut slowest) = (false, f32::MAX);
+        walk(&mut v, &mut world, AHEAD, 0.5, false);
+        for _ in 0..200 {
             world.frame(&mut v, AHEAD, true);
             let up = v.rot * Vec3::Y;
             on_wall |= up.z > 0.98 && v.pos.y > 3.0 && v.grounded;
+            slowest = slowest.min(v.vel.length());
         }
-        assert!(on_wall, "at {} up {}", v.pos, v.rot * Vec3::Y);
+        assert!(on_wall && slowest > 2.0, "at {} up {}, as slow as {slowest}", v.pos, v.rot * Vec3::Y);
         // ...and onto the ceiling, walking along it upside down.
         walk(&mut v, &mut world, AHEAD, 2.5, false);
         let up = v.rot * Vec3::Y;
-        assert!(up.y < -0.98 && v.grounded && v.pos.z > 0.0 && v.pos.z < 15.0 && (v.pos.y - (8.0 - STANCE.1)).abs() < 0.1, "at {} up {up}", v.pos);
+        assert!(up.y < -0.98 && v.grounded && v.pos.z > 0.0 && v.pos.z < 18.5 && (v.pos.y - (8.0 - STANCE.1)).abs() < 0.1, "at {} up {up}", v.pos);
         // Let go of the keys, it hangs there.
         walk(&mut v, &mut world, NOTHING, 2.0, false);
         let at = v.pos;
