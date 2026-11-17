@@ -105,7 +105,8 @@
 //!   pyramid), dominoes; staircase (or stairs): pattern (corner|pyramid|
 //!   bowl|spiral|stairwell|zigzag|random terraces, by the start of the
 //!   name), blocks (square|staggered|hexagon|round), blockwidth (m), step
-//!   (m), across (blocks), high (steps), reverse (0|1);
+//!   (m), across (blocks along x; as many along z too, unless long says),
+//!   long (blocks along z), high (steps), reverse (0|1);
 //!   columns: pillars (how many), narrowest / widest (m), gap (m, the
 //!   least between them off the way across), vary (m, the tops), depth
 //!   (m, how far down they go), blocks (their shape), ground (m below the
@@ -1059,7 +1060,12 @@ fn apply_preset(
             "across" => {
                 mega.across = v as u32;
                 stairs.across = v as u32;
+                // (As long as it's wide, unless it says.)
+                if shot.get("long").is_none() {
+                    stairs.long = v as u32;
+                }
             }
+            "long" => stairs.long = v as u32,
             "blockwidth" => stairs.width = v,
             "step" => stairs.step = v,
             "high" => stairs.high = v as u32,

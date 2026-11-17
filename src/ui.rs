@@ -2287,14 +2287,18 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             row(ui, "Step height", |ui| {
                 ui.add(egui::Slider::new(&mut t.step, 0.05..=100.0).suffix(" m").logarithmic(true).text("1 m: each step a hop"));
             });
-            let across = match t.pattern {
-                StairPattern::Zigzag => "blocks to a run",
-                StairPattern::Stairwell => "blocks to a side",
-                _ => "blocks across",
-            };
+            let across = if t.pattern == StairPattern::Zigzag { "blocks to a run" } else { "blocks across" };
             row(ui, "Pattern width", |ui| {
                 ui.add(egui::Slider::new(&mut t.across, 2..=2000).text(across).logarithmic(true));
             });
+            if t.pattern.sets_length() {
+                row(ui, "Pattern length", |ui| {
+                    ui.add(egui::Slider::new(&mut t.long, 2..=2000).text("blocks along").logarithmic(true)).on_hover_text(
+                        "Longer than it's wide: a pyramid has a ridge, a bowl a trough, the spiral's a racetrack, the \
+                         stairwell oblong, and the corner stack's cut short",
+                    );
+                });
+            }
             if t.pattern.sets_height() {
                 let up = if t.pattern == StairPattern::Terraces { "steps up at most" } else { "steps up" };
                 row(ui, "Pattern height", |ui| {
@@ -2310,7 +2314,7 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 "Blocks in the sky, from the lowest (the start) to the highest (the goal), or reversed, from the highest \
                  down. Steps up to 0.3 m are walked up, higher ones jumped, up to 1.1 m; higher than that, it's a climb \
                  for the grapple, a blink or a rocket. Off the edge is a fall back to the last block stood on. Smaller, \
-                 if it's too many triangles.",
+                 if it's too many triangles. A new seed, a new colour.",
             );
             ui.end_row();
         }

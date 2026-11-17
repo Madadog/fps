@@ -747,9 +747,10 @@ mod tests {
             (StairPattern::Corner, BlockShape::Square),
             (StairPattern::Spiral, BlockShape::Round),
             (StairPattern::Stairwell, BlockShape::Hexagon),
+            (StairPattern::Pyramid, BlockShape::Hexagon),
             (StairPattern::Terraces, BlockShape::Hexagon),
         ] {
-            let stairs = StairSettings { pattern, shape, ..StairSettings::default() };
+            let stairs = StairSettings { pattern, shape, long: 10, ..StairSettings::default() };
             v.push((format!("staircase {pattern:?} {shape:?}"), ProcSettings { kind: Kind::Staircase, stairs, ..ProcSettings::default() }));
         }
         for (count, gap, shape) in [(40, 1.8, BlockShape::Round), (150, 0.3, BlockShape::Square), (300, 14.0, BlockShape::Hexagon)] {

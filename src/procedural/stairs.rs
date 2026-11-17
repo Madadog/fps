@@ -1,22 +1,28 @@
 //! A staircase of blocks in the sky. By default Q*bert's pyramid: a corner
 //! stack of cubes, each row one step lower than the one behind it, their
-//! tops in one colour and the two ways their sides face in two others.
+//! tops in one colour and the two ways their sides face in two others (of a
+//! hue the seed picks).
 //!
 //! The blocks are square, hexagonal or round, as wide as the settings say
 //! and each step as high, laid out in one of a few patterns: the corner
 //! stack; a full pyramid; a bowl (a pyramid upside down: the lowest in the
 //! middle); a spiral of blocks round a round core, up to its top; a
-//! stairwell, a flight up each glass wall of a square shaft and round
-//! again, the well open down the middle; a zigzag flight, back and forth; or random
+//! stairwell, a flight up each glass wall of a shaft and round again, the
+//! well open down the middle; a zigzag flight, back and forth; or random
 //! terraces. A pyramid's or a bowl's square blocks can be staggered:
 //! stepped as the corner stack's are, each a step from each beside it, in
 //! rings diagonally round the middle. The stacks reach down to one step
 //! below the lowest; the spiral's, the stairwell's and the zigzag's blocks
 //! hang in the air, a step thick. Only faces that can be seen are built:
-//! where one stack stands against another, the side it hides isn't. As wide
-//! as asked for (and, where the pattern doesn't make its height of its
-//! width, as high), unless that's more triangles than [`BUDGET`]: then
-//! smaller.
+//! where one stack stands against another, the side it hides isn't.
+//!
+//! As wide (along x) and as long (along z) as asked: a pyramid longer than
+//! it's wide has a ridge along the top, a bowl a trough, a spiral's core is
+//! a racetrack, the stairwell's shaft oblong, and the corner stack is cut
+//! short the narrower way. The zigzag's runs are as long as it's wide, and
+//! as many as it takes to go as high as asked: it has no length of its own.
+//! Where the pattern doesn't make its height of its width, as high as asked
+//! too. All unless that's more triangles than [`BUDGET`]: then smaller.
 //!
 //! It floats: off the edge is a fall, and a respawn. The start's on the
 //! lowest block, the goal on the highest (reversed, the other way round).
@@ -27,12 +33,13 @@
 //! for the grapple, a blink or a rocket), and the details say so (reversed,
 //! where they're higher than a safe drop: no way down).
 
-use bevy::color::LinearRgba;
+use bevy::color::{Hue, LinearRgba, Oklcha, Srgba};
 use bevy::math::{Vec2, Vec3};
 
-use super::mesh::{Builder, Mat, Uv, at, mix, ngon, outward, scale, signed_area, srgb};
+use super::mesh::{Builder, Mat, Uv, at, mix, ngon, outward, rand, scale, signed_area, srgb};
 use super::noise::fbm;
 use super::{NavGraph, World, finish, plural};
+use crate::maze::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BlockShape {
@@ -95,6 +102,12 @@ impl StairPattern {
         matches!(self, StairPattern::Spiral | StairPattern::Stairwell | StairPattern::Zigzag | StairPattern::Terraces)
     }
 
+    /// Whether how long it is is set apart from how wide (the zigzag's
+    /// length is as many runs as it takes to go as high as asked).
+    pub fn sets_length(self) -> bool {
+        self != StairPattern::Zigzag
+    }
+
     /// Whether its square blocks can be staggered, stepped as the corner
     /// stack's are.
     pub fn staggers(self) -> bool {
@@ -112,9 +125,10 @@ pub struct StairSettings {
     /// [`StairPattern::staggers`]).
     pub staggered: bool,
     pub pattern: StairPattern,
-    /// Blocks across (the zigzag's runs are so long, the stairwell's sides;
-    /// the spiral's that wide).
+    /// Blocks across, along x (the zigzag's runs are so long), and along z
+    /// (where the pattern has a length: see [`StairPattern::sets_length`]).
     pub across: u32,
+    pub long: u32,
     /// Steps up from the lowest to the highest, where the pattern doesn't
     /// make it of its width (see [`StairPattern::sets_height`]): the
     /// spiral's, the stairwell's and the zigzag's; the terraces' at most.
@@ -132,6 +146,7 @@ impl Default for StairSettings {
             staggered: false,
             pattern: StairPattern::Corner,
             across: 7,
+            long: 7,
             high: 24,
             reverse: false,
         }
@@ -146,8 +161,17 @@ impl StairSettings {
     }
 }
 
-/// The most triangles it's built of: past that, fewer blocks across (and
-/// fewer steps up).
+/// How big a pattern's laid out: blocks across (along x) and along (z),
+/// and steps up (where the pattern has its own height).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Size {
+    wide: usize,
+    long: usize,
+    high: usize,
+}
+
+/// The most triangles it's built of: past that, fewer blocks across and
+/// along (and fewer steps up).
 pub const BUDGET: usize = 1_000_000;
 /// Steps no higher than this are walked up (as the body steps up); up to
 /// this, jumped (a jump goes 1.2 m). Higher, there's no way up them on
@@ -185,7 +209,7 @@ struct Layout {
     shaft: Option<Shaft>,
 }
 
-/// The stairwell's walls: squares inside and outside (the same way round),
+/// The stairwell's walls: oblongs inside and outside (the same way round),
 /// from `bottom` to `top`, in bands a turn of the flights high.
 struct Shaft {
     inside: Vec<Vec2>,
@@ -195,10 +219,16 @@ struct Shaft {
     storey: f32,
 }
 
-/// Its colours: tops a pale slate blue, sides facing x a deep blue, facing
-/// z between.
-fn colours() -> (LinearRgba, LinearRgba, LinearRgba) {
-    (srgb(0.4, 0.4, 0.6), srgb(0.25, 0.25, 0.45), srgb(0.3, 0.3, 0.5))
+/// Its colours: tops a pale slate, sides facing x a deep one, facing z
+/// between; of a hue the seed picks, each as light as the slate blue they
+/// were.
+fn colours(seed: u64) -> (LinearRgba, LinearRgba, LinearRgba) {
+    let hue = rand(&mut Rng::new(seed ^ 0x4E7E_5EED), 0.0, 360.0);
+    let tint = |r: f32, g: f32, b: f32| {
+        let c = Srgba::from(Oklcha::from(Srgba::new(r, g, b, 1.0)).with_hue(hue));
+        LinearRgba::from(Srgba::new(c.red.clamp(0.0, 1.0), c.green.clamp(0.0, 1.0), c.blue.clamp(0.0, 1.0), 1.0))
+    };
+    (tint(0.4, 0.4, 0.6), tint(0.25, 0.25, 0.45), tint(0.3, 0.3, 0.5))
 }
 
 /// A block's outline about `c`, `w` across: a square (along x and z), a
@@ -211,66 +241,93 @@ pub(super) fn outline(shape: BlockShape, c: Vec2, w: f32, turn: f32) -> Vec<Vec2
     }
 }
 
-/// Stacks in a grid, `n` across, of heights the pattern gives (in steps;
-/// the terraces' up to `high`).
-fn stacks(s: &StairSettings, n: usize, high: usize, seed: u64) -> Layout {
+/// Stacks in a grid, so many across and along, of heights the pattern gives
+/// (in steps; the terraces' up to so high).
+fn stacks(s: &StairSettings, size: Size, seed: u64) -> Layout {
     let (w, step) = (s.width, s.step);
     let hex = s.shape == BlockShape::Hexagon;
     let stagger = s.stagger();
+    let (wide, long) = (size.wide as i32, size.long as i32);
     // Cells by (a, b): a square grid's columns and rows, or a hexagonal
     // one's axial coordinates; where each is and its neighbours, in the
     // order of the outline's sides.
     let middle = |a: i32, b: i32| if hex { Vec2::new(a as f32 + b as f32 * 0.5, b as f32 * 3f32.sqrt() * 0.5) * w } else { Vec2::new(a as f32, b as f32) * w };
     let around: &[(i32, i32)] = if hex { &[(0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1), (1, 0)] } else { &[(0, 1), (-1, 0), (0, -1), (1, 0)] };
-    let r = (n as i32 - 1) / 2;
-    let hex_dist = |a: i32, b: i32| (a.abs() + b.abs() + (a + b).abs()) / 2;
+    // How many rings in from the edge the narrower way allows.
+    let narrow = wide.min(long);
+    let rings = (narrow - 1) / 2;
     // The height (steps) of each cell that's there.
     let mut cells: Vec<((i32, i32), i32)> = Vec::new();
-    let span = 0..n as i32;
     match s.pattern {
         StairPattern::Corner => {
-            for b in span.clone() {
-                for a in span.clone() {
-                    if a + b < n as i32 {
-                        cells.push(((a, b), n as i32 - 1 - a - b));
+            // (Rows across the corner a step lower each, cut short the
+            // narrower way.)
+            let n = wide.max(long);
+            for b in 0..long {
+                for a in 0..wide {
+                    if a + b < n {
+                        cells.push(((a, b), n - 1 - a - b));
                     }
                 }
             }
         }
         StairPattern::Pyramid | StairPattern::Bowl | StairPattern::Terraces => {
-            let lo = if hex { -r } else { 0 };
-            let hi = if hex { r } else { n as i32 - 1 };
-            // (Staggered, a diamond: how far each is from the middle, along
-            // and across, in half blocks; the ring a block in is a step up.)
-            let tip = 2 * (n as i32 / 2);
-            for b in lo..=hi {
-                for a in lo..=hi {
-                    // Rings in from the edge.
-                    let ring = if hex {
-                        if hex_dist(a, b) > r {
-                            continue;
+            // Rings in from the edge.
+            let mut ringed: Vec<((i32, i32), i32)> = Vec::new();
+            if hex {
+                // Those so far from a spine down the middle: one cell where
+                // it's as long as it's wide (a hexagon), else a row of them
+                // the longer way (zigzagging, along z), as many more as it's
+                // longer.
+                let more = wide.abs_diff(long) as i32;
+                let spine: Vec<(i32, i32)> = (0..=more).map(|k| if wide >= long { (k, 0) } else { (-(k / 2), k) }).collect();
+                let mut far: std::collections::HashMap<(i32, i32), i32> = spine.iter().map(|c| (*c, 0)).collect();
+                let mut next = spine;
+                for d in 1..=rings {
+                    let mut now = Vec::new();
+                    for (a, b) in next {
+                        for (da, db) in around {
+                            if let std::collections::hash_map::Entry::Vacant(e) = far.entry((a + da, b + db)) {
+                                e.insert(d);
+                                now.push((a + da, b + db));
+                            }
                         }
-                        r - hex_dist(a, b)
-                    } else if stagger {
-                        let out = (2 * a - (n as i32 - 1)).abs() + (2 * b - (n as i32 - 1)).abs();
-                        if out > tip {
-                            continue;
-                        }
-                        (tip - out) / 2
-                    } else {
-                        a.min(b).min(n as i32 - 1 - a).min(n as i32 - 1 - b)
-                    };
-                    let rings = if hex { r } else { (n as i32 - 1) / 2 };
-                    let h = if s.pattern == StairPattern::Bowl { rings - ring } else { ring };
-                    cells.push(((a, b), h));
+                    }
+                    next = now;
+                }
+                ringed.extend(far.into_iter().map(|(ab, d)| (ab, rings - d)));
+                ringed.sort_unstable_by_key(|((a, b), _)| (*b, *a));
+            } else {
+                // (Staggered, a diamond, drawn out the longer way: how far
+                // each is from the middle, along and across, in half blocks,
+                // past the length it's drawn out; the ring a block in is a
+                // step up.)
+                let tip = 2 * (narrow / 2);
+                let least = (narrow - 1) & 1;
+                for b in 0..long {
+                    for a in 0..wide {
+                        let ring = if stagger {
+                            let along = ((2 * a - (wide - 1)).abs() - (wide - narrow)).max(least);
+                            let across = ((2 * b - (long - 1)).abs() - (long - narrow)).max(least);
+                            if along + across > tip {
+                                continue;
+                            }
+                            (tip - along - across) / 2
+                        } else {
+                            a.min(b).min(wide - 1 - a).min(long - 1 - b)
+                        };
+                        ringed.push(((a, b), ring));
+                    }
                 }
             }
+            let bowl = s.pattern == StairPattern::Bowl;
+            cells.extend(ringed.into_iter().map(|(ab, ring)| (ab, if bowl { rings - ring } else { ring })));
             if s.pattern == StairPattern::Terraces {
                 // Rolling ground, in steps: no more than one between
                 // neighbours, so it can all be climbed.
                 let nseed = (seed ^ 0x57A1) as u32;
-                let tall = high.max(1) as f32;
-                let feature = (n as f32 / 2.5).max(2.0);
+                let tall = size.high.max(1) as f32;
+                let feature = ((wide + long) as f32 * 0.5 / 2.5).max(2.0);
                 let raw: Vec<f32> = cells.iter().map(|((a, b), _)| fbm(middle(*a, *b) / (w * feature), 4, 0.5, nseed)).collect();
                 let (min, max) = raw.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
                 for (c, v) in cells.iter_mut().zip(&raw) {
@@ -328,10 +385,11 @@ fn stacks(s: &StairSettings, n: usize, high: usize, seed: u64) -> Layout {
     Layout { blocks, pairs, start, goal: None, core: None, shaft: None }
 }
 
-/// Blocks hanging in the air one after another, each a step higher, `high`
-/// steps up: a spiral round a core, a stairwell, or a zigzag flight.
-fn flight(s: &StairSettings, n: usize, high: usize) -> Layout {
+/// Blocks hanging in the air one after another, each a step higher, so
+/// many steps up: a spiral round a core, a stairwell, or a zigzag flight.
+fn flight(s: &StairSettings, size: Size) -> Layout {
     let (w, step) = (s.width, s.step);
+    let (n, high) = (size.wide, size.high);
     let hex = s.shape == BlockShape::Hexagon;
     let mut blocks = Vec::new();
     let mut core = None;
@@ -346,41 +404,85 @@ fn flight(s: &StairSettings, n: usize, high: usize) -> Layout {
     let least = (HEADROOM / step).ceil() as usize + 1;
     match s.pattern {
         StairPattern::Spiral => {
-            // Round a core, as wide as asked.
-            let tau = std::f32::consts::TAU;
-            let per_turn = ((tau * (n as f32 - 1.0).max(1.0) * 0.5).round() as usize).max(least.max(6));
-            let radius = per_turn as f32 * w / tau;
+            // Round a core, as wide as asked the narrower way; as long the
+            // other way, a racetrack: half turns at the ends, straight
+            // between, as many blocks as it's longer. Laid out along x (from
+            // the middle of the end at +x, round towards +z), turned a
+            // quarter if it's longer along z.
+            let (tau, quarter) = (std::f32::consts::TAU, std::f32::consts::FRAC_PI_2);
+            let narrow = size.wide.min(size.long);
+            let per_circle = ((tau * (narrow as f32 - 1.0).max(1.0) * 0.5).round() as usize).max(least.max(6));
+            let radius = per_circle as f32 * w / tau;
+            let straight = size.wide.abs_diff(size.long);
+            let per_turn = per_circle + 2 * straight;
+            let (along, end) = (straight as f32 * w, per_circle as f32 * w * 0.5);
+            let turned = size.long > size.wide;
+            // Where it is so far round a turn, and which way it faces out.
+            let round = |d: f32| {
+                let arc = |from: f32, x: f32, d: f32| {
+                    let angle = from + d / radius;
+                    (Vec2::new(x, 0.0) + Vec2::from_angle(angle) * radius, angle)
+                };
+                let (p, angle) = if d < end * 0.5 {
+                    arc(0.0, along * 0.5, d)
+                } else if d < end * 0.5 + along {
+                    (Vec2::new(along * 0.5 - (d - end * 0.5), radius), quarter)
+                } else if d < end * 1.5 + along {
+                    arc(quarter, -along * 0.5, d - end * 0.5 - along)
+                } else if d < end * 1.5 + along * 2.0 {
+                    (Vec2::new(-along * 0.5 + (d - end * 1.5 - along), -radius), 3.0 * quarter)
+                } else {
+                    arc(3.0 * quarter, along * 0.5, d - end * 1.5 - along * 2.0)
+                };
+                if turned { (p.perp(), angle + quarter) } else { (p, angle) }
+            };
             for k in 0..=high {
-                let angle = tau * k as f32 / per_turn as f32;
-                blocks.push(block(Vec2::from_angle(angle) * radius, k, angle));
+                let (c, angle) = round((k % per_turn) as f32 * w);
+                blocks.push(block(c, k, angle));
             }
-            core = Some((ngon(Vec2::ZERO, radius - w * 0.5, per_turn.max(ROUND), 0.0), high as f32 * step, -step));
+            // (A shade in from the blocks.)
+            let inner = radius - w * 0.5 - (w * 0.025).clamp(0.005, 0.05);
+            let outline = if straight == 0 {
+                ngon(Vec2::ZERO, inner, per_circle.max(ROUND), 0.0)
+            } else {
+                let sides = per_circle.max(ROUND) / 2;
+                let half = |x: f32, from: f32| (0..=sides).map(move |i| Vec2::new(x, 0.0) + Vec2::from_angle(from + std::f32::consts::PI * i as f32 / sides as f32) * inner);
+                let ring = half(along * 0.5, -quarter).chain(half(-along * 0.5, quarter));
+                if turned { ring.map(|p| p.perp()).collect() } else { ring.collect() }
+            };
+            core = Some((outline, high as f32 * step, -step));
         }
         StairPattern::Stairwell => {
-            // A flight up each side of a square, along +x, +z, -x and -z,
-            // each from the corner the one before ends on (a side longer
+            // A flight up each side of an oblong, along +x, +z, -x and -z,
+            // each from the corner the one before ends on (both sides longer
             // than asked where the steps are too low to leave room under the
             // turn above); hexagons turned flat side to flat side along it.
-            let side = (n - 1).max(least.div_ceil(4));
-            let half = side as f32 * 0.5;
+            let grow = least.saturating_sub(2 * (size.wide + size.long - 2)).div_ceil(4);
+            let (along, across) = (size.wide - 1 + grow, size.long - 1 + grow);
+            let per_turn = 2 * (along + across);
+            let (half_x, half_z) = (along as f32 * 0.5, across as f32 * 0.5);
             for k in 0..=high {
-                let i = (k % side) as f32;
-                let (c, along_z) = match (k / side) % 4 {
-                    0 => (Vec2::new(i - half, -half), false),
-                    1 => (Vec2::new(half, i - half), true),
-                    2 => (Vec2::new(half - i, half), false),
-                    _ => (Vec2::new(-half, half - i), true),
+                let i = k % per_turn;
+                let (c, along_z) = if i < along {
+                    (Vec2::new(i as f32 - half_x, -half_z), false)
+                } else if i < along + across {
+                    (Vec2::new(half_x, (i - along) as f32 - half_z), true)
+                } else if i < 2 * along + across {
+                    (Vec2::new(half_x - (i - along - across) as f32, half_z), false)
+                } else {
+                    (Vec2::new(-half_x, half_z - (i - 2 * along - across) as f32), true)
                 };
                 let turn = if hex && along_z { std::f32::consts::FRAC_PI_2 } else { 0.0 };
                 blocks.push(block(c * w, k, turn));
             }
             // Walls round them a shade out, from the bottom to over the top:
             // off the flights, the only way is down the well.
-            let reach = blocks.iter().flat_map(|k| &k.outline).fold(0.0f32, |m, p| m.max(p.x.abs()).max(p.y.abs()));
-            let inside = reach + (w * 0.025).clamp(0.005, 0.05);
-            let square = |r: f32| ngon(Vec2::ZERO, r * std::f32::consts::SQRT_2, 4, std::f32::consts::FRAC_PI_4);
-            let (top, bottom, storey) = (high as f32 * step + PARAPET, -step, 4.0 * side as f32 * step);
-            shaft = Some(Shaft { inside: square(inside), outside: square(inside + w * 0.25), top, bottom, storey });
+            let reach = |axis: fn(&Vec2) -> f32| blocks.iter().flat_map(|k| &k.outline).fold(0.0f32, |m, p| m.max(axis(p).abs()));
+            let gap = (w * 0.025).clamp(0.005, 0.05);
+            let (x, z) = (reach(|p| p.x) + gap, reach(|p| p.y) + gap);
+            let oblong = |x: f32, z: f32| vec![Vec2::new(-x, -z), Vec2::new(x, -z), Vec2::new(x, z), Vec2::new(-x, z)];
+            let (top, bottom, storey) = (high as f32 * step + PARAPET, -step, per_turn as f32 * step);
+            shaft = Some(Shaft { inside: oblong(x, z), outside: oblong(x + w * 0.25, z + w * 0.25), top, bottom, storey });
         }
         _ => {
             // Runs back and forth, each in the next lane over (in a hexagonal
@@ -452,8 +554,8 @@ fn uncovered((lo, hi): (f32, f32), (a, b): (f32, f32)) -> Vec<(f32, f32)> {
 }
 
 /// The blocks (and the core), every face that can be seen.
-fn build(b: &mut Builder, l: &Layout, step: f32) {
-    let (top, cx, cz) = colours();
+fn build(b: &mut Builder, l: &Layout, step: f32, seed: u64) {
+    let (top, cx, cz) = colours(seed);
     let base = l.blocks.iter().map(|k| k.bottom).fold(f32::MAX, f32::min);
     for k in &l.blocks {
         let area = signed_area(&k.outline);
@@ -561,22 +663,32 @@ pub fn generate(s: &StairSettings, seed: u64) -> Result<World, String> {
         width: s.width.clamp(0.1, 100.0),
         step: s.step.clamp(0.05, 100.0),
         across: s.across.clamp(2, 2000),
+        long: s.long.clamp(2, 2000),
         high: s.high.clamp(1, 10_000),
         ..s.clone()
     };
-    let tall = s.pattern.sets_height();
-    let lay = |(n, high): (usize, usize)| match s.pattern {
-        StairPattern::Spiral | StairPattern::Stairwell | StairPattern::Zigzag => flight(&s, n, high),
-        _ => stacks(&s, n, high, seed),
+    let (tall, lengthy) = (s.pattern.sets_height(), s.pattern.sets_length());
+    let lay = |size: Size| match s.pattern {
+        StairPattern::Spiral | StairPattern::Stairwell | StairPattern::Zigzag => flight(&s, size),
+        _ => stacks(&s, size, seed),
     };
-    // As big as fits the budget (as wide as asked and as high, both cut
-    // alike): doubling up from a few across till it's too many (so as never
-    // to lay out many more than fit: thousands across would be millions of
-    // blocks), then the most that do, found by halves, down to a block.
-    let want = (s.across as usize, if tall { s.high as usize } else { 1 });
-    let size = |f: f32| (((want.0 as f32 * f).round() as usize).clamp(2, want.0), ((want.1 as f32 * f).round() as usize).clamp(1, want.1));
+    // As big as fits the budget (as wide, as long and as high as asked, all
+    // cut alike): doubling up from a few across till it's too many (so as
+    // never to lay out many more than fit: thousands across would be
+    // millions of blocks), then the most that do, found by halves, down to a
+    // block. (Where the pattern has no length or height of its own, as long
+    // as it's wide, and one step.)
+    let want = Size {
+        wide: s.across as usize,
+        long: if lengthy { s.long } else { s.across } as usize,
+        high: if tall { s.high as usize } else { 1 },
+    };
+    let size = |f: f32| {
+        let cut = |n: usize, least: usize| ((n as f32 * f).round() as usize).clamp(least, n);
+        Size { wide: cut(want.wide, 2), long: cut(want.long, 2), high: cut(want.high, 1) }
+    };
     let fits = |f: f32| count(&lay(size(f)), s.step) <= BUDGET;
-    let most = want.0.max(want.1) as f32;
+    let most = want.wide.max(want.long).max(want.high) as f32;
     let (mut fit, mut over) = (0.0, (4.0 / most).min(1.0));
     while fits(over) {
         fit = over;
@@ -589,10 +701,10 @@ pub fn generate(s: &StairSettings, seed: u64) -> Result<World, String> {
         let mid = (fit + over) * 0.5;
         if fits(mid) { fit = mid } else { over = mid }
     }
-    let (n, high) = size(fit);
-    let layout = lay((n, high));
+    let made = size(fit);
+    let layout = lay(made);
     let mut b = Builder::default();
-    build(&mut b, &layout, s.step);
+    build(&mut b, &layout, s.step, seed);
     let nav = ways(&layout, s.width);
     let tops: Vec<f32> = nav.nodes.iter().map(|p| p.y).collect();
     let lowest = tops.iter().copied().fold(f32::MAX, f32::min);
@@ -631,15 +743,18 @@ pub fn generate(s: &StairSettings, seed: u64) -> Result<World, String> {
     };
     let count = layout.blocks.len();
     let summary = plural(count, "block", "blocks");
-    let measure = |(n, high): (usize, usize)| if tall { format!("{n} across, {high} steps up") } else { format!("{n} across") };
-    let shrunk = if (n, high) != want { format!(" (cut from {} to fit)", measure(want)) } else { String::new() };
+    let measure = |z: Size| {
+        let plan = if lengthy { format!("{} by {}", z.wide, z.long) } else { format!("{} across", z.wide) };
+        if tall { format!("{plan}, {} steps up", z.high) } else { plan }
+    };
+    let shrunk = if made != want { format!(" (cut from {} to fit)", measure(want)) } else { String::new() };
     let shape = if s.stagger() { "square (staggered)".to_string() } else { s.shape.name().to_lowercase() };
     let way = if s.reverse { "from top to bottom" } else { "from bottom to top" };
     let details = format!(
         "{} · {}, {}{shrunk} · {:.1} m {shape} blocks, {:.2} m steps · {:.0} m {way}{afoot}",
         plural(count, "block", "blocks"),
         s.pattern.name(),
-        measure((n, high)),
+        measure(made),
         s.width,
         s.step,
         highest - lowest,
@@ -759,7 +874,7 @@ mod tests {
     #[test]
     fn as_many_across_as_the_budget_allows() {
         for s in every() {
-            let big = StairSettings { across: 200, high: 10_000, width: 1.0, ..s.clone() };
+            let big = StairSettings { across: 200, long: 200, high: 10_000, width: 1.0, ..s.clone() };
             let w = generate(&big, 1).unwrap_or_else(|e| panic!("{big:?}: {e}"));
             let tris: usize = w.meshes.iter().map(|m| m.indices.len() / 3).sum();
             assert!(tris <= BUDGET && tris > BUDGET / 20, "{big:?}: {tris}");
@@ -785,10 +900,10 @@ mod tests {
         }
         let w = generate(&StairSettings::default(), 1).unwrap();
         assert!(!w.details.contains("on foot"), "{}", w.details);
-        // Too big, both cut alike.
-        let s = StairSettings { pattern: StairPattern::Terraces, across: 2000, high: 2000, ..StairSettings::default() };
+        // Too big, all cut alike.
+        let s = StairSettings { pattern: StairPattern::Terraces, across: 2000, long: 1000, high: 2000, ..StairSettings::default() };
         let w = generate(&s, 1).unwrap();
-        assert!(w.details.contains("(cut from 2000 across, 2000 steps up to fit)"), "{}", w.details);
+        assert!(w.details.contains("(cut from 2000 by 1000, 2000 steps up to fit)"), "{}", w.details);
     }
 
     #[test]
@@ -827,7 +942,7 @@ mod tests {
             assert_eq!(ys[middle], if pattern == StairPattern::Pyramid { hi } else { lo });
             assert!(w.details.contains("square (staggered) blocks"), "{}", w.details);
             // Even across, a flat top (or bottom) of four.
-            let w = generate(&StairSettings { pattern, staggered: true, across: 8, ..StairSettings::default() }, 1).unwrap();
+            let w = generate(&StairSettings { pattern, staggered: true, across: 8, long: 8, ..StairSettings::default() }, 1).unwrap();
             let (ys, lo, hi) = heights(&w);
             assert_eq!(ys.iter().filter(|y| **y == if pattern == StairPattern::Pyramid { hi } else { lo }).count(), 4, "{pattern:?}");
         }
@@ -851,7 +966,8 @@ mod tests {
                 StairPattern::Terraces => assert!(rise(&low) <= 3.0 && rise(&tall) > rise(&low), "{} {}", rise(&low), rise(&tall)),
                 _ if pattern.sets_height() => {
                     assert_eq!((rise(&low), rise(&tall)), (3.0, 40.0), "{pattern:?}");
-                    assert!(tall.details.contains("7 across, 40 steps up"), "{}", tall.details);
+                    let size = if pattern.sets_length() { "7 by 7, 40 steps up" } else { "7 across, 40 steps up" };
+                    assert!(tall.details.contains(size), "{}", tall.details);
                 }
                 _ => assert_eq!((low.nav.nodes, low.details), (tall.nav.nodes, tall.details), "{pattern:?}"),
             }
@@ -859,10 +975,61 @@ mod tests {
     }
 
     #[test]
+    fn its_length_is_set_apart_from_its_width_where_the_pattern_allows() {
+        // Nine across by four along is longer along x, and the other way
+        // round along z, for every pattern but the zigzag (which has no
+        // length of its own).
+        let extent = |w: &World| {
+            let (lo, hi) = w.nav.nodes.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            (hi.x - lo.x, hi.z - lo.z)
+        };
+        for s in every() {
+            let at = |across, long| generate(&StairSettings { across, long, ..s.clone() }, 1).unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            let (wide, long) = (at(9, 4), at(4, 9));
+            if s.pattern.sets_length() {
+                let ((wx, wz), (lx, lz)) = (extent(&wide), extent(&long));
+                assert!(wx > wz && lz > lx, "{s:?}: {wx} by {wz}, {lx} by {lz}");
+                assert!(wide.details.contains("9 by 4"), "{}", wide.details);
+            } else {
+                assert_eq!((wide.nav.nodes, wide.details), (at(9, 9).nav.nodes, at(9, 9).details), "{s:?}");
+            }
+        }
+        // A pyramid longer than it's wide: a ridge along the top, as long as
+        // it's longer.
+        let w = generate(&StairSettings { pattern: StairPattern::Pyramid, across: 5, long: 9, ..StairSettings::default() }, 1).unwrap();
+        let (ys, _, hi) = heights(&w);
+        let ridge: Vec<Vec3> = (0..ys.len()).filter(|k| ys[*k] == hi).map(|k| w.nav.nodes[k]).collect();
+        assert_eq!(ridge.len(), 5, "{ridge:?}");
+        assert!(ridge.iter().all(|p| p.x == ridge[0].x), "{ridge:?}");
+    }
+
+    #[test]
+    fn its_hue_is_the_seeds_each_colour_as_light_as_the_slate_blue() {
+        let light = |c: LinearRgba| Oklcha::from(c).lightness;
+        let slate = [srgb(0.4, 0.4, 0.6), srgb(0.25, 0.25, 0.45), srgb(0.3, 0.3, 0.5)];
+        let mut hues = Vec::new();
+        for seed in 0..40 {
+            let (top, x, z) = colours(seed);
+            assert_eq!(colours(seed), (top, x, z));
+            for (c, was) in [top, x, z].into_iter().zip(slate) {
+                assert!((light(c) - light(was)).abs() < 0.03, "{seed}: {} for {}", light(c), light(was));
+            }
+            hues.push(Oklcha::from(top).hue);
+        }
+        // All round the wheel: no gap between them of more than a quarter.
+        hues.sort_by(f32::total_cmp);
+        let gaps = hues.windows(2).map(|p| p[1] - p[0]).chain([hues[0] + 360.0 - hues[hues.len() - 1]]);
+        assert!(gaps.fold(0.0f32, f32::max) < 90.0, "{hues:?}");
+        // And the blocks are built in them.
+        let plain = |seed| generate(&StairSettings::default(), seed).unwrap().meshes[Mat::Plain as usize].colors.clone();
+        assert_ne!(plain(1), plain(2));
+    }
+
+    #[test]
     fn the_stairwell_climbs_round_an_open_well_inside_walls() {
-        for shape in BlockShape::ALL {
+        for (shape, (across, long)) in BlockShape::ALL.into_iter().flat_map(|k| [(k, (7, 7)), (k, (10, 4))]) {
             for step in [0.05, 0.3, 1.0] {
-                let s = StairSettings { pattern: StairPattern::Stairwell, shape, step, high: 120, ..StairSettings::default() };
+                let s = StairSettings { pattern: StairPattern::Stairwell, shape, step, across, long, high: 120, ..StairSettings::default() };
                 let w = generate(&s, 1).unwrap();
                 let mut world = CollisionWorld::new(w.collision.clone(), 2.0);
                 // Nothing over the middle, all the way down.
@@ -872,9 +1039,11 @@ mod tests {
                     turns.iter().all(|v| *v > 0.0) || turns.iter().all(|v| *v < 0.0)
                 };
                 assert!(!w.collision.iter().any(over_middle), "{shape:?} {step}");
+                let far = w.nav.nodes.iter().fold(Vec3::ZERO, |m, p| m.max(p.abs()));
                 for p in &w.nav.nodes {
-                    // A wall beyond each block (outwards from the middle).
-                    let out = if p.x.abs() >= p.z.abs() { Vec3::X * p.x.signum() } else { Vec3::Z * p.z.signum() };
+                    // A wall beyond each block (outwards from the middle, the
+                    // way it's further over).
+                    let out = if p.x.abs() / far.x >= p.z.abs() / far.z { Vec3::X * p.x.signum() } else { Vec3::Z * p.z.signum() };
                     assert!(world.inside_solid(*p + Vec3::Y + out * s.width * 0.675), "{shape:?} {step}: no wall beyond {p}");
                 }
             }
@@ -883,9 +1052,9 @@ mod tests {
 
     #[test]
     fn going_round_there_is_room_over_each_block_under_the_turn_above() {
-        for pattern in [StairPattern::Spiral, StairPattern::Stairwell] {
+        for (pattern, (across, long)) in [StairPattern::Spiral, StairPattern::Stairwell].into_iter().flat_map(|p| [(p, (7, 7)), (p, (3, 11))]) {
             for step in [0.05, 0.3, 1.0, 2.0] {
-                let s = StairSettings { pattern, step, high: (12.0 / step) as u32, ..StairSettings::default() };
+                let s = StairSettings { pattern, step, across, long, high: (12.0 / step) as u32, ..StairSettings::default() };
                 let w = generate(&s, 1).unwrap();
                 let mut world = CollisionWorld::new(w.collision.clone(), 2.0);
                 for p in &w.nav.nodes {
