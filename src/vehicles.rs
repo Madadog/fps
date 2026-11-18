@@ -81,10 +81,14 @@
 //! legs step three at a time ([`Vehicle::tread`]), each planted until it's
 //! too far from where it would stand, and it goes no faster than lets them
 //! keep up without reaching further than they can: high up, where they've
-//! less room, they take shorter, quicker steps (running, it's slower). It's
-//! held no higher than leaves them some of their length spare, however
-//! it's tilted; and a foot with nothing in reach under it (past an edge, or
-//! over a thin wall) swings on down round for something to stand on.
+//! less room, they take shorter, quicker steps (running, it's slower). Each
+//! leg bends only as its joints let it ([`bend`]): its thigh within a cone
+//! round the stub it's hinged on, its knee bent up and out, never folded
+//! back on itself nor in under it; its feet are set down only where that
+//! lets them reach, and step off before it doesn't. It's held no higher
+//! than leaves them some of their length spare, however it's tilted; and a
+//! foot with nothing in reach under it (past an edge, or over a thin wall)
+//! swings on down round for something to stand on.
 //!
 //! Walkers drive them too, if the settings say so
 //! ([`crate::enemies::EnemySettings::drive`]): one that means to get into
@@ -194,7 +198,7 @@
 //! legs; one in a hundred is as it was first drawn (teal, a lime belly,
 //! lavender inside, pink legs and brass turrets).
 
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_6, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6, PI, TAU};
 
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
@@ -2031,10 +2035,10 @@ impl Vehicle {
         let (pos, rot) = self.untilt(f.pos, f.rot);
         let (up, fwd, right) = (rot * Vec3::Y, rot * Vec3::NEG_Z, rot * Vec3::X);
         // (No higher than leaves its legs some of their length spare, each
-        // hip no further over what it stands on than that lets it, however
-        // it's tilted: room to go on stepping.)
-        let top = (0..6).map(|k| (f.pos + f.rot * leg(k).0 - pos).dot(up)).fold(f32::MIN, f32::max);
-        let highest = SET_DOWN - LEG_SPARE.3 - top;
+        // hip no further over what it stands on than that lets it reach down
+        // as its joints let it, however it's tilted (its stub's turned up
+        // with it): room to go on stepping.)
+        let highest = (0..6).map(|k| deepest((f.rot * coxa(k)).dot(up)) - LEG_SPARE.3 - (f.pos + f.rot * leg(k).0 - pos).dot(up)).fold(f32::MAX, f32::min);
         let stand = (self.stance * self.fold * self.fold * (3.0 - 2.0 * self.fold)).min(highest);
         // What's under it: where, which way it faces, how far under its
         // belly, and whose it is if it moves.
@@ -2161,9 +2165,11 @@ impl Vehicle {
     /// in, and the shorter and quicker its steps), or its hip would take it
     /// out of its leg's reach within a step's time; then it steps there,
     /// lifted on the way, three at a time (the front and back on one side
-    /// and the middle on the other, together) by turns; a foot standing on
-    /// nothing, or already out of its leg's reach, at once. With nothing in
-    /// its reach under where it rests, it swings round for something to
+    /// and the middle on the other, together) by turns, or before its hip
+    /// takes it beyond what its joints let it reach ([`bend`]); a foot
+    /// standing on nothing, or already out of its leg's reach (or about to
+    /// be, as its joints let it), at once. With nothing under where it
+    /// rests that its joints let it reach, it swings round for something to
     /// stand on ([`swing`]); with nothing there either, a step goes on to
     /// where it was going, a foot planted in reach keeps its hold, and any
     /// other hangs towards what's under it. Folded, they go to how they
@@ -2189,6 +2195,14 @@ impl Vehicle {
             let (_, stand, folded) = leg(k);
             folded.lerp(stand, unfolded)
         };
+        // (Whether leg `k`'s joints let it reach `foot`, as its body's turned;
+        // and whether they will once it's gone on as it's going for `t`.)
+        let joints = |k: usize, foot: Vec3| bend(hip(k), foot, f.rot * coxa(k), f.rot * Vec3::Y).is_some();
+        let later = |k: usize, foot: Vec3, t: f32| {
+            let turn = Quat::from_scaled_axis(f.ang * t);
+            let hip = f.com + f.vel * t + turn * (hip(k) - f.com);
+            bend(hip, foot, turn * f.rot * coxa(k), turn * f.rot * Vec3::Y).is_some()
+        };
         let hang = |k: usize| pos + rot * Vec3::new(rest(k).x, -stance * unfolded, rest(k).y);
         // What each foot would stand on: what's under where it rests; or,
         // with nothing there in its leg's reach (over an edge, round a
@@ -2206,7 +2220,7 @@ impl Vehicle {
             let below = physics.cast(from, -up, middle + height + REACH + 0.5, me).map(|(t, n, _)| (from - up * t, n));
             ground[k] = match below.filter(|(p, n)| (hip(k) - *p).dot(*n).abs() < SET_DOWN) {
                 Some((p, n)) => Some((p, n, false)),
-                None => swing(physics, me, hip(k), hang(k), up).map(|(p, n)| (p, n, true)),
+                None => swing(physics, me, hip(k), hang(k), up, (f.rot * coxa(k), f.rot * Vec3::Y)).map(|(p, n)| (p, n, true)),
             };
             if let Some((p, n, _)) = ground[k] {
                 stride = stride.min(leeway((hip(k) - p).dot(n)).1);
@@ -2215,7 +2229,11 @@ impl Vehicle {
             }
         }
         let time = time * (SHORTEN.1 + (1.0 - SHORTEN.1) * stride);
-        let lead = going * (time * GAIT.3);
+        // (Ahead the way its hip's going, turning too.)
+        let lead = |k: usize| {
+            let u = f.point_vel(hip(k));
+            (u - up * u.dot(up)) * (time * GAIT.3)
+        };
         let ease = 1.0 - (-GAIT.4 * h).exp();
         let mut due = [false; 6];
         for k in 0..6 {
@@ -2227,11 +2245,21 @@ impl Vehicle {
             // (With nothing in reach now, a step on its way goes on to where it
             // was going, and a foot planted where its leg still reaches keeps
             // its hold; folded, or with nothing in reach at all, it hangs.)
-            let spot = match ground[k] {
-                Some((p, n, swung)) => if swung { p } else { foothold(hip(k), p, n, lead, stride) },
-                None if standing && foot.step.is_some() => foot.to,
+            // (Where it's set down: as its joints let it reach there, with
+            // room to turn; else wherever else it finds they do, as with
+            // nothing under it.)
+            let fits = |at: &Vec3| at.distance(hip(k)) <= SET_DOWN + 1e-4 && bent(hip(k), *at, f.rot * coxa(k), f.rot * Vec3::Y, SET_CONE).is_some();
+            let at = |(p, n, swung): (Vec3, Vec3, bool)| match swung {
+                true => Some(p),
+                false => Some(foothold(hip(k), p, n, lead(k), stride))
+                    .filter(fits)
+                    .or_else(|| swing(physics, me, hip(k), hang(k), up, (f.rot * coxa(k), f.rot * Vec3::Y)).map(|(p, _)| p)),
+            };
+            let spot = match ground[k].and_then(at) {
+                Some(spot) => spot,
+                None if standing && foot.step.is_some() && foot.to.distance(hip(k)) <= reach && joints(k, foot.to) => foot.to,
                 None => {
-                    if !(standing && foot.planted && foot.step.is_none() && foot.at.distance(hip(k)) <= reach) {
+                    if !(standing && foot.planted && foot.step.is_none() && foot.at.distance(hip(k)) <= reach && joints(k, foot.at)) {
                         (foot.step, foot.planted) = (None, false);
                         foot.at = foot.at.lerp(toward[k], ease);
                     }
@@ -2250,8 +2278,9 @@ impl Vehicle {
                     }
                 }
                 // (Not standing on anything, or out of its leg's reach already,
-                // turned away over an edge: it steps at once, out of turn.)
-                None if !foot.planted || foot.at.distance(hip(k)) > reach => {
+                // or as its joints let it by the end of this step, turned away
+                // over an edge or round: it steps at once, out of turn.)
+                None if !foot.planted || foot.at.distance(hip(k)) > reach || !later(k, foot.at, h) => {
                     (foot.from, foot.step) = (foot.at, Some(0.0));
                 }
                 None => {
@@ -2259,7 +2288,8 @@ impl Vehicle {
                     // back by the foot, it would otherwise wait on it.)
                     let u = f.point_vel(hip(k));
                     let short = |u: Vec3| u.length() > 1e-3 && room(foot.at, hip(k), u.normalize(), reach) < u.length() * (time + LEG_SPARE.2);
-                    due[k] = foot.at.distance(spot) > GAIT.0 * stride || short(u - up * u.dot(up)) || short(moving(k));
+                    let bent = !later(k, foot.at, time + LEG_SPARE.2);
+                    due[k] = foot.at.distance(spot) > GAIT.0 * stride || short(u - up * u.dot(up)) || short(moving(k)) || bent;
                 }
             }
         }
@@ -5696,8 +5726,13 @@ const SHORTEN: (f32, f32, f32) = (2.2, 0.5, 0.25);
 
 /// Swinging a foot round for something to stand on ([`swing`]): how far
 /// round it goes (rad, down from level: past straight down, in under it),
-/// in steps of so far.
-const SWING: (f32, f32) = (2.6, 0.2);
+/// in steps of so far; and how far out from the hip, by turns (of as far as
+/// it's set down: drawn in, its knee bent more, it goes further round).
+const SWING: (f32, f32, [f32; 4]) = (2.6, 0.2, [1.0, 0.75, 0.55, 0.4]);
+/// Failing that, it looks straight out from its hip ([`swing`]): this far
+/// down from level (rad: past straight down, in under it), and this far
+/// round either way from where its foot would rest.
+const LOOK: ([f32; 7], [f32; 7]) = ([0.2, 0.6, 1.0, 1.35, 1.7, 2.05, 2.4], [-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5]);
 
 /// How far a hip at `hip` can go along `way` (a unit) before a foot planted
 /// at `foot` is out of its leg's `reach`: none, if it is already (unless it's
@@ -5724,6 +5759,16 @@ fn foothold(hip: Vec3, rest: Vec3, normal: Vec3, lead: Vec3, stride: f32) -> Vec
     under + (out - normal * out.dot(normal)).clamp_length_max(leeway(high).0)
 }
 
+/// How far down from its hip a leg reaches to set its foot down, as its
+/// joints let it, the stub it's hinged on turned `rise` up (the sine of its
+/// slope): its thigh as far down as it's set down with ([`SET_CONE`]), its
+/// knee bent up as far as it must, reaching [`SET_DOWN`] from the hip.
+fn deepest(rise: f32) -> f32 {
+    let along = (THIGH * THIGH - SHIN * SHIN + SET_DOWN * SET_DOWN) / (2.0 * SET_DOWN);
+    let bent = (THIGH * THIGH - along * along).max(0.0).sqrt().atan2(along);
+    SET_DOWN * (SET_CONE + bent - rise.clamp(-1.0, 1.0).asin()).min(FRAC_PI_2).sin()
+}
+
 /// How much room a leg has to set its foot down in round under its hip,
 /// the hip `high` over what it stands on (m), and how long its steps are
 /// for that ([`SHORTEN`]).
@@ -5732,13 +5777,20 @@ fn leeway(high: f32) -> (f32, f32) {
     (room, (room / SHORTEN.0).clamp(SHORTEN.2, 1.0))
 }
 
-/// Where a leg hinged at `hip` (`up` its body's up) finds something to
-/// stand on, reaching its foot out towards `toward` (as far as it sets it
-/// down) and swinging it on from there, down round below it and on in
-/// under it ([`SWING`]): the first thing it meets on the way, whichever
-/// way that faces (round an edge, over the top of a thin wall to its far
-/// side), and which way that is.
-fn swing(physics: &Physics, me: RigidBodyHandle, hip: Vec3, toward: Vec3, up: Vec3) -> Option<(Vec3, Vec3)> {
+/// Where a leg hinged at `hip` (`up` its body's up as it stands) finds
+/// something to stand on, reaching its foot out towards `toward` and
+/// swinging it on from there, down round below it and on in under it
+/// ([`SWING`]) as far as its joints let it (`joints`: the stub it's hinged
+/// on standing out along `joints.0`, its body's up `joints.1`, as it's
+/// tilted: [`bend`]); as far out as it sets it down, then drawn in nearer
+/// (its knee bent more, it goes further round): the first thing it meets
+/// on the way, whichever way that faces (round an edge, onto the top of a
+/// thin wall or over it to its far side), and which way that is. Failing
+/// that, of what it sees straight out from its hip, round from where it
+/// would rest and down ([`LOOK`]), what its joints let it reach nearest
+/// there.
+fn swing(physics: &Physics, me: RigidBodyHandle, hip: Vec3, toward: Vec3, up: Vec3, joints: (Vec3, Vec3)) -> Option<(Vec3, Vec3)> {
+    let reaches = |p: Vec3| bend(hip, p, joints.0, joints.1).is_some();
     let d = toward - hip;
     let out = (d - up * d.dot(up)).normalize_or_zero();
     if out == Vec3::ZERO {
@@ -5746,22 +5798,39 @@ fn swing(physics: &Physics, me: RigidBodyHandle, hip: Vec3, toward: Vec3, up: Ve
     }
     let first = (-d.dot(up)).atan2(d.dot(out)).min(SWING.0);
     let n = ((SWING.0 - first) / SWING.1).ceil().max(1.0) as usize;
-    let at = |i: usize| {
-        let a = first + (SWING.0 - first) * i as f32 / n as f32;
-        hip + (out * a.cos() - up * a.sin()) * SET_DOWN
+    let side = up.cross(out);
+    let looked = || {
+        let mut seen = LOOK.0.iter().flat_map(|down| LOOK.1.iter().map(move |round| (*down, *round))).filter_map(|(down, round)| {
+            let dir = (out * round.cos() + side * round.sin()) * down.cos() - up * down.sin();
+            let (t, normal, _) = physics.cast(hip, dir, SET_DOWN, me)?;
+            let p = hip + dir * t;
+            (normal.length() > 0.5 && reaches(p)).then_some((p, normal))
+        });
+        seen.next().map(|first| seen.fold(first, |best, x| if x.0.distance(toward) < best.0.distance(toward) { x } else { best }))
     };
-    // (From the hip, so the whole way's clear of anything up to what it
-    // meets; starting in something, it meets nothing.)
-    let mut from = hip;
-    for i in 0..=n {
-        let to = at(i);
-        let way = (to - from).normalize_or_zero();
-        if let Some((t, normal, _)) = physics.cast(from, way, from.distance(to), me) {
-            return (normal.length() > 0.5).then_some((from + way * t, normal));
+    SWING.2.iter().find_map(|share| {
+        let at = |i: usize| {
+            let a = first + (SWING.0 - first) * i as f32 / n as f32;
+            hip + (out * a.cos() - up * a.sin()) * (SET_DOWN * share)
+        };
+        // (From the hip, so the whole way's clear of anything up to what it
+        // meets; starting in something, it meets nothing.)
+        let mut from = hip;
+        for i in 0..=n {
+            let to = at(i);
+            let way = (to - from).normalize_or_zero();
+            if let Some((t, normal, _)) = physics.cast(from, way, from.distance(to), me) {
+                let p = from + way * t;
+                return (normal.length() > 0.5 && reaches(p)).then_some((p, normal));
+            }
+            if !reaches(to) {
+                return None;
+            }
+            from = to;
         }
-        from = to;
-    }
-    None
+        None
+    })
+    .or_else(looked)
 }
 
 /// Which three of the arthropod's legs step together (0 or 1): the front
@@ -5772,7 +5841,8 @@ fn tripod(k: usize) -> usize {
 
 /// The arthropod's legs as it goes: each thigh and shin placed to reach its
 /// foot where it is ([`Vehicle::feet`]: its steps are taken with the
-/// simulation), the knee bent up between; a tread heard as each foot lands.
+/// simulation), the knee bent up between as its joints let it ([`knee`]); a
+/// tread heard as each foot lands.
 /// And the flashes at its turrets' muzzles, while they show.
 fn stride(game: Res<GameState>, mut sfx: ResMut<Sfx>, mut rides: Query<&mut Ride>, mut transforms: Query<&mut Transform>) {
     for mut ride in &mut rides {
@@ -8938,6 +9008,16 @@ const LEGS: [(Vec3, Vec2, Vec2); 3] = [
 const COXA: f32 = 0.18;
 const THIGH: f32 = 1.55;
 const SHIN: f32 = 1.55;
+/// How far round a thigh goes from the way the stub it's hinged on stands
+/// out, at the most (rad: a cone 120° across).
+const HIP_CONE: f32 = FRAC_PI_3;
+/// A knee: how far it folds at the most (rad, the least angle between its
+/// thigh and shin), and how far round it bends from straight up, about the
+/// line from its hip to its foot (rad: never down, nor in under).
+const KNEE: (f32, f32) = (0.6, FRAC_PI_2);
+/// How far round from its stub a foot's set down with its thigh at the
+/// most, where it would rest (rad: inside its cone, with room to turn).
+const SET_CONE: f32 = HIP_CONE - 0.15;
 
 /// The rim of the arthropod's open top, along it (where, how high): its
 /// shell's cut away over it. High over its front, its cowl, and dropping
@@ -9333,23 +9413,100 @@ fn leg(k: usize) -> (Vec3, Vec2, Vec2) {
     (hip * Vec3::new(side, 1.0, 1.0), stand * Vec2::new(side, 1.0), folded * Vec2::new(side, 1.0))
 }
 
-/// Where a leg hinged at `hip` with its foot at `foot` has its knee (both
-/// in its frame, and the knee): bent up (towards `up`), its thigh and shin
-/// as long as they are; with the foot out of its reach, straight out
-/// towards it.
-fn knee(hip: Vec3, foot: Vec3, up: Vec3) -> Vec3 {
-    let d = (foot - hip).length().clamp((SHIN - THIGH).abs() + 1e-3, THIGH + SHIN - 1e-3);
-    let way = (foot - hip).normalize_or(-up);
-    let bend = (up - way * up.dot(way)).normalize_or(way.any_orthonormal_vector());
+/// Which way the stub the arthropod's leg `k` is hinged on stands out (in
+/// its frame): level, out from its middle.
+fn coxa(k: usize) -> Vec3 {
+    (leg(k).0 * Vec3::new(1.0, 0.0, 1.0)).normalize()
+}
+
+/// Where the knee of a leg hinged at `hip` (on a stub standing out along
+/// `out`, `up` its body's up) is with its foot at `foot`, as far as its
+/// joints let it reach there: its thigh no further round from `out` than
+/// [`HIP_CONE`], its knee bent no tighter, and no further round from up,
+/// than [`KNEE`]; as near bent straight up as that lets it. None, if they
+/// don't let it reach there.
+fn bend(hip: Vec3, foot: Vec3, out: Vec3, up: Vec3) -> Option<Vec3> {
+    bent(hip, foot, out, up, HIP_CONE)
+}
+
+/// As [`bend`], its thigh no further round from `out` than `cone`.
+fn bent(hip: Vec3, foot: Vec3, out: Vec3, up: Vec3, cone: f32) -> Option<Vec3> {
+    let d = foot.distance(hip);
+    let closest = (THIGH * THIGH + SHIN * SHIN - 2.0 * THIGH * SHIN * KNEE.0.cos()).sqrt();
+    if d > THIGH + SHIN || d < closest {
+        return None;
+    }
+    let way = (foot - hip) / d;
     let along = (THIGH * THIGH - SHIN * SHIN + d * d) / (2.0 * d);
-    hip + way * along + bend * (THIGH * THIGH - along * along).max(0.0).sqrt()
+    let r = (THIGH * THIGH - along * along).max(0.0).sqrt();
+    // (Round the line from the hip to the foot, the knee goes round a
+    // circle: `e1` bent straight up (up and out over the stub, as it would
+    // be with the foot straight below: with the foot anywhere up or down
+    // straight out from the stub, that's just up), `e2` a quarter round.)
+    let lift = up + out;
+    let e1 = (lift - way * lift.dot(way)).try_normalize().unwrap_or_else(|| way.any_orthonormal_vector());
+    let e2 = way.cross(e1);
+    // Its thigh's in the cone where its share along `out` (as far round as
+    // `a`) is enough: round from `phase`, as far as `w` either way.
+    let (a1, a2) = (r * e1.dot(out), r * e2.dot(out));
+    let (need, amp) = (THIGH * cone.cos() - along * way.dot(out), (a1 * a1 + a2 * a2).sqrt());
+    let a = if need <= -amp {
+        0.0
+    } else if need > amp {
+        return None;
+    } else {
+        let (phase, w) = (a2.atan2(a1), (need / amp).clamp(-1.0, 1.0).acos());
+        if wrap(phase).abs() <= w {
+            0.0
+        } else {
+            [wrap(phase - w), wrap(phase + w)].into_iter().filter(|a| a.abs() <= KNEE.1).min_by(|x, y| x.abs().total_cmp(&y.abs()))?
+        }
+    };
+    Some(hip + way * along + (e1 * a.cos() + e2 * a.sin()) * r)
+}
+
+/// Where a leg hinged at `hip` (on a stub standing out along `out`, `up`
+/// its body's up) with its foot at `foot` has its knee: as its joints let
+/// it reach there ([`bend`]); with the foot out of their reach, reaching
+/// as near it as they let it (as far towards it as it reaches, or its
+/// thigh at the edge of its cone).
+fn knee(hip: Vec3, foot: Vec3, out: Vec3, up: Vec3) -> Vec3 {
+    if let Some(knee) = bend(hip, foot, out, up) {
+        return knee;
+    }
+    let closest = (THIGH * THIGH + SHIN * SHIN - 2.0 * THIGH * SHIN * KNEE.0.cos()).sqrt();
+    let way = (foot - hip).normalize_or(out);
+    let d = foot.distance(hip).clamp(closest + 1e-3, THIGH + SHIN - 1e-3);
+    if let Some(knee) = bend(hip, hip + way * d, out, up) {
+        return knee;
+    }
+    // (Its thigh as near pointing the way it'd bend up towards the foot as
+    // its cone lets it.)
+    let along = (THIGH * THIGH - SHIN * SHIN + d * d) / (2.0 * d);
+    let lift = (up + out - way * (up + out).dot(way)).normalize_or(out);
+    let thigh = (way * along + lift * (THIGH * THIGH - along * along).max(0.0).sqrt()).normalize_or(out);
+    hip + within(thigh, out, HIP_CONE) * THIGH
+}
+
+/// `dir` (a unit), turned towards `axis` (a unit) as far as it must be to be
+/// no further round from it than `most` (rad).
+fn within(dir: Vec3, axis: Vec3, most: f32) -> Vec3 {
+    if dir.angle_between(axis) <= most {
+        return dir;
+    }
+    let side = (dir - axis * dir.dot(axis)).normalize_or(axis.any_orthonormal_vector());
+    axis * most.cos() + side * most.sin()
 }
 
 /// Where the arthropod's leg `k`'s thigh and shin are (each placed where
-/// it's hinged and turned along it), its foot at `foot` (all in its frame).
+/// it's hinged and turned along it), its foot at `foot` (all in its frame):
+/// as its joints let it reach there ([`knee`]); out of their reach, its
+/// shin no further round from its thigh than its knee folds, short of it.
 fn leg_pose(k: usize, foot: Vec3) -> (Transform, Transform) {
     let (hip, ..) = leg(k);
-    let knee = knee(hip, foot, Vec3::Y);
+    let knee = knee(hip, foot, coxa(k), Vec3::Y);
+    let thigh = (knee - hip).normalize_or(coxa(k));
+    let foot = knee + within((foot - knee).normalize_or(thigh), thigh, PI - KNEE.0) * SHIN;
     let (upper, lower) = limbs(hip, knee, foot);
     (Transform::from_translation(hip).with_rotation(upper), Transform::from_translation(knee).with_rotation(lower))
 }
@@ -9473,6 +9630,25 @@ mod tests {
     }
 
     /// A floor 2 km across at 0, and whatever else.
+    /// Whether the arthropod `v`'s foot `k` is where its leg's joints let it
+    /// reach ([`bend`]).
+    fn jointed(v: &Vehicle, k: usize) -> bool {
+        bend(leg(k).0, v.rot.inverse() * (v.feet[k].at - v.pos), coxa(k), Vec3::Y).is_some()
+    }
+
+    /// Whether anything in `world` is where the arthropod `v`'s leg `k` could
+    /// set its foot down, as its joints let it: looking every way from its hip.
+    fn footing(v: &Vehicle, world: &Rig, k: usize) -> bool {
+        let (hip, me) = (v.pos + v.rot * leg(k).0, v.body.unwrap());
+        (0..40).flat_map(|i| (0..20).map(move |j| (i as f32 / 40.0 * TAU, (j as f32 / 19.0 - 0.5) * PI))).any(|(round, up)| {
+            let dir = Vec3::new(up.cos() * round.cos(), up.sin(), up.cos() * round.sin());
+            world.physics.cast(hip, dir, SET_DOWN, me).is_some_and(|(t, n, _)| {
+                let at = v.rot.inverse() * (hip + dir * t - v.pos);
+                n.length() > 0.5 && bend(leg(k).0, at, coxa(k), Vec3::Y).is_some()
+            })
+        })
+    }
+
     fn floor(extra: Vec<[Vec3; 3]>) -> Rig {
         let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
         let (a, b, c, d) = (at(-1000.0, -1000.0), at(1000.0, -1000.0), at(1000.0, 1000.0), at(-1000.0, 1000.0));
@@ -10365,7 +10541,9 @@ mod tests {
         // Walking every way (and turning), low down, as high as it starts and
         // as high as it goes, level and tilted after its driver looking right
         // up or right down: no foot planted is ever further from its hip than
-        // its leg reaches, nor any left hanging. It walks as fast as it's
+        // its leg reaches, nor any left hanging, nor stood on beyond its
+        // joints' reach a moment longer than it takes to step off (a frame).
+        // It walks as fast as it's
         // asked, steadily: the higher it stands, the shorter and quicker its
         // steps. Running (Shift), as high as it goes, its feet can't keep up
         // with it going ahead, and it goes slower, but steadily so.
@@ -10381,6 +10559,7 @@ mod tests {
                     v.stance = stance;
                     walk(&mut v, &mut world, Controls { pitch: look, ..NOTHING }, 2.5, false);
                     let (mut speeds, mut worst, mut hanging, from) = (Vec::new(), 0.0f32, 0, v.pos);
+                    let (mut bent, mut longest) = ([0; 6], 0);
                     for k in 0..240 {
                         world.frame(&mut v, c, true);
                         if k >= 120 {
@@ -10391,13 +10570,15 @@ mod tests {
                                 worst = worst.max(foot.at.distance(v.pos + v.rot * leg(k).0));
                             }
                             hanging += (!foot.planted && foot.step.is_none()) as usize;
+                            bent[k] = if foot.planted && foot.step.is_none() && !jointed(&v, k) { bent[k] + 1 } else { 0 };
+                            longest = longest.max(bent[k]);
                         }
                     }
                     let speed = speeds.iter().sum::<f32>() / speeds.len() as f32;
                     let swing = speeds.iter().map(|s| (s - speed).abs()).fold(0.0, f32::max);
                     let label = format!("stance {stance}, looking {look}, {c:?}");
-                    if worst > THIGH + SHIN - LEG_SPARE.0 + 0.01 || hanging > 0 {
-                        wrong.push(format!("{label}: a foot {worst} m from its hip, {hanging} hanging"));
+                    if worst > THIGH + SHIN - LEG_SPARE.0 + 0.01 || hanging > 0 || longest > 1 {
+                        wrong.push(format!("{label}: a foot {worst} m from its hip, {hanging} hanging, one beyond its joints {longest} frames running"));
                     } else if c.turn != 0.0 {
                         if v.pos.distance(from) > 0.5 {
                             wrong.push(format!("{label}: wandered to {}", v.pos));
@@ -10418,21 +10599,63 @@ mod tests {
     }
 
     #[test]
+    fn the_arthropods_legs_bend_only_as_their_joints_let_them() {
+        // Every leg, its foot anywhere round its hip: where its joints let it
+        // reach, its thigh and shin as long as they are, the thigh no further
+        // round from its stub than its cone, the knee folded no tighter than
+        // it goes and bent up (and out), never down nor in under; as drawn,
+        // reaching anywhere, its thigh never out of its cone nor its knee
+        // folded back further than it goes. And as it lies
+        // folded, and stands at every height, every foot where they let it.
+        let mut reached = 0;
+        for k in 0..6 {
+            let (hip, out) = (leg(k).0, coxa(k));
+            for x in -12..=12 {
+                for y in -12..=6 {
+                    for z in -12..=12 {
+                        let foot = hip + Vec3::new(x as f32, y as f32, z as f32) * 0.25;
+                        let (upper, lower) = leg_pose(k, foot);
+                        let (thigh, shin) = (upper.rotation * Vec3::Z, lower.rotation * Vec3::Z);
+                        let drawn = (thigh.angle_between(out), PI - thigh.angle_between(shin));
+                        assert!(drawn.0 < HIP_CONE + 1e-3 && drawn.1 > KNEE.0 - 1e-3, "leg {k} drawn reaching {foot}: its thigh {} rad round, its knee folded to {} rad", drawn.0, drawn.1);
+                        let Some(knee) = bend(hip, foot, out, Vec3::Y) else { continue };
+                        reached += 1;
+                        let (thigh, shin) = (knee - hip, foot - knee);
+                        let way = (foot - hip).normalize();
+                        let lift = (Vec3::Y + out - way * (Vec3::Y + out).dot(way)).normalize_or_zero();
+                        let off = knee - hip - way * (knee - hip).dot(way);
+                        let side = if off.length() < 1e-3 || lift == Vec3::ZERO { 0.0 } else { off.angle_between(lift) };
+                        assert!((thigh.length() - THIGH).abs() < 1e-3 && (shin.length() - SHIN).abs() < 1e-3, "leg {k} reaching {foot}: {thigh} {shin}");
+                        assert!(thigh.angle_between(out) < HIP_CONE + 1e-3, "leg {k} reaching {foot}: its thigh {} rad round", thigh.angle_between(out));
+                        assert!(PI - thigh.angle_between(shin) > KNEE.0 - 1e-3 && side < KNEE.1 + 1e-3, "leg {k} reaching {foot}: its knee folded to {} rad, {side} round", PI - thigh.angle_between(shin));
+                    }
+                }
+            }
+            let (_, stand, folded) = leg(k);
+            for (rest, low) in [(folded, 0.0), (stand, STANCE.0), (stand, STANCE.1), (stand, STANCE.2)] {
+                assert!(bend(hip, Vec3::new(rest.x, -low, rest.y), out, Vec3::Y).is_some(), "leg {k} resting at {rest} {low} m down");
+            }
+        }
+        assert!(reached > 10_000, "only {reached} places reached");
+    }
+
+    #[test]
     fn the_arthropod_keeps_its_legs_some_length_spare() {
         // As high as it goes, tilted right up or right down after where its
-        // driver looks: held lower, its highest hip as far over the ground as
-        // leaves its legs their spare and no further, every foot down. Level
+        // driver looks: held lower, each hip no further over the ground than
+        // leaves its leg its spare, reaching down as its joints let it (its
+        // stub tilted up or down with it: [`deepest`]), the most stretched
+        // just so; every foot down, where its joints let it reach. Level
         // again, as high as it goes again.
         let mut world = floor(Vec::new());
         let mut v = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY);
         v.stance = STANCE.2;
-        let most = SET_DOWN - LEG_SPARE.3;
         for look in [1.5, -1.5, 0.0] {
             walk(&mut v, &mut world, Controls { pitch: look, ..NOTHING }, 2.5, false);
-            let top = (0..6).map(|k| (v.pos + v.rot * leg(k).0).y).fold(f32::MIN, f32::max);
+            let spare = (0..6).map(|k| deepest((v.rot * coxa(k)).y) - LEG_SPARE.3 - (v.pos + v.rot * leg(k).0).y).fold(f32::MAX, f32::min);
             let level = (v.untilt(v.pos, v.rot).0.y - STANCE.2).abs() < 0.05;
-            assert!(top < most + 0.02 && (if look == 0.0 { level } else { top > most - 0.05 }), "looking {look}: its highest hip {top} m up, not {most}");
-            assert!(v.feet.iter().all(|f| f.planted), "looking {look}: {:?}", v.feet);
+            assert!(spare > -0.02 && (look == 0.0 || spare < 0.05) && (look != 0.0 || level), "looking {look}: {spare} m to spare, at {}", v.pos);
+            assert!((0..6).all(|k| v.feet[k].planted && jointed(&v, k)), "looking {look}: {:?}", v.feet);
         }
     }
 
@@ -10440,10 +10663,13 @@ mod tests {
     fn the_arthropods_feet_find_footing_round_an_edge_and_over_a_wall() {
         // Over the end of a block (5 m high, its end at z = -4) and down its
         // face; and up walls (thin to thick, low and high, their near face at
-        // z = -6), over their tops and down their far sides: no foot's ever
-        // left hanging in the air (those past an edge swing down round it
-        // onto the face beyond, or the top, or the far side), nor planted
-        // further than its leg reaches; and it's round each within 7 s, and
+        // z = -6), over their tops and down their far sides: no foot's left
+        // hanging in the air more than a moment (8 frames) with anything its
+        // joints let it reach to stand on (those past an edge swing down
+        // round it onto the face beyond, or the top, or the far side, or
+        // reach out from the hip for it), nor planted further than its leg
+        // reaches, nor stood on beyond its joints' reach a moment longer than
+        // it takes to step off (a frame); and it's round each within 7 s, and
         // round them all as soon as it was with its feet left hanging there
         // (2030 frames: coming round, it turns over more than it walks, and
         // its feet don't hold it back).
@@ -10458,21 +10684,25 @@ mod tests {
             walk(&mut v, &mut world, NOTHING, 2.0, false);
             let far = if from.y > 0.0 { -6.0 } else { -6.0 - (v.pos.z - from.z).abs() };
             let (mut hanging, mut worst, mut round) = (0, 0.0f32, None);
+            let (mut bent, mut longest, mut hung) = ([0; 6], 0, [0; 6]);
             for k in 0..480 {
                 world.frame(&mut v, AHEAD, true);
                 for (j, foot) in v.feet.iter().enumerate() {
-                    hanging += (!foot.planted && foot.step.is_none()) as usize;
+                    hung[j] = if !foot.planted && foot.step.is_none() && footing(&v, &world, j) { hung[j] + 1 } else { 0 };
+                    hanging = hanging.max(hung[j]);
                     if foot.planted && foot.step.is_none() {
                         worst = worst.max(foot.at.distance(v.pos + v.rot * leg(j).0));
                     }
+                    bent[j] = if foot.planted && foot.step.is_none() && !jointed(&v, j) { bent[j] + 1 } else { 0 };
+                    longest = longest.max(bent[j]);
                 }
                 // (Down off it, past it.)
                 if round.is_none() && v.grounded && v.pos.y < STANCE.1 + 0.2 && v.pos.z < far - 2.0 {
                     round = Some(k);
                 }
             }
-            if hanging > 0 || worst > THIGH + SHIN || round.is_none_or(|k| k > 420) {
-                wrong.push(format!("{name}: {hanging} feet hanging a frame, a foot planted {worst} m from its hip, round it by {round:?}"));
+            if hanging > 8 || worst > THIGH + SHIN || longest > 1 || round.is_none_or(|k| k > 420) {
+                wrong.push(format!("{name}: a foot hanging with footing in reach {hanging} frames running, a foot planted {worst} m from its hip, one beyond its joints {longest} frames running, round it by {round:?}"));
             }
             took += round.unwrap_or(480);
         }
@@ -10551,7 +10781,7 @@ mod tests {
             go(&mut v, &mut world, Controls { pitch: look, ..NOTHING }, 2.0);
             let (at, level) = v.untilt(v.pos, v.rot);
             assert!((nose(&v) - tilt).abs() < 0.01 && (v.pitch - tilt).abs() < 1e-3, "looking {look}: tilted {} ({})", nose(&v), v.pitch);
-            assert!((level * Vec3::Y).y > 0.9999 && (at.y - STANCE.1).abs() < 0.05 && v.vel.length() < 0.05, "looking {look}: at {at} going {}", v.vel);
+            assert!((level * Vec3::Y).y > 0.9999 && at.y < STANCE.1 + 0.05 && at.y > STANCE.1 - 0.1 && v.vel.length() < 0.05, "looking {look}: at {at} going {}", v.vel);
             assert!(middle(&v).distance(was) < 0.1, "looking {look}: its middle at {}, not {was}", middle(&v));
         }
         // Looking down, walking ahead and sideways as fast as it walks, as
