@@ -1,8 +1,9 @@
 //! The gravity gun: for moving things about and putting them where they're
 //! wanted. Right click picks up what's under the crosshair (a cube or
-//! another prop, a vehicle, a creature), from a good way off, and it hangs
-//! in front of the view, following it round (through nothing: walls and
-//! other things stop it, and falling too far behind lets go of it); right
+//! another prop, a vehicle, a creature), from a good way off, and it's
+//! drawn in to hang in front of the view, following it round (through
+//! nothing: walls and other things stop it, and falling too far behind
+//! lets go of it); right
 //! click again puts it down. Held, the wheel brings it nearer or moves it
 //! further off, T with the mouse turns it about, G squares it up to the
 //! view, and X (or the middle button) freezes it where it is (not a
@@ -38,13 +39,17 @@ use crate::{GameState, PlayerSettings};
 /// How far off it reaches, set to no limit (m).
 const UNLIMITED: f32 = 5000.0;
 /// How far in front of the eye something's held, beyond its own size: at
-/// the nearest, and when it's picked up (at most) (m). At the furthest, its
-/// reach.
+/// the nearest, and where it's drawn in to when it's picked up (at most)
+/// (m). At the furthest, its reach.
 const HOLD: (f32, f32) = (1.3, 3.5);
 /// How quickly what's held comes to where it's held (1/s) and turns to how
 /// it's held, and the fastest it's carried (m/s).
 const PULL: f32 = 12.0;
 const CARRY: f32 = 30.0;
+/// Picked up further off than it's held (or sent nearer or further with
+/// the wheel), it's brought there at this share of the fastest it can be
+/// carried, so as not to fall behind and be let go.
+const DRAW: f32 = 0.75;
 /// How fast it throws a light cube, and shoves one (m/s).
 const THROW: f32 = 26.0;
 const SHOVE: f32 = 15.0;
@@ -99,8 +104,10 @@ pub fn weight(species: Species) -> f32 {
 pub struct Grip {
     held: Option<Hold>,
     /// How far in front of the eye it's held, and how it's turned, as seen
-    /// by someone facing the way the holder does.
+    /// by someone facing the way the holder does; and how far it's wanted
+    /// (where it's being drawn to).
     distance: f32,
+    want: f32,
     turn: Quat,
     /// How far what's held is from where it should be (0 to 1).
     strain: f32,
@@ -116,7 +123,7 @@ pub struct Grip {
 
 impl Default for Grip {
     fn default() -> Self {
-        Grip { held: None, distance: HOLD.1, turn: Quat::IDENTITY, strain: 0.0, armed: [false; 3], cooldown: 0.0, turning: false, target: None }
+        Grip { held: None, distance: HOLD.1, want: HOLD.1, turn: Quat::IDENTITY, strain: 0.0, armed: [false; 3], cooldown: 0.0, turning: false, target: None }
     }
 }
 
@@ -166,6 +173,13 @@ impl Power {
     /// `target`, which is itself moving at `follow`.
     pub fn carry(&self, pos: Vec3, target: Vec3, follow: Vec3, mass: f32) -> Vec3 {
         ((target - pos) * PULL).clamp_length_max(CARRY * self.heft(mass)) + follow
+    }
+
+    /// How far off something of `mass` is held after `dt`, brought from
+    /// `distance` to `want` no faster than it can follow.
+    pub fn draw(&self, distance: f32, want: f32, mass: f32, dt: f32) -> f32 {
+        let most = CARRY * self.heft(mass) * DRAW * dt;
+        distance + (want - distance).clamp(-most, most)
     }
 }
 
@@ -295,6 +309,10 @@ pub fn wield(
 
     if let Some(hold) = g.held {
         let Some((handle, size)) = body(hold, &rides) else { return };
+        let mass = match handle {
+            Some(h) => state.physics.world.bodies.get(h).map_or(0.0, |b| b.mass()),
+            None => creatures.get(hold.entity()).map_or(0.0, |(_, c)| weight(c.brain.species)),
+        };
         // Standing on it would be flying.
         let under = player.ground_body.filter(|_| player.grounded).and_then(|k| world.boxes().get(k as usize).copied());
         let underfoot = match hold {
@@ -310,8 +328,9 @@ pub fn wield(
             MouseScrollUnit::Pixel => hands.scroll.delta.y / 40.0,
         };
         // (Further off, the wheel goes further at a time.)
-        let step = 0.5 * (g.distance / 10.0).max(1.0);
-        g.distance = (g.distance + steps * step).clamp(size * 0.87 + HOLD.0, (size + power.reach * 0.6).max(size * 0.87 + HOLD.0));
+        let step = 0.5 * (g.want / 10.0).max(1.0);
+        g.want = (g.want + steps * step).clamp(size * 0.87 + HOLD.0, (size + power.reach * 0.6).max(size * 0.87 + HOLD.0));
+        g.distance = power.draw(g.distance, g.want, mass, dt);
         g.turning = aiming && hands.keys.pressed(KeyCode::KeyT);
         if g.turning {
             let s = settings.sensitivity * 0.004;
@@ -328,7 +347,7 @@ pub fn wield(
             // can't be frozen (that puts it down).
             let Ok((_, mut c)) = creatures.get_mut(hold.entity()) else { return };
             c.brain.knocked |= g.turning;
-            let (pos, mass) = (c.brain.body.pos, weight(c.brain.species));
+            let pos = c.brain.body.pos;
             let behind = pos.distance(target);
             g.strain = (behind / LET_GO).min(1.0);
             let torn = power.lets_go && behind > LET_GO;
@@ -359,7 +378,7 @@ pub fn wield(
             state.physics.freeze(handle, true);
         }
         let Some(body) = state.physics.world.bodies.get_mut(handle) else { return };
-        let (pos, rot, mass) = (body.translation(), *body.rotation(), body.mass());
+        let (pos, rot) = (body.translation(), *body.rotation());
         // (A vehicle's held by its middle.)
         let pos = if matches!(hold, Hold::Vehicle(_)) { body.center_of_mass() } else { pos };
         let behind = pos.distance(target);
@@ -431,13 +450,20 @@ pub fn wield(
                 state.physics.freeze(handle, false);
             }
             let rot = handle.and_then(|h| state.physics.pose(h)).map_or(Quat::IDENTITY, |p| p.1);
+            // Where it is (a vehicle by its middle), to be drawn in from.
+            let pos = match handle.and_then(|h| state.physics.world.bodies.get(h)) {
+                Some(b) if matches!(hold, Hold::Vehicle(_)) => b.center_of_mass(),
+                Some(b) => b.translation(),
+                None => creatures.get(hold.entity()).map_or(eye + dir * near, |(_, c)| c.brain.body.pos),
+            };
             if let Hold::Creature(e) = hold
                 && let Ok((_, mut c)) = creatures.get_mut(e)
             {
                 c.brain.held = true;
             }
             g.held = Some(hold);
-            g.distance = near.clamp(size * 0.87 + HOLD.0, size + HOLD.1);
+            g.want = near.clamp(size * 0.87 + HOLD.0, size + HOLD.1);
+            g.distance = (pos - eye).dot(dir).max(size * 0.87 + HOLD.0);
             g.turn = Quat::from_rotation_y(-player.yaw) * rot;
             sfx.play(Sound::GravityGrab);
             return;
@@ -759,6 +785,38 @@ mod tests {
         carried(&mut physics, cube, Vec3::new(40.0, 5.0, 30.0), Quat::IDENTITY, 0.5);
         let (car, cube) = (physics.pose(body).expect("there").0, physics.pose(cube).expect("there").0);
         assert!(car.x < cube.x - 3.0 && car.x > 21.0 && car.y > 0.5, "the car at {car}, the crate at {cube}");
+    }
+
+    #[test]
+    fn crates_picked_up_far_off_are_drawn_in_not_let_go() {
+        // Picked up from well beyond where they're held, a light crate and a
+        // heavy (slow) stone one come to hand, never falling far enough
+        // behind the hold to be let go of on the way.
+        let (eye, dir, power) = (Vec3::new(0.0, 1.5, 0.0), Vec3::X, Power::default());
+        for (far, stuff, seconds) in [(18.0, Stuff::Crate, 2.0), (60.0, Stuff::Crate, 4.0), (30.0, Stuff::Stone, 8.0)] {
+            let mut physics = Physics::new();
+            physics.set_world(floor().triangles());
+            let body = physics.add(Shape::Box(Vec3::ONE), stuff, Vec3::new(far, 0.5, 0.0), Quat::IDENTITY);
+            let size = Shape::Box(Vec3::ONE).size();
+            // (As the gun picks it up: held where it is, wanted near.)
+            let nearest = size * 0.87 + HOLD.0;
+            let want = (far - 0.5).clamp(nearest, size + HOLD.1);
+            let mut distance = (physics.world.bodies[body].translation() - eye).dot(dir).max(nearest);
+            let mut worst = 0.0f32;
+            for _ in 0..(seconds / DT) as usize {
+                let b = &mut physics.world.bodies[body];
+                let (pos, mass) = (b.translation(), b.mass());
+                distance = power.draw(distance, want, mass, DT);
+                let target = hold_point(&mut floor(), eye, dir, distance, size);
+                worst = worst.max(pos.distance(target));
+                b.set_gravity_scale(0.0, true);
+                b.set_linvel(power.carry(pos, target, Vec3::ZERO, mass), true);
+                physics.step(DT);
+            }
+            let at = physics.pose(body).expect("there").0;
+            assert!(worst < LET_GO * 0.7, "{stuff:?} from {far} m: {worst} m behind");
+            assert!(at.distance(eye + dir * want) < 0.1, "{stuff:?} from {far} m: at {at}");
+        }
     }
 
     #[test]
