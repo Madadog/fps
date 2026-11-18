@@ -9,8 +9,9 @@
 # in MAZE_SHOTS (see tools/common.sh) as NAME.png, NAME_FRAME.png,
 # NAME_CAM_FRAME.png..., clearing that NAME's old ones first. Prints the
 # log's lines for each picture and each frame `log=` asks for (`fields=`
-# picks what they say), the harness's notes, the game's warnings and any
-# panic; then how many pictures were saved. A run is stopped after SECONDS
+# picks what they say), the harness's notes, the game's warnings, the
+# lines of the probes MAZE_PROBE names (see src/probe.rs) and any panic;
+# then how many pictures were saved. A run is stopped after SECONDS
 # (300 unless -t says).
 
 source "$(dirname "$0")/common.sh"
@@ -46,7 +47,7 @@ pictures | xargs -r -d '\n' rm -f
 set +e
 BEVY_ASSET_ROOT=$ROOT MAZE_SCREENSHOT=$SHOTS/$name.png MAZE_PRESET=$preset NO_COLOR=1 timeout "$seconds" "$game" 2>&1 |
     sed -u 's/\x1b\[[0-9;]*m//g' |
-    grep -E --line-buffered ' INFO maze::debug: | (WARN|ERROR) maze|panicked|^thread |^error' |
+    grep -E --line-buffered ' INFO maze::debug: | (WARN|ERROR) maze|panicked|^thread |^error|^\[[a-z0-9_-]+\] ' |
     sed -E "s/^[0-9]{4}-[^ ]+ +//; s/^INFO maze::debug: //; s#$SHOTS/##g"
 status=${PIPESTATUS[0]}
 set -e
