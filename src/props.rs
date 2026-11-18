@@ -40,10 +40,11 @@ use crate::{CurrentWorld, GameState, Level, MazeEntity, MenuTab};
 
 /// A prop whose speed changes by more than this in a frame (m/s) has hit
 /// something hard enough to hear; by more than this, hard enough to hurt it
-/// (so much for each (m/s)² over), if it can break.
+/// (so much for each (m/s)² over), if it can break: a crate thrown by the
+/// gravity gun straight into a wall takes a little over half what it can.
 const THUD: f32 = 4.5;
 const KNOCK_SAFE: f32 = 9.0;
-const KNOCK_HARM: f32 = 3.0;
+const KNOCK_HARM: f32 = 0.15;
 /// How many fragments a broken prop (not a crate) comes apart into: so
 /// many, and so many more for each metre of its size, up to so many.
 const FRAGMENTS: (f32, f32, usize) = (2.0, 5.0, 14);
@@ -917,7 +918,8 @@ mod tests {
     #[test]
     fn thrown_crates_are_hurt_by_what_they_hit_not_by_the_throw() {
         // A crate thrown as the gravity gun throws one (26 m/s) at a block
-        // of steel 3 m off: not hurt leaving the hand; hurt hitting it.
+        // of steel 3 m off: not hurt leaving the hand; hurt hitting it, but
+        // not broken by one throw (nor nearly).
         use bevy::ecs::system::RunSystemOnce;
         let (mut w, made) = yard(&[Stuff::Crate]);
         w.run_system_once(|mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
@@ -935,7 +937,8 @@ mod tests {
         let thrown: f32 = (0..3).map(|_| hurt(&mut w)).sum();
         assert_eq!(thrown, 0.0, "hurt by being thrown");
         let hit: f32 = (0..20).map(|_| hurt(&mut w)).sum();
-        assert!(hit > 0.0, "not hurt hitting the steel");
+        let can = Prop::toughness(Shape::Box(Vec3::ONE), Stuff::Crate);
+        assert!(hit > can * 0.3 && hit < can * 0.8, "hitting the steel: {hit} of {can}");
     }
 
     #[test]
