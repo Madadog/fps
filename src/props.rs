@@ -146,6 +146,18 @@ impl Props {
         }
     }
 
+    /// Set the body `body` going at `vel` by hand (thrown or put down by the
+    /// gravity gun or the hands). A prop's knocks are reckoned from that:
+    /// it's hurt by what it hits, not by being thrown.
+    pub fn set_going(&mut self, body: RigidBodyHandle, vel: Vec3) {
+        if let Some(b) = self.physics.world.bodies.get_mut(body) {
+            b.set_linvel(vel, true);
+        }
+        if let Some(was) = self.speeds.get_mut(&body) {
+            *was = vel;
+        }
+    }
+
     /// Knock box `body` of [`CollisionWorld::boxes`] at `point`.
     pub fn kick(&mut self, body: u32, point: Vec3, impulse: Vec3) {
         self.kicks.push((body, point, impulse));
@@ -900,6 +912,30 @@ mod tests {
         w.resource_mut::<crate::PlayerSettings>().prop_damage = false;
         shoot(&mut w, made[0], 50);
         assert!(w.get_entity(made[0]).is_ok());
+    }
+
+    #[test]
+    fn thrown_crates_are_hurt_by_what_they_hit_not_by_the_throw() {
+        // A crate thrown as the gravity gun throws one (26 m/s) at a block
+        // of steel 3 m off: not hurt leaving the hand; hurt hitting it.
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, made) = yard(&[Stuff::Crate]);
+        w.run_system_once(|mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+            spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::ONE), Stuff::Steel, Vec3::new(3.0, 0.5, 0.0), Quat::IDENTITY);
+        })
+        .unwrap();
+        let body = w.get::<Prop>(made[0]).unwrap().body;
+        let hurt = |w: &mut World| -> f32 {
+            w.run_system_once(simulate).unwrap();
+            let hits = std::mem::take(&mut w.resource_mut::<Props>().hits);
+            hits.iter().filter(|h| h.0 == made[0]).map(|h| h.3).sum()
+        };
+        hurt(&mut w);
+        w.resource_mut::<Props>().set_going(body, Vec3::X * 26.0);
+        let thrown: f32 = (0..3).map(|_| hurt(&mut w)).sum();
+        assert_eq!(thrown, 0.0, "hurt by being thrown");
+        let hit: f32 = (0..20).map(|_| hurt(&mut w)).sum();
+        assert!(hit > 0.0, "not hurt hitting the steel");
     }
 
     #[test]

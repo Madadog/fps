@@ -94,10 +94,12 @@ fn hold_point(world: &mut CollisionWorld, player: &Player, size: f32) -> Vec3 {
 fn let_go(hands: &mut Hands, settings: &mut PlayerSettings, props: &mut Props, bodies: &Query<&Prop>, creatures: &mut Query<(Entity, &mut Creature)>, vel: Vec3) {
     match hands.held.take() {
         Some(Lifted::Prop(e)) => {
-            if let Some(b) = bodies.get(e).ok().and_then(|p| props.physics.world.bodies.get_mut(p.body)) {
+            if let Ok(p) = bodies.get(e)
+                && let Some(b) = props.physics.world.bodies.get_mut(p.body)
+            {
                 b.set_gravity_scale(1.0, true);
-                b.set_linvel(vel, true);
                 b.set_angvel(b.angvel().clamp_length_max(2.0), true);
+                props.set_going(p.body, vel);
             }
         }
         Some(Lifted::Creature(e)) => {

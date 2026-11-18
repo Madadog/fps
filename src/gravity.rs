@@ -277,9 +277,12 @@ pub fn wield(
                 }
             }
             Some(hold) => {
-                if let Some(b) = body(hold, &rides).and_then(|(b, _)| b).and_then(|b| state.physics.world.bodies.get_mut(b)) {
+                if let Some(h) = body(hold, &rides).and_then(|(b, _)| b)
+                    && let Some(b) = state.physics.world.bodies.get_mut(h)
+                {
                     b.set_gravity_scale(1.0, true);
-                    b.set_linvel(b.linvel().clamp_length_max(GENTLE), true);
+                    let vel = b.linvel().clamp_length_max(GENTLE);
+                    state.set_going(h, vel);
                 }
             }
             None => {}
@@ -387,7 +390,7 @@ pub fn wield(
         // Weightless while it's held.
         body.set_gravity_scale(if throw || freeze || grab || torn || underfoot { 1.0 } else { 0.0 }, true);
         if throw {
-            body.set_linvel(dir * (THROW * power.heft(mass)) + player.vel, true);
+            state.set_going(handle, dir * (THROW * power.heft(mass)) + player.vel);
             g.let_go();
             g.cooldown = PERIOD;
             combat.since_shot = 0.0;
@@ -397,8 +400,9 @@ pub fn wield(
             g.let_go();
             sfx.play(Sound::GravityFreeze);
         } else if grab || torn || underfoot {
-            body.set_linvel(body.linvel().clamp_length_max(GENTLE), true);
+            let vel = body.linvel().clamp_length_max(GENTLE);
             body.set_angvel(body.angvel().clamp_length_max(1.0), true);
+            state.set_going(handle, vel);
             g.let_go();
             sfx.play(Sound::GravityDrop);
         } else {
