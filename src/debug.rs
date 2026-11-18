@@ -61,7 +61,10 @@
 //!   ball:4@2:wood; any creature by the start of its name, any of the spawn
 //!   menu's shapes (box, ball, capsule, cylinder, cone, ramp, plank, wheel,
 //!   as big as psize, radius and long say, standing on the floor, made of
-//!   the stuff an extra names, else stuff's); extras: as=NAME (a name for it),
+//!   the stuff an extra names, else stuff's; with the extra `fixed`, a
+//!   shape or a cube's fixed where it's put, as the gravity gun freezes
+//!   one, so it can't be knocked over: pale blue, as frozen ones are, e.g.
+//!   box:9:stone:fixed:as=wall); extras: as=NAME (a name for it),
 //!   ally, none,
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, arthropod, by any start of the
@@ -140,6 +143,15 @@
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
 //!   screenshot frame, or frames a,b,c: one picture each, named file_N.png),
+//!   log (frames to log a line at, `frame N:`, with no picture: each N,
+//!   FROM-TO or FROM-TO/EVERY, comma-separated, e.g. log=230-700/10; with
+//!   it, pictures are taken only where at or wait asks), fields (what the
+//!   log lines say, by these keys, comma-separated, e.g. fields=pos,speed:
+//!   fps pos vel grounded hover dash mode heading turn boom cells tris gen
+//!   stuck health kills deaths weapon ammo clip reloading holding ride
+//!   reload coast balls out creatures spawned driving seat sway speed gear
+//!   revs up near wear burning lamps lid props joins note error frozen free
+//!   glider rope menus physics slowest; a picture's files always; else all),
 //!   novsync (1 = frames as fast as they come; offscreen, what's drawn may
 //!   not be ready in time), menu (1 = keep the menu open), window (1 = a
 //!   window, see above), sound (1 = heard); cam.NAME=FROM>TARGET (up to
@@ -149,14 +161,14 @@
 //!   bystander would: the player's body even in first person, not the
 //!   weapon in front of the eye, nor the HUD; the body's shadow is as with
 //!   no cameras, so in first person there's none). The log line
-//!   `screenshot N:` ends with the files written. (Of a vehicle driven it
-//!   has `lamps`, a letter for each that's on: L its lights, B braking, R
-//!   reversing, < or > an indicator lit just now, D its dashboard, H the
-//!   handbrake's light, W the engine's warning, C the light in its roof,
-//!   A the helicopter's beacons, flashing; `sway`, how far the player's
-//!   thrown over in their seat, forward (below 0) or back and to the left
-//!   (above 0) or right; and near one, `lid`: the bonnet or boot E would
-//!   open, and whether it's open.)
+//!   `screenshot N:` at a picture ends with the files written. (Of a
+//!   vehicle driven it has `lamps`, a letter for each that's on: L its
+//!   lights, B braking, R reversing, < or > an indicator lit just now, D
+//!   its dashboard, H the handbrake's light, W the engine's warning, C the
+//!   light in its roof, A the helicopter's beacons, flashing; `sway`, how
+//!   far the player's thrown over in their seat, forward (below 0) or back
+//!   and to the left (above 0) or right; and near one, `lid`: the bonnet or
+//!   boot E would open, and whether it's open.)
 
 use std::collections::{HashMap, HashSet};
 
@@ -290,13 +302,15 @@ struct Shot {
     /// saved: frames can come faster than they're read back).
     asked: usize,
     saved: usize,
+    /// The frames `log` asks for a line at, in order.
+    logs: Vec<u32>,
 }
 
 impl Shot {
     fn new(run: Run) -> Shot {
         let (face, track) = (faces(run.get("face").unwrap_or("")), tracks(run.get("track").unwrap_or("")));
-        let (named, lost) = (HashMap::new(), HashSet::new());
-        Shot { path: run.path, preset: run.preset, frame: 0, walk_frames: 0, menu: false, view: None, named, lost, face, track, placing: false, asked: 0, saved: 0 }
+        let (named, lost, logs) = (HashMap::new(), HashSet::new(), logged(run.get("log").unwrap_or("")));
+        Shot { path: run.path, preset: run.preset, frame: 0, walk_frames: 0, menu: false, view: None, named, lost, face, track, placing: false, asked: 0, saved: 0, logs }
     }
 
     fn get(&self, key: &str) -> Option<&str> {
@@ -307,11 +321,13 @@ impl Shot {
         self.get(key).and_then(|v| v.parse().ok())
     }
 
-    /// The frames pictures are taken at.
+    /// The frames pictures are taken at (logging, only those `at` or `wait`
+    /// asks for).
     fn frames(&self) -> Vec<u32> {
-        match self.get("at") {
-            Some(at) => at.split(',').filter_map(|f| f.parse().ok()).collect(),
-            None => vec![self.num("wait").unwrap_or(90.0) as u32 + (self.num("walk").unwrap_or(0.0) * 60.0) as u32],
+        match (self.get("at"), self.get("wait"), self.get("log")) {
+            (Some(at), ..) => at.split(',').filter_map(|f| f.parse().ok()).collect(),
+            (None, None, Some(_)) => Vec::new(),
+            _ => vec![self.num("wait").unwrap_or(90.0) as u32 + (self.num("walk").unwrap_or(0.0) * 60.0) as u32],
         }
     }
 
@@ -391,6 +407,32 @@ fn items(list: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// `log=`'s frames, in order: each `N`, `FROM-TO` (every frame of it) or
+/// `FROM-TO/EVERY` (every so many from FROM), comma-separated.
+fn logged(list: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for item in list.split(',') {
+        let (span, every) = item.split_once('/').unwrap_or((item, "1"));
+        let (from, to) = span.split_once('-').unwrap_or((span, span));
+        let (Ok(from), Ok(to), Ok(every)) = (from.parse::<u32>(), to.parse::<u32>(), every.parse::<usize>()) else { continue };
+        out.extend((from..=to).step_by(every.max(1)));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// What of the log line's parts (each a key and its text) `fields` asks
+/// for (keys, comma-separated), in its order, a key that's none of them as
+/// `KEY?`; all of them without it. (The files written, if any, always.)
+fn pick(parts: &[(&str, String)], fields: Option<&str>) -> String {
+    let Some(fields) = fields else { return parts.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join(" ") };
+    let keys: Vec<&str> = fields.split(',').filter(|f| !f.is_empty()).collect();
+    let files = parts.iter().filter(|p| p.0 == "files" && !keys.contains(&"files"));
+    let asked = keys.iter().map(|k| parts.iter().find(|p| p.0 == *k).map_or(format!("{k}?"), |p| p.1.clone()));
+    asked.chain(files.map(|p| p.1.clone())).collect::<Vec<_>>().join(" ")
 }
 
 /// `face=TARGET@FRAME,...`: where to turn the view, and when.
@@ -1386,6 +1428,9 @@ fn shoot(
                 };
                 let mut words = item.split(':').filter(|w| !w.starts_with("as="));
                 let (Some(kind), Some(at)) = (words.next(), words.next()) else { continue };
+                // (A prop fixed where it's put, as the gravity gun freezes one:
+                // it can't be knocked over.)
+                let fixed = item.split(':').any(|w| w == "fixed");
                 let (metres, right) = at.split_once('@').unwrap_or((at, "0"));
                 let (Ok(metres), Ok(right)) = (metres.parse::<f32>(), right.parse::<f32>()) else { continue };
                 let side = Quat::from_rotation_y(player.yaw) * Vec3::X * right;
@@ -1400,6 +1445,9 @@ fn shoot(
                     }
                     let e = props::spawn_crate(&mut commands, cube_assets, &mut meshes, &mut props, pos, Quat::from_rotation_y(player.yaw), size);
                     name(&mut shot, e);
+                    if fixed {
+                        props.fix(e);
+                    }
                     continue;
                 }
                 // The spawn menu's shapes (as big as it says), standing on
@@ -1410,11 +1458,16 @@ fn shoot(
                     let stuff = words.clone().find_map(|w| Stuff::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(w))).unwrap_or(spawn.stuff(what));
                     let (_, half) = shape.form();
                     let up = (0..8).map(|k| (rot * (Vec3::new([-1.0, 1.0][k & 1], [-1.0, 1.0][(k >> 1) & 1], [-1.0, 1.0][k >> 2]) * half)).y).fold(0.0, f32::max);
+                    // (Loose, a little over the floor to drop onto it; fixed,
+                    // right on it.)
                     if player.mode == MoveMode::Walk {
-                        pos.y = ground(pos).unwrap_or(feet) + up + 0.01;
+                        pos.y = ground(pos).unwrap_or(feet) + up + if fixed { 0.0 } else { 0.01 };
                     }
                     let e = props::spawn(&mut commands, cube_assets, &mut meshes, &mut props, shape, stuff, pos, rot);
                     name(&mut shot, e);
+                    if fixed {
+                        props.fix(e);
+                    }
                     continue;
                 }
                 // Vehicles on the floor, side on (facing right, or left if
@@ -1479,88 +1532,83 @@ fn shoot(
         shot.walk_frames -= 1;
     }
     let frames = shot.frames();
-    let last = frames.iter().copied().max().unwrap_or(90);
-    if frames.contains(&shot.frame) {
-        let frame = (frames.len() > 1).then_some(shot.frame);
-        let path = picture_path(&shot.path, None, frame);
-        let theirs: Vec<(String, Handle<Image>)> = onlookers.iter().map(|o| (picture_path(&shot.path, Some(&o.name), frame), o.image.clone())).collect();
-        let files: Vec<&str> = std::iter::once(path.as_str()).chain(theirs.iter().map(|t| t.0.as_str())).collect();
+    let last = frames.iter().chain(&shot.logs).copied().max().unwrap_or(90);
+    // (A line in the log at each picture, and at each frame `log` asks for.)
+    let pictured = frames.contains(&shot.frame);
+    let frame = (frames.len() > 1).then_some(shot.frame);
+    let path = picture_path(&shot.path, None, frame);
+    let theirs: Vec<(String, Handle<Image>)> = onlookers.iter().filter(|_| pictured).map(|o| (picture_path(&shot.path, Some(&o.name), frame), o.image.clone())).collect();
+    if pictured || shot.logs.binary_search(&shot.frame).is_ok() {
         let fps = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let (cells, tris, ms) = current.as_ref().map_or((0, 0, 0.0), |c| (c.cell_count(), c.triangles, c.generation_ms));
         // How wide the spawn menu and the menu are (points), as last shown.
         let mut width = |id: &str| egui.ctx_mut().ok().and_then(|ctx| ctx.memory(|m| m.area_rect(bevy_egui::egui::Id::new(id)))).map(|r| r.width());
         let menus = (width(crate::ui::SPAWN_MENU), width(crate::ui::MENU));
         let awake = props.physics.awake();
-        info!(
-            "screenshot {}: fps {fps:.0} pos {:.2?} vel {:.2?} grounded {} hover {:.2?} dash {:.2} mode {:?} heading {:.0}° \
-             turn {:.1} boom {:.2} cells {cells} tris {tris} gen {ms:.0} ms stuck {:.1} health {:.0} kills {} deaths {} \
-             weapon {:?} ammo {:?} clip {:?} reloading {:.2?} holding {} ride {:?} reload {:.2} coast {} balls {} out {} \
-             creatures {:?} spawned {:?} \
-             driving {:?} seat {:?} sway {:.2?} {:.1} m/s gear {} revs {:.2} {:.1} m up near {:?} vehicle health {:.2} burning {} lamps {:?} lid {:?} \
-             props {} joins {} \
-             note {:?} error {:?} \
-             frozen {} free {:.2?} glider {:.2?} rope {:.2?} menus {:.1?} \
-             physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}) \
-             slowest {:.2} files {:?}",
-            shot.frame,
-            player.pos,
-            player.vel,
-            player.grounded,
-            player.hover,
-            player.dash,
-            player.mode,
-            player.heading.to_degrees(),
-            player.turn,
-            player.boom,
-            player.stuck_time,
-            combat.health,
-            combat.kills,
-            combat.deaths,
-            settings.weapon,
-            arsenal.ammo,
-            arsenal.loaded(settings.weapon),
-            arsenal.reloading,
-            grip.holding(),
-            player.sling.as_ref().map(|s| (s.s, s.speed)),
-            quiver.reload,
-            player.coast,
-            energy.reserve.balls,
-            energy.reserve.out,
-            census(&creatures),
-            spawn.counts,
-            driving.kind,
-            driving.place,
-            player.seat.map(|s| s.sway),
-            driving.speed,
-            driving.gear,
-            driving.rev,
-            driving.height,
-            driving.near,
-            driving.health,
-            driving.burning,
-            driving.signals.letters(),
-            driving.lid,
-            props.count(),
-            props.joins.len(),
-            spawn.note.as_ref().map(|n| n.0.as_str()),
-            game.error,
-            game.frozen,
-            player.free.map(|f| f.pos),
-            player.glider.map(|g| (g.airspeed, g.bank, g.attack)),
-            player.rope.map(|r| (r.length, r.taut)),
-            menus,
-            awake.0,
-            awake.1,
-            readout.average.total,
-            readout.average.rapier,
-            readout.average.broad,
-            readout.average.narrow,
-            readout.average.solver,
-            readout.average.ccd,
-            readout.average.islands,
-            readout.slowest,
-            files,
-        );
+        let spawned: Vec<String> = spawn.counts.iter().zip(Spawnable::ALL).filter(|(n, _)| **n > 0).map(|(n, s)| format!("{} {n}", s.name())).collect();
+        let a = &readout.average;
+        // (Each by the key `fields` picks it by.)
+        let mut parts = vec![
+            ("fps", format!("fps {fps:.0}")),
+            ("pos", format!("pos {:.2?}", player.pos)),
+            ("vel", format!("vel {:.2?}", player.vel)),
+            ("grounded", format!("grounded {}", player.grounded)),
+            ("hover", format!("hover {:.2?}", player.hover)),
+            ("dash", format!("dash {:.2}", player.dash)),
+            ("mode", format!("mode {:?}", player.mode)),
+            ("heading", format!("heading {:.0}°", player.heading.to_degrees())),
+            ("turn", format!("turn {:.1}", player.turn)),
+            ("boom", format!("boom {:.2}", player.boom)),
+            ("cells", format!("cells {cells}")),
+            ("tris", format!("tris {tris}")),
+            ("gen", format!("gen {ms:.0} ms")),
+            ("stuck", format!("stuck {:.1}", player.stuck_time)),
+            ("health", format!("health {:.0}", combat.health)),
+            ("kills", format!("kills {}", combat.kills)),
+            ("deaths", format!("deaths {}", combat.deaths)),
+            ("weapon", format!("weapon {:?}", settings.weapon)),
+            ("ammo", format!("ammo {:?}", arsenal.ammo)),
+            ("clip", format!("clip {:?}", arsenal.loaded(settings.weapon))),
+            ("reloading", format!("reloading {:.2?}", arsenal.reloading)),
+            ("holding", format!("holding {}", grip.holding())),
+            ("ride", format!("ride {:?}", player.sling.as_ref().map(|s| (s.s, s.speed)))),
+            ("reload", format!("reload {:.2}", quiver.reload)),
+            ("coast", format!("coast {}", player.coast)),
+            ("balls", format!("balls {}", energy.reserve.balls)),
+            ("out", format!("out {}", energy.reserve.out)),
+            ("creatures", format!("creatures {:?}", census(&creatures))),
+            ("spawned", format!("spawned [{}]", spawned.join(", "))),
+            ("driving", format!("driving {:?}", driving.kind)),
+            ("seat", format!("seat {:?}", driving.place)),
+            ("sway", format!("sway {:.2?}", player.seat.map(|s| s.sway))),
+            ("speed", format!("{:.1} m/s", driving.speed)),
+            ("gear", format!("gear {}", driving.gear)),
+            ("revs", format!("revs {:.2}", driving.rev)),
+            ("up", format!("{:.1} m up", driving.height)),
+            ("near", format!("near {:?}", driving.near)),
+            ("wear", format!("vehicle health {:.2}", driving.health)),
+            ("burning", format!("burning {}", driving.burning)),
+            ("lamps", format!("lamps {:?}", driving.signals.letters())),
+            ("lid", format!("lid {:?}", driving.lid)),
+            ("props", format!("props {}", props.count())),
+            ("joins", format!("joins {}", props.joins.len())),
+            ("note", format!("note {:?}", spawn.note.as_ref().map(|n| n.0.as_str()))),
+            ("error", format!("error {:?}", game.error)),
+            ("frozen", format!("frozen {}", game.frozen)),
+            ("free", format!("free {:.2?}", player.free.map(|f| f.pos))),
+            ("glider", format!("glider {:.2?}", player.glider.map(|g| (g.airspeed, g.bank, g.attack)))),
+            ("rope", format!("rope {:.2?}", player.rope.map(|r| (r.length, r.taut)))),
+            ("menus", format!("menus {menus:.1?}")),
+            ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands)),
+            ("slowest", format!("slowest {:.2}", readout.slowest)),
+        ];
+        if pictured {
+            let files: Vec<&str> = std::iter::once(path.as_str()).chain(theirs.iter().map(|t| t.0.as_str())).collect();
+            parts.push(("files", format!("files {files:?}")));
+        }
+        info!("{} {}: {}", if pictured { "screenshot" } else { "frame" }, shot.frame, pick(&parts, shot.get("fields")));
+    }
+    if pictured {
         let main = match &shot.view {
             Some(view) => Screenshot::image(view.clone()),
             None => Screenshot::primary_window(),
@@ -1670,6 +1718,36 @@ mod tests {
         // No more than so many.
         let many = parse_preset(&(0..9).map(|k| format!("cam.c{k}=0,0,{k}>goal")).collect::<Vec<_>>().join(" "));
         assert_eq!(cameras(&many).len(), CAMERAS);
+    }
+
+    #[test]
+    fn logged_frames_are_read() {
+        assert_eq!(logged("300,100"), vec![100, 300]);
+        assert_eq!(logged("10-13"), vec![10, 11, 12, 13]);
+        assert_eq!(logged("230-260/10,245,240"), vec![230, 240, 245, 250, 260]);
+        // (What doesn't read is left out; every 0th is every one.)
+        assert_eq!(logged("x,5-a,7-8/0,"), vec![7, 8]);
+        assert_eq!(logged(""), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn fields_pick_parts_of_the_log_line() {
+        let parts = [("pos", "pos (1, 2, 3)".to_string()), ("speed", "4.0 m/s".to_string()), ("files", "files [x.png]".to_string())];
+        assert_eq!(pick(&parts, None), "pos (1, 2, 3) 4.0 m/s files [x.png]");
+        assert_eq!(pick(&parts, Some("speed,pos")), "4.0 m/s pos (1, 2, 3) files [x.png]");
+        assert_eq!(pick(&parts, Some("speed,nope")), "4.0 m/s nope? files [x.png]");
+        assert_eq!(pick(&parts, Some("files,speed")), "files [x.png] 4.0 m/s");
+        assert_eq!(pick(&parts[..2], Some("pos")), "pos (1, 2, 3)");
+    }
+
+    #[test]
+    fn logging_takes_pictures_only_where_asked() {
+        let shot = |preset: &str| Shot::new(Run { path: "x.png".into(), preset: parse_preset(preset) });
+        assert_eq!(shot("").frames(), vec![90]);
+        assert_eq!(shot("log=100-120/10").frames(), Vec::<u32>::new());
+        assert_eq!(shot("log=100-120/10 wait=50").frames(), vec![50]);
+        assert_eq!(shot("log=100 at=60,200").frames(), vec![60, 200]);
+        assert_eq!(shot("log=100-120/10").logs, vec![100, 110, 120]);
     }
 
     #[test]

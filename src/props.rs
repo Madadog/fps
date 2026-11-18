@@ -138,6 +138,14 @@ impl Props {
         self.order.len()
     }
 
+    /// Fix the prop `entity` where it is, as the gravity gun freezes one
+    /// (for a scripted run's walls: see [`crate::debug`]).
+    pub fn fix(&mut self, entity: Entity) {
+        if let Some(body) = self.owner.iter().find_map(|(b, e)| (*e == entity).then_some(*b)) {
+            self.physics.freeze(body, true);
+        }
+    }
+
     /// Knock box `body` of [`CollisionWorld::boxes`] at `point`.
     pub fn kick(&mut self, body: u32, point: Vec3, impulse: Vec3) {
         self.kicks.push((body, point, impulse));
@@ -973,6 +981,21 @@ mod tests {
         let props = w.resource::<Props>();
         assert_eq!((props.joins.len(), props.physics.world.impulse_joints.len(), props.owner.len()), (0, 0, 2));
         assert!(w.get_entity(made[0]).is_ok() && w.get_entity(made[2]).is_ok());
+    }
+
+    #[test]
+    fn a_fixed_prop_stays_where_it_was_put() {
+        // Two over nothing, the first fixed: it stays, the other falls.
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, made) = yard(&[Stuff::Stone, Stuff::Stone]);
+        w.resource_mut::<Props>().fix(made[0]);
+        for _ in 0..30 {
+            w.run_system_once(simulate).unwrap();
+        }
+        let props = w.resource::<Props>();
+        let y = |e: Entity| props.owner.iter().find(|(_, o)| **o == e).and_then(|(b, _)| props.physics.solid(*b, Shape::Box(Vec3::ONE))).map(|s| s.pos.y);
+        assert_eq!(y(made[0]), Some(0.5));
+        assert!(y(made[1]).is_none_or(|y| y < 0.0), "{:?}", y(made[1]));
     }
 
     #[test]

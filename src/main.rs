@@ -31,6 +31,7 @@ mod player;
 mod player_sprite;
 mod possess;
 mod preview;
+mod probe;
 mod procedural;
 mod prop_looks;
 mod props;

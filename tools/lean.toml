@@ -1,0 +1,12 @@
+# Less debug information than a usual dev build, for builds that only run
+# the tests and the harness: much smaller, and a little quicker to link.
+#   cargo test --config tools/lean.toml ...
+#   MAZE_CARGO_CONFIG=tools/lean.toml tools/shot.sh ...
+# (Switching between this and a plain build rebuilds everything, so keep
+# each to its own CARGO_TARGET_DIR.)
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

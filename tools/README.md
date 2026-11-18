@@ -1,0 +1,31 @@
+# Tools for checking work
+
+Each script's usage is the comment at its top (run it with no arguments to
+see it).
+
+- `shot.sh NAME "PRESET"`: builds the game and runs the scripted-screenshot
+  harness (keys at the top of `src/debug.rs`), printing its log lines.
+- `compare.sh [-r REV] [-k CAM] [-c CROP] NAME "PRESET"`: the same preset on
+  the game as of a commit and as it is now, tiled into one picture.
+- `tile.py OUT COLUMNS CROP PICTURE...`: pictures cropped alike and tiled.
+- `mutate.sh FILE OLD NEW -- TEST ARGS`: checks the tests catch a change,
+  made in a copy of the tree (never the working tree).
+- `lean.toml`: cargo settings for smaller builds (`--config tools/lean.toml`).
+
+The scripts take these from the environment:
+
+- `CARGO_TARGET_DIR`: where cargo builds (else `target`). Pictures go in its
+  `shots` unless `MAZE_SHOTS` says where.
+- `MAZE_CARGO_CONFIG`: a file of cargo settings every build is given, such as
+  `tools/lean.toml`.
+
+In the game's code, `crate::probe!("tag", "...")` prints a line when
+`MAZE_PROBE` names its tag (see `src/probe.rs`).
+
+**Building another copy of the source into the same target is a trap.** Cargo
+hashes this package's builds the same wherever its source is, and judges them
+fresh by file times. So after a build from another tree, `cargo build` here
+says it's fresh and leaves the other tree's game in place. `compare.sh` and
+`mutate.sh` avoid this by giving their trees' builds a setting of their own
+(see `apart` in `common.sh`). Do the same for any build from a worktree or
+copy, or `cargo clean -p maze` after one.
