@@ -292,6 +292,10 @@ pub struct Seat {
     /// (below 0) or back, and over to the left (above 0) or right, about the
     /// hips (radians).
     pub sway: Vec2,
+    /// How far it's tilted its front up (below 0, down) after where its
+    /// driver looks (the arthropod: [`crate::vehicles::Vehicle::pitch`]);
+    /// the view's held as it would be untilted.
+    pub tilt: f32,
 }
 
 #[derive(Resource, Default)]
@@ -401,12 +405,15 @@ impl Player {
     /// Which way the view looks: `yaw` and `pitch`, and in first person in
     /// a vehicle, tipped and rolled as the vehicle is (the yaw being turned
     /// with its heading already: [`crate::vehicles`]), so the view's fixed
-    /// in the cab; in one that holds the view in its frame
-    /// ([`Seat::framed`]), in third person too.
+    /// in the cab (the arthropod's as it would be untilted: [`Seat::tilt`]);
+    /// in one that holds the view in its frame ([`Seat::framed`]), in third
+    /// person too.
     pub fn look_rotation(&self) -> Quat {
         let look = Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0);
         match self.seat {
-            Some(seat) if (!self.third_person || seat.framed) && !self.puppet => seat.rot * Quat::from_rotation_y(-self.heading) * look,
+            Some(seat) if (!self.third_person || seat.framed) && !self.puppet => {
+                seat.rot * Quat::from_rotation_x(-seat.tilt) * Quat::from_rotation_y(-self.heading) * look
+            }
             _ => look,
         }
     }

@@ -70,16 +70,18 @@
 //! it and hold it up off that, as high as Space and C ask, on a wall or a
 //! ceiling as on a floor: walking into a wall it climbs onto it, and over
 //! an edge with nothing in reach beyond, down the far side. It always faces
-//! where its driver looks (W/S walk it ahead and back, A/D sideways), and
-//! the view's held in its frame, third person too ([`player::Seat::framed`]):
-//! on a wall, the wall's the floor. Its two turrets aim at what's under the
-//! crosshair and left click fires them by turns ([`gunnery`]); whatever's in
-//! hand is put away while someone's in it. Empty, its legs fold and it lies
-//! on its belly (letting go of any wall), and it's got into so; to get out,
-//! it lets itself down first. Its legs step three at a time
-//! ([`Vehicle::tread`]), each planted until it's too far from where it would
-//! stand, and it goes no faster than lets them keep up without reaching
-//! further than they can: high up, where they reach less far, it's slower.
+//! where its driver looks (W/S walk it ahead and back, A/D sideways),
+//! tilting its front up or down after them too, and the view's held in its
+//! frame (as it would stand untilted), third person too
+//! ([`player::Seat::framed`]): on a wall, the wall's the floor. Its two
+//! turrets aim at what's under the crosshair and left click fires them by
+//! turns ([`gunnery`]); whatever's in hand is put away while someone's in
+//! it. Empty, its legs fold and it lies on its belly (letting go of any
+//! wall), and it's got into so; to get out, it lets itself down first. Its
+//! legs step three at a time ([`Vehicle::tread`]), each planted until it's
+//! too far from where it would stand, and it goes no faster than lets them
+//! keep up without reaching further than they can: high up, where they
+//! reach less far, it's slower.
 //!
 //! Walkers drive them too, if the settings say so
 //! ([`crate::enemies::EnemySettings::drive`]): one that means to get into
@@ -189,7 +191,7 @@
 //! legs; one in a hundred is as it was first drawn (teal, a lime belly,
 //! lavender inside, pink legs and brass turrets).
 
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_6, PI, TAU};
 
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
@@ -768,6 +770,16 @@ const HOLD_UP: (f32, f32, f32) = (7.0, 0.85, 25.0);
 /// a surface (1/s) and at the most (rad/s), and in the air back upright.
 const FACE: (f32, f32) = (7.0, 3.5);
 const SETTLE: (f32, f32, f32) = (6.0, 4.0, 2.0);
+/// How far it tilts its front up or down after where its driver looks (of
+/// how far up or down they look), at the most (rad), and how fast it comes
+/// round to that (1/s: of how far it has to go, a second).
+const TILT: (f32, f32, f32) = (0.5, FRAC_PI_6, 5.0);
+/// Walking at something steep (tilted down, its front would run into it as
+/// it comes round onto it), it straightens up first: from this much further
+/// off than it starts to climb onto it (of that far: [`CLIMB_AHEAD`]), till
+/// it's come round onto it (or round an edge) to within so far of it (rad;
+/// within half that, it's wholly tilted again).
+const UPRIGHT: (f32, f32) = (1.0, 0.3);
 /// Where it feels for what's under it, from its middle's height (x, z in
 /// its frame): under its middle and out towards each side and end.
 const FEELERS: [(f32, f32); 5] = [(0.0, 0.0), (-0.8, 0.0), (0.8, 0.0), (0.0, -1.0), (0.0, 1.0)];
@@ -882,9 +894,11 @@ pub struct Controls {
     /// at low speed (the setting; off, they don't: [`Ride::indicate`]).
     pub indicate: bool,
     /// The arthropod: how far round from the way it faces its driver looks
-    /// (rad, left positive), which it turns to; and down on its belly, its
+    /// (rad, left positive), which it turns to, and how far up (below 0,
+    /// down), which it tilts after ([`TILT`]); and down on its belly, its
     /// legs folded (to be got out of).
     pub turn: f32,
+    pub pitch: f32,
     pub kneel: bool,
 }
 
@@ -938,6 +952,12 @@ pub struct Vehicle {
     pub height: f32,
     pub facing: f32,
     pub aim: Vec2,
+    /// The arthropod: how far it's tilted its front up (below 0, down)
+    /// after where its driver looks, about its middle (rad). It stands,
+    /// walks and turns, and its driver's view's held, as it would untilted
+    /// ([`Vehicle::untilt`]). And how fast it was last turned so (rad/s).
+    pub pitch: f32,
+    tilting: f32,
     /// The arthropod's feet (see [`Foot`]), in the order of [`leg`].
     pub feet: [Foot; 6],
     /// How the driver works the cab's controls (for show).
@@ -1140,6 +1160,8 @@ impl Vehicle {
             height: 0.0,
             facing: yaw_of(rot),
             aim: Vec2::ZERO,
+            pitch: 0.0,
+            tilting: 0.0,
             feet: match kind.walks() {
                 true => std::array::from_fn(|k| {
                     let (_, _, folded) = leg(k);
@@ -1434,17 +1456,19 @@ impl Vehicle {
         };
         let [l, r] = grips.map(|g| g - s.hips);
         let [lf, rf] = feet.map(|f| f - s.hips);
-        // (The arthropod holds the view in its frame: its third-person
-        // camera's over it as it lies, on a wall or a ceiling too.)
+        // (The arthropod holds the view in its frame as it would stand
+        // untilted: its third-person camera's over it as it lies, on a wall
+        // or a ceiling too.)
         let walks = self.kind.walks();
-        let over = if walks { rot * Vec3::Y } else { Vec3::Y };
+        let (at, level) = self.untilt(self.pos, self.rot);
+        let pivot = if walks { at + level * Vec3::Y * s.camera.0 } else { self.pos + Vec3::Y * s.camera.0 };
         Seat {
             hips: self.pos + rot * s.hips,
             rot,
             reach: [l, r, lf, rf],
             lean: s.lean,
             eye: self.pos + rot * s.eye,
-            pivot: self.pos + over * s.camera.0,
+            pivot,
             distance: s.camera.1,
             sitting: 1.0,
             turned: 0.0,
@@ -1452,6 +1476,7 @@ impl Vehicle {
             framed: walks,
             armed: walks,
             sway: Vec2::ZERO,
+            tilt: self.pitch,
         }
     }
 
@@ -1576,13 +1601,15 @@ impl Vehicle {
         let Some(b) = self.body.and_then(|b| physics.world.bodies.get(b)) else { return };
         let was = self.rot;
         (self.pos, self.rot, self.vel, self.ang) = (b.translation(), *b.rotation(), b.linvel(), b.angvel());
-        // (Its facing goes round as it's turned about its own up.)
-        let d = was.inverse() * self.rot;
+        // (Its facing goes round as it's turned about its own up: the
+        // arthropod's as it stands, its tilt aside.)
+        let tilt = Quat::from_rotation_x(self.pitch);
+        let d = tilt * was.inverse() * self.rot * tilt.inverse();
         self.facing = wrap(self.facing + 2.0 * d.y.atan2(d.w));
         if let Some(e) = self.expect.take() {
             self.crashed(self.vel - e);
         }
-        self.turning = self.ang.dot(self.rot * Vec3::Y);
+        self.turning = self.ang.dot(self.rot * tilt.inverse() * Vec3::Y);
     }
 
     /// Its speed changed by `dv` more than it would have: if that's the
@@ -1989,13 +2016,16 @@ impl Vehicle {
         others: &mut Vec<(RigidBodyHandle, Vec3, Vec3)>,
     ) {
         let s = self.spec();
-        let (up, fwd, right) = (f.rot * Vec3::Y, f.rot * Vec3::NEG_Z, f.rot * Vec3::X);
         // Unfolding with someone in it (not while it's let down for them to
         // get out); lifted and lowered as asked.
         self.fold = toward(self.fold, (driven && !c.kneel) as u8 as f32, h / FOLDING);
         if driven {
             self.stance = (self.stance + c.lift.clamp(-1.0, 1.0) * LIFTING * h).clamp(STANCE.0, STANCE.2);
         }
+        // (Tilted after where its driver looks, it stands, walks and turns as
+        // it would untilted: in that frame.)
+        let (pos, rot) = self.untilt(f.pos, f.rot);
+        let (up, fwd, right) = (rot * Vec3::Y, rot * Vec3::NEG_Z, rot * Vec3::X);
         let stand = self.stance * self.fold * self.fold * (3.0 - 2.0 * self.fold);
         // What's under it: where, which way it faces, how far under its
         // belly, and whose it is if it moves.
@@ -2003,7 +2033,7 @@ impl Vehicle {
         let reach = middle + self.height.max(stand) + REACH;
         let mut under: Vec<(Vec3, Vec3, f32, Option<RigidBodyHandle>)> = Vec::new();
         for &(x, z) in &FEELERS {
-            let from = f.pos + f.rot * Vec3::new(x, middle, z);
+            let from = pos + rot * Vec3::new(x, middle, z);
             if let Some((t, n, o)) = physics.cast(from, -up, reach, me).filter(|(_, n, _)| n.dot(up) > 0.2) {
                 under.push((from - up * t, n, t - middle, o));
             }
@@ -2031,12 +2061,15 @@ impl Vehicle {
         // something steep, coming round onto it as it nears it; over an
         // edge, round it as far as its middle's past it.
         let mut aim = ground;
+        // And how far it tilts its front up or down after where its driver
+        // looks (as far as its legs are out).
+        let mut tip = if driven { (c.pitch * TILT.0).clamp(-TILT.1, TILT.1) * self.fold } else { 0.0 };
         if held && want.length() > 0.1 {
             let way = want.normalize();
-            let local = f.rot.inverse() * way;
+            let local = rot.inverse() * way;
             let half = s.boxes[0].half;
             let extent = local.x.abs() * half.x + local.z.abs() * half.z;
-            let centre = f.pos + up * middle;
+            let centre = pos + up * middle;
             let ahead = CLIMB_AHEAD.0 + CLIMB_AHEAD.1 * (f.vel - moving).dot(way).max(0.0);
             let steep = physics.cast(centre, way, extent + ahead, me).filter(|(_, n, _)| n.dot(way) < -0.5 && n.dot(ground) < 0.8);
             if let Some((t, n, _)) = steep {
@@ -2050,7 +2083,18 @@ impl Vehicle {
                     }
                 }
             }
+            // (Walking at something steep, it's straightened up by the time
+            // it starts to come round onto it, and stays so till it's round.)
+            let further = ahead * (1.0 + UPRIGHT.0);
+            if let Some((t, ..)) = physics.cast(centre, way, extent + further, me).filter(|(_, n, _)| n.dot(way) < -0.5 && n.dot(ground) < 0.8) {
+                tip *= ((t - extent - ahead) / (further - ahead)).clamp(0.0, 1.0);
+            }
         }
+        if held {
+            tip *= (2.0 - 2.0 * up.angle_between(aim) / UPRIGHT.1).clamp(0.0, 1.0);
+        }
+        let was = self.pitch;
+        self.pitch += (tip - self.pitch) * (1.0 - (-TILT.2 * h).exp());
         if held {
             // Held up off it as high as it's asked (its weight off it, however
             // it lies), walking along it.
@@ -2080,7 +2124,14 @@ impl Vehicle {
         if self.fold > 0.0 {
             let (axis, angle) = Quat::from_rotation_arc(up, if held { aim } else { Vec3::Y }).to_axis_angle();
             let tilt = (axis * angle * if held { SETTLE.0 } else { SETTLE.2 }).clamp_length_max(SETTLE.1);
-            f.ang = f.ang.lerp(tilt + up * yaw * pace, 1.0 - (-15.0 * h).exp());
+            // (Turned as it tilts, exactly: not eased in with the rest, as its
+            // frame would then not be as it stands meanwhile.)
+            let tilting = (self.pitch - was) / h;
+            let ang = f.ang - right * self.tilting;
+            f.ang = ang.lerp(tilt + up * yaw * pace, 1.0 - (-15.0 * h).exp()) + right * tilting;
+            self.tilting = tilting;
+        } else {
+            self.tilting = 0.0;
         }
         // (Its motors, for the sound of them: busier walking and turning.)
         let busy = (want.length() / WALK.0).min(1.5) * 0.5 + (c.turn.abs() * 0.4).min(0.3) + c.lift.abs() * 0.15;
@@ -2100,13 +2151,15 @@ impl Vehicle {
     /// much as keeps each foot that's waiting to step in its leg's reach
     /// till it can.
     fn tread(&mut self, physics: &Physics, me: RigidBodyHandle, f: &Frame, standing: bool, asked: (Vec3, f32), h: f32) -> f32 {
-        let (pos, rot, up) = (f.pos, f.rot, f.rot * Vec3::Y);
+        // (Where it would stand, as it would untilted; its hips as they are.)
+        let (pos, rot) = self.untilt(f.pos, f.rot);
+        let up = rot * Vec3::Y;
         let (middle, height, stance) = (self.spec().boxes[0].at.y, self.height, self.stance);
         let unfolded = self.fold * self.fold * (3.0 - 2.0 * self.fold);
         let going = f.vel - up * f.vel.dot(up);
         let time = GAIT.1 / (1.0 + going.length() / 4.0);
         let reach = THIGH + SHIN - LEG_SPARE.0;
-        let hip = |k: usize| pos + rot * leg(k).0;
+        let hip = |k: usize| f.pos + f.rot * leg(k).0;
         // How the hip of leg `k`'s asked to go: with its walking and its
         // turning about its middle.
         let (want, yaw) = asked;
@@ -2329,9 +2382,21 @@ impl Vehicle {
         Quat::from_rotation_y(self.rot.to_euler(EulerRot::YXZ).0)
     }
 
-    /// Which way it faces, as a yaw (as [`Player::heading`] is).
+    /// Which way it faces, as a yaw (as [`Player::heading`] is): the
+    /// arthropod as it stands, its tilt aside.
     pub fn yaw(&self) -> f32 {
-        yaw_of(self.rot)
+        yaw_of(self.untilt(self.pos, self.rot).1)
+    }
+
+    /// Where the arthropod would be and how it would be turned (`pos` and
+    /// `rot` its body's) untilted, about its middle (of its weight, as it
+    /// turns), from how it's tilted after where its driver looks
+    /// ([`Vehicle::pitch`]): what it stands, walks and turns in, and holds
+    /// its driver's view in.
+    pub fn untilt(&self, pos: Vec3, rot: Quat) -> (Vec3, Quat) {
+        let middle = self.spec().com;
+        let level = rot * Quat::from_rotation_x(-self.pitch);
+        (pos + rot * middle - level * middle, level)
     }
 
     /// Whether someone could stand at `p` (the middle of their body) having
@@ -4279,6 +4344,7 @@ fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, settings: &PlayerSettings) 
         stick: stick(settings),
         indicate: settings.auto_indicators,
         turn: 0.0,
+        pitch: 0.0,
         kneel: false,
     }
 }
@@ -4646,13 +4712,14 @@ fn drive(
         if held && settings.steer_by_camera && !walks {
             c.steer = ride.v.steer_toward(player.yaw);
         }
-        // (The arthropod turns to face where its driver looks; let down on
-        // its belly while they get in or out. Empty, its facing's its yaw:
-        // as it is when someone gets in. A creature driving it turns it as
-        // it means to go.)
+        // (The arthropod turns to face where its driver looks, and tilts up
+        // or down after it; let down on its belly while they get in or out.
+        // Empty, its facing's its yaw: as it is when someone gets in. A
+        // creature driving it turns it as it means to go.)
         if walks {
             if npc.is_none() {
                 c.turn = if held { wrap(player.yaw - ride.v.facing) } else { 0.0 };
+                c.pitch = if held { player.pitch } else { 0.0 };
             }
             c.kneel = (driven && (driving.boarding.is_some() || driving.kneeling)) || npc.is_some_and(|(_, busy)| busy);
             if !driven {
@@ -4769,9 +4836,10 @@ fn ride_along(
     let walks = ride.v.kind.walks();
     // (The arthropod holds the view in its frame, about its facing: the
     // way it faces about its own up, the view not turning with it, as it
-    // turns to face the view. Upright, its facing's its yaw: brought round
-    // to that, the view's kept where it looks.)
-    if walks && player.seat.is_some() && (ride.v.rot * Vec3::Y).y > 0.6 {
+    // turns to face the view; nor tilting with it, as it tilts after it.
+    // Upright, its facing's its yaw: brought round to that, the view's kept
+    // where it looks.)
+    if walks && player.seat.is_some() && (ride.v.untilt(ride.v.pos, ride.v.rot).1 * Vec3::Y).y > 0.6 {
         let drift = wrap(ride.v.yaw() - ride.v.facing);
         if drift != 0.0 {
             ride.v.facing = wrap(ride.v.facing + drift);
@@ -9321,6 +9389,7 @@ mod tests {
         stick: 0.0,
         indicate: false,
         turn: 0.0,
+        pitch: 0.0,
         kneel: false,
     };
     const BRAKE: Controls = Controls { throttle: -1.0, ..AHEAD };
@@ -10263,6 +10332,93 @@ mod tests {
             world.frame(&mut v, NOTHING, false);
         }
         assert!(v.fold == 0.0 && v.pos.y.abs() < 0.03 && v.grounded && v.vel.length() < 0.05, "at {}", v.pos);
+    }
+
+    #[test]
+    fn the_arthropod_tilts_after_where_its_driver_looks() {
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY);
+        let nose = |v: &Vehicle| (v.rot * Vec3::NEG_Z).y.asin();
+        let middle = |v: &Vehicle| v.pos + v.rot * v.spec().com;
+        // (No foot planted any further from its hip than its leg reaches,
+        // all the while.)
+        let mut worst = 0.0f32;
+        let mut go = |v: &mut Vehicle, world: &mut Rig, c: Controls, seconds: f32| {
+            for _ in 0..(seconds / DT).round() as usize {
+                world.frame(v, c, true);
+                for (k, foot) in v.feet.iter().enumerate().filter(|(_, f)| f.planted && f.step.is_none()) {
+                    worst = worst.max(foot.at.distance(v.pos + v.rot * leg(k).0));
+                }
+            }
+        };
+        go(&mut v, &mut world, NOTHING, 2.5);
+        // Its driver looking up a little, a long way, down a long way: it
+        // tilts its front up half as far, as far as it goes at the most,
+        // about its middle, standing as high and as still as it did, level
+        // as it stands. Looking ahead again, it's level again.
+        let was = middle(&v);
+        for (look, tilt) in [(0.4, 0.2), (1.5, TILT.1), (-1.5, -TILT.1), (0.0, 0.0)] {
+            go(&mut v, &mut world, Controls { pitch: look, ..NOTHING }, 2.0);
+            let (at, level) = v.untilt(v.pos, v.rot);
+            assert!((nose(&v) - tilt).abs() < 0.01 && (v.pitch - tilt).abs() < 1e-3, "looking {look}: tilted {} ({})", nose(&v), v.pitch);
+            assert!((level * Vec3::Y).y > 0.9999 && (at.y - STANCE.1).abs() < 0.05 && v.vel.length() < 0.05, "looking {look}: at {at} going {}", v.vel);
+            assert!(middle(&v).distance(was) < 0.1, "looking {look}: its middle at {}, not {was}", middle(&v));
+        }
+        // Looking down, walking ahead and sideways as fast as it walks, as
+        // high; and asked to turn left, coming round to face there, its
+        // facing going round with it, tilted as it is.
+        for (c, speed) in [(AHEAD, WALK.0), (Controls { steer: 1.0, ..NOTHING }, WALK.0 * WALK.2)] {
+            go(&mut v, &mut world, Controls { pitch: -1.0, ..c }, 2.0);
+            let (at, level) = v.untilt(v.pos, v.rot);
+            assert!((v.vel.length() - speed).abs() < 0.1 && (level * Vec3::Y).y > 0.999 && (at.y - STANCE.1).abs() < 0.05, "{c:?}: going {} at {at}", v.vel);
+            assert!((nose(&v) + 0.5).abs() < 0.02, "{c:?}: tilted {}", nose(&v));
+        }
+        // Walking ahead, its driver looking right up and right down by turns:
+        // as fast, as high and as level as it stands all the while (it's
+        // turned as it tilts).
+        go(&mut v, &mut world, AHEAD, 1.0);
+        let (mut slowest, mut level, mut off) = (f32::MAX, 1.0f32, 0.0f32);
+        for k in 0..360 {
+            go(&mut v, &mut world, Controls { pitch: if (k / 30) % 2 == 0 { 1.5 } else { -1.5 }, ..AHEAD }, DT);
+            let (at, rot) = v.untilt(v.pos, v.rot);
+            (slowest, level, off) = (slowest.min(v.vel.length()), level.min((rot * Vec3::Y).y), off.max((at.y - STANCE.1).abs()));
+        }
+        assert!(slowest > WALK.0 - 0.1 && level > 0.998 && off < 0.1, "as slow as {slowest}, up as low as {level}, {off} m off its stance");
+        go(&mut v, &mut world, Controls { pitch: -1.0, ..NOTHING }, 1.0);
+        let (yaw, facing) = (v.yaw(), v.facing);
+        for _ in 0..90 {
+            let turn = wrap(yaw + 1.0 - v.facing);
+            go(&mut v, &mut world, Controls { turn, pitch: -1.0, ..NOTHING }, DT);
+        }
+        assert!((wrap(v.yaw() - yaw) - 1.0).abs() < 0.02 && (wrap(v.facing - facing) - 1.0).abs() < 0.02, "yaw {} facing {}", v.yaw(), v.facing);
+        // Let down to get out of, looking up: folded, level, on its belly.
+        go(&mut v, &mut world, Controls { kneel: true, pitch: 1.0, ..NOTHING }, 1.5);
+        assert!(v.fold == 0.0 && v.pos.y.abs() < 0.03 && nose(&v).abs() < 0.01 && v.pitch.abs() < 0.01, "at {} tilted {} ({})", v.pos, nose(&v), v.pitch);
+        assert!(worst < THIGH + SHIN - LEG_SPARE.0 + 0.01, "a foot {worst} m from its hip");
+    }
+
+    #[test]
+    fn the_arthropod_straightens_up_to_climb_onto_something_and_tilts_again_on_it() {
+        // Walking at a wall (its face at z = -14) looking down: straightened
+        // up by the time it starts to come round onto it, and so till it's
+        // nearly round; on it, tilted down (towards it) again, as high off it
+        // as it stood.
+        let mut world = floor(block(Vec3::new(-20.0, 0.0, -18.0), Vec3::new(20.0, 30.0, -14.0)));
+        let mut v = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY);
+        walk(&mut v, &mut world, Controls { pitch: -0.6, ..NOTHING }, 2.0, false);
+        assert!((v.pitch + 0.3).abs() < 1e-3, "tilted {}", v.pitch);
+        let mut most = 0.0f32;
+        for _ in 0..300 {
+            world.frame(&mut v, Controls { pitch: -0.6, ..AHEAD }, true);
+            let up = v.untilt(v.pos, v.rot).1 * Vec3::Y;
+            if up.y < UPRIGHT.1.cos() && up.z < UPRIGHT.1.cos() {
+                most = most.max(v.pitch.abs());
+            }
+        }
+        let (at, level) = v.untilt(v.pos, v.rot);
+        assert!(most < 0.05, "tilted {most} coming round onto it");
+        assert!((level * Vec3::Y).z > 0.999 && v.grounded && (at.z + 14.0 - STANCE.1).abs() < 0.05 && at.y > 5.0, "at {at} up {}", level * Vec3::Y);
+        assert!((v.pitch + 0.3).abs() < 1e-3 && ((v.rot * Vec3::NEG_Z).z + 0.3f32.sin()).abs() < 0.01, "tilted {} ({})", v.pitch, v.rot * Vec3::NEG_Z);
     }
 
     #[test]
@@ -11518,6 +11674,48 @@ mod tests {
             }
         }
         assert!(fired[0] >= 2 && fired[1] >= 2 && fired[0].abs_diff(fired[1]) <= 1, "{fired:?}");
+    }
+
+    #[test]
+    fn the_arthropod_tilts_after_where_its_driver_looks_the_view_staying_where_it_looks() {
+        let (mut w, e) = by_a(Kind::Arthropod, -1.6, 0.3, Vec::new());
+        let controls = |w: &World| w.get::<Ride>(e).unwrap().controls;
+        // Not while they get in.
+        frame(&mut w, &[KeyCode::KeyE]);
+        w.resource_mut::<Player>().pitch = 0.5;
+        frame(&mut w, &[]);
+        assert!(w.resource::<Driving>().boarding.is_some() && controls(&w).pitch == 0.0);
+        until_done(&mut w, &[]);
+        // In, looking up and to its left: it's asked to tilt after that.
+        // Tilted so (about its middle), the view looks just where it did
+        // untilted, in first person as in third (the camera over it as it
+        // stands); the seat, and the eye in first person, tilted with it.
+        let yaw = 0.3;
+        let (level, tilted) = (Quat::from_rotation_y(yaw), Quat::from_rotation_y(yaw) * Quat::from_rotation_x(0.25));
+        let want = Quat::from_euler(EulerRot::YXZ, yaw + 0.4, 0.5, 0.0) * Vec3::NEG_Z;
+        let stood = w.get::<Ride>(e).unwrap().v.pos;
+        for third in [false, true] {
+            {
+                let mut ride = w.get_mut::<Ride>(e).unwrap();
+                (ride.v.pos, ride.v.rot, ride.v.facing, ride.v.pitch) = (stood, level, yaw, 0.0);
+                let mut p = w.resource_mut::<Player>();
+                (p.third_person, p.yaw, p.pitch) = (third, yaw + 0.4, 0.5);
+            }
+            frame(&mut w, &[]);
+            let (before, look) = (w.resource::<Player>().seat.unwrap(), w.resource::<Player>().look_rotation() * Vec3::NEG_Z);
+            assert!(controls(&w).pitch == 0.5 && look.distance(want) < 1e-4, "third {third}: looking {look}, not {want}");
+            {
+                let mut ride = w.get_mut::<Ride>(e).unwrap();
+                let com = ride.v.spec().com;
+                (ride.v.pos, ride.v.rot, ride.v.pitch) = (stood + level * com - tilted * com, tilted, 0.25);
+            }
+            frame(&mut w, &[]);
+            let p = w.resource::<Player>();
+            let (seat, look) = (p.seat.unwrap(), p.look_rotation() * Vec3::NEG_Z);
+            assert!(look.distance(want) < 1e-4 && (p.yaw - yaw - 0.4).abs() < 1e-5, "third {third}: looking {look}, not {want}");
+            assert!(seat.pivot.distance(before.pivot) < 1e-4 && seat.rot.angle_between(tilted) < 1e-4 && seat.tilt == 0.25, "third {third}: {seat:?}");
+            assert!(third || seat.eye.distance(before.eye) > 0.1, "the eye at {}, as it was", seat.eye);
+        }
     }
 
     /// `n` frames of `w`, the keys `held` each one.
