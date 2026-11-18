@@ -37,7 +37,8 @@
 //! of a turn (on the motorcycle, into it, leaning with it), pressed down
 //! into the seat and slumping as it lands and lifted off it as it drops,
 //! hardest in a crash, swinging back and settling after; as far as they
-//! can without letting go of what they hold. The view goes with their head.
+//! can without letting go of what they hold. In first person the view goes
+//! with their head, if the settings say so (else it's held steady).
 //!
 //! Each is a rigid body in the simulation ([`crate::physics`]): its boxes
 //! meet the world, the props and the other vehicles, sliding and tumbling
@@ -4817,8 +4818,13 @@ fn ride_along(
             }
         }
     }
-    // (Thrown about in it as it goes.)
-    let seat = ride.sways.get(k).copied().unwrap_or_default().on(seat);
+    // (Thrown about in it as it goes: the view with the head, if the
+    // settings say so; else held where the seat has it.)
+    let still = seat.eye;
+    let mut seat = ride.sways.get(k).copied().unwrap_or_default().on(seat);
+    if !settings.view_sway {
+        seat.eye = still;
+    }
     p.seat = Some(seat);
     p.pos = seat.eye - Vec3::Y * EYE;
     p.vel = v.vel;
@@ -10814,11 +10820,16 @@ mod tests {
                 frame(w, &[]);
             }
         };
-        // The player at the wheel: forward, the view with their head.
+        // The player at the wheel: forward, the view held steady; with the
+        // setting, going with their head.
         let (mut w, e) = by_a_sedan(-1.5, -0.3, Vec::new());
         frame(&mut w, &[KeyCode::KeyE]);
         until_done(&mut w, &[]);
         assert_eq!(w.resource::<Driving>().vehicle, Some(e));
+        brake(&mut w, e);
+        let (seat, sat) = (w.resource::<Player>().seat.unwrap(), w.get::<Ride>(e).unwrap().v.seat());
+        assert!(seat.sway.x < -0.1 && seat.eye.distance(sat.eye) < 1e-4, "{:?}: eye at {}, not {}", seat.sway, seat.eye, sat.eye);
+        w.resource_mut::<PlayerSettings>().view_sway = true;
         brake(&mut w, e);
         let (seat, sat) = (w.resource::<Player>().seat.unwrap(), w.get::<Ride>(e).unwrap().v.seat());
         assert!(seat.sway.x < -0.1 && seat.eye.z < sat.eye.z - 0.05, "{:?}: eye at {}, not {}", seat.sway, seat.eye, sat.eye);

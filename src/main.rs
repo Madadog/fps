@@ -403,6 +403,10 @@ pub struct PlayerSettings {
     /// Vehicles: their indicators flash by themselves while the steering's
     /// held well over at low speed (off: they don't flash at all).
     pub auto_indicators: bool,
+    /// Vehicles: in first person, the view goes with the head as it's
+    /// thrown about in the seat ([`vehicles::Sway`]; off: it's held where
+    /// the seat has it, the body swaying all the same).
+    pub view_sway: bool,
     /// Vehicles: which seat E gets into, of those free: the nearest, or the
     /// driver's unless the crosshair's on another ([`vehicles::SeatPick`]).
     pub seat_pick: vehicles::SeatPick,
@@ -525,6 +529,7 @@ impl Default for PlayerSettings {
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,
             auto_indicators: false,
+            view_sway: false,
             seat_pick: vehicles::SeatPick::Aimed,
             sticky_wheels: false,
             sticky_strength: 1.0,

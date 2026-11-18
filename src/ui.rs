@@ -1628,6 +1628,10 @@ fn vehicles_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         ui.label("Indicators flash by themselves while turning slowly");
     });
     ui.horizontal(|ui| {
+        switch(ui, &mut p.view_sway);
+        ui.label("In first person, the view sways with the head as you're thrown about in your seat");
+    });
+    ui.horizontal(|ui| {
         ui.label("E gets into");
         ui.selectable_value(&mut p.seat_pick, vehicles::SeatPick::Aimed, "the driver's seat, or the one aimed at");
         ui.selectable_value(&mut p.seat_pick, vehicles::SeatPick::Nearest, "the nearest free seat");
