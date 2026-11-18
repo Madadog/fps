@@ -24,7 +24,14 @@
 //! their heads and legs, sheep put their heads down to graze, pigeons step
 //! along bobbing their heads, bend right down to peck at the ground, and
 //! flap. Winding up a blow, they draw back (arms over the head,
-//! fists raised, rearing up). Shot, they flash; killed by a blow that
+//! fists raised, rearing up). Hit, they flash and flinch from where it
+//! landed: the part it landed on turns away from it about its joint, those
+//! it hangs from less and less (a walker shot in the head throws its head
+//! back, the body after it a little; hit in the shoulder, the body twists
+//! that side away; in the shin, that leg's kicked back), the whole body
+//! rocks on its feet (one that floats is knocked along), all sprung back
+//! over about a third of a second; a centipede's segment hit is knocked
+//! aside, those next to it less. Killed by a blow that
 //! doesn't tear them apart ([`crate::enemies::GIBS`]), they fall limp, a
 //! ragdoll ([`crate::ragdoll`]); else they fly apart:
 //! each part a piece flung off, bouncing off what it hits
@@ -62,7 +69,7 @@ use crate::build::MeshBuf;
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::effects::{self, Debris, Gibs};
-use crate::enemies::{Act, Brain, COLORS, Creature, CreatureSprite, FUSE, SEGMENT, Species};
+use crate::enemies::{Act, Brain, COLORS, Creature, CreatureSprite, FUSE, Flinch, SEGMENT, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::bow::Bow;
@@ -2015,6 +2022,16 @@ pub struct Rig {
     /// Time since it was last posed (s), and whether it ever has been.
     idle: f32,
     posed: bool,
+    /// Flinching from hits.
+    flinch: Flinching,
+}
+
+#[cfg(test)]
+impl Rig {
+    /// Its parts, in the order of its kind's joints.
+    pub(crate) fn parts(&self) -> &[Entity] {
+        &self.parts
+    }
 }
 
 #[derive(Component)]
@@ -2241,7 +2258,8 @@ pub(crate) fn rig_new_creatures(
             .collect();
         let time = rand().abs() * 10.0;
         let (phase, hunt, gaze) = (0.0, 0.0, Quat::IDENTITY);
-        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, torn: false, gaze, held, segments, idle: 0.0, posed: false };
+        let flinch = Flinching::default();
+        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, torn: false, gaze, held, segments, idle: 0.0, posed: false, flinch };
         commands.entity(entity).insert(rig);
     }
 }
@@ -2431,7 +2449,8 @@ fn hold_weapons(
 /// camera's view (`seen` says whether its padded bounds are in it), or far
 /// off and not thinking this frame, it waits, unless something can't: it's
 /// never been posed, it's just been killed (tearing apart takes the pose),
-/// or its hurt flash comes or goes.
+/// or its hurt flash comes or goes. Seen flinching from a hit (or about
+/// to), it's posed every frame till it's over.
 fn needs_pose(b: &Brain, (far, thought): (bool, bool), rig: &Rig, seen: bool) -> bool {
     let flash = match b.species {
         Species::Centipede => rig.segments.iter().zip(&b.segments).any(|(s, seg)| (seg.hurt > 0.0) != s.flashing),
@@ -2440,7 +2459,8 @@ fn needs_pose(b: &Brain, (far, thought): (bool, bool), rig: &Rig, seen: bool) ->
     let dying = !b.alive() && !rig.torn && b.species != Species::Centipede;
     // (Getting up from lying limp, it's eased into from the ragdoll; in a
     // vehicle, it's turned with it.)
-    !rig.posed || dying || flash || b.rising > 0.0 || (seen && (!far || thought || b.body.seat.is_some()))
+    let flinching = !b.flinches.is_empty() || rig.flinch.on();
+    !rig.posed || dying || flash || b.rising > 0.0 || (seen && (!far || thought || flinching || b.body.seat.is_some()))
 }
 
 /// Whether any of a creature's model may be in `frustum`, wherever it's
@@ -2567,10 +2587,11 @@ pub(crate) fn animate_creatures(
             }
         }
     }
-    // (With pictures, no ragdolls: a knock's forgotten.)
+    // (With pictures, no ragdolls: a knock's forgotten; nor flinching.)
     if !game.models {
         for (_, mut c, _) in &mut creatures {
             c.brain.knocked = false;
+            c.brain.flinches.clear();
         }
         return;
     }
@@ -2614,6 +2635,7 @@ pub(crate) fn animate_creatures(
                 b.stop_bombing();
                 b.landed = None;
                 b.hurt = 0.0;
+                rig.flinch = Flinching::default();
                 flash_model(rig, b, &assets, &mut parts, false);
             }
         }
@@ -2621,6 +2643,8 @@ pub(crate) fn animate_creatures(
         // blow landing on it pushes it; hurt, it flashes.
         if b.limp {
             use crate::ragdoll::Owner;
+            // (Its ragdoll's pushed by what hits it instead.)
+            b.flinches.clear();
             if let Some(l) = b.landed.filter(|l| l.age <= dt) {
                 ragdolls.shove(Owner::Creature(entity), l.push, &mut props.physics);
                 b.landed = None;
@@ -2669,13 +2693,19 @@ pub(crate) fn animate_creatures(
         let seen = frustum.as_ref().is_none_or(|f| in_view(f, b));
         rig.idle += dt;
         if !needs_pose(b, (c.far, c.thought), rig, seen) {
+            // (Out of sight, a hit's not flinched from.)
+            c.brain.flinches.clear();
             continue;
         }
+        let hits = std::mem::take(&mut c.brain.flinches);
+        let b = &c.brain;
         let dt = std::mem::take(&mut rig.idle);
         rig.posed = true;
         rig.time += dt;
         rig.hunt += ((b.hunting() as u8 as f32) - rig.hunt) * (1.0 - (-5.0 * dt).exp());
         if b.species == Species::Centipede {
+            take_centipede_hits(&mut rig.flinch, b, &hits);
+            rig.flinch.step(dt);
             centipede_pose(rig, b, dt, &assets, &mut parts);
             continue;
         }
@@ -2687,18 +2717,31 @@ pub(crate) fn animate_creatures(
         let mut pose: Vec<Transform> = joints_of(b.species).iter().map(|(_, at)| Transform::from_translation(*at)).collect();
         let mut root = Transform::default();
         match b.species {
-            Species::Walker => walker_pose(rig, &c, dt, hurt, &mut root, &mut pose),
+            Species::Walker => walker_pose(rig, &c, dt, &mut root, &mut pose),
             Species::Ghost => ghost_pose(rig, b, hurt, &mut root, &mut pose),
             Species::Fly => fly_pose(rig, b, dt, hurt, &mut root, &mut pose),
-            Species::Brute => brute_pose(rig, &c, dt, hurt, &mut root, &mut pose),
+            Species::Brute => brute_pose(rig, &c, dt, &mut root, &mut pose),
             Species::Bomber => bomber_pose(rig, b, dt, hurt, &mut root, &mut pose),
             Species::Spitter => spitter_pose(rig, b, hurt, &mut root, &mut pose),
             Species::Hopper => hopper_pose(rig, b, dt, hurt, &mut root, &mut pose),
             Species::Statue => statue_pose(b, &mut root, &mut pose),
             Species::Turtle => turtle_pose(rig, b, dt, &mut root, &mut pose),
-            Species::Sheep => sheep_pose(rig, b, dt, hurt, &mut root, &mut pose),
+            Species::Sheep => sheep_pose(rig, b, dt, &mut root, &mut pose),
             Species::Pigeon => pigeon_pose(rig, b, dt, &mut root, &mut pose),
             Species::Centipede => {}
+        }
+        // Flinching from hits: those just taken by the parts they landed
+        // on, as it's posed now.
+        // (About its feet, or its middle if it floats.)
+        let pivot = if b.species == Species::Ghost || b.body.mode == MoveMode::Fly { Vec3::ZERO } else { Vec3::NEG_Y * FLOOR };
+        if b.alive() {
+            if !hits.is_empty() {
+                let middle = |part: &Entity| looks.get(*part).ok().and_then(|(_, _, bounds)| bounds).map_or(Vec3::ZERO, |a| a.center.into());
+                let middles: Vec<Vec3> = rig.parts.iter().map(middle).collect();
+                take_hits(&mut rig.flinch, b.species, &hits, (b.body.pos, &root), (joints_of(b.species), &pose, &middles), pivot);
+            }
+            rig.flinch.step(dt);
+            flinched(&rig.flinch, joints_of(b.species), pivot, &mut root, &mut pose);
         }
         if !b.alive() {
             // Killed: torn apart from where it's posed, the model gone.
@@ -2852,10 +2895,10 @@ fn limbs_of(
         .collect()
 }
 
-/// Walking, reaching out when hunting, swinging after a hit, recoiling
-/// when shot; armed, raising the weapon at what it's aiming at. In a
-/// vehicle (getting in or out), as the player's body is in one.
-fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+/// Walking, reaching out when hunting, swinging after a hit; armed,
+/// raising the weapon at what it's aiming at. In a vehicle (getting in or
+/// out), as the player's body is in one.
+fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, root: &mut Transform, pose: &mut [Transform]) {
     use walker::*;
     let b = &c.brain;
     if let Some(seat) = b.body.seat {
@@ -2881,7 +2924,7 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Trans
     let wind = ease_in_out(b.winding()).max(ease_in_out(lift) * (1.0 - throw));
     let swing = swing.max(ease_in_out(throw));
     let t = rig.time;
-    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.35 * hurt);
+    root.rotation = Quat::from_rotation_y(b.body.yaw);
     pose[PELVIS].translation.y += 0.035 * stride * co.abs() - 0.02 * stride;
     pose[PELVIS].rotation = turn(0.0, 0.12 * stride * s, 0.04 * stride * s);
     let lean = 0.35 * wind - 0.3 * swing;
@@ -2959,7 +3002,7 @@ fn fly_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transform, 
 }
 
 /// Floating, bobbing, leaning the way it goes (backing off, back), the tail
-/// swaying; recoiling and swelling when shot.
+/// swaying; swelling when shot.
 fn ghost_pose(rig: &mut Rig, b: &Brain, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
     use ghost::*;
     let t = rig.time;
@@ -2968,7 +3011,7 @@ fn ghost_pose(rig: &mut Rig, b: &Brain, hurt: f32, root: &mut Transform, pose: &
     root.translation.y = 0.06 * (2.2 * t).sin();
     // Winding up: rearing back, swelling.
     let wind = ease_in_out(b.winding());
-    root.rotation = Quat::from_rotation_y(b.body.yaw) * turn(-0.22 * going + 0.35 * hurt + 0.4 * wind, 0.0, 0.05 * (1.3 * t).sin());
+    root.rotation = Quat::from_rotation_y(b.body.yaw) * turn(-0.22 * going + 0.4 * wind, 0.0, 0.05 * (1.3 * t).sin());
     pose[BODY].scale = Vec3::splat(1.0 + 0.2 * hurt + 0.12 * wind);
     // Trailing behind, the faster it goes.
     pose[TAIL].rotation = turn(-0.25 - 0.35 * going + 0.15 * (3.1 * t).sin(), 0.6 * (2.3 * t).sin(), 0.2 * (2.7 * t).cos());
@@ -2987,7 +3030,7 @@ fn pace(b: &Brain) -> f32 {
 
 /// A brute plodding, its fists swinging; stamping and beating the air
 /// before a charge; head down and arms back in one; reeling after a wall.
-fn brute_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+fn brute_pose(rig: &mut Rig, c: &Creature, dt: f32, root: &mut Transform, pose: &mut [Transform]) {
     use brute::*;
     let b = &c.brain;
     let speed = pace(b);
@@ -3004,7 +3047,7 @@ fn brute_pose(rig: &mut Rig, c: &Creature, dt: f32, hurt: f32, root: &mut Transf
         _ => (0.08, 0.0, 0.0, 0.0),
     };
     rig.ease += (lean - rig.ease) * (1.0 - (-10.0 * dt).exp());
-    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.3 * hurt);
+    root.rotation = Quat::from_rotation_y(b.body.yaw);
     pose[BODY].translation.y += 0.04 * stride * (2.0 * rig.phase).cos() - 0.12 * rig.ease.max(0.0);
     pose[BODY].rotation = turn(-rig.ease + 0.25 * wind - 0.2 * swing, 0.12 * stride * s, 0.05 * stride * s + 0.14 * reel * (5.0 * t).sin());
     pose[HEAD].rotation = turn(0.35 * rig.ease.max(0.0) + 0.3 * reel * (7.0 * t).sin(), 0.25 * reel * (4.0 * t).cos(), 0.0);
@@ -3038,7 +3081,7 @@ fn bomber_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transfor
         _ => 0.0,
     };
     let burning = matches!(b.act, Act::Fuse(_)) as u8 as f32;
-    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.3 * hurt);
+    root.rotation = Quat::from_rotation_y(b.body.yaw);
     pose[BODY].translation.y += 0.03 * stride * (2.0 * rig.phase).cos().abs();
     pose[BODY].rotation = turn(-0.12 * stride, 0.0, 0.1 * stride * s);
     pose[BODY].scale = Vec3::splat(1.0 + 0.35 * lit + 0.05 * burning * (45.0 * t).sin() + 0.2 * hurt);
@@ -3076,7 +3119,7 @@ fn hopper_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transfor
     };
     rig.ease += (want - rig.ease) * (1.0 - (-18.0 * dt).exp());
     let (crouch, air) = (rig.ease.max(0.0), (-rig.ease).max(0.0));
-    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.3 * hurt + 0.3 * air);
+    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.3 * air);
     let low = 0.14 * crouch;
     pose[BODY].translation.y -= low;
     pose[BODY].scale = Vec3::new(1.0, 1.0 + 0.04 * (2.0 * t).sin() + 0.2 * hurt, 1.0);
@@ -3141,7 +3184,7 @@ fn turtle_pose(rig: &mut Rig, b: &Brain, dt: f32, root: &mut Transform, pose: &m
 }
 
 /// A sheep walking (or running); stood still, its head down to graze.
-fn sheep_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transform, pose: &mut [Transform]) {
+fn sheep_pose(rig: &mut Rig, b: &Brain, dt: f32, root: &mut Transform, pose: &mut [Transform]) {
     use sheep::*;
     let speed = pace(b);
     rig.phase = (rig.phase + speed * dt * TAU / 0.9) % TAU;
@@ -3149,7 +3192,7 @@ fn sheep_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transform
     let t = rig.time;
     let grazing = (b.pose > 0.5 && speed < 0.2) as u8 as f32;
     rig.ease += (grazing - rig.ease) * (1.0 - (-5.0 * dt).exp());
-    root.rotation = Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(0.25 * hurt);
+    root.rotation = Quat::from_rotation_y(b.body.yaw);
     pose[BODY].translation.y += 0.02 * stride * (2.0 * rig.phase).cos();
     pose[HEAD].rotation = turn(-1.05 * rig.ease + 0.06 * rig.ease * (9.0 * t).sin() + 0.08 * stride * rig.phase.sin(), 0.0, 0.0);
     pose[HEAD].translation.y -= 0.08 * rig.ease;
@@ -3205,7 +3248,7 @@ fn pigeon_pose(rig: &mut Rig, b: &Brain, dt: f32, root: &mut Transform, pose: &m
 
 /// A centipede: each segment where it is, turned along the body, bobbing
 /// as it goes, its legs rippling from the head down; segments flash and
-/// swell when hit.
+/// swell when hit, and flinch.
 #[allow(clippy::type_complexity)]
 fn centipede_pose(
     rig: &mut Rig,
@@ -3257,6 +3300,11 @@ fn centipede_pose(
                 None => facing(ahead),
             };
             tf.scale = Vec3::splat(1.0 + 0.25 * hurt);
+            // Flinching from a hit: shoved aside, turned away.
+            if let (Some(shove), Some(turn)) = (rig.flinch.shoves.get(k), rig.flinch.turns.get(k)) {
+                tf.translation += shove.off.clamp_length_max(FLINCH_MOST.3);
+                tf.rotation = Quat::from_scaled_axis(turn.off.clamp_length_max(FLINCH_MOST.2)) * tf.rotation;
+            }
         }
         for (side, &leg) in s.legs.iter().enumerate() {
             if let Ok((mut tf, _)) = parts.get_mut(leg) {
@@ -3287,6 +3335,215 @@ fn centipede_pose(
         }
         let _ = s.eyes;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Flinching
+
+/// Something sprung back to rest: a turn (as a scaled axis) or a shove,
+/// how far off rest it is and how fast it's going.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Spring {
+    off: Vec3,
+    vel: Vec3,
+}
+
+impl Spring {
+    /// On by `dt`, pulled back at `rate` (rad/s, undamped) and damped by
+    /// `damping` (1: critically): exactly, however long `dt` is. Within a
+    /// millimetre (or milliradian) of rest and all but still, at rest.
+    fn step(&mut self, (rate, damping): (f32, f32), dt: f32) {
+        if *self == Spring::default() || dt <= 0.0 {
+            return;
+        }
+        let (decay, ringing) = (rate * damping, rate * (1.0 - damping * damping).sqrt());
+        let (a, b) = (self.off, (self.vel + self.off * decay) / ringing);
+        let ((s, c), fade) = ((ringing * dt).sin_cos(), (-decay * dt).exp());
+        self.off = (a * c + b * s) * fade;
+        self.vel = ((b * ringing - a * decay) * c - (a * ringing + b * decay) * s) * fade;
+        if self.off.length_squared() < 1e-6 && self.vel.length_squared() < 1e-4 {
+            *self = Spring::default();
+        }
+    }
+}
+
+/// How quickly a flinch springs back (rad/s, undamped) and how damped (1:
+/// critically): a part's (over in about a third of a second, a little past
+/// rest and back), and the whole body's, heavier.
+const PART_SPRING: (f32, f32) = (16.0, 0.55);
+const BODY_SPRING: (f32, f32) = (11.0, 0.6);
+/// A hit taking this share of a creature's health flinches it fully; less,
+/// less (as the square root), and more, more, up to the second times.
+const FLINCH_HARD: (f32, f32) = (0.25, 1.5);
+/// A full flinch: how fast it sets turning a part that gives to it fully
+/// (rad/s), and shoving one that floats (m/s; a centipede's segment, the
+/// second).
+const FLINCH_TURN: f32 = 11.0;
+const FLINCH_SHOVE: (f32, f32) = (1.3, 1.5);
+/// How much less each part turns than the one below it that was hit (the
+/// body, hit in the head).
+const FLINCH_UP: f32 = 0.5;
+/// The most a flinch turns (rad/s) and shoves (m/s) anything, however
+/// many hits come at once; and how far (rad, m).
+const FLINCH_MOST: (f32, f32, f32, f32) = (24.0, 2.5, 0.8, 0.25);
+
+/// How a creature's model flinches from hits ([`Flinch`]): each part
+/// turned about its joint (each of a centipede's segments about its
+/// middle), the whole body rocked about its feet (one that floats, about
+/// its middle), all in the model's frame; and one that floats shoved off
+/// where it is (each of a centipede's segments).
+#[derive(Clone, Debug, Default)]
+struct Flinching {
+    turns: Vec<Spring>,
+    rock: Spring,
+    shoves: Vec<Spring>,
+}
+
+impl Flinching {
+    /// Still flinching from something.
+    fn on(&self) -> bool {
+        self.rock != Spring::default() || self.turns.iter().chain(&self.shoves).any(|s| *s != Spring::default())
+    }
+
+    /// On by `dt`.
+    fn step(&mut self, dt: f32) {
+        for s in &mut self.turns {
+            s.step(PART_SPRING, dt);
+        }
+        for s in self.shoves.iter_mut().chain([&mut self.rock]) {
+            s.step(BODY_SPRING, dt);
+        }
+    }
+
+    /// No faster than [`FLINCH_MOST`], after hits at once.
+    fn hold(&mut self) {
+        for s in self.turns.iter_mut().chain([&mut self.rock]) {
+            s.vel = s.vel.clamp_length_max(FLINCH_MOST.0);
+        }
+        for s in &mut self.shoves {
+            s.vel = s.vel.clamp_length_max(FLINCH_MOST.1);
+        }
+    }
+}
+
+/// How hard a hit taking `share` of a creature's full health makes it
+/// flinch (see [`FLINCH_HARD`]).
+fn hardness(share: f32) -> f32 {
+    (share.max(0.0) / FLINCH_HARD.0).sqrt().min(FLINCH_HARD.1)
+}
+
+/// How far each part of `species` gives to a hit (in the order of its
+/// joints; 0: not of its own, the part it hangs from does), and how far
+/// the whole body does: a walker's head and arms most, its legs less, a
+/// brute hardly, the light ones more, a statue (stone) not at all. A
+/// centipede's are its segments' own.
+fn gives(species: Species) -> (&'static [f32], f32) {
+    match species {
+        Species::Walker => (&[0.0, 1.0, 1.2, 0.0, 1.0, 1.0, 0.7, 0.7, 0.45, 0.45, 0.6, 0.6], 0.12),
+        Species::Fly => (&[0.6, 0.0, 0.9, 0.9], 0.9),
+        Species::Ghost => (&[0.5, 1.0], 0.7),
+        Species::Brute => (&[0.35, 0.9, 0.0, 0.7, 0.7, 0.35, 0.35], 0.15),
+        Species::Bomber => (&[0.6, 1.2, 0.6, 0.6], 0.5),
+        Species::Spitter => (&[0.35, 1.0, 0.0], 0.3),
+        Species::Hopper => (&[0.5, 0.0, 0.4, 0.4, 0.35, 0.35], 0.4),
+        Species::Statue => (&[0.0; 7], 0.0),
+        Species::Turtle => (&[0.3, 1.0, 0.6, 0.6, 0.6, 0.6], 0.25),
+        Species::Sheep => (&[0.35, 1.0, 0.5, 0.5, 0.5, 0.5], 0.35),
+        Species::Pigeon => (&[0.6, 1.0, 0.9, 0.9, 0.4, 0.4], 0.8),
+        Species::Centipede => (&[], 0.0),
+    }
+}
+
+/// Hits (`hits`, in the world) on a model of `species` posed as `pose`
+/// (each part hanging from the one `joints` says, `middles` the middle of
+/// each one's mesh in its own frame) under `root`, its body's middle at
+/// `centre` and its feet at `pivot` (in the model's frame): the part
+/// nearest the line each came along set turning away from it about its
+/// joint, those it hangs from less and less; the whole body set rocking on
+/// `pivot` (the further from it the hit, the more); one that floats
+/// (`pivot` its middle) shoved along the line besides.
+fn take_hits(f: &mut Flinching, species: Species, hits: &[Flinch], (centre, root): (Vec3, &Transform), (joints, pose, middles): (&Joints, &[Transform], &[Vec3]), pivot: Vec3) {
+    let (part_gives, rocks) = gives(species);
+    let floats = pivot == Vec3::ZERO;
+    f.turns.resize(pose.len(), Spring::default());
+    f.shoves.resize(1, Spring::default());
+    let at = globals_by(joints, pose);
+    let mids: Vec<Vec3> = at.iter().zip(middles).map(|(g, m)| g.transform_point(*m)).collect();
+    let back = root.rotation.inverse();
+    for hit in hits {
+        let p = back * (hit.at - centre - root.translation);
+        let Some(d) = (back * hit.dir).try_normalize() else { continue };
+        let hard = hardness(hit.share);
+        // Turned about `joint` (as far as `give`, less if it lands nearer
+        // it than `reach`) the way the hit pushes what's out along the line
+        // from it.
+        let spin = |joint: Vec3, give: f32, reach: f32| {
+            let lever = p - joint;
+            lever.cross(d) / lever.length().max(reach) * (give * hard * FLINCH_TURN)
+        };
+        let off = |m: Vec3| (m - p).reject_from_normalized(d).length_squared();
+        let Some(mut k) = (0..mids.len()).min_by(|&i, &j| off(mids[i]).total_cmp(&off(mids[j]))) else { continue };
+        let mut share = 1.0;
+        loop {
+            let give = part_gives.get(k).copied().unwrap_or(0.0);
+            if give > 0.0 {
+                f.turns[k].vel += spin(at[k].translation, give * share, 0.15);
+                share *= FLINCH_UP;
+            }
+            match joints.get(k).and_then(|j| j.0) {
+                Some(up) => k = up,
+                None => break,
+            }
+        }
+        f.rock.vel += spin(pivot, rocks, species.size() * 0.6);
+        if floats {
+            f.shoves[0].vel += d * (rocks * hard * FLINCH_SHOVE.0);
+        }
+    }
+    f.hold();
+}
+
+/// Hits on a centipede (`hits`, in the world): the segment nearest the
+/// line each came along turned away from it about its middle and shoved
+/// along it, the next ones each way shoved less.
+fn take_centipede_hits(f: &mut Flinching, b: &Brain, hits: &[Flinch]) {
+    let n = b.segments.len();
+    f.turns.resize(n, Spring::default());
+    f.shoves.resize(n, Spring::default());
+    for hit in hits {
+        let Some(d) = hit.dir.try_normalize() else { continue };
+        let off = |k: usize| (b.segments[k].pos - hit.at).reject_from_normalized(d).length_squared();
+        let Some(k) = (0..n).min_by(|&i, &j| off(i).total_cmp(&off(j))) else { continue };
+        let hard = hardness(hit.share);
+        let lever = hit.at - b.segments[k].pos;
+        f.turns[k].vel += lever.cross(d) / lever.length().max(0.15) * (hard * FLINCH_TURN);
+        for (j, s) in f.shoves.iter_mut().enumerate() {
+            let near = [1.0, 0.45, 0.15].get(j.abs_diff(k)).copied().unwrap_or(0.0);
+            s.vel += d * (near * hard * FLINCH_SHOVE.1);
+        }
+    }
+    f.hold();
+}
+
+/// A model posed as `pose` under `root` (each part hanging from the one
+/// `joints` says, its feet at `pivot`) turned and shoved as it's flinching
+/// (`f`): each part about its joint, the whole body about its feet.
+fn flinched(f: &Flinching, joints: &Joints, pivot: Vec3, root: &mut Transform, pose: &mut [Transform]) {
+    if f.turns.iter().any(|s| s.off != Vec3::ZERO) {
+        // (Each turn's in the model's frame: in the frame of the part it
+        // hangs from, as that's posed.)
+        let at = globals_by(joints, pose);
+        for (k, s) in f.turns.iter().enumerate().filter(|(_, s)| s.off != Vec3::ZERO) {
+            let up = joints.get(k).and_then(|j| j.0).map_or(Quat::IDENTITY, |j| at[j].rotation);
+            if let Some(p) = pose.get_mut(k) {
+                p.rotation = Quat::from_scaled_axis(up.inverse() * s.off.clamp_length_max(FLINCH_MOST.2)) * p.rotation;
+            }
+        }
+    }
+    let rock = Quat::from_scaled_axis(f.rock.off.clamp_length_max(FLINCH_MOST.2));
+    let shove = f.shoves.first().map_or(Vec3::ZERO, |s| s.off.clamp_length_max(FLINCH_MOST.3));
+    root.translation += root.rotation * (root.scale * (pivot - rock * pivot + shove));
+    root.rotation *= rock;
 }
 
 // ---------------------------------------------------------------------------
@@ -4576,10 +4833,16 @@ fn part_transforms(pose: &Pose) -> [Transform; walker::COUNT] {
     })
 }
 
-/// Where each part is relative to the model's root.
+/// Where each of a walker's parts is relative to the model's root.
 fn globals(local: &[Transform]) -> Vec<Transform> {
+    globals_by(&WALKER_JOINTS, local)
+}
+
+/// Where each part of a model is relative to its root, each hanging from
+/// the one `joints` says.
+fn globals_by(joints: &Joints, local: &[Transform]) -> Vec<Transform> {
     let mut out: Vec<Transform> = Vec::with_capacity(local.len());
-    for (k, (parent, _)) in WALKER_JOINTS.iter().enumerate() {
+    for (k, (parent, _)) in joints.iter().enumerate().take(local.len()) {
         out.push(parent.map_or(local[k], |p| out[p].mul_transform(local[k])));
     }
     out
@@ -5503,6 +5766,7 @@ mod tests {
             segments: Vec::new(),
             idle: 0.0,
             posed,
+            flinch: Flinching::default(),
         };
         let b = brain(Species::Walker, 0.0, -10.0);
         for (seen, far, thought, posed) in [(true, false, false, true), (true, true, false, false), (true, true, true, true), (false, false, true, false), (false, true, true, false)] {
@@ -5518,6 +5782,137 @@ mod tests {
         killed.hurt = 0.0;
         assert!(needs_pose(&killed, (true, false), &rig(true, false, false), false), "the death frame");
         assert!(!needs_pose(&killed, (true, false), &rig(true, false, true), false));
+    }
+
+    #[test]
+    fn a_flinch_springs_back_the_same_however_it_is_stepped() {
+        let kicked = Spring { off: Vec3::ZERO, vel: Vec3::new(10.0, -4.0, 2.0) };
+        let (mut once, mut often) = (kicked, kicked);
+        once.step(PART_SPRING, 0.2);
+        for _ in 0..12 {
+            often.step(PART_SPRING, 0.2 / 12.0);
+        }
+        assert!(once.off.distance(often.off) < 1e-4 && once.vel.distance(often.vel) < 1e-3, "{once:?} {often:?}");
+        // Out furthest within a tenth of a second, back (a little past and
+        // back again) by a third, and still well within a second.
+        let (mut s, mut furthest, mut when) = (kicked, 0.0, 0.0);
+        for frame in 1..=60 {
+            s.step(PART_SPRING, 1.0 / 60.0);
+            if s.off.length() > furthest {
+                (furthest, when) = (s.off.length(), frame as f32 / 60.0);
+            }
+            if frame == 20 {
+                assert!(s.off.length() < 0.15 * furthest, "{} of {furthest} at a third of a second", s.off.length());
+            }
+        }
+        assert!(when < 0.1 && furthest > 0.2, "{furthest} at {when} s");
+        assert_eq!(s, Spring::default());
+        // Paused, it stays as it is.
+        let mut paused = kicked;
+        paused.step(PART_SPRING, 0.0);
+        assert_eq!(paused, kicked);
+    }
+
+    #[test]
+    fn every_part_of_every_kind_gives_to_a_hit_its_own_way() {
+        for species in Species::ALL.into_iter().filter(|s| *s != Species::Centipede) {
+            assert_eq!(gives(species).0.len(), joints_of(species).len(), "{species:?}");
+        }
+    }
+
+    /// A walker standing straight up facing -z, its arms down: each part
+    /// placed by the one it hangs from, and the middle of its mesh.
+    fn standing_walker() -> (Vec<Transform>, Vec<Vec3>) {
+        let pose = WALKER_JOINTS.iter().map(|(_, at)| Transform::from_translation(*at)).collect();
+        use bevy::camera::primitives::MeshAabb;
+        let middles = walker_meshes(Color::WHITE).iter().map(|m| m.get_aabb().map_or(Vec3::ZERO, |a| a.center.into())).collect();
+        (pose, middles)
+    }
+
+    /// A standing walker `after` seconds after a hit through `part`'s middle
+    /// going `dir`, taking `share` of its health: where its parts are, and
+    /// how it's flinching.
+    fn flinching_walker(part: usize, dir: Vec3, share: f32, after: f32) -> (Vec<Transform>, Flinching) {
+        let (rest, middles) = standing_walker();
+        let at = globals(&rest)[part].transform_point(middles[part]);
+        let (mut f, pivot) = (Flinching::default(), Vec3::NEG_Y * FLOOR);
+        take_hits(&mut f, Species::Walker, &[Flinch { at, dir, share }], (Vec3::ZERO, &Transform::IDENTITY), (&WALKER_JOINTS, &rest, &middles), pivot);
+        f.step(after);
+        let (mut root, mut pose) = (Transform::IDENTITY, rest);
+        flinched(&f, &WALKER_JOINTS, pivot, &mut root, &mut pose);
+        (globals(&pose).into_iter().map(|g| root * g).collect(), f)
+    }
+
+    #[test]
+    fn a_walker_flinches_from_where_it_is_hit() {
+        use walker::*;
+        let rest = globals(&standing_walker().0);
+        // How far a point fixed to `part` (in its frame) has gone from where
+        // it is standing.
+        let moved = |pose: &[Transform], part: usize, at: Vec3| pose[part].transform_point(at) - rest[part].transform_point(at);
+        let (crown, neck) = ((HEAD, Vec3::Y * 0.3), (TORSO, Vec3::Y * 0.44));
+        let shoulders = [(TORSO, Vec3::new(-0.09, 0.38, 0.0)), (TORSO, Vec3::new(0.09, 0.38, 0.0))];
+        let elbows = ARMS.map(|a| (a, Vec3::Y * -0.3));
+        let feet = SHINS.map(|s| (s, Vec3::Y * -0.34));
+        let soon = 0.07;
+        // Shot in the head from in front (it faces -z: the shot goes +z):
+        // its head goes back, its body after it, less; its feet stay. From
+        // behind, forward.
+        let (pose, _) = flinching_walker(HEAD, Vec3::Z, 0.25, soon);
+        let at = |(part, p): (usize, Vec3)| moved(&pose, part, p);
+        assert!(at(crown).z > 0.06 && at(neck).z > 0.01 && at(neck).z < 0.6 * at(crown).z, "crown {} neck {}", at(crown), at(neck));
+        assert!(feet.iter().all(|f| at(*f).length() < 0.01), "feet {} {}", at(feet[0]), at(feet[1]));
+        let (pose, _) = flinching_walker(HEAD, Vec3::NEG_Z, 0.25, soon);
+        assert!(moved(&pose, crown.0, crown.1).z < -0.06);
+        // Harder, further (a harder hit than that, no further still).
+        let (harder, _) = flinching_walker(HEAD, Vec3::Z, 0.6, soon);
+        let (hardest, _) = flinching_walker(HEAD, Vec3::Z, 5.0, soon);
+        let far = |pose: &[Transform]| moved(pose, crown.0, crown.1).z;
+        assert!(far(&harder) > far(&pose).abs() * 1.3 && far(&hardest) < 1.0, "{} {} {}", far(&pose), far(&harder), far(&hardest));
+        // Shot in the left arm from in front: that arm's swung back, and
+        // the body turns that shoulder away; the other arm hardly moves.
+        let (pose, _) = flinching_walker(ARMS[0], Vec3::Z, 0.25, soon);
+        let at = |(part, p): (usize, Vec3)| moved(&pose, part, p);
+        assert!(at(elbows[0]).z > 0.05 && at(elbows[1]).z.abs() < 0.5 * at(elbows[0]).z, "elbows {} {}", at(elbows[0]), at(elbows[1]));
+        assert!(at(shoulders[0]).z > at(shoulders[1]).z + 0.005, "shoulders {} {}", at(shoulders[0]), at(shoulders[1]));
+        // From the left (going +x): that arm's swung out to the right,
+        // into the body.
+        let (pose, _) = flinching_walker(ARMS[0], Vec3::X, 0.25, soon);
+        assert!(moved(&pose, elbows[0].0, elbows[0].1).x > 0.03);
+        // Shot in the right shin from in front: that foot's kicked back;
+        // the other stays put and the head barely moves.
+        let (pose, _) = flinching_walker(SHINS[1], Vec3::Z, 0.25, soon);
+        let at = |(part, p): (usize, Vec3)| moved(&pose, part, p);
+        assert!(at(feet[1]).z > 0.04 && at(feet[0]).length() < 0.01, "feet {} {}", at(feet[0]), at(feet[1]));
+        assert!(at(crown).length() < 0.03, "crown {}", at(crown));
+        // A second on, it stands as it did, done flinching.
+        for (part, dir) in [(HEAD, Vec3::Z), (ARMS[0], Vec3::Z), (SHINS[1], Vec3::Z), (TORSO, Vec3::NEG_X)] {
+            let (pose, f) = flinching_walker(part, dir, 1.0, 1.0);
+            assert!(!f.on() && pose.iter().zip(&rest).all(|(a, b)| a.translation.distance(b.translation) < 1e-4 && a.rotation.angle_between(b.rotation) < 1e-3), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_centipede_flinches_at_the_segment_hit() {
+        let mut rng = crate::maze::Rng::new(4);
+        let mut b = Brain::new(Species::Centipede, Vec3::new(0.0, 0.85, 0.0), 1.0, &mut rng).with_length(9);
+        // Laid out along +z.
+        for (k, s) in b.segments.iter_mut().enumerate() {
+            s.pos = Vec3::new(0.0, SEGMENT, k as f32 * crate::enemies::SPACING);
+        }
+        // Shot from its left through segment 4 (going +x).
+        let at = b.segments[4].pos + Vec3::Y * 0.05;
+        let mut f = Flinching::default();
+        take_centipede_hits(&mut f, &b, &[Flinch { at, dir: Vec3::X, share: 0.3 }]);
+        f.step(0.07);
+        let shoved: Vec<f32> = f.shoves.iter().map(|s| s.off.x).collect();
+        // That segment knocked aside most, those next to it less, those
+        // further not at all; nothing knocked back or forward along it.
+        assert!(shoved[4] > 0.04 && shoved[3] < shoved[4] && shoved[5] < shoved[4] && shoved[3] > 0.01, "{shoved:?}");
+        assert!(shoved[..2].iter().chain(&shoved[7..]).all(|x| *x == 0.0), "{shoved:?}");
+        assert!(f.shoves.iter().all(|s| s.off.z.abs() < 1e-6));
+        // Hit above its middle: rolled away from it (about the way along).
+        assert!(f.turns[4].off.z < -0.02 && f.turns.iter().enumerate().all(|(k, t)| k == 4 || t.off == Vec3::ZERO), "{:?}", f.turns[4]);
     }
 
     fn moving(pace: f32, phase: f32) -> Motion {

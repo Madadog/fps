@@ -142,6 +142,9 @@ pub const SAFE_DROP: f32 = 3.0;
 /// Damage within this long of each other (s) is one blow, for whether it
 /// tears a creature apart or knocks it down.
 pub const BLOW: f32 = 0.15;
+/// The most hits a creature keeps at once to flinch from (a shotgun's
+/// pellets), until its model takes them.
+const FLINCHES: usize = 16;
 /// Killed, it comes apart (rather than falling limp) when the blow was
 /// violent ([`Brain::violent`]) and at least the first share of its full
 /// health, or anything at least the second: blasts, the rail gun, a
@@ -955,6 +958,17 @@ pub struct Segment {
     pub hurt: f32,
 }
 
+/// A hit for a creature's model to flinch from ([`Brain::struck`],
+/// [`Brain::blasted`]): a point on the line it came along, which way it
+/// went, and how hard it was (its damage, as a share of the creature's
+/// full health).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flinch {
+    pub at: Vec3,
+    pub dir: Vec3,
+    pub share: f32,
+}
+
 /// Something that can be hit: the player, or a creature (or one of a
 /// centipede's segments), as a capsule from `a` to `b`, `r` thick.
 #[derive(Clone, Copy, Debug)]
@@ -1163,8 +1177,11 @@ pub struct Brain {
     /// An ally on its way back to the player.
     following: bool,
     cooldown: f32,
-    /// Flinching from a shot.
+    /// Flashing from a hit (s left).
     pub hurt: f32,
+    /// Hits its model has yet to flinch from (taken as it's posed:
+    /// [`crate::models`]).
+    pub flinches: Vec<Flinch>,
     dead: bool,
     /// Time left showing the splat once dead.
     pub dying: f32,
@@ -1324,6 +1341,7 @@ impl Brain {
             following: false,
             cooldown: 0.0,
             hurt: 0.0,
+            flinches: Vec::new(),
             dead: false,
             dying: 0.0,
             rest: rand(rng, 0.0, 1.0),
@@ -1673,13 +1691,32 @@ impl Brain {
             _ => (dv, kick),
         };
         self.landed = Some(Landed { push: Push::At { at, dv }, added, age: 0.0 });
+        self.flinch(at, dir.try_normalize().or(kick.try_normalize()), damage);
     }
 
     /// Caught by a blast at `at` reaching `radius` and throwing at `speed`
-    /// at its middle, which threw it `launch`.
+    /// at its middle, which threw it `launch`. It flinches from the side
+    /// of it nearest the blast, as hard as the blow it's just taken.
     pub fn blasted(&mut self, at: Vec3, radius: f32, speed: f32, launch: Vec3) {
         self.body.launch(launch);
         self.landed = Some(Landed { push: crate::ragdoll::Push::Blast { at, radius, speed }, added: launch, age: 0.0 });
+        let (a, b, r) = self.species.shape(self.body.pos, self.body.mode == MoveMode::Fly);
+        let along = (b - a).dot(at - a) / (b - a).length_squared().max(1e-6);
+        let near = a + (b - a) * along.clamp(0.0, 1.0);
+        let side = near + (at - near).clamp_length_max(r);
+        self.flinch(side, (side - at).try_normalize(), self.recent.0);
+    }
+
+    /// A hit for its model to flinch from: through `at` going `way` (none:
+    /// in at it there from wherever `at` is, or from in front), `damage`
+    /// hard. Not once it's dead.
+    fn flinch(&mut self, at: Vec3, way: Option<Vec3>, damage: f32) {
+        if self.dead || self.flinches.len() >= FLINCHES {
+            return;
+        }
+        let ahead = Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z;
+        let dir = way.or((self.body.pos - at).try_normalize()).unwrap_or(-ahead);
+        self.flinches.push(Flinch { at, dir, share: damage / self.full.max(1.0) });
     }
 
     /// Dead, its model going in `dying` seconds: torn apart or not as the
@@ -4781,7 +4818,9 @@ fn attack(
                 if who == Who::Player {
                     push += shove;
                 }
-                hits.push(((who, 0), damage, by, shove * 3.0, None));
+                // (Coming in level from a little under its eyes.)
+                let from = creatures.get(by).map(|(_, c)| c.brain.eye() - Vec3::Y * 0.2).ok();
+                hits.push(((who, 0), damage, by, shove * 3.0, from.map(|f| (f, shove))));
             }
             Attack::Ram { who, damage, throw } => hits.push(((who, 0), damage, by, throw, None)),
             Attack::Shot { from, dir, damage, weapon } => {
@@ -4877,13 +4916,16 @@ fn attack(
                 if let Ok((_, mut c)) = creatures.get_mut(e) {
                     let b = &mut c.brain;
                     b.wound(part, damage, Who::Creature(by));
-                    // (Where it landed: along the shot nearest its middle,
-                    // or a blow at its middle.)
+                    // (Where it landed: along the shot or the blow nearest
+                    // its middle, no higher or lower than it is, a
+                    // centipede's segments aside; else at its middle.)
                     let middle = b.body.pos;
                     let (at, dir) = match line {
                         Some((from, dir)) => (from + dir * dir.dot(middle - from).max(0.0), dir),
                         None => (middle, throw.normalize_or_zero()),
                     };
+                    let (low, high, r) = b.species.shape(middle, b.body.mode == MoveMode::Fly);
+                    let at = if b.species == Species::Centipede { at } else { at.with_y(at.y.clamp(low.y - r, high.y + r)) };
                     b.struck(at, dir, damage, throw);
                     sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                 }
@@ -7896,6 +7938,51 @@ mod tests {
                 (body.translation(), body.linvel(), body.angvel(), *m)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_creature_flinches_from_a_hit_where_it_lands() {
+        // Two walkers standing alike, one of them struck (not hard enough
+        // to knock it down): where a point fixed to its part `k` (a
+        // walker's head 2, right shin 11) is, as its model's posed.
+        let ground = HALF + RADIUS;
+        let twins = || {
+            let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+            let e = still_walker(&mut app);
+            (app, e)
+        };
+        let at = |app: &App, e: Entity, k: usize, p: Vec3| {
+            let part = app.world().get::<models::Rig>(e).expect("a model").parts()[k];
+            app.world().get::<GlobalTransform>(part).expect("posed").transform_point(p)
+        };
+        let (crown, foot) = ((2, Vec3::Y * 0.3), (11, Vec3::Y * -0.34));
+        for (hit, k, high) in [(crown, 2, 0.55), (foot, 11, -0.68)] {
+            let ((mut struck, e), (mut still, _)) = (twins(), twins());
+            let b = brain(&struck, e);
+            let turn = Quat::from_rotation_y(b.body.yaw);
+            let (ahead, right) = (turn * Vec3::NEG_Z, turn * Vec3::X);
+            // From in front, at the head (or the right shin).
+            let side = if k == 11 { right * 0.1 } else { Vec3::ZERO };
+            let point = b.body.pos + Vec3::Y * high + side;
+            struck.world_mut().get_mut::<Creature>(e).unwrap().brain.struck(point, -ahead, 25.0, Vec3::ZERO);
+            let apart = |struck: &App, still: &App, (k, p): (usize, Vec3)| at(struck, e, k, p) - at(still, e, k, p);
+            for _ in 0..4 {
+                struck.update();
+                still.update();
+            }
+            // That part's thrown back, at once; the head hardly moves with
+            // a shin, nor the feet with the head.
+            let other = if k == 11 { crown } else { foot };
+            let (back, moved) = (apart(&struck, &still, hit).dot(-ahead), apart(&struck, &still, other).length());
+            assert!(back > 0.04 && moved < 0.03, "part {k}: back {back} m, the other end {moved} m");
+            assert!(brain(&struck, e).alive() && !brain(&struck, e).limp);
+            // A second on, it stands as the other does.
+            for _ in 0..60 {
+                struck.update();
+                still.update();
+            }
+            assert!(apart(&struck, &still, hit).length() < 2e-3, "part {k}: {}", apart(&struck, &still, hit));
+        }
     }
 
     #[test]
