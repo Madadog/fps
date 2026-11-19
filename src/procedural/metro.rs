@@ -24,7 +24,7 @@ use bevy::math::{Vec2, Vec3};
 
 use super::city::{self, Counts, Kind, Lot, OFFICE, Y_MARK, Y_PARK, Y_PAVE, Y_ROAD, pick, strip_decal};
 use super::interior::{self, FLATS_GLASS, Finish, Fixture, OFFICE_GLASS, Shell};
-use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, cone, ngon, rand, scale, srgb, tree, vary};
+use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, ball, cone, flat, ngon, rand, scale, srgb, tree, tube, vary};
 use super::{NavGraph, World, finish, plural};
 use crate::maze::Rng;
 
@@ -474,8 +474,8 @@ fn lamps(b: &mut Builder, from: Vec2, to: Vec2, every: f32) {
     }
 }
 
-/// The plaza: paving, a fountain in the middle, trees in planters, benches
-/// and lamps round it.
+/// The plaza: paving, a fountain in the middle with a statue on it, trees
+/// in planters, benches and lamps round it.
 fn plaza(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
     let (lo, hi) = PLAZA;
     let (lo, hi) = (lo + Vec2::splat(9.0), hi - Vec2::splat(9.0));
@@ -489,6 +489,8 @@ fn plaza(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
     b.poly(Mat::Water, &ngon(c, 6.4, 16, 0.0).into_iter().map(|p| at(p, 0.72)).collect::<Vec<_>>(), Vec3::Y, LinearRgba::WHITE, Uv::World, false);
     b.prism(&ngon(c, 0.6, 8, 0.0), 0.7, 3.2, Walls::plain(Mat::Stone, stone), None, None, true);
     b.prism(&ngon(c, 2.0, 12, 0.0), 3.2, 3.6, Walls::plain(Mat::Stone, stone), Some((Mat::Stone, stone)), Some((Mat::Stone, scale(stone, 0.8))), true);
+    // On the bowl, facing the start.
+    statue(b, at(c, 3.6), Vec3::Z);
     // Trees in planters, benches between them, lamps along the edges.
     for k in 0..10 {
         let a = TAU * k as f32 / 10.0;
@@ -500,6 +502,81 @@ fn plaza(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
     }
     lamps(b, Vec2::new(lo.x, lo.y + 2.0), Vec2::new(hi.x, lo.y + 2.0), 22.0);
     lamps(b, Vec2::new(lo.x, hi.y - 2.0), Vec2::new(hi.x, hi.y - 2.0), 22.0);
+}
+
+/// A statue standing on `base`, facing `front` (along x or z): a stone
+/// plinth, and on it a bronze figure in a long robe with its wings half
+/// spread, holding a torch up in its right hand and a wreath out in its
+/// left. (Only to look at: it's part of the world, like the fountain.)
+fn statue(b: &mut Builder, base: Vec3, front: Vec3) {
+    let stone = srgb(0.82, 0.8, 0.76);
+    let bronze = srgb(0.3, 0.5, 0.43);
+    let gold = srgb(0.86, 0.68, 0.3);
+    // The plinth: a step, the die, a cornice.
+    for (r, y0, y1) in [(0.8, 0.0, 0.12), (0.62, 0.12, 0.7), (0.74, 0.7, 0.82)] {
+        b.prism(&ngon(flat(base), r, 8, PI / 8.0), base.y + y0, base.y + y1, Walls::plain(Mat::Stone, stone), Some((Mat::Stone, scale(stone, 1.05))), None, true);
+    }
+    // (Its own frame: right, up, ahead; the figure 2.6 m tall.)
+    let feet = base + Vec3::Y * 0.82;
+    let right = front.cross(Vec3::Y);
+    let p = |x: f32, y: f32, z: f32| feet + right * x + Vec3::Y * y + front * z;
+    // The robe and the body, ring by ring from the hem up to the neck
+    // (how high, how far across and front to back).
+    let profile = [(0.0, 0.46, 0.36), (0.12, 0.44, 0.34), (0.7, 0.34, 0.26), (1.35, 0.29, 0.22), (1.55, 0.25, 0.19), (1.85, 0.3, 0.21), (2.08, 0.36, 0.2), (2.16, 0.2, 0.14), (2.22, 0.08, 0.08), (2.32, 0.08, 0.08)];
+    let rings: Vec<Vec<Vec3>> = profile.iter().map(|&(y, rx, rz)| (0..12).map(|k| TAU * k as f32 / 12.0).map(|a| p(a.cos() * rx, y, a.sin() * rz)).collect()).collect();
+    for w in rings.windows(2) {
+        b.band(Mat::Plain, &w[1], &w[0], feet, (bronze, scale(bronze, 0.92)), true);
+    }
+    b.poly(Mat::Plain, &rings[rings.len() - 1], Vec3::Y, bronze, Uv::World, true);
+    // The head, its hair tied up behind.
+    ball(b, Mat::Plain, p(0.0, 2.45, 0.02), Vec3::new(0.15, 0.18, 0.16), 10, bronze, true);
+    ball(b, Mat::Plain, p(0.0, 2.5, -0.13), Vec3::splat(0.08), 8, bronze, true);
+    // Each arm: shoulder, elbow, wrist; its hand.
+    let arm = |b: &mut Builder, joints: [Vec3; 3]| {
+        ball(b, Mat::Plain, joints[0], Vec3::splat(0.09), 8, bronze, true);
+        tube(b, Mat::Plain, joints[0], joints[1], (0.085, 0.07), 8, bronze, true);
+        ball(b, Mat::Plain, joints[1], Vec3::splat(0.07), 8, bronze, true);
+        tube(b, Mat::Plain, joints[1], joints[2], (0.07, 0.055), 8, bronze, true);
+        ball(b, Mat::Plain, joints[2] + (joints[2] - joints[1]).normalize() * 0.05, Vec3::splat(0.065), 8, bronze, true);
+    };
+    // The right arm up, the torch in its hand, its flame gilded.
+    arm(b, [p(0.3, 2.06, 0.0), p(0.46, 2.4, 0.05), p(0.5, 2.82, 0.08)]);
+    tube(b, Mat::Plain, p(0.5, 2.72, 0.08), p(0.5, 3.12, 0.08), (0.035, 0.045), 8, bronze, true);
+    tube(b, Mat::Plain, p(0.5, 3.1, 0.08), p(0.5, 3.24, 0.08), (0.06, 0.11), 8, bronze, true);
+    cone(b, p(0.5, 3.24, 0.08), 0.34, 0.1, 8, gold, true);
+    // The left arm held out, a gilded wreath hanging from its hand.
+    arm(b, [p(-0.3, 2.06, 0.0), p(-0.4, 1.72, 0.12), p(-0.38, 1.6, 0.42)]);
+    let wreath = |k: usize| p(-0.37, 1.45, 0.5) + (right * (TAU * k as f32 / 10.0).sin() + Vec3::Y * (TAU * k as f32 / 10.0).cos()) * 0.16;
+    for k in 0..10 {
+        tube(b, Mat::Plain, wreath(k), wreath(k + 1), (0.03, 0.03), 6, gold, true);
+    }
+    // The wings, from between the shoulder blades, out and back: each a
+    // feathered outline (along the wing, up it) 5 cm thick.
+    // (Each point after the first further round it than the last, so the
+    // faces can be fanned from it.)
+    let outline = [
+        (0.0, 0.0), (0.22, 0.3), (0.55, 0.55), (0.95, 0.8), (0.9, 0.55), (0.98, 0.42), (0.82, 0.24), (0.88, 0.08),
+        (0.7, -0.08), (0.72, -0.28), (0.52, -0.3), (0.5, -0.5), (0.32, -0.45), (0.25, -0.62), (0.1, -0.35),
+    ]
+    .map(|(u, v)| Vec2::new(u, v) * 1.25);
+    let area = super::mesh::signed_area(&outline);
+    for side in [-1.0, 1.0] {
+        let o = p(0.1 * side, 2.0, -0.17);
+        let along = (right * side * 0.72 - front * 0.66 + Vec3::Y * 0.18).normalize();
+        let up = (Vec3::Y - along * along.y).normalize();
+        let thick = along.cross(up) * 0.025;
+        let wing = scale(bronze, 0.9);
+        let face = |q: Vec2, t: Vec3| o + along * q.x + up * q.y + t;
+        let fore: Vec<Vec3> = outline.iter().map(|q| face(*q, thick)).collect();
+        let aft: Vec<Vec3> = outline.iter().map(|q| face(*q, -thick)).collect();
+        b.poly(Mat::Plain, &fore, thick, wing, Uv::World, true);
+        b.poly(Mat::Plain, &aft, -thick, wing, Uv::World, true);
+        for k in 0..outline.len() {
+            let j = (k + 1) % outline.len();
+            let out = super::mesh::outward(outline[k], outline[j], area);
+            b.poly(Mat::Plain, &[fore[k], fore[j], aft[j], aft[k]], along * out.x + up * out.z, wing, Uv::World, true);
+        }
+    }
 }
 
 /// The spire: the tallest tower, filling the block north of the plaza,

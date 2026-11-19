@@ -561,6 +561,47 @@ pub fn cone(b: &mut Builder, base: Vec3, height: f32, r: f32, n: usize, color: L
     b.disc(Mat::Plain, base, &ring, Vec3::NEG_Y, scale(color, 0.55), solid);
 }
 
+/// A bar from `a` to `c`, `n` sided, `ra` round at `a` and `rc` at `c`,
+/// its ends closed.
+#[allow(clippy::too_many_arguments)]
+pub fn tube(b: &mut Builder, mat: Mat, a: Vec3, c: Vec3, (ra, rc): (f32, f32), n: usize, color: LinearRgba, solid: bool) {
+    let Some(d) = (c - a).try_normalize() else { return };
+    let u = d.any_orthonormal_vector();
+    let v = d.cross(u);
+    let ring = |o: Vec3, r: f32| -> Vec<Vec3> { (0..n).map(|k| TAU * k as f32 / n as f32).map(|t| o + (u * t.cos() + v * t.sin()) * r).collect() };
+    let (lo, hi) = (ring(a, ra), ring(c, rc));
+    for k in 0..n {
+        let j = (k + 1) % n;
+        let mid = (lo[k] + lo[j] + hi[j] + hi[k]) / 4.0;
+        b.poly(mat, &[lo[k], lo[j], hi[j], hi[k]], mid - (a + d * (mid - a).dot(d)), color, Uv::World, solid);
+    }
+    b.poly(mat, &lo, -d, color, Uv::World, solid);
+    b.poly(mat, &hi, d, color, Uv::World, solid);
+}
+
+/// A ball about `c`, `r` its radii along x, y and z, faceted: `n` faces
+/// round and half as many from bottom to top.
+pub fn ball(b: &mut Builder, mat: Mat, c: Vec3, r: Vec3, n: usize, color: LinearRgba, solid: bool) {
+    let rings = (n / 2).max(2);
+    let at = |i: usize, k: usize| {
+        let (lat, lon) = (std::f32::consts::PI * i as f32 / rings as f32 - std::f32::consts::FRAC_PI_2, TAU * k as f32 / n as f32);
+        c + Vec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()) * r
+    };
+    for i in 0..rings {
+        for k in 0..n {
+            let j = (k + 1) % n;
+            // (Triangles at the poles.)
+            let pts = match i {
+                0 => vec![at(0, k), at(1, j), at(1, k)],
+                _ if i == rings - 1 => vec![at(i, k), at(i, j), at(rings, k)],
+                _ => vec![at(i, k), at(i, j), at(i + 1, j), at(i + 1, k)],
+            };
+            let mid = pts.iter().sum::<Vec3>() / pts.len() as f32;
+            b.poly(mat, &pts, mid - c, color, Uv::World, solid);
+        }
+    }
+}
+
 /// Faceted, slightly lumpy ball (an octahedron split once), for foliage.
 pub fn blob(b: &mut Builder, c: Vec3, r: f32, color: LinearRgba, rng: &mut Rng) {
     let v = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
