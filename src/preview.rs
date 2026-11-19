@@ -117,7 +117,7 @@ pub fn draw(settings: &MazeSettings) -> Result<Picture, String> {
         }
         Category::Procedural | Category::Preset => {
             let w = match settings.category {
-                Category::Preset => settings.preset.generate()?,
+                Category::Preset => settings.preset.load()?,
                 _ => procedural::generate(&settings.procedural, settings.seed)?,
             };
             let (start, goal) = (w.nav.nodes[w.start as usize], w.nav.nodes[w.goal as usize]);

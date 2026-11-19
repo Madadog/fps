@@ -1,0 +1,842 @@
+//! The presets made ahead of time ("baked"), so that picking one reads it
+//! rather than making it all over again: `maze --bake` makes each one and
+//! writes it to `assets/worlds/` ([`bake`]); the game reads it from there
+//! ([`load`]) if it's there and the code as it is now made it
+//! ([`fingerprint`]), and otherwise makes it as it always has.
+//!
+//! A file is a header (what it is, which version of this format, the
+//! fingerprint, how long the world is uncompressed, and each compressed
+//! piece's length), then the world, compressed (zstd) in pieces
+//! ([`CHUNK`]) so they can be compressed and uncompressed over the
+//! threads at once. The world is every part of it written out in turn
+//! ([`put`]), most of it as it is; what's much the same over and over is
+//! written more shortly first: the faces' normals and colours in runs, the
+//! triangles' corners by how far each is on from the last, the texture
+//! coordinates that can be worked out again left out, and the collision
+//! triangles that are the meshes' own as which ones they are.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bevy::math::Vec3;
+
+use super::lighting::{Baked, Lamp};
+use super::mesh::{Pane, world_uv};
+use super::{MAT_COUNT, NavEdge, NavGraph, Preset, World};
+use crate::build::MeshBuf;
+
+const MAGIC: [u8; 8] = *b"mazeworl";
+/// Which version of the format (written after the magic): a file of
+/// another isn't read.
+const FORMAT: u32 = 1;
+/// How much of the world (uncompressed) is compressed on its own.
+const CHUNK: usize = 1 << 22;
+
+/// What the presets are made from, as one number: a hash of the
+/// generators' source (worked out by `build.rs` as the game's built), of
+/// this format, and of the few numbers from elsewhere in the game they're
+/// made with. A file made with another isn't used.
+pub fn fingerprint() -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut more = |bytes: &[u8]| {
+        for &x in bytes {
+            h = (h ^ x as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    more(env!("MAZE_WORLD_SOURCES").as_bytes());
+    more(&FORMAT.to_le_bytes());
+    for x in [crate::player::HALF, crate::player::RADIUS] {
+        more(&x.to_le_bytes());
+    }
+    h
+}
+
+/// Where `preset`'s baked file is (with the game's assets).
+pub fn path(preset: Preset) -> PathBuf {
+    bevy::asset::io::file::FileAssetReader::get_base_path().join("assets/worlds").join(format!("{}.world", preset.key()))
+}
+
+/// `preset` from its baked file ([`path`]): none if there's no file; why
+/// not if it can't be read or other code made it.
+pub fn load(preset: Preset) -> Option<Result<World, String>> {
+    let path = path(preset);
+    let bytes = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        bytes => bytes.map_err(|e| e.to_string()),
+    };
+    Some(bytes.and_then(|b| read(&b)))
+}
+
+/// Make every preset and write its file, saying how it went.
+pub fn bake() -> Result<(), String> {
+    for preset in Preset::ALL {
+        let clock = std::time::Instant::now();
+        let world = preset.generate()?;
+        let made = clock.elapsed().as_secs_f32();
+        let bytes = write(&world)?;
+        let path = path(preset);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        // (Written whole before it takes the old one's place, so a game
+        // starting meanwhile never reads half of it.)
+        let part = path.with_extension("world.part");
+        std::fs::write(&part, &bytes).and_then(|_| std::fs::rename(&part, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("{}: made in {made:.1} s, {:.1} MB: {}", preset.name(), bytes.len() as f32 / 1.0e6, path.display());
+    }
+    Ok(())
+}
+
+/// The file for `w`.
+pub fn write(w: &World) -> Result<Vec<u8>, String> {
+    let mut o = Out(Vec::new());
+    put(&mut o, w, false)?;
+    let raw = o.0;
+    let chunks: Vec<&[u8]> = raw.chunks(CHUNK).collect();
+    let packed = over_threads(chunks.len(), |k| ruzstd::encoding::compress_to_vec(chunks[k], ruzstd::encoding::CompressionLevel::Fastest));
+    let mut file = Vec::from(MAGIC);
+    file.extend(FORMAT.to_le_bytes());
+    file.extend(fingerprint().to_le_bytes());
+    file.extend((raw.len() as u64).to_le_bytes());
+    for p in &packed {
+        file.extend((p.len() as u64).to_le_bytes());
+    }
+    for p in packed {
+        file.extend(p);
+    }
+    Ok(file)
+}
+
+/// The world in file `bytes` (see [`write`]).
+pub fn read(bytes: &[u8]) -> Result<World, String> {
+    let mut i = In { bytes, at: 0 };
+    if i.take(8)? != MAGIC {
+        return Err("not a baked world".into());
+    }
+    let format = i.u32()?;
+    if format != FORMAT {
+        return Err(format!("format {format}, not {FORMAT}"));
+    }
+    if i.u64()? != fingerprint() {
+        return Err("made by other code: `maze --bake` bakes it again".into());
+    }
+    let size = usize::try_from(i.u64()?).ok().filter(|n| *n <= 1 << 34).ok_or("too big")?;
+    let lengths: Vec<u64> = (0..size.div_ceil(CHUNK)).map(|_| i.u64()).collect::<Result<_, _>>()?;
+    let packed: Vec<&[u8]> = lengths.into_iter().map(|n| i.take(usize::try_from(n).map_err(|_| "too big")?)).collect::<Result<_, _>>()?;
+    if i.at != bytes.len() {
+        return Err(format!("{} bytes left over", bytes.len() - i.at));
+    }
+    let mut raw = vec![0; size];
+    let outs: Vec<Mutex<&mut [u8]>> = raw.chunks_mut(CHUNK).map(Mutex::new).collect();
+    let unpacked = over_threads(packed.len(), |k| {
+        let out = &mut *outs[k].lock().unwrap();
+        match ruzstd::decoding::FrameDecoder::new().decode_all(packed[k], out) {
+            Ok(n) if n == out.len() => Ok(()),
+            Ok(n) => Err(format!("a piece {n} bytes long, not {}", out.len())),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    unpacked.into_iter().collect::<Result<(), String>>()?;
+    drop(outs);
+    let mut i = In { bytes: &raw, at: 0 };
+    let w = get(&mut i)?;
+    if i.at != raw.len() {
+        return Err(format!("{} bytes left over", raw.len() - i.at));
+    }
+    Ok(w)
+}
+
+/// `f` of each of `0..n`, worked out over the threads.
+fn over_threads<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16).min(n.max(1));
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<(usize, T)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= n {
+                            break done;
+                        }
+                        done.push((k, f(k)));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("a thread baking or reading a world")).collect()
+    });
+    out.sort_by_key(|(k, _)| *k);
+    out.into_iter().map(|(_, t)| t).collect()
+}
+
+/// The world, written out (see [`get`]); or with its meshes and collision
+/// `plain`, as they are (for the tests to compare worlds by).
+fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
+    // (Every field named, so that a new one can't be missed.)
+    let World {
+        meshes,
+        collision,
+        panes,
+        nav,
+        start,
+        goal,
+        facing,
+        min,
+        max,
+        cell,
+        summary,
+        details,
+        route,
+        water,
+        surf,
+        build,
+        lightmap,
+        lamps,
+        park,
+        fall,
+        sight,
+        floor,
+    } = w;
+    if !build.pieces.is_empty() || !build.links.is_empty() || floor.is_some() {
+        return Err("a world with props or a moving floor can't be baked yet".into());
+    }
+    for m in meshes {
+        let MeshBuf { positions, normals, uvs, colors, indices, uv1 } = m;
+        o.floats(positions)?;
+        if plain {
+            o.floats(normals)?;
+            o.floats(uvs)?;
+            o.floats(colors)?;
+            o.u32s(indices)?;
+        } else {
+            o.runs(normals)?;
+            o.uvs(positions, normals, uvs)?;
+            o.runs(colors)?;
+            o.steps(indices)?;
+        }
+        o.floats(uv1)?;
+    }
+    if plain {
+        o.floats(&collision.iter().flatten().map(|p| p.to_array()).collect::<Vec<_>>())?;
+    } else {
+        o.collision(meshes, collision)?;
+    }
+    o.len(panes.len())?;
+    for &Pane { centre, along, up, normal } in panes {
+        for v in [centre, along, up, normal] {
+            o.vec3(v);
+        }
+    }
+    let NavGraph { nodes, edges, adj, indoor, covered, building, grid: _ } = nav;
+    o.vec3s(nodes)?;
+    o.len(edges.len())?;
+    for NavEdge { a, b, via, cost, jumps, width } in edges {
+        o.u32(*a);
+        o.u32(*b);
+        o.vec3s(via)?;
+        o.f32(*cost);
+        o.u8(*jumps as u8);
+        o.f32(*width);
+    }
+    o.len(adj.len())?;
+    for a in adj {
+        o.steps(&a.iter().flat_map(|(e, n)| [*e, *n]).collect::<Vec<_>>())?;
+    }
+    o.bools(indoor)?;
+    o.bools(covered)?;
+    o.steps(building)?;
+    for k in [*start, *goal] {
+        o.u32(k);
+    }
+    for v in [*facing, *min, *max] {
+        o.vec3(v);
+    }
+    o.f32(*cell);
+    o.str(summary)?;
+    o.str(details)?;
+    o.f32(*route);
+    o.some(*water);
+    o.u8(*surf as u8);
+    o.u8(lightmap.is_some() as u8);
+    if let Some(Baked { width, height, texels, texel, patches, ms }) = lightmap {
+        o.u32(*width);
+        o.u32(*height);
+        o.u32s(texels)?;
+        o.f32(*texel);
+        o.len(*patches)?;
+        o.f32(*ms);
+    }
+    o.len(lamps.len())?;
+    for &Lamp { at, color, power, space } in lamps {
+        o.vec3(at);
+        for c in color {
+            o.f32(c);
+        }
+        o.f32(power);
+        o.u32(space);
+    }
+    o.u8(*park as u8);
+    o.some(*fall);
+    o.some(*sight);
+    Ok(())
+}
+
+/// The world written out by [`put`].
+fn get(i: &mut In) -> Result<World, String> {
+    let mut meshes: [MeshBuf; MAT_COUNT] = Default::default();
+    for m in &mut meshes {
+        let positions = i.floats()?;
+        let n = positions.len();
+        let normals = i.runs(n)?;
+        let uvs = i.uvs(&positions, &normals)?;
+        let (colors, indices, uv1) = (i.runs(n)?, i.steps()?, i.floats()?);
+        if !(uv1.is_empty() || uv1.len() == n) {
+            return Err("a mesh's vertices not all there".into());
+        }
+        if indices.len() % 3 != 0 || indices.iter().any(|k| *k as usize >= n) {
+            return Err("a mesh's triangles not all there".into());
+        }
+        *m = MeshBuf { positions, normals, uvs, colors, indices, uv1 };
+    }
+    let collision = i.collision(&meshes)?;
+    let panes = (0..i.many(48)?).map(|_| Ok(Pane { centre: i.vec3()?, along: i.vec3()?, up: i.vec3()?, normal: i.vec3()? })).collect::<Result<_, String>>()?;
+    let nodes = i.vec3s()?;
+    let edges = (0..i.many(21)?)
+        .map(|_| Ok(NavEdge { a: i.u32()?, b: i.u32()?, via: i.vec3s()?, cost: i.f32()?, jumps: i.u8()? != 0, width: i.f32()? }))
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut adj: Vec<Vec<(u32, u32)>> = Vec::new();
+    for _ in 0..i.many(4)? {
+        match i.steps()?.as_chunks::<2>() {
+            (pairs, []) => adj.push(pairs.iter().map(|&[e, k]| (e, k)).collect()),
+            _ => return Err("the ways about not all there".into()),
+        }
+    }
+    let nav = NavGraph { nodes, edges, adj, indoor: i.bools()?, covered: i.bools()?, building: i.steps()?, grid: Default::default() };
+    let (start, goal) = (i.u32()?, i.u32()?);
+    let (facing, min, max) = (i.vec3()?, i.vec3()?, i.vec3()?);
+    let (cell, summary, details, route, water, surf) = (i.f32()?, i.str()?, i.str()?, i.f32()?, i.some()?, i.u8()? != 0);
+    let lightmap = match i.u8()? {
+        0 => None,
+        _ => Some(Baked { width: i.u32()?, height: i.u32()?, texels: i.u32s()?, texel: i.f32()?, patches: i.len()?, ms: i.f32()? }),
+    };
+    let lamps = (0..i.many(32)?).map(|_| Ok(Lamp { at: i.vec3()?, color: [i.f32()?, i.f32()?, i.f32()?], power: i.f32()?, space: i.u32()? })).collect::<Result<_, String>>()?;
+    let (park, fall, sight) = (i.u8()? != 0, i.some()?, i.some()?);
+    let (n, e) = (nav.nodes.len(), nav.edges.len());
+    let node = |k: u32| (k as usize) < n;
+    if !node(start) || !node(goal) || nav.edges.iter().any(|x| !node(x.a) || !node(x.b)) {
+        return Err("a way to or from a place that isn't there".into());
+    }
+    if [nav.adj.len(), nav.indoor.len(), nav.covered.len(), nav.building.len()].iter().any(|l| *l != n) || nav.adj.iter().flatten().any(|(x, k)| *x as usize >= e || !node(*k)) {
+        return Err("the ways about not all there".into());
+    }
+    if lightmap.as_ref().is_some_and(|l| l.texels.len() as u64 != l.width as u64 * l.height as u64) {
+        return Err("the lightmap not all there".into());
+    }
+    Ok(World {
+        meshes,
+        collision,
+        panes,
+        nav,
+        start,
+        goal,
+        facing,
+        min,
+        max,
+        cell,
+        summary,
+        details,
+        route,
+        water,
+        surf,
+        build: Default::default(),
+        lightmap,
+        lamps,
+        park,
+        fall,
+        sight,
+        floor: None,
+    })
+}
+
+fn bits<const N: usize>(v: [f32; N]) -> [u32; N] {
+    v.map(f32::to_bits)
+}
+
+/// Zigzag: small numbers either side of nought to small numbers.
+fn zig(d: i64) -> u64 {
+    ((d << 1) ^ (d >> 63)) as u64
+}
+
+fn unzig(z: u64) -> i64 {
+    (z >> 1) as i64 ^ -((z & 1) as i64)
+}
+
+/// Mesh `m`'s triangle `t`.
+fn triangle(m: &MeshBuf, t: usize) -> Option<[Vec3; 3]> {
+    let corners = m.indices.get(3 * t..3 * t + 3)?;
+    let mut tri = [Vec3::ZERO; 3];
+    for (p, k) in tri.iter_mut().zip(corners) {
+        *p = Vec3::from_array(*m.positions.get(*k as usize)?);
+    }
+    Some(tri)
+}
+
+/// What's written, in order.
+struct Out(Vec<u8>);
+
+impl Out {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.0.extend(v.to_le_bytes());
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
+    }
+
+    /// A whole number in as few bytes as it takes (seven bits a byte, the
+    /// top bit set on all but the last).
+    fn var(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.0.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+
+    fn len(&mut self, n: usize) -> Result<(), String> {
+        self.u32(u32::try_from(n).map_err(|_| format!("{n} of something is too many"))?);
+        Ok(())
+    }
+
+    fn vec3(&mut self, v: Vec3) {
+        for x in v.to_array() {
+            self.f32(x);
+        }
+    }
+
+    fn some(&mut self, v: Option<f32>) {
+        self.u8(v.is_some() as u8);
+        self.f32(v.unwrap_or(0.0));
+    }
+
+    fn str(&mut self, s: &str) -> Result<(), String> {
+        self.len(s.len())?;
+        self.0.extend(s.as_bytes());
+        Ok(())
+    }
+
+    fn floats<const N: usize>(&mut self, v: &[[f32; N]]) -> Result<(), String> {
+        self.len(v.len())?;
+        self.0.reserve(v.len() * N * 4);
+        for x in v.as_flattened() {
+            self.0.extend(x.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn u32s(&mut self, v: &[u32]) -> Result<(), String> {
+        self.len(v.len())?;
+        self.0.reserve(v.len() * 4);
+        for x in v {
+            self.0.extend(x.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn vec3s(&mut self, v: &[Vec3]) -> Result<(), String> {
+        self.len(v.len())?;
+        for p in v {
+            self.vec3(*p);
+        }
+        Ok(())
+    }
+
+    fn bools(&mut self, v: &[bool]) -> Result<(), String> {
+        self.len(v.len())?;
+        self.0.extend(v.iter().map(|b| *b as u8));
+        Ok(())
+    }
+
+    /// Values that come in runs of the same one, and few of them: each run,
+    /// how long and which (by when it first came, written out then).
+    fn runs<const N: usize>(&mut self, v: &[[f32; N]]) -> Result<(), String> {
+        self.len(v.len())?;
+        let mut which: HashMap<[u32; N], u64> = HashMap::new();
+        let mut k = 0;
+        while k < v.len() {
+            let x = bits(v[k]);
+            let n = v[k..].iter().take_while(|y| bits(**y) == x).count();
+            self.var(n as u64);
+            let next = which.len() as u64;
+            match which.entry(x) {
+                Entry::Occupied(e) => self.var(*e.get()),
+                Entry::Vacant(e) => {
+                    self.var(*e.insert(next));
+                    for f in v[k] {
+                        self.f32(f);
+                    }
+                }
+            }
+            k += n;
+        }
+        Ok(())
+    }
+
+    /// Whole numbers each near the last: how far on from it each is.
+    fn steps(&mut self, v: &[u32]) -> Result<(), String> {
+        self.len(v.len())?;
+        let mut last = 0;
+        for &x in v {
+            self.var(zig(x as i64 - last));
+            last = x as i64;
+        }
+        Ok(())
+    }
+
+    /// A mesh's texture coordinates: in turn, how many from here on are
+    /// those [`world_uv`] works out again from where they are and which way
+    /// they face (left out), and how many aren't (and those).
+    fn uvs(&mut self, positions: &[[f32; 3]], normals: &[[f32; 3]], uvs: &[[f32; 2]]) -> Result<(), String> {
+        self.len(uvs.len())?;
+        if uvs.len() != positions.len() || uvs.len() != normals.len() {
+            return Err("a mesh's vertices not all there".into());
+        }
+        let again = |k: usize| bits(world_uv(Vec3::from_array(positions[k]), Vec3::from_array(normals[k]))) == bits(uvs[k]);
+        let mut k = 0;
+        while k < uvs.len() {
+            let same = (k..uvs.len()).take_while(|j| again(*j)).count();
+            let other = (k + same..uvs.len()).take_while(|j| !again(*j)).count();
+            self.var(same as u64);
+            self.var(other as u64);
+            for uv in &uvs[k + same..k + same + other] {
+                for f in uv {
+                    self.f32(*f);
+                }
+            }
+            k += same + other;
+        }
+        Ok(())
+    }
+
+    /// The collision triangles: in turn, runs of the meshes' triangles
+    /// (twice the run's length; the mesh; how far on its first is from the
+    /// last run's end in that mesh), and runs of others (twice the run's
+    /// length and one; them).
+    fn collision(&mut self, meshes: &[MeshBuf], tris: &[[Vec3; 3]]) -> Result<(), String> {
+        let key = |t: &[Vec3; 3]| t.map(|p| bits(p.to_array()));
+        let mut found: HashMap<[[u32; 3]; 3], (usize, usize)> = HashMap::new();
+        for (m, mesh) in meshes.iter().enumerate() {
+            for t in 0..mesh.indices.len() / 3 {
+                let tri = triangle(mesh, t).ok_or("a mesh's triangles not all there")?;
+                found.entry(key(&tri)).or_insert((m, t));
+            }
+        }
+        self.len(tris.len())?;
+        let mut ends = [0usize; MAT_COUNT];
+        let mut k = 0;
+        while k < tris.len() {
+            match found.get(&key(&tris[k])) {
+                Some(&(m, t)) => {
+                    let n = 1 + (1..tris.len() - k).take_while(|j| triangle(&meshes[m], t + j).is_some_and(|tri| key(&tri) == key(&tris[k + j]))).count();
+                    self.var(2 * n as u64);
+                    self.var(m as u64);
+                    self.var(zig(t as i64 - ends[m] as i64));
+                    ends[m] = t + n;
+                    k += n;
+                }
+                None => {
+                    let n = 1 + tris[k + 1..].iter().take_while(|tri| !found.contains_key(&key(tri))).count();
+                    self.var(2 * n as u64 + 1);
+                    for tri in &tris[k..k + n] {
+                        for p in tri {
+                            self.vec3(*p);
+                        }
+                    }
+                    k += n;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What's read, in order.
+struct In<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.at.checked_add(n).filter(|e| *e <= self.bytes.len()).ok_or("cut short")?;
+        let b = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(b)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    fn var(&mut self) -> Result<u64, String> {
+        let mut v = 0;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            v |= ((b & 0x7f) as u64) << shift;
+            if b < 0x80 {
+                return Ok(v);
+            }
+        }
+        Err("a number too long".into())
+    }
+
+    /// A count of something: no more than there's left to read could hold,
+    /// `least` bytes each, so a bad one is never made room for.
+    fn count(&mut self, n: u64, least: usize) -> Result<usize, String> {
+        usize::try_from(n).ok().filter(|n| n.saturating_mul(least) <= self.bytes.len() - self.at).ok_or_else(|| format!("{n} of something, more than there is"))
+    }
+
+    fn len(&mut self) -> Result<usize, String> {
+        Ok(self.u32()? as usize)
+    }
+
+    /// How many of something there are, each written in at least `least`
+    /// bytes.
+    fn many(&mut self, least: usize) -> Result<usize, String> {
+        let n = self.u32()?;
+        self.count(n as u64, least)
+    }
+
+    fn vec3(&mut self) -> Result<Vec3, String> {
+        Ok(Vec3::new(self.f32()?, self.f32()?, self.f32()?))
+    }
+
+    fn some(&mut self) -> Result<Option<f32>, String> {
+        let there = self.u8()? != 0;
+        let v = self.f32()?;
+        Ok(there.then_some(v))
+    }
+
+    fn str(&mut self) -> Result<String, String> {
+        let n = self.len()?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|e| e.to_string())
+    }
+
+    fn floats<const N: usize>(&mut self) -> Result<Vec<[f32; N]>, String> {
+        let n = self.len()?;
+        let bytes = self.take(n.checked_mul(N * 4).ok_or("too many")?)?;
+        let mut v = vec![[0.0; N]; n];
+        for (x, b) in v.as_flattened_mut().iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *x = f32::from_le_bytes(*b);
+        }
+        Ok(v)
+    }
+
+    fn u32s(&mut self) -> Result<Vec<u32>, String> {
+        let n = self.len()?;
+        let bytes = self.take(n.checked_mul(4).ok_or("too many")?)?;
+        Ok(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
+    }
+
+    fn vec3s(&mut self) -> Result<Vec<Vec3>, String> {
+        Ok(self.floats::<3>()?.into_iter().map(Vec3::from_array).collect())
+    }
+
+    fn bools(&mut self) -> Result<Vec<bool>, String> {
+        let n = self.len()?;
+        Ok(self.take(n)?.iter().map(|b| *b != 0).collect())
+    }
+
+    /// See [`Out::runs`] (`total` of them).
+    fn runs<const N: usize>(&mut self, total: usize) -> Result<Vec<[f32; N]>, String> {
+        if self.len()? != total {
+            return Err("a mesh's vertices not all there".into());
+        }
+        let mut v = Vec::with_capacity(total);
+        let mut values: Vec<[f32; N]> = Vec::new();
+        while v.len() < total {
+            let n = self.var()?;
+            let n = usize::try_from(n).ok().filter(|n| *n >= 1 && *n <= total - v.len()).ok_or("a run too long")?;
+            let which = self.var()?;
+            if which == values.len() as u64 {
+                let mut x = [0.0; N];
+                for f in &mut x {
+                    *f = self.f32()?;
+                }
+                values.push(x);
+            }
+            let x = *values.get(which as usize).ok_or("a value that isn't there")?;
+            v.resize(v.len() + n, x);
+        }
+        Ok(v)
+    }
+
+    /// See [`Out::steps`].
+    fn steps(&mut self) -> Result<Vec<u32>, String> {
+        let n = self.len()?;
+        let n = self.count(n as u64, 1)?;
+        let mut v = Vec::with_capacity(n);
+        let mut last = 0i64;
+        for _ in 0..n {
+            last += unzig(self.var()?);
+            v.push(u32::try_from(last).map_err(|_| "a number out of range")?);
+        }
+        Ok(v)
+    }
+
+    /// See [`Out::uvs`].
+    fn uvs(&mut self, positions: &[[f32; 3]], normals: &[[f32; 3]]) -> Result<Vec<[f32; 2]>, String> {
+        let total = self.len()?;
+        if total != positions.len() || total != normals.len() {
+            return Err("a mesh's vertices not all there".into());
+        }
+        let mut v = Vec::with_capacity(total);
+        while v.len() < total {
+            let same = self.var()?;
+            let other = self.var()?;
+            let (same, other) = (self.count(same, 0)?, self.count(other, 8)?);
+            if same.saturating_add(other) > total - v.len() || same + other == 0 {
+                return Err("a run too long".into());
+            }
+            for k in v.len()..v.len() + same {
+                v.push(world_uv(Vec3::from_array(positions[k]), Vec3::from_array(normals[k])));
+            }
+            for _ in 0..other {
+                v.push([self.f32()?, self.f32()?]);
+            }
+        }
+        Ok(v)
+    }
+
+    /// See [`Out::collision`].
+    fn collision(&mut self, meshes: &[MeshBuf]) -> Result<Vec<[Vec3; 3]>, String> {
+        let total = self.len()?;
+        // (Room made for no more than a few million at first, in case
+        // `total` is wrong.)
+        let mut v = Vec::with_capacity(total.min(1 << 22));
+        let mut ends = [0usize; MAT_COUNT];
+        while v.len() < total {
+            let head = self.var()?;
+            let n = usize::try_from(head >> 1).ok().filter(|n| *n >= 1 && *n <= total - v.len()).ok_or("a run too long")?;
+            if head & 1 == 0 {
+                let m = self.var()? as usize;
+                let mesh = meshes.get(m).ok_or("a mesh that isn't there")?;
+                let first = usize::try_from(ends[m] as i64 + unzig(self.var()?)).map_err(|_| "a triangle that isn't there")?;
+                for t in first..first + n {
+                    v.push(triangle(mesh, t).ok_or("a triangle that isn't there")?);
+                }
+                ends[m] = first + n;
+            } else {
+                for _ in 0..n {
+                    v.push([self.vec3()?, self.vec3()?, self.vec3()?]);
+                }
+            }
+        }
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything in `w`, as it is (bit for bit), to compare two worlds by.
+    fn plain(w: &World) -> Vec<u8> {
+        let mut o = Out(Vec::new());
+        put(&mut o, w, true).unwrap();
+        o.0
+    }
+
+    #[test]
+    fn a_baked_world_reads_back_as_it_was() {
+        let w = Preset::Valley.generate().unwrap();
+        let file = write(&w).unwrap();
+        let back = read(&file).unwrap();
+        assert!(plain(&back) == plain(&w), "not the same");
+        assert!(w.lightmap.is_some() && !w.lamps.is_empty() && !w.panes.is_empty(), "the valley has lit rooms and glass to check");
+        // The shorter ways of writing some of it all came into it.
+        let (mut worked_out, mut theirs, mut not) = (0, 0, 0);
+        for m in &w.meshes {
+            worked_out += (0..m.uvs.len()).filter(|&k| bits(world_uv(Vec3::from_array(m.positions[k]), Vec3::from_array(m.normals[k]))) == bits(m.uvs[k])).count();
+        }
+        let mut found = HashMap::new();
+        for m in &w.meshes {
+            for t in 0..m.indices.len() / 3 {
+                found.insert(triangle(m, t).unwrap().map(|p| bits(p.to_array())), ());
+            }
+        }
+        for t in &w.collision {
+            if found.contains_key(&t.map(|p| bits(p.to_array()))) { theirs += 1 } else { not += 1 }
+        }
+        assert!(worked_out > 0 && worked_out < w.meshes.iter().map(|m| m.uvs.len()).sum::<usize>(), "{worked_out} texture coordinates worked out");
+        assert!(theirs > 0 && not > 0, "collision: {theirs} the meshes' own, {not} not");
+        // (And in a file a fraction of the size.)
+        assert!(file.len() * 3 < plain(&w).len(), "{} bytes of {}", file.len(), plain(&w).len());
+    }
+
+    #[test]
+    fn a_file_made_otherwise_or_damaged_is_not_read() {
+        let w = Preset::Valley.generate().unwrap();
+        let file = write(&w).unwrap();
+        let mut other = file.clone();
+        other[12] ^= 1;
+        assert!(read(&other).is_err_and(|e| e.contains("other code")));
+        let mut later = file.clone();
+        later[8] ^= 2;
+        assert!(read(&later).is_err_and(|e| e.contains("format")));
+        assert!(read(&file[..file.len() - 1]).is_err());
+        assert!(read(&file[..100]).is_err());
+        assert!(read(b"not a world at all").is_err());
+        // Damaged in the middle: an error, or a world, but no panic; and
+        // likewise uncompressed.
+        for at in [40, file.len() / 3, file.len() / 2, file.len() - 9] {
+            let mut bad = file.clone();
+            bad[at] ^= 0x5a;
+            let _ = read(&bad);
+        }
+        let mut o = Out(Vec::new());
+        put(&mut o, &w, false).unwrap();
+        for at in (0..o.0.len()).step_by(o.0.len() / 40) {
+            let mut bad = o.0.clone();
+            bad[at] ^= 0x5a;
+            let _ = get(&mut In { bytes: &bad, at: 0 });
+        }
+    }
+
+    #[test]
+    fn whole_numbers_and_runs_go_and_come_back() {
+        let mut o = Out(Vec::new());
+        let nums = [0, 1, 0, u32::MAX, 7, 7, 300, 2, u32::MAX - 1, 0];
+        o.steps(&nums).unwrap();
+        let runs = [[1.0, -0.0], [1.0, -0.0], [0.0, 0.0], [1.0, -0.0], [f32::NAN, 2.0], [f32::NAN, 2.0]];
+        o.runs(&runs).unwrap();
+        o.var(u64::MAX);
+        let mut i = In { bytes: &o.0, at: 0 };
+        assert_eq!(i.steps().unwrap(), nums);
+        assert_eq!(i.runs::<2>(runs.len()).unwrap().into_iter().map(bits).collect::<Vec<_>>(), runs.map(bits));
+        assert_eq!(i.var().unwrap(), u64::MAX);
+        assert_eq!(i.at, o.0.len());
+        assert!(zig(-1) == 1 && zig(1) == 2 && unzig(zig(i64::MIN)) == i64::MIN);
+    }
+}

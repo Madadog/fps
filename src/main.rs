@@ -4,7 +4,8 @@
 //! blocks, pillars in the air, a mountain, a floor of rolling waves, and
 //! towers and a proving ground to test the physics on) and two hand-made
 //! ones (a valley with two bases, a city), explored in first or third
-//! person.
+//! person. (`maze --bake` makes the hand-made ones ahead of time, for the
+//! game to read rather than make: see `procedural::baked`.)
 
 mod bow;
 mod build;
@@ -69,6 +70,15 @@ use player::{DashMode, EYE, HALF, MoveMode, Player, PlayerPlugin, PlayerSet, RAD
 use procedural::{MAT_COUNT, Mat, ProcSettings};
 
 fn main() {
+    // `maze --bake`: make the presets and write them out for the game to
+    // read rather than make (see `procedural::baked`), and stop there.
+    if std::env::args().skip(1).any(|a| a == "--bake") {
+        if let Err(e) = procedural::bake() {
+            eprintln!("baking the presets: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // (A scripted run, if the environment asks for one, has no window of
     // its own unless it asks for that, and is silent: see `debug`.)
     let run = debug::Run::from_env();
@@ -1302,7 +1312,7 @@ fn build_maze(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, Str
 
 fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
     let mut world = match settings.category {
-        Category::Preset => settings.preset.generate()?,
+        Category::Preset => settings.preset.load()?,
         _ => procedural::generate(&settings.procedural, settings.seed)?,
     };
     let meshes = std::mem::take(&mut world.meshes);

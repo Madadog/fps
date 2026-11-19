@@ -124,6 +124,12 @@ impl Uv {
     }
 }
 
+/// [`Uv::World`] at `p`, on a face facing `n` (a unit vector).
+pub fn world_uv(p: Vec3, n: Vec3) -> [f32; 2] {
+    let (tu, tv) = uv_axes(n);
+    Uv::World.at(p, tu, tv)
+}
+
 pub fn srgb(r: f32, g: f32, b: f32) -> LinearRgba {
     Srgba::new(r, g, b, 1.0).into()
 }

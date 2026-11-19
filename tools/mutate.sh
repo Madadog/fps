@@ -33,8 +33,9 @@ done
 tree=$TARGET/mutate/tree
 mkdir -p "$tree"
 # (Copied afresh each time, not keeping the files' times, so the build
-# can't take the copy for what it built last time.)
-rsync -rlpD --delete --exclude=/target --exclude=/.git "$ROOT/" "$tree/"
+# can't take the copy for what it built last time; not the baked presets,
+# big and only ever a short cut.)
+rsync -rlpD --delete --exclude=/target --exclude=/.git --exclude=/assets/worlds "$ROOT/" "$tree/"
 python3 -I - "$tree" "${swaps[@]}" <<'EOF' || exit 2
 import sys
 tree, swaps = sys.argv[1], sys.argv[2:]

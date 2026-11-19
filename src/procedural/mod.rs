@@ -10,6 +10,7 @@
 //! graph, and they drive cell tracking, path hints and where you respawn
 //! after a fall.
 
+mod baked;
 mod city;
 mod columns;
 mod course;
@@ -35,6 +36,7 @@ use std::sync::OnceLock;
 
 use bevy::math::{Vec2, Vec3, Vec3Swizzles};
 
+pub use baked::bake;
 pub use city::{CityLayout, CitySettings};
 pub use columns::ColumnSettings;
 pub use course::{Barrier, CourseSettings};
@@ -681,10 +683,36 @@ impl Preset {
         }
     }
 
+    /// Its short name: its baked file's ([`baked::path`]).
+    pub fn key(self) -> &'static str {
+        match self {
+            Preset::Valley => "valley",
+            Preset::City => "city",
+        }
+    }
+
+    /// Made from scratch.
     pub fn generate(self) -> Result<World, String> {
         match self {
             Preset::Valley => valley::generate(),
             Preset::City => metro::generate(),
+        }
+    }
+
+    /// Read from its baked file if the code as it is now baked it (see
+    /// [`baked`]), or else made from scratch.
+    pub fn load(self) -> Result<World, String> {
+        let clock = std::time::Instant::now();
+        match baked::load(self) {
+            Some(Ok(w)) => {
+                bevy::log::info!("{}: read from its baked file in {:.0} ms", self.name(), clock.elapsed().as_secs_f32() * 1000.0);
+                Ok(w)
+            }
+            Some(Err(why)) => {
+                bevy::log::warn!("{}: not reading {} ({why}); making it", self.name(), baked::path(self).display());
+                self.generate()
+            }
+            None => self.generate(),
         }
     }
 }

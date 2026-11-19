@@ -1,1 +1,3 @@
 /target
+# Baked presets (`maze --bake`): made from the code, not kept with it.
+/assets/worlds/
