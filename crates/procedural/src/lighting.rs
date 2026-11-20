@@ -16,7 +16,7 @@
 //! faces as on any; a few real lights kept on the lamps nearest the camera
 //! light what moves, and not these faces (they're baked already).
 
-use bevy::math::{Vec2, Vec3};
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, MAT_COUNT, Mat};
 
@@ -472,7 +472,7 @@ pub fn bake(b: &mut Builder) -> Option<Baked> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::procedural::mesh::{Uv, srgb};
+    use crate::mesh::{Uv, srgb};
 
     /// A room 6 by 4, 3 high, its floor, walls and ceiling drawn, a lamp
     /// in the middle of its ceiling; and a floor outside it, unlit.
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn a_city_is_baked_and_open_country_isnt() {
-        use crate::procedural::{Kind, ProcSettings, generate};
+        use crate::{Kind, ProcSettings, generate};
         // A city: lamps, an atlas no bigger than it may be, its texels
         // half a metre, every vertex of every mesh placed in it.
         let w = generate(&ProcSettings { kind: Kind::City, ..Default::default() }, 4).unwrap();

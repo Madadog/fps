@@ -24,8 +24,8 @@
 
 use std::f32::consts::TAU;
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, Mat, TreeKind, Uv, mix, rand, scale, srgb, tree};
 use super::noise::fbm;
@@ -592,35 +592,6 @@ mod tests {
     }
 
     #[test]
-    fn walking_up_the_road_stays_on_it() {
-        // A body walked along the way up (steering at each next node) gets a
-        // good way up without falling off.
-        use crate::player::{MoveInput, Player, step};
-        let s = MountainSettings { height: 60.0, ..MountainSettings::default() };
-        let w = generate(&s, 2).unwrap();
-        let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
-        let settings = crate::PlayerSettings::default();
-        let path = w.nav.path(w.start, w.goal);
-        let mut p = Player::default();
-        let first = w.nav.nodes[path[0] as usize];
-        p.place(first + Vec3::Y * 1.0, Vec3::NEG_Z);
-        let mut next = 1;
-        for _ in 0..60 * 120 {
-            let Some(&k) = path.get(next) else { break };
-            let target = w.nav.nodes[k as usize];
-            let to = Vec3::new(target.x - p.pos.x, 0.0, target.z - p.pos.z);
-            if to.length() < 1.5 {
-                next += 1;
-                continue;
-            }
-            p.yaw = (-to.x).atan2(-to.z);
-            step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::new(0.0, 1.0), ..MoveInput::default() }, 1.0 / 60.0);
-            assert!(p.pos.y > -2.0, "fell off at {}", p.pos);
-        }
-        assert!(p.pos.y > s.height * 0.5, "only got to {}", p.pos);
-    }
-
-    #[test]
     fn every_face_faces_out_of_the_mountain() {
         for f in [1.0, 0.0] {
             // (No trees: their trunks are sunk into the ground.)
@@ -643,26 +614,6 @@ mod tests {
             }
             assert!(inside * 400 < tested, "{f}: {inside} of {tested} face in");
         }
-    }
-
-    #[test]
-    #[ignore]
-    fn how_long_walking_on_ten_kilometres_takes() {
-        // A body walking up the road at the foot of the highest mountain.
-        use crate::player::{MoveInput, Player, step};
-        let t = std::time::Instant::now();
-        let w = generate(&MountainSettings { height: 10_000.0, ..MountainSettings::default() }, 1).unwrap();
-        eprintln!("made in {:.0} ms, {} triangles, cell {:.0} m", t.elapsed().as_secs_f64() * 1000.0, w.collision.len(), w.cell);
-        let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
-        let settings = crate::PlayerSettings::default();
-        let mut p = Player::default();
-        let at = w.nav.nodes[w.start as usize];
-        p.place(at + Vec3::Y, Vec3::Z);
-        let t = std::time::Instant::now();
-        for _ in 0..600 {
-            step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::new(0.0, 1.0), ..MoveInput::default() }, 1.0 / 60.0);
-        }
-        eprintln!("a step: {:.1} µs; from {at} got to {}", t.elapsed().as_secs_f64() * 1e6 / 600.0, p.pos);
     }
 
     #[test]

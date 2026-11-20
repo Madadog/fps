@@ -2,7 +2,7 @@
 
 use std::f32::consts::FRAC_1_SQRT_2 as D;
 
-use bevy::math::Vec2;
+use bevy_math::Vec2;
 
 /// Sixteen evenly spaced unit gradients.
 const GRADS: [(f32, f32); 16] = [

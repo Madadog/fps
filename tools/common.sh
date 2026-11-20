@@ -27,11 +27,18 @@ usage() {
 # wherever its source is and judges them fresh by the files' times, so
 # another tree's build into the same target would be taken for this one's
 # (`cargo build` here would then say it's fresh and leave the other's game
-# in place). A setting of its own for the game's package alone keeps its
-# builds apart while the dependencies' are shared: codegen-units ($2, one
-# number for each kind of tree, not 256), which changes nothing it does.
+# in place). A setting of its own for the game's packages alone (and the
+# worlds' crates, where the tree has them) keeps its builds apart while the
+# dependencies' are shared: codegen-units ($2, one number for each kind of
+# tree, not 256), which changes nothing they do.
 apart() {
     local tree=$1 units=$2 sub=$3
     shift 3
-    (cd "$tree" && cargo "$sub" "${CONFIG[@]}" --config "profile.dev.package.maze.codegen-units=$units" "$@")
+    local own=()
+    for p in maze procedural presets; do
+        if [ $p = maze ] || [ -d "$tree/crates/$p" ]; then
+            own+=(--config "profile.dev.package.$p.codegen-units=$units")
+        fi
+    done
+    (cd "$tree" && cargo "$sub" "${CONFIG[@]}" "${own[@]}" "$@")
 }

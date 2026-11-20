@@ -1,17 +1,17 @@
 //! Static triangle-soup collision: a uniform grid for broad phase and
 //! capsule / sphere vs triangle tests for narrow phase. Moving solids (the
-//! props, simulated in [`crate::physics`], and the vehicles) sit on top:
+//! props, simulated in the game's `physics`, and the vehicles) sit on top:
 //! characters are pushed out of them like out of walls, and rays stop at
 //! them. Boxes are tested here; other shapes by parry's queries. With many
 //! about, a ray or a body looks only at those binned into the columns about
 //! it.
 
-use bevy::prelude::*;
-use rapier3d::parry::query::{self, Ray};
-use rapier3d::parry::shape::{Cylinder, Segment, SharedShape, Triangle};
-use rapier3d::prelude::Pose;
+use bevy_math::prelude::*;
+use parry3d::math::Pose;
+use parry3d::query::{self, Ray};
+use parry3d::shape::{Cylinder, Segment, SharedShape, Triangle};
 
-use crate::procedural::Pane;
+use crate::Pane;
 
 /// What shape a moving solid is (centred on its middle, upright along y).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -126,12 +126,13 @@ pub struct Broken {
 /// A broken triangle is put here, far below anything, out of the way.
 const PARKED: f32 = -1.0e6;
 
-#[derive(Resource, Default)]
+#[derive(Default)]
+#[cfg_attr(feature = "bevy", derive(bevy_ecs::prelude::Resource))]
 pub struct CollisionWorld {
     /// The height of the water's surface, wherever there's water (none:
     /// minus infinity). Water isn't solid: things swim in it.
     pub water: f32,
-    /// A surf map's: steep slopes are slid on ([`crate::player`]).
+    /// A surf map's: steep slopes are slid on (the game's `player`).
     pub surf: bool,
     /// Moving boxes, refreshed every frame by the physics
     /// ([`Self::boxes`]), and where they are for finding those about
@@ -144,7 +145,7 @@ pub struct CollisionWorld {
     /// and shoots out of from inside.
     pub skip: std::ops::Range<usize>,
     /// More of them that rays go through for now: the vehicle a creature
-    /// sits in, while it looks out of it ([`crate::enemies`]).
+    /// sits in, while it looks out of it (the game's `enemies`).
     pub inside: std::ops::Range<usize>,
     tris: Vec<[Vec3; 3]>,
     origin: Vec3,
@@ -158,13 +159,13 @@ pub struct CollisionWorld {
     /// Panes of glass: their triangles come after all the others (four
     /// each, both ways round, the first at `pane_first`), solid until
     /// they're broken; and those broken, for the world's drawing and the
-    /// simulation to catch up with ([`crate::windows`], [`crate::props`]).
+    /// simulation to catch up with (the game's `windows`, `props`).
     panes: Vec<Pane>,
     pane_first: u32,
     broken: Vec<bool>,
     pub breaks: Vec<Broken>,
-    pub(crate) unsimulated: Vec<u32>,
-    /// A floor that moves (see [`crate::swell`]): its triangles the first
+    pub unsimulated: Vec<u32>,
+    /// A floor that moves (see the game's `swell`): its triangles the first
     /// so many, binned over all the heights they reach, rewritten as it
     /// moves.
     floor: Option<FloorTris>,

@@ -17,8 +17,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, Mat, TreeKind, Walls, at, rand, scale, srgb, tree, vary};
 use super::{NavGraph, World, finish, plural};

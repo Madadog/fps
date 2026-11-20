@@ -46,10 +46,8 @@ use crate::javelin::{Flight, LEAD};
 use crate::sfx::{Sfx, Sound};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
 
-/// Collision radius of the player (capsule when walking, sphere otherwise).
-pub const RADIUS: f32 = 0.35;
-/// Half the length of the walking capsule's core segment (total height 1.7 m).
-pub const HALF: f32 = 0.5;
+/// The body's size and how hard it falls (the worlds are made for them).
+pub use procedural::body::{GRAVITY, HALF, RADIUS};
 /// Crouching (Ctrl, walking without the surfboard), the body's middle
 /// comes down this far, its feet staying where they are: it's twice that
 /// shorter, and so is the eye's height; it gets there in so long (s).
@@ -57,7 +55,6 @@ pub const CROUCH: f32 = 0.3;
 const CROUCH_TIME: f32 = 0.15;
 /// Eye height above the capsule centre when walking.
 pub const EYE: f32 = 0.6;
-pub const GRAVITY: f32 = 22.0;
 /// A cylinder's flat bottom is lifted onto edges walked into up to this
 /// high (m): a capsule's round one rides over about half as much.
 const STEP_UP: f32 = 0.3;

@@ -3,12 +3,20 @@ name = "maze"
 version = "0.1.0"
 edition = "2024"
 
+# The worlds and how they're made are a crate of their own
+# (crates/procedural), so that the preset worlds can be made while the game
+# is built (crates/presets) rather than when it's played.
+[workspace]
+members = ["crates/procedural", "crates/presets"]
+# (`cargo test`, `cargo clippy` and the rest take in all three.)
+default-members = [".", "crates/procedural", "crates/presets"]
+
 [dependencies]
 bevy = "0.20.1"
 bevy_egui = "0.43"
 rapier3d = { version = "0.36", features = ["profiler"] }
-# Compresses the baked presets (src/procedural/baked.rs); Bevy has it already.
-ruzstd = "0.9"
+procedural = { path = "crates/procedural", features = ["bevy"] }
+presets = { path = "crates/presets" }
 
 # Bevy is very slow without optimizations; keep our own crate quick to compile
 # but optimize all dependencies.
@@ -16,4 +24,12 @@ ruzstd = "0.9"
 opt-level = 1
 
 [profile.dev.package."*"]
+opt-level = 3
+
+# The generators as presets' build script runs them: as quick as in the game
+# (build scripts' own dependencies otherwise get no optimization at all).
+[profile.dev.package.procedural]
+opt-level = 1
+
+[profile.release.build-override]
 opt-level = 3

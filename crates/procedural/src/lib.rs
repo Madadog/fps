@@ -1,8 +1,16 @@
+//! The game's worlds and how they're made, a crate of its own so that the
+//! preset worlds can be made while the game is built (the `presets` crate
+//! bakes them: [`baked`]). As well as the generators here, it has what
+//! they're made with and of: the mazes ([`maze`] on the tilings of
+//! [`geometry`], built into meshes by [`build`] and [`mesher`]), the
+//! collision world that says what's solid ([`collision`]), structures of
+//! props ([`structures`]), and the body they're made to fit ([`body`]).
+//!
 //! Procedural worlds: floating islands, terrain, cities, a megastructure, a
 //! floating course, surf maps, a staircase of blocks in the sky, pillars
 //! hanging over far-off ground, a mountain with a path round it, a floor of
 //! rolling waves, and two for testing the physics on (a field of towers, a
-//! proving ground: [`testbed`]); and the hand-made ones ([`presets`]).
+//! proving ground: `testbed`); and the hand-made ones ([`Preset`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph (and some, props to stand on it: [`World::build`]). The graph's nodes play the part a maze's cells do: the
@@ -10,21 +18,28 @@
 //! graph, and they drive cell tracking, path hints and where you respawn
 //! after a fall.
 
-mod baked;
+pub mod baked;
+pub mod body;
+pub mod build;
 mod city;
+pub mod collision;
 mod columns;
 mod course;
 mod floorplan;
+pub mod geometry;
 pub mod lighting;
 mod interior;
 mod islands;
 mod megastructure;
+pub mod maze;
 pub mod mesh;
+pub mod mesher;
 mod metro;
 mod mountain;
 mod noise;
 mod stairs;
-mod surf;
+pub mod structures;
+pub mod surf;
 mod terrain;
 mod testbed;
 mod valley;
@@ -34,9 +49,8 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::OnceLock;
 
-use bevy::math::{Vec2, Vec3, Vec3Swizzles};
+use bevy_math::{Vec2, Vec3, Vec3Swizzles};
 
-pub use baked::bake;
 pub use city::{CityLayout, CitySettings};
 pub use columns::ColumnSettings;
 pub use course::{Barrier, CourseSettings};
@@ -557,7 +571,7 @@ pub struct World {
     /// The surface of the sea, if there is one.
     pub water: Option<f32>,
     /// A surf map: steep slopes are slid on, and the air steered through
-    /// as in the old shooters ([`crate::player`]).
+    /// as in the old shooters (the game's `player`).
     pub surf: bool,
     /// Props it's built with, standing on it (or dropped onto it) when
     /// it's made: the world's own, gone with it.
@@ -570,13 +584,13 @@ pub struct World {
     /// somewhere to drive.
     pub park: bool,
     /// Below this height, whatever's fallen has fallen off the world (none:
-    /// a way under the lowest of it, see [`crate::CurrentWorld::fall_limit`]).
+    /// a way under the lowest of it, see the game's `CurrentWorld::fall_limit`).
     pub fall: Option<f32>,
     /// How far it's to be seen, out to where the fog hides everything
     /// (none: by its size).
     pub sight: Option<f32>,
     /// A floor that moves (its triangles the first of [`World::collision`]:
-    /// see [`crate::swell`]).
+    /// see the game's `swell`).
     pub floor: Option<Floor>,
 }
 
@@ -683,7 +697,7 @@ impl Preset {
         }
     }
 
-    /// Its short name: its baked file's ([`baked::path`]).
+    /// Its short name, which its baked copy goes by (see [`baked`]).
     pub fn key(self) -> &'static str {
         match self {
             Preset::Valley => "valley",
@@ -696,23 +710,6 @@ impl Preset {
         match self {
             Preset::Valley => valley::generate(),
             Preset::City => metro::generate(),
-        }
-    }
-
-    /// Read from its baked file if the code as it is now baked it (see
-    /// [`baked`]), or else made from scratch.
-    pub fn load(self) -> Result<World, String> {
-        let clock = std::time::Instant::now();
-        match baked::load(self) {
-            Some(Ok(w)) => {
-                bevy::log::info!("{}: read from its baked file in {:.0} ms", self.name(), clock.elapsed().as_secs_f32() * 1000.0);
-                Ok(w)
-            }
-            Some(Err(why)) => {
-                bevy::log::warn!("{}: not reading {} ({why}); making it", self.name(), baked::path(self).display());
-                self.generate()
-            }
-            None => self.generate(),
         }
     }
 }
@@ -767,7 +764,7 @@ mod tests {
             let surf = SurfSettings { stages: 3, one_sided, ..SurfSettings::default() };
             v.push((format!("surf {one_sided}"), ProcSettings { kind: Kind::Surf, surf, ..ProcSettings::default() }));
         }
-        for (count, walls, stuff) in [(12, true, None), (3, false, Some(crate::physics::Stuff::Steel)), (40, true, None)] {
+        for (count, walls, stuff) in [(12, true, None), (3, false, Some(crate::structures::Stuff::Steel)), (40, true, None)] {
             let towers = TowerSettings { count, walls, stuff, ..TowerSettings::default() };
             v.push((format!("towers {count} {walls}"), ProcSettings { kind: Kind::Towers, towers, ..ProcSettings::default() }));
         }

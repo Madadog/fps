@@ -19,8 +19,8 @@
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::city::{self, Counts, Kind, Lot, OFFICE, Y_MARK, Y_PARK, Y_PAVE, Y_ROAD, pick, strip_decal};
 use super::interior::{self, FLATS_GLASS, Finish, Fixture, OFFICE_GLASS, Shell};

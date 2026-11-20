@@ -11,8 +11,8 @@
 
 use std::f32::consts::{PI, TAU};
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::interior::{self, FLATS_GLASS, Finish, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, mix, ngon, rand, scale, srgb, tree, vary};

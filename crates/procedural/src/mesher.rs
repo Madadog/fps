@@ -12,9 +12,9 @@
 
 use std::collections::VecDeque;
 
-use bevy::color::{ColorToComponents, LinearRgba};
-use bevy::math::Vec3;
-use bevy::platform::collections::HashMap;
+use bevy_color::{ColorToComponents, LinearRgba};
+use bevy_math::Vec3;
+use bevy_platform::collections::HashMap;
 
 use crate::build::{MeshBuf, Style, Surface};
 

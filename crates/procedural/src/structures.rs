@@ -4,16 +4,201 @@
 //! hinges, blocks and balls on a slope. Each is a plain function giving its
 //! pieces (and the joints between them, or to the world), built about a
 //! point on the ground, for the worlds made to test the physics
-//! ([`crate::procedural`]) and, one day, the spawn menu.
+//! (the towers and the proving ground) and, one day, the spawn menu.
 //!
 //! What's built to stand is put exactly where it rests, each piece on those
 //! under it, and asleep, so a field of thousands costs nearly nothing until
 //! something touches it; what's dropped is awake from the start.
+//!
+//! Also here: what the props are, as the game simulates them (its
+//! `physics`): their shapes ([`Shape`]), what they're made of ([`Stuff`])
+//! and how they're joined ([`Joint`]).
 
-use bevy::prelude::*;
+use bevy_math::{EulerRot, Mat3, Quat, Vec2, Vec3};
 
+use crate::collision::Form;
 use crate::maze::Rng;
-use crate::physics::{Joint, Shape, Stuff};
+
+/// What a prop is shaped like (m; centred on its middle, upright along y).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    /// Width, height and depth.
+    Box(Vec3),
+    /// Radius.
+    Ball(f32),
+    /// Radius and the length of its straight middle.
+    Capsule(f32, f32),
+    /// Radius and height.
+    Cylinder(f32, f32),
+    /// Radius of the base and height (the point up).
+    Cone(f32, f32),
+    /// A ramp, so wide, high and long: rising from nothing at its near end
+    /// (+z) to its full height at the far end.
+    Wedge(Vec3),
+}
+
+impl Shape {
+    /// As the collision tests see it: what it is, and half its size each
+    /// way (its bounding box).
+    pub fn form(&self) -> (Form, Vec3) {
+        match *self {
+            Shape::Box(size) => (Form::Cuboid, size * 0.5),
+            Shape::Ball(r) => (Form::Ball(r), Vec3::splat(r)),
+            Shape::Capsule(r, len) => (Form::Capsule { half: len * 0.5, radius: r }, Vec3::new(r, len * 0.5 + r, r)),
+            Shape::Cylinder(r, h) => (Form::Cylinder { half: h * 0.5, radius: r }, Vec3::new(r, h * 0.5, r)),
+            Shape::Cone(r, h) => (Form::Cone { half: h * 0.5, radius: r }, Vec3::new(r, h * 0.5, r)),
+            Shape::Wedge(size) => (Form::Wedge, size * 0.5),
+        }
+    }
+
+    /// Its biggest size across (m).
+    pub fn size(&self) -> f32 {
+        self.form().1.max_element() * 2.0
+    }
+
+    pub fn volume(&self) -> f32 {
+        use std::f32::consts::PI;
+        match *self {
+            Shape::Box(s) => s.x * s.y * s.z,
+            Shape::Ball(r) => 4.0 / 3.0 * PI * r * r * r,
+            Shape::Capsule(r, len) => PI * r * r * len + 4.0 / 3.0 * PI * r * r * r,
+            Shape::Cylinder(r, h) => PI * r * r * h,
+            Shape::Cone(r, h) => PI * r * r * h / 3.0,
+            Shape::Wedge(s) => s.x * s.y * s.z * 0.5,
+        }
+    }
+}
+
+/// What a prop is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Stuff {
+    /// A light wooden crate (hollow): 1 m across weighs 30 kg.
+    #[default]
+    Crate,
+    Wood,
+    Stone,
+    Steel,
+    Rubber,
+    Ice,
+    Foam,
+}
+
+impl Stuff {
+    pub const ALL: [Stuff; 7] = [Stuff::Crate, Stuff::Wood, Stuff::Stone, Stuff::Steel, Stuff::Rubber, Stuff::Ice, Stuff::Foam];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Stuff::Crate => "Crate",
+            Stuff::Wood => "Wood",
+            Stuff::Stone => "Stone",
+            Stuff::Steel => "Steel",
+            Stuff::Rubber => "Rubber",
+            Stuff::Ice => "Ice",
+            Stuff::Foam => "Foam",
+        }
+    }
+
+    /// How heavy (kg/m³), how much it grips (friction) and bounces.
+    pub fn density(self) -> f32 {
+        match self {
+            Stuff::Crate => 30.0,
+            Stuff::Wood => 600.0,
+            Stuff::Stone => 2400.0,
+            Stuff::Steel => 7800.0,
+            Stuff::Rubber => 1100.0,
+            Stuff::Ice => 900.0,
+            Stuff::Foam => 40.0,
+        }
+    }
+
+    pub fn friction(self) -> f32 {
+        match self {
+            Stuff::Crate | Stuff::Wood => 0.6,
+            Stuff::Stone => 0.7,
+            Stuff::Steel => 0.4,
+            Stuff::Rubber => 1.1,
+            Stuff::Ice => 0.02,
+            Stuff::Foam => 0.8,
+        }
+    }
+
+    pub fn bounce(self) -> f32 {
+        match self {
+            Stuff::Rubber => 0.85,
+            Stuff::Foam => 0.3,
+            Stuff::Steel => 0.2,
+            Stuff::Ice => 0.05,
+            _ => 0.15,
+        }
+    }
+
+    /// How much it takes to break, for each metre of its size (the cube
+    /// root of its volume); none: it doesn't break.
+    pub fn strength(self) -> Option<f32> {
+        match self {
+            Stuff::Crate => Some(120.0),
+            Stuff::Wood => Some(160.0),
+            Stuff::Ice => Some(80.0),
+            Stuff::Foam => Some(50.0),
+            Stuff::Stone | Stuff::Steel | Stuff::Rubber => None,
+        }
+    }
+}
+
+/// Ways of holding props together, or to the world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joint {
+    /// Stuck together as they are.
+    Weld,
+    /// Turning about the axis out of the second surface, the first thing
+    /// put face to face against it (an axle, a door's hinge).
+    Hinge,
+    /// A hinge with a motor turning it.
+    Motor,
+    /// Turning every way about the point where they meet.
+    Ball,
+    /// Sliding in and out along the axis out of the second surface, and no
+    /// other way.
+    Slider,
+    /// No further apart than they are now.
+    Rope,
+    /// Pulled back to how far apart they are now, springily.
+    Spring,
+}
+
+impl Joint {
+    pub const ALL: [Joint; 7] = [Joint::Weld, Joint::Hinge, Joint::Motor, Joint::Ball, Joint::Slider, Joint::Rope, Joint::Spring];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Joint::Weld => "Weld",
+            Joint::Hinge => "Hinge",
+            Joint::Motor => "Motor",
+            Joint::Ball => "Ball joint",
+            Joint::Slider => "Slider",
+            Joint::Rope => "Rope",
+            Joint::Spring => "Spring",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Joint::Weld => "sticks the two together just as they are",
+            Joint::Hinge => "the first turns against the second about the axis out of its surface (wheels, doors)",
+            Joint::Motor => "a hinge that turns by itself, at the motor speed",
+            Joint::Ball => "the first is put against the second, and turns any way about where they meet",
+            Joint::Slider => "slides along the axis out of the second surface, and no other way",
+            Joint::Rope => "a rope from one point to the other: no further apart than now",
+            Joint::Spring => "a spring from one point to the other, pulling back to how far apart they are now",
+        }
+    }
+
+    /// Puts the first thing against the second (rather than keeping it
+    /// where it is).
+    pub fn snaps(self) -> bool {
+        matches!(self, Joint::Hinge | Joint::Motor | Joint::Ball)
+    }
+}
 
 /// A prop to make: what it's shaped like and made of, where its middle is
 /// and how it's turned; asleep from the start (built standing still) or
@@ -54,7 +239,7 @@ impl Piece {
 
 /// One end of a [`Link`]: which piece (by its place among the build's; none:
 /// the world), a point on it and the way out of its surface there (in the
-/// world), as [`crate::physics::Physics::join`] takes them.
+/// world), as the game's `Physics::join` takes them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tie {
     pub piece: Option<usize>,
@@ -354,109 +539,4 @@ pub fn on_slope(at: Vec3, up: Vec3, down: Vec3, things: &[(Shape, Stuff)], apart
         b.pieces.push(Piece::new(shape, stuff, at + across * side + up * lift, rot));
     }
     b
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::physics::Physics;
-
-    /// Floor at y = 0, 120 m across, in two triangles.
-    fn ground() -> Physics {
-        let mut physics = Physics::new();
-        let c = |x: f32, z: f32| Vec3::new(x, 0.0, z);
-        physics.set_world(&[[c(-60.0, -60.0), c(-60.0, 60.0), c(60.0, 60.0)], [c(-60.0, -60.0), c(60.0, 60.0), c(60.0, -60.0)]]);
-        physics
-    }
-
-    /// No two pieces of `b` overlap (by their boxes, a little shrunk) and
-    /// none sinks into the ground.
-    fn apart(b: &Build, what: &str) {
-        use crate::collision::Obb;
-        let obb = |p: &Piece| {
-            let (form, half) = p.shape.form();
-            Obb { pos: p.pos, rot: p.rot, half: half - 0.004, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form }
-        };
-        let mut world = crate::collision::CollisionWorld::new(Vec::new(), 4.0);
-        let mut scratch = Vec::new();
-        for (k, p) in b.pieces.iter().enumerate() {
-            let low = (0..8).map(|c| {
-                let half = p.shape.form().1;
-                let sign = |bit: i32| if c & bit == 0 { -1.0 } else { 1.0 };
-                (p.pos + p.rot * (half * Vec3::new(sign(1), sign(2), sign(4)))).y
-            });
-            let low = if matches!(p.shape, Shape::Box(_)) { low.fold(f32::MAX, f32::min) } else { p.pos.y - p.reach() };
-            assert!(low > -1e-4, "{what}: piece {k} sinks to {low}");
-            world.boxes_mut().clear();
-            world.boxes_mut().extend(b.pieces.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, q)| obb(q)));
-            if matches!(p.shape, Shape::Box(_)) {
-                assert!(!crate::physics::overlaps(&mut world, &obb(p), &mut scratch), "{what}: piece {k} at {} overlaps another", p.pos);
-            }
-        }
-    }
-
-    #[test]
-    fn what_is_built_fits_together() {
-        let at = Vec3::new(1.0, 0.0, -2.0);
-        apart(&stack(at, 2, 6, 0.8, Stuff::Wood, 0.3), "stack");
-        apart(&crisscross(at, 8, 1.5, Stuff::Wood, 0.3), "crisscross");
-        apart(&brick_tower(at, 3, 10, 1.0, Stuff::Stone, 0.4), "brick tower");
-        apart(&wall(at, 6, 7, 1.0, Stuff::Stone, -0.2), "wall");
-        apart(&pyramid(at, 5, 1.0, Stuff::Crate, 0.1), "pyramid");
-        apart(&triangle(at, 6, 1.0, Stuff::Crate, 0.1), "triangle");
-        apart(&dominoes(at, 30, Vec3::new(0.12, 1.0, 0.5), 0.55, 0.6, Stuff::Wood, 0.0), "dominoes");
-        apart(&heap(at, 40, 1.0, 4.0, Stuff::Crate, &mut Rng::new(3)), "heap");
-        // A brick tower's courses each have a ring of bricks round them,
-        // and lap at the corners: 4n - 2 a course.
-        let tower = brick_tower(Vec3::ZERO, 4, 6, 1.0, Stuff::Stone, 0.0);
-        assert_eq!(tower.pieces.len(), 6 * (4 * 4 - 2));
-        assert!((tower.top() - 6.0 * 0.3).abs() < 1e-4, "{}", tower.top());
-        let (lo, hi) = tower.footprint();
-        assert!((hi - lo).max_element() < 4.0 + 2.0 * 0.6, "{lo} {hi}");
-    }
-
-    /// Everything of `b` made in `physics` (asleep as it says), joined as it
-    /// says: their bodies.
-    fn put(physics: &mut Physics, b: &Build) -> Vec<rapier3d::prelude::RigidBodyHandle> {
-        let bodies: Vec<_> = b.pieces.iter().map(|p| physics.add_built(p.shape, p.stuff, p.pos, p.rot, p.asleep)).collect();
-        let end = |physics: &Physics, t: Tie| {
-            crate::physics::End { body: t.piece.map_or(physics.ground, |k| bodies[k]), point: t.point, normal: t.normal }
-        };
-        for l in &b.links {
-            let (a, c) = (end(physics, l.a), end(physics, l.b));
-            physics.join_built(l.kind, a, c, &crate::physics::JointSettings::default()).expect("joined");
-        }
-        physics.settle();
-        bodies
-    }
-
-    fn run(physics: &mut Physics, seconds: f32) {
-        for _ in 0..(seconds * 60.0) as usize {
-            physics.step(1.0 / 60.0);
-        }
-    }
-
-    #[test]
-    fn bridges_and_pendulums_hang_as_they_were_built() {
-        // Built, they settle (a centimetre or so) and sleep; woken, the bridge sags a little
-        // (as its joints give) and holds, and the balls hang where they were.
-        let mut physics = ground();
-        let mut b = bridge(Vec3::new(-6.0, 3.0, 0.0), Vec3::new(6.0, 3.0, 0.0), 10, 1.6, 0.12, Stuff::Wood);
-        b.add(pendulums(Vec3::new(0.0, 5.0, 8.0), Vec3::X, 5, 0.3, 2.5, Stuff::Steel));
-        let bodies = put(&mut physics, &b);
-        let at = |physics: &Physics| bodies.iter().map(|h| physics.pose(*h).unwrap().0).collect::<Vec<_>>();
-        run(&mut physics, 2.0);
-        let most = at(&physics).iter().zip(&b.pieces).map(|(now, p)| now.distance(p.pos)).fold(0.0, f32::max);
-        assert!(most < 0.03 && physics.world.islands.num_active_bodies() == 0, "moved {most} m while asleep");
-        // (Its middle settles some 0.6 m down by 9 s, with the solver's 4
-        // iterations; 0.4 m with 8, 0.25 m with 16.)
-        physics.rouse(true);
-        run(&mut physics, 9.0);
-        let then = at(&physics);
-        run(&mut physics, 3.0);
-        for (k, ((p, before), now)) in b.pieces.iter().zip(&then).zip(at(&physics)).enumerate() {
-            let (most, since) = if k < 10 { (0.8, 0.05) } else { (0.02, 0.02) };
-            assert!(now.distance(p.pos) < most && now.distance(*before) < since, "piece {k} from {} to {before} and {now}", p.pos);
-        }
-    }
 }

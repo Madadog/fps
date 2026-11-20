@@ -4,8 +4,8 @@
 
 use std::f32::consts::TAU;
 
-use bevy::color::{ColorToComponents, LinearRgba, Srgba};
-use bevy::math::{Vec2, Vec3};
+use bevy_color::{ColorToComponents, LinearRgba, Srgba};
+use bevy_math::{Vec2, Vec3};
 
 use crate::build::MeshBuf;
 use crate::maze::Rng;
@@ -211,7 +211,7 @@ impl Walls {
 }
 
 /// A pane of glass in a window: drawn and broken on its own
-/// ([`crate::windows`]), solid until it's broken. Its middle, half its
+/// (the game's `windows`), solid until it's broken. Its middle, half its
 /// size along and up (as vectors in its plane), and which way it faces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pane {
@@ -244,7 +244,7 @@ pub struct Builder {
     /// Panes of glass: in neither the meshes nor the collision.
     pub panes: Vec<Pane>,
     /// The ways about the buildings that can be gone into
-    /// ([`super::floorplan`]).
+    /// (`floorplan`).
     pub indoors: super::floorplan::Indoors,
     /// The lamps in them, the spaces they light, and the faces drawn (for
     /// [`super::lighting::bake`]).

@@ -2,17 +2,25 @@
 # Checks that the tests catch a change (a fix undone, say) without touching
 # the working tree:
 #
-#   tools/mutate.sh FILE OLD NEW [OLD NEW...] [-f FILE OLD NEW...] -- [TEST ARGS...]
+#   tools/mutate.sh [-b] FILE OLD NEW [OLD NEW...] [-f FILE OLD NEW...] -- [TEST ARGS...]
 #
 # Copies the working tree (changes and all) to TARGET/mutate/tree, swaps
 # each OLD there for its NEW (OLD must be in its FILE exactly once; -f moves
 # on to another file) and runs `cargo test TEST ARGS` in it, its builds
-# kept apart from this tree's (see apart in tools/common.sh). Prints the
+# kept apart from this tree's (see apart in tools/common.sh), and the
+# presets not baked into it (MAZE_NO_BAKE) unless -b says to: a change to
+# the generators would bake them again for every try, and one that breaks
+# them would stop the build before the tests could say so. Prints the
 # tests that failed and the totals, then CAUGHT (exit 0: a test failed),
 # MISSED (exit 1: they all passed) or NOT TRIED (exit 2: an OLD wasn't there
 # just once, or the change didn't build).
 
 source "$(dirname "$0")/common.sh"
+bake=
+if [ "${1:-}" = -b ]; then
+    bake=1
+    shift
+fi
 [ $# -ge 3 ] || usage
 swaps=() file=$1
 shift
@@ -33,9 +41,8 @@ done
 tree=$TARGET/mutate/tree
 mkdir -p "$tree"
 # (Copied afresh each time, not keeping the files' times, so the build
-# can't take the copy for what it built last time; not the baked presets,
-# big and only ever a short cut.)
-rsync -rlpD --delete --exclude=/target --exclude=/.git --exclude=/assets/worlds "$ROOT/" "$tree/"
+# can't take the copy for what it built last time.)
+rsync -rlpD --delete --exclude=/target --exclude=/.git "$ROOT/" "$tree/"
 python3 -I - "$tree" "${swaps[@]}" <<'EOF' || exit 2
 import sys
 tree, swaps = sys.argv[1], sys.argv[2:]
@@ -50,7 +57,11 @@ EOF
 
 log=$TARGET/mutate/log
 set +e
-apart "$tree" 254 test "$@" >"$log" 2>&1
+if [ -n "$bake" ]; then
+    apart "$tree" 254 test "$@" >"$log" 2>&1
+else
+    MAZE_NO_BAKE=1 apart "$tree" 254 test "$@" >"$log" 2>&1
+fi
 status=$?
 set -e
 grep -E '^test .* FAILED$|^test result:' "$log" || true

@@ -18,7 +18,7 @@
 //! whatever that leaves cut off from the streets (a door onto a wall, a
 //! storey no stairs go up to) is left out.
 
-use bevy::math::{Vec2, Vec3, Vec3Swizzles};
+use bevy_math::{Vec2, Vec3, Vec3Swizzles};
 
 use super::NavGraph;
 use crate::collision::CollisionWorld;
@@ -26,7 +26,7 @@ use crate::collision::CollisionWorld;
 /// How far apart the nodes put in between the wanted ones are (m), and how
 /// near any other they may be; how far from a wall a node keeps; how long
 /// an edge may be (but to join what's left apart); the narrowest way kept
-/// (m: room for anyone's body, [`crate::player::RADIUS`] round, to pass).
+/// (m: room for anyone's body, [`crate::body::RADIUS`] round, to pass).
 const SPACING: f32 = 4.0;
 const CROWD: f32 = 2.4;
 const CLEAR: f32 = 0.5;
@@ -468,7 +468,7 @@ pub fn merge(nav: &mut NavGraph, b: &mut super::mesh::Builder) {
 /// and how big round it is (a little off the floor, as a step or a ramp's
 /// slope lifts it, and a hair thinner than it is).
 fn body_at(feet: Vec3) -> (Vec3, Vec3, f32) {
-    use crate::player::{HALF, RADIUS};
+    use crate::body::{HALF, RADIUS};
     (feet + Vec3::Y * (RADIUS + 0.35), feet + Vec3::Y * (2.0 * HALF + RADIUS), RADIUS - 0.05)
 }
 

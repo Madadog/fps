@@ -7,10 +7,8 @@
 //! only produce a soup of convex polygons; [`crate::mesher`] merges coplanar
 //! neighbours and shades the creases.
 
-use bevy::asset::RenderAssetUsages;
-use bevy::color::{LinearRgba, Mix, Srgba};
-use bevy::math::Vec3;
-use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
+use bevy_color::{LinearRgba, Mix, Srgba};
+use bevy_math::Vec3;
 
 use crate::geometry::{Dim, Geometry};
 use crate::maze::Maze;
@@ -61,17 +59,6 @@ impl MeshBuf {
     /// Whether it's to be lit by a lightmap.
     pub fn lightmapped(&self) -> bool {
         !self.uv1.is_empty() && self.uv1.len() == self.positions.len()
-    }
-
-    pub fn into_mesh(self) -> Mesh {
-        let lightmapped = self.lightmapped();
-        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
-            .with_inserted_indices(Indices::U32(self.indices));
-        if lightmapped { mesh.with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, self.uv1) } else { mesh }
     }
 }
 

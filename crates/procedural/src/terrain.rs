@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, Mat, TreeKind, Uv, mix, rand, scale, srgb, tree};
 use super::noise::{fbm, perlin, ridged};

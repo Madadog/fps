@@ -23,8 +23,8 @@
 
 use std::f32::consts::{PI, TAU};
 
-use bevy::color::LinearRgba;
-use bevy::math::{EulerRot, Quat, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{EulerRot, Quat, Vec3};
 
 use super::mesh::{Builder, Mat, Uv, rand, scale, srgb, vary};
 use super::{NavGraph, World, finish, plural};
@@ -149,7 +149,7 @@ const KICKER: f32 = 16.0;
 const LANDING: f32 = 45.0;
 const RUN_UP: f32 = 40.0;
 /// The road's gravity, as the vehicles feel it.
-const G: f32 = crate::player::GRAVITY;
+const G: f32 = crate::body::GRAVITY;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Feature {

@@ -20,14 +20,13 @@
 //! room beside it for the vehicles; a grid of places to walk goes round
 //! what's built, the goal at its far side.
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, Mat, Uv, rand, scale, srgb};
 use super::{NavGraph, World, finish, plural};
 use crate::maze::Rng;
-use crate::physics::{Shape, Stuff};
-use crate::structures::{self, Build};
+use crate::structures::{self, Build, Shape, Stuff};
 
 /// At most so many pieces in a world: past this, fewer towers.
 pub const MOST: usize = 3000;
@@ -331,109 +330,4 @@ pub fn proving(s: &ProvingSettings, seed: u64) -> Result<World, String> {
         things.len(),
     );
     Ok(ground(b, lo, hi, &blocked, build, summary, details))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::physics::{End, JointSettings, Physics};
-    use rapier3d::prelude::RigidBodyHandle;
-
-    /// The world's own props made in a simulation of it, as the game makes
-    /// them (before its ground, which is made off to the side): their bodies.
-    fn simulate(w: &World) -> (Physics, Vec<RigidBodyHandle>) {
-        let mut physics = Physics::new();
-        let bodies: Vec<RigidBodyHandle> = w.build.pieces.iter().map(|p| physics.add_built(p.shape, p.stuff, p.pos, p.rot, p.asleep)).collect();
-        for l in &w.build.links {
-            let end = |t: structures::Tie| End { body: t.piece.map_or(physics.ground, |k| bodies[k]), point: t.point, normal: t.normal };
-            let (a, b) = (end(l.a), end(l.b));
-            physics.join_built(l.kind, a, b, &JointSettings::default()).expect("joined");
-        }
-        physics.set_world(&w.collision);
-        physics.settle();
-        (physics, bodies)
-    }
-
-    fn run(physics: &mut Physics, seconds: f32) {
-        for _ in 0..(seconds * 60.0) as usize {
-            physics.step(1.0 / 60.0);
-        }
-    }
-
-    fn at(physics: &Physics, h: RigidBodyHandle) -> Vec3 {
-        physics.pose(h).map_or(Vec3::NAN, |p| p.0)
-    }
-
-    #[test]
-    fn towers_stand_asleep_until_knocked_down() {
-        let ice = TowerSettings { count: 6, height: 14.0, brick: 0.6, stuff: Some(Stuff::Ice), walls: false };
-        for (seed, s) in [(1, TowerSettings::default()), (2, ice)] {
-            let w = towers(&s, seed).expect("made");
-            let (mut physics, bodies) = simulate(&w);
-            assert!(w.build.pieces.iter().all(|p| p.asleep) && !w.build.pieces.is_empty());
-            run(&mut physics, 4.0);
-            // Untouched, every piece is where it was put (but for the
-            // centimetre or so it came down as it settled), asleep.
-            assert_eq!(physics.world.islands.num_active_bodies(), 0, "seed {seed}");
-            for (k, (p, h)) in w.build.pieces.iter().zip(&bodies).enumerate() {
-                let b = &physics.world.bodies[*h];
-                assert!(b.is_sleeping() && at(&physics, *h).distance(p.pos) < 0.03, "seed {seed}: piece {k} at {} from {}", at(&physics, *h), p.pos);
-            }
-            // The bottom third of the tallest blown out sideways: its top
-            // comes down, and only it (and what it falls on) wakes. (Not so
-            // with towers of ice: what flies off one brings the others down.)
-            let top = (0..bodies.len()).max_by(|a, b| w.build.pieces[*a].pos.y.total_cmp(&w.build.pieces[*b].pos.y)).unwrap();
-            let (tower, high) = (w.build.pieces[top].pos, w.build.pieces[top].pos.y);
-            let near = |p: Vec3| Vec2::new(p.x - tower.x, p.z - tower.z).length() < 4.0;
-            for (k, p) in w.build.pieces.iter().enumerate().filter(|(_, p)| near(p.pos) && p.pos.y < high / 3.0) {
-                let m = physics.world.bodies[bodies[k]].mass().max(1.0);
-                physics.kick(bodies[k], p.pos, Vec3::X * m * 10.0);
-            }
-            run(&mut physics, 5.0);
-            let fell = high - at(&physics, bodies[top]).y;
-            assert!(fell > 1.0, "seed {seed}: the top of the tallest only came down {fell} m");
-            let (awake, asleep) = physics.awake();
-            assert!(s.stuff == Some(Stuff::Ice) || asleep > bodies.len() / 2, "seed {seed}: {awake} awake, {asleep} asleep");
-        }
-    }
-
-    #[test]
-    fn the_proving_ground_stands_ready_and_its_tests_go_as_they_should() {
-        let w = proving(&ProvingSettings::default(), 5).expect("made");
-        let (mut physics, bodies) = simulate(&w);
-        let pieces = &w.build.pieces;
-        run(&mut physics, 6.0);
-        // What's built to stand is where it was put, asleep; the heap has
-        // landed (none fell through the ground or rolled off far).
-        for (k, (p, h)) in pieces.iter().zip(&bodies).enumerate() {
-            let now = at(&physics, *h);
-            if p.asleep {
-                // (What's on the slope a few centimetres down it.)
-                assert!(physics.world.bodies[*h].is_sleeping() && now.distance(p.pos) < 0.06, "piece {k} at {now} from {}", p.pos);
-            } else {
-                let near = Vec2::new(now.x - p.pos.x, now.z - p.pos.z).length() < 12.0;
-                assert!(now.y > 0.0 && now.y < 6.0 && near, "heap crate {k} at {now} from {}", p.pos);
-            }
-        }
-        // Everything woken: ice and steel slide down the slope, the rest of
-        // the blocks hold; the balls and the wheel roll off it.
-        physics.rouse(true);
-        run(&mut physics, 3.0);
-        for (k, p) in pieces.iter().enumerate().filter(|(_, p)| p.pos.y > 1.0 && p.pos.x < -10.0 && p.pos.z < -30.0) {
-            let moved = at(&physics, bodies[k]).distance(p.pos);
-            let goes = matches!(p.shape, Shape::Ball(_) | Shape::Cylinder(..) | Shape::Capsule(..)) || matches!(p.stuff, Stuff::Ice | Stuff::Steel);
-            assert!(if goes { moved > 1.0 } else { moved < 0.1 }, "{:?} {:?} on the slope moved {moved} m", p.stuff, p.shape);
-        }
-        // The first domino knocked over away from the start knocks over
-        // the last.
-        let dominoes: Vec<usize> = (0..pieces.len()).filter(|k| matches!(pieces[*k].shape, Shape::Box(s) if s.y == 1.0 && s.z < 0.2)).collect();
-        assert_eq!(dominoes.len(), 40);
-        let first = pieces[dominoes[0]];
-        let m = physics.world.bodies[bodies[dominoes[0]]].mass();
-        physics.kick(bodies[dominoes[0]], first.pos + Vec3::Y * 0.45, first.rot * Vec3::NEG_Z * m * 3.0);
-        run(&mut physics, 12.0);
-        let last = bodies[*dominoes.last().unwrap()];
-        let up = physics.pose(last).unwrap().1 * Vec3::Y;
-        assert!(up.y < 0.7, "the last domino's still up ({up})");
-    }
 }

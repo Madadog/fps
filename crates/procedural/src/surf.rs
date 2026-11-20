@@ -4,7 +4,7 @@
 //! the face as gravity pulls it down). In a surf world, slopes steeper
 //! than about 45° aren't ground, and the keys in the air only ever add a
 //! little speed across the way the body's going, never take any away (see
-//! [`crate::player`]).
+//! the game's `player`).
 //!
 //! The map is in stages, each a run of ramps with gaps between them,
 //! ridges sloping down along their length (the first steeply, to get going
@@ -17,13 +17,13 @@
 //! and away. Falling off brings the body back to the last platform stood
 //! on. The goal's on the last.
 
-use bevy::color::LinearRgba;
-use bevy::math::{Quat, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Quat, Vec3};
 
 use super::mesh::{Builder, Mat, Uv, scale};
 use super::{NavGraph, World, finish, plural};
+use crate::body::GRAVITY;
 use crate::maze::Rng;
-use crate::player::GRAVITY;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfSettings {
@@ -63,12 +63,12 @@ const START_GRADE: f32 = 0.28;
 
 /// One ramp: its ridge from `a` to `b`, `half` across its foot either side,
 /// `height` from ridge to foot; which faces it has (left, right).
-struct Ramp {
-    a: Vec3,
-    b: Vec3,
-    half: f32,
-    height: f32,
-    faces: (bool, bool),
+pub struct Ramp {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub half: f32,
+    pub height: f32,
+    pub faces: (bool, bool),
 }
 
 impl Ramp {
@@ -78,7 +78,7 @@ impl Ramp {
     }
 
     /// Its faces (to slide on), foot, ends and (one-sided) back wall.
-    fn build(&self, b: &mut Builder, color: LinearRgba) {
+    pub fn build(&self, b: &mut Builder, color: LinearRgba) {
         let (s, down) = (self.side(), Vec3::Y * self.height);
         let (fa, fb) = (self.a - down, self.b - down);
         let left = |p: Vec3, on: bool| if on { p - s * self.half } else { p };
@@ -228,9 +228,6 @@ fn hue_color(h: f32) -> LinearRgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collision::CollisionWorld;
-    use crate::player::{MoveInput, Player, step};
-    use bevy::math::Vec2;
 
     #[test]
     fn stages_go_down_and_away_without_overlapping() {
@@ -239,43 +236,5 @@ mod tests {
         let ys: Vec<f32> = w.nav.nodes.iter().map(|p| p.y).collect();
         assert!(ys.windows(2).all(|p| p[1] < p[0] - 5.0), "{ys:?}");
         assert!(w.surf);
-    }
-
-    #[test]
-    fn strafing_into_a_ramp_holds_the_body_up_on_it() {
-        // A ramp along -z, level, its faces at 56°; the body put on its
-        // right face going along it at 20 m/s.
-        let s = SurfSettings::default();
-        let angle = s.angle.to_radians();
-        let half = s.width * 0.5;
-        let height = half * angle.tan();
-        let mut b = Builder::default();
-        let ramp = Ramp { a: Vec3::new(0.0, height, 0.0), b: Vec3::new(0.0, height, -400.0), half, height, faces: (true, true) };
-        ramp.build(&mut b, LinearRgba::WHITE);
-        let mut world = CollisionWorld::new(b.collision, 4.0);
-        world.surf = true;
-        let settings = crate::PlayerSettings::default();
-        let mut fly = |strafe: f32| {
-            let mut p = Player::default();
-            // Halfway down the right face, just off it.
-            let on = Vec3::new(half * 0.5, height * 0.5, -10.0);
-            let n = Vec3::new(angle.sin(), angle.cos(), 0.0);
-            p.place(on, Vec3::NEG_Z);
-            p.pos = on + n * 1.0;
-            p.vel = Vec3::new(0.0, 0.0, -20.0);
-            let input = MoveInput { dir: Vec2::new(strafe, 0.0), ..MoveInput::default() };
-            for _ in 0..240 {
-                step(&mut p, &mut world, &settings, input, 1.0 / 60.0);
-            }
-            p
-        };
-        // Holding the strafe key into it (left, as it's on the right face):
-        // still on the face 4 s on, and still going along it.
-        let held = fly(-1.0);
-        assert!(held.pos.y > height * 0.15 && held.pos.x > 0.0, "fell off: {}", held.pos);
-        assert!(-held.vel.z > 18.0, "lost speed: {}", held.vel);
-        // Not: slid down off it.
-        let slid = fly(0.0);
-        assert!(slid.pos.y < 0.0, "stayed on: {}", slid.pos);
     }
 }

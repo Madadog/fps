@@ -46,8 +46,8 @@
 //! corridors, and about one each 20 m² in every room, each lighting its own
 //! space ([`super::lighting`]).
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::floorplan::{Floor, Wall, found};
 use super::lighting::{Lamp, Space};
@@ -1339,8 +1339,8 @@ pub fn build_round(b: &mut Builder, s: &Round, rng: &mut Rng) -> Made {
 mod tests {
     use super::*;
     use crate::collision::CollisionWorld;
-    use crate::procedural::NavGraph;
-    use crate::procedural::mesh::srgb;
+    use crate::NavGraph;
+    use crate::mesh::srgb;
 
     fn shell(storeys: usize, roof: bool) -> Shell {
         Shell {
@@ -1454,7 +1454,7 @@ mod tests {
 
     #[test]
     fn every_room_corridor_and_flight_has_a_lamp_and_its_light_stays_in() {
-        use crate::procedural::lighting::{bake, from_rgb9e5};
+        use crate::lighting::{bake, from_rgb9e5};
         // A small building, a wide one (its floors split across too), a
         // warehouse (one hall a storey) and a round tower: every space has
         // a lamp, hanging in it, under its ceiling; baked, the walls inside

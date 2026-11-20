@@ -6,7 +6,7 @@
 //!
 //! The floor is a regular grid (only its heights change) whose triangles
 //! come first in the world's collision; it's drawn and moved by
-//! [`crate::swell`], which also has the collision world and the props'
+//! the game's `swell`, which also has the collision world and the props'
 //! simulation follow it. Off its edge is a fall. The nav graph is a grid
 //! of nodes at its mean height.
 
@@ -14,8 +14,8 @@ use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, rand, srgb};
 use super::{NavGraph, World, finish};
@@ -61,7 +61,7 @@ pub struct Train {
 /// points are and how many each way (x, then z), the trains that move it,
 /// whether they do; its triangles are the first so many of the world's
 /// collision, two to a square of the grid. And the time it's at now (the
-/// simulation's, kept by [`crate::swell`]), for whatever's put down on it
+/// simulation's, kept by the game's `swell`), for whatever's put down on it
 /// to be put on it as it is.
 #[derive(Clone, Debug)]
 pub struct Floor {

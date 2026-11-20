@@ -1,0 +1,11 @@
+[package]
+name = "presets"
+version = "0.1.0"
+edition = "2024"
+description = "The preset worlds, made and baked as the game's built (build.rs), kept in it for the game to read."
+
+[build-dependencies]
+procedural = { path = "../procedural" }
+
+[dev-dependencies]
+procedural = { path = "../procedural" }

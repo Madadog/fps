@@ -33,8 +33,8 @@
 //! for the grapple, a blink or a rocket), and the details say so (reversed,
 //! where they're higher than a safe drop: no way down).
 
-use bevy::color::{Hue, LinearRgba, Oklcha, Srgba};
-use bevy::math::{Vec2, Vec3};
+use bevy_color::{Hue, LinearRgba, Oklcha, Srgba};
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, Mat, Uv, at, mix, ngon, outward, rand, scale, signed_area, srgb};
 use super::noise::fbm;
@@ -626,7 +626,7 @@ fn ways(l: &Layout, w: f32) -> NavGraph {
         } else if rise <= HOP {
             nav.add_jumps(a, b, Vec::new());
             nav.edges.last_mut().unwrap().width = w;
-        } else if rise <= crate::enemies::SAFE_DROP {
+        } else if rise <= crate::body::SAFE_DROP {
             nav.add_drop(hi as u32, lo as u32, Vec::new());
         }
     };
@@ -846,7 +846,7 @@ mod tests {
                     let rise = (ys[e.a as usize] - ys[e.b as usize]).abs();
                     let one_way = !w.nav.adj[e.b as usize].iter().any(|(_, nb)| *nb == e.a);
                     if one_way {
-                        assert!(ys[e.a as usize] > ys[e.b as usize] + HOP && rise <= crate::enemies::SAFE_DROP + 1e-3, "{s:?}: a drop of {rise}");
+                        assert!(ys[e.a as usize] > ys[e.b as usize] + HOP && rise <= crate::body::SAFE_DROP + 1e-3, "{s:?}: a drop of {rise}");
                     } else {
                         assert_eq!(e.jumps, rise > WALK + 1e-3, "{s:?}: a step of {rise}");
                         assert!(rise <= HOP + 1e-3);

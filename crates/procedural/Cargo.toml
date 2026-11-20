@@ -1,0 +1,21 @@
+[package]
+name = "procedural"
+version = "0.1.0"
+edition = "2024"
+description = "The game's worlds and how they're made: mazes, the generators and the presets, and what's solid in them."
+
+[features]
+# What the game needs of it as Bevy sees things: its collision world a resource.
+bevy = ["dep:bevy_ecs"]
+
+# Only the parts of Bevy it needs (not Bevy itself): it's built for
+# crates/presets' build script too, which makes the presets with it.
+[dependencies]
+bevy_color = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_ecs = { version = "0.20.1", default-features = false, optional = true }
+bevy_math = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_platform = { version = "0.20.1", default-features = false, features = ["std"] }
+# As rapier3d has it (so that it's built once for both).
+parry3d = { version = "0.31.1", default-features = false, features = ["required-features", "std", "alloc"] }
+# Compresses the baked presets (baked.rs); Bevy has it already.
+ruzstd = "0.9"

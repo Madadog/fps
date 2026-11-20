@@ -12,14 +12,14 @@
 //! jump edges to those within a jump, and one-way drops to those lower
 //! down within reach.
 
-use bevy::math::{Vec2, Vec3};
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, Mat, Uv, at, mix, outward, rand, scale, signed_area, srgb};
 use super::noise::perlin;
 use super::stairs::{BlockShape, outline};
 use super::{NavGraph, World, finish, plural};
+use crate::body::GRAVITY;
 use crate::maze::Rng;
-use crate::player::GRAVITY;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnSettings {
@@ -296,7 +296,7 @@ pub fn generate(s: &ColumnSettings, seed: u64) -> Result<World, String> {
         nav.add_node(at(p.at, p.top));
     }
     for (i, p) in pillars.iter().enumerate() {
-        for j in bins.near(p.at, p.outer(shape) + widest + reach(-crate::enemies::SAFE_DROP) + 0.5).collect::<Vec<_>>() {
+        for j in bins.near(p.at, p.outer(shape) + widest + reach(-crate::body::SAFE_DROP) + 0.5).collect::<Vec<_>>() {
             if j <= i {
                 continue;
             }
@@ -312,7 +312,7 @@ pub fn generate(s: &ColumnSettings, seed: u64) -> Result<World, String> {
             } else if rise <= CLIMB + 0.05 && apart <= reach(rise) / SPARE * 0.85 {
                 nav.add_jumps(i as u32, j as u32, Vec::new());
                 nav.edges.last_mut().unwrap().width = narrow;
-            } else if rise <= crate::enemies::SAFE_DROP && apart <= reach(-rise) / SPARE * 0.85 {
+            } else if rise <= crate::body::SAFE_DROP && apart <= reach(-rise) / SPARE * 0.85 {
                 nav.add_drop(hi as u32, lo as u32, Vec::new());
             }
         }

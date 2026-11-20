@@ -22,10 +22,14 @@ The scripts take these from the environment:
 In the game's code, `crate::probe!("tag", "...")` prints a line when
 `MAZE_PROBE` names its tag (see `src/probe.rs`).
 
+And one for building: with `MAZE_NO_BAKE` set, the preset worlds aren't baked
+into the game as it's built (see `crates/presets/build.rs`); it makes them
+when they're played instead. `mutate.sh` sets it (unless given `-b`).
+
 **Building another copy of the source into the same target is a trap.** Cargo
-hashes this package's builds the same wherever its source is, and judges them
-fresh by file times. So after a build from another tree, `cargo build` here
-says it's fresh and leaves the other tree's game in place. `compare.sh` and
-`mutate.sh` avoid this by giving their trees' builds a setting of their own
-(see `apart` in `common.sh`). Do the same for any build from a worktree or
-copy, or `cargo clean -p maze` after one.
+hashes this workspace's builds the same wherever its source is, and judges
+them fresh by file times. So after a build from another tree, `cargo build`
+here says it's fresh and leaves the other tree's game in place. `compare.sh`
+and `mutate.sh` avoid this by giving their trees' builds a setting of their
+own (see `apart` in `common.sh`). Do the same for any build from a worktree or
+copy, or `cargo clean -p maze -p procedural -p presets` after one.

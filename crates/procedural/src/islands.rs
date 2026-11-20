@@ -11,8 +11,8 @@
 
 use std::f32::consts::{PI, TAU};
 
-use bevy::color::LinearRgba;
-use bevy::math::{Vec2, Vec3};
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
 use super::mesh::{Builder, Mat, TEX, TreeKind, Uv, Walls, at, flat, rand, scale, srgb, tree, vary};
 use super::{NavGraph, World, finish, plural};
@@ -452,7 +452,7 @@ const OFF_EDGE: f32 = 5.0;
 const DROP: f32 = 9.0;
 
 fn reach(h: f32) -> f32 {
-    (OFF_EDGE * (2.0 * h.max(0.0) / crate::player::GRAVITY).sqrt() * 0.45).min(4.0)
+    (OFF_EDGE * (2.0 * h.max(0.0) / crate::body::GRAVITY).sqrt() * 0.45).min(4.0)
 }
 
 /// A drop from the edge of island `a` onto `b`, as long as `b` is below (by

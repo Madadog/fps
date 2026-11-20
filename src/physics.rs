@@ -35,8 +35,9 @@ use rapier3d::prelude::{
     RigidBodyType, RopeJointBuilder, SpringCoefficients, SpringJointBuilder,
 };
 
-use crate::collision::{CollisionWorld, Form, Obb, closest_segments, wedge_points};
+use crate::collision::{CollisionWorld, Obb, closest_segments, wedge_points};
 use crate::player::{GRAVITY, GROUND_Y, Touch};
+pub use crate::structures::{Joint, Shape, Stuff};
 
 /// How hard characters push props (newtons), and how heavy they are when
 /// standing on one. A 1.5 m crate is about as heavy as can be shoved.
@@ -100,234 +101,18 @@ impl PhysicsHooks for Hooks {
     }
 }
 
-/// What a prop is shaped like (m; centred on its middle, upright along y).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shape {
-    /// Width, height and depth.
-    Box(Vec3),
-    /// Radius.
-    Ball(f32),
-    /// Radius and the length of its straight middle.
-    Capsule(f32, f32),
-    /// Radius and height.
-    Cylinder(f32, f32),
-    /// Radius of the base and height (the point up).
-    Cone(f32, f32),
-    /// A ramp, so wide, high and long: rising from nothing at its near end
-    /// (+z) to its full height at the far end.
-    Wedge(Vec3),
-}
-
-impl Shape {
-    /// As the collision tests see it: what it is, and half its size each
-    /// way (its bounding box).
-    pub fn form(&self) -> (Form, Vec3) {
-        match *self {
-            Shape::Box(size) => (Form::Cuboid, size * 0.5),
-            Shape::Ball(r) => (Form::Ball(r), Vec3::splat(r)),
-            Shape::Capsule(r, len) => (Form::Capsule { half: len * 0.5, radius: r }, Vec3::new(r, len * 0.5 + r, r)),
-            Shape::Cylinder(r, h) => (Form::Cylinder { half: h * 0.5, radius: r }, Vec3::new(r, h * 0.5, r)),
-            Shape::Cone(r, h) => (Form::Cone { half: h * 0.5, radius: r }, Vec3::new(r, h * 0.5, r)),
-            Shape::Wedge(size) => (Form::Wedge, size * 0.5),
+/// A prop's body, by its shape.
+fn collider(shape: Shape) -> ColliderBuilder {
+    match shape {
+        Shape::Box(size) => ColliderBuilder::cuboid(size.x * 0.5, size.y * 0.5, size.z * 0.5),
+        Shape::Ball(r) => ColliderBuilder::ball(r),
+        Shape::Capsule(r, len) => ColliderBuilder::capsule_y(len * 0.5, r),
+        Shape::Cylinder(r, h) => ColliderBuilder::cylinder(h * 0.5, r),
+        Shape::Cone(r, h) => ColliderBuilder::cone(h * 0.5, r),
+        Shape::Wedge(size) => {
+            let half = size * 0.5;
+            ColliderBuilder::convex_hull(&wedge_points(half)).unwrap_or_else(|| ColliderBuilder::cuboid(half.x, half.y, half.z))
         }
-    }
-
-    /// Its biggest size across (m).
-    pub fn size(&self) -> f32 {
-        self.form().1.max_element() * 2.0
-    }
-
-    pub fn volume(&self) -> f32 {
-        use std::f32::consts::PI;
-        match *self {
-            Shape::Box(s) => s.x * s.y * s.z,
-            Shape::Ball(r) => 4.0 / 3.0 * PI * r * r * r,
-            Shape::Capsule(r, len) => PI * r * r * len + 4.0 / 3.0 * PI * r * r * r,
-            Shape::Cylinder(r, h) => PI * r * r * h,
-            Shape::Cone(r, h) => PI * r * r * h / 3.0,
-            Shape::Wedge(s) => s.x * s.y * s.z * 0.5,
-        }
-    }
-
-    fn collider(&self) -> ColliderBuilder {
-        match *self {
-            Shape::Box(size) => ColliderBuilder::cuboid(size.x * 0.5, size.y * 0.5, size.z * 0.5),
-            Shape::Ball(r) => ColliderBuilder::ball(r),
-            Shape::Capsule(r, len) => ColliderBuilder::capsule_y(len * 0.5, r),
-            Shape::Cylinder(r, h) => ColliderBuilder::cylinder(h * 0.5, r),
-            Shape::Cone(r, h) => ColliderBuilder::cone(h * 0.5, r),
-            Shape::Wedge(size) => {
-                let half = size * 0.5;
-                ColliderBuilder::convex_hull(&wedge_points(half)).unwrap_or_else(|| ColliderBuilder::cuboid(half.x, half.y, half.z))
-            }
-        }
-    }
-
-    /// Its look: a mesh with its middle at the origin.
-    pub fn mesh(&self) -> Mesh {
-        match *self {
-            Shape::Box(size) => Cuboid::from_size(size).into(),
-            Shape::Ball(r) => Sphere::new(r).mesh().uv(28, 18),
-            Shape::Capsule(r, len) => Capsule3d::new(r, len).mesh().latitudes(14).longitudes(24).into(),
-            Shape::Cylinder(r, h) => Cylinder::new(r, h).mesh().resolution(28).into(),
-            Shape::Cone(r, h) => Cone { radius: r, height: h }.mesh().resolution(28).into(),
-            Shape::Wedge(size) => {
-                let p = wedge_points(size * 0.5);
-                // Faces, wound outwards, with the picture across each.
-                let faces: [&[usize]; 5] = [&[0, 2, 3, 1], &[0, 1, 5, 4], &[2, 4, 5, 3], &[0, 4, 2], &[1, 3, 5]];
-                let (mut pos, mut normals, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                for face in faces {
-                    let pts: Vec<Vec3> = face.iter().map(|&k| p[k]).collect();
-                    let n = (pts[1] - pts[0]).cross(pts[2] - pts[0]).normalize_or_zero();
-                    let base = pos.len() as u32;
-                    let quad = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-                    for (k, q) in pts.iter().enumerate() {
-                        pos.push(q.to_array());
-                        normals.push(n.to_array());
-                        uvs.push(if pts.len() == 4 { quad[k] } else { [[0.0, 1.0], [1.0, 1.0], [0.5, 0.0]][k] });
-                    }
-                    for k in 1..pts.len() as u32 - 1 {
-                        indices.extend([base, base + k, base + k + 1]);
-                    }
-                }
-                Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())
-                    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
-                    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-                    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-                    .with_inserted_indices(bevy::mesh::Indices::U32(indices))
-            }
-        }
-    }
-}
-
-/// What a prop is made of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum Stuff {
-    /// A light wooden crate (hollow): 1 m across weighs 30 kg.
-    #[default]
-    Crate,
-    Wood,
-    Stone,
-    Steel,
-    Rubber,
-    Ice,
-    Foam,
-}
-
-impl Stuff {
-    pub const ALL: [Stuff; 7] = [Stuff::Crate, Stuff::Wood, Stuff::Stone, Stuff::Steel, Stuff::Rubber, Stuff::Ice, Stuff::Foam];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Stuff::Crate => "Crate",
-            Stuff::Wood => "Wood",
-            Stuff::Stone => "Stone",
-            Stuff::Steel => "Steel",
-            Stuff::Rubber => "Rubber",
-            Stuff::Ice => "Ice",
-            Stuff::Foam => "Foam",
-        }
-    }
-
-    /// How heavy (kg/m³), how much it grips (friction) and bounces.
-    pub fn density(self) -> f32 {
-        match self {
-            Stuff::Crate => 30.0,
-            Stuff::Wood => 600.0,
-            Stuff::Stone => 2400.0,
-            Stuff::Steel => 7800.0,
-            Stuff::Rubber => 1100.0,
-            Stuff::Ice => 900.0,
-            Stuff::Foam => 40.0,
-        }
-    }
-
-    pub fn friction(self) -> f32 {
-        match self {
-            Stuff::Crate | Stuff::Wood => 0.6,
-            Stuff::Stone => 0.7,
-            Stuff::Steel => 0.4,
-            Stuff::Rubber => 1.1,
-            Stuff::Ice => 0.02,
-            Stuff::Foam => 0.8,
-        }
-    }
-
-    pub fn bounce(self) -> f32 {
-        match self {
-            Stuff::Rubber => 0.85,
-            Stuff::Foam => 0.3,
-            Stuff::Steel => 0.2,
-            Stuff::Ice => 0.05,
-            _ => 0.15,
-        }
-    }
-
-    /// How much it takes to break, for each metre of its size (the cube
-    /// root of its volume); none: it doesn't break.
-    pub fn strength(self) -> Option<f32> {
-        match self {
-            Stuff::Crate => Some(120.0),
-            Stuff::Wood => Some(160.0),
-            Stuff::Ice => Some(80.0),
-            Stuff::Foam => Some(50.0),
-            Stuff::Stone | Stuff::Steel | Stuff::Rubber => None,
-        }
-    }
-}
-
-/// Ways of holding props together, or to the world.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Joint {
-    /// Stuck together as they are.
-    Weld,
-    /// Turning about the axis out of the second surface, the first thing
-    /// put face to face against it (an axle, a door's hinge).
-    Hinge,
-    /// A hinge with a motor turning it.
-    Motor,
-    /// Turning every way about the point where they meet.
-    Ball,
-    /// Sliding in and out along the axis out of the second surface, and no
-    /// other way.
-    Slider,
-    /// No further apart than they are now.
-    Rope,
-    /// Pulled back to how far apart they are now, springily.
-    Spring,
-}
-
-impl Joint {
-    pub const ALL: [Joint; 7] = [Joint::Weld, Joint::Hinge, Joint::Motor, Joint::Ball, Joint::Slider, Joint::Rope, Joint::Spring];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Joint::Weld => "Weld",
-            Joint::Hinge => "Hinge",
-            Joint::Motor => "Motor",
-            Joint::Ball => "Ball joint",
-            Joint::Slider => "Slider",
-            Joint::Rope => "Rope",
-            Joint::Spring => "Spring",
-        }
-    }
-
-    pub fn about(self) -> &'static str {
-        match self {
-            Joint::Weld => "sticks the two together just as they are",
-            Joint::Hinge => "the first turns against the second about the axis out of its surface (wheels, doors)",
-            Joint::Motor => "a hinge that turns by itself, at the motor speed",
-            Joint::Ball => "the first is put against the second, and turns any way about where they meet",
-            Joint::Slider => "slides along the axis out of the second surface, and no other way",
-            Joint::Rope => "a rope from one point to the other: no further apart than now",
-            Joint::Spring => "a spring from one point to the other, pulling back to how far apart they are now",
-        }
-    }
-
-    /// Puts the first thing against the second (rather than keeping it
-    /// where it is).
-    pub fn snaps(self) -> bool {
-        matches!(self, Joint::Hinge | Joint::Motor | Joint::Ball)
     }
 }
 
@@ -793,8 +578,7 @@ impl Physics {
     pub fn add_built(&mut self, shape: Shape, stuff: Stuff, pos: Vec3, rot: Quat, standing: bool) -> RigidBodyHandle {
         let mut body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(pos, rot)).user_data(PROP).build();
         self.settings.tune(&mut body);
-        let collider = shape
-            .collider()
+        let collider = collider(shape)
             .density(stuff.density())
             .friction(stuff.friction())
             .restitution(stuff.bounce())

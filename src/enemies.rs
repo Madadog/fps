@@ -138,7 +138,7 @@ pub const LENGTH: usize = 10;
 /// How far a centipede's head goes between the points of its trail (m).
 const TRAIL_STEP: f32 = 0.08;
 /// Those that walk won't step off an edge with more than this below (m).
-pub const SAFE_DROP: f32 = 3.0;
+pub use procedural::body::SAFE_DROP;
 /// Damage within this long of each other (s) is one blow, for whether it
 /// tears a creature apart or knocks it down.
 pub const BLOW: f32 = 0.15;

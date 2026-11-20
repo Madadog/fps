@@ -1,15 +1,14 @@
 //! The presets made ahead of time ("baked"), so that picking one reads it
-//! rather than making it all over again: `maze --bake` makes each one and
-//! writes it to `assets/worlds/` ([`bake`]); the game reads it from there
-//! ([`load`]) if it's there and the code as it is now made it
-//! ([`fingerprint`]), and otherwise makes it as it always has.
+//! rather than making it all over again: the `presets` crate's build script
+//! makes each one and bakes it ([`write()`]) as the game's built, and the
+//! game reads it back ([`read`]) when it's played.
 //!
-//! A file is a header (what it is, which version of this format, the
-//! fingerprint, how long the world is uncompressed, and each compressed
-//! piece's length), then the world, compressed (zstd) in pieces
-//! ([`CHUNK`]) so they can be compressed and uncompressed over the
+//! A baked world is a header (what it is, which version of this format,
+//! how long the world is uncompressed, and each compressed piece's
+//! length), then the world, compressed (zstd) in pieces
+//! (`CHUNK`) so they can be compressed and uncompressed over the
 //! threads at once. The world is every part of it written out in turn
-//! ([`put`]), most of it as it is; what's much the same over and over is
+//! (`put`), most of it as it is; what's much the same over and over is
 //! written more shortly first: the faces' normals and colours in runs, the
 //! triangles' corners by how far each is on from the last, the texture
 //! coordinates that can be worked out again left out, and the collision
@@ -17,80 +16,24 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bevy::math::Vec3;
+use bevy_math::Vec3;
 
 use super::lighting::{Baked, Lamp};
 use super::mesh::{Pane, world_uv};
-use super::{MAT_COUNT, NavEdge, NavGraph, Preset, World};
+use super::{MAT_COUNT, NavEdge, NavGraph, World};
 use crate::build::MeshBuf;
 
 const MAGIC: [u8; 8] = *b"mazeworl";
-/// Which version of the format (written after the magic): a file of
-/// another isn't read.
-const FORMAT: u32 = 1;
+/// Which version of the format (written after the magic): a world baked
+/// in another isn't read.
+const FORMAT: u32 = 2;
 /// How much of the world (uncompressed) is compressed on its own.
 const CHUNK: usize = 1 << 22;
 
-/// What the presets are made from, as one number: a hash of the
-/// generators' source (worked out by `build.rs` as the game's built), of
-/// this format, and of the few numbers from elsewhere in the game they're
-/// made with. A file made with another isn't used.
-pub fn fingerprint() -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut more = |bytes: &[u8]| {
-        for &x in bytes {
-            h = (h ^ x as u64).wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    more(env!("MAZE_WORLD_SOURCES").as_bytes());
-    more(&FORMAT.to_le_bytes());
-    for x in [crate::player::HALF, crate::player::RADIUS] {
-        more(&x.to_le_bytes());
-    }
-    h
-}
-
-/// Where `preset`'s baked file is (with the game's assets).
-pub fn path(preset: Preset) -> PathBuf {
-    bevy::asset::io::file::FileAssetReader::get_base_path().join("assets/worlds").join(format!("{}.world", preset.key()))
-}
-
-/// `preset` from its baked file ([`path`]): none if there's no file; why
-/// not if it can't be read or other code made it.
-pub fn load(preset: Preset) -> Option<Result<World, String>> {
-    let path = path(preset);
-    let bytes = match std::fs::read(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        bytes => bytes.map_err(|e| e.to_string()),
-    };
-    Some(bytes.and_then(|b| read(&b)))
-}
-
-/// Make every preset and write its file, saying how it went.
-pub fn bake() -> Result<(), String> {
-    for preset in Preset::ALL {
-        let clock = std::time::Instant::now();
-        let world = preset.generate()?;
-        let made = clock.elapsed().as_secs_f32();
-        let bytes = write(&world)?;
-        let path = path(preset);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        // (Written whole before it takes the old one's place, so a game
-        // starting meanwhile never reads half of it.)
-        let part = path.with_extension("world.part");
-        std::fs::write(&part, &bytes).and_then(|_| std::fs::rename(&part, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
-        println!("{}: made in {made:.1} s, {:.1} MB: {}", preset.name(), bytes.len() as f32 / 1.0e6, path.display());
-    }
-    Ok(())
-}
-
-/// The file for `w`.
+/// `w` baked.
 pub fn write(w: &World) -> Result<Vec<u8>, String> {
     let mut o = Out(Vec::new());
     put(&mut o, w, false)?;
@@ -99,7 +42,6 @@ pub fn write(w: &World) -> Result<Vec<u8>, String> {
     let packed = over_threads(chunks.len(), |k| ruzstd::encoding::compress_to_vec(chunks[k], ruzstd::encoding::CompressionLevel::Fastest));
     let mut file = Vec::from(MAGIC);
     file.extend(FORMAT.to_le_bytes());
-    file.extend(fingerprint().to_le_bytes());
     file.extend((raw.len() as u64).to_le_bytes());
     for p in &packed {
         file.extend((p.len() as u64).to_le_bytes());
@@ -110,7 +52,7 @@ pub fn write(w: &World) -> Result<Vec<u8>, String> {
     Ok(file)
 }
 
-/// The world in file `bytes` (see [`write`]).
+/// The world baked in `bytes` (see [`write()`]).
 pub fn read(bytes: &[u8]) -> Result<World, String> {
     let mut i = In { bytes, at: 0 };
     if i.take(8)? != MAGIC {
@@ -119,9 +61,6 @@ pub fn read(bytes: &[u8]) -> Result<World, String> {
     let format = i.u32()?;
     if format != FORMAT {
         return Err(format!("format {format}, not {FORMAT}"));
-    }
-    if i.u64()? != fingerprint() {
-        return Err("made by other code: `maze --bake` bakes it again".into());
     }
     let size = usize::try_from(i.u64()?).ok().filter(|n| *n <= 1 << 34).ok_or("too big")?;
     let lengths: Vec<u64> = (0..size.div_ceil(CHUNK)).map(|_| i.u64()).collect::<Result<_, _>>()?;
@@ -760,6 +699,7 @@ impl<'a> In<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Preset;
 
     /// Everything in `w`, as it is (bit for bit), to compare two worlds by.
     fn plain(w: &World) -> Vec<u8> {
@@ -791,17 +731,14 @@ mod tests {
         }
         assert!(worked_out > 0 && worked_out < w.meshes.iter().map(|m| m.uvs.len()).sum::<usize>(), "{worked_out} texture coordinates worked out");
         assert!(theirs > 0 && not > 0, "collision: {theirs} the meshes' own, {not} not");
-        // (And in a file a fraction of the size.)
+        // (And baked, a fraction of the size.)
         assert!(file.len() * 3 < plain(&w).len(), "{} bytes of {}", file.len(), plain(&w).len());
     }
 
     #[test]
-    fn a_file_made_otherwise_or_damaged_is_not_read() {
+    fn a_world_baked_otherwise_or_damaged_is_not_read() {
         let w = Preset::Valley.generate().unwrap();
         let file = write(&w).unwrap();
-        let mut other = file.clone();
-        other[12] ^= 1;
-        assert!(read(&other).is_err_and(|e| e.contains("other code")));
         let mut later = file.clone();
         later[8] ^= 2;
         assert!(read(&later).is_err_and(|e| e.contains("format")));

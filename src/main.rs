@@ -4,12 +4,11 @@
 //! blocks, pillars in the air, a mountain, a floor of rolling waves, and
 //! towers and a proving ground to test the physics on) and two hand-made
 //! ones (a valley with two bases, a city), explored in first or third
-//! person. (`maze --bake` makes the hand-made ones ahead of time, for the
-//! game to read rather than make: see `procedural::baked`.)
+//! person. The worlds and how they're made are a crate of their own
+//! (`crates/procedural`), and the hand-made ones are made with it as the
+//! game's built, for the game to read rather than make (`crates/presets`).
 
 mod bow;
-mod build;
-mod collision;
 mod combat;
 mod debug;
 mod effects;
@@ -17,13 +16,10 @@ mod enemies;
 mod energy;
 mod explosives;
 mod flashlight;
-mod geometry;
 mod gravity;
 mod hands;
 mod javelin;
 mod lamps;
-mod maze;
-mod mesher;
 mod models;
 mod overlay;
 mod physics;
@@ -33,7 +29,6 @@ mod player_sprite;
 mod possess;
 mod preview;
 mod probe;
-mod procedural;
 mod prop_looks;
 mod props;
 mod ragdoll;
@@ -42,7 +37,6 @@ mod shards;
 mod shadows;
 mod sky;
 mod spawn;
-mod structures;
 mod swell;
 mod sword;
 mod textures;
@@ -51,6 +45,8 @@ mod tools;
 mod ui;
 mod vehicles;
 mod windows;
+#[cfg(test)]
+mod world_tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -60,6 +56,8 @@ use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, WindowFocused};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
+// (The worlds' crate's, here as they were before it was one.)
+use procedural::{self, build, collision, geometry, maze, structures};
 
 use build::BuildParams;
 use collision::CollisionWorld;
@@ -70,15 +68,6 @@ use player::{DashMode, EYE, HALF, MoveMode, Player, PlayerPlugin, PlayerSet, RAD
 use procedural::{MAT_COUNT, Mat, ProcSettings};
 
 fn main() {
-    // `maze --bake`: make the presets and write them out for the game to
-    // read rather than make (see `procedural::baked`), and stop there.
-    if std::env::args().skip(1).any(|a| a == "--bake") {
-        if let Err(e) = procedural::bake() {
-            eprintln!("baking the presets: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
     // (A scripted run, if the environment asks for one, has no window of
     // its own unless it asks for that, and is silent: see `debug`.)
     let run = debug::Run::from_env();
@@ -1310,9 +1299,27 @@ fn build_maze(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, Str
     Ok((Level::Maze { maze, build: bp, polygons }, surfaces, built.collision, Vec::new(), cell))
 }
 
+/// A preset: read from its copy baked as the game was built (see the
+/// `presets` crate), or else made now (if the build was told not to bake
+/// it, or what was baked can't be read).
+fn load_preset(preset: procedural::Preset) -> Result<procedural::World, String> {
+    let clock = Instant::now();
+    let Some(bytes) = presets::get(preset.key()) else { return preset.generate() };
+    match procedural::baked::read(bytes) {
+        Ok(w) => {
+            info!("{}: read from its baked copy in {:.0} ms", preset.name(), clock.elapsed().as_secs_f32() * 1000.0);
+            Ok(w)
+        }
+        Err(why) => {
+            warn!("{}: its baked copy can't be read ({why}); making it", preset.name());
+            preset.generate()
+        }
+    }
+}
+
 fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
     let mut world = match settings.category {
-        Category::Preset => settings.preset.load()?,
+        Category::Preset => load_preset(settings.preset)?,
         _ => procedural::generate(&settings.procedural, settings.seed)?,
     };
     let meshes = std::mem::take(&mut world.meshes);
@@ -1372,7 +1379,7 @@ pub(crate) fn regenerate(
     for (buf, material) in surfaces {
         if !buf.indices.is_empty() {
             let lit = buf.lightmapped();
-            let e = commands.spawn((MazeEntity, Mesh3d(meshes.add(buf.into_mesh())), MeshMaterial3d(material))).id();
+            let e = commands.spawn((MazeEntity, Mesh3d(meshes.add(models::into_mesh(buf))), MeshMaterial3d(material))).id();
             if let (Some(image), true) = (&lightmap, lit) {
                 let uv_rect = Rect::new(0.0, 0.0, 1.0, 1.0);
                 commands.entity(e).insert(bevy::pbr::Lightmap { image: image.clone(), uv_rect, bicubic_sampling: false });

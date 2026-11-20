@@ -290,7 +290,7 @@ impl Shape {
     }
 
     pub(crate) fn mesh(self) -> Mesh {
-        self.0.into_mesh()
+        into_mesh(self.0)
     }
 
     /// The same, turned inside out: seen from inside (a cabin's lining).
@@ -490,6 +490,19 @@ impl Shape {
     pub(crate) fn triangles(&self) -> Vec<[Vec3; 3]> {
         self.0.indices.chunks(3).map(|t| [0, 1, 2].map(|k| Vec3::from_array(self.0.positions[t[k] as usize]))).collect()
     }
+}
+
+/// A mesh as it's drawn, from one built by the worlds' crate's builders
+/// (or by [`Shape`]'s).
+pub(crate) fn into_mesh(buf: MeshBuf) -> Mesh {
+    let lightmapped = buf.lightmapped();
+    let mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, buf.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, buf.normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, buf.uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, buf.colors)
+        .with_inserted_indices(bevy::mesh::Indices::U32(buf.indices));
+    if lightmapped { mesh.with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, buf.uv1) } else { mesh }
 }
 
 pub(crate) fn srgb(r: u8, g: u8, b: u8) -> Color {
