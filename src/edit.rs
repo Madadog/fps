@@ -875,8 +875,10 @@ fn tools(
         Brush::Flatten => Dab::level(point.xz(), radius, &ground(world, at, radius), stroke.level, share),
         Brush::Smooth => Dab::smooth(point.xz(), radius, &ground(world, at, radius), share),
     };
-    if !touch.idle() {
-        dab(edits, &mut stroke, &touch, at.y, world, current, draw);
+    // (Where nothing can be reshaped, a floor that moves for one, it says
+    // so for as long as it's tried.)
+    if !touch.idle() && !dab(edits, &mut stroke, &touch, at.y, world, current, draw) && stroke.idle() {
+        settings.note = Some(("Nothing of the world's own there to reshape".to_string(), 0.5));
     }
     edits.stroke = Some(stroke);
 }
