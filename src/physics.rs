@@ -2,7 +2,10 @@
 //! wheels, ramps...), what joins them, and the solids that push them about.
 //!
 //! The world itself is one fixed triangle mesh (two-sided, as 2D mazes'
-//! floors have their undersides back to back with them). Props are dynamic
+//! floors have their undersides back to back with them); what's changed of
+//! it since it was made (the spawn menu's world tools: [`crate::edit`]) is
+//! in small meshes of its own, by where it is ([`Physics::patch`]), until
+//! the whole is made again with it in. Props are dynamic
 //! bodies of a [`Shape`] and a [`Stuff`] (how heavy, slippery and bouncy);
 //! fast ones are swept, so they don't pass through thin walls. Characters
 //! (the player, the creatures) are capsules that move as they will and
@@ -318,6 +321,10 @@ pub struct Physics {
     /// with tens of thousands on it, had Rapier go over every one of them
     /// (and the world's mesh) in the next step.
     panes: Vec<Option<ColliderHandle>>,
+    /// Parts of the world changed since its mesh was made, each a mesh of
+    /// its own (on no body, as the panes are), by a key of whoever changed
+    /// it (see [`Physics::patch`]).
+    patches: std::collections::HashMap<IVec2, ColliderHandle>,
     /// How it's simulating (see [`Physics::configure`]).
     settings: PhysicsSettings,
     /// Props built to stand still, to be put to sleep once what they stand
@@ -341,7 +348,7 @@ impl Physics {
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
         let mut physics =
-            Physics { world, ground, mesh: None, floor: None, panes: Vec::new(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
+            Physics { world, ground, mesh: None, floor: None, panes: Vec::new(), patches: default(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
         physics.configure(&PhysicsSettings::default());
         physics
     }
@@ -459,6 +466,92 @@ impl Physics {
         }
         if let Some(mesh) = mesh {
             self.mesh = Some(self.world.insert_collider(mesh, Some(self.ground)));
+        }
+    }
+
+    /// A part of the world as it's been changed since the world's mesh
+    /// was made: `tris`, a mesh of their own under `key`, in place of what
+    /// was last there under it (none: nothing's there now). Until the
+    /// world's mesh is made again with the change in it, both are solid:
+    /// what was there before as well as what is now.
+    pub fn patch(&mut self, key: IVec2, tris: &[[Vec3; 3]]) {
+        if let Some(old) = self.patches.remove(&key) {
+            self.world.remove_collider(old);
+        }
+        if let Some(mesh) = world_collider(tris) {
+            self.patches.insert(key, self.world.insert_collider(mesh, None));
+        }
+    }
+
+    /// The parts of the world patched in ([`Physics::patch`]) that `stale`
+    /// says the world's mesh has caught up with are taken out again.
+    pub fn unpatch(&mut self, stale: impl Fn(IVec2) -> bool) {
+        let gone: Vec<IVec2> = self.patches.keys().copied().filter(|k| stale(*k)).collect();
+        for key in gone {
+            if let Some(old) = self.patches.remove(&key) {
+                self.world.remove_collider(old);
+            }
+        }
+    }
+
+    /// How many parts of the world are patched in.
+    pub fn patches(&self) -> usize {
+        self.patches.len()
+    }
+
+    /// Wakes what's asleep over the stretch from `lo` to `hi` across (x
+    /// and z), at any height: the ground under it may have moved, or gone.
+    pub fn wake_over(&mut self, lo: Vec2, hi: Vec2) {
+        let over = |b: &RigidBody| {
+            let p = b.translation();
+            b.is_dynamic() && b.is_sleeping() && p.x >= lo.x && p.x <= hi.x && p.z >= lo.y && p.z <= hi.y
+        };
+        for h in self.bodies(over) {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.wake_up(true);
+            }
+        }
+    }
+
+    /// What's over the stretch from `lo` to `hi` across goes up with the
+    /// ground that's rising there: each body by as much as `by` says the
+    /// ground rose where it is (if it did). (Ground that rises does so in
+    /// one go each frame, faster than a body resting on it can be pushed
+    /// out of it: left to that, it would sink in.)
+    pub fn carry(&mut self, lo: Vec2, hi: Vec2, by: impl Fn(Vec3) -> f32) {
+        let over = |b: &RigidBody| {
+            let p = b.translation();
+            b.is_dynamic() && p.x >= lo.x && p.x <= hi.x && p.z >= lo.y && p.z <= hi.y
+        };
+        for h in self.bodies(over) {
+            let Some(b) = self.world.bodies.get_mut(h) else { continue };
+            let p = b.translation();
+            let up = by(p);
+            if up > 0.0 {
+                b.set_translation(p + Vec3::Y * up, true);
+            }
+        }
+    }
+
+    /// What's ended up under ground that came up over it in one go (a
+    /// pit filled in again, over the stretch from `lo` to `hi` across) is
+    /// set down on it: `surface` says how high the ground is over a point
+    /// that's under it (none: it isn't).
+    pub fn unbury(&mut self, lo: Vec2, hi: Vec2, mut surface: impl FnMut(Vec3) -> Option<f32>) {
+        let over = |b: &RigidBody| {
+            let p = b.translation();
+            b.is_dynamic() && p.x >= lo.x && p.x <= hi.x && p.z >= lo.y && p.z <= hi.y
+        };
+        for h in self.bodies(over) {
+            let Some(b) = self.world.bodies.get(h) else { continue };
+            let p = b.translation();
+            let Some(top) = surface(p) else { continue };
+            // (As far over it as its lowest point is under its middle.)
+            let low = b.colliders().iter().filter_map(|c| self.world.colliders.get(*c)).map(|c| c.compute_aabb().mins.y).fold(p.y, f32::min);
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.set_translation(Vec3::new(p.x, top + (p.y - low) + 0.02, p.z), true);
+                b.set_linvel(Vec3::ZERO, true);
+            }
         }
     }
 
@@ -1121,6 +1214,21 @@ pub fn overlaps(world: &mut CollisionWorld, b: &Obb, scratch: &mut Vec<u32>) -> 
     }
     for other in world.boxes() {
         // (Only those near enough to touch it, by their bounding spheres.)
+        let near = b.half.length() + other.half.length() + 1e-3;
+        if other.pos.distance_squared(b.pos) <= near * near {
+            box_box(&f, &Frame::new(other.pos, other.rot, other.half), &mut points);
+        }
+    }
+    points.iter().any(|p| (p.b - p.a).dot(p.n) > SLACK)
+}
+
+/// Does a box at `b` overlap one of the world's moving boxes (a prop, a
+/// vehicle)?
+pub fn overlaps_boxes(world: &CollisionWorld, b: &Obb) -> bool {
+    const SLACK: f32 = 0.02;
+    let f = Frame::new(b.pos, b.rot, b.half);
+    let mut points = Vec::new();
+    for other in world.boxes() {
         let near = b.half.length() + other.half.length() + 1e-3;
         if other.pos.distance_squared(b.pos) <= near * near {
             box_box(&f, &Frame::new(other.pos, other.rot, other.half), &mut points);

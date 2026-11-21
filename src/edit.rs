@@ -1,0 +1,1479 @@
+//! Changing the world once it's made, from the spawn menu
+//! ([`crate::spawn`]). Its "Building" page's pieces are put up as part of
+//! the world (a block, a wall, a floor, a slope, stairs, a pillar, an arch,
+//! a fence: [`crate::procedural::additions`]), where the crosshair points
+//! and square to the view, and taken down again with "Erase". Its
+//! "Terrain" page's tools reshape the world's own surfaces
+//! ([`crate::procedural::reshape`]): "Raise", "Lower", "Flatten" and
+//! "Smooth" work on what's under the brush for as long as right click is
+//! held, and "Cut" takes a ball out of the world at a click.
+//!
+//! A change is a change for everything at once. What walks and what's
+//! aimed go by the collision world, which has its triangles put in, moved
+//! and taken out as they change. What's drawn of the world is a few very
+//! big meshes: the part reshaped is first taken out of them into small
+//! ones, by squares, and only those are sent to be drawn again as they
+//! change. The props and vehicles go by Rapier's mesh of the world, which
+//! takes too long to make to keep up: what's changed is solid at once as
+//! small meshes of its own, and the whole is made again in the background,
+//! with what's changed in it, to take their place (until then, what was
+//! there before is still solid to them too: a crate stays up over a pit
+//! for the moment that takes). The ways creatures find go up and down with
+//! the ground under a brush; a piece put up across one isn't known to them
+//! (they walk into it, and round it as they would anything).
+//!
+//! A brush moves everything in its column together, so trees and walls
+//! keep their shape as the ground under them moves; the pieces put up stay
+//! as they were built, whatever's done to the ground about them. What
+//! stands on rising ground goes up with it (the props and vehicles moved
+//! by as much as the ground under them, each frame: it rises faster than
+//! they could be pushed out of it); whatever ends up under ground that
+//! came up all at once (a pit taken back with something in it) is set down
+//! on top of it. Glass in the way of a brush or a cut breaks. Z takes back
+//! a piece put up or taken down, and a stroke of a brush or a cut, as it
+//! does anything spawned.
+
+use std::collections::{HashMap, HashSet};
+
+use bevy::camera::primitives::Aabb;
+use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::pbr::Lightmap;
+use bevy::prelude::*;
+
+use crate::build::MeshBuf;
+use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box};
+use crate::physics;
+use crate::player::{HALF, MoveMode, Player, RADIUS};
+use crate::possess::Possession;
+use crate::procedural::additions::{Addition, Plan};
+use crate::procedural::reshape::{self, Cut, Dab, Grid, TILE};
+use crate::props::Props;
+use crate::spawn::{Brush, REACH, SpawnSettings, Spawnable, Spawned, Undo};
+use crate::{CurrentWorld, GameState, Level, MazeAssets, MazeEntity, PlayerSettings};
+
+/// One of the world's meshes as it was made (all but its water): what the
+/// terrain tools take the part they reshape out of.
+#[derive(Component)]
+pub struct Surface;
+
+/// What the collision world's triangles cut from the world's own by a
+/// brush are tagged (a piece's are tagged its number, from one up).
+const SHAPED: u32 = 0;
+/// The simulation's mesh of the world isn't made again sooner than this
+/// after the last time (s); and no more strokes than this are kept to take
+/// back.
+const REMAKE: f32 = 0.15;
+const STROKES: usize = 40;
+/// A piece is squared up to turns of this (radians) and to a grid of this
+/// (m), with [`SpawnSettings::snap`] on.
+const TURN: f32 = std::f32::consts::FRAC_PI_4;
+const GRID: f32 = 0.5;
+
+/// A square's part of one of the world's meshes, taken out of it to be
+/// reshaped: what it draws, the entity drawing it, from where to where it
+/// reaches across, and whether it's changed since it was last sent to be
+/// drawn.
+struct Tile {
+    buf: MeshBuf,
+    entity: Entity,
+    mesh: Handle<Mesh>,
+    span: (Vec2, Vec2),
+    dirty: bool,
+}
+
+/// The solid triangles changed in a square since the simulation's mesh of
+/// the world was made (which of the collision world's), the change they
+/// were last touched at, and whether that's since they were last given to
+/// the simulation.
+#[derive(Default)]
+struct Patch {
+    tris: Vec<u32>,
+    change: u64,
+    dirty: bool,
+}
+
+/// A piece put up: its number, the entity it's drawn under (gone: the
+/// piece is to go), how it was planned, and which of the collision
+/// world's triangles are its own.
+struct Piece {
+    id: u32,
+    root: Entity,
+    plan: Plan,
+    tris: std::ops::Range<u32>,
+}
+
+/// A stroke of a brush (or a cut), and what it changed as it was before:
+/// the drawn squares, the solid triangles (and which it put in), the ways'
+/// heights. For a brush that levels, the height it levels to.
+#[derive(Default)]
+struct Stroke {
+    id: u32,
+    level: f32,
+    tiles: HashMap<(IVec2, Entity), MeshBuf>,
+    solid: HashMap<u32, [Vec3; 3]>,
+    added: Vec<u32>,
+    nodes: HashMap<u32, f32>,
+    vias: HashMap<(u32, u32), f32>,
+}
+
+impl Stroke {
+    fn idle(&self) -> bool {
+        self.solid.is_empty() && self.added.is_empty() && self.tiles.is_empty()
+    }
+}
+
+/// One of the world's meshes' big triangles: which, and from where to
+/// where across each reaches ([`reshape::big`]).
+type Big = Vec<(u32, Vec2, Vec2)>;
+
+/// What's been changed of the world, and how far each thing that goes by
+/// it has caught up.
+#[derive(Resource, Default)]
+pub struct Edits {
+    /// The reshaped part of what's drawn: by square, and by which of the
+    /// world's meshes it was taken out of.
+    tiles: HashMap<(IVec2, Entity), Tile>,
+    /// The squares taken out of the world's meshes so far; and each mesh's
+    /// triangles too big to go by the squares their corners are in (those
+    /// still in it), once they've been looked for.
+    taken: HashSet<IVec2>,
+    big: Option<HashMap<Entity, Big>>,
+    /// What's solid and changed, by square (a piece: under a key of its
+    /// own), for the simulation; and which square each such triangle is in.
+    patches: HashMap<IVec2, Patch>,
+    owner: HashMap<u32, IVec2>,
+    /// How many changes there have been to what's solid; the last of them
+    /// the simulation's mesh of the world has in it; how long until it may
+    /// be made again; and the stretch across changed since the simulation
+    /// was last told, and since its mesh last caught up.
+    change: u64,
+    caught: u64,
+    wait: f32,
+    touched: Option<(Vec2, Vec2)>,
+    unsettled: Option<(Vec2, Vec2)>,
+    /// The stretch across where the ground has moved since the bodies on
+    /// it were last looked at (those under it now, set down on it); the
+    /// brushes' touches since then, for what's over them to go up with the
+    /// ground; and whether the world's floors have their undersides back to
+    /// back with them (a 2D maze's).
+    risen: Option<(Vec2, Vec2)>,
+    lifts: Vec<Dab>,
+    two_faced: bool,
+    /// The pieces put up, and how many there have ever been.
+    pieces: Vec<Piece>,
+    numbered: u32,
+    /// The stroke being made, those made (to take back), and how many
+    /// there have ever been.
+    stroke: Option<Stroke>,
+    strokes: Vec<Stroke>,
+    strokes_made: u32,
+}
+
+impl Edits {
+    /// How many pieces are up, squares are drawn on their own, parts of
+    /// the world are patched into the simulation, and strokes are kept.
+    pub fn census(&self) -> (usize, usize, usize, usize) {
+        (self.pieces.len(), self.tiles.len(), self.patches.len(), self.strokes.len())
+    }
+
+    /// Solid triangle `i` (by `at`, if it's new to this) has changed: the
+    /// simulation's to have it as it is now.
+    fn touch(&mut self, i: u32, at: IVec2) {
+        let mut new = false;
+        let key = *self.owner.entry(i).or_insert_with(|| {
+            new = true;
+            at
+        });
+        let patch = self.patches.entry(key).or_default();
+        if new {
+            patch.tris.push(i);
+        }
+        (patch.change, patch.dirty) = (self.change + 1, true);
+    }
+
+    /// The stretch from `lo` to `hi` across has changed.
+    fn stretch(&mut self, lo: Vec2, hi: Vec2) {
+        let wider = |was: Option<(Vec2, Vec2)>| Some(was.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+        (self.touched, self.unsettled, self.risen) = (wider(self.touched), wider(self.unsettled), wider(self.risen));
+        self.change += 1;
+    }
+
+    /// The piece the collision world's triangle `tri` is part of.
+    fn piece_of(&self, world: &CollisionWorld, tri: u32) -> Option<&Piece> {
+        let id = world.tag(tri).filter(|t| *t != SHAPED)?;
+        self.pieces.iter().find(|p| p.id == id)
+    }
+
+    /// A piece's key among the patches (squares' are their own).
+    fn key(id: u32) -> IVec2 {
+        IVec2::new(id as i32, i32::MAX)
+    }
+
+    /// Piece number `k` of those up is no longer part of the world: its
+    /// triangles out of the collision world, and the simulation's to drop
+    /// it.
+    fn take_down(&mut self, k: usize, world: &mut CollisionWorld) -> Piece {
+        let piece = self.pieces.remove(k);
+        for i in piece.tris.clone() {
+            world.remove_triangle(i);
+            self.owner.remove(&i);
+        }
+        let patch = self.patches.entry(Edits::key(piece.id)).or_default();
+        (patch.tris, patch.change, patch.dirty) = (Vec::new(), self.change + 1, true);
+        let (half, middle) = (piece.plan.half().length(), piece.plan.middle());
+        self.stretch(middle.xz() - Vec2::splat(half), middle.xz() + Vec2::splat(half));
+        piece
+    }
+}
+
+/// The world's meshes as they were made, for the terrain tools.
+pub(crate) type Surfaces<'w, 's> =
+    Query<'w, 's, (Entity, &'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>, Option<&'static Lightmap>), With<Surface>>;
+
+/// What the tools draw with.
+struct Draw<'a, 'w, 's, 'qw, 'qs> {
+    commands: &'a mut Commands<'w, 's>,
+    meshes: &'a mut Assets<Mesh>,
+    surfaces: &'a Surfaces<'qw, 'qs>,
+}
+
+/// Where a piece of the world would go, put up now as the options say:
+/// against what the crosshair's on (standing on a floor, off a wall by its
+/// own depth, in mid-air if nothing's in reach), square to the view; or why
+/// it can't (the player, or something that moves, is in the way).
+pub fn plan(kind: Addition, s: &SpawnSettings, world: &mut CollisionWorld, player: &Player) -> Result<Plan, &'static str> {
+    let (point, normal) = crate::spawn::aim(world, player);
+    let yaw = if s.snap { (player.yaw / TURN).round() * TURN } else { player.yaw };
+    let mut plan = Plan { kind, mat: s.mat, size: s.span, thick: s.thick, base: Vec3::ZERO, yaw };
+    let (half, rot) = (plan.half(), plan.rot());
+    let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
+    let mut middle = point + normal * reach + Vec3::Y * s.lift;
+    if s.snap {
+        (middle.x, middle.z) = ((middle.x / GRID).round() * GRID, (middle.z / GRID).round() * GRID);
+    }
+    plan.base = middle - Vec3::Y * half.y;
+    let obb = Obb { pos: middle, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
+    let (p0, p1) = match player.mode {
+        MoveMode::Walk => (player.pos - Vec3::Y * HALF, player.pos + Vec3::Y * HALF),
+        _ => (player.pos, player.pos),
+    };
+    let (ps, pb) = closest_segment_box(p0, p1, &obb);
+    if player.mode != MoveMode::Noclip && ps.distance(pb) < RADIUS + 0.05 {
+        return Err("You're in the way");
+    }
+    if physics::overlaps_boxes(world, &obb) {
+        return Err("Something's in the way");
+    }
+    Ok(plan)
+}
+
+/// A piece put up as planned: part of the collision world, solid to the
+/// simulation, and drawn (a mesh for each thing it's made of, under one
+/// entity at its middle that's counted as spawned: when that goes, so does
+/// the piece).
+pub(crate) fn put_up(edits: &mut Edits, plan: Plan, world: &mut CollisionWorld, assets: &MazeAssets, commands: &mut Commands, meshes: &mut Assets<Mesh>) -> Entity {
+    let built = plan.build();
+    edits.numbered += 1;
+    let id = edits.numbered;
+    let first = world.add_triangles(&built.collision, id);
+    let tris = first..first + built.collision.len() as u32;
+    for i in tris.clone() {
+        edits.touch(i, Edits::key(id));
+    }
+    let (half, middle) = (plan.half().length(), plan.middle());
+    edits.stretch(middle.xz() - Vec2::splat(half), middle.xz() + Vec2::splat(half));
+    let root = commands.spawn((MazeEntity, Spawned(Spawnable::Addition(plan.kind)), Transform::from_translation(middle), Visibility::default())).id();
+    for (mat, buf) in built.meshes {
+        // (Its meshes are made where it stands in the world.)
+        let look = (Mesh3d(meshes.add(crate::models::into_mesh(buf))), MeshMaterial3d(assets.procedural[mat as usize].clone()));
+        commands.spawn((look, Transform::from_translation(-middle), ChildOf(root)));
+    }
+    edits.pieces.push(Piece { id, root, plan, tris });
+    root
+}
+
+/// Where the crosshair is on the world itself (not on what moves about in
+/// it): the point, and which of its triangles.
+fn pointed(world: &mut CollisionWorld, player: &Player) -> Option<(Vec3, u32)> {
+    let (eye, dir) = player.sight();
+    world.raycast_static_tri(eye, eye + dir * REACH).map(|(t, _, tri)| (eye + dir * (REACH * t), tri))
+}
+
+/// Where a brush is at work: where the crosshair is on the world; but for
+/// one that raises or lowers, once its stroke's begun (at the height
+/// `level`), where the crosshair is on the level the stroke began at. (On
+/// the ground itself, the brush would creep towards the eye as a hill grew
+/// under it, and away as a pit sank.)
+fn brushed(brush: Brush, level: Option<f32>, world: &mut CollisionWorld, player: &Player) -> Option<Vec3> {
+    let on_ground = pointed(world, player).map(|(point, _)| point);
+    let Some(level) = level.filter(|_| matches!(brush, Brush::Raise | Brush::Lower)) else { return on_ground };
+    let (eye, dir) = player.sight();
+    let t = (level - eye.y) / dir.y;
+    if dir.y.abs() < 1e-4 || !(0.0..=REACH).contains(&t) {
+        return None;
+    }
+    Some(eye + dir * t)
+}
+
+/// A stretch across, from `lo` to `hi`, reaches into another.
+fn meet(a: (Vec2, Vec2), b: (Vec2, Vec2)) -> bool {
+    a.0.cmple(b.1).all() && a.1.cmpge(b.0).all()
+}
+
+/// One of the world's meshes as it's kept to be drawn: where its corners
+/// are, and the rest of what [`reshape::take`] takes.
+fn source(mesh: &Mesh) -> Option<reshape::Source<'_>> {
+    let positions = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()?;
+    let normals = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)?.as_float3()?;
+    let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else { return None };
+    let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR) else { return None };
+    let uv1 = match mesh.attribute(Mesh::ATTRIBUTE_UV_1) {
+        Some(VertexAttributeValues::Float32x2(uv1)) => Some(uv1.as_slice()),
+        _ => None,
+    };
+    Some(reshape::Source { positions, normals, uvs, colors, uv1 })
+}
+
+/// What's drawn of the world over the stretch `over` (across) taken out of
+/// the world's meshes into squares of its own, if it hasn't been: every
+/// triangle with a corner in a square the stretch (and a square's width
+/// about it) reaches, and the big ones that reach into the stretch itself.
+fn take_out(edits: &mut Edits, draw: &mut Draw, over: (Vec2, Vec2)) {
+    let new: HashSet<IVec2> = reshape::tiles_about((over.0 + over.1) * 0.5, (over.1 - over.0).max_element() * 0.5 + TILE).filter(|t| !edits.taken.contains(t)).collect();
+    // The big ones, looked for the first time anything's reshaped.
+    let big = edits.big.get_or_insert_with(|| {
+        let mut all = HashMap::new();
+        for (entity, mesh, ..) in draw.surfaces.iter() {
+            let Some(mesh) = draw.meshes.get(&mesh.0) else { continue };
+            let (Some(positions), Some(Indices::U32(indices))) = (mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()), mesh.indices()) else { continue };
+            all.insert(entity, reshape::big(positions, indices));
+        }
+        all
+    });
+    for (entity, mesh, material, lightmap) in draw.surfaces.iter() {
+        // (Looked through as it is; only changed if something's taken, as
+        // changing it sends all of it to be drawn again.)
+        let picked = {
+            let Some(mesh) = draw.meshes.get(&mesh.0) else { continue };
+            let (Some(positions), Some(Indices::U32(indices))) = (mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()), mesh.indices()) else { continue };
+            let mut picked = if new.is_empty() { Vec::new() } else { reshape::pick(positions, indices, &|tile| new.contains(&tile)) };
+            let here = reshape::tile_at((over.0 + over.1) * 0.5);
+            let wide = big.get(&entity).map_or(&[][..], |b| b.as_slice());
+            let already: HashSet<u32> = picked.iter().map(|(k, _)| *k).collect();
+            picked.extend(wide.iter().filter(|(k, lo, hi)| meet((*lo, *hi), over) && !already.contains(k)).map(|(k, ..)| (*k, here)));
+            picked
+        };
+        if picked.is_empty() {
+            continue;
+        }
+        let Some(mut whole) = draw.meshes.get_mut(&mesh.0) else { continue };
+        let Some(Indices::U32(mut indices)) = whole.remove_indices() else { continue };
+        let taken = source(&whole).map(|from| reshape::take(&from, &mut indices, &picked)).unwrap_or_default();
+        whole.insert_indices(Indices::U32(indices));
+        drop(whole);
+        if let Some(wide) = big.get_mut(&entity) {
+            let gone: HashSet<u32> = picked.iter().map(|(k, _)| *k).collect();
+            wide.retain(|(k, ..)| !gone.contains(k));
+        }
+        for (tile, buf) in taken {
+            match edits.tiles.get_mut(&(tile, entity)) {
+                Some(there) => {
+                    reshape::append(&mut there.buf, buf);
+                    there.dirty = true;
+                }
+                None => {
+                    let handle = draw.meshes.add(crate::models::into_mesh(buf.clone()));
+                    let mut drawn = draw.commands.spawn((MazeEntity, Mesh3d(handle.clone()), MeshMaterial3d(material.0.clone()), Transform::default()));
+                    if let Some(l) = lightmap.filter(|_| buf.lightmapped()) {
+                        drawn.insert(Lightmap { image: l.image.clone(), uv_rect: l.uv_rect, bicubic_sampling: l.bicubic_sampling });
+                    }
+                    let span = reshape::across(&buf).unwrap_or((Vec2::ZERO, Vec2::ZERO));
+                    edits.tiles.insert((tile, entity), Tile { buf, entity: drawn.id(), mesh: handle, span, dirty: false });
+                }
+            }
+        }
+    }
+    edits.taken.extend(new);
+}
+
+/// The squares changed sent to be drawn as they are now.
+fn redraw(edits: &mut Edits, draw: &mut Draw) {
+    for tile in edits.tiles.values_mut().filter(|t| t.dirty) {
+        tile.dirty = false;
+        tile.span = reshape::across(&tile.buf).unwrap_or(tile.span);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in &tile.buf.positions {
+            (lo, hi) = (lo.min(Vec3::from_array(*p)), hi.max(Vec3::from_array(*p)));
+        }
+        if let Some(mut mesh) = draw.meshes.get_mut(&tile.mesh) {
+            *mesh = crate::models::into_mesh(tile.buf.clone());
+        }
+        if lo.x <= hi.x {
+            draw.commands.entity(tile.entity).insert(Aabb::from_min_max(lo, hi));
+        }
+    }
+}
+
+/// The world's own solid triangles about the box from `lo` to `hi` that a
+/// tool may change: not a moving floor's, nor a pane of glass's, nor a
+/// piece's, nor one taken out.
+fn solid_about(world: &mut CollisionWorld, lo: Vec3, hi: Vec3) -> Vec<u32> {
+    let mut near = Vec::new();
+    world.query(lo, hi, &mut near);
+    near.retain(|&i| {
+        let own = !world.of_floor(i) && world.pane_of(i).is_none() && !world.removed(i) && world.tag(i).is_none_or(|t| t == SHAPED);
+        let t = world.tri(i);
+        own && t[0].max(t[1]).max(t[2]).cmpge(lo).all() && t[0].min(t[1]).min(t[2]).cmple(hi).all()
+    });
+    near
+}
+
+/// Solid triangle `i` is `parts` from now on (none: it's gone), for
+/// `stroke` to take back.
+fn resolid(edits: &mut Edits, stroke: &mut Stroke, world: &mut CollisionWorld, i: u32, parts: &[[Vec3; 3]]) {
+    let was = world.tri(i);
+    stroke.solid.entry(i).or_insert(was);
+    let at = reshape::tile_at(((was[0] + was[1] + was[2]) / 3.0).xz());
+    edits.touch(i, at);
+    let at = edits.owner[&i];
+    match parts.split_first() {
+        None => world.remove_triangle(i),
+        Some((first, rest)) => {
+            world.set_triangle(i, *first);
+            if !rest.is_empty() {
+                let from = world.add_triangles(rest, SHAPED);
+                for k in from..from + rest.len() as u32 {
+                    stroke.added.push(k);
+                    edits.touch(k, at);
+                }
+            }
+        }
+    }
+}
+
+/// Where a point across is, to the millimetre: for looking up what's known
+/// of the ground there.
+fn spot(p: Vec2) -> [i32; 2] {
+    [(p.x * 1000.0).round() as i32, (p.y * 1000.0).round() as i32]
+}
+
+/// One touch of a brush, at work about the height `level`: what's under
+/// it cut along the brush's lattice and moved, in what's drawn and what's
+/// solid alike; the ways through it moved with the ground; glass in it
+/// broken. Whether anything moved.
+fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mut CollisionWorld, current: &mut CurrentWorld, draw: &mut Draw) -> bool {
+    let over = (dab.centre - Vec2::splat(dab.radius), dab.centre + Vec2::splat(dab.radius));
+    take_out(edits, draw, over);
+    // First everything's cut, as it lies: what's drawn, then what's solid.
+    let mut drawn = Vec::new();
+    for (key, tile) in edits.tiles.iter_mut().filter(|(_, t)| meet(t.span, over)) {
+        let was = (!stroke.tiles.contains_key(key)).then(|| tile.buf.clone());
+        let cut = reshape::refine(&mut tile.buf, dab) | reshape::dice_mesh(&mut tile.buf, dab);
+        drawn.push((*key, was, cut));
+    }
+    const FAR: f32 = 1.0e7;
+    let (lo, hi) = (Vec3::new(over.0.x, -FAR, over.0.y), Vec3::new(over.1.x, FAR, over.1.y));
+    let mut solid: Vec<(u32, Vec<[Vec3; 3]>)> = Vec::new();
+    let mut coarse = Vec::new();
+    for i in solid_about(world, lo, hi) {
+        let mut parts = Vec::new();
+        coarse.clear();
+        reshape::split(world.tri(i), dab, &mut coarse);
+        for t in &coarse {
+            reshape::dice(*t, dab, &mut parts);
+        }
+        solid.push((i, parts));
+    }
+    // A brush that goes by the ground finds how high it is under every
+    // corner it may move (before anything has): the same for corners one
+    // over another, so they move together.
+    let mut heights: HashMap<[i32; 2], Option<f32>> = HashMap::new();
+    if dab.levels() {
+        let reach = dab.radius * dab.radius;
+        let tiles = &edits.tiles;
+        let drawn = drawn.iter().flat_map(|(key, ..)| tiles[key].buf.positions.iter().map(|p| Vec2::new(p[0], p[2])));
+        let corners = drawn.chain(solid.iter().flat_map(|(_, parts)| parts.iter().flatten().map(|p| p.xz())));
+        for p in corners.filter(|p| p.distance_squared(dab.centre) < reach) {
+            heights.entry(spot(p)).or_insert_with(|| ground_at(world, p, level, dab.radius));
+        }
+    }
+    let by = |p: Vec2| dab.by(p, || heights.get(&spot(p)).copied().flatten());
+    // Then moved: what's drawn (and faced as it now slopes), and what's
+    // solid.
+    let (mut bufs, mut moved) = (Vec::new(), Vec::new());
+    for (key, was, cut) in drawn {
+        let Some(tile) = edits.tiles.get_mut(&key) else { continue };
+        let lifted = reshape::lift(&mut tile.buf, by);
+        if cut || !lifted.is_empty() {
+            tile.dirty = true;
+            if let Some(was) = was {
+                stroke.tiles.insert(key, was);
+            }
+        }
+        moved.push((key, lifted));
+    }
+    for (key, tile) in edits.tiles.iter_mut() {
+        if let Some((_, lifted)) = moved.iter_mut().find(|(k, _)| k == key) {
+            bufs.push((&mut tile.buf, std::mem::take(lifted)));
+        }
+    }
+    let (mut bufs, lifted): (Vec<&mut MeshBuf>, Vec<Vec<u32>>) = bufs.into_iter().unzip();
+    reshape::reface(&mut bufs, &lifted);
+    redraw(edits, draw);
+    let (mut any, mut reach) = (false, (f32::MAX, f32::MIN));
+    for (i, mut parts) in solid {
+        let mut changed = parts.len() > 1;
+        for t in &mut parts {
+            changed |= reshape::lift_triangle(t, by);
+        }
+        if changed {
+            for p in parts.iter().flatten() {
+                reach = (reach.0.min(p.y), reach.1.max(p.y));
+            }
+            resolid(edits, stroke, world, i, &parts);
+            any = true;
+        }
+    }
+    let glass: Vec<(u32, Vec3)> = world.panes().iter().enumerate().map(|(k, p)| (k as u32, p.centre)).filter(|(k, c)| !world.pane_broken(*k) && dab.at(c.xz()) != 0.0).collect();
+    for (k, centre) in glass {
+        world.break_pane(k, centre, Vec3::ZERO);
+    }
+    if any {
+        edits.stretch(over.0, over.1);
+        edits.lifts.push(dab.clone());
+        rise(current, stroke, dab, reach);
+    }
+    any
+}
+
+/// The ways through a brush moved up and down with the ground under it,
+/// and the world's reach up and down kept to what's in it (from `reach.0`
+/// to `reach.1` at least).
+fn rise(current: &mut CurrentWorld, stroke: &mut Stroke, dab: &Dab, reach: (f32, f32)) {
+    let Level::Procedural(w) = &mut current.level else { return };
+    (w.min.y, w.max.y) = (w.min.y.min(reach.0), w.max.y.max(reach.1));
+    // (A floor that moves carries its own.)
+    if w.floor.is_some() {
+        return;
+    }
+    for (k, p) in w.nav.nodes.iter_mut().enumerate() {
+        let by = dab.at(p.xz());
+        if by != 0.0 {
+            stroke.nodes.entry(k as u32).or_insert(p.y);
+            p.y += by;
+        }
+    }
+    for (e, edge) in w.nav.edges.iter_mut().enumerate() {
+        for (k, p) in edge.via.iter_mut().enumerate() {
+            let by = dab.at(p.xz());
+            if by != 0.0 {
+                stroke.vias.entry((e as u32, k as u32)).or_insert(p.y);
+                p.y += by;
+            }
+        }
+    }
+}
+
+/// A ball cut out of the world: what's in it gone from what's drawn and
+/// what's solid, cut finer about it first for a clean edge; glass in it
+/// broken. Whether anything went.
+fn cut(edits: &mut Edits, stroke: &mut Stroke, ball: &Cut, world: &mut CollisionWorld, draw: &mut Draw) -> bool {
+    let over = (ball.centre.xz() - Vec2::splat(ball.radius), ball.centre.xz() + Vec2::splat(ball.radius));
+    take_out(edits, draw, over);
+    let (low, high) = (ball.centre.y - ball.radius, ball.centre.y + ball.radius);
+    for (key, tile) in edits.tiles.iter_mut().filter(|(_, t)| meet(t.span, over)) {
+        // (Only those with anything at the ball's height.)
+        if !tile.buf.positions.iter().any(|p| p[1] >= low - TILE && p[1] <= high + TILE) {
+            continue;
+        }
+        let was = (!stroke.tiles.contains_key(key)).then(|| tile.buf.clone());
+        if reshape::cut(&mut tile.buf, ball) {
+            tile.dirty = true;
+            if let Some(was) = was {
+                stroke.tiles.insert(*key, was);
+            }
+        }
+    }
+    redraw(edits, draw);
+    let (mut parts, mut any) = (Vec::new(), false);
+    for i in solid_about(world, ball.centre - Vec3::splat(ball.radius), ball.centre + Vec3::splat(ball.radius)) {
+        parts.clear();
+        reshape::split(world.tri(i), ball, &mut parts);
+        if parts.iter().any(|t| ball.takes(t)) {
+            parts.retain(|t| !ball.takes(t));
+            resolid(edits, stroke, world, i, &parts);
+            any = true;
+        }
+    }
+    world.break_near(ball.centre, ball.radius, 1.5);
+    if any {
+        edits.stretch(over.0, over.1);
+    }
+    any
+}
+
+/// A stroke taken back: what it changed, as it was before.
+fn unstroke(edits: &mut Edits, stroke: Stroke, world: &mut CollisionWorld, current: &mut CurrentWorld, draw: &mut Draw) {
+    let mut over: Option<(Vec2, Vec2)> = None;
+    for (key, buf) in stroke.tiles {
+        if let Some(tile) = edits.tiles.get_mut(&key) {
+            (tile.buf, tile.dirty) = (buf, true);
+        }
+    }
+    redraw(edits, draw);
+    for (i, was) in stroke.solid {
+        for p in was {
+            over = Some(over.map_or((p.xz(), p.xz()), |(lo, hi)| (lo.min(p.xz()), hi.max(p.xz()))));
+        }
+        world.set_triangle(i, was);
+        edits.touch(i, reshape::tile_at(((was[0] + was[1] + was[2]) / 3.0).xz()));
+    }
+    for i in stroke.added {
+        let at = reshape::tile_at(world.tri(i)[0].xz());
+        world.remove_triangle(i);
+        edits.touch(i, at);
+    }
+    if let Level::Procedural(w) = &mut current.level {
+        for (k, y) in stroke.nodes {
+            w.nav.nodes[k as usize].y = y;
+        }
+        for ((e, k), y) in stroke.vias {
+            w.nav.edges[e as usize].via[k as usize].y = y;
+        }
+    }
+    if let Some((lo, hi)) = over {
+        edits.stretch(lo, hi);
+    }
+}
+
+/// How high the ground is over `p`, if `p` is under it: the first of the
+/// world's surfaces straight up from it is one seen from behind (the top
+/// of whatever it's in), no further up than [`BURIED`]. Where floors have
+/// their undersides back to back with them (`two_faced`: nothing's under
+/// such a floor), an underside with nothing below `p` is the floor's.
+fn buried(world: &mut CollisionWorld, p: Vec3, two_faced: bool) -> Option<f32> {
+    let (t, n) = world.raycast_static(p, p + Vec3::Y * BURIED)?;
+    let under = n.y > 0.2 || (two_faced && world.raycast_static(p, p - Vec3::Y * BURIED).is_none());
+    under.then_some(p.y + BURIED * t)
+}
+
+/// What's under ground that's come up over it is looked for no deeper
+/// than this (m).
+const BURIED: f32 = 80.0;
+
+/// How high the ground a brush `radius` wide is at work on is at `p`
+/// (across), the brush about the height `level`: of the world's surfaces
+/// that face up there (a floor, the land: not a ceiling, nor the underside
+/// of anything), the nearest in height to the brush's level, looking up and
+/// down from a little over it. None: there's none, as far as the brush
+/// looks.
+fn ground_at(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Option<f32> {
+    let reach = 2.0 * radius + 2.0;
+    let mut facing_up = |way: f32| {
+        let (mut y, end) = (level + OVER, level + OVER + way * reach);
+        // (Past whatever faces down on the way: a few of them, at most.)
+        for _ in 0..6 {
+            if (end - y) * way < 1e-3 {
+                break;
+            }
+            let (t, n) = world.raycast_static(Vec3::new(p.x, y, p.y), Vec3::new(p.x, end, p.y))?;
+            let hit = y + (end - y) * t;
+            if n.y > 0.3 {
+                return Some(hit);
+            }
+            y = hit + way * 1e-3;
+        }
+        None
+    };
+    match (facing_up(-1.0), facing_up(1.0)) {
+        (Some(below), Some(above)) => Some(if (level - below).abs() <= (above - level).abs() { below } else { above }),
+        (below, above) => below.or(above),
+    }
+}
+
+/// The ground's looked for from this far over a brush's level (m).
+const OVER: f32 = 0.75;
+
+/// How high the ground is at each point of the lattice over a brush
+/// ([`Grid::over`]: [`ground_at`] each).
+fn ground(world: &mut CollisionWorld, at: Vec3, radius: f32) -> Grid {
+    let mut grid = Grid::over(at.xz(), radius);
+    grid.values = grid.points().map(|p| ground_at(world, p, at.y, radius)).collect();
+    grid
+}
+
+/// The world tools at work: the pieces put up and taken down as asked, the
+/// brushes while right click's held, the cuts; what's been taken back put
+/// back; and the pieces whose entities have gone (taken back, removed)
+/// taken out of the world.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn work(
+    mut commands: Commands,
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    (game, player_settings, possession): (Res<GameState>, Res<PlayerSettings>, Res<Possession>),
+    mut player: ResMut<Player>,
+    mut settings: ResMut<SpawnSettings>,
+    mut edits: ResMut<Edits>,
+    mut world: ResMut<CollisionWorld>,
+    current: Option<ResMut<CurrentWorld>>,
+    assets: Option<Res<MazeAssets>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    surfaces: Surfaces,
+    roots: Query<(), With<Spawned>>,
+    mut creatures: Query<&mut crate::enemies::Creature>,
+) {
+    let (Some(mut current), Some(assets)) = (current, assets) else { return };
+    let (edits, settings) = (&mut *edits, &mut *settings);
+    // A new world: nothing's been changed of it yet.
+    if current.is_changed() {
+        *edits = Edits::default();
+        settings.unmade.clear();
+    }
+    edits.two_faced = current.maze().is_some_and(|m| m.geo.dim == crate::geometry::Dim::Two);
+    // (The ways and the world's reach are changed without it counting as a
+    // new world to everything else.)
+    let current = current.bypass_change_detection();
+    while let Some(k) = edits.pieces.iter().position(|p| !roots.contains(p.root)) {
+        edits.take_down(k, &mut world);
+    }
+    let mut draw = Draw { commands: &mut commands, meshes: &mut meshes, surfaces: &surfaces };
+    for done in std::mem::take(&mut settings.unmade) {
+        match done {
+            Undo::Erased(plan, was) => {
+                let root = put_up(edits, plan, &mut world, &assets, draw.commands, draw.meshes);
+                // (Whatever put the piece up to begin with takes this one back.)
+                for entry in settings.history.iter_mut() {
+                    if let Undo::Spawned(_, things) = entry {
+                        things.iter_mut().filter(|e| **e == was).for_each(|e| *e = root);
+                    }
+                }
+            }
+            Undo::Shaped(id) => {
+                if let Some(k) = edits.strokes.iter().position(|s| s.id == id) {
+                    let stroke = edits.strokes.remove(k);
+                    unstroke(edits, stroke, &mut world, current, &mut draw);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Strokes that can't be taken back any more (what's been done was
+    // cleared) needn't be kept.
+    let kept: HashSet<u32> = settings.history.iter().filter_map(|u| if let Undo::Shaped(id) = u { Some(*id) } else { None }).collect();
+    edits.strokes.retain(|s| kept.contains(&s.id));
+    if game.playing() {
+        let using = (&*game, &*player_settings, &*possession);
+        tools(edits, settings, &mut world, current, &assets, &mut draw, (&time, &mouse, &player), using);
+    }
+    // Whoever's under ground that's come up over them (a pit taken back
+    // with them in it) is stood on it. (The props and the vehicles:
+    // [`solidify`].)
+    let Some((lo, hi)) = edits.risen else { return };
+    let over = |p: Vec3| p.x >= lo.x && p.x <= hi.x && p.z >= lo.y && p.z <= hi.y;
+    let stand = HALF + RADIUS + 0.02;
+    if player.mode != MoveMode::Noclip && player.seat.is_none() && over(player.pos)
+        && let Some(top) = buried(&mut world, player.pos, edits.two_faced)
+    {
+        player.pos.y = top + stand;
+    }
+    for mut creature in creatures.iter_mut() {
+        let at = creature.brain.body.pos;
+        if over(at)
+            && let Some(top) = buried(&mut world, at, edits.two_faced)
+        {
+            creature.brain.body.pos.y = top + stand;
+        }
+    }
+}
+
+/// The tools used as asked this frame: a piece put up or taken down, a
+/// cut, a brush for as long as right click's held with one picked (and
+/// nothing in hand that uses right click, and no creature driven).
+#[allow(clippy::too_many_arguments)]
+fn tools(
+    edits: &mut Edits,
+    settings: &mut SpawnSettings,
+    world: &mut CollisionWorld,
+    current: &mut CurrentWorld,
+    assets: &MazeAssets,
+    draw: &mut Draw,
+    (time, mouse, player): (&Time, &ButtonInput<MouseButton>, &Player),
+    (game, player_settings, possession): (&GameState, &PlayerSettings, &Possession),
+) {
+    match settings.request.filter(|k| k.edits()) {
+        Some(Spawnable::Addition(kind)) => {
+            settings.note = match plan(kind, settings, world, player) {
+                Ok(plan) => {
+                    let root = put_up(edits, plan, world, assets, draw.commands, draw.meshes);
+                    if let Level::Procedural(w) = &mut current.level {
+                        let (middle, half) = (plan.middle(), Vec3::splat(plan.half().length()));
+                        (w.min, w.max) = (w.min.min(middle - half), w.max.max(middle + half));
+                    }
+                    crate::spawn::remember(&mut settings.history, Undo::Spawned(Spawnable::Addition(kind), vec![root]));
+                    None
+                }
+                Err(why) => Some((why.to_string(), 2.0)),
+            };
+        }
+        Some(Spawnable::Erase) => {
+            let piece = pointed(world, player).and_then(|(_, tri)| edits.piece_of(world, tri)).map(|p| p.id);
+            settings.note = match piece.and_then(|id| edits.pieces.iter().position(|p| p.id == id)) {
+                Some(k) => {
+                    let piece = edits.take_down(k, world);
+                    draw.commands.entity(piece.root).despawn();
+                    crate::spawn::remember(&mut settings.history, Undo::Erased(piece.plan, piece.root));
+                    None
+                }
+                None => Some(("Erase: right click a piece you've put up".to_string(), 2.0)),
+            };
+        }
+        Some(Spawnable::Cut) => {
+            settings.note = match pointed(world, player) {
+                Some((point, _)) => {
+                    edits.strokes_made += 1;
+                    let mut stroke = Stroke { id: edits.strokes_made, ..default() };
+                    let ball = Cut { centre: point, radius: settings.brush.max(0.2) };
+                    let any = cut(edits, &mut stroke, &ball, world, draw);
+                    if any {
+                        keep(edits, stroke, &mut settings.history);
+                    }
+                    (!any).then(|| ("Nothing of the world's own there to cut".to_string(), 2.0))
+                }
+                None => Some(("Nothing there".to_string(), 2.0)),
+            };
+        }
+        _ => {}
+    }
+    if settings.request.is_some_and(|k| k.edits()) {
+        settings.request = None;
+    }
+    let brush = match settings.chosen {
+        Spawnable::Brush(brush) if game.aiming() && !game.spawn_menu && !player_settings.weapon.uses_right_click() && possession.creature.is_none() => Some(brush),
+        _ => None,
+    };
+    let held = brush.filter(|_| mouse.pressed(MouseButton::Right));
+    let Some(brush) = held else {
+        if let Some(stroke) = edits.stroke.take().filter(|s| !s.idle()) {
+            keep(edits, stroke, &mut settings.history);
+        }
+        return;
+    };
+    let Some(point) = brushed(brush, edits.stroke.as_ref().map(|s| s.level), world, player) else { return };
+    let mut stroke = edits.stroke.take().unwrap_or_else(|| {
+        edits.strokes_made += 1;
+        Stroke { id: edits.strokes_made, level: point.y, ..default() }
+    });
+    let (radius, dt) = (settings.brush.max(0.2), time.delta_secs().min(0.05));
+    let (rate, share) = (settings.strength.max(0.0) * dt, 1.0 - (-settings.strength.max(0.0) * dt).exp());
+    // (A brush that levels works on the ground at the height its stroke
+    // began at; one that smooths, on the ground the crosshair's on.)
+    let at = Vec3::new(point.x, if brush == Brush::Flatten { stroke.level } else { point.y }, point.z);
+    let touch = match brush {
+        Brush::Raise => Dab::even(point.xz(), radius, rate),
+        Brush::Lower => Dab::even(point.xz(), radius, -rate),
+        Brush::Flatten => Dab::level(point.xz(), radius, &ground(world, at, radius), stroke.level, share),
+        Brush::Smooth => Dab::smooth(point.xz(), radius, &ground(world, at, radius), share),
+    };
+    if !touch.idle() {
+        dab(edits, &mut stroke, &touch, at.y, world, current, draw);
+    }
+    edits.stroke = Some(stroke);
+}
+
+/// A stroke made, kept to be taken back (the oldest forgotten, past
+/// [`STROKES`]).
+fn keep(edits: &mut Edits, stroke: Stroke, history: &mut Vec<Undo>) {
+    crate::spawn::remember(history, Undo::Shaped(stroke.id));
+    edits.strokes.push(stroke);
+    if edits.strokes.len() > STROKES {
+        let old = edits.strokes.remove(0).id;
+        history.retain(|u| !matches!(u, Undo::Shaped(id) if *id == old));
+    }
+}
+
+/// The simulation kept up with what's changed: each part changed since it
+/// was last told, solid as it is now; whatever's asleep over it woken; the
+/// world's mesh made again in the background once there's something for
+/// it to catch up with, and the parts it's caught up with dropped.
+pub(crate) fn solidify(time: Res<Time>, mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorld>, mut props: ResMut<Props>) {
+    if edits.patches.is_empty() && edits.change == edits.caught && edits.risen.is_none() {
+        return;
+    }
+    let edits = &mut *edits;
+    // What's over rising ground goes up with it; what's under ground
+    // that's come up over it all the same is set down on it.
+    let lifts = std::mem::take(&mut edits.lifts);
+    if let Some((lo, hi)) = edits.risen.take() {
+        props.physics.carry(lo, hi, |p| lifts.iter().map(|dab| dab.at(p.xz()).max(0.0)).sum());
+        let two_faced = edits.two_faced;
+        props.physics.unbury(lo, hi, |p| buried(&mut world, p, two_faced));
+    }
+    for (key, patch) in edits.patches.iter_mut().filter(|(_, p)| p.dirty) {
+        patch.dirty = false;
+        let tris: Vec<[Vec3; 3]> = patch.tris.iter().filter(|i| !world.removed(**i)).map(|i| world.tri(*i)).collect();
+        props.physics.patch(*key, &tris);
+    }
+    if let Some((lo, hi)) = edits.touched.take() {
+        props.physics.wake_over(lo - Vec2::splat(1.0), hi + Vec2::splat(1.0));
+    }
+    // The world's mesh has caught up with some of it: those parts are in
+    // it now, and what was resting on what's no longer there falls.
+    let made = props.remade();
+    if made > edits.caught {
+        edits.caught = made;
+        let stale: HashSet<IVec2> = edits.patches.iter().filter(|(_, p)| p.change <= made).map(|(k, _)| *k).collect();
+        props.physics.unpatch(|k| stale.contains(&k));
+        edits.patches.retain(|k, _| !stale.contains(k));
+        edits.owner.retain(|_, k| !stale.contains(k));
+        if let Some((lo, hi)) = edits.unsettled.take().filter(|_| edits.change == made) {
+            props.physics.wake_over(lo - Vec2::splat(1.0), hi + Vec2::splat(1.0));
+        }
+    }
+    edits.wait -= time.delta_secs();
+    if edits.change > made && edits.wait <= 0.0 && !props.remaking() {
+        let tris: Vec<[Vec3; 3]> = world.still_triangles().iter().chain(world.added_triangles()).filter(|t| t[0].y > -1.0e5).copied().collect();
+        if props.remake(tris, edits.change) {
+            edits.wait = REMAKE;
+        }
+    }
+}
+
+/// What the tool picked would do, shown: a brush's ring on the ground
+/// where the crosshair is (while it can be used), a cut's ball; a piece's
+/// box where it would go, while the menu's open (a cross, if it can't go
+/// there); the piece "Erase" would take down.
+pub(crate) fn show(
+    mut gizmos: Gizmos,
+    (game, player_settings, possession): (Res<GameState>, Res<PlayerSettings>, Res<Possession>),
+    settings: Res<SpawnSettings>,
+    edits: Res<Edits>,
+    mut world: ResMut<CollisionWorld>,
+    player: Res<Player>,
+) {
+    if !game.playing() {
+        return;
+    }
+    let aiming = game.spawn_menu || (game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none());
+    let (good, bad) = (Color::srgb(0.35, 1.0, 0.45), Color::srgb(1.0, 0.35, 0.3));
+    match settings.chosen {
+        Spawnable::Addition(kind) if game.spawn_menu => match plan(kind, &settings, &mut world, &player) {
+            Ok(plan) => {
+                gizmos.cube(Transform { translation: plan.middle(), rotation: plan.rot(), scale: plan.half() * 2.0 }, good);
+            }
+            Err(_) => {
+                let (point, _) = crate::spawn::aim(&mut world, &player);
+                gizmos.cross(Isometry3d::from_translation(point), 0.3, bad);
+            }
+        },
+        Spawnable::Erase if aiming => {
+            if let Some(piece) = pointed(&mut world, &player).and_then(|(_, tri)| edits.piece_of(&world, tri)) {
+                let plan = &piece.plan;
+                gizmos.cube(Transform { translation: plan.middle(), rotation: plan.rot(), scale: plan.half() * 2.0 + Vec3::splat(0.04) }, bad);
+            }
+        }
+        Spawnable::Cut if aiming => {
+            if let Some((point, _)) = pointed(&mut world, &player) {
+                gizmos.sphere(Isometry3d::from_translation(point), settings.brush.max(0.2), bad);
+            }
+        }
+        Spawnable::Brush(brush) if aiming => {
+            let Some(point) = brushed(brush, edits.stroke.as_ref().map(|s| s.level), &mut world, &player) else { return };
+            let colour = match brush {
+                Brush::Raise => good,
+                Brush::Lower => Color::srgb(1.0, 0.6, 0.25),
+                Brush::Flatten => Color::srgb(0.4, 0.75, 1.0),
+                Brush::Smooth => Color::srgb(0.95, 0.95, 0.85),
+            };
+            // The rim, on the ground it's over (looked for from a way up:
+            // a brush that raises is at the level its stroke began, by now
+            // under the hill it's made); and the middle.
+            let radius = settings.brush.max(0.2);
+            let span = 4.0 * radius + 4.0;
+            let mut on_ground = |p: Vec2| {
+                let from = Vec3::new(p.x, point.y + span, p.y);
+                let y = world.raycast_static(from, from - Vec3::Y * (2.0 * span)).map_or(point.y, |(t, _)| from.y - 2.0 * span * t);
+                Vec3::new(p.x, y + 0.06, p.y)
+            };
+            let rim: Vec<Vec3> = (0..=48).map(|k| on_ground(point.xz() + Vec2::from_angle(k as f32 / 48.0 * std::f32::consts::TAU) * radius)).collect();
+            let middle = on_ground(point.xz());
+            gizmos.linestrip(rim, colour);
+            gizmos.line(middle, middle + Vec3::Y * (0.4 + radius * 0.1), colour);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::system::SystemId;
+    use procedural::{Kind, Mat, ProcSettings, TerrainSettings};
+
+    /// A world to work on, with what the tools' systems go by: the player
+    /// stood at its start (looking down a little, the way the world faces
+    /// them), the game going, nothing in hand that uses right click.
+    struct Site {
+        w: World,
+        work: SystemId,
+        solidify: SystemId,
+    }
+
+    fn site(settings: &ProcSettings) -> Site {
+        let mut made = procedural::generate(settings, 3).expect("made");
+        let (bufs, collision) = (std::mem::take(&mut made.meshes), std::mem::take(&mut made.collision));
+        let drawn = Mat::ALL.into_iter().zip(bufs).filter(|(m, _)| *m != Mat::Water).map(|(_, b)| b).collect();
+        let (eye, facing, cell) = (made.nav.nodes[made.start as usize] + Vec3::Y * 1.7, made.facing, made.cell);
+        site_of(Level::Procedural(Box::new(made)), drawn, collision, cell, (eye, facing))
+    }
+
+    /// A little maze on the flat, open to the sky, the player in its first
+    /// cell looking along the way out of it.
+    fn maze_site() -> Site {
+        use crate::geometry;
+        let s = crate::MazeSettings { size_2d: [4, 4], cell_size_2d: 10.0, seed: 2, ..default() };
+        let maze = crate::maze::Maze::generate(geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+        let bp = s.build_params();
+        let built = crate::build::build(&maze, &bp);
+        let level = Level::Maze { maze, build: bp, polygons: built.polygons };
+        let current = CurrentWorld { level, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 };
+        let (eye, facing) = (current.cell_eye(current.start()), current.start_facing());
+        site_of(current.level, built.surfaces.into_iter().collect(), built.collision, 5.0, (eye, facing))
+    }
+
+    fn site_of(level: Level, drawn: Vec<MeshBuf>, collision: Vec<[Vec3; 3]>, cell: f32, (eye, facing): (Vec3, Vec3)) -> Site {
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(16));
+        w.insert_resource(time);
+        w.insert_resource(ButtonInput::<MouseButton>::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(Possession::default());
+        w.insert_resource(SpawnSettings::default());
+        w.insert_resource(Edits::default());
+        // (The simulation with the world's mesh in, as when it's played.)
+        let mut props = Props::default();
+        props.physics.set_world(&collision);
+        w.insert_resource(props);
+        w.insert_resource(CollisionWorld::new(collision, cell));
+        let mut meshes = Assets::<Mesh>::default();
+        let drawn: Vec<Handle<Mesh>> = drawn.into_iter().filter(|b| !b.indices.is_empty()).map(|b| meshes.add(crate::models::into_mesh(b))).collect();
+        w.insert_resource(meshes);
+        for handle in drawn {
+            w.spawn((Surface, Mesh3d(handle), MeshMaterial3d::<StandardMaterial>(Handle::default())));
+        }
+        w.insert_resource(MazeAssets {
+            surfaces: std::array::from_fn(|_| Handle::default()),
+            procedural: std::array::from_fn(|_| Handle::default()),
+            goal_mesh: Handle::default(),
+            goal_material: Handle::default(),
+            beacon_mesh: Handle::default(),
+            beacon_material: Handle::default(),
+        });
+        let mut player = Player::default();
+        player.place(eye, facing);
+        player.pitch = -0.25;
+        w.insert_resource(player);
+        w.insert_resource(CurrentWorld { level, settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 });
+        let (work, solidify) = (w.register_system(work), w.register_system(solidify));
+        let mut site = Site { w, work, solidify };
+        site.frames(1);
+        site
+    }
+
+    impl Site {
+        /// So many frames of the tools at work.
+        fn frames(&mut self, n: usize) {
+            for _ in 0..n {
+                self.w.run_system(self.work).unwrap();
+                self.w.run_system(self.solidify).unwrap();
+            }
+        }
+
+        /// Right click held with `tool` picked for `n` frames, then let go.
+        fn hold(&mut self, tool: Spawnable, n: usize) {
+            self.w.resource_mut::<SpawnSettings>().chosen = tool;
+            self.w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+            self.frames(n);
+            self.w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+            self.frames(1);
+        }
+
+        /// `tool` asked for once (a click with it picked, or the Spawn
+        /// button): what the menu says about it afterwards.
+        fn ask(&mut self, tool: Spawnable) -> Option<String> {
+            let mut s = self.w.resource_mut::<SpawnSettings>();
+            (s.chosen, s.request, s.note) = (tool, Some(tool), None);
+            self.frames(1);
+            self.w.resource::<SpawnSettings>().note.clone().map(|n| n.0)
+        }
+
+        /// Z: the last thing done taken back (as the spawn menu's own
+        /// system hands it on).
+        fn take_back(&mut self) {
+            let mut s = self.w.resource_mut::<SpawnSettings>();
+            let done = s.history.pop().expect("something done");
+            match done {
+                Undo::Spawned(_, things) => things.into_iter().for_each(|e| {
+                    self.w.despawn(e);
+                }),
+                done => s.unmade.push(done),
+            }
+            self.frames(1);
+        }
+
+        /// Where the crosshair is on the world.
+        fn aim(&mut self) -> Vec3 {
+            self.w.resource_scope(|w, mut world: Mut<CollisionWorld>| pointed(&mut world, w.resource::<Player>())).expect("aimed at something").0
+        }
+
+        /// How high what's solid is at (`x`, `z`), from above; none: nothing.
+        fn solid(&mut self, x: f32, z: f32) -> Option<f32> {
+            let from = Vec3::new(x, 500.0, z);
+            self.w.resource_mut::<CollisionWorld>().raycast_static(from, from - Vec3::Y * 1000.0).map(|(t, _)| 500.0 - 1000.0 * t)
+        }
+
+        /// How high the highest thing drawn at (`x`, `z`) is; none:
+        /// nothing's drawn there.
+        fn drawn(&mut self, x: f32, z: f32) -> Option<f32> {
+            let handles: Vec<Handle<Mesh>> = self.w.query::<&Mesh3d>().iter(&self.w).map(|m| m.0.clone()).collect();
+            let meshes = self.w.resource::<Assets<Mesh>>();
+            let (p, mut top) = (Vec2::new(x, z), None::<f32>);
+            for mesh in handles.iter().filter_map(|h| meshes.get(h)) {
+                let (Some(positions), Some(Indices::U32(indices))) = (mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()), mesh.indices()) else { continue };
+                for t in indices.as_chunks::<3>().0.iter().filter(|t| t[0] != t[1]) {
+                    let [a, b, c] = t.map(|i| Vec3::from_array(positions[i as usize]));
+                    let whole = (b.xz() - a.xz()).perp_dot(c.xz() - a.xz());
+                    let share = |u: Vec3, v: Vec3| (u.xz() - p).perp_dot(v.xz() - p) / whole;
+                    let w = [share(b, c), share(c, a), share(a, b)];
+                    if whole.abs() > 1e-9 && w.iter().all(|s| *s >= -1e-4) {
+                        let y = a.y * w[0] + b.y * w[1] + c.y * w[2];
+                        top = Some(top.map_or(y, |t| t.max(y)));
+                    }
+                }
+            }
+            top
+        }
+
+        /// Points about `at`, out to `reach`: on a grid, a little off it.
+        fn about(at: Vec3, reach: f32) -> Vec<(f32, f32)> {
+            (-6..=6).flat_map(|i| (-6..=6).map(move |j| (at.x + (i as f32 + 0.13) * reach / 6.0, at.z + (j as f32 - 0.21) * reach / 6.0))).collect()
+        }
+
+        fn census(&self) -> (usize, usize, usize, usize) {
+            self.w.resource::<Edits>().census()
+        }
+
+        /// Whether a small crate dropped from a metre over (`x`, `on`, `z`)
+        /// comes to rest there, in the simulation as it is.
+        fn rests(&mut self, x: f32, on: f32, z: f32) -> bool {
+            let mut props = self.w.resource_mut::<Props>();
+            let b = props.physics.add(crate::physics::Shape::Box(Vec3::splat(0.3)), crate::physics::Stuff::Wood, Vec3::new(x, on + 1.0, z), Quat::IDENTITY);
+            (0..120).for_each(|_| props.physics.step(1.0 / 60.0));
+            let y = props.physics.pose(b).unwrap().0.y;
+            props.physics.remove(b);
+            (y - on - 0.15).abs() < 0.04
+        }
+
+        /// Frames go by until the simulation's mesh of the world has every
+        /// change in it.
+        fn catch_up(&mut self) {
+            for _ in 0..2000 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                self.w.resource_mut::<Props>().catch_up();
+                self.frames(1);
+                let (edits, props) = (self.w.resource::<Edits>(), self.w.resource::<Props>());
+                if edits.change == props.remade() && !props.remaking() {
+                    return;
+                }
+            }
+            panic!("the world's mesh never caught up");
+        }
+    }
+
+    /// Open ground with fine triangles (terrain, bare), and with coarse
+    /// ones (the proving ground's floor).
+    fn grounds() -> [(&'static str, ProcSettings); 2] {
+        let terrain = TerrainSettings { size: 128.0, height: 3.0, water: 0.0, trees: 0.0, ..default() };
+        [("terrain", ProcSettings { kind: Kind::Terrain, terrain, vehicles: false, ..default() }), ("proving ground", ProcSettings { kind: Kind::Proving, vehicles: false, ..default() })]
+    }
+
+    #[test]
+    fn a_brush_reshapes_what_is_drawn_and_what_is_solid_alike_and_a_stroke_is_taken_back() {
+        for (name, settings) in grounds() {
+            let mut site = site(&settings);
+            let at = site.aim();
+            let points = Site::about(at, 9.0);
+            let before: Vec<Option<f32>> = points.iter().map(|(x, z)| site.solid(*x, *z)).collect();
+            for ((x, z), was) in points.iter().zip(&before) {
+                let (solid, drawn) = (was.expect("ground"), site.drawn(*x, *z).expect("drawn ground"));
+                assert!((solid - drawn).abs() < 0.02, "{name}: at {x}, {z} drawn at {drawn}, solid at {solid}");
+            }
+            // Half a second of raising at 4 m/s, a brush of 5 m: two
+            // metres up in the middle, nothing beyond the brush, smoothly
+            // between; drawn where it's solid; the way through it moved.
+            (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (5.0, 4.0);
+            let node = |site: &Site| match &site.w.resource::<CurrentWorld>().level {
+                Level::Procedural(w) => w.nav.nodes.iter().map(|n| (n.xz().distance(at.xz()), n.y)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap(),
+                _ => unreachable!(),
+            };
+            let near = node(&site);
+            site.hold(Spawnable::Brush(Brush::Raise), 31);
+            let top = site.solid(at.x, at.z).unwrap();
+            assert!((top - at.y - 2.0).abs() < 0.1 && top - at.y <= 31.0 * 4.0 * 0.016 + 1e-3, "{name}: raised {} m", top - at.y);
+            for (k, (x, z)) in points.iter().enumerate() {
+                let (solid, drawn, was) = (site.solid(*x, *z).unwrap(), site.drawn(*x, *z).expect("drawn"), before[k].unwrap());
+                let far = Vec2::new(*x, *z).distance(at.xz());
+                assert!((solid - drawn).abs() < 4e-3, "{name}: at {x}, {z} drawn at {drawn}, solid at {solid}");
+                // (Just what the brush does there, all told: to what a ray
+                // makes of a long thin triangle.)
+                let by = Dab::even(at.xz(), 5.0, 31.0 * 4.0 * 0.016).at(Vec2::new(*x, *z));
+                // (Nothing, a step of the brush's lattice past its rim.)
+                assert!((solid - was - by).abs() < 5e-3 && (far < 5.0 + reshape::grain(5.0) || by == 0.0), "{name}: {far} m off, up {} not {by}", solid - was);
+            }
+            if near.0 < 4.0 {
+                let now = node(&site);
+                assert!(now.1 > near.1 + 0.2 && now.1 < near.1 + 2.0, "{name}: the way's at {now:?}, was at {near:?}");
+            }
+            // What's reshaped is drawn on its own, patched into the
+            // simulation, and one stroke's kept.
+            let (pieces, tiles, patches, strokes) = site.census();
+            assert!(pieces == 0 && tiles > 0 && patches > 0 && strokes == 1, "{name}: {:?}", site.census());
+            assert!(matches!(site.w.resource::<SpawnSettings>().history.last(), Some(Undo::Shaped(_))));
+            // The simulation has the hill at once (a crate dropped on its
+            // top rests there, and one dropped beside it on the ground as it
+            // was); and still, once the world's mesh has it and the patches
+            // have gone.
+            let beside = points.iter().copied().find(|(x, z)| Vec2::new(*x, *z).distance(at.xz()) > 7.5).unwrap();
+            let ground = site.solid(beside.0, beside.1).unwrap();
+            assert!(site.rests(at.x, top, at.z) && site.rests(beside.0, ground, beside.1), "{name}: on the patches");
+            site.catch_up();
+            assert_eq!(site.w.resource::<Props>().physics.patches(), 0, "{name}");
+            assert!(site.rests(at.x, top, at.z) && site.rests(beside.0, ground, beside.1), "{name}: on the world's mesh, made again");
+            // Lowered a little way off, then both taken back, latest first:
+            // all as it was.
+            site.w.resource_mut::<Player>().yaw += 0.5;
+            let pit = site.aim();
+            site.hold(Spawnable::Brush(Brush::Lower), 20);
+            assert!(site.solid(pit.x, pit.z).unwrap() < pit.y - 0.8 && site.census().3 == 2, "{name}");
+            site.take_back();
+            assert!((site.solid(at.x, at.z).unwrap() - top).abs() < 0.3 && site.census().3 == 1, "{name}");
+            site.take_back();
+            for (k, (x, z)) in points.iter().enumerate() {
+                let (solid, drawn) = (site.solid(*x, *z).unwrap(), site.drawn(*x, *z).unwrap());
+                assert!((solid - before[k].unwrap()).abs() < 1e-3 && (solid - drawn).abs() < 0.02, "{name}: at {x}, {z} solid at {solid}, drawn at {drawn}, was {:?}", before[k]);
+            }
+            assert!(site.census().3 == 0 && site.w.resource::<SpawnSettings>().history.is_empty());
+        }
+    }
+
+    #[test]
+    fn what_stands_on_rising_ground_rides_up_on_it() {
+        // A crate at rest where the brush is, on terrain, on a floor of
+        // big triangles and on a maze's (which has its underside back to
+        // back with it): raised 2.5 m under it, it's up there too (or has
+        // slid off the hill: no lower than the ground it's on), not under
+        // it; lowered again, it comes down.
+        let terrain = TerrainSettings { size: 128.0, height: 3.0, water: 0.0, trees: 0.0, ..default() };
+        let grounds = [("terrain", ProcSettings { kind: Kind::Terrain, terrain, vehicles: false, ..default() }), ("proving ground", ProcSettings { kind: Kind::Proving, vehicles: false, ..default() })];
+        let sites = grounds.into_iter().map(|(name, s)| (name, site(&s))).chain([("maze", maze_site())]);
+        for (name, mut site) in sites {
+            (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (4.0, 4.0);
+            let at = site.aim();
+            let body = site.w.resource_mut::<Props>().physics.add(crate::physics::Shape::Box(Vec3::splat(1.0)), crate::physics::Stuff::Crate, at + Vec3::Y * 0.52, Quat::IDENTITY);
+            // (Where it is at the end, and the deepest its underside was
+            // in the ground on the way: as it's turned, by its lowest
+            // corner over where its middle is.)
+            let live = |site: &mut Site, tool: Option<Brush>, frames: usize| {
+                if let Some(brush) = tool {
+                    site.w.resource_mut::<SpawnSettings>().chosen = Spawnable::Brush(brush);
+                    site.w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+                }
+                let mut deepest = 0.0f32;
+                for _ in 0..frames {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    let mut props = site.w.resource_mut::<Props>();
+                    props.catch_up();
+                    props.physics.step(1.0 / 60.0);
+                    site.frames(1);
+                    let (p, rot) = site.w.resource::<Props>().physics.pose(body).unwrap();
+                    let low = (0..8).map(|k| (rot * (Vec3::new([-0.5, 0.5][k & 1], [-0.5, 0.5][(k >> 1) & 1], [-0.5, 0.5][k >> 2]))).y).fold(0.0, f32::min);
+                    deepest = deepest.max(site.solid(p.x, p.z).unwrap() - (p.y + low));
+                }
+                site.w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+                site.frames(1);
+                (site.w.resource::<Props>().physics.pose(body).unwrap().0, deepest)
+            };
+            let (rested, _) = live(&mut site, None, 60);
+            assert!((rested.y - at.y - 0.5).abs() < 0.03, "{name}: at rest at {rested}, over {at}");
+            let (up, sunk) = live(&mut site, Some(Brush::Raise), 40);
+            let (settled, _) = live(&mut site, None, 150);
+            let ground = site.solid(settled.x, settled.z).unwrap();
+            assert!(site.solid(at.x, at.z).unwrap() > at.y + 2.4, "{name}");
+            // (On a slope, a crate's middle is a little further over the
+            // ground straight under it than on the flat.)
+            assert!(up.y > at.y + 1.5 && settled.y > ground + 0.3 && settled.y < ground + 1.0, "{name}: up to {up}, then at {settled} on ground at {ground}");
+            assert!(sunk < 0.12, "{name}: {sunk} m into the rising ground");
+            let (down, _) = live(&mut site, Some(Brush::Lower), 80);
+            let (low, _) = live(&mut site, None, 200);
+            let ground = site.solid(low.x, low.z).unwrap();
+            assert!(low.y > ground + 0.3 && low.y < ground + 1.0 && low.y < settled.y.max(at.y + 0.6), "{name}: {down}, then at {low} on ground at {ground}");
+        }
+    }
+
+    #[test]
+    fn what_is_under_ground_is_told_from_what_is_under_a_roof() {
+        // Under a maze's floor (its underside back to back with it, the two
+        // cut each its own way once raised): under the ground, by so much.
+        // Over it: not.
+        let mut site = maze_site();
+        let at = site.aim();
+        site.hold(Spawnable::Brush(Brush::Raise), 30);
+        let top = site.solid(at.x, at.z).unwrap();
+        let mut world = site.w.resource_mut::<CollisionWorld>();
+        for off in [Vec3::ZERO, Vec3::new(1.3, 0.0, -0.7), Vec3::new(-2.2, 0.0, 1.1)] {
+            let p = at + off;
+            let over = world.raycast_static(p + Vec3::Y * 50.0, p - Vec3::Y * 50.0).map(|(t, _)| p.y + 50.0 - 100.0 * t).unwrap();
+            let found = buried(&mut world, Vec3::new(p.x, over - 1.0, p.z), true);
+            assert!(found.is_some_and(|y| (y - over).abs() < 0.1), "{off}: under ground at {over}, found {found:?}");
+            assert_eq!(buried(&mut world, Vec3::new(p.x, over + 0.6, p.z), true), None, "{off}");
+        }
+        assert!(top > at.y + 1.5);
+        // Under a floor put up over the ground (a slab, with an underside
+        // of its own well under its top): under a roof, not under ground;
+        // inside the slab: in it.
+        let (_, settings) = &grounds()[1];
+        let mut site = self::site(settings);
+        let at = site.aim();
+        {
+            let mut s = site.w.resource_mut::<SpawnSettings>();
+            (s.span, s.thick, s.lift) = (Vec3::new(6.0, 3.0, 6.0), 0.5, 3.0);
+        }
+        assert_eq!(site.ask(Spawnable::Addition(Addition::Floor)), None);
+        let mut world = site.w.resource_mut::<CollisionWorld>();
+        for two_faced in [false, true] {
+            assert_eq!(buried(&mut world, at + Vec3::Y * 1.0, two_faced), None);
+            assert!(buried(&mut world, at + Vec3::Y * 3.25, two_faced).is_some_and(|y| (y - at.y - 3.5).abs() < 0.01));
+            assert!(buried(&mut world, at - Vec3::Y * 1.0, two_faced).is_some_and(|y| (y - at.y).abs() < 0.01));
+        }
+        // And the ground a brush goes by: the floor at its own height or
+        // nearest it, not the roof over it nor that roof's underside; from
+        // up on the slab, the slab.
+        for (level, found) in [(at.y, at.y), (at.y + 1.4, at.y), (at.y - 2.0, at.y), (at.y + 3.4, at.y + 3.5), (at.y + 5.0, at.y + 3.5)] {
+            assert!(ground_at(&mut world, at.xz(), level, 4.0).is_some_and(|y| (y - found).abs() < 0.01), "from {level}: {:?}, not {found}", ground_at(&mut world, at.xz(), level, 4.0));
+        }
+        assert_eq!(ground_at(&mut world, at.xz(), at.y + 40.0, 4.0), None);
+    }
+
+    #[test]
+    fn flattening_levels_to_where_the_stroke_began_and_smoothing_wears_a_bump_down() {
+        let (_, settings) = &grounds()[0];
+        let mut site = site(settings);
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (6.0, 6.0);
+        let at = site.aim();
+        // A bump raised, then smoothed: lower in the middle, and no
+        // steeper anywhere.
+        site.w.resource_mut::<SpawnSettings>().brush = 2.5;
+        site.hold(Spawnable::Brush(Brush::Raise), 40);
+        let bump = site.solid(at.x, at.z).unwrap();
+        site.w.resource_mut::<SpawnSettings>().brush = 6.0;
+        let steepest = |site: &mut Site| Site::about(at, 5.0).iter().map(|(x, z)| (site.solid(*x, *z).unwrap() - site.solid(*x + 0.5, *z).unwrap()).abs()).fold(0.0, f32::max);
+        let steep = steepest(&mut site);
+        site.hold(Spawnable::Brush(Brush::Smooth), 90);
+        let worn = site.solid(at.x, at.z).unwrap();
+        assert!(bump > at.y + 3.0 && worn < bump - 0.8 && worn > at.y, "from {bump} to {worn} (the ground's at {})", at.y);
+        assert!(steepest(&mut site) < steep * 0.7, "{} then {steep}", steepest(&mut site));
+        // Flattened from beside the bump: all within the brush's middle
+        // brought to the height the stroke began at.
+        site.w.resource_mut::<Player>().pitch = -0.2;
+        let begun = site.aim();
+        site.hold(Spawnable::Brush(Brush::Flatten), 150);
+        for (x, z) in Site::about(begun, 2.5) {
+            let (y, drawn) = (site.solid(x, z).unwrap(), site.drawn(x, z).unwrap());
+            assert!((y - begun.y).abs() < 0.01 && (drawn - y).abs() < 4e-3, "at {x}, {z}: {y} (drawn at {drawn}), not {}", begun.y);
+        }
+    }
+
+    #[test]
+    fn a_cut_takes_a_ball_out_of_the_ground_and_is_put_back() {
+        for (name, settings) in grounds() {
+            let mut site = site(&settings);
+            site.w.resource_mut::<SpawnSettings>().brush = 3.0;
+            let at = site.aim();
+            assert_eq!(site.ask(Spawnable::Cut), None, "{name}");
+            // A hole 3 m about: nothing solid or drawn in the middle of it
+            // (down to whatever's under it, if anything is), the ground as
+            // it was beyond.
+            for (x, z) in Site::about(at, 6.0) {
+                let far = Vec2::new(x, z).distance(at.xz());
+                let (solid, drawn) = (site.solid(x, z), site.drawn(x, z));
+                if far < 2.3 {
+                    assert!(solid.is_none_or(|y| y < at.y - 1.0) && drawn.is_none_or(|y| y < at.y - 1.0), "{name}: {far} m off, solid {solid:?}, drawn {drawn:?}");
+                } else if far > 3.6 {
+                    assert!(solid.is_some_and(|y| (y - at.y).abs() < 1.5) && drawn.is_some_and(|y| (y - solid.unwrap()).abs() < 0.02), "{name}: {far} m off, solid {solid:?}, drawn {drawn:?}");
+                }
+            }
+            assert_eq!(site.census().3, 1);
+            site.take_back();
+            for (x, z) in Site::about(at, 6.0) {
+                let (solid, drawn) = (site.solid(x, z), site.drawn(x, z));
+                assert!(solid.is_some_and(|y| (y - at.y).abs() < 1.5) && drawn.is_some_and(|y| (y - solid.unwrap()).abs() < 0.02), "{name}: back, solid {solid:?}, drawn {drawn:?}");
+            }
+            // Up at the sky, there's nothing to cut.
+            site.w.resource_mut::<Player>().pitch = 1.2;
+            assert_eq!(site.ask(Spawnable::Cut).as_deref(), Some("Nothing there"), "{name}");
+        }
+    }
+
+    #[test]
+    fn pieces_are_put_up_as_part_of_the_world_and_taken_down_again() {
+        let (_, settings) = &grounds()[1];
+        let mut site = site(settings);
+        let at = site.aim();
+        {
+            let mut s = site.w.resource_mut::<SpawnSettings>();
+            (s.span, s.thick, s.mat) = (Vec3::new(4.0, 3.0, 4.0), 0.4, Mat::Brick);
+        }
+        // A wall where the crosshair points: stood on the ground there,
+        // across the view; solid, drawn, counted as spawned.
+        assert_eq!(site.ask(Spawnable::Addition(Addition::Wall)), None);
+        let top = site.solid(at.x, at.z).unwrap();
+        assert!((top - at.y - 3.0).abs() < 0.01 && (site.drawn(at.x, at.z).unwrap() - top).abs() < 0.01, "{top}");
+        let walls = |site: &mut Site| site.w.query::<&Spawned>().iter(&site.w).filter(|s| s.0 == Spawnable::Addition(Addition::Wall)).count();
+        assert_eq!((site.census().0, walls(&mut site)), (1, 1));
+        let (eye, dir) = site.w.resource::<Player>().sight();
+        let across = dir.cross(Vec3::Y).normalize();
+        assert!(site.solid(at.x + across.x * 1.8, at.z + across.z * 1.8).unwrap() > at.y + 2.9 && site.solid(at.x + across.x * 2.3, at.z + across.z * 2.3).unwrap() < at.y + 0.1);
+        assert!(site.w.resource_mut::<CollisionWorld>().raycast_static(eye, eye + dir * 30.0).is_some_and(|(t, _)| 30.0 * t < eye.distance(at) - 0.1));
+        // The simulation has it: a crate dropped on top of it comes to rest
+        // there; and still does once the world's mesh has it too.
+        assert!(site.w.resource::<Props>().physics.patches() == 1 && site.rests(at.x, top, at.z));
+        site.catch_up();
+        assert!(site.w.resource::<Props>().physics.patches() == 0 && site.census().2 == 0 && site.rests(at.x, top, at.z));
+        // Erased: gone from all of them (the crate lands on the ground),
+        // and Z puts it back; taken back in turn, it's gone again.
+        assert_eq!(site.ask(Spawnable::Erase), None);
+        assert!((site.solid(at.x, at.z).unwrap() - at.y).abs() < 0.01 && (site.drawn(at.x, at.z).unwrap() - at.y).abs() < 0.01);
+        assert_eq!((site.census().0, walls(&mut site)), (0, 0));
+        site.catch_up();
+        assert!(site.rests(at.x, at.y, at.z));
+        assert_eq!(site.ask(Spawnable::Erase).as_deref(), Some("Erase: right click a piece you've put up"));
+        site.take_back();
+        assert!((site.solid(at.x, at.z).unwrap() - top).abs() < 0.01 && site.census().0 == 1 && walls(&mut site) == 1);
+        assert!(site.rests(at.x, top, at.z));
+        site.take_back();
+        assert!((site.solid(at.x, at.z).unwrap() - at.y).abs() < 0.01 && site.census().0 == 0 && walls(&mut site) == 0);
+        // Where the player stands, there's no room for one.
+        site.w.resource_mut::<Player>().pitch = -1.5;
+        assert_eq!(site.ask(Spawnable::Addition(Addition::Block)).as_deref(), Some("You're in the way"));
+        // A new world: nothing's been changed of it.
+        site.w.resource_mut::<Player>().pitch = -0.25;
+        site.ask(Spawnable::Addition(Addition::Pillar));
+        assert_eq!(site.census().0, 1);
+        site.w.resource_mut::<CurrentWorld>().generation_ms = 1.0;
+        site.frames(1);
+        assert_eq!(site.census(), (0, 0, 0, 0));
+    }
+}
+

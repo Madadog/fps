@@ -18,6 +18,7 @@
 //! graph, and they drive cell tracking, path hints and where you respawn
 //! after a fall.
 
+pub mod additions;
 pub mod baked;
 pub mod body;
 pub mod build;
@@ -37,6 +38,7 @@ pub mod mesher;
 mod metro;
 mod mountain;
 mod noise;
+pub mod reshape;
 mod stairs;
 pub mod structures;
 pub mod surf;

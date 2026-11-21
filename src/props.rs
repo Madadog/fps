@@ -130,6 +130,12 @@ pub struct Props {
     /// A new world's surfaces being made on another thread (a big world's
     /// take a while): props hold still until they're in.
     surfaces: Option<Arc<OnceLock<Option<Collider>>>>,
+    /// The world's surfaces being made again after a change to them (the
+    /// spawn menu's world tools: [`crate::edit`]), and which change they're
+    /// as of; the ones there stay, and the simulation goes on, until
+    /// they're in. And the latest change the surfaces in are as of.
+    remaking: Option<(Arc<OnceLock<Option<Collider>>>, u64)>,
+    remade: u64,
 }
 
 impl Props {
@@ -137,6 +143,46 @@ impl Props {
     /// (the vehicles' come after).
     pub fn count(&self) -> usize {
         self.order.len()
+    }
+
+    /// The world's surfaces have changed (for the `change`th time): these
+    /// are all of them now, to be made into the world's mesh on another
+    /// thread and put in place of the one there once made. False (and
+    /// nothing's begun) while an earlier remaking is still going, or a new
+    /// world's own are still being made.
+    pub fn remake(&mut self, tris: Vec<[Vec3; 3]>, change: u64) -> bool {
+        if self.remaking.is_some() || self.surfaces.is_some() {
+            return false;
+        }
+        let made = Arc::new(OnceLock::new());
+        let to = made.clone();
+        std::thread::spawn(move || {
+            let _ = to.set(physics::world_collider(&tris));
+        });
+        self.remaking = Some((made, change));
+        true
+    }
+
+    /// The latest change to the world's surfaces that the simulation's
+    /// mesh of them has in it (see [`Props::remake`]); and whether it's
+    /// being made just now (again, or a new world's for the first time).
+    pub fn remade(&self) -> u64 {
+        self.remade
+    }
+
+    pub fn remaking(&self) -> bool {
+        self.remaking.is_some() || self.surfaces.is_some()
+    }
+
+    /// The world's surfaces made again after a change to them, if they're
+    /// ready: in, in place of those there.
+    pub fn catch_up(&mut self) {
+        if let Some((made, change)) = &self.remaking
+            && let Some(mesh) = made.get()
+        {
+            self.physics.put_world(mesh.clone());
+            (self.remade, self.remaking) = (*change, None);
+        }
     }
 
     /// Fix the prop `entity` where it is, as the gravity gun freezes one
@@ -418,16 +464,23 @@ fn make(commands: &mut Commands, assets: &PropAssets, meshes: &mut Assets<Mesh>,
 /// gone with it, not counted as spawned.
 fn furnish(mut commands: Commands, current: Res<CurrentWorld>, assets: Option<Res<PropAssets>>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>) {
     let (Level::Procedural(w), Some(assets)) = (&current.level, assets) else { return };
-    let props = &mut *props;
-    let made: Vec<(Entity, RigidBodyHandle)> = w.build.pieces.iter().map(|p| make(&mut commands, &assets, &mut meshes, props, p)).collect();
+    build(&mut commands, &assets, &mut meshes, &mut props, &w.build);
+}
+
+/// Something built of props ([`crate::structures`]): each of its pieces
+/// made where it goes (what stands, asleep once settled), and the joints
+/// between them, or to the world. The pieces, in its order.
+pub fn build(commands: &mut Commands, assets: &PropAssets, meshes: &mut Assets<Mesh>, props: &mut Props, built: &crate::structures::Build) -> Vec<Entity> {
+    let made: Vec<(Entity, RigidBodyHandle)> = built.pieces.iter().map(|p| make(commands, assets, meshes, props, p)).collect();
     let settings = physics::JointSettings::default();
-    for l in &w.build.links {
+    for l in &built.links {
         let ground = props.physics.ground;
         let end = |t: crate::structures::Tie| physics::End { body: t.piece.map_or(ground, |k| made[k].1), point: t.point, normal: t.normal };
         let Some(handle) = props.physics.join_built(l.kind, end(l.a), end(l.b), &settings) else { continue };
         let (Some(a), b) = (l.a.piece, l.b.piece) else { continue };
         props.joins.push(Join { handle, kind: l.kind, a: made[a].0, b: b.map(|k| made[k].0) });
     }
+    made.into_iter().map(|(e, _)| e).collect()
 }
 
 /// A crate `size` metres on a side.
@@ -527,6 +580,9 @@ fn simulate(
     let new_world = current.as_ref().is_some_and(|c| c.is_changed());
     if new_world {
         state.physics.put_world(None);
+        // (What was changed of the old world went with it.)
+        state.physics.unpatch(|_| true);
+        (state.remaking, state.remade) = (None, 0);
         state.physics.put_panes(world.panes());
         world.unsimulated.clear();
         // (Not a floor that moves: that's a height field of its own.)
@@ -544,6 +600,7 @@ fn simulate(
         state.physics.put_world(mesh.clone());
         state.surfaces = None;
     }
+    state.catch_up();
     // A floor that moves, as it is now (and what's on it carried up as it
     // rises).
     if let (Some(mut swell), Some(floor)) = (swell, current.as_ref().and_then(|c| c.floor()))

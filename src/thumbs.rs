@@ -1,6 +1,7 @@
 //! Pictures for the spawn menu ([`crate::ui`]). The creatures (each tinted
-//! kind in each side's look, the rest once), the cube, the physics shapes
-//! and the vehicles are drawn from their models once at startup into one
+//! kind in each side's look, the rest once), the cube, the physics shapes,
+//! the vehicles, the structures (a small one of each) and the pieces of
+//! the world are drawn from their models once at startup into one
 //! atlas, by a camera of their own on a layer of their own, with a light of
 //! its own and nothing behind them: each model turned to be seen from in
 //! front, to one side and above, and fitted to its square. Once what's been
@@ -24,10 +25,14 @@ use bevy::render::view::window::screenshot::{Screenshot, ScreenshotCaptured};
 
 use crate::enemies::{Side, Species};
 use crate::models::ModelAssets;
-use crate::physics::{Joint, Shape};
+use crate::physics::{Joint, Shape, Stuff};
+use crate::procedural::Mat;
+use crate::procedural::additions::{Addition, Plan};
 use crate::props::PropAssets;
-use crate::spawn::{PropKind, SpawnSettings, Spawnable};
+use crate::spawn::{Brush, PropKind, SpawnSettings, Spawnable, Structure};
+use crate::structures::{self, Build, Piece};
 use crate::vehicles::{Kind, VehicleAssets};
+use crate::MazeAssets;
 
 pub struct ThumbsPlugin;
 
@@ -64,13 +69,16 @@ const GIVE_UP: f32 = 60.0;
 pub const LOOKS: [usize; 3] = [0, 1, 4];
 
 /// What a picture in the atlas is of: a creature (in a colour of
-/// [`crate::enemies::COLORS`]), the cube, a physics shape, a vehicle.
+/// [`crate::enemies::COLORS`]), the cube, a physics shape, a vehicle,
+/// something built of props, a piece of the world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Model {
     Creature(Species, usize),
     Cube,
     Prop(PropKind),
     Vehicle(Kind),
+    Structure(Structure),
+    Addition(Addition),
 }
 
 /// Where a kind's picture is: in the atlas, or a pickup's picture or an
@@ -112,7 +120,56 @@ pub fn picture(kind: Spawnable, side: Side) -> Picture {
         Spawnable::Possess => Picture::Icon("possess"),
         Spawnable::Grapple => Picture::Icon("grapple"),
         Spawnable::Blink => Picture::Icon("blink"),
+        Spawnable::Structure(structure) => Picture::Model(Model::Structure(structure)),
+        Spawnable::Addition(piece) => Picture::Model(Model::Addition(piece)),
+        Spawnable::Erase => Picture::Icon("erase"),
+        Spawnable::Brush(brush) => Picture::Icon(match brush {
+            Brush::Raise => "raise",
+            Brush::Lower => "lower",
+            Brush::Flatten => "flatten",
+            Brush::Smooth => "smooth",
+        }),
+        Spawnable::Cut => Picture::Icon("cut"),
     }
+}
+
+/// A small one of `structure`, to draw a picture of: for the pendulums,
+/// with their ropes and something to hang from as well (pieces only for
+/// the picture).
+fn small(structure: Structure) -> Build {
+    let s = SpawnSettings { wide: 3, high: 5, block: 0.5, many: 7, long: 1.1, ..default() };
+    let stuff = s.stuff;
+    match structure {
+        Structure::Bridge => structures::bridge(Vec3::new(-1.8, 0.0, 0.0), Vec3::new(1.8, 0.0, 0.0), 8, 1.3, 0.08, stuff),
+        Structure::Pendulums => {
+            let top = Vec3::Y * 2.0;
+            let mut built = structure.build(&s, top, 0.0, &mut crate::maze::Rng::new(1));
+            let piece = |shape: Shape, stuff: Stuff, pos: Vec3| Piece { shape, stuff, pos, rot: Quat::IDENTITY, asleep: true };
+            let ropes: Vec<Piece> = built.links.iter().map(|l| piece(Shape::Cylinder(0.02, l.a.point.distance(l.b.point)), Stuff::Steel, (l.a.point + l.b.point) * 0.5)).collect();
+            built.pieces.extend(ropes);
+            built.pieces.push(piece(Shape::Box(Vec3::new(2.2, 0.12, 0.3)), stuff, top + Vec3::Y * 0.06));
+            built
+        }
+        Structure::Heap => structures::heap(Vec3::ZERO, s.many, s.block, 0.0, stuff, &mut crate::maze::Rng::new(3)),
+        Structure::Tower => structures::stack(Vec3::ZERO, 2, 6, s.block, Stuff::Crate, 0.0),
+        _ => structure.build(&s, Vec3::ZERO, 0.0, &mut crate::maze::Rng::new(1)),
+    }
+}
+
+/// A piece of the world as its picture shows it: how big, and of what;
+/// its low end (a slope's, the stairs') to the front.
+fn sample(kind: Addition) -> Plan {
+    let (size, mat) = match kind {
+        Addition::Block => (Vec3::new(2.0, 2.0, 2.0), Mat::Stone),
+        Addition::Wall => (Vec3::new(3.6, 2.4, 1.0), Mat::Brick),
+        Addition::Floor => (Vec3::new(3.0, 1.0, 3.0), Mat::Planks),
+        Addition::Slope => (Vec3::new(2.2, 1.6, 3.2), Mat::Concrete),
+        Addition::Stairs => (Vec3::new(2.2, 2.0, 3.0), Mat::Stone),
+        Addition::Pillar => (Vec3::new(0.9, 3.0, 0.9), Mat::Stone),
+        Addition::Arch => (Vec3::new(3.6, 3.0, 1.0), Mat::Brick),
+        Addition::Fence => (Vec3::new(4.0, 1.2, 1.0), Mat::Planks),
+    };
+    Plan { kind, mat, size, thick: 0.35, base: Vec3::ZERO, yaw: std::f32::consts::PI }
 }
 
 /// Every model in the atlas, in order (row by row).
@@ -126,6 +183,8 @@ pub fn models() -> Vec<Model> {
     }
     all.extend(PropKind::ALL.map(Model::Prop));
     all.extend(Kind::ALL.map(Model::Vehicle));
+    all.extend(Structure::ALL.map(Model::Structure));
+    all.extend(Addition::ALL.map(Model::Addition));
     all
 }
 
@@ -219,7 +278,7 @@ fn square(k: usize) -> Vec3 {
 }
 
 /// What the models are made of, once it's loaded.
-type Makings<'w> = (Option<Res<'w, ModelAssets>>, Option<Res<'w, VehicleAssets>>, Option<Res<'w, PropAssets>>);
+type Makings<'w> = (Option<Res<'w, ModelAssets>>, Option<Res<'w, VehicleAssets>>, Option<Res<'w, PropAssets>>, Option<Res<'w, MazeAssets>>);
 
 /// Set up the studio once the models' makings are loaded; fit each model to
 /// its square once it has its bounds; read the atlas back once it's had
@@ -230,7 +289,7 @@ fn studio(
     mut thumbs: ResMut<Thumbs>,
     clock: Res<Time<Real>>,
     server: Res<AssetServer>,
-    (creatures, vehicles, props): Makings,
+    (creatures, vehicles, props, world): Makings,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     children: Query<&Children>,
@@ -254,7 +313,7 @@ fn studio(
         }
     }
     let Some(studio) = &mut thumbs.studio else {
-        let (Some(creatures), Some(vehicles), Some(props)) = (creatures, vehicles, props) else { return };
+        let (Some(creatures), Some(vehicles), Some(props), Some(world)) = (creatures, vehicles, props, world) else { return };
         let mut image = Image::new_target_texture(COLUMNS * CELL, rows() * CELL, TextureFormat::Rgba8UnormSrgb, None);
         image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         let atlas = images.add(image);
@@ -292,6 +351,32 @@ fn studio(
                 let root = match model {
                     Model::Creature(species, colour) => crate::models::still_model(&mut commands, &creatures, species, colour, &layers),
                     Model::Vehicle(kind) => crate::vehicles::still_model(&mut commands, &vehicles, kind, &layers),
+                    Model::Structure(structure) => {
+                        // (A mesh for each size and stuff of piece, shared.)
+                        let mut known: Vec<(Shape, Stuff, Handle<Mesh>)> = Vec::new();
+                        let root = commands.spawn((Transform::default(), Visibility::default(), layers.clone())).id();
+                        for p in small(structure).pieces {
+                            let mesh = match known.iter().find(|(shape, stuff, _)| *shape == p.shape && *stuff == p.stuff) {
+                                Some((.., mesh)) => mesh.clone(),
+                                None => {
+                                    let mesh = meshes.add(crate::prop_looks::mesh(p.shape, p.stuff));
+                                    known.push((p.shape, p.stuff, mesh.clone()));
+                                    mesh
+                                }
+                            };
+                            let look = (Mesh3d(mesh), MeshMaterial3d(props.look(p.stuff, false)));
+                            commands.spawn((look, Transform::from_translation(p.pos).with_rotation(p.rot), ChildOf(root), layers.clone()));
+                        }
+                        root
+                    }
+                    Model::Addition(kind) => {
+                        let root = commands.spawn((Transform::default(), Visibility::default(), layers.clone())).id();
+                        for (mat, buf) in sample(kind).build().meshes {
+                            let look = (Mesh3d(meshes.add(crate::models::into_mesh(buf))), MeshMaterial3d(world.procedural[mat as usize].clone()));
+                            commands.spawn((look, Transform::default(), ChildOf(root), layers.clone()));
+                        }
+                        root
+                    }
                     Model::Cube | Model::Prop(_) => {
                         let kind = match model {
                             Model::Prop(p) => Spawnable::Prop(p),

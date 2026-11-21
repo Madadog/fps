@@ -11,6 +11,7 @@
 mod bow;
 mod combat;
 mod debug;
+mod edit;
 mod effects;
 mod enemies;
 mod energy;
@@ -1379,7 +1380,12 @@ pub(crate) fn regenerate(
     for (buf, material) in surfaces {
         if !buf.indices.is_empty() {
             let lit = buf.lightmapped();
+            // (All but the water can be reshaped: see `edit`.)
+            let water = material == assets.procedural[Mat::Water as usize];
             let e = commands.spawn((MazeEntity, Mesh3d(meshes.add(models::into_mesh(buf))), MeshMaterial3d(material))).id();
+            if !water {
+                commands.entity(e).insert(edit::Surface);
+            }
             if let (Some(image), true) = (&lightmap, lit) {
                 let uv_rect = Rect::new(0.0, 0.0, 1.0, 1.0);
                 commands.entity(e).insert(bevy::pbr::Lightmap { image: image.clone(), uv_rect, bicubic_sampling: false });
@@ -1565,8 +1571,9 @@ fn game_clock(
     }
 }
 
-/// The goal bobbing and turning; where a floor moves, the goal and its
-/// beacon riding it.
+/// The goal bobbing and turning; where the ground moves under it (a floor
+/// that moves, a brush at work: `edit`), the goal and its beacon riding
+/// it.
 #[allow(clippy::type_complexity)]
 fn animate_goal(
     time: Res<Time>,
@@ -1575,7 +1582,7 @@ fn animate_goal(
     mut beacons: Query<(&Beacon, &mut Transform), Without<Goal>>,
 ) {
     let t = time.elapsed_secs();
-    let riding = current.as_ref().filter(|c| c.floor().is_some()).map(|c| c.goal_position());
+    let riding = current.as_ref().filter(|c| matches!(c.level, Level::Procedural(_))).map(|c| c.goal_position());
     for (mut goal, mut tf) in &mut goals {
         if let Some(at) = riding {
             goal.base = at;

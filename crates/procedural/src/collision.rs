@@ -7,6 +7,7 @@
 //! it.
 
 use bevy_math::prelude::*;
+use bevy_platform::collections::HashMap;
 use parry3d::math::Pose;
 use parry3d::query::{self, Ray};
 use parry3d::shape::{Cylinder, Segment, SharedShape, Triangle};
@@ -126,6 +127,28 @@ pub struct Broken {
 /// A broken triangle is put here, far below anything, out of the way.
 const PARKED: f32 = -1.0e6;
 
+/// Whether `t` is one put out of the way.
+fn parked(t: &[Vec3; 3]) -> bool {
+    t[0].y < PARKED * 0.5
+}
+
+/// Where a triangle being listed in the grid's cells is known to be listed
+/// already: nowhere (it's new), in the cells from one to another (those it
+/// reached before it moved), or it may be anywhere.
+#[derive(Clone, Copy, PartialEq)]
+enum Listed {
+    Nowhere,
+    Within(IVec3, IVec3),
+    Anywhere,
+}
+
+/// The grid's cells reach this many beyond the triangles once something's
+/// been put outside it; and it's made afresh once this many triangles have
+/// come to be in cells since (or an eighth of its own entries, if that's
+/// more).
+const GROWN: f32 = 6.0;
+const EXTRA: usize = 4096;
+
 #[derive(Default)]
 #[cfg_attr(feature = "bevy", derive(bevy_ecs::prelude::Resource))]
 pub struct CollisionWorld {
@@ -169,6 +192,24 @@ pub struct CollisionWorld {
     /// so many, binned over all the heights they reach, rewritten as it
     /// moves.
     floor: Option<FloorTris>,
+    /// How many of the first triangles are a moving floor's, and the
+    /// heights they go between (what they're binned over).
+    moving: (usize, f32, f32),
+    /// Triangles put in since it was made ([`Self::add_triangles`]): after
+    /// all the others (the panes' too), the first at `added_first`, each
+    /// with a tag from whoever put it in.
+    added_first: u32,
+    tags: Vec<u32>,
+    /// Where triangles came to be since the grid was last made (those put
+    /// in, those moved: [`Self::set_triangle`]): by grid cell, looked
+    /// through as the cell's own are; and how many entries in all. Past a
+    /// share of the grid's own, the grid is made afresh.
+    extra: HashMap<u32, Vec<u32>>,
+    extra_len: usize,
+    /// How many cells the grid reaches beyond the triangles every way: one,
+    /// until something's put outside it (then more, so the next thing
+    /// needn't have it made afresh again).
+    margin: f32,
 }
 
 /// A moving floor's triangles: where its points are across, and each
@@ -213,7 +254,50 @@ impl CollisionWorld {
     /// A world of `tris`, the first so many of them (if `moving` says) a
     /// floor that moves between two heights: binned over all of them.
     fn binned(tris: Vec<[Vec3; 3]>, cell: f32, moving: Option<(usize, f32, f32)>) -> Self {
-        let (moving, low, high) = moving.unwrap_or((0, 0.0, 0.0));
+        let mut world = Self {
+            water: f32::NEG_INFINITY,
+            surf: false,
+            boxes: Vec::new(),
+            skip: 0..0,
+            inside: 0..0,
+            origin: Vec3::ZERO,
+            inv_cell: 1.0 / cell,
+            dims: IVec3::ONE,
+            starts: Vec::new(),
+            items: Vec::new(),
+            stamp: Vec::new(),
+            stamp_id: 0,
+            box_grid: None,
+            box_scratch: Vec::new(),
+            pane_first: tris.len() as u32,
+            panes: Vec::new(),
+            broken: Vec::new(),
+            breaks: Vec::new(),
+            unsimulated: Vec::new(),
+            floor: None,
+            moving: moving.unwrap_or((0, 0.0, 0.0)),
+            added_first: tris.len() as u32,
+            tags: Vec::new(),
+            extra: HashMap::default(),
+            extra_len: 0,
+            margin: 1.0,
+            tris,
+        };
+        world.bin();
+        world
+    }
+
+    /// The grid made afresh for the triangles as they are now, reaching
+    /// [`Self::margin`] cells beyond them every way. (Not for those taken
+    /// out, parked far below.)
+    fn bin(&mut self) {
+        // (A world made of nothing, with no cells to speak of.)
+        if self.inv_cell <= 0.0 || !self.inv_cell.is_finite() {
+            self.inv_cell = 0.5;
+        }
+        self.margin = self.margin.max(1.0);
+        let cell = 1.0 / self.inv_cell;
+        let (moving, low, high) = self.moving;
         // (Each triangle's reach: a moving one's as high and low as it goes.)
         let span = |k: usize, t: &[Vec3; 3]| {
             let (mut lo, mut hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
@@ -224,52 +308,30 @@ impl CollisionWorld {
         };
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
-        for (k, t) in tris.iter().enumerate() {
+        for (k, t) in self.tris.iter().enumerate().filter(|(_, t)| !parked(t)) {
             let (lo, hi) = span(k, t);
             min = min.min(lo);
             max = max.max(hi);
         }
-        if tris.is_empty() {
+        if min.x > max.x {
             min = Vec3::ZERO;
             max = Vec3::ONE;
         }
-        let origin = min - Vec3::splat(cell);
-        let dims = ((max - origin + Vec3::splat(cell)) / cell).ceil().as_ivec3().max(IVec3::ONE);
-        let mut world = Self {
-            water: f32::NEG_INFINITY,
-            surf: false,
-            boxes: Vec::new(),
-            skip: 0..0,
-            inside: 0..0,
-            tris: Vec::new(),
-            origin,
-            inv_cell: 1.0 / cell,
-            dims,
-            starts: Vec::new(),
-            items: Vec::new(),
-            stamp: vec![0; tris.len()],
-            stamp_id: 0,
-            box_grid: None,
-            box_scratch: Vec::new(),
-            pane_first: tris.len() as u32,
-            panes: Vec::new(),
-            broken: Vec::new(),
-            breaks: Vec::new(),
-            unsimulated: Vec::new(),
-            floor: None,
-        };
-        let ncells = (dims.x * dims.y * dims.z) as usize;
+        self.origin = min - Vec3::splat(cell * self.margin);
+        self.dims = ((max - self.origin + Vec3::splat(cell * self.margin)) / cell).ceil().as_ivec3().max(IVec3::ONE);
+        let ncells = (self.dims.x * self.dims.y * self.dims.z) as usize;
         let mut counts = vec![0u32; ncells + 1];
-        let ranges: Vec<Option<(IVec3, IVec3)>> = tris
+        let ranges: Vec<Option<(IVec3, IVec3)>> = self
+            .tris
             .iter()
             .enumerate()
             .map(|(k, t)| {
                 let (lo, hi) = span(k, t);
-                world.cell_range(lo, hi)
+                self.cell_range(lo, hi)
             })
             .collect();
         for r in ranges.iter().flatten() {
-            world.for_cells(*r, |i| counts[i] += 1);
+            self.for_cells(*r, |i| counts[i] += 1);
         }
         let mut acc = 0;
         for c in counts.iter_mut() {
@@ -281,16 +343,18 @@ impl CollisionWorld {
         let mut items = vec![0u32; acc as usize];
         for (ti, r) in ranges.iter().enumerate() {
             if let Some(r) = r {
-                world.for_cells(*r, |i| {
+                self.for_cells(*r, |i| {
                     items[fill[i] as usize] = ti as u32;
                     fill[i] += 1;
                 });
             }
         }
-        world.starts = counts;
-        world.items = items;
-        world.tris = tris;
-        world
+        self.starts = counts;
+        self.items = items;
+        self.stamp = vec![0; self.tris.len()];
+        self.stamp_id = 0;
+        self.extra.clear();
+        self.extra_len = 0;
     }
 
     /// The moving boxes, refreshed every frame by the physics.
@@ -353,7 +417,8 @@ impl CollisionWorld {
             for y in range.0.y..=range.1.y {
                 for x in range.0.x..=range.1.x {
                     let i = ((z * dims.y + y) * dims.x + x) as usize;
-                    for &t in &items[starts[i] as usize..starts[i + 1] as usize] {
+                    let more = if self.extra.is_empty() { None } else { self.extra.get(&(i as u32)) };
+                    for &t in items[starts[i] as usize..starts[i + 1] as usize].iter().chain(more.into_iter().flatten()) {
                         if stamp[t as usize] != id {
                             stamp[t as usize] = id;
                             out.push(t);
@@ -364,7 +429,106 @@ impl CollisionWorld {
         }
     }
 
-    /// All its triangles (panes of glass last, broken ones far away).
+    /// Triangles put in (a wall built, a floor laid: the game's `edit`),
+    /// each tagged `tag`: where the first is among [`Self::triangles`] (the
+    /// rest follow it), after all there were.
+    pub fn add_triangles(&mut self, tris: &[[Vec3; 3]], tag: u32) -> u32 {
+        let first = self.tris.len() as u32;
+        self.tris.extend_from_slice(tris);
+        self.tags.resize(self.tris.len() - self.added_first as usize, tag);
+        self.stamp.resize(self.tris.len(), 0);
+        for i in first..self.tris.len() as u32 {
+            if !self.place(i, Listed::Nowhere) {
+                break;
+            }
+        }
+        first
+    }
+
+    /// Triangle `i` is `tri` from now on (moved, reshaped).
+    pub fn set_triangle(&mut self, i: u32, tri: [Vec3; 3]) {
+        let t = self.tris[i as usize];
+        let was = if parked(&t) { None } else { self.cell_range(t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2])) };
+        self.tris[i as usize] = tri;
+        self.place(i, was.map_or(Listed::Anywhere, |(lo, hi)| Listed::Within(lo, hi)));
+    }
+
+    /// Triangle `i` taken out for good: rays and bodies go through where it
+    /// was. (Tiny and far below, but still a triangle: the indices stay as
+    /// they were.)
+    pub fn remove_triangle(&mut self, i: u32) {
+        let t = &mut self.tris[i as usize];
+        let p = Vec3::new(t[0].x, PARKED, t[0].z);
+        *t = [p, p + Vec3::X * 1e-3, p + Vec3::Z * 1e-3];
+    }
+
+    /// Whether triangle `i` has been taken out (a broken pane's too).
+    pub fn removed(&self, i: u32) -> bool {
+        self.tris.get(i as usize).is_none_or(parked)
+    }
+
+    /// The tag triangle `i` was put in with, if it was put in after the
+    /// world was made ([`Self::add_triangles`]).
+    pub fn tag(&self, i: u32) -> Option<u32> {
+        i.checked_sub(self.added_first).and_then(|k| self.tags.get(k as usize)).copied()
+    }
+
+    /// Whether triangle `i` is one of a moving floor's.
+    pub fn of_floor(&self, i: u32) -> bool {
+        (i as usize) < self.moving.0
+    }
+
+    /// The triangles put in after the world was made, those taken out
+    /// again among them (see [`Self::removed`]).
+    pub fn added_triangles(&self) -> &[[Vec3; 3]] {
+        &self.tris[self.added_first as usize..]
+    }
+
+    /// Triangle `i`, where it is now, listed in the grid cells it reaches
+    /// (those it isn't in already, going by where it's `listed`). False if
+    /// the grid was made afresh instead, every triangle's place with it: it
+    /// reached beyond the grid, or enough have been listed since it was
+    /// made.
+    fn place(&mut self, i: u32, listed: Listed) -> bool {
+        let t = self.tris[i as usize];
+        if parked(&t) {
+            return true;
+        }
+        let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+        let top = self.origin + self.dims.as_vec3() / self.inv_cell;
+        if lo.cmplt(self.origin).any() || hi.cmpgt(top).any() {
+            self.margin = GROWN;
+            self.bin();
+            return false;
+        }
+        let Some((from, to)) = self.cell_range(lo, hi) else { return true };
+        for z in from.z..=to.z {
+            for y in from.y..=to.y {
+                for x in from.x..=to.x {
+                    let cell = IVec3::new(x, y, z);
+                    // (In the cells it reached before it moved, it's listed.)
+                    if matches!(listed, Listed::Within(a, b) if cell.cmpge(a).all() && cell.cmple(b).all()) {
+                        continue;
+                    }
+                    let c = ((z * self.dims.y + y) * self.dims.x + x) as usize;
+                    let known = listed != Listed::Nowhere && self.items[self.starts[c] as usize..self.starts[c + 1] as usize].contains(&i);
+                    let more = self.extra.entry(c as u32).or_default();
+                    if !known && (listed == Listed::Nowhere || !more.contains(&i)) {
+                        more.push(i);
+                        self.extra_len += 1;
+                    }
+                }
+            }
+        }
+        if self.extra_len > EXTRA.max(self.items.len() / 8) {
+            self.bin();
+            return false;
+        }
+        true
+    }
+
+    /// All its triangles (panes of glass after the world's own, broken
+    /// ones far away; then those put in since: [`Self::add_triangles`]).
     pub fn triangles(&self) -> &[[Vec3; 3]] {
         &self.tris
     }
@@ -597,8 +761,9 @@ impl CollisionWorld {
         let mut best: Option<(f32, Vec3, u32)> = None;
         loop {
             let i = ((c.z * self.dims.y + c.y) * self.dims.x + c.x) as usize;
-            for k in self.starts[i] as usize..self.starts[i + 1] as usize {
-                let ti = self.items[k] as usize;
+            let more = if self.extra.is_empty() { None } else { self.extra.get(&(i as u32)) };
+            for &ti in self.items[self.starts[i] as usize..self.starts[i + 1] as usize].iter().chain(more.into_iter().flatten()) {
+                let ti = ti as usize;
                 if self.stamp[ti] == id {
                     continue;
                 }
@@ -1451,5 +1616,103 @@ mod tests {
             hits += hit.is_some() as usize;
         }
         assert!(hits > 1000, "only {hits} hit anything");
+    }
+
+    /// A square of side `2 * half` about `at`, flat, facing up.
+    fn square(at: Vec3, half: f32) -> [[Vec3; 3]; 2] {
+        let p = |x: f32, z: f32| at + Vec3::new(x * half, 0.0, z * half);
+        [[p(-1.0, -1.0), p(1.0, 1.0), p(1.0, -1.0)], [p(-1.0, -1.0), p(-1.0, 1.0), p(1.0, 1.0)]]
+    }
+
+    /// How far down from 50 m up over `(x, z)` the first triangle is, and
+    /// which it is.
+    fn under(world: &mut CollisionWorld, x: f32, z: f32) -> Option<(f32, u32)> {
+        let (from, to) = (Vec3::new(x, 50.0, z), Vec3::new(x, -50.0, z));
+        world.raycast_static_tri(from, to).map(|(t, _, tri)| (50.0 - 100.0 * t, tri))
+    }
+
+    #[test]
+    fn triangles_put_in_moved_and_taken_out_are_met_where_they_are() {
+        // A floor, a pane of glass in it; then a ledge put in over it, inside
+        // the grid: rays and bodies meet it at once, and it has its tag.
+        let pane = Pane { centre: Vec3::new(3.0, 1.0, 0.0), along: Vec3::Z, up: Vec3::Y, normal: Vec3::X };
+        let mut world = CollisionWorld::with_panes(tiled_floor(6, 1.0), vec![pane], 2.0);
+        let before = world.triangles().len() as u32;
+        let first = world.add_triangles(&square(Vec3::new(0.5, 1.0, 0.5), 1.0), 7);
+        assert_eq!((first, world.triangles().len() as u32, world.added_triangles().len()), (before, before + 2, 2));
+        assert_eq!([world.tag(first), world.tag(first + 1), world.tag(first - 1), world.tag(0)], [Some(7), Some(7), None, None]);
+        let (y, tri) = under(&mut world, 0.4, 0.6).unwrap();
+        assert!((y - 1.0).abs() < 1e-4 && tri >= first, "{y} {tri}");
+        assert!(under(&mut world, 3.5, 3.5).is_some_and(|(y, tri)| y.abs() < 1e-4 && tri < first));
+        let (mut scratch, mut contacts, mut pos) = (Vec::new(), Vec::new(), Vec3::new(0.5, 1.7, 0.5));
+        depenetrate(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+        assert!((pos.y - 1.85).abs() < 1e-3, "{pos}");
+        // The pane's still the pane, by its triangles.
+        let hit = world.ray(Vec3::new(5.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)).unwrap();
+        assert_eq!(world.pane_of(hit.tri.unwrap()), Some(0));
+        assert_eq!(world.pane_of(first), None);
+        // Moved along (to cells it wasn't in): met there, and no longer
+        // where it was.
+        for (k, t) in square(Vec3::new(-3.5, 2.0, 3.5), 1.0).into_iter().enumerate() {
+            world.set_triangle(first + k as u32, t);
+        }
+        assert!(under(&mut world, 0.4, 0.6).is_some_and(|(y, _)| y.abs() < 1e-4));
+        assert!(under(&mut world, -3.4, 3.6).is_some_and(|(y, tri)| (y - 2.0).abs() < 1e-4 && tri >= first));
+        let mut near = Vec::new();
+        world.query(Vec3::new(-4.0, 1.5, 3.0), Vec3::new(-3.0, 2.5, 4.0), &mut near);
+        assert!(near.contains(&first) && near.contains(&(first + 1)), "{near:?}");
+        // Taken out: gone, the indices as they were.
+        world.remove_triangle(first);
+        world.remove_triangle(first + 1);
+        assert!(world.removed(first) && !world.removed(0) && world.triangles().len() as u32 == before + 2);
+        assert!(under(&mut world, -3.4, 3.6).is_some_and(|(y, _)| y.abs() < 1e-4));
+        // One of the floor's own moved up, and taken out.
+        let (_, floor) = under(&mut world, 2.3, 2.6).unwrap();
+        world.set_triangle(floor, world.tri(floor).map(|p| p + Vec3::Y * 0.5));
+        assert!(under(&mut world, 2.3, 2.6).is_some_and(|(y, tri)| (y - 0.5).abs() < 1e-4 && tri == floor));
+        world.remove_triangle(floor);
+        assert!(under(&mut world, 2.3, 2.6).is_none());
+    }
+
+    #[test]
+    fn the_grid_grows_for_what_is_put_beyond_it() {
+        // Well above the grid, and off to one side of it: met all the same,
+        // with everything that was there (the grid made afresh about it
+        // all); and with room for the next thing near it.
+        let mut world = CollisionWorld::new(tiled_floor(4, 1.0), 2.0);
+        let high = world.add_triangles(&square(Vec3::new(0.0, 30.0, 0.0), 1.0), 1);
+        assert!(under(&mut world, 0.2, 0.4).is_some_and(|(y, tri)| (y - 30.0).abs() < 1e-3 && tri >= high));
+        let dims = world.dims;
+        let far = world.add_triangles(&square(Vec3::new(40.0, 2.0, -25.0), 1.0), 2);
+        assert!(under(&mut world, 40.3, -25.2).is_some_and(|(y, tri)| (y - 2.0).abs() < 1e-3 && tri >= far));
+        assert!(under(&mut world, 3.5, 3.5).is_some_and(|(y, _)| y.abs() < 1e-4));
+        assert!(world.extra.is_empty() && world.dims != dims);
+        let dims = world.dims;
+        world.add_triangles(&square(Vec3::new(44.0, 6.0, -29.0), 1.0), 2);
+        assert!(under(&mut world, 44.3, -29.2).is_some_and(|(y, _)| (y - 6.0).abs() < 1e-3));
+        assert!(world.dims == dims && !world.extra.is_empty());
+        // Enough put in or moved, the grid's made afresh: every ray sees
+        // just what one through all the triangles would.
+        let mut rng = crate::maze::Rng::new(11);
+        let mut r = |lo: f32, hi: f32| lo + (hi - lo) * (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        let mut made_afresh = false;
+        for k in 0..3000 {
+            let at = Vec3::new(r(-20.0, 45.0), r(0.5, 28.0), r(-30.0, 20.0));
+            if k % 3 == 0 {
+                let i = (r(0.0, 1.0) * (world.triangles().len() - 1) as f32) as u32;
+                world.set_triangle(i, square(at, r(0.3, 2.0))[0]);
+            } else {
+                world.add_triangles(&square(at, r(0.3, 2.0)), 3);
+            }
+            made_afresh |= world.extra.is_empty();
+        }
+        assert!(made_afresh);
+        for _ in 0..4000 {
+            let from = Vec3::new(r(-25.0, 50.0), r(-2.0, 32.0), r(-35.0, 25.0));
+            let to = from + Vec3::new(r(-1.0, 1.0), r(-1.0, 1.0), r(-1.0, 1.0)) * r(1.0, 40.0);
+            let every = world.triangles().iter().filter_map(|t| ray_triangle(from, to - from, *t)).reduce(f32::min);
+            let hit = world.raycast_static(from, to).map(|(t, _)| t);
+            assert_eq!(hit, every, "from {from} to {to}");
+        }
     }
 }

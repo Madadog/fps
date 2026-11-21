@@ -4,7 +4,7 @@
 //! hinges, blocks and balls on a slope. Each is a plain function giving its
 //! pieces (and the joints between them, or to the world), built about a
 //! point on the ground, for the worlds made to test the physics
-//! (the towers and the proving ground) and, one day, the spawn menu.
+//! (the towers and the proving ground) and the spawn menu's "Structures".
 //!
 //! What's built to stand is put exactly where it rests, each piece on those
 //! under it, and asleep, so a field of thousands costs nearly nothing until
@@ -484,26 +484,29 @@ pub fn pendulums(anchor: Vec3, along: Vec3, count: u32, radius: f32, long: f32, 
 }
 
 /// A bridge of `planks` planks (`wide` across, `thick`) from `from` to
-/// `to` (both on the same level, on the world's edges it spans), each on
-/// hinges to the next across the way, and the end ones to the world.
+/// `to` (on the world's edges it spans: on the same level, or one above
+/// the other, the bridge sloping), each on hinges to the next across the
+/// way, and the end ones to the world.
 pub fn bridge(from: Vec3, to: Vec3, planks: u32, wide: f32, thick: f32, stuff: Stuff) -> Build {
     let mut b = Build::default();
     let span = to - from;
     let (length, along) = (span.length(), span.normalize_or(Vec3::X));
     let across = along.cross(Vec3::Y).normalize_or(Vec3::Z);
+    // (Square to the way along: straight up, on the level.)
+    let up = across.cross(along);
     let n = planks.max(1);
     let step = length / n as f32;
     // A little apart, so neighbours don't rub at their ends.
     let gap = (step * 0.04).min(0.06);
-    let rot = Quat::from_mat3(&Mat3::from_cols(along, Vec3::Y, along.cross(Vec3::Y)));
+    let rot = Quat::from_mat3(&Mat3::from_cols(along, up, across));
     for k in 0..n {
-        let middle = from + along * (step * (k as f32 + 0.5)) - Vec3::Y * (thick * 0.5);
+        let middle = from + along * (step * (k as f32 + 0.5)) - up * (thick * 0.5);
         b.pieces.push(Piece::new(Shape::Box(Vec3::new(step - gap, thick, wide)), stuff, middle, rot));
     }
     // Hinges between them, and at either end to the world: about the way
     // across, through the middle of each joint.
     for k in 0..=n {
-        let point = from + along * (step * k as f32) - Vec3::Y * (thick * 0.5);
+        let point = from + along * (step * k as f32) - up * (thick * 0.5);
         // The plank before it to the one after (the first to the world).
         let (a, after) = if k == 0 { (0, None) } else { (k - 1, (k < n).then_some(k as usize)) };
         b.links.push(Link {

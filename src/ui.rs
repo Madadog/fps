@@ -716,10 +716,24 @@ const TILE: f32 = 70.0;
 const PICTURE: f32 = 48.0;
 const SPAWN_OPTIONS: f32 = 150.0;
 
+/// The stuffs to pick from, for a shape or something built of them.
+fn made_of(ui: &mut egui::Ui, s: &mut SpawnSettings) {
+    row(ui, "Made of", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for stuff in Stuff::ALL {
+                let tip = format!("{:.0} kg/m³, grip {:.2}, bounce {:.2}", stuff.density(), stuff.friction(), stuff.bounce());
+                ui.selectable_value(&mut s.stuff, stuff, stuff.name()).on_hover_text(tip);
+            }
+        });
+    });
+}
+
 /// The options that go with `kind`: the Spawn button and how many, for all
-/// but the tools; a crate's size; a centipede's segments; a creature's
-/// side, and what it carries if it carries anything; a shape's stuff and
-/// the sizes it uses; a joint's own.
+/// but the tools (one at a time, for what's built and put up); a crate's
+/// size; a centipede's segments; a creature's side, and what it carries if
+/// it carries anything; a shape's stuff and the sizes it uses; a joint's
+/// own; a structure's stuff and how much of it; a piece of the world's
+/// look, size and place; a brush's reach and strength.
 fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
     let mut note = None;
     if !kind.tool() {
@@ -728,7 +742,9 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
             if ui.add(spawn).on_hover_text("Put it where the crosshair points (a double click on it does too)").clicked() {
                 s.spawn_chosen();
             }
-            ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
+            if !kind.single() {
+                ui.add(egui::Slider::new(&mut s.count, 1..=crate::spawn::MOST).text("at a time").logarithmic(true));
+            }
         });
         ui.add_space(2.0);
     }
@@ -777,14 +793,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 }
             }
             Spawnable::Prop(shape) => {
-                row(ui, "Made of", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for stuff in Stuff::ALL {
-                            let tip = format!("{:.0} kg/m³, grip {:.2}, bounce {:.2}", stuff.density(), stuff.friction(), stuff.bounce());
-                            ui.selectable_value(&mut s.stuff, stuff, stuff.name()).on_hover_text(tip);
-                        }
-                    });
-                });
+                made_of(ui, s);
                 use crate::spawn::PropKind;
                 if matches!(shape, PropKind::Box | PropKind::Ramp) {
                     row(ui, "Size", |ui| {
@@ -843,6 +852,112 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 );
             }
             Spawnable::Unjoin => note = Some("Right click a thing to take off every joint holding it."),
+            Spawnable::Structure(structure) => {
+                use crate::spawn::Structure;
+                made_of(ui, s);
+                // How much of it, then how big each piece is.
+                let (counted, each) = match structure {
+                    Structure::Tower => (Some(("across", 1..=6)), "Blocks"),
+                    Structure::PlankTower => (None, "Planks"),
+                    Structure::BrickTower => (Some(("a side", 2..=8)), "Bricks"),
+                    Structure::BrickWall => (Some(("long", 2..=20)), "Bricks"),
+                    Structure::Pyramid | Structure::Triangle => (Some(("rows", 1..=12)), "Blocks"),
+                    Structure::Pendulums => (Some(("balls", 1..=12)), "Balls"),
+                    Structure::Dominoes => (None, "Each"),
+                    Structure::Heap => (None, "Crates"),
+                    Structure::Bridge => (None, ""),
+                };
+                let stands = matches!(structure, Structure::Tower | Structure::PlankTower | Structure::BrickTower | Structure::BrickWall);
+                row(ui, "Size", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 80.0;
+                        if let Some((what, range)) = counted {
+                            ui.add(egui::Slider::new(&mut s.wide, range).text(what));
+                        }
+                        if stands {
+                            ui.add(egui::Slider::new(&mut s.high, 1..=40).text(if structure == Structure::PlankTower { "layers" } else { "high" }));
+                        }
+                        match structure {
+                            Structure::Dominoes => ui.add(egui::Slider::new(&mut s.many, 2..=200).text("dominoes").logarithmic(true)),
+                            Structure::Heap => ui.add(egui::Slider::new(&mut s.many, 2..=200).text("crates").logarithmic(true)),
+                            Structure::Bridge => ui.add(egui::Slider::new(&mut s.deck, 0.4..=6.0).suffix(" m").text("wide").fixed_decimals(1)),
+                            _ => ui.label(""),
+                        };
+                    });
+                });
+                if structure != Structure::Bridge {
+                    row(ui, each, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 80.0;
+                            let what = match structure {
+                                Structure::PlankTower => "wide",
+                                Structure::BrickTower | Structure::BrickWall => "long",
+                                Structure::Dominoes => "high",
+                                _ => "across",
+                            };
+                            ui.add(egui::Slider::new(&mut s.block, 0.2..=2.0).suffix(" m").text(what).fixed_decimals(2).logarithmic(true));
+                            if structure == Structure::Pendulums {
+                                ui.add(egui::Slider::new(&mut s.long, 0.3..=12.0).suffix(" m").text("ropes").logarithmic(true));
+                            }
+                        });
+                    });
+                }
+                if structure == Structure::Bridge {
+                    note = Some("Pick it, close the menu, right click where it starts (the edge of a gap), then where it's to reach.");
+                } else {
+                    let built = structure.build(s, Vec3::ZERO, 0.0, &mut crate::maze::Rng::new(1));
+                    let weight: f32 = built.pieces.iter().map(|p| p.shape.volume() * p.stuff.density()).sum();
+                    row(ui, "", |ui| {
+                        ui.label(egui::RichText::new(format!("{} pieces, {:.0} kg", built.pieces.len(), weight)).weak());
+                    });
+                }
+            }
+            Spawnable::Addition(piece) => {
+                use crate::procedural::additions::{MATS, mat_name};
+                row(ui, "Made of", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for mat in MATS {
+                            ui.selectable_value(&mut s.mat, mat, mat_name(mat));
+                        }
+                    });
+                });
+                row(ui, "Size", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 70.0;
+                        let has = [true, piece.has_height(), piece.has_length()];
+                        for (k, axis) in ["w", "h", "l"].iter().enumerate().filter(|(k, _)| has[*k]) {
+                            ui.add(egui::Slider::new(&mut s.span[k], 0.25..=40.0).prefix(*axis).fixed_decimals(2).logarithmic(true));
+                        }
+                    });
+                });
+                row(ui, "Placed", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 70.0;
+                        if piece.has_thickness() {
+                            ui.add(egui::Slider::new(&mut s.thick, 0.05..=3.0).text("thick").fixed_decimals(2).logarithmic(true));
+                        }
+                        ui.add(egui::Slider::new(&mut s.lift, -4.0..=30.0).text("lift").fixed_decimals(1)).on_hover_text("How far above where the crosshair points (below, under zero)");
+                        ui.checkbox(&mut s.snap, "square").on_hover_text("Turned to the nearest eighth of a turn, on a grid of half metres: so pieces line up");
+                    });
+                });
+            }
+            Spawnable::Erase => note = Some("Right click a piece you've put up to take it down (Z puts it back)."),
+            Spawnable::Brush(_) | Spawnable::Cut => {
+                row(ui, "Brush", |ui| {
+                    ui.add(egui::Slider::new(&mut s.brush, 0.5..=30.0).suffix(" m").text("reach").logarithmic(true));
+                });
+                if kind != Spawnable::Cut {
+                    row(ui, "Strength", |ui| {
+                        ui.add(egui::Slider::new(&mut s.strength, 0.5..=20.0).suffix(" m/s").logarithmic(true));
+                    });
+                    note = Some(
+                        "Pick it, close the menu, and hold right click on the ground: the ring shows the brush. What stands in it \
+                         moves with the ground. Z takes back a stroke.",
+                    );
+                } else {
+                    note = Some("Pick it, close the menu, and right click: a ball this big is cut out of the world there. Z puts it back.");
+                }
+            }
             _ => {}
         }
     });
@@ -890,7 +1005,7 @@ const CONTROLS: &[(&str, &[(&str, &str)])] = &[
     ("", &[("right click", "ride the javelin, call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool")]),
     (
         "Things",
-        &[("Q", "spawn menu"), ("Z", "undo spawn / joint"), ("E", "pick up / put down, get in / out of a vehicle, open its bonnet or boot"), ("P", "drive a creature")],
+        &[("Q", "spawn menu"), ("Z", "undo spawn / joint / change to the world"), ("E", "pick up / put down, get in / out of a vehicle, open its bonnet or boot"), ("P", "drive a creature")],
     ),
     ("", &[("M", "3D models"), ("F5", "new world"), ("Esc", "menu"), ("F1", "hide help")]),
 ];
@@ -2676,6 +2791,17 @@ mod tests {
             radius: 4.0,
             long: 12.0,
             joints,
+            wide: 20,
+            high: 40,
+            block: 2.0,
+            many: 200,
+            deck: 6.0,
+            span: Vec3::splat(40.0),
+            thick: 3.0,
+            lift: 30.0,
+            snap: true,
+            brush: 30.0,
+            strength: 20.0,
             ..default()
         }
     }

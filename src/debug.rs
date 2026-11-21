@@ -64,7 +64,13 @@
 //!   the stuff an extra names, else stuff's; with the extra `fixed`, a
 //!   shape or a cube's fixed where it's put, as the gravity gun freezes
 //!   one, so it can't be knocked over: pale blue, as frozen ones are, e.g.
-//!   box:9:stone:fixed:as=wall); extras: as=NAME (a name for it),
+//!   box:9:stone:fixed:as=wall); any piece of the world (block, wall, floor,
+//!   slope, stairs, pillar, arch, fence, as big as span, thick and lift
+//!   say, of what an extra names, else mat's; across the view, or along it
+//!   with the extra `side`, e.g. wall:9@-4:brick:side) and anything built
+//!   of props (tower, brick_wall, pyramid, dominoes..., as swide, shigh,
+//!   sblock and smany have it; its name is its first piece's); extras:
+//!   as=NAME (a name for it),
 //!   ally, none,
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, arthropod, by any start of the
@@ -83,7 +89,17 @@
 //!   segments and many (how many at a time), for the spawn menu; the
 //!   physics tools: stuff (crate|wood|stone|steel|rubber|ice|foam), psize
 //!   (x,y,z of a box or ramp), radius and long (m), page (physics: that page
-//!   of the spawn menu); turn (FRAME:YAW:PITCH,... turns the view by so many
+//!   of the spawn menu); the structures (spawn=tower, plank_tower,
+//!   brick_tower, brick_wall, pyramid, triangle, dominoes, heap, pendulums,
+//!   plank_bridge: a name's spaces as underscores, or left out): swide and
+//!   shigh (blocks or bricks across and up), sblock (m, how big each is),
+//!   smany (dominoes, a heap's crates), deck (m, a bridge's width); the
+//!   pieces of the world (spawn=block, wall, floor, slope, stairs, pillar,
+//!   arch, fence; erase takes one down): mat (stone|brick|concrete|planks|
+//!   plaster|tiles|parquet|glass), span (x,y,z: across, up, away), thick
+//!   and lift (m), snap (0|1); the terrain tools (spawn=raise, lower,
+//!   flatten, smooth with hold=Right@FROM-TO; cut with press=Right@N):
+//!   brush (m, its reach) and strength (m/s); turn (FRAME:YAW:PITCH,... turns the view by so many
 //!   degrees at that frame, to aim the joint tool at one thing then another); press and hold also take Fire and Right
 //!   (the left and right mouse buttons; Middle is the middle one), wheel
 //!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
@@ -150,8 +166,11 @@
 //!   fps pos vel grounded hover dash mode heading turn boom cells tris gen
 //!   stuck health kills deaths weapon ammo clip reloading holding ride
 //!   reload coast balls out creatures spawned driving seat sway speed gear
-//!   revs up near wear burning lamps lid props joins note error frozen free
-//!   glider rope menus physics slowest; a picture's files always; else all),
+//!   revs up near wear burning lamps lid props joins edits note error frozen
+//!   free glider rope menus physics slowest; a picture's files always; else
+//!   all; edits is what's been changed of the world: pieces up, squares of
+//!   it drawn on their own, parts patched into the simulation, strokes kept
+//!   to take back),
 //!   novsync (1 = frames as fast as they come; offscreen, what's drawn may
 //!   not be ready in time), menu (1 = keep the menu open), window (1 = a
 //!   window, see above), sound (1 = heard); cam.NAME=FROM>TARGET (up to
@@ -830,7 +849,10 @@ fn apply_preset(
     if let Some(v) = shot.get("spawn") {
         // (box:NAME for ammunition or health: rockets alone is the launcher.)
         let (boxed, v) = v.strip_prefix("box:").map_or((false, v), |v| (true, v));
-        let found = |k: &Spawnable| k.name().eq_ignore_ascii_case(v) && (!boxed || k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_))));
+        // (A name of several words: with underscores for its spaces, or
+        // run together.)
+        let plain = |name: &str| name.replace([' ', '_'], "").to_lowercase();
+        let found = |k: &Spawnable| plain(k.name()) == plain(v) && (!boxed || k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_))));
         spawn.chosen = Spawnable::ALL.into_iter().find(found).unwrap_or(Spawnable::Cube);
     }
     if let Some(n) = shot.num("ammo") {
@@ -887,6 +909,31 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("long") {
         spawn.long = n;
+    }
+    // The structures, the pieces of the world and the terrain tools.
+    let spawn = &mut *spawn;
+    for (key, value) in [("swide", &mut spawn.wide), ("shigh", &mut spawn.high), ("smany", &mut spawn.many)] {
+        if let Some(n) = shot.num(key) {
+            *value = n as u32;
+        }
+    }
+    for (key, value) in [("sblock", &mut spawn.block), ("deck", &mut spawn.deck), ("thick", &mut spawn.thick), ("lift", &mut spawn.lift), ("brush", &mut spawn.brush), ("strength", &mut spawn.strength)] {
+        if let Some(n) = shot.num(key) {
+            *value = n;
+        }
+    }
+    if let Some(v) = shot.get("mat") {
+        use crate::procedural::additions::{MATS, mat_name};
+        spawn.mat = MATS.into_iter().find(|m| mat_name(*m).eq_ignore_ascii_case(v)).unwrap_or(spawn.mat);
+    }
+    if let Some(v) = shot.get("span") {
+        let n: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+        if n.len() == 3 {
+            spawn.span = Vec3::new(n[0], n[1], n[2]);
+        }
+    }
+    if let Some(n) = shot.num("snap") {
+        spawn.snap = n != 0.0;
     }
     // (The page of what's picked, unless one's asked for.)
     spawn.page = shot.get("page").and_then(SpawnPage::named).unwrap_or(SpawnPage::of(spawn.chosen));
@@ -1371,6 +1418,9 @@ fn look_at(player: &mut Player, target: Vec3) {
     player.pitch = d.y.asin();
 }
 
+/// What the things `ahead` puts down are made with, once it's loaded.
+type Makings<'w> = (Option<Res<'w, PropAssets>>, Option<Res<'w, VehicleAssets>>, Option<Res<'w, crate::MazeAssets>>);
+
 #[allow(clippy::too_many_arguments)]
 fn shoot(
     mut commands: Commands,
@@ -1383,10 +1433,10 @@ fn shoot(
     (quiver, energy, readout): (Res<Quiver>, Res<PlayerEnergy>, Res<PhysicsReadout>),
     settings: Res<PlayerSettings>,
     creature_assets: Option<Res<CreatureAssets>>,
-    (cube_assets, vehicle_assets): (Option<Res<PropAssets>>, Option<Res<VehicleAssets>>),
+    (cube_assets, vehicle_assets, world_assets): Makings,
     (mut props, mut meshes, mut world): (ResMut<Props>, ResMut<Assets<Mesh>>, ResMut<CollisionWorld>),
     mut rng: ResMut<CreatureRng>,
-    (mut spawn, driving): (ResMut<SpawnSettings>, Res<Driving>),
+    (mut spawn, driving, mut edits): (ResMut<SpawnSettings>, Res<Driving>, ResMut<crate::edit::Edits>),
     (creatures, onlookers): (Query<&Creature>, Query<&Onlooker>),
     (mut exit, mut egui): (MessageWriter<AppExit>, bevy_egui::EguiContexts),
 ) {
@@ -1415,7 +1465,7 @@ fn shoot(
             // player's feet: on terrain or waves, not at their height; under
             // a roof, the floor, not the roof.)
             let from = Vec3::new(player.pos.x, feet, player.pos.z);
-            let mut ground = |p: Vec3| ground_toward(&mut world, from, Vec2::new(p.x, p.z));
+            let ground = |world: &mut CollisionWorld, p: Vec3| ground_toward(world, from, Vec2::new(p.x, p.z));
             let mut stacked: Vec<f32> = Vec::new();
             let ahead: Vec<String> = shot.get("ahead").unwrap_or("").split(',').map(str::to_string).collect();
             for (k, item) in ahead.iter().enumerate() {
@@ -1439,7 +1489,7 @@ fn shoot(
                     let below = stacked.iter().filter(|m| **m == metres).count() as f32;
                     stacked.push(metres);
                     if player.mode == MoveMode::Walk {
-                        pos.y = ground(pos).unwrap_or(feet) + size * (0.5 + below) + 0.002 * below;
+                        pos.y = ground(&mut world, pos).unwrap_or(feet) + size * (0.5 + below) + 0.002 * below;
                     } else {
                         pos.y += size * below;
                     }
@@ -1461,12 +1511,37 @@ fn shoot(
                     // (Loose, a little over the floor to drop onto it; fixed,
                     // right on it.)
                     if player.mode == MoveMode::Walk {
-                        pos.y = ground(pos).unwrap_or(feet) + up + if fixed { 0.0 } else { 0.01 };
+                        pos.y = ground(&mut world, pos).unwrap_or(feet) + up + if fixed { 0.0 } else { 0.01 };
                     }
                     let e = props::spawn(&mut commands, cube_assets, &mut meshes, &mut props, shape, stuff, pos, rot);
                     name(&mut shot, e);
                     if fixed {
                         props.fix(e);
+                    }
+                    continue;
+                }
+                // A piece of the world (as big as the spawn menu says, of
+                // what an extra names, else the menu's), on the floor, across
+                // the view (along it, with the extra `side`); something built
+                // of props (as the menu has it), stood on the floor.
+                let plain = |name: &str| name.replace([' ', '_'], "").to_lowercase();
+                if let (Some(piece), Some(assets)) = (crate::procedural::additions::Addition::ALL.into_iter().find(|a| plain(a.name()) == plain(kind)), &world_assets) {
+                    use crate::procedural::additions::{MATS, Plan, mat_name};
+                    let rest: Vec<&str> = words.collect();
+                    let mat = rest.iter().find_map(|w| MATS.into_iter().find(|m| mat_name(*m).eq_ignore_ascii_case(w))).unwrap_or(spawn.mat);
+                    let yaw = player.yaw + if rest.contains(&"side") { std::f32::consts::FRAC_PI_2 } else { 0.0 };
+                    pos.y = ground(&mut world, pos).unwrap_or(feet) + spawn.lift;
+                    let plan = Plan { kind: piece, mat, size: spawn.span, thick: spawn.thick, base: pos, yaw };
+                    let e = crate::edit::put_up(&mut edits, plan, &mut world, assets, &mut commands, &mut meshes);
+                    name(&mut shot, e);
+                    continue;
+                }
+                if let Some(structure) = crate::spawn::Structure::ALL.into_iter().find(|s| plain(s.name()) == plain(kind)) {
+                    pos.y = ground(&mut world, pos).unwrap_or(feet);
+                    let built = structure.build(&spawn, pos, player.yaw, &mut rng.0);
+                    let made = props::build(&mut commands, cube_assets, &mut meshes, &mut props, &built);
+                    if let Some(first) = made.first() {
+                        name(&mut shot, *first);
                     }
                     continue;
                 }
@@ -1483,7 +1558,7 @@ fn shoot(
                     } else {
                         -std::f32::consts::FRAC_PI_2
                     };
-                    pos.y = ground(pos).unwrap_or(feet);
+                    pos.y = ground(&mut world, pos).unwrap_or(feet);
                     let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
                     let drawn = rest.contains(&"drawn").then_some(true);
                     let e = vehicles::spawn_as(&mut commands, assets, v, &mut rng.0, drawn);
@@ -1499,7 +1574,7 @@ fn shoot(
                 // (Those that walk standing on the ground there, if there's
                 // any; else at the eye's height, to drop.)
                 if species != Species::Fly {
-                    pos.y = ground(pos).map_or(player.pos.y, |g| g + HALF + RADIUS + 0.02);
+                    pos.y = ground(&mut world, pos).map_or(player.pos.y, |g| g + HALF + RADIUS + 0.02);
                 }
                 let mut brain = Brain::new(species, pos, shot.num("toughness").unwrap_or(1.0), &mut rng.0);
                 for extra in words {
@@ -1592,6 +1667,7 @@ fn shoot(
             ("lid", format!("lid {:?}", driving.lid)),
             ("props", format!("props {}", props.count())),
             ("joins", format!("joins {}", props.joins.len())),
+            ("edits", format!("edits {:?} patched {}", edits.census(), props.physics.patches())),
             ("note", format!("note {:?}", spawn.note.as_ref().map(|n| n.0.as_str()))),
             ("error", format!("error {:?}", game.error)),
             ("frozen", format!("frozen {}", game.frozen)),
