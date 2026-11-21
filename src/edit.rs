@@ -26,11 +26,15 @@
 //! thousand of them, and each touch goes over those again (drawn and
 //! solid), has their squares drawn again and their plots made again. A
 //! few milliseconds a frame, on open ground; more where there's a lot
-//! standing on it, as everything in a brush's column moves with it. And
-//! the first touch of a square takes it out of the world's meshes, which
-//! has each mesh it's taken from sent to be drawn again whole: nothing
-//! to notice for a part of a mesh, a fraction of a second for a city's
-//! ground, which is too big and too spread out to be in parts.
+//! standing on it, as everything in a brush's column moves with it:
+//! beside a tower, that's the tower, every floor of it, and a third of a
+//! second a frame. And the first touch of a square takes it out of the
+//! world's meshes, which has each mesh it's taken from sent to be drawn
+//! again whole: nothing to notice for a part of a mesh, but a city's
+//! meshes are too many parts to be drawn in parts, and each is all there
+//! is of what it's made of, the insides of its buildings too (a couple of
+//! million corners for the biggest). A fraction of a second on its open
+//! ground; a second and more beside a building.
 //!
 //! A brush moves everything in its column together, so trees and walls
 //! keep their shape as the ground under them moves; the pieces put up stay
