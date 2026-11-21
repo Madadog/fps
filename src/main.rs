@@ -1377,14 +1377,28 @@ pub(crate) fn regenerate(
         Level::Procedural(w) => w.lightmap.take().map(|baked| images.add(lamps::lightmap_image(&baked))),
         Level::Maze { .. } => None,
     };
-    for (buf, material) in surfaces {
-        if !buf.indices.is_empty() {
+    // Each thing the world's made of is drawn in parts by where they are,
+    // a mesh for each, where that's not too many (all but the water, in
+    // one: the rest can be reshaped, and it's those parts the reshaped
+    // squares are taken out of, see `edit`). Cut up side by side.
+    let water = assets.procedural[Mat::Water as usize].clone();
+    let parts: Vec<_> = std::thread::scope(|s| {
+        let at_work: Vec<_> = surfaces
+            .into_iter()
+            .filter(|(buf, _)| !buf.indices.is_empty())
+            .map(|(buf, material)| {
+                let whole = material == water;
+                s.spawn(move || (if whole { vec![(buf, None)] } else { edit::surfaces(buf).map(|(part, surface)| (part, Some(surface))).collect() }, material))
+            })
+            .collect();
+        at_work.into_iter().map(|w| w.join().expect("a mesh cut up")).collect()
+    });
+    for (parts, material) in parts {
+        for (buf, surface) in parts {
             let lit = buf.lightmapped();
-            // (All but the water can be reshaped: see `edit`.)
-            let water = material == assets.procedural[Mat::Water as usize];
-            let e = commands.spawn((MazeEntity, Mesh3d(meshes.add(models::into_mesh(buf))), MeshMaterial3d(material))).id();
-            if !water {
-                commands.entity(e).insert(edit::Surface);
+            let e = commands.spawn((MazeEntity, Mesh3d(meshes.add(models::into_mesh(buf))), MeshMaterial3d(material.clone()))).id();
+            if let Some(surface) = surface {
+                commands.entity(e).insert(surface);
             }
             if let (Some(image), true) = (&lightmap, lit) {
                 let uv_rect = Rect::new(0.0, 0.0, 1.0, 1.0);

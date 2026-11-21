@@ -1,11 +1,15 @@
 //! Rigid bodies, simulated by Rapier: the props (crates, balls, planks,
 //! wheels, ramps...), what joins them, and the solids that push them about.
 //!
-//! The world itself is one fixed triangle mesh (two-sided, as 2D mazes'
-//! floors have their undersides back to back with them); what's changed of
-//! it since it was made (the spawn menu's world tools: [`crate::edit`]) is
-//! in small meshes of its own, by where it is ([`Physics::patch`]), until
-//! the whole is made again with it in. Props are dynamic
+//! The world itself is fixed triangle meshes (two-sided, as 2D mazes'
+//! floors have their undersides back to back with them): one for each
+//! plot of it with anything over it ([`PLOT`] across: a triangle is part of
+//! the plot its middle is over), so that when the world's changed (the
+//! spawn menu's world tools: [`crate::edit`]) only the plots it changed in
+//! are made again ([`Physics::remake_plot`]), which is quick enough to do
+//! as it changes. (Where a wall and a floor meet in different plots, each
+//! mesh has a lip of the other's face, that nothing rests on, for Rapier
+//! to know the edge between them by: [`seams`].) Props are dynamic
 //! bodies of a [`Shape`] and a [`Stuff`] (how heavy, slippery and bouncy);
 //! fast ones are swept, so they don't pass through thin walls. Characters
 //! (the player, the creatures) are capsules that move as they will and
@@ -63,6 +67,30 @@ const PROP: u128 = 1;
 /// Characters' capsules as the props see them are this much thinner than
 /// they are, so one leaning on a prop doesn't nudge it along.
 const SKIN: f32 = 0.015;
+/// The world's surfaces are in the simulation by plots this wide (m), a
+/// mesh for each. (Smaller, and there's less to make again where the world
+/// changes, but more of them: a brush a few metres wide has a couple of
+/// thousand triangles' worth made again each frame it moves anything, two
+/// or three milliseconds.)
+pub const PLOT: f32 = 8.0;
+/// Two faces that meet along an edge are taken for one flat face there,
+/// where they're in different plots, unless they face more than this far
+/// apart (its cosine: 15°); and where they do, each plot's mesh has this
+/// much of the other's face along the edge (m): see [`seams`].
+const CREASE: f32 = 0.966;
+const LIP: f32 = 0.05;
+
+/// The plot a triangle of the world's is part of: the one its middle is
+/// over.
+pub fn plot_of(t: &[Vec3; 3]) -> IVec2 {
+    ((t[0] + t[1] + t[2]).xz() / (3.0 * PLOT)).floor().as_ivec2()
+}
+
+/// The plots the stretch from `lo` to `hi` across reaches into.
+pub fn plots_over(lo: Vec2, hi: Vec2) -> impl Iterator<Item = IVec2> {
+    let (first, last) = ((lo / PLOT).floor().as_ivec2(), (hi / PLOT).floor().as_ivec2());
+    (first.y..=last.y).flat_map(move |z| (first.x..=last.x).map(move |x| IVec2::new(x, z)))
+}
 
 /// Who meets whom: props everything; characters only props; vehicles the
 /// world, props and each other; the parts of ragdolls ([`crate::ragdoll`])
@@ -86,6 +114,18 @@ struct Hooks;
 
 impl PhysicsHooks for Hooks {
     fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        // Nothing rests on a lip (a bit of the next plot's faces in a
+        // plot's mesh: see [`seams`]): the face it's a lip of is solid
+        // there in its own plot's mesh.
+        let colliders = context.colliders;
+        let lip = |h, triangle: u32| colliders.get(h).is_some_and(|c| c.user_data != 0 && triangle as u128 >= c.user_data - 1);
+        let (first, second) = (context.collider1, context.collider2);
+        if let Some(m) = context.rigid_mut()
+            && (lip(first, m.manifold.subshape1) || lip(second, m.manifold.subshape2))
+        {
+            m.solver_contacts.clear();
+            return;
+        }
         let character = |h| context.colliders.get(h).is_some_and(|c| c.collision_groups().memberships.contains(CHARACTERS));
         let (first, second) = (character(context.collider1), character(context.collider2));
         let moving = |h: Option<RigidBodyHandle>| h.and_then(|h| context.bodies.get(h)).map_or(Vec3::ZERO, |b| b.linvel());
@@ -309,10 +349,12 @@ pub struct End {
 #[derive(Resource)]
 pub struct Physics {
     pub world: PhysicsWorld,
-    /// The fixed body the world's mesh is on (and what joints to the world
-    /// hold to).
+    /// The fixed body joints to the world hold to.
     pub ground: RigidBodyHandle,
-    mesh: Option<ColliderHandle>,
+    /// The world's surfaces, a mesh for each plot with anything over it
+    /// ([`PLOT`]). They're on no body, like the panes: one can be changed
+    /// or taken out without Rapier going over all the rest.
+    plots: std::collections::HashMap<IVec2, ColliderHandle>,
     /// A floor that moves, as a height field on no body (see
     /// [`Physics::put_floor`]).
     floor: Option<ColliderHandle>,
@@ -321,10 +363,6 @@ pub struct Physics {
     /// with tens of thousands on it, had Rapier go over every one of them
     /// (and the world's mesh) in the next step.
     panes: Vec<Option<ColliderHandle>>,
-    /// Parts of the world changed since its mesh was made, each a mesh of
-    /// its own (on no body, as the panes are), by a key of whoever changed
-    /// it (see [`Physics::patch`]).
-    patches: std::collections::HashMap<IVec2, ColliderHandle>,
     /// How it's simulating (see [`Physics::configure`]).
     settings: PhysicsSettings,
     /// Props built to stand still, to be put to sleep once what they stand
@@ -348,7 +386,7 @@ impl Physics {
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
         let mut physics =
-            Physics { world, ground, mesh: None, floor: None, panes: Vec::new(), patches: default(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
+            Physics { world, ground, plots: default(), floor: None, panes: Vec::new(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
         physics.configure(&PhysicsSettings::default());
         physics
     }
@@ -452,51 +490,93 @@ impl Physics {
         moving.fold((0, 0), |(on, off), (_, b)| if b.is_sleeping() { (on, off + 1) } else { (on + 1, off) })
     }
 
-    /// The world's surfaces (made here and now: see [`world_collider`]).
+    /// The world's surfaces (made here and now: see [`world_colliders`]).
     #[cfg(test)]
     pub fn set_world(&mut self, tris: &[[Vec3; 3]]) {
-        self.put_world(world_collider(tris));
+        self.put_world(world_colliders(tris));
     }
 
-    /// The world's surfaces made by [`world_collider`] (none: there are
-    /// none), in place of the last.
-    pub fn put_world(&mut self, mesh: Option<Collider>) {
-        if let Some(old) = self.mesh.take() {
+    /// The world's surfaces made by [`world_colliders`] (a mesh for each
+    /// plot), in place of the last.
+    pub fn put_world(&mut self, plots: Vec<(IVec2, Collider)>) {
+        for (_, old) in self.plots.drain() {
             self.world.remove_collider(old);
         }
-        if let Some(mesh) = mesh {
-            self.mesh = Some(self.world.insert_collider(mesh, Some(self.ground)));
+        for (plot, mesh) in plots {
+            self.plots.insert(plot, self.world.insert_collider(mesh, None));
         }
     }
 
-    /// A part of the world as it's been changed since the world's mesh
-    /// was made: `tris`, a mesh of their own under `key`, in place of what
-    /// was last there under it (none: nothing's there now). Until the
-    /// world's mesh is made again with the change in it, both are solid:
-    /// what was there before as well as what is now.
-    pub fn patch(&mut self, key: IVec2, tris: &[[Vec3; 3]]) {
-        if let Some(old) = self.patches.remove(&key) {
-            self.world.remove_collider(old);
-        }
-        if let Some(mesh) = world_collider(tris) {
-            self.patches.insert(key, self.world.insert_collider(mesh, None));
-        }
-    }
-
-    /// The parts of the world patched in ([`Physics::patch`]) that `stale`
-    /// says the world's mesh has caught up with are taken out again.
-    pub fn unpatch(&mut self, stale: impl Fn(IVec2) -> bool) {
-        let gone: Vec<IVec2> = self.patches.keys().copied().filter(|k| stale(*k)).collect();
-        for key in gone {
-            if let Some(old) = self.patches.remove(&key) {
-                self.world.remove_collider(old);
+    /// The world's surfaces over `plot` are `mesh` from now on
+    /// ([`plot_collider`]'s; none: nothing's over it), in place of what was
+    /// there. (The mesh that's there is given its new shape rather than
+    /// taken out and another put in: Rapier goes over every fixed thing
+    /// there is when one's taken out.)
+    pub fn put_plot(&mut self, plot: IVec2, mesh: Option<Collider>) {
+        let there = self.plots.get(&plot).copied();
+        match (there.and_then(|h| self.world.colliders.get_mut(h)), mesh) {
+            (Some(old), Some(mesh)) => {
+                old.set_shape(mesh.shared_shape().clone());
+                old.user_data = mesh.user_data;
+                old.set_active_hooks(mesh.active_hooks());
+            }
+            (None, Some(mesh)) => {
+                self.plots.insert(plot, self.world.insert_collider(mesh, None));
+            }
+            (_, None) => {
+                if let Some(old) = self.plots.remove(&plot) {
+                    self.world.remove_collider(old);
+                }
             }
         }
     }
 
-    /// How many parts of the world are patched in.
-    pub fn patches(&self) -> usize {
-        self.patches.len()
+    /// The world's surfaces over `plot` made again as `world` has them now:
+    /// those of its triangles that stay put (not a moving floor's, nor a
+    /// pane of glass's, nor one taken out) whose middles are over the plot,
+    /// and a lip of each triangle of another plot that meets one of them at
+    /// an angle ([`seams`]).
+    pub fn remake_plot(&mut self, plot: IVec2, world: &mut CollisionWorld) {
+        const FAR: f32 = 1.0e7;
+        let still = |world: &CollisionWorld, i: u32| !world.of_floor(i) && world.pane_of(i).is_none() && !world.removed(i);
+        // (A little beyond it: a triangle's middle may be a hair outside
+        // what the triangle itself reaches, as it's worked out.)
+        let (lo, hi) = (plot.as_vec2() * PLOT - 0.01, (plot + IVec2::ONE).as_vec2() * PLOT + 0.01);
+        let mut near = Vec::new();
+        world.query(Vec3::new(lo.x, -FAR, lo.y), Vec3::new(hi.x, FAR, hi.y), &mut near);
+        near.retain(|i| still(world, *i));
+        // Whatever of another plot shares an edge with one of this one's
+        // reaches at least to that edge's ends: it's about the plot, or
+        // (the edge one of a triangle that reaches out of the plot) about
+        // a corner of the triangle's that's out of it.
+        let own = |t: &[Vec3; 3]| plot_of(t) == plot;
+        let out: Vec<Vec3> = near.iter().map(|i| world.tri(*i)).filter(own).flatten().filter(|p| p.xz().cmplt(lo).any() || p.xz().cmpgt(hi).any()).collect();
+        if !out.is_empty() {
+            let mut there = Vec::new();
+            for p in out {
+                world.query(p, p, &mut there);
+                near.extend(there.iter().filter(|i| still(world, **i)));
+            }
+            near.sort_unstable();
+            near.dedup();
+        }
+        let (mut tris, about): (Vec<[Vec3; 3]>, Vec<[Vec3; 3]>) = near.iter().map(|i| world.tri(*i)).partition(own);
+        untwin(&mut tris);
+        let own = tris.len();
+        // Only where its triangles and the others' have corners in common
+        // is there anything to look into: a few of each, as a rule.
+        let mut about = sharing(about, &tris);
+        untwin(&mut about);
+        let mut edge = sharing(tris.clone(), &about);
+        edge.extend(about);
+        let lips = seams(&edge, Some(plot));
+        tris.extend(lips.into_iter().map(|(_, lip)| lip));
+        self.put_plot(plot, plot_collider(&tris, own));
+    }
+
+    /// How many plots of the world have anything solid over them.
+    pub fn plots(&self) -> usize {
+        self.plots.len()
     }
 
     /// Wakes what's asleep over the stretch from `lo` to `hi` across (x
@@ -1105,7 +1185,7 @@ impl Physics {
     }
 }
 
-/// Says how long the world's mesh took to set up.
+/// Says how long the world's meshes took to set up.
 struct Timer(std::time::Instant, usize);
 
 impl Drop for Timer {
@@ -1114,28 +1194,208 @@ impl Drop for Timer {
     }
 }
 
+/// `work` done on each of `things`, on as many threads as there are to
+/// spare, if `threaded`: what it makes of each, in their order.
+fn each<T: Sync, R: Send>(things: &[T], threaded: bool, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = if threaded { std::thread::available_parallelism().map_or(1, |n| n.get()).min(things.len()) } else { 1 };
+    if threads <= 1 {
+        return things.iter().map(work).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let turn = || {
+        let mut made = Vec::new();
+        loop {
+            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(thing) = things.get(k) else { break made };
+            made.push((k, work(thing)));
+        }
+    };
+    let mut made: Vec<(usize, R)> = std::thread::scope(|s| {
+        let at_work: Vec<_> = (0..threads).map(|_| s.spawn(turn)).collect();
+        at_work.into_iter().flat_map(|w| w.join().expect("the world's surfaces made")).collect()
+    });
+    made.sort_by_key(|(k, _)| *k);
+    made.into_iter().map(|(_, made)| made).collect()
+}
+
 /// The world's surfaces (`tris`) as what props land on, for
-/// [`Physics::put_world`]: solid from either side, smooth over the seams
-/// between them (a box sliding over a floor of many triangles doesn't catch
-/// on their edges); none if there are none. Slow for a big world (a fifth of
-/// a second for 600 m of terrain), so it can be made on another thread.
-pub fn world_collider(tris: &[[Vec3; 3]]) -> Option<Collider> {
+/// [`Physics::put_world`]: a mesh for each plot with any of them over it
+/// ([`plot_collider`] of those in it, [`plot_of`], and of what
+/// [`seams`] has of the others), in the same order every time. Slow for a
+/// big world (a city's million and a half triangles take a few seconds,
+/// all told), so they're made a plot to a thread on as many as there are to
+/// spare, and it can be asked for off the main one.
+pub fn world_colliders(tris: &[[Vec3; 3]]) -> Vec<(IVec2, Collider)> {
     let _timer = Timer(std::time::Instant::now(), tris.len());
-    // A triangle back to back with another (a 2D maze's floor and its
-    // underside) is left out: one does for both.
-    let key = |t: &[Vec3; 3]| {
+    let mut plots: std::collections::HashMap<IVec2, Vec<[Vec3; 3]>> = default();
+    for t in tris {
+        plots.entry(plot_of(t)).or_default().push(*t);
+    }
+    let mut plots: Vec<(IVec2, Vec<[Vec3; 3]>)> = plots.into_iter().collect();
+    plots.sort_by_key(|(plot, _)| (plot.x, plot.y));
+    // (A small world's are made sooner than threads are started.)
+    let threaded = tris.len() >= 20_000;
+    let mut kept: Vec<(Vec<[Vec3; 3]>, usize)> = each(&plots, threaded, |(_, tris)| {
+        let mut tris = tris.clone();
+        untwin(&mut tris);
+        let own = tris.len();
+        (tris, own)
+    });
+    // What each plot's to have of the others': worked out over all of them
+    // at once.
+    let all: Vec<[Vec3; 3]> = kept.iter().flat_map(|(tris, _)| tris).copied().collect();
+    let which: std::collections::HashMap<IVec2, usize> = plots.iter().enumerate().map(|(k, (plot, _))| (*plot, k)).collect();
+    for (plot, lip) in seams(&all, None) {
+        kept[which[&plot]].0.push(lip);
+    }
+    let made = each(&kept, threaded, |(tris, own)| plot_collider(tris, *own));
+    plots.iter().zip(made).filter_map(|((plot, _), mesh)| Some((*plot, mesh?))).collect()
+}
+
+/// Of triangles back to back with each other (a 2D maze's floor and its
+/// underside), only the first of each two is left: one does for both. And
+/// none with two corners in one place (Rapier would leave those out of a
+/// mesh itself, and the rest would no longer be numbered as they come).
+fn untwin(tris: &mut Vec<[Vec3; 3]>) {
+    // Each by its corners, to the millimetre, whichever order they come
+    // in: as a number first (the same for the same corners), those with
+    // the same number then looked at corner by corner.
+    let corners = |t: &[Vec3; 3]| {
         let mut k = t.map(|v| (v * 1000.0).round().as_ivec3().to_array());
         k.sort();
         k
     };
-    let mut seen = std::collections::HashSet::new();
-    let kept: Vec<&[Vec3; 3]> = tris.iter().filter(|t| seen.insert(key(t))).collect();
-    if kept.is_empty() {
+    let number = |t: &[Vec3; 3]| t.iter().fold(0u64, |sum, v| sum.wrapping_add(corner_number((*v * 1000.0).round().as_ivec3().to_array().map(|c| c as u32))));
+    let mut numbered: Vec<(u64, u32)> = tris.iter().enumerate().map(|(i, t)| (number(t), i as u32)).collect();
+    numbered.sort_unstable();
+    let mut out = vec![false; tris.len()];
+    for same in numbered.chunk_by(|a, b| a.0 == b.0).filter(|same| same.len() > 1) {
+        for (k, &(_, i)) in same.iter().enumerate() {
+            out[i as usize] = same[..k].iter().any(|&(_, j)| corners(&tris[j as usize]) == corners(&tris[i as usize]));
+        }
+    }
+    let mut k = 0;
+    tris.retain(|t| {
+        k += 1;
+        !out[k - 1] && t[0] != t[1] && t[1] != t[2] && t[2] != t[0]
+    });
+}
+
+/// An edge of a triangle, the same whichever of its ends comes first and
+/// whichever triangle it's an edge of: by the ends' coordinates as they're
+/// kept (corners in the same place to the last bit are the same corner:
+/// that's what Rapier goes by, joining a mesh's triangles up).
+type Edge = [[u32; 3]; 2];
+
+fn edge(a: Vec3, b: Vec3) -> Edge {
+    let (a, b) = (a.to_array().map(f32::to_bits), b.to_array().map(f32::to_bits));
+    if a <= b { [a, b] } else { [b, a] }
+}
+
+/// A number for a corner, by where it is, and for an edge: the same for
+/// the same one, and seldom for two.
+fn corner_number(p: [u32; 3]) -> u64 {
+    let h = p.iter().fold(0x9e37_79b9_7f4a_7c15u64, |h, c| (h ^ *c as u64).wrapping_mul(0x0100_0000_01b3).rotate_left(29));
+    let h = (h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 29)
+}
+
+fn edge_number(e: &Edge) -> u64 {
+    (corner_number(e[0]).rotate_left(17) ^ corner_number(e[1])).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// Those of `tris` that have two corners (at least) where some of
+/// `others` have corners: the only ones that could share an edge with one
+/// of them. (And now and then one that doesn't: it's a quick look, by
+/// what's marked in a table for the others' corners, and two corners may
+/// come to the same mark.)
+fn sharing(mut tris: Vec<[Vec3; 3]>, others: &[[Vec3; 3]]) -> Vec<[Vec3; 3]> {
+    const MARKS: usize = 1 << 16;
+    let mark = |p: &Vec3| (corner_number(p.to_array().map(f32::to_bits)) >> 48) as usize;
+    let mut marked = vec![0u64; MARKS / 64];
+    for p in others.iter().flatten() {
+        let m = mark(p);
+        marked[m / 64] |= 1 << (m % 64);
+    }
+    tris.retain(|t| t.iter().filter(|p| marked[mark(p) / 64] >> (mark(p) % 64) & 1 == 1).count() >= 2);
+    tris
+}
+
+/// What each plot's mesh is to have of the triangles of other plots, for
+/// the triangles `tris` (each of the plot [`plot_of`] says; none of them
+/// twice, nor back to back with another): for each of a plot's triangles
+/// that shares an edge with a triangle of another plot which faces another
+/// way (by more than [`CREASE`]), a lip of that triangle along the edge
+/// ([`LIP`] of it), and of any other triangle of another plot on the edge.
+/// Only `only`'s, if it says.
+///
+/// A mesh's edges are smoothed over by Rapier going by the faces either
+/// side of each (see [`plot_collider`]); an edge with one face to it in the
+/// mesh it takes for the middle of a flat face. That's as good as right
+/// where the face across the edge, in the next plot's mesh, is level with
+/// this one or nearly. Where it isn't (a wall under the edge of a floor),
+/// it's wrong: a crate overhanging that edge was shoved off the ledge, its
+/// underside taken for being deep in the wall. With a lip of the other
+/// face in the mesh, the edge has both its faces, as it would in one mesh
+/// of the whole world. Nothing rests on the lip itself (the simulation's
+/// told to pass over what touches one: [`plot_collider`]; left solid, even
+/// so thin, a floor's lip in a wall's mesh held what was sliding off the
+/// floor's edge), and the face it's a lip of is solid there in its own
+/// plot's mesh.
+fn seams(tris: &[[Vec3; 3]], only: Option<IVec2>) -> Vec<(IVec2, [Vec3; 3])> {
+    let facing = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).try_normalize();
+    let of = |x: u32| (x as usize / 3, x as usize % 3);
+    let ends = |(i, k): (usize, usize)| edge(tris[i][k], tris[i][(k + 1) % 3]);
+    // Every edge of every triangle, those of the same edge together.
+    let mut edges: Vec<(u64, u32)> = Vec::with_capacity(tris.len() * 3);
+    for (i, t) in tris.iter().enumerate() {
+        edges.extend((0..3).map(|k| (edge_number(&edge(t[k], t[(k + 1) % 3])), (3 * i + k) as u32)));
+    }
+    edges.sort_unstable();
+    let mut lips = Vec::new();
+    for shared in edges.chunk_by(|a, b| a.0 == b.0).filter(|shared| shared.len() > 1) {
+        for &(_, x) in shared {
+            let (i, k) = of(x);
+            let plot = plot_of(&tris[i]);
+            if only.is_some_and(|only| only != plot) {
+                continue;
+            }
+            let Some(face) = facing(&tris[i]) else { continue };
+            let across = shared.iter().map(|(_, y)| of(*y)).filter(|&(j, l)| j != i && ends((j, l)) == ends((i, k)) && plot_of(&tris[j]) != plot);
+            if across.clone().any(|(j, _)| facing(&tris[j]).is_some_and(|other| other.dot(face) < CREASE)) {
+                lips.extend(across.map(|(j, l)| (plot, lip(&tris[j], l))));
+            }
+        }
+    }
+    lips
+}
+
+/// The part of the triangle `t` along the edge after its corner `k`:
+/// [`LIP`] of it (all of it, if that's all there is), wound as it is.
+fn lip(t: &[Vec3; 3], k: usize) -> [Vec3; 3] {
+    let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+    // (Its third corner brought in towards the point of the edge it's
+    // nearest to, until it's a lip's reach off the edge's line.)
+    let along = b - a;
+    let foot = a + along * ((c - a).dot(along) / along.length_squared().max(1e-12)).clamp(0.0, 1.0);
+    let reach = (c - a).cross(along).length() / along.length().max(1e-6);
+    [a, b, if reach > LIP { foot + (c - foot) * (LIP / reach) } else { c }]
+}
+
+/// A plot's part of the world's surfaces as what props land on, for
+/// [`Physics::put_plot`]: the first `own` of `tris` its own (no two back
+/// to back, none with two corners in one place: [`untwin`]), the rest the
+/// lips [`seams`] has for it of other plots' (there for the edges' sake:
+/// what touches one is passed over, see [`Hooks`]). Solid from either side,
+/// smooth over the seams between its triangles (a box sliding over a floor
+/// of many doesn't catch on their edges); none if there are none.
+pub fn plot_collider(tris: &[[Vec3; 3]], own: usize) -> Option<Collider> {
+    if tris.is_empty() || own == 0 {
         return None;
     }
     let mesh = |flags: TriMeshFlags| {
-        let vertices: Vec<Vec3> = kept.iter().flat_map(|t| t.iter()).copied().collect();
-        let indices: Vec<[u32; 3]> = (0..kept.len() as u32).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
+        let vertices: Vec<Vec3> = tris.iter().flat_map(|t| t.iter()).copied().collect();
+        let indices: Vec<[u32; 3]> = (0..tris.len() as u32).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
         ColliderBuilder::trimesh_with_flags(vertices, indices, flags)
     };
     // Edges between faces smoothed over, so what slides across them isn't
@@ -1144,9 +1404,19 @@ pub fn world_collider(tris: &[[Vec3; 3]]) -> Option<Collider> {
     let plain = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
     let mesh = mesh(smooth).or_else(|_| mesh(plain)).ok()?;
     // (Weightless: it's fixed, and Rapier would otherwise work out the
-    // weight of a city's million and a half triangles twice over, a tenth
-    // of a second in all, as it's put in and in the step after.)
-    Some(mesh.friction(0.7).density(0.0).collision_groups(groups(WORLD, PROPS | VEHICLES | LIMBS)).build())
+    // weight of every triangle twice over, as it's put in and in the step
+    // after.)
+    let mut mesh = mesh.friction(0.7).density(0.0).collision_groups(groups(WORLD, PROPS | VEHICLES | LIMBS)).build();
+    // Which of its triangles are lips, for what touches them to be passed
+    // over: those from `own` on, marked as one more than that (nothing's
+    // marked: none are). They're numbered as they came so long as Rapier
+    // left none out; if it did, there's no telling, and all are solid.
+    let whole = mesh.shape().as_trimesh().is_some_and(|made| made.indices().len() == tris.len());
+    if own < tris.len() && whole {
+        mesh.user_data = own as u128 + 1;
+        mesh.set_active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+    }
+    Some(mesh)
 }
 
 /// What a mover is made of: a character's capsule (or cylinder).
@@ -1649,6 +1919,200 @@ mod tests {
         run(&mut physics, 4.0);
         assert!(at(&physics, on).distance(Vec3::new(-0.1, 0.5, 0.0)) < 0.03, "fell although mostly on the ledge: {}", at(&physics, on));
         assert!(at(&physics, off).y < -1.4 && at(&physics, off).x > 0.0, "didn't fall off: {}", at(&physics, off));
+    }
+
+    #[test]
+    fn crates_tip_off_a_ledge_whose_faces_are_in_different_plots_only_past_their_middle() {
+        // The same step down, forty metres of it, the wall under the ledge
+        // and the floor over it in strips (the wall's in other plots than
+        // the floor's, and each strip in the next plot along from the
+        // last): a crate at rest mostly on the ledge, anywhere along it,
+        // stays there. (Each mesh has a lip of the faces that meet its own
+        // at the edge. Without, the edge is taken for the middle of a flat
+        // face, and the crate's shoved off.)
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let mut tris = floor(20, 1.0, -2.0);
+        for k in -5..5 {
+            let (a, b) = (k as f32 * 4.0, (k + 1) as f32 * 4.0);
+            tris.extend([[p(-6.0, 0.0, a), p(-6.0, 0.0, b), p(0.0, 0.0, b)], [p(-6.0, 0.0, a), p(0.0, 0.0, b), p(0.0, 0.0, a)]]);
+            tris.extend([[p(0.0, -2.0, a), p(0.0, 0.0, a), p(0.0, 0.0, b)], [p(0.0, -2.0, a), p(0.0, 0.0, b), p(0.0, -2.0, b)]]);
+        }
+        assert!(plot_of(&tris[tris.len() - 3]) != plot_of(&tris[tris.len() - 2]));
+        let mut physics = world(tris.clone());
+        assert!(physics.plots() > 20, "in {} plots", physics.plots());
+        let tried = |physics: &mut Physics, what: &str| {
+            // (Midway along a strip: over a corner of the wall's triangles
+            // on the edge, Rapier has it wrong in any mesh.)
+            for z in [-18.0, -10.0, -6.0, -2.0, 2.0, 6.0, 14.0] {
+                let on = crate_at(physics, Vec3::new(-0.1, 0.5, z), 1.0);
+                let off = crate_at(physics, Vec3::new(0.12, 0.5, z + 1.5), 1.0);
+                run(physics, 3.0);
+                assert!(at(physics, on).distance(Vec3::new(-0.1, 0.5, z)) < 0.03, "{what}, at z {z}: fell although mostly on the ledge: {}", at(physics, on));
+                assert!(at(physics, off).y < -1.4 && at(physics, off).x > 0.0, "{what}, at z {z}: didn't fall off: {}", at(physics, off));
+                physics.remove(on);
+                physics.remove(off);
+            }
+        };
+        tried(&mut physics, "as made");
+        // And the same with every plot made again, as when it's changed.
+        let mut world = CollisionWorld::new(tris, 4.0);
+        plots_over(Vec2::splat(-20.0), Vec2::splat(20.0)).for_each(|plot| physics.remake_plot(plot, &mut world));
+        tried(&mut physics, "made again");
+    }
+
+    #[test]
+    fn nothing_rests_on_a_lip() {
+        // A plot's mesh of a floor, with another floor beside it given as
+        // a lip (a whole one, for a crate to try): a crate dropped on its
+        // own floor comes to rest there, one dropped on the lip falls
+        // through it. Made first with both floors its own, both hold; and
+        // again after, when the lip's been a lip.
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let own = [[p(-6.0, -3.0), p(-6.0, 3.0), p(0.0, 3.0)], [p(-6.0, -3.0), p(0.0, 3.0), p(0.0, -3.0)]];
+        let lip = [[p(0.0, -3.0), p(0.0, 3.0), p(6.0, 3.0)], [p(0.0, -3.0), p(6.0, 3.0), p(6.0, -3.0)]];
+        let all = [own[0], own[1], lip[0], lip[1]];
+        let mut physics = Physics::new();
+        for (own, held) in [(4, true), (2, false), (4, true), (2, false)] {
+            physics.put_plot(IVec2::ZERO, plot_collider(&all, own));
+            assert_eq!(physics.plots(), 1);
+            let (on, over) = (crate_at(&mut physics, Vec3::new(-3.0, 1.0, 0.0), 1.0), crate_at(&mut physics, Vec3::new(3.0, 1.0, 0.0), 1.0));
+            run(&mut physics, 2.0);
+            assert!((at(&physics, on).y - 0.5).abs() < 0.02, "{own} its own: on its floor, at {}", at(&physics, on));
+            assert_eq!((at(&physics, over).y - 0.5).abs() < 0.02, held, "{own} its own: on the other, at {}", at(&physics, over));
+            physics.remove(on);
+            physics.remove(over);
+        }
+    }
+
+    #[test]
+    fn crates_slide_from_plot_to_plot_as_over_any_floor() {
+        // Ice set sliding across a floor, of two triangles and of many:
+        // from one plot's mesh onto the next's (and by a corner where four
+        // meet), it stays flat on the floor, keeps to its line, and slows
+        // down evenly, as it does in the middle of one.
+        let big = |half: f32| {
+            let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+            vec![[p(-half, -half), p(-half, half), p(half, half)], [p(-half, -half), p(half, half), p(half, -half)]]
+        };
+        for (name, tris, plots) in [("two triangles", big(40.0), 2), ("many", floor(40, 1.0, 0.0), 100)] {
+            let mut physics = world(tris);
+            assert_eq!(physics.plots(), plots, "{name}");
+            let slide = |physics: &mut Physics, from: Vec3, vel: Vec3, seconds: f32| {
+                let b = physics.add(Shape::Box(Vec3::ONE), Stuff::Ice, from, Quat::IDENTITY);
+                run(physics, 0.5);
+                physics.set_motion(b, from, Quat::IDENTITY, vel, Vec3::ZERO);
+                let (mut was, mut worst) = (vel, (0.0f32, 0.0f32, 0.0f32));
+                for _ in 0..(seconds / DT) as usize {
+                    physics.step(DT);
+                    let v = physics.world.bodies.get(b).unwrap().linvel();
+                    let p = at(physics, b);
+                    // (How far off the floor, how far over, and the
+                    // sharpest change of speed in a step.)
+                    worst = (worst.0.max((p.y - 0.5).abs()), worst.1.max(tilt(physics, b)), worst.2.max((v - was).length()));
+                    was = v;
+                }
+                let end = at(physics, b);
+                physics.remove(b);
+                (end, was, worst)
+            };
+            // Within one plot, for what's usual; then onto the next and
+            // the one after, along x and slantwise.
+            let (_, _, usual) = slide(&mut physics, Vec3::new(1.0, 0.5, 4.3), Vec3::new(20.0, 0.0, 0.0), 0.25);
+            for (from, vel) in [(Vec3::new(-14.0, 0.5, 4.3), Vec3::new(20.0, 0.0, 0.0)), (Vec3::new(-15.0, 0.5, -15.3), Vec3::new(14.0, 0.0, 14.0))] {
+                let (end, v, worst) = slide(&mut physics, from, vel, 2.0);
+                let along = vel.normalize();
+                let gone = end - from;
+                assert!(gone.dot(along) > 1.5 * PLOT, "{name}: only got {gone} from {from}");
+                // (Half over one mesh and half over the next for a long way,
+                // as along the line between the two triangles, it's turned a
+                // touch: a hand's breadth off its line in twenty metres, where
+                // in one mesh it'd be a hair.)
+                assert!((gone - along * gone.dot(along)).length() < 0.25 && v.normalize_or_zero().dot(along) > 0.9995, "{name}: off its line: gone {gone}, going {v}");
+                assert!(worst.0 < 0.01 && worst.1 < 0.01, "{name}: {} m off the floor, tilted {}", worst.0, worst.1);
+                assert!(worst.2 < usual.2 * 1.5 + 0.02, "{name}: jolted by {} m/s in a step ({} is usual)", worst.2, usual.2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_plot_made_again_has_the_world_as_it_is_now_and_the_rest_are_left_be() {
+        // A floor, then a square of it sunk a metre: the plots there made
+        // again, a crate dropped over it lands a metre down, one dropped
+        // beside it where the floor always was; a mesh is put in for no
+        // plot that had one, and where everything's taken out, the plot's
+        // goes.
+        let tris = floor(20, 1.0, 0.0);
+        let mut world = CollisionWorld::new(tris.clone(), 4.0);
+        let mut physics = Physics::new();
+        physics.set_world(&tris);
+        let (plots, meshes) = (physics.plots(), physics.world.colliders.len());
+        let (lo, hi) = (Vec2::new(3.0, 3.0), Vec2::new(9.0, 9.0));
+        let within = |t: &[Vec3; 3]| t.iter().all(|p| p.xz().cmpge(lo).all() && p.xz().cmple(hi).all());
+        for (i, t) in tris.iter().enumerate().filter(|(_, t)| within(t)) {
+            world.set_triangle(i as u32, t.map(|p| p - Vec3::Y));
+        }
+        plots_over(lo, hi).for_each(|plot| physics.remake_plot(plot, &mut world));
+        assert_eq!((physics.plots(), physics.world.colliders.len()), (plots, meshes));
+        let (sunk, beside) = (crate_at(&mut physics, Vec3::new(6.0, 1.0, 6.0), 1.0), crate_at(&mut physics, Vec3::new(-6.0, 1.0, 6.0), 1.0));
+        run(&mut physics, 3.0);
+        assert!((at(&physics, sunk).y + 0.5).abs() < 0.02 && (at(&physics, beside).y - 0.5).abs() < 0.02, "{} and {}", at(&physics, sunk), at(&physics, beside));
+        for (i, _) in tris.iter().enumerate() {
+            world.remove_triangle(i as u32);
+        }
+        plots_over(Vec2::splat(-20.0), Vec2::splat(20.0)).for_each(|plot| physics.remake_plot(plot, &mut world));
+        assert_eq!(physics.plots(), 0);
+        run(&mut physics, 1.0);
+        assert!(at(&physics, sunk).y < -3.0 && at(&physics, beside).y < -3.0, "{} and {}", at(&physics, sunk), at(&physics, beside));
+    }
+
+    #[test]
+    fn a_plots_mesh_has_a_lip_of_each_face_of_another_plot_that_meets_one_of_its_own_at_an_angle() {
+        // A floor's edge (in one plot) and the wall under it (in the next):
+        // each has a lip of the other, along the edge they share, in its
+        // plane and facing as it does, no further into it than a lip goes.
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let floor = [p(7.0, 0.0, 1.0), p(7.0, 0.0, 5.0), p(9.0, 0.0, 3.0)];
+        let wall = [p(9.0, 0.0, 3.0), p(7.0, 0.0, 5.0), p(9.5, -6.0, 3.5)];
+        let (here, there) = (plot_of(&floor), plot_of(&wall));
+        assert!(here == IVec2::ZERO && there == IVec2::X);
+        let facing = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).normalize();
+        let lips = seams(&[floor, wall], None);
+        assert_eq!(lips.len(), 2);
+        for (plot, lip) in &lips {
+            let of = if *plot == here { &wall } else { &floor };
+            assert!(facing(lip).dot(facing(of)) > 0.9999, "{lip:?} of {of:?}");
+            let on_edge = lip.iter().filter(|c| **c == floor[1] || **c == floor[2]).count();
+            let reach = lip.iter().map(|c| (*c - floor[1]).cross(floor[2] - floor[1]).length() / floor[2].distance(floor[1])).fold(0.0, f32::max);
+            assert!(on_edge == 2 && reach > 0.02 && reach <= LIP + 1e-4, "{lip:?}: {on_edge} corners on the edge, {reach} m into the face");
+        }
+        // Only the one plot's, asked for it; none for faces level with
+        // each other, or in one plot, or sharing no more than a corner; and
+        // a small face's lip is all of it.
+        assert_eq!(seams(&[floor, wall], Some(there)).iter().map(|(plot, _)| *plot).collect::<Vec<_>>(), [there]);
+        let level = [p(9.0, 0.0, 3.0), p(7.0, 0.0, 5.0), p(12.0, 0.2, 9.0)];
+        let aside = [p(9.0, 0.0, 3.0), p(9.0, -6.0, 3.0), p(12.0, -6.0, 3.0)];
+        assert!(plot_of(&level) != here && seams(&[floor, level], None).is_empty() && seams(&[floor, aside], None).is_empty());
+        let near = [p(7.0, 0.0, 1.0), p(9.0, 0.0, 3.0), p(7.5, -3.0, 1.5)];
+        assert!(plot_of(&near) == here && seams(&[floor, near], None).is_empty());
+        assert_eq!(lip(&[p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(0.5, 0.0, 0.03)], 0)[2], p(0.5, 0.0, 0.03));
+        // A world's meshes are the same made all at once and made again a
+        // plot at a time: as many triangles in each.
+        let mut tris = block(Vec3::new(-11.0, 0.0, -9.0), Vec3::new(5.0, 3.0, 13.0));
+        tris.extend(super::tests::floor(20, 1.0, 0.0));
+        let count = |physics: &Physics| {
+            let mut all: Vec<(IVec2, usize)> = physics.plots.iter().map(|(plot, h)| (*plot, physics.world.colliders[*h].shape().as_trimesh().unwrap().indices().len())).collect();
+            all.sort_by_key(|(plot, _)| (plot.x, plot.y));
+            all
+        };
+        let mut physics = world(tris.clone());
+        let made = count(&physics);
+        assert!(made.iter().map(|(_, n)| n).sum::<usize>() > tris.len(), "no lips among {made:?}");
+        // (And which of them are lips is known, where there are any.)
+        let lipped = physics.plots.values().filter(|h| physics.world.colliders[**h].user_data != 0).count();
+        assert!(lipped > 4 && lipped < physics.plots(), "{lipped} of {} with lips", physics.plots());
+        let mut world = CollisionWorld::new(tris, 4.0);
+        plots_over(Vec2::splat(-20.0), Vec2::splat(20.0)).for_each(|plot| physics.remake_plot(plot, &mut world));
+        assert_eq!(count(&physics), made);
     }
 
     #[test]

@@ -169,8 +169,9 @@
 //!   revs up near wear burning lamps lid props joins edits note error frozen
 //!   free glider rope menus physics slowest; a picture's files always; else
 //!   all; edits is what's been changed of the world: pieces up, squares of
-//!   it drawn on their own, parts patched into the simulation, strokes kept
-//!   to take back),
+//!   it drawn on their own, plots of the simulation's world waiting to be
+//!   made again, strokes kept to take back; and how many plots that world
+//!   is in),
 //!   novsync (1 = frames as fast as they come; offscreen, what's drawn may
 //!   not be ready in time), menu (1 = keep the menu open), window (1 = a
 //!   window, see above), sound (1 = heard); cam.NAME=FROM>TARGET (up to
@@ -1667,7 +1668,7 @@ fn shoot(
             ("lid", format!("lid {:?}", driving.lid)),
             ("props", format!("props {}", props.count())),
             ("joins", format!("joins {}", props.joins.len())),
-            ("edits", format!("edits {:?} patched {}", edits.census(), props.physics.patches())),
+            ("edits", format!("edits {:?} plots {}", edits.census(), props.physics.plots())),
             ("note", format!("note {:?}", spawn.note.as_ref().map(|n| n.0.as_str()))),
             ("error", format!("error {:?}", game.error)),
             ("frozen", format!("frozen {}", game.frozen)),

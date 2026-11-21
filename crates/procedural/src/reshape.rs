@@ -34,10 +34,11 @@
 //! on the edge alone, so both triangles it's an edge of agree; nor does
 //! how a triangle's cut depend on which way round its corners come.
 //!
-//! The drawn world is a few very big meshes; what's reshaped of them is
-//! first taken out into small ones by where it is ([`take`], by squares
+//! The drawn world is made as a few very big meshes, and drawn in parts
+//! by where they are ([`tracts`], [`TRACT`] across); what's reshaped of
+//! them is first taken out into smaller ones still ([`take`], by squares
 //! [`TILE`] across), so that reshaping means sending only those to be
-//! drawn again.
+//! drawn again, and taking a square out, only the part it was in.
 
 use std::collections::HashMap;
 
@@ -48,6 +49,13 @@ use crate::build::MeshBuf;
 /// How wide the squares are that the reshaped part of a world is kept in
 /// (m).
 pub const TILE: f32 = 16.0;
+
+/// How wide the parts are that a world's meshes are drawn in, each a mesh
+/// of its own (m: two squares), where there aren't too many of them
+/// ([`tracts`]). A mesh that's changed is sent to be drawn again whole,
+/// which takes about a microsecond for each of its corners: a fifth of a
+/// second for a terrain's ground, each time a square was taken out of it.
+pub const TRACT: f32 = 32.0;
 
 /// The square `p` is in.
 pub fn tile_at(p: Vec2) -> IVec2 {
@@ -74,11 +82,22 @@ pub fn grain(radius: f32) -> f32 {
 
 /// A triangle's cut down towards a brush's size before it's cut along the
 /// lattice: no edge reaching into the brush left longer than this many of
-/// the lattice's steps.
-const COARSE: f32 = 4.0;
+/// the lattice's steps (two or three times as far as the brush reaches).
+/// The lattice's lines run right across what's left, out to that far past
+/// the brush, as long thin pieces of what was one flat triangle. (Cut
+/// down further, to four steps, there was three times as much under a
+/// brush for everything to keep up with: each smaller triangle's edges
+/// cut the lattice's own triangles up between them.)
+const COARSE: f32 = 16.0;
 
 /// What triangles are cut finer for: a brush, a ball to cut out.
 pub trait Reach {
+    /// Whether anything of a triangle that reaches from `lo` to `hi` could
+    /// be cut for this: whether it comes near enough at all. (Quickly
+    /// told, for the many that don't: none of their edges are to be cut,
+    /// and they've no middle to be cut about.)
+    fn near(&self, lo: Vec3, hi: Vec3) -> bool;
+
     /// Whether the edge from `a` to `b` is to be cut in two: the same
     /// whichever end is given first.
     fn cuts(&self, a: Vec3, b: Vec3) -> bool;
@@ -284,6 +303,13 @@ impl Dab {
 }
 
 impl Reach for Dab {
+    /// Across, it comes within the brush's reach and two steps of its
+    /// lattice.
+    fn near(&self, lo: Vec3, hi: Vec3) -> bool {
+        let reach = Vec2::splat(self.radius + 2.0 * self.lift.step);
+        lo.xz().cmple(self.centre + reach).all() && hi.xz().cmpge(self.centre - reach).all()
+    }
+
     /// An edge much longer across than the lattice's steps, that comes
     /// within the lattice.
     fn cuts(&self, a: Vec3, b: Vec3) -> bool {
@@ -364,21 +390,51 @@ type Along = fn(Vec3) -> f32;
 /// `emit` by its corners. False (and nothing handed over) if no line cuts
 /// it: it's out of the brush's reach, or within one triangle of the
 /// lattice already.
-fn diced(t: &[Vec3; 3], dab: &Dab, mut emit: impl FnMut([Corner; 3])) -> bool {
+fn diced(t: &[Vec3; 3], dab: &Dab, emit: impl FnMut([Corner; 3])) -> bool {
+    crossed(t, dab) && diced_through(t, dab, emit)
+}
+
+/// The lines of `dab`'s lattice, of each sort: what tells them apart, and
+/// from which to which they come (by how many steps from the world's
+/// origin). Along x, along z, and corner to corner.
+fn lines(dab: &Dab) -> [(Along, i32, i32); 3] {
+    let grid = &dab.lift;
+    let last = grid.first + IVec2::splat(grid.n as i32 - 1);
+    [(|p| p.x, grid.first.x, last.x), (|p| p.z, grid.first.y, last.y), (|p| p.x - p.z, grid.first.x - last.y, last.x - grid.first.y)]
+}
+
+/// Lines no more than this share of a step apart from a corner go through
+/// it.
+const SLACK: f32 = 1e-4;
+
+/// Whether any line of `dab`'s lattice runs between corners of the
+/// triangle `t`: if none does, none cuts it ([`diced_through`] would leave
+/// it whole). So it is with all of what a brush has cut already, each time
+/// it comes over it again, and it's seen here without anything being made
+/// to cut with.
+fn crossed(t: &[Vec3; 3], dab: &Dab) -> bool {
     let (lo, hi) = dab.span();
     let (low, high) = (t[0].min(t[1]).min(t[2]).xz(), t[0].max(t[1]).max(t[2]).xz());
     if low.cmpgt(hi).any() || high.cmplt(lo).any() {
         return false;
     }
-    let (grid, step) = (&dab.lift, dab.lift.step);
-    let slack = step * 1e-4;
-    let last = grid.first + IVec2::splat(grid.n as i32 - 1);
-    // Along x, along z, and corner to corner: the lines that cross the
-    // lattice, by how many steps from the world's origin.
-    let lines: [(Along, i32, i32); 3] = [(|p| p.x, grid.first.x, last.x), (|p| p.z, grid.first.y, last.y), (|p| p.x - p.z, grid.first.x - last.y, last.x - grid.first.y)];
+    let step = dab.lift.step;
+    let slack = step * SLACK;
+    lines(dab).iter().any(|(along, from, to)| {
+        let (least, most) = t.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(along(*p)), hi.max(along(*p))));
+        let (k0, k1) = (((least / step).floor() as i32).max(*from), ((most / step).ceil() as i32).min(*to));
+        (k0..=k1).any(|k| least < k as f32 * step - slack && most > k as f32 * step + slack)
+    })
+}
+
+/// [`diced`], whether or not it's plain that no line cuts the triangle.
+fn diced_through(t: &[Vec3; 3], dab: &Dab, mut emit: impl FnMut([Corner; 3])) -> bool {
+    let (lo, hi) = dab.span();
+    let step = dab.lift.step;
+    let slack = step * SLACK;
     let mut pieces: Vec<Vec<Corner>> = vec![(0..3).map(|k| Corner { at: t[k], of: std::array::from_fn(|i| (i == k) as u8 as f32) }).collect()];
     let mut cut_any = false;
-    for (along, from, to) in lines {
+    for (along, from, to) in lines(dab) {
         let mut next = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let (least, most) = piece.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(along(p.at)), hi.max(along(p.at))));
@@ -429,25 +485,31 @@ pub fn dice(t: [Vec3; 3], dab: &Dab, out: &mut Vec<[Vec3; 3]>) {
 /// Whether anything was cut.
 pub fn dice_mesh(buf: &mut MeshBuf, dab: &Dab) -> bool {
     let lit = buf.lightmapped();
-    let mut indices = Vec::with_capacity(buf.indices.len());
-    let mut changed = false;
+    // (Its triangles' corners listed afresh from the first one cut: none
+    // are, most times a brush comes over it.)
+    let mut indices: Option<Vec<u32>> = None;
+    // (A new corner for each place in a triangle, shared by the pieces
+    // that meet there.)
+    let mut made: Vec<([i32; 3], u32)> = Vec::new();
+    let mut parts: Vec<[Corner; 3]> = Vec::new();
     for tri in 0..buf.indices.len() / 3 {
         let t = [buf.indices[3 * tri], buf.indices[3 * tri + 1], buf.indices[3 * tri + 2]];
-        if t[0] == t[1] {
-            indices.extend(t);
-            continue;
-        }
         let p = t.map(|i| Vec3::from_array(buf.positions[i as usize]));
-        // (A new corner for each place in the triangle, shared by the
-        // pieces that meet there.)
-        let mut made: Vec<([i32; 3], u32)> = Vec::new();
-        let mut parts: Vec<[Corner; 3]> = Vec::new();
-        if !diced(&p, dab, |part| parts.push(part)) {
-            indices.extend(t);
+        parts.clear();
+        if t[0] == t[1] || !diced(&p, dab, |part| parts.push(part)) {
+            if let Some(indices) = &mut indices {
+                indices.extend(t);
+            }
             continue;
         }
-        changed = true;
-        for part in parts {
+        let (so_far, all) = (&buf.indices[..3 * tri], buf.indices.len());
+        let indices = indices.get_or_insert_with(|| {
+            let mut indices = Vec::with_capacity(all + all / 2);
+            indices.extend_from_slice(so_far);
+            indices
+        });
+        made.clear();
+        for part in &parts {
             for c in part {
                 let key = c.of.map(|w| (w * 1.0e6).round() as i32);
                 let whole = (0..3).find(|k| c.of[*k] > 1.0 - 1e-6);
@@ -464,8 +526,13 @@ pub fn dice_mesh(buf: &mut MeshBuf, dab: &Dab) -> bool {
             }
         }
     }
-    buf.indices = indices;
-    changed
+    match indices {
+        Some(indices) => {
+            buf.indices = indices;
+            true
+        }
+        None => false,
+    }
 }
 
 /// A ball to cut out of the world: what's in it goes.
@@ -483,6 +550,11 @@ impl Cut {
 }
 
 impl Reach for Cut {
+    /// It comes within the ball's reach.
+    fn near(&self, lo: Vec3, hi: Vec3) -> bool {
+        lo.cmple(self.centre + self.radius).all() && hi.cmpge(self.centre - self.radius).all()
+    }
+
     /// An edge longer than half a brush's grain, that comes within the
     /// ball.
     fn cuts(&self, a: Vec3, b: Vec3) -> bool {
@@ -544,11 +616,11 @@ pub fn split(t: [Vec3; 3], reach: &impl Reach, out: &mut Vec<[Vec3; 3]>) {
 }
 
 fn split_within(t: [Vec3; 3], reach: &impl Reach, out: &mut Vec<[Vec3; 3]>, depth: u32) {
-    let marked = [reach.cuts(t[0], t[1]), reach.cuts(t[1], t[2]), reach.cuts(t[2], t[0])];
-    if depth >= DEEPEST {
+    if depth >= DEEPEST || !reach.near(t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2])) {
         out.push(t);
         return;
     }
+    let marked = [reach.cuts(t[0], t[1]), reach.cuts(t[1], t[2]), reach.cuts(t[2], t[0])];
     if !marked.contains(&true) {
         match reach.middle(&t) {
             Some(p) => (0..3).for_each(|k| split_within([t[k], t[(k + 1) % 3], p], reach, out, depth + 1)),
@@ -605,19 +677,31 @@ fn parts(marked: [bool; 3], nearer: impl Fn([usize; 4]) -> bool) -> Vec<[usize; 
 /// the old ones were. Whether anything was cut.
 pub fn refine(buf: &mut MeshBuf, reach: &impl Reach) -> bool {
     let lit = buf.lightmapped();
+    // A triangle's corners and where they are; none for one of nothing,
+    // or out of reach.
+    let within = |buf: &MeshBuf, tri: usize| {
+        let t = [buf.indices[3 * tri], buf.indices[3 * tri + 1], buf.indices[3 * tri + 2]];
+        let p = t.map(|i| Vec3::from_array(buf.positions[i as usize]));
+        (t[0] != t[1] && reach.near(p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]))).then_some((t, p))
+    };
+    let marks = |p: &[Vec3; 3]| [reach.cuts(p[0], p[1]), reach.cuts(p[1], p[2]), reach.cuts(p[2], p[0])];
     let mut changed = false;
     for _ in 0..DEEPEST {
+        // (Nothing to cut, most times a brush comes over it: that's seen
+        // before its corners are listed afresh.)
+        let cut = |tri: usize| within(buf, tri).is_some_and(|(_, p)| marks(&p).contains(&true) || reach.middle(&p).is_some());
+        if !(0..buf.indices.len() / 3).any(cut) {
+            break;
+        }
         let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
         let mut indices = Vec::with_capacity(buf.indices.len());
         let mut cut_any = false;
         for tri in 0..buf.indices.len() / 3 {
-            let t = [buf.indices[3 * tri], buf.indices[3 * tri + 1], buf.indices[3 * tri + 2]];
-            if t[0] == t[1] {
-                indices.extend(t);
+            let Some((t, p)) = within(buf, tri) else {
+                indices.extend_from_slice(&buf.indices[3 * tri..3 * tri + 3]);
                 continue;
-            }
-            let p = t.map(|i| Vec3::from_array(buf.positions[i as usize]));
-            let marked = [reach.cuts(p[0], p[1]), reach.cuts(p[1], p[2]), reach.cuts(p[2], p[0])];
+            };
+            let marked = marks(&p);
             if !marked.contains(&true) {
                 // (Cut in three about a point in the middle of it, if
                 // that's all of it there is under the brush.)
@@ -782,13 +866,21 @@ pub struct Source<'a> {
 }
 
 /// Which of a mesh's triangles (`indices` their corners, among
-/// `positions`) have a corner in one of the squares `wanted` says, and
-/// which square each is to go to (the first of them it has a corner in):
-/// for [`take`].
-pub fn pick(positions: &[[f32; 3]], indices: &[u32], wanted: &impl Fn(IVec2) -> bool) -> Vec<(u32, IVec2)> {
+/// `positions`) have a corner in one of the squares `wanted` says (all of
+/// them within the stretch `within` across), and which square each is to
+/// go to (the first of them it has a corner in): for [`take`].
+pub fn pick(positions: &[[f32; 3]], indices: &[u32], within: (Vec2, Vec2), wanted: &impl Fn(IVec2) -> bool) -> Vec<(u32, IVec2)> {
+    let ([x0, z0], [x1, z1]) = (within.0.to_array(), within.1.to_array());
     let mut picked = Vec::new();
     for (k, t) in indices.as_chunks::<3>().0.iter().enumerate() {
-        if t[0] == t[1] && t[1] == t[2] {
+        // (Most have no corner anywhere near, in a mesh of any size:
+        // that's quickly seen.)
+        let mut near = false;
+        for i in t {
+            let p = &positions[*i as usize];
+            near |= p[0] >= x0 && p[0] <= x1 && p[2] >= z0 && p[2] <= z1;
+        }
+        if !near || (t[0] == t[1] && t[1] == t[2]) {
             continue;
         }
         let tiles = t.map(|i| tile_at(Vec2::new(positions[i as usize][0], positions[i as usize][2])));
@@ -847,6 +939,81 @@ pub fn take(from: &Source, indices: &mut [u32], picked: &[(u32, IVec2)]) -> Vec<
         (t[1], t[2]) = (t[0], t[0]);
     }
     made.into_iter().map(|(tile, buf, _)| (tile, buf)).collect()
+}
+
+/// `buf` in parts, as it's drawn: one for each square [`TRACT`] across
+/// that any of its triangles has its middle over, with from where to where
+/// across the part reaches. A corner shared by triangles of one part is
+/// shared in it; one shared by triangles of two is in both. Left whole, if
+/// it'd be in more than `most` parts: every mesh there is costs a little
+/// each frame it's there, drawn or not, and a city's worth of small ones
+/// costs more than all the rest of a frame.
+pub fn tracts(buf: MeshBuf, most: usize) -> Vec<(MeshBuf, (Vec2, Vec2))> {
+    let corners = buf.indices.as_chunks::<3>().0;
+    // Which part each triangle's in: numbered as they're first met (one
+    // after another, they're mostly in the same).
+    let mut numbers: HashMap<IVec2, u32> = HashMap::new();
+    let mut of: Vec<u32> = Vec::with_capacity(corners.len());
+    let (mut last, mut number) = (IVec2::MAX, 0);
+    for t in corners {
+        let [a, b, c] = t.map(|i| buf.positions[i as usize]);
+        let middle = Vec2::new(a[0] + b[0] + c[0], a[2] + b[2] + c[2]) / (3.0 * TRACT);
+        let tract = middle.floor().as_ivec2();
+        if tract != last {
+            let next = numbers.len() as u32;
+            (last, number) = (tract, *numbers.entry(tract).or_insert(next));
+            if numbers.len() > most {
+                break;
+            }
+        }
+        of.push(number);
+    }
+    let across = |buf: &MeshBuf| across(buf).unwrap_or((Vec2::ZERO, Vec2::ZERO));
+    if numbers.len() <= 1 || numbers.len() > most {
+        let span = across(&buf);
+        return if corners.is_empty() { Vec::new() } else { vec![(buf, span)] };
+    }
+    // The triangles in order of their parts.
+    let mut starts = vec![0usize; numbers.len() + 1];
+    for k in &of {
+        starts[*k as usize + 1] += 1;
+    }
+    for k in 0..numbers.len() {
+        starts[k + 1] += starts[k];
+    }
+    let (mut order, mut next) = (vec![0u32; corners.len()], starts.clone());
+    for (t, k) in of.iter().enumerate() {
+        order[next[*k as usize]] = t as u32;
+        next[*k as usize] += 1;
+    }
+    // Each part: its triangles, and the corners they use, each put in the
+    // first time it's met there.
+    let lit = buf.lightmapped();
+    let (mut put, mut place) = (vec![u32::MAX; buf.positions.len()], vec![0u32; buf.positions.len()]);
+    let mut parts = Vec::with_capacity(numbers.len());
+    for k in 0..numbers.len() {
+        let mut part = MeshBuf::default();
+        part.indices.reserve((starts[k + 1] - starts[k]) * 3);
+        for t in &order[starts[k]..starts[k + 1]] {
+            for i in corners[*t as usize] {
+                let i = i as usize;
+                if put[i] != k as u32 {
+                    (put[i], place[i]) = (k as u32, part.positions.len() as u32);
+                    part.positions.push(buf.positions[i]);
+                    part.normals.push(buf.normals[i]);
+                    part.uvs.push(buf.uvs[i]);
+                    part.colors.push(buf.colors[i]);
+                    if lit {
+                        part.uv1.push(buf.uv1[i]);
+                    }
+                }
+                part.indices.push(place[i]);
+            }
+        }
+        let span = across(&part);
+        parts.push((part, span));
+    }
+    parts
 }
 
 /// `more` drawn with `buf`, as part of it.
@@ -1146,7 +1313,7 @@ mod tests {
         let (whole, _) = floor(12, 2.0, 0.0);
         let src = Source { positions: &whole.positions, normals: &whole.normals, uvs: &whole.uvs, colors: &whole.colors, uv1: None };
         let mut indices = whole.indices.clone();
-        let picked = pick(&whole.positions, &indices, &|tile| tile.x < 0);
+        let picked = pick(&whole.positions, &indices, (Vec2::splat(-100.0), Vec2::new(0.0, 100.0)), &|tile| tile.x < 0);
         let mut parts = take(&src, &mut indices, &picked);
         let rest = MeshBuf { indices, ..whole.clone() };
         let mut bufs: Vec<MeshBuf> = parts.drain(..).map(|(_, b)| b).chain([rest]).collect();
@@ -1222,12 +1389,130 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_is_drawn_in_parts_by_where_they_are_unless_that_is_too_many() {
+        // A floor 120 m across (lit by a lightmap, for all of a corner to
+        // go along): in parts no wider than a part and a triangle's
+        // breadth, each triangle in the part its middle is over and in no
+        // other, corners shared within a part, nothing lost.
+        let (mut whole, _) = floor(40, 3.0, 1.0);
+        whole.uv1 = whole.positions.iter().map(|p| [p[0] * 0.01, p[2] * 0.01]).collect();
+        let parts = tracts(whole.clone(), 64);
+        assert_eq!(parts.len(), 16, "{} parts", parts.len());
+        let mut all = Vec::new();
+        for (part, span) in &parts {
+            let tris = triangles(part);
+            let home = |t: &[Vec3; 3]| (((t[0] + t[1] + t[2]) / 3.0).xz() / TRACT).floor().as_ivec2();
+            assert!(tris.iter().all(|t| home(t) == home(&tris[0])), "a part of more than one square");
+            assert!((span.1 - span.0).max_element() <= TRACT + 3.0 && across(part) == Some(*span));
+            assert!(part.lightmapped() && part.positions.len() < tris.len() * 3 / 2 + 60, "{} corners for {} triangles", part.positions.len(), tris.len());
+            for (i, p) in part.positions.iter().enumerate() {
+                assert_eq!(part.uv1[i], [p[0] * 0.01, p[2] * 0.01]);
+            }
+            all.extend(tris);
+        }
+        assert!(same(&all, &triangles(&whole)));
+        // More parts than it's to be in: left whole. (As is one that's all
+        // in one square; and nothing's nothing.)
+        let left = tracts(whole.clone(), 15);
+        assert!(left.len() == 1 && left[0].0.indices == whole.indices && left[0].1 == across(&whole).unwrap());
+        let (small, _) = floor(4, 3.0, 1.0);
+        let moved = MeshBuf { positions: small.positions.iter().map(|p| [p[0] + 16.0, p[1], p[2] + 16.0]).collect(), ..small };
+        assert_eq!(tracts(moved, 64).len(), 1);
+        assert!(tracts(MeshBuf::default(), 64).is_empty());
+    }
+
+    /// What cuts as `0` does, but looks into every triangle: for telling
+    /// that nothing's lost by not looking into those out of reach.
+    struct Everywhere<'a, R>(&'a R);
+
+    impl<R: Reach> Reach for Everywhere<'_, R> {
+        fn near(&self, _: Vec3, _: Vec3) -> bool {
+            true
+        }
+
+        fn cuts(&self, a: Vec3, b: Vec3) -> bool {
+            self.0.cuts(a, b)
+        }
+
+        fn middle(&self, t: &[Vec3; 3]) -> Option<Vec3> {
+            self.0.middle(t)
+        }
+    }
+
+    #[test]
+    fn what_is_out_of_reach_or_cut_already_is_passed_over_for_just_what_cutting_it_would_come_to() {
+        // Triangles of every size scattered about a brush and a ball, some
+        // a long way off, some right over them.
+        let mut rng = crate::maze::Rng::new(11);
+        let mut r = |half: f32| ((rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * half;
+        let tris: Vec<[Vec3; 3]> = (0..600)
+            .map(|k| {
+                let (at, size) = (Vec3::new(r(30.0), r(3.0), r(30.0)), [0.3, 2.0, 9.0, 40.0][k % 4]);
+                std::array::from_fn(|_| at + Vec3::new(r(size), r(size * 0.2), r(size)))
+            })
+            .collect();
+        let dab = Dab::even(Vec2::new(1.3, -2.1), 4.0, 0.5);
+        let ball = Cut { centre: Vec3::new(1.3, 0.4, -2.1), radius: 3.0 };
+        // Cut down for a brush or a ball: the same pieces, looked into or
+        // passed over; and plenty of them passed over.
+        let (mut near_dab, mut near_ball) = (0, 0);
+        for t in &tris {
+            let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+            (near_dab, near_ball) = (near_dab + dab.near(lo, hi) as usize, near_ball + ball.near(lo, hi) as usize);
+            let (mut quick, mut slow) = (Vec::new(), Vec::new());
+            split(*t, &dab, &mut quick);
+            split(*t, &Everywhere(&dab), &mut slow);
+            assert_eq!(quick, slow, "for the brush, {t:?}");
+            quick.clear();
+            slow.clear();
+            split(*t, &ball, &mut quick);
+            split(*t, &Everywhere(&ball), &mut slow);
+            assert_eq!(quick, slow, "for the ball, {t:?}");
+        }
+        assert!(near_dab > 40 && near_dab < 450 && near_ball > 20 && near_ball < near_dab, "{near_dab} near the brush, {near_ball} near the ball");
+        // Cut along the lattice: one that no line runs between the corners
+        // of is left whole by the cutting itself (it'd only have been found
+        // out the long way); and no piece of one that's cut is cut again.
+        let (mut whole, mut pieces) = (0, Vec::new());
+        for t in &tris {
+            if !crossed(t, &dab) {
+                whole += 1;
+                assert!(!diced_through(t, &dab, |_| panic!("{t:?} cut")), "{t:?}");
+            }
+            let mut coarse = Vec::new();
+            split(*t, &dab, &mut coarse);
+            coarse.iter().for_each(|c| dice(*c, &dab, &mut pieces));
+        }
+        assert!(whole > 100 && tris.len() - whole > 50 && pieces.len() > 2 * tris.len(), "{whole} whole, {} pieces", pieces.len());
+        for piece in &pieces {
+            assert!(!diced_through(piece, &dab, |_| ()), "{piece:?} cut again");
+        }
+        // And a mesh: cut for the brush, then left just as it is when the
+        // brush comes over it again (nothing in it's as much as listed
+        // afresh); the same cut, looked into everywhere.
+        let (floor, _) = floor(10, 3.0, 0.0);
+        let (mut quick, mut slow) = (floor.clone(), floor.clone());
+        assert!(refine(&mut quick, &dab) | dice_mesh(&mut quick, &dab));
+        refine(&mut slow, &Everywhere(&dab));
+        dice_mesh(&mut slow, &dab);
+        assert!(quick.indices == slow.indices && quick.positions == slow.positions && quick.indices.len() > floor.indices.len() * 2);
+        let was = quick.clone();
+        assert!(!refine(&mut quick, &dab) && !dice_mesh(&mut quick, &dab));
+        assert!(quick.indices == was.indices && quick.positions.len() == was.positions.len());
+        let (mut quick, mut slow) = (floor.clone(), floor.clone());
+        assert!(refine(&mut quick, &ball) && refine(&mut slow, &Everywhere(&ball)));
+        assert!(quick.indices == slow.indices && quick.positions == slow.positions && !refine(&mut quick, &ball));
+    }
+
+    #[test]
     fn taking_tiles_out_of_a_mesh_leaves_the_rest_and_loses_nothing() {
         let (whole, _) = floor(20, 3.0, 1.0);
         let src = Source { positions: &whole.positions, normals: &whole.normals, uvs: &whole.uvs, colors: &whole.colors, uv1: None };
         let mut indices = whole.indices.clone();
         let wanted = |tile: IVec2| tile == IVec2::new(0, 0) || tile == IVec2::new(-1, 0);
-        let picked = pick(&whole.positions, &indices, &wanted);
+        // (The stretch those squares are in, as it's told where to look.)
+        let within = (Vec2::new(-TILE, 0.0), Vec2::new(TILE, TILE));
+        let picked = pick(&whole.positions, &indices, within, &wanted);
         let taken = take(&src, &mut indices, &picked);
         assert_eq!(taken.len(), 2);
         let left = triangles(&MeshBuf { indices: indices.clone(), ..whole.clone() });
@@ -1247,7 +1532,7 @@ mod tests {
         assert!(same(&all, &triangles(&whole)));
         // Taken again, there's nothing more to take; and put together
         // again, the squares' meshes are one that draws what they did.
-        assert!(pick(&whole.positions, &indices, &wanted).is_empty() && take(&src, &mut indices, &picked).is_empty());
+        assert!(pick(&whole.positions, &indices, within, &wanted).is_empty() && take(&src, &mut indices, &picked).is_empty());
         let mut joined = MeshBuf::default();
         for (_, buf) in &taken {
             append(&mut joined, buf.clone());

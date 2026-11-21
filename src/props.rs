@@ -129,14 +129,12 @@ pub struct Props {
     shards: HashMap<([u32; 4], Stuff, Way), Arc<Vec<ShardLook>>>,
     /// A new world's surfaces being made on another thread (a big world's
     /// take a while): props hold still until they're in.
-    surfaces: Option<Arc<OnceLock<Option<Collider>>>>,
-    /// The world's surfaces being made again after a change to them (the
-    /// spawn menu's world tools: [`crate::edit`]), and which change they're
-    /// as of; the ones there stay, and the simulation goes on, until
-    /// they're in. And the latest change the surfaces in are as of.
-    remaking: Option<(Arc<OnceLock<Option<Collider>>>, u64)>,
-    remade: u64,
+    surfaces: Option<Arc<OnceLock<Plots>>>,
 }
+
+/// The world's surfaces as the simulation has them: a mesh for each plot
+/// (see [`physics::world_colliders`]).
+type Plots = Vec<(IVec2, Collider)>;
 
 impl Props {
     /// How many of [`CollisionWorld::boxes`] are props: the first so many
@@ -145,44 +143,11 @@ impl Props {
         self.order.len()
     }
 
-    /// The world's surfaces have changed (for the `change`th time): these
-    /// are all of them now, to be made into the world's mesh on another
-    /// thread and put in place of the one there once made. False (and
-    /// nothing's begun) while an earlier remaking is still going, or a new
-    /// world's own are still being made.
-    pub fn remake(&mut self, tris: Vec<[Vec3; 3]>, change: u64) -> bool {
-        if self.remaking.is_some() || self.surfaces.is_some() {
-            return false;
-        }
-        let made = Arc::new(OnceLock::new());
-        let to = made.clone();
-        std::thread::spawn(move || {
-            let _ = to.set(physics::world_collider(&tris));
-        });
-        self.remaking = Some((made, change));
-        true
-    }
-
-    /// The latest change to the world's surfaces that the simulation's
-    /// mesh of them has in it (see [`Props::remake`]); and whether it's
-    /// being made just now (again, or a new world's for the first time).
-    pub fn remade(&self) -> u64 {
-        self.remade
-    }
-
-    pub fn remaking(&self) -> bool {
-        self.remaking.is_some() || self.surfaces.is_some()
-    }
-
-    /// The world's surfaces made again after a change to them, if they're
-    /// ready: in, in place of those there.
-    pub fn catch_up(&mut self) {
-        if let Some((made, change)) = &self.remaking
-            && let Some(mesh) = made.get()
-        {
-            self.physics.put_world(mesh.clone());
-            (self.remade, self.remaking) = (*change, None);
-        }
+    /// Whether a new world's surfaces are still being made (the simulation
+    /// hasn't them yet: what's changed of the world meanwhile has to wait
+    /// for them, see [`crate::edit`]).
+    pub fn making(&self) -> bool {
+        self.surfaces.is_some()
     }
 
     /// Fix the prop `entity` where it is, as the gravity gun freezes one
@@ -579,10 +544,7 @@ fn simulate(
     // off to the side.
     let new_world = current.as_ref().is_some_and(|c| c.is_changed());
     if new_world {
-        state.physics.put_world(None);
-        // (What was changed of the old world went with it.)
-        state.physics.unpatch(|_| true);
-        (state.remaking, state.remade) = (None, 0);
+        state.physics.put_world(Vec::new());
         state.physics.put_panes(world.panes());
         world.unsimulated.clear();
         // (Not a floor that moves: that's a height field of its own.)
@@ -590,17 +552,16 @@ fn simulate(
         let (made, tris) = (Arc::new(OnceLock::new()), world.still_triangles().to_vec());
         let to = made.clone();
         std::thread::spawn(move || {
-            let _ = to.set(physics::world_collider(&tris));
+            let _ = to.set(physics::world_colliders(&tris));
         });
         state.surfaces = Some(made);
     }
     if let Some(made) = &state.surfaces
-        && let Some(mesh) = made.get()
+        && let Some(plots) = made.get()
     {
-        state.physics.put_world(mesh.clone());
+        state.physics.put_world(plots.clone());
         state.surfaces = None;
     }
-    state.catch_up();
     // A floor that moves, as it is now (and what's on it carried up as it
     // rises).
     if let (Some(mut swell), Some(floor)) = (swell, current.as_ref().and_then(|c| c.floor()))

@@ -10,17 +10,27 @@
 //!
 //! A change is a change for everything at once. What walks and what's
 //! aimed go by the collision world, which has its triangles put in, moved
-//! and taken out as they change. What's drawn of the world is a few very
-//! big meshes: the part reshaped is first taken out of them into small
-//! ones, by squares, and only those are sent to be drawn again as they
-//! change. The props and vehicles go by Rapier's mesh of the world, which
-//! takes too long to make to keep up: what's changed is solid at once as
-//! small meshes of its own, and the whole is made again in the background,
-//! with what's changed in it, to take their place (until then, what was
-//! there before is still solid to them too: a crate stays up over a pit
-//! for the moment that takes). The ways creatures find go up and down with
-//! the ground under a brush; a piece put up across one isn't known to them
-//! (they walk into it, and round it as they would anything).
+//! and taken out as they change. What's drawn of the world is a mesh for
+//! each thing it's made of (in parts by where they are, if that's not too
+//! many parts: [`surfaces`]): what's reshaped is first taken out of them
+//! into small ones, by squares, and only those are sent to be drawn again
+//! as they change. The props and vehicles go by Rapier's meshes of the
+//! world, one for each plot of it ([`physics::PLOT`]): those of the plots
+//! anything changed in are made again as it changes, there and then. The
+//! ways creatures find go up and down with the ground under a brush; a
+//! piece put up across one isn't known to them (they walk into it, and
+//! round it as they would anything).
+//!
+//! What it costs is by how much is under the tool: a brush leaves the
+//! ground under it in triangles as fine as its lattice, a couple of
+//! thousand of them, and each touch goes over those again (drawn and
+//! solid), has their squares drawn again and their plots made again. A
+//! few milliseconds a frame, on open ground; more where there's a lot
+//! standing on it, as everything in a brush's column moves with it. And
+//! the first touch of a square takes it out of the world's meshes, which
+//! has each mesh it's taken from sent to be drawn again whole: nothing
+//! to notice for a part of a mesh, a fraction of a second for a city's
+//! ground, which is too big and too spread out to be in parts.
 //!
 //! A brush moves everything in its column together, so trees and walls
 //! keep their shape as the ground under them moves; the pieces put up stay
@@ -51,18 +61,31 @@ use crate::props::Props;
 use crate::spawn::{Brush, REACH, SpawnSettings, Spawnable, Spawned, Undo};
 use crate::{CurrentWorld, GameState, Level, MazeAssets, MazeEntity, PlayerSettings};
 
-/// One of the world's meshes as it was made (all but its water): what the
-/// terrain tools take the part they reshape out of.
+/// One of the world's meshes as it was made (all but its water), from
+/// where to where across it reaches: what the terrain tools take the part
+/// they reshape out of.
 #[derive(Component)]
-pub struct Surface;
+pub struct Surface {
+    pub span: (Vec2, Vec2),
+}
+
+/// A mesh of the world's as it's drawn: in parts by where they are, each
+/// to be drawn as a mesh of its own, with the [`Surface`] it is (see
+/// [`reshape::tracts`]); in one, if it'd be more than [`PARTS`]. Taking a
+/// square out of a mesh has all of that mesh sent to be drawn again: of a
+/// part, that's nothing; of a whole terrain's ground, a fifth of a second
+/// with nothing moving.
+pub(crate) fn surfaces(buf: MeshBuf) -> impl Iterator<Item = (MeshBuf, Surface)> {
+    reshape::tracts(buf, PARTS).into_iter().map(|(part, span)| (part, Surface { span }))
+}
+
+/// A mesh of the world's is drawn in no more parts than this.
+const PARTS: usize = 160;
 
 /// What the collision world's triangles cut from the world's own by a
 /// brush are tagged (a piece's are tagged its number, from one up).
 const SHAPED: u32 = 0;
-/// The simulation's mesh of the world isn't made again sooner than this
-/// after the last time (s); and no more strokes than this are kept to take
-/// back.
-const REMAKE: f32 = 0.15;
+/// No more strokes than this are kept to take back.
 const STROKES: usize = 40;
 /// A piece is squared up to turns of this (radians) and to a grid of this
 /// (m), with [`SpawnSettings::snap`] on.
@@ -81,17 +104,6 @@ struct Tile {
     dirty: bool,
 }
 
-/// The solid triangles changed in a square since the simulation's mesh of
-/// the world was made (which of the collision world's), the change they
-/// were last touched at, and whether that's since they were last given to
-/// the simulation.
-#[derive(Default)]
-struct Patch {
-    tris: Vec<u32>,
-    change: u64,
-    dirty: bool,
-}
-
 /// A piece put up: its number, the entity it's drawn under (gone: the
 /// piece is to go), how it was planned, and which of the collision
 /// world's triangles are its own.
@@ -104,11 +116,13 @@ struct Piece {
 
 /// A stroke of a brush (or a cut), and what it changed as it was before:
 /// the drawn squares, the solid triangles (and which it put in), the ways'
-/// heights. For a brush that levels, the height it levels to.
+/// heights. For a brush that levels, the height it levels to. And the
+/// stretch across it changed anything in.
 #[derive(Default)]
 struct Stroke {
     id: u32,
     level: f32,
+    span: Option<(Vec2, Vec2)>,
     tiles: HashMap<(IVec2, Entity), MeshBuf>,
     solid: HashMap<u32, [Vec3; 3]>,
     added: Vec<u32>,
@@ -135,22 +149,15 @@ pub struct Edits {
     tiles: HashMap<(IVec2, Entity), Tile>,
     /// The squares taken out of the world's meshes so far; and each mesh's
     /// triangles too big to go by the squares their corners are in (those
-    /// still in it), once they've been looked for.
+    /// still in it), once they've been looked for (the first time
+    /// anything near it's reshaped).
     taken: HashSet<IVec2>,
-    big: Option<HashMap<Entity, Big>>,
-    /// What's solid and changed, by square (a piece: under a key of its
-    /// own), for the simulation; and which square each such triangle is in.
-    patches: HashMap<IVec2, Patch>,
-    owner: HashMap<u32, IVec2>,
-    /// How many changes there have been to what's solid; the last of them
-    /// the simulation's mesh of the world has in it; how long until it may
-    /// be made again; and the stretch across changed since the simulation
-    /// was last told, and since its mesh last caught up.
-    change: u64,
-    caught: u64,
-    wait: f32,
+    big: HashMap<Entity, Big>,
+    /// The plots of the simulation's world ([`physics::PLOT`]) that what's
+    /// solid has changed in since the simulation was last told; and the
+    /// stretch across changed since then.
+    plots: HashSet<IVec2>,
     touched: Option<(Vec2, Vec2)>,
-    unsettled: Option<(Vec2, Vec2)>,
     /// The stretch across where the ground has moved since the bodies on
     /// it were last looked at (those under it now, set down on it); the
     /// brushes' touches since then, for what's over them to go up with the
@@ -170,32 +177,35 @@ pub struct Edits {
 }
 
 impl Edits {
-    /// How many pieces are up, squares are drawn on their own, parts of
-    /// the world are patched into the simulation, and strokes are kept.
+    /// How many pieces are up, squares are drawn on their own, plots of
+    /// the simulation's world are waiting to be made again, and strokes are
+    /// kept.
     pub fn census(&self) -> (usize, usize, usize, usize) {
-        (self.pieces.len(), self.tiles.len(), self.patches.len(), self.strokes.len())
+        (self.pieces.len(), self.tiles.len(), self.plots.len(), self.strokes.len())
     }
 
-    /// Solid triangle `i` (by `at`, if it's new to this) has changed: the
-    /// simulation's to have it as it is now.
-    fn touch(&mut self, i: u32, at: IVec2) {
-        let mut new = false;
-        let key = *self.owner.entry(i).or_insert_with(|| {
-            new = true;
-            at
-        });
-        let patch = self.patches.entry(key).or_default();
-        if new {
-            patch.tris.push(i);
+    /// The solid triangles `tris` have changed (they're new, or about to
+    /// go or be moved, or just have been): the simulation's to have the
+    /// plots they're part of made again.
+    fn unsettle<'a>(&mut self, tris: impl IntoIterator<Item = &'a [Vec3; 3]>) {
+        // (One after another they're mostly in the same plot.)
+        let mut last = None;
+        for t in tris {
+            let plot = physics::plot_of(t);
+            if last != Some(plot) {
+                self.plots.insert(plot);
+                last = Some(plot);
+            }
         }
-        (patch.change, patch.dirty) = (self.change + 1, true);
     }
 
-    /// The stretch from `lo` to `hi` across has changed.
+    /// What's solid has changed over the stretch from `lo` to `hi` across:
+    /// the simulation's to have its plots there made again (whatever in
+    /// them didn't change itself may be next to something that did, which
+    /// its plot's mesh has a lip of: [`physics::Physics::remake_plot`]).
     fn stretch(&mut self, lo: Vec2, hi: Vec2) {
-        let wider = |was: Option<(Vec2, Vec2)>| Some(was.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
-        (self.touched, self.unsettled, self.risen) = (wider(self.touched), wider(self.unsettled), wider(self.risen));
-        self.change += 1;
+        (self.touched, self.risen) = (wider(self.touched, (lo, hi)), wider(self.risen, (lo, hi)));
+        self.plots.extend(physics::plots_over(lo, hi));
     }
 
     /// The piece the collision world's triangle `tri` is part of.
@@ -204,22 +214,15 @@ impl Edits {
         self.pieces.iter().find(|p| p.id == id)
     }
 
-    /// A piece's key among the patches (squares' are their own).
-    fn key(id: u32) -> IVec2 {
-        IVec2::new(id as i32, i32::MAX)
-    }
-
     /// Piece number `k` of those up is no longer part of the world: its
     /// triangles out of the collision world, and the simulation's to drop
     /// it.
     fn take_down(&mut self, k: usize, world: &mut CollisionWorld) -> Piece {
         let piece = self.pieces.remove(k);
         for i in piece.tris.clone() {
+            self.unsettle([&world.tri(i)]);
             world.remove_triangle(i);
-            self.owner.remove(&i);
         }
-        let patch = self.patches.entry(Edits::key(piece.id)).or_default();
-        (patch.tris, patch.change, patch.dirty) = (Vec::new(), self.change + 1, true);
         let (half, middle) = (piece.plan.half().length(), piece.plan.middle());
         self.stretch(middle.xz() - Vec2::splat(half), middle.xz() + Vec2::splat(half));
         piece
@@ -228,7 +231,7 @@ impl Edits {
 
 /// The world's meshes as they were made, for the terrain tools.
 pub(crate) type Surfaces<'w, 's> =
-    Query<'w, 's, (Entity, &'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>, Option<&'static Lightmap>), With<Surface>>;
+    Query<'w, 's, (Entity, &'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>, Option<&'static Lightmap>, &'static Surface)>;
 
 /// What the tools draw with.
 struct Draw<'a, 'w, 's, 'qw, 'qs> {
@@ -277,9 +280,7 @@ pub(crate) fn put_up(edits: &mut Edits, plan: Plan, world: &mut CollisionWorld, 
     let id = edits.numbered;
     let first = world.add_triangles(&built.collision, id);
     let tris = first..first + built.collision.len() as u32;
-    for i in tris.clone() {
-        edits.touch(i, Edits::key(id));
-    }
+    edits.unsettle(&built.collision);
     let (half, middle) = (plan.half().length(), plan.middle());
     edits.stretch(middle.xz() - Vec2::splat(half), middle.xz() + Vec2::splat(half));
     let root = commands.spawn((MazeEntity, Spawned(Spawnable::Addition(plan.kind)), Transform::from_translation(middle), Visibility::default())).id();
@@ -315,6 +316,12 @@ fn brushed(brush: Brush, level: Option<f32>, world: &mut CollisionWorld, player:
     Some(eye + dir * t)
 }
 
+/// A stretch across (none yet, or from somewhere to somewhere), reaching
+/// over `more` as well.
+fn wider(was: Option<(Vec2, Vec2)>, more: (Vec2, Vec2)) -> Option<(Vec2, Vec2)> {
+    Some(was.map_or(more, |(lo, hi)| (lo.min(more.0), hi.max(more.1))))
+}
+
 /// A stretch across, from `lo` to `hi`, reaches into another.
 fn meet(a: (Vec2, Vec2), b: (Vec2, Vec2)) -> bool {
     a.0.cmple(b.1).all() && a.1.cmpge(b.0).all()
@@ -339,26 +346,24 @@ fn source(mesh: &Mesh) -> Option<reshape::Source<'_>> {
 /// triangle with a corner in a square the stretch (and a square's width
 /// about it) reaches, and the big ones that reach into the stretch itself.
 fn take_out(edits: &mut Edits, draw: &mut Draw, over: (Vec2, Vec2)) {
-    let new: HashSet<IVec2> = reshape::tiles_about((over.0 + over.1) * 0.5, (over.1 - over.0).max_element() * 0.5 + TILE).filter(|t| !edits.taken.contains(t)).collect();
-    // The big ones, looked for the first time anything's reshaped.
-    let big = edits.big.get_or_insert_with(|| {
-        let mut all = HashMap::new();
-        for (entity, mesh, ..) in draw.surfaces.iter() {
-            let Some(mesh) = draw.meshes.get(&mesh.0) else { continue };
-            let (Some(positions), Some(Indices::U32(indices))) = (mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()), mesh.indices()) else { continue };
-            all.insert(entity, reshape::big(positions, indices));
+    let middle = (over.0 + over.1) * 0.5;
+    let new: HashSet<IVec2> = reshape::tiles_about(middle, (over.1 - over.0).max_element() * 0.5 + TILE).filter(|t| !edits.taken.contains(t)).collect();
+    let fresh = new.iter().fold(None, |span, tile| wider(span, (tile.as_vec2() * TILE, (*tile + IVec2::ONE).as_vec2() * TILE)));
+    for (entity, mesh, material, lightmap, surface) in draw.surfaces.iter() {
+        // (Only the meshes that reach there are looked through; and one's
+        // only changed if something's taken, as changing it sends all of
+        // it to be drawn again: about a microsecond for each of its
+        // corners, with nothing moving meanwhile.)
+        let near = fresh.filter(|fresh| meet(surface.span, *fresh));
+        if near.is_none() && !meet(surface.span, over) {
+            continue;
         }
-        all
-    });
-    for (entity, mesh, material, lightmap) in draw.surfaces.iter() {
-        // (Looked through as it is; only changed if something's taken, as
-        // changing it sends all of it to be drawn again.)
         let picked = {
             let Some(mesh) = draw.meshes.get(&mesh.0) else { continue };
             let (Some(positions), Some(Indices::U32(indices))) = (mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()), mesh.indices()) else { continue };
-            let mut picked = if new.is_empty() { Vec::new() } else { reshape::pick(positions, indices, &|tile| new.contains(&tile)) };
-            let here = reshape::tile_at((over.0 + over.1) * 0.5);
-            let wide = big.get(&entity).map_or(&[][..], |b| b.as_slice());
+            let wide = edits.big.entry(entity).or_insert_with(|| reshape::big(positions, indices));
+            let mut picked = near.map_or(Vec::new(), |fresh| reshape::pick(positions, indices, fresh, &|tile| new.contains(&tile)));
+            let here = reshape::tile_at(middle);
             let already: HashSet<u32> = picked.iter().map(|(k, _)| *k).collect();
             picked.extend(wide.iter().filter(|(k, lo, hi)| meet((*lo, *hi), over) && !already.contains(k)).map(|(k, ..)| (*k, here)));
             picked
@@ -371,7 +376,7 @@ fn take_out(edits: &mut Edits, draw: &mut Draw, over: (Vec2, Vec2)) {
         let taken = source(&whole).map(|from| reshape::take(&from, &mut indices, &picked)).unwrap_or_default();
         whole.insert_indices(Indices::U32(indices));
         drop(whole);
-        if let Some(wide) = big.get_mut(&entity) {
+        if let Some(wide) = edits.big.get_mut(&entity) {
             let gone: HashSet<u32> = picked.iter().map(|(k, _)| *k).collect();
             wide.retain(|(k, ..)| !gone.contains(k));
         }
@@ -433,19 +438,15 @@ fn solid_about(world: &mut CollisionWorld, lo: Vec3, hi: Vec3) -> Vec<u32> {
 fn resolid(edits: &mut Edits, stroke: &mut Stroke, world: &mut CollisionWorld, i: u32, parts: &[[Vec3; 3]]) {
     let was = world.tri(i);
     stroke.solid.entry(i).or_insert(was);
-    let at = reshape::tile_at(((was[0] + was[1] + was[2]) / 3.0).xz());
-    edits.touch(i, at);
-    let at = edits.owner[&i];
+    edits.unsettle([&was]);
+    edits.unsettle(parts);
     match parts.split_first() {
         None => world.remove_triangle(i),
         Some((first, rest)) => {
             world.set_triangle(i, *first);
             if !rest.is_empty() {
                 let from = world.add_triangles(rest, SHAPED);
-                for k in from..from + rest.len() as u32 {
-                    stroke.added.push(k);
-                    edits.touch(k, at);
-                }
+                stroke.added.extend(from..from + rest.len() as u32);
             }
         }
     }
@@ -465,6 +466,8 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     let over = (dab.centre - Vec2::splat(dab.radius), dab.centre + Vec2::splat(dab.radius));
     take_out(edits, draw, over);
     // First everything's cut, as it lies: what's drawn, then what's solid.
+    // (What a touch before this one cut is left as it is, and quickly:
+    // there's no more to it than looking.)
     let mut drawn = Vec::new();
     for (key, tile) in edits.tiles.iter_mut().filter(|(_, t)| meet(t.span, over)) {
         let was = (!stroke.tiles.contains_key(key)).then(|| tile.buf.clone());
@@ -473,16 +476,17 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     }
     const FAR: f32 = 1.0e7;
     let (lo, hi) = (Vec3::new(over.0.x, -FAR, over.0.y), Vec3::new(over.1.x, FAR, over.1.y));
-    let mut solid: Vec<(u32, Vec<[Vec3; 3]>)> = Vec::new();
-    let mut coarse = Vec::new();
+    // (Each solid triangle's pieces, one after another in one list.)
+    let mut solid: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+    let (mut coarse, mut pieces) = (Vec::new(), Vec::new());
     for i in solid_about(world, lo, hi) {
-        let mut parts = Vec::new();
+        let first = pieces.len();
         coarse.clear();
         reshape::split(world.tri(i), dab, &mut coarse);
         for t in &coarse {
-            reshape::dice(*t, dab, &mut parts);
+            reshape::dice(*t, dab, &mut pieces);
         }
-        solid.push((i, parts));
+        solid.push((i, first..pieces.len()));
     }
     // A brush that goes by the ground finds how high it is under every
     // corner it may move (before anything has): the same for corners one
@@ -492,7 +496,7 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
         let reach = dab.radius * dab.radius;
         let tiles = &edits.tiles;
         let drawn = drawn.iter().flat_map(|(key, ..)| tiles[key].buf.positions.iter().map(|p| Vec2::new(p[0], p[2])));
-        let corners = drawn.chain(solid.iter().flat_map(|(_, parts)| parts.iter().flatten().map(|p| p.xz())));
+        let corners = drawn.chain(pieces.iter().flatten().map(|p| p.xz()));
         for p in corners.filter(|p| p.distance_squared(dab.centre) < reach) {
             heights.entry(spot(p)).or_insert_with(|| ground_at(world, p, level, dab.radius));
         }
@@ -521,25 +525,32 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     reshape::reface(&mut bufs, &lifted);
     redraw(edits, draw);
     let (mut any, mut reach) = (false, (f32::MAX, f32::MIN));
-    for (i, mut parts) in solid {
+    for (i, parts) in solid {
+        let parts = &mut pieces[parts];
         let mut changed = parts.len() > 1;
-        for t in &mut parts {
+        for t in parts.iter_mut() {
             changed |= reshape::lift_triangle(t, by);
         }
         if changed {
             for p in parts.iter().flatten() {
                 reach = (reach.0.min(p.y), reach.1.max(p.y));
             }
-            resolid(edits, stroke, world, i, &parts);
+            resolid(edits, stroke, world, i, parts);
             any = true;
         }
     }
-    let glass: Vec<(u32, Vec3)> = world.panes().iter().enumerate().map(|(k, p)| (k as u32, p.centre)).filter(|(k, c)| !world.pane_broken(*k) && dab.at(c.xz()) != 0.0).collect();
+    // (Out to the last of its lattice's points, a step past its rim at
+    // most: what's between one that moves and one that doesn't moves.)
+    let span = dab.span();
+    let under = |p: Vec3| p.x >= span.0.x && p.x <= span.1.x && p.z >= span.0.y && p.z <= span.1.y;
+    let glass: Vec<(u32, Vec3)> =
+        world.panes().iter().enumerate().map(|(k, p)| (k as u32, p.centre)).filter(|(k, c)| under(*c) && !world.pane_broken(*k) && dab.at(c.xz()) != 0.0).collect();
     for (k, centre) in glass {
         world.break_pane(k, centre, Vec3::ZERO);
     }
     if any {
-        edits.stretch(over.0, over.1);
+        edits.stretch(span.0, span.1);
+        stroke.span = wider(stroke.span, span);
         edits.lifts.push(dab.clone());
         rise(current, stroke, dab, reach);
     }
@@ -556,7 +567,11 @@ fn rise(current: &mut CurrentWorld, stroke: &mut Stroke, dab: &Dab, reach: (f32,
     if w.floor.is_some() {
         return;
     }
-    for (k, p) in w.nav.nodes.iter_mut().enumerate() {
+    // (Of a city's hundred thousand, the few under the brush: the rest are
+    // seen to be elsewhere at a glance.)
+    let span = dab.span();
+    let under = |p: &Vec3| p.x >= span.0.x && p.x <= span.1.x && p.z >= span.0.y && p.z <= span.1.y;
+    for (k, p) in w.nav.nodes.iter_mut().enumerate().filter(|(_, p)| under(p)) {
         let by = dab.at(p.xz());
         if by != 0.0 {
             stroke.nodes.entry(k as u32).or_insert(p.y);
@@ -564,7 +579,7 @@ fn rise(current: &mut CurrentWorld, stroke: &mut Stroke, dab: &Dab, reach: (f32,
         }
     }
     for (e, edge) in w.nav.edges.iter_mut().enumerate() {
-        for (k, p) in edge.via.iter_mut().enumerate() {
+        for (k, p) in edge.via.iter_mut().enumerate().filter(|(_, p)| under(p)) {
             let by = dab.at(p.xz());
             if by != 0.0 {
                 stroke.vias.entry((e as u32, k as u32)).or_insert(p.y);
@@ -607,14 +622,18 @@ fn cut(edits: &mut Edits, stroke: &mut Stroke, ball: &Cut, world: &mut Collision
     }
     world.break_near(ball.centre, ball.radius, 1.5);
     if any {
-        edits.stretch(over.0, over.1);
+        // (What goes has its middle in the ball: it reaches no further out
+        // of it than the triangles about it were cut down to.)
+        let more = Vec2::splat(reshape::grain(ball.radius));
+        let span = (over.0 - more, over.1 + more);
+        edits.stretch(span.0, span.1);
+        stroke.span = wider(stroke.span, span);
     }
     any
 }
 
 /// A stroke taken back: what it changed, as it was before.
 fn unstroke(edits: &mut Edits, stroke: Stroke, world: &mut CollisionWorld, current: &mut CurrentWorld, draw: &mut Draw) {
-    let mut over: Option<(Vec2, Vec2)> = None;
     for (key, buf) in stroke.tiles {
         if let Some(tile) = edits.tiles.get_mut(&key) {
             (tile.buf, tile.dirty) = (buf, true);
@@ -622,16 +641,17 @@ fn unstroke(edits: &mut Edits, stroke: Stroke, world: &mut CollisionWorld, curre
     }
     redraw(edits, draw);
     for (i, was) in stroke.solid {
-        for p in was {
-            over = Some(over.map_or((p.xz(), p.xz()), |(lo, hi)| (lo.min(p.xz()), hi.max(p.xz()))));
+        if !world.removed(i) {
+            edits.unsettle([&world.tri(i)]);
         }
+        edits.unsettle([&was]);
         world.set_triangle(i, was);
-        edits.touch(i, reshape::tile_at(((was[0] + was[1] + was[2]) / 3.0).xz()));
     }
     for i in stroke.added {
-        let at = reshape::tile_at(world.tri(i)[0].xz());
-        world.remove_triangle(i);
-        edits.touch(i, at);
+        if !world.removed(i) {
+            edits.unsettle([&world.tri(i)]);
+            world.remove_triangle(i);
+        }
     }
     if let Level::Procedural(w) = &mut current.level {
         for (k, y) in stroke.nodes {
@@ -641,7 +661,7 @@ fn unstroke(edits: &mut Edits, stroke: Stroke, world: &mut CollisionWorld, curre
             w.nav.edges[e as usize].via[k as usize].y = y;
         }
     }
-    if let Some((lo, hi)) = over {
+    if let Some((lo, hi)) = stroke.span {
         edits.stretch(lo, hi);
     }
 }
@@ -894,50 +914,36 @@ fn keep(edits: &mut Edits, stroke: Stroke, history: &mut Vec<Undo>) {
     }
 }
 
-/// The simulation kept up with what's changed: each part changed since it
-/// was last told, solid as it is now; whatever's asleep over it woken; the
-/// world's mesh made again in the background once there's something for
-/// it to catch up with, and the parts it's caught up with dropped.
-pub(crate) fn solidify(time: Res<Time>, mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorld>, mut props: ResMut<Props>) {
-    if edits.patches.is_empty() && edits.change == edits.caught && edits.risen.is_none() {
+/// The simulation kept up with what's changed: what's over rising ground
+/// carried up with it, and what's under ground that's come up over it set
+/// down on it; the plots of its world that anything solid changed in made
+/// again as they are now; and whatever's asleep over them woken (what was
+/// resting on what's no longer there falls).
+pub(crate) fn solidify(mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorld>, mut props: ResMut<Props>) {
+    if edits.plots.is_empty() && edits.touched.is_none() && edits.risen.is_none() {
         return;
     }
     let edits = &mut *edits;
-    // What's over rising ground goes up with it; what's under ground
-    // that's come up over it all the same is set down on it.
     let lifts = std::mem::take(&mut edits.lifts);
     if let Some((lo, hi)) = edits.risen.take() {
         props.physics.carry(lo, hi, |p| lifts.iter().map(|dab| dab.at(p.xz()).max(0.0)).sum());
         let two_faced = edits.two_faced;
         props.physics.unbury(lo, hi, |p| buried(&mut world, p, two_faced));
     }
-    for (key, patch) in edits.patches.iter_mut().filter(|(_, p)| p.dirty) {
-        patch.dirty = false;
-        let tris: Vec<[Vec3; 3]> = patch.tris.iter().filter(|i| !world.removed(**i)).map(|i| world.tri(*i)).collect();
-        props.physics.patch(*key, &tris);
+    // (Not while a new world's own are still being made: those would take
+    // the place of these when they came in, as the world was before.)
+    if props.making() {
+        return;
+    }
+    // (In the same order every time: the simulation goes by the order
+    // things were put in.)
+    let mut plots: Vec<IVec2> = edits.plots.drain().collect();
+    plots.sort_by_key(|plot| (plot.x, plot.y));
+    for plot in plots {
+        props.physics.remake_plot(plot, &mut world);
     }
     if let Some((lo, hi)) = edits.touched.take() {
         props.physics.wake_over(lo - Vec2::splat(1.0), hi + Vec2::splat(1.0));
-    }
-    // The world's mesh has caught up with some of it: those parts are in
-    // it now, and what was resting on what's no longer there falls.
-    let made = props.remade();
-    if made > edits.caught {
-        edits.caught = made;
-        let stale: HashSet<IVec2> = edits.patches.iter().filter(|(_, p)| p.change <= made).map(|(k, _)| *k).collect();
-        props.physics.unpatch(|k| stale.contains(&k));
-        edits.patches.retain(|k, _| !stale.contains(k));
-        edits.owner.retain(|_, k| !stale.contains(k));
-        if let Some((lo, hi)) = edits.unsettled.take().filter(|_| edits.change == made) {
-            props.physics.wake_over(lo - Vec2::splat(1.0), hi + Vec2::splat(1.0));
-        }
-    }
-    edits.wait -= time.delta_secs();
-    if edits.change > made && edits.wait <= 0.0 && !props.remaking() {
-        let tris: Vec<[Vec3; 3]> = world.still_triangles().iter().chain(world.added_triangles()).filter(|t| t[0].y > -1.0e5).copied().collect();
-        if props.remake(tris, edits.change) {
-            edits.wait = REMAKE;
-        }
     }
 }
 
@@ -1060,10 +1066,10 @@ mod tests {
         w.insert_resource(props);
         w.insert_resource(CollisionWorld::new(collision, cell));
         let mut meshes = Assets::<Mesh>::default();
-        let drawn: Vec<Handle<Mesh>> = drawn.into_iter().filter(|b| !b.indices.is_empty()).map(|b| meshes.add(crate::models::into_mesh(b))).collect();
+        let drawn: Vec<(Handle<Mesh>, Surface)> = drawn.into_iter().flat_map(surfaces).map(|(b, surface)| (meshes.add(crate::models::into_mesh(b)), surface)).collect();
         w.insert_resource(meshes);
-        for handle in drawn {
-            w.spawn((Surface, Mesh3d(handle), MeshMaterial3d::<StandardMaterial>(Handle::default())));
+        for (handle, surface) in drawn {
+            w.spawn((surface, Mesh3d(handle), MeshMaterial3d::<StandardMaterial>(Handle::default())));
         }
         w.insert_resource(MazeAssets {
             surfaces: std::array::from_fn(|_| Handle::default()),
@@ -1167,30 +1173,20 @@ mod tests {
             self.w.resource::<Edits>().census()
         }
 
-        /// Whether a small crate dropped from a metre over (`x`, `on`, `z`)
-        /// comes to rest there, in the simulation as it is.
-        fn rests(&mut self, x: f32, on: f32, z: f32) -> bool {
+        /// Where a small crate dropped from a metre over (`x`, `on`, `z`)
+        /// is two seconds on, in the simulation as it is.
+        fn dropped(&mut self, x: f32, on: f32, z: f32) -> Vec3 {
             let mut props = self.w.resource_mut::<Props>();
             let b = props.physics.add(crate::physics::Shape::Box(Vec3::splat(0.3)), crate::physics::Stuff::Wood, Vec3::new(x, on + 1.0, z), Quat::IDENTITY);
             (0..120).for_each(|_| props.physics.step(1.0 / 60.0));
-            let y = props.physics.pose(b).unwrap().0.y;
+            let at = props.physics.pose(b).unwrap().0;
             props.physics.remove(b);
-            (y - on - 0.15).abs() < 0.04
+            at
         }
 
-        /// Frames go by until the simulation's mesh of the world has every
-        /// change in it.
-        fn catch_up(&mut self) {
-            for _ in 0..2000 {
-                std::thread::sleep(std::time::Duration::from_millis(3));
-                self.w.resource_mut::<Props>().catch_up();
-                self.frames(1);
-                let (edits, props) = (self.w.resource::<Edits>(), self.w.resource::<Props>());
-                if edits.change == props.remade() && !props.remaking() {
-                    return;
-                }
-            }
-            panic!("the world's mesh never caught up");
+        /// Whether a crate so dropped comes to rest there.
+        fn rests(&mut self, x: f32, on: f32, z: f32) -> bool {
+            (self.dropped(x, on, z).y - on - 0.15).abs() < 0.04
         }
     }
 
@@ -1221,6 +1217,7 @@ mod tests {
                 _ => unreachable!(),
             };
             let near = node(&site);
+            let plots = site.w.resource::<Props>().physics.plots();
             site.hold(Spawnable::Brush(Brush::Raise), 31);
             let top = site.solid(at.x, at.z).unwrap();
             assert!((top - at.y - 2.0).abs() < 0.1 && top - at.y <= 31.0 * 4.0 * 0.016 + 1e-3, "{name}: raised {} m", top - at.y);
@@ -1238,27 +1235,35 @@ mod tests {
                 let now = node(&site);
                 assert!(now.1 > near.1 + 0.2 && now.1 < near.1 + 2.0, "{name}: the way's at {now:?}, was at {near:?}");
             }
-            // What's reshaped is drawn on its own, patched into the
-            // simulation, and one stroke's kept.
-            let (pieces, tiles, patches, strokes) = site.census();
-            assert!(pieces == 0 && tiles > 0 && patches > 0 && strokes == 1, "{name}: {:?}", site.census());
+            // What's reshaped is drawn on its own, the simulation's been
+            // told of all of it, and one stroke's kept.
+            let (pieces, tiles, waiting, strokes) = site.census();
+            assert!(pieces == 0 && tiles > 0 && waiting == 0 && strokes == 1, "{name}: {:?}", site.census());
             assert!(matches!(site.w.resource::<SpawnSettings>().history.last(), Some(Undo::Shaped(_))));
             // The simulation has the hill at once (a crate dropped on its
             // top rests there, and one dropped beside it on the ground as it
-            // was); and still, once the world's mesh has it and the patches
-            // have gone.
+            // was), its world in as many plots as before (more, where a
+            // floor of a few big triangles is now cut small under the
+            // brush: they're each of the plot they're over).
             let beside = points.iter().copied().find(|(x, z)| Vec2::new(*x, *z).distance(at.xz()) > 7.5).unwrap();
             let ground = site.solid(beside.0, beside.1).unwrap();
-            assert!(site.rests(at.x, top, at.z) && site.rests(beside.0, ground, beside.1), "{name}: on the patches");
-            site.catch_up();
-            assert_eq!(site.w.resource::<Props>().physics.patches(), 0, "{name}");
-            assert!(site.rests(at.x, top, at.z) && site.rests(beside.0, ground, beside.1), "{name}: on the world's mesh, made again");
+            assert!(site.rests(at.x, top, at.z) && site.rests(beside.0, ground, beside.1), "{name}: on the hill");
+            let now = site.w.resource::<Props>().physics.plots();
+            assert!(if name == "terrain" { now == plots } else { now > plots && now < plots + 40 }, "{name}: in {now} plots, {plots} before");
             // Lowered a little way off, then both taken back, latest first:
             // all as it was.
             site.w.resource_mut::<Player>().yaw += 0.5;
             let pit = site.aim();
             site.hold(Spawnable::Brush(Brush::Lower), 20);
-            assert!(site.solid(pit.x, pit.z).unwrap() < pit.y - 0.8 && site.census().3 == 2, "{name}");
+            let bottom = site.solid(pit.x, pit.z).unwrap();
+            assert!(bottom < pit.y - 0.8 && site.census().3 == 2, "{name}");
+            // (And the simulation has the pit, not the ground that was over
+            // it: a floor of two triangles is of other plots' meshes than
+            // the ones under the brush, and those are made again too. A
+            // crate dropped into it ends up on its floor, wherever in it.)
+            let sunk = site.dropped(pit.x, bottom, pit.z);
+            let floor = site.solid(sunk.x, sunk.z).unwrap();
+            assert!(sunk.y < pit.y - 0.4 && (sunk.y - floor - 0.15).abs() < 0.08, "{name}: dropped into a pit {bottom} deep from {}, at {sunk} over {floor}", pit.y);
             site.take_back();
             assert!((site.solid(at.x, at.z).unwrap() - top).abs() < 0.3 && site.census().3 == 1, "{name}");
             site.take_back();
@@ -1294,10 +1299,7 @@ mod tests {
                 }
                 let mut deepest = 0.0f32;
                 for _ in 0..frames {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    let mut props = site.w.resource_mut::<Props>();
-                    props.catch_up();
-                    props.physics.step(1.0 / 60.0);
+                    site.w.resource_mut::<Props>().physics.step(1.0 / 60.0);
                     site.frames(1);
                     let (p, rot) = site.w.resource::<Props>().physics.pose(body).unwrap();
                     let low = (0..8).map(|k| (rot * (Vec3::new([-0.5, 0.5][k & 1], [-0.5, 0.5][(k >> 1) & 1], [-0.5, 0.5][k >> 2]))).y).fold(0.0, f32::min);
@@ -1449,16 +1451,13 @@ mod tests {
         assert!(site.solid(at.x + across.x * 1.8, at.z + across.z * 1.8).unwrap() > at.y + 2.9 && site.solid(at.x + across.x * 2.3, at.z + across.z * 2.3).unwrap() < at.y + 0.1);
         assert!(site.w.resource_mut::<CollisionWorld>().raycast_static(eye, eye + dir * 30.0).is_some_and(|(t, _)| 30.0 * t < eye.distance(at) - 0.1));
         // The simulation has it: a crate dropped on top of it comes to rest
-        // there; and still does once the world's mesh has it too.
-        assert!(site.w.resource::<Props>().physics.patches() == 1 && site.rests(at.x, top, at.z));
-        site.catch_up();
-        assert!(site.w.resource::<Props>().physics.patches() == 0 && site.census().2 == 0 && site.rests(at.x, top, at.z));
+        // there.
+        assert!(site.census().2 == 0 && site.rests(at.x, top, at.z));
         // Erased: gone from all of them (the crate lands on the ground),
         // and Z puts it back; taken back in turn, it's gone again.
         assert_eq!(site.ask(Spawnable::Erase), None);
         assert!((site.solid(at.x, at.z).unwrap() - at.y).abs() < 0.01 && (site.drawn(at.x, at.z).unwrap() - at.y).abs() < 0.01);
         assert_eq!((site.census().0, walls(&mut site)), (0, 0));
-        site.catch_up();
         assert!(site.rests(at.x, at.y, at.z));
         assert_eq!(site.ask(Spawnable::Erase).as_deref(), Some("Erase: right click a piece you've put up"));
         site.take_back();
