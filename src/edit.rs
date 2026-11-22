@@ -191,7 +191,7 @@ impl Edits {
     /// The solid triangles `tris` have changed (they're new, or about to
     /// go or be moved, or just have been): the simulation's to have the
     /// plots they're part of made again.
-    fn unsettle<'a>(&mut self, tris: impl IntoIterator<Item = &'a [Vec3; 3]>) {
+    pub(crate) fn unsettle<'a>(&mut self, tris: impl IntoIterator<Item = &'a [Vec3; 3]>) {
         // (One after another they're mostly in the same plot.)
         let mut last = None;
         for t in tris {
@@ -207,7 +207,7 @@ impl Edits {
     /// the simulation's to have its plots there made again (whatever in
     /// them didn't change itself may be next to something that did, which
     /// its plot's mesh has a lip of: [`physics::Physics::remake_plot`]).
-    fn stretch(&mut self, lo: Vec2, hi: Vec2) {
+    pub(crate) fn stretch(&mut self, lo: Vec2, hi: Vec2) {
         (self.touched, self.risen) = (wider(self.touched, (lo, hi)), wider(self.risen, (lo, hi)));
         self.plots.extend(physics::plots_over(lo, hi));
     }

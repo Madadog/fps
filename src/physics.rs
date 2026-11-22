@@ -732,6 +732,22 @@ impl Physics {
         }
     }
 
+    /// The panes put into the world since ([`CollisionWorld::add_panes`]:
+    /// those of `panes` after the ones there are boxes for), solid too.
+    pub fn more_panes(&mut self, panes: &[crate::procedural::Pane]) {
+        for p in panes.iter().skip(self.panes.len()) {
+            let (along, up) = (p.along.normalize_or(Vec3::X), p.up.normalize_or(Vec3::Y));
+            let rot = Quat::from_mat3(&bevy::math::Mat3::from_cols(along, up, along.cross(up)));
+            let half = Vec3::new(p.along.length(), p.up.length(), 0.01);
+            let c = ColliderBuilder::cuboid(half.x, half.y, half.z)
+                .position(Pose::from_parts(p.centre, rot))
+                .friction(0.5)
+                .collision_groups(groups(WORLD, PROPS | VEHICLES | LIMBS))
+                .build();
+            self.panes.push(Some(self.world.insert_collider(c, None)));
+        }
+    }
+
     /// Pane `k` of the world's glass is broken: its box goes.
     pub fn break_pane(&mut self, k: u32) {
         if let Some(c) = self.panes.get_mut(k as usize).and_then(Option::take) {

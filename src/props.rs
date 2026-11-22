@@ -648,6 +648,7 @@ fn simulate(
             }
         }
     }
+    state.physics.more_panes(world.panes());
     for k in std::mem::take(&mut world.unsimulated) {
         state.physics.break_pane(k);
     }

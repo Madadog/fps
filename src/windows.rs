@@ -31,6 +31,10 @@ struct Patch {
     entity: Entity,
     mesh: Handle<Mesh>,
     panes: Vec<u32>,
+    /// Which square of the world it is; and whether it's drawn still (not
+    /// once all its panes are gone).
+    key: IVec2,
+    drawn: bool,
 }
 
 /// The patches, and which each pane is in.
@@ -93,7 +97,7 @@ fn show(mut commands: Commands, world: Res<CollisionWorld>, mut windows: ResMut<
         for &k in &panes {
             windows.of[k as usize] = windows.patches.len() as u32;
         }
-        windows.patches.push(Patch { entity, mesh, panes });
+        windows.patches.push(Patch { entity, mesh, panes, key: group[0].0, drawn: true });
     }
     info!("{} panes of glass in {} patches", all.len(), windows.patches.len());
 }
@@ -106,7 +110,7 @@ fn show(mut commands: Commands, world: Res<CollisionWorld>, mut windows: ResMut<
 fn shatter(
     mut commands: Commands,
     mut world: ResMut<CollisionWorld>,
-    windows: Res<Windows>,
+    mut windows: ResMut<Windows>,
     mut meshes: ResMut<Assets<Mesh>>,
     maze: Res<MazeAssets>,
     mut sfx: ResMut<Sfx>,
@@ -114,16 +118,37 @@ fn shatter(
     (mut rng, mut shard): (Local<Option<Rng>>, Local<Option<Handle<Mesh>>>),
 ) {
     let broken = std::mem::take(&mut world.breaks);
-    if broken.is_empty() {
+    let mut changed: Vec<u32> = Vec::new();
+    // Panes put in or taken out since (a building built again: `rooms`):
+    // new ones go with the patch of their square (a new one, if it has
+    // none drawn), and each one's patch is drawn again.
+    let glass = maze.procedural[Mat::Glass as usize].clone();
+    for k in std::mem::take(&mut world.repaned) {
+        let Some(pane) = world.panes().get(k as usize) else { continue };
+        if (k as usize) >= windows.of.len() {
+            let key = (Vec2::new(pane.centre.x, pane.centre.z) / PATCH).floor().as_ivec2();
+            let patch = windows.patches.iter().position(|p| p.key == key && p.drawn).unwrap_or_else(|| {
+                let mesh = meshes.add(patch_mesh(world.panes(), &[], &world));
+                let entity = commands.spawn((MazeEntity, Mesh3d(mesh.clone()), MeshMaterial3d(glass.clone()), Transform::IDENTITY)).id();
+                windows.patches.push(Patch { entity, mesh, panes: Vec::new(), key, drawn: true });
+                windows.patches.len() - 1
+            });
+            windows.of.resize(k as usize + 1, patch as u32);
+            windows.patches[patch].panes.push(k);
+        }
+        let patch = windows.of[k as usize];
+        if !changed.contains(&patch) {
+            changed.push(patch);
+        }
+    }
+    if broken.is_empty() && changed.is_empty() {
         return;
     }
     let rng = rng.get_or_insert_with(|| Rng::new(0x61A55));
-    let glass = maze.procedural[Mat::Glass as usize].clone();
     // Every shard is the same box, scaled to its size (a mesh each would be
     // hundreds made and sent to the GPU at once when a blast breaks many).
     let shard = shard.get_or_insert_with(|| meshes.add(Cuboid::from_size(Vec3::ONE))).clone();
     let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
-    let mut changed: Vec<u32> = Vec::new();
     let count = broken.len();
     for (k, b) in broken.into_iter().enumerate() {
         let Some(&p) = world.panes().get(b.pane as usize) else { continue };
@@ -157,10 +182,11 @@ fn shatter(
     }
     // The patches they were in, drawn again without them.
     for k in changed {
-        let Some(patch) = windows.patches.get(k as usize) else { continue };
+        let Some(patch) = windows.patches.get_mut(k as usize).filter(|p| p.drawn) else { continue };
         let mesh = patch_mesh(world.panes(), &patch.panes, &world);
         if mesh.indices().is_none_or(|i| i.is_empty()) {
             commands.entity(patch.entity).try_despawn();
+            patch.drawn = false;
         } else {
             let _ = meshes.insert(&patch.mesh, mesh);
         }

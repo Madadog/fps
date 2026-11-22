@@ -942,6 +942,32 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 });
             }
             Spawnable::Erase => note = Some("Right click a piece you've put up to take it down (Z puts it back)."),
+            Spawnable::Fit(tool) => {
+                if tool == crate::rooms::Fit::Room {
+                    use crate::procedural::additions::{MATS, mat_name};
+                    row(ui, "Size", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 70.0;
+                            for (k, axis) in ["w", "h", "l"].iter().enumerate() {
+                                ui.add(egui::Slider::new(&mut s.span[k], 1.5..=40.0).prefix(*axis).fixed_decimals(2).logarithmic(true));
+                            }
+                        });
+                    });
+                    row(ui, "Walls of", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for mat in MATS.into_iter().filter(|m| *m != crate::procedural::Mat::Glass) {
+                                ui.selectable_value(&mut s.mat, mat, mat_name(mat));
+                            }
+                        });
+                    });
+                    note = Some(
+                        "Pick it, close the menu, and right click: an outside wall, for a room against it (as high as the one it's built \
+                         onto); a roof, for a room on top; open ground, for a room on its own, of the walls picked. Z takes it back.",
+                    );
+                } else {
+                    note = Some("Pick it, close the menu, and right click where the crosshair shows what it would do. Z takes it back.");
+                }
+            }
             Spawnable::Brush(_) | Spawnable::Cut => {
                 row(ui, "Brush", |ui| {
                     ui.add(egui::Slider::new(&mut s.brush, 0.5..=30.0).suffix(" m").text("reach").logarithmic(true));

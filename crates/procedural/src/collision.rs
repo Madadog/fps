@@ -124,6 +124,10 @@ pub struct Broken {
     pub blow: Vec3,
 }
 
+/// What the triangles of a pane of glass put in after the world was made
+/// are tagged: this and the pane's number.
+pub const PANE: u32 = 0xC000_0000;
+
 /// A broken triangle is put here, far below anything, out of the way.
 const PARKED: f32 = -1.0e6;
 
@@ -188,6 +192,13 @@ pub struct CollisionWorld {
     broken: Vec<bool>,
     pub breaks: Vec<Broken>,
     pub unsimulated: Vec<u32>,
+    /// Panes put in since the world was made ([`Self::add_panes`]: those
+    /// after the first `glazed`): where each one's four triangles begin
+    /// (among those put in, tagged [`PANE`] and its number). And those
+    /// put in or taken out since the drawing last caught up.
+    glazed: u32,
+    pane_tris: Vec<u32>,
+    pub repaned: Vec<u32>,
     /// A floor that moves (see the game's `swell`): its triangles the first
     /// so many, binned over all the heights they reach, rewritten as it
     /// moves.
@@ -246,6 +257,7 @@ impl CollisionWorld {
         world.floor = floor;
         world.pane_first = pane_first;
         world.broken = vec![false; panes.len()];
+        world.glazed = panes.len() as u32;
         world.panes = panes;
         world
     }
@@ -277,6 +289,9 @@ impl CollisionWorld {
             broken: Vec::new(),
             breaks: Vec::new(),
             unsimulated: Vec::new(),
+            glazed: 0,
+            pane_tris: Vec::new(),
+            repaned: Vec::new(),
             floor: None,
             moving: moving.unwrap_or((0, 0.0, 0.0)),
             added_first: tris.len() as u32,
@@ -597,7 +612,48 @@ impl CollisionWorld {
 
     /// The pane of glass triangle `tri` is part of, if it is.
     pub fn pane_of(&self, tri: u32) -> Option<u32> {
-        tri.checked_sub(self.pane_first).map(|k| k / 4).filter(|k| (*k as usize) < self.panes.len())
+        if tri >= self.added_first {
+            return self.tag(tri).and_then(|t| t.checked_sub(PANE)).filter(|k| (*k as usize) < self.panes.len());
+        }
+        tri.checked_sub(self.pane_first).map(|k| k / 4).filter(|k| *k < self.glazed)
+    }
+
+    /// Where pane `pane`'s four triangles begin.
+    fn pane_at(&self, pane: u32) -> Option<usize> {
+        match pane.checked_sub(self.glazed) {
+            None => Some((self.pane_first + 4 * pane) as usize),
+            Some(k) => self.pane_tris.get(k as usize).map(|t| *t as usize),
+        }
+    }
+
+    /// More panes of glass put in (a building's, built again): the number
+    /// of the first (the rest follow it).
+    pub fn add_panes(&mut self, panes: &[Pane]) -> u32 {
+        let first = self.panes.len() as u32;
+        for (k, p) in panes.iter().enumerate() {
+            let [a, b, c, d] = p.corners();
+            let pane = first + k as u32;
+            let at = self.add_triangles(&[[a, b, c], [a, c, d], [a, c, b], [a, d, c]], PANE + pane);
+            self.pane_tris.push(at);
+            self.panes.push(*p);
+            self.broken.push(false);
+            self.repaned.push(pane);
+        }
+        first
+    }
+
+    /// Panes `panes` taken out, without a sound (the building they were in
+    /// is built again without them): gone as broken ones are.
+    pub fn retire_panes(&mut self, panes: std::ops::Range<u32>) {
+        for pane in panes {
+            let Some(first) = self.pane_at(pane).filter(|_| self.broken.get(pane as usize) == Some(&false)) else { continue };
+            self.broken[pane as usize] = true;
+            for t in first..first + 4 {
+                self.remove_triangle(t as u32);
+            }
+            self.repaned.push(pane);
+            self.unsimulated.push(pane);
+        }
     }
 
     /// Break pane `pane`, hit at `at`, its pieces going along `blow`: its
@@ -610,7 +666,7 @@ impl CollisionWorld {
         // (Tiny and far below, but still a triangle: the grid and the
         // indices stay as they were.)
         let c = self.panes[pane as usize].centre;
-        let first = (self.pane_first + 4 * pane) as usize;
+        let Some(first) = self.pane_at(pane) else { return false };
         for t in &mut self.tris[first..first + 4] {
             let p = Vec3::new(c.x, PARKED, c.z);
             *t = [p, p + Vec3::X * 1e-3, p + Vec3::Z * 1e-3];

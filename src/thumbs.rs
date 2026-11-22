@@ -29,6 +29,7 @@ use crate::physics::{Joint, Shape, Stuff};
 use crate::procedural::Mat;
 use crate::procedural::additions::{Addition, Plan};
 use crate::props::PropAssets;
+use crate::rooms::Fit;
 use crate::spawn::{Brush, PropKind, SpawnSettings, Spawnable, Structure};
 use crate::structures::{self, Build, Piece};
 use crate::vehicles::{Kind, VehicleAssets};
@@ -130,6 +131,13 @@ pub fn picture(kind: Spawnable, side: Side) -> Picture {
             Brush::Smooth => "smooth",
         }),
         Spawnable::Cut => Picture::Icon("cut"),
+        Spawnable::Fit(tool) => Picture::Icon(match tool {
+            Fit::Room => "room",
+            Fit::Wall => "room_wall",
+            Fit::Doorway => "doorway",
+            Fit::Window => "window",
+            Fit::Remove => "knock_out",
+        }),
     }
 }
 

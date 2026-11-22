@@ -81,7 +81,8 @@ fn nearest(lamps: &[Lamp], eye: Vec3, n: usize) -> Vec<usize> {
     for (k, lamp) in lamps.iter().enumerate() {
         let d = lamp.at - eye;
         let key = d.x * d.x + d.z * d.z + 9.0 * d.y * d.y;
-        if key > NEAR * NEAR || best.len() == n && best.last().is_some_and(|b| key >= b.0) {
+        // (Not one put out: its building's been built again without it.)
+        if lamp.power <= 0.0 || key > NEAR * NEAR || best.len() == n && best.last().is_some_and(|b| key >= b.0) {
             continue;
         }
         let at = best.partition_point(|b| b.0 <= key);

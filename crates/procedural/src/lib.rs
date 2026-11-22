@@ -27,10 +27,10 @@ mod city;
 pub mod collision;
 mod columns;
 mod course;
-mod floorplan;
+pub mod floorplan;
 pub mod geometry;
 pub mod lighting;
-mod interior;
+pub mod interior;
 mod islands;
 mod megastructure;
 pub mod maze;
@@ -219,6 +219,8 @@ pub struct NavGraph {
     /// The nodes binned by where they are across, for [`NavGraph::nearest`]:
     /// made the first time it's wanted, and again once more are added.
     grid: OnceLock<NodeGrid>,
+    /// Nodes taken out ([`NavGraph::retire`]), to be the next ones added.
+    free: Vec<u32>,
 }
 
 /// Nav nodes binned into square columns by where they are across (x and z),
@@ -301,6 +303,12 @@ impl PartialOrd for Queued {
 
 impl NavGraph {
     pub fn add_node(&mut self, p: Vec3) -> u32 {
+        self.grid.take();
+        if let Some(k) = self.free.pop() {
+            let i = k as usize;
+            (self.nodes[i], self.indoor[i], self.covered[i], self.building[i]) = (p, false, false, u32::MAX);
+            return k;
+        }
         self.nodes.push(p);
         self.adj.push(Vec::new());
         self.indoor.push(false);
@@ -308,6 +316,49 @@ impl NavGraph {
         self.building.push(u32::MAX);
         self.grid.take();
         (self.nodes.len() - 1) as u32
+    }
+
+    /// Nodes `gone` taken out of the graph (a building's, about to be laid
+    /// again): no way goes to or from them any more, and they're the
+    /// first to be given out when nodes are added ([`NavGraph::add_node`]).
+    /// (They stay where they were until then; call [`NavGraph::settle`]
+    /// once what's to be added has been.)
+    pub fn retire(&mut self, gone: &[u32]) {
+        let mut out = vec![false; self.nodes.len()];
+        for &k in gone {
+            out[k as usize] = true;
+        }
+        for &k in gone {
+            for (e, _) in std::mem::take(&mut self.adj[k as usize]) {
+                // (Its edges go nowhere, for whoever looks through them all.)
+                let edge = &mut self.edges[e as usize];
+                (edge.a, edge.b, edge.cost) = (k, k, 0.0);
+                edge.via.clear();
+            }
+        }
+        for (k, adj) in self.adj.iter_mut().enumerate() {
+            if !out[k] {
+                adj.retain(|(_, to)| !out[*to as usize]);
+            }
+        }
+        self.free.extend(gone.iter().rev());
+        self.grid.take();
+    }
+
+    /// The nodes taken out and not given out again put where `at` is (or,
+    /// with none given, each where the nearest node out of doors is), a
+    /// way of no length between them: there are no nodes that are nowhere.
+    pub fn settle(&mut self, at: Option<u32>) {
+        for k in std::mem::take(&mut self.free) {
+            // (Out of the way while its place is looked for.)
+            let was = self.nodes[k as usize];
+            self.indoor[k as usize] = true;
+            let Some(to) = at.or_else(|| self.nearest_outdoors(was)).filter(|to| *to != k) else { continue };
+            let i = to as usize;
+            (self.nodes[k as usize], self.indoor[k as usize], self.covered[k as usize], self.building[k as usize]) = (self.nodes[i], self.indoor[i], self.covered[i], self.building[i]);
+            self.add_edge_cost(k, to, Vec::new(), 0.0);
+        }
+        self.grid.take();
     }
 
     /// Edge whose cost is the length of the polyline through `via`.
