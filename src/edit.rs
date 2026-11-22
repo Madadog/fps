@@ -96,7 +96,10 @@ const STROKES: usize = 40;
 /// A piece is squared up to turns of this (radians) and to a grid of this
 /// (m), with [`SpawnSettings::snap`] on.
 const TURN: f32 = std::f32::consts::FRAC_PI_4;
-const GRID: f32 = 0.5;
+pub(crate) const GRID: f32 = 0.5;
+/// A piece is dragged at least this far (m) across or up for that to be
+/// how wide or how high it is.
+const DRAGGED: f32 = 0.3;
 
 /// A square's part of one of the world's meshes, taken out of it to be
 /// reshaped: what it draws, the entity drawing it, from where to where it
@@ -249,16 +252,42 @@ struct Draw<'a, 'w, 's, 'qw, 'qs> {
 /// Where a piece of the world would go, put up now as the options say:
 /// against what the crosshair's on (standing on a floor, off a wall by its
 /// own depth, in mid-air if nothing's in reach), square to the view; or why
-/// it can't (the player, or something that moves, is in the way).
-pub fn plan(kind: Addition, s: &SpawnSettings, world: &mut CollisionWorld, player: &Player) -> Result<Plan, &'static str> {
-    let (point, normal) = crate::spawn::aim(world, player);
-    let yaw = if s.snap { (player.yaw / TURN).round() * TURN } else { player.yaw };
+/// it can't (the player, or something that moves, is in the way). Dragged
+/// (`from`: the sight when the button went down), it's against what the
+/// crosshair was on then, square to the view then, and as wide as it's
+/// been dragged across since, and as high as it's been dragged up (on the
+/// upright plane through where it began, across the view).
+pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world: &mut CollisionWorld, player: &Player) -> Result<Plan, &'static str> {
+    let (point, normal) = crate::spawn::aim_along(world, from.unwrap_or(player.sight()));
+    let turned = from.map_or(player.yaw, |(_, dir)| (-dir.x).atan2(-dir.z));
+    let yaw = if s.snap { (turned / TURN).round() * TURN } else { turned };
+    let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
     let mut plan = Plan { kind, mat: s.mat, size: s.span, thick: s.thick, base: Vec3::ZERO, yaw };
+    // How far it's been dragged: across, and up.
+    let (across, out) = (plan.rot() * Vec3::X, plan.rot() * Vec3::Z);
+    let pulled = from.and_then(|_| {
+        let (eye, dir) = player.sight();
+        let reach = (point - eye).dot(out) / dir.dot(out);
+        (reach.is_finite() && reach > 0.0 && reach < 4.0 * crate::spawn::REACH).then(|| eye + dir * reach - point)
+    });
+    let wide = pulled.map(|off| off.dot(across)).filter(|w| w.abs() >= DRAGGED).map(|w| step(w).abs().max(0.25).copysign(w));
+    if let Some(wide) = wide {
+        plan.size.x = wide.abs();
+    }
+    if let Some(high) = pulled.map(|off| off.y).filter(|h| *h >= DRAGGED && kind.has_height()) {
+        plan.size.y = step(high).max(0.25);
+    }
     let (half, rot) = (plan.half(), plan.rot());
     let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
     let mut middle = point + normal * reach + Vec3::Y * s.lift;
-    if s.snap {
-        (middle.x, middle.z) = ((middle.x / GRID).round() * GRID, (middle.z / GRID).round() * GRID);
+    match wide {
+        // (From where it began, that far across: its ends on the grid.)
+        Some(wide) => {
+            let end = middle - across * across.dot(normal) * reach;
+            middle = Vec3::new(step(end.x), end.y, step(end.z)) + across * (wide * 0.5);
+        }
+        None if s.snap => (middle.x, middle.z) = (step(middle.x), step(middle.z)),
+        None => {}
     }
     plan.base = middle - Vec3::Y * half.y;
     let obb = Obb { pos: middle, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
@@ -825,7 +854,8 @@ fn tools(
 ) {
     match settings.request.filter(|k| k.edits()) {
         Some(Spawnable::Addition(kind)) => {
-            settings.note = match plan(kind, settings, world, player) {
+            let from = settings.dragged.take();
+            settings.note = match plan(kind, settings, from, world, player) {
                 Ok(plan) => {
                     let root = put_up(edits, plan, world, assets, draw.commands, draw.meshes);
                     if let Level::Procedural(w) = &mut current.level {
@@ -951,8 +981,8 @@ pub(crate) fn solidify(mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorl
 
 /// What the tool picked would do, shown: a brush's ring on the ground
 /// where the crosshair is (while it can be used), a cut's ball; a piece's
-/// box where it would go, while the menu's open (a cross, if it can't go
-/// there); the piece "Erase" would take down.
+/// box where it would go, while the menu's open or it's being dragged to
+/// size (a cross, if it can't go there); the piece "Erase" would take down.
 pub(crate) fn show(
     mut gizmos: Gizmos,
     (game, player_settings, possession): (Res<GameState>, Res<PlayerSettings>, Res<Possession>),
@@ -967,7 +997,7 @@ pub(crate) fn show(
     let aiming = game.spawn_menu || (game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none());
     let (good, bad) = (Color::srgb(0.35, 1.0, 0.45), Color::srgb(1.0, 0.35, 0.3));
     match settings.chosen {
-        Spawnable::Addition(kind) if game.spawn_menu => match plan(kind, &settings, &mut world, &player) {
+        Spawnable::Addition(kind) if game.spawn_menu || settings.pressed.is_some() => match plan(kind, &settings, settings.pressed, &mut world, &player) {
             Ok(plan) => {
                 gizmos.cube(Transform { translation: plan.middle(), rotation: plan.rot(), scale: plan.half() * 2.0 }, good);
             }
@@ -1430,6 +1460,49 @@ mod tests {
             site.w.resource_mut::<Player>().pitch = 1.2;
             assert_eq!(site.ask(Spawnable::Cut).as_deref(), Some("Nothing there"), "{name}");
         }
+    }
+
+    #[test]
+    fn a_piece_dragged_out_is_as_wide_and_as_high_as_its_dragged() {
+        let (_, settings) = &grounds()[1];
+        let mut site = site(settings);
+        let at = site.aim();
+        let (eye, dir) = site.w.resource::<Player>().sight();
+        let across = dir.cross(Vec3::Y).normalize();
+        // The button down where the crosshair is; let go with it 3 m to
+        // the right of there and 2 m up.
+        let drag = |site: &mut Site, piece: Addition, to: Vec3| {
+            let mut s = site.w.resource_mut::<SpawnSettings>();
+            (s.span, s.thick, s.mat, s.dragged) = (Vec3::new(4.0, 3.0, 4.0), 0.4, Mat::Brick, Some((eye, dir)));
+            let mut player = site.w.resource_mut::<Player>();
+            let way = (to - eye).normalize();
+            player.place(eye, way);
+            player.pitch = way.y.asin();
+            assert!(player.sight().1.dot(way) > 0.9999);
+            assert_eq!(site.ask(Spawnable::Addition(piece)), None);
+            let plan = site.w.resource::<Edits>().pieces.last().unwrap().plan;
+            // (Out of the way of the next.)
+            site.take_back();
+            assert!(site.w.resource::<Edits>().pieces.is_empty());
+            plan
+        };
+        let wall = drag(&mut site, Addition::Wall, at + across * 3.0 + Vec3::Y * 2.0);
+        assert!((wall.size.x - 3.0).abs() < 0.03 && (wall.size.y - 2.0).abs() < 0.03, "{:?}", wall.size);
+        // From where it began to where it was let go, square to the view
+        // as it began.
+        assert!(wall.middle().distance(at + across * 1.5 + Vec3::Y * 1.0) < 0.05 && (wall.rot() * Vec3::X).dot(across) > 0.999, "{wall:?}");
+        // The other way, and not up: as high as the options have it. A
+        // floor has no height to drag.
+        let wall = drag(&mut site, Addition::Wall, at - across * 2.0);
+        assert!((wall.size.x - 2.0).abs() < 0.03 && wall.size.y == 3.0 && wall.middle().distance(at - across * 1.0 + Vec3::Y * 1.5) < 0.05, "{wall:?}");
+        let floor = drag(&mut site, Addition::Floor, at + across * 5.0 + Vec3::Y * 2.0);
+        assert!((floor.size.x - 5.0).abs() < 0.03 && floor.size.y == 3.0 && floor.size.z == 4.0, "{floor:?}");
+        // On the grid: its ends on the half metres, as many across.
+        site.w.resource_mut::<SpawnSettings>().snap = true;
+        let wall = drag(&mut site, Addition::Wall, at + across * 3.2 + Vec3::Y * 2.2);
+        let ends = [wall.middle() - wall.rot() * Vec3::X * (wall.size.x * 0.5), wall.middle() + wall.rot() * Vec3::X * (wall.size.x * 0.5)];
+        let on_grid = |v: f32| ((v / GRID).round() * GRID - v).abs() < 1e-3;
+        assert!(on_grid(wall.size.x) && wall.size.y == 2.0 && on_grid(ends[0].x) && on_grid(ends[0].z), "{wall:?} {ends:?}");
     }
 
     #[test]

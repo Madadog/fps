@@ -715,6 +715,9 @@ const SPAWN_ROWS: usize = 3;
 const TILE: f32 = 70.0;
 const PICTURE: f32 = 48.0;
 const SPAWN_OPTIONS: f32 = 150.0;
+/// What "drag to size" does, for the tools that have it.
+const DRAG_TO_SIZE: &str = "Hold right click and drag: it goes from where the button went down to where it's let go, across for how wide (w) and up for how \
+                            high (h); the rest as the sliders have it. A click without dragging is as the sliders have it";
 
 /// The stuffs to pick from, for a shape or something built of them.
 fn made_of(ui: &mut egui::Ui, s: &mut SpawnSettings) {
@@ -937,12 +940,30 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                             ui.add(egui::Slider::new(&mut s.thick, 0.05..=3.0).text("thick").fixed_decimals(2).logarithmic(true));
                         }
                         ui.add(egui::Slider::new(&mut s.lift, -4.0..=30.0).text("lift").fixed_decimals(1)).on_hover_text("How far above where the crosshair points (below, under zero)");
-                        ui.checkbox(&mut s.snap, "square").on_hover_text("Turned to the nearest eighth of a turn, on a grid of half metres: so pieces line up");
+                    });
+                });
+                row(ui, "", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut s.snap, "grid align").on_hover_text("Turned to the nearest eighth of a turn, on a grid of half metres: so pieces line up");
+                        ui.checkbox(&mut s.drag, "drag to size").on_hover_text(DRAG_TO_SIZE);
                     });
                 });
             }
             Spawnable::Erase => note = Some("Right click a piece you've put up to take it down (Z puts it back)."),
             Spawnable::Fit(tool) => {
+                if tool != crate::rooms::Fit::Remove {
+                    row(ui, "Placed", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut s.snap, "grid align").on_hover_text(
+                                "On a grid of half metres, in the building's own frame (a new building is square to the world's): rooms' corners and \
+                                 heights, walls across them; doorways' and windows' edges, to the quarter metre",
+                            );
+                            if kind.drags() {
+                                ui.checkbox(&mut s.drag, "drag to size").on_hover_text(DRAG_TO_SIZE);
+                            }
+                        });
+                    });
+                }
                 if tool == crate::rooms::Fit::Room {
                     use crate::procedural::additions::{MATS, mat_name};
                     row(ui, "Size", |ui| {
@@ -962,7 +983,8 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                     });
                     note = Some(
                         "Pick it, close the menu, and right click: an outside wall, for a room against it (as high as the one it's built \
-                         onto); a roof, for a room on top; open ground, for a room on its own, of the walls picked. Z takes it back.",
+                         onto); a roof, for a room on top; open ground, for a room on its own, of the walls picked. Or hold the button and \
+                         drag: across for how wide (w), up for how high (h). Z takes it back.",
                     );
                 } else {
                     note = Some("Pick it, close the menu, and right click where the crosshair shows what it would do. Z takes it back.");

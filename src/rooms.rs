@@ -16,6 +16,13 @@
 //! floor, a ceiling or a roof) takes the room away. What a tool would do
 //! is drawn as it's aimed ([`show`]).
 //!
+//! A room, a doorway or a window can be dragged to size (the options'
+//! "drag to size": the button held from one end of it to the other,
+//! across for how wide and up for how high; a room's as far away as the
+//! options have it); and with "grid align" what's put up is on a grid of
+//! half metres in its building's own frame, a building begun square to
+//! the world ([`aimed`]).
+//!
 //! A change is made to the building's rooms and links, and the building
 //! is built again from them ([`rebuild`]): its meshes and its lightmap
 //! take the old ones' place, its solid triangles and its glass the old
@@ -32,7 +39,7 @@ use bevy::prelude::*;
 use crate::collision::CollisionWorld;
 use crate::edit::Edits;
 use crate::player::Player;
-use crate::procedural::building::{Building, Built, DOOR, Finish, Look, OUTSIDE, On, Spot, WINDOW, Way};
+use crate::procedural::building::{Building, Built, DOOR, Finish, Look, Lot, OUTSIDE, On, Pull, Spot, WINDOW, Way};
 use crate::procedural::mesh::{Walls, srgb};
 use crate::procedural::{self, Mat};
 use crate::spawn::{REACH, SpawnSettings, Spawnable, Undo};
@@ -46,6 +53,11 @@ pub const TAG: u32 = 1 << 30;
 /// from afar once it's this much further off than that.
 const NEAR: f32 = 70.0;
 const SLACK: f32 = 12.0;
+
+/// How near the camera a building's drawn in full (m), where it isn't
+/// [`NEAR`]: the scripted runs' `near` (0: every one as from afar).
+#[derive(Resource)]
+pub struct Near(pub f32);
 
 /// Part of a building as it's drawn: one of its meshes in full, or one of
 /// those seen from afar.
@@ -104,11 +116,12 @@ pub fn stand(world: &mut procedural::World, collision: &mut CollisionWorld, comm
 
 /// Each building shown in full while the camera's near it, and as its
 /// outside alone from further off.
-pub fn detail(camera: Query<&GlobalTransform, With<MainCamera>>, standing: Option<ResMut<Standing>>, mut shown: Query<&mut Visibility, With<Part>>) {
+pub fn detail(camera: Query<&GlobalTransform, With<MainCamera>>, standing: Option<ResMut<Standing>>, reach: Option<Res<Near>>, mut shown: Query<&mut Visibility, With<Part>>) {
     let (Some(mut standing), Ok(eye)) = (standing, camera.single().map(|t| t.translation())) else { return };
+    let reach = reach.map_or(NEAR, |r| r.0);
     for stood in standing.bypass_change_detection().0.iter_mut() {
         let off = (eye - eye.clamp(stood.bounds.0, stood.bounds.1)).length();
-        let near = off < if stood.near { NEAR + SLACK } else { NEAR };
+        let near = reach > 0.0 && off < if stood.near { reach + SLACK } else { reach };
         if near == stood.near {
             continue;
         }
@@ -160,23 +173,34 @@ impl Fit {
 /// What a tool would do where it's aimed.
 #[derive(Clone, Debug, PartialEq)]
 enum Deed {
-    /// A building begun: a room at this point of the ground, its front
-    /// across `right` and the rest of it `away`.
-    Begin { at: Vec3, right: Vec2, away: Vec2 },
+    /// A building begun: a room at this point of the ground (the middle
+    /// of its front), its front across `right` and the rest of it `away`,
+    /// so big.
+    Begin { at: Vec3, right: Vec2, away: Vec2, size: Vec3 },
     /// A room put up against building `k`'s wall, or on its roof.
-    Room { k: usize, spot: Spot },
+    Room { k: usize, lot: Lot },
     /// A wall across a room, through `at` along `along` (in the building's
     /// frame); or put back between two rooms.
     Split { k: usize, room: u32, at: Vec2, along: Vec2 },
     Close { k: usize, room: u32, to: u32 },
-    /// A doorway or a window in the wall between `room` and `to`.
-    Opening { k: usize, spot: Spot, to: u32, way: Way },
+    /// A doorway or a window in the wall between `spot`'s room and `to`,
+    /// its middle at `at` (in the building's frame).
+    Opening { k: usize, spot: Spot, to: u32, at: Vec2, way: Way },
     /// A doorway or a window filled in (which of the building's links), a
     /// wall taken down, a room taken away.
     Fill { k: usize, spot: Spot, to: u32, link: usize },
     Open { k: usize, spot: Spot, to: u32 },
     Remove { k: usize, room: u32 },
 }
+
+/// A tool's dragged at least this far (m) along or up for that to be
+/// what it sizes: less, and it's a click, sized as the options have it.
+const DRAGGED: f32 = 0.3;
+/// With the options' grid on: rooms' corners are on a grid of this (m),
+/// in their building's own frame (a building begun is square to the
+/// world's), and their heights whole steps of it; the edges of doorways
+/// and windows, on one of half that.
+const GRID: f32 = crate::edit::GRID;
 
 /// What a room put up on its own looks like: walls of `mat`, plastered
 /// inside, boards underfoot.
@@ -206,12 +230,29 @@ fn building_of(world: &CollisionWorld, standing: &Standing, tri: u32) -> Option<
     world.tag(tri).and_then(|t| t.checked_sub(TAG)).map(|k| k as usize).filter(|k| *k < standing.0.len())
 }
 
-/// What `tool` would do where the crosshair points; or why it can't.
-fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: &[Building], player: &Player) -> Result<Deed, &'static str> {
-    let (eye, dir) = player.sight();
+/// What `tool` would do where `sight` points (from where, which way); or
+/// why it can't. Dragged (`to`: the sight now, `sight` being the one when
+/// the button went down), what it puts up is as wide as it's been dragged
+/// along, and as high as it's been dragged up, on the upright plane through
+/// where it began: the wall pointed at, or one across the view.
+fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: &[Building], s: &SpawnSettings, sight: (Vec3, Vec3), to: Option<(Vec3, Vec3)>) -> Result<Deed, &'static str> {
+    let (eye, dir) = sight;
     let Some((t, normal, tri)) = world.raycast_static_tri(eye, eye + dir * REACH) else { return Err("Nothing there") };
     let (point, normal) = (eye + dir * (REACH * t), if normal.dot(dir) > 0.0 { -normal } else { normal });
     let level = |v: Vec3| Vec2::new(v.x, v.z).normalize_or(Vec2::Y);
+    let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
+    // How far it's been dragged from there, along `along` and up, on the
+    // upright plane through there that `out` is square to: each, if it's
+    // far enough to count.
+    let pulled = |along: Vec3, out: Vec3| -> (Option<f32>, Option<f32>) {
+        let Some((from, way)) = to else { return (None, None) };
+        let reach = (point - from).dot(out) / way.dot(out);
+        if !reach.is_finite() || reach <= 0.0 || reach > 4.0 * REACH {
+            return (None, None);
+        }
+        let off = from + way * reach - point;
+        (Some(off.dot(along)).filter(|d| d.abs() >= DRAGGED), Some(off.y).filter(|d| d.abs() >= DRAGGED))
+    };
     // (The ground inside a building is its floor, where the building has
     // none of its own, or one lying on it.)
     let floor_of = || {
@@ -223,33 +264,97 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
         // Not a building: open ground, to begin one on.
         return match tool {
             Fit::Room if normal.y > 0.7 => {
-                let away = level(dir);
-                Ok(Deed::Begin { at: point, right: Vec2::new(-away.y, away.x), away })
+                // (On the grid, square to the world.)
+                let away = match level(dir) {
+                    v if !s.snap => v,
+                    v if v.x.abs() > v.y.abs() => Vec2::new(v.x.signum(), 0.0),
+                    v => Vec2::new(0.0, v.y.signum()),
+                };
+                let right = Vec2::new(-away.y, away.x);
+                let (across, back) = (Vec3::new(right.x, 0.0, right.y), Vec3::new(-away.x, 0.0, -away.y));
+                let (along, up) = pulled(across, back);
+                let mut size = room_size(s);
+                // Its front: from where it began as far as it's dragged; or
+                // about there.
+                let wide = match along {
+                    Some(far) => step(far).abs().clamp(1.5, 40.0).copysign(far),
+                    None => step(size.x).max(1.5),
+                };
+                let corner = if along.is_some() { point } else { point - across * (wide * 0.5) };
+                let corner = Vec3::new(step(corner.x), corner.y, step(corner.z));
+                size.x = wide.abs();
+                if let Some(up) = up.filter(|up| *up > 0.0) {
+                    size.y = step(up).clamp(2.2, 12.0);
+                }
+                if s.snap {
+                    size.z = step(size.z).max(1.5);
+                }
+                Ok(Deed::Begin { at: corner + across * (wide * 0.5), right, away, size })
             }
             Fit::Room => Err("Point at the ground, an outside wall or a roof"),
             _ => Err("Point at a building"),
         };
     };
     let b = &buildings[k];
-    let wall = |spot: &Spot| if let On::Wall { to, .. } = spot.on { Some(to) } else { None };
+    let size = room_size(s);
+    let grid = s.snap.then_some(GRID);
     match tool {
-        Fit::Room => match spot.on {
-            On::Wall { to: OUTSIDE, .. } | On::Roof => Ok(Deed::Room { k, spot }),
-            _ => Err("Point at an outside wall, a roof, or open ground"),
-        },
+        Fit::Room => {
+            let pull = match spot.on {
+                On::Wall { side, to: OUTSIDE } => {
+                    let (_, along, out, _) = b.side(spot.room as usize, side as usize);
+                    let (far, up) = pulled(b.dir(along), b.dir(out));
+                    Pull { along: far, top: up.map(|up| spot.y + up), ways: (along, out) }
+                }
+                On::Roof => {
+                    // Across the view and away, as the building's frame has
+                    // them.
+                    let frame = |v: Vec3| Vec2::new(v.x * b.d.x + v.z * b.d.y, v.x * b.n.x + v.z * b.n.y);
+                    let ways = Building::square(frame(Vec3::new(-dir.z, 0.0, dir.x)), frame(dir));
+                    let (far, up) = pulled(b.dir(ways.0), -b.dir(ways.1));
+                    Pull { along: far, top: up.map(|up| spot.y + up), ways }
+                }
+                _ => return Err("Point at an outside wall, a roof, or open ground"),
+            };
+            b.lot(&spot, size, Some(pull), grid).map(|lot| Deed::Room { k, lot }).ok_or("Point at an outside wall, a roof, or open ground")
+        }
         Fit::Wall => match spot.on {
             On::Floor | On::Ceiling => match b.open_to(spot.room, spot.at, spot.y, 0.6) {
                 Some(to) => Ok(Deed::Close { k, room: spot.room, to }),
                 None => {
                     // Across the view, as the building's frame has it.
                     let across = Vec3::new(-dir.z, 0.0, dir.x);
-                    Ok(Deed::Split { k, room: spot.room, at: spot.at, along: Vec2::new(across.x * b.d.x + across.z * b.d.y, across.x * b.n.x + across.z * b.n.y) })
+                    Ok(Deed::Split { k, room: spot.room, at: Vec2::new(step(spot.at.x), step(spot.at.y)), along: Vec2::new(across.x * b.d.x + across.z * b.d.y, across.x * b.n.x + across.z * b.n.y) })
                 }
             },
             _ => Err("Point at the floor of the room to wall across"),
         },
-        Fit::Doorway => wall(&spot).map(|to| Deed::Opening { k, spot, to, way: Way::Door { w: DOOR.0, h: DOOR.1 } }).ok_or("Point at a wall"),
-        Fit::Window => wall(&spot).map(|to| Deed::Opening { k, spot, to, way: Way::Window { w: WINDOW.0, sill: WINDOW.1, head: WINDOW.2, glass: true } }).ok_or("Point at a wall"),
+        Fit::Doorway | Fit::Window => {
+            let On::Wall { side, to } = spot.on else { return Err("Point at a wall") };
+            let (a, along, out, _) = b.side(spot.room as usize, side as usize);
+            let (far, up) = pulled(b.dir(along), b.dir(out));
+            // Where on the wall: along it, and over the room's floor.
+            let (at, y) = ((spot.at - a).dot(along), spot.y - b.rooms[spot.room as usize].y.0);
+            let snap = |t: f32| if s.snap { Building::squared(a, along, t, GRID * 0.5) } else { t };
+            let raised = |y: f32| if s.snap { (y / (GRID * 0.5)).round() * (GRID * 0.5) } else { y };
+            let usual = if tool == Fit::Doorway { DOOR.0 } else { WINDOW.0 };
+            let (from, till) = match far {
+                Some(far) => (snap(at).min(snap(at + far)), snap(at).max(snap(at + far))),
+                None => (snap(at - usual * 0.5), snap(at - usual * 0.5) + usual),
+            };
+            let (from, till) = if till - from < 0.4 { ((from + till) * 0.5 - 0.2, (from + till) * 0.5 + 0.2) } else { (from, till) };
+            // (A doorway's from the floor up to the higher end of what's
+            // dragged; a window's from the lower end to the higher.)
+            let (low, top) = up.map_or((None, None), |up| (Some(raised(y.min(y + up)).max(0.0)), Some(raised(y.max(y + up)))));
+            let way = match tool {
+                Fit::Doorway => Way::Door { w: till - from, h: top.filter(|top| *top >= 1.0).unwrap_or(DOOR.1) },
+                _ => match (low, top) {
+                    (Some(sill), Some(head)) if head - sill >= 0.3 => Way::Window { w: till - from, sill, head, glass: true },
+                    _ => Way::Window { w: till - from, sill: WINDOW.1, head: WINDOW.2, glass: true },
+                },
+            };
+            Ok(Deed::Opening { k, spot, to, at: a + along * ((from + till) * 0.5), way })
+        }
         Fit::Remove => match spot.on {
             On::Wall { to, .. } => Ok(match b.opening_at(spot.room, to, spot.at) {
                 Some(link) => Deed::Fill { k, spot, to, link },
@@ -261,17 +366,17 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
 }
 
 /// `deed` done to `building` (the one it's of); or why it can't be.
-fn done(deed: &Deed, building: &mut Building, s: &SpawnSettings) -> Result<(), &'static str> {
-    match *deed {
+fn done(deed: &Deed, building: &mut Building) -> Result<(), &'static str> {
+    match deed {
         Deed::Begin { .. } => Ok(()),
-        Deed::Room { spot, .. } => building.add_room(&spot, room_size(s)).map(|_| ()),
-        Deed::Split { room, at, along, .. } => building.split(room, at, along).map(|_| ()),
-        Deed::Close { room, to, .. } => building.close_wall(room, to).then_some(()).ok_or("There's a wall there already"),
-        Deed::Opening { spot, to, way, .. } => building.add_opening(spot.room, to, spot.at, way),
-        Deed::Fill { spot, to, .. } => building.fill(spot.room, to, spot.at).then_some(()).ok_or("Nothing there to fill in"),
-        Deed::Open { spot, to, .. } => building.open_wall(spot.room, to, spot.at),
+        Deed::Room { lot, .. } => building.add_lot(lot).map(|_| ()),
+        Deed::Split { room, at, along, .. } => building.split(*room, *at, *along).map(|_| ()),
+        Deed::Close { room, to, .. } => building.close_wall(*room, *to).then_some(()).ok_or("There's a wall there already"),
+        Deed::Opening { spot, to, at, way, .. } => building.add_opening(spot.room, *to, *at, *way),
+        Deed::Fill { spot, to, .. } => building.fill(spot.room, *to, spot.at).then_some(()).ok_or("Nothing there to fill in"),
+        Deed::Open { spot, to, .. } => building.open_wall(spot.room, *to, spot.at),
         Deed::Remove { room, .. } => {
-            building.remove_room(room);
+            building.remove_room(*room);
             Ok(())
         }
     }
@@ -416,10 +521,13 @@ pub(crate) fn work(
     }
     let Some(Spawnable::Fit(tool)) = settings.request else { return };
     settings.request = None;
+    // (Dragged out: from where the button went down to where it's aimed
+    // now.)
+    let (began, now) = (settings.dragged.take(), player.sight());
     if !game.playing() {
         return;
     }
-    let deed = match aimed(tool, world, standing, &w.buildings, &player) {
+    let deed = match aimed(tool, world, standing, &w.buildings, settings, began.unwrap_or(now), began.map(|_| now)) {
         Ok(deed) => deed,
         Err(why) => {
             settings.note = Some((why.to_string(), 2.0));
@@ -427,9 +535,8 @@ pub(crate) fn work(
         }
     };
     let (k, was) = match deed {
-        Deed::Begin { at, right, away } => {
+        Deed::Begin { at, right, away, size } => {
             // A building of one room, where there was none.
-            let size = room_size(settings);
             w.buildings.push(Building::lone(at, right, away, size, plain(settings.mat)));
             w.built.push(Built::default());
             standing.0.push(Stood { bounds: (Vec3::ZERO, Vec3::ZERO), full: Vec::new(), far: Vec::new(), near: true, lightmap: None, solid: Vec::new(), panes: 0..0, lamps: 0..0 });
@@ -438,7 +545,7 @@ pub(crate) fn work(
         }
         Deed::Room { k, .. } | Deed::Split { k, .. } | Deed::Close { k, .. } | Deed::Opening { k, .. } | Deed::Fill { k, .. } | Deed::Open { k, .. } | Deed::Remove { k, .. } => {
             let was = w.buildings[k].clone();
-            if let Err(why) = done(&deed, &mut w.buildings[k], settings) {
+            if let Err(why) = done(&deed, &mut w.buildings[k]) {
                 settings.note = Some((why.to_string(), 2.0));
                 return;
             }
@@ -459,7 +566,9 @@ pub(crate) fn show(mut gizmos: Gizmos, game: Res<GameState>, settings: Res<Spawn
         return;
     }
     let (good, bad) = (Color::srgb(0.35, 1.0, 0.45), Color::srgb(1.0, 0.35, 0.3));
-    let Ok(deed) = aimed(tool, &mut world, &standing, &w.buildings, &player) else {
+    // (Dragging: from where the button went down.)
+    let now = player.sight();
+    let Ok(deed) = aimed(tool, &mut world, &standing, &w.buildings, &settings, settings.pressed.unwrap_or(now), settings.pressed.map(|_| now)) else {
         let (point, _) = crate::spawn::aim(&mut world, &player);
         gizmos.cross(Isometry3d::from_translation(point), 0.3, bad);
         return;
@@ -473,16 +582,14 @@ pub(crate) fn show(mut gizmos: Gizmos, game: Res<GameState>, settings: Res<Spawn
             gizmos.line(*a, *a + Vec3::Y * high, colour);
         }
     };
-    let size = room_size(&settings);
     match deed {
-        Deed::Begin { at, right, away } => {
+        Deed::Begin { at, right, away, size } => {
             let p = |x: f32, z: f32| at + Vec3::new(right.x, 0.0, right.y) * x + Vec3::new(away.x, 0.0, away.y) * z;
             cage(&[p(-size.x * 0.5, 0.0), p(size.x * 0.5, 0.0), p(size.x * 0.5, size.z), p(-size.x * 0.5, size.z)], size.y, good);
         }
-        Deed::Room { k, spot } => {
-            if let Some((floor, high)) = w.buildings[k].room_to_be(&spot, size) {
-                cage(&floor, high, good);
-            }
+        Deed::Room { k, lot } => {
+            let floor: Vec<Vec3> = lot.outline.iter().map(|q| w.buildings[k].p(*q, lot.y.0)).collect();
+            cage(&floor, lot.y.1 - lot.y.0, good);
         }
         Deed::Split { k, room, at, along } => {
             // The line it would stand on, as far as the room reaches, and
@@ -501,7 +608,7 @@ pub(crate) fn show(mut gizmos: Gizmos, game: Res<GameState>, settings: Res<Spawn
             let floor: Vec<Vec3> = r.outline.iter().map(|q| b.p(*q, r.y.0)).collect();
             cage(&floor, r.y.1 - r.y.0, if matches!(deed, Deed::Close { .. }) { good } else { bad });
         }
-        Deed::Opening { k, spot, way, .. } => {
+        Deed::Opening { k, spot, at, way, .. } => {
             let On::Wall { side, .. } = spot.on else { return };
             let b = &w.buildings[k];
             let (from, to) = b.wall(spot.room, side);
@@ -512,7 +619,7 @@ pub(crate) fn show(mut gizmos: Gizmos, game: Res<GameState>, settings: Res<Spawn
                 _ => return,
             };
             let floor = b.rooms[spot.room as usize].y.0 + b.base;
-            let mid = b.p(spot.at, 0.0);
+            let mid = b.p(at, 0.0);
             let at = |x: f32, y: f32| Vec3::new(mid.x, floor + y, mid.z) + along * x;
             gizmos.linestrip([at(-wide * 0.5, low), at(wide * 0.5, low), at(wide * 0.5, high), at(-wide * 0.5, high), at(-wide * 0.5, low)], good);
         }
@@ -611,6 +718,14 @@ mod tests {
             (s.chosen, s.request, s.note) = (Spawnable::Fit(tool), Some(Spawnable::Fit(tool)), None);
             self.w.run_system(self.work).unwrap();
             self.w.resource::<SpawnSettings>().note.clone().map(|n| n.0)
+        }
+
+        /// `tool` dragged: the button down with the player at `eye`
+        /// looking at `from`, and let go looking at `to`. What the menu
+        /// says about it afterwards.
+        fn drag(&mut self, eye: Vec3, from: Vec3, to: Vec3, tool: Fit) -> Option<String> {
+            self.w.resource_mut::<SpawnSettings>().dragged = Some((eye, (from - eye).normalize()));
+            self.aim(eye, to, tool)
         }
 
         /// Z: the last thing done taken back.
@@ -770,6 +885,106 @@ mod tests {
         assert!(site.clear(middle + Vec3::Y, middle + Vec3::Y * (size.y + 1.0)) && site.w.resource::<Standing>().0[k].full.is_empty());
         // Where there's nothing to do it to, it says so.
         assert!(site.aim(eye, ground, Fit::Doorway).is_some() && site.aim(eye, eye + Vec3::Y * 10.0, Fit::Room).is_some());
+    }
+
+    #[test]
+    fn rooms_doorways_and_windows_are_dragged_to_size() {
+        let mut site = site();
+        let k = site.world().buildings.len();
+        // On open ground: from where the button went down, 5 m across the
+        // view and 3.5 m up; as far away as the options have it.
+        let (eye, ground) = (Vec3::new(-40.0, 4.0, -40.0), Vec3::new(-33.0, 0.0, -33.0));
+        let across = (ground - eye).cross(Vec3::Y).normalize();
+        assert_eq!(site.drag(eye, ground, ground + across * 5.0 + Vec3::Y * 3.5, Fit::Room), None);
+        let b = site.world().buildings[k].clone();
+        let deep = site.w.resource::<SpawnSettings>().span.z;
+        assert_eq!(b.rooms.len(), 1);
+        let reach = |outline: &[Vec2]| outline.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let (lo, hi) = reach(&b.rooms[0].outline);
+        assert!(lo.abs().max_element() < 1e-3 && (hi - Vec2::new(5.0, deep)).abs().max_element() < 0.02 && (b.rooms[0].y.1 - 3.5).abs() < 0.02, "{:?}", b.rooms[0]);
+        // (One end of its front where the button went down, the other where
+        // it was let go.)
+        let ends = [b.p(Vec2::ZERO, 0.0), b.p(Vec2::new(5.0, 0.0), 0.0)];
+        assert!(ends.iter().any(|p| p.distance(ground) < 0.05) && ends.iter().any(|p| p.distance(ground + across * 5.0) < 0.05), "{ends:?}");
+        // A window dragged out on its back wall, from outside: from corner
+        // to corner. And a doorway beside it: from the floor up to as high
+        // as it's dragged.
+        let (out, on_wall) = (Vec3::new(b.n.x, 0.0, b.n.y), |x: f32, y: f32| b.p(Vec2::new(x, deep), y));
+        let eye = on_wall(2.5, 1.5) + out * 6.0;
+        assert_eq!(site.drag(eye, on_wall(0.8, 1.0), on_wall(2.4, 2.25), Fit::Window), None);
+        assert_eq!(site.drag(eye, on_wall(3.0, 0.4), on_wall(4.5, 2.6), Fit::Doorway), None);
+        let links = site.world().buildings[k].links.clone();
+        let window = links.iter().find_map(|l| if let Way::Window { w, sill, head, .. } = l.way { Some((l.at.x, w, sill, head)) } else { None }).expect("a window");
+        assert!((Vec4::from(window) - Vec4::new(1.6, 1.6, 1.0, 2.25)).abs().max_element() < 0.03, "{window:?}");
+        let door = links.iter().filter(|l| l.at.y > 1.0).find_map(|l| if let Way::Door { w, h } = l.way { Some((l.at.x, w, h)) } else { None }).expect("a doorway");
+        assert!((Vec3::from(door) - Vec3::new(3.75, 1.5, 2.6)).abs().max_element() < 0.03, "{door:?}");
+        // Through each, as far as it goes and no further.
+        let through = |site: &mut Site, x: f32, y: f32| site.clear(on_wall(x, y) + out * 2.0, on_wall(x, y) - out * 1.0);
+        assert!(through(&mut site, 1.6, 1.6) && !through(&mut site, 1.6, 0.8) && !through(&mut site, 2.6, 1.6));
+        assert!(through(&mut site, 3.75, 2.4) && through(&mut site, 3.1, 0.3) && !through(&mut site, 3.75, 2.8));
+        // A room against its side wall, dragged along it and up: that long,
+        // that high, from the floor.
+        let (side, side_out) = (|z: f32, y: f32| b.p(Vec2::new(5.0, z), y), Vec3::new(b.d.x, 0.0, b.d.y));
+        let eye = side(2.0, 1.5) + side_out * 8.0;
+        assert_eq!(site.drag(eye, side(0.5, 0.6), side(3.5, 2.8), Fit::Room), None);
+        let room = site.world().buildings[k].rooms.last().unwrap().clone();
+        let (lo, hi) = reach(&room.outline);
+        assert!((lo - Vec2::new(5.0, 0.5)).abs().max_element() < 0.03 && (hi - Vec2::new(5.0 + deep, 3.5)).abs().max_element() < 0.03 && (room.y.0, (room.y.1 - 2.8).abs() < 0.03) == (0.0, true), "{room:?}");
+        // On its roof: a room of its own, from where the button went down.
+        let eye = b.p(Vec2::new(2.5, -6.0), 9.0);
+        let (from, facing) = (b.p(Vec2::new(1.0, 1.0), 3.5), Vec3::new(b.n.x, 0.0, b.n.y));
+        let across = facing.cross(Vec3::Y);
+        assert_eq!(site.drag(eye, from, from + across * 2.5 + Vec3::Y * 2.6, Fit::Room), None);
+        let room = site.world().buildings[k].rooms.last().unwrap().clone();
+        let (lo, hi) = reach(&room.outline);
+        assert!(((hi - lo) - Vec2::new(2.5, deep)).abs().max_element() < 0.03 && (lo.y - 1.0).abs() < 0.03 && (lo.x - 1.0).abs().min((hi.x - 1.0).abs()) < 0.03, "{room:?}");
+        assert!((room.y.0 - 3.5).abs() < 0.03 && (room.y.1 - 6.1).abs() < 0.03, "{:?}", room.y);
+        // Hardly dragged at all, it's a click: as the options have it.
+        let eye = Vec3::new(-25.0, 4.0, -40.0);
+        let ground = eye + Vec3::new(7.0, -4.0, 7.0);
+        assert_eq!(site.drag(eye, ground, ground + Vec3::new(0.1, 0.0, -0.1), Fit::Room), None);
+        let span = site.w.resource::<SpawnSettings>().span;
+        let hut = site.world().buildings.last().unwrap().rooms[0].clone();
+        assert!(((reach(&hut.outline).1 - reach(&hut.outline).0) - Vec2::new(span.x, span.z)).abs().max_element() < 0.02 && hut.y.1 == span.y, "{hut:?}");
+    }
+
+    #[test]
+    fn on_the_grid_what_the_tools_put_up_lines_up() {
+        let mut site = site();
+        site.w.resource_mut::<SpawnSettings>().snap = true;
+        let k = site.world().buildings.len();
+        let on_grid = |v: f32, step: f32| ((v / step).round() * step - v).abs() < 1e-3;
+        // A room begun on open ground, looked at askew: square to the
+        // world, its corners on the half metres.
+        let (eye, ground) = (Vec3::new(-40.3, 4.0, -40.1), Vec3::new(-33.17, 0.0, -31.62));
+        assert_eq!(site.aim(eye, ground, Fit::Room), None);
+        let b = site.world().buildings[k].clone();
+        assert!(b.d.abs().max_element() > 0.999 && b.n.abs().max_element() > 0.999 && on_grid(b.o.x, GRID) && on_grid(b.o.y, GRID), "{} {} {}", b.o, b.d, b.n);
+        assert!(b.rooms[0].outline.iter().all(|q| on_grid(q.x, GRID) && on_grid(q.y, GRID)), "{:?}", b.rooms[0].outline);
+        // Dragged out: as many half metres across and up as is nearest.
+        let (eye, ground) = (Vec3::new(-25.3, 4.0, -40.1), Vec3::new(-18.17, 0.0, -31.62));
+        assert_eq!(site.drag(eye, ground, ground + Vec3::new(-4.3, 2.8, 0.0), Fit::Room), None);
+        let hut = site.world().buildings[k + 1].clone();
+        assert!(hut.d.abs().max_element() > 0.999 && hut.rooms[0].outline.iter().all(|q| on_grid(q.x, GRID) && on_grid(q.y, GRID)), "{:?}", hut.rooms[0].outline);
+        assert!((hut.rooms[0].outline[1].x - 4.5).abs() < 1e-3 && hut.rooms[0].y.1 == 3.0, "{:?}", hut.rooms[0]);
+        // A window in its back wall, dragged from anywhere to anywhere:
+        // its edges on the quarter metres, along and up. A room against its
+        // side: its corners on the half metres. A wall across it: likewise.
+        let deep = b.rooms[0].outline[2].y;
+        let (out, on_wall) = (Vec3::new(b.n.x, 0.0, b.n.y), |x: f32, y: f32| b.p(Vec2::new(x, deep), y));
+        let eye = on_wall(2.0, 1.5) + out * 6.0;
+        assert_eq!(site.drag(eye, on_wall(0.83, 0.93), on_wall(2.4, 2.08), Fit::Window), None);
+        let window = site.world().buildings[k].links.iter().find_map(|l| if let Way::Window { w, sill, head, .. } = l.way { Some((l.at.x, w, sill, head)) } else { None }).expect("a window");
+        assert!((Vec4::from(window) - Vec4::new(1.625, 1.75, 1.0, 2.0)).abs().max_element() < 1e-3, "{window:?}");
+        let wide = b.rooms[0].outline[1].x;
+        let (side, side_out) = (|z: f32, y: f32| b.p(Vec2::new(wide, z), y), Vec3::new(b.d.x, 0.0, b.d.y));
+        assert_eq!(site.aim(side(2.13, 1.5) + side_out * 8.0, side(2.13, 1.5), Fit::Room), None);
+        let rooms = site.world().buildings[k].rooms.clone();
+        assert!(rooms.len() == 2 && rooms[1].outline.iter().all(|q| on_grid(q.x, GRID) && on_grid(q.y, GRID)), "{:?}", rooms[1].outline);
+        let front = b.p(Vec2::new(wide * 0.5, 0.0), 0.0) - out * 1.0 + Vec3::Y * 1.6;
+        assert_eq!(site.aim(front, b.p(Vec2::new(wide * 0.5 + 0.1, deep * 0.5 + 0.17), 0.0), Fit::Wall), None);
+        let rooms = site.world().buildings[k].rooms.clone();
+        assert!(rooms.len() == 3 && rooms.iter().all(|r| r.outline.iter().all(|q| on_grid(q.x, GRID) && on_grid(q.y, GRID))), "{rooms:?}");
     }
 
     #[test]

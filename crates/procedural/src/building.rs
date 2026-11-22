@@ -71,6 +71,11 @@ pub const WINDOW: (f32, f32, f32) = (1.4, 0.9, 2.1);
 pub const RAIL: f32 = 1.05;
 /// How much of a facade's window may be behind the end of a wall inside.
 const HIDDEN: f32 = 0.08;
+/// A wall of glass ([`Mat::Office`], with windows that are its bays) is
+/// drawn this many times as bright from afar as its texture has it (red,
+/// green, blue). The texture is dark glass; from near by, the wall is
+/// glass with lit rooms behind it, and paler.
+pub const PALER: [f32; 3] = [2.6, 2.2, 1.9];
 
 /// Where a facade's texture has its windows: across each bay, and up each
 /// storey (as shares of them).
@@ -132,6 +137,11 @@ impl Finish {
         if self.walls == Mat::Concrete { Mat::Concrete } else { Mat::Plaster }
     }
 }
+
+/// From afar, a window with glass in it and a doorway (or a window with
+/// none) are drawn so: dark glass, and the dark of what's inside.
+const FAR_WINDOW: LinearRgba = LinearRgba::rgb(0.03, 0.05, 0.08);
+const FAR_DOORWAY: LinearRgba = LinearRgba::rgb(0.025, 0.022, 0.02);
 
 /// The stairs' treads (concrete) and their landings' tiles.
 const TREADS: (Mat, f32, f32, f32) = (Mat::Concrete, 0.66, 0.65, 0.63);
@@ -1054,6 +1064,35 @@ fn pierced(t: (f32, f32), y: (f32, f32), holes: &[(f32, f32, f32, f32)], mut qua
     }
 }
 
+/// Upright rectangles of one wall joined up into as few as they come to
+/// simply: side by side where they're as high, then one over another
+/// where they're as wide. (None is lost for another's sake: two are one
+/// only where they meet or overlap, however nearly alike they are
+/// otherwise.)
+fn joined(mut rects: Vec<Rect>) -> Vec<Rect> {
+    // (Sorted by the millimetre: what's a hair apart is taken for the
+    // same, and comes together.)
+    let mm = |x: f32| (x * 1024.0).round() as i64;
+    let alike = |a: f32, b: f32| (a - b).abs() < 2e-3;
+    rects.sort_by_key(|r| (mm(r.2), mm(r.3), mm(r.0)));
+    let mut rows: Vec<Rect> = Vec::new();
+    for rect in rects {
+        match rows.last_mut() {
+            Some(last) if alike(last.2, rect.2) && alike(last.3, rect.3) && rect.0 >= last.0 - 2e-3 && rect.0 <= last.1 + 2e-3 => last.1 = last.1.max(rect.1),
+            _ => rows.push(rect),
+        }
+    }
+    rows.sort_by_key(|r| (mm(r.0), mm(r.1), mm(r.2)));
+    let mut whole: Vec<Rect> = Vec::new();
+    for rect in rows {
+        match whole.last_mut() {
+            Some(last) if alike(last.0, rect.0) && alike(last.1, rect.1) && rect.2 >= last.2 - 2e-3 && rect.2 <= last.3 + 2e-3 => last.3 = last.3.max(rect.3),
+            _ => whole.push(rect),
+        }
+    }
+    whole
+}
+
 /// A lamp of `fixture` hanging from the ceiling at `ceiling` over `at`
 /// (across), its long side along `along`, lighting `space`: its fitting
 /// drawn (what's lit up of it in [`Mat::Lamp`]) and its light put up (see
@@ -1184,12 +1223,10 @@ impl Plan<'_> {
     }
 
     /// Room `r`'s walls: inside, each side's face with its openings and
-    /// their linings, the glass in its windows; outside, the facade.
+    /// their linings, the glass in its windows; outside, the facade (of a
+    /// room too thin to have any floor between its walls, too).
     fn walls_of(&self, b: &mut Builder, r: usize) {
         let (room, look) = (&self.b.rooms[r], self.look(r));
-        if self.clear[r].len() < 3 {
-            return;
-        }
         let stairs = matches!(room.kind, Use::Stairs { .. });
         let (mat, color) = if stairs { (Mat::Concrete, scale(look.plaster, 0.9)) } else { (look.finish.walls, look.plaster) };
         let (lining, lined) = (look.finish.lining(), scale(look.plaster, 0.9));
@@ -1327,51 +1364,46 @@ impl Plan<'_> {
 
     /// The building's outside as seen from afar: each wall of it as a
     /// whole, its stretches joined up where they're as high, in the
-    /// facade as the texture has it (nothing cut out of it).
+    /// facade as the texture has it (its windows drawn, not cut out of
+    /// it); its doors, and the windows of a wall whose texture has none,
+    /// dark on it.
     fn shell(&self, b: &mut Builder) {
-        // (Each by a room and a side of it that's part of it.)
-        let mut walls: HashMap<PlaneKey, (usize, usize, Vec<Rect>)> = HashMap::new();
+        // (Each by a room and a side of it that's part of it; and the
+        // openings to be drawn on it: whether each is glazed.)
+        type Wall = (usize, usize, Vec<Rect>, Vec<(Rect, bool)>);
+        let mut walls: HashMap<PlaneKey, Wall> = HashMap::new();
         for (r, room) in self.b.rooms.iter().enumerate() {
+            let bays = self.look(r).glazing.is_some() && self.look(r).outside.facade.is_some();
             for (k, side) in self.sides[r].iter().enumerate() {
                 let along = side.a.dot(side.dir);
-                for f in side.faces.iter().filter(|f| f.to == OUTSIDE) {
-                    walls.entry(plane_key(room.look, side)).or_insert((r, k, Vec::new())).2.push((along + f.t.0, along + f.t.1, f.y.0, f.y.1));
+                if !side.faces.iter().any(|f| f.to == OUTSIDE) {
+                    continue;
                 }
+                let wall = walls.entry(plane_key(room.look, side)).or_insert((r, k, Vec::new(), Vec::new()));
+                wall.2.extend(side.faces.iter().filter(|f| f.to == OUTSIDE).map(|f| (along + f.t.0, along + f.t.1, f.y.0, f.y.1)));
+                let drawn = side.holes.iter().filter(|h| h.to == OUTSIDE && (h.gap == Gap::Door || (h.gap == Gap::Window && !bays)));
+                wall.3.extend(drawn.map(|h| ((along + h.t.0, along + h.t.1, h.y.0, h.y.1), h.glass.is_some())));
             }
         }
         let mut walls: Vec<_> = walls.into_iter().collect();
         walls.sort_by_key(|(key, _)| *key);
-        for (key, (r, k, mut rects)) in walls {
+        for (key, (r, k, rects, openings)) in walls {
             let (side, look) = (&self.sides[r][k], self.b.rooms[r].look);
             let Some(plane) = self.planes.get(&key) else { continue };
-            // Side by side where they're as high, then one over another
-            // where they're as wide.
-            rects.sort_by(|p, q| p.2.total_cmp(&q.2).then(p.3.total_cmp(&q.3)).then(p.0.total_cmp(&q.0)));
-            let mut rows: Vec<(f32, f32, f32, f32)> = Vec::new();
-            for rect in rects {
-                match rows.last_mut() {
-                    Some(last) if (last.2 - rect.2).abs() < 1e-3 && (last.3 - rect.3).abs() < 1e-3 && rect.0 <= last.1 + 1e-3 => last.1 = last.1.max(rect.1),
-                    _ => rows.push(rect),
-                }
-            }
-            rows.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)).then(p.2.total_cmp(&q.2)));
-            let mut whole: Vec<(f32, f32, f32, f32)> = Vec::new();
-            for rect in rows {
-                match whole.last_mut() {
-                    Some(last) if (last.0 - rect.0).abs() < 1e-3 && (last.1 - rect.1).abs() < 1e-3 && rect.2 <= last.3 + 1e-3 => last.3 = last.3.max(rect.3),
-                    _ => whole.push(rect),
-                }
-            }
+            let whole = joined(rects);
             let (uv, out, along) = (self.facade_uv(look, side, plane), self.b.dir(side.out), side.a.dot(side.dir));
-            // (A wall of glass is drawn as dark glass; from near by, it's
-            // glass with lit rooms behind it, and paler: so from afar too.)
             let mat = self.b.looks[look as usize].outside.mat;
-            let paler = if mat == Mat::Office && self.b.looks[look as usize].glazing.is_some() { [2.6, 2.2, 1.9] } else { [1.0; 3] };
+            let paler = if mat == Mat::Office && self.b.looks[look as usize].glazing.is_some() { PALER } else { [1.0; 3] };
+            let corners = |(s0, s1, y0, y1): Rect| [self.on(side, s0 - along, 0.0, y0), self.on(side, s1 - along, 0.0, y0), self.on(side, s1 - along, 0.0, y1), self.on(side, s0 - along, 0.0, y1)];
+            let holes: Vec<Rect> = openings.iter().map(|(rect, _)| *rect).collect();
             for (s0, s1, y0, y1) in whole {
-                let (t0, t1) = (s0 - along, s1 - along);
-                let pts = [self.on(side, t0, 0.0, y0), self.on(side, t1, 0.0, y0), self.on(side, t1, 0.0, y1), self.on(side, t0, 0.0, y1)];
-                let colors = [y0, y0, y1, y1].map(|y| self.shade(look, y)).map(|c| LinearRgba { red: c.red * paler[0], green: c.green * paler[1], blue: c.blue * paler[2], alpha: c.alpha });
-                b.poly_colors(mat, &pts, out, &colors, uv, false);
+                pierced((s0, s1), (y0, y1), &holes, |t, y| {
+                    let colors = [y.0, y.0, y.1, y.1].map(|y| self.shade(look, y)).map(|c| LinearRgba { red: c.red * paler[0], green: c.green * paler[1], blue: c.blue * paler[2], alpha: c.alpha });
+                    b.poly_colors(mat, &corners((t.0, t.1, y.0, y.1)), out, &colors, uv, false);
+                });
+            }
+            for (rect, glazed) in openings {
+                b.poly(Mat::Plain, &corners(rect), out, if glazed { FAR_WINDOW } else { FAR_DOORWAY }, Uv::World, false);
             }
         }
     }
@@ -1775,6 +1807,33 @@ pub enum On {
     Wall { side: u8, to: u32 },
 }
 
+/// A room to be put up ([`Building::add_lot`]): its outline (in the
+/// building's frame, anticlockwise), from what height to what over the
+/// base, which of the building's looks it has, and the room it's to have
+/// a doorway through to (and where), if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lot {
+    pub outline: Vec<Vec2>,
+    pub y: (f32, f32),
+    pub look: u8,
+    pub door: Option<(u32, Vec2)>,
+}
+
+/// How a room to be put up was dragged out from the spot pointed at
+/// ([`Building::lot`]): how far along (to either side), and up to what
+/// height over the base, each if it was dragged that way; and, on a roof,
+/// which ways are along and away (of the building's frame's own:
+/// [`Building::square`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pull {
+    pub along: Option<f32>,
+    pub top: Option<f32>,
+    pub ways: (Vec2, Vec2),
+}
+
+/// A room's no smaller than this across, nor lower than this.
+pub const LEAST: (f32, f32) = (1.2, 2.0);
+
 impl Building {
     /// A building of one room, `size` across, up and away, on the ground
     /// at `at` (the middle of its front), its front across `right` (a
@@ -1790,7 +1849,7 @@ impl Building {
 
     /// Side `k` of room `r`'s outline: where it starts, the way it runs,
     /// the way out through it, and how long it is.
-    fn side(&self, r: usize, k: usize) -> (Vec2, Vec2, Vec2, f32) {
+    pub fn side(&self, r: usize, k: usize) -> (Vec2, Vec2, Vec2, f32) {
         let outline = &self.rooms[r].outline;
         let (a, c) = (outline[k % outline.len()], outline[(k + 1) % outline.len()]);
         let dir = (c - a).normalize_or_zero();
@@ -1881,35 +1940,111 @@ impl Building {
         self.rooms.iter().any(|r| r.y.0 < y.1 - 1e-3 && y.0 < r.y.1 - 1e-3 && area(&common(outline, &r.outline)) > 0.02)
     }
 
-    /// A room put up where `spot` is: against an outside wall, a room
-    /// `size.x` along the wall and `size.z` out from it, on the same
-    /// storey, a doorway through to it; on a roof, a room over the one
-    /// below, `size.y` high. Which room it is.
-    pub fn add_room(&mut self, spot: &Spot, size: Vec3) -> Result<u32, &'static str> {
+    /// `t` along the line from `a` along `dir` (a unit vector), moved to
+    /// the nearest line of a grid of `step`: the building's frame's own
+    /// grid, where the line runs along the frame; else one from `a`.
+    pub fn squared(a: Vec2, dir: Vec2, t: f32, step: f32) -> f32 {
+        let from = if dir.x.abs() > 0.999 || dir.y.abs() > 0.999 { a.dot(dir) } else { 0.0 };
+        ((from + t) / step).round() * step - from
+    }
+
+    /// Which of the frame's own four ways are nearest `across` and
+    /// `facing` (two ways square to each other, in the frame): along and
+    /// away.
+    pub fn square(across: Vec2, facing: Vec2) -> (Vec2, Vec2) {
+        let along = if across.x.abs() >= across.y.abs() { Vec2::new(across.x.signum(), 0.0) } else { Vec2::new(0.0, across.y.signum()) };
+        let away = Vec2::new(-along.y, along.x);
+        (along, if away.dot(facing) < 0.0 { -away } else { away })
+    }
+
+    /// The room that would be put up where `spot` is. Against an outside
+    /// wall: a room `size.x` along the wall about the spot and `size.z`
+    /// out from it, as high as the room it's built onto, a doorway
+    /// through to it; on a roof: a room over the one below, `size.y`
+    /// high. Dragged out (`pull`): against a wall, as far along it from
+    /// the spot as it was dragged, and up from the floor to where it was
+    /// dragged to; on a roof, a room of its own from the spot, that far
+    /// along and `size.z` away, as high as it was dragged. With `grid`,
+    /// its corners are on a grid of that step, and it's a whole number of
+    /// steps high.
+    pub fn lot(&self, spot: &Spot, size: Vec3, pull: Option<Pull>, grid: Option<f32>) -> Option<Lot> {
         let r = spot.room as usize;
-        let (outline, y, door) = match spot.on {
-            On::Wall { side, to: OUTSIDE } => {
-                let (a, dir, out, _) = self.side(r, side as usize);
-                let t = (spot.at - a).dot(dir);
-                let (from, to) = (a + dir * (t - size.x * 0.5), a + dir * (t + size.x * 0.5));
-                (vec![to, from, from + out * size.z, to + out * size.z], self.rooms[r].y, Some(a + dir * t))
-            }
-            On::Roof => (self.rooms[r].outline.clone(), (self.rooms[r].y.1, self.rooms[r].y.1 + size.y), None),
-            _ => return Err("Point at an outside wall or a roof to put a room there"),
+        let room = self.rooms.get(r)?;
+        let step = |v: f32| grid.map_or(v, |g| (v / g).round() * g);
+        let high = |from: f32, usual: f32| match pull.and_then(|p| p.top) {
+            Some(top) if top - from >= 0.3 => step(top - from).max(LEAST.1 + 0.2),
+            _ => usual,
         };
-        if size.x < 1.2 || size.z < 1.2 || y.1 - y.0 < 2.0 {
+        match spot.on {
+            On::Wall { side, to: OUTSIDE } => {
+                let (a, dir, out, len) = self.side(r, side as usize);
+                let at = (spot.at - a).dot(dir);
+                let snap = |t: f32| grid.map_or(t, |g| Self::squared(a, dir, t, g));
+                let (from, to) = match pull.and_then(|p| p.along) {
+                    Some(far) => {
+                        let (p, q) = (snap(at), snap(at + far));
+                        (p.min(q), p.max(q).max(p.min(q) + LEAST.0))
+                    }
+                    None => (snap(at - size.x * 0.5), snap(at - size.x * 0.5) + step(size.x).max(LEAST.0)),
+                };
+                // (The doorway: in the middle of what of the wall they share.)
+                let door = ((from.max(0.0) + to.min(len)) * 0.5).clamp(0.0, len);
+                let (p, q) = (a + dir * to, a + dir * from);
+                let deep = step(size.z).max(LEAST.0);
+                Some(Lot { outline: vec![p, q, q + out * deep, p + out * deep], y: (room.y.0, room.y.0 + high(room.y.0, room.y.1 - room.y.0)), look: room.look, door: Some((spot.room, a + dir * door)) })
+            }
+            On::Roof => match pull.filter(|p| p.along.is_some() || p.top.is_some()) {
+                None => Some(Lot { outline: room.outline.clone(), y: (room.y.1, room.y.1 + size.y), look: room.look, door: None }),
+                Some(pull) => {
+                    let (along, away) = pull.ways;
+                    let corner = Vec2::new(step(spot.at.x), step(spot.at.y));
+                    let wide = match pull.along {
+                        Some(far) if step(far).abs() >= LEAST.0 => step(far),
+                        Some(far) => LEAST.0.copysign(far),
+                        None => size.x,
+                    };
+                    let (p, q) = (corner, corner + along * wide);
+                    let deep = step(size.z).max(LEAST.0);
+                    let mut outline = vec![p, q, q + away * deep, p + away * deep];
+                    if signed_area(&outline) < 0.0 {
+                        outline.reverse();
+                    }
+                    Some(Lot { outline, y: (room.y.1, room.y.1 + high(room.y.1, size.y)), look: room.look, door: None })
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// `lot` put up: which room it is. (Not too small to be a room, nor
+    /// where there's one already.)
+    pub fn add_lot(&mut self, lot: &Lot) -> Result<u32, &'static str> {
+        let n = lot.outline.len();
+        let narrow = (0..n).any(|k| {
+            let (a, c) = (lot.outline[k], lot.outline[(k + 1) % n]);
+            let dir = (c - a).normalize_or_zero();
+            lot.outline.iter().map(|p| left(a, dir, *p)).fold(0.0, f32::max) < LEAST.0 - 1e-3
+        });
+        if n < 3 || narrow || lot.y.1 - lot.y.0 < LEAST.1 - 1e-3 {
             return Err("Too small to be a room");
         }
-        if self.taken(&outline, y) {
+        if self.taken(&lot.outline, lot.y) {
             return Err("There's a room in the way");
         }
-        let (look, new) = (self.rooms[r].look, self.rooms.len() as u32);
-        self.rooms.push(Room { outline, y, kind: Use::Room, look, floor: None });
-        if let Some(at) = door {
-            self.links.push(Link { a: spot.room, b: new, at, way: Way::Door { w: DOOR.0, h: DOOR.1 } });
+        let new = self.rooms.len() as u32;
+        self.rooms.push(Room { outline: lot.outline.clone(), y: lot.y, kind: Use::Room, look: lot.look, floor: None });
+        if let Some((from, at)) = lot.door {
+            self.links.push(Link { a: from, b: new, at, way: Way::Door { w: DOOR.0, h: DOOR.1 } });
         }
         self.tidy();
         Ok(new)
+    }
+
+    /// A room put up where `spot` is ([`Building::lot`], as it comes):
+    /// which room it is.
+    pub fn add_room(&mut self, spot: &Spot, size: Vec3) -> Result<u32, &'static str> {
+        let lot = self.lot(spot, size, None, None).ok_or("Point at an outside wall or a roof to put a room there")?;
+        self.add_lot(&lot)
     }
 
     /// Room `r` taken away, and what joined it to the rest.
@@ -2090,23 +2225,6 @@ impl Building {
             .map(|(_, to)| to)
     }
 
-    /// The outline of what [`Building::add_room`] would put up at `spot`,
-    /// in the world: its floor's corners, and from what height to what.
-    pub fn room_to_be(&self, spot: &Spot, size: Vec3) -> Option<(Vec<Vec3>, f32)> {
-        let r = spot.room as usize;
-        let (outline, y) = match spot.on {
-            On::Wall { side, to: OUTSIDE } => {
-                let (a, dir, out, _) = self.side(r, side as usize);
-                let t = (spot.at - a).dot(dir);
-                let (from, to) = (a + dir * (t - size.x * 0.5), a + dir * (t + size.x * 0.5));
-                (vec![to, from, from + out * size.z, to + out * size.z], self.rooms[r].y)
-            }
-            On::Roof => (self.rooms[r].outline.clone(), (self.rooms[r].y.1, self.rooms[r].y.1 + size.y)),
-            _ => return None,
-        };
-        Some((outline.iter().map(|q| self.p(*q, y.0)).collect(), y.1 - y.0))
-    }
-
     /// Side `k` of room `r`'s outline, in the world, at the room's floor:
     /// where it starts and where it ends.
     pub fn wall(&self, r: u32, k: u8) -> (Vec3, Vec3) {
@@ -2114,6 +2232,29 @@ impl Building {
         let y = self.rooms[r as usize].y.0;
         (self.p(a, y), self.p(a + dir * len, y))
     }
+}
+
+/// How much outside wall `b` has (m², its doors and windows counted in),
+/// and how much upright surface is drawn of it from afar (but for its
+/// trim): the same, if none of its walls is missing.
+#[cfg(test)]
+pub(crate) fn wall_areas(b: &Building) -> (f32, f32) {
+    let b = Building { trim: Trim::default(), ..b.clone() };
+    let plan = b.plan();
+    let outside: f32 = plan.sides.iter().flatten().flat_map(|s| s.faces.iter()).filter(|f| f.to == OUTSIDE).map(|f| (f.t.1 - f.t.0) * (f.y.1 - f.y.0)).sum();
+    let mut far = Builder::default();
+    b.build(&mut far, Detail::Far);
+    let mut afar = 0.0;
+    for buf in &far.bufs {
+        for t in buf.indices.chunks(3) {
+            let [p, q, r] = [0, 1, 2].map(|i| Vec3::from_array(buf.positions[t[i] as usize]));
+            let n = (q - p).cross(r - p);
+            if n.y.abs() < 0.01 * n.length() {
+                afar += n.length() * 0.5;
+            }
+        }
+    }
+    (outside, afar)
 }
 
 #[cfg(test)]
@@ -2145,6 +2286,36 @@ mod tests {
     }
 
     #[test]
+    fn from_afar_no_wall_is_missing() {
+        // Two rooms, one on the other, the lower a hair narrower: seen
+        // from afar, the walls of both are there. (Joined up carelessly,
+        // the lower was taken for more of the upper, and left out.)
+        let mut b = Building { rooms: Vec::new(), links: Vec::new(), ..hut() };
+        b.rooms.push(Room::rect((1e-6, 10.0), (0.0, 5.0), (0.0, 3.0)));
+        b.rooms.push(Room::rect((0.0, 10.0), (0.0, 5.0), (3.0, 6.0)));
+        let (outside, afar) = wall_areas(&b);
+        assert!((outside - 180.0).abs() < 0.1 && (afar - outside).abs() < 0.1, "{afar} m2 of wall from afar, {outside} outside");
+        // And so side by side, one a hair higher; and the walls are joined
+        // up: as few rectangles as two boxes take.
+        let mut b = Building { rooms: Vec::new(), links: Vec::new(), ..hut() };
+        b.rooms.push(Room::rect((10.0, 20.0), (0.0, 5.0), (0.0, 3.0)));
+        b.rooms.push(Room::rect((0.0, 10.0), (0.0, 5.0), (1e-6, 3.0)));
+        let (outside, afar) = wall_areas(&b);
+        assert!((outside - 150.0).abs() < 0.1 && (afar - outside).abs() < 0.1, "{afar} m2 of wall from afar, {outside} outside");
+        let mut far = Builder::default();
+        b.build(&mut far, Detail::Far);
+        assert_eq!(far.bufs[Mat::Brick as usize].indices.len() / 6, 4, "walls not joined up");
+        assert_eq!(joined(vec![(0.0, 4.0, 0.0, 3.0), (4.0, 9.0, 0.0, 3.0), (0.0, 9.0, 3.0, 6.0), (20.0, 22.0, 0.0, 3.0)]), vec![(0.0, 9.0, 0.0, 6.0), (20.0, 22.0, 0.0, 3.0)]);
+        // Two as good as level with each other, or as good as in line,
+        // that don't meet (and that sort the far one first: either side
+        // of a thousandth): both are kept.
+        let (a, c) = (0.4 / 1024.0, 0.6 / 1024.0);
+        let covered = |rects: Vec<Rect>| joined(rects).iter().map(|r| (r.1 - r.0) * (r.3 - r.2)).sum::<f32>();
+        assert!((covered(vec![(10.0, 20.0, 3.0 + a, 6.0), (0.0, 5.0, 3.0 + c, 6.0)]) - 45.0).abs() < 0.01);
+        assert!((covered(vec![(a, 10.0, 3.0, 6.0), (c, 10.0, 0.0, 2.0)]) - 50.0).abs() < 0.01);
+    }
+
+    #[test]
     fn a_room_alone_has_walls_a_door_a_floor_and_a_roof() {
         let b = hut();
         // In at the door, not through the wall beside it, nor the back.
@@ -2161,7 +2332,12 @@ mod tests {
         b.build(&mut far, Detail::Far);
         let tris = |b: &Builder| b.bufs.iter().map(|m| m.indices.len() / 3).sum::<usize>();
         assert!(far.collision.is_empty() && far.lights.lamps.is_empty() && far.panes.is_empty());
-        assert!(tris(&far) >= 10 && tris(&far) * 4 < tris(&out), "{} triangles from afar, {} in full", tris(&far), tris(&out));
+        assert!(tris(&far) >= 10 && tris(&far) * 3 < tris(&out), "{} triangles from afar, {} in full", tris(&far), tris(&out));
+        // (Its door's drawn on it, dark, in a gap in the wall: 1 m by 2.2.)
+        let dark: Vec<Vec3> = far.bufs[Mat::Plain as usize].positions.iter().zip(&far.bufs[Mat::Plain as usize].colors).filter(|(_, c)| c[0] < 0.03).map(|(p, _)| Vec3::from_array(*p)).collect();
+        assert!(dark.len() == 4 && dark.iter().all(|p| p.z.abs() < 1e-4 && (p.x - 3.0).abs() < 0.51 && p.y <= 2.21), "{dark:?}");
+        let (outside, afar) = wall_areas(&b);
+        assert!((outside - afar).abs() < 0.01, "{afar} m2 of wall from afar, {outside} outside");
     }
 
     #[test]
@@ -2324,6 +2500,9 @@ mod tests {
                 }
             }
             assert!(raised.collision.iter().flatten().all(|p| p.is_finite()), "step {step}");
+            // (From afar, all its outside walls are there.)
+            let (outside, afar) = wall_areas(&b);
+            assert!((outside - afar).abs() < 0.05 + outside * 1e-4, "step {step}: {afar} m2 of wall from afar, {outside} outside");
             assert!(raised.indoors.edges.iter().all(|(a, c, ..)| (*a as usize) < raised.indoors.nodes.len() && (*c as usize) < raised.indoors.nodes.len()));
             let n = b.rooms.len() as u32;
             assert!(b.links.iter().all(|l| (l.a < n || l.a == OUTSIDE) && (l.b < n || l.b == OUTSIDE)), "step {step}: a link to no room");

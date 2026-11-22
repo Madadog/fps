@@ -440,6 +440,13 @@ impl Spawnable {
         matches!(self, Spawnable::Structure(_) | Spawnable::Addition(_))
     }
 
+    /// One that can be dragged to size ([`SpawnSettings::drag`]): a piece
+    /// of the world, a room, a doorway, a window. Across the view (or
+    /// along the wall pointed at) is how wide it is, and up how high.
+    pub fn drags(self) -> bool {
+        matches!(self, Spawnable::Addition(_) | Spawnable::Fit(Fit::Room | Fit::Doorway | Fit::Window))
+    }
+
     /// How far apart to put several at once (m).
     fn spacing(self, shape: Shape) -> f32 {
         match self {
@@ -615,6 +622,14 @@ pub struct SpawnSettings {
     pub thick: f32,
     pub lift: f32,
     pub snap: bool,
+    /// Whether the tools that can be are dragged to size: what's put up
+    /// goes from where the right button's pressed to where it's let go
+    /// ([`Spawnable::drags`]). The sight (from where, which way) when the
+    /// button went down, while it's held; and, with the tool asked for as
+    /// it's let go, that again: what the tool's to take as dragged from.
+    pub drag: bool,
+    pub pressed: Option<(Vec3, Vec3)>,
+    pub dragged: Option<(Vec3, Vec3)>,
     /// The terrain tools: how far the brush reaches (m), and how fast it
     /// works (m/s, raising and lowering).
     pub brush: f32,
@@ -667,6 +682,9 @@ impl Default for SpawnSettings {
             thick: 0.3,
             lift: 0.0,
             snap: false,
+            drag: true,
+            pressed: None,
+            dragged: None,
             brush: 4.0,
             strength: 4.0,
             page: SpawnPage::default(),
@@ -831,11 +849,25 @@ fn keys(
         return;
     }
     if settings.chosen.tool() || settings.chosen.single() {
-        if held && mouse.just_pressed(MouseButton::Right) {
-            settings.request = Some(settings.chosen);
+        if !(settings.drag && settings.chosen.drags()) {
+            settings.pressed = None;
+            if held && mouse.just_pressed(MouseButton::Right) {
+                settings.request = Some(settings.chosen);
+            }
+        } else if held && mouse.just_pressed(MouseButton::Right) {
+            // Dragged to size: it's put up as the button's let go, from
+            // where it went down to where the crosshair is by then.
+            settings.pressed = Some(player.sight());
+        } else if !held
+            && let Some(from) = settings.pressed.take()
+            && mouse.just_released(MouseButton::Right)
+            && game.aiming()
+        {
+            (settings.dragged, settings.request) = (Some(from), Some(settings.chosen));
         }
         return;
     }
+    settings.pressed = None;
     if !held {
         // The next click spawns at once.
         *wait = 0.0;
@@ -851,7 +883,12 @@ fn keys(
 /// Where the crosshair points: a point and the surface's normal there, or
 /// a spot in mid-air ahead (facing back) if nothing is in reach.
 pub fn aim(world: &mut CollisionWorld, player: &Player) -> (Vec3, Vec3) {
-    let (eye, dir) = player.sight();
+    aim_along(world, player.sight())
+}
+
+/// [`aim`], along a sight (from where, which way) that needn't be the
+/// player's now.
+pub fn aim_along(world: &mut CollisionWorld, (eye, dir): (Vec3, Vec3)) -> (Vec3, Vec3) {
     match world.ray(eye, eye + dir * REACH) {
         // The side we see (a 2D maze's floor is two-faced: its underside
         // lies back to back with it).

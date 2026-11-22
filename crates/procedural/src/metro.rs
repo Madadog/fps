@@ -837,5 +837,12 @@ mod tests {
         for (zone, lo, hi) in blocks() {
             assert!(hi.x > lo.x && hi.y > lo.y, "{zone:?} block {lo} {hi}");
         }
+        // Seen from afar, none of its buildings has a wall missing (its
+        // towers' tiers, taken into one building, are a hair off one
+        // another: see `building::joined`).
+        for (k, b) in w.buildings.iter().enumerate() {
+            let (outside, afar) = crate::building::wall_areas(b);
+            assert!((outside - afar).abs() < 0.5, "building {k}: {afar} m2 of wall from afar, {outside} outside");
+        }
     }
 }

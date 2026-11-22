@@ -97,7 +97,11 @@
 //!   pieces of the world (spawn=block, wall, floor, slope, stairs, pillar,
 //!   arch, fence; erase takes one down): mat (stone|brick|concrete|planks|
 //!   plaster|tiles|parquet|glass), span (x,y,z: across, up, away), thick
-//!   and lift (m), snap (0|1); the terrain tools (spawn=raise, lower,
+//!   and lift (m), snap (0|1: on the grid; the room tools' too), drag
+//!   (0|1: dragged to size, as it is unless it's turned off: a piece, a
+//!   room, a doorway or a window goes from where Right goes down to where
+//!   it's let go, e.g. hold=Right@100-130 face=X,Y,Z@115; press=Right@N is
+//!   a click, as the sliders have it); the terrain tools (spawn=raise, lower,
 //!   flatten, smooth with hold=Right@FROM-TO; cut with press=Right@N):
 //!   brush (m, its reach) and strength (m/s); the room tools (spawn=room,
 //!   room_wall, doorway, window, knock_out with press=Right@N, aimed by
@@ -147,7 +151,9 @@
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
 //!   opens it), shadows / lampshadows (0|1), lights (the lamps in
-//!   buildings: 1 as they're made, 0 off), dash (off, or on going
+//!   buildings: 1 as they're made, 0 off), near (m: how near the main
+//!   view a building's drawn in full; 0, every one as from afar), dash
+//!   (off, or on going
 //!   lookkeys|facing|look|keys), ragdolls (0|1: creatures and the player
 //!   knocked hard go limp), hitboxes / nav (0|1: drawn over the world, see
 //!   `crate::overlay`), view
@@ -558,6 +564,9 @@ impl Plugin for DebugPlugin {
     fn build(&self, app: &mut App) {
         let Some(run) = Run::from_env() else { return };
         let shot = Shot::new(run);
+        if let Some(near) = shot.num("near") {
+            app.insert_resource(crate::rooms::Near(near));
+        }
         // Fixed 1/60 s steps so scripted runs behave the same at any frame rate.
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(
             1.0 / 60.0,
@@ -938,6 +947,9 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("snap") {
         spawn.snap = n != 0.0;
+    }
+    if let Some(n) = shot.num("drag") {
+        spawn.drag = n != 0.0;
     }
     // (The page of what's picked, unless one's asked for.)
     spawn.page = shot.get("page").and_then(SpawnPage::named).unwrap_or(SpawnPage::of(spawn.chosen));
