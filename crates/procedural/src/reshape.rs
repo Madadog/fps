@@ -945,9 +945,10 @@ pub fn take(from: &Source, indices: &mut [u32], picked: &[(u32, IVec2)]) -> Vec<
 /// that any of its triangles has its middle over, with from where to where
 /// across the part reaches. A corner shared by triangles of one part is
 /// shared in it; one shared by triangles of two is in both. Left whole, if
-/// it'd be in more than `most` parts: every mesh there is costs a little
-/// each frame it's there, drawn or not, and a city's worth of small ones
-/// costs more than all the rest of a frame.
+/// it'd be in more than `most` parts: every part that's drawn costs a
+/// little each frame (one that's hidden, next to nothing), and a city's
+/// worth of small ones, all of them drawn, costs twice what the rest of a
+/// frame does.
 pub fn tracts(buf: MeshBuf, most: usize) -> Vec<(MeshBuf, (Vec2, Vec2))> {
     let corners = buf.indices.as_chunks::<3>().0;
     // Which part each triangle's in: numbered as they're first met (one
