@@ -254,6 +254,10 @@ pub struct Builder {
     /// built (the city's `raise`).
     pub buildings: Vec<super::building::Building>,
     pub planned: Option<super::building::Building>,
+    /// Those built (when the ways about them are put into the world's:
+    /// `floorplan::merge`), in the same order; and their lamps.
+    pub built: Vec<super::building::Built>,
+    pub raised: Vec<super::lighting::Lamp>,
 }
 
 /// How much had been drawn and made solid in a [`Builder`] at some point

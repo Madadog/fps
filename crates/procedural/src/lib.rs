@@ -596,11 +596,25 @@ pub struct World {
     /// see the game's `swell`).
     pub floor: Option<Floor>,
     /// Its buildings that are kept as rooms and what joins them (see
-    /// [`building`]).
+    /// [`building`]); and each as it's built: its own meshes (not among
+    /// [`World::meshes`]), and which of [`World::collision`],
+    /// [`World::panes`] and [`World::lamps`] are its own.
     pub buildings: Vec<building::Building>,
+    pub built: Vec<building::Built>,
 }
 
 impl World {
+    /// Its buildings that aren't built yet (a world just read: see
+    /// [`baked`]), built: each one's meshes kept in [`World::built`], and
+    /// what's solid of it, its panes of glass and its lamps put with the
+    /// world's.
+    pub fn raise(&mut self) {
+        let from = self.built.len();
+        for (building, raised) in self.buildings[from..].iter().zip(building::raise_all(&self.buildings[from..])) {
+            self.built.push(raised.settle(building, &mut self.collision, &mut self.panes, &mut self.lamps).0);
+        }
+    }
+
     /// Where nav node `k` is, on the ground as it is now (where a floor
     /// moves, its height there now: the nodes are at its middle height).
     pub fn floor_at(&self, k: u32) -> Vec3 {
@@ -623,7 +637,12 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary: String, details: String) -> World {
     // The lamps' light, baked (if there are any).
     let lightmap = lighting::bake(&mut b);
-    let lamps = std::mem::take(&mut b.lights.lamps);
+    // (The buildings' lamps after the rest.)
+    let mut lamps = std::mem::take(&mut b.lights.lamps);
+    for built in &mut b.built {
+        built.lamps = built.lamps.start + lamps.len() as u32..built.lamps.end + lamps.len() as u32;
+    }
+    lamps.extend(std::mem::take(&mut b.raised));
     let (dist, _) = nav.dijkstra(start);
     // (Out of doors.)
     let goal = goal.unwrap_or_else(|| {
@@ -646,6 +665,7 @@ fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary:
     let cell = (volume / 2.0e6).cbrt().max(3.0);
     World {
         buildings: std::mem::take(&mut b.buildings),
+        built: std::mem::take(&mut b.built),
         meshes: b.bufs,
         collision: b.collision,
         panes: b.panes,

@@ -33,6 +33,7 @@ mod probe;
 mod prop_looks;
 mod props;
 mod ragdoll;
+mod rooms;
 mod sfx;
 mod shards;
 mod shadows;
@@ -125,6 +126,7 @@ fn main() {
                 apply_fov,
                 update_fog.after(PlayerSet),
                 textures::add_mipmaps,
+                rooms::detail.after(PlayerSet),
             ),
         )
         .add_systems(EguiPrimaryContextPass, ui::ui)
@@ -1365,8 +1367,8 @@ pub(crate) fn regenerate(
         }
     };
     game.error = None;
-    let triangles = surfaces.iter().map(|(b, _)| b.indices.len() / 3).sum();
-    let vertices = surfaces.iter().map(|(b, _)| b.positions.len()).sum();
+    let mut triangles: usize = surfaces.iter().map(|(b, _)| b.indices.len() / 3).sum();
+    let mut vertices: usize = surfaces.iter().map(|(b, _)| b.positions.len()).sum();
 
     for e in &old {
         commands.entity(e).despawn();
@@ -1419,10 +1421,17 @@ pub(crate) fn regenerate(
         Level::Maze { .. } => None,
     };
     let mut collision = CollisionWorld::with_floor(collision, panes, cell, floor);
-    if let Level::Procedural(w) = &level {
+    // Its buildings that are kept as rooms, each drawn on its own (see
+    // `rooms`).
+    let mut standing = rooms::Standing::default();
+    if let Level::Procedural(w) = &mut level {
         collision.water = w.water.unwrap_or(f32::NEG_INFINITY);
         collision.surf = w.surf;
+        triangles += w.built.iter().flat_map(|b| &b.meshes).map(|(_, m)| m.indices.len() / 3).sum::<usize>();
+        vertices += w.built.iter().flat_map(|b| &b.meshes).map(|(_, m)| m.positions.len()).sum::<usize>();
+        standing = rooms::stand(w, &mut collision, &mut commands, &mut meshes, &mut images, &assets);
     }
+    commands.insert_resource(standing);
     commands.insert_resource(collision);
 
     let current = CurrentWorld {

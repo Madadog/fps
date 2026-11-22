@@ -42,9 +42,9 @@ use std::collections::HashMap;
 use bevy_color::LinearRgba;
 use bevy_math::{Vec2, Vec3};
 
-use super::floorplan::{Floor, Wall};
-use super::lighting::{Lamp, Space};
-use super::mesh::{Builder, Mat, Uv, Walls, at, mix, scale, signed_area, srgb};
+use super::floorplan::{Floor, Indoors, Wall};
+use super::lighting::{Baked, Lamp, Space};
+use super::mesh::{Builder, Mat, Pane, Uv, Walls, at, mix, scale, signed_area, srgb};
 use crate::build::MeshBuf;
 
 /// What a [`Link`] joins a room to when it's a door or a window in an
@@ -255,6 +255,87 @@ pub struct Building {
     pub rooms: Vec<Room>,
     pub links: Vec<Link>,
     pub trim: Trim,
+}
+
+/// A building built, on its own ([`Building::raise`]): its meshes in full
+/// (their second UVs into its own lightmap) and as seen from afar; the
+/// lamps' light in it, baked; what's solid of it, its panes of glass, its
+/// lamps; and its ways about, to be joined to the world's
+/// ([`super::floorplan::join`]).
+#[derive(Default)]
+pub struct Raised {
+    pub meshes: Vec<(Mat, MeshBuf)>,
+    pub far: Vec<(Mat, MeshBuf)>,
+    pub lightmap: Option<Baked>,
+    pub collision: Vec<[Vec3; 3]>,
+    pub panes: Vec<Pane>,
+    pub lamps: Vec<Lamp>,
+    pub indoors: Indoors,
+}
+
+impl Raised {
+    /// What's solid of it, its panes of glass and its lamps put with the
+    /// world's: the building as the world has it built (`building` the one
+    /// it is), and its ways about.
+    pub fn settle(self, building: &Building, collision: &mut Vec<[Vec3; 3]>, panes: &mut Vec<Pane>, lamps: &mut Vec<Lamp>) -> (Built, Indoors) {
+        let from = (collision.len() as u32, panes.len() as u32, lamps.len() as u32);
+        collision.extend(self.collision);
+        panes.extend(self.panes);
+        lamps.extend(self.lamps);
+        let built = Built {
+            meshes: self.meshes,
+            far: self.far,
+            lightmap: self.lightmap,
+            collision: from.0..collision.len() as u32,
+            panes: from.1..panes.len() as u32,
+            lamps: from.2..lamps.len() as u32,
+            bounds: building.bounds(),
+        };
+        (built, self.indoors)
+    }
+}
+
+/// A building as a world has it built ([`crate::World::built`]): its
+/// meshes, in full and from afar, and its lightmap, as [`Raised`] has
+/// them; which of the world's solid triangles, panes of glass and lamps
+/// are its own; and from where to where it reaches.
+#[derive(Default)]
+pub struct Built {
+    pub meshes: Vec<(Mat, MeshBuf)>,
+    pub far: Vec<(Mat, MeshBuf)>,
+    pub lightmap: Option<Baked>,
+    pub collision: std::ops::Range<u32>,
+    pub panes: std::ops::Range<u32>,
+    pub lamps: std::ops::Range<u32>,
+    pub bounds: (Vec3, Vec3),
+}
+
+/// A building's lightmap has no more texels than this (its texels as big
+/// as that takes: half a metre, in a house; more than a metre, in a
+/// tower).
+const TEXELS: f32 = 120_000.0;
+
+/// Every one of `buildings` built ([`Building::raise`]), side by side
+/// over the threads.
+pub fn raise_all(buildings: &[Building]) -> Vec<Raised> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16).min(buildings.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, Raised)> = std::thread::scope(|scope| {
+        let at_work: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while let Some((k, building)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|k| Some((k, buildings.get(k)?))) {
+                        done.push((k, building.raise()));
+                    }
+                    done
+                })
+            })
+            .collect();
+        at_work.into_iter().flat_map(|w| w.join().expect("a building built")).collect()
+    });
+    done.sort_by_key(|(k, _)| *k);
+    done.into_iter().map(|(_, raised)| raised).collect()
 }
 
 /// How much of a building to build: all of it, or what's seen from afar.
@@ -1020,6 +1101,17 @@ fn mount(b: &mut Builder, at: Vec3, along: Vec3, out: Vec3, space: u32) {
 }
 
 impl Building {
+    /// Built on its own: in full, its light baked; and as seen from afar.
+    pub fn raise(&self) -> Raised {
+        let mut b = Builder::default();
+        self.build(&mut b, Detail::Full);
+        let lightmap = super::lighting::bake_within(&mut b, TEXELS, 1);
+        let mut far = Builder::default();
+        self.build(&mut far, Detail::Far);
+        let meshes = |bufs: [MeshBuf; super::mesh::MAT_COUNT]| -> Vec<(Mat, MeshBuf)> { Mat::ALL.into_iter().zip(bufs).filter(|(_, buf)| !buf.indices.is_empty()).collect() };
+        Raised { meshes: meshes(b.bufs), far: meshes(far.bufs), lightmap, collision: b.collision, panes: b.panes, lamps: b.lights.lamps, indoors: b.indoors }
+    }
+
     /// Built into `b`: in full, its meshes, what's solid of it, its
     /// panes of glass, its lamps and the spaces they light, and its ways
     /// about (into `b`'s own, to be joined to the world's:
@@ -1271,11 +1363,15 @@ impl Plan<'_> {
                 }
             }
             let (uv, out, along) = (self.facade_uv(look, side, plane), self.b.dir(side.out), side.a.dot(side.dir));
+            // (A wall of glass is drawn as dark glass; from near by, it's
+            // glass with lit rooms behind it, and paler: so from afar too.)
+            let mat = self.b.looks[look as usize].outside.mat;
+            let paler = if mat == Mat::Office && self.b.looks[look as usize].glazing.is_some() { [2.6, 2.2, 1.9] } else { [1.0; 3] };
             for (s0, s1, y0, y1) in whole {
                 let (t0, t1) = (s0 - along, s1 - along);
                 let pts = [self.on(side, t0, 0.0, y0), self.on(side, t1, 0.0, y0), self.on(side, t1, 0.0, y1), self.on(side, t0, 0.0, y1)];
-                let colors = [y0, y0, y1, y1].map(|y| self.shade(look, y));
-                b.poly_colors(self.b.looks[look as usize].outside.mat, &pts, out, &colors, uv, false);
+                let colors = [y0, y0, y1, y1].map(|y| self.shade(look, y)).map(|c| LinearRgba { red: c.red * paler[0], green: c.green * paler[1], blue: c.blue * paler[2], alpha: c.alpha });
+                b.poly_colors(mat, &pts, out, &colors, uv, false);
             }
         }
     }

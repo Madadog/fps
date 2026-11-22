@@ -200,6 +200,9 @@ pub struct CollisionWorld {
     /// with a tag from whoever put it in.
     added_first: u32,
     tags: Vec<u32>,
+    /// Stretches of the world's own triangles tagged as well
+    /// ([`Self::tag_range`]: a building's): from, to, the tag; in order.
+    owned: Vec<(u32, u32, u32)>,
     /// Where triangles came to be since the grid was last made (those put
     /// in, those moved: [`Self::set_triangle`]): by grid cell, looked
     /// through as the cell's own are; and how many entries in all. Past a
@@ -278,6 +281,7 @@ impl CollisionWorld {
             moving: moving.unwrap_or((0, 0.0, 0.0)),
             added_first: tris.len() as u32,
             tags: Vec::new(),
+            owned: Vec::new(),
             extra: HashMap::default(),
             extra_len: 0,
             margin: 1.0,
@@ -468,9 +472,26 @@ impl CollisionWorld {
     }
 
     /// The tag triangle `i` was put in with, if it was put in after the
-    /// world was made ([`Self::add_triangles`]).
+    /// world was made ([`Self::add_triangles`]), or has been given since
+    /// ([`Self::tag_range`]).
     pub fn tag(&self, i: u32) -> Option<u32> {
-        i.checked_sub(self.added_first).and_then(|k| self.tags.get(k as usize)).copied()
+        match i.checked_sub(self.added_first) {
+            Some(k) => self.tags.get(k as usize).copied(),
+            None => {
+                let k = self.owned.partition_point(|r| r.1 <= i);
+                self.owned.get(k).filter(|r| r.0 <= i).map(|r| r.2)
+            }
+        }
+    }
+
+    /// The world's own triangles from `range.start` up to `range.end`
+    /// tagged `tag` (as if put in with it: a building's, kept apart from
+    /// the ground it stands on).
+    pub fn tag_range(&mut self, range: std::ops::Range<u32>, tag: u32) {
+        if range.start < range.end && range.end <= self.added_first {
+            let at = self.owned.partition_point(|r| r.0 < range.start);
+            self.owned.insert(at, (range.start, range.end, tag));
+        }
     }
 
     /// Whether triangle `i` is one of a moving floor's.

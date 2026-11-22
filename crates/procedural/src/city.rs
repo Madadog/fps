@@ -13,7 +13,7 @@ use std::f32::consts::{PI, TAU};
 use bevy_color::LinearRgba;
 use bevy_math::{Vec2, Vec3};
 
-use super::building::{Building, Detail};
+use super::building::Building;
 use super::interior::{self, FLATS_GLASS, Finish, Fixture, Glazing, OFFICE_GLASS, Round, Shell};
 use super::mesh::{Builder, Mark, Mat, TreeKind, Uv, Walls, at, ngon, rand, scale, srgb, tree, vary};
 use super::noise::perlin;
@@ -894,11 +894,11 @@ pub(super) fn put(b: &mut Builder, part: Building) {
 }
 
 /// The building under way finished, if there is one: whatever's been
-/// drawn since `mark` is its trim; built, and kept as it was planned.
+/// drawn since `mark` is its trim; kept as it was planned, to be built
+/// when the ways about are put together (`floorplan::merge`).
 pub(super) fn raise(b: &mut Builder, mark: Mark) {
     let Some(mut building) = b.planned.take() else { return };
     building.trim = b.take(mark);
-    building.build(b, Detail::Full);
     b.buildings.push(building);
 }
 
@@ -1641,7 +1641,15 @@ mod tests {
         let lot = Lot { o: Vec2::ZERO, d: Vec2::X, n: Vec2::Y, w: 40.0, dep: 36.0 };
         let mut b = Builder::default();
         building(&mut b, kind, lot, 90.0, true, &mut Rng::new(seed), &mut Counts::default());
+        raised(&mut b);
         (CollisionWorld::new(b.collision, 2.0), lot)
+    }
+
+    /// The buildings kept in `b` as they were planned, built into it.
+    fn raised(b: &mut Builder) {
+        for building in std::mem::take(&mut b.buildings) {
+            building.build(b, crate::building::Detail::Full);
+        }
     }
 
     /// Floors, ceilings and roofs met going straight down from high above
@@ -1667,6 +1675,7 @@ mod tests {
             let lot = Lot { o: Vec2::ZERO, d: Vec2::X, n: Vec2::Y, w: 24.0, dep: 18.0 };
             let mut b = Builder::default();
             building(&mut b, kind, lot, 40.0, true, &mut Rng::new(seed), &mut Counts::default());
+            raised(&mut b);
             let buf = &b.bufs[mat as usize];
             let at = |i: u32| Vec3::from_array(buf.positions[i as usize]);
             buf.indices.chunks(3).map(|t| (at(t[1]) - at(t[0])).cross(at(t[2]) - at(t[0])).length() * 0.5).sum::<f32>()

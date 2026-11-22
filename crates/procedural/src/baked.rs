@@ -13,23 +13,30 @@
 //! triangles' corners by how far each is on from the last, the texture
 //! coordinates that can be worked out again left out, and the collision
 //! triangles that are the meshes' own as which ones they are.
+//!
+//! Its buildings that are kept as rooms and what joins them
+//! ([`super::building`]) are written as that, not as they're built: read
+//! back, they're built again (over the threads, quicker than reading all
+//! that's in them would be).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bevy_math::Vec3;
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
 
+use super::building::{Building, Finish, Fixture, Glazing, Link, Look, Room, Trim, Use, Way};
 use super::lighting::{Baked, Lamp};
-use super::mesh::{Pane, world_uv};
+use super::mesh::{Mat, Pane, Walls, world_uv};
 use super::{MAT_COUNT, NavEdge, NavGraph, World};
 use crate::build::MeshBuf;
 
 const MAGIC: [u8; 8] = *b"mazeworl";
 /// Which version of the format (written after the magic): a world baked
 /// in another isn't read.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// How much of the world (uncompressed) is compressed on its own.
 const CHUNK: usize = 1 << 22;
 
@@ -81,7 +88,8 @@ pub fn read(bytes: &[u8]) -> Result<World, String> {
     unpacked.into_iter().collect::<Result<(), String>>()?;
     drop(outs);
     let mut i = In { bytes: &raw, at: 0 };
-    let w = get(&mut i)?;
+    let mut w = get(&mut i)?;
+    w.raise();
     if i.at != raw.len() {
         return Err(format!("{} bytes left over", raw.len() - i.at));
     }
@@ -140,27 +148,29 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
         fall,
         sight,
         floor,
-        // (Not baked yet: read back, a world has none.)
-        buildings: _,
+        buildings,
+        built,
     } = w;
     if !build.pieces.is_empty() || !build.links.is_empty() || floor.is_some() {
         return Err("a world with props or a moving floor can't be baked yet".into());
     }
-    for m in meshes {
-        let MeshBuf { positions, normals, uvs, colors, indices, uv1 } = m;
-        o.floats(positions)?;
-        if plain {
-            o.floats(normals)?;
-            o.floats(uvs)?;
-            o.floats(colors)?;
-            o.u32s(indices)?;
-        } else {
-            o.runs(normals)?;
-            o.uvs(positions, normals, uvs)?;
-            o.runs(colors)?;
-            o.steps(indices)?;
+    if built.len() != buildings.len() {
+        return Err("a world with buildings not built can't be baked".into());
+    }
+    // (What's the buildings' own of the world is left out: built again,
+    // it's there again.)
+    fn rest<T: Clone>(all: &[T], theirs: impl Iterator<Item = std::ops::Range<u32>>) -> Result<Vec<T>, String> {
+        let mut keep = vec![true; all.len()];
+        for range in theirs {
+            keep.get_mut(range.start as usize..range.end as usize).ok_or("a building's share of the world isn't there")?.fill(false);
         }
-        o.floats(uv1)?;
+        Ok(all.iter().zip(keep).filter(|(_, keep)| *keep).map(|(x, _)| x.clone()).collect())
+    }
+    let collision = &rest(collision, built.iter().map(|b| b.collision.clone()))?;
+    let panes = &rest(panes, built.iter().map(|b| b.panes.clone()))?;
+    let lamps = &rest(lamps, built.iter().map(|b| b.lamps.clone()))?;
+    for m in meshes {
+        o.mesh(m, plain)?;
     }
     if plain {
         o.floats(&collision.iter().flatten().map(|p| p.to_array()).collect::<Vec<_>>())?;
@@ -172,6 +182,10 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
         for v in [centre, along, up, normal] {
             o.vec3(v);
         }
+    }
+    o.len(buildings.len())?;
+    for b in buildings {
+        o.building(b, plain)?;
     }
     let NavGraph { nodes, edges, adj, indoor, covered, building, grid: _ } = nav;
     o.vec3s(nodes)?;
@@ -231,21 +245,11 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
 fn get(i: &mut In) -> Result<World, String> {
     let mut meshes: [MeshBuf; MAT_COUNT] = Default::default();
     for m in &mut meshes {
-        let positions = i.floats()?;
-        let n = positions.len();
-        let normals = i.runs(n)?;
-        let uvs = i.uvs(&positions, &normals)?;
-        let (colors, indices, uv1) = (i.runs(n)?, i.steps()?, i.floats()?);
-        if !(uv1.is_empty() || uv1.len() == n) {
-            return Err("a mesh's vertices not all there".into());
-        }
-        if indices.len() % 3 != 0 || indices.iter().any(|k| *k as usize >= n) {
-            return Err("a mesh's triangles not all there".into());
-        }
-        *m = MeshBuf { positions, normals, uvs, colors, indices, uv1 };
+        *m = i.mesh()?;
     }
     let collision = i.collision(&meshes)?;
     let panes = (0..i.many(48)?).map(|_| Ok(Pane { centre: i.vec3()?, along: i.vec3()?, up: i.vec3()?, normal: i.vec3()? })).collect::<Result<_, String>>()?;
+    let buildings = (0..i.many(40)?).map(|_| i.building()).collect::<Result<Vec<_>, String>>()?;
     let nodes = i.vec3s()?;
     let edges = (0..i.many(21)?)
         .map(|_| Ok(NavEdge { a: i.u32()?, b: i.u32()?, via: i.vec3s()?, cost: i.f32()?, jumps: i.u8()? != 0, width: i.f32()? }))
@@ -301,7 +305,8 @@ fn get(i: &mut In) -> Result<World, String> {
         fall,
         sight,
         floor: None,
-        buildings: Vec::new(),
+        buildings,
+        built: Vec::new(),
     })
 }
 
@@ -400,6 +405,115 @@ impl Out {
             self.vec3(*p);
         }
         Ok(())
+    }
+
+    fn vec2(&mut self, v: Vec2) {
+        self.f32(v.x);
+        self.f32(v.y);
+    }
+
+    /// What something's made of, and its colour.
+    fn stuff(&mut self, (mat, color): (Mat, LinearRgba)) {
+        self.u8(mat as u8);
+        for c in [color.red, color.green, color.blue, color.alpha] {
+            self.f32(c);
+        }
+    }
+
+    fn maybe_stuff(&mut self, stuff: Option<(Mat, LinearRgba)>) {
+        self.u8(stuff.is_some() as u8);
+        if let Some(stuff) = stuff {
+            self.stuff(stuff);
+        }
+    }
+
+    /// A mesh: shortly, or `plain`, as it is.
+    fn mesh(&mut self, m: &MeshBuf, plain: bool) -> Result<(), String> {
+        let MeshBuf { positions, normals, uvs, colors, indices, uv1 } = m;
+        self.floats(positions)?;
+        if plain {
+            self.floats(normals)?;
+            self.floats(uvs)?;
+            self.floats(colors)?;
+            self.u32s(indices)?;
+        } else {
+            self.runs(normals)?;
+            self.uvs(positions, normals, uvs)?;
+            self.runs(colors)?;
+            self.steps(indices)?;
+        }
+        self.floats(uv1)
+    }
+
+    /// A building, as its rooms and what joins them.
+    fn building(&mut self, b: &Building, plain: bool) -> Result<(), String> {
+        let Building { o, d, n, base, grounded, looks, rooms, links, trim } = b;
+        for v in [*o, *d, *n] {
+            self.vec2(v);
+        }
+        self.f32(*base);
+        self.u8(*grounded as u8);
+        self.len(looks.len())?;
+        for &Look { outside: Walls { mat, color, foot, facade }, glazing, margin, plaster, floor, finish: Finish { walls, ceiling, wet, lamps }, roof } in looks {
+            self.stuff((mat, color));
+            self.f32(foot);
+            self.u8(facade.is_some() as u8);
+            self.vec2(facade.map_or(Vec2::ZERO, Vec2::from));
+            self.u8(glazing.is_some() as u8);
+            let Glazing { across, up } = glazing.unwrap_or(Glazing { across: (0.0, 0.0), up: (0.0, 0.0) });
+            for x in [across.0, across.1, up.0, up.1, margin] {
+                self.f32(x);
+            }
+            self.stuff((walls, plaster));
+            self.stuff(floor);
+            self.u8(ceiling as u8);
+            self.maybe_stuff(wet);
+            self.u8(match lamps {
+                Fixture::Panel => 0,
+                Fixture::Pendant => 1,
+                Fixture::Strip => 2,
+            });
+            self.stuff(roof);
+        }
+        self.len(rooms.len())?;
+        for Room { outline, y, kind, look, floor } in rooms {
+            self.len(outline.len())?;
+            for p in outline {
+                self.vec2(*p);
+            }
+            self.vec2(Vec2::from(*y));
+            self.u8(match kind {
+                Use::Room => 0,
+                Use::Hall => 1,
+                Use::Stairs { head } => 2 + head,
+            });
+            self.u8(*look);
+            self.maybe_stuff(*floor);
+        }
+        self.len(links.len())?;
+        for &Link { a, b, at, way } in links {
+            self.u32(a);
+            self.u32(b);
+            self.vec2(at);
+            let (kind, sizes) = match way {
+                Way::Open => (0, [0.0; 3]),
+                Way::Rail => (1, [0.0; 3]),
+                Way::Flight => (2, [0.0; 3]),
+                Way::Door { w, h } => (3, [w, h, 0.0]),
+                Way::Window { w, sill, head, glass } => (4 + glass as u8, [w, sill, head]),
+            };
+            self.u8(kind);
+            for x in sizes {
+                self.f32(x);
+            }
+        }
+        let Trim { meshes, collision } = trim;
+        self.len(meshes.len())?;
+        for (mat, m) in meshes {
+            self.u8(*mat as u8);
+            self.mesh(m, plain)?;
+        }
+        self.floats(&collision.iter().flatten().map(|p| p.to_array()).collect::<Vec<_>>())
     }
 
     fn bools(&mut self, v: &[bool]) -> Result<(), String> {
@@ -601,6 +715,101 @@ impl<'a> In<'a> {
         Ok(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
     }
 
+    fn vec2(&mut self) -> Result<Vec2, String> {
+        Ok(Vec2::new(self.f32()?, self.f32()?))
+    }
+
+    fn mat(&mut self) -> Result<Mat, String> {
+        Mat::ALL.get(self.u8()? as usize).copied().ok_or_else(|| "something made of nothing known".to_string())
+    }
+
+    fn stuff(&mut self) -> Result<(Mat, LinearRgba), String> {
+        Ok((self.mat()?, LinearRgba { red: self.f32()?, green: self.f32()?, blue: self.f32()?, alpha: self.f32()? }))
+    }
+
+    fn maybe_stuff(&mut self) -> Result<Option<(Mat, LinearRgba)>, String> {
+        Ok(if self.u8()? != 0 { Some(self.stuff()?) } else { None })
+    }
+
+    /// A mesh written shortly by [`Out::mesh`].
+    fn mesh(&mut self) -> Result<MeshBuf, String> {
+        let positions = self.floats()?;
+        let n = positions.len();
+        let normals = self.runs(n)?;
+        let uvs = self.uvs(&positions, &normals)?;
+        let (colors, indices, uv1) = (self.runs(n)?, self.steps()?, self.floats()?);
+        if !(uv1.is_empty() || uv1.len() == n) {
+            return Err("a mesh's vertices not all there".into());
+        }
+        if indices.len() % 3 != 0 || indices.iter().any(|k| *k as usize >= n) {
+            return Err("a mesh's triangles not all there".into());
+        }
+        Ok(MeshBuf { positions, normals, uvs, colors, indices, uv1 })
+    }
+
+    /// A building written by [`Out::building`].
+    fn building(&mut self) -> Result<Building, String> {
+        let (o, d, n, base, grounded) = (self.vec2()?, self.vec2()?, self.vec2()?, self.f32()?, self.u8()? != 0);
+        let mut looks = Vec::new();
+        for _ in 0..self.many(60)? {
+            let ((mat, color), foot) = (self.stuff()?, self.f32()?);
+            let (facade, bays) = (self.u8()? != 0, self.vec2()?);
+            let glazed = self.u8()? != 0;
+            let (across, up, margin) = ((self.f32()?, self.f32()?), (self.f32()?, self.f32()?), self.f32()?);
+            let ((walls, plaster), floor, ceiling, wet) = (self.stuff()?, self.stuff()?, self.mat()?, self.maybe_stuff()?);
+            let lamps = match self.u8()? {
+                0 => Fixture::Panel,
+                1 => Fixture::Pendant,
+                _ => Fixture::Strip,
+            };
+            looks.push(Look {
+                outside: Walls { mat, color, foot, facade: facade.then_some((bays.x, bays.y)) },
+                glazing: glazed.then_some(Glazing { across, up }),
+                margin,
+                plaster,
+                floor,
+                finish: Finish { walls, ceiling, wet, lamps },
+                roof: self.stuff()?,
+            });
+        }
+        let mut rooms = Vec::new();
+        for _ in 0..self.many(16)? {
+            let outline = (0..self.many(8)?).map(|_| self.vec2()).collect::<Result<Vec<_>, String>>()?;
+            let (y, kind, look, floor) = (self.vec2()?, self.u8()?, self.u8()?, self.maybe_stuff()?);
+            let kind = match kind {
+                0 => Use::Room,
+                1 => Use::Hall,
+                head => Use::Stairs { head: head - 2 },
+            };
+            if outline.len() < 3 || look as usize >= looks.len() {
+                return Err("a room not all there".into());
+            }
+            rooms.push(Room { outline, y: (y.x, y.y), kind, look, floor });
+        }
+        let mut links = Vec::new();
+        for _ in 0..self.many(29)? {
+            let (a, b, at, kind) = (self.u32()?, self.u32()?, self.vec2()?, self.u8()?);
+            let [w, x, y] = [self.f32()?, self.f32()?, self.f32()?];
+            let way = match kind {
+                0 => Way::Open,
+                1 => Way::Rail,
+                2 => Way::Flight,
+                3 => Way::Door { w, h: x },
+                _ => Way::Window { w, sill: x, head: y, glass: kind == 5 },
+            };
+            links.push(Link { a, b, at, way });
+        }
+        let mut meshes = Vec::new();
+        for _ in 0..self.many(21)? {
+            meshes.push((self.mat()?, self.mesh()?));
+        }
+        let collision = match self.floats::<3>()?.as_chunks::<3>() {
+            (tris, []) => tris.iter().map(|t| t.map(Vec3::from_array)).collect(),
+            _ => return Err("a building's trim not all there".into()),
+        };
+        Ok(Building { o, d, n, base, grounded, looks, rooms, links, trim: Trim { meshes, collision } })
+    }
+
     fn vec3s(&mut self) -> Result<Vec<Vec3>, String> {
         Ok(self.floats::<3>()?.into_iter().map(Vec3::from_array).collect())
     }
@@ -717,7 +926,15 @@ mod tests {
         let file = write(&w).unwrap();
         let back = read(&file).unwrap();
         assert!(plain(&back) == plain(&w), "not the same");
-        assert!(w.lightmap.is_some() && !w.lamps.is_empty() && !w.panes.is_empty(), "the valley has lit rooms and glass to check");
+        // Its buildings are built again: what's theirs of the world is
+        // there as it was, and their own meshes and lightmaps.
+        assert!(w.built.len() == 2 && back.built.len() == 2 && !w.lamps.is_empty() && !w.panes.is_empty(), "the valley has lit rooms and glass to check");
+        assert!(back.collision == w.collision && back.panes == w.panes && back.lamps.len() == w.lamps.len());
+        for (a, b) in w.built.iter().zip(&back.built) {
+            assert!(a.collision == b.collision && a.panes == b.panes && a.lamps == b.lamps && !a.collision.is_empty() && !a.lamps.is_empty());
+            assert!(a.meshes.len() == b.meshes.len() && a.meshes.iter().zip(&b.meshes).all(|(x, y)| x.0 == y.0 && x.1.positions == y.1.positions && x.1.uv1 == y.1.uv1));
+            assert_eq!(a.lightmap.as_ref().map(|l| &l.texels), b.lightmap.as_ref().map(|l| &l.texels));
+        }
         // The shorter ways of writing some of it all came into it.
         let (mut worked_out, mut theirs, mut not) = (0, 0, 0);
         for m in &w.meshes {

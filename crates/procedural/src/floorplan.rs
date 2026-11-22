@@ -78,6 +78,21 @@ impl Indoors {
     pub fn edge(&mut self, a: u32, b: u32, via: Vec<Vec3>, width: f32) {
         self.edges.push((a, b, via, width));
     }
+
+    /// Another's ways added to these (one building's to all of them).
+    pub fn append(&mut self, other: Indoors) {
+        let first = self.nodes.len() as u32;
+        self.nodes.extend(other.nodes);
+        self.edges.extend(other.edges.into_iter().map(|(a, b, via, width)| (a + first, b + first, via, width)));
+        for (mine, theirs) in [(&mut self.doors, other.doors), (&mut self.roofs, other.roofs), (&mut self.heads, other.heads)] {
+            mine.extend(theirs.into_iter().map(|k| k + first));
+        }
+        self.pending.extend(other.pending.into_iter().map(|(mut floor, walls)| {
+            floor.there.iter_mut().for_each(|k| *k += first);
+            (floor, walls)
+        }));
+        self.walls.extend(other.walls);
+    }
 }
 
 /// A storey's floor, to lay nodes and edges on: its height, its outline
@@ -291,13 +306,27 @@ impl Floor {
 /// indoors, those under a roof covered, and each with its building (see
 /// [`NavGraph::indoor`], [`NavGraph::covered`], [`NavGraph::building`]).
 pub fn merge(nav: &mut NavGraph, b: &mut super::mesh::Builder) {
-    let mut indoors = std::mem::take(&mut b.indoors);
+    // First the buildings are built (each on its own: see
+    // [`super::building`]): what's solid of them, their panes of glass and
+    // their lamps go with the world's, and which are whose is kept.
+    let from = b.built.len();
+    for (building, raised) in b.buildings[from..].iter().zip(super::building::raise_all(&b.buildings[from..])) {
+        let (built, indoors) = raised.settle(building, &mut b.collision, &mut b.panes, &mut b.raised);
+        b.indoors.append(indoors);
+        b.built.push(built);
+    }
+    let indoors = std::mem::take(&mut b.indoors);
     if indoors.nodes.is_empty() {
         return;
     }
     let (min, max) = b.solid_bounds();
     let cell = ((max - min + Vec3::splat(8.0)).element_product() / 2.0e6).cbrt().max(3.0);
-    let world = &mut CollisionWorld::new(b.collision.clone(), cell);
+    join(nav, indoors, &mut CollisionWorld::new(b.collision.clone(), cell));
+}
+
+/// [`merge`], of the ways `indoors` into `nav`, the world as `world` has
+/// it (all of it built).
+pub fn join(nav: &mut NavGraph, mut indoors: Indoors, world: &mut CollisionWorld) {
     let near = &mut Vec::new();
     // The roofs, round what went up on them (more closely spaced: what's
     // left of a roof between what's on it and its edge may be narrow).

@@ -271,6 +271,14 @@ fn light(lamps: &[Lamp], of: &[u32], bounce: [f32; 3], p: Vec3, n: Vec3) -> [f32
 /// Bake the lamps' light into an atlas, and give every vertex in `b` its
 /// place in it (its second UVs). None if there are no lamps.
 pub fn bake(b: &mut Builder) -> Option<Baked> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    bake_within(b, (MOST * MOST) as f32 * FILL, threads)
+}
+
+/// [`bake`], into an atlas of no more than `most` texels (its texels as
+/// big as that takes), worked out over `threads` threads (one: on this
+/// one).
+pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> {
     let clock = std::time::Instant::now();
     let lights = std::mem::take(&mut b.lights);
     if lights.lamps.is_empty() {
@@ -300,32 +308,30 @@ pub fn bake(b: &mut Builder) -> Option<Baked> {
         .collect();
     // The faces in lit spaces (each one's space looked for over the
     // threads), by plane and space: a patch for each.
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
     let faces: Vec<(usize, u32, u32, bool)> = Mat::ALL
         .into_iter()
         .filter(|m| !matches!(m, Mat::Water | Mat::Glass | Mat::Lamp))
         .flat_map(|m| lights.polys[m as usize].iter().map(move |&(first, count, fitting)| (m as usize, first, count, fitting)))
         .collect();
     let bufs = &b.bufs;
-    let found: Vec<Option<(Vec3, Vec3, u32)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = faces
-            .chunks(faces.len().div_ceil(threads).max(1))
-            .map(|chunk| {
-                scope.spawn(|| {
-                    chunk
-                        .iter()
-                        .map(|&(mat, first, count, _)| {
-                            let buf = &bufs[mat];
-                            let normal = Vec3::from_array(buf.normals[first as usize]);
-                            let centre = (first..first + count).map(|i| Vec3::from_array(buf.positions[i as usize])).sum::<Vec3>() / count as f32;
-                            index.find(spaces, centre + normal * OFF).filter(lit).map(|space| (centre, normal, space))
-                        })
-                        .collect::<Vec<_>>()
-                })
+    let spaces_of = |chunk: &[(usize, u32, u32, bool)]| -> Vec<Option<(Vec3, Vec3, u32)>> {
+        chunk
+            .iter()
+            .map(|&(mat, first, count, _)| {
+                let buf = &bufs[mat];
+                let normal = Vec3::from_array(buf.normals[first as usize]);
+                let centre = (first..first + count).map(|i| Vec3::from_array(buf.positions[i as usize])).sum::<Vec3>() / count as f32;
+                index.find(spaces, centre + normal * OFF).filter(lit).map(|space| (centre, normal, space))
             })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().expect("a baking thread")).collect()
-    });
+            .collect()
+    };
+    let found: Vec<Option<(Vec3, Vec3, u32)>> = match threads {
+        0 | 1 => spaces_of(&faces),
+        _ => std::thread::scope(|scope| {
+            let handles: Vec<_> = faces.chunks(faces.len().div_ceil(threads).max(1)).map(|chunk| scope.spawn(|| spaces_of(chunk))).collect();
+            handles.into_iter().flat_map(|h| h.join().expect("a baking thread")).collect()
+        }),
+    };
     let mut patches: Vec<Patch> = Vec::new();
     let mut fittings: Vec<(usize, u32, u32, u32)> = Vec::new();
     // (Each face with its patch.)
@@ -377,7 +383,7 @@ pub fn bake(b: &mut Builder) -> Option<Baked> {
         sizes.filter(|s| !tiny(*s)).map(|(w, h)| (w + 2 * GUTTER) * (h + 2 * GUTTER)).sum::<usize>() + (spaces.len() + 1) * 9
     };
     let mut texel = FINEST;
-    while need(texel) as f32 > (MOST * MOST) as f32 * FILL && texel < 16.0 {
+    while need(texel) as f32 > most.min((MOST * MOST) as f32 * FILL) && texel < 16.0 {
         texel *= 1.1;
     }
     let needed = need(texel);
@@ -425,11 +431,14 @@ pub fn bake(b: &mut Builder) -> Option<Baked> {
         out
     };
     // (Every so many to each thread: they're biggest first.)
-    let filled: Vec<Vec<(usize, Vec<u32>)>> = std::thread::scope(|scope| {
-        let (order, fill, patches) = (&order, &fill, &patches);
-        let handles: Vec<_> = (0..threads).map(|t| scope.spawn(move || order.iter().skip(t).step_by(threads).map(|&k| (k, fill(&patches[k]))).collect::<Vec<_>>())).collect();
-        handles.into_iter().map(|h| h.join().expect("a baking thread")).collect()
-    });
+    let filled: Vec<Vec<(usize, Vec<u32>)>> = match threads {
+        0 | 1 => vec![order.iter().map(|&k| (k, fill(&patches[k]))).collect()],
+        _ => std::thread::scope(|scope| {
+            let (order, fill, patches) = (&order, &fill, &patches);
+            let handles: Vec<_> = (0..threads).map(|t| scope.spawn(move || order.iter().skip(t).step_by(threads).map(|&k| (k, fill(&patches[k]))).collect::<Vec<_>>())).collect();
+            handles.into_iter().map(|h| h.join().expect("a baking thread")).collect()
+        }),
+    };
     for (k, values) in filled.into_iter().flatten() {
         let p = &patches[k];
         let (w, h) = p.size;
@@ -543,15 +552,20 @@ mod tests {
     #[test]
     fn a_city_is_baked_and_open_country_isnt() {
         use crate::{Kind, ProcSettings, generate};
-        // A city: lamps, an atlas no bigger than it may be, its texels
-        // half a metre, every vertex of every mesh placed in it.
+        // A city: lamps, an atlas for each building that has them, no
+        // bigger than it may be, every vertex of every mesh of the
+        // building's placed in it. (The rest of the world isn't lit.)
         let w = generate(&ProcSettings { kind: Kind::City, ..Default::default() }, 4).unwrap();
-        let baked = w.lightmap.as_ref().expect("a lightmap");
-        assert!(!w.lamps.is_empty() && baked.width as usize <= MOST && baked.height as usize <= MOST);
-        assert_eq!(baked.texel, FINEST);
-        for buf in w.meshes.iter().filter(|b| !b.positions.is_empty()) {
-            assert!(buf.lightmapped());
+        assert!(!w.lamps.is_empty() && w.lightmap.is_none() && w.built.len() > 100);
+        for built in &w.built {
+            let baked = built.lightmap.as_ref().expect("a lightmap");
+            assert!(baked.width as usize <= MOST && baked.height as usize <= MOST && baked.texel >= FINEST);
+            assert!(built.meshes.iter().all(|(_, buf)| buf.lightmapped()) && built.far.iter().all(|(_, buf)| !buf.lightmapped()));
+            assert!(!built.lamps.is_empty() && built.lamps.end as usize <= w.lamps.len());
         }
+        // (A house's texels are as fine as any; a tower's coarser, to fit.)
+        let texels: Vec<f32> = w.built.iter().filter_map(|b| b.lightmap.as_ref()).map(|l| l.texel).collect();
+        assert!(texels.contains(&FINEST) && texels.iter().any(|t| *t > FINEST), "all {} m", texels[0]);
         // Terrain: no buildings to go into, no lamps, nothing baked.
         let w = generate(&ProcSettings { kind: Kind::Terrain, ..Default::default() }, 4).unwrap();
         assert!(w.lightmap.is_none() && w.lamps.is_empty() && w.meshes.iter().all(|b| b.uv1.is_empty()));

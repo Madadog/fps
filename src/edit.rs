@@ -575,7 +575,9 @@ fn rise(current: &mut CurrentWorld, stroke: &mut Stroke, dab: &Dab, reach: (f32,
     // seen to be elsewhere at a glance.)
     let span = dab.span();
     let under = |p: &Vec3| p.x >= span.0.x && p.x <= span.1.x && p.z >= span.0.y && p.z <= span.1.y;
-    for (k, p) in w.nav.nodes.iter_mut().enumerate().filter(|(_, p)| under(p)) {
+    // (Not those in buildings: a building stays where it stands.)
+    let indoor = &w.nav.indoor;
+    for (k, p) in w.nav.nodes.iter_mut().enumerate().filter(|(k, p)| under(p) && !indoor[*k]) {
         let by = dab.at(p.xz());
         if by != 0.0 {
             stroke.nodes.entry(k as u32).or_insert(p.y);
