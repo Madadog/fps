@@ -25,27 +25,29 @@
 //! ground under it in triangles as fine as its lattice, a couple of
 //! thousand of them, and each touch goes over those again (drawn and
 //! solid), has their squares drawn again and their plots made again. A
-//! few milliseconds a frame, on open ground; more where there's a lot
-//! standing on it, as everything in a brush's column moves with it:
-//! beside a tower, that's the tower, every floor of it, and a third of a
-//! second a frame. And the first touch of a square takes it out of the
-//! world's meshes, which has each mesh it's taken from sent to be drawn
-//! again whole: nothing to notice for a part of a mesh, but a city's
-//! meshes are too many parts to be drawn in parts, and each is all there
-//! is of what it's made of, the insides of its buildings too (a couple of
-//! million corners for the biggest). A fraction of a second on its open
-//! ground; a second and more beside a building.
+//! few milliseconds a frame, on open ground. And the first touch of a
+//! square takes it out of the world's meshes, which has each mesh it's
+//! taken from sent to be drawn again whole: nothing to notice for a part
+//! of a mesh, but a city's meshes are too many parts to be drawn in
+//! parts, and each is all there is of what it's made of: a fraction of a
+//! second, the first time.
 //!
 //! A brush moves everything in its column together, so trees and walls
 //! keep their shape as the ground under them moves; the pieces put up stay
-//! as they were built, whatever's done to the ground about them. What
-//! stands on rising ground goes up with it (the props and vehicles moved
-//! by as much as the ground under them, each frame: it rises faster than
-//! they could be pushed out of it); whatever ends up under ground that
-//! came up all at once (a pit taken back with something in it) is set down
-//! on top of it. Glass in the way of a brush or a cut breaks. Z takes back
-//! a piece put up or taken down, and a stroke of a brush or a cut, as it
-//! does anything spawned.
+//! as they were built, whatever's done to the ground about them, and so
+//! do the buildings that are kept as rooms ([`crate::rooms`]: drawn and
+//! solid on their own, and changed with tools of their own), with the
+//! ways inside them: the ground can be raised into one, or dug out from
+//! under it. (Beside a tall one a touch still costs more than on open
+//! ground: the simulation's plots there are made again with all of the
+//! building that's over them. Some 90 ms a frame by the city's spire.)
+//! What stands on rising ground goes up with it (the props and vehicles
+//! moved by as much as the ground under them, each frame: it rises faster
+//! than they could be pushed out of it); whatever ends up under ground
+//! that came up all at once (a pit taken back with something in it) is set
+//! down on top of it. Glass by a cut breaks. Z takes back a piece put up
+//! or taken down, and a stroke of a brush or a cut, as it does anything
+//! spawned.
 
 use std::collections::{HashMap, HashSet};
 
@@ -464,8 +466,8 @@ fn spot(p: Vec2) -> [i32; 2] {
 
 /// One touch of a brush, at work about the height `level`: what's under
 /// it cut along the brush's lattice and moved, in what's drawn and what's
-/// solid alike; the ways through it moved with the ground; glass in it
-/// broken. Whether anything moved.
+/// solid alike; the ways through it moved with the ground. Whether
+/// anything moved.
 fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mut CollisionWorld, current: &mut CurrentWorld, draw: &mut Draw) -> bool {
     let over = (dab.centre - Vec2::splat(dab.radius), dab.centre + Vec2::splat(dab.radius));
     take_out(edits, draw, over);
@@ -546,12 +548,6 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     // (Out to the last of its lattice's points, a step past its rim at
     // most: what's between one that moves and one that doesn't moves.)
     let span = dab.span();
-    let under = |p: Vec3| p.x >= span.0.x && p.x <= span.1.x && p.z >= span.0.y && p.z <= span.1.y;
-    let glass: Vec<(u32, Vec3)> =
-        world.panes().iter().enumerate().map(|(k, p)| (k as u32, p.centre)).filter(|(k, c)| under(*c) && !world.pane_broken(*k) && dab.at(c.xz()) != 0.0).collect();
-    for (k, centre) in glass {
-        world.break_pane(k, centre, Vec3::ZERO);
-    }
     if any {
         edits.stretch(span.0, span.1);
         stroke.span = wider(stroke.span, span);

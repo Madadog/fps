@@ -99,7 +99,10 @@
 //!   plaster|tiles|parquet|glass), span (x,y,z: across, up, away), thick
 //!   and lift (m), snap (0|1); the terrain tools (spawn=raise, lower,
 //!   flatten, smooth with hold=Right@FROM-TO; cut with press=Right@N):
-//!   brush (m, its reach) and strength (m/s); turn (FRAME:YAW:PITCH,... turns the view by so many
+//!   brush (m, its reach) and strength (m/s); the room tools (spawn=room,
+//!   room_wall, doorway, window, knock_out with press=Right@N, aimed by
+//!   eye and look: a new room's as big as span says, a room on open
+//!   ground of mat's walls); turn (FRAME:YAW:PITCH,... turns the view by so many
 //!   degrees at that frame, to aim the joint tool at one thing then another); press and hold also take Fire and Right
 //!   (the left and right mouse buttons; Middle is the middle one), wheel
 //!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)

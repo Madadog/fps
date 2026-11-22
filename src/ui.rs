@@ -978,7 +978,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                     });
                     note = Some(
                         "Pick it, close the menu, and hold right click on the ground: the ring shows the brush. What stands in it \
-                         moves with the ground. Z takes back a stroke.",
+                         moves with the ground, but for buildings with rooms, which stay as they are. Z takes back a stroke.",
                     );
                 } else {
                     note = Some("Pick it, close the menu, and right click: a ball this big is cut out of the world there. Z puts it back.");

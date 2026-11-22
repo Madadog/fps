@@ -23,6 +23,7 @@
 //! about it: `edit`), its lamps the old ones', and the ways about it are
 //! laid again and joined to the streets. Z takes a change back.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use bevy::pbr::Lightmap;
@@ -298,17 +299,48 @@ fn rebuild(
     }
     let mut built = Built { meshes: raised.meshes, far: raised.far, lightmap: raised.lightmap, ..default() };
     (stood.full, stood.far, stood.lightmap) = draw(stood.near, &mut built, commands, meshes, images, assets);
-    // Solid: the old triangles out, the new ones in, and the simulation
-    // told where.
-    for i in stood.solid.drain(..).flatten() {
-        if !world.removed(i) {
-            edits.unsettle([&world.tri(i)]);
-            world.remove_triangle(i);
+    // Solid: of the old triangles, those that aren't there any more out,
+    // and of the new ones, those that weren't there in (most of a
+    // building is as it was, whatever's done to a room of it); and the
+    // simulation told where.
+    let bits = |t: &[Vec3; 3]| t.map(|p| p.to_array().map(f32::to_bits));
+    let mut was: HashMap<[[u32; 3]; 3], Vec<u32>> = HashMap::new();
+    for i in stood.solid.drain(..).flatten().filter(|i| !world.removed(*i)) {
+        was.entry(bits(&world.tri(i))).or_default().push(i);
+    }
+    let (mut kept, mut new): (Vec<u32>, Vec<[Vec3; 3]>) = (Vec::new(), Vec::new());
+    for t in &raised.collision {
+        match was.get_mut(&bits(t)).and_then(Vec::pop) {
+            Some(i) => kept.push(i),
+            None => new.push(*t),
         }
     }
-    let first = world.add_triangles(&raised.collision, TAG + k as u32);
-    edits.unsettle(&raised.collision);
-    stood.solid.push(first..first + raised.collision.len() as u32);
+    let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+    let mut gone: Vec<u32> = was.into_values().flatten().collect();
+    gone.sort_unstable();
+    for i in gone {
+        let t = world.tri(i);
+        edits.unsettle([&t]);
+        (lo, hi) = t.iter().fold((lo, hi), |(lo, hi), p| (lo.min(p.xz()), hi.max(p.xz())));
+        world.remove_triangle(i);
+    }
+    let first = world.add_triangles(&new, TAG + k as u32);
+    edits.unsettle(&new);
+    (lo, hi) = new.iter().flatten().fold((lo, hi), |(lo, hi), p| (lo.min(p.xz()), hi.max(p.xz())));
+    if lo.x <= hi.x {
+        edits.stretch(lo - 0.5, hi + 0.5);
+    }
+    // (Which are its own, in as few stretches as they come to.)
+    kept.sort_unstable();
+    for i in kept {
+        match stood.solid.last_mut() {
+            Some(last) if last.end == i => last.end += 1,
+            _ => stood.solid.push(i..i + 1),
+        }
+    }
+    if !new.is_empty() {
+        stood.solid.push(first..first + new.len() as u32);
+    }
     // Its glass, and its lamps (the old ones put out).
     world.retire_panes(stood.panes.clone());
     let first = world.add_panes(&raised.panes);
@@ -321,12 +353,13 @@ fn rebuild(
     // Where it reaches now, and where it did.
     let (was, now) = (stood.bounds, building.bounds());
     stood.bounds = now;
-    for (lo, hi) in [was, now].into_iter().filter(|(lo, hi)| lo.x < hi.x) {
-        edits.stretch(lo.xz() - 1.0, hi.xz() + 1.0);
-        (w.min, w.max) = (w.min.min(lo), w.max.max(hi));
+    if now.0.x < now.1.x {
+        (w.min, w.max) = (w.min.min(now.0), w.max.max(now.1));
     }
+    // (As the world has it built: its triangles are no longer one stretch
+    // of the world's, so none are said to be.)
     if let Some(built) = w.built.get_mut(k) {
-        (built.collision, built.panes, built.lamps, built.bounds) = (stood.solid[0].clone(), stood.panes.clone(), stood.lamps.clone(), now);
+        (built.collision, built.panes, built.lamps, built.bounds) = (0..0, stood.panes.clone(), stood.lamps.clone(), now);
     }
     // The ways about it: the old ones out of the world's, the new ones in,
     // joined to the streets.
@@ -635,12 +668,16 @@ mod tests {
         // from outside it, joined to the building's ways and the streets'.
         assert!(site.clear(outside, inside), "no way through");
         let stood = &site.w.resource::<Standing>().0[k];
-        assert!(stood.solid != solid && stood.solid.len() == 1 && !stood.full.is_empty() && !stood.far.is_empty());
+        assert!(stood.solid != solid && !stood.full.is_empty() && !stood.far.is_empty());
+        // (Most of them the ones they were: only what the doorway changed
+        // went, and came.)
         let world = site.w.resource::<CollisionWorld>();
-        assert!(stood.solid[0].clone().all(|i| world.tag(i) == Some(TAG + k as u32)) && solid[0].clone().all(|i| world.removed(i)));
+        let own: Vec<u32> = stood.solid.iter().cloned().flatten().collect();
+        assert!(own.iter().all(|i| world.tag(*i) == Some(TAG + k as u32) && !world.removed(*i)));
+        let (old, kept) = (solid[0].len(), own.iter().filter(|i| solid[0].contains(i)).count());
+        assert!(kept * 10 > old * 7 && kept < old && solid[0].clone().filter(|i| world.removed(*i)).count() == old - kept, "{kept} of {old} kept");
         let w = site.world();
         assert!(w.lamps.len() > lamps && stood.lamps.end as usize == w.lamps.len() && w.lamps[stood.lamps.start as usize..].iter().all(|l| l.power > 0.0));
-        assert_eq!(w.built[k].collision, stood.solid[0]);
         assert_eq!(ways_in(&site), 1, "no way in at the new door");
         let nav = &site.world().nav;
         let door = (0..nav.nodes.len()).find(|n| nav.indoor[*n] && !nav.covered[*n] && nav.nodes[*n].distance(mid + out * 1.2 - Vec3::Y * 1.2) < 0.8).unwrap();
