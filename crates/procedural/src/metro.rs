@@ -582,6 +582,7 @@ fn statue(b: &mut Builder, base: Vec3, front: Vec3) {
 /// The spire: the tallest tower, filling the block north of the plaza,
 /// with a crown and a mast.
 fn spire(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts) {
+    let mark = b.mark();
     let c = Vec2::new(556.0, 202.0);
     let half = 22.0;
     let (lo, hi) = (c - Vec2::splat(half), c + Vec2::splat(half));
@@ -605,11 +606,13 @@ fn spire(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts)
         y += h;
     }
     b.beam(Mat::Plain, at(c, y), at(c, y + 45.0), 0.4, srgb(0.85, 0.85, 0.88), true);
+    city::raise(b, mark);
 }
 
 /// The cathedral, on the old town's block west of the market, its front on
 /// the market: a nave with a dome over its crossing and a bell tower.
 fn cathedral(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts) {
+    let mark = b.mark();
     let (lo, hi) = (Vec2::new(84.0, 312.0), Vec2::new(144.0, 368.0));
     let stone = srgb(0.86, 0.82, 0.72);
     let outside = Walls { mat: Mat::Flats, color: stone, foot: 0.8, facade: Some((3.6, 5.0)) };
@@ -636,6 +639,7 @@ fn cathedral(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Cou
     let foot = [t + Vec2::new(-4.0, -4.0), t + Vec2::new(4.0, -4.0), t + Vec2::new(4.0, 4.0), t + Vec2::new(-4.0, 4.0)];
     b.prism(&foot, 10.0, 38.0, Walls { mat: Mat::Brick, color: stone, foot: 0.85, facade: None }, Some((Mat::Plain, stone)), None, true);
     cone(b, at(t, 38.0), 14.0, 5.6, 4, srgb(0.36, 0.3, 0.3), true);
+    city::raise(b, mark);
 }
 
 /// The market square: paving, stalls under striped awnings, a well.
@@ -661,6 +665,7 @@ fn market(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
 /// The school (its block in the suburbs): a three-storey building along the
 /// street and a sports field marked out behind it.
 fn school(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts) {
+    let mark = b.mark();
     let (lo, hi) = (Vec2::new(442.0, 856.0), Vec2::new(534.0, 876.0));
     let outside = Walls { mat: Mat::Flats, color: srgb(0.86, 0.66, 0.5), foot: 0.8, facade: Some((3.2, 3.4)) };
     let s = shell_on((lo, hi), Vec2::NEG_Y, 3, 3.4, outside, Some(FLATS_GLASS), srgb(0.5, 0.5, 0.52), ((Mat::Parquet, srgb(0.66, 0.52, 0.38)), Finish { lamps: Fixture::Panel, ..Finish::PLAIN }));
@@ -682,6 +687,7 @@ fn school(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts
         }
         b.post(Mat::Plain, m, Vec2::Y, Vec2::new(3.66, 0.06), 2.34, 2.46, line, true);
     }
+    city::raise(b, mark);
 }
 
 /// The harbour's quayside: cranes over stacks of containers along it, and

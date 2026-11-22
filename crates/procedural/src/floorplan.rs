@@ -280,11 +280,6 @@ impl Floor {
     }
 }
 
-/// Of `nodes` (laid on a floor), the one at `p` across (if it was laid).
-pub fn found(nodes: &[(Vec2, u32)], p: Vec2) -> Option<u32> {
-    nodes.iter().find(|(q, _)| q.distance(p) < 1e-3).map(|(_, k)| *k)
-}
-
 /// The ways about buildings put into the world's `nav`: the nodes and edges
 /// inside them (and on their roofs, laid now round what's been built on
 /// them, where there's room to stand under open sky); each door on the

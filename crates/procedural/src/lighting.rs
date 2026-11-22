@@ -31,38 +31,50 @@ pub struct Lamp {
     pub space: u32,
 }
 
-/// A space lit by its own lamps: an upright box, `u` along `d` and `v`
-/// along `n` from `o` (across), `y` up; in a round tower, only so far out
-/// from its middle (the inside of its walls).
-#[derive(Clone, Copy, Debug)]
+/// A space lit by its own lamps: a room, out to the middle of its walls.
+/// Its outline across (convex) and from what height to what; and the way
+/// its building's front runs (its floor's patch is laid along it).
+#[derive(Clone, Debug)]
 pub struct Space {
-    pub o: Vec2,
-    pub d: Vec2,
-    pub n: Vec2,
-    pub u: (f32, f32),
-    pub v: (f32, f32),
+    pub outline: Vec<Vec2>,
     pub y: (f32, f32),
-    pub round: Option<(Vec2, f32)>,
+    pub d: Vec2,
 }
 
 impl Space {
-    pub fn contains(&self, p: Vec3) -> bool {
-        let q = Vec2::new(p.x, p.z) - self.o;
-        let (u, v) = (q.dot(self.d), q.dot(self.n));
-        let within = self.round.is_none_or(|(c, r)| Vec2::new(p.x, p.z).distance(c) <= r);
-        (self.u.0..=self.u.1).contains(&u) && (self.v.0..=self.v.1).contains(&v) && (self.y.0..=self.y.1).contains(&p.y) && within
+    /// An upright box: from `lo` to `hi` across, `y.0` to `y.1` up.
+    pub fn boxed(lo: Vec2, hi: Vec2, y: (f32, f32)) -> Space {
+        Space { outline: vec![lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)], y, d: Vec2::X }
     }
 
-    /// Its corners across.
-    fn corners(&self) -> [Vec2; 4] {
-        let p = |u: f32, v: f32| self.o + self.d * u + self.n * v;
-        [p(self.u.0, self.v.0), p(self.u.1, self.v.0), p(self.u.1, self.v.1), p(self.u.0, self.v.1)]
+    pub fn contains(&self, p: Vec3) -> bool {
+        let (q, n) = (Vec2::new(p.x, p.z), self.outline.len());
+        // (On one side of every edge, whichever way round it goes.)
+        let (mut left, mut right) = (true, true);
+        for k in 0..n {
+            let (a, b) = (self.outline[k], self.outline[(k + 1) % n]);
+            let side = (b - a).perp_dot(q - a);
+            (left, right) = (left && side >= -1e-4, right && side <= 1e-4);
+        }
+        n >= 3 && (left || right) && (self.y.0..=self.y.1).contains(&p.y)
+    }
+
+    /// From where to where it reaches across.
+    fn bounds(&self) -> (Vec2, Vec2) {
+        self.outline.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), c| (a.min(*c), b.max(*c)))
+    }
+
+    /// Its middle, across.
+    fn middle(&self) -> Vec2 {
+        self.outline.iter().sum::<Vec2>() / self.outline.len().max(1) as f32
     }
 
     /// Its walls', floor's and ceiling's area.
     fn surface(&self) -> f32 {
-        let (w, d, h) = (self.u.1 - self.u.0, self.v.1 - self.v.0, self.y.1 - self.y.0);
-        2.0 * (w * d + w * h + d * h)
+        let n = self.outline.len();
+        let round: f32 = (0..n).map(|k| self.outline[k].distance(self.outline[(k + 1) % n])).sum();
+        let floor = (0..n).map(|k| self.outline[k].perp_dot(self.outline[(k + 1) % n])).sum::<f32>().abs() * 0.5;
+        round * (self.y.1 - self.y.0) + 2.0 * floor
     }
 }
 
@@ -157,7 +169,7 @@ struct Index {
 impl Index {
     fn new(spaces: &[Space]) -> Index {
         let bounds = |s: &Space| {
-            let (a, b) = s.corners().iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), c| (a.min(*c), b.max(*c)));
+            let (a, b) = s.bounds();
             (Vec3::new(a.x, s.y.0, a.y), Vec3::new(b.x, s.y.1, b.y))
         };
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -432,7 +444,7 @@ pub fn bake(b: &mut Builder) -> Option<Baked> {
     // facing its nearest lamp.)
     for (s, &(x, y)) in own.iter().enumerate() {
         let sp = &spaces[s];
-        let c = sp.o + sp.d * ((sp.u.0 + sp.u.1) * 0.5) + sp.n * ((sp.v.0 + sp.v.1) * 0.5);
+        let c = sp.middle();
         let mid = Vec3::new(c.x, sp.y.0 + 1.5, c.y);
         let towards = lamps_of[s].iter().map(|&k| lamps[k as usize].at).min_by(|a, b| a.distance(mid).total_cmp(&b.distance(mid)));
         let value = rgb9e5(light(lamps, &lamps_of[s], bounce[s], mid, towards.map_or(Vec3::Y, |l| (l - mid).normalize_or(Vec3::Y))));
@@ -478,7 +490,7 @@ mod tests {
     /// in the middle of its ceiling; and a floor outside it, unlit.
     fn room() -> Builder {
         let mut b = Builder::default();
-        let s = b.lights.space(Space { o: Vec2::ZERO, d: Vec2::X, n: Vec2::Y, u: (0.0, 6.0), v: (0.0, 4.0), y: (0.0, 3.0), round: None });
+        let s = b.lights.space(Space::boxed(Vec2::ZERO, Vec2::new(6.0, 4.0), (0.0, 3.0)));
         b.lights.lamp(Lamp { at: Vec3::new(3.0, 2.9, 2.0), color: [1.0, 1.0, 1.0], power: 1000.0, space: s });
         let at = Vec3::new;
         let grey = srgb(0.8, 0.8, 0.8);

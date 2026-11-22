@@ -1,0 +1,1654 @@
+//! Buildings, kept as what they're made from: rooms (the nodes) and what
+//! joins them (the connections), in the building's own frame. Everything
+//! else is worked out from those ([`Building::build`]): the walls, where
+//! they're thick and thin, the facade and its windows, the floors, ceilings
+//! and roofs, the stairs, the lamps, what's solid, and the ways about for
+//! creatures. Change the rooms or what joins them and build again, and
+//! it's another building ([`Building`]'s own tools: a room put up against
+//! a wall, one taken away, a wall across a room, a doorway or a window
+//! where there was none; the game's `rooms`).
+//!
+//! A [`Room`] is a convex outline at a height: from its floor up to the
+//! floor of whatever's over it. Rooms don't overlap. Where two meet along
+//! a line (side by side, at heights that overlap) there's a wall between
+//! them, unless a [`Link`] says otherwise: [`Way::Open`] (no wall at all:
+//! a landing and the corridor it's part of), [`Way::Rail`] (a low one),
+//! or a wall with a [`Way::Door`] or a [`Way::Window`] in it. Where a
+//! room's side has nothing beyond it, that's an outside wall, with the
+//! facade on it: links from the room to [`OUTSIDE`] are its doors and
+//! windows. A room of stairs ([`Use::Stairs`]) with a [`Way::Flight`] has
+//! a flight up through it, from its foot side to its head: whatever's over
+//! it has no floor there (another room of stairs, the next flight over
+//! this one; a roof or a room, an opening railed round).
+//!
+//! Outside walls are [`THICK`], the facade on the room's own outline and
+//! the inside face that far in; walls between rooms are [`PARTITION`]
+//! thick, half each side of the line the rooms meet on. A room's floor
+//! and ceiling are drawn right out to its outline (under its walls), so
+//! doorways need no thresholds; what's solid is the same.
+//!
+//! A facade that's a texture of window bays ([`Look::outside`]'s
+//! `facade`, [`Look::glazing`]) has its bays laid out along each wall of
+//! the building as a whole, and a window there is one of its bays, cut
+//! out; any other wall has a window wherever it's put.
+//!
+//! From far off a building is drawn as its outside alone
+//! ([`Detail::Far`]): its facades as the texture has them (windows drawn,
+//! not cut), walls merged storey to storey and room to room, its roofs,
+//! and what's put on it ([`Trim`]). Nothing inside, nothing solid.
+
+use std::collections::HashMap;
+
+use bevy_color::LinearRgba;
+use bevy_math::{Vec2, Vec3};
+
+use super::floorplan::{Floor, Wall};
+use super::lighting::{Lamp, Space};
+use super::mesh::{Builder, Mat, Uv, Walls, at, mix, scale, signed_area, srgb};
+use crate::build::MeshBuf;
+
+/// What a [`Link`] joins a room to when it's a door or a window in an
+/// outside wall (or a flight up onto a roof).
+pub const OUTSIDE: u32 = u32::MAX;
+
+/// The walls' thickness (outside), and the partitions'.
+pub const THICK: f32 = 0.3;
+pub const PARTITION: f32 = 0.15;
+/// Floors' thickness.
+pub const SLAB: f32 = 0.25;
+/// The stairs' width, and how steep they are (rise over run).
+pub const STAIR: f32 = 1.2;
+pub const PITCH: f32 = 0.72;
+/// Treads no higher than this (m).
+const RISER: f32 = 0.19;
+/// Doorways: width, height; the front door's.
+pub const DOOR: (f32, f32) = (1.0, 2.2);
+pub const ENTRANCE: (f32, f32) = (1.8, 2.5);
+/// A window put in a wall that has none of its own: how wide, and from
+/// how high to how high over the floor.
+pub const WINDOW: (f32, f32, f32) = (1.4, 0.9, 2.1);
+/// The railing round a stairwell.
+pub const RAIL: f32 = 1.05;
+/// How much of a facade's window may be behind the end of a wall inside.
+const HIDDEN: f32 = 0.08;
+
+/// Where a facade's texture has its windows: across each bay, and up each
+/// storey (as shares of them).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glazing {
+    pub across: (f32, f32),
+    pub up: (f32, f32),
+}
+
+/// The office texture: glass all but the mullion at its left, the spandrel
+/// along its foot and a band along its top (where the floor above is).
+/// (Just as `tiles/office_cut.png` has it cut out.)
+pub const OFFICE_GLASS: Glazing = Glazing { across: (0.0625, 1.0), up: (0.1875, 0.90625) };
+/// The flats' texture: a window in the middle of each bay (likewise).
+pub const FLATS_GLASS: Glazing = Glazing { across: (0.3125, 0.6875), up: (0.34375, 0.78125) };
+
+/// What a building's insides are done in, but for its walls' colour and
+/// its floors ([`Look::plaster`], [`Look::floor`]): its walls, its
+/// ceilings, a room on each storey floored otherwise (tiled: a kitchen,
+/// a bathroom), if any is, and its lamps. The stairs are bare concrete,
+/// their landings tiled, and lit by strips, whatever the rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finish {
+    pub walls: Mat,
+    pub ceiling: Mat,
+    pub wet: Option<(Mat, LinearRgba)>,
+    pub lamps: Fixture,
+}
+
+/// A ceiling lamp's kind: a flat panel in a frame (offices), a pendant with
+/// a shade (homes), a strip (warehouses, stairs, plant rooms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixture {
+    Panel,
+    Pendant,
+    Strip,
+}
+
+impl Fixture {
+    /// Its light's colour, and how strong it is (the light straight below
+    /// it, 1 m down, in the lightmap's units: see [`super::lighting`]).
+    fn light(self) -> ([f32; 3], f32) {
+        match self {
+            Fixture::Panel => ([1.0, 0.97, 0.92], 2200.0),
+            Fixture::Pendant => ([1.0, 0.8, 0.6], 1900.0),
+            Fixture::Strip => ([0.94, 0.97, 1.0], 2000.0),
+        }
+    }
+}
+
+impl Finish {
+    /// Plastered walls and ceilings, pendant lamps.
+    pub const PLAIN: Finish = Finish { walls: Mat::Plaster, ceiling: Mat::Plaster, wet: None, lamps: Fixture::Pendant };
+    /// Bare concrete, strip lights: a warehouse, a plant room.
+    pub const BARE: Finish = Finish { walls: Mat::Concrete, ceiling: Mat::Concrete, wet: None, lamps: Fixture::Strip };
+
+    /// What lines the windows and doors: plaster, unless it's all bare.
+    fn lining(&self) -> Mat {
+        if self.walls == Mat::Concrete { Mat::Concrete } else { Mat::Plaster }
+    }
+}
+
+/// The stairs' treads (concrete) and their landings' tiles.
+const TREADS: (Mat, f32, f32, f32) = (Mat::Concrete, 0.66, 0.65, 0.63);
+pub const LANDINGS: (Mat, f32, f32, f32) = (Mat::Ceramic, 0.8, 0.78, 0.74);
+
+/// How rooms look, outside and in: the facade (its bays should be a storey
+/// high) and where its windows are in it (none: walls of one stuff, with
+/// windows wherever they're put), how far in from a wall's ends its bays
+/// begin; inside, the walls' and ceilings' colour, the floors, and what
+/// the walls and ceilings are; and the roof.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub outside: Walls,
+    pub glazing: Option<Glazing>,
+    pub margin: f32,
+    pub plaster: LinearRgba,
+    pub floor: (Mat, LinearRgba),
+    pub finish: Finish,
+    pub roof: (Mat, LinearRgba),
+}
+
+/// What a room's for, which says how it's lit and what's in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    Room,
+    /// A corridor, a landing: strip lights along it.
+    Hall,
+    /// Stairs: its flight (if a [`Way::Flight`] goes up from it) rises
+    /// from the side opposite to this one of its outline's, to this one
+    /// (the side from this corner to the next).
+    Stairs { head: u8 },
+}
+
+/// A room: a node of the building.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Room {
+    /// Its outline in the building's frame (along the front, in from it):
+    /// convex, and anticlockwise there (as [`Room::rect`] goes round),
+    /// out to the middle of the walls it shares and to the facade.
+    pub outline: Vec<Vec2>,
+    /// From its floor up to the floor of what's over it (or the top of
+    /// its roof), over the building's base.
+    pub y: (f32, f32),
+    pub kind: Use,
+    /// Which of the building's looks it has.
+    pub look: u8,
+    /// Floored otherwise than its look says (a tiled room, a landing).
+    pub floor: Option<(Mat, LinearRgba)>,
+}
+
+impl Room {
+    /// A room over the rectangle from `u.0` to `u.1` along the front and
+    /// `v.0` to `v.1` in from it. Its sides, in order: the front one, the
+    /// one at `u.1`, the back one, the one at `u.0`.
+    pub fn rect(u: (f32, f32), v: (f32, f32), y: (f32, f32)) -> Room {
+        let outline = vec![Vec2::new(u.0, v.0), Vec2::new(u.1, v.0), Vec2::new(u.1, v.1), Vec2::new(u.0, v.1)];
+        Room { outline, y, kind: Use::Room, look: 0, floor: None }
+    }
+
+    pub fn middle(&self) -> Vec2 {
+        self.outline.iter().sum::<Vec2>() / self.outline.len().max(1) as f32
+    }
+
+    /// Whether `p` (in the building's frame) is in it, or within `slack`
+    /// of it.
+    pub fn holds(&self, p: Vec2, slack: f32) -> bool {
+        within(&self.outline, p, slack)
+    }
+}
+
+/// What joins two rooms, or a room and the outside.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    /// No wall between them.
+    Open,
+    /// A wall no higher than a railing ([`RAIL`]).
+    Rail,
+    /// A doorway through the wall, so wide and so high.
+    Door { w: f32, h: f32 },
+    /// A window in the wall: how wide, from how high over the floor to how
+    /// high, and whether there's glass in it. (In a facade of window bays,
+    /// it's the bay it's in, as the texture has it.)
+    Window { w: f32, sill: f32, head: f32, glass: bool },
+    /// Stairs up from the first room (a [`Use::Stairs`]) to the second,
+    /// or onto the roof.
+    Flight,
+}
+
+/// A connection: from room `a` to room `b` (or [`OUTSIDE`]), where along
+/// the wall between them (a point in the building's frame, on the wall or
+/// near it: the middle of a door or a window).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Link {
+    pub a: u32,
+    pub b: u32,
+    pub at: Vec2,
+    pub way: Way,
+}
+
+/// What's put on a building that isn't rooms (a gable, an antenna, a
+/// dome): drawn and solid as it was made, near and far alike.
+#[derive(Clone, Default)]
+pub struct Trim {
+    pub meshes: Vec<(Mat, MeshBuf)>,
+    pub collision: Vec<[Vec3; 3]>,
+}
+
+/// A building: where it stands (its frame's corner, the way its front
+/// runs and the way in from it, both level unit vectors; the height of
+/// its ground floor), whether that floor lies on the world's own ground
+/// (which is then what's walked on), how its rooms look, the rooms, and
+/// what joins them.
+#[derive(Clone)]
+pub struct Building {
+    pub o: Vec2,
+    pub d: Vec2,
+    pub n: Vec2,
+    pub base: f32,
+    pub grounded: bool,
+    pub looks: Vec<Look>,
+    pub rooms: Vec<Room>,
+    pub links: Vec<Link>,
+    pub trim: Trim,
+}
+
+/// How much of a building to build: all of it, or what's seen from afar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    Full,
+    Far,
+}
+
+// ---------------------------------------------------------------------------
+// Convex outlines
+
+/// The part of convex `poly` where `keep` is at least 0 (it being linear).
+pub(super) fn clip(poly: &[Vec2], keep: impl Fn(Vec2) -> f32) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    for k in 0..poly.len() {
+        let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+        let (ka, kb) = (keep(a), keep(b));
+        if ka >= 0.0 {
+            out.push(a);
+        }
+        if (ka >= 0.0) != (kb >= 0.0) {
+            out.push(a.lerp(b, ka / (ka - kb)));
+        }
+    }
+    out
+}
+
+fn area(poly: &[Vec2]) -> f32 {
+    if poly.len() < 3 { 0.0 } else { signed_area(poly).abs() }
+}
+
+/// How far `p` is to the left of the line from `a` along `dir` (a unit
+/// vector): inside an anticlockwise outline, that's in from its side.
+fn left(a: Vec2, dir: Vec2, p: Vec2) -> f32 {
+    dir.perp_dot(p - a)
+}
+
+/// Whether `p` is in anticlockwise convex `poly`, or within `slack` of it.
+fn within(poly: &[Vec2], p: Vec2, slack: f32) -> bool {
+    let n = poly.len();
+    n >= 3 && (0..n).all(|k| left(poly[k], (poly[(k + 1) % n] - poly[k]).normalize_or_zero(), p) >= -slack)
+}
+
+/// Anticlockwise convex `a` less anticlockwise convex `b`, in convex
+/// pieces.
+fn less(a: &[Vec2], b: &[Vec2]) -> Vec<Vec<Vec2>> {
+    let (mut rest, mut out) = (a.to_vec(), Vec::new());
+    for k in 0..b.len() {
+        let (p, dir) = (b[k], (b[(k + 1) % b.len()] - b[k]).normalize_or_zero());
+        let beyond = clip(&rest, |x| -left(p, dir, x));
+        if area(&beyond) > 1e-4 {
+            out.push(beyond);
+        }
+        rest = clip(&rest, |x| left(p, dir, x));
+        if rest.len() < 3 {
+            break;
+        }
+    }
+    out
+}
+
+/// Anticlockwise convex `a` less every one of `holes`.
+fn less_all(a: &[Vec2], holes: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
+    let mut pieces = vec![a.to_vec()];
+    for hole in holes {
+        pieces = pieces.iter().flat_map(|p| less(p, hole)).collect();
+    }
+    pieces
+}
+
+/// The part of convex `a` in convex `b` (anticlockwise).
+fn common(a: &[Vec2], b: &[Vec2]) -> Vec<Vec2> {
+    let mut rest = a.to_vec();
+    for k in 0..b.len() {
+        let (p, dir) = (b[k], (b[(k + 1) % b.len()] - b[k]).normalize_or_zero());
+        rest = clip(&rest, |x| left(p, dir, x));
+        if rest.len() < 3 {
+            return Vec::new();
+        }
+    }
+    rest
+}
+
+/// Anticlockwise convex `outline` with each side moved in by as much as
+/// `by` says for it.
+fn inset(outline: &[Vec2], by: &[f32]) -> Vec<Vec2> {
+    let n = outline.len();
+    let mut poly = outline.to_vec();
+    for k in 0..n {
+        let (p, dir) = (outline[k], (outline[(k + 1) % n] - outline[k]).normalize_or_zero());
+        poly = clip(&poly, |x| left(p, dir, x) - by[k]);
+    }
+    if area(&poly) < 1e-4 { Vec::new() } else { poly }
+}
+
+/// The points about `points`, as an anticlockwise convex outline.
+fn hull(points: &[Vec2]) -> Vec<Vec2> {
+    // (To a quarter of a millimetre: points meant to be in line are, and
+    // sort so.)
+    let mut pts: Vec<Vec2> = points.iter().map(|p| (*p * 4096.0).round() / 4096.0).collect();
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    pts.dedup_by(|a, b| a.distance(*b) < 1e-4);
+    if pts.len() < 3 {
+        return pts;
+    }
+    let turn = |o: Vec2, a: Vec2, b: Vec2| (a - o).perp_dot(b - o);
+    let mut out: Vec<Vec2> = Vec::new();
+    for pass in 0..2 {
+        let start = out.len();
+        let order: Vec<Vec2> = if pass == 0 { pts.clone() } else { pts.iter().rev().copied().collect() };
+        for p in order {
+            while out.len() >= start + 2 && turn(out[out.len() - 2], out[out.len() - 1], p) <= 1e-6 {
+                out.pop();
+            }
+            out.push(p);
+        }
+        out.pop();
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// What's worked out of the rooms before anything's built
+
+/// What's across a stretch of a room's side: from where to where along it
+/// and up it, and which room (or [`OUTSIDE`]) and which of its sides.
+#[derive(Clone, Copy, Debug)]
+struct Face {
+    t: (f32, f32),
+    y: (f32, f32),
+    to: u32,
+    side: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gap {
+    Open,
+    Rail,
+    Door,
+    Window,
+}
+
+/// An opening in a room's side: from where to where along it and up it,
+/// through to what, and what it is; a window's glass, if it has any, from
+/// where to where along (in a facade of bays, the whole of the bay's
+/// window, though the end of a wall inside hides some of it, and though
+/// some of it may be the next room's, where they're open to each other);
+/// and whether it ends at either end (or goes on into the next room's).
+#[derive(Clone, Copy, Debug)]
+struct Hole {
+    t: (f32, f32),
+    y: (f32, f32),
+    to: u32,
+    gap: Gap,
+    glass: Option<(f32, f32)>,
+    ends: (bool, bool),
+}
+
+/// One side of a room's outline: where it starts, the way it runs, the
+/// way out through it, how long it is; how far in the wall's inside face
+/// is; from where to where along it the room's clear of the walls at its
+/// ends; what's across it, and the openings in it.
+#[derive(Clone, Debug)]
+struct Side {
+    a: Vec2,
+    dir: Vec2,
+    out: Vec2,
+    len: f32,
+    inset: f32,
+    clear: Option<(f32, f32)>,
+    faces: Vec<Face>,
+    holes: Vec<Hole>,
+}
+
+/// One wall of the building's outside as a whole (every stretch of
+/// outside wall on one line, facing one way, of one look): from where to
+/// where along it, and so how its bays are laid out.
+#[derive(Clone, Copy, Debug)]
+struct Plane {
+    bay: f32,
+    bays: usize,
+    /// Where the first bay begins, along the line (as far along `dir` as
+    /// a point is: its dot with it).
+    first: f32,
+}
+
+type PlaneKey = (u8, i32, i32, i32);
+
+/// Everything worked out of a building's rooms and links.
+struct Plan<'a> {
+    b: &'a Building,
+    sides: Vec<Vec<Side>>,
+    /// Each room's floor clear of its walls.
+    clear: Vec<Vec<Vec2>>,
+    /// Which rooms have a flight up from them, and which no floor (the
+    /// flight below comes up through them).
+    flight: Vec<bool>,
+    floorless: Vec<bool>,
+    planes: HashMap<PlaneKey, Plane>,
+    /// Each look's rooms' reach up and down (its facade is shaded from its
+    /// foot to its top).
+    reach: Vec<(f32, f32)>,
+    /// The links between each two rooms (the lower-numbered first; the
+    /// outside is the highest), the rooms each is open to, and the rooms
+    /// by the level they stand on and by the level their tops are at.
+    joins: HashMap<(u32, u32), Vec<Link>>,
+    open: Vec<Vec<u32>>,
+    standing: HashMap<i32, Vec<u32>>,
+    topped: HashMap<i32, Vec<u32>>,
+}
+
+/// A level (a height over the base), to look rooms up by.
+fn level(y: f32) -> i32 {
+    (y * 20.0).round() as i32
+}
+
+fn plane_key(look: u8, side: &Side) -> PlaneKey {
+    let q = |x: f32| (x * 512.0).round() as i32;
+    (look, q(side.out.x), q(side.out.y), (side.a.dot(side.out) * 64.0).round() as i32)
+}
+
+impl Building {
+    /// The point `q` of its frame at height `y` over its base, in the
+    /// world.
+    pub fn p(&self, q: Vec2, y: f32) -> Vec3 {
+        at(self.o + self.d * q.x + self.n * q.y, self.base + y)
+    }
+
+    /// `v` of its frame, as a level vector in the world.
+    pub fn dir(&self, v: Vec2) -> Vec3 {
+        at(self.d * v.x + self.n * v.y, 0.0)
+    }
+
+    /// Where the world's `p` is in its frame, and how high over its base.
+    pub fn local(&self, p: Vec3) -> (Vec2, f32) {
+        let q = Vec2::new(p.x, p.z) - self.o;
+        (Vec2::new(q.dot(self.d), q.dot(self.n)), p.y - self.base)
+    }
+
+    /// `q` of its frame across the world.
+    fn flat(&self, q: Vec2) -> Vec2 {
+        self.o + self.d * q.x + self.n * q.y
+    }
+
+    /// How many rooms it has (not counting halls and stairs), and flights
+    /// of stairs.
+    pub fn census(&self) -> (usize, usize) {
+        (self.rooms.iter().filter(|r| r.kind == Use::Room).count(), self.links.iter().filter(|l| l.way == Way::Flight).count())
+    }
+
+    /// From where to where it reaches in the world, trim and all.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for r in &self.rooms {
+            for q in &r.outline {
+                for y in [r.y.0 - SLAB, r.y.1 + RAIL] {
+                    let p = self.p(*q, y);
+                    (lo, hi) = (lo.min(p), hi.max(p));
+                }
+            }
+        }
+        for p in self.trim.meshes.iter().flat_map(|(_, m)| m.positions.iter()) {
+            let p = Vec3::from_array(*p);
+            (lo, hi) = (lo.min(p), hi.max(p));
+        }
+        if lo.x > hi.x { (Vec3::ZERO, Vec3::ZERO) } else { (lo, hi) }
+    }
+
+    /// Another building's rooms, links, looks and trim taken into this
+    /// one (its frame must run the same ways: a tier on a tower, a room
+    /// on a roof, a wing).
+    pub fn absorb(&mut self, other: Building) {
+        let shift = {
+            let q = other.o - self.o;
+            Vec2::new(q.dot(self.d), q.dot(self.n))
+        };
+        // (Its frame's own ways, in this one's: the same, or turned by
+        // quarter turns.)
+        let (du, dv) = (Vec2::new(other.d.dot(self.d), other.d.dot(self.n)), Vec2::new(other.n.dot(self.d), other.n.dot(self.n)));
+        let to = |q: Vec2| shift + du * q.x + dv * q.y;
+        let lift = other.base - self.base;
+        let (rooms, looks) = (self.rooms.len() as u32, self.looks.len() as u8);
+        // (Turned over, an outline goes round the other way.)
+        let flipped = du.perp_dot(dv) < 0.0;
+        for mut r in other.rooms {
+            r.outline = r.outline.iter().map(|q| to(*q)).collect();
+            if flipped {
+                let n = r.outline.len();
+                r.outline.reverse();
+                if let Use::Stairs { head } = &mut r.kind {
+                    // (The side from corner k to the next is now from
+                    // corner n-2-k.)
+                    *head = ((2 * n - 2 - *head as usize) % n) as u8;
+                }
+            }
+            r.y = (r.y.0 + lift, r.y.1 + lift);
+            r.look += looks;
+            self.rooms.push(r);
+        }
+        self.looks.extend(other.looks);
+        let room = |k: u32| if k == OUTSIDE { OUTSIDE } else { k + rooms };
+        self.links.extend(other.links.into_iter().map(|l| Link { a: room(l.a), b: room(l.b), at: to(l.at), way: l.way }));
+        self.trim.meshes.extend(other.trim.meshes);
+        self.trim.collision.extend(other.trim.collision);
+        if lift < -1e-3 {
+            // (Its ground floor's the lower: this one's base goes down to it.)
+            self.rebase(other.base, other.grounded);
+        }
+    }
+
+    /// Its base moved to `base` (its rooms staying where they are in the
+    /// world), lying on the ground there or not.
+    fn rebase(&mut self, base: f32, grounded: bool) {
+        let lift = self.base - base;
+        for r in &mut self.rooms {
+            r.y = (r.y.0 + lift, r.y.1 + lift);
+        }
+        (self.base, self.grounded) = (base, grounded);
+    }
+
+    fn plan(&self) -> Plan<'_> {
+        let rooms = &self.rooms;
+        let n = rooms.len();
+        // Each room's sides, and what's across each: the rooms beside it
+        // (at heights that overlap), the outside over the rest.
+        let bounds: Vec<(Vec2, Vec2)> = rooms.iter().map(|r| r.outline.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)))).collect();
+        let mut sides: Vec<Vec<Side>> = rooms
+            .iter()
+            .map(|r| {
+                let m = r.outline.len();
+                (0..m)
+                    .map(|k| {
+                        let (a, c) = (r.outline[k], r.outline[(k + 1) % m]);
+                        let dir = (c - a).normalize_or_zero();
+                        Side { a, dir, out: Vec2::new(dir.y, -dir.x), len: a.distance(c), inset: 0.0, clear: None, faces: Vec::new(), holes: Vec::new() }
+                    })
+                    .collect()
+            })
+            .collect();
+        // (Each with those that begin no lower than it and under its top:
+        // from the lowest up, the rest are seen to be over it at once.)
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|a, b| rooms[*a].y.0.total_cmp(&rooms[*b].y.0));
+        let mut beside: Vec<(usize, usize)> = Vec::new();
+        for (i, &r) in order.iter().enumerate() {
+            for &q in order[i + 1..].iter().take_while(|q| rooms[**q].y.0 < rooms[r].y.1 - 1e-3) {
+                beside.extend([(r, q), (q, r)]);
+            }
+        }
+        {
+            for (r, q) in beside {
+                let (y0, y1) = (rooms[r].y.0.max(rooms[q].y.0), rooms[r].y.1.min(rooms[q].y.1));
+                let apart = bounds[r].0.cmpgt(bounds[q].1 + 0.01).any() || bounds[q].0.cmpgt(bounds[r].1 + 0.01).any();
+                if y1 - y0 < 1e-3 || apart {
+                    continue;
+                }
+                for k in 0..sides[r].len() {
+                    for j in 0..sides[q].len() {
+                        let (s, o) = (&sides[r][k], &sides[q][j]);
+                        if s.dir.dot(o.dir) > -0.9999 || (o.a - s.a).dot(s.out).abs() > 3e-3 {
+                            continue;
+                        }
+                        // (The other's side runs the other way along this one.)
+                        let from = (o.a - s.a).dot(s.dir);
+                        let (t0, t1) = ((from - o.len).max(0.0), from.min(s.len));
+                        if t1 - t0 > 1e-3 {
+                            sides[r][k].faces.push(Face { t: (t0, t1), y: (y0, y1), to: q as u32, side: j as u8 });
+                        }
+                    }
+                }
+            }
+        }
+        for (r, room) in rooms.iter().enumerate() {
+            for side in &mut sides[r] {
+                let mut cuts: Vec<f32> = vec![0.0, side.len];
+                cuts.extend(side.faces.iter().flat_map(|f| [f.t.0, f.t.1]));
+                cuts.sort_by(f32::total_cmp);
+                cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+                let mut open: Vec<Face> = Vec::new();
+                for w in cuts.windows(2) {
+                    let mid = (w[0] + w[1]) * 0.5;
+                    let mut over: Vec<(f32, f32)> = side.faces.iter().filter(|f| f.t.0 < mid && mid < f.t.1).map(|f| f.y).collect();
+                    over.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut y = room.y.0;
+                    for (lo, hi) in over.into_iter().chain([(room.y.1, room.y.1)]) {
+                        if lo - y > 1e-3 {
+                            // (Joined to the stretch before it, if that's
+                            // as high.)
+                            match open.iter_mut().find(|f| (f.t.1 - w[0]).abs() < 1e-4 && (f.y.0 - y).abs() < 1e-4 && (f.y.1 - lo).abs() < 1e-4) {
+                                Some(f) => f.t.1 = w[1],
+                                None => open.push(Face { t: (w[0], w[1]), y: (y, lo), to: OUTSIDE, side: 0 }),
+                            }
+                        }
+                        y = y.max(hi);
+                    }
+                }
+                side.faces.extend(open);
+            }
+        }
+        let mut joins: HashMap<(u32, u32), Vec<Link>> = HashMap::new();
+        let mut open: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for l in &self.links {
+            joins.entry((l.a.min(l.b), l.a.max(l.b))).or_default().push(*l);
+            if l.way == Way::Open && (l.a as usize) < n && (l.b as usize) < n {
+                open[l.a as usize].push(l.b);
+                open[l.b as usize].push(l.a);
+            }
+        }
+        // How thick each side's wall is on the room's own side of it, and
+        // so the room's floor clear of its walls.
+        for (r, sides) in sides.iter_mut().enumerate() {
+            for side in sides {
+                let walled = |f: &Face| !open[r].contains(&f.to);
+                side.inset = if side.faces.iter().any(|f| f.to == OUTSIDE) {
+                    THICK
+                } else if side.faces.iter().any(walled) {
+                    PARTITION * 0.5
+                } else {
+                    0.0
+                };
+            }
+        }
+        let clear: Vec<Vec<Vec2>> = (0..n).map(|r| inset(&rooms[r].outline, &sides[r].iter().map(|s| s.inset).collect::<Vec<_>>())).collect();
+        for r in 0..n {
+            for side in &mut sides[r] {
+                // (The clear floor's side that lies along this one.)
+                let on = |p: Vec2| (left(side.a, side.dir, p) - side.inset).abs() < 1e-3;
+                let m = clear[r].len();
+                side.clear = (0..m).map(|k| (clear[r][k], clear[r][(k + 1) % m])).filter(|(p, q)| on(*p) && on(*q) && p.distance(*q) > 1e-3).map(|(p, q)| {
+                    let (tp, tq) = ((p - side.a).dot(side.dir), (q - side.a).dot(side.dir));
+                    (tp.min(tq), tp.max(tq))
+                }).next();
+            }
+        }
+        // Stairs: a flight goes up from a room of stairs with a flight
+        // link; the room of stairs over it has no floor.
+        let flight: Vec<bool> = (0..n).map(|r| matches!(rooms[r].kind, Use::Stairs { .. }) && rooms[r].outline.len() == 4 && self.links.iter().any(|l| l.a == r as u32 && l.way == Way::Flight)).collect();
+        let (mut standing, mut topped): (HashMap<i32, Vec<u32>>, HashMap<i32, Vec<u32>>) = (HashMap::new(), HashMap::new());
+        for (r, room) in rooms.iter().enumerate() {
+            standing.entry(level(room.y.0)).or_default().push(r as u32);
+            topped.entry(level(room.y.1)).or_default().push(r as u32);
+        }
+        let floorless: Vec<bool> = (0..n)
+            .map(|r| {
+                let under = topped.get(&level(rooms[r].y.0)).map_or(&[][..], |v| v.as_slice());
+                matches!(rooms[r].kind, Use::Stairs { .. })
+                    && under.iter().map(|q| *q as usize).any(|q| flight[q] && rooms[q].middle().distance(rooms[r].middle()) < 0.05 && area(&common(&rooms[q].outline, &rooms[r].outline)) > 0.9 * area(&rooms[r].outline))
+            })
+            .collect();
+        // The outside walls as wholes, for their bays.
+        let mut reach = vec![(f32::MAX, f32::MIN); self.looks.len()];
+        for r in rooms {
+            if let Some(span) = reach.get_mut(r.look as usize) {
+                *span = (span.0.min(r.y.0), span.1.max(r.y.1));
+            }
+        }
+        let mut spans: HashMap<PlaneKey, (f32, f32)> = HashMap::new();
+        for (r, room) in rooms.iter().enumerate() {
+            for side in &sides[r] {
+                let along = side.a.dot(side.dir);
+                for f in side.faces.iter().filter(|f| f.to == OUTSIDE) {
+                    let span = spans.entry(plane_key(room.look, side)).or_insert((f32::MAX, f32::MIN));
+                    *span = (span.0.min(along + f.t.0), span.1.max(along + f.t.1));
+                }
+            }
+        }
+        let planes = spans
+            .into_iter()
+            .map(|(key, s)| {
+                let look = self.looks.get(key.0 as usize);
+                let margin = look.map_or(0.0, |l| l.margin).min((s.1 - s.0) * 0.25);
+                let len = (s.1 - s.0 - 2.0 * margin).max(0.1);
+                let want = look.and_then(|l| l.outside.facade).map_or(len, |f| f.0);
+                let bays = (len / want).round().max(1.0);
+                (key, Plane { bay: len / bays, bays: bays as usize, first: s.0 + margin })
+            })
+            .collect();
+        let mut plan = Plan { b: self, sides, clear, flight, floorless, planes, reach, joins, open, standing, topped };
+        plan.pierce();
+        plan
+    }
+}
+
+impl Plan<'_> {
+    fn look(&self, r: usize) -> &Look {
+        let looks = &self.b.looks;
+        &looks[(self.b.rooms[r].look as usize).min(looks.len() - 1)]
+    }
+
+    /// From where a room's walls go up, and to where: from its floor (or,
+    /// with no floor, from under where one would be) to its ceiling (or,
+    /// with a flight going up through a roof or into a room, to the top).
+    fn walls(&self, r: usize) -> (f32, f32) {
+        let room = &self.b.rooms[r];
+        let through = self.flight[r] && !self.over(r).any(|q| self.floorless[q]);
+        (if self.floorless[r] { room.y.0 - SLAB } else { room.y.0 }, if through { room.y.1 } else { room.y.1 - SLAB })
+    }
+
+    /// The rooms standing on the level `r`'s top is at, over any of it.
+    fn over(&self, r: usize) -> impl Iterator<Item = usize> + '_ {
+        let (rooms, top) = (&self.b.rooms, self.b.rooms[r].y.1);
+        let there = self.standing.get(&level(top)).map_or(&[][..], |v| v.as_slice());
+        there.iter().map(|q| *q as usize).filter(move |q| (rooms[*q].y.0 - top).abs() < 1e-3 && area(&common(&rooms[r].outline, &rooms[*q].outline)) > 1e-3)
+    }
+
+    /// The rooms whose tops are at the level `r` stands on, under any of
+    /// it.
+    fn under(&self, r: usize) -> impl Iterator<Item = usize> + '_ {
+        let (rooms, foot) = (&self.b.rooms, self.b.rooms[r].y.0);
+        let there = self.topped.get(&level(foot)).map_or(&[][..], |v| v.as_slice());
+        there.iter().map(|q| *q as usize).filter(move |q| (rooms[*q].y.1 - foot).abs() < 1e-3 && area(&common(&rooms[r].outline, &rooms[*q].outline)) > 1e-3)
+    }
+
+    /// The links between rooms `r` and `q` (either may be [`OUTSIDE`]).
+    fn between(&self, r: u32, q: u32) -> &[Link] {
+        self.joins.get(&(r.min(q), r.max(q))).map_or(&[], |v| v.as_slice())
+    }
+
+    /// The openings in every side, from the links: between two rooms,
+    /// the same opening in each one's side; in an outside wall, in the
+    /// side nearest the link.
+    fn pierce(&mut self) {
+        let b = self.b;
+        let n = b.rooms.len();
+        let mut found: HashMap<(usize, usize), Vec<Hole>> = HashMap::new();
+        for r in 0..n {
+            for (k, side) in self.sides[r].iter().enumerate() {
+                let Some(clear) = side.clear else { continue };
+                for f in side.faces.iter().filter(|f| f.to != OUTSIDE && (f.to as usize) > r) {
+                    let q = f.to as usize;
+                    let other = &self.sides[q][f.side as usize];
+                    let Some(theirs) = other.clear else { continue };
+                    // (Their side's clear stretch, along this one.)
+                    let from = (other.a - side.a).dot(side.dir);
+                    let span = (f.t.0.max(clear.0).max(from - theirs.1), f.t.1.min(clear.1).min(from - theirs.0));
+                    let (floor, top) = (b.rooms[r].y.0.max(b.rooms[q].y.0), b.rooms[r].y.1.min(b.rooms[q].y.1) - SLAB);
+                    if span.1 - span.0 < 0.3 || top - floor < 0.5 {
+                        continue;
+                    }
+                    let mut holes: Vec<Hole> = Vec::new();
+                    let links = self.between(r as u32, q as u32);
+                    if links.iter().any(|l| l.way == Way::Open) {
+                        holes.push(Hole { t: span, y: (floor, top), to: f.to, gap: Gap::Open, glass: None, ends: (true, true) });
+                    } else {
+                        if links.iter().any(|l| l.way == Way::Rail) {
+                            holes.push(Hole { t: span, y: ((floor + RAIL).min(top), top), to: f.to, gap: Gap::Rail, glass: None, ends: (true, true) });
+                        }
+                        for l in links {
+                            let mid = (l.at - side.a).dot(side.dir);
+                            let (w, y, gap, glass) = match l.way {
+                                Way::Door { w, h } => (w, (floor, (floor + h).min(top)), Gap::Door, false),
+                                Way::Window { w, sill, head, glass } => (w, (floor + sill, (floor + head).min(top)), Gap::Window, glass),
+                                _ => continue,
+                            };
+                            let w = w.min(span.1 - span.0);
+                            let mid = mid.clamp(span.0 + w * 0.5, span.1 - w * 0.5);
+                            let t = (mid - w * 0.5, mid + w * 0.5);
+                            let clash = holes.iter().any(|h| h.t.0 < t.1 + 0.05 && t.0 < h.t.1 + 0.05 && h.y.0 < y.1 && y.0 < h.y.1);
+                            if w >= 0.4 && y.1 - y.0 > 0.2 && !clash {
+                                holes.push(Hole { t, y, to: f.to, gap, glass: glass.then_some(t), ends: (true, true) });
+                            }
+                        }
+                    }
+                    for h in holes {
+                        found.entry((r, k)).or_default().push(h);
+                        let back = |t: (f32, f32)| (from - t.1, from - t.0);
+                        found.entry((q, f.side as usize)).or_default().push(Hole { t: back(h.t), to: r as u32, glass: None, ..h });
+                    }
+                }
+            }
+        }
+        // Doors and windows in outside walls: doors first (a window by a
+        // door, in a facade of bays, gives way to it).
+        let outside = |door: bool| b.links.iter().filter(move |l| (l.a == OUTSIDE) != (l.b == OUTSIDE) && matches!(l.way, Way::Door { .. }) == door && matches!(l.way, Way::Door { .. } | Way::Window { .. }));
+        for l in outside(true).chain(outside(false)) {
+            let r = if l.a == OUTSIDE { l.b } else { l.a } as usize;
+            if r >= n {
+                continue;
+            }
+            // The side it's on: the nearest with an outside stretch there.
+            let nearest = self.sides[r]
+                .iter()
+                .enumerate()
+                .filter_map(|(k, side)| {
+                    let (t, off) = ((l.at - side.a).dot(side.dir), (l.at - side.a).dot(side.out).abs());
+                    let face = side.faces.iter().find(|f| f.to == OUTSIDE && f.t.0 <= t && t <= f.t.1 && f.y.0 <= b.rooms[r].y.0 + 1e-3)?;
+                    (off < 0.6).then_some((k, *face, off))
+                })
+                .min_by(|x, y| x.2.total_cmp(&y.2));
+            let Some((k, face, _)) = nearest else { continue };
+            let side = &self.sides[r][k];
+            let Some(clear) = side.clear else { continue };
+            let span = (face.t.0.max(clear.0), face.t.1.min(clear.1));
+            let (floor, top) = (b.rooms[r].y.0, b.rooms[r].y.1 - SLAB);
+            let mid = (l.at - side.a).dot(side.dir);
+            let look = self.look(r);
+            let mine = found.get(&(r, k)).map_or(&[][..], |v| v.as_slice());
+            let hole = match (l.way, look.glazing, look.outside.facade) {
+                (Way::Window { .. }, Some(g), Some((_, storey))) => {
+                    // The bay it's in, as the texture has it; not by a door.
+                    let key = plane_key(b.rooms[r].look, side);
+                    let Some(plane) = self.planes.get(&key) else { continue };
+                    let along = side.a.dot(side.dir);
+                    let bay = ((along + mid - plane.first) / plane.bay).floor();
+                    if bay < 0.0 || bay >= plane.bays as f32 {
+                        continue;
+                    }
+                    let foot = self.reach[b.rooms[r].look as usize].0;
+                    let row = ((floor + storey * 0.5 - foot) / storey).floor();
+                    // (Along the wall as a whole.)
+                    let glass = (plane.first + (bay + g.across.0) * plane.bay, plane.first + (bay + g.across.1) * plane.bay);
+                    let y = (foot + (row + g.up.0) * storey, foot + (row + g.up.1) * storey);
+                    // What's seen of it from this room, and from those it's
+                    // open to along the same wall (a landing and the stairs
+                    // beside it): each has its part of the opening.
+                    let beside = self.open[r].iter().map(|q| *q as usize).filter(|q| (b.rooms[*q].y.0 - floor).abs() < 1e-3 && b.rooms[*q].look == b.rooms[r].look);
+                    let mut parts: Vec<(usize, usize, (f32, f32), f32)> = Vec::new();
+                    for q in [r].into_iter().chain(beside) {
+                        for (j, wall) in self.sides[q].iter().enumerate().filter(|(_, wall)| plane_key(b.rooms[q].look, wall) == key) {
+                            let (Some(clear), from) = (wall.clear, wall.a.dot(wall.dir)) else { continue };
+                            for f in wall.faces.iter().filter(|f| f.to == OUTSIDE && f.y.0 <= floor + 1e-3) {
+                                let seen = ((glass.0 - from).max(f.t.0).max(clear.0), (glass.1 - from).min(f.t.1).min(clear.1));
+                                if seen.1 - seen.0 > 0.02 {
+                                    parts.push((q, j, seen, from));
+                                }
+                            }
+                        }
+                    }
+                    let seen: f32 = parts.iter().map(|p| p.2.1 - p.2.0).sum();
+                    let t = (glass.0 - along, glass.1 - along);
+                    let by_door = mine.iter().any(|h| h.gap == Gap::Door && h.t.0 - 0.2 < t.1 && t.0 < h.t.1 + 0.2 && h.y.0 < y.1 && y.0 < h.y.1);
+                    let fits = seen >= glass.1 - glass.0 - HIDDEN && y.0 >= floor && y.1 <= top + 1e-3 && glass.1 - glass.0 > 0.3 && y.1 - y.0 > 0.3;
+                    if !fits || by_door {
+                        continue;
+                    }
+                    for (k, &(q, j, seen, from)) in parts.iter().enumerate() {
+                        // (Where one part ends another begins: no end there.)
+                        let meets = |at: f32| parts.iter().any(|o| (o.0, o.1) != (q, j) && ((o.2.0 + o.3 - at).abs() < 0.02 || (o.2.1 + o.3 - at).abs() < 0.02));
+                        let ends = (!meets(seen.0 + from), !meets(seen.1 + from));
+                        found.entry((q, j)).or_default().push(Hole { t: seen, y, to: OUTSIDE, gap: Gap::Window, glass: (k == 0).then_some((glass.0 - from, glass.1 - from)), ends });
+                    }
+                    continue;
+                }
+                (Way::Window { w, sill, head, glass }, ..) => {
+                    let w = w.min(span.1 - span.0 - 0.1);
+                    let mid = mid.clamp(span.0 + 0.05 + w * 0.5, (span.1 - 0.05 - w * 0.5).max(span.0 + 0.05 + w * 0.5));
+                    let t = (mid - w * 0.5, mid + w * 0.5);
+                    Hole { t, y: (floor + sill, (floor + head).min(top)), to: OUTSIDE, gap: Gap::Window, glass: glass.then_some(t), ends: (true, true) }
+                }
+                (Way::Door { w, h }, ..) => {
+                    let w = w.min(span.1 - span.0 - 0.1);
+                    let mid = mid.clamp(span.0 + 0.05 + w * 0.5, (span.1 - 0.05 - w * 0.5).max(span.0 + 0.05 + w * 0.5));
+                    Hole { t: (mid - w * 0.5, mid + w * 0.5), y: (floor, (floor + h).min(top)), to: OUTSIDE, gap: Gap::Door, glass: None, ends: (true, true) }
+                }
+                _ => continue,
+            };
+            let clash = mine.iter().any(|h| h.t.0 < hole.t.1 + 0.05 && hole.t.0 < h.t.1 + 0.05 && h.y.0 < hole.y.1 && hole.y.0 < h.y.1);
+            if hole.t.1 - hole.t.0 >= 0.3 && hole.y.1 - hole.y.0 > 0.2 && !clash {
+                found.entry((r, k)).or_default().push(hole);
+            }
+        }
+        // (In the same order every time.)
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort_by_key(|(at, _)| *at);
+        for ((r, k), holes) in found {
+            self.sides[r][k].holes.extend(holes);
+        }
+    }
+}
+
+/// From somewhere to somewhere, along a wall or up it; and a rectangle
+/// on a wall: from, to along it, and from, to up it.
+type Span = (f32, f32);
+type Rect = (f32, f32, f32, f32);
+
+/// The upright rectangle from `t.0` to `t.1` along and `y.0` to `y.1` up,
+/// less `holes` in it (likewise), as rectangles: in bands between the
+/// holes' tops and bottoms, the stretches between them.
+fn pierced(t: (f32, f32), y: (f32, f32), holes: &[(f32, f32, f32, f32)], mut quad: impl FnMut((f32, f32), (f32, f32))) {
+    if t.1 - t.0 < 1e-3 || y.1 - y.0 < 1e-3 {
+        return;
+    }
+    let mut ys = vec![y.0, y.1];
+    for h in holes.iter().filter(|h| h.0 < t.1 && h.1 > t.0) {
+        ys.extend([h.2.clamp(y.0, y.1), h.3.clamp(y.0, y.1)]);
+    }
+    ys.sort_by(f32::total_cmp);
+    ys.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    // (Bands with the same stretches, one over another, are one.)
+    let mut bands: Vec<(Span, Vec<Span>)> = Vec::new();
+    for w in ys.windows(2) {
+        let mid = (w[0] + w[1]) * 0.5;
+        let mut cut: Vec<(f32, f32)> = holes.iter().filter(|h| h.2 < mid && mid < h.3 && h.0 < t.1 && h.1 > t.0).map(|h| (h.0.max(t.0), h.1.min(t.1))).collect();
+        cut.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let mut solid = Vec::new();
+        let mut from = t.0;
+        for (h0, h1) in cut {
+            if h0 - from > 1e-3 {
+                solid.push((from, h0));
+            }
+            from = from.max(h1);
+        }
+        if t.1 - from > 1e-3 {
+            solid.push((from, t.1));
+        }
+        match bands.last_mut() {
+            Some((span, last)) if *last == solid => span.1 = w[1],
+            _ => bands.push(((w[0], w[1]), solid)),
+        }
+    }
+    for (span, solid) in bands {
+        for stretch in solid {
+            quad(stretch, span);
+        }
+    }
+}
+
+/// A lamp of `fixture` hanging from the ceiling at `ceiling` over `at`
+/// (across), its long side along `along`, lighting `space`: its fitting
+/// drawn (what's lit up of it in [`Mat::Lamp`]) and its light put up (see
+/// [`super::lighting`]).
+fn hang(b: &mut Builder, at: Vec2, ceiling: f32, along: Vec2, fixture: Fixture, space: u32) {
+    b.lights.fitting = true;
+    let d = Vec3::new(along.x, 0.0, along.y).normalize_or(Vec3::X);
+    let n = Vec3::Y.cross(d);
+    let frame = srgb(0.8, 0.8, 0.78);
+    let (glow, half) = match fixture {
+        Fixture::Panel => {
+            b.obox(Mat::Plain, Vec3::new(at.x, ceiling - 0.02, at.y), d * 0.63, Vec3::Y * 0.02, n * 0.33, frame, false);
+            (ceiling - 0.041, (0.6, 0.3))
+        }
+        Fixture::Strip => {
+            b.obox(Mat::Plain, Vec3::new(at.x, ceiling - 0.03, at.y), d * 0.72, Vec3::Y * 0.03, n * 0.08, frame, false);
+            (ceiling - 0.061, (0.7, 0.05))
+        }
+        Fixture::Pendant => {
+            let low = ceiling - 0.6;
+            b.beam(Mat::Plain, Vec3::new(at.x, ceiling, at.y), Vec3::new(at.x, low + 0.2, at.y), 0.008, srgb(0.15, 0.15, 0.15), false);
+            b.obox(Mat::Plain, Vec3::new(at.x, low + 0.1, at.y), d * 0.18, Vec3::Y * 0.1, n * 0.18, srgb(0.55, 0.42, 0.3), false);
+            (low - 0.001, (0.15, 0.15))
+        }
+    };
+    let c = Vec3::new(at.x, glow, at.y);
+    let lit = [c - d * half.0 - n * half.1, c + d * half.0 - n * half.1, c + d * half.0 + n * half.1, c - d * half.0 + n * half.1];
+    let (color, power) = fixture.light();
+    b.poly(Mat::Lamp, &lit, Vec3::NEG_Y, LinearRgba::rgb(color[0], color[1], color[2]), Uv::World, false);
+    b.lights.lamp(Lamp { at: c - Vec3::Y * 0.05, color, power, space });
+    b.lights.fitting = false;
+}
+
+/// A strip light on a wall: its middle at `at` on the wall's face, along
+/// `along` (level), facing `out` into the room, lighting `space`.
+fn mount(b: &mut Builder, at: Vec3, along: Vec3, out: Vec3, space: u32) {
+    b.lights.fitting = true;
+    b.obox(Mat::Plain, at + out * 0.03, along * 0.5, Vec3::Y * 0.05, out * 0.03, srgb(0.8, 0.8, 0.78), false);
+    let c = at + out * 0.061;
+    let lit = [c - along * 0.46 - Vec3::Y * 0.03, c + along * 0.46 - Vec3::Y * 0.03, c + along * 0.46 + Vec3::Y * 0.03, c - along * 0.46 + Vec3::Y * 0.03];
+    let (color, power) = Fixture::Strip.light();
+    b.poly(Mat::Lamp, &lit, out, LinearRgba::rgb(color[0], color[1], color[2]), Uv::World, false);
+    b.lights.lamp(Lamp { at: c + out * 0.1, color, power, space });
+    b.lights.fitting = false;
+}
+
+impl Building {
+    /// Built into `b`: in full, its meshes, what's solid of it, its
+    /// panes of glass, its lamps and the spaces they light, and its ways
+    /// about (into `b`'s own, to be joined to the world's:
+    /// [`super::floorplan::merge`]); from afar, its outside's meshes
+    /// alone.
+    pub fn build(&self, b: &mut Builder, detail: Detail) {
+        if self.looks.is_empty() || self.d.length_squared() < 0.5 || self.n.length_squared() < 0.5 {
+            return;
+        }
+        let plan = self.plan();
+        match detail {
+            Detail::Full => {
+                let mut ways = Ways::default();
+                for r in 0..self.rooms.len() {
+                    plan.walls_of(b, r);
+                    plan.floors_of(b, r, true);
+                    plan.stairs_of(b, r, &mut ways);
+                    plan.lamps_of(b, r);
+                }
+                plan.ways(b, ways);
+            }
+            Detail::Far => {
+                plan.shell(b);
+                for r in 0..self.rooms.len() {
+                    plan.floors_of(b, r, false);
+                }
+            }
+        }
+        for (mat, buf) in &self.trim.meshes {
+            append(b, *mat, buf);
+        }
+        if detail == Detail::Full {
+            b.collision.extend(&self.trim.collision);
+        }
+    }
+}
+
+/// `buf` added to `b`'s mesh of `mat`, as faces drawn (three corners
+/// each).
+fn append(b: &mut Builder, mat: Mat, buf: &MeshBuf) {
+    let into = &mut b.bufs[mat as usize];
+    let base = into.positions.len() as u32;
+    into.positions.extend(&buf.positions);
+    into.normals.extend(&buf.normals);
+    into.uvs.extend(&buf.uvs);
+    into.colors.extend(&buf.colors);
+    into.indices.extend(buf.indices.iter().map(|i| base + i));
+}
+
+/// What the stairs leave for the ways about: each flight's foot and head
+/// (where a walker steps on and off, in the building's frame, and how
+/// high), and the points on the flight between; the rails put up round
+/// the openings flights come up through (across the world, and from how
+/// high), and those openings (in the building's frame, and how high).
+/// Where a flight's stepped onto or off: in the building's frame, and how
+/// high.
+type Step = (Vec2, f32);
+
+#[derive(Default)]
+struct Ways {
+    flights: Vec<(Step, Step, [Vec3; 2])>,
+    rails: Vec<Wall>,
+    wells: Vec<(Vec<Vec2>, f32)>,
+}
+
+impl Plan<'_> {
+    /// A point of side `side`: `t` along it, `into` in from it, at `y`.
+    fn on(&self, side: &Side, t: f32, into: f32, y: f32) -> Vec3 {
+        self.b.p(side.a + side.dir * t - side.out * into, y)
+    }
+
+    /// Room `r`'s walls: inside, each side's face with its openings and
+    /// their linings, the glass in its windows; outside, the facade.
+    fn walls_of(&self, b: &mut Builder, r: usize) {
+        let (room, look) = (&self.b.rooms[r], self.look(r));
+        if self.clear[r].len() < 3 {
+            return;
+        }
+        let stairs = matches!(room.kind, Use::Stairs { .. });
+        let (mat, color) = if stairs { (Mat::Concrete, scale(look.plaster, 0.9)) } else { (look.finish.walls, look.plaster) };
+        let (lining, lined) = (look.finish.lining(), scale(look.plaster, 0.9));
+        let (foot, top) = self.walls(r);
+        for side in &self.sides[r] {
+            let (along, out) = (self.b.dir(side.dir), self.b.dir(side.out));
+            if let Some(clear) = side.clear {
+                let holes: Vec<(f32, f32, f32, f32)> = side.holes.iter().map(|h| (h.t.0, h.t.1, h.y.0, h.y.1)).collect();
+                // (A side with no wall at all has a face only over and
+                // under its opening, if anywhere.)
+                pierced(clear, (foot, top), &holes, |t, y| {
+                    let pts = [self.on(side, t.0, side.inset, y.0), self.on(side, t.1, side.inset, y.0), self.on(side, t.1, side.inset, y.1), self.on(side, t.0, side.inset, y.1)];
+                    b.poly(mat, &pts, -out, color, Uv::World, true);
+                });
+                for h in &side.holes {
+                    // Its lining, through to the middle of the wall (or to
+                    // the facade); a rail's top.
+                    if side.inset > 1e-4 {
+                        let p = |t: f32, y: f32, into: f32| self.on(side, t, into, y);
+                        let line = |b: &mut Builder, (t0, y0): (f32, f32), (t1, y1): (f32, f32), want: Vec3| {
+                            b.poly(lining, &[p(t0, y0, side.inset), p(t1, y1, side.inset), p(t1, y1, 0.0), p(t0, y0, 0.0)], want, lined, Uv::World, true);
+                        };
+                        let ended = h.gap == Gap::Window || h.gap == Gap::Door;
+                        if h.ends.0 && (h.t.0 > clear.0 + 1e-3 || ended) {
+                            line(b, (h.t.0, h.y.0), (h.t.0, h.y.1), along);
+                        }
+                        if h.ends.1 && (h.t.1 < clear.1 - 1e-3 || ended) {
+                            line(b, (h.t.1, h.y.1), (h.t.1, h.y.0), -along);
+                        }
+                        if h.y.0 > room.y.0 + 1e-3 {
+                            line(b, (h.t.0, h.y.0), (h.t.1, h.y.0), Vec3::Y);
+                        }
+                        if h.y.1 < top - 1e-3 {
+                            line(b, (h.t.1, h.y.1), (h.t.0, h.y.1), -Vec3::Y);
+                        }
+                    }
+                    // The glass: in an outside wall, a little way in from
+                    // the facade; between rooms, in the middle of the wall
+                    // (put in by the first of the two).
+                    if let Some(glass) = h.glass
+                        && (h.to == OUTSIDE || (h.to as usize) > r)
+                    {
+                        let into = if h.to == OUTSIDE { THICK * 0.4 } else { 0.0 };
+                        let centre = self.on(side, (glass.0 + glass.1) * 0.5, into, (h.y.0 + h.y.1) * 0.5);
+                        b.pane(centre, along * ((glass.1 - glass.0) * 0.5), Vec3::Y * ((h.y.1 - h.y.0) * 0.5), out);
+                    }
+                }
+            }
+            for f in side.faces.iter().filter(|f| f.to == OUTSIDE) {
+                self.facade(b, r, side, f);
+            }
+        }
+    }
+
+    /// How a look's facade is shaded at height `y` (over the base): from
+    /// its foot's shade up to its own colour at its top.
+    fn shade(&self, look: u8, y: f32) -> LinearRgba {
+        let (l, (foot, top)) = (&self.b.looks[look as usize], self.reach[look as usize]);
+        mix(scale(l.outside.color, l.outside.foot), l.outside.color, ((y - foot) / (top - foot).max(1e-3)).clamp(0.0, 1.0))
+    }
+
+    /// The facade's texture laid over a wall of the outside as a whole.
+    fn facade_uv(&self, look: u8, side: &Side, plane: &Plane) -> Uv {
+        match self.b.looks[look as usize].outside.facade {
+            Some((_, storey)) => {
+                let origin = self.b.p(side.a + side.dir * (plane.first - side.a.dot(side.dir)), self.reach[look as usize].0);
+                Uv::facade(origin, self.b.dir(side.dir), plane.bay, storey)
+            }
+            None => Uv::World,
+        }
+    }
+
+    /// The facade over the outside stretch `f` of room `r`'s side `side`.
+    /// With a facade of window bays: storey by storey, runs of bays with
+    /// windows (cut out, solid only round them) and without (walled
+    /// over); its doors are gaps in it. Else, a wall with its doors and
+    /// windows gaps in it.
+    fn facade(&self, b: &mut Builder, r: usize, side: &Side, f: &Face) {
+        let (room, look) = (&self.b.rooms[r], self.look(r));
+        let out = self.b.dir(side.out);
+        let Some(plane) = self.planes.get(&plane_key(room.look, side)) else { return };
+        let uv = self.facade_uv(room.look, side, plane);
+        // (A window's glass, as much of it as is this stretch's: all of
+        // it, but what's another room's, or behind the end of a wall.)
+        let holes = |gap: Gap| -> Vec<(f32, f32, f32, f32)> {
+            let all = side.holes.iter().filter(|h| h.to == OUTSIDE && h.gap == gap);
+            all.map(|h| (h.glass.map_or(h.t.0, |g| g.0.max(f.t.0).min(h.t.0)), h.glass.map_or(h.t.1, |g| g.1.min(f.t.1).max(h.t.1)), h.y.0, h.y.1)).filter(|h| h.1 > f.t.0 && h.0 < f.t.1).collect()
+        };
+        let (doors, windows) = (holes(Gap::Door), holes(Gap::Window));
+        let face = |b: &mut Builder, mat: Mat, t: (f32, f32), y: (f32, f32), gaps: &[(f32, f32, f32, f32)], solid: bool| {
+            pierced(t, y, gaps, |t, y| {
+                let pts = [self.on(side, t.0, 0.0, y.0), self.on(side, t.1, 0.0, y.0), self.on(side, t.1, 0.0, y.1), self.on(side, t.0, 0.0, y.1)];
+                let colors = [y.0, y.0, y.1, y.1].map(|y| self.shade(room.look, y));
+                b.poly_colors(mat, &pts, out, &colors, uv, solid);
+            });
+        };
+        let (Some(_), Some((_, storey))) = (look.glazing, look.outside.facade) else {
+            let gaps: Vec<_> = doors.iter().chain(&windows).copied().collect();
+            face(b, look.outside.mat, f.t, f.y, &gaps, true);
+            return;
+        };
+        // Along it, where each bay begins (in the side's own measure), and
+        // up it, each storey of the facade's.
+        let along = side.a.dot(side.dir);
+        let foot = self.reach[room.look as usize].0;
+        let rows = (((f.y.0 - foot) / storey + 1e-3).floor() as i32, ((f.y.1 - foot) / storey - 1e-3).floor() as i32);
+        for row in rows.0..=rows.1 {
+            let y = ((foot + row as f32 * storey).max(f.y.0), (foot + (row + 1) as f32 * storey).min(f.y.1));
+            let lit = |t: (f32, f32)| windows.iter().any(|w| w.0 < t.1 - 1e-3 && w.1 > t.0 + 1e-3 && w.2 >= y.0 - 1e-3 && w.3 <= y.1 + 1e-3);
+            // (The stretches: before the bays, each bay, after them; those
+            // alike, one after another, drawn as one.)
+            let mut edges: Vec<f32> = vec![f.t.0];
+            edges.extend((0..=plane.bays).map(|j| plane.first + j as f32 * plane.bay - along).filter(|t| *t > f.t.0 + 1e-3 && *t < f.t.1 - 1e-3));
+            edges.push(f.t.1);
+            let mut runs: Vec<((f32, f32), bool)> = Vec::new();
+            for w in edges.windows(2) {
+                let cut = lit((w[0], w[1]));
+                match runs.last_mut() {
+                    Some((t, last)) if *last == cut => t.1 = w[1],
+                    _ => runs.push(((w[0], w[1]), cut)),
+                }
+            }
+            for (t, cut) in runs {
+                match cut {
+                    true => {
+                        face(b, look.outside.mat.cut(), t, y, &doors, false);
+                        let gaps: Vec<_> = doors.iter().chain(&windows).copied().filter(|h| h.0 < t.1 - 1e-4 && h.1 > t.0 + 1e-4 && h.2 < y.1 - 1e-4 && h.3 > y.0 + 1e-4).collect();
+                        b.collide_around(self.on(side, 0.0, 0.0, 0.0), self.b.dir(side.dir), t, y, &gaps, out);
+                    }
+                    false => face(b, look.outside.mat.blank(), t, y, &doors, true),
+                }
+            }
+        }
+    }
+
+    /// The building's outside as seen from afar: each wall of it as a
+    /// whole, its stretches joined up where they're as high, in the
+    /// facade as the texture has it (nothing cut out of it).
+    fn shell(&self, b: &mut Builder) {
+        // (Each by a room and a side of it that's part of it.)
+        let mut walls: HashMap<PlaneKey, (usize, usize, Vec<Rect>)> = HashMap::new();
+        for (r, room) in self.b.rooms.iter().enumerate() {
+            for (k, side) in self.sides[r].iter().enumerate() {
+                let along = side.a.dot(side.dir);
+                for f in side.faces.iter().filter(|f| f.to == OUTSIDE) {
+                    walls.entry(plane_key(room.look, side)).or_insert((r, k, Vec::new())).2.push((along + f.t.0, along + f.t.1, f.y.0, f.y.1));
+                }
+            }
+        }
+        let mut walls: Vec<_> = walls.into_iter().collect();
+        walls.sort_by_key(|(key, _)| *key);
+        for (key, (r, k, mut rects)) in walls {
+            let (side, look) = (&self.sides[r][k], self.b.rooms[r].look);
+            let Some(plane) = self.planes.get(&key) else { continue };
+            // Side by side where they're as high, then one over another
+            // where they're as wide.
+            rects.sort_by(|p, q| p.2.total_cmp(&q.2).then(p.3.total_cmp(&q.3)).then(p.0.total_cmp(&q.0)));
+            let mut rows: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for rect in rects {
+                match rows.last_mut() {
+                    Some(last) if (last.2 - rect.2).abs() < 1e-3 && (last.3 - rect.3).abs() < 1e-3 && rect.0 <= last.1 + 1e-3 => last.1 = last.1.max(rect.1),
+                    _ => rows.push(rect),
+                }
+            }
+            rows.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)).then(p.2.total_cmp(&q.2)));
+            let mut whole: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for rect in rows {
+                match whole.last_mut() {
+                    Some(last) if (last.0 - rect.0).abs() < 1e-3 && (last.1 - rect.1).abs() < 1e-3 && rect.2 <= last.3 + 1e-3 => last.3 = last.3.max(rect.3),
+                    _ => whole.push(rect),
+                }
+            }
+            let (uv, out, along) = (self.facade_uv(look, side, plane), self.b.dir(side.out), side.a.dot(side.dir));
+            for (s0, s1, y0, y1) in whole {
+                let (t0, t1) = (s0 - along, s1 - along);
+                let pts = [self.on(side, t0, 0.0, y0), self.on(side, t1, 0.0, y0), self.on(side, t1, 0.0, y1), self.on(side, t0, 0.0, y1)];
+                let colors = [y0, y0, y1, y1].map(|y| self.shade(look, y));
+                b.poly_colors(self.b.looks[look as usize].outside.mat, &pts, out, &colors, uv, false);
+            }
+        }
+    }
+
+    /// The openings in room `r`'s floor: where flights come up through
+    /// it from the stairs below.
+    fn wells(&self, r: usize) -> Vec<Vec<Vec2>> {
+        self.under(r).filter(|q| self.flight[*q]).map(|q| self.clear[q].clone()).filter(|c| c.len() >= 3).collect()
+    }
+
+    /// Room `r`'s floor, its ceiling, the roof over it where nothing
+    /// stands on it, and its underside where nothing's under it. (From
+    /// afar, `inside` or not: the roof and the underside alone, with no
+    /// openings in them.)
+    fn floors_of(&self, b: &mut Builder, r: usize, inside: bool) {
+        let (room, look, bd) = (&self.b.rooms[r], self.look(r), self.b);
+        let flat = |b: &mut Builder, poly: &[Vec2], y: f32, want: Vec3, (mat, color): (Mat, LinearRgba), solid: bool| {
+            let pts: Vec<Vec3> = poly.iter().map(|q| bd.p(*q, y)).collect();
+            b.poly(mat, &pts, want, color, Uv::World, solid);
+        };
+        let on_ground = bd.grounded && room.y.0.abs() < 0.05;
+        if inside && !self.floorless[r] {
+            // (On the ground, it's the ground that's walked on.)
+            let lift = if on_ground { 0.02 } else { 0.005 };
+            for piece in less_all(&room.outline, &self.wells(r)) {
+                flat(b, &piece, room.y.0 + lift, Vec3::Y, room.floor.unwrap_or(look.floor), false);
+                if !on_ground {
+                    let pts: Vec<Vec3> = piece.iter().map(|q| bd.p(*q, room.y.0)).collect();
+                    b.collide(&pts, Vec3::Y);
+                }
+            }
+        }
+        if inside && !self.flight[r] {
+            flat(b, &room.outline, room.y.1 - SLAB, Vec3::NEG_Y, (look.finish.ceiling, scale(look.plaster, 0.95)), true);
+        }
+        // The roof: what of it nothing stands on (and no flight comes up
+        // through).
+        let mut over: Vec<Vec<Vec2>> = self.over(r).map(|q| bd.rooms[q].outline.clone()).collect();
+        if inside && self.flight[r] && self.clear[r].len() >= 3 {
+            over.push(self.clear[r].clone());
+        }
+        for piece in less_all(&room.outline, &over) {
+            flat(b, &piece, room.y.1, Vec3::Y, look.roof, inside);
+        }
+        if !on_ground {
+            let under: Vec<Vec<Vec2>> = self.under(r).map(|q| bd.rooms[q].outline.clone()).collect();
+            for piece in less_all(&room.outline, &under) {
+                flat(b, &piece, room.y.0 - if self.floorless[r] { SLAB } else { 0.0 }, Vec3::NEG_Y, (look.roof.0, scale(look.roof.1, 0.6)), inside);
+            }
+        }
+    }
+
+    /// Room `r`'s flight of stairs, if it has one: treads and risers to be
+    /// seen (and their sides), a ramp to walk on; and where it comes up
+    /// through a roof, or into a room that isn't stairs, rails round the
+    /// opening on all sides but the one it's stepped off at.
+    fn stairs_of(&self, b: &mut Builder, r: usize, ways: &mut Ways) {
+        let (room, bd) = (&self.b.rooms[r], self.b);
+        let Use::Stairs { head } = room.kind else { return };
+        if !self.flight[r] {
+            return;
+        }
+        let (head, foot) = (&self.sides[r][head as usize % 4], &self.sides[r][(head as usize + 2) % 4]);
+        let (Some(across), Some(_)) = (foot.clear, head.clear) else { return };
+        // From the foot's left corner (looking up the flight): across it,
+        // and up it.
+        let rise = -foot.out;
+        let run = (head.a - foot.a).dot(rise) - foot.inset - head.inset;
+        let (wide, high) = (across.1 - across.0, room.y.1 - room.y.0);
+        if run < 0.5 || wide < 0.4 || high < 0.3 {
+            return;
+        }
+        let origin = foot.a + foot.dir * across.1 + rise * foot.inset;
+        let left_way = -foot.dir;
+        let p = |x: f32, y: f32, z: f32| bd.p(origin + left_way * x + rise * z, room.y.0 + y);
+        let (up, side) = (bd.dir(rise), bd.dir(left_way));
+        let steps = (high / RISER).ceil() as usize;
+        let (concrete, tread) = (TREADS.0, srgb(TREADS.1, TREADS.2, TREADS.3));
+        for j in 0..steps {
+            let (f0, f1) = (j as f32 / steps as f32, (j + 1) as f32 / steps as f32);
+            let (za, zb) = (run * f0, run * f1);
+            // (Each tread's middle on the slope walked up.)
+            let level = |j: f32| high * ((j + 0.5) / steps as f32).clamp(0.0, 1.0);
+            let (ya, yb) = (if j == 0 { 0.0 } else { level(j as f32 - 1.0) }, level(j as f32));
+            b.poly(concrete, &[p(0.0, yb, za), p(wide, yb, za), p(wide, yb, zb), p(0.0, yb, zb)], Vec3::Y, tread, Uv::World, false);
+            b.poly(concrete, &[p(0.0, ya, za), p(wide, ya, za), p(wide, yb, za), p(0.0, yb, za)], -up, scale(tread, 0.8), Uv::World, false);
+            // Its sides, down to the underside (seen through the windows
+            // beside them), a hair in from the walls either side.
+            let under = |z: f32| (high * z / run - 0.3).max(0.0);
+            for (x, out) in [(0.01, -side), (wide - 0.01, side)] {
+                b.poly(concrete, &[p(x, yb, za), p(x, yb, zb), p(x, under(zb), zb), p(x, under(za), za)], out, scale(tread, 0.7), Uv::World, false);
+            }
+        }
+        let ramp = [p(0.0, 0.0, 0.0), p(wide, 0.0, 0.0), p(wide, high, run), p(0.0, high, run)];
+        b.collide(&ramp, Vec3::Y);
+        // Its underside, a little under the treads' noses.
+        b.poly(concrete, &ramp.map(|q| q - Vec3::Y * 0.3), Vec3::NEG_Y, scale(tread, 0.95), Uv::World, true);
+        let mid = (across.0 + across.1) * 0.5;
+        let (step_on, step_off) = (foot.a + foot.dir * mid + rise * (foot.inset - 0.6), foot.a + foot.dir * mid + rise * (foot.inset + run + 0.6));
+        let on_flight = |z: f32, y: f32| bd.p(foot.a + foot.dir * mid + rise * (foot.inset + z), room.y.0 + y);
+        ways.flights.push(((step_on, room.y.0), (step_off, room.y.1), [on_flight(0.05, 0.0), on_flight(run - 0.05, high)]));
+        // Where it comes up through a roof, or a room's floor: railed
+        // round.
+        if self.over(r).any(|q| self.floorless[q]) {
+            return;
+        }
+        let look = self.look(r);
+        let rail = (Mat::Plain, scale(look.roof.1, 0.85));
+        let well = &self.clear[r];
+        ways.wells.push((well.clone(), room.y.1));
+        for k in 0..well.len() {
+            let (a, c) = (well[k], well[(k + 1) % well.len()]);
+            let Some(along) = (c - a).try_normalize() else { continue };
+            let out = Vec2::new(along.y, -along.x);
+            // (Not across its head.)
+            if out.dot(rise) > 0.7 {
+                continue;
+            }
+            let (a, c) = (a - along * PARTITION + out * (PARTITION * 0.5), c + along * PARTITION + out * (PARTITION * 0.5));
+            let centre = bd.p((a + c) * 0.5, room.y.1 + RAIL * 0.5);
+            b.obox(rail.0, centre, bd.dir(c - a) * 0.5, Vec3::Y * (RAIL * 0.5), bd.dir(out) * (PARTITION * 0.5), rail.1, true);
+            ways.rails.push(Wall { a: bd.flat(a), b: bd.flat(c), y: (bd.base + room.y.1, bd.base + room.y.1 + RAIL), gaps: Vec::new() });
+        }
+    }
+
+    /// Room `r`'s lamps, and the space they light (the room, out to the
+    /// middle of its walls): about one each 20 m² in a room, strips every
+    /// few metres along a hall, a strip on the wall by a flight.
+    fn lamps_of(&self, b: &mut Builder, r: usize) {
+        let (room, look, bd) = (&self.b.rooms[r], self.look(r), self.b);
+        let clear = &self.clear[r];
+        if clear.len() < 3 {
+            return;
+        }
+        let (foot, _) = self.walls(r);
+        let outline: Vec<Vec2> = room.outline.iter().map(|q| bd.flat(*q)).collect();
+        let space = b.lights.space(Space { outline, y: (bd.base + foot, bd.base + room.y.1), d: bd.d });
+        let ceiling = bd.base + room.y.1 - SLAB;
+        let (lo, hi) = clear.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let (w, d) = (hi.x - lo.x, hi.y - lo.y);
+        let square = clear.len() == 4 && (area(clear) - w * d).abs() < 0.01 * w * d;
+        match room.kind {
+            Use::Stairs { head } => {
+                if !self.flight[r] {
+                    return;
+                }
+                // On the thicker of the walls beside the flight, a third
+                // of the way up it, over head height.
+                let (head, foot) = (&self.sides[r][head as usize % 4], &self.sides[r][(head as usize + 2) % 4]);
+                let rise = -foot.out;
+                let Some(wall) = self.sides[r].iter().filter(|s| s.dir.dot(rise).abs() > 0.9 && s.inset > 1e-3 && s.holes.is_empty()).max_by(|p, q| p.inset.total_cmp(&q.inset)) else { return };
+                let Some(clear) = wall.clear else { return };
+                let run = (head.a - foot.a).dot(rise);
+                // (A third of the way up the flight, along this wall.)
+                let third = (foot.a + rise * (run * 0.35) - wall.a).dot(wall.dir).clamp(clear.0 + 0.6, (clear.1 - 0.6).max(clear.0 + 0.6));
+                let high = (room.y.0 + (room.y.1 - room.y.0) * 0.35 + 2.1).min(room.y.1 - 0.2);
+                mount(b, self.on(wall, third, wall.inset, high), bd.dir(wall.dir), -bd.dir(wall.out), space);
+            }
+            Use::Hall if square => {
+                let (long, n) = (w.max(d), (w.max(d) / 5.0).round().max(1.0) as usize);
+                for j in 0..n {
+                    let f = (j as f32 + 0.5) / n as f32;
+                    let q = if w >= d { Vec2::new(lo.x + long * f, (lo.y + hi.y) * 0.5) } else { Vec2::new((lo.x + hi.x) * 0.5, lo.y + long * f) };
+                    hang(b, bd.flat(q), ceiling, if w >= d { bd.d } else { bd.n }, Fixture::Strip, space);
+                }
+            }
+            _ if square => {
+                // (Clear of the walls by a little more.)
+                let (lo, hi) = (lo + PARTITION * 0.5, hi - PARTITION * 0.5);
+                let (w, d) = (hi.x - lo.x, hi.y - lo.y);
+                if w < 0.5 || d < 0.5 {
+                    return;
+                }
+                let n = (w * d / 20.0).round().max(1.0);
+                let nx = (n * w / d).sqrt().round().clamp(1.0, n);
+                let nz = (n / nx).ceil();
+                let fixture = if room.kind == Use::Hall { Fixture::Strip } else { look.finish.lamps };
+                for i in 0..nx as usize {
+                    for j in 0..nz as usize {
+                        let q = Vec2::new(lo.x + w * (i as f32 + 0.5) / nx, lo.y + d * (j as f32 + 0.5) / nz);
+                        hang(b, bd.flat(q), ceiling, if w >= d { bd.d } else { bd.n }, fixture, space);
+                    }
+                }
+            }
+            _ => {
+                // Any other shape: about its middle, towards its corners.
+                let middle = clear.iter().sum::<Vec2>() / clear.len() as f32;
+                let n = ((area(clear) / 20.0).round() as usize).clamp(1, clear.len());
+                let fixture = if room.kind == Use::Hall { Fixture::Strip } else { look.finish.lamps };
+                for j in 0..n {
+                    let corner = clear[j * clear.len() / n];
+                    let q = if n == 1 { middle } else { middle.lerp(corner, 0.55) };
+                    hang(b, bd.flat(q), ceiling, bd.flat(corner - middle) - bd.flat(Vec2::ZERO), fixture, space);
+                }
+            }
+        }
+    }
+
+    /// The building's ways about (see [`super::floorplan`]): the floor of
+    /// each room, or of each lot of rooms open to one another (a corridor
+    /// and the landings off it: one floor, with what stands between them
+    /// to be gone round), laid with nodes; a way through each doorway from
+    /// one to the next, up each flight, out of each door in an outside
+    /// wall; and the roofs that are walked on, to be laid when all's built.
+    fn ways(&self, b: &mut Builder, ways: Ways) {
+        let bd = self.b;
+        let n = bd.rooms.len();
+        let stairs = |r: usize| matches!(bd.rooms[r].kind, Use::Stairs { .. });
+        // Which rooms are open to which: each lot by its first room; and
+        // the floor between two of them, through the wall's thickness.
+        let mut lot: Vec<usize> = (0..n).collect();
+        let mut between: Vec<(usize, Vec<Vec2>)> = Vec::new();
+        for r in 0..n {
+            for side in self.sides[r].iter().filter(|_| !stairs(r) && self.clear[r].len() >= 3) {
+                for h in side.holes.iter().filter(|h| h.gap == Gap::Open && h.to != OUTSIDE && (h.to as usize) > r && !stairs(h.to as usize)) {
+                    let q = h.to as usize;
+                    if self.clear[q].len() < 3 || (bd.rooms[q].y.0 - bd.rooms[r].y.0).abs() > 0.05 {
+                        continue;
+                    }
+                    let (from, to) = (lot[r].min(lot[q]), lot[r].max(lot[q]));
+                    lot.iter_mut().filter(|l| **l == to).for_each(|l| *l = from);
+                    let theirs = self.sides[q].iter().find(|s| s.dir.dot(side.dir) < -0.999 && (s.a - side.a).dot(side.out).abs() < 3e-3).map_or(0.0, |s| s.inset);
+                    if side.inset + theirs > 1e-3 {
+                        let at = |t: f32, out: f32| side.a + side.dir * t + side.out * out;
+                        between.push((r, vec![at(h.t.0, -side.inset), at(h.t.0, theirs), at(h.t.1, theirs), at(h.t.1, -side.inset)]));
+                    }
+                }
+            }
+        }
+        // What each lot's floor wants: a node inside each doorway, and at
+        // the foot or the head of each flight stepped onto or off in it
+        // (none nearer another than a step).
+        let mut wanted: Vec<Vec<Vec2>> = vec![Vec::new(); n];
+        let want = |wanted: &mut Vec<Vec<Vec2>>, r: usize, q: Vec2| {
+            if !wanted[lot[r]].iter().any(|p| p.distance(q) < 0.3) {
+                wanted[lot[r]].push(q);
+            }
+        };
+        let room_at = |q: Vec2, y: f32| (0..n).find(|r| !stairs(*r) && (bd.rooms[*r].y.0 - y).abs() < 0.05 && within(&self.clear[*r], q, -0.05));
+        // (Each doorway once: from the first of its two rooms. Where it
+        // is in each: a little way in from the wall's face.)
+        let mut through: Vec<(usize, Vec2, usize, Vec2, f32)> = Vec::new();
+        let mut doors: Vec<(usize, Vec2, Vec3, f32)> = Vec::new();
+        for r in (0..n).filter(|r| !stairs(*r)) {
+            for side in &self.sides[r] {
+                for h in side.holes.iter().filter(|h| h.gap == Gap::Door || h.gap == Gap::Open) {
+                    let (mid, wide) = ((h.t.0 + h.t.1) * 0.5, h.t.1 - h.t.0);
+                    let inside = side.a + side.dir * mid - side.out * (side.inset + 0.6);
+                    if h.to == OUTSIDE {
+                        let outside = bd.p(side.a + side.dir * mid + side.out * 1.2, bd.rooms[r].y.0);
+                        doors.push((r, inside, outside, wide));
+                        want(&mut wanted, r, inside);
+                    } else if (h.to as usize) > r && !stairs(h.to as usize) && lot[h.to as usize] != lot[r] {
+                        let q = h.to as usize;
+                        let Some(theirs) = self.sides[q].iter().find(|s| s.dir.dot(side.dir) < -0.999 && (s.a - side.a).dot(side.out).abs() < 3e-3) else { continue };
+                        let beyond = side.a + side.dir * mid + side.out * (theirs.inset + 0.6);
+                        through.push((r, inside, q, beyond, wide));
+                        want(&mut wanted, r, inside);
+                        want(&mut wanted, q, beyond);
+                    }
+                }
+            }
+        }
+        // (Each flight: the room its foot's in, the room its head's in, or
+        // none: it comes up onto a roof.)
+        let flights: Vec<(Option<usize>, Option<usize>)> = ways.flights.iter().map(|(foot, head, _)| (room_at(foot.0, foot.1), room_at(head.0, head.1))).collect();
+        for ((foot, head, _), (from, to)) in ways.flights.iter().zip(&flights) {
+            if let Some(r) = from {
+                want(&mut wanted, *r, foot.0);
+            }
+            if let Some(r) = to {
+                want(&mut wanted, *r, head.0);
+            }
+            // (And behind the flight on the storey it goes up from, to see
+            // in under it.)
+            if let Some(r) = room_at(head.0, foot.1) {
+                want(&mut wanted, r, head.0);
+            }
+        }
+        let mut nodes: Vec<Vec<(Vec2, u32)>> = vec![Vec::new(); n];
+        for first in (0..n).filter(|r| lot[*r] == *r && !stairs(*r) && self.clear[*r].len() >= 3) {
+            // The lot's floor: about all its rooms' floors; what of that is
+            // none of theirs (nor the floor between two of them) can't be
+            // crossed, nor can the openings flights come up through.
+            let rooms: Vec<usize> = (first..n).filter(|r| lot[*r] == first && self.clear[*r].len() >= 3).collect();
+            let mut free: Vec<Vec<Vec2>> = rooms.iter().map(|r| self.clear[*r].clone()).collect();
+            let about = match rooms.len() {
+                1 => free[0].clone(),
+                _ => hull(&free.iter().flatten().copied().collect::<Vec<_>>()),
+            };
+            for (_, floor) in between.iter().filter(|(r, _)| lot[*r] == first) {
+                free.push(if signed_area(floor) < 0.0 { floor.iter().rev().copied().collect() } else { floor.clone() });
+            }
+            let mut holes: Vec<Vec<Vec2>> = if rooms.len() == 1 { Vec::new() } else { less_all(&about, &free) };
+            // A node round each corner of what stands in it (the end of a
+            // wall between a landing and a corridor), to get round it by.
+            for hole in &holes {
+                let m = hole.len();
+                for k in 0..m {
+                    let (at, before, after) = (hole[k], hole[(k + m - 1) % m], hole[(k + 1) % m]);
+                    let away = ((at - before).normalize_or_zero() + (at - after).normalize_or_zero()).normalize_or_zero();
+                    if within(&about, at, -0.3) && away != Vec2::ZERO {
+                        want(&mut wanted, first, at + away * 0.75);
+                    }
+                }
+            }
+            holes.extend(rooms.iter().flat_map(|r| self.wells(*r)));
+            let flat = |poly: &[Vec2]| -> Vec<Vec2> { poly.iter().map(|q| bd.flat(*q)).collect() };
+            // (The rails round those openings stand on this floor.)
+            let y = bd.base + bd.rooms[first].y.0;
+            let rails: Vec<Wall> = ways.rails.iter().filter(|w| (w.y.0 - y).abs() < 0.3).cloned().collect();
+            let floor = Floor { y, outline: flat(&about), holes: holes.iter().map(|h| flat(h)).collect(), wanted: flat(&wanted[first]), there: Vec::new() };
+            nodes[first] = floor.lay(&mut b.indoors, &rails);
+        }
+        let node = |nodes: &Vec<Vec<(Vec2, u32)>>, r: usize, q: Vec2| nodes[lot[r]].iter().find(|(p, _)| p.distance(bd.flat(q)) < 0.35).map(|(_, k)| *k);
+        for (r, inside, q, beyond, wide) in through {
+            if let (Some(a), Some(c)) = (node(&nodes, r, inside), node(&nodes, q, beyond)) {
+                b.indoors.edge(a, c, Vec::new(), wide);
+            }
+        }
+        // (The roofs that are walked on: those a door opens onto, and those
+        // a flight comes up onto, each with the heads of its flights.)
+        let mut roofs: Vec<(f32, Vec<u32>)> = Vec::new();
+        for (r, inside, outside, wide) in doors {
+            if let Some(a) = node(&nodes, r, inside) {
+                let out = b.indoors.node(outside);
+                b.indoors.edge(out, a, Vec::new(), wide);
+                b.indoors.doors.push(out);
+                let level = bd.rooms[r].y.0;
+                if bd.rooms.iter().any(|q| (q.y.1 - level).abs() < 0.05) && !roofs.iter().any(|(y, _)| (*y - level).abs() < 0.05) {
+                    roofs.push((level, Vec::new()));
+                }
+            }
+        }
+        // Up the flights; those that come up onto a roof, to a node there
+        // for the roof's own plan (laid when all's built: see
+        // [`super::floorplan::merge`]).
+        for ((foot, head, via), (from, to)) in ways.flights.iter().zip(&flights) {
+            let Some(a) = from.and_then(|r| node(&nodes, r, foot.0)) else { continue };
+            let c = match to {
+                Some(r) => node(&nodes, *r, head.0),
+                None => {
+                    let c = b.indoors.node(bd.p(head.0, head.1));
+                    match roofs.iter_mut().find(|(y, _)| (*y - head.1).abs() < 0.05) {
+                        Some((_, heads)) => heads.push(c),
+                        None => roofs.push((head.1, vec![c])),
+                    }
+                    Some(c)
+                }
+            };
+            if let Some(c) = c {
+                b.indoors.edge(a, c, via.to_vec(), STAIR);
+            }
+        }
+        for (level, heads) in roofs {
+            // The roof at that level: about the rooms whose tops it is, in
+            // from its edge as far as the walls under it are thick.
+            let corners: Vec<Vec2> = bd.rooms.iter().filter(|r| (r.y.1 - level).abs() < 0.05).flat_map(|r| r.outline.iter().copied()).collect();
+            let about = hull(&corners);
+            let outline = inset(&about, &vec![THICK; about.len()]);
+            if outline.len() < 3 {
+                continue;
+            }
+            let y = bd.base + level;
+            // (What of that is no roof, the air in the crook of an L, can't
+            // be crossed; nor the openings the flights come up through.)
+            let tops: Vec<Vec<Vec2>> = bd.rooms.iter().filter(|r| (r.y.1 - level).abs() < 0.05).map(|r| r.outline.clone()).collect();
+            let mut holes: Vec<Vec<Vec2>> = less_all(&outline, &tops).into_iter().filter(|h| area(h) > 0.05).collect();
+            holes.extend(ways.wells.iter().filter(|(_, at)| (*at - level).abs() < 0.05).map(|(w, _)| w.clone()));
+            let holes = holes.iter().map(|h| h.iter().map(|q| bd.flat(*q)).collect()).collect();
+            let roof = Floor { y, outline: outline.iter().map(|q| bd.flat(*q)).collect(), holes, wanted: Vec::new(), there: heads };
+            let rails = ways.rails.iter().filter(|w| (w.y.0 - y).abs() < 0.3).cloned().collect();
+            b.indoors.pending.push((roof, rails));
+        }
+    }
+}

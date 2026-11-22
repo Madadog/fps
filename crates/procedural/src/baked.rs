@@ -140,6 +140,8 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
         fall,
         sight,
         floor,
+        // (Not baked yet: read back, a world has none.)
+        buildings: _,
     } = w;
     if !build.pieces.is_empty() || !build.links.is_empty() || floor.is_some() {
         return Err("a world with props or a moving floor can't be baked yet".into());
@@ -299,6 +301,7 @@ fn get(i: &mut In) -> Result<World, String> {
         fall,
         sight,
         floor: None,
+        buildings: Vec::new(),
     })
 }
 

@@ -22,6 +22,7 @@ pub mod additions;
 pub mod baked;
 pub mod body;
 pub mod build;
+pub mod building;
 mod city;
 pub mod collision;
 mod columns;
@@ -594,6 +595,9 @@ pub struct World {
     /// A floor that moves (its triangles the first of [`World::collision`]:
     /// see the game's `swell`).
     pub floor: Option<Floor>,
+    /// Its buildings that are kept as rooms and what joins them (see
+    /// [`building`]).
+    pub buildings: Vec<building::Building>,
 }
 
 impl World {
@@ -641,6 +645,7 @@ fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary:
     let volume = (max - min + Vec3::splat(8.0)).element_product();
     let cell = (volume / 2.0e6).cbrt().max(3.0);
     World {
+        buildings: std::mem::take(&mut b.buildings),
         meshes: b.bufs,
         collision: b.collision,
         panes: b.panes,

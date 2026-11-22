@@ -194,7 +194,7 @@ fn newell(pts: &[Vec3]) -> Vec3 {
 }
 
 /// How a prism's side walls look.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Walls {
     pub mat: Mat,
     pub color: LinearRgba,
@@ -249,9 +249,50 @@ pub struct Builder {
     /// The lamps in them, the spaces they light, and the faces drawn (for
     /// [`super::lighting::bake`]).
     pub lights: super::lighting::Lights,
+    /// The buildings put up that are kept as rooms and what joins them
+    /// ([`super::building`]); and the one under way, planned and not yet
+    /// built (the city's `raise`).
+    pub buildings: Vec<super::building::Building>,
+    pub planned: Option<super::building::Building>,
+}
+
+/// How much had been drawn and made solid in a [`Builder`] at some point
+/// ([`Builder::mark`]).
+pub struct Mark {
+    corners: [usize; MAT_COUNT],
+    indices: [usize; MAT_COUNT],
+    polys: [usize; MAT_COUNT],
+    collision: usize,
 }
 
 impl Builder {
+    /// How much has been drawn and made solid so far.
+    pub fn mark(&self) -> Mark {
+        Mark {
+            corners: std::array::from_fn(|m| self.bufs[m].positions.len()),
+            indices: std::array::from_fn(|m| self.bufs[m].indices.len()),
+            polys: std::array::from_fn(|m| self.lights.polys[m].len()),
+            collision: self.collision.len(),
+        }
+    }
+
+    /// What's been drawn and made solid since `mark`, taken out again:
+    /// as a building's trim.
+    pub fn take(&mut self, mark: Mark) -> super::building::Trim {
+        let mut trim = super::building::Trim { meshes: Vec::new(), collision: self.collision.split_off(mark.collision) };
+        for (m, mat) in Mat::ALL.into_iter().enumerate() {
+            let (buf, from) = (&mut self.bufs[m], mark.corners[m]);
+            self.lights.polys[m].truncate(mark.polys[m]);
+            if buf.positions.len() == from {
+                continue;
+            }
+            let indices = buf.indices.split_off(mark.indices[m]).into_iter().map(|i| i - from as u32).collect();
+            let part = MeshBuf { positions: buf.positions.split_off(from), normals: buf.normals.split_off(from), uvs: buf.uvs.split_off(from), colors: buf.colors.split_off(from), indices, uv1: Vec::new() };
+            trim.meshes.push((mat, part));
+        }
+        trim
+    }
+
     /// A pane of glass about `centre`, `along` and `up` half its size each
     /// way, facing `normal`.
     pub fn pane(&mut self, centre: Vec3, along: Vec3, up: Vec3, normal: Vec3) {

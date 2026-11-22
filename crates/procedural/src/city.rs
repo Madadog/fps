@@ -13,8 +13,9 @@ use std::f32::consts::{PI, TAU};
 use bevy_color::LinearRgba;
 use bevy_math::{Vec2, Vec3};
 
+use super::building::{Building, Detail};
 use super::interior::{self, FLATS_GLASS, Finish, Fixture, Glazing, OFFICE_GLASS, Round, Shell};
-use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, ngon, rand, scale, srgb, tree, vary};
+use super::mesh::{Builder, Mark, Mat, TreeKind, Uv, Walls, at, ngon, rand, scale, srgb, tree, vary};
 use super::noise::perlin;
 use super::{NavGraph, World, finish, plural};
 use crate::maze::Rng;
@@ -874,11 +875,31 @@ pub(super) fn shell(lot: Lot, storeys: usize, storey: f32, outside: Walls, glazi
     }
 }
 
-/// Put up `shell`, counting it.
+/// `shell` planned as part of the building under way (see [`raise`]),
+/// counting it.
 pub(super) fn go_in(b: &mut Builder, shell: &Shell, rng: &mut Rng, counts: &mut Counts) {
-    let made = interior::build(b, shell, rng);
-    counts.rooms += made.rooms;
+    let planned = interior::plan(shell, rng);
+    counts.rooms += planned.census().0;
     counts.open += 1;
+    put(b, planned);
+}
+
+/// `part` taken into the building under way (the first of it, or more:
+/// another tier, a wing, a room on its roof).
+pub(super) fn put(b: &mut Builder, part: Building) {
+    match &mut b.planned {
+        Some(building) => building.absorb(part),
+        None => b.planned = Some(part),
+    }
+}
+
+/// The building under way finished, if there is one: whatever's been
+/// drawn since `mark` is its trim; built, and kept as it was planned.
+pub(super) fn raise(b: &mut Builder, mark: Mark) {
+    let Some(mut building) = b.planned.take() else { return };
+    building.trim = b.take(mark);
+    building.build(b, Detail::Full);
+    b.buildings.push(building);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -890,6 +911,7 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
     if kind != Kind::Park {
         counts.buildings += 1;
     }
+    let mark = b.mark();
     match kind {
         Kind::Tower => {
             counts.towers += 1;
@@ -964,25 +986,12 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
                     finish,
                     flat_roof: Some((Mat::Plain, roof)),
                     stairs: true,
-                    grounded: true,
-                    head: None,
                 };
-                let made = interior::build_round(b, &tower, rng);
-                (counts.rooms, counts.open) = (counts.rooms + made.rooms, counts.open + 1);
-                let crown = Round {
-                    r: r * 0.8,
-                    turn: 0.2,
-                    storeys: 1,
-                    storey: 3.0,
-                    base: h,
-                    outside: Walls::plain(Mat::Plain, scale(color, 0.8)),
-                    glazing: None,
-                    stairs: false,
-                    grounded: false,
-                    head: made.head,
-                    ..tower
-                };
-                interior::build_round(b, &crown, rng);
+                let planned = interior::plan_round(&tower, rng);
+                (counts.rooms, counts.open) = (counts.rooms + planned.census().0, counts.open + 1);
+                put(b, planned);
+                let crown = Round { r: r * 0.8, turn: 0.2, storeys: 1, storey: 3.0, base: h, outside: Walls::plain(Mat::Plain, scale(color, 0.8)), glazing: None, stairs: false, ..tower };
+                put(b, interior::plan_round(&crown, rng));
             } else {
                 let foot = ngon(c, r, 14, turn);
                 b.prism(&foot, 0.0, h, facade(Mat::Office, color, OFFICE), Some((Mat::Plain, roof)), None, true);
@@ -1114,6 +1123,7 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
             }
         }
     }
+    raise(b, mark);
 }
 
 /// Plant room and maybe an antenna on a flat roof: with the building
@@ -1137,7 +1147,7 @@ pub(super) fn rooftop(b: &mut Builder, lot: Lot, h: f32, roof: LinearRgba, insid
 fn roof_room(b: &mut Builder, lot: Lot, h: f32, high: f32, color: LinearRgba, roof: LinearRgba, rng: &mut Rng) {
     let inside = (srgb(0.84, 0.84, 0.82), (Mat::Concrete, srgb(0.46, 0.46, 0.48)), Finish::BARE);
     let s = shell(lot, 1, high, Walls::plain(Mat::Plain, color), None, inside, Some(roof));
-    interior::build(b, &Shell { base: h, stairs: false, ..s }, rng);
+    put(b, interior::plan(&Shell { base: h, stairs: false, ..s }, rng));
 }
 
 /// Pitched roof over a house's walls, ridge along its longer side.

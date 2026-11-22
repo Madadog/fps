@@ -327,7 +327,11 @@ fn base(b: &mut Builder, team: Team, rng: &mut Rng) -> usize {
         wide_door: false,
         stairs: true,
     };
-    let made = interior::build(b, &hq, rng);
+    let mark = b.mark();
+    let planned = interior::plan(&hq, rng);
+    let rooms = planned.census().0;
+    super::city::put(b, planned);
+    super::city::raise(b, mark);
     // The flag, on a pole in the yard.
     let pole = c - front * 2.0 + side * 9.0;
     b.post(Mat::Plain, pole, front, Vec2::splat(0.12), BASE_Y, BASE_Y + 16.0, srgb(0.85, 0.85, 0.85), true);
@@ -347,7 +351,7 @@ fn base(b: &mut Builder, team: Team, rng: &mut Rng) -> usize {
             b.post(Mat::Planks, q, Vec2::from_angle(a), Vec2::splat(s), BASE_Y, BASE_Y + s * 2.0, srgb(0.62, 0.46, 0.28), true);
         }
     }
-    made.rooms
+    rooms
 }
 
 #[cfg(test)]
