@@ -10,11 +10,14 @@
 //! room up against an outside wall (a doorway through to it) or on a roof,
 //! or, on open ground, a room on its own, the start of a new building;
 //! "Room wall" puts a wall up across the room whose floor's pointed at
-//! (or back between two rooms opened to each other); "Doorway" and
-//! "Window" put one in the wall pointed at; "Knock out" fills in the
+//! (or back between two rooms opened to each other); "Room stairs" puts
+//! a flight of stairs in the room whose floor's pointed at, along the
+//! wall nearest there, up to the storey above or onto the roof; "Doorway"
+//! and "Window" put one in the wall pointed at; "Knock out" fills in the
 //! doorway or window pointed at, or takes down the wall, or (pointed at a
-//! floor, a ceiling or a roof) takes the room away. What a tool would do
-//! is drawn as it's aimed ([`show`]).
+//! floor, a ceiling or a roof) takes the room away, or the stairs out of
+//! a room of stairs. What a tool would do is drawn as it's aimed
+//! ([`show`]).
 //!
 //! A room, a doorway or a window can be dragged to size (the options'
 //! "drag to size": the button held from one corner of it to the other.
@@ -41,7 +44,7 @@ use bevy::prelude::*;
 use crate::collision::CollisionWorld;
 use crate::edit::Edits;
 use crate::player::Player;
-use crate::procedural::building::{Building, Built, DOOR, Finish, Look, Lot, OUTSIDE, On, Pull, Spot, WINDOW, Way};
+use crate::procedural::building::{Building, Built, DOOR, Finish, Flight, Look, Lot, OUTSIDE, On, Pull, Spot, Use, WINDOW, Way};
 use crate::procedural::mesh::{Walls, srgb};
 use crate::procedural::{self, Mat};
 use crate::spawn::{REACH, SpawnSettings, Spawnable, Undo};
@@ -143,18 +146,20 @@ pub fn detail(camera: Query<&GlobalTransform, With<MainCamera>>, standing: Optio
 pub enum Fit {
     Room,
     Wall,
+    Stairs,
     Doorway,
     Window,
     Remove,
 }
 
 impl Fit {
-    pub const ALL: [Fit; 5] = [Fit::Room, Fit::Wall, Fit::Doorway, Fit::Window, Fit::Remove];
+    pub const ALL: [Fit; 6] = [Fit::Room, Fit::Wall, Fit::Stairs, Fit::Doorway, Fit::Window, Fit::Remove];
 
     pub fn name(self) -> &'static str {
         match self {
             Fit::Room => "Room",
             Fit::Wall => "Room wall",
+            Fit::Stairs => "Room stairs",
             Fit::Doorway => "Doorway",
             Fit::Window => "Window",
             Fit::Remove => "Knock out",
@@ -165,9 +170,10 @@ impl Fit {
         match self {
             Fit::Room => "right click an outside wall to put a room up against it (a doorway through to it), a roof to put one on top, or open ground to start a building",
             Fit::Wall => "right click a room's floor to put a wall up across it there, across the way you're looking; or, where two rooms are open to each other, to wall them apart again",
+            Fit::Stairs => "right click a room's floor near a wall to put a flight of stairs along that wall, rising the way you're looking: up to the storey above, or onto the roof. Where a flight comes up from below, the next goes on top of it",
             Fit::Doorway => "right click a wall to put a doorway through it there: into the next room, or out of doors",
             Fit::Window => "right click a wall to put a window in it there",
-            Fit::Remove => "right click a doorway or a window to fill it in, a wall to take it down, or a floor, a ceiling or a roof to take the whole room away",
+            Fit::Remove => "right click a doorway or a window to fill it in, a wall to take it down, stairs to take them out, or a floor, a ceiling or a roof to take the whole room away",
         }
     }
 }
@@ -193,6 +199,9 @@ enum Deed {
     Fill { k: usize, spot: Spot, to: u32, link: usize },
     Open { k: usize, spot: Spot, to: u32 },
     Remove { k: usize, room: u32 },
+    /// A flight of stairs put in a room; the stairs taken out of one.
+    Stairs { k: usize, room: u32, flight: Flight },
+    Unstair { k: usize, room: u32 },
 }
 
 /// A tool's dragged at least this far (m) one way for that to be what it
@@ -298,6 +307,13 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
                 // (Its front, and the door in it, on the nearer side.)
                 let front = corner + ahead * long.min(0.0);
                 (size.x, size.z) = (wide.abs(), long.abs());
+                // (Its floor as high as the highest of the ground under
+                // it: none of that comes up through it.)
+                let ground = |i: usize| {
+                    let from = front + across * (wide * (i % 3) as f32 * 0.5) + ahead * (size.z * (i / 3) as f32 * 0.5) + Vec3::Y * 3.0;
+                    world.raycast_static_tri(from, from - Vec3::Y * 6.0).map_or(front.y, |(t, ..)| from.y - 6.0 * t)
+                };
+                let front = Vec3::new(front.x, (0..9).map(ground).fold(front.y, f32::max), front.z);
                 // (Not where a building is: that's built onto, by its walls.)
                 let corners = [front, front + across * wide, front + across * wide + ahead * size.z, front + ahead * size.z];
                 let (lo, hi) = corners.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p + Vec3::Y * size.y)));
@@ -351,6 +367,13 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
             },
             _ => Err("Point at the floor of the room to wall across"),
         },
+        Fit::Stairs => match spot.on {
+            On::Floor | On::Ceiling => {
+                let facing = Vec2::new(dir.x * b.d.x + dir.z * b.d.y, dir.x * b.n.x + dir.z * b.n.y).normalize_or(Vec2::Y);
+                b.flight_at(spot.room, spot.at, facing, grid).map(|flight| Deed::Stairs { k, room: spot.room, flight })
+            }
+            _ => Err("Point at the floor of the room to put stairs in, near a wall"),
+        },
         Fit::Doorway | Fit::Window => {
             let On::Wall { side, to } = spot.on else { return Err("Point at a wall") };
             let (a, along, out, _) = b.side(spot.room as usize, side as usize);
@@ -382,6 +405,7 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
                 Some(link) => Deed::Fill { k, spot, to, link },
                 None => Deed::Open { k, spot, to },
             }),
+            _ if matches!(b.rooms[spot.room as usize].kind, Use::Stairs { .. }) => Ok(Deed::Unstair { k, room: spot.room }),
             _ => Ok(Deed::Remove { k, room: spot.room }),
         },
     }
@@ -401,6 +425,8 @@ fn done(deed: &Deed, building: &mut Building) -> Result<(), &'static str> {
             building.remove_room(*room);
             Ok(())
         }
+        Deed::Stairs { room, flight, .. } => building.add_stairs(*room, flight).map(|_| ()),
+        Deed::Unstair { room, .. } => building.remove_stairs(*room).then_some(()).ok_or("No stairs there"),
     }
 }
 
@@ -565,7 +591,7 @@ pub(crate) fn work(
             let k = w.buildings.len() - 1;
             (k, Building { rooms: Vec::new(), links: Vec::new(), ..w.buildings[k].clone() })
         }
-        Deed::Room { k, .. } | Deed::Split { k, .. } | Deed::Close { k, .. } | Deed::Opening { k, .. } | Deed::Fill { k, .. } | Deed::Open { k, .. } | Deed::Remove { k, .. } => {
+        Deed::Room { k, .. } | Deed::Split { k, .. } | Deed::Close { k, .. } | Deed::Opening { k, .. } | Deed::Fill { k, .. } | Deed::Open { k, .. } | Deed::Remove { k, .. } | Deed::Stairs { k, .. } | Deed::Unstair { k, .. } => {
             let was = w.buildings[k].clone();
             if let Err(why) = done(&deed, &mut w.buildings[k]) {
                 settings.note = Some((why.to_string(), 2.0));
@@ -635,11 +661,22 @@ pub(crate) fn show(mut gizmos: Gizmos, game: Res<GameState>, mut settings: ResMu
             let (from, to) = (b.p(at + dir * reach.0, r.y.0), b.p(at + dir * reach.1, r.y.0));
             cage(&[from, to], r.y.1 - r.y.0 - 0.25, good);
         }
-        Deed::Close { k, room, .. } | Deed::Remove { k, room } => {
+        Deed::Close { k, room, .. } | Deed::Remove { k, room } | Deed::Unstair { k, room } => {
             let b = &w.buildings[k];
             let r = &b.rooms[room as usize];
             let floor: Vec<Vec3> = r.outline.iter().map(|q| b.p(*q, r.y.0)).collect();
             cage(&floor, r.y.1 - r.y.0, if matches!(deed, Deed::Close { .. }) { good } else { bad });
+        }
+        Deed::Stairs { k, flight, .. } => {
+            // What it takes of the floor, and the slope of it: from its
+            // foot up to its head.
+            let (b, head) = (&w.buildings[k], flight.head as usize);
+            let corner = |j: usize, y: f32| b.p(flight.outline[(head + j) % 4], y);
+            let (low, high) = (flight.y.0, flight.y.1);
+            gizmos.linestrip([corner(0, low), corner(1, low), corner(2, low), corner(3, low), corner(0, low)], good);
+            gizmos.linestrip([corner(2, low), corner(3, low), corner(0, high), corner(1, high), corner(2, low)], good);
+            gizmos.line(corner(0, low), corner(0, high), good);
+            gizmos.line(corner(1, low), corner(1, high), good);
         }
         Deed::Opening { k, spot, at, way, .. } => {
             let On::Wall { side, .. } = spot.on else { return };
@@ -1006,6 +1043,48 @@ mod tests {
         assert_eq!(site.world().buildings.len(), k + 3);
         let hut = site.world().buildings.last().unwrap().rooms[0].clone();
         assert!(((reach(&hut.outline).1 - reach(&hut.outline).0) - Vec2::new(span.x, span.z)).abs().max_element() < 0.02 && hut.y.1 == span.y, "{hut:?}");
+    }
+
+    #[test]
+    fn stairs_put_in_a_room_are_a_way_up_onto_its_roof_and_knocked_out_are_gone() {
+        let mut site = site();
+        let k = site.world().buildings.len();
+        // A room 7 m by 6 on open ground; from inside its door, the floor
+        // by its back wall pointed at.
+        // (By the streets: a building out on the grass, with no way to it,
+        // has no ways about it.)
+        site.w.resource_mut::<SpawnSettings>().span = Vec3::new(7.0, 3.0, 6.0);
+        let ground = site.world().nav.nodes[site.world().start as usize] + Vec3::new(9.0, 0.0, 4.0);
+        assert_eq!(site.aim(ground + Vec3::new(-7.0, 4.0, -7.0), ground, Fit::Room), None);
+        let b = site.world().buildings[k].clone();
+        assert!(b.base.abs() < 0.3 && b.rooms.len() == 1, "{} {:?}", b.base, b.rooms);
+        let nodes = site.world().nav.nodes.len();
+        assert_eq!(site.aim(b.p(Vec2::new(3.5, 1.0), 1.6), b.p(Vec2::new(3.5, 5.0), 0.0), Fit::Stairs), None);
+        let now = site.world().buildings[k].clone();
+        let stairs = now.rooms.iter().position(|r| matches!(r.kind, Use::Stairs { .. })).expect("a room of stairs");
+        assert!(now.rooms.len() == 4 && now.links.iter().any(|l| l.a == stairs as u32 && l.way == Way::Flight), "{:?}", now.links);
+        // Up it: solid under foot halfway up, halfway along; and there's a
+        // way from the streets onto the roof, where there was none.
+        let middle = now.rooms[stairs].middle();
+        let hit = site.w.resource_mut::<CollisionWorld>().ray(now.p(middle, 2.9), now.p(middle, -1.0)).unwrap();
+        assert!((2.9 - 3.9 * hit.t - 1.5).abs() < 0.1, "the flight's at {} there", 2.9 - 3.9 * hit.t);
+        let world = site.world();
+        let on_roof: Vec<usize> = (0..world.nav.nodes.len()).filter(|n| (world.nav.nodes[*n].y - b.base - 3.0).abs() < 0.3 && b.rooms[0].holds(b.local(world.nav.nodes[*n]).0, 0.0)).collect();
+        assert!(world.nav.nodes.len() > nodes && !on_roof.is_empty(), "no nodes on the roof: {} nodes, from {nodes}", world.nav.nodes.len());
+        assert!(on_roof.iter().any(|n| !world.nav.path(world.start, *n as u32).is_empty()), "no way up onto the roof");
+        // Knocked out (the flight itself pointed at, from its foot): a room
+        // again, no way up. Z: stairs again.
+        let foot = now.p(Vec2::new(6.4, 5.2), 1.5);
+        assert_eq!(site.aim(foot, now.p(Vec2::new(3.5, 5.2), 1.2), Fit::Remove), None);
+        let after = site.world().buildings[k].clone();
+        assert!(after.rooms.len() == 4 && !after.rooms.iter().any(|r| matches!(r.kind, Use::Stairs { .. })) && !after.links.iter().any(|l| l.way == Way::Flight), "{:?}", after.rooms);
+        site.take_back();
+        assert!(site.world().buildings[k].rooms.iter().any(|r| matches!(r.kind, Use::Stairs { .. })));
+        // Where there's no room for any, it says so.
+        site.w.resource_mut::<SpawnSettings>().span = Vec3::new(4.0, 3.0, 4.0);
+        assert_eq!(site.aim(Vec3::new(-25.0, 4.0, -40.0), Vec3::new(-18.0, 0.0, -33.0), Fit::Room), None);
+        let small = site.world().buildings[k + 1].clone();
+        assert!(site.aim(small.p(Vec2::new(2.0, 1.0), 1.6), small.p(Vec2::new(2.0, 3.0), 0.0), Fit::Stairs).is_some_and(|s| s.contains("long enough")));
     }
 
     #[test]

@@ -134,6 +134,7 @@ pub fn picture(kind: Spawnable, side: Side) -> Picture {
         Spawnable::Fit(tool) => Picture::Icon(match tool {
             Fit::Room => "room",
             Fit::Wall => "room_wall",
+            Fit::Stairs => "room_stairs",
             Fit::Doorway => "doorway",
             Fit::Window => "window",
             Fit::Remove => "knock_out",

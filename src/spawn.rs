@@ -343,6 +343,7 @@ impl Spawnable {
         Spawnable::Erase,
         Spawnable::Fit(Fit::Room),
         Spawnable::Fit(Fit::Wall),
+        Spawnable::Fit(Fit::Stairs),
         Spawnable::Fit(Fit::Doorway),
         Spawnable::Fit(Fit::Window),
         Spawnable::Fit(Fit::Remove),

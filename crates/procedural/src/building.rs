@@ -1834,6 +1834,23 @@ pub struct Pull {
 /// A room's no smaller than this across, nor lower than this.
 pub const LEAST: (f32, f32) = (1.2, 2.0);
 
+/// A flight of stairs to be put in a room ([`Building::flight_at`],
+/// [`Building::add_stairs`]): the rectangle the stairs take of it (in
+/// the building's frame, anticlockwise), which of that rectangle's sides
+/// the flight rises to (from the one opposite), and from what height to
+/// what.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Flight {
+    pub outline: Vec<Vec2>,
+    pub head: u8,
+    pub y: (f32, f32),
+}
+
+/// Room to step onto a flight put in a room, and off it, at either end
+/// (m); and a flight put in is no steeper than this (rise over run).
+const LANDING: f32 = THICK + 1.0;
+const STEEPEST: f32 = 1.0;
+
 impl Building {
     /// A building of one room, `size` across, up and away, on the ground
     /// at `at` (the middle of its front), its front across `right` (a
@@ -1994,7 +2011,7 @@ impl Building {
                 Some(Lot { outline: vec![p, q, q + out * deep, p + out * deep], y: room.y, look: room.look, door: Some((spot.room, a + dir * door)) })
             }
             On::Roof => match pull.filter(|p| p.along.is_some() || p.deep.is_some()) {
-                None => Some(Lot { outline: room.outline.clone(), y: (room.y.1, room.y.1 + size.y), look: room.look, door: None }),
+                None => Some(Lot { outline: self.roof_over(r), y: (room.y.1, room.y.1 + size.y), look: room.look, door: None }),
                 Some(pull) => {
                     let (along, away) = pull.ways;
                     let corner = Vec2::new(step(spot.at.x), step(spot.at.y));
@@ -2009,6 +2026,30 @@ impl Building {
             },
             _ => None,
         }
+    }
+
+    /// The roof that room `r` is under: its own outline; or, where it's
+    /// one of several rooms open to one another under one roof that make
+    /// up a floor between them (a room that stairs were put in, and so
+    /// cut up), the outline of them all.
+    fn roof_over(&self, r: usize) -> Vec<Vec2> {
+        let room = &self.rooms[r];
+        let level = |q: &Room| (q.y.0 - room.y.0).abs() < 1e-3 && (q.y.1 - room.y.1).abs() < 1e-3;
+        let (mut lot, mut grown) = (vec![r as u32], true);
+        while grown {
+            grown = false;
+            for l in self.links.iter().filter(|l| l.way == Way::Open && l.a != OUTSIDE && l.b != OUTSIDE) {
+                for (p, q) in [(l.a, l.b), (l.b, l.a)] {
+                    if lot.contains(&p) && !lot.contains(&q) && self.rooms.get(q as usize).is_some_and(level) {
+                        lot.push(q);
+                        grown = true;
+                    }
+                }
+            }
+        }
+        let corners: Vec<Vec2> = lot.iter().flat_map(|q| self.rooms[*q as usize].outline.iter().copied()).collect();
+        let (about, floor): (Vec<Vec2>, f32) = (hull(&corners), lot.iter().map(|q| area(&self.rooms[*q as usize].outline)).sum());
+        if lot.len() > 1 && (area(&about) - floor).abs() < 0.02 * floor { about } else { room.outline.clone() }
     }
 
     /// `lot` put up: which room it is. (Not too small to be a room, nor
@@ -2064,6 +2105,146 @@ impl Building {
     pub fn add_room(&mut self, spot: &Spot, size: Vec3) -> Result<u32, &'static str> {
         let lot = self.lot(spot, size, None, None).ok_or("Point at an outside wall or a roof to put a room there")?;
         self.add_lot(&lot)
+    }
+
+    /// Where a flight of stairs would go in room `r`, pointed at `at` (in
+    /// the building's frame) by someone facing `facing`: along whichever
+    /// of the room's walls is nearest that's long enough, about `at`,
+    /// rising the way they face; up to the storey above, or onto the
+    /// roof. Over a flight that comes up there from below: on top of it,
+    /// rising the same way. With `grid`, its ends are on a grid of that
+    /// step. Or why it can't go there.
+    pub fn flight_at(&self, r: u32, at: Vec2, facing: Vec2, grid: Option<f32>) -> Result<Flight, &'static str> {
+        let room = self.rooms.get(r as usize).ok_or("No room there")?;
+        if matches!(room.kind, Use::Stairs { .. }) {
+            return Err("There are stairs there already");
+        }
+        let flies = |q: usize| self.links.iter().any(|l| l.a == q as u32 && l.way == Way::Flight);
+        let below = |q: &(usize, &Room)| matches!(q.1.kind, Use::Stairs { .. }) && (q.1.y.1 - room.y.0).abs() < 1e-3 && q.1.outline.len() == 4 && flies(q.0);
+        // On top of the flight that comes up here.
+        if let Some((_, under)) = self.rooms.iter().enumerate().filter(below).find(|q| q.1.holds(at, 0.5)) {
+            let Use::Stairs { head } = under.kind else { return Err("No stairs there") };
+            if !under.outline.iter().all(|c| room.holds(*c, 0.02)) {
+                return Err("The stairs below aren't all under this room");
+            }
+            return Ok(Flight { outline: under.outline.clone(), head, y: room.y });
+        }
+        let plan = self.plan();
+        let high = room.y.1 - room.y.0;
+        let n = room.outline.len();
+        let mut sides: Vec<usize> = (0..n).filter(|k| self.side(r as usize, *k).3 >= high / STEEPEST + 2.0 * LANDING).collect();
+        sides.sort_by(|j, k| {
+            let off = |k: usize| left(room.outline[k], self.side(r as usize, k).1, at).abs();
+            off(*j).total_cmp(&off(*k))
+        });
+        let mut why = "No wall here is long enough to put stairs along";
+        for k in sides {
+            let (a, dir, out, len) = self.side(r as usize, k);
+            let run = (high / PITCH).min(len - 2.0 * LANDING);
+            let run = grid.map_or(run, |g| ((run / g).floor() * g).max(high / STEEPEST));
+            let wide = STAIR + plan.sides[r as usize][k].inset + PARTITION * 0.5;
+            // (About where it's pointed at, as near as leaves room at either
+            // end.)
+            let last = (len - LANDING - run).max(LANDING);
+            let from = ((at - a).dot(dir) - run * 0.5).clamp(LANDING, last);
+            let from = grid.map_or(from, |g| Self::squared(a, dir, from, g).clamp(LANDING, last));
+            let p = |t: f32, into: f32| a + dir * t - out * into;
+            let outline = vec![p(from, 0.0), p(from + run, 0.0), p(from + run, wide), p(from, wide)];
+            // (All of it in the room, and the floor at either end of it.)
+            if ![p(from - LANDING, wide), p(from + run + LANDING, wide)].iter().chain(&outline).all(|c| room.holds(*c, 0.02)) {
+                why = "No room for stairs along the wall here";
+                continue;
+            }
+            if self.rooms.iter().enumerate().filter(below).any(|q| area(&common(&outline, &q.1.outline)) > 0.01) {
+                why = "There are stairs coming up there: point at them to put the next flight on top";
+                continue;
+            }
+            return Ok(Flight { outline, head: if facing.dot(dir) >= 0.0 { 1 } else { 3 }, y: room.y });
+        }
+        Err(why)
+    }
+
+    /// Room `r` cut along the line through `p` along `dir`: it keeps what
+    /// of it is to the left of the line, and a new room has the rest (its
+    /// doors and windows each with the room they're now in). Which room
+    /// the new one is; none, if nothing of it is to the right.
+    fn cut(&mut self, r: u32, p: Vec2, dir: Vec2) -> Option<u32> {
+        let room = self.rooms[r as usize].clone();
+        let (this, that) = (clip(&room.outline, |x| left(p, dir, x)), clip(&room.outline, |x| -left(p, dir, x)));
+        if area(&that) < 0.02 || area(&this) < 0.02 {
+            return None;
+        }
+        let new = self.rooms.len() as u32;
+        self.rooms[r as usize].outline = this;
+        self.rooms.push(Room { outline: that, ..room });
+        for l in self.links.iter_mut().filter(|l| l.way != Way::Flight && left(p, dir, l.at) < 0.0) {
+            if l.a == r {
+                l.a = new;
+            }
+            if l.b == r {
+                l.b = new;
+            }
+        }
+        Some(new)
+    }
+
+    /// `flight` put in room `r` ([`Building::flight_at`]): the room cut
+    /// along the flight's sides, what's within them a room of stairs with
+    /// the flight up from it, the rest of it rooms open to one another
+    /// (the floor beside the stairs, and at their foot and behind their
+    /// head: open to the stairs there, walled off from them along their
+    /// sides). Which room the stairs are.
+    pub fn add_stairs(&mut self, r: u32, flight: &Flight) -> Result<u32, &'static str> {
+        let (outline, head) = (&flight.outline, flight.head as usize % 4);
+        if outline.len() != 4 || (r as usize) >= self.rooms.len() || matches!(self.rooms[r as usize].kind, Use::Stairs { .. }) {
+            return Err("No room for stairs there");
+        }
+        // (Its sides first, then its ends: the floor beside it is whole.)
+        let mut pieces: Vec<(usize, u32)> = Vec::new();
+        for k in [head + 1, head + 3, head, head + 2].map(|k| k % 4) {
+            let dir = (outline[(k + 1) % 4] - outline[k]).normalize_or_zero();
+            pieces.extend(self.cut(r, outline[k], dir).map(|piece| (k, piece)));
+        }
+        // (What's left of it is the flight's own rectangle: with its
+        // corners in the flight's order, its head the side the flight says.)
+        self.rooms[r as usize].outline = outline.clone();
+        let (top, middle) = (flight.y.1, self.rooms[r as usize].middle());
+        self.rooms[r as usize].kind = Use::Stairs { head: head as u8 };
+        self.links.retain(|l| !(l.a == r && l.way == Way::Flight));
+        for (j, &(k, piece)) in pieces.iter().enumerate() {
+            let at = (self.rooms[piece as usize].middle() + middle) * 0.5;
+            if k == head || k == (head + 2) % 4 {
+                self.links.push(Link { a: r, b: piece, at, way: Way::Open });
+            }
+            for &(_, other) in &pieces[j + 1..] {
+                self.links.push(Link { a: piece, b: other, at: (self.rooms[piece as usize].middle() + self.rooms[other as usize].middle()) * 0.5, way: Way::Open });
+            }
+        }
+        let over = self.rooms.iter().position(|q| (q.y.0 - top).abs() < 1e-3 && q.holds(middle, 0.0));
+        self.links.push(Link { a: r, b: over.map_or(OUTSIDE, |q| q as u32), at: middle, way: Way::Flight });
+        self.tidy();
+        Ok(r)
+    }
+
+    /// The stairs taken out of room `r` (a room of stairs): it's a room
+    /// like any other again, open to the rooms beside it on its storey.
+    pub fn remove_stairs(&mut self, r: u32) -> bool {
+        if !self.rooms.get(r as usize).is_some_and(|room| matches!(room.kind, Use::Stairs { .. })) {
+            return false;
+        }
+        let floor = self.rooms[r as usize].y.0;
+        let plan = self.plan();
+        let beside: Vec<u32> = plan.sides[r as usize].iter().flat_map(|s| s.faces.iter()).map(|f| f.to).filter(|q| *q != OUTSIDE && (self.rooms[*q as usize].y.0 - floor).abs() < 1e-3).collect();
+        drop(plan);
+        self.rooms[r as usize].kind = Use::Room;
+        self.links.retain(|l| !(l.a == r && l.way == Way::Flight));
+        for q in beside {
+            if !self.links.iter().any(|l| (l.a == r && l.b == q) || (l.a == q && l.b == r)) {
+                self.links.push(Link { a: r, b: q, at: (self.rooms[r as usize].middle() + self.rooms[q as usize].middle()) * 0.5, way: Way::Open });
+            }
+        }
+        self.tidy();
+        true
     }
 
     /// Room `r` taken away, and what joined it to the rest.
@@ -2420,6 +2601,69 @@ mod tests {
         assert!(!clear(&b, (2.0, 1.2, 2.0), (2.0, 1.2, 8.0)));
         let hit = built(&b).1.ray(Vec3::new(2.0, 1.2, 2.0), Vec3::new(2.0, 1.2, 8.0)).unwrap();
         assert!((2.0 + 6.0 * hit.t - (5.0 - THICK)).abs() < 0.01);
+    }
+
+    #[test]
+    fn stairs_are_put_in_a_room_up_onto_its_roof_and_one_flight_on_another() {
+        let mut b = hut();
+        // Pointed at near the back wall, facing along it towards x = 0:
+        // along that wall, rising that way, as steep as there's room for.
+        let flight = b.flight_at(0, Vec2::new(3.5, 4.0), Vec2::NEG_X, None).expect("room for stairs");
+        let (wide, from, to) = (STAIR + THICK + PARTITION * 0.5, 6.0 - LANDING, LANDING);
+        let corners = [Vec2::new(from, 5.0), Vec2::new(to, 5.0), Vec2::new(to, 5.0 - wide), Vec2::new(from, 5.0 - wide)];
+        assert!(flight.outline.len() == 4 && flight.outline.iter().zip(corners).all(|(c, want)| c.distance(want) < 1e-4) && (flight.head, flight.y) == (1, (0.0, 3.0)), "{flight:?}");
+        let stairs = b.add_stairs(0, &flight).unwrap();
+        assert!(b.rooms.len() == 4 && b.rooms[stairs as usize].kind == Use::Stairs { head: 1 } && b.rooms[stairs as usize].outline == flight.outline, "{:?}", b.rooms);
+        assert!(b.links.iter().any(|l| l.a == stairs && l.b == OUTSIDE && l.way == Way::Flight));
+        // (Its door's still the way in: with the floor beside the stairs.)
+        assert!(clear(&b, (3.0, 1.2, -2.0), (3.0, 1.2, 2.0)));
+        // Halfway along it, it's halfway up; walled off from the room
+        // beside it, open at its foot and behind its head; and it comes up
+        // through the roof, which is whole elsewhere.
+        let (out, mut world) = built(&b);
+        let hit = world.ray(Vec3::new(3.0, 2.9, 4.1), Vec3::new(3.0, -1.0, 4.1)).unwrap();
+        assert!((2.9 - 3.9 * hit.t - 1.5).abs() < 0.05, "the flight's at {} there", 2.9 - 3.9 * hit.t);
+        assert!(!clear(&b, (3.0, 0.5, 4.1), (3.0, 0.5, 2.0)) && clear(&b, (5.2, 1.0, 4.1), (5.2, 1.0, 2.0)) && clear(&b, (0.8, 1.0, 4.1), (0.8, 1.0, 2.0)));
+        assert!(clear(&b, (1.8, 5.0, 4.1), (1.8, 2.9, 4.1)) && !clear(&b, (3.0, 5.0, 2.0), (3.0, 2.5, 2.0)));
+        // (Stepped onto from the floor at its foot; seen in under from
+        // behind its head.)
+        assert!(clear(&b, (5.2, 0.8, 4.1), (4.3, 0.8, 4.1)) && clear(&b, (0.8, 0.5, 4.1), (1.8, 0.5, 4.1)), "walled off at its foot or its head");
+        // There's a way up it for whoever walks, onto the roof.
+        assert!(out.indoors.edges.iter().any(|e| e.3 == STAIR) && out.indoors.pending.len() == 1, "{} edges", out.indoors.edges.len());
+        // A room put on the roof is over the whole of the floor below, cut
+        // up as it is; the flight comes up through its floor.
+        let roof = b.spot(Vec3::new(3.0, 3.0, 2.0), Vec3::Y).unwrap();
+        let upper = b.add_room(&roof, Vec3::new(4.0, 3.0, 4.0)).unwrap();
+        let (lo, hi) = b.rooms[upper as usize].outline.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        assert!(lo.abs().max_element() < 1e-3 && (hi - Vec2::new(6.0, 5.0)).abs().max_element() < 1e-3, "{:?}", b.rooms[upper as usize].outline);
+        assert!(clear(&b, (1.8, 4.5, 4.1), (1.8, 2.9, 4.1)) && !clear(&b, (3.0, 4.5, 2.0), (3.0, 2.5, 2.0)) && !clear(&b, (3.0, 4.5, 2.0), (3.0, 7.0, 2.0)));
+        let (out, _) = built(&b);
+        assert!(out.indoors.edges.iter().any(|e| e.3 == STAIR), "no way up into the room above");
+        // The next flight: pointed at where the first comes up, it's on
+        // top of it, the same way up whichever way's faced; pointed at
+        // beside there, along another wall.
+        let other = b.flight_at(upper, Vec2::new(5.5, 3.2), Vec2::X, None).unwrap();
+        assert!(other.outline.iter().all(|c| c.y < 1.6), "{:?}", other.outline);
+        let next = b.flight_at(upper, Vec2::new(3.0, 4.2), Vec2::X, None).unwrap();
+        assert_eq!((&next.outline, next.head, next.y), (&flight.outline, 1, (3.0, 6.0)));
+        let over = b.add_stairs(upper, &next).unwrap();
+        let (_, mut world) = built(&b);
+        let hit = world.ray(Vec3::new(3.0, 5.9, 4.1), Vec3::new(3.0, 2.0, 4.1)).unwrap();
+        assert!((5.9 - 3.9 * hit.t - 4.5).abs() < 0.05, "the upper flight's at {} there", 5.9 - 3.9 * hit.t);
+        // (Up the first, the floor behind its head is there to step off
+        // onto.)
+        assert!(!clear(&b, (0.8, 4.0, 4.1), (0.8, 2.0, 4.1)));
+        // Taken out, the upper's a room again; there are none to take out of
+        // a room that has none, and none go in a room of stairs, or one
+        // too small.
+        assert!(b.flight_at(over, Vec2::new(3.0, 4.2), Vec2::X, None).is_err());
+        assert!(b.remove_stairs(over) && b.rooms[over as usize].kind == Use::Room && !b.remove_stairs(over));
+        assert!(!b.links.iter().any(|l| l.a == over && l.way == Way::Flight) && b.links.iter().filter(|l| l.way == Way::Flight).count() == 1);
+        let small = Building::lone(Vec3::ZERO, Vec2::X, Vec2::Y, Vec3::new(4.0, 3.0, 4.0), look());
+        assert!(small.flight_at(0, Vec2::new(1.0, 1.0), Vec2::Y, None).is_err());
+        // On the grid, its ends are on the half metres.
+        let squared = Building::lone(Vec3::ZERO, Vec2::X, Vec2::Y, Vec3::new(8.3, 3.0, 9.3), look()).flight_at(0, Vec2::new(0.7, 4.6), Vec2::Y, Some(0.5)).unwrap();
+        assert!(squared.outline.iter().all(|c| ((c.y * 2.0).round() - c.y * 2.0).abs() < 1e-3), "{:?}", squared.outline);
     }
 
     #[test]

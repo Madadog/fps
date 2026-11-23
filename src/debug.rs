@@ -105,7 +105,7 @@
 //!   sliders have it); the terrain tools (spawn=raise, lower,
 //!   flatten, smooth with hold=Right@FROM-TO; cut with press=Right@N):
 //!   brush (m, its reach) and strength (m/s); the room tools (spawn=room,
-//!   room_wall, doorway, window, knock_out with press=Right@N, aimed by
+//!   room_wall, room_stairs, doorway, window, knock_out with press=Right@N, aimed by
 //!   eye and look: a new room's as big as span says, a room on open
 //!   ground of mat's walls); turn (FRAME:YAW:PITCH,... turns the view by so many
 //!   degrees at that frame, to aim the joint tool at one thing then another); press and hold also take Fire and Right
