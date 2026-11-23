@@ -129,11 +129,12 @@ pub struct Props {
     shards: HashMap<([u32; 4], Stuff, Way), Arc<Vec<ShardLook>>>,
     /// A new world's surfaces being made on another thread (a big world's
     /// take a while): props hold still until they're in.
-    surfaces: Option<Arc<OnceLock<Plots>>>,
+    surfaces: Option<Arc<OnceLock<(Plots, Plots)>>>,
 }
 
 /// The world's surfaces as the simulation has them: a mesh for each plot
-/// (see [`physics::world_colliders`]).
+/// (see [`physics::world_colliders`]). (There are two lots: the ground's
+/// and the rest's, and those of what stands on its own.)
 type Plots = Vec<(IVec2, Collider)>;
 
 impl Props {
@@ -549,17 +550,20 @@ fn simulate(
         world.unsimulated.clear();
         // (Not a floor that moves: that's a height field of its own.)
         state.physics.put_floor(None, (0.0, 0.0));
-        let (made, tris) = (Arc::new(OnceLock::new()), world.still_triangles().to_vec());
+        // (What stands on its own, its buildings, apart from the rest.)
+        state.physics.put_apart(Vec::new());
+        let (made, (tris, apart)) = (Arc::new(OnceLock::new()), world.still_apart(physics::APART));
         let to = made.clone();
         std::thread::spawn(move || {
-            let _ = to.set(physics::world_colliders(&tris));
+            let _ = to.set((physics::world_colliders(&tris), physics::world_colliders(&apart)));
         });
         state.surfaces = Some(made);
     }
     if let Some(made) = &state.surfaces
-        && let Some(plots) = made.get()
+        && let Some((plots, apart)) = made.get()
     {
         state.physics.put_world(plots.clone());
+        state.physics.put_apart(apart.clone());
         state.surfaces = None;
     }
     // A floor that moves, as it is now (and what's on it carried up as it

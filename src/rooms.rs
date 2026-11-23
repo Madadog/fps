@@ -51,8 +51,9 @@ use crate::spawn::{REACH, SpawnSettings, Spawnable, Undo};
 use crate::{CurrentWorld, GameState, Level, MainCamera, MazeAssets, MazeEntity};
 
 /// What the collision world's triangles of building number `k` are tagged:
-/// this and `k`. (Pieces put up are tagged from one up: `edit`.)
-pub const TAG: u32 = 1 << 30;
+/// this and `k`. (Pieces put up are tagged from one up: `edit`. And so
+/// the buildings' are apart from the rest in the simulation too.)
+pub const TAG: u32 = crate::physics::APART;
 
 /// A building's drawn in full while the camera's this near it (m), and
 /// from afar once it's this much further off than that.
@@ -473,15 +474,15 @@ fn rebuild(
     gone.sort_unstable();
     for i in gone {
         let t = world.tri(i);
-        edits.unsettle([&t]);
+        edits.unsettle_built([&t]);
         (lo, hi) = t.iter().fold((lo, hi), |(lo, hi), p| (lo.min(p.xz()), hi.max(p.xz())));
         world.remove_triangle(i);
     }
     let first = world.add_triangles(&new, TAG + k as u32);
-    edits.unsettle(&new);
+    edits.unsettle_built(&new);
     (lo, hi) = new.iter().flatten().fold((lo, hi), |(lo, hi), p| (lo.min(p.xz()), hi.max(p.xz())));
     if lo.x <= hi.x {
-        edits.stretch(lo - 0.5, hi + 0.5);
+        edits.stretch_built(lo - 0.5, hi + 0.5);
     }
     // (Which are its own, in as few stretches as they come to.)
     kept.sort_unstable();

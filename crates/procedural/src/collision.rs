@@ -580,6 +580,17 @@ impl CollisionWorld {
         &self.tris[first..self.pane_first as usize]
     }
 
+    /// [`CollisionWorld::still_triangles`] in two lots: those tagged less
+    /// than `apart` or not at all, and those tagged `apart` or more.
+    pub fn still_apart(&self, apart: u32) -> (Vec<[Vec3; 3]>, Vec<[Vec3; 3]>) {
+        let first = self.floor.as_ref().map_or(0, |f| f.corners.len());
+        let (mut rest, mut own) = (Vec::new(), Vec::new());
+        for i in first..self.pane_first as usize {
+            if self.tag(i as u32).is_some_and(|tag| tag >= apart) { own.push(self.tris[i]) } else { rest.push(self.tris[i]) }
+        }
+        (rest, own)
+    }
+
     /// The moving floor, if there is one.
     pub fn floor(&self) -> Option<&FloorTris> {
         self.floor.as_ref()

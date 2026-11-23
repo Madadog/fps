@@ -56,6 +56,9 @@ pub const TILE: f32 = 16.0;
 /// which takes about a microsecond for each of its corners: a fifth of a
 /// second for a terrain's ground, each time a square was taken out of it.
 pub const TRACT: f32 = 32.0;
+/// How many times as wide as [`TRACT`] a mesh's parts may be, if it's
+/// spread too wide to be in parts that size.
+const WIDER: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
 
 /// The square `p` is in.
 pub fn tile_at(p: Vec2) -> IVec2 {
@@ -944,30 +947,40 @@ pub fn take(from: &Source, indices: &mut [u32], picked: &[(u32, IVec2)]) -> Vec<
 /// `buf` in parts, as it's drawn: one for each square [`TRACT`] across
 /// that any of its triangles has its middle over, with from where to where
 /// across the part reaches. A corner shared by triangles of one part is
-/// shared in it; one shared by triangles of two is in both. Left whole, if
-/// it'd be in more than `most` parts: every part that's drawn costs a
-/// little each frame (one that's hidden, next to nothing), and a city's
-/// worth of small ones, all of them drawn, costs twice what the rest of a
-/// frame does.
+/// shared in it; one shared by triangles of two is in both. No more than
+/// `most` parts: every part that's drawn costs a little each frame (one
+/// that's hidden, next to nothing), and a city's worth of small ones, all
+/// of them drawn, costs twice what the rest of a frame does. So what's
+/// spread too wide for that is in squares twice as big, or four or eight
+/// times ([`WIDER`]: a city's ground); and left whole, if even that's too
+/// many.
 pub fn tracts(buf: MeshBuf, most: usize) -> Vec<(MeshBuf, (Vec2, Vec2))> {
     let corners = buf.indices.as_chunks::<3>().0;
     // Which part each triangle's in: numbered as they're first met (one
-    // after another, they're mostly in the same).
+    // after another, they're mostly in the same). (In squares twice as
+    // big, and twice again, if that's what it takes to be few enough.)
     let mut numbers: HashMap<IVec2, u32> = HashMap::new();
     let mut of: Vec<u32> = Vec::with_capacity(corners.len());
-    let (mut last, mut number) = (IVec2::MAX, 0);
-    for t in corners {
-        let [a, b, c] = t.map(|i| buf.positions[i as usize]);
-        let middle = Vec2::new(a[0] + b[0] + c[0], a[2] + b[2] + c[2]) / (3.0 * TRACT);
-        let tract = middle.floor().as_ivec2();
-        if tract != last {
-            let next = numbers.len() as u32;
-            (last, number) = (tract, *numbers.entry(tract).or_insert(next));
-            if numbers.len() > most {
-                break;
+    for size in WIDER.map(|times| TRACT * times) {
+        numbers.clear();
+        of.clear();
+        let (mut last, mut number) = (IVec2::MAX, 0);
+        for t in corners {
+            let [a, b, c] = t.map(|i| buf.positions[i as usize]);
+            let middle = Vec2::new(a[0] + b[0] + c[0], a[2] + b[2] + c[2]) / (3.0 * size);
+            let tract = middle.floor().as_ivec2();
+            if tract != last {
+                let next = numbers.len() as u32;
+                (last, number) = (tract, *numbers.entry(tract).or_insert(next));
+                if numbers.len() > most {
+                    break;
+                }
             }
+            of.push(number);
         }
-        of.push(number);
+        if numbers.len() <= most {
+            break;
+        }
     }
     let across = |buf: &MeshBuf| across(buf).unwrap_or((Vec2::ZERO, Vec2::ZERO));
     if numbers.len() <= 1 || numbers.len() > most {
@@ -1412,10 +1425,16 @@ mod tests {
             all.extend(tris);
         }
         assert!(same(&all, &triangles(&whole)));
-        // More parts than it's to be in: left whole. (As is one that's all
-        // in one square; and nothing's nothing.)
-        let left = tracts(whole.clone(), 15);
-        assert!(left.len() == 1 && left[0].0.indices == whole.indices && left[0].1 == across(&whole).unwrap());
+        // More parts than it's to be in: in squares twice as wide (four of
+        // them), nothing lost; and left whole, if no square's wide enough.
+        // (As is one that's all in one square; and nothing's nothing.)
+        let wider = tracts(whole.clone(), 15);
+        assert_eq!(wider.len(), 4);
+        assert!(wider.iter().all(|(part, span)| (span.1 - span.0).max_element() <= 2.0 * TRACT + 3.0 && across(part) == Some(*span)));
+        assert!(same(&wider.iter().flat_map(|(part, _)| triangles(part)).collect::<Vec<_>>(), &triangles(&whole)));
+        let spread = MeshBuf { positions: whole.positions.iter().map(|p| [p[0] * 40.0, p[1], p[2] * 40.0]).collect(), ..whole.clone() };
+        let left = tracts(spread.clone(), 15);
+        assert!(left.len() == 1 && left[0].0.indices == spread.indices && left[0].1 == across(&spread).unwrap());
         let (small, _) = floor(4, 3.0, 1.0);
         let moved = MeshBuf { positions: small.positions.iter().map(|p| [p[0] + 16.0, p[1], p[2] + 16.0]).collect(), ..small };
         assert_eq!(tracts(moved, 64).len(), 1);

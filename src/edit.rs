@@ -166,6 +166,9 @@ pub struct Edits {
     /// solid has changed in since the simulation was last told; and the
     /// stretch across changed since then.
     plots: HashSet<IVec2>,
+    /// And those where what stands on its own there has changed (a
+    /// building built again: `rooms`), to have those meshes made again.
+    built: HashSet<IVec2>,
     touched: Option<(Vec2, Vec2)>,
     /// The stretch across where the ground has moved since the bodies on
     /// it were last looked at (those under it now, set down on it); the
@@ -190,7 +193,19 @@ impl Edits {
     /// the simulation's world are waiting to be made again, and strokes are
     /// kept.
     pub fn census(&self) -> (usize, usize, usize, usize) {
-        (self.pieces.len(), self.tiles.len(), self.plots.len(), self.strokes.len())
+        (self.pieces.len(), self.tiles.len(), self.plots.len() + self.built.len(), self.strokes.len())
+    }
+
+    /// [`Edits::unsettle`], of triangles of what stands on its own in the
+    /// simulation (a building's: [`physics::APART`]); and
+    /// [`Edits::stretch`], likewise.
+    pub(crate) fn unsettle_built<'a>(&mut self, tris: impl IntoIterator<Item = &'a [Vec3; 3]>) {
+        self.built.extend(tris.into_iter().map(physics::plot_of));
+    }
+
+    pub(crate) fn stretch_built(&mut self, lo: Vec2, hi: Vec2) {
+        (self.touched, self.risen) = (wider(self.touched, (lo, hi)), wider(self.risen, (lo, hi)));
+        self.built.extend(physics::plots_over(lo, hi));
     }
 
     /// The solid triangles `tris` have changed (they're new, or about to
@@ -956,7 +971,7 @@ fn keep(edits: &mut Edits, stroke: Stroke, history: &mut Vec<Undo>) {
 /// again as they are now; and whatever's asleep over them woken (what was
 /// resting on what's no longer there falls).
 pub(crate) fn solidify(mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorld>, mut props: ResMut<Props>) {
-    if edits.plots.is_empty() && edits.touched.is_none() && edits.risen.is_none() {
+    if edits.plots.is_empty() && edits.built.is_empty() && edits.touched.is_none() && edits.risen.is_none() {
         return;
     }
     let edits = &mut *edits;
@@ -977,6 +992,12 @@ pub(crate) fn solidify(mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorl
     plots.sort_by_key(|plot| (plot.x, plot.y));
     for plot in plots {
         props.physics.remake_plot(plot, &mut world);
+    }
+    // (And those of the buildings built again.)
+    let mut built: Vec<IVec2> = edits.built.drain().collect();
+    built.sort_by_key(|plot| (plot.x, plot.y));
+    for plot in built {
+        props.physics.remake_apart(plot, &mut world);
     }
     if let Some((lo, hi)) = edits.touched.take() {
         props.physics.wake_over(lo - Vec2::splat(1.0), hi + Vec2::splat(1.0));

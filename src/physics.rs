@@ -73,6 +73,13 @@ const SKIN: f32 = 0.015;
 /// thousand triangles' worth made again each frame it moves anything, two
 /// or three milliseconds.)
 pub const PLOT: f32 = 8.0;
+/// The world's triangles tagged this or more ([`CollisionWorld::tag`]) are
+/// of things that stand on their own (its buildings kept as rooms:
+/// `rooms`): they've meshes of their own here, plot by plot, apart from
+/// the ground's and the rest's. So the ground reshaped beside a tower
+/// has its own few triangles made into a mesh again, not the tower's
+/// thousands with them.
+pub const APART: u32 = 1 << 30;
 /// Two faces that meet along an edge are taken for one flat face there,
 /// where they're in different plots, unless they face more than this far
 /// apart (its cosine: 15°); and where they do, each plot's mesh has this
@@ -355,6 +362,8 @@ pub struct Physics {
     /// ([`PLOT`]). They're on no body, like the panes: one can be changed
     /// or taken out without Rapier going over all the rest.
     plots: std::collections::HashMap<IVec2, ColliderHandle>,
+    /// And those of what stands on its own ([`APART`]), likewise.
+    apart: std::collections::HashMap<IVec2, ColliderHandle>,
     /// A floor that moves, as a height field on no body (see
     /// [`Physics::put_floor`]).
     floor: Option<ColliderHandle>,
@@ -386,7 +395,7 @@ impl Physics {
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
         let mut physics =
-            Physics { world, ground, plots: default(), floor: None, panes: Vec::new(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
+            Physics { world, ground, plots: default(), apart: default(), floor: None, panes: Vec::new(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
         physics.configure(&PhysicsSettings::default());
         physics
     }
@@ -507,13 +516,26 @@ impl Physics {
         }
     }
 
+    /// [`Physics::put_world`], of what stands on its own ([`APART`]).
+    pub fn put_apart(&mut self, plots: Vec<(IVec2, Collider)>) {
+        for (_, old) in self.apart.drain() {
+            self.world.remove_collider(old);
+        }
+        for (plot, mesh) in plots {
+            self.apart.insert(plot, self.world.insert_collider(mesh, None));
+        }
+    }
+
     /// The world's surfaces over `plot` are `mesh` from now on
     /// ([`plot_collider`]'s; none: nothing's over it), in place of what was
     /// there. (The mesh that's there is given its new shape rather than
     /// taken out and another put in: Rapier goes over every fixed thing
     /// there is when one's taken out.)
-    pub fn put_plot(&mut self, plot: IVec2, mesh: Option<Collider>) {
-        let there = self.plots.get(&plot).copied();
+    /// (Of the ground's meshes and the rest's; or, `apart`, of those of
+    /// what stands on its own.)
+    fn put_plot(&mut self, apart: bool, plot: IVec2, mesh: Option<Collider>) {
+        let plots = if apart { &mut self.apart } else { &mut self.plots };
+        let there = plots.get(&plot).copied();
         match (there.and_then(|h| self.world.colliders.get_mut(h)), mesh) {
             (Some(old), Some(mesh)) => {
                 old.set_shape(mesh.shared_shape().clone());
@@ -521,10 +543,10 @@ impl Physics {
                 old.set_active_hooks(mesh.active_hooks());
             }
             (None, Some(mesh)) => {
-                self.plots.insert(plot, self.world.insert_collider(mesh, None));
+                plots.insert(plot, self.world.insert_collider(mesh, None));
             }
             (_, None) => {
-                if let Some(old) = self.plots.remove(&plot) {
+                if let Some(old) = plots.remove(&plot) {
                     self.world.remove_collider(old);
                 }
             }
@@ -535,10 +557,21 @@ impl Physics {
     /// those of its triangles that stay put (not a moving floor's, nor a
     /// pane of glass's, nor one taken out) whose middles are over the plot,
     /// and a lip of each triangle of another plot that meets one of them at
-    /// an angle ([`seams`]).
+    /// an angle ([`seams`]). (Not those of what stands on its own:
+    /// [`Physics::remake_apart`].)
     pub fn remake_plot(&mut self, plot: IVec2, world: &mut CollisionWorld) {
+        self.remake(false, plot, world);
+    }
+
+    /// [`Physics::remake_plot`], of what stands on its own over `plot`
+    /// ([`APART`]).
+    pub fn remake_apart(&mut self, plot: IVec2, world: &mut CollisionWorld) {
+        self.remake(true, plot, world);
+    }
+
+    fn remake(&mut self, apart: bool, plot: IVec2, world: &mut CollisionWorld) {
         const FAR: f32 = 1.0e7;
-        let still = |world: &CollisionWorld, i: u32| !world.of_floor(i) && world.pane_of(i).is_none() && !world.removed(i);
+        let still = |world: &CollisionWorld, i: u32| !world.of_floor(i) && world.pane_of(i).is_none() && !world.removed(i) && world.tag(i).is_some_and(|tag| tag >= APART) == apart;
         // (A little beyond it: a triangle's middle may be a hair outside
         // what the triangle itself reaches, as it's worked out.)
         let (lo, hi) = (plot.as_vec2() * PLOT - 0.01, (plot + IVec2::ONE).as_vec2() * PLOT + 0.01);
@@ -571,12 +604,14 @@ impl Physics {
         edge.extend(about);
         let lips = seams(&edge, Some(plot));
         tris.extend(lips.into_iter().map(|(_, lip)| lip));
-        self.put_plot(plot, plot_collider(&tris, own));
+        self.put_plot(apart, plot, plot_collider(&tris, own));
     }
 
-    /// How many plots of the world have anything solid over them.
+    /// How many meshes the world's in: one for each plot with anything
+    /// solid over it, and another for each with something there that
+    /// stands on its own.
     pub fn plots(&self) -> usize {
-        self.plots.len()
+        self.plots.len() + self.apart.len()
     }
 
     /// Wakes what's asleep over the stretch from `lo` to `hi` across (x
@@ -1989,7 +2024,7 @@ mod tests {
         let all = [own[0], own[1], lip[0], lip[1]];
         let mut physics = Physics::new();
         for (own, held) in [(4, true), (2, false), (4, true), (2, false)] {
-            physics.put_plot(IVec2::ZERO, plot_collider(&all, own));
+            physics.put_plot(false, IVec2::ZERO, plot_collider(&all, own));
             assert_eq!(physics.plots(), 1);
             let (on, over) = (crate_at(&mut physics, Vec3::new(-3.0, 1.0, 0.0), 1.0), crate_at(&mut physics, Vec3::new(3.0, 1.0, 0.0), 1.0));
             run(&mut physics, 2.0);
@@ -2079,6 +2114,47 @@ mod tests {
         assert_eq!(physics.plots(), 0);
         run(&mut physics, 1.0);
         assert!(at(&physics, sunk).y < -3.0 && at(&physics, beside).y < -3.0, "{} and {}", at(&physics, sunk), at(&physics, beside));
+    }
+
+    #[test]
+    fn what_stands_on_its_own_has_meshes_of_its_own_that_the_ground_made_again_leaves_be() {
+        // A floor, and over one plot of it a platform 2 m up that's tagged
+        // as standing on its own (as a building's triangles are): a mesh
+        // for the floor there and another for the platform.
+        let ground = floor(20, 1.0, 0.0);
+        let p = |x: f32, z: f32| Vec3::new(x, 2.0, z);
+        let platform = vec![[p(1.0, 1.0), p(1.0, 7.0), p(7.0, 7.0)], [p(1.0, 1.0), p(7.0, 7.0), p(7.0, 1.0)]];
+        let mut world = CollisionWorld::new(ground.iter().chain(&platform).copied().collect(), 4.0);
+        world.tag_range(ground.len() as u32..ground.len() as u32 + 2, APART + 3);
+        let (rest, own) = world.still_apart(APART);
+        assert_eq!((rest.len(), own.len()), (ground.len(), 2));
+        let mut physics = Physics::new();
+        physics.put_world(world_colliders(&rest));
+        physics.put_apart(world_colliders(&own));
+        let corners = |plots: &std::collections::HashMap<IVec2, ColliderHandle>, physics: &Physics| plots.get(&IVec2::ZERO).map(|h| physics.world.colliders[*h].shape().as_trimesh().unwrap().indices().len());
+        let floor_there = corners(&physics.plots, &physics);
+        assert!(physics.apart.len() == 1 && corners(&physics.apart, &physics) == Some(2) && floor_there.is_some_and(|n| n > 2), "{floor_there:?}");
+        // A crate dropped over it lands on the platform; one beside it, on
+        // the floor.
+        let (on, beside) = (crate_at(&mut physics, Vec3::new(4.0, 3.0, 4.0), 1.0), crate_at(&mut physics, Vec3::new(-4.0, 3.0, 4.0), 1.0));
+        run(&mut physics, 3.0);
+        assert!((at(&physics, on).y - 2.5).abs() < 0.02 && (at(&physics, beside).y - 0.5).abs() < 0.02, "{} and {}", at(&physics, on), at(&physics, beside));
+        // The floor's mesh made again there: as it was, the platform's none
+        // of it; and the platform's own, likewise. The platform taken out
+        // and its own made again: gone, and the crate's on the floor.
+        let meshes = physics.world.colliders.len();
+        physics.remake_plot(IVec2::ZERO, &mut world);
+        assert_eq!((corners(&physics.plots, &physics), corners(&physics.apart, &physics), physics.world.colliders.len()), (floor_there, Some(2), meshes));
+        physics.remake_apart(IVec2::ZERO, &mut world);
+        assert_eq!((corners(&physics.plots, &physics), corners(&physics.apart, &physics)), (floor_there, Some(2)));
+        for i in ground.len() as u32..ground.len() as u32 + 2 {
+            world.remove_triangle(i);
+        }
+        physics.remake_apart(IVec2::ZERO, &mut world);
+        assert!(physics.apart.is_empty() && corners(&physics.plots, &physics) == floor_there);
+        physics.wake_over(Vec2::splat(-10.0), Vec2::splat(10.0));
+        run(&mut physics, 3.0);
+        assert!((at(&physics, on).y - 0.5).abs() < 0.02, "{}", at(&physics, on));
     }
 
     #[test]
