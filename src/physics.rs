@@ -73,6 +73,10 @@ const SKIN: f32 = 0.015;
 /// thousand triangles' worth made again each frame it moves anything, two
 /// or three milliseconds.)
 pub const PLOT: f32 = 8.0;
+/// A plot's in use by whatever the simulation moves that's within this
+/// far of it across (m): further than a wheel or a leg reaches for the
+/// ground from the thing it's on.
+const USED: f32 = 6.0;
 /// The world's triangles tagged this or more ([`CollisionWorld::tag`]) are
 /// of things that stand on their own (its buildings kept as rooms:
 /// `rooms`): they've meshes of their own here, plot by plot, apart from
@@ -605,6 +609,26 @@ impl Physics {
         let lips = seams(&edge, Some(plot));
         tris.extend(lips.into_iter().map(|(_, lip)| lip));
         self.put_plot(apart, plot, plot_collider(&tris, own));
+    }
+
+    /// The plots that anything the simulation moves is over or near (a
+    /// prop, a vehicle, asleep or not: within [`USED`] of it across, and as
+    /// much further as it goes in a quarter of a second): those whose
+    /// meshes it may come to touch, or look for with a ray (a wheel, a
+    /// leg), before anyone's looked again.
+    pub fn plots_in_use(&self) -> std::collections::HashSet<IVec2> {
+        let mut used = std::collections::HashSet::new();
+        for (_, body) in self.world.bodies.iter().filter(|(_, b)| b.is_dynamic()) {
+            let at = body.translation();
+            let (mut lo, mut hi) = (at.xz(), at.xz());
+            for shape in body.colliders().iter().filter_map(|c| self.world.colliders.get(*c)) {
+                let about = shape.compute_aabb();
+                (lo, hi) = (lo.min(Vec2::new(about.mins.x, about.mins.z)), hi.max(Vec2::new(about.maxs.x, about.maxs.z)));
+            }
+            let reach = Vec2::splat(USED + body.linvel().length() * 0.25);
+            used.extend(plots_over(lo - reach, hi + reach));
+        }
+        used
     }
 
     /// How many meshes the world's in: one for each plot with anything

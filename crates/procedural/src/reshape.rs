@@ -47,8 +47,18 @@ use bevy_math::{IVec2, Vec2, Vec3, Vec3Swizzles};
 use crate::build::MeshBuf;
 
 /// How wide the squares are that the reshaped part of a world is kept in
-/// (m).
-pub const TILE: f32 = 16.0;
+/// (m). A touch of a brush goes over all of each square it reaches into,
+/// and has all of it drawn again: the smaller they are, the less of that
+/// there is that the brush isn't over. (Half what they were, a brush's
+/// touch on ground that's all been reshaped takes a third as long for
+/// what's drawn.)
+pub const TILE: f32 = 8.0;
+
+/// The squares are taken out of the world's meshes this many each way at
+/// a time ([`blocks_about`]): each time any are, the meshes they're taken
+/// from are sent to be drawn again whole, so it's as well not to do it
+/// often.
+pub const BLOCK: i32 = 2;
 
 /// How wide the parts are that a world's meshes are drawn in, each a mesh
 /// of its own (m: two squares), where there aren't too many of them
@@ -68,6 +78,14 @@ pub fn tile_at(p: Vec2) -> IVec2 {
 /// The squares a brush `radius` wide about `centre` reaches into.
 pub fn tiles_about(centre: Vec2, radius: f32) -> impl Iterator<Item = IVec2> {
     let (lo, hi) = (tile_at(centre - Vec2::splat(radius)), tile_at(centre + Vec2::splat(radius)));
+    (lo.y..=hi.y).flat_map(move |z| (lo.x..=hi.x).map(move |x| IVec2::new(x, z)))
+}
+
+/// The squares to be taken out of the world's meshes for a brush `radius`
+/// wide about `centre`: all of each block of them ([`BLOCK`] each way)
+/// that it reaches into.
+pub fn blocks_about(centre: Vec2, radius: f32) -> impl Iterator<Item = IVec2> {
+    let (lo, hi) = (tile_at(centre - Vec2::splat(radius)).div_euclid(IVec2::splat(BLOCK)) * BLOCK, tile_at(centre + Vec2::splat(radius)).div_euclid(IVec2::splat(BLOCK)) * BLOCK + IVec2::splat(BLOCK - 1));
     (lo.y..=hi.y).flat_map(move |z| (lo.x..=hi.x).map(move |x| IVec2::new(x, z)))
 }
 
@@ -907,6 +925,48 @@ pub fn big(positions: &[[f32; 3]], indices: &[u32]) -> Vec<(u32, Vec2, Vec2)> {
         }
     }
     all
+}
+
+/// Where what's been taken out of a mesh but lies in no square yet is
+/// kept, as squares go: the triangles too big for one ([`big`]), and what's
+/// left of them as the squares they reach into are taken
+/// ([`dice_by_squares`], [`sort_out`]).
+pub const REST: IVec2 = IVec2::MAX;
+
+/// `buf`'s triangles cut along the lines between the squares, over the
+/// stretch from `lo` to `hi` across (as [`dice_mesh`] cuts along a
+/// brush's lattice: the squares' lines are lines of every brush's, and
+/// the lines run right across whatever they cut). What of it is over that
+/// stretch is then in pieces that lie in a square each. Whether anything
+/// was cut.
+pub fn dice_by_squares(buf: &mut MeshBuf, (lo, hi): (Vec2, Vec2)) -> bool {
+    let (first, last) = ((lo / TILE).floor().as_ivec2(), (hi / TILE).ceil().as_ivec2());
+    let lattice = Grid { first, step: TILE, n: ((last - first).max_element() + 1).max(2) as usize, values: Vec::new() };
+    dice_mesh(buf, &Dab { centre: (lo + hi) * 0.5, radius: 0.0, core: 0.0, lift: lattice, toward: None })
+}
+
+/// Takes out of `buf` its triangles that lie in one square each, of the
+/// squares `wanted` says, into a mesh for each such square (as [`take`]
+/// does); `buf` is left with the rest, and no more corners than they use.
+pub fn sort_out(buf: &mut MeshBuf, wanted: &impl Fn(IVec2) -> bool) -> Vec<(IVec2, MeshBuf)> {
+    let mut indices = std::mem::take(&mut buf.indices);
+    let (mut picked, mut kept) = (Vec::new(), Vec::new());
+    for (k, t) in indices.as_chunks::<3>().0.iter().enumerate().filter(|(_, t)| t[0] != t[1]) {
+        let p = t.map(|i| Vec2::new(buf.positions[i as usize][0], buf.positions[i as usize][2]));
+        let tile = tile_at((p[0] + p[1] + p[2]) / 3.0);
+        let (lo, hi) = (tile.as_vec2() * TILE - 1e-3, (tile + IVec2::ONE).as_vec2() * TILE + 1e-3);
+        let within = p.iter().all(|q| q.cmpge(lo).all() && q.cmple(hi).all());
+        if within && wanted(tile) { picked.push((k as u32, tile)) } else { kept.push((k as u32, REST)) }
+    }
+    if picked.is_empty() {
+        buf.indices = indices;
+        return Vec::new();
+    }
+    let from = Source { positions: &buf.positions, normals: &buf.normals, uvs: &buf.uvs, colors: &buf.colors, uv1: buf.lightmapped().then_some(buf.uv1.as_slice()) };
+    let sorted = take(&from, &mut indices, &picked);
+    let rest = take(&from, &mut indices, &kept).pop().map_or_else(MeshBuf::default, |(_, rest)| rest);
+    *buf = rest;
+    sorted
 }
 
 /// Takes out of a mesh (`indices` its triangles' corners, among `from`'s)
