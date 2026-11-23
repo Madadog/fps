@@ -298,6 +298,13 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
                 // (Its front, and the door in it, on the nearer side.)
                 let front = corner + ahead * long.min(0.0);
                 (size.x, size.z) = (wide.abs(), long.abs());
+                // (Not where a building is: that's built onto, by its walls.)
+                let corners = [front, front + across * wide, front + across * wide + ahead * size.z, front + ahead * size.z];
+                let (lo, hi) = corners.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p + Vec3::Y * size.y)));
+                let near = |k: &usize| standing.0.get(*k).is_some_and(|s| s.bounds.0.cmple(hi).all() && lo.cmple(s.bounds.1).all());
+                if (0..buildings.len()).filter(near).any(|k| buildings[k].in_the_way(&corners, (front.y, front.y + size.y))) {
+                    return Err("There's a building in the way: build onto its walls");
+                }
                 Ok(Deed::Begin { at: front + across * (wide * 0.5), right, away, size })
             }
             Fit::Room => Err("Point at the ground, an outside wall or a roof"),
@@ -574,7 +581,7 @@ pub(crate) fn work(
 /// What the room tool picked would do where it's aimed, drawn: the room
 /// that would go up, the wall, the doorway or the window; what "Knock
 /// out" would take out. (While the menu's open, or the tool can be used.)
-pub(crate) fn show(mut gizmos: Gizmos, game: Res<GameState>, settings: Res<SpawnSettings>, standing: Option<Res<Standing>>, current: Option<Res<CurrentWorld>>, mut world: ResMut<CollisionWorld>, player: Res<Player>) {
+pub(crate) fn show(mut gizmos: Gizmos, game: Res<GameState>, mut settings: ResMut<SpawnSettings>, standing: Option<Res<Standing>>, current: Option<Res<CurrentWorld>>, mut world: ResMut<CollisionWorld>, player: Res<Player>) {
     let (Spawnable::Fit(tool), Some(standing), Some(current)) = (settings.chosen, standing, current) else { return };
     let Level::Procedural(w) = &current.level else { return };
     if !game.playing() || !(game.spawn_menu || game.aiming()) {
@@ -588,6 +595,17 @@ pub(crate) fn show(mut gizmos: Gizmos, game: Res<GameState>, settings: Res<Spawn
         gizmos.cross(Isometry3d::from_translation(point), 0.3, bad);
         return;
     };
+    // (Being dragged out: how big it is by now.)
+    if settings.pressed.is_some() {
+        let size = match &deed {
+            Deed::Begin { size, .. } => Some((size.x, size.z)),
+            Deed::Room { lot, .. } if lot.outline.len() == 4 => Some((lot.outline[0].distance(lot.outline[1]), lot.outline[1].distance(lot.outline[2]))),
+            Deed::Opening { way: Way::Door { w, h }, .. } => Some((*w, *h)),
+            Deed::Opening { way: Way::Window { w, sill, head, .. }, .. } => Some((*w, head - sill)),
+            _ => None,
+        };
+        settings.bypass_change_detection().readout = size.map(|(a, b)| format!("{a:.2} × {b:.2} m"));
+    }
     // An upright box over `floor` (its corners), `high` tall.
     let mut cage = |floor: &[Vec3], high: f32, colour: Color| {
         for (k, a) in floor.iter().enumerate() {
@@ -976,6 +994,11 @@ mod tests {
         let room = site.world().buildings[k].rooms.last().unwrap().clone();
         let (lo, hi) = reach(&room.outline);
         assert!((lo - Vec2::new(1.0, 1.0)).abs().max_element() < 0.03 && (hi - Vec2::new(3.5, 3.0)).abs().max_element() < 0.03 && room.y == (span.y, 2.0 * span.y), "{room:?}");
+        // Not begun where a building stands (half over the first): it says
+        // so, and there are no more buildings than there were.
+        let eye = Vec3::new(-40.0, 4.0, -40.0);
+        let said = site.drag(eye, ground - across * 3.0 - ahead * 3.0, ground + across * 2.0 + ahead * 2.0, Fit::Room);
+        assert!(said.is_some_and(|s| s.contains("in the way")) && site.world().buildings.len() == k + 2);
         // Hardly dragged at all, it's a click: as the options have it.
         let eye = Vec3::new(-12.0, 4.0, -40.0);
         let ground = eye + Vec3::new(7.0, -4.0, 7.0);

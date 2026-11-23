@@ -631,6 +631,10 @@ pub struct SpawnSettings {
     pub drag: bool,
     pub pressed: Option<(Vec3, Vec3)>,
     pub dragged: Option<(Vec3, Vec3)>,
+    /// How big what's being dragged out is by now, to be said by the
+    /// crosshair (set by whichever tool it is, as it shows what it would
+    /// do).
+    pub readout: Option<String>,
     /// The terrain tools: how far the brush reaches (m), and how fast it
     /// works (m/s, raising and lowering).
     pub brush: f32,
@@ -686,6 +690,7 @@ impl Default for SpawnSettings {
             drag: true,
             pressed: None,
             dragged: None,
+            readout: None,
             brush: 4.0,
             strength: 4.0,
             page: SpawnPage::default(),
@@ -809,6 +814,9 @@ fn keys(
     mut settings: ResMut<SpawnSettings>,
     mut wait: Local<f32>,
 ) {
+    if settings.pressed.is_none() && settings.readout.is_some() {
+        settings.readout = None;
+    }
     if !game.playing() {
         return;
     }

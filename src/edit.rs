@@ -256,20 +256,29 @@ struct Draw<'a, 'w, 's, 'qw, 'qs> {
 /// (`from`: the sight when the button went down), it goes from what the
 /// crosshair was on then, square to the view then, to where the sight
 /// now meets the level through there: as wide as it's been dragged across
-/// and, if it has a length, as long as it's been dragged away.
+/// and, if it has a length, as long as it's been dragged away. (A wall, a
+/// fence or an arch: from there to there, whichever way that is.)
 pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world: &mut CollisionWorld, player: &Player) -> Result<Plan, &'static str> {
     let (point, normal) = crate::spawn::aim_along(world, from.unwrap_or(player.sight()));
-    let turned = from.map_or(player.yaw, |(_, dir)| (-dir.x).atan2(-dir.z));
-    let yaw = if s.snap { (turned / TURN).round() * TURN } else { turned };
-    let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
-    let mut plan = Plan { kind, mat: s.mat, size: s.span, thick: s.thick, base: Vec3::ZERO, yaw };
-    // How far it's been dragged: across, and away.
-    let (across, away) = (plan.rot() * Vec3::X, plan.rot() * Vec3::NEG_Z);
+    // How far it's been dragged, over the level through there.
     let drawn = from.and_then(|_| {
         let (eye, dir) = player.sight();
         let reach = (point.y - eye.y) / dir.y;
         (reach.is_finite() && reach > 0.0 && reach < 4.0 * crate::spawn::REACH).then(|| eye + dir * reach - point)
     });
+    // (A wall, a fence or an arch runs from where it began to where it's
+    // dragged to, whichever way that is.)
+    let run = drawn.filter(|off| matches!(kind, Addition::Wall | Addition::Fence | Addition::Arch) && off.xz().length() >= DRAGGED);
+    let turned = match (run, from) {
+        (Some(off), _) => (-off.z).atan2(off.x),
+        (None, Some((_, dir))) => (-dir.x).atan2(-dir.z),
+        (None, None) => player.yaw,
+    };
+    let yaw = if s.snap { (turned / TURN).round() * TURN } else { turned };
+    let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
+    let mut plan = Plan { kind, mat: s.mat, size: s.span, thick: s.thick, base: Vec3::ZERO, yaw };
+    // Across, and away.
+    let (across, away) = (plan.rot() * Vec3::X, plan.rot() * Vec3::NEG_Z);
     let far = |way: Vec3| drawn.map(|off| off.dot(way)).filter(|d| d.abs() >= DRAGGED).map(|d| step(d).abs().max(0.25).copysign(d));
     let (wide, long) = (far(across), far(away).filter(|_| kind.has_length()));
     (plan.size.x, plan.size.z) = (wide.map_or(plan.size.x, f32::abs), long.map_or(plan.size.z, f32::abs));
@@ -981,7 +990,7 @@ pub(crate) fn solidify(mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorl
 pub(crate) fn show(
     mut gizmos: Gizmos,
     (game, player_settings, possession): (Res<GameState>, Res<PlayerSettings>, Res<Possession>),
-    settings: Res<SpawnSettings>,
+    mut settings: ResMut<SpawnSettings>,
     edits: Res<Edits>,
     mut world: ResMut<CollisionWorld>,
     player: Res<Player>,
@@ -995,6 +1004,11 @@ pub(crate) fn show(
         Spawnable::Addition(kind) if game.spawn_menu || settings.pressed.is_some() => match plan(kind, &settings, settings.pressed, &mut world, &player) {
             Ok(plan) => {
                 gizmos.cube(Transform { translation: plan.middle(), rotation: plan.rot(), scale: plan.half() * 2.0 }, good);
+                // (Being dragged out: how big it is by now.)
+                if settings.pressed.is_some() {
+                    let size = if kind.has_length() { format!("{:.2} × {:.2} m", plan.size.x, plan.size.z) } else { format!("{:.2} m", plan.size.x) };
+                    settings.bypass_change_detection().readout = Some(size);
+                }
             }
             Err(_) => {
                 let (point, _) = crate::spawn::aim(&mut world, &player);
@@ -1493,8 +1507,14 @@ mod tests {
         // wide as it's dragged across.
         let block = drag(&mut site, Addition::Block, at - across * 2.0 - away * 1.5);
         assert!((block.size - Vec3::new(2.0, 3.0, 1.5)).abs().max_element() < 0.03 && block.middle().distance(at - across * 1.0 - away * 0.75 + Vec3::Y * 1.5) < 0.05, "{block:?}");
-        let wall = drag(&mut site, Addition::Wall, at + across * 5.0 + away * 2.0);
-        assert!((wall.size.x - 5.0).abs() < 0.03 && wall.size.y == 3.0 && level(wall.middle()).distance(level(at + across * 2.5)) < 0.05, "{wall:?}");
+        // A wall runs from where it began to where it was let go,
+        // whichever way that is (it has no length to drag).
+        let wall = drag(&mut site, Addition::Wall, at + across * 4.0 + away * 3.0);
+        let along = (across * 4.0 + away * 3.0).normalize();
+        assert!((wall.size.x - 5.0).abs() < 0.03 && wall.size.y == 3.0 && level(wall.middle()).distance(level(at + along * 2.5)) < 0.05, "{wall:?}");
+        assert!((wall.rot() * Vec3::X).dot(along) > 0.999, "{wall:?}");
+        let pillar = drag(&mut site, Addition::Pillar, at + across * 0.8 + away * 3.0);
+        assert!((pillar.size.x - 0.8).abs() < 0.03 && (pillar.rot() * Vec3::X).dot(across) > 0.999, "{pillar:?}");
         // On the grid: a corner on the half metres, as many across and away.
         site.w.resource_mut::<SpawnSettings>().snap = true;
         let floor = drag(&mut site, Addition::Floor, at + across * 3.2 + away * 2.2);

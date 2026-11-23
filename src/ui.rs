@@ -99,10 +99,10 @@ pub fn ui(
     if game.spawn_menu && game.playing() {
         spawn_menu(ctx, &mut spawn, &mut game, &pictures);
     } else if game.playing()
-        && let Some((note, left)) = &spawn.note
+        && let Some((note, left)) = spawn.readout.as_ref().map(|size| (size, 1.0)).or(spawn.note.as_ref().map(|(note, left)| (note, *left)))
     {
-        // (With the menu shut: what spawning or Z just did, under the
-        // crosshair.)
+        // (With the menu shut: how big what's being dragged out is; or
+        // what spawning or Z just did. Under the crosshair.)
         egui::Area::new(egui::Id::new("spawn_note"))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 60.0])
             .interactable(false)

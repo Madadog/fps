@@ -2030,9 +2030,33 @@ impl Building {
         self.rooms.push(Room { outline: lot.outline.clone(), y: lot.y, kind: Use::Room, look: lot.look, floor: None });
         if let Some((from, at)) = lot.door {
             self.links.push(Link { a: from, b: new, at, way: Way::Door { w: DOOR.0, h: DOOR.1 } });
+            // A door out of the room it's built onto, in the wall it's
+            // built over, is a door out of the new room now: straight
+            // across it, in its far wall.
+            let covered = |l: &Link| l.a == from && l.b == OUTSIDE && matches!(l.way, Way::Door { .. }) && within(&lot.outline, l.at, 0.05);
+            let covered: Vec<usize> = (0..self.links.len()).filter(|k| covered(&self.links[*k])).collect();
+            for k in covered {
+                let door = self.links[k].at;
+                let into = (0..n).map(|j| (lot.outline[j], (lot.outline[(j + 1) % n] - lot.outline[j]).normalize_or_zero())).min_by(|p, q| left(p.0, p.1, door).abs().total_cmp(&left(q.0, q.1, door).abs()));
+                let Some((_, along)) = into else { continue };
+                let inward = Vec2::new(-along.y, along.x);
+                let across = lot.outline.iter().map(|p| (*p - door).dot(inward)).fold(0.0, f32::max);
+                self.links[k] = Link { a: new, b: OUTSIDE, at: door + inward * across, way: self.links[k].way };
+            }
         }
         self.tidy();
         Ok(new)
+    }
+
+    /// Whether a room over `corners` (points of the world, round it) from
+    /// height `y.0` to `y.1` would be in the way of one of this
+    /// building's.
+    pub fn in_the_way(&self, corners: &[Vec3], y: (f32, f32)) -> bool {
+        let mut outline: Vec<Vec2> = corners.iter().map(|p| self.local(*p).0).collect();
+        if signed_area(&outline) < 0.0 {
+            outline.reverse();
+        }
+        self.taken(&outline, (y.0 - self.base, y.1 - self.base))
     }
 
     /// A room put up where `spot` is ([`Building::lot`], as it comes):
@@ -2377,6 +2401,17 @@ mod tests {
         let upper = b.add_room(&roof, Vec3::new(4.0, 2.8, 4.0)).unwrap();
         assert_eq!(b.rooms[upper as usize].y, (3.0, 5.8));
         assert!(!clear(&b, (2.0, 4.0, 2.0), (2.0, 4.0, -2.0)) && !clear(&b, (2.0, 4.0, 2.0), (2.0, 7.0, 2.0)), "the room on the roof is open");
+        // One built over the first's front door: the way in is through
+        // the new room now, by a door straight across it from the old one
+        // (which is the doorway between them, or was walled over).
+        let mut fronted = hut();
+        let front = fronted.spot(Vec3::new(1.5, 1.0, 0.0), Vec3::NEG_Z).unwrap();
+        let porch = fronted.add_room(&front, Vec3::new(4.0, 3.0, 4.0)).unwrap();
+        assert!(fronted.links.iter().any(|l| (l.a, l.b) == (porch, OUTSIDE) && matches!(l.way, Way::Door { .. }) && l.at.distance(Vec2::new(3.0, -4.0)) < 0.01), "{:?}", fronted.links);
+        assert!(clear(&fronted, (3.0, 1.2, -6.0), (3.0, 1.2, -2.0)) && clear(&fronted, (1.75, 1.2, -2.0), (1.75, 1.2, 2.0)), "no way in");
+        assert!(!fronted.in_the_way(&[Vec3::new(7.0, 0.0, 0.0), Vec3::new(9.0, 0.0, 0.0), Vec3::new(9.0, 0.0, 3.0), Vec3::new(7.0, 0.0, 3.0)], (0.0, 3.0)));
+        assert!(fronted.in_the_way(&[Vec3::new(5.0, 0.0, 3.0), Vec3::new(5.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 3.0)], (1.0, 4.0)));
+        assert!(!fronted.in_the_way(&[Vec3::new(5.0, 0.0, 3.0), Vec3::new(5.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 3.0)], (3.0, 6.0)));
         // Taken away again, the first is as it was: an outside wall behind.
         b.remove_room(upper);
         b.remove_room(new);
