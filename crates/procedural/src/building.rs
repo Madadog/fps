@@ -33,9 +33,10 @@
 //! out; any other wall has a window wherever it's put.
 //!
 //! From far off a building is drawn as its outside alone
-//! ([`Detail::Far`]): its facades as the texture has them (windows drawn,
-//! not cut), walls merged storey to storey and room to room, its roofs,
-//! and what's put on it ([`Trim`]). Nothing inside, nothing solid.
+//! ([`Detail::Far`]): its walls merged storey to storey and room to room
+//! (a wall of windows: its frames, and the light of its rooms behind
+//! them), its roofs, and what's put on it ([`Trim`]). Nothing inside,
+//! nothing solid.
 
 use std::collections::HashMap;
 
@@ -72,10 +73,17 @@ pub const RAIL: f32 = 1.05;
 /// How much of a facade's window may be behind the end of a wall inside.
 const HIDDEN: f32 = 0.08;
 /// A wall of glass ([`Mat::Office`], with windows that are its bays) is
-/// drawn this many times as bright from afar as its texture has it (red,
-/// green, blue). The texture is dark glass; from near by, the wall is
-/// glass with lit rooms behind it, and paler.
+/// dark glass in its texture; from near by it's glass with lit rooms
+/// behind it, and paler. So where its windows are drawn and not cut (in
+/// the small mipmaps of the cut texture: the game's `textures`), the glass
+/// is this many times as bright as the texture has it (red, green, blue).
 pub const PALER: [f32; 3] = [2.6, 2.2, 1.9];
+/// From afar, what's behind a wall's windows: the light of its rooms, as
+/// bright as it is whatever the sun's doing (as a lamp's drawn). (So
+/// bright that a wall comes to what it does from near by: measured, the
+/// same walls of two towers, in the sun and out of it, drawn both ways,
+/// come to within 2 of 255 of each other.)
+const FAR_ROOMS: LinearRgba = LinearRgba::rgb(0.22, 0.22, 0.215);
 
 /// Where a facade's texture has its windows: across each bay, and up each
 /// storey (as shares of them).
@@ -1363,10 +1371,10 @@ impl Plan<'_> {
     }
 
     /// The building's outside as seen from afar: each wall of it as a
-    /// whole, its stretches joined up where they're as high, in the
-    /// facade as the texture has it (its windows drawn, not cut out of
-    /// it); its doors, and the windows of a wall whose texture has none,
-    /// dark on it.
+    /// whole, its stretches joined up where they're as high (a facade of
+    /// windows: with them cut out as from near by, and the light of the
+    /// rooms behind); its doors, and the windows of a wall whose texture
+    /// has none, dark on it.
     fn shell(&self, b: &mut Builder) {
         // (Each by a room and a side of it that's part of it; and the
         // openings to be drawn on it: whether each is glazed.)
@@ -1393,14 +1401,22 @@ impl Plan<'_> {
             let whole = joined(rects);
             let (uv, out, along) = (self.facade_uv(look, side, plane), self.b.dir(side.out), side.a.dot(side.dir));
             let mat = self.b.looks[look as usize].outside.mat;
-            let paler = if mat == Mat::Office && self.b.looks[look as usize].glazing.is_some() { PALER } else { [1.0; 3] };
+            // (A wall of windows: its frames, the windows cut out of them
+            // as from near by, and behind them what's seen of the rooms
+            // from afar: their light.)
+            let glazed = self.b.looks[look as usize].glazing.is_some() && mat.cut() != mat;
+
             let corners = |(s0, s1, y0, y1): Rect| [self.on(side, s0 - along, 0.0, y0), self.on(side, s1 - along, 0.0, y0), self.on(side, s1 - along, 0.0, y1), self.on(side, s0 - along, 0.0, y1)];
             let holes: Vec<Rect> = openings.iter().map(|(rect, _)| *rect).collect();
             for (s0, s1, y0, y1) in whole {
                 pierced((s0, s1), (y0, y1), &holes, |t, y| {
-                    let colors = [y.0, y.0, y.1, y.1].map(|y| self.shade(look, y)).map(|c| LinearRgba { red: c.red * paler[0], green: c.green * paler[1], blue: c.blue * paler[2], alpha: c.alpha });
-                    b.poly_colors(mat, &corners((t.0, t.1, y.0, y.1)), out, &colors, uv, false);
+                    let colors = [y.0, y.0, y.1, y.1].map(|y| self.shade(look, y));
+                    b.poly_colors(if glazed { mat.cut() } else { mat }, &corners((t.0, t.1, y.0, y.1)), out, &colors, uv, false);
                 });
+                if glazed {
+                    let behind = [self.on(side, s0 - along, THICK, y0), self.on(side, s1 - along, THICK, y0), self.on(side, s1 - along, THICK, y1), self.on(side, s0 - along, THICK, y1)];
+                    b.poly(Mat::Lamp, &behind, out, FAR_ROOMS, Uv::World, false);
+                }
             }
             for (rect, glazed) in openings {
                 b.poly(Mat::Plain, &corners(rect), out, if glazed { FAR_WINDOW } else { FAR_DOORWAY }, Uv::World, false);
@@ -2436,7 +2452,8 @@ impl Building {
 
 /// How much outside wall `b` has (m², its doors and windows counted in),
 /// and how much upright surface is drawn of it from afar (but for its
-/// trim): the same, if none of its walls is missing.
+/// trim, and what's behind its windows): the same, if none of its walls
+/// is missing.
 #[cfg(test)]
 pub(crate) fn wall_areas(b: &Building) -> (f32, f32) {
     let b = Building { trim: Trim::default(), ..b.clone() };
@@ -2444,8 +2461,9 @@ pub(crate) fn wall_areas(b: &Building) -> (f32, f32) {
     let outside: f32 = plan.sides.iter().flatten().flat_map(|s| s.faces.iter()).filter(|f| f.to == OUTSIDE).map(|f| (f.t.1 - f.t.0) * (f.y.1 - f.y.0)).sum();
     let mut far = Builder::default();
     b.build(&mut far, Detail::Far);
+    // (Not what's behind its windows: the light of its rooms.)
     let mut afar = 0.0;
-    for buf in &far.bufs {
+    for buf in far.bufs.iter().enumerate().filter(|(m, _)| *m != Mat::Lamp as usize).map(|(_, buf)| buf) {
         for t in buf.indices.chunks(3) {
             let [p, q, r] = [0, 1, 2].map(|i| Vec3::from_array(buf.positions[t[i] as usize]));
             let n = (q - p).cross(r - p);
@@ -2483,6 +2501,26 @@ mod tests {
     /// Whether there's a clear way from `a` to `c` (points of the world).
     fn clear(b: &Building, a: (f32, f32, f32), c: (f32, f32, f32)) -> bool {
         built(b).1.clear(Vec3::new(a.0, a.1, a.2), Vec3::new(c.0, c.1, c.2))
+    }
+
+    #[test]
+    fn from_afar_a_wall_of_windows_is_its_frames_and_the_light_behind_them() {
+        // An office storey, 12.8 m by 6.4: four bays of glass along the
+        // front. From afar: each wall once in the facade with its windows
+        // cut out, and once more, a wall's thickness in, as the rooms'
+        // light; none of it in the facade as the texture has it.
+        let glass = Look { outside: Walls { mat: Mat::Office, color: srgb(0.2, 0.3, 0.6), foot: 1.0, facade: Some((3.2, 3.5)) }, glazing: Some(OFFICE_GLASS), ..look() };
+        let b = Building::lone(Vec3::new(6.4, 0.0, 0.0), Vec2::X, Vec2::Y, Vec3::new(12.8, 3.5, 6.4), glass);
+        let mut far = Builder::default();
+        b.build(&mut far, Detail::Far);
+        let upright = |m: Mat| far.bufs[m as usize].indices.chunks(3).map(|t| [0, 1, 2].map(|i| Vec3::from_array(far.bufs[m as usize].positions[t[i] as usize]))).map(|[p, q, r]| (q - p).cross(r - p)).filter(|n| n.y.abs() < 1e-3).map(|n| n.length() * 0.5).sum::<f32>();
+        let walls = 2.0 * (12.8 + 6.4) * 3.5;
+        assert!((upright(Mat::OfficeCut) - (walls - DOOR.0 * DOOR.1)).abs() < 0.05 && (upright(Mat::Lamp) - walls).abs() < 0.05 && upright(Mat::Office) == 0.0, "{} cut, {} lit", upright(Mat::OfficeCut), upright(Mat::Lamp));
+        let lit = &far.bufs[Mat::Lamp as usize];
+        let front: Vec<f32> = lit.positions.iter().zip(&lit.normals).filter(|(_, n)| n[2] < -0.9).map(|(p, _)| p[2]).collect();
+        assert!(front.len() == 4 && front.iter().all(|z| (z - THICK).abs() < 1e-4) && lit.colors.iter().all(|c| c[0] == FAR_ROOMS.red), "{front:?}");
+        let (outside, afar) = wall_areas(&b);
+        assert!((outside - afar).abs() < 0.05, "{afar} m2 of wall from afar, {outside} outside");
     }
 
     #[test]

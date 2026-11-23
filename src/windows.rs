@@ -7,7 +7,9 @@
 //!
 //! A city has tens of thousands, so they're drawn together, a mesh for all
 //! those in each patch of the world ([`PATCH`] across), made again without
-//! one when it breaks.
+//! one when it breaks. Those of a building that's drawn as from afar
+//! ([`crate::rooms`]) are apart from the rest, and not drawn while it is
+//! ([`detail`]).
 
 use bevy::prelude::*;
 
@@ -15,6 +17,7 @@ use crate::collision::CollisionWorld;
 use crate::effects::{self, Debris, Gibs};
 use crate::maze::Rng;
 use crate::procedural::{Mat, Pane};
+use crate::rooms::Standing;
 use crate::sfx::{Sfx, Sound};
 use crate::{CurrentWorld, MazeAssets, MazeEntity};
 
@@ -35,6 +38,28 @@ struct Patch {
     /// once all its panes are gone).
     key: IVec2,
     drawn: bool,
+    /// Which of the world's buildings its panes are in ([`NONE`]: none of
+    /// those kept as rooms); and whether it's shown (as that building's
+    /// drawn in full).
+    owner: u32,
+    shown: bool,
+}
+
+/// The owner of panes that are no building's.
+const NONE: u32 = u32::MAX;
+
+/// Which building pane `k` is in, as `standing` has them.
+fn owner(standing: Option<&Standing>, k: u32) -> u32 {
+    standing.and_then(|s| s.0.iter().position(|stood| stood.panes.contains(&k))).map_or(NONE, |b| b as u32)
+}
+
+/// Whether the panes of the building `owner` are to be shown.
+fn seen(standing: Option<&Standing>, owner: u32) -> bool {
+    owner == NONE || standing.and_then(|s| s.0.get(owner as usize)).is_none_or(|stood| stood.near)
+}
+
+fn visibility(shown: bool) -> Visibility {
+    if shown { Visibility::Inherited } else { Visibility::Hidden }
 }
 
 /// The patches, and which each pane is in.
@@ -70,7 +95,7 @@ pub struct WindowsPlugin;
 impl Plugin for WindowsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Windows>()
-            .add_systems(Update, (show.run_if(resource_exists_and_changed::<CurrentWorld>), shatter).chain().after(crate::combat::WeaponSet));
+            .add_systems(Update, (show.run_if(resource_exists_and_changed::<CurrentWorld>), shatter, detail).chain().after(crate::combat::WeaponSet));
     }
 }
 
@@ -82,24 +107,45 @@ fn placed(p: &Pane) -> Transform {
 }
 
 /// A new world's panes, drawn with the glass, patch by patch.
-fn show(mut commands: Commands, world: Res<CollisionWorld>, mut windows: ResMut<Windows>, mut meshes: ResMut<Assets<Mesh>>, maze: Res<MazeAssets>) {
+fn show(mut commands: Commands, world: Res<CollisionWorld>, standing: Option<Res<Standing>>, mut windows: ResMut<Windows>, mut meshes: ResMut<Assets<Mesh>>, maze: Res<MazeAssets>) {
     let glass = maze.procedural[Mat::Glass as usize].clone();
     let all = world.panes();
-    let mut keys: Vec<(IVec2, u32)> =
-        all.iter().enumerate().map(|(k, p)| ((Vec2::new(p.centre.x, p.centre.z) / PATCH).floor().as_ivec2(), k as u32)).collect();
-    keys.sort_by_key(|(key, _)| (key.x, key.y));
+    // (Each building's panes are one stretch of them.)
+    let mut owners = vec![NONE; all.len()];
+    for (b, stood) in standing.iter().flat_map(|s| s.0.iter().enumerate()) {
+        for k in stood.panes.clone().filter(|k| (*k as usize) < all.len()) {
+            owners[k as usize] = b as u32;
+        }
+    }
+    let mut keys: Vec<(IVec2, u32, u32)> =
+        all.iter().enumerate().map(|(k, p)| ((Vec2::new(p.centre.x, p.centre.z) / PATCH).floor().as_ivec2(), owners[k], k as u32)).collect();
+    keys.sort_by_key(|(key, owner, _)| (key.x, key.y, *owner));
     windows.patches.clear();
     windows.of = vec![0; all.len()];
-    for group in keys.chunk_by(|a, b| a.0 == b.0) {
-        let panes: Vec<u32> = group.iter().map(|(_, k)| *k).collect();
-        let mesh = meshes.add(patch_mesh(all, &panes, &world));
-        let entity = commands.spawn((MazeEntity, Mesh3d(mesh.clone()), MeshMaterial3d(glass.clone()), Transform::IDENTITY)).id();
+    for group in keys.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let panes: Vec<u32> = group.iter().map(|(.., k)| *k).collect();
+        let (mesh, shown) = (meshes.add(patch_mesh(all, &panes, &world)), seen(standing.as_deref(), group[0].1));
+        let entity = commands.spawn((MazeEntity, Mesh3d(mesh.clone()), MeshMaterial3d(glass.clone()), Transform::IDENTITY, visibility(shown))).id();
         for &k in &panes {
             windows.of[k as usize] = windows.patches.len() as u32;
         }
-        windows.patches.push(Patch { entity, mesh, panes, key: group[0].0, drawn: true });
+        windows.patches.push(Patch { entity, mesh, panes, key: group[0].0, drawn: true, owner: group[0].1, shown });
     }
     info!("{} panes of glass in {} patches", all.len(), windows.patches.len());
+}
+
+/// The panes of each building shown while it's drawn in full, and not
+/// while it's drawn as from afar (its windows are drawn on it then).
+fn detail(standing: Option<Res<Standing>>, mut windows: ResMut<Windows>, mut shown: Query<&mut Visibility>) {
+    let Some(standing) = standing else { return };
+    for patch in windows.bypass_change_detection().patches.iter_mut().filter(|p| p.drawn && p.owner != NONE) {
+        let now = seen(Some(&standing), patch.owner);
+        if now != patch.shown
+            && let Ok(mut visible) = shown.get_mut(patch.entity)
+        {
+            (*visible, patch.shown) = (visibility(now), now);
+        }
+    }
 }
 
 /// Panes broken since last time: gone, in shards flung out along the blow
@@ -112,7 +158,7 @@ fn shatter(
     mut world: ResMut<CollisionWorld>,
     mut windows: ResMut<Windows>,
     mut meshes: ResMut<Assets<Mesh>>,
-    maze: Res<MazeAssets>,
+    (maze, standing): (Res<MazeAssets>, Option<Res<Standing>>),
     mut sfx: ResMut<Sfx>,
     mut gibs: ResMut<Gibs>,
     (mut rng, mut shard): (Local<Option<Rng>>, Local<Option<Handle<Mesh>>>),
@@ -127,10 +173,11 @@ fn shatter(
         let Some(pane) = world.panes().get(k as usize) else { continue };
         if (k as usize) >= windows.of.len() {
             let key = (Vec2::new(pane.centre.x, pane.centre.z) / PATCH).floor().as_ivec2();
-            let patch = windows.patches.iter().position(|p| p.key == key && p.drawn).unwrap_or_else(|| {
-                let mesh = meshes.add(patch_mesh(world.panes(), &[], &world));
-                let entity = commands.spawn((MazeEntity, Mesh3d(mesh.clone()), MeshMaterial3d(glass.clone()), Transform::IDENTITY)).id();
-                windows.patches.push(Patch { entity, mesh, panes: Vec::new(), key, drawn: true });
+            let owner = owner(standing.as_deref(), k);
+            let patch = windows.patches.iter().position(|p| p.key == key && p.owner == owner && p.drawn).unwrap_or_else(|| {
+                let (mesh, shown) = (meshes.add(patch_mesh(world.panes(), &[], &world)), seen(standing.as_deref(), owner));
+                let entity = commands.spawn((MazeEntity, Mesh3d(mesh.clone()), MeshMaterial3d(glass.clone()), Transform::IDENTITY, visibility(shown))).id();
+                windows.patches.push(Patch { entity, mesh, panes: Vec::new(), key, drawn: true, owner, shown });
                 windows.patches.len() - 1
             });
             windows.of.resize(k as usize + 1, patch as u32);
@@ -233,6 +280,40 @@ mod tests {
         assert!(body(&mut world).x < -0.5, "stopped where the glass was");
         assert_eq!(world.breaks.len(), 1);
         assert!(world.pane_broken(0));
+    }
+
+    #[test]
+    fn a_buildings_panes_are_drawn_only_while_its_drawn_in_full() {
+        // Two panes side by side, one a building's (drawn as from afar),
+        // one no building's: a patch each, the building's not shown.
+        let pane = |z: f32| Pane { centre: Vec3::new(0.0, 1.5, z), along: Vec3::Z, up: Vec3::Y * 0.75, normal: Vec3::X };
+        let mut w = World::new();
+        w.insert_resource(CollisionWorld::with_panes(Vec::new(), vec![pane(1.0), pane(4.0)], 1.0));
+        let stood = crate::rooms::Stood { bounds: (Vec3::ZERO, Vec3::ONE), full: Vec::new(), far: Vec::new(), near: false, lightmap: None, solid: Vec::new(), panes: 0..1, lamps: 0..0 };
+        w.insert_resource(Standing(vec![stood]));
+        w.insert_resource(Windows::default());
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(MazeAssets {
+            surfaces: std::array::from_fn(|_| Handle::default()),
+            procedural: std::array::from_fn(|_| Handle::default()),
+            goal_mesh: Handle::default(),
+            goal_material: Handle::default(),
+            beacon_mesh: Handle::default(),
+            beacon_material: Handle::default(),
+        });
+        let (show, detail) = (w.register_system(show), w.register_system(detail));
+        w.run_system(show).unwrap();
+        let seen = |w: &mut World| -> Vec<(u32, bool)> {
+            let patches: Vec<(u32, Entity)> = w.resource::<Windows>().patches.iter().map(|p| (p.owner, p.entity)).collect();
+            patches.into_iter().map(|(owner, e)| (owner, *w.get::<Visibility>(e).unwrap() != Visibility::Hidden)).collect()
+        };
+        assert_eq!(seen(&mut w), vec![(0, false), (NONE, true)]);
+        // Drawn in full: shown; and from afar again: not.
+        for near in [true, false, true] {
+            w.resource_mut::<Standing>().0[0].near = near;
+            w.run_system(detail).unwrap();
+            assert_eq!(seen(&mut w), vec![(0, near), (NONE, true)]);
+        }
     }
 
     #[test]
