@@ -1820,14 +1820,14 @@ pub struct Lot {
 }
 
 /// How a room to be put up was dragged out from the spot pointed at
-/// ([`Building::lot`]): how far along (to either side), and up to what
-/// height over the base, each if it was dragged that way; and, on a roof,
-/// which ways are along and away (of the building's frame's own:
-/// [`Building::square`]).
+/// ([`Building::lot`]): how far along and how far away (to either side),
+/// each if it was dragged that way; and which ways those are, in the
+/// building's frame (along a wall and out from it; on a roof, two of the
+/// frame's own: [`Building::square`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pull {
     pub along: Option<f32>,
-    pub top: Option<f32>,
+    pub deep: Option<f32>,
     pub ways: (Vec2, Vec2),
 }
 
@@ -1962,18 +1962,18 @@ impl Building {
     /// out from it, as high as the room it's built onto, a doorway
     /// through to it; on a roof: a room over the one below, `size.y`
     /// high. Dragged out (`pull`): against a wall, as far along it from
-    /// the spot as it was dragged, and up from the floor to where it was
-    /// dragged to; on a roof, a room of its own from the spot, that far
-    /// along and `size.z` away, as high as it was dragged. With `grid`,
-    /// its corners are on a grid of that step, and it's a whole number of
-    /// steps high.
+    /// the spot as it was dragged, and as far out; on a roof, a room of
+    /// its own, from the spot as far along and away as it was dragged
+    /// (what it wasn't dragged, as `size` has it). With `grid`, its
+    /// corners are on a grid of that step.
     pub fn lot(&self, spot: &Spot, size: Vec3, pull: Option<Pull>, grid: Option<f32>) -> Option<Lot> {
         let r = spot.room as usize;
         let room = self.rooms.get(r)?;
         let step = |v: f32| grid.map_or(v, |g| (v / g).round() * g);
-        let high = |from: f32, usual: f32| match pull.and_then(|p| p.top) {
-            Some(top) if top - from >= 0.3 => step(top - from).max(LEAST.1 + 0.2),
-            _ => usual,
+        // (As far as it was dragged, either way; or as far as `usual`.)
+        let far = |dragged: Option<f32>, usual: f32| match dragged {
+            Some(far) => step(far).abs().max(LEAST.0).copysign(far),
+            None => step(usual).max(LEAST.0),
         };
         match spot.on {
             On::Wall { side, to: OUTSIDE } => {
@@ -1990,26 +1990,21 @@ impl Building {
                 // (The doorway: in the middle of what of the wall they share.)
                 let door = ((from.max(0.0) + to.min(len)) * 0.5).clamp(0.0, len);
                 let (p, q) = (a + dir * to, a + dir * from);
-                let deep = step(size.z).max(LEAST.0);
-                Some(Lot { outline: vec![p, q, q + out * deep, p + out * deep], y: (room.y.0, room.y.0 + high(room.y.0, room.y.1 - room.y.0)), look: room.look, door: Some((spot.room, a + dir * door)) })
+                let deep = far(pull.and_then(|p| p.deep), size.z).abs();
+                Some(Lot { outline: vec![p, q, q + out * deep, p + out * deep], y: room.y, look: room.look, door: Some((spot.room, a + dir * door)) })
             }
-            On::Roof => match pull.filter(|p| p.along.is_some() || p.top.is_some()) {
+            On::Roof => match pull.filter(|p| p.along.is_some() || p.deep.is_some()) {
                 None => Some(Lot { outline: room.outline.clone(), y: (room.y.1, room.y.1 + size.y), look: room.look, door: None }),
                 Some(pull) => {
                     let (along, away) = pull.ways;
                     let corner = Vec2::new(step(spot.at.x), step(spot.at.y));
-                    let wide = match pull.along {
-                        Some(far) if step(far).abs() >= LEAST.0 => step(far),
-                        Some(far) => LEAST.0.copysign(far),
-                        None => size.x,
-                    };
-                    let (p, q) = (corner, corner + along * wide);
-                    let deep = step(size.z).max(LEAST.0);
-                    let mut outline = vec![p, q, q + away * deep, p + away * deep];
+                    let (p, q) = (corner, corner + along * far(pull.along, size.x));
+                    let deep = away * far(pull.deep, size.z);
+                    let mut outline = vec![p, q, q + deep, p + deep];
                     if signed_area(&outline) < 0.0 {
                         outline.reverse();
                     }
-                    Some(Lot { outline, y: (room.y.1, room.y.1 + high(room.y.1, size.y)), look: room.look, door: None })
+                    Some(Lot { outline, y: (room.y.1, room.y.1 + size.y), look: room.look, door: None })
                 }
             },
             _ => None,

@@ -17,11 +17,13 @@
 //! is drawn as it's aimed ([`show`]).
 //!
 //! A room, a doorway or a window can be dragged to size (the options'
-//! "drag to size": the button held from one end of it to the other,
-//! across for how wide and up for how high; a room's as far away as the
-//! options have it); and with "grid align" what's put up is on a grid of
-//! half metres in its building's own frame, a building begun square to
-//! the world ([`aimed`]).
+//! "drag to size": the button held from one corner of it to the other.
+//! A room is dragged out over the ground or the roof it's to stand on:
+//! across for how wide, away for how long; against a wall, along the wall
+//! and out from it; as high as the options have it. A doorway or a window
+//! is dragged out on its wall: along it and up). And with "grid align"
+//! what's put up is on a grid of half metres in its building's own frame,
+//! a building begun square to the world ([`aimed`]).
 //!
 //! A change is made to the building's rooms and links, and the building
 //! is built again from them ([`rebuild`]): its meshes and its lightmap
@@ -193,13 +195,12 @@ enum Deed {
     Remove { k: usize, room: u32 },
 }
 
-/// A tool's dragged at least this far (m) along or up for that to be
-/// what it sizes: less, and it's a click, sized as the options have it.
+/// A tool's dragged at least this far (m) one way for that to be what it
+/// sizes that way: less, and it's a click, sized as the options have it.
 const DRAGGED: f32 = 0.3;
 /// With the options' grid on: rooms' corners are on a grid of this (m),
 /// in their building's own frame (a building begun is square to the
-/// world's), and their heights whole steps of it; the edges of doorways
-/// and windows, on one of half that.
+/// world's); the edges of doorways and windows, on one of half that.
 const GRID: f32 = crate::edit::GRID;
 
 /// What a room put up on its own looks like: walls of `mat`, plastered
@@ -232,18 +233,27 @@ fn building_of(world: &CollisionWorld, standing: &Standing, tri: u32) -> Option<
 
 /// What `tool` would do where `sight` points (from where, which way); or
 /// why it can't. Dragged (`to`: the sight now, `sight` being the one when
-/// the button went down), what it puts up is as wide as it's been dragged
-/// along, and as high as it's been dragged up, on the upright plane through
-/// where it began: the wall pointed at, or one across the view.
+/// the button went down): a room goes from where it began to where the
+/// sight now meets the level it's to stand on (the ground, the roof; the
+/// floor in front of the wall it's put up against), across and away; a
+/// doorway or a window, to where the sight now meets its wall, along and
+/// up.
 fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: &[Building], s: &SpawnSettings, sight: (Vec3, Vec3), to: Option<(Vec3, Vec3)>) -> Result<Deed, &'static str> {
     let (eye, dir) = sight;
     let Some((t, normal, tri)) = world.raycast_static_tri(eye, eye + dir * REACH) else { return Err("Nothing there") };
     let (point, normal) = (eye + dir * (REACH * t), if normal.dot(dir) > 0.0 { -normal } else { normal });
     let level = |v: Vec3| Vec2::new(v.x, v.z).normalize_or(Vec2::Y);
     let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
-    // How far it's been dragged from there, along `along` and up, on the
-    // upright plane through there that `out` is square to: each, if it's
-    // far enough to count.
+    // How far it's been dragged from there over the level at height `y`
+    // (where the sight now meets it); and along `along` and up, on the
+    // upright plane through there that `out` is square to (each, if it's
+    // far enough to count).
+    let over = |y: f32| -> Option<Vec3> {
+        let (from, way) = to?;
+        let reach = (y - from.y) / way.y;
+        (reach.is_finite() && reach > 0.0 && reach < 4.0 * REACH).then(|| from + way * reach - point)
+    };
+    let dragged = |far: f32| far.abs() >= DRAGGED;
     let pulled = |along: Vec3, out: Vec3| -> (Option<f32>, Option<f32>) {
         let Some((from, way)) = to else { return (None, None) };
         let reach = (point - from).dot(out) / way.dot(out);
@@ -251,7 +261,7 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
             return (None, None);
         }
         let off = from + way * reach - point;
-        (Some(off.dot(along)).filter(|d| d.abs() >= DRAGGED), Some(off.y).filter(|d| d.abs() >= DRAGGED))
+        (Some(off.dot(along)).filter(|d| dragged(*d)), Some(off.y).filter(|d| dragged(*d)))
     };
     // (The ground inside a building is its floor, where the building has
     // none of its own, or one lying on it.)
@@ -271,25 +281,24 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
                     v => Vec2::new(0.0, v.y.signum()),
                 };
                 let right = Vec2::new(-away.y, away.x);
-                let (across, back) = (Vec3::new(right.x, 0.0, right.y), Vec3::new(-away.x, 0.0, -away.y));
-                let (along, up) = pulled(across, back);
+                let (across, ahead) = (Vec3::new(right.x, 0.0, right.y), Vec3::new(away.x, 0.0, away.y));
+                let drawn = over(point.y);
+                let (along, deep) = (drawn.map(|d| d.dot(across)).filter(|d| dragged(*d)), drawn.map(|d| d.dot(ahead)).filter(|d| dragged(*d)));
                 let mut size = room_size(s);
-                // Its front: from where it began as far as it's dragged; or
-                // about there.
-                let wide = match along {
+                // From where it began as far as it's dragged, across and
+                // away (or towards); what it isn't dragged, as the options
+                // have it, its front about there.
+                let far = |pulled: Option<f32>, usual: f32| match pulled {
                     Some(far) => step(far).abs().clamp(1.5, 40.0).copysign(far),
-                    None => step(size.x).max(1.5),
+                    None => step(usual).max(1.5),
                 };
+                let (wide, long) = (far(along, size.x), far(deep, size.z));
                 let corner = if along.is_some() { point } else { point - across * (wide * 0.5) };
                 let corner = Vec3::new(step(corner.x), corner.y, step(corner.z));
-                size.x = wide.abs();
-                if let Some(up) = up.filter(|up| *up > 0.0) {
-                    size.y = step(up).clamp(2.2, 12.0);
-                }
-                if s.snap {
-                    size.z = step(size.z).max(1.5);
-                }
-                Ok(Deed::Begin { at: corner + across * (wide * 0.5), right, away, size })
+                // (Its front, and the door in it, on the nearer side.)
+                let front = corner + ahead * long.min(0.0);
+                (size.x, size.z) = (wide.abs(), long.abs());
+                Ok(Deed::Begin { at: front + across * (wide * 0.5), right, away, size })
             }
             Fit::Room => Err("Point at the ground, an outside wall or a roof"),
             _ => Err("Point at a building"),
@@ -302,17 +311,23 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
         Fit::Room => {
             let pull = match spot.on {
                 On::Wall { side, to: OUTSIDE } => {
+                    // Out over the floor in front of the wall: along it,
+                    // and out from it. (Along the wall itself: that alone.)
                     let (_, along, out, _) = b.side(spot.room as usize, side as usize);
-                    let (far, up) = pulled(b.dir(along), b.dir(out));
-                    Pull { along: far, top: up.map(|up| spot.y + up), ways: (along, out) }
+                    let floor = b.base + b.rooms[spot.room as usize].y.0;
+                    match over(floor).filter(|d| d.dot(b.dir(out)) >= DRAGGED) {
+                        Some(drawn) => Pull { along: Some(drawn.dot(b.dir(along))).filter(|d| dragged(*d)), deep: Some(drawn.dot(b.dir(out))), ways: (along, out) },
+                        None => Pull { along: pulled(b.dir(along), b.dir(out)).0, deep: None, ways: (along, out) },
+                    }
                 }
                 On::Roof => {
                     // Across the view and away, as the building's frame has
                     // them.
                     let frame = |v: Vec3| Vec2::new(v.x * b.d.x + v.z * b.d.y, v.x * b.n.x + v.z * b.n.y);
                     let ways = Building::square(frame(Vec3::new(-dir.z, 0.0, dir.x)), frame(dir));
-                    let (far, up) = pulled(b.dir(ways.0), -b.dir(ways.1));
-                    Pull { along: far, top: up.map(|up| spot.y + up), ways }
+                    let drawn = over(point.y);
+                    let far = |way: Vec2| drawn.map(|d| d.dot(b.dir(way))).filter(|d| dragged(*d));
+                    Pull { along: far(ways.0), deep: far(ways.1), ways }
                 }
                 _ => return Err("Point at an outside wall, a roof, or open ground"),
             };
@@ -892,20 +907,35 @@ mod tests {
         let mut site = site();
         let k = site.world().buildings.len();
         // On open ground: from where the button went down, 5 m across the
-        // view and 3.5 m up; as far away as the options have it.
+        // view and 3.5 m away; as high as the options have it.
         let (eye, ground) = (Vec3::new(-40.0, 4.0, -40.0), Vec3::new(-33.0, 0.0, -33.0));
-        let across = (ground - eye).cross(Vec3::Y).normalize();
-        assert_eq!(site.drag(eye, ground, ground + across * 5.0 + Vec3::Y * 3.5, Fit::Room), None);
+        let (across, ahead) = ((ground - eye).cross(Vec3::Y).normalize(), Vec3::new(1.0, 0.0, 1.0).normalize());
+        assert_eq!(site.drag(eye, ground, ground + across * 5.0 + ahead * 3.5, Fit::Room), None);
         let b = site.world().buildings[k].clone();
-        let deep = site.w.resource::<SpawnSettings>().span.z;
+        let span = site.w.resource::<SpawnSettings>().span;
+        let deep = 3.5;
         assert_eq!(b.rooms.len(), 1);
         let reach = |outline: &[Vec2]| outline.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
         let (lo, hi) = reach(&b.rooms[0].outline);
-        assert!(lo.abs().max_element() < 1e-3 && (hi - Vec2::new(5.0, deep)).abs().max_element() < 0.02 && (b.rooms[0].y.1 - 3.5).abs() < 0.02, "{:?}", b.rooms[0]);
-        // (One end of its front where the button went down, the other where
-        // it was let go.)
-        let ends = [b.p(Vec2::ZERO, 0.0), b.p(Vec2::new(5.0, 0.0), 0.0)];
-        assert!(ends.iter().any(|p| p.distance(ground) < 0.05) && ends.iter().any(|p| p.distance(ground + across * 5.0) < 0.05), "{ends:?}");
+        assert!(lo.abs().max_element() < 1e-3 && (hi - Vec2::new(5.0, deep)).abs().max_element() < 0.02 && b.rooms[0].y.1 == span.y, "{:?}", b.rooms[0]);
+        // (One corner of it where the button went down, the far one where
+        // it was let go; its door in the side towards whoever put it up.)
+        let corners = [b.p(Vec2::ZERO, 0.0), b.p(Vec2::new(5.0, 0.0), 0.0), b.p(Vec2::new(0.0, deep), 0.0), b.p(Vec2::new(5.0, deep), 0.0)];
+        assert!(corners[..2].iter().any(|p| p.distance(ground) < 0.05) && corners[2..].iter().any(|p| p.distance(ground + across * 5.0 + ahead * 3.5) < 0.05), "{corners:?}");
+        assert!(b.links.iter().any(|l| matches!(l.way, Way::Door { .. }) && l.at.distance(Vec2::new(2.5, 0.0)) < 0.02), "{:?}", b.links);
+        // Towards whoever puts it up, it's as big, its door still on the
+        // nearer side: another, begun further off, to one side.
+        // (Across and away are as the view has them when the button goes
+        // down.)
+        let far = ground + ahead * 3.5 - across * 12.0;
+        let (right, on) = ((far - eye).cross(Vec3::Y).normalize(), ((far - eye) * Vec3::new(1.0, 0.0, 1.0)).normalize());
+        let let_go = far + right * 4.0 - on * 3.0;
+        assert_eq!(site.drag(eye, far, let_go, Fit::Room), None);
+        let other = site.world().buildings[k + 1].clone();
+        let (lo, hi) = reach(&other.rooms[0].outline);
+        assert!(lo.abs().max_element() < 1e-3 && (hi - Vec2::new(4.0, 3.0)).abs().max_element() < 0.02, "{:?}", other.rooms[0]);
+        assert!([other.p(Vec2::ZERO, 0.0), other.p(Vec2::new(4.0, 0.0), 0.0)].iter().any(|p| p.distance(let_go) < 0.05));
+        assert!([other.p(Vec2::new(0.0, 3.0), 0.0), other.p(Vec2::new(4.0, 3.0), 0.0)].iter().any(|p| p.distance(far) < 0.05));
         // A window dragged out on its back wall, from outside: from corner
         // to corner. And a doorway beside it: from the floor up to as high
         // as it's dragged.
@@ -922,28 +952,35 @@ mod tests {
         let through = |site: &mut Site, x: f32, y: f32| site.clear(on_wall(x, y) + out * 2.0, on_wall(x, y) - out * 1.0);
         assert!(through(&mut site, 1.6, 1.6) && !through(&mut site, 1.6, 0.8) && !through(&mut site, 2.6, 1.6));
         assert!(through(&mut site, 3.75, 2.4) && through(&mut site, 3.1, 0.3) && !through(&mut site, 3.75, 2.8));
-        // A room against its side wall, dragged along it and up: that long,
-        // that high, from the floor.
+        // A room against its side wall, dragged from the wall out over the
+        // ground: that far along the wall, that far out from it, as high
+        // as the room it's built onto.
         let (side, side_out) = (|z: f32, y: f32| b.p(Vec2::new(5.0, z), y), Vec3::new(b.d.x, 0.0, b.d.y));
-        let eye = side(2.0, 1.5) + side_out * 8.0;
-        assert_eq!(site.drag(eye, side(0.5, 0.6), side(3.5, 2.8), Fit::Room), None);
+        let eye = side(1.5, 2.5) + side_out * 8.0;
+        assert_eq!(site.drag(eye, side(0.5, 0.6), side(3.0, 0.0) + side_out * 2.5, Fit::Room), None);
         let room = site.world().buildings[k].rooms.last().unwrap().clone();
         let (lo, hi) = reach(&room.outline);
-        assert!((lo - Vec2::new(5.0, 0.5)).abs().max_element() < 0.03 && (hi - Vec2::new(5.0 + deep, 3.5)).abs().max_element() < 0.03 && (room.y.0, (room.y.1 - 2.8).abs() < 0.03) == (0.0, true), "{room:?}");
-        // On its roof: a room of its own, from where the button went down.
+        assert!((lo - Vec2::new(5.0, 0.5)).abs().max_element() < 0.03 && (hi - Vec2::new(7.5, 3.0)).abs().max_element() < 0.03 && room.y == (0.0, span.y), "{room:?}");
+        // Along its other side wall alone: that far along it, and as far
+        // out as the options have it.
+        let (side, side_out) = (|z: f32, y: f32| b.p(Vec2::new(0.0, z), y), -Vec3::new(b.d.x, 0.0, b.d.y));
+        let eye = side(1.5, 1.5) + side_out * 8.0;
+        assert_eq!(site.drag(eye, side(1.0, 1.0), side(3.0, 1.4), Fit::Room), None);
+        let room = site.world().buildings[k].rooms.last().unwrap().clone();
+        let (lo, hi) = reach(&room.outline);
+        assert!((lo - Vec2::new(-span.z, 1.0)).abs().max_element() < 0.03 && (hi - Vec2::new(0.0, 3.0)).abs().max_element() < 0.03, "{room:?}");
+        // On its roof: a room of its own, from where the button went down
+        // to where it was let go.
         let eye = b.p(Vec2::new(2.5, -6.0), 9.0);
-        let (from, facing) = (b.p(Vec2::new(1.0, 1.0), 3.5), Vec3::new(b.n.x, 0.0, b.n.y));
-        let across = facing.cross(Vec3::Y);
-        assert_eq!(site.drag(eye, from, from + across * 2.5 + Vec3::Y * 2.6, Fit::Room), None);
+        assert_eq!(site.drag(eye, b.p(Vec2::new(1.0, 1.0), span.y), b.p(Vec2::new(3.5, 3.0), span.y), Fit::Room), None);
         let room = site.world().buildings[k].rooms.last().unwrap().clone();
         let (lo, hi) = reach(&room.outline);
-        assert!(((hi - lo) - Vec2::new(2.5, deep)).abs().max_element() < 0.03 && (lo.y - 1.0).abs() < 0.03 && (lo.x - 1.0).abs().min((hi.x - 1.0).abs()) < 0.03, "{room:?}");
-        assert!((room.y.0 - 3.5).abs() < 0.03 && (room.y.1 - 6.1).abs() < 0.03, "{:?}", room.y);
+        assert!((lo - Vec2::new(1.0, 1.0)).abs().max_element() < 0.03 && (hi - Vec2::new(3.5, 3.0)).abs().max_element() < 0.03 && room.y == (span.y, 2.0 * span.y), "{room:?}");
         // Hardly dragged at all, it's a click: as the options have it.
-        let eye = Vec3::new(-25.0, 4.0, -40.0);
+        let eye = Vec3::new(-12.0, 4.0, -40.0);
         let ground = eye + Vec3::new(7.0, -4.0, 7.0);
         assert_eq!(site.drag(eye, ground, ground + Vec3::new(0.1, 0.0, -0.1), Fit::Room), None);
-        let span = site.w.resource::<SpawnSettings>().span;
+        assert_eq!(site.world().buildings.len(), k + 3);
         let hut = site.world().buildings.last().unwrap().rooms[0].clone();
         assert!(((reach(&hut.outline).1 - reach(&hut.outline).0) - Vec2::new(span.x, span.z)).abs().max_element() < 0.02 && hut.y.1 == span.y, "{hut:?}");
     }
@@ -961,12 +998,12 @@ mod tests {
         let b = site.world().buildings[k].clone();
         assert!(b.d.abs().max_element() > 0.999 && b.n.abs().max_element() > 0.999 && on_grid(b.o.x, GRID) && on_grid(b.o.y, GRID), "{} {} {}", b.o, b.d, b.n);
         assert!(b.rooms[0].outline.iter().all(|q| on_grid(q.x, GRID) && on_grid(q.y, GRID)), "{:?}", b.rooms[0].outline);
-        // Dragged out: as many half metres across and up as is nearest.
+        // Dragged out: as many half metres across and away as is nearest.
         let (eye, ground) = (Vec3::new(-25.3, 4.0, -40.1), Vec3::new(-18.17, 0.0, -31.62));
-        assert_eq!(site.drag(eye, ground, ground + Vec3::new(-4.3, 2.8, 0.0), Fit::Room), None);
+        assert_eq!(site.drag(eye, ground, ground + Vec3::new(-4.3, 0.0, 3.2), Fit::Room), None);
         let hut = site.world().buildings[k + 1].clone();
         assert!(hut.d.abs().max_element() > 0.999 && hut.rooms[0].outline.iter().all(|q| on_grid(q.x, GRID) && on_grid(q.y, GRID)), "{:?}", hut.rooms[0].outline);
-        assert!((hut.rooms[0].outline[1].x - 4.5).abs() < 1e-3 && hut.rooms[0].y.1 == 3.0, "{:?}", hut.rooms[0]);
+        assert!((hut.rooms[0].outline[2] - Vec2::new(4.5, 3.0)).abs().max_element() < 1e-3 && hut.rooms[0].y.1 == 3.0, "{:?}", hut.rooms[0]);
         // A window in its back wall, dragged from anywhere to anywhere:
         // its edges on the quarter metres, along and up. A room against its
         // side: its corners on the half metres. A wall across it: likewise.

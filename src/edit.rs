@@ -97,8 +97,8 @@ const STROKES: usize = 40;
 /// (m), with [`SpawnSettings::snap`] on.
 const TURN: f32 = std::f32::consts::FRAC_PI_4;
 pub(crate) const GRID: f32 = 0.5;
-/// A piece is dragged at least this far (m) across or up for that to be
-/// how wide or how high it is.
+/// A piece is dragged at least this far (m) across or away for that to
+/// be how wide or how long it is.
 const DRAGGED: f32 = 0.3;
 
 /// A square's part of one of the world's meshes, taken out of it to be
@@ -253,41 +253,36 @@ struct Draw<'a, 'w, 's, 'qw, 'qs> {
 /// against what the crosshair's on (standing on a floor, off a wall by its
 /// own depth, in mid-air if nothing's in reach), square to the view; or why
 /// it can't (the player, or something that moves, is in the way). Dragged
-/// (`from`: the sight when the button went down), it's against what the
-/// crosshair was on then, square to the view then, and as wide as it's
-/// been dragged across since, and as high as it's been dragged up (on the
-/// upright plane through where it began, across the view).
+/// (`from`: the sight when the button went down), it goes from what the
+/// crosshair was on then, square to the view then, to where the sight
+/// now meets the level through there: as wide as it's been dragged across
+/// and, if it has a length, as long as it's been dragged away.
 pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world: &mut CollisionWorld, player: &Player) -> Result<Plan, &'static str> {
     let (point, normal) = crate::spawn::aim_along(world, from.unwrap_or(player.sight()));
     let turned = from.map_or(player.yaw, |(_, dir)| (-dir.x).atan2(-dir.z));
     let yaw = if s.snap { (turned / TURN).round() * TURN } else { turned };
     let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
     let mut plan = Plan { kind, mat: s.mat, size: s.span, thick: s.thick, base: Vec3::ZERO, yaw };
-    // How far it's been dragged: across, and up.
-    let (across, out) = (plan.rot() * Vec3::X, plan.rot() * Vec3::Z);
-    let pulled = from.and_then(|_| {
+    // How far it's been dragged: across, and away.
+    let (across, away) = (plan.rot() * Vec3::X, plan.rot() * Vec3::NEG_Z);
+    let drawn = from.and_then(|_| {
         let (eye, dir) = player.sight();
-        let reach = (point - eye).dot(out) / dir.dot(out);
+        let reach = (point.y - eye.y) / dir.y;
         (reach.is_finite() && reach > 0.0 && reach < 4.0 * crate::spawn::REACH).then(|| eye + dir * reach - point)
     });
-    let wide = pulled.map(|off| off.dot(across)).filter(|w| w.abs() >= DRAGGED).map(|w| step(w).abs().max(0.25).copysign(w));
-    if let Some(wide) = wide {
-        plan.size.x = wide.abs();
-    }
-    if let Some(high) = pulled.map(|off| off.y).filter(|h| *h >= DRAGGED && kind.has_height()) {
-        plan.size.y = step(high).max(0.25);
-    }
+    let far = |way: Vec3| drawn.map(|off| off.dot(way)).filter(|d| d.abs() >= DRAGGED).map(|d| step(d).abs().max(0.25).copysign(d));
+    let (wide, long) = (far(across), far(away).filter(|_| kind.has_length()));
+    (plan.size.x, plan.size.z) = (wide.map_or(plan.size.x, f32::abs), long.map_or(plan.size.z, f32::abs));
     let (half, rot) = (plan.half(), plan.rot());
     let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
     let mut middle = point + normal * reach + Vec3::Y * s.lift;
-    match wide {
-        // (From where it began, that far across: its ends on the grid.)
-        Some(wide) => {
-            let end = middle - across * across.dot(normal) * reach;
-            middle = Vec3::new(step(end.x), end.y, step(end.z)) + across * (wide * 0.5);
-        }
-        None if s.snap => (middle.x, middle.z) = (step(middle.x), step(middle.z)),
-        None => {}
+    if wide.is_some() || long.is_some() {
+        // (A corner of it where it began, on the grid; what of it wasn't
+        // dragged, about there.)
+        let corner = Vec3::new(step(point.x), middle.y, step(point.z));
+        middle = corner + across * (wide.unwrap_or(0.0) * 0.5) + away * (long.unwrap_or(0.0) * 0.5);
+    } else if s.snap {
+        (middle.x, middle.z) = (step(middle.x), step(middle.z));
     }
     plan.base = middle - Vec3::Y * half.y;
     let obb = Obb { pos: middle, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
@@ -1469,8 +1464,9 @@ mod tests {
         let at = site.aim();
         let (eye, dir) = site.w.resource::<Player>().sight();
         let across = dir.cross(Vec3::Y).normalize();
-        // The button down where the crosshair is; let go with it 3 m to
-        // the right of there and 2 m up.
+        // The button down where the crosshair is; let go with it on the
+        // ground 3 m to the right of there and 2 m further off.
+        let away = Vec3::new(dir.x, 0.0, dir.z).normalize();
         let drag = |site: &mut Site, piece: Addition, to: Vec3| {
             let mut s = site.w.resource_mut::<SpawnSettings>();
             (s.span, s.thick, s.mat, s.dragged) = (Vec3::new(4.0, 3.0, 4.0), 0.4, Mat::Brick, Some((eye, dir)));
@@ -1486,23 +1482,26 @@ mod tests {
             assert!(site.w.resource::<Edits>().pieces.is_empty());
             plan
         };
-        let wall = drag(&mut site, Addition::Wall, at + across * 3.0 + Vec3::Y * 2.0);
-        assert!((wall.size.x - 3.0).abs() < 0.03 && (wall.size.y - 2.0).abs() < 0.03, "{:?}", wall.size);
+        let floor = drag(&mut site, Addition::Floor, at + across * 3.0 + away * 2.0);
+        assert!((floor.size.x - 3.0).abs() < 0.03 && (floor.size.z - 2.0).abs() < 0.03 && floor.size.y == 3.0, "{:?}", floor.size);
         // From where it began to where it was let go, square to the view
         // as it began.
-        assert!(wall.middle().distance(at + across * 1.5 + Vec3::Y * 1.0) < 0.05 && (wall.rot() * Vec3::X).dot(across) > 0.999, "{wall:?}");
-        // The other way, and not up: as high as the options have it. A
-        // floor has no height to drag.
-        let wall = drag(&mut site, Addition::Wall, at - across * 2.0);
-        assert!((wall.size.x - 2.0).abs() < 0.03 && wall.size.y == 3.0 && wall.middle().distance(at - across * 1.0 + Vec3::Y * 1.5) < 0.05, "{wall:?}");
-        let floor = drag(&mut site, Addition::Floor, at + across * 5.0 + Vec3::Y * 2.0);
-        assert!((floor.size.x - 5.0).abs() < 0.03 && floor.size.y == 3.0 && floor.size.z == 4.0, "{floor:?}");
-        // On the grid: its ends on the half metres, as many across.
+        let level = |p: Vec3| Vec3::new(p.x, 0.0, p.z);
+        assert!(level(floor.middle()).distance(level(at + across * 1.5 + away * 1.0)) < 0.05 && (floor.rot() * Vec3::X).dot(across) > 0.999, "{floor:?}");
+        // The other way, and nearer: a block as high as the options have
+        // it, standing on the ground. A wall has no length to drag: as
+        // wide as it's dragged across.
+        let block = drag(&mut site, Addition::Block, at - across * 2.0 - away * 1.5);
+        assert!((block.size - Vec3::new(2.0, 3.0, 1.5)).abs().max_element() < 0.03 && block.middle().distance(at - across * 1.0 - away * 0.75 + Vec3::Y * 1.5) < 0.05, "{block:?}");
+        let wall = drag(&mut site, Addition::Wall, at + across * 5.0 + away * 2.0);
+        assert!((wall.size.x - 5.0).abs() < 0.03 && wall.size.y == 3.0 && level(wall.middle()).distance(level(at + across * 2.5)) < 0.05, "{wall:?}");
+        // On the grid: a corner on the half metres, as many across and away.
         site.w.resource_mut::<SpawnSettings>().snap = true;
-        let wall = drag(&mut site, Addition::Wall, at + across * 3.2 + Vec3::Y * 2.2);
-        let ends = [wall.middle() - wall.rot() * Vec3::X * (wall.size.x * 0.5), wall.middle() + wall.rot() * Vec3::X * (wall.size.x * 0.5)];
+        let floor = drag(&mut site, Addition::Floor, at + across * 3.2 + away * 2.2);
+        let (right, ahead) = (floor.rot() * Vec3::X, floor.rot() * Vec3::NEG_Z);
+        let corner = floor.middle() - right * (floor.size.x * 0.5) - ahead * (floor.size.z * 0.5);
         let on_grid = |v: f32| ((v / GRID).round() * GRID - v).abs() < 1e-3;
-        assert!(on_grid(wall.size.x) && wall.size.y == 2.0 && on_grid(ends[0].x) && on_grid(ends[0].z), "{wall:?} {ends:?}");
+        assert!(on_grid(floor.size.x) && on_grid(floor.size.z) && floor.size.x >= 2.5 && on_grid(corner.x) && on_grid(corner.z), "{floor:?} {corner}");
     }
 
     #[test]

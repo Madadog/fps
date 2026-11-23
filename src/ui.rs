@@ -716,8 +716,9 @@ const TILE: f32 = 70.0;
 const PICTURE: f32 = 48.0;
 const SPAWN_OPTIONS: f32 = 150.0;
 /// What "drag to size" does, for the tools that have it.
-const DRAG_TO_SIZE: &str = "Hold right click and drag: it goes from where the button went down to where it's let go, across for how wide (w) and up for how \
-                            high (h); the rest as the sliders have it. A click without dragging is as the sliders have it";
+const DRAG_TO_SIZE: &str = "Hold right click and drag over the ground (or a roof): it goes from where the button went down to where it's let go, across \
+                            for how wide (w) and away for how long (l); as high as the slider has it. A room against a wall: along the wall and out \
+                            from it. A doorway or a window: along its wall and up it. A click without dragging is as the sliders have it";
 
 /// The stuffs to pick from, for a shape or something built of them.
 fn made_of(ui: &mut egui::Ui, s: &mut SpawnSettings) {
@@ -984,7 +985,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                     note = Some(
                         "Pick it, close the menu, and right click: an outside wall, for a room against it (as high as the one it's built \
                          onto); a roof, for a room on top; open ground, for a room on its own, of the walls picked. Or hold the button and \
-                         drag: across for how wide (w), up for how high (h). Z takes it back.",
+                         drag over the ground: across for how wide (w), away for how long (l). Z takes it back.",
                     );
                 } else {
                     note = Some("Pick it, close the menu, and right click where the crosshair shows what it would do. Z takes it back.");

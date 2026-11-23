@@ -441,8 +441,9 @@ impl Spawnable {
     }
 
     /// One that can be dragged to size ([`SpawnSettings::drag`]): a piece
-    /// of the world, a room, a doorway, a window. Across the view (or
-    /// along the wall pointed at) is how wide it is, and up how high.
+    /// of the world or a room (over the ground: across the view is how
+    /// wide it is, and away how long), a doorway or a window (along its
+    /// wall, and up).
     pub fn drags(self) -> bool {
         matches!(self, Spawnable::Addition(_) | Spawnable::Fit(Fit::Room | Fit::Doorway | Fit::Window))
     }

@@ -98,10 +98,11 @@
 //!   arch, fence; erase takes one down): mat (stone|brick|concrete|planks|
 //!   plaster|tiles|parquet|glass), span (x,y,z: across, up, away), thick
 //!   and lift (m), snap (0|1: on the grid; the room tools' too), drag
-//!   (0|1: dragged to size, as it is unless it's turned off: a piece, a
-//!   room, a doorway or a window goes from where Right goes down to where
-//!   it's let go, e.g. hold=Right@100-130 face=X,Y,Z@115; press=Right@N is
-//!   a click, as the sliders have it); the terrain tools (spawn=raise, lower,
+//!   (0|1: dragged to size, as it is unless it's turned off: a piece or
+//!   a room goes from where Right goes down to where on the ground it's
+//!   let go, a doorway or a window to where on its wall, e.g.
+//!   hold=Right@100-130 face=X,Y,Z@115; press=Right@N is a click, as the
+//!   sliders have it); the terrain tools (spawn=raise, lower,
 //!   flatten, smooth with hold=Right@FROM-TO; cut with press=Right@N):
 //!   brush (m, its reach) and strength (m/s); the room tools (spawn=room,
 //!   room_wall, doorway, window, knock_out with press=Right@N, aimed by
