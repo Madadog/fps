@@ -796,6 +796,8 @@ impl Plugin for SpawnPlugin {
         // asked for and taken back here is known.)
         app.init_resource::<SpawnSettings>()
             .init_resource::<crate::edit::Edits>()
+            .init_gizmo_group::<crate::rooms::Through>()
+            .add_systems(Startup, crate::rooms::through)
             .add_systems(Update, (keys, spawn, crate::rooms::work, crate::edit::work, crate::edit::solidify, preview, crate::edit::show, crate::rooms::show).chain().after(PhysicsSet));
     }
 }

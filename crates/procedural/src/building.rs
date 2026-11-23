@@ -5,8 +5,9 @@
 //! and roofs, the stairs, the lamps, what's solid, and the ways about for
 //! creatures. Change the rooms or what joins them and build again, and
 //! it's another building ([`Building`]'s own tools: a room put up against
-//! a wall, one taken away, a wall across a room, a doorway or a window
-//! where there was none; the game's `rooms`).
+//! a wall, or where there's one already and so one room with it, one
+//! taken away, a wall across a room, a doorway or a window where there
+//! was none; the game's `rooms`).
 //!
 //! A [`Room`] is a convex outline at a height: from its floor up to the
 //! floor of whatever's over it. Rooms don't overlap. Where two meet along
@@ -25,7 +26,12 @@
 //! the inside face that far in; walls between rooms are [`PARTITION`]
 //! thick, half each side of the line the rooms meet on. A room's floor
 //! and ceiling are drawn right out to its outline (under its walls), so
-//! doorways need no thresholds; what's solid is the same.
+//! doorways need no thresholds; what's solid is the same. A side that's
+//! wall for some of its length and open for the rest has the wall's
+//! thickness all along it: where it's open, that's the depth of the
+//! opening, with the ends of the walls either side of it for its sides
+//! (`Plan::widen`, `Plan::walls_of`: seen from inside, there's no gap
+//! anywhere between one wall's face and the next).
 //!
 //! A facade that's a texture of window bays ([`Look::outside`]'s
 //! `facade`, [`Look::glazing`]) has its bays laid out along each wall of
@@ -416,6 +422,23 @@ fn less(a: &[Vec2], b: &[Vec2]) -> Vec<Vec<Vec2>> {
     out
 }
 
+/// `poly` with its corners on a grid of a quarter of a millimetre, and
+/// none of them twice running: what's cut out of outlines comes a hair off
+/// the lines it was cut along, and rooms are told to be side by side by
+/// their sides being in line.
+fn trued(poly: &[Vec2]) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = Vec::with_capacity(poly.len());
+    for p in poly.iter().map(|p| (*p * 4096.0).round() / 4096.0) {
+        if out.last().is_none_or(|last| last.distance(p) > 1e-4) {
+            out.push(p);
+        }
+    }
+    while out.len() > 1 && out[0].distance(out[out.len() - 1]) <= 1e-4 {
+        out.pop();
+    }
+    out
+}
+
 /// Anticlockwise convex `a` less every one of `holes`.
 fn less_all(a: &[Vec2], holes: &[Vec<Vec2>]) -> Vec<Vec<Vec2>> {
     let mut pieces = vec![a.to_vec()];
@@ -512,6 +535,22 @@ struct Hole {
     glass: Option<(f32, f32)>,
     ends: (bool, bool),
 }
+
+/// Where two rooms are open to each other: the two of them, each with
+/// which of its sides; where along the first's side the second's begins
+/// (running the other way); from where to where along the first's side
+/// they're side by side, and from where to where the opening is; and from
+/// what height to what.
+struct Opened {
+    at: [(usize, usize); 2],
+    from: f32,
+    face: (f32, f32),
+    t: (f32, f32),
+    y: (f32, f32),
+}
+
+/// As near as makes no difference, along a wall (m).
+const NEAR: f32 = 1e-3;
 
 /// One side of a room's outline: where it starts, the way it runs, the
 /// way out through it, how long it is; how far in the wall's inside face
@@ -786,7 +825,7 @@ impl Building {
                 side.clear = (0..m).map(|k| (clear[r][k], clear[r][(k + 1) % m])).filter(|(p, q)| on(*p) && on(*q) && p.distance(*q) > 1e-3).map(|(p, q)| {
                     let (tp, tq) = ((p - side.a).dot(side.dir), (q - side.a).dot(side.dir));
                     (tp.min(tq), tp.max(tq))
-                }).next();
+                }).reduce(|whole: (f32, f32), more| (whole.0.min(more.0), whole.1.max(more.1)));
             }
         }
         // Stairs: a flight goes up from a room of stairs with a flight
@@ -873,6 +912,104 @@ impl Plan<'_> {
         self.joins.get(&(r.min(q), r.max(q))).map_or(&[], |v| v.as_slice())
     }
 
+    /// How wide the openings between rooms open to each other are
+    /// (`opened`: each as wide as both rooms' floors are clear of their
+    /// walls, to begin with). A room's floor is clear only so far in from
+    /// each of its sides as the wall along that side is thick; but where
+    /// a side's open to the next room right up to a corner, there's no
+    /// wall along it there for the side round the corner to end at, and
+    /// that one's opening goes on to the corner too. And where a room's
+    /// open both ways round a corner as far as its floor goes, to rooms
+    /// with no wall of their own there, both openings go on to the
+    /// corner: no post is left standing in it.
+    fn widen(&self, opened: &mut [Opened]) {
+        // (Which openings are in each side of each room: which of them,
+        // and as which of its two rooms.)
+        let mut on: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+        for (i, o) in opened.iter().enumerate() {
+            for (w, at) in o.at.iter().enumerate() {
+                on.entry(*at).or_default().push((i, w));
+            }
+        }
+        let sides = &self.sides;
+        // An opening's ends along the side of the room it's in as `w`.
+        let ends = |o: &Opened, w: usize| if w == 0 { o.t } else { (o.from - o.t.1, o.from - o.t.0) };
+        let faced = |o: &Opened, w: usize| if w == 0 { o.face } else { (o.from - o.face.1, o.from - o.face.0) };
+        // Whether an opening in side `k` of room `x` goes right up to
+        // that side's start (`e` 0) or its end.
+        let reaches = |opened: &[Opened], x: usize, k: usize, e: usize| {
+            let there = |(i, w): &(usize, usize)| {
+                let t = ends(&opened[*i], *w);
+                if e == 0 { t.0 <= NEAR } else { t.1 >= sides[x][k].len - NEAR }
+            };
+            on.get(&(x, k)).is_some_and(|v| v.iter().any(there))
+        };
+        // How far along its side `k` room `x` is clear to, towards that
+        // side's start (`e` 0) or its end. (`joined`: the corners where
+        // two openings meet, each by its room and the side that starts
+        // there.)
+        let limit = |opened: &[Opened], joined: &[(usize, usize)], x: usize, k: usize, e: usize| {
+            let (side, m) = (&sides[x][k], sides[x].len());
+            let clear = side.clear.unwrap_or((0.0, side.len));
+            match e {
+                0 if joined.contains(&(x, k)) || reaches(opened, x, (k + m - 1) % m, 1) => 0.0,
+                0 => clear.0,
+                _ if joined.contains(&(x, (k + 1) % m)) || reaches(opened, x, (k + 1) % m, 0) => side.len,
+                _ => clear.1,
+            }
+        };
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for _ in 0..8 {
+            let mut changed = false;
+            for i in 0..opened.len() {
+                let o = &opened[i];
+                let [(r, k), (q, j)] = o.at;
+                let from = o.face.0.max(limit(opened, &joined, r, k, 0)).max(o.from - limit(opened, &joined, q, j, 1));
+                let to = o.face.1.min(limit(opened, &joined, r, k, 1)).min(o.from - limit(opened, &joined, q, j, 0));
+                if from < o.t.0 - 1e-5 || to > o.t.1 + 1e-5 {
+                    let wider = (from.min(o.t.0), to.max(o.t.1));
+                    opened[i].t = wider;
+                    changed = true;
+                }
+            }
+            // The corners with a wall's thickness along both sides, an
+            // opening in each up to where the floor ends, and the rooms
+            // beyond clear right up to the corner, with no wall of their
+            // own along there.
+            for x in 0..sides.len() {
+                let m = sides[x].len();
+                for k in 0..m {
+                    if joined.contains(&(x, k)) {
+                        continue;
+                    }
+                    let before = (k + m - 1) % m;
+                    let (Some(clear), Some(last)) = (sides[x][k].clear, sides[x][before].clear) else { continue };
+                    if sides[x][k].inset < NEAR || sides[x][before].inset < NEAR {
+                        continue;
+                    }
+                    // (An opening in side `k` at its end `e` that the room
+                    // beyond it lets go on to the corner.)
+                    let free = |k: usize, e: usize, clear: f32| {
+                        let len = sides[x][k].len;
+                        on.get(&(x, k)).into_iter().flatten().any(|(i, w)| {
+                            let (o, (other, theirs)) = (&opened[*i], opened[*i].at[1 - *w]);
+                            let (t, face) = (ends(o, *w), faced(o, *w));
+                            let beyond = o.from - limit(opened, &joined, other, theirs, 1 - e);
+                            sides[other][theirs].inset < NEAR && if e == 0 { t.0 <= clear + NEAR && face.0 <= NEAR && beyond <= NEAR } else { t.1 >= clear - NEAR && face.1 >= len - NEAR && beyond >= len - NEAR }
+                        })
+                    };
+                    if free(k, 0, clear.0) && free(before, 1, last.1) {
+                        joined.push((x, k));
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     /// The openings in every side, from the links: between two rooms,
     /// the same opening in each one's side; in an outside wall, in the
     /// side nearest the link.
@@ -880,6 +1017,7 @@ impl Plan<'_> {
         let b = self.b;
         let n = b.rooms.len();
         let mut found: HashMap<(usize, usize), Vec<Hole>> = HashMap::new();
+        let mut opened: Vec<Opened> = Vec::new();
         for r in 0..n {
             for (k, side) in self.sides[r].iter().enumerate() {
                 let Some(clear) = side.clear else { continue };
@@ -897,25 +1035,26 @@ impl Plan<'_> {
                     let mut holes: Vec<Hole> = Vec::new();
                     let links = self.between(r as u32, q as u32);
                     if links.iter().any(|l| l.way == Way::Open) {
-                        holes.push(Hole { t: span, y: (floor, top), to: f.to, gap: Gap::Open, glass: None, ends: (true, true) });
-                    } else {
-                        if links.iter().any(|l| l.way == Way::Rail) {
-                            holes.push(Hole { t: span, y: ((floor + RAIL).min(top), top), to: f.to, gap: Gap::Rail, glass: None, ends: (true, true) });
-                        }
-                        for l in links {
-                            let mid = (l.at - side.a).dot(side.dir);
-                            let (w, y, gap, glass) = match l.way {
-                                Way::Door { w, h } => (w, (floor, (floor + h).min(top)), Gap::Door, false),
-                                Way::Window { w, sill, head, glass } => (w, (floor + sill, (floor + head).min(top)), Gap::Window, glass),
-                                _ => continue,
-                            };
-                            let w = w.min(span.1 - span.0);
-                            let mid = mid.max(span.0 + w * 0.5).min((span.1 - w * 0.5).max(span.0 + w * 0.5));
-                            let t = (mid - w * 0.5, mid + w * 0.5);
-                            let clash = holes.iter().any(|h| h.t.0 < t.1 + 0.05 && t.0 < h.t.1 + 0.05 && h.y.0 < y.1 && y.0 < h.y.1);
-                            if w >= 0.4 && y.1 - y.0 > 0.2 && !clash {
-                                holes.push(Hole { t, y, to: f.to, gap, glass: glass.then_some(t), ends: (true, true) });
-                            }
+                        // (How wide: with the rest of them, below.)
+                        opened.push(Opened { at: [(r, k), (q, f.side as usize)], from, face: f.t, t: span, y: (floor, top) });
+                        continue;
+                    }
+                    if links.iter().any(|l| l.way == Way::Rail) {
+                        holes.push(Hole { t: span, y: ((floor + RAIL).min(top), top), to: f.to, gap: Gap::Rail, glass: None, ends: (true, true) });
+                    }
+                    for l in links {
+                        let mid = (l.at - side.a).dot(side.dir);
+                        let (w, y, gap, glass) = match l.way {
+                            Way::Door { w, h } => (w, (floor, (floor + h).min(top)), Gap::Door, false),
+                            Way::Window { w, sill, head, glass } => (w, (floor + sill, (floor + head).min(top)), Gap::Window, glass),
+                            _ => continue,
+                        };
+                        let w = w.min(span.1 - span.0);
+                        let mid = mid.max(span.0 + w * 0.5).min((span.1 - w * 0.5).max(span.0 + w * 0.5));
+                        let t = (mid - w * 0.5, mid + w * 0.5);
+                        let clash = holes.iter().any(|h| h.t.0 < t.1 + 0.05 && t.0 < h.t.1 + 0.05 && h.y.0 < y.1 && y.0 < h.y.1);
+                        if w >= 0.4 && y.1 - y.0 > 0.2 && !clash {
+                            holes.push(Hole { t, y, to: f.to, gap, glass: glass.then_some(t), ends: (true, true) });
                         }
                     }
                     for h in holes {
@@ -925,6 +1064,14 @@ impl Plan<'_> {
                     }
                 }
             }
+        }
+        // Rooms open to each other: open as far as each has floor.
+        self.widen(&mut opened);
+        for o in &opened {
+            let [(r, k), (q, j)] = o.at;
+            let hole = |t: (f32, f32), to: usize| Hole { t, y: o.y, to: to as u32, gap: Gap::Open, glass: None, ends: (true, true) };
+            found.entry((r, k)).or_default().push(hole(o.t, q));
+            found.entry((q, j)).or_default().push(hole((o.from - o.t.1, o.from - o.t.0), r));
         }
         // Doors and windows in outside walls: doors first (a window by a
         // door, in a facade of bays, gives way to it).
@@ -1019,7 +1166,17 @@ impl Plan<'_> {
         // (In the same order every time.)
         let mut found: Vec<_> = found.into_iter().collect();
         found.sort_by_key(|(at, _)| *at);
-        for ((r, k), holes) in found {
+        for ((r, k), mut holes) in found {
+            // (Where a side's open to one room and then to the next, as
+            // high, neither opening ends there.)
+            for i in 0..holes.len() {
+                for j in 0..holes.len() {
+                    let (h, next) = (holes[i], holes[j]);
+                    if h.gap == Gap::Open && next.gap == Gap::Open && (h.t.1 - next.t.0).abs() < NEAR && (h.y.0 - next.y.0).abs() < NEAR && (h.y.1 - next.y.1).abs() < NEAR {
+                        (holes[i].ends.1, holes[j].ends.0) = (false, false);
+                    }
+                }
+            }
             self.sides[r][k].holes.extend(holes);
         }
     }
@@ -1239,7 +1396,8 @@ impl Plan<'_> {
         let (mat, color) = if stairs { (Mat::Concrete, scale(look.plaster, 0.9)) } else { (look.finish.walls, look.plaster) };
         let (lining, lined) = (look.finish.lining(), scale(look.plaster, 0.9));
         let (foot, top) = self.walls(r);
-        for side in &self.sides[r] {
+        let sides = &self.sides[r];
+        for (k, side) in sides.iter().enumerate() {
             let (along, out) = (self.b.dir(side.dir), self.b.dir(side.out));
             if let Some(clear) = side.clear {
                 let holes: Vec<(f32, f32, f32, f32)> = side.holes.iter().map(|h| (h.t.0, h.t.1, h.y.0, h.y.1)).collect();
@@ -1258,11 +1416,52 @@ impl Plan<'_> {
                             b.poly(lining, &[p(t0, y0, side.inset), p(t1, y1, side.inset), p(t1, y1, 0.0), p(t0, y0, 0.0)], want, lined, Uv::World, true);
                         };
                         let ended = h.gap == Gap::Window || h.gap == Gap::Door;
-                        if h.ends.0 && (h.t.0 > clear.0 + 1e-3 || ended) {
-                            line(b, (h.t.0, h.y.0), (h.t.0, h.y.1), along);
-                        }
-                        if h.ends.1 && (h.t.1 < clear.1 - 1e-3 || ended) {
-                            line(b, (h.t.1, h.y.1), (h.t.1, h.y.0), -along);
+                        for (e, t, ends, facing) in [(0, h.t.0, h.ends.0, along), (1, h.t.1, h.ends.1, -along)] {
+                            if !ends {
+                                continue;
+                            }
+                            if ended || if e == 0 { t > clear.0 + NEAR } else { t < clear.1 - NEAR } {
+                                match e {
+                                    0 => line(b, (t, h.y.0), (t, h.y.1), facing),
+                                    _ => line(b, (t, h.y.1), (t, h.y.0), facing),
+                                }
+                                continue;
+                            }
+                            // An opening that begins where the floor does:
+                            // the wall round the corner's face ends short
+                            // of the room's edge by as much as this side's
+                            // wall is thick, and goes on over that, through
+                            // the opening. Or, with no wall round the
+                            // corner (the room's open that way too, and so
+                            // this opening goes right to the corner), the
+                            // end of whatever wall the room beyond that
+                            // has along here: as far in as that room isn't
+                            // open to this one.
+                            let round = &sides[if e == 0 { (k + sides.len() - 1) % sides.len() } else { (k + 1) % sides.len() }];
+                            let (corner, lean) = (if e == 0 { 0.0 } else { side.len }, -round.dir.dot(side.out));
+                            let slope = if lean.abs() > 0.2 { round.dir.dot(side.dir) / lean } else { 0.0 };
+                            // (But for where that wall has a window
+                            // right up to its end here: one of a facade's
+                            // bays, that goes on in the next room. It's
+                            // looked through from both.)
+                            let mut gaps: Vec<Rect> = Vec::new();
+                            let (inner, outer) = if (t - corner).abs() > NEAR {
+                                let goes_on = |o: &&Hole| o.gap == Gap::Window && round.clear.is_some_and(|c| if e == 0 { o.t.1 >= c.1 - NEAR } else { o.t.0 <= c.0 + NEAR });
+                                gaps.extend(round.holes.iter().filter(goes_on).map(|o| (0.0, 1.0, o.y.0, o.y.1)));
+                                ((t, side.inset), (t - side.inset * slope, 0.0))
+                            } else {
+                                let covers = |o: &&Hole| o.gap == Gap::Open && o.y.0 <= h.y.0 + NEAR && o.y.1 >= h.y.1 - NEAR;
+                                let open_from = round.holes.iter().filter(covers).map(|o| if e == 0 { round.len - o.t.1 } else { o.t.0 }).fold(f32::MAX, f32::min);
+                                let wide = side.inset.min(open_from);
+                                if wide < NEAR {
+                                    continue;
+                                }
+                                ((corner + wide * slope, wide), (corner, 0.0))
+                            };
+                            pierced((0.0, 1.0), h.y, &gaps, |_, y| {
+                                let pts = [p(inner.0, y.0, inner.1), p(outer.0, y.0, outer.1), p(outer.0, y.1, outer.1), p(inner.0, y.1, inner.1)];
+                                b.poly(mat, &pts, facing, color, Uv::World, true);
+                            });
                         }
                         if h.y.0 > room.y.0 + 1e-3 {
                             line(b, (h.t.0, h.y.0), (h.t.1, h.y.0), Vec3::Y);
@@ -1516,8 +1715,11 @@ impl Plan<'_> {
         }
         let ramp = [p(0.0, 0.0, 0.0), p(wide, 0.0, 0.0), p(wide, high, run), p(0.0, high, run)];
         b.collide(&ramp, Vec3::Y);
-        // Its underside, a little under the treads' noses.
+        // Its underside, a little under the treads' noses; and its end
+        // under the last of them, from that up to the floor it comes up to
+        // (seen from behind it on the storey it goes up from).
         b.poly(concrete, &ramp.map(|q| q - Vec3::Y * 0.3), Vec3::NEG_Y, scale(tread, 0.95), Uv::World, true);
+        b.poly(concrete, &[p(0.0, high - 0.3, run), p(wide, high - 0.3, run), p(wide, high, run), p(0.0, high, run)], up, scale(tread, 0.8), Uv::World, false);
         let mid = (across.0 + across.1) * 0.5;
         let (step_on, step_off) = (foot.a + foot.dir * mid + rise * (foot.inset - 0.6), foot.a + foot.dir * mid + rise * (foot.inset + run + 0.6));
         let on_flight = |z: f32, y: f32| bd.p(foot.a + foot.dir * mid + rise * (foot.inset + z), room.y.0 + y);
@@ -1850,6 +2052,14 @@ pub struct Pull {
 /// A room's no smaller than this across, nor lower than this.
 pub const LEAST: (f32, f32) = (1.2, 2.0);
 
+/// What's left of a room put up round others, where it's narrower than
+/// this, is left out: there'd be next to no floor between its walls.
+const SLIVER: f32 = 0.75;
+
+/// An outside wall taken down is kept as a doorway this wide and this
+/// high in it: as wide and as high as the wall, whatever that comes to.
+const WHOLE: f32 = 1.0e3;
+
 /// A flight of stairs to be put in a room ([`Building::flight_at`],
 /// [`Building::add_stairs`]): the rectangle the stairs take of it (in
 /// the building's frame, anticlockwise), which of that rectangle's sides
@@ -1967,12 +2177,6 @@ impl Building {
         self.links.retain(|_| keep.next().unwrap_or(true));
     }
 
-    /// Whether a room over `outline` from `y.0` to `y.1` would be in the
-    /// way of one there already.
-    fn taken(&self, outline: &[Vec2], y: (f32, f32)) -> bool {
-        self.rooms.iter().any(|r| r.y.0 < y.1 - 1e-3 && y.0 < r.y.1 - 1e-3 && area(&common(outline, &r.outline)) > 0.02)
-    }
-
     /// `t` along the line from `a` along `dir` (a unit vector), moved to
     /// the nearest line of a grid of `step`: the building's frame's own
     /// grid, where the line runs along the frame; else one from `a`.
@@ -2068,8 +2272,14 @@ impl Building {
         if lot.len() > 1 && (area(&about) - floor).abs() < 0.02 * floor { about } else { room.outline.clone() }
     }
 
-    /// `lot` put up: which room it is. (Not too small to be a room, nor
-    /// where there's one already.)
+    /// `lot` put up: which room it is (the first of them, where it's put
+    /// up in several). Not too small to be a room. Where rooms are in its
+    /// way, what's put up is what they leave of it, in as many rooms as
+    /// that takes (none of them thinner than [`SLIVER`]), open to each
+    /// other and to the rooms that were in the way: one room with them,
+    /// as high as they are. (Or, where it and the one room in its way
+    /// make a shape a room can be, that room made so much bigger.)
+    /// Nothing's put up where there's a room all over it already.
     pub fn add_lot(&mut self, lot: &Lot) -> Result<u32, &'static str> {
         let n = lot.outline.len();
         let narrow = (0..n).any(|k| {
@@ -2080,40 +2290,106 @@ impl Building {
         if n < 3 || narrow || lot.y.1 - lot.y.0 < LEAST.1 - 1e-3 {
             return Err("Too small to be a room");
         }
-        if self.taken(&lot.outline, lot.y) {
-            return Err("There's a room in the way");
+        // The rooms in its way: it's put up round them, as what of it
+        // they leave; and with those that stand on the floor it does (but
+        // for stairs) it's one room from then on, open to them and as
+        // high as the one it's most in the way of.
+        let before = self.rooms.len();
+        let shared = |r: &Room| if r.y.0 < lot.y.1 - 1e-3 && lot.y.0 < r.y.1 - 1e-3 { area(&common(&lot.outline, &r.outline)) } else { 0.0 };
+        let way: Vec<usize> = (0..before).filter(|r| shared(&self.rooms[*r]) > 0.02).collect();
+        let joins = |r: &Room| (r.y.0 - lot.y.0).abs() < 1e-3 && !matches!(r.kind, Use::Stairs { .. });
+        let one: Vec<usize> = way.iter().copied().filter(|r| joins(&self.rooms[*r])).collect();
+        if !way.is_empty() && area(&lot.outline) - way.iter().map(|r| shared(&self.rooms[*r])).sum::<f32>() < 0.05 {
+            return Err("There's a room there already");
         }
-        let new = self.rooms.len() as u32;
-        self.rooms.push(Room { outline: lot.outline.clone(), y: lot.y, kind: Use::Room, look: lot.look, floor: None });
-        if let Some((from, at)) = lot.door {
-            self.links.push(Link { a: from, b: new, at, way: Way::Door { w: DOOR.0, h: DOOR.1 } });
-            // A door out of the room it's built onto, in the wall it's
-            // built over, is a door out of the new room now: straight
-            // across it, in its far wall.
-            let covered = |l: &Link| l.a == from && l.b == OUTSIDE && matches!(l.way, Way::Door { .. }) && within(&lot.outline, l.at, 0.05);
-            let covered: Vec<usize> = (0..self.links.len()).filter(|k| covered(&self.links[*k])).collect();
-            for k in covered {
-                let door = self.links[k].at;
-                let into = (0..n).map(|j| (lot.outline[j], (lot.outline[(j + 1) % n] - lot.outline[j]).normalize_or_zero())).min_by(|p, q| left(p.0, p.1, door).abs().total_cmp(&left(q.0, q.1, door).abs()));
-                let Some((_, along)) = into else { continue };
-                let inward = Vec2::new(-along.y, along.x);
-                let across = lot.outline.iter().map(|p| (*p - door).dot(inward)).fold(0.0, f32::max);
-                self.links[k] = Link { a: new, b: OUTSIDE, at: door + inward * across, way: self.links[k].way };
+        let most = one.iter().copied().max_by(|p, q| shared(&self.rooms[*p]).total_cmp(&shared(&self.rooms[*q])));
+        let y = (lot.y.0, most.map_or(lot.y.1, |r| self.rooms[r].y.1));
+        // (All of it and one room in its way, where the two together are
+        // as simple a shape as a room is: that room, so much the bigger.)
+        let grown = most.filter(|_| way.len() == 1).and_then(|r| {
+            let room = &self.rooms[r];
+            let both = hull(&room.outline.iter().chain(&lot.outline).copied().collect::<Vec<_>>());
+            let whole = (area(&both) - (area(&room.outline) + area(&lot.outline) - shared(room))).abs() < 0.01;
+            let free = !self.rooms.iter().enumerate().any(|(q, other)| q != r && other.y.0 < y.1 - 1e-3 && y.0 < other.y.1 - 1e-3 && area(&common(&both, &other.outline)) > 0.02);
+            (whole && free).then_some((r, both))
+        });
+        let pieces: Vec<Vec<Vec2>> = match (&grown, way.is_empty()) {
+            (Some(_), _) => Vec::new(),
+            (None, true) => vec![lot.outline.clone()],
+            // (But for what's too thin to have any floor between its walls.)
+            (None, false) => {
+                // (Each of them cut out of what it's in the way of, no
+                // more: not along its walls right across the rest.)
+                let mut pieces = vec![lot.outline.clone()];
+                for r in &way {
+                    let room = &self.rooms[*r].outline;
+                    pieces = pieces.into_iter().flat_map(|piece| if area(&common(&piece, room)) > 1e-3 { less(&piece, room) } else { vec![piece] }).collect();
+                }
+                pieces.iter().map(|piece| trued(piece)).filter(|piece| piece.len() >= 3 && !inset(piece, &vec![SLIVER * 0.5; piece.len()]).is_empty()).collect()
+            }
+        };
+        let new: Vec<u32> = match grown {
+            Some((r, both)) => {
+                self.rooms[r].outline = trued(&both);
+                vec![r as u32]
+            }
+            None if pieces.is_empty() => return Err("There's a room there already"),
+            None => (before..before + pieces.len()).map(|r| r as u32).collect(),
+        };
+        for piece in pieces {
+            self.rooms.push(Room { outline: piece, y, kind: Use::Room, look: lot.look, floor: None });
+        }
+        // (Open to each other, and to the rooms it's one with: those of
+        // them side by side, as the tidying leaves them.)
+        let between = |b: &Building, p: u32, q: u32| (b.rooms[p as usize].middle() + b.rooms[q as usize].middle()) * 0.5;
+        for (k, &piece) in new.iter().enumerate().filter(|_| !way.is_empty() && self.rooms.len() > before) {
+            for &other in new[k + 1..].iter().chain(one.iter().map(|r| *r as u32).collect::<Vec<_>>().iter()) {
+                self.links.push(Link { a: piece, b: other, at: between(self, piece, other), way: Way::Open });
             }
         }
+        // Which of it a point on its edge is on.
+        let holding = |b: &Building, at: Vec2| new.iter().copied().find(|r| within(&b.rooms[*r as usize].outline, at, 0.05));
+        if let Some((from, at)) = lot.door
+            && let Some(into) = holding(self, at)
+            && into != from
+        {
+            self.links.push(Link { a: from, b: into, at, way: Way::Door { w: DOOR.0, h: DOOR.1 } });
+        }
+        // A door out of a room it's built over the wall of (a room on
+        // the floor it's on) is a door out of the new room now: straight
+        // across it, in its far wall.
+        let level = |b: &Building, r: u32| b.rooms.get(r as usize).is_some_and(|room| (room.y.0 - y.0).abs() < 1e-3);
+        let covered = |l: &Link| l.b == OUTSIDE && !new.contains(&l.a) && level(self, l.a) && matches!(l.way, Way::Door { w, .. } if w < WHOLE * 0.5) && within(&lot.outline, l.at, 0.05);
+        let covered: Vec<usize> = (0..self.links.len()).filter(|k| covered(&self.links[*k])).collect();
+        for k in covered {
+            let door = self.links[k].at;
+            let Some(room) = holding(self, door) else { continue };
+            let outline = &self.rooms[room as usize].outline;
+            let m = outline.len();
+            let into = (0..m).map(|j| (outline[j], (outline[(j + 1) % m] - outline[j]).normalize_or_zero())).min_by(|p, q| left(p.0, p.1, door).abs().total_cmp(&left(q.0, q.1, door).abs()));
+            let Some((_, along)) = into else { continue };
+            let inward = Vec2::new(-along.y, along.x);
+            let across = outline.iter().map(|p| (*p - door).dot(inward)).fold(0.0, f32::max);
+            self.links[k] = Link { a: room, b: OUTSIDE, at: door + inward * across, way: self.links[k].way };
+        }
         self.tidy();
-        Ok(new)
+        Ok(new[0])
     }
 
-    /// Whether a room over `corners` (points of the world, round it) from
-    /// height `y.0` to `y.1` would be in the way of one of this
-    /// building's.
-    pub fn in_the_way(&self, corners: &[Vec3], y: (f32, f32)) -> bool {
+    /// The room that one over `corners` (points of the world, round it)
+    /// from height `y.0` to `y.1` would be as one of this building's, if
+    /// it would be in the way of any of them: on the floor of the one
+    /// it'd be most in the way of, and as high ([`Building::add_lot`]
+    /// puts it up round them, one room with them).
+    pub fn lot_over(&self, corners: &[Vec3], y: (f32, f32)) -> Option<Lot> {
         let mut outline: Vec<Vec2> = corners.iter().map(|p| self.local(*p).0).collect();
         if signed_area(&outline) < 0.0 {
             outline.reverse();
         }
-        self.taken(&outline, (y.0 - self.base, y.1 - self.base))
+        let y = (y.0 - self.base, y.1 - self.base);
+        let shared = |r: &&Room| if r.y.0 < y.1 - 1e-3 && y.0 < r.y.1 - 1e-3 { area(&common(&outline, &r.outline)) } else { 0.0 };
+        let most = self.rooms.iter().filter(|r| shared(r) > 0.02).max_by(|p, q| shared(p).total_cmp(&shared(q)))?;
+        Some(Lot { y: most.y, look: most.look, door: None, outline })
     }
 
     /// A room put up where `spot` is ([`Building::lot`], as it comes):
@@ -2316,9 +2592,11 @@ impl Building {
 
     /// The links between `r` and `to` (either way round) that `gone` says
     /// are to go, taken out: whether any were.
-    fn unlink(&mut self, r: u32, to: u32, gone: impl Fn(&Link) -> bool) -> bool {
+    fn unlink(&mut self, r: u32, to: u32, mut gone: impl FnMut(&Link) -> bool) -> bool {
         let before = self.links.len();
-        self.links.retain(|l| !(((l.a == r && l.b == to) || (l.a == to && l.b == r)) && gone(l)));
+        // (Each link asked about, in order: those that aren't between the
+        // two as well.)
+        self.links.retain(|l| !(gone(l) && ((l.a == r && l.b == to) || (l.a == to && l.b == r))));
         self.links.len() != before
     }
 
@@ -2331,10 +2609,18 @@ impl Building {
         }
         match to {
             OUTSIDE => {
-                // (Its doors and windows on that side go with it.)
-                let Some(spot) = self.rooms.get(r as usize).and_then(|room| (0..room.outline.len()).map(|k| self.side(r as usize, k)).min_by(|a, b| (at - a.0).dot(a.2).abs().total_cmp(&(at - b.0).dot(b.2).abs()))) else { return Err("No room there") };
-                self.unlink(r, OUTSIDE, |l| (l.at - spot.0).dot(spot.2).abs() < 0.6 && matches!(l.way, Way::Door { .. } | Way::Window { .. }));
-                self.links.push(Link { a: r, b: OUTSIDE, at, way: Way::Door { w: 1.0e3, h: 1.0e3 } });
+                let Some(k) = self.nearest_side(r as usize, at) else { return Err("No room there") };
+                if self.taken_down(r, at).is_some() {
+                    return Err("There's no wall there");
+                }
+                // (Its doors and windows go with it: those in that
+                // stretch of that side.)
+                let (a, dir, _, len) = self.side(r as usize, k);
+                let t = (at - a).dot(dir).clamp(0.0, len);
+                let there: Vec<bool> = self.links.iter().map(|l| matches!(l.way, Way::Door { .. } | Way::Window { .. }) && self.nearest_side(r as usize, l.at) == Some(k) && self.unbroken(r as usize, k, (l.at - a).dot(dir).clamp(0.0, len), t)).collect();
+                let mut there = there.into_iter();
+                self.unlink(r, OUTSIDE, |_| there.next().unwrap_or(false));
+                self.links.push(Link { a: r, b: OUTSIDE, at: a + dir * t, way: Way::Door { w: WHOLE, h: WHOLE } });
             }
             _ => {
                 self.unlink(r, to, |l| l.way != Way::Flight);
@@ -2345,9 +2631,52 @@ impl Building {
     }
 
     /// A wall put back between rooms `r` and `to` that were open to each
-    /// other: whether they were.
-    pub fn close_wall(&mut self, r: u32, to: u32) -> bool {
-        self.unlink(r, to, |l| l.way == Way::Open)
+    /// other, or (`to` the outside) the outside wall of `r` that was taken
+    /// down at `at`: whether there was one to put back.
+    pub fn close_wall(&mut self, r: u32, to: u32, at: Vec2) -> bool {
+        match (to, self.taken_down(r, at)) {
+            (OUTSIDE, Some(k)) => {
+                self.links.remove(k);
+                true
+            }
+            (OUTSIDE, None) => false,
+            _ => self.unlink(r, to, |l| l.way == Way::Open),
+        }
+    }
+
+    /// Which side of room `r`'s outline `at` is nearest.
+    fn nearest_side(&self, r: usize, at: Vec2) -> Option<usize> {
+        let sides = self.rooms.get(r)?.outline.len();
+        let off = |k: usize| {
+            let (a, dir, _, len) = self.side(r, k);
+            (at - a - dir * (at - a).dot(dir).clamp(0.0, len)).length()
+        };
+        (0..sides).min_by(|j, k| off(*j).total_cmp(&off(*k)))
+    }
+
+    /// The outside wall of room `r` at `at`, if it's been taken down
+    /// ([`Building::open_wall`]): which of the links says so. (The wall
+    /// that's down is the stretch of that side with nothing beyond it
+    /// where it was taken down: as far as the next room beside it.)
+    fn taken_down(&self, r: u32, at: Vec2) -> Option<usize> {
+        let k = self.nearest_side(r as usize, at)?;
+        let (a, dir, _, len) = self.side(r as usize, k);
+        let t = (at - a).dot(dir).clamp(0.0, len);
+        (0..self.links.len()).find(|i| {
+            let l = &self.links[*i];
+            let down = ((l.a == r && l.b == OUTSIDE) || (l.a == OUTSIDE && l.b == r)) && matches!(l.way, Way::Door { w, .. } if w >= WHOLE * 0.5);
+            if !down || self.nearest_side(r as usize, l.at) != Some(k) {
+                return false;
+            }
+            self.unbroken(r as usize, k, (l.at - a).dot(dir).clamp(0.0, len), t)
+        })
+    }
+
+    /// Whether side `k` of room `r` is outside wall all the way from `from`
+    /// along it to `to` (by its floor): no room beside it between them.
+    fn unbroken(&self, r: usize, k: usize, from: f32, to: f32) -> bool {
+        let y = self.rooms[r].y.0 + 0.5;
+        (0..=8).all(|j| self.beyond(r, k, from + (to - from) * j as f32 / 8.0, y) == OUTSIDE)
     }
 
     /// A doorway or a window (`way`) put in the wall between room `r` and
@@ -2367,7 +2696,19 @@ impl Building {
             return Err("There's a window there already");
         }
         let was = self.links.clone();
-        self.unlink(r, to, |l| l.way == Way::Open || l.way == Way::Rail || wide(l.way).is_some_and(|other| l.at.distance(at) < (w + other.min(20.0)) * 0.5 + 0.1));
+        // (In an outside wall, those in the same wall: a room has several.)
+        let side = (to == OUTSIDE).then(|| self.nearest_side(r as usize, at)).flatten();
+        let clash = |l: &Link| match (wide(l.way), side) {
+            (Some(other), Some(k)) => {
+                let (_, dir, _, len) = self.side(r as usize, k);
+                self.nearest_side(r as usize, l.at) == Some(k) && (l.at - at).dot(dir).abs() < (w + other.min(len)) * 0.5 + 0.1
+            }
+            (Some(other), None) => l.at.distance(at) < (w + other.min(20.0)) * 0.5 + 0.1,
+            _ => false,
+        };
+        let gone: Vec<bool> = self.links.iter().map(|l| l.way == Way::Open || l.way == Way::Rail || clash(l)).collect();
+        let mut gone = gone.into_iter();
+        self.unlink(r, to, |_| gone.next().unwrap_or(false));
         self.links.push(Link { a: r, b: to, at, way });
         // (If there's no room for it there, it's as it was.)
         let plan = self.plan();
@@ -2405,12 +2746,19 @@ impl Building {
     /// The doorway or window at `at` in the wall between room `r` and
     /// what's beyond it, if there is one: which of the links.
     pub fn opening_at(&self, r: u32, to: u32, at: Vec2) -> Option<usize> {
-        let reach = |l: &Link| match l.way {
-            Way::Door { w, .. } | Way::Window { w, .. } => Some(l.at.distance(at) - w.min(20.0) * 0.5),
+        // (In an outside wall: one in the wall that's pointed at, of the
+        // several a room has, by how far along it; a wall taken down, if
+        // that's the stretch of it that is.)
+        let side = (to == OUTSIDE).then(|| self.nearest_side(r as usize, at)).flatten();
+        let down = side.and_then(|_| self.taken_down(r, at));
+        let reach = |(k, l): (usize, &Link)| match (l.way, side) {
+            (Way::Door { w, .. }, Some(_)) if w >= WHOLE * 0.5 => (down == Some(k)).then_some(-1.0),
+            (Way::Door { w, .. } | Way::Window { w, .. }, Some(wall)) => (self.nearest_side(r as usize, l.at) == Some(wall)).then(|| (l.at - at).dot(self.side(r as usize, wall).1).abs() - w * 0.5),
+            (Way::Door { w, .. } | Way::Window { w, .. }, None) => Some(l.at.distance(at) - w.min(20.0) * 0.5),
             _ => None,
         };
         let between = |l: &Link| (l.a == r && l.b == to) || (l.a == to && l.b == r);
-        let near = self.links.iter().enumerate().filter(|(_, l)| between(l)).filter_map(|(k, l)| Some((k, reach(l)?))).filter(|(_, off)| *off < 0.3);
+        let near = self.links.iter().enumerate().filter(|(_, l)| between(l)).filter_map(|(k, l)| Some((k, reach((k, l))?))).filter(|(_, off)| *off < 0.3);
         near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k)
     }
 
@@ -2427,18 +2775,20 @@ impl Building {
     }
 
     /// The room that room `r` is open to across the side of it nearest
-    /// `at` (at height `y`), if `at` is within `reach` of that side.
+    /// `at` (at height `y`), if `at` is within `reach` of that side; or
+    /// [`OUTSIDE`], where that side's an outside wall that's been taken
+    /// down there.
     pub fn open_to(&self, r: u32, at: Vec2, y: f32, reach: f32) -> Option<u32> {
         let room = self.rooms.get(r as usize)?;
         (0..room.outline.len())
             .filter_map(|k| {
                 let (a, dir, out, len) = self.side(r as usize, k);
                 let (t, off) = ((at - a).dot(dir), (at - a).dot(out).abs());
-                (t >= 0.0 && t <= len && off < reach).then(|| (off, self.beyond(r as usize, k, t, y)))
+                (t >= 0.0 && t <= len && off < reach).then(|| (off, self.beyond(r as usize, k, t, y), a + dir * t))
             })
-            .filter(|(_, to)| *to != OUTSIDE && self.open(r, *to))
+            .filter(|(_, to, on)| if *to == OUTSIDE { self.taken_down(r, *on).is_some() } else { self.open(r, *to) })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, to)| to)
+            .map(|(_, to, _)| to)
     }
 
     /// Side `k` of room `r`'s outline, in the world, at the room's floor:
@@ -2501,6 +2851,235 @@ mod tests {
     /// Whether there's a clear way from `a` to `c` (points of the world).
     fn clear(b: &Building, a: (f32, f32, f32), c: (f32, f32, f32)) -> bool {
         built(b).1.clear(Vec3::new(a.0, a.1, a.2), Vec3::new(c.0, c.1, c.2))
+    }
+
+    /// The lines of sight out of `b`'s rooms that end on nothing drawn, or
+    /// on the back of something (a gap in what's drawn of it, seen from
+    /// inside): from over the middle of each room's floor and from by
+    /// each of its corners, low and high, all round, level and a little
+    /// up and down. Which room, where from, and which way. (A building
+    /// with no way out of doors, nor onto its roof: through those, the
+    /// sky's seen.)
+    fn leaks(b: &Building) -> Vec<(usize, Vec3, Vec3)> {
+        let mut out = Builder::default();
+        b.build(&mut out, Detail::Full);
+        let drawn: Vec<[Vec3; 3]> = out.bufs.iter().flat_map(|buf| buf.indices.chunks(3).map(|t| [0, 1, 2].map(|i| Vec3::from_array(buf.positions[t[i] as usize])))).collect();
+        let mut world = CollisionWorld::new(drawn, 2.0);
+        let plan = b.plan();
+        let mut leaks = Vec::new();
+        for (r, room) in b.rooms.iter().enumerate() {
+            let clear = &plan.clear[r];
+            if clear.len() < 3 || matches!(room.kind, Use::Stairs { .. }) {
+                continue;
+            }
+            let middle = clear.iter().sum::<Vec2>() / clear.len() as f32;
+            // (Not from where a lamp hangs, in the middle of the ceiling.)
+            let top = room.y.1 - room.y.0 - SLAB;
+            let eyes = [(middle, 0.4), (middle, top * 0.5)].into_iter().chain(clear.iter().map(|c| *c + (middle - *c).normalize_or_zero() * 0.2).flat_map(|eye| [(eye, 0.4), (eye, top - 0.3)]));
+            for (eye, high) in eyes {
+                let from = b.p(eye, room.y.0 + high);
+                for (k, pitch) in (0..720).flat_map(|k| [(k, 0.0f32), (k, 0.25), (k, -0.25)]) {
+                    // (Not for a line of sight that slips between two
+                    // triangles along the edge they share: one a hair to
+                    // either side does as well.)
+                    let sees = |world: &mut CollisionWorld, off: f32| {
+                        let turn = (k as f32 * 0.5 + off).to_radians();
+                        let way = Vec3::new(turn.cos() * pitch.cos(), pitch.sin(), turn.sin() * pitch.cos());
+                        world.raycast_static_tri(from, from + way * 300.0).is_some_and(|(_, facing, _)| facing.dot(way) < 0.0)
+                    };
+                    if !sees(&mut world, 0.0) && !sees(&mut world, 0.04) && !sees(&mut world, -0.04) {
+                        let turn = (k as f32 * 0.5).to_radians();
+                        leaks.push((r, from, Vec3::new(turn.cos() * pitch.cos(), pitch.sin(), turn.sin() * pitch.cos())));
+                    }
+                }
+            }
+        }
+        leaks
+    }
+
+    /// [`leaks`], said: how many, and the first few.
+    fn sealed(b: &Building) -> Result<(), String> {
+        let leaks = leaks(b);
+        if leaks.is_empty() {
+            return Ok(());
+        }
+        let some: Vec<String> = leaks.iter().step_by((leaks.len() / 4).max(1)).take(4).map(|(r, from, way)| format!("room {r} from {:.2?} towards {:.2?}", b.local(*from), Vec2::new(way.x * b.d.x + way.z * b.d.y, way.x * b.n.x + way.z * b.n.y))).collect();
+        Err(format!("{} ways to see out: {}", leaks.len(), some.join("; ")))
+    }
+
+    /// A room of `b`'s over the rectangle from (`x`, `z`), so wide and so
+    /// deep, on its ground floor.
+    fn lot(x: f32, z: f32, wide: f32, deep: f32) -> Lot {
+        Lot { outline: vec![Vec2::new(x, z), Vec2::new(x + wide, z), Vec2::new(x + wide, z + deep), Vec2::new(x, z + deep)], y: (0.0, 3.0), look: 0, door: None }
+    }
+
+    #[test]
+    fn where_rooms_are_open_to_each_other_no_gap_is_left_in_their_walls() {
+        // The hut, with no door, and a room against its side: as wide as
+        // that side, narrower at either end or both, wider at either or
+        // both. Walled off, and with the wall between them taken down,
+        // there's no seeing out between the two rooms' walls. (Where one
+        // room's wall went on past the other's, the face of the wall round
+        // the corner stopped short of the other room's by that wall's
+        // thickness: a slit the height of the room, with the sky in it.)
+        for (from, to) in [(0.0, 5.0), (1.0, 4.0), (0.0, 3.0), (2.0, 5.0), (0.0, 6.5), (-1.0, 5.0), (-1.0, 6.0)] {
+            let mut b = hut();
+            b.links.clear();
+            assert_eq!(sealed(&b), Ok(()));
+            b.add_lot(&lot(6.0, from, 4.0, to - from)).unwrap();
+            assert_eq!(sealed(&b), Ok(()), "walled, from {from} to {to}");
+            b.open_wall(0, 1, Vec2::new(6.0, 2.5)).unwrap();
+            assert_eq!(sealed(&b), Ok(()), "open, from {from} to {to}");
+            assert!(clear(&b, (3.0, 1.2, 2.5), (8.0, 1.2, 2.5)));
+        }
+        // Where a wall between two rooms ends, at a corner the rooms
+        // round it are open to each other about, its end is closed: four
+        // rooms and a fifth, open to each other round the end of the wall
+        // between the first two.
+        let mut b = Building { rooms: Vec::new(), links: Vec::new(), ..hut() };
+        b.rooms.extend([Room::rect((0.0, 4.0), (4.0, 8.0), (0.0, 3.0)), Room::rect((0.0, 4.0), (0.0, 4.0), (0.0, 3.0)), Room::rect((4.0, 8.0), (4.0, 8.0), (0.0, 3.0)), Room::rect((4.0, 6.0), (0.0, 4.0), (0.0, 3.0)), Room::rect((6.0, 8.0), (0.0, 4.0), (0.0, 3.0))]);
+        b.links.extend([(2, 0), (2, 3), (1, 3)].map(|(a, b)| Link { a, b, at: Vec2::new(4.0, 4.0), way: Way::Open }));
+        assert_eq!(sealed(&b), Ok(()), "round the end of a wall");
+        assert!(!clear(&b, (2.0, 1.2, 5.0), (2.0, 1.2, 3.0)) && clear(&b, (2.0, 1.2, 5.0), (5.0, 1.2, 5.0)) && clear(&b, (5.0, 1.2, 5.0), (5.0, 1.2, 3.0)) && clear(&b, (5.0, 1.2, 3.0), (2.0, 1.2, 3.0)));
+        // And so in a room cut up to put stairs in it (the floor beside
+        // the flight is open to the floor at its foot and behind its
+        // head, and walled off from the flight itself between them), a
+        // room over it for the flight to come up into.
+        let mut b = Building::lone(Vec3::new(5.0, 0.0, 0.0), Vec2::X, Vec2::Y, Vec3::new(10.0, 3.0, 8.0), look());
+        b.links.clear();
+        b.add_room(&Spot { room: 0, at: Vec2::new(5.0, 4.0), y: 3.0, on: On::Roof }, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+        let flight = b.flight_at(0, Vec2::new(1.0, 4.0), Vec2::Y, None).unwrap();
+        b.add_stairs(0, &flight).unwrap();
+        assert_eq!(sealed(&b), Ok(()), "stairs");
+    }
+
+    #[test]
+    fn a_room_put_up_where_another_is_makes_one_room_with_it() {
+        // Along the hut's side and 2 m into it: the two make a rectangle
+        // between them, and the hut is that, the bigger; its door's still
+        // its door, and a window in the wall that's gone is gone with it.
+        let mut b = hut();
+        let side = b.spot(Vec3::new(6.0, 1.5, 2.5), Vec3::X).unwrap();
+        b.add_opening(0, OUTSIDE, side.at, Way::Window { w: WINDOW.0, sill: WINDOW.1, head: WINDOW.2, glass: true }).unwrap();
+        assert_eq!(b.add_lot(&lot(4.0, 0.0, 6.0, 5.0)), Ok(0));
+        assert_eq!((b.rooms.len(), b.links.len()), (1, 1), "{:?}", b.links);
+        assert_eq!(b.rooms[0].outline, Room::rect((0.0, 10.0), (0.0, 5.0), (0.0, 3.0)).outline);
+        assert!(clear(&b, (3.0, 1.2, -2.0), (3.0, 1.2, 2.0)) && clear(&b, (1.0, 1.2, 2.5), (9.0, 1.2, 2.5)) && !clear(&b, (9.0, 1.2, 2.5), (12.0, 1.2, 2.5)));
+        // All of it where there's a room already: nothing to put up.
+        assert!(b.add_lot(&lot(1.0, 1.0, 3.0, 3.0)).is_err() && b.rooms.len() == 1);
+        // Over the hut's far corner, and out past it both ways: put up
+        // round the hut, in two rooms, each open to the hut and to the
+        // other, with nothing left standing in the corner where the three
+        // meet (a way straight through it); and nothing to see out
+        // through anywhere.
+        let mut b = hut();
+        b.links.clear();
+        let first = b.add_lot(&lot(4.0, 3.0, 5.0, 5.0)).unwrap();
+        assert_eq!((first, b.rooms.len()), (1, 3));
+        assert!(b.open(0, 1) && b.open(0, 2) && b.open(1, 2), "{:?}", b.links);
+        let floor: f32 = b.rooms.iter().map(|r| area(&r.outline)).sum();
+        assert!((floor - (30.0 + 25.0 - 4.0)).abs() < 0.01, "{floor} m2 of floor");
+        assert!(clear(&b, (5.6, 1.2, 4.6), (6.4, 1.2, 5.4)) && clear(&b, (3.0, 1.2, 2.5), (8.0, 1.2, 6.0)) && clear(&b, (8.0, 1.2, 4.0), (5.0, 1.2, 7.0)), "a post in the corner");
+        assert!(!clear(&b, (5.0, 1.2, 7.0), (5.0, 1.2, 9.0)) && !clear(&b, (8.0, 1.2, 4.0), (10.0, 1.2, 4.0)));
+        assert_eq!(sealed(&b), Ok(()));
+        // (As high as the room it's one with, whatever it was to be.)
+        let mut b = hut();
+        b.add_lot(&Lot { y: (0.0, 4.5), ..lot(5.0, 1.0, 4.0, 3.0) }).unwrap();
+        assert!(b.rooms[1].y == (0.0, 3.0) && b.open(0, 1));
+        // Over the hut's front door: the way in is by a door straight
+        // across the new part from where the old one was.
+        let mut b = hut();
+        b.add_lot(&lot(2.0, -3.0, 2.0, 4.0)).unwrap();
+        assert!(b.links.iter().any(|l| (l.a, l.b) == (1, OUTSIDE) && matches!(l.way, Way::Door { .. }) && l.at.distance(Vec2::new(3.0, -3.0)) < 0.01), "{:?}", b.links);
+        assert!(clear(&b, (3.0, 1.2, -5.0), (3.0, 1.2, 2.0)));
+        // A room on the hut's roof is none of a room put up beside the
+        // hut and over its edge: that one's on the ground, with the hut.
+        let mut b = hut();
+        let roof = b.spot(Vec3::new(2.0, 3.0, 2.0), Vec3::Y).unwrap();
+        let upper = b.add_room(&roof, Vec3::new(4.0, 2.8, 4.0)).unwrap();
+        // (The hut's door is still the hut's, under the room on its roof.)
+        assert!(b.links.len() == 1 && b.links[0].a == 0 && clear(&b, (3.0, 1.2, -2.0), (3.0, 1.2, 2.0)) && !clear(&b, (3.0, 4.2, -2.0), (3.0, 4.2, 2.0)), "{:?}", b.links);
+        let new = b.add_lot(&lot(5.0, 1.0, 4.0, 3.0)).unwrap();
+        assert!(b.open(0, new) && !b.open(upper, new) && b.rooms[upper as usize].outline == hut().rooms[0].outline);
+        // What's left of it that's too thin to be floor is left out.
+        let mut b = hut();
+        assert!(b.add_lot(&lot(5.0, 1.0, 1.4, 3.0)).is_err() && b.rooms.len() == 1);
+    }
+
+    #[test]
+    fn rooms_put_up_and_opened_at_random_leave_nothing_to_see_out_through() {
+        // Rooms put up about the hut and over it and each other (on the
+        // grid of half metres, and off it), walls between them taken down
+        // and doorways put in them: from inside, there's never a way to
+        // see out between two walls, nor the back of one.
+        let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        for round in 0..36 {
+            let mut rng = Rng::new(100 + round);
+            let mut b = hut();
+            b.links.clear();
+            let mut done: Vec<String> = Vec::new();
+            for _ in 0..7 {
+                let snap = |v: f32| if round % 3 != 0 { (v * 2.0).round() * 0.5 } else { v };
+                if rng.chance(0.75) {
+                    let (x, z) = (snap(-5.0 + 14.0 * unit(&mut rng)), snap(-5.0 + 13.0 * unit(&mut rng)));
+                    let (wide, deep) = (snap(1.5 + 5.0 * unit(&mut rng)), snap(1.5 + 5.0 * unit(&mut rng)));
+                    done.push(format!("a room at {x}, {z}, {wide} by {deep}: {:?}", b.add_lot(&lot(x, z, wide, deep))));
+                } else {
+                    let r = rng.below(b.rooms.len());
+                    let (a, dir, _, len) = b.side(r, rng.below(b.rooms[r].outline.len()));
+                    let at = a + dir * (len * unit(&mut rng));
+                    let to = (0..b.rooms[r].outline.len()).map(|k| b.beyond(r, k, (at - b.side(r, k).0).dot(b.side(r, k).1), 1.0)).find(|to| *to != OUTSIDE && b.rooms[*to as usize].holds(at, 0.01));
+                    if let Some(to) = to {
+                        let opened = if rng.chance(0.6) { b.open_wall(r as u32, to, at) } else { b.add_opening(r as u32, to, at, Way::Door { w: DOOR.0, h: DOOR.1 }) };
+                        done.push(format!("{r} opened to {to} at {at}: {opened:?}"));
+                    }
+                }
+                assert_eq!(sealed(&b), Ok(()), "round {round}, after {done:#?}");
+                // (And no two rooms in the same place.)
+                for (i, p) in b.rooms.iter().enumerate() {
+                    assert!(!b.rooms[i + 1..].iter().any(|q| area(&common(&p.outline, &q.outline)) > 0.05), "round {round}: rooms overlap after {done:#?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outside_walls_are_taken_down_one_after_another_and_put_back() {
+        // The hut's back wall taken down, and then its side wall: both
+        // are down. (The second used to be taken for the first, and
+        // pointing at it put the first back up.)
+        let mut b = hut();
+        let (back, side, other) = (Vec2::new(4.5, 5.0), Vec2::new(6.0, 2.0), Vec2::new(0.0, 2.0));
+        let (through_back, through_side) = (|b: &Building| clear(b, (4.5, 1.5, 3.0), (4.5, 1.5, 8.0)), |b: &Building| clear(b, (3.0, 1.5, 2.0), (9.0, 1.5, 2.0)));
+        b.open_wall(0, OUTSIDE, back).unwrap();
+        assert!(through_back(&b) && !through_side(&b));
+        assert!(b.opening_at(0, OUTSIDE, side).is_none() && b.opening_at(0, OUTSIDE, other).is_none(), "the back wall's taken for another");
+        assert!(b.opening_at(0, OUTSIDE, Vec2::new(0.4, 4.7)).is_some());
+        b.open_wall(0, OUTSIDE, side).unwrap();
+        assert!(through_back(&b) && through_side(&b) && b.open_wall(0, OUTSIDE, side + Vec2::Y).is_err());
+        // (From top to bottom, and all along but for the corners.)
+        assert!(clear(&b, (5.0, 2.6, 0.5), (8.0, 2.6, 0.5)) && clear(&b, (5.0, 0.2, 4.5), (8.0, 0.2, 4.5)) && !clear(&b, (5.9, 1.5, 4.0), (5.9, 1.5, 6.0)));
+        // A window put in the wall across from the one that's down leaves
+        // that one down; and so does one filled in.
+        b.add_opening(0, OUTSIDE, other, Way::Window { w: WINDOW.0, sill: WINDOW.1, head: WINDOW.2, glass: false }).unwrap();
+        assert!(through_back(&b) && through_side(&b) && clear(&b, (3.0, 1.5, 2.0), (-3.0, 1.5, 2.0)));
+        assert!(b.fill(0, OUTSIDE, other) && through_back(&b) && through_side(&b) && !clear(&b, (3.0, 1.5, 2.0), (-3.0, 1.5, 2.0)));
+        // Each is put back on its own: filled in as an opening is, or
+        // walled up from inside ([`Building::open_to`] finds it by the
+        // floor beside it).
+        assert_eq!((b.open_to(0, Vec2::new(5.6, 3.0), 0.0, 0.6), b.open_to(0, Vec2::new(0.4, 3.0), 0.0, 0.6), b.open_to(0, Vec2::new(3.0, 2.5), 0.0, 0.6)), (Some(OUTSIDE), None, None));
+        assert!(b.close_wall(0, OUTSIDE, Vec2::new(5.6, 3.0)) && through_back(&b) && !through_side(&b));
+        assert!(!b.close_wall(0, OUTSIDE, Vec2::new(5.6, 3.0)));
+        assert!(b.fill(0, OUTSIDE, Vec2::new(1.0, 5.0)) && !through_back(&b) && b.links.len() == 1, "{:?}", b.links);
+        // A wall with a room against part of it: the stretch of it to
+        // either side of that room comes down on its own.
+        let mut b = hut();
+        b.add_lot(&lot(6.0, 1.5, 3.0, 2.0)).unwrap();
+        b.open_wall(0, OUTSIDE, Vec2::new(6.0, 0.6)).unwrap();
+        assert!(clear(&b, (5.0, 1.5, 0.8), (8.0, 1.5, 0.8)) && !clear(&b, (5.0, 1.5, 4.3), (8.0, 1.5, 4.3)) && !clear(&b, (5.0, 1.5, 2.5), (7.0, 1.5, 2.5)));
+        assert!(b.opening_at(0, OUTSIDE, Vec2::new(6.0, 4.5)).is_none() && b.opening_at(0, OUTSIDE, Vec2::new(6.0, 1.0)).is_some());
+        b.open_wall(0, OUTSIDE, Vec2::new(6.0, 4.4)).unwrap();
+        assert!(clear(&b, (5.0, 1.5, 0.8), (8.0, 1.5, 0.8)) && clear(&b, (5.0, 1.5, 4.3), (8.0, 1.5, 4.3)));
     }
 
     #[test]
@@ -2628,9 +3207,13 @@ mod tests {
         let porch = fronted.add_room(&front, Vec3::new(4.0, 3.0, 4.0)).unwrap();
         assert!(fronted.links.iter().any(|l| (l.a, l.b) == (porch, OUTSIDE) && matches!(l.way, Way::Door { .. }) && l.at.distance(Vec2::new(3.0, -4.0)) < 0.01), "{:?}", fronted.links);
         assert!(clear(&fronted, (3.0, 1.2, -6.0), (3.0, 1.2, -2.0)) && clear(&fronted, (1.75, 1.2, -2.0), (1.75, 1.2, 2.0)), "no way in");
-        assert!(!fronted.in_the_way(&[Vec3::new(7.0, 0.0, 0.0), Vec3::new(9.0, 0.0, 0.0), Vec3::new(9.0, 0.0, 3.0), Vec3::new(7.0, 0.0, 3.0)], (0.0, 3.0)));
-        assert!(fronted.in_the_way(&[Vec3::new(5.0, 0.0, 3.0), Vec3::new(5.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 3.0)], (1.0, 4.0)));
-        assert!(!fronted.in_the_way(&[Vec3::new(5.0, 0.0, 3.0), Vec3::new(5.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 3.0)], (3.0, 6.0)));
+        // (A room begun beside it is none of its own; one begun where it
+        // has a room is, on that room's floor and as high; over its roof,
+        // none of its own.)
+        assert!(fronted.lot_over(&[Vec3::new(7.0, 0.0, 0.0), Vec3::new(9.0, 0.0, 0.0), Vec3::new(9.0, 0.0, 3.0), Vec3::new(7.0, 0.0, 3.0)], (0.0, 3.0)).is_none());
+        let over = fronted.lot_over(&[Vec3::new(5.0, 0.0, 3.0), Vec3::new(5.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 3.0)], (1.0, 4.5)).expect("in the way");
+        assert!(over.y == (0.0, 3.0) && signed_area(&over.outline) > 11.9, "{over:?}");
+        assert!(fronted.lot_over(&[Vec3::new(5.0, 0.0, 3.0), Vec3::new(5.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 6.0), Vec3::new(9.0, 0.0, 3.0)], (3.0, 6.0)).is_none());
         // Taken away again, the first is as it was: an outside wall behind.
         b.remove_room(upper);
         b.remove_room(new);
@@ -2724,7 +3307,7 @@ mod tests {
         assert!(!b.fill(0, new, Vec2::new(2.5, 2.8)));
         b.open_wall(0, new, Vec2::new(2.5, 2.5)).unwrap();
         assert!(across(&b) && clear(&b, (1.0, 2.5, 4.2), (5.0, 2.5, 4.2)) && b.open_wall(0, new, Vec2::new(2.5, 2.5)).is_err());
-        assert!(b.close_wall(0, new) && !across(&b));
+        assert!(b.close_wall(0, new, Vec2::new(2.5, 2.5)) && !across(&b));
         // A window in the back wall: glass in it, and through that, the
         // outside; none beside it. Filled in, a wall again.
         let room = b.spot(Vec3::new(4.5, 1.5, 4.7), Vec3::NEG_Z).unwrap();
