@@ -6,7 +6,10 @@
 //! and spawns it at once. Creatures come as enemies or allies, and
 //! walkers, flies and ghosts with a weapon if one is picked (ghosts carry
 //! energy balls otherwise). While the menu is open
-//! a wireframe shows where; right click while playing spawns another of the
+//! a wireframe shows where; a click on the world leaves the menu open beside
+//! it, the wireframe still showing, and gives the mouse back to looking
+//! round (Q brings it back to the menu). Right click while aiming (so, or
+//! with the menu shut) spawns another of the
 //! thing picked, and holding it keeps spawning, four a second (unless
 //! the javelin or energy balls are in hand: right click rides the one and
 //! calls back the other). Vehicles appear on the ground, facing the way
@@ -840,7 +843,7 @@ fn keys(
         KeyCode::Digit8,
         KeyCode::Digit9,
     ];
-    if game.spawn_menu {
+    if game.in_spawn_menu() {
         for (key, kind) in digits.into_iter().zip(settings.shown()) {
             if keys.just_pressed(key) {
                 settings.pick(kind);
@@ -849,8 +852,7 @@ fn keys(
         }
     }
     // (Driving a creature, right click is its special move.)
-    let held = !game.spawn_menu
-        && mouse.pressed(MouseButton::Right)
+    let held = mouse.pressed(MouseButton::Right)
         && game.aiming()
         && !player_settings.weapon.uses_right_click()
         && possession.creature.is_none();

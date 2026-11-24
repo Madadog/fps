@@ -117,7 +117,8 @@
 //!   damping, push_out, reach, reuse, swept, ccd_steps, linear_damping,
 //!   angular_damping, readout; 1 or 0 for those on or off, e.g.
 //!   rapier=sleep:0,iterations:8)
-//! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open),
+//! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open,
+//!   aside = open beside the world, as after a click on it: the mouse aims),
 //!   tab (a page of the menu by the start of its name: world, player,
 //!   mobility, weapons, creatures, vehicles, physics, camera, sky, effects,
 //!   controls; settings is player; all: a page every 20 frames from frame
@@ -1211,7 +1212,8 @@ fn apply_preset(
     }
     game.models = shot.get("models") != Some("0");
     player.third_person = shot.get("third") == Some("1");
-    game.spawn_menu = shot.get("spawnmenu") == Some("1");
+    game.spawn_menu = matches!(shot.get("spawnmenu"), Some("1" | "aside"));
+    game.spawn_aside = shot.get("spawnmenu") == Some("aside");
     player.mode = match shot.get("mode") {
         Some("fly") => MoveMode::Fly,
         Some("noclip") => MoveMode::Noclip,

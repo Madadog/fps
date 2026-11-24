@@ -1008,7 +1008,7 @@ fn tools(
         settings.request = None;
     }
     let brush = match settings.chosen {
-        Spawnable::Brush(brush) if game.aiming() && !game.spawn_menu && !player_settings.weapon.uses_right_click() && possession.creature.is_none() => Some(brush),
+        Spawnable::Brush(brush) if game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none() => Some(brush),
         _ => None,
     };
     let held = brush.filter(|_| mouse.pressed(MouseButton::Right));

@@ -304,13 +304,12 @@ fn left_hand(
     }
 }
 
-/// Right click with `tool` picked works it just now: playing (the mouse
-/// for aiming), the menu shut, nothing in hand that uses right click, and
-/// not driving a creature.
+/// Right click with `tool` picked works it just now: playing, the mouse
+/// for aiming (the menu shut, or open beside the world), nothing in hand
+/// that uses right click, and not driving a creature.
 fn using(tool: Spawnable, (spawn, game, settings, possession): (&SpawnSettings, &GameState, &PlayerSettings, &Possession)) -> bool {
     spawn.chosen == tool
         && game.aiming()
-        && !game.spawn_menu
         && !settings.weapon.uses_right_click()
         && possession.creature.is_none()
 }

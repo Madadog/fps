@@ -129,6 +129,7 @@ fn main() {
                 rooms::detail.after(PlayerSet),
             ),
         )
+        .add_systems(PreUpdate, click_aside.after(bevy::input::InputSystems))
         .add_systems(EguiPrimaryContextPass, ui::ui)
         .add_plugins(debug::DebugPlugin)
         .run();
@@ -687,8 +688,12 @@ pub struct GameState {
     pub show_path: bool,
     pub show_trail: bool,
     pub show_help: bool,
-    /// The spawn menu is open: the game goes on, but the mouse is for the menu.
+    /// The spawn menu is open: the game goes on, but the mouse is for the
+    /// menu; or, once the world's clicked on, left open beside it, what it
+    /// spawns still shown where it would go (`spawn_aside`), while the mouse
+    /// looks round and aims (Q brings it back to the menu).
     pub spawn_menu: bool,
+    pub spawn_aside: bool,
     /// 3D models instead of sprites for the enemies and the gun.
     pub models: bool,
     /// The simulation's paused (K): everything but the player stands still
@@ -714,6 +719,7 @@ impl Default for GameState {
             show_trail: false,
             show_help: true,
             spawn_menu: false,
+            spawn_aside: false,
             models: true,
             frozen: false,
             elapsed: 0.0,
@@ -733,7 +739,12 @@ impl GameState {
 
     /// The mouse looks around and shoots (not busy with the spawn menu).
     pub fn aiming(&self) -> bool {
-        self.playing() && !self.spawn_menu
+        self.playing() && (!self.spawn_menu || self.spawn_aside)
+    }
+
+    /// The spawn menu has the mouse (it's open, and not left aside).
+    pub fn in_spawn_menu(&self) -> bool {
+        self.spawn_menu && !self.spawn_aside
     }
 
     /// The world moves on (playing, and the simulation isn't paused).
@@ -1516,7 +1527,7 @@ fn global_keys(
         if game.win_dialog {
             game.win_dialog = false;
         } else if game.spawn_menu && !game.menu_open {
-            game.spawn_menu = false;
+            (game.spawn_menu, game.spawn_aside) = (false, false);
         } else {
             game.menu_open = !game.menu_open;
         }
@@ -1537,8 +1548,11 @@ fn global_keys(
     if keys.just_pressed(KeyCode::F1) {
         game.show_help = !game.show_help;
     }
+    // (Shut, it opens; open beside the world, the mouse goes back to it;
+    // with the mouse, it shuts.)
     if keys.just_pressed(KeyCode::KeyQ) {
-        game.spawn_menu = !game.spawn_menu;
+        game.spawn_menu = !game.in_spawn_menu();
+        game.spawn_aside = false;
     }
     if keys.just_pressed(KeyCode::KeyM) {
         game.models = !game.models;
@@ -1667,6 +1681,31 @@ fn sync_cursor(
     }
 }
 
+/// A click on the world (any button, on none of egui's windows) while the
+/// spawn menu has the mouse leaves the menu open beside it and gives the
+/// world the mouse ([`GameState::spawn_aside`]); the click itself goes no
+/// further (it neither shoots nor spawns), nor does what was being typed
+/// in the menu. Not in a scripted run (no pointer there to be on a window).
+fn click_aside(
+    mut game: ResMut<GameState>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut contexts: bevy_egui::EguiContexts,
+    scripted: Option<Res<debug::Scripted>>,
+) {
+    if scripted.is_some() || !game.playing() || !game.in_spawn_menu() || mouse.get_just_pressed().next().is_none() {
+        return;
+    }
+    let Ok(ctx) = contexts.ctx_mut() else { return };
+    if ui::over_a_window(ctx) {
+        return;
+    }
+    ctx.memory_mut(|m| m.stop_text_input());
+    game.spawn_aside = true;
+    for button in mouse.get_just_pressed().copied().collect::<Vec<_>>() {
+        mouse.reset(button);
+    }
+}
+
 fn pause_on_focus_loss(mut focus: MessageReader<WindowFocused>, mut game: ResMut<GameState>) {
     for event in focus.read() {
         if !event.focused && game.playing() {
@@ -1745,5 +1784,41 @@ fn update_fog(
             f.color = sky;
             f.falloff = FogFalloff::Linear { start: start + outside, end: end + outside * 2.5 };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn q_opens_the_spawn_menu_brings_the_mouse_back_to_it_and_shuts_it() {
+        let mut w = World::new();
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(MazeSettings::default());
+        w.init_resource::<ButtonInput<KeyCode>>();
+        // (The spawn menu open, and whether it's aside, after `key`.)
+        let press = |w: &mut World, key: KeyCode| {
+            w.resource_mut::<ButtonInput<KeyCode>>().press(key);
+            w.run_system_once(global_keys).unwrap();
+            w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+            let game = w.resource::<GameState>();
+            (game.spawn_menu, game.spawn_aside)
+        };
+        assert_eq!(press(&mut w, KeyCode::KeyQ), (true, false));
+        assert!(!w.resource::<GameState>().aiming());
+        assert_eq!(press(&mut w, KeyCode::KeyQ), (false, false));
+        assert_eq!(press(&mut w, KeyCode::KeyQ), (true, false));
+        // Left aside (the world clicked on): the mouse aims; Q brings it
+        // back to the menu, Q again shuts it; Esc shuts it from aside.
+        w.resource_mut::<GameState>().spawn_aside = true;
+        assert!(w.resource::<GameState>().aiming());
+        assert_eq!(press(&mut w, KeyCode::KeyQ), (true, false));
+        assert_eq!(press(&mut w, KeyCode::KeyQ), (false, false));
+        assert_eq!(press(&mut w, KeyCode::KeyQ), (true, false));
+        w.resource_mut::<GameState>().spawn_aside = true;
+        assert_eq!(press(&mut w, KeyCode::Escape), (false, false));
+        assert!(!w.resource::<GameState>().menu_open);
     }
 }

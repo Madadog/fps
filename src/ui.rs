@@ -98,11 +98,14 @@ pub fn ui(
     }
     if game.spawn_menu && game.playing() {
         spawn_menu(ctx, &mut spawn, &mut game, &pictures);
-    } else if game.playing()
-        && let Some((note, left)) = spawn.readout.as_ref().map(|size| (size, 1.0)).or(spawn.note.as_ref().map(|(note, left)| (note, *left)))
+    }
+    let note = spawn.note.as_ref().filter(|_| !game.spawn_menu).map(|(note, left)| (note, *left));
+    if game.aiming()
+        && let Some((note, left)) = spawn.readout.as_ref().map(|size| (size, 1.0)).or(note)
     {
-        // (With the menu shut: how big what's being dragged out is; or
-        // what spawning or Z just did. Under the crosshair.)
+        // (The mouse aiming, with the menu shut or aside: how big what's
+        // being dragged out is; or, with it shut, what spawning or Z just
+        // did (the menu shows that). Under the crosshair.)
         egui::Area::new(egui::Id::new("spawn_note"))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 60.0])
             .interactable(false)
@@ -592,13 +595,19 @@ fn picture_button(ui: &mut egui::Ui, size: egui::Vec2, picture: Option<&(egui::T
 /// picks; a double click (or a number key) picks and spawns at once.
 fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, pictures: &Pictures) {
     // Always as wide: everything in it fits (wrapped, or cut short), and
-    // it's kept from growing for good should anything run over.
+    // it's kept from growing for good should anything run over. Shut by
+    // the cross in its corner (or its Close button, or Q); left open beside
+    // the world, nothing in it takes the clicks (the mouse is aiming).
     let frame = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
+    let mut open = true;
+    let aside = game.spawn_aside;
     egui::Window::new("Spawn")
         .id(egui::Id::new(SPAWN_MENU))
         .anchor(egui::Align2::RIGHT_CENTER, [-16.0, 0.0])
         .collapsible(false)
         .resizable(false)
+        .open(&mut open)
+        .interactable(!aside)
         .max_width(SPAWN_WIDTH + frame)
         .show(ctx, |ui| {
             ui.set_width(SPAWN_WIDTH);
@@ -700,10 +709,33 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, 
                     game.spawn_menu = false;
                 }
             });
-            let hint = "Click one to pick it and set it up; Spawn (or a double click, or 1-9) puts it where the crosshair \
-                        points. With the menu shut, right click spawns another (hold it to keep on), or uses the tool.";
-            ui.label(egui::RichText::new(hint).small().weak());
+            let hint = if aside {
+                "The mouse is looking round: right click spawns one where the crosshair points (hold it to keep on), or uses \
+                 the tool. Q brings the mouse back to the menu."
+            } else {
+                "Click one to pick it and set it up; Spawn (or a double click, or 1-9) puts it where the crosshair points. \
+                 Click the world to look round with the menu left open, or shut it: right click then spawns another (hold \
+                 it to keep on), or uses the tool."
+            };
+            // (As high either way: the window stays put as it's left aside.)
+            let room = egui::vec2(ui.available_width(), 3.0 * ui.text_style_height(&egui::TextStyle::Small));
+            ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_height(room.y);
+                ui.label(egui::RichText::new(hint).small().weak());
+            });
         });
+    if !open {
+        (game.spawn_menu, game.spawn_aside) = (false, false);
+    }
+}
+
+/// Whether the pointer's over one of egui's windows (or anything else of
+/// its that takes clicks: not the HUD, nor the background egui paints the
+/// whole screen in), or busy with one (dragging a slider out past its
+/// edge): a click there isn't on the world.
+pub fn over_a_window(ctx: &egui::Context) -> bool {
+    let over = ctx.pointer_interact_pos().and_then(|at| ctx.layer_id_at(at)).is_some_and(|layer| layer.order != egui::Order::Background);
+    over || ctx.egui_is_using_pointer()
 }
 
 /// The spawn menu's window (its id), its width, the rows of buttons it
@@ -2810,6 +2842,44 @@ mod tests {
         drop(show);
         assert_eq!(s.recent[..3], [Spawnable::Possess, Spawnable::Creature(Species::Fly), Spawnable::Creature(Species::Walker)]);
         assert!(s.chosen == Spawnable::Creature(Species::Walker) && s.request == Some(s.chosen));
+    }
+
+    #[test]
+    fn the_spawn_menu_shuts_by_its_cross_and_is_left_aside_by_a_click_on_the_world() {
+        let ctx = context();
+        let mut s = SpawnSettings { page: SpawnPage::Creatures, ..default() };
+        let mut game = GameState { menu_open: false, spawn_menu: true, ..default() };
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
+        pass(&ctx, Vec::new(), &mut show);
+        pass(&ctx, Vec::new(), &mut show);
+        // The pointer over the menu is on a window; away from it, on the
+        // world (where a click leaves the menu aside: `click_aside`).
+        let menu = window(&ctx, SPAWN_MENU);
+        pass(&ctx, vec![egui::Event::PointerMoved(menu.center())], &mut show);
+        assert!(over_a_window(&ctx));
+        pass(&ctx, vec![egui::Event::PointerMoved(egui::pos2(200.0, 450.0))], &mut show);
+        assert!(!over_a_window(&ctx));
+        drop(show);
+        // Aside, it's still shown, but nothing in it takes a click (the
+        // mouse is aiming, and shooting).
+        game.spawn_aside = true;
+        assert!(game.aiming() && !game.in_spawn_menu());
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
+        pass(&ctx, Vec::new(), &mut show);
+        let walker = find(&ctx, "1 Walker").expect("no walker button");
+        click(&ctx, walker, 2, &mut show);
+        assert!(!over_a_window(&ctx) && window(&ctx, SPAWN_MENU) == menu, "{:?} was {menu:?}", window(&ctx, SPAWN_MENU));
+        drop(show);
+        assert!(s.chosen != Spawnable::Creature(Species::Walker) && s.request.is_none(), "{:?}", s.chosen);
+        // The mouse back to it (Q), the cross in its corner shuts it.
+        game.spawn_aside = false;
+        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
+        pass(&ctx, Vec::new(), &mut show);
+        let cross = find(&ctx, "Close window").expect("no cross");
+        assert!(menu.contains(cross) && cross.x > menu.center().x && cross.y < menu.top() + 40.0, "{cross:?} in {menu:?}");
+        click(&ctx, cross, 1, &mut show);
+        drop(show);
+        assert!(!game.spawn_menu && !game.spawn_aside);
     }
 
     /// The window `id`, as last shown.
