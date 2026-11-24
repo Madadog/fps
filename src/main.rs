@@ -1432,6 +1432,13 @@ pub(crate) fn regenerate(
         standing = rooms::stand(w, &mut collision, &mut commands, &mut meshes, &mut images, &assets);
     }
     commands.insert_resource(standing);
+    // (What's drawn over the ground, found as its surfaces are: see
+    // `effects::Decals`.)
+    let decals = match &mut level {
+        Level::Procedural(w) => std::mem::take(&mut w.decals),
+        Level::Maze { .. } => Vec::new(),
+    };
+    commands.insert_resource(effects::Decals(CollisionWorld::new(decals, cell)));
     commands.insert_resource(collision);
 
     let current = CurrentWorld {

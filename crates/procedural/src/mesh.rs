@@ -241,6 +241,9 @@ impl Pane {
 pub struct Builder {
     pub bufs: [MeshBuf; MAT_COUNT],
     pub collision: Vec<[Vec3; 3]>,
+    /// What's drawn just over what's solid ([`Builder::decal`]): see
+    /// [`super::World::decals`].
+    pub decals: Vec<[Vec3; 3]>,
     /// Panes of glass: in neither the meshes nor the collision.
     pub panes: Vec<Pane>,
     /// The ways about the buildings that can be gone into
@@ -374,6 +377,19 @@ impl Builder {
 
     pub fn poly(&mut self, mat: Mat, pts: &[Vec3], want: Vec3, color: LinearRgba, uv: Uv, solid: bool) {
         self.poly_colors(mat, pts, want, &[color], uv, solid);
+    }
+
+    /// A flat polygon drawn just over what's solid there (paving, a road's
+    /// asphalt, its markings), not solid itself: its triangles, as they're
+    /// drawn, kept among [`Builder::decals`] (but for those with no area:
+    /// nothing's laid on them).
+    pub fn decal(&mut self, mat: Mat, pts: &[Vec3], want: Vec3, color: LinearRgba) {
+        let from = self.bufs[mat as usize].indices.len();
+        self.poly(mat, pts, want, color, Uv::World, false);
+        let buf = &self.bufs[mat as usize];
+        let corner = |i: u32| Vec3::from_array(buf.positions[i as usize]);
+        let tris = buf.indices[from..].as_chunks::<3>().0.iter().map(|t| t.map(corner));
+        self.decals.extend(tris.filter(|[a, b, c]| (*b - *a).cross(*c - *a).length_squared() > 1e-10));
     }
 
     /// Collision only.

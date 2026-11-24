@@ -10,7 +10,9 @@
 //!
 //! A change is a change for everything at once. What walks and what's
 //! aimed go by the collision world, which has its triangles put in, moved
-//! and taken out as they change. What's drawn of the world is a mesh for
+//! and taken out as they change; so does what's drawn just over the ground
+//! for holes to be laid over ([`crate::effects::Decals`]: a city's roads).
+//! What's drawn of the world is a mesh for
 //! each thing it's made of (in parts by where they are, if that's not too
 //! many parts: [`surfaces`]): what's reshaped is first taken out of them
 //! into small ones, by squares, and only those are sent to be drawn again
@@ -127,7 +129,8 @@ struct Piece {
 }
 
 /// A stroke of a brush (or a cut), and what it changed as it was before:
-/// the drawn squares, the solid triangles (and which it put in), the ways'
+/// the drawn squares, the solid triangles (and which it put in), likewise
+/// what's drawn over the ground ([`crate::effects::Decals`]), the ways'
 /// heights. For a brush that levels, the height it levels to. And the
 /// stretch across it changed anything in.
 #[derive(Default)]
@@ -138,13 +141,15 @@ struct Stroke {
     tiles: HashMap<(IVec2, Entity), MeshBuf>,
     solid: HashMap<u32, [Vec3; 3]>,
     added: Vec<u32>,
+    decals: HashMap<u32, [Vec3; 3]>,
+    decals_added: Vec<u32>,
     nodes: HashMap<u32, f32>,
     vias: HashMap<(u32, u32), f32>,
 }
 
 impl Stroke {
     fn idle(&self) -> bool {
-        self.solid.is_empty() && self.added.is_empty() && self.tiles.is_empty()
+        self.solid.is_empty() && self.added.is_empty() && self.tiles.is_empty() && self.decals.is_empty()
     }
 }
 
@@ -263,11 +268,13 @@ impl Edits {
 pub(crate) type Surfaces<'w, 's> =
     Query<'w, 's, (Entity, &'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>, Option<&'static Lightmap>, &'static Surface)>;
 
-/// What the tools draw with.
+/// What the tools draw with; and what's drawn just over the ground, as
+/// holes find it ([`crate::effects::Decals`]), reshaped with it.
 struct Draw<'a, 'w, 's, 'qw, 'qs> {
     commands: &'a mut Commands<'w, 's>,
     meshes: &'a mut Assets<Mesh>,
     surfaces: &'a Surfaces<'qw, 'qs>,
+    decals: &'a mut CollisionWorld,
 }
 
 /// Where a piece of the world would go, put up now as the options say:
@@ -537,6 +544,22 @@ fn resolid(edits: &mut Edits, stroke: &mut Stroke, world: &mut CollisionWorld, i
     }
 }
 
+/// As [`resolid`], for triangle `i` of what's drawn over the ground
+/// (`decals`).
+fn redecal(stroke: &mut Stroke, decals: &mut CollisionWorld, i: u32, parts: &[[Vec3; 3]]) {
+    stroke.decals.entry(i).or_insert(decals.tri(i));
+    match parts.split_first() {
+        None => decals.remove_triangle(i),
+        Some((first, rest)) => {
+            decals.set_triangle(i, *first);
+            if !rest.is_empty() {
+                let from = decals.add_triangles(rest, SHAPED);
+                stroke.decals_added.extend(from..from + rest.len() as u32);
+            }
+        }
+    }
+}
+
 /// Where a point across is, to the millimetre: for looking up what's known
 /// of the ground there.
 fn spot(p: Vec2) -> [i32; 2] {
@@ -561,18 +584,25 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     }
     const FAR: f32 = 1.0e7;
     let (lo, hi) = (Vec3::new(over.0.x, -FAR, over.0.y), Vec3::new(over.1.x, FAR, over.1.y));
-    // (Each solid triangle's pieces, one after another in one list.)
-    let mut solid: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
-    let (mut coarse, mut pieces) = (Vec::new(), Vec::new());
-    for i in solid_about(world, lo, hi) {
-        let first = pieces.len();
-        coarse.clear();
-        reshape::split(world.tri(i), dab, &mut coarse);
-        for t in &coarse {
-            reshape::dice(*t, dab, &mut pieces);
+    // (Each solid triangle's pieces, one after another in one list; and
+    // the same of what's drawn over the ground.)
+    let mut coarse = Vec::new();
+    let mut cut_up = |world: &mut CollisionWorld, pieces: &mut Vec<[Vec3; 3]>| {
+        let mut each: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+        for i in solid_about(world, lo, hi) {
+            let first = pieces.len();
+            coarse.clear();
+            reshape::split(world.tri(i), dab, &mut coarse);
+            for t in &coarse {
+                reshape::dice(*t, dab, pieces);
+            }
+            each.push((i, first..pieces.len()));
         }
-        solid.push((i, first..pieces.len()));
-    }
+        each
+    };
+    let (mut pieces, mut laid_pieces) = (Vec::new(), Vec::new());
+    let solid = cut_up(world, &mut pieces);
+    let laid = cut_up(draw.decals, &mut laid_pieces);
     // A brush that goes by the ground finds how high it is under every
     // corner it may move (before anything has): the same for corners one
     // over another, so they move together.
@@ -581,7 +611,7 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
         let reach = dab.radius * dab.radius;
         let tiles = &edits.tiles;
         let drawn = drawn.iter().flat_map(|(key, ..)| tiles[key].buf.positions.iter().map(|p| Vec2::new(p[0], p[2])));
-        let corners = drawn.chain(pieces.iter().flatten().map(|p| p.xz()));
+        let corners = drawn.chain(pieces.iter().chain(&laid_pieces).flatten().map(|p| p.xz()));
         for p in corners.filter(|p| p.distance_squared(dab.centre) < reach) {
             heights.entry(spot(p)).or_insert_with(|| ground_at(world, p, level, dab.radius));
         }
@@ -622,6 +652,16 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
             }
             resolid(edits, stroke, world, i, parts);
             any = true;
+        }
+    }
+    for (i, parts) in laid {
+        let parts = &mut laid_pieces[parts];
+        let mut changed = parts.len() > 1;
+        for t in parts.iter_mut() {
+            changed |= reshape::lift_triangle(t, by);
+        }
+        if changed {
+            redecal(stroke, draw.decals, i, parts);
         }
     }
     // (Out to the last of its lattice's points, a step past its rim at
@@ -692,13 +732,22 @@ fn cut(edits: &mut Edits, stroke: &mut Stroke, ball: &Cut, world: &mut Collision
     }
     redraw(edits, draw);
     let (mut parts, mut any) = (Vec::new(), false);
-    for i in solid_about(world, ball.centre - Vec3::splat(ball.radius), ball.centre + Vec3::splat(ball.radius)) {
+    let (lo, hi) = (ball.centre - Vec3::splat(ball.radius), ball.centre + Vec3::splat(ball.radius));
+    for i in solid_about(world, lo, hi) {
         parts.clear();
         reshape::split(world.tri(i), ball, &mut parts);
         if parts.iter().any(|t| ball.takes(t)) {
             parts.retain(|t| !ball.takes(t));
             resolid(edits, stroke, world, i, &parts);
             any = true;
+        }
+    }
+    for i in solid_about(draw.decals, lo, hi) {
+        parts.clear();
+        reshape::split(draw.decals.tri(i), ball, &mut parts);
+        if parts.iter().any(|t| ball.takes(t)) {
+            parts.retain(|t| !ball.takes(t));
+            redecal(stroke, draw.decals, i, &parts);
         }
     }
     world.break_near(ball.centre, ball.radius, 1.5);
@@ -732,6 +781,14 @@ fn unstroke(edits: &mut Edits, stroke: Stroke, world: &mut CollisionWorld, curre
         if !world.removed(i) {
             edits.unsettle([&world.tri(i)]);
             world.remove_triangle(i);
+        }
+    }
+    for (i, was) in stroke.decals {
+        draw.decals.set_triangle(i, was);
+    }
+    for i in stroke.decals_added {
+        if !draw.decals.removed(i) {
+            draw.decals.remove_triangle(i);
         }
     }
     if let Level::Procedural(w) = &mut current.level {
@@ -819,7 +876,7 @@ pub(crate) fn work(
     mut world: ResMut<CollisionWorld>,
     current: Option<ResMut<CurrentWorld>>,
     assets: Option<Res<MazeAssets>>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    (mut meshes, mut decals): (ResMut<Assets<Mesh>>, ResMut<crate::effects::Decals>),
     surfaces: Surfaces,
     roots: Query<(), With<Spawned>>,
     mut creatures: Query<&mut crate::enemies::Creature>,
@@ -838,7 +895,7 @@ pub(crate) fn work(
     while let Some(k) = edits.pieces.iter().position(|p| !roots.contains(p.root)) {
         edits.take_down(k, &mut world);
     }
-    let mut draw = Draw { commands: &mut commands, meshes: &mut meshes, surfaces: &surfaces };
+    let mut draw = Draw { commands: &mut commands, meshes: &mut meshes, surfaces: &surfaces, decals: &mut decals.0 };
     for done in std::mem::take(&mut settings.unmade) {
         match done {
             Undo::Erased(plan, was) => {
@@ -1163,8 +1220,14 @@ mod tests {
         site_of(current.level, built.surfaces.into_iter().collect(), built.collision, 5.0, (eye, facing))
     }
 
-    fn site_of(level: Level, drawn: Vec<MeshBuf>, collision: Vec<[Vec3; 3]>, cell: f32, (eye, facing): (Vec3, Vec3)) -> Site {
+    fn site_of(mut level: Level, drawn: Vec<MeshBuf>, collision: Vec<[Vec3; 3]>, cell: f32, (eye, facing): (Vec3, Vec3)) -> Site {
         let mut w = World::new();
+        // (What's drawn over the ground, as the game has it: `regenerate`.)
+        let decals = match &mut level {
+            Level::Procedural(w) => std::mem::take(&mut w.decals),
+            Level::Maze { .. } => Vec::new(),
+        };
+        w.insert_resource(crate::effects::Decals(CollisionWorld::new(decals, cell)));
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_millis(16));
         w.insert_resource(time);
@@ -1254,6 +1317,13 @@ mod tests {
         fn solid(&mut self, x: f32, z: f32) -> Option<f32> {
             let from = Vec3::new(x, 500.0, z);
             self.w.resource_mut::<CollisionWorld>().raycast_static(from, from - Vec3::Y * 1000.0).map(|(t, _)| 500.0 - 1000.0 * t)
+        }
+
+        /// How high what's drawn over the ground at (`x`, `z`) is (a city's
+        /// asphalt...), as holes find it; none: nothing.
+        fn laid(&mut self, x: f32, z: f32) -> Option<f32> {
+            let from = Vec3::new(x, 500.0, z);
+            self.w.resource_mut::<crate::effects::Decals>().0.raycast_static(from, from - Vec3::Y * 1000.0).map(|(t, _)| 500.0 - 1000.0 * t)
         }
 
         /// How high the highest thing drawn at (`x`, `z`) is; none:
@@ -1399,6 +1469,36 @@ mod tests {
             }
             assert!(site.census().3 == 0 && site.w.resource::<SpawnSettings>().history.is_empty());
         }
+    }
+
+    #[test]
+    fn what_is_drawn_over_the_ground_is_reshaped_with_it() {
+        // A city's street (its asphalt, paving or markings a few
+        // centimetres over the ground, laid over by holes): raised under a
+        // brush, it rises with the ground; taken back, it's back; cut, it's
+        // gone where the ground is, and back with it.
+        let mut site = site(&ProcSettings { kind: Kind::City, vehicles: false, ..default() });
+        let at = site.aim();
+        let points: Vec<(f32, f32)> = Site::about(at, 2.5).into_iter().filter(|p| site.laid(p.0, p.1).is_some()).collect();
+        let lift = |site: &mut Site, (x, z): (f32, f32)| site.laid(x, z).zip(site.solid(x, z)).map(|(laid, solid)| laid - solid);
+        let (before, lifts): (Vec<_>, Vec<_>) = points.iter().map(|p| (site.laid(p.0, p.1).unwrap(), lift(&mut site, *p).unwrap())).unzip();
+        assert!(points.len() > 100 && lifts.iter().all(|l| (0.005..0.05).contains(l)), "{} points, {lifts:?}", points.len());
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (5.0, 4.0);
+        site.hold(Spawnable::Brush(Brush::Raise), 31);
+        assert!(site.solid(at.x, at.z).unwrap() > at.y + 1.5);
+        for (k, p) in points.iter().enumerate() {
+            let now = lift(&mut site, *p).expect("laid");
+            assert!((now - lifts[k]).abs() < 2e-3, "at {p:?} {now} over the ground, was {}", lifts[k]);
+        }
+        site.take_back();
+        for (k, p) in points.iter().enumerate() {
+            assert!((site.laid(p.0, p.1).unwrap() - before[k]).abs() < 1e-4, "at {p:?}");
+        }
+        site.w.resource_mut::<SpawnSettings>().brush = 1.0;
+        assert_eq!(site.ask(Spawnable::Cut), None);
+        assert!(site.laid(at.x, at.z).is_none_or(|y| y < at.y - 0.5), "{:?} in the cut", site.laid(at.x, at.z));
+        site.take_back();
+        assert!(points.iter().zip(&before).all(|(p, was)| site.laid(p.0, p.1) == Some(*was)));
     }
 
     #[test]

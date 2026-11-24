@@ -22,7 +22,7 @@ use std::f32::consts::{PI, TAU};
 use bevy_color::LinearRgba;
 use bevy_math::{Vec2, Vec3};
 
-use super::city::{self, Counts, Kind, Lot, OFFICE, Y_MARK, Y_PARK, Y_PAVE, Y_ROAD, pick, strip_decal};
+use super::city::{self, Counts, Kind, Lot, OFFICE, Y_LINE, Y_MARK, Y_PARK, Y_PAVE, Y_ROAD, pick, strip_decal};
 use super::interior::{self, FLATS_GLASS, Finish, Fixture, OFFICE_GLASS, Shell};
 use super::mesh::{Builder, Mat, TreeKind, Uv, Walls, at, ball, cone, flat, ngon, rand, scale, srgb, tree, tube, vary};
 use super::{NavGraph, World, finish, plural};
@@ -480,7 +480,7 @@ fn plaza(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
     let (lo, hi) = PLAZA;
     let (lo, hi) = (lo + Vec2::splat(9.0), hi - Vec2::splat(9.0));
     let pts = [at(lo, Y_PAVE), at(Vec2::new(hi.x, lo.y), Y_PAVE), at(hi, Y_PAVE), at(Vec2::new(lo.x, hi.y), Y_PAVE)];
-    b.poly(Mat::Stone, &pts, Vec3::Y, srgb(0.78, 0.74, 0.68), Uv::World, false);
+    b.decal(Mat::Stone, &pts, Vec3::Y, srgb(0.78, 0.74, 0.68));
     taken.add(&[lo, hi]);
     let c = (lo + hi) * 0.5;
     let stone = srgb(0.82, 0.8, 0.76);
@@ -645,7 +645,7 @@ fn cathedral(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Cou
 /// The market square: paving, stalls under striped awnings, a well.
 fn market(b: &mut Builder, rng: &mut Rng, taken: &mut Taken) {
     let (lo, hi) = (Vec2::new(162.0, 306.0), Vec2::new(240.0, 374.0));
-    b.poly(Mat::Stone, &[at(lo, Y_PAVE), at(Vec2::new(hi.x, lo.y), Y_PAVE), at(hi, Y_PAVE), at(Vec2::new(lo.x, hi.y), Y_PAVE)], Vec3::Y, srgb(0.72, 0.66, 0.58), Uv::World, false);
+    b.decal(Mat::Stone, &[at(lo, Y_PAVE), at(Vec2::new(hi.x, lo.y), Y_PAVE), at(hi, Y_PAVE), at(Vec2::new(lo.x, hi.y), Y_PAVE)], Vec3::Y, srgb(0.72, 0.66, 0.58));
     taken.add(&[lo, hi]);
     let awnings = [srgb(0.85, 0.25, 0.2), srgb(0.2, 0.5, 0.8), srgb(0.95, 0.75, 0.2), srgb(0.3, 0.65, 0.35)];
     for row in 0..3 {
@@ -673,12 +673,12 @@ fn school(b: &mut Builder, rng: &mut Rng, taken: &mut Taken, counts: &mut Counts
     counts.buildings += 1;
     taken.add(&[lo, hi]);
     let (f0, f1) = (Vec2::new(446.0, 882.0), Vec2::new(530.0, 936.0));
-    b.poly(Mat::Plain, &[at(f0, Y_PARK), at(Vec2::new(f1.x, f0.y), Y_PARK), at(f1, Y_PARK), at(Vec2::new(f0.x, f1.y), Y_PARK)], Vec3::Y, srgb(0.3, 0.6, 0.28), Uv::World, false);
+    b.decal(Mat::Plain, &[at(f0, Y_PARK), at(Vec2::new(f1.x, f0.y), Y_PARK), at(f1, Y_PARK), at(Vec2::new(f0.x, f1.y), Y_PARK)], Vec3::Y, srgb(0.3, 0.6, 0.28));
     taken.add(&[f0, f1]);
     let line = srgb(0.95, 0.95, 0.95);
     let (a, c) = (f0 + Vec2::splat(4.0), f1 - Vec2::splat(4.0));
     for (p, q) in [(a, Vec2::new(c.x, a.y)), (Vec2::new(c.x, a.y), c), (c, Vec2::new(a.x, c.y)), (Vec2::new(a.x, c.y), a), (Vec2::new((a.x + c.x) * 0.5, a.y), Vec2::new((a.x + c.x) * 0.5, c.y))] {
-        strip_decal(b, Mat::Plain, p, q, 0.08, Y_PARK + 0.004, line);
+        strip_decal(b, Mat::Plain, p, q, 0.08, Y_LINE, line);
     }
     for x in [a.x, c.x] {
         let m = Vec2::new(x, (a.y + c.y) * 0.5);
@@ -763,7 +763,7 @@ fn park(b: &mut Builder, rng: &mut Rng) {
                 continue;
             }
             let (p, q) = (Vec2::new(xs[i], zs[j]), Vec2::new(xs[i + 1], zs[j + 1]));
-            b.poly(Mat::Plain, &[at(p, Y_PARK), at(Vec2::new(q.x, p.y), Y_PARK), at(q, Y_PARK), at(Vec2::new(p.x, q.y), Y_PARK)], Vec3::Y, srgb(0.34, 0.56, 0.26), Uv::World, false);
+            b.decal(Mat::Plain, &[at(p, Y_PARK), at(Vec2::new(q.x, p.y), Y_PARK), at(q, Y_PARK), at(Vec2::new(p.x, q.y), Y_PARK)], Vec3::Y, srgb(0.34, 0.56, 0.26));
         }
     }
     let sand = srgb(0.78, 0.72, 0.58);
@@ -779,7 +779,7 @@ fn park(b: &mut Builder, rng: &mut Rng) {
         (hi - Vec2::splat(4.0), Vec2::new(l1.x + 4.0, l1.y + 4.0)),
     ];
     for (p, q) in paths {
-        strip_decal(b, Mat::Stone, p, q, 1.6, Y_PARK + 0.004, sand);
+        strip_decal(b, Mat::Stone, p, q, 1.6, Y_LINE, sand);
     }
     let near_path = |p: Vec2| {
         paths.iter().any(|(a, c)| {

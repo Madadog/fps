@@ -605,6 +605,12 @@ pub struct World {
     /// Indexed by [`Mat`].
     pub meshes: [MeshBuf; MAT_COUNT],
     pub collision: Vec<[Vec3; 3]>,
+    /// Triangles of the meshes drawn just over what's solid, not solid
+    /// themselves (a city's paving, asphalt, markings and grass, a few
+    /// centimetres up): what's laid over the world like a sticker (a
+    /// bullet hole, a scorch: the game's `effects`) is laid over these as
+    /// well, or it would be under them.
+    pub decals: Vec<[Vec3; 3]>,
     /// Panes of glass, apart from both ([`mesh::Pane`]).
     pub panes: Vec<mesh::Pane>,
     pub nav: NavGraph,
@@ -719,6 +725,7 @@ fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary:
         built: std::mem::take(&mut b.built),
         meshes: b.bufs,
         collision: b.collision,
+        decals: b.decals,
         panes: b.panes,
         route: dist[goal as usize],
         nav,

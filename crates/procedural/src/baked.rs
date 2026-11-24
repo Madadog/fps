@@ -36,7 +36,7 @@ use crate::build::MeshBuf;
 const MAGIC: [u8; 8] = *b"mazeworl";
 /// Which version of the format (written after the magic): a world baked
 /// in another isn't read.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 /// How much of the world (uncompressed) is compressed on its own.
 const CHUNK: usize = 1 << 22;
 
@@ -128,6 +128,7 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
     let World {
         meshes,
         collision,
+        decals,
         panes,
         nav,
         start,
@@ -173,9 +174,11 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
         o.mesh(m, plain)?;
     }
     if plain {
-        o.floats(&collision.iter().flatten().map(|p| p.to_array()).collect::<Vec<_>>())?;
+        for tris in [collision, decals] {
+            o.floats(&tris.iter().flatten().map(|p| p.to_array()).collect::<Vec<_>>())?;
+        }
     } else {
-        o.collision(meshes, collision)?;
+        o.collision(meshes, &[collision, decals])?;
     }
     o.len(panes.len())?;
     for &Pane { centre, along, up, normal } in panes {
@@ -247,7 +250,7 @@ fn get(i: &mut In) -> Result<World, String> {
     for m in &mut meshes {
         *m = i.mesh()?;
     }
-    let collision = i.collision(&meshes)?;
+    let (collision, decals) = (i.collision(&meshes)?, i.collision(&meshes)?);
     let panes = (0..i.many(48)?).map(|_| Ok(Pane { centre: i.vec3()?, along: i.vec3()?, up: i.vec3()?, normal: i.vec3()? })).collect::<Result<_, String>>()?;
     let buildings = (0..i.many(40)?).map(|_| i.building()).collect::<Result<Vec<_>, String>>()?;
     let nodes = i.vec3s()?;
@@ -285,6 +288,7 @@ fn get(i: &mut In) -> Result<World, String> {
     Ok(World {
         meshes,
         collision,
+        decals,
         panes,
         nav,
         start,
@@ -583,11 +587,12 @@ impl Out {
         Ok(())
     }
 
-    /// The collision triangles: in turn, runs of the meshes' triangles
-    /// (twice the run's length; the mesh; how far on its first is from the
-    /// last run's end in that mesh), and runs of others (twice the run's
-    /// length and one; them).
-    fn collision(&mut self, meshes: &[MeshBuf], tris: &[[Vec3; 3]]) -> Result<(), String> {
+    /// Lists of triangles, most of them the meshes' own (the collision
+    /// triangles, the decals'), each in turn: how many, then runs of the
+    /// meshes' triangles (twice the run's length; the mesh; how far on its
+    /// first is from the last run's end in that mesh), and runs of others
+    /// (twice the run's length and one; them).
+    fn collision(&mut self, meshes: &[MeshBuf], lists: &[&[[Vec3; 3]]]) -> Result<(), String> {
         let key = |t: &[Vec3; 3]| t.map(|p| bits(p.to_array()));
         let mut found: HashMap<[[u32; 3]; 3], (usize, usize)> = HashMap::new();
         for (m, mesh) in meshes.iter().enumerate() {
@@ -596,6 +601,16 @@ impl Out {
                 found.entry(key(&tri)).or_insert((m, t));
             }
         }
+        for tris in lists {
+            self.triangles(meshes, &found, tris)?;
+        }
+        Ok(())
+    }
+
+    /// One of [`Out::collision`]'s lists, `found` saying where each of the
+    /// meshes' triangles is.
+    fn triangles(&mut self, meshes: &[MeshBuf], found: &HashMap<[[u32; 3]; 3], (usize, usize)>, tris: &[[Vec3; 3]]) -> Result<(), String> {
+        let key = |t: &[Vec3; 3]| t.map(|p| bits(p.to_array()));
         self.len(tris.len())?;
         let mut ends = [0usize; MAT_COUNT];
         let mut k = 0;
@@ -922,10 +937,15 @@ mod tests {
 
     #[test]
     fn a_baked_world_reads_back_as_it_was() {
-        let w = Preset::Valley.generate().unwrap();
+        let mut w = Preset::Valley.generate().unwrap();
+        // (It has no decals: some of its triangles taken for them, and one
+        // of no mesh's.)
+        let m = &w.meshes[Mat::Plain as usize];
+        w.decals = (5..9).map(|t| triangle(m, t).unwrap()).chain([[Vec3::X, Vec3::Y, Vec3::Z]]).collect();
         let file = write(&w).unwrap();
         let back = read(&file).unwrap();
         assert!(plain(&back) == plain(&w), "not the same");
+        assert!(back.decals == w.decals);
         // Its buildings are built again: what's theirs of the world is
         // there as it was, and their own meshes and lightmaps.
         assert!(w.built.len() == 2 && back.built.len() == 2 && !w.lamps.is_empty() && !w.panes.is_empty(), "the valley has lit rooms and glass to check");

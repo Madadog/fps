@@ -94,6 +94,9 @@ const MAX_RAMP_SLOPE: f32 = 0.3;
 const MARGIN: f32 = 40.0;
 // Decals, just above the ground.
 pub(super) const Y_PARK: f32 = 0.008;
+/// Lines and paths on the grass (not as high over it as a hole laid on
+/// it is, see the game's `effects`).
+pub(super) const Y_LINE: f32 = 0.014;
 pub(super) const Y_PAVE: f32 = 0.016;
 pub(super) const Y_ROAD: f32 = 0.03;
 pub(super) const Y_MARK: f32 = 0.045;
@@ -645,7 +648,15 @@ pub(super) fn strip_decal(b: &mut Builder, mat: Mat, p: Vec2, q: Vec2, half: f32
         return;
     }
     let n = (q - p).normalize().perp() * half;
-    b.poly(mat, &quad_at([p - n, q - n, q + n, p + n], y), Vec3::Y, color, Uv::World, false);
+    b.decal(mat, &quad_at([p - n, q - n, q + n, p + n], y), Vec3::Y, color);
+}
+
+/// A flat fan from `centre` to a closed `ring` (a junction's paving or
+/// asphalt), facing up, just above the ground.
+fn disc_decal(b: &mut Builder, mat: Mat, centre: Vec3, ring: &[Vec3], color: LinearRgba) {
+    for k in 0..ring.len() {
+        b.decal(mat, &[centre, ring[k], ring[(k + 1) % ring.len()]], Vec3::Y, color);
+    }
 }
 
 const TOP: u8 = 1;
@@ -707,7 +718,7 @@ pub(super) fn dashes(b: &mut Builder, p: Vec2, q: Vec2, from: f32, to: f32, heig
     while t + 3.0 <= to {
         let (a, c) = (p + d * t, p + d * (t + 3.0));
         let pts = [at(a - n, height(a)), at(c - n, height(c)), at(c + n, height(c)), at(a + n, height(a))];
-        b.poly(Mat::Plain, &pts, Vec3::Y, white, Uv::World, false);
+        b.decal(Mat::Plain, &pts, Vec3::Y, white);
         t += 7.0;
     }
 }
@@ -1107,7 +1118,7 @@ pub(super) fn building(b: &mut Builder, kind: Kind, lot: Lot, tallest: f32, insi
         Kind::Park => {
             counts.parks += 1;
             let grass = vary(srgb(0.36, 0.56, 0.26), rng, 0.05);
-            b.poly(Mat::Plain, &lot.corners().into_iter().map(|p| at(p, Y_PARK)).collect::<Vec<_>>(), Vec3::Y, grass, Uv::World, false);
+            b.decal(Mat::Plain, &lot.corners().into_iter().map(|p| at(p, Y_PARK)).collect::<Vec<_>>(), Vec3::Y, grass);
             let trees = ((lot.w * lot.dep) / 90.0).round().clamp(2.0, 12.0) as usize;
             let mut placed: Vec<Vec2> = Vec::new();
             for _ in 0..trees * 6 {
@@ -1279,10 +1290,10 @@ pub fn generate(s: &CitySettings, seed: u64) -> Result<World, String> {
 
     // Streets: paving, asphalt, markings.
     for (v, j) in paving.iter().enumerate() {
-        b.disc(Mat::Stone, at(net.nodes[v], Y_PAVE), &j.outline.iter().map(|p| at(*p, Y_PAVE)).collect::<Vec<_>>(), Vec3::Y, pave, false);
+        disc_decal(&mut b, Mat::Stone, at(net.nodes[v], Y_PAVE), &j.outline.iter().map(|p| at(*p, Y_PAVE)).collect::<Vec<_>>(), pave);
     }
     for (v, j) in asphalt.iter().enumerate() {
-        b.disc(Mat::Plain, at(net.nodes[v], Y_ROAD), &j.outline.iter().map(|p| at(*p, Y_ROAD)).collect::<Vec<_>>(), Vec3::Y, tar, false);
+        disc_decal(&mut b, Mat::Plain, at(net.nodes[v], Y_ROAD), &j.outline.iter().map(|p| at(*p, Y_ROAD)).collect::<Vec<_>>(), tar);
     }
     let inc = net.incident();
     let flat_y = |y: f32| move |_: Vec2| y;
@@ -1748,6 +1759,10 @@ mod tests {
                 let unders = !w.details.contains(" 0 underpasses");
                 assert!(!overs || deck > 0, "{layout:?} seed {seed}: overpass without a deck ({})", w.details);
                 assert!(!unders || trench > 0, "{layout:?} seed {seed}: underpass without a trench ({})", w.details);
+                // The streets' paving, asphalt and markings drawn over the
+                // ground (and the decks), facing up, kept as decals.
+                let drawn = |y: f32| w.decals.iter().filter(|t| up(t) && t.iter().all(|p| (p.y - y).abs() < 1e-4)).count();
+                assert!([Y_PAVE, Y_ROAD, Y_MARK].iter().all(|y| drawn(*y) > 0) && w.decals.iter().all(up), "{layout:?} seed {seed}");
             }
         }
     }

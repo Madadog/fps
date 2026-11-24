@@ -16,7 +16,9 @@
 //! Holes and scorches on the world are laid over it like a sticker: the
 //! picture is projected onto the surfaces under it that face it, cut off at
 //! their edges ([`decal_mesh`]), so they don't hang off a wall's corner into
-//! the air, and follow the bumps of the ground.
+//! the air, and follow the bumps of the ground; and onto what's drawn just
+//! over the ground ([`Decals`]: a city's roads and paving), or they'd be
+//! under that.
 
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -38,6 +40,19 @@ use crate::{CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
 /// Holes kept; more and the oldest go.
 const HOLES: usize = 250;
+
+/// What the world draws just over its solid surfaces, not solid itself (a
+/// city's paving, asphalt, markings and grass: `procedural::World::decals`),
+/// to be found as the world's own surfaces are: holes and scorches are laid
+/// over these too ([`decal_mesh`]). A new world's are put in with it.
+#[derive(Resource)]
+pub struct Decals(pub CollisionWorld);
+
+impl Default for Decals {
+    fn default() -> Self {
+        Decals(CollisionWorld::new(Vec::new(), 1.0))
+    }
+}
 
 /// Pieces of what's been torn apart ([`Debris`]): how many are kept (as the
 /// settings have it, [`crate::PlayerSettings::gibs`]: more, and the oldest
@@ -313,6 +328,7 @@ impl Plugin for EffectsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Effects>()
             .init_resource::<Gibs>()
+            .init_resource::<Decals>()
             .init_gizmo_group::<EffectGizmos>()
             .add_systems(Startup, load)
             .add_systems(PostStartup, warm_up)
@@ -432,16 +448,17 @@ fn burst(
     mut effects: ResMut<Effects>,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Option<Res<EffectAssets>>,
-    mut world: ResMut<CollisionWorld>,
+    (mut world, mut decals): (ResMut<CollisionWorld>, ResMut<Decals>),
     cubes: Res<Props>,
     camera: Query<&Transform, With<MainCamera>>,
 ) {
     let Some(assets) = assets else { return };
     let eye = camera.single().ok().map(|c| c.translation);
     let effects = &mut *effects;
+    let surfaces = &mut (&mut *world, &mut decals.0);
     for impact in std::mem::take(&mut effects.impacts) {
         if impact.hole
-            && let Some(hole) = hole(&mut commands, &assets, &mut meshes, &mut effects.rng, &mut world, &cubes, &impact)
+            && let Some(hole) = hole(&mut commands, &assets, &mut meshes, &mut effects.rng, surfaces, &cubes, &impact)
         {
             effects.holes.push_back(hole);
         }
@@ -492,14 +509,14 @@ fn burst(
         let reach = radius * 0.45;
         let nearest = ways
             .into_iter()
-            .filter_map(|way| world.raycast_static(at, at + way * reach).map(|(t, n)| (t, way, n)))
+            .filter_map(|way| surfaces.0.raycast_static(at, at + way * reach).map(|(t, n)| (t, way, n)))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((t, way, normal)) = nearest {
             let normal = if normal.dot(way) > 0.0 { -normal } else { normal };
             let size = radius * range(&mut effects.rng, 0.7, 0.9);
             let turn = Quat::from_rotation_z(range(&mut effects.rng, 0.0, TAU));
             let (centre, rotation) = (at + way * (reach * t), Quat::from_rotation_arc(Vec3::Z, normal) * turn);
-            if let Some(mesh) = decal_mesh(&mut world, centre, rotation, size * 0.5, size * 0.4, 0.008) {
+            if let Some(mesh) = decal_mesh(surfaces, centre, rotation, size * 0.5, size * 0.4, 0.008) {
                 let look = (Mesh3d(meshes.add(mesh)), MeshMaterial3d(assets.scorch.clone()));
                 effects.holes.push_back(commands.spawn((MazeEntity, look, Transform::from_translation(centre), NotShadowCaster)).id());
             }
@@ -537,7 +554,7 @@ fn hole(
     assets: &EffectAssets,
     meshes: &mut Assets<Mesh>,
     rng: &mut Rng,
-    world: &mut CollisionWorld,
+    surfaces: &mut (&mut CollisionWorld, &mut CollisionWorld),
     cubes: &Props,
     impact: &Impact,
 ) -> Option<Entity> {
@@ -549,11 +566,11 @@ fn hole(
     let look = (Mesh3d(assets.quad.clone()), material.clone());
     match impact.struck {
         Struck::Wall => {
-            let mesh = decal_mesh(world, impact.point, rotation, size * 0.5, size * 0.5, 0.004)?;
+            let mesh = decal_mesh(surfaces, impact.point, rotation, size * 0.5, size * 0.5, 0.004)?;
             Some(commands.spawn((MazeEntity, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(impact.point), NotShadowCaster)).id())
         }
         Struck::Prop(body) => {
-            let (obb, cube) = (world.boxes().get(body as usize)?, cubes.entity(body)?);
+            let (obb, cube) = (surfaces.0.boxes().get(body as usize)?, cubes.entity(body)?);
             Some(commands.spawn((look, props::local(obb, at), ChildOf(cube), NotShadowCaster)).id())
         }
         Struck::Creature(_) | Struck::Energy => None,
@@ -564,15 +581,27 @@ fn hole(
 /// each way from `centre` along `rotation`'s x and y, projected along its z
 /// (out of the surface) onto the world's triangles within `depth` of it
 /// that face that way, cut off where they end; lifted `lift` off them.
-/// Its positions are from `centre`. None if there's nothing under it.
-pub fn decal_mesh(world: &mut CollisionWorld, centre: Vec3, rotation: Quat, half: f32, depth: f32, lift: f32) -> Option<Mesh> {
+/// The world's: what's solid of it, and what it draws over that
+/// ([`Decals`]), each laid over (where one's over the other, the lower is
+/// hidden under the upper as what it's laid on is). Its positions are from
+/// `centre`. None if there's nothing under it.
+pub fn decal_mesh(
+    (world, decals): &mut (&mut CollisionWorld, &mut CollisionWorld),
+    centre: Vec3,
+    rotation: Quat,
+    half: f32,
+    depth: f32,
+    lift: f32,
+) -> Option<Mesh> {
     let (right, up, out) = (rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z);
     let reach = (right.abs() + up.abs()) * half + out.abs() * depth;
-    let mut found = Vec::new();
-    world.query(centre - reach, centre + reach, &mut found);
+    let (mut found, mut tris) = (Vec::new(), Vec::new());
+    for surfaces in [&mut **world, &mut **decals] {
+        surfaces.query(centre - reach, centre + reach, &mut found);
+        tris.extend(found.iter().map(|&t| surfaces.tri(t)));
+    }
     let (mut positions, mut uvs, mut indices) = (Vec::<[f32; 3]>::new(), Vec::<[f32; 2]>::new(), Vec::<u32>::new());
-    for t in found {
-        let [a, b, c] = world.tri(t);
+    for [a, b, c] in tris {
         // Only what faces it (a 2D maze's floor has a back to it, and walls
         // round a corner face elsewhere).
         let n = (b - a).cross(c - a).normalize_or_zero();
@@ -1020,16 +1049,17 @@ mod tests {
             [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -0.3), Vec3::new(0.0, 3.0, -0.3)],
             [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 3.0, -0.3), Vec3::new(0.0, 3.0, 0.0)],
         ];
-        let mut world = CollisionWorld::new(tris, 1.0);
+        let (mut world, mut none) = (CollisionWorld::new(tris, 1.0), Decals::default().0);
+        let world = &mut (&mut world, &mut none);
         // A hole right on the corner: only the half on the face, none of it
         // in the air beyond, nor bent round onto the end.
         let at = Vec3::new(-0.02, 1.5, 0.0);
-        let mesh = decal_mesh(&mut world, at, Quat::IDENTITY, 0.1, 0.1, 0.004).expect("on the wall");
+        let mesh = decal_mesh(world, at, Quat::IDENTITY, 0.1, 0.1, 0.004).expect("on the wall");
         let pts = positions(&mesh);
         assert!(pts.iter().all(|p| p.x + at.x <= 1e-4 && (p.z - 0.004).abs() < 1e-4), "{pts:?}");
         assert!(pts.iter().any(|p| (p.x + at.x + 0.12).abs() < 1e-4), "{pts:?}");
         // In the air: nothing.
-        assert!(decal_mesh(&mut world, Vec3::new(5.0, 1.5, 0.0), Quat::IDENTITY, 0.1, 0.1, 0.004).is_none());
+        assert!(decal_mesh(world, Vec3::new(5.0, 1.5, 0.0), Quat::IDENTITY, 0.1, 0.1, 0.004).is_none());
 
         // Ground with a crease: flat for x < 0, rising 0.5 m in 1 m beyond.
         let tris = vec![
@@ -1038,14 +1068,36 @@ mod tests {
             [Vec3::new(0.0, 0.0, -2.0), Vec3::new(0.0, 0.0, 2.0), Vec3::new(2.0, 1.0, 2.0)],
             [Vec3::new(0.0, 0.0, -2.0), Vec3::new(2.0, 1.0, 2.0), Vec3::new(2.0, 1.0, -2.0)],
         ];
-        let mut world = CollisionWorld::new(tris, 1.0);
+        let (mut world, mut none) = (CollisionWorld::new(tris, 1.0), Decals::default().0);
         let flat = Quat::from_rotation_arc(Vec3::Z, Vec3::Y);
-        let mesh = decal_mesh(&mut world, Vec3::ZERO, flat, 0.8, 0.6, 0.0).expect("on the ground");
+        let mesh = decal_mesh(&mut (&mut world, &mut none), Vec3::ZERO, flat, 0.8, 0.6, 0.0).expect("on the ground");
         // Every corner of it lies on the ground, on both sides of the crease.
         for p in positions(&mesh) {
             let ground = (p.x * 0.5).max(0.0);
             assert!((p.y - ground).abs() < 1e-4, "{p} off the ground at {ground}");
         }
         assert!(positions(&mesh).iter().any(|p| p.x > 0.7 && p.y > 0.35));
+    }
+
+    #[test]
+    fn decals_are_laid_over_what_is_drawn_over_the_ground_too() {
+        // Ground at y = 0, a road drawn 3 cm over it for x < 0, a line
+        // drawn over that 4.5 cm up for -0.05 < x < 0.05.
+        let flat = |x0: f32, x1: f32, y: f32| {
+            let p = |x: f32, z: f32| Vec3::new(x, y, z);
+            [[p(x0, -2.0), p(x0, 2.0), p(x1, 2.0)], [p(x0, -2.0), p(x1, 2.0), p(x1, -2.0)]]
+        };
+        let mut world = CollisionWorld::new(flat(-2.0, 2.0, 0.0).to_vec(), 1.0);
+        let mut drawn = CollisionWorld::new([flat(-2.0, 0.0, 0.03), flat(-0.05, 0.05, 0.045)].concat(), 1.0);
+        // A hole where the road ends: on the ground for x > 0, on the road
+        // for x < 0 (and on the ground under it, hidden), and on the line.
+        let up = Quat::from_rotation_arc(Vec3::Z, Vec3::Y);
+        let mesh = decal_mesh(&mut (&mut world, &mut drawn), Vec3::ZERO, up, 0.1, 0.1, 0.004).expect("on the ground");
+        let pts = positions(&mesh);
+        let over = |y: f32, x0: f32, x1: f32| pts.iter().filter(|p| (p.y - y).abs() < 1e-4).all(|p| p.x > x0 - 1e-4 && p.x < x1 + 1e-4);
+        let on = |y: f32| pts.iter().any(|p| (p.y - y).abs() < 1e-4);
+        assert!(on(0.004) && on(0.034) && on(0.049), "{pts:?}");
+        assert!(over(0.004, -0.1, 0.1) && over(0.034, -0.1, 0.0) && over(0.049, -0.05, 0.05), "{pts:?}");
+        assert!(pts.iter().all(|p| [0.004, 0.034, 0.049].iter().any(|y| (p.y - y).abs() < 1e-4)), "{pts:?}");
     }
 }
