@@ -2461,6 +2461,21 @@ impl Vehicle {
         })
     }
 
+    /// Whether it can be got into by every seat's doorway from either side,
+    /// as what's round it in `world` stands (its own boxes not among the
+    /// world's): room to stand by each ([`Vehicle::door_spot`]'s), and each
+    /// door clear of everything as it opens (`swings`: its kind's,
+    /// [`VehicleAssets::swings`]).
+    pub fn doors_clear(&self, world: &mut CollisionWorld, swings: &[Solid], scratch: &mut Vec<u32>) -> bool {
+        let stand = (0..self.kind.seats().len()).all(|k| [-1.0, 1.0].into_iter().all(|side| self.by_door(world, side, k).is_some()));
+        stand
+            && swings.iter().all(|s| {
+                let (pos, rot) = (self.pos + self.rot * s.at, self.rot * s.turn);
+                let door = Obb { pos, rot, half: s.half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
+                !physics::overlaps(world, &door, scratch)
+            })
+    }
+
     /// Its turn about the up only (its heading): what spots beside it are
     /// placed by.
     pub fn heading(&self) -> Quat {
@@ -2735,18 +2750,28 @@ impl Vehicle {
 /// Spots to park `kinds` near `start` (a point on the ground), facing along
 /// `facing`: on flat ground about level with it, every wheel on it, the
 /// bodies clear of the world and each other (and the helicopter's rotor
-/// clear overhead), as near as there's room for. Failing that, over flat
-/// ground anywhere near, dropped onto it from as little above it as clears
-/// what's there (up to [`LIFT`]).
-pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[Kind]) -> Vec<(Kind, Vec3, Quat)> {
+/// clear overhead), each one far enough from the others and the world to be
+/// got into by every door (`swings`: [`VehicleAssets::swings`]), as near as
+/// there's room for. Failing that, over flat ground anywhere near, dropped
+/// onto it from as little above it as clears what's there (up to
+/// [`LIFT`]); and failing that, the same with no room kept by the doors.
+pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[Kind], swings: &[Vec<Solid>]) -> Vec<(Kind, Vec3, Quat)> {
     let yaw = (-facing.x).atan2(-facing.z);
     let rot = Quat::from_rotation_y(yaw);
-    let mut placed: Vec<(Kind, Vec3, Quat)> = Vec::new();
+    let mut parked: Vec<Vehicle> = Vec::new();
     let mut scratch = Vec::new();
     let before = world.boxes().len();
+    // The world's boxes as they were, and those of the vehicles parked (but
+    // the one at `but`).
+    let others = |world: &mut CollisionWorld, parked: &[Vehicle], but: Option<usize>| {
+        world.boxes_mut().truncate(before);
+        for (_, v) in parked.iter().enumerate().filter(|(k, _)| Some(*k) != but) {
+            world.boxes_mut().extend(v.boxes());
+        }
+    };
     let lifts: Vec<f32> = (1..=(LIFT / LIFT_STEP).round() as usize).map(|k| k as f32 * LIFT_STEP).collect();
     for &kind in kinds {
-        'search: for lifts in [&[0.0][..], &lifts] {
+        'search: for (doors, lifts) in [(true, &[0.0][..]), (true, &lifts), (false, &[0.0][..]), (false, &lifts)] {
             for radius in [6.0f32, 9.0, 12.0, 16.0, 20.0, 25.0, 32.0, 40.0] {
                 for k in 0..16 {
                     // Beside the way ahead first, either side.
@@ -2769,24 +2794,33 @@ pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[K
                     for &lift in lifts {
                         let at = at + Vec3::Y * lift;
                         let v = Vehicle::new(kind, at, rot);
+                        others(world, &parked, None);
                         let clear = v.boxes().all(|b| !physics::overlaps(world, &b, &mut scratch));
                         let rotor = kind != Kind::Helicopter || {
                             let hub = at + Vec3::Y * 2.4;
                             (0..8).all(|k| world.clear(hub, hub + Quat::from_rotation_y(k as f32 * TAU / 8.0) * Vec3::X * (ROTOR + 0.5)))
                                 && world.clear(hub, hub + Vec3::Y * 2.0)
                         };
-                        if clear && rotor {
-                            world.boxes_mut().extend(v.boxes());
-                            placed.push((kind, at, rot));
+                        if !(clear && rotor) {
+                            continue;
+                        }
+                        // (Nor in the way of those parked already.)
+                        parked.push(v);
+                        let mut doors_clear = |k: usize| {
+                            others(world, &parked, Some(k));
+                            parked[k].doors_clear(world, &swings[parked[k].kind as usize], &mut scratch)
+                        };
+                        if !doors || (0..parked.len()).all(&mut doors_clear) {
                             break 'search;
                         }
+                        parked.pop();
                     }
                 }
             }
         }
     }
     world.boxes_mut().truncate(before);
-    placed
+    parked.iter().map(|v| (v.kind, v.pos, v.rot)).collect()
 }
 
 // ECS side
@@ -4115,6 +4149,40 @@ pub struct VehicleAssets {
 }
 
 impl VehicleAssets {
+    /// Each kind's doors (in [`Kind::ALL`]'s order) on their way open, as
+    /// wide as getting in by them opens them: a third, two thirds and all
+    /// the way. Boxes in its frame, each round a door as it is shut, turned
+    /// about its hinge. What's kept clear where they're parked
+    /// ([`Vehicle::doors_clear`]).
+    pub fn swings(&self) -> Vec<Vec<Solid>> {
+        Kind::ALL
+            .iter()
+            .map(|&kind| {
+                let mut rows: Vec<usize> = kind.seats().iter().map(|s| s.row).collect();
+                rows.sort();
+                rows.dedup();
+                let mut swings = Vec::new();
+                for side in [-1.0, 1.0] {
+                    // (The front one for the front seats, the back one for
+                    // those behind, as getting in opens them.)
+                    let mut doors: Vec<&Look> = self.looks[kind as usize].iter().filter(|l| l.role == Role::Door(side)).collect();
+                    doors.sort_by(|a, b| a.pivot.z.total_cmp(&b.pivot.z));
+                    for &row in &rows {
+                        let (Some(wide), Some(door)) = (kind.doorway(row).door, doors.get(row).or(doors.first())) else { continue };
+                        for share in [1.0 / 3.0, 2.0 / 3.0, 1.0] {
+                            let turn = Quat::from_axis_angle(Vec3::Y * side, wide * share);
+                            let swing = Solid { at: door.pivot + turn * (door.middle - door.pivot), half: door.half, turn };
+                            if !swings.contains(&swing) {
+                                swings.push(swing);
+                            }
+                        }
+                    }
+                }
+                swings
+            })
+            .collect()
+    }
+
     /// What a lamp `half` in size (its half size) is made of while it isn't
     /// lit: its lens; the smallest (the lights on a dashboard), all but
     /// black.
@@ -4222,7 +4290,7 @@ fn park(
     let start = w.nav.nodes[w.start as usize];
     let before = world.boxes().len();
     world.boxes_mut().extend(w.build.pieces.iter().map(|p| p.obb()));
-    let spots = parking(&mut world, start, w.facing, &Kind::PARKED);
+    let spots = parking(&mut world, start, w.facing, &Kind::PARKED, &assets.swings());
     world.boxes_mut().truncate(before);
     for (kind, pos, rot) in spots {
         spawn(&mut commands, &assets, Vehicle::new(kind, pos, rot), &mut rng.0);
@@ -13143,7 +13211,7 @@ mod tests {
     fn parking_finds_level_room_for_each() {
         // A big block beside the start, and the start on the floor.
         let mut world = floor(block(Vec3::new(3.0, 0.0, -20.0), Vec3::new(30.0, 4.0, 20.0))).world;
-        let spots = parking(&mut world, Vec3::ZERO, Vec3::NEG_Z, &Kind::ALL);
+        let spots = parking(&mut world, Vec3::ZERO, Vec3::NEG_Z, &Kind::ALL, &fake_assets().swings());
         assert_eq!(spots.len(), Kind::ALL.len(), "{spots:?}");
         let mut scratch = Vec::new();
         for (k, (kind, at, rot)) in spots.iter().enumerate() {
@@ -13159,6 +13227,41 @@ mod tests {
                 }
             }
         }
+        // Each can be got into by every door, the others parked round it
+        // (nor does it stop them being got into).
+        let swings = fake_assets().swings();
+        for (k, (kind, at, rot)) in spots.iter().enumerate() {
+            *world.boxes_mut() = spots.iter().enumerate().filter(|(j, _)| *j != k).flat_map(|(_, (o, p, r))| Vehicle::new(*o, *p, *r).boxes().collect::<Vec<_>>()).collect();
+            let v = Vehicle::new(*kind, *at, *rot);
+            assert!(v.doors_clear(&mut world, &swings[*kind as usize], &mut scratch), "{kind:?} at {at} blocked: {spots:?}");
+        }
+    }
+
+    #[test]
+    fn doors_are_kept_clear() {
+        // Every kind with a door has one that swings out past where it's
+        // stood by to get in.
+        let swings = fake_assets().swings();
+        for kind in Kind::ALL {
+            let doored = kind.seats().iter().any(|s| kind.doorway(s.row).door.is_some());
+            assert_eq!(!swings[kind as usize].is_empty(), doored, "{kind:?}");
+        }
+        // A sedan with a jeep beside it, a stride from its side: in by
+        // neither door on that side. Further off, the sedan's doors clear
+        // it, and room to stand by them.
+        let mut world = floor(Vec::new()).world;
+        let mut scratch = Vec::new();
+        let sedan = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        for (x, clear) in [(2.6, false), (3.4, true)] {
+            *world.boxes_mut() = Vehicle::new(Kind::Jeep, Vec3::new(x, 0.0, 0.0), Quat::IDENTITY).boxes().collect();
+            assert_eq!(sedan.doors_clear(&mut world, &swings[Kind::Sedan as usize], &mut scratch), clear, "the jeep {x} m off");
+        }
+        // A post where its right front door would be, open (out of the way
+        // of where it's stood by to get in): room to stand, but no way in.
+        let open = swings[Kind::Sedan as usize].iter().filter(|s| s.at.z < 0.0).max_by(|a, b| a.at.x.total_cmp(&b.at.x)).unwrap().at;
+        let mut world = floor(block(open - Vec3::splat(0.05), open + Vec3::splat(0.05))).world;
+        assert!((0..SEDAN_SEATS.len()).all(|k| [-1.0, 1.0].into_iter().all(|side| sedan.by_door(&mut world, side, k).is_some())));
+        assert!(!sedan.doors_clear(&mut world, &swings[Kind::Sedan as usize], &mut scratch), "the door at {open} opens into the post");
     }
 
     #[test]
@@ -13173,7 +13276,7 @@ mod tests {
             }
         }
         let mut world = floor(tris).world;
-        let spots = parking(&mut world, Vec3::ZERO, Vec3::NEG_Z, &Kind::ALL);
+        let spots = parking(&mut world, Vec3::ZERO, Vec3::NEG_Z, &Kind::ALL, &fake_assets().swings());
         assert_eq!(spots.len(), Kind::ALL.len(), "{spots:?}");
         let mut scratch = Vec::new();
         for (kind, at, rot) in &spots {
