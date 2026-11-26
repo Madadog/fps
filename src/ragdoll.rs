@@ -147,6 +147,17 @@ pub struct Limb {
     pub dead: Option<(Handle<StandardMaterial>, Transform)>,
 }
 
+/// `limbs`, as their parts were drawn (where the frame's transforms have
+/// them, worked out after the last frame's moves), moved on `by`: as far
+/// as the body they're of has gone since, so a ragdoll's laid where the
+/// body is now, not a frame behind (a long way behind, falling fast).
+pub fn moved(limbs: &mut [Limb], by: Vec3) {
+    for l in limbs {
+        l.global = GlobalTransform::from(Affine3A::from_translation(by) * l.global.affine());
+        l.at += by;
+    }
+}
+
 /// How a ragdoll's bodies are made: a body for each part, joined; or one
 /// rigid body for the whole of it, a box (a statue) or a ball (a fly, a
 /// bomber), all its parts on it as they are.

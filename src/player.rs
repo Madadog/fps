@@ -868,9 +868,12 @@ fn movement(
         cam.pos += wish * settings.fly_speed * fast * dt;
     }
     // A vehicle moves the body; lying limp (or dead), the ragdoll does.
-    // (And it's landed on nothing: a fall's felt once.)
+    // (And it's landed on nothing: a fall's felt once.) Dead and not yet
+    // lying as a ragdoll (in first person it waits a frame for the body to
+    // be posed), it goes on as it was going, the keys let go of, not
+    // stopping dead in the air.
     player.rising = (player.rising - dt).max(0.0);
-    if dt <= 0.0 || player.seat.is_some() || player.limp || player.dead {
+    if dt <= 0.0 || player.seat.is_some() || player.limp {
         player.landed = 0.0;
         return;
     }
@@ -901,7 +904,7 @@ fn movement(
         sling: mouse.pressed(MouseButton::Right) && game.aiming(),
     };
     // (Driving a creature, or flying the free camera, the keys are for it.)
-    let input = if player.puppet || free { MoveInput::default() } else { input };
+    let input = if player.puppet || free || player.dead { MoveInput::default() } else { input };
     let p = &mut *player;
     // Fast enough (dashing, gliding, falling, surfing, riding a javelin),
     // through glass; walking into it, not.
@@ -2163,6 +2166,31 @@ mod tests {
             assert!(p.mode == MoveMode::Walk && p.grounded && feet.abs() < 0.05, "{case}: {:?} with its feet at {feet}", p.mode);
             assert!((p.crouch - crouched).abs() < 0.05, "{case}: crouched {}", p.crouch);
         }
+    }
+
+    #[test]
+    fn dead_and_not_yet_lying_limp_the_body_falls_on_the_keys_let_go_of() {
+        // Killed in the air, a frame before its ragdoll's laid (in first
+        // person it waits for the body to be posed): it goes on falling as
+        // it was going, not stopping dead in the air; W held does nothing.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyW);
+        w.insert_resource(keys);
+        w.insert_resource(ButtonInput::<MouseButton>::default());
+        w.insert_resource(floor_world(None));
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(CellTracker::default());
+        w.insert_resource(Player { pos: Vec3::new(0.0, 30.0, 0.0), vel: Vec3::new(2.0, -30.0, 0.0), dead: true, ..default() });
+        w.run_system_once(movement).unwrap();
+        let p = w.resource::<Player>();
+        let fell = Vec3::new(0.0, 30.0, 0.0) - p.pos;
+        assert!((fell.y - 0.5).abs() < 0.05 && (p.pos.x - 2.0 / 60.0).abs() < 0.01 && p.pos.z.abs() < 1e-4, "at {}, going {}", p.pos, p.vel);
     }
 
     #[test]

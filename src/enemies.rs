@@ -8522,6 +8522,31 @@ mod tests {
     }
 
     #[test]
+    fn knocked_falling_fast_a_walker_is_laid_where_it_is_not_a_frame_behind() {
+        // Knocked limp in the air going down at 30 m/s: its ragdoll's laid
+        // where its body is now (its root as far from the body as one laid
+        // going slowly), not where it was drawn the frame before, half a
+        // metre up. (Killed so, likewise: the same shift.)
+        let offset = |down: f32| {
+            let mut app = ragdoll_app(Vec3::new(30.0, HALF + RADIUS, 0.0));
+            let e = put(&mut app, Species::Walker, Vec3::new(0.0, 60.0, 0.0));
+            for _ in 0..5 {
+                app.update();
+            }
+            {
+                let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+                (c.brain.body.vel, c.brain.knocked) = (Vec3::Y * -down, true);
+            }
+            app.update();
+            assert!(brain(&app, e).limp);
+            let (r, props) = (app.world().resource::<crate::ragdoll::Ragdolls>(), app.world().resource::<Props>());
+            props.physics.pose(r.bodies()[0][0]).unwrap().0 - brain(&app, e).body.pos
+        };
+        let (slow, fast) = (offset(1.0), offset(30.0));
+        assert!(slow.distance(fast) < 0.1, "its root {fast} from the body going fast, {slow} going slowly");
+    }
+
+    #[test]
     fn knocked_or_killed_as_it_gets_up_a_walker_falls_from_there() {
         // Up from lying limp, its ragdoll halfway eased into its model, then
         // knocked again (or killed): one ragdoll, laid from where the old one

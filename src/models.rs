@@ -2498,6 +2498,7 @@ pub(crate) fn animate_creatures(
     mut roots: Query<&mut Transform, (With<RigRoot>, Without<Part>)>,
     mut parts: Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
     looks: Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
+    bodies: Query<(&Transform, &GlobalTransform), (With<Creature>, Without<RigRoot>, Without<Part>)>,
     mut gibs: ResMut<Gibs>,
     (mut props, mut ragdolls, settings): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, Res<PlayerSettings>),
 ) {
@@ -2628,9 +2629,14 @@ pub(crate) fn animate_creatures(
         }
         let before = b.body.vel - landed.map_or(Vec3::ZERO, |l| l.added);
         // (Not in a vehicle: there's no lying limp in a seat.)
+        // How far it's gone since it was last drawn (where its parts are
+        // as the frame's transforms have them): a ragdoll's laid that much
+        // further on.
+        let since = bodies.get(entity).map_or(Vec3::ZERO, |(tf, global)| tf.translation - global.translation());
         if std::mem::take(&mut b.knocked) && settings.ragdolls && !b.limp && b.alive() && rig.posed && b.body.seat.is_none()
-            && let Some(limbs) = limbs_of(rig, b, &assets, &looks, &parts, false)
+            && let Some(mut limbs) = limbs_of(rig, b, &assets, &looks, &parts, false)
         {
+            crate::ragdoll::moved(&mut limbs, since);
             use crate::ragdoll::{Build, Lay, Owner};
             let build = match b.species {
                 Species::Statue => Build::Box,
@@ -2764,7 +2770,8 @@ pub(crate) fn animate_creatures(
             let limp = !rig.torn && !b.gibbed && b.body.seat.is_none() && {
                 let (mass, push, full) = (crate::gravity::weight(b.species), landed.map(|l| l.push), b.full);
                 let thrown = landed.map_or(Vec3::ZERO, |l| l.added);
-                limbs_of(rig, b, &assets, &looks, &parts, true).is_some_and(|limbs| {
+                limbs_of(rig, b, &assets, &looks, &parts, true).is_some_and(|mut limbs| {
+                    crate::ragdoll::moved(&mut limbs, since);
                     let build = crate::ragdoll::Build::Jointed;
                     let lay = crate::ragdoll::Lay { limbs, mass, vel: before, push, thrown, build, owner: None, rig: Some(rig.root), chain: false, full };
                     crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay)
@@ -4273,8 +4280,11 @@ pub(crate) struct Avatar {
     /// Last frame's velocity, to lean into speeding up, braking and turning
     /// (and crouch as the hover pushes); time off the ground.
     last_vel: Vec3,
-    /// Posed last frame (where the body is), so it can go limp as it was.
+    /// Posed last frame (where the body is), so it can go limp as it was;
+    /// and where the body was then ([`Player::pos`]), so the ragdoll's laid
+    /// as far on from there as the body's gone since.
     posed: bool,
+    drawn: Vec3,
     falling: f32,
     /// The last shot seen, to roll the flash afresh for each.
     since_shot: f32,
@@ -5048,6 +5058,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         swim: 0.0,
         stroke: 0.0,
         lie: 0.0,
+        drawn: Vec3::ZERO,
     });
 }
 
@@ -5103,6 +5114,11 @@ fn animate_avatar(
                 Some(Limb { look, global: *global, centre, half, parent, fixed: k == walker::EYES, hang, at: global.translation(), part: Some(part), dead: None })
             })
             .collect();
+        // (Where the body is now, not where it was drawn last frame.)
+        let limbs = limbs.map(|mut limbs| {
+            crate::ragdoll::moved(&mut limbs, p.pos - avatar.drawn);
+            limbs
+        });
         // (Laid down by a hard landing: going into the ground as fast as
         // it landed, so it slams down and crumples.)
         let before = p.vel - landed.map_or(Vec3::ZERO, |l| l.added);
@@ -5259,6 +5275,7 @@ fn animate_avatar(
     if !seen {
         return;
     }
+    a.drawn = player.pos;
     // On the board, side-on to it.
     let rot = tilt * Quat::from_rotation_y(FRAC_PI_2 * a.surf);
     *root = Transform::from_translation(feet + rot * Vec3::Y * FLOOR).with_rotation(rot);
@@ -5749,14 +5766,11 @@ mod tests {
         assert!(!w.is_resource_changed::<PlayerSettings>());
     }
 
-    #[test]
-    fn knocked_down_the_players_ragdoll_takes_the_blow_where_it_landed() {
-        // Standing, struck at the head from the side (thrown 6 m/s by it)
-        // and knocked down: the ragdoll's part nearest the blow takes it,
-        // the rest going as the body was before it (still), so the body
-        // turns and folds round it, not every part going off at once to
-        // fall over only once it meets something. Lying there, a blow
-        // landing on it pushes the ragdoll, once.
+    /// An app for the player's body: the player at `pos` (on the ground, or
+    /// not), seen from behind, the avatar posed there (as it is after three
+    /// frames), a frame of 1/60 s, and the ragdolls' physics with nothing in
+    /// it.
+    fn avatar_app(pos: Vec3, grounded: bool) -> App {
         use bevy::ecs::system::RunSystemOnce;
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, TransformPlugin))
@@ -5769,7 +5783,7 @@ mod tests {
         w.insert_resource(GameState { menu_open: false, ..default() });
         w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
         let mut player = Player::default();
-        (player.pos, player.grounded, player.third_person, player.boom) = (Vec3::new(0.0, FLOOR, 0.0), true, true, 3.0);
+        (player.pos, player.grounded, player.third_person, player.boom) = (pos, grounded, true, 3.0);
         w.insert_resource(player);
         w.insert_resource(Combat::default());
         w.insert_resource(Quiver::default());
@@ -5786,13 +5800,24 @@ mod tests {
         w.insert_resource(crate::ragdoll::Ragdolls::default());
         w.insert_resource(Gibs::new(400));
         // (Posed, and where it's posed, for the ragdoll to be laid from.)
-        let frame = |app: &mut App| {
+        for _ in 0..3 {
             app.update();
             app.world_mut().run_system_once(animate_avatar).unwrap();
-        };
-        for _ in 0..3 {
-            frame(&mut app);
         }
+        app.update();
+        app
+    }
+
+    #[test]
+    fn knocked_down_the_players_ragdoll_takes_the_blow_where_it_landed() {
+        // Standing, struck at the head from the side (thrown 6 m/s by it)
+        // and knocked down: the ragdoll's part nearest the blow takes it,
+        // the rest going as the body was before it (still), so the body
+        // turns and folds round it, not every part going off at once to
+        // fall over only once it meets something. Lying there, a blow
+        // landing on it pushes the ragdoll, once.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = avatar_app(Vec3::new(0.0, FLOOR, 0.0), true);
         let head = app.world().resource::<Player>().eye();
         {
             let mut p = app.world_mut().resource_mut::<Player>();
@@ -5801,7 +5826,7 @@ mod tests {
             p.struck(head, kick, kick);
             p.knocked = true;
         }
-        frame(&mut app);
+        app.world_mut().run_system_once(animate_avatar).unwrap();
         assert!(app.world().resource::<Player>().limp);
         let going = |app: &App| -> Vec<(Vec3, Vec3)> {
             let (r, props) = (app.world().resource::<crate::ragdoll::Ragdolls>(), app.world().resource::<crate::props::Props>());
@@ -5843,6 +5868,26 @@ mod tests {
         app.world_mut().run_system_once(animate_avatar).unwrap();
         assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().bodies(), bodies, "a new ragdoll");
         assert!(most(&before, &going(&app)) > 1.0, "the killing blow didn't land");
+    }
+
+    #[test]
+    fn the_players_ragdoll_is_laid_where_the_body_is_not_where_it_was_drawn() {
+        // Knocked down falling fast (36 m/s), the body's gone 0.6 m on
+        // since it was last drawn: its ragdoll's laid that far on, as it
+        // would be had it been drawn there, not where it was drawn.
+        use bevy::ecs::system::RunSystemOnce;
+        let root = |moved: Vec3| {
+            let mut app = avatar_app(Vec3::new(0.0, 20.0, 0.0), false);
+            {
+                let mut p = app.world_mut().resource_mut::<Player>();
+                (p.pos, p.vel, p.knocked) = (p.pos + moved, moved * 60.0, true);
+            }
+            app.world_mut().run_system_once(animate_avatar).unwrap();
+            let (r, props) = (app.world().resource::<crate::ragdoll::Ragdolls>(), app.world().resource::<crate::props::Props>());
+            props.physics.pose(r.bodies()[0][0]).unwrap().0
+        };
+        let (still, fell) = (root(Vec3::ZERO), root(Vec3::Y * -0.6));
+        assert!((fell - still - Vec3::Y * -0.6).length() < 0.02, "laid at {fell}, {still} standing still");
     }
 
     #[test]
