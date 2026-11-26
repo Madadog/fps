@@ -781,7 +781,9 @@ fn bridge(b: &mut Builder, p: Vec3, q: Vec3, w: f32, rng: &mut Rng) -> Vec<Vec3>
     line[1..3].to_vec()
 }
 
-fn rope_bridge(b: &mut Builder, p: Vec3, q: Vec3, w: f32, rng: &mut Rng) -> Vec<Vec3> {
+/// A bridge of slats hung on ropes from `p` to `q`, `w` wide, sagging
+/// between them: the points along it.
+pub(super) fn rope_bridge(b: &mut Builder, p: Vec3, q: Vec3, w: f32, rng: &mut Rng) -> Vec<Vec3> {
     let (p, q) = (p + Vec3::Y * LIFT, q + Vec3::Y * LIFT);
     let (p1, q1) = landings(p, q);
     let (p1, q1) = (at(flat(p1), p.y), at(flat(q1), q.y));

@@ -67,20 +67,21 @@ impl Default for TerrainSettings {
 /// Steepest walkable slope for the route (rise over run, about 38°).
 const MAX_SLOPE: f32 = 0.78;
 
-/// Height samples on a square grid.
-struct Field {
-    n: usize,
-    step: f32,
-    h: Vec<f32>,
+/// Height samples on a square grid (from the origin: `n` each way, `step`
+/// apart).
+pub(super) struct Field {
+    pub n: usize,
+    pub step: f32,
+    pub h: Vec<f32>,
 }
 
 impl Field {
-    fn at(&self, i: usize, j: usize) -> f32 {
+    pub fn at(&self, i: usize, j: usize) -> f32 {
         self.h[j.min(self.n - 1) * self.n + i.min(self.n - 1)]
     }
 
     /// Bilinear height at a world position.
-    fn sample(&self, p: Vec2) -> f32 {
+    pub fn sample(&self, p: Vec2) -> f32 {
         let f = (p / self.step).clamp(Vec2::ZERO, Vec2::splat((self.n - 1) as f32 - 1e-3));
         let (i, j) = (f.x as usize, f.y as usize);
         let (u, v) = (f.x - i as f32, f.y - j as f32);
@@ -89,7 +90,7 @@ impl Field {
         a + (b - a) * v
     }
 
-    fn normal(&self, i: usize, j: usize) -> Vec3 {
+    pub fn normal(&self, i: usize, j: usize) -> Vec3 {
         let dx = self.at(i + 1, j) - self.at(i.saturating_sub(1), j);
         let dz = self.at(i, j + 1) - self.at(i, j.saturating_sub(1));
         let wx = (i.min(self.n - 2) + 1 - i.saturating_sub(1)) as f32 * self.step;
@@ -98,9 +99,62 @@ impl Field {
     }
 }
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+pub(super) fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Skirts from the edges of a square grid of ground (`n` corners each way,
+/// row by row from the origin) down to a flat base at `base`, and the base:
+/// they close the mesh, so it reads as a solid block.
+pub(super) fn skirts(b: &mut Builder, n: usize, pos: &[Vec3], base: f32, soil: LinearRgba) {
+    // Vertex `k` along each edge of the grid, and which way that edge faces.
+    let edge = |e: usize, k: usize| match e {
+        0 => k,
+        1 => (n - 1) * n + k,
+        2 => k * n,
+        _ => k * n + n - 1,
+    };
+    for (e, out) in [Vec3::NEG_Z, Vec3::Z, Vec3::NEG_X, Vec3::X].into_iter().enumerate() {
+        for k in 0..n - 1 {
+            let (p, q) = (pos[edge(e, k)], pos[edge(e, k + 1)]);
+            let quad = [p, q, Vec3::new(q.x, base, q.z), Vec3::new(p.x, base, p.z)];
+            b.poly_colors(Mat::Stone, &quad, out, &[soil, soil, scale(soil, 0.6), scale(soil, 0.6)], Uv::World, true);
+        }
+    }
+    let (lo, hi) = (pos[0], pos[n * n - 1]);
+    let corners = [Vec3::new(lo.x, base, lo.z), Vec3::new(hi.x, base, lo.z), Vec3::new(hi.x, base, hi.z), Vec3::new(lo.x, base, hi.z)];
+    b.poly(Mat::Stone, &corners, Vec3::NEG_Y, scale(soil, 0.5), Uv::World, true);
+}
+
+/// The way straight from `p` to `q` over the ground, if none of it is
+/// lower than `least` (under water) nor steeper than walking climbs: the
+/// points along it between the two, and what it costs (its length, and
+/// twice whatever it climbs and drops: routes prefer going round hills).
+pub(super) fn way(field: &Field, p: Vec2, q: Vec2, least: f32) -> Option<(Vec<Vec3>, f32)> {
+    let samples = ((p.distance(q) / 2.0).ceil() as usize).max(2);
+    let mut pts: Vec<Vec3> = Vec::with_capacity(samples + 1);
+    let mut climb = 0.0;
+    for k in 0..=samples {
+        let f = p.lerp(q, k as f32 / samples as f32);
+        let y = field.sample(f);
+        let pt = Vec3::new(f.x, y, f.y);
+        if y < least {
+            return None;
+        }
+        if let Some(prev) = pts.last() {
+            let run = Vec2::new(pt.x - prev.x, pt.z - prev.z).length();
+            let rise = (pt.y - prev.y).abs();
+            if rise > run * MAX_SLOPE {
+                return None;
+            }
+            climb += rise;
+        }
+        pts.push(pt);
+    }
+    let length: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let via: Vec<Vec3> = pts[1..samples].iter().step_by(2).copied().collect();
+    Some((via, length + climb * 2.0))
 }
 
 fn shape(s: &TerrainSettings, p: Vec2, seed: u32) -> f32 {
@@ -185,24 +239,7 @@ pub fn generate(s: &TerrainSettings, seed: u64) -> Result<World, String> {
     b.grid(Mat::Plain, n, &pos, &normals, &colors, true);
 
     // Skirts down to a flat base close the mesh, so it reads as a solid block.
-    let base = -8.0;
-    let soil = srgb(0.42, 0.32, 0.22);
-    // Vertex `k` along each edge of the grid, and which way that edge faces.
-    let edge = |e: usize, k: usize| match e {
-        0 => k,
-        1 => (n - 1) * n + k,
-        2 => k * n,
-        _ => k * n + n - 1,
-    };
-    for (e, out) in [Vec3::NEG_Z, Vec3::Z, Vec3::NEG_X, Vec3::X].into_iter().enumerate() {
-        for k in 0..n - 1 {
-            let (p, q) = (pos[edge(e, k)], pos[edge(e, k + 1)]);
-            let quad = [p, q, Vec3::new(q.x, base, q.z), Vec3::new(p.x, base, p.z)];
-            b.poly_colors(Mat::Stone, &quad, out, &[soil, soil, scale(soil, 0.6), scale(soil, 0.6)], Uv::World, true);
-        }
-    }
-    let corners = [Vec3::new(0.0, base, 0.0), Vec3::new(size, base, 0.0), Vec3::new(size, base, size), Vec3::new(0.0, base, size)];
-    b.poly(Mat::Stone, &corners, Vec3::NEG_Y, scale(soil, 0.5), Uv::World, true);
+    skirts(&mut b, n, &pos, -8.0, srgb(0.42, 0.32, 0.22));
 
     if water.is_finite() {
         // A sea out to the horizon; you wade through it to the bottom.
@@ -248,34 +285,9 @@ pub fn generate(s: &TerrainSettings, seed: u64) -> Result<World, String> {
                 if to == u32::MAX {
                     continue;
                 }
-                let (p, q) = (point(a, c), point(na as usize, nc as usize));
-                let samples = ((p.distance(q) / 2.0).ceil() as usize).max(2);
-                let mut pts = Vec::with_capacity(samples + 1);
-                let mut ok = true;
-                let mut climb = 0.0;
-                for k in 0..=samples {
-                    let f = p.lerp(q, k as f32 / samples as f32);
-                    let y = field.sample(f);
-                    let pt = Vec3::new(f.x, y, f.y);
-                    if y < water + 0.1 {
-                        ok = false;
-                    }
-                    if let Some(prev) = pts.last() {
-                        let prev: &Vec3 = prev;
-                        let run = Vec2::new(pt.x - prev.x, pt.z - prev.z).length();
-                        let rise = (pt.y - prev.y).abs();
-                        ok &= rise <= run * MAX_SLOPE;
-                        climb += rise;
-                    }
-                    pts.push(pt);
+                if let Some((via, cost)) = way(&field, point(a, c), point(na as usize, nc as usize), water + 0.1) {
+                    nav.add_edge_cost(from, to, via, cost);
                 }
-                if !ok {
-                    continue;
-                }
-                let length: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-                // Climbing costs extra, so routes prefer going round hills.
-                let via: Vec<Vec3> = pts[1..samples].iter().step_by(2).copied().collect();
-                nav.add_edge_cost(from, to, via, length + climb * 2.0);
             }
         }
     }

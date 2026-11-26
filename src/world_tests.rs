@@ -1,8 +1,8 @@
 //! Tests of the worlds (crates/procedural) with the game's player and
 //! physics in them, which that crate can't run itself, not having the game:
-//! a body walked up the mountain, one surfing a ramp, and the towers, the
-//! proving ground and the other structures standing and falling as they
-//! should.
+//! a body walked up the mountain and out of the canyon, one surfing a ramp,
+//! and the towers, the proving ground and the other structures standing
+//! and falling as they should.
 
 use bevy::prelude::*;
 use procedural::{Kind, ProcSettings, World};
@@ -10,6 +10,53 @@ use procedural::{Kind, ProcSettings, World};
 /// A world of `kind`, with the rest of `s`.
 fn make(kind: Kind, s: &ProcSettings, seed: u64) -> World {
     procedural::generate(&ProcSettings { kind, ..s.clone() }, seed).expect("made")
+}
+
+/// A body walked along the way from the world's start to its goal, steered
+/// at each point along it in turn, for `seconds` at most: how near the goal
+/// it got (m), and the lowest it ever was.
+fn walked(w: &World, seconds: f32) -> (f32, f32) {
+    use crate::collision::CollisionWorld;
+    use crate::player::{MoveInput, Player, step};
+    let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+    world.water = w.water.unwrap_or(f32::NEG_INFINITY);
+    let settings = crate::PlayerSettings::default();
+    let way = w.nav.route_points(&w.nav.path(w.start, w.goal));
+    let mut p = Player::default();
+    p.place(way[0] + Vec3::Y * 1.0, Vec3::NEG_Z);
+    let (mut next, mut lowest) = (1, f32::MAX);
+    for _ in 0..(seconds * 60.0) as usize {
+        let Some(target) = way.get(next) else { break };
+        let to = Vec3::new(target.x - p.pos.x, 0.0, target.z - p.pos.z);
+        if to.length() < 0.8 {
+            next += 1;
+            continue;
+        }
+        p.yaw = (-to.x).atan2(-to.z);
+        step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::new(0.0, 1.0), ..MoveInput::default() }, 1.0 / 60.0);
+        lowest = lowest.min(p.pos.y);
+    }
+    (p.pos.distance(w.nav.nodes[w.goal as usize] + Vec3::Y * 0.85), lowest)
+}
+
+mod canyon {
+    use super::*;
+    use procedural::CanyonSettings;
+
+    #[test]
+    fn the_way_out_of_the_gorge_is_walked() {
+        // From the floor at the gorge's head: along it (through the stream
+        // where the way crosses), up a side canyon to the rim, and over the
+        // plateau (by a bridge, where that's the way) to the goal.
+        for seed in [0, 2] {
+            let s = CanyonSettings { bridges: 3, ..CanyonSettings::default() };
+            let w = make(Kind::Canyon, &ProcSettings { canyon: s.clone(), ..ProcSettings::default() }, seed);
+            let goal = w.nav.nodes[w.goal as usize];
+            assert!(goal.y > s.depth * 0.9, "seed {seed}: the goal's at {goal}");
+            let (off, lowest) = walked(&w, w.route / 2.0 + 30.0);
+            assert!(off < 1.5 && lowest > -1.0, "seed {seed}: ended {off} m from the goal, having been down to {lowest}");
+        }
+    }
 }
 
 mod mountain {

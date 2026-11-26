@@ -2636,6 +2636,39 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             );
             ui.end_row();
         }
+        Kind::Canyon => {
+            let c = &mut s.canyon;
+            row(ui, "Size", |ui| {
+                ui.add(egui::Slider::new(&mut c.size, 256.0..=1024.0).suffix(" m"));
+            });
+            row(ui, "Depth", |ui| {
+                ui.add(egui::Slider::new(&mut c.depth, 10.0..=160.0).suffix(" m").text("rim to floor"));
+            });
+            row(ui, "Floor", |ui| {
+                ui.add(egui::Slider::new(&mut c.width, 16.0..=120.0).suffix(" m").text("wide"));
+            });
+            row(ui, "Winding", |ui| {
+                ui.add(egui::Slider::new(&mut c.winding, 0.0..=1.0).fixed_decimals(2));
+            });
+            row(ui, "Side canyons", |ui| {
+                ui.add(egui::Slider::new(&mut c.branches, 0..=8).text("climbing to the rim"));
+            });
+            row(ui, "Bridges", |ui| {
+                ui.add(egui::Slider::new(&mut c.bridges, 0..=6).text("of rope, rim to rim"));
+            });
+            row(ui, "Stream", |ui| {
+                ui.checkbox(&mut c.stream, "Along the floor, from a pool at its head to one at its foot");
+            });
+            row(ui, "Trees", |ui| {
+                ui.add(egui::Slider::new(&mut c.trees, 0.0..=1.0).fixed_decimals(2));
+            });
+            ui.label("");
+            note(
+                ui,
+                "A gorge winding across a plateau of red rock, its walls in risers and benches. The start's on its                  floor, at the head; the side canyons are the ways up to the rim, on foot or on wheels. It's cut no                  deeper than a sixth of the size, its floor no wider than a fifth.",
+            );
+            ui.end_row();
+        }
         Kind::Waves => {
             let w = &mut s.waves;
             row(ui, "Moving", |ui| {
