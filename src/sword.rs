@@ -172,7 +172,7 @@ pub fn wield(
             c.brain.hitboxes(Who::Creature(entity), &mut boxes);
         }
     }
-    let harmed: Vec<Hitbox> = boxes.into_iter().filter(|h| Side::Ally.harms(h.side)).collect();
+    let harmed: Vec<Hitbox> = boxes.into_iter().filter(|h| Side::Ally.firing(settings.friendly_fire).harms(h.side)).collect();
     let steps = ((u - s.done) / 0.04).ceil().max(1.0) as usize;
     for k in 1..=steps {
         let at = s.done + (u - s.done) * k as f32 / steps as f32;

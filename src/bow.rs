@@ -191,7 +191,7 @@ pub fn fly(
         let reach = wall.map_or(length, |w| w.t * length);
         let owner = arrow.owner;
         let mine = owner.by == Who::Player;
-        if let Some((h, d)) = enemies::first_hit(&boxes, (owner.side, owner.by), a, dir, reach) {
+        if let Some((h, d)) = enemies::first_hit(&boxes, (owner.side.firing(settings.friendly_fire), owner.by), a, dir, reach) {
             if h.who == Who::Player {
                 combat.hurt(owner.damage);
                 player.vel += dir * SHOVE;

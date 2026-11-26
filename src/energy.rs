@@ -382,7 +382,7 @@ pub fn fly(
         // Out, walls stop it (at its own size off them); coming back, they don't.
         let wall = matches!(ball.going, Going::Out { .. }).then(|| world.ray_breaking(from, to + dir * BALL, dir * 3.0)).flatten();
         let reach = wall.map_or(len, |w| (w.t * (len + BALL) - BALL).max(0.0));
-        let hit = first_hit(&boxes, (owner.side, owner.by), from, dir, reach);
+        let hit = first_hit(&boxes, (owner.side.firing(settings.friendly_fire), owner.by), from, dir, reach);
         if let Some((h, d)) = hit {
             // Spent on whoever it hit.
             let at = from + dir * d;

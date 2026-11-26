@@ -669,6 +669,14 @@ impl Side {
         other == Side::Neutral || self == Side::None || self != other
     }
 
+    /// The side this side's shots, blasts, thrown things and blades are
+    /// fired from, for whom they hurt ([`Side::harms`]): with friendly fire
+    /// on ([`PlayerSettings::friendly_fire`]), that of those on no side
+    /// (they hurt anyone), else its own.
+    pub fn firing(self, friendly_fire: bool) -> Side {
+        if friendly_fire { Side::None } else { self }
+    }
+
     /// Against the player (so toughened and strengthened as enemies are).
     pub fn against_player(self) -> bool {
         self != Side::Ally
@@ -727,6 +735,9 @@ pub struct EnemySettings {
     /// Walkers get into vehicles and drive them, to go after someone far off
     /// (allies, to keep up with the player).
     pub drive: bool,
+    /// Hard landings hurt creatures as they do the player (by the player's
+    /// fall damage and safe fall: [`PlayerSettings::fall_damage`]).
+    pub fall_damage: bool,
 }
 
 impl Default for EnemySettings {
@@ -744,6 +755,7 @@ impl Default for EnemySettings {
             strength: 1.0,
             far_think: 4,
             drive: true,
+            fall_damage: false,
         }
     }
 }
@@ -1666,6 +1678,16 @@ impl Brain {
     /// after them. True if it killed it (a centipede: the segment; the
     /// centipede comes apart in [`Brain::split`]).
     pub fn wound(&mut self, part: usize, damage: f32, by: Who) -> bool {
+        self.suffer(part, damage, Some(by))
+    }
+
+    /// Take `damage` (on segment `part`) from no one (a hard landing): as a
+    /// wound, but it goes after no one, nor takes fright.
+    pub fn harm(&mut self, part: usize, damage: f32) -> bool {
+        self.suffer(part, damage, None)
+    }
+
+    fn suffer(&mut self, part: usize, damage: f32, by: Option<Who>) -> bool {
         if self.dead {
             return false;
         }
@@ -1675,10 +1697,10 @@ impl Brain {
             Act::Shell(_) => damage * SHELL,
             _ => damage,
         };
-        if self.species.fights() {
-            self.hunt(by);
-        } else {
-            self.startle(self.body.pos + Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z);
+        match by {
+            Some(by) if self.species.fights() => self.hunt(by),
+            Some(_) => self.startle(self.body.pos + Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z),
+            None => {}
         }
         self.hurt = 0.18;
         // (One blow: what's come in the last moment, together.)
@@ -2255,8 +2277,9 @@ impl Brain {
                 self.calm();
             }
         }
-        // What it was after may be gone (killed).
-        let quarry = self.quarry.filter(|_| self.hunting()).and_then(|who| s.find(who));
+        // What it was after may be gone (killed), or on its own side (hurt
+        // by friendly fire: it doesn't turn on them).
+        let quarry = self.quarry.filter(|_| self.hunting()).and_then(|who| s.find(who)).filter(|q| self.side.hostile(q.side));
         if self.hunting() && quarry.is_none() {
             self.calm();
             self.look = 0.0;
@@ -4633,6 +4656,17 @@ fn think(
             if out.swung {
                 c.swing = 0.35;
             }
+            // A hard landing hurts, as the player's does, if the settings
+            // say so (a centipede's every segment).
+            let landed = std::mem::take(&mut c.brain.body.landed);
+            let hurt = if settings.fall_damage { combat::fall_damage(landed, &player_settings) } else { 0.0 };
+            if hurt > 0.0 && c.brain.alive() {
+                let parts = if c.brain.species == Species::Centipede { c.brain.segments.len() } else { 1 };
+                for part in 0..parts {
+                    c.brain.harm(part, hurt);
+                }
+                sfx.cry(c.brain.species, Cry::Hurt, pos, 1.0);
+            }
         }
         let pos = c.brain.body.pos;
         // Flies buzz while they can be heard (a little farther once they
@@ -4847,7 +4881,7 @@ fn attack(
                     _ => (Sound::GunFire, 1, 0.0),
                 };
                 sfx.cue(sound, Some(from), 0.9, 1.0);
-                let by_side = (side, Who::Creature(by));
+                let by_side = (side.firing(player_settings.friendly_fire), Who::Creature(by));
                 // (Through a creature's head, it does more.)
                 let head = |h: &Hitbox, dir: Vec3| match h.who {
                     Who::Creature(e) => creatures.get(e).map_or(1.0, |(_, c)| c.brain.head_hit(h.part, from, dir, player_settings.headshot)),
@@ -4910,7 +4944,7 @@ fn attack(
                     damage: BOMB.1 * strength,
                     push: BOMB.2,
                     by: Who::Creature(by),
-                    spares: (side == Side::Ally).then_some(Side::Ally),
+                    spares: (side == Side::Ally && !player_settings.friendly_fire).then_some(Side::Ally),
                     splat: false,
                 });
             }
@@ -5493,6 +5527,40 @@ mod tests {
             }
         }
         assert!(struck, "never went for the enemy (hunting {:?})", ally.quarry);
+    }
+
+    #[test]
+    fn hurt_by_its_own_side_a_creature_doesnt_turn_on_them() {
+        // An ally shot by the player (friendly fire), an enemy by another
+        // enemy: hurt, but neither goes after the one that hurt it (not for
+        // a moment). Hurt by a fall, a creature goes after no one.
+        let (current, mut world) = maze_world(false, 2);
+        let pairs = round_the_corner(&current, &mut world);
+        let (from, to) = pairs[pairs.len() / 2];
+        let cfg = EnemySettings::default();
+        let mut rng = Rng::new(5);
+        let player = standing(&current, to);
+        let mut ally = Brain::new(Species::Walker, standing(&current, from).pos, 1.0, &mut rng).with_side(Side::Ally);
+        ally.wound(0, 10.0, Who::Player);
+        for _ in 0..(20.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, Some(to));
+            let out = ally.think(&mut senses, &cfg, &mut rng, DT);
+            assert!(out.attack.is_none() && !ally.hunting(), "an ally shot by the player turned on them");
+        }
+        assert!(ally.health < ally.full);
+        let other = creature_at(&current, to, Side::Enemy, 7);
+        let mut enemy = Brain::new(Species::Walker, standing(&current, from).pos, 1.0, &mut rng);
+        enemy.wound(0, 10.0, other.who);
+        for _ in 0..(20.0 / DT) as usize {
+            // (The player out of the way.)
+            let mut senses = Senses::new(&mut world, &current, &standing(&current, pairs[0].0), Some(pairs[0].0));
+            senses.targets.push(other);
+            let attack = enemy.think(&mut senses, &cfg, &mut rng, DT).attack;
+            let after = enemy.quarry.filter(|_| enemy.hunting());
+            assert!(after != Some(other.who) && !matches!(attack, Some(Attack::Melee { who, .. }) if who == other.who), "an enemy hurt by another turned on it");
+        }
+        let mut fallen = Brain::new(Species::Walker, standing(&current, from).pos, 1.0, &mut rng);
+        assert!(!fallen.harm(0, 10.0) && !fallen.hunting() && fallen.health < fallen.full);
     }
 
     /// A floating-islands world laid out as `layout`, from `seed`.
@@ -7717,6 +7785,27 @@ mod tests {
 
     fn brain(app: &App, e: Entity) -> &Brain {
         &app.world().get::<Creature>(e).expect("the creature").brain
+    }
+
+    #[test]
+    fn hard_landings_hurt_creatures_if_the_settings_say_so() {
+        // A walker dropped from 25 m, another from 2 m: with fall damage on,
+        // the first's hurt as the player would be, the second not at all;
+        // off (as it's always been), neither.
+        for on in [false, true] {
+            let mut app = ragdoll_app(Vec3::new(60.0, HALF + RADIUS, 0.0));
+            app.world_mut().resource_mut::<EnemySettings>().fall_damage = on;
+            let high = put(&mut app, Species::Walker, Vec3::new(0.0, 25.0, 0.0));
+            let low = put(&mut app, Species::Walker, Vec3::new(5.0, 2.0 + HALF + RADIUS, 0.0));
+            for _ in 0..150 {
+                app.update();
+            }
+            let hurt = |e: Entity| brain(&app, e).full - brain(&app, e).health;
+            assert!(brain(&app, high).body.grounded, "still falling");
+            let settings = PlayerSettings::default();
+            let want = if on { (25.0 - (HALF + RADIUS) - settings.safe_fall) * settings.fall_damage } else { 0.0 };
+            assert!((hurt(high) - want).abs() < 4.0 && hurt(low) == 0.0, "fall damage {on}: hurt {} (not {want}) and {}", hurt(high), hurt(low));
+        }
     }
 
     #[test]

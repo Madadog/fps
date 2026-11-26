@@ -1607,6 +1607,15 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         row(ui, "Headshots", |ui| {
             ui.add(egui::Slider::new(&mut p.headshot, 1.0..=5.0).suffix("×").text("the damage, through a creature's head"));
         });
+        row(ui, "Friendly fire", |ui| {
+            ui.horizontal(|ui| {
+                switch(ui, &mut p.friendly_fire);
+                ui.label("shots, blasts and blades hurt their own side too").on_hover_text(
+                    "Yours and your allies' hurt each other, enemies' hurt other enemies. Off, they hurt only the other sides \
+                     (and the wildlife). Those hurt by their own side don't turn on them",
+                );
+            });
+        });
         row(ui, "Boxes", |ui| {
             ui.add(egui::Slider::new(&mut p.pickups, 0..=100).text("of it and of health, in the next world"));
         });
@@ -1749,6 +1758,11 @@ fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
     ui.horizontal(|ui| {
         switch(ui, &mut e.generate_neutrals);
         ui.label("Generate neutrals: a new world has the wildlife (turtles, sheep, pigeons)");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut e.fall_damage);
+        ui.label("Fall damage: hard landings hurt them as they hurt you")
+            .on_hover_text("By the Player page's fall damage and safe fall; a hard enough one knocks them down");
     });
     ui.horizontal(|ui| {
         switch(ui, &mut e.drive);

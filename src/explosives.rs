@@ -264,7 +264,7 @@ pub fn fly(
                 ShellKind::Grenade => (GRENADE.3, settings.blast_push, false),
                 ShellKind::Glob => (GLOB.1, 4.0, true),
             };
-            Blast { at, radius, damage: s.owner.damage, push, by: s.owner.by, spares: Some(s.owner.side), splat }
+            Blast { at, radius, damage: s.owner.damage, push, by: s.owner.by, spares: Some(s.owner.side.firing(settings.friendly_fire)), splat }
         };
         if s.age >= life {
             blasts.0.push(blast(s.pos, s));
@@ -280,7 +280,7 @@ pub fn fly(
         let wall = world.ray_breaking(a, b + dir * 0.06, s.vel * 0.3);
         let reach = wall.map_or(len, |w| (w.t * (len + 0.06) - 0.06).max(0.0));
         // Whoever it's meant for: it goes off on them.
-        if let Some((_, d)) = first_hit(&boxes, (s.owner.side, s.owner.by), a, dir, reach) {
+        if let Some((_, d)) = first_hit(&boxes, (s.owner.side.firing(settings.friendly_fire), s.owner.by), a, dir, reach) {
             blasts.0.push(blast(a + dir * d, s));
             commands.entity(entity).despawn();
             continue;

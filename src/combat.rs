@@ -965,7 +965,7 @@ fn fire(
         }
     }
     let rng = rng.get_or_insert_with(|| Rng::new(0x5CA7_7E12));
-    let by = (Side::Ally, Who::Player);
+    let by = (Side::Ally.firing(settings.friendly_fire), Who::Player);
     let from = muzzle(&player, weapon, game.models, settings.fov, eye + aim * 30.0);
     let mut cried = Vec::new();
     for _ in 0..burst.pellets {
@@ -1406,6 +1406,14 @@ mod tests {
         // A walker is tall: aiming at its head still hits.
         let head = Vec3::new(2.0, 1.75, 3.0) - from;
         assert_eq!(shot(&boxes[2..], from, head.normalize()).1, Some(who(3)));
+        // An ally in the way: passed through, to the fly; with friendly
+        // fire on, hit.
+        let ally = Hitbox { side: Side::Ally, ..walker(4, Vec3::new(1.5, 1.0, 0.0)) };
+        let both = [ally, fly];
+        for (friendly, hit) in [(false, who(2)), (true, who(4))] {
+            let (_, h) = shoot(&mut world, &mut cubes, &mut effects, &both, (Side::Ally.firing(friendly), Who::Player), from, Vec3::X, 25.0);
+            assert_eq!(h.map(|h| h.who), Some(hit), "friendly fire {friendly}");
+        }
     }
 
     #[test]

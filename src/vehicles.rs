@@ -4785,7 +4785,7 @@ fn drive(
         }
         for crew in ride.crew.iter().filter(|_| felt > 0.0) {
             if let Ok((_, mut c)) = creatures.get_mut(crew.who) {
-                c.brain.wound(0, felt, Who::Creature(crew.who));
+                c.brain.harm(0, felt);
             }
         }
         if crash > 3.5 {
@@ -5744,7 +5744,7 @@ fn gunnery(
                 c.brain.hitboxes(Who::Creature(entity), &mut boxes);
             }
         }
-        let by = (crate::enemies::Side::Ally, Who::Player);
+        let by = (crate::enemies::Side::Ally.firing(settings.friendly_fire), Who::Player);
         let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by, muzzle, dir, GUNS.1);
         effects.tracer(muzzle, end);
         sfx.cue(Sound::GunFire, None, 0.9, 0.68 + 0.08 * k as f32);

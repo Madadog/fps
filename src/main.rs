@@ -308,6 +308,11 @@ pub struct PlayerSettings {
     /// How many times as much a shot (or a cut) through a creature's head
     /// hurts.
     pub headshot: f32,
+    /// Friendly fire: shots, blasts, thrown things and blades hurt those on
+    /// their own side too (the player and allies each other, enemies each
+    /// other), not only the other sides and the wildlife. (Never whoever
+    /// fired them, but the player by their own blast: see `self_damage`.)
+    pub friendly_fire: bool,
     /// The railgun's kick: how fast each shot shoves the player back (m/s).
     pub rail_kick: f32,
     /// The sword: how much a swing hurts each one it cuts, and how far it
@@ -510,6 +515,7 @@ impl Default for PlayerSettings {
             blast_push: 15.0,
             self_damage: 0.3,
             headshot: 1.5,
+            friendly_fire: false,
             rail_kick: 9.0,
             sword_damage: 55.0,
             sword_reach: 2.4,
