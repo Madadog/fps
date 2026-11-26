@@ -5830,6 +5830,19 @@ mod tests {
         assert!(most(&before, &after) > 1.0, "not thrown by the blast");
         app.world_mut().run_system_once(animate_avatar).unwrap();
         assert!(most(&after, &going(&app)) < 1e-4, "thrown again");
+        // Killed lying there: the same ragdoll lies on (dead), and the blow
+        // that killed them lands on it.
+        let bodies = app.world().resource::<crate::ragdoll::Ragdolls>().bodies();
+        {
+            let mut p = app.world_mut().resource_mut::<Player>();
+            let at = p.pos;
+            p.dead = true;
+            p.struck(at, Vec3::Z * 8.0, Vec3::ZERO);
+        }
+        let before = going(&app);
+        app.world_mut().run_system_once(animate_avatar).unwrap();
+        assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().bodies(), bodies, "a new ragdoll");
+        assert!(most(&before, &going(&app)) > 1.0, "the killing blow didn't land");
     }
 
     #[test]

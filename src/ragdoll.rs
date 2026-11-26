@@ -46,7 +46,8 @@
 //! Hurt, it flashes as it would standing; a blast or a shot pushes it by
 //! what it does to the creature ([`Ragdolls::shove`]), once, as it would
 //! push it standing. Killed while limp, the ragdoll stays as its corpse, in
-//! its own colours and its eyes shut (or, if the blow tears it apart:
+//! its own colours and its eyes shut, going on as it was, the blow that
+//! killed it landing on it too (or, if the blow tears it apart:
 //! [`crate::enemies::GIBS`], the creature comes apart from where it lies,
 //! as it would standing: [`Ragdolls::tear_out`]); a limp centipede
 //! with a segment shot dead gets up at once where it lies, to come apart as
@@ -212,10 +213,12 @@ struct Corpse {
     full: f32,
     age: f32,
     life: f32,
-    /// Whose it is while they live, and how long its root has lain still;
-    /// the model hidden meanwhile; getting up, how long it's been and where
-    /// each part was when it began; a centipede's chain.
+    /// Whose it is while they live (and whose it was: a blow that killed
+    /// them lands on it after, see [`Ragdolls::shove`]), and how long its
+    /// root has lain still; the model hidden meanwhile; getting up, how long
+    /// it's been and where each part was when it began; a centipede's chain.
     owner: Option<Owner>,
+    was: Option<Owner>,
     still: f32,
     rig: Option<Entity>,
     rising: Option<(f32, Vec<Transform>)>,
@@ -275,9 +278,12 @@ impl Ragdolls {
     }
 
     /// A blow landing on whoever's lying limp as `owner` (pushing as `push`
-    /// says).
+    /// says); or, if it killed them, on their corpse (a living ragdoll's made
+    /// a corpse as soon as what it was is dead, which may be before the blow
+    /// that killed it lands).
     pub fn shove(&mut self, owner: Owner, push: Push, physics: &mut Physics) {
-        if let Some(c) = self.corpses.iter().find(|c| c.owner == Some(owner) && c.rising.is_none()) {
+        let theirs = |c: &&Corpse| c.rising.is_none() && (c.owner == Some(owner) || (c.owner.is_none() && c.was == Some(owner)));
+        if let Some(c) = self.corpses.iter().find(theirs) {
             apply(physics, &c.bodies, &c.masses, push, None);
         }
     }
@@ -475,7 +481,7 @@ pub fn lay(commands: &mut Commands, physics: &mut Physics, ragdolls: &mut Ragdol
         Some(_) => f32::INFINITY,
         None => LIFE.0 + (LIFE.1 - LIFE.0) * ((pieces.len() as f32 * 0.618).fract()),
     };
-    ragdolls.corpses.push(Corpse { pieces, bodies: own, masses, full, age: 0.0, life, owner, still: 0.0, rig, rising: None, chain });
+    ragdolls.corpses.push(Corpse { pieces, bodies: own, masses, full, age: 0.0, life, owner, was: owner, still: 0.0, rig, rising: None, chain });
     true
 }
 

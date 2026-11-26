@@ -8454,6 +8454,49 @@ mod tests {
     }
 
     #[test]
+    fn killed_flying_limp_it_flies_on_as_it_was_and_takes_the_blow_that_killed_it() {
+        // Knocked flying, then killed in the air by a blow that doesn't tear
+        // it apart, throwing it sideways: the same ragdoll flies on (a
+        // corpse now) as it was going, and the blow lands on it too, though
+        // the ragdoll's made a corpse before the blow's passed on to it.
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        let e = put(&mut app, Species::Walker, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..10 {
+            app.update();
+        }
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            (c.brain.knocked, c.brain.body.vel) = (true, Vec3::new(-10.0, 6.0, 0.0));
+        }
+        // (Each body: which, how fast, how heavy.)
+        let going = |app: &App| -> Vec<(rapier3d::prelude::RigidBodyHandle, Vec3, f32)> {
+            let (r, props) = (app.world().resource::<crate::ragdoll::Ragdolls>(), app.world().resource::<Props>());
+            let (bodies, masses) = (r.bodies().concat(), r.masses().concat());
+            bodies.iter().zip(masses).map(|(b, m)| (*b, props.physics.velocity_at(*b, props.physics.pose(*b).unwrap().0), m)).collect()
+        };
+        let momentum = |g: &[(rapier3d::prelude::RigidBodyHandle, Vec3, f32)]| g.iter().map(|(_, v, m)| *v * *m).sum::<Vec3>() / g.iter().map(|g| g.2).sum::<f32>();
+        for _ in 0..3 {
+            app.update();
+        }
+        let before = going(&app);
+        assert!(brain(&app, e).limp && momentum(&before).x < -5.0, "not flying limp: {}", momentum(&before));
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            let (h, at) = (c.brain.health, c.brain.body.pos);
+            c.brain.wound(0, h + 1.0, Who::Player);
+            c.brain.struck(at, Vec3::Z, h + 1.0, Vec3::Z * 8.0);
+            assert!(!c.brain.alive() && !c.brain.gibbed);
+        }
+        app.update();
+        let after = going(&app);
+        let ids = |g: &[(rapier3d::prelude::RigidBodyHandle, Vec3, f32)]| g.iter().map(|g| g.0).collect::<Vec<_>>();
+        assert_eq!(ids(&after), ids(&before), "a new ragdoll");
+        let (was, now) = (momentum(&before), momentum(&after));
+        assert!((now.x - was.x).abs() < 2.0 && now.z > 6.0, "going {was} before, {now} after");
+    }
+
+    #[test]
     fn knocked_or_killed_as_it_gets_up_a_walker_falls_from_there() {
         // Up from lying limp, its ragdoll halfway eased into its model, then
         // knocked again (or killed): one ragdoll, laid from where the old one
