@@ -2975,6 +2975,48 @@ mod tests {
     }
 
     #[test]
+    fn a_category_shows_its_worlds_and_goes_back_to_the_one_picked_in_it_last() {
+        let ctx = context();
+        let mut kind = Kind::default();
+        let picker = |ctx: &egui::Context, kind: &mut Kind| {
+            egui::Window::new("worlds").show(ctx, |ui| egui::Grid::new("worlds").num_columns(2).show(ui, |ui| world_picker(ui, kind)));
+        };
+        // A click on what's called `text`, and the kind picked after it.
+        let press = |text: &str, kind: &mut Kind| {
+            let mut show = |ctx: &egui::Context| picker(ctx, kind);
+            pass(&ctx, Vec::new(), &mut show);
+            pass(&ctx, Vec::new(), &mut show);
+            let at = find(&ctx, text).unwrap_or_else(|| panic!("no {text} to click"));
+            click(&ctx, at, 1, &mut show);
+            pass(&ctx, Vec::new(), &mut show);
+        };
+        // The floating islands are in the sky: its worlds show, not the others'.
+        press("Sky", &mut kind);
+        assert!(kind == Kind::Islands && find(&ctx, "Columns").is_some() && find(&ctx, "Terrain").is_none() && find(&ctx, "City").is_none());
+        press("Columns", &mut kind);
+        assert_eq!(kind, Kind::Columns);
+        // Another category: the first of its worlds, the first time.
+        press("Built", &mut kind);
+        assert!(kind == Kind::City && find(&ctx, "Megastructure").is_some() && find(&ctx, "Columns").is_none());
+        press("Castle", &mut kind);
+        assert_eq!(kind, Kind::Castle);
+        // And back: each goes to the one picked in it last.
+        press("Sky", &mut kind);
+        assert_eq!(kind, Kind::Columns);
+        press("Built", &mut kind);
+        assert_eq!(kind, Kind::Castle);
+        // Every kind's to be had, under its category.
+        for group in Group::ALL {
+            press(group.name(), &mut kind);
+            assert_eq!(kind.group(), group);
+            for world in group.kinds() {
+                press(world.name(), &mut kind);
+                assert_eq!(kind, *world);
+            }
+        }
+    }
+
+    #[test]
     fn the_spawn_menu_shuts_by_its_cross_and_is_left_aside_by_a_click_on_the_world() {
         let ctx = context();
         let mut s = SpawnSettings { page: SpawnPage::Creatures, ..default() };
