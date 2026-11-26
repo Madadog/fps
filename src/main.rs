@@ -238,9 +238,13 @@ impl MazeSettings {
         }
     }
 
-    /// Enclosed mazes get a dark, foggy look; open ones a sky.
+    /// Enclosed mazes (and caves) get a dark, foggy look; open worlds a sky.
     pub fn enclosed(&self) -> bool {
-        self.category == Category::Maze && (self.dim == Dim::Three || self.ceiling)
+        match self.category {
+            Category::Maze => self.dim == Dim::Three || self.ceiling,
+            Category::Procedural => self.procedural.kind.roofed(),
+            Category::Preset => false,
+        }
     }
 }
 

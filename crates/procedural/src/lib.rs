@@ -7,8 +7,8 @@
 //! props ([`structures`]), and the body they're made to fit ([`body`]).
 //!
 //! Procedural worlds ([`Kind`]), sorted into categories ([`Group`]):
-//! landscapes (terrain, a mountain with a path round it, a canyon, a floor
-//! of rolling waves), those in the sky (floating islands, a staircase of blocks,
+//! landscapes (terrain, a mountain with a path round it, a canyon, caves, a
+//! floor of rolling waves), those in the sky (floating islands, a staircase of blocks,
 //! pillars hanging over far-off ground), the built (cities, a
 //! megastructure), tracks (a floating course, surf maps) and two for
 //! testing the physics on (a field of towers, a proving ground:
@@ -26,6 +26,7 @@ pub mod body;
 pub mod build;
 pub mod building;
 mod canyon;
+mod caves;
 mod city;
 pub mod collision;
 mod columns;
@@ -58,6 +59,7 @@ use std::sync::OnceLock;
 use bevy_math::{Vec2, Vec3, Vec3Swizzles};
 
 pub use canyon::CanyonSettings;
+pub use caves::CaveSettings;
 pub use city::{CityLayout, CitySettings};
 pub use columns::ColumnSettings;
 pub use course::{Barrier, CourseSettings};
@@ -89,6 +91,7 @@ pub enum Kind {
     Mountain,
     Waves,
     Canyon,
+    Caves,
     /// For testing the physics on.
     Towers,
     Proving,
@@ -96,10 +99,11 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, category by category ([`Group::kinds`]).
-    pub const ALL: [Kind; 13] = [
+    pub const ALL: [Kind; 14] = [
         Kind::Terrain,
         Kind::Mountain,
         Kind::Canyon,
+        Kind::Caves,
         Kind::Waves,
         Kind::Islands,
         Kind::Staircase,
@@ -125,9 +129,16 @@ impl Kind {
             Kind::Mountain => "Mountain",
             Kind::Waves => "Waves",
             Kind::Canyon => "Canyon",
+            Kind::Caves => "Caves",
             Kind::Towers => "Towers",
             Kind::Proving => "Proving ground",
         }
+    }
+
+    /// Under a roof all over (caves): no sky's seen from it, and it's as
+    /// dark as a maze with a ceiling (the game's `MazeSettings::enclosed`).
+    pub fn roofed(self) -> bool {
+        self == Kind::Caves
     }
 
     /// The category it's sorted into.
@@ -179,7 +190,7 @@ impl Group {
     /// Its kinds of world, in the order they're listed.
     pub fn kinds(self) -> &'static [Kind] {
         match self {
-            Group::Landscapes => &[Kind::Terrain, Kind::Mountain, Kind::Canyon, Kind::Waves],
+            Group::Landscapes => &[Kind::Terrain, Kind::Mountain, Kind::Canyon, Kind::Caves, Kind::Waves],
             Group::Sky => &[Kind::Islands, Kind::Staircase, Kind::Columns],
             Group::Built => &[Kind::City, Kind::Megastructure],
             Group::Tracks => &[Kind::Course, Kind::Surf],
@@ -202,6 +213,7 @@ pub struct ProcSettings {
     pub mountain: MountainSettings,
     pub waves: WaveSettings,
     pub canyon: CanyonSettings,
+    pub caves: CaveSettings,
     pub towers: TowerSettings,
     pub proving: ProvingSettings,
     /// Park a vehicle of each kind near the start, where there's room.
@@ -223,6 +235,7 @@ impl Default for ProcSettings {
             mountain: MountainSettings::default(),
             waves: WaveSettings::default(),
             canyon: CanyonSettings::default(),
+            caves: CaveSettings::default(),
             towers: TowerSettings::default(),
             proving: ProvingSettings::default(),
             vehicles: true,
@@ -247,6 +260,7 @@ impl ProcSettings {
             Kind::Mountain => format!("Mountain ({:.0} m)", self.mountain.height),
             Kind::Waves => Kind::Waves.name().to_string(),
             Kind::Canyon => format!("Canyon ({:.0} m deep)", self.canyon.depth),
+            Kind::Caves => Kind::Caves.name().to_string(),
             Kind::Towers | Kind::Proving => self.kind.name().to_string(),
         }
     }
@@ -880,6 +894,7 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Mountain => mountain::generate(&s.mountain, seed),
         Kind::Waves => waves::generate(&s.waves, seed),
         Kind::Canyon => canyon::generate(&s.canyon, seed),
+        Kind::Caves => caves::generate(&s.caves, seed),
         Kind::Towers => testbed::towers(&s.towers, seed),
         Kind::Proving => testbed::proving(&s.proving, seed),
     }
@@ -947,6 +962,10 @@ mod tests {
         for (size, depth, branches, stream) in [(512.0, 50.0, 4, true), (256.0, 20.0, 2, false), (640.0, 90.0, 8, true)] {
             let canyon = CanyonSettings { size, depth, branches, stream, ..CanyonSettings::default() };
             v.push((format!("canyon {size} {depth}"), ProcSettings { kind: Kind::Canyon, canyon, ..ProcSettings::default() }));
+        }
+        for (chambers, size, descent, water) in [(14, 22.0, 40.0, 0.8), (3, 10.0, 0.0, 0.0), (30, 34.0, 120.0, 3.0)] {
+            let caves = CaveSettings { chambers, size, descent, water, ..CaveSettings::default() };
+            v.push((format!("caves {chambers} {size}"), ProcSettings { kind: Kind::Caves, caves, ..ProcSettings::default() }));
         }
         for heap in [60, 0] {
             let proving = ProvingSettings { heap, ..ProvingSettings::default() };

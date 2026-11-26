@@ -1886,6 +1886,15 @@ mod tests {
     }
 
     #[test]
+    fn cave_ways_are_walkable() {
+        // Along the tunnels and about the chambers, every way there is
+        // (through the water at the bottom, on its bed).
+        for seed in 0..3 {
+            walk_every_edge("caves", &ProcSettings { kind: Kind::Caves, ..default() }, seed);
+        }
+    }
+
+    #[test]
     fn procedural_spawns_stand_still() {
         let settings = PlayerSettings::default();
         for kind in Kind::ALL {

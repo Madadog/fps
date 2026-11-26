@@ -2669,6 +2669,40 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             );
             ui.end_row();
         }
+        Kind::Caves => {
+            let c = &mut s.caves;
+            row(ui, "Chambers", |ui| {
+                ui.add(egui::Slider::new(&mut c.chambers, 2..=40));
+            });
+            row(ui, "Chamber size", |ui| {
+                ui.add(egui::Slider::new(&mut c.size, 8.0..=60.0).suffix(" m").text("across, about"));
+            });
+            row(ui, "Tunnels", |ui| {
+                ui.add(egui::Slider::new(&mut c.tunnels, 4.0..=14.0).suffix(" m").text("wide"));
+            });
+            row(ui, "Descent", |ui| {
+                ui.add(egui::Slider::new(&mut c.descent, 0.0..=200.0).suffix(" m").text("down to the deepest"))
+                    .on_hover_text("As far as the tunnels can take it: none slopes more than can be walked");
+            });
+            row(ui, "Loops", |ui| {
+                ui.add(egui::Slider::new(&mut c.loops, 0.0..=1.0).text("of the other ways round").fixed_decimals(2));
+            });
+            row(ui, "Water", |ui| {
+                ui.add(egui::Slider::new(&mut c.water, 0.0..=6.0).suffix(" m").text("deep at the bottom (0: dry)"));
+            });
+            row(ui, "Formations", |ui| {
+                ui.add(egui::Slider::new(&mut c.formations, 0.0..=1.0).text("stalagmites, stalactites, columns").fixed_decimals(2));
+            });
+            row(ui, "Crystals", |ui| {
+                ui.add(egui::Slider::new(&mut c.crystals, 0.0..=1.0).text("of the chambers glow with them").fixed_decimals(2));
+            });
+            ui.label("");
+            note(
+                ui,
+                "Chambers in the rock and the tunnels between them, winding down from the first (the start, by the                  lantern) to the deepest (the goal, on an island if there's water). Dark, as a maze with a ceiling is:                  there's the lamp you carry, the flashlight (I), and the crystals.",
+            );
+            ui.end_row();
+        }
         Kind::Waves => {
             let w = &mut s.waves;
             row(ui, "Moving", |ui| {

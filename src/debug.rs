@@ -128,7 +128,7 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf|staircase|columns|mountain|waves|canyon|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|staircase|columns|mountain|waves|canyon|caves|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -150,7 +150,10 @@
 //!   friendly (the path, 0 to 1), trees; waves: amplitude (m), wavelength
 //!   (m), wavespeed (m/s), trains, extent (m), gridcell (m), dynamic (0|1);
 //!   canyon: extent (m), depth (m), floor (m, how wide), winding (0 to 1),
-//!   branches (side canyons), bridges, stream (0|1), trees;
+//!   branches (side canyons), bridges, stream (0|1), trees; caves:
+//!   chambers (how many), chamber (m across), tunnels (m wide), descent
+//!   (m), loops (0 to 1), flood (m of water at the bottom), formations
+//!   and crystals (0 to 1);
 //!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
@@ -1104,6 +1107,7 @@ fn apply_preset(
             "mountain" => Kind::Mountain,
             "waves" => Kind::Waves,
             "canyon" => Kind::Canyon,
+            "caves" => Kind::Caves,
             "towers" => Kind::Towers,
             "proving" => Kind::Proving,
             _ => Kind::Islands,
@@ -1138,7 +1142,7 @@ fn apply_preset(
     let ps = &mut s.procedural;
     let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
     let (towers, proving, stairs, columns, mountain) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs, &mut ps.columns, &mut ps.mountain);
-    let (waves, canyon) = (&mut ps.waves, &mut ps.canyon);
+    let (waves, canyon, caves) = (&mut ps.waves, &mut ps.canyon, &mut ps.caves);
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
@@ -1162,6 +1166,14 @@ fn apply_preset(
             "branches" => canyon.branches = v as u32,
             "bridges" => canyon.bridges = v as u32,
             "stream" => canyon.stream = v != 0.0,
+            "chambers" => caves.chambers = v as u32,
+            "chamber" => caves.size = v,
+            "tunnels" => caves.tunnels = v,
+            "descent" => caves.descent = v,
+            "loops" => caves.loops = v,
+            "flood" => caves.water = v,
+            "formations" => caves.formations = v,
+            "crystals" => caves.crystals = v,
             "ground" => columns.ground = v,
             "rise" => isl.rise = v,
             "width" => isl.width = v,
