@@ -128,7 +128,7 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf|staircase|columns|mountain|waves|canyon|caves|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|staircase|columns|mountain|waves|canyon|caves|castle|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -153,7 +153,9 @@
 //!   branches (side canyons), bridges, stream (0|1), trees; caves:
 //!   chambers (how many), chamber (m across), tunnels (m wide), descent
 //!   (m), loops (0 to 1), flood (m of water at the bottom), formations
-//!   and crystals (0 to 1);
+//!   and crystals (0 to 1); castle: extent (m across the ward), sides,
+//!   ramparts (m, how high the walls), round (0|1: its towers), keep
+//!   (storeys), moat (0|1), ward (0 to 1: how much stands in it), trees;
 //!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
@@ -1108,6 +1110,7 @@ fn apply_preset(
             "waves" => Kind::Waves,
             "canyon" => Kind::Canyon,
             "caves" => Kind::Caves,
+            "castle" => Kind::Castle,
             "towers" => Kind::Towers,
             "proving" => Kind::Proving,
             _ => Kind::Islands,
@@ -1142,7 +1145,7 @@ fn apply_preset(
     let ps = &mut s.procedural;
     let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
     let (towers, proving, stairs, columns, mountain) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs, &mut ps.columns, &mut ps.mountain);
-    let (waves, canyon, caves) = (&mut ps.waves, &mut ps.canyon, &mut ps.caves);
+    let (waves, canyon, caves, castle) = (&mut ps.waves, &mut ps.canyon, &mut ps.caves, &mut ps.castle);
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
@@ -1174,6 +1177,12 @@ fn apply_preset(
             "flood" => caves.water = v,
             "formations" => caves.formations = v,
             "crystals" => caves.crystals = v,
+            "sides" => castle.sides = v as u32,
+            "ramparts" => castle.walls = v,
+            "round" => castle.round = v != 0.0,
+            "keep" => castle.keep = v as u32,
+            "moat" => castle.moat = v != 0.0,
+            "ward" => castle.ward = v,
             "ground" => columns.ground = v,
             "rise" => isl.rise = v,
             "width" => isl.width = v,
@@ -1191,12 +1200,14 @@ fn apply_preset(
                 isl.trees = v;
                 mountain.trees = v;
                 canyon.trees = v;
+                castle.trees = v;
             }
             "extent" => {
                 ter.size = v;
                 city.size = v;
                 waves.extent = v;
                 canyon.size = v;
+                castle.size = v;
             }
             "amplitude" => waves.amplitude = v,
             "wavelength" => waves.wavelength = v,

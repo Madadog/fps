@@ -1162,7 +1162,7 @@ fn roof_room(b: &mut Builder, lot: Lot, h: f32, high: f32, color: LinearRgba, ro
 }
 
 /// Pitched roof over a house's walls, ridge along its longer side.
-fn gable(b: &mut Builder, lot: Lot, wall: f32, tiles: LinearRgba, color: LinearRgba) {
+pub(super) fn gable(b: &mut Builder, lot: Lot, wall: f32, tiles: LinearRgba, color: LinearRgba) {
     let (long, short, ll, sl) = if lot.w >= lot.dep { (lot.d, lot.n, lot.w, lot.dep) } else { (lot.n, lot.d, lot.dep, lot.w) };
     let m = lot.centre();
     let pitch = 0.7f32.tan();

@@ -1895,6 +1895,17 @@ mod tests {
     }
 
     #[test]
+    fn castle_ways_are_walkable() {
+        // Over the bridge and in at the gate, about the ward, up the
+        // flights, along the walls and onto the towers, and through the
+        // keep to its roof: every way there is.
+        for (seed, round) in [(0, true), (1, false)] {
+            let castle = procedural::CastleSettings { round, ..default() };
+            walk_every_edge("castle", &ProcSettings { kind: Kind::Castle, castle, ..default() }, seed);
+        }
+    }
+
+    #[test]
     fn procedural_spawns_stand_still() {
         let settings = PlayerSettings::default();
         for kind in Kind::ALL {

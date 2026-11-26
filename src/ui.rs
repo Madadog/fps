@@ -2359,6 +2359,44 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 ui.checkbox(&mut c.interiors, "Buildings to go into: doors, rooms, stairs up every storey (and onto flat roofs)");
             });
         }
+        Kind::Castle => {
+            let c = &mut s.castle;
+            row(ui, "Size", |ui| {
+                ui.add(egui::Slider::new(&mut c.size, 60.0..=220.0).suffix(" m").text("across the ward"));
+            });
+            row(ui, "Sides", |ui| {
+                ui.add(egui::Slider::new(&mut c.sides, 4..=8).text("a tower at each corner")).on_hover_text("As many as are long enough at that size: fewer, in a small castle");
+            });
+            row(ui, "Walls", |ui| {
+                ui.add(egui::Slider::new(&mut c.walls, 5.0..=18.0).suffix(" m").text("high"));
+            });
+            row(ui, "Towers", |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut c.round, true, "Round");
+                    ui.selectable_value(&mut c.round, false, "Square");
+                });
+            });
+            row(ui, "Keep", |ui| {
+                ui.add(egui::Slider::new(&mut c.keep, 1..=8).text("storeys"));
+            });
+            row(ui, "Moat", |ui| {
+                ui.checkbox(&mut c.moat, "Round the walls, a bridge over it before the gate");
+            });
+            row(ui, "Ward", |ui| {
+                ui.add(egui::Slider::new(&mut c.ward, 0.0..=1.0).text("a hall, a store, a well, crates").fixed_decimals(2));
+            });
+            row(ui, "Trees", |ui| {
+                ui.add(egui::Slider::new(&mut c.trees, 0.0..=1.0).text("in the meadow").fixed_decimals(2));
+            });
+            ui.label("");
+            note(
+                ui,
+                "A ward within curtain walls. The start's down the road from the gate; the goal's on the keep's roof: \
+                 over the bridge, in at the gate, into the keep and up its stairs. Flights either side of the gate go up \
+                 to the walk along the walls, and steps from that onto each tower.",
+            );
+            ui.end_row();
+        }
         Kind::Megastructure => {
             let m = &mut s.mega;
             row(ui, "Floors", |ui| {
@@ -2665,7 +2703,9 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             ui.label("");
             note(
                 ui,
-                "A gorge winding across a plateau of red rock, its walls in risers and benches. The start's on its                  floor, at the head; the side canyons are the ways up to the rim, on foot or on wheels. It's cut no                  deeper than a sixth of the size, its floor no wider than a fifth.",
+                "A gorge winding across a plateau of red rock, its walls in risers and benches. The start's on its floor, \
+                 at the head; the side canyons are the ways up to the rim, on foot or on wheels. It's cut no deeper than \
+                 a sixth of the size, its floor no wider than a fifth.",
             );
             ui.end_row();
         }
@@ -2699,7 +2739,9 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             ui.label("");
             note(
                 ui,
-                "Chambers in the rock and the tunnels between them, winding down from the first (the start, by the                  lantern) to the deepest (the goal, on an island if there's water). Dark, as a maze with a ceiling is:                  there's the lamp you carry, the flashlight (I), and the crystals.",
+                "Chambers in the rock and the tunnels between them, winding down from the first (the start, by the \
+                 lantern) to the deepest (the goal, on an island if there's water). Dark, as a maze with a ceiling is: \
+                 there's the lamp you carry, the flashlight (I), and the crystals.",
             );
             ui.end_row();
         }
