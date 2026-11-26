@@ -1101,10 +1101,15 @@ mod tests {
 
     #[test]
     fn same_seed_same_world() {
-        for (label, s) in variants().into_iter().step_by(4) {
+        // (Every fourth, and all of the newest kinds.)
+        let newest = |label: &str| ["canyon", "caves", "castle"].iter().any(|kind| label.starts_with(kind));
+        for (_, (label, s)) in variants().into_iter().enumerate().filter(|(k, (label, _))| k % 4 == 0 || newest(label)) {
             let (a, b) = (generate(&s, 9).unwrap(), generate(&s, 9).unwrap());
-            assert_eq!(a.collision, b.collision, "{label}");
-            assert_eq!(a.goal, b.goal, "{label}");
+            assert!(a.collision == b.collision && a.goal == b.goal, "{label}");
+            assert!(a.nav.nodes == b.nav.nodes && a.build == b.build, "{label}: the places or the props differ");
+            // And of these, another seed makes another world (some kinds
+            // are the same but for their colours).
+            assert!(!newest(&label) || a.collision != generate(&s, 10).unwrap().collision, "{label}: the same whatever the seed");
         }
     }
 }
