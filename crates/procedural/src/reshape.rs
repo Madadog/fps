@@ -197,6 +197,43 @@ impl Grid {
         Some(if u >= v { first + (l(1, 0)? - first) * u + (last - l(1, 0)?) * v } else { first + (l(0, 1)? - first) * v + (last - l(0, 1)?) * u })
     }
 
+    /// What's at `p` ([`Grid::at`]), or failing that at the nearest of
+    /// the lattice's points about it that has anything.
+    fn about(&self, p: Vec2) -> Option<f32> {
+        self.at(p).or_else(|| {
+            let f = p / self.step - self.first.as_vec2();
+            let top = self.n as f32 - 1.0;
+            if self.values.is_empty() || f.x < -1.0 || f.y < -1.0 || f.x > top + 1.0 || f.y > top + 1.0 {
+                return None;
+            }
+            let (i, j) = ((f.x.max(0.0) as usize).min(self.n - 2), (f.y.max(0.0) as usize).min(self.n - 2));
+            let corners = [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().filter_map(|(di, dj)| Some((Vec2::new((i + di) as f32, (j + dj) as f32).distance_squared(f), self.values[(j + dj) * self.n + i + di]?)));
+            corners.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, h)| h)
+        })
+    }
+
+    /// Every point with nothing given the mean of what its neighbours
+    /// have, from those next to points with something outwards.
+    fn spread(&mut self) {
+        let n = self.n as i32;
+        loop {
+            let was = self.values.clone();
+            let at = |i: i32, j: i32| ((0..n).contains(&i) && (0..n).contains(&j)).then(|| was[(j * n + i) as usize]).flatten();
+            let mut any = false;
+            for k in (0..n * n).filter(|k| was[*k as usize].is_none()) {
+                let about = (-1..=1).flat_map(|dj| (-1..=1).map(move |di| (di, dj))).filter_map(|(di, dj)| at(k % n + di, k / n + dj));
+                let (sum, count) = about.fold((0.0, 0), |(sum, count), h| (sum + h, count + 1));
+                if count > 0 {
+                    self.values[k as usize] = Some(sum / count as f32);
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+
     /// Each point's value the mean of those within `reach` points of it
     /// along x (or along z): of those there are.
     fn blurred(&self, reach: usize, along_x: bool) -> Vec<Option<f32>> {
@@ -227,8 +264,9 @@ pub struct Dab {
     /// its rim and beyond).
     lift: Grid,
     /// If it goes by how high the ground is: the height to bring it
-    /// towards at each point of the lattice, and what share of the way.
-    toward: Option<(Grid, f32)>,
+    /// towards at each point of the lattice, what share of the way, and
+    /// how high the ground was found to be at each.
+    toward: Option<(Grid, f32, Grid)>,
 }
 
 impl Dab {
@@ -272,6 +310,9 @@ impl Dab {
         for along_x in [true, false, true, false] {
             worn.values = worn.blurred(reach, along_x);
         }
+        // (Past the edge of the ground, as at the edge: what's on the
+        // edge itself is between a point with ground and one without.)
+        worn.spread();
         Dab::toward(centre, radius, ground, worn, share)
     }
 
@@ -280,7 +321,7 @@ impl Dab {
     fn toward(centre: Vec2, radius: f32, ground: &Grid, to: Grid, share: f32) -> Dab {
         let height = |grid: &Grid, k: usize| grid.values.get(k).copied().flatten();
         let dab = Dab::shaped(centre, radius, 0.5, |k, _| height(ground, k).zip(height(&to, k)).map(|(h, t)| (t - h) * share));
-        Dab { toward: Some((to, share)), ..dab }
+        Dab { toward: Some((to, share, ground.clone())), ..dab }
     }
 
     /// Whether it moves anything at all.
@@ -304,12 +345,19 @@ impl Dab {
     /// `ground` says (asked only if it goes by that; none: no ground, and
     /// nothing's moved).
     pub fn by(&self, p: Vec2, ground: impl FnOnce() -> Option<f32>) -> f32 {
-        let Some((to, share)) = &self.toward else { return self.at(p) };
+        let Some((to, share, _)) = &self.toward else { return self.at(p) };
         let fall = self.fall(p);
         if fall <= 0.0 {
             return 0.0;
         }
         to.at(p).zip(ground()).map_or(0.0, |(to, ground)| (to - ground) * share * fall)
+    }
+
+    /// About how high the ground it goes by is at `p`, as its lattice has
+    /// it: where to look for the ground there. None: it doesn't go by the
+    /// ground, or found none about there.
+    pub fn ground_about(&self, p: Vec2) -> Option<f32> {
+        self.toward.as_ref().and_then(|(.., ground)| ground.about(p))
     }
 
     /// How far apart its lattice's points are, and from where to where
@@ -787,12 +835,12 @@ fn between(buf: &mut MeshBuf, a: u32, b: u32, lit: bool) -> u32 {
     (buf.positions.len() - 1) as u32
 }
 
-/// `buf`'s corners moved up as `by` says (how far, for where each is
-/// across): which of them moved.
-pub fn lift(buf: &mut MeshBuf, mut by: impl FnMut(Vec2) -> f32) -> Vec<u32> {
+/// `buf`'s corners moved up as `by` says (how far, for where each is):
+/// which of them moved.
+pub fn lift(buf: &mut MeshBuf, mut by: impl FnMut(Vec3) -> f32) -> Vec<u32> {
     let mut moved = Vec::new();
     for (k, p) in buf.positions.iter_mut().enumerate() {
-        let up = by(Vec2::new(p[0], p[2]));
+        let up = by(Vec3::from_array(*p));
         if up != 0.0 {
             p[1] += up;
             moved.push(k as u32);
@@ -802,10 +850,10 @@ pub fn lift(buf: &mut MeshBuf, mut by: impl FnMut(Vec2) -> f32) -> Vec<u32> {
 }
 
 /// The triangle `t` moved up as `by` says: whether any of it moved.
-pub fn lift_triangle(t: &mut [Vec3; 3], mut by: impl FnMut(Vec2) -> f32) -> bool {
+pub fn lift_triangle(t: &mut [Vec3; 3], mut by: impl FnMut(Vec3) -> f32) -> bool {
     let mut moved = false;
     for p in t.iter_mut() {
-        let up = by(p.xz());
+        let up = by(*p);
         p.y += up;
         moved |= up != 0.0;
     }
@@ -1183,7 +1231,7 @@ mod tests {
             dice(t, dab, &mut fine);
         }
         for t in &mut fine {
-            lift_triangle(t, |p| dab.at(p));
+            lift_triangle(t, |p| dab.at(p.xz()));
         }
         fine
     }
@@ -1397,7 +1445,7 @@ mod tests {
         for buf in &mut bufs {
             refine(buf, &dab);
             dice_mesh(buf, &dab);
-            moved.push(lift(buf, |p| dab.at(p)));
+            moved.push(lift(buf, |p| dab.at(p.xz())));
         }
         let mut refs: Vec<&mut MeshBuf> = bufs.iter_mut().collect();
         reface(&mut refs, &moved);
@@ -1443,7 +1491,7 @@ mod tests {
         let dab = Dab::even(Vec2::ZERO, 5.0, 2.0);
         refine(&mut buf, &dab);
         dice_mesh(&mut buf, &dab);
-        let moved = lift(&mut buf, |p| dab.at(p));
+        let moved = lift(&mut buf, |p| dab.at(p.xz()));
         reface(&mut [&mut buf], &[moved]);
         let mut wall = 0;
         for (p, n) in buf.positions.iter().zip(&buf.normals) {

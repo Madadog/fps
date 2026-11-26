@@ -603,20 +603,41 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     let (mut pieces, mut laid_pieces) = (Vec::new(), Vec::new());
     let solid = cut_up(world, &mut pieces);
     let laid = cut_up(draw.decals, &mut laid_pieces);
-    // A brush that goes by the ground finds how high it is under every
+    // A brush that goes by the ground finds where it is under every
     // corner it may move (before anything has): the same for corners one
-    // over another, so they move together.
-    let mut heights: HashMap<[i32; 2], Option<f32>> = HashMap::new();
+    // over another, so they move together; but where the ground steps
+    // (a wall's top and its foot, one over the other), each of them by
+    // how high it is itself, so the step closes up.
+    let mut heights: HashMap<[i32; 2], Option<Standing>> = HashMap::new();
     if dab.levels() {
         let reach = dab.radius * dab.radius;
         let tiles = &edits.tiles;
-        let drawn = drawn.iter().flat_map(|(key, ..)| tiles[key].buf.positions.iter().map(|p| Vec2::new(p[0], p[2])));
-        let corners = drawn.chain(pieces.iter().chain(&laid_pieces).flatten().map(|p| p.xz()));
-        for p in corners.filter(|p| p.distance_squared(dab.centre) < reach) {
-            heights.entry(spot(p)).or_insert_with(|| ground_at(world, p, level, dab.radius));
+        // (How high the corners of what faces up are at each place:
+        // those are ground themselves. And whether a wall's face has a
+        // corner there, one that faces neither up nor down: the ground
+        // may step there.)
+        let facing = |n: f32| if n > FACING { 1 } else if n < -FACING { -1 } else { 0 };
+        let drawn = drawn.iter().flat_map(|(key, ..)| tiles[key].buf.positions.iter().zip(&tiles[key].buf.normals).map(|(p, n)| (Vec3::from_array(*p), facing(n[1]))));
+        let faces = |t: [Vec3; 3]| facing((t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero().y);
+        let solid = solid.iter().flat_map(|(i, parts)| pieces[parts.clone()].iter().flatten().map(|p| (*p, faces(world.tri(*i)))));
+        let laid = laid.iter().flat_map(|(i, parts)| laid_pieces[parts.clone()].iter().flatten().map(|p| (*p, faces(draw.decals.tri(*i)))));
+        let mut spots: HashMap<[i32; 2], (Vec2, Vec<f32>, bool)> = HashMap::new();
+        for (p, faces) in drawn.chain(solid).chain(laid).filter(|(p, _)| p.xz().distance_squared(dab.centre) < reach) {
+            let at = spots.entry(spot(p.xz())).or_insert((p.xz(), Vec::new(), false));
+            if faces > 0 && !at.1.contains(&p.y) {
+                at.1.push(p.y);
+            }
+            at.2 |= faces == 0;
+        }
+        for (key, (p, facing_up, walled)) in spots {
+            heights.insert(key, standing(world, p, dab.ground_about(p).unwrap_or(level), dab.radius, facing_up, walled));
         }
     }
-    let by = |p: Vec2| dab.by(p, || heights.get(&spot(p)).copied().flatten());
+    // (What's solid, each corner as it stands; what's drawn, by what's
+    // solid there, where it's on it.)
+    let ground = |p: Vec3, on: bool| heights.get(&spot(p.xz())).copied().flatten().map(|ground| ground.under(p.y, on));
+    let by = |p: Vec3| dab.by(p.xz(), || ground(p, true));
+    let by_solid = |p: Vec3| dab.by(p.xz(), || ground(p, false));
     // Then moved: what's drawn (and faced as it now slopes), and what's
     // solid.
     let (mut bufs, mut moved) = (Vec::new(), Vec::new());
@@ -644,7 +665,7 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
         let parts = &mut pieces[parts];
         let mut changed = parts.len() > 1;
         for t in parts.iter_mut() {
-            changed |= reshape::lift_triangle(t, by);
+            changed |= reshape::lift_triangle(t, by_solid);
         }
         if changed {
             for p in parts.iter().flatten() {
@@ -824,9 +845,16 @@ const BURIED: f32 = 80.0;
 /// that face up there (a floor, the land: not a ceiling, nor the underside
 /// of anything), the nearest in height to the brush's level, looking up and
 /// down from a little over it. None: there's none, as far as the brush
-/// looks.
+/// looks. (Looked for a hair off `p`, [`ASIDE`]: `p` is as often as not a
+/// corner of the ground, and straight down onto a corner, between the
+/// triangles that meet there, can find none of them.)
 fn ground_at(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Option<f32> {
-    let reach = 2.0 * radius + 2.0;
+    ground_by(world, p + ASIDE, level, radius)
+}
+
+/// As [`ground_at`], right at `p`.
+fn ground_by(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Option<f32> {
+    let reach = reach(radius);
     let mut facing_up = |way: f32| {
         let (mut y, end) = (level + OVER, level + OVER + way * reach);
         // (Past whatever faces down on the way: a few of them, at most.)
@@ -836,7 +864,7 @@ fn ground_at(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Op
             }
             let (t, n) = world.raycast_static(Vec3::new(p.x, y, p.y), Vec3::new(p.x, end, p.y))?;
             let hit = y + (end - y) * t;
-            if n.y > 0.3 {
+            if n.y > FACING {
                 return Some(hit);
             }
             y = hit + way * 1e-3;
@@ -852,11 +880,150 @@ fn ground_at(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Op
 /// The ground's looked for from this far over a brush's level (m).
 const OVER: f32 = 0.75;
 
+/// How far up and down from its level a brush `radius` wide looks for
+/// the ground, and for what stands on it (m).
+fn reach(radius: f32) -> f32 {
+    2.0 * radius + 2.0
+}
+
+/// A surface that faces up at least this much (of its length, the way it
+/// faces) is ground to a brush: all but a wall's face, even a crag's.
+const FACING: f32 = 0.05;
+
+/// The ground's looked for this far off where it's asked after (m,
+/// across): not along any line triangles are cut on.
+const ASIDE: Vec2 = Vec2::new(0.0007, 0.0003);
+
+/// What's this near over or under the ground (m) is one with it to a
+/// brush: paving on the land under it, and they stay as far apart as
+/// they are. More than this is a step in the ground.
+const STEP: f32 = 0.01;
+
+/// Whether the ground at the heights `a` and `b` at `p` (across) is all
+/// one thing: nothing between them faces down, as the underside of an
+/// upper floor does over a lower one. (A wall's top and the floor at its
+/// foot are; so are the land and a rock on it.) Not counting what's
+/// right over the lower of them ([`BACKED`]): a floor's own underside,
+/// which a brush leaves over it here and there, where the two aren't cut
+/// alike (and by a wall the underside goes on under it, with its top).
+fn joined(world: &mut CollisionWorld, p: Vec2, a: f32, b: f32) -> bool {
+    let (low, high) = (a.min(b) + BACKED, a.max(b) - 1e-3);
+    [ASIDE, -ASIDE].into_iter().all(|aside| {
+        let (p, mut y) = (p + aside, low);
+        for _ in 0..6 {
+            if high - y < 1e-3 {
+                break;
+            }
+            let Some((t, n)) = world.raycast_static(Vec3::new(p.x, y, p.y), Vec3::new(p.x, high, p.y)) else { break };
+            if n.y < -FACING {
+                return false;
+            }
+            y += (high - y) * t + 1e-3;
+        }
+        true
+    })
+}
+
+/// A floor's own underside is no further over it than this (m), however
+/// a brush has left the two; another floor's underside is further up.
+const BACKED: f32 = 1.0;
+
+/// Where the ground a brush is at work on is at one place across: from
+/// how high to how high. One height, on a floor or a hillside; where it
+/// steps (at the edge of a wall, both its top and the floor at its foot),
+/// from the lowest to the highest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Standing {
+    low: f32,
+    high: f32,
+    /// As [`ground_at`] found it, if it found any.
+    found: Option<f32>,
+}
+
+impl Standing {
+    /// How high the ground is here to what's at the height `y` there: the
+    /// top of a step to what's at its top or over it, the foot of it to
+    /// what's at its foot or under it, itself to what's between. (So the
+    /// brush moves each by how far that is from where it wants the
+    /// ground, and a step is brought together; what's over or under the
+    /// ground, with it.) `on`: what's as good as on the ground found here
+    /// ([`STEP`]) goes by that, just as that does, wherever its own
+    /// corners are, and no nearer to it or further from it than it was:
+    /// what's drawn, which is to stay where what's solid is, and paving
+    /// drawn over the land. (Not what's solid itself: a corner of it that
+    /// went by another thing's height would stop short of where the
+    /// brush wants it when that got there, and what's drawn there, going
+    /// by it, would never stop.)
+    fn under(&self, y: f32, on: bool) -> f32 {
+        let at = y.clamp(self.low, self.high);
+        self.found.filter(|found| on && (at - found).abs() <= STEP).unwrap_or(at)
+    }
+}
+
+/// Where the ground is at `p` for a brush `radius` wide, about the height
+/// `level` there. `facing_up`: how high each of the corners there of what
+/// faces up is. Those are ground themselves, whatever's found looking
+/// down by `p` (at a wall's edge, its top or the floor at its foot, one or
+/// the other); unless they're another floor's, over or under this one,
+/// or further up or down than the brush looks. `walled`: a wall's face
+/// has a corner there, and the ground's looked for on every side of `p`:
+/// the top of the wall has none there, as often as not, nor has the
+/// floor. None: no ground there.
+fn standing(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32, mut facing_up: Vec<f32>, walled: bool) -> Option<Standing> {
+    facing_up.retain(|y| (y - level).abs() <= reach(radius));
+    // (Right at `p`, where what's drawn there is to stay on it. Unless
+    // that's none of the ground with corners there, or there's none: `p`
+    // is as often as not a corner of the ground, and straight down onto
+    // a corner, between the triangles that meet there, can find none of
+    // them, and something else under them. Then a hair off, if that's
+    // any better.)
+    let by_a_corner = |found: Option<f32>, corners: &[f32]| found.is_some_and(|found| corners.is_empty() || corners.iter().any(|y| (y - found).abs() < 0.05));
+    let here = ground_by(world, p, level, radius);
+    let found = if by_a_corner(here, &facing_up) { here } else { ground_at(world, p, level, radius).filter(|near| here.is_none() || by_a_corner(Some(*near), &facing_up)).or(here) };
+    let stepped = facing_up.iter().any(|y| found.is_some_and(|found| (y - found).abs() > STEP));
+    if walled && !stepped {
+        // (Eight ways: one at least is over a wall's top from its
+        // sharpest corner.)
+        let sides = (0..8).map(|k| Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4).rotate(ASIDE));
+        facing_up.extend(sides.filter_map(|aside| ground_by(world, p + aside, level, radius)));
+    }
+    // (From the ground found, or failing that the nearest of the rest to
+    // where it should be, outwards. What's as good as there already is
+    // no step.)
+    let from = found.or_else(|| facing_up.iter().copied().min_by(|a, b| (a - level).abs().total_cmp(&(b - level).abs())))?;
+    facing_up.sort_by(|a, b| (a - from).abs().total_cmp(&(b - from).abs()));
+    let (mut low, mut high) = (from, from);
+    for y in facing_up {
+        if y < low - STEP && joined(world, p, y, low) {
+            low = y;
+        } else if y > high + STEP && joined(world, p, high, y) {
+            high = y;
+        } else if y >= low - STEP && y <= high + STEP {
+            (low, high) = (low.min(y), high.max(y));
+        }
+    }
+    Some(Standing { low, high, found })
+}
+
 /// How high the ground is at each point of the lattice over a brush
-/// ([`Grid::over`]: [`ground_at`] each).
+/// ([`Grid::over`]: [`ground_at`] each). Found from the middle of the
+/// brush outwards, each point's looked for about as high as it's been
+/// found next to it (nearest the brush's own height, of those), so a
+/// steep hillside is followed up and down as far as the brush is wide,
+/// and a floor isn't lost for one over or under it.
 fn ground(world: &mut CollisionWorld, at: Vec3, radius: f32) -> Grid {
     let mut grid = Grid::over(at.xz(), radius);
-    grid.values = grid.points().map(|p| ground_at(world, p, at.y, radius)).collect();
+    let (n, points) = (grid.n as i32, grid.points().collect::<Vec<Vec2>>());
+    let mut order: Vec<usize> = (0..points.len()).collect();
+    order.sort_by(|a, b| points[*a].distance_squared(at.xz()).total_cmp(&points[*b].distance_squared(at.xz())));
+    let mut values: Vec<Option<f32>> = vec![None; points.len()];
+    for k in order {
+        let (i, j) = (k as i32 % n, k as i32 / n);
+        let next = (-1..=1).flat_map(|dj| (-1..=1).map(move |di| (i + di, j + dj))).filter(|(i, j)| (0..n).contains(i) && (0..n).contains(j));
+        let known = next.filter_map(|(i, j)| values[(j * n + i) as usize]).min_by(|a, b| (a - at.y).abs().total_cmp(&(b - at.y).abs()));
+        values[k] = ground_at(world, points[k], known.unwrap_or(at.y), radius);
+    }
+    grid.values = values;
     grid
 }
 
@@ -1708,6 +1875,47 @@ mod tests {
         for (x, z) in Site::about(begun, 2.5) {
             let (y, drawn) = (site.solid(x, z).unwrap(), site.drawn(x, z).unwrap());
             assert!((y - begun.y).abs() < 0.01 && (drawn - y).abs() < 4e-3, "at {x}, {z}: {y} (drawn at {drawn}), not {}", begun.y);
+        }
+    }
+
+    #[test]
+    fn a_wall_is_levelled_and_worn_down_like_a_bump_in_the_ground() {
+        // A maze's wall is a step in the ground: its top three metres
+        // right over the floor at its foot. A brush that levels brings
+        // both to the height its stroke began at; one that smooths, the
+        // top down and the floor by it up. (Top and foot moved as one,
+        // being one over the other: the wall stood as tall as ever, and
+        // where one of them was found for the ground and the other moved
+        // by it, spikes went up out of the floor and the walls.)
+        for brush in [Brush::Flatten, Brush::Smooth] {
+            for turn in [0.8, 2.4] {
+                let mut site = maze_site();
+                site.w.resource_mut::<Player>().yaw += turn;
+                (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (4.0, 3.0);
+                let at = site.aim();
+                let about = |site: &mut Site, reach: f32| -> Vec<(f32, f32)> { Site::about(at, reach).into_iter().filter_map(|(x, z)| site.solid(x, z).zip(site.drawn(x, z))).collect() };
+                let high = |all: &[(f32, f32)]| all.iter().fold(f32::MIN, |high, (solid, drawn)| high.max(*solid).max(*drawn));
+                assert!((high(&about(&mut site, 1.5)) - 3.0).abs() < 1e-3 && at.y < 0.5, "{brush:?}, turned {turn}: a wall by {at}");
+                site.hold(Spawnable::Brush(brush), 160);
+                // Nothing's gone up over the walls' tops or down under
+                // the floor, drawn or solid.
+                let all = about(&mut site, 4.5);
+                let within = |y: f32| y > -0.01 && y < 3.01;
+                assert!(all.len() > 30 && all.iter().all(|(solid, drawn)| within(*solid) && within(*drawn)), "{brush:?}, turned {turn}: {:?}", all.iter().find(|(solid, drawn)| !(within(*solid) && within(*drawn))));
+                // (Nor any corner of a wall's face, which stands on edge
+                // and isn't found from above.)
+                let handles: Vec<Handle<Mesh>> = site.w.query::<&Mesh3d>().iter(&site.w).map(|m| m.0.clone()).collect();
+                let meshes = site.w.resource::<Assets<Mesh>>();
+                let corners = handles.iter().filter_map(|h| meshes.get(h)?.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()).flatten();
+                let highest = corners.fold(f32::MIN, |high, p| high.max(p[1]));
+                assert!(highest < 3.01, "{brush:?}, turned {turn}: a corner drawn at {highest}");
+                let middle = about(&mut site, 1.5);
+                let level = |y: f32| (y - at.y).abs() < 0.03;
+                match brush {
+                    Brush::Flatten => assert!(middle.iter().all(|(solid, drawn)| level(*solid) && level(*drawn)), "turned {turn}: not all at {}: {:?}", at.y, middle.iter().find(|(solid, drawn)| !(level(*solid) && level(*drawn)))),
+                    _ => assert!(high(&middle) < 2.5, "turned {turn}: still {} high", high(&middle)),
+                }
+            }
         }
     }
 
