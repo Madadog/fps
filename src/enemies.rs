@@ -8497,6 +8497,31 @@ mod tests {
     }
 
     #[test]
+    fn falling_off_the_world_to_its_death_it_falls_on_as_fast() {
+        // Falling fast off the bottom of the world, with the settings saying
+        // that kills: its corpse falls on as fast as it fell, and faster (no
+        // limit on how fast a ragdoll goes down there, with nothing to go
+        // through).
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        app.world_mut().resource_mut::<PlayerSettings>().out_of_bounds = OutOfBounds::Kill;
+        let limit = app.world().resource::<CurrentWorld>().fall_limit();
+        let e = put(&mut app, Species::Walker, Vec3::new(0.0, limit + 2.0, 0.0));
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.body.vel = Vec3::new(4.0, -40.0, 0.0);
+        let mut fell = Vec3::ZERO;
+        while brain(&app, e).alive() {
+            fell = brain(&app, e).body.vel;
+            app.update();
+        }
+        for _ in 0..10 {
+            app.update();
+        }
+        let (r, props) = (app.world().resource::<crate::ragdoll::Ragdolls>(), app.world().resource::<Props>());
+        let going: Vec<Vec3> = r.bodies().concat().iter().map(|b| props.physics.velocity_at(*b, props.physics.pose(*b).unwrap().0)).collect();
+        assert!(!going.is_empty() && going.iter().all(|v| v.y < fell.y), "fell at {fell} before, its parts going {going:?} after");
+    }
+
+    #[test]
     fn knocked_or_killed_as_it_gets_up_a_walker_falls_from_there() {
         // Up from lying limp, its ragdoll halfway eased into its model, then
         // knocked again (or killed): one ragdoll, laid from where the old one

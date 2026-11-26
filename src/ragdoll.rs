@@ -77,7 +77,9 @@ pub const LIFE: (f32, f32) = (6.0, 9.0);
 const SHRINK: f32 = 0.5;
 /// How far a part may swing from as it was (radians, each way about each
 /// axis), unless it says otherwise; and how fast any part may go (m/s: thin
-/// ones mustn't pass through walls).
+/// ones mustn't pass through walls), but off the bottom of the world (with
+/// nothing there to pass through, one that's fallen off it, or died of
+/// falling off it, goes on as fast as it fell, and faster).
 pub const SWING: f32 = 0.9;
 const FASTEST: f32 = 25.0;
 /// Limp, it gets up once its root has gone slower than the first (m/s) for
@@ -795,7 +797,7 @@ pub(crate) fn follow(
             return true;
         }
         if c.owner.is_some() {
-            return keep(c, physics, &mut transforms, 1.0);
+            return keep(c, physics, &mut transforms, 1.0, floor);
         }
         let lost = c.pieces.iter().any(|p| transforms.get(p.entity).is_err());
         let shrink = ((c.life + SHRINK - c.age) / SHRINK).clamp(0.0, 1.0);
@@ -808,7 +810,7 @@ pub(crate) fn follow(
             }
             return false;
         }
-        keep(c, physics, &mut transforms, shrink)
+        keep(c, physics, &mut transforms, shrink, floor)
     });
 }
 
@@ -830,9 +832,12 @@ fn rise(c: &mut Corpse, (pos, vel): (Vec3, Vec3), floor: f32, dt: f32, world: &m
 }
 
 /// A ragdoll's parts drawn where their bodies are, so big (1: as they
-/// were), none going too fast. True: it's kept.
-fn keep(c: &Corpse, physics: &mut Physics, transforms: &mut Query<&mut Transform, (Without<Creature>, Without<Camera>)>, shrink: f32) -> bool {
-    for &b in &c.bodies {
+/// were), none going too fast (above `floor`, the bottom of the world:
+/// [`FASTEST`]). True: it's kept.
+fn keep(c: &Corpse, physics: &mut Physics, transforms: &mut Query<&mut Transform, (Without<Creature>, Without<Camera>)>, shrink: f32, floor: f32) -> bool {
+    // (All of it, or none: by where its root is.)
+    let off = c.bodies.first().and_then(|&b| physics.pose(b)).is_some_and(|(pos, _)| pos.y < floor);
+    for &b in c.bodies.iter().filter(|_| !off) {
         physics.cap_speed(b, FASTEST);
     }
     for p in &c.pieces {
