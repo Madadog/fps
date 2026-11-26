@@ -1441,6 +1441,13 @@ fn player_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         let safe = egui::Slider::new(&mut p.safe_fall, 0.0..=40.0).suffix(" m").text("falls up to this don't hurt");
         ui.add_enabled(p.fall_damage > 0.0, safe);
         ui.end_row();
+        ui.label("Off the world").on_hover_text("Falling off the bottom of the world: you, creatures, props and vehicles");
+        ui.horizontal(|ui| {
+            for oob in crate::OutOfBounds::ALL {
+                ui.selectable_value(&mut p.out_of_bounds, oob, oob.name()).on_hover_text(oob.about());
+            }
+        });
+        ui.end_row();
         ui.label("Fly speed");
         ui.add(egui::Slider::new(&mut p.fly_speed, 2.0..=30.0).suffix(" m/s"));
         ui.end_row();

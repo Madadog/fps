@@ -4766,7 +4766,12 @@ fn drive(
             bodies.push((Who::Creature(e), c.brain.side, c.brain.body.pos, c.brain.species.girth() * 0.5));
         }
     }
-    let limit = current.as_ref().map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    // (Off the bottom of the world, gone; unless the settings say it falls
+    // on.)
+    let limit = match settings.out_of_bounds {
+        crate::OutOfBounds::Nothing => f32::NEG_INFINITY,
+        _ => current.as_ref().map_or(f32::NEG_INFINITY, |c| c.fall_limit()),
+    };
     for (e, mut ride) in &mut rides {
         let ride = &mut *ride;
         // (In it, and in the driver's seat.)

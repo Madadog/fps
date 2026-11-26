@@ -1055,6 +1055,12 @@ fn suffer(
     combat.died = (combat.died - dt).max(0.0);
     combat.grace = (combat.grace - dt).max(0.0);
     combat.hurt_through(fall_damage(player.landed, &settings));
+    // Fallen off the world, with the settings saying that kills (not
+    // flying through walls, nor dead already): dead, at once.
+    let off = current.as_ref().is_some_and(|c| player.pos.y < c.fall_limit());
+    if off && settings.out_of_bounds == crate::OutOfBounds::Kill && player.mode != crate::player::MoveMode::Noclip && !player.dead && combat.health > 0.0 {
+        (combat.health, combat.hurt) = (0.0, true);
+    }
     if combat.hurt {
         combat.hurt = false;
         sfx.play(if combat.health > 0.0 { Sound::Hurt } else { Sound::Death });
@@ -1258,28 +1264,61 @@ const LANDED: f32 = 320.0;
 mod tests {
     use super::*;
 
+    /// What [`suffer`] needs: the player in a small maze, a frame of 1/60 s,
+    /// with 3D models or not.
+    fn suffering(models: bool) -> World {
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(Combat::default());
+        w.insert_resource(Arsenal::default());
+        w.insert_resource(PlayerSettings::default());
+        let mut player = Player::default();
+        player.pos = Vec3::new(30.0, 1.0, 30.0);
+        w.insert_resource(player);
+        let s = crate::MazeSettings { size_2d: [4, 4], ..default() };
+        let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+        let bp = s.build_params();
+        w.insert_resource(CurrentWorld { level: crate::Level::Maze { maze, build: bp, polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 });
+        w.insert_resource(Sfx::default());
+        w.insert_resource(GameState { menu_open: false, models, ..default() });
+        w
+    }
+
+    #[test]
+    fn off_the_world_the_player_dies_only_if_the_settings_say_so() {
+        // Fallen below the world: dead at once with the settings at kill
+        // (not flying through walls); else not (put back, or falling on:
+        // see `crate::player`).
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::OutOfBounds;
+        for oob in OutOfBounds::ALL {
+            for noclip in [false, true] {
+                let mut w = suffering(true);
+                w.resource_mut::<PlayerSettings>().out_of_bounds = oob;
+                let limit = w.resource::<CurrentWorld>().fall_limit();
+                {
+                    let mut p = w.resource_mut::<Player>();
+                    p.pos.y = limit - 5.0;
+                    if noclip {
+                        p.mode = crate::player::MoveMode::Noclip;
+                    }
+                }
+                w.run_system_once(suffer).unwrap();
+                let killed = (w.resource::<Combat>().deaths, w.resource::<Player>().dead) == (1, true);
+                assert_eq!(killed, oob == OutOfBounds::Kill && !noclip, "{oob:?}, noclip {noclip}");
+                // (Dead, once.)
+                w.run_system_once(suffer).unwrap();
+                assert!(w.resource::<Combat>().deaths <= 1);
+            }
+        }
+    }
+
     #[test]
     fn a_hard_blow_knocks_the_player_down_and_death_lies_a_while() {
         use bevy::ecs::system::RunSystemOnce;
-        let world = |models: bool| {
-            let mut w = World::new();
-            let mut time = Time::<()>::default();
-            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
-            w.insert_resource(time);
-            w.insert_resource(Combat::default());
-            w.insert_resource(Arsenal::default());
-            w.insert_resource(PlayerSettings::default());
-            let mut player = Player::default();
-            player.pos = Vec3::new(30.0, 1.0, 30.0);
-            w.insert_resource(player);
-            let s = crate::MazeSettings { size_2d: [4, 4], ..default() };
-            let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
-            let bp = s.build_params();
-            w.insert_resource(CurrentWorld { level: crate::Level::Maze { maze, build: bp, polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 });
-            w.insert_resource(Sfx::default());
-            w.insert_resource(GameState { menu_open: false, models, ..default() });
-            w
-        };
+        let world = suffering;
         // A blow of 70 of 100: no more than staggered; 80, knocked down;
         // however long the frame it comes in (a hitch of a fifth of a
         // second, or half of one, as much as the blow's moment).

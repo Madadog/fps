@@ -45,7 +45,7 @@ use crate::combat::Weapon;
 use crate::enemies::Landed;
 use crate::javelin::{Flight, LEAD};
 use crate::sfx::{Sfx, Sound};
-use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
+use crate::{CellTracker, CurrentWorld, GameState, MainCamera, OutOfBounds, PlayerSettings};
 
 /// The body's size and how hard it falls (the worlds are made for them).
 pub use procedural::body::{GRAVITY, HALF, RADIUS};
@@ -911,9 +911,10 @@ fn movement(
     }
 
     // Fell out of the world: back to the start of a maze, or to the last
-    // place stood on.
+    // place stood on (if the settings say so: else dead, or falling on).
     if let Some(current) = &current
         && p.pos.y < current.fall_limit()
+        && settings.out_of_bounds == OutOfBounds::Warp
     {
         let cell = current.respawn_cell(&tracker);
         let facing = if cell == current.start() { current.start_facing() } else { p.look_rotation() * Vec3::NEG_Z };
@@ -2025,6 +2026,36 @@ mod tests {
             w.run_system_once(movement).unwrap();
             let p = w.resource::<Player>();
             assert_eq!((p.heading - p.yaw).abs() < 1e-6, !third_person);
+        }
+    }
+
+    #[test]
+    fn off_the_world_the_player_is_put_back_only_if_the_settings_say_so() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Fallen below the world: put back on it with the settings at warp
+        // (as it's always been); else left to fall (or die: see
+        // `crate::combat`).
+        for oob in OutOfBounds::ALL {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<KeyCode>::default());
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(floor_world(None));
+            w.insert_resource(PlayerSettings { out_of_bounds: oob, ..default() });
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(CellTracker::default());
+            let s = crate::MazeSettings { size_2d: [4, 4], ..default() };
+            let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+            let level = crate::Level::Maze { maze, build: s.build_params(), polygons: (0, 0) };
+            let current = CurrentWorld { level, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 };
+            let limit = current.fall_limit();
+            w.insert_resource(current);
+            w.insert_resource(Player { pos: Vec3::new(0.0, limit - 5.0, 0.0), ..default() });
+            w.run_system_once(movement).unwrap();
+            let p = w.resource::<Player>();
+            assert_eq!(p.pos.y > limit, oob == OutOfBounds::Warp, "{oob:?}: at {}", p.pos);
         }
     }
 

@@ -248,6 +248,49 @@ impl MazeSettings {
     }
 }
 
+/// What falling off the bottom of the world (below
+/// [`CurrentWorld::fall_limit`]) does to whoever and whatever falls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OutOfBounds {
+    /// Back onto it: the player where they last stood (in a maze, at the
+    /// start), a creature where it appeared (an ally by the player). Props
+    /// and vehicles, with nowhere to be put back, are gone.
+    #[default]
+    Warp,
+    /// Dead: the player (back at the start, as after any death), creatures;
+    /// props and vehicles gone.
+    Kill,
+    /// Nothing: they fall on, all of them.
+    Nothing,
+}
+
+impl OutOfBounds {
+    pub const ALL: [OutOfBounds; 3] = [OutOfBounds::Warp, OutOfBounds::Kill, OutOfBounds::Nothing];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            OutOfBounds::Warp => "Back on it",
+            OutOfBounds::Kill => "Dies",
+            OutOfBounds::Nothing => "Falls on",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            OutOfBounds::Warp => "You're put back where you last stood, creatures where they appeared (allies by you); props and vehicles are gone",
+            OutOfBounds::Kill => "You die (and come back at the start), creatures die; props and vehicles are gone",
+            OutOfBounds::Nothing => "Everything falls on, for good",
+        }
+    }
+
+    /// The one named `name` by the start of its name in the code (warp,
+    /// kill, nothing), any case.
+    pub fn named(name: &str) -> Option<OutOfBounds> {
+        let name = name.to_lowercase();
+        OutOfBounds::ALL.into_iter().find(|o| !name.is_empty() && format!("{o:?}").to_lowercase().starts_with(&name))
+    }
+}
+
 #[derive(Resource, Clone, Debug)]
 pub struct PlayerSettings {
     pub sensitivity: f32,
@@ -261,6 +304,9 @@ pub struct PlayerSettings {
     /// for each metre more (none: no fall damage).
     pub safe_fall: f32,
     pub fall_damage: f32,
+    /// What falling off the bottom of the world does (to the player,
+    /// creatures, props and vehicles alike).
+    pub out_of_bounds: OutOfBounds,
     /// What the body is to the world: a capsule or a cylinder.
     pub body: player::BodyShape,
     /// Full health.
@@ -491,6 +537,7 @@ impl Default for PlayerSettings {
             swim_speed: 3.5,
             safe_fall: 10.0,
             fall_damage: 3.0,
+            out_of_bounds: OutOfBounds::Warp,
             body: player::BodyShape::Capsule,
             health: 100.0,
             weapon: Weapon::Gun,

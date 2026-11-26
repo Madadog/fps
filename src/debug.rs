@@ -37,9 +37,10 @@
 //!   default; the census marks one in a vehicle `@`, one on its way to one
 //!   `>`), creaturefall (0|1: hard landings hurt creatures as they do the
 //!   player; off by default), friendlyfire (0|1: shots, blasts and blades
-//!   hurt their own side too; off by default), toughness (how many times
-//!   as much they take), health (the player's full health), armed (their
-//!   share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
+//!   hurt their own side too; off by default), oob (warp|kill|nothing: what
+//!   falling off the bottom of the world does; warp by default), toughness
+//!   (how many times as much they take), health (the player's full health),
+//!   armed (their share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
 //!   gun=0|1 also works), weapons (all, or a list: the ones carried, in
 //!   that order, as if picked up so),
@@ -885,6 +886,12 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("friendlyfire") {
         player_settings.friendly_fire = n != 0.0;
+    }
+    if let Some(v) = shot.get("oob") {
+        match crate::OutOfBounds::named(v) {
+            Some(oob) => player_settings.out_of_bounds = oob,
+            None => warn!("oob={v}: not warp, kill or nothing"),
+        }
     }
     if let Some(v) = shot.get("spawn") {
         // (box:NAME for ammunition or health: rockets alone is the launcher.)

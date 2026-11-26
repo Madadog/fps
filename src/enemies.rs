@@ -127,7 +127,7 @@ use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet,
 use crate::sfx::{Cry, Pcm, Sfx, Sound};
 use crate::spawn::Spawned;
 use crate::vehicles::{Approach, Car, Goal, Kind};
-use crate::{CellTracker, CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
+use crate::{CellTracker, CurrentWorld, GameState, MainCamera, MazeEntity, OutOfBounds, PlayerSettings};
 
 /// Centipedes: how big each segment is (radius, m; it rests on the floor),
 /// how far apart they follow each other (m), and how many there are to
@@ -828,6 +828,8 @@ pub struct Senses<'a> {
     pub watch: Option<(Vec3, Vec3, f32)>,
     /// The vehicles, for walkers to drive.
     pub vehicles: Vec<Car>,
+    /// What falling off the bottom of the world does to a creature.
+    pub out_of_bounds: OutOfBounds,
 }
 
 impl<'a> Senses<'a> {
@@ -844,6 +846,7 @@ impl<'a> Senses<'a> {
             hover: if three { 0.0 } else { 1.2 },
             watch: None,
             vehicles: Vec::new(),
+            out_of_bounds: OutOfBounds::Warp,
         }
     }
 
@@ -1679,6 +1682,22 @@ impl Brain {
     /// centipede comes apart in [`Brain::split`]).
     pub fn wound(&mut self, part: usize, damage: f32, by: Who) -> bool {
         self.suffer(part, damage, Some(by))
+    }
+
+    /// Killed outright, by no one (fallen off the world): a centipede's
+    /// every segment (it comes apart in [`Brain::split`]).
+    pub fn kill(&mut self) {
+        if self.dead {
+            return;
+        }
+        if self.species == Species::Centipede {
+            for s in &mut self.segments {
+                s.health = 0.0;
+            }
+            return;
+        }
+        self.health = 0.0;
+        self.die(if self.species == Species::Bomber { 0.12 } else { 0.6 });
     }
 
     /// Take `damage` (on segment `part`) from no one (a hard landing): as a
@@ -2687,9 +2706,14 @@ impl Brain {
 
     /// Off the bottom of the world: back where it appeared; an ally, by
     /// the player instead (at the middle of where they are), so as not to
-    /// be left behind for good.
+    /// be left behind for good. Or, as the settings say, dead, or left to
+    /// fall.
     fn fallen(&mut self, s: &Senses) {
-        if self.body.pos.y < s.level.fall_limit() {
+        let off = self.body.pos.y < s.level.fall_limit();
+        if off && s.out_of_bounds == OutOfBounds::Kill {
+            self.kill();
+        }
+        if off && s.out_of_bounds == OutOfBounds::Warp {
             self.reset_body();
             if self.side == Side::Ally
                 && let Some(cell) = s.targets.first().and_then(|t| t.cell)
@@ -4588,6 +4612,7 @@ fn think(
     // What the player's looking at: a little more than what's on the screen.
     let (eye, dir) = player.sight();
     senses.watch = Some((eye, dir, (player_settings.fov.to_radians() * 0.68).cos()));
+    senses.out_of_bounds = player_settings.out_of_bounds;
     let living = creatures.iter().filter(|(_, c, _)| c.brain.alive());
     senses.targets.extend(living.map(|(e, c, _)| c.brain.target(Who::Creature(e))));
     // The vehicles (those creatures are on their way to, claimed).
@@ -5527,6 +5552,34 @@ mod tests {
             }
         }
         assert!(struck, "never went for the enemy (hunting {:?})", ally.quarry);
+    }
+
+    #[test]
+    fn off_the_world_a_creature_is_put_back_killed_or_left_as_the_settings_say() {
+        let (current, mut world) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let player = standing(&current, 0);
+        let home = standing(&current, 5).pos;
+        for oob in OutOfBounds::ALL {
+            let mut rng = Rng::new(5);
+            let mut b = Brain::new(Species::Walker, home, 1.0, &mut rng);
+            b.body.pos.y = current.fall_limit() - 5.0;
+            let mut senses = Senses::new(&mut world, &current, &player, Some(0));
+            senses.out_of_bounds = oob;
+            b.think(&mut senses, &cfg, &mut rng, DT);
+            let back = b.body.pos.distance(home) < 0.5;
+            let want = match oob {
+                OutOfBounds::Warp => (true, true),
+                OutOfBounds::Kill => (false, false),
+                OutOfBounds::Nothing => (false, true),
+            };
+            assert_eq!((back, b.alive()), want, "{oob:?}: at {}, alive {}", b.body.pos, b.alive());
+        }
+        // A centipede killed so: every segment.
+        let mut rng = Rng::new(5);
+        let mut c = Brain::new(Species::Centipede, home, 1.0, &mut rng);
+        c.kill();
+        assert!(c.segments.iter().all(|s| s.health <= 0.0) && c.split(&mut rng).is_empty() && !c.alive());
     }
 
     #[test]

@@ -535,7 +535,7 @@ fn simulate(
     mut world: ResMut<CollisionWorld>,
     mut state: ResMut<Props>,
     mut props: Query<(Entity, &Prop, &mut Transform, &mut MeshMaterial3d<PropMaterial>)>,
-    (grip, assets): (Res<Grip>, Option<Res<PropAssets>>),
+    (grip, assets, rules): (Res<Grip>, Option<Res<PropAssets>>, Res<crate::PlayerSettings>),
     mut sfx: ResMut<Sfx>,
     mut removed: RemovedComponents<Prop>,
     (settings, mut readout, swell): (Res<PhysicsSettings>, ResMut<PhysicsReadout>, Option<ResMut<crate::swell::Swell>>),
@@ -674,7 +674,12 @@ fn simulate(
         readout.record(state.physics.last);
     }
 
-    let limit = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    // (Off the bottom of the world, gone; unless the settings say it falls
+    // on.)
+    let limit = match rules.out_of_bounds {
+        crate::OutOfBounds::Nothing => f32::NEG_INFINITY,
+        _ => current.map_or(f32::NEG_INFINITY, |c| c.fall_limit()),
+    };
     world.boxes_mut().clear();
     world.skip = 0..0;
     for (id, prop, mut tf, mut material) in &mut props {
