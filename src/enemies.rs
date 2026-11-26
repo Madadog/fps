@@ -8522,6 +8522,48 @@ mod tests {
     }
 
     #[test]
+    fn lying_limp_it_falls_off_the_world_as_the_settings_say_as_fast() {
+        // A walker knocked limp and falling fast off the bottom of the
+        // world: with the settings saying that kills, it dies lying limp,
+        // the same ragdoll falling on (a corpse) as fast as it fell, and
+        // faster; saying it falls on, it lies on falling, alive; saying
+        // it's put back, it's back where it appeared.
+        let ground = HALF + RADIUS;
+        for oob in OutOfBounds::ALL {
+            let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+            app.world_mut().resource_mut::<PlayerSettings>().out_of_bounds = oob;
+            let limit = app.world().resource::<CurrentWorld>().fall_limit();
+            let e = put(&mut app, Species::Walker, Vec3::new(0.0, limit + 15.0, 0.0));
+            for _ in 0..3 {
+                app.update();
+            }
+            {
+                let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+                (c.brain.knocked, c.brain.body.vel) = (true, Vec3::new(3.0, -20.0, 0.0));
+            }
+            app.update();
+            assert!(brain(&app, e).limp, "{oob:?}: not limp");
+            let bodies = app.world().resource::<crate::ragdoll::Ragdolls>().bodies();
+            let mut fell = Vec3::ZERO;
+            for _ in 0..40 {
+                fell = brain(&app, e).body.vel;
+                app.update();
+            }
+            let b = brain(&app, e);
+            let (r, props) = (app.world().resource::<crate::ragdoll::Ragdolls>(), app.world().resource::<Props>());
+            match oob {
+                OutOfBounds::Warp => assert!(b.alive() && !b.limp && b.body.pos.y > limit, "{oob:?}: at {}", b.body.pos),
+                _ => {
+                    assert!(b.alive() == (oob == OutOfBounds::Nothing) && b.body.pos.y < limit, "{oob:?}: alive {} at {}", b.alive(), b.body.pos);
+                    assert_eq!(r.bodies(), bodies, "{oob:?}: not the same ragdoll");
+                    let now = props.physics.velocity_at(bodies[0][0], props.physics.pose(bodies[0][0]).unwrap().0);
+                    assert!(fell.y < -25.0 && now.y < fell.y, "{oob:?}: fell at {fell}, going {now} after");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn knocked_falling_fast_a_walker_is_laid_where_it_is_not_a_frame_behind() {
         // Knocked limp in the air going down at 30 m/s: its ragdoll's laid
         // where its body is now (its root as far from the body as one laid

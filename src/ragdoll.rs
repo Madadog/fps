@@ -632,10 +632,13 @@ pub(crate) fn follow(
     mut creatures: Query<&mut Creature>,
     mut player: ResMut<Player>,
     mut gibs: ResMut<Gibs>,
+    settings: Res<crate::PlayerSettings>,
 ) {
     let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
     let physics = &mut props.physics;
     let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    let oob = settings.out_of_bounds;
+    let warp = oob == crate::OutOfBounds::Warp;
     let ragdolls = &mut *ragdolls;
     // Blasts: every part reached thrown (not through walls); a corpse torn
     // apart by one that would have torn apart what it was. (A living
@@ -702,8 +705,9 @@ pub(crate) fn follow(
             return true;
         }
         // Limp and living: kept with the root part; up again once that's
-        // lain still a while (or it's fallen off the world: then it falls
-        // as it would). Killed meanwhile, it's a corpse.
+        // lain still a while (or it's fallen off the world, to be put back
+        // on it, if that's what's done: else it falls on lying limp, dead of
+        // it or not). Killed meanwhile, it's a corpse.
         let root = c.bodies.first().and_then(|&b| physics.pose(b).map(|(pos, rot)| (b, pos, rot)));
         let up = match (c.owner, root) {
             (Some(Owner::Creature(who)), Some((body, pos, rot))) => match creatures.get_mut(who) {
@@ -711,6 +715,12 @@ pub(crate) fn follow(
                     let vel = physics.velocity_at(body, pos);
                     let b = &mut creature.brain;
                     (b.body.pos, b.body.vel) = (pos, vel);
+                    // Fallen off the world lying limp, with the settings
+                    // saying that kills: dead where it falls, this its
+                    // corpse, falling on as fast.
+                    if pos.y < floor && oob == crate::OutOfBounds::Kill {
+                        b.kill();
+                    }
                     let chain: Vec<Vec3> = if c.chain { c.bodies.iter().filter_map(|&s| physics.pose(s).map(|p| p.0)).collect() } else { Vec::new() };
                     if c.chain {
                         b.lie(&chain);
@@ -733,7 +743,7 @@ pub(crate) fn follow(
                     }
                     // (Not while the gravity gun holds it, nor a statue
                     // while it's watched.)
-                    match rise(c, (pos, vel), floor, dt, &mut world, b.held, b.stone()) {
+                    match rise(c, (pos, vel), floor, warp, dt, &mut world, b.held, b.stone()) {
                         Some(at) => {
                             match c.chain {
                                 true => b.get_up_chain(&chain),
@@ -776,7 +786,7 @@ pub(crate) fn follow(
             (Some(Owner::Player), Some((body, pos, rot))) if player.limp || player.dead => {
                 let vel = physics.velocity_at(body, pos);
                 (player.pos, player.vel) = (pos, vel);
-                match rise(c, (pos, vel), floor, dt, &mut world, false, false).filter(|_| !player.dead) {
+                match rise(c, (pos, vel), floor, warp, dt, &mut world, false, false).filter(|_| !player.dead) {
                     Some(at) => {
                         let ahead = rot * Vec3::NEG_Z;
                         player.get_up(at, (-ahead.x).atan2(-ahead.z));
@@ -828,13 +838,16 @@ pub(crate) fn follow(
 /// Whether a living ragdoll whose root is at `pos` going at `vel` gets up
 /// now, and where: lain still long enough (or long enough whatever) and
 /// with room to stand, unless it's `held` (by the gravity gun) or `stone`
-/// (a statue watched: lying still all the same, it's up once it isn't); or
-/// fallen off the world (up at once, to fall on).
-fn rise(c: &mut Corpse, (pos, vel): (Vec3, Vec3), floor: f32, dt: f32, world: &mut CollisionWorld, held: bool, stone: bool) -> Option<Vec3> {
+/// (a statue watched: lying still all the same, it's up once it isn't).
+/// Fallen off the world (below `floor`): up at once, to be put back on it,
+/// if that's what's done (`warp`); else never, falling on as it is (dead
+/// of it, or not: [`crate::OutOfBounds`]), as fast as it fell.
+#[allow(clippy::too_many_arguments)]
+fn rise(c: &mut Corpse, (pos, vel): (Vec3, Vec3), floor: f32, warp: bool, dt: f32, world: &mut CollisionWorld, held: bool, stone: bool) -> Option<Vec3> {
     c.still = if vel.length() < STILL.0 && !held { c.still + dt } else { 0.0 };
     let rested = c.still >= STILL.1 && c.age >= STILL.2;
     if pos.y < floor {
-        Some(pos)
+        warp.then_some(pos)
     } else if !held && !stone && (rested || c.age >= LIMP) {
         standing_room(world, pos)
     } else {
@@ -900,6 +913,7 @@ mod tests {
         time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
         w.insert_resource(time);
         w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(crate::PlayerSettings::default());
         w.insert_resource(Ragdolls::default());
         w.insert_resource(Player::default());
         w.insert_resource(Gibs::new(400));
@@ -1180,6 +1194,38 @@ mod tests {
             }
             step(&mut w, (LIFE.1 * 60.0) as usize + 60);
             assert_eq!(w.resource::<Ragdolls>().count(), 0);
+        }
+    }
+
+    #[test]
+    fn lying_limp_off_the_world_the_player_gets_up_only_to_be_put_back() {
+        // The player's ragdoll fallen below the bottom of the world (a small
+        // maze's), going fast: up at once to be put back on it, with the
+        // settings saying so; else lying on, falling as fast (to die of it,
+        // or not), never up.
+        use crate::OutOfBounds;
+        for oob in OutOfBounds::ALL {
+            let mut w = ground();
+            let s = crate::MazeSettings { size_2d: [4, 4], ..default() };
+            let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+            let level = crate::Level::Maze { maze, build: s.build_params(), polygons: (0, 0) };
+            let current = CurrentWorld { level, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 };
+            let limit = current.fall_limit();
+            w.insert_resource(current);
+            w.resource_mut::<crate::PlayerSettings>().out_of_bounds = oob;
+            w.resource_mut::<Player>().limp = true;
+            laid_at(&mut w, Vec3::new(0.0, limit - 3.0, 0.0), Some(Owner::Player), |_| {});
+            for b in w.resource::<Ragdolls>().bodies().concat() {
+                let physics = &mut w.resource_mut::<Props>().physics;
+                let (pos, rot) = physics.pose(b).unwrap();
+                physics.set_motion(b, pos, rot, Vec3::Y * -30.0, Vec3::ZERO);
+            }
+            step(&mut w, 3);
+            let p = w.resource::<Player>();
+            match oob {
+                OutOfBounds::Warp => assert!(!p.limp && p.rising > 0.0, "{oob:?}: still lying"),
+                _ => assert!(p.limp && p.vel.y < -25.0, "{oob:?}: limp {}, going {}", p.limp, p.vel),
+            }
         }
     }
 
