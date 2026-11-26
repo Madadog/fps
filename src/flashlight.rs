@@ -2,6 +2,7 @@
 //! (from the head, in third person; from the seat, in a vehicle) where the
 //! view looks, as bright, as far and as wide as the settings say, casting
 //! shadows if they say so. The held weapon is too near it to cast one.
+//! Dead, it's out (and I does nothing) until they're back, as it was.
 
 use bevy::prelude::*;
 
@@ -43,7 +44,7 @@ fn setup(mut commands: Commands, mut flashlight: ResMut<Flashlight>) {
 }
 
 /// I turns it on and off; it goes where the eye does and looks where it
-/// looks, as the settings have it.
+/// looks, as the settings have it. Out while the player's dead.
 fn shine(
     keys: Res<ButtonInput<KeyCode>>,
     game: Res<GameState>,
@@ -53,13 +54,14 @@ fn shine(
     mut sfx: ResMut<Sfx>,
     mut lamps: Query<(&mut SpotLight, &mut Transform, &mut Visibility)>,
 ) {
-    if game.playing() && keys.just_pressed(KeyCode::KeyI) {
+    if game.playing() && keys.just_pressed(KeyCode::KeyI) && !player.dead {
         flashlight.on = !flashlight.on;
         sfx.cue(Sound::Flashlight, None, 1.0, if flashlight.on { 1.0 } else { 0.85 });
     }
     let Some(Ok((mut lamp, mut tf, mut visibility))) = flashlight.lamp.map(|e| lamps.get_mut(e)) else { return };
-    visibility.set_if_neq(if flashlight.on { Visibility::Inherited } else { Visibility::Hidden });
-    if !flashlight.on {
+    let lit = flashlight.on && !player.dead;
+    visibility.set_if_neq(if lit { Visibility::Inherited } else { Visibility::Hidden });
+    if !lit {
         return;
     }
     let look = player.look_rotation();
@@ -70,4 +72,36 @@ fn shine(
     lamp.range = settings.flashlight_range;
     (lamp.outer_angle, lamp.inner_angle) = (outer, outer * 0.6);
     lamp.shadow_maps_enabled = settings.flashlight_shadows;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn the_flashlight_is_out_while_the_player_is_dead_and_back_after() {
+        let mut w = World::new();
+        w.insert_resource(ButtonInput::<KeyCode>::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(Player::default());
+        w.insert_resource(Sfx::default());
+        w.insert_resource(Flashlight { on: true, lamp: None });
+        w.run_system_once(setup).unwrap();
+        let lamp = w.resource::<Flashlight>().lamp.unwrap();
+        let shown = |w: &mut World| {
+            w.run_system_once(shine).unwrap();
+            *w.get::<Visibility>(lamp).unwrap() != Visibility::Hidden
+        };
+        assert!(shown(&mut w), "on");
+        w.resource_mut::<Player>().dead = true;
+        assert!(!shown(&mut w), "dead, and still shining");
+        // (I does nothing meanwhile.)
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyI);
+        assert!(!shown(&mut w) && w.resource::<Flashlight>().on, "turned off by I while dead");
+        w.resource_mut::<ButtonInput<KeyCode>>().clear();
+        w.resource_mut::<Player>().dead = false;
+        assert!(shown(&mut w), "back, and not on again as it was");
+    }
 }
