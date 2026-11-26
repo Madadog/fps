@@ -4941,6 +4941,7 @@ fn drive(
                 Who::Player => {
                     combat.hurt(damage * 0.5);
                     player.launch(throw * 0.6);
+                    player.struck(at, throw * 0.6, throw * 0.6);
                     player.knocked |= throw.length() * 0.6 >= crate::gravity::KNOCK_SPEED;
                 }
                 Who::Creature(who) => {

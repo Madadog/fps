@@ -42,6 +42,7 @@ use bevy::prelude::*;
 
 use crate::collision::{CollisionWorld, Contact, depenetrate, depenetrate_cylinder};
 use crate::combat::Weapon;
+use crate::enemies::Landed;
 use crate::javelin::{Flight, LEAD};
 use crate::sfx::{Sfx, Sound};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, PlayerSettings};
@@ -382,6 +383,10 @@ pub struct Player {
     pub rising: f32,
     pub dead: bool,
     pub stowed: Option<Weapon>,
+    /// How the last blow landed (see [`Player::struck`]): for the ragdoll it
+    /// lays down, or lands on, as a creature's
+    /// ([`crate::enemies::Brain::landed`]).
+    pub blow: Option<Landed>,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
 }
@@ -481,10 +486,27 @@ impl Player {
         }
     }
 
+    /// Struck at `at` by a blow that pushes `dv` (m/s, as for the whole
+    /// body), `thrown` of it added to how the body's going (by whatever
+    /// struck it: this only remembers it). A ragdoll it lays down starts as
+    /// the body was going before it, and takes it there, the rest following
+    /// through the joints; one lying already is pushed by it. As a
+    /// creature's ([`crate::enemies::Brain::struck`]).
+    pub fn struck(&mut self, at: Vec3, dv: Vec3, thrown: Vec3) {
+        self.blow = Some(Landed::at(self.blow, at, dv, thrown));
+    }
+
+    /// Caught by a blast at `at` reaching `radius` and throwing at `speed`
+    /// at its middle, which threw the body `thrown` (likewise remembered:
+    /// a ragdoll's parts each thrown by their own distance from it).
+    pub fn blasted(&mut self, at: Vec3, radius: f32, speed: f32, thrown: Vec3) {
+        self.blow = Some(Landed { push: crate::ragdoll::Push::Blast { at, radius, speed }, added: thrown, age: 0.0 });
+    }
+
     /// Put the player at `eye`, looking horizontally along `facing`.
     pub fn place(&mut self, eye: Vec3, facing: Vec3) {
         self.crouch = 0.0;
-        (self.knocked, self.limp, self.dead, self.rising) = (false, false, false, 0.0);
+        (self.knocked, self.limp, self.dead, self.rising, self.blow) = (false, false, false, 0.0, None);
         self.pos = if self.mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
         self.vel = Vec3::ZERO;
         self.grounded = false;

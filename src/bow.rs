@@ -195,6 +195,7 @@ pub fn fly(
             if h.who == Who::Player {
                 combat.hurt(owner.damage);
                 player.vel += dir * SHOVE;
+                player.struck(a + dir * d, dir * SHOVE, dir * SHOVE);
                 sfx.at(Sound::SwordHit, a + dir * d);
             }
             if let Who::Creature(e) = h.who

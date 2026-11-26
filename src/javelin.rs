@@ -274,8 +274,10 @@ impl Strike<'_, '_> {
 
     /// Run the tip of `owner`'s javelin from `a` towards `b`, for `reach`
     /// metres, through those not on its side in the way (the player too,
-    /// an enemy's), but not those in `struck` (which the others join).
-    fn pierce(&mut self, a: Vec3, b: Vec3, reach: f32, owner: Owner, struck: &mut Vec<(Who, usize)>, player: &Player) {
+    /// an enemy's), but not those in `struck` (which the others join). The
+    /// player struck: where.
+    fn pierce(&mut self, a: Vec3, b: Vec3, reach: f32, owner: Owner, struck: &mut Vec<(Who, usize)>, player: &Player) -> Option<Vec3> {
+        let mut on_player = None;
         let dir = (b - a).normalize_or_zero();
         let mut boxes = Vec::new();
         if owner.side.harms(Side::Ally) && owner.by != Who::Player {
@@ -294,6 +296,7 @@ impl Strike<'_, '_> {
             struck.push((h.who, h.part));
             let Who::Creature(entity) = h.who else {
                 self.combat.hurt(owner.damage);
+                on_player = Some(a + dir * d);
                 continue;
             };
             let Ok((_, mut c)) = self.creatures.get_mut(entity) else { continue };
@@ -309,6 +312,7 @@ impl Strike<'_, '_> {
             self.sfx.cry(brain.species, Cry::Hurt, brain.body.pos, 1.0);
             self.effects.impact(a + dir * d, -dir, dir, Struck::Creature(h.side), false);
         }
+        on_player
     }
 
     /// Stick a javelin going along `dir` at `speed` into what it hit at
@@ -459,7 +463,7 @@ pub fn fly(
     time: Res<Time>,
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
-    player: Res<Player>,
+    mut player: ResMut<Player>,
     mut world: ResMut<CollisionWorld>,
     mut strike: Strike,
     mut thrown: Query<(Entity, &mut Thrown, &mut Transform), Without<Stuck>>,
@@ -477,7 +481,10 @@ pub fn fly(
         j.age += dt;
         let wall = world.ray_breaking(a, b, (b - a) / dt.max(1e-4) * 0.3);
         let reach = wall.map_or(f32::INFINITY, |h| h.t * a.distance(b));
-        strike.pierce(a, b, reach, j.owner, &mut j.struck, &player);
+        if let Some(at) = strike.pierce(a, b, reach, j.owner, &mut j.struck, &player) {
+            // (For a ragdoll it lays down: as a creature's shoved.)
+            player.struck(at, (b - a).normalize_or_zero() * SHOVE, Vec3::ZERO);
+        }
         if let Some(hit) = wall {
             let dir = (b - a).normalize_or(Vec3::NEG_Z);
             let speed = j.throw.velocity(j.t).length();

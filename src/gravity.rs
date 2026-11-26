@@ -592,8 +592,10 @@ pub fn crush(
                         continue;
                     }
                     combat.hurt(damage * 0.5);
-                    // (Hit hard by it: knocked down.)
+                    // (Hit hard by it: knocked down, the ragdoll pushed as a
+                    // creature's would be, where it struck.)
                     player.knocked |= closing >= KNOCK_SPEED;
+                    player.struck(on_body, towards * (closing * 0.5) + Vec3::Y * 2.0, Vec3::ZERO);
                 }
                 Who::Creature(entity) => {
                     let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };

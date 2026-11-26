@@ -384,6 +384,7 @@ pub fn detonate(
                     // (Thrown hard while off its feet: limp.)
                     player.knocked |= !player.grounded && push.length() >= 8.0;
                     player.launch(push);
+                    player.blasted(blast.at, blast.radius, blast.push, push);
                 }
             }
         }

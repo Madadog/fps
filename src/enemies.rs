@@ -1311,6 +1311,28 @@ pub struct Landed {
     pub age: f32,
 }
 
+impl Landed {
+    /// A blow landing at `at`, pushing a ragdoll `dv` (m/s, as for the whole
+    /// body), `added` of it thrown already; after `was`, if that landed just
+    /// now, as one blow with it (a shotgun's pellets push together).
+    pub fn at(was: Option<Landed>, at: Vec3, dv: Vec3, added: Vec3) -> Landed {
+        use crate::ragdoll::Push;
+        let (dv, added) = match was {
+            Some(Landed { push: Push::At { dv: before, .. }, added: then, age }) if age <= 0.0 => (before + dv, then + added),
+            _ => (dv, added),
+        };
+        Landed { push: Push::At { at, dv }, added, age: 0.0 }
+    }
+
+    /// How hard a blow (its `damage`, going along `dir`) that throws what it
+    /// hits `kick` pushes a ragdoll: by the kick, or if there's none, by the
+    /// damage ([`crate::ragdoll::SHOT`]).
+    pub fn push(dir: Vec3, damage: f32, kick: Vec3) -> Vec3 {
+        use crate::ragdoll::SHOT;
+        if kick != Vec3::ZERO { kick } else { dir.normalize_or_zero() * (damage * SHOT.0).min(SHOT.1) }
+    }
+}
+
 impl Brain {
     /// An enemy carrying what its kind does (a centipede [`LENGTH`] long).
     pub fn new(species: Species, pos: Vec3, toughness: f32, rng: &mut Rng) -> Brain {
@@ -1683,14 +1705,8 @@ impl Brain {
     /// push from the damage: [`crate::ragdoll::SHOT`]) at that point. Blows
     /// at once (a shotgun's pellets) push together.
     pub fn struck(&mut self, at: Vec3, dir: Vec3, damage: f32, kick: Vec3) {
-        use crate::ragdoll::{Push, SHOT};
         self.body.launch(kick);
-        let dv = if kick != Vec3::ZERO { kick } else { dir.normalize_or_zero() * (damage * SHOT.0).min(SHOT.1) };
-        let (dv, added) = match self.landed {
-            Some(Landed { push: Push::At { dv: was, .. }, added, age }) if age <= 0.0 => (was + dv, added + kick),
-            _ => (dv, kick),
-        };
-        self.landed = Some(Landed { push: Push::At { at, dv }, added, age: 0.0 });
+        self.landed = Some(Landed::at(self.landed, at, Landed::push(dir, damage, kick), kick));
         self.flinch(at, dir.try_normalize().or(kick.try_normalize()), damage);
     }
 
@@ -4904,9 +4920,19 @@ fn attack(
         match who {
             Who::Player => {
                 combat.hurt(damage);
-                if throw.y > 0.0 {
-                    player.launch(throw);
-                }
+                let thrown = if throw.y > 0.0 { throw } else { Vec3::ZERO };
+                player.launch(thrown);
+                // (Where it landed, for a ragdoll it lays down: as on a
+                // creature, along the shot or the blow nearest the body's
+                // middle, no higher or lower than the body.)
+                let middle = player.pos;
+                let (at, dir) = match line {
+                    Some((from, dir)) => (from + dir * dir.dot(middle - from).max(0.0), dir),
+                    None => (middle, throw.normalize_or_zero()),
+                };
+                let reach = if player.mode == MoveMode::Walk { player.half() } else { 0.0 } + RADIUS;
+                let at = at.with_y(at.y.clamp(middle.y - reach, middle.y + reach));
+                player.struck(at, Landed::push(dir, damage, throw), thrown);
                 // (A blow, not a shot.)
                 if throw != Vec3::ZERO {
                     sfx.cue(Sound::Punch, None, if throw.y > 0.0 { 1.3 } else { 1.0 }, 1.0);

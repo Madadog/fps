@@ -309,7 +309,7 @@ pub fn fly(
     time: Res<Time>,
     game: Res<GameState>,
     mut world: ResMut<CollisionWorld>,
-    player: Res<Player>,
+    mut player: ResMut<Player>,
     settings: Res<PlayerSettings>,
     mut energy: ResMut<PlayerEnergy>,
     mut combat: ResMut<Combat>,
@@ -387,7 +387,11 @@ pub fn fly(
             // Spent on whoever it hit.
             let at = from + dir * d;
             match h.who {
-                Who::Player => combat.hurt(owner.damage),
+                Who::Player => {
+                    combat.hurt(owner.damage);
+                    // (For a ragdoll it lays down: as a creature's pushed.)
+                    player.struck(at, dir * 2.0, Vec3::ZERO);
+                }
                 Who::Creature(e) => {
                     if let Ok((_, mut c)) = creatures.get_mut(e) {
                         let b = &mut c.brain;

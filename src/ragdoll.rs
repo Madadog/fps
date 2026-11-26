@@ -15,8 +15,8 @@
 //! then lands where it hit ([`Push`]): on the part nearest there, as hard
 //! as it threw the whole creature (a plain shot, by its damage), so the
 //! body turns and folds round it; a blast throws each part by its own
-//! distance from it. Parts are in their own colours, not the flash of a
-//! hit.
+//! distance from it (all told, as hard as it threw the whole). Parts are in
+//! their own colours, not the flash of a hit.
 //!
 //! The body is a corpse of its own (copies of the parts' meshes following
 //! the bodies), so the creature can go as it always has. It lies a while
@@ -51,7 +51,9 @@
 //! as it would standing: [`Ragdolls::tear_out`]); a limp centipede
 //! with a segment shot dead gets up at once where it lies, to come apart as
 //! it would standing. The player goes limp the same way
-//! ([`crate::player::Player::limp`]); dead, the body lies on (the view kept
+//! ([`crate::player::Player::limp`]), the blow that lays them down, and
+//! those that land on them lying there, as a creature's
+//! ([`crate::player::Player::blow`]); dead, the body lies on (the view kept
 //! on it) and never gets up.
 
 use bevy::math::Affine3A;
@@ -161,7 +163,8 @@ pub enum Owner {
 
 /// A ragdoll to lay down: its limbs, how heavy they are all told and how
 /// fast they were going before the blow that lays it down, and that blow
-/// (if it pushes); how it's built, whose it is while they're alive (none:
+/// (if it pushes) and how hard it threw the body standing (m/s: a blast
+/// throws the ragdoll as hard all told, see [`apply`]); how it's built, whose it is while they're alive (none:
 /// a corpse) and the model it stands in for (hidden while it does), whether
 /// it's a centipede's chain of segments, and the full health of what it was
 /// (a blast that would have torn that apart tears its corpse apart).
@@ -170,6 +173,7 @@ pub struct Lay {
     pub mass: f32,
     pub vel: Vec3,
     pub push: Option<Push>,
+    pub thrown: Vec3,
     pub build: Build,
     pub owner: Option<Owner>,
     pub rig: Option<Entity>,
@@ -274,7 +278,7 @@ impl Ragdolls {
     /// says).
     pub fn shove(&mut self, owner: Owner, push: Push, physics: &mut Physics) {
         if let Some(c) = self.corpses.iter().find(|c| c.owner == Some(owner) && c.rising.is_none()) {
-            apply(physics, &c.bodies, &c.masses, push);
+            apply(physics, &c.bodies, &c.masses, push, None);
         }
     }
 
@@ -382,7 +386,7 @@ impl Plugin for RagdollPlugin {
 /// killed before its ragdoll's eased into it), it takes that one's place,
 /// from where that one's drawn.
 pub fn lay(commands: &mut Commands, physics: &mut Physics, ragdolls: &mut Ragdolls, gibs: &mut Gibs, lay: Lay) -> bool {
-    let Lay { mut limbs, mass, vel, push, build, owner, rig, chain, full } = lay;
+    let Lay { mut limbs, mass, vel, push, thrown, build, owner, rig, chain, full } = lay;
     let rising = rig.is_some_and(|r| ragdolls.corpses.iter().any(|c| c.rig == Some(r) && c.rising.is_some()));
     if limbs.is_empty() || ragdolls.count() - rising as usize >= MOST || gibs.budget(limbs.len()) < limbs.len() {
         return false;
@@ -465,7 +469,7 @@ pub fn lay(commands: &mut Commands, physics: &mut Physics, ragdolls: &mut Ragdol
         commands.entity(rig).insert(Visibility::Hidden);
     }
     if let Some(push) = push {
-        apply(physics, &own, &masses, push);
+        apply(physics, &own, &masses, push, (thrown != Vec3::ZERO).then(|| thrown.length()));
     }
     let life = match owner {
         Some(_) => f32::INFINITY,
@@ -511,8 +515,10 @@ fn as_drawn(limbs: &mut [Limb], old: &Corpse) {
 
 /// `push` given to a ragdoll's `bodies` (`masses` heavy): at a point, to
 /// the body nearest it, as much as the whole would take; a blast, each its
-/// own.
-fn apply(physics: &mut Physics, bodies: &[RigidBodyHandle], masses: &[f32], push: Push) {
+/// own, by its own distance from it (with `whole`, all told as hard as that
+/// throws the whole: m/s; the body standing feels a blast where it's
+/// nearest, its parts each further off, so as they come they'd go slower).
+fn apply(physics: &mut Physics, bodies: &[RigidBodyHandle], masses: &[f32], push: Push, whole: Option<f32>) {
     let places: Vec<Vec3> = bodies.iter().map(|b| physics.pose(*b).map_or(Vec3::splat(f32::MAX), |p| p.0)).collect();
     match push {
         Push::At { at: point, dv } => {
@@ -523,10 +529,16 @@ fn apply(physics: &mut Physics, bodies: &[RigidBodyHandle], masses: &[f32], push
             }
         }
         Push::Blast { at: middle, radius, speed } => {
-            for ((&body, &mass), &pos) in bodies.iter().zip(masses).zip(&places) {
-                let f = crate::explosives::felt(pos.distance(middle), radius);
-                if f > 0.0 {
-                    physics.strike(body, pos, crate::explosives::thrown(middle, pos) * (speed * f * mass));
+            let throws: Vec<Vec3> = masses
+                .iter()
+                .zip(&places)
+                .map(|(&mass, &pos)| crate::explosives::thrown(middle, pos) * (speed * crate::explosives::felt(pos.distance(middle), radius) * mass))
+                .collect();
+            let all = throws.iter().sum::<Vec3>().length();
+            let k = whole.filter(|_| all > 1e-6).map_or(1.0, |w| w * masses.iter().sum::<f32>() / all);
+            for ((&body, &pos), throw) in bodies.iter().zip(&places).zip(throws) {
+                if throw != Vec3::ZERO {
+                    physics.strike(body, pos, throw * k);
                 }
             }
         }
@@ -608,11 +620,11 @@ pub(crate) fn follow(
     let ragdolls = &mut *ragdolls;
     // Blasts: every part reached thrown (not through walls); a corpse torn
     // apart by one that would have torn apart what it was. (A living
-    // creature lying limp is thrown by what its blast does to it, as it
-    // would be standing: see [`Ragdolls::shove`].)
+    // creature lying limp, or the player limp or dead, is thrown by what its
+    // blast does to it, as it would be standing: see [`Ragdolls::shove`].)
     for (at, radius, damage, speed) in std::mem::take(&mut ragdolls.blasts) {
         ragdolls.corpses.retain_mut(|c| {
-            if matches!(c.owner, Some(Owner::Creature(_))) {
+            if c.owner.is_some() {
                 return true;
             }
             let poses: Vec<Vec3> = c.bodies.iter().filter_map(|b| physics.pose(*b).map(|p| p.0)).collect();
@@ -625,22 +637,22 @@ pub(crate) fn follow(
                 tear(&mut commands, physics, &mut gibs, c);
                 return false;
             }
-            apply(physics, &c.bodies, &c.masses, Push::Blast { at, radius, speed });
+            apply(physics, &c.bodies, &c.masses, Push::Blast { at, radius, speed }, None);
             true
         });
     }
     // Shots: the first part on the way nudged, a corpse torn by a violent
     // one. (A living creature's pushed by where the shot struck it, as for
-    // a blast.)
+    // a blast; the player's likewise.)
     for (from, dir, reach, damage, violent) in std::mem::take(&mut ragdolls.shots) {
         let Some((t, body)) = physics.cast_limbs(from, dir, reach) else { continue };
         let point = from + dir * t;
         let Some(k) = ragdolls.corpses.iter().position(|c| c.bodies.contains(&body)) else { continue };
         let c = &mut ragdolls.corpses[k];
-        if matches!(c.owner, Some(Owner::Creature(_))) {
+        if c.owner.is_some() {
             continue;
         }
-        if violent && c.owner.is_none() && c.rising.is_none() {
+        if violent && c.rising.is_none() {
             tear(&mut commands, physics, &mut gibs, c);
             ragdolls.corpses.remove(k);
             continue;
@@ -902,7 +914,7 @@ mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let made = w
             .run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
-                let lay = Lay { limbs: walker(Vec3::Y), mass: 75.0, vel: Vec3::ZERO, build: Build::Jointed, owner, rig: None, chain: false, push: None, full: 100.0 };
+                let lay = Lay { limbs: walker(Vec3::Y), mass: 75.0, vel: Vec3::ZERO, build: Build::Jointed, owner, rig: None, chain: false, push: None, thrown: Vec3::ZERO, full: 100.0 };
                 super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay)
             })
             .unwrap();
@@ -919,7 +931,7 @@ mod tests {
         let made = w
             .run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
                 let limbs = parts.take().expect("laid once");
-                let lay = Lay { limbs, mass: 75.0, vel: Vec3::ZERO, build: Build::Jointed, owner, rig: None, chain: false, push: None, full: 100.0 };
+                let lay = Lay { limbs, mass: 75.0, vel: Vec3::ZERO, build: Build::Jointed, owner, rig: None, chain: false, push: None, thrown: Vec3::ZERO, full: 100.0 };
                 super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay)
             })
             .unwrap();
@@ -928,44 +940,91 @@ mod tests {
 
     #[test]
     fn a_blast_throws_a_limp_creature_as_hard_as_a_corpse() {
-        // A corpse and a living creature lying limp either side of a blast:
-        // the corpse thrown by the blast, the creature by what the blast did
-        // to it (the blow it took landing on its ragdoll); each once, as
-        // hard as the other.
+        // A corpse, a living creature and the player lying limp round a
+        // blast: the corpse thrown by the blast, the creature and the
+        // player by what the blast did to them (the blow they took landing
+        // on their ragdolls); each once, as hard as the others.
         use bevy::ecs::system::RunSystemOnce;
         use crate::enemies::{Brain, Species};
         let mut w = ground();
         let mut rng = crate::maze::Rng::new(1);
+        w.resource_mut::<Player>().limp = true;
         let who = w.spawn(Creature::bare(Brain::new(Species::Walker, Vec3::new(3.0, 1.0, 0.0), 1.0, &mut rng))).id();
         laid_at(&mut w, Vec3::new(-3.0, 0.0, 0.0), None, |_| {});
         laid_at(&mut w, Vec3::new(3.0, 0.0, 0.0), Some(Owner::Creature(who)), |_| {});
+        laid_at(&mut w, Vec3::new(0.0, 0.0, 3.0), Some(Owner::Player), |_| {});
         let (at, radius, speed) = (Vec3::new(0.0, 1.0, 0.0), 6.0, 10.0);
         w.resource_mut::<Ragdolls>().blast(at, radius, 1.0, speed);
-        w.resource_scope(|w, mut r: Mut<Ragdolls>| r.shove(Owner::Creature(who), Push::Blast { at, radius, speed }, &mut w.resource_mut::<Props>().physics));
+        for owner in [Owner::Creature(who), Owner::Player] {
+            w.resource_scope(|w, mut r: Mut<Ragdolls>| r.shove(owner, Push::Blast { at, radius, speed }, &mut w.resource_mut::<Props>().physics));
+        }
         w.run_system_once(follow).unwrap();
         let speeds: Vec<f32> = {
             let (r, props) = (w.resource::<Ragdolls>(), w.resource::<Props>());
             r.bodies().iter().map(|b| props.physics.velocity_at(b[0], props.physics.pose(b[0]).unwrap().0).length()).collect()
         };
-        assert!(speeds[0] > 1.0 && (speeds[1] / speeds[0] - 1.0).abs() < 0.25, "corpse thrown at {} m/s, the creature at {}", speeds[0], speeds[1]);
-        // A shot through both: the corpse nudged by it, the creature left to
-        // the blow it took (which lands on it as the blast's did).
+        let like = |k: usize| (speeds[k] / speeds[0] - 1.0).abs() < 0.25;
+        assert!(speeds[0] > 1.0 && like(1) && like(2), "corpse thrown at {} m/s, the creature at {}, the player at {}", speeds[0], speeds[1], speeds[2]);
+        // A shot through each: the corpse nudged by it, the creature and
+        // the player left to the blow they took (which lands on them as the
+        // blast's did).
         let mut w = ground();
+        w.resource_mut::<Player>().limp = true;
         let who = w.spawn(Creature::bare(Brain::new(Species::Walker, Vec3::new(3.0, 1.0, 0.0), 1.0, &mut rng))).id();
         laid_at(&mut w, Vec3::new(-3.0, 0.0, 0.0), None, |_| {});
         laid_at(&mut w, Vec3::new(3.0, 0.0, 0.0), Some(Owner::Creature(who)), |_| {});
+        laid_at(&mut w, Vec3::new(9.0, 0.0, 0.0), Some(Owner::Player), |_| {});
         step(&mut w, 1);
         let going = |w: &World| -> Vec<Vec<Vec3>> {
             let (r, props) = (w.resource::<Ragdolls>(), w.resource::<Props>());
             r.bodies().iter().map(|b| b.iter().map(|b| props.physics.velocity_at(*b, props.physics.pose(*b).unwrap().0)).collect()).collect()
         };
         let before = going(&w);
-        for x in [-3.0, 3.0] {
+        for x in [-3.0, 3.0, 9.0] {
             w.resource_mut::<Ragdolls>().shot(Vec3::new(x, 1.2, -5.0), Vec3::Z, 10.0, 30.0, false);
         }
         w.run_system_once(follow).unwrap();
         let nudged: Vec<bool> = going(&w).iter().zip(&before).map(|(now, was)| now.iter().zip(was).any(|(a, b)| a.distance(*b) > 0.5)).collect();
-        assert_eq!(nudged, [true, false]);
+        assert_eq!(nudged, [true, false, false]);
+    }
+
+    #[test]
+    fn a_blast_that_lays_a_ragdoll_down_throws_it_as_hard_as_it_threw_the_body() {
+        // A blast at the feet, which threw the body standing at 15 m/s (it
+        // feels it where it's nearest): the ragdoll it lays down is thrown
+        // as hard all told, its feet hardest (so it tumbles); not knowing
+        // how hard, each part only as hard as it feels it from its middle,
+        // slower all told.
+        use bevy::ecs::system::RunSystemOnce;
+        let momentum = |thrown: Vec3| {
+            let mut w = ground();
+            let made = w
+                .run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
+                    let push = Some(Push::Blast { at: Vec3::Y * 0.1, radius: 4.5, speed: 15.0 });
+                    let lay = Lay { limbs: walker(Vec3::Y * 0.3), mass: 80.0, vel: Vec3::ZERO, build: Build::Jointed, owner: None, rig: None, chain: false, push, thrown, full: 100.0 };
+                    super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay)
+                })
+                .unwrap();
+            assert!(made);
+            // (Each part: where, how fast, how heavy.)
+            let (r, props) = (w.resource::<Ragdolls>(), w.resource::<Props>());
+            let parts: Vec<(Vec3, Vec3, f32)> = r.bodies()[0]
+                .iter()
+                .zip(&r.masses()[0])
+                .map(|(b, m)| {
+                    let at = props.physics.pose(*b).unwrap().0;
+                    (at, props.physics.velocity_at(*b, at), *m)
+                })
+                .collect();
+            let by_height = |a: &&(Vec3, Vec3, f32), b: &&(Vec3, Vec3, f32)| a.0.y.total_cmp(&b.0.y);
+            let (lowest, highest) = (parts.iter().min_by(by_height).unwrap().1, parts.iter().max_by(by_height).unwrap().1);
+            (parts.iter().map(|(_, v, m)| *v * *m).sum::<Vec3>(), lowest, highest)
+        };
+        let (all, feet, head) = momentum(Vec3::Y * 15.0);
+        assert!((all.length() / 80.0 - 15.0).abs() < 0.3 && all.y > all.length() * 0.95, "thrown at {} m/s all told", all / 80.0);
+        assert!(feet.y > head.y * 1.3, "the feet at {feet}, the head at {head}");
+        let (slower, ..) = momentum(Vec3::ZERO);
+        assert!(slower.length() / 80.0 < 12.0, "as it comes, {} m/s all told", slower / 80.0);
     }
 
     #[test]
@@ -1015,7 +1074,7 @@ mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let mut w = ground();
         w.run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
-            let lay = Lay { limbs: walker(Vec3::Y * -0.19), mass: 75.0, vel: Vec3::ZERO, build: Build::Jointed, owner: None, rig: None, chain: false, push: None, full: 100.0 };
+            let lay = Lay { limbs: walker(Vec3::Y * -0.19), mass: 75.0, vel: Vec3::ZERO, build: Build::Jointed, owner: None, rig: None, chain: false, push: None, thrown: Vec3::ZERO, full: 100.0 };
             assert!(super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay));
         })
         .unwrap();
@@ -1037,7 +1096,7 @@ mod tests {
             let mut w = ground();
             w.run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
                 let vel = Vec3::new(3.0, -down, 0.0);
-                let lay = Lay { limbs: walker(Vec3::Y * -0.19), mass: 80.0, vel, build: Build::Jointed, owner: None, rig: None, chain: false, push: None, full: 100.0 };
+                let lay = Lay { limbs: walker(Vec3::Y * -0.19), mass: 80.0, vel, build: Build::Jointed, owner: None, rig: None, chain: false, push: None, thrown: Vec3::ZERO, full: 100.0 };
                 assert!(super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay));
             })
             .unwrap();
@@ -1111,7 +1170,7 @@ mod tests {
             // Dropped from a metre up, going sideways a little.
             let made = w
                 .run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
-                    let lay = Lay { limbs: walker(Vec3::Y), mass: 75.0, vel: Vec3::X * 2.0, build, owner: None, rig: None, chain: false, push: None, full: 100.0 };
+                    let lay = Lay { limbs: walker(Vec3::Y), mass: 75.0, vel: Vec3::X * 2.0, build, owner: None, rig: None, chain: false, push: None, thrown: Vec3::ZERO, full: 100.0 };
                     super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay)
                 })
                 .unwrap();

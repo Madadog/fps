@@ -2638,8 +2638,8 @@ pub(crate) fn animate_creatures(
                 _ => Build::Jointed,
             };
             let (mass, chain) = (crate::gravity::weight(b.species), b.species == Species::Centipede);
-            let push = landed.map(|l| l.push);
-            let lay = Lay { limbs, mass, vel: before, push, build, owner: Some(Owner::Creature(entity)), rig: Some(rig.root), chain, full: b.full };
+            let (push, thrown) = (landed.map(|l| l.push), landed.map_or(Vec3::ZERO, |l| l.added));
+            let lay = Lay { limbs, mass, vel: before, push, thrown, build, owner: Some(Owner::Creature(entity)), rig: Some(rig.root), chain, full: b.full };
             b.limp = crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay);
             if b.limp {
                 // (The blow's taken; the model, hidden, back in its own
@@ -2763,9 +2763,10 @@ pub(crate) fn animate_creatures(
             // none.)
             let limp = !rig.torn && !b.gibbed && b.body.seat.is_none() && {
                 let (mass, push, full) = (crate::gravity::weight(b.species), landed.map(|l| l.push), b.full);
+                let thrown = landed.map_or(Vec3::ZERO, |l| l.added);
                 limbs_of(rig, b, &assets, &looks, &parts, true).is_some_and(|limbs| {
                     let build = crate::ragdoll::Build::Jointed;
-                    let lay = crate::ragdoll::Lay { limbs, mass, vel: before, push, build, owner: None, rig: Some(rig.root), chain: false, full };
+                    let lay = crate::ragdoll::Lay { limbs, mass, vel: before, push, thrown, build, owner: None, rig: Some(rig.root), chain: false, full };
                     crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay)
                 })
             };
@@ -5072,12 +5073,21 @@ fn animate_avatar(
     (mut props, mut ragdolls, mut gibs): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, ResMut<Gibs>),
 ) {
     let Ok((body, mut avatar, mut root, mut visibility)) = avatars.single_mut() else { return };
+    // Frozen with the game while paused.
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     // Knocked hard (on foot, as the settings let it), or dead: the body
     // goes limp, a ragdoll, as it was posed last; while it lies, and as it
     // gets up again, the ragdoll's drawn instead, and the weapon's away.
     let p = &mut *player;
     let may = game.models && p.seat.is_none() && p.free.is_none() && !p.puppet && p.mode != MoveMode::Noclip;
     p.knocked &= may && settings.ragdolls && !p.dead;
+    // How the last blow landed, if lately: a ragdoll laid down starts going
+    // as the body was before it, and takes it where it landed (as a
+    // creature's does).
+    let landed = p.blow.filter(|l| l.age < LANDED);
+    if let Some(l) = &mut p.blow {
+        l.age += dt;
+    }
     if (p.knocked || (p.dead && may)) && !p.limp && avatar.posed {
         use crate::ragdoll::{Build, Hang, Lay, Limb, Owner};
         let limbs: Option<Vec<Limb>> = avatar
@@ -5095,14 +5105,26 @@ fn animate_avatar(
             .collect();
         // (Laid down by a hard landing: going into the ground as fast as
         // it landed, so it slams down and crumples.)
-        let vel = p.vel - Vec3::Y * p.landed.min(crate::ragdoll::SLAM);
-        let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel, push: None, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false, full: settings.health });
+        let before = p.vel - landed.map_or(Vec3::ZERO, |l| l.added);
+        let vel = before - Vec3::Y * p.landed.min(crate::ragdoll::SLAM);
+        let (push, thrown) = (landed.map(|l| l.push), landed.map_or(Vec3::ZERO, |l| l.added));
+        let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel, push, thrown, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false, full: settings.health });
         p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
         p.knocked = false;
-        // (Whatever it was riding, or flying under, is let go of.)
+        // (Whatever it was riding, or flying under, is let go of; the blow's
+        // taken.)
         if p.limp {
             p.collapse();
+            p.blow = None;
         }
+    }
+    // Lying limp (or dead): a blow landing on the body pushes the ragdoll,
+    // once.
+    if p.limp
+        && let Some(l) = p.blow.filter(|l| l.age <= dt)
+    {
+        ragdolls.shove(crate::ragdoll::Owner::Player, l.push, &mut props.physics);
+        p.blow = None;
     }
     // (The settings touched only for a change: whatever goes by their
     // being changed would otherwise run every frame.)
@@ -5132,8 +5154,6 @@ fn animate_avatar(
         light.color = if cold(weapon) { srgb(150, 225, 255) } else { srgb(255, 214, 140) };
         light.intensity = if firing { 40_000.0 * (1.0 - t / 0.06) } else { 0.0 };
     }
-    // Frozen with the game while paused.
-    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     let ease = |rate: f32| 1.0 - (-rate * dt).exp();
     let a = &mut *avatar;
     a.time += dt;
@@ -5727,6 +5747,89 @@ mod tests {
         w.clear_trackers();
         w.run_system_once(animate_avatar).unwrap();
         assert!(!w.is_resource_changed::<PlayerSettings>());
+    }
+
+    #[test]
+    fn knocked_down_the_players_ragdoll_takes_the_blow_where_it_landed() {
+        // Standing, struck at the head from the side (thrown 6 m/s by it)
+        // and knocked down: the ragdoll's part nearest the blow takes it,
+        // the rest going as the body was before it (still), so the body
+        // turns and folds round it, not every part going off at once to
+        // fall over only once it meets something. Lying there, a blow
+        // landing on it pushes the ragdoll, once.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f32(1.0 / 60.0)));
+        let w = app.world_mut();
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Assets::<StandardMaterial>::default());
+        w.run_system_once(load).unwrap();
+        w.run_system_once(spawn_avatar).unwrap();
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+        let mut player = Player::default();
+        (player.pos, player.grounded, player.third_person, player.boom) = (Vec3::new(0.0, FLOOR, 0.0), true, true, 3.0);
+        w.insert_resource(player);
+        w.insert_resource(Combat::default());
+        w.insert_resource(Quiver::default());
+        w.insert_resource(PlayerEnergy::default());
+        w.insert_resource(Grip::default());
+        w.insert_resource(Swing::default());
+        w.insert_resource(Bow::default());
+        w.insert_resource(crate::tools::Tools::default());
+        w.insert_resource(AvatarHand::default());
+        w.insert_resource(Onlookers::default());
+        w.insert_resource(crate::combat::Arsenal::default());
+        w.insert_resource(CollisionWorld::new(Vec::new(), 2.0));
+        w.insert_resource(crate::props::Props::default());
+        w.insert_resource(crate::ragdoll::Ragdolls::default());
+        w.insert_resource(Gibs::new(400));
+        // (Posed, and where it's posed, for the ragdoll to be laid from.)
+        let frame = |app: &mut App| {
+            app.update();
+            app.world_mut().run_system_once(animate_avatar).unwrap();
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        let head = app.world().resource::<Player>().eye();
+        {
+            let mut p = app.world_mut().resource_mut::<Player>();
+            let kick = Vec3::X * 6.0;
+            p.launch(kick);
+            p.struck(head, kick, kick);
+            p.knocked = true;
+        }
+        frame(&mut app);
+        assert!(app.world().resource::<Player>().limp);
+        let going = |app: &App| -> Vec<(Vec3, Vec3)> {
+            let (r, props) = (app.world().resource::<crate::ragdoll::Ragdolls>(), app.world().resource::<crate::props::Props>());
+            let pose = |b: &rapier3d::prelude::RigidBodyHandle| {
+                let at = props.physics.pose(*b).unwrap().0;
+                (at, props.physics.velocity_at(*b, at))
+            };
+            r.bodies()[0].iter().map(pose).collect()
+        };
+        let parts = going(&app);
+        let by = |a: &&(Vec3, Vec3), b: &&(Vec3, Vec3)| a.0.distance(head).total_cmp(&b.0.distance(head));
+        let (near, far) = (parts.iter().min_by(by).unwrap(), parts.iter().max_by(by).unwrap());
+        assert!(near.0.distance(head) < 0.5 && far.0.y < FLOOR - 0.4, "laid from {} to {}, the head at {head}", near.0, far.0);
+        assert!(near.1.x > 6.0 && far.1.length() < 0.5, "the part nearest the blow going {}, the farthest {}", near.1, far.1);
+        // Lying there, a blast beside it: its parts thrown by what it did to
+        // the body, once.
+        {
+            let mut p = app.world_mut().resource_mut::<Player>();
+            let at = p.pos - Vec3::X * 2.0;
+            p.blasted(at, 5.0, 10.0, Vec3::ZERO);
+        }
+        let most = |a: &[(Vec3, Vec3)], b: &[(Vec3, Vec3)]| a.iter().zip(b).map(|(a, b)| a.1.distance(b.1)).fold(0.0, f32::max);
+        let before = going(&app);
+        app.world_mut().run_system_once(animate_avatar).unwrap();
+        let after = going(&app);
+        assert!(most(&before, &after) > 1.0, "not thrown by the blast");
+        app.world_mut().run_system_once(animate_avatar).unwrap();
+        assert!(most(&after, &going(&app)) < 1e-4, "thrown again");
     }
 
     #[test]
