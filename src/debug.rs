@@ -164,7 +164,13 @@
 //!   opens it), shadows / lampshadows (0|1), lights (the lamps in
 //!   buildings: 1 as they're made, 0 off), dark (1: pitch dark where
 //!   there's no sun, in mazes with ceilings and caves), fog (START,END in
-//!   metres from the eye: the fog as set, not as the map has it), near (m: how near the main
+//!   metres from the eye: the fog as set, not as the map has it), sky (one
+//!   made up ready, by the start of its name: asusual|fair|overcast|
+//!   tropics|redplanet|airless|alien) and, after it, clouds (0 to 1), wind
+//!   (m/s), cloudheight (m), skydepth (0 to 1: deeper overhead), noon (the
+//!   sun's height then, degrees), sunrise (degrees round from the east),
+//!   sunlight / moonlight / skylight (times as bright), sunsize / moonsize
+//!   (times as big), stars (how many), near (m: how near the main
 //!   view a building's drawn in full; 0, every one as from afar), dash
 //!   (off, or on going
 //!   lookkeys|facing|look|keys), ragdolls (0|1: creatures and the player
@@ -1049,6 +1055,20 @@ fn apply_preset(
     }
     if let Some(v) = shot.get("dark") {
         player_settings.pitch_dark = v == "1";
+    }
+    // The sky: one made up ready (by the start of its name), then
+    // whatever's said of it besides.
+    if let Some(preset) = shot.get("sky").and_then(|v| crate::sky::SkyPreset::ALL.into_iter().find(|p| p.name().to_lowercase().replace(' ', "").starts_with(&v.to_lowercase()))) {
+        player_settings.sky = preset.settings();
+    }
+    let sky = &mut player_settings.sky;
+    for (key, value) in [("clouds", &mut sky.clouds), ("wind", &mut sky.wind), ("cloudheight", &mut sky.cloud_height), ("skydepth", &mut sky.depth), ("noon", &mut sky.noon), ("sunrise", &mut sky.sunrise), ("sunlight", &mut sky.sunlight), ("moonlight", &mut sky.moonlight), ("skylight", &mut sky.skylight), ("sunsize", &mut sky.sun_size), ("moonsize", &mut sky.moon_size)] {
+        if let Some(n) = shot.num(key) {
+            *value = n;
+        }
+    }
+    if let Some(n) = shot.num("stars") {
+        sky.stars = n as u32;
     }
     if let Some((start, end)) = shot.get("fog").and_then(|v| v.split_once(','))
         && let (Ok(start), Ok(end)) = (start.parse(), end.parse())

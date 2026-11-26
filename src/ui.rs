@@ -7,6 +7,7 @@ use bevy_egui::{EguiContexts, egui};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{BodyShape, DashMode, MoveMode, Player};
+use crate::sky::{SkyPreset, SkySettings};
 use crate::procedural::{Barrier, BlockShape, CityLayout, Group, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::DENSITY;
@@ -2095,6 +2096,8 @@ fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings, current: Option<&CurrentW
         .weak(),
     );
     ui.add_space(6.0);
+    sky_settings(ui, &mut p.sky);
+    ui.add_space(6.0);
     ui.label(egui::RichText::new("Where there's no sun").strong());
     ui.horizontal(|ui| {
         switch(ui, &mut p.pitch_dark);
@@ -2113,7 +2116,7 @@ fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings, current: Option<&CurrentW
             ui.add_enabled(p.fog_override, from);
         });
         row(ui, "Hides all by", |ui| {
-            ui.add_enabled(p.fog_override, egui::Slider::new(&mut end, 1.0..=20_000.0).suffix(" m").logarithmic(true));
+            ui.add_enabled(p.fog_override, egui::Slider::new(&mut end, 1.0..=20_000.0).suffix(" m").logarithmic(true).custom_formatter(|metres, _| format!("{metres:.0}")));
         });
         row(ui, "", |ui| {
             let reset = ui.add_enabled(p.fog_override && map.is_some(), egui::Button::new("As this map has it"));
@@ -2198,6 +2201,79 @@ fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings, current: Option<&CurrentW
             ui.checkbox(&mut p.flashlight_shadows, "what it lights casts shadows");
         });
     });
+}
+
+/// What the sky's like: skies made up ready, then each thing about it.
+fn sky_settings(ui: &mut egui::Ui, s: &mut SkySettings) {
+    ui.label(egui::RichText::new("Sky").strong());
+    ui.horizontal_wrapped(|ui| {
+        for preset in SkyPreset::ALL {
+            if ui.selectable_label(*s == preset.settings(), preset.name()).on_hover_text(preset.about()).clicked() {
+                *s = preset.settings();
+            }
+        }
+    });
+    // A colour of the sky's, to pick (kept just as it was unless it's changed).
+    let colour = |ui: &mut egui::Ui, rgb: &mut [f32; 3], what: &str| {
+        let mut bytes = rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        if ui.color_edit_button_srgb(&mut bytes).on_hover_text(what).changed() {
+            *rgb = bytes.map(|c| c as f32 / 255.0);
+        }
+        ui.label(what);
+    };
+    egui::Grid::new("sky").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Clouds", |ui| {
+            ui.add(egui::Slider::new(&mut s.clouds, 0.0..=1.0).text("of the sky (none … covered over)").fixed_decimals(2));
+        });
+        row(ui, "Wind", |ui| {
+            ui.add_enabled(s.clouds > 0.0, egui::Slider::new(&mut s.wind, 0.0..=40.0).suffix(" m/s").text("they drift"));
+        });
+        row(ui, "Cloud height", |ui| {
+            let height = egui::Slider::new(&mut s.cloud_height, 100.0..=4000.0).suffix(" m").text("over the highest ground").logarithmic(true);
+            ui.add_enabled(s.clouds > 0.0, height);
+        });
+        row(ui, "Deeper overhead", |ui| {
+            ui.add(egui::Slider::new(&mut s.depth, 0.0..=1.0).text("all one colour … much deeper").fixed_decimals(2));
+        });
+        row(ui, "Colours", |ui| {
+            ui.horizontal(|ui| {
+                colour(ui, &mut s.day, "by day");
+                colour(ui, &mut s.dusk, "at sunset");
+                colour(ui, &mut s.night, "by night");
+            });
+        });
+        row(ui, "Sun at noon", |ui| {
+            // (Shown to the degree, kept as it is: a slider with so many
+            // decimals rounds what it's given to them.)
+            ui.add(egui::Slider::new(&mut s.noon, 5.0..=90.0).suffix("°").text("above the horizon").custom_formatter(|degrees, _| format!("{degrees:.0}")));
+        });
+        row(ui, "Sunrise", |ui| {
+            ui.add(egui::Slider::new(&mut s.sunrise, -180.0..=180.0).suffix("°").text("round from the east").fixed_decimals(0));
+        });
+        row(ui, "Sunlight", |ui| {
+            ui.add(egui::Slider::new(&mut s.sunlight, 0.0..=3.0).prefix("×").fixed_decimals(2));
+        });
+        row(ui, "Moonlight", |ui| {
+            ui.add(egui::Slider::new(&mut s.moonlight, 0.0..=10.0).prefix("×").fixed_decimals(2));
+        });
+        row(ui, "Light all round", |ui| {
+            ui.add(egui::Slider::new(&mut s.skylight, 0.0..=3.0).prefix("×").text("in the shade, and by night").fixed_decimals(2));
+        });
+        row(ui, "Sun", |ui| {
+            ui.add(egui::Slider::new(&mut s.sun_size, 0.3..=6.0).prefix("×").text("as big").logarithmic(true).fixed_decimals(2));
+        });
+        row(ui, "Moon", |ui| {
+            ui.add(egui::Slider::new(&mut s.moon_size, 0.3..=8.0).prefix("×").text("as big").logarithmic(true).fixed_decimals(2));
+        });
+        row(ui, "Stars", |ui| {
+            ui.add(egui::Slider::new(&mut s.stars, 0..=5000));
+        });
+    });
+    note(
+        ui,
+        "Over open worlds. Clouds covering most of the sky dim the sun and grey the sky. The sky made up ready that's \
+         lit is the one these match; picking one sets all of them (not the time of day).",
+    );
 }
 
 /// Models or pictures; what's torn apart and what breaks.
@@ -3080,6 +3156,35 @@ mod tests {
                 assert_eq!(kind, *world);
             }
         }
+    }
+
+    #[test]
+    fn the_sky_page_leaves_the_sky_as_it_is_and_a_click_picks_one_made_up_ready() {
+        // Shown, each sky made up ready stays just as it is (no slider
+        // rounds what it shows into it), and is the one lit.
+        let ctx = context();
+        for preset in SkyPreset::ALL {
+            let mut sky = preset.settings();
+            let mut show = |ctx: &egui::Context| {
+                egui::Window::new("sky").show(ctx, |ui| sky_settings(ui, &mut sky));
+            };
+            for _ in 0..3 {
+                pass(&ctx, Vec::new(), &mut show);
+            }
+            drop(show);
+            assert_eq!(sky, preset.settings(), "{preset:?}");
+        }
+        // A click on another sets all of it.
+        let mut sky = SkySettings::default();
+        let mut show = |ctx: &egui::Context| {
+            egui::Window::new("sky").show(ctx, |ui| sky_settings(ui, &mut sky));
+        };
+        pass(&ctx, Vec::new(), &mut show);
+        pass(&ctx, Vec::new(), &mut show);
+        let overcast = find(&ctx, "Overcast").expect("no Overcast to click");
+        click(&ctx, overcast, 1, &mut show);
+        drop(show);
+        assert_eq!(sky, SkyPreset::Overcast.settings());
     }
 
     #[test]

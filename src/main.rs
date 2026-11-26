@@ -433,6 +433,9 @@ pub struct PlayerSettings {
     pub time_of_day: f32,
     pub day_cycle: bool,
     pub day_length: f32,
+    /// What the sky's like over open worlds: the sun's path and how bright
+    /// it is, the sky's colours, clouds ([`sky::SkySettings`]).
+    pub sky: sky::SkySettings,
     /// Where there's no sun (a maze with a ceiling, caves): no light of
     /// the world's own at all, only what's carried (the lamp, the
     /// flashlight) and what shines there ([`sky`]).
@@ -566,6 +569,7 @@ impl Default for PlayerSettings {
             time_of_day: 13.0,
             day_cycle: false,
             day_length: 20.0,
+            sky: sky::SkySettings::default(),
             pitch_dark: false,
             fog_override: false,
             fog_start: 20.0,
