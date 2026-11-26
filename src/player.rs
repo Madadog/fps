@@ -792,6 +792,14 @@ fn mode_keys(
         let target = if player.mode == MoveMode::Noclip { player.prev_mode } else { MoveMode::Noclip };
         player.set_mode(target);
     }
+    // Down out of the air (or noclip) on foot near the ground: standing on
+    // it, not sunk into it; with no room there to stand, nor crouch, still
+    // in the air.
+    if before != MoveMode::Walk && player.mode == MoveMode::Walk && !find_feet(&mut player, &mut world) {
+        let prev = player.prev_mode;
+        player.set_mode(before);
+        player.prev_mode = prev;
+    }
     if keys.just_pressed(KeyCode::KeyV) {
         player.third_person = !player.third_person;
     }
@@ -1581,6 +1589,40 @@ fn crouch_to(p: &mut Player, world: &mut CollisionWorld, want: f32, dt: f32) {
     p.crouch = to;
 }
 
+/// Just on foot, the eye where it was in the air: if that leaves the feet
+/// under the ground below it, stood on the ground instead (crouched under
+/// anything over it too low to stand under), not sunk into it. False, and
+/// left as it was: no room there even crouched.
+fn find_feet(p: &mut Player, world: &mut CollisionWorld) -> bool {
+    let eye = p.eye();
+    let feet = p.pos.y - p.half() - RADIUS;
+    let Some((t, normal)) = world.raycast(eye, eye.with_y(feet)) else { return true };
+    if normal.y < 0.3 {
+        return true;
+    }
+    let ground = eye.y + (feet - eye.y) * t;
+    // Standing there: as tall as the body (less how far it's crouched
+    // already), a little off the ground; is there room over it? (Up from
+    // the eye, which is in the open, and round about it.)
+    let pos = ground + p.half() + RADIUS + 0.02;
+    let top = pos + p.half() + RADIUS;
+    let mut room = top + 0.02;
+    for o in [Vec2::ZERO, Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
+        let from = eye + Vec3::new(o.x, 0.0, o.y) * (RADIUS * 0.7);
+        if let Some((t, _)) = world.raycast(from, from.with_y(top + 0.02)) {
+            room = room.min(from.y + (top + 0.02 - from.y) * t);
+        }
+    }
+    // (Crouched, the top comes down twice as far as the middle.)
+    let crouch = ((top + 0.02 - room) * 0.5).max(0.0);
+    if p.crouch + crouch > CROUCH {
+        return false;
+    }
+    p.pos.y = pos - crouch;
+    p.crouch += crouch;
+    true
+}
+
 /// Moved at `vel` for `dt` by something else (the gravity gun's hold):
 /// through nothing, sliding along what it meets; not walking, not falling.
 pub fn carry(p: &mut Player, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
@@ -2056,6 +2098,70 @@ mod tests {
             w.run_system_once(movement).unwrap();
             let p = w.resource::<Player>();
             assert_eq!(p.pos.y > limit, oob == OutOfBounds::Warp, "{oob:?}: at {}", p.pos);
+        }
+    }
+
+    #[test]
+    fn down_out_of_the_air_near_the_ground_it_stands_on_it() {
+        // Flying (or in noclip) with the eye just over the floor, F (N): on
+        // foot, standing on the floor, not sunk through it. Under a slab
+        // too low to stand under, crouched under it; under one too low even
+        // for that, still in the air. High up, it falls as it always has.
+        use bevy::ecs::system::RunSystemOnce;
+        let slab = |y: f32| {
+            let at = |x: f32, z: f32| Vec3::new(x, y, z);
+            vec![[at(-100.0, -100.0), at(100.0, 100.0), at(100.0, -100.0)], [at(-100.0, -100.0), at(-100.0, 100.0), at(100.0, 100.0)]]
+        };
+        let floor = |ceiling: Option<f32>| {
+            let mut world = floor_world(None);
+            if let Some(y) = ceiling {
+                let mut tris: Vec<[Vec3; 3]> = (0..2).map(|k| world.tri(k)).collect();
+                tris.extend(slab(y));
+                world = CollisionWorld::new(tris, 2.0);
+            }
+            world
+        };
+        // (From, its key; the eye's height, the slab's; on foot after, and
+        // how far crouched.)
+        let cases = [
+            (MoveMode::Fly, KeyCode::KeyF, 0.4, None, Some(0.0)),
+            (MoveMode::Noclip, KeyCode::KeyN, 0.4, None, Some(0.0)),
+            (MoveMode::Fly, KeyCode::KeyF, 1.0, None, Some(0.0)),
+            (MoveMode::Fly, KeyCode::KeyF, 0.5, Some(1.5), Some(0.13)),
+            (MoveMode::Fly, KeyCode::KeyF, 0.4, Some(0.9), None),
+        ];
+        for (from, key, eye, ceiling, crouched) in cases {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(key);
+            w.insert_resource(keys);
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(floor(ceiling));
+            w.insert_resource(PlayerSettings::default());
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(CellTracker::default());
+            w.insert_resource(crate::hands::Hands::default());
+            w.insert_resource(crate::gravity::Grip::default());
+            w.insert_resource(Sfx::default());
+            w.insert_resource(Player { pos: Vec3::new(0.0, eye, 0.0), mode: from, prev_mode: MoveMode::Walk, ..default() });
+            w.run_system_once(mode_keys).unwrap();
+            w.resource_mut::<ButtonInput<KeyCode>>().clear();
+            let case = format!("{from:?}, the eye {eye} m up, under {ceiling:?}");
+            let Some(crouched) = crouched else {
+                let p = w.resource::<Player>();
+                assert!(p.mode == from && (p.eye().y - eye).abs() < 1e-4, "{case}: {:?} with the eye at {}", p.mode, p.eye());
+                continue;
+            };
+            for _ in 0..30 {
+                w.run_system_once(movement).unwrap();
+            }
+            let p = w.resource::<Player>();
+            let feet = p.pos.y - p.half() - RADIUS;
+            assert!(p.mode == MoveMode::Walk && p.grounded && feet.abs() < 0.05, "{case}: {:?} with its feet at {feet}", p.mode);
+            assert!((p.crouch - crouched).abs() < 0.05, "{case}: crouched {}", p.crouch);
         }
     }
 
