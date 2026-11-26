@@ -160,7 +160,9 @@
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
 //!   opens it), shadows / lampshadows (0|1), lights (the lamps in
-//!   buildings: 1 as they're made, 0 off), near (m: how near the main
+//!   buildings: 1 as they're made, 0 off), dark (1: pitch dark where
+//!   there's no sun, in mazes with ceilings and caves), fog (START,END in
+//!   metres from the eye: the fog as set, not as the map has it), near (m: how near the main
 //!   view a building's drawn in full; 0, every one as from afar), dash
 //!   (off, or on going
 //!   lookkeys|facing|look|keys), ragdolls (0|1: creatures and the player
@@ -1042,6 +1044,14 @@ fn apply_preset(
     }
     if let Some(v) = shot.get("lampshadows") {
         player_settings.lamp_shadows = v == "1";
+    }
+    if let Some(v) = shot.get("dark") {
+        player_settings.pitch_dark = v == "1";
+    }
+    if let Some((start, end)) = shot.get("fog").and_then(|v| v.split_once(','))
+        && let (Ok(start), Ok(end)) = (start.parse(), end.parse())
+    {
+        (player_settings.fog_override, player_settings.fog_start, player_settings.fog_end) = (true, start, end);
     }
     if shot.get("novsync") == Some("1") {
         for mut w in &mut windows {

@@ -3,7 +3,9 @@
 //! the sky going from blue through the colours of sunset to night, with
 //! the moon and the stars out; and the time of day going round by itself,
 //! if the settings say so (how long a day takes, too). Enclosed mazes stay
-//! dark under their ceilings whatever the time.
+//! dark under their ceilings whatever the time, as caves do: dimly lit all
+//! the same, unless the settings have them pitch dark (then there's the
+//! lamp carried, the flashlight, and whatever shines there).
 //!
 //! The sun and the moon are discs far off in the sky (the sun with a glow
 //! round it), and the stars a dome of points, all following the camera so
@@ -34,6 +36,10 @@ const SUN_LUX: f32 = 9000.0;
 const MOON_LUX: f32 = 450.0;
 const DAY_AMBIENT: f32 = 600.0;
 const NIGHT_AMBIENT: f32 = 110.0;
+/// What lights the worlds with no sun (mazes with ceilings, caves): a
+/// light with no shadow (lux) and the light all round; none of either,
+/// with the settings' pitch dark.
+const ENCLOSED: (f32, f32) = (2500.0, 250.0);
 /// How many times brighter than white the sun's disc is drawn, so it comes
 /// out white after tone mapping (and stays brighter than its glow at dusk).
 const SUN_DISC: f32 = 2000.0;
@@ -187,6 +193,13 @@ fn star_mesh() -> Mesh {
         .with_inserted_indices(Indices::U32(indices))
 }
 
+/// The light of a world with no sun: its light with no shadow (lux) and
+/// the light all round. None at all, pitch `dark`: then there's only what's
+/// carried and what shines there.
+fn enclosed_light(dark: bool) -> (f32, f32) {
+    if dark { (0.0, 0.0) } else { ENCLOSED }
+}
+
 /// The time of day going round (if it does, and the world isn't paused);
 /// the light, the sky's colour and what's in it to match, the sun, moon and
 /// stars where the camera can see them.
@@ -222,7 +235,7 @@ fn show(
     // (opposite it) by night; dungeons have their own, always.
     if let Ok((mut light, mut tf)) = sun.single_mut() {
         if enclosed {
-            (light.illuminance, light.color) = (2500.0, Color::WHITE);
+            (light.illuminance, light.color) = (enclosed_light(settings.pitch_dark).0, Color::WHITE);
             *tf = Transform::from_rotation(Quat::from_euler(EulerRot::YXZ, 0.7, -0.95, 0.0));
         } else {
             let (from, lux, color) = if up >= 0.0 {
@@ -235,7 +248,7 @@ fn show(
             *tf = Transform::IDENTITY.looking_to(-from, if from.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
         }
     }
-    ambient.brightness = if enclosed { 250.0 } else { NIGHT_AMBIENT + (DAY_AMBIENT - NIGHT_AMBIENT) * day };
+    ambient.brightness = if enclosed { enclosed_light(settings.pitch_dark).1 } else { NIGHT_AMBIENT + (DAY_AMBIENT - NIGHT_AMBIENT) * day };
     ambient.color = if enclosed { Color::WHITE } else { Color::srgb(0.62, 0.7, 1.0).mix(&Color::WHITE, day) };
     sky.color = sky_color(up);
     // The sun (and its glow) and the moon, far off where they are, facing
@@ -285,6 +298,15 @@ fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pitch_dark_leaves_a_world_with_no_sun_no_light_of_its_own() {
+        // As it is: a dim light with no shadow, and some all round. Pitch
+        // dark: neither (what's left is what's carried and what shines).
+        let (lit, about) = enclosed_light(false);
+        assert!(lit > 1000.0 && about > 100.0 && about < DAY_AMBIENT, "{lit} {about}");
+        assert_eq!(enclosed_light(true), (0.0, 0.0));
+    }
 
     #[test]
     fn the_sun_rises_at_six_is_highest_at_noon_and_sets_at_six() {

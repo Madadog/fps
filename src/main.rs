@@ -433,6 +433,16 @@ pub struct PlayerSettings {
     pub time_of_day: f32,
     pub day_cycle: bool,
     pub day_length: f32,
+    /// Where there's no sun (a maze with a ceiling, caves): no light of
+    /// the world's own at all, only what's carried (the lamp, the
+    /// flashlight) and what shines there ([`sky`]).
+    pub pitch_dark: bool,
+    /// The fog: as the map has it ([`CurrentWorld::fog`]), or as set here:
+    /// from how far off it starts to where it hides everything (m from the
+    /// eye).
+    pub fog_override: bool,
+    pub fog_start: f32,
+    pub fog_end: f32,
     /// Shadows ([`shadows`]): the sun's and the moon's (in open worlds),
     /// out to how far from the eye (m), in how many cascades, on how big a
     /// map (an index into [`shadows::MAP_SIZES`]), softened or not; and
@@ -450,6 +460,16 @@ pub struct PlayerSettings {
     pub gravity_strength: f32,
     pub gravity_unlimited_reach: bool,
     pub gravity_unlimited_strength: bool,
+}
+
+impl PlayerSettings {
+    /// The fog as set here (for when it overrides the map's): how far off
+    /// it starts and where it hides everything (m), the one always beyond
+    /// the other.
+    pub fn fog(&self) -> (f32, f32) {
+        let start = self.fog_start.max(0.0);
+        (start, self.fog_end.max(start + 0.5))
+    }
 }
 
 impl Default for PlayerSettings {
@@ -546,6 +566,10 @@ impl Default for PlayerSettings {
             time_of_day: 13.0,
             day_cycle: false,
             day_length: 20.0,
+            pitch_dark: false,
+            fog_override: false,
+            fog_start: 20.0,
+            fog_end: 200.0,
             shadows: true,
             shadow_distance: 150.0,
             shadow_cascades: 3,
@@ -1067,6 +1091,19 @@ impl CurrentWorld {
         match &self.level {
             Level::Procedural(w) => w.sight,
             _ => None,
+        }
+    }
+
+    /// The map's own fog, seen from inside it: how far off it starts and
+    /// where it hides everything (m). Thick in the dark of what's
+    /// enclosed; otherwise out to as far as the world says it's to be
+    /// seen, or by how big it is.
+    pub fn fog(&self) -> (f32, f32) {
+        let (lo, hi) = self.bounds();
+        match &self.level {
+            _ if self.settings.enclosed() => (10.0, 60.0),
+            Level::Procedural(w) if let Some(sight) = w.sight => (sight * 0.25, sight),
+            _ => (50.0, ((hi - lo).length() * 1.5).max(220.0)),
         }
     }
 
@@ -1726,8 +1763,10 @@ fn apply_fov(settings: Res<PlayerSettings>, current: Option<Res<CurrentWorld>>, 
     if !settings.is_changed() && !new_world {
         return;
     }
-    // (Out past the fog, however far the world's to be seen.)
+    // (Out past the fog, however far the world's to be seen, or the fog's
+    // set to.)
     let far = current.and_then(|c| c.sight()).map_or(FAR, |s| (s * 1.15).max(FAR));
+    let far = if settings.fog_override { far.max(settings.fog().1 * 1.15) } else { far };
     for mut projection in &mut cameras {
         if let Projection::Perspective(p) = projection.as_mut() {
             p.fov = settings.fov.to_radians();
@@ -1750,10 +1789,12 @@ pub struct Underwater(pub bool);
 
 /// Dungeon fog inside enclosed mazes, light haze over open ones; either way
 /// it thins out as you noclip away from the maze so you can see its shape.
-/// Under water, a thick blue murk.
+/// Or, with the settings overriding the map's, just as they say. Under
+/// water, a thick blue murk.
 #[allow(clippy::too_many_arguments)]
 fn update_fog(
     player: Res<Player>,
+    settings: Res<PlayerSettings>,
     current: Option<Res<CurrentWorld>>,
     world: Option<Res<CollisionWorld>>,
     cameras: Query<&Transform, With<MainCamera>>,
@@ -1766,11 +1807,12 @@ fn update_fog(
     let (lo, hi) = current.bounds();
     let eye = player.eye();
     let outside = (lo - eye).max(eye - hi).max(Vec3::ZERO).length();
-    let (start, end) = match &current.level {
-        _ if current.settings.enclosed() => (10.0, 60.0),
-        // (As far as the world says it's to be seen.)
-        Level::Procedural(w) if let Some(sight) = w.sight => (sight * 0.25, sight),
-        _ => (50.0, ((hi - lo).length() * 1.5).max(220.0)),
+    let (start, end) = match settings.fog_override {
+        true => settings.fog(),
+        false => {
+            let (start, end) = current.fog();
+            (start + outside, end + outside * 2.5)
+        }
     };
     let camera = cameras.iter().next().map_or(eye, |t| t.translation);
     under.0 = world.is_some_and(|w| camera.y < w.water);
@@ -1786,7 +1828,7 @@ fn update_fog(
             f.falloff = FogFalloff::Linear { start: 0.5, end: 22.0 };
         } else {
             f.color = sky;
-            f.falloff = FogFalloff::Linear { start: start + outside, end: end + outside * 2.5 };
+            f.falloff = FogFalloff::Linear { start, end };
         }
     }
 }
@@ -1795,6 +1837,53 @@ fn update_fog(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn the_fog_is_the_maps_unless_the_settings_have_their_own() {
+        // A maze with a ceiling: its own fog is the dungeon's, thick. From
+        // inside it that's what's seen; from outside, further (to see the
+        // maze's shape).
+        let s = MazeSettings { ceiling: true, size_2d: [4, 4], ..default() };
+        let maze = Maze::generate(geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+        let current = CurrentWorld { level: Level::Maze { maze, build: s.build_params(), polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 };
+        let (lo, hi) = current.bounds();
+        let inside = (lo + hi) * 0.5;
+        let mut w = World::new();
+        w.insert_resource(current);
+        w.insert_resource(Player::default());
+        w.resource_mut::<Player>().pos = inside;
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(ClearColor(Color::WHITE));
+        w.init_resource::<Underwater>();
+        w.init_resource::<sky::Sky>();
+        let camera = w.spawn(DistanceFog::default()).id();
+        let fog = |w: &mut World| {
+            w.run_system_once(update_fog).unwrap();
+            match w.get::<DistanceFog>(camera).unwrap().falloff {
+                FogFalloff::Linear { start, end } => (start, end),
+                _ => panic!("not fog that starts and ends"),
+            }
+        };
+        assert_eq!(w.resource::<CurrentWorld>().fog(), (10.0, 60.0));
+        assert_eq!(fog(&mut w), (10.0, 60.0));
+        w.resource_mut::<Player>().pos = hi + Vec3::splat(100.0);
+        let (start, end) = fog(&mut w);
+        assert!(start > 150.0 && end > 400.0, "from outside: {start} to {end}");
+        // Set here: just as set, wherever the eye is; and it always ends
+        // somewhere beyond where it starts.
+        w.resource_mut::<PlayerSettings>().fog_override = true;
+        (w.resource_mut::<PlayerSettings>().fog_start, w.resource_mut::<PlayerSettings>().fog_end) = (3.0, 25.0);
+        assert_eq!(fog(&mut w), (3.0, 25.0));
+        w.resource_mut::<Player>().pos = inside;
+        assert_eq!(fog(&mut w), (3.0, 25.0));
+        w.resource_mut::<PlayerSettings>().fog_end = 1.0;
+        assert_eq!(fog(&mut w), (3.0, 3.5));
+        // (Dark, as the dungeon's sky is: not the white it was cleared to.)
+        assert_eq!(w.resource::<ClearColor>().0, sky_color(true, &sky::Sky::default()));
+        // Unticked again, the map's again.
+        w.resource_mut::<PlayerSettings>().fog_override = false;
+        assert_eq!(fog(&mut w), (10.0, 60.0));
+    }
 
     #[test]
     fn q_opens_the_spawn_menu_brings_the_mouse_back_to_it_and_shuts_it() {

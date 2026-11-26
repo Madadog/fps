@@ -1182,7 +1182,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                             MenuTab::Vehicles => vehicles_page(ui, p),
                             MenuTab::Physics => physics_page(ui, physics, readout, s, game),
                             MenuTab::Camera => camera_page(ui, p, third_person),
-                            MenuTab::Sky => sky_page(ui, p),
+                            MenuTab::Sky => sky_page(ui, p, current),
                             MenuTab::Effects => effects_page(ui, p, &mut game.models),
                             MenuTab::Controls => controls_page(ui),
                         }
@@ -2067,8 +2067,8 @@ fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut boo
     );
 }
 
-/// The time of day, shadows, the flashlight.
-fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
+/// The time of day, the dark, the fog, shadows, the flashlight.
+fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings, current: Option<&CurrentWorld>) {
     ui.label(egui::RichText::new("Time of day").strong());
     egui::Grid::new("time_of_day").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         row(ui, "Time", |ui| {
@@ -2089,10 +2089,47 @@ fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
     ui.label(
         egui::RichText::new(
             "The sun rises at 6:00 and sets at 18:00; by night the moon and the stars are out, and vehicles' \
-             headlights show the way. (Mazes with ceilings are dark whatever the time.)",
+             headlights show the way. (Mazes with ceilings and caves are dark whatever the time.)",
         )
         .small()
         .weak(),
+    );
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Where there's no sun").strong());
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.pitch_dark);
+        ui.label("Pitch dark: no light but the lamp you carry, the flashlight and what shines there");
+    });
+    note(ui, "In mazes with ceilings and in caves. Off, they're dimly lit all over, as well as by those.");
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("Fog").strong());
+    ui.checkbox(&mut p.fog_override, "Set here, rather than by the map");
+    // (Unticked, they show what the map has, and can't be moved.)
+    let map = current.map(|c| c.fog());
+    let (mut start, mut end) = if p.fog_override { p.fog() } else { map.unwrap_or(p.fog()) };
+    egui::Grid::new("fog").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Starts", |ui| {
+            let from = egui::Slider::new(&mut start, 0.0..=2000.0).suffix(" m").text("from the eye").logarithmic(true).smallest_positive(0.5);
+            ui.add_enabled(p.fog_override, from);
+        });
+        row(ui, "Hides all by", |ui| {
+            ui.add_enabled(p.fog_override, egui::Slider::new(&mut end, 1.0..=20_000.0).suffix(" m").logarithmic(true));
+        });
+        row(ui, "", |ui| {
+            let reset = ui.add_enabled(p.fog_override && map.is_some(), egui::Button::new("As this map has it"));
+            if let (true, Some(map)) = (reset.clicked(), map) {
+                (start, end) = map;
+            }
+        });
+    });
+    if p.fog_override {
+        (p.fog_start, p.fog_end) = (start, end.max(start + 0.5));
+    }
+    note(
+        ui,
+        "Each map has its own: thick in the dark of mazes with ceilings and caves, thin haze out to the horizon over \
+         open worlds (thinner still from outside the world, to see its shape). Set here, it's the same wherever \
+         you are. It takes the sky's colour; under water, the water's.",
     );
     ui.add_space(6.0);
     egui::Grid::new("interior_lights").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -2139,8 +2176,8 @@ fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
     });
     ui.label(
         egui::RichText::new(
-            "Indoors (in a building, under a roof) the sun's shadow keeps it dimmer. Mazes with ceilings have a fixed light \
-             that casts none. The flashlight's shadows are its own setting (below).",
+            "Indoors (in a building, under a roof) the sun's shadow keeps it dimmer. Mazes with ceilings and caves have a \
+             fixed light that casts none. The flashlight's shadows are its own setting (below).",
         )
         .small()
         .weak(),
