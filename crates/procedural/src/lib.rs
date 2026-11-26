@@ -8,10 +8,11 @@
 //!
 //! Procedural worlds ([`Kind`]), sorted into categories ([`Group`]):
 //! landscapes (terrain, a mountain with a path round it, a canyon, caves, a
-//! floor of rolling waves), those in the sky (floating islands, a staircase of blocks,
-//! pillars hanging over far-off ground), the built (cities, a
-//! megastructure, a castle), tracks (a floating course, surf maps) and two for
-//! testing the physics on (a field of towers, a proving ground:
+//! floor of rolling waves), those in the sky (floating islands, a
+//! staircase of blocks, pillars hanging over far-off ground), the built
+//! (cities, a megastructure, a castle), tracks (a floating course, surf
+//! maps, a skate park) and two for testing the physics on (a field of
+//! towers, a proving ground:
 //! `testbed`); and the hand-made ones ([`Preset`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
@@ -45,6 +46,7 @@ mod metro;
 mod mountain;
 mod noise;
 pub mod reshape;
+mod skate;
 mod stairs;
 pub mod structures;
 pub mod surf;
@@ -69,6 +71,7 @@ pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
 pub use megastructure::MegaSettings;
 pub use mesh::{MAT_COUNT, Mat, Pane};
 pub use mountain::MountainSettings;
+pub use skate::SkateSettings;
 pub use stairs::{BlockShape, StairPattern, StairSettings};
 pub use surf::SurfSettings;
 pub use terrain::{TerrainSettings, TerrainStyle};
@@ -95,6 +98,7 @@ pub enum Kind {
     Canyon,
     Caves,
     Castle,
+    Skate,
     /// For testing the physics on.
     Towers,
     Proving,
@@ -102,7 +106,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, category by category ([`Group::kinds`]).
-    pub const ALL: [Kind; 15] = [
+    pub const ALL: [Kind; 16] = [
         Kind::Terrain,
         Kind::Mountain,
         Kind::Canyon,
@@ -116,6 +120,7 @@ impl Kind {
         Kind::Castle,
         Kind::Course,
         Kind::Surf,
+        Kind::Skate,
         Kind::Towers,
         Kind::Proving,
     ];
@@ -135,6 +140,7 @@ impl Kind {
             Kind::Canyon => "Canyon",
             Kind::Caves => "Caves",
             Kind::Castle => "Castle",
+            Kind::Skate => "Skate park",
             Kind::Towers => "Towers",
             Kind::Proving => "Proving ground",
         }
@@ -187,7 +193,7 @@ impl Group {
             Group::Landscapes => "Ground to roam, drive and fly over, and to reshape.",
             Group::Sky => "Things hanging in the air, to cross on foot: off any edge is a fall.",
             Group::Built => "Streets and buildings, to go into and climb.",
-            Group::Tracks => "Made to be ridden from one end to the other, fast.",
+            Group::Tracks => "Made to be ridden: a road, ramps to surf, a park to skate.",
             Group::Tests => "Flat ground with things built of props standing ready, for trying the physics on.",
         }
     }
@@ -198,7 +204,7 @@ impl Group {
             Group::Landscapes => &[Kind::Terrain, Kind::Mountain, Kind::Canyon, Kind::Caves, Kind::Waves],
             Group::Sky => &[Kind::Islands, Kind::Staircase, Kind::Columns],
             Group::Built => &[Kind::City, Kind::Megastructure, Kind::Castle],
-            Group::Tracks => &[Kind::Course, Kind::Surf],
+            Group::Tracks => &[Kind::Course, Kind::Surf, Kind::Skate],
             Group::Tests => &[Kind::Towers, Kind::Proving],
         }
     }
@@ -220,6 +226,7 @@ pub struct ProcSettings {
     pub canyon: CanyonSettings,
     pub caves: CaveSettings,
     pub castle: CastleSettings,
+    pub skate: SkateSettings,
     pub towers: TowerSettings,
     pub proving: ProvingSettings,
     /// Park a vehicle of each kind near the start, where there's room.
@@ -243,6 +250,7 @@ impl Default for ProcSettings {
             canyon: CanyonSettings::default(),
             caves: CaveSettings::default(),
             castle: CastleSettings::default(),
+            skate: SkateSettings::default(),
             towers: TowerSettings::default(),
             proving: ProvingSettings::default(),
             vehicles: true,
@@ -269,6 +277,7 @@ impl ProcSettings {
             Kind::Canyon => format!("Canyon ({:.0} m deep)", self.canyon.depth),
             Kind::Caves => Kind::Caves.name().to_string(),
             Kind::Castle => Kind::Castle.name().to_string(),
+            Kind::Skate => Kind::Skate.name().to_string(),
             Kind::Towers | Kind::Proving => self.kind.name().to_string(),
         }
     }
@@ -904,6 +913,7 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Canyon => canyon::generate(&s.canyon, seed),
         Kind::Caves => caves::generate(&s.caves, seed),
         Kind::Castle => castle::generate(&s.castle, seed),
+        Kind::Skate => skate::generate(&s.skate, seed),
         Kind::Towers => testbed::towers(&s.towers, seed),
         Kind::Proving => testbed::proving(&s.proving, seed),
     }
@@ -979,6 +989,10 @@ mod tests {
         for (size, sides, round, moat) in [(90.0, 6, true, true), (60.0, 4, false, false), (160.0, 8, true, true)] {
             let castle = CastleSettings { size, sides, round, moat, ..CastleSettings::default() };
             v.push((format!("castle {size} {sides}"), ProcSettings { kind: Kind::Castle, castle, ..ProcSettings::default() }));
+        }
+        for (size, height, bowls, obstacles) in [(70.0, 2.2, 1, 0.6), (40.0, 1.0, 0, 0.0), (140.0, 3.6, 3, 1.0)] {
+            let skate = SkateSettings { size, height, bowls, obstacles, ..SkateSettings::default() };
+            v.push((format!("skate park {size} {height}"), ProcSettings { kind: Kind::Skate, skate, ..ProcSettings::default() }));
         }
         for heap in [60, 0] {
             let proving = ProvingSettings { heap, ..ProvingSettings::default() };
@@ -1102,7 +1116,7 @@ mod tests {
     #[test]
     fn same_seed_same_world() {
         // (Every fourth, and all of the newest kinds.)
-        let newest = |label: &str| ["canyon", "caves", "castle"].iter().any(|kind| label.starts_with(kind));
+        let newest = |label: &str| ["canyon", "caves", "castle", "skate"].iter().any(|kind| label.starts_with(kind));
         for (_, (label, s)) in variants().into_iter().enumerate().filter(|(k, (label, _))| k % 4 == 0 || newest(label)) {
             let (a, b) = (generate(&s, 9).unwrap(), generate(&s, 9).unwrap());
             assert!(a.collision == b.collision && a.goal == b.goal, "{label}");

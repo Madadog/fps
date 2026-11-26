@@ -2813,6 +2813,35 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             );
             ui.end_row();
         }
+        Kind::Skate => {
+            let k = &mut s.skate;
+            row(ui, "Size", |ui| {
+                ui.add(egui::Slider::new(&mut k.size, 36.0..=160.0).suffix(" m").text("long, three fifths as wide"));
+            });
+            row(ui, "Ramps", |ui| {
+                ui.add(egui::Slider::new(&mut k.height, 0.8..=3.6).suffix(" m").text("high; the bowls as deep").fixed_decimals(1));
+            });
+            row(ui, "Bowls", |ui| {
+                ui.add(egui::Slider::new(&mut k.bowls, 0..=3));
+            });
+            row(ui, "Obstacles", |ui| {
+                ui.add(egui::Slider::new(&mut k.obstacles, 0.0..=1.0).text("a mini ramp, funboxes, spines, rollers").fixed_decimals(2));
+            });
+            row(ui, "Rails", |ui| {
+                ui.add(egui::Slider::new(&mut k.rails, 0.0..=1.0).text("and ledges, and pads").fixed_decimals(2));
+            });
+            row(ui, "Lamps", |ui| {
+                ui.checkbox(&mut k.lamps, "On posts round it (try it at night)");
+            });
+            ui.label("");
+            note(
+                ui,
+                "A slab of concrete with ramps round it, bowls sunk into it and things to ride over on its floor: for the \
+                 surfboard (Settings › Mobility; Ctrl rides it), a motorcycle, or feet. The start's by the car park; the \
+                 goal's in the bottom of the first bowl, down the channel into it.",
+            );
+            ui.end_row();
+        }
         Kind::Surf => {
             let f = &mut s.surf;
             row(ui, "Stages", |ui| {

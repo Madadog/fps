@@ -1906,6 +1906,16 @@ mod tests {
     }
 
     #[test]
+    fn skate_park_ways_are_walkable() {
+        // About the floor and the field, up the banks, down the channel
+        // into the bowl and back, and off the decks and the lips where
+        // that's a drop: every way there is.
+        for seed in 0..2 {
+            walk_every_edge("skate park", &ProcSettings { kind: Kind::Skate, ..default() }, seed);
+        }
+    }
+
+    #[test]
     fn procedural_spawns_stand_still() {
         let settings = PlayerSettings::default();
         for kind in Kind::ALL {
