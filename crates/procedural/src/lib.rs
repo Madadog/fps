@@ -6,11 +6,13 @@
 //! collision world that says what's solid ([`collision`]), structures of
 //! props ([`structures`]), and the body they're made to fit ([`body`]).
 //!
-//! Procedural worlds: floating islands, terrain, cities, a megastructure, a
-//! floating course, surf maps, a staircase of blocks in the sky, pillars
-//! hanging over far-off ground, a mountain with a path round it, a floor of
-//! rolling waves, and two for testing the physics on (a field of towers, a
-//! proving ground: `testbed`); and the hand-made ones ([`Preset`]).
+//! Procedural worlds ([`Kind`]), sorted into categories ([`Group`]):
+//! landscapes (terrain, a mountain with a path round it, a floor of rolling
+//! waves), those in the sky (floating islands, a staircase of blocks,
+//! pillars hanging over far-off ground), the built (cities, a
+//! megastructure), tracks (a floating course, surf maps) and two for
+//! testing the physics on (a field of towers, a proving ground:
+//! `testbed`); and the hand-made ones ([`Preset`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph (and some, props to stand on it: [`World::build`]). The graph's nodes play the part a maze's cells do: the
@@ -90,17 +92,18 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind, category by category ([`Group::kinds`]).
     pub const ALL: [Kind; 12] = [
-        Kind::Islands,
         Kind::Terrain,
+        Kind::Mountain,
+        Kind::Waves,
+        Kind::Islands,
+        Kind::Staircase,
+        Kind::Columns,
         Kind::City,
         Kind::Megastructure,
         Kind::Course,
         Kind::Surf,
-        Kind::Staircase,
-        Kind::Columns,
-        Kind::Mountain,
-        Kind::Waves,
         Kind::Towers,
         Kind::Proving,
     ];
@@ -119,6 +122,63 @@ impl Kind {
             Kind::Waves => "Waves",
             Kind::Towers => "Towers",
             Kind::Proving => "Proving ground",
+        }
+    }
+
+    /// The category it's sorted into.
+    pub fn group(self) -> Group {
+        Group::ALL.into_iter().find(|g| g.kinds().contains(&self)).unwrap_or_default()
+    }
+}
+
+/// The categories the kinds of world are sorted into, to pick one by: each
+/// kind is in one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Group {
+    /// Ground to roam over.
+    #[default]
+    Landscapes,
+    /// Hanging in the air, a fall off every edge.
+    Sky,
+    /// Streets and buildings.
+    Built,
+    /// Made to be ridden along.
+    Tracks,
+    /// For testing the physics on.
+    Tests,
+}
+
+impl Group {
+    pub const ALL: [Group; 5] = [Group::Landscapes, Group::Sky, Group::Built, Group::Tracks, Group::Tests];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Landscapes => "Landscapes",
+            Group::Sky => "Sky",
+            Group::Built => "Built",
+            Group::Tracks => "Tracks",
+            Group::Tests => "Tests",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Group::Landscapes => "Ground to roam, drive and fly over, and to reshape.",
+            Group::Sky => "Things hanging in the air, to cross on foot: off any edge is a fall.",
+            Group::Built => "Streets and buildings, to go into and climb.",
+            Group::Tracks => "Made to be ridden from one end to the other, fast.",
+            Group::Tests => "Flat ground with things built of props standing ready, for trying the physics on.",
+        }
+    }
+
+    /// Its kinds of world, in the order they're listed.
+    pub fn kinds(self) -> &'static [Kind] {
+        match self {
+            Group::Landscapes => &[Kind::Terrain, Kind::Mountain, Kind::Waves],
+            Group::Sky => &[Kind::Islands, Kind::Staircase, Kind::Columns],
+            Group::Built => &[Kind::City, Kind::Megastructure],
+            Group::Tracks => &[Kind::Course, Kind::Surf],
+            Group::Tests => &[Kind::Towers, Kind::Proving],
         }
     }
 }
@@ -886,6 +946,20 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn every_kind_of_world_is_in_one_category() {
+        let sorted: Vec<Kind> = Group::ALL.iter().flat_map(|g| g.kinds().iter().copied()).collect();
+        assert_eq!(sorted, Kind::ALL, "the kinds, category by category");
+        for (k, kind) in Kind::ALL.into_iter().enumerate() {
+            assert!(!Kind::ALL[..k].contains(&kind), "{kind:?} twice");
+            assert!(kind.group().kinds().contains(&kind));
+        }
+        assert!(Group::ALL.iter().all(|g| !g.kinds().is_empty() && !g.about().is_empty()));
+        // (The match in `Kind::name` is what says a kind's been left out of
+        // `Kind::ALL`: one more arm than there are kinds listed.)
+        assert_eq!(Kind::default().group(), Group::Sky);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use bevy_egui::{EguiContexts, egui};
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{BodyShape, DashMode, MoveMode, Player};
-use crate::procedural::{Barrier, BlockShape, CityLayout, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, TerrainStyle};
+use crate::procedural::{Barrier, BlockShape, CityLayout, Group, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::DENSITY;
 use crate::enemies::{EnemySettings, Side, Species};
@@ -2011,7 +2011,7 @@ fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReado
     ui.add_space(6.0);
     ui.label(egui::RichText::new("Test worlds").strong());
     ui.horizontal_wrapped(|ui| {
-        for kind in [Kind::Towers, Kind::Proving] {
+        for &kind in Group::Tests.kinds() {
             if ui.button(kind.name()).on_hover_text("Made now, with the World page's settings for it").clicked() {
                 maze.category = Category::Procedural;
                 maze.procedural.kind = kind;
@@ -2215,14 +2215,35 @@ fn note(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).small().weak()).wrap());
 }
 
-fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
-    row(ui, "World", |ui| {
+/// The kinds of world, picked by category: the categories, then the
+/// worlds of the one the kind picked is in. Each category remembers which
+/// of its worlds was picked last, to go back to.
+fn world_picker(ui: &mut egui::Ui, kind: &mut Kind) {
+    let id = egui::Id::new("worlds_picked_last");
+    let mut last: [Kind; Group::ALL.len()] = ui.data(|d| d.get_temp(id)).unwrap_or(Group::ALL.map(|g| g.kinds()[0]));
+    let group = kind.group();
+    row(ui, "Category", |ui| {
         ui.horizontal_wrapped(|ui| {
-            for k in Kind::ALL {
-                ui.selectable_value(&mut s.kind, k, k.name());
+            for (g, picked) in Group::ALL.into_iter().zip(last) {
+                if ui.selectable_label(group == g, g.name()).on_hover_text(g.about()).clicked() && g != group {
+                    *kind = picked;
+                }
             }
         });
     });
+    row(ui, "World", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for &k in kind.group().kinds() {
+                ui.selectable_value(kind, k, k.name());
+            }
+        });
+    });
+    last[Group::ALL.iter().position(|g| *g == kind.group()).unwrap_or(0)] = *kind;
+    ui.data_mut(|d| d.insert_temp(id, last));
+}
+
+fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
+    world_picker(ui, &mut s.kind);
     row(ui, "Vehicles", |ui| {
         ui.checkbox(&mut s.vehicles, "A motorcycle, a sedan, a jeep and a helicopter parked near the start");
     });
