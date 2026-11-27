@@ -598,28 +598,58 @@ fn mouth(world: &mut CollisionWorld, player: &Player, (eye, from): (Vec3, Vec3),
     world.clear(eye, at + aim * r).then_some(at)
 }
 
-/// The chain from `from` to `to` with `slack` more of it than reaches
-/// between them: points along it, hanging down (as the world has down
-/// there) in a curve about as long as that, no lower than what's under its
-/// middle.
+/// The chain from `from` to `to` (in sight of each other) with `slack`
+/// more of it than reaches between them: points along it, hanging down (as
+/// the world has down there) in a curve about as long as that, but resting
+/// on whatever's under it, a link's half thickness (`thick`) off it, and
+/// through nothing between one point and the next: where two can't see
+/// each other, the lower's raised just enough that they can (and so on,
+/// till none's in the way: straight from end to end, nothing is), so it
+/// comes up over an edge and down off it as steeply as it must.
 fn hang(world: &mut CollisionWorld, from: Vec3, to: Vec3, slack: f32, thick: f32) -> [Vec3; SAMPLES + 1] {
     let span = from.distance(to);
     let along = (to - from).normalize_or(Vec3::NEG_Z);
-    let middle = (from + to) * 0.5;
-    let up = world.pull.up(middle);
+    let up = world.pull.up((from + to) * 0.5);
     let down = -(up - along * up.dot(along)).normalize_or(Vec3::ZERO);
     // (A parabola that deep over that span is as much longer as the slack.)
-    let mut sag = if slack > 0.0 && span > 1e-3 { (3.0 * span * slack / 8.0).sqrt() } else { 0.0 };
-    if sag > 0.01 && down != Vec3::ZERO {
-        let reach = sag + 0.2;
-        if let Some(h) = world.ray(middle, middle + down * reach) {
-            sag = sag.min((h.t * reach - thick).max(0.0));
+    let sag = if slack > 0.0 && span > 1e-3 && down != Vec3::ZERO { (3.0 * span * slack / 8.0).sqrt() } else { 0.0 };
+    let straight: [Vec3; SAMPLES + 1] = std::array::from_fn(|k| from + (to - from) * (k as f32 / SAMPLES as f32));
+    // As deep as it hangs, or down to what's under it.
+    let mut deep: [f32; SAMPLES + 1] = std::array::from_fn(|k| {
+        let t = k as f32 / SAMPLES as f32;
+        let hangs = 4.0 * sag * t * (1.0 - t);
+        let reach = hangs + thick;
+        match world.raycast_static(straight[k], straight[k] + down * reach) {
+            Some((h, _)) if hangs > 0.0 => (reach * h - thick).max(0.0),
+            _ => hangs,
+        }
+    });
+    let at = |deep: &[f32; SAMPLES + 1], k: usize| straight[k] + down * deep[k];
+    // (Along it a few times over: raising one may come between it and the
+    // one before, seen already.)
+    for _ in 0..8 {
+        let mut raised = false;
+        for k in 1..=SAMPLES {
+            if deep[k - 1].max(deep[k]) <= 0.0 || world.raycast_static(at(&deep, k - 1), at(&deep, k)).is_none() {
+                continue;
+            }
+            let (lower, other) = if deep[k - 1] > deep[k] { (k - 1, k) } else { (k, k - 1) };
+            let (mut clear, mut blocked) = (0.0, deep[lower]);
+            for _ in 0..10 {
+                let half = (clear + blocked) * 0.5;
+                if world.raycast_static(straight[lower] + down * half, at(&deep, other)).is_none() {
+                    clear = half;
+                } else {
+                    blocked = half;
+                }
+            }
+            (deep[lower], raised) = (clear, true);
+        }
+        if !raised {
+            break;
         }
     }
-    std::array::from_fn(|k| {
-        let t = k as f32 / SAMPLES as f32;
-        from + (to - from) * t + down * (4.0 * sag * t * (1.0 - t))
-    })
+    std::array::from_fn(|k| at(&deep, k))
 }
 
 /// How long the way is through `points`, one after another.
@@ -1068,8 +1098,24 @@ mod tests {
         let slack = hang(&mut world, from, to, 0.3, 0.02);
         let long: f32 = slack.windows(2).map(|p| p[0].distance(p[1])).sum();
         assert!(slack[SAMPLES / 2].y < 1.0 && (long - 10.3).abs() < 0.1, "{} m down, {long} m long", slack[SAMPLES / 2].y);
-        // A lot: down on the floor, not through it.
+        // A lot: down on the floor, not through it, all along.
         let lots = hang(&mut world, from, to, 8.0, 0.02);
         assert!(lots.iter().all(|p| p.y > 0.0) && lots[SAMPLES / 2].y < 0.05, "{}", lots[SAMPLES / 2]);
+        // From high up to low down by the floor (as to a ball lying on it):
+        // near the low end, where it's straight just over the floor, it
+        // doesn't hang through it either.
+        let low = hang(&mut world, Vec3::new(0.0, 3.0, 0.0), Vec3::new(10.0, 0.15, 0.0), 2.0, 0.02);
+        assert!(low.iter().all(|p| p.y > 0.015), "{low:?}");
+        // Over a low wall between the ends: lying on its top, down off its
+        // far edge to the floor, and through nothing at any point.
+        let mut tris = floor();
+        tris.truncate(2);
+        tris.extend(block(Vec3::new(4.75, 0.0, -50.0), Vec3::new(5.25, 1.0, 50.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let over = hang(&mut world, from, to, 3.0, 0.02);
+        let through: Vec<usize> = (1..over.len()).filter(|&k| world.raycast_static(over[k - 1], over[k]).is_some()).collect();
+        assert!(through.is_empty(), "through something after points {through:?}: {over:?}");
+        let on_top = over.iter().filter(|p| p.x > 4.75 && p.x < 5.25).all(|p| p.y > 1.0 && p.y < 1.1);
+        assert!(on_top && over[SAMPLES / 4].y < 0.05 && over[3 * SAMPLES / 4].y < 0.05, "{over:?}");
     }
 }
