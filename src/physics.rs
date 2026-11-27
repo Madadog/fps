@@ -29,6 +29,16 @@
 //! towers: [`crate::structures`]) is put to sleep once it's settled
 //! ([`Physics::settle`]).
 //!
+//! Everything falls as the world's field has it ([`crate::procedural::pull`],
+//! given to the simulation with the world's surfaces: [`Physics::set_field`]).
+//! In a level world (every world but planetoids) that's Rapier's own
+//! gravity, straight down, as it's always been. In one with masses that
+//! pull, Rapier has none: each body awake (a prop, a vehicle, a ragdoll's
+//! part, anything) is pulled towards the nearest surface, as hard as the
+//! field says where it is, step by step ([`Physics::pull`]). Characters
+//! weigh down what they stand on along their own down, and a prop counts
+//! them as standing on it by their own up.
+//!
 //! Also here: the box-overlap test ([`overlaps`]) used to find room for
 //! things.
 
@@ -44,6 +54,7 @@ use rapier3d::prelude::{
 
 use crate::collision::{CollisionWorld, Obb, closest_segments, wedge_points};
 use crate::player::{GRAVITY, GROUND_Y, Touch};
+use crate::procedural::pull::Field;
 pub use crate::structures::{Joint, Shape, Stuff};
 
 /// How hard characters push props (newtons), and how heavy they are when
@@ -57,6 +68,10 @@ const MARGIN: f32 = 0.01;
 const FACE_BIAS: f32 = 0.01;
 /// The same for a box's face against an edge.
 const EDGE_BIAS: f32 = 0.005;
+/// A body's pull by the field is worked out again once it's this far (m)
+/// from where it was last: a degree's turn of down round the tightest
+/// curve there is (a beam's, a metre or so round), and much less elsewhere.
+const EASE: f32 = 0.02;
 /// The longest step simulated at once (s): a frame takes as many as it needs.
 /// (Not a setting: the vehicles' tuning holds only at this, and shorter
 /// steps fail their tests.)
@@ -118,7 +133,7 @@ fn groups(member: Group, filter: Group) -> InteractionGroups {
 
 /// Characters stop props that come at them, but don't shove them or press
 /// them down themselves: [`press`] sees to that, as hard as they can push
-/// and as heavy as they are. Moving as they will, they would otherwise
+/// and as heavy as they are. (Stood on is by the character's own up.) Moving as they will, they would otherwise
 /// shove anything in their way however heavy, and drive what they land on
 /// into the floor.
 struct Hooks;
@@ -141,15 +156,21 @@ impl PhysicsHooks for Hooks {
         let (first, second) = (character(context.collider1), character(context.collider2));
         let moving = |h: Option<RigidBodyHandle>| h.and_then(|h| context.bodies.get(h)).map_or(Vec3::ZERO, |b| b.linvel());
         let (v1, v2) = (moving(context.rigid_body1), moving(context.rigid_body2));
+        // (Which way is up for the character: its capsule stands along its
+        // own up, as its frame has it.)
+        let standing = |h: Option<RigidBodyHandle>| h.and_then(|h| context.bodies.get(h)).map_or(Vec3::Y, |b| *b.rotation() * Vec3::Y);
+        let (s1, s2) = (standing(context.rigid_body1), standing(context.rigid_body2));
         let Some(m) = context.rigid_mut() else { return };
-        // The way from the prop to the character, and how fast the
-        // character's coming at it.
-        let (up, vel) = match (first, second) {
-            (true, false) => (-*m.normal, v1),
-            (false, true) => (*m.normal, v2),
+        // The way from the prop to the character, how fast the character's
+        // coming at it, and which way is up for it.
+        let (towards, vel, up) = match (first, second) {
+            (true, false) => (-*m.normal, v1, s1),
+            (false, true) => (*m.normal, v2, s2),
             _ => return,
         };
-        if up.y > GROUND_Y || vel.dot(-up) > 0.05 {
+        // (Upright in a level world, that's how much of the way is up, to
+        // the last bit.)
+        if towards.dot(up) > GROUND_Y || vel.dot(-towards) > 0.05 {
             m.solver_contacts.clear();
         }
     }
@@ -383,8 +404,20 @@ pub struct Physics {
     /// how many more steps to try ([`Physics::hush`]).
     standing: Vec<RigidBodyHandle>,
     hushing: (Vec<RigidBodyHandle>, u32),
-    /// How long the last frame's steps took.
+    /// Which way is down where everything is ([`Physics::set_field`]).
+    field: Field,
+    /// The bodies the field's pulling in the step being taken, with the
+    /// pushes they had of their own (given back after it: see
+    /// [`Physics::pull`]).
+    pulled: Vec<(RigidBodyHandle, Vec3)>,
+    /// How the field pulled each body, as last worked out, and where (by
+    /// its handle's index): the same again till it's gone [`EASE`] from
+    /// there.
+    pulls: Vec<Option<(RigidBodyHandle, Vec3, Vec3)>>,
+    /// How long the last frame's steps took; and of that, how long working
+    /// out the field's pull on each body took (ms: none in a level world).
     pub last: Timings,
+    pub pulling: f32,
 }
 
 impl Default for Physics {
@@ -398,10 +431,63 @@ impl Physics {
         let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * GRAVITY, ..default() };
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
-        let mut physics =
-            Physics { world, ground, plots: default(), apart: default(), floor: None, panes: Vec::new(), settings: default(), standing: Vec::new(), hushing: default(), last: default() };
+        let mut physics = Physics {
+            world,
+            ground,
+            plots: default(),
+            apart: default(),
+            floor: None,
+            panes: Vec::new(),
+            settings: default(),
+            standing: Vec::new(),
+            hushing: default(),
+            field: Field::default(),
+            pulled: Vec::new(),
+            pulls: Vec::new(),
+            last: default(),
+            pulling: 0.0,
+        };
         physics.configure(&PhysicsSettings::default());
         physics
+    }
+
+    /// Things fall as `field` has it from now on (the world's: given with
+    /// its surfaces). A level one has Rapier's own gravity pull everything
+    /// straight down, as it always has; one with masses has none of that,
+    /// every body awake being pulled instead by the field where it is,
+    /// step by step ([`Physics::pull`]).
+    ///
+    /// (Nor, there, does Rapier take the contacts of a body with triangles
+    /// of a mesh facing nearly the same way for contacts with one face, as
+    /// it otherwise does to have fewer to solve: on a ball's flats, each a
+    /// few degrees from the next, a crate resting on its side and pulled
+    /// down across them never comes to rest, but rattles about at half a
+    /// metre a second, the face it's taken to rest on changing from step to
+    /// step. Pulled straight down onto the same, as in a level world, it
+    /// comes to rest, so level worlds are left as they were.)
+    pub fn set_field(&mut self, field: Field) {
+        self.world.gravity = if field.level() { Vec3::NEG_Y * GRAVITY } else { Vec3::ZERO };
+        self.world.integration_parameters.contact_clustering = field.level();
+        self.field = field;
+        self.pulls.clear();
+    }
+
+    /// Which way is down where everything is.
+    pub fn field(&self) -> &Field {
+        &self.field
+    }
+
+    /// How fast `body` is sped up by falling in a step `h` long about to be
+    /// taken (m/s²), as the simulation will have it: by its gravity scale,
+    /// and where the field's worked out for it ([`Physics::pull`]; to a
+    /// hair: what's barely moved may be pulled as it was a step or two
+    /// before). Nothing for what's fixed or asleep.
+    pub fn gravity_on(&self, body: RigidBodyHandle, h: f32) -> Vec3 {
+        let Some(b) = self.world.bodies.get(body).filter(|b| b.is_dynamic() && !b.is_sleeping()) else { return Vec3::ZERO };
+        if self.field.level() {
+            return self.world.gravity * b.gravity_scale();
+        }
+        self.field.accel(b.center_of_mass() + b.linvel() * (h * 0.5)) * b.gravity_scale()
     }
 
     /// Simulates as `s` has it from now on: the solver at once, and every
@@ -854,7 +940,7 @@ impl Physics {
         }
         self.world.integration_parameters.dt = STEP;
         for _ in 0..2 {
-            self.world.step_with_events(&Hooks, &());
+            self.advance();
         }
         for h in std::mem::take(&mut self.standing) {
             if let Some(b) = self.world.bodies.get_mut(h).filter(|_| self.settings.sleep) {
@@ -1081,16 +1167,85 @@ impl Physics {
         }
         let started = std::time::Instant::now();
         let mut took = Timings::default();
+        self.pulling = 0.0;
         let n = (dt / STEP).ceil().clamp(1.0, 4.0);
         self.world.integration_parameters.dt = dt / n;
         for _ in 0..n as usize {
             before(self, dt / n);
             self.hushed();
-            self.world.step_with_events(&Hooks, &());
+            self.advance();
             took.add(&self.world.physics_pipeline.counters);
         }
         took.total = started.elapsed().as_secs_f32() * 1000.0;
         self.last = took;
+    }
+
+    /// One of Rapier's steps, as long as its parameters say, with every
+    /// body awake pulled by the field meanwhile.
+    fn advance(&mut self) {
+        self.pull();
+        self.world.step_with_events(&Hooks, &());
+        self.unpull();
+    }
+
+    /// Each body awake that falls at all (its gravity scale: 0 holds it
+    /// weightless) given its weight for the step about to be taken, as the
+    /// field has it where it'll be halfway through the step (its middle of
+    /// mass, going as it is), if the world isn't level (where Rapier's own
+    /// gravity does it). As a push of its own, so Rapier gives it out over
+    /// the solver's substeps as it does gravity: what rests on something
+    /// stays still (given all at once as a change of speed, it'd creep).
+    /// What's asleep or fixed isn't touched. (Pulled as from where it is at
+    /// the start, something going round a ball would be pulled a little
+    /// behind itself all the way and gain speed, its round widening; from
+    /// halfway, it's pulled as it goes.) What's barely moved since its pull
+    /// was last worked out (settling, or held up) is pulled as it was: the
+    /// field's worked out by looking at every mass, a microsecond or so.
+    fn pull(&mut self) {
+        self.pulled.clear();
+        if self.field.level() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let half = self.world.integration_parameters.dt * 0.5;
+        let falls = |b: &RigidBody| b.is_dynamic() && !b.is_sleeping() && b.gravity_scale() != 0.0;
+        self.pulled.extend(self.world.bodies.iter().filter(|(_, b)| falls(b)).map(|(h, b)| (h, b.user_force())));
+        for &(h, _) in &self.pulled {
+            let Some(b) = self.world.bodies.get_mut(h) else { continue };
+            // (What Rapier works out how heavy it is only as it first steps,
+            // a vehicle, is told now.)
+            if b.mass() <= 0.0 {
+                b.recompute_mass_properties_from_colliders(&self.world.colliders);
+            }
+            let at = b.center_of_mass() + b.linvel() * half;
+            let k = h.into_raw_parts().0 as usize;
+            if self.pulls.len() <= k {
+                self.pulls.resize(k + 1, None);
+            }
+            let accel = match self.pulls[k] {
+                Some((was, there, accel)) if was == h && there.distance_squared(at) < EASE * EASE => accel,
+                _ => {
+                    let accel = self.field.accel(at);
+                    self.pulls[k] = Some((h, at, accel));
+                    accel
+                }
+            };
+            let weight = accel * (b.mass() * b.gravity_scale());
+            b.add_force(weight, false);
+        }
+        self.pulling += started.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// The pushes the bodies just pulled had of their own given back, as
+    /// they were (pushes last until they're let go of: one step's weight
+    /// mustn't add to the next's).
+    fn unpull(&mut self) {
+        for &(h, own) in &self.pulled {
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.reset_forces(false);
+                b.add_force(own, false);
+            }
+        }
     }
 
     /// A prop as the characters and rays see it.
@@ -1501,8 +1656,12 @@ pub enum Mover {
 
 /// What a character does to the props it touched in its last step: shoves
 /// the ones it walked into (with up to `force` newtons) and weighs down the
-/// ones it stands on. `body` turns a [`Touch::body`] into a prop's body.
-pub fn press(physics: &mut Physics, touches: &[Touch], body: impl Fn(u32) -> Option<RigidBodyHandle>, mass: f32, force: f32, dt: f32) {
+/// ones it stands on (along the field's down there). `up` is which way is
+/// up for it (its frame's: what it stands on is under it by that), and
+/// `body` turns a [`Touch::body`] into a prop's body.
+pub fn press(physics: &mut Physics, touches: &[Touch], up: Vec3, body: impl Fn(u32) -> Option<RigidBodyHandle>, mass: f32, force: f32, dt: f32) {
+    // (Upright in a level world: as it always was, to the last bit.)
+    let level = up == Vec3::Y;
     // Per body: the hardest shove, and where it's stood on.
     let mut seen: Vec<(RigidBodyHandle, Option<Touch>, Vec3, f32)> = Vec::new();
     for t in touches {
@@ -1515,26 +1674,29 @@ pub fn press(physics: &mut Physics, touches: &[Touch], body: impl Fn(u32) -> Opt
             }
         };
         let s = &mut seen[k];
-        if t.normal.y > GROUND_Y {
+        if t.normal.dot(up) > GROUND_Y {
             s.2 += t.point;
             s.3 += 1.0;
         } else if s.1.is_none_or(|best| t.speed > best.speed) {
             s.1 = Some(*t);
         }
     }
+    let field = &physics.field;
     for (h, shove, feet, n) in seen {
         let Some(b) = physics.world.bodies.get_mut(h).filter(|b| b.is_dynamic()) else { continue };
         if n > 0.0 {
-            b.add_force_at_point(Vec3::NEG_Y * (mass * GRAVITY), feet / n, true);
+            let weight = if level { Vec3::NEG_Y * (mass * GRAVITY) } else { field.accel(feet / n) * mass };
+            b.add_force_at_point(weight, feet / n, true);
         }
         if let Some(t) = shove {
             // Along the ground, unless it's pushing up from underneath; up to
             // as fast as the character goes, with no more than `force`.
-            let flat = Vec3::new(-t.normal.x, 0.0, -t.normal.z);
+            let flat = if level { Vec3::new(-t.normal.x, 0.0, -t.normal.z) } else { up * t.normal.dot(up) - t.normal };
             let dir = flat.try_normalize().filter(|_| flat.length() > 0.3).unwrap_or(-t.normal);
             // (At the height of its middle: shoved along, it slides rather
             // than tips.)
-            let at = Vec3::new(t.point.x, b.center_of_mass().y, t.point.z);
+            let middle = b.center_of_mass();
+            let at = if level { Vec3::new(t.point.x, middle.y, t.point.z) } else { t.point + up * (middle - t.point).dot(up) };
             let want = t.speed.min(15.0) - b.velocity_at_point(at).dot(dir);
             if want > 0.0 {
                 let j = (want * b.mass()).min(force * dt);
@@ -1862,13 +2024,55 @@ fn box_box(a: &Frame, b: &Frame, out: &mut Vec<Point>) {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::collision::closest_segment_box;
     use crate::player::{self, HALF, MoveInput, MoveMode, Player, RADIUS};
     use crate::procedural::Pane;
+    use crate::procedural::pull::Mass;
 
     const DT: f32 = 1.0 / 60.0;
+
+    /// A ball's surface, `r` round `at`: a cube's faces cut into `n` by `n`
+    /// squares (each two triangles) pushed out onto it, facing out of it
+    /// (or, `inside`, into it: a hollow one's inside).
+    pub(crate) fn globe(at: Vec3, r: f32, n: u32, inside: bool) -> Vec<[Vec3; 3]> {
+        let mut tris = Vec::new();
+        for axis in 0..3 {
+            for side in [-1.0f32, 1.0] {
+                let (u, v, out) = (Vec3::AXES[(axis + 1) % 3], Vec3::AXES[(axis + 2) % 3], Vec3::AXES[axis] * side);
+                let p = |i: u32, j: u32| at + (out + u * (2.0 * i as f32 / n as f32 - 1.0) + v * (2.0 * j as f32 / n as f32 - 1.0)).normalize() * r;
+                for i in 0..n {
+                    for j in 0..n {
+                        let (a, b, c, d) = (p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1));
+                        // (Wound to face `out` on the side it's on, or the other way.)
+                        if (side > 0.0) != inside {
+                            tris.extend([[a, b, c], [a, c, d]]);
+                        } else {
+                            tris.extend([[a, c, b], [a, d, c]]);
+                        }
+                    }
+                }
+            }
+        }
+        tris
+    }
+
+    /// A world of one ball `r` round, at the middle, pulling everything
+    /// towards it.
+    fn planet(r: f32) -> Physics {
+        let mut physics = world(globe(Vec3::ZERO, r, 48, false));
+        physics.set_field(Field::new(vec![Mass::ball(Vec3::ZERO, r)]));
+        physics
+    }
+
+    /// How far a body's axes are turned from standing upright along `up`
+    /// (any of its axes along it).
+    fn tilt_from(physics: &Physics, b: RigidBodyHandle, up: Vec3) -> f32 {
+        let rot = physics.pose(b).map_or(Quat::IDENTITY, |p| p.1);
+        let most = (0..3).map(|i| (rot * Vec3::AXES[i]).dot(up).abs()).fold(0.0, f32::max);
+        most.min(1.0).acos()
+    }
 
     #[test]
     fn a_ragdoll_hinge_bends_one_way_only_and_within_its_limits() {
@@ -2421,14 +2625,14 @@ mod tests {
         let mut cw = CollisionWorld::new(tris, 1.0);
         let settings = crate::PlayerSettings::default();
         let me = physics.add_mover(Mover::Character { half: HALF, radius: RADIUS, cylinder: false });
-        physics.place(me, p.pos, Quat::IDENTITY);
+        physics.place(me, p.pos, p.frame.0);
         let shape = |b: RigidBodyHandle| physics_shape(physics, b);
         let shapes: Vec<Shape> = bodies.iter().map(|&b| shape(b)).collect();
         for _ in 0..(seconds / DT) as usize {
             *cw.boxes_mut() = bodies.iter().zip(&shapes).filter_map(|(&b, &s)| physics.solid(b, s)).collect();
             player::step(p, &mut cw, &settings, input, DT);
-            press(physics, &p.touches, |k| bodies.get(k as usize).copied(), CHARACTER_MASS, PUSH_FORCE, DT);
-            physics.move_to(me, p.pos, Quat::IDENTITY);
+            press(physics, &p.touches, p.up(), |k| bodies.get(k as usize).copied(), CHARACTER_MASS, PUSH_FORCE, DT);
+            physics.move_to(me, p.pos, p.frame.0);
             physics.step(DT);
             for b in bodies {
                 physics.clear_pushes(*b);
@@ -2576,4 +2780,258 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_level_world_falls_by_rapiers_own_gravity_as_it_always_has() {
+        // Made, things fall straight down by Rapier's gravity, and the field
+        // pulls nothing itself; given masses that pull, Rapier's is off;
+        // level again, it's back, and a crate falls just as in a world that
+        // was never otherwise, to the last bit.
+        let mut physics = world(floor(6, 1.0, 0.0));
+        assert!(physics.field().level() && physics.world.gravity == Vec3::NEG_Y * GRAVITY);
+        let mut was = world(floor(6, 1.0, 0.0));
+        was.set_field(Field::new(vec![Mass::ball(Vec3::ZERO, 10.0)]));
+        assert_eq!(was.world.gravity, Vec3::ZERO);
+        was.set_field(Field::default());
+        assert_eq!(was.world.gravity, Vec3::NEG_Y * GRAVITY);
+        let rot = Quat::from_euler(EulerRot::YXZ, 0.3, 0.2, 0.1);
+        let (a, b) = (physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.1, 2.0, 0.0), rot), was.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.1, 2.0, 0.0), rot));
+        for _ in 0..120 {
+            physics.step(DT);
+            was.step(DT);
+            assert!(physics.pulled.is_empty() && physics.pulling == 0.0 && physics.world.bodies[a].user_force() == Vec3::ZERO);
+            assert_eq!(physics.pose(a), was.pose(b));
+        }
+        assert!((at(&physics, a).y - 0.5).abs() < 0.02, "{}", at(&physics, a));
+    }
+
+    #[test]
+    fn crates_fall_onto_a_ball_from_any_side_and_rest_there_asleep() {
+        // Let go of 2 m over its top, its side, its underside and between:
+        // each falls straight in towards its middle and comes to rest on it
+        // there, upright as it stands there, asleep.
+        let r = 10.0;
+        let mut physics = planet(r);
+        let ways = [Vec3::Y, Vec3::X, Vec3::NEG_Y, Vec3::new(-1.0, -0.6, 0.8).normalize(), Vec3::NEG_Z];
+        let bodies: Vec<RigidBodyHandle> = ways.iter().map(|w| physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, *w * (r + 2.0), Quat::from_rotation_arc(Vec3::Y, *w))).collect();
+        run(&mut physics, 5.0);
+        for (way, b) in ways.iter().zip(&bodies) {
+            let p = at(&physics, *b);
+            assert!(physics.sleeping(*b), "{way}: still awake at {p}");
+            // (Its face on a flat of the ball's: a centimetre or two in, the
+            // flats being so many chords of it.)
+            assert!((p.length() - (r + 0.5)).abs() < 0.04 && p.normalize().dot(*way) > 0.9995, "{way}: at {p}, {} from the middle", p.length());
+            assert!(tilt_from(&physics, *b, *way) < 0.05, "{way}: tilted {}", tilt_from(&physics, *b, *way));
+        }
+    }
+
+    #[test]
+    fn a_stack_on_the_side_of_a_ball_stands() {
+        // Four crates one on another out of its side: they stay as they're
+        // put (but for settling a few centimetres, leaning a degree or two
+        // as the flats under the bottom one do), and go to sleep.
+        let r = 10.0;
+        let mut physics = planet(r);
+        let start = |k: usize| Vec3::new(r + 0.5 + 1.001 * k as f32, 0.05 * k as f32, -0.03 * k as f32);
+        let side = Quat::from_rotation_arc(Vec3::Y, Vec3::X);
+        let bodies: Vec<RigidBodyHandle> = (0..4).map(|k| physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, start(k), side)).collect();
+        run(&mut physics, 6.0);
+        for (k, &b) in bodies.iter().enumerate() {
+            // (Each as far over as it is high, leaning so.)
+            let p = at(&physics, b);
+            let over = 0.04 + 0.05 * (k as f32 + 0.5);
+            assert!(p.distance(start(k)) < over && tilt_from(&physics, b, Vec3::X) < 0.05, "crate {k} moved from {} to {p}, tilted {}", start(k), tilt_from(&physics, b, Vec3::X));
+            assert!(physics.sleeping(b), "crate {k} still awake");
+        }
+    }
+
+    #[test]
+    fn a_crate_between_two_balls_falls_to_the_nearer_and_one_right_between_hardly_moves() {
+        // Two balls 10 m round with 10 m between them: let go of nearer
+        // either, a crate falls to that one; right between, where their
+        // pulls are as strong, it's pulled next to none at first.
+        let (a, b) = (Mass::ball(Vec3::ZERO, 10.0), Mass::ball(Vec3::new(30.0, 0.0, 0.0), 10.0));
+        let mut tris = globe(a.at, 10.0, 48, false);
+        tris.extend(globe(b.at, 10.0, 48, false));
+        let mut physics = world(tris);
+        physics.set_field(Field::new(vec![a, b]));
+        let near_a = crate_at(&mut physics, Vec3::new(13.0, 0.0, 0.0), 1.0);
+        let near_b = crate_at(&mut physics, Vec3::new(17.5, 0.0, 1.0), 1.0);
+        let between = crate_at(&mut physics, Vec3::new(15.0, 0.0, 0.0), 1.0);
+        run(&mut physics, 0.5);
+        let moved = at(&physics, between).distance(Vec3::new(15.0, 0.0, 0.0));
+        assert!(moved < 0.01, "right between, moved {moved} m in half a second");
+        run(&mut physics, 3.5);
+        let (pa, pb) = (at(&physics, near_a), at(&physics, near_b));
+        assert!((pa.distance(a.at) - 10.5).abs() < 0.05 && pa.x > 10.0, "the one nearer the first is at {pa}");
+        assert!((pb.distance(b.at) - 10.5).abs() < 0.05 && pb.x < 20.0, "the one nearer the second is at {pb}");
+    }
+
+    #[test]
+    fn inside_a_hollow_ball_or_a_bowl_down_is_out_into_its_wall_wherever_that_is() {
+        // Inside a hollow ball 30 m round, the field pulls out to its wall
+        // from anywhere: a crate let go above the middle falls up to the top
+        // of it; one let go anywhere falls straight out to the wall there,
+        // and rests there. Nothing goes to the bottom, there being none:
+        // the wall's down everywhere. Set rolling, a ball goes on round the
+        // inside, on it all the way.
+        let r = 30.0;
+        let mut physics = world(globe(Vec3::ZERO, r, 32, true));
+        physics.set_field(Field::new(vec![Mass { hollow: true, ..Mass::ball(Vec3::ZERO, r) }]));
+        let ways = [Vec3::Y, Vec3::new(10.0, -5.0, 3.0).normalize(), Vec3::new(-0.3, 0.2, -1.0).normalize()];
+        let crates: Vec<RigidBodyHandle> = ways.iter().map(|w| physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, *w * (r - 3.0), Quat::from_rotation_arc(Vec3::NEG_Y, *w))).collect();
+        let from = Vec3::new(0.2, -1.0, 0.5).normalize() * (r - 0.5);
+        let ball = physics.add(Shape::Ball(0.5), Stuff::Stone, from, Quat::IDENTITY);
+        run(&mut physics, 5.0);
+        for (way, b) in ways.iter().zip(&crates) {
+            let p = at(&physics, *b);
+            assert!((p.length() - (r - 0.5)).abs() < 0.04 && p.normalize().dot(*way) > 0.9995 && physics.sleeping(*b), "{way}: at {p}");
+        }
+        // (Turning as it would rolling at that speed: about the way out of
+        // the wall across the way it goes, over its radius.)
+        let from = at(&physics, ball);
+        let along = from.any_orthonormal_vector();
+        physics.set_motion(ball, from, Quat::IDENTITY, along * 6.0, (-from.normalize()).cross(along) * 12.0);
+        let mut off = 0.0f32;
+        for _ in 0..180 {
+            physics.step(DT);
+            off = off.max((at(&physics, ball).length() - (r - 0.5)).abs());
+        }
+        assert!(off < 0.05 && at(&physics, ball).distance(from) > 10.0, "{off} m off the wall, {} m on", at(&physics, ball).distance(from));
+        // In a bowl (the bottom of a ball 30 m round, as far up as 60° from
+        // straight down) likewise: a crate let go high on its side, where
+        // falling straight down it would slide to the bottom, stays where
+        // it's put, its wall being as much down there as at the bottom.
+        let angle = std::f32::consts::FRAC_PI_3;
+        let bowl: Vec<[Vec3; 3]> = globe(Vec3::ZERO, r, 32, true).into_iter().filter(|t| t.iter().all(|p| p.normalize().dot(Vec3::NEG_Y) > angle.cos() - 0.05)).collect();
+        let mut physics = world(bowl);
+        let wall = 1.5;
+        physics.set_field(Field::new(vec![Mass { core: crate::procedural::pull::Core::Cap { radius: r + wall, angle }, radius: wall, ..Mass::ball(Vec3::ZERO, 1.0) }]));
+        let way = Quat::from_rotation_z(55f32.to_radians()) * Vec3::NEG_Y;
+        let b = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, way * (r - 0.51), Quat::from_rotation_arc(Vec3::NEG_Y, way));
+        run(&mut physics, 4.0);
+        let p = at(&physics, b);
+        assert!((p.length() - (r - 0.5)).abs() < 0.04 && p.normalize().dot(way) > 0.9995 && physics.sleeping(b), "on the bowl's side, at {p}");
+    }
+
+    #[test]
+    fn going_fast_enough_round_a_ball_a_thing_falls_round_it() {
+        // Thrown along its surface 3 m up as fast as falls in a circle
+        // (v² / r = g), a ball goes round and round at that height; the
+        // same in frames of four steps.
+        for frame in [DT, 4.0 * DT] {
+            let mut physics = planet(10.0);
+            let r = 13.0;
+            let b = physics.add(Shape::Ball(0.3), Stuff::Wood, Vec3::new(0.0, r, 0.0), Quat::IDENTITY);
+            physics.set_motion(b, Vec3::new(0.0, r, 0.0), Quat::IDENTITY, Vec3::X * (GRAVITY * r).sqrt(), Vec3::ZERO);
+            let (mut low, mut high, mut round) = (f32::MAX, 0.0f32, 0.0f32);
+            let mut was = Vec3::new(0.0, r, 0.0);
+            for _ in 0..(5.0 / frame) as usize {
+                physics.step(frame);
+                let p = at(&physics, b);
+                (low, high) = (low.min(p.length()), high.max(p.length()));
+                round += was.angle_between(p);
+                was = p;
+            }
+            assert!(low > r - 0.3 && high < r + 0.3 && round > 5.5, "frames of {frame} s: from {low} to {high} m out, {round} radians round");
+        }
+    }
+
+    #[test]
+    fn weightless_frozen_and_sleeping_bodies_stay_put_where_things_fall_to_a_ball() {
+        let r = 10.0;
+        let mut physics = planet(r);
+        // (Half as heavy for falling, it falls half as fast.)
+        let half = crate_at(&mut physics, Vec3::new(0.0, 0.0, r + 6.0), 1.0);
+        physics.world.bodies[half].set_gravity_scale(0.5, true);
+        physics.step(DT);
+        let v = physics.world.bodies[half].linvel();
+        assert!((v.z + 0.5 * GRAVITY * DT).abs() < 0.01 * GRAVITY * DT, "half as heavy, going {v}");
+        physics.remove(half);
+        // Weightless over the side, it hangs there.
+        let held = crate_at(&mut physics, Vec3::new(r + 4.0, 1.0, 0.0), 1.0);
+        physics.world.bodies[held].set_gravity_scale(0.0, true);
+        // Frozen over the underside, it stays, and what falls on it rests on
+        // it; let go, the two fall the rest of the way.
+        let frozen = crate_at(&mut physics, Vec3::new(0.0, -(r + 3.0), 0.0), 1.0);
+        let on_it = crate_at(&mut physics, Vec3::new(0.1, -(r + 5.0), 0.0), 0.8);
+        physics.freeze(frozen, true);
+        // One landed on top goes to sleep and stays as it is.
+        let resting = crate_at(&mut physics, Vec3::new(0.0, r + 0.6, 0.0), 1.0);
+        run(&mut physics, 3.0);
+        assert!(at(&physics, held).distance(Vec3::new(r + 4.0, 1.0, 0.0)) < 1e-4, "weightless, moved to {}", at(&physics, held));
+        assert!(at(&physics, frozen) == Vec3::new(0.0, -(r + 3.0), 0.0) && physics.frozen(frozen), "frozen, at {}", at(&physics, frozen));
+        assert!((at(&physics, on_it).y + r + 3.9).abs() < 0.03, "the one on it at {}", at(&physics, on_it));
+        assert!(physics.sleeping(resting), "still awake");
+        let (pose, user) = (physics.pose(resting), physics.world.bodies[resting].user_force());
+        run(&mut physics, 2.0);
+        assert!(physics.sleeping(resting) && physics.pose(resting) == pose && user == Vec3::ZERO, "woken, or moved");
+        // (Asleep, frozen or weightless, it's not even looked at.)
+        assert!(physics.pulled.iter().all(|(h, _)| ![resting, frozen, held].contains(h)), "pulled what doesn't fall");
+        physics.freeze(frozen, false);
+        // (Weightless and still, it fell asleep: let go, it's woken, as
+        // the gravity gun lets go of what it held.)
+        physics.world.bodies[held].set_gravity_scale(1.0, true);
+        physics.world.bodies[held].wake_up(true);
+        run(&mut physics, 3.0);
+        assert!((at(&physics, frozen).y + r + 0.5).abs() < 0.04 && at(&physics, on_it).y > -(r + 2.0), "let go, at {} and {}", at(&physics, frozen), at(&physics, on_it));
+        assert!((at(&physics, held).length() - (r + 0.5)).abs() < 0.04, "weighed again, at {}", at(&physics, held));
+    }
+
+    #[test]
+    fn vehicles_and_limbs_are_pulled_from_their_first_step() {
+        // Made beside a ball, before they've ever stepped (a vehicle's weight
+        // is only worked out then, by Rapier): pulled in towards it at
+        // once, as hard as anything else.
+        let mut physics = planet(10.0);
+        let car = physics.add_vehicle(&[(Vec3::ZERO, Vec3::new(1.0, 0.5, 2.0), Quat::IDENTITY)], None, 1200.0, Vec3::ZERO, Vec3::ONE * 900.0, Vec3::new(14.0, 0.0, 0.0), Quat::IDENTITY);
+        let limb = physics.add_limb(Vec3::new(0.0, 0.0, -14.0), Quat::IDENTITY, Vec3::new(0.1, 0.3, 0.1), 5.0, Vec3::ZERO);
+        let told = [physics.gravity_on(car, DT), physics.gravity_on(limb, DT)];
+        physics.step(DT);
+        for ((b, inwards), told) in [(car, Vec3::NEG_X), (limb, Vec3::Z)].into_iter().zip(told) {
+            let v = physics.world.bodies[b].linvel();
+            assert!(v.dot(inwards) > 0.95 * GRAVITY * DT && v.length() < 1.05 * GRAVITY * DT, "going {v}");
+            // (As it was told it would be, but for a limb's slowing down.)
+            assert!(v.distance(told * DT) < 0.003 * GRAVITY * DT, "going {v}, told {}", told * DT);
+        }
+        // In a level world, by Rapier's gravity.
+        let mut level = Physics::new();
+        let car = level.add_vehicle(&[(Vec3::ZERO, Vec3::new(1.0, 0.5, 2.0), Quat::IDENTITY)], None, 1200.0, Vec3::ZERO, Vec3::ONE * 900.0, Vec3::Y * 5.0, Quat::IDENTITY);
+        assert_eq!(level.gravity_on(car, DT), Vec3::NEG_Y * GRAVITY);
+    }
+
+    #[test]
+    fn a_character_weighs_down_and_shoves_by_its_own_up() {
+        // Stood on the side of a ball (up along x), on a crate there: it
+        // weighs the crate down into the ball, by the field there; walked
+        // into it from the side, along that side; and the crate under a
+        // character standing in it a little isn't driven into the ground.
+        let r = 10.0;
+        let mut physics = planet(r);
+        let side = Quat::from_rotation_arc(Vec3::Y, Vec3::X);
+        let b = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(r + 0.5, 0.0, 0.0), side);
+        run(&mut physics, 2.0);
+        let top = Touch { body: 0, point: Vec3::new(r + 1.0, 0.0, 0.0), normal: Vec3::X, speed: 0.0 };
+        press(&mut physics, &[top], Vec3::X, |_| Some(b), CHARACTER_MASS, PUSH_FORCE, DT);
+        let weight = physics.world.bodies[b].user_force();
+        assert!(weight.distance(physics.field().accel(top.point) * CHARACTER_MASS) < 1e-3 && weight.x < -0.99 * CHARACTER_MASS * GRAVITY, "weighed {weight}");
+        physics.clear_pushes(b);
+        let beside = Touch { body: 0, point: Vec3::new(r + 0.7, 0.5, 0.0), normal: Vec3::Y, speed: 3.0 };
+        press(&mut physics, &[beside], Vec3::X, |_| Some(b), CHARACTER_MASS, PUSH_FORCE, DT);
+        let v = physics.world.bodies[b].linvel();
+        assert!(v.y < -0.5 && v.x.abs() < 0.05, "shoved at {v}");
+        // (A character's capsule, stood along z, a few centimetres into the
+        // top of a weightless crate over that side: it's not pushed out of
+        // the way, as it would be by what's beside it, or under it.)
+        let still = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.0, 0.0, r + 2.0), Quat::from_rotation_arc(Vec3::Y, Vec3::Z));
+        physics.world.bodies[still].set_gravity_scale(0.0, true);
+        let me = physics.add_mover(Mover::Character { half: HALF, radius: RADIUS, cylinder: false });
+        let stood = Quat::from_rotation_arc(Vec3::Y, Vec3::Z);
+        let head = Vec3::new(0.0, 0.0, r + 2.5 + HALF + RADIUS - 0.04);
+        physics.place(me, head, stood);
+        for _ in 0..30 {
+            physics.move_to(me, head, stood);
+            physics.step(DT);
+        }
+        assert!(at(&physics, still).distance(Vec3::new(0.0, 0.0, r + 2.0)) < 0.005, "the crate stood on went to {}", at(&physics, still));
+    }
 }

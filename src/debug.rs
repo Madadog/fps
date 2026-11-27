@@ -123,7 +123,12 @@
 //!   iterations, passes, settle, coulomb, stiffness, world_stiffness,
 //!   damping, push_out, reach, reuse, swept, ccd_steps, linear_damping,
 //!   angular_damping, readout; 1 or 0 for those on or off, e.g.
-//!   rapier=sleep:0,iterations:8)
+//!   rapier=sleep:0,iterations:8); drop (KIND*N@X,Y,Z~R;...: N props let
+//!   go of at the second frame, scattered within R m of the point, each
+//!   upright as the world's down is there; KIND a spawn menu shape, as big
+//!   and of what the menu says, or cube, a crate as big as cube says; N
+//!   and R may be left out, for one at the point, e.g.
+//!   drop=cube*300@0,40,0~10;ball@12,0,0)
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open,
 //!   aside = open beside the world, as after a click on it: the mouse aims),
 //!   tab (a page of the menu by the start of its name: world, player,
@@ -1731,6 +1736,34 @@ fn shoot(
                 let e = enemies::spawn(&mut commands, assets, brain, &mut rng.0);
                 name(&mut shot, e);
             }
+            // drop=cube*300@0,40,0~10;ball@12,0,0: props let go of where
+            // it says, so many scattered within so far of a point, each
+            // upright as the world's down has it there.
+            let mut scatter = crate::maze::Rng::new(0xD20F);
+            for item in shot.get("drop").unwrap_or("").split(';').filter(|i| !i.is_empty()) {
+                let Some((what, place)) = item.split_once('@') else { continue };
+                let (kind, many) = what.split_once('*').unwrap_or((what, "1"));
+                let (point, reach) = place.split_once('~').unwrap_or((place, "0"));
+                let (Some(middle), Ok(many), Ok(reach)) = (vec3(point), many.parse::<u32>(), reach.parse::<f32>()) else { continue };
+                // (A spawn menu's shape, as big and of what it says; else a
+                // crate as big as cube says.)
+                let (shape, stuff) = match crate::spawn::PropKind::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(kind)) {
+                    Some(prop) => (spawn.shape(Spawnable::Prop(prop)), spawn.stuff(Spawnable::Prop(prop))),
+                    None => (crate::physics::Shape::Box(Vec3::splat(size)), Stuff::Crate),
+                };
+                for _ in 0..many {
+                    let mut unit = || (scatter.next_u64() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+                    let off = loop {
+                        let v = Vec3::new(unit(), unit(), unit());
+                        if v.length_squared() <= 1.0 {
+                            break v * reach;
+                        }
+                    };
+                    let at = middle + off;
+                    let rot = Quat::from_rotation_arc(Vec3::Y, world.pull.up(at));
+                    props::spawn(&mut commands, cube_assets, &mut meshes, &mut props, shape, stuff, at, rot);
+                }
+            }
         }
     }
     // turn=FRAME:YAW:PITCH,...: the view turned at that frame.
@@ -1824,7 +1857,7 @@ fn shoot(
             ("glider", format!("glider {:.2?}", player.glider.map(|g| (g.airspeed, g.bank, g.attack)))),
             ("rope", format!("rope {:.2?}", player.rope.map(|r| (r.length, r.taut)))),
             ("menus", format!("menus {menus:.1?}")),
-            ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands)),
+            ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}; the field's pull, last frame {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands, props.physics.pulling)),
             ("slowest", format!("slowest {:.2}", readout.slowest)),
         ];
         if pictured {

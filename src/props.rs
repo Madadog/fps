@@ -464,13 +464,15 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
     let mut put = |who: Option<Entity>, body: &Player, solid: bool| {
         let half = if body.mode == MoveMode::Walk { HALF } else { 0.0 };
         let cylinder = body.cylinder;
+        // (Standing along its own up: its frame's.)
+        let stood = body.frame.0;
         let entry = characters.get(&who).copied().filter(|(_, h, c)| *h == half && *c == cylinder);
         let handle = match entry {
             Some((h, ..)) => {
                 if still {
-                    physics.place(h, body.pos, Quat::IDENTITY);
+                    physics.place(h, body.pos, stood);
                 } else {
-                    physics.move_to(h, body.pos, Quat::IDENTITY);
+                    physics.move_to(h, body.pos, stood);
                 }
                 h
             }
@@ -479,7 +481,7 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
                     physics.remove(old);
                 }
                 let h = physics.add_mover(Mover::Character { half, radius: RADIUS, cylinder });
-                physics.place(h, body.pos, Quat::IDENTITY);
+                physics.place(h, body.pos, stood);
                 characters.insert(who, (h, half, cylinder));
                 h
             }
@@ -545,6 +547,9 @@ fn simulate(
     // off to the side.
     let new_world = current.as_ref().is_some_and(|c| c.is_changed());
     if new_world {
+        // (And which way is down in it: level, as most are, or towards
+        // its masses.)
+        state.physics.set_field(world.pull.clone());
         state.physics.put_world(Vec::new());
         state.physics.put_panes(world.panes());
         world.unsimulated.clear();
@@ -629,10 +634,11 @@ fn simulate(
         state.physics.clear_pushes(p.body);
     }
     if player.mode != MoveMode::Noclip && player.seat.is_none() && !still {
-        physics::press(&mut state.physics, &player.touches, body, CHARACTER_MASS, PUSH_FORCE, dt);
+        physics::press(&mut state.physics, &player.touches, player.up(), body, CHARACTER_MASS, PUSH_FORCE, dt);
     }
     for (_, creature) in creatures.iter().filter(|(_, c)| c.brain.alive() && !still) {
-        physics::press(&mut state.physics, &creature.brain.body.touches, body, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
+        let b = &creature.brain.body;
+        physics::press(&mut state.physics, &b.touches, b.up(), body, CHARACTER_MASS * 0.75, PUSH_FORCE * 0.6, dt);
     }
     // Going fast enough into a pane of glass (a vehicle, something
     // flung), through it; and those broken since the last step gone.
@@ -682,6 +688,7 @@ fn simulate(
     };
     world.boxes_mut().clear();
     world.skip = 0..0;
+    let level = state.physics.field().level();
     for (id, prop, mut tf, mut material) in &mut props {
         let Some(solid) = state.physics.solid(prop.body, prop.shape) else { continue };
         if solid.pos.y < limit {
@@ -689,10 +696,13 @@ fn simulate(
             continue;
         }
         // Those that hit something hard: a thud, deeper for the bigger ones.
-        // (Not the one the gravity gun is pulling about.)
+        // (Not the one the gravity gun is pulling about.) What it fell in
+        // the frame is no knock: a frame of Rapier's gravity in a level
+        // world, of the field's pull on it in another (none, asleep).
         let frozen = state.physics.frozen(prop.body);
         let was = state.speeds.insert(prop.body, solid.vel).unwrap_or(solid.vel);
-        let knock = (solid.vel - was + Vec3::Y * (GRAVITY * dt)).length();
+        let fell = if level { Vec3::Y * (GRAVITY * dt) } else { -state.physics.gravity_on(prop.body, dt) * dt };
+        let knock = (solid.vel - was + fell).length();
         let felt = !frozen && !still && grip.held() != Some(id);
         if knock > THUD && was.length() > 2.5 && felt {
             let size = prop.shape.size();
@@ -754,8 +764,10 @@ fn break_props(
         let Some(solid) = state.physics.solid(prop.body, prop.shape) else { continue };
         commands.entity(e).despawn();
         let (stuff, shape) = (prop.stuff, prop.shape);
+        // (Thrown up off the ground it's on: up as it is there.)
+        let up = state.physics.field().up(solid.pos);
         let burst = if matches!(stuff, Stuff::Crate | Stuff::Wood) { crate::effects::Burst::Splinters } else { crate::effects::Burst::Dust };
-        effects.burst(burst, solid.pos, blow.normalize_or(Vec3::Y));
+        effects.burst(burst, solid.pos, blow.normalize_or(up));
         sfx.cue(Sound::CrateBreak, Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
         let unit = |rng: &mut crate::maze::Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
         let pieces: Vec<Arc<Vec<ShardLook>>>;
@@ -783,8 +795,8 @@ fn break_props(
         let (look, inner) = (assets.look(stuff, false), assets.inner[stuff as usize].clone());
         for piece in chosen {
             let at = solid.pos + solid.rot * piece.middle;
-            let out = (solid.rot * piece.middle).normalize_or(Vec3::Y);
-            let vel = solid.vel + blow + out * (1.5 + 2.0 * unit(rng)) + Vec3::Y * (1.0 + unit(rng));
+            let out = (solid.rot * piece.middle).normalize_or(up);
+            let vel = solid.vel + blow + out * (1.5 + 2.0 * unit(rng)) + up * (1.0 + unit(rng));
             let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 12.0;
             let mut debris = crate::effects::Debris::new(vel, spin, piece.half.min_element().max(0.01), 5.0 + 3.0 * unit(rng), false);
             if let Some(axis) = piece.thin {
@@ -833,12 +845,14 @@ fn draw_joints(mut gizmos: Gizmos<EffectGizmos>, game: Res<GameState>, props: Re
         let Some((a, b)) = props.physics.joint_ends(j.handle) else { continue };
         match j.kind {
             Joint::Rope => {
-                // Hanging a little when slack.
+                // Hanging a little when slack (down as it is there).
                 let slack = props.physics.world.impulse_joints.get(j.handle).map_or(0.0, |r| {
                     let length = r.data.limits(rapier3d::prelude::JointAxis::LinX).map_or(0.0, |l| l.max);
                     (length - a.distance(b)).max(0.0)
                 });
-                let sag = |t: f32| Vec3::NEG_Y * (slack * 0.5 * 4.0 * t * (1.0 - t));
+                let field = props.physics.field();
+                let down = if field.level() { Vec3::NEG_Y } else { field.down((a + b) * 0.5) };
+                let sag = |t: f32| down * (slack * 0.5 * 4.0 * t * (1.0 - t));
                 for k in 0..8 {
                     let (t0, t1) = (k as f32 / 8.0, (k + 1) as f32 / 8.0);
                     gizmos.line(a.lerp(b, t0) + sag(t0), a.lerp(b, t1) + sag(t1), rope);
@@ -1063,6 +1077,72 @@ mod tests {
         let y = |e: Entity| props.owner.iter().find(|(_, o)| **o == e).and_then(|(b, _)| props.physics.solid(*b, Shape::Box(Vec3::ONE))).map(|s| s.pos.y);
         assert_eq!(y(made[0]), Some(0.5));
         assert!(y(made[1]).is_none_or(|y| y < 0.0), "{:?}", y(made[1]));
+    }
+
+    #[test]
+    fn on_the_side_of_a_ball_a_crate_dropped_on_someone_stands_on_their_head() {
+        // Someone standing on the side of a ball 10 m round (up along x),
+        // and a board let go of just over them: it comes to rest on top of
+        // their head, their body standing along their own up in the
+        // simulation, not the world's.
+        use crate::procedural::pull::{Field, Frame, Mass};
+        use bevy::ecs::system::RunSystemOnce;
+        let r = 10.0;
+        let (mut w, _) = yard(&[]);
+        let tris = crate::physics::tests::globe(Vec3::ZERO, r, 48, false);
+        let field = Field::new(vec![Mass::ball(Vec3::ZERO, r)]);
+        {
+            let mut props = w.resource_mut::<Props>();
+            props.physics.set_world(&tris);
+            props.physics.set_field(field.clone());
+        }
+        let mut world = CollisionWorld::new(tris, 2.0);
+        world.pull = field;
+        w.insert_resource(world);
+        let mut player = Player::default();
+        (player.frame, player.pos, player.mode) = (Frame::upright(Vec3::X), Vec3::X * (r + HALF + RADIUS), MoveMode::Walk);
+        w.insert_resource(player);
+        // (The top of their capsule, which is a little thinner than they
+        // are, as the props see it.)
+        let head = r + 2.0 * (HALF + RADIUS) - 0.015;
+        let dropped = w
+            .run_system_once(move |mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                // (A board, flat side down: it lies steady on a head.)
+                spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::new(0.8, 0.3, 0.8)), Stuff::Crate, Vec3::X * (head + 0.2), Quat::from_rotation_arc(Vec3::Y, Vec3::X))
+            })
+            .unwrap();
+        for _ in 0..150 {
+            w.run_system_once(simulate).unwrap();
+        }
+        let body = w.get::<Prop>(dropped).unwrap().body;
+        let at = w.resource::<Props>().physics.pose(body).unwrap().0;
+        assert!((at.x - (head + 0.15)).abs() < 0.03 && Vec2::new(at.y, at.z).length() < 0.1, "came to rest at {at}");
+    }
+
+    #[test]
+    fn a_new_worlds_down_reaches_the_simulation_and_a_level_one_puts_it_back() {
+        // A world of one planetoid: the simulation falls towards it (and
+        // not by Rapier's gravity); then a maze, level: as ever.
+        use bevy::ecs::system::RunSystemOnce;
+        use procedural::{Kind, PlanetoidSettings, ProcSettings};
+        let (mut w, _) = yard(&[]);
+        let one = PlanetoidSettings { count: 1, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, size: 10.0, ..default() };
+        let planet = procedural::generate(&ProcSettings { kind: Kind::Planetoids, planetoids: one, ..default() }, 1).expect("made");
+        let mut world = CollisionWorld::new(planet.collision.clone(), planet.cell);
+        world.pull = planet.pull.clone();
+        let pull = planet.pull.clone();
+        w.insert_resource(world);
+        w.insert_resource(CurrentWorld { level: Level::Procedural(Box::new(planet)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 });
+        w.run_system_once(simulate).unwrap();
+        let physics = &w.resource::<Props>().physics;
+        assert!(*physics.field() == pull && physics.world.gravity == Vec3::ZERO);
+        let s = crate::MazeSettings { size_2d: [4, 4], ..default() };
+        let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+        w.insert_resource(CollisionWorld::default());
+        w.insert_resource(CurrentWorld { level: Level::Maze { maze, build: s.build_params(), polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 });
+        w.run_system_once(simulate).unwrap();
+        let physics = &w.resource::<Props>().physics;
+        assert!(physics.field().level() && physics.world.gravity == Vec3::NEG_Y * GRAVITY && physics.world.integration_parameters.contact_clustering);
     }
 
     #[test]

@@ -334,6 +334,7 @@ pub fn felt(distance: f32, radius: f32) -> f32 {
 /// Which way a blast at `at` throws something whose middle is at `pos`: away
 /// from it, and up a little (so things on the ground are thrown off it), in
 /// a level world ([`thrown_up`]).
+#[cfg(test)]
 pub fn thrown(at: Vec3, pos: Vec3) -> Vec3 {
     thrown_up(at, pos, Vec3::Y)
 }

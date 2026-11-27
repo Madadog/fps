@@ -39,7 +39,8 @@
 //! has lain still a moment, or after [`LIMP`] seconds whatever, it gets up
 //! (a statue not while it's watched: it lies as stone, as it would stand)
 //! where the root lies (pushed out to where it fits; if nowhere, it tries
-//! again), facing the way its torso points (a
+//! again), upright as the world's down has it there (on the side of a
+//! planetoid, out of its side), facing the way its torso points (a
 //! centipede following on from where its segments lie); the ragdoll's
 //! parts ease over [`RISE`] seconds into its model's, posed as it goes on
 //! (knocked or killed meanwhile, it falls from where they are).
@@ -61,7 +62,7 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
 
-use crate::collision::{CollisionWorld, depenetrate};
+use crate::collision::{CollisionWorld, depenetrate_along};
 use crate::effects::{Debris, Gibs};
 use crate::enemies::Creature;
 use crate::physics::Physics;
@@ -551,7 +552,7 @@ fn apply(physics: &mut Physics, bodies: &[RigidBodyHandle], masses: &[f32], push
             let throws: Vec<Vec3> = masses
                 .iter()
                 .zip(&places)
-                .map(|(&mass, &pos)| crate::explosives::thrown(middle, pos) * (speed * crate::explosives::felt(pos.distance(middle), radius) * mass))
+                .map(|(&mass, &pos)| crate::explosives::thrown_up(middle, pos, physics.field().up(pos)) * (speed * crate::explosives::felt(pos.distance(middle), radius) * mass))
                 .collect();
             let all = throws.iter().sum::<Vec3>().length();
             let k = whole.filter(|_| all > 1e-6).map_or(1.0, |w| w * masses.iter().sum::<f32>() / all);
@@ -586,6 +587,8 @@ fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &mut
     lifeless(commands, c);
     let poses: Vec<(Vec3, Quat)> = c.pieces.iter().filter_map(|p| physics.pose(p.body)).collect();
     let middle = poses.iter().map(|p| p.0).sum::<Vec3>() / poses.len().max(1) as f32;
+    // (Flung up off the ground it lies on, up as it is there.)
+    let up = physics.field().up(middle);
     let n = gibs.budget(c.pieces.len());
     for (k, p) in c.pieces.iter().enumerate() {
         let Some((pos, rot)) = physics.pose(p.body).filter(|_| k < n) else {
@@ -594,7 +597,7 @@ fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &mut
         };
         gibs.spend(1);
         let spin = Vec3::new((k as f32 * 1.7).sin(), (k as f32 * 2.3).cos(), (k as f32 * 3.1).sin()) * 9.0;
-        let vel = physics.velocity_at(p.body, pos) + (pos - middle).normalize_or(Vec3::Y) * 2.5 + Vec3::Y * 2.0;
+        let vel = physics.velocity_at(p.body, pos) + (pos - middle).normalize_or(up) * 2.5 + up * 2.0;
         let root = commands.spawn((MazeEntity, Transform::from_translation(pos).with_rotation(rot), Visibility::default(), Debris::new(vel, spin, 0.08, 6.0 + (k % 4) as f32, false))).id();
         commands.entity(p.entity).try_insert((ChildOf(root), p.drawn()));
     }
@@ -604,14 +607,28 @@ fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &mut
 }
 
 /// Where someone standing up from lying at `root` fits: standing where it
-/// lies (their feet about level with it), pushed out of what's in the way,
-/// if that's not far (none: nowhere).
+/// lies (their feet about level with it, up as it is there), pushed out of
+/// what's in the way, if that's not far (none: nowhere).
 pub fn standing_room(world: &mut CollisionWorld, root: Vec3) -> Option<Vec3> {
-    let want = root + Vec3::Y * (HALF + RADIUS - 0.1);
+    let up = world.pull.up(root);
+    let want = root + up * (HALF + RADIUS - 0.1);
     let mut at = want;
-    depenetrate(world, &mut Vec::new(), &mut at, HALF, RADIUS, &mut Vec::new());
-    let head = at + Vec3::Y * (HALF + RADIUS);
-    (at.distance(want) < 0.8 && world.clear(at, head + Vec3::Y * 0.1)).then_some(at)
+    depenetrate_along(world, &mut Vec::new(), &mut at, up, HALF, RADIUS, &mut Vec::new());
+    let head = at + up * (HALF + RADIUS);
+    (at.distance(want) < 0.8 && world.clear(at, head + up * 0.1)).then_some(at)
+}
+
+/// Someone getting up from lying with their torso turned `rot`: stood
+/// upright where they'll be (`body`'s frame brought round to the way up
+/// is at `at`), and the heading in that frame that faces the way the torso
+/// points (along the ground; a level world's yaw, there).
+fn rising(body: &mut Player, world: &CollisionWorld, at: Vec3, rot: Quat) -> f32 {
+    let ahead = rot * Vec3::NEG_Z;
+    if world.pull.level() && body.frame.level() {
+        return (-ahead.x).atan2(-ahead.z);
+    }
+    body.frame.snap(world.pull.up(at));
+    body.frame.yaw(ahead)
 }
 
 /// The ragdolls' parts drawn where their bodies are, the living kept with
@@ -748,8 +765,8 @@ pub(crate) fn follow(
                             match c.chain {
                                 true => b.get_up_chain(&chain),
                                 false => {
-                                    let ahead = rot * Vec3::NEG_Z;
-                                    b.get_up(at, (-ahead.x).atan2(-ahead.z));
+                                    let yaw = rising(&mut b.body, &world, at, rot);
+                                    b.get_up(at, yaw);
                                 }
                             }
                             b.rising = POSED + RISE;
@@ -788,8 +805,8 @@ pub(crate) fn follow(
                 (player.pos, player.vel) = (pos, vel);
                 match rise(c, (pos, vel), floor, warp, dt, &mut world, false, false).filter(|_| !player.dead) {
                     Some(at) => {
-                        let ahead = rot * Vec3::NEG_Z;
-                        player.get_up(at, (-ahead.x).atan2(-ahead.z));
+                        let yaw = rising(&mut player, &world, at, rot);
+                        player.get_up(at, yaw);
                         true
                     }
                     None => false,
@@ -908,6 +925,12 @@ mod tests {
     /// A world with the ragdolls' system's resources, the game running, on
     /// a floor 40 m across at 0.
     fn ground() -> World {
+        let floor = [[Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 0.0, 20.0), Vec3::new(20.0, 0.0, -20.0)], [Vec3::new(-20.0, 0.0, -20.0), Vec3::new(-20.0, 0.0, 20.0), Vec3::new(20.0, 0.0, 20.0)]];
+        ground_of(&floor, procedural::pull::Field::default())
+    }
+
+    /// The same on the surfaces `tris`, falling as `field` has it.
+    fn ground_of(tris: &[[Vec3; 3]], field: procedural::pull::Field) -> World {
         let mut w = World::new();
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
@@ -918,10 +941,12 @@ mod tests {
         w.insert_resource(Player::default());
         w.insert_resource(Gibs::new(400));
         let mut props = Props::default();
-        let floor = [[Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 0.0, 20.0), Vec3::new(20.0, 0.0, -20.0)], [Vec3::new(-20.0, 0.0, -20.0), Vec3::new(-20.0, 0.0, 20.0), Vec3::new(20.0, 0.0, 20.0)]];
-        props.physics.set_world(&floor);
+        props.physics.set_world(tris);
+        props.physics.set_field(field.clone());
         w.insert_resource(props);
-        w.insert_resource(CollisionWorld::new(floor.to_vec(), 2.0));
+        let mut world = CollisionWorld::new(tris.to_vec(), 2.0);
+        world.pull = field;
+        w.insert_resource(world);
         w
     }
 
@@ -1227,6 +1252,45 @@ mod tests {
                 _ => assert!(p.limp && p.vel.y < -25.0, "{oob:?}: limp {}, going {}", p.limp, p.vel),
             }
         }
+    }
+
+    #[test]
+    fn laid_on_the_side_of_a_ball_the_body_lies_there_and_gets_up_standing_out_of_it() {
+        // The player knocked down on the side of a ball 10 m round, standing
+        // along x there: the ragdoll falls onto the ground there (not off
+        // towards -y), comes to rest, and the body gets up where it lies,
+        // its feet on the ground and upright as it is there.
+        use crate::procedural::pull::{Field, Mass};
+        let r = 10.0;
+        let mut w = ground_of(&crate::physics::tests::globe(Vec3::ZERO, r, 48, false), Field::new(vec![Mass::ball(Vec3::ZERO, r)]));
+        w.resource_mut::<Player>().limp = true;
+        let side = Quat::from_rotation_arc(Vec3::Y, Vec3::X);
+        let feet = Vec3::X * (r + 0.02);
+        laid_at(&mut w, Vec3::ZERO, Some(Owner::Player), |limbs| {
+            // (Stood out of the side: turned about where its feet are.)
+            for l in limbs.iter_mut() {
+                l.global = GlobalTransform::from(Affine3A::from_rotation_translation(side, feet) * l.global.affine());
+                l.at = feet + side * l.at;
+            }
+        });
+        let mut lay = Vec::new();
+        for _ in 0..(LIMP * 60.0) as usize + 60 {
+            step(&mut w, 1);
+            if !w.resource::<Player>().limp {
+                break;
+            }
+            let (dolls, props) = (w.resource::<Ragdolls>(), w.resource::<Props>());
+            lay = dolls.bodies()[0].iter().map(|b| props.physics.pose(*b).unwrap().0).collect();
+        }
+        assert!(lay.iter().all(|p| p.length() < r + 0.5 && p.normalize().dot(Vec3::X) > 0.97), "lay at {lay:?}");
+        let p = w.resource::<Player>();
+        assert!(!p.limp && p.rising > 0.0, "never got up");
+        let up = p.frame.up();
+        let over = p.pos.length() - r;
+        assert!(up.dot(p.pos.normalize()) > 0.999 && up.dot(Vec3::X) > 0.97, "stood up along {up} at {}", p.pos);
+        // (Stood where its torso lay: its feet as high as that, to come down
+        // the rest of the way.)
+        assert!(over > HALF + RADIUS - 0.1 && over < HALF + RADIUS + 0.3, "its middle {over} m over the ground");
     }
 
     #[test]

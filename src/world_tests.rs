@@ -271,6 +271,54 @@ mod testbed {
     }
 }
 
+mod planetoids {
+    use super::*;
+    use crate::physics::{Physics, Shape, Stuff};
+    use procedural::{PlanetoidSettings, Shell};
+    use rapier3d::prelude::RigidBodyHandle;
+
+    #[test]
+    fn crates_let_go_over_the_ground_anywhere_land_there_and_go_to_sleep() {
+        // Planetoids of every shape, with beams between them, bumpy and
+        // wooded, inside a hollow ball: a crate let go 2 m over every so
+        // many places to stand, all over them and the shell's inside, falls
+        // onto the ground under it (its own down, there), comes to rest
+        // near where it landed and goes to sleep.
+        for (shell, seed) in [(Shell::Sphere, 3), (Shell::Capped, 1)] {
+            let s = PlanetoidSettings { shell, shell_radius: 80.0, shell_length: 200.0, ..PlanetoidSettings::default() };
+            let w = make(Kind::Planetoids, &ProcSettings { planetoids: s, ..ProcSettings::default() }, seed);
+            let mut physics = Physics::new();
+            physics.set_world(&w.collision);
+            physics.set_field(w.pull.clone());
+            let places: Vec<Vec3> = w.nav.nodes.iter().step_by(w.nav.nodes.len() / 40 + 1).copied().collect();
+            let crates: Vec<RigidBodyHandle> = places
+                .iter()
+                .map(|p| {
+                    let up = w.pull.up(*p + w.pull.up(*p) * 0.5);
+                    physics.add(Shape::Box(Vec3::splat(0.8)), Stuff::Crate, *p + up * 2.0, Quat::from_rotation_arc(Vec3::Y, up))
+                })
+                .collect();
+            for _ in 0..(8.0 * 60.0) as usize {
+                physics.step(1.0 / 60.0);
+            }
+            let mut world = crate::collision::CollisionWorld::new(w.collision.clone(), w.cell);
+            let mut asleep = 0;
+            for (p, b) in places.iter().zip(&crates) {
+                // (On the ground near the place: half its height over it,
+                // down as it is where it lies, or a little more on a slope
+                // or a corner; slid a little way, at most, down a bump or
+                // round a beam.)
+                let at = physics.pose(*b).unwrap().0;
+                let down = w.pull.down(at);
+                let over = world.raycast(at, at + down * 2.0).map_or(f32::INFINITY, |(t, _)| t * 2.0);
+                assert!(over > 0.3 && over < 0.8 && at.distance(*p) < 5.0, "{shell:?}: let go over {p}, came to rest {over} m over the ground, at {at}");
+                asleep += physics.sleeping(*b) as usize;
+            }
+            assert!(asleep * 10 >= crates.len() * 9, "{shell:?}: only {asleep} of {} asleep", crates.len());
+        }
+    }
+}
+
 mod structures {
     use super::*;
     use crate::maze::Rng;

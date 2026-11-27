@@ -323,7 +323,9 @@ pub fn wield(
             Hold::Vehicle(e) => under.is_some_and(|u| rides.get(e).is_ok_and(|(_, r)| r.v.boxes().any(|b| b.pos.distance(u.pos) < 0.01))),
             Hold::Creature(_) => false,
         };
-        let facing = Quat::from_rotation_y(player.yaw);
+        // (Facing as the holder does, in its own frame: held on the side
+        // of a planet, it's turned as it would be standing on top.)
+        let facing = player.frame.turned(player.yaw);
         // Nearer and further with the wheel; turned with T and the mouse;
         // squared up with G.
         let steps = match hands.scroll.unit {
@@ -468,7 +470,7 @@ pub fn wield(
             g.held = Some(hold);
             g.want = near.clamp(size * 0.87 + HOLD.0, size + HOLD.1);
             g.distance = (pos - eye).dot(dir).max(size * 0.87 + HOLD.0);
-            g.turn = Quat::from_rotation_y(-player.yaw) * rot;
+            g.turn = player.frame.turned(player.yaw).inverse() * rot;
             sfx.play(Sound::GravityGrab);
             return;
         }
@@ -496,8 +498,10 @@ pub fn wield(
         if b.wound(h.part, 6.0, Who::Player) {
             combat.kills += 1;
         }
-        // (Where the crosshair is on it.)
-        b.struck(eye + dir * d, dir, 6.0, dir * SHOVE + Vec3::Y * 4.0);
+        // (Where the crosshair is on it; lifted off its feet, up as it
+        // stands.)
+        let up = b.body.up();
+        b.struck(eye + dir * d, dir, 6.0, dir * SHOVE + up * 4.0);
         // (Sent flying, it goes limp.)
         b.knocked |= b.body.vel.length() >= KNOCK_SPEED;
         effects.burst(Burst::Zap, eye + dir * d, -dir);
@@ -505,10 +509,12 @@ pub fn wield(
     }
     let Some(wall) = wall else { return };
     effects.burst(Burst::Zap, at, -dir);
+    // (With a little lift, off the ground it's on: up as it is there.)
+    let up = world.pull.up(at);
     match wall.body {
         Some(k) if (k as usize) < state.count() => {
             let mass = world.boxes().get(k as usize).map_or(30.0, |b| b.mass);
-            state.kick(k, at, (dir + Vec3::Y * 0.15) * (SHOVE * power.heft(mass) * mass));
+            state.kick(k, at, (dir + up * 0.15) * (SHOVE * power.heft(mass) * mass));
         }
         Some(k) => {
             // A vehicle: the one whose box that is.
@@ -516,7 +522,7 @@ pub fn wield(
                 && let Ok((_, mut ride)) = rides.get_mut(e)
             {
                 let mass = ride.v.spec().mass();
-                ride.v.knock(at, (dir + Vec3::Y * 0.2) * (SHOVE * 0.6 * power.heft(mass)));
+                ride.v.knock(at, (dir + up * 0.2) * (SHOVE * 0.6 * power.heft(mass)));
             }
         }
         None => {}
@@ -593,9 +599,11 @@ pub fn crush(
                     }
                     combat.hurt(damage * 0.5);
                     // (Hit hard by it: knocked down, the ragdoll pushed as a
-                    // creature's would be, where it struck.)
+                    // creature's would be, where it struck; off its feet, up
+                    // as it stands.)
                     player.knocked |= closing >= KNOCK_SPEED;
-                    player.struck(on_body, towards * (closing * 0.5) + Vec3::Y * 2.0, Vec3::ZERO);
+                    let up = player.up();
+                    player.struck(on_body, towards * (closing * 0.5) + up * 2.0, Vec3::ZERO);
                 }
                 Who::Creature(entity) => {
                     let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
@@ -604,7 +612,8 @@ pub fn crush(
                     if b.wound(h.part, damage, Who::Player) {
                         combat.kills += 1;
                     }
-                    b.struck(on_body, towards, damage, towards * (closing * 0.5) + Vec3::Y * 2.0);
+                    let up = b.body.up();
+                    b.struck(on_body, towards, damage, towards * (closing * 0.5) + up * 2.0);
                     // (Hit hard by it, and alive: knocked down.)
                     b.knocked |= closing >= KNOCK_SPEED;
                     effects.impact(on_cube, towards, towards, crate::effects::Struck::Creature(h.side), false);
@@ -677,12 +686,14 @@ pub fn show(
         let (_, dir) = player.sight();
         let from = crate::combat::muzzle(&player, Weapon::Gravity, game.models, settings.fov, middle);
         let t = time.elapsed_secs();
-        let across = dir.cross(Vec3::Y).normalize_or(Vec3::X);
+        // (Wavering across it and up and down, as the holder stands.)
+        let up = player.up();
+        let across = dir.cross(up).normalize_or(player.frame.out(Vec3::X));
         let pieces = 8;
         let at = |k: usize| {
             let f = k as f32 / pieces as f32;
             let wave = (f * std::f32::consts::PI).sin() * 0.06 * (1.0 + 2.0 * grip.strain);
-            from.lerp(middle, f) + (across * (t * 23.0 + f * 9.0).sin() + Vec3::Y * (t * 17.0 + f * 7.0).cos()) * wave
+            from.lerp(middle, f) + (across * (t * 23.0 + f * 9.0).sin() + up * (t * 17.0 + f * 7.0).cos()) * wave
         };
         for k in 0..pieces {
             gizmos.line(at(k), at(k + 1), glow);
@@ -823,6 +834,77 @@ mod tests {
             assert!(worst < LET_GO * 0.7, "{stuff:?} from {far} m: {worst} m behind");
             assert!(at.distance(eye + dir * want) < 0.1, "{stuff:?} from {far} m: at {at}");
         }
+    }
+
+    #[test]
+    fn on_the_side_of_a_ball_what_is_held_hangs_weightless_turned_as_the_holder_faces() {
+        // Standing on the side of a ball 10 m round (up along x), holding a
+        // crate turned a little: it's carried to in front of the view and
+        // hangs there weightless, turned as it would be held by someone
+        // facing that way on level ground (by the holder's own frame, not
+        // the world's axes). Let go, it falls to the ball, not down.
+        use crate::procedural::pull::{Field, Frame, Mass};
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+        let r = 10.0;
+        let tris = crate::physics::tests::globe(Vec3::ZERO, r, 48, false);
+        let field = Field::new(vec![Mass::ball(Vec3::ZERO, r)]);
+        let mut player = Player::default();
+        (player.frame, player.yaw, player.pos) = (Frame::upright(Vec3::X), 0.4, Vec3::X * (r + 0.85));
+        let (eye, dir) = player.sight();
+        // (Picked up a little way off where it's held.)
+        let mut props = Props::default();
+        props.physics.set_world(&tris);
+        props.physics.set_field(field.clone());
+        let body = props.physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, eye + dir * 3.0 + Vec3::new(-0.6, 0.4, 0.5), Quat::from_rotation_arc(Vec3::Y, Vec3::X));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        world.pull = field;
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(DT));
+        w.insert_resource(time);
+        w.init_resource::<ButtonInput<KeyCode>>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.init_resource::<AccumulatedMouseMotion>();
+        w.init_resource::<AccumulatedMouseScroll>();
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Gravity, ..default() });
+        w.insert_resource(player);
+        w.insert_resource(Combat::default());
+        w.insert_resource(world);
+        w.insert_resource(props);
+        w.insert_resource(Effects::default());
+        w.insert_resource(Sfx::default());
+        w.insert_resource(crate::ragdoll::Ragdolls::default());
+        let e = w.spawn(Prop { body, shape: Shape::Box(Vec3::ONE), stuff: Stuff::Crate, health: 100.0 }).id();
+        let turn = Quat::from_rotation_x(0.5);
+        w.insert_resource(Grip { held: Some(Hold::Prop(e)), distance: 3.0, want: 3.0, turn, armed: [true; 3], ..default() });
+        let pose = |w: &World| w.resource::<Props>().physics.pose(body).expect("there");
+        for _ in 0..90 {
+            w.run_system_once(wield).unwrap();
+            w.resource_mut::<Props>().physics.step(DT);
+        }
+        let p = w.resource::<Player>();
+        let (eye, dir) = p.sight();
+        let (want, level) = (p.frame.turned(p.yaw) * turn, Quat::from_rotation_y(p.yaw) * turn);
+        let (at, rot) = pose(&w);
+        assert!(at.distance(eye + dir * 3.0) < 0.05, "held at {at}, not {}", eye + dir * 3.0);
+        assert!(rot.angle_between(want) < 0.03 && rot.angle_between(level) > 0.5, "turned {rot}, not {want}");
+        let was = at;
+        for _ in 0..30 {
+            w.run_system_once(wield).unwrap();
+            w.resource_mut::<Props>().physics.step(DT);
+        }
+        assert!(pose(&w).0.distance(was) < 0.01, "sagged to {}", pose(&w).0);
+        // Put away: let go of gently, its weight back.
+        w.resource_mut::<PlayerSettings>().weapon = Weapon::Empty;
+        w.run_system_once(wield).unwrap();
+        for _ in 0..150 {
+            w.resource_mut::<Props>().physics.step(DT);
+        }
+        let (at, _) = pose(&w);
+        assert!((at.length() - (r + 0.5)).abs() < 0.05 && at.normalize().dot(was.normalize()) > 0.99, "let go, fell to {at}");
+        w.run_system_once(crush).unwrap();
     }
 
     #[test]
