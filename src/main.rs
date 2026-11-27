@@ -395,7 +395,11 @@ pub struct PlayerSettings {
     /// its line of sight to stand upright for the pull, so the body flies
     /// on straight the way it's pointed ([`player::hold_look`]); off, the
     /// view's carried round with the way up, following the ground below.
+    /// With `hold_look_on_foot` too, on foot as well: walking (so round a
+    /// small ball the ground ahead tips away under a view that doesn't
+    /// follow it), falling, jumping, gliding and on the board.
     pub hold_look: bool,
+    pub hold_look_on_foot: bool,
     /// The surfboard: hold Ctrl to ride it.
     pub surfboard: bool,
     /// Surfboard: how high it floats (the gap under the feet, m), and how
@@ -585,6 +589,7 @@ impl Default for PlayerSettings {
             braking: 30.0,
             camera_distance: 3.5,
             hold_look: false,
+            hold_look_on_foot: false,
             surfboard: false,
             hover_height: 0.45,
             hover_bounce: 1.1,

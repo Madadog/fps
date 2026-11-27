@@ -2064,10 +2064,17 @@ fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut boo
         switch(ui, &mut p.hold_look);
         ui.label("Flying where down turns, keep looking the same way");
     });
+    ui.add_enabled_ui(p.hold_look, |ui| {
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.hold_look_on_foot);
+            ui.label("On foot too: walking, falling, gliding");
+        });
+    });
     ui.label(
         egui::RichText::new(
             "Over planetoids: on, the view only rolls to stay upright and flying goes straight on where it's \
-             pointed; off, it comes round with the ground below, so flying ahead bends round over it.",
+             pointed; off, it comes round with the ground below, so flying ahead bends round over it. On foot, \
+             walking round a small one tips the ground ahead away under the view.",
         )
         .small()
         .weak(),

@@ -52,7 +52,8 @@
 //! way in the frame as it comes round, bending the way it flies after the
 //! ground below; or, if the settings say so, it keeps looking the same way
 //! in the world, only rolling to stand upright ([`hold_look`]), so the body
-//! flies straight on where it's pointed. In a level world it's the world's
+//! flies straight on where it's pointed; and if they say so too, on foot
+//! as well (walking, falling, gliding). In a level world it's the world's
 //! own, and all of it is as it always was.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -1118,7 +1119,11 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
     let MoveInput { dir: input, sprint, up, down, crouch, jump, board, sling: holding } = input;
     let was = p.frame;
     keep_upright(p, world, dt);
-    if settings.hold_look && matches!(p.mode, MoveMode::Fly | MoveMode::Noclip) && p.seat.is_none() && !p.puppet {
+    let held = match p.mode {
+        MoveMode::Fly | MoveMode::Noclip => settings.hold_look,
+        MoveMode::Walk => settings.hold_look && settings.hold_look_on_foot,
+    };
+    if held && p.seat.is_none() && !p.puppet {
         hold_look(p, was);
     }
     p.cylinder = settings.body == BodyShape::Cylinder;
@@ -3845,6 +3850,38 @@ mod tests {
                 } else {
                     assert!(now.angle_between(sight) > 0.4, "{mode:?}: the line of sight didn't bend: {now}");
                 }
+            }
+        }
+
+        #[test]
+        fn on_foot_too_the_look_held_keeps_its_way_walking_and_falling() {
+            // Walking ahead round the side of a ball: with the look held on
+            // foot too, the line of sight stays as it was, the ground ahead
+            // tipping away under it (the view comes to look up from it by as
+            // much as the way up's turned); held only flying, or not at all,
+            // it comes round with the ground. And dropped from beside the
+            // ball upright for somewhere else, falling onto it: the same.
+            let mut world = ball(12.0);
+            for (flying, on_foot) in [(true, true), (true, false), (false, true)] {
+                let held = flying && on_foot;
+                let settings = PlayerSettings { hold_look: flying, hold_look_on_foot: on_foot, ..default() };
+                let mut p = stood(&mut world, Vec3::X * 12.0, Vec3::NEG_Z, &settings);
+                let (from, sight) = (p.pos, p.sight().1);
+                hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, 90);
+                let turned = world.pull.up(from).angle_between(world.pull.up(p.pos));
+                let now = p.sight().1;
+                assert!(turned > 0.4 && p.grounded, "{flying} {on_foot}: walked round {turned:.2} rad, grounded {}", p.grounded);
+                if held {
+                    assert!(now.angle_between(sight) < 1e-3 && (p.pitch - turned).abs() < 0.02, "looks along {now}, up {:.3} from the ground", p.pitch);
+                } else {
+                    assert!((now.angle_between(sight) - turned).abs() < 0.02 && p.pitch.abs() < 1e-3, "{flying} {on_foot}: looks along {now}");
+                }
+                let mut p = Player { pos: Vec3::new(16.0, 0.0, 0.0), yaw: 0.5, pitch: 0.3, ..default() };
+                let sight = p.sight().1;
+                hold(&mut p, &mut world, &settings, MoveInput::default(), 40);
+                let (now, off) = (p.sight().1, p.up().angle_between(Vec3::X));
+                assert!(off < 0.05, "{flying} {on_foot}: falling, the view's up {off:.3} rad off the ball's");
+                assert_eq!(now.angle_between(sight) < 1e-3, held, "{flying} {on_foot}: falling, looks along {now}, not {sight}");
             }
         }
 
