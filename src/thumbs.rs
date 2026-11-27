@@ -178,7 +178,7 @@ fn sample(kind: Addition) -> Plan {
         Addition::Arch => (Vec3::new(3.6, 3.0, 1.0), Mat::Brick),
         Addition::Fence => (Vec3::new(4.0, 1.2, 1.0), Mat::Planks),
     };
-    Plan { kind, mat, size, thick: 0.35, base: Vec3::ZERO, yaw: std::f32::consts::PI }
+    Plan { kind, mat, size, thick: 0.35, base: Vec3::ZERO, yaw: std::f32::consts::PI, tilt: Quat::IDENTITY }
 }
 
 /// Every model in the atlas, in order (row by row).

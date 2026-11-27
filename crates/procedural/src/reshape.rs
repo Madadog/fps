@@ -39,12 +39,44 @@
 //! them is first taken out into smaller ones still ([`take`], by squares
 //! [`TILE`] across), so that reshaping means sending only those to be
 //! drawn again, and taking a square out, only the part it was in.
+//!
+//! Off the level (a world of planetoids, where up is whichever way the
+//! field has it: [`crate::pull`]), a brush works in axes of its own, the
+//! field's up at its middle their y ([`Dab::axes_on`]): across is across
+//! them, its column is along that up, and how high the ground is, is how
+//! far along it. But it has no lattice to cut the ground along. A level
+//! lattice's lines are upright, and what's moved straight up stays in the
+//! triangle of the lattice it was in; any lattice fixed in the world has
+//! lines that a brush's up, off the level, crosses, so what one touch
+//! moved would lie across the lattice for the next, and be cut again, and
+//! again, ever finer (and one in the brush's own axes is no better: they
+//! turn a little with every touch as the brush goes over the curve of a
+//! ball). So under a brush off the level the ground's triangles are only
+//! cut down ([`refine`], [`split`]: every edge within the brush longer
+//! than its grain halved, and again), which doesn't depend on which way
+//! up the brush is, and needs doing again only where the ground's been
+//! stretched; and each corner is moved as the brush says for just where
+//! it is ([`Dab::amount`]), so whatever's at one place is moved alike,
+//! and no gap opens anywhere. What's drawn of a planetoid's ground and
+//! what's solid are the same triangles, cut the same; ground and paving
+//! cut up differently, as on the level, would part a little where they
+//! were cut differently (by about what the brush's shape bends over one
+//! of its steps), and a world off the level has none. And the column
+//! stops short of the far side of what the brush is on: it reaches up
+//! from the brush's middle as far as a brush looks for the ground
+//! ([`above`]), and down no further than the middle of the ball, the beam
+//! or the wall the brush is on (the underside of a beam, the far side of a
+//! ball, the outside of a shell's wall stay where they are); what it does
+//! falls away to nothing at both ends rather than stopping at once, so
+//! nothing's torn there.
 
 use std::collections::HashMap;
 
 use bevy_math::{IVec2, Vec2, Vec3, Vec3Swizzles};
 
 use crate::build::MeshBuf;
+use crate::pull::{Field, Frame};
+use crate::terrain::smoothstep;
 
 /// How wide the squares are that the reshaped part of a world is kept in
 /// (m). A touch of a brush goes over all of each square it reaches into,
@@ -234,6 +266,19 @@ impl Grid {
         }
     }
 
+    /// What's at its points as it is on the whole about each, for a brush
+    /// `radius` wide (the mean of it out to an eighth of the brush or so,
+    /// nearer counting for more), and as at the edge past it.
+    fn wear(&mut self, radius: f32) {
+        let reach = ((radius / (8.0 * self.step)).round() as usize).max(1);
+        for along_x in [true, false, true, false] {
+            self.values = self.blurred(reach, along_x);
+        }
+        // (Past the edge of the ground, as at the edge: what's on the
+        // edge itself is between a point with ground and one without.)
+        self.spread();
+    }
+
     /// Each point's value the mean of those within `reach` points of it
     /// along x (or along z): of those there are.
     fn blurred(&self, reach: usize, along_x: bool) -> Vec<Option<f32>> {
@@ -255,26 +300,188 @@ impl Grid {
 /// its column, by where it is across.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dab {
+    /// Where its middle is across (in its own axes, off the level).
     pub centre: Vec2,
     pub radius: f32,
     /// Out to this share of its radius it works at full strength; from
     /// there it falls away smoothly, to nothing at the rim.
     core: f32,
     /// How far up (m) at each point of its lattice (nothing, at those at
-    /// its rim and beyond).
+    /// its rim and beyond). Off the level, a lattice in its own axes, by
+    /// which it moves what's anywhere in its column ([`Dab::amount`]).
     lift: Grid,
     /// If it goes by how high the ground is: the height to bring it
     /// towards at each point of the lattice, what share of the way, and
     /// how high the ground was found to be at each.
     toward: Option<(Grid, f32, Grid)>,
+    /// Off the level: its own axes and its column (see the top of this
+    /// file).
+    bent: Option<Box<Bent>>,
+}
+
+/// A brush's column reaches up from its middle this far for one `radius`
+/// wide, off the level, at full strength, and to twice as far at all (m):
+/// as far as a brush looks for the ground. (No further than halfway to
+/// whatever else is over it: [`clear`].)
+pub fn above(radius: f32) -> f32 {
+    2.0 * radius + 2.0
+}
+
+/// What a brush off the level goes by besides what one on it does.
+#[derive(Clone, Debug, PartialEq)]
+struct Bent {
+    /// Its axes (y its up), and how high its middle is in them.
+    axes: Frame,
+    height: f32,
+    /// How far up from its middle (along its up) it moves things at full
+    /// strength, falling away to nothing at twice that; and how far down
+    /// it reaches (to nothing there, from all of it at half that).
+    above: f32,
+    below: f32,
+    /// From where to where in the world what it moves is.
+    lo: Vec3,
+    hi: Vec3,
+}
+
+impl Bent {
+    /// How much of its strength the brush has at `p` for how high that is
+    /// in its column: all of it about its middle, none past either end.
+    fn depth(&self, p: Vec3) -> f32 {
+        let h = self.axes.rise(p) - self.height;
+        if h >= 0.0 { 1.0 - smoothstep(self.above, 2.0 * self.above, h) } else { 1.0 - smoothstep(self.below * 0.5, self.below, -h) }
+    }
+
+    /// From how high to how high in its axes it moves anything.
+    fn heights(&self) -> (f32, f32) {
+        (self.height - self.below, self.height + 2.0 * self.above)
+    }
+}
+
+/// How far down along `-up` from `at` the middle of what it's on is
+/// (where the field's up turns away from `up`: the middle of a ball, a
+/// beam, a shell's wall), if that's within `most` (m); `most` if not (a
+/// hollow ball's wall, stood in, has no middle that way).
+fn through(field: &Field, at: Vec3, up: Vec3, most: f32) -> f32 {
+    first(most, |d| field.up(at - up * d).dot(up) < 0.0)
+}
+
+/// How far up along `up` from `at` it is to where something else is
+/// nearer than what's under `at` (halfway to another planetoid over it,
+/// say), or another side of it that faces this one is (across the hole
+/// of a ring, the middle of a hollow ball), if that's within `most` (m);
+/// `most` if not.
+fn clear(field: &Field, at: Vec3, up: Vec3, most: f32) -> f32 {
+    let under = field.at(at).mass;
+    first(most, |d| {
+        let pull = field.at(at + up * d);
+        pull.mass != under || pull.up.dot(up) < 0.0
+    })
+}
+
+/// The least of `0` to `most` that `past` is true of, as near as a few
+/// steps and halvings find (past it, it's taken to stay true); `most`, if
+/// none of the steps are.
+fn first(most: f32, past: impl Fn(f32) -> bool) -> f32 {
+    const STEP: f32 = 0.25;
+    let Some(k) = (1..=(most / STEP).ceil() as i32).find(|k| past(*k as f32 * STEP)) else { return most };
+    let (mut lo, mut hi) = ((k - 1) as f32 * STEP, k as f32 * STEP);
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5;
+        if past(mid) { hi = mid } else { lo = mid }
+    }
+    hi.min(most)
+}
+
+/// How high (along `axes`' up) the point over `q` across them is where
+/// `field` has it `target` over the nearest surface, looked for from the
+/// height `from` there.
+fn rise_to(field: &Field, axes: Frame, q: Vec2, from: f32, target: f32) -> f32 {
+    let mut h = from;
+    for _ in 0..6 {
+        let pull = field.at(axes.out(Vec3::new(q.x, h, q.y)));
+        let off = target - pull.height;
+        if !off.is_finite() || off.abs() < 1e-4 {
+            break;
+        }
+        // (The height over the surface goes up about as fast as up there
+        // is along the brush's up.)
+        h += off / pull.up.dot(axes.up()).max(0.3);
+    }
+    h
 }
 
 impl Dab {
+    /// The axes a brush at `at` works in: the world's, in a level world;
+    /// off the level, upright where it is.
+    pub fn axes_on(field: &Field, at: Vec3) -> Frame {
+        if field.level() { Frame::LEVEL } else { field.frame(at) }
+    }
+
+    /// Everything under it up by `by`, as [`Dab::even`], for one at `at`
+    /// in a world whose field is `field`: in its own axes and column, off
+    /// the level.
+    pub fn even_on(field: &Field, at: Vec3, radius: f32, by: f32) -> Dab {
+        if field.level() {
+            return Dab::even(at.xz(), radius, by);
+        }
+        let axes = Dab::axes_on(field, at);
+        Dab::even(axes.local(at).xz(), radius, by).bend(field, axes, at)
+    }
+
+    /// The ground under it brought a `share` of the way to the height
+    /// `target`, as [`Dab::level`]: off the level, `ground` heights along
+    /// the brush's up in its own axes, and `target` a height over the
+    /// nearest surface (round a ball, as round as it is).
+    pub fn level_on(field: &Field, at: Vec3, radius: f32, ground: &Grid, target: f32, share: f32) -> Dab {
+        if field.level() {
+            return Dab::level(at.xz(), radius, ground, target, share);
+        }
+        let axes = Dab::axes_on(field, at);
+        let middle = axes.rise(at);
+        let points: Vec<Vec2> = ground.points().collect();
+        let values = points.iter().zip(&ground.values).map(|(q, h)| Some(rise_to(field, axes, *q, h.unwrap_or(middle), target))).collect();
+        let to = Grid { values, ..ground.clone() };
+        Dab::toward(axes.local(at).xz(), radius, ground, to, share).bend(field, axes, at)
+    }
+
+    /// The ground under it smoothed, as [`Dab::smooth`]: off the level,
+    /// how high it is over the nearest surface (round a ball, a bump on
+    /// it worn down, the ball left round).
+    pub fn smooth_on(field: &Field, at: Vec3, radius: f32, ground: &Grid, share: f32) -> Dab {
+        if field.level() {
+            return Dab::smooth(at.xz(), radius, ground, share);
+        }
+        let axes = Dab::axes_on(field, at);
+        let middle = axes.rise(at);
+        let points: Vec<Vec2> = ground.points().collect();
+        let mut worn = ground.clone();
+        worn.values = points.iter().zip(&ground.values).map(|(q, h)| h.map(|h| field.height(axes.out(Vec3::new(q.x, h, q.y))))).collect();
+        worn.wear(radius);
+        let values = points.iter().zip(&ground.values).zip(&worn.values).map(|((q, h), to)| to.map(|to| rise_to(field, axes, *q, h.unwrap_or(middle), to))).collect();
+        let to = Grid { values, ..ground.clone() };
+        Dab::toward(axes.local(at).xz(), radius, ground, to, share).bend(field, axes, at)
+    }
+
+    /// This, at `at` in its axes `axes` off the level: its column there.
+    fn bend(mut self, field: &Field, axes: Frame, at: Vec3) -> Dab {
+        let (up, height) = (axes.up(), axes.local(at).y);
+        let above = above(self.radius).min(clear(field, at, up, 2.0 * above(self.radius)) * 0.5);
+        let below = through(field, at, up, above);
+        let mut bent = Bent { axes, height, above, below, lo: Vec3::MAX, hi: Vec3::MIN };
+        let ((g0, g1), (h0, h1)) = (self.lift.span(), bent.heights());
+        for k in 0..8 {
+            let corner = axes.out(Vec3::new([g0.x, g1.x][k & 1], [h0, h1][(k >> 1) & 1], [g0.y, g1.y][k >> 2]));
+            (bent.lo, bent.hi) = (bent.lo.min(corner), bent.hi.max(corner));
+        }
+        self.bent = Some(Box::new(bent));
+        self
+    }
+
     /// A brush moving what's at each point of its lattice as `by` says
     /// (given which point, and where it is), at full strength out to `core`
     /// of its radius.
     fn shaped(centre: Vec2, radius: f32, core: f32, by: impl Fn(usize, Vec2) -> Option<f32>) -> Dab {
-        let mut dab = Dab { centre, radius, core, lift: Grid::over(centre, radius), toward: None };
+        let mut dab = Dab { centre, radius, core, lift: Grid::over(centre, radius), toward: None, bent: None };
         dab.lift.values = dab.lift.points().enumerate().map(|(k, p)| Some(by(k, p).unwrap_or(0.0) * dab.fall(p))).collect();
         dab
     }
@@ -305,14 +512,8 @@ impl Dab {
     /// brush or so, nearer counting for more): bumps worn down, dips filled,
     /// a slope left a slope.
     pub fn smooth(centre: Vec2, radius: f32, ground: &Grid, share: f32) -> Dab {
-        let reach = ((radius / (8.0 * ground.step)).round() as usize).max(1);
         let mut worn = ground.clone();
-        for along_x in [true, false, true, false] {
-            worn.values = worn.blurred(reach, along_x);
-        }
-        // (Past the edge of the ground, as at the edge: what's on the
-        // edge itself is between a point with ground and one without.)
-        worn.spread();
+        worn.wear(radius);
         Dab::toward(centre, radius, ground, worn, share)
     }
 
@@ -331,7 +532,9 @@ impl Dab {
 
     /// How far up it moves what's at `p` (across), going by its lattice:
     /// just that, for a brush that raises or lowers; as near as the
-    /// lattice shows, for one that goes by the ground ([`Dab::by`]).
+    /// lattice shows, for one that goes by the ground ([`Dab::by`]). (Off
+    /// the level, across in its own axes, as its own lattice has it: what
+    /// it does in the world is [`Dab::amount`].)
     pub fn at(&self, p: Vec2) -> f32 {
         self.lift.at(p).unwrap_or(0.0)
     }
@@ -341,62 +544,155 @@ impl Dab {
         self.toward.is_some()
     }
 
+    /// Whether it's off the level: it works in axes of its own, and moves
+    /// things along its own up.
+    pub fn bent(&self) -> bool {
+        self.bent.is_some()
+    }
+
+    /// The axes it works in (the world's, on the level); and the way it
+    /// moves things, up in them.
+    pub fn axes(&self) -> Frame {
+        self.bent.as_ref().map_or(Frame::LEVEL, |b| b.axes)
+    }
+
+    pub fn up(&self) -> Vec3 {
+        self.bent.as_ref().map_or(Vec3::Y, |b| b.axes.up())
+    }
+
+    /// Where `p` is across in its axes, and how high (on the level, its x
+    /// and z, and its y).
+    pub fn across(&self, p: Vec3) -> Vec2 {
+        self.bent.as_ref().map_or(p.xz(), |b| b.axes.local(p).xz())
+    }
+
+    pub fn height(&self, p: Vec3) -> f32 {
+        self.bent.as_ref().map_or(p.y, |b| b.axes.local(p).y)
+    }
+
+    /// How far up it moves what's at `p` in the world, going by its
+    /// lattice ([`Dab::at`]): off the level, by its own lattice for where
+    /// `p` is across its axes, as much of that as its column has at the
+    /// height `p` is up it.
+    pub fn amount(&self, p: Vec3) -> f32 {
+        let Some(bent) = &self.bent else { return self.at(p.xz()) };
+        let lift = self.lift.at(bent.axes.local(p).xz()).unwrap_or(0.0);
+        if lift == 0.0 { 0.0 } else { lift * bent.depth(p) }
+    }
+
+    /// Whether its column reaches `p` (up and down: on the level, always;
+    /// off it, not the far side of what it's on, say).
+    pub fn reaches(&self, p: Vec3) -> bool {
+        self.bent.as_ref().is_none_or(|b| b.depth(p) > 0.0)
+    }
+
+    /// How far, and which way, it moves what's at `p` in the world
+    /// ([`Dab::amount`] along its up).
+    pub fn shift(&self, p: Vec3) -> Vec3 {
+        self.up() * self.amount(p)
+    }
+
     /// How far up it moves what's at `p`, the ground there as high as
     /// `ground` says (asked only if it goes by that; none: no ground, and
     /// nothing's moved).
-    pub fn by(&self, p: Vec2, ground: impl FnOnce() -> Option<f32>) -> f32 {
-        let Some((to, share, _)) = &self.toward else { return self.at(p) };
-        let fall = self.fall(p);
-        if fall <= 0.0 {
+    pub fn by(&self, p: Vec3, ground: impl FnOnce() -> Option<f32>) -> f32 {
+        let Some((to, share, _)) = &self.toward else { return self.amount(p) };
+        let q = self.across(p);
+        let fall = self.fall(q);
+        let depth = self.bent.as_ref().map_or(1.0, |b| b.depth(p));
+        if fall <= 0.0 || depth <= 0.0 {
             return 0.0;
         }
-        to.at(p).zip(ground()).map_or(0.0, |(to, ground)| (to - ground) * share * fall)
+        let by = to.at(q).zip(ground()).map_or(0.0, |(to, ground)| (to - ground) * share * fall);
+        if self.bent.is_some() { by * depth } else { by }
     }
 
-    /// About how high the ground it goes by is at `p`, as its lattice has
-    /// it: where to look for the ground there. None: it doesn't go by the
-    /// ground, or found none about there.
+    /// About how high the ground it goes by is at `p` (across), as its
+    /// lattice has it: where to look for the ground there. None: it
+    /// doesn't go by the ground, or found none about there.
     pub fn ground_about(&self, p: Vec2) -> Option<f32> {
         self.toward.as_ref().and_then(|(.., ground)| ground.about(p))
     }
 
     /// How far apart its lattice's points are, and from where to where
-    /// across the lattice reaches (it moves nothing beyond).
+    /// across (x and z) it may move anything: on the level, as far as its
+    /// lattice reaches; off it, as far as its column does.
     pub fn step(&self) -> f32 {
         self.lift.step
     }
 
     pub fn span(&self) -> (Vec2, Vec2) {
-        self.lift.span()
+        match &self.bent {
+            None => self.lift.span(),
+            Some(bent) => (bent.lo.xz(), bent.hi.xz()),
+        }
+    }
+
+    /// From where to where in the world the triangles it may change are:
+    /// across, its rim (off the level, as far as its column reaches, and
+    /// two of its steps further); up and down, all the way (or as far as
+    /// its column goes).
+    pub fn reach(&self) -> (Vec3, Vec3) {
+        const FAR: f32 = 1.0e7;
+        match &self.bent {
+            None => (Vec3::new(self.centre.x - self.radius, -FAR, self.centre.y - self.radius), Vec3::new(self.centre.x + self.radius, FAR, self.centre.y + self.radius)),
+            Some(bent) => (bent.lo - 2.0 * self.lift.step, bent.hi + 2.0 * self.lift.step),
+        }
     }
 }
 
+/// Off the level, a brush's edges are cut down to no longer than this
+/// many of its steps, where it moves anything.
+const FINE: f32 = 1.0;
+
 impl Reach for Dab {
     /// Across, it comes within the brush's reach and two steps of its
-    /// lattice.
+    /// lattice. (Off the level, within two steps of its column.)
     fn near(&self, lo: Vec3, hi: Vec3) -> bool {
+        if self.bent.is_some() {
+            let (from, to) = self.reach();
+            return lo.cmple(to).all() && hi.cmpge(from).all();
+        }
         let reach = Vec2::splat(self.radius + 2.0 * self.lift.step);
         lo.xz().cmple(self.centre + reach).all() && hi.xz().cmpge(self.centre - reach).all()
     }
 
     /// An edge much longer across than the lattice's steps, that comes
-    /// within the lattice.
+    /// within the lattice. (Off the level, with no lattice to cut along:
+    /// longer than [`FINE`] steps, that comes as near its column, across
+    /// its own axes and up and down it.)
     fn cuts(&self, a: Vec3, b: Vec3) -> bool {
         let (a, b) = in_order(a, b);
-        let (a, b) = (a.xz().extend(0.0), b.xz().extend(0.0));
         let (long, reach) = (COARSE * self.lift.step, self.radius + 2.0 * self.lift.step);
+        if let Some(bent) = &self.bent {
+            let fine = FINE * self.lift.step;
+            if a.distance_squared(b) <= fine * fine {
+                return false;
+            }
+            let (p, q, (h0, h1)) = (bent.axes.local(a), bent.axes.local(b), bent.heights());
+            let more = 2.0 * self.lift.step;
+            let along = p.y.min(q.y) <= h1 + more && p.y.max(q.y) >= h0 - more;
+            return along && off(self.centre.extend(0.0), p.xz().extend(0.0), q.xz().extend(0.0)) < reach * reach;
+        }
+        let (a, b) = (a.xz().extend(0.0), b.xz().extend(0.0));
         a.distance_squared(b) > long * long && off(self.centre.extend(0.0), a, b) < reach * reach
     }
 
     /// Under the middle of the brush, if that's over the triangle and the
-    /// brush reaches none of its edges.
+    /// brush reaches none of its edges. (Off the level, on its column,
+    /// as far as that goes.)
     fn middle(&self, t: &[Vec3; 3]) -> Option<Vec3> {
         let t = sorted(t);
-        let flat = t.map(|p| p.xz().extend(0.0));
+        let local = self.bent.as_ref().map_or(t, |b| t.map(|p| b.axes.local(p)));
+        let flat = local.map(|p| p.xz().extend(0.0));
         let c = self.centre.extend(0.0);
         let reach = self.radius + 2.0 * self.lift.step;
         let w = shares(&flat, c).filter(|w| w.iter().all(|s| *s > 0.0))?;
         let far = (0..3).all(|k| off(c, flat[k], flat[(k + 1) % 3]) >= reach * reach);
+        if let Some(bent) = &self.bent {
+            let ((h0, h1), h) = (bent.heights(), local[0].y * w[0] + local[1].y * w[1] + local[2].y * w[2]);
+            return (far && h >= h0 && h <= h1).then(|| t[0] * w[0] + t[1] * w[1] + t[2] * w[2]);
+        }
         // (Right under the brush's middle, as high as the triangle is there.)
         far.then(|| Vec3::new(self.centre.x, t[0].y * w[0] + t[1].y * w[1] + t[2].y * w[2], self.centre.y))
     }
@@ -480,8 +776,12 @@ const SLACK: f32 = 1e-4;
 /// triangle `t`: if none does, none cuts it ([`diced_through`] would leave
 /// it whole). So it is with all of what a brush has cut already, each time
 /// it comes over it again, and it's seen here without anything being made
-/// to cut with.
+/// to cut with. (Off the level there's no lattice to cut along: see the
+/// top of this file.)
 fn crossed(t: &[Vec3; 3], dab: &Dab) -> bool {
+    if dab.bent.is_some() {
+        return false;
+    }
     let (lo, hi) = dab.span();
     let (low, high) = (t[0].min(t[1]).min(t[2]).xz(), t[0].max(t[1]).max(t[2]).xz());
     if low.cmpgt(hi).any() || high.cmplt(lo).any() {
@@ -860,6 +1160,38 @@ pub fn lift_triangle(t: &mut [Vec3; 3], mut by: impl FnMut(Vec3) -> f32) -> bool
     moved
 }
 
+/// [`lift`], along `up` (a brush's, off the level) rather than straight
+/// up.
+pub fn lift_along(buf: &mut MeshBuf, up: Vec3, mut by: impl FnMut(Vec3) -> f32) -> Vec<u32> {
+    if up == Vec3::Y {
+        return lift(buf, by);
+    }
+    let mut moved = Vec::new();
+    for (k, p) in buf.positions.iter_mut().enumerate() {
+        let at = Vec3::from_array(*p);
+        let far = by(at);
+        if far != 0.0 {
+            *p = (at + up * far).to_array();
+            moved.push(k as u32);
+        }
+    }
+    moved
+}
+
+/// [`lift_triangle`], along `up`.
+pub fn lift_triangle_along(t: &mut [Vec3; 3], up: Vec3, mut by: impl FnMut(Vec3) -> f32) -> bool {
+    if up == Vec3::Y {
+        return lift_triangle(t, by);
+    }
+    let mut moved = false;
+    for p in t.iter_mut() {
+        let far = by(*p);
+        *p += up * far;
+        moved |= far != 0.0;
+    }
+    moved
+}
+
 /// The way each corner that `moved` (by mesh) faces worked out again from
 /// the triangles about it as they are now, in all of `bufs` together: the
 /// same for corners in the same place that faced the same way before
@@ -990,7 +1322,7 @@ pub const REST: IVec2 = IVec2::MAX;
 pub fn dice_by_squares(buf: &mut MeshBuf, (lo, hi): (Vec2, Vec2)) -> bool {
     let (first, last) = ((lo / TILE).floor().as_ivec2(), (hi / TILE).ceil().as_ivec2());
     let lattice = Grid { first, step: TILE, n: ((last - first).max_element() + 1).max(2) as usize, values: Vec::new() };
-    dice_mesh(buf, &Dab { centre: (lo + hi) * 0.5, radius: 0.0, core: 0.0, lift: lattice, toward: None })
+    dice_mesh(buf, &Dab { centre: (lo + hi) * 0.5, radius: 0.0, core: 0.0, lift: lattice, toward: None, bent: None })
 }
 
 /// Takes out of `buf` its triangles that lie in one square each, of the
@@ -1166,6 +1498,7 @@ pub fn across(buf: &MeshBuf) -> Option<(Vec2, Vec2)> {
 mod tests {
     use super::*;
     use crate::mesh::{Builder, Mat, Uv, srgb};
+    use std::f32::consts::FRAC_1_SQRT_2;
 
     /// A floor `n` squares of `step` a side (two triangles each, their
     /// corners shared) about the origin at height `y`, drawn and solid.
@@ -1699,5 +2032,334 @@ mod tests {
         let far = Cut { centre: Vec3::new(0.0, 30.0, 0.0), radius: 4.0 };
         let was = buf.indices.len();
         assert!(!cut(&mut buf, &far) && buf.indices.len() == was);
+    }
+
+    /// A ball `r` about the origin, drawn: a cube's faces cut in `n` by
+    /// `n` squares (each cut corner to corner) pushed out onto it, its
+    /// corners shared, facing out (in, if it's `hollow`: stood in).
+    fn ball(r: f32, n: i32, hollow: bool) -> MeshBuf {
+        let mut buf = MeshBuf::default();
+        let mut made: HashMap<[i32; 3], u32> = HashMap::new();
+        let h = n / 2;
+        for (axis, sign) in (0..3).flat_map(|a| [(a, -1), (a, 1)]) {
+            for (i, j) in (-h..h).flat_map(|i| (-h..h).map(move |j| (i, j))) {
+                let at = |a: i32, b: i32| {
+                    let mut c = [0; 3];
+                    (c[axis], c[(axis + 1) % 3], c[(axis + 2) % 3]) = (sign * h, a, b);
+                    c
+                };
+                let quad = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                let k = quad.map(|c| {
+                    *made.entry(c).or_insert_with(|| {
+                        let p = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32).normalize() * r;
+                        buf.positions.push(p.to_array());
+                        buf.normals.push((if hollow { -p } else { p } / r).to_array());
+                        buf.uvs.push([p.x / crate::mesh::TEX, p.z / crate::mesh::TEX]);
+                        buf.colors.push([0.4, 0.6, 0.3, 1.0]);
+                        (buf.positions.len() - 1) as u32
+                    })
+                });
+                for t in [[k[0], k[1], k[2]], [k[0], k[2], k[3]]] {
+                    let p = t.map(|i| Vec3::from_array(buf.positions[i as usize]));
+                    let out = (p[1] - p[0]).cross(p[2] - p[0]).dot(p[0] + p[1] + p[2]) > 0.0;
+                    buf.indices.extend(if out != hollow { t } else { [t[0], t[2], t[1]] });
+                }
+            }
+        }
+        buf
+    }
+
+    /// The same triangles, each cut in four (about the middles of its
+    /// sides): the same surface, cut up another way.
+    fn quartered(tris: &[[Vec3; 3]]) -> Vec<[Vec3; 3]> {
+        tris.iter()
+            .flat_map(|[a, b, c]| {
+                let (ab, bc, ca) = ((*a + *b) * 0.5, (*b + *c) * 0.5, (*c + *a) * 0.5);
+                [[*a, ab, ca], [ab, *b, bc], [ca, bc, *c], [ab, bc, ca]]
+            })
+            .collect()
+    }
+
+    /// How far out from the origin along `dir` the surface of `tris` is,
+    /// each time that way goes through it: by the triangle it goes through
+    /// furthest from the triangle's sides, where it goes through between
+    /// two. (Not counting slivers, which face any way at all.)
+    fn out_along(tris: &[[Vec3; 3]], dir: Vec3) -> Vec<f32> {
+        hits(tris, Vec3::ZERO, dir)
+    }
+
+    /// [`out_along`], from `from` rather than the origin.
+    fn hits(tris: &[[Vec3; 3]], from: Vec3, dir: Vec3) -> Vec<f32> {
+        // (Worked out to more places than the triangles' corners have: of
+        // a long thin one, to as many, it's out by a tenth of a millimetre.)
+        let mut all: Vec<(f64, f64)> = Vec::new();
+        let (o, dir) = (from.as_dvec3(), dir.as_dvec3());
+        for t in tris {
+            let [a, b, c] = t.map(|p| p.as_dvec3());
+            let (e1, e2) = (b - a, c - a);
+            let p = dir.cross(e2);
+            let det = e1.dot(p);
+            if det.abs() < 1e-12 || e1.cross(e2).length() < 1e-6 {
+                continue;
+            }
+            let q = (o - a).cross(e1);
+            let (u, v, t) = ((o - a).dot(p) / det, dir.dot(q) / det, e2.dot(q) / det);
+            let inside = u.min(v).min(1.0 - u - v);
+            if inside < -1e-6 || t <= 0.0 {
+                continue;
+            }
+            match all.iter_mut().find(|(was, _)| (was - t).abs() < 1e-3) {
+                Some(hit) if hit.1 < inside => *hit = (t, inside),
+                Some(_) => {}
+                None => all.push((t, inside)),
+            }
+        }
+        let mut all: Vec<f32> = all.into_iter().map(|(t, _)| t as f32).collect();
+        all.sort_by(f32::total_cmp);
+        all
+    }
+
+    /// What a closed surface of `tris` holds, worked out about `about`:
+    /// the same about anywhere, if it's closed (no gap between any of
+    /// them, though one's corner may be on another's side).
+    fn holds(tris: &[[Vec3; 3]], about: Vec3) -> f64 {
+        let o = about.as_dvec3();
+        tris.iter().map(|[a, b, c]| (a.as_dvec3() - o).dot((b.as_dvec3() - o).cross(c.as_dvec3() - o)) / 6.0).sum()
+    }
+
+    /// `tris` as a brush leaves them, off the level as on it: cut down,
+    /// cut along its lattice (if it has one), moved along its up.
+    fn brushed_along(tris: &[[Vec3; 3]], dab: &Dab) -> Vec<[Vec3; 3]> {
+        let (mut coarse, mut fine) = (Vec::new(), Vec::new());
+        for t in tris {
+            split(*t, dab, &mut coarse);
+        }
+        for t in coarse {
+            dice(t, dab, &mut fine);
+        }
+        for t in &mut fine {
+            lift_triangle_along(t, dab.up(), |p| dab.amount(p));
+        }
+        fine
+    }
+
+    /// `buf` as a brush leaves it, likewise.
+    fn brushed_mesh(buf: &mut MeshBuf, dab: &Dab) {
+        refine(buf, dab);
+        dice_mesh(buf, dab);
+        lift_along(buf, dab.up(), |p| dab.amount(p));
+    }
+
+    #[test]
+    fn raised_ground_on_a_ball_goes_out_from_its_middle_and_its_far_side_stays() {
+        // On top of a ball, on its side, under it and off between: raised
+        // under a brush, the ground under the brush's middle is further
+        // out from the ball's middle by as much as the brush raises it
+        // there (straight out: the brush's up is the ball's up there),
+        // and lowered, nearer; drawn and solid alike; nothing on the far
+        // side of the ball moves, or is even cut. (Through a corner of the
+        // ball's, just that; elsewhere, to within what the ground cut to
+        // the brush's grain makes of its shape, flat between its corners.)
+        let r = 12.0;
+        let field = Field::new(vec![crate::pull::Mass::ball(Vec3::ZERO, r)]);
+        let drawn = ball(r, 16, false);
+        let solid = triangles(&drawn);
+        let between = Vec3::new(-0.4, -0.7, 0.6).normalize();
+        for (dir, by, near) in [(Vec3::Y, 1.5, 1e-4), (Vec3::X, 1.5, 1e-4), (Vec3::NEG_Y, 1.5, 1e-4), (between, -0.9, 0.03), (between, 0.6, 0.03)] {
+            let was = out_along(&solid, dir)[0];
+            let dab = Dab::even_on(&field, dir * was, 4.0, by);
+            assert!(dab.bent() && dab.up().distance(dir) < 1e-5, "{dir}: up {}", dab.up());
+            let amount = dab.amount(dir * was);
+            assert!((amount - by).abs() < 0.1 * by.abs(), "{dir}: {amount} in the middle");
+            let mut buf = drawn.clone();
+            brushed_mesh(&mut buf, &dab);
+            let after = brushed_along(&solid, &dab);
+            assert!(same(&after, &triangles(&buf)) && after.len() > solid.len() + 100, "{dir}: drawn and solid differ");
+            let now = out_along(&after, dir);
+            assert!(now.len() == 1 && (now[0] - was - amount).abs() < near, "{dir}: {now:?}, was {was}, by {amount}");
+            let far = |tris: &[[Vec3; 3]]| -> Vec<[Vec3; 3]> { tris.iter().filter(|t| t.iter().all(|p| p.dot(dir) < 0.0)).copied().collect() };
+            assert!(same(&far(&after), &far(&solid)), "{dir}: the far side moved");
+        }
+    }
+
+    #[test]
+    fn what_lay_together_on_a_ball_lies_together_after_brushes_all_round_it() {
+        // A ball, drawn and solid (the same triangles, as a planetoid's
+        // are), and solid cut up another way: touched by brushes here and
+        // there round it, overlapping, each its own way up, big and small,
+        // raising and lowering. Drawn and solid are one surface still,
+        // with no gap anywhere (what it holds is the same whatever it's
+        // worked out about); cut up another way, it's within a couple of
+        // centimetres of that. Touched again by the same brushes, little
+        // more is cut (only where they stretched the ground), and held
+        // still, hardly any.
+        let r = 12.0;
+        let field = Field::new(vec![crate::pull::Mass::ball(Vec3::ZERO, r)]);
+        let mut drawn = ball(r, 16, false);
+        let mut solid = triangles(&drawn);
+        let mut other = quartered(&solid);
+        let (whole, sides) = (holds(&solid, Vec3::ZERO), solid.len());
+        let mut dabs = Vec::new();
+        for k in 0..9 {
+            let turn = k as f32 * 0.21;
+            let dir = Vec3::new(turn.sin() * 0.8, 0.5 - 0.1 * k as f32, turn.cos()).normalize();
+            let on = dir * out_along(&solid, dir)[0];
+            let (radius, by) = [(4.0, 0.9), (2.0, -0.4), (6.0, 0.6)][k % 3];
+            dabs.push(Dab::even_on(&field, on, radius, by));
+            brushed_mesh(&mut drawn, &dabs[k]);
+            solid = brushed_along(&solid, &dabs[k]);
+            other = brushed_along(&other, &dabs[k]);
+        }
+        let shown = triangles(&drawn);
+        assert!(solid.len() > 2 * sides && same(&solid, &shown), "{} triangles, from {sides}", solid.len());
+        for tris in [&solid, &other] {
+            let about = [Vec3::new(40.0, -25.0, 10.0), Vec3::new(-3.0, 60.0, -80.0)].map(|o| holds(tris, o));
+            let at = holds(tris, Vec3::ZERO);
+            assert!(about.iter().all(|v| (v - at).abs() < 1e-3) && (at - whole).abs() > 1.0, "holds {at} (was {whole}), or {about:?}");
+        }
+        let mut rng = crate::maze::Rng::new(4);
+        let mut any = || (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+        let mut moved = 0;
+        for _ in 0..3000 {
+            let Some(dir) = Vec3::new(any(), any(), any()).try_normalize() else { continue };
+            let (a, b) = (out_along(&solid, dir), out_along(&other, dir));
+            assert!(a.len() == 1 && b.len() == 1 && (a[0] - b[0]).abs() < 0.02, "{dir}: at {a:?}, and cut up another way {b:?}");
+            moved += ((a[0] - r).abs() > 0.1) as usize;
+        }
+        assert!(moved > 200, "{moved}");
+        // (Touched again.)
+        let was = (shown.len(), solid.len());
+        for dab in &dabs {
+            refine(&mut drawn, dab);
+            let mut again = Vec::new();
+            solid.iter().for_each(|t| split(*t, dab, &mut again));
+            solid = again;
+        }
+        assert!(triangles(&drawn).len() < was.0 * 21 / 20 && solid.len() < was.1 * 21 / 20, "{was:?} then {}, {}", triangles(&drawn).len(), solid.len());
+        // (Held still: a touch a frame at 4 m/s.)
+        let again = Dab::even_on(&field, Vec3::new(0.3, 0.2, -1.0).normalize() * r, 4.0, 0.07);
+        solid = brushed_along(&solid, &again);
+        let once = solid.len();
+        for _ in 0..20 {
+            solid = brushed_along(&solid, &again);
+        }
+        assert!(solid.len() < once * 51 / 50, "{once} then {}", solid.len());
+    }
+
+    #[test]
+    fn flattening_on_a_ball_levels_round_it_and_smoothing_leaves_it_round() {
+        // The ground under a brush on the side of a ball, as it's found
+        // (how high up the brush's column it is, at each point of its own
+        // lattice): flattened to a metre over the ball, it's a metre over
+        // it all through the brush's middle, round as the ball is, not
+        // flat as a table; smoothed, the ball's left round, and a bump on
+        // it's worn down.
+        let r = 12.0;
+        let field = Field::new(vec![crate::pull::Mass::ball(Vec3::ZERO, r)]);
+        let at = Vec3::new(1.0, 0.2, 0.3).normalize() * r;
+        let axes = Dab::axes_on(&field, at);
+        let mut ground = Grid::over(axes.local(at).xz(), 5.0);
+        let sphere = |q: Vec2| (r * r - q.length_squared()).max(0.0).sqrt();
+        ground.values = ground.points().map(|q| Some(sphere(q))).collect();
+        let flat = Dab::level_on(&field, at, 5.0, &ground, 1.0, 1.0);
+        let mut tris = quartered(&triangles(&ball(r, 24, false)));
+        for t in &mut tris {
+            // (The ground under each corner is the corner itself.)
+            lift_triangle_along(t, flat.up(), |p| flat.by(p, || Some(flat.height(p))));
+        }
+        let (mut middle, mut beyond) = (0, 0);
+        for p in tris.iter().flatten() {
+            let from = flat.across(*p).distance(flat.centre);
+            if from < 2.3 && p.dot(at) > 0.0 {
+                middle += 1;
+                // (To within what the brush's lattice makes of something
+                // round: it's straight between its points.)
+                assert!((p.length() - r - 1.0).abs() < 0.03, "{from} m from the middle: {} over the ball", p.length() - r);
+            } else if from > 5.0 || p.dot(at) < 0.0 {
+                beyond += 1;
+                assert!((p.length() - r).abs() < 0.05, "{from} m from the middle: moved");
+            }
+        }
+        assert!(middle > 20 && beyond > 1000, "{middle} {beyond}");
+        let smooth = Dab::smooth_on(&field, at, 5.0, &ground, 1.0);
+        assert!(smooth.bent() && smooth.idle(), "smoothing a ball moves it");
+        let mut bump = ground.clone();
+        let centre = axes.local(at).xz();
+        bump.values = bump.points().map(|q| Some(sphere(q) + if q.distance(centre) < 1.2 { 1.0 } else { 0.0 })).collect();
+        let smooth = Dab::smooth_on(&field, at, 5.0, &bump, 1.0);
+        let filled = (0..16).map(|k| smooth.at(centre + Vec2::from_angle(k as f32 * 0.39) * 2.0)).fold(f32::MIN, f32::max);
+        assert!(smooth.at(centre) < -0.4 && filled > 0.01, "{} {filled}", smooth.at(centre));
+    }
+
+    #[test]
+    fn a_brush_on_one_planetoid_leaves_another_over_it_where_it_is() {
+        // Two balls 6 m apart, one over the other: raised on top of the
+        // lower one, right under the other (as far as a brush 5 m wide
+        // reaches up, the other's underside would be well inside it), the
+        // ground goes up, and the underside of the other is where it was.
+        let (low, high) = (crate::pull::Mass::ball(Vec3::ZERO, 12.0), crate::pull::Mass::ball(Vec3::Y * 26.0, 8.0));
+        let field = Field::new(vec![low, high]);
+        let over: Vec<[Vec3; 3]> = triangles(&ball(8.0, 12, false)).iter().map(|t| t.map(|p| p + high.at)).collect();
+        let tris: Vec<[Vec3; 3]> = triangles(&ball(12.0, 16, false)).into_iter().chain(over.iter().copied()).collect();
+        let dab = Dab::even_on(&field, Vec3::Y * 12.0, 5.0, 1.5);
+        let after = brushed_along(&tris, &dab);
+        let up = |tris: &[[Vec3; 3]]| hits(tris, Vec3::Y * 2.0, Vec3::Y);
+        let (was, now) = (up(&tris), up(&after));
+        assert!(was.len() == 3 && now.len() == 3 && now[0] > was[0] + 1.3, "{was:?} then {now:?}");
+        assert!(now[1] == was[1] && now[2] == was[2], "the other ball moved: {was:?} then {now:?}");
+    }
+
+    #[test]
+    fn inside_a_hollow_ball_raising_goes_inwards() {
+        // Stood on the inside of a hollow ball, up is in towards its middle:
+        // raised, the ground under the brush comes nearer the middle, and
+        // the wall across from it stays where it is.
+        let r = 30.0;
+        let field = Field::new(vec![crate::pull::Mass { hollow: true, ..crate::pull::Mass::ball(Vec3::ZERO, r) }]);
+        let solid = triangles(&ball(r, 24, true));
+        let was = out_along(&solid, Vec3::NEG_Y)[0];
+        let dab = Dab::even_on(&field, Vec3::NEG_Y * was, 5.0, 2.0);
+        assert!(dab.up().distance(Vec3::Y) < 1e-5);
+        let after = brushed_along(&solid, &dab);
+        let amount = dab.amount(Vec3::NEG_Y * was);
+        let now = out_along(&after, Vec3::NEG_Y);
+        assert!(amount > 1.8 && now.len() == 1 && (now[0] - (was - amount)).abs() < 1e-4, "{now:?}, was {was}");
+        assert!((out_along(&after, Vec3::Y)[0] - out_along(&solid, Vec3::Y)[0]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn on_a_blocks_face_and_its_round_edge_and_on_a_beam_raised_ground_goes_out_along_the_up_there() {
+        // A ball, a block beside it and a beam between them (a world of
+        // planetoids, as it's made): raised on the middle of one of the
+        // block's faces, on the round edge between two of them, and on the
+        // top of the beam, the ground there is that much further out along
+        // the up there; the face across the block, and the underside of
+        // the beam, are where they were.
+        use crate::pull::{Core, Mass};
+        let planetoids = crate::PlanetoidSettings { count: 2, shapes: 1.0, variety: 0.0, bumps: 0.0, trees: 0.0, bridges: true, ..Default::default() };
+        let w = crate::generate(&crate::ProcSettings { kind: crate::Kind::Planetoids, planetoids, ..Default::default() }, 6).unwrap();
+        let masses = w.pull.masses();
+        let block = masses.iter().find(|m| matches!(m.core, Core::Box { half } if half.x > 0.0 && half.z > 0.0)).expect("a block");
+        let beam = masses.iter().find(|m| matches!(m.core, Core::Box { half } if half.x == 0.0 && half.y > 0.0)).expect("a beam");
+        let Core::Box { half } = block.core else { unreachable!() };
+        // (A place on the mass's surface, from its own axes, and the way out
+        // from it there.)
+        let on = |m: &Mass, local: Vec3, out: Vec3| (m.at + m.rot * local, m.rot * out.normalize());
+        let (r, h) = (block.radius, half);
+        let spots = [
+            ("face", on(block, Vec3::new(0.3, 0.2, h.z + r), Vec3::Z), on(block, Vec3::new(0.3, 0.2, -h.z - r), Vec3::NEG_Z)),
+            ("edge", on(block, Vec3::new(h.x + r * FRAC_1_SQRT_2, 0.5, h.z + r * FRAC_1_SQRT_2), Vec3::new(1.0, 0.0, 1.0)), on(block, Vec3::new(-h.x - r * FRAC_1_SQRT_2, 0.5, -h.z - r * FRAC_1_SQRT_2), Vec3::new(-1.0, 0.0, -1.0))),
+            ("beam", on(beam, Vec3::new(beam.radius, 0.5, 0.0), Vec3::X), on(beam, Vec3::new(-beam.radius, 0.5, 0.0), Vec3::NEG_X)),
+        ];
+        // (How far in from 5 m out the ground is, along the up at `p`.)
+        let depth = |tris: &[[Vec3; 3]], (p, up): (Vec3, Vec3)| hits(tris, p + up * 5.0, -up)[0];
+        for (name, at, across) in spots {
+            let dab = Dab::even_on(&w.pull, at.0, 2.5, 1.0);
+            assert!(dab.up().distance(at.1) < 0.02, "{name}: up {}, not {}", dab.up(), at.1);
+            let after = brushed_along(&w.collision, &dab);
+            let (was, now, amount) = (depth(&w.collision, at), depth(&after, at), dab.amount(at.0));
+            assert!(amount > 0.8 && (was - now - amount).abs() < 0.03, "{name}: out from {was} to {now}, by {amount}");
+            assert_eq!(depth(&after, across), depth(&w.collision, across), "{name}: across it");
+        }
     }
 }

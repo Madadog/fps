@@ -738,12 +738,14 @@ impl Physics {
         }
     }
 
-    /// What's over the stretch from `lo` to `hi` across goes up with the
-    /// ground that's rising there: each body by as much as `by` says the
-    /// ground rose where it is (if it did). (Ground that rises does so in
-    /// one go each frame, faster than a body resting on it can be pushed
-    /// out of it: left to that, it would sink in.)
-    pub fn carry(&mut self, lo: Vec2, hi: Vec2, by: impl Fn(Vec3) -> f32) {
+    /// What's over the stretch from `lo` to `hi` across (at any height)
+    /// goes up with the ground that's rising there: each body by as much
+    /// as `by` says the ground rose where it is (if it did), and which way
+    /// (straight up; off the level, the way up was for the ground there).
+    /// (Ground that rises does so in one go each frame, faster than a body
+    /// resting on it can be pushed out of it: left to that, it would sink
+    /// in.)
+    pub fn carry(&mut self, lo: Vec2, hi: Vec2, by: impl Fn(Vec3) -> Vec3) {
         let over = |b: &RigidBody| {
             let p = b.translation();
             b.is_dynamic() && p.x >= lo.x && p.x <= hi.x && p.z >= lo.y && p.z <= hi.y
@@ -752,17 +754,19 @@ impl Physics {
             let Some(b) = self.world.bodies.get_mut(h) else { continue };
             let p = b.translation();
             let up = by(p);
-            if up > 0.0 {
-                b.set_translation(p + Vec3::Y * up, true);
+            if up != Vec3::ZERO {
+                b.set_translation(p + up, true);
             }
         }
     }
 
     /// What's ended up under ground that came up over it in one go (a
-    /// pit filled in again, over the stretch from `lo` to `hi` across) is
-    /// set down on it: `surface` says how high the ground is over a point
-    /// that's under it (none: it isn't).
-    pub fn unbury(&mut self, lo: Vec2, hi: Vec2, mut surface: impl FnMut(Vec3) -> Option<f32>) {
+    /// pit filled in again, over the stretch from `lo` to `hi` across, at
+    /// any height) is set down on it: `surface` says which way's up at a
+    /// point that's under it, and how high the ground's top is over it
+    /// that way (what that is of a point: on the level, its y); none: it
+    /// isn't under it.
+    pub fn unbury(&mut self, lo: Vec2, hi: Vec2, mut surface: impl FnMut(Vec3) -> Option<(Vec3, f32)>) {
         let over = |b: &RigidBody| {
             let p = b.translation();
             b.is_dynamic() && p.x >= lo.x && p.x <= hi.x && p.z >= lo.y && p.z <= hi.y
@@ -770,11 +774,26 @@ impl Physics {
         for h in self.bodies(over) {
             let Some(b) = self.world.bodies.get(h) else { continue };
             let p = b.translation();
-            let Some(top) = surface(p) else { continue };
-            // (As far over it as its lowest point is under its middle.)
-            let low = b.colliders().iter().filter_map(|c| self.world.colliders.get(*c)).map(|c| c.compute_aabb().mins.y).fold(p.y, f32::min);
+            let Some((up, top)) = surface(p) else { continue };
+            // (As far over it as its lowest point is under its middle. Off
+            // the level, that way: the lowest corner of its shapes' own
+            // boxes, turned as they are, where it is now, which may have
+            // been put there since the simulation last moved them with it.)
+            let colliders = b.colliders().iter().filter_map(|c| self.world.colliders.get(*c));
+            let to = if up == Vec3::Y {
+                let low = colliders.map(|c| c.compute_aabb().mins.y).fold(p.y, f32::min);
+                Vec3::new(p.x, top + (p.y - low) + 0.02, p.z)
+            } else {
+                let pose = *b.position();
+                let corners = |c: &Collider| {
+                    let (at, a) = (pose * c.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY), c.shape().compute_local_aabb());
+                    (0..8).map(move |k| at.transform_point(Vec3::new([a.mins.x, a.maxs.x][k & 1], [a.mins.y, a.maxs.y][(k >> 1) & 1], [a.mins.z, a.maxs.z][k >> 2])).dot(up))
+                };
+                let low = colliders.flat_map(corners).fold(p.dot(up), f32::min);
+                p + up * (top - low + 0.02)
+            };
             if let Some(b) = self.world.bodies.get_mut(h) {
-                b.set_translation(Vec3::new(p.x, top + (p.y - low) + 0.02, p.z), true);
+                b.set_translation(to, true);
                 b.set_linvel(Vec3::ZERO, true);
             }
         }

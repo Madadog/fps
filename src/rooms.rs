@@ -38,6 +38,10 @@
 //! ones' in the collision world (and the simulation's world is made again
 //! about it: `edit`), its lamps the old ones', and the ways about it are
 //! laid again and joined to the streets. Z takes a change back.
+//!
+//! A building is laid out on the level, in the world's own axes, and the
+//! tools aren't used where down isn't the same way everywhere (a world of
+//! planetoids: [`OFF_LEVEL`] is what they say there).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -53,6 +57,11 @@ use crate::procedural::mesh::{Walls, srgb};
 use crate::procedural::{self, Mat};
 use crate::spawn::{REACH, SpawnSettings, Spawnable, Undo};
 use crate::{CurrentWorld, GameState, Level, MainCamera, MazeAssets, MazeEntity};
+
+/// What the room tools say on a world where down isn't the same way
+/// everywhere (a world of planetoids): buildings of rooms aren't put up
+/// there.
+pub const OFF_LEVEL: &str = "Rooms are built only where down is the same way everywhere";
 
 /// What the collision world's triangles of building number `k` are tagged:
 /// this and `k`. (Pieces put up are tagged from one up: `edit`. And so
@@ -254,6 +263,12 @@ fn building_of(world: &CollisionWorld, standing: &Standing, tri: u32) -> Option<
 /// doorway or a window, to where the sight now meets its wall, along and
 /// up.
 fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: &[Building], s: &SpawnSettings, sight: (Vec3, Vec3), to: Option<(Vec3, Vec3)>) -> Result<Deed, &'static str> {
+    // (A building's laid out on the level: its floors flat, its walls
+    // upright, all in the world's own axes. Where down isn't the same way
+    // everywhere, there's none, and none's begun.)
+    if !world.pull.level() {
+        return Err(OFF_LEVEL);
+    }
     let (eye, dir) = sight;
     // (Let go where it went down: a click, not a drag to nowhere.)
     let to = to.filter(|(from, way)| from.distance(eye) > 0.02 || way.angle_between(dir) > 0.004);
@@ -802,9 +817,15 @@ mod tests {
     }
 
     fn site() -> Site {
-        let mut made = procedural::generate(&ProcSettings { kind: Kind::City, ..default() }, 4).expect("a city");
+        site_of(&ProcSettings { kind: Kind::City, ..default() })
+    }
+
+    /// Any world to work on, likewise.
+    fn site_of(settings: &ProcSettings) -> Site {
+        let mut made = procedural::generate(settings, 4).expect("a world");
         let mut w = World::new();
         let mut collision = CollisionWorld::with_panes(std::mem::take(&mut made.collision), std::mem::take(&mut made.panes), made.cell);
+        collision.pull = made.pull.clone();
         w.insert_resource(GameState { menu_open: false, ..default() });
         w.insert_resource(SpawnSettings::default());
         w.insert_resource(Edits::default());
@@ -898,6 +919,20 @@ mod tests {
                 }
             }
             panic!("no wall to work on");
+        }
+    }
+
+    #[test]
+    fn on_a_world_where_down_changes_no_room_is_begun() {
+        // A planetoid's open ground: a room isn't put up on it, and the
+        // menu says why; nothing's built, and nothing's to take back.
+        let planetoids = procedural::PlanetoidSettings { count: 1, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, size: 16.0, ..default() };
+        let mut site = site_of(&ProcSettings { kind: Kind::Planetoids, planetoids, vehicles: false, ..default() });
+        for (eye, at) in [(Vec3::new(0.0, 18.0, 0.0), Vec3::new(0.0, 16.0, -3.0)), (Vec3::new(18.0, 0.0, 0.0), Vec3::new(16.0, 0.0, 3.0))] {
+            for tool in [Fit::Room, Fit::Wall, Fit::Doorway] {
+                assert_eq!(site.aim(eye, at, tool).as_deref(), Some(OFF_LEVEL), "{tool:?}");
+            }
+            assert!(site.world().buildings.is_empty() && site.w.resource::<Standing>().0.is_empty() && site.w.resource::<SpawnSettings>().history.is_empty());
         }
     }
 

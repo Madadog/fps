@@ -1705,7 +1705,7 @@ fn shoot(
                     let mat = rest.iter().find_map(|w| MATS.into_iter().find(|m| mat_name(*m).eq_ignore_ascii_case(w))).unwrap_or(spawn.mat);
                     let yaw = player.yaw + if rest.contains(&"side") { std::f32::consts::FRAC_PI_2 } else { 0.0 };
                     pos.y = ground(&mut world, pos).unwrap_or(feet) + spawn.lift;
-                    let plan = Plan { kind: piece, mat, size: spawn.span, thick: spawn.thick, base: pos, yaw };
+                    let plan = Plan { kind: piece, mat, size: spawn.span, thick: spawn.thick, base: pos, yaw, tilt: Quat::IDENTITY };
                     let e = crate::edit::put_up(&mut edits, plan, &mut world, assets, &mut commands, &mut meshes);
                     name(&mut shot, e);
                     continue;

@@ -8,7 +8,10 @@
 //! open space, and closed (no edge without its neighbour), so the physics
 //! can smooth over its seams. Stairs are drawn as steps and solid as the
 //! slope through the middles of their treads, as the worlds' own stairs
-//! are: what walks goes up them as up a ramp.
+//! are: what walks goes up them as up a ramp. Where up isn't straight up
+//! (on a planetoid: [`crate::pull`]), the upright it stands along is the
+//! one where it's put ([`Plan::tilt`]): it's built as on the level and
+//! turned there.
 
 use std::f32::consts::PI;
 
@@ -134,6 +137,10 @@ pub struct Plan {
     /// The middle of its underside, and how it's turned about the upright.
     pub base: Vec3,
     pub yaw: f32,
+    /// Which way the upright is, as the axes of something standing there
+    /// lie in the world ([`crate::pull::Frame`]: its y up, its yaw about
+    /// that): none, on the level.
+    pub tilt: Quat,
 }
 
 /// A piece built: its meshes, by what they're drawn with, and what's solid
@@ -159,11 +166,20 @@ impl Plan {
 
     /// The middle of the box it fills, and how it's turned.
     pub fn middle(&self) -> Vec3 {
-        self.base + Vec3::Y * self.half().y
+        self.base + self.up() * self.half().y
     }
 
     pub fn rot(&self) -> Quat {
-        Quat::from_rotation_y(self.yaw)
+        if self.level() { Quat::from_rotation_y(self.yaw) } else { self.tilt * Quat::from_rotation_y(self.yaw) }
+    }
+
+    /// Which way's up for it; and whether that's straight up.
+    pub fn up(&self) -> Vec3 {
+        if self.level() { Vec3::Y } else { self.tilt * Vec3::Y }
+    }
+
+    pub fn level(&self) -> bool {
+        self.tilt == Quat::IDENTITY
     }
 
     /// How many steps the stairs have.
@@ -171,8 +187,30 @@ impl Plan {
         ((self.half().y * 2.0 / RISE).round() as usize).clamp(1, STEPS)
     }
 
-    /// Built where it goes.
+    /// Built where it goes: as on the level, and turned to stand along its
+    /// upright there.
     pub fn build(&self) -> Built {
+        if self.level() {
+            return self.build_level();
+        }
+        let mut built = Plan { tilt: Quat::IDENTITY, ..*self }.build_level();
+        let at = |p: Vec3| self.base + self.tilt * (p - self.base);
+        for (_, buf) in &mut built.meshes {
+            for p in &mut buf.positions {
+                *p = at(Vec3::from_array(*p)).to_array();
+            }
+            for n in &mut buf.normals {
+                *n = (self.tilt * Vec3::from_array(*n)).to_array();
+            }
+        }
+        for t in &mut built.collision {
+            *t = t.map(at);
+        }
+        built
+    }
+
+    /// Built where it goes, standing straight up.
+    fn build_level(&self) -> Built {
         let mut b = Builder::default();
         let (mat, color, h) = (self.mat, tint(self.mat), self.half());
         let rot = self.rot();
@@ -319,7 +357,32 @@ mod tests {
     use std::collections::HashMap;
 
     fn plan(kind: Addition, size: Vec3, thick: f32, yaw: f32) -> Plan {
-        Plan { kind, mat: Mat::Stone, size, thick, base: Vec3::new(3.0, 1.5, -2.0), yaw }
+        Plan { kind, mat: Mat::Stone, size, thick, base: Vec3::new(3.0, 1.5, -2.0), yaw, tilt: Quat::IDENTITY }
+    }
+
+    #[test]
+    fn a_piece_put_up_where_up_is_another_way_stands_along_it() {
+        // On the side of a planetoid, under it, on a slant: each piece is
+        // just as it would be on the level, turned about the middle of its
+        // underside to stand along the upright there; its box too.
+        let ups = [Vec3::X, Vec3::NEG_Y, Vec3::new(0.3, -0.5, 0.8).normalize()];
+        for kind in Addition::ALL {
+            for up in ups {
+                let level = plan(kind, Vec3::new(3.0, 2.5, 4.0), 0.4, 0.6);
+                let tilt = Quat::from_rotation_arc(Vec3::Y, up);
+                let tilted = Plan { tilt, ..level };
+                let (a, b) = (level.build(), tilted.build());
+                let back: Vec<[Vec3; 3]> = b.collision.iter().map(|t| t.map(|p| level.base + tilt.inverse() * (p - level.base))).collect();
+                let key = |t: &[Vec3; 3]| t.map(|v| (v * 1.0e3).round().as_ivec3().to_array());
+                assert_eq!(back.iter().map(key).collect::<Vec<_>>(), a.collision.iter().map(key).collect::<Vec<_>>(), "{kind:?} up {up}");
+                assert!(tilted.middle().distance(level.base + up * level.half().y) < 1e-5 && (tilted.rot() * Vec3::Y).distance(up) < 1e-5, "{kind:?}");
+                assert!(!tilted.level() && level.level() && tilted.up().distance(up) < 1e-6);
+                // (Drawn the same, its corners facing as they're turned.)
+                for ((_, m), (_, n)) in a.meshes.iter().zip(&b.meshes) {
+                    assert!(m.normals.iter().zip(&n.normals).all(|(u, v)| (tilt * Vec3::from_array(*u)).distance(Vec3::from_array(*v)) < 1e-5));
+                }
+            }
+        }
     }
 
     /// The volume a closed surface of triangles wound outwards holds.

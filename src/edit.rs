@@ -51,6 +51,19 @@
 //! down on top of it. Glass by a cut breaks. Z takes back a piece put up
 //! or taken down, and a stroke of a brush or a cut, as it does anything
 //! spawned.
+//!
+//! Where down isn't the same way everywhere (a world of planetoids:
+//! [`crate::procedural::pull`]), the brushes work in axes of their own,
+//! upright where they touch the ground (the top of [`reshape`] says how):
+//! Raise pushes the ground out along the up there, out of a ball, in from
+//! the inside of a hollow one, and what stands on it goes with it that
+//! way, and what's under it comes up through it that way; Flatten brings
+//! the ground to the height over the planetoid that it had where its
+//! stroke began (round a ball, as round as the ball is: level, to whoever
+//! walks on it), and Smooth wears down bumps on the planetoid's shape, not
+//! the shape itself. A piece is put up standing along the upright where
+//! it's put, square to the view about it. Buildings of rooms aren't put up
+//! there at all ([`crate::rooms`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -65,6 +78,7 @@ use crate::physics;
 use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::possess::Possession;
 use crate::procedural::additions::{Addition, Plan};
+use crate::procedural::pull::{Field, Frame};
 use crate::procedural::reshape::{self, Cut, Dab, Grid, TILE};
 use crate::props::Props;
 use crate::spawn::{Brush, REACH, SpawnSettings, Spawnable, Spawned, Undo};
@@ -130,9 +144,10 @@ struct Piece {
 
 /// A stroke of a brush (or a cut), and what it changed as it was before:
 /// the drawn squares, the solid triangles (and which it put in), likewise
-/// what's drawn over the ground ([`crate::effects::Decals`]), the ways'
-/// heights. For a brush that levels, the height it levels to. And the
-/// stretch across it changed anything in.
+/// what's drawn over the ground ([`crate::effects::Decals`]), where the
+/// ways' places were. For a brush that levels, the height it levels to
+/// (off the level, the height over the nearest surface). And the stretch
+/// across it changed anything in.
 #[derive(Default)]
 struct Stroke {
     id: u32,
@@ -143,8 +158,8 @@ struct Stroke {
     added: Vec<u32>,
     decals: HashMap<u32, [Vec3; 3]>,
     decals_added: Vec<u32>,
-    nodes: HashMap<u32, f32>,
-    vias: HashMap<(u32, u32), f32>,
+    nodes: HashMap<u32, Vec3>,
+    vias: HashMap<(u32, u32), Vec3>,
 }
 
 impl Stroke {
@@ -288,23 +303,32 @@ struct Draw<'a, 'w, 's, 'qw, 'qs> {
 /// fence or an arch: from there to there, whichever way that is.)
 pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world: &mut CollisionWorld, player: &Player) -> Result<Plan, &'static str> {
     let (point, normal) = crate::spawn::aim_along(world, from.unwrap_or(player.sight()));
+    // (Upright where it's put: off the level, along the field's up there,
+    // and square to the view about that; on the grid of a frame standing
+    // there.)
+    let frame = world.pull.frame(point);
+    let level = frame.level();
+    let up = if level { Vec3::Y } else { frame.up() };
+    let flat = |v: Vec3| if level { v } else { frame.local(v) };
     // How far it's been dragged, over the level through there.
     let drawn = from.and_then(|_| {
         let (eye, dir) = player.sight();
-        let reach = (point.y - eye.y) / dir.y;
+        let reach = if level { (point.y - eye.y) / dir.y } else { frame.rise(point - eye) / frame.rise(dir) };
         (reach.is_finite() && reach > 0.0 && reach < 4.0 * crate::spawn::REACH).then(|| eye + dir * reach - point)
     });
     // (A wall, a fence or an arch runs from where it began to where it's
     // dragged to, whichever way that is.)
-    let run = drawn.filter(|off| matches!(kind, Addition::Wall | Addition::Fence | Addition::Arch) && off.xz().length() >= DRAGGED);
+    let run = drawn.map(flat).filter(|off| matches!(kind, Addition::Wall | Addition::Fence | Addition::Arch) && off.xz().length() >= DRAGGED);
     let turned = match (run, from) {
         (Some(off), _) => (-off.z).atan2(off.x),
-        (None, Some((_, dir))) => (-dir.x).atan2(-dir.z),
-        (None, None) => player.yaw,
+        (None, Some((_, dir))) if level => (-dir.x).atan2(-dir.z),
+        (None, Some((_, dir))) => frame.yaw(dir),
+        (None, None) if level && player.frame.level() => player.yaw,
+        (None, None) => frame.yaw(player.frame.facing(player.yaw)),
     };
     let yaw = if s.snap { (turned / TURN).round() * TURN } else { turned };
     let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
-    let mut plan = Plan { kind, mat: s.mat, size: s.span, thick: s.thick, base: Vec3::ZERO, yaw };
+    let mut plan = Plan { kind, mat: s.mat, size: s.span, thick: s.thick, base: Vec3::ZERO, yaw, tilt: frame.0 };
     // Across, and away.
     let (across, away) = (plan.rot() * Vec3::X, plan.rot() * Vec3::NEG_Z);
     let far = |way: Vec3| drawn.map(|off| off.dot(way)).filter(|d| d.abs() >= DRAGGED).map(|d| step(d).abs().max(0.25).copysign(d));
@@ -312,19 +336,26 @@ pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world
     (plan.size.x, plan.size.z) = (wide.map_or(plan.size.x, f32::abs), long.map_or(plan.size.z, f32::abs));
     let (half, rot) = (plan.half(), plan.rot());
     let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
-    let mut middle = point + normal * reach + Vec3::Y * s.lift;
+    let mut middle = point + normal * reach + up * s.lift;
+    // (On the grid: across, in the frame's own axes.)
+    let squared = |p: Vec3, high: Vec3| {
+        let (l, h) = (flat(p), flat(high));
+        let on = Vec3::new(step(l.x), h.y, step(l.z));
+        if level { on } else { frame.out(on) }
+    };
     if wide.is_some() || long.is_some() {
         // (A corner of it where it began, on the grid; what of it wasn't
         // dragged, about there.)
-        let corner = Vec3::new(step(point.x), middle.y, step(point.z));
+        let corner = squared(point, middle);
         middle = corner + across * (wide.unwrap_or(0.0) * 0.5) + away * (long.unwrap_or(0.0) * 0.5);
     } else if s.snap {
-        (middle.x, middle.z) = (step(middle.x), step(middle.z));
+        middle = squared(middle, middle);
     }
-    plan.base = middle - Vec3::Y * half.y;
+    plan.base = middle - up * half.y;
     let obb = Obb { pos: middle, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
+    let body = if player.frame.level() { Vec3::Y } else { player.up() };
     let (p0, p1) = match player.mode {
-        MoveMode::Walk => (player.pos - Vec3::Y * HALF, player.pos + Vec3::Y * HALF),
+        MoveMode::Walk => (player.pos - body * HALF, player.pos + body * HALF),
         _ => (player.pos, player.pos),
     };
     let (ps, pb) = closest_segment_box(p0, p1, &obb);
@@ -371,16 +402,51 @@ fn pointed(world: &mut CollisionWorld, player: &Player) -> Option<(Vec3, u32)> {
 /// one that raises or lowers, once its stroke's begun (at the height
 /// `level`), where the crosshair is on the level the stroke began at. (On
 /// the ground itself, the brush would creep towards the eye as a hill grew
-/// under it, and away as a pit sank.)
+/// under it, and away as a pit sank.) Off the level, a stroke's level is
+/// how high it began over the nearest surface ([`level_of`]): where the
+/// crosshair's that high, round a ball as round as it is.
 fn brushed(brush: Brush, level: Option<f32>, world: &mut CollisionWorld, player: &Player) -> Option<Vec3> {
     let on_ground = pointed(world, player).map(|(point, _)| point);
     let Some(level) = level.filter(|_| matches!(brush, Brush::Raise | Brush::Lower)) else { return on_ground };
     let (eye, dir) = player.sight();
+    if !world.pull.level() {
+        return on_height(&world.pull, eye, dir, level);
+    }
     let t = (level - eye.y) / dir.y;
     if dir.y.abs() < 1e-4 || !(0.0..=REACH).contains(&t) {
         return None;
     }
     Some(eye + dir * t)
+}
+
+/// The height a stroke at `p` is at work about: its y; off the level, how
+/// high it is over the nearest surface (what the ground's brought to, a
+/// stroke of Flatten).
+fn level_of(field: &Field, p: Vec3) -> f32 {
+    if field.level() { p.y } else { field.height(p) }
+}
+
+/// The first point along the sight from `eye` along `dir`, within reach,
+/// that `field` has `height` over the nearest surface: where it goes from
+/// over that to under it, or from under to over.
+fn on_height(field: &Field, eye: Vec3, dir: Vec3, height: f32) -> Option<Vec3> {
+    const STEP: f32 = 0.5;
+    let off = |t: f32| field.height(eye + dir * t) - height;
+    let (mut lo, mut was) = (0.0, off(0.0));
+    for k in 1..=(REACH / STEP) as i32 {
+        let t = k as f32 * STEP;
+        let now = off(t);
+        if now.signum() != was.signum() {
+            let mut hi = t;
+            for _ in 0..12 {
+                let mid = (lo + hi) * 0.5;
+                if off(mid).signum() == was.signum() { lo = mid } else { hi = mid }
+            }
+            return Some(eye + dir * ((lo + hi) * 0.5));
+        }
+        (lo, was) = (t, now);
+    }
+    None
 }
 
 /// A stretch across (none yet, or from somewhere to somewhere), reaching
@@ -571,7 +637,8 @@ fn spot(p: Vec2) -> [i32; 2] {
 /// solid alike; the ways through it moved with the ground. Whether
 /// anything moved.
 fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mut CollisionWorld, current: &mut CurrentWorld, draw: &mut Draw) -> bool {
-    let over = (dab.centre - Vec2::splat(dab.radius), dab.centre + Vec2::splat(dab.radius));
+    // (Off the level, as far across as its column reaches.)
+    let over = if dab.bent() { dab.span() } else { (dab.centre - Vec2::splat(dab.radius), dab.centre + Vec2::splat(dab.radius)) };
     take_out(edits, draw, over);
     // First everything's cut, as it lies: what's drawn, then what's solid.
     // (What a touch before this one cut is left as it is, and quickly:
@@ -582,8 +649,7 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
         let cut = reshape::refine(&mut tile.buf, dab) | reshape::dice_mesh(&mut tile.buf, dab);
         drawn.push((*key, was, cut));
     }
-    const FAR: f32 = 1.0e7;
-    let (lo, hi) = (Vec3::new(over.0.x, -FAR, over.0.y), Vec3::new(over.1.x, FAR, over.1.y));
+    let (lo, hi) = dab.reach();
     // (Each solid triangle's pieces, one after another in one list; and
     // the same of what's drawn over the ground.)
     let mut coarse = Vec::new();
@@ -608,6 +674,10 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     // over another, so they move together; but where the ground steps
     // (a wall's top and its foot, one over the other), each of them by
     // how high it is itself, so the step closes up.
+    // (Across, and up, in the brush's own axes: off the level, its up the
+    // field's where it is.)
+    let (axes, up) = (dab.axes(), dab.up());
+    let upward = |v: Vec3| if dab.bent() { v.dot(up) } else { v.y };
     let mut heights: HashMap<[i32; 2], Option<Standing>> = HashMap::new();
     if dab.levels() {
         let reach = dab.radius * dab.radius;
@@ -617,33 +687,36 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
         // corner there, one that faces neither up nor down: the ground
         // may step there.)
         let facing = |n: f32| if n > FACING { 1 } else if n < -FACING { -1 } else { 0 };
-        let drawn = drawn.iter().flat_map(|(key, ..)| tiles[key].buf.positions.iter().zip(&tiles[key].buf.normals).map(|(p, n)| (Vec3::from_array(*p), facing(n[1]))));
-        let faces = |t: [Vec3; 3]| facing((t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero().y);
+        let drawn = drawn.iter().flat_map(|(key, ..)| tiles[key].buf.positions.iter().zip(&tiles[key].buf.normals).map(|(p, n)| (Vec3::from_array(*p), facing(upward(Vec3::from_array(*n))))));
+        let faces = |t: [Vec3; 3]| facing(upward((t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero()));
         let solid = solid.iter().flat_map(|(i, parts)| pieces[parts.clone()].iter().flatten().map(|p| (*p, faces(world.tri(*i)))));
         let laid = laid.iter().flat_map(|(i, parts)| laid_pieces[parts.clone()].iter().flatten().map(|p| (*p, faces(draw.decals.tri(*i)))));
         let mut spots: HashMap<[i32; 2], (Vec2, Vec<f32>, bool)> = HashMap::new();
-        for (p, faces) in drawn.chain(solid).chain(laid).filter(|(p, _)| p.xz().distance_squared(dab.centre) < reach) {
-            let at = spots.entry(spot(p.xz())).or_insert((p.xz(), Vec::new(), false));
-            if faces > 0 && !at.1.contains(&p.y) {
-                at.1.push(p.y);
+        // (Off the level, only what's in its column: not the far side of a
+        // ball, under the brush's middle across as it is.)
+        for (p, faces) in drawn.chain(solid).chain(laid).filter(|(p, _)| dab.across(*p).distance_squared(dab.centre) < reach && dab.reaches(*p)) {
+            let (across, high) = (dab.across(p), dab.height(p));
+            let at = spots.entry(spot(across)).or_insert((across, Vec::new(), false));
+            if faces > 0 && !at.1.contains(&high) {
+                at.1.push(high);
             }
             at.2 |= faces == 0;
         }
         for (key, (p, facing_up, walled)) in spots {
-            heights.insert(key, standing(world, p, dab.ground_about(p).unwrap_or(level), dab.radius, facing_up, walled));
+            heights.insert(key, standing(world, axes, p, dab.ground_about(p).unwrap_or(level), dab.radius, facing_up, walled));
         }
     }
     // (What's solid, each corner as it stands; what's drawn, by what's
     // solid there, where it's on it.)
-    let ground = |p: Vec3, on: bool| heights.get(&spot(p.xz())).copied().flatten().map(|ground| ground.under(p.y, on));
-    let by = |p: Vec3| dab.by(p.xz(), || ground(p, true));
-    let by_solid = |p: Vec3| dab.by(p.xz(), || ground(p, false));
+    let ground = |p: Vec3, on: bool| heights.get(&spot(dab.across(p))).copied().flatten().map(|ground| ground.under(dab.height(p), on));
+    let by = |p: Vec3| dab.by(p, || ground(p, true));
+    let by_solid = |p: Vec3| dab.by(p, || ground(p, false));
     // Then moved: what's drawn (and faced as it now slopes), and what's
     // solid.
     let (mut bufs, mut moved) = (Vec::new(), Vec::new());
     for (key, was, cut) in drawn {
         let Some(tile) = edits.tiles.get_mut(&key) else { continue };
-        let lifted = reshape::lift(&mut tile.buf, by);
+        let lifted = reshape::lift_along(&mut tile.buf, up, by);
         if cut || !lifted.is_empty() {
             tile.dirty = true;
             if let Some(was) = was {
@@ -660,16 +733,16 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     let (mut bufs, lifted): (Vec<&mut MeshBuf>, Vec<Vec<u32>>) = bufs.into_iter().unzip();
     reshape::reface(&mut bufs, &lifted);
     redraw(edits, draw);
-    let (mut any, mut reach) = (false, (f32::MAX, f32::MIN));
+    let (mut any, mut reach) = (false, (Vec3::MAX, Vec3::MIN));
     for (i, parts) in solid {
         let parts = &mut pieces[parts];
         let mut changed = parts.len() > 1;
         for t in parts.iter_mut() {
-            changed |= reshape::lift_triangle(t, by_solid);
+            changed |= reshape::lift_triangle_along(t, up, by_solid);
         }
         if changed {
             for p in parts.iter().flatten() {
-                reach = (reach.0.min(p.y), reach.1.max(p.y));
+                reach = (reach.0.min(*p), reach.1.max(*p));
             }
             resolid(edits, stroke, world, i, parts);
             any = true;
@@ -679,7 +752,7 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
         let parts = &mut laid_pieces[parts];
         let mut changed = parts.len() > 1;
         for t in parts.iter_mut() {
-            changed |= reshape::lift_triangle(t, by);
+            changed |= reshape::lift_triangle_along(t, up, by);
         }
         if changed {
             redecal(stroke, draw.decals, i, parts);
@@ -697,12 +770,17 @@ fn dab(edits: &mut Edits, stroke: &mut Stroke, dab: &Dab, level: f32, world: &mu
     any
 }
 
-/// The ways through a brush moved up and down with the ground under it,
-/// and the world's reach up and down kept to what's in it (from `reach.0`
-/// to `reach.1` at least).
-fn rise(current: &mut CurrentWorld, stroke: &mut Stroke, dab: &Dab, reach: (f32, f32)) {
+/// The ways through a brush moved up and down with the ground under it
+/// (off the level, along the brush's up), and the world's reach kept to
+/// what's in it (from `reach.0` to `reach.1` at least: on the level, up
+/// and down).
+fn rise(current: &mut CurrentWorld, stroke: &mut Stroke, dab: &Dab, reach: (Vec3, Vec3)) {
     let Level::Procedural(w) = &mut current.level else { return };
-    (w.min.y, w.max.y) = (w.min.y.min(reach.0), w.max.y.max(reach.1));
+    if dab.bent() {
+        (w.min, w.max) = (w.min.min(reach.0), w.max.max(reach.1));
+    } else {
+        (w.min.y, w.max.y) = (w.min.y.min(reach.0.y), w.max.y.max(reach.1.y));
+    }
     // (A floor that moves carries its own.)
     if w.floor.is_some() {
         return;
@@ -714,18 +792,18 @@ fn rise(current: &mut CurrentWorld, stroke: &mut Stroke, dab: &Dab, reach: (f32,
     // (Not those in buildings: a building stays where it stands.)
     let indoor = &w.nav.indoor;
     for (k, p) in w.nav.nodes.iter_mut().enumerate().filter(|(k, p)| under(p) && !indoor[*k]) {
-        let by = dab.at(p.xz());
-        if by != 0.0 {
-            stroke.nodes.entry(k as u32).or_insert(p.y);
-            p.y += by;
+        let by = dab.shift(*p);
+        if by != Vec3::ZERO {
+            stroke.nodes.entry(k as u32).or_insert(*p);
+            *p += by;
         }
     }
     for (e, edge) in w.nav.edges.iter_mut().enumerate() {
         for (k, p) in edge.via.iter_mut().enumerate().filter(|(_, p)| under(p)) {
-            let by = dab.at(p.xz());
-            if by != 0.0 {
-                stroke.vias.entry((e as u32, k as u32)).or_insert(p.y);
-                p.y += by;
+            let by = dab.shift(*p);
+            if by != Vec3::ZERO {
+                stroke.vias.entry((e as u32, k as u32)).or_insert(*p);
+                *p += by;
             }
         }
     }
@@ -813,11 +891,11 @@ fn unstroke(edits: &mut Edits, stroke: Stroke, world: &mut CollisionWorld, curre
         }
     }
     if let Level::Procedural(w) = &mut current.level {
-        for (k, y) in stroke.nodes {
-            w.nav.nodes[k as usize].y = y;
+        for (k, p) in stroke.nodes {
+            w.nav.nodes[k as usize] = p;
         }
-        for ((e, k), y) in stroke.vias {
-            w.nav.edges[e as usize].via[k as usize].y = y;
+        for ((e, k), p) in stroke.vias {
+            w.nav.edges[e as usize].via[k as usize] = p;
         }
     }
     if let Some((lo, hi)) = stroke.span {
@@ -825,36 +903,49 @@ fn unstroke(edits: &mut Edits, stroke: Stroke, world: &mut CollisionWorld, curre
     }
 }
 
-/// How high the ground is over `p`, if `p` is under it: the first of the
-/// world's surfaces straight up from it is one seen from behind (the top
-/// of whatever it's in), no further up than [`BURIED`]. Where floors have
+/// How high the ground is over `p` (along `up`: what that is of a point,
+/// on the level its y), if `p` is under it: the first of the world's
+/// surfaces straight up from it is one seen from behind (the top of
+/// whatever it's in), no further up than [`BURIED`]. Where floors have
 /// their undersides back to back with them (`two_faced`: nothing's under
 /// such a floor), an underside with nothing below `p` is the floor's.
-fn buried(world: &mut CollisionWorld, p: Vec3, two_faced: bool) -> Option<f32> {
-    let (t, n) = world.raycast_static(p, p + Vec3::Y * BURIED)?;
-    let under = n.y > 0.2 || (two_faced && world.raycast_static(p, p - Vec3::Y * BURIED).is_none());
-    under.then_some(p.y + BURIED * t)
+fn buried(world: &mut CollisionWorld, p: Vec3, up: Vec3, two_faced: bool) -> Option<f32> {
+    let (t, n) = world.raycast_static(p, p + up * BURIED)?;
+    let under = along(n, up) > 0.2 || (two_faced && world.raycast_static(p, p - up * BURIED).is_none());
+    under.then_some(along(p, up) + BURIED * t)
+}
+
+/// How much of `v` is along `up` (on the level, its y).
+fn along(v: Vec3, up: Vec3) -> f32 {
+    if up == Vec3::Y { v.y } else { v.dot(up) }
 }
 
 /// What's under ground that's come up over it is looked for no deeper
 /// than this (m).
 const BURIED: f32 = 80.0;
 
+/// The point `y` up from `p` across a brush's `axes` (on the level, the
+/// world's: `p`'s x and z, `y` its y).
+fn column(axes: Frame, p: Vec2, y: f32) -> Vec3 {
+    if axes.level() { Vec3::new(p.x, y, p.y) } else { axes.out(Vec3::new(p.x, y, p.y)) }
+}
+
 /// How high the ground a brush `radius` wide is at work on is at `p`
-/// (across), the brush about the height `level`: of the world's surfaces
-/// that face up there (a floor, the land: not a ceiling, nor the underside
-/// of anything), the nearest in height to the brush's level, looking up and
-/// down from a little over it. None: there's none, as far as the brush
-/// looks. (Looked for a hair off `p`, [`ASIDE`]: `p` is as often as not a
-/// corner of the ground, and straight down onto a corner, between the
-/// triangles that meet there, can find none of them.)
-fn ground_at(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Option<f32> {
-    ground_by(world, p + ASIDE, level, radius)
+/// (across its `axes`, and up them), the brush about the height `level`:
+/// of the world's surfaces that face up there (a floor, the land: not a
+/// ceiling, nor the underside of anything), the nearest in height to the
+/// brush's level, looking up and down from a little over it. None: there's
+/// none, as far as the brush looks. (Looked for a hair off `p`, [`ASIDE`]:
+/// `p` is as often as not a corner of the ground, and straight down onto
+/// a corner, between the triangles that meet there, can find none of
+/// them.)
+fn ground_at(world: &mut CollisionWorld, axes: Frame, p: Vec2, level: f32, radius: f32) -> Option<f32> {
+    ground_by(world, axes, p + ASIDE, level, radius)
 }
 
 /// As [`ground_at`], right at `p`.
-fn ground_by(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Option<f32> {
-    let reach = reach(radius);
+fn ground_by(world: &mut CollisionWorld, axes: Frame, p: Vec2, level: f32, radius: f32) -> Option<f32> {
+    let (reach, up) = (reach(radius), axes.up());
     let mut facing_up = |way: f32| {
         let (mut y, end) = (level + OVER, level + OVER + way * reach);
         // (Past whatever faces down on the way: a few of them, at most.)
@@ -862,9 +953,9 @@ fn ground_by(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Op
             if (end - y) * way < 1e-3 {
                 break;
             }
-            let (t, n) = world.raycast_static(Vec3::new(p.x, y, p.y), Vec3::new(p.x, end, p.y))?;
+            let (t, n) = world.raycast_static(column(axes, p, y), column(axes, p, end))?;
             let hit = y + (end - y) * t;
-            if n.y > FACING {
+            if along(n, up) > FACING {
                 return Some(hit);
             }
             y = hit + way * 1e-3;
@@ -881,9 +972,10 @@ fn ground_by(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32) -> Op
 const OVER: f32 = 0.75;
 
 /// How far up and down from its level a brush `radius` wide looks for
-/// the ground, and for what stands on it (m).
+/// the ground, and for what stands on it (m): as far as its column
+/// reaches up, off the level.
 fn reach(radius: f32) -> f32 {
-    2.0 * radius + 2.0
+    reshape::above(radius)
 }
 
 /// A surface that faces up at least this much (of its length, the way it
@@ -906,7 +998,7 @@ const STEP: f32 = 0.01;
 /// right over the lower of them ([`BACKED`]): a floor's own underside,
 /// which a brush leaves over it here and there, where the two aren't cut
 /// alike (and by a wall the underside goes on under it, with its top).
-fn joined(world: &mut CollisionWorld, p: Vec2, a: f32, b: f32) -> bool {
+fn joined(world: &mut CollisionWorld, axes: Frame, p: Vec2, a: f32, b: f32) -> bool {
     let (low, high) = (a.min(b) + BACKED, a.max(b) - 1e-3);
     [ASIDE, -ASIDE].into_iter().all(|aside| {
         let (p, mut y) = (p + aside, low);
@@ -914,8 +1006,8 @@ fn joined(world: &mut CollisionWorld, p: Vec2, a: f32, b: f32) -> bool {
             if high - y < 1e-3 {
                 break;
             }
-            let Some((t, n)) = world.raycast_static(Vec3::new(p.x, y, p.y), Vec3::new(p.x, high, p.y)) else { break };
-            if n.y < -FACING {
+            let Some((t, n)) = world.raycast_static(column(axes, p, y), column(axes, p, high)) else { break };
+            if along(n, axes.up()) < -FACING {
                 return false;
             }
             y += (high - y) * t + 1e-3;
@@ -960,16 +1052,16 @@ impl Standing {
     }
 }
 
-/// Where the ground is at `p` for a brush `radius` wide, about the height
-/// `level` there. `facing_up`: how high each of the corners there of what
-/// faces up is. Those are ground themselves, whatever's found looking
-/// down by `p` (at a wall's edge, its top or the floor at its foot, one or
-/// the other); unless they're another floor's, over or under this one,
-/// or further up or down than the brush looks. `walled`: a wall's face
-/// has a corner there, and the ground's looked for on every side of `p`:
-/// the top of the wall has none there, as often as not, nor has the
-/// floor. None: no ground there.
-fn standing(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32, mut facing_up: Vec<f32>, walled: bool) -> Option<Standing> {
+/// Where the ground is at `p` (across the brush's `axes`) for a brush
+/// `radius` wide, about the height `level` there. `facing_up`: how high
+/// each of the corners there of what faces up is. Those are ground
+/// themselves, whatever's found looking down by `p` (at a wall's edge,
+/// its top or the floor at its foot, one or the other); unless they're
+/// another floor's, over or under this one, or further up or down than
+/// the brush looks. `walled`: a wall's face has a corner there, and the
+/// ground's looked for on every side of `p`: the top of the wall has none
+/// there, as often as not, nor has the floor. None: no ground there.
+fn standing(world: &mut CollisionWorld, axes: Frame, p: Vec2, level: f32, radius: f32, mut facing_up: Vec<f32>, walled: bool) -> Option<Standing> {
     facing_up.retain(|y| (y - level).abs() <= reach(radius));
     // (Right at `p`, where what's drawn there is to stay on it. Unless
     // that's none of the ground with corners there, or there's none: `p`
@@ -978,14 +1070,14 @@ fn standing(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32, mut fa
     // them, and something else under them. Then a hair off, if that's
     // any better.)
     let by_a_corner = |found: Option<f32>, corners: &[f32]| found.is_some_and(|found| corners.is_empty() || corners.iter().any(|y| (y - found).abs() < 0.05));
-    let here = ground_by(world, p, level, radius);
-    let found = if by_a_corner(here, &facing_up) { here } else { ground_at(world, p, level, radius).filter(|near| here.is_none() || by_a_corner(Some(*near), &facing_up)).or(here) };
+    let here = ground_by(world, axes, p, level, radius);
+    let found = if by_a_corner(here, &facing_up) { here } else { ground_at(world, axes, p, level, radius).filter(|near| here.is_none() || by_a_corner(Some(*near), &facing_up)).or(here) };
     let stepped = facing_up.iter().any(|y| found.is_some_and(|found| (y - found).abs() > STEP));
     if walled && !stepped {
         // (Eight ways: one at least is over a wall's top from its
         // sharpest corner.)
         let sides = (0..8).map(|k| Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4).rotate(ASIDE));
-        facing_up.extend(sides.filter_map(|aside| ground_by(world, p + aside, level, radius)));
+        facing_up.extend(sides.filter_map(|aside| ground_by(world, axes, p + aside, level, radius)));
     }
     // (From the ground found, or failing that the nearest of the rest to
     // where it should be, outwards. What's as good as there already is
@@ -994,9 +1086,9 @@ fn standing(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32, mut fa
     facing_up.sort_by(|a, b| (a - from).abs().total_cmp(&(b - from).abs()));
     let (mut low, mut high) = (from, from);
     for y in facing_up {
-        if y < low - STEP && joined(world, p, y, low) {
+        if y < low - STEP && joined(world, axes, p, y, low) {
             low = y;
-        } else if y > high + STEP && joined(world, p, high, y) {
+        } else if y > high + STEP && joined(world, axes, p, high, y) {
             high = y;
         } else if y >= low - STEP && y <= high + STEP {
             (low, high) = (low.min(y), high.max(y));
@@ -1006,22 +1098,23 @@ fn standing(world: &mut CollisionWorld, p: Vec2, level: f32, radius: f32, mut fa
 }
 
 /// How high the ground is at each point of the lattice over a brush
-/// ([`Grid::over`]: [`ground_at`] each). Found from the middle of the
-/// brush outwards, each point's looked for about as high as it's been
-/// found next to it (nearest the brush's own height, of those), so a
-/// steep hillside is followed up and down as far as the brush is wide,
-/// and a floor isn't lost for one over or under it.
-fn ground(world: &mut CollisionWorld, at: Vec3, radius: f32) -> Grid {
-    let mut grid = Grid::over(at.xz(), radius);
+/// ([`Grid::over`]: [`ground_at`] each), in its `axes`. Found from the
+/// middle of the brush outwards, each point's looked for about as high as
+/// it's been found next to it (nearest the brush's own height, of those),
+/// so a steep hillside is followed up and down as far as the brush is
+/// wide, and a floor isn't lost for one over or under it.
+fn ground(world: &mut CollisionWorld, axes: Frame, at: Vec3, radius: f32) -> Grid {
+    let (middle, high) = if axes.level() { (at.xz(), at.y) } else { (axes.local(at).xz(), axes.local(at).y) };
+    let mut grid = Grid::over(middle, radius);
     let (n, points) = (grid.n as i32, grid.points().collect::<Vec<Vec2>>());
     let mut order: Vec<usize> = (0..points.len()).collect();
-    order.sort_by(|a, b| points[*a].distance_squared(at.xz()).total_cmp(&points[*b].distance_squared(at.xz())));
+    order.sort_by(|a, b| points[*a].distance_squared(middle).total_cmp(&points[*b].distance_squared(middle)));
     let mut values: Vec<Option<f32>> = vec![None; points.len()];
     for k in order {
         let (i, j) = (k as i32 % n, k as i32 / n);
         let next = (-1..=1).flat_map(|dj| (-1..=1).map(move |di| (i + di, j + dj))).filter(|(i, j)| (0..n).contains(i) && (0..n).contains(j));
-        let known = next.filter_map(|(i, j)| values[(j * n + i) as usize]).min_by(|a, b| (a - at.y).abs().total_cmp(&(b - at.y).abs()));
-        values[k] = ground_at(world, points[k], known.unwrap_or(at.y), radius);
+        let known = next.filter_map(|(i, j)| values[(j * n + i) as usize]).min_by(|a, b| (a - high).abs().total_cmp(&(b - high).abs()));
+        values[k] = ground_at(world, axes, points[k], known.unwrap_or(high), radius);
     }
     grid.values = values;
     grid
@@ -1097,17 +1190,18 @@ pub(crate) fn work(
     let Some((lo, hi)) = edits.risen else { return };
     let over = |p: Vec3| p.x >= lo.x && p.x <= hi.x && p.z >= lo.y && p.z <= hi.y;
     let stand = HALF + RADIUS + 0.02;
-    if player.mode != MoveMode::Noclip && player.seat.is_none() && over(player.pos)
-        && let Some(top) = buried(&mut world, player.pos, edits.two_faced)
-    {
-        player.pos.y = top + stand;
+    // (Off the level, up through the ground along the field's up there.)
+    let stood = |world: &mut CollisionWorld, at: &mut Vec3| {
+        let up = world.pull.up(*at);
+        let Some(top) = buried(world, *at, up, edits.two_faced) else { return };
+        if up == Vec3::Y { at.y = top + stand } else { *at += up * (top + stand - at.dot(up)) }
+    };
+    if player.mode != MoveMode::Noclip && player.seat.is_none() && over(player.pos) {
+        stood(&mut world, &mut player.pos);
     }
     for mut creature in creatures.iter_mut() {
-        let at = creature.brain.body.pos;
-        if over(at)
-            && let Some(top) = buried(&mut world, at, edits.two_faced)
-        {
-            creature.brain.body.pos.y = top + stand;
+        if over(creature.brain.body.pos) {
+            stood(&mut world, &mut creature.brain.body.pos);
         }
     }
 }
@@ -1188,22 +1282,34 @@ fn tools(
     let Some(point) = brushed(brush, edits.stroke.as_ref().map(|s| s.level), world, player) else { return };
     let mut stroke = edits.stroke.take().unwrap_or_else(|| {
         edits.strokes_made += 1;
-        Stroke { id: edits.strokes_made, level: point.y, ..default() }
+        Stroke { id: edits.strokes_made, level: level_of(&world.pull, point), ..default() }
     });
     let (radius, dt) = (settings.brush.max(0.2), time.delta_secs().min(0.05));
     let (rate, share) = (settings.strength.max(0.0) * dt, 1.0 - (-settings.strength.max(0.0) * dt).exp());
     // (A brush that levels works on the ground at the height its stroke
-    // began at; one that smooths, on the ground the crosshair's on.)
-    let at = Vec3::new(point.x, if brush == Brush::Flatten { stroke.level } else { point.y }, point.z);
+    // began at; one that smooths, on the ground the crosshair's on. Off
+    // the level, in its own axes, upright where it is.)
+    let axes = Dab::axes_on(&world.pull, point);
+    let at = match brush {
+        Brush::Flatten if world.pull.level() => Vec3::new(point.x, stroke.level, point.z),
+        Brush::Flatten => point + axes.up() * (stroke.level - world.pull.height(point)),
+        _ => point,
+    };
     let touch = match brush {
-        Brush::Raise => Dab::even(point.xz(), radius, rate),
-        Brush::Lower => Dab::even(point.xz(), radius, -rate),
-        Brush::Flatten => Dab::level(point.xz(), radius, &ground(world, at, radius), stroke.level, share),
-        Brush::Smooth => Dab::smooth(point.xz(), radius, &ground(world, at, radius), share),
+        Brush::Raise => Dab::even_on(&world.pull, point, radius, rate),
+        Brush::Lower => Dab::even_on(&world.pull, point, radius, -rate),
+        Brush::Flatten => {
+            let ground = ground(world, axes, at, radius);
+            Dab::level_on(&world.pull, point, radius, &ground, stroke.level, share)
+        }
+        Brush::Smooth => {
+            let ground = ground(world, axes, at, radius);
+            Dab::smooth_on(&world.pull, point, radius, &ground, share)
+        }
     };
     // (Where nothing can be reshaped, a floor that moves for one, it says
     // so for as long as it's tried.)
-    if !touch.idle() && !dab(edits, &mut stroke, &touch, at.y, world, current, draw) && stroke.idle() {
+    if !touch.idle() && !dab(edits, &mut stroke, &touch, touch.height(at), world, current, draw) && stroke.idle() {
         settings.note = Some(("Nothing of the world's own there to reshape".to_string(), 0.5));
     }
     edits.stroke = Some(stroke);
@@ -1247,9 +1353,12 @@ pub(crate) fn solidify(mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorl
     let edits = &mut *edits;
     let lifts = std::mem::take(&mut edits.lifts);
     if let Some((lo, hi)) = edits.risen.take() {
-        props.physics.carry(lo, hi, |p| lifts.iter().map(|dab| dab.at(p.xz()).max(0.0)).sum());
+        props.physics.carry(lo, hi, |p| lifts.iter().map(|dab| dab.up() * dab.amount(p).max(0.0)).sum());
         let two_faced = edits.two_faced;
-        props.physics.unbury(lo, hi, |p| buried(&mut world, p, two_faced));
+        props.physics.unbury(lo, hi, |p| {
+            let up = world.pull.up(p);
+            buried(&mut world, p, up, two_faced).map(|top| (up, top))
+        });
     }
     // (Not while a new world's own are still being made: those would take
     // the place of these when they came in, as the world was before.)
@@ -1333,18 +1442,22 @@ pub(crate) fn show(
             };
             // The rim, on the ground it's over (looked for from a way up:
             // a brush that raises is at the level its stroke began, by now
-            // under the hill it's made); and the middle.
+            // under the hill it's made); and the middle. (Off the level, in
+            // the brush's own axes, and from no further up than its column
+            // reaches: not the far side of a ball.)
             let radius = settings.brush.max(0.2);
-            let span = 4.0 * radius + 4.0;
+            let axes = Dab::axes_on(&world.pull, point);
+            let span = if axes.level() { 4.0 * radius + 4.0 } else { reach(radius) };
+            let (middle, high) = if axes.level() { (point.xz(), point.y) } else { (axes.local(point).xz(), axes.local(point).y) };
             let mut on_ground = |p: Vec2| {
-                let from = Vec3::new(p.x, point.y + span, p.y);
-                let y = world.raycast_static(from, from - Vec3::Y * (2.0 * span)).map_or(point.y, |(t, _)| from.y - 2.0 * span * t);
-                Vec3::new(p.x, y + 0.06, p.y)
+                let from = column(axes, p, high + span);
+                let y = world.raycast_static(from, from - axes.up() * (2.0 * span)).map_or(high, |(t, _)| high + span - 2.0 * span * t);
+                column(axes, p, y + 0.06)
             };
-            let rim: Vec<Vec3> = (0..=48).map(|k| on_ground(point.xz() + Vec2::from_angle(k as f32 / 48.0 * std::f32::consts::TAU) * radius)).collect();
-            let middle = on_ground(point.xz());
+            let rim: Vec<Vec3> = (0..=48).map(|k| on_ground(middle + Vec2::from_angle(k as f32 / 48.0 * std::f32::consts::TAU) * radius)).collect();
+            let middle = on_ground(middle);
             gizmos.linestrip(rim, colour);
-            gizmos.line(middle, middle + Vec3::Y * (0.4 + radius * 0.1), colour);
+            gizmos.line(middle, middle + axes.up() * (0.4 + radius * 0.1), colour);
         }
         _ => {}
     }
@@ -1408,7 +1521,12 @@ mod tests {
         let mut props = Props::default();
         props.physics.set_world(&collision);
         w.insert_resource(props);
-        w.insert_resource(CollisionWorld::new(collision, cell));
+        // (Which way's down in it: as `regenerate` has it.)
+        let mut world = CollisionWorld::new(collision, cell);
+        if let Level::Procedural(made) = &level {
+            world.pull = made.pull.clone();
+        }
+        w.insert_resource(world);
         let mut meshes = Assets::<Mesh>::default();
         let drawn: Vec<(Handle<Mesh>, Surface)> = drawn.into_iter().flat_map(surfaces).map(|(b, surface)| (meshes.add(crate::models::into_mesh(b)), surface)).collect();
         w.insert_resource(meshes);
@@ -1732,9 +1850,9 @@ mod tests {
         for off in [Vec3::ZERO, Vec3::new(1.3, 0.0, -0.7), Vec3::new(-2.2, 0.0, 1.1)] {
             let p = at + off;
             let over = world.raycast_static(p + Vec3::Y * 50.0, p - Vec3::Y * 50.0).map(|(t, _)| p.y + 50.0 - 100.0 * t).unwrap();
-            let found = buried(&mut world, Vec3::new(p.x, over - 1.0, p.z), true);
+            let found = buried(&mut world, Vec3::new(p.x, over - 1.0, p.z), Vec3::Y, true);
             assert!(found.is_some_and(|y| (y - over).abs() < 0.1), "{off}: under ground at {over}, found {found:?}");
-            assert_eq!(buried(&mut world, Vec3::new(p.x, over + 0.6, p.z), true), None, "{off}");
+            assert_eq!(buried(&mut world, Vec3::new(p.x, over + 0.6, p.z), Vec3::Y, true), None, "{off}");
         }
         assert!(top > at.y + 1.5);
         // Under a floor put up over the ground (a slab, with an underside
@@ -1750,17 +1868,17 @@ mod tests {
         assert_eq!(site.ask(Spawnable::Addition(Addition::Floor)), None);
         let mut world = site.w.resource_mut::<CollisionWorld>();
         for two_faced in [false, true] {
-            assert_eq!(buried(&mut world, at + Vec3::Y * 1.0, two_faced), None);
-            assert!(buried(&mut world, at + Vec3::Y * 3.25, two_faced).is_some_and(|y| (y - at.y - 3.5).abs() < 0.01));
-            assert!(buried(&mut world, at - Vec3::Y * 1.0, two_faced).is_some_and(|y| (y - at.y).abs() < 0.01));
+            assert_eq!(buried(&mut world, at + Vec3::Y * 1.0, Vec3::Y, two_faced), None);
+            assert!(buried(&mut world, at + Vec3::Y * 3.25, Vec3::Y, two_faced).is_some_and(|y| (y - at.y - 3.5).abs() < 0.01));
+            assert!(buried(&mut world, at - Vec3::Y * 1.0, Vec3::Y, two_faced).is_some_and(|y| (y - at.y).abs() < 0.01));
         }
         // And the ground a brush goes by: the floor at its own height or
         // nearest it, not the roof over it nor that roof's underside; from
         // up on the slab, the slab.
         for (level, found) in [(at.y, at.y), (at.y + 1.4, at.y), (at.y - 2.0, at.y), (at.y + 3.4, at.y + 3.5), (at.y + 5.0, at.y + 3.5)] {
-            assert!(ground_at(&mut world, at.xz(), level, 4.0).is_some_and(|y| (y - found).abs() < 0.01), "from {level}: {:?}, not {found}", ground_at(&mut world, at.xz(), level, 4.0));
+            assert!(ground_at(&mut world, Frame::LEVEL, at.xz(), level, 4.0).is_some_and(|y| (y - found).abs() < 0.01), "from {level}: {:?}, not {found}", ground_at(&mut world, Frame::LEVEL, at.xz(), level, 4.0));
         }
-        assert_eq!(ground_at(&mut world, at.xz(), at.y + 40.0, 4.0), None);
+        assert_eq!(ground_at(&mut world, Frame::LEVEL, at.xz(), at.y + 40.0, 4.0), None);
     }
 
     #[test]
@@ -2048,5 +2166,324 @@ mod tests {
         site.w.resource_mut::<CurrentWorld>().generation_ms = 1.0;
         site.frames(1);
         assert_eq!(site.census(), (0, 0, 0, 0));
+    }
+
+    /// A world of one smooth ball `r` in radius about the origin; in a
+    /// hollow one of `shell`, if it's given.
+    fn ball_site(r: f32, shell: Option<f32>) -> Site {
+        use procedural::{PlanetoidSettings, Shell};
+        let kind = if shell.is_some() { Shell::Sphere } else { Shell::None };
+        let planetoids = PlanetoidSettings { count: 1, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, bridges: false, size: r, shell: kind, shell_radius: shell.unwrap_or(110.0), shell_bumps: 0.0, ..default() };
+        site(&ProcSettings { kind: Kind::Planetoids, planetoids, vehicles: false, ..default() })
+    }
+
+    impl Site {
+        /// The player flying at `eye`, upright as `up` has it there,
+        /// facing `ahead` (as near as it's across) and looking down by
+        /// `pitch`.
+        fn stand(&mut self, eye: Vec3, up: Vec3, ahead: Vec3, pitch: f32) {
+            let mut player = self.w.resource_mut::<Player>();
+            (player.mode, player.pos, player.frame) = (MoveMode::Fly, eye, Frame::upright(up));
+            (player.yaw, player.pitch) = (player.frame.yaw(ahead), pitch);
+        }
+
+        /// How far from `from` towards `to` what's solid is; none:
+        /// nothing's in the way.
+        fn solid_along(&mut self, from: Vec3, to: Vec3) -> Option<f32> {
+            self.w.resource_mut::<CollisionWorld>().raycast_static(from, to).map(|(t, _)| t * from.distance(to))
+        }
+
+        /// How far from `from` towards `to` what's drawn is.
+        fn drawn_along(&mut self, from: Vec3, to: Vec3) -> Option<f32> {
+            let handles: Vec<Handle<Mesh>> = self.w.query::<&Mesh3d>().iter(&self.w).map(|m| m.0.clone()).collect();
+            let meshes = self.w.resource::<Assets<Mesh>>();
+            let (o, dir, most) = (from.as_dvec3(), (to - from).normalize().as_dvec3(), from.distance(to) as f64);
+            let mut nearest: Option<f64> = None;
+            for mesh in handles.iter().filter_map(|h| meshes.get(h)) {
+                let (Some(positions), Some(Indices::U32(indices))) = (mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()), mesh.indices()) else { continue };
+                for t in indices.as_chunks::<3>().0.iter().filter(|t| t[0] != t[1]) {
+                    let [a, b, c] = t.map(|i| Vec3::from_array(positions[i as usize]).as_dvec3());
+                    let (e1, e2) = (b - a, c - a);
+                    let p = dir.cross(e2);
+                    let det = e1.dot(p);
+                    if det.abs() < 1e-12 {
+                        continue;
+                    }
+                    let q = (o - a).cross(e1);
+                    let (u, v, t) = ((o - a).dot(p) / det, dir.dot(q) / det, e2.dot(q) / det);
+                    if u >= -1e-7 && v >= -1e-7 && u + v <= 1.0 + 1e-7 && t > 0.0 && t <= most {
+                        nearest = Some(nearest.map_or(t, |n| n.min(t)));
+                    }
+                }
+            }
+            nearest.map(|t| t as f32)
+        }
+
+        /// How far out from the origin the ground is along `way`, as solid
+        /// and as drawn, looking in from `from` out along it (m from the
+        /// origin).
+        fn out_along(&mut self, way: Vec3, from: f32) -> (f32, f32) {
+            let (outside, to) = (way * from, way * (from * 0.1));
+            let solid = self.solid_along(outside, to).expect("solid ground");
+            let drawn = self.drawn_along(outside, to).expect("drawn ground");
+            (from - solid, from - drawn)
+        }
+
+        fn nodes(&self) -> Vec<Vec3> {
+            match &self.w.resource::<CurrentWorld>().level {
+                Level::Procedural(w) => w.nav.nodes.clone(),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn on_a_ball_a_brush_raises_the_ground_out_from_its_middle_on_top_on_its_side_and_under_it() {
+        // Stood on top of a ball, on its side and under it, looking at the
+        // ground a few metres off. Raised for twenty frames at 3 m/s, the
+        // ground there is that much further out from the ball's middle,
+        // drawn where it's solid; the far side of the ball's as it was;
+        // the ways there went out with it, and none elsewhere moved. Taken
+        // back, it's all as it was; lowered, the ground's nearer.
+        let r = 16.0;
+        let mut site = ball_site(r, None);
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (3.0, 3.0);
+        for (up, ahead) in [(Vec3::Y, Vec3::NEG_Z), (Vec3::X, Vec3::Z), (Vec3::NEG_Y, Vec3::X), (Vec3::new(-0.3, -0.5, 0.8).normalize(), Vec3::Y)] {
+            site.stand(up * (r + 1.7), up, ahead, -0.6);
+            let at = site.aim();
+            let way = at.normalize();
+            let ((was, shown), far) = (site.out_along(way, r + 20.0), site.out_along(-way, r + 20.0));
+            assert!((was - r).abs() < 0.05 && (shown - was).abs() < 1e-3, "{up}: the ground's {was} out, drawn {shown}");
+            let nodes = site.nodes();
+            site.hold(Spawnable::Brush(Brush::Raise), 20);
+            let (now, drawn) = site.out_along(way, r + 20.0);
+            assert!((now - was - 20.0 * 3.0 * 0.016).abs() < 0.08 && (drawn - now).abs() < 1e-3, "{up}: up from {was} to {now}, drawn {drawn}");
+            assert_eq!(site.out_along(-way, r + 20.0), far, "{up}: the far side");
+            let moved: Vec<(Vec3, Vec3)> = nodes.iter().copied().zip(site.nodes()).filter(|(a, b)| a != b).collect();
+            assert!(!moved.is_empty() && moved.iter().all(|(a, b)| (b - a).normalize().dot(way) > 0.9 && a.dot(way) > 0.0), "{up}: {} ways moved", moved.len());
+            assert!(moved.iter().any(|(a, b)| a.distance(at) < 2.0 && b.length() - a.length() > 0.5), "{up}: the ways under the brush stayed");
+            site.take_back();
+            assert_eq!(site.out_along(way, r + 20.0).0, was, "{up}: taken back");
+            assert_eq!(site.nodes(), nodes);
+            site.hold(Spawnable::Brush(Brush::Lower), 20);
+            let (sunk, drawn) = site.out_along(way, r + 20.0);
+            assert!(sunk < was - 0.8 && (drawn - sunk).abs() < 1e-3, "{up}: down from {was} to {sunk}");
+            site.take_back();
+        }
+    }
+
+    #[test]
+    fn on_a_ball_what_rests_on_rising_ground_rides_up_on_it_and_what_is_under_ground_is_set_on_top() {
+        // A crate on the side of a ball (put there, not dropped: here what
+        // the simulation does is left out), under the brush: raised, it's
+        // still on the ground, and that's further out; a pit dug there,
+        // the crate set down in it, and the pit taken back: the crate's on
+        // the ground that came back up over it, not in it.
+        let r = 16.0;
+        let mut site = ball_site(r, None);
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (3.0, 3.0);
+        site.stand(Vec3::X * (r + 1.7), Vec3::X, Vec3::Z, -0.6);
+        let at = site.aim();
+        let up = at.normalize();
+        let turned = Quat::from_rotation_arc(Vec3::Y, up);
+        let body = site.w.resource_mut::<Props>().physics.add(crate::physics::Shape::Box(Vec3::splat(1.0)), crate::physics::Stuff::Crate, at + up * 0.51, turned);
+        let over = |site: &mut Site| {
+            let p = site.w.resource::<Props>().physics.pose(body).unwrap().0;
+            let ground = site.out_along(p.normalize(), r + 20.0).0;
+            (p, p.length() - ground)
+        };
+        site.hold(Spawnable::Brush(Brush::Raise), 25);
+        let (p, off) = over(&mut site);
+        assert!(p.length() > at.length() + 0.5 + 0.9 && off > 0.45 && off < 0.6, "the crate's at {p}, {off} over the ground");
+        let raised = site.out_along(up, r + 20.0).0;
+        site.hold(Spawnable::Brush(Brush::Lower), 50);
+        let bottom = site.out_along(up, r + 20.0).0;
+        assert!(bottom < raised - 1.0 && bottom < at.length() - 0.3, "{bottom}, from {raised}");
+        site.w.resource_mut::<Props>().physics.place(body, up * (bottom + 0.51), turned);
+        // (And the player, walking, beside it in the pit: down in it as far
+        // as the ground's to come up over it.)
+        let beside = (up * (bottom + 0.3) + turned * Vec3::Z * 1.0).normalize();
+        let pit = site.out_along(beside, r + 20.0).0;
+        site.w.resource_mut::<Player>().pos = beside * (pit + 0.1);
+        site.w.resource_mut::<Player>().mode = MoveMode::Walk;
+        site.take_back();
+        let (p, off) = over(&mut site);
+        assert!(off > 0.45 && off < 0.6 && (p.length() - raised - 0.5).abs() < 0.1, "the crate's at {p}, {off} over the ground");
+        let (at, ground) = (site.w.resource::<Player>().pos, site.out_along(beside, r + 20.0).0);
+        assert!(at.normalize().distance(beside) < 1e-4 && (at.length() - ground - HALF - RADIUS - 0.02).abs() < 0.01 && ground > pit + 0.2, "the player's at {at}, the ground {ground} out, the pit was {pit}");
+    }
+
+    #[test]
+    fn on_a_ball_flattening_levels_the_ground_round_it_and_smoothing_wears_a_bump_down() {
+        // A bump raised on the side of a ball; then flattened from beside
+        // it: all within the brush's middle as high over the ball as the
+        // ground was where the stroke began (round it, as round as it
+        // is). Another bump, smoothed: lower in the middle, and no lower
+        // than the ball.
+        let r = 16.0;
+        let mut site = ball_site(r, None);
+        site.stand(Vec3::X * (r + 1.7), Vec3::X, Vec3::Z, -0.6);
+        let bump = site.aim();
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (2.0, 4.0);
+        site.hold(Spawnable::Brush(Brush::Raise), 30);
+        let high = site.out_along(bump.normalize(), r + 20.0).0;
+        assert!(high > r + 1.5, "{high}");
+        site.w.resource_mut::<Player>().pitch = -0.45;
+        let begun = site.aim();
+        let level = site.w.resource::<CollisionWorld>().pull.height(begun);
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (4.0, 6.0);
+        site.hold(Spawnable::Brush(Brush::Flatten), 150);
+        let frame = Frame::upright(begun.normalize());
+        let mut middle = 0;
+        for k in 0..40 {
+            let off = Vec2::from_angle(k as f32 * 0.9) * (k as f32 * 0.05);
+            let way = (begun + frame.out(Vec3::new(off.x, 0.0, off.y))).normalize();
+            let (solid, drawn) = site.out_along(way, r + 20.0);
+            assert!((solid - r - level).abs() < 0.04 && (drawn - solid).abs() < 1e-3, "{off}: {} over the ball, not {level}", solid - r);
+            middle += 1;
+        }
+        assert!(middle == 40 && (site.out_along(bump.normalize(), r + 20.0).0 - r - level).abs() < 0.04, "the bump's still {} high", site.out_along(bump.normalize(), r + 20.0).0 - r);
+        site.w.resource_mut::<Player>().yaw += 1.5;
+        let at = site.aim();
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (2.0, 4.0);
+        site.hold(Spawnable::Brush(Brush::Raise), 30);
+        let peak = site.out_along(at.normalize(), r + 20.0).0;
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (5.0, 6.0);
+        site.hold(Spawnable::Brush(Brush::Smooth), 90);
+        let worn = site.out_along(at.normalize(), r + 20.0).0;
+        assert!(peak > r + 1.5 && worn < peak - 0.5 && worn > r - 0.05, "from {peak} to {worn}");
+    }
+
+    #[test]
+    fn on_a_ball_a_cut_takes_a_ball_out_of_its_side_and_is_put_back() {
+        // Under the ball and on its side: a hole 2 m about where the
+        // crosshair is, drawn as it's solid, through to the inside of the
+        // ball (it's hollow, as a ball of ground is: nothing's further in
+        // there till its far side); the ground beside as it was. Z: back.
+        let r = 16.0;
+        let mut site = ball_site(r, None);
+        site.w.resource_mut::<SpawnSettings>().brush = 2.0;
+        for (up, ahead) in [(Vec3::NEG_Y, Vec3::X), (Vec3::Z, Vec3::Y)] {
+            site.stand(up * (r + 1.7), up, ahead, -0.6);
+            let at = site.aim();
+            let frame = Frame::upright(at.normalize());
+            let beside = (at + frame.out(Vec3::X) * 3.5).normalize();
+            let (was, aside) = (site.out_along(at.normalize(), r + 20.0), site.out_along(beside, r + 20.0));
+            assert_eq!(site.ask(Spawnable::Cut), None, "{up}");
+            let (solid, drawn) = (site.solid_along(at.normalize() * (r + 20.0), at * 0.2), site.drawn_along(at.normalize() * (r + 20.0), at * 0.2));
+            assert!(solid.is_none() && drawn.is_none(), "{up}: still there, at {solid:?} and {drawn:?}");
+            assert_eq!(site.out_along(beside, r + 20.0), aside, "{up}");
+            site.take_back();
+            assert_eq!(site.out_along(at.normalize(), r + 20.0), was, "{up}: not back");
+        }
+    }
+
+    #[test]
+    fn inside_a_hollow_ball_a_brush_raises_the_ground_towards_its_middle() {
+        // Stood on the inside of a hollow ball, on its side: raised, the
+        // ground there comes in towards the middle, and the wall across
+        // the ball from it is where it was.
+        let shell = 60.0;
+        let mut site = ball_site(8.0, Some(shell));
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (3.0, 3.0);
+        site.stand(Vec3::X * (shell - 1.7), Vec3::NEG_X, Vec3::Z, -0.6);
+        let at = site.aim();
+        let way = at.normalize();
+        assert!((at.length() - shell).abs() < 0.1, "{at}");
+        // (Looked at from inside: from halfway out, outwards.)
+        let out = |site: &mut Site, way: Vec3| site.solid_along(way * (shell * 0.5), way * (shell * 1.5)).map(|d| shell * 0.5 + d).unwrap();
+        let (was, across) = (out(&mut site, way), out(&mut site, -way));
+        site.hold(Spawnable::Brush(Brush::Raise), 20);
+        let now = out(&mut site, way);
+        assert!((was - now - 20.0 * 3.0 * 0.016).abs() < 0.08, "from {was} in to {now}");
+        assert_eq!(out(&mut site, -way), across);
+    }
+
+    /// How long a frame of a brush held takes (the tools' and the
+    /// simulation's world kept up with it), on level terrain and on a
+    /// planetoid: held still, then swept slowly round. (`cargo test --
+    /// --ignored how_long_a_touch --nocapture`.)
+    #[test]
+    #[ignore]
+    fn how_long_a_touch_of_a_brush_takes() {
+        let made = |name: &str| match name {
+            "level terrain" => site(&ProcSettings { kind: Kind::Terrain, terrain: TerrainSettings { size: 128.0, height: 3.0, water: 0.0, trees: 0.0, ..default() }, vehicles: false, ..default() }),
+            "a ball" => {
+                let mut ball = ball_site(16.0, None);
+                ball.stand(Vec3::Y * 17.7, Vec3::Y, Vec3::NEG_Z, -0.5);
+                ball
+            }
+            _ => {
+                let mut planets = site(&ProcSettings { kind: Kind::Planetoids, vehicles: false, ..default() });
+                let start = planets.w.resource::<Player>().pos;
+                let up = planets.w.resource::<CollisionWorld>().pull.up(start);
+                planets.stand(start + up * 0.5, up, up.any_orthonormal_vector(), -0.5);
+                planets
+            }
+        };
+        // (A smooth ball has nothing to smooth.)
+        for (name, brush) in [("level terrain", Brush::Raise), ("level terrain", Brush::Smooth), ("a ball", Brush::Raise), ("planetoids", Brush::Raise), ("planetoids", Brush::Smooth)] {
+            let mut site = made(name);
+            (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (4.0, 4.0);
+            {
+                site.w.resource_mut::<SpawnSettings>().chosen = Spawnable::Brush(brush);
+                site.w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+                let mut times = Vec::new();
+                for frame in 0..120 {
+                    if frame >= 60 {
+                        site.w.resource_mut::<Player>().yaw += 0.015;
+                    }
+                    let now = std::time::Instant::now();
+                    site.frames(1);
+                    times.push(now.elapsed().as_secs_f64() * 1000.0);
+                }
+                site.w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+                site.frames(1);
+                let mean = |t: &[f64]| t.iter().sum::<f64>() / t.len() as f64;
+                let tris: usize = site.w.resource::<Edits>().tiles.values().map(|t| t.buf.indices.len() / 3).sum();
+                println!("{name}, {brush:?}: first {:.1} ms, held still {:.2} ms, swept {:.2} ms (most {:.1}); {tris} triangles drawn apart", times[0], mean(&times[5..60]), mean(&times[60..]), times[60..].iter().copied().fold(0.0, f64::max));
+            }
+        }
+    }
+
+    #[test]
+    fn on_a_ball_a_piece_stands_out_along_the_upright_where_its_put_and_is_taken_down() {
+        // A wall put up on the side of a ball and under it, and stairs:
+        // each stood on the ground where the crosshair is, along the
+        // ball's up there (a wall's top three metres out over the ground),
+        // across the view about it; erased, it's gone.
+        let r = 16.0;
+        let mut site = ball_site(r, None);
+        {
+            let mut s = site.w.resource_mut::<SpawnSettings>();
+            (s.span, s.thick, s.mat) = (Vec3::new(4.0, 3.0, 4.0), 0.4, Mat::Brick);
+        }
+        for (up, ahead) in [(Vec3::X, Vec3::Z), (Vec3::NEG_Y, Vec3::X), (Vec3::new(0.2, -0.6, -0.7).normalize(), Vec3::Y)] {
+            site.stand(up * (r + 1.7), up, ahead, -0.6);
+            let at = site.aim();
+            let there = at.normalize();
+            assert_eq!(site.ask(Spawnable::Addition(Addition::Wall)), None, "{up}");
+            let plan = site.w.resource::<Edits>().pieces.last().unwrap().plan;
+            let (eye, dir) = site.w.resource::<Player>().sight();
+            assert!(plan.up().dot(there) > 0.999 && plan.base.distance(at) < 0.1, "{up}: {plan:?} at {at}");
+            assert!((plan.rot() * Vec3::X).dot(dir).abs() < 0.05, "{up}: not across the view");
+            // (Its underside clear of the ground the crosshair's on, which
+            // is a little aslant: a few centimetres over it.)
+            let top = 10.0 - site.solid_along(at + there * 10.0, at - there).unwrap();
+            assert!(top > 2.99 && top < 3.15 && site.solid_along(eye, eye + dir * 20.0).is_some_and(|d| d < eye.distance(at) - 0.1), "{up}: its top's {top} out");
+            assert_eq!(site.ask(Spawnable::Erase), None, "{up}");
+            assert!((10.0 - site.solid_along(at + there * 10.0, at - there).unwrap()).abs() < 0.05 && site.census().0 == 0, "{up}: still up");
+            // Stairs climb away from where they're put, along the up there.
+            assert_eq!(site.ask(Spawnable::Addition(Addition::Stairs)), None, "{up}");
+            let plan = site.w.resource::<Edits>().pieces.last().unwrap().plan;
+            let away = plan.rot() * Vec3::NEG_Z;
+            let rise = |site: &mut Site, along: f32| {
+                let foot = plan.middle() - plan.up() * plan.half().y + away * along;
+                10.0 - site.solid_along(foot + plan.up() * 10.0, foot).unwrap()
+            };
+            let (low, high) = (rise(&mut site, -1.0), rise(&mut site, 1.0));
+            assert!(plan.up().dot(there) > 0.999 && high > low + 1.0, "{up}: from {low} to {high}");
+            site.take_back();
+        }
     }
 }
