@@ -1009,9 +1009,10 @@ fn movement(
 
     // Fell out of the world: back to the start of a maze, or to the last
     // place stood on (if the settings say so: else dead, or falling on).
+    // (Or got under the ground of a planetoid, not flying through walls.)
     if let Some(current) = &current
-        && p.pos.y < current.fall_limit()
         && settings.out_of_bounds == OutOfBounds::Warp
+        && (p.pos.y < current.fall_limit() || (p.mode != MoveMode::Noclip && p.seat.is_none() && world.buried(p.pos)))
     {
         let cell = current.respawn_cell(&tracker);
         let facing = if cell == current.start() { current.start_facing() } else { p.look_rotation() * Vec3::NEG_Z };
@@ -2291,6 +2292,55 @@ mod tests {
             w.run_system_once(movement).unwrap();
             let p = w.resource::<Player>();
             assert_eq!(p.pos.y > limit, oob == OutOfBounds::Warp, "{oob:?}: at {}", p.pos);
+        }
+    }
+
+    #[test]
+    fn under_a_planetoids_ground_the_player_is_put_back_as_if_off_the_world() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::procedural::{Kind, PlanetoidSettings, ProcSettings};
+        // Nothing falls off the bottom of a world of planetoids: but inside
+        // a ball (through its ground, however that came about) the body
+        // would hang at its middle for good. So it's put back on the ground,
+        // upright there, with the settings at warp, and not flying through
+        // walls (which is how to look about in there); else left (or dead:
+        // see `crate::combat`). Standing on the ground, nothing's done.
+        let planetoids = PlanetoidSettings { count: 1, size: 16.0, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, ..default() };
+        let settings = crate::MazeSettings { category: crate::Category::Procedural, procedural: ProcSettings { kind: Kind::Planetoids, planetoids, ..default() }, ..default() };
+        for oob in OutOfBounds::ALL {
+            for (inside, noclip) in [(true, false), (true, true), (false, false)] {
+                let mut made = crate::procedural::generate(&settings.procedural, 1).expect("a world of planetoids");
+                let mut world = CollisionWorld::new(std::mem::take(&mut made.collision), made.cell);
+                world.pull = made.pull.clone();
+                let mut w = World::new();
+                let mut time = Time::<()>::default();
+                time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+                w.insert_resource(time);
+                w.insert_resource(ButtonInput::<KeyCode>::default());
+                w.insert_resource(ButtonInput::<MouseButton>::default());
+                w.insert_resource(PlayerSettings { out_of_bounds: oob, ..default() });
+                w.insert_resource(GameState { menu_open: false, ..default() });
+                w.insert_resource(CellTracker::default());
+                w.insert_resource(CurrentWorld { level: crate::Level::Procedural(Box::new(made)), settings: settings.clone(), generation_ms: 0.0, triangles: 0, vertices: 0 });
+                // On the side of the ball, or 6 m under the ground there.
+                let out = Vec3::new(1.0, 0.2, -0.3).normalize();
+                let mut p = Player::default();
+                p.frame.snap(out);
+                p.place(out * (16.0 + HALF + RADIUS + EYE + 0.02), out.any_orthonormal_vector());
+                if inside {
+                    p.pos = out * 10.0;
+                }
+                if noclip {
+                    p.mode = MoveMode::Noclip;
+                }
+                w.insert_resource(p);
+                w.insert_resource(world);
+                w.run_system_once(movement).unwrap();
+                let (p, world) = (w.resource::<Player>(), w.resource::<CollisionWorld>());
+                let high = world.pull.height(p.pos);
+                let stood = high > 0.5 && high < 2.5 && p.up().angle_between(world.pull.up(p.pos)) < 0.01;
+                assert_eq!(stood, !inside || (oob == OutOfBounds::Warp && !noclip), "{oob:?}, inside {inside}, noclip {noclip}: {high} m over the ground at {}", p.pos);
+            }
         }
     }
 

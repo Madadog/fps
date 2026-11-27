@@ -2896,12 +2896,13 @@ impl Brain {
         self.body.pos += by;
     }
 
-    /// Off the bottom of the world: back where it appeared; an ally, by
+    /// Off the bottom of the world (or under the ground of a planetoid,
+    /// [`CurrentWorld::lost`]): back where it appeared; an ally, by
     /// the player instead (at the middle of where they are), so as not to
     /// be left behind for good. Or, as the settings say, dead, or left to
     /// fall.
-    fn fallen(&mut self, s: &Senses) {
-        let off = self.body.pos.y < s.level.fall_limit();
+    fn fallen(&mut self, s: &mut Senses) {
+        let off = s.level.lost(self.body.pos, s.world);
         if off && s.out_of_bounds == OutOfBounds::Kill {
             self.kill();
         }
@@ -9464,6 +9465,39 @@ mod tests {
         /// A blow (or a ram) landed on the player.
         fn hit_the_player(out: &Outcome) -> bool {
             matches!(out.attack, Some(Attack::Melee { who: Who::Player, .. } | Attack::Ram { who: Who::Player, .. }))
+        }
+
+        #[test]
+        fn a_creature_got_under_a_planetoids_ground_is_as_one_fallen_off_the_world() {
+            // Nothing falls off the bottom of a world of planetoids; but one
+            // that's got inside a ball (pulled to its middle, with no way
+            // out) is put back where it appeared, upright there, or killed,
+            // or left, as the settings have it for those off the world. One
+            // standing on the ground is left alone whatever they say.
+            let (current, mut world) = ball(16.0);
+            let at = on_ball(16.0, Vec3::new(1.0, 0.3, -0.2));
+            let player = player_on(&world, on_ball(16.0, Vec3::NEG_X));
+            let cfg = EnemySettings::default();
+            for oob in OutOfBounds::ALL {
+                for inside in [false, true] {
+                    let mut b = standing_at(&world, Species::Walker, at, Vec3::Y, Side::Enemy);
+                    let home = b.body.pos;
+                    if inside {
+                        b.body.pos = at * 0.5;
+                    }
+                    let mut senses = Senses::new(&mut world, &current, &player, None);
+                    senses.out_of_bounds = oob;
+                    b.think(&mut senses, &cfg, &mut Rng::new(5), DT);
+                    let back = b.body.pos.distance(home) < 0.5 && b.body.up().angle_between(world.pull.up(home)) < 0.01;
+                    let want = match oob {
+                        _ if !inside => (true, true),
+                        OutOfBounds::Warp => (true, true),
+                        OutOfBounds::Kill => (false, false),
+                        OutOfBounds::Nothing => (false, true),
+                    };
+                    assert_eq!((back, b.alive()), want, "{oob:?}, inside {inside}: at {}, alive {}", b.body.pos, b.alive());
+                }
+            }
         }
 
         #[test]

@@ -1191,6 +1191,14 @@ impl CurrentWorld {
         }
     }
 
+    /// Whether something at `pos` is out of the world for good: fallen off
+    /// the bottom of it ([`CurrentWorld::fall_limit`]), or (where the world's
+    /// masses pull, and nothing falls off) got under the ground of one
+    /// ([`CollisionWorld::buried`]).
+    pub fn lost(&self, pos: Vec3, world: &mut CollisionWorld) -> bool {
+        pos.y < self.fall_limit() || world.buried(pos)
+    }
+
     pub fn at_goal(&self, pos: Vec3, cell: Option<u32>) -> bool {
         match &self.level {
             Level::Maze { maze, .. } => cell == Some(maze.goal),

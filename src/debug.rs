@@ -75,10 +75,12 @@
 //!   sblock and smany have it; its name is its first piece's); extras:
 //!   as=NAME (a name for it),
 //!   ally, none,
-//!   a weapon (by the start of its name), or a centipede's length; vehicles
+//!   a weapon (by the start of its name), or a centipede's length (in a
+//!   world of planetoids, creatures and vehicles go so far on over the
+//!   ground as it curves, upright there; the rest are put as on level
+//!   ground: use `drop=`); vehicles
 //!   (motorcycle, sedan, jeep, helicopter, arthropod, by any start of the
-//!   name; in a world of planetoids, so far on over the ground as it
-//!   curves, upright there) stand
+//!   name) stand
 //!   side on facing right (the side away from the driver's seat towards the
 //!   player), facing left with the extra `left` (the driver's door towards
 //!   them) or away with `ahead` (they're got into by their sides only: E
@@ -1774,7 +1776,7 @@ fn shoot(
                         let by = Quat::from_rotation_y(player.yaw) * Vec3::new(right, 0.0, -metres);
                         let from = player.pos - up * (HALF + RADIUS - 1.0);
                         let Some((at, _, frame)) = crate::spawn::over_ground(&mut world, from, player.frame, by, 6.0, false) else { continue };
-                        Vehicle::new(vehicle, at + frame.up() * 0.03, frame.turned(player.yaw + turn))
+                        Vehicle::stood(vehicle, at + frame.up() * 0.03, frame.turned(player.yaw + turn), &world.pull)
                     };
                     let drawn = rest.contains(&"drawn").then_some(true);
                     let e = vehicles::spawn_as(&mut commands, assets, v, &mut rng.0, drawn);
@@ -1789,7 +1791,20 @@ fn shoot(
                 let species = Species::named(kind).unwrap_or(Species::Walker);
                 // (Those that walk standing on the ground there, if there's
                 // any; else at the eye's height, to drop.)
-                if species != Species::Fly {
+                // (Where up isn't the same everywhere: so far on over the
+                // ground from the feet as it curves, upright there, a fly as
+                // high over it as the eye.)
+                let stood = match world.pull.level() {
+                    true => None,
+                    false => {
+                        let by = Quat::from_rotation_y(player.yaw) * Vec3::new(right, 0.0, -metres);
+                        let from = player.pos - player.up() * (HALF + RADIUS - 1.0);
+                        crate::spawn::over_ground(&mut world, from, player.frame, by, 6.0, false).map(|(at, _, frame)| (at, frame))
+                    }
+                };
+                if let Some((at, frame)) = stood {
+                    pos = at + frame.up() * if species == Species::Fly { HALF + RADIUS + crate::player::EYE } else { HALF + RADIUS + 0.02 };
+                } else if species != Species::Fly {
                     pos.y = ground(&mut world, pos).map_or(player.pos.y, |g| g + HALF + RADIUS + 0.02);
                 }
                 let mut brain = Brain::new(species, pos, shot.num("toughness").unwrap_or(1.0), &mut rng.0);
@@ -1803,6 +1818,9 @@ fn shoot(
                 }
                 // Facing the player.
                 brain.body.yaw = player.yaw + std::f32::consts::PI;
+                if let Some((_, frame)) = stood {
+                    brain = crate::spawn::standing(brain, frame);
+                }
                 let e = enemies::spawn(&mut commands, assets, brain, &mut rng.0);
                 name(&mut shot, e);
             }

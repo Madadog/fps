@@ -1059,6 +1059,64 @@ mod tests {
     }
 
     #[test]
+    fn nothing_stood_on_the_ground_is_buried_but_whatever_gets_under_it_is() {
+        // Wherever there's standing, on hilly ground of every kind.
+        let hilly = PlanetoidSettings { bumps: 1.0, shell_bumps: 1.0, ..PlanetoidSettings::default() };
+        for s in shells().into_iter().map(|s| PlanetoidSettings { shell: s.shell, count: 6, shell_radius: 80.0, shell_length: 200.0, ..hilly.clone() }) {
+            let w = generate(&s, 1).expect("made");
+            let mut world = crate::collision::CollisionWorld::new(w.collision.clone(), w.cell);
+            world.pull = w.pull.clone();
+            for p in &w.nav.nodes {
+                let up = w.pull.up(*p + w.pull.up(*p) * 0.5);
+                // (A body's middle stood there, and a prop lying there.)
+                assert!(!world.buried(*p + up * 0.9) && !world.buried(*p + up * 0.2), "{:?}: buried standing at {p}", s.shell);
+            }
+        }
+        // Into a bare smooth ball.
+        let ball = PlanetoidSettings { count: 1, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, size: 16.0, ..PlanetoidSettings::default() };
+        let w = generate(&ball, 0).expect("made");
+        let mut world = crate::collision::CollisionWorld::new(w.collision.clone(), w.cell);
+        world.pull = w.pull.clone();
+        let ways = [Vec3::X, Vec3::NEG_Y, Vec3::new(0.3, 0.5, -0.8).normalize()];
+        for dir in ways {
+            assert!(!world.buried(dir * 16.9) && !world.buried(dir * 30.0), "over the ground along {dir}");
+            for deep in [3.0, 8.0, 15.5] {
+                assert!(world.buried(dir * (16.0 - deep)), "{deep} m under the ground along {dir}");
+            }
+        }
+        // But down a pit dug in it, open to the sky, it's not: the same
+        // ball with its ground gone for 3 m round each of those ways.
+        // Nor with something built over the pit (a slab 3 m over the first
+        // of them, facing down at it).
+        let mut dug: Vec<[Vec3; 3]> = w.collision.iter().copied().filter(|t| ways.iter().all(|dir| t.iter().all(|v| v.distance(*dir * 16.0) > 3.0))).collect();
+        assert!(dug.len() < w.collision.len());
+        let (a, b) = (Vec3::Y * 6.0, Vec3::Z * 6.0);
+        let slab = [Vec3::X * 19.0 - a - b, Vec3::X * 19.0 + b, Vec3::X * 19.0 + a - b];
+        assert!((slab[1] - slab[0]).cross(slab[2] - slab[0]).x < 0.0);
+        dug.push(slab);
+        let mut pit = crate::collision::CollisionWorld::new(dug, w.cell);
+        pit.pull = w.pull.clone();
+        for dir in ways {
+            assert!(!pit.buried(dir * 13.0) && !pit.buried(dir * 8.0), "down a pit along {dir}");
+            let aside = dir.any_orthonormal_vector();
+            assert!(pit.buried((dir * 13.0 + aside * 8.0).normalize() * 13.0), "under the ground beside the pit along {dir}");
+        }
+        // And through the wall of a closed shell, out of the world.
+        let inside = PlanetoidSettings { shell: Shell::Sphere, shell_radius: 80.0, shell_bumps: 0.0, ..ball };
+        let w = generate(&inside, 0).expect("made");
+        let mut world = crate::collision::CollisionWorld::new(w.collision.clone(), w.cell);
+        world.pull = w.pull.clone();
+        let hollow = w.pull.masses().iter().find(|m| m.hollow).expect("a shell");
+        // (Not along x, where the pillar from the ball to the shell is.)
+        for dir in [Vec3::Z, Vec3::NEG_Y, Vec3::new(0.3, 0.5, -0.8).normalize()] {
+            assert!(!world.buried(hollow.at + dir * 79.0), "stood on the shell along {dir}");
+            assert!(world.buried(hollow.at + dir * 86.0), "through the shell along {dir}");
+        }
+        // Never, in a level world.
+        assert!(!crate::collision::CollisionWorld::new(Vec::new(), 4.0).buried(Vec3::new(0.0, -50.0, 0.0)));
+    }
+
+    #[test]
     fn every_place_to_stand_is_on_the_ground_with_room_over_it() {
         for s in shells().into_iter().chain([PlanetoidSettings { bridges: false, gap: 3.0, ..PlanetoidSettings::default() }]) {
             for seed in 0..2 {

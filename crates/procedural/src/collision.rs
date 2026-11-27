@@ -812,6 +812,27 @@ impl CollisionWorld {
         self.raycast_static_tri(from, to).map(|(t, n, _)| (t, n))
     }
 
+    /// Whether `p` is under the ground of one of the world's masses
+    /// ([`CollisionWorld::pull`]) with no way back up: well below where its
+    /// surface would be, and straight up from it the underside of that
+    /// ground (the back of a triangle: they face open space), not open sky
+    /// (a hollow among hills, a pit dug) nor something built over it.
+    /// Whatever let it through, inside a planetoid it would hang at the
+    /// middle for good: nothing falls off the bottom of such a world. Never,
+    /// in a level world.
+    pub fn buried(&mut self, p: Vec3) -> bool {
+        if self.pull.level() {
+            return false;
+        }
+        let pull = self.pull.at(p);
+        if pull.height > -BURIED {
+            return false;
+        }
+        // (As far up as the ground's ever heaped over its smooth surface.)
+        let reach = 12.0 - pull.height;
+        self.raycast_static(p, p + pull.up * reach).is_some_and(|(_, normal)| normal.dot(pull.up) > 0.0)
+    }
+
     /// As [`Self::raycast_static`], also telling which triangle.
     pub fn raycast_static_tri(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3, u32)> {
         let d = to - from;
@@ -904,6 +925,11 @@ impl CollisionWorld {
         self.raycast(p, Vec3::new(p.x, top, p.z)).is_some_and(|(_, n)| n.y > 0.0)
     }
 }
+
+/// How far under a mass's smooth surface (m) something's looked at for
+/// being under its ground for good ([`CollisionWorld::buried`]): nearer
+/// it than this it's standing on it, or in a dip of it.
+const BURIED: f32 = 1.5;
 
 /// With fewer boxes than this, looking at every one is as quick as working
 /// out where they are.

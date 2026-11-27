@@ -1046,7 +1046,7 @@ fn suffer(
     mut arsenal: ResMut<Arsenal>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
-    current: Option<Res<CurrentWorld>>,
+    (current, world): (Option<Res<CurrentWorld>>, Option<ResMut<CollisionWorld>>),
     (mut sfx, game): (ResMut<Sfx>, Res<GameState>),
     mut creatures: Query<&mut Creature>,
 ) {
@@ -1055,9 +1055,10 @@ fn suffer(
     combat.died = (combat.died - dt).max(0.0);
     combat.grace = (combat.grace - dt).max(0.0);
     combat.hurt_through(fall_damage(player.landed, &settings));
-    // Fallen off the world, with the settings saying that kills (not
-    // flying through walls, nor dead already): dead, at once.
-    let off = current.as_ref().is_some_and(|c| player.pos.y < c.fall_limit());
+    // Fallen off the world (or got under the ground of a planetoid), with
+    // the settings saying that kills (not flying through walls, nor dead
+    // already): dead, at once.
+    let off = current.as_ref().is_some_and(|c| player.pos.y < c.fall_limit()) || (player.seat.is_none() && world.is_some_and(|mut w| w.buried(player.pos)));
     if off && settings.out_of_bounds == crate::OutOfBounds::Kill && player.mode != crate::player::MoveMode::Noclip && !player.dead && combat.health > 0.0 {
         (combat.health, combat.hurt) = (0.0, true);
     }
@@ -1313,6 +1314,37 @@ mod tests {
                 // (Dead, once.)
                 w.run_system_once(suffer).unwrap();
                 assert!(w.resource::<Combat>().deaths <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn under_a_planetoids_ground_the_player_dies_as_if_off_the_world() {
+        // Nothing falls off a world of planetoids, but inside one there's
+        // no way back: with the settings at kill, that's death too (not
+        // flying through walls, nor standing on its ground).
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::OutOfBounds;
+        use crate::procedural::{Kind, PlanetoidSettings, ProcSettings};
+        let planetoids = PlanetoidSettings { count: 1, size: 16.0, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, ..default() };
+        let made = crate::procedural::generate(&ProcSettings { kind: Kind::Planetoids, planetoids, ..default() }, 1).expect("a world of planetoids");
+        for oob in OutOfBounds::ALL {
+            for (out, noclip) in [(10.0, false), (10.0, true), (16.9, false)] {
+                let mut w = suffering(true);
+                w.resource_mut::<PlayerSettings>().out_of_bounds = oob;
+                let mut world = CollisionWorld::new(made.collision.clone(), made.cell);
+                world.pull = made.pull.clone();
+                w.insert_resource(world);
+                {
+                    let mut p = w.resource_mut::<Player>();
+                    p.pos = Vec3::new(0.6, 0.0, 0.8) * out;
+                    if noclip {
+                        p.mode = crate::player::MoveMode::Noclip;
+                    }
+                }
+                w.run_system_once(suffer).unwrap();
+                let killed = (w.resource::<Combat>().deaths, w.resource::<Player>().dead) == (1, true);
+                assert_eq!(killed, oob == OutOfBounds::Kill && !noclip && out < 16.0, "{oob:?}, {out} m out, noclip {noclip}");
             }
         }
     }

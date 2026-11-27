@@ -1225,7 +1225,7 @@ fn spawn(
         let entity = match kind {
             Spawnable::Vehicle(vehicle) => {
                 let Some(assets) = &vehicle_assets else { return };
-                vehicles::spawn(&mut commands, assets, Vehicle::new(vehicle, pos, rot), &mut rng.0)
+                vehicles::spawn(&mut commands, assets, Vehicle::stood(vehicle, pos, rot, &world.pull), &mut rng.0)
             }
             Spawnable::Cube | Spawnable::Prop(_) => {
                 props::spawn(&mut commands, &prop_assets, &mut meshes, &mut props, shape, settings.stuff(kind), pos, rot)

@@ -1262,6 +1262,15 @@ impl Vehicle {
         self.kind.spec()
     }
 
+    /// [`Vehicle::new`], its frame set for where it stands as `field` pulls
+    /// there ([`Vehicle::stand_in`]): from the first, not only once it's in
+    /// the simulation.
+    pub fn stood(kind: Kind, pos: Vec3, rot: Quat, field: &Field) -> Vehicle {
+        let mut v = Vehicle::new(kind, pos, rot);
+        v.stand_in(field);
+        v
+    }
+
     /// Its frame ([`Vehicle::frame`]) set upright for where it is now, as
     /// `field` pulls there, and its fall with it.
     pub fn stand_in(&mut self, field: &Field) {
@@ -4481,7 +4490,7 @@ fn park(
     let spots = parking(&mut world, start, w.facing, &Kind::PARKED, &assets.swings());
     world.boxes_mut().truncate(before);
     for (kind, pos, rot) in spots {
-        spawn(&mut commands, &assets, Vehicle::new(kind, pos, rot), &mut rng.0);
+        spawn(&mut commands, &assets, Vehicle::stood(kind, pos, rot, &world.pull), &mut rng.0);
     }
 }
 
