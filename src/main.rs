@@ -123,7 +123,7 @@ fn main() {
                 draw_paths,
                 sync_cursor,
                 pause_on_focus_loss,
-                apply_fov,
+                apply_fov.after(PlayerSet),
                 update_fog.after(PlayerSet),
                 textures::add_mipmaps,
                 rooms::detail.after(PlayerSet),
@@ -390,6 +390,16 @@ pub struct PlayerSettings {
     pub braking: f32,
     /// Third person: how far behind the camera follows.
     pub camera_distance: f32,
+    /// Third person on foot: where the camera's kept, behind the head or
+    /// over a shoulder; how far to the side over a shoulder (m: aiming
+    /// too); and aiming, how far behind it comes in to (m).
+    pub shoulder: player::Shoulder,
+    pub shoulder_offset: f32,
+    pub aim_distance: f32,
+    /// Aiming (middle click): how many times as big what's ahead looks
+    /// down a weapon's sights, and through the railgun's scope.
+    pub aim_zoom: f32,
+    pub scope_zoom: f32,
     /// Flying (or in noclip) where down turns as the body goes (a world of
     /// planetoids): the view keeps looking the same way, only rolling about
     /// its line of sight to stand upright for the pull, so the body flies
@@ -588,6 +598,11 @@ impl Default for PlayerSettings {
             acceleration: 20.0,
             braking: 30.0,
             camera_distance: 3.5,
+            shoulder: player::Shoulder::Behind,
+            shoulder_offset: 0.75,
+            aim_distance: 2.4,
+            aim_zoom: 1.5,
+            scope_zoom: 4.0,
             hold_look: false,
             hold_look_on_foot: false,
             surfboard: false,
@@ -1865,9 +1880,15 @@ fn pause_on_focus_loss(mut focus: MessageReader<WindowFocused>, mut game: ResMut
 /// How far the camera sees (m), unless a world's to be seen further.
 const FAR: f32 = 6000.0;
 
-fn apply_fov(settings: Res<PlayerSettings>, current: Option<Res<CurrentWorld>>, mut cameras: Query<&mut Projection, With<MainCamera>>) {
+/// The main camera's field of view: the one set, narrowed while aiming
+/// ([`Player::fov`]); and how far it sees.
+fn apply_fov(settings: Res<PlayerSettings>, player: Res<Player>, current: Option<Res<CurrentWorld>>, mut cameras: Query<&mut Projection, With<MainCamera>>) {
     let new_world = current.as_ref().is_some_and(|c| c.is_changed());
-    if !settings.is_changed() && !new_world {
+    let fov = player.fov(settings.fov).to_radians();
+    // (Touched only for a change: a camera's projection changed is worked
+    // out afresh.)
+    let zooming = cameras.iter().any(|p| matches!(p, Projection::Perspective(p) if p.fov != fov));
+    if !settings.is_changed() && !new_world && !zooming {
         return;
     }
     // (Out past the fog, however far the world's to be seen, or the fog's
@@ -1876,7 +1897,7 @@ fn apply_fov(settings: Res<PlayerSettings>, current: Option<Res<CurrentWorld>>, 
     let far = if settings.fog_override { far.max(settings.fog().1 * 1.15) } else { far };
     for mut projection in &mut cameras {
         if let Projection::Perspective(p) = projection.as_mut() {
-            p.fov = settings.fov.to_radians();
+            p.fov = fov;
             if p.far != far {
                 p.far = far;
             }

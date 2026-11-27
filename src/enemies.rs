@@ -5008,7 +5008,7 @@ fn think(
     let mut senses = Senses::new(&mut world, &current, &player, tracker.cell);
     // What the player's looking at: a little more than what's on the screen.
     let (eye, dir) = player.sight();
-    senses.watch = Some((eye, dir, (player_settings.fov.to_radians() * 0.68).cos()));
+    senses.watch = Some((eye, dir, (player.fov(player_settings.fov).to_radians() * 0.68).cos()));
     senses.out_of_bounds = player_settings.out_of_bounds;
     let living = creatures.iter().filter(|(_, c, _)| c.brain.alive());
     senses.targets.extend(living.map(|(e, c, _)| c.brain.target(Who::Creature(e))));

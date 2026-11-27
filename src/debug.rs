@@ -54,7 +54,8 @@
 //!   (1: in first person the view sways with the head in a seat; off by
 //!   default), holdlook (1: flying where down turns, the view keeps
 //!   looking the same way, only rolling; 2: on foot too; off by
-//!   default), seats
+//!   default), shoulder (behind|right|left: where the third-person
+//!   camera's kept; aiming is hold=Middle@FROM-TO), seats
 //!   (nearest: E gets into the nearest free seat; aimed, the default: the
 //!   driver's, or the one the crosshair's on), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
@@ -218,7 +219,9 @@
 //!   it, pictures are taken only where at or wait asks), fields (what the
 //!   log lines say, by these keys, comma-separated, e.g. fields=pos,speed:
 //!   fps pos vel grounded hover dash mode heading frame (which way up is for
-//!   the body) turn boom cells tris gen
+//!   the body) turn boom aim (how far into aiming, `!` while middle click
+//!   aims; how far the third-person camera's to the side; the zoom just
+//!   now) cells tris gen
 //!   stuck health kills deaths weapon ammo clip reloading holding ride
 //!   reload coast balls out creatures ground (how the creatures stand: the
 //!   most any is off the ground under it, how many on foot are well off
@@ -964,6 +967,12 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("holdlook") {
         (player_settings.hold_look, player_settings.hold_look_on_foot) = (n != 0.0, n >= 2.0);
+    }
+    if let Some(v) = shot.get("shoulder") {
+        match crate::player::Shoulder::named(v) {
+            Some(shoulder) => player_settings.shoulder = shoulder,
+            None => warn!("shoulder={v}: not behind, right or left"),
+        }
     }
     match shot.get("seats") {
         Some("nearest") => player_settings.seat_pick = vehicles::SeatPick::Nearest,
@@ -1910,6 +1919,7 @@ fn shoot(
             ("frame", format!("up {:.3?}", player.up())),
             ("turn", format!("turn {:.1}", player.turn)),
             ("boom", format!("boom {:.2}", player.boom)),
+            ("aim", format!("aim {:.2}{} side {:.2} zoom {:.2}", player.aim, if player.aiming { "!" } else { "" }, player.side, player.magnified())),
             ("cells", format!("cells {cells}")),
             ("tris", format!("tris {tris}")),
             ("gen", format!("gen {ms:.0} ms")),

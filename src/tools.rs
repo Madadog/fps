@@ -278,7 +278,7 @@ fn left_hand(
     let speed = player.frame.flat(player.vel).length().min(8.0);
     let bob = Vec3::new(0.004 * (t * 7.0).sin(), -0.005 * (t * 14.0).cos().abs(), 0.0) * (speed / 8.0) * (afoot as u8 as f32);
     // Same size on screen at any field of view, as the right arm is.
-    let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+    let fov = (player.fov(settings.fov).to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     let place = |p: Vec3| Vec3::new(p.x * fov, p.y * fov, p.z);
     // (Dipped by a landing as what the right hand holds is.)
     let at = place(tools.fist + bob - Vec3::Y * hand.dip());
@@ -375,7 +375,7 @@ fn grapple(
         }
         return;
     }
-    let from = hand(&player, &tools, settings.fov);
+    let from = hand(&player, &tools, player.fov(settings.fov));
     match tools.line {
         Line::Stowed => {
             if !tools.armed {
@@ -610,7 +610,7 @@ fn draw(
         return;
     };
     // (In third person, from the body's left hand.)
-    let from = held.0.filter(|_| player.behind() && player.free.is_none()).unwrap_or_else(|| hand(&player, &tools, settings.fov));
+    let from = held.0.filter(|_| player.behind() && player.free.is_none()).unwrap_or_else(|| hand(&player, &tools, player.fov(settings.fov)));
     let way = (at - from).normalize_or(Vec3::NEG_Z);
     if let Ok(mut tf) = transforms.get_mut(rope) {
         let rotation = Quat::from_rotation_arc(Vec3::Y, way);

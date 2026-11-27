@@ -191,7 +191,7 @@ pub fn wield(
     // Out of the launcher, at whatever the crosshair is on.
     let (eye, dir) = player.sight();
     let target = eye + dir * world.ray(eye, eye + dir * 80.0).map_or(80.0, |h| h.t * 80.0);
-    let from = crate::combat::muzzle(&player, weapon, game.models, settings.fov, target);
+    let from = crate::combat::muzzle(&player, weapon, game.models, player.fov(settings.fov), target);
     let from = if world.clear(eye, from + dir * 0.3) { from + dir * 0.3 } else { eye };
     let aim = (target - from).normalize_or(dir);
     let owner = |damage: f32| Owner { by: Who::Player, side: Side::Ally, damage };

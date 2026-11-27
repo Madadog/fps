@@ -3808,17 +3808,23 @@ fn animate_gun(
         let slow = pace.sqrt();
         let kick = (hard / 1.5).min(2.2) * if t < 0.025 { t / 0.025 } else { (-(t - 0.025) / (0.07 * slow)).exp() };
         let kick = if weapon.swung() { 0.0 } else { kick };
-        // Same size on screen at any field of view.
-        let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
-        let bob = Vec3::new(gun.bob.sin() * 0.006, -(gun.bob * 2.0).cos().abs() * 0.005, 0.0) * gun.sway;
+        // Same size on screen at any field of view (aiming's narrower too).
+        let fov = (player.fov(settings.fov).to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+        // Aimed: steadier, and a gun down its sights in the middle of the
+        // view (but for a reload, which takes it down out of the aim), its
+        // kick tipping it up less.
+        let steady = 1.0 - 0.75 * player.aimed();
+        let sighted = if sights(weapon).is_some() { player.aimed() * (1.0 - dip) } else { 0.0 };
+        let bob = Vec3::new(gun.bob.sin() * 0.006, -(gun.bob * 2.0).cos().abs() * 0.005, 0.0) * gun.sway * steady;
         // Held: the gravity gun trembles with what it's holding.
         let strain = if weapon == Weapon::Gravity && grip.holding() { 0.0015 + 0.004 * grip.strain() } else { 0.0 };
         let shake = Vec3::new((time.elapsed_secs() * 71.0).sin(), (time.elapsed_secs() * 53.0).cos(), 0.0) * strain;
-        let at = GUN_AT + bob + shake + Vec3::new(-gun.lag.x * 0.04, -gun.lag.y * 0.04, 0.0) + Vec3::new(0.0, 0.004, 0.028) * kick;
+        let (rest, turn) = held(weapon, sighted);
+        let at = rest + bob + shake + Vec3::new(-gun.lag.x * 0.04, -gun.lag.y * 0.04, 0.0) * steady + Vec3::new(0.0, 0.004, 0.028) * kick;
         // (Coming up after a change; dipped by a landing: see `sway`.)
         let mut at = at - Vec3::Y * (RAISE_DROP * raising(combat.since_switch) + hand.dip);
-        let lag = Quat::from_rotation_y(gun.lag.x * 0.5) * Quat::from_rotation_x(gun.lag.y * 0.4);
-        tf.rotation = Quat::from_rotation_y(0.07) * Quat::from_rotation_x(0.04 + 0.32 * kick) * lag;
+        let lag = Quat::from_rotation_y(gun.lag.x * 0.5 * steady) * Quat::from_rotation_x(gun.lag.y * 0.4 * steady);
+        tf.rotation = turn * Quat::from_rotation_x(0.32 * kick * (1.0 - 0.6 * sighted)) * lag;
         match weapon {
             // The sword (or the hammer): its blade where the swing has it,
             // the fist going across with it.
@@ -3972,13 +3978,49 @@ fn raising(t: f32) -> f32 {
 }
 
 /// Where the end of the barrel of `weapon` in hand in first person is,
-/// from the eye, at rest (for the line along a shot).
-pub fn gun_muzzle(weapon: Weapon, fov: f32) -> Vec3 {
+/// from the eye, at rest, `aimed` of the way into aiming (for the line
+/// along a shot); `fov` is the field of view just now.
+pub fn gun_muzzle(weapon: Weapon, fov: f32, aimed: f32) -> Vec3 {
     let fov = (fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
-    let rotation = Quat::from_rotation_y(0.07) * Quat::from_rotation_x(0.04);
-    let translation = Vec3::new(GUN_AT.x * fov, GUN_AT.y * fov, GUN_AT.z);
+    let (at, rotation) = held(weapon, if sights(weapon).is_some() { aimed } else { 0.0 });
+    let translation = Vec3::new(at.x * fov, at.y * fov, at.z);
     let scale = Vec3::splat(GUN_SCALE * fov * first_person_size(weapon));
     Transform { translation, rotation, scale }.transform_point(muzzle_of(weapon))
+}
+
+/// How high over its grip the top of each gun's sights is, in its own
+/// frame (as [`arm_meshes`] makes it): aimed down them, it's just under the
+/// line of sight. None for what isn't aimed down sights: the bow's aimed
+/// along its arrow as it's held, and the blades and the gravity gun aren't
+/// aimed at all.
+fn sights(weapon: Weapon) -> Option<f32> {
+    match weapon {
+        Weapon::Gun => Some(0.061),
+        Weapon::Shotgun => Some(0.043),
+        Weapon::Smg => Some(0.049),
+        Weapon::Rail => Some(0.047),
+        Weapon::Rocket => Some(0.069),
+        Weapon::Grenade => Some(0.046),
+        _ => None,
+    }
+}
+
+/// Where a gun aimed down its sights sits in front of the eye (at the
+/// default field of view, as [`GUN_AT`]): in the middle, a little further;
+/// the top of its sights this far under the line of sight.
+const SIGHTED_Z: f32 = -0.19;
+const UNDER_SIGHT: f32 = 0.0025;
+
+/// Where `weapon` is held in first person (at the default field of view,
+/// as [`GUN_AT`] is) and how it's turned, `sighted` of the way to being
+/// aimed down its sights: from out to the right, its barrel turned a little
+/// in and up, to the middle, its sights just under the line of sight and
+/// along it.
+fn held(weapon: Weapon, sighted: f32) -> (Vec3, Quat) {
+    let size = GUN_SCALE * first_person_size(weapon);
+    let sighted_at = Vec3::new(0.0, -sights(weapon).unwrap_or(0.0) * size - UNDER_SIGHT, SIGHTED_Z);
+    let rest = 1.0 - sighted;
+    (GUN_AT.lerp(sighted_at, sighted), Quat::from_rotation_y(0.07 * rest) * Quat::from_rotation_x(0.04 * rest))
 }
 
 // ---------------------------------------------------------------------------
@@ -4055,7 +4097,7 @@ fn animate_javelin(
     let follow = if held { 0.0 } else { (quiver.since_throw / 0.05).min(1.0) };
     let at = at + Vec3::new(-0.05, 0.03, -0.05) * follow - Vec3::Y * (RAISE_DROP * up + hand.dip);
     // Same size on screen at any field of view.
-    let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+    let fov = (player.fov(settings.fov).to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     tf.translation = Vec3::new(at.x * fov, at.y * fov, at.z);
     tf.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize());
     // Round the shaft, the fist the same size as on the gun's grip.
@@ -4223,7 +4265,7 @@ fn animate_arm(
     mut fists: Query<&mut Transform, With<Arm>>,
 ) {
     let Ok((fist, mut arm)) = arms.single_mut() else { return };
-    let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+    let fov = (player.fov(settings.fov).to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     let toward = hand.toward.take();
     // (With the view behind the body, or sprites for hands, there's none
     // to see: gone at once, not dropping away over a view it isn't in.)
@@ -5396,21 +5438,22 @@ fn animate_avatar(
 
     // Raise the weapon: the gun at whatever the crosshair is on; the javelin
     // to throw it there, following through after; or out ahead along the
-    // arc while riding one.
+    // arc while riding one. Aimed (middle click), any that's aimed.
     let along = player.sling.as_ref().map(|s| s.flight.direction(s.s));
     let thrown = quiver.since_throw;
-    let aiming = match settings.weapon {
-        Weapon::Javelin => along.is_some() || thrown < 0.4,
-        // Each ball sent off with a push of the hand.
-        Weapon::Energy => energy.since_throw < 0.35,
-        Weapon::Empty => false,
-        // Holding something up with the gravity gun; else for a moment
-        // after each shot.
-        Weapon::Gravity if grip.holding() => true,
-        Weapon::Sword | Weapon::Hammer => swing.swinging(),
-        Weapon::Bow => bow.draw > 0.0 || bow.since_loose < 0.4,
-        _ => t < 0.5,
-    };
+    let aiming = player.aiming
+        || match settings.weapon {
+            Weapon::Javelin => along.is_some() || thrown < 0.4,
+            // Each ball sent off with a push of the hand.
+            Weapon::Energy => energy.since_throw < 0.35,
+            Weapon::Empty => false,
+            // Holding something up with the gravity gun; else for a moment
+            // after each shot.
+            Weapon::Gravity if grip.holding() => true,
+            Weapon::Sword | Weapon::Hammer => swing.swinging(),
+            Weapon::Bow => bow.draw > 0.0 || bow.since_loose < 0.4,
+            _ => t < 0.5,
+        };
     let rate = if aiming { 25.0 } else { 5.0 };
     a.aim += ((aiming as u8 as f32) - a.aim) * ease(rate);
     if a.aim > 0.01 {
@@ -5424,7 +5467,9 @@ fn animate_avatar(
                 let target = from + dir * world.ray(from, from + dir * 80.0).map_or(80.0, |h| 80.0 * h.t);
                 let swing = match settings.weapon {
                     Weapon::Energy => 0.0,
-                    // From over the shoulder down through the throw.
+                    // From over the shoulder down through the throw (aiming,
+                    // back up over it for the next).
+                    Weapon::Javelin if player.aiming => 0.5 - 0.9 * smoothstep(0.0, 0.3, thrown) * (1.0 - smoothstep(0.4, 0.7, thrown)),
                     Weapon::Javelin => 0.5 - 0.9 * smoothstep(0.0, 0.3, thrown),
                     // Each shot kicks the gun up.
                     _ => 0.35 * kick(t),
@@ -5540,6 +5585,40 @@ fn animate_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aimed_down_its_sights_a_gun_is_in_the_middle_just_under_the_line_of_sight() {
+        use bevy::mesh::VertexAttributeValues;
+        for weapon in ARMS {
+            // (The guns with sights, and only those, are brought to the
+            // middle as they're aimed.)
+            assert_eq!(weapon.sighted(), sights(weapon).is_some(), "{weapon:?}");
+            // At rest, held as ever.
+            assert_eq!(held(weapon, 0.0), (GUN_AT, Quat::from_rotation_y(0.07) * Quat::from_rotation_x(0.04)), "{weapon:?}");
+            let Some(top) = sights(weapon) else { continue };
+            // Aimed (at any field of view, as `animate_gun` places it): no
+            // part of it over the line of sight, its top a hair under it,
+            // its barrel along it in the middle; the muzzle a shot's line
+            // starts from with it.
+            for fov in [60.0f32, 85.0, 110.0] {
+                let k = (fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
+                let (at, rotation) = held(weapon, 1.0);
+                let tf = Transform { translation: Vec3::new(at.x * k, at.y * k, at.z), rotation, scale: Vec3::splat(GUN_SCALE * k * first_person_size(weapon)) };
+                let highest = arm_meshes(weapon)
+                    .iter()
+                    .flat_map(|mesh| match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+                        Some(VertexAttributeValues::Float32x3(v)) => v.iter().map(|p| tf.transform_point(Vec3::from_array(*p))).collect(),
+                        _ => Vec::new(),
+                    })
+                    .map(|p| p.y)
+                    .fold(f32::MIN, f32::max);
+                assert!(highest < 0.0 && highest > -1.2 * UNDER_SIGHT * k, "{weapon:?} at {fov}°: its top {highest} from the line of sight");
+                assert!((tf.transform_point(Vec3::new(0.0, top, 0.0)).y + UNDER_SIGHT * k).abs() < 1e-5, "{weapon:?}: sights");
+                let muzzle = gun_muzzle(weapon, fov, 1.0);
+                assert!(muzzle.x.abs() < 1e-6 && muzzle.y < 0.0 && muzzle.distance(tf.transform_point(muzzle_of(weapon))) < 1e-5, "{weapon:?}: muzzle {muzzle}");
+            }
+        }
+    }
 
     #[test]
     fn reloading_goes_from_how_its_held_and_back_the_new_one_home_with_the_sound() {

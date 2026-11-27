@@ -101,6 +101,9 @@ const STROLL: f32 = 0.3;
 /// How long the body keeps facing where the camera looks after a shot (third
 /// person, standing still).
 pub const AIM_HOLD: f32 = 0.6;
+/// Aiming (middle click): how long the view takes to come all the way into
+/// the aim, or back out of it (s).
+pub const AIM_TIME: f32 = 0.16;
 /// Steered along a wall, how hard the body still leans on it (m/s), to stay
 /// in touch.
 const LEAN: f32 = 0.5;
@@ -201,6 +204,58 @@ impl BodyShape {
             BodyShape::Cylinder => "Flat underneath: stands square at edges, steps up onto kerbs and low crates",
         }
     }
+}
+
+/// Third person on foot: where the camera's kept, right behind the head or
+/// over a shoulder, off to one side of it (so what's ahead of the body
+/// isn't behind it on the screen). Aiming, it goes over a shoulder in any
+/// case: the right one, if it's kept behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Shoulder {
+    #[default]
+    Behind,
+    Right,
+    Left,
+}
+
+impl Shoulder {
+    pub const ALL: [Shoulder; 3] = [Shoulder::Behind, Shoulder::Right, Shoulder::Left];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Shoulder::Behind => "Behind",
+            Shoulder::Right => "Right shoulder",
+            Shoulder::Left => "Left shoulder",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Shoulder::Behind => "Right behind the head: aiming, it goes over the right shoulder",
+            Shoulder::Right => "Always over the right shoulder, off to that side",
+            Shoulder::Left => "Always over the left shoulder, off to that side",
+        }
+    }
+
+    /// The one named `name` by the start of its name (any case).
+    pub fn named(name: &str) -> Option<Shoulder> {
+        let name = name.to_lowercase();
+        Shoulder::ALL.into_iter().find(|s| !name.is_empty() && s.name().to_lowercase().starts_with(&name))
+    }
+}
+
+/// Third person on foot: how far to the side of the head (m, to the right
+/// above 0) the camera's line wants to be, `aimed` of the way into aiming:
+/// where `settings` keep it, and aiming, over a shoulder (the right, if it's
+/// kept behind), as far out as they say.
+pub fn shoulder(settings: &PlayerSettings, aimed: f32) -> f32 {
+    let out = settings.shoulder_offset.max(0.0);
+    let (kept, aiming) = match settings.shoulder {
+        Shoulder::Behind => (0.0, out),
+        Shoulder::Right => (out, out),
+        Shoulder::Left => (-out, -out),
+    };
+    kept + (aiming - kept) * aimed
 }
 
 impl DashMode {
@@ -393,6 +448,17 @@ pub struct Player {
     pub boom: f32,
     /// Time left facing where the camera looks, after a shot.
     pub aim_hold: f32,
+    /// Aiming (middle click held with a weapon that's aimed:
+    /// [`Weapon::zoom`]); how far into the aim the view has come (0 to 1,
+    /// over [`AIM_TIME`]: see [`Player::aimed`]), and how many times as big
+    /// it makes what's ahead look all the way in (eased to the weapon's).
+    pub aiming: bool,
+    pub aim: f32,
+    pub zoom: f32,
+    /// Third person on foot: how far to the side of the head the camera's
+    /// line is (m, to the right above 0; see [`shoulder`]), eased, and
+    /// pulled in at once where a wall's in the way.
+    pub side: f32,
     /// On the surfboard, and how far it floats above the ground (None: out
     /// of the hover's reach, or jumping off it).
     pub riding: bool,
@@ -484,6 +550,23 @@ impl Player {
     /// Half the length of the body's middle, walking (shorter crouched).
     pub fn half(&self) -> f32 {
         HALF - self.crouch
+    }
+
+    /// How far into the aim the view is (0 to 1), eased in and out.
+    pub fn aimed(&self) -> f32 {
+        let a = self.aim.clamp(0.0, 1.0);
+        a * a * (3.0 - 2.0 * a)
+    }
+
+    /// How many times as big what's ahead looks just now, aiming.
+    pub fn magnified(&self) -> f32 {
+        1.0 + (self.zoom.max(1.0) - 1.0) * self.aimed()
+    }
+
+    /// The field of view just now (degrees), from the one set (`fov`):
+    /// narrowed as far as aiming magnifies what's ahead.
+    pub fn fov(&self, fov: f32) -> f32 {
+        2.0 * ((fov.to_radians() * 0.5).tan() / self.magnified()).atan().to_degrees()
     }
 
     /// Which way the view looks: `yaw` and `pitch`, and in first person in
@@ -798,7 +881,30 @@ pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Player>()
-            .add_systems(Update, (mouse_look, mode_keys, movement, update_camera).chain().in_set(PlayerSet));
+            .add_systems(Update, (mouse_look, mode_keys, aim, movement, update_camera).chain().in_set(PlayerSet));
+    }
+}
+
+/// Aiming: middle click held, with a weapon in hand that's aimed
+/// ([`Weapon::zoom`]), and the body free to (not lying limp, nor riding a
+/// javelin, nor driving a creature, nor left for the free camera; nor in a
+/// vehicle with guns of its own, the weapon put away there). The view
+/// comes into the aim over [`AIM_TIME`], and back out as quickly.
+fn aim(mouse: Res<ButtonInput<MouseButton>>, time: Res<Time>, game: Res<GameState>, settings: Res<PlayerSettings>, mut player: ResMut<Player>) {
+    let p = &mut *player;
+    // (Seen from behind, no more than down the sights: a scope's zoom, from
+    // behind the body, would fill the view with it.)
+    let zoom = settings.weapon.zoom(&settings).map(|z| if p.third_person { z.min(settings.aim_zoom) } else { z });
+    let free = !p.limp && !p.knocked && !p.dead && p.sling.is_none() && !p.puppet && p.free.is_none() && !p.seat.is_some_and(|s| s.armed);
+    p.aiming = game.aiming() && free && zoom.is_some() && mouse.pressed(MouseButton::Middle);
+    // (Still while the game's paused.)
+    let dt = if game.playing() { time.delta_secs() } else { 0.0 };
+    let step = dt / AIM_TIME;
+    p.aim = (p.aim + if p.aiming { step } else { -step }).clamp(0.0, 1.0);
+    // (Coming round to another weapon's zoom, changed to while aiming; the
+    // last one's kept while the view comes back out.)
+    if let Some(zoom) = zoom {
+        p.zoom = if p.zoom < 1.0 || p.aim <= 0.0 { zoom } else { p.zoom + (zoom - p.zoom) * (1.0 - (-12.0 * dt).exp()) };
     }
 }
 
@@ -813,9 +919,11 @@ fn mouse_look(
     if !game.aiming() || motion.delta == Vec2::ZERO || grip.turning {
         return;
     }
-    let s = settings.sensitivity * 0.002;
-    // (The free camera turns, if it's out; the body's left as it was.)
+    // (Aiming, as much slower as what's ahead is magnified: so the mouse
+    // moves things across the screen as fast as ever.)
     let p = &mut *player;
+    let s = settings.sensitivity * 0.002 / if p.free.is_none() { p.magnified() } else { 1.0 };
+    // (The free camera turns, if it's out; the body's left as it was.)
     let (yaw, pitch) = match &mut p.free {
         Some(free) => (&mut free.yaw, &mut free.pitch),
         None => (&mut p.yaw, &mut p.pitch),
@@ -1331,11 +1439,12 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             p.ground_body = None;
             p.stuck_time = 0.0;
             (p.riding, p.hover, p.dash, p.coast) = (false, None, 0.0, false);
-            // Seen from behind, facing the way it flies (else where the camera looks).
+            // Seen from behind, facing the way it flies (else, or aiming,
+            // where the camera looks).
             let flat = f.flat(v);
             if !p.third_person {
                 (p.heading, p.turn) = (p.yaw, 0.0);
-            } else if flat.length() > 0.5 {
+            } else if flat.length() > 0.5 && !p.aiming {
                 turn_towards(p, yaw_in(f, flat), PI / settings.turn_time.max(0.01), dt);
             } else {
                 turn_towards(p, p.yaw, PI / settings.turn_time.max(0.01), dt);
@@ -1427,18 +1536,26 @@ pub fn turn_towards(p: &mut Player, yaw: f32, fastest: f32, dt: f32) {
 /// speeding up and braking at their set rates, slowing for sharp turns and
 /// stopping to turn about. Along walls it runs along them rather than into
 /// them. In the air it can turn but has little say in where it goes.
+///
+/// Aiming, it faces where the camera looks instead, as fast as it turns
+/// about on the spot, and goes the way it's pressed, sideways or back as
+/// well, at the same rates: so it can be walked about with the gun kept
+/// on something.
 fn steer(p: &mut Player, settings: &PlayerSettings, f: Frame, wish: Vec3, dt: f32) -> Vec3 {
     let horiz = f.flat(p.vel);
     let want = wish.length();
     let grip = settings.walk_speed.powi(2) / settings.turn_radius.max(0.05);
     // Where to face: where we're going or, standing after a shot, where the
-    // camera looks.
-    let toward = if want > 0.0 {
+    // camera looks; aiming, where the camera looks.
+    let toward = if p.aiming {
+        Some(p.yaw)
+    } else if want > 0.0 {
         Some(yaw_in(f, wish))
     } else {
         (p.aim_hold > 0.0).then_some(p.yaw)
     };
     match toward {
+        Some(yaw) if p.aiming => turn_towards(p, yaw, PI / settings.turn_time.max(0.01), dt),
         Some(yaw) => {
             let fastest = (PI / settings.turn_time.max(0.01)).min(grip / horiz.length().max(1e-3));
             turn_towards(p, yaw, fastest, dt);
@@ -1455,7 +1572,7 @@ fn steer(p: &mut Player, settings: &PlayerSettings, f: Frame, wish: Vec3, dt: f3
     let left = toward.map_or(0.0, |yaw| wrap(yaw - p.heading));
     let moving = (horiz.length() / settings.walk_speed.max(0.1)).min(1.0);
     let (lo, hi) = (0.5 - 0.8 * moving, 0.9 - 0.4 * moving);
-    let mut goal = facing * (want * ((left.cos() - lo) / (hi - lo)).clamp(0.0, 1.0));
+    let mut goal = if p.aiming { wish } else { facing * (want * ((left.cos() - lo) / (hi - lo)).clamp(0.0, 1.0)) };
     // Along walls rather than into them (but into cubes, to push them).
     for c in p.contacts.iter().filter(|c| c.body.is_none() && f.rise(c.normal).abs() < GROUND_Y) {
         if let Some(n) = f.flat(c.normal).try_normalize() {
@@ -1942,11 +2059,16 @@ fn update_camera(
 
 /// Where the camera goes: at the eye, or in third person behind the pivot
 /// (over the head, or the seat's), pulled in at once when something comes
-/// between and easing back out after.
+/// between and easing back out after. On foot the pivot's off to the side
+/// as far as [`shoulder`] says (short of a wall that way), and aiming the
+/// camera comes in towards it, to the aiming distance.
 pub fn view(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, dt: f32) -> Vec3 {
     let look = p.look_rotation();
     let eye = p.eye();
     let ease = 1.0 - (-4.0 * dt).exp();
+    if !p.behind() || p.seat.is_some() {
+        p.side = 0.0;
+    }
     if let Some(seat) = p.seat {
         // In a vehicle: from the seat, or following behind.
         if p.third_person {
@@ -1962,10 +2084,29 @@ pub fn view(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
         // Over the head (along its own up), unless something's in the way.
         let (reach, above) = (PIVOT + 0.15, p.up());
         let up = world.ray(eye, eye + above * reach).map_or(PIVOT, |h| (h.t * reach - 0.15).max(0.0));
-        p.pivot = eye + above * up;
+        let over = eye + above * up;
+        // Off to the side (in third person: not lying limp, seen from
+        // behind), coming round to where it's wanted, but pulled in at once
+        // short of a wall that way.
+        let aimed = p.aimed();
+        let want = if p.third_person { shoulder(settings, aimed) } else { 0.0 };
+        let mut side = p.side + (want - p.side) * (1.0 - (-14.0 * dt).exp());
+        if side != 0.0 {
+            const GAP: f32 = 0.2;
+            let reach = side.abs() + GAP;
+            if let Some(hit) = world.ray(over, over + look * Vec3::X * (side.signum() * reach)) {
+                side = side.signum() * side.abs().min((hit.t * reach - GAP).max(0.0));
+            }
+        }
+        p.side = side;
+        p.pivot = over + look * Vec3::X * side;
+        // (The boom's how far back there's room for, eased out as ever;
+        // aiming, the camera's no further back than the aiming distance.)
         let room = boom(world, p.pivot, look, settings.camera_distance);
         p.boom = if room < p.boom { room } else { p.boom + (room - p.boom) * ease };
-        p.pivot + look * Vec3::Z * p.boom
+        let near = if p.third_person { settings.aim_distance.min(settings.camera_distance) } else { settings.camera_distance };
+        let back = p.boom.min(settings.camera_distance + (near - settings.camera_distance) * aimed);
+        p.pivot + look * Vec3::Z * back
     } else {
         p.pivot = eye;
         p.boom = 0.0;
@@ -2860,6 +3001,142 @@ mod tests {
         let up = Quat::from_euler(EulerRot::YXZ, 0.0, 1.2, 0.0);
         let room = boom(&mut world, pivot, up, 3.5);
         assert!(room < 1.5 / 1.2f32.sin() - 0.1, "camera {room:.2} m back, under the floor");
+    }
+
+    /// The third-person camera on foot after `frames` frames standing at
+    /// `(x, 0)` over [`floor_world`] (a wall maybe at `wall`), looking along
+    /// -z (so its right is +x), `aim` into aiming: where it is, and where
+    /// the pivot (the crosshair's line starts) is.
+    fn camera_after(wall: Option<f32>, x: f32, settings: &PlayerSettings, aim: f32, frames: usize) -> (Vec3, Player) {
+        let mut world = floor_world(wall);
+        let mut p = third_person_at(&mut world, x, 0.0);
+        (p.yaw, p.pitch, p.aim, p.zoom) = (0.0, 0.0, aim, 1.5);
+        let mut at = Vec3::ZERO;
+        for _ in 0..frames {
+            at = view(&mut p, &mut world, settings, DT);
+        }
+        (at, p)
+    }
+
+    #[test]
+    fn third_person_goes_over_a_shoulder_kept_there_or_aiming_short_of_walls() {
+        let head = |p: &Player| p.eye() + Vec3::Y * PIVOT;
+        let along = |at: Vec3, p: &Player| p.pivot.distance(at + p.look_rotation() * Vec3::NEG_Z * p.pivot.distance(at)) < 1e-4;
+        // Behind: right behind the head, as far as the camera distance.
+        let behind = PlayerSettings::default();
+        let (at, p) = camera_after(None, 0.0, &behind, 0.0, 120);
+        assert!(p.side == 0.0 && p.pivot.distance(head(&p)) < 1e-4 && (at - head(&p)).distance(Vec3::Z * 3.5) < 0.01, "behind: camera at {at}");
+        // Aiming: over the right shoulder, in to the aiming distance.
+        let (at, p) = camera_after(None, 0.0, &behind, 1.0, 120);
+        let over = head(&p) + Vec3::X * behind.shoulder_offset;
+        assert!(p.pivot.distance(over) < 1e-3 && (at - over).distance(Vec3::Z * behind.aim_distance) < 0.01, "aiming: camera at {at}");
+        // (The crosshair's line from the camera through the pivot.)
+        assert!(along(at, &p));
+        // Kept over a shoulder: that one, as far out as set, aiming too.
+        for (shoulder, way) in [(Shoulder::Right, 1.0), (Shoulder::Left, -1.0)] {
+            let settings = PlayerSettings { shoulder, shoulder_offset: 0.5, ..default() };
+            for aim in [0.0, 1.0] {
+                let (at, p) = camera_after(None, 0.0, &settings, aim, 120);
+                assert!((p.side - 0.5 * way).abs() < 1e-3 && along(at, &p), "{shoulder:?}, aim {aim}: {} to the side", p.side);
+            }
+        }
+        // A wall 0.6 m to the right of the head: kept short of it, the
+        // crosshair's line still from the camera through the pivot; come up
+        // to it from all the way out, in at once; away from it, all the way
+        // out.
+        let (at, p) = camera_after(Some(0.6), 0.0, &behind, 1.0, 120);
+        assert!((p.side - 0.4).abs() < 1e-3 && along(at, &p), "{} to the side by a wall 0.6 m off", p.side);
+        let mut world = floor_world(Some(0.6));
+        let mut p = third_person_at(&mut world, 0.0, 0.0);
+        (p.yaw, p.pitch, p.aim, p.zoom, p.side) = (0.0, 0.0, 1.0, 1.5, behind.shoulder_offset);
+        view(&mut p, &mut world, &behind, DT);
+        assert!((p.side - 0.4).abs() < 1e-3, "{} to the side the frame the wall's there", p.side);
+        let (_, p) = camera_after(Some(0.6), -2.0, &behind, 1.0, 120);
+        assert!((p.side - behind.shoulder_offset).abs() < 1e-3);
+        // First person: the eye.
+        let mut world = floor_world(None);
+        let mut p = third_person_at(&mut world, 0.0, 0.0);
+        (p.third_person, p.aim) = (false, 1.0);
+        assert_eq!(view(&mut p, &mut world, &behind, DT), p.eye());
+        assert_eq!(p.side, 0.0);
+    }
+
+    #[test]
+    fn aiming_in_third_person_it_faces_where_the_camera_looks_and_steps_sideways() {
+        let mut world = floor_world(None);
+        let settings = PlayerSettings::default();
+        // Facing off to the left, the camera looking along -z, aiming and
+        // pressing right: turned to face along -z, going along +x.
+        let mut p = third_person_at(&mut world, 0.0, 0.0);
+        (p.yaw, p.heading, p.aiming) = (0.0, 1.2, true);
+        hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::X, ..default() }, 60);
+        assert!(p.heading.abs() < 0.01, "heading {}", p.heading);
+        assert!((p.vel.x - settings.walk_speed).abs() < 0.05 && p.vel.z.abs() < 0.05, "going {}", p.vel);
+        // Back, still facing ahead.
+        hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::NEG_Y, ..default() }, 60);
+        assert!(p.heading.abs() < 0.01 && (p.vel.z - settings.walk_speed).abs() < 0.05, "heading {}, going {}", p.heading, p.vel);
+        // Not aiming, it turns to run the way it's pressed.
+        p.aiming = false;
+        hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::X, ..default() }, 60);
+        assert!(wrap(p.heading + FRAC_PI_2).abs() < 0.05, "heading {}", p.heading);
+    }
+
+    #[test]
+    fn middle_click_aims_magnifying_the_view_and_slowing_the_mouse_alike() {
+        use bevy::ecs::system::RunSystemOnce;
+        let app = |weapon: Weapon, player: Player| {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(DT));
+            w.insert_resource(time);
+            let mut mouse = ButtonInput::<MouseButton>::default();
+            mouse.press(MouseButton::Middle);
+            w.insert_resource(mouse);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(PlayerSettings { weapon, ..default() });
+            w.insert_resource(player);
+            w.insert_resource(AccumulatedMouseMotion { delta: Vec2::new(10.0, 0.0) });
+            w.insert_resource(crate::gravity::Grip::default());
+            w
+        };
+        let frames = (AIM_TIME / DT).ceil() as usize;
+        // The railgun, in first person: all the way in after the aim's
+        // time, its scope's zoom; the view that much narrower (as the
+        // tangents of half of it go) and the mouse turning that much slower.
+        let mut w = app(Weapon::Rail, Player::default());
+        for _ in 0..frames {
+            w.run_system_once(aim).unwrap();
+        }
+        let s = w.resource::<PlayerSettings>().clone();
+        let p = w.resource::<Player>();
+        assert!(p.aiming && p.aim == 1.0 && p.magnified() == s.scope_zoom, "aim {}, zoom {}", p.aim, p.magnified());
+        let tan = |deg: f32| (deg.to_radians() * 0.5).tan();
+        assert!((tan(s.fov) / tan(p.fov(s.fov)) - s.scope_zoom).abs() < 1e-4);
+        let yaw = p.yaw;
+        w.run_system_once(mouse_look).unwrap();
+        let turned = yaw - w.resource::<Player>().yaw;
+        assert!((turned - 10.0 * s.sensitivity * 0.002 / s.scope_zoom).abs() < 1e-6, "turned {turned}");
+        // Let go: back out as quickly.
+        w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Middle);
+        for _ in 0..frames {
+            w.run_system_once(aim).unwrap();
+        }
+        let p = w.resource::<Player>();
+        assert!(!p.aiming && p.aim == 0.0 && p.magnified() == 1.0 && p.fov(s.fov) == s.fov);
+        // In third person, no further in than down the sights.
+        let mut w = app(Weapon::Rail, Player { third_person: true, ..default() });
+        for _ in 0..frames {
+            w.run_system_once(aim).unwrap();
+        }
+        assert_eq!(w.resource::<Player>().magnified(), s.aim_zoom);
+        // Not with the gravity gun (whose middle click freezes), nor lying
+        // limp, nor with the mouse busy with a menu.
+        let mut cases = vec![app(Weapon::Gravity, Player::default()), app(Weapon::Gun, Player { limp: true, ..default() }), app(Weapon::Gun, Player::default())];
+        cases[2].resource_mut::<GameState>().menu_open = true;
+        for mut w in cases {
+            w.run_system_once(aim).unwrap();
+            assert!(!w.resource::<Player>().aiming && w.resource::<Player>().aim == 0.0);
+        }
     }
 
     /// Gliding from high over the floor, ahead along -z at `speed`.

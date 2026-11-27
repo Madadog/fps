@@ -6,7 +6,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
-use crate::player::{BodyShape, DashMode, MoveMode, Player};
+use crate::player::{BodyShape, DashMode, MoveMode, Player, Shoulder};
 use crate::sky::{SkyPreset, SkySettings};
 use crate::procedural::{Barrier, BlockShape, CityLayout, Group, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
@@ -1082,6 +1082,7 @@ const CONTROLS: &[(&str, &[(&str, &str)])] = &[
             ("R", "reload"),
             ("Y", "drop the one in hand"),
             ("left click", "shoot / throw / swing / draw"),
+            ("middle click", "aim (hold)"),
         ],
     ),
     ("", &[("right click", "ride the javelin, call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool")]),
@@ -2080,6 +2081,25 @@ fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut boo
         .weak(),
     );
     ui.add_space(4.0);
+    ui.label(egui::RichText::new("Aiming").strong());
+    egui::Grid::new("aiming").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Zoom", |ui| {
+            ui.add(egui::Slider::new(&mut p.aim_zoom, 1.0..=4.0).suffix("×").text("down the sights"));
+        });
+        row(ui, "Railgun scope", |ui| {
+            ui.add(egui::Slider::new(&mut p.scope_zoom, 1.0..=12.0).suffix("×").logarithmic(true));
+        });
+    });
+    ui.label(
+        egui::RichText::new(
+            "Hold middle click to aim the guns, the launchers, the bow, the javelin and energy balls (the gravity gun's \
+             middle click freezes): in first person a gun comes to the middle, down its sights; in third person the \
+             camera comes in over a shoulder and you face where it looks, stepping sideways and back.",
+        )
+        .small()
+        .weak(),
+    );
+    ui.add_space(4.0);
     ui.label(egui::RichText::new("Third person").strong());
     egui::Grid::new("third_person").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         row(ui, "Turn time", |ui| {
@@ -2096,6 +2116,19 @@ fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut boo
         });
         row(ui, "Camera distance", |ui| {
             ui.add(egui::Slider::new(&mut p.camera_distance, 1.0..=10.0).suffix(" m"));
+        });
+        row(ui, "Camera", |ui| {
+            ui.horizontal(|ui| {
+                for shoulder in Shoulder::ALL {
+                    ui.selectable_value(&mut p.shoulder, shoulder, shoulder.name()).on_hover_text(shoulder.about());
+                }
+            });
+        });
+        row(ui, "Over a shoulder", |ui| {
+            ui.add(egui::Slider::new(&mut p.shoulder_offset, 0.0..=1.5).suffix(" m").text("to the side (aiming too)"));
+        });
+        row(ui, "Aiming distance", |ui| {
+            ui.add(egui::Slider::new(&mut p.aim_distance, 0.8..=6.0).suffix(" m").text("behind, aiming"));
         });
     });
     ui.label(

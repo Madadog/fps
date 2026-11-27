@@ -684,7 +684,7 @@ pub fn show(
     {
         // From the gun to it, in a few wavering pieces.
         let (_, dir) = player.sight();
-        let from = crate::combat::muzzle(&player, Weapon::Gravity, game.models, settings.fov, middle);
+        let from = crate::combat::muzzle(&player, Weapon::Gravity, game.models, player.fov(settings.fov), middle);
         let t = time.elapsed_secs();
         // (Wavering across it and up and down, as the holder stands.)
         let up = player.up();

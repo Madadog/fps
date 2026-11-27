@@ -225,6 +225,24 @@ impl Weapon {
         }
     }
 
+    /// Aimed with middle click: how many times as big aiming makes what's
+    /// ahead look, as `s` has it (the railgun through its scope, the rest
+    /// down their sights). None for those that aren't aimed: empty hands,
+    /// the blades, and the gravity gun (whose middle click freezes).
+    pub fn zoom(self, s: &PlayerSettings) -> Option<f32> {
+        match self {
+            Weapon::Rail => Some(s.scope_zoom),
+            Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rocket | Weapon::Grenade | Weapon::Energy | Weapon::Bow | Weapon::Javelin => Some(s.aim_zoom),
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => None,
+        }
+    }
+
+    /// Aimed down its sights (the guns and launchers): brought into the
+    /// middle of the view as it's aimed. (The others aimed only zoom.)
+    pub fn sighted(self) -> bool {
+        matches!(self, Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rail | Weapon::Rocket | Weapon::Grenade)
+    }
+
     /// Shot along the crosshair, hitting at once (the guns).
     pub fn hitscan(self) -> bool {
         matches!(self, Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rail)
@@ -877,17 +895,32 @@ pub fn muzzle(player: &Player, weapon: Weapon, models: bool, fov: f32, target: V
         return models::avatar_muzzle(player, target, weapon);
     }
     let at = if models {
-        models::gun_muzzle(weapon, fov)
+        models::gun_muzzle(weapon, fov, player.aimed())
     } else {
         // In line with where the sprite's muzzle shows on the screen: the
         // picture is a square [`GUN_SIZE`] of the window's height, standing
-        // on the middle of its bottom edge.
+        // on the middle of its bottom edge (moved, aiming).
         let k = (fov.to_radians() * 0.5).tan();
         let px = sprite_muzzle(weapon);
-        let (x, y) = ((px.x - 16.0) / 32.0 * GUN_SIZE / 50.0, -1.0 + (32.0 - px.y) / 32.0 * GUN_SIZE / 50.0);
+        let moved = sprite_aim(weapon, player.aimed());
+        let (x, y) = (((px.x - 16.0) / 32.0 * GUN_SIZE + moved.x) / 50.0, -1.0 + ((32.0 - px.y) / 32.0 * GUN_SIZE + moved.y) / 50.0);
         Vec3::new(x * k, y * k, -1.0) * 0.4
     };
     player.eye() + player.look_rotation() * at
+}
+
+/// How far up a sighted weapon's sprite comes, aimed (hundredths of the
+/// window's height).
+const SPRITE_RISE: f32 = 8.0;
+
+/// How far `weapon`'s sprite is moved `aimed` of the way into aiming
+/// (hundredths of the window's height, across and up): a sighted one with
+/// its muzzle under the middle of the view, up a little.
+fn sprite_aim(weapon: Weapon, aimed: f32) -> Vec2 {
+    if !weapon.sighted() {
+        return Vec2::ZERO;
+    }
+    Vec2::new(-(sprite_muzzle(weapon).x - 16.0) / 32.0 * GUN_SIZE, SPRITE_RISE) * aimed
 }
 
 /// How a gun shoots: how many pellets at once, how widely they scatter
@@ -966,7 +999,7 @@ fn fire(
     }
     let rng = rng.get_or_insert_with(|| Rng::new(0x5CA7_7E12));
     let by = (Side::Ally.firing(settings.friendly_fire), Who::Player);
-    let from = muzzle(&player, weapon, game.models, settings.fov, eye + aim * 30.0);
+    let from = muzzle(&player, weapon, game.models, player.fov(settings.fov), eye + aim * 30.0);
     let mut cried = Vec::new();
     for _ in 0..burst.pellets {
         let dir = scatter(aim, burst.spread, rng);
@@ -1244,12 +1277,15 @@ fn show_weapon(
     let raise = (combat.since_switch / RAISE).min(1.0);
     let drop = drop.max((1.0 - raise).powi(2));
     let jitter = Vec2::new((held.time * 71.0).sin(), (held.time * 53.0).cos()) * 0.35 * shake;
-    // Reloading: dipped down and tilted over.
+    // Reloading: dipped down and tilted over (and out of the aim).
     let dip = arsenal.dip * arsenal.dip * (3.0 - 2.0 * arsenal.dip);
-    node.margin.left = Val::Vh(-GUN_SIZE / 2.0 + held.bob.sin() * 1.6 * held.sway + jitter.x + 4.0 * dip);
+    // Aimed: moved over to the middle and up, and steadier.
+    let moved = sprite_aim(weapon, player.aimed() * (1.0 - dip));
+    let sway = held.sway * (1.0 - 0.75 * player.aimed());
+    node.margin.left = Val::Vh(-GUN_SIZE / 2.0 + held.bob.sin() * 1.6 * sway + jitter.x + 4.0 * dip + moved.x);
     // (Dipped by a landing as the models are: see `models::sway`.)
     let landed = hand.dip() * LANDED;
-    node.bottom = Val::Vh(-(held.bob * 2.0).cos().abs() * 1.2 * held.sway - kick - drop * GUN_SIZE + jitter.y - DIP * dip - landed);
+    node.bottom = Val::Vh(-(held.bob * 2.0).cos().abs() * 1.2 * sway - kick - drop * GUN_SIZE + jitter.y - DIP * dip - landed + moved.y);
     let tilt = Rot2::radians(0.45 * dip);
     if turned.rotation != tilt {
         turned.rotation = tilt;
