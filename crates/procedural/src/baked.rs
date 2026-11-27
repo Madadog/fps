@@ -151,9 +151,13 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
         floor,
         buildings,
         built,
+        pull,
     } = w;
     if !build.pieces.is_empty() || !build.links.is_empty() || floor.is_some() {
         return Err("a world with props or a moving floor can't be baked yet".into());
+    }
+    if !pull.level() || nav.even {
+        return Err("a world with masses of its own to pull can't be baked yet".into());
     }
     if built.len() != buildings.len() {
         return Err("a world with buildings not built can't be baked".into());
@@ -190,7 +194,7 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
     for b in buildings {
         o.building(b, plain)?;
     }
-    let NavGraph { nodes, edges, adj, indoor, covered, building, grid: _, free: _ } = nav;
+    let NavGraph { nodes, edges, adj, indoor, covered, building, even: _, grid: _, free: _ } = nav;
     o.vec3s(nodes)?;
     o.len(edges.len())?;
     for NavEdge { a, b, via, cost, jumps, width } in edges {
@@ -264,7 +268,7 @@ fn get(i: &mut In) -> Result<World, String> {
             _ => return Err("the ways about not all there".into()),
         }
     }
-    let nav = NavGraph { nodes, edges, adj, indoor: i.bools()?, covered: i.bools()?, building: i.steps()?, grid: Default::default(), free: Vec::new() };
+    let nav = NavGraph { nodes, edges, adj, indoor: i.bools()?, covered: i.bools()?, building: i.steps()?, even: false, grid: Default::default(), free: Vec::new() };
     let (start, goal) = (i.u32()?, i.u32()?);
     let (facing, min, max) = (i.vec3()?, i.vec3()?, i.vec3()?);
     let (cell, summary, details, route, water, surf) = (i.f32()?, i.str()?, i.str()?, i.f32()?, i.some()?, i.u8()? != 0);
@@ -311,6 +315,7 @@ fn get(i: &mut In) -> Result<World, String> {
         floor: None,
         buildings,
         built: Vec::new(),
+        pull: Default::default(),
     })
 }
 

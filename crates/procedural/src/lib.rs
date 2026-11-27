@@ -9,7 +9,8 @@
 //! Procedural worlds ([`Kind`]), sorted into categories ([`Group`]):
 //! landscapes (terrain, a mountain with a path round it, a canyon, caves, a
 //! floor of rolling waves), those in the sky (floating islands, a
-//! staircase of blocks, pillars hanging over far-off ground), the built
+//! staircase of blocks, pillars hanging over far-off ground, planetoids
+//! that each pull towards themselves: [`pull`]), the built
 //! (cities, a megastructure, a castle), tracks (a floating course, surf
 //! maps, a skate park) and two for testing the physics on (a field of
 //! towers, a proving ground:
@@ -45,6 +46,8 @@ pub mod mesher;
 mod metro;
 mod mountain;
 mod noise;
+mod planetoids;
+pub mod pull;
 pub mod reshape;
 mod skate;
 mod stairs;
@@ -71,6 +74,7 @@ pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
 pub use megastructure::MegaSettings;
 pub use mesh::{MAT_COUNT, Mat, Pane};
 pub use mountain::MountainSettings;
+pub use planetoids::{PlanetoidSettings, Shell};
 pub use skate::SkateSettings;
 pub use stairs::{BlockShape, StairPattern, StairSettings};
 pub use surf::SurfSettings;
@@ -99,6 +103,7 @@ pub enum Kind {
     Caves,
     Castle,
     Skate,
+    Planetoids,
     /// For testing the physics on.
     Towers,
     Proving,
@@ -106,7 +111,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, category by category ([`Group::kinds`]).
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Terrain,
         Kind::Mountain,
         Kind::Canyon,
@@ -115,6 +120,7 @@ impl Kind {
         Kind::Islands,
         Kind::Staircase,
         Kind::Columns,
+        Kind::Planetoids,
         Kind::City,
         Kind::Megastructure,
         Kind::Castle,
@@ -141,6 +147,7 @@ impl Kind {
             Kind::Caves => "Caves",
             Kind::Castle => "Castle",
             Kind::Skate => "Skate park",
+            Kind::Planetoids => "Planetoids",
             Kind::Towers => "Towers",
             Kind::Proving => "Proving ground",
         }
@@ -191,7 +198,7 @@ impl Group {
     pub fn about(self) -> &'static str {
         match self {
             Group::Landscapes => "Ground to roam, drive and fly over, and to reshape.",
-            Group::Sky => "Things hanging in the air, to cross on foot: off any edge is a fall.",
+            Group::Sky => "Things hanging in the air, to cross on foot: off any edge is a fall (but for planetoids, each with a down of its own).",
             Group::Built => "Streets and buildings, to go into and climb.",
             Group::Tracks => "Made to be ridden: a road, ramps to surf, a park to skate.",
             Group::Tests => "Flat ground with things built of props standing ready, for trying the physics on.",
@@ -202,7 +209,7 @@ impl Group {
     pub fn kinds(self) -> &'static [Kind] {
         match self {
             Group::Landscapes => &[Kind::Terrain, Kind::Mountain, Kind::Canyon, Kind::Caves, Kind::Waves],
-            Group::Sky => &[Kind::Islands, Kind::Staircase, Kind::Columns],
+            Group::Sky => &[Kind::Islands, Kind::Staircase, Kind::Columns, Kind::Planetoids],
             Group::Built => &[Kind::City, Kind::Megastructure, Kind::Castle],
             Group::Tracks => &[Kind::Course, Kind::Surf, Kind::Skate],
             Group::Tests => &[Kind::Towers, Kind::Proving],
@@ -227,6 +234,7 @@ pub struct ProcSettings {
     pub caves: CaveSettings,
     pub castle: CastleSettings,
     pub skate: SkateSettings,
+    pub planetoids: PlanetoidSettings,
     pub towers: TowerSettings,
     pub proving: ProvingSettings,
     /// Park a vehicle of each kind near the start, where there's room.
@@ -251,6 +259,7 @@ impl Default for ProcSettings {
             caves: CaveSettings::default(),
             castle: CastleSettings::default(),
             skate: SkateSettings::default(),
+            planetoids: PlanetoidSettings::default(),
             towers: TowerSettings::default(),
             proving: ProvingSettings::default(),
             vehicles: true,
@@ -278,6 +287,10 @@ impl ProcSettings {
             Kind::Caves => Kind::Caves.name().to_string(),
             Kind::Castle => Kind::Castle.name().to_string(),
             Kind::Skate => Kind::Skate.name().to_string(),
+            Kind::Planetoids => match self.planetoids.shell {
+                Shell::None => Kind::Planetoids.name().to_string(),
+                shell => format!("Planetoids ({})", shell.name().to_lowercase()),
+            },
             Kind::Towers | Kind::Proving => self.kind.name().to_string(),
         }
     }
@@ -315,6 +328,10 @@ pub struct NavGraph {
     /// one of its nodes; none out of doors). A way from one place to
     /// another goes through no other building.
     pub building: Vec<u32>,
+    /// With no one way up for all of it (a world of planetoids: see
+    /// [`pull`]), the nearest node is the nearest, heights counting no
+    /// more than across ([`NavGraph::nearest`]).
+    pub even: bool,
     /// The nodes binned by where they are across, for [`NavGraph::nearest`]:
     /// made the first time it's wanted, and again once more are added.
     grid: OnceLock<NodeGrid>,
@@ -575,9 +592,15 @@ impl NavGraph {
         path
     }
 
+    /// How many times over a difference in height counts (squared), finding
+    /// the nearest node.
+    fn tall(&self) -> f32 {
+        if self.even { 1.0 } else { 4.0 }
+    }
+
     /// The node nearest to `p`, counting height differences double so the
     /// ground under a bridge doesn't win over the bridge (of those as near,
-    /// the first). It looks in the grid's columns about `p`, ring by ring
+    /// the first; not where there's no one way up: [`NavGraph::even`]). It looks in the grid's columns about `p`, ring by ring
     /// outwards, until those further out are further across than the
     /// nearest found so far is all told.
     pub fn nearest(&self, p: Vec3) -> Option<u32> {
@@ -596,9 +619,10 @@ impl NavGraph {
         if grid.count != Some(self.nodes.len()) || !p.is_finite() {
             return self.nearest_of_all(p, wanted);
         }
+        let tall = self.tall();
         let key = |n: &Vec3| {
             let d = *n - p;
-            d.x * d.x + d.z * d.z + 4.0 * d.y * d.y
+            d.x * d.x + d.z * d.z + tall * d.y * d.y
         };
         let (cx, cz) = grid.at(p.xz());
         let (nx, nz) = (grid.dims.0 as isize, grid.dims.1 as isize);
@@ -642,9 +666,10 @@ impl NavGraph {
     /// [`NavGraph::nearest`] counts it), nearest first.
     pub fn near(&self, p: Vec3, reach: f32) -> Vec<u32> {
         let grid = self.grid.get_or_init(|| NodeGrid::new(&self.nodes));
+        let tall = self.tall();
         let key = |n: &Vec3| {
             let d = *n - p;
-            d.x * d.x + d.z * d.z + 4.0 * d.y * d.y
+            d.x * d.x + d.z * d.z + tall * d.y * d.y
         };
         let mut found: Vec<(f32, u32)> = Vec::new();
         if grid.count != Some(self.nodes.len()) || !p.is_finite() {
@@ -665,9 +690,10 @@ impl NavGraph {
 
     /// [`NavGraph::nearest_where`], looking at every node.
     fn nearest_of_all(&self, p: Vec3, wanted: impl Fn(u32) -> bool) -> Option<u32> {
+        let tall = self.tall();
         let key = |n: &Vec3| {
             let d = *n - p;
-            d.x * d.x + d.z * d.z + 4.0 * d.y * d.y
+            d.x * d.x + d.z * d.z + tall * d.y * d.y
         };
         (0..self.nodes.len() as u32).filter(|k| wanted(*k)).min_by(|&a, &b| key(&self.nodes[a as usize]).total_cmp(&key(&self.nodes[b as usize])))
     }
@@ -757,6 +783,9 @@ pub struct World {
     /// [`World::panes`] and [`World::lamps`] are its own.
     pub buildings: Vec<building::Building>,
     pub built: Vec<building::Built>,
+    /// Which way is down in it: straight down everywhere, but in a world
+    /// with masses of its own ([`pull`]).
+    pub pull: pull::Field,
 }
 
 impl World {
@@ -845,6 +874,7 @@ fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary:
         fall: None,
         sight: None,
         floor: None,
+        pull: pull::Field::default(),
     }
 }
 
@@ -914,6 +944,7 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Caves => caves::generate(&s.caves, seed),
         Kind::Castle => castle::generate(&s.castle, seed),
         Kind::Skate => skate::generate(&s.skate, seed),
+        Kind::Planetoids => planetoids::generate(&s.planetoids, seed),
         Kind::Towers => testbed::towers(&s.towers, seed),
         Kind::Proving => testbed::proving(&s.proving, seed),
     }
@@ -993,6 +1024,10 @@ mod tests {
         for (size, height, bowls, obstacles) in [(70.0, 2.2, 1, 0.6), (40.0, 1.0, 0, 0.0), (140.0, 3.6, 3, 1.0)] {
             let skate = SkateSettings { size, height, bowls, obstacles, ..SkateSettings::default() };
             v.push((format!("skate park {size} {height}"), ProcSettings { kind: Kind::Skate, skate, ..ProcSettings::default() }));
+        }
+        for (count, shell, bridges) in [(7, Shell::None, true), (5, Shell::Bowl, true), (6, Shell::Capped, true), (8, Shell::None, false)] {
+            let planetoids = PlanetoidSettings { count, shell, bridges, gap: 4.0, shell_radius: 70.0, shell_length: 180.0, ..PlanetoidSettings::default() };
+            v.push((format!("planetoids {count} {shell:?} {bridges}"), ProcSettings { kind: Kind::Planetoids, planetoids, ..ProcSettings::default() }));
         }
         for heap in [60, 0] {
             let proving = ProvingSettings { heap, ..ProvingSettings::default() };
@@ -1116,7 +1151,7 @@ mod tests {
     #[test]
     fn same_seed_same_world() {
         // (Every fourth, and all of the newest kinds.)
-        let newest = |label: &str| ["canyon", "caves", "castle", "skate"].iter().any(|kind| label.starts_with(kind));
+        let newest = |label: &str| ["canyon", "caves", "castle", "skate", "planetoids"].iter().any(|kind| label.starts_with(kind));
         for (_, (label, s)) in variants().into_iter().enumerate().filter(|(k, (label, _))| k % 4 == 0 || newest(label)) {
             let (a, b) = (generate(&s, 9).unwrap(), generate(&s, 9).unwrap());
             assert!(a.collision == b.collision && a.goal == b.goal, "{label}");

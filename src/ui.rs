@@ -2939,6 +2939,69 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
             );
             ui.end_row();
         }
+        Kind::Planetoids => {
+            let k = &mut s.planetoids;
+            row(ui, "Planetoids", |ui| {
+                ui.add(egui::Slider::new(&mut k.count, 1..=40).text("fewer, if no more fit in the shell"));
+            });
+            row(ui, "Size", |ui| {
+                ui.add(egui::Slider::new(&mut k.size, 6.0..=45.0).suffix(" m").text("a round one's radius"));
+            });
+            row(ui, "Variety", |ui| {
+                ui.add(egui::Slider::new(&mut k.variety, 0.0..=1.0).text("in their sizes").fixed_decimals(2));
+            });
+            row(ui, "Shapes", |ui| {
+                ui.add(egui::Slider::new(&mut k.shapes, 0.0..=1.0).text("blocks, pills, drums and rings among the round ones").fixed_decimals(2));
+            });
+            row(ui, "Gap", |ui| {
+                ui.add(egui::Slider::new(&mut k.gap, 2.0..=40.0).suffix(" m").text("between their surfaces (near enough is a jump)"));
+            });
+            row(ui, "Beams", |ui| {
+                ui.checkbox(&mut k.bridges, "Between them, to walk along (and pillars from the shell)");
+            });
+            row(ui, "Bumps", |ui| {
+                ui.add(egui::Slider::new(&mut k.bumps, 0.0..=1.0).text("hills on the round ones").fixed_decimals(2));
+            });
+            row(ui, "Trees", |ui| {
+                ui.add(egui::Slider::new(&mut k.trees, 0.0..=1.0).fixed_decimals(2));
+            });
+            row(ui, "Shell", |ui| {
+                egui::ComboBox::from_id_salt("planetoid_shell").selected_text(k.shell.name()).show_ui(ui, |ui| {
+                    for shell in procedural::Shell::ALL {
+                        ui.selectable_value(&mut k.shell, shell, shell.name());
+                    }
+                });
+            });
+            if k.shell != procedural::Shell::None {
+                row(ui, "Shell radius", |ui| {
+                    ui.add(egui::Slider::new(&mut k.shell_radius, 40.0..=300.0).suffix(" m"));
+                });
+                if k.shell.long() {
+                    row(ui, "Shell length", |ui| {
+                        ui.add(egui::Slider::new(&mut k.shell_length, 60.0..=600.0).suffix(" m"));
+                    });
+                }
+                if k.shell == procedural::Shell::Bowl {
+                    row(ui, "Bowl depth", |ui| {
+                        ui.add(egui::Slider::new(&mut k.shell_depth, 0.15..=1.5).text("of its radius (1: half a ball)").fixed_decimals(2));
+                    });
+                }
+                row(ui, "Shell bumps", |ui| {
+                    ui.add(egui::Slider::new(&mut k.shell_bumps, 0.0..=1.0).text("hilly ground mixed in over its inside").fixed_decimals(2));
+                });
+                ui.label("");
+                note(ui, k.shell.about());
+                ui.end_row();
+            }
+            ui.label("");
+            note(
+                ui,
+                "Little planets and geometric shapes hanging in space, each pulling towards its own surface: whatever's \
+                 nearest is down. Walk all the way round one, along a beam on any side of it, or jump under another near \
+                 enough and fall up onto it. The start's on top of the first; the goal's as far off as can be walked.",
+            );
+            ui.end_row();
+        }
         Kind::Surf => {
             let f = &mut s.surf;
             row(ui, "Stages", |ui| {

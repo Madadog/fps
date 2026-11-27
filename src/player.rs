@@ -44,6 +44,7 @@ use crate::collision::{CollisionWorld, Contact, depenetrate, depenetrate_cylinde
 use crate::combat::Weapon;
 use crate::enemies::Landed;
 use crate::javelin::{Flight, LEAD};
+use crate::procedural::pull::Frame;
 use crate::sfx::{Sfx, Sound};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, OutOfBounds, PlayerSettings};
 
@@ -301,6 +302,12 @@ pub struct Player {
     /// Centre of the collision shape.
     pub pos: Vec3,
     pub vel: Vec3,
+    /// The body's own axes as they lie in the world: its y is the way up
+    /// where it stands ([`Frame`]). In a level world that's the world's
+    /// own, always; in one with masses that pull it follows the pull
+    /// ([`CollisionWorld::pull`]) as the body goes. `yaw`, `pitch` and
+    /// `heading` are angles in it, not in the world's axes.
+    pub frame: Frame,
     pub yaw: f32,
     pub pitch: f32,
     pub mode: MoveMode,
@@ -392,9 +399,14 @@ pub struct Player {
 }
 
 impl Player {
+    /// Which way up is for the body, in the world ([`Player::frame`]).
+    pub fn up(&self) -> Vec3 {
+        self.frame.up()
+    }
+
     pub fn eye(&self) -> Vec3 {
         match self.mode {
-            MoveMode::Walk => self.pos + Vec3::Y * (EYE - self.crouch),
+            MoveMode::Walk => self.pos + self.up() * (EYE - self.crouch),
             _ => self.pos,
         }
     }
@@ -411,12 +423,12 @@ impl Player {
     /// in one that holds the view in its frame ([`Seat::framed`]), in third
     /// person too.
     pub fn look_rotation(&self) -> Quat {
-        let look = Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0);
         match self.seat {
+            // (In the vehicle's own axes, not the body's.)
             Some(seat) if (!self.third_person || seat.framed) && !self.puppet => {
-                seat.rot * Quat::from_rotation_x(-seat.tilt) * Quat::from_rotation_y(-self.heading) * look
+                seat.rot * Quat::from_rotation_x(-seat.tilt) * Quat::from_rotation_y(-self.heading) * Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
             }
-            _ => look,
+            _ => self.frame.look(self.yaw, self.pitch),
         }
     }
 

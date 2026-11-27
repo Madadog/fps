@@ -131,7 +131,7 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf|skate|staircase|columns|mountain|waves|canyon|caves|castle|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|skate|staircase|columns|mountain|waves|canyon|caves|castle|planetoids|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -160,7 +160,12 @@
 //!   ramparts (m, how high the walls), round (0|1: its towers), keep
 //!   (storeys), moat (0|1), ward (0 to 1: how much stands in it), trees;
 //!   skate (the skate park): extent (m long), ramps (m high), bowls,
-//!   obstacles and rails (0 to 1), posts (0|1: its lamps);
+//!   obstacles and rails (0 to 1), posts (0|1: its lamps); planetoids:
+//!   planetoids (how many), planetsize (m), variety and geometric (0 to
+//!   1: how much they differ in size, how many are shapes), gap (m),
+//!   bridges (0|1: beams between them), bumps and trees (0 to 1), shell
+//!   (none|sphere|bowl|cylinder|capped|half), shellradius / shelllength
+//!   (m), shelldepth (a bowl's, of its radius), shellbumps (0 to 1);
 //!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
@@ -1159,6 +1164,7 @@ fn apply_preset(
             "caves" => Kind::Caves,
             "castle" => Kind::Castle,
             "skate" | "skatepark" => Kind::Skate,
+            "planetoids" | "planets" => Kind::Planetoids,
             "towers" => Kind::Towers,
             "proving" => Kind::Proving,
             _ => Kind::Islands,
@@ -1177,6 +1183,9 @@ fn apply_preset(
     if let Some(v) = shot.get("walls") {
         s.procedural.towers.walls = v == "1";
     }
+    if let Some(shell) = shot.get("shell").and_then(crate::procedural::Shell::named) {
+        s.procedural.planetoids.shell = shell;
+    }
     if let Some(v) = shot.get("pattern") {
         let found = StairPattern::ALL.into_iter().find(|p| p.name().to_lowercase().split(' ').any(|w| w.starts_with(&v.to_lowercase())));
         s.procedural.stairs.pattern = found.unwrap_or_default();
@@ -1194,6 +1203,7 @@ fn apply_preset(
     let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
     let (towers, proving, stairs, columns, mountain) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs, &mut ps.columns, &mut ps.mountain);
     let (waves, canyon, caves, castle, skate) = (&mut ps.waves, &mut ps.canyon, &mut ps.caves, &mut ps.castle, &mut ps.skate);
+    let planets = &mut ps.planetoids;
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
@@ -1203,7 +1213,17 @@ fn apply_preset(
             "gap" => {
                 isl.gap = v;
                 columns.gap = v;
+                planets.gap = v;
             }
+            "planetoids" => planets.count = v as u32,
+            "planetsize" => planets.size = v,
+            "variety" => planets.variety = v,
+            "geometric" => planets.shapes = v,
+            "bumps" => planets.bumps = v,
+            "shellradius" => planets.shell_radius = v,
+            "shelllength" => planets.shell_length = v,
+            "shelldepth" => planets.shell_depth = v,
+            "shellbumps" => planets.shell_bumps = v,
             "pillars" => columns.count = v as u32,
             "narrowest" => columns.narrowest = v,
             "widest" => columns.widest = v,
@@ -1215,7 +1235,10 @@ fn apply_preset(
             "floor" => canyon.width = v,
             "winding" => canyon.winding = v,
             "branches" => canyon.branches = v as u32,
-            "bridges" => canyon.bridges = v as u32,
+            "bridges" => {
+                canyon.bridges = v as u32;
+                planets.bridges = v != 0.0;
+            }
             "stream" => canyon.stream = v != 0.0,
             "chambers" => caves.chambers = v as u32,
             "chamber" => caves.size = v,
@@ -1254,6 +1277,7 @@ fn apply_preset(
                 mountain.trees = v;
                 canyon.trees = v;
                 castle.trees = v;
+                planets.trees = v;
             }
             "extent" => {
                 ter.size = v;

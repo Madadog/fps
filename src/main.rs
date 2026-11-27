@@ -930,7 +930,26 @@ impl CurrentWorld {
                     Dim::Three => c,
                 }
             }
-            Level::Procedural(w) => w.floor_at(cell) + Vec3::Y * STAND,
+            Level::Procedural(w) => w.floor_at(cell) + self.up(w.floor_at(cell)) * STAND,
+        }
+    }
+
+    /// Which way up is at `p`: straight up, but in a world with masses of
+    /// its own that pull ([`procedural::pull`]; the collision world has the
+    /// same, for whatever moves through it: `CollisionWorld::pull`).
+    pub fn up(&self, p: Vec3) -> Vec3 {
+        match &self.level {
+            Level::Procedural(w) => w.pull.up(p),
+            Level::Maze { .. } => Vec3::Y,
+        }
+    }
+
+    /// Whether down is the same everywhere in it (as in every world but
+    /// those with masses of their own).
+    pub fn level(&self) -> bool {
+        match &self.level {
+            Level::Procedural(w) => w.pull.level(),
+            Level::Maze { .. } => true,
         }
     }
 
@@ -963,7 +982,7 @@ impl CurrentWorld {
                 }
             }
             // (Where a floor moves, on it as it is now.)
-            Level::Procedural(w) => w.floor_at(w.goal) + Vec3::Y * 1.3,
+            Level::Procedural(w) => w.floor_at(w.goal) + self.up(w.floor_at(w.goal)) * 1.3,
         }
     }
 
@@ -1108,7 +1127,7 @@ impl CurrentWorld {
                     Some(floor) => Vec3::new(p.x, floor.height_now(Vec2::new(p.x, p.z)), p.z),
                     None => p,
                 };
-                return w.nav.route_points(path).into_iter().map(|p| on(p) + Vec3::Y * 0.3).collect();
+                return w.nav.route_points(path).into_iter().map(|p| on(p) + self.up(p) * 0.3).collect();
             }
         };
         let lift = if maze.geo.dim == Dim::Two { Vec3::Y * 0.12 } else { Vec3::ZERO };
@@ -1176,8 +1195,10 @@ impl CurrentWorld {
         match &self.level {
             Level::Maze { maze, .. } => cell == Some(maze.goal),
             Level::Procedural(_) => {
+                // (Within reach across the ground, and no higher or lower.)
                 let g = self.goal_position();
-                Vec2::new(pos.x - g.x, pos.z - g.z).length() < 2.5 && (pos.y - g.y).abs() < 2.5
+                let (up, d) = (self.up(g), pos - g);
+                (d - up * d.dot(up)).length() < 2.5 && d.dot(up).abs() < 2.5
             }
         }
     }
@@ -1530,6 +1551,10 @@ pub(crate) fn regenerate(
         Level::Maze { .. } => None,
     };
     let mut collision = CollisionWorld::with_floor(collision, panes, cell, floor);
+    // (Which way is down in it: [`procedural::pull`].)
+    if let Level::Procedural(w) = &level {
+        collision.pull = w.pull.clone();
+    }
     // Its buildings that are kept as rooms, each drawn on its own (see
     // `rooms`).
     let mut standing = rooms::Standing::default();
@@ -1578,19 +1603,23 @@ pub(crate) fn regenerate(
     if !settings.enclosed() {
         // A beam of light marking the goal from anywhere in an open world,
         // reaching well above everything else. (Light: it casts no shadow.)
+        // (Straight up from it, whichever way that is there.)
         let base = goal.y - 1.3;
         let height = (current.bounds().1.y - base + 60.0).max(120.0);
+        let up = current.up(goal);
+        let stood = if current.level() { Quat::IDENTITY } else { Quat::from_rotation_arc(Vec3::Y, up) };
         commands.spawn((
             MazeEntity,
             Beacon(height),
             bevy::light::NotShadowCaster,
             Mesh3d(assets.beacon_mesh.clone()),
             MeshMaterial3d(assets.beacon_material.clone()),
-            Transform::from_translation(Vec3::new(goal.x, base + height / 2.0, goal.z))
-                .with_scale(Vec3::new(1.0, height, 1.0)),
+            Transform::from_translation(goal + up * (height / 2.0 - 1.3)).with_rotation(stood).with_scale(Vec3::new(1.0, height, 1.0)),
         ));
     }
 
+    // (Stood the way that's up there.)
+    player.frame = procedural::pull::Frame::upright(current.up(current.cell_eye(current.start())));
     player.place(current.cell_eye(current.start()), current.start_facing());
     tracker.cell = None;
     tracker.path.clear();
@@ -1725,16 +1754,17 @@ fn animate_goal(
 ) {
     let t = time.elapsed_secs();
     let riding = current.as_ref().filter(|c| matches!(c.level, Level::Procedural(_))).map(|c| c.goal_position());
+    let up = |at: Vec3| current.as_ref().map_or(Vec3::Y, |c| c.up(at));
     for (mut goal, mut tf) in &mut goals {
         if let Some(at) = riding {
             goal.base = at;
         }
-        tf.translation = goal.base + Vec3::Y * (t * 2.0).sin() * 0.15;
+        tf.translation = goal.base + up(goal.base) * (t * 2.0).sin() * 0.15;
         tf.rotation = Quat::from_euler(EulerRot::YXZ, t * 0.9, t * 0.6, 0.0);
     }
     if let Some(at) = riding {
         for (beacon, mut tf) in &mut beacons {
-            tf.translation.y = at.y - 1.3 + beacon.0 / 2.0;
+            tf.translation = at + up(at) * (beacon.0 / 2.0 - 1.3);
         }
     }
 }

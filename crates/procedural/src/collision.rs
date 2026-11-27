@@ -161,6 +161,10 @@ pub struct CollisionWorld {
     pub water: f32,
     /// A surf map's: steep slopes are slid on (the game's `player`).
     pub surf: bool,
+    /// Which way is down in it ([`crate::pull`]): straight down everywhere
+    /// (level), but in a world with masses of its own. Whatever moves
+    /// through the world has it from here.
+    pub pull: crate::pull::Field,
     /// Moving boxes, refreshed every frame by the physics
     /// ([`Self::boxes`]), and where they are for finding those about
     /// something quickly (none: not worked out for them as they are now).
@@ -272,6 +276,7 @@ impl CollisionWorld {
         let mut world = Self {
             water: f32::NEG_INFINITY,
             surf: false,
+            pull: Default::default(),
             boxes: Vec::new(),
             skip: 0..0,
             inside: 0..0,
@@ -1275,6 +1280,7 @@ const MAX_PUSHES: usize = 8;
 
 /// Push a vertical capsule (segment `pos ± half·Y`, radius `r`; `half = 0`
 /// gives a sphere) out of all triangles and boxes. Adds the contacts.
+/// ([`depenetrate_along`], for one that stands along another way.)
 ///
 /// Contacts are resolved one at a time, deepest first. Next to the triangle
 /// under the capsule, a neighbour's closest point is often the edge they
@@ -1291,7 +1297,22 @@ pub fn depenetrate(
     r: f32,
     contacts: &mut Vec<Contact>,
 ) {
-    let ext = Vec3::new(r, r + half, r) + Vec3::splat(0.25);
+    depenetrate_along(world, scratch, pos, Vec3::Y, half, r, contacts);
+}
+
+/// [`depenetrate`] for a capsule standing along `up` (a unit vector: the
+/// way up is for it, see [`crate::pull`]) rather than y: segment
+/// `pos ± half·up`.
+pub fn depenetrate_along(
+    world: &mut CollisionWorld,
+    scratch: &mut Vec<u32>,
+    pos: &mut Vec3,
+    up: Vec3,
+    half: f32,
+    r: f32,
+    contacts: &mut Vec<Contact>,
+) {
+    let ext = up.abs() * half + Vec3::splat(r + 0.25);
     world.query(*pos - ext, *pos + ext, scratch);
     // Boxes within reach (by bounding sphere); a pile of small cubes could
     // hold more than this, but then the nearest few are what matter. Those
@@ -1313,8 +1334,8 @@ pub fn depenetrate(
     }
     world.box_scratch = about;
     for _ in 0..MAX_PUSHES {
-        let p0 = *pos - Vec3::Y * half;
-        let p1 = *pos + Vec3::Y * half;
+        let p0 = *pos - up * half;
+        let p1 = *pos + up * half;
         let mut best = (r - 1e-4) * (r - 1e-4);
         let mut deepest = None;
         // (Only triangles whose bounds come within its reach: in a busy part
@@ -1387,8 +1408,24 @@ pub fn depenetrate_cylinder(
     r: f32,
     contacts: &mut Vec<Contact>,
 ) {
+    depenetrate_cylinder_along(world, scratch, pos, Vec3::Y, half, r, contacts);
+}
+
+/// [`depenetrate_cylinder`] for a cylinder standing along `up` (a unit
+/// vector) rather than y.
+pub fn depenetrate_cylinder_along(
+    world: &mut CollisionWorld,
+    scratch: &mut Vec<u32>,
+    pos: &mut Vec3,
+    up: Vec3,
+    half: f32,
+    r: f32,
+    contacts: &mut Vec<Contact>,
+) {
     let me = Cylinder::new(half + r, r);
-    let ext = Vec3::new(r, r + half, r) + Vec3::splat(0.25);
+    // (Upright, it's turned no way at all: exactly as it ever was.)
+    let turn = if up == Vec3::Y { Quat::IDENTITY } else { Quat::from_rotation_arc(Vec3::Y, up) };
+    let ext = if up == Vec3::Y { Vec3::new(r, r + half, r) + Vec3::splat(0.25) } else { Vec3::splat((half + r).hypot(r) + 0.25) };
     world.query(*pos - ext, *pos + ext, scratch);
     let mut near: Vec<(u32, SharedShape)> = Vec::new();
     let mut about = std::mem::take(&mut world.box_scratch);
@@ -1403,7 +1440,7 @@ pub fn depenetrate_cylinder(
     }
     world.box_scratch = about;
     for _ in 0..MAX_PUSHES {
-        let at = Pose::from_translation(*pos);
+        let at = Pose::from_parts(*pos, turn);
         // How deep, the way out, where on the surface, and whose.
         let mut deepest: Option<(f32, Vec3, Vec3, Option<u32>)> = None;
         let mut meet = |depth: f32, normal: Vec3, point: Vec3, body: Option<u32>| {

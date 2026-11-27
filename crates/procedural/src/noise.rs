@@ -2,7 +2,7 @@
 
 use std::f32::consts::FRAC_1_SQRT_2 as D;
 
-use bevy_math::Vec2;
+use bevy_math::{Vec2, Vec3};
 
 /// Sixteen evenly spaced unit gradients.
 const GRADS: [(f32, f32); 16] = [
@@ -83,6 +83,39 @@ pub fn ridged(mut p: Vec2, octaves: u32, gain: f32, seed: u32) -> f32 {
     sum / norm
 }
 
+/// [`perlin`] through space: gradient noise, roughly in -1..1, zero at
+/// lattice points (for ground laid over something round, with no seam).
+pub fn perlin3(p: Vec3, seed: u32) -> f32 {
+    let i = p.floor();
+    let f = p - i;
+    let (ix, iy, iz) = (i.x as i32, i.y as i32, i.z as i32);
+    let g = |dx: i32, dy: i32, dz: i32| {
+        let h = hash(ix + dx, iy + dy, seed ^ ((iz + dz) as u32).wrapping_mul(0x9e37_79b9)) >> 28;
+        let (x, y, z) = (f.x - dx as f32, f.y - dy as f32, f.z - dz as f32);
+        // (The twelve edges of a cube, four of them twice.)
+        let (u, v) = (if h < 8 { x } else { y }, if h < 4 { y } else if h == 12 || h == 14 { x } else { z });
+        (if h & 1 == 0 { u } else { -u }) + (if h & 2 == 0 { v } else { -v })
+    };
+    let fade = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let (u, v, w) = (fade(f.x), fade(f.y), fade(f.z));
+    let along = |dy: i32, dz: i32| g(0, dy, dz) + (g(1, dy, dz) - g(0, dy, dz)) * u;
+    let across = |dz: i32| along(0, dz) + (along(1, dz) - along(0, dz)) * v;
+    across(0) + (across(1) - across(0)) * w
+}
+
+/// [`fbm`] through space, of [`perlin3`]. Roughly -1..1.
+pub fn fbm3(mut p: Vec3, octaves: u32, gain: f32, seed: u32) -> f32 {
+    let (mut sum, mut amp, mut norm) = (0.0, 1.0, 0.0);
+    for o in 0..octaves {
+        sum += amp * perlin3(p, seed.wrapping_add(o * 7919));
+        norm += amp;
+        amp *= gain;
+        // (Each octave turned and moved, so the lattices don't line up.)
+        p = Vec3::new(p.x * 1.6 - p.z * 1.2, p.y * 2.0, p.x * 1.2 + p.z * 1.6) + Vec3::new(17.3, 5.7, -9.1);
+    }
+    sum / norm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +133,23 @@ mod tests {
         }
         assert!(hi - lo > 0.8, "{lo}..{hi}");
         assert_ne!(perlin(Vec2::new(0.5, 0.5), 1), perlin(Vec2::new(0.5, 0.5), 2));
+    }
+
+    #[test]
+    fn noise_through_space_is_bounded_varied_and_smooth() {
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for i in 0..6000 {
+            let p = Vec3::new(i as f32 * 0.173, (i / 37) as f32 * 0.291, (i / 11) as f32 * 0.117);
+            let n = fbm3(p, 4, 0.5, 3);
+            assert!(n.is_finite() && n.abs() <= 1.2, "{n}");
+            // (No jumps: across a lattice's faces as within it.)
+            let next = fbm3(p + Vec3::splat(0.002), 4, 0.5, 3);
+            assert!((next - n).abs() < 0.05, "{n} then {next} at {p}");
+            lo = lo.min(n);
+            hi = hi.max(n);
+        }
+        assert!(hi - lo > 0.8, "{lo}..{hi}");
+        assert_eq!(perlin3(Vec3::new(2.0, -3.0, 7.0), 1), 0.0);
+        assert_ne!(perlin3(Vec3::new(0.3, 0.6, 0.8), 1), perlin3(Vec3::new(0.3, 0.6, 0.8), 2));
     }
 }
