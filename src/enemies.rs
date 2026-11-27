@@ -6579,7 +6579,7 @@ mod tests {
     /// got into.
     fn car_at(at: Vec3, id: u32) -> Car {
         let entity = Entity::from_raw_u32(id).unwrap();
-        Car { entity, kind: Kind::Sedan, pos: Vec3::new(at.x, 0.0, at.z), rot: Quat::IDENTITY, fit: true, free: true, claimed: None, driver: None, aboard: Vec::new(), room: 0, riders: Vec::new(), boxes: 0..0 }
+        Car { entity, kind: Kind::Sedan, pos: Vec3::new(at.x, 0.0, at.z), rot: Quat::IDENTITY, up: Vec3::Y, fit: true, free: true, claimed: None, driver: None, aboard: Vec::new(), room: 0, riders: Vec::new(), boxes: 0..0 }
     }
 
     /// `seconds` of `brain` thinking, the player at `player` and `cars`

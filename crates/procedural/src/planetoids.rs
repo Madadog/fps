@@ -1023,8 +1023,6 @@ pub fn generate(s: &PlanetoidSettings, seed: u64) -> Result<World, String> {
     // (Nothing falls off it: whatever's thrown far out comes back to the
     // nearest of it, however far under it that takes it.)
     world.fall = Some(world.min.y - 2000.0);
-    // (Nothing's parked at its start, until vehicles know their way round it.)
-    world.park = false;
     Ok(world)
 }
 

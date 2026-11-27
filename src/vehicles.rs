@@ -55,6 +55,18 @@
 //! Pushed harder than they hold, they spin or slide. One left on its roof
 //! or side stays there until E (near it, or in it) turns it back over.
 //!
+//! Where down isn't straight down (a world of planetoids:
+//! [`crate::procedural::pull`]), each goes by the world's pull where it is:
+//! the simulation pulls its body so, and its tyres hold against that, its
+//! rotor holds it up against it, its legs bear it. Each keeps a frame
+//! ([`Vehicle::frame`]), upright for the way up there and carried round
+//! with it as a body's is: its heading, what counts as upright, its rider's
+//! balance, its seats' views and the body of whoever's in it (whose frame
+//! it is meanwhile) are in that. So a car drives on round a ball and parks
+//! on its underside; thrown off, it falls to the nearest; the helicopter
+//! climbs and sinks along that up, and flying from one planetoid to another
+//! it turns over after the way up as that turns over between them.
+//!
 //! An engine drives them through a gearbox: it pulls hardest in the low
 //! gears and in the middle of its revs, and changes up and down by itself
 //! (or with Z and X, if the settings say so); braking, then reversing, goes
@@ -203,7 +215,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6, PI, TAU};
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
 
-use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate, ray_box};
+use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate_along, ray_box};
 use crate::combat::{self, Combat, Weapon, WeaponSet};
 use crate::gravity::{CRUSH, Grip, blow};
 use crate::spawn::{LIFT, LIFT_STEP};
@@ -214,6 +226,7 @@ use crate::maze::Rng;
 use crate::models::{HIPS, Shape, srgb};
 use crate::physics::{self, Physics};
 use crate::player::{self, EYE, GRAVITY, HALF, MoveMode, PIVOT, Player, PlayerSet, RADIUS, Seat, wrap};
+use crate::procedural::pull::{Field, Frame, Pull};
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, Level, MainCamera, MazeEntity, PlayerSettings};
 
@@ -855,6 +868,11 @@ const ROLL: f32 = 0.25;
 /// The motorcycle's rider keeps it upright (1/s), unless it's gone over
 /// further than this (rad).
 const BALANCE: (f32, f32) = (8.0, 1.0);
+/// How fast its frame ([`Vehicle::frame`]) comes round to the way up where
+/// it is (rad/s): on the ground (quicker than the ground's ever turned under
+/// it), and in the air (flying or falling from one surface to another, the
+/// view turning over rather than snapping round).
+const REFRAME: (f32, f32) = (12.0, 4.0);
 
 /// How the wheeled ones turn (from the settings).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -922,6 +940,16 @@ pub struct Vehicle {
     /// every way (world axes).
     pub turning: f32,
     pub ang: Vec3,
+    /// Its frame: upright for the way up where it is (the world's pull),
+    /// carried round as it goes and never turned about its own up, as a
+    /// body's is ([`Player::frame`]): its yaw ([`Vehicle::yaw`]) is an angle
+    /// in it, and so are those of whoever's in it, whose frame it is while
+    /// they're in it. Coming round on the ground quickly, in the air a
+    /// little at a time ([`REFRAME`]). And how falling speeds it up where it
+    /// is (m/s²). In a level world, the world's own axes and straight down,
+    /// always.
+    pub frame: Frame,
+    pub gravity: Vec3,
     /// Being turned back over (after lying the wrong way up).
     flipping: bool,
     /// At least half its wheels on something, or the helicopter on its skids.
@@ -1062,6 +1090,36 @@ fn turned_toward(a: Vec3, b: Vec3, t: f32) -> Vec3 {
     Quat::IDENTITY.slerp(Quat::from_rotation_arc(a, b), t) * a
 }
 
+/// `at` (a little way on from `from`) carried down or up to as high over
+/// the ground `field` pulls to as `from` is, and which way up is there:
+/// what's on ahead over ground that curves, round its curve (round a ball,
+/// down as the ground falls away). In a level world, as it is, up straight
+/// up.
+fn along_ground(field: &Field, from: Vec3, at: Vec3) -> (Vec3, Vec3) {
+    if field.level() {
+        return (at, Vec3::Y);
+    }
+    let (high, there) = (field.height(from), field.at(at));
+    (at - there.up * (there.height - high), there.up)
+}
+
+/// Where going `by` (across the ground, in `frame`'s own axes) from `from`
+/// comes out, over ground `field` pulls to that curves: round it, a metre
+/// at a time, keeping as high over it as `from` is; and `frame` carried
+/// there (not turned about its up on the way, so its headings mean the
+/// same there).
+fn carried(field: &Field, from: Vec3, mut frame: Frame, by: Vec3) -> (Vec3, Frame) {
+    let steps = by.length().ceil().max(1.0);
+    let (high, mut at) = (field.height(from), from);
+    for _ in 0..steps as usize {
+        let next = at + frame.out(by / steps);
+        let there = field.at(next);
+        at = next - there.up * (there.height - high);
+        frame.snap(there.up);
+    }
+    (at, frame)
+}
+
 /// Which way something turned `rot` faces (its -z), as a yaw.
 fn yaw_of(rot: Quat) -> f32 {
     let ahead = rot * Vec3::NEG_Z;
@@ -1074,7 +1132,7 @@ fn toward(a: f32, b: f32, step: f32) -> f32 {
 }
 
 /// A body's motion for a step, pushed about here, then written back.
-struct Frame {
+struct Motion {
     pos: Vec3,
     rot: Quat,
     vel: Vec3,
@@ -1083,12 +1141,14 @@ struct Frame {
     inv_mass: f32,
     /// One over how hard it is to turn about each of its own axes.
     inv_inertia: Vec3,
-    /// How hard gravity pulls it down (m/s²: none while the gravity gun
-    /// holds it).
-    gravity: f32,
+    /// The world's pull where it is (which way up is, and how hard), and
+    /// how gravity speeds it up in the step (m/s²: as the pull has it, none
+    /// while the gravity gun holds it).
+    pull: Pull,
+    gravity: Vec3,
 }
 
-impl Frame {
+impl Motion {
     fn point_vel(&self, p: Vec3) -> Vec3 {
         self.vel + self.ang.cross(p - self.com)
     }
@@ -1142,7 +1202,10 @@ struct Wheel {
 }
 
 impl Vehicle {
-    /// Standing at `pos` (on the ground), turned by `rot` (about y).
+    /// Standing at `pos` (on the ground), turned by `rot` (about its up:
+    /// where up isn't the same everywhere, `rot` stands it upright there,
+    /// and its frame's set for there as it goes into the simulation,
+    /// [`Vehicle::enter`], or before that by [`Vehicle::stand_in`]).
     pub fn new(kind: Kind, pos: Vec3, rot: Quat) -> Vehicle {
         Vehicle {
             kind,
@@ -1151,6 +1214,8 @@ impl Vehicle {
             vel: Vec3::ZERO,
             turning: 0.0,
             ang: Vec3::ZERO,
+            frame: Frame::LEVEL,
+            gravity: Vec3::NEG_Y * GRAVITY,
             flipping: false,
             grounded: false,
             steer: 0.0,
@@ -1195,6 +1260,18 @@ impl Vehicle {
 
     pub fn spec(&self) -> &'static Spec {
         self.kind.spec()
+    }
+
+    /// Its frame ([`Vehicle::frame`]) set upright for where it is now, as
+    /// `field` pulls there, and its fall with it.
+    pub fn stand_in(&mut self, field: &Field) {
+        self.frame.snap(field.up(self.pos));
+        self.gravity = field.accel(self.pos);
+    }
+
+    /// Which way up is for it (its frame's up: the world's where it is).
+    pub fn up(&self) -> Vec3 {
+        self.frame.up()
     }
 
     /// Its turn as shown: the motorcycle leaning into its turns, or parked
@@ -1251,7 +1328,7 @@ impl Vehicle {
     /// Lying the wrong way up (on its roof or its side), off its wheels and
     /// not going anywhere much: to be turned back over ([`Vehicle::flip`]).
     pub fn overturned(&self) -> bool {
-        !self.grounded && (self.rot * Vec3::Y).y < 0.7 && self.vel.length() < 3.0
+        !self.grounded && self.frame.rise(self.rot * Vec3::Y) < 0.7 && self.vel.length() < 3.0
     }
 
     /// Turn it back onto its wheels: it lifts clear, turns upright and
@@ -1265,8 +1342,8 @@ impl Vehicle {
     }
 
     /// The steering that brings it round to face `yaw` (where the camera
-    /// looks): its nose towards it, whichever way it's going, easing off as
-    /// it comes round.
+    /// looks, a yaw in its frame): its nose towards it, whichever way it's
+    /// going, easing off as it comes round.
     pub fn steer_toward(&self, yaw: f32) -> f32 {
         let off = wrap(yaw - self.yaw());
         let way = if self.kind != Kind::Helicopter && self.speed() < -0.5 { -1.0 } else { 1.0 };
@@ -1469,7 +1546,7 @@ impl Vehicle {
         // or a ceiling too.)
         let walks = self.kind.walks();
         let (at, level) = self.untilt(self.pos, self.rot);
-        let pivot = if walks { at + level * Vec3::Y * s.camera.0 } else { self.pos + Vec3::Y * s.camera.0 };
+        let pivot = if walks { at + level * Vec3::Y * s.camera.0 } else { self.pos + self.up() * s.camera.0 };
         Seat {
             hips: self.pos + rot * s.hips,
             rot,
@@ -1517,6 +1594,7 @@ impl Vehicle {
                 self.body = Some(body);
             }
         }
+        self.stand_in(physics.field());
         self.expect = None;
     }
 
@@ -1559,7 +1637,7 @@ impl Vehicle {
             return;
         }
         let s = self.spec();
-        let mut f = Frame {
+        let mut f = Motion {
             pos: b.translation(),
             rot: *b.rotation(),
             vel: b.linvel(),
@@ -1567,9 +1645,18 @@ impl Vehicle {
             com: b.center_of_mass(),
             inv_mass: 1.0 / s.mass(),
             inv_inertia: s.inertia().recip(),
-            gravity: GRAVITY * b.gravity_scale(),
+            pull: Pull::LEVEL,
+            gravity: Vec3::ZERO,
         };
         let scale = b.gravity_scale();
+        // The pull on it, as the simulation will have it: where it'll be
+        // halfway through the step ([`Physics::gravity_on`]: but woken now,
+        // if it's asleep). Its frame comes round to the way up where it is.
+        f.pull = physics.field().at(f.com + f.vel * (h * 0.5));
+        f.gravity = f.pull.accel() * scale;
+        self.gravity = f.pull.accel();
+        let rate = if self.grounded { REFRAME.0 } else { REFRAME.1 };
+        self.frame.follow(physics.field().up(f.pos), rate * h);
         // What it ran into in the last step.
         if let Some(e) = self.expect.take() {
             self.crashed(f.vel - e);
@@ -1601,7 +1688,7 @@ impl Vehicle {
                 o.apply_impulse_at_point(j, at, true);
             }
         }
-        self.expect = Some(f.vel + Vec3::NEG_Y * (GRAVITY * scale * h));
+        self.expect = Some(f.vel + f.gravity * h);
     }
 
     /// After the steps: where it is and how it's moving now.
@@ -1679,7 +1766,7 @@ impl Vehicle {
         &mut self,
         physics: &Physics,
         me: RigidBodyHandle,
-        f: &mut Frame,
+        f: &mut Motion,
         c: Controls,
         driven: bool,
         h: f32,
@@ -1699,8 +1786,9 @@ impl Vehicle {
         let base = (s.wheels[0].1 - s.wheels[n_wheels - 1].1).abs().max(0.5);
         let most = (handling.grip * base / (vf * vf).max(1e-3)).atan();
         let angle = (self.steer * s.steer / (1.0 + vf.abs() / handling.fade.max(1.0))).clamp(-most, most);
-        // What gravity will add in the step: the tyres hold against that too.
-        let fall = Vec3::NEG_Y * (GRAVITY * h);
+        // What gravity will add in the step (the way down where it is): the
+        // tyres hold against that too.
+        let fall = f.pull.accel() * h;
         // Each wheel feels for the ground under it, and its spring and
         // damper (as stiff as the weight on it needs) push off it, and pull
         // too, if they stick.
@@ -1725,7 +1813,8 @@ impl Vehicle {
             let push = ((stiff * (SAG + pressed) + damp * closing) * hard).max(0.0);
             // Sticking, it's pulled to the surface besides: as much more as
             // gravity doesn't press it there.
-            let pull = if c.stick > 0.0 { share * GRAVITY * (STICK * c.stick - normal.y).max(0.0) } else { 0.0 };
+            let weighed = normal.dot(f.pull.up) * f.pull.strength;
+            let pull = if c.stick > 0.0 { share * GRAVITY * (STICK * c.stick - weighed).max(0.0) } else { 0.0 };
             let j = normal * ((push - pull) * h);
             f.push(j, at);
             if let Some(o) = other {
@@ -1796,7 +1885,7 @@ impl Vehicle {
         // locked, sliding along.
         let mut spun = [0.0f32; 4];
         let mut locked = [false; 4];
-        let mut push = |f: &mut Frame, w: &Wheel, dir: Vec3, j: f32| {
+        let mut push = |f: &mut Motion, w: &Wheel, dir: Vec3, j: f32| {
             let (p, j) = (lift(w.at), dir * j);
             f.push(j, p);
             if let Some(o) = w.other {
@@ -1875,10 +1964,16 @@ impl Vehicle {
         self.turning = f.ang.dot(up);
         if s.leans {
             // Leaning into the turn as hard as it pulls sideways; and the
-            // rider keeps it upright on the ground, unless it's gone over.
+            // rider keeps it upright on the ground, unless it's gone over:
+            // square to what it's on; where up isn't the same everywhere, to
+            // the way up there (on a ball, the ground under each wheel is
+            // tilted as its facet is).
             let want = (vf * self.turning / GRAVITY).atan().clamp(-0.8, 0.8) * 0.5;
             self.lean += (want - self.lean) * (1.0 - (-6.0 * h).exp());
-            let normal = touching.iter().map(|w| w.normal).sum::<Vec3>().normalize_or(Vec3::Y);
+            let normal = match physics.field().level() {
+                true => touching.iter().map(|w| w.normal).sum::<Vec3>().normalize_or(Vec3::Y),
+                false => f.pull.up,
+            };
             let (a, b) = (normal - fwd * normal.dot(fwd), up - fwd * up.dot(fwd));
             let over = a.cross(b).dot(fwd).atan2(a.dot(b));
             if over.abs() < BALANCE.1 {
@@ -1920,24 +2015,27 @@ impl Vehicle {
 
     /// Being turned back over: it lifts clear, turns back onto its wheels,
     /// then drops onto them.
-    fn right_itself(&mut self, f: &mut Frame, h: f32) {
+    fn right_itself(&mut self, f: &mut Motion, h: f32) {
+        // (Upright for the way up where it is, and lifted along it.)
+        let stood = Frame::upright(f.pull.up);
         let up = f.rot * Vec3::Y;
-        if up.y > 0.97 {
+        if stood.rise(up) > 0.97 {
             self.flipping = false;
             return;
         }
         let fwd = f.rot * Vec3::NEG_Z;
-        let flat = Vec3::new(fwd.x, 0.0, fwd.z).try_normalize().unwrap_or(Vec3::new(up.x, 0.0, up.z).normalize_or(Vec3::NEG_Z));
-        let upright = Quat::from_rotation_y((-flat.x).atan2(-flat.z));
+        let flat = stood.flat(fwd).try_normalize().unwrap_or(stood.flat(up).normalize_or(stood.out(Vec3::NEG_Z)));
+        let upright = stood.turned(stood.yaw(flat));
         let d = upright * f.rot.inverse();
         let d = if d.w < 0.0 { -d } else { d };
         let (axis, angle) = d.to_axis_angle();
         f.ang = (axis * angle * 2.5).clamp_length_max(3.0);
-        f.vel = Vec3::new(f.vel.x * 0.9, f.vel.y.max(1.5 + GRAVITY * h), f.vel.z * 0.9);
+        let v = stood.local(f.vel);
+        f.vel = stood.out(Vec3::new(v.x * 0.9, v.y.max(1.5 + GRAVITY * h), v.z * 0.9));
     }
 
     /// The helicopter.
-    fn fly(&mut self, physics: &Physics, me: RigidBodyHandle, f: &mut Frame, c: Controls, driven: bool, h: f32) {
+    fn fly(&mut self, physics: &Physics, me: RigidBodyHandle, f: &mut Motion, c: Controls, driven: bool, h: f32) {
         let s = self.spec();
         // Spinning up takes a couple of seconds; down, longer. Under water
         // it can't turn.
@@ -1949,9 +2047,12 @@ impl Vehicle {
         self.spin = (self.spin + self.rotor * 28.0 * h) % (TAU * 10.0);
         self.rev = self.rotor;
         let lift = self.rotor * (1.0 - sunk);
-        // Down on its skids (either end of either)?
+        // Down on its skids (either end of either; where the ground may
+        // curve away under them, round a ball, their middles too)?
         let up = f.rot * Vec3::Y;
-        self.grounded = s.under.iter().flat_map(|&(c, half)| [c - Vec3::Z * half.z, c + Vec3::Z * half.z]).any(|end| {
+        let middles = if physics.field().level() { 0..0 } else { 0..s.under.len() };
+        let ends = s.under.iter().flat_map(|&(c, half)| [c - Vec3::Z * half.z, c + Vec3::Z * half.z]);
+        self.grounded = ends.chain(middles.map(|k| s.under[k].0)).any(|end| {
             let from = f.pos + f.rot * end + up * 0.5;
             physics.cast(from, -up, 0.62, me).is_some_and(|(_, n, _)| n.dot(up) > 0.5)
         });
@@ -1959,21 +2060,29 @@ impl Vehicle {
         // Turning eases in and out (and stops on the skids).
         let want = if flying { -c.steer.clamp(-1.0, 1.0) * TURN * lift } else { 0.0 };
         self.veer += (want - self.veer) * (1.0 - (-if flying { 2.5 } else { 10.0 } * h).exp());
+        // (Its heading, climbing and sinking, and flying ahead and back are
+        // all as it stands upright in its frame: for the way up where it is,
+        // on a planet round it; crossing from one to another, where the way
+        // up turns over, turning over after it, not all at once, so it's
+        // well over the other by the time it's round.)
+        let stood = self.frame;
         let ahead = f.rot * Vec3::NEG_Z;
-        let yaw = (-ahead.x).atan2(-ahead.z);
-        let heading = Quat::from_rotation_y(yaw);
+        let heading = stood.turned(stood.yaw(ahead));
         let fwd = heading * Vec3::NEG_Z;
         // Ahead and back, as far as the rotor's up to it.
         let top = if c.throttle >= 0.0 { s.top } else { s.reverse } * if c.boost { 1.3 } else { 1.0 };
         let want = fwd * (c.throttle.clamp(-1.0, 1.0) * top * lift);
-        let flat = Vec3::new(f.vel.x, 0.0, f.vel.z);
+        let flat = stood.flat(f.vel);
         let flat = flat.lerp(want, 1.0 - (-0.9 * lift * h).exp()) * (-0.05 * lift * h).exp();
         // Lift holds it up as the rotor comes up to speed (gravity's in
-        // the step); up and down as asked. Sitting on its skids with
+        // the step: however hard it pulls, and whichever way, its frame
+        // turning still); up and down as asked. Sitting on its skids with
         // nothing asked, it takes only some of its weight: it stays put.
         let (climb, carry) = if self.grounded && c.lift <= 0.0 { (0.0, 0.3) } else { (1.0, 1.0) };
-        let vy = f.vel.y + ((c.lift.clamp(-1.0, 1.0) * CLIMB - f.vel.y) * 2.0 * lift * climb + GRAVITY * lift * carry) * h;
-        f.vel = flat + Vec3::Y * vy;
+        let (rise, weight) = (stood.rise(f.vel), stood.rise(f.pull.accel()));
+        let vy = rise + ((c.lift.clamp(-1.0, 1.0) * CLIMB - rise) * 2.0 * lift * climb - weight * lift * carry) * h;
+        let aside = f.pull.accel() - stood.up() * weight;
+        f.vel = flat + stood.up() * vy - aside * (lift * carry * h);
         // Nose down going ahead, banking into turns; on the skids, as it lies.
         let (vf, vr) = (f.vel.dot(fwd), f.vel.dot(heading * Vec3::X));
         let lies = heading.inverse() * up;
@@ -1995,7 +2104,7 @@ impl Vehicle {
             let d = target * f.rot.inverse();
             let d = if d.w < 0.0 { -d } else { d };
             let (axis, angle) = d.to_axis_angle();
-            let wanted = Vec3::Y * self.veer + (axis * angle * 6.0).clamp_length_max(4.0);
+            let wanted = stood.up() * self.veer + (axis * angle * 6.0).clamp_length_max(4.0);
             f.ang = f.ang.lerp(wanted, 1.0 - (-12.0 * lift * h).exp());
         }
     }
@@ -2017,7 +2126,7 @@ impl Vehicle {
         &mut self,
         physics: &Physics,
         me: RigidBodyHandle,
-        f: &mut Frame,
+        f: &mut Motion,
         c: Controls,
         driven: bool,
         h: f32,
@@ -2053,7 +2162,7 @@ impl Vehicle {
         }
         let felt = under.len();
         let held = self.fold > 0.0 && felt >= 2;
-        self.grounded = if self.fold > 0.0 { held } else { up.y > 0.3 && under.iter().any(|u| u.2 < 0.25) };
+        self.grounded = if self.fold > 0.0 { held } else { up.dot(f.pull.up) > 0.3 && under.iter().any(|u| u.2 < 0.25) };
         let ground = under.iter().map(|u| u.1).sum::<Vec3>().normalize_or(up);
         self.height = if felt > 0 { under.iter().map(|u| u.2).sum::<f32>() / felt as f32 } else { reach - middle };
         let moving = under.iter().filter_map(|u| u.3.map(|o| physics.velocity_at(o, u.0))).sum::<Vec3>() / felt.max(1) as f32;
@@ -2121,7 +2230,7 @@ impl Vehicle {
             let rel = f.vel - moving;
             let (stiff, damp, most) = HOLD_UP;
             let lift = (stiff * stiff * (stand - self.height) - 2.0 * damp * stiff * rel.dot(up)).clamp(-most, most);
-            let push = up * lift + Vec3::Y * f.gravity;
+            let push = up * lift - f.gravity;
             f.vel += push * h;
             // (Its feet planted, it can stop quicker than it gets going.)
             let flat = rel - up * rel.dot(up);
@@ -2136,13 +2245,13 @@ impl Vehicle {
             // Lying on its belly: held where it lies, as a parked car is,
             // soon still.
             let flat = f.vel - moving - up * (f.vel - moving).dot(up);
-            f.vel -= flat.clamp_length_max(HOLD * f.gravity * h);
+            f.vel -= flat.clamp_length_max(HOLD * f.gravity.length() * h);
             f.ang *= (-4.0 * h).exp();
         }
         // Its up round to what it's on (in the air, upright), turning to
         // face where its driver looks, while its legs are out.
         if self.fold > 0.0 {
-            let (axis, angle) = Quat::from_rotation_arc(up, if held { aim } else { Vec3::Y }).to_axis_angle();
+            let (axis, angle) = Quat::from_rotation_arc(up, if held { aim } else { f.pull.up }).to_axis_angle();
             let tilt = (axis * angle * if held { SETTLE.0 } else { SETTLE.2 }).clamp_length_max(SETTLE.1);
             // (Turned as it tilts, exactly: not eased in with the rest, as its
             // frame would then not be as it stands meanwhile.)
@@ -2177,7 +2286,7 @@ impl Vehicle {
     /// it (its walking, and its turning: `asked`) it can do for them: as
     /// much as keeps each foot that's waiting to step in its leg's reach
     /// till it can.
-    fn tread(&mut self, physics: &Physics, me: RigidBodyHandle, f: &Frame, standing: bool, asked: (Vec3, f32), h: f32) -> f32 {
+    fn tread(&mut self, physics: &Physics, me: RigidBodyHandle, f: &Motion, standing: bool, asked: (Vec3, f32), h: f32) -> f32 {
         // (Where it would stand, as it would untilted; its hips as they are.)
         let (pos, rot) = self.untilt(f.pos, f.rot);
         let up = rot * Vec3::Y;
@@ -2330,16 +2439,17 @@ impl Vehicle {
                 });
                 let Some(((_, on_box), b)) = near.filter(|((p, q), _)| p.distance(*q) < h.r + 0.1) else { continue };
                 let mid = (h.a + h.b) * 0.5;
-                let towards = (mid - b.pos).normalize_or(Vec3::Y);
+                let towards = (mid - b.pos).normalize_or(self.up());
                 let moving = b.point_velocity(on_box);
                 let closing = (moving - *vel).dot(towards);
                 let damage = blow(closing, mass);
                 if damage <= 0.0 {
                     continue;
                 }
-                let away = (mid - self.pos) * Vec3::new(1.0, 0.0, 1.0);
+                // (Thrown away from it across the ground, and up.)
+                let away = self.frame.flat(mid - self.pos);
                 let dir = moving.normalize_or(towards);
-                let throw = (dir + away.normalize_or_zero() * 0.5).normalize_or(dir) * closing * 0.8 + Vec3::Y * (2.0 + closing * 0.2);
+                let throw = (dir + away.normalize_or_zero() * 0.5).normalize_or(dir) * closing * 0.8 + self.up() * (2.0 + closing * 0.2);
                 hits.push((k, damage, throw));
             }
         }
@@ -2353,7 +2463,7 @@ impl Vehicle {
                 let at = h.a.lerp(h.b, t) - hub;
                 let out = at - up * at.dot(up);
                 if at.dot(up).abs() < h.r + 0.25 && out.length() < ROTOR + h.r && !hits.iter().any(|(j, ..)| *j == k) {
-                    hits.push((k, 45.0 * self.rotor, out.normalize_or(Vec3::X) * 7.0 + Vec3::Y * 3.0));
+                    hits.push((k, 45.0 * self.rotor, out.normalize_or(Vec3::X) * 7.0 + self.up() * 3.0));
                 }
             }
         }
@@ -2374,7 +2484,7 @@ impl Vehicle {
             return Some(by);
         }
         let ends = [along, -along].map(|z| self.stand_by(world, 0.0, z));
-        let top = self.pos + Vec3::Y * (half.y * 2.0 + HALF + RADIUS + 0.05);
+        let top = self.pos + self.up() * (half.y * 2.0 + HALF + RADIUS + 0.05);
         ends.into_iter().chain([top]).find(|p| self.room_at(world, *p, k))
     }
 
@@ -2387,7 +2497,7 @@ impl Vehicle {
         let by = self.kind.doorway(self.kind.seats()[k].row).by;
         let spot = self.stand_by(world, by.0 * side, by.1);
         let mut out = spot;
-        depenetrate(world, &mut Vec::new(), &mut out, HALF, RADIUS, &mut Vec::new());
+        depenetrate_along(world, &mut Vec::new(), &mut out, self.up(), HALF, RADIUS, &mut Vec::new());
         let moved = self.heading().inverse() * (out - spot);
         let spot = if moved.length() < 0.02 { spot } else { out };
         (moved.length() < STAND_OUT && moved.x * side > -0.02 && moved.z.abs() < 0.05 && self.room_at(world, spot, k)).then_some(spot)
@@ -2398,10 +2508,14 @@ impl Vehicle {
     /// it is there, if that's within a step ([`STAND_STEP`]) of where the
     /// vehicle's on it; else level with that.
     fn stand_by(&self, world: &mut CollisionWorld, x: f32, z: f32) -> Vec3 {
+        // (Heights along its up: in its frame's axes, the world's in a
+        // level world.)
+        let f = self.frame;
         let over = self.pos + self.heading() * Vec3::new(x, 0.0, z);
-        let (top, reach) = (over + Vec3::Y * STAND_STEP, 2.0 * STAND_STEP);
-        let ground = world.ray(top, top - Vec3::Y * reach).map_or(over.y, |h| top.y - h.t * reach);
-        Vec3::new(over.x, ground + HALF + RADIUS + 0.05, over.z)
+        let (top, reach) = (over + f.up() * STAND_STEP, 2.0 * STAND_STEP);
+        let (o, t) = (f.local(over), f.local(top));
+        let ground = world.ray(top, top - f.up() * reach).map_or(o.y, |h| t.y - h.t * reach);
+        f.out(Vec3::new(o.x, ground + HALF + RADIUS + 0.05, o.z))
     }
 
     /// Which of its sides `pos` (the middle of a body) is by, if either
@@ -2476,16 +2590,22 @@ impl Vehicle {
             })
     }
 
-    /// Its turn about the up only (its heading): what spots beside it are
-    /// placed by.
+    /// Its turn about the up only (its heading, upright in its frame): what
+    /// spots beside it are placed by.
     pub fn heading(&self) -> Quat {
-        Quat::from_rotation_y(self.rot.to_euler(EulerRot::YXZ).0)
+        let f = self.frame.0;
+        f * Quat::from_rotation_y((f.inverse() * self.rot).to_euler(EulerRot::YXZ).0)
     }
 
-    /// Which way it faces, as a yaw (as [`Player::heading`] is): the
-    /// arthropod as it stands, its tilt aside.
+    /// Which way it faces, as a yaw in its frame (as [`Player::heading`] is
+    /// in the body's): the arthropod as it stands, its tilt aside.
     pub fn yaw(&self) -> f32 {
-        yaw_of(self.untilt(self.pos, self.rot).1)
+        self.yaw_in(self.frame)
+    }
+
+    /// The same, as a yaw in `frame` (a body's).
+    pub fn yaw_in(&self, frame: Frame) -> f32 {
+        frame.yaw(self.untilt(self.pos, self.rot).1 * Vec3::NEG_Z)
     }
 
     /// Where the arthropod would be and how it would be turned (`pos` and
@@ -2506,7 +2626,7 @@ impl Vehicle {
     /// one driven: as far in as those, then).
     pub fn room_at(&self, world: &mut CollisionWorld, p: Vec3, k: usize) -> bool {
         let mut q = p;
-        depenetrate(world, &mut Vec::new(), &mut q, HALF, RADIUS, &mut Vec::new());
+        depenetrate_along(world, &mut Vec::new(), &mut q, self.up(), HALF, RADIUS, &mut Vec::new());
         let eye = self.seat_at(k).eye;
         let own = self.boxes().filter_map(|b| ray_box(&b, p, eye - p)).map(|(t, _)| t).fold(1.0, f32::min);
         q.distance(p) < 0.02 && world.raycast_static(eye, p).is_none() && world.clear(p, p + (eye - p) * (own - 0.02).max(0.0))
@@ -2528,15 +2648,35 @@ impl Vehicle {
     /// rotor to come up to speed, climbs to fly over the ground (higher over
     /// what's ahead), turns to it and flies there, and comes down near it.
     /// The arthropod turns to face it and walks there, stopping short of it
-    /// (still turning to face it).
+    /// (still turning to face it). Where up isn't the same everywhere, it
+    /// goes over the ground as it curves (round a ball, the ground falling
+    /// away ahead is no drop), by how far it is over the ground
+    /// ([`Vehicle::apart`]); to somewhere on another of the world's masses
+    /// (another planetoid), a car gives up, the arthropod stands facing it,
+    /// and the helicopter flies straight at it, up or down as it is, till
+    /// it's over it.
     pub fn autopilot(&self, world: &mut CollisionWorld, goal: Option<Goal>, clear: &[(Vec3, f32)], a: &mut Autopilot, dt: f32) -> Controls {
         let mut c = Controls::default();
         match self.kind {
             Kind::Helicopter => self.fly_to(world, goal, &mut c),
-            Kind::Arthropod => self.walk_to(goal, clear, a, &mut c, dt),
+            Kind::Arthropod => self.walk_to(&world.pull, goal, clear, a, &mut c, dt),
             _ => self.drive_to(world, goal, clear, a, &mut c, dt),
         }
         c
+    }
+
+    /// How far `to` is from it over the ground (m), and whether it's on (or
+    /// over) the same of `field`'s masses as it is: from where it'd stand on
+    /// the smooth ground under it to where it would under `to` (round a
+    /// ball, straight through it). In a level world, how far across it is,
+    /// up and down aside.
+    pub fn apart(&self, field: &Field, to: Vec3) -> (f32, bool) {
+        if field.level() {
+            return ((to - self.pos).xz().length(), true);
+        }
+        let (here, there) = (field.at(self.pos), field.at(to));
+        let under = |p: Vec3, pull: Pull| p - pull.up * pull.height;
+        (under(self.pos, here).distance(under(to, there)), here.mass == there.mass)
     }
 
     /// Whether, as `a` has it, getting no nearer to `dist` away it should
@@ -2559,15 +2699,17 @@ impl Vehicle {
 
     /// Of those at `clear` (where, and how far round they reach), the
     /// nearest in its way ahead of `nose` within `feel` (along `fwd`, as wide
-    /// as it is either side, `half`), and which way to steer round them all
-    /// (left below 0), the nearer the harder.
-    fn in_the_way(clear: &[(Vec3, f32)], nose: Vec3, fwd: Vec3, half: f32, feel: f32) -> (f32, f32) {
-        let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+    /// as it is either side, `half`, not much above or below it: `up` its
+    /// up, `field` the world's pull, over ground that curves), and which way
+    /// to steer round them all (left below 0), the nearer the harder.
+    fn in_the_way(field: &Field, clear: &[(Vec3, f32)], (nose, fwd, up): (Vec3, Vec3, Vec3), half: f32, feel: f32) -> (f32, f32) {
+        let right = fwd.cross(up);
         let (mut near, mut dodge) = (feel, 0.0);
         for &(p, r) in clear {
             let rel = p - nose;
             let (along, across) = (rel.dot(fwd), rel.dot(right));
-            if along > -1.0 && along < feel && across.abs() < half + r + 0.6 && rel.y.abs() < 3.0 {
+            let rise = if field.level() { rel.y } else { field.height(p) - field.height(nose) };
+            if along > -1.0 && along < feel && across.abs() < half + r + 0.6 && rise.abs() < 3.0 {
                 near = near.min(along.max(0.0));
                 dodge += if across > 0.0 { -1.0 } else { 1.0 } * (1.0 - along.max(0.0) / feel);
             }
@@ -2594,11 +2736,11 @@ impl Vehicle {
         // it's well clear, then comes round for another go; gone by them so
         // many times, it gives up.
         let ram = goal.how == Approach::Ram;
+        let f = self.frame;
         let to = match ram {
             true => {
-                let d = goal.at - self.pos;
-                let near = d.xz().length();
-                let behind = wrap((-d.x).atan2(-d.z) - self.yaw()).abs() > FRAC_PI_2;
+                let near = self.apart(&world.pull, goal.at).0;
+                let behind = wrap(f.yaw(goal.at - self.pos) - self.yaw()).abs() > FRAC_PI_2;
                 if near < RAM_BY.0 || (near < RAM_BY.0 * 2.0 && behind) {
                     a.close = true;
                 } else if a.close && near > RAM_BY.1 {
@@ -2618,8 +2760,13 @@ impl Vehicle {
             _ => 0.0,
         };
         let d = to - self.pos;
-        let dist = d.xz().length();
-        let want = (-d.x).atan2(-d.z);
+        let (dist, same) = self.apart(&world.pull, to);
+        let want = f.yaw(d);
+        // (Somewhere on another planetoid: no way there on wheels.)
+        if !same {
+            (c.throttle, c.handbrake, a.beaten) = (0.0, speed.abs() < 0.5, true);
+            return;
+        }
         // Backing out of where it got stuck: its nose coming round to the
         // way it's going round what's in its way (else towards where it's
         // going).
@@ -2631,16 +2778,16 @@ impl Vehicle {
         }
         let main = s.boxes[0];
         let heading = self.heading();
-        let fwd = heading * Vec3::NEG_Z;
+        let (fwd, up) = (heading * Vec3::NEG_Z, f.up());
         // Feeling from its nose for walls (not the ground rising): ahead, a
         // little either way, and towards where it's going; and under where
-        // it'll be for the ground.
+        // it'll be for the ground (over ground that curves, round its curve).
         let feel = FEEL.0 + FEEL.1 * speed.max(0.0);
         let nose = self.pos + heading * Vec3::new(0.0, 0.8, main.at.z - main.half.z - 0.15);
-        let mut wall = |dir: Vec3| world.ray(nose, nose + dir * feel).filter(|h| h.normal.y.abs() < 0.6).map_or(feel, |h| h.t * feel);
-        let turned = |dir: Vec3, turn: f32| Quat::from_rotation_y(turn) * dir;
+        let mut wall = |dir: Vec3| world.ray(nose, nose + dir * feel).filter(|h| f.rise(h.normal).abs() < 0.6).map_or(feel, |h| h.t * feel);
+        let turned = |dir: Vec3, turn: f32| Quat::from_axis_angle(up, turn) * dir;
         let (left, ahead, right) = (wall(turned(fwd, 0.4)), wall(fwd), wall(turned(fwd, -0.4)));
-        let there = Vec3::new(d.x, 0.0, d.z).normalize_or(fwd);
+        let there = f.flat(d).normalize_or(fwd);
         // Something in the way there: round it, to whichever side's clearer,
         // that side kept to until the way there's clear again.
         if wall(there) >= feel.min(dist - 1.0) {
@@ -2648,10 +2795,10 @@ impl Vehicle {
         } else if a.round == 0.0 {
             a.round = if wall(turned(there, 0.8)) >= wall(turned(there, -0.8)) { 1.0 } else { -1.0 };
         }
-        let over = nose + fwd * (2.0 + 0.5 * speed.max(0.0)) + Vec3::Y * 0.5;
-        let ground = world.raycast_static(over, over - Vec3::Y * (1.3 + DROP)).is_some();
+        let (over, above) = along_ground(&world.pull, nose + up * 0.5, nose + fwd * (2.0 + 0.5 * speed.max(0.0)) + up * 0.5);
+        let ground = world.raycast_static(over, over - above * (1.3 + DROP)).is_some();
         // Those it keeps clear of, in its way.
-        let (them, dodge) = Self::in_the_way(clear, nose, fwd, main.half.x, feel);
+        let (them, dodge) = Self::in_the_way(&world.pull, clear, (nose, fwd, up), main.half.x, feel);
         // How fast: no faster than lets it stop short of where it's going
         // (if it stops there), round the turn it's taking, and short of a
         // wall or those in its way; not over a drop.
@@ -2688,8 +2835,10 @@ impl Vehicle {
     /// The helicopter ([`Vehicle::autopilot`]).
     fn fly_to(&self, world: &mut CollisionWorld, goal: Option<Goal>, c: &mut Controls) {
         // How high it is over the ground (or what's under it).
-        let below = self.pos + Vec3::Y * 0.1;
-        let high = world.raycast_static(below, below - Vec3::Y * 300.0).map_or(300.0, |(t, _)| t * 300.0);
+        let f = self.frame;
+        let up = f.up();
+        let below = self.pos + up * 0.1;
+        let high = world.raycast_static(below, below - up * 300.0).map_or(300.0, |(t, _)| t * 300.0);
         // Coming down: fast high up, gently near the ground, then sat there.
         let land = |c: &mut Controls| c.lift = if self.grounded { 0.0 } else { -(0.3 + high / 15.0).min(1.0) };
         let Some(goal) = goal else { return land(c) };
@@ -2698,41 +2847,52 @@ impl Vehicle {
             return;
         }
         let d = goal.at - self.pos;
-        let dist = d.xz().length();
-        let want = (-d.x).atan2(-d.z);
+        let (dist, same) = self.apart(&world.pull, goal.at);
+        let want = f.yaw(d);
         c.steer = self.steer_toward(want);
+        let off = wrap(want - self.yaw());
+        // Somewhere on another planetoid: straight at it, climbing or
+        // sinking as it is from here (clear of the ground), till that's what
+        // it's over.
+        if !same {
+            let rise = (f.rise(d) / 10.0).clamp(-1.0, 1.0);
+            c.lift = if high < CRUISE_HIGH.0 * 0.5 { 1.0 } else { (rise - f.rise(self.vel) * 0.1).clamp(-1.0, 1.0) };
+            c.throttle = if high > 4.0 { (f.flat(d).length() / 40.0).clamp(0.25, 1.0) * off.cos().max(0.0) } else { 0.0 };
+            return;
+        }
         // Near: slowing (flying back against how fast it's closing), coming
         // down; from far enough off to stop short of it, not on it (on past
         // a point on the way).
-        let closing = self.vel.dot(Vec3::new(d.x, 0.0, d.z).normalize_or_zero());
+        let closing = self.vel.dot(f.flat(d).normalize_or_zero());
         if goal.how != Approach::Pass && dist < ARRIVE.0 * 2.0 + closing.max(0.0) * 1.5 {
             c.throttle = (-0.2 * closing).clamp(-1.0, 0.0);
             return land(c);
         }
         // Over the ground, higher over anything ahead.
         let fwd = self.heading() * Vec3::NEG_Z;
-        let from = self.pos + Vec3::Y * 1.0;
-        let ahead = world.raycast_static(from, from + fwd * 30.0).is_some() || world.raycast_static(from, from + (fwd - Vec3::Y * 0.3) * 30.0).is_some();
+        let from = self.pos + up * 1.0;
+        let ahead = world.raycast_static(from, from + fwd * 30.0).is_some() || world.raycast_static(from, from + (fwd - up * 0.3) * 30.0).is_some();
         let aim = CRUISE_HIGH.0 + if ahead { CRUISE_HIGH.1 } else { 0.0 };
-        c.lift = ((aim - high) * 0.3 - self.vel.y * 0.3).clamp(-1.0, 1.0);
-        let off = wrap(want - self.yaw());
+        c.lift = ((aim - high) * 0.3 - f.rise(self.vel) * 0.3).clamp(-1.0, 1.0);
         c.throttle = if high > 4.0 && !ahead { (dist / 40.0).clamp(0.25, 1.0) * off.cos().max(0.0) } else { 0.0 };
     }
 
     /// The arthropod ([`Vehicle::autopilot`]).
-    fn walk_to(&self, goal: Option<Goal>, clear: &[(Vec3, f32)], a: &mut Autopilot, c: &mut Controls, dt: f32) {
+    fn walk_to(&self, field: &Field, goal: Option<Goal>, clear: &[(Vec3, f32)], a: &mut Autopilot, c: &mut Controls, dt: f32) {
         let Some(goal) = goal else { return };
         let d = goal.at - self.pos;
-        let dist = d.xz().length();
+        let (dist, same) = self.apart(field, goal.at);
         let short = match goal.how {
             Approach::Stop(short) => short,
             _ => 0.0,
         };
-        c.turn = wrap((-d.x).atan2(-d.z) - self.facing);
-        let go = ((dist - short) / 4.0).clamp(0.0, 1.0);
+        c.turn = wrap(self.frame.yaw(d) - self.facing);
+        // (Somewhere on another planetoid: it stands, facing it.)
+        let go = if same { ((dist - short) / 4.0).clamp(0.0, 1.0) } else { 0.0 };
         // (Stood still for those in its way.)
         let fwd = self.heading() * Vec3::NEG_Z;
-        let (them, _) = Self::in_the_way(clear, self.pos + fwd * self.spec().boxes[0].half.z, fwd, self.spec().boxes[0].half.x, 3.0);
+        let (nose, half) = (self.pos + fwd * self.spec().boxes[0].half.z, self.spec().boxes[0].half.x);
+        let (them, _) = Self::in_the_way(field, clear, (nose, fwd, self.up()), half, 3.0);
         c.throttle = if them < 3.0 { 0.0 } else { go * (1.0 - c.turn.abs() / 0.8).clamp(0.0, 1.0) };
         // Getting nowhere: back a moment.
         if a.backing > 0.0 {
@@ -2755,9 +2915,16 @@ impl Vehicle {
 /// there's room for. Failing that, over flat ground anywhere near, dropped
 /// onto it from as little above it as clears what's there (up to
 /// [`LIFT`]); and failing that, the same with no room kept by the doors.
+/// Where up isn't the same everywhere, each spot's so far from the start
+/// over the ground as it curves (round a ball, round it), each upright
+/// there, facing as the start's frame carried there has `facing`.
 pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[Kind], swings: &[Vec<Solid>]) -> Vec<(Kind, Vec3, Quat)> {
-    let yaw = (-facing.x).atan2(-facing.z);
-    let rot = Quat::from_rotation_y(yaw);
+    let level = world.pull.level();
+    let here = Frame::upright(world.pull.up(start));
+    let yaw = here.yaw(facing);
+    // (How high a point is, to be about level with the start: over the
+    // ground the world pulls to, where that curves.)
+    let high = |world: &CollisionWorld, p: Vec3| if level { p.y } else { world.pull.height(p) };
     let mut parked: Vec<Vehicle> = Vec::new();
     let mut scratch = Vec::new();
     let before = world.boxes().len();
@@ -2776,30 +2943,43 @@ pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[K
                 for k in 0..16 {
                     // Beside the way ahead first, either side.
                     let a = yaw + PI * 0.5 * if k % 2 == 0 { 1.0 } else { -1.0 } + (k / 2) as f32 * TAU / 16.0;
-                    let p = start + Vec3::new(-a.sin(), 0.0, -a.cos()) * radius;
-                    // The ground itself (not what's been parked on it).
-                    let Some((t, normal)) = world.raycast_static(p + Vec3::Y * 4.0, p - Vec3::Y * 8.0) else { continue };
-                    let at = p + Vec3::Y * 4.0 - Vec3::Y * (12.0 * t);
-                    if normal.y.abs() < 0.94 || (at.y - start.y).abs() > 3.0 {
+                    let way = Vec3::new(-a.sin(), 0.0, -a.cos()) * radius;
+                    // The ground itself (not what's been parked on it), and
+                    // the frame there.
+                    let found = match level {
+                        true => {
+                            let p = start + way;
+                            world.raycast_static(p + Vec3::Y * 4.0, p - Vec3::Y * 8.0).map(|(t, normal)| (p + Vec3::Y * 4.0 - Vec3::Y * (12.0 * t), normal, Frame::LEVEL))
+                        }
+                        false => {
+                            let (p, frame) = carried(&world.pull, start + here.up(), here, way);
+                            let up = frame.up();
+                            world.raycast_static(p + up * 4.0, p - up * 4.0).map(|(t, normal)| (p + up * 4.0 - up * (8.0 * t), normal, frame))
+                        }
+                    };
+                    let Some((at, normal, frame)) = found else { continue };
+                    let (up, rot) = (frame.up(), frame.turned(yaw));
+                    if frame.rise(normal).abs() < 0.94 || (high(world, at) - high(world, start)).abs() > 3.0 {
                         continue;
                     }
                     let s = kind.spec();
-                    let level = s.wheels.iter().all(|&(x, z)| {
+                    let flat = s.wheels.iter().all(|&(x, z)| {
                         let w = at + rot * Vec3::new(x, 0.0, z);
-                        world.raycast_static(w + Vec3::Y * 0.5, w - Vec3::Y * 0.5).is_some_and(|(t, _)| (t - 0.5).abs() < 0.25)
+                        world.raycast_static(w + up * 0.5, w - up * 0.5).is_some_and(|(t, _)| (t - 0.5).abs() < 0.25)
                     });
-                    if !level && lifts[0] == 0.0 {
+                    if !flat && lifts[0] == 0.0 {
                         continue;
                     }
                     for &lift in lifts {
-                        let at = at + Vec3::Y * lift;
-                        let v = Vehicle::new(kind, at, rot);
+                        let at = at + up * lift;
+                        let mut v = Vehicle::new(kind, at, rot);
+                        v.stand_in(&world.pull);
                         others(world, &parked, None);
                         let clear = v.boxes().all(|b| !physics::overlaps(world, &b, &mut scratch));
                         let rotor = kind != Kind::Helicopter || {
-                            let hub = at + Vec3::Y * 2.4;
-                            (0..8).all(|k| world.clear(hub, hub + Quat::from_rotation_y(k as f32 * TAU / 8.0) * Vec3::X * (ROTOR + 0.5)))
-                                && world.clear(hub, hub + Vec3::Y * 2.0)
+                            let hub = at + up * 2.4;
+                            (0..8).all(|k| world.clear(hub, hub + frame.out(Quat::from_rotation_y(k as f32 * TAU / 8.0) * Vec3::X) * (ROTOR + 0.5)))
+                                && world.clear(hub, hub + up * 2.0)
                         };
                         if !(clear && rotor) {
                             continue;
@@ -2956,8 +3136,9 @@ pub struct Sway {
 
 impl Sway {
     /// Seat `k` of `v` gone on `dt`: what's felt there, in its frame
-    /// (gravity, less how it's speeding up, slowing and turning; the
-    /// arthropod's along its own down, on a wall too, as its view is) pushes
+    /// (gravity, as the world pulls where it is, less how it's speeding up,
+    /// slowing and turning; the arthropod's along its own down, on a wall
+    /// too, as its view is) pushes
     /// the body over, and the seat and the body's own back push it back
     /// again, as springs: thrown forward as it slows, back into the seat as
     /// it speeds up, out of a turn; slumped and pressed down into the seat
@@ -2969,8 +3150,8 @@ impl Sway {
         let going = v.vel + v.ang.cross(v.rot * (place.hips - v.spec().com));
         let was = self.was.replace(going).unwrap_or(going);
         let speeding = (going - was).clamp_length_max(JOLT) / dt;
-        let down = if v.kind.walks() { v.rot * Vec3::NEG_Y } else { Vec3::NEG_Y };
-        let felt = v.shown().inverse() * (down * GRAVITY - speeding);
+        let fall = if v.kind.walks() { v.rot * Vec3::NEG_Y * v.gravity.length() } else { v.gravity };
+        let felt = v.shown().inverse() * (fall - speeding);
         // (Pressed down harder than by gravity alone, above 0; less, below.)
         let pressed = -felt.y / GRAVITY - 1.0;
         let bike = v.kind == Kind::Motorcycle;
@@ -3646,8 +3827,9 @@ pub struct Driving {
 }
 
 /// A vehicle as the creatures see it ([`crate::enemies::Senses::vehicles`]):
-/// which, what kind, where it is (on the ground under its middle) and how
-/// it's turned; whether it'll go (whole, not burning, not on its roof, its
+/// which, what kind, where it is (on the ground under its middle), how
+/// it's turned and which way up is there (its frame's up:
+/// [`Vehicle::frame`]); whether it'll go (whole, not burning, not on its roof, its
 /// engine not drowned), and whether it'll take a driver (as well, standing
 /// the right way up, its driver's seat free, nothing holding it, not
 /// going fast); which creature's on its way to drive it, if one is; who's
@@ -3662,6 +3844,7 @@ pub struct Car {
     pub kind: Kind,
     pub pos: Vec3,
     pub rot: Quat,
+    pub up: Vec3,
     pub fit: bool,
     pub free: bool,
     pub claimed: Option<Entity>,
@@ -3679,7 +3862,9 @@ impl Car {
     /// tail, round that end first.
     pub fn way_in(&self, from: Vec3, behind: bool) -> Vec3 {
         let main = self.kind.spec().boxes[0];
-        let turn = Quat::from_rotation_y(self.rot.to_euler(EulerRot::YXZ).0);
+        // (Its heading, upright for the way up there: [`Vehicle::heading`].)
+        let f = Frame::upright(self.up).0;
+        let turn = f * Quat::from_rotation_y((f.inverse() * self.rot).to_euler(EulerRot::YXZ).0);
         let p = turn.inverse() * (from - self.pos);
         let side = if p.x < 0.0 { -1.0 } else { 1.0 };
         let row = if behind && self.kind.seats().iter().any(|s| s.row > 0) { 1 } else { 0 };
@@ -3690,7 +3875,7 @@ impl Car {
             true => Vec3::new((main.half.x + 0.8).max(out) * side, 0.0, main.at.z + end * along.signum()),
             false => Vec3::new(out * side, 0.0, back),
         };
-        self.pos + turn * at + Vec3::Y * (HALF + RADIUS)
+        self.pos + turn * at + self.up * (HALF + RADIUS)
     }
 }
 
@@ -3707,8 +3892,8 @@ pub fn cars<'a>(rides: impl Iterator<Item = (Entity, &'a Ride)>, cubes: &Props, 
             let boxes = mine.clone().min().map_or(0..0, |lo| lo..mine.max().unwrap_or(lo) + 1);
             // (The arthropod goes on walls and ceilings: it's no matter which
             // way up it is, but it's got into the right way up.)
-            let upright = (v.rot * Vec3::Y).y > 0.6;
-            let upset = !v.kind.walks() && (v.overturned() || (v.rot * Vec3::Y).y < 0.5);
+            let upright = v.frame.rise(v.rot * Vec3::Y) > 0.6;
+            let upset = !v.kind.walks() && (v.overturned() || v.frame.rise(v.rot * Vec3::Y) < 0.5);
             let fit = r.wrecked.is_none() && !r.burning() && !upset && v.wet < 0.5;
             let still = fit && upright && held != Some(e) && v.vel.length() < BOARD_SPEED;
             let free = still && !r.occupied(0);
@@ -3721,7 +3906,7 @@ pub fn cars<'a>(rides: impl Iterator<Item = (Entity, &'a Ride)>, cubes: &Props, 
             let behind = r.occupied(0) || claimed_by.is_some();
             let room = (1..v.kind.seats().len()).filter(|k| !r.occupied(*k) && (v.kind != Kind::Motorcycle || behind)).count();
             let room = if still { room } else { 0 };
-            Car { entity: e, kind: v.kind, pos: v.pos, rot: v.rot, fit, free, claimed: claimed_by, driver, aboard, room, riders, boxes }
+            Car { entity: e, kind: v.kind, pos: v.pos, rot: v.rot, up: v.up(), fit, free, claimed: claimed_by, driver, aboard, room, riders, boxes }
         })
         .collect()
 }
@@ -3933,7 +4118,8 @@ const STOOP_EYE: (f32, f32) = (0.56, 0.45);
 
 impl Boarding {
     /// Into seat `seat` of `v` from standing at `stand` (the body's
-    /// middle, in the world; the eyes at `eye`) facing `yaw`, by way of
+    /// middle, in the world; the eyes at `eye`) facing `yaw` (in `v`'s
+    /// frame, as [`Vehicle::yaw`] is), by way of
     /// standing at `door` (the same: [`Vehicle::door_spot`]; none: by the
     /// door, level with `stand`); or out of it to `stand`. (Onto the
     /// motorcycle from before its nose or behind its tail: round that end
@@ -3945,8 +4131,10 @@ impl Boarding {
         let local = |p: Vec3| frame.inverse() * (p - v.pos);
         let over = !out && v.over(stand);
         let side = if over { None } else { v.beside(stand).or_else(|| door.and_then(|d| v.beside(d))) };
-        let corner = door.and_then(|d| v.corner(stand, d)).filter(|_| !over).map(|c| local(c - Vec3::Y * HIPS));
-        let feet = Key::standing(local(stand - Vec3::Y * HIPS), local(eye), wrap(yaw - v.yaw()));
+        // (Its hips below its middle, along the way up where it is.)
+        let up = v.up();
+        let corner = door.and_then(|d| v.corner(stand, d)).filter(|_| !over).map(|c| local(c - up * HIPS));
+        let feet = Key::standing(local(stand - up * HIPS), local(eye), wrap(yaw - v.yaw()));
         let stand = local(stand);
         let sat = Key { hips: s.hips, eye: s.eye, turned: 0.0, sitting: 1.0, stoop: 0.0, door: 0.0, time: 0.0, through: false };
         let mut keys: Vec<Key> = Vec::new();
@@ -3957,7 +4145,7 @@ impl Boarding {
                 let open = d.door.is_some() as u8 as f32;
                 // (Standing by: on the ground as it is at the door, as far
                 // as that's known; else as it is where they stand.)
-                let ground = door.map_or(feet.hips, |at| local(at - Vec3::Y * HIPS));
+                let ground = door.map_or(feet.hips, |at| local(at - up * HIPS));
                 let standing = |x: f32, z: f32, turn: f32, stoop: f32| {
                     let hips = Vec3::new(x * side, ground.y, z);
                     Key { stoop, door: open, ..Key::standing(hips, hips + Vec3::Y * STAND_EYE, turn * side) }
@@ -4096,7 +4284,7 @@ impl Boarding {
         (seat.hips, seat.eye) = (place(key.hips), place(key.eye));
         let through = self.t * self.t * (3.0 - 2.0 * self.t);
         let driving = if self.out { 1.0 - through } else { through };
-        seat.pivot = (seat.eye + Vec3::Y * PIVOT).lerp(seat.pivot, driving);
+        seat.pivot = (seat.eye + v.up() * PIVOT).lerp(seat.pivot, driving);
         seat.distance = afoot + (seat.distance - afoot) * driving;
         seat.rot = v.heading().slerp(seat.rot, key.sitting.max(key.stoop));
         (seat.turned, seat.sitting, seat.stoop) = (key.turned, key.sitting, key.stoop);
@@ -4478,6 +4666,29 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
     commands.entity(root).insert(ride).id()
 }
 
+/// The body `p` going into a vehicle whose frame is `frame`
+/// ([`Vehicle::frame`]): that's its frame while it's in it, its heading and
+/// the view's yaw and pitch angles in it, the view looking just as it was.
+/// (In a level world, they're the same frame already.)
+fn take_frame(p: &mut Player, frame: Frame) {
+    if p.frame == frame {
+        return;
+    }
+    let look = p.frame.look(p.yaw, p.pitch) * Vec3::NEG_Z;
+    p.heading = frame.yaw(p.frame.facing(p.heading));
+    (p.yaw, p.pitch) = (frame.yaw(look), frame.rise(look).clamp(-1.0, 1.0).asin());
+    p.frame = frame;
+}
+
+/// The body `p` out of a seat of `v`, stood with its middle at `at` going
+/// at `vel` ([`Player::alight`]): its frame (the vehicle's, while it sat
+/// in it) set upright for there, facing as the vehicle does.
+fn step_out(p: &mut Player, world: &CollisionWorld, v: &Vehicle, at: Vec3, vel: Vec3) {
+    p.frame = v.frame;
+    p.frame.snap(world.pull.up(at));
+    p.alight(at, v.yaw_in(p.frame), vel);
+}
+
 /// What the keys ask a vehicle to do, handling as the settings say (Z and
 /// X change gear by hand if they say so; A and D steer unless the vehicle
 /// steers itself where the camera looks).
@@ -4510,7 +4721,7 @@ fn stick(settings: &PlayerSettings) -> f32 {
 
 /// How near the player (walking) is to a vehicle's boxes.
 fn reach(player: &Player, v: &Vehicle) -> f32 {
-    let (a, b) = (player.pos - Vec3::Y * HALF, player.pos + Vec3::Y * HALF);
+    let (a, b) = (player.pos - player.up() * HALF, player.pos + player.up() * HALF);
     v.boxes().map(|o| {
         let (p, q) = closest_segment_box(a, b, &o);
         p.distance(q)
@@ -4623,13 +4834,14 @@ fn drive(
                 // onto its belly first, and they get out once it's down; on
                 // a wall or a ceiling, they let go and drop off it at once,
                 // out over its rim, and it lets go too.)
-                if v.kind.walks() && (v.rot * Vec3::Y).y > 0.6 && v.fold > 0.0 {
+                let floor = v.frame.rise(v.rot * Vec3::Y) > 0.6;
+                if v.kind.walks() && floor && v.fold > 0.0 {
                     driving.kneeling = true;
-                } else if v.kind.walks() && (v.rot * Vec3::Y).y <= 0.6 {
+                } else if v.kind.walks() && !floor {
                     let over = v.pos + v.rot * Vec3::new(0.0, v.spec().eye.y + 0.4, v.spec().hips.z);
                     match Some(over).filter(|at| v.room_at(&mut world, *at, seat)).or_else(|| v.way_out(&mut world, seat)) {
                         Some(at) => {
-                            player.alight(at, v.yaw(), v.vel);
+                            step_out(&mut player, &world, v, at, v.vel);
                             driving.vehicle = None;
                         }
                         None => driving.note = Some(("No room to get out".to_string(), 2.0)),
@@ -4642,9 +4854,9 @@ fn drive(
                 // Out the door (over the side) by the seat they're in,
                 // unless it's going too fast for that: then at once.
                 match v.way_out(&mut world, seat) {
-                    Some(at) if v.vel.length() <= BOARD_SPEED => driving.boarding = Some(Boarding::new(v, seat, at, at + Vec3::Y * EYE, v.yaw(), None, true)),
+                    Some(at) if v.vel.length() <= BOARD_SPEED => driving.boarding = Some(Boarding::new(v, seat, at, at + v.up() * EYE, v.yaw(), None, true)),
                     Some(at) => {
-                        player.alight(at, v.yaw(), v.vel);
+                        step_out(&mut player, &world, v, at, v.vel);
                         driving.vehicle = None;
                     }
                     None => driving.note = Some(("No room to get out".to_string(), 2.0)),
@@ -4689,7 +4901,10 @@ fn drive(
                         let eye = p.eye();
                         p.set_mode(MoveMode::Walk);
                         (p.sling, p.coast, p.dash, p.riding, p.hover, p.glider) = (None, false, 0.0, false, None, None);
-                        let stand = p.pos + Vec3::Y * p.crouch;
+                        let stand = p.pos + p.up() * p.crouch;
+                        // (Its frame the body's from now on, the view
+                        // looking as it looked.)
+                        take_frame(p, ride.v.frame);
                         // To the door on this side, in through it and sat
                         // down, seated from the start; at once, if it's
                         // going too fast.
@@ -4723,7 +4938,7 @@ fn drive(
         let Ok((_, mut ride)) = rides.get_mut(e) else { continue };
         let ride = &mut *ride;
         let v = &ride.v;
-        let fit = grip.held() != Some(e) && ride.wrecked.is_none() && (v.rot * Vec3::Y).y > 0.6 && welcome(ride, b.side);
+        let fit = grip.held() != Some(e) && ride.wrecked.is_none() && v.frame.rise(v.rot * Vec3::Y) > 0.6 && welcome(ride, b.side);
         let open: Vec<usize> = ride.open_seats().collect();
         let others: Vec<usize> = open.iter().copied().filter(|k| *k > 0).collect();
         let seat = if !b.passenger && open.contains(&0) { Some(0) } else { choose_seat(v, &others, b.body.pos, None, SeatPick::Nearest) };
@@ -4735,10 +4950,12 @@ fn drive(
         if door.is_none() && !over {
             continue;
         }
-        let boarding = Boarding::new(v, seat, b.body.pos, b.eye(), b.body.yaw, door, false);
+        let (at, eye) = (b.body.pos, b.eye());
+        take_frame(&mut b.body, v.frame);
+        let boarding = Boarding::new(v, seat, at, eye, b.body.yaw, door, false);
         b.got_in(e, boarding.seat(v, v.seat_at(seat), 0.0), seat > 0);
         ride.crew.push(Crew::new(who, seat, Some(boarding)));
-        sfx.cue(Sound::Door, Some(v.pos + Vec3::Y), 0.7, 1.0);
+        sfx.cue(Sound::Door, Some(v.pos + v.up()), 0.7, 1.0);
     }
     // (Those on their way to ride along in each, and where they are: its
     // driver waits a while for them.)
@@ -4795,7 +5012,7 @@ fn drive(
         }
         if crash > 3.5 {
             let v = &ride.v;
-            sfx.cue(Sound::Crash, Some(v.pos + Vec3::Y), (crash / 16.0).clamp(0.25, 1.3), (1.2 - crash / 60.0).clamp(0.7, 1.2));
+            sfx.cue(Sound::Crash, Some(v.pos + v.up()), (crash / 16.0).clamp(0.25, 1.3), (1.2 - crash / 60.0).clamp(0.7, 1.2));
         }
         // What it's asked to do this frame.
         // (Not while getting in or out.)
@@ -4805,7 +5022,7 @@ fn drive(
             driving.kneeling = false;
             let v = &ride.v;
             match v.way_out(&mut world, 0) {
-                Some(at) => driving.boarding = Some(Boarding::new(v, 0, at, at + Vec3::Y * EYE, v.yaw(), None, true)),
+                Some(at) => driving.boarding = Some(Boarding::new(v, 0, at, at + v.up() * EYE, v.yaw(), None, true)),
                 None => driving.note = Some(("No room to get out".to_string(), 2.0)),
             }
         }
@@ -4830,13 +5047,13 @@ fn drive(
                 v.facing = v.yaw();
             }
             let still = v.vel.length() < 1.5 && (v.kind != Kind::Helicopter || v.grounded);
-            let out = |v: &Vehicle, world: &mut CollisionWorld| v.way_out(world, seat).map(|at| Boarding::new(v, seat, at, at + Vec3::Y * EYE, v.yaw(), None, true));
+            let out = |v: &Vehicle, world: &mut CollisionWorld| v.way_out(world, seat).map(|at| Boarding::new(v, seat, at, at + v.up() * EYE, v.yaw(), None, true));
             let was = crew.boarding.is_some();
             if crew.boarding.is_none() && crew.out.is_none() {
                 if crew.kneeling && v.fold == 0.0 {
                     crew.kneeling = false;
                     crew.boarding = out(v, &mut world);
-                } else if leave && !crew.kneeling && v.kind.walks() && (v.rot * Vec3::Y).y <= 0.6 {
+                } else if leave && !crew.kneeling && v.kind.walks() && v.frame.rise(v.rot * Vec3::Y) <= 0.6 {
                     let over = v.pos + v.rot * Vec3::new(0.0, v.spec().eye.y + 0.4, v.spec().hips.z);
                     crew.out = Some(over).filter(|at| v.room_at(&mut world, *at, seat)).or_else(|| v.way_out(&mut world, seat));
                 } else if leave && !crew.kneeling && still {
@@ -4848,7 +5065,7 @@ fn drive(
                 }
             }
             if !was && crew.boarding.is_some() {
-                sfx.cue(Sound::Door, Some(v.pos + Vec3::Y), 0.7, 0.9);
+                sfx.cue(Sound::Door, Some(v.pos + v.up()), 0.7, 0.9);
             }
             if !drives {
                 continue;
@@ -4911,7 +5128,7 @@ fn drive(
         if v.slide > 4.0 && ride.dust <= 0.0 {
             ride.dust = 0.05;
             for (k, &(x, z)) in v.spec().wheels.iter().enumerate().filter(|(k, _)| v.skids[*k] > 4.0) {
-                effects.burst(Burst::Dust, v.pos + v.rot * Vec3::new(x, v.travel[k] + 0.05, z), Vec3::Y - v.vel.normalize_or_zero() * 0.5);
+                effects.burst(Burst::Dust, v.pos + v.rot * Vec3::new(x, v.travel[k] + 0.05, z), v.up() - v.vel.normalize_or_zero() * 0.5);
             }
         }
         // Its exhaust: a puff now and then ticking over, more pulling away
@@ -4923,7 +5140,7 @@ fn drive(
             let working = c.throttle != 0.0 && (v.speed().abs() < PUFF.1 || v.shifting > 0.0);
             ride.puff = if working { PUFF.0 } else { PUFF.2 };
             if v.wet < 0.2 && v.rev > 0.05 {
-                effects.burst(Burst::Exhaust, v.pos + v.rot * pipe, v.rot * Vec3::Z + Vec3::Y * 0.2);
+                effects.burst(Burst::Exhaust, v.pos + v.rot * pipe, v.rot * Vec3::Z + v.up() * 0.2);
             }
         }
         // Whoever it runs into fast gets hurt, and thrown (driven or not, as
@@ -4998,7 +5215,7 @@ fn ride_along(
     // turns to face the view; nor tilting with it, as it tilts after it.
     // Upright, its facing's its yaw: brought round to that, the view's kept
     // where it looks.)
-    if walks && player.seat.is_some() && (ride.v.untilt(ride.v.pos, ride.v.rot).1 * Vec3::Y).y > 0.6 {
+    if walks && player.seat.is_some() && ride.v.frame.rise(ride.v.untilt(ride.v.pos, ride.v.rot).1 * Vec3::Y) > 0.6 {
         let drift = wrap(ride.v.yaw() - ride.v.facing);
         if drift != 0.0 {
             ride.v.facing = wrap(ride.v.facing + drift);
@@ -5031,7 +5248,7 @@ fn ride_along(
         if b.t >= 1.0 {
             // (Where it's got to by now, if there's still room there; else
             // wherever there's room; else they stay put.)
-            let out = b.out.then(|| v.pos + v.shown() * b.last().hips + Vec3::Y * HIPS);
+            let out = b.out.then(|| v.pos + v.shown() * b.last().hips + v.up() * HIPS);
             let out = out.and_then(|at| if v.room_at(&mut world, at, k) { Some(at) } else { v.way_out(&mut world, k) });
             if b.out && out.is_none() {
                 driving.note = Some(("No room to get out".to_string(), 2.0));
@@ -5039,7 +5256,7 @@ fn ride_along(
             }
             driving.boarding = None;
             if let Some(at) = out {
-                p.alight(at, v.yaw(), v.vel);
+                step_out(p, &world, v, at, v.vel);
                 driving.vehicle = None;
                 return;
             }
@@ -5052,8 +5269,11 @@ fn ride_along(
     if !settings.view_sway {
         seat.eye = still;
     }
+    // (Its frame the body's while it's in it: the view's yaw and pitch, and
+    // the body's heading, are in it.)
     p.seat = Some(seat);
-    p.pos = seat.eye - Vec3::Y * EYE;
+    p.frame = v.frame;
+    p.pos = seat.eye - p.up() * EYE;
     p.vel = v.vel;
     p.grounded = v.grounded;
     p.touches.clear();
@@ -5083,8 +5303,8 @@ fn ride_along(
     driving.rotor = v.rotor;
     (driving.health, driving.burning) = (ride.health, ride.burning());
     (driving.gear, driving.rev, driving.slide) = (v.gear, v.rev, v.slide);
-    let below = v.pos + Vec3::Y * 0.1;
-    driving.height = if walks { v.height } else { world.ray(below, below - Vec3::Y * 500.0).map_or(500.0, |h| h.t * 500.0) };
+    let below = v.pos + v.up() * 0.1;
+    driving.height = if walks { v.height } else { world.ray(below, below - v.up() * 500.0).map_or(500.0, |h| h.t * 500.0) };
     let at = player::view(p, &mut world, &settings, time.delta_secs());
     // (Unless the free camera's out.)
     for mut t in cameras.iter_mut().filter(|_| p.free.is_none()) {
@@ -5120,10 +5340,16 @@ fn carry(
             }
             let thrown = wrecked || b.held || b.limp || b.carried.is_some();
             let k = crew.seat;
+            // (Out, stood upright for where they're put, facing as it does.)
+            let out = |b: &mut crate::enemies::Brain, world: &CollisionWorld, at: Vec3, vel: Vec3| {
+                b.body.frame = v.frame;
+                b.body.frame.snap(world.pull.up(at));
+                b.got_out(at, v.yaw_in(b.body.frame), vel);
+            };
             if thrown || crew.out.is_some() {
-                let at = crew.out.or_else(|| v.way_out(&mut world, k)).unwrap_or(v.pos + Vec3::Y * 2.5);
-                let kick = if wrecked { Vec3::Y * 3.0 } else { Vec3::ZERO };
-                b.got_out(at, v.yaw(), v.vel + kick);
+                let at = crew.out.or_else(|| v.way_out(&mut world, k)).unwrap_or(v.pos + v.up() * 2.5);
+                let kick = if wrecked { v.up() * 3.0 } else { Vec3::ZERO };
+                out(b, &world, at, v.vel + kick);
                 tf.translation = b.body.pos;
                 return false;
             }
@@ -5141,10 +5367,10 @@ fn carry(
                     // Out where it's got to, if there's still room there; else
                     // wherever there's room; else back in its seat.
                     if done.out {
-                        let at = v.pos + v.shown() * done.last().hips + Vec3::Y * HIPS;
+                        let at = v.pos + v.shown() * done.last().hips + v.up() * HIPS;
                         match Some(at).filter(|at| v.room_at(&mut world, *at, k)).or_else(|| v.way_out(&mut world, k)) {
                             Some(at) => {
-                                b.got_out(at, v.yaw(), v.vel);
+                                out(b, &world, at, v.vel);
                                 tf.translation = b.body.pos;
                                 return false;
                             }
@@ -5155,8 +5381,8 @@ fn carry(
             }
             let seat = sways.get(k).copied().unwrap_or_default().on(seat);
             let body = &mut b.body;
-            body.seat = Some(seat);
-            (body.pos, body.vel, body.grounded) = (seat.eye - Vec3::Y * EYE, v.vel, v.grounded);
+            (body.seat, body.frame) = (Some(seat), v.frame);
+            (body.pos, body.vel, body.grounded) = (seat.eye - body.up() * EYE, v.vel, v.grounded);
             body.yaw = if v.kind.walks() { v.facing } else { v.yaw() } + seat.turned;
             tf.translation = body.pos;
             true
@@ -5234,12 +5460,12 @@ fn wear(
             let (radius, damage, push) = WRECK_BLAST;
             let by = Who::Player;
             blasts.0.push(crate::explosives::Blast { at, radius, damage, push, by, spares: None, splat: false });
-            v.knock(at + v.rot * Vec3::new(0.3, 0.0, 0.2), Vec3::Y * 6.0);
+            v.knock(at + v.rot * Vec3::new(0.3, 0.0, 0.2), v.up() * 6.0);
             // (Only if they're still in it: killed by the same blow, they've
             // gone back to the start already, and stay there.)
             if seated == Some(e) {
-                let out = v.way_out(&mut world, driving.seat).unwrap_or(v.pos + Vec3::Y * 2.5);
-                player.alight(out, v.yaw(), v.vel + Vec3::Y * 3.0);
+                let out = v.way_out(&mut world, driving.seat).unwrap_or(v.pos + v.up() * 2.5);
+                step_out(&mut player, &world, v, out, v.vel + v.up() * 3.0);
                 driving.vehicle = None;
             }
             // Its glass in shards, doors and lids flung open, rims off.
@@ -5258,8 +5484,8 @@ fn wear(
         if ride.done() {
             if seated == Some(e) {
                 let v = &ride.v;
-                let out = v.way_out(&mut world, driving.seat).unwrap_or(v.pos + Vec3::Y * 2.5);
-                player.alight(out, v.yaw(), Vec3::ZERO);
+                let out = v.way_out(&mut world, driving.seat).unwrap_or(v.pos + v.up() * 2.5);
+                step_out(&mut player, &world, v, out, Vec3::ZERO);
                 driving.vehicle = None;
             }
             let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
@@ -5293,7 +5519,7 @@ fn wear(
                 Some(t) if (t * 25.0) as i32 % 2 == 0 => v.spec().com + Vec3::Y * 0.5,
                 _ => v.kind.engine(),
             };
-            effects.burst(burst, v.pos + v.rot * from, Vec3::Y);
+            effects.burst(burst, v.pos + v.rot * from, v.up());
         }
     }
 }
@@ -5410,7 +5636,7 @@ impl Ride {
                 p.gone = true;
                 let middle = p.moved(p.middle);
                 let offset = Transform::from_translation(p.pivot - middle).with_rotation(p.turned());
-                let debris = Debris::new(vel + out * 1.5 + Vec3::Y, b.any() * 2.0, p.half.min_element().max(0.05), 8.0, false);
+                let debris = Debris::new(vel + out * 1.5 + self.v.up(), b.any() * 2.0, p.half.min_element().max(0.05), 8.0, false);
                 b.throw(p.entity, offset, (pos + rot * middle, rot), debris);
                 b.effects.burst(Burst::Sparks, at, out);
                 b.sfx.cue(Sound::Thud, Some(at), 0.8, 1.1);
@@ -5480,7 +5706,7 @@ fn animate(
         let speeding = if dt > 0.0 { ((v.vel - ride.was) / dt).clamp_length_max(60.0) } else { Vec3::ZERO };
         ride.was = v.vel;
         let back = v.shown().inverse();
-        let (feel, wind) = (back * (Vec3::NEG_Y * GRAVITY - speeding), back * -v.vel);
+        let (feel, wind) = (back * (v.gravity - speeding), back * -v.vel);
         // The door on the side someone's getting in or out by, for the
         // seat they're getting into (the front one, or for a seat behind,
         // the back one), opens and shuts again (if it's still latched;
@@ -6128,16 +6354,17 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
         seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
     };
+    let up = v.up();
     for (what, centre, half) in thrown.into_iter().take(n) {
         let at = pos + rot * centre;
-        let out = (at - middle).normalize_or(Vec3::Y);
+        let out = (at - middle).normalize_or(up);
         let vel = match ride.blow.filter(|_| ride.health <= 0.0) {
             Some((from, damage)) => {
                 let away = (at - from).normalize_or(out);
-                v.vel + away * (2.0 + damage / 15.0).clamp(2.0, 12.0) * (0.7 + 0.3 * rand().abs()) + Vec3::Y * (1.0 + rand().abs())
+                v.vel + away * (2.0 + damage / 15.0).clamp(2.0, 12.0) * (0.7 + 0.3 * rand().abs()) + up * (1.0 + rand().abs())
             }
             // Slumping apart.
-            None => v.vel + out * (0.4 + 0.5 * rand().abs()) + Vec3::Y * 0.4 * rand().abs(),
+            None => v.vel + out * (0.4 + 0.5 * rand().abs()) + up * 0.4 * rand().abs(),
         };
         let spin = Vec3::new(rand(), rand(), rand()) * if ride.blow.is_some() && ride.health <= 0.0 { 6.0 } else { 1.5 };
         let radius = half.min_element().clamp(0.05, 0.4);
@@ -6150,7 +6377,7 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
         }
     }
     for _ in 0..3 {
-        b.effects.burst(Burst::Soot, middle + Vec3::new(rand(), 0.3 * rand().abs(), rand()) * 0.8, Vec3::Y);
+        b.effects.burst(Burst::Soot, middle + v.frame.out(Vec3::new(rand(), 0.3 * rand().abs(), rand()) * 0.8), up);
     }
     b.sfx.cue(Sound::Crash, Some(middle), 1.0, 0.8);
     b.commands.entity(e).despawn();
@@ -13288,6 +13515,597 @@ mod tests {
         for (kind, at, rot) in &spots {
             assert!(at.y > 0.29 && at.y < LIFT, "{kind:?} at {at}");
             assert!(Vehicle::new(*kind, *at, *rot).boxes().all(|b| !physics::overlaps(&mut world, &b, &mut scratch)), "{kind:?} at {at}");
+        }
+    }
+
+    /// Vehicles where down isn't straight down: on a ball, between two, in
+    /// a can.
+    mod round {
+        use super::*;
+        use crate::procedural::pull::Mass;
+
+        /// The simulation and the collision world of `tris`, both pulled by
+        /// `field`.
+        fn pulled(tris: Vec<[Vec3; 3]>, field: Field) -> Rig {
+            let mut rig = Rig::new(tris);
+            rig.physics.set_field(field.clone());
+            rig.world.pull = field;
+            rig
+        }
+
+        /// A smooth ball `r` round at the middle of the world, pulling.
+        fn ball(r: f32) -> Rig {
+            pulled(crate::physics::tests::globe(Vec3::ZERO, r, 48, false), Field::new(vec![Mass::ball(Vec3::ZERO, r)]))
+        }
+
+        /// A `kind` stood on the ground of `rig` under `over` (along the
+        /// way up there), facing along `facing` as near as it can there.
+        fn stood(rig: &mut Rig, kind: Kind, over: Vec3, facing: Vec3) -> Vehicle {
+            let pull = rig.world.pull.at(over);
+            let frame = Frame::upright(pull.up);
+            let reach = pull.height + 5.0;
+            let hit = rig.world.ray(over, over - pull.up * reach).expect("ground under it");
+            let at = over - pull.up * reach * hit.t;
+            let mut v = Vehicle::new(kind, at + pull.up * 0.03, frame.turned(frame.yaw(facing)));
+            v.stand_in(&rig.world.pull);
+            v
+        }
+
+        /// How far round from `b` `a` is (radians), however small.
+        fn apart(a: Vec3, b: Vec3) -> f32 {
+            a.cross(b).length().atan2(a.dot(b))
+        }
+
+        #[test]
+        fn parked_on_the_top_the_side_and_the_underside_of_a_ball_each_rests_upright() {
+            let r = 16.0;
+            let ways = [Vec3::Y, Vec3::X, Vec3::new(-1.0, -1.0, 0.5).normalize(), Vec3::NEG_Y];
+            for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter] {
+                for way in ways {
+                    let mut rig = ball(r);
+                    let facing = way.any_orthonormal_vector();
+                    let mut v = stood(&mut rig, kind, way * (r + 1.0), facing);
+                    rig.frames(std::slice::from_mut(&mut v), NOTHING, 1.5);
+                    let (at, mut rocking) = (v.pos, 0.0f32);
+                    for _ in 0..120 {
+                        rig.frames(std::slice::from_mut(&mut v), NOTHING, DT);
+                        rocking = rocking.max(v.ang.length());
+                    }
+                    let label = format!("{kind:?} parked on the ball at {way}");
+                    assert!(rocking < 0.02, "{label}: rocking at {rocking} rad/s");
+                    let up = v.pos.normalize();
+                    assert!(apart(up, way) < 0.02 && v.pos.distance(at) < 0.03, "{label}: crept from {at} to {}", v.pos);
+                    assert!((v.pos.length() - r).abs() < 0.12, "{label}: {} m from the middle", v.pos.length());
+                    assert!(apart(v.rot * Vec3::Y, up) < 0.08 && v.up().distance(up) < 1e-3, "{label}: its up {}", v.rot * Vec3::Y);
+                    assert!(v.grounded && v.vel.length() < 0.05 && !v.overturned(), "{label}: going {}, on the ground {}", v.vel, v.grounded);
+                }
+            }
+        }
+
+        /// Ahead at about `speed` (m/s), the throttle eased to hold it.
+        fn cruise(v: &Vehicle, speed: f32) -> Controls {
+            Controls { throttle: ((speed - v.speed()) * 0.5).clamp(-1.0, 1.0), ..AHEAD }
+        }
+
+        #[test]
+        fn driven_ahead_round_a_ball_it_comes_back_where_it_started_on_its_wheels() {
+            // Over the top, down its side, along under it and up again, at
+            // a steady pace, its driver holding the heading it set off on (in
+            // its frame, carried round with it: straight on), on the same
+            // great circle; the motorcycle round a small one too, kept up by
+            // its rider all the way.
+            for (kind, r, speed) in [(Kind::Jeep, 40.0, 14.0), (Kind::Sedan, 40.0, 12.0), (Kind::Motorcycle, 40.0, 12.0), (Kind::Motorcycle, 16.0, 8.0)] {
+                let mut rig = ball(r);
+                let mut v = stood(&mut rig, kind, Vec3::Y * (r + 1.0), Vec3::NEG_Z);
+                rig.frames(std::slice::from_mut(&mut v), NOTHING, 0.5);
+                let (start, yaw) = (v.pos, v.yaw());
+                let (mut round, mut last, mut t) = (0.0, start, 0.0);
+                while round < TAU {
+                    let c = Controls { steer: v.steer_toward(yaw), ..cruise(&v, speed) };
+                    rig.frame(&mut v, c, true);
+                    (round, last, t) = (round + apart(last, v.pos), v.pos, t + DT);
+                    let label = format!("{kind:?} round a ball {r} m round, {:.0}° round at {}", round.to_degrees(), v.pos);
+                    let up = v.pos.normalize();
+                    assert!(v.pos.x.abs() < 0.75 && (v.pos.length() - r).abs() < 0.2, "{label}: strayed");
+                    assert!(v.grounded && apart(v.rot * Vec3::Y, up) < 0.12, "{label}: off its wheels, its up {}", v.rot * Vec3::Y);
+                    assert!(apart(v.up(), up) < 0.01, "{label}: its frame's up {}", v.up());
+                    assert!(wrap(v.yaw() - yaw).abs() < 0.05, "{label}: heading {} from {yaw}", v.yaw());
+                    if t > 3.0 {
+                        assert!((v.speed() - speed).abs() < 1.0, "{label}: going {}", v.speed());
+                    }
+                    assert!(t < 3.0 + TAU * r / speed * 1.2, "{label}: never got round");
+                }
+                assert!(v.pos.distance(start) < 1.5, "{kind:?}: back at {} from {start}", v.pos);
+            }
+        }
+
+        /// Two balls `r` round, their middles `apart` along x.
+        fn two(r: f32, apart: f32) -> Rig {
+            let (a, b) = (Vec3::ZERO, Vec3::X * apart);
+            let mut tris = crate::physics::tests::globe(a, r, 48, false);
+            tris.extend(crate::physics::tests::globe(b, r, 48, false));
+            pulled(tris, Field::new(vec![Mass::ball(a, r), Mass::ball(b, r)]))
+        }
+
+        #[test]
+        fn let_go_between_two_balls_it_falls_to_the_nearer_and_lands_on_its_wheels() {
+            // Ten metres between them; let go of three metres from the one
+            // or the other, turned any way, it comes down on that one and
+            // turns over onto its wheels (E, if it lands wrong).
+            let r = 10.0;
+            for (kind, from, onto) in [(Kind::Sedan, 13.0, 0.0), (Kind::Jeep, 17.0, 30.0), (Kind::Motorcycle, 13.5, 0.0), (Kind::Sedan, 15.5, 30.0)] {
+                let mut rig = two(r, 30.0);
+                let turn = Quat::from_rotation_z(0.6) * Quat::from_rotation_x(-0.4);
+                let mut v = Vehicle::new(kind, Vec3::new(from, 0.5, 0.0), turn);
+                v.stand_in(&rig.world.pull);
+                rig.frames(std::slice::from_mut(&mut v), NOTHING, 4.0);
+                if v.overturned() {
+                    v.flip();
+                    rig.frames(std::slice::from_mut(&mut v), NOTHING, 3.0);
+                }
+                let middle = Vec3::X * onto;
+                let (out, label) = ((v.pos - middle).normalize(), format!("{kind:?} let go of at x = {from}"));
+                assert!((v.pos.distance(middle) - r).abs() < 0.2, "{label}: at {}, {} m from the middle of the one at x = {onto}", v.pos, v.pos.distance(middle));
+                assert!(v.grounded && apart(v.rot * Vec3::Y, out) < 0.12 && v.vel.length() < 0.2, "{label}: at {} its up {} going {} on its wheels {}", v.pos, v.rot * Vec3::Y, v.vel, v.grounded);
+                assert!(apart(v.up(), out) < 0.01, "{label}: its frame's up {} at {}", v.up(), v.pos);
+            }
+        }
+
+        #[test]
+        fn on_its_roof_on_the_side_of_a_ball_it_stays_till_turned_back_over_for_the_way_up_there() {
+            // Upside down on the side of a ball (up along x): wrong way up
+            // for there, it stays so; turned back over, it's on its wheels,
+            // upright for there.
+            let r = 16.0;
+            let mut rig = ball(r);
+            let mut v = Vehicle::new(Kind::Sedan, Vec3::X * (r + 2.2), Quat::from_rotation_arc(Vec3::Y, Vec3::NEG_X));
+            v.stand_in(&rig.world.pull);
+            rig.frames(std::slice::from_mut(&mut v), NOTHING, 3.0);
+            assert!(v.overturned() && apart(v.rot * Vec3::Y, Vec3::NEG_X) < 0.3, "at {} its up {}", v.pos, v.rot * Vec3::Y);
+            v.flip();
+            rig.frames(std::slice::from_mut(&mut v), NOTHING, 4.0);
+            let up = v.pos.normalize();
+            assert!(!v.overturned() && !v.flipping() && v.grounded && apart(v.rot * Vec3::Y, up) < 0.1, "at {} its up {}", v.pos, v.rot * Vec3::Y);
+        }
+
+        #[test]
+        fn the_helicopter_lifts_off_the_side_of_a_ball_hovers_and_comes_back_down() {
+            // On the side of a ball (up along x): up along x as it climbs,
+            // upright for it; held there, it hovers; and down again.
+            let r = 16.0;
+            let mut rig = ball(r);
+            let mut v = stood(&mut rig, Kind::Helicopter, Vec3::X * (r + 1.0), Vec3::NEG_Z);
+            rig.frames(std::slice::from_mut(&mut v), NOTHING, 0.5);
+            let sat = v.pos;
+            let lift = |k: f32| Controls { throttle: 0.0, lift: k, ..AHEAD };
+            run(&mut v, &mut rig, lift(0.0), 3.0);
+            assert!(v.rotor > 0.9 && v.grounded && v.pos.distance(sat) < 0.1, "spun up on its skids, at {} from {sat}", v.pos);
+            run(&mut v, &mut rig, lift(1.0), 2.0);
+            let high = v.pos.length() - r;
+            assert!(high > 8.0 && !v.grounded, "climbed to {} ({high} m up)", v.pos);
+            assert!(Vec2::new(v.pos.y, v.pos.z).length() < 0.5, "climbed along its up, to {}", v.pos);
+            assert!(apart(v.rot * Vec3::Y, Vec3::X) < 0.1 && apart(v.up(), Vec3::X) < 0.01, "its up {}", v.rot * Vec3::Y);
+            // (Held, it stops climbing and stays there.)
+            run(&mut v, &mut rig, lift(0.0), 2.0);
+            let held = v.pos;
+            run(&mut v, &mut rig, lift(0.0), 3.0);
+            assert!(v.pos.distance(held) < 0.5 && v.vel.length() < 0.3, "drifted from {held} to {} going {}", v.pos, v.vel);
+            // Down onto its skids.
+            run(&mut v, &mut rig, lift(-1.0), 6.0);
+            run(&mut v, &mut rig, lift(0.0), 1.0);
+            assert!(v.grounded && (v.pos.length() - r).abs() < 0.2 && apart(v.rot * Vec3::Y, v.pos.normalize()) < 0.1, "landed at {} its up {}", v.pos, v.rot * Vec3::Y);
+        }
+
+        #[test]
+        fn the_helicopter_flies_round_a_ball_and_hovers_where_the_pull_between_two_is_weak() {
+            // Ahead, round a ball, a steady height over its ground all the way
+            // round; and between two balls, where their pulls all but cancel
+            // out, it hangs there, neither flung off nor spun about.
+            let r = 16.0;
+            let mut rig = ball(r);
+            let mut v = stood(&mut rig, Kind::Helicopter, Vec3::Y * (r + 1.0), Vec3::NEG_Z);
+            run(&mut v, &mut rig, Controls { throttle: 0.0, lift: 1.0, ..AHEAD }, 4.0);
+            let (start, yaw) = (v.pos.length(), v.yaw());
+            let (mut round, mut last, mut t) = (0.0, v.pos, 0.0);
+            while round < TAU {
+                // (Holding its height over the ground: climbing as it sinks.)
+                let lift = ((start - v.pos.length()) * 0.5 - v.frame.rise(v.vel) * 0.3).clamp(-1.0, 1.0);
+                let c = Controls { throttle: 0.6, lift, steer: v.steer_toward(yaw), ..AHEAD };
+                run(&mut v, &mut rig, c, DT);
+                (round, last, t) = (round + apart(last, v.pos), v.pos, t + DT);
+                let label = format!("{:.0}° round at {}", round.to_degrees(), v.pos);
+                assert!((v.pos.length() - start).abs() < 3.0 && v.pos.x.abs() < 3.0, "{label}: strayed from {start} m out");
+                assert!(apart(v.up(), v.pos.normalize()) < 0.15 && apart(v.rot * Vec3::Y, v.pos.normalize()) < 0.5, "{label}: its up {}", v.rot * Vec3::Y);
+                assert!(t < 30.0, "{label}: never got round");
+            }
+            let mut rig = two(10.0, 30.0);
+            let mut v = Vehicle::new(Kind::Helicopter, Vec3::new(15.0, 0.0, 0.0), Quat::from_rotation_z(-FRAC_PI_2));
+            (v.rotor, v.vel) = (1.0, Vec3::new(1.0, 0.5, 0.0));
+            v.stand_in(&rig.world.pull);
+            for k in 0..(5.0 / DT) as usize {
+                run(&mut v, &mut rig, Controls { throttle: 0.0, lift: 0.0, ..AHEAD }, DT);
+                assert!(v.vel.length() < 8.0 && v.ang.length() < 5.0 && v.pos.is_finite(), "frame {k}: at {} going {} turning {}", v.pos, v.vel, v.ang);
+            }
+            assert!(v.pos.distance(Vec3::new(15.0, 0.0, 0.0)) < 6.0 && v.vel.length() < 1.5, "wandered off to {} going {}", v.pos, v.vel);
+        }
+
+        #[test]
+        fn the_helicopter_climbs_from_one_ball_over_to_another_and_lands_on_it() {
+            // The other ball overhead, 20 m off (room for its rotor as it
+            // turns over): climbing on and on, it's carried well over the way
+            // up turning over between them (its frame turning after it), and
+            // let down, it lands on the other.
+            let r = 10.0;
+            let mut rig = two(r, 40.0);
+            let mut v = stood(&mut rig, Kind::Helicopter, Vec3::X * (r + 1.0), Vec3::NEG_Z);
+            let lift = |k: f32| Controls { throttle: 0.0, lift: k, ..AHEAD };
+            run(&mut v, &mut rig, lift(0.0), 3.0);
+            let mut t = 0.0;
+            while v.pos.x < 24.0 {
+                run(&mut v, &mut rig, lift(1.0), DT);
+                t += DT;
+                assert!(t < 6.0 && v.pos.y.abs() < 2.0 && v.pos.z.abs() < 2.0, "climbing, at {} after {t:.1} s", v.pos);
+                assert!(v.pos.x < 13.0 || v.vel.x > 5.0, "turned back, at {} going {}", v.pos, v.vel);
+            }
+            run(&mut v, &mut rig, lift(-1.0), 6.0);
+            run(&mut v, &mut rig, lift(0.0), 1.0);
+            let out = (v.pos - Vec3::X * 40.0).normalize();
+            assert!(v.grounded && (v.pos.distance(Vec3::X * 40.0) - r).abs() < 0.3, "down at {}", v.pos);
+            assert!(apart(v.rot * Vec3::Y, out) < 0.1 && apart(v.up(), out) < 0.02, "its up {} at {}", v.rot * Vec3::Y, v.pos);
+        }
+
+        #[test]
+        fn sticky_wheels_on_the_side_of_a_ball_press_as_hard_as_on_its_top() {
+            // (Pulled towards the ground as much more as the field doesn't
+            // press them onto it: on the side of a ball, it does, all of it.)
+            let r = 16.0;
+            let sticky = Controls { stick: 1.0, ..NOTHING };
+            let rest = |way: Vec3| {
+                let mut rig = ball(r);
+                let mut v = stood(&mut rig, Kind::Sedan, way * (r + 1.0), way.any_orthonormal_vector());
+                run(&mut v, &mut rig, sticky, 2.0);
+                v.pos.length()
+            };
+            let (top, side) = (rest(Vec3::Y), rest(Vec3::X));
+            assert!((top - side).abs() < 0.01, "{top} m out on top, {side} on its side");
+        }
+
+        #[test]
+        fn the_arthropod_falling_beside_a_ball_comes_round_upright_for_it_before_it_lands() {
+            // Let go of over the side of a ball (up along x), turned over a
+            // long way, its legs out: it comes round to the way up there as
+            // it falls, and lands on its feet.
+            let r = 16.0;
+            let mut rig = ball(r);
+            let mut v = Vehicle::new(Kind::Arthropod, Vec3::X * (r + 7.0), Quat::from_rotation_arc(Vec3::Y, Vec3::new(0.3, 1.0, 0.0).normalize()));
+            v.stand_in(&rig.world.pull);
+            run(&mut v, &mut rig, NOTHING, 1.0);
+            let mut t = 0.0;
+            while !v.grounded {
+                run(&mut v, &mut rig, NOTHING, DT);
+                t += DT;
+                assert!(t < 3.0, "never landed, at {}", v.pos);
+            }
+            assert!(apart(v.rot * Vec3::Y, Vec3::X) < 0.4, "landed at {} its up {}", v.pos, v.rot * Vec3::Y);
+        }
+
+        #[test]
+        fn the_arthropod_stands_and_walks_on_the_underside_of_a_ball() {
+            // Under a ball (up along -y), it gets up off its belly, stands as
+            // high as it's asked, upright for the way up there, and walks.
+            let r = 16.0;
+            let mut rig = ball(r);
+            let mut v = stood(&mut rig, Kind::Arthropod, Vec3::NEG_Y * (r + 1.0), Vec3::NEG_Z);
+            rig.frames(std::slice::from_mut(&mut v), NOTHING, 1.0);
+            assert!(v.grounded && v.vel.length() < 0.1 && apart(v.rot * Vec3::Y, Vec3::NEG_Y) < 0.1, "on its belly at {} going {}", v.pos, v.vel);
+            run(&mut v, &mut rig, NOTHING, 2.0);
+            let label = |v: &Vehicle| format!("at {} up {} standing {}", v.pos, v.rot * Vec3::Y, v.height);
+            assert!(v.fold == 1.0 && (v.height - STANCE.1).abs() < 0.15 && apart(v.rot * Vec3::Y, v.pos.normalize()) < 0.1, "stood: {}", label(&v));
+            let from = v.pos;
+            run(&mut v, &mut rig, AHEAD, 3.0);
+            let up = v.pos.normalize();
+            assert!(apart(from, v.pos) * r > 6.0 && (v.height - STANCE.1).abs() < 0.3, "walked: {}", label(&v));
+            assert!(apart(v.rot * Vec3::Y, up) < 0.15 && apart(v.up(), up) < 0.01 && v.grounded, "walked: {}", label(&v));
+            // Let down, it lies on its belly where it is.
+            run(&mut v, &mut rig, Controls { kneel: true, ..NOTHING }, 2.0);
+            rig.frames(std::slice::from_mut(&mut v), NOTHING, 1.0);
+            assert!(v.fold == 0.0 && v.grounded && v.vel.length() < 0.1 && (v.pos.length() - r).abs() < 0.3, "let down: {}", label(&v));
+        }
+
+        /// What [`by_a`] sets up, on the side of a ball `r` round (up along
+        /// x): a `kind` there, facing -z, and the player standing upright
+        /// on the ground beside it, `x` to its right and `z` behind its
+        /// middle, facing it.
+        fn by_a_on_the_side(kind: Kind, r: f32, x: f32, z: f32) -> (World, Entity) {
+            let (mut w, e) = by_a(kind, 0.0, 0.0, Vec::new());
+            let mut rig = ball(r);
+            let v = stood(&mut rig, kind, Vec3::X * (r + 1.0), Vec3::NEG_Z);
+            let over = v.pos + v.heading() * Vec3::new(x, 0.0, z) + v.up() * 2.0;
+            let up = rig.world.pull.up(over);
+            let hit = rig.world.ray(over, over - up * 4.0).expect("ground beside it");
+            let mut p = Player::default();
+            p.frame = v.frame;
+            p.frame.snap(up);
+            p.pos = over - up * 4.0 * hit.t + up * (HALF + RADIUS);
+            (p.yaw, p.heading) = (p.frame.yaw(v.pos - p.pos), p.frame.yaw(v.pos - p.pos));
+            w.insert_resource(p);
+            w.insert_resource(rig.world);
+            w.get_mut::<Ride>(e).unwrap().v = v;
+            bevy::ecs::system::RunSystemOnce::run_system_once(&mut w, register).unwrap();
+            (w, e)
+        }
+
+        #[test]
+        fn on_the_side_of_a_ball_it_is_got_into_and_out_of_standing_upright_there() {
+            let r = 16.0;
+            for third in [false, true] {
+                let (mut w, e) = by_a_on_the_side(Kind::Sedan, r, -1.5, -0.3);
+                w.resource_mut::<Player>().third_person = third;
+                let v = w.get::<Ride>(e).unwrap().v.clone();
+                let looked = w.resource::<Player>().look_rotation() * Vec3::NEG_Z;
+                frame(&mut w, &[KeyCode::KeyE]);
+                // In by the door, its frame the body's from the start, the view
+                // still looking where it looked.
+                let p = w.resource::<Player>();
+                assert!(p.seat.is_some() && w.resource::<Driving>().boarding.is_some_and(|b| !b.out && b.side < 0.0), "third person {third}");
+                assert!(p.frame == v.frame && (p.look_rotation() * Vec3::NEG_Z).angle_between(looked) < 0.02, "third person {third}: looking {}, not {looked}", p.look_rotation() * Vec3::NEG_Z);
+                until_done(&mut w, &[]);
+                // Sat: in first person, looking ahead out of it, upright as
+                // it is; in third, from behind and over it as the planet's up
+                // has it.
+                let p = w.resource::<Player>();
+                let seat = v.seat();
+                assert!(p.seat.is_some_and(|s| s.sitting == 1.0) && p.eye().distance(seat.eye) < 1e-3, "third person {third}: at {}", p.eye());
+                let (look, up) = (p.look_rotation(), v.pos.normalize());
+                if third {
+                    assert!(p.pivot.distance(v.pos + up * Kind::Sedan.spec().camera.0) < 1e-3 && apart(p.frame.up(), up) < 0.01, "the camera over {}", p.pivot);
+                } else {
+                    assert!((look * Vec3::NEG_Z).angle_between(v.ahead()) < 0.03 && apart(look * Vec3::Y, up) < 0.03, "looking {} up {}", look * Vec3::NEG_Z, look * Vec3::Y);
+                }
+                // Gone on ahead round the ball, a third of the way to its
+                // top: the view (and the body's frame) round with it.
+                let (was, turn) = (p.look_rotation(), Quat::from_rotation_y(0.6));
+                {
+                    let mut ride = w.get_mut::<Ride>(e).unwrap();
+                    let v = &mut ride.v;
+                    (v.pos, v.rot, v.frame) = (turn * v.pos, turn * v.rot, Frame(turn * v.frame.0));
+                }
+                frame(&mut w, &[]);
+                let (p, up) = (w.resource::<Player>(), turn * up);
+                let label = format!("third person {third}, gone on round");
+                assert!(p.frame == w.get::<Ride>(e).unwrap().v.frame && apart(p.up(), up) < 0.01, "{label}: its up {}", p.up());
+                assert!((p.look_rotation() * Vec3::NEG_Z).angle_between(turn * (was * Vec3::NEG_Z)) < 0.01, "{label}: looking {}", p.look_rotation() * Vec3::NEG_Z);
+                let v = w.get::<Ride>(e).unwrap().v.clone();
+                // Out: stood on the ground by its door, upright for there,
+                // facing as it does.
+                frame(&mut w, &[KeyCode::KeyE]);
+                until_done(&mut w, &[]);
+                let mut p = std::mem::take(&mut *w.resource_mut::<Player>());
+                let label = format!("third person {third}: out at {}, up {}", p.pos, p.up());
+                assert!(p.seat.is_none() && w.resource::<Driving>().vehicle.is_none(), "{label}");
+                assert!(v.beside(p.pos) == Some(-1.0) && (p.pos.length() - (r + HALF + RADIUS)).abs() < 0.12, "{label}");
+                assert!(apart(p.up(), p.pos.normalize()) < 0.01 && (wrap(p.heading - v.yaw_in(p.frame))).abs() < 0.05, "{label}: heading {}", p.heading);
+                // And it stands there.
+                let (settings, mut world) = (PlayerSettings::default(), w.remove_resource::<CollisionWorld>().unwrap());
+                for _ in 0..30 {
+                    crate::player::step(&mut p, &mut world, &settings, crate::player::MoveInput::default(), DT);
+                }
+                assert!(p.grounded && (p.pos.length() - (r + HALF + RADIUS)).abs() < 0.05 && apart(p.up(), p.pos.normalize()) < 0.01, "{label}: then at {}", p.pos);
+            }
+        }
+
+        #[test]
+        fn on_the_side_of_a_ball_a_creature_gets_in_rides_round_and_gets_out_upright_there() {
+            let r = 16.0;
+            let (mut w, e) = by_a_on_the_side(Kind::Sedan, r, 6.0, 6.0);
+            // (A walker stood by its driver's door, upright there.)
+            let v = w.get::<Ride>(e).unwrap().v.clone();
+            let over = v.pos + v.heading() * Vec3::new(-1.5, 0.0, -0.3) + v.up() * 2.0;
+            let mut world = w.resource_mut::<CollisionWorld>();
+            let up = world.pull.up(over);
+            let ground = over - up * 4.0 * world.ray(over, over - up * 4.0).expect("ground by its door").t;
+            let walker = crate::enemies::Brain::new(crate::enemies::Species::Walker, ground + up * (HALF + RADIUS), 1.0, &mut Rng::new(2));
+            let mut frame_there = v.frame;
+            frame_there.snap(up);
+            let mut walker = crate::spawn::standing(walker, frame_there);
+            walker.mount = Some(e);
+            let who = w.spawn((Creature::bare(walker), Transform::default())).id();
+            frame(&mut w, &[]);
+            assert!(brain(&mut w, who).vehicle == Some(e), "not in");
+            let mut frames_in = 0;
+            while w.get::<Ride>(e).unwrap().crew.iter().any(|c| c.boarding.is_some()) {
+                frame(&mut w, &[]);
+                frames_in += 1;
+                assert!(frames_in < 200, "never in");
+            }
+            // Sat in it, its frame the body's; gone on round with it, still.
+            let turn = Quat::from_rotation_y(0.6);
+            {
+                let mut ride = w.get_mut::<Ride>(e).unwrap();
+                let v = &mut ride.v;
+                (v.pos, v.rot, v.frame) = (turn * v.pos, turn * v.rot, Frame(turn * v.frame.0));
+            }
+            frame(&mut w, &[]);
+            let v = w.get::<Ride>(e).unwrap().v.clone();
+            let b = brain(&mut w, who);
+            assert!(b.body.frame == v.frame, "seated in {:?}, not {:?}", b.body.frame, v.frame);
+            assert!(b.body.eye().distance(v.seat().eye) < 0.05, "seated at {}, not {}", b.body.eye(), v.seat().eye);
+            assert!(wrap(b.body.yaw - v.yaw()).abs() < 1e-3, "facing {} in it, not {}", b.body.yaw, v.yaw());
+            // Out by its door, stood upright there.
+            brain(&mut w, who).alight = true;
+            let mut frames_out = 0;
+            while !w.get::<Ride>(e).unwrap().crew.is_empty() {
+                frame(&mut w, &[]);
+                frames_out += 1;
+                assert!(frames_out < 200, "never out");
+            }
+            let b = brain(&mut w, who);
+            let label = format!("out at {} up {}", b.body.pos, b.body.up());
+            assert!(b.vehicle.is_none() && v.beside(b.body.pos) == Some(-1.0) && (b.body.pos.length() - (r + HALF + RADIUS)).abs() < 0.12, "{label}");
+            assert!(apart(b.body.up(), b.body.pos.normalize()) < 0.01 && wrap(b.body.yaw - v.yaw_in(b.body.frame)).abs() < 0.05, "{label}");
+        }
+
+        /// A world of planetoids as the game makes one, `size` across (one
+        /// smooth ball, unless `count` says more), in the simulation.
+        fn planetoids(count: u32, size: f32, seed: u64) -> (crate::procedural::World, Rig) {
+            within(crate::procedural::PlanetoidSettings { count, size, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, ..default() }, seed)
+        }
+
+        /// The same, as `planetoids` has it.
+        fn within(planetoids: crate::procedural::PlanetoidSettings, seed: u64) -> (crate::procedural::World, Rig) {
+            use crate::procedural::ProcSettings;
+            let w = crate::procedural::generate(&ProcSettings { kind: crate::procedural::Kind::Planetoids, planetoids, ..default() }, seed).expect("world");
+            let rig = pulled(w.collision.clone(), w.pull.clone());
+            (w, rig)
+        }
+
+        /// A creature driving `v` to stop short of `to` for up to `seconds`:
+        /// whether it got there (near it over the ground, and stopped).
+        fn chauffeured(v: &mut Vehicle, rig: &mut Rig, to: Vec3, a: &mut Autopilot, seconds: f32, mut each: impl FnMut(&Vehicle)) -> bool {
+            for _ in 0..(seconds / DT) as usize {
+                if v.kind.walks() {
+                    v.facing = v.yaw();
+                }
+                let goal = Goal { at: to, vel: Vec3::ZERO, how: Approach::Stop(ARRIVE.0) };
+                let mut c = v.autopilot(&mut rig.world, Some(goal), &[], a, DT);
+                c.handling = Handling::DEFAULT;
+                rig.frame(v, c, true);
+                each(v);
+                let (near, same) = v.apart(&rig.world.pull, to);
+                if same && near < ARRIVE.0 * if v.kind == Kind::Helicopter { 3.5 } else { 1.5 } && v.vel.length() < 0.3 && v.grounded {
+                    return true;
+                }
+            }
+            false
+        }
+
+        #[test]
+        fn creatures_drive_each_kind_round_a_ball_where_they_mean_to_and_stop_there() {
+            // A good way round a ball from its top, the ground falling away
+            // ahead all the way (no drop, for all that), on its wheels; the
+            // helicopter flying over it, the arthropod walking.
+            let r = 16.0;
+            let round = 2.4f32;
+            let to = Vec3::new(0.0, round.cos(), -round.sin()) * (r + 1.0);
+            for kind in Kind::ALL {
+                let mut rig = ball(r);
+                let mut v = stood(&mut rig, kind, Vec3::Y * (r + 1.0), Vec3::NEG_Z);
+                let mut a = Autopilot::default();
+                let there = chauffeured(&mut v, &mut rig, to, &mut a, 60.0, |v| {
+                    assert!(v.pos.length() < r + 30.0 && v.pos.x.abs() < 3.0, "{kind:?} strayed to {}", v.pos);
+                });
+                assert!(there && !a.beaten, "{kind:?} at {} going {} (for {to})", v.pos, v.vel);
+                let up = v.pos.normalize();
+                assert!(apart(v.rot * Vec3::Y, up) < 0.2 && apart(v.up(), up) < 0.01, "{kind:?} at {}: its up {}", v.pos, v.rot * Vec3::Y);
+            }
+        }
+
+        #[test]
+        fn the_ground_falling_away_ahead_round_a_ball_is_no_drop_to_a_creature_driving() {
+            // Going fast over the top of a small ball, somewhere a good way
+            // on round it: it keeps going (no braking for a drop), where off
+            // the edge of a block, it stops.
+            let r = 12.0;
+            let mut rig = ball(r);
+            let mut v = stood(&mut rig, Kind::Sedan, Vec3::Y * (r + 1.0), Vec3::NEG_Z);
+            v.vel = v.ahead() * 10.0;
+            let round = 3.0f32;
+            let goal = Goal { at: Vec3::new(0.0, round.cos(), -round.sin()) * (r + 1.0), vel: Vec3::ZERO, how: Approach::Stop(ARRIVE.0) };
+            let c = v.autopilot(&mut rig.world, Some(goal), &[], &mut Autopilot::default(), DT);
+            assert!(c.throttle >= 0.0 && !c.handbrake, "{c:?}");
+            let mut rig = floor(block(Vec3::new(-20.0, 0.0, -10.0), Vec3::new(20.0, 10.0, 10.0)));
+            let mut v = Vehicle::new(Kind::Sedan, Vec3::new(0.0, 10.0, 0.0), Quat::IDENTITY);
+            v.vel = v.ahead() * 15.0;
+            let goal = Goal { at: Vec3::new(0.0, 0.0, -60.0), ..goal };
+            let c = v.autopilot(&mut rig.world, Some(goal), &[], &mut Autopilot::default(), DT);
+            assert!(c.throttle < 0.0, "{c:?}");
+        }
+
+        #[test]
+        fn a_car_driven_to_another_planetoid_gives_up_and_the_helicopter_flies_there() {
+            // Two balls 20 m apart: on wheels there's no way from the one to
+            // the other, and it stays put; the helicopter flies over and
+            // lands on the other.
+            let r = 10.0;
+            let to = Vec3::new(40.0, r + 1.0, 0.0);
+            for kind in [Kind::Sedan, Kind::Helicopter] {
+                let mut rig = two(r, 40.0);
+                let mut v = stood(&mut rig, kind, Vec3::Y * (r + 1.0), Vec3::X);
+                let (from, mut a) = (v.pos, Autopilot::default());
+                let there = chauffeured(&mut v, &mut rig, to, &mut a, 40.0, |v| {
+                    assert!(v.pos.is_finite() && v.vel.length() < 40.0, "{kind:?} at {} going {}", v.pos, v.vel);
+                });
+                match kind {
+                    Kind::Helicopter => assert!(there && v.pos.distance(Vec3::X * 40.0) < r + 0.3, "{kind:?} at {} for {to}", v.pos),
+                    _ => assert!(!there && a.beaten && v.pos.distance(from) < 0.5, "{kind:?} at {} from {from}, given up {}", v.pos, a.beaten),
+                }
+            }
+        }
+
+        #[test]
+        fn in_a_can_it_drives_along_its_wall_and_up_round_onto_its_end() {
+            // A can 30 m round and 90 long (along z), rounded 9 m where its
+            // wall meets its ends: from the wall at its bottom, ahead towards
+            // an end, round the corner and up the end as it goes on, on its
+            // wheels all the way.
+            use crate::procedural::{PlanetoidSettings, Shell};
+            let can = PlanetoidSettings { count: 1, size: 6.0, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, shell: Shell::Capped, shell_radius: 30.0, shell_length: 90.0, shell_bumps: 0.0, ..default() };
+            for kind in [Kind::Jeep, Kind::Sedan] {
+                let (_, mut rig) = within(can.clone(), 2);
+                let mut v = stood(&mut rig, kind, Vec3::new(0.0, -28.0, 15.0), Vec3::Z);
+                assert!(apart(v.up(), Vec3::Y) < 0.01, "{kind:?}: up {} on the can's wall", v.up());
+                rig.frames(std::slice::from_mut(&mut v), NOTHING, 0.5);
+                let yaw = v.yaw();
+                let mut t = 0.0;
+                while !(v.pos.z > 44.0 && v.pos.y > -18.0) {
+                    let c = Controls { steer: v.steer_toward(yaw), ..cruise(&v, 7.0) };
+                    rig.frame(&mut v, c, true);
+                    t += DT;
+                    let label = format!("{kind:?} at {} its up {}, after {t:.1} s", v.pos, v.rot * Vec3::Y);
+                    assert!(v.grounded && v.pos.x.abs() < 0.5 && apart(v.rot * Vec3::Y, v.up()) < 0.15, "{label}");
+                    assert!(t < 12.0, "{label}: never got onto the end");
+                }
+                // On the end (its up along -z), upright for it.
+                assert!(apart(v.rot * Vec3::Y, Vec3::NEG_Z) < 0.1 && apart(v.up(), Vec3::NEG_Z) < 0.05, "{kind:?} at {} its up {}", v.pos, v.rot * Vec3::Y);
+            }
+        }
+
+        #[test]
+        fn parked_at_the_start_of_a_planetoid_world_each_stands_on_the_ground_round_it_with_room() {
+            // Round the start on top of the first planetoid, each upright for
+            // the way up where it is, clear of the others with room by its
+            // doors, about level with the start; and they stay so.
+            for (size, seed) in [(16.0, 3), (40.0, 5)] {
+                let (w, mut rig) = planetoids(1, size, seed);
+                assert!(w.park, "parking on");
+                let start = w.nav.nodes[w.start as usize];
+                let swings = fake_assets().swings();
+                let spots = parking(&mut rig.world, start, w.facing, &Kind::PARKED, &swings);
+                assert_eq!(spots.len(), Kind::PARKED.len(), "{size}: {spots:?}");
+                let mut vs: Vec<Vehicle> = spots.iter().map(|&(kind, at, rot)| Vehicle::new(kind, at, rot)).collect();
+                let mut scratch = Vec::new();
+                for (k, v) in vs.iter_mut().enumerate() {
+                    v.stand_in(&rig.world.pull);
+                    let label = format!("{size}: {:?} at {}", v.kind, v.pos);
+                    let up = rig.world.pull.up(v.pos);
+                    assert!(apart(v.rot * Vec3::Y, up) < 0.05 && rig.world.pull.height(v.pos).abs() < 0.2 && v.pos.distance(start) > 4.0, "{label}");
+                    // (Clear of the world, and the others, with room by its doors.)
+                    *rig.world.boxes_mut() = spots.iter().enumerate().filter(|(j, _)| *j != k).flat_map(|(_, &(kind, at, rot))| {
+                        let mut o = Vehicle::new(kind, at, rot);
+                        o.stand_in(&rig.world.pull);
+                        o.boxes().collect::<Vec<_>>()
+                    }).collect();
+                    assert!(v.boxes().all(|b| !physics::overlaps(&mut rig.world, &b, &mut scratch)), "{label}: in the way");
+                    assert!(v.doors_clear(&mut rig.world, &swings[v.kind as usize], &mut scratch), "{label}: no room by its doors");
+                }
+                rig.world.boxes_mut().clear();
+                let at: Vec<Vec3> = vs.iter().map(|v| v.pos).collect();
+                rig.frames(&mut vs, NOTHING, 3.0);
+                for (v, was) in vs.iter().zip(at) {
+                    let up = rig.world.pull.up(v.pos);
+                    assert!(v.pos.distance(was) < 0.15 && v.grounded && apart(v.rot * Vec3::Y, up) < 0.1, "{size}: {:?} from {was} to {}", v.kind, v.pos);
+                }
+            }
         }
     }
 }

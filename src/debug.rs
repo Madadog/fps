@@ -77,7 +77,8 @@
 //!   ally, none,
 //!   a weapon (by the start of its name), or a centipede's length; vehicles
 //!   (motorcycle, sedan, jeep, helicopter, arthropod, by any start of the
-//!   name) stand
+//!   name; in a world of planetoids, so far on over the ground as it
+//!   curves, upright there) stand
 //!   side on facing right (the side away from the driver's seat towards the
 //!   player), facing left with the extra `left` (the driver's door towards
 //!   them) or away with `ahead` (they're got into by their sides only: E
@@ -1763,8 +1764,18 @@ fn shoot(
                     } else {
                         -std::f32::consts::FRAC_PI_2
                     };
-                    pos.y = ground(&mut world, pos).unwrap_or(feet);
-                    let v = Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn));
+                    let v = if world.pull.level() {
+                        pos.y = ground(&mut world, pos).unwrap_or(feet);
+                        Vehicle::new(vehicle, pos, Quat::from_rotation_y(player.yaw + turn))
+                    } else {
+                        // (Where up isn't the same everywhere: so far on over
+                        // the ground from the feet as it curves, upright there.)
+                        let up = player.up();
+                        let by = Quat::from_rotation_y(player.yaw) * Vec3::new(right, 0.0, -metres);
+                        let from = player.pos - up * (HALF + RADIUS - 1.0);
+                        let Some((at, _, frame)) = crate::spawn::over_ground(&mut world, from, player.frame, by, 6.0, false) else { continue };
+                        Vehicle::new(vehicle, at + frame.up() * 0.03, frame.turned(player.yaw + turn))
+                    };
                     let drawn = rest.contains(&"drawn").then_some(true);
                     let e = vehicles::spawn_as(&mut commands, assets, v, &mut rng.0, drawn);
                     name(&mut shot, e);
