@@ -125,10 +125,12 @@ fn draw(
                     // (One way: there's no way back from its end.)
                     let back = nav.adj[e.b as usize].iter().any(|(edge, _)| *edge as usize == k);
                     let color = if e.jumps { JUMP } else if !back { DROP } else { WALK };
-                    gizmos.linestrip(std::iter::once(a).chain(e.via.iter().copied()).chain(std::iter::once(b)).map(|p| p + lift), color);
+                    // (Just over the ground, whichever way up that is there.)
+                    let lift = |p: Vec3| p + w.pull.up(p) * 0.15;
+                    gizmos.linestrip(std::iter::once(a).chain(e.via.iter().copied()).chain(std::iter::once(b)).map(lift), color);
                 }
                 for &p in nav.nodes.iter().filter(|p| near(**p, NAV)) {
-                    gizmos.sphere(Isometry3d::from_translation(p + lift), 0.12, WALK);
+                    gizmos.sphere(Isometry3d::from_translation(p + w.pull.up(p) * 0.15), 0.12, WALK);
                 }
             }
             Some(Level::Maze { maze, .. }) => {
