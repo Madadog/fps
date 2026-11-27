@@ -34,13 +34,25 @@
 //! a vehicle) and flies off on its own, through walls: WASD, Space up, C
 //! down, Shift faster. The weapon's put away meanwhile; spawning and the
 //! physics tools work from where it looks. L again comes back.
+//!
+//! Up is the body's own ([`Player::frame`]): in a world whose masses pull
+//! ([`CollisionWorld::pull`]) it's whichever way the nearest surface is
+//! below, and everything above that was y (which way it falls, what's
+//! ground and what's a wall, how high it jumps, where its head is, which
+//! way it heads) is in its frame. The frame follows the pull as the body
+//! goes ([`keep_upright`]): on the ground exactly, off it a little at a
+//! time, so that falling from one surface onto another the view turns
+//! over rather than snapping; how the body goes is reckoned in its frame
+//! as it'd be stood upright where it is ([`upright`]), whichever way it's
+//! seen turned meanwhile. In a level world it's the world's own, and all
+//! of it is as it always was.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 
-use crate::collision::{CollisionWorld, Contact, depenetrate, depenetrate_cylinder};
+use crate::collision::{CollisionWorld, Contact, depenetrate_along, depenetrate_cylinder_along};
 use crate::combat::Weapon;
 use crate::enemies::Landed;
 use crate::javelin::{Flight, LEAD};
@@ -104,6 +116,37 @@ const HOVER_RAYS: [Vec2; 5] =
 const LAG: f32 = 0.75;
 /// Going faster than this (m/s), the body goes through glass, breaking it.
 const SMASH: f32 = 8.0;
+/// Nothing falls faster than this (m/s).
+const FASTEST: f32 = 60.0;
+/// Off the ground, the body's frame comes round to the way up where it is
+/// no faster than this (rad/s): from one surface to another overhead, the
+/// view turns over in a little under a second. Coming down onto ground
+/// sooner than that would take, it hurries, to land on its feet, but no
+/// faster than `FLIP`.
+pub const RIGHTING: f32 = 4.0;
+const FLIP: f32 = 12.0;
+
+/// How much of `v` is upwards in the frame `f`, set to `rise` (just that,
+/// in a level world: `v.y = rise`).
+fn with_rise(f: Frame, mut v: Vec3, rise: f32) -> Vec3 {
+    if f.level() {
+        v.y = rise;
+    } else {
+        v += f.up() * (rise - f.rise(v));
+    }
+    v
+}
+
+/// `v` going down no faster than [`FASTEST`].
+fn capped(f: Frame, v: Vec3) -> Vec3 {
+    with_rise(f, v, f.rise(v).max(-FASTEST))
+}
+
+/// The heading (yaw) in the frame `f` of `dir` across the ground (in a
+/// level world worked out just as it always was).
+pub fn yaw_in(f: Frame, dir: Vec3) -> f32 {
+    if f.level() { (-dir.x).atan2(-dir.z) } else { f.yaw(dir) }
+}
 
 /// Which way the mid-air dash goes (with the dash on: jumping again in
 /// mid-air).
@@ -182,7 +225,13 @@ impl DashMode {
     /// about the vertical, `ahead` the way the body faces (level), `keys`
     /// the movement keys held (x right, y forward).
     pub fn way(self, look: Vec3, yaw: f32, ahead: Vec3, keys: Vec2) -> Vec3 {
-        let level = |x: f32, y: f32| Quat::from_rotation_y(yaw) * Vec3::new(x, 0.0, -y);
+        self.way_in(Frame::LEVEL, look, yaw, ahead, keys)
+    }
+
+    /// [`DashMode::way`] for a body whose frame is `frame` (`yaw` its turn
+    /// about its own up, "level" across its own ground).
+    pub fn way_in(self, frame: Frame, look: Vec3, yaw: f32, ahead: Vec3, keys: Vec2) -> Vec3 {
+        let level = |x: f32, y: f32| frame.turned(yaw) * Vec3::new(x, 0.0, -y);
         match self {
             DashMode::Look => look,
             DashMode::Keys => level(keys.x, keys.y).normalize_or(ahead),
@@ -365,8 +414,11 @@ pub struct Player {
     /// In a vehicle ([`crate::vehicles`]), which moves it: no walking then.
     pub seat: Option<Seat>,
     /// Driving a creature ([`crate::possess`]): the body stands idle, and
-    /// the view and the aim are from behind that creature.
+    /// the view and the aim are from behind that creature; `yaw` and
+    /// `pitch` are in its frame meanwhile, `driven` (kept as it goes by
+    /// [`crate::possess`]), not the body's own.
     pub puppet: bool,
+    pub driven: Frame,
     /// The free camera, flying about on its own (the body left idle).
     pub free: Option<FreeCam>,
     /// The hang glider, open (G, with it on in the settings): off the
@@ -396,12 +448,21 @@ pub struct Player {
     pub blow: Option<Landed>,
     scratch: Vec<u32>,
     contacts: Vec<Contact>,
+    /// What the body's within a hair of, standing where its going left it
+    /// (only where up isn't the same everywhere: see [`touching`]).
+    near: Vec<Contact>,
 }
 
 impl Player {
     /// Which way up is for the body, in the world ([`Player::frame`]).
     pub fn up(&self) -> Vec3 {
         self.frame.up()
+    }
+
+    /// The frame `yaw` and `pitch` are in: the body's own, or the frame of
+    /// the creature it drives ([`Player::driven`]).
+    pub fn view_frame(&self) -> Frame {
+        if self.puppet { self.driven } else { self.frame }
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -428,7 +489,7 @@ impl Player {
             Some(seat) if (!self.third_person || seat.framed) && !self.puppet => {
                 seat.rot * Quat::from_rotation_x(-seat.tilt) * Quat::from_rotation_y(-self.heading) * Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
             }
-            _ => self.frame.look(self.yaw, self.pitch),
+            _ => self.view_frame().look(self.yaw, self.pitch),
         }
     }
 
@@ -455,14 +516,19 @@ impl Player {
     /// Walking along on the ground (not standing, flying or riding in a
     /// vehicle): what's in hand bobs.
     pub fn striding(&self) -> bool {
-        let speed = Vec2::new(self.vel.x, self.vel.z).length();
+        let speed = self.frame.flat(self.vel).length();
         self.mode == MoveMode::Walk && self.grounded && self.seat.is_none() && speed > 0.5
+    }
+
+    /// How fast it goes across the ground (not up or down: in its frame).
+    pub fn ground_speed(&self) -> f32 {
+        self.frame.flat(self.vel).length()
     }
 
     /// Point used for breadcrumbs: the feet when walking, the body otherwise.
     fn marker(&self) -> Vec3 {
         match self.mode {
-            MoveMode::Walk => self.pos - Vec3::Y * (self.half() + RADIUS - 0.08),
+            MoveMode::Walk => self.pos - self.up() * (self.half() + RADIUS - 0.08),
             _ => self.pos,
         }
     }
@@ -478,7 +544,7 @@ impl Player {
         }
         self.mode = mode;
         self.crouch = 0.0;
-        self.pos = if mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
+        self.pos = if mode == MoveMode::Walk { eye - self.up() * EYE } else { eye };
         self.grounded = false;
         self.ground_body = None;
         self.dash = 0.0;
@@ -492,7 +558,7 @@ impl Player {
     /// air until it lands (see [`coast`]).
     pub fn launch(&mut self, dv: Vec3) {
         self.vel += dv;
-        if self.mode == MoveMode::Walk && (dv.y > 1.0 || dv.length() > 6.0) {
+        if self.mode == MoveMode::Walk && (self.frame.rise(dv) > 1.0 || dv.length() > 6.0) {
             (self.grounded, self.ground_body, self.coast) = (false, None, true);
             (self.dash, self.hopping) = (0.0, false);
         }
@@ -515,16 +581,19 @@ impl Player {
         self.blow = Some(Landed { push: crate::ragdoll::Push::Blast { at, radius, speed }, added: thrown, age: 0.0 });
     }
 
-    /// Put the player at `eye`, looking horizontally along `facing`.
+    /// Put the player at `eye`, looking horizontally along `facing` (a way
+    /// in the world, across the ground of [`Player::frame`]: which the
+    /// caller has set upright for there first, as
+    /// `p.frame.snap(world.pull.up(eye))` does).
     pub fn place(&mut self, eye: Vec3, facing: Vec3) {
         self.crouch = 0.0;
         (self.knocked, self.limp, self.dead, self.rising, self.blow) = (false, false, false, 0.0, None);
-        self.pos = if self.mode == MoveMode::Walk { eye - Vec3::Y * EYE } else { eye };
+        self.pos = if self.mode == MoveMode::Walk { eye - self.up() * EYE } else { eye };
         self.vel = Vec3::ZERO;
         self.grounded = false;
         self.ground_body = None;
-        let f = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
-        self.yaw = (-f.x).atan2(-f.z);
+        let f = self.frame.flat(facing).try_normalize().unwrap_or_else(|| self.frame.out(Vec3::NEG_Z));
+        self.yaw = yaw_in(self.frame, f);
         self.pitch = 0.0;
         self.heading = self.yaw;
         self.turn = 0.0;
@@ -540,7 +609,8 @@ impl Player {
     }
 
     /// Out of a seat (stepped out, or thrown from it): standing with the
-    /// body's middle at `at`, facing `heading` (yaw) and going at `vel`. The
+    /// body's middle at `at`, facing `heading` (yaw, in [`Player::frame`],
+    /// which the caller has set upright for there) and going at `vel`. The
     /// view's left looking where it looked (in first person the body faces
     /// that way, as ever), and the trail as it was.
     pub fn alight(&mut self, at: Vec3, heading: f32, vel: Vec3) {
@@ -572,10 +642,11 @@ impl Player {
         (self.dash, self.riding, self.hover, self.hopping, self.lift) = (0.0, false, None, false, 0.0);
     }
 
-    /// Up again where the ragdoll lay, at `pos`, facing `yaw`.
+    /// Up again where the ragdoll lay, at `pos`, facing `yaw` (in
+    /// [`Player::frame`], which the caller has set upright for there).
     pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
         (self.limp, self.knocked, self.rising) = (false, false, crate::ragdoll::RISE + 0.05);
-        let feet_up = if self.mode == MoveMode::Walk { pos } else { pos + Vec3::Y * EYE };
+        let feet_up = if self.mode == MoveMode::Walk { pos } else { pos + self.up() * EYE };
         (self.pos, self.vel, self.grounded, self.ground_body, self.coast) = (feet_up, Vec3::ZERO, false, None, false);
         (self.heading, self.turn) = (yaw, 0.0);
         if !self.third_person {
@@ -691,19 +762,21 @@ impl Rope {
     }
 }
 
-/// The free camera: where it is, which way it looks, and the weapon put
-/// away while it's out.
+/// The free camera: where it is, which way it looks (`yaw` and `pitch` in
+/// `frame`: the view's as it was let out, kept wherever it goes), and the
+/// weapon put away while it's out.
 #[derive(Clone, Copy, Debug)]
 pub struct FreeCam {
     pub pos: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    pub frame: Frame,
     stowed: Weapon,
 }
 
 impl FreeCam {
     pub fn look(&self) -> Quat {
-        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+        self.frame.look(self.yaw, self.pitch)
     }
 }
 
@@ -777,8 +850,8 @@ fn mode_keys(
             }
             None => {
                 let at = cameras.iter().next().map_or(player.eye(), |c| c.translation);
-                let (yaw, pitch) = (player.yaw, player.pitch);
-                player.free = Some(FreeCam { pos: at, yaw, pitch, stowed: settings.weapon });
+                let (yaw, pitch, frame) = (player.yaw, player.pitch, player.view_frame());
+                player.free = Some(FreeCam { pos: at, yaw, pitch, frame, stowed: settings.weapon });
                 settings.weapon = Weapon::Empty;
             }
         }
@@ -826,6 +899,7 @@ fn mode_keys(
         let eye = current.cell_eye(cell);
         let facing = p.look_rotation() * Vec3::NEG_Z;
         let trail = std::mem::take(&mut p.trail);
+        p.frame.snap(world.pull.up(eye));
         p.place(eye, facing);
         p.trail = trail;
     }
@@ -875,7 +949,7 @@ fn movement(
         let right = axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]);
         let ahead = axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown]);
         let up = axis(&[KeyCode::Space], &[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]);
-        let wish = (cam.look() * Vec3::new(right, 0.0, -ahead) + Vec3::Y * up).normalize_or_zero();
+        let wish = (cam.look() * Vec3::new(right, 0.0, -ahead) + cam.frame.up() * up).normalize_or_zero();
         let fast = if pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) { 3.0 } else { 1.0 };
         cam.pos += wish * settings.fly_speed * fast * dt;
     }
@@ -922,7 +996,7 @@ fn movement(
     // through glass; walking into it, not.
     if p.mode != MoveMode::Noclip {
         let going = if p.dash > 0.0 { p.dash_dir * settings.dash_speed } else { p.vel };
-        let points = [p.pos, p.pos + Vec3::Y * p.half(), p.pos - Vec3::Y * p.half()];
+        let points = [p.pos, p.pos + p.up() * p.half(), p.pos - p.up() * p.half()];
         world.smash(&points, going, dt, RADIUS + 0.3, SMASH);
     }
     // (Driving a creature, the view goes round that: the body left standing
@@ -941,7 +1015,9 @@ fn movement(
     {
         let cell = current.respawn_cell(&tracker);
         let facing = if cell == current.start() { current.start_facing() } else { p.look_rotation() * Vec3::NEG_Z };
-        p.place(current.cell_eye(cell), facing);
+        let eye = current.cell_eye(cell);
+        p.frame.snap(world.pull.up(eye));
+        p.place(eye, facing);
     }
 
     let marker = p.marker();
@@ -950,9 +1026,72 @@ fn movement(
     }
 }
 
+/// The body's frame kept upright where it is ([`CollisionWorld::pull`]),
+/// carried round without turning about its own up, so its headings keep
+/// facing the way they did ([`Frame::follow`]). Held up by the ground (or
+/// the board's hover) it's kept to the pull's up exactly (the ground never
+/// turns under it faster than [`FLIP`]: landed still turned, it comes the
+/// rest of the way round that fast); off the ground it comes round no
+/// faster than [`RIGHTING`], so falling from one surface to another the
+/// view turns over rather than snapping, hurrying only to be round before
+/// it lands. (How the body goes isn't held up by it: see [`upright`].) In a
+/// level world it stays the world's own, exactly; one that's turned is
+/// brought back to it.
+pub fn keep_upright(p: &mut Player, world: &CollisionWorld, dt: f32) {
+    let dt = dt.max(0.0);
+    if world.pull.level() {
+        if !p.frame.level() && p.frame.follow(Vec3::Y, RIGHTING * dt) {
+            // (Turned only about up now: the headings as they lie in the
+            // world's own axes.)
+            let by = Frame::LEVEL.yaw(p.frame.facing(0.0));
+            (p.yaw, p.heading) = (wrap(p.yaw + by), wrap(p.heading + by));
+            if let Some(g) = &mut p.glider {
+                g.heading = wrap(g.heading + by);
+            }
+            p.frame = Frame::LEVEL;
+        }
+        return;
+    }
+    let pull = world.pull.at(p.pos);
+    let held = p.mode == MoveMode::Walk && (p.grounded || (p.riding && p.hover.is_some()));
+    let was = p.frame;
+    if held {
+        p.frame.follow(pull.up, FLIP * dt);
+        return;
+    }
+    // (On foot, falling onto the ground: round by the time it's there, if
+    // that's sooner.)
+    let closing = -p.vel.dot(pull.up);
+    let rate = match p.mode == MoveMode::Walk && closing > 0.5 {
+        true => {
+            let landing = (pull.height - (HALF + RADIUS)).max(0.0) / closing;
+            let (now, angle) = (was.up(), was.up().cross(pull.up).length());
+            (angle.atan2(now.dot(pull.up)) / landing.max(1e-3)).clamp(RIGHTING, FLIP)
+        }
+        false => RIGHTING,
+    };
+    p.frame.follow(pull.up, rate * dt);
+}
+
+/// The body's frame stood upright where it is now (by the shortest way
+/// round, so its headings face as they do in it): what the body's going on
+/// foot is reckoned in (what's ground under it and what's a wall, which way
+/// it falls and jumps, what's across its ground and which way its capsule
+/// stands), whichever way its own frame is still turned, coming round to
+/// it ([`keep_upright`]), as it's seen. The same, on the ground; exactly
+/// the body's own, in a level world.
+pub fn upright(p: &Player, world: &CollisionWorld) -> Frame {
+    let mut f = p.frame;
+    if !world.pull.level() {
+        f.snap(world.pull.up(p.pos));
+    }
+    f
+}
+
 /// One frame of movement in the player's current mode.
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
     let MoveInput { dir: input, sprint, up, down, crouch, jump, board, sling: holding } = input;
+    keep_upright(p, world, dt);
     p.cylinder = settings.body == BodyShape::Cylinder;
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
@@ -983,7 +1122,10 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             swim(p, world, settings, input, (up, down, sprint), dt);
         }
         MoveMode::Walk => {
-            let yaw = Quat::from_rotation_y(p.yaw);
+            // (All of it in the body's frame, stood upright where it is:
+            // across its ground, and up.)
+            let f = upright(p, world);
+            let yaw = f.turned(p.yaw);
             let speed = settings.walk_speed * if sprint { 1.8 } else if down { STROLL } else { 1.0 };
             let mut wish = (yaw * Vec3::new(input.x, 0.0, -input.y)).normalize_or_zero() * speed;
             let mut v = p.vel;
@@ -1000,9 +1142,9 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             // sooner than the cooldown after the last one started).
             if settings.dash && jump && !held && p.can_dash && p.dash <= 0.0 && p.dash_wait <= 0.0 {
                 let facing = if p.third_person { p.heading } else { p.yaw };
-                let ahead = Vec3::new(-facing.sin(), 0.0, -facing.cos());
+                let ahead = f.facing(facing);
                 (p.dash, p.dash_wait) = (settings.dash_time, settings.dash_cooldown);
-                p.dash_dir = settings.dash_mode.way(p.look_rotation() * Vec3::NEG_Z, p.yaw, ahead, input);
+                p.dash_dir = settings.dash_mode.way_in(f, p.look_rotation() * Vec3::NEG_Z, p.yaw, ahead, input);
                 (p.can_dash, p.hopping, p.coast) = (false, false, false);
             }
             if p.dash > 0.0 {
@@ -1018,30 +1160,30 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             } else if board {
                 let boost = if sprint { BOOST } else { 1.0 };
                 wish = wish.normalize_or_zero() * settings.board_speed * boost;
-                (v, jumped) = ride(p, world, settings, wish, input.normalize_or_zero().y, boost, up, dt);
+                (v, jumped) = ride(p, world, settings, f, wish, (input.normalize_or_zero().y, boost, up), dt);
             } else if p.glider.is_some() && !p.grounded {
-                v = glide(p, settings, input, dt);
+                v = glide(p, settings, f, input, world.pull.accel(p.pos), dt);
                 wish = Vec3::ZERO;
             } else {
                 // Third person steers the body; first person goes where
                 // it's pressed, quickly on the ground and slowly in the air.
                 // Flung off a javelin, it flies on.
                 let horiz = if p.coast {
-                    coast(p, settings, wish, dt)
+                    coast(p, settings, f, wish, dt)
                 } else if world.surf && !p.grounded {
-                    surf(p, settings, wish, dt)
+                    surf(p, settings, f, wish, dt)
                 } else if p.third_person {
-                    steer(p, settings, wish, dt)
+                    steer(p, settings, f, wish, dt)
                 } else {
                     p.heading = p.yaw;
                     p.turn = 0.0;
                     let rate = if p.grounded { 12.0 } else { 2.5 };
-                    Vec3::new(v.x, 0.0, v.z).lerp(wish, 1.0 - (-rate * dt).exp())
+                    f.flat(v).lerp(wish, 1.0 - (-rate * dt).exp())
                 };
                 if p.grounded {
                     let n = p.ground_normal;
                     if up {
-                        v = horiz + Vec3::Y * (2.0 * GRAVITY * settings.jump_height).sqrt();
+                        v = horiz + f.up() * (2.0 * GRAVITY * settings.jump_height).sqrt();
                         jumped = true;
                     } else {
                         // Follow the slope, and lean into it to keep contact:
@@ -1051,15 +1193,15 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
                         // before it, the one rising most the way it goes: up
                         // the slope (leaning into the flat there would slide
                         // it back off the slope's foot when walking slowly).
-                        let rise_on = |n: Vec3| -(n.x * horiz.x + n.z * horiz.z) / n.y;
+                        let rise_on = |n: Vec3| -n.dot(horiz) / f.rise(n);
                         let level = if world.surf { SURF_GROUND_Y } else { GROUND_Y };
-                        let n = p.contacts.iter().map(|c| c.normal).filter(|m| m.y > level).fold(n, |n, m| if rise_on(m) > rise_on(n) { m } else { n });
-                        v = horiz + Vec3::Y * rise_on(n) - n * 2.0;
+                        let touched = p.contacts.iter().chain(&p.near).map(|c| c.normal);
+                        let n = touched.filter(|m| f.rise(*m) > level).fold(n, |n, m| if rise_on(m) > rise_on(n) { m } else { n });
+                        v = horiz + f.up() * rise_on(n) - n * 2.0;
                     }
                 } else {
-                    v.x = horiz.x;
-                    v.z = horiz.z;
-                    v.y = (v.y - GRAVITY * dt).max(-60.0);
+                    // Falling, as the pull where it is has it.
+                    v = capped(f, horiz + f.up() * f.rise(v) + world.pull.accel(p.pos) * dt);
                 }
             }
             // On the grappling hook's rope: held to it, reeled in; pulled
@@ -1067,31 +1209,32 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             if let Some(rope) = &mut p.rope
                 && rope.hold(p.pos, &mut v, dt)
             {
-                if v.y > 1.0 && rope.anchor.y > p.pos.y {
+                if f.rise(v) > 1.0 && f.rise(rope.anchor - p.pos) > 0.0 {
                     jumped = true;
                 }
                 p.coast |= !p.grounded || jumped;
             }
-            // Standing on a moving box: ride along with it (sideways; up and
-            // down takes care of itself).
-            let feet = p.pos - Vec3::Y * (p.half() + RADIUS);
+            // Standing on a moving box: ride along with it (across the
+            // ground; up and down takes care of itself).
+            let feet = p.pos - f.up() * (p.half() + RADIUS);
             let carry = match p.ground_body.and_then(|k| world.boxes().get(k as usize)) {
-                Some(b) if p.grounded => b.point_velocity(feet) * Vec3::new(1.0, 0.0, 1.0),
+                Some(b) if p.grounded => f.flat(b.point_velocity(feet)),
                 _ => Vec3::ZERO,
             };
             p.contacts.clear();
-            let falling = -v.y;
+            let falling = -f.rise(v);
             let was = p.grounded;
             let mut moving = v + carry;
             let half = p.half();
             move_body(world, p, &mut moving, dt, half, wish);
             v = moving - carry;
+            touching(world, p, f, half);
             let mut best = Vec3::ZERO;
             let mut best_body = None;
             let mut sum = Vec3::ZERO;
             for c in &p.contacts {
                 sum += c.normal;
-                if c.normal.y > best.y {
+                if f.rise(c.normal) > f.rise(best) {
                     best = c.normal;
                     best_body = c.body;
                 }
@@ -1099,35 +1242,38 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             // A single gentle slope, or several steep ones holding us up
             // together (e.g. the V-shaped floor of a tetrahedron).
             let level = if world.surf { SURF_GROUND_Y } else { GROUND_Y };
-            let ground = if best.y > level {
+            let ground = if f.rise(best) > level {
                 Some(best)
             } else {
-                sum.try_normalize().filter(|s| s.y > level)
+                sum.try_normalize().filter(|s| f.rise(*s) > level)
             };
             p.grounded = ground.is_some() && !jumped;
             // (Surfing, coming down hard doesn't hurt.)
             if p.grounded && !was && !world.surf {
                 p.landed = falling.max(0.0);
             }
-            p.ground_normal = ground.unwrap_or(Vec3::Y);
+            p.ground_normal = ground.unwrap_or(f.up());
             p.ground_body = best_body.filter(|_| p.grounded);
             p.vel = v;
             let trying = input != Vec2::ZERO || up;
             let pace = if wish == Vec3::ZERO { settings.walk_speed } else { wish.length() };
-            if trying && Vec2::new(v.x, v.z).length() < 0.4 * pace {
+            if trying && f.flat(v).length() < 0.4 * pace {
                 p.stuck_time += dt;
             } else {
                 p.stuck_time = 0.0;
             }
         }
         MoveMode::Fly | MoveMode::Noclip => {
+            // (Up and down along the frame's up, which comes round to
+            // whatever's below as it goes.)
+            let f = p.frame;
             let look = p.look_rotation();
             let mut wish = look * Vec3::new(input.x, 0.0, -input.y);
             if up {
-                wish += Vec3::Y;
+                wish += f.up();
             }
             if down {
-                wish -= Vec3::Y;
+                wish -= f.up();
             }
             let noclip = p.mode == MoveMode::Noclip;
             let speed = settings.fly_speed * if sprint { 2.5 } else { 1.0 } * if noclip { 1.5 } else { 1.0 };
@@ -1149,11 +1295,11 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             p.stuck_time = 0.0;
             (p.riding, p.hover, p.dash, p.coast) = (false, None, 0.0, false);
             // Seen from behind, facing the way it flies (else where the camera looks).
-            let flat = Vec3::new(v.x, 0.0, v.z);
+            let flat = f.flat(v);
             if !p.third_person {
                 (p.heading, p.turn) = (p.yaw, 0.0);
             } else if flat.length() > 0.5 {
-                turn_towards(p, (-flat.x).atan2(-flat.z), PI / settings.turn_time.max(0.01), dt);
+                turn_towards(p, yaw_in(f, flat), PI / settings.turn_time.max(0.01), dt);
             } else {
                 turn_towards(p, p.yaw, PI / settings.turn_time.max(0.01), dt);
             }
@@ -1244,14 +1390,14 @@ pub fn turn_towards(p: &mut Player, yaw: f32, fastest: f32, dt: f32) {
 /// speeding up and braking at their set rates, slowing for sharp turns and
 /// stopping to turn about. Along walls it runs along them rather than into
 /// them. In the air it can turn but has little say in where it goes.
-fn steer(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3 {
-    let horiz = Vec3::new(p.vel.x, 0.0, p.vel.z);
+fn steer(p: &mut Player, settings: &PlayerSettings, f: Frame, wish: Vec3, dt: f32) -> Vec3 {
+    let horiz = f.flat(p.vel);
     let want = wish.length();
     let grip = settings.walk_speed.powi(2) / settings.turn_radius.max(0.05);
     // Where to face: where we're going or, standing after a shot, where the
     // camera looks.
     let toward = if want > 0.0 {
-        Some((-wish.x).atan2(-wish.z))
+        Some(yaw_in(f, wish))
     } else {
         (p.aim_hold > 0.0).then_some(p.yaw)
     };
@@ -1265,7 +1411,7 @@ fn steer(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3
     if !p.grounded {
         return horiz + (wish - horiz).clamp_length_max(settings.acceleration * AIR * dt);
     }
-    let facing = Vec3::new(-p.heading.sin(), 0.0, -p.heading.cos());
+    let facing = f.facing(p.heading);
     // Slow down to turn sharply. Running, keep going round anything up to
     // about 110° (full speed within 60°); from a standstill, turn more on
     // the spot first (go within 60°, full speed within 25°).
@@ -1274,8 +1420,8 @@ fn steer(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3
     let (lo, hi) = (0.5 - 0.8 * moving, 0.9 - 0.4 * moving);
     let mut goal = facing * (want * ((left.cos() - lo) / (hi - lo)).clamp(0.0, 1.0));
     // Along walls rather than into them (but into cubes, to push them).
-    for c in p.contacts.iter().filter(|c| c.body.is_none() && c.normal.y.abs() < GROUND_Y) {
-        if let Some(n) = Vec3::new(c.normal.x, 0.0, c.normal.z).try_normalize() {
+    for c in p.contacts.iter().filter(|c| c.body.is_none() && f.rise(c.normal).abs() < GROUND_Y) {
+        if let Some(n) = f.flat(c.normal).try_normalize() {
             let into = goal.dot(n);
             if into < 0.0 {
                 goal -= n * (into + LEAN);
@@ -1296,12 +1442,12 @@ fn steer(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3
 /// keeps going; the keys steer it a little (as hard as third person steers
 /// in the air), never speeding it up beyond where it was going or the wish,
 /// and never braking it. The body turns the way it flies.
-fn coast(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3 {
-    let flat = Vec3::new(p.vel.x, 0.0, p.vel.z);
+fn coast(p: &mut Player, settings: &PlayerSettings, f: Frame, wish: Vec3, dt: f32) -> Vec3 {
+    let flat = f.flat(p.vel);
     if !p.third_person {
         (p.heading, p.turn) = (p.yaw, 0.0);
     } else if flat.length() > 0.5 {
-        turn_towards(p, (-flat.x).atan2(-flat.z), PI / settings.turn_time.max(0.01), dt);
+        turn_towards(p, yaw_in(f, flat), PI / settings.turn_time.max(0.01), dt);
     } else {
         p.turn = 0.0;
     }
@@ -1317,12 +1463,12 @@ fn coast(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3
 /// towards a ramp they push the body into its face, which turns the push
 /// up along it, holding the body up on it against gravity. The body turns
 /// the way it flies.
-fn surf(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3 {
-    let flat = Vec3::new(p.vel.x, 0.0, p.vel.z);
+fn surf(p: &mut Player, settings: &PlayerSettings, f: Frame, wish: Vec3, dt: f32) -> Vec3 {
+    let flat = f.flat(p.vel);
     if !p.third_person {
         (p.heading, p.turn) = (p.yaw, 0.0);
     } else if flat.length() > 0.5 {
-        turn_towards(p, (-flat.x).atan2(-flat.z), PI / settings.turn_time.max(0.01), dt);
+        turn_towards(p, yaw_in(f, flat), PI / settings.turn_time.max(0.01), dt);
     } else {
         p.turn = 0.0;
     }
@@ -1343,43 +1489,45 @@ fn surf(p: &mut Player, settings: &PlayerSettings, wish: Vec3, dt: f32) -> Vec3 
 /// to turn that way (A and D bank it further), and sets its angle of
 /// attack to fly where it's looking, looking at the horizon being its best
 /// glide (W noses it down, S up). So looking down dives, and speeds it up;
-/// looking up climbs, as long as the speed lasts.
-fn glide(p: &mut Player, settings: &PlayerSettings, input: Vec2, dt: f32) -> Vec3 {
+/// looking up climbs, as long as the speed lasts. (Level is across the
+/// ground of `f`, the body's frame upright where it is, and `gravity` is
+/// the pull there.)
+fn glide(p: &mut Player, settings: &PlayerSettings, f: Frame, input: Vec2, gravity: Vec3, dt: f32) -> Vec3 {
     let Some(mut g) = p.glider else { return p.vel };
     let ratio = settings.glide_ratio.max(2.0);
     let mut v = p.vel;
-    if Vec2::new(v.x, v.z).length() > 1.0 {
-        g.heading = (-v.x).atan2(-v.z);
+    if f.flat(v).length() > 1.0 {
+        g.heading = yaw_in(f, v);
     }
     let most = settings.bank.to_radians();
     let bank = (wrap(p.yaw - g.heading) * 1.5 - input.x * most).clamp(-most, most);
     g.bank += (bank - g.bank).clamp(-ROLL_RATE * dt, ROLL_RATE * dt);
     let speed = v.length();
-    let path = if speed > 0.5 { (v.y / speed).clamp(-1.0, 1.0).asin() } else { -FRAC_PI_2 };
+    let path = if speed > 0.5 { (f.rise(v) / speed).clamp(-1.0, 1.0).asin() } else { -FRAC_PI_2 };
     let want = p.pitch - (1.0 / ratio).atan();
     // (Short of the stall, unless asked for: looking well up, or S.)
     let most = if p.pitch > 0.5 || input.y < 0.0 { STALL + 0.12 } else { STALL * 0.95 };
     let attack = (Glider::best(ratio) + 0.45 * (want - path) - 0.12 * input.y).clamp(-0.15, most);
     g.attack += (attack - g.attack).clamp(-PITCH_RATE * dt, PITCH_RATE * dt);
     let (cl, cd) = Glider::coefficients(g.attack, ratio);
-    let forward = Vec3::new(-g.heading.sin(), 0.0, -g.heading.cos());
-    let left = Vec3::new(forward.z, 0.0, -forward.x);
+    let forward = f.facing(g.heading);
+    let left = f.up().cross(forward);
     // In steps, the forces growing fast with the speed.
     let steps = 4;
     let h = dt / steps as f32;
     for _ in 0..steps {
         let speed = v.length();
-        let mut accel = Vec3::NEG_Y * GRAVITY;
+        let mut accel = gravity;
         if speed > 0.3 {
             let along = v / speed;
-            let up = along.cross(left).normalize_or(Vec3::Y);
+            let up = along.cross(left).normalize_or(f.up());
             let lift = up * g.bank.cos() + up.cross(along) * g.bank.sin();
             let q = 0.5 * AIR_DENSITY * speed * speed * settings.wing_area.max(1.0);
             accel += (lift * cl - along * cd) * (q / PILOT);
         }
         v += accel * h;
     }
-    v.y = v.y.max(-60.0);
+    v = capped(f, v);
     g.airspeed = v.length();
     p.glider = Some(g);
     if !p.third_person {
@@ -1419,11 +1567,12 @@ fn sling(p: &mut Player, world: &mut CollisionWorld, held: bool, dt: f32) {
     }
     let along = sl.flight.direction(sl.s);
     p.vel = along * sl.speed;
-    let flat = Vec3::new(along.x, 0.0, along.z);
+    let f = upright(p, world);
+    let flat = f.flat(along);
     if !p.third_person {
         p.heading = p.yaw;
     } else if flat.length() > 0.1 {
-        p.heading = (-flat.x).atan2(-flat.z);
+        p.heading = yaw_in(f, flat);
     }
     p.turn = 0.0;
     if done {
@@ -1436,7 +1585,8 @@ fn sling(p: &mut Player, world: &mut CollisionWorld, held: bool, dt: f32) {
 
 /// On the surfboard: the velocity after `dt` (and whether it jumped), given
 /// `wish` (which way, and how fast, the player asks to go), how much of the
-/// input is forwards and how much `boost` Shift gives.
+/// input is forwards, how much `boost` Shift gives and whether it's to jump
+/// (all in `f`, the body's frame upright where it is).
 ///
 /// It glides, slowing by a little friction, and thrusts where it's pressed
 /// up to the wished speed, but never brakes what's beyond it (from a dash or
@@ -1447,20 +1597,18 @@ fn sling(p: &mut Player, world: &mut CollisionWorld, held: bool, dt: f32) {
 /// less than gravity, so it can only move so far from its height. In third
 /// person the board turns towards where it's pressed, in the turn time; it
 /// doesn't have to be going that way.
-#[allow(clippy::too_many_arguments)]
 fn ride(
     p: &mut Player,
     world: &mut CollisionWorld,
     settings: &PlayerSettings,
+    f: Frame,
     wish: Vec3,
-    forward: f32,
-    boost: f32,
-    up: bool,
+    (forward, boost, up): (f32, f32, bool),
     dt: f32,
 ) -> (Vec3, bool) {
     if p.third_person {
         let toward = match wish != Vec3::ZERO {
-            true => Some((-wish.x).atan2(-wish.z)),
+            true => Some(yaw_in(f, wish)),
             false => (p.aim_hold > 0.0).then_some(p.yaw),
         };
         match toward {
@@ -1470,33 +1618,33 @@ fn ride(
     } else {
         (p.heading, p.turn) = (p.yaw, 0.0);
     }
-    let mut flat = Vec3::new(p.vel.x, 0.0, p.vel.z);
+    let mut flat = f.flat(p.vel);
     flat = flat.clamp_length_max((flat.length() - settings.board_friction * dt).max(0.0));
     if let Some(dir) = wish.try_normalize() {
         let target = dir * flat.dot(dir).max(wish.length());
         flat += (target - flat).clamp_length_max(settings.board_thrust * boost * dt);
     }
-    let mut v = Vec3::new(flat.x, p.vel.y, flat.z);
+    let mut v = flat + f.up() * f.rise(p.vel);
     // Lift, coming on and off over a moment (all at once, it would throw
     // the board out of the hover's reach).
     let tilt = ((p.pitch.abs() - 0.2) / 0.5).clamp(0.0, 1.0).copysign(p.pitch);
     let lift = settings.board_lift.clamp(0.0, 0.95) * GRAVITY * tilt * forward;
     p.lift += (lift - p.lift) * (1.0 - (-LIFT_RATE * dt).exp());
-    let mut accel = Vec3::Y * (p.lift - GRAVITY);
+    let mut accel = f.up() * p.lift + world.pull.accel(p.pos);
     // The spring holds it at its height, and runs out where it has pushed
     // just as hard as gravity pulls.
     let k = (TAU * settings.hover_bounce.max(0.05)).powi(2);
     let reach = settings.hover_height.max(0.0) + GRAVITY / k;
-    if p.hopping && v.y <= 0.0 {
+    if p.hopping && f.rise(v) <= 0.0 {
         p.hopping = false;
     }
     p.hover = None;
     let mut jumped = false;
     if !p.hopping
-        && let Some(under) = under_board(world, p.pos, p.heading, reach)
+        && let Some(under) = under_board(world, p.pos, f, p.heading, reach)
     {
         if up {
-            v.y = v.y.max(0.0) + (2.0 * GRAVITY * settings.jump_height).sqrt();
+            v = with_rise(f, v, f.rise(v).max(0.0) + (2.0 * GRAVITY * settings.jump_height).sqrt());
             (p.hopping, jumped) = (true, true);
         } else {
             p.hover = Some(under.gap);
@@ -1512,8 +1660,7 @@ fn ride(
         }
     }
     v += accel * dt;
-    v.y = v.y.max(-60.0);
-    (v, jumped)
+    (capped(f, v), jumped)
 }
 
 /// The ground the board floats over.
@@ -1528,20 +1675,20 @@ struct Under {
 }
 
 /// The nearest ground under the board within `reach` of it (looking down
-/// from around the body, which faces `heading`); not walls or slopes too
-/// steep to stand on.
-fn under_board(world: &mut CollisionWorld, pos: Vec3, heading: f32, reach: f32) -> Option<Under> {
-    let turn = Quat::from_rotation_y(heading);
+/// from around the body, whose frame is `f`, facing `heading` in it); not
+/// walls or slopes too steep to stand on.
+fn under_board(world: &mut CollisionWorld, pos: Vec3, f: Frame, heading: f32, reach: f32) -> Option<Under> {
+    let turn = f.turned(heading);
     let length = HALF + RADIUS + reach;
     let mut best: Option<Under> = None;
     for at in HOVER_RAYS {
         let from = pos + turn * Vec3::new(at.x, 0.0, at.y);
-        let to = from - Vec3::Y * length;
+        let to = from - f.up() * length;
         let Some(hit) = world.ray(from, to) else { continue };
         // 2D floors are two-faced: the side seen from above.
-        let normal = if hit.normal.y < 0.0 { -hit.normal } else { hit.normal };
+        let normal = if f.rise(hit.normal) < 0.0 { -hit.normal } else { hit.normal };
         let gap = hit.t * length - (HALF + RADIUS);
-        if normal.y > GROUND_Y && best.as_ref().is_none_or(|b| gap < b.gap) {
+        if f.rise(normal) > GROUND_Y && best.as_ref().is_none_or(|b| gap < b.gap) {
             best = Some(Under { gap, normal, body: hit.body, point: from.lerp(to, hit.t) });
         }
     }
@@ -1556,22 +1703,25 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
     let steps = ((vel.length() * dt / (RADIUS * 0.5)).ceil() as usize).clamp(1, 32);
     let h = dt / steps as f32;
     let cylinder = p.cylinder && half > 0.0;
+    // (Standing along the way up where it is.)
+    let f = upright(p, world);
+    let up = f.up();
     for _ in 0..steps {
         p.pos += *vel * h;
         let first = p.contacts.len();
         if cylinder {
-            depenetrate_cylinder(world, &mut p.scratch, &mut p.pos, half, RADIUS, &mut p.contacts);
+            depenetrate_cylinder_along(world, &mut p.scratch, &mut p.pos, up, half, RADIUS, &mut p.contacts);
         } else {
-            depenetrate(world, &mut p.scratch, &mut p.pos, half, RADIUS, &mut p.contacts);
+            depenetrate_along(world, &mut p.scratch, &mut p.pos, up, half, RADIUS, &mut p.contacts);
         }
         // (Up onto a low edge, it keeps going.)
-        let stepped = cylinder && step_up(world, p, half, first);
+        let stepped = cylinder && step_up(world, p, f, half, first);
         for c in &p.contacts[first..] {
             let n = c.normal;
             // How fast the surface comes our way.
             let surface = c.body.and_then(|k| world.boxes().get(k as usize)).map_or(0.0, |b| b.point_velocity(c.point).dot(n));
             let vn = vel.dot(n);
-            if vn < surface && !(stepped && n.y.abs() < GROUND_Y) {
+            if vn < surface && !(stepped && f.rise(n).abs() < GROUND_Y) {
                 if let Some(body) = c.body {
                     p.touches.push(Touch { body, point: c.point, normal: n, speed: (-vn).max(-wish.dot(n)) });
                 }
@@ -1581,41 +1731,65 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
     }
 }
 
+/// What the body's within a hair of as it stands, on foot (with its frame
+/// upright where it is, `f`), as well as what it's pushed out of
+/// ([`Player::near`]): its feet in a corner (where a beam meets what it
+/// stands on, both ground at once there as up turns between them) are
+/// pushed out of one, but are on both, and which is underfoot next is
+/// whichever rises most the way they go. (Only where up isn't the same
+/// everywhere: a level world's corners are as they always were.)
+fn touching(world: &mut CollisionWorld, p: &mut Player, f: Frame, half: f32) {
+    p.near.clear();
+    if f.level() {
+        return;
+    }
+    let mut at = p.pos;
+    if p.cylinder {
+        depenetrate_cylinder_along(world, &mut p.scratch, &mut at, f.up(), half, RADIUS + 0.03, &mut p.near);
+    } else {
+        depenetrate_along(world, &mut p.scratch, &mut at, f.up(), half, RADIUS + 0.03, &mut p.near);
+    }
+}
+
 /// Crouch down towards `want` (m: see [`CROUCH`]), or stand back up
 /// towards it, a little at a time: the feet staying put, the middle and the
 /// top coming down (or up). Standing up only as far as there's room
 /// overhead.
 fn crouch_to(p: &mut Player, world: &mut CollisionWorld, want: f32, dt: f32) {
+    let f = upright(p, world);
+    let up = f.up();
     let step = CROUCH / CROUCH_TIME * dt;
     let mut to = p.crouch + (want - p.crouch).clamp(-step, step);
     if to < p.crouch {
         // Up: the top rises twice as far as the middle; is it clear?
-        let top = p.pos + Vec3::Y * (p.half() + RADIUS - 0.05);
+        let top = p.pos + up * (p.half() + RADIUS - 0.05);
         let rise = 2.0 * (p.crouch - to) + 0.06;
         let clear = [Vec2::ZERO, Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y].into_iter().all(|o| {
-            let from = top + Vec3::new(o.x, 0.0, o.y) * (RADIUS * 0.7);
-            world.ray(from, from + Vec3::Y * rise).is_none()
+            let from = top + f.out(Vec3::new(o.x, 0.0, o.y)) * (RADIUS * 0.7);
+            world.ray(from, from + up * rise).is_none()
         });
         if !clear {
             to = p.crouch;
         }
     }
-    p.pos.y -= to - p.crouch;
+    p.pos -= up * (to - p.crouch);
     p.crouch = to;
 }
 
 /// Just on foot, the eye where it was in the air: if that leaves the feet
 /// under the ground below it, stood on the ground instead (crouched under
 /// anything over it too low to stand under), not sunk into it. False, and
-/// left as it was: no room there even crouched.
+/// left as it was: no room there even crouched. (Heights here are along
+/// the body's own up.)
 fn find_feet(p: &mut Player, world: &mut CollisionWorld) -> bool {
-    let eye = p.eye();
-    let feet = p.pos.y - p.half() - RADIUS;
-    let Some((t, normal)) = world.raycast(eye, eye.with_y(feet)) else { return true };
-    if normal.y < 0.3 {
+    let f = upright(p, world);
+    let eye = p.pos + f.up() * (EYE - p.crouch);
+    let feet = f.rise(p.pos) - p.half() - RADIUS;
+    let Some((t, normal)) = world.raycast(eye, with_rise(f, eye, feet)) else { return true };
+    if f.rise(normal) < 0.3 {
         return true;
     }
-    let ground = eye.y + (feet - eye.y) * t;
+    let ground = f.rise(eye) + (feet - f.rise(eye)) * t;
     // Standing there: as tall as the body (less how far it's crouched
     // already), a little off the ground; is there room over it? (Up from
     // the eye, which is in the open, and round about it.)
@@ -1623,9 +1797,9 @@ fn find_feet(p: &mut Player, world: &mut CollisionWorld) -> bool {
     let top = pos + p.half() + RADIUS;
     let mut room = top + 0.02;
     for o in [Vec2::ZERO, Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
-        let from = eye + Vec3::new(o.x, 0.0, o.y) * (RADIUS * 0.7);
-        if let Some((t, _)) = world.raycast(from, from.with_y(top + 0.02)) {
-            room = room.min(from.y + (top + 0.02 - from.y) * t);
+        let from = eye + f.out(Vec3::new(o.x, 0.0, o.y)) * (RADIUS * 0.7);
+        if let Some((t, _)) = world.raycast(from, with_rise(f, from, top + 0.02)) {
+            room = room.min(f.rise(from) + (top + 0.02 - f.rise(from)) * t);
         }
     }
     // (Crouched, the top comes down twice as far as the middle.)
@@ -1633,14 +1807,16 @@ fn find_feet(p: &mut Player, world: &mut CollisionWorld) -> bool {
     if p.crouch + crouch > CROUCH {
         return false;
     }
-    p.pos.y = pos - crouch;
+    p.pos = with_rise(f, p.pos, pos - crouch);
     p.crouch += crouch;
     true
 }
 
 /// Moved at `vel` for `dt` by something else (the gravity gun's hold):
-/// through nothing, sliding along what it meets; not walking, not falling.
+/// through nothing, sliding along what it meets; not walking, not falling
+/// (its frame still kept upright where it's taken).
 pub fn carry(p: &mut Player, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
+    keep_upright(p, world, dt);
     let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
     let mut v = vel;
     p.contacts.clear();
@@ -1654,26 +1830,28 @@ pub fn carry(p: &mut Player, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
 /// capsule's round one rides over: walked into one (of the contacts from
 /// `first` on) no higher than [`STEP_UP`], with ground to stand on on top
 /// and room overhead, it's lifted onto it. Whether it was.
-fn step_up(world: &mut CollisionWorld, p: &mut Player, half: f32, first: usize) -> bool {
-    let bottom = p.pos.y - (half + RADIUS);
+fn step_up(world: &mut CollisionWorld, p: &mut Player, f: Frame, half: f32, first: usize) -> bool {
+    // (Heights along the way up in `f`, the body's frame upright where it is.)
+    let up = f.up();
+    let bottom = f.rise(p.pos) - (half + RADIUS);
     let mut lift: f32 = 0.0;
     for c in &p.contacts[first..] {
-        if c.normal.y.abs() >= GROUND_Y || c.point.y - bottom > STEP_UP {
+        if f.rise(c.normal).abs() >= GROUND_Y || f.rise(c.point) - bottom > STEP_UP {
             continue;
         }
         // Down onto the top, just past the edge.
-        let into = -Vec3::new(c.normal.x, 0.0, c.normal.z).normalize_or_zero();
-        let probe = Vec3::new(c.point.x, bottom + STEP_UP + 0.05, c.point.z) + into * 0.05;
+        let into = -f.flat(c.normal).normalize_or_zero();
+        let probe = with_rise(f, c.point, bottom + STEP_UP + 0.05) + into * 0.05;
         let reach = STEP_UP + 0.1;
-        if let Some(hit) = world.ray(probe, probe - Vec3::Y * reach).filter(|hit| hit.normal.y > GROUND_Y) {
-            lift = lift.max(probe.y - hit.t * reach - bottom);
+        if let Some(hit) = world.ray(probe, probe - up * reach).filter(|hit| f.rise(hit.normal) > GROUND_Y) {
+            lift = lift.max(f.rise(probe) - hit.t * reach - bottom);
         }
     }
-    let head = p.pos + Vec3::Y * (half + RADIUS);
-    if lift < 0.02 || lift > STEP_UP || !world.clear(head, head + Vec3::Y * (lift + 0.05)) {
+    let head = p.pos + up * (half + RADIUS);
+    if lift < 0.02 || lift > STEP_UP || !world.clear(head, head + up * (lift + 0.05)) {
         return false;
     }
-    p.pos.y += lift + 0.005;
+    p.pos += up * (lift + 0.005);
     true
 }
 
@@ -1727,10 +1905,10 @@ pub fn view(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             seat.eye
         }
     } else if p.behind() {
-        // Over the head, unless something's in the way.
-        let reach = PIVOT + 0.15;
-        let up = world.ray(eye, eye + Vec3::Y * reach).map_or(PIVOT, |h| (h.t * reach - 0.15).max(0.0));
-        p.pivot = eye + Vec3::Y * up;
+        // Over the head (along its own up), unless something's in the way.
+        let (reach, above) = (PIVOT + 0.15, p.up());
+        let up = world.ray(eye, eye + above * reach).map_or(PIVOT, |h| (h.t * reach - 0.15).max(0.0));
+        p.pivot = eye + above * up;
         let room = boom(world, p.pivot, look, settings.camera_distance);
         p.boom = if room < p.boom { room } else { p.boom + (room - p.boom) * ease };
         p.pivot + look * Vec3::Z * p.boom
@@ -3073,6 +3251,606 @@ mod tests {
                 let stray = walk(&mut world, start, to.normalize(), 0.5 * to.length());
                 assert!(stray < 1e-3, "{tiling:?} wall {li}: strayed {stray}");
             }
+        }
+    }
+
+    /// Bodies on worlds whose masses pull ([`crate::procedural::pull`]):
+    /// round balls, over blocks' edges and round rings, along beams, inside
+    /// shells, and from one to another.
+    mod round {
+        use super::*;
+        use crate::procedural::pull::{Core, Field, Mass};
+        use crate::procedural::{PlanetoidSettings, Shell};
+
+        /// A triangle of `m`'s surface facing out of it (as the worlds'
+        /// do: rays see it from outside).
+        fn outward(m: &Mass, [a, b, c]: [Vec3; 3]) -> [Vec3; 3] {
+            let (mid, n) = ((a + b + c) / 3.0, (b - a).cross(c - a));
+            if m.over(mid + n * 1e-3).0 >= m.over(mid - n * 1e-3).0 { [a, b, c] } else { [a, c, b] }
+        }
+
+        /// The smooth surface of a mass that a ray out from its middle
+        /// meets once (a ball, a block, a drum), in triangles: `n` by `n`
+        /// on each face of a cube about it, pushed out onto it.
+        fn hull(m: &Mass, n: usize) -> Vec<[Vec3; 3]> {
+            let on = |dir: Vec3| {
+                let (mut lo, mut hi) = (0.0, m.reach() + 1.0);
+                for _ in 0..40 {
+                    let mid = (lo + hi) * 0.5;
+                    if m.over(m.at + dir * mid).0 < 0.0 { lo = mid } else { hi = mid }
+                }
+                m.at + dir * hi
+            };
+            let mut tris = Vec::new();
+            for axis in 0..3 {
+                for sign in [-1.0, 1.0] {
+                    let corner = |i: usize, j: usize| {
+                        let mut d = Vec3::ZERO;
+                        (d[axis], d[(axis + 1) % 3], d[(axis + 2) % 3]) = (sign, i as f32 / n as f32 * 2.0 - 1.0, j as f32 / n as f32 * 2.0 - 1.0);
+                        on(m.rot * d.normalize())
+                    };
+                    for i in 0..n {
+                        for j in 0..n {
+                            let (a, b, c, d) = (corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1));
+                            tris.extend([outward(m, [a, b, c]), outward(m, [a, c, d])]);
+                        }
+                    }
+                }
+            }
+            tris
+        }
+
+        /// A ring's surface in triangles, `n` round it and `k` round its
+        /// tube.
+        fn torus(m: &Mass, n: usize, k: usize) -> Vec<[Vec3; 3]> {
+            let Core::Ring { radius } = m.core else { panic!("not a ring") };
+            let at = |i: usize, j: usize| {
+                let (u, v) = (TAU * i as f32 / n as f32, TAU * j as f32 / k as f32);
+                let out = Vec3::new(u.cos(), 0.0, u.sin());
+                m.at + m.rot * (out * (radius + m.radius * v.cos()) + Vec3::Y * (m.radius * v.sin()))
+            };
+            let mut tris = Vec::new();
+            for i in 0..n {
+                for j in 0..k {
+                    let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                    tris.extend([outward(m, [a, b, c]), outward(m, [a, c, d])]);
+                }
+            }
+            tris
+        }
+
+        /// A world of `masses`, their surfaces as `tris`, each pulling.
+        fn made(masses: Vec<Mass>, tris: Vec<[Vec3; 3]>) -> CollisionWorld {
+            let mut world = CollisionWorld::new(tris, 2.0);
+            world.pull = Field::new(masses);
+            world
+        }
+
+        /// One smooth ball of radius `r` at the middle of the world.
+        fn ball(r: f32) -> CollisionWorld {
+            let m = Mass::ball(Vec3::ZERO, r);
+            made(vec![m], hull(&m, 24))
+        }
+
+        /// A planetoid world made as the game makes one, and its collision
+        /// world with its pull.
+        fn planetoids(s: PlanetoidSettings, seed: u64) -> (procedural::World, CollisionWorld) {
+            let w = procedural::generate(&ProcSettings { kind: Kind::Planetoids, planetoids: s, ..default() }, seed).expect("world");
+            let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+            world.pull = w.pull.clone();
+            (w, world)
+        }
+
+        /// Smooth round planetoids, as many as asked, `size` across.
+        fn smooth(count: u32, size: f32) -> PlanetoidSettings {
+            PlanetoidSettings { count, size, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, ..default() }
+        }
+
+        /// Someone on foot put over the ground at `at` (its frame upright
+        /// there first), facing along `facing`, and let settle on it.
+        fn stood(world: &mut CollisionWorld, at: Vec3, facing: Vec3, settings: &PlayerSettings) -> Player {
+            let pull = world.pull.at(at);
+            let mut p = Player::default();
+            p.frame.snap(pull.up);
+            p.place(at - pull.up * pull.height + pull.up * (HALF + RADIUS + EYE + 0.02), facing);
+            hold(&mut p, world, settings, MoveInput::default(), 30);
+            assert!(p.grounded, "not standing at {at}: at {} going {}", p.pos, p.vel);
+            p
+        }
+
+        /// How high the body's middle is over the nearest surface, less how
+        /// high it is standing on it.
+        fn off_the_ground(world: &CollisionWorld, p: &Player) -> f32 {
+            world.pull.height(p.pos) - (HALF + RADIUS)
+        }
+
+        /// The angle between two ways (radians), however small.
+        fn apart(a: Vec3, b: Vec3) -> f32 {
+            a.cross(b).length().atan2(a.dot(b))
+        }
+
+        #[test]
+        fn walking_all_the_way_round_a_ball_comes_back_where_it_started() {
+            // Due ahead from the top, over the side, under it and up again:
+            // on its feet, at walking pace, keeping to the same great circle.
+            // In first person, and in third (the body steered the way the
+            // view looks).
+            let r = 16.0;
+            let mut world = ball(r);
+            let settings = PlayerSettings::default();
+            for third_person in [false, true] {
+                let mut p = stood(&mut world, Vec3::Y * r, Vec3::NEG_Z, &settings);
+                p.third_person = third_person;
+                let start = p.pos;
+                let (mut round, mut last, mut t) = (0.0, start, 0.0);
+                let mut second = (0.0, 0);
+                while round < TAU {
+                    step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                    let went = apart(last, p.pos);
+                    (round, last, t) = (round + went, p.pos, t + DT);
+                    let label = format!("third person {third_person}, {:.0}° round at {}", round.to_degrees(), p.pos);
+                    assert!(p.grounded && off_the_ground(&world, &p).abs() < 0.03, "{label}: off the ground by {}", off_the_ground(&world, &p));
+                    assert!(p.pos.x.abs() < 0.05, "{label}: strayed");
+                    // (A little faster for a moment over each crease between
+                    // its facets, as over any in a level world; over each
+                    // second, at its pace.)
+                    if t > 0.5 {
+                        assert!((p.ground_speed() - settings.walk_speed).abs() < 0.25, "{label}: going {}", p.ground_speed());
+                        second = (second.0 + went * (r + HALF + RADIUS), second.1 + 1);
+                        if second.1 == 60 {
+                            assert!((second.0 - settings.walk_speed).abs() < 0.1, "{label}: went {} m in a second", second.0);
+                            second = (0.0, 0);
+                        }
+                    }
+                    assert!(t < 40.0, "{label}: never got round");
+                }
+                let want = TAU * (r + HALF + RADIUS) / settings.walk_speed;
+                assert!(p.pos.distance(start) < 0.1 && (t - want).abs() < 0.03 * want, "third person {third_person}: back at {} from {start} after {t:.2} s, not {want:.2}", p.pos);
+                // Still facing the way it set off.
+                assert!(p.frame.facing(p.heading).distance(Vec3::NEG_Z) < 0.02, "third person {third_person}: facing {}", p.frame.facing(p.heading));
+            }
+        }
+
+        #[test]
+        fn third_person_turns_about_on_a_ball_and_goes_back_the_way_it_came() {
+            // Running ahead over the side of a ball, then back (S): it turns
+            // about in the turn time, as on level ground, and runs back up
+            // to where it started (as near as turning about, not on the
+            // spot, leaves it), the view's yaw left as it was.
+            let mut world = ball(16.0);
+            let settings = PlayerSettings::default();
+            let mut p = stood(&mut world, Vec3::Y * 16.0, Vec3::NEG_Z, &settings);
+            p.third_person = true;
+            let start = p.pos;
+            hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, 150);
+            let mut t = 0.0;
+            while wrap(p.heading - PI).abs() > 3f32.to_radians() {
+                step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::NEG_Y, ..default() }, DT);
+                t += DT;
+                assert!(t < 2.0, "never came about: heading {}", p.heading);
+            }
+            assert!(t < 1.25 * settings.turn_time + 0.3, "took {t:.2} s to come about");
+            let mut nearest = f32::INFINITY;
+            for _ in 0..240 {
+                step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::NEG_Y, ..default() }, DT);
+                assert!(p.grounded && p.pos.x.abs() < 0.3, "at {}", p.pos);
+                nearest = nearest.min(p.pos.distance(start));
+            }
+            assert!(nearest < 0.4 && p.yaw == 0.0, "got no nearer than {nearest} to {start}");
+        }
+
+        #[test]
+        fn standing_still_anywhere_on_a_ball_it_stays_put() {
+            // On top, on the side, underneath and in between, a capsule or a
+            // cylinder: nowhere does it slide, nor sink, nor bob, in several
+            // seconds.
+            let r = 12.0;
+            let mut world = ball(r);
+            for way in [Vec3::Y, Vec3::X, Vec3::NEG_Y, Vec3::new(1.0, -1.0, 1.0), Vec3::new(-0.3, 0.2, -1.0)] {
+                for body in BodyShape::ALL {
+                    let settings = PlayerSettings { body, ..default() };
+                    let way = way.normalize();
+                    let mut p = stood(&mut world, way * r, way.any_orthonormal_vector(), &settings);
+                    let from = p.pos;
+                    for _ in 0..240 {
+                        step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                        assert!(p.grounded && p.pos.distance(from) < 0.01, "{way} {body:?}: moved {} to {}", p.pos.distance(from), p.pos);
+                    }
+                    // (Upright where it settled, a hair from where it was put.)
+                    assert!(p.up().distance(world.pull.up(p.pos)) < 1e-5 && p.up().dot(way) > 0.9999, "{way} {body:?}: up {}", p.up());
+                    assert!(off_the_ground(&world, &p).abs() < 0.02, "{way} {body:?}: {} off the ground", off_the_ground(&world, &p));
+                }
+            }
+        }
+
+        #[test]
+        fn a_jump_underneath_a_ball_comes_back_down_where_it_was() {
+            let mut world = ball(12.0);
+            let settings = PlayerSettings::default();
+            let mut p = stood(&mut world, Vec3::NEG_Y * 12.0, Vec3::X, &settings);
+            let from = p.pos;
+            hold(&mut p, &mut world, &settings, MoveInput { up: true, jump: true, ..default() }, 1);
+            let mut highest = 0.0f32;
+            for _ in 0..120 {
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                highest = highest.max(off_the_ground(&world, &p));
+            }
+            // (As high as on level ground, near enough: the pull's as strong.)
+            assert!((highest - settings.jump_height).abs() < 0.1, "jumped {highest} m");
+            assert!(p.grounded && p.pos.distance(from) < 0.02 && p.up().distance(Vec3::NEG_Y) < 1e-4, "came down at {} from {from}", p.pos);
+        }
+
+        /// Walk ahead from `start` (on `world`'s ground) along `facing`
+        /// until `done`, for `seconds` at most, failing as soon as the
+        /// body's off its feet, or its middle nearer the ground than
+        /// standing by more than `nearer` (in a corner) or further by more
+        /// than a little.
+        fn walk_on(world: &mut CollisionWorld, start: Vec3, facing: Vec3, (seconds, nearer): (f32, f32), mut done: impl FnMut(&Player) -> bool) -> Player {
+            let settings = PlayerSettings::default();
+            let mut p = stood(world, start, facing, &settings);
+            let mut t = 0.0;
+            while !done(&p) {
+                step(&mut p, world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                t += DT;
+                let off = off_the_ground(world, &p);
+                assert!(p.grounded && off > -nearer && off < 0.05, "off its feet at {} after {t:.2} s, {off} off the ground", p.pos);
+                assert!(t < seconds, "never got there: at {}", p.pos);
+            }
+            p
+        }
+
+        #[test]
+        fn walking_over_a_blocks_rounded_edges_goes_all_the_way_round_it() {
+            // A block turned every which way, its edges rounded: from the
+            // middle of a face, ahead over an edge, down the next face, along
+            // the one opposite and back up to where it started.
+            let rot = Quat::from_euler(EulerRot::YXZ, 0.6, 0.4, -0.3);
+            let m = Mass { at: Vec3::new(3.0, -2.0, 1.0), rot, core: Core::Box { half: Vec3::new(5.0, 4.0, 6.0) }, radius: 1.5, hollow: false };
+            let mut world = made(vec![m], hull(&m, 40));
+            let top = m.at + rot * Vec3::Y * 5.5;
+            let (mut round, mut last) = (0.0f32, top - m.at);
+            let p = walk_on(&mut world, top, rot * Vec3::NEG_Z, (20.0, 0.03), |p| {
+                let at = p.pos - m.at;
+                round += apart(last, at);
+                last = at;
+                round > TAU
+            });
+            // (Its middle kept over the line round it the way it set off.)
+            let local = rot.inverse() * (p.pos - m.at);
+            assert!(local.x.abs() < 0.1 && p.pos.distance(top + rot * Vec3::Y * (HALF + RADIUS)) < 0.5, "ended at {local} in the block's own axes");
+        }
+
+        #[test]
+        fn walking_round_a_rings_tube_goes_through_its_hole_and_back() {
+            // From the outside of a ring over the top of its tube, down
+            // through the hole, under it and up the outside again.
+            let rot = Quat::from_rotation_x(0.5);
+            let m = Mass { at: Vec3::new(0.0, 4.0, -6.0), rot, core: Core::Ring { radius: 12.0 }, radius: 4.0, hollow: false };
+            let mut world = made(vec![m], torus(&m, 128, 40));
+            let outside = m.at + rot * Vec3::X * 16.0;
+            let core = m.at + rot * Vec3::X * 12.0;
+            let (mut round, mut last, mut through) = (0.0f32, outside - core, false);
+            let p = walk_on(&mut world, outside, rot * Vec3::Y, (15.0, 0.03), |p| {
+                let at = p.pos - core;
+                round += apart(last, at);
+                last = at;
+                through |= (rot.inverse() * (p.pos - m.at)).x < 9.0;
+                round > TAU
+            });
+            assert!(through, "never went through the hole");
+            assert!(p.pos.distance(outside + rot * Vec3::X * (HALF + RADIUS)) < 0.5, "ended at {}", p.pos);
+        }
+
+        #[test]
+        fn walking_off_a_ball_onto_a_beam_goes_along_it_to_the_next() {
+            // Two balls and the beam between them: from the first, ahead at
+            // the beam's foot (standing out of the ground like a post), up
+            // onto it (the ground, there), along it, off its other end onto
+            // the other ball (a wall there, then the ground) and on over it.
+            for seed in 0..4 {
+                let (w, mut world) = planetoids(PlanetoidSettings { gap: 10.0, ..smooth(2, 12.0) }, seed);
+                let [a, b, beam] = w.pull.masses()[..] else { panic!("seed {seed}: {} masses", w.pull.masses().len()) };
+                assert!(matches!(beam.core, Core::Box { half } if half.y > 1.0), "seed {seed}: {beam:?}");
+                // From 50° round the first from where the beam stands.
+                let along = (b.at - a.at).normalize();
+                let tilt = Quat::from_axis_angle(along.any_orthonormal_vector(), 50f32.to_radians());
+                let start = a.at + tilt * along * a.radius;
+                let field = w.pull.clone();
+                let p = walk_on(&mut world, start, a.at + along * a.radius - start, (30.0, 0.3), |p| {
+                    // Well onto the other: 40° round it from the beam.
+                    field.at(p.pos).mass == Some(1) && (p.pos - b.at).angle_between(a.at - b.at) > 40f32.to_radians()
+                });
+                assert!(p.up().dot((p.pos - b.at).normalize()) > 0.999, "seed {seed}: standing at {} along {}", p.pos, p.up());
+            }
+        }
+
+        #[test]
+        fn jumping_under_a_ball_overhead_falls_up_onto_it_and_lands_on_its_feet() {
+            // Two balls one over the other, 3.5 m apart: from the top of the
+            // lower, a jump goes past halfway, and the upper pulls it the
+            // rest of the way: it lands on its feet on the upper one's
+            // underside, right over where it jumped. The view comes round as
+            // it goes, never all at once, and so soon there's no time to be
+            // round before it lands: it's the rest of the way round a moment
+            // later.
+            let (a, b) = (Mass::ball(Vec3::ZERO, 10.0), Mass::ball(Vec3::Y * 23.5, 10.0));
+            let mut world = made(vec![a, b], [hull(&a, 24), hull(&b, 24)].concat());
+            let settings = PlayerSettings::default();
+            let mut p = stood(&mut world, Vec3::Y * 10.0, Vec3::NEG_Z, &settings);
+            hold(&mut p, &mut world, &settings, MoveInput { up: true, jump: true, ..default() }, 1);
+            let (mut landed, mut round, mut was) = (None, None, p.up());
+            for k in 0..120 {
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                assert!(apart(was, p.up()) <= FLIP * DT * 1.001, "frame {k}: turned {} rad at once", apart(was, p.up()));
+                was = p.up();
+                if p.grounded && landed.is_none() {
+                    landed = Some(k);
+                    assert!(p.pos.distance(Vec3::Y * (13.5 - HALF - RADIUS)) < 0.01, "landed at {}", p.pos);
+                }
+                if round.is_none() && p.up().distance(Vec3::NEG_Y) < 1e-5 {
+                    round = Some(k);
+                }
+            }
+            let (landed, round) = (landed.expect("never landed"), round.expect("never came round"));
+            assert!(landed < 30 && round < landed + 12, "landed after {landed} frames, round after {round}");
+            assert!(p.grounded && p.pos.distance(Vec3::Y * (13.5 - HALF - RADIUS)) < 0.01, "at {} up {}", p.pos, p.up());
+        }
+
+        #[test]
+        fn walking_round_the_inside_of_a_hollow_sphere_comes_back_where_it_started() {
+            // Stood on the inside of a shell 40 m round, the planetoid in
+            // the middle overhead: all the way round it, over its top upside
+            // down, and back.
+            let s = PlanetoidSettings { shell: Shell::Sphere, shell_radius: 40.0, shell_bumps: 0.0, bridges: false, ..smooth(1, 8.0) };
+            let (_, mut world) = planetoids(s, 0);
+            let start = Vec3::NEG_Y * 40.0;
+            let (mut round, mut last) = (0.0f32, start);
+            let p = walk_on(&mut world, start, Vec3::X, (60.0, 0.03), |p| {
+                round += apart(last, p.pos);
+                last = p.pos;
+                round > TAU
+            });
+            assert!(p.pos.distance(start + Vec3::Y * (HALF + RADIUS)) < 0.5 && p.pos.z.abs() < 0.2, "ended at {}", p.pos);
+        }
+
+        /// Steer the walking controller (first person) along `route`
+        /// (points on the ground) from `start` (on the ground too), heading
+        /// for each across its own ground in turn: failing if it's off its
+        /// feet for long or well off the ground (fallen off), or takes too
+        /// long.
+        fn roam(world: &mut CollisionWorld, start: Vec3, route: &[Vec3]) -> Result<(), String> {
+            let settings = PlayerSettings::default();
+            let up = world.pull.up(start);
+            let mut p = Player::default();
+            p.frame.snap(up);
+            p.place(start + up * (HALF + RADIUS + EYE + 0.02), route[0] - start);
+            let mut prev = start;
+            for &goal in route {
+                let limit = prev.distance(goal) / 3.0 + 4.0;
+                let (mut t, mut aloft) = (0.0, 0.0);
+                loop {
+                    let f = upright(&p, world);
+                    let d = goal - (p.pos - f.up() * (HALF + RADIUS));
+                    if f.flat(d).length() < 0.6 && f.rise(d).abs() < 1.5 {
+                        break;
+                    }
+                    p.yaw = f.yaw(d);
+                    step(&mut p, world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                    (t, aloft) = (t + DT, if p.grounded { 0.0 } else { aloft + DT });
+                    if aloft > 1.5 || off_the_ground(world, &p) > 3.0 {
+                        return Err(format!("fell at {:.1} on the way from {prev:.1} to {goal:.1}", p.pos));
+                    }
+                    if t > limit {
+                        return Err(format!("stuck at {:.1} on the way from {prev:.1} to {goal:.1}", p.pos));
+                    }
+                }
+                prev = goal;
+            }
+            Ok(())
+        }
+
+        /// Walk every way of a planetoid world's route graph but its jumps.
+        fn walk_every_way(label: &str, s: PlanetoidSettings, seed: u64) {
+            let (w, mut world) = planetoids(s, seed);
+            let mut failures = Vec::new();
+            let walked = w.nav.edges.iter().filter(|e| !e.jumps).count();
+            for (i, e) in w.nav.edges.iter().enumerate().filter(|(_, e)| !e.jumps) {
+                let mut route = e.via.clone();
+                route.push(w.nav.nodes[e.b as usize]);
+                if let Err(why) = roam(&mut world, w.nav.nodes[e.a as usize], &route) {
+                    failures.push(format!("edge {i}: {why}"));
+                }
+            }
+            assert!(failures.is_empty(), "{label} seed {seed}: {} of {walked} ways failed:\n{}", failures.len(), failures.join("\n"));
+        }
+
+        /// Planetoids for walking every way of: as they usually are, but
+        /// without trees, which the world plants where its ways cross (in
+        /// the middle of each square of places to stand), so the ways
+        /// across those squares run into their trunks.
+        fn bare(shell: Shell) -> PlanetoidSettings {
+            PlanetoidSettings { count: 5, shell, shell_radius: 70.0, shell_length: 160.0, trees: 0.0, ..default() }
+        }
+
+        #[test]
+        fn planetoid_ways_are_walkable() {
+            // Over every planetoid, round and geometric (hills and all),
+            // along every beam, from each onto the next and back. Every way
+            // there is (but jumps, where there are no beams).
+            for seed in 0..4 {
+                walk_every_way("open space", bare(Shell::None), seed);
+            }
+        }
+
+        #[test]
+        fn planetoid_ways_in_a_shell_are_walkable() {
+            // The same inside each shell, over its inside too, and up the
+            // pillars from it to the planetoids and down them again.
+            for shell in [Shell::Sphere, Shell::Bowl, Shell::Cylinder, Shell::Capped, Shell::HalfCylinder] {
+                for seed in 0..2 {
+                    walk_every_way(&format!("{shell:?}"), bare(shell), seed);
+                }
+            }
+        }
+
+        #[test]
+        fn flying_the_view_comes_round_to_the_ground_below() {
+            // Flying (or in noclip) beside a ball, upright as for somewhere
+            // else: no keys held, the view comes round to stand over the
+            // ground below, a little at a time; Space goes up from it.
+            let mut world = ball(12.0);
+            let settings = PlayerSettings::default();
+            for mode in [MoveMode::Fly, MoveMode::Noclip] {
+                let mut p = Player { mode, pos: Vec3::new(14.0, 0.0, 0.0), ..default() };
+                let mut t = 0.0;
+                while p.up().dot(Vec3::X) < 0.9999 {
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                    t += DT;
+                    assert!(t < 2.0, "{mode:?}: up {} after {t} s", p.up());
+                }
+                let want = FRAC_PI_2 / RIGHTING;
+                assert!((t - want).abs() < 2.0 * DT, "{mode:?}: came round in {t:.2} s, not {want:.2}");
+                let from = p.pos;
+                hold(&mut p, &mut world, &settings, MoveInput { up: true, ..default() }, 30);
+                let went = (p.pos - from).normalize();
+                assert!(went.dot(Vec3::X) > 0.999, "{mode:?}: went up along {went}");
+            }
+            // Down on foot with the feet near the ground: standing on it.
+            let mut p = Player { mode: MoveMode::Fly, prev_mode: MoveMode::Walk, pos: Vec3::new(12.5, 0.0, 0.0), ..default() };
+            p.frame.snap(Vec3::X);
+            p.set_mode(MoveMode::Walk);
+            assert!(find_feet(&mut p, &mut world));
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 20);
+            assert!(p.grounded && off_the_ground(&world, &p).abs() < 0.02, "at {}", p.pos);
+        }
+
+        #[test]
+        fn the_glider_glides_as_far_as_its_ratio_says_whichever_way_up_is() {
+            // High over the side of a ball so big it's as good as flat
+            // there, up along +x: settled into its glide, so far on across
+            // it for each metre down towards it.
+            let m = Mass::ball(Vec3::ZERO, 3000.0);
+            let mut world = made(vec![m], vec![[Vec3::ZERO, Vec3::X, Vec3::Z]]);
+            for ratio in [6.0, 14.0] {
+                let settings = PlayerSettings { glider: true, glide_ratio: ratio, ..default() };
+                let mut p = Player::default();
+                p.frame.snap(Vec3::X);
+                p.place(Vec3::X * 3600.0, Vec3::NEG_Z);
+                (p.vel, p.glider) = (Vec3::NEG_Z * 12.0, Some(Glider::new(p.yaw)));
+                hold(&mut p, &mut world, &settings, MoveInput::default(), 600);
+                let a = p.pos;
+                hold(&mut p, &mut world, &settings, MoveInput::default(), 600);
+                let b = p.pos;
+                // (Across at the height it flies.)
+                let (across, down) = (apart(a, b) * (a.length() + b.length()) * 0.5, world.pull.height(a) - world.pull.height(b));
+                assert!((across / down / ratio - 1.0).abs() < 0.15, "ratio {ratio}: glides {:.2} to 1", across / down);
+                assert!(p.glider.is_some_and(|g| g.bank.abs() < 0.05) && p.up().distance(b.normalize()) < 1e-3, "ratio {ratio}: banked, or not upright");
+            }
+        }
+
+        #[test]
+        fn the_surfboard_floats_at_its_height_over_a_ball_and_rides_round_it() {
+            // Brought out on the side of a ball, it settles at its height
+            // over the ground there; ridden ahead, it keeps to it round the
+            // ball, the hover holding it as the ground falls away.
+            let m = Mass::ball(Vec3::ZERO, 40.0);
+            let mut world = made(vec![m], hull(&m, 48));
+            let settings = PlayerSettings { surfboard: true, ..default() };
+            let mut p = stood(&mut world, Vec3::X * 40.0, Vec3::Y, &settings);
+            hold(&mut p, &mut world, &settings, MoveInput { board: true, ..default() }, 400);
+            let gap = p.hover.expect("over the ground");
+            assert!((gap - settings.hover_height).abs() < 0.02 && p.vel.length() < 0.02, "floats {gap:.3} m up, going {}", p.vel);
+            for _ in 0..600 {
+                step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, board: true, ..default() }, DT);
+                let gap = p.hover.unwrap_or(f32::INFINITY);
+                assert!(gap > 0.05 && gap < settings.hover_height + 0.25 && p.contacts.is_empty(), "at {} floating {gap}", p.pos);
+            }
+            assert!(apart(Vec3::X, p.pos) > 1.5 && p.pos.z.abs() < 0.3, "rode to {}", p.pos);
+        }
+
+        #[test]
+        fn a_dash_goes_across_the_ground_where_it_is() {
+            // On the side of a ball (up along +x): jump, and jump again to
+            // dash the way the body faces, across the ground there, not
+            // along the world's level.
+            let mut world = ball(12.0);
+            let settings = PlayerSettings { dash: true, dash_mode: DashMode::Facing, ..default() };
+            let mut p = stood(&mut world, Vec3::X * 12.0, Vec3::new(0.0, 1.0, -1.0), &settings);
+            let jump = MoveInput { up: true, jump: true, ..default() };
+            hold(&mut p, &mut world, &settings, jump, 1);
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 10);
+            let (up, ahead) = (world.pull.up(p.pos), Vec3::new(0.0, 1.0, -1.0));
+            hold(&mut p, &mut world, &settings, jump, 1);
+            let want = (ahead - up * ahead.dot(up)).normalize();
+            assert!(p.dash > 0.0 && p.dash_dir.dot(up).abs() < 1e-4 && p.dash_dir.distance(want) < 0.05, "dashing along {} with up {up}", p.dash_dir);
+        }
+
+        #[test]
+        fn the_free_camera_keeps_the_frame_it_was_let_out_in() {
+            // On the side of a ball: L lets the camera out looking as the
+            // view did; it flies by the keys in that frame (Space up from
+            // the ground it was let out over), and doesn't come round to
+            // the world's axes.
+            use bevy::ecs::system::RunSystemOnce;
+            let mut world = ball(12.0);
+            let settings = PlayerSettings::default();
+            let mut p = stood(&mut world, Vec3::X * 12.0, Vec3::Y, &settings);
+            (p.yaw, p.pitch) = (0.4, -0.3);
+            let look = p.look_rotation();
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(DT));
+            w.insert_resource(time);
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::KeyL);
+            w.insert_resource(keys);
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(world);
+            w.insert_resource(settings);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(CellTracker::default());
+            w.insert_resource(crate::hands::Hands::default());
+            w.insert_resource(crate::gravity::Grip::default());
+            w.insert_resource(Sfx::default());
+            w.insert_resource(p);
+            w.run_system_once(mode_keys).unwrap();
+            let free = w.resource::<Player>().free.expect("let out");
+            assert!(free.look().angle_between(look) < 1e-5, "looking along {}", free.look() * Vec3::NEG_Z);
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::Space);
+            w.insert_resource(keys);
+            for _ in 0..30 {
+                w.run_system_once(movement).unwrap();
+            }
+            let now = w.resource::<Player>().free.expect("still out");
+            let went = (now.pos - free.pos).normalize();
+            assert!(went.distance(Vec3::X) < 1e-4 && now.look() == free.look(), "went along {went}");
+        }
+
+        #[test]
+        fn in_a_level_world_the_frame_stays_the_worlds_own_and_a_turned_one_comes_back_to_it() {
+            // Walking, jumping, flying: the frame's the world's, exactly.
+            let mut world = floor_world(None);
+            let settings = PlayerSettings::default();
+            let mut p = third_person_at(&mut world, 0.0, 0.0);
+            hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::new(0.4, 1.0), up: true, ..default() }, 60);
+            p.set_mode(MoveMode::Fly);
+            hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, up: true, ..default() }, 30);
+            assert_eq!(p.frame, Frame::LEVEL);
+            // Brought in turned (from a world of planetoids, say): it comes
+            // round, the way it faces turning with it as it goes (not
+            // jumping), and ends the world's own.
+            let mut p = Player { pos: Vec3::new(0.0, 5.0, 0.0), ..default() };
+            p.frame = Frame(Quat::from_euler(EulerRot::YXZ, 0.7, 0.9, 0.2));
+            (p.yaw, p.heading) = (0.3, 0.3);
+            let mut was = p.frame.facing(p.yaw);
+            for _ in 0..60 {
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                let now = p.frame.facing(p.yaw);
+                assert!(now.distance(was) < RIGHTING * DT * 1.5, "facing {now}, from {was}");
+                was = now;
+            }
+            assert_eq!(p.frame, Frame::LEVEL);
         }
     }
 }

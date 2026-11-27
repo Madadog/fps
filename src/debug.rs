@@ -194,8 +194,12 @@
 //!   knocked hard go limp), hitboxes / nav (0|1: drawn over the world, see
 //!   `crate::overlay`), view
 //!   (inside|outside|top|goal), eye /
-//!   look (points: noclip camera position and target), yaw / pitch (degrees,
-//!   added to the view), face (TARGET@FRAME,...: the view turned to a point
+//!   look (points: noclip camera position and target), stand (a point: on
+//!   foot with the eye there, upright for the way up there, so in a world of
+//!   planetoids it comes down onto whatever's below it from there, e.g.
+//!   `stand=18,0,0` on the side of a ball 16 m round the middle; facing as
+//!   it faced, `look` and `yaw` turning it from there), yaw / pitch (degrees,
+//!   added to the view, in the body's own frame), face (TARGET@FRAME,...: the view turned to a point
 //!   at that frame, e.g. face=a1@100,0,2,40@160), track (TARGET@FROM-TO,...:
 //!   kept turned to it over those frames), walk (seconds of holding W), press (KEY@FRAME,...
 //!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/J/O/Y/Space/Esc/F5, 0-9, -, =
@@ -208,7 +212,8 @@
 //!   FROM-TO or FROM-TO/EVERY, comma-separated, e.g. log=230-700/10; with
 //!   it, pictures are taken only where at or wait asks), fields (what the
 //!   log lines say, by these keys, comma-separated, e.g. fields=pos,speed:
-//!   fps pos vel grounded hover dash mode heading turn boom cells tris gen
+//!   fps pos vel grounded hover dash mode heading frame (which way up is for
+//!   the body) turn boom cells tris gen
 //!   stuck health kills deaths weapon ammo clip reloading holding ride
 //!   reload coast balls out creatures spawned driving seat sway speed gear
 //!   revs up near wear burning lamps lid props joins edits note error frozen
@@ -546,15 +551,17 @@ impl Things<'_, '_> {
     /// of that kind nearest the player), `corpse` (the ragdoll laid last),
     /// `held` (what the gravity gun or the hands hold).
     fn find(&self, player: &Player, named: &HashMap<String, Entity>, name: &str) -> Option<(Vec3, Quat)> {
-        let level = |q: f32| Quat::from_rotation_y(q);
+        // (A body turned to its heading in its own frame; a place, upright
+        // as it is there.)
         let entity = |e: Entity| match self.creatures.get(e) {
-            Ok((_, c)) => c.brain.alive().then(|| (c.brain.body.pos, level(c.brain.body.yaw))),
+            Ok((_, c)) => c.brain.alive().then(|| (c.brain.body.pos, c.brain.body.frame.turned(c.brain.body.yaw))),
             Err(_) => self.places.get(e).ok().map(|t| (t.translation, t.rotation)),
         };
+        let upright = |c: &CurrentWorld, at: Vec3| (at, crate::procedural::pull::Frame::upright(c.up(at)).0);
         match name {
-            "player" => Some((player.pos, level(player.yaw))),
-            "start" => self.current.as_ref().map(|c| (c.cell_eye(c.start()), level(0.0))),
-            "goal" => self.current.as_ref().map(|c| (c.goal_position(), level(0.0))),
+            "player" => Some((player.pos, player.frame.turned(player.yaw))),
+            "start" => self.current.as_ref().map(|c| upright(c, c.cell_eye(c.start()))),
+            "goal" => self.current.as_ref().map(|c| upright(c, c.goal_position())),
             "vehicle" => self.driving.vehicle.and_then(entity),
             "corpse" => self.ragdolls.newest().and_then(|b| self.props.physics.pose(b)),
             "held" => {
@@ -568,7 +575,7 @@ impl Things<'_, '_> {
                     let species = Species::named(kind)?;
                     let near = self.creatures.iter().filter(|(_, c)| c.brain.alive() && c.brain.species == species);
                     let c = near.min_by(|a, b| a.1.brain.body.pos.distance_squared(player.pos).total_cmp(&b.1.brain.body.pos.distance_squared(player.pos)))?;
-                    Some((c.1.brain.body.pos, level(c.1.brain.body.yaw)))
+                    Some((c.1.brain.body.pos, c.1.brain.body.frame.turned(c.1.brain.body.yaw)))
                 }
                 None => named.get(name).copied().and_then(entity),
             },
@@ -731,19 +738,27 @@ fn face(mut shot: ResMut<Shot>, mut player: ResMut<Player>, things: Things) {
         let (lo, hi) = current.bounds();
         let centre = (lo + hi) / 2.0;
         let extent = hi - lo;
+        // (Upright for wherever the view's put: the frame's the world's own
+        // in a level world, and stays so.)
+        let upright = |player: &mut Player, at: Vec3| player.frame.snap(current.up(at));
         match shot.get("view") {
             Some("outside") => {
                 player.set_mode(MoveMode::Noclip);
                 player.pos = hi + extent * Vec3::new(0.35, 0.6, 0.35) + Vec3::splat(4.0);
+                let at = player.pos;
+                upright(&mut player, at);
                 look_at(&mut player, centre);
             }
             Some("goal") => {
                 let eye = current.cell_eye(current.goal());
+                upright(&mut player, eye);
                 player.place(eye, Vec3::NEG_Z);
             }
             Some("top") => {
                 player.set_mode(MoveMode::Noclip);
                 player.pos = centre + Vec3::Y * (extent.x.max(extent.z) * 0.75 + extent.y);
+                let at = player.pos;
+                upright(&mut player, at);
                 player.yaw = 0.0;
                 player.pitch = -1.5;
             }
@@ -751,16 +766,27 @@ fn face(mut shot: ResMut<Shot>, mut player: ResMut<Player>, things: Things) {
         }
         shot.placing = true;
     }
-    if shot.placing && things.current.is_some() {
+    if shot.placing && let Some(current) = &things.current {
         let spot = |shot: &Shot, key: &str| shot.get(key).and_then(Spot::parse);
-        let (eye, look) = (spot(&shot, "eye"), spot(&shot, "look"));
+        let (eye, look, stand) = (spot(&shot, "eye"), spot(&shot, "look"), spot(&shot, "stand"));
         let eye_at = eye.as_ref().map(|s| shot.find(&things, &player, s));
         let look_at_ = look.as_ref().map(|s| shot.find(&things, &player, s));
+        let stand_at = stand.as_ref().map(|s| shot.find(&things, &player, s));
         // (All found, or as long as it's worth waiting.)
-        if eye_at.is_none_or(|f| f.is_some()) && look_at_.is_none_or(|f| f.is_some()) || frame >= 10 {
+        let found = |f: &Option<Option<(Vec3, Quat)>>| f.is_none_or(|f| f.is_some());
+        if found(&eye_at) && found(&look_at_) && found(&stand_at) || frame >= 10 {
             if let Some(eye) = eye_at.flatten() {
                 player.set_mode(MoveMode::Noclip);
                 player.pos = eye.0;
+                player.frame.snap(current.up(eye.0));
+            }
+            // On foot with the eye there, upright for where it is (and so
+            // falling onto the ground under it), facing on as it faced.
+            if let Some(at) = stand_at.flatten() {
+                player.set_mode(MoveMode::Walk);
+                player.frame.snap(current.up(at.0));
+                let facing = player.frame.facing(player.yaw);
+                player.place(at.0, facing);
             }
             if let Some(target) = look_at_.flatten() {
                 look_at(&mut player, target.0);
@@ -1559,9 +1585,11 @@ fn ground_toward(world: &mut CollisionWorld, from: Vec3, to: Vec2) -> Option<f32
 }
 
 fn look_at(player: &mut Player, target: Vec3) {
+    // (Turned and tipped in the view's own frame.)
     let d = (target - player.eye()).normalize();
-    player.yaw = (-d.x).atan2(-d.z);
-    player.pitch = d.y.asin();
+    let frame = player.view_frame();
+    player.yaw = crate::player::yaw_in(frame, d);
+    player.pitch = if frame.level() { d.y.asin() } else { frame.rise(d).clamp(-1.0, 1.0).asin() };
 }
 
 /// What the things `ahead` puts down are made with, once it's loaded.
@@ -1814,6 +1842,7 @@ fn shoot(
             ("dash", format!("dash {:.2}", player.dash)),
             ("mode", format!("mode {:?}", player.mode)),
             ("heading", format!("heading {:.0}°", player.heading.to_degrees())),
+            ("frame", format!("up {:.3?}", player.up())),
             ("turn", format!("turn {:.1}", player.turn)),
             ("boom", format!("boom {:.2}", player.boom)),
             ("cells", format!("cells {cells}")),

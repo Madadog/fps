@@ -81,13 +81,20 @@ impl Plugin for HandsPlugin {
 /// Where something `size` across is held: in front of the chest, short of
 /// any wall in the way.
 fn hold_point(world: &mut CollisionWorld, player: &Player, size: f32) -> Vec3 {
-    // (Not right down at the feet, nor overhead.)
+    // (Not right down at the feet, nor overhead: by the view's own up.)
     let eye = player.sight().0;
-    let dir = Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch.clamp(-0.8, 0.9), 0.0) * Vec3::NEG_Z;
-    let from = eye - Vec3::Y * 0.25;
+    let frame = player.view_frame();
+    let dir = frame.look(player.yaw, player.pitch.clamp(-0.8, 0.9)) * Vec3::NEG_Z;
+    let from = eye - frame.up() * 0.25;
     let reach = 0.7 + size * 0.6;
     let room = world.raycast_static(from, from + dir * (reach + size * 0.5)).map_or(reach, |(t, _)| (t * (reach + size * 0.5) - size * 0.5).max(0.2));
     from + dir * room.min(reach)
+}
+
+/// How the view's turned about its own up (not tipped up or down): what's
+/// carried is turned as it was picked up, from that.
+fn facing(player: &Player) -> Quat {
+    player.view_frame().turned(player.yaw)
 }
 
 /// Put down (or thrown, at `vel`): it falls again, and the weapon comes back.
@@ -213,10 +220,10 @@ fn grab(
     settings.weapon = Weapon::Empty;
     let rot = match (lifted, body) {
         (_, Some(b)) => props.physics.pose(b).map_or(Quat::IDENTITY, |p| p.1),
-        (Lifted::Creature(e), None) => creatures.get(e).map_or(Quat::IDENTITY, |(_, c)| Quat::from_rotation_y(c.brain.body.yaw)),
+        (Lifted::Creature(e), None) => creatures.get(e).map_or(Quat::IDENTITY, |(_, c)| c.brain.body.frame.turned(c.brain.body.yaw)),
         _ => Quat::IDENTITY,
     };
-    hands.turn = Quat::from_rotation_y(-player.yaw) * rot;
+    hands.turn = facing(&player).inverse() * rot;
     if let Lifted::Creature(e) = lifted
         && let Ok((_, mut c)) = creatures.get_mut(e)
     {
@@ -259,7 +266,7 @@ fn carry(
     let click = mouse.pressed(MouseButton::Left);
     let throw = aiming && click && hands.armed;
     hands.armed |= aiming && !click;
-    let facing = Quat::from_rotation_y(player.yaw) * hands.turn;
+    let facing = facing(&player) * hands.turn;
     let vel = player.vel;
     match lifted {
         Lifted::Prop(e) => {
@@ -293,7 +300,7 @@ fn carry(
             let alive = creatures.get(e).is_ok_and(|(_, c)| c.brain.alive());
             if !alive || throw {
                 let hands = &mut *hands;
-                let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, if throw { dir * THROW + vel + Vec3::Y * 2.0 } else { vel });
+                let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, if throw { dir * THROW + vel + player.up() * 2.0 } else { vel });
                 if throw {
                     player.aim_hold = AIM_HOLD;
                     sfx.play(Sound::GravityPunt);
@@ -304,14 +311,18 @@ fn carry(
                 let b = &mut c.brain;
                 // Its model's middle on the crosshair; a turtle tucked in
                 // its shell while it's carried.
-                let target = on_sight(&mut world, &player, b.species.size()) - Vec3::Y * b.species.lift();
+                let target = on_sight(&mut world, &player, b.species.size()) - b.body.up() * b.species.lift();
                 if b.species == Species::Turtle {
                     b.act = Act::Shell(1.5);
                 }
                 b.carried = Some(Who::Player);
                 b.body.pos = target;
                 b.body.vel = vel;
-                b.body.yaw = player.yaw + hands.turn.to_euler(EulerRot::YXZ).0;
+                // (Its heading in its own frame, turned as it's held.)
+                b.body.yaw = match b.body.frame.level() && player.view_frame().level() {
+                    true => player.yaw + hands.turn.to_euler(EulerRot::YXZ).0,
+                    false => b.body.frame.yaw(facing * Vec3::NEG_Z),
+                };
             }
         }
     }

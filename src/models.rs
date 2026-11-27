@@ -2360,7 +2360,13 @@ fn holding_hand(weapon: Weapon) -> usize {
 /// of its capsule) facing `yaw`, raising its weapon by `raise` towards
 /// `target`.
 fn walker_forearm(centre: Vec3, yaw: f32, target: Vec3, raise: f32) -> Transform {
-    let root = Transform::from_translation(centre).with_rotation(Quat::from_rotation_y(yaw));
+    walker_forearm_turned(centre, Quat::from_rotation_y(yaw), target, raise)
+}
+
+/// [`walker_forearm`] for a walker turned `turn` (standing along whatever
+/// way up that has it).
+fn walker_forearm_turned(centre: Vec3, turn: Quat, target: Vec3, raise: f32) -> Transform {
+    let root = Transform::from_translation(centre).with_rotation(turn);
     let standing = Motion { phase: 0.0, pace: 0.0, air: 0.0, rising: 0.5, flying: false, time: 0.0 };
     let mut local = part_transforms(&body_pose(&standing));
     if raise > 0.0 {
@@ -3749,7 +3755,7 @@ fn animate_gun(
             continue;
         }
         // Bob while walking, like the sprite.
-        let speed = Vec2::new(player.vel.x, player.vel.z).length();
+        let speed = player.ground_speed();
         gun.bob += dt * speed * 1.3;
         gun.sway += ((player.striding() as u8 as f32) - gun.sway) * (1.0 - (-8.0 * dt).exp());
         // Lag behind turns a little.
@@ -3984,7 +3990,7 @@ fn animate_javelin(
     // (Still while the game's paused.)
     let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     j.time += dt;
-    let speed = Vec2::new(player.vel.x, player.vel.z).length();
+    let speed = player.ground_speed();
     j.bob += dt * speed * 1.3;
     j.sway += ((player.striding() as u8 as f32) - j.sway) * (1.0 - (-8.0 * dt).exp());
     let (at, dir) = match quiver.ride {
@@ -4089,7 +4095,7 @@ fn sway(time: Res<Time>, game: Res<GameState>, player: Res<Player>, mut hand: Re
     }
     let afoot = player.mode == MoveMode::Walk && player.seat.is_none() && !player.swimming && !player.limp && !player.dead;
     let aloft = afoot && !player.grounded && player.hover.is_none() && player.sling.is_none();
-    let rest = if aloft { (player.vel.y * HELD_FLOAT.0).clamp(-HELD_FLOAT.1, HELD_FLOAT.1) } else { 0.0 };
+    let rest = if aloft { (player.frame.rise(player.vel) * HELD_FLOAT.0).clamp(-HELD_FLOAT.1, HELD_FLOAT.1) } else { 0.0 };
     if afoot {
         hand.dip_vel += HELD_LANDING.0 * player.landed.min(HELD_LANDING.1);
     }
@@ -4970,8 +4976,11 @@ fn walker_blade(wind: f32, since: f32) -> (Vec3, Vec3) {
 /// person): posed standing, which is near enough while it moves too
 /// (crouched, as much lower as its eyes are). For the line along a shot.
 pub fn avatar_muzzle(player: &Player, target: Vec3, weapon: Weapon) -> Vec3 {
-    let feet = player.pos - Vec3::Y * if player.mode == MoveMode::Walk { FLOOR - player.crouch } else { EYE + FLOOR };
-    walker_muzzle(feet + Vec3::Y * (FLOOR - 2.0 * player.crouch), player.heading, target, weapon)
+    // (Standing along its own up.)
+    let up = player.up();
+    let feet = player.pos - up * if player.mode == MoveMode::Walk { FLOOR - player.crouch } else { EYE + FLOOR };
+    let forearm = walker_forearm_turned(feet + up * (FLOOR - 2.0 * player.crouch), player.frame.turned(player.heading), target, 1.0);
+    forearm.mul_transform(hand_grip(weapon, 1.0, true)).transform_point(muzzle_of(weapon))
 }
 
 fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
@@ -5122,7 +5131,7 @@ fn animate_avatar(
         // (Laid down by a hard landing: going into the ground as fast as
         // it landed, so it slams down and crumples.)
         let before = p.vel - landed.map_or(Vec3::ZERO, |l| l.added);
-        let vel = before - Vec3::Y * p.landed.min(crate::ragdoll::SLAM);
+        let vel = before - p.up() * p.landed.min(crate::ragdoll::SLAM);
         let (push, thrown) = (landed.map(|l| l.push), landed.map_or(Vec3::ZERO, |l| l.added));
         let lay = limbs.map(|limbs| Lay { limbs, mass: 80.0, vel, push, thrown, build: Build::Jointed, owner: Some(Owner::Player), rig: Some(body), chain: false, full: settings.health });
         p.limp = lay.is_some_and(|lay| crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut gibs, lay));
@@ -5173,6 +5182,10 @@ fn animate_avatar(
     let ease = |rate: f32| 1.0 - (-rate * dt).exp();
     let a = &mut *avatar;
     a.time += dt;
+    // (How it goes, in its own frame: across its ground, and up.)
+    let (f, up) = (player.frame, player.up());
+    let own = |v: Vec3| if f.level() { v } else { f.local(v) };
+    let vel = own(player.vel);
     let flying = player.mode != MoveMode::Walk;
     let riding = player.riding && !flying;
     let dashing = player.dash > 0.0;
@@ -5180,9 +5193,10 @@ fn animate_avatar(
     a.surf += ((riding as u8 as f32) - a.surf) * ease(10.0);
     a.dash += ((dashing as u8 as f32) - a.dash) * ease(if dashing { 25.0 } else { 6.0 });
     a.sling += ((slinging as u8 as f32) - a.sling) * ease(if slinging { 25.0 } else { 6.0 });
-    let speed = Vec2::new(player.vel.x, player.vel.z).length();
+    let speed = Vec2::new(vel.x, vel.z).length();
+    let last_vel = own(a.last_vel);
     let (accel, speeding) = match dt > 0.0 {
-        true => ((player.vel - a.last_vel) / dt, (speed - Vec2::new(a.last_vel.x, a.last_vel.z).length()) / dt),
+        true => ((vel - last_vel) / dt, (speed - Vec2::new(last_vel.x, last_vel.z).length()) / dt),
         false => (Vec3::ZERO, 0.0),
     };
     a.last_vel = player.vel;
@@ -5192,7 +5206,7 @@ fn animate_avatar(
     let seated = player.seat.is_some();
     let walked = match (player.seat, a.hips.filter(|_| dt > 0.0)) {
         (Some(seat), Some(last)) => {
-            let by = (seat.hips - last) / dt - player.vel;
+            let by = own((seat.hips - last) / dt - player.vel);
             Vec2::new(by.x, by.z).length().min(4.0) * (1.0 - seat.sitting) * (1.0 - seat.stoop)
         }
         _ => 0.0,
@@ -5214,9 +5228,9 @@ fn animate_avatar(
     // the water does.
     let held = player.grounded || player.hover.is_some() || seated || swimming;
     a.falling = if held || flying { 0.0 } else { a.falling + dt };
-    let airborne = a.falling > 0.12 || (a.falling > 0.0 && player.vel.y > 1.0);
+    let airborne = a.falling > 0.12 || (a.falling > 0.0 && vel.y > 1.0);
     a.air += ((airborne as u8 as f32) - a.air) * ease(12.0);
-    let rising = (0.5 + player.vel.y / 8.0).clamp(0.0, 1.0);
+    let rising = (0.5 + vel.y / 8.0).clamp(0.0, 1.0);
     // Lean into turns and into speeding up and braking: on foot as hard as
     // the grip pulls sideways, on the board as it's pushed about; flying,
     // into where it's going; dashing on foot or riding a javelin, into it.
@@ -5227,12 +5241,13 @@ fn animate_avatar(
     let on_foot = Vec2::new(ahead - 0.3 * a.dash.max(a.sling), side) * (1.0 - 0.7 * a.air) * (1.0 - a.swim);
     // Swimming: lying along the way it goes, the faster the further over.
     let surface = player.pos.y > world.water - 0.7;
-    let lie = if swimming { swim_lie(player.vel, forward, if surface { SWIM_LIE.0 } else { SWIM_LIE.1 }) } else { 0.0 };
+    let lie = if swimming { swim_lie(vel, forward, if surface { SWIM_LIE.0 } else { SWIM_LIE.1 }) } else { 0.0 };
     a.lie += (lie - a.lie) * ease(5.0);
     // On the grappling hook's rope, pulled tight: leaning with the pull.
     let hooked = tool.hook.filter(|(_, bit)| *bit && player.rope.is_some_and(|r| r.taut)).map(|(at, _)| at);
     let pull = hooked.map_or(Vec2::ZERO, |at| {
-        let d = Vec3::new(at.x - player.pos.x, 0.0, at.z - player.pos.z).normalize_or_zero();
+        let d = own(at - player.pos);
+        let d = Vec3::new(d.x, 0.0, d.z).normalize_or_zero();
         Vec2::new(-0.35 * d.dot(forward), 0.35 * d.dot(left))
     });
     let on_foot = on_foot + pull;
@@ -5244,8 +5259,9 @@ fn animate_avatar(
     a.lean += (lean - a.lean) * ease(8.0);
 
     // Lean about the feet; flying, hang where the eye is, as when walking.
-    let tilt = Quat::from_rotation_y(player.heading) * turn(a.lean.x, 0.0, a.lean.y);
-    let feet = player.pos - Vec3::Y * if flying { EYE + FLOOR - 0.05 * (2.1 * a.time).sin() } else { FLOOR - player.crouch };
+    // (Standing along its own up, its heading about that.)
+    let tilt = f.turned(player.heading) * turn(a.lean.x, 0.0, a.lean.y);
+    let feet = player.pos - up * if flying { EYE + FLOOR - 0.05 * (2.1 * a.time).sin() } else { FLOOR - player.crouch };
     // The board under the feet, tilting with the body; tiny while it's away.
     let out = smoothstep(0.0, 1.0, a.surf);
     if let Ok(mut board) = parts.get_mut(a.board) {
@@ -5260,11 +5276,11 @@ fn animate_avatar(
     a.prone += ((gliding as u8 as f32) - a.prone) * ease(4.0);
     let wing = match player.glider {
         Some(g) => {
-            let speed = player.vel.length();
-            let path = if gliding && speed > 0.5 { (player.vel.y / speed).clamp(-1.0, 1.0).asin() } else { 0.0 };
+            let speed = vel.length();
+            let path = if gliding && speed > 0.5 { (vel.y / speed).clamp(-1.0, 1.0).asin() } else { 0.0 };
             let pitch = if gliding { path + g.attack } else { 0.12 };
-            let rot = Quat::from_rotation_y(g.heading) * Quat::from_rotation_x(pitch) * Quat::from_rotation_z(if gliding { g.bank } else { 0.0 });
-            let hang = if gliding { rot * Vec3::Y * HANG } else { Vec3::Y * (HANG - 0.2) };
+            let rot = f.turned(g.heading) * Quat::from_rotation_x(pitch) * Quat::from_rotation_z(if gliding { g.bank } else { 0.0 });
+            let hang = if gliding { rot * Vec3::Y * HANG } else { up * (HANG - 0.2) };
             Transform { translation: player.pos + hang, rotation: rot, scale: Vec3::ONE }
         }
         None => Transform::from_scale(Vec3::splat(1e-4)),
@@ -5286,10 +5302,10 @@ fn animate_avatar(
     // keep the head out), in a crawl.
     if a.swim > 1e-3 {
         let along = (a.lie / SWIM_LIE.0).min(1.0);
-        let lying = Quat::from_rotation_y(player.heading) * Quat::from_rotation_x(-a.lie);
+        let lying = f.turned(player.heading) * Quat::from_rotation_x(-a.lie);
         let lift = if surface { SWIM_LIE.2 * along } else { 0.0 } + 0.025 * (TAU * a.stroke).sin() * (1.0 - along);
         root.rotation = root.rotation.slerp(lying, a.swim);
-        root.translation = root.translation.lerp(player.pos + Vec3::Y * lift, a.swim);
+        root.translation = root.translation.lerp(player.pos + up * lift, a.swim);
         pose = pose.mix(&swim_pose(a.stroke, along), a.swim);
     }
     // Crouching on the board as the hover pushes up, and in the air.
@@ -5316,7 +5332,7 @@ fn animate_avatar(
     if a.prone > 1e-3
         && let Some(g) = player.glider
     {
-        let lying = Quat::from_rotation_y(g.heading) * Quat::from_rotation_z(g.bank) * Quat::from_rotation_x(-1.3);
+        let lying = f.turned(g.heading) * Quat::from_rotation_z(g.bank) * Quat::from_rotation_x(-1.3);
         root.rotation = root.rotation.slerp(lying, a.prone);
         root.translation = root.translation.lerp(player.pos, a.prone);
         pose = pose.mix(&body_pose(&Motion { flying: true, ..motion }), a.prone);
@@ -5394,7 +5410,7 @@ fn animate_avatar(
     let (eye_at, look) = player.sight();
     let reach = match (tool.hook, tool.aiming) {
         (Some((at, _)), _) => Some(at),
-        (None, Some(_)) => Some(eye_at + (look * 0.6 + Vec3::Y * 0.7).normalize() * 2.0),
+        (None, Some(_)) => Some(eye_at + (look * 0.6 + up * 0.7).normalize() * 2.0),
         _ => None,
     };
     let working = reach.is_some() && player.seat.is_none() && weapon != Weapon::Bow;

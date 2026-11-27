@@ -52,12 +52,18 @@ impl Plugin for PossessPlugin {
     }
 }
 
-/// Back in the player's own body.
+/// Back in the player's own body: the view looking where it looked, in
+/// the body's own frame now rather than the creature's.
 fn release(p: &mut Possession, player: &mut Player, settings: &mut PlayerSettings) {
     if p.creature.take().is_some() && settings.weapon == Weapon::Empty {
         settings.weapon = p.stowed;
     }
     p.species = None;
+    if player.puppet && player.driven != player.frame {
+        let look = player.look_rotation() * Vec3::NEG_Z;
+        player.yaw = player.frame.yaw(look);
+        player.pitch = player.frame.rise(look).clamp(-1.0, 1.0).asin().clamp(-1.55, 1.55);
+    }
     player.puppet = false;
 }
 
@@ -121,9 +127,9 @@ fn take(
                     p.stowed = settings.weapon;
                     settings.weapon = Weapon::Empty;
                     player.puppet = true;
-                    // Facing the way it does.
+                    // Facing the way it does (in its frame).
                     if let Ok((_, c)) = creatures.get(e) {
-                        player.yaw = c.brain.body.yaw;
+                        (player.yaw, player.driven) = (c.brain.body.yaw, c.brain.body.frame);
                     }
                     sfx.play(Sound::GravityGrab);
                 }
@@ -135,6 +141,11 @@ fn take(
     // Took up a weapon: that's for the player's own hands.
     if settings.weapon != Weapon::Empty {
         settings.weapon = Weapon::Empty;
+    }
+    // (The view's yaw and pitch are in the creature's frame, which turns
+    // as it goes.)
+    if let Ok((_, c)) = creatures.get(e) {
+        player.driven = c.brain.body.frame;
     }
     let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
     let axis = |plus: &[KeyCode], minus: &[KeyCode]| pressed(plus) as u8 as f32 - pressed(minus) as u8 as f32;
@@ -178,9 +189,11 @@ fn follow(
     let b = &c.brain;
     let size = b.species.size();
     // (Off what a centipede's on, whichever way up that is: under a
-    // ceiling, below it.)
-    let up = if b.species == Species::Centipede { b.up } else { Vec3::Y };
+    // ceiling, below it; anything else, its own up.)
+    let up = if b.species == Species::Centipede { b.up } else { b.body.up() };
     let pivot = b.eye() + up * (0.3 + size * 0.15);
+    // (Its frame as it is now it's moved.)
+    player.driven = b.body.frame;
     let look = player.look_rotation();
     let room = player::boom(&mut world, pivot, look, 2.5 + size * 1.2);
     let ease = 1.0 - (-6.0 * time.delta_secs()).exp();

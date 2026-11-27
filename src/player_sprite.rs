@@ -2,7 +2,8 @@
 //! sprites too (3D models off): from behind, in front or from the side,
 //! whichever way the body faces the camera (turned about when it faces
 //! left), stepping as it walks, arms up off the ground, red for a moment
-//! when hurt. In a vehicle the 3D body stays, sitting in its seat.
+//! when hurt. In a vehicle the 3D body stays, sitting in its seat. It stands
+//! along the body's own up ([`Player::frame`]).
 
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
@@ -90,9 +91,11 @@ fn show(
         tf.scale = Vec3::splat(1e-4);
         return;
     }
-    let (yaw, _, _) = camera.rotation.to_euler(EulerRot::YXZ);
+    // (Which way the camera looks about the body's own up.)
+    let f = player.frame;
+    let yaw = if f.level() { camera.rotation.to_euler(EulerRot::YXZ).0 } else { f.yaw(camera.rotation * Vec3::NEG_Z) };
     let (view, flip) = view(player.heading, yaw);
-    let speed = Vec2::new(player.vel.x, player.vel.z).length();
+    let speed = player.ground_speed();
     if game.playing() {
         sprite.walked += speed * time.delta_secs();
     }
@@ -107,10 +110,11 @@ fn show(
     if material.0 != *look {
         material.0 = look.clone();
     }
-    // Standing on its feet where the body's middle is (the eye, flying).
-    let middle = if player.mode == MoveMode::Walk { player.pos } else { player.pos - Vec3::Y * EYE };
-    tf.translation = middle + Vec3::Y * 0.03;
-    tf.rotation = Quat::from_rotation_y(yaw);
+    // Standing on its feet where the body's middle is (the eye, flying),
+    // along its own up, turned to the camera about that.
+    let middle = if player.mode == MoveMode::Walk { player.pos } else { player.pos - player.up() * EYE };
+    tf.translation = middle + player.up() * 0.03;
+    tf.rotation = f.turned(yaw);
     tf.scale = Vec3::new(if flip { -1.0 } else { 1.0 }, 1.0, 1.0);
 }
 
