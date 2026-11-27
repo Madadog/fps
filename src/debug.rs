@@ -55,7 +55,10 @@
 //!   default), holdlook (1: flying where down turns, the view keeps
 //!   looking the same way, only rolling; 2: on foot too; off by
 //!   default), shoulder (behind|right|left: where the third-person
-//!   camera's kept; aiming is hold=Middle@FROM-TO), seats
+//!   camera's kept; aiming is hold=Middle@FROM-TO), the ball and chain
+//!   cannon (weapon=chain): ballsize (m across), chainlength (m), retract
+//!   (m/s: how fast right click winds it in), retractway (one: only the
+//!   player's drawn in; both: the ball too), seats
 //!   (nearest: E gets into the nearest free seat; aimed, the default: the
 //!   driver's, or the one the crosshair's on), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
@@ -209,7 +212,7 @@
 //!   at that frame, e.g. face=a1@100,0,2,40@160), track (TARGET@FROM-TO,...:
 //!   kept turned to it over those frames), walk (seconds of holding W), press (KEY@FRAME,...
 //!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/J/O/Y/Space/Esc/F5, 0-9, -, =
-//!   and Backspace; R reloads, F5 makes a new world), hold (KEY@FROM-TO,... holds
+//!   Backspace and Backslash; R reloads, F5 makes a new world), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -228,7 +231,9 @@
 //!   it, how far any on it is turned from the way up there) spawned
 //!   driving seat sway speed gear
 //!   revs up near wear burning lamps lid props joins edits note error frozen
-//!   free glider rope menus physics slowest; a picture's files always; else
+//!   free glider rope chain (the ball and chain cannon's: in, or how much
+//!   chain's out, taut or winding, the ball's place and how far it is)
+//!   menus physics slowest; a picture's files always; else
 //!   all; edits is what's been changed of the world: pieces up, squares of
 //!   it drawn on their own, plots of the simulation's world waiting to be
 //!   made again, strokes kept to take back; and how many plots that world
@@ -968,6 +973,22 @@ fn apply_preset(
     if let Some(n) = shot.num("holdlook") {
         (player_settings.hold_look, player_settings.hold_look_on_foot) = (n != 0.0, n >= 2.0);
     }
+    // The ball and chain cannon.
+    if let Some(n) = shot.num("ballsize") {
+        player_settings.chain_ball = n;
+    }
+    if let Some(n) = shot.num("chainlength") {
+        player_settings.chain_length = n;
+    }
+    if let Some(n) = shot.num("retract") {
+        player_settings.chain_reel = n;
+    }
+    match shot.get("retractway") {
+        Some("one") => player_settings.chain_both_ways = false,
+        Some("both") => player_settings.chain_both_ways = true,
+        Some(v) => warn!("retractway={v}: not one or both"),
+        None => {}
+    }
     if let Some(v) = shot.get("shoulder") {
         match crate::player::Shoulder::named(v) {
             Some(shoulder) => player_settings.shoulder = shoulder,
@@ -1442,6 +1463,7 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "-" => KeyCode::Minus,
         "=" => KeyCode::Equal,
         "Backspace" => KeyCode::Backspace,
+        "Backslash" => KeyCode::Backslash,
         "Y" => KeyCode::KeyY,
         "F5" => KeyCode::F5,
         _ => return None,
@@ -1652,7 +1674,7 @@ fn shoot(
     current: Option<Res<CurrentWorld>>,
     diagnostics: Res<DiagnosticsStore>,
     (combat, mut arsenal, grip): (Res<Combat>, ResMut<Arsenal>, Res<Grip>),
-    (quiver, energy, readout): (Res<Quiver>, Res<PlayerEnergy>, Res<PhysicsReadout>),
+    (quiver, energy, readout, chain): (Res<Quiver>, Res<PlayerEnergy>, Res<PhysicsReadout>, Res<crate::chain::Chain>),
     settings: Res<PlayerSettings>,
     creature_assets: Option<Res<CreatureAssets>>,
     (cube_assets, vehicle_assets, world_assets): Makings,
@@ -1961,6 +1983,7 @@ fn shoot(
             ("free", format!("free {:.2?}", player.free.map(|f| f.pos))),
             ("glider", format!("glider {:.2?}", player.glider.map(|g| (g.airspeed, g.bank, g.attack)))),
             ("rope", format!("rope {:.2?}", player.rope.map(|r| (r.length, r.taut)))),
+            ("chain", format!("chain {}", chain.shown())),
             ("menus", format!("menus {menus:.1?}")),
             ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}; the field's pull, last frame {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands, props.physics.pulling)),
             ("slowest", format!("slowest {:.2}", readout.slowest)),

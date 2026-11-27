@@ -810,11 +810,11 @@ const OSWALD: f32 = 0.8;
 const ROLL_RATE: f32 = 1.4;
 const PITCH_RATE: f32 = 1.5;
 
-/// The grappling hook's rope: where it's hooked (kept where whatever it's
-/// in goes by [`crate::tools`]), how long it is and how fast it's being
-/// reeled in (m/s); whether it's pulling just now, and how much it has
-/// changed the body's velocity since [`crate::tools`] last looked (for what
-/// it's hooked to to feel too).
+/// The grappling hook's rope (or the ball and chain cannon's chain): where
+/// it's hooked (kept where whatever it's in goes by [`crate::tools`]), how
+/// long it is and how fast it's being reeled in (m/s); whether it's pulling
+/// just now, and how much it has changed the body's velocity since
+/// [`crate::tools`] last looked (for what it's hooked to to feel too).
 #[derive(Clone, Copy, Debug)]
 pub struct Rope {
     pub anchor: Vec3,
@@ -824,33 +824,67 @@ pub struct Rope {
     pub pull: Vec3,
     /// It's reeled in no shorter than this (m).
     pub shortest: f32,
+    /// How the anchor's going (m/s): the rope's held to what's going away
+    /// from the body, or towards it, as against how the body's going.
+    pub going: Vec3,
+    /// How much of each pull the body takes: all of it (1), what it's
+    /// hooked to holding fast; less, and the other end's drawn in by the
+    /// rest, as heavy as each is against the other ([`crate::chain`]).
+    pub share: f32,
+    /// The fastest it draws the body along, as against the anchor (m/s;
+    /// no faster than it was going already): pulled sideways against a
+    /// wall, what's held back doesn't turn into ever more speed up it.
+    pub most: f32,
 }
 
 /// A rope's shortest unless the settings say otherwise (m).
 pub const SHORTEST: f32 = 1.2;
+/// How much of a rope's stretch beyond its length it takes up in each step
+/// (so it pulls at so much a second for each metre of it, each second of a
+/// step).
+pub const TAKE_UP: f32 = 0.35;
 
 impl Rope {
+    /// A rope to `anchor`, held fast there, `length` long, reeled in at
+    /// `reel` (m/s) no shorter than `shortest`.
+    pub fn new(anchor: Vec3, length: f32, reel: f32, shortest: f32) -> Rope {
+        Rope { anchor, length, reel, taut: false, pull: Vec3::ZERO, shortest, going: Vec3::ZERO, share: 1.0, most: f32::INFINITY }
+    }
+
     /// The body at `pos`, going at `vel`, for a step of `dt`: the rope
     /// reeled in, and the body held to its length: going on out beyond it
     /// is stopped, and beyond it, it's drawn back in (so, hanging on one,
-    /// it swings). Whether it pulled.
+    /// it swings); of each, its share. Whether it pulled.
     pub fn hold(&mut self, pos: Vec3, vel: &mut Vec3, dt: f32) -> bool {
         self.length = (self.length - self.reel * dt).max(self.shortest.min(self.length));
+        let Some((dir, more)) = self.wanted(pos, *vel, dt) else { return false };
+        let mut dv = dir * (more * self.share);
+        let (was, now) = (*vel - self.going, *vel + dv - self.going);
+        let most = self.most.max(was.length());
+        if now.length() > most {
+            dv = now.normalize() * most - was;
+        }
+        *vel += dv;
+        self.pull += dv;
+        true
+    }
+
+    /// Without reeling it in or changing anything: if the rope's taut with
+    /// the body at `pos` going at `vel`, which way it pulls (towards the
+    /// anchor), and how much faster the two must close along it for this
+    /// step of `dt`, between them (none if they already are). (Pulling,
+    /// it's taut, though they may close fast enough.)
+    pub fn wanted(&mut self, pos: Vec3, vel: Vec3, dt: f32) -> Option<(Vec3, f32)> {
         let d = self.anchor - pos;
         let dist = d.length();
         self.taut = dist > self.length && dist > 1e-3;
         if !self.taut {
-            return false;
+            return None;
         }
         let dir = d / dist;
-        let want = ((dist - self.length) * 0.35 / dt.max(1e-4)).min(30.0);
-        let along = vel.dot(dir);
-        if along < want {
-            let dv = dir * (want - along);
-            *vel += dv;
-            self.pull += dv;
-        }
-        true
+        let want = ((dist - self.length) * TAKE_UP / dt.max(1e-4)).min(30.0);
+        let along = (vel - self.going).dot(dir);
+        Some((dir, (want - along).max(0.0)))
     }
 }
 
@@ -2414,7 +2448,7 @@ mod tests {
         p.sling = Some(Sling { flight, s: 3.0, speed: 30.0, accel: 5.0, offset: Vec3::ZERO });
         (p.dash, p.dash_dir, p.riding, p.hover, p.hopping) = (0.2, Vec3::X, true, Some(0.3), true);
         p.glider = Some(Glider::new(0.0));
-        p.rope = Some(Rope { anchor: Vec3::new(20.0, 9.0, 0.0), length: 5.0, reel: 14.0, taut: true, pull: Vec3::ZERO, shortest: SHORTEST });
+        p.rope = Some(Rope { taut: true, ..Rope::new(Vec3::new(20.0, 9.0, 0.0), 5.0, 14.0, SHORTEST) });
         (p.knocked, p.limp) = (false, true);
         p.collapse();
         assert!(p.sling.is_none() && p.rope.is_none() && p.glider.is_none() && p.dash == 0.0 && !p.riding && p.hover.is_none());

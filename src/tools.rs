@@ -425,14 +425,7 @@ fn grapple(
             match bite {
                 Some((point, bite)) => {
                     tools.line = Line::In { at: point, bite };
-                    let rope = |from: Vec3| Rope {
-                        anchor: point,
-                        length: from.distance(point),
-                        reel: settings.reel_speed,
-                        taut: false,
-                        pull: Vec3::ZERO,
-                        shortest: settings.grapple_min,
-                    };
+                    let rope = |from: Vec3| Rope::new(point, from.distance(point), settings.reel_speed, settings.grapple_min);
                     match tools.towed.and_then(|e| rides.get(e).ok()) {
                         Some(ride) => tools.towing = Some(rope(tow_point(&ride.v))),
                         None => player.rope = Some(rope(player.pos)),
@@ -897,7 +890,7 @@ mod tests {
         // Hanging 5 m under a hook, going sideways: it swings round, never
         // further out than the rope.
         let anchor = Vec3::new(0.0, 10.0, 0.0);
-        let mut rope = Rope { anchor, length: 5.0, reel: 0.0, taut: false, pull: Vec3::ZERO, shortest: crate::player::SHORTEST };
+        let mut rope = Rope::new(anchor, 5.0, 0.0, crate::player::SHORTEST);
         let (mut pos, mut vel, dt) = (Vec3::new(0.0, 5.0, 0.0), Vec3::new(6.0, 0.0, 0.0), 1.0 / 60.0);
         let mut highest = pos.y;
         for _ in 0..120 {

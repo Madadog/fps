@@ -1755,7 +1755,7 @@ impl Brain {
     /// Carrying something to shoot or throw (not a sword or a hammer,
     /// swung up close as fists are).
     pub fn shoots(&self) -> bool {
-        !matches!(self.weapon, Weapon::Empty | Weapon::Sword | Weapon::Hammer | Weapon::Gravity)
+        !matches!(self.weapon, Weapon::Empty | Weapon::Sword | Weapon::Hammer | Weapon::Gravity | Weapon::Chain)
     }
 
     /// How far its bow's drawn (0 to 1): as it brings it to bear, the
@@ -2985,7 +2985,7 @@ impl Brain {
             Weapon::Rocket => ROCKET.3,
             Weapon::Grenade => GRENADE.3,
             Weapon::Bow => BOW.3,
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => 0.0,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain => 0.0,
         };
         let shooting = hunting && self.sees && to.length() < range;
         // Ghosts keep their distance from what they're after while they see it.
@@ -4152,7 +4152,7 @@ impl Brain {
                 let vel = wobble(vel / BOW.2, SPREAD, rng) * BOW.2;
                 (Attack::Arrow { from, vel, damage: BOW.0 * strength }, BOW.1)
             }
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => return None,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain => return None,
         };
         self.cooldown = period * rand(rng, 0.85, 1.15);
         self.since_attack = 0.0;

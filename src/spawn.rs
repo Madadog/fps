@@ -308,6 +308,7 @@ impl Spawnable {
         Spawnable::Loot(Loot::EVERY[15]),
         Spawnable::Loot(Loot::EVERY[16]),
         Spawnable::Loot(Loot::EVERY[17]),
+        Spawnable::Loot(Loot::EVERY[18]),
         Spawnable::Loot(Loot::EVERY[0]),
         Spawnable::Loot(Loot::EVERY[1]),
         Spawnable::Loot(Loot::EVERY[2]),

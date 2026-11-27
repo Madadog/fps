@@ -59,7 +59,7 @@ impl Loot {
     ];
 
     /// All of them: the boxes, then the weapons.
-    pub const EVERY: [Loot; 18] = [
+    pub const EVERY: [Loot; 19] = [
         Loot::Ammo(Ammo::Bullets),
         Loot::Ammo(Ammo::Shells),
         Loot::Ammo(Ammo::Cells),
@@ -78,6 +78,7 @@ impl Loot {
         Loot::Weapon(Weapon::Sword),
         Loot::Weapon(Weapon::Bow),
         Loot::Weapon(Weapon::Hammer),
+        Loot::Weapon(Weapon::Chain),
     ];
 
     /// Where it is in [`Loot::EVERY`].
@@ -107,6 +108,7 @@ impl Loot {
                 Weapon::Sword => "sword",
                 Weapon::Bow => "bow",
                 Weapon::Hammer => "hammer",
+                Weapon::Chain => "chain_cannon",
             },
         }
     }
@@ -513,7 +515,7 @@ mod tests {
         assert!(Loot::Weapon(Weapon::Shotgun).take(&mut arsenal, &mut combat, &mut s, false).is_some());
         assert_eq!(arsenal.ammo[Ammo::Shells as usize], shells + Ammo::Shells.amounts().2);
         assert_eq!(s.carried.last(), Some(&Weapon::Shotgun));
-        // Twelve at most: every weapon there is.
+        // Thirteen at most: every weapon there is.
         assert_eq!(crate::CARRY, Weapon::ALL.len() - 1);
     }
 

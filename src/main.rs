@@ -9,6 +9,7 @@
 //! game's built, for the game to read rather than make (`crates/presets`).
 
 mod bow;
+mod chain;
 mod combat;
 mod debug;
 mod edit;
@@ -105,7 +106,7 @@ fn main() {
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
         .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin, ragdoll::RagdollPlugin))
-        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin))
+        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -373,6 +374,16 @@ pub struct PlayerSettings {
     pub bow_speed: f32,
     pub bow_damage: f32,
     pub bow_draw: f32,
+    /// The ball and chain cannon ([`chain`]): how big its ball is (m
+    /// across: it's iron, so as heavy as that makes it), how long its chain
+    /// is (m), how fast right click winds it in (m/s), and whether winding
+    /// draws in both ends, the ball as well as the player, as heavy as each
+    /// is against the other (else only the player's drawn in, the ball
+    /// held where it is).
+    pub chain_ball: f32,
+    pub chain_length: f32,
+    pub chain_reel: f32,
+    pub chain_both_ways: bool,
     /// Ammunition never runs out (clips still empty and reload); and how
     /// many boxes of it (and of health) lie about a new world.
     pub unlimited_ammo: bool,
@@ -590,6 +601,10 @@ impl Default for PlayerSettings {
             bow_speed: 60.0,
             bow_damage: 90.0,
             bow_draw: 0.7,
+            chain_ball: 0.2,
+            chain_length: 20.0,
+            chain_reel: 12.0,
+            chain_both_ways: false,
             unlimited_ammo: false,
             reloading: true,
             pickups: 14,
@@ -669,7 +684,7 @@ impl Default for PlayerSettings {
 }
 
 /// How many weapons can be carried at once (besides empty hands).
-pub const CARRY: usize = 12;
+pub const CARRY: usize = 13;
 
 impl PlayerSettings {
     /// The player has `weapon` (empty hands always).

@@ -105,6 +105,12 @@ impl PropAssets {
     pub(crate) fn look(&self, stuff: Stuff, frozen: bool) -> Handle<PropMaterial> {
         self.looks[stuff as usize][frozen as usize].clone()
     }
+
+    /// Looks of nothing, for tests that make props.
+    #[cfg(test)]
+    pub(crate) fn blank() -> PropAssets {
+        PropAssets { looks: Stuff::ALL.iter().map(|_| [Handle::default(), Handle::default()]).collect(), inner: vec![Handle::default(); Stuff::ALL.len()] }
+    }
 }
 
 /// A joint made with the spawn menu's tool: what it is, and what it holds,
@@ -272,7 +278,7 @@ impl Props {
 
     /// The mesh for `shape` made of `stuff` (made once for each size and
     /// stuff: see [`crate::prop_looks`]).
-    fn mesh(&mut self, meshes: &mut Assets<Mesh>, shape: Shape, stuff: Stuff) -> Handle<Mesh> {
+    pub(crate) fn mesh(&mut self, meshes: &mut Assets<Mesh>, shape: Shape, stuff: Stuff) -> Handle<Mesh> {
         self.meshes.entry((key(shape), stuff)).or_insert_with(|| meshes.add(prop_looks::mesh(shape, stuff))).clone()
     }
 
@@ -476,6 +482,25 @@ pub fn spawn(
 ) -> Entity {
     let piece = Piece { shape, stuff, pos, rot, asleep: false };
     make(commands, assets, meshes, props, &piece).0
+}
+
+/// A prop as [`spawn`] makes one, set going at `vel` (fired: see
+/// [`crate::chain`]).
+#[allow(clippy::too_many_arguments)]
+pub fn launch(
+    commands: &mut Commands,
+    assets: &PropAssets,
+    meshes: &mut Assets<Mesh>,
+    props: &mut Props,
+    shape: Shape,
+    stuff: Stuff,
+    (pos, rot): (Vec3, Quat),
+    vel: Vec3,
+) -> Entity {
+    let piece = Piece { shape, stuff, pos, rot, asleep: false };
+    let (entity, body) = make(commands, assets, meshes, props, &piece);
+    props.set_going(body, vel);
+    entity
 }
 
 /// A prop as `piece` says (standing still and put to sleep once settled,

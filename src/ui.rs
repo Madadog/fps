@@ -39,7 +39,7 @@ pub fn ui(
     current: Option<Res<CurrentWorld>>,
     mut player: ResMut<Player>,
     tracker: Res<CellTracker>,
-    (combat, arsenal, grip): (Res<Combat>, Res<Arsenal>, Res<Grip>),
+    (combat, arsenal, grip, chain): (Res<Combat>, Res<Arsenal>, Res<Grip>, Res<crate::chain::Chain>),
     energy: Res<PlayerEnergy>,
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
@@ -62,7 +62,7 @@ pub fn ui(
     // guns of its own, the player's weapons are put away.)
     if current.is_some() && possession.creature.is_none() && player.free.is_none() && !player.seat.is_some_and(|s| s.armed) {
         let balls = (energy.reserve.balls, energy.reserve.out);
-        weapon_bar(ctx, &player_settings, &combat, &arsenal, balls);
+        weapon_bar(ctx, &player_settings, &combat, &arsenal, balls, &chain);
     }
     if game.playing() && player_settings.weapon == Weapon::Gravity && driving.kind.is_none() {
         gravity_hud(ctx, grip.holding());
@@ -365,10 +365,21 @@ fn hands_hud(ctx: &egui::Context, hands: &Hands) {
 /// What's in hand, bottom right, with the key for each and how many rounds
 /// are left for those that use them: bright for a moment after a change,
 /// then faint. Energy balls in hand, how many are going round (and how many
-/// are out). Above it, for a moment, what was just picked up or has run out.
-fn weapon_bar(ctx: &egui::Context, settings: &crate::PlayerSettings, combat: &Combat, arsenal: &Arsenal, (balls, out): (u32, u32)) {
+/// are out); the ball and chain cannon's ball, out, how much chain's out
+/// (and whether it's being wound in). Above it, for a moment, what was just
+/// picked up or has run out.
+fn weapon_bar(
+    ctx: &egui::Context,
+    settings: &crate::PlayerSettings,
+    combat: &Combat,
+    arsenal: &Arsenal,
+    (balls, out): (u32, u32),
+    chain: &crate::chain::Chain,
+) {
     let weapon = settings.weapon;
+    // (Bright while the ball's out on its chain.)
     let fade = 1.0 - 0.6 * ((combat.since_switch.min(combat.since_shot) - 1.5) / 0.6).clamp(0.0, 1.0);
+    let fade = if chain.out() && weapon == Weapon::Chain { 1.0 } else { fade };
     let gold = egui::Color32::from_rgb(255, 215, 119);
     egui::Area::new(egui::Id::new("weapons"))
         .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0])
@@ -391,6 +402,9 @@ fn weapon_bar(ctx: &egui::Context, settings: &crate::PlayerSettings, combat: &Co
                         let name = match (w, left, loaded) {
                             (Weapon::Energy, _, _) if w == weapon && out > 0 => format!("{key} {}  {balls} (+{out} out)", w.short()),
                             (Weapon::Energy, _, _) if w == weapon => format!("{key} {}  {balls}", w.short()),
+                            (Weapon::Chain, _, _) if w == weapon && chain.out() => {
+                                format!("{key} {} out {:.0} m{}", w.short(), chain.out, if chain.winding { " winding" } else { "" })
+                            }
                             (_, _, Some(clip)) => format!("{key} {} {clip}/{reserve}{reloading}", w.short()),
                             (_, Some(left), None) => format!("{key} {} {left}", w.short()),
                             _ => format!("{key} {}", w.short()),
@@ -744,7 +758,7 @@ pub fn over_a_window(ctx: &egui::Context) -> bool {
 /// options are at least.
 pub const SPAWN_MENU: &str = "spawn menu";
 const SPAWN_WIDTH: f32 = 520.0;
-const SPAWN_ROWS: usize = 3;
+const SPAWN_ROWS: usize = 4;
 const TILE: f32 = 70.0;
 const PICTURE: f32 = 48.0;
 const SPAWN_OPTIONS: f32 = 150.0;
@@ -821,7 +835,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                     row(ui, "Carrying", |ui| {
                         let shown = if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() };
                         egui::ComboBox::from_id_salt("carrying").selected_text(shown).show_ui(ui, |ui| {
-                            for w in Weapon::ALL.into_iter().filter(|w| *w != Weapon::Gravity) {
+                            for w in Weapon::ALL.into_iter().filter(|w| !matches!(w, Weapon::Gravity | Weapon::Chain)) {
                                 ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
                             }
                         });
@@ -1078,14 +1092,14 @@ const CONTROLS: &[(&str, &[(&str, &str)])] = &[
         "Weapons",
         &[
             ("1", "empty hands"),
-            ("2-9, 0, -, =, Backspace, scroll", "weapons carried"),
+            ("2-9, 0, -, =, Backspace, \\, scroll", "weapons carried"),
             ("R", "reload"),
             ("Y", "drop the one in hand"),
             ("left click", "shoot / throw / swing / draw"),
             ("middle click", "aim (hold)"),
         ],
     ),
-    ("", &[("right click", "ride the javelin, call back energy balls, pick up with the gravity gun; otherwise spawn again (hold it), or use the tool")]),
+    ("", &[("right click", "ride the javelin, call back energy balls, pick up with the gravity gun, wind in the ball's chain; otherwise spawn again (hold it), or use the tool")]),
     (
         "Things",
         &[("Q", "spawn menu"), ("Z", "undo spawn / joint / change to the world"), ("E", "pick up / put down, get in / out of a vehicle, open its bonnet or boot"), ("P", "drive a creature")],
@@ -1591,10 +1605,11 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         }
     });
     ui.label(
-        egui::RichText::new(
+        egui::RichText::new(format!(
             "(the scroll wheel and the number keys change it, among those carried, in the order they were picked up; \
-             walking over one spawned from the menu picks it up, at most 12; Y drops the one in hand)",
-        )
+             walking over one spawned from the menu picks it up, at most {}; Y drops the one in hand)",
+            crate::CARRY
+        ))
             .small()
             .weak(),
     );
@@ -1736,6 +1751,25 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
                 ui.checkbox(&mut p.gravity_unlimited_strength, "Unlimited");
             });
         });
+        ui.label(egui::RichText::new("Ball and chain cannon").strong());
+        ui.end_row();
+        row(ui, "Ball size", |ui| {
+            let heft = crate::chain::heft(p.chain_ball);
+            let (least, most) = crate::chain::SIZES;
+            ui.add(egui::Slider::new(&mut p.chain_ball, least..=most).suffix(" m").text(format!("across: iron, {heft:.0} kg")).logarithmic(true));
+        });
+        row(ui, "Chain length", |ui| {
+            ui.add(egui::Slider::new(&mut p.chain_length, 2.0..=100.0).suffix(" m").logarithmic(true));
+        });
+        row(ui, "Retraction speed", |ui| {
+            ui.add(egui::Slider::new(&mut p.chain_reel, 1.0..=60.0).suffix(" m/s").text("right click winds it in").logarithmic(true));
+        });
+        row(ui, "Retraction", |ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut p.chain_both_ways, false, "One way").on_hover_text("Only you're drawn in; the chain doesn't pull the ball");
+                ui.radio_value(&mut p.chain_both_ways, true, "Both ways").on_hover_text("You and the ball are drawn together, as heavy as each is");
+            });
+        });
     });
     ui.label(
         egui::RichText::new(
@@ -1750,7 +1784,12 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
              blast's throw; it hurts by the share above. The gravity gun picks up crates (right click), \
              throws them (left) and freezes them in mid-air (X): its keys show while it's in hand. Heavier \
              than its strength, they go slower; held things go up to six tenths of its reach away (the \
-             wheel). Unlimited strength never lets go of what it holds.",
+             wheel). Unlimited strength never lets go of what it holds.\n\
+             The ball and chain cannon fires its ball out on the chain, which brings it up short at its \
+             length, each end tugged by the other as heavy as it is; walk away and you drag the ball. Hold \
+             right click to wind the chain in: you're drawn to the ball (and, both ways, it to you), over \
+             what's in the way, and it's caught back in the cannon once it's in reach. Putting the cannon \
+             away brings the ball back at once.",
         )
         .small()
         .weak(),

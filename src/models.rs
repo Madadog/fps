@@ -1228,7 +1228,7 @@ fn joints_of(species: Species) -> &'static Joints {
 /// The weapons held in a fist and pointed, in the order of
 /// [`ModelAssets::arms`]: each is a frame, a part that moves as it fires and
 /// something that glows.
-pub const ARMS: [Weapon; 10] = [
+pub const ARMS: [Weapon; 11] = [
     Weapon::Gun,
     Weapon::Shotgun,
     Weapon::Smg,
@@ -1239,6 +1239,7 @@ pub const ARMS: [Weapon; 10] = [
     Weapon::Sword,
     Weapon::Bow,
     Weapon::Hammer,
+    Weapon::Chain,
 ];
 
 /// Where `weapon` is in [`ARMS`], if it's one of them.
@@ -1248,8 +1249,8 @@ fn arm(weapon: Weapon) -> Option<usize> {
 
 /// The end of each one's barrel, in its own frame (the grip at the origin,
 /// the barrel along -z), in the order of [`ARMS`]: the sword's point, the
-/// arrow's on the bow, the hammer's head.
-const MUZZLES: [Vec3; 10] = [
+/// arrow's on the bow, the hammer's head, the ball and chain cannon's mouth.
+const MUZZLES: [Vec3; 11] = [
     Vec3::new(0.0, 0.032, -0.185),
     Vec3::new(0.0, 0.024, -0.375),
     Vec3::new(0.0, 0.014, -0.215),
@@ -1260,7 +1261,25 @@ const MUZZLES: [Vec3; 10] = [
     Vec3::new(0.0, 0.0, -0.7),
     Vec3::new(0.0, 0.0, BOW_STRING - ARROW_LONG),
     Vec3::new(0.0, 0.0, -0.58),
+    Vec3::new(0.0, CHAIN_BALL.y, -0.275),
 ];
+
+/// The ball in the ball and chain cannon's mouth: its middle, in the
+/// cannon's own frame, and its radius there (as it's drawn at the
+/// default size).
+const CHAIN_BALL: Vec3 = Vec3::new(0.0, 0.032, -0.26);
+const CHAIN_BORE: f32 = 0.037;
+
+/// The ball in the ball and chain cannon's mouth (its moving part), as big
+/// as `across` (m) has it within what the mouth takes; none while it's
+/// `out`.
+fn loaded_ball(out: bool, across: f32) -> Transform {
+    if out {
+        return Transform::from_scale(Vec3::splat(1e-4));
+    }
+    let k = (across / 0.2).clamp(0.75, 1.12);
+    Transform::from_translation(CHAIN_BALL).with_scale(Vec3::splat(k)).mul_transform(Transform::from_translation(-CHAIN_BALL))
+}
 
 /// The bow, in its own frame: how high its tips are above and below the
 /// grip, how far back towards the archer (+z) they and the string are, and
@@ -1282,6 +1301,7 @@ fn first_person_size(weapon: Weapon) -> f32 {
     match weapon {
         Weapon::Shotgun | Weapon::Rail | Weapon::Rocket => 0.72,
         Weapon::Smg | Weapon::Grenade | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => 0.85,
+        Weapon::Chain => 0.62,
         Weapon::Bow => 1.0,
         _ => 1.0,
     }
@@ -1444,6 +1464,30 @@ fn arm_meshes(weapon: Weapon) -> [Mesh; 3] {
                     light,
                 );
             }
+        }
+        Weapon::Chain => {
+            // A short, fat iron barrel, banded, its mouth flared, on a
+            // wooden grip; at its left a drum of chain with a crank; the
+            // ball in its mouth (what moves: gone while it's out); a bead
+            // to aim by.
+            let (iron, band, y) = (srgb(128, 130, 136), srgb(98, 100, 106), CHAIN_BALL.y);
+            frame.tube(at(y, 0.02), at(y, -0.245), (0.042, 0.04), 10, iron);
+            frame.tube(at(y, -0.24), at(y, -0.275), (0.046, 0.05), 10, band);
+            frame.ball(at(y, 0.02), Vec3::new(0.042, 0.042, 0.028), 1, band);
+            for z in [-0.07, -0.16] {
+                frame.tube(at(y, z + 0.01), at(y, z - 0.01), (0.046, 0.046), 10, band);
+            }
+            grip(&mut frame, wood);
+            let drum = Vec3::new(-0.07, 0.0, -0.11);
+            frame.tube(drum + Vec3::X * 0.022, drum - Vec3::X * 0.022, (0.027, 0.027), 10, dark);
+            for x in [0.023, -0.023] {
+                frame.tube(drum + Vec3::X * (x + 0.003), drum + Vec3::X * (x - 0.003), (0.038, 0.038), 10, band);
+            }
+            frame.cuboid(drum + Vec3::new(0.03, 0.01, 0.0), Vec3::new(0.007, 0.009, 0.026), Quat::IDENTITY, band);
+            frame.cuboid(drum + Vec3::new(-0.029, -0.012, 0.0), Vec3::new(0.004, 0.017, 0.005), Quat::IDENTITY, dark);
+            frame.tube(drum + Vec3::new(-0.029, -0.028, 0.0), drum + Vec3::new(-0.052, -0.028, 0.0), (0.006, 0.006), 6, wood);
+            moving.ball(CHAIN_BALL, Vec3::splat(CHAIN_BORE), 1, iron);
+            glow.cuboid(at(y + 0.048, -0.23), Vec3::new(0.004, 0.005, 0.006), Quat::IDENTITY, Color::WHITE);
         }
         Weapon::Bow => {
             // Its limbs curving back from the grip to the tips; the string
@@ -2159,7 +2203,8 @@ pub(crate) fn still_model(commands: &mut Commands, assets: &ModelAssets, species
 
 /// A weapon to hold as a child of `parent`: a gun or a launcher (its grip
 /// at the origin, the barrel along -z) or a javelin (likewise).
-/// And for a bow, its string and its arrow (to draw them back), as at rest.
+/// And for a bow, its string and its arrow (to draw them back), as at rest;
+/// for the ball and chain cannon, the ball in its mouth and its bead.
 fn weapon_model(commands: &mut Commands, assets: &ModelAssets, weapon: Weapon, parent: Entity) -> (Entity, Option<(Entity, Entity)>) {
     let root = commands.spawn((Transform::default(), Visibility::Inherited, ChildOf(parent))).id();
     let parts: Vec<(&Handle<Mesh>, &Handle<StandardMaterial>)> = match (weapon, arm(weapon)) {
@@ -2183,7 +2228,7 @@ fn weapon_model(commands: &mut Commands, assets: &ModelAssets, weapon: Weapon, p
             commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), tf, ChildOf(root))).id()
         })
         .collect();
-    (root, (weapon == Weapon::Bow).then(|| (spawned[1], spawned[2])))
+    (root, matches!(weapon, Weapon::Bow | Weapon::Chain).then(|| (spawned[1], spawned[2])))
 }
 
 /// A centipede's segment (the head, if `head`) as a child of `parent`.
@@ -2252,7 +2297,7 @@ pub(crate) fn rig_new_creatures(
             let (model, bow) = match hand.filter(|_| walker) {
                 Some(hand) => {
                     let (model, bow) = weapon_model(&mut commands, &assets, b.weapon, hand);
-                    (Some(model), bow)
+                    (Some(model), bow.filter(|_| b.weapon == Weapon::Bow))
                 }
                 None => (None, None),
             };
@@ -3752,7 +3797,7 @@ fn animate_gun(
     player: Res<Player>,
     combat: Res<Combat>,
     grip: Res<Grip>,
-    (swing, bow): (Res<Swing>, Res<Bow>),
+    (swing, bow, chain): (Res<Swing>, Res<Bow>, Res<crate::chain::Chain>),
     shared: Option<ResMut<GunFlash>>,
     mut guns: Query<(&mut GunModel, &mut Transform, &mut Visibility)>,
     mut parts: Query<&mut Transform, Without<GunModel>>,
@@ -3935,7 +3980,10 @@ fn animate_gun(
                 *third = arrow;
             }
         } else if let Ok(mut moving) = parts.get_mut(gun.moving) {
-            *moving = pose.moving.unwrap_or_else(|| moving_part(weapon, t, grip.holding()));
+            *moving = match weapon {
+                Weapon::Chain => loaded_ball(chain.out(), settings.chain_ball),
+                _ => pose.moving.unwrap_or_else(|| moving_part(weapon, t, grip.holding())),
+            };
         }
         muzzle = Some((tf.transform_point(muzzle_of(weapon)), GUN_SCALE * fov));
     }
@@ -4337,9 +4385,11 @@ pub(crate) struct Avatar {
     parts: Vec<Entity>,
     /// The weapons it can hold in its fist, in the order of [`ARMS`] (the
     /// one in hand showing; the bow in the left), the bow's string and
-    /// arrow, and the flash and the light at the muzzle.
+    /// arrow, the ball in the ball and chain cannon's mouth, and the flash
+    /// and the light at the muzzle.
     arms: Vec<Entity>,
     bow: Option<(Entity, Entity)>,
+    loaded: Option<Entity>,
     flash: Entity,
     light: Entity,
     /// The javelin in hand (tiny while it isn't).
@@ -5076,13 +5126,17 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         parts.push(commands.spawn((mesh, MeshMaterial3d(material.clone()), Transform::from_translation(*at), ChildOf(parent))).id());
     }
     let forearm = parts[walker::FOREARMS[1]];
-    let mut bow = None;
+    let (mut bow, mut loaded) = (None, None);
     let arms = ARMS
         .iter()
         .map(|&weapon| {
             let (root, strings) = weapon_model(&mut commands, &assets, weapon, parts[walker::FOREARMS[holding_hand(weapon)]]);
             commands.entity(root).insert((weapon_grip(weapon, 0.0), Visibility::Hidden));
-            bow = bow.or(strings);
+            match weapon {
+                Weapon::Bow => bow = strings,
+                Weapon::Chain => loaded = strings.map(|s| s.0),
+                _ => {}
+            }
             root
         })
         .collect();
@@ -5117,6 +5171,7 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
         parts,
         arms,
         bow,
+        loaded,
         flash,
         light,
         spear,
@@ -5165,7 +5220,7 @@ fn animate_avatar(
     mut player: ResMut<Player>,
     combat: Res<Combat>,
     quiver: Res<Quiver>,
-    (energy, grip, swing, bow): (Res<PlayerEnergy>, Res<Grip>, Res<Swing>, Res<Bow>),
+    (energy, grip, swing, bow, chain): (Res<PlayerEnergy>, Res<Grip>, Res<Swing>, Res<Bow>, Res<crate::chain::Chain>),
     (tools, mut left_hand, arsenal, mut onlookers): (Res<crate::tools::Tools>, ResMut<AvatarHand>, Res<crate::combat::Arsenal>, ResMut<Onlookers>),
     mut world: ResMut<CollisionWorld>,
     mut avatars: Query<(Entity, &mut Avatar, &mut Transform, &mut Visibility)>,
@@ -5452,6 +5507,8 @@ fn animate_avatar(
             Weapon::Gravity if grip.holding() => true,
             Weapon::Sword | Weapon::Hammer => swing.swinging(),
             Weapon::Bow => bow.draw > 0.0 || bow.since_loose < 0.4,
+            // Held up at the crosshair while the ball's out on its chain.
+            Weapon::Chain => t < 0.5 || chain.out(),
             _ => t < 0.5,
         };
     let rate = if aiming { 25.0 } else { 5.0 };
@@ -5546,6 +5603,11 @@ fn animate_avatar(
                 *t = tf;
             }
         }
+    }
+    if let Some(ball) = a.loaded
+        && let Ok(mut tf) = parts.get_mut(ball)
+    {
+        *tf = loaded_ball(chain.out(), settings.chain_ball);
     }
     for (&part, pose) in a.parts.iter().zip(local) {
         if let Ok(mut tf) = parts.get_mut(part) {
@@ -5879,6 +5941,7 @@ mod tests {
         w.insert_resource(Grip::default());
         w.insert_resource(Swing::default());
         w.insert_resource(Bow::default());
+        w.insert_resource(crate::chain::Chain::default());
         w.insert_resource(crate::tools::Tools::default());
         w.insert_resource(AvatarHand::default());
         w.insert_resource(Onlookers::default());
@@ -5927,6 +5990,7 @@ mod tests {
         w.insert_resource(Grip::default());
         w.insert_resource(Swing::default());
         w.insert_resource(Bow::default());
+        w.insert_resource(crate::chain::Chain::default());
         w.insert_resource(crate::tools::Tools::default());
         w.insert_resource(AvatarHand::default());
         w.insert_resource(Onlookers::default());
@@ -6432,6 +6496,7 @@ mod tests {
         w.insert_resource(Grip::default());
         w.insert_resource(Swing::default());
         w.insert_resource(Bow::default());
+        w.insert_resource(crate::chain::Chain::default());
         w.insert_resource(crate::tools::Tools::default());
         w.insert_resource(AvatarHand::default());
         w.insert_resource(Onlookers::default());

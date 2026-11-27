@@ -1,11 +1,12 @@
 //! The player's side of the fight: health, weapons, ammunition and dying.
 //!
-//! The scroll wheel or the number keys (and -, = and backspace) pick what's in hand:
+//! The scroll wheel or the number keys (and -, =, backspace and `\`) pick what's in hand:
 //! nothing, the pistol, the javelin ([`crate::javelin`]), energy balls
 //! ([`crate::energy`]), the shotgun, the machine gun, the railgun, rockets
 //! and grenades ([`crate::explosives`]), the gravity gun
 //! ([`crate::gravity`]), the sword ([`crate::sword`]), the bow
-//! ([`crate::bow`]) or the hammer (swung as the sword is), of those the player carries: at first the pistol and
+//! ([`crate::bow`]), the hammer (swung as the sword is) or the ball and
+//! chain cannon ([`crate::chain`]), of those the player carries: at first the pistol and
 //! the gravity gun; the settings add more, and so does walking over one
 //! spawned from the menu ([`crate::pickups`]). The guns are hitscan along
 //! the crosshair, stopped by walls, cubes (which they knock about) and
@@ -18,7 +19,7 @@
 //! setting: [`crate::enemies::Brain::headshot`]), whatever it was.
 //!
 //! All but the javelin, the energy balls, the gravity gun, the sword, the
-//! bow and the hammer use up ammunition ([`Arsenal`]): so much to start with, more in
+//! bow, the hammer and the ball and chain use up ammunition ([`Arsenal`]): so much to start with, more in
 //! the boxes lying about the world and dropped by enemies
 //! ([`crate::pickups`]), unless the settings say it never runs out.
 //!
@@ -87,10 +88,11 @@ pub enum Weapon {
     Sword,
     Bow,
     Hammer,
+    Chain,
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 13] = [
+    pub const ALL: [Weapon; 14] = [
         Weapon::Empty,
         Weapon::Gun,
         Weapon::Javelin,
@@ -104,10 +106,11 @@ impl Weapon {
         Weapon::Sword,
         Weapon::Bow,
         Weapon::Hammer,
+        Weapon::Chain,
     ];
     /// The number keys: the first for empty hands, then one for each
     /// weapon carried, in the order they were picked up.
-    pub const KEYS: [KeyCode; 13] = [
+    pub const KEYS: [KeyCode; 14] = [
         KeyCode::Digit1,
         KeyCode::Digit2,
         KeyCode::Digit3,
@@ -121,10 +124,11 @@ impl Weapon {
         KeyCode::Minus,
         KeyCode::Equal,
         KeyCode::Backspace,
+        KeyCode::Backslash,
     ];
 
     /// What's on each of [`Weapon::KEYS`], for the bar.
-    pub const KEY_NAMES: [&'static str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "←"];
+    pub const KEY_NAMES: [&'static str; 14] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "←", "\\"];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -141,6 +145,7 @@ impl Weapon {
             Weapon::Sword => "Sword",
             Weapon::Bow => "Bow",
             Weapon::Hammer => "Hammer",
+            Weapon::Chain => "Ball and chain cannon",
         }
     }
 
@@ -160,6 +165,7 @@ impl Weapon {
             Weapon::Sword => "Sword",
             Weapon::Bow => "Bow",
             Weapon::Hammer => "Hammer",
+            Weapon::Chain => "Chain",
         }
     }
 
@@ -179,6 +185,7 @@ impl Weapon {
             Weapon::Sword => "Swung from side to side (hold to keep swinging): cuts everyone in reach in front of you; from a vehicle, the faster the harder",
             Weapon::Bow => "Hold to draw, let go to shoot: the further drawn, the faster and harder the arrow",
             Weapon::Hammer => "Swung as the sword is, but knocks whoever it hits ten times as far",
+            Weapon::Chain => "Fires an iron ball on a chain; right click winds the chain in, drawing you to the ball (or, both ways, the two together)",
         }
     }
 
@@ -192,9 +199,10 @@ impl Weapon {
     }
 
     /// Right click does something with it in hand (rides the javelin, calls
-    /// back energy balls, picks things up), rather than spawn.
+    /// back energy balls, picks things up, winds the chain in), rather than
+    /// spawn.
     pub fn uses_right_click(self) -> bool {
-        matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity)
+        matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Chain)
     }
 
     /// Its clip, if it has one (with reloading on): how many rounds it
@@ -221,7 +229,7 @@ impl Weapon {
             Weapon::Rail => Some(Ammo::Cells),
             Weapon::Rocket => Some(Ammo::Rockets),
             Weapon::Grenade => Some(Ammo::Grenades),
-            Weapon::Empty | Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer => None,
+            Weapon::Empty | Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer | Weapon::Chain => None,
         }
     }
 
@@ -232,7 +240,9 @@ impl Weapon {
     pub fn zoom(self, s: &PlayerSettings) -> Option<f32> {
         match self {
             Weapon::Rail => Some(s.scope_zoom),
-            Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rocket | Weapon::Grenade | Weapon::Energy | Weapon::Bow | Weapon::Javelin => Some(s.aim_zoom),
+            Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rocket | Weapon::Grenade | Weapon::Energy | Weapon::Bow | Weapon::Javelin | Weapon::Chain => {
+                Some(s.aim_zoom)
+            }
             Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => None,
         }
     }
@@ -594,6 +604,8 @@ fn frame_names(weapon: Weapon) -> Vec<String> {
         // An arrow on the string, drawn back a third, two thirds and all
         // the way; then let go, the string empty.
         Weapon::Bow => ["idle", "draw_1", "draw_2", "draw_3", "loose"].iter().map(|f| format!("bow_{f}")).collect(),
+        // And one with the ball out (none in its mouth).
+        Weapon::Chain => fire("chain").into_iter().chain(["chain_out".to_string()]).collect(),
     }
 }
 
@@ -623,7 +635,7 @@ impl Plugin for CombatPlugin {
             .add_systems(
             Update,
             (
-                (reset, javelin::reset, energy::reset, sword::reset, bow::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
+                (reset, javelin::reset, energy::reset, sword::reset, bow::reset, crate::chain::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
                 switch_weapon,
                 reload,
                 fire,
@@ -632,6 +644,7 @@ impl Plugin for CombatPlugin {
                 explosives::wield,
                 sword::wield,
                 bow::wield,
+                crate::chain::wield,
                 javelin::fly,
                 energy::fly,
                 explosives::fly,
@@ -883,6 +896,7 @@ fn sprite_muzzle(weapon: Weapon) -> Vec2 {
         Weapon::Rocket => Vec2::new(15.2, 9.2),
         Weapon::Grenade => Vec2::new(18.3, 13.5),
         Weapon::Gravity => Vec2::new(19.2, 15.6),
+        Weapon::Chain => Vec2::new(11.0, 6.5),
         _ => Vec2::new(25.0, 15.0),
     }
 }
@@ -1188,6 +1202,7 @@ pub fn recoil(weapon: Weapon) -> (f32, f32) {
         Weapon::Rocket => (2.2, 4.0),
         Weapon::Grenade => (1.8, 3.2),
         Weapon::Gravity => (1.6, 2.0),
+        Weapon::Chain => (2.0, 3.8),
         _ => (1.0, 1.5),
     }
 }
@@ -1207,8 +1222,9 @@ fn fire_frame(weapon: Weapon, t: f32) -> usize {
 }
 
 /// The weapon at the bottom of the screen: the guns' firing frames and
-/// kick, the javelin's throwing and riding, the gravity gun's hold, a bob
-/// while walking, and coming up into view after a change.
+/// kick, the javelin's throwing and riding, the gravity gun's hold, the ball
+/// and chain cannon's mouth empty while its ball's out, a bob while
+/// walking, and coming up into view after a change.
 #[allow(clippy::too_many_arguments)]
 fn show_weapon(
     time: Res<Time>,
@@ -1216,7 +1232,7 @@ fn show_weapon(
     combat: Res<Combat>,
     quiver: Res<Quiver>,
     grip: Res<Grip>,
-    (swing, bow): (Res<Swing>, Res<Bow>),
+    (swing, bow, chain): (Res<Swing>, Res<Bow>, Res<crate::chain::Chain>),
     settings: Res<PlayerSettings>,
     player: Res<Player>,
     assets: Option<Res<WeaponAssets>>,
@@ -1256,6 +1272,8 @@ fn show_weapon(
             let frame = match fire_frame(weapon, t) {
                 // Holding something: its glow flickering.
                 0 if weapon == Weapon::Gravity && grip.holding() => 4 + (held.time * 9.0) as usize % 2,
+                // The ball out: none in its mouth.
+                0 if weapon == Weapon::Chain && chain.out() => 4,
                 frame => frame,
             };
             let shake = if weapon == Weapon::Gravity && grip.holding() { 0.25 + 0.5 * grip.strain() } else { 0.0 };
@@ -1756,10 +1774,15 @@ mod tests {
         assert!(!c.trigger(true, true));
         c.cooldown = 0.0;
         assert!(c.trigger(true, true) && !c.trigger(false, true) && !c.trigger(true, true));
-        // Each gun's frames run their course and come back to rest.
+        // Each gun's frames run their course and come back to rest; each
+        // picture's there.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fps");
         for w in Weapon::ALL {
             assert_eq!((fire_frame(w, 0.0), fire_frame(w, 5.0)), (1, 0), "{w:?}");
             assert!(frame_names(w).is_empty() != w.held(), "{w:?}");
+            for name in frame_names(w) {
+                assert!(dir.join(format!("{name}.png")).is_file(), "no picture {name} of {w:?}");
+            }
         }
     }
 }

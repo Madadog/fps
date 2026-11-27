@@ -539,7 +539,8 @@ pub fn blow(closing: f32, mass: f32) -> f32 {
 }
 
 /// Props going fast hurt whoever they hit, and are slowed by it. (Not the
-/// one in the gravity gun's hold, nor one that's being stood on.)
+/// player by the one in the gravity gun's hold, nor by one that's being
+/// stood on, nor by the ball on the end of their own chain.)
 #[allow(clippy::too_many_arguments)]
 pub fn crush(
     time: Res<Time>,
@@ -547,7 +548,7 @@ pub fn crush(
     world: Res<CollisionWorld>,
     mut state: ResMut<Props>,
     mut player: ResMut<Player>,
-    grip: Res<Grip>,
+    (grip, chain): (Res<Grip>, Res<crate::chain::Chain>),
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut sfx: ResMut<Sfx>,
@@ -594,7 +595,7 @@ pub fn crush(
             }
             match h.who {
                 Who::Player => {
-                    if grip.held() == Some(cube) || player.ground_body == Some(k as u32) {
+                    if grip.held() == Some(cube) || player.ground_body == Some(k as u32) || chain.ball == Some(cube) {
                         continue;
                     }
                     combat.hurt(damage * 0.5);
@@ -876,6 +877,7 @@ mod tests {
         w.insert_resource(Effects::default());
         w.insert_resource(Sfx::default());
         w.insert_resource(crate::ragdoll::Ragdolls::default());
+        w.insert_resource(crate::chain::Chain::default());
         let e = w.spawn(Prop { body, shape: Shape::Box(Vec3::ONE), stuff: Stuff::Crate, health: 100.0 }).id();
         let turn = Quat::from_rotation_x(0.5);
         w.insert_resource(Grip { held: Some(Hold::Prop(e)), distance: 3.0, want: 3.0, turn, armed: [true; 3], ..default() });
