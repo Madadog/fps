@@ -3664,12 +3664,10 @@ mod tests {
             assert!(failures.is_empty(), "{label} seed {seed}: {} of {walked} ways failed:\n{}", failures.len(), failures.join("\n"));
         }
 
-        /// Planetoids for walking every way of: as they usually are, but
-        /// without trees, which the world plants where its ways cross (in
-        /// the middle of each square of places to stand), so the ways
-        /// across those squares run into their trunks.
-        fn bare(shell: Shell) -> PlanetoidSettings {
-            PlanetoidSettings { count: 5, shell, shell_radius: 70.0, shell_length: 160.0, trees: 0.0, ..default() }
+        /// Planetoids for walking every way of: as they usually are (trees
+        /// and all), a few of them, in a shell not too big.
+        fn few(shell: Shell) -> PlanetoidSettings {
+            PlanetoidSettings { count: 5, shell, shell_radius: 70.0, shell_length: 160.0, ..default() }
         }
 
         #[test]
@@ -3678,7 +3676,7 @@ mod tests {
             // along every beam, from each onto the next and back. Every way
             // there is (but jumps, where there are no beams).
             for seed in 0..4 {
-                walk_every_way("open space", bare(Shell::None), seed);
+                walk_every_way("open space", few(Shell::None), seed);
             }
         }
 
@@ -3688,7 +3686,7 @@ mod tests {
             // pillars from it to the planetoids and down them again.
             for shell in [Shell::Sphere, Shell::Bowl, Shell::Cylinder, Shell::Capped, Shell::HalfCylinder] {
                 for seed in 0..2 {
-                    walk_every_way(&format!("{shell:?}"), bare(shell), seed);
+                    walk_every_way(&format!("{shell:?}"), few(shell), seed);
                 }
             }
         }

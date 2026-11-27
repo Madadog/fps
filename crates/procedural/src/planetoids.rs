@@ -894,6 +894,31 @@ pub fn generate(s: &PlanetoidSettings, seed: u64) -> Result<World, String> {
                     }
                 }
             }
+            // Trees, in the middle of the squares the ways go round (and no
+            // way from corner to corner across a square with one in).
+            let squares = (mu.len() - 1, mv.len() - 1);
+            let mut wooded = vec![false; squares.0 * squares.1];
+            if let Some(leaf) = body.look.leaf.filter(|_| s.trees > 0.0 && matches!(body.sort, Sort::Globe | Sort::Shell)) {
+                for j in 0..squares.1 {
+                    for i in 0..squares.0 {
+                        let (across, down) = ((mu[i] + mu[i + 1]) / 2, (mv[j] + mv[j + 1]) / 2);
+                        let corner = down * patch.nu + across;
+                        let (p, up, share) = (pos[corner], patch.at[corner].1, patch.at[corner].2);
+                        // (Only in a square with room for one, clear of the
+                        // ways along its sides.)
+                        let sides = [mv[j] * patch.nu + across, mv[j + 1] * patch.nu + across, down * patch.nu + mu[i], down * patch.nu + mu[i + 1]];
+                        if sides.iter().any(|side| pos[*side].distance(p) < 1.2) || !rng.chance(s.trees.clamp(0.0, 1.0) * 0.5 * share) {
+                            continue;
+                        }
+                        let clear = body.roots.iter().all(|(at, r)| at.distance(p) > r + 4.0) && !bodies.iter().enumerate().any(|(j, other)| j != k && other.near(p, 7.0) < 7.0);
+                        if clear {
+                            let height = rand(&mut rng, 3.0, 5.5) * if body.sort == Sort::Shell { 1.5 } else { 1.0 };
+                            trees.push((p, up, height, leaf));
+                            wooded[j * squares.0 + i] = true;
+                        }
+                    }
+                }
+            }
             for j in 0..mv.len() {
                 for i in 0..mu.len() {
                     let Some(a) = ids[j * mu.len() + i] else { continue };
@@ -902,26 +927,14 @@ pub fn generate(s: &PlanetoidSettings, seed: u64) -> Result<World, String> {
                         if ni < 0 || ni as usize >= mu.len() || nj >= mv.len() {
                             continue;
                         }
+                        // (The square a way from corner to corner crosses.)
+                        if di * dj as isize != 0 && wooded[j * squares.0 + i.min(ni as usize)] {
+                            continue;
+                        }
                         let Some(c) = ids[nj * mu.len() + ni as usize] else { continue };
                         if !buried((ways.nav.nodes[a as usize] + ways.nav.nodes[c as usize]) * 0.5, (at(i, j).1 + at(ni as usize, nj).1).normalize_or(at(i, j).1)) {
                             ways.join(a, c, false);
                         }
-                    }
-                }
-            }
-            // Trees, in the middle of where the ways go round.
-            let Some(leaf) = body.look.leaf.filter(|_| s.trees > 0.0 && matches!(body.sort, Sort::Globe | Sort::Shell)) else { continue };
-            for j in 0..mv.len() - 1 {
-                for i in 0..mu.len() - 1 {
-                    let corner = (mv[j] + mv[j + 1]) / 2 * patch.nu + (mu[i] + mu[i + 1]) / 2;
-                    let (p, up, share) = (pos[corner], patch.at[corner].1, patch.at[corner].2);
-                    if (mu[i + 1] - mu[i]).min(mv[j + 1] - mv[j]) < 2 || !rng.chance(s.trees.clamp(0.0, 1.0) * 0.5 * share) {
-                        continue;
-                    }
-                    let clear = body.roots.iter().all(|(at, r)| at.distance(p) > r + 4.0) && !bodies.iter().enumerate().any(|(j, other)| j != k && other.near(p, 7.0) < 7.0);
-                    if clear {
-                        let height = rand(&mut rng, 3.0, 5.5) * if body.sort == Sort::Shell { 1.5 } else { 1.0 };
-                        trees.push((p, up, height, leaf));
                     }
                 }
             }
@@ -1077,6 +1090,32 @@ mod tests {
                     let (dist, _) = w.nav.dijkstra(w.start);
                     let cut = dist.iter().filter(|d| !d.is_finite()).count();
                     assert!(cut == 0, "{:?} seed {seed}: {cut} of {} places can't be walked to", s.shell, dist.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_way_runs_into_a_tree() {
+        // As wooded as can be: every way keeps a body's width clear of
+        // every trunk (the trunks are what's solid and stands up off the
+        // ground: a few triangles' worth each, well over it).
+        for (shell, seed) in [(Shell::None, 0), (Shell::None, 1), (Shell::Bowl, 2)] {
+            let s = PlanetoidSettings { count: 5, trees: 1.0, shell, shell_radius: 70.0, ..PlanetoidSettings::default() };
+            let (w, bare) = (generate(&s, seed).expect("made"), generate(&PlanetoidSettings { trees: 0.0, ..s.clone() }, seed).expect("made"));
+            // (What's solid with trees and isn't without: their trunks.)
+            let trunks: Vec<Vec3> = w.collision[bare.collision.len()..].iter().map(|t| (t[0] + t[1] + t[2]) / 3.0).collect();
+            assert!(bare.collision[..] == w.collision[..bare.collision.len()] && trunks.len() > 100, "{shell:?}: {} of trunks", trunks.len());
+            for e in &w.nav.edges {
+                let (a, c) = (w.nav.nodes[e.a as usize], w.nav.nodes[e.b as usize]);
+                let up = w.pull.up((a + c) * 0.5);
+                for trunk in &trunks {
+                    // (How near the way, lifted to a body's middle, passes.)
+                    let (from, along) = (a + up * 0.85, c - a);
+                    let t = ((*trunk - from).dot(along) / along.length_squared()).clamp(0.0, 1.0);
+                    let off = *trunk - (from + along * t);
+                    let beside = (off - up * off.dot(up)).length();
+                    assert!(beside > 0.75 || off.dot(up).abs() > 2.5, "{shell:?} seed {seed}: the way from {a} to {c} passes {beside} m from a trunk at {trunk}");
                 }
             }
         }
