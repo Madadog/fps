@@ -82,15 +82,18 @@ impl Shell {
         }
     }
 
-    /// Its short name (for the harness: the game's `debug`).
+    /// The one a name means (for the harness, the game's `debug`): its
+    /// name or the start of it, spaces and case aside; or tube, can, trough.
     pub fn named(name: &str) -> Option<Shell> {
         let key = |s: &str| s.to_lowercase().replace([' ', '-', '_'], "");
-        Shell::ALL.into_iter().find(|s| key(s.name()) == key(name)).or(match key(name).as_str() {
+        let wanted = key(name);
+        match wanted.as_str() {
+            "" => None,
             "tube" => Some(Shell::Cylinder),
             "can" => Some(Shell::Capped),
-            "trough" | "half" => Some(Shell::HalfCylinder),
-            _ => None,
-        })
+            "trough" => Some(Shell::HalfCylinder),
+            _ => Shell::ALL.into_iter().find(|s| key(s.name()) == wanted).or_else(|| Shell::ALL.into_iter().find(|s| key(s.name()).starts_with(&wanted))),
+        }
     }
 
     /// It has a length as well as a radius.
@@ -1087,6 +1090,7 @@ mod tests {
         assert_eq!(w.pull.masses(), &[Mass::ball(Vec3::ZERO, 20.0)]);
         assert!(w.collision.iter().flatten().all(|p| (p.length() - 20.0).abs() < 0.1));
         assert!((w.nav.nodes[w.start as usize] - Vec3::Y * 20.0).length() < 0.01 && w.route > 50.0, "{}", w.route);
+        assert_eq!(["capped", "Half-cylinder", "half", "cylinder", "can", "BOWL", "none", "nothing"].map(Shell::named), [Some(Shell::Capped), Some(Shell::HalfCylinder), Some(Shell::HalfCylinder), Some(Shell::Cylinder), Some(Shell::Capped), Some(Shell::Bowl), Some(Shell::None), None]);
         // In a shell too small for them all, as many as fit.
         let tight = PlanetoidSettings { count: 30, shell: Shell::Sphere, shell_radius: 50.0, ..PlanetoidSettings::default() };
         let w = generate(&tight, 1).expect("made");
