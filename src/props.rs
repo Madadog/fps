@@ -10,7 +10,8 @@
 //! them. The
 //! gravity gun ([`crate::gravity`]) carries them about and freezes them in
 //! place (they go pale, like ice). Joints made with the spawn menu's tool
-//! hold them to each other or to the world; ropes and springs show.
+//! hold them to each other, to the vehicles or to the world (or vehicles to
+//! each other); ropes and springs show.
 //!
 //! How Rapier simulates is the menu's Physics page's ([`PhysicsSettings`]),
 //! put to the simulation as soon as it changes; and how it's going is kept
@@ -90,8 +91,8 @@ impl PropAssets {
     }
 }
 
-/// A joint made with the spawn menu's tool: what it is, and what it holds
-/// (the second may be the world).
+/// A joint made with the spawn menu's tool: what it is, and what it holds,
+/// props or vehicles (the second may be the world).
 pub struct Join {
     pub handle: ImpulseJointHandle,
     pub kind: Joint,
@@ -186,7 +187,7 @@ impl Props {
     /// [`CollisionWorld::boxes`], throwing along `blow` (m/s): a vehicle
     /// takes it, and so does a prop (which may break: [`break_props`]).
     pub fn harm(&mut self, body: u32, point: Vec3, blow: Vec3, damage: f32) {
-        if let Some(&e) = (body as usize).checked_sub(self.count()).and_then(|k| self.riders.get(k)) {
+        if let Some(e) = self.vehicle(body) {
             self.dents.push((e, point, damage));
         } else if let Some(e) = self.entity(body) {
             self.hits.push((e, point, blow, damage));
@@ -197,6 +198,16 @@ impl Props {
     /// The prop that box `body` of [`CollisionWorld::boxes`] is.
     pub fn entity(&self, body: u32) -> Option<Entity> {
         self.order.get(body as usize).copied()
+    }
+
+    /// The vehicle box `body` of [`CollisionWorld::boxes`] is one of.
+    pub fn vehicle(&self, body: u32) -> Option<Entity> {
+        (body as usize).checked_sub(self.count()).and_then(|k| self.riders.get(k)).copied()
+    }
+
+    /// The vehicle `entity`'s body in the simulation, if it's in it.
+    pub fn vehicle_body(&self, entity: Entity) -> Option<RigidBodyHandle> {
+        self.vehicles.get(&entity).copied()
     }
 
     /// Which of [`CollisionWorld::boxes`] the prop `entity` is.
@@ -526,7 +537,7 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
 }
 
 #[allow(clippy::too_many_arguments)]
-fn simulate(
+pub(crate) fn simulate(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,

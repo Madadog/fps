@@ -43,11 +43,15 @@
 //! Each is a rigid body in the simulation ([`crate::physics`]): its boxes
 //! meet the world, the props and the other vehicles, sliding and tumbling
 //! as anything else does (on its roof it scrapes to a stop), and it can be
-//! knocked, shoved and carried by the gravity gun. The ones on wheels are
-//! held up by them: before each step, a ray down from each wheel finds the
-//! ground, and its spring and damper push off it there (only push, unless
-//! the setting has the wheels pull towards a surface too, enough to drive
-//! up walls), so off an edge with only some wheels on it, it tips over it.
+//! knocked, shoved and carried by the gravity gun, and held by the spawn
+//! menu's joints ([`crate::spawn`]) to props, to the other vehicles or to
+//! the world, as a prop is: whatever's joined to it goes with it, adding
+//! to the weight its wheels (or its rotor, or its legs) bear. The ones on
+//! wheels are held up by them: before each step, a ray down from each
+//! wheel finds the ground, and its spring and damper push off it there
+//! (only push, unless the setting has the wheels pull towards a surface
+//! too, enough to drive up walls), so off an edge with only some wheels on
+//! it, it tips over it.
 //! Where each tyre touches, it grips: across the way it faces, as far as
 //! the grip setting lets it; along it, the engine turns the wheels it
 //! drives (the motorcycle's back one, the sedan's front ones, all the
@@ -13157,6 +13161,56 @@ mod tests {
         // notices next frame that the driver's gone.)
         w.insert_resource(Driving { vehicle: Some(e), ..default() });
         (w, e)
+    }
+
+    #[test]
+    fn the_joint_tools_hold_a_vehicle_as_they_hold_a_prop() {
+        // A sedan on the floor, the player beside it: the weld tool, right
+        // clicked on its side and then on the floor, holds it where it is
+        // however hard it's driven; Unjoin on it lets it go, and it drives
+        // off.
+        use crate::spawn::{SpawnSettings, Spawnable};
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, e) = by_a_sedan(3.5, 0.0, Vec::new());
+        w.resource_mut::<Props>().physics = floor(Vec::new()).physics;
+        w.insert_resource(physics::PhysicsSettings::default());
+        w.insert_resource(crate::props::PhysicsReadout::default());
+        w.insert_resource(SpawnSettings::default());
+        let frames = |w: &mut World, throttle: f32, n: usize| {
+            for _ in 0..n {
+                w.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+                let mut ride = w.get_mut::<Ride>(e).unwrap();
+                (ride.controls, ride.driven) = (Controls { throttle, ..default() }, throttle != 0.0);
+                w.run_system_once(crate::props::simulate).unwrap();
+                w.run_system_once(register).unwrap();
+            }
+        };
+        // Right clicked with `tool` on what's at `at`: what it says.
+        let click = |w: &mut World, tool: Spawnable, at: Vec3| -> String {
+            {
+                let mut p = w.resource_mut::<Player>();
+                let d = (at - p.eye()).normalize();
+                (p.yaw, p.pitch) = (Frame::LEVEL.yaw(d), d.y.asin());
+            }
+            let used = move |mut s: ResMut<SpawnSettings>, mut world: ResMut<CollisionWorld>, p: Res<Player>, mut props: ResMut<Props>, bodies: Query<&crate::props::Prop>| {
+                crate::spawn::use_tool(tool, &mut s, &mut world, &p, &mut props, &bodies)
+            };
+            w.run_system_once(used).unwrap()
+        };
+        frames(&mut w, 0.0, 30);
+        let at = |w: &World| w.get::<Ride>(e).unwrap().v.pos;
+        let start = at(&w);
+        let weld = Spawnable::Joint(physics::Joint::Weld);
+        assert_eq!(click(&mut w, weld, start + Vec3::Y * 0.8), "Weld: now right click what to join it to (or the world)");
+        assert_eq!(click(&mut w, weld, Vec3::new(3.5, 0.0, -1.5)), "Weld made");
+        let joins = &w.resource::<Props>().joins;
+        assert!(joins.len() == 1 && joins[0].a == e && joins[0].b.is_none());
+        frames(&mut w, 1.0, 120);
+        assert!(at(&w).distance(start) < 0.05, "welded, it went from {start} to {}", at(&w));
+        let side = at(&w) + Vec3::Y * 0.8;
+        assert_eq!(click(&mut w, Spawnable::Unjoin, side), "1 joint taken off");
+        frames(&mut w, 1.0, 120);
+        assert!(at(&w).distance(start) > 3.0, "let go, it only went from {start} to {}", at(&w));
     }
 
     #[test]
