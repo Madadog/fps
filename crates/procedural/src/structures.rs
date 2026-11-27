@@ -10,6 +10,11 @@
 //! under it, and asleep, so a field of thousands costs nearly nothing until
 //! something touches it; what's dropped is awake from the start.
 //!
+//! Each is built standing on level ground, y up. Where up is some other way
+//! (on the side of a planetoid: [`crate::pull`]), it's built so and then
+//! stood up in the frame of the ground at its base ([`Build::stood`]): every
+//! piece where it was and turned as it was, carried round with the frame.
+//!
 //! Also here: what the props are, as the game simulates them (its
 //! `physics`): their shapes ([`Shape`]), what they're made of ([`Stuff`])
 //! and how they're joined ([`Joint`]).
@@ -18,6 +23,7 @@ use bevy_math::{EulerRot, Mat3, Quat, Vec2, Vec3};
 
 use crate::collision::Form;
 use crate::maze::Rng;
+use crate::pull::Frame;
 
 /// What a prop is shaped like (m; centred on its middle, upright along y).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -271,6 +277,25 @@ impl Build {
         self.pieces.extend(other.pieces);
     }
 
+    /// Built about `at` on level ground (y up), stood up in `frame` there
+    /// instead: each piece, and each joint's ends, carried round `at` with
+    /// the frame ([`carried`]), so it stands on ground whose up is the
+    /// frame's as it would on the level. In a level frame, just as it was.
+    pub fn stood(mut self, at: Vec3, frame: Frame) -> Build {
+        if frame.level() {
+            return self;
+        }
+        for p in &mut self.pieces {
+            (p.pos, p.rot) = (carried(frame, at, p.pos), (frame.0 * p.rot).normalize());
+        }
+        for l in &mut self.links {
+            for t in [&mut l.a, &mut l.b] {
+                (t.point, t.normal) = (carried(frame, at, t.point), frame.out(t.normal));
+            }
+        }
+        self
+    }
+
     /// The square it stands on, seen from above (x and z), from and to.
     pub fn footprint(&self) -> (Vec2, Vec2) {
         let mut lo = Vec2::splat(f32::MAX);
@@ -287,6 +312,13 @@ impl Build {
     pub fn top(&self) -> f32 {
         self.pieces.iter().map(|p| p.pos.y + p.extent().y).fold(0.0, f32::max)
     }
+}
+
+/// Where `p`, of something built about `at` on level ground, is once it's
+/// stood up in `frame` there ([`Build::stood`]): in a level frame, where it
+/// was.
+pub fn carried(frame: Frame, at: Vec3, p: Vec3) -> Vec3 {
+    if frame.level() { p } else { at + frame.out(p - at) }
 }
 
 /// Turned `yaw` about the upright through `at`.
@@ -488,10 +520,16 @@ pub fn pendulums(anchor: Vec3, along: Vec3, count: u32, radius: f32, long: f32, 
 /// the other, the bridge sloping), each on hinges to the next across the
 /// way, and the end ones to the world.
 pub fn bridge(from: Vec3, to: Vec3, planks: u32, wide: f32, thick: f32, stuff: Stuff) -> Build {
+    bridge_under(from, to, Vec3::Y, planks, wide, thick, stuff)
+}
+
+/// [`bridge`], where `up` is up for it: its deck's across that (where up
+/// isn't the same at either end, the way between theirs).
+pub fn bridge_under(from: Vec3, to: Vec3, up: Vec3, planks: u32, wide: f32, thick: f32, stuff: Stuff) -> Build {
     let mut b = Build::default();
     let span = to - from;
     let (length, along) = (span.length(), span.normalize_or(Vec3::X));
-    let across = along.cross(Vec3::Y).normalize_or(Vec3::Z);
+    let across = along.cross(up).normalize_or(Vec3::Z);
     // (Square to the way along: straight up, on the level.)
     let up = across.cross(along);
     let n = planks.max(1);
@@ -542,4 +580,48 @@ pub fn on_slope(at: Vec3, up: Vec3, down: Vec3, things: &[(Shape, Stuff)], apart
         b.pieces.push(Piece::new(shape, stuff, at + across * side + up * lift, rot));
     }
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_built_on_the_level_stands_the_same_in_any_frame() {
+        let at = Vec3::new(20.0, 1.0, -3.0);
+        let tower = stack(at, 2, 4, 0.5, Stuff::Wood, 0.4);
+        // In a level frame, just as it was.
+        assert_eq!(tower.clone().stood(at, Frame::LEVEL), tower);
+        // On ground whose up is +x (the side of a ball, say): every block
+        // upright along it, each course as far out along it as it was up,
+        // and every block as far from every other as it was.
+        let frame = Frame::upright(Vec3::X);
+        let side = tower.clone().stood(at, frame);
+        for (k, (was, now)) in tower.pieces.iter().zip(&side.pieces).enumerate() {
+            assert!((now.rot * Vec3::Y).distance(Vec3::X) < 1e-5, "{}", now.rot * Vec3::Y);
+            assert!(((now.pos - at).x - (was.pos - at).y).abs() < 1e-5 && (now.rot * Vec3::X).distance(frame.out(was.rot * Vec3::X)) < 1e-5);
+            for (a, b) in tower.pieces[..k].iter().zip(&side.pieces[..k]) {
+                assert!((a.pos.distance(was.pos) - b.pos.distance(now.pos)).abs() < 1e-4);
+            }
+        }
+        assert_eq!((side.pieces.len(), side.pieces.iter().all(|p| p.asleep)), (16, true));
+        // Joints go with it: balls hung under something, where up is -z,
+        // hang along +z from it, on ropes as long.
+        let anchor = Vec3::new(0.0, 0.0, -30.0);
+        let hung = pendulums(anchor, Vec3::X, 3, 0.2, 1.0, Stuff::Steel);
+        let frame = Frame::upright(Vec3::NEG_Z);
+        let under = hung.clone().stood(anchor, frame);
+        for (was, now) in hung.links.iter().zip(&under.links) {
+            assert!(now.b.point.distance(anchor + frame.out(was.b.point - anchor)) < 1e-5 && (now.b.point.z - anchor.z).abs() < 1e-5);
+            assert!(now.a.normal.distance(Vec3::NEG_Z) < 1e-5 && now.b.normal.distance(Vec3::Z) < 1e-5, "{} {}", now.a.normal, now.b.normal);
+            assert!((now.a.point.distance(now.b.point) - was.a.point.distance(was.b.point)).abs() < 1e-5);
+        }
+        assert!(under.pieces.iter().all(|p| p.pos.z > anchor.z + 1.0));
+        // A bridge's deck faces the up it's given (straight up, as ever,
+        // unless it's given another).
+        let deck = bridge_under(Vec3::ZERO, Vec3::new(0.0, 0.0, -10.0), Vec3::X, 10, 1.0, 0.1, Stuff::Wood);
+        assert!(deck.pieces.iter().all(|p| (p.rot * Vec3::Y).distance(Vec3::X) < 1e-5 && (p.rot * Vec3::X).distance(Vec3::NEG_Z) < 1e-5));
+        let (from, to) = (Vec3::ZERO, Vec3::new(4.0, 0.5, 0.0));
+        assert_eq!(bridge(from, to, 8, 1.0, 0.1, Stuff::Wood), bridge_under(from, to, Vec3::Y, 8, 1.0, 0.1, Stuff::Wood));
+    }
 }

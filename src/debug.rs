@@ -88,7 +88,11 @@
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
 //!   guide), ride (the ride acceleration); spawn (any spawn menu item's name:
 //!   what right click spawns: a weapon by its short name, box:NAME for
-//!   ammunition or health), side (enemy|ally|none), carry (a weapon),
+//!   ammunition or health), pick (NAME@FRAME,...: what it spawns from that
+//!   frame on, named as for spawn, e.g. pick=tower@100,jeep@130 with
+//!   face=... and press=Right@102,Right@132 to put each somewhere else; K
+//!   pressed first freezes the world, to see where and which way up each
+//!   was put), side (enemy|ally|none), carry (a weapon),
 //!   segments and many (how many at a time), for the spawn menu; the
 //!   physics tools: stuff (crate|wood|stone|steel|rubber|ice|foam), psize
 //!   (x,y,z of a box or ramp), radius and long (m), page (physics: that page
@@ -899,13 +903,7 @@ fn apply_preset(
         }
     }
     if let Some(v) = shot.get("spawn") {
-        // (box:NAME for ammunition or health: rockets alone is the launcher.)
-        let (boxed, v) = v.strip_prefix("box:").map_or((false, v), |v| (true, v));
-        // (A name of several words: with underscores for its spaces, or
-        // run together.)
-        let plain = |name: &str| name.replace([' ', '_'], "").to_lowercase();
-        let found = |k: &Spawnable| plain(k.name()) == plain(v) && (!boxed || k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_))));
-        spawn.chosen = Spawnable::ALL.into_iter().find(found).unwrap_or(Spawnable::Cube);
+        spawn.chosen = spawnable(v);
     }
     if let Some(n) = shot.num("ammo") {
         player_settings.unlimited_ammo = n == 0.0;
@@ -1340,6 +1338,16 @@ fn apply_preset(
     shot.menu = game.menu_open;
 }
 
+/// The spawn menu's item called `name` (box:NAME for ammunition or health:
+/// rockets alone is the launcher; a name of several words with underscores
+/// for its spaces, or run together); a cube, if nothing is.
+fn spawnable(name: &str) -> Spawnable {
+    let (boxed, name) = name.strip_prefix("box:").map_or((false, name), |v| (true, v));
+    let plain = |name: &str| name.replace([' ', '_'], "").to_lowercase();
+    let found = |k: &Spawnable| plain(k.name()) == plain(name) && (!boxed || k.loot().is_some_and(|l| !matches!(l, Loot::Weapon(_))));
+    Spawnable::ALL.into_iter().find(found).unwrap_or(Spawnable::Cube)
+}
+
 fn key_code(name: &str) -> Option<KeyCode> {
     Some(match name {
         "N" => KeyCode::KeyN,
@@ -1731,6 +1739,14 @@ fn shoot(
         if n.len() == 3 && n[0] as u32 == shot.frame {
             player.yaw += n[1].to_radians();
             player.pitch = (player.pitch + n[2].to_radians()).clamp(-1.55, 1.55);
+        }
+    }
+    // pick=NAME@FRAME,...: what right click spawns, from that frame on.
+    for pick in shot.get("pick").unwrap_or("").split(',') {
+        if let Some((name, at)) = pick.rsplit_once('@')
+            && at.parse() == Ok(shot.frame)
+        {
+            spawn.chosen = spawnable(name);
         }
     }
     if shot.frame == 2 {

@@ -46,7 +46,7 @@
 
 use bevy::prelude::*;
 
-use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate};
+use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate_along};
 use crate::combat::Weapon;
 use crate::props::{self, Join, PhysicsSet, PropAssets, Props};
 use crate::enemies::{self, Brain, CreatureAssets, CreatureRng, EnemySettings, SEGMENT, Side, Species};
@@ -56,8 +56,9 @@ use crate::pickups::{self, FLOAT, Loot, PickupAssets};
 use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::procedural::Mat;
 use crate::procedural::additions::{Addition, Plan};
+use crate::procedural::pull::Frame;
 use crate::rooms::Fit;
-use crate::structures::{self, Build};
+use crate::structures::{self, Build, Piece};
 use crate::vehicles::{self, Kind, Vehicle, VehicleAssets};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
@@ -765,8 +766,38 @@ impl SpawnSettings {
 /// How `kind` is turned when put down facing `yaw`: square to the view (a
 /// wheel on its edge, its axle across the view).
 pub(crate) fn turned(kind: Spawnable, yaw: f32) -> Quat {
-    let rot = Quat::from_rotation_y(yaw);
+    stood(kind, Frame::LEVEL, yaw)
+}
+
+/// [`turned`], standing in `frame` (its up the ground's) and facing `yaw`
+/// in it.
+pub(crate) fn stood(kind: Spawnable, frame: Frame, yaw: f32) -> Quat {
+    let rot = frame.turned(yaw);
     if kind == Spawnable::Prop(PropKind::Wheel) { rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) } else { rot }
+}
+
+/// How what's put down at `at` stands, and the heading in its frame that
+/// faces the way the view does: upright along the local up there, the player's
+/// own frame carried over to it (not turned about its up on the way, so
+/// the player's heading means as nearly as can be the same there). In a
+/// level world, the world's axes and the player's own heading.
+pub fn stance(world: &CollisionWorld, player: &Player, at: Vec3) -> (Frame, f32) {
+    let mut frame = player.frame;
+    frame.snap(world.pull.up(at));
+    (frame, player.yaw)
+}
+
+/// A creature's starting pose, put down standing in `frame` (the ground's
+/// up its up): its body's frame, and so its heading (a yaw in it), and the
+/// way up for a centipede's crawling (its segments laid afresh along it).
+/// In a level world, just as it was made.
+pub fn standing(mut brain: Brain, frame: Frame) -> Brain {
+    if frame.level() {
+        return brain;
+    }
+    (brain.body.frame, brain.up) = (frame, frame.up());
+    let segments = brain.segments.len();
+    if segments > 0 { brain.with_length(segments) } else { brain }
 }
 
 /// Put there from the spawn menu.
@@ -914,7 +945,10 @@ pub fn aim_along(world: &mut CollisionWorld, (eye, dir): (Vec3, Vec3)) -> (Vec3,
 /// Where to put `kind` against the surface at `point` (facing `normal`),
 /// clear of the world, the cubes and the player: right there if it fits,
 /// else straight above (up to [`LIFT`]), else a little nearer along the
-/// surface. None if there's no room.
+/// surface. None if there's no room. "Above" and "the floor" are by the
+/// local up there (in a world of planetoids, out of the ground wherever it
+/// is), and what's put down stands upright along it: how it's turned (for
+/// a creature or something to pick up, the frame it stands in).
 pub fn place(
     kind: Spawnable,
     shape: Shape,
@@ -924,38 +958,40 @@ pub fn place(
     current: &CurrentWorld,
 ) -> Option<(Vec3, Quat)> {
     let mut scratch = Vec::new();
+    let (frame, yaw) = stance(world, player, point);
+    let up = world.pull.up(point);
     let (p0, p1) = match player.mode {
-        MoveMode::Walk => (player.pos - Vec3::Y * HALF, player.pos + Vec3::Y * HALF),
+        MoveMode::Walk => (player.pos - player.up() * HALF, player.pos + player.up() * HALF),
         _ => (player.pos, player.pos),
     };
     // Higher, then nearer along the surface, in steps of `step`.
     let back = player.sight().0 - point;
     let back = (back - normal * back.dot(normal)).normalize_or_zero();
     let tries = |base: Vec3, step: f32| {
-        let up = (LIFT / LIFT_STEP).round() as usize;
-        (0..=up).map(move |k| base + Vec3::Y * (k as f32 * LIFT_STEP)).chain((1..5).map(move |k| base + back * (k as f32 * step)))
+        let lifts = (LIFT / LIFT_STEP).round() as usize;
+        (0..=lifts).map(move |k| base + up * (k as f32 * LIFT_STEP)).chain((1..5).map(move |k| base + back * (k as f32 * step)))
     };
     if let Some(vehicle) = kind.vehicle() {
         // On the ground (or above it, to drop onto it), facing the way the
         // view does, clear of everything, and not over the player's head
         // (falling on them, it would press them through the floor).
-        let rot = Quat::from_rotation_y(player.yaw);
-        let base = if normal.y > 0.5 { point + Vec3::Y * 0.03 } else { point + normal * 2.5 };
-        let sky = p1 + Vec3::Y * 40.0;
+        let rot = frame.turned(yaw);
+        let base = if normal.dot(up) > 0.5 { point + up * 0.03 } else { point + normal * 2.5 };
+        let sky = p1 + player.up() * 40.0;
         return tries(base, 0.5).find_map(|pos| {
             let v = Vehicle::new(vehicle, pos, rot);
             let clear = v.boxes().all(|b| {
                 let (ps, pb) = closest_segment_box(p0, sky, &b);
                 (player.mode == MoveMode::Noclip || ps.distance(pb) > RADIUS + 0.05) && !physics::overlaps(world, &b, &mut scratch)
             });
-            (clear && current.is_open_space(pos + Vec3::Y * 1.0, world)).then_some((pos, rot))
+            (clear && current.is_open_space(pos + up * 1.0, world)).then_some((pos, rot))
         });
     }
     match kind {
         Spawnable::Loot(_) => {
             // Floating over the floor; off a wall, at the height it was hit.
-            let floor = if normal.y > 0.5 { point } else { point + normal * 0.45 - Vec3::Y * FLOAT };
-            tries(floor, 0.3).find_map(|pos| current.is_open_space(pos + Vec3::Y * FLOAT, world).then_some((pos, Quat::IDENTITY)))
+            let floor = if normal.dot(up) > 0.5 { point } else { point + normal * 0.45 - up * FLOAT };
+            tries(floor, 0.3).find_map(|pos| current.is_open_space(pos + up * FLOAT, world).then_some((pos, frame.0)))
         }
         Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => None,
         // (Built, put up and reshaped in ways of their own: [`erect`],
@@ -963,7 +999,7 @@ pub fn place(
         Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => None,
         Spawnable::Cube | Spawnable::Prop(_) => {
             // Square to the view, clear of everything by its bounding box.
-            let rot = turned(kind, player.yaw);
+            let rot = stood(kind, frame, yaw);
             let half = shape.form().1;
             let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
             let base = point + normal * (reach + 0.02);
@@ -978,17 +1014,18 @@ pub fn place(
             // All but flies stand on the ground (pigeons too, to start with).
             let walks = kind != Spawnable::Creature(Species::Fly);
             let half = if walks { HALF } else { 0.0 };
-            let base = if walks && normal.y > 0.5 {
-                point + Vec3::Y * (HALF + RADIUS + 0.05)
+            let base = if walks && normal.dot(up) > 0.5 {
+                point + up * (HALF + RADIUS + 0.05)
             } else {
                 point + normal * (RADIUS + if walks { 0.1 } else { 0.4 })
             };
+            // (Its body standing along the up there.)
             tries(base, 0.3).find_map(|pos| {
                 let mut moved = pos;
-                depenetrate(world, &mut scratch, &mut moved, half, RADIUS, &mut Vec::new());
-                let apart = Vec2::new(pos.x - player.pos.x, pos.z - player.pos.z).length() > 2.0 * RADIUS + 0.1
-                    || (pos.y - player.pos.y).abs() > half + HALF + 2.0 * RADIUS;
-                (moved.distance(pos) < 0.02 && apart && current.is_open_space(pos, world)).then_some((pos, Quat::IDENTITY))
+                depenetrate_along(world, &mut scratch, &mut moved, up, half, RADIUS, &mut Vec::new());
+                let off = pos - player.pos;
+                let apart = frame.flat(off).length() > 2.0 * RADIUS + 0.1 || frame.rise(off).abs() > half + HALF + 2.0 * RADIUS;
+                (moved.distance(pos) < 0.02 && apart && current.is_open_space(pos, world)).then_some((pos, frame.0))
             })
         }
     }
@@ -1006,7 +1043,10 @@ fn slots(n: usize) -> Vec<(i32, i32)> {
 /// Where to put `count` of `kind` round where the crosshair points: the
 /// first right there, the rest spread over the surface about it, `gap`
 /// apart, each where [`place`] finds room for it (and away from the others),
-/// within sight of the first.
+/// within sight of the first. Where up isn't the same everywhere, they're
+/// spread over the ground round it across the local up, each set down on
+/// the ground under it along its own local down: on a small ball, curving
+/// round it ([`over_ground`]).
 pub fn layout(
     kind: Spawnable,
     shape: Shape,
@@ -1022,17 +1062,23 @@ pub fn layout(
     let gap = kind.spacing(shape);
     let across = normal.cross(dir).normalize_or(normal.any_orthonormal_vector());
     let along = across.cross(normal);
+    let curved = !world.pull.level() && !in_air;
+    let (frame, _) = stance(world, player, point);
     let mut placed: Vec<(Vec3, Quat)> = Vec::with_capacity(count);
     for (a, b) in slots(count * 3) {
         if placed.len() >= count {
             break;
         }
         let mut target = (point, normal);
-        if (a, b) != (0, 0) {
+        let reach = gap.max(1.0) * 1.5;
+        if (a, b) != (0, 0) && curved {
+            let by = Vec3::new(a as f32, 0.0, b as f32) * gap;
+            let Some((at, n, _)) = over_ground(world, point, frame, by, reach.max(GROUND), true) else { continue };
+            target = (at, n);
+        } else if (a, b) != (0, 0) {
             let p = point + (across * a as f32 + along * b as f32) * gap;
             // Back onto the surface there (over an edge, or out of sight
             // of the first: none there).
-            let reach = gap.max(1.0) * 1.5;
             target = match world.ray(p + normal * reach, p - normal * reach) {
                 Some(hit) => {
                     let n = if hit.normal.dot(normal) < 0.0 { -hit.normal } else { hit.normal };
@@ -1051,6 +1097,40 @@ pub fn layout(
         }
     }
     placed
+}
+
+/// Going over ground that curves, it's followed this far (m) at a time.
+const STEP: f32 = 1.0;
+
+/// Where up isn't the same everywhere: where going `by` (across the ground,
+/// in `frame`'s own axes) from `from` comes out on the ground. The way goes
+/// over the smooth ground the field pulls to, at the height over it `from`
+/// is, a [`STEP`] at a time, each brought back to that height along the
+/// local down there, the frame carried along with it (so over a small ball
+/// it curves round it, still heading the same way); and the ground itself
+/// is looked for under where it ends, `reach` either way along the local
+/// down. The point there, the way out of the ground, and the frame carried
+/// there; none if there's no ground under it or (if it's to be `sighted`)
+/// something's in the way of going there.
+pub fn over_ground(world: &mut CollisionWorld, from: Vec3, mut frame: Frame, by: Vec3, reach: f32, sighted: bool) -> Option<(Vec3, Vec3, Frame)> {
+    let long = Vec2::new(by.x, by.z).length();
+    let (way, steps) = (Vec3::new(by.x, 0.0, by.z) / long.max(1e-6), (long / STEP).ceil().max(1.0));
+    let height = world.pull.height(from);
+    let mut at = from;
+    for _ in 0..steps as usize {
+        let next = at + frame.out(way) * (long / steps);
+        let pull = world.pull.at(next);
+        let next = next - pull.up * (pull.height - height);
+        if sighted && !world.clear(at + frame.up() * 0.5, next + pull.up * 0.5) {
+            return None;
+        }
+        frame.snap(pull.up);
+        at = next;
+    }
+    let up = frame.up();
+    let hit = world.ray(at + up * reach, at - up * reach)?;
+    let normal = if hit.normal.dot(up) < 0.0 { -hit.normal } else { hit.normal };
+    Some((at + up * reach - up * (2.0 * reach * hit.t), normal, frame))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1155,7 +1235,7 @@ fn spawn(
                 // Allies are as they are; the settings toughen enemies.
                 let toughness = if settings.side.against_player() { enemy_settings.toughness } else { 1.0 };
                 let brain = Brain::new(species, pos, toughness, &mut rng.0).with_side(settings.side);
-                let brain = brain.with_weapon(settings.weapon).with_length(settings.length);
+                let brain = standing(brain.with_weapon(settings.weapon).with_length(settings.length), Frame(rot));
                 enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
             }
             Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => return,
@@ -1223,50 +1303,81 @@ fn undo(commands: &mut Commands, history: &mut Vec<Undo>, unmade: &mut Vec<Undo>
 
 /// `structure` built where the crosshair points, as the options say: stood
 /// on the highest ground under it there, clear of everything and of the
-/// player (the pendulums hung from whatever's overhead); or why not.
+/// player (the pendulums hung from whatever's overhead); or why not. Up
+/// and down there are the local ones: it's built as on level ground and
+/// stood up in the frame of the ground at its base ([`Build::stood`]); a
+/// run of dominoes, over ground that curves, follows it, each one stood on
+/// the ground under it.
 pub fn erect(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld, player: &Player, rng: &mut crate::maze::Rng) -> Result<Build, &'static str> {
+    raise(structure, s, world, player, rng).map(|(built, ..)| built)
+}
+
+/// [`erect`], with where it's stood and the frame it's stood in.
+fn raise(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld, player: &Player, rng: &mut crate::maze::Rng) -> Result<(Build, Vec3, Frame), &'static str> {
     let (eye, dir) = player.sight();
     let Some(hit) = world.ray(eye, eye + dir * REACH) else { return Err("Nothing there to build on") };
     let point = eye + dir * (REACH * hit.t);
     let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
-    let mut built = if structure == Structure::Pendulums {
+    let up = world.pull.up(point);
+    let (mut built, at, frame) = if structure == Structure::Pendulums {
         // From the underside the crosshair's on, or the first one overhead.
-        let anchor = if normal.y < -0.5 {
+        let anchor = if normal.dot(up) < -0.5 {
             point
         } else {
-            let from = point + normal * 0.05 + Vec3::Y * 0.05;
-            let over = world.raycast_static(from, from + Vec3::Y * OVERHEAD).filter(|(_, n)| n.y < -0.3);
+            let from = point + normal * 0.05 + up * 0.05;
+            let over = world.raycast_static(from, from + up * OVERHEAD).filter(|(_, n)| n.dot(up) < -0.3);
             let Some((t, _)) = over else { return Err("Nothing overhead to hang them from: a ceiling, a bridge, a floor put up with some lift") };
-            from + Vec3::Y * (OVERHEAD * t)
+            from + up * (OVERHEAD * t)
         };
-        structure.build(s, anchor, player.yaw, rng)
+        let (frame, yaw) = stance(world, player, point);
+        let hung = structure.build(s, anchor, yaw, rng).stood(anchor, frame);
+        // (Where what's overhead pulls too, they'd go up to it, not hang.)
+        if !world.pull.level() && hung.pieces.iter().any(|p| world.pull.up(p.pos).dot(frame.up()) < 0.5) {
+            return Err("Nothing overhead to hang them from: what's there would pull them up onto it");
+        }
+        (hung, anchor, frame)
     } else {
         // On the floor the crosshair's on, or the one under where it is on
         // a wall.
-        let at = if normal.y > 0.5 {
+        let at = if normal.dot(up) > 0.5 {
             point
         } else {
             let from = point + normal * 0.3;
-            let Some((t, _)) = world.raycast_static(from, from - Vec3::Y * 30.0).filter(|(_, n)| n.y > 0.5) else { return Err("Nothing to stand it on there") };
-            from - Vec3::Y * (30.0 * t)
+            let Some((t, _)) = world.raycast_static(from, from - up * 30.0).filter(|(_, n)| n.dot(up) > 0.5) else { return Err("Nothing to stand it on there") };
+            from - up * (30.0 * t)
         };
-        let mut built = structure.build(s, at, player.yaw, rng);
-        // Up onto the highest of the ground under it; asleep only on
-        // ground flat enough to stand on as built.
-        let (lo, hi) = built.footprint();
-        let mut ground: Vec<Option<f32>> = Vec::new();
-        for k in 0..25 {
-            let p = lo + (hi - lo) * Vec2::new((k % 5) as f32, (k / 5) as f32) / 4.0;
-            let from = Vec3::new(p.x, at.y + GROUND, p.y);
-            ground.push(world.raycast_static(from, from - Vec3::Y * (2.0 * GROUND)).map(|(t, _)| at.y + GROUND * (1.0 - 2.0 * t)));
+        let (frame, yaw) = stance(world, player, at);
+        let up = world.pull.up(at);
+        let mut built = structure.build(s, at, yaw, rng);
+        if structure == Structure::Dominoes && !frame.level() {
+            // Each on the ground under it, upright there, the way from the
+            // first going over the ground.
+            for piece in &mut built.pieces {
+                let (off, half) = (piece.pos - at, piece.shape.form().1);
+                let across = half.x.max(half.z) * 2.0;
+                let Some((ground, n, there)) = over_ground(world, at, frame, off, GROUND, false) else { return Err("Nothing to stand it on there") };
+                (piece.pos, piece.rot) = (ground + there.up() * off.y, (there.0 * piece.rot).normalize());
+                piece.asleep &= n.cross(there.up()).length() * across <= ROUGH;
+            }
+        } else {
+            // Up onto the highest of the ground under it; asleep only on
+            // ground flat enough to stand on as built.
+            let (lo, hi) = built.footprint();
+            let mut ground: Vec<Option<f32>> = Vec::new();
+            for k in 0..25 {
+                let p = lo + (hi - lo) * Vec2::new((k % 5) as f32, (k / 5) as f32) / 4.0;
+                let from = structures::carried(frame, at, Vec3::new(p.x, at.y + GROUND, p.y));
+                ground.push(world.raycast_static(from, from - up * (2.0 * GROUND)).map(|(t, _)| at.y + GROUND * (1.0 - 2.0 * t)));
+            }
+            let top = ground.iter().flatten().copied().fold(at.y, f32::max);
+            let rough = ground.iter().any(|g| g.is_none_or(|g| top - g > ROUGH));
+            for piece in &mut built.pieces {
+                piece.pos.y += top - at.y;
+                piece.asleep &= !rough;
+            }
+            built = built.stood(at, frame);
         }
-        let top = ground.iter().flatten().copied().fold(at.y, f32::max);
-        let rough = ground.iter().any(|g| g.is_none_or(|g| top - g > ROUGH));
-        for piece in &mut built.pieces {
-            piece.pos.y += top - at.y;
-            piece.asleep &= !rough;
-        }
-        built
+        (built, at, frame)
     };
     if built.pieces.is_empty() {
         return Err("Nothing to build");
@@ -1274,7 +1385,7 @@ pub fn erect(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld
     // Room for every piece of it: clear of the world, of what's about, and
     // of the player.
     let (p0, p1) = match player.mode {
-        MoveMode::Walk => (player.pos - Vec3::Y * HALF, player.pos + Vec3::Y * HALF),
+        MoveMode::Walk => (player.pos - player.up() * HALF, player.pos + player.up() * HALF),
         _ => (player.pos, player.pos),
     };
     let mut scratch = Vec::new();
@@ -1286,7 +1397,7 @@ pub fn erect(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld
             return Err("No room there");
         }
     }
-    Ok(built)
+    Ok((built, at, frame))
 }
 
 /// The bridge tool used: the first click is where it starts, the second
@@ -1309,10 +1420,13 @@ fn span(settings: &mut SpawnSettings, world: &mut CollisionWorld, player: &Playe
         return Err(format!("Too far for a bridge: {long:.0} m ({SPAN:.0} at most)"));
     }
     // (Its deck's top a little over the two points, so its ends lie on
-    // what they were clicked on, not in it.)
-    let over = Vec3::Y * (PLANK.1 + 0.03);
+    // what they were clicked on, not in it: over by the up at each, its
+    // deck across the way between them.)
+    let (up_from, up_to) = (world.pull.up(from), world.pull.up(point));
+    let over = PLANK.1 + 0.03;
     let planks = (long / PLANK.0).round().max(2.0) as u32;
-    Ok(structures::bridge(from + over, point + over, planks, settings.deck.max(0.2), PLANK.1, settings.stuff))
+    let up = (up_from + up_to).normalize_or(up_to);
+    Ok(structures::bridge_under(from + up_from * over, point + up_to * over, up, planks, settings.deck.max(0.2), PLANK.1, settings.stuff))
 }
 
 /// What the crosshair is on: the prop (if it's one), the point and the way
@@ -1425,17 +1539,20 @@ fn preview(
     if let Spawnable::Structure(structure) = kind {
         // Each piece's box where it would go (the box round them all, if
         // there are a great many); a cross, if it can't go there.
-        match erect(structure, &settings, &mut world, &player, &mut crate::maze::Rng::new(1)) {
-            Ok(built) if built.pieces.len() <= OUTLINED => {
+        match raise(structure, &settings, &mut world, &player, &mut crate::maze::Rng::new(1)) {
+            Ok((built, ..)) if built.pieces.len() <= OUTLINED => {
                 for p in &built.pieces {
                     gizmos.cube(Transform { translation: p.pos, rotation: p.rot, scale: p.shape.form().1 * 2.0 }, good);
                 }
             }
-            Ok(built) => {
-                let ((lo, hi), top) = (built.footprint(), built.top());
-                let low = built.pieces.iter().map(|p| p.pos.y - p.extent().y).fold(f32::MAX, f32::min);
-                let (middle, size) = (Vec3::new((lo.x + hi.x) * 0.5, (low + top) * 0.5, (lo.y + hi.y) * 0.5), Vec3::new(hi.x - lo.x, top - low, hi.y - lo.y));
-                gizmos.cube(Transform { translation: middle, rotation: Quat::IDENTITY, scale: size }, good);
+            Ok((built, at, frame)) => {
+                // (Square to the frame it's stood in.)
+                let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+                for p in &built.pieces {
+                    let (middle, reach) = (frame.local(p.pos - at), Piece { rot: frame.0.inverse() * p.rot, ..*p }.extent());
+                    (lo, hi) = (lo.min(middle - reach), hi.max(middle + reach));
+                }
+                gizmos.cube(Transform { translation: at + frame.out((lo + hi) * 0.5), rotation: frame.0, scale: hi - lo }, good);
             }
             Err(_) => {
                 let target = aim(&mut world, &player);
@@ -1466,27 +1583,32 @@ fn preview(
                 }
             },
             Spawnable::Loot(_) => {
-                let at = pos + Vec3::Y * FLOAT;
-                let facing = Quat::from_rotation_y(player.yaw);
-                gizmos.rect(Isometry3d::new(at, facing), Vec2::splat(0.6), good);
-                gizmos.line(pos, at - Vec3::Y * 0.3, good);
+                // (Over the floor along the up there: `rot` is the frame
+                // it's put down in.)
+                let (frame, up) = (Frame(rot), rot * Vec3::Y);
+                let at = pos + up * FLOAT;
+                gizmos.rect(Isometry3d::new(at, frame.turned(player.yaw)), Vec2::splat(0.6), good);
+                gizmos.line(pos, at - up * 0.3, good);
             }
             Spawnable::Creature(Species::Centipede) => {
                 // A centipede's head, on the floor, and the coil of its body round it.
-                let floor = pos - Vec3::Y * (HALF + RADIUS);
-                gizmos.sphere(Isometry3d::from_translation(floor + Vec3::Y * SEGMENT), SEGMENT, good);
-                let coil = Isometry3d::new(floor + Vec3::Y * 0.02, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+                let up = rot * Vec3::Y;
+                let floor = pos - up * (HALF + RADIUS);
+                gizmos.sphere(Isometry3d::from_translation(floor + up * SEGMENT), SEGMENT, good);
+                let coil = Isometry3d::new(floor + up * 0.02, rot * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
                 gizmos.circle(coil, 0.9, good);
             }
             Spawnable::Creature(species) => {
-                // What of it can be hit: a ball, or two with their sides joined.
+                // What of it can be hit: a ball, or two with their sides
+                // joined (as it stands, in the frame it's put down in).
                 let (a, b, r) = species.shape(pos, false);
+                let (a, b) = (pos + rot * (a - pos), pos + rot * (b - pos));
                 for at in [a, b] {
                     gizmos.sphere(Isometry3d::from_translation(at), r, good);
                 }
                 if a.distance(b) > 1e-3 {
                     for x in [-r, r] {
-                        gizmos.line(a + Vec3::X * x, b + Vec3::X * x, good);
+                        gizmos.line(a + rot * Vec3::X * x, b + rot * Vec3::X * x, good);
                     }
                 }
             }
@@ -1732,5 +1854,318 @@ mod tests {
             assert_eq!(kind.index(), k);
         }
         assert!(Loot::EVERY.into_iter().all(|l| Spawnable::ALL.contains(&Spawnable::Loot(l))));
+    }
+
+    /// A world of planetoids as the game has it (its collision world, with
+    /// its pull, and the world): one smooth ball of radius `r` at the
+    /// middle, inside a hollow one of `shell`'s radius if there's to be one.
+    fn planetoid(r: f32, shell: Option<f32>) -> (CollisionWorld, CurrentWorld) {
+        use crate::procedural::{Kind, PlanetoidSettings, ProcSettings, Shell};
+        let ball = PlanetoidSettings { count: 1, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, size: r, bridges: false, ..default() };
+        let planetoids = match shell {
+            Some(radius) => PlanetoidSettings { shell: Shell::Sphere, shell_radius: radius, shell_bumps: 0.0, ..ball },
+            None => ball,
+        };
+        let w = crate::procedural::generate(&ProcSettings { kind: Kind::Planetoids, planetoids, ..default() }, 1).expect("made");
+        let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+        world.pull = w.pull.clone();
+        (world, CurrentWorld { level: crate::Level::Procedural(Box::new(w)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 })
+    }
+
+    /// A body standing at `feet` on ground whose up is `up` (its frame
+    /// upright there), looking at `target`.
+    fn looking(feet: Vec3, up: Vec3, target: Vec3) -> Player {
+        let mut player = Player::default();
+        player.frame = Frame::upright(up);
+        player.pos = feet + up * (HALF + RADIUS + 0.02);
+        let d = player.frame.local((target - player.eye()).normalize());
+        (player.yaw, player.pitch) = ((-d.x).atan2(-d.z), d.y.asin());
+        player
+    }
+
+    /// [`looking`], flying `high` over the ground there (out of the way of
+    /// what's put down round the target).
+    fn hovering(feet: Vec3, up: Vec3, high: f32, target: Vec3) -> Player {
+        let mut player = looking(feet, up, target);
+        (player.mode, player.pos) = (MoveMode::Fly, feet + up * high);
+        let d = player.frame.local((target - player.eye()).normalize());
+        (player.yaw, player.pitch) = ((-d.x).atan2(-d.z), d.y.asin());
+        player
+    }
+
+    /// On a ball of radius `r` about the middle (or the inside of a hollow
+    /// one), the ground `metres` round from straight out along `out` (or
+    /// nearly: see below), the way round it going towards `way`. (A little
+    /// off the very point: where `out` is along an axis, the ball's mesh
+    /// has a corner, and a long ray straight through one can miss it.)
+    fn round(r: f32, out: Vec3, way: Vec3, metres: f32) -> Vec3 {
+        let out = (out + Vec3::new(0.013, 0.007, -0.011)).normalize();
+        let way = (way - out * way.dot(out)).normalize();
+        (out * (metres / r).cos() + way * (metres / r).sin()) * r
+    }
+
+    #[test]
+    fn things_are_put_standing_out_of_a_ball_wherever_it_is_aimed_at() {
+        // On top of a ball, on its side, under it and part way round; and
+        // on the inside of a hollow ball round it, heads to the middle.
+        let (mut ball, on_ball) = planetoid(20.0, None);
+        let (mut hollow, in_hollow) = planetoid(10.0, Some(60.0));
+        let s = SpawnSettings::default();
+        let slant = Vec3::new(0.3, -0.5, 0.8).normalize();
+        for (out, inside) in [(Vec3::Y, false), (Vec3::X, false), (Vec3::NEG_Y, false), (slant, false), (Vec3::X, true), (Vec3::NEG_Y, true)] {
+            let (world, current, r) = if inside { (&mut hollow, &in_hollow, 60.0) } else { (&mut ball, &on_ball, 20.0) };
+            // (The way up: out of the ball, or in to the middle.)
+            let up_at = |p: Vec3| if inside { -p.normalize() } else { p.normalize() };
+            let height = |p: Vec3| if inside { r - p.length() } else { p.length() - r };
+            let way = out.any_orthonormal_vector();
+            let player = looking(round(r, out, way, 4.0), up_at(round(r, out, way, 4.0)), round(r, out, way, 0.0));
+            let target = aim(world, &player);
+            let up = up_at(target.0);
+            assert!(target.0.distance(round(r, out, way, 0.0)) < 0.2 && target.1.dot(up) > 0.99, "{out} {inside}: aimed at {target:?}");
+            // (Facing away from the player, across the ground there.)
+            let ahead = |pos: Vec3, rot: Quat| {
+                let away = pos - player.pos;
+                (rot * Vec3::NEG_Z).dot((away - up * away.dot(up)).normalize())
+            };
+            for kind in [Spawnable::Cube, Spawnable::Creature(Species::Walker), Spawnable::Vehicle(Kind::Jeep), Spawnable::Loot(Loot::Health)] {
+                let what = format!("{kind:?} at {out}{}", if inside { " inside" } else { "" });
+                let (pos, rot) = place(kind, s.shape(kind), target, world, &player, current).unwrap_or_else(|| panic!("{what}: no room"));
+                // Right there, the way up there is up for it: on the
+                // ground, out of it along the up (not along y).
+                let over = match kind {
+                    Spawnable::Cube => 0.52,
+                    Spawnable::Creature(_) => HALF + RADIUS + 0.05,
+                    Spawnable::Vehicle(_) => 0.03,
+                    _ => 0.0,
+                };
+                assert!((rot * Vec3::Y).dot(up) > 0.999, "{what}: its up is {}, not {up}", rot * Vec3::Y);
+                assert!((height(pos) - over).abs() < 0.08 && (pos - target.0 - up * over).length() < 0.08, "{what}: at {pos}, {} over", height(pos));
+                if matches!(kind, Spawnable::Cube | Spawnable::Vehicle(_)) {
+                    assert!(ahead(pos, rot) > 0.99, "{what}: facing {}", rot * Vec3::NEG_Z);
+                }
+            }
+            // A creature put there stands in that frame from the start: a
+            // centipede's coiled along the up there too.
+            let mut rng = crate::maze::Rng::new(2);
+            let (pos, rot) = place(Spawnable::Creature(Species::Centipede), Shape::Box(Vec3::ONE), target, world, &player, current).expect("room");
+            let brain = standing(Brain::new(Species::Centipede, pos, 1.0, &mut rng), Frame(rot));
+            assert!(brain.body.up().dot(up) > 0.999 && brain.up.dot(up) > 0.999, "{out}: {}", brain.body.up());
+            assert!(brain.segments.iter().all(|g| g.pos.distance(pos - up * (HALF + RADIUS - SEGMENT)) < 1e-3 && g.up.dot(up) > 0.999));
+        }
+        // In a level world, a creature's left as it was made.
+        let brain = Brain::new(Species::Walker, Vec3::ONE, 1.0, &mut crate::maze::Rng::new(3));
+        let (yaw, kept) = (brain.body.yaw, standing(brain, Frame::LEVEL));
+        assert!(kept.body.frame == Frame::LEVEL && kept.up == Vec3::Y && kept.body.yaw == yaw);
+    }
+
+    #[test]
+    fn room_is_looked_for_along_the_up_where_it_is_put() {
+        // On the side of a ball: with a crate where a walker would stand, it
+        // goes over the crate, out along the up there; with one beside
+        // where it would stand (along y: across the ground there), it stands
+        // where it would.
+        let (mut world, current) = planetoid(20.0, None);
+        let (out, way) = (Vec3::X, Vec3::Z);
+        let player = looking(round(20.0, out, way, 4.0), round(20.0, out, way, 4.0).normalize(), round(20.0, out, way, 0.0));
+        let target = aim(&mut world, &player);
+        let up = target.0.normalize();
+        let walker = Spawnable::Creature(Species::Walker);
+        let (form, half) = Shape::Box(Vec3::ONE).form();
+        let crate_at = |pos: Vec3| Obb { pos, rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form };
+        for (crate_, over) in [(target.0 + up * 0.5, 1.9), (target.0 + up * (HALF + RADIUS + 0.05) + Vec3::Y, HALF + RADIUS + 0.05)] {
+            *world.boxes_mut() = vec![crate_at(crate_)];
+            let (pos, _) = place(walker, Shape::Box(Vec3::ONE), target, &mut world, &player, &current).expect("room");
+            let rise = (pos - target.0).dot(up);
+            assert!((rise - over).abs() < 0.03 && (pos - target.0 - up * rise).length() < 1e-3, "{rise} up, {} aside", (pos - target.0 - up * rise).length());
+        }
+    }
+
+    #[test]
+    fn going_over_the_ground_keeps_to_it_round_a_small_ball() {
+        // Eight metres on from the top of a ball of six, heading the same
+        // way all along: over its shoulder and down its side, the frame
+        // carried round with it, the ground found right under where it ends
+        // (looked for no further than 0.3 m either way).
+        let (mut world, _) = planetoid(6.0, None);
+        let from = Vec3::new(0.07, 10.0, 0.05);
+        let top = from + Vec3::NEG_Y * (10.0 * world.raycast(from, from + Vec3::NEG_Y * 10.0).expect("the top").0);
+        let (at, n, frame) = over_ground(&mut world, top, Frame::upright(top.normalize()), Vec3::NEG_Z * 8.0, 0.3, true).expect("ground there");
+        let round = 8.0f32 / 6.0;
+        assert!(at.distance(Vec3::new(0.07, 6.0 * round.cos(), -6.0 * round.sin())) < 0.15 && n.dot(at.normalize()) > 0.99, "at {at}");
+        assert!(frame.up().dot(at.normalize()) > 0.999 && frame.facing(0.0).distance(Vec3::new(0.0, -round.sin(), -round.cos())) < 0.03, "facing {}", frame.facing(0.0));
+    }
+
+    #[test]
+    fn several_are_spread_over_the_ground_round_where_it_is_aimed_and_round_a_small_ball() {
+        // Thirty walkers on a big ball and on a little one (where so many
+        // go a good way round it), on top, at the side and underneath.
+        let walker = Spawnable::Creature(Species::Walker);
+        for r in [20.0, 6.0] {
+            let (mut world, current) = planetoid(r, None);
+            for out in [Vec3::Y, Vec3::X, Vec3::NEG_Y] {
+                let way = out.any_orthonormal_vector();
+                let player = hovering(round(r, out, way, 3.0), round(r, out, way, 3.0).normalize(), 4.0, round(r, out, way, 0.0));
+                let spots = layout(walker, Shape::Box(Vec3::ONE), 30, &mut world, &player, &current);
+                assert_eq!(spots.len(), 30, "on a ball of {r} at {out}");
+                for (k, (pos, rot)) in spots.iter().enumerate() {
+                    // Each standing on the ground under it, along the up
+                    // there; none too near another.
+                    let up = pos.normalize();
+                    assert!((pos.length() - r - (HALF + RADIUS + 0.05)).abs() < 0.08 && (rot * Vec3::Y).dot(up) > 0.999, "on a ball of {r}: at {pos}, up {}", rot * Vec3::Y);
+                    assert!(spots[..k].iter().all(|(q, _)| q.distance(*pos) > 1.1));
+                }
+                // About the point: the first right there, the rest round it.
+                let middle = round(r, out, way, 0.0);
+                assert!(spots[0].0.distance(middle + middle.normalize() * (HALF + RADIUS + 0.05)) < 0.1);
+                let furthest = spots.iter().map(|(p, _)| p.angle_between(middle) * r).fold(0.0, f32::max);
+                assert!(furthest < 10.0, "on a ball of {r}: one {furthest} m round");
+            }
+        }
+    }
+
+    #[test]
+    fn on_a_block_things_stand_out_of_its_faces_and_round_its_edges() {
+        // A world of a ball and a block beside it (the first seed that has
+        // one): looking at the middle of the block's face furthest from the
+        // ball, then towards that face's edge, standing on the face.
+        use crate::procedural::pull::Core;
+        let (mut world, current, block) = (1..40)
+            .find_map(|seed| {
+                use crate::procedural::{Kind, PlanetoidSettings, ProcSettings};
+                let planetoids = PlanetoidSettings { count: 2, variety: 0.0, shapes: 1.0, bumps: 0.0, trees: 0.0, bridges: false, ..default() };
+                let w = crate::procedural::generate(&ProcSettings { kind: Kind::Planetoids, planetoids, ..default() }, seed).ok()?;
+                let block = *w.pull.masses().get(1).filter(|m| matches!(m.core, Core::Box { half } if half.min_element() > 2.0))?;
+                let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+                world.pull = w.pull.clone();
+                Some((world, CurrentWorld { level: crate::Level::Procedural(Box::new(w)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 }, block))
+            })
+            .expect("a block");
+        let Core::Box { half } = block.core else { unreachable!() };
+        let ball = world.pull.masses()[0].at;
+        let k = (0..6).min_by(|a, b| {
+            let face = |k: usize| (block.rot * (Vec3::AXES[k / 2] * if k.is_multiple_of(2) { 1.0 } else { -1.0 })).dot(ball - block.at);
+            face(*a).total_cmp(&face(*b))
+        });
+        let k = k.expect("a face");
+        let (axis, sign) = (k / 2, if k.is_multiple_of(2) { 1.0 } else { -1.0 });
+        let normal = block.rot * (Vec3::AXES[axis] * sign);
+        let side = (axis + 1) % 3;
+        let on_face = |a: f32| block.at + block.rot * (Vec3::AXES[axis] * sign * (half[axis] + block.radius) + Vec3::AXES[side] * a);
+        let s = SpawnSettings::default();
+        for (from, to) in [(on_face(-3.0), on_face(0.0)), (on_face(half[side] - 2.5), on_face(half[side] + 2.0) - normal * 1.0)] {
+            let player = looking(from, normal, to);
+            let target = aim(&mut world, &player);
+            let up = world.pull.up(target.0);
+            for kind in [Spawnable::Cube, Spawnable::Creature(Species::Walker), Spawnable::Vehicle(Kind::Motorcycle)] {
+                let (pos, rot) = place(kind, s.shape(kind), target, &mut world, &player, &current).unwrap_or_else(|| panic!("{kind:?}: no room at {target:?}"));
+                assert!((rot * Vec3::Y).dot(up) > 0.999 && (pos - target.0).normalize().dot(up) > 0.99, "{kind:?}: at {pos} up {}, the up there {up}", rot * Vec3::Y);
+            }
+        }
+        // A tower in the middle of the face: out of it, and asleep (the
+        // face is flat).
+        let player = looking(on_face(-3.0), normal, on_face(0.0));
+        let at = aim(&mut world, &player).0;
+        let tower = erect(Structure::Tower, &SpawnSettings { wide: 3, high: 8, block: 0.5, ..default() }, &mut world, &player, &mut crate::maze::Rng::new(1)).expect("room");
+        for p in &tower.pieces {
+            let rise = (p.pos - at).dot(normal);
+            assert!((p.rot * Vec3::Y).dot(normal) > 0.9999 && rise > 0.24 && rise < 4.0 && p.asleep, "a block {rise} out, up {}", p.rot * Vec3::Y);
+        }
+        // (The second was round the edge: up there leans over it.)
+        let player = looking(on_face(half[side] - 2.5), normal, on_face(half[side] + 2.0) - normal * 1.0);
+        let point = aim(&mut world, &player).0;
+        let up = world.pull.up(point);
+        assert!(up.dot(normal) < 0.995 && up.dot(block.rot * Vec3::AXES[side]) > 0.05, "{up}");
+    }
+
+    #[test]
+    fn structures_stand_out_of_a_ball_and_a_heap_drops_onto_it_from_over_the_ground() {
+        let (mut world, _) = planetoid(20.0, None);
+        let mut rng = crate::maze::Rng::new(5);
+        let s = SpawnSettings { wide: 2, high: 6, block: 0.5, many: 12, ..default() };
+        for out in [Vec3::Y, Vec3::X, Vec3::NEG_Y, Vec3::new(0.0, -0.6, 0.8).normalize()] {
+            let way = out.any_orthonormal_vector();
+            let player = looking(round(20.0, out, way, 4.0), round(20.0, out, way, 4.0).normalize(), round(20.0, out, way, 0.0));
+            let at = aim(&mut world, &player).0;
+            let up = at.normalize();
+            // A tower: every block upright along the up at its base, its
+            // courses stacked along it.
+            let tower = erect(Structure::Tower, &s, &mut world, &player, &mut rng).unwrap_or_else(|why| panic!("{out}: {why}"));
+            assert_eq!(tower.pieces.len(), 24);
+            for p in &tower.pieces {
+                let rise = (p.pos - at).dot(up);
+                let course = (rise / 0.5 - 0.5).round();
+                assert!((p.rot * Vec3::Y).dot(up) > 0.9999, "{out}: a block's up is {}", p.rot * Vec3::Y);
+                assert!((rise - (course + 0.5) * 0.5).abs() < 0.02 && (0.0..6.0).contains(&course) && (p.pos - at - up * rise).length() < 0.4, "{out}: a block {rise} up");
+            }
+            // A heap: dropped from over the ground there, along the up.
+            let heap = erect(Structure::Heap, &s, &mut world, &player, &mut rng).unwrap_or_else(|why| panic!("{out}: {why}"));
+            for p in &heap.pieces {
+                let rise = (p.pos - at).dot(up);
+                assert!(rise > DROP && (p.pos - at - up * rise).length() < 3.0 && !p.asleep, "{out}: a crate {rise} up, {} aside", (p.pos - at - up * rise).length());
+            }
+            // Nothing overhead to hang pendulums from.
+            assert!(erect(Structure::Pendulums, &s, &mut world, &player, &mut rng).is_err_and(|why| why.starts_with("Nothing overhead")));
+        }
+    }
+
+    #[test]
+    fn dominoes_follow_a_small_ball_round_and_a_tower_stands_inside_a_hollow_one() {
+        // A long run on a little ball: each one stood on the ground under
+        // it, upright there, the next as far on as on the level.
+        let (mut small, _) = planetoid(8.0, None);
+        let mut rng = crate::maze::Rng::new(6);
+        let s = SpawnSettings { block: 0.5, many: 24, ..default() };
+        let (out, way) = (Vec3::X, Vec3::Z);
+        let player = looking(round(8.0, out, way, 2.5), round(8.0, out, way, 2.5).normalize(), round(8.0, out, way, 0.0));
+        let run = erect(Structure::Dominoes, &s, &mut small, &player, &mut rng).expect("room");
+        assert_eq!(run.pieces.len(), 24);
+        for (k, p) in run.pieces.iter().enumerate() {
+            let up = p.pos.normalize();
+            assert!((p.pos.length() - 8.0 - 0.25).abs() < 0.06 && (p.rot * Vec3::Y).dot(up) > 0.999, "domino {k} at {p:?}");
+            assert!(k == 0 || (p.pos.distance(run.pieces[k - 1].pos) - 0.3).abs() < 0.05, "domino {k}");
+        }
+        let first = run.pieces[0].pos.normalize();
+        let last = run.pieces[23].pos.normalize();
+        assert!(first.angle_between(last) * 8.0 > 5.5, "the run goes only {} m round", first.angle_between(last) * 8.0);
+        // Inside a hollow ball, a tower on its wall stands in towards the
+        // middle; pendulums under the ball in the middle would go up onto
+        // it rather than hang.
+        let (mut hollow, _) = planetoid(10.0, Some(45.0));
+        let s = SpawnSettings { wide: 3, high: 8, block: 0.5, ..default() };
+        for out in [Vec3::NEG_Y, Vec3::X] {
+            let way = out.any_orthonormal_vector();
+            let player = looking(round(45.0, out, way, 4.0), -round(45.0, out, way, 4.0).normalize(), round(45.0, out, way, 0.0));
+            let at = aim(&mut hollow, &player).0;
+            let tower = erect(Structure::Tower, &s, &mut hollow, &player, &mut rng).unwrap_or_else(|why| panic!("{out}: {why}"));
+            for p in &tower.pieces {
+                let rise = (p.pos - at).dot(-at.normalize());
+                assert!((p.rot * Vec3::Y).dot(-at.normalize()) > 0.9999 && rise > 0.2 && rise < 4.0, "{out}: a block {rise} in, up {}", p.rot * Vec3::Y);
+            }
+            let s = SpawnSettings { wide: 5, block: 0.6, long: 2.0, ..default() };
+            let hung = erect(Structure::Pendulums, &s, &mut hollow, &player, &mut rng);
+            assert!(hung.is_err_and(|why| why.ends_with("pull them up onto it")), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_bridge_from_one_click_to_the_next_on_the_side_of_a_ball_lies_across_its_up() {
+        let (mut world, _) = planetoid(20.0, None);
+        let (out, way) = (Vec3::X, Vec3::Z);
+        let feet = round(20.0, out, way, 4.0);
+        let mut s = SpawnSettings { chosen: Spawnable::Structure(Structure::Bridge), deck: 1.0, ..default() };
+        let [a, b] = [Vec3::Y * 1.5, Vec3::NEG_Y * 1.5].map(|off| looking(feet, feet.normalize(), round(20.0, out, way, 0.0) + off));
+        let clicked = [aim(&mut world, &a).0, aim(&mut world, &b).0];
+        assert!(span(&mut s, &mut world, &a).is_err());
+        let built = span(&mut s, &mut world, &b).expect("a bridge");
+        // Its ends a little over the ground where they were clicked, by the
+        // up at each (half a plank under its deck's top); its deck facing
+        // up between them.
+        let (first, last) = (built.links[0].a.point, built.links[built.links.len() - 1].a.point);
+        for (end, at) in [(first, clicked[0]), (last, clicked[1])] {
+            assert!(end.distance(at + at.normalize() * (PLANK.1 + 0.03 - PLANK.1 * 0.5)) < 0.02, "an end at {end}, {} over", end.length() - 20.0);
+        }
+        for p in &built.pieces {
+            assert!((p.rot * Vec3::Y).dot(p.pos.normalize()) > 0.99, "a plank's up {}", p.rot * Vec3::Y);
+        }
     }
 }

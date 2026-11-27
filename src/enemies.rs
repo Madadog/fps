@@ -4570,15 +4570,18 @@ fn populate(
             if k % flock == 0 {
                 home = cells[rng.below(cells.len())];
             }
-            let jitter = Vec3::new(rand(rng, -0.8, 0.8), 0.0, rand(rng, -0.8, 0.8)) * if flock > 1 { 1.6 } else { 1.0 };
+            // (Standing the way up is there, a little aside across the
+            // ground.)
+            let (eye, frame) = (current.cell_eye(home), crate::procedural::pull::Frame::upright(current.up(current.cell_eye(home))));
+            let jitter = frame.out(Vec3::new(rand(rng, -0.8, 0.8), 0.0, rand(rng, -0.8, 0.8)) * if flock > 1 { 1.6 } else { 1.0 });
             let pos = match species {
-                Species::Fly => current.cell_eye(home) + Vec3::Y * rand(rng, 0.0, 1.0),
-                _ => current.cell_eye(home) - Vec3::Y * player::EYE,
+                Species::Fly => eye + current.up(eye) * rand(rng, 0.0, 1.0),
+                _ => eye - current.up(eye) * player::EYE,
             };
             // Some armed (ghosts all are, with their own).
             let weapon = if rand(rng, 0.0, 1.0) < s.armed { arms(rng) } else { Weapon::Empty };
             let brain = Brain::new(species, pos + jitter, s.toughness, rng).with_weapon(weapon);
-            spawn(&mut commands, &assets, brain.with_length(s.centipede_length as usize), rng);
+            spawn(&mut commands, &assets, crate::spawn::standing(brain.with_length(s.centipede_length as usize), frame), rng);
         }
     }
 }
