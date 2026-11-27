@@ -2378,16 +2378,17 @@ fn walker_forearm_turned(centre: Vec3, turn: Quat, target: Vec3, raise: f32) -> 
 }
 
 /// Where the muzzle is of the `weapon` a walker standing at `centre`,
-/// facing `yaw`, holds up at `target`: posed standing, which is near enough
-/// while it moves too. For the line along a shot.
-pub fn walker_muzzle(centre: Vec3, yaw: f32, target: Vec3, weapon: Weapon) -> Vec3 {
-    walker_forearm(centre, yaw, target, 1.0).mul_transform(hand_grip(weapon, 1.0, true)).transform_point(muzzle_of(weapon))
+/// turned `turn` (its frame turned to its heading: `Frame::turned`), holds
+/// up at `target`: posed standing, which is near enough while it moves too.
+/// For the line along a shot.
+pub fn walker_muzzle(centre: Vec3, turn: Quat, target: Vec3, weapon: Weapon) -> Vec3 {
+    walker_forearm_turned(centre, turn, target, 1.0).mul_transform(hand_grip(weapon, 1.0, true)).transform_point(muzzle_of(weapon))
 }
 
-/// Where the hand is of a walker standing at `centre`, facing `yaw`, with
+/// Where the hand is of a walker standing at `centre`, turned `turn`, with
 /// its arm out at `target`: where it throws from.
-pub fn walker_hand(centre: Vec3, yaw: f32, target: Vec3) -> Vec3 {
-    walker_forearm(centre, yaw, target, 1.0).transform_point(HAND_GRIP)
+pub fn walker_hand(centre: Vec3, turn: Quat, target: Vec3) -> Vec3 {
+    walker_forearm_turned(centre, turn, target, 1.0).transform_point(HAND_GRIP)
 }
 
 /// Where a creature without hands (a fly, a ghost) carries its weapon,
@@ -2410,11 +2411,16 @@ fn float_grip(hold: Vec3, weapon: Weapon, at: Vec3, shown: bool) -> Transform {
     Transform { translation: hold + offset, rotation, scale: Vec3::splat(if shown { scale } else { 1e-4 }) }
 }
 
-/// Where the muzzle is of a `weapon` floating at `hold` from `pos`, pointed
+/// Where the muzzle is of a `weapon` floating at `hold` from `pos` (in the
+/// frame `frame` its creature stands in, as it lies in the world), pointed
 /// at `target`.
-pub fn float_muzzle(pos: Vec3, hold: Vec3, target: Vec3, weapon: Weapon) -> Vec3 {
-    let grip = float_grip(hold, weapon, target - pos, true);
-    Transform::from_translation(pos).mul_transform(grip).transform_point(muzzle_of(weapon))
+pub fn float_muzzle(pos: Vec3, frame: Quat, hold: Vec3, target: Vec3, weapon: Weapon) -> Vec3 {
+    if frame == Quat::IDENTITY {
+        let grip = float_grip(hold, weapon, target - pos, true);
+        return Transform::from_translation(pos).mul_transform(grip).transform_point(muzzle_of(weapon));
+    }
+    let grip = float_grip(hold, weapon, frame.inverse() * (target - pos), true);
+    Transform::from_translation(pos).with_rotation(frame).mul_transform(grip).transform_point(muzzle_of(weapon))
 }
 
 /// What armed creatures hold: raised at what they're aiming at, kicking
@@ -2437,8 +2443,12 @@ fn hold_weapons(
         let rate = if aiming { 20.0 } else { 5.0 };
         held.raise += ((aiming as u8 as f32) - held.raise) * (1.0 - (-rate * dt).exp());
         let shown = b.alive() && b.holding();
+        // (In its frame, which it stands in.)
         let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::new(0.0, -0.2, -10.0);
-        let target = b.aim.unwrap_or(b.body.pos + ahead) - b.body.pos;
+        let target = match b.body.frame.level() {
+            true => b.aim.unwrap_or(b.body.pos + ahead) - b.body.pos,
+            false => b.aim.map_or(ahead, |at| b.body.frame.local(at - b.body.pos)),
+        };
         if let Some(model) = held.model
             && let Ok(mut tf) = transforms.get_mut(model)
         {
@@ -2488,7 +2498,7 @@ fn needs_pose(b: &Brain, (far, thought): (bool, bool), rig: &Rig, seen: bool) ->
 fn in_view(frustum: &bevy::camera::primitives::Frustum, b: &Brain) -> bool {
     let (centre, radius) = match b.species {
         Species::Centipede => (b.body.pos, b.segments.len() as f32 * crate::enemies::SPACING + 1.0),
-        species => (b.body.pos + Vec3::Y * species.lift(), species.size() * 0.75 + 1.0),
+        species => (b.body.pos + b.body.up() * species.lift(), species.size() * 0.75 + 1.0),
     };
     frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: centre.into(), radius }, true)
 }
@@ -2525,8 +2535,9 @@ pub(crate) fn animate_creatures(
         effects::tear_off(commands, gibs, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
     };
     // A part broken into `shards` instead, each flung out from its middle
-    // (as hard as `hard`), on as fast as `vel`, tumbling.
-    let shatter = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, global: GlobalTransform, shards: &Shards, material: Handle<StandardMaterial>, vel: Vec3, hard: f32| {
+    // (as hard as `hard`) and up (`up`, as its creature stands), on as fast
+    // as `vel`, tumbling.
+    let shatter = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, global: GlobalTransform, shards: &Shards, material: Handle<StandardMaterial>, (vel, up): (Vec3, Vec3), hard: f32| {
         let (scale, rot, at) = global.to_scale_rotation_translation();
         let mut seed = part.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut rand = || {
@@ -2537,8 +2548,8 @@ pub(crate) fn animate_creatures(
         let whole = shards.iter().map(|s| s.1).sum::<Vec3>() / shards.len().max(1) as f32;
         for (mesh, centre, half) in shards {
             let middle = at + rot * (*centre * scale);
-            let out = (rot * (*centre - whole)).normalize_or(Vec3::Y);
-            let vel = vel + (out * (2.2 + rand().abs() * 1.5) + Vec3::Y * (1.5 + rand().abs() * 1.5)) * hard;
+            let out = (rot * (*centre - whole)).normalize_or(up);
+            let vel = vel + (out * (2.2 + rand().abs() * 1.5) + up * (1.5 + rand().abs() * 1.5)) * hard;
             let spin = Vec3::new(rand(), rand(), rand()) * 12.0;
             let radius = (*half * scale.abs()).min_element().clamp(0.02, 0.3);
             let life = 5.0 + 3.0 * rand().abs();
@@ -2557,17 +2568,19 @@ pub(crate) fn animate_creatures(
         let hard = if b.species == Species::Bomber { 2.0 } else { 1.0 };
         let colour = if b.species.tinted() { b.colour } else { 0 };
         let mut left = gibs.budget(shattering(b.species).iter().map(|(_, n)| n).sum());
+        // (Out and up as it stands.)
+        let f = b.body.frame;
         for (k, (&part, &(out, spin))) in rig.parts.iter().zip(&rig.scatter).enumerate() {
             let Some(global) = at(part) else { continue };
             let material = material(part).unwrap_or_else(|| skin(&assets, b));
             let breaks = shattering(b.species).iter().any(|(at, _)| *at == k);
             if let Some(shards) = assets.shards.get(&(b.species, colour, k)).filter(|s| breaks && s.len() <= left) {
                 left -= shards.len();
-                shatter(commands, gibs, part, global, shards, material, b.body.vel * 0.5, hard);
+                shatter(commands, gibs, part, global, shards, material, (b.body.vel * 0.5, f.up()), hard);
                 continue;
             }
             let from = (global.translation() - centre).normalize_or_zero();
-            let vel = b.body.vel * 0.5 + (out * 1.4 + from * 1.5) * hard;
+            let vel = b.body.vel * 0.5 + (f.out(out) * 1.4 + from * 1.5) * hard;
             fling(commands, gibs, part, global, material, vel, spin);
         }
     };
@@ -2586,17 +2599,19 @@ pub(crate) fn animate_creatures(
                         (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
                     };
                     let skin = assets.body[c.brain.colour].clone();
-                    // Its body (or head) in pieces, the rest whole.
+                    // Its body (or head) in pieces, the rest whole (up as
+                    // its body stands).
+                    let f = c.brain.body.frame;
                     let kind = if segment.eyes.is_some() { centipede::HEAD } else { centipede::BODY };
                     let mut pieces = vec![(segment.legs[0], skin.clone()), (segment.legs[1], skin.clone())];
                     match assets.shards.get(&(Species::Centipede, c.brain.colour, kind)).zip(posed(segment.body)) {
-                        Some((shards, at)) => shatter(&mut commands, &mut gibs, segment.body, at, shards, skin.clone(), Vec3::Y * 0.5, 1.0),
+                        Some((shards, at)) => shatter(&mut commands, &mut gibs, segment.body, at, shards, skin.clone(), (f.up() * 0.5, f.up()), 1.0),
                         None => pieces.push((segment.body, skin.clone())),
                     }
                     pieces.extend(segment.eyes.map(|e| (e, assets.glow.clone())));
                     pieces.extend(segment.fangs.into_iter().flatten().map(|e| (e, skin.clone())));
                     for (part, material) in pieces {
-                        let vel = Vec3::new(rand() * 2.5, 2.0 + rand().abs() * 2.5, rand() * 2.5);
+                        let vel = f.out(Vec3::new(rand() * 2.5, 2.0 + rand().abs() * 2.5, rand() * 2.5));
                         let spin = Vec3::new(rand(), rand(), rand()) * 10.0;
                         if let Some(at) = posed(part) {
                             fling(&mut commands, &mut gibs, part, at, material, vel, spin);
@@ -2763,6 +2778,13 @@ pub(crate) fn animate_creatures(
             if !hits.is_empty() {
                 let middle = |part: &Entity| looks.get(*part).ok().and_then(|(_, _, bounds)| bounds).map_or(Vec3::ZERO, |a| a.center.into());
                 let middles: Vec<Vec3> = rig.parts.iter().map(middle).collect();
+                // (The model's in its body's frame, which it stands in: the
+                // hits as they come at it in that.)
+                let f = b.body.frame;
+                let hits: Vec<Flinch> = match f.level() {
+                    true => hits,
+                    false => hits.iter().map(|h| Flinch { at: b.body.pos + f.local(h.at - b.body.pos), dir: f.local(h.dir), share: h.share }).collect(),
+                };
                 take_hits(&mut rig.flinch, b.species, &hits, (b.body.pos, &root), (joints_of(b.species), &pose, &middles), pivot);
             }
             rig.flinch.step(dt);
@@ -2789,7 +2811,7 @@ pub(crate) fn animate_creatures(
             if !rig.torn {
                 rig.torn = true;
                 ragdolls.torn(&mut commands, rig.root);
-                let centre = b.body.pos + Vec3::Y * (b.species.size() * 0.4 + b.species.lift());
+                let centre = b.body.pos + b.body.up() * (b.species.size() * 0.4 + b.species.lift());
                 let material = |part: Entity| parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone()));
                 come_apart(&mut commands, &mut gibs, (&*rig, b), &posed, centre, &material);
             }
@@ -2930,14 +2952,19 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, root: &mut Transform, pose:
     let b = &c.brain;
     if let Some(seat) = b.body.seat {
         let standing = Motion { phase: 0.0, pace: 0.0, air: 0.0, rising: 0.5, flying: false, time: rig.time };
-        let at = seat_root(&seat);
-        *root = Transform::from_translation(at.translation - b.body.pos).with_rotation(at.rotation);
+        // (As it sits in the world: in its body's frame, which the model's
+        // in.)
+        let (at, f) = (seat_root(&seat), b.body.frame);
+        *root = match f.level() {
+            true => Transform::from_translation(at.translation - b.body.pos).with_rotation(at.rotation),
+            false => Transform::from_translation(f.local(at.translation - b.body.pos)).with_rotation(f.0.inverse() * at.rotation),
+        };
         for (p, local) in pose.iter_mut().zip(part_transforms(&in_seat(body_pose(&standing), &seat))) {
             *p = local;
         }
         return;
     }
-    let speed = Vec2::new(b.body.vel.x, b.body.vel.z).length();
+    let speed = pace(b);
     // A full stride (two steps) every 1.7 m.
     rig.phase = (rig.phase + speed * dt * TAU / 1.7) % TAU;
     let stride = (speed / 2.8).min(1.0);
@@ -2987,8 +3014,16 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, root: &mut Transform, pose:
     // bow drawn.
     let Some(raise) = rig.held.as_ref().map(|h| h.raise).filter(|r| *r > 0.01) else { return };
     let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z * 10.0;
-    let shoulder = b.body.pos + root.transform_point(globals(local)[ARMS[1]].translation);
-    let aim = root.rotation.inverse() * (b.aim.unwrap_or(b.body.pos + ahead) - shoulder).normalize_or(Vec3::NEG_Z);
+    let shoulder = root.transform_point(globals(local)[ARMS[1]].translation);
+    // (Where it aims, in its body's frame, which the model's in.)
+    let f = b.body.frame;
+    let aim = match f.level() {
+        true => {
+            let shoulder = b.body.pos + shoulder;
+            root.rotation.inverse() * (b.aim.unwrap_or(b.body.pos + ahead) - shoulder).normalize_or(Vec3::NEG_Z)
+        }
+        false => root.rotation.inverse() * (b.aim.map_or(ahead, |at| f.local(at - b.body.pos)) - shoulder).normalize_or(Vec3::NEG_Z),
+    };
     let t = b.since_attack;
     let swing = match b.weapon {
         Weapon::Javelin if t < 0.4 => 0.5 - 0.9 * smoothstep(0.0, 0.3, t),
@@ -3014,7 +3049,7 @@ fn fly_pose(rig: &mut Rig, b: &Brain, dt: f32, hurt: f32, root: &mut Transform, 
     root.translation = Vec3::Y * 0.05 * (2.3 * t).sin() - ahead * (0.3 * wind);
     // The eye follows what it's after, else looks where it goes.
     let target = match b.focus {
-        Some(at) => facing(at - b.body.pos),
+        Some(at) => facing(b.body.frame.local(at - b.body.pos)),
         None => Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(b.body.pitch),
     };
     rig.gaze = rig.gaze.slerp(target, 1.0 - (-8.0 * dt).exp());
@@ -3034,7 +3069,7 @@ fn ghost_pose(rig: &mut Rig, b: &Brain, hurt: f32, root: &mut Transform, pose: &
     use ghost::*;
     let t = rig.time;
     let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z;
-    let going = (b.body.vel.dot(ahead) / 4.0).clamp(-1.0, 1.0);
+    let going = (b.body.frame.local(b.body.vel).dot(ahead) / 4.0).clamp(-1.0, 1.0);
     root.translation.y = 0.06 * (2.2 * t).sin();
     // Winding up: rearing back, swelling.
     let wind = ease_in_out(b.winding());
@@ -3050,9 +3085,9 @@ fn ease_in_out(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// How fast it's going over the ground.
+/// How fast it's going over the ground (across its own: in its frame).
 fn pace(b: &Brain) -> f32 {
-    Vec2::new(b.body.vel.x, b.body.vel.z).length()
+    if b.body.frame.level() { Vec2::new(b.body.vel.x, b.body.vel.z).length() } else { b.body.ground_speed() }
 }
 
 /// A brute plodding, its fists swinging; stamping and beating the air
@@ -3287,7 +3322,10 @@ fn centipede_pose(
     let speed = b.body.vel.length();
     rig.phase = (rig.phase + (1.5 + speed) * 6.0 * dt) % (TAU * 100.0);
     let stride = 0.15 + 0.35 * (speed / 3.0).min(1.0);
-    let ahead = Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z;
+    // (Each segment worked out where it is in the world, then put in its
+    // body's frame, which the model's in.)
+    let f = b.body.frame;
+    let ahead = f.turned(b.body.yaw) * Vec3::NEG_Z;
     let skin = &assets.body[b.colour];
     let winding = b.winding();
     // Rearing up with the wind-up, then (the bite done) settling back down
@@ -3331,6 +3369,9 @@ fn centipede_pose(
             if let (Some(shove), Some(turn)) = (rig.flinch.shoves.get(k), rig.flinch.turns.get(k)) {
                 tf.translation += shove.off.clamp_length_max(FLINCH_MOST.3);
                 tf.rotation = Quat::from_scaled_axis(turn.off.clamp_length_max(FLINCH_MOST.2)) * tf.rotation;
+            }
+            if !f.level() {
+                (tf.translation, tf.rotation) = (f.local(tf.translation), f.0.inverse() * tf.rotation);
             }
         }
         for (side, &leg) in s.legs.iter().enumerate() {

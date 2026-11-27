@@ -215,7 +215,10 @@
 //!   fps pos vel grounded hover dash mode heading frame (which way up is for
 //!   the body) turn boom cells tris gen
 //!   stuck health kills deaths weapon ammo clip reloading holding ride
-//!   reload coast balls out creatures spawned driving seat sway speed gear
+//!   reload coast balls out creatures ground (how the creatures stand: the
+//!   most any is off the ground under it, how many on foot are well off
+//!   it, how far any on it is turned from the way up there) spawned
+//!   driving seat sway speed gear
 //!   revs up near wear burning lamps lid props joins edits note error frozen
 //!   free glider rope menus physics slowest; a picture's files always; else
 //!   all; edits is what's been changed of the world: pieces up, squares of
@@ -1529,6 +1532,34 @@ fn picture_path(path: &str, cam: Option<&str>, frame: Option<u32>) -> String {
     format!("{stem}{cam}{frame}.{ext}")
 }
 
+/// How the living creatures on foot (not flying, lying limp, carried, nor
+/// in a vehicle) stand: the most any is off the ground (its body's middle
+/// over what's under it along its up, less how high it stands; a
+/// centipede's head, off what it crawls on), which of them are more than
+/// 2 m off it (none under it within 10 m: off it by that), and the most
+/// any on the ground is turned from the way up where it is (degrees).
+fn off_ground(creatures: &Query<&Creature>, world: &mut CollisionWorld) -> String {
+    let (mut most, mut aloft, mut tilted) = (0.0f32, Vec::new(), 0.0f32);
+    for b in creatures.iter().map(|c| &c.brain).filter(|b| b.alive() && !b.limp && b.carried.is_none() && !b.in_vehicle()) {
+        if b.body.mode == MoveMode::Fly {
+            continue;
+        }
+        let (from, up, stands) = match b.species {
+            Species::Centipede => (b.segments.first().map_or(b.body.pos, |s| s.pos), b.up, enemies::SEGMENT),
+            _ => (b.body.pos, b.body.up(), HALF + RADIUS),
+        };
+        let off = world.ray(from, from - up * 10.0).map_or(10.0, |hit| hit.t * 10.0) - stands;
+        most = most.max(off);
+        if off > 2.0 {
+            aloft.push(format!("{:?}{}", b.species, if b.body.grounded { "" } else { " (in the air)" }));
+        }
+        if b.body.grounded && b.species != Species::Centipede {
+            tilted = tilted.max(b.body.up().angle_between(world.pull.up(b.body.pos)).to_degrees());
+        }
+    }
+    format!("{most:.2} m off at most, aloft {aloft:?}, tilted {tilted:.1}° at most")
+}
+
 /// The living creatures: side, species, segments (of a centipede), weapon
 /// and ! if hunting, for each, allies first.
 fn census(creatures: &Query<&Creature>) -> Vec<String> {
@@ -1863,6 +1894,7 @@ fn shoot(
             ("balls", format!("balls {}", energy.reserve.balls)),
             ("out", format!("out {}", energy.reserve.out)),
             ("creatures", format!("creatures {:?}", census(&creatures))),
+            ("ground", format!("ground {}", off_ground(&creatures, &mut world))),
             ("spawned", format!("spawned [{}]", spawned.join(", "))),
             ("driving", format!("driving {:?}", driving.kind)),
             ("seat", format!("seat {:?}", driving.place)),

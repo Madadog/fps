@@ -463,7 +463,7 @@ fn show(
     mut energy: ResMut<PlayerEnergy>,
     cameras: Query<&Transform, (With<MainCamera>, Without<Shine>)>,
     mut creatures: Query<(Entity, &Creature, Option<&mut Orbit>)>,
-    mut shines: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Shine, Option<&Ball>), Without<MainCamera>>,
+    mut shines: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Shine, Option<&Ball>, Option<&ChildOf>), Without<MainCamera>>,
     mut spin: Local<f32>,
 ) {
     let (Some(assets), Ok(camera)) = (assets, cameras.single()) else { return };
@@ -513,17 +513,22 @@ fn show(
             if let Ok((mut tf, ..)) = shines.get_mut(ball) {
                 tf.translation = orbit_point(creature_centre(b.species), CREATURE_ORBIT, phase, k as u32, n as u32);
                 tf.scale = Vec3::ONE;
+                // (Facing the camera from in its creature's frame, which it
+                // goes round in.)
+                tf.rotation = b.body.frame.0.inverse() * camera.rotation;
             }
         }
     }
-    for (mut tf, mut material, mut s, ball) in &mut shines {
+    for (mut tf, mut material, mut s, ball, orbiting) in &mut shines {
         s.time += dt;
         let frame = (s.time * 12.0) as usize % 3;
         if frame != s.frame {
             s.frame = frame;
             material.0 = assets.looks[s.side as usize][frame].clone();
         }
-        tf.rotation = camera.rotation;
+        if orbiting.is_none() {
+            tf.rotation = camera.rotation;
+        }
         if let Some(ball) = ball {
             tf.translation = match ball.going {
                 // (Bobbing up and down as the world has them there.)

@@ -87,6 +87,17 @@
 //! falls off the world comes back by the player rather than where it
 //! appeared.
 //!
+//! Where down isn't the same everywhere (a world of planetoids:
+//! `procedural::pull`), each stands along the way up where it is, its
+//! heading an angle in its body's frame ([`player::step`] keeps that
+//! upright): it goes across its own ground, round a ball to what's over
+//! its horizon rather than through it; about level with someone is as high
+//! over the same ground; the ground curving away ahead is no drop; flies
+//! keep their height over the ground going round; what's lobbed (a glob, a
+//! hopper's leap, a thrown bomber) is aimed through the pull as it turns
+//! on the way ([`lob`] there); and its model and pictures stand in its
+//! frame (its entity turned so).
+//!
 //! In a city they go into buildings, up their stairs and out onto their
 //! roofs by the ways laid through them (see `procedural::floorplan`),
 //! but none too wide for a doorway goes through one ([`Species::girth`]: a
@@ -123,11 +134,12 @@ use crate::geometry::Dim;
 use crate::javelin::{self, Owner, Throw};
 use crate::maze::Rng;
 use crate::models::{self, JavelinLook};
-use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS, Seat};
+use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS, Seat, yaw_in};
+use crate::procedural::pull::Frame;
 use crate::sfx::{Cry, Pcm, Sfx, Sound};
 use crate::spawn::Spawned;
 use crate::vehicles::{Approach, Car, Goal, Kind};
-use crate::{CellTracker, CurrentWorld, GameState, MainCamera, MazeEntity, OutOfBounds, PlayerSettings};
+use crate::{CellTracker, CurrentWorld, GameState, Level, MainCamera, MazeEntity, OutOfBounds, PlayerSettings};
 
 /// Centipedes: how big each segment is (radius, m; it rests on the floor),
 /// how far apart they follow each other (m), and how many there are to
@@ -183,10 +195,130 @@ fn along_way(points: &[Vec3], p: Vec3) -> f32 {
     points.windows(2).map(|w| closest_segments(w[0], w[1], p, p).0.distance(p)).fold(f32::INFINITY, f32::min)
 }
 
-/// A surface met looking straight down (its normal either way round) that
-/// can be walked on: not a wall, nor the steep flank under an island.
-fn walkable(normal: Vec3) -> bool {
-    normal.y.abs() > player::GROUND_Y
+/// A surface met looking straight down (its normal either way round), for
+/// one whose frame is `f`, that can be walked on: not a wall, nor the steep
+/// flank under an island.
+fn walkable(f: Frame, normal: Vec3) -> bool {
+    f.rise(normal).abs() > player::GROUND_Y
+}
+
+/// How far across the ground `d` goes, and how far up, in the frame `f` (in
+/// a level world, as it always was: across x and z, and up y).
+fn across(f: Frame, d: Vec3) -> (f32, f32) {
+    if f.level() { (Vec2::new(d.x, d.z).length(), d.y) } else { (f.flat(d).length(), f.rise(d)) }
+}
+
+/// `v` with how much of it is upwards in the frame `f` set to `rise` (in a
+/// level world, just its y).
+fn with_rise(f: Frame, mut v: Vec3, rise: f32) -> Vec3 {
+    if f.level() {
+        v.y = rise;
+    } else {
+        v += f.up() * (rise - f.rise(v));
+    }
+    v
+}
+
+/// `at` held no lower than `lo` and no higher than `hi`, up in the frame
+/// `f` (in a level world, its y).
+fn held_between(f: Frame, at: Vec3, lo: f32, hi: f32) -> Vec3 {
+    if f.level() { at.with_y(at.y.clamp(lo, hi)) } else { with_rise(f, at, f.rise(at).clamp(lo, hi)) }
+}
+
+/// A turn of `a` (radians) about the way up in `f`: what
+/// `Quat::from_rotation_y(a)` is in a level world.
+fn about_up(f: Frame, a: f32) -> Quat {
+    if f.level() { Quat::from_rotation_y(a) } else { Quat::from_axis_angle(f.up(), a) }
+}
+
+/// How far `to` is above `from` (m), for whether one's about level with the
+/// other: in a level world, by y. Where up isn't the same everywhere, how
+/// much higher over the ground it is, if that's the same ground (round a
+/// ball, the way it curves away between them is no rise or fall), or else
+/// along the way up at `from`.
+fn rise_to(world: &CollisionWorld, from: Vec3, to: Vec3) -> f32 {
+    if world.pull.level() {
+        return to.y - from.y;
+    }
+    let (a, b) = (world.pull.at(from), world.pull.at(to));
+    if a.mass == b.mass { b.height - a.height } else { (to - from).dot(a.up) }
+}
+
+/// How far apart `from` and `to` are across the ground (m) and how far
+/// `to` is above `from` ([`rise_to`]): in a level world across x and z, and
+/// by y. Where up isn't the same everywhere, what of the straight way
+/// between them isn't that rise: round a ball, about as far as it is round
+/// it, never less the further round (as across its own ground would be,
+/// past a quarter of the way).
+fn apart(world: &CollisionWorld, from: Vec3, to: Vec3) -> (f32, f32) {
+    let d = to - from;
+    if world.pull.level() {
+        return (Vec2::new(d.x, d.z).length(), d.y);
+    }
+    let rise = rise_to(world, from, to);
+    ((d.length_squared() - rise * rise).max(0.0).sqrt(), rise)
+}
+
+/// [`lob`] in `world`, falling at `gravity` (on level ground) as its pull
+/// has it all the way (in a level world, straight down, just as [`lob`]
+/// has it).
+fn lob_in(world: &CollisionWorld, from: Vec3, to: Vec3, gravity: f32, time: f32) -> Vec3 {
+    if world.pull.level() {
+        return lob(from, to, gravity, time);
+    }
+    // (As under the pull where it starts, to begin with. But a high lob's
+    // long enough in the air for the way down to turn under it, round a
+    // small ball, and land it metres off: so it's put right by where that
+    // would have it after `time`, falling as things do, a frame at a time,
+    // by how that goes with how it's sent, until it's there.)
+    let time = time.max(1e-3);
+    let steps = (time * 60.0).round().max(1.0) as usize;
+    let h = time / steps as f32;
+    let after = |vel: Vec3| {
+        let (mut p, mut v) = (from, vel);
+        for _ in 0..steps {
+            v += effects::pulled(&world.pull, p, gravity) * h;
+            p += v * h;
+        }
+        p
+    };
+    let mut vel = (to - from) / time + world.pull.up(from) * (0.5 * gravity * time);
+    let mut at = after(vel);
+    let nudge = 0.05;
+    for _ in 0..6 {
+        if at.distance(to) < 0.01 {
+            break;
+        }
+        let by = Mat3::from_cols(after(vel + Vec3::X * nudge) - at, after(vel + Vec3::Y * nudge) - at, after(vel + Vec3::Z * nudge) - at) / nudge;
+        let back = if by.determinant().abs() > 1e-9 { by.inverse() } else { Mat3::from_diagonal(Vec3::splat(1.0 / time)) };
+        // (Half as far again, and again, if that's no nearer.)
+        let step = back * (to - at);
+        let Some((v, a)) = [1.0, 0.5, 0.25].into_iter().map(|k| vel + step * k).map(|v| (v, after(v))).find(|(_, a)| a.distance(to) < at.distance(to)) else { break };
+        (vel, at) = (v, a);
+    }
+    vel
+}
+
+/// Where a leap (or a throw) from `from` that's to go `far` towards `to`
+/// across the ground comes down: that far along the straight way there, in
+/// a level world; where up isn't the same everywhere, that far over the
+/// ground towards it, as high over it as `from` is (round a ball, not into
+/// it).
+fn along_ground(world: &CollisionWorld, from: Vec3, to: Vec3, far: f32) -> Vec3 {
+    let d = to - from;
+    if world.pull.level() {
+        return from + d * (far / Vec2::new(d.x, d.z).length().max(1e-3));
+    }
+    let (height, steps) = (world.pull.height(from), (far / 0.5).ceil().max(1.0));
+    let mut at = from;
+    for _ in 0..steps as usize {
+        let up = world.pull.up(at);
+        let Some(way) = (to - at - up * (to - at).dot(up)).try_normalize() else { break };
+        let next = at + way * (far / steps);
+        let pull = world.pull.at(next);
+        at = next - pull.up * (pull.height - height);
+    }
+    at
 }
 /// Creatures further than this from the player (m) think only every so
 /// many frames ([`EnemySettings::far_think`]), and so are posed.
@@ -615,10 +747,15 @@ impl Species {
     /// What of it can be hit, given its body's middle `p` (off the ground:
     /// a pigeon flying): a capsule's ends and its thickness.
     pub fn shape(self, p: Vec3, flying: bool) -> (Vec3, Vec3, f32) {
-        let up = |y: f32| p + Vec3::Y * (y - (HALF + RADIUS));
+        self.shape_along(p, Vec3::Y, flying)
+    }
+
+    /// [`Species::shape`] standing along `up` (its capsule along it).
+    pub fn shape_along(self, p: Vec3, way_up: Vec3, flying: bool) -> (Vec3, Vec3, f32) {
+        let up = |y: f32| p + way_up * (y - (HALF + RADIUS));
         match self {
-            Species::Walker => (p - Vec3::Y * 0.55, p + Vec3::Y * 0.55, 0.45),
-            Species::Ghost => (p - Vec3::Y * 0.45, p + Vec3::Y * 0.55, 0.4),
+            Species::Walker => (p - way_up * 0.55, p + way_up * 0.55, 0.45),
+            Species::Ghost => (p - way_up * 0.45, p + way_up * 0.55, 0.4),
             Species::Fly | Species::Centipede => (p, p, 0.5),
             Species::Brute => (up(0.7), up(1.9), 0.65),
             Species::Bomber => (up(0.45), up(0.45), 0.42),
@@ -1000,8 +1137,8 @@ pub struct Hitbox {
 impl Hitbox {
     /// The player's body.
     pub fn player(p: &Player) -> Hitbox {
-        let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
-        Hitbox { who: Who::Player, part: 0, side: Side::Ally, a: p.pos - Vec3::Y * half, b: p.pos + Vec3::Y * half, r: RADIUS }
+        let (half, up) = (if p.mode == MoveMode::Walk { p.half() } else { 0.0 }, p.up());
+        Hitbox { who: Who::Player, part: 0, side: Side::Ally, a: p.pos - up * half, b: p.pos + up * half, r: RADIUS }
     }
 
     /// How far along the segment `from → to` it hits this, if it does.
@@ -1074,6 +1211,23 @@ pub fn throw_toward(from: Vec3, target: Vec3, speed: f32) -> Vec3 {
     let angle = FRAC_PI_4 + 0.5 * d.y.atan2(flat.length());
     let across = flat.normalize_or(Vec2::NEG_Y) * angle.cos();
     Vec3::new(across.x, angle.sin(), across.y) * speed
+}
+
+/// [`aim_throw`] for a thrower whose frame is `f`: falling along its down,
+/// the arc across its ground (in a level world, just as [`aim_throw`]).
+pub fn aim_throw_in(f: Frame, from: Vec3, target: Vec3, vel: Vec3, speed: f32, gravity: f32) -> Option<Vec3> {
+    if f.level() {
+        return aim_throw(from, target, vel, speed, gravity);
+    }
+    aim_throw(Vec3::ZERO, f.local(target - from), f.local(vel), speed, gravity).map(|v| f.out(v))
+}
+
+/// [`throw_toward`] for a thrower whose frame is `f`.
+pub fn throw_toward_in(f: Frame, from: Vec3, target: Vec3, speed: f32) -> Vec3 {
+    if f.level() {
+        return throw_toward(from, target, speed);
+    }
+    f.out(throw_toward(Vec3::ZERO, f.local(target - from), speed))
 }
 
 /// What the kinds with ways of their own are up to.
@@ -1150,7 +1304,8 @@ fn swept_into(world: &mut CollisionWorld, species: Species, from: Vec3, to: Vec3
     if way == Vec3::ZERO {
         return false;
     }
-    let ((a, b, r), (a2, b2, _)) = (species.shape(from, false), species.shape(to, false));
+    let (a_up, b_up) = (world.pull.up(from), world.pull.up(to));
+    let ((a, b, r), (a2, b2, _)) = (species.shape_along(from, a_up, false), species.shape_along(to, b_up, false));
     let sides = [way, Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
     let ends = if a == b { &[(a, a2)][..] } else { &[(a, a2), (b, b2)][..] };
     ends.iter().any(|&(start, end)| sides.iter().filter(|d| d.dot(way) > 0.2).any(|d| world.ray(start, end + *d * r).is_some()))
@@ -1471,6 +1626,10 @@ impl Brain {
     /// stays as it is).
     pub fn with_length(mut self, n: usize) -> Brain {
         if self.species == Species::Centipede {
+            // (Heading the way its body faces, in its frame.)
+            if !self.body.frame.level() {
+                self.ahead = self.body.frame.facing(self.body.yaw);
+            }
             let segment = Segment { pos: self.head_point(), up: self.up, health: self.health, hurt: 0.0 };
             self.segments = vec![segment; n.max(1)];
             self.trail.clear();
@@ -1487,12 +1646,13 @@ impl Brain {
         self.dead && self.dying <= 0.0
     }
 
-    /// Back on its feet at `pos` facing `yaw`, after lying limp: its way
+    /// Back on its feet at `pos` facing `yaw` (in its body's frame, which
+    /// the caller has stood upright for there), after lying limp: its way
     /// planned afresh, any blow it was winding up forgotten.
     pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
         (self.limp, self.knocked, self.blow, self.landed, self.bombing) = (false, false, None, None, None);
         (self.body.pos, self.body.vel, self.body.yaw) = (pos, Vec3::ZERO, yaw);
-        (self.up, self.falling) = (Vec3::Y, true);
+        (self.up, self.falling) = (self.body.up(), true);
         self.route.clear();
         (self.replan, self.leaping) = (0.0, None);
     }
@@ -1531,32 +1691,34 @@ impl Brain {
             s.pos = *p;
         }
         if let Some(head) = points.first() {
-            self.body.pos = *head + Vec3::Y * (HALF + RADIUS - SEGMENT);
+            self.body.pos = *head + self.body.up() * (HALF + RADIUS - SEGMENT);
         }
     }
 
     /// A centipede back on its feet from lying limp with its segments at
     /// `points` (head first): its trail laid back along them, so it follows
     /// on from where they lie; fallen, as after being carried, until it
-    /// finds its feet.
+    /// finds its feet. (Up as its body's frame has it: the way up where it
+    /// last crawled.)
     pub fn get_up_chain(&mut self, points: &[Vec3]) {
         self.lie(points);
         self.trail.clear();
+        let (f, up) = (self.body.frame, self.body.up());
         for w in points.windows(2) {
             let n = (w[0].distance(w[1]) / TRAIL_STEP).ceil().max(1.0) as usize;
             for k in 0..n {
-                self.trail.push_back((w[0].lerp(w[1], k as f32 / n as f32), Vec3::Y));
+                self.trail.push_back((w[0].lerp(w[1], k as f32 / n as f32), up));
             }
         }
         if let Some(&last) = points.last() {
-            self.trail.push_back((last, Vec3::Y));
+            self.trail.push_back((last, up));
         }
         if let (Some(&head), Some(&next)) = (points.first(), points.get(1)) {
-            let ahead = (head - next).with_y(0.0).normalize_or(self.ahead);
-            (self.ahead, self.body.yaw) = (ahead, (-ahead.x).atan2(-ahead.z));
+            let ahead = f.flat(head - next).normalize_or(self.ahead);
+            (self.ahead, self.body.yaw) = (ahead, yaw_in(f, ahead));
         }
         (self.limp, self.knocked, self.blow, self.landed, self.bombing) = (false, false, None, None, None);
-        (self.up, self.falling, self.body.vel) = (Vec3::Y, true, Vec3::ZERO);
+        (self.up, self.falling, self.body.vel) = (up, true, Vec3::ZERO);
         self.route.clear();
         (self.replan, self.leaping) = (0.0, None);
     }
@@ -1627,7 +1789,7 @@ impl Brain {
     /// fright instead.)
     pub fn alert(&mut self, who: Who) -> bool {
         if !self.species.fights() {
-            self.startle(self.body.pos + Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z);
+            self.startle(self.body.pos + self.body.frame.turned(self.body.yaw) * Vec3::NEG_Z);
             return false;
         }
         let fresh = !self.hunting();
@@ -1662,7 +1824,7 @@ impl Brain {
         self.body.pos = self.home;
         self.body.vel = Vec3::ZERO;
         self.trail.clear();
-        (self.up, self.falling) = (Vec3::Y, false);
+        (self.up, self.falling) = (self.body.up(), false);
     }
 
     /// Back to wandering (or, for allies, to the player).
@@ -1718,7 +1880,7 @@ impl Brain {
         };
         match by {
             Some(by) if self.species.fights() => self.hunt(by),
-            Some(_) => self.startle(self.body.pos + Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z),
+            Some(_) => self.startle(self.body.pos + self.body.frame.turned(self.body.yaw) * Vec3::NEG_Z),
             None => {}
         }
         self.hurt = 0.18;
@@ -1757,7 +1919,7 @@ impl Brain {
     pub fn blasted(&mut self, at: Vec3, radius: f32, speed: f32, launch: Vec3) {
         self.body.launch(launch);
         self.landed = Some(Landed { push: crate::ragdoll::Push::Blast { at, radius, speed }, added: launch, age: 0.0 });
-        let (a, b, r) = self.species.shape(self.body.pos, self.body.mode == MoveMode::Fly);
+        let (a, b, r) = self.species.shape_along(self.body.pos, self.body.up(), self.body.mode == MoveMode::Fly);
         let along = (b - a).dot(at - a) / (b - a).length_squared().max(1e-6);
         let near = a + (b - a) * along.clamp(0.0, 1.0);
         let side = near + (at - near).clamp_length_max(r);
@@ -1771,7 +1933,7 @@ impl Brain {
         if self.dead || self.flinches.len() >= FLINCHES {
             return;
         }
-        let ahead = Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z;
+        let ahead = self.body.frame.turned(self.body.yaw) * Vec3::NEG_Z;
         let dir = way.or((self.body.pos - at).try_normalize()).unwrap_or(-ahead);
         self.flinches.push(Flinch { at, dir, share: damage / self.full.max(1.0) });
     }
@@ -1809,8 +1971,8 @@ impl Brain {
             Species::Walker | Species::Ghost | Species::Statue => self.body.eye(),
             Species::Fly => self.body.pos,
             Species::Centipede => self.head_point() + self.up * 0.15,
-            Species::Brute => self.body.eye() + Vec3::Y * 0.5,
-            _ => self.body.pos + Vec3::Y * (self.species.size() - (HALF + RADIUS) - 0.15),
+            Species::Brute => self.body.eye() + self.body.up() * 0.5,
+            _ => self.body.pos + self.body.up() * (self.species.size() - (HALF + RADIUS) - 0.15),
         }
     }
 
@@ -1835,9 +1997,17 @@ impl Brain {
         // A hit's normal, the side facing back along `dir`.
         let facing = |n: Vec3, dir: Vec3| if n.dot(dir) > 0.0 { -n } else { n };
         let h = self.head_point();
+        // (Which way up is where it is: what's a floor to it and what's a
+        // wall, which way it falls.)
+        let fu = world.pull.up(h);
         let (mut u, mut f, mut at) = (self.up, self.ahead, h);
         if self.falling {
-            self.body.vel.y = (self.body.vel.y - player::GRAVITY * dt).max(-60.0);
+            if world.pull.level() {
+                self.body.vel.y = (self.body.vel.y - player::GRAVITY * dt).max(-60.0);
+            } else {
+                let v = self.body.vel + world.pull.accel(h) * dt;
+                self.body.vel = v + fu * (v.dot(fu).max(-60.0) - v.dot(fu));
+            }
             let go = self.body.vel * dt;
             let reach = go + go.normalize_or_zero() * SEGMENT;
             match world.ray(h, h + reach) {
@@ -1853,7 +2023,7 @@ impl Brain {
             // side, up (and over).
             let d = goal - h;
             let along = d - u * d.dot(u);
-            let climb = (Vec3::Y - u * u.y).try_normalize().filter(|_| climbs && u.y < 0.7 && d.dot(u) < -0.3);
+            let climb = (fu - u * u.dot(fu)).try_normalize().filter(|_| climbs && u.dot(fu) < 0.7 && d.dot(u) < -0.3);
             let want = climb.or(along.try_normalize()).unwrap_or(f);
             f = (f + (want - f) * (1.0 - (-8.0 * dt).exp())).normalize_or(want);
             let step = speed * dt;
@@ -1866,7 +2036,7 @@ impl Brain {
                 let from = h + side * (0.7 * s);
                 world.ray(from, from + f * (step + SEGMENT + 0.6)).is_some()
             };
-            if blocked.is_some() && u.y > 0.7 && !(wide(world, 1.0) && wide(world, -1.0)) {
+            if blocked.is_some() && u.dot(fu) > 0.7 && !(wide(world, 1.0) && wide(world, -1.0)) {
                 // (That way round, if there's room.)
                 let s = if d.dot(side) >= 0.0 { 1.0 } else { -1.0 };
                 let round = [side * s, -side * s].into_iter().find(|w| world.clear(h, h + *w * (step + SEGMENT)));
@@ -1911,8 +2081,14 @@ impl Brain {
         }
         self.body.pos = at + u * (HALF + RADIUS - SEGMENT);
         self.body.grounded = !self.falling;
-        if Vec2::new(self.ahead.x, self.ahead.z).length() > 0.2 {
-            self.body.yaw = (-self.ahead.x).atan2(-self.ahead.z);
+        // (Its body's frame upright where its head is, whatever it crawls
+        // on, as a body's is where it stands: its heading's in that.)
+        if !world.pull.level() {
+            self.body.frame.snap(world.pull.up(at));
+        }
+        let frame = self.body.frame;
+        if across(frame, self.ahead).0 > 0.2 {
+            self.body.yaw = yaw_in(frame, self.ahead);
         }
     }
 
@@ -1924,10 +2100,12 @@ impl Brain {
     /// it keeps going the way it was until the camera or the keys change or
     /// a moment's passed.
     fn steer(&mut self, c: &Pilot, dt: f32) -> Vec3 {
-        let u = self.up;
-        let look = Quat::from_euler(EulerRot::YXZ, c.yaw, c.pitch, 0.0) * Vec3::NEG_Z;
+        // (The camera's yaw and pitch are in its body's frame, up its up.)
+        let (u, frame) = (self.up, self.body.frame);
+        let fu = frame.up();
+        let look = frame.look(c.yaw, c.pitch) * Vec3::NEG_Z;
         let keys = c.input.dir;
-        let raw = look - u * look.dot(u) + (Vec3::Y - u * u.y) * (STEER_UP * (-look.dot(u)).max(0.0));
+        let raw = look - u * look.dot(u) + (fu - u * u.dot(fu)) * (STEER_UP * (-look.dot(u)).max(0.0));
         let st = &mut self.steering;
         let flat = |v: Vec3| (v - u * v.dot(u)).try_normalize();
         // (Near the turn, the way it had.)
@@ -1935,7 +2113,7 @@ impl Brain {
             Some(f) => f,
             None => flat(st.fwd).or(flat(self.ahead)).unwrap_or(self.ahead),
         };
-        let camera_right = Quat::from_rotation_y(c.yaw) * Vec3::X;
+        let camera_right = frame.turned(c.yaw) * Vec3::X;
         let right = fwd.cross(u);
         let right = if right.dot(camera_right) < 0.0 { -right } else { right };
         let mut way = fwd * keys.y + right * keys.x;
@@ -1967,9 +2145,9 @@ impl Brain {
     /// ceiling, away from it and on where the camera looks (to get across
     /// to another wall). It lands on whatever it hits ([`Brain::crawl`]).
     fn leap_off(&mut self, c: &Pilot, speed: f32) {
-        let look = Quat::from_euler(EulerRot::YXZ, c.yaw, c.pitch, 0.0) * Vec3::NEG_Z;
-        self.body.vel = if self.up.y > 0.7 {
-            self.ahead * speed + Vec3::Y * (2.0 * GRAVITY * JUMP).sqrt()
+        let (look, fu) = (self.body.frame.look(c.yaw, c.pitch) * Vec3::NEG_Z, self.body.up());
+        self.body.vel = if self.up.dot(fu) > 0.7 {
+            self.ahead * speed + fu * (2.0 * GRAVITY * JUMP).sqrt()
         } else {
             self.up * 4.0 + look * speed
         };
@@ -1982,22 +2160,26 @@ impl Brain {
     /// if it's right underneath, or well below and near enough (off a wall),
     /// and nothing's in the way; and not again too soon.
     fn dismount(&self, world: &mut CollisionWorld, q: &Target) -> Option<Vec3> {
-        if self.falling || self.hop > 0.0 || self.up.y > 0.7 {
+        // ("Below" and "a floor" by the way up where it is.)
+        let f = self.body.frame;
+        let fu = f.up();
+        if self.falling || self.hop > 0.0 || self.up.dot(fu) > 0.7 {
             return None;
         }
         let h = self.head_point();
         // (At its feet.)
-        let to = q.pos - Vec3::Y * 0.6;
+        let to = q.pos - world.pull.up(q.pos) * 0.6;
         let d = to - h;
-        let (drop, flat) = (-d.y, Vec2::new(d.x, d.z).length());
+        let (flat, rise) = across(f, d);
+        let drop = -rise;
         let under = drop > 1.2 && flat < HOP_UNDER.0 + HOP_UNDER.1 * drop;
-        let below = drop > 2.0 && flat < HOP_REACH && self.up.y > -0.3;
+        let below = drop > 2.0 && flat < HOP_REACH && self.up.dot(fu) > -0.3;
         let from = h + self.up * 0.3;
         if !(under || below) || !world.clear(from, to) {
             return None;
         }
         let time = (0.25 + flat / 9.0).clamp(0.3, 0.9);
-        Some((lob(from, to, GRAVITY, time) + self.up * 1.0).clamp_length_max(HOP_SPEED))
+        Some((lob_in(world, from, to, GRAVITY, time) + self.up * 1.0).clamp_length_max(HOP_SPEED))
     }
 
     /// How many times as fast as the rest of its kind it goes: a centipede
@@ -2040,10 +2222,10 @@ impl Brain {
     pub fn hands_up(&self) -> Vec3 {
         let (lift, throw) = self.bombing_pose();
         let lift = lift * lift * (3.0 - 2.0 * lift);
-        let ahead = Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z;
-        let low = self.body.pos + ahead * 0.55 - Vec3::Y * 0.2;
-        let high = self.body.pos + Vec3::Y * BOMB_HELD + ahead * 0.05;
-        low.lerp(high, lift) + ahead * (0.45 * throw) - Vec3::Y * (0.25 * throw)
+        let (ahead, up) = (self.body.frame.turned(self.body.yaw) * Vec3::NEG_Z, self.body.up());
+        let low = self.body.pos + ahead * 0.55 - up * 0.2;
+        let high = self.body.pos + up * BOMB_HELD + ahead * 0.05;
+        low.lerp(high, lift) + ahead * (0.45 * throw) - up * (0.25 * throw)
     }
 
     /// A walker throwing a bomber, for its model: how far its arms are up
@@ -2077,16 +2259,17 @@ impl Brain {
             };
             let face = |b: &mut Brain| {
                 let d = q.pos - b.body.pos;
-                b.body.yaw = (-d.x).atan2(-d.z);
+                b.body.yaw = yaw_in(b.body.frame, d);
             };
             let t = t + dt;
+            let f = self.body.frame;
             match stage {
                 Bombing::Fetch => {
                     if !bomber.ready {
                         self.bombing = None;
                         return false;
                     }
-                    if Vec2::new(bomber.pos.x - pos.x, bomber.pos.z - pos.z).length() < 1.2 {
+                    if across(f, bomber.pos - pos).0 < 1.2 {
                         self.bombing = Some((who, Bombing::Lift, 0.0));
                         out.bomb = Some((who, Toss::Lift));
                         self.go(s.world, None, 0.0, dt);
@@ -2105,9 +2288,9 @@ impl Brain {
                     if t >= BOMB_TURN.1 {
                         // Lobbed to come down on it.
                         let from = self.hands_up();
-                        let flat = Vec2::new(q.pos.x - from.x, q.pos.z - from.z).length();
+                        let flat = apart(s.world, from, q.pos).0;
                         let time = (flat * BOMB_FLIGHT.0).clamp(BOMB_FLIGHT.1, BOMB_FLIGHT.2);
-                        out.bomb = Some((who, Toss::Throw(lob(from, q.pos, player::GRAVITY, time))));
+                        out.bomb = Some((who, Toss::Throw(lob_in(s.world, from, q.pos, player::GRAVITY, time))));
                         out.swung = true;
                         self.bombing = None;
                         self.bomb_wait = BOMB_CHANCE.2;
@@ -2120,7 +2303,7 @@ impl Brain {
         }
         // Thinking of it: one of its side's bombers near, what it's after
         // out of its reach.
-        let Some(q) = quarry.filter(|q| Vec2::new(q.pos.x - pos.x, q.pos.z - pos.z).length() > BOMB_THROW.0) else { return false };
+        let Some(q) = quarry.filter(|q| apart(s.world, pos, q.pos).0 > BOMB_THROW.0) else { return false };
         if self.bomb_wait > 0.0 {
             return false;
         }
@@ -2144,7 +2327,7 @@ impl Brain {
             out.extend(living.map(|(k, s)| Hitbox { who, part: k, side, a: s.pos, b: s.pos, r: SEGMENT * 1.2 }));
             return;
         }
-        let (a, b, r) = self.species.shape(self.body.pos, self.body.mode == MoveMode::Fly);
+        let (a, b, r) = self.species.shape_along(self.body.pos, self.body.up(), self.body.mode == MoveMode::Fly);
         out.push(Hitbox { who, part: 0, side, a, b, r });
     }
 
@@ -2156,7 +2339,7 @@ impl Brain {
             return part == 0;
         }
         let Some((at, r)) = self.species.head().filter(|_| !matches!(self.act, Act::Shell(_))) else { return false };
-        let head = self.body.pos + Quat::from_rotation_y(self.body.yaw) * at;
+        let head = self.body.pos + self.body.frame.turned(self.body.yaw) * at;
         let to = head - from;
         let along = to.dot(dir);
         along > 0.0 && (to - dir * along).length_squared() <= r * r
@@ -2166,7 +2349,7 @@ impl Brain {
     /// big round it is; none for those without, a turtle's in its shell).
     pub fn head_sphere(&self) -> Option<(Vec3, f32)> {
         let (at, r) = self.species.head().filter(|_| !matches!(self.act, Act::Shell(_)) && self.species != Species::Centipede)?;
-        Some((self.body.pos + Quat::from_rotation_y(self.body.yaw) * at, r))
+        Some((self.body.pos + self.body.frame.turned(self.body.yaw) * at, r))
     }
 
     /// The points it's on its way through (its route).
@@ -2199,8 +2382,8 @@ impl Brain {
         if dist > range {
             return false;
         }
-        let ahead = Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z;
-        let side = Vec3::new(to.x, 0.0, to.z).normalize_or_zero();
+        let ahead = self.body.frame.turned(self.body.yaw) * Vec3::NEG_Z;
+        let side = self.body.frame.flat(to).normalize_or_zero();
         // A 150° view, but anyone right next to them gets noticed.
         if dist > 2.5 && ahead.dot(side) < 0.26 {
             return false;
@@ -2381,15 +2564,20 @@ impl Brain {
             self.blow = None;
         }
         let speed = cfg.speed(self.species).max(1.0) * self.quickness() * if c.input.sprint { 1.6 } else { 1.0 };
-        // Where the camera looks, level; how fast it turns.
-        let ahead = Vec3::new(-c.yaw.sin(), 0.0, -c.yaw.cos());
+        // Where the camera looks, level (across its body's ground: the
+        // camera's yaw is in its frame); how fast it turns.
+        let f = self.body.frame;
+        let ahead = f.facing(c.yaw);
         let still = PlayerSettings::default();
         let turn = PI / still.turn_time;
         let pos = self.body.pos;
         // (Whoever's in the way of a charge or a leap: anyone but itself and
         // the body of whoever's driving it.)
         let in_the_way = |me: &Brain, s: &Senses, reach: f32| {
-            let near = |t: &&Target| Vec2::new(t.pos.x - pos.x, t.pos.z - pos.z).length() < reach && (t.pos.y - pos.y).abs() < 1.8;
+            let near = |t: &&Target| {
+                let (flat, rise) = across(f, t.pos - pos);
+                flat < reach && rise.abs() < 1.8
+            };
             s.targets.iter().filter(|t| t.who != Who::Player && Some(t.who) != s.me && !me.struck.contains(&t.who)).find(near).copied()
         };
         match self.act {
@@ -2403,20 +2591,22 @@ impl Brain {
                 } else {
                     self.struck.clear();
                     out.sound = Some(Sound::Stomp);
-                    Act::Charge(Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z, CHARGE.1)
+                    Act::Charge(self.body.frame.turned(self.body.yaw) * Vec3::NEG_Z, CHARGE.1)
                 };
             }
             Act::Charge(dir, left) => {
-                // Turning a little to where the camera looks, no more.
+                // Turning a little to where the camera looks, no more. (On
+                // across its ground as that turns under it, round a ball.)
+                let dir = if f.level() { dir } else { f.flat(dir).normalize_or(dir) };
                 let off = dir.angle_between(ahead);
                 let dir = if off > 1e-3 { dir.lerp(ahead, (CHARGE.2 * dt / off).min(1.0)).normalize_or(dir) } else { dir };
                 // (Through glass.)
-                s.world.smash(&[pos, pos + Vec3::Y * 0.6], dir * CHARGE.0, dt, RADIUS + 0.4, 0.0);
+                s.world.smash(&[pos, pos + f.up() * 0.6], dir * CHARGE.0, dt, RADIUS + 0.4, 0.0);
                 self.go(s.world, Some(pos + dir * 4.0), CHARGE.0, dt);
-                let moved = Vec2::new(self.body.pos.x - pos.x, self.body.pos.z - pos.z).length();
+                let moved = across(f, self.body.pos - pos).0;
                 if let Some(t) = in_the_way(self, s, Species::Brute.reach()) {
                     self.struck.push(t.who);
-                    let throw = (dir + Vec3::Y * 0.45).normalize() * RAM.1;
+                    let throw = (dir + f.up() * 0.45).normalize() * RAM.1;
                     out.attack = Some(Attack::Ram { who: t.who, damage: RAM.0 * self.strength(cfg), throw });
                 }
                 let walled = CHARGE.1 - left > 0.25 && moved < 0.35 * CHARGE.0 * dt;
@@ -2442,17 +2632,17 @@ impl Brain {
                 let goal = self.aim.unwrap_or(pos + ahead * LEAP);
                 // Turning to where it'll leap.
                 let to = goal - pos;
-                if Vec2::new(to.x, to.z).length() > 0.3 {
-                    self.turn_to((-to.x).atan2(-to.z), turn, dt);
+                if across(f, to).0 > 0.3 {
+                    self.turn_to(yaw_in(f, to), turn, dt);
                 }
                 if left > dt {
                     self.act = Act::Crouch(left - dt);
                 } else {
                     // Off: as far as a leap goes that way, no further than there.
-                    let flat = Vec2::new(to.x, to.z).length();
+                    let flat = apart(s.world, pos, goal).0;
                     let far = flat.min(LEAP * cfg.speed(Species::Hopper));
-                    let land = pos + to * (far / flat.max(1e-3));
-                    self.body.vel = lob(pos, land, GRAVITY, 0.45 + far / 14.0);
+                    let land = along_ground(s.world, pos, goal, far);
+                    self.body.vel = lob_in(s.world, pos, land, GRAVITY, 0.45 + far / 14.0);
                     (self.body.grounded, self.body.coast) = (false, true);
                     self.struck.clear();
                     (self.act, self.aim) = (Act::Leap, None);
@@ -2463,8 +2653,9 @@ impl Brain {
                 player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
                 if let Some(t) = in_the_way(self, s, Species::Hopper.reach()) {
                     self.struck.push(t.who);
-                    let along = Vec3::new(self.body.vel.x, 0.0, self.body.vel.z).normalize_or_zero();
-                    out.attack = Some(Attack::Ram { who: t.who, damage: POUNCE * self.strength(cfg), throw: along * 5.0 + Vec3::Y * 2.0 });
+                    let f = self.body.frame;
+                    let along = f.flat(self.body.vel).normalize_or_zero();
+                    out.attack = Some(Attack::Ram { who: t.who, damage: POUNCE * self.strength(cfg), throw: along * 5.0 + f.up() * 2.0 });
                 }
                 if self.body.grounded || self.body.swimming {
                     (self.act, self.body.vel) = (Act::Usual, Vec3::ZERO);
@@ -2558,10 +2749,10 @@ impl Brain {
         player::step(b, world, settings, input, dt);
         (b.yaw, b.third_person) = (b.heading, false);
         // A flier tips the way it flies (or looks, attacking).
-        let flat = Vec2::new(b.vel.x, b.vel.z).length();
+        let (flat, rise) = across(b.frame, b.vel);
         b.pitch = match flying {
             true if aiming => c.pitch,
-            true if b.vel.length() > 0.5 => b.vel.y.atan2(flat).clamp(-1.4, 1.4),
+            true if b.vel.length() > 0.5 => rise.atan2(flat).clamp(-1.4, 1.4),
             _ => 0.0,
         };
     }
@@ -2597,7 +2788,7 @@ impl Brain {
             (Species::Statue, _) => self.act = Act::Stone,
             (Species::Sheep, Act::Usual) => {
                 // (As if from behind it.)
-                let behind = Quat::from_rotation_y(self.body.yaw) * Vec3::Z;
+                let behind = self.body.frame.turned(self.body.yaw) * Vec3::Z;
                 self.act = Act::Flee(self.body.pos + behind * 4.0, FLEE.0);
                 out.sound = Some(Sound::Baa);
             }
@@ -2605,7 +2796,8 @@ impl Brain {
                 let flying = self.body.mode == MoveMode::Fly;
                 self.body.mode = if flying { MoveMode::Walk } else { MoveMode::Fly };
                 if !flying {
-                    self.body.vel.y = self.body.vel.y.max(3.0);
+                    let f = self.body.frame;
+                    self.body.vel = with_rise(f, self.body.vel, f.rise(self.body.vel).max(3.0));
                     self.body.grounded = false;
                 }
                 out.sound = Some(Sound::Flap);
@@ -2640,12 +2832,12 @@ impl Brain {
                 out.sound = Some(Sound::Fuse);
             }
             Species::Spitter => {
-                let from = self.eye() + Vec3::Y * 0.2;
-                let time = (Vec2::new(at.x - from.x, at.z - from.z).length() / LOB.0).clamp(0.4, LOB.2);
+                let from = self.eye() + self.body.up() * 0.2;
+                let time = (apart(s.world, from, at).0 / LOB.0).clamp(0.4, LOB.2);
                 self.cooldown = SPIT.1;
                 (self.since_attack, self.pose) = (0.0, 1.0);
                 out.sound = Some(Sound::Spit);
-                let vel = lob(from, at, explosives::GLOB.0, time);
+                let vel = lob_in(s.world, from, at, explosives::GLOB.0, time);
                 out.attack = Some(Attack::Shell { kind: ShellKind::Glob, from, vel, damage: SPIT.2 * self.strength(cfg) });
             }
             _ if self.shoots() => {
@@ -2666,7 +2858,7 @@ impl Brain {
         self.route.clear();
         player::carry(&mut self.body, world, vel, dt);
         if self.species == Species::Centipede {
-            (self.falling, self.up) = (true, Vec3::Y);
+            (self.falling, self.up) = (true, self.body.up());
             self.lay_segments();
         }
     }
@@ -2718,8 +2910,12 @@ impl Brain {
             if self.side == Side::Ally
                 && let Some(cell) = s.targets.first().and_then(|t| t.cell)
             {
-                self.body.pos = s.level.cell_floor(cell) + Vec3::Y * (HALF + RADIUS + 0.05);
+                let floor = s.level.cell_floor(cell);
+                self.body.pos = floor + s.level.up(floor) * (HALF + RADIUS + 0.05);
             }
+            // (Upright where it's put.)
+            self.body.frame.snap(s.world.pull.up(self.body.pos));
+            self.up = self.body.up();
             self.route.clear();
             self.cell = None;
             self.act = Act::Usual;
@@ -2732,12 +2928,13 @@ impl Brain {
     fn think_plain(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
         let pos = self.body.pos;
         let hunting = quarry.is_some();
-        let (to, flat) = match quarry {
-            Some(q) => (q.pos - pos, Vec2::new(q.pos.x - pos.x, q.pos.z - pos.z).length()),
-            None => (Vec3::ZERO, f32::INFINITY),
+        let f = self.heading_frame(s.world);
+        let (to, (flat, rise)) = match quarry {
+            Some(q) => (q.pos - pos, across(f, q.pos - pos)),
+            None => (Vec3::ZERO, (f32::INFINITY, 0.0)),
         };
         let reach = self.species.reach();
-        let close = flat < reach && to.y.abs() < 1.6;
+        let close = flat < reach && rise.abs() < 1.6;
         // Armed, with it in plain view: keep a distance and shoot (or throw).
         let range = match self.weapon {
             Weapon::Gun => GUN_RANGE,
@@ -2768,18 +2965,12 @@ impl Brain {
         if let Some(goal) = target
             && !(close && !self.shoots() && flat < reach * 0.75)
         {
-            let d = goal - self.body.pos;
-            let run = Vec2::new(d.x, d.z).length();
-            if run > 0.2 || (self.species == Species::Fly && d.length() > 0.3) {
-                self.body.yaw = (-d.x).atan2(-d.z);
-                if self.species == Species::Fly {
-                    self.body.pitch = d.y.atan2(run).clamp(-1.4, 1.4);
-                }
+            if self.head_for(s.world, goal, self.species == Species::Fly) {
                 input.dir = Vec2::Y;
             }
         } else if close || shooting || kiting {
             // Square up to what they're hitting (or shooting at).
-            self.body.yaw = (-to.x).atan2(-to.z);
+            self.body.yaw = yaw_in(f, to);
         }
         if kiting {
             self.turn -= dt;
@@ -2823,7 +3014,7 @@ impl Brain {
                 if self.species == Species::Fly && s.open_sky {
                     self.climb = (self.climb + 2.5).min(30.0);
                     if !hunting && let Some(p) = self.route.get_mut(self.next) {
-                        p.y += 2.5;
+                        *p += s.world.pull.up(*p) * 2.5;
                     }
                 } else {
                     self.route.clear();
@@ -2904,7 +3095,7 @@ impl Brain {
             .then(|| s.vehicles.iter().filter(ride).find(|c| c.driver == Some(Who::Player) && c.pos.distance(pos) < DRIVE.1))
             .flatten();
         let goal = self.drive_after(s, quarry).filter(|g| {
-            let d = (g.pos - pos).xz().length();
+            let d = apart(s.world, pos, g.pos).0;
             d > DRIVE.0 || (g.vel.length() > ON_FOOT && d > DRIVE.2)
         });
         if !able || (goal.is_none() && join.is_none()) {
@@ -2970,7 +3161,7 @@ impl Brain {
         let ram = hunting && !flies && !guns;
         // (The helicopter comes down further off: its rotor's wide.)
         let reach = if flies { DRIVE.2 * 2.0 } else { DRIVE.2 };
-        let near = goal.is_some_and(|g| (g.pos - pos).xz().length() < reach && g.vel.length() < ON_FOOT);
+        let near = goal.is_some_and(|g| apart(s.world, pos, g.pos).0 < reach && g.vel.length() < ON_FOOT);
         let stays = ram || (guns && hunting);
         self.alight = !cfg.drive || goal.is_none() || car.as_ref().is_none_or(|c| !c.fit) || (near && !stays);
         let short = if guns && hunting { PULL_UP.1 } else { PULL_UP.0 };
@@ -2987,8 +3178,8 @@ impl Brain {
     /// as far on along it as can be seen from here, past those it's come to
     /// (that it can see on from).
     fn drive_way(&mut self, s: &mut Senses, t: &Target) -> Option<Vec3> {
-        let from = self.body.pos;
-        let lift = Vec3::Y * 0.6;
+        let (from, f) = (self.body.pos, self.body.frame);
+        let lift = f.up() * 0.6;
         if s.world.raycast_static(from, t.pos + lift).is_none() {
             self.route.clear();
             return None;
@@ -3006,7 +3197,7 @@ impl Brain {
         // (Past one it's come to, if it can see on to the next; then on to
         // the furthest of the next few it can see.)
         let mut seen = |k: usize| s.world.raycast_static(from, self.route[k] + lift).is_none();
-        while self.next + 1 < self.route.len() && self.route[self.next].xz().distance(from.xz()) < ROAD.1 && seen(self.next + 1) {
+        while self.next + 1 < self.route.len() && f.local(self.route[self.next]).xz().distance(f.local(from).xz()) < ROAD.1 && seen(self.next + 1) {
             self.next += 1;
         }
         let mut k = self.next;
@@ -3016,21 +3207,40 @@ impl Brain {
         self.route.get(k).copied()
     }
 
+    /// The frame its heading's reckoned in as it goes: on foot, stood upright
+    /// where it is (as [`player::step`] has it); flying, its body's own.
+    fn heading_frame(&self, world: &CollisionWorld) -> Frame {
+        if self.body.mode == MoveMode::Walk { player::upright(&self.body, world) } else { self.body.frame }
+    }
+
+    /// Turned to head for `goal` (and `flying`, tipped up or down at it), if
+    /// it's far enough off to go for: whether it is. Across its own ground:
+    /// round a ball, along it to what's over the horizon rather than
+    /// through it; flying, rising or falling by how much higher over the
+    /// ground that is, so going round one it keeps its height over it.
+    fn head_for(&mut self, world: &CollisionWorld, goal: Vec3, flying: bool) -> bool {
+        let d = goal - self.body.pos;
+        let f = if flying { self.body.frame } else { self.heading_frame(world) };
+        let (run, rise) = across(f, d);
+        if run > 0.2 || (flying && d.length() > 0.3) {
+            self.body.yaw = yaw_in(f, d);
+            if flying {
+                let rise = if world.pull.level() { rise } else { rise_to(world, self.body.pos, goal) };
+                self.body.pitch = rise.atan2(run).clamp(-1.4, 1.4);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Walk (or fly) towards `goal` (none: stay put) at `speed`. True if
     /// it's trying to get somewhere.
     fn go(&mut self, world: &mut CollisionWorld, goal: Option<Vec3>, speed: f32, dt: f32) -> bool {
         let mut input = MoveInput::default();
-        if let Some(goal) = goal {
-            let d = goal - self.body.pos;
-            let run = Vec2::new(d.x, d.z).length();
-            let flying = self.body.mode == MoveMode::Fly;
-            if run > 0.2 || (flying && d.length() > 0.3) {
-                self.body.yaw = (-d.x).atan2(-d.z);
-                if flying {
-                    self.body.pitch = d.y.atan2(run).clamp(-1.4, 1.4);
-                }
-                input.dir = Vec2::Y;
-            }
+        if let Some(goal) = goal
+            && self.head_for(world, goal, self.body.mode == MoveMode::Fly)
+        {
+            input.dir = Vec2::Y;
         }
         self.wary(world, &mut input);
         let speed = self.jump_ahead(world, &mut input, speed, dt);
@@ -3042,10 +3252,11 @@ impl Brain {
         input.dir != Vec2::ZERO
     }
 
-    /// The level way it's walking, from `input`.
-    fn heading(&self, input: &MoveInput) -> Vec3 {
+    /// The level way it's walking, from `input` (across the ground of `f`,
+    /// the frame its heading's in).
+    fn heading(&self, f: Frame, input: &MoveInput) -> Vec3 {
         let (sin, cos) = self.body.yaw.sin_cos();
-        (Vec3::new(cos, 0.0, -sin) * input.dir.x + Vec3::new(-sin, 0.0, -cos) * input.dir.y).normalize_or_zero()
+        f.out((Vec3::new(cos, 0.0, -sin) * input.dir.x + Vec3::new(-sin, 0.0, -cos) * input.dir.y).normalize_or_zero())
     }
 
     /// It may jump now: a kind that does, on foot and on the ground, not
@@ -3063,12 +3274,14 @@ impl Brain {
     /// which are ramps underfoot) isn't in the way.
     fn low_ahead(&self, world: &mut CollisionWorld, way: Vec3, reach: f32) -> bool {
         let b = &self.body;
-        let feet = b.pos.y - HALF - RADIUS;
-        let (shin, knee) = (Vec3::new(b.pos.x, feet + 0.25, b.pos.z), Vec3::new(b.pos.x, feet + 1.15, b.pos.z));
-        let head = b.pos + Vec3::Y * (HALF + RADIUS);
+        // (Heights along the way up where it stands.)
+        let f = self.heading_frame(world);
+        let feet = f.rise(b.pos) - HALF - RADIUS;
+        let (shin, knee) = (with_rise(f, b.pos, feet + 0.25), with_rise(f, b.pos, feet + 1.15));
+        let head = b.pos + f.up() * (HALF + RADIUS);
         // (The side faced, whichever way round the surface is.)
-        let steep = world.ray(shin, shin + way * reach).is_some_and(|hit| hit.normal.y.abs() < player::GROUND_Y);
-        steep && world.clear(knee, knee + way * (reach + 0.3)) && world.clear(head, head + Vec3::Y * 1.2)
+        let steep = world.ray(shin, shin + way * reach).is_some_and(|hit| f.rise(hit.normal).abs() < player::GROUND_Y);
+        steep && world.clear(knee, knee + way * (reach + 0.3)) && world.clear(head, head + f.up() * 1.2)
     }
 
     /// Across a gap along `way` (going at `speed`, at the top of a drop
@@ -3078,7 +3291,9 @@ impl Brain {
     /// down than [`SAFE_DROP`], within 85% of the reach. How fast it leaps.
     fn landing(&self, world: &mut CollisionWorld, way: Vec3, speed: f32) -> Option<f32> {
         let b = &self.body;
-        let feet = b.pos.y - HALF - RADIUS;
+        // (Heights along the way up where it stands.)
+        let f = self.heading_frame(world);
+        let feet = f.rise(b.pos) - HALF - RADIUS;
         let run = speed.max(RUNNING_LEAP);
         let up = (2.0 * GRAVITY * JUMP).sqrt();
         // How long until it's come down to `rise` above where it left.
@@ -3088,7 +3303,7 @@ impl Brain {
         // no ground just in front of it).
         let under = |world: &mut CollisionWorld, x: f32| {
             let p = b.pos + way * x;
-            !world.clear(Vec3::new(p.x, feet + 0.3, p.z), Vec3::new(p.x, feet - 0.4, p.z))
+            !world.clear(with_rise(f, p, feet + 0.3), with_rise(f, p, feet - 0.4))
         };
         let mut edge = 0.0;
         while edge < 3.0 && under(world, edge + 0.2) {
@@ -3098,21 +3313,21 @@ impl Brain {
         let mut d = 1.0;
         while d <= furthest {
             let p = from + way * d;
-            let (top, bottom) = (Vec3::new(p.x, feet + 0.6, p.z), Vec3::new(p.x, feet - SAFE_DROP, p.z));
-            if let Some(hit) = world.raycast(top, bottom).filter(|h| walkable(h.1)) {
-                let rise = top.y + (bottom.y - top.y) * hit.0 - feet;
+            let (top, bottom) = (with_rise(f, p, feet + 0.6), with_rise(f, p, feet - SAFE_DROP));
+            if let Some(hit) = world.raycast(top, bottom).filter(|h| walkable(f, h.1)) {
+                let rise = f.rise(top) + (f.rise(bottom) - f.rise(top)) * hit.0 - feet;
                 let reach = 0.85 * run * flight(rise);
                 if rise <= 0.5 && d <= reach && up * up >= 2.0 * GRAVITY * rise {
                     // The way through the air, its middle (and head) along
                     // the arc.
                     let at = |x: f32| {
                         let t = x / run;
-                        from + way * x + Vec3::Y * (up * t - 0.5 * GRAVITY * t * t)
+                        from + way * x + f.up() * (up * t - 0.5 * GRAVITY * t * t)
                     };
                     let steps = 5;
                     let clear = (0..steps).all(|k| {
                         let (x0, x1) = (d * k as f32 / steps as f32, d * (k + 1) as f32 / steps as f32);
-                        world.clear(at(x0), at(x1)) && world.clear(at(x0) + Vec3::Y * HALF, at(x1) + Vec3::Y * HALF)
+                        world.clear(at(x0), at(x1)) && world.clear(at(x0) + f.up() * HALF, at(x1) + f.up() * HALF)
                     });
                     return clear.then_some(run);
                 }
@@ -3135,12 +3350,13 @@ impl Brain {
         if let Some(run) = self.leaping {
             return speed.max(run);
         }
-        let way = self.heading(input);
+        let f = self.heading_frame(world);
+        let way = self.heading(f, input);
         if input.dir == Vec2::ZERO || way == Vec3::ZERO || !self.species.jumps() || self.body.mode != MoveMode::Walk {
             self.blocked_low = false;
             return speed;
         }
-        let going = Vec2::new(self.body.vel.x, self.body.vel.z).length();
+        let going = across(f, self.body.vel).0;
         let reach = RADIUS + 0.5 + going * 0.15;
         self.blocked_low = self.low_ahead(world, way, RADIUS + 0.9);
         let jump = |me: &mut Brain, input: &mut MoveInput, run: f32| {
@@ -3153,11 +3369,11 @@ impl Brain {
         if let Some(run) = self.gap {
             // At the edge: off, at a run.
             let b = &self.body;
-            let feet = b.pos.y - HALF - RADIUS;
+            let feet = f.rise(b.pos) - HALF - RADIUS;
             let front = b.pos + way * (0.2 + going * dt * 2.0);
-            if world.clear(Vec3::new(front.x, feet + 0.3, front.z), Vec3::new(front.x, feet - 0.4, front.z)) {
-                let v = way * run;
-                (self.body.vel.x, self.body.vel.z) = (v.x, v.z);
+            if world.clear(with_rise(f, front, feet + 0.3), with_rise(f, front, feet - 0.4)) {
+                // (Across the ground that fast, as fast up or down as it was.)
+                self.body.vel = with_rise(f, way * run, f.rise(self.body.vel));
                 jump(self, input, run);
                 return speed.max(run);
             }
@@ -3181,21 +3397,25 @@ impl Brain {
         if input.dir == Vec2::ZERO || b.mode != MoveMode::Walk || !b.grounded || leaps {
             return;
         }
-        let (sin, cos) = b.yaw.sin_cos();
-        let way = (Vec3::new(cos, 0.0, -sin) * input.dir.x + Vec3::new(-sin, 0.0, -cos) * input.dir.y).normalize_or_zero();
-        let speed = Vec2::new(b.vel.x, b.vel.z).length();
+        // (Down is down where it stands: round a ball, the ground curving
+        // away ahead is no drop.)
+        let f = self.heading_frame(world);
+        let way = self.heading(f, input);
+        let speed = across(f, b.vel).0;
         let probe = b.pos + way * (RADIUS + 0.35 + speed * 0.12);
         if world.ray(b.pos, probe).is_some() {
             // A wall in the way stops it anyway.
             return;
         }
-        let feet = b.pos.y - HALF - RADIUS;
+        let feet = f.rise(b.pos) - HALF - RADIUS;
         let deepest = feet - SAFE_DROP;
         // (Ground to walk on, not the steep flank under an island's rim.)
-        let ground = world.ray(probe, Vec3::new(probe.x, deepest, probe.z)).is_some_and(|h| walkable(h.normal)) || world.water > deepest;
+        let ground = world.ray(probe, with_rise(f, probe, deepest)).is_some_and(|h| walkable(f, h.normal)) || world.water > deepest;
         // (A drop's way goes to the edge, a step out past it and down: the
-        // next three points tell.)
-        let meant = self.route.get(self.next..).is_some_and(|r| r.iter().take(3).any(|p| p.y < feet - 1.0));
+        // next three points tell. Lower, round a ball, is lower over its
+        // ground.)
+        let lower = |p: Vec3| if f.level() { p.y < feet - 1.0 } else { rise_to(world, b.pos, p) < -(HALF + RADIUS) - 1.0 };
+        let meant = self.route.get(self.next..).is_some_and(|r| r.iter().take(3).any(|p| lower(*p)));
         // Somewhere to land across it: on, to jump at the edge.
         self.gap = (!ground && !meant && self.can_jump()).then(|| self.landing(world, way, speed)).flatten();
         if !ground && !meant && self.gap.is_none() {
@@ -3247,8 +3467,11 @@ impl Brain {
     /// Those it would go for (but those in `struck`) within `reach` of it,
     /// sideways: the first.
     fn in_the_way(&self, s: &Senses, reach: f32) -> Option<Target> {
-        let pos = self.body.pos;
-        let near = |t: &&Target| Vec2::new(t.pos.x - pos.x, t.pos.z - pos.z).length() < reach && (t.pos.y - pos.y).abs() < 1.8;
+        let (pos, f) = (self.body.pos, self.body.frame);
+        let near = |t: &&Target| {
+            let (flat, rise) = across(f, t.pos - pos);
+            flat < reach && rise.abs() < 1.8
+        };
         let fair = |t: &&Target| self.side.hostile(t.side) && Some(t.who) != s.me && !self.struck.contains(&t.who);
         s.targets.iter().filter(fair).find(near).copied()
     }
@@ -3260,11 +3483,11 @@ impl Brain {
     /// as it steps into it. A step back or aside in time dodges it; running
     /// past it doesn't, nor does coming at it.
     fn melee(&mut self, s: &mut Senses, q: &Target, cfg: &EnemySettings, dt: f32, out: &mut Outcome) {
-        let pos = self.body.pos;
+        let (pos, f) = (self.body.pos, self.body.frame);
         if let Some(left) = self.blow {
             let to = q.pos - pos;
-            if Vec2::new(to.x, to.z).length() > 0.3 {
-                self.body.yaw = (-to.x).atan2(-to.z);
+            if across(f, to).0 > 0.3 {
+                self.body.yaw = yaw_in(f, to);
             }
             if left > dt {
                 self.blow = Some(left - dt);
@@ -3279,7 +3502,10 @@ impl Brain {
         }
         let (wind, reach, ..) = self.blow_of();
         let reach = reach + LUNGE_REACH;
-        let near = |d: Vec3| Vec2::new(d.x, d.z).length() < reach && d.y.abs() < 1.6;
+        let near = |d: Vec3| {
+            let (flat, rise) = across(f, d);
+            flat < reach && rise.abs() < 1.6
+        };
         let now = q.pos - pos;
         let then = now + (q.vel - self.body.vel) * wind;
         if (near(now) || near(then)) && s.world.clear(pos, q.pos) {
@@ -3293,18 +3519,19 @@ impl Brain {
     /// (`anyone`), on the nearest of anyone there but itself, whatever side
     /// they're on.
     fn strike(&mut self, s: &mut Senses, cfg: &EnemySettings, anyone: bool, out: &mut Outcome) {
-        let (pos, ahead) = (self.body.pos, Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z);
+        let (pos, f) = (self.body.pos, self.body.frame);
+        let ahead = f.turned(self.body.yaw) * Vec3::NEG_Z;
         let (_, reach, damage, rest) = self.blow_of();
         self.cooldown = rest;
         self.since_attack = 0.0;
         self.body.vel += ahead * self.species.lunge();
         out.swung = true;
         let reach = reach + LUNGE_REACH;
-        let flat = |t: &Target| Vec3::new(t.pos.x - pos.x, 0.0, t.pos.z - pos.z);
+        let flat = |t: &Target| f.flat(t.pos - pos);
         let hit = s
             .targets
             .iter()
-            .filter(|t| (anyone || self.side.hostile(t.side)) && Some(t.who) != s.me && (t.pos.y - pos.y).abs() < 1.6)
+            .filter(|t| (anyone || self.side.hostile(t.side)) && Some(t.who) != s.me && f.rise(t.pos - pos).abs() < 1.6)
             .filter(|t| flat(t).length() < reach && flat(t).normalize_or(ahead).dot(ahead) > 0.2)
             .min_by(|a, b| flat(a).length().total_cmp(&flat(b).length()))
             .copied();
@@ -3319,7 +3546,7 @@ impl Brain {
     /// them, up and away.
     fn blow_at(&self, who: Who, damage: f32, way: Vec3) -> Attack {
         match self.weapon {
-            Weapon::Hammer => Attack::Ram { who, damage, throw: (way + Vec3::Y * 0.45).normalize() * HAMMER_THROW },
+            Weapon::Hammer => Attack::Ram { who, damage, throw: (way + self.body.up() * 0.45).normalize() * HAMMER_THROW },
             _ => Attack::Melee { who, damage, push: way },
         }
     }
@@ -3329,7 +3556,7 @@ impl Brain {
     /// through whoever's in the way, into the wall if they've stepped aside.
     fn think_brute(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
         let speed = cfg.speed(Species::Brute);
-        let pos = self.body.pos;
+        let (pos, f) = (self.body.pos, self.heading_frame(s.world));
         match self.act {
             Act::Stunned(left) => {
                 self.go(s.world, None, speed, dt);
@@ -3341,28 +3568,30 @@ impl Brain {
                     return;
                 };
                 let to = q.pos - pos;
-                self.body.yaw = (-to.x).atan2(-to.z);
+                self.body.yaw = yaw_in(f, to);
                 self.go(s.world, None, speed, dt);
                 self.act = if left > dt {
                     Act::WindUp(left - dt)
                 } else {
                     self.struck.clear();
                     out.sound = Some(Sound::Stomp);
-                    Act::Charge(Vec3::new(to.x, 0.0, to.z).normalize_or(Vec3::NEG_Z), CHARGE.1)
+                    Act::Charge(f.flat(to).normalize_or(f.out(Vec3::NEG_Z)), CHARGE.1)
                 };
             }
             Act::Charge(dir, left) => {
-                // Turning a little towards it, no more.
-                let want = quarry.map_or(dir, |q| Vec3::new(q.pos.x - pos.x, 0.0, q.pos.z - pos.z).normalize_or(dir));
+                // Turning a little towards it, no more. (On across its ground
+                // as that turns under it, round a ball.)
+                let dir = if f.level() { dir } else { f.flat(dir).normalize_or(dir) };
+                let want = quarry.map_or(dir, |q| f.flat(q.pos - pos).normalize_or(dir));
                 let off = dir.angle_between(want);
                 let dir = if off > 1e-3 { dir.lerp(want, (CHARGE.2 * dt / off).min(1.0)).normalize_or(dir) } else { dir };
                 // (Through glass.)
-                s.world.smash(&[pos, pos + Vec3::Y * 0.6], dir * CHARGE.0, dt, RADIUS + 0.4, 0.0);
+                s.world.smash(&[pos, pos + f.up() * 0.6], dir * CHARGE.0, dt, RADIUS + 0.4, 0.0);
                 self.go(s.world, Some(pos + dir * 4.0), CHARGE.0, dt);
-                let moved = Vec2::new(self.body.pos.x - pos.x, self.body.pos.z - pos.z).length();
+                let moved = across(f, self.body.pos - pos).0;
                 if let Some(t) = self.in_the_way(s, Species::Brute.reach()) {
                     self.struck.push(t.who);
-                    let throw = (dir + Vec3::Y * 0.45).normalize() * RAM.1;
+                    let throw = (dir + f.up() * 0.45).normalize() * RAM.1;
                     out.attack = Some(Attack::Ram { who: t.who, damage: RAM.0 * self.strength(cfg), throw });
                 }
                 // Into a wall, it's stunned; at the top of a drop, it pulls
@@ -3387,15 +3616,16 @@ impl Brain {
                 let goal = match quarry {
                     Some(q) => {
                         let to = q.pos - pos;
-                        let flat = Vec2::new(to.x, to.z).length();
-                        let run = self.in_the_open() && (CHARGE_FROM.0..CHARGE_FROM.1).contains(&flat) && to.y.abs() < 1.5;
+                        // (A level run: about as high over the same ground.)
+                        let (flat, rise) = apart(s.world, pos, q.pos);
+                        let run = self.in_the_open() && (CHARGE_FROM.0..CHARGE_FROM.1).contains(&flat) && rise.abs() < 1.5;
                         if run && self.blow.is_none() && self.cooldown <= 0.0 && s.world.clear(pos, q.pos) {
                             self.act = Act::WindUp(WIND_UP);
                             None
                         } else {
                             self.melee(s, &q, cfg, dt, out);
-                            if flat < Species::Brute.reach() * 0.75 && to.y.abs() < 1.8 {
-                                self.body.yaw = (-to.x).atan2(-to.z);
+                            if flat < Species::Brute.reach() * 0.75 && rise.abs() < 1.8 {
+                                self.body.yaw = yaw_in(f, to);
                                 None
                             } else {
                                 self.chase(s, &q, self.in_the_open(), flat)
@@ -3421,12 +3651,20 @@ impl Brain {
         // else it drops from a ceiling or a wall, and, down on its feet,
         // carries on.
         if self.lobbed {
-            self.body.vel.y -= player::GRAVITY * dt;
+            // (Falling as the pull has it where it is, its frame coming
+            // round to the way up there as a body's does in the air.)
+            let up = s.world.pull.up(pos);
+            if s.world.pull.level() {
+                self.body.vel.y -= player::GRAVITY * dt;
+            } else {
+                self.body.vel += s.world.pull.accel(pos) * dt;
+                player::keep_upright(&mut self.body, s.world, dt);
+            }
             let next = pos + self.body.vel * dt;
             // (Its foot as far below its middle as a creature's own; and
             // the whole of it swept on its way, so going up it meets a
             // ceiling rather than passing through.)
-            let landed = s.world.ray(pos, next - Vec3::Y * (HALF + RADIUS)).is_some();
+            let landed = s.world.ray(pos, next - up * (HALF + RADIUS)).is_some();
             let met = landed || swept_into(s.world, Species::Bomber, pos, next);
             let side = self.side;
             let mut foes = s.targets.iter().filter(|t| t.side != side && side.hostile(t.side));
@@ -3439,7 +3677,7 @@ impl Brain {
             } else if landed {
                 self.lobbed = false;
             } else if met {
-                self.body.vel = Vec3::Y * self.body.vel.y.min(0.0);
+                self.body.vel = up * self.body.vel.dot(up).min(0.0);
             } else {
                 self.body.pos = next;
             }
@@ -3463,7 +3701,7 @@ impl Brain {
                     self.act = Act::Fuse(FUSE.1);
                     out.sound = Some(Sound::Fuse);
                 }
-                self.chase(s, &q, self.in_the_open(), Vec2::new(to.x, to.z).length())
+                self.chase(s, &q, self.in_the_open(), across(self.heading_frame(s.world), to).0)
             }
             None => self.idle_goal(s, rng),
         };
@@ -3481,7 +3719,7 @@ impl Brain {
         self.aim = None;
         let Some(q) = quarry.filter(|q| q.pos.distance(pos) < SPIT.0 && (self.sees || s.open_sky)) else {
             let goal = match quarry {
-                Some(q) => self.chase(s, &q, self.in_the_open(), Vec2::new(q.pos.x - pos.x, q.pos.z - pos.z).length()),
+                Some(q) => self.chase(s, &q, self.in_the_open(), across(self.heading_frame(s.world), q.pos - pos).0),
                 None => self.idle_goal(s, rng),
             };
             self.go(s.world, goal, speed, dt);
@@ -3490,25 +3728,26 @@ impl Brain {
             return;
         };
         let to = q.pos - pos;
-        self.body.yaw = (-to.x).atan2(-to.z);
+        self.body.yaw = yaw_in(self.heading_frame(s.world), to);
         self.go(s.world, None, speed, dt);
         self.aim = Some(q.pos);
         if self.cooldown > 0.0 {
             return;
         }
         // From its mouth, to land where it will be by then (less surely if
-        // it can't be seen).
-        let from = self.eye() + Vec3::Y * 0.2;
-        let flat = Vec2::new(to.x, to.z).length();
+        // it can't be seen): at its feet, scattered across its ground.
+        let from = self.eye() + self.body.up() * 0.2;
+        let flat = apart(s.world, pos, q.pos).0;
         let time = if s.open_sky { (flat / LOB.0).clamp(LOB.1, LOB.2) } else { (flat / 20.0).clamp(0.3, 0.9) };
         let off = if self.sees { 0.5 } else { 2.0 };
-        let feet = q.pos - Vec3::Y * (HALF + RADIUS - 0.1);
-        let at = feet + q.vel * (time * 0.6) + Vec3::new(rand(rng, -off, off), 0.0, rand(rng, -off, off));
+        let there = Frame::upright(s.world.pull.up(q.pos));
+        let feet = q.pos - there.up() * (HALF + RADIUS - 0.1);
+        let at = feet + q.vel * (time * 0.6) + there.out(Vec3::new(rand(rng, -off, off), 0.0, rand(rng, -off, off)));
         self.cooldown = SPIT.1 * rand(rng, 0.85, 1.15);
         self.since_attack = 0.0;
         self.pose = 1.0;
         out.sound = Some(Sound::Spit);
-        let vel = lob(from, at, explosives::GLOB.0, time);
+        let vel = lob_in(s.world, from, at, explosives::GLOB.0, time);
         out.attack = Some(Attack::Shell { kind: ShellKind::Glob, from, vel, damage: SPIT.2 * self.strength(cfg) });
     }
 
@@ -3525,8 +3764,9 @@ impl Brain {
             Act::Leap => {
                 if let Some(t) = self.in_the_way(s, Species::Hopper.reach()) {
                     self.struck.push(t.who);
-                    let along = Vec3::new(self.body.vel.x, 0.0, self.body.vel.z).normalize_or_zero();
-                    let throw = along * 5.0 + Vec3::Y * 2.0;
+                    let f = self.body.frame;
+                    let along = f.flat(self.body.vel).normalize_or_zero();
+                    let throw = along * 5.0 + f.up() * 2.0;
                     out.attack = Some(Attack::Ram { who: t.who, damage: POUNCE * self.strength(cfg), throw });
                 }
                 if self.body.grounded || self.body.swimming {
@@ -3542,16 +3782,17 @@ impl Brain {
                     return;
                 };
                 let to = goal - pos;
-                let flat = Vec2::new(to.x, to.z).length();
-                self.body.yaw = (-to.x).atan2(-to.z);
+                let flat = apart(s.world, pos, goal).0;
+                self.body.yaw = yaw_in(self.heading_frame(s.world), to);
                 if left > dt {
                     self.act = Act::Crouch(left - dt);
                     return;
                 }
-                // Off: as far as a leap goes that way, no further than there.
+                // Off: as far as a leap goes that way, no further than there
+                // (over the ground, round a ball).
                 let far = flat.min(reach);
-                let land = pos + to * (far / flat.max(1e-3));
-                self.body.vel = lob(pos, land, GRAVITY, 0.45 + far / 14.0);
+                let land = along_ground(s.world, pos, goal, far);
+                self.body.vel = lob_in(s.world, pos, land, GRAVITY, 0.45 + far / 14.0);
                 (self.body.grounded, self.body.coast) = (false, true);
                 self.struck.clear();
                 (self.act, self.aim) = (Act::Leap, None);
@@ -3563,8 +3804,7 @@ impl Brain {
                 }
                 let goal = match quarry {
                     Some(q) => {
-                        let to = q.pos - pos;
-                        let flat = Vec2::new(to.x, to.z).length();
+                        let flat = apart(s.world, pos, q.pos).0;
                         // Within a leap, straight at it (where it will be).
                         match flat < reach && (self.in_the_open() || s.open_sky) {
                             true => Some(q.pos + q.vel * 0.4),
@@ -3619,12 +3859,13 @@ impl Brain {
         let goal = match quarry {
             Some(q) => {
                 let to = q.pos - pos;
-                let flat = Vec2::new(to.x, to.z).length();
+                let f = self.heading_frame(s.world);
+                let (flat, rise) = across(f, to);
                 // Reaching for it, close to.
                 self.pose = if to.length() < 7.0 { 1.0 } else { 0.0 };
                 self.melee(s, &q, cfg, dt, out);
-                if flat < Species::Statue.reach() * 0.75 && to.y.abs() < 1.6 {
-                    self.body.yaw = (-to.x).atan2(-to.z);
+                if flat < Species::Statue.reach() * 0.75 && rise.abs() < 1.6 {
+                    self.body.yaw = yaw_in(f, to);
                     None
                 } else {
                     self.chase(s, &q, self.in_the_open(), flat)
@@ -3684,9 +3925,11 @@ impl Brain {
                 self.route.clear();
             }
             (Species::Sheep, Act::Flee(from, left)) => {
-                // Away from it, round whatever's in the way.
-                let away = Vec3::new(pos.x - from.x, 0.0, pos.z - from.z).normalize_or(Vec3::X);
-                let ways = [0.0f32, 0.7, -0.7, 1.4, -1.4].map(|a| Quat::from_rotation_y(a) * away);
+                // Away from it, round whatever's in the way (across its
+                // ground).
+                let f = self.heading_frame(s.world);
+                let away = f.flat(pos - from).normalize_or(f.out(Vec3::X));
+                let ways = [0.0f32, 0.7, -0.7, 1.4, -1.4].map(|a| about_up(f, a) * away);
                 let way = ways.into_iter().find(|w| s.world.clear(pos, pos + *w * 1.6)).unwrap_or(away);
                 self.go(s.world, Some(pos + way * 4.0), speed * 4.0, dt);
                 self.act = if left > dt { Act::Flee(from, left - dt) } else { Act::Usual };
@@ -3696,7 +3939,8 @@ impl Brain {
             (Species::Pigeon, Act::Flee(from, _)) => {
                 // Up and off, to come down somewhere else.
                 (self.body.mode, self.body.grounded) = (MoveMode::Fly, false);
-                self.body.vel.y = self.body.vel.y.max(3.0);
+                let f = self.body.frame;
+                self.body.vel = with_rise(f, self.body.vel, f.rise(self.body.vel).max(3.0));
                 self.act = Act::Flight(self.perch(s, rng, from));
                 (self.check, self.effort, self.progress) = (1.0, 0.0, pos);
             }
@@ -3708,9 +3952,9 @@ impl Brain {
             (Species::Pigeon, Act::Flight(to)) => {
                 // High over it, then down onto it.
                 let d = to - pos;
-                let flat = Vec2::new(d.x, d.z).length();
+                let flat = across(self.body.frame, d).0;
                 let high = if s.open_sky { 5.0 } else { 0.5 };
-                let goal = if flat > 3.0 { to + Vec3::Y * high } else { to };
+                let goal = if flat > 3.0 { to + s.world.pull.up(to) * high } else { to };
                 self.go(s.world, Some(goal), speed, dt);
                 if d.length() < 0.7 || self.stuck() {
                     (self.body.mode, self.act) = (MoveMode::Walk, Act::Usual);
@@ -3752,15 +3996,16 @@ impl Brain {
         if self.rest > 0.0 {
             return None;
         }
-        let pos = self.body.pos;
+        let (pos, f) = (self.body.pos, self.heading_frame(s.world));
         let fellows = s.targets.iter().filter(|t| t.species == Some(self.species) && Some(t.who) != s.me && t.pos.distance(pos) < 14.0);
         let (sum, n) = fellows.fold((Vec3::ZERO, 0.0), |(sum, n), t| (sum + t.pos, n + 1.0));
-        let home = (n > 0.0 && self.species != Species::Turtle).then(|| ((sum / n - pos) * Vec3::new(1.0, 0.0, 1.0)).clamp_length_max(3.0));
+        let home = (n > 0.0 && self.species != Species::Turtle).then(|| f.flat(sum / n - pos).clamp_length_max(3.0));
+        // (Across its own ground, and down to ground under there.)
         for _ in 0..4 {
             let a = rand(rng, 0.0, TAU);
-            let way = Vec3::new(a.cos(), 0.0, a.sin()) * rand(rng, 1.0, 3.5) + home.unwrap_or(Vec3::ZERO) * 0.6;
+            let way = f.out(Vec3::new(a.cos(), 0.0, a.sin())) * rand(rng, 1.0, 3.5) + home.unwrap_or(Vec3::ZERO) * 0.6;
             let to = pos + way;
-            if s.world.clear(pos, to) && s.world.ray(to, to - Vec3::Y * 2.5).is_some() {
+            if s.world.clear(pos, to) && s.world.ray(to, to - f.up() * 2.5).is_some() {
                 (self.route, self.next) = (vec![to], 0);
                 return self.next_point();
             }
@@ -3780,7 +4025,9 @@ impl Brain {
             (false, None) => Vec::new(),
         };
         let spot = |c: u32, rng: &mut Rng| {
-            s.level.cell_eye(c) - Vec3::Y * player::EYE + Vec3::new(rand(rng, -1.0, 1.0), 0.0, rand(rng, -1.0, 1.0))
+            let eye = s.level.cell_eye(c);
+            let there = Frame::upright(s.level.up(eye));
+            eye - there.up() * player::EYE + there.out(Vec3::new(rand(rng, -1.0, 1.0), 0.0, rand(rng, -1.0, 1.0)))
         };
         let picks = (0..if cells.is_empty() { 0 } else { 5 }).map(|_| spot(cells[rng.below(cells.len())], rng));
         let best = picks.max_by(|a, b| a.distance(from).total_cmp(&b.distance(from)));
@@ -3793,10 +4040,15 @@ impl Brain {
     /// throw that can't reach it goes that way as far as it can
     /// ([`throw_toward`]).
     fn fire(&mut self, world: &mut CollisionWorld, q: &Target, cfg: &EnemySettings, rng: &mut Rng, driven: bool) -> Option<Attack> {
-        // (Thrown at `to` this fast, falling so: as far as it goes, driven.)
+        // (Thrown at `to` this fast, falling so: as far as it goes, driven.
+        // Falling along the way down where it stands, which is near enough
+        // over the ways things are thrown.)
+        let f = self.body.frame;
         let throw = |from: Vec3, to: Vec3, speed: f32, gravity: f32| {
-            aim_throw(from, to, q.vel, speed, gravity).or_else(|| driven.then(|| throw_toward(from, to, speed)))
+            aim_throw_in(f, from, to, q.vel, speed, gravity).or_else(|| driven.then(|| throw_toward_in(f, from, to, speed)))
         };
+        // (Their feet, aimed at: below their middles, as the way up is there.)
+        let below = world.pull.up(q.pos) * 0.6;
         let strength = self.strength(cfg);
         let (attack, period) = match self.weapon {
             Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rail => {
@@ -3818,7 +4070,7 @@ impl Brain {
             Weapon::Rocket => {
                 // At its feet, where it will be (driven, at the crosshair).
                 let from = self.muzzle(q.pos);
-                let at = if driven { q.pos } else { q.pos + q.vel * (0.7 * from.distance(q.pos) / ROCKET.2) - Vec3::Y * 0.6 };
+                let at = if driven { q.pos } else { q.pos + q.vel * (0.7 * from.distance(q.pos) / ROCKET.2) - below };
                 if !driven && !world.clear_past_glass(from, q.pos) {
                     return None;
                 }
@@ -3827,7 +4079,7 @@ impl Brain {
             }
             Weapon::Grenade => {
                 let from = self.hand(q.pos);
-                let at = if driven { q.pos } else { q.pos - Vec3::Y * 0.6 };
+                let at = if driven { q.pos } else { q.pos - below };
                 let vel = throw(from, at, GRENADE.2, explosives::GRENADE.1)?;
                 let vel = wobble(vel / GRENADE.2, SPREAD, rng) * GRENADE.2;
                 (Attack::Shell { kind: ShellKind::Grenade, from, vel, damage: GRENADE.0 * strength }, GRENADE.1)
@@ -3840,8 +4092,13 @@ impl Brain {
                 (Attack::Throw { throw, damage: JAVELIN_DAMAGE * strength }, JAVELIN_PERIOD)
             }
             Weapon::Energy => {
-                // The ball going round nearest that way, at where it will be.
-                let from = energy::throw_from(self.species, self.body.pos, q.pos);
+                // The ball going round nearest that way, at where it will be
+                // (they go round it in its frame).
+                let pos = self.body.pos;
+                let from = match f.level() {
+                    true => energy::throw_from(self.species, pos, q.pos),
+                    false => pos + f.out(energy::throw_from(self.species, Vec3::ZERO, f.local(q.pos - pos))),
+                };
                 let at = q.pos + q.vel * (from.distance(q.pos) / BALL_SPEED);
                 if (!driven && !world.clear_past_glass(from, q.pos)) || !self.reserve.take() {
                     return None;
@@ -3865,17 +4122,19 @@ impl Brain {
 
     /// Where its gun's muzzle is, held up at `target`.
     pub fn muzzle(&self, target: Vec3) -> Vec3 {
+        let (f, yaw) = (self.body.frame, self.body.yaw);
         match self.species {
-            Species::Walker => models::walker_muzzle(self.body.pos, self.body.yaw, target, self.weapon),
-            species => models::float_muzzle(self.body.pos, models::float_hold(species, self.body.yaw), target, self.weapon),
+            Species::Walker => models::walker_muzzle(self.body.pos, f.turned(yaw), target, self.weapon),
+            species => models::float_muzzle(self.body.pos, f.0, models::float_hold(species, yaw), target, self.weapon),
         }
     }
 
     /// Where it holds a javelin to throw at `target`.
     fn hand(&self, target: Vec3) -> Vec3 {
+        let (f, yaw) = (self.body.frame, self.body.yaw);
         match self.species {
-            Species::Walker => models::walker_hand(self.body.pos, self.body.yaw, target),
-            species => self.body.pos + models::float_hold(species, self.body.yaw),
+            Species::Walker => models::walker_hand(self.body.pos, f.turned(yaw), target),
+            species => self.body.pos + f.out(models::float_hold(species, yaw)),
         }
     }
 
@@ -3884,6 +4143,9 @@ impl Brain {
     /// clear of walls (and not into `player`, if given) nearest that. As
     /// input, facing it.
     fn kite(&mut self, world: &mut CollisionWorld, to: Vec3, player: Option<Vec3>) -> Vec2 {
+        // (All of it in its own frame: across its ground.)
+        let f = self.body.frame;
+        let to = f.local(to);
         let toward = Vec3::new(to.x, 0.0, to.z).normalize_or(Vec3::NEG_Z);
         let around = Vec3::new(-toward.z, 0.0, toward.x) * self.circle;
         let want = if Vec2::new(to.x, to.z).length() < KITE.0 { (around * 0.5 - toward).normalize() } else { around };
@@ -3892,7 +4154,7 @@ impl Brain {
         let clear = [0.0f32, 0.6, -0.6, 1.2, -1.2, 1.8, -1.8, 2.4, -2.4]
             .into_iter()
             .map(|a| Quat::from_rotation_y(a * self.circle) * want)
-            .find(|way| room(from + *way * 1.5) && world.clear(from, from + *way * 1.5));
+            .find(|way| room(from + f.out(*way) * 1.5) && world.clear(from, from + f.out(*way) * 1.5));
         let Some(way) = clear else {
             // Hemmed in: try the other way round.
             self.circle = -self.circle;
@@ -3907,12 +4169,13 @@ impl Brain {
     fn chase(&mut self, s: &mut Senses, t: &Target, sees: bool, flat: f32) -> Option<Vec3> {
         // Flies go for the face, where they can be seen (and shot).
         let face = match self.species {
-            Species::Fly => t.head - Vec3::Y * 0.3,
+            Species::Fly => t.head - s.world.pull.up(t.head) * 0.3,
             _ => t.pos,
         };
         // (Seen, but well above or below, across a drop say, or seen while
-        // falling past them: no going straight there on foot.)
-        let level = self.body.mode != MoveMode::Walk || (self.body.grounded && (t.pos.y - self.body.pos.y).abs() < 1.5);
+        // falling past them: no going straight there on foot. Round a ball,
+        // as high over it as it is: level with it.)
+        let level = self.body.mode != MoveMode::Walk || (self.body.grounded && rise_to(s.world, self.body.pos, t.pos).abs() < 1.5);
         // Going straight at it, it came to an edge (it's across a gap, or
         // the straight way cuts a corner over a drop), or, in or on a
         // building, there's something low in the way it sees over (the rail
@@ -3933,8 +4196,13 @@ impl Brain {
             if flat < 1.5 {
                 return Some(face);
             }
-            let high = (t.pos.y + 3.0 + self.climb).max(self.body.pos.y);
-            return Some(Vec3::new(t.pos.x, high, t.pos.z));
+            if s.world.pull.level() {
+                let high = (t.pos.y + 3.0 + self.climb).max(self.body.pos.y);
+                return Some(Vec3::new(t.pos.x, high, t.pos.z));
+            }
+            // (Over them along the way up there, no lower than it is now.)
+            let high = (3.0 + self.climb).max(rise_to(s.world, t.pos, self.body.pos));
+            return Some(t.pos + s.world.pull.up(t.pos) * high);
         }
         // Through the maze to their cell (not while in the air from a jump,
         // or falling: off a drop, it holds its course for where it lands).
@@ -3966,11 +4234,28 @@ impl Brain {
     /// Walking straight towards `to`, ground underfoot all the way over the
     /// next few metres, rising or no more than a little lower (no ledge down
     /// onto a narrow path, no corner cut over a drop). Walkers only; anyone
-    /// else, always.
+    /// else, always. (Where up isn't the same everywhere, only to someone
+    /// on the same ground: see [`Brain::ground_over_toward`].)
     fn ground_toward(&self, world: &mut CollisionWorld, to: Vec3) -> bool {
+        self.ground_toward_on(world, to, true)
+    }
+
+    /// [`Brain::ground_toward`] a point of its way, which may go on onto
+    /// other ground (from a ball up onto a beam's foot, or off its other end
+    /// onto the next ball).
+    fn way_toward(&self, world: &mut CollisionWorld, to: Vec3) -> bool {
+        self.ground_toward_on(world, to, false)
+    }
+
+    /// [`Brain::ground_toward`], to `to` on the same ground only, if
+    /// `same`, where up isn't the same everywhere.
+    fn ground_toward_on(&self, world: &mut CollisionWorld, to: Vec3, same: bool) -> bool {
         let b = &self.body;
         if b.mode != MoveMode::Walk {
             return true;
+        }
+        if !world.pull.level() {
+            return self.ground_over_toward(world, to, same);
         }
         let feet = b.pos.y - HALF - RADIUS;
         let flat = Vec2::new(to.x - b.pos.x, to.z - b.pos.z);
@@ -3978,8 +4263,44 @@ impl Brain {
         (1..=6).map(|k| k as f32).take_while(|d| *d < dist).all(|d| {
             let p = Vec2::new(b.pos.x, b.pos.z) + way * d;
             let (top, bottom) = (Vec3::new(p.x, feet + 0.8 + d, p.y), Vec3::new(p.x, feet - 1.2, p.y));
-            world.ray(top, bottom).is_some_and(|h| walkable(h.normal)) || world.water > bottom.y
+            world.ray(top, bottom).is_some_and(|h| walkable(Frame::LEVEL, h.normal)) || world.water > bottom.y
         })
+    }
+
+    /// [`Brain::ground_toward`] where up isn't the same everywhere: `to` on
+    /// the same ground, if `same` (not on a beam, nor on another planetoid
+    /// across a gap); and a metre at a time over it towards there, each
+    /// step as high over it as where it stands and looked down at along the
+    /// way up there (round a ball, the ground curving away under the
+    /// straight way there is no drop), the ground found no more than a
+    /// little lower than that, or higher, and each step getting it on
+    /// towards there (not round under it, it being well round the far
+    /// side).
+    fn ground_over_toward(&self, world: &mut CollisionWorld, to: Vec3, same: bool) -> bool {
+        let b = &self.body;
+        let pull = world.pull.at(b.pos);
+        if same && world.pull.at(to).mass != pull.mass {
+            return false;
+        }
+        let mut f = player::upright(b, world);
+        let dist = across(f, to - b.pos).0;
+        let mut at = b.pos;
+        for d in (1..=6).map(|k| k as f32).take_while(|d| *d < dist) {
+            let Some(way) = f.flat(to - at).try_normalize() else { break };
+            let there = world.pull.at(at + way);
+            let next = at + way - there.up * (there.height - pull.height);
+            if to.distance(next) > to.distance(at) - 0.5 {
+                return false;
+            }
+            at = next;
+            f.snap(there.up);
+            let feet = at - f.up() * (HALF + RADIUS);
+            let (top, bottom) = (feet + f.up() * (0.8 + d), feet - f.up() * 1.2);
+            if !world.ray(top, bottom).is_some_and(|h| walkable(f, h.normal)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The route along `path` (cells, from the one it's in): from where it
@@ -3990,18 +4311,22 @@ impl Brain {
     /// up), or it got nowhere on its last route; and not back to points
     /// it's already past.
     fn plan(&mut self, s: &mut Senses, path: &[u32]) {
+        // (Lifted along the way up at each point.)
         let lift = self.lift(s);
+        let field = &s.world.pull;
+        let lifted = |p: Vec3| p + field.up(p) * lift;
         let points = s.level.route_points(path);
-        self.route = points.iter().skip(1).map(|p| *p + lift).collect();
+        self.route = points.iter().skip(1).map(|p| lifted(*p)).collect();
+        let middle = points.first().map(|p| lifted(*p));
         self.next = 0;
         self.skip_passed();
         if self.next == 0
-            && let (Some(&first), Some(&middle)) = (self.route.first(), points.first())
+            && let (Some(&first), Some(middle)) = (self.route.first(), middle)
             && (std::mem::take(&mut self.by_middle)
-                || !self.ground_toward(s.world, first)
-                || (middle.distance(self.body.pos) < 3.0 && !s.world.clear(self.body.pos, first)))
+                || !self.way_toward(s.world, first)
+                || (points[0].distance(self.body.pos) < 3.0 && !s.world.clear(self.body.pos, first)))
         {
-            self.route.insert(0, middle + lift);
+            self.route.insert(0, middle);
         }
     }
 
@@ -4010,10 +4335,13 @@ impl Brain {
     /// on from the first it isn't past yet, along the way to the next one
     /// (on that stretch of it, not off to one side).
     fn skip_passed(&mut self) {
-        let at = self.body.pos.xz();
+        // (Across its own ground: the world's x and z, in a level world.)
+        let f = self.body.frame;
+        let flat = |p: Vec3| f.local(p).xz();
+        let at = flat(self.body.pos);
         while let (Some(a), Some(b)) = (self.route.get(self.next), self.route.get(self.next + 1)) {
-            let along = b.xz() - a.xz();
-            let off = at - a.xz();
+            let along = flat(*b) - flat(*a);
+            let off = at - flat(*a);
             let len = along.length();
             if len < 1e-3 || off.dot(along) <= 0.0 || off.perp_dot(along / len).abs() > 1.0 {
                 break;
@@ -4027,10 +4355,10 @@ impl Brain {
     fn keep_up(&mut self, s: &mut Senses) -> Option<Vec3> {
         let leader = s.targets[0];
         let d = leader.pos - self.body.pos;
-        let flat = Vec2::new(d.x, d.z).length();
+        let (flat, rise) = across(self.body.frame, d);
         let sees = s.world.clear(self.eye(), leader.head);
         let near = if self.following { FOLLOW.1 } else { FOLLOW.0 };
-        if sees && flat < near && d.y.abs() < 2.5 {
+        if sees && flat < near && rise.abs() < 2.5 {
             self.following = false;
             self.route.clear();
             return None;
@@ -4062,19 +4390,24 @@ impl Brain {
             let near = s.level.cells_near(self.body.pos, 25.0);
             if near.len() > 1 {
                 let c = near[rng.below(near.len())];
-                let p = s.level.cell_floor(c) + Vec3::new(rand(rng, -1.0, 1.0), 0.0, rand(rng, -1.0, 1.0));
-                self.route = vec![p + Vec3::Y * (lift.y + rand(rng, 0.0, 3.0))];
+                // (A little aside across the ground there, and over it.)
+                let floor = s.level.cell_floor(c);
+                let there = Frame::upright(s.level.up(floor));
+                let p = floor + there.out(Vec3::new(rand(rng, -1.0, 1.0), 0.0, rand(rng, -1.0, 1.0)));
+                self.route = vec![p + there.up() * (lift + rand(rng, 0.0, 3.0))];
                 self.next = 0;
                 return self.next_point();
             }
         }
         let mut options = s.level.neighbours(cell, self.species.girth());
         if self.species != Species::Fly {
-            // Shafts and steep slopes are no good on foot.
+            // Shafts and steep slopes are no good on foot (round a ball,
+            // the way it curves is neither).
             let here = s.level.cell_floor(cell);
+            let world = &*s.world;
             options.retain(|nb| {
-                let d = s.level.cell_floor(*nb) - here;
-                d.y.abs() <= 0.9 * Vec2::new(d.x, d.z).length()
+                let (flat, rise) = apart(world, here, s.level.cell_floor(*nb));
+                rise.abs() <= 0.9 * flat
             });
         }
         if options.len() > 1
@@ -4092,20 +4425,29 @@ impl Brain {
         self.next_point()
     }
 
-    fn lift(&self, s: &Senses) -> Vec3 {
+    /// How high over route points it keeps (m: flies hover).
+    fn lift(&self, s: &Senses) -> f32 {
         match self.species {
-            Species::Fly => Vec3::Y * s.hover,
-            _ => Vec3::ZERO,
+            Species::Fly => s.hover,
+            _ => 0.0,
         }
     }
 
-    /// The next point of the route not reached yet.
+    /// The next point of the route not reached yet. (Reached across its
+    /// own ground and, where up isn't the same everywhere, not far above or
+    /// below either: round a small ball, the far side of it isn't across
+    /// the ground from here.)
     fn next_point(&mut self) -> Option<Vec3> {
+        let f = self.body.frame;
         while let Some(&p) = self.route.get(self.next) {
             let d = p - self.body.pos;
             let reached = match self.species {
                 Species::Fly => d.length() < 0.9,
-                _ => Vec2::new(d.x, d.z).length() < 0.6,
+                _ if f.level() => Vec2::new(d.x, d.z).length() < 0.6,
+                _ => {
+                    let (flat, rise) = across(f, d);
+                    flat < 0.6 && rise.abs() < 2.0
+                }
             };
             if !reached {
                 return Some(p);
@@ -4167,7 +4509,7 @@ impl Brain {
     fn piece(&self, run: &[Segment], rng: &mut Rng) -> Brain {
         let (head, up) = (run[0].pos, run[0].up);
         let mut b = Brain::new(Species::Centipede, head + up * (HALF + RADIUS - SEGMENT), 1.0, rng);
-        b.up = up;
+        (b.up, b.body.frame) = (up, self.body.frame);
         (b.side, b.colour, b.health) = (self.side, self.colour, self.health);
         (b.mind, b.quarry, b.cell) = (self.mind, self.quarry, self.cell);
         (b.aware, b.sees, b.glass) = (self.aware, self.sees, self.glass);
@@ -4177,7 +4519,8 @@ impl Brain {
             b.ahead = (head - behind.pos - up * (head - behind.pos).dot(up)).normalize_or(self.ahead);
         }
         b.body.yaw = match run.get(1) {
-            Some(behind) => (behind.pos.x - head.x).atan2(behind.pos.z - head.z),
+            Some(behind) if self.body.frame.level() => (behind.pos.x - head.x).atan2(behind.pos.z - head.z),
+            Some(behind) => self.body.frame.yaw(head - behind.pos),
             None => self.body.yaw,
         };
         b
@@ -4296,7 +4639,8 @@ fn drawn(png: &[u8]) -> u64 {
 
 /// A creature's picture (`look`, `size` across, the `drawn` ones of its
 /// pieces) at `centre`, turned by `rot` (and flipped, if so), torn into its
-/// pieces, flying apart (and on as fast as `vel`).
+/// pieces, flying apart (and on as fast as `vel`), up as `frame` (its
+/// creature's) has it.
 #[allow(clippy::too_many_arguments)]
 fn tear_picture(
     commands: &mut Commands,
@@ -4305,7 +4649,7 @@ fn tear_picture(
     look: &Handle<StandardMaterial>,
     drawn: u64,
     (centre, rot, flip): (Vec3, Quat, bool),
-    size: f32,
+    (size, frame): (f32, Frame),
     vel: Vec3,
     rng: &mut Rng,
 ) {
@@ -4316,8 +4660,8 @@ fn tear_picture(
         let x = ((i as f32 + 0.5) / n - 0.5) * size * mirror;
         let y = (0.5 - (j as f32 + 0.5) / n) * size;
         let off = rot * Vec3::new(x, y, 0.0);
-        let out = off.normalize_or(Vec3::Y) * rand(rng, 1.5, 4.0);
-        let v = vel * 0.5 + out + Vec3::new(rand(rng, -1.0, 1.0), rand(rng, 1.0, 3.0), rand(rng, -1.0, 1.0));
+        let out = off.normalize_or(frame.up()) * rand(rng, 1.5, 4.0);
+        let v = vel * 0.5 + out + frame.out(Vec3::new(rand(rng, -1.0, 1.0), rand(rng, 1.0, 3.0), rand(rng, -1.0, 1.0)));
         let debris = Debris::new(v, Vec3::Z * rand(rng, -12.0, 12.0), size / (2.0 * n), rand(rng, 1.4, 2.6), true);
         let look = (Mesh3d(assets.pieces[k].clone()), MeshMaterial3d(look.clone()));
         effects::tear_off(commands, gibs, look, Transform::from_scale(Vec3::new(size * mirror, size, 1.0)), (centre + off, rot), debris);
@@ -4491,10 +4835,11 @@ fn buzz(commands: &mut Commands, assets: &CreatureAssets, parent: Entity, huntin
 /// Put a creature thinking with `brain` into the world.
 pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng: &mut Rng) -> Entity {
     let (side, k) = (brain.colour, brain.species as usize);
-    let pos = brain.body.pos;
-    let entity = commands.spawn((MazeEntity, Transform::from_translation(pos), Visibility::default())).id();
+    let (pos, frame) = (brain.body.pos, brain.body.frame);
+    // (Standing along its body's up: what's on it is in its frame.)
+    let entity = commands.spawn((MazeEntity, Transform::from_translation(pos).with_rotation(frame.0), Visibility::default())).id();
     let at: Vec<Vec3> = match brain.species {
-        Species::Centipede => brain.segments.iter().map(|s| s.pos - pos).collect(),
+        Species::Centipede => brain.segments.iter().map(|s| frame.local(s.pos - pos)).collect(),
         _ => vec![Vec3::ZERO],
     };
     let lift = Vec3::Y * brain.species.lift();
@@ -4572,15 +4917,25 @@ fn populate(
             }
             // (Standing the way up is there, a little aside across the
             // ground.)
-            let (eye, frame) = (current.cell_eye(home), crate::procedural::pull::Frame::upright(current.up(current.cell_eye(home))));
+            let (eye, frame) = (current.cell_eye(home), Frame::upright(current.up(current.cell_eye(home))));
             let jitter = frame.out(Vec3::new(rand(rng, -0.8, 0.8), 0.0, rand(rng, -0.8, 0.8)) * if flock > 1 { 1.6 } else { 1.0 });
             let pos = match species {
                 Species::Fly => eye + current.up(eye) * rand(rng, 0.0, 1.0),
                 _ => eye - current.up(eye) * player::EYE,
             };
+            // (Where up isn't the same everywhere, as high over the ground
+            // there as it would be here, and upright there: round a small
+            // ball, or off the edge of a block, the ground's turned.)
+            let (pos, frame) = match &current.level {
+                Level::Procedural(w) if !w.pull.level() => {
+                    let (height, pull) = (w.pull.height(pos), w.pull.at(pos + jitter));
+                    (pos + jitter - pull.up * (pull.height - height), Frame::upright(pull.up))
+                }
+                _ => (pos + jitter, frame),
+            };
             // Some armed (ghosts all are, with their own).
             let weapon = if rand(rng, 0.0, 1.0) < s.armed { arms(rng) } else { Weapon::Empty };
-            let brain = Brain::new(species, pos + jitter, s.toughness, rng).with_weapon(weapon);
+            let brain = Brain::new(species, pos, s.toughness, rng).with_weapon(weapon);
             spawn(&mut commands, &assets, crate::spawn::standing(brain.with_length(s.centipede_length as usize), frame), rng);
         }
     }
@@ -4641,7 +4996,7 @@ fn think(
             if c.brain.limp {
                 c.brain.lie_watched(&mut senses);
             }
-            tf.translation = c.brain.body.pos;
+            (tf.translation, tf.rotation) = (c.brain.body.pos, c.brain.body.frame.0);
             continue;
         }
         // Far off, every so many frames, staggered.
@@ -4714,7 +5069,9 @@ fn think(
                 c.buzz = Some((buzz(&mut commands, &assets, entity, hunting), hunting));
             }
         }
-        tf.translation = pos;
+        // (Standing along its body's up: its model and pictures are in its
+        // frame.)
+        (tf.translation, tf.rotation) = (pos, c.brain.body.frame.0);
     }
     senses.world.inside = 0..0;
 
@@ -4739,12 +5096,14 @@ fn think(
             _ => {}
         }
     }
-    let carriers: Vec<(Entity, Option<Vec3>)> = creatures
+    // (Held standing as its walker stands.)
+    let carriers: Vec<(Entity, Option<(Vec3, Frame)>)> = creatures
         .iter()
         .filter_map(|(e, c, _)| match c.brain.carried {
             Some(Who::Creature(w)) => {
                 let held = creatures.get(w).ok().filter(|(_, wc, _)| wc.brain.alive() && !wc.brain.limp && wc.brain.holding_bomb() == Some(Who::Creature(e)));
-                Some((e, held.map(|(_, wc, _)| wc.brain.hands_up() - Vec3::Y * Species::Bomber.lift())))
+                let at = |wc: &Creature| (wc.brain.hands_up() - wc.brain.body.up() * Species::Bomber.lift(), wc.brain.body.frame);
+                Some((e, held.map(|(_, wc, _)| at(wc))))
             }
             _ => None,
         })
@@ -4752,24 +5111,28 @@ fn think(
     for (e, at) in carriers {
         if let Ok((_, mut c, mut tf)) = creatures.get_mut(e) {
             match at {
-                Some(at) => (c.brain.body.pos, c.brain.body.vel) = (at, Vec3::ZERO),
+                Some((at, frame)) => (c.brain.body.pos, c.brain.body.vel, c.brain.body.frame) = (at, Vec3::ZERO, frame),
                 None => c.brain.carried = None,
             }
-            tf.translation = c.brain.body.pos;
+            (tf.translation, tf.rotation) = (c.brain.body.pos, c.brain.body.frame.0);
         }
     }
 
     // Keep creatures from piling into each other or the player (not those
     // in vehicles: where they sit's the vehicle's affair).
     let afoot = |c: &Creature| c.brain.alive() && !c.brain.limp && c.brain.carried.is_none() && !c.brain.in_vehicle();
-    let bodies: Vec<(Entity, Vec3)> = creatures.iter().filter(|(_, c, _)| afoot(c)).map(|(id, c, _)| (id, c.brain.body.pos)).collect();
-    let moves = keep_apart(&bodies.iter().map(|b| b.1).collect::<Vec<_>>(), player.pos);
-    for ((id, _), m) in bodies.iter().zip(moves) {
+    let bodies: Vec<(Entity, Vec3, Vec3)> = creatures.iter().filter(|(_, c, _)| afoot(c)).map(|(id, c, _)| (id, c.brain.body.pos, c.brain.body.up())).collect();
+    // (Where up isn't the same everywhere, across the ground where each is.)
+    let moves = match world.pull.level() {
+        true => keep_apart(&bodies.iter().map(|b| b.1).collect::<Vec<_>>(), player.pos),
+        false => keep_apart_round(&bodies.iter().map(|b| (b.1, b.2)).collect::<Vec<_>>(), (player.pos, player.up())),
+    };
+    for ((id, ..), m) in bodies.iter().zip(moves) {
         if m != Vec3::ZERO
             && let Ok((_, mut c, mut tf)) = creatures.get_mut(*id)
         {
             c.brain.shove(&mut world, m);
-            tf.translation = c.brain.body.pos;
+            (tf.translation, tf.rotation) = (c.brain.body.pos, c.brain.body.frame.0);
         }
     }
 }
@@ -4855,6 +5218,73 @@ fn keep_apart(bodies: &[Vec3], player: Vec3) -> Vec<Vec3> {
     moves
 }
 
+/// [`keep_apart`] where up isn't the same everywhere: each of `bodies`
+/// where it is and the way up there, the player likewise (`player`). A
+/// pair are pushed apart across the ground between them (square to the
+/// way up halfway between them), as near across and as near above or below
+/// each other as on level ground; and each out of the player's way. Each
+/// looks only at those in the cubes about its own, adding up its pushes in
+/// the order going over every pair would.
+fn keep_apart_round(bodies: &[(Vec3, Vec3)], (player, player_up): (Vec3, Vec3)) -> Vec<Vec3> {
+    // (Big enough that any pair near enough to push is in cubes side by
+    // side.)
+    const CUBE: f32 = 1.5;
+    let cube = |p: Vec3| (p / CUBE).floor().clamp(Vec3::splat(-1e9), Vec3::splat(1e9)).as_ivec3();
+    let mut cubes: std::collections::HashMap<IVec3, Vec<usize>> = std::collections::HashMap::new();
+    for (k, (p, _)) in bodies.iter().enumerate() {
+        cubes.entry(cube(*p)).or_default().push(k);
+    }
+    // Across the ground from `a` to `b` (each where it is, and its up), and
+    // how far up or down: by the way up halfway between.
+    let split = |(a, ua): (Vec3, Vec3), (b, ub): (Vec3, Vec3)| {
+        let up = (ua + ub).normalize_or(ua);
+        let d = b - a;
+        (d - up * d.dot(up), d.dot(up), up)
+    };
+    // How far `j` is pushed off `i` (and `i` the other way).
+    let push = |i: usize, j: usize| {
+        let (flat, rise, up) = split(bodies[i], bodies[j]);
+        let dist = flat.length();
+        (dist < 0.75 && rise.abs() < 1.2).then(|| {
+            let dir = if dist > 1e-4 { flat / dist } else { up.any_orthonormal_vector() };
+            dir * ((0.75 - dist) * 0.5)
+        })
+    };
+    let mut moves = vec![Vec3::ZERO; bodies.len()];
+    let mut near = Vec::new();
+    for (k, &body) in bodies.iter().enumerate() {
+        near.clear();
+        let at = cube(body.0);
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    if let Some(those) = cubes.get(&(at + IVec3::new(x, y, z))) {
+                        near.extend(those.iter().copied().filter(|m| *m != k));
+                    }
+                }
+            }
+        }
+        near.sort_unstable();
+        for &m in &near {
+            if m < k
+                && let Some(shove) = push(m, k)
+            {
+                moves[k] += shove;
+            } else if m > k
+                && let Some(shove) = push(k, m)
+            {
+                moves[k] -= shove;
+            }
+        }
+        let (flat, rise, _) = split((player, player_up), body);
+        let dist = flat.length();
+        if dist < 0.75 && dist > 1e-4 && rise.abs() < 1.4 {
+            moves[k] += flat / dist * (0.75 - dist);
+        }
+    }
+    moves
+}
+
 /// This frame's attacks, now that everyone has moved: blows land, shots fly
 /// (and stop at the first one not on the shooter's side they meet, or a
 /// wall), javelins, energy balls, rockets, grenades and globs are sent off,
@@ -4897,7 +5327,7 @@ fn attack(
                     push += shove;
                 }
                 // (Coming in level from a little under its eyes.)
-                let from = creatures.get(by).map(|(_, c)| c.brain.eye() - Vec3::Y * 0.2).ok();
+                let from = creatures.get(by).map(|(_, c)| c.brain.eye() - c.brain.body.up() * 0.2).ok();
                 hits.push(((who, 0), damage, by, shove * 3.0, from.map(|f| (f, shove))));
             }
             Attack::Ram { who, damage, throw } => hits.push(((who, 0), damage, by, throw, None)),
@@ -4967,7 +5397,7 @@ fn attack(
                 let Ok((_, c)) = creatures.get(by) else { continue };
                 let strength = if side.against_player() { settings.strength } else { 1.0 };
                 blasts.0.push(Blast {
-                    at: c.brain.body.pos - Vec3::Y * 0.3,
+                    at: c.brain.body.pos - c.brain.body.up() * 0.3,
                     radius: BOMB.0,
                     damage: BOMB.1 * strength,
                     push: BOMB.2,
@@ -4982,7 +5412,10 @@ fn attack(
         match who {
             Who::Player => {
                 combat.hurt(damage);
-                let thrown = if throw.y > 0.0 { throw } else { Vec3::ZERO };
+                // (Upwards as the player stands.)
+                let f = player.frame;
+                let lifts = f.rise(throw) > 0.0;
+                let thrown = if lifts { throw } else { Vec3::ZERO };
                 player.launch(thrown);
                 // (Where it landed, for a ragdoll it lays down: as on a
                 // creature, along the shot or the blow nearest the body's
@@ -4993,11 +5426,11 @@ fn attack(
                     None => (middle, throw.normalize_or_zero()),
                 };
                 let reach = if player.mode == MoveMode::Walk { player.half() } else { 0.0 } + RADIUS;
-                let at = at.with_y(at.y.clamp(middle.y - reach, middle.y + reach));
+                let at = held_between(f, at, f.rise(middle) - reach, f.rise(middle) + reach);
                 player.struck(at, Landed::push(dir, damage, throw), thrown);
                 // (A blow, not a shot.)
                 if throw != Vec3::ZERO {
-                    sfx.cue(Sound::Punch, None, if throw.y > 0.0 { 1.3 } else { 1.0 }, 1.0);
+                    sfx.cue(Sound::Punch, None, if lifts { 1.3 } else { 1.0 }, 1.0);
                 }
             }
             Who::Creature(e) => {
@@ -5012,8 +5445,9 @@ fn attack(
                         Some((from, dir)) => (from + dir * dir.dot(middle - from).max(0.0), dir),
                         None => (middle, throw.normalize_or_zero()),
                     };
-                    let (low, high, r) = b.species.shape(middle, b.body.mode == MoveMode::Fly);
-                    let at = if b.species == Species::Centipede { at } else { at.with_y(at.y.clamp(low.y - r, high.y + r)) };
+                    let f = b.body.frame;
+                    let (low, high, r) = b.species.shape_along(middle, f.up(), b.body.mode == MoveMode::Fly);
+                    let at = if b.species == Species::Centipede { at } else { held_between(f, at, f.rise(low) - r, f.rise(high) + r) };
                     b.struck(at, dir, damage, throw);
                     sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                 }
@@ -5050,17 +5484,22 @@ pub fn split_centipedes(
         let side = c.brain.side;
         for (k, segment) in c.brain.segments.iter().enumerate().filter(|(_, s)| s.health <= 0.0) {
             c.lost.push(k);
-            for (normal, dir) in [(Vec3::Y, Vec3::NEG_Y), (Vec3::NEG_Y, Vec3::Y)] {
+            // (Up and down; where up isn't the same everywhere, off what it
+            // was on.)
+            let up = if c.brain.body.frame.level() { Vec3::Y } else { segment.up };
+            for (normal, dir) in [(up, -up), (-up, up)] {
                 effects.impact(segment.pos, normal, dir, Struck::Creature(side), false);
             }
             // Its picture torn apart (with sprites shown; its model's done
-            // in [`crate::models`]).
+            // in [`crate::models`]). (Turned as it's drawn in the world: its
+            // creature stands in its body's frame.)
             if let Some((tf, look)) = c.sprites.get(k).and_then(|s| sprites.get(*s).ok()).filter(|_| !game.models) {
                 let frame = c.frames.get(k).copied().unwrap_or(0);
                 let drawn = if k == 0 { &assets.drawn[Species::Centipede as usize] } else { &assets.segment_drawn };
                 let mask = drawn.get(frame).copied().unwrap_or(drawn[0]);
                 let size = Species::Centipede.size();
-                tear_picture(&mut commands, &mut gibs, &assets, &look.0, mask, (segment.pos, tf.rotation, false), size, Vec3::ZERO, &mut rng.0);
+                let turn = c.brain.body.frame.0 * tf.rotation;
+                tear_picture(&mut commands, &mut gibs, &assets, &look.0, mask, (segment.pos, turn, false), (size, c.brain.body.frame), Vec3::ZERO, &mut rng.0);
             }
         }
         if c.lost.is_empty() {
@@ -5148,7 +5587,18 @@ fn animate(
         }
         c.anim += dt;
         let (side, species) = (b.colour, b.species);
-        let moving = Vec2::new(b.body.vel.x, b.body.vel.z).length() > 0.3;
+        let f = b.body.frame;
+        let moving = across(f, b.body.vel).0 > 0.3;
+        // (Its pictures are in its frame, which it stands in: facing the
+        // camera, as the camera's turned in that; standing up along its up,
+        // turned about it to face the camera.)
+        let (camera_turn, yaw) = match f.level() {
+            true => (camera.rotation, yaw),
+            false => {
+                let turn = f.0.inverse() * camera.rotation;
+                (turn, turn.to_euler(EulerRot::YXZ).0)
+            }
+        };
         if species == Species::Centipede {
             // Up walls too.
             let moving = b.body.vel.length() > 0.3;
@@ -5165,8 +5615,8 @@ fn animate(
                     material.0 = looks[frame].clone();
                     c.frames[k] = frame;
                 }
-                tf.translation = segment.pos - b.body.pos;
-                tf.rotation = camera.rotation;
+                tf.translation = f.local(segment.pos - b.body.pos);
+                tf.rotation = camera_turn;
             }
             continue;
         }
@@ -5177,7 +5627,7 @@ fn animate(
             c.frames[0] = frame;
         }
         tf.rotation = match species {
-            Species::Fly => camera.rotation,
+            Species::Fly => camera_turn,
             _ => Quat::from_rotation_y(yaw),
         };
         // Killed: torn into pieces at once, flying apart (a bomber's, in its
@@ -5188,10 +5638,10 @@ fn animate(
                 c.torn = true;
                 let drawn = &assets.drawn[species as usize];
                 let mask = drawn.get(c.frames[0]).copied().unwrap_or(drawn[0]);
-                let at = (b.body.pos + tf.translation, tf.rotation, c.flip);
-                let vel = b.body.vel + if species == Species::Bomber { Vec3::Y * 4.0 } else { Vec3::ZERO };
+                let at = (b.body.pos + f.out(tf.translation), f.0 * tf.rotation, c.flip);
+                let vel = b.body.vel + if species == Species::Bomber { f.up() * 4.0 } else { Vec3::ZERO };
                 let mut rng = Rng::new(entity.to_bits());
-                tear_picture(&mut commands, &mut gibs, &assets, &material.0, mask, at, species.size(), vel, &mut rng);
+                tear_picture(&mut commands, &mut gibs, &assets, &material.0, mask, at, (species.size(), f), vel, &mut rng);
             }
             if c.torn {
                 tf.scale = Vec3::splat(1e-4);
@@ -5206,7 +5656,7 @@ fn animate(
         // Drawn facing right: turned about when it's going left, as seen
         // from here (and left alone going towards or away).
         if species.side_on() {
-            let across = (Quat::from_rotation_y(b.body.yaw) * Vec3::NEG_Z).dot(camera.rotation * Vec3::X);
+            let across = (b.body.frame.turned(b.body.yaw) * Vec3::NEG_Z).dot(camera.rotation * Vec3::X);
             if across.abs() > 0.25 {
                 c.flip = across < 0.0;
             }
@@ -8907,6 +9357,731 @@ mod tests {
             let player = bodies[rng.below(n)] + Vec3::new(rand(&mut rng, -0.5, 0.5), 0.0, rand(&mut rng, -0.5, 0.5));
             let bits = |v: Vec<Vec3>| v.iter().map(|m| m.to_array().map(f32::to_bits)).collect::<Vec<_>>();
             assert_eq!(bits(keep_apart(&bodies, player)), bits(every_pair(&bodies, player)), "round {round}");
+        }
+    }
+
+    /// Creatures on worlds whose masses pull ([`crate::procedural::pull`]):
+    /// round balls, along beams from one to the next, inside a shell.
+    mod round {
+        use super::*;
+        use crate::procedural::{Kind, PlanetoidSettings, ProcSettings, Shell};
+
+        /// A world of planetoids as the game makes one, and its collision
+        /// world with its pull.
+        fn planetoids(s: PlanetoidSettings, seed: u64) -> (CurrentWorld, CollisionWorld) {
+            let procedural = ProcSettings { kind: Kind::Planetoids, planetoids: s, ..default() };
+            let settings = MazeSettings { category: crate::Category::Procedural, procedural, seed, ..default() };
+            let mut w = crate::procedural::generate(&settings.procedural, seed).expect("a world of planetoids");
+            let mut world = CollisionWorld::with_panes(std::mem::take(&mut w.collision), std::mem::take(&mut w.panes), w.cell);
+            world.pull = w.pull.clone();
+            (CurrentWorld { level: Level::Procedural(Box::new(w)), settings, generation_ms: 0.0, triangles: 0, vertices: 0 }, world)
+        }
+
+        /// Smooth round planetoids, as many as asked, `size` round.
+        fn smooth(count: u32, size: f32) -> PlanetoidSettings {
+            PlanetoidSettings { count, size, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, ..default() }
+        }
+
+        /// One smooth ball of radius `r` at the middle of the world.
+        fn ball(r: f32) -> (CurrentWorld, CollisionWorld) {
+            planetoids(PlanetoidSettings { bridges: false, ..smooth(1, r) }, 1)
+        }
+
+        /// A point of the ground `out` from the middle of a ball of radius
+        /// `r` there.
+        fn on_ball(r: f32, out: Vec3) -> Vec3 {
+            out.normalize() * r
+        }
+
+        /// One of `species` standing on the ground at `at` (its frame upright
+        /// there, as the spawn menu puts one), facing along `facing`.
+        fn standing_at(world: &CollisionWorld, species: Species, at: Vec3, facing: Vec3, side: Side) -> Brain {
+            let up = world.pull.up(at);
+            let mut b = Brain::new(species, at + up * (HALF + RADIUS + 0.02), 1.0, &mut Rng::new(5)).with_side(side);
+            let frame = Frame::upright(up);
+            b.body.yaw = frame.yaw(facing);
+            crate::spawn::standing(b.with_length(4), frame)
+        }
+
+        /// The player standing on the ground at `at`, upright there.
+        fn player_on(world: &CollisionWorld, at: Vec3) -> Player {
+            let up = world.pull.up(at);
+            let mut p = Player::default();
+            p.frame.snap(up);
+            p.place(at + up * (HALF + RADIUS + EYE_HEIGHT), up.any_orthonormal_vector());
+            p
+        }
+
+        const EYE_HEIGHT: f32 = player::EYE + 0.02;
+
+        /// How far its body's middle is over the ground under it (the
+        /// nearest smooth surface), less how far it is standing.
+        fn off_the_ground(world: &CollisionWorld, b: &Brain) -> f32 {
+            world.pull.height(b.body.pos) - (HALF + RADIUS)
+        }
+
+        /// How `brain`'s time after the player (standing at `player`) went:
+        /// how long it took until `done`, the longest it was off its feet, the
+        /// furthest it was off the ground (its body's middle over where it'd
+        /// stand), whether it was ever held back at an edge, and whether it
+        /// was ever turned more than a little from the way up where it was.
+        #[derive(Debug, Default)]
+        struct Run {
+            took: Option<f32>,
+            aloft: f32,
+            off: f32,
+            at_edge: bool,
+            tilted: f32,
+        }
+
+        /// `brain` thinking for `seconds` at most with the player standing at
+        /// `player` (and `others` about), until `done`.
+        fn run(current: &CurrentWorld, world: &mut CollisionWorld, brain: &mut Brain, player: &Player, others: &[Target], seconds: f32, mut done: impl FnMut(&Brain, &Outcome) -> bool) -> Run {
+            let cfg = EnemySettings { sight: 40.0, ..default() };
+            let mut rng = Rng::new(7);
+            let cell = current.locate(player.pos, None, world);
+            let (mut r, mut aloft) = (Run::default(), 0.0);
+            for k in 0..(seconds / DT) as usize {
+                let mut senses = Senses::new(world, current, player, cell);
+                senses.targets.extend_from_slice(others);
+                senses.me = Some(Who::Creature(Entity::from_raw_u32(99).unwrap()));
+                let out = brain.think(&mut senses, &cfg, &mut rng, DT);
+                aloft = if brain.body.grounded || brain.body.mode == MoveMode::Fly { 0.0 } else { aloft + DT };
+                r.aloft = r.aloft.max(aloft);
+                r.off = r.off.max(off_the_ground(world, brain));
+                r.at_edge |= brain.at_edge;
+                if brain.body.mode == MoveMode::Walk && brain.body.grounded {
+                    r.tilted = r.tilted.max(brain.body.up().angle_between(world.pull.up(brain.body.pos)));
+                }
+                if done(brain, &out) {
+                    r.took = Some(k as f32 * DT);
+                    break;
+                }
+            }
+            r
+        }
+
+        /// A blow (or a ram) landed on the player.
+        fn hit_the_player(out: &Outcome) -> bool {
+            matches!(out.attack, Some(Attack::Melee { who: Who::Player, .. } | Attack::Ram { who: Who::Player, .. }))
+        }
+
+        #[test]
+        fn on_a_ball_a_walker_goes_round_it_after_someone_a_quarter_of_the_way_round() {
+            // On a ball 16 m round, from well up its side to someone a
+            // quarter of the way round from there (out of sight below the
+            // horizon): it goes round by its way over the ball's nodes, on
+            // its feet all the way, upright, never taking the ball curving
+            // away ahead of it for a drop, and hits them.
+            let r = 16.0;
+            let (current, mut world) = ball(r);
+            let from = Vec3::new(0.3, 1.0, -0.5).normalize();
+            let to = from.cross(Vec3::X).normalize();
+            let player = player_on(&world, on_ball(r, to));
+            let mut b = standing_at(&world, Species::Walker, on_ball(r, from), Vec3::X, Side::Enemy);
+            b.alert(Who::Player);
+            let run = run(&current, &mut world, &mut b, &player, &[], 30.0, |_, out| hit_the_player(out));
+            let took = run.took.unwrap_or_else(|| panic!("never got to them: at {} ({:?})", b.body.pos, run));
+            // (A quarter of the way round at its pace, give or take.)
+            assert!(took < (r * FRAC_PI_2) / EnemySettings::default().speed(Species::Walker) * 1.6, "took {took:.1} s: {run:?}");
+            assert!(run.aloft < 0.3 && run.off < 0.3 && !run.at_edge && run.tilted < 0.05, "{run:?}");
+        }
+
+        #[test]
+        fn on_a_small_ball_a_walker_wandering_never_takes_the_curve_for_a_drop() {
+            // A ball 7 m round, the ground curving away fast: wandering over
+            // it from node to node, it's never held back at an "edge", never
+            // off its feet, and gets well round it.
+            let r = 7.0;
+            let (current, mut world) = ball(r);
+            let player = player_on(&world, on_ball(r, Vec3::NEG_Y));
+            let start = on_ball(r, Vec3::new(0.2, 1.0, 0.1));
+            let mut b = standing_at(&world, Species::Walker, start, Vec3::Z, Side::Ally);
+            b.side = Side::Enemy;
+            let (mut furthest, mut moved) = (0.0f32, 0.0);
+            let mut last = b.body.pos;
+            let run = run(&current, &mut world, &mut b, &player, &[], 40.0, |b, _| {
+                furthest = furthest.max(b.body.pos.angle_between(start));
+                moved += b.body.pos.distance(last);
+                last = b.body.pos;
+                false
+            });
+            assert!(!run.at_edge && run.aloft < 0.3 && run.off < 0.3, "{run:?}");
+            assert!(furthest > 1.0 && moved > 20.0, "only got {furthest} rad round, {moved} m in all");
+        }
+
+        #[test]
+        fn walkers_follow_their_route_along_a_beam_to_the_next_planetoid() {
+            // Two balls 12 m round and the beam between them: from the far
+            // side of the first (out of sight), after someone on the far side
+            // of the second; along the beam, off it onto the second, round to
+            // them.
+            for seed in 0..3 {
+                let (current, mut world) = planetoids(PlanetoidSettings { gap: 10.0, ..smooth(2, 12.0) }, seed);
+                let masses = world.pull.masses().to_vec();
+                let (a, b) = (masses[0], masses[1]);
+                let along = (b.at - a.at).normalize();
+                let side = along.any_orthonormal_vector();
+                let there = b.at + (side - along).normalize() * b.radius;
+                let player = player_on(&world, there);
+                let mut w = standing_at(&world, Species::Walker, a.at + (side - along).normalize() * a.radius, side, Side::Enemy);
+                w.alert(Who::Player);
+                let run = run(&current, &mut world, &mut w, &player, &[], 60.0, |_, out| hit_the_player(out));
+                assert!(run.took.is_some(), "seed {seed}: never got there: at {} ({run:?})", w.body.pos);
+                assert!(world.pull.at(w.body.pos).mass == Some(1) && run.aloft < 0.5 && run.off < 0.6, "seed {seed}: {run:?}");
+            }
+        }
+
+        #[test]
+        fn inside_a_hollow_sphere_a_walker_walks_the_wall_after_someone() {
+            // Stood on the inside of a shell 40 m round, after someone 60°
+            // further round it, up its wall: round there on its feet,
+            // upright on the curve of it, and hits them.
+            let s = PlanetoidSettings { shell: Shell::Sphere, shell_radius: 40.0, shell_bumps: 0.0, bridges: false, ..smooth(1, 8.0) };
+            let (current, mut world) = planetoids(s, 0);
+            let at = |a: f32| Vec3::new(a.sin(), -a.cos(), 0.0) * 40.0;
+            let player = player_on(&world, at(1.05));
+            let mut b = standing_at(&world, Species::Walker, at(0.0), Vec3::X, Side::Enemy);
+            b.alert(Who::Player);
+            let run = run(&current, &mut world, &mut b, &player, &[], 40.0, |_, out| hit_the_player(out));
+            assert!(run.took.is_some(), "never got there: at {} ({run:?})", b.body.pos);
+            assert!(run.aloft < 0.3 && run.off < 0.3 && !run.at_edge && run.tilted < 0.05, "{run:?}");
+        }
+
+        #[test]
+        fn a_fly_keeps_its_height_over_a_ball_going_round_it() {
+            // Wandering over a ball 12 m round, and then after someone on
+            // the far side of it: always a little over the ground (as high
+            // as it hovers over its way, and a few metres more), never down
+            // on it nor off into space; and it gets to them.
+            let r = 12.0;
+            let (current, mut world) = ball(r);
+            let player = player_on(&world, on_ball(r, Vec3::NEG_Y));
+            let start = on_ball(r, Vec3::Y) + Vec3::Y * 1.5;
+            let mut b = Brain::new(Species::Fly, start, 1.0, &mut Rng::new(5));
+            let field = world.pull.clone();
+            // (How low and high over the ground, and how far round.)
+            let mut seen = (f32::INFINITY, 0.0f32, 0.0f32);
+            let watch = |b: &Brain, (low, high, round): &mut (f32, f32, f32)| {
+                let h = field.height(b.body.pos);
+                (*low, *high, *round) = (low.min(h), high.max(h), round.max(b.body.pos.angle_between(Vec3::Y)));
+            };
+            // (Far off from them: out of hearing.)
+            let mut away = player_on(&world, on_ball(r, Vec3::NEG_Y));
+            away.pos += Vec3::NEG_Y * 200.0;
+            let mut rng = Rng::new(3);
+            for _ in 0..(20.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &away, None);
+                b.think(&mut senses, &EnemySettings::default(), &mut rng, DT);
+                watch(&b, &mut seen);
+            }
+            let (low, high, round) = seen;
+            assert!(low > 0.4 && high < 7.0 && round > 0.8, "wandering: from {low} to {high} m over the ground, {round} rad round");
+            b.alert(Who::Player);
+            let run = run(&current, &mut world, &mut b, &player, &[], 30.0, |b, out| {
+                watch(b, &mut seen);
+                hit_the_player(out)
+            });
+            let (low, high, _) = seen;
+            assert!(run.took.is_some() && low > 0.4 && high < 8.0, "after them: from {low} to {high} m over the ground ({run:?}), at {}", b.body.pos);
+        }
+
+        /// Where a glob (or anything falling as hard as `gravity` does on
+        /// level ground) sent from `from` at `vel` first meets `world`, flying
+        /// as a glob does, by the pull ([`crate::explosives`]).
+        fn comes_down(world: &mut CollisionWorld, from: Vec3, vel: Vec3, gravity: f32) -> Vec3 {
+            let (mut p, mut v) = (from, vel);
+            for _ in 0..(8.0 / DT) as usize {
+                v += crate::effects::pulled(&world.pull, p, gravity) * DT;
+                if let Some(hit) = world.ray(p, p + v * DT) {
+                    return p + v * DT * hit.t;
+                }
+                p += v * DT;
+            }
+            panic!("never came down: at {p}");
+        }
+
+        #[test]
+        fn a_spitters_glob_comes_down_where_its_aimed_on_the_side_of_a_ball() {
+            // On the side of a ball 14 m round, at someone 6 m to 16 m round
+            // it (standing still, in plain view or over the horizon): the
+            // glob's lobbed high and comes down at their feet.
+            let r = 14.0;
+            let (current, mut world) = ball(r);
+            let from = Vec3::new(1.0, 0.2, 0.3).normalize();
+            for far in [6.0, 10.0, 16.0] {
+                let way = from.cross(Vec3::Y).normalize();
+                let to = Quat::from_axis_angle(way, far / r) * from;
+                let player = player_on(&world, on_ball(r, to));
+                let mut b = standing_at(&world, Species::Spitter, on_ball(r, from), to - from, Side::Enemy);
+                b.alert(Who::Player);
+                let mut shot = None;
+                run(&current, &mut world, &mut b, &player, &[], 6.0, |_, out| {
+                    shot = match out.attack {
+                        Some(Attack::Shell { kind: ShellKind::Glob, from, vel, .. }) => Some((from, vel)),
+                        _ => None,
+                    };
+                    shot.is_some()
+                });
+                let (at, vel) = shot.unwrap_or_else(|| panic!("{far} m round: never spat"));
+                let landed = comes_down(&mut world, at, vel, explosives::GLOB.0);
+                let feet = on_ball(r, to);
+                // (Aimed within half a metre of them either way, seen; two,
+                // not.)
+                assert!(landed.distance(feet) < 3.3, "{far} m round: came down {} m from their feet, at {landed}", landed.distance(feet));
+            }
+        }
+
+        #[test]
+        fn lobs_come_down_where_theyre_aimed_round_a_ball() {
+            // From a little over the side of a ball 14 m round (as high as a
+            // spitter's mouth, a walker's hands with a bomber over its head),
+            // at ground 3 m to 24 m round it, in as long as a spitter's glob
+            // or a thrown bomber takes: down near it, falling by the pull all
+            // the way.
+            let r = 14.0;
+            let (_, mut world) = ball(r);
+            let start = Vec3::new(0.2, 0.4, 1.0).normalize();
+            for (high, gravity) in [(1.45, explosives::GLOB.0), (2.0, GRAVITY)] {
+                for far in [3.0, 6.0, 10.0, 16.0, 24.0] {
+                    let way = start.cross(Vec3::Y).normalize();
+                    // (The ground as it's made there, not the smooth ball.)
+                    let out = Quat::from_axis_angle(way, far / r) * start;
+                    let to = world.ray(out * (r + 2.0), out * (r - 2.0)).map(|hit| out * (r + 2.0 - 4.0 * hit.t)).expect("ground");
+                    let from = on_ball(r, start) + start * high;
+                    let time = if gravity == GRAVITY { (far * BOMB_FLIGHT.0).clamp(BOMB_FLIGHT.1, BOMB_FLIGHT.2) } else { (far / LOB.0).clamp(LOB.1, LOB.2) };
+                    let vel = lob_in(&world, from, to, gravity, time);
+                    let landed = comes_down(&mut world, from, vel, gravity);
+                    assert!(landed.distance(to) < 0.15, "falling at {gravity}, {far} m round: came down {} m off", landed.distance(to));
+                }
+            }
+        }
+
+        #[test]
+        fn a_hoppers_leap_comes_down_on_what_its_after_on_the_side_of_a_ball() {
+            // On the side of a ball 14 m round, at someone 4 m to 8 m round
+            // it: it crouches, leaps (its body flying by the pull) and comes
+            // down on them.
+            let r = 14.0;
+            let (current, mut world) = ball(r);
+            let from = Vec3::new(-0.4, 0.1, 1.0).normalize();
+            for far in [4.0, 6.0, 8.0] {
+                let way = from.cross(Vec3::X).normalize();
+                let to = Quat::from_axis_angle(way, far / r) * from;
+                let player = player_on(&world, on_ball(r, to));
+                let mut b = standing_at(&world, Species::Hopper, on_ball(r, from), to - from, Side::Enemy);
+                b.alert(Who::Player);
+                let (mut leapt, mut nearest) = (false, f32::INFINITY);
+                let run = run(&current, &mut world, &mut b, &player, &[], 4.0, |b, out| {
+                    leapt |= b.act == Act::Leap;
+                    if leapt {
+                        nearest = nearest.min(b.body.pos.distance(player.pos));
+                    }
+                    hit_the_player(out)
+                });
+                assert!(leapt && run.took.is_some(), "{far} m round: came no nearer than {nearest} m ({run:?})");
+            }
+        }
+
+        #[test]
+        fn a_centipede_crawls_round_a_ball_after_someone_its_segments_on_the_ground() {
+            // On a ball 12 m round, after someone a quarter of the way round:
+            // over the ground to them, its head and every segment down on it
+            // all the way, its body's frame upright where its head is.
+            let r = 12.0;
+            let (current, mut world) = ball(r);
+            let from = Vec3::new(0.0, 1.0, 0.4).normalize();
+            let to = from.cross(Vec3::Z).normalize();
+            let player = player_on(&world, on_ball(r, to));
+            let mut c = standing_at(&world, Species::Centipede, on_ball(r, from), Vec3::X, Side::Enemy);
+            c.alert(Who::Player);
+            let (mut off, mut tilted) = (0.0f32, 0.0f32);
+            let field = world.pull.clone();
+            let run = run(&current, &mut world, &mut c, &player, &[], 30.0, |c, out| {
+                for s in &c.segments {
+                    off = off.max((field.height(s.pos) - SEGMENT).abs());
+                }
+                tilted = tilted.max(c.body.up().angle_between(field.up(c.head_point())));
+                hit_the_player(out)
+            });
+            assert!(run.took.is_some(), "never got there: head at {} ({run:?})", c.head_point());
+            assert!(off < 0.25 && tilted < 0.02 && c.up.dot(c.body.up()) > 0.95, "a segment {off} m off the ground, its frame {tilted} rad off");
+        }
+
+        #[test]
+        fn every_kind_that_fights_gets_at_someone_round_a_ball() {
+            // On a ball 16 m round, each kind after someone 7 m round it from
+            // where it starts: it gets to them and does what it does (hits,
+            // rams, leaps on, blows up by, spits at, shoots or throws at
+            // them), keeping to the ground as it goes (but for leaping).
+            let r = 16.0;
+            let (current, mut world) = ball(r);
+            let from = Vec3::new(0.5, 1.0, -0.2).normalize();
+            let way = from.cross(Vec3::Z).normalize();
+            let to = Quat::from_axis_angle(way, 7.0 / r) * from;
+            let player = player_on(&world, on_ball(r, to));
+            for species in Species::ALL.into_iter().filter(|s| s.fights()) {
+                for weapon in [Weapon::Empty, Weapon::Gun, Weapon::Javelin].into_iter().filter(|w| *w == Weapon::Empty || species.can_carry()) {
+                    let mut b = standing_at(&world, species, on_ball(r, from), to - from, Side::Enemy).with_weapon(weapon);
+                    if species == Species::Fly {
+                        b.body.mode = MoveMode::Fly;
+                    }
+                    b.alert(Who::Player);
+                    let run = run(&current, &mut world, &mut b, &player, &[], 25.0, |b, out| {
+                        // (A statue only comes when no one's looking.)
+                        let attacked = out.attack.is_some_and(|a| !matches!(a, Attack::Recall));
+                        attacked && (b.species != Species::Bomber || out.attack.is_some_and(|a| matches!(a, Attack::Burst)))
+                    });
+                    let label = format!("{species:?} with {weapon:?}");
+                    assert!(run.took.is_some(), "{label}: never got at them: at {} ({run:?})", b.body.pos);
+                    let leaps = matches!(species, Species::Hopper | Species::Fly | Species::Ghost);
+                    assert!(leaps || (run.aloft < 1.0 && run.off < 1.5), "{label}: {run:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn wildlife_ambles_about_a_ball_without_drifting_off_it() {
+            // Turtles, sheep and pigeons left to themselves on a ball 12 m
+            // round for a minute: always on its ground (a pigeon, walking
+            // about), never drifting off it, and about it, not stood still.
+            let r = 12.0;
+            let (current, mut world) = ball(r);
+            let mut away = player_on(&world, on_ball(r, Vec3::NEG_Y));
+            away.pos += Vec3::NEG_Y * 300.0;
+            for species in [Species::Turtle, Species::Sheep, Species::Pigeon] {
+                let start = on_ball(r, Vec3::new(0.3, 1.0, 0.0));
+                let mut b = standing_at(&world, species, start, Vec3::X, Side::Neutral);
+                let (mut moved, mut last) = (0.0, b.body.pos);
+                let run = run(&current, &mut world, &mut b, &away, &[], 60.0, |b, _| {
+                    moved += b.body.pos.distance(last);
+                    last = b.body.pos;
+                    false
+                });
+                assert!(run.aloft < 0.3 && run.off < 0.3 && run.tilted < 0.05 && b.body.mode == MoveMode::Walk, "{species:?}: {run:?}");
+                assert!(moved > 4.0, "{species:?}: only went {moved} m");
+            }
+        }
+
+        #[test]
+        fn frightened_pigeons_fly_off_round_a_ball_and_come_down_on_it() {
+            // Someone coming fast at a pigeon on a ball 16 m round: it takes
+            // off, flies a way round the ball over it, and comes down on
+            // its ground again, standing.
+            let r = 16.0;
+            let (current, mut world) = ball(r);
+            let at = on_ball(r, Vec3::new(0.0, 1.0, 0.3));
+            let mut b = standing_at(&world, Species::Pigeon, at, Vec3::X, Side::Neutral);
+            let mut player = player_on(&world, at + b.body.frame.out(Vec3::X) * 1.5);
+            player.vel = b.body.frame.out(Vec3::NEG_X) * 5.0;
+            let field = world.pull.clone();
+            let (mut flew, mut lowest) = (false, f32::INFINITY);
+            let run = run(&current, &mut world, &mut b, &player, &[], 20.0, |b, _| {
+                flew |= b.body.mode == MoveMode::Fly;
+                if b.body.mode == MoveMode::Fly && b.body.pos.distance(at) > 2.0 {
+                    lowest = lowest.min(field.height(b.body.pos));
+                }
+                flew && b.body.mode == MoveMode::Walk && b.body.grounded
+            });
+            assert!(flew && run.took.is_some(), "never came down: at {} ({run:?})", b.body.pos);
+            assert!(lowest > 0.3, "flew as low as {lowest} m over the ground");
+            assert!(b.body.pos.distance(at) > 3.0 && off_the_ground(&world, &b).abs() < 0.3, "came down at {}", b.body.pos);
+        }
+
+        #[test]
+        fn driven_on_a_ball_a_creature_goes_where_the_keys_say_across_its_ground() {
+            // On the side of a ball 12 m round, driven with W, the camera
+            // looking the way it faces (its yaw in the creature's frame, as
+            // the view's is while driving one): a walker, a sheep and a
+            // centipede each go on round the ball the way they faced, over
+            // its ground, on it all the way.
+            let r = 12.0;
+            let (current, mut world) = ball(r);
+            let (cfg, mut rng) = (EnemySettings::default(), Rng::new(3));
+            let mut away = Player::default();
+            away.pos = Vec3::splat(500.0);
+            for species in [Species::Walker, Species::Sheep, Species::Centipede] {
+                let start = on_ball(r, Vec3::Z);
+                let mut b = standing_at(&world, species, start, Vec3::Y, Side::Ally);
+                // (Its frame turned about its up, as after going a long way
+                // round, its heading in it turned back to face as it did.)
+                b.body.frame = Frame(Quat::from_axis_angle(b.body.up(), 1.0) * b.body.frame.0);
+                b.body.yaw -= 1.0;
+                let c = Pilot { input: MoveInput { dir: Vec2::Y, ..default() }, yaw: b.body.yaw, ..default() };
+                let mut off = 0.0f32;
+                for _ in 0..(3.0 / DT) as usize {
+                    let mut senses = Senses::new(&mut world, &current, &away, None);
+                    b.pilot(&mut senses, &cfg, &mut rng, &c, DT);
+                    let at = if species == Species::Centipede { b.head_point() } else { b.body.pos };
+                    let stands = if species == Species::Centipede { SEGMENT } else { HALF + RADIUS };
+                    off = off.max((world.pull.height(at) - stands).abs());
+                }
+                let at = b.body.pos.normalize();
+                // (Up the ball from its side, along it, not off sideways: a
+                // sheep, at a sheep's pace.)
+                assert!(at.y > 0.25 && at.x.abs() < 0.1 && off < 0.15, "{species:?}: went to {} ({off} off the ground at most)", b.body.pos);
+                // Turned from there with the camera a third of a right angle
+                // to its left: it goes that way.
+                let (from, f) = (b.body.pos, b.body.frame);
+                let c = Pilot { yaw: b.body.yaw + 0.5, ..c };
+                for _ in 0..(1.5 / DT) as usize {
+                    let mut senses = Senses::new(&mut world, &current, &away, None);
+                    b.pilot(&mut senses, &cfg, &mut rng, &c, DT);
+                }
+                let (went, want) = (f.flat(b.body.pos - from).normalize(), f.facing(c.yaw));
+                assert!(went.dot(want) > 0.9, "{species:?}: went along {went}, not {want}");
+            }
+        }
+
+        #[test]
+        fn round_a_ball_a_way_point_under_the_far_side_isnt_reached_from_over_it() {
+            // On top of a ball 3 m round, its way's next point right under
+            // it on the far side: across its own ground that's no way off,
+            // but it's not there.
+            let r = 3.0;
+            let (_, world) = ball(r);
+            let mut b = standing_at(&world, Species::Walker, on_ball(r, Vec3::new(0.0, 1.0, 0.1)), Vec3::X, Side::Enemy);
+            let under = on_ball(r, Vec3::new(0.0, -1.0, -0.1)) + Vec3::NEG_Y * 0.3;
+            (b.route, b.next) = (vec![under], 0);
+            assert_eq!(b.next_point(), Some(under));
+            // Over a point near it, it is.
+            let near = on_ball(r, Vec3::new(0.0, 1.0, 0.1)) * 1.1;
+            (b.route, b.next) = (vec![near, under], 0);
+            assert_eq!((b.next_point(), b.next), (Some(under), 1));
+        }
+
+        #[test]
+        fn round_a_ball_there_is_ground_on_the_way_over_it_but_none_across_a_gap() {
+            // Two balls 12 m round, 6 m apart, no beam between: from the top
+            // of the first, ground all the way over it to someone 6 m round
+            // it (the curve away is no drop), but none to someone on the
+            // near side of the other, across the gap.
+            let (_, mut world) = planetoids(PlanetoidSettings { gap: 6.0, bridges: false, ..smooth(2, 12.0) }, 1);
+            let masses = world.pull.masses().to_vec();
+            let (a, b) = (masses[0], masses[1]);
+            let along = (b.at - a.at).normalize();
+            let side = along.any_orthonormal_vector();
+            let from = a.at + (along + side).normalize() * a.radius;
+            let w = standing_at(&world, Species::Walker, from, along, Side::Enemy);
+            let round = a.at + Quat::from_axis_angle(side.cross(along).normalize(), -6.0 / a.radius) * (from - a.at) + (from - a.at).normalize() * (HALF + RADIUS);
+            assert!(w.ground_toward(&mut world, round), "no ground on the way to {round} over the ball");
+            let over = b.at - along * (b.radius - 0.1) + side * 2.0 + (-along) * (HALF + RADIUS);
+            assert!(!w.ground_toward(&mut world, over), "ground across the gap to {over}");
+        }
+
+        #[test]
+        fn creatures_on_a_ball_keep_apart_across_its_ground() {
+            // Two walkers pressed together on the side of a ball, one a
+            // little above the other in the world's axes: pushed apart
+            // across the ground there, neither into it nor off it; and out
+            // of the player's way likewise.
+            let up = Vec3::new(1.0, 0.2, 0.0).normalize();
+            let at = up * 16.85;
+            let across = up.cross(Vec3::Z).normalize();
+            let bodies = [(at, up), (at + across * 0.2, up)];
+            let moves = keep_apart_round(&bodies, (at - across * 0.3, up));
+            for (k, m) in moves.iter().enumerate() {
+                assert!(m.length() > 0.05 && m.dot(up).abs() < 1e-4, "{k}: pushed {m}");
+            }
+            assert!(moves[1].dot(across) > 0.0 && moves[0].dot(across) > 0.0, "{moves:?}");
+            // Right on top of each other, they still go apart.
+            let moves = keep_apart_round(&[(at, up), (at, up)], (Vec3::ZERO, Vec3::Y));
+            assert!(moves[0].dot(moves[1]) < 0.0 && moves[0].length() > 0.3, "{moves:?}");
+            // Far round the ball from each other, nothing.
+            assert_eq!(keep_apart_round(&[(at, up), (-at, -up)], (Vec3::ZERO, Vec3::Y)), vec![Vec3::ZERO; 2]);
+        }
+
+        #[test]
+        fn creatures_on_planetoids_think_fight_and_are_drawn_standing_along_their_up() {
+            // A world of planetoids populated as the game does it, enemies
+            // and all, everyone thinking (the player standing at the start,
+            // to be gone after), their attacks carried out and their
+            // pictures shown, for five seconds: each one drawn standing in
+            // its body's frame (in its entity's turn), its picture standing
+            // along its up and turned about it to the camera (a fly's
+            // facing it).
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, TransformPlugin, AssetPlugin::default()))
+                .init_asset::<Mesh>()
+                .init_asset::<StandardMaterial>()
+                .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f32(DT)));
+            let (current, world) = planetoids(PlanetoidSettings { count: 4, ..default() }, 6);
+            let start = current.cell_eye(current.start());
+            let mut me = Player::default();
+            me.frame.snap(world.pull.up(start));
+            me.place(start, me.frame.out(Vec3::NEG_Z));
+            let assets = CreatureAssets {
+                quad: vec![Handle::default(); Species::COUNT],
+                looks: vec![vec![vec![Handle::default(); 8]; Species::COUNT]; COLORS.len()],
+                segment: vec![std::array::from_fn(|_| Handle::default()); COLORS.len()],
+                buzz: [Handle::default(), Handle::default()],
+                pieces: Vec::new(),
+                drawn: Vec::new(),
+                segment_drawn: Vec::new(),
+            };
+            let camera = Transform::from_translation(me.eye()).with_rotation(me.look_rotation());
+            app.world_mut().spawn((MainCamera, camera));
+            // (And two sheep put down on the same spot by the start, to be
+            // kept apart across the ground.)
+            let pair = {
+                let (pos, f) = (me.pos + me.frame.out(Vec3::new(4.0, 0.0, 0.0)), me.frame);
+                let w = app.world_mut();
+                let mut rng = Rng::new(4);
+                let assets = CreatureAssets {
+                    quad: vec![Handle::default(); Species::COUNT],
+                    looks: vec![vec![vec![Handle::default(); 8]; Species::COUNT]; COLORS.len()],
+                    segment: vec![std::array::from_fn(|_| Handle::default()); COLORS.len()],
+                    buzz: [Handle::default(), Handle::default()],
+                    pieces: Vec::new(),
+                    drawn: Vec::new(),
+                    segment_drawn: Vec::new(),
+                };
+                let mut commands = w.commands();
+                let mut put = || spawn(&mut commands, &assets, crate::spawn::standing(Brain::new(Species::Sheep, pos, 1.0, &mut Rng::new(4)), f), &mut rng);
+                let pair = [put(), put()];
+                w.flush();
+                pair
+            };
+            app.insert_resource(GameState { menu_open: false, ..default() })
+                .insert_resource(EnemySettings { generate_enemies: true, ..default() })
+                .insert_resource(current)
+                .insert_resource(CellTracker::default())
+                .insert_resource(world)
+                .insert_resource(me)
+                .insert_resource(CreatureRng(Rng::new(3)))
+                .insert_resource(assets)
+                .insert_resource(Attacks::default())
+                .insert_resource(Sfx::default())
+                .insert_resource(PlayerSettings::default())
+                .insert_resource(crate::possess::Possession::default())
+                .insert_resource(Props::default())
+                .insert_resource(crate::combat::Combat::default())
+                .insert_resource(Effects::default())
+                .insert_resource(Blasts::default())
+                .insert_resource(Gibs::default())
+                .add_systems(Startup, populate)
+                .add_systems(Update, (think, attack, animate).chain());
+            app.update();
+            let at = |app: &App, e: Entity| app.world().get::<Creature>(e).map(|c| (c.brain.body.pos, c.brain.body.up())).expect("a sheep");
+            let ((a, up), (b, _)) = (at(&app, pair[0]), at(&app, pair[1]));
+            assert!((b - a).reject_from(up).length() > 0.5 && (b - a).dot(up).abs() < 0.05, "the sheep {} apart across the ground, {} up", (b - a).reject_from(up).length(), (b - a).dot(up));
+            for _ in 0..(5.0 / DT) as usize {
+                app.update();
+            }
+            let w = app.world_mut();
+            let field = w.resource::<CollisionWorld>().pull.clone();
+            let camera = w.query_filtered::<&Transform, With<MainCamera>>().single(w).expect("the camera").rotation;
+            let mut creatures = w.query::<(&Creature, &Transform)>();
+            let sprites: Vec<(Entity, Transform)> = w.query_filtered::<(Entity, &Transform), With<CreatureSprite>>().iter(w).map(|(e, t)| (e, *t)).collect();
+            let mut seen = 0;
+            for (c, tf) in creatures.iter(w) {
+                let b = &c.brain;
+                if !b.alive() || b.limp {
+                    continue;
+                }
+                seen += 1;
+                let label = format!("a {:?} at {}", b.species, b.body.pos);
+                assert!(tf.rotation == b.body.frame.0 && tf.translation == b.body.pos, "{label}: its entity's at {} turned {}", tf.translation, tf.rotation);
+                let most = if b.body.mode == MoveMode::Fly { 0.2 } else { 0.06 };
+                assert!(b.body.up().angle_between(field.up(b.body.pos)) < most, "{label}: tilted, up {}", b.body.up());
+                let Some((_, picture)) = c.sprites.first().and_then(|s| sprites.iter().find(|(e, _)| e == s)) else { continue };
+                let drawn = tf.rotation * picture.rotation;
+                if b.species == Species::Fly {
+                    assert!(drawn.angle_between(camera) < 1e-3, "{label}: its picture doesn't face the camera");
+                } else if b.species != Species::Centipede {
+                    assert!((drawn * Vec3::Y).angle_between(b.body.up()) < 1e-3, "{label}: its picture stands along {}", drawn * Vec3::Y);
+                    let facing = b.body.frame.flat(drawn * Vec3::Z).normalize();
+                    let towards = b.body.frame.flat(camera * Vec3::Z).normalize_or(facing);
+                    assert!(facing.angle_between(towards) < 1e-2, "{label}: its picture faces {facing}, not {towards}");
+                }
+            }
+            assert!(seen > 20, "only {seen} about");
+        }
+
+        /// The creatures a new world of planetoids is populated with (all
+        /// of each kind there can be), as they're put down (each checked to
+        /// be drawn standing in its body's frame).
+        fn populated(s: PlanetoidSettings, seed: u64) -> Vec<Brain> {
+            use bevy::ecs::system::RunSystemOnce;
+            let (current, _) = planetoids(s, seed);
+            let mut w = World::new();
+            let assets = CreatureAssets {
+                quad: vec![Handle::default(); Species::COUNT],
+                looks: vec![vec![vec![Handle::default(); 8]; Species::COUNT]; COLORS.len()],
+                segment: vec![std::array::from_fn(|_| Handle::default()); COLORS.len()],
+                buzz: [Handle::default(), Handle::default()],
+                pieces: Vec::new(),
+                drawn: Vec::new(),
+                segment_drawn: Vec::new(),
+            };
+            w.insert_resource(current);
+            w.insert_resource(EnemySettings { generate_enemies: true, ..default() });
+            w.insert_resource(assets);
+            w.insert_resource(CreatureRng(Rng::new(1)));
+            w.run_system_once(populate).unwrap();
+            let mut q = w.query::<(&mut Creature, &Transform)>();
+            let mut brains = Vec::new();
+            for (mut c, tf) in q.iter_mut(&mut w) {
+                assert_eq!(tf.rotation, c.brain.body.frame.0, "{:?} not drawn standing in its frame", c.brain.species);
+                let blank = Brain::new(Species::Turtle, Vec3::ZERO, 1.0, &mut Rng::new(1));
+                brains.push(std::mem::replace(&mut c.brain, blank));
+            }
+            brains
+        }
+
+        #[test]
+        fn a_world_of_planetoids_is_populated_with_creatures_standing_on_its_ground() {
+            // As the game makes one (bumps, trees, blocks and all), with
+            // enemies and wildlife: every one of them upright where it's
+            // put, on the ground (flies a little over it), a centipede's
+            // segments on it; and left to think a while (the player far
+            // off), they stay on it, upright.
+            for (shell, seed) in [(Shell::None, 3), (Shell::Sphere, 4)] {
+                let s = PlanetoidSettings { count: 5, shell, shell_radius: 70.0, ..default() };
+                let (current, mut world) = planetoids(s.clone(), seed);
+                let mut brains = populated(s, seed);
+                assert!(brains.len() > 30, "only {}", brains.len());
+                // (How far down to the ground from `at`, along `up`.)
+                let down = |world: &mut CollisionWorld, at: Vec3, up: Vec3| world.ray(at + up * 0.5, at - up * 9.5).map_or(f32::INFINITY, |h| h.t * 10.0 - 0.5);
+                let check = |world: &mut CollisionWorld, b: &Brain, when: &str| {
+                    let up = world.pull.up(b.body.pos);
+                    let label = format!("{shell:?}, {when}: a {:?} at {}", b.species, b.body.pos);
+                    let most = if b.body.mode == MoveMode::Fly { 0.15 } else { 0.05 };
+                    assert!(b.body.up().angle_between(up) < most, "{label} tilted, up {} not {up}", b.body.up());
+                    // (A fly may be over a gap between planetoids, going
+                    // from one to another: how high over the nearest.)
+                    let h = if b.species == Species::Fly { world.pull.height(b.body.pos) } else { down(world, b.body.pos, b.body.up()) };
+                    let (lo, hi) = match b.species {
+                        Species::Fly => (0.3, 12.0),
+                        Species::Centipede => (HALF + RADIUS - 0.2, HALF + RADIUS + 0.2),
+                        // (Put down a little aside, over hills as over level
+                        // ground, a little over or under it to find its feet.)
+                        _ if when == "put down" => (HALF + RADIUS - 0.3, HALF + RADIUS + 0.3),
+                        _ if b.body.grounded => (HALF + RADIUS - 0.1, HALF + RADIUS + 0.1),
+                        _ => (0.0, 5.0),
+                    };
+                    assert!(h > lo && h < hi, "{label} {h} m over the ground");
+                    for s in &b.segments {
+                        let h = down(world, s.pos, s.up);
+                        assert!((h - SEGMENT).abs() < 0.15, "{label}: a segment at {} {h} m off what it's on", s.pos);
+                    }
+                };
+                for b in &brains {
+                    check(&mut world, b, "put down");
+                }
+                let mut away = Player::default();
+                away.pos = Vec3::splat(5000.0);
+                let mut rng = Rng::new(2);
+                for _ in 0..(8.0 / DT) as usize {
+                    for b in &mut brains {
+                        let mut senses = Senses::new(&mut world, &current, &away, None);
+                        b.think(&mut senses, &EnemySettings::default(), &mut rng, DT);
+                    }
+                }
+                for b in &brains {
+                    check(&mut world, b, "after 8 s");
+                }
+            }
         }
     }
 }
