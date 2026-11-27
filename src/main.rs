@@ -376,14 +376,13 @@ pub struct PlayerSettings {
     pub bow_draw: f32,
     /// The ball and chain cannon ([`chain`]): how big its ball is (m
     /// across: it's iron, so as heavy as that makes it), how long its chain
-    /// is (m), how fast right click winds it in (m/s), and whether winding
-    /// draws in both ends, the ball as well as the player, as heavy as each
-    /// is against the other (else only the player's drawn in, the ball
-    /// held where it is).
+    /// is (m), how fast right click winds it in (m/s), and which end
+    /// winding draws in: the player to the ball, the ball to the player, or
+    /// both together, as heavy as each is against the other.
     pub chain_ball: f32,
     pub chain_length: f32,
     pub chain_reel: f32,
-    pub chain_both_ways: bool,
+    pub chain_retract: chain::Retract,
     /// Ammunition never runs out (clips still empty and reload); and how
     /// many boxes of it (and of health) lie about a new world.
     pub unlimited_ammo: bool,
@@ -604,7 +603,7 @@ impl Default for PlayerSettings {
             chain_ball: 0.2,
             chain_length: 20.0,
             chain_reel: 12.0,
-            chain_both_ways: false,
+            chain_retract: chain::Retract::ToBall,
             unlimited_ammo: false,
             reloading: true,
             pickups: 14,

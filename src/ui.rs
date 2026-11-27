@@ -1766,8 +1766,10 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         });
         row(ui, "Retraction", |ui| {
             ui.horizontal(|ui| {
-                ui.radio_value(&mut p.chain_both_ways, false, "One way").on_hover_text("Only you're drawn in; the chain doesn't pull the ball");
-                ui.radio_value(&mut p.chain_both_ways, true, "Both ways").on_hover_text("You and the ball are drawn together, as heavy as each is");
+                use crate::chain::Retract;
+                for way in Retract::ALL {
+                    ui.radio_value(&mut p.chain_retract, way, way.name()).on_hover_text(way.about());
+                }
             });
         });
     });
@@ -1787,9 +1789,9 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
              wheel). Unlimited strength never lets go of what it holds.\n\
              The ball and chain cannon fires its ball out on the chain, which brings it up short at its \
              length, each end tugged by the other as heavy as it is; walk away and you drag the ball. Hold \
-             right click to wind the chain in: you're drawn to the ball (and, both ways, it to you), over \
-             what's in the way, and it's caught back in the cannon once it's in reach. Putting the cannon \
-             away brings the ball back at once.",
+             right click to wind the chain in: you're drawn to the ball (over what's in the way), or it to \
+             you, or both, as Retraction says, and it's caught back in the cannon once it's in reach. Putting \
+             the cannon away brings the ball back at once.",
         )
         .small()
         .weak(),

@@ -1093,6 +1093,33 @@ impl Physics {
         self.world.bodies.get(body).map_or(Vec3::ZERO, |b| b.velocity_at_point(p))
     }
 
+    /// How heavy `body` is (kg): as heavy as the world if nothing moves it
+    /// (fixed, or moving as it's told).
+    pub fn mass_of(&self, body: RigidBodyHandle) -> f32 {
+        self.world.bodies.get(body).filter(|b| b.is_dynamic()).map_or(f32::INFINITY, |b| b.mass())
+    }
+
+    /// The other bodies `body` touches as of the last step (not the world's
+    /// surfaces, which aren't bodies): each one, which way it's touched (out
+    /// of `body`, towards it) and where (the deepest point of their touch).
+    pub fn touching(&self, body: RigidBodyHandle) -> Vec<(RigidBodyHandle, Vec3, Vec3)> {
+        let Some(b) = self.world.bodies.get(body) else { return Vec::new() };
+        let mut touched = Vec::new();
+        for &mine in b.colliders() {
+            for pair in self.world.narrow_phase.contact_pairs_with(mine).filter(|p| p.has_any_active_contact()) {
+                let first = pair.collider1 == mine;
+                let other = if first { pair.collider2 } else { pair.collider1 };
+                let Some(them) = self.world.colliders.get(other).and_then(|c| c.parent()).filter(|h| *h != body) else { continue };
+                let Some((manifold, contact)) = pair.find_deepest_contact() else { continue };
+                let Some(one) = self.world.colliders.get(pair.collider1) else { continue };
+                let at = one.position().transform_point(contact.local_p1);
+                let out = if first { manifold.data.normal } else { -manifold.data.normal };
+                touched.push((them, out, at));
+            }
+        }
+        touched
+    }
+
     /// Puts a body straight at `pos` turned `rot`, going at `vel` and
     /// turning at `ang`.
     pub fn set_motion(&mut self, body: RigidBodyHandle, pos: Vec3, rot: Quat, vel: Vec3, ang: Vec3) {

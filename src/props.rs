@@ -7,7 +7,10 @@
 //! stands on them; everything takes a step, the vehicles' wheels and
 //! engines pushing them along ([`crate::vehicles`]); and the props tell the
 //! collision world where they are now, so that characters and rays meet
-//! them. The
+//! them. A prop is hurt by how suddenly its speed changes (thrown into a
+//! wall, rammed); one going fast into another prop or a vehicle hurts that
+//! too, as fast as they closed and as heavy as the two are ([`strike`]), so
+//! a heavy block or a car that it hardly moves still takes the blow. The
 //! gravity gun ([`crate::gravity`]) carries them about and freezes them in
 //! place (they go pale, like ice). Joints made with the spawn menu's tool
 //! hold them to each other, to the vehicles, the creatures or the world (or
@@ -73,6 +76,21 @@ const WAYS: u64 = 3;
 
 /// Light wooden crates (kg/m³): a 1 m cube weighs 30 kg.
 pub const DENSITY: f32 = 30.0;
+/// A prop going at least this much faster (m/s) into another prop, or a
+/// vehicle, than it's going hurts it, so much for each m/s more (for a
+/// light crate's weight: see [`strike`]), up to so much.
+const STRIKE: (f32, f32, f32) = (6.0, 3.0, 400.0);
+
+/// What a prop going `closing` m/s into another prop or a vehicle does to
+/// it, the two weighing `mass` (kg) together, as one body (each against the
+/// other: as heavy as the prop, against something much heavier): more the
+/// heavier, by its square root, as against a 1 m crate's 30 kg.
+pub fn strike(closing: f32, mass: f32) -> f32 {
+    if closing <= STRIKE.0 || mass <= 0.0 {
+        return 0.0;
+    }
+    ((closing - STRIKE.0) * STRIKE.1 * (mass / DENSITY).sqrt()).min(STRIKE.2)
+}
 
 #[derive(Component)]
 pub struct Prop {
@@ -930,6 +948,10 @@ pub(crate) fn simulate(
     world.boxes_mut().clear();
     world.skip = 0..0;
     let level = state.physics.field().level();
+    // The blows of the props hurt just now (each its worst), those that hit
+    // something going fast, and how each was going before the step.
+    let mut blows: Vec<(Entity, Vec3, Vec3, f32)> = Vec::new();
+    let (mut strikers, mut before) = (Vec::new(), Vec::new());
     for (id, prop, mut tf, mut material) in &mut props {
         let Some(solid) = state.physics.solid(prop.body, prop.shape) else { continue };
         if solid.pos.y < limit {
@@ -942,6 +964,7 @@ pub(crate) fn simulate(
         // world, of the field's pull on it in another (none, asleep).
         let frozen = state.physics.frozen(prop.body);
         let was = state.speeds.insert(prop.body, solid.vel).unwrap_or(solid.vel);
+        before.push((prop.body, was));
         let fell = if level { Vec3::Y * (GRAVITY * dt) } else { -state.physics.gravity_on(prop.body, dt) * dt };
         let knock = (solid.vel - was + fell).length();
         let felt = !frozen && !still && grip.held() != Some(id);
@@ -952,7 +975,11 @@ pub(crate) fn simulate(
         // Hard enough, it's hurt (rammed by a vehicle, thrown into a wall).
         if knock > KNOCK_SAFE && felt && !kicked.contains(&prop.body) && prop.health.is_finite() {
             let over = knock - KNOCK_SAFE;
-            state.hits.push((id, solid.pos, (solid.vel - was) * 0.3, over * over * KNOCK_HARM));
+            worst(&mut blows, (id, solid.pos, (solid.vel - was) * 0.3, over * over * KNOCK_HARM));
+        }
+        // Going fast, it hit something: what that was may be hurt (below).
+        if knock > THUD && was.length() > STRIKE.0 && !frozen && !still {
+            strikers.push((prop.body, was, solid.mass));
         }
         if let Some(assets) = &assets {
             let look = &assets.looks[prop.stuff as usize][frozen as usize];
@@ -966,9 +993,44 @@ pub(crate) fn simulate(
         world.boxes_mut().push(solid);
         state.order.push(id);
     }
+    // What those going fast hit, of the props and the vehicles: hurt as hard
+    // as it was hit, the two closing as they were before (a prop by the
+    // worse of that and its own knock); a vehicle dented where.
+    let before: HashMap<RigidBodyHandle, Vec3> = if strikers.is_empty() { HashMap::new() } else { before.into_iter().collect() };
+    for (body, was, mass) in strikers {
+        for (other, out, at) in state.physics.touching(body) {
+            let going = before.get(&other).copied().unwrap_or_else(|| state.physics.velocity_at(other, at));
+            let closing = (was - going).dot(out);
+            let theirs = state.physics.mass_of(other);
+            let together = if theirs.is_finite() { mass * theirs / (mass + theirs) } else { mass };
+            let damage = strike(closing, together);
+            if damage <= 0.0 {
+                continue;
+            }
+            if let Some(&e) = state.owner.get(&other) {
+                if props.get(e).is_ok_and(|(_, p, ..)| p.health.is_finite()) {
+                    worst(&mut blows, (e, at, out * (closing * 0.3), damage));
+                }
+            } else if let Some(v) = state.vehicles.iter().find_map(|(e, h)| (*h == other).then_some(*e)) {
+                state.dents.push((v, at, damage));
+            }
+        }
+    }
+    state.hits.extend(blows);
     // The creatures held by joints, where they've had them go (against the
     // props where they are now).
     pull_back(state, &mut creatures, &mut world, dt);
+}
+
+/// `blow` (a prop, where, which way and how hard it threw, how much it
+/// did) among `blows`, or instead of the one there for the same prop if
+/// it's worse.
+fn worst(blows: &mut Vec<(Entity, Vec3, Vec3, f32)>, blow: (Entity, Vec3, Vec3, f32)) {
+    match blows.iter_mut().find(|b| b.0 == blow.0) {
+        Some(had) if had.3 < blow.3 => *had = blow,
+        Some(_) => {}
+        None => blows.push(blow),
+    }
 }
 
 /// The blows the props took: with breaking on, they wear down those that
@@ -1199,6 +1261,48 @@ mod tests {
         w.resource_mut::<crate::PlayerSettings>().prop_damage = false;
         shoot(&mut w, made[0], 50);
         assert!(w.get_entity(made[0]).is_ok());
+    }
+
+    #[test]
+    fn props_going_fast_hurt_the_props_they_hit() {
+        // A block of wood a metre on a side (600 kg) on the floor, and an
+        // iron ball (0.2 m across, 33 kg) sent into it: so heavy, the block
+        // hardly moves, but at 30 m/s it's hurt, by about half what it can
+        // take; at 5 m/s, not at all. A light crate in its place is hurt at
+        // least as badly as it was by how suddenly it's sent flying.
+        use bevy::ecs::system::RunSystemOnce;
+        let floor = |w: &mut World| {
+            let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+            let (a, b, c, d) = (at(-50.0, -50.0), at(50.0, -50.0), at(50.0, 50.0), at(-50.0, 50.0));
+            w.resource_mut::<Props>().physics.set_world(&[[a, c, b], [a, d, c]]);
+        };
+        let hurt = |stuff: Stuff, speed: f32| -> f32 {
+            let (mut w, made) = yard(&[stuff]);
+            floor(&mut w);
+            // (The player well out of the way.)
+            w.resource_mut::<Player>().pos = Vec3::new(0.0, HALF + RADIUS, 20.0);
+            for _ in 0..20 {
+                w.run_system_once(simulate).unwrap();
+            }
+            w.resource_mut::<Props>().hits.clear();
+            w.run_system_once(move |mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                let ball = Shape::Ball(0.1);
+                launch(&mut commands, &assets, &mut meshes, &mut props, ball, Stuff::Steel, (Vec3::new(-2.0, 0.5, 0.0), Quat::IDENTITY), Vec3::X * speed);
+            })
+            .unwrap();
+            let mut taken = 0.0;
+            for _ in 0..30 {
+                w.run_system_once(simulate).unwrap();
+                taken += std::mem::take(&mut w.resource_mut::<Props>().hits).iter().filter(|h| h.0 == made[0]).map(|h| h.3).sum::<f32>();
+            }
+            taken
+        };
+        let (fast, slow) = (hurt(Stuff::Wood, 30.0), hurt(Stuff::Wood, 5.0));
+        let tough = Prop::toughness(Shape::Box(Vec3::ONE), Stuff::Wood);
+        assert!(fast > tough * 0.3 && fast < tough && slow == 0.0, "the block took {fast} at 30 m/s, {slow} at 5, of {tough}");
+        assert!(hurt(Stuff::Crate, 30.0) >= fast * 0.5, "the crate took {}", hurt(Stuff::Crate, 30.0));
+        assert_eq!(strike(STRIKE.0, 1e6), 0.0);
+        assert!(strike(20.0, 120.0) > 2.0 * strike(20.0, 30.0) * 0.99 && strike(1e3, 1e6) == STRIKE.2);
     }
 
     #[test]

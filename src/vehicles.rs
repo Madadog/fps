@@ -13164,6 +13164,46 @@ mod tests {
     }
 
     #[test]
+    fn a_prop_going_fast_into_a_vehicle_dents_it() {
+        // An iron ball (0.3 m across, 110 kg) sent at a sedan's side: at 30
+        // m/s, it's dented, about where it hit, much as by a rocket; at 5
+        // m/s, not at all. (The sedan hardly moves either way: by how
+        // suddenly it's set going, it wouldn't be hurt.)
+        use bevy::ecs::system::RunSystemOnce;
+        let mut dented = Vec::new();
+        for speed in [30.0, 5.0] {
+            let (mut w, e) = by_a_sedan(-20.0, 0.0, Vec::new());
+            w.resource_mut::<Props>().physics = floor(Vec::new()).physics;
+            w.insert_resource(physics::PhysicsSettings::default());
+            w.insert_resource(crate::props::PhysicsReadout::default());
+            w.insert_resource(crate::props::PropAssets::blank());
+            w.insert_resource(Assets::<Mesh>::default());
+            let frames = |w: &mut World, n: usize| {
+                for _ in 0..n {
+                    w.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+                    w.run_system_once(crate::props::simulate).unwrap();
+                    w.run_system_once(register).unwrap();
+                }
+            };
+            frames(&mut w, 30);
+            w.resource_mut::<Props>().dents.clear();
+            let side = w.get::<Ride>(e).unwrap().v.pos + Vec3::new(-3.0, 0.75, 0.0);
+            w.run_system_once(move |mut commands: Commands, assets: Res<crate::props::PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                let ball = physics::Shape::Ball(0.15);
+                crate::props::launch(&mut commands, &assets, &mut meshes, &mut props, ball, physics::Stuff::Steel, (side, Quat::IDENTITY), Vec3::X * speed);
+            })
+            .unwrap();
+            frames(&mut w, 60);
+            let dents: Vec<(Vec3, f32)> = w.resource::<Props>().dents.iter().filter(|d| d.0 == e).map(|d| (d.1, d.2)).collect();
+            if let Some((at, _)) = dents.first() {
+                assert!(at.x < 0.0 && at.y > 0.3 && at.z.abs() < 1.0, "at {speed} m/s, dented at {at}");
+            }
+            dented.push(dents.iter().map(|d| d.1).sum::<f32>());
+        }
+        assert!(dented[0] > 40.0 && dented[0] < 150.0 && dented[1] == 0.0, "dented {dented:?}");
+    }
+
+    #[test]
     fn the_joint_tools_hold_a_vehicle_as_they_hold_a_prop() {
         // A sedan on the floor, the player beside it: the weld tool, right
         // clicked on its side and then on the floor, holds it where it is

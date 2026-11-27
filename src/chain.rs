@@ -8,25 +8,36 @@
 //! going fast ([`crate::gravity::crush`]), never the one who fired it.
 //! Walked away from, it's dragged along behind, or holds you back.
 //!
-//! Right click winds the chain in, as fast as the settings say, drawing
-//! the player to the ball: up a wall it went over, across a gap, swinging
-//! under it as on the grappling hook's rope ([`crate::player::Rope`] holds
-//! the body to it), and over the edge of what's in the way if the ball's up
-//! on it. One way (as it's set at first), only the player's drawn in: the
-//! chain doesn't pull on the ball while it's wound, so it stays where it
-//! lies; both ways, the ball's drawn in too, the two coming together as
-//! heavy as each is against the other: a small ball comes flying back, a
-//! big one hardly stirs. The winch hauls no faster than a little over its
-//! speed, and stalls against what won't come. Wound in, the chain stays as
-//! short as it got. Winding with the ball in reach catches it back in the
-//! cannon, ready to fire again; a left click while it's out only says so.
+//! Right click winds the chain in, as fast as the settings say, drawing in
+//! the end they say ([`Retract`]). You to the ball (as it's set at first):
+//! up a wall it went over, across a gap, swinging under it as on the
+//! grappling hook's rope ([`crate::player::Rope`] holds the body to it), and
+//! over the edge of what's in the way if the ball's up on it; the chain
+//! doesn't pull on the ball while it's wound, so it stays where it lies.
+//! The ball to you: it's hauled back, you held where you are. Both ways:
+//! the two come together as heavy as each is against the other, a small
+//! ball flying back, a big one hardly stirring. The winch hauls no faster
+//! than a little over its speed, and stalls against what won't come. Wound
+//! in, the chain stays as short as it got. Winding with the ball in reach
+//! catches it back in the cannon, ready to fire again; a left click while
+//! it's out only says so.
+//!
+//! The chain wraps round the corners of the world it comes round (the
+//! world's own surfaces: not props or vehicles), each end held towards the
+//! nearest bend by what's left of the chain beyond the rest of the way, and
+//! slips off a corner once the straight way past it is clear: over the top
+//! of a wall, the ball hangs down behind it, and winding draws the player
+//! up to the top and over (round a pillar, the chain shortens as it winds
+//! round). ([`wrap`] finds the corners: where the straight way to an end
+//! went from clear to blocked as that end moved.)
 //!
 //! Putting the cannon away, getting into a vehicle, going limp, dying or
 //! flying through walls brings the ball back into the cannon at once; so
 //! does losing it off the bottom of the world.
 //!
-//! The chain's drawn as links from the cannon's mouth to the ball, hanging
-//! in a curve where it's slack (no lower than the ground under its middle).
+//! The chain's drawn as links from the cannon's mouth round its bends to
+//! the ball, hanging in a curve where it's slack (no lower than the ground
+//! under its middle).
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -70,8 +81,15 @@ const MOST_LINKS: usize = 640;
 /// How many links there are to start with (more are made as they're
 /// wanted, showing a frame or two later).
 const FIRST_LINKS: usize = 320;
-/// Points along the chain's curve, from the cannon to the ball.
+/// Points along the chain's curve, from the cannon to the ball (from one
+/// bend to the next).
 const SAMPLES: usize = 32;
+/// At most so many bends round the world's corners; each so far off its
+/// corner (m); slipping off one when the straight way past it is clear even
+/// so much further into it (m).
+const BENDS: usize = 24;
+const GAP: f32 = 0.04;
+const SLIP: f32 = 0.03;
 
 /// How heavy an iron ball `across` metres across is (kg).
 pub fn heft(across: f32) -> f32 {
@@ -82,6 +100,53 @@ pub fn heft(across: f32) -> f32 {
 /// The ball's radius (m), as big as the settings have it across.
 fn radius(settings: &PlayerSettings) -> f32 {
     settings.chain_ball.clamp(SIZES.0, SIZES.1) * 0.5
+}
+
+/// Which end winding the chain in draws in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retract {
+    /// The player, to the ball (the chain doesn't pull the ball).
+    ToBall,
+    /// The ball, to the player (the chain doesn't pull the player).
+    ToYou,
+    /// Both together, as heavy as each is against the other.
+    Both,
+}
+
+impl Retract {
+    pub const ALL: [Retract; 3] = [Retract::ToBall, Retract::ToYou, Retract::Both];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Retract::ToBall => "You to the ball",
+            Retract::ToYou => "The ball to you",
+            Retract::Both => "Both ways",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Retract::ToBall => "Only you're drawn in, to the ball; the chain doesn't pull it",
+            Retract::ToYou => "Only the ball's drawn in, to you; the chain doesn't pull you",
+            Retract::Both => "You and the ball are drawn together, as heavy as each is",
+        }
+    }
+
+    /// Winding, each end's share of the pull (the player's, the ball's), the
+    /// ball weighing `mass` (kg).
+    fn shares(self, mass: f32) -> (f32, f32) {
+        match self {
+            Retract::ToBall => (1.0, 0.0),
+            Retract::ToYou => (0.0, 1.0),
+            Retract::Both => by_weight(mass),
+        }
+    }
+}
+
+/// Each end's share of a pull (the player's, the ball's): as heavy as the
+/// other is against them both.
+fn by_weight(mass: f32) -> (f32, f32) {
+    (mass / (mass + WEIGHT), WEIGHT / (mass + WEIGHT))
 }
 
 /// The cannon's ball and chain.
@@ -99,6 +164,15 @@ pub struct Chain {
     /// it got).
     pub out: f32,
     wound: bool,
+    /// Where it's bent round the corners of the world it's come round, from
+    /// the player's end to the ball's (each just off its corner); where the
+    /// two ends were when last looked at (to see what they've come round
+    /// since); and how much of it's beyond the bend nearest the player, as
+    /// it was when the player's rope was last set (the rope holds the
+    /// rest).
+    pub bends: Vec<Vec3>,
+    ends: (Vec3, Vec3),
+    beyond: f32,
     /// Being wound in just now; pulling just now.
     pub winding: bool,
     pub taut: bool,
@@ -129,7 +203,8 @@ impl Chain {
             (false, true) => " taut",
             _ => "",
         };
-        format!("{:.2} m out{how} ball {:.2}", self.out, self.at)
+        let bends = if self.bends.is_empty() { String::new() } else { format!(" bent {}", self.bends.len()) };
+        format!("{:.2} m out{how}{bends} ball {:.2}", self.out, self.at)
     }
 }
 
@@ -283,7 +358,7 @@ pub fn wield(
         let vel = aim * LAUNCH + player.vel;
         let ball = crate::props::launch(&mut commands, &assets, meshes, &mut props, physics::Shape::Ball(r), Stuff::Steel, (at, Quat::IDENTITY), vel);
         let out = player.pos.distance(at);
-        *chain = Chain { ball: Some(ball), radius: r, at, vel, out, deaths: chain.deaths, ..default() };
+        *chain = Chain { ball: Some(ball), radius: r, at, vel, out, deaths: chain.deaths, ends: (player.pos, at), ..default() };
         (combat.since_shot, combat.armed) = (0.0, false);
         player.aim_hold = AIM_HOLD;
         sfx.cue(Sound::GrenadeFire, None, 1.0, 0.6);
@@ -307,10 +382,10 @@ pub fn wield(
     (chain.at, chain.vel) = (b.pos, b.vel);
     let winding = game.aiming() && mouse.pressed(MouseButton::Right);
     // Each end's share of the pull: as heavy as the other is against them
-    // both; one way while winding, all the player's (the ball isn't pulled).
+    // both; winding, as the settings say which end it draws in.
     let mass = b.mass.max(0.1);
-    let (mine, its) = if winding && !settings.chain_both_ways { (1.0, 0.0) } else { (mass / (mass + WEIGHT), WEIGHT / (mass + WEIGHT)) };
-    let d = player.pos.distance(b.pos);
+    let (mine, its) = if winding { settings.chain_retract.shares(mass) } else { by_weight(mass) };
+    let (p, d) = (player.pos, player.pos.distance(b.pos));
     let reach = HALF + RADIUS + chain.radius + CATCH;
     // Wound in with it in reach: caught.
     if winding && d <= reach {
@@ -319,25 +394,48 @@ pub fn wield(
         sfx.play(Sound::Reload);
         return;
     }
+    // The chain's way: round the corners of the world it's come round since,
+    // and off those it's slipped off. Each end's nearest bend (or the other
+    // end), which way that is from it and how far; how long the way is.
+    let was = std::mem::replace(&mut chain.ends, (p, b.pos));
+    wrap(&mut world, &mut chain.bends, was, (p, b.pos));
+    let bent = !chain.bends.is_empty();
+    let first = chain.bends.first().copied().unwrap_or(b.pos);
+    let last = chain.bends.last().copied().unwrap_or(p);
+    let (near, far) = (p.distance(first), b.pos.distance(last));
+    let (to_first, to_last) = ((first - p) / near.max(1e-3), (last - b.pos) / far.max(1e-3));
+    let between = way_round(&chain.bends);
+    let way = if bent { near + between + far } else { d };
     // What's out: as much as the player's step reeled it in to; paid out as
     // far as it's pulled, up to the chain's length, until it's been wound.
     let shortest = reach - 0.25;
-    let mut rope = player.rope.unwrap_or_else(|| Rope::new(b.pos, chain.out, 0.0, shortest));
+    let rope = player.rope.unwrap_or_else(|| Rope::new(first, chain.out - chain.beyond, 0.0, shortest));
+    let mut had = rope.length + chain.beyond;
     if winding && !chain.winding {
         chain.wound = true;
-        rope.length = rope.length.min(d).max(shortest);
+        had = had.min(way).max(shortest);
     }
     let full = settings.chain_length.max(shortest);
-    let out = if chain.wound { rope.length.min(full) } else { rope.length.max(d).min(full) };
+    let out = if chain.wound { had.min(full) } else { had.max(way).min(full) };
     // (Wound against what won't come, it stalls: no shorter than it reaches
     // but for the stretch that pulls at its speed, so what's held back isn't
     // flung on when it's let go.)
     let reel = if winding { settings.chain_reel.max(0.0) } else { 0.0 };
-    let stall = d - (reel * dt / TAKE_UP + 0.05);
+    let stall = way - (reel * dt / TAKE_UP + 0.05);
     let out = if winding { out.max(stall.min(full)) } else { out };
+    // Each end held to its nearest bend by what's left of the chain past
+    // the rest of the way, the other end's going on along it as though that
+    // bend went with it (bent, along the chain; straight, the other end's
+    // own going).
+    let (rest_mine, rest_its) = if bent { (between + far, near + between) } else { (0.0, 0.0) };
+    let (going_mine, going_its) = if bent {
+        (to_first * -b.vel.dot(to_last), to_last * -player.vel.dot(to_first))
+    } else {
+        (b.vel, player.vel)
+    };
     // The ball's share of the pull, for the simulation's next step (the
     // player's step takes the player's).
-    let mut back_along = Rope { going: player.vel, ..Rope::new(player.pos, out, 0.0, shortest) };
+    let mut back_along = Rope { going: going_its, ..Rope::new(last, out - rest_its, 0.0, shortest) };
     if let Some((dir, more)) = back_along.wanted(b.pos, b.vel, dt) {
         if its > 0.0 && more > 0.0 {
             props.kick(k, b.pos, dir * (more * its * mass));
@@ -347,21 +445,27 @@ pub fn wield(
             sfx.cue(Sound::GrappleHook, Some(b.pos), (more / 15.0).clamp(0.4, 1.2), 0.7);
         }
     }
-    // Wound against what's in the way (pulled at it a moment, not coming
-    // any nearer), the ball well above the feet: up over it, as though
-    // climbing (a hop as high as the ball and a little more, unless it's
-    // rising already).
-    let closing = (player.vel - b.vel).dot((b.pos - player.pos) / d.max(1e-3));
-    let held_back = winding && back_along.taut && closing < 0.3 * reel;
+    // Wound against what's in the way (pulled at it a moment, or up to the
+    // corner it's bent over, not coming any nearer), what it's drawn to
+    // well above the feet: up over it, as though climbing (a hop as high as
+    // that and a little more, unless it's rising already; and drawn to as
+    // far above it as the body's tall, so it's not pulled back down
+    // against what's in the way as it rises, but up over its edge).
+    let closing = player.vel.dot(to_first) + b.vel.dot(to_last);
+    let held_back = winding && closing < 0.3 * reel;
     chain.held_back = if held_back { chain.held_back + dt } else { 0.0 };
-    if chain.held_back > CLIMB.0 && player.mode == MoveMode::Walk {
+    let mut toward = first;
+    if chain.held_back > CLIMB.0 && mine > 0.0 && player.mode == MoveMode::Walk {
         let up = player.up();
-        let high = (b.pos - (player.pos - up * (player.half() + RADIUS))).dot(up);
+        let high = (first - (player.pos - up * (player.half() + RADIUS))).dot(up);
         let over = (high + CLIMB.2).min(CLIMB.3);
         let rise = player.vel.dot(up);
         let hop = (2.0 * world.pull.accel(player.pos).length() * over.max(0.0)).sqrt();
-        if high > CLIMB.1 && rise < hop * 0.5 {
-            player.launch(up * (hop - rise.max(0.0)));
+        if high > CLIMB.1 {
+            toward = first + up * 2.0 * (player.half() + RADIUS);
+            if rise < hop * 0.5 {
+                player.launch(up * (hop - rise.max(0.0)));
+            }
         }
     }
     // Winding: the ratchet clicking as it comes in.
@@ -372,9 +476,15 @@ pub fn wield(
     }
     (chain.out, chain.taut, chain.winding) = (out, back_along.taut, winding);
     // (Winding, no faster than a little over its speed: as fast as the
-    // winch can haul.)
+    // winch can haul. Bent, the player's drawn right up to the corner.)
     let most = if winding { reel * 1.2 + 2.0 } else { f32::INFINITY };
-    player.rope = Some(Rope { anchor: b.pos, going: b.vel, length: out, reel, shortest, share: mine, most, pull: Vec3::ZERO, ..rope });
+    let shortest = if bent { RADIUS + 0.1 } else { shortest };
+    // (Aimed above the corner, the rope's as much longer as that is
+    // further, and as much less of it is beyond.)
+    let lift = toward.distance(p) - near;
+    let length = out - rest_mine + lift;
+    player.rope = Some(Rope { anchor: toward, going: going_mine, length, reel, shortest, share: mine, most, pull: Vec3::ZERO, ..rope });
+    chain.beyond = rest_mine - lift;
 }
 
 /// The ball's back in the cannon (gone from the world, if it's still
@@ -386,7 +496,89 @@ fn back(chain: &mut Chain, player: &mut Player, commands: &mut Commands, there: 
         commands.entity(ball).despawn();
     }
     player.rope = None;
-    (chain.out, chain.taut, chain.winding, chain.wound) = (0.0, false, false, false);
+    (chain.out, chain.taut, chain.winding, chain.wound, chain.beyond) = (0.0, false, false, false, 0.0);
+    chain.bends.clear();
+}
+
+/// The chain's `bends` kept up as its two ends (the player's, the ball's)
+/// have gone from `was` to `now`: off each corner it's slipped off (the
+/// straight way past it clear), and round each it's come round (the
+/// straight way from an end to its nearest bend, or the other end, not
+/// clear any more), as many as there's room for.
+fn wrap(world: &mut CollisionWorld, bends: &mut Vec<Vec3>, was: (Vec3, Vec3), now: (Vec3, Vec3)) {
+    let mut k = 0;
+    while k < bends.len() {
+        let before = if k == 0 { now.0 } else { bends[k - 1] };
+        let after = bends.get(k + 1).copied().unwrap_or(now.1);
+        if slips(world, before, bends[k], after) {
+            // (And the one before may slip off now, round to the next.)
+            bends.remove(k);
+            k = k.saturating_sub(1);
+        } else {
+            k += 1;
+        }
+    }
+    for _ in 0..2 {
+        let next = bends.first().copied().unwrap_or(now.1);
+        if bends.len() >= BENDS || world.raycast_static(now.0, next).is_none() {
+            break;
+        }
+        let Some(at) = corner(world, next, was.0, now.0) else { break };
+        bends.insert(0, at);
+    }
+    for _ in 0..2 {
+        let next = bends.last().copied().unwrap_or(now.0);
+        if bends.len() >= BENDS || world.raycast_static(next, now.1).is_none() {
+            break;
+        }
+        let Some(at) = corner(world, next, was.1, now.1) else { break };
+        bends.push(at);
+    }
+}
+
+/// Whether the chain bent round `at`, between `before` and `after`, has
+/// slipped off it: the straight way between them is clear, even moved a
+/// little further into the corner (so it doesn't come back round it at
+/// once).
+fn slips(world: &mut CollisionWorld, before: Vec3, at: Vec3, after: Vec3) -> bool {
+    let along = (after - before).normalize_or_zero();
+    let nearest = before + along * (at - before).dot(along);
+    let into = (nearest - at).normalize_or_zero() * SLIP;
+    world.raycast_static(before + into, after + into).is_none()
+}
+
+/// Where a chain from `a`, its other end gone from `was` (in sight of `a`)
+/// to `now` (not), has come round what's in the way: just off its edge, on
+/// the side that was clear. None if `was` wasn't in sight either, or no
+/// such place sees both `a` and `now`.
+fn corner(world: &mut CollisionWorld, a: Vec3, was: Vec3, now: Vec3) -> Option<Vec3> {
+    if world.raycast_static(a, was).is_some() {
+        return None;
+    }
+    // (Where it went from clear to blocked, as near as can be.)
+    let (mut clear, mut blocked) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let half = (clear + blocked) * 0.5;
+        if world.raycast_static(a, was.lerp(now, half)).is_none() {
+            clear = half;
+        } else {
+            blocked = half;
+        }
+    }
+    // Barely in the way, the way goes into it and out again just by the
+    // edge: the edge is between. (Which faces it meets so near the edge is
+    // anyone's guess: it's put off the edge towards the side that was
+    // clear, and if that's no good, a little on or back along the way.)
+    let past = was.lerp(now, blocked);
+    let (t, _) = world.raycast_static(a, past)?;
+    let into = a + (past - a) * t;
+    let edge = world.raycast_static(past, a).map_or(into, |(s, _)| into.lerp(past + (a - past) * s, 0.5));
+    let along = (past - a).normalize_or_zero();
+    let back = was.lerp(now, clear) - past;
+    let side = (back - along * back.dot(along)).normalize_or_zero();
+    let ways = [side, (side + along * 0.5).normalize_or_zero(), (side - along * 0.5).normalize_or_zero()];
+    let mut tries = (1..=3).flat_map(|k| ways.map(|w| edge + w * (GAP * k as f32)));
+    tries.find(|at| world.raycast_static(a, *at).is_none() && world.raycast_static(*at, now).is_none())
 }
 
 /// Where a ball of radius `r` comes out of the cannon's mouth at `from`
@@ -430,6 +622,11 @@ fn hang(world: &mut CollisionWorld, from: Vec3, to: Vec3, slack: f32, thick: f32
     })
 }
 
+/// How long the way is through `points`, one after another.
+fn way_round(points: &[Vec3]) -> f32 {
+    points.windows(2).map(|w| w[0].distance(w[1])).sum()
+}
+
 /// The chain from the cannon's mouth to the ball, link by link, while the
 /// ball's out.
 #[allow(clippy::too_many_arguments)]
@@ -445,20 +642,29 @@ fn draw(
     let Some(mut links) = links else { return };
     let tiny = Vec3::splat(1e-4);
     let wanted = if chain.out() && chain.radius > 0.0 {
-        // From the cannon's mouth (as it's held at the crosshair) to the
-        // near side of the ball.
+        // From the cannon's mouth (as it's held at the crosshair) round its
+        // bends to the near side of the ball; what's slack shared out along
+        // the way, hanging.
         let (eye, dir) = player.sight();
         let target = eye + dir * world.ray(eye, eye + dir * 80.0).map_or(80.0, |h| h.t * 80.0);
         let from = crate::combat::muzzle(&player, Weapon::Chain, game.models, player.fov(settings.fov), target);
-        let to = chain.at + (from - chain.at).normalize_or(Vec3::Y) * chain.radius;
+        let last = chain.bends.last().copied().unwrap_or(from);
+        let to = chain.at + (last - chain.at).normalize_or(Vec3::Y) * chain.radius;
         let size = (chain.radius * LINK.0).clamp(LINK.1, LINK.2);
-        let slack = (chain.out - player.pos.distance(chain.at)).max(0.0);
-        let points = hang(&mut world, from, to, slack, size * 0.3);
-        let mut lengths = [0.0; SAMPLES + 1];
-        for k in 1..=SAMPLES {
+        let corners: Vec<Vec3> = std::iter::once(from).chain(chain.bends.iter().copied()).chain(std::iter::once(to)).collect();
+        let way = way_round(&corners);
+        let reached = way_round(&[&[player.pos][..], &chain.bends, &[chain.at]].concat());
+        let slack = (chain.out - reached).max(0.0);
+        let mut points = vec![from];
+        for w in corners.windows(2) {
+            let share = if way > 1e-3 { w[0].distance(w[1]) / way } else { 0.0 };
+            points.extend_from_slice(&hang(&mut world, w[0], w[1], slack * share, size * 0.3)[1..]);
+        }
+        let mut lengths = vec![0.0; points.len()];
+        for k in 1..points.len() {
             lengths[k] = lengths[k - 1] + points[k].distance(points[k - 1]);
         }
-        let total = lengths[SAMPLES];
+        let total = lengths[points.len() - 1];
         let pitch = (size * PITCH).max(total / MOST_LINKS as f32);
         let size = size.max(pitch / PITCH);
         Some((points, lengths, pitch, size, (total / pitch) as usize, eye))
@@ -482,7 +688,7 @@ fn draw(
             continue;
         };
         let s = (i as f32 + 0.5) * pitch;
-        while seg + 1 < SAMPLES && lengths[seg + 1] < s {
+        while seg + 2 < points.len() && lengths[seg + 1] < s {
             seg += 1;
         }
         let (a, b) = (points[seg], points[seg + 1]);
@@ -617,13 +823,19 @@ mod tests {
     /// held, for so long: where the ball was before winding, where it is
     /// after, where the player is, and whether it's back in the cannon.
     fn wound(settings: PlayerSettings, seconds: f32) -> (Vec3, Vec3, Vec3, bool) {
+        let (before, after, (_, at), caught) = wound_from(settings, seconds);
+        (before, after, at, caught)
+    }
+
+    /// [`wound`], with where the player was before winding as well.
+    fn wound_from(settings: PlayerSettings, seconds: f32) -> (Vec3, Vec3, (Vec3, Vec3), bool) {
         let mut w = yard(PlayerSettings { chain_length: 12.0, ..settings });
         fire(&mut w, 0.15);
         play(&mut w, 240, MoveInput::default());
-        let before = ball_at(&w);
+        let (before, was) = (ball_at(&w), w.resource::<Player>().pos);
         click(&mut w, MouseButton::Right, true);
         play(&mut w, (seconds * 60.0) as usize, MoveInput::default());
-        (before, ball_at(&w), w.resource::<Player>().pos, !w.resource::<Chain>().out())
+        (before, ball_at(&w), (was, w.resource::<Player>().pos), !w.resource::<Chain>().out())
     }
 
     #[test]
@@ -642,13 +854,24 @@ mod tests {
         // Both ways: a small ball comes most of the way back to the player;
         // a big one, the player goes most of the way to it.
         for (across, ball_comes) in [(0.12, true), (0.6, false)] {
-            let s = PlayerSettings { chain_ball: across, chain_both_ways: true, ..default() };
+            let s = PlayerSettings { chain_ball: across, chain_retract: Retract::Both, ..default() };
             let (before, after, at, caught) = wound(s, 4.0);
             assert!(caught, "{across} m across: not caught: the player's at {at}, the ball at {after}");
             let came = before.x - after.x;
             let went = at.x;
             assert_eq!(came > went, ball_comes, "{across} m across: the ball came {came} m, the player went {went} m");
         }
+    }
+
+    #[test]
+    fn winding_the_ball_to_you_hauls_even_a_big_one_back_and_holds_you_still() {
+        // The ball to you: a ball 0.6 m across (880 kg) comes all the way
+        // back and is caught; the player stays where they were.
+        let s = PlayerSettings { chain_ball: 0.6, chain_retract: Retract::ToYou, ..default() };
+        let (before, after, (was, at), caught) = wound_from(s, 5.0);
+        assert!(caught, "not caught: the ball's at {after}, from {before}; the player at {at}");
+        assert!(at.distance(was) < 0.3, "the player went from {was} to {at}");
+        assert!(before.distance(was) > 6.0, "the ball was only {} m off", before.distance(was));
     }
 
     #[test]
@@ -697,6 +920,73 @@ mod tests {
         assert!(!w.resource::<Chain>().out(), "not caught: the player's at {}", p.pos);
         assert!(p.pos.y > h + 0.5 && p.pos.x > 15.0, "the player's at {}", p.pos);
         assert!(fastest < s.chain_reel * 1.2 + 6.0, "as fast as {fastest} m/s");
+    }
+
+    /// The faces of a box from `lo` to `hi`, facing out.
+    fn block(lo: Vec3, hi: Vec3) -> Vec<[Vec3; 3]> {
+        let at = |x: usize, y: usize, z: usize| Vec3::new([lo.x, hi.x][x], [lo.y, hi.y][y], [lo.z, hi.z][z]);
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+        [
+            quad(at(0, 0, 0), at(0, 0, 1), at(0, 1, 1), at(0, 1, 0)),
+            quad(at(1, 0, 0), at(1, 1, 0), at(1, 1, 1), at(1, 0, 1)),
+            quad(at(0, 0, 0), at(1, 0, 0), at(1, 0, 1), at(0, 0, 1)),
+            quad(at(0, 1, 0), at(0, 1, 1), at(1, 1, 1), at(1, 1, 0)),
+            quad(at(0, 0, 0), at(0, 1, 0), at(1, 1, 0), at(1, 0, 0)),
+            quad(at(0, 0, 1), at(1, 0, 1), at(1, 1, 1), at(0, 1, 1)),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn the_chain_wraps_round_corners_and_slips_off_them() {
+        // A square pillar 2 m across at the middle; the ball's end 5 m off
+        // to its left (-x). The player's end goes round from in front of
+        // it (+z) to its right: the chain comes round its front left
+        // corner, then its front right, just off each. Going back round,
+        // it slips off each again.
+        let mut world = CollisionWorld::new(block(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 10.0, 1.0)), 2.0);
+        let ball = Vec3::new(-5.0, 1.0, 0.0);
+        let round = |a: f32| Vec3::new(5.0 * a.cos(), 1.0, 5.0 * a.sin());
+        let steps: Vec<f32> = (0..=60).map(|k| FRAC_PI_2 * (1.0 - k as f32 / 60.0)).collect();
+        let mut bends = Vec::new();
+        for w in steps.windows(2) {
+            wrap(&mut world, &mut bends, (round(w[0]), ball), (round(w[1]), ball));
+        }
+        assert_eq!(bends.len(), 2, "{bends:?}");
+        let near = |at: Vec3, corner: Vec3| at.distance(corner) < 0.1 && at.x.abs() > 1.0 && at.z > 1.0;
+        assert!(near(bends[0], Vec3::new(1.0, 1.0, 1.0)) && near(bends[1], Vec3::new(-1.0, 1.0, 1.0)), "{bends:?}");
+        for w in steps.windows(2).rev() {
+            wrap(&mut world, &mut bends, (round(w[1]), ball), (round(w[0]), ball));
+        }
+        assert!(bends.is_empty(), "{bends:?}");
+    }
+
+    #[test]
+    fn fired_over_a_wall_the_chain_wraps_over_it_and_winds_the_player_over() {
+        // A wall 3 m high 10 m off; the ball fired over it, on a 12 m
+        // chain, comes down behind it, the chain bent over its top. Wound
+        // in, the player's drawn to the wall, up it and over, and catches
+        // the ball.
+        let mut tris = floor();
+        tris.truncate(2);
+        tris.extend(block(Vec3::new(10.0, 0.0, -50.0), Vec3::new(10.5, 3.0, 50.0)));
+        let mut w = yard_of(PlayerSettings { chain_length: 12.0, ..default() }, tris);
+        fire(&mut w, 0.3);
+        play(&mut w, 120, MoveInput::default());
+        let (ball, bends) = (ball_at(&w), w.resource::<Chain>().bends.clone());
+        assert!(ball.x > 10.5 && ball.y < 1.5, "the ball's at {ball}");
+        // (Over each of its top edges: it's half a metre thick.)
+        let over = |b: &Vec3| b.y > 3.0 && b.y < 3.15 && b.x > 9.9 && b.x < 10.6;
+        assert!(!bends.is_empty() && bends.len() <= 2 && bends.iter().all(over), "bent at {bends:?}");
+        click(&mut w, MouseButton::Right, true);
+        for _ in 0..360 {
+            play(&mut w, 1, MoveInput::default());
+            if !w.resource::<Chain>().out() {
+                break;
+            }
+        }
+        let p = w.resource::<Player>().pos;
+        assert!(!w.resource::<Chain>().out() && p.x > 10.5, "not caught: the player's at {p}, the ball at {}", ball_at(&w));
     }
 
     #[test]

@@ -58,7 +58,8 @@
 //!   camera's kept; aiming is hold=Middle@FROM-TO), the ball and chain
 //!   cannon (weapon=chain): ballsize (m across), chainlength (m), retract
 //!   (m/s: how fast right click winds it in), retractway (one: only the
-//!   player's drawn in; both: the ball too), seats
+//!   player's drawn in, to the ball; ball: only the ball, to the player;
+//!   both: the two together), seats
 //!   (nearest: E gets into the nearest free seat; aimed, the default: the
 //!   driver's, or the one the crosshair's on), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
@@ -984,9 +985,10 @@ fn apply_preset(
         player_settings.chain_reel = n;
     }
     match shot.get("retractway") {
-        Some("one") => player_settings.chain_both_ways = false,
-        Some("both") => player_settings.chain_both_ways = true,
-        Some(v) => warn!("retractway={v}: not one or both"),
+        Some("one" | "toball") => player_settings.chain_retract = crate::chain::Retract::ToBall,
+        Some("ball" | "toyou") => player_settings.chain_retract = crate::chain::Retract::ToYou,
+        Some("both") => player_settings.chain_retract = crate::chain::Retract::Both,
+        Some(v) => warn!("retractway={v}: not one, ball or both"),
         None => {}
     }
     if let Some(v) = shot.get("shoulder") {
