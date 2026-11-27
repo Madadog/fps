@@ -52,7 +52,8 @@
 //!   about), gears (manual: Z and X change gear), indicators (1: they
 //!   flash by themselves while turning slowly; off by default), viewsway
 //!   (1: in first person the view sways with the head in a seat; off by
-//!   default), seats
+//!   default), holdlook (1: flying where down turns, the view keeps
+//!   looking the same way, only rolling; off by default), seats
 //!   (nearest: E gets into the nearest free seat; aimed, the default: the
 //!   driver's, or the one the crosshair's on), ahead
 //!   (kind:metres[@right][:extra...],... spawned in front of the player, and
@@ -959,6 +960,9 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("viewsway") {
         player_settings.view_sway = n != 0.0;
+    }
+    if let Some(n) = shot.num("holdlook") {
+        player_settings.hold_look = n != 0.0;
     }
     match shot.get("seats") {
         Some("nearest") => player_settings.seat_pick = vehicles::SeatPick::Nearest,

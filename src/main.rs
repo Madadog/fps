@@ -390,6 +390,12 @@ pub struct PlayerSettings {
     pub braking: f32,
     /// Third person: how far behind the camera follows.
     pub camera_distance: f32,
+    /// Flying (or in noclip) where down turns as the body goes (a world of
+    /// planetoids): the view keeps looking the same way, only rolling about
+    /// its line of sight to stand upright for the pull, so the body flies
+    /// on straight the way it's pointed ([`player::hold_look`]); off, the
+    /// view's carried round with the way up, following the ground below.
+    pub hold_look: bool,
     /// The surfboard: hold Ctrl to ride it.
     pub surfboard: bool,
     /// Surfboard: how high it floats (the gap under the feet, m), and how
@@ -578,6 +584,7 @@ impl Default for PlayerSettings {
             acceleration: 20.0,
             braking: 30.0,
             camera_distance: 3.5,
+            hold_look: false,
             surfboard: false,
             hover_height: 0.45,
             hover_bounce: 1.1,

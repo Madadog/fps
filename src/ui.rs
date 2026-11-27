@@ -2060,6 +2060,18 @@ fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut boo
         ui.add(egui::Slider::new(&mut p.fov, 50.0..=120.0).suffix("°"));
         ui.end_row();
     });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.hold_look);
+        ui.label("Flying where down turns, keep looking the same way");
+    });
+    ui.label(
+        egui::RichText::new(
+            "Over planetoids: on, the view only rolls to stay upright and flying goes straight on where it's \
+             pointed; off, it comes round with the ground below, so flying ahead bends round over it.",
+        )
+        .small()
+        .weak(),
+    );
     ui.add_space(4.0);
     ui.label(egui::RichText::new("Third person").strong());
     egui::Grid::new("third_person").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {

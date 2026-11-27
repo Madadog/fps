@@ -44,8 +44,12 @@
 //! time, so that falling from one surface onto another the view turns
 //! over rather than snapping; how the body goes is reckoned in its frame
 //! as it'd be stood upright where it is ([`upright`]), whichever way it's
-//! seen turned meanwhile. In a level world it's the world's own, and all
-//! of it is as it always was.
+//! seen turned meanwhile. Flying (and in noclip), the view looks the same
+//! way in the frame as it comes round, bending the way it flies after the
+//! ground below; or, if the settings say so, it keeps looking the same way
+//! in the world, only rolling to stand upright ([`hold_look`]), so the body
+//! flies straight on where it's pointed. In a level world it's the world's
+//! own, and all of it is as it always was.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -1074,6 +1078,22 @@ pub fn keep_upright(p: &mut Player, world: &CollisionWorld, dt: f32) {
     p.frame.follow(pull.up, rate * dt);
 }
 
+/// The view held looking the way it did while the body's frame came round
+/// from `was` to where it is now ([`PlayerSettings::hold_look`]): its yaw
+/// and pitch worked out again in the new frame, so the line of sight stays
+/// put and only the roll about it changes (no further up or down than the
+/// mouse can look, though: straight up or down is as near as it gets).
+pub fn hold_look(p: &mut Player, was: Frame) {
+    if p.frame == was {
+        return;
+    }
+    let sight = was.look(p.yaw, p.pitch) * Vec3::NEG_Z;
+    // (The yaw kept as near as it was, not wrapped: it's only ever been
+    // turned, never wrapped, by the mouse.)
+    p.yaw += wrap(p.frame.yaw(sight) - p.yaw);
+    p.pitch = p.frame.rise(sight).clamp(-1.0, 1.0).asin().clamp(-1.55, 1.55);
+}
+
 /// The body's frame stood upright where it is now (by the shortest way
 /// round, so its headings face as they do in it): what the body's going on
 /// foot is reckoned in (what's ground under it and what's a wall, which way
@@ -1092,7 +1112,11 @@ pub fn upright(p: &Player, world: &CollisionWorld) -> Frame {
 /// One frame of movement in the player's current mode.
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
     let MoveInput { dir: input, sprint, up, down, crouch, jump, board, sling: holding } = input;
+    let was = p.frame;
     keep_upright(p, world, dt);
+    if settings.hold_look && matches!(p.mode, MoveMode::Fly | MoveMode::Noclip) && p.seat.is_none() && !p.puppet {
+        hold_look(p, was);
+    }
     p.cylinder = settings.body == BodyShape::Cylinder;
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
@@ -3770,6 +3794,34 @@ mod tests {
             assert!(find_feet(&mut p, &mut world));
             hold(&mut p, &mut world, &settings, MoveInput::default(), 20);
             assert!(p.grounded && off_the_ground(&world, &p).abs() < 0.02, "at {}", p.pos);
+        }
+
+        #[test]
+        fn flying_with_the_look_held_goes_straight_on_where_it_points() {
+            // Flying ahead low over a ball, a little up from level: with the
+            // look held, the line of sight stays as it was and the body goes
+            // straight along it, the view only rolling round to stand upright
+            // over the ground below as it goes; without, the line of sight
+            // bends round after the ground (and the way it flies with it).
+            let mut world = ball(12.0);
+            for (mode, held) in [(MoveMode::Fly, true), (MoveMode::Noclip, true), (MoveMode::Fly, false)] {
+                let settings = PlayerSettings { hold_look: held, ..default() };
+                let mut p = Player { mode, pos: Vec3::new(14.0, 0.0, 0.0), ..default() };
+                p.frame.snap(Vec3::X);
+                (p.yaw, p.pitch) = (0.3, 0.2);
+                let (from, sight) = (p.pos, p.sight().1);
+                hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, 90);
+                let (now, went) = (p.sight().1, (p.pos - from).normalize());
+                let turned = world.pull.up(from).angle_between(world.pull.up(p.pos));
+                assert!(turned > 0.5, "{mode:?}: the way up turned only {turned:.2} rad");
+                if held {
+                    assert!(now.angle_between(sight) < 1e-3 && went.angle_between(sight) < 0.01, "{mode:?}: looks along {now}, went along {went}, not {sight}");
+                    let off = p.up().angle_between(world.pull.up(p.pos));
+                    assert!(off < 0.05, "{mode:?}: the view's up {off:.3} rad off the way up");
+                } else {
+                    assert!(now.angle_between(sight) > 0.4, "{mode:?}: the line of sight didn't bend: {now}");
+                }
+            }
         }
 
         #[test]
