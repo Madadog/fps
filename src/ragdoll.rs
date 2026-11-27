@@ -1000,6 +1000,53 @@ mod tests {
     }
 
     #[test]
+    fn a_creature_on_a_rope_lying_limp_hangs_from_it() {
+        // A walker roped from a point 1.5 m over its middle, laid limp in the
+        // air: its ragdoll hangs from the rope (held by its root) rather
+        // than falling to the floor; up again (lain still a while, hanging
+        // there), it hangs on as it stands, the rope still on it.
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::enemies::{Brain, Species};
+        use crate::physics::{End, Joint, JointSettings};
+        let mut w = ground();
+        w.insert_resource(crate::gravity::Grip::default());
+        w.insert_resource(crate::sfx::Sfx::default());
+        w.insert_resource(crate::physics::PhysicsSettings::default());
+        w.insert_resource(crate::props::PhysicsReadout::default());
+        let mut rng = crate::maze::Rng::new(1);
+        let pos = Vec3::new(0.0, 3.0, 0.0);
+        let who = w.spawn(Creature::bare(Brain::new(Species::Walker, pos, 1.0, &mut rng))).id();
+        let over = pos + Vec3::Y * 1.5;
+        w.run_system_once(move |creatures: Query<&Creature>, mut props: ResMut<Props>| {
+            let body = props.stand_in(who, &creatures.get(who).unwrap().brain);
+            let ground = props.physics.ground;
+            let ends = (End { body, point: pos, normal: Vec3::Y }, End { body: ground, point: over, normal: Vec3::NEG_Y });
+            let handle = props.physics.join(Joint::Rope, ends.0, ends.1, &JointSettings::default()).expect("roped");
+            props.joins.push(crate::props::Join { handle, kind: Joint::Rope, a: who, b: None });
+        })
+        .unwrap();
+        w.get_mut::<Creature>(who).unwrap().brain.limp = true;
+        laid_at(&mut w, pos - Vec3::Y * (HALF + RADIUS), Some(Owner::Creature(who)), |_| {});
+        let (mut lowest, mut got_up) = (f32::INFINITY, false);
+        // (Up after LIMP seconds at the most.)
+        for _ in 0..((LIMP + 1.0) * 60.0) as usize {
+            w.run_system_once(crate::props::simulate).unwrap();
+            w.run_system_once(follow).unwrap();
+            let b = &w.get::<Creature>(who).unwrap().brain;
+            lowest = lowest.min(b.body.pos.y);
+            got_up |= !b.limp;
+        }
+        let b = &w.get::<Creature>(who).unwrap().brain;
+        assert!(lowest > 2.0, "it fell to {lowest}");
+        let props = w.resource::<Props>();
+        assert!(props.joins.len() == 1 && b.tied && b.body.pos.distance(over) < 1.6, "let go of, at {}", b.body.pos);
+        assert!(got_up && !b.limp, "never got up");
+        // (Up, the rope holds it as it did: no copy of it on a root.)
+        let rope = props.physics.world.impulse_joints.get(props.joins[0].handle).expect("still roped");
+        assert!(rope.data.is_enabled() && props.physics.world.impulse_joints.len() == 1);
+    }
+
+    #[test]
     fn a_blast_throws_a_limp_creature_as_hard_as_a_corpse() {
         // A corpse, a living creature and the player lying limp round a
         // blast: the corpse thrown by the blast, the creature and the

@@ -165,6 +165,10 @@ const FLINCHES: usize = 16;
 /// and blows leave it whole. Bombers, centipedes, flies, spitters and
 /// statues always come apart.
 pub const GIBS: (f32, f32) = (0.5, 1.5);
+
+/// Sped up faster than this (m/s²) the way it's going by a joint pulling
+/// it, it's being dragged (see [`Brain::pulled`]).
+const DRAGGED: f32 = 4.0;
 /// Surviving a blow of more than this share of its full health knocks it
 /// down.
 pub const KNOCKED: f32 = 0.75;
@@ -1425,6 +1429,9 @@ pub struct Brain {
     noise: f32,
     /// In the gravity gun's hold: it doesn't move itself, or think.
     pub held: bool,
+    /// Held by a joint ([`crate::props`]): it goes about as it would, but
+    /// doesn't go for a vehicle.
+    pub tied: bool,
     /// Carried in someone's hands (the player's, or a walker's over its
     /// head): it neither thinks nor moves itself. A bomber thrown, flying
     /// until it lands or hits someone, when it goes off.
@@ -1571,6 +1578,7 @@ impl Brain {
             pose: 0.0,
             noise: rand(rng, 2.0, 12.0),
             held: false,
+            tied: false,
             carried: None,
             lobbed: false,
             bombing: None,
@@ -2896,6 +2904,36 @@ impl Brain {
         self.body.pos += by;
     }
 
+    /// Pulled `by` by a joint holding it ([`crate::props`]), and sped up
+    /// `dv` as it was: through nothing, sliding along what it meets; off its
+    /// feet if that's enough (a centipede off what it's crawling on, else
+    /// pulled only along it). Knocked down ([`Brain::knocked`]) yanked hard,
+    /// or dragged along faster than it would go (sped up the way it's going,
+    /// going that fast: not held back, nor swung round on a rope).
+    pub fn pulled(&mut self, world: &mut CollisionWorld, by: Vec3, dv: Vec3, dt: f32) {
+        let going = self.body.vel + dv;
+        let dragged = dv.dot(going.normalize_or_zero()) > DRAGGED * dt && going.length() >= crate::gravity::KNOCK_SPEED;
+        self.knocked |= dv.length() >= crate::gravity::KNOCK_SPEED || dragged;
+        if self.species != Species::Centipede {
+            player::pulled(&mut self.body, world, by, dv, dt);
+            return;
+        }
+        if !self.falling && (dv.dot(self.up) > 1.0 || dv.length() > 6.0) {
+            (self.falling, self.up) = (true, self.body.up());
+        }
+        let by = if self.falling {
+            self.body.vel += dv;
+            by
+        } else {
+            by - self.up * by.dot(self.up)
+        };
+        let h = self.head_point();
+        if world.clear(h, h + by + by.normalize_or_zero() * SEGMENT) {
+            self.body.pos += by;
+        }
+        self.lay_segments();
+    }
+
     /// Off the bottom of the world (or under the ground of a planetoid,
     /// [`CurrentWorld::lost`]): back where it appeared; an ally, by
     /// the player instead (at the middle of where they are), so as not to
@@ -3078,7 +3116,7 @@ impl Brain {
     /// it stands. It gives up on one taken meanwhile, or after a while
     /// getting nowhere, and goes for none for a while after.
     fn go_for_vehicle(&mut self, s: &Senses, cfg: &EnemySettings, quarry: Option<Target>, dt: f32) -> Option<Vec3> {
-        let able = cfg.drive && self.species.drives() && self.bombing.is_none() && self.act == Act::Usual;
+        let able = cfg.drive && self.species.drives() && self.bombing.is_none() && self.act == Act::Usual && !self.tied;
         let pos = self.body.pos;
         let me = s.me.and_then(|w| match w {
             Who::Creature(e) => Some(e),

@@ -21,10 +21,12 @@
 //! The physics tools: shapes (boxes, balls, capsules, cylinders, cones,
 //! ramps, planks, wheels) of whatever size and stuff, and joints. With a
 //! joint picked, right click the first thing, then the second, or the world
-//! (a wall, the floor), to hold them together that way ([`Joint`]): props
-//! and vehicles alike (a crate welded onto a car's roof, a trailer hinged
-//! on behind it, a load hung from the helicopter on a rope); with "Unjoin",
-//! right click a thing to take its joints off.
+//! (a wall, the floor), to hold them together that way ([`Joint`]): props,
+//! vehicles and creatures alike (a crate welded onto a car's roof, a
+//! trailer hinged on behind it, a load hung from the helicopter on a rope,
+//! a walker roped to a post, a sheep towed behind a car: see
+//! [`crate::props`] for how a creature's held); with "Unjoin", right click
+//! a thing to take its joints off.
 //!
 //! The structures: things built of props to knock down or set going
 //! ([`crate::structures`]): towers of blocks, of planks and of bricks, a
@@ -51,7 +53,7 @@ use bevy::prelude::*;
 use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate_along};
 use crate::combat::Weapon;
 use crate::props::{self, Join, PhysicsSet, PropAssets, Props};
-use crate::enemies::{self, Brain, CreatureAssets, CreatureRng, EnemySettings, SEGMENT, Side, Species};
+use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, EnemySettings, SEGMENT, Side, Species, Who, first_hit};
 use crate::physics::{self, End, Joint, JointSettings, Shape, Stuff};
 use rapier3d::prelude::ImpulseJointHandle;
 use crate::pickups::{self, FLOAT, Loot, PickupAssets};
@@ -1149,7 +1151,7 @@ fn spawn(
     mut rng: ResMut<CreatureRng>,
     vehicle_assets: Option<Res<VehicleAssets>>,
     spawned: Query<(Entity, &Spawned)>,
-    bodies: Query<&props::Prop>,
+    (bodies, creatures): (Query<&props::Prop>, Query<(Entity, &Creature)>),
 ) {
     let mut counts = [0; Spawnable::COUNT];
     for (_, s) in &spawned {
@@ -1176,7 +1178,7 @@ fn spawn(
     }
     // The first thing for a joint went, or another tool was picked; the
     // same for a bridge's first end.
-    if settings.first.is_some_and(|(e, ..)| body_of(e, &props, &bodies).is_none() || !matches!(settings.chosen, Spawnable::Joint(_))) {
+    if settings.first.is_some_and(|(e, ..)| pose_of(e, &props, &bodies, &creatures).is_none() || !matches!(settings.chosen, Spawnable::Joint(_))) {
         settings.first = None;
     }
     if settings.chosen != Spawnable::Structure(Structure::Bridge) {
@@ -1207,7 +1209,7 @@ fn spawn(
         return;
     }
     if kind.tool() {
-        settings.note = Some((use_tool(kind, &mut settings, &mut world, &player, &mut props, &bodies), 3.0));
+        settings.note = Some((use_tool(kind, &mut settings, &mut world, &player, &mut props, &bodies, &creatures), 3.0));
         return;
     }
     let (Some(current), Some(prop_assets), Some(creature_assets), Some(pickup_assets)) =
@@ -1431,12 +1433,36 @@ fn span(settings: &mut SpawnSettings, world: &mut CollisionWorld, player: &Playe
     Ok(structures::bridge_under(from + up_from * over, point + up_to * over, up, planks, settings.deck.max(0.2), PLANK.1, settings.stuff))
 }
 
-/// What the crosshair is on: the prop or the vehicle (if it's one), the
-/// point and the way out of the surface there (facing the eye). None if
-/// nothing's in reach.
-fn pointed(world: &mut CollisionWorld, player: &Player, props: &Props) -> Option<(Option<Entity>, Vec3, Vec3)> {
+/// What the crosshair is on: the prop, the vehicle or the creature (if
+/// it's one), the point and the way out of the surface there (facing the
+/// eye). None if nothing's in reach. (A creature's met as a shot meets it,
+/// not one in a vehicle: that's in the way. A centipede's held by its head,
+/// whichever segment's pointed at.)
+fn pointed(world: &mut CollisionWorld, player: &Player, props: &Props, creatures: &Query<(Entity, &Creature)>) -> Option<(Option<Entity>, Vec3, Vec3)> {
     let (eye, dir) = player.sight();
-    let hit = world.ray(eye, eye + dir * REACH)?;
+    let hit = world.ray(eye, eye + dir * REACH);
+    let reach = hit.map_or(REACH, |h| h.t * REACH);
+    let mut boxes = Vec::new();
+    for (e, c) in creatures.iter().filter(|(_, c)| c.brain.alive() && c.brain.vehicle.is_none()) {
+        c.brain.hitboxes(Who::Creature(e), &mut boxes);
+    }
+    if let Some((h, d)) = first_hit(&boxes, (Side::None, Who::Player), eye, dir, reach)
+        && let Who::Creature(e) = h.who
+        && let Ok((_, c)) = creatures.get(e)
+    {
+        let head = c.brain.segments.first().map(|s| s.pos).filter(|_| c.brain.species == Species::Centipede);
+        let (at, middle) = match head {
+            Some(head) => (head + (eye - head).normalize_or(Vec3::Y) * SEGMENT, head),
+            None => {
+                let at = eye + dir * d;
+                let ab = h.b - h.a;
+                let t = if ab.length_squared() > 1e-8 { ((at - h.a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+                (at, h.a + ab * t)
+            }
+        };
+        return Some((Some(e), at, (at - middle).normalize_or(-dir)));
+    }
+    let hit = hit?;
     let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
     let thing = hit.body.and_then(|k| props.entity(k).or_else(|| props.vehicle(k)));
     Some((thing, eye + dir * (REACH * hit.t), normal))
@@ -1447,8 +1473,45 @@ fn body_of(e: Entity, props: &Props, bodies: &Query<&props::Prop>) -> Option<rap
     bodies.get(e).ok().map(|p| p.body).or_else(|| props.vehicle_body(e))
 }
 
-/// A joint tool or "Unjoin" used on what the crosshair's on (a prop or a
-/// vehicle): what to say about it.
+/// Where `e` is and how it's turned, as a joint holds it: a prop's or a
+/// vehicle's body; a living creature as its stand-in would be put
+/// ([`props::creature_pose`]).
+fn pose_of(e: Entity, props: &Props, bodies: &Query<&props::Prop>, creatures: &Query<(Entity, &Creature)>) -> Option<(Vec3, Quat)> {
+    match creatures.get(e) {
+        Ok((_, c)) => c.brain.alive().then(|| props::creature_pose(&c.brain)),
+        Err(_) => body_of(e, props, bodies).and_then(|b| props.physics.pose(b)),
+    }
+}
+
+/// The body a joint holds `e` by: a prop's or a vehicle's own, a living
+/// creature's stand-in (made for it if it hasn't one yet).
+fn hold_by(e: Entity, props: &mut Props, bodies: &Query<&props::Prop>, creatures: &Query<(Entity, &Creature)>) -> Option<rapier3d::prelude::RigidBodyHandle> {
+    match creatures.get(e) {
+        Ok((_, c)) => c.brain.alive().then(|| props.stand_in(e, &c.brain)),
+        Err(_) => body_of(e, props, bodies),
+    }
+}
+
+/// Where on a creature a joint that puts things face to face holds it:
+/// the point given, unless that's inside its body as the world meets it
+/// (a capsule as big as anyone's, a good deal bigger than a pigeon), then
+/// straight out from its middle, level as it stands, to the capsule's side;
+/// so what's put against it isn't put into it, to be pushed out again
+/// and pulled back for ever. (Not a centipede's head, down on what it
+/// crawls on.)
+fn outside(e: Entity, point: Vec3, normal: Vec3, creatures: &Query<(Entity, &Creature)>) -> Vec3 {
+    let Ok((_, c)) = creatures.get(e) else { return point };
+    if c.brain.species == Species::Centipede {
+        return point;
+    }
+    let f = c.brain.body.frame;
+    let flat = f.flat(point - c.brain.body.pos);
+    let out = flat.normalize_or(f.flat(normal).normalize_or(f.0 * Vec3::X));
+    point + out * (RADIUS - flat.length()).max(0.0)
+}
+
+/// A joint tool or "Unjoin" used on what the crosshair's on (a prop, a
+/// vehicle or a creature): what to say about it.
 pub(crate) fn use_tool(
     kind: Spawnable,
     settings: &mut SpawnSettings,
@@ -1456,11 +1519,12 @@ pub(crate) fn use_tool(
     player: &Player,
     props: &mut Props,
     bodies: &Query<&props::Prop>,
+    creatures: &Query<(Entity, &Creature)>,
 ) -> String {
-    let Some((prop, point, normal)) = pointed(world, player, props) else { return "Nothing there".to_string() };
+    let Some((thing, point, normal)) = pointed(world, player, props, creatures) else { return "Nothing there".to_string() };
     let Spawnable::Joint(joint) = kind else {
         // Unjoin.
-        let Some(e) = prop else { return "Right click a thing to unjoin it".to_string() };
+        let Some(e) = thing else { return "Right click a thing to unjoin it".to_string() };
         let held: Vec<_> = props.joins.iter().filter(|j| j.a == e || j.b == Some(e)).map(|j| j.handle).collect();
         for h in &held {
             props.physics.world.remove_impulse_joint(*h);
@@ -1470,28 +1534,30 @@ pub(crate) fn use_tool(
     };
     match settings.first.take() {
         None => {
-            let Some((e, h)) = prop.and_then(|e| body_of(e, props, bodies).map(|h| (e, h))) else {
+            let Some((e, (pos, rot))) = thing.and_then(|e| pose_of(e, props, bodies, creatures).map(|p| (e, p))) else {
                 return format!("{}: right click a thing first, then what to join it to", joint.name());
             };
-            let Some((pos, rot)) = props.physics.pose(h) else { return String::new() };
             settings.first = Some((e, rot.inverse() * (point - pos), rot.inverse() * normal));
             format!("{}: now right click what to join it to (or the world)", joint.name())
         }
         Some((first, at, out)) => {
-            let Some(a) = body_of(first, props, bodies) else { return "It's gone".to_string() };
-            let Some((pos, rot)) = props.physics.pose(a) else { return String::new() };
-            let start = End { body: a, point: pos + rot * at, normal: rot * out };
-            let (b, other) = match prop {
-                Some(e) if e == first => {
-                    settings.first = Some((first, at, out));
-                    return "Pick something else to join it to".to_string();
-                }
-                Some(e) => match body_of(e, props, bodies) {
-                    Some(b) => (b, Some(e)),
-                    None => (props.physics.ground, None),
-                },
+            if thing == Some(first) {
+                settings.first = Some((first, at, out));
+                return "Pick something else to join it to".to_string();
+            }
+            let Some((pos, rot)) = pose_of(first, props, bodies, creatures) else { return "It's gone".to_string() };
+            let Some(a) = hold_by(first, props, bodies, creatures) else { return "It's gone".to_string() };
+            let (from, normal_a) = (pos + rot * at, rot * out);
+            let (b, other) = match thing.and_then(|e| hold_by(e, props, bodies, creatures).map(|b| (b, e))) {
+                Some((b, e)) => (b, Some(e)),
                 None => (props.physics.ground, None),
             };
+            // (Face to face with a creature: against its side, not in it.)
+            let (from, point) = match joint.snaps() {
+                true => (outside(first, from, normal_a, creatures), other.map_or(point, |e| outside(e, point, normal, creatures))),
+                false => (from, point),
+            };
+            let start = End { body: a, point: from, normal: normal_a };
             let end = End { body: b, point, normal };
             match props.physics.join(joint, start, end, &settings.joints) {
                 Some(handle) => {
@@ -1517,7 +1583,7 @@ fn preview(
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
     props: Res<Props>,
-    bodies: Query<&props::Prop>,
+    (bodies, creatures): (Query<&props::Prop>, Query<(Entity, &Creature)>),
 ) {
     let Some(current) = current else { return };
     if !game.playing() {
@@ -1526,15 +1592,15 @@ fn preview(
     let kind = settings.chosen;
     let good = Color::srgb(0.35, 1.0, 0.45);
     if let Some((first, at, _)) = settings.first
-        && let Some((pos, rot)) = body_of(first, &props, &bodies).and_then(|b| props.physics.pose(b))
+        && let Some((pos, rot)) = pose_of(first, &props, &bodies, &creatures)
     {
-        let to = pointed(&mut world, &player, &props).map_or(player.sight().0 + player.sight().1 * 5.0, |p| p.1);
+        let to = pointed(&mut world, &player, &props, &creatures).map_or(player.sight().0 + player.sight().1 * 5.0, |p| p.1);
         gizmos.line(pos + rot * at, to, Color::srgb(1.0, 0.85, 0.3));
         gizmos.sphere(Isometry3d::from_translation(pos + rot * at), 0.06, Color::srgb(1.0, 0.85, 0.3));
     }
     // A bridge's first end, to the crosshair.
     if let Some(from) = settings.from {
-        let to = pointed(&mut world, &player, &props).map_or(player.sight().0 + player.sight().1 * 5.0, |p| p.1);
+        let to = pointed(&mut world, &player, &props, &creatures).map_or(player.sight().0 + player.sight().1 * 5.0, |p| p.1);
         gizmos.line(from, to, Color::srgb(1.0, 0.85, 0.3));
         gizmos.sphere(Isometry3d::from_translation(from), 0.08, Color::srgb(1.0, 0.85, 0.3));
     }

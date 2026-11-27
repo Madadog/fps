@@ -1863,6 +1863,23 @@ pub fn carry(p: &mut Player, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
     (p.grounded, p.ground_body, p.coast, p.dash, p.stuck_time) = (false, None, false, 0.0, 0.0);
 }
 
+/// Pulled `by` by a joint holding it ([`crate::props`]: its step, after the
+/// body's own), and sped up `dv` as it was pulled: moved through nothing,
+/// sliding along what it meets, and off its feet if that's enough (as
+/// [`Player::launch`] has it). What it met on the way isn't kept: the next
+/// step finds what it's against.
+pub fn pulled(p: &mut Player, world: &mut CollisionWorld, by: Vec3, dv: Vec3, dt: f32) {
+    if by.length_squared() > 1e-10 && dt > 0.0 {
+        let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
+        let (contacts, touches) = (p.contacts.len(), p.touches.len());
+        let mut v = by / dt;
+        move_body(world, p, &mut v, dt, half, Vec3::ZERO);
+        p.contacts.truncate(contacts);
+        p.touches.truncate(touches);
+    }
+    p.launch(dv);
+}
+
 /// A cylinder's flat bottom catches on the edge of a kerb or a crate that a
 /// capsule's round one rides over: walked into one (of the contacts from
 /// `first` on) no higher than [`STEP_UP`], with ground to stand on on top

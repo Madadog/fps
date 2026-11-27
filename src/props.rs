@@ -10,8 +10,24 @@
 //! them. The
 //! gravity gun ([`crate::gravity`]) carries them about and freezes them in
 //! place (they go pale, like ice). Joints made with the spawn menu's tool
-//! hold them to each other, to the vehicles or to the world (or vehicles to
-//! each other); ropes and springs show.
+//! hold them to each other, to the vehicles, the creatures or the world (or
+//! vehicles and creatures to each other, or to the world); ropes and
+//! springs show.
+//!
+//! A creature moves itself, not the simulation, so a joint holds a body
+//! standing in for it ([`Physics::add_stand_in`]: as heavy as it is, meeting
+//! nothing, not turning): each step, that's put where the creature was
+//! after the last and set going as the creature has moved itself since;
+//! whatever the joints do to it in the step (holding it back, pulling it
+//! along, pulling what's joined to it along instead) is then done to the
+//! creature ([`crate::enemies::Brain::pulled`]): a creature roped to a post
+//! walks no further than the rope, one roped to a car is dragged off behind
+//! it (yanked hard, or dragged faster than it would go, it's knocked down,
+//! and lies as a ragdoll, its joints holding the ragdoll's root while it
+//! lies), one welded to the world stays where it is, and a crate welded to
+//! one goes where it goes. A joined creature doesn't get into a vehicle;
+//! put somewhere else entirely (fallen off the world and back), its joints
+//! come off.
 //!
 //! How Rapier simulates is the menu's Physics page's ([`PhysicsSettings`]),
 //! put to the simulation as soon as it changes; and how it's going is kept
@@ -92,13 +108,33 @@ impl PropAssets {
 }
 
 /// A joint made with the spawn menu's tool: what it is, and what it holds,
-/// props or vehicles (the second may be the world).
+/// props, vehicles or creatures (the second may be the world).
 pub struct Join {
     pub handle: ImpulseJointHandle,
     pub kind: Joint,
     pub a: Entity,
     pub b: Option<Entity>,
 }
+
+/// A creature held by joints, as the simulation has it: a body standing in
+/// for it ([`Physics::add_stand_in`]), and where the creature was after the
+/// last step (put back there for each step, going as the creature has
+/// moved itself since: [`tether`]); how fast it was set going for this
+/// one, if it was (none: it's being carried, by a vehicle it's in or by
+/// its ragdoll); lying limp, its ragdoll's root, and where the stand-in is
+/// seen from it (it's kept there: its joints hold the root meanwhile,
+/// [`Props::swapped`]).
+struct StandIn {
+    body: RigidBodyHandle,
+    last: Vec3,
+    given: Option<Vec3>,
+    limp: Option<(RigidBodyHandle, rapier3d::prelude::Pose)>,
+}
+
+/// Further than this (m) from where it was after the last step, a creature
+/// has been put somewhere else entirely (fallen off the world and back):
+/// its joints come off.
+const JUMP: f32 = 10.0;
 
 /// The simulation, kept between frames, and what's in it.
 #[derive(Resource, Default)]
@@ -124,6 +160,11 @@ pub struct Props {
     characters: HashMap<Option<Entity>, (RigidBodyHandle, f32, bool)>,
     vehicles: HashMap<Entity, RigidBodyHandle>,
     pub joins: Vec<Join>,
+    /// The creatures held by joints; and the joints holding those lying
+    /// limp, each copied to hold its ragdoll's root instead meanwhile (see
+    /// [`Physics::swap_joint`]): the copy, and the bodies it holds.
+    stand_ins: HashMap<Entity, StandIn>,
+    swapped: HashMap<ImpulseJointHandle, (ImpulseJointHandle, [RigidBodyHandle; 2])>,
     /// Each prop's speed last frame, to hear knocks by.
     speeds: HashMap<RigidBodyHandle, Vec3>,
     meshes: HashMap<([u32; 4], Stuff), Handle<Mesh>>,
@@ -208,6 +249,20 @@ impl Props {
     /// The vehicle `entity`'s body in the simulation, if it's in it.
     pub fn vehicle_body(&self, entity: Entity) -> Option<RigidBodyHandle> {
         self.vehicles.get(&entity).copied()
+    }
+
+    /// The body standing in for the creature `entity` in the simulation,
+    /// made for it if it hasn't one (to be joined: one that's no joint on
+    /// it by the next step goes again), where its body is, upright in its
+    /// frame, as heavy as it is.
+    pub fn stand_in(&mut self, entity: Entity, brain: &crate::enemies::Brain) -> RigidBodyHandle {
+        let physics = &mut self.physics;
+        let s = self.stand_ins.entry(entity).or_insert_with(|| {
+            let (pos, rot) = creature_pose(brain);
+            let body = physics.add_stand_in(pos, rot, crate::gravity::weight(brain.species));
+            StandIn { body, last: pos, given: None, limp: None }
+        });
+        s.body
     }
 
     /// Which of [`CollisionWorld::boxes`] the prop `entity` is.
@@ -469,7 +524,7 @@ pub fn spawn_crate(commands: &mut Commands, assets: &PropAssets, meshes: &mut As
 /// vehicles in it (making, dropping and switching off what's needed).
 /// While it's paused (`still`), the characters are put straight there: the
 /// next step mustn't sweep them all the way from where they were.
-fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creature)>, rides: &mut Query<(Entity, &mut Ride)>, still: bool) {
+fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &mut Creature)>, rides: &mut Query<(Entity, &mut Ride)>, still: bool) {
     let Props { physics, characters, vehicles, .. } = props;
     let mut seen: Vec<Option<Entity>> = Vec::new();
     let mut put = |who: Option<Entity>, body: &Player, solid: bool| {
@@ -536,6 +591,151 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &Creatu
     });
 }
 
+/// Where a creature's stand-in is put: where its body is, upright in its
+/// frame (not turned the way it faces: that's its own, as it is for its
+/// capsule in the simulation, so what's joined to it isn't swung about as
+/// it looks round).
+pub fn creature_pose(brain: &crate::enemies::Brain) -> (Vec3, Quat) {
+    (brain.body.pos, brain.body.frame.0)
+}
+
+/// The stand-ins of creatures no joint holds any more (taken off, or what
+/// held them gone), or that are gone or dead themselves, or have been put
+/// somewhere else entirely ([`JUMP`]), taken out, with whatever joints
+/// they had; the rest's creatures marked as held ([`crate::enemies::Brain::tied`]).
+fn untether(state: &mut Props, creatures: &mut Query<(Entity, &mut Creature)>) {
+    let Props { physics, joins, stand_ins, .. } = state;
+    let joints = &physics.world.impulse_joints;
+    let joined: Vec<Entity> = joins.iter().filter(|j| joints.get(j.handle).is_some()).flat_map(|j| [Some(j.a), j.b]).flatten().collect();
+    stand_ins.retain(|e, s| {
+        let here = creatures.get(*e).is_ok_and(|(_, c)| c.brain.alive() && c.brain.body.pos.distance(s.last) < JUMP);
+        let keep = here && joined.contains(e);
+        if !keep {
+            physics.remove(s.body);
+        }
+        keep
+    });
+    for (e, mut c) in creatures.iter_mut() {
+        let tied = stand_ins.contains_key(&e);
+        if c.brain.tied != tied {
+            c.brain.tied = tied;
+        }
+    }
+}
+
+/// Each creature held by joints, before the step: its stand-in put where it
+/// was after the last one, going as it's moved itself since (`dt` ago), so
+/// the joints take that for its own move, and hold it back or let it go on
+/// (pulling what's joined to it along) as they would anything else; it's
+/// moved as they have it after the step ([`pull_back`]). Lying limp, its
+/// joints hold its ragdoll's root instead, as they'd hold a prop (see
+/// [`swap`]), its stand-in kept where it is on the root; up again, they
+/// hold the stand-in again. In a vehicle, the vehicle takes it where it
+/// goes, joints or no joints. (Not `stepping`, it's only put where it is.)
+fn tether(state: &mut Props, creatures: &Query<(Entity, &mut Creature)>, ragdolls: Option<&crate::ragdoll::Ragdolls>, dt: f32, stepping: bool) {
+    let Props { physics, stand_ins, .. } = state;
+    for (e, s) in stand_ins.iter_mut() {
+        let Ok((_, c)) = creatures.get(*e) else { continue };
+        let b = &c.brain;
+        let (pos, rot) = creature_pose(b);
+        s.given = None;
+        let root = ragdolls.filter(|_| b.limp).and_then(|r| r.root_of(crate::ragdoll::Owner::Creature(*e)));
+        // (Its ragdoll's root no longer the one it lay on: up, or laid
+        // down again.)
+        if s.limp.is_some_and(|(was, _)| Some(was) != root) {
+            s.limp = None;
+            s.last = pos;
+        }
+        if let Some(root) = root {
+            if s.limp.is_none()
+                && let (Some(r), Some(b)) = (physics.world.bodies.get(root), physics.world.bodies.get(s.body))
+            {
+                s.limp = Some((root, r.position().inv_mul(b.position())));
+            }
+            on_root(physics, s);
+            s.last = pos;
+            continue;
+        }
+        if !stepping {
+            physics.set_motion(s.body, pos, rot, Vec3::ZERO, Vec3::ZERO);
+            s.last = pos;
+            continue;
+        }
+        let vel = (pos - s.last) / dt.max(1e-4);
+        physics.set_motion(s.body, s.last, rot, vel, Vec3::ZERO);
+        if b.vehicle.is_none() {
+            s.given = Some(vel);
+        }
+    }
+    swap(state);
+}
+
+/// A stand-in whose creature lies limp put where it lay on its ragdoll's
+/// root (so its joints, which hold the root meanwhile, are drawn from
+/// there).
+fn on_root(physics: &mut Physics, s: &StandIn) {
+    let Some((root, seen)) = s.limp else { return };
+    let Some(at) = physics.world.bodies.get(root).map(|r| *r.position() * seen) else { return };
+    physics.set_motion(s.body, at.translation, at.rotation, Vec3::ZERO, Vec3::ZERO);
+}
+
+/// The joints holding creatures lying limp, each copied to hold the
+/// ragdoll's root (as it would a prop) instead of the stand-in, the joint
+/// itself holding nothing meanwhile (see [`Physics::swap_joint`]); those
+/// whose creatures are up again (the root gone, and the copy with it), or
+/// that hold a different root now, or that have gone themselves (taken
+/// off, or with what they held), back as they were. (So they keep their
+/// handles, for "Unjoin" and Z to find; and a stand-in held to the root
+/// by a joint of its own would be one more joint for the pull to go
+/// through: see [`Physics::swap_joint`].)
+fn swap(state: &mut Props) {
+    let Props { physics, stand_ins, joins, swapped, .. } = state;
+    let laid: HashMap<RigidBodyHandle, (RigidBodyHandle, rapier3d::prelude::Pose)> = stand_ins.values().filter_map(|s| s.limp.map(|l| (s.body, l))).collect();
+    let joints = &physics.world.impulse_joints;
+    let wanted = |h: ImpulseJointHandle| -> Option<[RigidBodyHandle; 2]> {
+        let j = joints.get(h)?;
+        let swapped = |b: RigidBodyHandle| laid.get(&b).map_or(b, |l| l.0);
+        (laid.contains_key(&j.body1()) || laid.contains_key(&j.body2())).then(|| [swapped(j.body1()), swapped(j.body2())])
+    };
+    let wants: HashMap<ImpulseJointHandle, [RigidBodyHandle; 2]> = joins.iter().filter_map(|j| wanted(j.handle).map(|w| (j.handle, w))).collect();
+    let stale: Vec<ImpulseJointHandle> = swapped
+        .iter()
+        .filter(|(h, (copy, holds))| wants.get(*h) != Some(holds) || physics.world.impulse_joints.get(*copy).is_none())
+        .map(|(h, _)| *h)
+        .collect();
+    for h in stale {
+        if let Some((copy, _)) = swapped.remove(&h) {
+            physics.unswap_joint(h, copy);
+        }
+    }
+    for (h, holds) in wants {
+        if !swapped.contains_key(&h)
+            && let Some(copy) = physics.swap_joint(h, |b| laid.get(&b).copied())
+        {
+            swapped.insert(h, (copy, holds));
+        }
+    }
+}
+
+/// Each creature held by joints, after the step: moved (through nothing)
+/// as far as its stand-in was moved from where the creature had gone, and
+/// sped up as it was ([`crate::enemies::Brain::pulled`]); and where it is
+/// now kept, for the next.
+fn pull_back(state: &mut Props, creatures: &mut Query<(Entity, &mut Creature)>, world: &mut CollisionWorld, dt: f32) {
+    let Props { physics, stand_ins, .. } = state;
+    for (e, s) in stand_ins.iter_mut() {
+        let Ok((_, mut c)) = creatures.get_mut(*e) else { continue };
+        if let (Some(given), Some(body)) = (s.given.take(), physics.world.bodies.get(s.body)) {
+            let (by, dv) = (body.translation() - c.brain.body.pos, body.linvel() - given);
+            if by.length_squared() > 1e-8 || dv.length_squared() > 1e-6 {
+                c.brain.pulled(world, by, dv, dt);
+            }
+        }
+        on_root(physics, s);
+        s.last = c.brain.body.pos;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate(
     mut commands: Commands,
@@ -543,7 +743,7 @@ pub(crate) fn simulate(
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
     player: Res<Player>,
-    creatures: Query<(Entity, &Creature)>,
+    (mut creatures, ragdolls): (Query<(Entity, &mut Creature)>, Option<Res<crate::ragdoll::Ragdolls>>),
     mut rides: Query<(Entity, &mut Ride)>,
     mut world: ResMut<CollisionWorld>,
     mut state: ResMut<Props>,
@@ -606,6 +806,9 @@ pub(crate) fn simulate(
             state.physics.wake_near(at, 3.0);
         }
     }
+    // (And creatures no joint holds any more, out; or gone, and the joints
+    // that held them.)
+    untether(state, &mut creatures);
     let joints = &state.physics.world.impulse_joints;
     state.joins.retain(|j| joints.get(j.handle).is_some());
     // The Physics page's settings, as soon as they change (the menu's open
@@ -629,6 +832,8 @@ pub(crate) fn simulate(
     // and what's spawned meanwhile joins the boxes).
     let still = !game.simulating();
     movers(state, &player, &creatures, &mut rides, still);
+    let stepping = state.surfaces.is_none() && !still;
+    tether(state, &creatures, ragdolls.as_deref(), dt, stepping);
     // Touches and knocks name last frame's boxes.
     let order = std::mem::take(&mut state.order);
     let body = |k: u32| order.get(k as usize).and_then(|e| props.get(*e).ok()).map(|(_, p, ..)| p.body);
@@ -673,7 +878,7 @@ pub(crate) fn simulate(
     for k in std::mem::take(&mut world.unsimulated) {
         state.physics.break_pane(k);
     }
-    if state.surfaces.is_none() && !still {
+    if stepping {
         // What's built to stand put to sleep, its surfaces in.
         state.physics.settle();
         // The vehicles' wheels and engines push them before each step.
@@ -736,6 +941,9 @@ pub(crate) fn simulate(
         world.boxes_mut().push(solid);
         state.order.push(id);
     }
+    // The creatures held by joints, where they've had them go (against the
+    // props where they are now).
+    pull_back(state, &mut creatures, &mut world, dt);
 }
 
 /// The blows the props took: with breaking on, they wear down those that
@@ -1182,6 +1390,159 @@ mod tests {
         for stuff in [Stuff::Stone, Stuff::Steel, Stuff::Rubber] {
             assert!(Prop::toughness(Shape::Ball(0.5), stuff).is_infinite());
         }
+    }
+
+    /// A yard with a floor, a walker standing on it at the middle facing
+    /// along x, props of `things` (1 m cubes, where and of what), and the
+    /// player 4 m off along -z: the walker and the props.
+    fn by_a_walker(things: &[(Vec3, Stuff)]) -> (World, Entity, Vec<Entity>) {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, _) = yard(&[]);
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let tris = [[at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)], [at(-50.0, -50.0), at(-50.0, 50.0), at(50.0, 50.0)]];
+        w.insert_resource(CollisionWorld::new(tris.to_vec(), 2.0));
+        w.resource_mut::<Props>().physics.set_world(&tris);
+        w.insert_resource(crate::spawn::SpawnSettings::default());
+        let things = things.to_vec();
+        let made = w
+            .run_system_once(move |mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                things.iter().map(|(pos, stuff)| spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::ONE), *stuff, *pos, Quat::IDENTITY)).collect::<Vec<_>>()
+            })
+            .unwrap();
+        let mut rng = crate::maze::Rng::new(3);
+        let mut brain = crate::enemies::Brain::new(crate::enemies::Species::Walker, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        brain.body.yaw = crate::procedural::pull::Frame::LEVEL.yaw(Vec3::X);
+        let walker = w.spawn(Creature::bare(brain)).id();
+        let mut player = w.resource_mut::<Player>();
+        (player.pos, player.mode) = (Vec3::new(0.0, HALF + RADIUS, -4.0), MoveMode::Walk);
+        w.run_system_once(simulate).unwrap();
+        (w, walker, made)
+    }
+
+    /// `frames` frames of the walker walking (forwards, as it faces, at
+    /// `ahead` of its pace: none, it stands), each followed by the props'
+    /// step.
+    fn walk(w: &mut World, e: Entity, ahead: f32, frames: usize) {
+        use bevy::ecs::system::RunSystemOnce;
+        for _ in 0..frames {
+            let settings = w.resource::<crate::PlayerSettings>().clone();
+            w.resource_scope(|w, mut world: Mut<CollisionWorld>| {
+                let mut c = w.get_mut::<Creature>(e).unwrap();
+                let input = crate::player::MoveInput { dir: Vec2::Y * ahead, ..default() };
+                crate::player::step(&mut c.brain.body, &mut world, &settings, input, 0.016);
+            });
+            w.run_system_once(simulate).unwrap();
+        }
+    }
+
+    /// Right clicked with `tool` on what's at `at` (the player looking
+    /// there): what it says.
+    fn click(w: &mut World, tool: crate::spawn::Spawnable, at: Vec3) -> String {
+        use bevy::ecs::system::RunSystemOnce;
+        {
+            let mut p = w.resource_mut::<Player>();
+            let d = (at - p.eye()).normalize();
+            (p.yaw, p.pitch) = (crate::procedural::pull::Frame::LEVEL.yaw(d), d.y.asin());
+        }
+        let used = move |mut s: ResMut<crate::spawn::SpawnSettings>,
+                         mut world: ResMut<CollisionWorld>,
+                         p: Res<Player>,
+                         mut props: ResMut<Props>,
+                         bodies: Query<&Prop>,
+                         creatures: Query<(Entity, &Creature)>| {
+            crate::spawn::use_tool(tool, &mut s, &mut world, &p, &mut props, &bodies, &creatures)
+        };
+        w.run_system_once(used).unwrap()
+    }
+
+    fn walker_at(w: &World, e: Entity) -> Vec3 {
+        w.get::<Creature>(e).unwrap().brain.body.pos
+    }
+
+    #[test]
+    fn a_creature_roped_to_the_world_walks_no_further_than_the_rope() {
+        // A walker roped by its side to the floor 2 m off: walking on, it
+        // goes round as far as the rope lets it and no further, on its feet;
+        // unjoined, it walks off.
+        use crate::spawn::Spawnable;
+        let (mut w, e, _) = by_a_walker(&[]);
+        let rope = Spawnable::Joint(Joint::Rope);
+        assert_eq!(click(&mut w, rope, Vec3::new(0.0, 0.9, -0.45)), "Rope: now right click what to join it to (or the world)");
+        assert_eq!(click(&mut w, rope, Vec3::new(0.0, 0.0, -2.0)), "Rope made");
+        let joins = &w.resource::<Props>().joins;
+        assert!(joins.len() == 1 && joins[0].a == e && joins[0].b.is_none());
+        let handle = joins[0].handle;
+        let (a, b) = w.resource::<Props>().physics.joint_ends(handle).expect("tied");
+        let length = a.distance(b);
+        walk(&mut w, e, 1.0, 180);
+        let (a, b) = w.resource::<Props>().physics.joint_ends(handle).expect("still tied");
+        let pos = walker_at(&w, e);
+        assert!(a.distance(b) < length + 0.05, "the rope's {length} m, its ends {} m apart", a.distance(b));
+        assert!(pos.x < 1.7 && pos.x > 0.5, "roped, it walked to {pos}");
+        assert!((pos.y - (HALF + RADIUS)).abs() < 0.05 && w.get::<Creature>(e).unwrap().brain.body.grounded, "off its feet at {pos}");
+        assert!(w.get::<Creature>(e).unwrap().brain.tied);
+        assert_eq!(click(&mut w, Spawnable::Unjoin, pos), "1 joint taken off");
+        walk(&mut w, e, 1.0, 120);
+        assert!(walker_at(&w, e).x > pos.x + 3.0, "let go, it only went from {pos} to {}", walker_at(&w, e));
+        // (Its stand-in gone with the joint.)
+        assert!(w.resource::<Props>().stand_ins.is_empty() && !w.get::<Creature>(e).unwrap().brain.tied);
+    }
+
+    #[test]
+    fn a_crate_welded_to_a_creature_goes_where_it_goes() {
+        // A crate beside a walker, welded to it: the walker walks off with
+        // it, the crate kept beside it as it was, square as it was.
+        use crate::spawn::Spawnable;
+        let (mut w, e, made) = by_a_walker(&[(Vec3::new(-1.2, 0.5, 0.0), Stuff::Crate)]);
+        let weld = Spawnable::Joint(Joint::Weld);
+        assert_eq!(click(&mut w, weld, Vec3::new(-1.2, 0.5, -0.5)), "Weld: now right click what to join it to (or the world)");
+        assert_eq!(click(&mut w, weld, Vec3::new(0.0, 0.9, -0.45)), "Weld made");
+        let held = |w: &World| w.get::<Transform>(made[0]).unwrap().translation - walker_at(w, e);
+        let was = held(&w);
+        walk(&mut w, e, 1.0, 120);
+        assert!(walker_at(&w, e).x > 3.0, "it only got to {}", walker_at(&w, e));
+        assert!(held(&w).distance(was) < 0.15, "the crate went from {was} to {} of it", held(&w));
+        assert!(w.get::<Transform>(made[0]).unwrap().rotation.angle_between(Quat::IDENTITY) < 0.1);
+    }
+
+    #[test]
+    fn a_creature_roped_to_something_heavy_going_off_is_yanked_after_it() {
+        // A block of steel roped to a walker standing still, then set going
+        // away from it (as a car drives off): the walker's yanked after it,
+        // knocked down, and dragged along.
+        use crate::spawn::Spawnable;
+        let (mut w, e, made) = by_a_walker(&[(Vec3::new(2.5, 0.5, 0.0), Stuff::Steel)]);
+        let rope = Spawnable::Joint(Joint::Rope);
+        click(&mut w, rope, Vec3::new(0.1, 0.9, -0.45));
+        assert_eq!(click(&mut w, rope, Vec3::new(2.5, 0.5, -0.5)), "Rope made");
+        let body = w.get::<Prop>(made[0]).unwrap().body;
+        for _ in 0..30 {
+            w.resource_mut::<Props>().set_going(body, Vec3::X * 8.0);
+            walk(&mut w, e, 0.0, 1);
+        }
+        let brain = &w.get::<Creature>(e).unwrap().brain;
+        assert!(brain.knocked, "not knocked down");
+        assert!(brain.body.pos.x > 2.5, "dragged only to {}", brain.body.pos);
+        // Set going gently instead (as a car does, nought to 10 m/s in a
+        // second and a half): no yank, but once it's dragged along faster
+        // than it would go itself, it's knocked down all the same; not
+        // before.
+        let (mut w, e, made) = by_a_walker(&[(Vec3::new(2.5, 0.5, 0.0), Stuff::Steel)]);
+        click(&mut w, rope, Vec3::new(0.1, 0.9, -0.45));
+        assert_eq!(click(&mut w, rope, Vec3::new(2.5, 0.5, -0.5)), "Rope made");
+        let body = w.get::<Prop>(made[0]).unwrap().body;
+        let mut knocked_at = None;
+        for k in 0..120 {
+            let speed = (k as f32 / 90.0).min(1.0) * 10.0;
+            w.resource_mut::<Props>().set_going(body, Vec3::X * speed);
+            walk(&mut w, e, 0.0, 1);
+            let b = &w.get::<Creature>(e).unwrap().brain;
+            if b.knocked && knocked_at.is_none() {
+                knocked_at = Some((speed, b.body.vel.length()));
+            }
+        }
+        let (speed, going) = knocked_at.expect("never knocked down");
+        assert!(speed > 5.0 && going >= crate::gravity::KNOCK_SPEED, "knocked down dragged at {going} m/s (the block at {speed})");
     }
 
     #[test]

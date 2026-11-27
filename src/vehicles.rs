@@ -13192,8 +13192,13 @@ mod tests {
                 let d = (at - p.eye()).normalize();
                 (p.yaw, p.pitch) = (Frame::LEVEL.yaw(d), d.y.asin());
             }
-            let used = move |mut s: ResMut<SpawnSettings>, mut world: ResMut<CollisionWorld>, p: Res<Player>, mut props: ResMut<Props>, bodies: Query<&crate::props::Prop>| {
-                crate::spawn::use_tool(tool, &mut s, &mut world, &p, &mut props, &bodies)
+            let used = move |mut s: ResMut<SpawnSettings>,
+                             mut world: ResMut<CollisionWorld>,
+                             p: Res<Player>,
+                             mut props: ResMut<Props>,
+                             bodies: Query<&crate::props::Prop>,
+                             creatures: Query<(Entity, &crate::enemies::Creature)>| {
+                crate::spawn::use_tool(tool, &mut s, &mut world, &p, &mut props, &bodies, &creatures)
             };
             w.run_system_once(used).unwrap()
         };

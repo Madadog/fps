@@ -19,8 +19,10 @@
 //! wheels ([`crate::vehicles`] pushes them about before each step, with
 //! [`Physics::step_with`]): they meet the world, the props and each other,
 //! but not the characters, which they run down. Joints ([`Joint`]) hold props
-//! to each other or to the world. A prop can be frozen where it is: fixed,
-//! like part of the world, until let go.
+//! to each other or to the world, and vehicles likewise; a creature, by a
+//! stand-in of its own that meets nothing ([`Physics::add_stand_in`]). A
+//! prop can be frozen where it is: fixed, like part of the world, until let
+//! go.
 //!
 //! How Rapier does it is the menu's Physics page ([`PhysicsSettings`]): its
 //! solver for everything, sleeping, sweeping and slowing down for the props;
@@ -985,6 +987,62 @@ impl Physics {
         body
     }
 
+    /// A character's stand-in, for joints to hold ([`crate::props`] moves it
+    /// as the character moves itself, and the character as the joints move
+    /// it): a body with nothing to meet anything with, `mass` heavy, that
+    /// neither falls nor turns of itself (the character's own moves see to
+    /// that); at `pos`, turned `rot`.
+    pub fn add_stand_in(&mut self, pos: Vec3, rot: Quat, mass: f32) -> RigidBodyHandle {
+        let body = RigidBodyBuilder::dynamic()
+            .pose(Pose::from_parts(pos, rot))
+            .gravity_scale(0.0)
+            .can_sleep(false)
+            .lock_rotations()
+            .additional_mass_properties(MassProperties::new(Vec3::ZERO, mass, Vec3::splat(mass * 0.1)));
+        self.world.insert_body(body)
+    }
+
+    /// A copy of `joint` with each of its two bodies that `swap` names
+    /// swapped for the one it gives, along with where the body swapped out
+    /// sits as that one sees it (so the copy's end is where the joint's
+    /// was): a creature's stand-in swapped for its ragdoll's root while it
+    /// lies limp. The joint itself holds nothing meanwhile (till
+    /// [`Physics::unswap_joint`]). The copy (none: there's nothing to swap,
+    /// or the joint's gone).
+    ///
+    /// (Not the stand-in held to the root by a joint of its own: a joint
+    /// between the stand-in and something heavy going off, a car say, all
+    /// but lets go of it, Rapier solving joints a little at a time and the
+    /// stand-in, light or heavy, being one more to go through. Nor is a
+    /// multibody's joint to the root, solved all at once, any better.)
+    pub fn swap_joint(&mut self, joint: ImpulseJointHandle, swap: impl Fn(RigidBodyHandle) -> Option<(RigidBodyHandle, Pose)>) -> Option<ImpulseJointHandle> {
+        let j = self.world.impulse_joints.get(joint)?;
+        let (s1, s2) = (swap(j.body1()), swap(j.body2()));
+        let (a, b) = (s1.map_or(j.body1(), |s| s.0), s2.map_or(j.body2(), |s| s.0));
+        if (s1.is_none() && s2.is_none()) || a == b {
+            return None;
+        }
+        let mut data = j.data;
+        if let Some((_, seen)) = s1 {
+            data.local_frame1 = seen * data.local_frame1;
+        }
+        if let Some((_, seen)) = s2 {
+            data.local_frame2 = seen * data.local_frame2;
+        }
+        data.set_enabled(true);
+        self.world.impulse_joints.get_mut(joint, false)?.data.set_enabled(false);
+        Some(self.world.impulse_joints.insert(a, b, data, true))
+    }
+
+    /// `joint` holding what it held again, its `copy` gone (see
+    /// [`Physics::swap_joint`]).
+    pub fn unswap_joint(&mut self, joint: ImpulseJointHandle, copy: ImpulseJointHandle) {
+        self.world.impulse_joints.remove(copy, true);
+        if let Some(j) = self.world.impulse_joints.get_mut(joint, true) {
+            j.data.set_enabled(true);
+        }
+    }
+
     /// A vehicle: solid as `boxes` (middle, half size, turn, in its own frame),
     /// and the helicopter's rotor too, a thin disc (its middle, how far it
     /// reaches); `mass` heavy, its weight centred on `com`, as hard to turn
@@ -1361,9 +1419,11 @@ impl Physics {
         let nb = b.normal.normalize_or(Vec3::Y);
         if kind.snaps() && wake {
             // Face to face: the first turned so its surface faces back along
-            // the second's normal, then moved so the points meet.
+            // the second's normal, then moved so the points meet. (Only
+            // moved, if it can't turn: a creature's stand-in.)
             let body = self.world.bodies.get_mut(a.body)?;
-            let turn = Quat::from_rotation_arc(a.normal.normalize_or(Vec3::Y), -nb);
+            let turns = !body.is_rotation_locked().iter().all(|l| *l);
+            let turn = if turns { Quat::from_rotation_arc(a.normal.normalize_or(Vec3::Y), -nb) } else { Quat::IDENTITY };
             let (pos, rot) = (body.translation(), *body.rotation());
             let new_rot = (turn * rot).normalize();
             let moved = b.point - turn * (a.point - pos);
@@ -2580,6 +2640,42 @@ pub(crate) mod tests {
         physics.freeze(frozen, false);
         run(&mut physics, 3.0);
         assert!((at(&physics, frozen).y - 0.5).abs() < 0.03 && at(&physics, on_it).y < 1.5, "let go, at {} and {}", at(&physics, frozen), at(&physics, on_it));
+    }
+
+    #[test]
+    fn a_joint_swapped_onto_another_body_holds_that_one_instead() {
+        // A stand-in roped to a heavy block, the rope swapped onto a box
+        // lying on the floor (as onto a ragdoll's root, its creature lying
+        // limp): the block set going drags the box after it, the rope no
+        // longer than it was, the stand-in left where it was; swapped back,
+        // the rope holds the stand-in again.
+        let mut physics = world(floor(20, 2.0, 0.0));
+        let settings = JointSettings::default();
+        let block = physics.add(Shape::Box(Vec3::ONE), Stuff::Steel, Vec3::new(3.0, 0.5, 0.0), Quat::IDENTITY);
+        let root = physics.add_limb(Vec3::new(0.0, 0.3, 0.0), Quat::IDENTITY, Vec3::new(0.3, 0.2, 0.2), 20.0, Vec3::ZERO);
+        let stand_in = physics.add_stand_in(Vec3::new(0.0, 0.5, 0.0), Quat::IDENTITY, 80.0);
+        run(&mut physics, 0.3);
+        let rope = physics
+            .join(Joint::Rope, End { body: stand_in, point: Vec3::new(0.0, 0.5, 0.0), normal: Vec3::X }, End { body: block, point: Vec3::new(2.5, 0.5, 0.0), normal: Vec3::NEG_X }, &settings)
+            .expect("roped");
+        let seen = physics.world.bodies[root].position().inv_mul(physics.world.bodies[stand_in].position());
+        let copy = physics.swap_joint(rope, |b| (b == stand_in).then_some((root, seen))).expect("swapped");
+        let mut furthest = 0.0f32;
+        for _ in 0..60 {
+            physics.world.bodies[block].set_linvel(Vec3::X * 8.0, true);
+            physics.step(DT);
+            let (a, b) = physics.joint_ends(copy).expect("still tied");
+            furthest = furthest.max(a.distance(b));
+        }
+        assert!(furthest < 2.6 && at(&physics, root).x > 4.0, "{furthest} m apart, the box at {}", at(&physics, root));
+        assert!(at(&physics, stand_in).distance(Vec3::new(0.0, 0.5, 0.0)) < 0.01, "the stand-in went to {}", at(&physics, stand_in));
+        physics.unswap_joint(rope, copy);
+        assert!(physics.world.impulse_joints.get(copy).is_none() && physics.world.impulse_joints.get(rope).is_some_and(|j| j.data.is_enabled()));
+        for _ in 0..10 {
+            physics.world.bodies[block].set_linvel(Vec3::X * 8.0, true);
+            physics.step(DT);
+        }
+        assert!(at(&physics, stand_in).x > 1.0, "the stand-in left at {}", at(&physics, stand_in));
     }
 
     #[test]
