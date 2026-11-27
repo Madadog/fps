@@ -1041,7 +1041,11 @@ fn ray_triangle(from: Vec3, d: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
     let qv = tv.cross(e1);
     let v = d.dot(qv) * inv;
     let t = e2.dot(qv) * inv;
-    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t)).then_some(t)
+    // (A shade over its edges, by as much as these sums can be out: a ray
+    // through a corner or along an edge that triangles share mustn't slip
+    // between them, as a long one otherwise can.)
+    let slack = 8.0 * f32::EPSILON * (tv.length() * pv.length().max(d.length() * e1.length()) * inv.abs()).max(1.0);
+    (u >= -slack && v >= -slack && u + v <= 1.0 + slack && (0.0..=1.0).contains(&t)).then_some(t)
 }
 
 /// Where the ray `from + t·d` (t in 0..1) enters a box, or leaves it if it
@@ -1576,6 +1580,30 @@ mod tests {
         let hit = world.raycast(Vec3::new(2.0, 1.0, 0.0), Vec3::new(-2.0, 1.0, 0.0));
         let (t, n) = hit.expect("hits the wall");
         assert!((t - (2.0 - 0.36) / 4.0).abs() < 1e-5 && n.x > 0.99, "{t} {n}");
+    }
+
+    #[test]
+    fn rays_through_the_corners_triangles_share_dont_slip_between_them() {
+        // A ball's ground: every corner of it is one that several triangles
+        // meet at. A ray from well off, straight through one (square on, or
+        // at a slant), stops there.
+        let one = crate::PlanetoidSettings { count: 1, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, size: 20.0, ..Default::default() };
+        let w = crate::generate(&crate::ProcSettings { kind: crate::Kind::Planetoids, planetoids: one, ..Default::default() }, 1).expect("made");
+        let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+        let mut tried = 0;
+        for corner in w.collision.iter().step_by(7).map(|t| t[0]) {
+            let out = corner.normalize();
+            let (across, along) = out.any_orthonormal_pair();
+            for way in [out, (out + across * 0.5).normalize(), (out + along * 0.8 - across * 0.3).normalize()] {
+                for far in [6.0, 60.0, 400.0] {
+                    let (from, to) = (corner + way * far, corner - way * 3.0);
+                    let hit = world.raycast(from, to).map(|(t, _)| from.lerp(to, t));
+                    assert!(hit.is_some_and(|p| p.distance(corner) < 0.01), "from {far} m off through {corner}: {hit:?}");
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 3000, "{tried}");
     }
 
     #[test]
