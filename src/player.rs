@@ -7,6 +7,10 @@
 //! speed no tighter than its turn radius, and runs the way it faces,
 //! speeding up and braking at their own rates.
 //!
+//! Shift sprints; Ctrl crouches (and C walks slowly), going at a stroll:
+//! crouched, Shift doesn't sprint (nor, kept down under something low,
+//! until the body's back up).
+//!
 //! With the surfboard on, holding Ctrl rides it: it floats over the ground
 //! on a springy hover, fast and gliding with little friction, and looking up
 //! or down while going forwards lifts or lowers it a little. With the dash
@@ -1142,6 +1146,9 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
         let swimming = p.pos.y < world.water - SUBMERGED;
         crouch_to(p, world, if crouch && !swimming && !p.riding { CROUCH } else { 0.0 }, dt);
     }
+    // No sprinting crouched at all (held down, kept down under something
+    // low, or not back up yet).
+    let sprint = sprint && p.crouch <= 0.0;
     match p.mode {
         MoveMode::Walk if p.pos.y < world.water - SUBMERGED && p.dash <= 0.0 => {
             swim(p, world, settings, input, (up, down, sprint), dt);
@@ -2482,6 +2489,23 @@ mod tests {
             w.insert_resource(p);
             w.run_system_once(movement).unwrap();
             assert_eq!(w.resource::<Player>().landed, 0.0, "case {how}");
+        }
+    }
+
+    #[test]
+    fn crouched_shift_doesnt_sprint() {
+        // On the flat: Shift sprints standing; crouched (Ctrl, at a stroll)
+        // it doesn't, first person or third; let go of Ctrl, up again, it
+        // sprints.
+        let mut world = floor_world(None);
+        let settings = PlayerSettings::default();
+        for third_person in [false, true] {
+            let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS + 0.01, 0.0), third_person, ..default() };
+            for (crouch, pace) in [(false, 1.8), (true, STROLL), (false, 1.8)] {
+                hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, sprint: true, crouch, down: crouch, ..default() }, 120);
+                let speed = ground_speed(&p) / settings.walk_speed;
+                assert!((speed - pace).abs() < 0.02 && (p.crouch > 0.0) == crouch, "crouched {crouch}, third person {third_person}: {speed:.2} of the walking speed");
+            }
         }
     }
 
