@@ -16,7 +16,8 @@
 //!
 //! Blink: holding right click shows where it would go (on what the
 //! crosshair's on, if there's room to stand there, within its reach);
-//! letting go puts the body there in a flash.
+//! letting go puts the body there in a flash, standing as the world has up
+//! there (on the side of a planetoid aimed at, on that side).
 //!
 //! In first person the left hand works them: the hook in it, thrown
 //! forward as it flies out and cranking the rope in after; a glow in it
@@ -25,7 +26,7 @@
 
 use bevy::prelude::*;
 
-use crate::collision::{CollisionWorld, depenetrate};
+use crate::collision::{CollisionWorld, depenetrate_along};
 use crate::effects::{Burst, EffectGizmos, Effects};
 use crate::enemies::{Creature, CreatureSet, Hitbox, Side, Who, first_hit};
 use crate::gravity;
@@ -274,7 +275,7 @@ fn left_hand(
     // seat, where the body's speed and its standing on the ground are the
     // vehicle's.)
     let afoot = player.grounded && player.seat.is_none() && player.mode == MoveMode::Walk;
-    let speed = Vec2::new(player.vel.x, player.vel.z).length().min(8.0);
+    let speed = player.frame.flat(player.vel).length().min(8.0);
     let bob = Vec3::new(0.004 * (t * 7.0).sin(), -0.005 * (t * 14.0).cos().abs(), 0.0) * (speed / 8.0) * (afoot as u8 as f32);
     // Same size on screen at any field of view, as the right arm is.
     let fov = (settings.fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
@@ -318,8 +319,8 @@ fn using(tool: Spawnable, (spawn, game, settings, possession): (&SpawnSettings, 
 /// the left one, as it's drawn: [`left_hand`]).
 fn hand(player: &Player, tools: &Tools, fov: f32) -> Vec3 {
     if player.behind() || player.free.is_some() {
-        let right = Quat::from_rotation_y(player.heading) * Vec3::X;
-        return player.pos + Vec3::Y * 0.45 + right * 0.25;
+        let right = player.frame.turned(player.heading) * Vec3::X;
+        return player.pos + player.up() * 0.45 + right * 0.25;
     }
     let k = (fov.to_radians() * 0.5).tan() / 42.5f32.to_radians().tan();
     player.eye() + player.look_rotation() * Vec3::new(tools.fist.x * k, tools.fist.y * k, tools.fist.z)
@@ -509,27 +510,28 @@ fn grapple(
 
 /// Where a blink would put the body (its middle), aiming from `eye` along
 /// `dir` no further than `reach`: standing on a floor that's aimed at, off
-/// a wall, under a ceiling; a step nearer each time there's no room. None
-/// if there's nowhere.
+/// a wall, under a ceiling (each as the world has up there); a step nearer
+/// each time there's no room. None if there's nowhere.
 fn landing(world: &mut CollisionWorld, current: Option<&CurrentWorld>, (eye, dir): (Vec3, Vec3), reach: f32, half: f32) -> Option<Vec3> {
     let hit = world.ray(eye, eye + dir * reach);
     let (point, normal) = match hit {
         Some(h) => (eye + dir * (reach * h.t), if h.normal.dot(dir) > 0.0 { -h.normal } else { h.normal }),
         None => (eye + dir * reach, -dir),
     };
+    let up = world.pull.up(point);
     let tall = half + RADIUS + 0.05;
     let mut scratch = Vec::new();
     for k in 0..8 {
         let back = point - dir * (0.5 * k as f32);
-        let mut at = if normal.y > GROUND_Y {
-            back + Vec3::Y * tall
-        } else if normal.y < -GROUND_Y {
-            back - Vec3::Y * tall
+        let mut at = if normal.dot(up) > GROUND_Y {
+            back + up * tall
+        } else if normal.dot(up) < -GROUND_Y {
+            back - up * tall
         } else {
             back + normal * (RADIUS + 0.05)
         };
         let was = at;
-        depenetrate(world, &mut scratch, &mut at, half, RADIUS, &mut Vec::new());
+        depenetrate_along(world, &mut scratch, &mut at, up, half, RADIUS, &mut Vec::new());
         let room = at.distance(was) < 0.5 && current.is_none_or(|c| c.is_open_space(at, world));
         // (Still in sight: not pushed out through a thin wall.)
         if room && world.clear(eye, at) {
@@ -576,13 +578,17 @@ fn blink(
     (tools.rest, tools.flash) = (BLINK_REST, 1.0);
     let from = player.pos;
     tools.blinked = Some((from, to, 0.0));
-    effects.burst(Burst::Zap, from, Vec3::Y);
-    effects.burst(Burst::Zap, to, Vec3::Y);
+    let up = world.pull.up(to);
+    effects.burst(Burst::Zap, from, player.up());
+    effects.burst(Burst::Zap, to, up);
     sfx.at(Sound::Blink, from);
     sfx.play(Sound::Blink);
+    // (Standing as the world has up there: carried round to it, so the
+    // view faces as nearly as it can the way it did.)
     let p = &mut *player;
+    p.frame.snap(up);
     (p.pos, p.vel, p.grounded, p.ground_body, p.coast, p.dash, p.rope) = (to, Vec3::ZERO, false, None, false, 0.0, None);
-    p.trail.push(to - Vec3::Y * (HALF + RADIUS - 0.08));
+    p.trail.push(to - up * (HALF + RADIUS - 0.08));
 }
 
 /// The rope from the hand to the hook, and the hook, while it's out.
@@ -616,8 +622,9 @@ fn draw(
 }
 
 /// Aiming a blink: a ring where the feet would be and a line up to the
-/// head; a cross where the crosshair is if there's no room.
-fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Player>) {
+/// head (up as the world has it there); a cross where the crosshair is if
+/// there's no room.
+fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Player>, world: Res<CollisionWorld>) {
     // Just blinked (seen from outside): a streak from where the body left
     // to where it landed, fading fast.
     if let Some((from, to, since)) = tools.blinked
@@ -625,9 +632,10 @@ fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Pl
         && (player.behind() || player.free.is_some())
     {
         let fade = 1.0 - since / STREAK;
-        let side = (to - from).cross(Vec3::Y).normalize_or(Vec3::X) * 0.12;
+        let up = player.up();
+        let side = (to - from).cross(up).normalize_or(Vec3::X) * 0.12;
         for (k, lift) in [(0.0, 0.0), (1.0, 0.45), (-1.0, -0.45)] {
-            let off = side * k + Vec3::Y * lift;
+            let off = side * k + up * lift;
             gizmos.line(from + off, to + off, Color::srgba(0.6, 0.92, 1.0, fade * if k == 0.0 { 0.95 } else { 0.5 }));
         }
     }
@@ -636,11 +644,12 @@ fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Pl
     match to {
         Some(at) => {
             let half = if player.mode == MoveMode::Walk { HALF } else { 0.0 };
-            let feet = at - Vec3::Y * (half + RADIUS - 0.03);
-            let flat = Isometry3d::new(feet, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+            let frame = world.pull.frame(at);
+            let feet = at - frame.up() * (half + RADIUS - 0.03);
+            let flat = Isometry3d::new(feet, frame.0 * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
             gizmos.circle(flat, RADIUS + 0.1, color);
             gizmos.circle(flat, RADIUS * 0.5, color.with_alpha(0.5));
-            gizmos.line(feet, at + Vec3::Y * EYE, color.with_alpha(0.5));
+            gizmos.line(feet, at + frame.up() * EYE, color.with_alpha(0.5));
         }
         None => {
             let (eye, dir) = player.sight();
@@ -680,6 +689,49 @@ mod tests {
         // Out of reach of anything: as far as it goes, in mid-air.
         let at = landing(&mut w, None, (eye, Vec3::new(-1.0, 0.3, 0.0).normalize()), 10.0, HALF).expect("room in the air");
         assert!((at.distance(eye) - 10.0).abs() < 0.6, "{at}");
+    }
+
+    #[test]
+    fn blinks_land_standing_on_any_side_of_a_planetoid() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Aimed at a ball's side, up at its underside, and at it well round
+        // from there: standing on it there, out along the way up.
+        let mut w = crate::effects::ball_world(10.0, None);
+        let tall = HALF + RADIUS + 0.05;
+        for out in [Vec3::Z, Vec3::new(0.02, -1.0, 0.0).normalize(), Vec3::new(1.0, -1.0, 0.0).normalize()] {
+            let at = landing(&mut w, None, (out * 16.0, -out), 25.0, HALF).expect("room on it");
+            // (Right over where it was aimed, stood clear of it: not put
+            // beside it as by a wall and pushed out.)
+            let aimed = out * 16.0 - out * (25.0 * w.ray(out * 16.0, -out * 9.0).unwrap().t);
+            assert!(at.distance(aimed + w.pull.up(aimed) * tall) < 1e-3 && (at.length() - (10.0 + tall)).abs() < 0.03, "aimed in along {out}: at {at}");
+        }
+        // Blinking there from beside it: the body's put there, standing
+        // as up is there.
+        let mut app = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        app.insert_resource(time);
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Right);
+        app.insert_resource(mouse);
+        app.insert_resource(GameState { menu_open: false, ..default() });
+        app.insert_resource(SpawnSettings { chosen: Spawnable::Blink, ..default() });
+        app.insert_resource(PlayerSettings { weapon: crate::combat::Weapon::Empty, ..default() });
+        app.insert_resource(Possession::default());
+        app.insert_resource(Tools::default());
+        let mut player = Player::default();
+        player.place(Vec3::new(0.0, 0.0, 17.0), Vec3::NEG_Z);
+        app.insert_resource(player);
+        app.insert_resource(w);
+        app.insert_resource(Effects::default());
+        app.insert_resource(Sfx::default());
+        app.run_system_once(blink).unwrap();
+        app.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+        app.run_system_once(blink).unwrap();
+        let p = app.resource::<Player>();
+        let up = app.resource::<CollisionWorld>().pull.up(p.pos);
+        assert!((p.pos.length() - (10.0 + tall)).abs() < 0.1 && p.pos.z > 9.0, "blinked to {}", p.pos);
+        assert!(p.frame.up().distance(up) < 1e-4 && up.z > 0.99, "standing along {} where up is {up}", p.frame.up());
     }
 
     /// A world with what [`grapple`] needs, the game running, the hook

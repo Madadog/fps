@@ -7,6 +7,10 @@
 //! and comes to hand, with a box of what it shoots. Y drops the weapon in
 //! hand on the floor ahead ([`drop_weapon`]): picked up again, it brings no
 //! ammunition with it, and not until you've stepped away from it once.
+//!
+//! Each floats over the floor it's put on, bobbing and turning to the view,
+//! along the way up there: on a world of planetoids, out from the ground on
+//! any side of one.
 
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
@@ -16,6 +20,7 @@ use crate::enemies::{Creature, CreatureRng, Species};
 use crate::maze::Rng;
 use crate::collision::CollisionWorld;
 use crate::player::{EYE, HALF, MoveMode, Player, RADIUS};
+use crate::procedural::pull::Frame;
 use crate::sfx::{Sfx, Sound};
 use crate::{CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
@@ -173,8 +178,12 @@ impl Loot {
 #[derive(Component)]
 pub struct Pickup {
     pub loot: Loot,
-    /// Where it floats, and for how long it has.
+    /// Where it floats, over the floor it was put on, along the way up
+    /// there (found once it's in the world: till then, straight up); and
+    /// for how long it has.
     at: Vec3,
+    floor: Vec3,
+    up: Option<Vec3>,
     age: f32,
     /// Dropped by an enemy (the oldest of those go when there are many).
     dropped: bool,
@@ -222,12 +231,13 @@ fn load(
     commands.insert_resource(PickupAssets { quad, wide, looks });
 }
 
-/// Put a box of `loot` floating over the floor at `floor`.
+/// Put a box of `loot` floating over the floor at `floor` (along the way up
+/// there, as [`collect`] finds it).
 pub fn spawn(commands: &mut Commands, assets: &PickupAssets, loot: Loot, floor: Vec3, dropped: bool) -> Entity {
     let at = floor + Vec3::Y * FLOAT;
     let quad = if matches!(loot, Loot::Weapon(_)) { &assets.wide } else { &assets.quad };
     let look = (Mesh3d(quad.clone()), MeshMaterial3d(assets.looks[loot.index()].clone()));
-    let pickup = Pickup { loot, at, age: 0.0, dropped, own: false, waiting: false, told: false };
+    let pickup = Pickup { loot, at, floor, up: None, age: 0.0, dropped, own: false, waiting: false, told: false };
     commands.spawn((MazeEntity, look, Transform::from_translation(at), pickup)).id()
 }
 
@@ -236,14 +246,17 @@ pub fn spawn(commands: &mut Commands, assets: &PickupAssets, loot: Loot, floor: 
 const DROP_AHEAD: (f32, f32) = (1.5, 2.5);
 
 /// Where a weapon dropped by someone with their eye at `eye`, facing
-/// `ahead` (level), lands: a way ahead (`ahead_by`), short of any wall, on
-/// the floor there (or level with their feet, `feet`, if there's none).
+/// `ahead` (across the ground), lands: a way ahead (`ahead_by`), short of
+/// any wall, on the floor there (or level with their feet if there's none:
+/// `feet` is how high they are, along the way up at the eye).
 pub fn drop_point(world: &mut CollisionWorld, eye: Vec3, ahead: Vec3, ahead_by: f32, feet: f32) -> Vec3 {
-    let from = Vec3::new(eye.x, feet + 0.5, eye.z);
+    let (up, level) = (world.pull.up(eye), world.pull.level());
+    let from = if level { Vec3::new(eye.x, feet + 0.5, eye.z) } else { eye - up * (up.dot(eye) - feet - 0.5) };
     let reach = world.ray(from, from + ahead * ahead_by).map_or(ahead_by, |hit| (hit.t * ahead_by - 0.4).max(0.0));
     let over = from + ahead * reach;
     let down = 4.0;
-    world.ray(over, over - Vec3::Y * down).map_or(Vec3::new(over.x, feet, over.z), |hit| over - Vec3::Y * (down * hit.t))
+    let none = if level { Vec3::new(over.x, feet, over.z) } else { over - up * 0.5 };
+    world.ray(over, over - up * down).map_or(none, |hit| over - up * (down * hit.t))
 }
 
 /// Y drops the weapon in hand (not empty hands, nor a javelin being ridden)
@@ -272,8 +285,10 @@ pub fn drop_weapon(
     }
     let rng = rng.get_or_insert_with(|| Rng::new(0xD20F));
     let facing = if player.third_person { player.heading } else { player.yaw };
-    let ahead = Vec3::new(-facing.sin(), 0.0, -facing.cos());
-    let feet = player.pos.y - if player.mode == MoveMode::Walk { player.half() + RADIUS } else { EYE + HALF + RADIUS };
+    let ahead = player.frame.facing(facing);
+    // (How high the feet are along the way up there, as `drop_point` has it.)
+    let up = world.pull.up(player.eye());
+    let feet = up.dot(player.pos) - if player.mode == MoveMode::Walk { player.half() + RADIUS } else { EYE + HALF + RADIUS };
     let by = DROP_AHEAD.0 + (DROP_AHEAD.1 - DROP_AHEAD.0) * (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
     let floor = drop_point(&mut world, player.eye(), ahead, by, feet);
     settings.drop_weapon(weapon);
@@ -295,9 +310,12 @@ fn scatter(mut commands: Commands, current: Res<CurrentWorld>, settings: Res<Pla
         let cell = cells[rng.below(cells.len())];
         let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
         let aside = Vec3::new(unit(&mut rng), 0.0, unit(&mut rng)) * 1.2;
-        // Where feet would be, standing there (the middle of a 3D maze's cell).
-        let floor = current.cell_eye(cell) - Vec3::Y * (HALF + RADIUS + crate::player::EYE);
-        spawn(&mut commands, &assets, Loot::random(&mut rng), floor + aside, false);
+        // Where feet would be, standing there (the middle of a 3D maze's
+        // cell), and a little aside across the ground.
+        let eye = current.cell_eye(cell);
+        let up = current.up(eye);
+        let floor = eye - up * (HALF + RADIUS + crate::player::EYE);
+        spawn(&mut commands, &assets, Loot::random(&mut rng), floor + Frame::upright(up).out(aside), false);
     }
 }
 
@@ -309,11 +327,12 @@ pub fn dropped(species: Species, ammo: Option<Ammo>, rng: &mut Rng) -> Option<Lo
     rng.chance(chance).then(|| ammo.map_or_else(|| Loot::random(rng), Loot::Ammo))
 }
 
-/// Enemies dying leave boxes behind.
+/// Enemies dying leave boxes behind, on the ground under them.
 fn drops(
     mut commands: Commands,
     assets: Option<Res<PickupAssets>>,
     mut rng: ResMut<CreatureRng>,
+    world: Res<CollisionWorld>,
     creatures: Query<(Entity, &Creature)>,
     boxes: Query<(Entity, &Pickup)>,
     mut seen: Local<Vec<Entity>>,
@@ -330,7 +349,8 @@ fn drops(
             continue;
         }
         if let Some(loot) = dropped(b.species, b.weapon.ammo(), &mut rng.0) {
-            let floor = b.body.pos - Vec3::Y * if b.body.mode == MoveMode::Walk { HALF + RADIUS } else { FLOAT };
+            let up = world.pull.up(b.body.pos);
+            let floor = b.body.pos - up * if b.body.mode == MoveMode::Walk { HALF + RADIUS } else { FLOAT };
             spawn(&mut commands, &assets, loot, floor, true);
         }
     }
@@ -343,7 +363,8 @@ fn drops(
     }
 }
 
-/// Boxes bob and face the camera; the player walking over one takes it.
+/// Boxes bob and face the camera (turned about the way up where each is);
+/// the player walking over one takes it.
 #[allow(clippy::too_many_arguments)]
 fn collect(
     mut commands: Commands,
@@ -351,23 +372,44 @@ fn collect(
     game: Res<GameState>,
     mut settings: ResMut<PlayerSettings>,
     player: Res<Player>,
+    world: Res<CollisionWorld>,
     mut arsenal: ResMut<Arsenal>,
     mut combat: ResMut<Combat>,
     mut sfx: ResMut<Sfx>,
     cameras: Query<&Transform, (With<MainCamera>, Without<Pickup>)>,
     mut boxes: Query<(Entity, &mut Pickup, &mut Transform)>,
 ) {
+    // New ones: over their floor along the way up there.
+    for (_, mut p, mut tf) in &mut boxes {
+        if p.up.is_none() {
+            let up = world.pull.up(p.floor);
+            if !world.pull.level() {
+                p.at = p.floor + up * FLOAT;
+                tf.translation = p.at;
+            }
+            p.up = Some(up);
+        }
+    }
     if !game.playing() {
         return;
     }
     let dt = time.delta_secs();
-    let yaw = cameras.single().map_or(0.0, |c| c.rotation.to_euler(EulerRot::YXZ).0);
+    let camera = cameras.single().ok();
+    let yaw = camera.map_or(0.0, |c| c.rotation.to_euler(EulerRot::YXZ).0);
     let near = if player.seat.is_some() { NEAR.1 } else { NEAR.0 };
     let reaching = player.mode != MoveMode::Noclip;
     for (entity, mut p, mut tf) in &mut boxes {
         p.age += dt;
-        tf.translation = p.at + Vec3::Y * (0.1 * (2.4 * p.age).sin());
-        tf.rotation = Quat::from_rotation_y(yaw);
+        let up = p.up.unwrap_or(Vec3::Y);
+        tf.translation = p.at + up * (0.1 * (2.4 * p.age).sin());
+        tf.rotation = match world.pull.level() {
+            true => Quat::from_rotation_y(yaw),
+            // (Turned about its own up to face the way the view looks.)
+            false => {
+                let frame = Frame::upright(up);
+                frame.turned(camera.map_or(0.0, |c| frame.yaw(c.rotation * Vec3::NEG_Z)))
+            }
+        };
         if !reaching || player.pos.distance(p.at) > near {
             (p.waiting, p.told) = (false, false);
             continue;
@@ -492,6 +534,73 @@ mod tests {
         // Towards it: short of it.
         let at = drop_point(&mut world, eye, Vec3::NEG_Z, 2.5, 0.0);
         assert!(at.z > -2.0 + 0.3 && at.z < -1.0 && at.y.abs() < 1e-3, "{at}");
+    }
+
+    #[test]
+    fn dropped_weapons_land_on_the_ground_ahead_on_any_side_of_a_planetoid() {
+        // Stood on the side of a ball 10 m round, and on its underside (the
+        // feet 10 m up from its middle, either way): ahead, across the
+        // ground there, and on it.
+        let mut world = crate::effects::ball_world(10.0, None);
+        for (eye, ahead) in [(Vec3::new(11.6, 0.0, 0.0), Vec3::Z), (Vec3::new(0.0, -11.6, 0.0), Vec3::X)] {
+            let at = drop_point(&mut world, eye, ahead, 2.0, 10.0);
+            assert!((at.length() - 10.0).abs() < 0.05 && (at.dot(ahead) - 2.0).abs() < 0.1, "dropped from {eye} onto {at}");
+        }
+    }
+
+    /// What [`collect`] needs, with boxes of health over `world` at `floors`.
+    fn collecting(world: CollisionWorld, floors: &[Vec3]) -> World {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings::default());
+        let mut player = Player::default();
+        player.pos = Vec3::new(0.0, 500.0, 0.0);
+        w.insert_resource(player);
+        w.insert_resource(world);
+        w.insert_resource(Arsenal::default());
+        w.insert_resource(Combat::default());
+        w.insert_resource(Sfx::default());
+        let floors = floors.to_vec();
+        w.run_system_once(move |mut commands: Commands| {
+            let assets = PickupAssets { quad: default(), wide: default(), looks: std::array::from_fn(|_| default()) };
+            for floor in &floors {
+                spawn(&mut commands, &assets, Loot::Health, *floor, false);
+            }
+        })
+        .unwrap();
+        w
+    }
+
+    #[test]
+    fn boxes_float_over_the_ground_on_any_side_of_a_planetoid() {
+        use bevy::ecs::system::RunSystemOnce;
+        // On a ball's side, under it and on its top: each over the ground
+        // there along the way up, bobbing along it, upright on it.
+        let floors = [Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, -10.0, 0.0), Vec3::new(0.0, 6.0, 8.0)];
+        let mut w = collecting(crate::effects::ball_world(10.0, None), &floors);
+        for _ in 0..40 {
+            w.run_system_once(collect).unwrap();
+            for (p, tf) in w.query::<(&Pickup, &Transform)>().iter(&w) {
+                let up = p.floor.normalize();
+                let over = tf.translation - p.floor;
+                assert!((over.dot(up) - FLOAT).abs() <= 0.1001 && over.reject_from(up).length() < 1e-4, "over {} at {}", p.floor, tf.translation);
+                assert!((tf.rotation * Vec3::Y).distance(up) < 1e-4, "over {}: upright along {}", p.floor, tf.rotation * Vec3::Y);
+            }
+        }
+        // Over level ground, as they always were: straight up, turned to
+        // the view about the world's y.
+        let floor = vec![[Vec3::new(-9.0, 0.0, -9.0), Vec3::new(-9.0, 0.0, 9.0), Vec3::new(9.0, 0.0, 9.0)]];
+        let mut w = collecting(CollisionWorld::new(floor, 1.0), &[Vec3::new(-3.0, 0.0, 4.0)]);
+        for _ in 0..40 {
+            w.run_system_once(collect).unwrap();
+            let (p, tf) = w.query::<(&Pickup, &Transform)>().single(&w).unwrap();
+            assert_eq!(tf.translation, Vec3::new(-3.0, 0.0, 4.0) + Vec3::Y * FLOAT + Vec3::Y * (0.1 * (2.4 * p.age).sin()));
+            assert_eq!(tf.rotation, Quat::from_rotation_y(0.0));
+        }
     }
 
     #[test]

@@ -10,7 +10,11 @@
 //!
 //! The arc is worked out ahead ([`Flight`]): points a frame apart until it
 //! hits something. Rides follow one, the aim guide draws one, and thrown
-//! javelins keep to the same arc ([`Throw`]).
+//! javelins keep to the same arc ([`Throw`]). In a level world that's the
+//! arc of something falling straight down at the throw's gravity; on a
+//! world of planetoids it falls towards whatever's nearest, as hard (less
+//! between surfaces), worked out step by step: thrown far on a little one,
+//! it comes down further round it, or goes on round to the far side.
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -22,6 +26,7 @@ use crate::effects::{EffectGizmos, Effects, Struck};
 use crate::enemies::{Creature, Hitbox, Side, Who};
 use crate::models::JavelinLook;
 use crate::player::{AIM_HOLD, Player, Sling};
+use crate::procedural::pull::Field;
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
 
@@ -55,13 +60,33 @@ pub struct Throw {
 }
 
 impl Throw {
-    /// Where the tip is `t` seconds in.
+    /// Where the tip is `t` seconds in, in a level world.
     pub fn pos(&self, t: f32) -> Vec3 {
         self.origin + self.vel * t - Vec3::Y * (0.5 * self.gravity * t * t)
     }
 
+    /// How fast it's going `t` seconds in, in a level world.
     pub fn velocity(&self, t: f32) -> Vec3 {
         self.vel - Vec3::Y * (self.gravity * t)
+    }
+
+    /// How it's sped up at `p` in `field` (m/s²): towards whatever's
+    /// nearest, as hard as `gravity` where the ground pulls all it can.
+    pub fn pull(&self, field: &Field, p: Vec3) -> Vec3 {
+        crate::effects::pulled(field, p, self.gravity)
+    }
+
+    /// Where it is and how fast it's going `dt` on from `pos` at `vel`, `t`
+    /// seconds in: in a level world the arc itself ([`Throw::pos`],
+    /// [`Throw::velocity`]), whatever `pos` and `vel` are; else a step
+    /// through `field` (as the arc, where it pulls the same way all along).
+    pub fn step(&self, field: &Field, t: f32, (pos, vel): (Vec3, Vec3), dt: f32) -> (Vec3, Vec3) {
+        if field.level() {
+            return (self.pos(t + dt), self.velocity(t + dt));
+        }
+        let a = self.pull(field, pos);
+        let to = pos + vel * dt + a * (0.5 * dt * dt);
+        (to, vel + (a + self.pull(field, to)) * (0.5 * dt))
     }
 }
 
@@ -70,31 +95,39 @@ impl Throw {
 pub struct Flight {
     pub throw: Throw,
     /// Points along it a [`STEP`] apart (but the last), when each is
-    /// reached and how far along the arc each is.
+    /// reached, how far along the arc each is and how fast it's going there.
     pub points: Vec<Vec3>,
     times: Vec<f32>,
     along: Vec<f32>,
+    vels: Vec<Vec3>,
+    /// Worked out in a level world: the arc is [`Throw::pos`]'s.
+    level: bool,
     /// What it runs into at its last point: the surface's normal (facing
     /// back along the arc) and which cube, if one.
     pub hit: Option<(Vec3, Option<u32>)>,
 }
 
 impl Flight {
-    /// The arc of `throw`, up to the first thing in its way (or `floor`,
-    /// below which it has fallen off the world).
+    /// The arc of `throw` through `world` (pulled as its field pulls), up
+    /// to the first thing in its way (or `floor`, below which it has fallen
+    /// off the world).
     pub fn new(world: &mut CollisionWorld, throw: Throw, floor: f32) -> Flight {
         let o = throw.origin;
-        let mut f = Flight { throw, points: vec![o], times: vec![0.0], along: vec![0.0], hit: None };
+        let level = world.pull.level();
+        let mut f = Flight { throw, points: vec![o], times: vec![0.0], along: vec![0.0], vels: vec![throw.vel], level, hit: None };
+        let mut now = (o, throw.vel);
         for k in 0..(MAX_FLIGHT / STEP) as u32 {
             let (t0, t1) = (k as f32 * STEP, (k + 1) as f32 * STEP);
-            let (a, b) = (throw.pos(t0), throw.pos(t1));
+            let next = if level { (throw.pos(t1), throw.velocity(t1)) } else { throw.step(&world.pull, t0, now, STEP) };
+            let (a, b) = (if level { throw.pos(t0) } else { now.0 }, next.0);
             // (Through glass, which it'll break.)
             if let Some(hit) = world.ray_past_glass(a, b) {
-                f.push(a.lerp(b, hit.t), t0 + STEP * hit.t);
+                f.push(a.lerp(b, hit.t), t0 + STEP * hit.t, now.1.lerp(next.1, hit.t));
                 f.hit = Some((facing(hit.normal, b - a), hit.body));
                 break;
             }
-            f.push(b, t1);
+            f.push(b, t1, next.1);
+            now = next;
             if b.y < floor {
                 break;
             }
@@ -102,11 +135,12 @@ impl Flight {
         f
     }
 
-    fn push(&mut self, p: Vec3, t: f32) {
+    fn push(&mut self, p: Vec3, t: f32, vel: Vec3) {
         let (last, so_far) = (self.points[self.points.len() - 1], self.along[self.along.len() - 1]);
         self.along.push(so_far + last.distance(p));
         self.points.push(p);
         self.times.push(t);
+        self.vels.push(vel);
     }
 
     /// How long the arc is (m).
@@ -138,9 +172,31 @@ impl Flight {
         self.times.get(i + 1).map_or(self.times[i], |b| self.times[i] + (b - self.times[i]) * f)
     }
 
+    /// How fast it's going `s` metres along (m/s).
+    pub fn velocity_at(&self, s: f32) -> Vec3 {
+        if self.level {
+            return self.throw.velocity(self.time_at(s));
+        }
+        let (i, f) = self.piece(s);
+        self.vels.get(i + 1).map_or(self.vels[i], |b| self.vels[i].lerp(*b, f))
+    }
+
     /// Which way it goes `s` metres along.
     pub fn direction(&self, s: f32) -> Vec3 {
-        self.throw.velocity(self.time_at(s)).normalize_or(Vec3::NEG_Z)
+        self.velocity_at(s).normalize_or(Vec3::NEG_Z)
+    }
+
+    /// Where something flying on along it from `s` metres along starts, and
+    /// how fast it's going, for [`Throw::step`] to take on from there (in a
+    /// level world, where the arc itself has it that far into the flight).
+    fn going_on(&self, s: f32) -> (Vec3, Vec3) {
+        match self.level {
+            true => {
+                let t = self.time_at(s);
+                (self.throw.pos(t), self.throw.velocity(t))
+            }
+            false => (self.at(s), self.velocity_at(s)),
+        }
     }
 }
 
@@ -203,8 +259,11 @@ pub struct Owner {
 pub struct Thrown {
     throw: Throw,
     owner: Owner,
-    /// How far into the flight (s).
+    /// How far into the flight (s), where its tip is and how fast it's
+    /// going ([`Throw::step`]).
     t: f32,
+    pos: Vec3,
+    vel: Vec3,
     /// Those it has run through (and which segment, of a centipede).
     struck: Vec<(Who, usize)>,
     /// Where the hand was from the start of the arc: the javelin is drawn
@@ -342,18 +401,20 @@ impl Strike<'_, '_> {
         };
     }
 
-    /// Let the player's javelin fly on along `throw`, from `t` seconds in.
-    fn release(&mut self, throw: Throw, t: f32, struck: Vec<(Who, usize)>) {
+    /// Let the player's javelin fly on along `flight`, from `s` metres along.
+    fn release(&mut self, flight: &Flight, s: f32, struck: Vec<(Who, usize)>) {
         let Some(look) = &self.look else { return };
-        let thrown = Thrown { throw, owner: self.players(), t, struck, hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
+        let (throw, t, (pos, vel)) = (flight.throw, flight.time_at(s), flight.going_on(s));
+        let thrown = Thrown { throw, owner: self.players(), t, pos, vel, struck, hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
         let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
-        self.commands.spawn((MazeEntity, model, placed(throw.pos(t), throw.velocity(t)), thrown));
+        self.commands.spawn((MazeEntity, model, placed(pos, vel), thrown));
     }
 }
 
 /// A javelin thrown by a creature, from its hand.
 pub fn launch(commands: &mut Commands, look: &JavelinLook, throw: Throw, owner: Owner) {
-    let thrown = Thrown { throw, owner, t: 0.0, struck: Vec::new(), hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
+    let (pos, vel) = (throw.origin, throw.vel);
+    let thrown = Thrown { throw, owner, t: 0.0, pos, vel, struck: Vec::new(), hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
     let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
     commands.spawn((MazeEntity, model, placed(throw.origin, throw.vel), thrown));
 }
@@ -405,7 +466,7 @@ pub fn wield(
                 let damage = strike.settings.javelin_damage;
                 strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, sl.speed, damage)
             }
-            None => strike.release(sl.flight.throw, sl.flight.time_at(tip), std::mem::take(&mut q.struck)),
+            None => strike.release(&sl.flight, tip, std::mem::take(&mut q.struck)),
         }
         q.gone(reload);
     } else if q.ride.is_some() && player.sling.is_none() {
@@ -435,7 +496,7 @@ pub fn wield(
         let hand = player.look_rotation() * hand;
         if let Some(look) = &strike.look {
             let model = (Mesh3d(look.mesh.clone()), MeshMaterial3d(look.material.clone()));
-            let thrown = Thrown { throw, owner, t: 0.0, struck: Vec::new(), hand, age: 0.0, unseen };
+            let thrown = Thrown { throw, owner, t: 0.0, pos: eye, vel: throw.vel, struck: Vec::new(), hand, age: 0.0, unseen };
             let tf = placed(eye + hand, dir).with_scale(Vec3::splat(if unseen > 0.0 { 1e-4 } else { 1.0 }));
             strike.commands.spawn((MazeEntity, model, tf, thrown));
         }
@@ -475,9 +536,12 @@ pub fn fly(
     }
     let dt = time.delta_secs().min(0.05);
     let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    let level = world.pull.level();
     for (entity, mut j, mut tf) in &mut thrown {
         let j = &mut *j;
-        let (a, b) = (j.throw.pos(j.t), j.throw.pos(j.t + dt));
+        let a = if level { j.throw.pos(j.t) } else { j.pos };
+        let (b, vel) = j.throw.step(&world.pull, j.t, (a, j.vel), dt);
+        (j.pos, j.vel) = (b, vel);
         j.t += dt;
         j.age += dt;
         let wall = world.ray_breaking(a, b, (b - a) / dt.max(1e-4) * 0.3);
@@ -488,8 +552,7 @@ pub fn fly(
         }
         if let Some(hit) = wall {
             let dir = (b - a).normalize_or(Vec3::NEG_Z);
-            let speed = j.throw.velocity(j.t).length();
-            strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, speed, j.owner.damage);
+            strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, vel.length(), j.owner.damage);
             strike.commands.entity(entity).despawn();
             continue;
         }
@@ -499,7 +562,7 @@ pub fn fly(
         }
         let draw = (1.0 - j.age / DRAW).max(0.0).powi(2);
         let seen = b.distance(j.throw.origin) >= j.unseen;
-        *tf = placed(b + j.hand * draw, j.throw.velocity(j.t)).with_scale(Vec3::splat(if seen { 1.0 } else { 1e-4 }));
+        *tf = placed(b + j.hand * draw, vel).with_scale(Vec3::splat(if seen { 1.0 } else { 1e-4 }));
     }
     let mut ages = Vec::new();
     for (entity, mut s, mut tf) in &mut stuck {
@@ -597,5 +660,104 @@ mod tests {
         // With nothing in the way it falls off the world.
         let f = Flight::new(&mut w, Throw { origin: Vec3::new(0.0, 1.5, 150.0), ..low }, -5.0);
         assert!(f.hit.is_none() && f.points.last().unwrap().y < -5.0);
+    }
+
+    #[test]
+    fn a_javelin_thrown_round_a_little_planetoid_comes_down_on_it_further_round() {
+        // Thrown hard along the ground of a ball 10 m round: it falls back
+        // to the ball (always towards it), past its side, further round than
+        // anything falling straight down could, and sticks in it there.
+        let mut w = crate::effects::ball_world(10.0, None);
+        let throw = Throw { origin: Vec3::new(0.0, 11.5, 0.0), vel: Vec3::new(11.0, 4.0, 0.0), gravity: 12.0 };
+        let f = Flight::new(&mut w, throw, -1000.0);
+        let (end, normal) = (*f.points.last().unwrap(), f.hit.expect("came down on it").0);
+        assert!((end.length() - 10.0).abs() < 0.1 && end.y < 0.0 && normal.dot(end.normalize()) > 0.9, "came down at {end} facing {normal}");
+        assert!(f.points.iter().all(|p| p.length() < 25.0 && p.z.abs() < 1e-3));
+        // Going the way the arc does all along it.
+        for s in [1.0, f.length() * 0.5, f.length() - 0.5] {
+            let ahead = (f.at(s + 0.05) - f.at(s - 0.05)).normalize();
+            assert!(f.direction(s).dot(ahead) > 0.999, "at {s}: going {} along {ahead}", f.direction(s));
+        }
+        // Falling straight down, the same throw would miss it or come down
+        // on its top.
+        let mut straight = crate::effects::ball_world(10.0, None);
+        straight.pull = Field::default();
+        let f = Flight::new(&mut straight, throw, -1000.0);
+        assert!(f.hit.is_none() || f.points.last().unwrap().y > 0.0, "straight down onto {:?}", f.points.last());
+        // Let go of under it, it falls up onto it there.
+        let f = Flight::new(&mut w, Throw { origin: Vec3::new(0.2, -11.5, 0.0), vel: Vec3::ZERO, gravity: 12.0 }, -1000.0);
+        let (end, normal) = (*f.points.last().unwrap(), f.hit.expect("fell onto it").0);
+        assert!(end.y < -9.9 && end.y > -10.05 && normal.y < -0.95, "fell onto {end} facing {normal}");
+    }
+
+    #[test]
+    fn a_throws_steps_keep_to_its_arc() {
+        // In a level world, exactly the arc, wherever the steps say it was.
+        let throw = Throw { origin: Vec3::new(1.0, 2.0, 3.0), vel: Vec3::new(7.0, 9.0, -2.0), gravity: 12.0 };
+        let level = Field::default();
+        assert_eq!(throw.step(&level, 0.25, (Vec3::ZERO, Vec3::X), 0.1), (throw.pos(0.25 + 0.1), throw.velocity(0.25 + 0.1)));
+        // On the top of a big ball (where its pull is all but the same
+        // everywhere), step by step all but the arc too, however long each
+        // step; going round a little one, they don't.
+        let big = Field::new(vec![crate::procedural::pull::Mass::ball(Vec3::ZERO, 2000.0)]);
+        let top = Throw { origin: Vec3::new(0.0, 2001.0, 0.0), ..throw };
+        for dt in [1.0 / 60.0, 0.05] {
+            let (mut now, mut t) = ((top.origin, top.vel), 0.0);
+            while t < 1.2 {
+                now = top.step(&big, t, now, dt);
+                t += dt;
+                assert!(now.0.distance(top.pos(t)) < 0.05 && now.1.distance(top.velocity(t)) < 0.05, "{dt}: at {t} s {} off the arc", now.0.distance(top.pos(t)));
+            }
+        }
+        // Thrown along the ground of a little one just fast enough, it goes
+        // round it, a metre over it all the way (a quarter of the way round
+        // in a second and a half), where falling straight down it would be
+        // long gone.
+        let small = Field::new(vec![crate::procedural::pull::Mass::ball(Vec3::ZERO, 10.0)]);
+        let speed = (12.0f32 * 11.0).sqrt();
+        let round = Throw { origin: Vec3::new(0.0, 11.0, 0.0), vel: Vec3::new(speed, 0.0, 0.0), gravity: 12.0 };
+        let (mut now, mut t) = ((round.origin, round.vel), 0.0);
+        for _ in 0..90 {
+            now = round.step(&small, t, now, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+            assert!((now.0.length() - 11.0).abs() < 0.05, "at {t} s: {}", now.0);
+        }
+        let angle = speed * t / 11.0;
+        assert!(now.0.distance(Vec3::new(angle.sin(), angle.cos(), 0.0) * 11.0) < 0.1 && now.0.distance(round.pos(t)) > 5.0, "{}", now.0);
+    }
+
+    #[test]
+    fn thrown_javelins_keep_to_the_flight_drawn_for_them_round_a_planetoid() {
+        use bevy::ecs::system::RunSystemOnce;
+        // A creature's javelin, flown frame by frame: on the guide's arc
+        // all the way, and gone where that ends (stuck in the ball).
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(STEP));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        let mut player = Player::default();
+        player.pos = Vec3::new(0.0, 500.0, 0.0);
+        w.insert_resource(player);
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(Combat::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(Props::default());
+        w.insert_resource(Sfx::default());
+        let mut world = crate::effects::ball_world(10.0, None);
+        let throw = Throw { origin: Vec3::new(0.0, 11.5, 0.0), vel: Vec3::new(11.0, 4.0, 0.0), gravity: 12.0 };
+        let flight = Flight::new(&mut world, throw, -1000.0);
+        w.insert_resource(world);
+        let owner = Owner { by: Who::Creature(Entity::from_raw_u32(7).unwrap()), side: Side::Enemy, damage: 20.0 };
+        let thrown = Thrown { throw, owner, t: 0.0, pos: throw.origin, vel: throw.vel, struck: Vec::new(), hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
+        let e = w.spawn((thrown, Transform::default())).id();
+        let mut k = 0;
+        while w.get::<Thrown>(e).is_some() {
+            w.run_system_once(fly).unwrap();
+            k += 1;
+            let Some(j) = w.get::<Thrown>(e) else { break };
+            assert!(k < flight.points.len() && j.pos.distance(flight.points[k]) < 1e-3, "frame {k}: at {}, the arc at {:?}", j.pos, flight.points.get(k));
+        }
+        assert!(k + 1 >= flight.points.len() && k <= flight.points.len(), "gone after {k} frames of {}", flight.points.len());
     }
 }

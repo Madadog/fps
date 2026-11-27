@@ -1,6 +1,7 @@
 //! Energy balls: a weapon that makes its own ammunition. While it's in
 //! hand, balls gather one at a time (how often, and how many at most, are
-//! settings) and go round and round the wielder. Left click throws the one
+//! settings) and go round and round the wielder (about its own up, on the
+//! side of a planetoid as anywhere). Left click throws the one
 //! in front at the crosshair: it flies straight until it hits someone on
 //! the other side, who takes the hurt and spends it (it doesn't go on
 //! through), or a wall, where it stops and waits, as it does at the end of
@@ -21,6 +22,7 @@ use crate::effects::{Effects, Struck};
 use crate::enemies::{BALLS, Creature, Hitbox, Side, Species, Who, first_hit};
 use crate::javelin::Owner;
 use crate::player::{AIM_HOLD, Player};
+use crate::procedural::pull::Frame;
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{GameState, MainCamera, MazeEntity, PlayerSettings};
 
@@ -198,7 +200,7 @@ fn orbit_point(centre: Vec3, radius: f32, phase: f32, k: u32, n: u32) -> Vec3 {
 }
 
 /// Which of `n` balls going round at `phase` is most in front, looking
-/// along `dir`.
+/// along `dir` (in the axes they go round in: [`orbit_in`]'s frame's).
 fn front(phase: f32, n: u32, dir: Vec3) -> u32 {
     let ahead = Vec2::new(dir.x, dir.z).normalize_or(Vec2::NEG_Y);
     let along = |k: u32| {
@@ -208,9 +210,15 @@ fn front(phase: f32, n: u32, dir: Vec3) -> u32 {
     (0..n).max_by(|a, b| along(*a).total_cmp(&along(*b))).unwrap_or(0)
 }
 
+/// [`orbit_point`] for balls going round about the up of `frame` (a
+/// wielder's own: on the side of a planetoid, round the way it stands).
+fn orbit_in(frame: Frame, centre: Vec3, radius: f32, phase: f32, k: u32, n: u32) -> Vec3 {
+    centre + frame.out(orbit_point(Vec3::ZERO, radius, phase, k, n))
+}
+
 /// What the player's balls go round: their middle, below the eye.
 fn player_centre(player: &Player) -> Vec3 {
-    player.eye() - Vec3::Y * 0.45
+    player.eye() - player.up() * 0.45
 }
 
 /// What a creature's balls go round, from where it is.
@@ -285,8 +293,8 @@ pub fn wield(
     let Some(assets) = assets.filter(|_| held[0] && e.armed[0] && e.cooldown <= 0.0 && n > 0) else { return };
     let (eye, dir) = player.sight();
     let target = eye + dir * world.ray(eye, eye + dir * 100.0).map_or(100.0, |h| h.t * 100.0);
-    let k = front(e.phase, n, dir);
-    let from = orbit_point(player_centre(&player), ORBIT, e.phase, k, n);
+    let k = front(e.phase, n, player.frame.local(dir));
+    let from = orbit_in(player.frame, player_centre(&player), ORBIT, e.phase, k, n);
     e.reserve.take();
     // The ball after it keeps its place as the rest spread out to fill the gap.
     if n > 1 {
@@ -343,7 +351,7 @@ pub fn fly(
             Who::Creature(e) => creatures.get(e).ok().filter(|(_, c)| c.brain.alive()).map(|(_, c)| c.brain.body.pos),
         };
         if home.is_none() && ball.going == Going::Waiting {
-            effects.impact(ball.pos, Vec3::Y, Vec3::NEG_Y, Struck::Energy, false);
+            fizzle(&mut effects, &world, ball.pos);
             commands.entity(entity).despawn();
             continue;
         }
@@ -355,7 +363,7 @@ pub fn fly(
             Going::Waiting => (ball.pos, ball.pos),
             Going::Back => {
                 let Some(home) = home else {
-                    effects.impact(ball.pos, Vec3::Y, Vec3::NEG_Y, Struck::Energy, false);
+                    fizzle(&mut effects, &world, ball.pos);
                     commands.entity(entity).despawn();
                     continue;
                 };
@@ -434,6 +442,12 @@ pub fn fly(
     }
 }
 
+/// A ball fizzling out at `at`: a crackle of light up off it.
+fn fizzle(effects: &mut Effects, world: &CollisionWorld, at: Vec3) {
+    let up = world.pull.up(at);
+    effects.impact(at, up, -up, Struck::Energy, false);
+}
+
 /// The balls going round: the player's while the weapon is in hand, and
 /// every creature's carrying them, as many as each has. Every ball faces
 /// the camera, flickering through its frames; those waiting bob in place.
@@ -444,6 +458,7 @@ fn show(
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     player: Res<Player>,
+    world: Res<CollisionWorld>,
     assets: Option<Res<EnergyAssets>>,
     mut energy: ResMut<PlayerEnergy>,
     cameras: Query<&Transform, (With<MainCamera>, Without<Shine>)>,
@@ -470,7 +485,7 @@ fn show(
     let centre = player_centre(&player);
     for (k, &ball) in e.orbit.iter().enumerate() {
         if let Ok((mut tf, ..)) = shines.get_mut(ball) {
-            tf.translation = orbit_point(centre, ORBIT, e.phase, k as u32, n as u32);
+            tf.translation = orbit_in(player.frame, centre, ORBIT, e.phase, k as u32, n as u32);
             tf.scale = Vec3::ONE;
         }
     }
@@ -510,8 +525,11 @@ fn show(
         }
         tf.rotation = camera.rotation;
         if let Some(ball) = ball {
-            let bob = if ball.going == Going::Waiting { 0.05 * (3.0 * s.time).sin() } else { 0.0 };
-            tf.translation = ball.pos + Vec3::Y * bob;
+            tf.translation = match ball.going {
+                // (Bobbing up and down as the world has them there.)
+                Going::Waiting => ball.pos + world.pull.up(ball.pos) * (0.05 * (3.0 * s.time).sin()),
+                _ => ball.pos,
+            };
         }
     }
 }
@@ -560,5 +578,26 @@ mod tests {
             let p = orbit_point(Vec3::new(1.0, 2.0, 3.0), 0.75, 1.0, k, 5);
             assert!((Vec2::new(p.x - 1.0, p.z - 3.0).length() - 0.75).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn balls_go_round_their_wielder_about_its_own_up() {
+        // Stood on the side of a planetoid (up mostly along x): round it
+        // across that up, all the same distance out, bobbing a little along
+        // it; and the one thrown is the one most in front, across the ground.
+        let frame = Frame::upright(Vec3::new(1.0, 0.2, -0.3).normalize());
+        let (centre, up) = (Vec3::new(5.0, 1.0, -2.0), frame.up());
+        let dir = frame.out(Vec3::new(0.6, -0.3, -0.7).normalize());
+        for n in 1..7 {
+            for k in 0..n {
+                let d = orbit_in(frame, centre, 0.8, 0.4, k, n) - centre;
+                assert!(d.dot(up).abs() <= 0.0701 && (frame.flat(d).length() - 0.8).abs() < 1e-4, "{n}: {k} at {d}");
+            }
+            let along = |k: u32| (orbit_in(frame, centre, 0.8, 0.4, k, n) - centre).dot(frame.flat(dir));
+            let pick = front(0.4, n, frame.local(dir));
+            assert!((0..n).all(|other| along(pick) >= along(other) - 1e-5), "{n}: threw {pick}");
+        }
+        // Level, as ever.
+        assert_eq!(orbit_in(Frame::LEVEL, centre, 1.0, 0.3, 2, 5), orbit_point(centre, 1.0, 0.3, 2, 5));
     }
 }

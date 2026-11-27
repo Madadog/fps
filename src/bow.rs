@@ -4,7 +4,8 @@
 //! fly in an arc, stop in the first creature they hit (through the head, a
 //! headshot) and stick in whatever else they meet, crates included, which
 //! they knock. While it's drawn, the javelin's aim guide shows where it
-//! would fly (as the same setting says).
+//! would fly (as the same setting says). They fall as the javelin does,
+//! towards whatever's nearest.
 
 use bevy::prelude::*;
 
@@ -183,7 +184,8 @@ pub fn fly(
     }
     for (entity, mut arrow, mut tf) in &mut arrows {
         let a = arrow.pos;
-        arrow.vel.y -= FALL * dt;
+        // (Down as the world pulls where it is.)
+        arrow.vel += crate::effects::pulled(&world.pull, a, FALL) * dt;
         let b = a + arrow.vel * dt;
         arrow.age += dt;
         let (dir, length) = ((b - a).normalize_or(Vec3::NEG_Z), a.distance(b));
@@ -293,5 +295,59 @@ mod tests {
         let (fast, hard) = Bow::shot(1.0, &s);
         assert!(slow < fast * 0.5 && weak < hard * 0.4, "{slow} {fast} {weak} {hard}");
         assert_eq!((fast, hard), (s.bow_speed, s.bow_damage));
+    }
+
+    /// An arrow of the player's from `from` at `vel` flown through `world`
+    /// for at most `frames`: where it was each frame, and where it's stuck
+    /// (its model's tip), if it is.
+    fn flown(world: CollisionWorld, from: Vec3, vel: Vec3, frames: usize) -> (Vec<Vec3>, Option<Vec3>) {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(world);
+        w.insert_resource(Props::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(Sfx::default());
+        w.insert_resource(Combat::default());
+        let mut player = Player::default();
+        player.pos = Vec3::new(0.0, 500.0, 0.0);
+        w.insert_resource(player);
+        let owner = Owner { by: Who::Player, side: Side::Ally, damage: 30.0 };
+        let e = w.spawn((Arrow { pos: from, vel, owner, age: 0.0 }, Transform::default())).id();
+        let mut path = Vec::new();
+        for _ in 0..frames {
+            w.run_system_once(fly).unwrap();
+            match w.get::<Arrow>(e) {
+                Some(arrow) => path.push(arrow.pos),
+                None => return (path, w.get::<Stuck>(e).and(w.get::<Transform>(e)).map(|tf| tf.translation)),
+            }
+        }
+        (path, None)
+    }
+
+    #[test]
+    fn arrows_loosed_round_a_little_planetoid_stick_in_it_further_round() {
+        // Along the ground of a ball 10 m round: falling towards it all the
+        // way, it sticks in it past its side, further round than anything
+        // falling straight down could; loosed under it, it falls up into it.
+        let (_, stuck) = flown(crate::effects::ball_world(10.0, None), Vec3::new(0.0, 11.5, 0.0), Vec3::new(11.0, 3.0, 0.0), 600);
+        assert!(stuck.is_some_and(|at| (at.length() - 10.0).abs() < 0.15 && at.y < 0.0), "stuck at {stuck:?}");
+        let (_, stuck) = flown(crate::effects::ball_world(10.0, None), Vec3::new(0.2, -11.5, 0.0), Vec3::ZERO, 600);
+        assert!(stuck.is_some_and(|at| at.y > -10.05 && at.y < -9.8), "stuck at {stuck:?}");
+        // Over level ground, every step as it always was.
+        let floor = vec![[Vec3::new(-50.0, 0.0, -50.0), Vec3::new(-50.0, 0.0, 50.0), Vec3::new(50.0, 0.0, 50.0)]];
+        let (mut pos, mut vel) = (Vec3::new(-40.0, 2.0, 20.0), Vec3::new(30.0, 3.0, -8.0));
+        let (path, stuck) = flown(CollisionWorld::new(floor, 2.0), pos, vel, 120);
+        let dt = 1.0 / 60.0;
+        for p in &path {
+            vel.y -= FALL * dt;
+            pos += vel * dt;
+            assert_eq!(*p, pos);
+        }
+        assert!(path.len() > 30 && stuck.is_some_and(|at| at.y.abs() < 0.1), "{} steps, stuck at {stuck:?}", path.len());
     }
 }

@@ -218,7 +218,7 @@ fn shatter(
             let at = p.centre + rot * centre;
             // Off along the blow, out from where it was hit, some falling
             // out either side.
-            let out = (at - b.at).normalize_or(Vec3::Y);
+            let out = (at - b.at).try_normalize().unwrap_or_else(|| world.pull.up(at));
             let side = p.normal * (unit(rng) - 0.5) * 2.0;
             let vel = b.blow * (0.4 + 0.6 * unit(rng)) + out * (1.0 + 1.5 * unit(rng)) + side;
             let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 18.0;

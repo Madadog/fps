@@ -6,6 +6,11 @@
 //! behind a wall, and throws them, the cubes and the vehicles about: the
 //! one who fired it too, which is how a rocket at your own feet (it hurts a
 //! little) sends you over a wall.
+//!
+//! What falls falls towards whatever's nearest, as the world pulls where it
+//! is (straight down, but on a world of planetoids: a grenade lobbed hard
+//! comes down further round a little one), and a blast's "up a little" is
+//! up where what it throws is.
 
 use bevy::prelude::*;
 
@@ -198,7 +203,7 @@ pub fn wield(
         }
         _ => {
             // Lobbed a little above the aim, with half the thrower's own speed.
-            let vel = (aim + Vec3::Y * 0.1).normalize() * GRENADE.0 + player.vel * 0.5;
+            let vel = (aim + player.up() * 0.1).normalize() * GRENADE.0 + player.vel * 0.5;
             launch(&mut commands, &assets, ShellKind::Grenade, from, vel, owner(settings.grenade_damage));
             sfx.play(Sound::GrenadeFire);
             GRENADE.4
@@ -208,13 +213,14 @@ pub fn wield(
     player.aim_hold = AIM_HOLD;
 }
 
-/// One step of a grenade that hit something facing `normal` going at `vel`:
-/// how it comes off it, and whether it stays there.
-fn bounce(vel: Vec3, normal: Vec3) -> (Vec3, bool) {
+/// One step of a grenade that hit something facing `normal` going at `vel`,
+/// with `up` the way up there: how it comes off it, and whether it stays
+/// there (on a floor).
+fn bounce(vel: Vec3, normal: Vec3, up: Vec3) -> (Vec3, bool) {
     let into = vel.dot(normal);
     let along = vel - normal * into;
     let off = along * BOUNCE.1 - normal * (into * BOUNCE.0);
-    (off, normal.y > 0.6 && off.length() < BOUNCE.2)
+    (off, normal.dot(up) > 0.6 && off.length() < BOUNCE.2)
 }
 
 /// Shells on their way: rockets straight, grenades and globs falling;
@@ -274,7 +280,9 @@ pub fn fly(
         if s.resting {
             continue;
         }
-        s.vel.y -= fall * dt;
+        if fall > 0.0 {
+            s.vel += crate::effects::pulled(&world.pull, s.pos, fall) * dt;
+        }
         let (a, b) = (s.pos, s.pos + s.vel * dt);
         let (dir, len) = ((b - a).normalize_or(Vec3::NEG_Z), a.distance(b));
         let wall = world.ray_breaking(a, b + dir * 0.06, s.vel * 0.3);
@@ -297,7 +305,7 @@ pub fn fly(
             if let Some(cube) = w.body {
                 cubes.kick(cube, s.pos, s.vel * 0.4);
             }
-            (s.vel, s.resting) = bounce(s.vel, normal);
+            (s.vel, s.resting) = bounce(s.vel, normal, world.pull.up(s.pos));
             s.pos += normal * 0.02;
             if hard > 2.0 {
                 sfx.cue(Sound::GrenadeBounce, Some(s.pos), (hard / 10.0).clamp(0.3, 1.2), 1.0);
@@ -324,9 +332,17 @@ pub fn felt(distance: f32, radius: f32) -> f32 {
 }
 
 /// Which way a blast at `at` throws something whose middle is at `pos`: away
-/// from it, and up a little (so things on the ground are thrown off it).
+/// from it, and up a little (so things on the ground are thrown off it), in
+/// a level world ([`thrown_up`]).
 pub fn thrown(at: Vec3, pos: Vec3) -> Vec3 {
-    ((pos - at).normalize_or(Vec3::Y) + Vec3::Y * 0.3).normalize()
+    thrown_up(at, pos, Vec3::Y)
+}
+
+/// [`thrown`] where `up` is the way up at `pos` (as the world pulls there:
+/// on the underside of a planetoid, what's on the ground is thrown off it
+/// downwards).
+pub fn thrown_up(at: Vec3, pos: Vec3, up: Vec3) -> Vec3 {
+    ((pos - at).normalize_or(up) + up * 0.3).normalize()
 }
 
 /// What `blast` does to a body from `a` to `b`, `r` thick, with its middle
@@ -340,7 +356,7 @@ fn caught(world: &mut CollisionWorld, blast: &Blast, (a, b, r): (Vec3, Vec3, f32
     if f <= 0.0 || (sheltered(world, pos) && sheltered(world, nearest)) {
         return None;
     }
-    Some((blast.damage * f, thrown(blast.at, pos) * (blast.push * f)))
+    Some((blast.damage * f, thrown_up(blast.at, pos, world.pull.up(pos)) * (blast.push * f)))
 }
 
 /// This frame's blasts: everyone near, the cubes and the vehicles, hurt and
@@ -375,7 +391,8 @@ pub fn detonate(
         let spared = !own && blast.spares.is_some_and(|side| !side.harms(Side::Ally));
         if player.mode != MoveMode::Noclip && !spared {
             let half = if player.mode == MoveMode::Walk { HALF } else { 0.0 };
-            let body = (player.pos - Vec3::Y * half, player.pos + Vec3::Y * half, crate::player::RADIUS);
+            let up = player.up();
+            let body = (player.pos - up * half, player.pos + up * half, crate::player::RADIUS);
             if let Some((damage, push)) = caught(&mut world, &blast, body, player.pos) {
                 let seated = player.seat.is_some();
                 let share = if own { settings.self_damage } else { 1.0 } * if seated { ARMOUR } else { 1.0 };
@@ -426,7 +443,7 @@ pub fn detonate(
             let f = felt(nearest.distance(blast.at), blast.radius);
             if f > 0.0 && (world.raycast_static(blast.at, obb.pos).is_none() || world.raycast_static(blast.at, nearest).is_none()) {
                 let speed = blast.push * f * (LIGHT / obb.mass.max(1.0)).sqrt().clamp(0.2, 1.6);
-                let way = thrown_dir(blast.at, obb.pos);
+                let way = thrown_dir(&world, blast.at, obb.pos);
                 cubes.kick(k as u32, nearest, way * (speed * obb.mass));
                 cubes.harm(k as u32, nearest, way * speed, blast.damage * f);
             }
@@ -445,7 +462,7 @@ pub fn detonate(
             let f = felt(nearest.distance(blast.at), blast.radius);
             if f > 0.0 && world.raycast_static(blast.at, nearest).is_none() {
                 let speed = blast.push * f * (300.0 / v.spec().mass()).sqrt().min(1.0);
-                v.knock(nearest, thrown_dir(blast.at, v.pos + Vec3::Y * 0.6) * speed);
+                v.knock(nearest, thrown_dir(&world, blast.at, v.pos + world.pull.up(v.pos) * 0.6) * speed);
                 // (Blasts are what wreck vehicles best.)
                 if !blast.splat {
                     ride.harm_at(blast.damage * f * BLAST_WEAR, blast.at, &settings);
@@ -455,9 +472,9 @@ pub fn detonate(
     }
 }
 
-/// [`thrown`], for things that aren't people.
-fn thrown_dir(at: Vec3, pos: Vec3) -> Vec3 {
-    thrown(at, pos)
+/// [`thrown`], for things that aren't people: up as `world` has it there.
+fn thrown_dir(world: &CollisionWorld, at: Vec3, pos: Vec3) -> Vec3 {
+    thrown_up(at, pos, world.pull.up(pos))
 }
 
 #[cfg(test)]
@@ -548,12 +565,12 @@ mod tests {
     fn grenades_bounce_and_come_to_rest() {
         // Off a wall: back the way it came, slower; off the floor: up again,
         // lower each time, until it lies still.
-        let (off, rests) = bounce(Vec3::new(10.0, -1.0, 2.0), Vec3::NEG_X);
+        let (off, rests) = bounce(Vec3::new(10.0, -1.0, 2.0), Vec3::NEG_X, Vec3::Y);
         assert!(off.x < -3.0 && off.x > -5.0 && (off.z - 1.5).abs() < 1e-4 && !rests, "{off}");
         let mut vel = Vec3::new(3.0, -8.0, 0.0);
         let mut bounces = 0;
         loop {
-            let (off, rests) = bounce(vel, Vec3::Y);
+            let (off, rests) = bounce(vel, Vec3::Y, Vec3::Y);
             assert!(off.y > 0.0 && off.length() < vel.length());
             bounces += 1;
             if rests {
@@ -565,6 +582,107 @@ mod tests {
         }
         assert!((2..6).contains(&bounces), "{bounces} bounces");
         // On a wall it never rests.
-        assert!(!bounce(Vec3::new(0.3, 0.0, 0.0), Vec3::NEG_X).1);
+        assert!(!bounce(Vec3::new(0.3, 0.0, 0.0), Vec3::NEG_X, Vec3::Y).1);
+        // Nor on the underside of something (but where up's that way).
+        assert!(!bounce(Vec3::new(0.3, 0.1, 0.0), Vec3::NEG_Y, Vec3::Y).1 && bounce(Vec3::new(0.3, 0.1, 0.0), Vec3::NEG_Y, Vec3::NEG_Y).1);
+    }
+
+    /// What [`fly`] needs, shells flying through `world`.
+    fn flying(world: CollisionWorld) -> World {
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(DT));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings::default());
+        // (The player well out of the way.)
+        let mut player = Player::default();
+        player.pos = Vec3::new(0.0, 500.0, 0.0);
+        w.insert_resource(player);
+        w.insert_resource(world);
+        w.insert_resource(Blasts::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(Props::default());
+        w.insert_resource(crate::sfx::Sfx::default());
+        w
+    }
+
+    /// A `kind` from `from` at `vel`, the player's, flown frame by frame
+    /// through `w` for at most `frames`: where it was each frame, until it
+    /// went off (and where).
+    fn flown(w: &mut World, kind: ShellKind, from: Vec3, vel: Vec3, frames: usize) -> (Vec<Vec3>, Option<Vec3>) {
+        use bevy::ecs::system::RunSystemOnce;
+        let owner = Owner { by: Who::Player, side: Side::Ally, damage: 50.0 };
+        let shell = Shell { kind, owner, pos: from, vel, age: 0.0, resting: false, trail: 0.0 };
+        let e = w.spawn((shell, Transform::from_translation(from))).id();
+        let mut path = Vec::new();
+        for _ in 0..frames {
+            w.run_system_once(fly).unwrap();
+            if let Some(blast) = w.resource_mut::<Blasts>().0.pop() {
+                return (path, Some(blast.at));
+            }
+            path.push(w.get::<Shell>(e).unwrap().pos);
+        }
+        (path, None)
+    }
+
+    #[test]
+    fn a_grenade_lobbed_round_a_little_planetoid_comes_down_on_it_further_round() {
+        // Lobbed hard along the ground of a ball 10 m round: it falls back
+        // to the ball (always towards it), touching down past its side,
+        // further round than anything falling straight down could, and goes
+        // off on it, having bounced about on it.
+        let (from, vel) = (Vec3::new(0.0, 10.6, 0.0), Vec3::new(16.0, 4.0, 0.0));
+        let touched = |path: &[Vec3]| path.iter().copied().find(|p| p.length() < 10.1);
+        let mut w = flying(crate::effects::ball_world(10.0, None));
+        let (path, went) = flown(&mut w, ShellKind::Grenade, from, vel, 300);
+        let down = touched(&path).expect("came down on it");
+        let went = went.expect("went off");
+        assert!(path.iter().all(|p| p.length() < 18.0) && (went.length() - 10.0).abs() < 0.3, "went off at {went}, after {path:?}");
+        assert!(down.y < 0.0 && down.z.abs() < 1e-3, "came down at {down}");
+        // Falling straight down, the same throw misses it, or touches down
+        // on its top.
+        let mut straight = crate::effects::ball_world(10.0, None);
+        straight.pull = Default::default();
+        let (path, _) = flown(&mut flying(straight), ShellKind::Grenade, from, vel, 300);
+        assert!(touched(&path).is_none_or(|p| p.y > 0.0), "straight down onto {:?}", touched(&path));
+        // Under it, let go of, it falls up to it there, and lies still.
+        let under = Vec3::new(0.3, -12.0, 0.0);
+        let (path, went) = flown(&mut w, ShellKind::Grenade, under, Vec3::ZERO, 300);
+        let rest = *path.last().unwrap();
+        assert!(went.is_some_and(|at| at.distance(rest) < 0.2) && (rest.length() - 10.0).abs() < 0.1 && rest.y < -9.9, "lay at {rest}");
+        // A glob spat off round it bursts where it lands on it.
+        let (path, went) = flown(&mut w, ShellKind::Glob, from, Vec3::new(9.0, 2.0, 0.0), 300);
+        assert!(went.is_some_and(|at| (at.length() - 10.0).abs() < 0.2 && at.x > 5.0), "burst at {went:?} after {path:?}");
+    }
+
+    #[test]
+    fn grenades_fly_over_level_ground_as_they_always_did() {
+        // Every step of the way down to the floor, to the last bit as
+        // before: falling straight down at the grenade's pull.
+        let mut w = flying(floor());
+        let (mut pos, mut vel) = (Vec3::new(-20.0, 1.5, 0.3), Vec3::new(9.0, 6.0, -1.0));
+        let (path, _) = flown(&mut w, ShellKind::Grenade, pos, vel, 40);
+        for p in path.iter().take_while(|p| p.y > 0.2) {
+            vel.y -= GRENADE.1 * DT;
+            pos += vel * DT;
+            assert_eq!(*p, pos);
+        }
+        assert!(path.iter().take_while(|p| p.y > 0.2).count() > 30);
+    }
+
+    #[test]
+    fn a_blast_under_a_planetoid_throws_what_is_by_it_off_the_ground_there() {
+        // Standing on the underside of a ball, the body's up is down: a
+        // blast at its feet throws it off the ground that way, and one
+        // beside it away and "up" too.
+        let mut world = crate::effects::ball_world(10.0, None);
+        let middle = Vec3::new(0.0, -10.0 - HALF - RADIUS, 0.0);
+        let body = (middle + Vec3::Y * HALF, middle - Vec3::Y * HALF, RADIUS);
+        let (_, push) = caught(&mut world, &blast(Vec3::new(0.0, -10.05, 0.0)), body, middle).expect("caught");
+        assert!(push.normalize().dot(Vec3::NEG_Y) > 0.99 && push.length() > 12.0, "{push}");
+        let (_, push) = caught(&mut world, &blast(Vec3::new(1.5, -10.1, 0.0)), body, middle).expect("caught");
+        assert!(push.x < -3.0 && push.y < -2.0, "{push}");
+        assert_eq!(thrown(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)), thrown_up(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), Vec3::Y));
     }
 }

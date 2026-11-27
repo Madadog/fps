@@ -19,6 +19,11 @@
 //! the air, and follow the bumps of the ground; and onto what's drawn just
 //! over the ground ([`Decals`]: a city's roads and paving), or they'd be
 //! under that.
+//!
+//! What falls (pieces, sparks, splinters) falls towards whatever's nearest,
+//! and what rises (smoke, flames) rises away from it, as the world pulls
+//! where each is ([`pulled`]): straight down in most worlds, round a
+//! planetoid on one of those.
 
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -36,10 +41,20 @@ use crate::enemies::{COLORS, Side};
 use crate::explosives::ShellAssets;
 use crate::maze::Rng;
 use crate::player::GRAVITY;
+use crate::procedural::pull::Field;
 use crate::{CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
 /// Holes kept; more and the oldest go.
 const HOLES: usize = 250;
+
+/// How something at `p` that falls at `gravity` (m/s²) on level ground is
+/// sped up there by `field`: towards whatever's nearest, less between
+/// surfaces that pull different ways ([`Field::at`]); below zero, away
+/// from it (smoke rising). In a level world, straight down at `gravity`.
+pub fn pulled(field: &Field, p: Vec3, gravity: f32) -> Vec3 {
+    let pull = field.at(p);
+    pull.up * (-gravity * pull.strength)
+}
 
 /// What the world draws just over its solid surfaces, not solid itself (a
 /// city's paving, asphalt, markings and grass: `procedural::World::decals`),
@@ -465,7 +480,7 @@ fn burst(
         spray(&mut commands, &assets, &mut effects.rng, &impact, eye);
     }
     for (kind, at, dir) in std::mem::take(&mut effects.bursts) {
-        let dir = dir.normalize_or(Vec3::Y);
+        let dir = dir.try_normalize().unwrap_or_else(|| surfaces.0.pull.up(at));
         let bursts: &[(Bit, usize, f32)] = match kind {
             Burst::Trail => &[(Bit::Smoke, 1, 0.5), (Bit::Ember, 1, 0.4)],
             Burst::Zap => &[(Bit::Zap, 8, 1.0)],
@@ -485,8 +500,11 @@ fn burst(
     }
     for (at, radius, splat) in std::mem::take(&mut effects.blasts) {
         let near = eye.map_or(1.0, |eye| (eye.distance(at) / 2.0).clamp(0.3, 1.0));
+        // (Up and down as the world has them there.)
+        let frame = surfaces.0.pull.frame(at);
+        let up = frame.up();
         if splat {
-            scatter(&mut commands, &assets, &mut effects.rng, Bit::Goo, 26, at, (Vec3::Y, 1.2), near);
+            scatter(&mut commands, &assets, &mut effects.rng, Bit::Goo, 26, at, (up, 1.2), near);
             continue;
         }
         // The ball of fire and its light; what flies off; and a scorch on
@@ -501,11 +519,11 @@ fn burst(
             shadow_maps_enabled: false,
             ..default()
         };
-        commands.spawn((MazeEntity, light, Transform::from_translation(at + Vec3::Y * 0.3), Flash { age: 0.0, peak: 900_000.0 * radius }));
+        commands.spawn((MazeEntity, light, Transform::from_translation(at + up * 0.3), Flash { age: 0.0, peak: 900_000.0 * radius }));
         for (bit, count, spread) in [(Bit::Spark, 16, 1.2), (Bit::Ember, 14, 1.1), (Bit::Smoke, 12, 1.0), (Bit::Dust, 8, 1.0)] {
-            scatter(&mut commands, &assets, &mut effects.rng, bit, count, at, (Vec3::Y * 0.5, spread), near);
+            scatter(&mut commands, &assets, &mut effects.rng, bit, count, at, (up * 0.5, spread), near);
         }
-        let ways = [Vec3::NEG_Y, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z, Vec3::Y];
+        let ways = [Vec3::NEG_Y, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z, Vec3::Y].map(|way| frame.out(way));
         let reach = radius * 0.45;
         let nearest = ways
             .into_iter()
@@ -745,6 +763,7 @@ fn particles(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<GameState>,
+    world: Res<CollisionWorld>,
     camera: Query<&Transform, (With<MainCamera>, Without<Particle>)>,
     mut bits: Query<(Entity, &mut Particle, &mut Transform)>,
 ) {
@@ -760,9 +779,7 @@ fn particles(
             commands.entity(entity).try_despawn();
             continue;
         }
-        p.vel.y -= p.gravity * dt;
-        p.vel *= (-p.drag * dt).exp();
-        tf.translation += p.vel * dt;
+        tf.translation = drift(p, tf.translation, &world.pull, dt);
         let near = eye.map_or(1.0, |eye| (eye.distance(tf.translation) / 1.5).min(1.0));
         let size = p.size * (1.0 - p.age / p.life).sqrt() * near;
         match p.vel.try_normalize().filter(|_| p.streak) {
@@ -776,6 +793,16 @@ fn particles(
             }
         }
     }
+}
+
+/// A particle at `at` going on for `dt`: falling (or rising) as `field`
+/// pulls there, slowed by the air. Where it gets to.
+fn drift(p: &mut Particle, at: Vec3, field: &Field, dt: f32) -> Vec3 {
+    if p.gravity != 0.0 {
+        p.vel += pulled(field, at, p.gravity) * dt;
+    }
+    p.vel *= (-p.drag * dt).exp();
+    at + p.vel * dt
 }
 
 /// Pieces of what was torn apart fly, bounce off what they hit, tumble,
@@ -818,18 +845,22 @@ fn debris(
     }
 }
 
-/// A piece moving on for `dt`: falling, bouncing off what it runs into
-/// (losing most of its speed into it, some along it), tumbling (turning, if
-/// flat), until it comes to rest on a floor.
+/// A piece moving on for `dt`: falling (towards whatever's nearest, as the
+/// world pulls where it is), bouncing off what it runs into (losing most of
+/// its speed into it, some along it), tumbling (turning, if flat), until it
+/// comes to rest on a floor (what faces up there).
 fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f32) {
     if d.resting || dt <= 0.0 {
         return;
     }
-    d.vel.y -= GRAVITY * dt;
     let from = tf.translation;
+    // (As [`pulled`] has it, and the way up here, at once.)
+    let pull = world.pull.at(from);
+    let up = pull.up;
+    d.vel += up * (-GRAVITY * pull.strength) * dt;
     let step = d.vel * dt;
     let reach = step.length() + d.radius;
-    let way = step.normalize_or(Vec3::NEG_Y);
+    let way = step.try_normalize().unwrap_or(-up);
     match world.ray(from, from + way * reach) {
         Some(hit) => {
             // Out to touching it, and bounce.
@@ -839,7 +870,7 @@ fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f3
             let along = d.vel - n * into;
             d.vel = along * SCRAPE - n * into.min(0.0) * BOUNCE;
             d.spin *= 0.6;
-            if d.vel.length() < SETTLE && n.y > 0.6 {
+            if d.vel.length() < SETTLE && n.dot(up) > 0.6 {
                 (d.resting, d.vel) = (true, Vec3::ZERO);
                 // (Lying flat on what it came to rest on.)
                 if let Some(axis) = d.thin {
@@ -975,6 +1006,21 @@ fn tracers(mut gizmos: Gizmos<EffectGizmos>, time: Res<Time>, game: Res<GameStat
     }
 }
 
+/// A world of one smooth ball of `radius` about the origin, as the game
+/// makes it (its ground, and its pull), and with `shell` the inside of a
+/// hollow ball of that radius round it too: for what falls and flies to be
+/// tried on.
+#[cfg(test)]
+pub fn ball_world(radius: f32, shell: Option<f32>) -> CollisionWorld {
+    use crate::procedural::{Kind, PlanetoidSettings, ProcSettings, Shell};
+    let (shell, shell_radius) = shell.map_or((Shell::None, 0.0), |r| (Shell::Sphere, r));
+    let planetoids = PlanetoidSettings { count: 1, variety: 0.0, shapes: 0.0, bumps: 0.0, trees: 0.0, size: radius, bridges: false, shell, shell_radius, shell_bumps: 0.0, ..default() };
+    let w = crate::procedural::generate(&ProcSettings { kind: Kind::Planetoids, planetoids, ..default() }, 1).expect("made");
+    let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+    world.pull = w.pull.clone();
+    world
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,6 +1054,93 @@ mod tests {
             assert!(tf.translation.y > 0.05 && tf.translation.x < 2.95, "through it, at {}", tf.translation);
         }
         assert!(bounced && d.resting && (tf.translation.y - 0.1).abs() < 0.02, "{} resting {}", tf.translation, d.resting);
+    }
+
+    #[test]
+    fn torn_pieces_fall_to_whatever_is_nearest_and_rest_on_it() {
+        // Beside a little planetoid, under it, and up in the shell round
+        // it: each falls to the nearest ground and lies there, as far off it
+        // as it's thick, near where it started round (not off down -y).
+        let mut world = ball_world(10.0, Some(40.0));
+        for (start, ground) in [(Vec3::new(12.5, 0.0, 0.0), 10.0), (Vec3::new(0.5, -12.0, 0.3), 10.0), (Vec3::new(0.0, 33.0, 2.0), 40.0)] {
+            let mut d = Debris::new(Vec3::new(0.0, 0.0, 1.5), Vec3::ONE * 9.0, 0.1, 10.0, false);
+            let mut tf = Transform::from_translation(start);
+            for _ in 0..400 {
+                tumble(&mut d, &mut tf, &mut world, 1.0 / 60.0);
+            }
+            let at = tf.translation;
+            let off = if ground > 20.0 { ground - at.length() } else { at.length() - ground };
+            assert!(d.resting && (off - 0.1).abs() < 0.03, "from {start}: at {at} ({off} m off the ground), resting {}", d.resting);
+            assert!(at.normalize().dot(start.normalize()) > 0.95, "from {start}: rolled round to {at}");
+        }
+    }
+
+    #[test]
+    fn sparks_fall_and_smoke_rises_as_the_world_pulls_where_they_are() {
+        let spark = |gravity: f32| Particle { vel: Vec3::ZERO, spin: Vec3::ZERO, age: 0.0, life: 1.0, size: 0.1, gravity, drag: 1.0, streak: false };
+        // Under a planetoid: sparks fall up onto it, smoke rises down off it.
+        let ball = Field::new(vec![crate::procedural::pull::Mass::ball(Vec3::ZERO, 10.0)]);
+        let under = Vec3::new(0.0, -11.0, 0.0);
+        let (mut falls, mut rises) = (spark(14.0), spark(-1.2));
+        let (mut a, mut b) = (under, under);
+        for _ in 0..20 {
+            a = drift(&mut falls, a, &ball, 1.0 / 60.0);
+            b = drift(&mut rises, b, &ball, 1.0 / 60.0);
+        }
+        assert!(a.y > under.y + 0.05 && b.y < under.y - 0.005 && a.x.abs() + a.z.abs() < 1e-5, "{a} {b}");
+        // In a level world, as they always did, to the last bit.
+        let level = Field::default();
+        for gravity in [14.0, -1.2, 0.0] {
+            let (mut p, mut at) = (Particle { vel: Vec3::new(1.5, 2.0, -0.7), ..spark(gravity) }, Vec3::new(3.0, 1.0, 2.0));
+            let (mut vel, mut was) = (p.vel, at);
+            for _ in 0..30 {
+                at = drift(&mut p, at, &level, 1.0 / 60.0);
+                vel.y -= gravity * (1.0 / 60.0);
+                vel *= (-p.drag * (1.0 / 60.0)).exp();
+                was += vel * (1.0 / 60.0);
+                assert_eq!((at, p.vel), (was, vel));
+            }
+        }
+    }
+
+    /// What [`burst`] needs, with `world` to blast in.
+    fn blasting(world: CollisionWorld) -> World {
+        let mut w = World::new();
+        w.insert_resource(Effects::default());
+        w.insert_resource(Assets::<Mesh>::default());
+        let h = Handle::<StandardMaterial>::default;
+        let (holes, fire) = (vec![h()], vec![h(); FIRE_FRAMES]);
+        w.insert_resource(EffectAssets { quad: default(), holes, bit: default(), bits: std::array::from_fn(|_| h()), fire, scorch: h() });
+        w.insert_resource(world);
+        w.insert_resource(Decals::default());
+        w.insert_resource(Props::default());
+        w
+    }
+
+    #[test]
+    fn a_blast_scorches_the_ground_under_it_and_throws_up_off_it_on_any_side_of_a_planetoid() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Under a planetoid and over a level floor: the scorch on the
+        // ground nearest (up, or down), the flash over the blast and what
+        // flies off thrown up off the ground, as up is there.
+        let floor = |y: f32| {
+            let p = |x: f32, z: f32| Vec3::new(x, y, z);
+            vec![[p(-9.0, -9.0), p(-9.0, 9.0), p(9.0, 9.0)], [p(-9.0, -9.0), p(9.0, 9.0), p(9.0, -9.0)]]
+        };
+        for (world, at, up, ground) in [
+            (ball_world(10.0, None), Vec3::new(0.0, -10.8, 0.0), Vec3::NEG_Y, Vec3::new(0.0, -10.0, 0.0)),
+            (CollisionWorld::new(floor(0.0), 2.0), Vec3::new(1.0, 0.8, 2.0), Vec3::Y, Vec3::new(1.0, 0.0, 2.0)),
+        ] {
+            let mut w = blasting(world);
+            w.resource_mut::<Effects>().blast(at, 4.5, false);
+            w.run_system_once(burst).unwrap();
+            let scorches: Vec<Vec3> = w.query_filtered::<&Transform, (With<Mesh3d>, Without<Fireball>, Without<Particle>)>().iter(&w).map(|t| t.translation).collect();
+            assert!(scorches.len() == 1 && scorches[0].distance(ground) < 0.05, "blast at {at}: scorches at {scorches:?}");
+            let flash = w.query::<(&Flash, &Transform)>().single(&w).unwrap().1.translation;
+            assert!(flash.distance(at + up * 0.3) < 1e-4, "blast at {at}: flash at {flash}");
+            let thrown: Vec3 = w.query::<&Particle>().iter(&w).map(|p| p.vel.normalize()).sum();
+            assert!(thrown.normalize().dot(up) > 0.25, "blast at {at}: thrown {thrown}");
+        }
     }
 
     #[test]

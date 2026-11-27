@@ -516,7 +516,7 @@ fn footsteps(
     let air = walking && !held && !p.swimming && p.sling.is_none();
     if walking && p.landed > 3.0 {
         sfx.cue(Sound::Land, None, (p.landed / 14.0).clamp(0.3, 1.5), 1.0);
-    } else if air && !steps.air && p.vel.y > 3.0 {
+    } else if air && !steps.air && p.frame.rise(p.vel) > 3.0 {
         sfx.play(Sound::Jump);
     }
     steps.air = air;
@@ -530,7 +530,7 @@ fn footsteps(
     }
     steps.dashing = dashing;
     // A step every stride's half, on foot on the ground.
-    let speed = Vec2::new(p.vel.x, p.vel.z).length();
+    let speed = p.frame.flat(p.vel).length();
     if walking && p.grounded && !p.riding && speed > 0.8 {
         steps.walked += speed * time.delta_secs();
         let stride = 0.75 + 0.09 * speed.min(10.0);
@@ -585,7 +585,7 @@ fn loops(
             },
             Loop::Board => {
                 let on = player.riding && player.hover.is_some() && player.seat.is_none();
-                let speed = Vec2::new(player.vel.x, player.vel.z).length();
+                let speed = player.frame.flat(player.vel).length();
                 (if on { 0.5 + 0.5 * (speed / settings.board_speed.max(1.0)).min(1.5) } else { 0.0 }, 0.8 + 0.035 * speed.min(25.0))
             }
             Loop::Gravity => (if grip.holding() { 1.0 } else { 0.0 }, 1.0 + 0.3 * grip.strain()),

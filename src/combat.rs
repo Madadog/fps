@@ -1015,7 +1015,7 @@ fn fire(
     // The railgun kicks: back along the shot, and off the ground a little
     // (so the shove carries) if it was stood on.
     if weapon == Weapon::Rail && settings.rail_kick > 0.0 && player.seat.is_none() {
-        let lift = if player.grounded { Vec3::Y * (settings.rail_kick * 0.25) } else { Vec3::ZERO };
+        let lift = if player.grounded { player.up() * (settings.rail_kick * 0.25) } else { Vec3::ZERO };
         player.launch(-aim * settings.rail_kick + lift);
     }
     alert(&mut creatures, player.pos);
@@ -1107,11 +1107,13 @@ fn suffer(
     respawn(&mut player, current.as_deref(), &mut creatures);
 }
 
-/// Back to the start, and the enemies' hunt off: any lurking at the start go
-/// back where they came from.
+/// Back to the start (standing as the world has up there), and the enemies'
+/// hunt off: any lurking at the start go back where they came from.
 fn respawn(player: &mut Player, current: Option<&CurrentWorld>, creatures: &mut Query<&mut Creature>) {
     let Some(current) = current else { return };
-    player.place(current.cell_eye(current.start()), current.start_facing());
+    let eye = current.cell_eye(current.start());
+    player.frame = crate::procedural::pull::Frame::upright(current.up(eye));
+    player.place(eye, current.start_facing());
     let start = player.pos;
     for mut c in creatures.iter_mut() {
         let b = &mut c.brain;
@@ -1233,7 +1235,7 @@ fn show_weapon(
     // (Still while the game's paused, as the models are.)
     let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     held.time += dt;
-    let speed = Vec2::new(player.vel.x, player.vel.z).length();
+    let speed = player.frame.flat(player.vel).length();
     held.bob += dt * speed * 1.3;
     // Ease the sway in and out rather than snapping.
     let target = if player.striding() { 1.0 } else { 0.0 };
@@ -1380,6 +1382,27 @@ mod tests {
         w.resource_mut::<Combat>().hurt(150.0);
         w.run_system_once(suffer).unwrap();
         assert!(!w.resource::<Player>().dead && w.resource::<Player>().eye().distance(start) < 0.01);
+    }
+
+    #[test]
+    fn coming_back_to_life_on_a_planetoid_the_body_stands_as_up_is_at_the_start() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::procedural::{Kind, ProcSettings};
+        // Died standing on the side of one (along x): back at the start,
+        // standing as the world has up there.
+        let procedural = ProcSettings { kind: Kind::Planetoids, ..default() };
+        let settings = crate::MazeSettings { category: crate::Category::Procedural, procedural, seed: 2, ..default() };
+        let w = crate::procedural::generate(&settings.procedural, 2).expect("made");
+        let current = CurrentWorld { level: crate::Level::Procedural(Box::new(w)), settings, generation_ms: 0.0, triangles: 0, vertices: 0 };
+        let up = current.up(current.cell_eye(current.start()));
+        let mut w = World::new();
+        let mut player = Player::default();
+        player.frame = crate::procedural::pull::Frame::upright(Vec3::X);
+        w.insert_resource(player);
+        w.insert_resource(current);
+        w.run_system_once(|mut p: ResMut<Player>, c: Res<CurrentWorld>, mut q: Query<&mut Creature>| respawn(&mut p, Some(&c), &mut q)).unwrap();
+        let frame = w.resource::<Player>().frame;
+        assert!(frame.up().distance(up) < 1e-5 && up.distance(Vec3::X) > 0.1, "standing along {} where up is {up}", frame.up());
     }
 
     #[test]

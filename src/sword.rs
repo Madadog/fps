@@ -196,10 +196,10 @@ pub fn wield(
             if c.brain.wound(h.part, settings.sword_damage * times, Who::Player) {
                 combat.kills += 1;
             }
-            let flat = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
+            let flat = player.frame.flat(dir).normalize_or_zero();
             // (Thrown up a little too, the harder the more, to clear the
             // ground rather than plough along it.)
-            let lift = Vec3::Y * (0.15 * (force.min(60.0) - 1.0) / 59.0);
+            let lift = player.up() * (0.15 * (force.min(60.0) - 1.0) / 59.0);
             let throw = ((sweep * 0.6 + flat).normalize_or(flat) + lift).normalize_or(flat) * (THROW * force).min(THROW_LIMIT);
             c.brain.struck(eye + dir * d, dir, settings.sword_damage * times, throw);
             sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
