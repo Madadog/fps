@@ -81,6 +81,9 @@ const STEP: f32 = 1.0 / 60.0;
 /// What a prop's body is marked with ([`RigidBody::user_data`]), so the
 /// props' own settings reach them all and nothing else.
 const PROP: u128 = 1;
+/// What a warp's end's body is marked with, in the low bits of its
+/// [`RigidBody::user_data`], its entity's bits above them ([`warp_of`]).
+const WARP: u128 = 2;
 /// Characters' capsules as the props see them are this much thinner than
 /// they are, so one leaning on a prop doesn't nudge it along.
 const SKIN: f32 = 0.015;
@@ -131,6 +134,12 @@ const LIMBS: Group = Group::GROUP_5;
 
 fn groups(member: Group, filter: Group) -> InteractionGroups {
     InteractionGroups::new(member, filter, InteractionTestMode::And)
+}
+
+/// Whose warp's end `body` is, if it's one's: its entity's bits (see
+/// [`Physics::add_warp`]). (Not a prop's, nor anything else's.)
+pub fn warp_of(body: &RigidBody) -> Option<u64> {
+    (body.user_data & u64::MAX as u128 == WARP).then_some((body.user_data >> 64) as u64)
 }
 
 /// Characters stop props that come at them, but don't shove them or press
@@ -514,7 +523,8 @@ impl Physics {
             || s.sleep_speed != self.settings.sleep_speed
             || s.sleep_time != self.settings.sleep_time;
         if props {
-            for h in self.bodies(|b| b.user_data == PROP) {
+            // (A warp's end that falls is simulated as a prop is.)
+            for h in self.bodies(|b| b.user_data == PROP || (warp_of(b).is_some() && b.is_dynamic())) {
                 let Some(b) = self.world.bodies.get_mut(h) else { continue };
                 s.tune(b);
                 if !s.sleep {
@@ -985,6 +995,46 @@ impl Physics {
         let shape = shape.collision_groups(groups(CHARACTERS, PROPS)).active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
         self.world.insert_collider(shape, Some(body));
         body
+    }
+
+    /// A warp's end ([`crate::warps`]), `half` its size each way, at `pos`
+    /// turned `rot`, marked as the warp `id`'s (its entity's bits: see
+    /// [`warp_of`]). With no frame (`bars` none) it has nothing to meet
+    /// anything with (but some weight, and none of it pulled down, for
+    /// being carried); with one, four steel bars that thick round it
+    /// ([`crate::procedural::warp::bars`]), met as props are met. Fixed
+    /// where it is (as [`Physics::freeze`] fixes a prop), unless it's
+    /// framed and `falls`: then it's simulated as a prop is.
+    pub fn add_warp(&mut self, pos: Vec3, rot: Quat, half: Vec2, bars: Option<f32>, falls: bool, id: u64) -> RigidBodyHandle {
+        let falls = falls && bars.is_some();
+        let builder = if falls { RigidBodyBuilder::dynamic() } else { RigidBodyBuilder::fixed() };
+        let mut body = builder.pose(Pose::from_parts(pos, rot)).user_data(WARP | (id as u128) << 64).build();
+        if falls {
+            self.settings.tune(&mut body);
+        }
+        let Some(thick) = bars else {
+            let heft = MassProperties::new(Vec3::ZERO, 20.0, Vec3::splat(5.0));
+            body.set_additional_mass_properties(heft, false);
+            body.set_gravity_scale(0.0, false);
+            return self.world.insert_body(body);
+        };
+        let body = self.world.insert_body(body);
+        for (middle, h) in crate::procedural::warp::bars(half, thick) {
+            let bar = ColliderBuilder::cuboid(h.x, h.y, h.z)
+                .translation(middle)
+                .density(Stuff::Steel.density())
+                .friction(Stuff::Steel.friction())
+                .restitution(Stuff::Steel.bounce())
+                .collision_groups(groups(PROPS, PROPS | WORLD | CHARACTERS | VEHICLES | LIMBS));
+            self.world.insert_collider(bar, Some(body));
+        }
+        body
+    }
+
+    /// Whether `body` is a warp's end's.
+    #[allow(dead_code)]
+    pub fn is_warp(&self, body: RigidBodyHandle) -> bool {
+        self.world.bodies.get(body).is_some_and(|b| warp_of(b).is_some())
     }
 
     /// A character's stand-in, for joints to hold ([`crate::props`] moves it

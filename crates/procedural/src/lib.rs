@@ -56,6 +56,7 @@ pub mod surf;
 mod terrain;
 mod testbed;
 mod valley;
+pub mod warp;
 mod waves;
 
 use std::cmp::Ordering;

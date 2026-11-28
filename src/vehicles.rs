@@ -4872,7 +4872,7 @@ fn put_back(world: &mut CollisionWorld, cubes: &mut Props, driven: Option<Entity
 
 /// Once the cubes have moved (and rebuilt the world's boxes), the vehicles'
 /// go back in.
-fn register(driving: Res<Driving>, mut cubes: ResMut<Props>, mut world: ResMut<CollisionWorld>, rides: Query<(Entity, &Ride)>) {
+pub(crate) fn register(driving: Res<Driving>, mut cubes: ResMut<Props>, mut world: ResMut<CollisionWorld>, rides: Query<(Entity, &Ride)>) {
     put_back(&mut world, &mut cubes, driving.vehicle, rides.iter().map(|(e, r)| (e, r.v.clone())));
 }
 

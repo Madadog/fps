@@ -142,6 +142,21 @@
 //!   and of what the menu says, or cube, a crate as big as cube says; N
 //!   and R may be left out, for one at the point, e.g.
 //!   drop=cube*300@0,40,0~10;ball@12,0,0)
+//! * warps: warp (END>END;END>END...: pairs of warps' ends put up at the
+//!   second frame, when `ahead`'s things are; the first END of each is its
+//!   first end, the way in of a one-way pair. An END is SPOT, the end's
+//!   middle (any point, as above), or SPOT/FACING, FACING which way its
+//!   front faces: north, south, east, west, up or down (-z, +z, +x, -x, +y,
+//!   -y), YAW,PITCH in degrees as the view turns (0,0 faces north, 90,0
+//!   west, 0,90 up), or a SPOT it faces; with none, it stands upright facing
+//!   the start. Its length is along the way up there, or north if it faces
+//!   up or down. They're named w1a, w1b, w2a... (the first pair's first
+//!   end, its second, the next pair's first...), and `w1a^r,u,b` is in an
+//!   end's own axes: right across it, up along it, back out of its front;
+//!   e.g. warp=0,1.1,-5/south>6,1.1,-9/west;0,0.01,-3/up>a1+-0.5,1.2,0/east
+//!   cam.side=w1a^0,0.5,5>w1a), warpsize (W,L: how wide and long, m;
+//!   1.4,2.2 by default), warpway (one|two), warpframe (0|1: framed),
+//!   warpfalls (0|1: framed ones fall)
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open,
 //!   aside = open beside the world, as after a click on it: the mouse aims),
 //!   tab (a page of the menu by the start of its name: world, player,
@@ -237,7 +252,9 @@
 //!   revs up near wear burning lamps lid props joins edits note error frozen
 //!   free glider rope chain (the ball and chain cannon's: in, or how much
 //!   chain's out, taut or winding, the ball's place and how far it is)
-//!   menus physics slowest; a picture's files always; else
+//!   menus physics slowest warps (each warp's end, by entity: its middle,
+//!   which way its front faces, open or closed, its body fixed or free;
+//!   and how many ends the collision world has); a picture's files always; else
 //!   all; edits is what's been changed of the world: pieces up, squares of
 //!   it drawn on their own, plots of the simulation's world waiting to be
 //!   made again, strokes kept to take back; and how many plots that world
@@ -540,6 +557,57 @@ fn tracks(list: &str) -> Vec<(Spot, u32, u32)> {
     items(list).into_iter().filter_map(|(what, when)| Some((Spot::parse(&what)?, span(&when)?))).map(|(s, (a, b))| (s, a, b)).collect()
 }
 
+/// Which way a warp's end put up by `warp=` faces.
+#[derive(Clone, Debug, PartialEq)]
+enum Facing {
+    /// Upright, towards the start.
+    Start,
+    /// Along this.
+    Way(Vec3),
+    /// Turned to this heading and tipped up so far (radians), as the view.
+    Turned(f32, f32),
+    /// Towards this.
+    Towards(Spot),
+}
+
+impl Facing {
+    /// `north` ... `down`, `YAW,PITCH` (degrees), or a point; none, upright
+    /// towards the start.
+    fn parse(text: Option<&str>) -> Option<Facing> {
+        let Some(text) = text else { return Some(Facing::Start) };
+        let way = match text {
+            "north" => Vec3::NEG_Z,
+            "south" => Vec3::Z,
+            "east" => Vec3::X,
+            "west" => Vec3::NEG_X,
+            "up" => Vec3::Y,
+            "down" => Vec3::NEG_Y,
+            _ => {
+                let n: Option<Vec<f32>> = text.split(',').map(|x| x.trim().parse().ok()).collect();
+                return match n {
+                    Some(n) if n.len() == 2 => Some(Facing::Turned(n[0].to_radians(), n[1].to_radians())),
+                    _ => Spot::parse(text).map(Facing::Towards),
+                };
+            }
+        };
+        Some(Facing::Way(way))
+    }
+}
+
+/// `warp=END>END;...`: each pair's ends, where (the middle) and which way
+/// each faces (`SPOT` or `SPOT/FACING`).
+fn warp_pairs(list: &str) -> Vec<[(Spot, Facing); 2]> {
+    let end = |text: &str| {
+        let (spot, facing) = text.split_once('/').map_or((text, None), |(s, f)| (s, Some(f)));
+        Some((Spot::parse(spot)?, Facing::parse(facing)?))
+    };
+    list.split(';').filter_map(|pair| {
+        let (a, b) = pair.split_once('>')?;
+        Some([end(a)?, end(b)?])
+    })
+    .collect()
+}
+
 /// `cam.NAME=FROM>TARGET`s: each onlooking camera's name, where it is and
 /// what it looks at.
 fn cameras(preset: &[(String, String)]) -> Vec<(String, Spot, Spot)> {
@@ -644,7 +712,7 @@ impl Plugin for DebugPlugin {
             // Nothing from the desk gets in; the script's keys go down as
             // real ones would, before anything looks at them.
             .add_systems(PreUpdate, (deaf.before(InputSystems), hold_keys.after(InputSystems)))
-            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet)))
+            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot)))
             .add_systems(PostUpdate, (layers, onlook).chain().before(TransformSystems::Propagate));
     }
 }
@@ -1689,7 +1757,7 @@ fn shoot(
     (mut props, mut meshes, mut world): (ResMut<Props>, ResMut<Assets<Mesh>>, ResMut<CollisionWorld>),
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving, mut edits): (ResMut<SpawnSettings>, Res<Driving>, ResMut<crate::edit::Edits>),
-    (creatures, onlookers): (Query<&Creature>, Query<&Onlooker>),
+    (creatures, onlookers, warp_ends): (Query<&Creature>, Query<&Onlooker>, Query<(Entity, &crate::warps::Warp)>),
     (mut exit, mut egui): (MessageWriter<AppExit>, bevy_egui::EguiContexts),
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
@@ -2000,6 +2068,7 @@ fn shoot(
             ("menus", format!("menus {menus:.1?}")),
             ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}; the field's pull, last frame {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands, props.physics.pulling)),
             ("slowest", format!("slowest {:.2}", readout.slowest)),
+            ("warps", warps_line(&warp_ends, &props, &world)),
         ];
         if pictured {
             let files: Vec<&str> = std::iter::once(path.as_str()).chain(theirs.iter().map(|t| t.0.as_str())).collect();
@@ -2026,6 +2095,85 @@ fn shoot(
             warn!("harness: only {} of {} pictures saved", shot.saved, shot.asked);
         }
         exit.write(AppExit::Success);
+    }
+}
+
+/// The log's `warps`: each warp's end (by entity), its middle, which way
+/// its front faces, whether it's open (as the collision world has it) and
+/// whether its body's fixed; and how many ends the collision world has.
+fn warps_line(ends: &Query<(Entity, &crate::warps::Warp)>, props: &Props, world: &CollisionWorld) -> String {
+    let mut all: Vec<(Entity, &crate::warps::Warp)> = ends.iter().collect();
+    all.sort_by_key(|(e, _)| *e);
+    let each: Vec<String> = all
+        .iter()
+        .map(|(e, w)| {
+            let (at, rot) = props.physics.pose(w.body).unwrap_or_default();
+            let open = world.warps.find(e.to_bits()).is_some_and(|i| world.warps.open(i));
+            let fixed = if props.physics.frozen(w.body) { "fixed" } else { "free" };
+            format!("{at:.2?} facing {:.2?} {} {fixed}", rot * Vec3::Z, if open { "open" } else { "closed" })
+        })
+        .collect();
+    format!("warps {} gates [{}]", world.warps.gates().len(), each.join(", "))
+}
+
+/// `warp=`'s pairs put up, once the world's there (at the second frame,
+/// after `ahead`'s things, which their places may name): made as
+/// `warpsize`, `warpway`, `warpframe` and `warpfalls` say, and named w1a,
+/// w1b, w2a... A pair whose places name nothing there is left out, and
+/// said so.
+#[allow(clippy::too_many_arguments)]
+fn put_warps(
+    mut commands: Commands,
+    mut shot: ResMut<Shot>,
+    player: Res<Player>,
+    world: Res<CollisionWorld>,
+    mut set: ParamSet<(Things, ResMut<Props>)>,
+    looks: Option<Res<crate::warps::WarpLooks>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    if shot.frame != 2 || set.p0().current.is_none() {
+        return;
+    }
+    let pairs = warp_pairs(shot.get("warp").unwrap_or(""));
+    let Some(looks) = looks.filter(|_| !pairs.is_empty()) else { return };
+    let size = shot.get("warpsize").and_then(|s| s.split_once(',')).and_then(|(w, l)| Some(Vec2::new(w.parse().ok()?, l.parse().ok()?)));
+    let pair = crate::warps::Pair {
+        size: size.unwrap_or(crate::warps::Pair::default().size),
+        two_way: shot.get("warpway") != Some("one"),
+        frame: shot.get("warpframe") == Some("1"),
+        falls: shot.get("warpfalls") == Some("1"),
+    };
+    // Where each end goes, as the names find things now.
+    let mut placed = Vec::new();
+    {
+        let things = set.p0();
+        let start = things.find(&player, &shot.named, "start").map(|s| s.0);
+        for (k, ends) in pairs.iter().enumerate() {
+            let mut poses = Vec::new();
+            for (spot, facing) in ends {
+                let Some((at, _)) = shot.find(&things, &player, spot) else { break };
+                let up = world.pull.up(at);
+                let front = match facing {
+                    Facing::Way(way) => Some(*way),
+                    Facing::Turned(yaw, pitch) => Some(crate::procedural::pull::Frame::upright(up).look(*yaw, *pitch) * Vec3::NEG_Z),
+                    Facing::Towards(to) => shot.find(&things, &player, to).map(|(to, _)| to - at),
+                    Facing::Start => start.map(|s| (s - at) - up * (s - at).dot(up)),
+                };
+                // (Facing nowhere in particular, at the start: north.)
+                let front = front.and_then(Vec3::try_normalize).unwrap_or(Vec3::NEG_Z);
+                poses.push((at, crate::procedural::warp::facing(front, up, Vec3::NEG_Z)));
+            }
+            match poses[..] {
+                [a, b] => placed.push((k, a, b)),
+                _ => info!("harness: warp pair {} not put up: its places name nothing there", k + 1),
+            }
+        }
+    }
+    let mut props = set.p1();
+    for (k, a, b) in placed {
+        let [first, second] = crate::warps::spawn_pair(&mut commands, &looks, &mut meshes, &mut props, pair, a, b);
+        shot.named.insert(format!("w{}a", k + 1), first);
+        shot.named.insert(format!("w{}b", k + 1), second);
     }
 }
 
@@ -2117,6 +2265,19 @@ mod tests {
         // No more than so many.
         let many = parse_preset(&(0..9).map(|k| format!("cam.c{k}=0,0,{k}>goal")).collect::<Vec<_>>().join(" "));
         assert_eq!(cameras(&many).len(), CAMERAS);
+    }
+
+    #[test]
+    fn warp_pairs_are_read_with_which_way_each_end_faces() {
+        let pairs = warp_pairs("0,1.1,-5/south>6,1.1,-9/west;a1+-0.5,1.2,0/90,10>w1a^0,0,3/player;goal>start/up");
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[0], [(Spot::At(Vec3::new(0.0, 1.1, -5.0)), Facing::Way(Vec3::Z)), (Spot::At(Vec3::new(6.0, 1.1, -9.0)), Facing::Way(Vec3::NEG_X))]);
+        assert_eq!(pairs[1][0], (Spot::Near("a1".into(), Vec3::new(-0.5, 1.2, 0.0)), Facing::Turned(90f32.to_radians(), 10f32.to_radians())));
+        assert_eq!(pairs[1][1], (Spot::Riding("w1a".into(), Vec3::new(0.0, 0.0, 3.0)), Facing::Towards(Spot::Thing("player".into()))));
+        assert_eq!(pairs[2], [(Spot::Thing("goal".into()), Facing::Start), (Spot::Thing("start".into()), Facing::Way(Vec3::Y))]);
+        // (What doesn't read is left out.)
+        assert!(warp_pairs("0,0,0>1,2;x>y/1,2,3,4;;0,0,0").is_empty());
+        assert_eq!(warp_pairs("1,2,3>4,5,6/7,8,9")[0][1].1, Facing::Towards(Spot::At(Vec3::new(7.0, 8.0, 9.0))));
     }
 
     #[test]

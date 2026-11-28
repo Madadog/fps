@@ -165,6 +165,14 @@ pub struct CollisionWorld {
     /// (level), but in a world with masses of its own. Whatever moves
     /// through the world has it from here.
     pub pull: crate::pull::Field,
+    /// The warps' ends in it ([`crate::warp`]): none, in most. Whatever
+    /// moves through the world, or looks through it, has them from here;
+    /// the game sets them each frame. An open one is a hole in what's
+    /// behind it for what's in front: a plain ray stops at it ([`Self::ray`]
+    /// and the rest), and a character's pushed out of nothing beyond it
+    /// ([`depenetrate_along`]). [`Self::ray_through`] and the like follow a
+    /// line on through.
+    pub warps: crate::warp::Warps,
     /// Moving boxes, refreshed every frame by the physics
     /// ([`Self::boxes`]), and where they are for finding those about
     /// something quickly (none: not worked out for them as they are now).
@@ -277,6 +285,7 @@ impl CollisionWorld {
             water: f32::NEG_INFINITY,
             surf: false,
             pull: Default::default(),
+            warps: Default::default(),
             boxes: Vec::new(),
             skip: 0..0,
             inside: 0..0,
@@ -782,8 +791,19 @@ impl CollisionWorld {
     }
 
     /// Like [`Self::raycast`], also telling which box (if any) was hit.
+    /// (Every plain ray stops short of the first open warp in its way, and
+    /// sees nothing beyond it: [`crate::warp::Warps::stop`].)
     pub fn ray(&mut self, from: Vec3, to: Vec3) -> Option<Hit> {
-        let mut best = self.raycast_static_tri(from, to).map(|(t, normal, tri)| Hit { t, normal, body: None, tri: Some(tri) });
+        match self.warps.stop(from, to) {
+            None => self.ray_plain(from, to),
+            Some(s) if s > 0.0 => self.ray_plain(from, from.lerp(to, s)).map(|h| Hit { t: h.t * s, ..h }),
+            Some(_) => None,
+        }
+    }
+
+    /// [`Self::ray`], as if there were no warps.
+    fn ray_plain(&mut self, from: Vec3, to: Vec3) -> Option<Hit> {
+        let mut best = self.static_tri_plain(from, to).map(|(t, normal, tri)| Hit { t, normal, body: None, tri: Some(tri) });
         // (Only those in the squares it crosses, and of those, those it comes
         // within the bounding sphere of: with many about, most are nowhere
         // near.)
@@ -835,6 +855,15 @@ impl CollisionWorld {
 
     /// As [`Self::raycast_static`], also telling which triangle.
     pub fn raycast_static_tri(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3, u32)> {
+        match self.warps.stop(from, to) {
+            None => self.static_tri_plain(from, to),
+            Some(s) if s > 0.0 => self.static_tri_plain(from, from.lerp(to, s)).map(|(t, normal, tri)| (t * s, normal, tri)),
+            Some(_) => None,
+        }
+    }
+
+    /// [`Self::raycast_static_tri`], as if there were no warps.
+    fn static_tri_plain(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3, u32)> {
         let d = to - from;
         let cell = 1.0 / self.inv_cell;
         // Clip the segment to the grid.
@@ -924,6 +953,91 @@ impl CollisionWorld {
         }
         self.raycast(p, Vec3::new(p.x, top, p.z)).is_some_and(|(_, n)| n.y > 0.0)
     }
+
+    /// A ray from `from` to `to` followed on through the warps it goes into
+    /// ([`crate::warp::Warps::legs`]), leg by leg, as [`Self::ray`] would
+    /// see each: what it hit first, if anything. With no warps in the way,
+    /// [`Self::ray`] exactly.
+    pub fn ray_through(&mut self, from: Vec3, to: Vec3) -> Through {
+        let legs = self.warps.legs(from, to);
+        for leg in &legs {
+            if let Some(hit) = self.ray(leg.from, leg.to) {
+                return Through { hit: Some(hit), leg: *leg, at: leg.at(hit.t), legs };
+            }
+        }
+        let leg = *legs.last();
+        Through { hit: None, leg, at: leg.to, legs }
+    }
+
+    /// Nothing solid on the straight line from `a` to `b` (where it ends,
+    /// as it goes on from `a`, not where `b` is), followed on through the
+    /// warps it goes into. Not if it goes into more in a row than are
+    /// followed ([`crate::warp::Legs::cut`]): it can't be seen that far.
+    pub fn clear_through(&mut self, a: Vec3, b: Vec3) -> bool {
+        let legs = self.warps.legs(a, b);
+        !legs.cut() && legs.iter().all(|leg| self.clear(leg.from, leg.to))
+    }
+
+    /// Whether something at `a` sees `b` (both real places), past glass
+    /// ([`Self::clear_past_glass`]), and where it sees it: straight, or
+    /// through one warp (see [`Self::sees_with`]).
+    pub fn sees(&mut self, a: Vec3, b: Vec3) -> Option<Seen> {
+        self.sees_with(a, b, |world, p, q| world.clear_past_glass(p, q))
+    }
+
+    /// [`Self::sees`], `clear` saying whether there's nothing in the way
+    /// from one point to another (a plain ray's test: [`Self::clear`],
+    /// [`Self::clear_past_glass`]). Straight on, if no open warp's in the
+    /// way and it's clear; else through the open warp it's seen through
+    /// shortest, if any: `b`'s image seen from `a` (where it seems to be:
+    /// aim there and a shot gets to it) is such that the line from `a` to it
+    /// goes into that warp first, and it's clear up to the warp and from
+    /// its other end to `b` (with no other warp on the way). One warp deep.
+    pub fn sees_with(&mut self, a: Vec3, b: Vec3, mut clear: impl FnMut(&mut CollisionWorld, Vec3, Vec3) -> bool) -> Option<Seen> {
+        if self.warps.stop(a, b).is_none() && clear(self, a, b) {
+            return Some(Seen { at: b, via: None, map: crate::warp::Map::SAME, dist: a.distance(b) });
+        }
+        let mut best: Option<Seen> = None;
+        for i in 0..self.warps.gates().len() as u32 {
+            if !self.warps.open(i) {
+                continue;
+            }
+            let image = self.warps.map(self.warps.gates()[i as usize].twin).point(b);
+            let dist = a.distance(image);
+            if best.is_some_and(|s| s.dist <= dist) {
+                continue;
+            }
+            let Some(p) = self.warps.pass(a, image).filter(|p| p.gate == i) else { continue };
+            let out = p.landed(p.at);
+            if self.warps.stop(out, b).is_none() && clear(self, a, p.at) && clear(self, out, b) {
+                best = Some(Seen { at: image, via: Some(i), map: p.map, dist });
+            }
+        }
+        best
+    }
+}
+
+/// A ray followed through the warps ([`CollisionWorld::ray_through`]):
+/// what it hit (its `t` along `leg`, the leg it hit on), where it ended (the
+/// hit, or the end of the last leg; in that leg's space), and all its legs.
+/// It went `leg.before + hit.t * leg.length()` in all.
+#[derive(Clone, Copy, Debug)]
+pub struct Through {
+    pub hit: Option<Hit>,
+    pub leg: crate::warp::Leg,
+    pub at: Vec3,
+    pub legs: crate::warp::Legs,
+}
+
+/// How something's seen ([`CollisionWorld::sees`]): where it seems to be
+/// (itself, or its image through a warp); through which warp's end, if
+/// one; from the looker's space to its; and how far along the line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seen {
+    pub at: Vec3,
+    pub via: Option<u32>,
+    pub map: crate::warp::Map,
+    pub dist: f32,
 }
 
 /// How far under a mass's smooth surface (m) something's looked at for
@@ -1363,6 +1477,9 @@ pub fn depenetrate_along(
         }
     }
     world.box_scratch = about;
+    // (What's through an open warp's opening from its middle is in the
+    // warp's hole, and doesn't count: see [`crate::warp::Warps::beyond`].)
+    let holes = !world.warps.is_empty();
     for _ in 0..MAX_PUSHES {
         let p0 = *pos - up * half;
         let p1 = *pos + up * half;
@@ -1379,7 +1496,7 @@ pub fn depenetrate_along(
             }
             let (ps, pt) = closest_segment_triangle(p0, p1, a, b, c);
             let d2 = ps.distance_squared(pt);
-            if d2 < best {
+            if d2 < best && !(holes && world.warps.beyond(*pos, pt)) {
                 best = d2;
                 deepest = Some((None, ti, ps, pt));
             }
@@ -1391,7 +1508,7 @@ pub fn depenetrate_along(
             if let Some(shape) = &shapes[j] {
                 let Some((dist, ps, pb, n)) = segment_contact(p0, p1, b, shape, r) else { continue };
                 let d2 = dist.max(0.0).powi(2);
-                if dist < r - 1e-4 && d2 < best {
+                if dist < r - 1e-4 && d2 < best && !(holes && world.warps.beyond(*pos, pb)) {
                     best = d2;
                     deepest = Some((Some(k), 0, ps, pb));
                     out = Some((n, r - dist));
@@ -1400,7 +1517,7 @@ pub fn depenetrate_along(
             }
             let (ps, pb) = closest_segment_box(p0, p1, b);
             let d2 = ps.distance_squared(pb);
-            if d2 < best {
+            if d2 < best && !(holes && world.warps.beyond(*pos, pb)) {
                 best = d2;
                 deepest = Some((Some(k), 0, ps, pb));
                 out = None;
@@ -1469,12 +1586,15 @@ pub fn depenetrate_cylinder_along(
         }
     }
     world.box_scratch = about;
+    // (Nor here does what's in an open warp's hole count.)
+    let holes = !world.warps.is_empty();
     for _ in 0..MAX_PUSHES {
         let at = Pose::from_parts(*pos, turn);
         // How deep, the way out, where on the surface, and whose.
         let mut deepest: Option<(f32, Vec3, Vec3, Option<u32>)> = None;
+        let (middle, warps) = (*pos, &world.warps);
         let mut meet = |depth: f32, normal: Vec3, point: Vec3, body: Option<u32>| {
-            if depth > 1e-4 && deepest.is_none_or(|d| depth > d.0) {
+            if depth > 1e-4 && deepest.is_none_or(|d| depth > d.0) && !(holes && warps.beyond(middle, point)) {
                 deepest = Some((depth, normal, point, body));
             }
         };
@@ -1851,6 +1971,276 @@ mod tests {
         assert!(under(&mut world, 2.3, 2.6).is_some_and(|(y, tri)| (y - 0.5).abs() < 1e-4 && tri == floor));
         world.remove_triangle(floor);
         assert!(under(&mut world, 2.3, 2.6).is_none());
+    }
+
+    use crate::warp::{FLUSH, Gate, Warps, facing};
+
+    /// A warp's end at `at` facing `front` (stood like a door, or lying
+    /// with its length north), as big as a door, and its twin far off.
+    fn hung(at: Vec3, front: Vec3) -> Warps {
+        let half = Vec2::new(0.7, 1.1);
+        let far = Gate::new(Vec3::new(500.0, 50.0, 500.0), Quat::IDENTITY, half);
+        Warps::with_pairs(&[(Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), half), far)])
+    }
+
+    /// The same, closed (as a one-way pair's second end is).
+    fn closed(at: Vec3, front: Vec3) -> Warps {
+        let mut w = hung(at, front);
+        let mut gates = w.gates().to_vec();
+        gates[0].open = false;
+        w.set(gates);
+        w
+    }
+
+    #[test]
+    fn walked_into_a_warp_on_a_wall_a_body_sinks_in_till_its_middle_is_through() {
+        // A wall a metre thick, its face at x = 0.5, a warp's end flat on
+        // the face: walking into it, nothing pushes back until the body's
+        // middle is through. Beside it, or with it closed, or with none,
+        // the wall stops it as ever.
+        let (half, r) = (0.5, 0.35);
+        // Walked in from 2 m off at `z` till its middle's past `till` (where
+        // it would be put at the other end, before it's pushed out of
+        // anything there).
+        let walk = |warps: Warps, z: f32, till: f32| -> (f32, bool) {
+            let mut world = CollisionWorld::new(wall(0.5, 3.0), 1.0);
+            world.warps = warps;
+            let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
+            let (mut pos, mut pushed) = (Vec3::new(2.0, 1.2, z), false);
+            for _ in 0..300 {
+                pos.x -= 0.01;
+                if pos.x <= till {
+                    break;
+                }
+                let was = pos;
+                depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut contacts);
+                pushed |= pos != was;
+            }
+            (pos.x, pushed)
+        };
+        let on_it = Vec3::new(0.5, 1.2, 0.0);
+        let (x, pushed) = walk(hung(on_it, Vec3::X), 0.0, 0.5);
+        assert!(x <= 0.5 && !pushed, "got to {x}, pushed {pushed}");
+        for (warps, z) in [(hung(on_it, Vec3::X), 3.0), (closed(on_it, Vec3::X), 0.0), (Warps::default(), 0.0)] {
+            let (x, pushed) = walk(warps, z, 0.5);
+            assert!((x - 0.85).abs() < 2e-3 && pushed, "at z = {z}: got to {x}");
+        }
+        // A hair behind the face, the face is flush with it: the same.
+        let r = walk(hung(on_it - Vec3::X * FLUSH * 0.5, Vec3::X), 0.0, 0.5);
+        assert!(r == (x, false), "{r:?} vs {x}");
+        // A few centimetres in front of the face: the same again, up to it.
+        assert!(!walk(hung(on_it + Vec3::X * 0.04, Vec3::X), 0.0, 0.54).1);
+    }
+
+    #[test]
+    fn on_a_warp_lying_on_the_floor_a_body_falls_through_and_beside_it_stands() {
+        let (half, r) = (0.5, 0.35);
+        let floor = square(Vec3::ZERO, 10.0).to_vec();
+        // Let go of a little over where it'd stand at `x`: where it is after
+        // `steps` of falling 2 cm.
+        let fall = |warps: Warps, x: f32, steps: usize, cylinder: bool| -> f32 {
+            let mut world = CollisionWorld::new(floor.clone(), 1.0);
+            world.warps = warps;
+            let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
+            let mut pos = Vec3::new(x, half + r + 0.01, 0.3);
+            for _ in 0..steps {
+                pos.y -= 0.02;
+                if cylinder {
+                    depenetrate_cylinder(&mut world, &mut scratch, &mut pos, half, r, &mut contacts);
+                } else {
+                    depenetrate(&mut world, &mut scratch, &mut pos, half, r, &mut contacts);
+                }
+            }
+            pos.y
+        };
+        let up = Vec3::Y;
+        for cylinder in [false, true] {
+            // Over it: through the floor (its middle through, and on down).
+            assert!(fall(hung(Vec3::ZERO, up), 0.0, 60, cylinder) < -0.3, "{cylinder}");
+            // Beside it, or it closed: stood on the floor.
+            for (warps, x) in [(hung(Vec3::ZERO, up), 2.0), (closed(Vec3::ZERO, up), 0.0), (Warps::default(), 0.0)] {
+                let y = fall(warps, x, 60, cylinder);
+                assert!((y - (half + r)).abs() < 2e-3, "{cylinder} at {x}: {y}");
+            }
+        }
+        // Half on and half off its edge (at x = 0.7): held up by the floor
+        // beyond the edge only while its middle's over the floor (a shade
+        // over: the hole's a little smaller than the end).
+        for (x, held) in [(0.4, false), (0.6, false), (0.67, false), (0.69, true), (0.75, true), (0.9, true)] {
+            let y = fall(hung(Vec3::ZERO, up), x, 30, false);
+            assert_eq!((y - (half + r)).abs() < 2e-3, held, "at {x}: {y}");
+        }
+        // A closed one changes nothing at all, to the last bit.
+        for x in [-0.5, 0.0, 0.3, 0.69, 0.71, 1.5] {
+            assert_eq!(fall(closed(Vec3::ZERO, up), x, 30, false).to_bits(), fall(Warps::default(), x, 30, false).to_bits());
+        }
+    }
+
+    #[test]
+    fn a_crate_just_behind_a_warp_doesnt_push_what_comes_through() {
+        // A crate right behind an end stood at x = 0 facing +x, and a ball
+        // coming through, its front already in the crate: not pushed back.
+        // Beside the end (or with none), it is.
+        let block = |at: Vec3| Obb { pos: at, rot: Quat::IDENTITY, half: Vec3::splat(0.25), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid };
+        let ball = Obb { form: Form::Ball(0.25), ..block(Vec3::ZERO) };
+        for shape in [block(Vec3::ZERO), ball] {
+            let push = |warps: Warps, z: f32| -> f32 {
+                let mut world = CollisionWorld::new(Vec::new(), 1.0);
+                world.boxes_mut().push(Obb { pos: Vec3::new(-0.3, 1.0, z), ..shape });
+                world.warps = warps;
+                let (mut scratch, mut contacts, mut pos) = (Vec::new(), Vec::new(), Vec3::new(0.2, 1.0, z));
+                depenetrate(&mut world, &mut scratch, &mut pos, 0.0, 0.35, &mut contacts);
+                pos.x
+            };
+            let end = hung(Vec3::new(0.0, 1.0, 0.0), Vec3::X);
+            assert_eq!(push(end.clone(), 0.0), 0.2);
+            assert!(push(end, 2.0) > 0.25 && push(Warps::default(), 0.0) > 0.25);
+        }
+    }
+
+    /// A room: a floor 20 m across, a wall 0.4 m thick across it at x = 0
+    /// (its faces at x = ±0.2), and a pair of warps' ends flat on its
+    /// faces, facing out: one on the +x side at z = 0, its twin on the -x
+    /// side at z = 4.
+    fn room(two_way: bool) -> CollisionWorld {
+        let mut tris = square(Vec3::ZERO, 10.0).to_vec();
+        tris.extend(wall(0.2, 3.0));
+        let mut world = CollisionWorld::new(tris, 1.0);
+        let face = |x: f32, z: f32, front: Vec3| Gate::new(Vec3::new(x, 1.2, z), facing(front, Vec3::Y, Vec3::NEG_Z), Vec2::new(0.7, 1.1));
+        world.warps = Warps::with_pairs(&[(face(0.2, 0.0, Vec3::X), Gate { open: two_way, ..face(-0.2, 4.0, Vec3::NEG_X) })]);
+        world
+    }
+
+    fn block(at: Vec3) -> Obb {
+        Obb { pos: at, rot: Quat::IDENTITY, half: Vec3::splat(0.25), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid }
+    }
+
+    #[test]
+    fn plain_rays_stop_at_an_open_warp_and_see_nothing_beyond_it() {
+        let (from, to) = (Vec3::new(3.0, 1.5, 0.0), Vec3::new(-3.0, 1.5, 0.0));
+        let mut world = room(true);
+        // Into the end: nothing (not the wall it's on); beside it, the wall.
+        assert!(world.ray(from, to).is_none() && world.raycast_static(from, to).is_none() && world.clear(from, to));
+        let beside = |z: f32| (Vec3::new(3.0, 1.5, z), Vec3::new(-3.0, 1.5, z));
+        let (a, b) = beside(2.0);
+        assert!(world.raycast(a, b).is_some_and(|(t, n)| (t - 2.8 / 6.0).abs() < 1e-5 && n.x > 0.99));
+        // A crate before it is hit; one straight on behind it isn't.
+        world.boxes_mut().push(block(Vec3::new(-2.0, 1.5, 0.0)));
+        assert!(world.ray(from, to).is_none());
+        world.boxes_mut().push(block(Vec3::new(1.5, 1.5, 0.0)));
+        assert!(world.ray(from, to).is_some_and(|h| h.body == Some(1) && (h.t - 1.25 / 6.0).abs() < 1e-5));
+        // From inside the wall looking up, from under the floor: the ends
+        // are no part of it.
+        let mut world = room(true);
+        assert!(world.inside_solid(Vec3::new(0.0, 1.5, 3.0)) && !world.inside_solid(Vec3::new(1.0, 1.5, 0.0)));
+        // Its twin on the far side likewise, open; closed, it's as if it
+        // weren't there.
+        let (a, b) = (Vec3::new(-3.0, 1.5, 4.0), Vec3::new(3.0, 1.5, 4.0));
+        assert!(world.ray(a, b).is_none());
+        assert!(room(false).raycast(a, b).is_some_and(|(t, _)| (t - 2.8 / 6.0).abs() < 1e-5));
+        // A ray ending on the end's plane (a leg of a line through it) sees
+        // nothing there either; one ending short of it sees it all.
+        assert!(world.ray(from, Vec3::new(0.2, 1.5, 0.0)).is_none() && world.ray(from, Vec3::new(0.2 + 2.0 * FLUSH, 1.5, 0.0)).is_none());
+        world.boxes_mut().push(block(Vec3::new(0.5, 1.5, 0.0)));
+        assert!(world.ray(from, Vec3::new(0.4, 1.5, 0.0)).is_some_and(|h| h.body == Some(0)));
+    }
+
+    #[test]
+    fn breaking_rays_break_no_glass_beyond_a_warp() {
+        let pane = |x: f32| Pane { centre: Vec3::new(x, 1.5, 0.0), along: Vec3::Z * 0.5, up: Vec3::Y * 0.5, normal: Vec3::X };
+        let mut tris = square(Vec3::ZERO, 10.0).to_vec();
+        tris.extend(wall(0.2, 3.0));
+        let mut world = CollisionWorld::with_panes(tris, vec![pane(1.5), pane(-2.0)], 1.0);
+        world.warps = room(true).warps.clone();
+        let (from, to) = (Vec3::new(3.0, 1.5, 0.0), Vec3::new(-3.0, 1.5, 0.0));
+        assert!(world.ray_breaking(from, to, Vec3::NEG_X).is_none());
+        assert!(world.pane_broken(0) && !world.pane_broken(1));
+        assert_eq!(world.break_along(from, to, Vec3::NEG_X), 0);
+        assert!(!world.pane_broken(1) && world.ray_past_glass(from, to).is_none());
+    }
+
+    #[test]
+    fn rays_followed_through_a_warp_go_on_from_its_twin() {
+        let (from, to) = (Vec3::new(3.0, 1.5, 0.0), Vec3::new(-3.0, 1.5, 0.0));
+        let mut world = room(true);
+        // On through the wall, out of the twin 4 m along, on west.
+        let through = world.ray_through(from, to);
+        assert!(through.hit.is_none() && through.legs.len() == 2 && through.leg == through.legs[1]);
+        assert!(through.at.distance(Vec3::new(-3.401, 1.5, 4.0)) < 1e-4, "{}", through.at);
+        assert!(world.clear_through(from, to));
+        // A crate there is hit, so far along.
+        world.boxes_mut().push(block(Vec3::new(-2.0, 1.5, 4.0)));
+        let through = world.ray_through(from, to);
+        let hit = through.hit.expect("hit the crate");
+        assert!(hit.body == Some(0) && through.at.distance(Vec3::new(-1.75, 1.5, 4.0)) < 1e-4, "{through:?}");
+        let gone = through.leg.before + hit.t * through.leg.length();
+        assert!((gone - (2.8 + 1.549)).abs() < 1e-3, "{gone}");
+        assert!(!world.clear_through(from, to) && world.clear(from, to));
+        // With no warps, just the ray.
+        let mut plain = room(true);
+        plain.warps = Warps::default();
+        let through = plain.ray_through(from, to);
+        assert!(through.legs.len() == 1 && through.hit.map(|h| h.t) == plain.ray(from, to).map(|h| h.t));
+    }
+
+    #[test]
+    fn what_is_seen_through_a_warp_is_seen_where_its_image_is() {
+        let (a, b) = (Vec3::new(3.0, 1.5, 0.0), Vec3::new(-2.0, 1.5, 4.0));
+        let mut world = room(true);
+        // Across the wall, through the warp: its image is 1.8 m behind the
+        // near end, as it's 1.8 m in front of the far one.
+        let seen = world.sees(a, b).expect("seen");
+        assert!(seen.via == Some(0) && seen.at.distance(Vec3::new(-1.6, 1.5, 0.0)) < 1e-4 && (seen.dist - 4.6).abs() < 1e-4, "{seen:?}");
+        assert!(seen.map.point(seen.at).distance(b) < 1e-4);
+        // Aimed at, a shot gets there.
+        assert!(world.ray_through(a, seen.at).at.distance(b) < 2e-3);
+        // On the same side: straight.
+        let near = world.sees(a, Vec3::new(2.0, 1.5, -3.0)).expect("seen");
+        assert!(near.via.is_none() && near.map == crate::warp::Map::SAME && near.at == Vec3::new(2.0, 1.5, -3.0));
+        // Behind a crate on the far side: not at all; nor with the far end
+        // closed (nothing goes into it, nor's anything seen out of it...
+        // the near one still sees out of it: one way).
+        world.boxes_mut().push(block(Vec3::new(-1.0, 1.5, 4.0)));
+        assert!(world.sees(a, b).is_none());
+        let mut one_way = room(false);
+        assert!(one_way.sees(a, b).is_some_and(|s| s.via == Some(0)) && one_way.sees(b, a).is_none());
+        // Sight that's only clear without glass, as asked.
+        let mut world = room(true);
+        assert!(world.sees_with(a, b, |w, p, q| w.clear(p, q)).is_some_and(|s| s.via == Some(0)));
+    }
+
+    #[test]
+    #[ignore]
+    fn how_long_rays_and_pushes_take_with_and_without_warps() {
+        // A floor of many triangles with a wall on it; rays every which way
+        // and bodies pushed out of it, with no warps, then with four pairs
+        // about (none in the way, and one in the middle of it all).
+        let mut tris = tiled_floor(20, 0.5);
+        tris.extend(wall(0.36, 3.0));
+        let mut rng = crate::maze::Rng::new(7);
+        let mut r = |lo: f32, hi: f32| lo + (hi - lo) * (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        let rays: Vec<(Vec3, Vec3)> = (0..200_000).map(|_| (Vec3::new(r(-9.0, 9.0), r(0.1, 3.0), r(-9.0, 9.0)), Vec3::new(r(-9.0, 9.0), r(-1.0, 3.0), r(-9.0, 9.0)))).collect();
+        let bodies: Vec<Vec3> = (0..20_000).map(|_| Vec3::new(r(-9.0, 9.0), r(0.6, 0.9), r(-9.0, 9.0))).collect();
+        let half = Vec2::new(0.7, 1.1);
+        let pairs: Vec<(Gate, Gate)> = (0..4).map(|k| (Gate::new(Vec3::new(30.0 + k as f32 * 3.0, 1.0, 0.0), Quat::IDENTITY, half), Gate::new(Vec3::new(-30.0, 1.0, k as f32 * 3.0), Quat::IDENTITY, half))).collect();
+        let mut near = pairs.clone();
+        near[0].0 = Gate::new(Vec3::new(2.0, 0.0, 2.0), facing(Vec3::Y, Vec3::Y, Vec3::NEG_Z), half);
+        for (name, warps) in [("none", Warps::default()), ("four pairs off to the side", Warps::with_pairs(&pairs)), ("one in the middle", Warps::with_pairs(&near))] {
+            let mut world = CollisionWorld::new(tris.clone(), 1.0);
+            world.warps = warps;
+            let t = std::time::Instant::now();
+            let hits = rays.iter().filter(|(a, b)| world.ray(*a, *b).is_some()).count();
+            let ray = t.elapsed().as_secs_f64() * 1e9 / rays.len() as f64;
+            let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
+            let t = std::time::Instant::now();
+            for p in &bodies {
+                let mut pos = *p;
+                depenetrate(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+                contacts.clear();
+            }
+            let push = t.elapsed().as_secs_f64() * 1e9 / bodies.len() as f64;
+            eprintln!("{name}: a ray {ray:.0} ns ({hits} hit), a push {push:.0} ns");
+        }
     }
 
     #[test]

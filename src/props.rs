@@ -174,6 +174,9 @@ pub struct Props {
     /// taken since it last looked: whose, where, how hard.
     pub(crate) riders: Vec<Entity>,
     pub(crate) dents: Vec<(Entity, Vec3, f32)>,
+    /// Which warp's end each of the boxes after the vehicles' is a bar of
+    /// the frame of (as [`crate::warps`] last put them there).
+    pub(crate) frames: Vec<Entity>,
     /// Blows the props have taken since they were last looked at: which,
     /// where, which way and how hard it threw (m/s), how much it did.
     hits: Vec<(Entity, Vec3, Vec3, f32)>,
@@ -268,6 +271,13 @@ impl Props {
     /// The vehicle box `body` of [`CollisionWorld::boxes`] is one of.
     pub fn vehicle(&self, body: u32) -> Option<Entity> {
         (body as usize).checked_sub(self.count()).and_then(|k| self.riders.get(k)).copied()
+    }
+
+    /// The warp's end box `body` of [`CollisionWorld::boxes`] is a bar of
+    /// the frame of (those come after the vehicles').
+    #[allow(dead_code)]
+    pub fn warp(&self, body: u32) -> Option<Entity> {
+        (body as usize).checked_sub(self.count() + self.riders.len()).and_then(|k| self.frames.get(k)).copied()
     }
 
     /// The vehicle `entity`'s body in the simulation, if it's in it.
