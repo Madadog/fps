@@ -122,7 +122,8 @@
 //! ledge, a wall, a parked car), or with the board stopping dead under
 //! them, they're thrown off, going on as they were, limp (a ragdoll, as
 //! the settings let it), and it rolls on without them. A creature riding
-//! it is thrown off the same way.
+//! it is thrown off the same way. Worn out (shot, say), it doesn't smoke,
+//! burn or blow up: it breaks in pieces.
 //!
 //! Walkers drive them too, if the settings say so
 //! ([`crate::enemies::EnemySettings::drive`]): one that means to get into
@@ -321,6 +322,13 @@ impl Kind {
             Kind::Arthropod => 0.45,
             Kind::Skateboard => 0.0,
         }
+    }
+
+    /// Whether it has an engine and fuel: worn, it smokes, then burns, and
+    /// burns down till it blows up, leaving a burnt wreck. The skateboard
+    /// hasn't: worn out, it just breaks ([`wear`]).
+    fn burns(self) -> bool {
+        self != Kind::Skateboard
     }
 
     /// (The skateboard's has none: where its deck's middle is.)
@@ -1934,12 +1942,11 @@ impl Vehicle {
         if self.kind != Kind::Skateboard {
             return None;
         }
-        let (s, rot) = (self.spec(), self.shown());
-        let up = rot * Vec3::Y;
-        let along = self.dent - up * self.dent.dot(up);
-        if self.crash > BAIL.2 && along.length() > BAIL.2 {
+        if self.stopped_dead() {
             return Some(Vec3::ZERO);
         }
+        let (s, rot) = (self.spec(), self.shown());
+        let up = rot * Vec3::Y;
         let (hop, _) = self.hop();
         let foot = self.pos + rot * Vec3::new(s.hips.x, DECK.0 + hop + BAIL.0 + BAIL.1, s.hips.z);
         let head = self.pos + rot * Vec3::new(s.hips.x, s.eye.y + hop, s.hips.z);
@@ -1951,6 +1958,21 @@ impl Vehicle {
         let mine = |k: u32| world.boxes().get(k as usize).is_some_and(|b| own.iter().any(|o| o.pos.distance(b.pos) < 1e-3));
         // (Run in only so far, in a frame: deeper, pushed out the long way.)
         contacts.iter().any(|c| !c.body.is_some_and(mine)).then_some((at - middle).clamp_length_max(BAIL.1 + 0.1))
+    }
+
+    /// How fast whoever's thrown off the skateboard ([`Vehicle::bails`])
+    /// goes on: as it goes; or, stopped dead under them, as it went before
+    /// (`was`: before the frame's steps).
+    fn thrown_off(&self, was: Vec3) -> Vec3 {
+        if self.stopped_dead() { was } else { self.vel }
+    }
+
+    /// Whether it's stopped dead (its speed along the ground changed so
+    /// much more than its wheels and gravity changed it, since the frame
+    /// began) harder than the skateboard's rider can stay on through.
+    fn stopped_dead(&self) -> bool {
+        let up = self.shown() * Vec3::Y;
+        self.crash > BAIL.2 && (self.dent - up * self.dent.dot(up)).length() > BAIL.2
     }
 
     /// Where on it the hardest thing it ran into lately hit it (on its
@@ -3859,7 +3881,7 @@ impl Ride {
     }
 
     pub fn burning(&self) -> bool {
-        match self.wrecked {
+        self.v.kind.burns() && match self.wrecked {
             Some(t) => t < WRECK_FIRE,
             None => self.health < BURNING,
         }
@@ -4586,6 +4608,9 @@ impl Boarding {
         seat.distance = afoot + (seat.distance - afoot) * driving;
         seat.rot = v.heading().slerp(seat.rot, key.sitting.max(key.stoop));
         (seat.turned, seat.sitting, seat.stoop) = (key.turned, key.sitting, key.stoop);
+        // (The head turned back round to look ahead along the skateboard as
+        // they get onto it: walking up to it, it faces the way they go.)
+        seat.look *= key.sitting;
         seat
     }
 
@@ -5571,8 +5596,7 @@ fn ride_along(
     if driving.boarding.is_none() && k == 0 && dt > 0.0
         && let Some(clear) = v.bails(&mut world)
     {
-        let vel = if v.crash > BAIL.2 { ride.was } else { v.vel };
-        step_out(p, &world, v, seat.eye - v.up() * EYE + clear, vel);
+        step_out(p, &world, v, seat.eye - v.up() * EYE + clear, v.thrown_off(ride.was));
         p.knocked = true;
         driving.vehicle = None;
         return;
@@ -5644,7 +5668,7 @@ fn carry(
 ) {
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
     for (_, mut ride) in &mut rides {
-        let Ride { v, crew, wrecked, sways, .. } = &mut *ride;
+        let Ride { v, crew, wrecked, sways, was, .. } = &mut *ride;
         let wrecked = wrecked.is_some();
         crew.retain_mut(|crew| {
             let Ok((_, mut c, mut tf)) = creatures.get_mut(crew.who) else { return false };
@@ -5672,7 +5696,7 @@ fn carry(
             if k == 0 && crew.boarding.is_none() && dt > 0.0
                 && let Some(clear) = v.bails(&mut world)
             {
-                out(b, &world, v.seat_at(0).eye - v.up() * EYE + clear, v.vel);
+                out(b, &world, v.seat_at(0).eye - v.up() * EYE + clear, v.thrown_off(*was));
                 b.knocked = true;
                 tf.translation = b.body.pos;
                 return false;
@@ -5732,7 +5756,8 @@ fn carry(
 /// ([`Ride::break_parts`]). Worn, a vehicle smokes from its engine, then
 /// black; nearly done, it burns, and burns down until it blows up,
 /// throwing its driver out, and leaves a burnt wreck that burns a while and
-/// smokes a while longer.
+/// smokes a while longer. (The skateboard has nothing to burn: worn out, it
+/// just breaks.)
 #[allow(clippy::too_many_arguments)]
 fn wear(
     mut commands: Commands,
@@ -5772,6 +5797,19 @@ fn wear(
         // Burning, it burns down.
         if ride.burning() && ride.wrecked.is_none() && settings.vehicle_damage {
             ride.health -= BURN_DOWN * dt;
+        }
+        // (Worn out, the skateboard breaks under whoever's on it, and its
+        // pieces fly apart: nothing to burn, nothing to blow up.)
+        if ride.health <= 0.0 && ride.wrecked.is_none() && !ride.v.kind.burns() {
+            if seated == Some(e) {
+                let v = &ride.v;
+                let out = v.way_out(&mut world, driving.seat).unwrap_or(v.pos + v.up() * EYE);
+                step_out(&mut player, &world, v, out, v.vel);
+                driving.vehicle = None;
+            }
+            let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
+            fall_apart(&mut b, e, ride);
+            continue;
         }
         if ride.health <= 0.0 && ride.wrecked.is_none() {
             // Blown up: the blast, the wreck jumping with it, its driver
@@ -5825,6 +5863,7 @@ fn wear(
         // all over it.
         ride.fumes -= dt;
         let puff = match ride.wrecked {
+            _ if !ride.v.kind.burns() => None,
             Some(t) if t < WRECK_FIRE => Some((Burst::Flames, 0.04)),
             Some(t) if t < WRECK_FIRE + WRECK_SMOKE => Some((Burst::Soot, 0.3)),
             Some(_) => None,
@@ -6641,14 +6680,15 @@ enum Thrown {
 
 /// A wreck falls apart: its shell in pieces, what's still on it (doors,
 /// lids, wheels, rotors) whole, each flung out (gently if it just fell
-/// apart, from where it was hit if it was hit), with a puff of soot and a
-/// crash; and it's gone.
+/// apart, from where it was hit if it was hit), with a puff of soot (from
+/// a burnt one) and a crash; and it's gone.
 fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     let v = &ride.v;
     let (pos, rot, k) = (v.pos, v.shown(), v.kind as usize);
     let s = v.spec();
     let middle = pos + rot * s.com;
-    let charred = &b.assets.charred;
+    // (A burnt wreck's charred; the skateboard's just broken.)
+    let charred = if v.kind.burns() { &b.assets.charred } else { &b.assets.base };
     let mut thrown: Vec<(Thrown, Vec3, Vec3)> =
         b.assets.wreck[k].iter().map(|(mesh, c, h)| (Thrown::Piece(mesh.clone(), charred.clone()), *c, *h)).collect();
     let wheel = Vec3::new(s.wheel.1 * 0.5, s.wheel.0, s.wheel.0);
@@ -6704,7 +6744,7 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
             Thrown::Whole(part, offset) => b.throw(part, offset, (at, rot), debris),
         }
     }
-    for _ in 0..3 {
+    for _ in (0..3).filter(|_| v.kind.burns()) {
         b.effects.burst(Burst::Soot, middle + v.frame.out(Vec3::new(rand(), 0.3 * rand().abs(), rand()) * 0.8), up);
     }
     b.sfx.cue(Sound::Crash, Some(middle), 1.0, 0.8);
@@ -12556,6 +12596,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stepping_onto_a_skateboard_the_head_turns_round_only_as_they_do() {
+        // Stood beside it, facing it, the head's straight on the body; on
+        // it, sideways, turned back round to look ahead along it.
+        let v = Vehicle::new(Kind::Skateboard, Vec3::ZERO, Quat::IDENTITY);
+        let stand = Vec3::new(0.7, HALF + RADIUS, 0.0);
+        for out in [false, true] {
+            let mut b = Boarding::new(&v, 0, stand, stand + Vec3::Y * EYE, FRAC_PI_2, None, out);
+            b.t = if out { 1.0 } else { 0.0 };
+            let seat = b.seat(&v, v.seat(), 3.5);
+            assert!(seat.look.abs() < 1e-3, "out {out}: {}", seat.look);
+            b.t = 1.0 - b.t;
+            let seat = b.seat(&v, v.seat(), 3.5);
+            assert!((seat.look - v.seat().look).abs() < 1e-3 && seat.look > 1.0, "out {out}: {}", seat.look);
+        }
+    }
+
     /// The triangles of `kind`'s model that a body getting in by `side`
     /// mustn't go through, the door on that side for the seats in `row`
     /// open by `open` (rad: the front one, or for those behind, the back
@@ -13517,6 +13574,11 @@ mod tests {
     /// A world with what [`wear`] needs, the game running, a sedan in it
     /// worn to `health` (driven, if `seated`), and the player at `at`.
     fn wearing(health: f32, seated: bool, at: Vec3) -> (World, Entity) {
+        wearing_a(Kind::Sedan, health, seated, at)
+    }
+
+    /// As [`wearing`], a vehicle of `kind`.
+    fn wearing_a(kind: Kind, health: f32, seated: bool, at: Vec3) -> (World, Entity) {
         let mut w = World::new();
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_millis(16));
@@ -13530,7 +13592,7 @@ mod tests {
         w.insert_resource(Effects::default());
         w.insert_resource(crate::effects::Gibs::default());
         w.insert_resource(Sfx::default());
-        let v = Vehicle::new(Kind::Sedan, Vec3::new(10.0, 0.0, 0.0), Quat::IDENTITY);
+        let v = Vehicle::new(kind, Vec3::new(10.0, 0.0, 0.0), Quat::IDENTITY);
         let seat = v.seat();
         let e = spawned(&mut w, v);
         w.get_mut::<Ride>(e).unwrap().driven = seated;
@@ -13655,6 +13717,33 @@ mod tests {
         w.run_system_once(wear).unwrap();
         assert!(w.get::<Ride>(e).unwrap().wrecked.is_some());
         assert_eq!(w.resource::<Player>().pos, start);
+    }
+
+    #[test]
+    fn a_worn_out_skateboard_breaks_without_burning_or_blowing_up() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Nearly worn out: no smoke, no fire, not burning down.
+        let (mut w, e) = wearing_a(Kind::Skateboard, BURNING * 0.5, false, Vec3::new(-50.0, 1.0, 0.0));
+        assert!(!w.get::<Ride>(e).unwrap().burning());
+        for _ in 0..30 {
+            w.run_system_once(wear).unwrap();
+        }
+        // (A puff sets the time till the next one; none, it runs down.)
+        let ride = w.get::<Ride>(e).unwrap();
+        assert!(ride.health == BURNING * 0.5 && ride.fumes < 0.0, "{} {}", ride.health, ride.fumes);
+        // Worn out under its rider: they're off it, beside it, and it's in
+        // pieces (gone), with no blast.
+        let (mut w, e) = wearing_a(Kind::Skateboard, 0.0, true, Vec3::new(10.0, 1.0, 0.0));
+        w.run_system_once(wear).unwrap();
+        assert!(w.get::<Ride>(e).is_none(), "still whole");
+        assert!(w.resource::<crate::explosives::Blasts>().0.is_empty(), "it blew up");
+        let p = w.resource::<Player>();
+        assert!(p.seat.is_none() && p.pos.distance(Vec3::new(10.0, 1.0, 0.0)) < 2.0, "{}", p.pos);
+        assert!(w.resource::<Driving>().vehicle.is_none());
+        // A sedan worn out blows up, as ever.
+        let (mut w, e) = wearing(0.0, false, Vec3::new(-50.0, 1.0, 0.0));
+        w.run_system_once(wear).unwrap();
+        assert!(w.get::<Ride>(e).unwrap().wrecked.is_some() && !w.resource::<crate::explosives::Blasts>().0.is_empty());
     }
 
     /// The sedan's part that's `role`, nearest `near` (its pivot).
@@ -14682,6 +14771,17 @@ mod tests {
         let mut bike = Vehicle::new(Kind::Motorcycle, Vec3::new(0.0, 0.0, 0.2), Quat::IDENTITY);
         world.frame(&mut bike, NOTHING, true);
         assert_eq!(bike.bails(&mut world.world), None);
+        // Stopped dead, whoever's on it goes on as it went; landing hard
+        // (straight down onto its wheels), they stay on.
+        let mut v = Vehicle::new(Kind::Skateboard, Vec3::ZERO, Quat::IDENTITY);
+        v.vel = Vec3::Z * 0.5;
+        v.crashed(Vec3::Z * 6.0);
+        assert_eq!(v.thrown_off(Vec3::NEG_Z * 5.5), Vec3::NEG_Z * 5.5);
+        let mut world = floor(Vec::new());
+        assert_eq!(v.bails(&mut world.world), Some(Vec3::ZERO));
+        let mut v = Vehicle::new(Kind::Skateboard, Vec3::ZERO, Quat::IDENTITY);
+        v.crashed(Vec3::Y * 6.0);
+        assert_eq!(v.bails(&mut world.world), None);
     }
 
     #[test]
