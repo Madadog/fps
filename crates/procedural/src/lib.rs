@@ -84,6 +84,7 @@ pub use testbed::{ProvingSettings, TowerSettings};
 pub use waves::{Floor, WaveSettings};
 
 use crate::build::MeshBuf;
+use crate::collision::CollisionWorld;
 use crate::structures::Build;
 use mesh::Builder;
 
@@ -311,6 +312,29 @@ pub struct NavEdge {
     pub width: f32,
 }
 
+/// A way through a warp ([`NavGraph::links`]), one way: from node `a`, in
+/// front of the end it goes into, to node `b`, in front of where it comes
+/// out of the other end (or below it, dropping out of one up a wall).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavLink {
+    pub a: u32,
+    pub b: u32,
+    /// Walked to from `a`, on its side: where it lines up in front of the
+    /// end (not for one lying on the floor, walked onto), then a point past
+    /// the end's plane on the line through where it goes in, so as to cross
+    /// it inside: never got to, as going through takes it to the other side
+    /// first.
+    pub into: Vec<Vec3>,
+    /// Where it comes down out of the other end, on `b`'s side.
+    pub out: Vec3,
+    /// The walk to the end and the walk from the other (m).
+    pub cost: f32,
+    /// How wide the opening is (m): those wider don't plan through it.
+    pub width: f32,
+    /// The end gone into ([`warp::Gate::id`]).
+    pub gate: u64,
+}
+
 /// Places the player can be (on the ground), and walkable ways between them.
 #[derive(Default)]
 pub struct NavGraph {
@@ -333,6 +357,13 @@ pub struct NavGraph {
     /// [`pull`]), the nearest node is the nearest, heights counting no
     /// more than across ([`NavGraph::nearest`]).
     pub even: bool,
+    /// The ways through the warps in the world as they stand now, kept apart
+    /// from its own edges ([`NavGraph::set_links`]: none in most worlds); and
+    /// its edges that go through an open warp's end (walked, they'd take
+    /// whoever walks them through it), by their places in
+    /// [`NavGraph::edges`], in order, which aren't planned along meanwhile.
+    pub links: Vec<NavLink>,
+    pub cut: Vec<u32>,
     /// The nodes binned by where they are across, for [`NavGraph::nearest`]:
     /// made the first time it's wanted, and again once more are added.
     grid: OnceLock<NodeGrid>,
@@ -533,6 +564,14 @@ impl NavGraph {
     /// less than the straight way along it), and only through the buildings
     /// it starts or ends in ([`NavGraph::building`]).
     /// (Only along edges at least `wide`.)
+    ///
+    /// Through the warps too, by the ways through them ([`NavGraph::links`]:
+    /// one reached by one of them is reached by the edge after the last of
+    /// [`NavGraph::edges`] and on, the first link first), and not along an
+    /// edge that goes through one ([`NavGraph::cut`]). With ways through,
+    /// what's left to a node is reckoned as the straight way to `until` or
+    /// to the nearest way in, whichever's shorter (a way through a warp can
+    /// get there sooner than the straight way could).
     fn search(&self, from: u32, until: Option<u32>, wide: f32) -> (Vec<f32>, Vec<u32>) {
         let n = self.nodes.len();
         let ends = until.map(|t| [from, t].map(|k| self.building.get(k as usize).copied().unwrap_or(u32::MAX)));
@@ -543,7 +582,14 @@ impl NavGraph {
         let mut heap = BinaryHeap::new();
         // (A shade under the straight way, for rounding.)
         let goal = until.map(|t| self.nodes[t as usize]);
-        let left = |k: u32| goal.map_or(0.0, |g| self.nodes[k as usize].distance(g) * 0.999);
+        let ins: Vec<Vec3> = self.links.iter().filter(|l| l.width >= wide).map(|l| self.nodes[l.a as usize]).collect();
+        let left = |k: u32| {
+            goal.map_or(0.0, |g| {
+                let p = self.nodes[k as usize];
+                if ins.is_empty() { p.distance(g) * 0.999 } else { ins.iter().fold(p.distance(g), |d, a| d.min(p.distance(*a))) * 0.999 }
+            })
+        };
+        let edges = self.edges.len() as u32;
         dist[from as usize] = 0.0;
         heap.push(Queued(left(from), from));
         while let Some(Queued(_, c)) = heap.pop() {
@@ -556,13 +602,25 @@ impl NavGraph {
             let d = dist[c as usize];
             for &(e, nb) in &self.adj[c as usize] {
                 let edge = &self.edges[e as usize];
-                if edge.width < wide || !through(nb) {
+                if edge.width < wide || !through(nb) || (!self.cut.is_empty() && self.cut.binary_search(&e).is_ok()) {
                     continue;
                 }
                 let nd = d + edge.cost;
                 if nd < dist[nb as usize] {
                     dist[nb as usize] = nd;
                     via[nb as usize] = e;
+                    heap.push(Queued(nd + left(nb), nb));
+                }
+            }
+            for (k, link) in self.links.iter().enumerate().filter(|(_, l)| l.a == c) {
+                let nb = link.b;
+                if link.width < wide || !through(nb) {
+                    continue;
+                }
+                let nd = d + link.cost;
+                if nd < dist[nb as usize] {
+                    dist[nb as usize] = nd;
+                    via[nb as usize] = edges + k as u32;
                     heap.push(Queued(nd + left(nb), nb));
                 }
             }
@@ -585,8 +643,12 @@ impl NavGraph {
         let mut path = vec![to];
         let mut c = to;
         while c != from {
-            let e = &self.edges[via[c as usize] as usize];
-            c = if e.a == c { e.b } else { e.a };
+            let k = via[c as usize] as usize;
+            c = match self.edges.get(k) {
+                Some(e) => if e.a == c { e.b } else { e.a },
+                // (By a way through a warp: one way, from its `a`.)
+                None => self.links[k - self.edges.len()].a,
+            };
             path.push(c);
         }
         path.reverse();
@@ -699,31 +761,223 @@ impl NavGraph {
         (0..self.nodes.len() as u32).filter(|k| wanted(*k)).min_by(|&a, &b| key(&self.nodes[a as usize]).total_cmp(&key(&self.nodes[b as usize])))
     }
 
-    fn edge_between(&self, a: u32, b: u32) -> Option<&NavEdge> {
-        self.adj[a as usize]
-            .iter()
-            .filter(|(_, nb)| *nb == b)
-            .map(|(e, _)| &self.edges[*e as usize])
-            .min_by(|x, y| x.cost.total_cmp(&y.cost))
-    }
-
     /// Points along a path of nodes, for drawing it.
     pub fn route_points(&self, path: &[u32]) -> Vec<Vec3> {
-        let mut pts = Vec::new();
+        self.route_through(path, 0.0).0
+    }
+
+    /// [`NavGraph::route_points`], for something `wide` across, and where
+    /// the way goes through a warp ([`NavGraph::links`]) as it goes from
+    /// one node of `path` to the next (one at least `wide`, cheaper than any
+    /// edge between them that isn't [`NavGraph::cut`], as the search would
+    /// have taken it): for each, the place among the points of the first
+    /// past it (where it comes out, in the space there) and the end gone
+    /// into ([`NavLink::gate`]).
+    pub fn route_through(&self, path: &[u32], wide: f32) -> (Vec<Vec3>, Vec<(usize, u64)>) {
+        let (mut pts, mut through) = (Vec::new(), Vec::new());
         for (i, &n) in path.iter().enumerate() {
             pts.push(self.nodes[n as usize]);
-            if let Some(&next) = path.get(i + 1)
-                && let Some(e) = self.edge_between(n, next)
-            {
-                if e.a == n {
-                    pts.extend(e.via.iter().copied());
-                } else {
-                    pts.extend(e.via.iter().rev().copied());
+            let Some(&next) = path.get(i + 1) else { continue };
+            let edge = self.adj[n as usize]
+                .iter()
+                .filter(|(e, nb)| *nb == next && (self.cut.is_empty() || self.cut.binary_search(e).is_err()))
+                .map(|(e, _)| &self.edges[*e as usize])
+                .min_by(|x, y| x.cost.total_cmp(&y.cost));
+            let link = self.links.iter().filter(|l| l.a == n && l.b == next && l.width >= wide).min_by(|x, y| x.cost.total_cmp(&y.cost));
+            match (edge, link) {
+                (_, Some(l)) if edge.is_none_or(|e| l.cost < e.cost) => {
+                    pts.extend(l.into.iter().copied());
+                    through.push((pts.len(), l.gate));
+                    pts.push(l.out);
                 }
+                (Some(e), _) if e.a == n => pts.extend(e.via.iter().copied()),
+                (Some(e), _) => pts.extend(e.via.iter().rev().copied()),
+                _ => {}
             }
         }
-        pts
+        (pts, through)
     }
+
+    /// The ways through the warps in `world` as they are now
+    /// ([`NavGraph::links`]), through the ends `still` lets count (by their
+    /// places in its warps' ends: none that's moving), and the edges that go
+    /// through an open end ([`NavGraph::cut`]), to be set
+    /// ([`NavGraph::set_links`]).
+    ///
+    /// A way goes in at an end that's open, by either face, if the face is
+    /// stood like a door (within about 40° of level) with its foot no more
+    /// than a step over the ground in front of it and room in it for a body
+    /// to walk through (its middle inside, its head under the top), or lies
+    /// face up on the floor (walked onto and fallen into: as wide both ways
+    /// as a body); and so long as what comes out of the other end can stand
+    /// (out of a face stood like a door, onto ground no more than
+    /// [`body::SAFE_DROP`] below, or out of one in a ceiling, as far down at
+    /// most; not out of one lying face up, which it would fall back into).
+    /// Every creature's body is the same (the player's), so an opening's
+    /// height is the same for them all; how wide each is is the way's.
+    /// From the node nearest where it lines up that sees it there (in front
+    /// of that face, not through another end) to the node nearest where it
+    /// comes down that sees it.
+    pub fn warp_links(&self, world: &mut CollisionWorld, still: impl Fn(u32) -> bool) -> (Vec<NavLink>, Vec<u32>) {
+        let warps = world.warps.clone();
+        if warps.is_empty() || self.nodes.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut links = Vec::new();
+        for i in 0..warps.gates().len() as u32 {
+            let twin = warps.gates()[i as usize].twin;
+            if !warps.open(i) || !still(i) || !still(twin) {
+                continue;
+            }
+            for side in [1.0, -1.0] {
+                links.extend(self.link_through(world, &warps, i, side));
+            }
+        }
+        // (Walked at the height of a body's middle.)
+        let lift = |p: Vec3| p + world.pull.up(p) * (body::HALF + body::RADIUS);
+        let cut = (0..self.edges.len() as u32)
+            .filter(|&k| {
+                let e = &self.edges[k as usize];
+                let (a, b) = (self.nodes[e.a as usize], self.nodes[e.b as usize]);
+                let mut points = std::iter::once(a).chain(e.via.iter().copied()).chain(std::iter::once(b)).map(lift);
+                let mut was = points.next().unwrap_or(a);
+                e.a != e.b && points.any(|p| warps.pass(std::mem::replace(&mut was, p), p).is_some())
+            })
+            .collect();
+        (links, cut)
+    }
+
+    /// The way through end `i` of `warps` by its face that faces `side`
+    /// (its front, or its back), if there's one to be had (see
+    /// [`NavGraph::warp_links`]).
+    fn link_through(&self, world: &mut CollisionWorld, warps: &warp::Warps, i: u32, side: f32) -> Option<NavLink> {
+        let g = *warps.gate(i)?;
+        let twin = *warps.gate(g.twin)?;
+        let map = warps.map(i);
+        let (n, o) = (g.normal() * side, twin.normal() * side);
+        let up = world.pull.up(g.pos);
+        let middle = body::HALF + body::RADIUS;
+        // (Whether `p` is in the opening, seen along its front.)
+        let inside = |p: Vec3, inset: f32| {
+            let l = g.local(p);
+            l.x.abs() <= g.half.x - inset && l.y.abs() <= g.half.y - inset
+        };
+        // Where the middle of what goes in crosses the end, what's walked
+        // to on the way (on the ground), and how wide the way is.
+        let (cross, into, width) = if n.dot(up).abs() < STOOD {
+            // Stood like a door: walked into, level, its middle as high over
+            // the ground in front as a body's is.
+            let level = (n - up * n.dot(up)).normalize_or_zero();
+            let ground = ground_under(world, g.pos + level * LINE_UP, up, g.half.max_element() + 1.5)?;
+            let start = ground + up * middle;
+            let t = g.front(start) / g.normal().dot(level);
+            if !(t > 0.0) {
+                return None;
+            }
+            let cross = start - level * t;
+            if !inside(cross, 0.05) || !inside(cross + up * (middle + 0.05), 0.0) || !inside(cross - up * (middle - STEP), 0.0) {
+                return None;
+            }
+            // (In the open on that side, not against a wall it's flat on.)
+            if !world.clear(cross + n * 0.01, cross + level * LINE_UP) {
+                return None;
+            }
+            // How wide it is there, across the way in.
+            let across = g.rot.inverse() * up.cross(level).normalize_or_zero();
+            let at = g.local(cross).truncate();
+            let reach = |d: Vec2| {
+                let to = |k: usize| if d[k].abs() < 1e-4 { f32::INFINITY } else { (g.half[k] - at[k] * d[k].signum()) / d[k].abs() };
+                to(0).min(to(1))
+            };
+            let width = reach(across.truncate()) + reach(-across.truncate());
+            let feet = cross - up * middle;
+            (cross, vec![feet + level * LINE_UP, feet - level * PAST], width)
+        } else if n.dot(up) > LAID {
+            // Lying face up: walked onto (it's at the ground beside it) and
+            // fallen into, if a body can't stand across it.
+            let width = 2.0 * g.half.min_element();
+            if width < 2.0 * body::RADIUS + 0.1 {
+                return None;
+            }
+            let rim = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y].map(|d| g.out(d * (g.half.extend(0.0) + Vec3::splat(0.4))));
+            let flush = rim.into_iter().any(|p| ground_under(world, p + up * 0.5, up, 1.0).is_some_and(|q| (q - g.pos).dot(up).abs() < STEP));
+            if !flush {
+                return None;
+            }
+            (g.pos, vec![g.pos], width)
+        } else {
+            return None;
+        };
+        // Coming out: where its middle does, and where it comes down.
+        let out = map.point(cross);
+        let up_out = world.pull.up(out);
+        let landing = if o.dot(up_out).abs() < STOOD {
+            let level = (o - up_out * o.dot(up_out)).normalize_or_zero();
+            let ahead = out + level * LINE_UP;
+            if !world.clear(out + o * 0.01, ahead) {
+                return None;
+            }
+            let ground = ground_under(world, ahead, up_out, body::SAFE_DROP + middle + 0.5)?;
+            let drop = (ahead - ground).dot(up_out) - middle;
+            if !(-STEP..=body::SAFE_DROP).contains(&drop) {
+                return None;
+            }
+            ground
+        } else if o.dot(up_out) < -LAID {
+            let ground = ground_under(world, out + o * 0.01, up_out, body::SAFE_DROP + middle + 0.5)?;
+            if (out - ground).dot(up_out) - middle > body::SAFE_DROP {
+                return None;
+            }
+            ground
+        } else {
+            return None;
+        };
+        // The nodes it goes from and to: the nearest that see where it lines
+        // up and where it comes down, on that side (not through any end).
+        let sees = |from: Vec3, to: Vec3, end: &warp::Gate, world: &mut CollisionWorld| {
+            let (p, q) = (from + world.pull.up(from) * middle, to + world.pull.up(to) * middle);
+            end.front(p) * side > 0.2 && warps.pass(p, q).is_none() && warps.stop(p, q).is_none() && world.clear(p, q)
+        };
+        let a = self.near(into[0], LINK_REACH).into_iter().take(12).find(|&k| sees(self.nodes[k as usize], into[0], &g, world))?;
+        let b = self.near(landing, LINK_REACH).into_iter().take(12).find(|&k| sees(self.nodes[k as usize], landing, &twin, world))?;
+        let walk_in = self.nodes[a as usize].distance(into[0]) + into[0].distance(cross - up * middle);
+        let walk_out = (out - up_out * middle).distance(landing) + landing.distance(self.nodes[b as usize]);
+        Some(NavLink { a, b, into, out: landing, cost: walk_in + walk_out, width, gate: g.id })
+    }
+
+    /// The ways through warps from now on, and the edges that go through
+    /// an open end (see [`NavGraph::warp_links`]): none, with no warps.
+    pub fn set_links(&mut self, links: Vec<NavLink>, mut cut: Vec<u32>) {
+        cut.sort_unstable();
+        (self.links, self.cut) = (links, cut);
+    }
+
+    /// Whether edge `e` goes through an open warp's end ([`NavGraph::cut`]).
+    pub fn is_cut(&self, e: u32) -> bool {
+        !self.cut.is_empty() && self.cut.binary_search(&e).is_ok()
+    }
+}
+
+/// Warps' ends a way through is made for ([`NavGraph::warp_links`]): stood
+/// like a door, the front within about 40° of level (the sine of that), or
+/// lying face up or down, within about 40° of it (the cosine).
+const STOOD: f32 = 0.64;
+const LAID: f32 = 0.77;
+/// Going into an end stood like a door: lined up this far in front of it
+/// (m), heading for a point this far past it; and the nodes of a way through
+/// a warp no further than this from where it goes in or comes down (m).
+const LINE_UP: f32 = 1.0;
+const PAST: f32 = 1.2;
+const LINK_REACH: f32 = 10.0;
+/// How high a step a body walks up without a jump (m): the bottom edge of
+/// an opening it walks through, over the ground.
+const STEP: f32 = 0.3;
+
+/// The ground under `p` (the way down being along `-up`), within `reach`:
+/// what can be stood on (not a wall's side, nor the underside of something).
+fn ground_under(world: &mut CollisionWorld, p: Vec3, up: Vec3, reach: f32) -> Option<Vec3> {
+    let to = p - up * reach;
+    world.ray(p, to).filter(|h| h.normal.dot(up) > 0.5).map(|h| p.lerp(to, h.t))
 }
 
 /// A generated world, ready to be spawned.
@@ -1147,6 +1401,123 @@ mod tests {
             }
             assert_eq!(w.nav.path(w.start, w.start), vec![w.start], "{label}");
         }
+    }
+
+    /// A floor 200 m across with a wall 4 m high across it from z = -12 to
+    /// 12 at x = 0, warps' ends in it as `pairs` (each a pair: middle and
+    /// which way its front faces, and how big), and a grid of nodes 2 m
+    /// apart off the wall over x from -15 to 15 and z from -24 to 24, each
+    /// joined to the next where the wall's not in the way.
+    fn walled(pairs: &[((Vec3, Vec3), (Vec3, Vec3), Vec2)]) -> (NavGraph, CollisionWorld) {
+        use crate::warp::{Gate, Warps, facing};
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let mut tris = vec![[at(-100.0, -100.0), at(100.0, 100.0), at(100.0, -100.0)], [at(-100.0, -100.0), at(-100.0, 100.0), at(100.0, 100.0)]];
+        let (lo, hi) = (Vec3::new(-0.2, 0.0, -12.0), Vec3::new(0.2, 4.0, 12.0));
+        let c = |x: usize, y: usize, z: usize| Vec3::new([lo.x, hi.x][x], [lo.y, hi.y][y], [lo.z, hi.z][z]);
+        for q in [
+            [c(0, 0, 0), c(0, 0, 1), c(0, 1, 1), c(0, 1, 0)],
+            [c(1, 0, 0), c(1, 1, 0), c(1, 1, 1), c(1, 0, 1)],
+            [c(0, 1, 0), c(0, 1, 1), c(1, 1, 1), c(1, 1, 0)],
+            [c(0, 0, 0), c(0, 1, 0), c(1, 1, 0), c(1, 0, 0)],
+            [c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1)],
+        ] {
+            tris.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
+        }
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let ends: Vec<(Gate, Gate)> = pairs
+            .iter()
+            .enumerate()
+            .map(|(k, &((a, fa), (b, fb), half))| {
+                let end = |p: Vec3, f: Vec3, id: u64| Gate { id, ..Gate::new(p, facing(f, Vec3::Y, Vec3::NEG_Z), half) };
+                (end(a, fa, 2 * k as u64 + 1), end(b, fb, 2 * k as u64 + 2))
+            })
+            .collect();
+        world.warps = Warps::with_pairs(&ends);
+        let mut nav = NavGraph::default();
+        let (nx, nz) = (16, 25);
+        let node = |i: usize, j: usize| Vec3::new(-15.0 + 2.0 * i as f32, 0.0, -24.0 + 2.0 * j as f32);
+        for j in 0..nz {
+            for i in 0..nx {
+                nav.add_node(node(i, j));
+            }
+        }
+        let lift = Vec3::Y * (body::HALF + body::RADIUS);
+        for j in 0..nz {
+            for i in 0..nx {
+                for (i2, j2) in [(i + 1, j), (i, j + 1)].into_iter().filter(|(i2, j2)| *i2 < nx && *j2 < nz) {
+                    if world.clear(node(i, j) + lift, node(i2, j2) + lift) {
+                        nav.add_edge((j * nx + i) as u32, (j2 * nx + i2) as u32, Vec::new());
+                    }
+                }
+            }
+        }
+        (nav, world)
+    }
+
+    #[test]
+    fn ways_through_warps_are_taken_when_shorter_and_the_way_found_is_still_the_shortest() {
+        let door = Vec2::new(0.7, 1.1);
+        let (west, east) = (Vec3::NEG_X, Vec3::X);
+        // A pair 6 m along the wall, either side of it facing away; and one
+        // far down the field each way.
+        let near = ((Vec3::new(-2.0, 1.1, 6.0), west), (Vec3::new(2.0, 1.1, 6.0), east), door);
+        let far = ((Vec3::new(-14.0, 1.1, 22.0), west), (Vec3::new(14.0, 1.1, -22.0), east), door);
+        let (from, to) = (12 * 16 + 6, 12 * 16 + 9);
+        let crosses = |nav: &NavGraph, path: &[u32]| !nav.route_through(path, 0.75).1.is_empty();
+        let (mut nav, mut world) = walled(&[near, far]);
+        let plain = nav.path_for(from, to, 0.75);
+        assert!(!crosses(&nav, &plain) && nav.links.is_empty());
+        let (links, cut) = nav.warp_links(&mut world, |_| true);
+        // In by either face of each end (from between it and the wall, out
+        // between the other and the wall).
+        assert_eq!(links.iter().map(|l| l.gate).collect::<Vec<_>>(), vec![1, 1, 2, 2, 3, 3, 4, 4], "{links:?}");
+        assert!(links.iter().all(|l| (l.width - 1.4).abs() < 1e-3 && l.cost > 1.5 && l.cost < 3.0), "{links:?}");
+        nav.set_links(links, cut);
+        let path = nav.path_for(from, to, 0.75);
+        let (points, through) = nav.route_through(&path, 0.75);
+        assert!(through.len() == 1 && through[0].1 == 1 && path.len() < plain.len() / 2, "{path:?} {through:?}");
+        // (Lined up in front of it, past it, out of the other: then on.)
+        let k = through[0].0;
+        assert!(points[k - 2].distance(Vec3::new(-3.0, 0.0, 6.0)) < 1e-3 && points[k - 1].x > -2.0 && points[k].distance(Vec3::new(3.0, 0.0, 6.0)) < 1e-3, "{points:?}");
+        // Too narrow for it: not that way.
+        assert!(!crosses(&nav, &nav.path_for(from, to, 1.5)));
+        // As short as any way there, stopping at the goal, with the ways
+        // through the warps counting.
+        let mut rng = crate::maze::Rng::new(3);
+        for _ in 0..200 {
+            let (a, b) = (rng.below(400) as u32, rng.below(400) as u32);
+            let (dist, _) = nav.dijkstra(a);
+            let path = nav.path(a, b);
+            let step = |p: u32, q: u32| {
+                let edge = nav.adj[p as usize].iter().filter(|(_, nb)| *nb == q).map(|(e, _)| nav.edges[*e as usize].cost).reduce(f32::min);
+                let link = nav.links.iter().filter(|l| l.a == p && l.b == q).map(|l| l.cost).reduce(f32::min);
+                edge.into_iter().chain(link).reduce(f32::min).expect("a step along neither an edge nor a way through")
+            };
+            let cost: f32 = path.windows(2).map(|w| step(w[0], w[1])).sum();
+            assert!(!dist[b as usize].is_finite() || (cost - dist[b as usize]).abs() <= 1e-3 * dist[b as usize].max(1.0), "{a} to {b}: {cost} against {}", dist[b as usize]);
+        }
+        // Gone: as it was without them.
+        nav.set_links(Vec::new(), Vec::new());
+        assert_eq!(nav.path_for(from, to, 0.75), plain);
+    }
+
+    #[test]
+    fn edges_through_an_open_warp_are_cut_and_only_while_it_is() {
+        // An end stood across the field's middle row, west of the wall,
+        // facing along the row: the edge it stands across is cut, and the
+        // way along the row goes round it.
+        let door = Vec2::new(0.7, 1.1);
+        let (mut nav, mut world) = walled(&[((Vec3::new(-6.0, 1.1, 0.0), Vec3::X), (Vec3::new(-6.0, 1.1, 20.0), Vec3::X), door)]);
+        let (_, cut) = nav.warp_links(&mut world, |_| true);
+        let along = |nav: &NavGraph, k: u32| (nav.nodes[nav.edges[k as usize].a as usize], nav.nodes[nav.edges[k as usize].b as usize]);
+        assert!(cut.len() == 2 && cut.iter().all(|&k| along(&nav, k).0.x < -6.0 && along(&nav, k).1.x > -6.0), "{cut:?}");
+        nav.set_links(Vec::new(), cut.clone());
+        let (from, to) = (12 * 16 + 2, 12 * 16 + 6);
+        let path = nav.path(from, to);
+        assert!(path.len() > 5 && path.windows(2).all(|w| !cut.iter().any(|&k| [nav.edges[k as usize].a, nav.edges[k as usize].b] == [w[0], w[1]])), "{path:?}");
+        // Gone, it cuts none.
+        world.warps = crate::warp::Warps::default();
+        assert!(nav.warp_links(&mut world, |_| true).1.is_empty());
     }
 
     #[test]

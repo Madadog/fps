@@ -194,7 +194,7 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
     for b in buildings {
         o.building(b, plain)?;
     }
-    let NavGraph { nodes, edges, adj, indoor, covered, building, even: _, grid: _, free: _ } = nav;
+    let NavGraph { nodes, edges, adj, indoor, covered, building, even: _, links: _, cut: _, grid: _, free: _ } = nav;
     o.vec3s(nodes)?;
     o.len(edges.len())?;
     for NavEdge { a, b, via, cost, jumps, width } in edges {
@@ -268,7 +268,7 @@ fn get(i: &mut In) -> Result<World, String> {
             _ => return Err("the ways about not all there".into()),
         }
     }
-    let nav = NavGraph { nodes, edges, adj, indoor: i.bools()?, covered: i.bools()?, building: i.steps()?, even: false, grid: Default::default(), free: Vec::new() };
+    let nav = NavGraph { nodes, edges, adj, indoor: i.bools()?, covered: i.bools()?, building: i.steps()?, even: false, links: Vec::new(), cut: Vec::new(), grid: Default::default(), free: Vec::new() };
     let (start, goal) = (i.u32()?, i.u32()?);
     let (facing, min, max) = (i.vec3()?, i.vec3()?, i.vec3()?);
     let (cell, summary, details, route, water, surf) = (i.f32()?, i.str()?, i.str()?, i.f32()?, i.some()?, i.u8()? != 0);

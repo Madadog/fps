@@ -98,6 +98,21 @@
 //! on the way ([`lob`] there); and its model and pictures stand in its
 //! frame (its entity turned so).
 //!
+//! Warps ([`crate::warps`]) are ways to see, shoot and walk through. A
+//! creature sees through an open end what's out of its twin (one deep, in
+//! range and in view where it seems to be, by the way along the line through
+//! it), and not straight through one (what's seen there is what's through
+//! it). What it's after, seen only through one, it goes after as it seems
+//! to be there: walks at it, shoots and throws at it (straight, rather than
+//! in an arc, through a pair that turns which way is down), and strikes it,
+//! all through the warp. Its body goes through as the player's does, and
+//! whatever it keeps in the world's axes goes with it ([`Brain::went_through`]).
+//! Out of sight, it finds its way through them too: the nav graph has ways
+//! through the warps that stand still (`procedural::NavGraph::links`, made
+//! again as they change: [`link_warps`]), which its route follows into one
+//! end and on from the other, and none of its own edges through an open
+//! end. A maze has no graph to link: there, through warps by sight alone.
+//!
 //! In a city they go into buildings, up their stairs and out onto their
 //! roofs by the ways laid through them (see `procedural::floorplan`),
 //! but none too wide for a doorway goes through one ([`Species::girth`]: a
@@ -124,9 +139,9 @@ use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 
-use crate::collision::{CollisionWorld, closest_segments};
+use crate::collision::{CollisionWorld, Seen, closest_segments};
 use crate::combat::{self, Combat, Weapon};
-use crate::props::Props;
+use crate::props::{Props, Went};
 use crate::effects::{self, Debris, Effects, Gibs, Struck};
 use crate::energy::{self, Ball, EnergyAssets, Reserve};
 use crate::explosives::{self, Blast, Blasts, ShellAssets, ShellKind};
@@ -136,6 +151,7 @@ use crate::maze::Rng;
 use crate::models::{self, JavelinLook};
 use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS, Seat, yaw_in};
 use crate::procedural::pull::Frame;
+use crate::procedural::warp::{Map, Passage, Warps};
 use crate::sfx::{Cry, Pcm, Sfx, Sound};
 use crate::spawn::Spawned;
 use crate::vehicles::{Approach, Car, Goal, Kind};
@@ -324,6 +340,137 @@ fn along_ground(world: &CollisionWorld, from: Vec3, to: Vec3, far: f32) -> Vec3 
     }
     at
 }
+
+/// Whether something at `from` sees `to` (both real places), past glass,
+/// and where it sees it: as [`CollisionWorld::sees`] has it, straight or
+/// through one warp, but of the places it might seem to be only those
+/// `wanted` lets count (in range, in view), each looked at before any ray
+/// is cast for it. With no warps, straight or not at all, by the one ray
+/// past glass as ever.
+fn sighted(world: &mut CollisionWorld, from: Vec3, to: Vec3, wanted: impl Fn(Vec3) -> bool) -> Option<Seen> {
+    if wanted(to) && world.warps.stop(from, to).is_none() && world.clear_past_glass(from, to) {
+        return Some(Seen { at: to, via: None, map: Map::SAME, dist: from.distance(to) });
+    }
+    let mut best: Option<Seen> = None;
+    for i in 0..world.warps.gates().len() as u32 {
+        if !world.warps.open(i) {
+            continue;
+        }
+        let image = world.warps.map(world.warps.gates()[i as usize].twin).point(to);
+        let dist = from.distance(image);
+        if best.is_some_and(|s| s.dist <= dist) || !wanted(image) {
+            continue;
+        }
+        let Some(p) = world.warps.pass(from, image).filter(|p| p.gate == i) else { continue };
+        let out = p.landed(p.at);
+        if world.warps.stop(out, to).is_none() && world.clear_past_glass(from, p.at) && world.clear_past_glass(out, to) {
+            best = Some(Seen { at: image, via: Some(i), map: p.map, dist });
+        }
+    }
+    best
+}
+
+/// Nothing solid on the way from `from` to `to`: straight there, with no
+/// open warp's end on the way (a plain ray stops at one, and so would see
+/// nothing in the way of what's behind it), or, `to` being something's
+/// image seen through the end `via` (by its place among the warps' ends),
+/// into that end and on from the other to where it really is. Past glass,
+/// if `glass`. With no warps, just [`CollisionWorld::clear`] (or past glass)
+/// as ever.
+fn clear_to(world: &mut CollisionWorld, from: Vec3, to: Vec3, via: Option<u32>, glass: bool) -> bool {
+    let clear = |world: &mut CollisionWorld, a: Vec3, b: Vec3| if glass { world.clear_past_glass(a, b) } else { world.clear(a, b) };
+    if world.warps.is_empty() {
+        return clear(world, from, to);
+    }
+    let legs = world.warps.legs(from, to);
+    let into = if legs.len() == 1 { None } else { legs.first().gate };
+    legs.len() <= 2 && into == via && legs.iter().all(|l| clear(world, l.from, l.to))
+}
+
+/// Whether two warps' maps are the same move (but for rounding).
+fn same_map(a: Map, b: Map) -> bool {
+    a.shift.distance(b.shift) < 1e-2 && a.turn.dot(b.turn).abs() > 0.9999
+}
+
+/// A body (a centipede's, a bomber's in the air: those whose middles are
+/// put where they go rather than stepped there) gone through a warp, its
+/// middle having gone on to `to`: put out of the other end, going as it
+/// would there, turned as it's turned (if `turned`: one that stands; a
+/// centipede in a level world crawls by its own up instead), and the map
+/// added to [`Player::warped`], as a body's own step does.
+fn send_through(p: &mut Player, pass: &Passage, to: Vec3, turned: bool) {
+    (p.pos, p.vel) = (pass.landed(to), pass.vel(p.vel));
+    if turned {
+        (p.frame, p.righting) = (pass.frame(p.frame), true);
+    }
+    (p.grounded, p.ground_body) = (false, None);
+    p.warped = Some(p.warped.map_or(pass.map, |w| w.then(pass.map)));
+}
+
+/// Where a creature means to go: the points it goes through, and where on
+/// the way it goes through a warp (the place among them of the first point
+/// past each, which is where it comes out, in the space there, and the end
+/// it goes into, by its [`crate::procedural::warp::Gate::id`]). Read as its
+/// points; changed only as a whole, so the two always go together.
+#[derive(Clone, Debug, Default)]
+struct Route {
+    points: Vec<Vec3>,
+    through: Vec<(usize, u64)>,
+}
+
+impl std::ops::Deref for Route {
+    type Target = Vec<Vec3>;
+    fn deref(&self) -> &Vec<Vec3> {
+        &self.points
+    }
+}
+
+impl From<Vec<Vec3>> for Route {
+    fn from(points: Vec<Vec3>) -> Route {
+        Route { points, through: Vec::new() }
+    }
+}
+
+impl Route {
+    fn clear(&mut self) {
+        self.points.clear();
+        self.through.clear();
+    }
+
+    fn get_mut(&mut self, k: usize) -> Option<&mut Vec3> {
+        self.points.get_mut(k)
+    }
+
+    /// `p` put in before point `k`.
+    fn insert(&mut self, k: usize, p: Vec3) {
+        self.points.insert(k, p);
+        for t in &mut self.through {
+            t.0 += (t.0 >= k) as usize;
+        }
+    }
+
+    /// The first way through a warp after point `k`: the place of the first
+    /// point past it, and the end gone into.
+    fn crossing(&self, k: usize) -> Option<(usize, u64)> {
+        self.through.iter().copied().find(|t| t.0 > k)
+    }
+
+    /// Whether point `k` is the one past a warp's end it heads for, the
+    /// next being where it comes out.
+    fn into_warp(&self, k: usize) -> bool {
+        !self.through.is_empty() && self.through.iter().any(|t| t.0 == k + 1)
+    }
+
+    /// Its points in pieces, each in the space it's in: parted where the way
+    /// goes through a warp.
+    fn pieces(&self) -> Vec<&[Vec3]> {
+        let mut from = 0;
+        let mut out: Vec<&[Vec3]> = self.through.iter().map(|t| t.0.min(self.points.len())).map(|k| &self.points[std::mem::replace(&mut from, k)..k]).collect();
+        out.push(&self.points[from.min(self.points.len())..]);
+        out
+    }
+}
+
 /// Creatures further than this from the player (m) think only every so
 /// many frames ([`EnemySettings::far_think`]), and so are posed.
 pub const FAR: f32 = 70.0;
@@ -944,6 +1091,12 @@ impl Target {
         let (pos, head, vel) = (player.pos, player.eye(), player.vel);
         Target { who: Who::Player, side: Side::Ally, pos, head, vel, cell, species: None, afraid: false, ready: false }
     }
+
+    /// It as seen through a warp, `m` taking where it is to where it seems
+    /// to be (its image): the same one, in the same cell.
+    pub fn through(self, m: Map) -> Target {
+        Target { pos: m.point(self.pos), head: m.point(self.head), vel: m.dir(self.vel), ..self }
+    }
 }
 
 /// What a creature can tell about the world and who's in it.
@@ -1336,7 +1489,7 @@ pub struct Brain {
     /// Where it appeared, to come back to after falling off the world.
     home: Vec3,
     /// Points to go through, and the one being headed for.
-    route: Vec<Vec3>,
+    route: Route,
     next: usize,
     came_from: Option<u32>,
     replan: f32,
@@ -1348,6 +1501,13 @@ pub struct Brain {
     aware: bool,
     sees: bool,
     glass: bool,
+    /// Seen at the last look only through a warp: the end it was seen
+    /// through (by its [`crate::procedural::warp::Gate::id`]), where what
+    /// it's after is gone at, aimed at and hit as its image there.
+    seen_through: Option<u64>,
+    /// The warps its body went through this frame (their maps, composed),
+    /// for what it carries over its head to go with it.
+    went: Option<Map>,
     /// An ally on its way back to the player.
     following: bool,
     cooldown: f32,
@@ -1396,9 +1556,11 @@ pub struct Brain {
     /// A blow being wound up: how long until it falls (s).
     pub blow: Option<f32>,
     /// A centipede's body, the head first, and where the head has been
-    /// (latest first) for the rest to follow.
+    /// (latest first) for the rest to follow: each point of that, which way
+    /// up was there, and whether the head went through a warp between it
+    /// and the point before it (no way at all, from the one to the other).
     pub segments: Vec<Segment>,
-    trail: VecDeque<(Vec3, Vec3)>,
+    trail: VecDeque<(Vec3, Vec3, bool)>,
     /// A centipede crawling (on floors, up walls, over ceilings): away from
     /// what it's on, the way it's headed along it, and whether it's let go
     /// and is falling.
@@ -1529,7 +1691,7 @@ impl Brain {
             quarry: None,
             cell: None,
             home: pos,
-            route: Vec::new(),
+            route: Route::default(),
             next: 0,
             came_from: None,
             replan: 0.0,
@@ -1537,6 +1699,8 @@ impl Brain {
             aware: false,
             sees: false,
             glass: false,
+            seen_through: None,
+            went: None,
             following: false,
             cooldown: 0.0,
             hurt: 0.0,
@@ -1715,11 +1879,11 @@ impl Brain {
         for w in points.windows(2) {
             let n = (w[0].distance(w[1]) / TRAIL_STEP).ceil().max(1.0) as usize;
             for k in 0..n {
-                self.trail.push_back((w[0].lerp(w[1], k as f32 / n as f32), up));
+                self.trail.push_back((w[0].lerp(w[1], k as f32 / n as f32), up, false));
             }
         }
         if let Some(&last) = points.last() {
-            self.trail.push_back((last, up));
+            self.trail.push_back((last, up, false));
         }
         if let (Some(&head), Some(&next)) = (points.first(), points.get(1)) {
             let ahead = f.flat(head - next).normalize_or(self.ahead);
@@ -1842,7 +2006,7 @@ impl Brain {
         self.route.clear();
         self.climb = 0.0;
         self.aware = false;
-        (self.sees, self.glass) = (false, false);
+        (self.sees, self.glass, self.seen_through) = (false, false, None);
         self.focus = None;
         self.aim = None;
     }
@@ -2087,12 +2251,23 @@ impl Brain {
         if !self.falling {
             self.body.vel = (at - h) / dt.max(1e-4);
         }
-        self.body.pos = at + u * (HALF + RADIUS - SEGMENT);
+        let (was, to) = (self.body.pos, at + u * (HALF + RADIUS - SEGMENT));
+        // (Its middle through a warp on the way: through, as a body goes,
+        // all at once; the rest of it follows the trail. Its body's frame is
+        // the way up where it is, in a level world as ever.)
+        let mut head = at;
+        match world.warps.pass(was, to) {
+            Some(pass) => {
+                send_through(&mut self.body, &pass, to, false);
+                head = self.body.pos;
+            }
+            None => self.body.pos = to,
+        }
         self.body.grounded = !self.falling;
         // (Its body's frame upright where its head is, whatever it crawls
         // on, as a body's is where it stands: its heading's in that.)
         if !world.pull.level() {
-            self.body.frame.snap(world.pull.up(at));
+            self.body.frame.snap(world.pull.up(head));
         }
         let frame = self.body.frame;
         if across(frame, self.ahead).0 > 0.2 {
@@ -2183,7 +2358,7 @@ impl Brain {
         let under = drop > 1.2 && flat < HOP_UNDER.0 + HOP_UNDER.1 * drop;
         let below = drop > 2.0 && flat < HOP_REACH && self.up.dot(fu) > -0.3;
         let from = h + self.up * 0.3;
-        if !(under || below) || !world.clear(from, to) {
+        if !(under || below) || !clear_to(world, from, to, self.via(world), false) {
             return None;
         }
         let time = (0.25 + flat / 9.0).clamp(0.3, 0.9);
@@ -2360,9 +2535,20 @@ impl Brain {
         Some((self.body.pos + self.body.frame.turned(self.body.yaw) * at, r))
     }
 
-    /// The points it's on its way through (its route).
-    pub fn route(&self) -> &[Vec3] {
-        &self.route
+    /// Whether it sees what it's after through a warp (at the last look).
+    pub fn sees_through_warp(&self) -> bool {
+        self.seen_through.is_some()
+    }
+
+    /// Whether its way goes through a warp yet.
+    pub fn routed_through_warp(&self) -> bool {
+        self.route.crossing(self.next.saturating_sub(1)).is_some()
+    }
+
+    /// The points it's on its way through (its route), in pieces, each in
+    /// the space it's in: parted where it goes through a warp.
+    pub fn route_pieces(&self) -> Vec<&[Vec3]> {
+        self.route.pieces()
     }
 
     /// How much more a hit does for being a headshot (`times` as much), as
@@ -2383,23 +2569,61 @@ impl Brain {
 
     /// Sees `eye` (someone's head) from its own, ahead and to the sides;
     /// walls block, glass doesn't.
+    #[cfg(test)]
     pub fn can_see(&self, world: &mut CollisionWorld, eye: Vec3, range: f32) -> bool {
+        self.sight_of(world, eye, range).is_some()
+    }
+
+    /// [`Brain::can_see`], and where it sees it: straight, or through a
+    /// warp (one deep), in range and in view where it seems to be, by the
+    /// way along the line through the warp; not straight with an open end
+    /// in the way (what's seen there is what's through it).
+    pub fn sight_of(&self, world: &mut CollisionWorld, eye: Vec3, range: f32) -> Option<Seen> {
         let own = self.eye();
-        let to = eye - own;
-        let dist = to.length();
-        if dist > range {
-            return false;
-        }
         // (Where the head looks: stood sideways on a skateboard, it's
         // turned round on the neck to look ahead along it.)
         let look = self.body.seat.map_or(0.0, |s| s.look);
-        let ahead = self.body.frame.turned(self.body.yaw + look) * Vec3::NEG_Z;
-        let side = self.body.frame.flat(to).normalize_or_zero();
+        let (frame, ahead) = (self.body.frame, self.body.frame.turned(self.body.yaw + look) * Vec3::NEG_Z);
         // A 150° view, but anyone right next to them gets noticed.
-        if dist > 2.5 && ahead.dot(side) < 0.26 {
-            return false;
+        let in_view = |at: Vec3| {
+            let to = at - own;
+            let dist = to.length();
+            dist <= range && (dist <= 2.5 || ahead.dot(frame.flat(to).normalize_or_zero()) >= 0.26)
+        };
+        sighted(world, own, eye, in_view)
+    }
+
+    /// Where it sees what it's after through ([`Brain::seen_through`]): that
+    /// end's place among the warps' ends, while it's open.
+    fn via(&self, world: &CollisionWorld) -> Option<u32> {
+        let warps = &world.warps;
+        self.seen_through.and_then(|id| warps.find(id)).filter(|i| warps.open(*i))
+    }
+
+    /// What it's after is seen through a warp that turns which way is down
+    /// (one end on a floor, the other on a wall, say): what's thrown at it
+    /// in an arc would fall another way once through.
+    fn seen_turned(&self, world: &CollisionWorld) -> bool {
+        self.via(world).is_some_and(|i| {
+            let (warps, g) = (&world.warps, world.warps.gates()[i as usize]);
+            warps.map(i).dir(world.pull.up(g.pos)).dot(world.pull.up(warps.gates()[g.twin as usize].pos)) < 0.98
+        })
+    }
+
+    /// `t` as it sees it: where it is, or, if it was last seen through a
+    /// warp, its image there (where it seems to be through the end as it is
+    /// now: go there, aim there and hit there, and it's got to).
+    fn as_seen(&mut self, world: &CollisionWorld, t: Target) -> Target {
+        if self.seen_through.is_none() {
+            return t;
         }
-        world.clear_past_glass(own, eye)
+        match self.via(world) {
+            Some(i) => t.through(world.warps.map(world.warps.gates()[i as usize].twin)),
+            None => {
+                self.seen_through = None;
+                t
+            }
+        }
     }
 
     /// In plain view, with nothing between, not even glass: what it's after
@@ -2410,26 +2634,36 @@ impl Brain {
 
     /// The one on the other side it notices (walkers and centipedes by
     /// sight, flies by being near): the nearest, though it keeps after the
-    /// one it's hunting unless another is a good deal nearer.
-    fn notice(&self, s: &mut Senses, cfg: &EnemySettings) -> Option<Target> {
+    /// one it's hunting unless another is a good deal nearer; and how it
+    /// saw it, if it did (one seen through a warp is as near as the way
+    /// through it).
+    fn notice(&self, s: &mut Senses, cfg: &EnemySettings) -> Option<(Target, Option<Seen>)> {
         let pos = self.body.pos;
-        let mut best: Option<(f32, Target)> = None;
+        let mut best: Option<(f32, Target, Option<Seen>)> = None;
         for t in s.targets.iter().filter(|t| self.side.hostile(t.side) && Some(t.who) != s.me) {
             let mut d = pos.distance(t.pos);
+            let seen = match self.species {
+                Species::Fly => None,
+                // Spitters hear as well as see.
+                Species::Spitter if d < cfg.hearing => None,
+                _ => self.sight_of(s.world, t.head, cfg.sight),
+            };
             let noticed = match self.species {
                 Species::Fly => d < cfg.hearing,
-                // Spitters hear as well as see.
-                Species::Spitter => d < cfg.hearing || self.can_see(s.world, t.head, cfg.sight),
-                _ => self.can_see(s.world, t.head, cfg.sight),
+                Species::Spitter => d < cfg.hearing || seen.is_some(),
+                _ => seen.is_some(),
             };
+            if let Some(seen) = seen.filter(|s| s.via.is_some()) {
+                d = pos.distance(seen.map.inverse().point(t.pos));
+            }
             if self.quarry == Some(t.who) {
                 d *= 0.7;
             }
-            if noticed && best.is_none_or(|(b, _)| d < b) {
-                best = Some((d, *t));
+            if noticed && best.is_none_or(|(b, ..)| d < b) {
+                best = Some((d, *t, seen));
             }
         }
-        best.map(|(_, t)| t)
+        best.map(|(_, t, seen)| (t, seen))
     }
 
     pub fn think(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, dt: f32) -> Outcome {
@@ -2444,6 +2678,9 @@ impl Brain {
             }
             return out;
         }
+        // (Moved through a warp since it last thought, by a joint pulling
+        // it, say: what it keeps goes with it.)
+        self.moved(&s.world.warps);
         for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour, &mut self.ride_wait] {
             *t -= dt;
         }
@@ -2470,16 +2707,27 @@ impl Brain {
             self.look = rand(rng, 0.15, 0.25);
             let noticed = self.notice(s, cfg);
             self.aware = noticed.is_some();
-            (self.sees, self.glass) = (false, false);
-            if let Some(t) = noticed {
+            (self.sees, self.glass, self.seen_through) = (false, false, None);
+            if let Some((t, seen)) = noticed {
                 // (Seen through a window, it's in view, but not to be gone
-                // straight at.)
+                // straight at. Seen through a warp, it's gone at and aimed at
+                // where it seems to be, through it.)
                 let (from, to) = if self.species == Species::Fly { (pos, t.pos) } else { (self.eye(), t.head) };
+                let seen = match self.species {
+                    Species::Fly | Species::Spitter => sighted(s.world, from, to, |_| true),
+                    _ => seen,
+                };
                 self.sees = match self.species {
-                    Species::Fly | Species::Spitter => s.world.clear_past_glass(from, to),
+                    Species::Fly | Species::Spitter => seen.is_some(),
                     _ => true,
                 };
-                self.glass = self.sees && !s.world.clear(from, to);
+                let via = seen.and_then(|seen| seen.via);
+                self.seen_through = via.map(|i| s.world.warps.gates()[i as usize].id);
+                self.glass = self.sees
+                    && !match (via, seen) {
+                        (Some(_), Some(seen)) => clear_to(s.world, from, seen.at, via, false),
+                        _ => s.world.clear(from, to),
+                    };
                 out.spotted = !self.hunting();
                 self.hunt(t.who);
             }
@@ -2497,6 +2745,8 @@ impl Brain {
             self.calm();
             self.look = 0.0;
         }
+        // (Seen through a warp: where it seems to be, through it.)
+        let quarry = quarry.map(|q| self.as_seen(s.world, q));
         if quarry.is_none() || self.shoots() || !matches!(self.act, Act::Usual | Act::Stone) {
             self.blow = None;
         }
@@ -2521,6 +2771,7 @@ impl Brain {
             Species::Statue => self.think_statue(s, cfg, quarry, dt, &mut out),
             _ => self.think_plain(s, cfg, rng, quarry, dt, &mut out),
         }
+        self.moved(&s.world.warps);
         self.fallen(s);
         out
     }
@@ -2540,6 +2791,7 @@ impl Brain {
             return self.think(s, cfg, rng, dt);
         }
         let mut out = Outcome::default();
+        self.moved(&s.world.warps);
         // (Driven, it does nothing of its own: a bomber it was lifting is
         // dropped.)
         if let Some(bomber) = self.stop_bombing() {
@@ -2559,7 +2811,7 @@ impl Brain {
         }
         self.cell = s.level.locate(self.body.pos, self.cell, s.world).or(self.cell);
         s.open_sky = s.sky && !self.cell.is_some_and(|c| s.level.covered(c));
-        (self.mind, self.quarry, self.focus) = (Mind::Wander, None, None);
+        (self.mind, self.quarry, self.focus, self.seen_through) = (Mind::Wander, None, None, None);
         self.route.clear();
         // (Not on its way to a vehicle of its own accord.)
         self.mount = None;
@@ -2613,7 +2865,10 @@ impl Brain {
                 let dir = if off > 1e-3 { dir.lerp(ahead, (CHARGE.2 * dt / off).min(1.0)).normalize_or(dir) } else { dir };
                 // (Through glass.)
                 s.world.smash(&[pos, pos + f.up() * 0.6], dir * CHARGE.0, dt, RADIUS + 0.4, 0.0);
+                // (Through a warp, on the way that turned it.)
+                self.act = Act::Charge(dir, left);
                 self.go(s.world, Some(pos + dir * 4.0), CHARGE.0, dt);
+                let dir = if let Act::Charge(d, _) = self.act { d } else { dir };
                 let moved = across(f, self.body.pos - pos).0;
                 if let Some(t) = in_the_way(self, s, Species::Brute.reach()) {
                     self.struck.push(t.who);
@@ -2700,6 +2955,7 @@ impl Brain {
                     let way = self.steer(c, dt);
                     let goal = (way.length() > 0.1).then(|| self.head_point() + way.normalize() * 2.0);
                     self.crawl_as(s.world, goal, speed, dt, false);
+                    self.moved(&s.world.warps);
                     self.lay_segments();
                 } else {
                     let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
@@ -2722,6 +2978,7 @@ impl Brain {
                 }
             }
         }
+        self.moved(&s.world.warps);
         self.fallen(s);
         out
     }
@@ -2862,12 +3119,74 @@ impl Brain {
         }
     }
 
+    /// After its body's moved: if that took it through a warp (or more than
+    /// one: [`Player::warped`]), what it keeps goes through too
+    /// ([`Brain::went_through`]); the map, if it did.
+    fn moved(&mut self, warps: &Warps) -> Option<Map> {
+        let m = self.body.warped.take()?;
+        self.went_through(warps, m);
+        Some(m)
+    }
+
+    /// Its body's gone through a warp, `m` taking where it was to where it
+    /// is: what it keeps in the world's axes goes through too, or is let go
+    /// of to be worked out afresh. Its route goes on from where it comes
+    /// out, if that was its way (else it's planned again: it's somewhere
+    /// else now); how far it's got, where it's aiming and looking, the hits
+    /// it has yet to flinch from, the blow it last took, which way it's
+    /// charging or running from, a driven centipede's steering and a
+    /// driver's goal, through; its cell found again; what it's after looked
+    /// for again (straight, now, or not), not as last seen through a warp;
+    /// a pigeon's place to come down picked again. A centipede's trail parts
+    /// here: the segments behind its head follow it up to the warp, and on
+    /// from the other end. (Where it lives stays where it is.)
+    fn went_through(&mut self, warps: &Warps, m: Map) {
+        let by = self.route.crossing(self.next).filter(|(_, id)| warps.find(*id).is_some_and(|i| same_map(warps.map(i), m)));
+        match by {
+            Some((k, _)) => {
+                self.next = k;
+                self.route.through.retain(|t| t.0 > k);
+            }
+            None => {
+                self.route.clear();
+                self.replan = 0.0;
+            }
+        }
+        self.progress = m.point(self.progress);
+        (self.aim, self.focus) = (self.aim.map(|p| m.point(p)), self.focus.map(|p| m.point(p)));
+        self.act = match self.act {
+            Act::Charge(dir, left) => Act::Charge(m.dir(dir), left),
+            Act::Flee(from, left) => Act::Flee(m.point(from), left),
+            Act::Flight(_) => Act::Usual,
+            act => act,
+        };
+        for f in &mut self.flinches {
+            (f.at, f.dir) = (m.point(f.at), m.dir(f.dir));
+        }
+        if let Some(landed) = &mut self.landed {
+            landed.push = match landed.push {
+                crate::ragdoll::Push::At { at, dv } => crate::ragdoll::Push::At { at: m.point(at), dv: m.dir(dv) },
+                crate::ragdoll::Push::Blast { at, radius, speed } => crate::ragdoll::Push::Blast { at: m.point(at), radius, speed },
+            };
+            landed.added = m.dir(landed.added);
+        }
+        (self.up, self.ahead) = (m.dir(self.up), m.dir(self.ahead));
+        (self.steering.fwd, self.steering.up) = (m.dir(self.steering.fwd), m.dir(self.steering.up));
+        self.drive = self.drive.map(|g| Goal { at: m.point(g.at), vel: m.dir(g.vel), ..g });
+        if let Some(last) = self.trail.front_mut() {
+            last.2 = true;
+        }
+        (self.cell, self.seen_through, self.look) = (None, None, 0.0);
+        self.went = Some(self.went.map_or(m, |w| w.then(m)));
+    }
+
     /// Carried by the gravity gun at `vel`: through nothing, sliding along
     /// what it meets, its own legs (or wings) idle.
     pub fn carry(&mut self, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
         self.held = true;
         self.route.clear();
         player::carry(&mut self.body, world, vel, dt);
+        self.moved(&world.warps);
         if self.species == Species::Centipede {
             (self.falling, self.up) = (true, self.body.up());
             self.lay_segments();
@@ -2893,8 +3212,13 @@ impl Brain {
     }
 
     /// Moved `by` to keep it out of others' way: a centipede only as far as
-    /// it doesn't go into what it's on (or anything else).
+    /// it doesn't go into what it's on (or anything else). Not over a
+    /// warp's end, which it would have to go through (its own steps take
+    /// it through, should it be going that way).
     pub fn shove(&mut self, world: &mut CollisionWorld, by: Vec3) {
+        if world.warps.pass(self.body.pos, self.body.pos + by).is_some() {
+            return;
+        }
         if self.species == Species::Centipede && !self.falling {
             let h = self.head_point();
             let along = by - self.up * by.dot(self.up);
@@ -2919,6 +3243,7 @@ impl Brain {
         self.knocked |= dv.length() >= crate::gravity::KNOCK_SPEED || dragged;
         if self.species != Species::Centipede {
             player::pulled(&mut self.body, world, by, dv, dt);
+            self.moved(&world.warps);
             return;
         }
         if !self.falling && (dv.dot(self.up) > 1.0 || dv.length() > 6.0) {
@@ -2932,7 +3257,13 @@ impl Brain {
         };
         let h = self.head_point();
         if world.clear(h, h + by + by.normalize_or_zero() * SEGMENT) {
-            self.body.pos += by;
+            let to = self.body.pos + by;
+            // (Pulled through a warp: through it, head and all.)
+            match world.warps.pass(self.body.pos, to) {
+                Some(pass) => send_through(&mut self.body, &pass, to, !world.pull.level()),
+                None => self.body.pos = to,
+            }
+            self.moved(&world.warps);
         }
         self.lay_segments();
     }
@@ -3028,7 +3359,7 @@ impl Brain {
         let pace = if behind { HURRY.1 } else { 1.0 };
         let speed = cfg.speed(self.species) * self.quickness() * pace;
         let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
-        if self.species == Species::Centipede {
+        let went = if self.species == Species::Centipede {
             // Off a wall or a ceiling at what it's after, below.
             if let Some(vel) = quarry.and_then(|q| self.dismount(s.world, &q)) {
                 (self.falling, self.body.vel, self.hop) = (true, vel, DISMOUNT_REST);
@@ -3036,13 +3367,21 @@ impl Brain {
             }
             let goal = target.filter(|_| input.dir != Vec2::ZERO);
             self.crawl(s.world, goal, settings.walk_speed, dt);
+            let went = self.moved(&s.world.warps);
             self.lay_segments();
+            went
         } else {
             self.wary(s.world, &mut input);
             let speed = self.jump_ahead(s.world, &mut input, settings.walk_speed, dt);
             let settings = PlayerSettings { walk_speed: speed, ..settings };
             player::step(&mut self.body, s.world, &settings, input, dt);
-        }
+            self.moved(&s.world.warps)
+        };
+        // (Gone through a warp: what it's after is where it is from there.)
+        let quarry = match went {
+            Some(m) => quarry.map(|q| q.through(m)),
+            None => quarry,
+        };
 
         // Getting nowhere: walkers try another way, flies try higher.
         if input.dir != Vec2::ZERO {
@@ -3195,6 +3534,13 @@ impl Brain {
     /// the vehicle no good any more (wrecked, burning, on its roof,
     /// drowned) or gone.
     fn think_driving(&mut self, s: &mut Senses, cfg: &EnemySettings, quarry: Option<Target>) {
+        // (Seen through a warp too narrow to drive through: after where it
+        // really is, by the ways round.)
+        let narrow = self.via(s.world).is_some_and(|i| 2.0 * s.world.warps.gates()[i as usize].half.min_element() < ROAD.0);
+        let quarry = match quarry {
+            Some(q) if narrow => s.find(q.who).or(Some(q)),
+            q => q,
+        };
         let car = self.vehicle.and_then(|e| s.vehicles.iter().find(|c| c.entity == e)).cloned();
         let kind = car.as_ref().map(|c| c.kind);
         let pos = self.body.pos;
@@ -3232,18 +3578,21 @@ impl Brain {
             if let (Some(a), Some(b)) = (self.cell, t.cell) {
                 let path = s.level.path_for(a, b, ROAD.0);
                 if !path.iter().any(|c| s.level.indoor(*c)) {
-                    self.route = s.level.route_points(&path);
+                    let (points, through) = s.level.route_through(&path, ROAD.0);
+                    self.route = Route { points, through };
                 }
             }
         }
         // (Past one it's come to, if it can see on to the next; then on to
-        // the furthest of the next few it can see.)
+        // the furthest of the next few it can see: not past a warp's end on
+        // the way, beyond which they're elsewhere.)
+        let end = self.route.crossing(self.next).map_or(self.route.len(), |(k, _)| k);
         let mut seen = |k: usize| s.world.raycast_static(from, self.route[k] + lift).is_none();
-        while self.next + 1 < self.route.len() && f.local(self.route[self.next]).xz().distance(f.local(from).xz()) < ROAD.1 && seen(self.next + 1) {
+        while self.next + 1 < end && f.local(self.route[self.next]).xz().distance(f.local(from).xz()) < ROAD.1 && seen(self.next + 1) {
             self.next += 1;
         }
         let mut k = self.next;
-        while k + 1 < self.route.len() && k < self.next + 4 && seen(k + 1) {
+        while k + 1 < end && k < self.next + 4 && seen(k + 1) {
             k += 1;
         }
         self.route.get(k).copied()
@@ -3288,6 +3637,7 @@ impl Brain {
         let speed = self.jump_ahead(world, &mut input, speed, dt);
         let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
         player::step(&mut self.body, world, &settings, input, dt);
+        self.moved(&world.warps);
         if input.dir != Vec2::ZERO {
             self.effort += dt;
         }
@@ -3457,7 +3807,17 @@ impl Brain {
         // next three points tell. Lower, round a ball, is lower over its
         // ground.)
         let lower = |p: Vec3| if f.level() { p.y < feet - 1.0 } else { rise_to(world, b.pos, p) < -(HALF + RADIUS) - 1.0 };
-        let meant = self.route.get(self.next..).is_some_and(|r| r.iter().take(3).any(|p| lower(*p)));
+        // (Not those past a warp's end on the way: they're elsewhere.)
+        let end = self.route.crossing(self.next).map_or(self.route.len(), |(k, _)| k);
+        let meant = self.route.get(self.next..end).is_some_and(|r| r.iter().take(3).any(|p| lower(*p)));
+        // (Nor's a warp's end lying on the floor a drop, if it's going into
+        // it: its way goes in there, or what it's after is seen through it.)
+        let into = |world: &CollisionWorld| {
+            let pass = world.warps.pass(probe, with_rise(f, probe, deepest));
+            let id = pass.map(|p| world.warps.gates()[p.gate as usize].id);
+            id.is_some_and(|id| self.seen_through == Some(id) || self.route.crossing(self.next).is_some_and(|(k, g)| g == id && k <= self.next + 3))
+        };
+        let meant = meant || (!ground && !world.warps.is_empty() && into(world));
         // Somewhere to land across it: on, to jump at the edge.
         self.gap = (!ground && !meant && self.can_jump()).then(|| self.landing(world, way, speed)).flatten();
         if !ground && !meant && self.gap.is_none() {
@@ -3550,7 +3910,8 @@ impl Brain {
         };
         let now = q.pos - pos;
         let then = now + (q.vel - self.body.vel) * wind;
-        if (near(now) || near(then)) && s.world.clear(pos, q.pos) {
+        // (Through the warp it's seen through, if it is.)
+        if (near(now) || near(then)) && clear_to(s.world, pos, q.pos, self.via(s.world), false) {
             self.blow = Some(wind);
             out.sound = Some(Sound::WindUp);
         }
@@ -3570,15 +3931,23 @@ impl Brain {
         out.swung = true;
         let reach = reach + LUNGE_REACH;
         let flat = |t: &Target| f.flat(t.pos - pos);
+        // (What it's after where it seems to be, if that's through a warp:
+        // the blow lands through it.)
+        let via = self.via(s.world);
+        let image = via.map(|i| s.world.warps.map(s.world.warps.gates()[i as usize].twin));
+        let seen = |t: &Target| match image {
+            Some(m) if Some(t.who) == self.quarry => (t.through(m), via),
+            _ => (*t, None),
+        };
         let hit = s
             .targets
             .iter()
-            .filter(|t| (anyone || self.side.hostile(t.side)) && Some(t.who) != s.me && f.rise(t.pos - pos).abs() < 1.6)
-            .filter(|t| flat(t).length() < reach && flat(t).normalize_or(ahead).dot(ahead) > 0.2)
-            .min_by(|a, b| flat(a).length().total_cmp(&flat(b).length()))
-            .copied();
-        if let Some(t) = hit
-            && s.world.clear(pos, t.pos)
+            .map(seen)
+            .filter(|(t, _)| (anyone || self.side.hostile(t.side)) && Some(t.who) != s.me && f.rise(t.pos - pos).abs() < 1.6)
+            .filter(|(t, _)| flat(t).length() < reach && flat(t).normalize_or(ahead).dot(ahead) > 0.2)
+            .min_by(|a, b| flat(&a.0).length().total_cmp(&flat(&b.0).length()));
+        if let Some((t, via)) = hit
+            && clear_to(s.world, pos, t.pos, via, false)
         {
             out.attack = Some(self.blow_at(t.who, damage * self.strength(cfg), flat(&t).normalize_or(ahead)));
         }
@@ -3629,7 +3998,10 @@ impl Brain {
                 let dir = if off > 1e-3 { dir.lerp(want, (CHARGE.2 * dt / off).min(1.0)).normalize_or(dir) } else { dir };
                 // (Through glass.)
                 s.world.smash(&[pos, pos + f.up() * 0.6], dir * CHARGE.0, dt, RADIUS + 0.4, 0.0);
+                // (Through a warp, on the way that turned it.)
+                self.act = Act::Charge(dir, left);
                 self.go(s.world, Some(pos + dir * 4.0), CHARGE.0, dt);
+                let dir = if let Act::Charge(d, _) = self.act { d } else { dir };
                 let moved = across(f, self.body.pos - pos).0;
                 if let Some(t) = self.in_the_way(s, Species::Brute.reach()) {
                     self.struck.push(t.who);
@@ -3661,7 +4033,7 @@ impl Brain {
                         // (A level run: about as high over the same ground.)
                         let (flat, rise) = apart(s.world, pos, q.pos);
                         let run = self.in_the_open() && (CHARGE_FROM.0..CHARGE_FROM.1).contains(&flat) && rise.abs() < 1.5;
-                        if run && self.blow.is_none() && self.cooldown <= 0.0 && s.world.clear(pos, q.pos) {
+                        if run && self.blow.is_none() && self.cooldown <= 0.0 && clear_to(s.world, pos, q.pos, self.via(s.world), false) {
                             self.act = Act::WindUp(WIND_UP);
                             None
                         } else {
@@ -3721,7 +4093,12 @@ impl Brain {
             } else if met {
                 self.body.vel = up * self.body.vel.dot(up).min(0.0);
             } else {
-                self.body.pos = next;
+                // (Into a warp on the way: on out of the other end.)
+                match s.world.warps.pass(pos, next) {
+                    Some(pass) => send_through(&mut self.body, &pass, next, true),
+                    None => self.body.pos = next,
+                }
+                self.moved(&s.world.warps);
             }
             return;
         }
@@ -3780,7 +4157,9 @@ impl Brain {
         // it can't be seen): at its feet, scattered across its ground.
         let from = self.eye() + self.body.up() * 0.2;
         let flat = apart(s.world, pos, q.pos).0;
-        let time = if s.open_sky { (flat / LOB.0).clamp(LOB.1, LOB.2) } else { (flat / 20.0).clamp(0.3, 0.9) };
+        // (Flat, through a warp that turns which way is down.)
+        let high = s.open_sky && !self.seen_turned(s.world);
+        let time = if high { (flat / LOB.0).clamp(LOB.1, LOB.2) } else { (flat / 20.0).clamp(0.3, 0.9) };
         let off = if self.sees { 0.5 } else { 2.0 };
         let there = Frame::upright(s.world.pull.up(q.pos));
         let feet = q.pos - there.up() * (HALF + RADIUS - 0.1);
@@ -3801,6 +4180,12 @@ impl Brain {
         let reach = LEAP * cfg.speed(Species::Hopper);
         let still = PlayerSettings::default();
         player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+        // (Gone through a warp, leaping: what it's after is where it is from
+        // there.)
+        let quarry = match self.moved(&s.world.warps) {
+            Some(m) => quarry.map(|q| q.through(m)),
+            None => quarry,
+        };
         let pos = self.body.pos;
         match self.act {
             Act::Leap => {
@@ -3867,10 +4252,17 @@ impl Brain {
     /// off, and it or its feet in sight.
     fn watched(&self, s: &mut Senses) -> bool {
         let (pos, head) = (self.body.pos, self.eye());
-        s.watch.is_some_and(|(eye, dir, cos)| {
-            let to = head - eye;
-            to.length() < 90.0 && to.normalize_or(dir).dot(dir) > cos && (s.world.clear_past_glass(eye, head) || s.world.clear_past_glass(eye, pos))
-        })
+        let Some((eye, dir, cos)) = s.watch else { return false };
+        let in_view = |at: Vec3| {
+            let to = at - eye;
+            to.length() < 90.0 && to.normalize_or(dir).dot(dir) > cos
+        };
+        if s.world.warps.is_empty() {
+            return in_view(head) && (s.world.clear_past_glass(eye, head) || s.world.clear_past_glass(eye, pos));
+        }
+        // (Looked at through a warp, it's looked at; not with one between,
+        // showing what's through it instead.)
+        sighted(s.world, eye, head, in_view).is_some() || sighted(s.world, eye, pos, in_view).is_some()
     }
 
     /// A statue lying limp: stone while the player's looking at it (as hard
@@ -3895,6 +4287,7 @@ impl Brain {
             // (It still falls, if there's nothing under it.)
             self.act = Act::Stone;
             player::step(&mut self.body, s.world, &PlayerSettings::default(), MoveInput::default(), dt);
+            self.moved(&s.world.warps);
             return;
         }
         self.act = Act::Usual;
@@ -3974,6 +4367,8 @@ impl Brain {
                 let ways = [0.0f32, 0.7, -0.7, 1.4, -1.4].map(|a| about_up(f, a) * away);
                 let way = ways.into_iter().find(|w| s.world.clear(pos, pos + *w * 1.6)).unwrap_or(away);
                 self.go(s.world, Some(pos + way * 4.0), speed * 4.0, dt);
+                // (Through a warp, from where the fright is from there.)
+                let from = if let Act::Flee(from, _) = self.act { from } else { from };
                 self.act = if left > dt { Act::Flee(from, left - dt) } else { Act::Usual };
                 self.route.clear();
                 self.pose = 0.0;
@@ -4048,7 +4443,7 @@ impl Brain {
             let way = f.out(Vec3::new(a.cos(), 0.0, a.sin())) * rand(rng, 1.0, 3.5) + home.unwrap_or(Vec3::ZERO) * 0.6;
             let to = pos + way;
             if s.world.clear(pos, to) && s.world.ray(to, to - f.up() * 2.5).is_some() {
-                (self.route, self.next) = (vec![to], 0);
+                (self.route, self.next) = (Route::from(vec![to]), 0);
                 return self.next_point();
             }
         }
@@ -4086,8 +4481,14 @@ impl Brain {
         // Falling along the way down where it stands, which is near enough
         // over the ways things are thrown.)
         let f = self.body.frame;
-        let throw = |from: Vec3, to: Vec3, speed: f32, gravity: f32| {
-            aim_throw_in(f, from, to, q.vel, speed, gravity).or_else(|| driven.then(|| throw_toward_in(f, from, to, speed)))
+        // (At what's seen through a warp, through it: straight there, if the
+        // warp turns which way is down, so that an arc would bend another
+        // way once through it.)
+        let via = if driven { None } else { self.via(world) };
+        let turns = !driven && self.seen_turned(world);
+        let throw = |from: Vec3, to: Vec3, speed: f32, gravity: f32| match turns {
+            true => Some((to - from).normalize_or(f.out(Vec3::NEG_Z)) * speed),
+            false => aim_throw_in(f, from, to, q.vel, speed, gravity).or_else(|| driven.then(|| throw_toward_in(f, from, to, speed))),
         };
         // (Their feet, aimed at: below their middles, as the way up is there.)
         let below = world.pull.up(q.pos) * 0.6;
@@ -4102,8 +4503,9 @@ impl Brain {
                     _ => (RAIL.0, RAIL.1, RAIL.2),
                 };
                 let from = self.muzzle(q.pos);
-                // (Through glass, which the shot breaks.)
-                if !driven && !world.clear_past_glass(from, q.pos) {
+                // (Through glass, which the shot breaks; through the warp it's
+                // seen through.)
+                if !driven && !clear_to(world, from, q.pos, via, true) {
                     return None;
                 }
                 let dir = wobble((q.pos - from).normalize_or(Vec3::NEG_Z), spread, rng);
@@ -4113,7 +4515,7 @@ impl Brain {
                 // At its feet, where it will be (driven, at the crosshair).
                 let from = self.muzzle(q.pos);
                 let at = if driven { q.pos } else { q.pos + q.vel * (0.7 * from.distance(q.pos) / ROCKET.2) - below };
-                if !driven && !world.clear_past_glass(from, q.pos) {
+                if !driven && !clear_to(world, from, q.pos, via, true) {
                     return None;
                 }
                 let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * ROCKET.2;
@@ -4142,7 +4544,7 @@ impl Brain {
                     false => pos + f.out(energy::throw_from(self.species, Vec3::ZERO, f.local(q.pos - pos))),
                 };
                 let at = q.pos + q.vel * (from.distance(q.pos) / BALL_SPEED);
-                if (!driven && !world.clear_past_glass(from, q.pos)) || !self.reserve.take() {
+                if (!driven && !clear_to(world, from, q.pos, via, true)) || !self.reserve.take() {
                     return None;
                 }
                 let vel = wobble((at - from).normalize_or(Vec3::NEG_Z), SPREAD, rng) * BALL_SPEED;
@@ -4302,6 +4704,9 @@ impl Brain {
         let feet = b.pos.y - HALF - RADIUS;
         let flat = Vec2::new(to.x - b.pos.x, to.z - b.pos.z);
         let (dist, way) = (flat.length(), flat.normalize_or_zero());
+        // (As far as a warp's end on the way, if there's one: going at
+        // what's seen through it, what's under the way beyond is elsewhere.)
+        let dist = world.warps.stop(b.pos, to).map_or(dist, |t| dist * t);
         (1..=6).map(|k| k as f32).take_while(|d| *d < dist).all(|d| {
             let p = Vec2::new(b.pos.x, b.pos.z) + way * d;
             let (top, bottom) = (Vec3::new(p.x, feet + 0.8 + d, p.y), Vec3::new(p.x, feet - 1.2, p.y));
@@ -4326,6 +4731,7 @@ impl Brain {
         }
         let mut f = player::upright(b, world);
         let dist = across(f, to - b.pos).0;
+        let dist = world.warps.stop(b.pos, to).map_or(dist, |t| dist * t);
         let mut at = b.pos;
         for d in (1..=6).map(|k| k as f32).take_while(|d| *d < dist) {
             let Some(way) = f.flat(to - at).try_normalize() else { break };
@@ -4357,8 +4763,9 @@ impl Brain {
         let lift = self.lift(s);
         let field = &s.world.pull;
         let lifted = |p: Vec3| p + field.up(p) * lift;
-        let points = s.level.route_points(path);
-        self.route = points.iter().skip(1).map(|p| lifted(*p)).collect();
+        // (Through warps, if that's the way: where it comes out of each.)
+        let (points, through) = s.level.route_through(path, self.species.girth());
+        self.route = Route { points: points.iter().skip(1).map(|p| lifted(*p)).collect(), through: through.into_iter().map(|(k, id)| (k - 1, id)).collect() };
         let middle = points.first().map(|p| lifted(*p));
         self.next = 0;
         self.skip_passed();
@@ -4381,7 +4788,10 @@ impl Brain {
         let f = self.body.frame;
         let flat = |p: Vec3| f.local(p).xz();
         let at = flat(self.body.pos);
-        while let (Some(a), Some(b)) = (self.route.get(self.next), self.route.get(self.next + 1)) {
+        // (Not past a warp's end: what's beyond is elsewhere.)
+        while !self.route.into_warp(self.next)
+            && let (Some(a), Some(b)) = (self.route.get(self.next), self.route.get(self.next + 1))
+        {
             let along = flat(*b) - flat(*a);
             let off = at - flat(*a);
             let len = along.length();
@@ -4396,9 +4806,16 @@ impl Brain {
     /// them once they're far or out of sight, and stop near (None: stay).
     fn keep_up(&mut self, s: &mut Senses) -> Option<Vec3> {
         let leader = s.targets[0];
+        // (Seen through a warp, after where they seem to be there: through
+        // it after them.)
+        let seen = s.world.sees_with(self.eye(), leader.head, |world, a, b| world.clear(a, b));
+        let sees = seen.is_some();
+        let leader = match seen.filter(|seen| seen.via.is_some()) {
+            Some(seen) => leader.through(seen.map.inverse()),
+            None => leader,
+        };
         let d = leader.pos - self.body.pos;
         let (flat, rise) = across(self.body.frame, d);
-        let sees = s.world.clear(self.eye(), leader.head);
         let near = if self.following { FOLLOW.1 } else { FOLLOW.0 };
         if sees && flat < near && rise.abs() < 2.5 {
             self.following = false;
@@ -4436,7 +4853,7 @@ impl Brain {
                 let floor = s.level.cell_floor(c);
                 let there = Frame::upright(s.level.up(floor));
                 let p = floor + there.out(Vec3::new(rand(rng, -1.0, 1.0), 0.0, rand(rng, -1.0, 1.0)));
-                self.route = vec![p + there.up() * (lift + rand(rng, 0.0, 3.0))];
+                self.route = Route::from(vec![p + there.up() * (lift + rand(rng, 0.0, 3.0))]);
                 self.next = 0;
                 return self.next_point();
             }
@@ -4482,6 +4899,11 @@ impl Brain {
     fn next_point(&mut self) -> Option<Vec3> {
         let f = self.body.frame;
         while let Some(&p) = self.route.get(self.next) {
+            // (Never the point past a warp's end it's heading for: going
+            // through takes it on to where it comes out first.)
+            if self.route.into_warp(self.next) {
+                return Some(p);
+            }
             let d = p - self.body.pos;
             let reached = match self.species {
                 Species::Fly => d.length() < 0.9,
@@ -4504,8 +4926,8 @@ impl Brain {
     /// coiled up at its end).
     fn lay_segments(&mut self) {
         let head = self.head_point();
-        if self.trail.front().is_none_or(|(p, _)| p.distance(head) > TRAIL_STEP) {
-            self.trail.push_front((head, self.up));
+        if self.trail.front().is_none_or(|(p, ..)| p.distance(head) > TRAIL_STEP) {
+            self.trail.push_front((head, self.up, false));
         }
         let n = self.segments.len();
         if n == 0 {
@@ -4513,11 +4935,12 @@ impl Brain {
         }
         (self.segments[0].pos, self.segments[0].up) = (head, self.up);
         let (mut k, mut gone, mut from, mut used) = (1, 0.0, (head, self.up), 0);
-        for (i, &(p, up)) in self.trail.iter().enumerate() {
+        for (i, &(p, up, through)) in self.trail.iter().enumerate() {
             if k >= n {
                 break;
             }
-            let len = from.0.distance(p);
+            // (No way at all from one side of a warp to the other.)
+            let len = if through { 0.0 } else { from.0.distance(p) };
             while k < n && gone + len >= k as f32 * SPACING {
                 let f = if len > 1e-6 { (k as f32 * SPACING - gone) / len } else { 1.0 };
                 self.segments[k].pos = from.0.lerp(p, f);
@@ -4556,7 +4979,9 @@ impl Brain {
         (b.mind, b.quarry, b.cell) = (self.mind, self.quarry, self.cell);
         (b.aware, b.sees, b.glass) = (self.aware, self.sees, self.glass);
         b.segments = run.to_vec();
-        b.trail = run[1..].iter().map(|s| (s.pos, s.up)).collect();
+        // (Parted where they're further apart than they could be, those
+        // either side of a warp.)
+        b.trail = run.windows(2).map(|w| (w[1].pos, w[1].up, w[0].pos.distance(w[1].pos) > SPACING * 3.0)).collect();
         if let Some(behind) = run.get(1) {
             b.ahead = (head - behind.pos - up * (head - behind.pos).dot(up)).normalize_or(self.ahead);
         }
@@ -4734,7 +5159,9 @@ impl Plugin for CreaturePlugin {
         app.insert_resource(EnemySettings::default())
             .insert_resource(CreatureRng(Rng::new(1)))
             .init_resource::<Attacks>()
+            .init_resource::<WarpLinks>()
             .add_systems(Startup, load)
+            .add_systems(Update, link_warps.after(crate::warps::WarpSet))
             .add_systems(
                 Update,
                 (populate.run_if(resource_exists_and_changed::<CurrentWorld>), think, attack, animate)
@@ -5021,6 +5448,20 @@ fn think(
     let mut tosses: Vec<(Entity, Who, Toss)> = Vec::new();
     for (entity, mut c, mut tf) in &mut creatures {
         senses.me = Some(Who::Creature(entity));
+        // (Gone through a warp in the simulation's steps last frame, lying
+        // limp as its ragdoll went through, or in a vehicle that went
+        // through: what it keeps goes with it.)
+        c.brain.went = None;
+        for (went, pass) in &cubes.warped {
+            let mine = match went {
+                Went::Ragdoll(Some(crate::ragdoll::Owner::Creature(e))) => *e == entity,
+                Went::Vehicle(v) => c.brain.vehicle == Some(*v),
+                _ => false,
+            };
+            if mine {
+                c.brain.went_through(&senses.world.warps, pass.map);
+            }
+        }
         // (In a vehicle, it sees out of it: not its own boxes.)
         let inside = c.brain.vehicle.and_then(|e| senses.vehicles.iter().find(|v| v.entity == e)).map(|v| v.boxes.clone());
         senses.world.inside = inside.unwrap_or(0..0);
@@ -5139,12 +5580,12 @@ fn think(
         }
     }
     // (Held standing as its walker stands.)
-    let carriers: Vec<(Entity, Option<(Vec3, Frame)>)> = creatures
+    let carriers: Vec<(Entity, Option<(Vec3, Frame, Option<Map>)>)> = creatures
         .iter()
         .filter_map(|(e, c, _)| match c.brain.carried {
             Some(Who::Creature(w)) => {
                 let held = creatures.get(w).ok().filter(|(_, wc, _)| wc.brain.alive() && !wc.brain.limp && wc.brain.holding_bomb() == Some(Who::Creature(e)));
-                let at = |wc: &Creature| (wc.brain.hands_up() - wc.brain.body.up() * Species::Bomber.lift(), wc.brain.body.frame);
+                let at = |wc: &Creature| (wc.brain.hands_up() - wc.brain.body.up() * Species::Bomber.lift(), wc.brain.body.frame, wc.brain.went);
                 Some((e, held.map(|(_, wc, _)| at(wc))))
             }
             _ => None,
@@ -5153,7 +5594,13 @@ fn think(
     for (e, at) in carriers {
         if let Ok((_, mut c, mut tf)) = creatures.get_mut(e) {
             match at {
-                Some((at, frame)) => (c.brain.body.pos, c.brain.body.vel, c.brain.body.frame) = (at, Vec3::ZERO, frame),
+                Some((at, frame, went)) => {
+                    // (Its walker gone through a warp, it's gone with it.)
+                    if let Some(m) = went {
+                        c.brain.went_through(&world.warps, m);
+                    }
+                    (c.brain.body.pos, c.brain.body.vel, c.brain.body.frame) = (at, Vec3::ZERO, frame);
+                }
                 None => c.brain.carried = None,
             }
             (tf.translation, tf.rotation) = (c.brain.body.pos, c.brain.body.frame.0);
@@ -5177,6 +5624,64 @@ fn think(
             (tf.translation, tf.rotation) = (c.brain.body.pos, c.brain.body.frame.0);
         }
     }
+}
+
+/// Ways through the warps for the creatures to find their way by
+/// ([`procedural::NavGraph::links`]): for each end, where it was first seen
+/// standing where it is and how long it's stood there since (s); and the
+/// ends the ways were last made for, as they were then (by their ids, with
+/// whether each was open).
+#[derive(Resource, Default)]
+struct WarpLinks {
+    still: Vec<(u64, Vec3, Quat, f32)>,
+    made: Vec<(u64, Vec3, Quat, Vec2, bool)>,
+}
+
+/// A warp's end that's stood this long (s) is linked into the nav graph;
+/// moved further than this (m), or turned further (rad), it's moving.
+const STILL: (f32, f32, f32) = (0.5, 0.05, 0.02);
+
+/// The ways through the warps in the nav graph made again whenever the
+/// warps' ends change (put up, taken down, opened, closed, moved more than
+/// a little, a pair altered), of those that have stood still a moment
+/// ([`STILL`]: one carried or falling has none till then); gone with them.
+/// None in a maze (it has no graph), where creatures go after what they see
+/// through a warp by sight alone.
+fn link_warps(time: Res<Time>, current: Option<ResMut<CurrentWorld>>, mut world: ResMut<CollisionWorld>, mut state: ResMut<WarpLinks>) {
+    let Some(mut current) = current else { return };
+    if current.is_changed() {
+        // (A new world: none made for it yet.)
+        *state = WarpLinks::default();
+    }
+    if world.warps.is_empty() && state.still.is_empty() && state.made.is_empty() {
+        return;
+    }
+    let dt = time.delta_secs();
+    let warps = &world.warps;
+    let was = std::mem::take(&mut state.still);
+    state.still = warps
+        .gates()
+        .iter()
+        .map(|g| match was.iter().find(|s| s.0 == g.id) {
+            Some(&(id, at, rot, t)) if at.distance(g.pos) < STILL.1 && rot.angle_between(g.rot) < STILL.2 => (id, at, rot, t + dt),
+            _ => (g.id, g.pos, g.rot, 0.0),
+        })
+        .collect();
+    let ready = |i: u32| state.still.get(i as usize).is_some_and(|s| s.3 >= STILL.0);
+    let linked = |i: u32| ready(i) && ready(warps.gates()[i as usize].twin);
+    let made: Vec<(u64, Vec3, Quat, Vec2, bool)> =
+        (0..warps.gates().len() as u32).filter(|i| linked(*i)).map(|i| (state.still[i as usize].0, state.still[i as usize].1, state.still[i as usize].2, warps.gates()[i as usize].half, warps.open(i))).collect();
+    if made == state.made {
+        return;
+    }
+    let Level::Procedural(w) = &mut current.bypass_change_detection().level else {
+        state.made = made;
+        return;
+    };
+    let ids: Vec<bool> = (0..warps.gates().len() as u32).map(|i| linked(i)).collect();
+    let (links, cut) = w.nav.warp_links(&mut world, |i| ids.get(i as usize).copied().unwrap_or(false));
+    w.nav.set_links(links, cut);
+    state.made = made;
 }
 
 /// The longest a creature's thought covers at once (s): one far off,
@@ -5363,6 +5868,13 @@ fn attack(
     let mut push = Vec3::ZERO;
     for (by, side, attack) in std::mem::take(&mut attacks.0) {
         let owner = |damage: f32| Owner { by: Who::Creature(by), side, damage };
+        // (Sent off from a hand or a muzzle through a warp it stands at:
+        // from the other end, going as it would through it.)
+        let middle = creatures.get(by).ok().map(|(_, c)| c.brain.body.pos);
+        let sent = |world: &CollisionWorld, from: Vec3, vel: Vec3| match middle {
+            Some(m) => combat::sent_from(&world.warps, m, from, vel),
+            None => (from, vel),
+        };
         match attack {
             Attack::Melee { who, damage, push: shove } => {
                 if who == Who::Player {
@@ -5374,6 +5886,10 @@ fn attack(
             }
             Attack::Ram { who, damage, throw } => hits.push(((who, 0), damage, by, throw, None)),
             Attack::Shot { from, dir, damage, weapon } => {
+                let (from, dir) = match middle.map(|m| world.warps.legs(m, from)) {
+                    Some(legs) if legs.len() > 1 => (legs.last().to, legs.last().map.dir(dir)),
+                    _ => (from, dir),
+                };
                 let (sound, pellets, spread) = match weapon {
                     Weapon::Shotgun => (Sound::ShotgunFire, SHOTGUN.4, SHOTGUN.2),
                     Weapon::Smg => (Sound::SmgFire, 1, 0.0),
@@ -5402,24 +5918,29 @@ fn attack(
                 }
             }
             Attack::Arrow { from, vel, damage } => {
+                let (from, vel) = sent(&world, from, vel);
                 if let Some(look) = &arrow_look {
                     crate::bow::launch(&mut commands, look, from, vel, owner(damage));
                     sfx.cue(Sound::BowLoose, Some(from), 0.8, 1.05);
                 }
             }
             Attack::Throw { throw, damage } => {
+                let (origin, vel) = sent(&world, throw.origin, throw.vel);
+                let throw = Throw { origin, vel, ..throw };
                 if let Some(look) = &look {
                     javelin::launch(&mut commands, look, throw, owner(damage));
                     sfx.at(Sound::JavelinThrow, throw.origin);
                 }
             }
             Attack::Ball { from, vel, damage } => {
+                let (from, vel) = sent(&world, from, vel);
                 if let Some(assets) = &energy_assets {
                     energy::launch(&mut commands, assets, from, vel, owner(damage));
                     sfx.at(Sound::EnergyThrow, from);
                 }
             }
             Attack::Shell { kind, from, vel, damage } => {
+                let (from, vel) = sent(&world, from, vel);
                 if let Some(assets) = &shell_assets {
                     explosives::launch(&mut commands, assets, kind, from, vel, owner(damage));
                     match kind {
@@ -9918,11 +10439,11 @@ mod tests {
             let (_, world) = ball(r);
             let mut b = standing_at(&world, Species::Walker, on_ball(r, Vec3::new(0.0, 1.0, 0.1)), Vec3::X, Side::Enemy);
             let under = on_ball(r, Vec3::new(0.0, -1.0, -0.1)) + Vec3::NEG_Y * 0.3;
-            (b.route, b.next) = (vec![under], 0);
+            (b.route, b.next) = (Route::from(vec![under]), 0);
             assert_eq!(b.next_point(), Some(under));
             // Over a point near it, it is.
             let near = on_ball(r, Vec3::new(0.0, 1.0, 0.1)) * 1.1;
-            (b.route, b.next) = (vec![near, under], 0);
+            (b.route, b.next) = (Route::from(vec![near, under]), 0);
             assert_eq!((b.next_point(), b.next), (Some(under), 1));
         }
 
@@ -10158,6 +10679,405 @@ mod tests {
                     check(&mut world, b, "after 8 s");
                 }
             }
+        }
+    }
+
+    mod through_warps {
+        use super::*;
+        use crate::procedural::warp::{Gate, facing};
+
+        /// An end stood like a door 5 m north of the middle, its front facing
+        /// south (towards a walker there); its twin 30 m east of the middle,
+        /// its front facing east. Both as big as a doorway.
+        const A: Vec3 = Vec3::new(0.0, 1.1, -5.0);
+        const B: Vec3 = Vec3::new(30.0, 1.1, 0.0);
+        const DOOR: Vec2 = Vec2::new(0.7, 1.1);
+
+        /// Two ends stood like doors at `a` and `b`, `half` as big each way,
+        /// their fronts facing `fa` and `fb`; the first open, or not (the
+        /// second end of a one-way pair).
+        fn pair(a: Vec3, fa: Vec3, b: Vec3, fb: Vec3, half: Vec2, open: bool) -> Warps {
+            let end = |at: Vec3, front: Vec3, id: u64| Gate { id, ..Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), half) };
+            Warps::with_pairs(&[(Gate { open, ..end(a, fa, 1) }, end(b, fb, 2))])
+        }
+
+        /// In at `A` from the south, out of `B` going east.
+        fn doorway() -> Warps {
+            pair(A, Vec3::Z, B, Vec3::X, DOOR, true)
+        }
+
+        /// A walker standing at `at` (across: on the floor), facing north.
+        fn walker_at(at: Vec3, weapon: Weapon) -> Brain {
+            let mut b = Brain::new(Species::Walker, Vec3::new(at.x, HALF + RADIUS, at.z), 1.0, &mut Rng::new(1)).with_weapon(weapon);
+            b.body.yaw = 0.0;
+            b
+        }
+
+        /// The floor 400 m across, `walls` on it (blocks, from one corner to
+        /// the other), and `warps`.
+        fn floor_with(walls: &[(Vec3, Vec3)], warps: Warps) -> CollisionWorld {
+            let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+            let (a, b, c, d) = (at(-200.0, -200.0), at(200.0, -200.0), at(200.0, 200.0), at(-200.0, 200.0));
+            let mut tris = vec![[a, c, b], [a, d, c]];
+            for (lo, hi) in walls {
+                tris.extend(block(*lo, *hi));
+            }
+            let mut world = CollisionWorld::new(tris, 2.0);
+            world.warps = warps;
+            world
+        }
+
+        #[test]
+        fn a_walker_sees_the_player_through_a_warp_only_when_the_way_through_is_open_and_clear() {
+            // The player 6 m out of the far end's front, 36 m off to the
+            // walker's side: seen through the near one, 11 m off that way.
+            let player = player_at(B + Vec3::X * 6.0);
+            let (current, _) = maze_world(false, 2);
+            let noticed = |world: &mut CollisionWorld| {
+                let b = walker_at(Vec3::ZERO, Weapon::Empty);
+                let mut senses = Senses::new(world, &current, &player, None);
+                b.notice(&mut senses, &EnemySettings::default()).map(|(t, seen)| (t.who, seen.and_then(|s| s.via), seen.map_or(0.0, |s| s.dist)))
+            };
+            let seen = noticed(&mut floor_with(&[], doorway()));
+            assert!(seen.is_some_and(|(who, via, dist)| who == Who::Player && via == Some(0) && (dist - 11.0).abs() < 0.1), "{seen:?}");
+            // Not with the far end turned to face away (the player's behind
+            // it), nor with a wall across the way to the near end or out of
+            // the far one, nor with the near end closed (a one-way pair's
+            // second end), nor with no warps at all.
+            let near_wall = (Vec3::new(-3.0, 0.0, -2.6), Vec3::new(3.0, 3.0, -2.2));
+            let far_wall = (Vec3::new(32.8, 0.0, -3.0), Vec3::new(33.2, 3.0, 3.0));
+            let mut worlds = [
+                floor_with(&[], pair(A, Vec3::Z, B, Vec3::NEG_X, DOOR, true)),
+                floor_with(&[near_wall], doorway()),
+                floor_with(&[far_wall], doorway()),
+                floor_with(&[], pair(A, Vec3::Z, B, Vec3::X, DOOR, false)),
+                floor_with(&[], Warps::default()),
+            ];
+            for (k, world) in worlds.iter_mut().enumerate() {
+                let seen = noticed(world);
+                assert!(seen.is_none(), "case {k}: {seen:?}");
+            }
+            // Thinking, it goes after them, as seen through it.
+            let mut world = floor_with(&[], doorway());
+            let mut b = walker_at(Vec3::ZERO, Weapon::Empty);
+            for _ in 0..20 {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                b.think(&mut senses, &EnemySettings::default(), &mut Rng::new(2), DT);
+            }
+            assert!(b.hunting() && b.sees && b.seen_through == Some(1) && b.focus.is_some_and(|f| f.z < A.z - 5.0), "{:?} {:?}", b.seen_through, b.focus);
+        }
+
+        #[test]
+        fn a_walker_isnt_fooled_into_seeing_straight_through_an_open_end() {
+            // The player 10 m straight ahead, an end stood across the way
+            // halfway (its twin far off, looking out at nothing): what's seen
+            // there is what's through it, not the player.
+            let player = player_at(Vec3::new(0.0, 0.0, -10.0));
+            let sees = |warps: Warps| walker_at(Vec3::ZERO, Weapon::Empty).sight_of(&mut floor_with(&[], warps), player.eye(), 30.0);
+            let far = Vec3::new(100.0, 1.1, 100.0);
+            assert_eq!(sees(pair(A, Vec3::Z, far, Vec3::X, DOOR, true)), None);
+            // Closed, it's as if it weren't there; stood to one side of the
+            // way, it's in no one's way; with none, as ever.
+            let straight = |seen: Option<Seen>| seen.is_some_and(|s| s.via.is_none() && s.at == player.eye());
+            assert!(straight(sees(pair(A, Vec3::Z, far, Vec3::X, DOOR, false))));
+            assert!(straight(sees(pair(A + Vec3::X * 3.0, Vec3::Z, far, Vec3::X, DOOR, true))));
+            assert!(straight(sees(Warps::default())));
+            // Nor does a blow fall on them through it.
+            let (current, _) = maze_world(false, 2);
+            let mut world = floor_with(&[], pair(A + Vec3::Z * 4.4, Vec3::Z, far, Vec3::X, DOOR, true));
+            let near = player_at(Vec3::new(0.0, 0.0, -1.2));
+            let mut b = walker_at(Vec3::ZERO, Weapon::Empty);
+            b.alert(Who::Player);
+            for _ in 0..(1.5 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &near, None);
+                let out = b.think(&mut senses, &EnemySettings::default(), &mut Rng::new(2), DT);
+                assert!(!melee(&out), "a blow through the end, from {}", b.body.pos);
+            }
+        }
+
+        #[test]
+        fn armed_walkers_shoot_and_throw_at_the_player_through_a_warp() {
+            // The player 6 m out of the far end: a gun's shot goes on out of
+            // it straight at them; an arrow's arc and a javelin's (the pair
+            // keeping down as down) come down on them.
+            let (current, _) = maze_world(false, 2);
+            let player = player_at(B + Vec3::X * 6.0);
+            let hitbox = Hitbox::player(&player);
+            for weapon in [Weapon::Gun, Weapon::Bow, Weapon::Javelin] {
+                let mut world = floor_with(&[], doorway());
+                let mut rng = Rng::new(8);
+                let mut b = walker_at(Vec3::ZERO, weapon);
+                let mut attack = None;
+                for _ in 0..(4.0 / DT) as usize {
+                    let mut senses = Senses::new(&mut world, &current, &player, None);
+                    if let Some(a) = b.think(&mut senses, &EnemySettings::default(), &mut rng, DT).attack {
+                        attack = Some(a);
+                        break;
+                    }
+                }
+                assert!(b.body.pos.z > A.z && b.seen_through.is_some(), "{weapon:?}: at {}", b.body.pos);
+                let (from, vel, fall) = match attack {
+                    Some(Attack::Shot { from, dir, .. }) => {
+                        let legs = world.warps.legs(from, from + dir * 60.0);
+                        let off = legs.last().dir().angle_between(player.pos - legs.last().from);
+                        assert!(legs.len() == 2 && off < SPREAD * 2.0, "{weapon:?}: {} legs, {off:.3} rad off", legs.len());
+                        continue;
+                    }
+                    Some(Attack::Throw { throw, .. }) => (throw.origin, throw.vel, throw.gravity),
+                    Some(Attack::Arrow { from, vel, .. }) => (from, vel, crate::bow::FALL),
+                    other => panic!("{weapon:?}: {other:?}"),
+                };
+                // Its arc, finely, followed through the warp.
+                let (mut p, mut v, mut nearest, h) = (from, vel, f32::INFINITY, 0.002);
+                for _ in 0..3000 {
+                    v.y -= fall * h;
+                    let mut next = p + v * h;
+                    if let Some(pass) = world.warps.pass(p, next) {
+                        (next, v) = (pass.landed(next), pass.vel(v));
+                    }
+                    let (on, body) = closest_segments(p, next, hitbox.a, hitbox.b);
+                    nearest = nearest.min(on.distance(body) - hitbox.r);
+                    p = next;
+                    if p.y < 0.0 {
+                        break;
+                    }
+                }
+                assert!(nearest < 1.0, "{weapon:?}: came within {nearest} m");
+            }
+        }
+
+        #[test]
+        fn a_walker_chases_the_player_through_a_doorway_pair_and_comes_out_after_them() {
+            let (current, _) = maze_world(false, 2);
+            let mut world = floor_with(&[], doorway());
+            let player = player_at(B + Vec3::X * 8.0);
+            let mut rng = Rng::new(3);
+            let mut b = walker_at(Vec3::ZERO, Weapon::Empty);
+            let (mut through, mut hit) = (None, false);
+            for k in 0..(8.0 / DT) as usize {
+                let was = b.body.pos;
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                let out = b.think(&mut senses, &EnemySettings::default(), &mut rng, DT);
+                if b.body.pos.distance(was) > 5.0 {
+                    through = Some(k);
+                    // What it keeps of where it's going and how it's got on
+                    // is on this side now.
+                    let near = |p: &Vec3| p.distance(b.body.pos) < 15.0;
+                    assert!(b.route.iter().all(near) && b.progress.distance(b.body.pos) < 4.0 && b.focus.is_none_or(|f| near(&f)), "{:?} {} {:?}", b.route, b.progress, b.focus);
+                }
+                if melee(&out) {
+                    hit = true;
+                    break;
+                }
+            }
+            assert!(through.is_some() && hit && b.hunting(), "through at {through:?}, hit {hit}, at {}", b.body.pos);
+            assert!(b.body.pos.x > B.x && b.body.pos.distance(player.pos) < 2.5 && b.seen_through.is_none(), "at {}", b.body.pos);
+        }
+
+        #[test]
+        fn a_brute_charges_through_a_warp_at_someone_seen_through_it() {
+            // 9 m short of the near end, the player 6 m out of the far one:
+            // a straight run at them through it, and on out of the far end
+            // the way the warp turned it, into them.
+            let (current, _) = maze_world(false, 2);
+            let mut world = floor_with(&[], doorway());
+            let player = player_at(B + Vec3::X * 6.0);
+            let mut rng = Rng::new(3);
+            let mut b = Brain::new(Species::Brute, Vec3::new(0.0, HALF + RADIUS, 4.0), 1.0, &mut rng);
+            b.body.yaw = 0.0;
+            for _ in 0..(6.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                if let Some(Attack::Ram { who, throw, .. }) = b.think(&mut senses, &EnemySettings::default(), &mut rng, DT).attack {
+                    assert!(who == Who::Player && b.body.pos.x > B.x && throw.x > 0.0, "{who:?} from {}, thrown {throw}", b.body.pos);
+                    return;
+                }
+            }
+            panic!("no charge got to them: at {}, {:?}", b.body.pos, b.act);
+        }
+
+        #[test]
+        fn a_blow_lands_on_someone_standing_just_through_a_warp() {
+            // The walker half a metre short of the near end, the player 0.4
+            // m out of the far one: 0.9 m off it, through the warp.
+            let (current, _) = maze_world(false, 2);
+            let mut world = floor_with(&[], doorway());
+            let player = player_at(B + Vec3::X * 0.4);
+            let mut rng = Rng::new(3);
+            let mut b = walker_at(A + Vec3::Z * 0.5, Weapon::Empty);
+            for _ in 0..(3.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                if let Some(Attack::Melee { who, .. }) = b.think(&mut senses, &EnemySettings::default(), &mut rng, DT).attack {
+                    assert!(who == Who::Player && b.body.pos.z > A.z, "on {who:?} from {}", b.body.pos);
+                    return;
+                }
+            }
+            panic!("no blow landed: at {}, hunting {}, seen through {:?}", b.body.pos, b.hunting(), b.seen_through);
+        }
+
+        #[test]
+        fn a_centipede_crawls_through_a_warp_and_comes_out_whole() {
+            // After the player 12 m out of the far end: its head goes
+            // through, and each segment after it, those yet to go through
+            // following on behind on this side (none strung out between).
+            let (current, _) = maze_world(false, 2);
+            let mut world = floor_with(&[], doorway());
+            let player = player_at(B + Vec3::X * 12.0);
+            let mut rng = Rng::new(3);
+            let mut c = Brain::new(Species::Centipede, Vec3::new(0.0, HALF + RADIUS, 2.0), 1.0, &mut rng);
+            (c.body.yaw, c.ahead) = (0.0, Vec3::NEG_Z);
+            c.alert(Who::Player);
+            // (This side of the near end, or out of the far one: not on the
+            // way between.)
+            let near = |p: Vec3| p.x.abs() < 8.0 && p.z > A.z - 0.6 && p.z < 8.0;
+            let far = |p: Vec3| p.x > B.x - 0.6 && p.x < B.x + 14.0 && p.z.abs() < 8.0;
+            let (mut parted, mut out) = (false, false);
+            for _ in 0..(10.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                c.think(&mut senses, &EnemySettings::default(), &mut rng, DT);
+                for s in &c.segments {
+                    assert!(s.pos.y < 0.8 && (near(s.pos) || far(s.pos)), "a segment at {}", s.pos);
+                }
+                for w in c.segments.windows(2) {
+                    let d = w[0].pos.distance(w[1].pos);
+                    assert!(d < SPACING * 1.6 || (far(w[0].pos) && near(w[1].pos)), "segments {d} m apart, at {} and {}", w[0].pos, w[1].pos);
+                }
+                parted |= far(c.segments[0].pos) && c.segments.last().is_some_and(|s| near(s.pos));
+                if parted && c.segments.iter().all(|s| far(s.pos)) {
+                    out = true;
+                    break;
+                }
+            }
+            assert!(parted && out && c.segments.len() == LENGTH, "parted {parted}, out {out}: head at {}", c.segments[0].pos);
+        }
+
+        /// A field, a procedural world (the floor, `walls` on it, `warps`):
+        /// its nav a grid of nodes 2 m apart, over x from -15 to 15 and z
+        /// from -24 to 24, each joined to the next where nothing's in the
+        /// way, and the ways through the warps.
+        fn field(walls: &[(Vec3, Vec3)], warps: Warps) -> (CurrentWorld, CollisionWorld) {
+            use crate::procedural::{Kind, NavGraph, ProcSettings, TerrainSettings};
+            let procedural = ProcSettings { kind: Kind::Terrain, terrain: TerrainSettings { size: 64.0, trees: 0.0, ..default() }, ..default() };
+            let settings = MazeSettings { category: crate::Category::Procedural, procedural, seed: 1, ..default() };
+            let mut w = crate::procedural::generate(&settings.procedural, 1).expect("a field");
+            let mut world = floor_with(walls, warps);
+            let mut nav = NavGraph::default();
+            let (nx, nz) = (16, 25);
+            let at = |i: usize, j: usize| Vec3::new(-15.0 + 2.0 * i as f32, 0.0, -24.0 + 2.0 * j as f32);
+            for j in 0..nz {
+                for i in 0..nx {
+                    nav.add_node(at(i, j));
+                }
+            }
+            let lift = Vec3::Y * (HALF + RADIUS);
+            for j in 0..nz {
+                for i in 0..nx {
+                    for (i2, j2) in [(i + 1, j), (i, j + 1)].into_iter().filter(|(i2, j2)| *i2 < nx && *j2 < nz) {
+                        if world.clear(at(i, j) + lift, at(i2, j2) + lift) {
+                            nav.add_edge((j * nx + i) as u32, (j2 * nx + i2) as u32, Vec::new());
+                        }
+                    }
+                }
+            }
+            (w.min, w.max, w.fall) = (Vec3::new(-200.0, -1.0, -200.0), Vec3::new(200.0, 10.0, 200.0), None);
+            w.nav = nav;
+            let mut current = CurrentWorld { level: Level::Procedural(Box::new(w)), settings, generation_ms: 0.0, triangles: 0, vertices: 0 };
+            relink(&mut current, &mut world);
+            (current, world)
+        }
+
+        /// The ways through the warps of `world` made again.
+        fn relink(current: &mut CurrentWorld, world: &mut CollisionWorld) {
+            if let Level::Procedural(w) = &mut current.level {
+                let (links, cut) = w.nav.warp_links(world, |_| true);
+                w.nav.set_links(links, cut);
+            }
+        }
+
+        /// A wall 4 m high, 24 m long north to south across the middle of
+        /// the field.
+        const WALL: (Vec3, Vec3) = (Vec3::new(-0.2, 0.0, -12.0), Vec3::new(0.2, 4.0, 12.0));
+
+        /// A walker at `from` after the player standing at `to`, out of its
+        /// sight (by its routes), for at most `seconds`: when it went through
+        /// a warp (moved from one place to another at once: s), where it got
+        /// to (once it's by them, or it hit them), how long it stood held at
+        /// the top of a drop (s), and whether it jumped.
+        fn route_run(current: &CurrentWorld, world: &mut CollisionWorld, from: Vec3, to: Vec3, seconds: f32) -> (Option<f32>, Vec3, f32, bool) {
+            let player = player_at(to);
+            let cell = current.locate(player.pos, None, world);
+            let cfg = EnemySettings { sight: 0.3, ..default() };
+            let (mut rng, mut b, mut through, mut edge) = (Rng::new(5), walker_at(from, Weapon::Empty), None, 0.0);
+            for k in 0..(seconds / DT) as usize {
+                if k % 120 == 0 {
+                    b.alert(Who::Player);
+                }
+                let was = b.body.pos;
+                let mut senses = Senses::new(world, current, &player, cell);
+                let out = b.think(&mut senses, &cfg, &mut rng, DT);
+                if b.body.pos.distance(was) > 3.0 {
+                    // (On along its way from where it comes out, the wall's
+                    // far side, there: not still heading into the warp.)
+                    through = through.or(Some(k as f32 * DT));
+                    assert!(!b.route.into_warp(b.next) && b.route.get(b.next).is_none_or(|p| p.x > 0.0), "heading for {:?}", b.route.get(b.next));
+                }
+                edge += if b.at_edge { DT } else { 0.0 };
+                if melee(&out) || b.body.pos.distance(player.pos) < 1.5 {
+                    break;
+                }
+            }
+            (through, b.body.pos, edge, b.jumped)
+        }
+
+        /// Whether a walker at `from` after the player at `to` (out of sight)
+        /// plans its way through a warp.
+        fn plans_through(current: &CurrentWorld, world: &mut CollisionWorld, from: Vec3, to: Vec3) -> bool {
+            let player = player_at(to);
+            let cell = current.locate(player.pos, None, world);
+            let mut b = walker_at(from, Weapon::Empty);
+            b.alert(Who::Player);
+            let mut senses = Senses::new(world, current, &player, cell);
+            b.think(&mut senses, &EnemySettings { sight: 0.3, ..default() }, &mut Rng::new(1), DT);
+            !b.route.through.is_empty()
+        }
+
+        #[test]
+        fn walkers_find_their_way_through_a_warp_round_a_wall_when_thats_shorter() {
+            let (from, to) = (Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0));
+            // A pair 6 m along the wall, one each side of it, facing away
+            // from it: through it, not 34 m round the end of the wall.
+            let ends = |half: Vec2| pair(Vec3::new(-2.0, 1.1, 6.0), Vec3::NEG_X, Vec3::new(2.0, 1.1, 6.0), Vec3::X, half, true);
+            let (current, mut world) = field(&[WALL], ends(DOOR));
+            assert!(plans_through(&current, &mut world, from, to), "links {:?}", nav(&current).links);
+            let (through, at, ..) = route_run(&current, &mut world, from, to, 12.0);
+            assert!(through.is_some_and(|t| t < 5.0) && at.x > 0.5 && at.distance(to) < 2.5, "went through at {through:?} s, got to {at}");
+            // Gone (the ways through it made again without it): round.
+            let mut current = current;
+            world.warps = Warps::default();
+            relink(&mut current, &mut world);
+            assert!(nav(&current).links.is_empty() && !plans_through(&current, &mut world, from, to));
+            // Round, too, with the pair too narrow for it, or far off down
+            // the field each way, so going through it would be further.
+            let (current, mut world) = field(&[WALL], ends(Vec2::new(0.3, 1.1)));
+            assert!(!nav(&current).links.is_empty() && !plans_through(&current, &mut world, from, to));
+            let far = pair(Vec3::new(-14.0, 1.1, 22.0), Vec3::NEG_X, Vec3::new(14.0, 1.1, -22.0), Vec3::X, DOOR, true);
+            let (current, mut world) = field(&[WALL], far);
+            assert!(!nav(&current).links.is_empty() && !plans_through(&current, &mut world, from, to));
+        }
+
+        #[test]
+        fn a_walker_walks_into_a_warp_lying_on_the_floor_that_its_way_goes_through() {
+            // A hole in the floor the walker's side of the wall that lets out
+            // of an end stood the other side: not an edge to stop at.
+            let hole = Gate { id: 1, ..Gate::new(Vec3::new(-3.0, 0.005, 6.0), facing(Vec3::Y, Vec3::Y, Vec3::NEG_Z), DOOR) };
+            let door = Gate { id: 2, ..Gate::new(Vec3::new(2.0, 1.1, 6.0), facing(Vec3::X, Vec3::Y, Vec3::NEG_Z), DOOR) };
+            let (current, mut world) = field(&[WALL], Warps::with_pairs(&[(hole, door)]));
+            assert!(nav(&current).links.iter().any(|l| l.gate == 1), "{:?}", nav(&current).links);
+            let (from, to) = (Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0));
+            assert!(plans_through(&current, &mut world, from, to));
+            // (Straight in: not held at its edge, nor leaping it.)
+            let (through, at, edge, jumped) = route_run(&current, &mut world, from, to, 12.0);
+            assert!(through.is_some_and(|t| t < 4.0) && at.x > 0.5 && at.distance(to) < 2.5, "went through at {through:?} s, got to {at}");
+            assert!(edge < 0.1 && !jumped, "held at its edge {edge} s, jumped {jumped}");
         }
     }
 }

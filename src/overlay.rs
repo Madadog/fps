@@ -6,8 +6,8 @@
 //!   ragdolls' parts.
 //! * The nav, within [`NAV`]: in a procedural world its graph's nodes and
 //!   edges (those taken by jumping, and one-way drops, in colours of their
-//!   own); in a maze, the open ways between cells; and each creature's
-//!   route.
+//!   own) and the ways through warps; in a maze, the open ways between
+//!   cells; and each creature's route.
 
 use bevy::prelude::*;
 
@@ -50,6 +50,7 @@ const WALK: Color = Color::srgb(0.35, 1.0, 0.45);
 const JUMP: Color = Color::srgb(1.0, 0.6, 0.15);
 const DROP: Color = Color::srgb(0.8, 0.3, 1.0);
 const ROUTE: Color = Color::srgb(0.2, 0.75, 1.0);
+const LINK: Color = Color::srgb(1.0, 1.0, 0.3);
 
 #[allow(clippy::too_many_arguments)]
 fn draw(
@@ -132,6 +133,14 @@ fn draw(
                 for &p in nav.nodes.iter().filter(|p| near(**p, NAV)) {
                     gizmos.sphere(Isometry3d::from_translation(p + w.pull.up(p) * 0.15), 0.12, WALK);
                 }
+                // The ways through warps: up to the end and past it, and
+                // from where it comes down out of the other.
+                let lift = |p: Vec3| p + w.pull.up(p) * 0.15;
+                for link in nav.links.iter().filter(|l| near(nav.nodes[l.a as usize], NAV) || near(nav.nodes[l.b as usize], NAV)) {
+                    gizmos.linestrip(std::iter::once(nav.nodes[link.a as usize]).chain(link.into.iter().copied()).map(lift), LINK);
+                    gizmos.line(lift(link.out), lift(nav.nodes[link.b as usize]), LINK);
+                    gizmos.sphere(Isometry3d::from_translation(lift(link.out)), 0.2, LINK);
+                }
             }
             Some(Level::Maze { maze, .. }) => {
                 let current = current.as_deref().expect("a world");
@@ -149,9 +158,10 @@ fn draw(
             None => {}
         }
         for (_, c) in creatures.iter().filter(|(_, c)| c.brain.alive() && near(c.brain.body.pos, NAV)) {
-            let route = c.brain.route();
-            if !route.is_empty() {
-                gizmos.linestrip(std::iter::once(c.brain.body.pos).chain(route.iter().copied()).map(|p| p + lift), ROUTE);
+            // (In pieces where it goes through a warp, each where it is.)
+            for (k, piece) in c.brain.route_pieces().into_iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+                let from = (k == 0).then_some(c.brain.body.pos);
+                gizmos.linestrip(from.into_iter().chain(piece.iter().copied()).map(|p| p + lift), ROUTE);
             }
         }
     }

@@ -1105,7 +1105,8 @@ impl CurrentWorld {
             Level::Maze { maze, .. } => {
                 maze.adj[cell as usize].iter().filter(|(l, _)| maze.open[*l as usize]).map(|(_, nb)| *nb).collect()
             }
-            Level::Procedural(w) => w.nav.adj[cell as usize].iter().filter(|(e, _)| w.nav.edges[*e as usize].width >= wide).map(|(_, nb)| *nb).collect(),
+            // (Not along one that goes through a warp's end.)
+            Level::Procedural(w) => w.nav.adj[cell as usize].iter().filter(|(e, _)| w.nav.edges[*e as usize].width >= wide && !w.nav.is_cut(*e)).map(|(_, nb)| *nb).collect(),
         }
     }
 
@@ -1169,6 +1170,14 @@ impl CurrentWorld {
 
     /// Points to draw a path of cells through, just above the ground.
     pub fn route_points(&self, path: &[u32]) -> Vec<Vec3> {
+        self.route_through(path, 0.0).0
+    }
+
+    /// [`CurrentWorld::route_points`] for something `wide` across, and where
+    /// the way goes through a warp (see `procedural::NavGraph::route_through`:
+    /// the place among the points of the first past it, in the space it
+    /// comes out in, and the end gone into); never, in a maze.
+    pub fn route_through(&self, path: &[u32], wide: f32) -> (Vec<Vec3>, Vec<(usize, u64)>) {
         let maze = match &self.level {
             Level::Maze { maze, .. } => maze,
             Level::Procedural(w) => {
@@ -1177,7 +1186,8 @@ impl CurrentWorld {
                     Some(floor) => Vec3::new(p.x, floor.height_now(Vec2::new(p.x, p.z)), p.z),
                     None => p,
                 };
-                return w.nav.route_points(path).into_iter().map(|p| on(p) + self.up(p) * 0.3).collect();
+                let (points, through) = w.nav.route_through(path, wide);
+                return (points.into_iter().map(|p| on(p) + self.up(p) * 0.3).collect(), through);
             }
         };
         let lift = if maze.geo.dim == Dim::Two { Vec3::Y * 0.12 } else { Vec3::ZERO };
@@ -1192,7 +1202,7 @@ impl CurrentWorld {
         if let Some(last) = path.last() {
             pts.push(cells[*last as usize].center + lift);
         }
-        pts
+        (pts, Vec::new())
     }
 
     /// Is `pos` in open space rather than inside something solid?

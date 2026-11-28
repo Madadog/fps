@@ -35,8 +35,9 @@
 //!   world has the fighting kinds, the wildlife; enemies are off by
 //!   default), drive (0|1: walkers get into vehicles and drive them; on by
 //!   default; the census marks one in a vehicle `@`, one on its way to one
-//!   `>`), creaturefall (0|1: hard landings hurt creatures as they do the
-//!   player; off by default), friendlyfire (0|1: shots, blasts and blades
+//!   `>`; one seeing what it's after through a warp `%`, one whose way goes
+//!   through one `=`), creaturefall (0|1: hard landings hurt creatures as
+//!   they do the player; off by default), friendlyfire (0|1: shots, blasts and blades
 //!   hurt their own side too; off by default), oob (warp|kill|nothing: what
 //!   falling off the bottom of the world does; warp by default), toughness
 //!   (how many times as much they take), health (the player's full health),
@@ -157,7 +158,11 @@
 //!   end, its second, the next pair's first...), and `w1a^r,u,b` is in an
 //!   end's own axes: right across it, up along it, back out of its front;
 //!   e.g. warp=0,1.1,-5/south>6,1.1,-9/west;0,0.01,-3/up>a1+-0.5,1.2,0/east
-//!   cam.side=w1a^0,0.5,5>w1a), warpsize (W,L: how wide and long, m;
+//!   cam.side=w1a^0,0.5,5>w1a), navcut (FRAME: at that frame, the nav's
+//!   edges what's solid stands across then are taken as too narrow for
+//!   anyone, so a wall `ahead` put up is gone round by the creatures'
+//!   routes, or through a warp's ends; nav=1 draws the ways through warps
+//!   yellow), warpsize (W,L: how wide and long, m;
 //!   1.4,2.2 by default), warpway (one|two), warpframe (0|1: framed),
 //!   warpfalls (0|1: framed ones fall); those four are the spawn menu's
 //!   warp tool's options too (spawn=warp, press=Right@N for each end,
@@ -264,7 +269,9 @@
 //!   what it's on, a warp's end `by` its Frame, Rim or Middle, `via a warp`
 //!   if seen through one; and where a warp's end held would be put down,
 //!   flat on what it's held against) ride
-//!   reload coast balls out creatures ground (how the creatures stand: the
+//!   reload coast balls out creatures ways (where each creature is, `%` if
+//!   it sees what it's after through a warp, `=` if its way goes through
+//!   one) ground (how the creatures stand: the
 //!   most any is off the ground under it, how many on foot are well off
 //!   it, how far any on it is turned from the way up there) spawned
 //!   driving seat sway speed gear
@@ -735,7 +742,7 @@ impl Plugin for DebugPlugin {
             // Nothing from the desk gets in; the script's keys go down as
             // real ones would, before anything looks at them.
             .add_systems(PreUpdate, (deaf.before(InputSystems), hold_keys.after(InputSystems)))
-            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot)))
+            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot), cut_nav.after(shoot)))
             .add_systems(PostUpdate, onlook.after(crate::warp_view::layers).before(TransformSystems::Propagate));
     }
 }
@@ -1729,11 +1736,24 @@ fn census(creatures: &Query<&Creature>) -> Vec<String> {
                 (false, true, true) => ">&",
                 (false, false, _) => "",
             };
-            format!("{:?}{:?}{len}{weapon}{hunting}{act}{car}", b.side, b.species)
+            // Through a warp: seeing what it's after (%), going (=).
+            let warp = format!("{}{}", if b.sees_through_warp() { "%" } else { "" }, if b.routed_through_warp() { "=" } else { "" });
+            format!("{:?}{:?}{len}{weapon}{hunting}{act}{car}{warp}", b.side, b.species)
         })
         .collect();
     all.sort();
     all
+}
+
+/// Where the living creatures are (their middles), each with % if it sees
+/// what it's after through a warp and = if its way goes through one.
+fn ways(creatures: &Query<&Creature>) -> String {
+    let each = creatures.iter().filter(|c| c.brain.alive()).map(|c| {
+        let b = &c.brain;
+        let p = b.body.pos;
+        format!("{:?} ({:.1}, {:.1}, {:.1}){}{}", b.species, p.x, p.y, p.z, if b.sees_through_warp() { "%" } else { "" }, if b.routed_through_warp() { "=" } else { "" })
+    });
+    each.collect::<Vec<_>>().join(", ")
 }
 
 /// The height of the ground at `to` (across) as it'd be walked to from
@@ -2071,6 +2091,7 @@ fn shoot(
             ("balls", format!("balls {}", energy.reserve.balls)),
             ("out", format!("out {}", energy.reserve.out)),
             ("creatures", format!("creatures {:?}", census(&creatures))),
+            ("ways", format!("ways {}", ways(&creatures))),
             ("ground", format!("ground {}", off_ground(&creatures, &mut world))),
             ("spawned", format!("spawned [{}]", spawned.join(", "))),
             ("driving", format!("driving {:?}", driving.kind)),
@@ -2172,6 +2193,32 @@ fn warps_line(ends: &Query<(Entity, &crate::warps::Warp)>, props: &Props, world:
 /// w1b, w2a... A pair whose places name nothing there is left out, and
 /// said so.
 #[allow(clippy::too_many_arguments)]
+/// navcut=FRAME: at that frame, the nav's edges that what's solid then
+/// stands across (at the height of a body's middle) taken as too narrow for
+/// anyone, so that a wall `ahead` put up is gone round by the routes (and,
+/// with warps about, through them).
+fn cut_nav(shot: Res<Shot>, current: Option<ResMut<CurrentWorld>>, mut world: ResMut<CollisionWorld>) {
+    let (Some(at), Some(mut current)) = (shot.num("navcut"), current) else { return };
+    if shot.frame != at as u32 {
+        return;
+    }
+    let crate::Level::Procedural(w) = &mut current.bypass_change_detection().level else { return };
+    let nav = &mut w.nav;
+    let mut cut = 0;
+    for e in nav.edges.iter_mut().filter(|e| e.a != e.b) {
+        let points: Vec<Vec3> = std::iter::once(nav.nodes[e.a as usize]).chain(e.via.iter().copied()).chain(std::iter::once(nav.nodes[e.b as usize])).collect();
+        let lift = |world: &CollisionWorld, p: Vec3| p + world.pull.up(p) * (HALF + RADIUS);
+        if points.windows(2).any(|p| {
+            let (a, b) = (lift(&world, p[0]), lift(&world, p[1]));
+            !world.clear(a, b)
+        }) {
+            e.width = 0.0;
+            cut += 1;
+        }
+    }
+    info!("navcut: {cut} edges cut");
+}
+
 fn put_warps(
     mut commands: Commands,
     mut shot: ResMut<Shot>,
