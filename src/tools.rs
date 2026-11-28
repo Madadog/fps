@@ -14,6 +14,15 @@
 //! the rope's tied to the vehicle instead: it's the vehicle that's reeled
 //! in, swung and held (and what the hook's in feels a vehicle's weight).
 //!
+//! Thrown into a warp, the hook flies on out of its other end and bites
+//! what's there, the rope going through after it; it holds and reels in as
+//! though the hook were where it's seen to be through the warp: up to it,
+//! through it and on. Either end going through a warp, the rope goes back
+//! through that one too, or (back through one it goes through) through it
+//! no more ([`crate::player::Via`]); swung past the edge of the opening, it's
+//! caught on the rim, and comes off it again swung back. A warp it goes
+//! through closed against it, or taken away, it lets go.
+//!
 //! Blink: holding right click shows where it would go (on what the
 //! crosshair's on, if there's room to stand there, within its reach);
 //! letting go puts the body there in a flash, standing as the world has up
@@ -33,10 +42,10 @@ use crate::effects::{Burst, EffectGizmos, Effects};
 use crate::enemies::{Creature, CreatureSet, Hitbox, Side, Who, first_hit};
 use crate::gravity;
 use crate::models::{Shape, srgb};
-use crate::player::{EYE, GROUND_Y, HALF, MoveMode, Player, PlayerSet, RADIUS, Rope};
+use crate::player::{EYE, GROUND_Y, HALF, MoveMode, Player, PlayerSet, RADIUS, Rope, Via};
 use crate::possess::Possession;
-use crate::procedural::warp::Map;
-use crate::props::Props;
+use crate::procedural::warp::{MOST, Map, Warps};
+use crate::props::{Props, Went};
 use crate::sfx::{Sfx, Sound};
 use crate::spawn::{SpawnSettings, Spawnable};
 use crate::vehicles::{Driving, Ride, Vehicle};
@@ -105,6 +114,17 @@ pub struct Tools {
     /// the rope tied to it once the hook bites.
     towed: Option<Entity>,
     towing: Option<Rope>,
+    /// The warps the rope goes through, from the hand (or the vehicle) to
+    /// the hook; how much of it's beyond where it's caught on the rim of one,
+    /// as it was when the rope was last set (the rope holds the rest); the
+    /// first place the rope goes to from the hand, as seen from there; where
+    /// a creature it's in was when last looked at (to tell its step through
+    /// a warp from no step at all); and the rope as drawn beyond each warp.
+    via: Via,
+    beyond: f32,
+    toward: Vec3,
+    last: Vec3,
+    pieces: [Option<Entity>; MOST],
     /// How many times the player had died when last looked (dying stows it).
     deaths: u32,
     /// The left hand in first person: the hook held in it and the blink's
@@ -134,10 +154,12 @@ pub struct ToolsShown {
 impl Tools {
     /// What the body should show of them.
     pub fn shown(&self) -> ToolsShown {
+        // (Through a warp, the way the rope goes from the hand.)
+        let seen = |at: Vec3| if self.via.is_empty() { at } else { self.toward };
         let hook = match self.line {
             Line::Stowed => None,
-            Line::Out { at, .. } => Some((at, false)),
-            Line::In { at, .. } => Some((at, true)),
+            Line::Out { at, .. } => Some((seen(at), false)),
+            Line::In { at, .. } => Some((seen(at), true)),
         };
         let arrived = self.blinked.map_or(0.0, |(.., since)| (1.0 - since / BLINK_REST).clamp(0.0, 1.0));
         ToolsShown { hook, aiming: self.blink.map(|to| to.map(|(at, _)| at)), arrived }
@@ -186,8 +208,10 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
     let hidden = (Transform::from_scale(Vec3::splat(1e-4)), Visibility::Visible);
     let hook_mesh = meshes.add(hook.mesh());
     let hook = commands.spawn((Mesh3d(hook_mesh.clone()), MeshMaterial3d(material.clone()), hidden)).id();
-    let rope = commands.spawn((Mesh3d(meshes.add(line.mesh())), MeshMaterial3d(material.clone()), hidden)).id();
-    commands.insert_resource(Tools { rope: Some(rope), hook: Some(hook), fist: FIST_REST, ..default() });
+    let line = meshes.add(line.mesh());
+    let rope = commands.spawn((Mesh3d(line.clone()), MeshMaterial3d(material.clone()), hidden)).id();
+    let pieces = [(); MOST].map(|_| Some(commands.spawn((Mesh3d(line.clone()), MeshMaterial3d(material.clone()), hidden)).id()));
+    commands.insert_resource(Tools { rope: Some(rope), hook: Some(hook), pieces, fist: FIST_REST, ..default() });
     commands.insert_resource(LeftLooks {
         hook: hook_mesh,
         steel: material,
@@ -336,6 +360,146 @@ fn tow_point(v: &Vehicle) -> Vec3 {
     v.pos + v.rot * v.spec().com
 }
 
+/// Going through warps, the rope lets go if its way round is ever so much
+/// longer (m) than it is: a warp it goes through has been carried off.
+const SNAP: f32 = 3.0;
+
+/// The rope's way from the end that holds it to the hook, through the warps
+/// it goes through ([`Via`]): where the holding end's held to (the hook as
+/// it's seen through them, or where the rope's caught on the rim of one on
+/// the way), how much of it's beyond that, how long it is in all, the first
+/// place it goes to from the holding end; and how what pulls on the hook
+/// along its last piece is turned into the hook's own space.
+struct Way {
+    anchor: Vec3,
+    beyond: f32,
+    long: f32,
+    toward: Vec3,
+    /// From the holding end's space to the hook's, and which way the last
+    /// piece leaves the hook there (towards the holding end), if it's not
+    /// straight on from the first.
+    far: Map,
+    last: Option<Vec3>,
+}
+
+impl Way {
+    /// From `from` (in its own space) to the hook at `to` (really, beyond
+    /// all of `via`). None if a warp it goes through is gone, or closed.
+    fn of(via: &Via, warps: &Warps, from: Vec3, to: Vec3) -> Option<Way> {
+        if via.is_empty() {
+            return Some(Way { anchor: to, beyond: 0.0, long: from.distance(to), toward: to, far: Map::SAME, last: None });
+        }
+        let u = via.unfold(warps)?;
+        let n = u.len();
+        let image = u.image(n, to);
+        let through = u.through(&[(from, 0), (image, n)]);
+        let mut corners = vec![from];
+        corners.extend(through[..n].iter().filter(|(_, rim)| *rim).map(|(at, _)| *at));
+        corners.push(image);
+        let (anchor, long) = (corners[1], corners.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>());
+        let last = (corners.len() > 2).then(|| (corners[corners.len() - 2] - image).normalize_or_zero());
+        Some(Way { anchor, beyond: long - from.distance(anchor), long, toward: through[0].0, far: u.far(), last })
+    }
+
+    /// A tug `pull` on the hook, as the holding end has it along the rope
+    /// (in its own space): along the rope's last piece, in the hook's.
+    fn tug(&self, pull: Vec3) -> Vec3 {
+        match self.last {
+            _ if self.far.is_same() => pull,
+            None => self.far.dir(pull),
+            Some(last) => self.far.dir(last * pull.length()),
+        }
+    }
+}
+
+/// What a hook flying from `from` to `to`, along `dir` for `long` metres,
+/// first bites: the world (or what's in it), or one of the creatures'
+/// `boxes`; where, and what it's in.
+fn bite_along(
+    world: &mut CollisionWorld,
+    cubes: &Props,
+    creatures: &Query<(Entity, &mut Creature)>,
+    boxes: &[Hitbox],
+    (from, to): (Vec3, Vec3),
+    dir: Vec3,
+    long: f32,
+) -> Option<(Vec3, Bite)> {
+    let wall = world.ray(from, to);
+    let reach = wall.map_or(long, |w| w.t * long);
+    match first_hit(boxes, (Side::None, Who::Player), from, dir, reach) {
+        Some((Hitbox { who: Who::Creature(e), .. }, t)) => {
+            let point = from + dir * t;
+            creatures.get(e).ok().map(|(_, c)| (point, Bite::Creature(e, point - c.brain.body.pos)))
+        }
+        _ => wall.map(|w| {
+            let point = from + dir * reach;
+            let bite = match w.body {
+                Some(k) if (k as usize) < cubes.count() => match (cubes.entity(k), world.boxes().get(k as usize)) {
+                    (Some(e), Some(b)) => Bite::Prop(e, b.rot.inverse() * (point - b.pos)),
+                    _ => Bite::World,
+                },
+                Some(k) => world.boxes().get(k as usize).map_or(Bite::World, |b| Bite::Vehicle(k as usize, b.rot.inverse() * (point - b.pos))),
+                None => Bite::World,
+            };
+            (point, bite)
+        }),
+    }
+}
+
+/// The rope kept through the warps its two ends went through since last
+/// time ([`Via`]): the body holding it (as its rope heard: [`Rope::through`])
+/// or the vehicle it's tied to; and what the hook's in (a prop or a vehicle
+/// as the simulation took it through, a creature by its own step, or its
+/// ragdoll's), whose place it's in is turned with it. False if it can't be
+/// kept: through more of them than are followed, or one that can't be told.
+fn follow(tools: &mut Tools, player: &mut Player, world: &CollisionWorld, cubes: &Props, creatures: &Query<(Entity, &mut Creature)>) -> bool {
+    let ends = |p: &crate::procedural::warp::Passage| (p.entrance().id, p.exit().id);
+    let went = |w: Went| cubes.warped.iter().find(|(was, _)| *was == w).map(|(_, p)| *p);
+    match tools.towed {
+        Some(e) => {
+            if let Some(p) = went(Went::Vehicle(e))
+                && !tools.via.near(p.entrance().id, p.exit().id, true)
+            {
+                return false;
+            }
+        }
+        None => {
+            let Some(crossed) = player.rope.as_mut().map(Rope::crossings) else { return true };
+            if crossed.lost() || !crossed.iter().all(|(into, out)| tools.via.near(into, out, true)) {
+                return false;
+            }
+        }
+    }
+    let Line::In { at, bite } = tools.line else { return true };
+    let passage = match bite {
+        Bite::World => None,
+        Bite::Prop(e, _) => went(Went::Prop(e)),
+        Bite::Vehicle(k, _) => cubes.vehicle(k as u32).and_then(|e| went(Went::Vehicle(e))),
+        Bite::Creature(e, offset) => {
+            let Ok((_, c)) = creatures.get(e) else { return true };
+            let body = &c.brain.body;
+            let limp = went(Went::Ragdoll(Some(crate::ragdoll::Owner::Creature(e))));
+            // (Its own step: only if it stepped since, else what it went
+            // through was heard already.)
+            let stepped = body.warped.filter(|_| limp.is_none() && body.pos != tools.last);
+            let (into, out, map) = match (limp, stepped) {
+                (Some(p), _) => (p.entrance().id, p.exit().id, p.map),
+                (None, Some(map)) => {
+                    let Some(g) = crate::player::went_into(&world.warps, map).and_then(|i| world.warps.gate(i)) else { return false };
+                    (g.id, world.warps.gate(g.twin).map_or(0, |t| t.id), map)
+                }
+                (None, None) => return true,
+            };
+            tools.line = Line::In { at, bite: Bite::Creature(e, map.dir(offset)) };
+            return tools.via.far(into, out, true);
+        }
+    };
+    passage.is_none_or(|p| {
+        let (into, out) = ends(&p);
+        tools.via.far(into, out, true)
+    })
+}
+
 /// The grappling hook: out while right click's held, biting into what it
 /// meets, then holding the body (or the vehicle it's in) on its rope; what
 /// it's in kept up with, and pulled on.
@@ -359,7 +523,7 @@ fn grapple(
     // button to be let go before it's thrown again.
     if tools.deaths != combat.deaths {
         tools.deaths = combat.deaths;
-        (tools.line, tools.towing, tools.armed, player.rope) = (Line::Stowed, None, false, None);
+        (tools.line, tools.towing, tools.armed, player.rope, tools.via) = (Line::Stowed, None, false, None, Via::default());
         return;
     }
     tools.armed |= !held || !on;
@@ -379,6 +543,13 @@ fn grapple(
         }
         return;
     }
+    // Gone through warps since last time, the rope follows: what the body
+    // holding it (or the vehicle) went through, and what the hook's in; if
+    // it can't, it lets go.
+    if !matches!(tools.line, Line::Stowed) && !follow(&mut tools, &mut player, &world, &cubes, &creatures) {
+        (tools.line, player.rope, tools.towing) = (Line::Stowed, None, None);
+        return;
+    }
     let from = hand(&player, &tools, player.fov(settings.fov));
     match tools.line {
         Line::Stowed => {
@@ -387,58 +558,92 @@ fn grapple(
             }
             tools.armed = false;
             // From the hand to what the crosshair's on (in third person,
-            // the hand's off the line of sight).
+            // the hand's off the line of sight); through a warp, to where
+            // that's seen to be (it flies on through).
             let (eye, look) = player.sight();
             let reach = settings.grapple_reach;
-            let target = world.ray(eye, eye + look * reach).map_or(eye + look * reach, |h| eye + look * (reach * h.t));
+            let target = if world.warps.is_empty() {
+                world.ray(eye, eye + look * reach).map_or(eye + look * reach, |h| eye + look * (reach * h.t))
+            } else {
+                let seen = world.ray_through(eye, eye + look * reach);
+                seen.leg.map.inverse().point(seen.at)
+            };
             tools.line = Line::Out { at: from, dir: (target - from).normalize_or(look), gone: 0.0 };
-            tools.towed = seat;
+            (tools.towed, tools.via, tools.beyond, tools.toward) = (seat, Via::default(), 0.0, target);
+            // (With warps about, a rope out already that holds nothing,
+            // to hear of the body's going through one while the hook's out.)
+            if !world.warps.is_empty() && seat.is_none() {
+                player.rope = Some(Rope::new(from, f32::INFINITY, 0.0, settings.grapple_min));
+            }
             sfx.play(Sound::GrappleFire);
         }
         Line::Out { at, dir, gone } => {
             // On out, into the first thing it meets: the world (or what's
-            // in it), or a creature.
+            // in it), or a creature; on through the warps it flies into.
             let step = (settings.grapple_speed.max(1.0) * dt).min(settings.grapple_reach - gone);
             let to = at + dir * step;
-            let wall = world.ray(at, to);
-            let reach = wall.map_or(step, |w| w.t * step);
+            let legs = world.warps.legs(at, to);
             let mut boxes: Vec<Hitbox> = Vec::new();
             for (e, c) in &creatures {
                 if c.brain.alive() {
                     c.brain.hitboxes(Who::Creature(e), &mut boxes);
                 }
             }
-            let bite = match first_hit(&boxes, (Side::None, Who::Player), at, dir, reach) {
-                Some((Hitbox { who: Who::Creature(e), .. }, t)) => {
-                    let point = at + dir * t;
-                    creatures.get(e).ok().map(|(_, c)| (point, Bite::Creature(e, point - c.brain.body.pos)))
+            let mut bite = None;
+            for (k, leg) in legs.iter().enumerate() {
+                // (With none in the way, the step itself.)
+                let (way, long) = if legs.len() == 1 { (dir, step) } else { (leg.map.dir(dir).normalize_or(dir), leg.length()) };
+                bite = bite_along(&mut world, &cubes, &creatures, &boxes, (leg.from, leg.to), way, long);
+                if bite.is_some() || k + 1 == legs.len() {
+                    break;
                 }
-                _ => wall.map(|w| {
-                    let point = at + dir * reach;
-                    let bite = match w.body {
-                        Some(k) if (k as usize) < cubes.count() => match (cubes.entity(k), world.boxes().get(k as usize)) {
-                            (Some(e), Some(b)) => Bite::Prop(e, b.rot.inverse() * (point - b.pos)),
-                            _ => Bite::World,
-                        },
-                        Some(k) => world.boxes().get(k as usize).map_or(Bite::World, |b| Bite::Vehicle(k as usize, b.rot.inverse() * (point - b.pos))),
-                        None => Bite::World,
-                    };
-                    (point, bite)
-                }),
-            };
+                // (Flown on through: the rope goes through after it.)
+                let Some(went) = leg.gate.and_then(|i| world.warps.gate(i)) else { break };
+                let out = world.warps.gate(went.twin).map_or(0, |g| g.id);
+                if !tools.via.far(went.id, out, true) {
+                    tools.line = Line::Stowed;
+                    player.rope = None;
+                    return;
+                }
+            }
+            let last = legs.last();
+            let (to, dir) = if legs.len() == 1 { (to, dir) } else { (last.to, last.map.dir(dir).normalize_or(dir)) };
             match bite {
                 Some((point, bite)) => {
+                    // From the body (or the vehicle) through the warps the
+                    // hook flew through, as long as it reaches.
+                    let holder = tools.towed.and_then(|e| rides.get(e).ok()).map(|ride| tow_point(&ride.v));
+                    let Some(way) = Way::of(&tools.via, &world.warps, holder.unwrap_or(player.pos), point) else {
+                        (tools.line, player.rope) = (Line::Stowed, None);
+                        return;
+                    };
                     tools.line = Line::In { at: point, bite };
-                    let rope = |from: Vec3| Rope::new(point, from.distance(point), settings.reel_speed, settings.grapple_min);
-                    match tools.towed.and_then(|e| rides.get(e).ok()) {
-                        Some(ride) => tools.towing = Some(rope(tow_point(&ride.v))),
+                    (tools.beyond, tools.toward) = (way.beyond, way.toward);
+                    if let Bite::Creature(e, _) = bite {
+                        tools.last = creatures.get(e).map_or(Vec3::ZERO, |(_, c)| c.brain.body.pos);
+                    }
+                    let rope = |from: Vec3| Rope::new(way.anchor, from.distance(way.anchor), settings.reel_speed, settings.grapple_min);
+                    match holder {
+                        Some(at) => tools.towing = Some(rope(at)),
                         None => player.rope = Some(rope(player.pos)),
                     }
                     sfx.at(Sound::GrappleHook, point);
                 }
-                // Nothing in reach: it comes back.
-                None if gone + step >= settings.grapple_reach - 1e-3 => tools.line = Line::Stowed,
-                None => tools.line = Line::Out { at: to, dir, gone: gone + step },
+                // Nothing in reach (or round and round through warps facing
+                // each other): it comes back.
+                None if gone + step >= settings.grapple_reach - 1e-3 || legs.cut() => {
+                    tools.line = Line::Stowed;
+                    if tools.towing.is_none() {
+                        player.rope = None;
+                    }
+                }
+                None => {
+                    tools.line = Line::Out { at: to, dir, gone: gone + step };
+                    if !tools.via.is_empty() {
+                        let u = tools.via.unfold(&world.warps);
+                        tools.toward = u.map_or(to, |u| u.through(&[(from, 0), (u.image(u.len(), to), u.len())])[0].0);
+                    }
+                }
             }
         }
         // The rope's gone from the body's side (noclip, a javelin, a seat):
@@ -456,24 +661,49 @@ fn grapple(
             };
             let now = match bite {
                 Bite::World => Some(at),
-                Bite::Prop(e, local) => cubes.index(e).and_then(|k| {
-                    let b = world.boxes().get(k as usize)?;
-                    let point = b.pos + b.rot * local;
-                    cubes.kick(k, point, -pull);
-                    Some(point)
-                }),
+                Bite::Prop(e, local) => cubes.index(e).and_then(|k| world.boxes().get(k as usize)).map(|b| b.pos + b.rot * local),
                 Bite::Vehicle(k, local) => world.boxes().get(k).map(|b| b.pos + b.rot * local),
-                Bite::Creature(e, offset) => creatures.get_mut(e).ok().filter(|(_, c)| c.brain.alive()).map(|(_, mut c)| {
-                    let b = &mut c.brain;
-                    b.body.vel -= pull / gravity::weight(b.species);
-                    b.body.pos + offset
-                }),
+                Bite::Creature(e, offset) => creatures.get(e).ok().filter(|(_, c)| c.brain.alive()).map(|(_, c)| c.brain.body.pos + offset),
             };
-            match now {
-                Some(point) => {
+            // The way from the body (or the vehicle) through the warps the
+            // rope goes through, if they're all still there.
+            let holder = tools.towed.and_then(|e| rides.get(e).ok()).map(|ride| tow_point(&ride.v)).unwrap_or(player.pos);
+            let way = now.and_then(|point| Way::of(&tools.via, &world.warps, holder, point).map(|way| (point, way)));
+            // (Dragged much further than the rope reaches, by a warp carried
+            // off with it: it lets go.)
+            let held = [player.rope, tools.towing].into_iter().flatten().map(|r| r.length).fold(0.0, f32::max) + tools.beyond;
+            let way = way.filter(|(_, way)| tools.via.is_empty() || way.long < held + SNAP);
+            match way {
+                Some((point, way)) => {
+                    // It feels it along the rope's last piece, in the
+                    // space it's in.
+                    let tug = way.tug(-pull);
+                    match bite {
+                        Bite::Prop(e, _) => {
+                            if let Some(k) = cubes.index(e) {
+                                cubes.kick(k, point, tug);
+                            }
+                        }
+                        Bite::Creature(e, _) => {
+                            if let Ok((_, mut c)) = creatures.get_mut(e) {
+                                let b = &mut c.brain;
+                                b.body.vel += tug / gravity::weight(b.species);
+                                tools.last = b.body.pos;
+                            }
+                        }
+                        _ => {}
+                    }
                     tools.line = Line::In { at: point, bite };
+                    // (Caught on a rim, so much more or less of it's beyond
+                    // where it's caught than when it was last set: all of it
+                    // held again, once it's through no more.)
+                    let more = tools.beyond - way.beyond;
+                    (tools.beyond, tools.toward) = (way.beyond, way.toward);
                     for rope in [player.rope.as_mut(), tools.towing.as_mut()].into_iter().flatten() {
-                        (rope.anchor, rope.reel, rope.pull) = (point, settings.reel_speed, Vec3::ZERO);
+                        (rope.anchor, rope.reel, rope.pull) = (way.anchor, settings.reel_speed, Vec3::ZERO);
+                        if more != 0.0 {
+                            rope.length = (rope.length + more).max(0.0);
+                        }
                     }
                     // Thrown from a vehicle: the vehicle's held to it and
                     // reeled in (as the body is, on foot), by a knock at
@@ -494,7 +724,8 @@ fn grapple(
                         }
                     }
                 }
-                // What it was in is gone.
+                // What it was in is gone (or a warp the rope goes through,
+                // or it's been closed against it).
                 None => {
                     tools.line = Line::Stowed;
                     player.rope = None;
@@ -626,18 +857,22 @@ fn turned_through(p: &mut Player, map: Map, level: bool) {
     (p.yaw, p.pitch) = (yaw, look.y.clamp(-1.0, 1.0).asin().clamp(-1.55, 1.55));
 }
 
-/// The rope from the hand to the hook, and the hook, while it's out.
+/// The rope from the hand to the hook, and the hook, while it's out:
+/// through warps, each piece of it where it really is (from the hand to the
+/// first warp, from the other end of that on, and so on to the hook).
 fn draw(
     tools: Res<Tools>,
     player: Res<Player>,
     settings: Res<PlayerSettings>,
+    world: Res<CollisionWorld>,
     held: Res<crate::models::AvatarHand>,
     mut transforms: Query<&mut Transform>,
 ) {
     let (Some(rope), Some(hook)) = (tools.rope, tools.hook) else { return };
     let hidden = Transform::from_scale(Vec3::splat(1e-4));
+    let pieces = tools.pieces.iter().flatten().copied();
     let Some(at) = tools.hook_at() else {
-        for e in [rope, hook] {
+        for e in [rope, hook].into_iter().chain(pieces) {
             if let Ok(mut tf) = transforms.get_mut(e) {
                 *tf = hidden;
             }
@@ -645,12 +880,43 @@ fn draw(
         return;
     };
     // (In third person, from the body's left hand.)
-    let from = held.0.filter(|_| player.behind() && player.free.is_none()).unwrap_or_else(|| hand(&player, &tools, player.fov(settings.fov)));
-    let way = (at - from).normalize_or(Vec3::NEG_Z);
-    if let Ok(mut tf) = transforms.get_mut(rope) {
-        let rotation = Quat::from_rotation_arc(Vec3::Y, way);
-        *tf = Transform { translation: from, rotation, scale: Vec3::new(1.0, from.distance(at), 1.0) };
+    let mut from = held.0.filter(|_| player.behind() && player.free.is_none()).unwrap_or_else(|| hand(&player, &tools, player.fov(settings.fov)));
+    // (Through warps, as the rope goes now: through those the body's gone
+    // through since the hook last looked, and from the hand where it really
+    // is, if that's through one the body's middle isn't yet.)
+    let mut via = tools.via;
+    if !world.warps.is_empty() && tools.towing.is_none() {
+        for (into, out) in player.rope.iter().flat_map(|r| r.crossed.iter()) {
+            via.near(into, out, true);
+        }
+        if let Some(p) = world.warps.pass(player.pos, from) {
+            from = p.landed(from);
+            via.near(p.entrance().id, p.exit().id, true);
+        }
     }
+    let mut ends = [(from, at); MOST + 1];
+    let mut n = 0;
+    if let Some(u) = via.unfold(&world.warps).filter(|u| !u.is_empty()) {
+        n = u.len();
+        let through = u.through(&[(from, 0), (u.image(n, at), n)]);
+        for (k, end) in ends.iter_mut().enumerate().take(n + 1) {
+            let start = if k == 0 { from } else { u.map(k).point(through[k - 1].0) };
+            *end = (start, if k == n { at } else { u.map(k).point(through[k].0) });
+        }
+    }
+    let lines = std::iter::once(rope).chain(pieces);
+    for (k, e) in lines.enumerate() {
+        let Ok(mut tf) = transforms.get_mut(e) else { continue };
+        let (a, b) = ends[k.min(MOST)];
+        if k <= n {
+            let rotation = Quat::from_rotation_arc(Vec3::Y, (b - a).normalize_or(Vec3::NEG_Z));
+            *tf = Transform { translation: a, rotation, scale: Vec3::new(1.0, a.distance(b), 1.0) };
+        } else if *tf != hidden {
+            *tf = hidden;
+        }
+    }
+    let (a, b) = ends[n];
+    let way = (b - a).normalize_or((at - from).normalize_or(Vec3::NEG_Z));
     if let Ok(mut tf) = transforms.get_mut(hook) {
         *tf = Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, way));
     }
@@ -957,6 +1223,270 @@ mod tests {
             reel(&mut w, 1);
             assert!(!matches!(w.resource::<Tools>().line, Line::Stowed), "after {frames}: not thrown again");
         }
+    }
+
+    use crate::procedural::warp::{Gate, facing};
+
+    /// An end of a warp at `at`, its front facing `front`, `half` its size
+    /// each way, called `id`.
+    fn end(at: Vec3, front: Vec3, half: Vec2, id: u64) -> Gate {
+        Gate { id, ..Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), half) }
+    }
+
+    /// A skylight: an end 4 m across hung face down 6 m up, its twin as big
+    /// 20 m east facing up, under a ceiling 8 m over it; the player under
+    /// the first, 2 m up, looking up into it, the hook picked.
+    fn skylight() -> World {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(10.0, 14.0, -10.0), at(30.0, 14.0, -10.0), at(30.0, 14.0, 10.0), at(10.0, 14.0, 10.0));
+        let mut world = CollisionWorld::new(vec![[a, b, c], [a, c, d]], 2.0);
+        let half = Vec2::splat(2.0);
+        world.warps = Warps::with_pairs(&[(end(at(0.0, 6.0, 0.0), Vec3::NEG_Y, half, 1), end(at(20.0, 6.0, 0.0), Vec3::Y, half, 2))]);
+        let mut w = hooking(world, at(0.0, 2.0, 0.0), MoveMode::Walk);
+        w.resource_mut::<Player>().pitch = 1.5;
+        w
+    }
+
+    /// One frame of the hook, then the body's step; how its rope pulled it
+    /// in the step, and the warp it went through in it, if any.
+    fn hooked_frame(w: &mut World) -> (Vec3, Option<Map>) {
+        reel(w, 1);
+        let p = w.resource::<Player>();
+        (p.rope.map_or(Vec3::ZERO, |r| r.pull), p.warped)
+    }
+
+    #[test]
+    fn a_hook_through_a_warp_bites_beyond_it_and_swings_the_body_about_the_opening() {
+        // Fired up into the skylight: out of its twin, into the ceiling over
+        // that. The rope's as long as the two pieces (up to the skylight,
+        // and from its twin to the hook), held to the hook as it's seen
+        // through it; nothing pulls it along the straight way to where the
+        // hook really is.
+        let mut w = skylight();
+        w.resource_mut::<PlayerSettings>().reel_speed = 0.0;
+        reel(&mut w, 12);
+        let tools = w.resource::<Tools>();
+        let Line::In { at, bite: Bite::World } = tools.line else { panic!("the hook's {:?}", tools.line) };
+        assert!(at.y > 13.9 && at.x > 15.0, "in the ceiling at {at}");
+        assert_eq!(tools.via.ids(), &[1]);
+        let warps = w.resource::<CollisionWorld>().warps.clone();
+        let image = warps.map(1).point(at);
+        let p = w.resource::<Player>();
+        let rope = p.rope.expect("a rope");
+        let pieces = warps.legs(p.pos, image);
+        assert!(pieces.len() == 2 && pieces[1].to.distance(at) < 3e-3, "{pieces:?}");
+        let sum: f32 = pieces.iter().map(|l| l.length()).sum();
+        assert!(rope.anchor.distance(image) < 1e-4 && (rope.length - sum).abs() < 0.3, "held to {} ({image}), {} m long, the pieces {sum} m", rope.anchor, rope.length);
+        // Pushed sideways, it swings about the hook as it's seen through
+        // the skylight: out and back, as far from that as the rope's long
+        // all the while, straight through the opening.
+        let length = rope.length;
+        w.resource_mut::<Player>().vel.x = 2.0;
+        let (mut most, mut least) = (0.0f32, 0.0f32);
+        for frame in 0..240 {
+            reel(&mut w, 1);
+            let (p, tools) = (w.resource::<Player>(), w.resource::<Tools>());
+            let off = p.pos.distance(image) - length;
+            assert!(off.abs() < 0.3 && tools.beyond == 0.0, "frame {frame}: at {}, {off} m further than the rope, {} m beyond the rim", p.pos, tools.beyond);
+            (most, least) = (most.max(p.pos.x), least.min(p.pos.x));
+        }
+        assert!(most > 1.0 && least < -0.5, "swung from {least} to {most}");
+    }
+
+    #[test]
+    fn reeled_in_through_a_warp_the_body_goes_through_and_on_without_a_jerk() {
+        // Hooked through the skylight and reeled in: drawn up to it, through
+        // it (out of its twin), and on up to the hook; the rope's pull and
+        // the body's speed the same across the frame it went through (as
+        // the warp turns them), and plain once it's through.
+        let mut w = skylight();
+        reel(&mut w, 12);
+        let mut was = (Vec3::ZERO, Vec3::ZERO);
+        let mut through = None;
+        for frame in 0..120 {
+            let (pull, warped) = hooked_frame(&mut w);
+            let vel = w.resource::<Player>().vel;
+            if let Some(map) = warped {
+                through = Some((frame, map.dir(was.0), pull, map.dir(was.1), vel));
+            }
+            was = (pull, vel);
+        }
+        let (frame, pull_was, pull, vel_was, vel) = through.expect("never went through");        assert!(pull.distance(pull_was) < 0.05 * pull_was.length().max(1.0), "frame {frame}: pulled {pull_was} then {pull}");
+        assert!(vel.distance(vel_was) < 0.1 * vel_was.length().max(1.0) && vel_was.length() > 5.0, "frame {frame}: going {vel_was} then {vel}");
+        let (p, tools) = (w.resource::<Player>(), w.resource::<Tools>());
+        let Line::In { at, .. } = tools.line else { panic!("the hook's {:?}", tools.line) };
+        assert!(tools.via.is_empty() && p.rope.is_some_and(|r| r.anchor == at), "{:?}, held to {:?}", tools.via, p.rope.map(|r| r.anchor));
+        assert!(p.pos.x > 18.0 && p.pos.distance(at) < crate::player::SHORTEST + 0.6, "at {}, the hook at {at}", p.pos);
+    }
+
+    #[test]
+    fn swung_past_the_edge_of_the_opening_the_rope_catches_on_its_rim_and_comes_off_again() {
+        // Hooked through the skylight, set in a ceiling of its own now: swung
+        // hard sideways, the straight way to the hook as it's seen would go
+        // through the ceiling beside the opening; the rope's caught on the
+        // opening's edge instead, held there (never pulled through the
+        // ceiling), and let off again as it swings back.
+        let mut w = skylight();
+        {
+            let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+            let mut tris = Vec::new();
+            for (lo, hi) in [(at(-10.0, 0.0, -10.0), at(-2.0, 0.0, 10.0)), (at(2.0, 0.0, -10.0), at(10.0, 0.0, 10.0)), (at(-2.0, 0.0, -10.0), at(2.0, 0.0, -2.0)), (at(-2.0, 0.0, 2.0), at(2.0, 0.0, 10.0))] {
+                let (a, b, c, d) = (at(lo.x, 6.0, lo.z), at(hi.x, 6.0, lo.z), at(hi.x, 6.0, hi.z), at(lo.x, 6.0, hi.z));
+                tris.extend([[a, b, c], [a, c, d]]);
+            }
+            let (a, b, c, d) = (at(10.0, 14.0, -10.0), at(30.0, 14.0, -10.0), at(30.0, 14.0, 10.0), at(10.0, 14.0, 10.0));
+            tris.extend([[a, b, c], [a, c, d]]);
+            let warps = w.resource::<CollisionWorld>().warps.clone();
+            let mut world = CollisionWorld::new(tris, 2.0);
+            world.warps = warps;
+            w.insert_resource(world);
+        }
+        w.resource_mut::<PlayerSettings>().reel_speed = 0.0;
+        reel(&mut w, 12);
+        assert!(matches!(w.resource::<Tools>().line, Line::In { .. }));
+        w.resource_mut::<Player>().vel.x = 9.0;
+        let (mut caught, mut off) = (0, 0);
+        for frame in 0..200 {
+            reel(&mut w, 1);
+            let (p, tools) = (w.resource::<Player>(), w.resource::<Tools>());
+            let Some(rope) = p.rope else { panic!("frame {frame}: let go") };
+            let skylight = w.resource::<CollisionWorld>().warps.gates()[0];
+            if tools.beyond > 0.0 {
+                // (On its edge; the body this side of the ceiling, and not
+                // further from where it's caught than the rope.)
+                let l = skylight.local(rope.anchor);
+                assert!(l.z.abs() < 1e-3 && (l.x.abs() - 2.0).abs().min((l.y.abs() - 2.0).abs()) < 1e-3, "frame {frame}: caught at {l}");
+                assert!(p.pos.y < 6.0 && p.pos.distance(rope.anchor) < rope.length + 0.3, "frame {frame}: at {}, caught at {}", p.pos, rope.anchor);
+                caught += 1;
+            } else if caught > 0 {
+                off += 1;
+            }
+        }
+        assert!(caught > 10 && off > 0, "caught for {caught} frames, off again for {off}");
+    }
+
+    #[test]
+    fn closing_or_taking_away_a_warp_the_rope_goes_through_lets_the_hook_go() {
+        for close in [true, false] {
+            let mut w = skylight();
+            reel(&mut w, 12);
+            assert!(matches!(w.resource::<Tools>().line, Line::In { .. }) && w.resource::<Tools>().via.len() == 1);
+            {
+                let mut world = w.resource_mut::<CollisionWorld>();
+                world.warps = if close {
+                    // (Made one way from the far end: the skylight can't be
+                    // gone into.)
+                    let g = world.warps.gates().to_vec();
+                    Warps::with_pairs(&[(Gate { open: false, ..g[0] }, g[1])])
+                } else {
+                    Warps::default()
+                };
+            }
+            reel(&mut w, 1);
+            let (tools, p) = (w.resource::<Tools>(), w.resource::<Player>());
+            assert!(matches!(tools.line, Line::Stowed) && p.rope.is_none(), "closed {close}: the hook's {:?}", tools.line);
+        }
+    }
+
+    /// [`hooking`] in a world for the simulation too: a floor, the player
+    /// on it looking along +x into a doorway 6 m off, whose other end
+    /// stands 20 m away facing +z; and what's put down 6 m out of that by
+    /// `put` (made in the simulation), aimed at so high.
+    fn doorway(put: impl FnOnce(&mut World, Vec3) -> (Entity, f32)) -> (World, Entity) {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        let tris = vec![[a, c, b], [a, d, c]];
+        let mut world = CollisionWorld::new(tris.clone(), 2.0);
+        let half = Vec2::new(0.7, 1.1);
+        world.warps = Warps::with_pairs(&[(end(at(6.0, 1.0, 0.0), Vec3::NEG_X, half, 1), end(at(-10.0, 1.0, 20.0), Vec3::Z, half, 2))]);
+        let mut w = hooking(world, at(0.0, HALF + RADIUS, 0.0), MoveMode::Walk);
+        let mut props = Props::default();
+        props.physics.set_world(&tris);
+        w.insert_resource(props);
+        w.insert_resource(crate::props::PropAssets::blank());
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(crate::gravity::Grip::default());
+        w.insert_resource(crate::physics::PhysicsSettings::default());
+        w.insert_resource(crate::props::PhysicsReadout::default());
+        let (thing, high) = put(&mut w, at(-10.0, 0.0, 26.0));
+        // (Aimed at where it's seen through the doorway, 12 m straight on.)
+        let eye = w.resource::<Player>().eye();
+        w.resource_mut::<Player>().pitch = (at(12.0, high, 0.0) - eye).normalize().y.asin();
+        (w, thing)
+    }
+
+    #[test]
+    fn hooked_through_a_warp_a_crate_is_dragged_to_it_and_through() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Hooked into the crate through the doorway, the body backing away
+        // (not reeling in): the crate comes to the doorway's far end, through
+        // it, and on, the rope plain once it's through.
+        let (mut w, made) = doorway(|w, at| {
+            let made = w
+                .run_system_once(move |mut commands: Commands, assets: Res<crate::props::PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                    crate::props::spawn_crate(&mut commands, &assets, &mut meshes, &mut props, at + Vec3::Y * 0.25, Quat::IDENTITY, 0.5)
+                })
+                .unwrap();
+            (made, 0.3)
+        });
+        w.resource_mut::<PlayerSettings>().reel_speed = 0.0;
+        for _ in 0..5 {
+            w.run_system_once(crate::props::simulate).unwrap();
+        }
+        let (mut bit, mut through) = (false, None);
+        for frame in 0..240 {
+            w.run_system_once(grapple).unwrap();
+            w.resource_scope(|w, mut world: Mut<CollisionWorld>| {
+                let settings = w.resource::<PlayerSettings>().clone();
+                let back = crate::player::MoveInput { dir: Vec2::NEG_Y, ..default() };
+                let input = if matches!(w.resource::<Tools>().line, Line::In { .. }) { back } else { default() };
+                crate::player::step(&mut w.resource_mut::<Player>(), &mut world, &settings, input, 1.0 / 60.0);
+            });
+            w.run_system_once(crate::props::simulate).unwrap();
+            let tools = w.resource::<Tools>();
+            bit |= matches!(tools.line, Line::In { bite: Bite::Prop(e, _), .. } if e == made) && tools.via.len() == 1;
+            if w.resource::<Props>().warped.iter().any(|(went, _)| *went == Went::Prop(made)) {
+                through = Some(frame);
+            }
+            if through.is_some() && frame > through.unwrap() + 2 {
+                break;
+            }
+        }
+        assert!(bit, "never bit the crate through the doorway: {:?}", w.resource::<Tools>().line);
+        assert!(through.is_some(), "the crate never came through");
+        reel(&mut w, 1);
+        let tools = w.resource::<Tools>();
+        let Line::In { at, bite: Bite::Prop(..) } = tools.line else { panic!("let go: {:?}", tools.line) };
+        assert!(tools.via.is_empty() && at.x < 6.0 && at.z.abs() < 1.0, "the crate's at {at}, through {:?}", tools.via);
+    }
+
+    #[test]
+    fn hooked_through_a_warp_a_creature_is_pulled_along_the_far_piece() {
+        // The doorway's far end faces +z: the rope's far piece runs from the
+        // creature back towards it along -z, though it's along +x the body's
+        // pulled.
+        use crate::enemies::{Brain, Species};
+        let (mut w, who) = doorway(|w, at| {
+            let mut rng = crate::maze::Rng::new(3);
+            (w.spawn(Creature::bare(Brain::new(Species::Walker, at + Vec3::Y * 0.9, 1.0, &mut rng))).id(), 0.9)
+        });
+        let mut bit = None;
+        for _ in 0..20 {
+            let before = w.get::<Creature>(who).unwrap().brain.body.vel;
+            reel(&mut w, 1);
+            let after = w.get::<Creature>(who).unwrap().brain.body.vel;
+            if matches!(w.resource::<Tools>().line, Line::In { bite: Bite::Creature(..), .. }) && after != before {
+                bit = Some(after - before);
+                break;
+            }
+            // (It stands where it is: nothing steps it.)
+            w.get_mut::<Creature>(who).unwrap().brain.body.vel = Vec3::ZERO;
+        }
+        let tug = bit.expect("never bit it, or never pulled it").normalize();
+        assert!(tug.z < -0.95 && w.resource::<Tools>().via.len() == 1, "pulled along {tug}");
+        let rope = w.resource::<Player>().rope.unwrap();
+        assert!(rope.anchor.x > 11.0 && rope.anchor.z.abs() < 0.5, "held to {}", rope.anchor);
     }
 
     #[test]

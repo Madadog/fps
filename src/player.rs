@@ -66,7 +66,7 @@ use crate::combat::Weapon;
 use crate::enemies::Landed;
 use crate::javelin::{Flight, LEAD};
 use crate::procedural::pull::{Frame, Pull};
-use crate::procedural::warp::{Map, Passage};
+use crate::procedural::warp::{Gate, MOST, Map, Passage, Warps};
 use crate::sfx::{Sfx, Sound};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, OutOfBounds, PlayerSettings};
 
@@ -913,6 +913,9 @@ pub struct Rope {
     /// no faster than it was going already): pulled sideways against a
     /// wall, what's held back doesn't turn into ever more speed up it.
     pub most: f32,
+    /// The warps the body holding it went through since whatever keeps it
+    /// last looked ([`Rope::through`], [`Rope::crossings`]).
+    pub crossed: Crossed,
 }
 
 /// A rope's shortest unless the settings say otherwise (m).
@@ -926,7 +929,26 @@ impl Rope {
     /// A rope to `anchor`, held fast there, `length` long, reeled in at
     /// `reel` (m/s) no shorter than `shortest`.
     pub fn new(anchor: Vec3, length: f32, reel: f32, shortest: f32) -> Rope {
-        Rope { anchor, length, reel, taut: false, pull: Vec3::ZERO, shortest, going: Vec3::ZERO, share: 1.0, most: f32::INFINITY }
+        let crossed = Crossed::default();
+        Rope { anchor, length, reel, taut: false, pull: Vec3::ZERO, shortest, going: Vec3::ZERO, share: 1.0, most: f32::INFINITY, crossed }
+    }
+
+    /// The body holding it gone through a warp: what it keeps in the world's
+    /// axes (where it's hooked, how that's going, how much it's pulled the
+    /// body so far) seen as it is from the other end, for the rest of the
+    /// step (whatever keeps the rope works out its far end afresh each
+    /// frame, through the warps it goes through: [`Via`]); and the warp noted
+    /// for that to follow ([`Rope::crossings`]).
+    pub fn through(&mut self, pass: &Passage) {
+        let map = pass.map;
+        (self.anchor, self.going, self.pull) = (map.point(self.anchor), map.dir(self.going), map.dir(self.pull));
+        self.crossed.push(pass.entrance().id, pass.exit().id);
+    }
+
+    /// The warps the body holding it went through since this was last
+    /// asked (none, from now on).
+    pub fn crossings(&mut self) -> Crossed {
+        std::mem::take(&mut self.crossed)
     }
 
     /// The body at `pos`, going at `vel`, for a step of `dt`: the rope
@@ -964,6 +986,271 @@ impl Rope {
         let along = (vel - self.going).dot(dir);
         Some((dir, (want - along).max(0.0)))
     }
+}
+
+/// The warps the body holding a rope went through, one after another
+/// ([`Rope::through`]): each the end it went into and the end it came out of
+/// (by [`Gate::id`]); and whether there were more than are kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Crossed {
+    ends: [(u64, u64); MOST],
+    len: u8,
+    lost: bool,
+}
+
+impl Crossed {
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.ends[..self.len as usize].iter().copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0 && !self.lost
+    }
+
+    /// It went through more than are kept: what keeps the rope can't follow.
+    pub fn lost(&self) -> bool {
+        self.lost
+    }
+
+    pub fn push(&mut self, into: u64, out: u64) {
+        match self.ends.get_mut(self.len as usize) {
+            Some(end) => {
+                *end = (into, out);
+                self.len += 1;
+            }
+            None => self.lost = true,
+        }
+    }
+}
+
+/// The warps a rope goes through (the grappling hook's, the ball and
+/// chain's), one after another from the end that holds it to the far end,
+/// each by the end it goes into ([`Gate::id`]: an end's place among the
+/// warps changes as others come and go); up to [`MOST`] of them. Seen from
+/// the holding end through all of them, the far end is where it seems to be
+/// (its image), and there the rope's a straight line, or one with bends, as
+/// any is: [`Via::unfold`].
+///
+/// A rope keeps to the warps it goes through, as a real one would: it goes
+/// through another only when one of its ends does ([`Via::near`],
+/// [`Via::far`]), and it can't leave one but by an end coming back through:
+/// swung so that the straight way no longer goes through the end's
+/// rectangle, it's caught on the end's rim ([`Unfolded::through`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Via {
+    ends: [u64; MOST],
+    len: u8,
+}
+
+impl Via {
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn ids(&self) -> &[u64] {
+        &self.ends[..self.len as usize]
+    }
+
+    /// The holding end gone into the end `into`, out of `out`: if that's the
+    /// first the rope goes through and it went straight there (`next`:
+    /// nothing of the rope's between, no bend), the rope's through it no
+    /// more; else the rope now goes back through `out` first. Whether there
+    /// was room for that.
+    pub fn near(&mut self, into: u64, out: u64, next: bool) -> bool {
+        let n = self.len as usize;
+        if next && self.ids().first() == Some(&into) {
+            self.ends.copy_within(1..n, 0);
+            self.len -= 1;
+            return true;
+        }
+        if n == MOST {
+            return false;
+        }
+        self.ends.copy_within(0..n, 1);
+        (self.ends[0], self.len) = (out, self.len + 1);
+        true
+    }
+
+    /// The far end gone into the end `into`, out of `out`: if it went back
+    /// through the last the rope goes through (`out` is that one) straight
+    /// from there (`next`), the rope's through it no more; else it now goes
+    /// through `into` last. Whether there was room for that.
+    pub fn far(&mut self, into: u64, out: u64, next: bool) -> bool {
+        let n = self.len as usize;
+        if next && self.ids().last() == Some(&out) {
+            self.len -= 1;
+            return true;
+        }
+        if n == MOST {
+            return false;
+        }
+        (self.ends[n], self.len) = (into, self.len + 1);
+        true
+    }
+
+    /// The warps as they are now (they may move, and so are looked at
+    /// afresh each frame), the rope's way seen from the holding end. None if
+    /// any of them is gone, or closed (a pair made one way, against it).
+    pub fn unfold(&self, warps: &Warps) -> Option<Unfolded> {
+        let mut u = Unfolded::plain();
+        for (k, &id) in self.ids().iter().enumerate() {
+            let i = warps.find(id).filter(|&i| warps.open(i))?;
+            let (g, back) = (warps.gate(i)?, u.maps[k].inverse());
+            u.rims[k] = Gate::new(back.point(g.pos), (back.turn * g.rot).normalize(), g.half);
+            u.ends[k] = [*g, *warps.gate(g.twin)?];
+            u.maps[k + 1] = u.maps[k].then(warps.map(i));
+            u.len = k + 1;
+        }
+        Some(u)
+    }
+}
+
+/// A rope's warps ([`Via`]) as they are now: how the space beyond each in
+/// turn is seen from the holding end's (where the rope is unfolded), and
+/// each warp's end gone into as it's seen from there.
+#[derive(Clone, Copy, Debug)]
+pub struct Unfolded {
+    maps: [Map; MOST + 1],
+    rims: [Gate; MOST],
+    /// Each end gone into and the end come out of, really.
+    ends: [[Gate; 2]; MOST],
+    len: usize,
+}
+
+impl Unfolded {
+    /// Through none: all in the one space.
+    pub fn plain() -> Unfolded {
+        let none = Gate::new(Vec3::ZERO, Quat::IDENTITY, Vec2::ZERO);
+        Unfolded { maps: [Map::SAME; MOST + 1], rims: [none; MOST], ends: [[none; 2]; MOST], len: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// From the holding end's space to the space beyond `k` of the warps
+    /// (none: its own).
+    pub fn map(&self, k: usize) -> Map {
+        self.maps[k]
+    }
+
+    /// From the holding end's space to the far end's.
+    pub fn far(&self) -> Map {
+        self.maps[self.len]
+    }
+
+    /// Where `p`, really beyond `k` of the warps, is seen from the holding
+    /// end.
+    pub fn image(&self, k: usize, p: Vec3) -> Vec3 {
+        if k == 0 { p } else { self.maps[k].inverse().point(p) }
+    }
+
+    /// The end the rope goes into `j`th (from nought), and the end it comes
+    /// out of, really.
+    pub fn ends(&self, j: usize) -> &[Gate; 2] {
+        &self.ends[j]
+    }
+
+    /// The way the rope goes through each in turn, along `points` (as seen
+    /// from the holding end, each with how many of the warps along it really
+    /// is: from nought for the holding end to all of them for the far end,
+    /// never fewer than the one before): where it goes through each, and
+    /// whether it's caught on its rim there. Where the straight way between
+    /// what's either side of one crosses it inside its rectangle, it goes
+    /// straight through; else (crossing its plane outside it, or not at all)
+    /// it goes round its edge, the shortest way round. (Several in a row with
+    /// nothing between, each is put right against the next a few times
+    /// over.)
+    pub fn through(&self, points: &[(Vec3, usize)]) -> [(Vec3, bool); MOST] {
+        let mut out = [(Vec3::ZERO, false); MOST];
+        let n = self.len;
+        if n == 0 || points.is_empty() {
+            return out;
+        }
+        // What's on either side of each: a point, or (none) the warp before
+        // or after it.
+        let before = |j: usize| points.iter().rev().find(|(_, s)| *s <= j);
+        let after = |j: usize| points.iter().find(|(_, s)| *s > j);
+        let left: [Option<Vec3>; MOST] = std::array::from_fn(|j| before(j).filter(|(_, s)| *s == j).map(|p| p.0));
+        let right: [Option<Vec3>; MOST] = std::array::from_fn(|j| after(j).filter(|(_, s)| *s == j + 1).map(|p| p.0));
+        for j in 0..n {
+            let a = before(j).map_or(points[0].0, |p| p.0);
+            let b = after(j).map_or(a, |p| p.0);
+            out[j] = (crossing(&self.rims[j], a, b), false);
+        }
+        let alone = (0..n).all(|j| left[j].is_some() && right[j].is_some());
+        for _ in 0..if alone { 1 } else { 8 } {
+            for j in 0..n {
+                let a = left[j].or_else(|| j.checked_sub(1).map(|i| out[i].0)).unwrap_or(points[0].0);
+                let b = right[j].or_else(|| (j + 1 < n).then(|| out[j + 1].0)).unwrap_or(a);
+                out[j] = through_rim(&self.rims[j], a, b);
+            }
+        }
+        out
+    }
+}
+
+/// Where the straight way from `a` to `b` crosses the plane of end `g`, kept
+/// to its rectangle (where it's nearest it, if it doesn't cross).
+fn crossing(g: &Gate, a: Vec3, b: Vec3) -> Vec3 {
+    let (da, db) = (g.front(a), g.front(b));
+    let x = if da != db && da * db <= 0.0 { a.lerp(b, da / (da - db)) } else { a.lerp(b, 0.5) };
+    let l = g.local(x);
+    g.out(Vec3::new(l.x.clamp(-g.half.x, g.half.x), l.y.clamp(-g.half.y, g.half.y), 0.0))
+}
+
+/// Where a rope from `a` to `b` through end `g` goes through it: straight
+/// through, where the way between them crosses it inside its rectangle; else
+/// round its edge, where the way round is shortest (true: caught on the rim).
+fn through_rim(g: &Gate, a: Vec3, b: Vec3) -> (Vec3, bool) {
+    let (da, db) = (g.front(a), g.front(b));
+    if da != db && da * db <= 0.0 {
+        let x = a.lerp(b, da / (da - db));
+        let l = g.local(x);
+        if l.x.abs() <= g.half.x && l.y.abs() <= g.half.y {
+            return (x, false);
+        }
+    }
+    let c = g.corners();
+    let round = (0..4).map(|k| nearest_round(c[k], c[(k + 1) % 4], a, b));
+    let best = round.min_by(|x, y| (a.distance(*x) + x.distance(b)).total_cmp(&(a.distance(*y) + y.distance(b))));
+    (best.unwrap_or(g.pos), true)
+}
+
+/// Where on the edge from `p` to `q` the way from `a` round it to `b` is
+/// shortest.
+fn nearest_round(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let (e, long) = ((q - p).normalize_or_zero(), p.distance(q));
+    let foot = |x: Vec3| {
+        let s = (x - p).dot(e);
+        (s, (x - p - e * s).length())
+    };
+    let ((sa, da), (sb, db)) = (foot(a), foot(b));
+    // (Turned about the edge into one plane, the two ends' straight way
+    // crosses it there.)
+    let s = if da + db > 1e-6 { sa + (sb - sa) * da / (da + db) } else { (sa + sb) * 0.5 };
+    p + e * s.clamp(0.0, long)
+}
+
+/// Which open end something went into that went through the warps by `map`
+/// (as a body's [`Player::warped`] has it), if it went through only the one:
+/// the one whose way through is that, as nearly as the ends' own moves since
+/// leave it.
+pub fn went_into(warps: &Warps, map: Map) -> Option<u32> {
+    (0..warps.gates().len() as u32)
+        .filter(|&i| warps.open(i))
+        .find(|&i| {
+            let m = warps.map(i);
+            m.turn.dot(map.turn).abs() > 1.0 - 1e-5 && m.shift.distance(map.shift) < 0.05
+        })
 }
 
 /// The free camera: where it is, which way it looks (`yaw` and `pitch` in
@@ -2266,11 +2553,8 @@ fn went_through(p: &mut Player, pass: &Passage, to: Vec3) -> Map {
         p.sling_end = Some(SlingEnd { sling, arrived: false });
         p.coast = true;
     }
-    // The rope held on through the warp, for the rest of this step: its far
-    // end seen where it is from the other end (the ropes' own part is what
-    // keeps a rope whole through warps).
     if let Some(rope) = &mut p.rope {
-        (rope.anchor, rope.going) = (map.point(rope.anchor), map.dir(rope.going));
+        rope.through(pass);
     }
     if let Some(blow) = &mut p.blow {
         blow.push = match blow.push {

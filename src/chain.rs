@@ -41,9 +41,20 @@
 //! wall, round its end and down that), or off it. Taut, it holds where it
 //! is.
 //!
+//! Fired into a warp, the ball flies on out of its other end, the chain
+//! going through after it: each end's held to the other as it's seen
+//! through the warp, the chain as long as its pieces either side, wrapped
+//! round what's on either side and slid along it piece by piece, each where
+//! it really is ([`threaded`]), and caught on the warp's rim if it's swung
+//! past the edge of the opening. Winding draws the player through after
+//! the ball, or the ball back through to the player. Either end going back
+//! through it, the chain's through it no more; through another, it goes
+//! through that too ([`crate::player::Via`]).
+//!
 //! Putting the cannon away, getting into a vehicle, going limp, dying or
 //! flying through walls brings the ball back into the cannon at once; so
-//! does losing it off the bottom of the world.
+//! does losing it off the bottom of the world, or a warp the chain goes
+//! through closed against it or taken away (or carried off with it).
 //!
 //! The chain's drawn as links from the cannon's mouth round its bends to
 //! the ball (and round what's in the way of the mouth, off to the side of
@@ -60,9 +71,10 @@ use crate::combat::{Arsenal, Combat, Weapon, WeaponSet};
 use crate::enemies::Creature;
 use crate::models::{Shape, srgb};
 use crate::physics::{self, Stuff};
-use crate::player::{AIM_HOLD, HALF, MoveMode, Player, RADIUS, Rope, TAKE_UP};
+use crate::player::{AIM_HOLD, Crossed, HALF, MoveMode, Player, RADIUS, Rope, TAKE_UP, Unfolded, Via};
 use crate::possess::Possession;
-use crate::props::{Prop, PropAssets, Props};
+use crate::procedural::warp::{CLEAR, Gate, MOST, Passage};
+use crate::props::{Prop, PropAssets, Props, Went};
 use crate::sfx::{Sfx, Sound};
 use crate::{GameState, PlayerSettings};
 
@@ -210,6 +222,20 @@ pub struct Chain {
     beyond: f32,
     /// The bends left where they were when it last slid ([`slide`]).
     still: Vec<Still>,
+    /// The warps it goes through, from the player's end ([`Via`]); how many
+    /// of them along the chain each of `bends` is (each bend kept where it
+    /// really is); where it went through each when last looked at, on the
+    /// near side and the far (each where it really is: the ends of the
+    /// pieces of it either side); and the bends left where they were in
+    /// each piece beyond the first. Through none, these are left alone.
+    pub via: Via,
+    pub sheets: Vec<usize>,
+    pub rims: Vec<(Vec3, Vec3)>,
+    still_on: Vec<Vec<Still>>,
+    /// Caught on the rim of the first warp straight from the player's end:
+    /// where winding draws the player instead, through it (see
+    /// [`threaded`]).
+    way_in: Option<Vec3>,
     /// Being wound in just now; pulling just now.
     pub winding: bool,
     pub taut: bool,
@@ -241,7 +267,8 @@ impl Chain {
             _ => "",
         };
         let bends = if self.bends.is_empty() { String::new() } else { format!(" bent {}", self.bends.len()) };
-        format!("{:.2} m out{how}{bends} ball {:.2}", self.out, self.at)
+        let via = if self.via.is_empty() { String::new() } else { format!(" through {}", self.via.len()) };
+        format!("{:.2} m out{how}{bends}{via} ball {:.2}", self.out, self.at)
     }
 }
 
@@ -393,9 +420,25 @@ pub fn wield(
             return;
         };
         let vel = aim * LAUNCH + player.vel;
+        // (Out of a mouth that's through a warp the body's at: out of its
+        // far end, the chain through it.)
+        let (mut via, mut rims) = (Via::default(), Vec::new());
+        let (at, vel) = match world.warps.pass(player.pos, at) {
+            Some(p) => {
+                via.far(p.entrance().id, p.exit().id, true);
+                rims.push((p.at, p.landed(p.at)));
+                (p.landed(at), p.vel(vel))
+            }
+            None => (at, vel),
+        };
         let ball = crate::props::launch(&mut commands, &assets, meshes, &mut props, physics::Shape::Ball(r), Stuff::Steel, (at, Quat::IDENTITY), vel);
         let out = player.pos.distance(at);
-        *chain = Chain { ball: Some(ball), radius: r, at, vel, out, deaths: chain.deaths, ends: (player.pos, at), ..default() };
+        *chain = Chain { ball: Some(ball), radius: r, at, vel, out, deaths: chain.deaths, ends: (player.pos, at), via, rims, ..default() };
+        // (With warps about, the rope's there from now on, to hear of the
+        // body's going through one before the ball's first pulled.)
+        if !world.warps.is_empty() {
+            player.rope = Some(Rope::new(at, f32::INFINITY, 0.0, RADIUS));
+        }
         (combat.since_shot, combat.armed) = (0.0, false);
         player.aim_hold = AIM_HOLD;
         sfx.cue(Sound::GrenadeFire, None, 1.0, 0.6);
@@ -417,12 +460,34 @@ pub fn wield(
     let Some(k) = props.index(ball).filter(|_| dt > 0.0) else { return };
     let Some(b) = world.boxes().get(k as usize).copied() else { return };
     (chain.at, chain.vel) = (b.pos, b.vel);
+    // Through warps: the chain kept through those either end went through
+    // since last time, and the ball as it's seen from the player's end,
+    // through them all (where the chain's straight, or bent, as it's seen
+    // from there; what's done to the ball turned back to where it is). The
+    // ball comes back if that can't be kept up, or a warp it goes through is
+    // gone, or closed.
+    let crossed = player.rope.as_mut().map(Rope::crossings).unwrap_or_default();
+    let went = props.warped.iter().find(|(w, _)| *w == Went::Prop(ball)).map(|(_, p)| *p);
+    if (!crossed.is_empty() || went.is_some()) && !follow(&mut chain, crossed, went, player.pos) {
+        back(&mut chain, &mut player, &mut commands, true);
+        return;
+    }
+    let unfolded = if chain.via.is_empty() { None } else { chain.via.unfold(&world.warps) };
+    if !chain.via.is_empty() && unfolded.is_none() {
+        back(&mut chain, &mut player, &mut commands, true);
+        return;
+    }
+    let (ball_at, ball_vel) = match &unfolded {
+        Some(u) => (u.image(u.len(), b.pos), u.far().inverse().dir(b.vel)),
+        None => (b.pos, b.vel),
+    };
+    let to_ball = |v: Vec3| unfolded.as_ref().map_or(v, |u| u.far().dir(v));
     let winding = game.aiming() && mouse.pressed(MouseButton::Right);
     // Each end's share of the pull: as heavy as the other is against them
     // both; winding, as the settings say which end it draws in.
     let mass = b.mass.max(0.1);
     let (mine, its) = if winding { settings.chain_retract.shares(mass) } else { by_weight(mass) };
-    let (p, d) = (player.pos, player.pos.distance(b.pos));
+    let (p, d) = (player.pos, player.pos.distance(ball_at));
     let reach = HALF + RADIUS + chain.radius + CATCH;
     // Wound in with it in reach: caught.
     if winding && d <= reach {
@@ -434,19 +499,31 @@ pub fn wield(
     // The chain's way: round the corners of the world it's come round since,
     // and off those it's slipped off; slack, slid along them. Each end's
     // nearest bend (or the other end), which way that is from it and how
-    // far; how long the way is.
-    let was = std::mem::replace(&mut chain.ends, (p, b.pos));
-    wrap(&mut world, &mut chain.bends, was, (p, b.pos));
-    let slack = chain.out - way_round(&[&[p][..], &chain.bends, &[b.pos]].concat());
-    let Chain { bends, still, .. } = &mut *chain;
-    slide(&mut world, bends, (p, b.pos), slack, dt, still);
-    let bent = !chain.bends.is_empty();
-    let first = chain.bends.first().copied().unwrap_or(b.pos);
-    let last = chain.bends.last().copied().unwrap_or(p);
-    let (near, far) = (p.distance(first), b.pos.distance(last));
-    let (to_first, to_last) = ((first - p) / near.max(1e-3), (last - b.pos) / far.max(1e-3));
-    let between = way_round(&chain.bends);
+    // far; how long the way is. (Through warps, piece by piece where each
+    // really is, then as it's seen from the player's end, where it's caught
+    // on the rim of one among its bends.)
+    let threaded = unfolded.map(|u| threaded(&mut world, &mut chain, &u, p, b.pos, dt));
+    if threaded.is_none() {
+        let was = std::mem::replace(&mut chain.ends, (p, b.pos));
+        wrap(&mut world, &mut chain.bends, was, (p, b.pos));
+        let slack = chain.out - way_round(&[&[p][..], &chain.bends, &[b.pos]].concat());
+        let Chain { bends, still, .. } = &mut *chain;
+        slide(&mut world, bends, (p, b.pos), slack, dt, still);
+    }
+    let bends = threaded.as_deref().unwrap_or(&chain.bends);
+    let bent = !bends.is_empty();
+    let first = bends.first().copied().unwrap_or(ball_at);
+    let last = bends.last().copied().unwrap_or(p);
+    let (near, far) = (p.distance(first), ball_at.distance(last));
+    let (to_first, to_last) = ((first - p) / near.max(1e-3), (last - ball_at) / far.max(1e-3));
+    let between = way_round(bends);
     let way = if bent { near + between + far } else { d };
+    // (Dragged out much further than it's long, by a warp it goes through
+    // carried off with it: it comes back.)
+    if threaded.is_some() && way > settings.chain_length.max(chain.out) + SNAP {
+        back(&mut chain, &mut player, &mut commands, true);
+        return;
+    }
     // What's out: paid out as far as it reaches, up to the chain's length,
     // until it's been wound; then as much as the player's step reeled it in
     // to.
@@ -474,16 +551,16 @@ pub fn wield(
     let held = if chain.wound { out } else { full };
     let (rest_mine, rest_its) = if bent { (between + far, near + between) } else { (0.0, 0.0) };
     let (going_mine, going_its) = if bent {
-        (to_first * -b.vel.dot(to_last), to_last * -player.vel.dot(to_first))
+        (to_first * -ball_vel.dot(to_last), to_last * -player.vel.dot(to_first))
     } else {
-        (b.vel, player.vel)
+        (ball_vel, player.vel)
     };
     // The ball's share of the pull, for the simulation's next step (the
     // player's step takes the player's).
     let mut back_along = Rope { going: going_its, ..Rope::new(last, held - rest_its, 0.0, shortest) };
-    if let Some((dir, more)) = back_along.wanted(b.pos, b.vel, dt) {
+    if let Some((dir, more)) = back_along.wanted(ball_at, ball_vel, dt) {
         if its > 0.0 && more > 0.0 {
-            props.kick(k, b.pos, dir * (more * its * mass));
+            props.kick(k, b.pos, to_ball(dir * (more * its * mass)));
         }
         // (Brought up short: a clank.)
         if !chain.taut && more > 6.0 {
@@ -496,10 +573,15 @@ pub fn wield(
     // that and a little more, unless it's rising already; and drawn to as
     // far above it as the body's tall, so it's not pulled back down
     // against what's in the way as it rises, but up over its edge).
-    let closing = player.vel.dot(to_first) + b.vel.dot(to_last);
+    let closing = player.vel.dot(to_first) + ball_vel.dot(to_last);
     let held_back = winding && closing < 0.3 * reel;
     chain.held_back = if held_back { chain.held_back + dt } else { 0.0 };
     let mut toward = first;
+    // (Caught on the rim of a warp, the player's drawn on through it, not
+    // up against its edge.)
+    if let Some(inside) = chain.way_in.filter(|_| winding && mine > 0.0 && threaded.is_some()) {
+        toward = inside;
+    }
     if chain.held_back > CLIMB.0 && mine > 0.0 && player.mode == MoveMode::Walk {
         let up = player.up();
         let high = (first - (player.pos - up * (player.half() + RADIUS))).dot(up);
@@ -544,6 +626,172 @@ fn back(chain: &mut Chain, player: &mut Player, commands: &mut Commands, there: 
     (chain.out, chain.taut, chain.winding, chain.wound, chain.beyond) = (0.0, false, false, false, 0.0);
     chain.bends.clear();
     chain.still.clear();
+    chain.via = Via::default();
+    chain.sheets.clear();
+    chain.rims.clear();
+    chain.still_on.clear();
+    chain.way_in = None;
+}
+
+/// Going through warps, the ball comes back if the chain's way round is
+/// ever so much longer (m) than it's long: a warp it goes through has been
+/// carried off with it.
+const SNAP: f32 = 3.0;
+
+/// The chain kept through the warps its two ends went through since last
+/// time ([`Via`]): the player's (as its rope heard: [`Rope::through`],
+/// `crossed`), from `at` now; and the ball's (as the simulation took it
+/// through). An end that went back through the warp its piece of the chain
+/// goes into straight from it (no bend between) leaves the chain through
+/// that no more, and what was beyond is on its side now; through any other,
+/// the chain goes back through that one first (the player's end) or on
+/// through it (the ball's). False if it can't be kept up: through more of
+/// them than are followed.
+fn follow(chain: &mut Chain, crossed: Crossed, ball: Option<Passage>, at: Vec3) -> bool {
+    if crossed.lost() {
+        return false;
+    }
+    if chain.via.is_empty() {
+        (chain.sheets, chain.rims) = (vec![0; chain.bends.len()], Vec::new());
+    }
+    chain.still.clear();
+    chain.still_on.clear();
+    for (into, out) in crossed.iter() {
+        let n = chain.via.len();
+        if !chain.via.near(into, out, !chain.sheets.contains(&0)) {
+            return false;
+        }
+        if chain.via.len() < n {
+            chain.sheets.iter_mut().for_each(|s| *s -= 1);
+            chain.ends.0 = if chain.rims.is_empty() { at } else { chain.rims.remove(0).1 };
+        } else {
+            chain.sheets.iter_mut().for_each(|s| *s += 1);
+            chain.rims.insert(0, (at, chain.ends.0));
+            chain.ends.0 = at;
+        }
+    }
+    if let Some(p) = ball {
+        let n = chain.via.len();
+        if !chain.via.far(p.entrance().id, p.exit().id, !chain.sheets.contains(&n)) {
+            return false;
+        }
+        if chain.via.len() < n {
+            chain.ends.1 = chain.rims.pop().map_or(chain.ends.1, |(near, _)| near);
+        } else {
+            let landed = p.landed(chain.ends.1);
+            chain.rims.push((chain.ends.1, landed));
+            chain.ends.1 = landed;
+        }
+    }
+    true
+}
+
+/// The chain through the warps it goes through (as they are now, `u`), its
+/// ends the player's at `p` and the ball's at `ball` (where that really
+/// is), for `dt` s: wrapped round the corners of the world it's come round
+/// ([`wrap`]) and slid along them ([`slide`]) piece by piece, each piece
+/// (from the player's end, or from where it comes out of a warp, to where
+/// it goes into the next, or to the ball) where it really is, so that every
+/// ray cast for it is cast where it really is. Where it goes through each
+/// warp is where the way between what's either side of that crosses it, or
+/// round its rim ([`Unfolded::through`]): those are the ends of the pieces.
+/// The bends and where it's caught on rims, as the player's end sees them,
+/// from its end to the ball's.
+fn threaded(world: &mut CollisionWorld, chain: &mut Chain, u: &Unfolded, p: Vec3, ball: Vec3, dt: f32) -> Vec<Vec3> {
+    let n = u.len();
+    let mut pieces: Vec<Vec<Vec3>> = vec![Vec::new(); n + 1];
+    for (b, &s) in chain.bends.iter().zip(&chain.sheets) {
+        pieces[s.min(n)].push(*b);
+    }
+    let x = crossings(u, &pieces, p, ball);
+    let now = pieces_ends(u, &pieces, &x, p, ball);
+    for s in 0..=n {
+        let start = if s == 0 { chain.ends.0 } else { chain.rims.get(s - 1).map_or(now[s].0, |r| r.1) };
+        let end = if s == n { chain.ends.1 } else { chain.rims.get(s).map_or(now[s].1, |r| r.0) };
+        wrap(world, &mut pieces[s], (start, end), now[s]);
+    }
+    // (As slack as the whole of it is, as the player's end sees it.)
+    let x = crossings(u, &pieces, p, ball);
+    let slack = chain.out - way_round(&[&[p][..], &seen(u, &pieces, &x), &[u.image(n, ball)]].concat());
+    let now = pieces_ends(u, &pieces, &x, p, ball);
+    chain.still_on.resize(n, Vec::new());
+    for (s, piece) in pieces.iter_mut().enumerate() {
+        let still = if s == 0 { &mut chain.still } else { &mut chain.still_on[s - 1] };
+        slide(world, piece, now[s], slack, dt, still);
+    }
+    let x = crossings(u, &pieces, p, ball);
+    let now = pieces_ends(u, &pieces, &x, p, ball);
+    chain.rims = (0..n).map(|j| (now[j].1, now[j + 1].0)).collect();
+    chain.ends = (p, ball);
+    chain.sheets = pieces.iter().enumerate().flat_map(|(s, piece)| std::iter::repeat_n(s, piece.len())).collect();
+    let way = seen(u, &pieces, &x);
+    // (Caught on the rim of the first, straight from the player's end: the
+    // way into it, a body's width inside its edge and on through it the way
+    // the chain goes on.)
+    chain.way_in = (pieces[0].is_empty() && x[0].1).then(|| {
+        let g = &u.ends(0)[0];
+        let (l, h) = (g.local(x[0].0), (g.half - Vec2::splat(RADIUS + 0.15)).max(Vec2::ZERO));
+        let next = way.get(1).copied().unwrap_or_else(|| u.image(n, ball));
+        g.out(Vec3::new(l.x.clamp(-h.x, h.x), l.y.clamp(-h.y, h.y), 0.0)) + (next - x[0].0).normalize_or_zero()
+    });
+    chain.bends = pieces.concat();
+    way
+}
+
+/// Where the chain whose bends beyond each warp are `pieces` (where they
+/// really are), from the player's end at `p` to the ball at `ball`, goes
+/// through each warp ([`Unfolded::through`]).
+fn crossings(u: &Unfolded, pieces: &[Vec<Vec3>], p: Vec3, ball: Vec3) -> [(Vec3, bool); MOST] {
+    let mut points = vec![(p, 0)];
+    for (s, piece) in pieces.iter().enumerate() {
+        points.extend(piece.iter().map(|b| (u.image(s, *b), s)));
+    }
+    points.push((u.image(u.len(), ball), u.len()));
+    u.through(&points)
+}
+
+/// The bends of the chain (`pieces`, where they really are) as the player's
+/// end sees them, and where it's caught on a rim going through a warp (`x`),
+/// in order.
+fn seen(u: &Unfolded, pieces: &[Vec<Vec3>], x: &[(Vec3, bool); MOST]) -> Vec<Vec3> {
+    let mut way = Vec::new();
+    for (s, piece) in pieces.iter().enumerate() {
+        way.extend(piece.iter().map(|b| u.image(s, *b)));
+        if let Some((at, true)) = x.get(s).filter(|_| s < u.len()) {
+            way.push(*at);
+        }
+    }
+    way
+}
+
+/// Where each piece of the chain begins and ends, where it really is: the
+/// player's end at `p`, or just out of the far end of the warp before it,
+/// on the side the piece goes on from there; and the near end of the next,
+/// or the ball at `ball`. (Each kept a hair inside the end's edges, so that
+/// a ray to it from the piece never meets what the end's flat on.)
+fn pieces_ends(u: &Unfolded, pieces: &[Vec<Vec3>], x: &[(Vec3, bool); MOST], p: Vec3, ball: Vec3) -> Vec<(Vec3, Vec3)> {
+    let n = u.len();
+    (0..=n)
+        .map(|s| {
+            let end = if s == n { ball } else { inside(&u.ends(s)[0], u.map(s).point(x[s].0)) };
+            if s == 0 {
+                return (p, end);
+            }
+            let out = &u.ends(s - 1)[1];
+            let next = pieces[s].first().copied().unwrap_or(end);
+            let mut start = inside(out, u.map(s).point(x[s - 1].0));
+            let side = if out.front(next) < 0.0 { -1.0 } else { 1.0 };
+            start += out.normal() * (side * CLEAR * 2.0);
+            (start, end)
+        })
+        .collect()
+}
+
+/// `at` on end `g`'s plane, a millimetre inside its edges.
+fn inside(g: &Gate, at: Vec3) -> Vec3 {
+    let l = g.local(at);
+    let h = (g.half - Vec2::splat(1e-3)).max(Vec2::ZERO);
+    g.out(Vec3::new(l.x.clamp(-h.x, h.x), l.y.clamp(-h.y, h.y), 0.0))
 }
 
 /// The chain's `bends` kept up as its two ends (the player's, the ball's)
@@ -1055,41 +1303,76 @@ fn draw(
 ) {
     let Some(mut links) = links else { return };
     let tiny = Vec3::splat(1e-4);
-    let wanted = if chain.out() && chain.radius > 0.0 {
+    let unfolded = if chain.via.is_empty() { None } else { chain.via.unfold(&world.warps) };
+    let wanted = if chain.out() && chain.radius > 0.0 && (chain.via.is_empty() || unfolded.is_some()) {
         // From the cannon's mouth (as it's held at the crosshair) round its
         // bends to the near side of the ball; what's slack shared out along
-        // the way, hanging.
+        // the way, hanging. (Through warps, each piece where it really is:
+        // to where it goes into the first, from where it comes out of that
+        // to the next, and so on.)
         let (eye, dir) = player.sight();
         let target = eye + dir * world.ray(eye, eye + dir * 80.0).map_or(80.0, |h| h.t * 80.0);
         let from = crate::combat::muzzle(&player, Weapon::Chain, game.models, player.fov(settings.fov), target);
-        let last = chain.bends.last().copied().unwrap_or(from);
+        let mut corners = match &unfolded {
+            None => vec![[&[from][..], &chain.bends].concat()],
+            Some(u) => {
+                let n = u.len();
+                let mut pieces: Vec<Vec<Vec3>> = vec![Vec::new(); n + 1];
+                for (b, &s) in chain.bends.iter().zip(&chain.sheets) {
+                    pieces[s.min(n)].push(*b);
+                }
+                let x = crossings(u, &pieces, from, chain.at);
+                let ends = pieces_ends(u, &pieces, &x, from, chain.at);
+                let last = [&[ends[n].0][..], &pieces[n]].concat();
+                pieces.iter().zip(ends).take(n).map(|(piece, (a, b))| [&[a][..], piece, &[b]].concat()).chain([last]).collect()
+            }
+        };
+        let last = corners[corners.len() - 1].last().copied().unwrap_or(from);
         let to = chain.at + (last - chain.at).normalize_or(Vec3::Y) * chain.radius;
+        if let Some(c) = corners.last_mut() {
+            c.push(to);
+        }
         let size = (chain.radius * LINK.0).clamp(LINK.1, LINK.2);
         // (It goes round what's in the way of the body's middle; from the
         // mouth, off to the side of that, round what's in the way of that
         // too, if anything: a post, close by.)
-        let first = chain.bends.first().copied().unwrap_or(to);
-        let mouth = world.raycast_static(from, first).and_then(|_| corner(&mut world, first, player.pos, from));
-        let corners: Vec<Vec3> = [from].into_iter().chain(mouth).chain(chain.bends.iter().copied()).chain([to]).collect();
-        let way = way_round(&corners);
-        let reached = way_round(&[&[player.pos][..], &chain.bends, &[chain.at]].concat());
+        let first = corners[0][1];
+        if let Some(mouth) = world.raycast_static(from, first).and_then(|_| corner(&mut world, first, player.pos, from)) {
+            corners[0].insert(1, mouth);
+        }
+        let way: f32 = corners.iter().map(|c| way_round(c)).sum();
+        let reached = match &unfolded {
+            None => way_round(&[&[player.pos][..], &chain.bends, &[chain.at]].concat()),
+            Some(u) => {
+                let mut pieces: Vec<Vec<Vec3>> = vec![Vec::new(); u.len() + 1];
+                for (b, &s) in chain.bends.iter().zip(&chain.sheets) {
+                    pieces[s.min(u.len())].push(*b);
+                }
+                let x = crossings(u, &pieces, player.pos, chain.at);
+                way_round(&[&[player.pos][..], &seen(u, &pieces, &x), &[u.image(u.len(), chain.at)]].concat())
+            }
+        };
         let slack = (chain.out - reached).max(0.0);
-        let mut points = vec![from];
-        for w in corners.windows(2) {
-            let share = if way > 1e-3 { w[0].distance(w[1]) / way } else { 0.0 };
-            points.extend_from_slice(&hang(&mut world, w[0], w[1], slack * share, size * 0.3)[1..]);
-        }
-        let mut lengths = vec![0.0; points.len()];
-        for k in 1..points.len() {
-            lengths[k] = lengths[k - 1] + points[k].distance(points[k - 1]);
-        }
-        // (No more than so many: as much bigger as it takes to reach.)
-        let size = size.max(lengths[points.len() - 1] / MOST_LINKS as f32 / PITCH);
         // (Near the eye in first person, smaller, as the cannon's drawn: the
-        // chain coming out of its mouth.)
+        // chain coming out of its mouth; only on the eye's side of any warp.)
         let first_person = !player.behind() && player.free.is_none();
-        let near = |at: Vec3| if first_person { 0.3 + 0.7 * ((at.distance(eye) - 0.2) / 1.3).clamp(0.0, 1.0) } else { 1.0 };
-        links_along(&points, &lengths, size, near)
+        let mut wanted = Vec::new();
+        for (piece, corners) in corners.iter().enumerate() {
+            let mut points = vec![corners[0]];
+            for w in corners.windows(2) {
+                let share = if way > 1e-3 { w[0].distance(w[1]) / way } else { 0.0 };
+                points.extend_from_slice(&hang(&mut world, w[0], w[1], slack * share, size * 0.3)[1..]);
+            }
+            let mut lengths = vec![0.0; points.len()];
+            for k in 1..points.len() {
+                lengths[k] = lengths[k - 1] + points[k].distance(points[k - 1]);
+            }
+            // (No more than so many: as much bigger as it takes to reach.)
+            let size = size.max(lengths[points.len() - 1] / MOST_LINKS as f32 / PITCH);
+            let near = |at: Vec3| if first_person && piece == 0 { 0.3 + 0.7 * ((at.distance(eye) - 0.2) / 1.3).clamp(0.0, 1.0) } else { 1.0 };
+            wanted.extend(links_along(&points, &lengths, size, near));
+        }
+        wanted
     } else {
         Vec::new()
     };
@@ -1762,6 +2045,264 @@ mod tests {
         play(&mut w, 1, MoveInput::default());
         assert!(!w.resource::<Chain>().out());
         assert!(w.resource::<Arsenal>().note.is_some());
+    }
+
+    use crate::procedural::warp::{Warps, facing};
+
+    /// An end of a warp at `at`, its front facing `front`, `half` its size
+    /// each way, called `id`.
+    fn end(at: Vec3, front: Vec3, half: Vec2, id: u64) -> Gate {
+        Gate { id, ..Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), half) }
+    }
+
+    /// A doorway 2 m wide 8 m ahead of the player, facing them (its bottom
+    /// a little under the floor), whose other end stands 30 m off to the
+    /// side facing +z: what goes in going +x comes out going +z.
+    fn doorway() -> Warps {
+        let half = Vec2::new(1.0, 1.2);
+        Warps::with_pairs(&[(end(Vec3::new(8.0, 1.0, 0.0), Vec3::NEG_X, half, 11), end(Vec3::new(-20.0, 1.0, 30.0), Vec3::Z, half, 12))])
+    }
+
+    /// [`yard`] with the [`doorway`], the ball small.
+    fn yard_with_a_doorway(settings: PlayerSettings) -> World {
+        let mut w = yard(PlayerSettings { chain_ball: 0.16, ..settings });
+        w.resource_mut::<CollisionWorld>().warps = doorway();
+        w
+    }
+
+    /// The chain's bends sorted by how many warps along each is.
+    fn pieces_of(chain: &Chain, n: usize) -> Vec<Vec<Vec3>> {
+        let mut pieces = vec![Vec::new(); n + 1];
+        for (k, b) in chain.bends.iter().enumerate() {
+            let s = if chain.via.is_empty() { 0 } else { chain.sheets[k] };
+            pieces[s].push(*b);
+        }
+        pieces
+    }
+
+    /// How long the chain is from the player's end round its bends to the
+    /// ball, as the player's end sees it, through the warps it goes through.
+    fn way_seen(w: &World) -> f32 {
+        let (chain, p, world) = (w.resource::<Chain>(), w.resource::<Player>().pos, w.resource::<CollisionWorld>());
+        let Some(u) = chain.via.unfold(&world.warps) else { return f32::INFINITY };
+        let pieces = pieces_of(chain, u.len());
+        let x = crossings(&u, &pieces, p, chain.at);
+        way_round(&[&[p][..], &seen(&u, &pieces, &x), &[u.image(u.len(), chain.at)]].concat())
+    }
+
+    #[test]
+    fn fired_through_a_warp_the_chain_goes_through_it_and_is_never_longer_than_whats_out() {
+        // Fired into the doorway: through it straight away, the chain with it;
+        // out of the other end, brought up short there, the way round through
+        // the doorway never longer than what's out (as the chain is pulled
+        // out a little, here as anywhere), never more out than its length.
+        let mut w = yard_with_a_doorway(PlayerSettings { chain_length: 14.0, ..default() });
+        fire(&mut w, 0.0);
+        let mut threaded = None;
+        for frame in 0..150 {
+            play(&mut w, 1, MoveInput::default());
+            let chain = w.resource::<Chain>();
+            assert!(chain.out(), "frame {frame}: the ball came back");
+            if !chain.via.is_empty() && threaded.is_none() {
+                threaded = Some(frame);
+            }
+            let long = way_seen(&w);
+            assert!(long < chain.out + 1.0 && chain.out <= 14.0 + 1e-3, "frame {frame}: {long} m round, {} m out", chain.out);
+        }
+        let chain = w.resource::<Chain>();
+        assert!(threaded.is_some_and(|f| f < 20) && chain.via.ids() == [11], "through {:?} from frame {threaded:?}", chain.via);
+        assert!(chain.at.z > 30.5 && (chain.at.x + 20.0).abs() < 2.0, "the ball's at {}", chain.at);
+        assert!(way_seen(&w) > 12.0, "only {} m round", way_seen(&w));
+    }
+
+    /// A frame of winding in: whether the ball's still out, how many warps
+    /// the chain goes through, where the player and the ball are.
+    type Wound = (bool, usize, Vec3, Vec3);
+
+    /// Fired through the doorway and left to lie, then wound in (as the
+    /// settings say): each frame, whether it's still out, how many warps it
+    /// goes through, where the player and the ball are; and across the frame
+    /// the player went through a warp (if it did), its speed and the rope's
+    /// pull just before (turned as the warp turns them) and just after.
+    fn wound_through(retract: Retract) -> (Vec<Wound>, Option<[Vec3; 4]>) {
+        let mut w = yard_with_a_doorway(PlayerSettings { chain_length: 14.0, chain_retract: retract, ..default() });
+        fire(&mut w, 0.0);
+        play(&mut w, 180, MoveInput::default());
+        assert!(w.resource::<Chain>().via.len() == 1, "not through the doorway: {}", w.resource::<Chain>().shown());
+        click(&mut w, MouseButton::Right, true);
+        let (mut frames, mut across, mut was) = (Vec::new(), None, (Vec3::ZERO, Vec3::ZERO));
+        for _ in 0..360 {
+            play(&mut w, 1, MoveInput::default());
+            let (chain, p) = (w.resource::<Chain>(), w.resource::<Player>());
+            let pull = p.rope.map_or(Vec3::ZERO, |r| r.pull);
+            if let Some(m) = p.warped {
+                across = Some([m.dir(was.0), p.vel, m.dir(was.1), pull]);
+            }
+            was = (p.vel, pull);
+            frames.push((chain.out(), chain.via.len(), p.pos, chain.at));
+            if !chain.out() {
+                break;
+            }
+        }
+        (frames, across)
+    }
+
+    #[test]
+    fn wound_in_through_a_warp_the_player_is_drawn_through_to_the_ball() {
+        // Wound in, you to the ball: drawn to the doorway, through it (the
+        // chain no longer through it), out of the other end and on to the
+        // ball, and it's caught; going as fast, and pulled as hard, either
+        // side of the frame it went through.
+        let (frames, across) = wound_through(Retract::ToBall);
+        let last = frames.last().unwrap();
+        assert!(!last.0 && last.2.z > 29.0, "not caught: the player's at {}, the ball at {}", last.2, last.3);
+        let unthreaded = frames.iter().position(|f| f.1 == 0).expect("still through the doorway when caught");
+        assert!(frames[unthreaded].0 && frames[..unthreaded].iter().all(|f| f.1 == 1));
+        let [vel_was, vel, pull_was, pull] = across.expect("never went through");        assert!(vel.distance(vel_was) < 0.15 * vel_was.length().max(1.0) && vel_was.length() > 3.0, "going {vel_was}, then {vel}");
+        assert!(pull.distance(pull_was) < 0.5 + 0.25 * pull_was.length(), "pulled {pull_was}, then {pull}");
+    }
+
+    #[test]
+    fn wound_in_through_a_warp_the_ball_is_hauled_back_through_to_the_player() {
+        // Wound in, the ball to you: hauled back to the other end, through
+        // it, out of the doorway (the chain no longer through it) and on to
+        // the player, who stays where they are, and it's caught.
+        let (frames, _) = wound_through(Retract::ToYou);
+        let last = frames.last().unwrap();
+        assert!(!last.0, "not caught: the player's at {}, the ball at {}", last.2, last.3);
+        assert!(last.2.x.abs() < 0.5 && last.2.z.abs() < 0.5, "the player went to {}", last.2);
+        let unthreaded = frames.iter().position(|f| f.1 == 0).expect("still through the doorway when caught");
+        assert!(frames[unthreaded].0 && frames[unthreaded].3.x < 8.0, "the ball's at {}", frames[unthreaded].3);
+    }
+
+    #[test]
+    fn walking_through_a_warp_the_chain_doesnt_go_through_threads_it_and_back_again_unthreads_it() {
+        // The ball lying a few metres off ahead; the player turns round and
+        // walks through a doorway behind them: the chain goes back through
+        // that, as long round as it was; walking back, plain again.
+        let mut w = yard(PlayerSettings { chain_length: 10.0, chain_ball: 0.16, ..default() });
+        let half = Vec2::new(1.0, 1.2);
+        w.resource_mut::<CollisionWorld>().warps =
+            Warps::with_pairs(&[(end(Vec3::new(-3.0, 1.0, 0.0), Vec3::X, half, 21), end(Vec3::new(0.0, 1.0, -8.0), Vec3::NEG_Z, half, 22))]);
+        fire(&mut w, -0.2);
+        play(&mut w, 120, MoveInput::default());
+        assert!(w.resource::<Chain>().via.is_empty() && w.resource::<Chain>().at.x > 2.0);
+        // (Facing -x, as yaw goes in the frame.)
+        w.resource_mut::<Player>().yaw = FRAC_PI_2;
+        let mut through = false;
+        for _ in 0..120 {
+            play(&mut w, 1, MoveInput { dir: Vec2::Y, ..default() });
+            through |= w.resource::<Chain>().via.ids() == [22];
+            if through {
+                break;
+            }
+        }
+        let p = w.resource::<Player>().pos;
+        assert!(through && p.z < -8.0, "the player's at {p}, the chain through {:?}", w.resource::<Chain>().via);
+        assert!(way_seen(&w) < w.resource::<Chain>().out + 1.0, "{} m round, {} m out", way_seen(&w), w.resource::<Chain>().out);
+        // Back through it: plain again.
+        {
+            let mut p = w.resource_mut::<Player>();
+            let (eye, rope) = (p.eye(), p.rope);
+            p.place(eye, Vec3::Z);
+            p.rope = rope;
+        }
+        for _ in 0..120 {
+            play(&mut w, 1, MoveInput { dir: Vec2::Y, ..default() });
+            if w.resource::<Chain>().via.is_empty() {
+                break;
+            }
+        }
+        let (chain, p) = (w.resource::<Chain>(), w.resource::<Player>().pos);
+        assert!(chain.out() && chain.via.is_empty() && p.x > -3.0 && p.x < 0.0, "the player's at {p}, the chain through {:?}", chain.via);
+    }
+
+    #[test]
+    fn closing_or_taking_away_a_warp_the_chain_goes_through_brings_the_ball_back() {
+        for close in [true, false] {
+            let mut w = yard_with_a_doorway(PlayerSettings { chain_length: 14.0, ..default() });
+            fire(&mut w, 0.0);
+            play(&mut w, 60, MoveInput::default());
+            assert!(w.resource::<Chain>().via.len() == 1);
+            w.resource_mut::<CollisionWorld>().warps = if close {
+                let g = doorway().gates().to_vec();
+                Warps::with_pairs(&[(Gate { open: false, ..g[0] }, g[1])])
+            } else {
+                Warps::default()
+            };
+            play(&mut w, 1, MoveInput::default());
+            assert!(!w.resource::<Chain>().out() && w.resource::<Player>().rope.is_none(), "closed {close}: still out");
+        }
+    }
+
+    /// A chain through the [`doorway`] in a world of `tris`, from the player
+    /// at `p` to the ball at `ball` (beyond the doorway's other end).
+    fn chain_through(tris: Vec<[Vec3; 3]>, p: Vec3, ball: Vec3) -> (CollisionWorld, Chain) {
+        let mut world = CollisionWorld::new(tris, 2.0);
+        world.warps = doorway();
+        let mut chain = Chain { out: 40.0, ends: (p, ball), ..default() };
+        chain.via.far(11, 12, true);
+        let u = chain.via.unfold(&world.warps).unwrap();
+        let x = crossings(&u, &[Vec::new(), Vec::new()], p, ball);
+        chain.rims = vec![(x[0].0, u.map(1).point(x[0].0))];
+        (world, chain)
+    }
+
+    /// Each piece of the chain, where it really is, clear of the world.
+    fn clear_pieces(world: &mut CollisionWorld, chain: &Chain) -> bool {
+        let u = chain.via.unfold(&world.warps).unwrap();
+        let pieces = pieces_of(chain, u.len());
+        let x = crossings(&u, &pieces, chain.ends.0, chain.ends.1);
+        let ends = pieces_ends(&u, &pieces, &x, chain.ends.0, chain.ends.1);
+        pieces.iter().zip(ends).all(|(piece, (a, b))| clear_through(world, &[&[a][..], piece, &[b]].concat()))
+    }
+
+    #[test]
+    fn swung_round_a_post_beyond_a_warp_the_chain_wraps_it_there_and_unwraps() {
+        // A post 0.4 m across 6 m out of the doorway's other end; the ball
+        // beyond it, swung across behind it from one side to the other: the
+        // chain comes round it there (a bend beyond the doorway), through
+        // nothing all the way; swung back, off it again.
+        let mut tris = floor();
+        tris.truncate(2);
+        tris.extend(block(Vec3::new(-20.2, 0.0, 35.8), Vec3::new(-19.8, 6.0, 36.2)));
+        let p = Vec3::new(0.0, 1.0, 0.0);
+        let round = |t: f32| Vec3::new(-21.5 + 3.0 * t, 1.0, 42.0);
+        let (mut world, mut chain) = chain_through(tris, p, round(0.0));
+        for k in 1..=60 {
+            let u = chain.via.unfold(&world.warps).unwrap();
+            threaded(&mut world, &mut chain, &u, p, round(k as f32 / 60.0), DT);
+            assert!(clear_pieces(&mut world, &chain), "step {k}: through the post, bent at {:?}", chain.bends);
+        }
+        let round_it = |b: &Vec3| b.xz().distance(Vec2::new(-20.0, 36.0)) < 0.4;
+        assert!(!chain.bends.is_empty() && chain.sheets.iter().all(|s| *s == 1) && chain.bends.iter().all(round_it), "bent at {:?} ({:?})", chain.bends, chain.sheets);
+        for k in (0..60).rev() {
+            let u = chain.via.unfold(&world.warps).unwrap();
+            threaded(&mut world, &mut chain, &u, p, round(k as f32 / 60.0), DT);
+            assert!(clear_pieces(&mut world, &chain), "back, step {k}: through the post, bent at {:?}", chain.bends);
+        }
+        assert!(chain.bends.is_empty(), "still bent at {:?}", chain.bends);
+    }
+
+    #[test]
+    fn swung_off_to_the_side_beyond_a_warp_the_chain_catches_on_its_rim() {
+        // The ball well off to the side beyond the doorway's other end: the
+        // straight way to it as the player sees it passes beside the doorway;
+        // the chain's caught on its edge, on the way round it as it's seen.
+        let p = Vec3::new(0.0, 1.0, 0.0);
+        let mut tris = floor();
+        tris.truncate(2);
+        let (mut world, mut chain) = chain_through(tris, p, Vec3::new(-20.0, 1.0, 34.0));
+        let mut way = Vec::new();
+        for k in 1..=30 {
+            let ball = Vec3::new(-20.0 - 8.0 * k as f32 / 30.0, 1.0, 34.0);
+            let u = chain.via.unfold(&world.warps).unwrap();
+            way = threaded(&mut world, &mut chain, &u, p, ball, DT);
+        }
+        let door = doorway().gates()[0];
+        assert!(way.len() == 1 && chain.bends.is_empty(), "{way:?}");
+        let l = door.local(way[0]);
+        assert!(l.z.abs() < 1e-3 && ((l.x.abs() - 1.0).abs() < 1e-3 || (l.y.abs() - 1.2).abs() < 1e-3), "caught at {l} of the doorway");
     }
 
     #[test]
