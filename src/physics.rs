@@ -50,13 +50,14 @@ use rapier3d::parry::shape::TriMeshFlags;
 use rapier3d::prelude::{
     ActiveHooks, Collider, ColliderBuilder, ColliderHandle, ContactModificationContext, FrictionModel, GenericJoint,
     GenericJointBuilder, Group, ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis,
-    MassProperties, PhysicsHooks, PhysicsWorld, Pose, QueryFilter, RigidBody, RigidBodyBuilder, RigidBodyHandle,
-    RigidBodyType, RopeJointBuilder, SpringCoefficients, SpringJointBuilder,
+    MassProperties, PairFilterContext, PhysicsHooks, PhysicsWorld, Pose, QueryFilter, RigidBody, RigidBodyBuilder,
+    RigidBodyHandle, RigidBodyType, RopeJointBuilder, SolverContact, SolverFlags, SpringCoefficients, SpringJointBuilder,
 };
 
 use crate::collision::{CollisionWorld, Obb, closest_segments, wedge_points};
 use crate::player::{GRAVITY, GROUND_Y, Touch};
 use crate::procedural::pull::Field;
+use crate::procedural::warp::{Gate, Map, Passage, Warps};
 pub use crate::structures::{Joint, Shape, Stuff};
 
 /// How hard characters push props (newtons), and how heavy they are when
@@ -84,6 +85,10 @@ const PROP: u128 = 1;
 /// What a warp's end's body is marked with, in the low bits of its
 /// [`RigidBody::user_data`], its entity's bits above them ([`warp_of`]).
 const WARP: u128 = 2;
+/// What a creature's stand-in is marked with ([`Physics::add_stand_in`]):
+/// what's joined to one is held where the creature has it, and never goes
+/// through a warp of itself.
+const STAND_IN: u128 = 3;
 /// Characters' capsules as the props see them are this much thinner than
 /// they are, so one leaning on a prop doesn't nudge it along.
 const SKIN: f32 = 0.015;
@@ -147,9 +152,52 @@ pub fn warp_of(body: &RigidBody) -> Option<u64> {
 /// and as heavy as they are. (Stood on is by the character's own up.) Moving as they will, they would otherwise
 /// shove anything in their way however heavy, and drive what they land on
 /// into the floor.
-struct Hooks;
+///
+/// And an open warp's end is a hole in what's behind it for what's in
+/// front of it ([`Warps::beyond`]): a contact is passed over where the
+/// line from the middle of a body that moves (of either) to the point it
+/// touches the other at goes through an end, so a crate on a warp lying on
+/// the floor sinks into the floor till its middle's through. (Only bodies
+/// near an end have the hook for that: [`Physics::holed`].)
+///
+/// And something going fast and steeply into the hole of an end lying on
+/// a floor (or a ceiling) meets nothing fixed in the step it's diving in
+/// ([`Physics::diving`]): else Rapier, sweeping whatever goes fast along
+/// its way so it can't pass through what's in it, stops it for a step on
+/// the floor behind the end.
+struct Hooks<'a> {
+    warps: &'a Warps,
+    unholed: &'a [(RigidBodyHandle, Option<u64>)],
+    diving: &'a [RigidBodyHandle],
+}
 
-impl PhysicsHooks for Hooks {
+/// Whether `point` is in the hole of an open end of `warps` as seen from
+/// `from` by the body `h` (`b`): not for one held where it is, nor through
+/// an end it's gone over held so ([`Physics::unholed`]), nor, for a warp's
+/// frame, through its own pair's ends.
+/// (Of the ends `which` lets count only.)
+fn in_hole(warps: &Warps, unholed: &[(RigidBodyHandle, Option<u64>)], (h, b): (RigidBodyHandle, &RigidBody), from: Vec3, point: Vec3, which: impl Fn(u32) -> bool) -> bool {
+    let key = h.into_raw_parts();
+    let mine = &unholed[unholed.partition_point(|(u, _)| u.into_raw_parts() < key)..];
+    let mine = &mine[..mine.partition_point(|(u, _)| *u == h)];
+    if mine.iter().any(|(_, id)| id.is_none()) {
+        return false;
+    }
+    let own = warp_of(b);
+    warps.beyond_where(from, point, |g| which(g) && !own.is_some_and(|id| warps.of_pair(g, id)) && !mine.iter().any(|(_, id)| *id == warps.gate(g).map(|g| g.id)))
+}
+
+impl PhysicsHooks for Hooks<'_> {
+    fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
+        let diving = |h: Option<RigidBodyHandle>| h.is_some_and(|h| self.diving.binary_search_by_key(&h.into_raw_parts(), |d| d.into_raw_parts()).is_ok());
+        let fixed = |h: Option<RigidBodyHandle>| h.and_then(|h| context.bodies.get(h)).is_none_or(|b| b.is_fixed());
+        let (one, two) = (context.rigid_body1, context.rigid_body2);
+        if (diving(one) && fixed(two)) || (diving(two) && fixed(one)) {
+            return None;
+        }
+        Some(SolverFlags::default())
+    }
+
     fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
         // Nothing rests on a lip (a bit of the next plot's faces in a
         // plot's mesh: see [`seams`]): the face it's a lip of is solid
@@ -162,6 +210,53 @@ impl PhysicsHooks for Hooks {
         {
             m.solver_contacts.clear();
             return;
+        }
+        // What's in a warp's hole, for either body (each by its own middle:
+        // where it touches the other).
+        if !self.warps.is_empty() {
+            let bodies = context.bodies;
+            let moving = |h: Option<RigidBodyHandle>| h.and_then(|h| bodies.get(h).filter(|b| b.is_dynamic()).map(|b| (h, b)));
+            let (one, two) = (moving(context.rigid_body1), moving(context.rigid_body2));
+            if (one.is_some() || two.is_some())
+                && let Some(m) = context.rigid_mut()
+            {
+                let (warps, unholed) = (self.warps, self.unholed);
+                let side = |body: Option<(RigidBodyHandle, &RigidBody)>, at: Vec3| body.is_some_and(|b| in_hole(warps, unholed, b, b.1.center_of_mass(), at, |_| true));
+                let hole = |c: &SolverContact| side(one, c.anchor2) || side(two, c.anchor1);
+                let contacts = &mut *m.solver_contacts;
+                let mut gone = [false; 16];
+                for (k, c) in contacts.iter().enumerate().take(16) {
+                    gone[k] = hole(c);
+                }
+                let n = contacts.len().min(16);
+                if contacts.len() > 16 {
+                    contacts.retain(|c| !hole(c));
+                } else if gone[..n].iter().all(|g| *g) {
+                    contacts.clear();
+                } else if gone[..n].iter().any(|g| *g) {
+                    // Some of it over the hole, some not: what's over it is
+                    // brought in to the hole's edge, towards the nearest
+                    // that's not (else a crate resting with its middle off
+                    // the hole would be held up only by its far side, its
+                    // contacts there having been made for all of its
+                    // underside at once, and tip in).
+                    for k in (0..n).filter(|k| gone[*k]) {
+                        let c = contacts[k];
+                        let Some(q) = (0..n).filter(|j| !gone[*j]).map(|j| contacts[j]).min_by(|a, b| a.anchor1.distance_squared(c.anchor1).total_cmp(&b.anchor1.distance_squared(c.anchor1))) else { continue };
+                        let toward = |t: f32| {
+                            let mut moved = c;
+                            (moved.anchor1, moved.anchor2, moved.dist) = (c.anchor1.lerp(q.anchor1, t), c.anchor2.lerp(q.anchor2, t), c.dist + (q.dist - c.dist) * t);
+                            moved
+                        };
+                        let (mut lo, mut hi) = (0.0, 1.0);
+                        for _ in 0..10 {
+                            let mid = (lo + hi) * 0.5;
+                            if hole(&toward(mid)) { lo = mid } else { hi = mid }
+                        }
+                        contacts[k] = toward(hi);
+                    }
+                }
+            }
         }
         let character = |h| context.colliders.get(h).is_some_and(|c| c.collision_groups().memberships.contains(CHARACTERS));
         let (first, second) = (character(context.collider1), character(context.collider2));
@@ -185,6 +280,17 @@ impl PhysicsHooks for Hooks {
             m.solver_contacts.clear();
         }
     }
+}
+
+/// What moves, as it was before a frame's steps, with warps about (see
+/// [`Physics::gather`]): each body, where its middle was and how heavy it
+/// is; the lot of those joined together each is in (by the place of one
+/// of them), and whether that lot's held where it is.
+#[derive(Default)]
+struct Crowd {
+    bodies: Vec<(RigidBodyHandle, Vec3, f32)>,
+    lots: Vec<u32>,
+    held: Vec<bool>,
 }
 
 /// A prop's body, by its shape.
@@ -429,6 +535,34 @@ pub struct Physics {
     /// out the field's pull on each body took (ms: none in a level world).
     pub last: Timings,
     pub pulling: f32,
+    /// The warps' ends, as the collision world last had them
+    /// ([`Physics::set_warps`]: none, in most worlds); and the warps' own
+    /// bodies, by their entities' bits ([`warp_of`]), as last found.
+    warps: Warps,
+    ends: Vec<(u64, RigidBodyHandle)>,
+    /// The bodies near an open end, whose colliders have the hook on that
+    /// passes over what's in its hole ([`Hooks`]). Only those: with it on,
+    /// Rapier works out a pair's contacts afresh every step, rather than
+    /// keeping those it had ([`PhysicsSettings::reuse`]).
+    holed: Vec<RigidBodyHandle>,
+    /// Those of them going fast into an end's hole (as they're going, in
+    /// the frame's steps), sorted: they meet nothing fixed meanwhile
+    /// ([`Hooks`]), and have the hook for that on.
+    diving: Vec<RigidBodyHandle>,
+    /// The ends whose holes don't count for a body, sorted by body: none
+    /// of them (None) for what's held where it is by a joint (to the world,
+    /// to something fixed, to a creature's stand-in), which goes over an
+    /// end's plane as if it weren't there; the one it went over so (by its
+    /// id), for what did ([`Physics::over`]).
+    unholed: Vec<(RigidBodyHandle, Option<u64>)>,
+    /// What went over an end's plane held so, and not through it: the body,
+    /// the end (its id), and whether it came from in front of it. Till it's
+    /// back on that side, that end's nothing to it: it's not let through on
+    /// the way back.
+    over: Vec<(RigidBodyHandle, u64, bool)>,
+    /// What went through which end in the last frame's steps: each body
+    /// (all of what's joined together through one, by the same passage).
+    pub warped: Vec<(RigidBodyHandle, Passage)>,
 }
 
 impl Default for Physics {
@@ -457,9 +591,54 @@ impl Physics {
             pulls: Vec::new(),
             last: default(),
             pulling: 0.0,
+            warps: Warps::default(),
+            ends: Vec::new(),
+            holed: Vec::new(),
+            diving: Vec::new(),
+            unholed: Vec::new(),
+            over: Vec::new(),
+            warped: Vec::new(),
         };
         physics.configure(&PhysicsSettings::default());
         physics
+    }
+
+    /// The warps' ends from now on (the collision world's, given before
+    /// each frame's steps): what's in front of an open one sinks into
+    /// what's behind it ([`Hooks`]) and goes through it ([`Physics::step_with`]).
+    /// What's asleep near one that's new, or moved, or opened or shut, is
+    /// woken. (As they were, nothing's done.)
+    pub fn set_warps(&mut self, warps: &Warps) {
+        if self.warps.gates() == warps.gates() {
+            return;
+        }
+        let same = |a: &Gate, b: &Gate| a.pos == b.pos && a.rot == b.rot && a.half == b.half && a.open == b.open;
+        let was = &self.warps;
+        let changed: Vec<(Vec3, f32)> = warps
+            .gates()
+            .iter()
+            .filter(|g| was.find(g.id).and_then(|i| was.gate(i)).is_none_or(|w| !same(w, g)))
+            .chain(was.gates().iter().filter(|w| warps.find(w.id).and_then(|i| warps.gate(i)).is_none_or(|g| !same(w, g))))
+            .map(|g| (g.pos, g.half.length() + 3.0))
+            .collect();
+        if !changed.is_empty() {
+            let near = |b: &RigidBody| b.is_dynamic() && b.is_sleeping() && changed.iter().any(|(at, r)| b.translation().distance(*at) < *r);
+            for h in self.bodies(near) {
+                if let Some(b) = self.world.bodies.get_mut(h) {
+                    b.wake_up(true);
+                }
+            }
+        }
+        self.warps = warps.clone();
+    }
+
+    /// The warp's end `id`'s body (its entity's bits: see [`warp_of`]).
+    pub fn warp_body(&self, id: u64) -> Option<RigidBodyHandle> {
+        let found = |h: &RigidBodyHandle| self.world.bodies.get(*h).and_then(warp_of) == Some(id);
+        match self.ends.iter().find(|(e, _)| *e == id).map(|(_, h)| *h).filter(found) {
+            Some(h) => Some(h),
+            None => self.world.bodies.iter().find(|(_, b)| warp_of(b) == Some(id)).map(|(h, _)| h),
+        }
     }
 
     /// Things fall as `field` has it from now on (the world's: given with
@@ -1048,6 +1227,7 @@ impl Physics {
             .gravity_scale(0.0)
             .can_sleep(false)
             .lock_rotations()
+            .user_data(STAND_IN)
             .additional_mass_properties(MassProperties::new(Vec3::ZERO, mass, Vec3::splat(mass * 0.1)));
         self.world.insert_body(body)
     }
@@ -1129,9 +1309,22 @@ impl Physics {
     /// within `reach` that a vehicle would (the world, props, vehicles), but
     /// `skip` itself: how far along, the way out of its surface, and its
     /// body if it moves.
+    /// (Nothing in an open warp's hole, as `skip` sees it: the ray ends at
+    /// the warp, as one in the collision world does, so a wheel or a foot
+    /// over a warp on the floor finds no floor there.)
     pub fn cast(&self, from: Vec3, dir: Vec3, reach: f32, skip: RigidBodyHandle) -> Option<(f32, Vec3, Option<RigidBodyHandle>)> {
         let filter = QueryFilter::default().exclude_rigid_body(skip).groups(groups(VEHICLES, PROPS | WORLD | VEHICLES));
         let (collider, hit) = self.world.cast_ray_and_get_normal(&Ray::new(from, dir), reach, true, filter)?;
+        if !self.warps.is_empty() {
+            let at = from + dir * hit.time_of_impact;
+            let hole = match self.world.bodies.get(skip) {
+                Some(b) => in_hole(&self.warps, &self.unholed, (skip, b), from, at, |_| true),
+                None => self.warps.beyond(from, at),
+            };
+            if hole {
+                return None;
+            }
+        }
         let body = self.world.colliders.get(collider).and_then(|c| c.parent());
         let moves = body.filter(|b| self.world.bodies.get(*b).is_some_and(|b| b.is_dynamic()));
         let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
@@ -1315,6 +1508,15 @@ impl Physics {
 
     /// [`Physics::step`], with `before` doing what it will before each of
     /// the steps (given how long it is).
+    ///
+    /// With warps about ([`Physics::set_warps`]), whatever moves goes
+    /// through them after the steps: each lot of bodies joined together
+    /// (each body, if it's joined to nothing), once its middle (of its
+    /// weight, all told) has gone through an open end, put where the
+    /// passage has it on the other side, all of it at once, going on as it
+    /// went in ([`Physics::warped`]). A lot that's held where it is by a
+    /// joint (to the world, to something fixed, to a creature's stand-in)
+    /// never goes through, and nothing's a hole for it.
     pub fn step_with(&mut self, dt: f32, mut before: impl FnMut(&mut Physics, f32)) {
         if dt <= 0.0 {
             return;
@@ -1322,6 +1524,13 @@ impl Physics {
         let started = std::time::Instant::now();
         let mut took = Timings::default();
         self.pulling = 0.0;
+        self.warped.clear();
+        let crowd = if self.warps.is_empty() {
+            self.unhole();
+            None
+        } else {
+            Some(self.gather(dt))
+        };
         let n = (dt / STEP).ceil().clamp(1.0, 4.0);
         self.world.integration_parameters.dt = dt / n;
         for _ in 0..n as usize {
@@ -1329,6 +1538,9 @@ impl Physics {
             self.hushed();
             self.advance();
             took.add(&self.world.physics_pipeline.counters);
+        }
+        if let Some(crowd) = crowd {
+            self.through(crowd);
         }
         took.total = started.elapsed().as_secs_f32() * 1000.0;
         self.last = took;
@@ -1338,8 +1550,260 @@ impl Physics {
     /// body awake pulled by the field meanwhile.
     fn advance(&mut self) {
         self.pull();
-        self.world.step_with_events(&Hooks, &());
+        let Physics { world, warps, unholed, diving, .. } = self;
+        world.step_with_events(&Hooks { warps, unholed, diving }, &());
         self.unpull();
+    }
+
+    /// No warps: no body has the hook for their holes on, and nothing's
+    /// held from them.
+    fn unhole(&mut self) {
+        for h in std::mem::take(&mut self.holed) {
+            self.hook_holes(h, ActiveHooks::MODIFY_SOLVER_CONTACTS, false);
+        }
+        for h in std::mem::take(&mut self.diving) {
+            self.hook_holes(h, ActiveHooks::FILTER_CONTACT_PAIRS, false);
+        }
+        self.unholed.clear();
+        self.over.clear();
+    }
+
+    /// The hook `hook` for the warps' holes on `body`'s colliders, or off.
+    /// (Looked at first: Rapier takes a collider borrowed mutably as
+    /// changed.)
+    fn hook_holes(&mut self, body: RigidBodyHandle, hook: ActiveHooks, on: bool) {
+        let Some(b) = self.world.bodies.get(body) else { return };
+        for c in b.colliders().to_vec() {
+            let Some(had) = self.world.colliders.get(c).map(|c| c.active_hooks()) else { continue };
+            let want = if on { had | hook } else { had - hook };
+            if want != had
+                && let Some(c) = self.world.colliders.get_mut(c)
+            {
+                c.set_active_hooks(want);
+            }
+        }
+    }
+
+    /// Before a frame's steps, with warps about: each body that moves (but
+    /// a stand-in), where its middle is and how heavy it is; which are
+    /// joined together, and which of those lots are held where they are;
+    /// what's held, and what's gone over an end held, kept from the holes
+    /// ([`Physics::unholed`]); and the hook for the holes on what's near an
+    /// open end (going as it is, as far as it might go in the steps), off
+    /// what's left them.
+    fn gather(&mut self, dt: f32) -> Crowd {
+        self.find_ends();
+        let mut crowd = Crowd::default();
+        let mut index = Vec::new();
+        for (h, b) in self.world.bodies.iter().filter(|(_, b)| b.is_dynamic() && b.user_data != STAND_IN) {
+            let k = h.into_raw_parts().0 as usize;
+            if index.len() <= k {
+                index.resize(k + 1, u32::MAX);
+            }
+            index[k] = crowd.bodies.len() as u32;
+            crowd.bodies.push((h, b.center_of_mass(), b.mass().max(1e-3)));
+        }
+        // Joined together: one lot (by the first of it found), held if any
+        // joint of it holds it to what doesn't move of itself.
+        let mut lot: Vec<u32> = (0..crowd.bodies.len() as u32).collect();
+        let mut held = vec![false; crowd.bodies.len()];
+        fn root(lot: &mut [u32], mut k: u32) -> u32 {
+            while lot[k as usize] != k {
+                lot[k as usize] = lot[lot[k as usize] as usize];
+                k = lot[k as usize];
+            }
+            k
+        }
+        let of = |h: RigidBodyHandle| index.get(h.into_raw_parts().0 as usize).copied().filter(|k| *k != u32::MAX && crowd.bodies[*k as usize].0 == h);
+        for (_, j) in self.world.impulse_joints.iter().filter(|(_, j)| j.data.is_enabled()) {
+            match (of(j.body1()), of(j.body2())) {
+                (Some(a), Some(b)) => {
+                    let (a, b) = (root(&mut lot, a), root(&mut lot, b));
+                    if a != b {
+                        lot[b as usize] = a;
+                        held[a as usize] |= held[b as usize];
+                    }
+                }
+                (Some(a), None) | (None, Some(a)) => {
+                    let a = root(&mut lot, a);
+                    held[a as usize] = true;
+                }
+                (None, None) => {}
+            }
+        }
+        crowd.lots = (0..crowd.bodies.len() as u32).map(|k| root(&mut lot, k)).collect();
+        crowd.held = crowd.lots.iter().map(|r| held[*r as usize]).collect();
+        // Kept from the holes: what's held; what's gone over an end held,
+        // that end.
+        self.unholed.clear();
+        self.unholed.extend(crowd.bodies.iter().zip(&crowd.held).filter(|(_, held)| **held).map(|((h, ..), _)| (*h, None)));
+        self.unholed.extend(self.over.iter().map(|(h, id, _)| (*h, Some(*id))));
+        self.unholed.sort_unstable_by_key(|(h, id)| (h.into_raw_parts(), *id));
+        // Near an open end: its contacts looked at for what's in the hole.
+        let gates: Vec<(Gate, Quat)> = (0..self.warps.gates().len() as u32).filter(|i| self.warps.open(*i)).map(|i| (self.warps.gates()[i as usize], self.warps.gates()[i as usize].rot.inverse())).collect();
+        let (mut near, mut dive) = (Vec::new(), Vec::new());
+        for &(h, middle, _) in &crowd.bodies {
+            let Some(b) = self.world.bodies.get(h) else { continue };
+            // (Roughly first, by how far it is from each end's middle.)
+            let going = b.linvel().length() * dt * 2.0 + 0.1;
+            if gates.iter().all(|(g, _)| middle.distance(g.pos) > g.half.length() + going + 25.0) {
+                continue;
+            }
+            let mut reach = 0.0f32;
+            for c in b.colliders().iter().filter_map(|c| self.world.colliders.get(*c)) {
+                let about = c.compute_aabb();
+                reach = reach.max((about.center() - middle).length() + about.half_extents().length());
+            }
+            let by = |(g, unturn): &(Gate, Quat)| {
+                let l = *unturn * (middle - g.pos);
+                Vec3::new((l.x.abs() - g.half.x).max(0.0), (l.y.abs() - g.half.y).max(0.0), l.z).length()
+            };
+            if !gates.iter().any(|end| by(end) < reach + going) {
+                continue;
+            }
+            near.push(h);
+            // Going fast (as Rapier has it: in a step, further than half
+            // as thick as it is, nearly) and steeply into the hole of one
+            // that lies face up or down (on a floor, what's behind it is
+            // what it'd stand on: one on a wall, what it slides along
+            // beside it isn't), as far as it reaches on its way.
+            let v = b.linvel();
+            let thin = b.colliders().iter().filter_map(|c| self.world.colliders.get(*c)).map(|c| c.shape().compute_local_aabb().half_extents().min_element()).fold(f32::MAX, f32::min);
+            let (warps, field) = (&self.warps, &self.field);
+            let lying = |g: u32| warps.gate(g).is_some_and(|g| g.normal().dot(field.up(g.pos)).abs() > 0.7 && g.normal().dot(v.normalize_or_zero()).abs() > 0.7);
+            if v.length() * dt * 2.0 > thin && in_hole(warps, &self.unholed, (h, b), middle, middle + v * (dt * 2.0) + v.normalize_or_zero() * reach, lying) {
+                dive.push(h);
+            }
+        }
+        let (holed, diving) = (std::mem::take(&mut self.holed), std::mem::take(&mut self.diving));
+        for (now, was, hook) in [(&near, holed, ActiveHooks::MODIFY_SOLVER_CONTACTS), (&dive, diving, ActiveHooks::FILTER_CONTACT_PAIRS)] {
+            for &h in now.iter().filter(|h| !was.contains(h)) {
+                self.hook_holes(h, hook, true);
+            }
+            for &h in was.iter().filter(|h| !now.contains(h)) {
+                self.hook_holes(h, hook, false);
+            }
+        }
+        dive.sort_unstable_by_key(|h| h.into_raw_parts());
+        (self.holed, self.diving) = (near, dive);
+        crowd
+    }
+
+    /// Each warp's body, by its entity's bits, found again if it's not
+    /// what it was (made again: [`crate::warps::alter`]).
+    fn find_ends(&mut self) {
+        let bodies = &self.world.bodies;
+        let fresh = self.warps.gates().iter().all(|g| self.ends.iter().any(|(id, h)| *id == g.id && bodies.get(*h).and_then(warp_of) == Some(*id)));
+        if !fresh {
+            self.ends = bodies.iter().filter_map(|(h, b)| warp_of(b).map(|id| (id, h))).collect();
+        }
+    }
+
+    /// After a frame's steps, with warps about: each lot of bodies joined
+    /// together (not held) whose middle went through an open end (as it is
+    /// now, having moved in the steps, if it's falling) put through it, all
+    /// of it at once; what went over one held marked as having done so
+    /// ([`Physics::over`]), and what's back on its side again let be.
+    fn through(&mut self, crowd: Crowd) {
+        let now = self.ends_now();
+        let moved = now.gates().iter().any(Gate::moved);
+        let middle = |world: &PhysicsWorld, h: RigidBodyHandle| world.bodies.get(h).map(|b| b.center_of_mass());
+        let gates = now.gates();
+        let over = &self.over;
+        // (Of a lot, through none it's gone over held, nor, a warp's frame,
+        // its own pair.)
+        let counts = |members: &[usize], g: u32| {
+            members.iter().all(|&k| {
+                let h = crowd.bodies[k].0;
+                let own = self.world.bodies.get(h).and_then(warp_of);
+                !own.is_some_and(|id| now.of_pair(g, id)) && !over.iter().any(|(b, id, _)| *b == h && gates.get(g as usize).is_some_and(|g| g.id == *id))
+            })
+        };
+        let mut order: Vec<usize> = (0..crowd.bodies.len()).collect();
+        order.sort_unstable_by_key(|k| crowd.lots[*k]);
+        let mut gone: Vec<(Vec<usize>, Passage)> = Vec::new();
+        let mut went_over = Vec::new();
+        for members in order.chunk_by(|a, b| crowd.lots[*a] == crowd.lots[*b]) {
+            let asleep = members.iter().all(|&k| self.world.bodies.get(crowd.bodies[k].0).is_none_or(|b| b.is_sleeping()));
+            if asleep && !moved {
+                continue;
+            }
+            if crowd.held[members[0]] {
+                // Held: over the plane as if it weren't there, each body
+                // on its own.
+                for &k in members {
+                    let (h, was, _) = crowd.bodies[k];
+                    let Some(at) = middle(&self.world, h) else { continue };
+                    if let Some(p) = now.pass_swept_where(was, at, |g| counts(&[k], g)) {
+                        went_over.push((h, p.entrance().id, p.front));
+                    }
+                }
+                continue;
+            }
+            let (mut was, mut at, mut mass) = (Vec3::ZERO, Vec3::ZERO, 0.0);
+            for &k in members {
+                let (h, from, m) = crowd.bodies[k];
+                let Some(to) = middle(&self.world, h) else { continue };
+                (was, at, mass) = (was + from * m, at + to * m, mass + m);
+            }
+            if mass <= 0.0 {
+                continue;
+            }
+            let (was, at) = (was / mass, at / mass);
+            if let Some(p) = now.pass_swept_where(was, at, |g| counts(members, g)) {
+                gone.push((members.to_vec(), p));
+            }
+        }
+        for (members, p) in gone {
+            // (All of it as its middle goes: that a hair out of the far
+            // end's plane, the rest as far from it as they were.)
+            let (mut at, mut mass) = (Vec3::ZERO, 0.0);
+            for &k in &members {
+                let (h, _, m) = crowd.bodies[k];
+                if let Some(to) = middle(&self.world, h) {
+                    (at, mass) = (at + to * m, mass + m);
+                }
+            }
+            let at = at / mass.max(1e-6);
+            let shift = p.landed(at) - p.point(at);
+            for &k in &members {
+                let h = crowd.bodies[k].0;
+                let Some(b) = self.world.bodies.get_mut(h) else { continue };
+                let (rot, local) = (*b.rotation(), b.local_center_of_mass());
+                let turned = p.rot(rot);
+                let middle = p.point(b.center_of_mass()) + shift;
+                let (vel, spin) = (p.vel(b.linvel()), p.dir(b.angvel()));
+                b.set_position(Pose::from_parts(middle - turned * local, turned), true);
+                b.set_linvel(vel, true);
+                b.set_angvel(spin, true);
+                self.warped.push((h, p));
+            }
+        }
+        // What's gone over an end held, and what's come back to its side.
+        self.over.extend(went_over);
+        let bodies = &self.world.bodies;
+        self.over.retain(|(h, id, front)| {
+            let (Some(b), Some(g)) = (bodies.get(*h), now.find(*id).and_then(|i| now.gate(i))) else { return false };
+            let side = g.front(b.center_of_mass());
+            if *front { side <= 0.0 } else { side >= 0.0 }
+        });
+    }
+
+    /// The warps' ends as they are now, after the steps: each where its
+    /// body is (a falling one's moved in them), going as it is, and how
+    /// it's moved since they were set ([`Gate::carry`]: as the collision
+    /// world has it, nothing for one put somewhere else entirely).
+    fn ends_now(&self) -> Warps {
+        let mut gates = self.warps.gates().to_vec();
+        for g in &mut gates {
+            let Some(b) = self.ends.iter().find(|(id, _)| *id == g.id).and_then(|(_, h)| self.world.bodies.get(*h)) else { continue };
+            let (pos, rot) = (b.translation(), b.rotation().normalize());
+            let carry = if pos.distance(g.pos) <= crate::warps::JUMP { Map::between((g.pos, g.rot), (pos, rot)) } else { Map::SAME };
+            *g = Gate { pos, rot, vel: b.velocity_at_point(pos), spin: b.angvel(), carry, ..*g };
+        }
+        let mut now = Warps::default();
+        now.set(gates);
+        now
     }
 
     /// Each body awake that falls at all (its gravity scale: 0 holds it
@@ -3226,4 +3690,235 @@ pub(crate) mod tests {
         }
         assert!(at(&physics, still).distance(Vec3::new(0.0, 0.0, r + 2.0)) < 0.005, "the crate stood on went to {}", at(&physics, still));
     }
+
+    /// A warp's end at `at` facing `front` (stood like a door, its length
+    /// up; or lying, its length to the north), `half` its size each way.
+    fn end(at: Vec3, front: Vec3, half: Vec2) -> Gate {
+        Gate::new(at, crate::procedural::warp::facing(front, Vec3::Y, Vec3::NEG_Z), half)
+    }
+
+    /// A floor 12 m across at nought, a wall 2 m thick from x = 5 (its face
+    /// to the west), and a pair of warps' ends `half` their size each way:
+    /// one lying on the floor in the middle, the other flat on the wall's
+    /// face 1.5 m up (open, or a one-way pair's second end: `open`).
+    fn hole_by_a_wall(half: Vec2, open: bool) -> Physics {
+        let mut tris = floor(6, 1.0, 0.0);
+        tris.extend(block(Vec3::new(5.0, 0.0, -6.0), Vec3::new(7.0, 4.0, 6.0)));
+        let mut physics = world(tris);
+        let (hole, wall) = (end(Vec3::ZERO, Vec3::Y, half), end(Vec3::new(5.0, 1.5, 0.0), Vec3::NEG_X, half));
+        let pair = if open { (hole, wall) } else { (wall, Gate { open: false, ..hole }) };
+        physics.set_warps(&Warps::with_pairs(&[pair]));
+        physics
+    }
+
+    /// `seconds` of steps, and every passage through a warp in them.
+    fn run_through(physics: &mut Physics, seconds: f32) -> Vec<(RigidBodyHandle, Passage)> {
+        let mut went = Vec::new();
+        for _ in 0..(seconds / DT).round() as usize {
+            physics.step(DT);
+            went.extend(physics.warped.iter().copied());
+        }
+        went
+    }
+
+    #[test]
+    fn a_crate_dropped_on_a_warp_in_the_floor_comes_out_of_one_on_a_wall() {
+        // Dropped from a metre up onto the middle of it: in, out of the
+        // wall going away from it, down onto the floor in front of it.
+        let mut physics = hole_by_a_wall(Vec2::splat(0.8), true);
+        let b = crate_at(&mut physics, Vec3::new(0.1, 1.0, 0.2), 0.6);
+        let went = run_through(&mut physics, 3.0);
+        let p = at(&physics, b);
+        assert!(went.len() == 1 && went[0].0 == b, "{went:?}");
+        assert!(p.x < 4.6 && p.x > 1.0 && (p.y - 0.3).abs() < 0.03 && p.z.abs() < 0.5 && still(&physics, b), "came to rest at {p}");
+        // Beside it: as ever.
+        let mut physics = hole_by_a_wall(Vec2::splat(0.8), true);
+        let b = crate_at(&mut physics, Vec3::new(-2.0, 0.3, 0.0), 0.6);
+        assert!(run_through(&mut physics, 2.0).is_empty() && at(&physics, b).distance(Vec3::new(-2.0, 0.3, 0.0)) < 0.01);
+    }
+
+    #[test]
+    fn a_crate_half_over_a_warp_in_the_floor_tips_in_only_once_its_middle_is_over_it() {
+        // Its middle 0.2 m beyond the edge: it stays; 0.15 m in from it:
+        // it tips in, and through.
+        for (x, falls) in [(1.0, false), (-0.65, true)] {
+            let mut physics = hole_by_a_wall(Vec2::splat(0.8), true);
+            let b = crate_at(&mut physics, Vec3::new(x, 0.3, 0.0), 0.6);
+            let went = run_through(&mut physics, 3.0);
+            match falls {
+                true => assert!(went.iter().any(|w| w.0 == b) && at(&physics, b).x > 1.0, "at {x}: {:?} {}", went, at(&physics, b)),
+                false => assert!(went.is_empty() && at(&physics, b).distance(Vec3::new(x, 0.3, 0.0)) < 0.02 && tilt(&physics, b) < 0.02, "at {x}: {}", at(&physics, b)),
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_end_lets_nothing_through_and_is_no_hole() {
+        // A one-way pair's second end, on the floor: a crate dropped on it
+        // lands on the floor as if it weren't there, to the last bit.
+        let mut physics = hole_by_a_wall(Vec2::splat(0.8), false);
+        let b = crate_at(&mut physics, Vec3::new(0.1, 1.0, 0.2), 0.6);
+        assert!(run_through(&mut physics, 2.0).is_empty());
+        let mut none = hole_by_a_wall(Vec2::splat(0.8), false);
+        none.set_warps(&Warps::default());
+        let c = crate_at(&mut none, Vec3::new(0.1, 1.0, 0.2), 0.6);
+        run(&mut none, 2.0);
+        assert!(at(&physics, b).y < 0.31 && still(&physics, b), "{}", at(&physics, b));
+        assert_eq!(physics.pose(b).map(|(p, q)| (p.to_array(), q.to_array())), none.pose(c).map(|(p, q)| (p.to_array(), q.to_array())));
+    }
+
+    #[test]
+    fn a_ball_dropped_into_a_floor_that_lets_out_of_the_ceiling_falls_for_ever() {
+        // A warp's end on the floor, its twin over it facing down 6 m up:
+        // a ball dropped in keeps falling, faster and faster, round and
+        // round, never out of the loop.
+        let mut physics = world(floor(6, 1.0, 0.0));
+        let half = Vec2::splat(1.0);
+        physics.set_warps(&Warps::with_pairs(&[(end(Vec3::ZERO, Vec3::Y, half), end(Vec3::Y * 6.0, Vec3::NEG_Y, half))]));
+        let b = physics.add(Shape::Ball(0.2), Stuff::Rubber, Vec3::new(0.1, 1.0, -0.15), Quat::IDENTITY);
+        let (mut rounds, mut fastest) = (0, 0.0f32);
+        for frame in 0..600 {
+            physics.step(DT);
+            rounds += physics.warped.len();
+            let p = at(&physics, b);
+            assert!(p.x.abs() < 0.8 && p.z.abs() < 0.8 && p.y > -0.5 && p.y < 6.0, "frame {frame}: out of the loop at {p}");
+            fastest = fastest.max(physics.world.bodies[b].linvel().length());
+        }
+        let v = physics.world.bodies[b].linvel();
+        assert!(rounds > 40 && v.y < -50.0 && v.length() >= fastest - 1.0, "{rounds} rounds, going {v}");
+    }
+
+
+    #[test]
+    fn two_crates_welded_together_go_through_together() {
+        // Side by side over a warp in the floor, welded: both through in
+        // the same step, by the same way, and out of the wall still as far
+        // apart as they were.
+        let mut physics = hole_by_a_wall(Vec2::new(1.0, 0.6), true);
+        let (a, b) = (crate_at(&mut physics, Vec3::new(-0.3, 1.0, 0.0), 0.5), crate_at(&mut physics, Vec3::new(0.3, 1.0, 0.0), 0.5));
+        let end = |body, x: f32| End { body, point: Vec3::new(x, 1.0, 0.0), normal: Vec3::X };
+        physics.join_built(Joint::Weld, end(a, -0.05), end(b, 0.05), &JointSettings::default()).expect("welded");
+        let mut went = Vec::new();
+        for _ in 0..180 {
+            physics.step(DT);
+            if !physics.warped.is_empty() {
+                went.push(physics.warped.clone());
+            }
+        }
+        assert!(went.len() == 1 && went[0].len() == 2 && went[0][0].1 == went[0][1].1, "{went:?}");
+        assert!([a, b].iter().all(|h| went[0].iter().any(|w| w.0 == *h)));
+        let (pa, pb) = (at(&physics, a), at(&physics, b));
+        assert!((pa.distance(pb) - 0.6).abs() < 0.03 && pa.x < 4.7 && pb.x < 4.7, "{pa} {pb}");
+    }
+
+    #[test]
+    fn a_crate_roped_to_the_world_goes_over_a_warp_as_if_it_werent_there_and_not_back_through_it() {
+        // Lying on a warp in the floor, roped to the floor 2 m off: no hole
+        // for it, it lies there.
+        let mut physics = hole_by_a_wall(Vec2::splat(0.8), true);
+        let b = crate_at(&mut physics, Vec3::new(0.1, 0.25, 0.0), 0.5);
+        let ground = physics.ground;
+        let rope = |body, at: Vec3| End { body, point: at, normal: Vec3::Y };
+        physics.join(Joint::Rope, rope(b, Vec3::new(0.1, 0.25, 0.0)), rope(ground, Vec3::new(2.0, 0.0, 0.0)), &JointSettings::default()).expect("roped");
+        assert!(run_through(&mut physics, 2.0).is_empty() && (at(&physics, b).y - 0.25).abs() < 0.02, "{}", at(&physics, b));
+        // Floating free (falling not at all), roped to the world behind an
+        // end stood upright on its own, sent through it: over it, not
+        // through. Let go, and sent back: over it again, home, not through
+        // its back. Then sent through again: through.
+        let mut physics = Physics::new();
+        let half = Vec2::new(0.8, 1.1);
+        physics.set_warps(&Warps::with_pairs(&[(end(Vec3::new(0.0, 1.0, 0.0), Vec3::Z, half), end(Vec3::new(30.0, 1.0, 0.0), Vec3::NEG_X, half))]));
+        let b = crate_at(&mut physics, Vec3::new(0.1, 1.0, 1.0), 0.5);
+        physics.world.bodies[b].set_gravity_scale(0.0, true);
+        let ground = physics.ground;
+        let tie = physics.join(Joint::Rope, rope(b, Vec3::new(0.1, 1.0, 1.0)), rope(ground, Vec3::new(0.1, 1.0, -4.0)), &JointSettings::default()).expect("roped");
+        let send = |physics: &mut Physics, z: f32| physics.world.bodies[b].set_linvel(Vec3::Z * z, true);
+        send(&mut physics, -3.0);
+        let over = run_through(&mut physics, 0.7);
+        assert!(over.is_empty() && at(&physics, b).z < -0.9 && at(&physics, b).x.abs() < 0.2, "{over:?} {}", at(&physics, b));
+        physics.world.impulse_joints.remove(tie, true);
+        send(&mut physics, 3.0);
+        let back = run_through(&mut physics, 0.7);
+        assert!(back.is_empty() && at(&physics, b).z > 0.9, "{back:?} {}", at(&physics, b));
+        send(&mut physics, -3.0);
+        let through = run_through(&mut physics, 0.7);
+        assert!(through.len() == 1 && at(&physics, b).x > 28.0, "{through:?} {}", at(&physics, b));
+    }
+
+    #[test]
+    #[ignore]
+    fn how_long_a_heap_of_crates_takes_with_and_without_warps() {
+        // Four hundred crates in a heap, kept awake, timed over two seconds
+        // of steps: with no warps; with two pairs off to the side; with one
+        // end under a corner of the heap (what's near it with the hook on,
+        // what's over it falling through and out of the other end, up off
+        // to the side).
+        let half = Vec2::splat(1.0);
+        let off = Warps::with_pairs(&[(end(Vec3::new(-15.0, 1.2, -15.0), Vec3::Z, half), end(Vec3::new(-15.0, 1.2, 15.0), Vec3::Z, half)), (end(Vec3::new(15.0, 1.2, -15.0), Vec3::Z, half), end(Vec3::new(15.0, 1.2, 15.0), Vec3::Z, half))]);
+        let under = Warps::with_pairs(&[(end(Vec3::new(-4.0, 0.0, -4.0), Vec3::Y, Vec2::splat(1.5)), end(Vec3::new(12.0, 3.0, 12.0), Vec3::Y, Vec2::splat(1.5)))]);
+        // (And with no warps but the hook on every crate, as it would be had
+        // every prop it from the first: each pair's contacts worked out
+        // afresh every step.)
+        let cases = [("no warps", Warps::default(), false), ("the hook on every crate, no warps", Warps::default(), true), ("two pairs off to the side", off, false), ("one under a corner", under, false)];
+        for (name, warps, hooked) in cases {
+            let mut physics = world(floor(20, 1.0, 0.0));
+            physics.configure(&PhysicsSettings { sleep: false, ..default() });
+            for k in 0..400 {
+                let (i, j, l) = (k % 10, (k / 10) % 10, k / 100);
+                let b = crate_at(&mut physics, Vec3::new(i as f32 * 0.82 - 4.0, 0.4 + l as f32 * 0.81, j as f32 * 0.82 - 4.0), 0.8);
+                if hooked {
+                    physics.hook_holes(b, ActiveHooks::MODIFY_SOLVER_CONTACTS, true);
+                }
+            }
+            run(&mut physics, 1.0);
+            physics.set_warps(&warps);
+            run(&mut physics, 0.5);
+            let (mut all, mut rapier, mut went) = (0.0, 0.0, 0);
+            for _ in 0..120 {
+                physics.step(DT);
+                (all, rapier, went) = (all + physics.last.total, rapier + physics.last.rapier, went + physics.warped.len());
+            }
+            eprintln!("{name}: {:.2} ms a frame, Rapier's own {:.2}; {} with the hook on; {went} through", all / 120.0, rapier / 120.0, physics.holed.len());
+        }
+    }
+
+    #[test]
+    fn crates_falling_fast_onto_a_warp_lying_on_the_floor_go_straight_in() {
+        // A warp's end lying a little over the floor (as one put down on
+        // uneven ground is), its twin up off to the side facing west; three
+        // crates in a column dropped from 20 m over it: each in as it gets
+        // there (not stopped on the floor behind it, there till the next
+        // knocks it in), and out of the other going as fast as it fell.
+        let mut physics = world(floor(6, 1.0, 0.0));
+        let half = Vec2::splat(0.8);
+        let plane = 0.09;
+        physics.set_warps(&Warps::with_pairs(&[(end(Vec3::Y * plane, Vec3::Y, half), end(Vec3::new(30.0, 5.0, 0.0), Vec3::NEG_X, half))]));
+        let heights = [20.0, 21.5, 23.0];
+        let crates: Vec<RigidBodyHandle> = heights.iter().map(|y| crate_at(&mut physics, Vec3::new(0.0, *y, 0.0), 0.5)).collect();
+        let mut when = [None; 3];
+        for frame in 0..200 {
+            physics.step(DT);
+            for (h, _) in &physics.warped {
+                let k = crates.iter().position(|c| c == h).unwrap();
+                when[k] = when[k].or(Some((frame, physics.world.bodies[*h].linvel())));
+            }
+        }
+        // (The steps falling to the end's plane takes, stepped as the
+        // simulation steps.)
+        let steps = |mut y: f32| {
+            let (mut v, mut n) = (0.0, 0);
+            while y > plane {
+                v -= GRAVITY * DT;
+                y += v * DT;
+                n += 1;
+            }
+            n
+        };
+        for (k, w) in when.iter().enumerate() {
+            let (frame, going) = w.expect("went in");
+            assert!(frame < steps(heights[k]) + 1, "crate {k} went in at {frame}, falling there takes {}", steps(heights[k]));
+            assert!(going.x < -25.0 && going.y.abs() < 1.0, "came out going {going}");
+        }
+    }
+
 }

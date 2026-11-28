@@ -162,7 +162,7 @@ pub fn entity_of(gate: &Gate) -> Option<Entity> {
 /// An end that's moved further than this (m) since the frame before was
 /// put there (by a tool, or through another pair) rather than carried or
 /// falling: it went over nothing on the way ([`Gate::carry`]).
-const JUMP: f32 = 2.0;
+pub(crate) const JUMP: f32 = 2.0;
 
 /// Where the ends are put in the collision world, each frame: after the
 /// simulation's step and the vehicles' boxes, before anyone shoots.
@@ -729,5 +729,86 @@ mod tests {
         w.insert_resource(CollisionWorld::default());
         frame(&mut w);
         assert!(w.resource::<CollisionWorld>().warps.is_empty() && w.resource::<Props>().physics.world.bodies.len() == bodies - 2);
+    }
+
+    #[test]
+    fn a_falling_frame_dropped_flat_over_a_crate_takes_it_through_its_twin() {
+        // A framed pair that falls, one end let go of lying face up a metre
+        // over a small crate on the floor: the frame lands round the crate,
+        // its end going down over it, and the crate comes out of the other
+        // end (wherever that's fallen to), said to have gone through.
+        let mut w = yard();
+        w.resource_mut::<Player>().pos = Vec3::new(0.0, 1.0, 30.0);
+        let crate_ = w
+            .run_system_once(|mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                crate::props::spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::splat(0.4)), crate::physics::Stuff::Crate, Vec3::new(0.1, 0.2, 0.3), Quat::IDENTITY)
+            })
+            .unwrap();
+        let falls = Pair { frame: true, falls: true, ..default() };
+        let [a, b] = pair(&mut w, falls, lying(Vec3::new(0.0, 1.0, 0.0)), door(Vec3::new(8.0, 1.2, 0.0), Vec3::NEG_X));
+        let mut went = None;
+        for frame_ in 0..120 {
+            frame(&mut w);
+            if let Some(&(what, p)) = w.resource::<Props>().warped.first() {
+                went = Some((frame_, what, p));
+                break;
+            }
+        }
+        let (_, what, p) = went.expect("went through");
+        assert!(what == crate::props::Went::Prop(crate_) && crate::warps::entity_of(p.entrance()) == Some(a) && !p.front, "{what:?} {p:?}");
+        let body = w.get::<crate::props::Prop>(crate_).unwrap().body;
+        let at = w.resource::<Props>().physics.pose(body).unwrap().0;
+        let other = w.get::<Transform>(b).unwrap().translation;
+        assert!(at.distance(other) < 1.5, "the crate's at {at}, the other end at {other}");
+        // The frame's down on the floor round where the crate was.
+        for _ in 0..60 {
+            frame(&mut w);
+        }
+        let lies = w.get::<Transform>(a).unwrap().translation;
+        assert!(lies.y < 0.1 && Vec2::new(lies.x, lies.z).length() < 0.3, "{lies}");
+    }
+
+    #[test]
+    fn a_fallen_frame_is_knocked_by_what_hits_it_and_shoved_by_who_walks_into_it_but_a_still_one_is_not() {
+        // Framed ends lying on the floor, one pair that falls and one that
+        // doesn't: a shot at a bar of each, and someone walking into it.
+        for falls in [true, false] {
+            let mut w = yard();
+            w.resource_mut::<Player>().pos = Vec3::new(0.0, 1.0, 30.0);
+            let pair_ = Pair { frame: true, falls, ..default() };
+            let [a, _] = pair(&mut w, pair_, lying(Vec3::new(0.0, 0.03, 0.0)), lying(Vec3::new(8.0, 0.03, 0.0)));
+            for _ in 0..60 {
+                frame(&mut w);
+            }
+            let at = |w: &World| w.get::<Transform>(a).unwrap().translation;
+            let was = at(&w);
+            // (Its bars are the boxes after the props' and vehicles', by
+            // end: this one's first, as the ends go by entity.)
+            let first = {
+                let props = w.resource::<Props>();
+                let k = props.frames.iter().position(|e| *e == a).expect("its bars");
+                (props.count() + props.riders.len() + k) as u32
+            };
+            let bar = w.resource::<CollisionWorld>().boxes()[first as usize];
+            w.resource_mut::<Props>().kick(first, bar.pos, Vec3::X * 2000.0);
+            frame(&mut w);
+            let kicked = w.resource::<CollisionWorld>().warps.gates()[w.resource::<Ends>().gate(a).unwrap() as usize].vel;
+            for _ in 0..30 {
+                frame(&mut w);
+            }
+            let shot = at(&w);
+            // Walked into from the west.
+            let touch = crate::player::Touch { body: first, point: bar.pos, normal: Vec3::NEG_X, speed: 3.0 };
+            for _ in 0..30 {
+                let mut player = w.resource_mut::<Player>();
+                (player.touches, player.mode) = (vec![touch], crate::player::MoveMode::Walk);
+                frame(&mut w);
+            }
+            let shoved = at(&w);
+            match falls {
+                true => assert!(kicked.x > 0.5 && shot.x > was.x + 0.2 && shoved.x > shot.x + 0.1, "{was} {kicked} {shot} {shoved}"),
+                false => assert!(kicked == Vec3::ZERO && shot == was && shoved == was, "{was} {shot} {shoved}"),
+            }
+        }
     }
 }

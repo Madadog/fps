@@ -347,6 +347,12 @@ impl Ragdolls {
         self.corpses.iter().rev().find_map(|c| c.bodies.first().copied())
     }
 
+    /// Whose ragdoll `body` is the root of, if it's one's (the inner none:
+    /// a corpse's).
+    pub fn root_whose(&self, body: RigidBodyHandle) -> Option<Option<Owner>> {
+        self.corpses.iter().find(|c| c.bodies.first() == Some(&body)).map(|c| c.owner)
+    }
+
     /// The root body of whoever's lying limp as `owner` (none: they aren't).
     pub fn root_of(&self, owner: Owner) -> Option<RigidBodyHandle> {
         self.corpses.iter().find(|c| c.owner == Some(owner) && c.rising.is_none()).and_then(|c| c.bodies.first().copied())
@@ -1374,5 +1380,53 @@ mod tests {
             assert_eq!(w.resource::<Ragdolls>().count(), 0);
             assert_eq!(w.resource::<Props>().physics.world.bodies.len(), 1, "{build:?}: bodies left behind");
         }
+    }
+
+    #[test]
+    fn a_ragdoll_thrown_through_a_warp_comes_out_whole() {
+        // A walker's ragdoll thrown at a doorway of warps (one end stood
+        // across its way, the other 20 m east facing east): all of it
+        // through in the same step, by the same way, none left behind and
+        // every part as far from its root as it was; out of the other end
+        // going east.
+        use crate::procedural::warp::{Gate, Warps, facing};
+        let mut w = ground();
+        let half = Vec2::new(1.0, 1.4);
+        let door = |at: Vec3, front: Vec3| Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), half);
+        w.resource_mut::<Props>().physics.set_warps(&Warps::with_pairs(&[(door(Vec3::new(0.0, 1.4, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.4, 0.0), Vec3::X))]));
+        use bevy::ecs::system::RunSystemOnce;
+        let made = w
+            .run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
+                let lay = Lay { limbs: walker(Vec3::new(0.0, 0.05, 3.0)), mass: 75.0, vel: Vec3::new(0.0, 2.0, -8.0), build: Build::Jointed, owner: None, rig: None, chain: false, push: None, thrown: Vec3::ZERO, full: 100.0 };
+                super::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut Gibs::new(400), lay)
+            })
+            .unwrap();
+        assert!(made);
+        let bodies = w.resource::<Ragdolls>().bodies()[0].clone();
+        let apart = |w: &World| -> Vec<f32> {
+            let physics = &w.resource::<Props>().physics;
+            let root = physics.pose(bodies[0]).unwrap().0;
+            bodies.iter().map(|b| physics.pose(*b).unwrap().0.distance(root)).collect()
+        };
+        let mut went = None;
+        for frame in 0..60 {
+            let was = apart(&w);
+            step(&mut w, 1);
+            let warped = w.resource::<Props>().physics.warped.clone();
+            if !warped.is_empty() {
+                went = Some((frame, was, warped));
+                break;
+            }
+        }
+        let (_, was, warped) = went.expect("went through");
+        assert!(warped.len() == bodies.len() && bodies.iter().all(|b| warped.iter().any(|(h, p)| h == b && *p == warped[0].1)), "{} of {}", warped.len(), bodies.len());
+        assert_eq!(w.resource::<Ragdolls>().root_whose(bodies[0]), Some(None));
+        step(&mut w, 1);
+        for (k, (now, then)) in apart(&w).iter().zip(&was).enumerate() {
+            assert!((now - then).abs() < 0.1, "part {k} was {then} from its root, now {now}");
+        }
+        let physics = &w.resource::<Props>().physics;
+        let (root, going) = (physics.pose(bodies[0]).unwrap().0, physics.world.bodies[bodies[0]].linvel());
+        assert!(root.x > 19.5 && going.x > 5.0 && going.z.abs() < 1.0, "{root} going {going}");
     }
 }

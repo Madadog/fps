@@ -599,12 +599,20 @@ impl Warps {
     /// last frame and where it is now (the simulation's bodies, stepped
     /// along with the ends). With nothing moved, exactly [`Warps::pass`].
     pub fn pass_swept(&self, from: Vec3, to: Vec3) -> Option<Passage> {
+        self.pass_swept_where(from, to, |_| true)
+    }
+
+    /// [`Warps::pass_swept`], of the ends `counts` lets count (by their
+    /// places in [`Warps::gates`]) only: what's let pass the others as if
+    /// they weren't there (a warp's own frame its own pair, a body held
+    /// where it is by a joint every one).
+    pub fn pass_swept_where(&self, from: Vec3, to: Vec3, counts: impl Fn(u32) -> bool) -> Option<Passage> {
         if self.gates.is_empty() {
             return None;
         }
         let mut best: Option<(u32, Crossing)> = None;
         for (i, g) in self.gates.iter().enumerate() {
-            if !self.open(i as u32) {
+            if !self.open(i as u32) || !counts(i as u32) {
                 continue;
             }
             let start = if g.moved() { g.carry.point(from) } else { from };
@@ -639,10 +647,22 @@ impl Warps {
     /// count. A surface flush with an end, or up to [`FLUSH`] in front of
     /// it, is in its hole.
     pub fn beyond(&self, middle: Vec3, point: Vec3) -> bool {
+        self.beyond_where(middle, point, |_| true)
+    }
+
+    /// [`Warps::beyond`], of the holes of the ends `counts` lets count (by
+    /// their places in [`Warps::gates`]) only.
+    pub fn beyond_where(&self, middle: Vec3, point: Vec3, counts: impl Fn(u32) -> bool) -> bool {
         if self.gates.is_empty() {
             return false;
         }
-        (0..self.gates.len()).any(|i| self.cross(i, middle, point, FLUSH, HOLE_INSET, true).is_some() && self.open(i as u32))
+        (0..self.gates.len()).any(|i| self.cross(i, middle, point, FLUSH, HOLE_INSET, true).is_some() && self.open(i as u32) && counts(i as u32))
+    }
+
+    /// Whether the end `i` is the end `id` (a warp's, as [`Gate::id`]) or
+    /// that one's twin: of the same pair.
+    pub fn of_pair(&self, i: u32, id: u64) -> bool {
+        self.gate(i).is_some_and(|g| g.id == id || self.gate(g.twin).is_some_and(|t| t.id == id))
     }
 
     /// How far along the way from `from` to `to` a ray that doesn't go

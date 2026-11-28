@@ -254,6 +254,7 @@ use crate::models::{HIPS, Shape, srgb};
 use crate::physics::{self, Physics};
 use crate::player::{self, EYE, GRAVITY, HALF, MoveMode, PIVOT, Player, PlayerSet, RADIUS, Seat, wrap};
 use crate::procedural::pull::{Field, Frame, Pull};
+use crate::procedural::warp::Passage;
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, Level, MainCamera, MazeEntity, PlayerSettings};
 
@@ -1146,6 +1147,11 @@ pub struct Vehicle {
     /// always.
     pub frame: Frame,
     pub gravity: Vec3,
+    /// How far its frame was turned back about the up this frame, coming
+    /// level again in a level world after a warp turned it
+    /// ([`Ride::warped`]): its headings in it (its facing, its riders')
+    /// turned on as far, so they face as they did.
+    pub reframed: f32,
     /// Being turned back over (after lying the wrong way up).
     flipping: bool,
     /// At least half its wheels on something, or the helicopter on its skids.
@@ -1428,6 +1434,7 @@ impl Vehicle {
             lean: 0.0,
             stand: 0.0,
             tilt: Vec2::ZERO,
+            reframed: 0.0,
             kick: false,
             flip: 0.0,
             rotor: 0.0,
@@ -1850,6 +1857,23 @@ impl Vehicle {
         self.expect = None;
     }
 
+    /// Gone through a warp in the steps just taken, before it's followed:
+    /// what it knows of where it was and how it was going taken through
+    /// with it (see [`Ride::warped`]).
+    pub fn warped(&mut self, p: &Passage) {
+        (self.pos, self.rot, self.vel, self.ang) = (p.point(self.pos), p.rot(self.rot), p.vel(self.vel), p.dir(self.ang));
+        // (Its frame turned as it's turned: up for it isn't up there, it
+        // comes round as it goes on, as it does on the ground or in the air.)
+        (self.frame, self.gravity, self.dent) = (p.frame(self.frame), p.dir(self.gravity), p.dir(self.dent));
+        self.expect = self.expect.map(|e| p.vel(e));
+        for foot in &mut self.feet {
+            (foot.at, foot.from, foot.to) = (p.point(foot.at), p.point(foot.from), p.point(foot.to));
+        }
+        for (at, dv) in &mut self.knocks {
+            (*at, *dv) = (p.point(*at), p.dir(*dv));
+        }
+    }
+
     /// Knocked at `point`, its speed changing by `dv` (a blast, a shove):
     /// at the next step. Off-centre, it's set turning.
     pub fn knock(&mut self, point: Vec3, dv: Vec3) {
@@ -1859,7 +1883,7 @@ impl Vehicle {
     /// A new frame, before its steps: changing gear by hand (once however
     /// many steps it takes), and nothing run into yet.
     pub fn begin(&mut self, c: Controls) {
-        self.crash = 0.0;
+        (self.crash, self.reframed) = (0.0, 0.0);
         // (A kickflip asked for now, or none: not one left over from before.)
         self.kick = c.flip && self.kind == Kind::Skateboard;
         let gears = self.spec().gears.len() as i8;
@@ -1910,7 +1934,14 @@ impl Vehicle {
         f.gravity = f.pull.accel() * scale;
         self.gravity = f.pull.accel();
         let rate = if self.grounded { REFRAME.0 } else { REFRAME.1 };
-        self.frame.follow(physics.field().up(f.pos), rate * h);
+        let upright = self.frame.follow(physics.field().up(f.pos), rate * h);
+        // (In a level world, upright again after a warp turned it, its
+        // frame's the world's again: as the body's is, [`player::keep_upright`].)
+        if upright && !self.frame.level() && physics.field().level() {
+            let by = Frame::LEVEL.yaw(self.frame.facing(0.0));
+            (self.facing, self.reframed) = (wrap(self.facing + by), wrap(self.reframed + by));
+            self.frame = Frame::LEVEL;
+        }
         // What it ran into in the last step.
         if let Some(e) = self.expect.take() {
             self.crashed(f.vel - e);
@@ -3919,6 +3950,27 @@ const CRASH_WEAR: f32 = 0.6;
 const WRECK_BLAST: (f32, f32, f32) = (6.0, 80.0, 14.0);
 
 impl Ride {
+    /// Gone through a warp in the steps just taken (its body's on the other
+    /// side already, going on as `p` has it, [`crate::physics::Physics::step_with`]),
+    /// before it's followed: all it knows of where it was and how it was
+    /// going taken through with it, so the turn on the way is no turn of
+    /// its own (its facing, its driver's view: they turn with its frame),
+    /// and the change in its speed no crash and no jolt. Whoever's in it
+    /// comes along with it, sat where they were.
+    pub fn warped(&mut self, p: &Passage) {
+        self.v.warped(p);
+        self.was = p.vel(self.was);
+        for sway in &mut self.sways {
+            sway.was = sway.was.map(|w| p.vel(w));
+        }
+        self.blow = self.blow.map(|(at, k)| (p.point(at), k));
+        // (Nearer where it's going, or further, it's somewhere else now.)
+        for crew in &mut self.crew {
+            crew.out = crew.out.map(|at| p.point(at));
+            crew.pilot.nearest = None;
+        }
+    }
+
     /// The share of its health `damage` takes, as the settings say (none:
     /// it doesn't take it; a wreck does, but not from the blast that
     /// wrecked it).
@@ -5732,6 +5784,9 @@ pub(crate) fn ride_along(
     let turned = wrap(p.heading - driving.heading);
     if !(settings.steer_by_camera && k == 0) && !walks {
         p.yaw += turned;
+    } else if v.reframed != 0.0 {
+        // (Its frame come level again, the view's yaw in it too.)
+        p.yaw += v.reframed;
     }
     driving.heading = p.heading;
     // Getting in, in first person: the view comes round to look ahead out
@@ -10439,6 +10494,9 @@ mod tests {
             v.begin(c);
             let water = self.world.water;
             self.physics.step_with(DT, |p, h| v.step(p, water, c, driven, h));
+            if let Some((_, p)) = self.physics.warped.iter().find(|(b, _)| Some(*b) == v.body) {
+                v.warped(p);
+            }
             v.follow(&self.physics);
         }
 
@@ -15065,5 +15123,99 @@ mod tests {
         let b = brain(&mut w, who);
         assert!(b.vehicle.is_none() && b.body.seat.is_none() && b.knocked, "{:?}", b.vehicle);
         assert!(w.get::<Ride>(e).unwrap().crew.is_empty());
+    }
+
+    #[test]
+    fn a_car_driven_through_a_doorway_of_warps_drives_on_from_the_other_end() {
+        // Driven at a pair of warps' ends 4 m wide stood on the floor, the
+        // first across its way 40 m ahead, the other 100 m east facing
+        // east: out of that one going east as fast, no crash, its wheels
+        // still turning, on its wheels, and driving on that way.
+        use crate::procedural::warp::{Gate, Warps, facing};
+        let mut world = floor(Vec::new());
+        let half = Vec2::new(2.0, 1.5);
+        let door = |at: Vec3, front: Vec3| Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), half);
+        world.physics.set_warps(&Warps::with_pairs(&[(door(Vec3::new(0.0, 1.5, -40.0), Vec3::Z), door(Vec3::new(100.0, 1.5, 0.0), Vec3::X))]));
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, NOTHING, 0.5);
+        let mut through = None;
+        for frame in 0..600 {
+            let (speed, spins) = (v.speed(), v.spins);
+            world.frame(&mut v, AHEAD, true);
+            if !world.physics.warped.is_empty() {
+                through = Some((frame, speed, spins));
+                break;
+            }
+        }
+        let (_, speed, spins) = through.expect("went through");
+        assert!(speed > 8.0 && v.pos.x > 99.0 && v.pos.z.abs() < 1.0, "{speed} {}", v.pos);
+        assert!((v.speed() - speed).abs() < 1.0 && v.ahead().distance(Vec3::X) < 0.02, "going {} ({}) after {speed}", v.speed(), v.ahead());
+        assert!(v.crash < CRASH_SAFE * 0.3 && v.spins.iter().zip(spins).all(|(s, was)| (s - was).abs() < 3.0 && s.abs() > 5.0), "crash {} spins {:?} from {spins:?}", v.crash, v.spins);
+        run(&mut v, &mut world, AHEAD, 2.0);
+        assert!(v.grounded && v.pos.x > 120.0 && v.pos.z.abs() < 1.0 && v.ahead().distance(Vec3::X) < 0.05, "{} heading {}", v.pos, v.ahead());
+        assert!(v.frame == Frame::LEVEL && v.pos.y.abs() < 0.1, "{:?} at {}", v.frame, v.pos);
+    }
+
+    #[test]
+    fn a_car_driven_onto_a_big_warp_in_the_floor_drops_in() {
+        // A warp's end 6 m by 8 m lying on the floor ahead, its twin up on
+        // its own facing east: driven onto it, the car's wheels find no
+        // floor there and it falls in, and out of the other end.
+        use crate::procedural::warp::{Gate, Warps, facing};
+        let mut world = floor(Vec::new());
+        let half = Vec2::new(3.0, 4.0);
+        let hole = Gate::new(Vec3::new(0.0, 0.0, -30.0), facing(Vec3::Y, Vec3::Y, Vec3::NEG_Z), half);
+        let out = Gate::new(Vec3::new(80.0, 6.0, 0.0), facing(Vec3::X, Vec3::Y, Vec3::NEG_Z), half);
+        world.physics.set_warps(&Warps::with_pairs(&[(hole, out)]));
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, NOTHING, 0.5);
+        let mut went = false;
+        for _ in 0..600 {
+            world.frame(&mut v, Controls { throttle: 0.5, ..AHEAD }, true);
+            went |= !world.physics.warped.is_empty();
+            if went {
+                break;
+            }
+            // (Not driving on over it.)
+            assert!(v.pos.z > -34.5, "drove over it to {}", v.pos);
+        }
+        assert!(went && v.pos.x > 79.0, "at {}", v.pos);
+    }
+
+    #[test]
+    fn a_car_towing_a_crate_on_a_rope_through_a_doorway_of_warps_takes_it_along() {
+        // A crate roped behind a car driven through a doorway of warps: the
+        // two go through together, in the same step and the same way (once
+        // the middle of them both has), the crate coming out behind the
+        // far end as far as it was short of the near one, and is towed on
+        // after the car.
+        use crate::physics::{End, JointSettings};
+        use crate::procedural::warp::{Gate, Warps, facing};
+        let mut world = floor(Vec::new());
+        let half = Vec2::new(2.0, 1.5);
+        let door = |at: Vec3, front: Vec3| Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), half);
+        world.physics.set_warps(&Warps::with_pairs(&[(door(Vec3::new(0.0, 1.5, -40.0), Vec3::Z), door(Vec3::new(100.0, 1.5, 0.0), Vec3::X))]));
+        let mut v = Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, NOTHING, 0.5);
+        let car = v.body.unwrap();
+        let towed = world.physics.add_built(crate::physics::Shape::Box(Vec3::splat(0.5)), crate::physics::Stuff::Crate, Vec3::new(0.0, 0.25, 6.0), Quat::IDENTITY, false);
+        let rope = (End { body: car, point: Vec3::new(0.0, 0.5, 2.3), normal: Vec3::Z }, End { body: towed, point: Vec3::new(0.0, 0.25, 5.75), normal: Vec3::NEG_Z });
+        world.physics.join(crate::physics::Joint::Rope, rope.0, rope.1, &JointSettings::default()).expect("roped");
+        let mut went = None;
+        for _ in 0..900 {
+            world.frame(&mut v, Controls { throttle: 0.6, ..AHEAD }, true);
+            if !world.physics.warped.is_empty() {
+                went = Some(world.physics.warped.clone());
+                break;
+            }
+        }
+        let went = went.expect("went through");
+        assert!(went.len() == 2 && went.iter().any(|w| w.0 == car) && went.iter().any(|w| w.0 == towed) && went[0].1 == went[1].1, "{went:?}");
+        // (Behind the far end, as it was in front of the near one.)
+        let behind = world.physics.pose(towed).unwrap().0;
+        assert!(behind.x < 100.0 && behind.z.abs() < 1.0, "{behind}");
+        run(&mut v, &mut world, Controls { throttle: 0.6, ..AHEAD }, 3.0);
+        let (at, car_at) = (world.physics.pose(towed).unwrap().0, v.pos);
+        assert!(at.x > 105.0 && at.distance(car_at) < 6.5 && at.z.abs() < 1.5, "the crate's at {at}, the car at {car_at}");
     }
 }

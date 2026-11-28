@@ -157,8 +157,21 @@ struct StandIn {
 
 /// Further than this (m) from where it was after the last step, a creature
 /// has been put somewhere else entirely (fallen off the world and back):
-/// its joints come off.
+/// its joints come off. (With warps about, further than a warp's end is
+/// taken to have moved in a frame, [`crate::warps::JUMP`]: it went through
+/// one, and what held it can't follow it.)
 const JUMP: f32 = 10.0;
+
+/// What went through a warp in the simulation ([`Props::warped`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Went {
+    Prop(Entity),
+    Vehicle(Entity),
+    /// A ragdoll, by whose it is (none: a corpse's).
+    Ragdoll(Option<crate::ragdoll::Owner>),
+    /// A warp's end (a framed one that falls), through another pair.
+    Warp(Entity),
+}
 
 /// The simulation, kept between frames, and what's in it.
 #[derive(Resource, Default)]
@@ -180,6 +193,12 @@ pub struct Props {
     /// Blows the props have taken since they were last looked at: which,
     /// where, which way and how hard it threw (m/s), how much it did.
     hits: Vec<(Entity, Vec3, Vec3, f32)>,
+    /// What went through a warp in this frame's steps, and how (see
+    /// [`Physics::step_with`]): filled by [`simulate`], emptied as it
+    /// begins. A prop, a vehicle or a warp's end by its entity, a ragdoll
+    /// by whose it is, each once (all of what's joined together through
+    /// one by the same passage).
+    pub warped: Vec<(Went, crate::procedural::warp::Passage)>,
     /// Whose each body is.
     owner: HashMap<RigidBodyHandle, Entity>,
     /// The characters' capsules (the player's under None), how long their
@@ -577,7 +596,11 @@ pub fn spawn_crate(commands: &mut Commands, assets: &PropAssets, meshes: &mut As
 /// vehicles in it (making, dropping and switching off what's needed).
 /// While it's paused (`still`), the characters are put straight there: the
 /// next step mustn't sweep them all the way from where they were.
-fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &mut Creature)>, rides: &mut Query<(Entity, &mut Ride)>, still: bool) {
+///
+/// (With warps about, one that's gone further since the last step than it
+/// could have gone, through one, is put straight there too, so its body
+/// doesn't sweep everything between there and here out of its way.)
+fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &mut Creature)>, rides: &mut Query<(Entity, &mut Ride)>, still: bool, warps: bool) {
     let Props { physics, characters, vehicles, .. } = props;
     let mut seen: Vec<Option<Entity>> = Vec::new();
     let mut put = |who: Option<Entity>, body: &Player, solid: bool| {
@@ -588,7 +611,8 @@ fn movers(props: &mut Props, player: &Player, creatures: &Query<(Entity, &mut Cr
         let entry = characters.get(&who).copied().filter(|(_, h, c)| *h == half && *c == cylinder);
         let handle = match entry {
             Some((h, ..)) => {
-                if still {
+                let jumped = warps && physics.pose(h).is_some_and(|(at, _)| at.distance(body.pos) > crate::warps::JUMP);
+                if still || jumped {
                     physics.place(h, body.pos, stood);
                 } else {
                     physics.move_to(h, body.pos, stood);
@@ -656,12 +680,18 @@ pub fn creature_pose(brain: &crate::enemies::Brain) -> (Vec3, Quat) {
 /// held them gone), or that are gone or dead themselves, or have been put
 /// somewhere else entirely ([`JUMP`]), taken out, with whatever joints
 /// they had; the rest's creatures marked as held ([`crate::enemies::Brain::tied`]).
-fn untether(state: &mut Props, creatures: &mut Query<(Entity, &mut Creature)>) {
+///
+/// (With warps about, one lying limp isn't taken to have been put
+/// anywhere: its ragdoll goes through one with what it's joined to, its
+/// joints holding it, [`Physics::step_with`].)
+fn untether(state: &mut Props, creatures: &mut Query<(Entity, &mut Creature)>, warps: bool) {
     let Props { physics, joins, stand_ins, .. } = state;
     let joints = &physics.world.impulse_joints;
     let joined: Vec<Entity> = joins.iter().filter(|j| joints.get(j.handle).is_some()).flat_map(|j| [Some(j.a), j.b]).flatten().collect();
+    let jump = if warps { crate::warps::JUMP } else { JUMP };
     stand_ins.retain(|e, s| {
-        let here = creatures.get(*e).is_ok_and(|(_, c)| c.brain.alive() && c.brain.body.pos.distance(s.last) < JUMP);
+        let near = |b: &crate::enemies::Brain| b.body.pos.distance(s.last) < jump || (warps && b.limp);
+        let here = creatures.get(*e).is_ok_and(|(_, c)| c.brain.alive() && near(&c.brain));
         let keep = here && joined.contains(e);
         if !keep {
             physics.remove(s.body);
@@ -807,6 +837,7 @@ pub(crate) fn simulate(
     (settings, mut readout, swell): (Res<PhysicsSettings>, ResMut<PhysicsReadout>, Option<ResMut<crate::swell::Swell>>),
 ) {
     let state = &mut *state;
+    state.warped.clear();
     // A new world: its surfaces (the old props went with the old one), made
     // off to the side.
     let new_world = current.as_ref().is_some_and(|c| c.is_changed());
@@ -861,7 +892,7 @@ pub(crate) fn simulate(
     }
     // (And creatures no joint holds any more, out; or gone, and the joints
     // that held them.)
-    untether(state, &mut creatures);
+    untether(state, &mut creatures, !world.warps.is_empty());
     let joints = &state.physics.world.impulse_joints;
     state.joins.retain(|j| joints.get(j.handle).is_some());
     // The Physics page's settings, as soon as they change (the menu's open
@@ -884,12 +915,18 @@ pub(crate) fn simulate(
     // Paused, nothing moves (but what's knocked keeps the knock for later,
     // and what's spawned meanwhile joins the boxes).
     let still = !game.simulating();
-    movers(state, &player, &creatures, &mut rides, still);
+    movers(state, &player, &creatures, &mut rides, still, !world.warps.is_empty());
     let stepping = state.surfaces.is_none() && !still;
     tether(state, &creatures, ragdolls.as_deref(), dt, stepping);
-    // Touches and knocks name last frame's boxes.
+    // Touches and knocks name last frame's boxes: the props', then the
+    // vehicles' (not here), then the bars of warps' frames.
     let order = std::mem::take(&mut state.order);
-    let body = |k: u32| order.get(k as usize).and_then(|e| props.get(*e).ok()).map(|(_, p, ..)| p.body);
+    let bars: Vec<Option<RigidBodyHandle>> = state.frames.iter().map(|e| state.physics.warp_body(e.to_bits())).collect();
+    let first_bar = order.len() + state.riders.len();
+    let body = |k: u32| match order.get(k as usize) {
+        Some(e) => props.get(*e).ok().map(|(_, p, ..)| p.body),
+        None => (k as usize).checked_sub(first_bar).and_then(|i| bars.get(i).copied().flatten()),
+    };
     // (What's knocked by a shot or a blast or thrown is hurt by that, not
     // by how suddenly it's set going.)
     let mut kicked = Vec::new();
@@ -934,16 +971,25 @@ pub(crate) fn simulate(
     if stepping {
         // What's built to stand put to sleep, its surfaces in.
         state.physics.settle();
+        // (The warps' ends as the collision world has them: what goes into
+        // one goes through it in the steps.)
+        state.physics.set_warps(&world.warps);
         // The vehicles' wheels and engines push them before each step.
         let water = world.water;
-        let mut rides: Vec<Mut<Ride>> = rides.iter_mut().map(|(_, r)| r).collect();
+        let mut rides: Vec<(Entity, Mut<Ride>)> = rides.iter_mut().collect();
         state.physics.step_with(dt, |physics, h| {
-            for ride in rides.iter_mut() {
+            for (_, ride) in rides.iter_mut() {
                 let (c, driven) = (ride.controls, ride.driven);
                 ride.v.step(physics, water, c, driven, h);
             }
         });
-        for ride in rides.iter_mut() {
+        // What went through a warp takes what it knows of where it was
+        // with it (a vehicle before it's followed: its turn on the way is
+        // no turn of its own, its change of speed no crash).
+        if !state.physics.warped.is_empty() {
+            went_through(state, &mut rides, ragdolls.as_deref());
+        }
+        for (_, ride) in rides.iter_mut() {
             ride.v.follow(&state.physics);
         }
         readout.record(state.physics.last);
@@ -1030,6 +1076,28 @@ pub(crate) fn simulate(
     // The creatures held by joints, where they've had them go (against the
     // props where they are now).
     pull_back(state, &mut creatures, &mut world, dt);
+}
+
+/// What went through a warp in the steps just taken ([`Physics::warped`]),
+/// each once, in [`Props::warped`]; and what each knows of where it was
+/// and how it was going taken through with it: a prop's speed last frame
+/// (else the change in it would be a knock), a vehicle's all ([`Ride::warped`]).
+fn went_through(state: &mut Props, rides: &mut [(Entity, Mut<Ride>)], ragdolls: Option<&crate::ragdoll::Ragdolls>) {
+    for (body, p) in state.physics.warped.clone() {
+        if let Some(&e) = state.owner.get(&body) {
+            if let Some(was) = state.speeds.get_mut(&body) {
+                *was = p.vel(*was);
+            }
+            state.warped.push((Went::Prop(e), p));
+        } else if let Some((e, ride)) = rides.iter_mut().find(|(_, r)| r.v.body == Some(body)) {
+            ride.warped(&p);
+            state.warped.push((Went::Vehicle(*e), p));
+        } else if let Some(id) = state.physics.world.bodies.get(body).and_then(physics::warp_of) {
+            state.warped.extend(Entity::try_from_bits(id).map(|e| (Went::Warp(e), p)));
+        } else if let Some(owner) = ragdolls.and_then(|r| r.root_whose(body)) {
+            state.warped.push((Went::Ragdoll(owner), p));
+        }
+    }
 }
 
 /// `blow` (a prop, where, which way and how hard it threw, how much it
@@ -1696,5 +1764,59 @@ mod tests {
         assert!(back.translation.distance(there.translation) < 1e-5, "{} not {}", back.translation, there.translation);
         assert!(back.rotation.angle_between(there.rotation) < 1e-4);
         assert!((back.scale - there.scale).length() < 1e-5, "{}", back.scale);
+    }
+
+    #[test]
+    fn a_crate_sent_into_a_warp_on_a_wall_comes_out_of_its_twin_going_the_same_speed_unhurt() {
+        // Along the floor fast into a warp's end flat on a wall (its face to
+        // the west at x = 5), whose twin stands on the floor to the south
+        // facing south: out of that going south as fast, its knock not a
+        // knock, unhurt and unheard; and said to have gone through. (The
+        // end on the wall reaching a little under the floor: one only down
+        // to it has its hole's edge, a little inside it, as a sill.)
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::procedural::warp::{Gate, Warps, facing};
+        let (mut w, _) = yard(&[]);
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let mut tris = vec![[p(-50.0, 0.0, -50.0), p(50.0, 0.0, 50.0), p(50.0, 0.0, -50.0)], [p(-50.0, 0.0, -50.0), p(-50.0, 0.0, 50.0), p(50.0, 0.0, 50.0)]];
+        // (The wall's face, and its top.)
+        tris.extend([[p(5.0, 0.0, -6.0), p(5.0, 3.0, -6.0), p(5.0, 3.0, 6.0)], [p(5.0, 0.0, -6.0), p(5.0, 3.0, 6.0), p(5.0, 0.0, 6.0)]]);
+        w.resource_mut::<Props>().physics.set_world(&tris);
+        let half = Vec2::new(0.6, 0.75);
+        let (wall, out) = (Gate::new(p(5.0, 0.7, 0.0), facing(Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z), half), Gate::new(p(0.0, 0.7, 8.0), facing(Vec3::Z, Vec3::Y, Vec3::NEG_Z), half));
+        w.resource_mut::<CollisionWorld>().warps = Warps::with_pairs(&[(wall, out)]);
+        w.resource_mut::<Player>().pos = p(0.0, HALF + RADIUS, -20.0);
+        let made = w
+            .run_system_once(|mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::splat(0.5)), Stuff::Ice, Vec3::new(3.0, 0.25, 0.1), Quat::IDENTITY)
+            })
+            .unwrap();
+        for _ in 0..10 {
+            w.run_system_once(simulate).unwrap();
+        }
+        let body = w.get::<Prop>(made).unwrap().body;
+        w.resource_mut::<Props>().set_going(body, Vec3::X * 14.0);
+        let (mut going, mut through) = (Vec3::ZERO, None);
+        for frame in 0..30 {
+            w.run_system_once(simulate).unwrap();
+            let props = w.resource::<Props>();
+            let v = props.physics.world.bodies[body].linvel();
+            if let Some((went, passage)) = props.warped.first() {
+                through = Some((frame, *went, passage.gate, going, v));
+                break;
+            }
+            going = v;
+        }
+        let (_, went, gate, before, after) = through.expect("went through");
+        assert!(went == Went::Prop(made) && gate == 0 && before.x > 12.0, "{went:?} {gate} {before}");
+        assert!(after.distance(Vec3::Z * before.x) < 0.5, "going {before} in, {after} out");
+        for _ in 0..20 {
+            w.run_system_once(simulate).unwrap();
+        }
+        let props = w.resource::<Props>();
+        let at = props.physics.pose(body).unwrap().0;
+        assert!(at.z > 9.0 && at.x.abs() < 0.7 && (at.y - 0.25).abs() < 0.05, "out at {at}");
+        assert!(props.hits.iter().all(|h| h.0 != made), "hurt: {:?}", props.hits);
+        assert!(!w.resource::<Sfx>().asked(Sound::Thud), "heard");
     }
 }

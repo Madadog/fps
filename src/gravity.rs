@@ -1706,27 +1706,13 @@ mod tests {
         w
     }
 
-    /// A frame: the gun, the simulation's step, the warps' ends set. And,
-    /// standing in for the simulation's own going through warps (not this
-    /// file's to do), each prop whose middle crossed an open end in the step
-    /// put out of the other, as it would be.
+    /// A frame: the gun, the simulation's step (which takes what crossed an
+    /// open end out of the other), the warps' ends set.
     fn frame(w: &mut World) {
         use bevy::ecs::system::RunSystemOnce;
         w.run_system_once(wield).unwrap();
-        let mut props = w.query::<&Prop>();
-        let bodies: Vec<RigidBodyHandle> = props.iter(w).map(|p| p.body).collect();
-        let middle = |w: &World, b: RigidBodyHandle| w.resource::<Props>().physics.world.bodies.get(b).map(|b| b.center_of_mass());
-        let was: Vec<Option<Vec3>> = bodies.iter().map(|b| middle(w, *b)).collect();
         w.run_system_once(crate::props::simulate).unwrap();
         w.run_system_once(crate::vehicles::register).unwrap();
-        for (&body, was) in bodies.iter().zip(was) {
-            let (Some(was), Some(now)) = (was, middle(w, body)) else { continue };
-            let Some(p) = w.resource::<CollisionWorld>().warps.pass_swept(was, now) else { continue };
-            let mut props = w.resource_mut::<Props>();
-            let b = &props.physics.world.bodies[body];
-            let (rot, vel, spin) = (*b.rotation(), b.linvel(), b.angvel());
-            props.physics.set_motion(body, p.landed(now), p.rot(rot), p.vel(vel), p.dir(spin));
-        }
         w.run_system_once(crate::warps::sync).unwrap();
     }
 
