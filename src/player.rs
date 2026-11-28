@@ -1485,7 +1485,8 @@ fn movement(
         }
         if cam.righting && dt > 0.0 {
             let up = world.pull.up(cam.pos);
-            cam.righting = right_view(&mut cam.frame, &mut cam.yaw, &mut cam.pitch, up, RIGHTING * dt.min(0.05), world.pull.level()).is_none();
+            let (step, level) = (dt.min(0.05), world.pull.level());
+            cam.righting = right_view(&mut cam.frame, &mut cam.yaw, &mut cam.pitch, up, (RIGHTING * step, share_in(settings.turn_ease, step)), level).is_none();
         }
     }
     // A vehicle moves the body; lying limp (or dead), the ragdoll does.
@@ -1576,11 +1577,12 @@ fn movement(
 /// on the ground or off it (and no faster than those, still). (How the
 /// body goes isn't held up by it: see [`upright`].) In a level world it
 /// stays the world's own, exactly; one that's turned is brought back to it.
-/// Come out of a warp turned, it's brought round as [`right`] has it.
+/// Come out of a warp turned, it's brought round as [`right`] has it, eased
+/// the same.
 pub fn keep_upright(p: &mut Player, world: &CollisionWorld, ease: f32, dt: f32) {
     let dt = dt.max(0.0);
     if p.righting {
-        right(p, world, dt);
+        right(p, world, ease, dt);
         return;
     }
     if world.pull.level() {
@@ -1653,9 +1655,12 @@ fn held(frame: Frame, yaw: &mut f32, pitch: &mut f32, seen: Quat) {
 /// the way that keeps the line of sight where it is ([`right_view`]),
 /// whatever the settings say: the view only rolls about it, and tips up or
 /// down along it to where it'll look from upright, never swinging through
-/// looking straight up or down on the way. Driving a creature (the view's
-/// that one's), the frame just comes round. Upright, it's done.
-fn right(p: &mut Player, world: &CollisionWorld, dt: f32) {
+/// looking straight up or down on the way. Eased (`ease`, s) as
+/// [`keep_upright`] eases the view round after down where down turns
+/// ([`share_in`]: no faster than it went, but slowing as it gets there
+/// rather than stopping dead). Driving a creature (the view's that one's),
+/// the frame just comes round. Upright, it's done.
+fn right(p: &mut Player, world: &CollisionWorld, ease: f32, dt: f32) {
     let level = world.pull.level();
     let pull = if level { Pull::LEVEL } else { world.pull.at(p.pos) };
     let now = p.up();
@@ -1672,12 +1677,12 @@ fn right(p: &mut Player, world: &CollisionWorld, dt: f32) {
     } else {
         RIGHTING
     };
-    let most = rate * dt;
+    let (most, share) = (rate * dt, share_in(ease, dt));
     let by = if p.puppet {
-        let there = p.frame.follow(pull.up, most);
+        let there = p.frame.follow(pull.up, if off <= RIGHTED { off } else { most.min(off * share) });
         there.then(|| if level { Frame::LEVEL.yaw(p.frame.facing(0.0)) } else { 0.0 })
     } else {
-        right_view(&mut p.frame, &mut p.yaw, &mut p.pitch, pull.up, most, level)
+        right_view(&mut p.frame, &mut p.yaw, &mut p.pitch, pull.up, (most, share), level)
     };
     let Some(by) = by else { return };
     // (Its headings as they lie in the world's own axes now, in a level
@@ -1692,14 +1697,26 @@ fn right(p: &mut Player, world: &CollisionWorld, dt: f32) {
     p.righting = false;
 }
 
+/// The share of the rest of the way round a view comes in `dt`, eased over
+/// `ease` (s: [`PlayerSettings::turn_ease`]; about two thirds of it in that
+/// long): all of it, with none.
+fn share_in(ease: f32, dt: f32) -> f32 {
+    if ease > 0.0 { 1.0 - (-dt / ease).exp() } else { 1.0 }
+}
+
+/// A view righting itself, eased, is there once it's this near (rad: a
+/// tenth of a degree, which nobody sees it come the rest of the way by).
+const RIGHTED: f32 = 2e-3;
+
 /// A view's frame (and its `yaw` and `pitch` in it) brought round towards
-/// `up`, no further than about `most` (radians) this time, after a warp
+/// `up`, no further than about `most.0` (radians) this time, nor than the
+/// share `most.1` of the rest of the way ([`share_in`]), after a warp
 /// turned it ([`righted`]), its line of sight held as it comes ([`held`]).
 /// Some once it's there (in a level world, `level`, with the world's own
 /// axes exactly), saying how far round headings in it turned getting there
 /// (its yaw's been worked out again already: any other heading wants that
 /// added); None while it's still on the way.
-fn right_view(frame: &mut Frame, yaw: &mut f32, pitch: &mut f32, up: Vec3, most: f32, level: bool) -> Option<f32> {
+fn right_view(frame: &mut Frame, yaw: &mut f32, pitch: &mut f32, up: Vec3, most: (f32, f32), level: bool) -> Option<f32> {
     let (was, seen) = (*frame, frame.look(*yaw, *pitch));
     let (to, there) = righted(was, seen, up, most);
     frame.follow(to, f32::INFINITY);
@@ -1715,13 +1732,14 @@ fn right_view(frame: &mut Frame, yaw: &mut f32, pitch: &mut f32, up: Vec3, most:
 
 /// The way up a view's frame (`frame`, the view turned `look` in it) is to
 /// be brought round to next, righting itself after a warp: towards `up`, no
-/// further than about `most` (radians), by the way that keeps the line of
-/// sight as it is. The view only rolls about that line, and tips up or down
+/// further than about `most.0` (radians) nor than the share `most.1` of
+/// what's left (till that's next to nothing, [`RIGHTED`], and it's there),
+/// by the way that keeps the line of sight as it is. The view only rolls about that line, and tips up or down
 /// along it to where it'll look from upright, both a share of the way
 /// there; and whether that's all the way. (So upside down it rolls over
 /// about where it looks, rather than tipping over through looking straight
 /// up or down; looking all but straight up or down, it doesn't roll.)
-fn righted(frame: Frame, look: Quat, up: Vec3, most: f32) -> (Vec3, bool) {
+fn righted(frame: Frame, look: Quat, up: Vec3, (most, share): (f32, f32)) -> (Vec3, bool) {
     let (sight, top) = (look * Vec3::NEG_Z, look * Vec3::Y);
     // (The frame's up is the top of the view tipped that far towards its
     // line of sight: up by the pitch.)
@@ -1733,6 +1751,7 @@ fn righted(frame: Frame, look: Quat, up: Vec3, most: f32) -> (Vec3, bool) {
     let wanted = if want.abs() < 1.55 { (up - sight * rise).try_normalize().unwrap_or(top) } else { top };
     let roll = top.cross(wanted).dot(sight).atan2(top.dot(wanted));
     let left = roll.abs().max((want - pitch).abs());
+    let most = if left <= RIGHTED { left } else { most.min(left * share) };
     if left <= most {
         return (up, true);
     }
@@ -5455,6 +5474,40 @@ mod tests {
             // Down on the floor in the end, standing.
             hold(&mut p, &mut world, &settings, MoveInput::default(), 120);
             assert!(p.grounded && p.pos.x < 10.0 && (p.pos.y - (HALF + RADIUS)).abs() < 0.02, "at {}", p.pos);
+        }
+
+        #[test]
+        fn righting_itself_the_view_is_eased_as_the_settings_ease_it_where_down_turns() {
+            // Fallen through the floor and out of the wall, turned a quarter
+            // of the way over: with no easing it comes round at one rate
+            // and stops dead; eased, as fast at first, then each step less
+            // than the one before, and there in the end all the same, the
+            // line of sight kept all the while.
+            let turns = |ease: f32| {
+                let (mut p, mut world) = dropped(3.0, -0.6);
+                let settings = PlayerSettings::default();
+                until_through(&mut p, &mut world, &settings);
+                let sight = p.own_look() * Vec3::NEG_Z;
+                let (mut by, mut up) = (Vec::new(), p.up());
+                while p.righting {
+                    step_eased(&mut p, &mut world, &settings, MoveInput::default(), ease, DT);
+                    by.push(up.angle_between(p.up()));
+                    up = p.up();
+                    assert!((p.own_look() * Vec3::NEG_Z).angle_between(sight) < 1f32.to_radians() && by.len() < 600, "{ease}: {} steps", by.len());
+                }
+                assert!(p.frame == Frame::LEVEL, "{ease}: up {}", p.up());
+                by
+            };
+            let (plain, eased) = (turns(0.0), turns(0.25));
+            let even = plain[1..plain.len() - 1].iter().all(|a| (a - plain[1]).abs() < 0.2 * plain[1]);
+            assert!(even && plain[plain.len() - 2] > 0.5 * plain[1], "{plain:?}");
+            // (Ten steps at a time, to see past the grain of such small
+            // angles: over its last second each ten turn a good deal less
+            // than the ten before, down to next to nothing, where the grain
+            // is all there is to see.)
+            assert!(eased.len() > plain.len() + 60 && eased[0] <= plain[1] * 1.2, "{} steps against {}: {eased:?}", eased.len(), plain.len());
+            let tens: Vec<f32> = eased[eased.len() - 60..].chunks(10).map(|c| c.iter().sum()).collect();
+            assert!(tens.windows(2).take(3).all(|w| w[1] < 0.75 * w[0]) && tens[4].max(tens[5]) < 0.02 * plain[1] * 10.0, "{tens:?}");
         }
 
         #[test]
