@@ -1751,11 +1751,21 @@ fn righted(frame: Frame, look: Quat, up: Vec3, (most, share): (f32, f32)) -> (Ve
     let wanted = if want.abs() < 1.55 { (up - sight * rise).try_normalize().unwrap_or(top) } else { top };
     let roll = top.cross(wanted).dot(sight).atan2(top.dot(wanted));
     let left = roll.abs().max((want - pitch).abs());
-    let most = if left <= RIGHTED { left } else { most.min(left * share) };
-    if left <= most {
-        return (up, true);
+    let step = |left: f32| if left <= RIGHTED { left } else { most.min(left * share) };
+    if left <= step(left) {
+        // (Looking all but straight up or down, upright is a degree or so
+        // past where the line of sight can be held to: a view looks no
+        // further up than it can. Eased, that's come by as the rest was,
+        // the frame on its own and the view giving way, not in a jump now
+        // the rest is done.)
+        let now = frame.up();
+        let off = now.angle_between(up);
+        if share >= 1.0 || off <= step(off) {
+            return (up, true);
+        }
+        return ((now + (up - now) * (step(off) / off)).normalize_or(up), false);
     }
-    let k = most / left;
+    let k = step(left) / left;
     let (pitch, top) = (pitch + (want - pitch) * k, Quat::from_axis_angle(sight, roll * k) * top);
     (sight * pitch.sin() + top * pitch.cos(), false)
 }
@@ -5508,6 +5518,26 @@ mod tests {
             assert!(eased.len() > plain.len() + 60 && eased[0] <= plain[1] * 1.2, "{} steps against {}: {eased:?}", eased.len(), plain.len());
             let tens: Vec<f32> = eased[eased.len() - 60..].chunks(10).map(|c| c.iter().sum()).collect();
             assert!(tens.windows(2).take(3).all(|w| w[1] < 0.75 * w[0]) && tens[4].max(tens[5]) < 0.02 * plain[1] * 10.0, "{tens:?}");
+        }
+
+        #[test]
+        fn righting_itself_eased_the_view_never_jumps_at_the_end_even_looking_straight_up() {
+            // Looking level as it falls in, it comes out looking straight
+            // up: further up than a view can look once it's upright, by a
+            // degree or so. Eased, that last degree's come by as gently as
+            // the rest, not in a jump once the rest is done.
+            let (mut p, mut world) = dropped(3.0, 0.0);
+            let settings = PlayerSettings::default();
+            until_through(&mut p, &mut world, &settings);
+            let (mut was, mut turned) = (p.own_look(), Vec::new());
+            while p.righting {
+                step_eased(&mut p, &mut world, &settings, MoveInput::default(), 0.25, DT);
+                turned.push(p.own_look().angle_between(was));
+                was = p.own_look();
+                assert!(turned.len() < 900, "still righting after {} steps", turned.len());
+            }
+            let last = &turned[turned.len() - 20..];
+            assert!(p.frame == Frame::LEVEL && last.iter().all(|a| *a < 2.0 * RIGHTED), "{last:?}");
         }
 
         #[test]
