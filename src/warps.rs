@@ -233,8 +233,9 @@ fn frame_mesh(half: Vec2, thick: f32) -> Mesh {
 }
 
 /// Both ends of the pair `end` is one of made as `pair` says from now on
-/// (their size, which ways they go, their frames, whether they fall): their
-/// bodies made again where they are now, at rest, and their looks (the
+/// (their size, which ways they go, their frames, whether they fall): the
+/// bodies they have made over where they are, so what's joined to them or
+/// carrying them keeps hold ([`crate::physics::Physics::alter_warp`]), and their looks (the
 /// surfaces kept, with whatever's drawn on them; their meshes made again).
 /// Done once the commands are.
 #[allow(dead_code)]
@@ -279,14 +280,19 @@ fn remake(world: &mut World, end: Entity, pair: Pair) {
     let pair = pair.limited();
     let Some(warp) = world.get::<Warp>(end).copied() else { return };
     let placed = world.get::<Transform>(end).map_or((Vec3::ZERO, Quat::IDENTITY), |t| (t.translation, t.rotation));
-    let mut props = world.resource_mut::<Props>();
-    let (pos, rot) = props.physics.pose(warp.body).unwrap_or(placed);
-    props.physics.remove(warp.body);
-    // (What leant on its frame, or lay on it, falls.)
-    props.physics.wake_near(pos, 3.0);
-    let body = props.physics.add_warp(pos, rot, pair.half(), pair.bars(), pair.falling(), end.to_bits());
+    // (In the body it has: what's joined to it, and whoever's carrying it,
+    // keep hold. Only if its frame or whether it falls has changed: with no
+    // frame its size is nothing to its body.)
+    let had = warp.pair.limited();
+    if (had.bars(), had.falling()) != (pair.bars(), pair.falling()) || (pair.frame && had.size != pair.size) {
+        let mut props = world.resource_mut::<Props>();
+        let pos = props.physics.pose(warp.body).map_or(placed.0, |p| p.0);
+        props.physics.alter_warp(warp.body, pair.half(), pair.bars(), pair.falling());
+        // (What leant on its frame, or lay on it, falls.)
+        props.physics.wake_near(pos, 3.0);
+    }
     if let Some(mut w) = world.get_mut::<Warp>(end) {
-        (w.pair, w.body) = (pair, body);
+        w.pair = pair;
     }
     let mut meshes = world.resource_mut::<Assets<Mesh>>();
     let quad = meshes.add(Rectangle::from_size(pair.size));
@@ -598,12 +604,15 @@ mod tests {
         let [a, b] = pair(&mut w, Pair::default(), door(Vec3::new(0.0, 1.2, 0.0), Vec3::Z), door(Vec3::new(8.0, 1.2, 0.0), Vec3::NEG_X));
         frame(&mut w);
         let surface = w.get::<Children>(a).unwrap().iter().find(|c| w.get::<Surface>(*c).is_some()).unwrap();
+        let bodies = [a, b].map(|e| w.get::<Warp>(e).unwrap().body);
         let wide = Pair { size: Vec2::new(3.0, 1.0), frame: true, two_way: false, falls: false };
         w.run_system_once(move |mut commands: Commands| alter(&mut commands, b, wide)).unwrap();
         frame(&mut w);
-        for e in [a, b] {
+        for (e, body) in [a, b].into_iter().zip(bodies) {
             let warp = *w.get::<Warp>(e).unwrap();
             assert_eq!(warp.pair, wide);
+            // (In the body it had: what's joined to it keeps hold.)
+            assert_eq!(warp.body, body);
             assert_eq!(w.resource::<Props>().physics.world.bodies[warp.body].colliders().len(), 4);
             let kids: Vec<Entity> = w.get::<Children>(e).unwrap().iter().collect();
             assert!(kids.iter().filter(|c| w.get::<Frame>(**c).is_some()).count() == 1 && kids.iter().filter(|c| w.get::<Surface>(**c).is_some()).count() == 1);
@@ -622,10 +631,27 @@ mod tests {
         let (ia, ib) = (ends.gate(a).unwrap(), ends.gate(b).unwrap());
         assert!(world.warps.gates()[ia as usize].half == Vec2::new(1.5, 0.5) && world.warps.open(ia) && !world.warps.open(ib));
         assert_eq!(world.boxes().len(), 8);
+        // Made to fall, an end falls (the far one: the player's standing in
+        // the near one's frame); made to stay put again, it stops where it's
+        // got to, still in the body it had.
+        w.run_system_once(move |mut commands: Commands| alter(&mut commands, a, Pair { falls: true, ..wide })).unwrap();
+        for _ in 0..12 {
+            frame(&mut w);
+        }
+        let fell = w.resource::<Props>().physics.pose(bodies[1]).unwrap().0;
+        assert!(fell.y < 1.15 && !w.resource::<Props>().physics.frozen(bodies[1]), "at {fell}");
+        w.run_system_once(move |mut commands: Commands| alter(&mut commands, a, wide)).unwrap();
+        frame(&mut w);
+        let stopped = w.resource::<Props>().physics.pose(bodies[1]).unwrap().0;
+        for _ in 0..20 {
+            frame(&mut w);
+        }
+        assert!(w.resource::<Props>().physics.frozen(bodies[1]) && w.resource::<Props>().physics.pose(bodies[1]).unwrap().0 == stopped && w.get::<Warp>(b).unwrap().body == bodies[1]);
         // Frameless again: the bars gone.
         w.run_system_once(move |mut commands: Commands| alter(&mut commands, a, Pair::default())).unwrap();
         frame(&mut w);
         assert!(w.resource::<CollisionWorld>().boxes().is_empty());
+        assert!([a, b].into_iter().zip(bodies).all(|(e, body)| w.get::<Warp>(e).unwrap().body == body && w.resource::<Props>().physics.world.bodies[body].colliders().is_empty()));
         assert!(w.get::<Children>(a).unwrap().iter().all(|c| w.get::<Frame>(c).is_none()));
         // Sizes are kept within their limits.
         assert_eq!(Pair { size: Vec2::new(0.01, 40.0), ..default() }.limited().size, Vec2::new(Pair::LEAST, Pair::MOST));

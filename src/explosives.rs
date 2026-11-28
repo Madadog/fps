@@ -609,6 +609,25 @@ pub fn detonate(
                 cubes.harm(k as u32, nearest, way * speed, blast.damage * f);
             }
         }
+        // The frames of warps that fall: knocked as props are, each once, by
+        // whichever of its bars the blast is felt most at (one that stays
+        // put isn't moved by a knock).
+        let mut frames: Vec<(Entity, u32, Vec3, Vec3)> = Vec::new();
+        for k in cubes.count()..world.boxes().len() {
+            let Some(end) = cubes.warp(k as u32) else { continue };
+            let obb = world.boxes()[k];
+            let Some((nearest, way, f)) = knocked(&mut world, &blast, &images, &obb) else { continue };
+            let speed = blast.push * f * (LIGHT / obb.mass.max(1.0)).sqrt().clamp(0.2, 1.6);
+            let knock = (end, k as u32, nearest, way * (speed * obb.mass));
+            match frames.iter_mut().find(|had| had.0 == end) {
+                Some(had) if had.3.length_squared() < knock.3.length_squared() => *had = knock,
+                Some(_) => {}
+                None => frames.push(knock),
+            }
+        }
+        for (_, k, at, knock) in frames {
+            cubes.kick(k, at, knock);
+        }
         // Vehicles (one blowing up just now isn't thrown by its own blast:
         // it hops, [`crate::vehicles`]).
         for mut ride in &mut rides {

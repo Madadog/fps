@@ -308,6 +308,19 @@ fn collider(shape: Shape) -> ColliderBuilder {
     }
 }
 
+/// The four bars of a warp's end's frame (`thick`, round an end `half` its
+/// size each way), in the end's own axes: steel, met as props are.
+fn warp_bars(half: Vec2, thick: f32) -> impl Iterator<Item = ColliderBuilder> {
+    crate::procedural::warp::bars(half, thick).into_iter().map(|(middle, h)| {
+        ColliderBuilder::cuboid(h.x, h.y, h.z)
+            .translation(middle)
+            .density(Stuff::Steel.density())
+            .friction(Stuff::Steel.friction())
+            .restitution(Stuff::Steel.bounce())
+            .collision_groups(groups(PROPS, PROPS | WORLD | CHARACTERS | VEHICLES | LIMBS))
+    })
+}
+
 /// How the joints are made: a motor's speed (rad/s), a spring's stiffness
 /// (N/m) and damping (N·s/m), how far a slider goes either way (m).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1198,16 +1211,45 @@ impl Physics {
             return self.world.insert_body(body);
         };
         let body = self.world.insert_body(body);
-        for (middle, h) in crate::procedural::warp::bars(half, thick) {
-            let bar = ColliderBuilder::cuboid(h.x, h.y, h.z)
-                .translation(middle)
-                .density(Stuff::Steel.density())
-                .friction(Stuff::Steel.friction())
-                .restitution(Stuff::Steel.bounce())
-                .collision_groups(groups(PROPS, PROPS | WORLD | CHARACTERS | VEHICLES | LIMBS));
+        for bar in warp_bars(half, thick) {
             self.world.insert_collider(bar, Some(body));
         }
         body
+    }
+
+    /// A warp's end made over as its pair now says, in the body it has and
+    /// where it is: its frame's bars put on, taken off or made another
+    /// size (`half`, `bars`: as for [`Physics::add_warp`]), and made to fall
+    /// or to stay put. Whatever's joined to it keeps hold of it, as does
+    /// whoever's carrying it: a new body would be let go of by both.
+    pub fn alter_warp(&mut self, body: RigidBodyHandle, half: Vec2, bars: Option<f32>, falls: bool) {
+        let falls = falls && bars.is_some();
+        let Some(old) = self.world.bodies.get(body).map(|b| b.colliders().to_vec()) else { return };
+        for c in old {
+            self.world.remove_collider(c);
+        }
+        if let Some(thick) = bars {
+            for bar in warp_bars(half, thick) {
+                self.world.insert_collider(bar, Some(body));
+            }
+        }
+        // (Its new bars have no hook for another warp's hole yet: looked at
+        // afresh before the next step.)
+        self.holed.retain(|h| *h != body);
+        self.diving.retain(|h| *h != body);
+        let Some(b) = self.world.bodies.get_mut(body) else { return };
+        // (With no frame there's nothing to weigh: it's given a weight of
+        // its own, and doesn't fall when it's let go of.)
+        let heft = if bars.is_some() { MassProperties::new(Vec3::ZERO, 0.0, Vec3::ZERO) } else { MassProperties::new(Vec3::ZERO, 20.0, Vec3::splat(5.0)) };
+        b.set_additional_mass_properties(heft, true);
+        b.set_gravity_scale(if bars.is_some() { 1.0 } else { 0.0 }, true);
+        b.set_body_type(if falls { RigidBodyType::Dynamic } else { RigidBodyType::Fixed }, true);
+        if falls {
+            self.settings.tune(b);
+        } else {
+            b.set_linvel(Vec3::ZERO, false);
+            b.set_angvel(Vec3::ZERO, false);
+        }
     }
 
     /// Whether `body` is a warp's end's.
