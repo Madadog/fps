@@ -5631,7 +5631,7 @@ fn drive(
 /// After the step: the driver sits where the seat is now, and sees from
 /// there (or from behind); the HUD's numbers.
 #[allow(clippy::too_many_arguments)]
-fn ride_along(
+pub(crate) fn ride_along(
     time: Res<Time>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,

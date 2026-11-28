@@ -65,7 +65,8 @@ use crate::collision::{CollisionWorld, Contact, depenetrate_along, depenetrate_c
 use crate::combat::Weapon;
 use crate::enemies::Landed;
 use crate::javelin::{Flight, LEAD};
-use crate::procedural::pull::Frame;
+use crate::procedural::pull::{Frame, Pull};
+use crate::procedural::warp::{Map, Passage};
 use crate::sfx::{Sfx, Sound};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, OutOfBounds, PlayerSettings};
 
@@ -530,6 +531,45 @@ pub struct Player {
     /// What the body's within a hair of, standing where its going left it
     /// (only where up isn't the same everywhere: see [`touching`]).
     near: Vec<Contact>,
+    /// The warps the body's middle went through in its last step ([`step`],
+    /// [`step_eased`], [`carry`]: set afresh by each; [`pulled`], which
+    /// comes after a step, adds to it): the map of each in turn, composed,
+    /// from where it was to where it is (None: it went through none). All
+    /// that's kept here in the world's axes (where it's going, its frame, a
+    /// dash's way, the rope's far end, the last blow) has been taken through
+    /// already; whatever else keeps something about the body in the world's
+    /// axes (a creature's mind, a rope) maps it by this.
+    pub warped: Option<Map>,
+    /// Come out of a warp turned (in through the floor, out of a wall), its
+    /// frame's coming round to the way up again ([`keep_upright`]), the
+    /// line of sight held as it does whatever the settings say, in every
+    /// mode; meanwhile it moves stood upright already ([`upright`]).
+    pub righting: bool,
+    /// Where its eye really is, if that's through a warp its middle isn't
+    /// (falling feet first into one, the middle goes through before the
+    /// eye: [`find_eye`]): [`Player::eye`], [`Player::look_rotation`] and
+    /// (in first person) [`Player::sight`] are mapped through it. None,
+    /// nearly always.
+    pub through: Option<Across>,
+    /// Seen from behind (on foot, in a vehicle, or driving a creature), how
+    /// [`Player::pivot`] is moved and turned from the body's own space by
+    /// the warps between the body's middle and it: the crosshair's line goes
+    /// on from it so. None, nearly always.
+    pub pivot_through: Option<Map>,
+    /// And the camera, as the view last placed it.
+    camera_through: Option<Map>,
+}
+
+/// An eye through a warp its body's middle isn't through
+/// ([`Player::through`]): the end the line from the middle to it went into
+/// (by its place in [`crate::procedural::warp::Warps::gates`] then, and by
+/// its [`crate::procedural::warp::Gate::id`]), and the map from the body's
+/// side to the eye's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Across {
+    pub gate: u32,
+    pub end: u64,
+    pub map: Map,
 }
 
 impl Player {
@@ -544,7 +584,16 @@ impl Player {
         if self.puppet { self.driven } else { self.frame }
     }
 
+    /// Where the eye is: [`Player::own_eye`], through the warp it's through
+    /// if it's through one its middle isn't ([`Player::through`]).
     pub fn eye(&self) -> Vec3 {
+        let eye = self.own_eye();
+        self.through.map_or(eye, |a| a.map.point(eye))
+    }
+
+    /// Where the eye would be with no warp between it and the body's middle:
+    /// over the middle walking, at it otherwise.
+    pub fn own_eye(&self) -> Vec3 {
         match self.mode {
             MoveMode::Walk => self.pos + self.up() * (EYE - self.crouch),
             _ => self.pos,
@@ -578,8 +627,20 @@ impl Player {
     /// with its heading already: [`crate::vehicles`]), so the view's fixed
     /// in the cab (the arthropod's as it would be untilted: [`Seat::tilt`]);
     /// in one that holds the view in its frame ([`Seat::framed`]), in third
-    /// person too.
+    /// person too. Turned as the eye is, if that's through a warp its middle
+    /// isn't ([`Player::through`]; not driving a creature: the view's that
+    /// one's then).
     pub fn look_rotation(&self) -> Quat {
+        let look = self.own_look();
+        match self.through {
+            Some(a) if !self.puppet => a.map.rot(look),
+            _ => look,
+        }
+    }
+
+    /// [`Player::look_rotation`] with no warp between the eye and the body's
+    /// middle: in the body's own space, that it moves in.
+    fn own_look(&self) -> Quat {
         match self.seat {
             // (In the vehicle's own axes, not the body's.)
             Some(seat) if (!self.third_person || seat.framed) && !self.puppet => {
@@ -592,13 +653,17 @@ impl Player {
     /// Where the crosshair's line of sight starts, and which way it goes:
     /// from the eye, or in third person from the pivot (the line from the
     /// camera through the pivot, without the part behind the body); from
-    /// the free camera, if it's out.
+    /// the free camera, if it's out. (Each where it really is, warps and
+    /// all: [`Player::through`], [`Player::pivot_through`].)
     pub fn sight(&self) -> (Vec3, Vec3) {
         if let Some(free) = self.free {
             return (free.pos, free.look() * Vec3::NEG_Z);
         }
-        let from = if self.third_person || self.puppet { self.pivot } else { self.eye() };
-        (from, self.look_rotation() * Vec3::NEG_Z)
+        if self.third_person || self.puppet {
+            let along = self.own_look() * Vec3::NEG_Z;
+            return (self.pivot, self.pivot_through.map_or(along, |m| m.dir(along)));
+        }
+        (self.eye(), self.look_rotation() * Vec3::NEG_Z)
     }
 
     /// The body can be seen: from behind it (in third person, or driving a
@@ -634,7 +699,8 @@ impl Player {
         if mode == self.mode {
             return;
         }
-        let eye = self.eye();
+        let eye = self.own_eye();
+        self.through = None;
         if self.mode != MoveMode::Noclip {
             self.prev_mode = self.mode;
         }
@@ -702,6 +768,7 @@ impl Player {
         self.glider = None;
         self.rope = None;
         self.trail.clear();
+        (self.through, self.righting) = (None, false);
     }
 
     /// Out of a seat (stepped out, or thrown from it): standing with the
@@ -714,6 +781,7 @@ impl Player {
         self.crouch = 0.0;
         (self.pos, self.vel) = (at, vel);
         (self.grounded, self.ground_body, self.coast) = (false, None, false);
+        (self.through, self.righting) = (None, false);
         (self.heading, self.turn) = (if self.third_person { heading } else { self.yaw }, 0.0);
     }
 
@@ -899,8 +967,9 @@ impl Rope {
 }
 
 /// The free camera: where it is, which way it looks (`yaw` and `pitch` in
-/// `frame`: the view's as it was let out, kept wherever it goes), and the
-/// weapon put away while it's out.
+/// `frame`: the view's as it was let out, kept wherever it goes, unless a
+/// warp turns it: then it comes round to the way up where it is, as a
+/// flying body's does), and the weapon put away while it's out.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FreeCam {
     pub pos: Vec3,
@@ -908,6 +977,7 @@ pub struct FreeCam {
     pub pitch: f32,
     pub frame: Frame,
     stowed: Weapon,
+    righting: bool,
 }
 
 impl FreeCam {
@@ -925,7 +995,9 @@ pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Player>()
-            .add_systems(Update, (mouse_look, mode_keys, aim, movement, update_camera).chain().in_set(PlayerSet));
+            .add_systems(Update, (mouse_look, mode_keys, aim, movement, update_camera).chain().in_set(PlayerSet))
+            .configure_sets(Update, ViewSet.after(PlayerSet).after(crate::vehicles::ride_along).after(crate::warps::WarpSet).before(crate::combat::WeaponSet))
+            .add_systems(Update, seat_view.in_set(ViewSet));
     }
 }
 
@@ -1011,8 +1083,12 @@ fn mode_keys(
             }
             None => {
                 let at = cameras.iter().next().map_or(player.eye(), |c| c.translation);
+                // (Looking as the camera looks, through whatever warp's
+                // between it and the body: then it comes round.)
                 let (yaw, pitch, frame) = (player.yaw, player.pitch, player.view_frame());
-                player.free = Some(FreeCam { pos: at, yaw, pitch, frame, stowed: settings.weapon });
+                let frame = player.camera_through.map_or(frame, |m| m.frame(frame));
+                let righting = player.camera_through.is_some();
+                player.free = Some(FreeCam { pos: at, yaw, pitch, frame, stowed: settings.weapon, righting });
                 settings.weapon = Weapon::Empty;
             }
         }
@@ -1112,7 +1188,18 @@ fn movement(
         let up = axis(&[KeyCode::Space], &[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]);
         let wish = (cam.look() * Vec3::new(right, 0.0, -ahead) + cam.frame.up() * up).normalize_or_zero();
         let fast = if pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) { 3.0 } else { 1.0 };
-        cam.pos += wish * settings.fly_speed * fast * dt;
+        let to = cam.pos + wish * settings.fly_speed * fast * dt;
+        // (Through walls, but through warps as anything else goes: out of
+        // the other end, turned as it turns things, and coming round to the
+        // way up there, the line of sight held.)
+        match world.warps.pass(cam.pos, to) {
+            Some(pass) => (cam.pos, cam.frame, cam.righting) = (pass.landed(to), pass.frame(cam.frame), true),
+            None => cam.pos = to,
+        }
+        if cam.righting && dt > 0.0 {
+            let up = world.pull.up(cam.pos);
+            cam.righting = right_view(&mut cam.frame, &mut cam.yaw, &mut cam.pitch, up, RIGHTING * dt.min(0.05), world.pull.level()).is_none();
+        }
     }
     // A vehicle moves the body; lying limp (or dead), the ragdoll does.
     // (And it's landed on nothing: a fall's felt once.) Dead and not yet
@@ -1202,8 +1289,13 @@ fn movement(
 /// on the ground or off it (and no faster than those, still). (How the
 /// body goes isn't held up by it: see [`upright`].) In a level world it
 /// stays the world's own, exactly; one that's turned is brought back to it.
+/// Come out of a warp turned, it's brought round as [`right`] has it.
 pub fn keep_upright(p: &mut Player, world: &CollisionWorld, ease: f32, dt: f32) {
     let dt = dt.max(0.0);
+    if p.righting {
+        right(p, world, dt);
+        return;
+    }
     if world.pull.level() {
         if !p.frame.level() && p.frame.follow(Vec3::Y, RIGHTING * dt) {
             // (Turned only about up now: the headings as they lie in the
@@ -1241,19 +1333,140 @@ pub fn keep_upright(p: &mut Player, world: &CollisionWorld, ease: f32, dt: f32) 
 }
 
 /// The view held looking the way it did while the body's frame came round
-/// from `was` to where it is now ([`PlayerSettings::hold_look`]): its yaw
-/// and pitch worked out again in the new frame, so the line of sight stays
-/// put and only the roll about it changes (no further up or down than the
-/// mouse can look, though: straight up or down is as near as it gets).
-pub fn hold_look(p: &mut Player, was: Frame) {
+/// from `was` to where it is now ([`PlayerSettings::hold_look`]), `seen`
+/// being how the view was turned then: its yaw and pitch worked out again
+/// in the new frame, so the line of sight stays put and only the roll about
+/// it changes ([`held`]).
+pub fn hold_look(p: &mut Player, was: Frame, seen: Quat) {
     if p.frame == was {
         return;
     }
-    let sight = was.look(p.yaw, p.pitch) * Vec3::NEG_Z;
+    held(p.frame, &mut p.yaw, &mut p.pitch, seen);
+}
+
+/// `yaw` and `pitch` worked out again in `frame` so that the view looks
+/// along the line it did when it was turned `seen`, only its roll about
+/// that line changing: no further up or down than the mouse can look,
+/// though (straight up or down is as near as it gets), and looking all but
+/// straight up or down, facing the way the top of the view leans from it
+/// (as near as can be to how it was turned).
+fn held(frame: Frame, yaw: &mut f32, pitch: &mut f32, seen: Quat) {
+    let sight = seen * Vec3::NEG_Z;
+    let toward = if frame.flat(sight).length_squared() > 1e-4 { sight } else { seen * Vec3::Y * -frame.rise(sight).signum() };
     // (The yaw kept as near as it was, not wrapped: it's only ever been
     // turned, never wrapped, by the mouse.)
-    p.yaw += wrap(p.frame.yaw(sight) - p.yaw);
-    p.pitch = p.frame.rise(sight).clamp(-1.0, 1.0).asin().clamp(-1.55, 1.55);
+    *yaw += wrap(frame.yaw(toward) - *yaw);
+    *pitch = frame.rise(sight).clamp(-1.0, 1.0).asin().clamp(-1.55, 1.55);
+}
+
+/// [`keep_upright`] for a body come out of a warp turned
+/// ([`Player::righting`]): its frame brought round to the way up where it
+/// is as fast as it would be (in a level world at [`RIGHTING`]; in one
+/// whose masses pull, faster on the ground or about to land on it), but by
+/// the way that keeps the line of sight where it is ([`right_view`]),
+/// whatever the settings say: the view only rolls about it, and tips up or
+/// down along it to where it'll look from upright, never swinging through
+/// looking straight up or down on the way. Driving a creature (the view's
+/// that one's), the frame just comes round. Upright, it's done.
+fn right(p: &mut Player, world: &CollisionWorld, dt: f32) {
+    let level = world.pull.level();
+    let pull = if level { Pull::LEVEL } else { world.pull.at(p.pos) };
+    let now = p.up();
+    let off = now.cross(pull.up).length().atan2(now.dot(pull.up));
+    let held = p.mode == MoveMode::Walk && (p.grounded || (p.riding && p.hover.is_some()));
+    let closing = -p.vel.dot(pull.up);
+    let rate = if level {
+        RIGHTING
+    } else if held {
+        FLIP
+    } else if p.mode == MoveMode::Walk && closing > 0.5 {
+        let landing = (pull.height - (HALF + RADIUS)).max(0.0) / closing;
+        (off / landing.max(1e-3)).clamp(RIGHTING, FLIP)
+    } else {
+        RIGHTING
+    };
+    let most = rate * dt;
+    let by = if p.puppet {
+        let there = p.frame.follow(pull.up, most);
+        there.then(|| if level { Frame::LEVEL.yaw(p.frame.facing(0.0)) } else { 0.0 })
+    } else {
+        right_view(&mut p.frame, &mut p.yaw, &mut p.pitch, pull.up, most, level)
+    };
+    let Some(by) = by else { return };
+    // (Its headings as they lie in the world's own axes now, in a level
+    // world: the yaw's been worked out again already.)
+    if level {
+        p.frame = Frame::LEVEL;
+        p.heading = wrap(p.heading + by);
+        if let Some(g) = &mut p.glider {
+            g.heading = wrap(g.heading + by);
+        }
+    }
+    p.righting = false;
+}
+
+/// A view's frame (and its `yaw` and `pitch` in it) brought round towards
+/// `up`, no further than about `most` (radians) this time, after a warp
+/// turned it ([`righted`]), its line of sight held as it comes ([`held`]).
+/// Some once it's there (in a level world, `level`, with the world's own
+/// axes exactly), saying how far round headings in it turned getting there
+/// (its yaw's been worked out again already: any other heading wants that
+/// added); None while it's still on the way.
+fn right_view(frame: &mut Frame, yaw: &mut f32, pitch: &mut f32, up: Vec3, most: f32, level: bool) -> Option<f32> {
+    let (was, seen) = (*frame, frame.look(*yaw, *pitch));
+    let (to, there) = righted(was, seen, up, most);
+    frame.follow(to, f32::INFINITY);
+    let by = there.then(|| if level { Frame::LEVEL.yaw(frame.facing(0.0)) } else { 0.0 });
+    if there && level {
+        *frame = Frame::LEVEL;
+    }
+    if *frame != was {
+        held(*frame, yaw, pitch, seen);
+    }
+    by
+}
+
+/// The way up a view's frame (`frame`, the view turned `look` in it) is to
+/// be brought round to next, righting itself after a warp: towards `up`, no
+/// further than about `most` (radians), by the way that keeps the line of
+/// sight as it is. The view only rolls about that line, and tips up or down
+/// along it to where it'll look from upright, both a share of the way
+/// there; and whether that's all the way. (So upside down it rolls over
+/// about where it looks, rather than tipping over through looking straight
+/// up or down; looking all but straight up or down, it doesn't roll.)
+fn righted(frame: Frame, look: Quat, up: Vec3, most: f32) -> (Vec3, bool) {
+    let (sight, top) = (look * Vec3::NEG_Z, look * Vec3::Y);
+    // (The frame's up is the top of the view tipped that far towards its
+    // line of sight: up by the pitch.)
+    let pitch = frame.rise(sight).clamp(-1.0, 1.0).asin();
+    let rise = up.dot(sight).clamp(-1.0, 1.0);
+    let want = rise.asin().clamp(-1.55, 1.55);
+    // (The top of the view as it'll be: the way up, square to the line of
+    // sight.)
+    let wanted = if want.abs() < 1.55 { (up - sight * rise).try_normalize().unwrap_or(top) } else { top };
+    let roll = top.cross(wanted).dot(sight).atan2(top.dot(wanted));
+    let left = roll.abs().max((want - pitch).abs());
+    if left <= most {
+        return (up, true);
+    }
+    let k = most / left;
+    let (pitch, top) = (pitch + (want - pitch) * k, Quat::from_axis_angle(sight, roll * k) * top);
+    (sight * pitch.sin() + top * pitch.cos(), false)
+}
+
+/// The frame `frame` stood upright with `up` up, turned about it so that
+/// the heading `yaw` faces where the view (turned `look`) looks across the
+/// ground there (or, looking all but straight up or down, where the top of
+/// the view leans from that): where the view comes round to, righting
+/// itself after a warp ([`right_view`]), and so how the body goes
+/// meanwhile ([`upright`]).
+fn aligned(frame: Frame, yaw: f32, look: Quat, up: Vec3) -> Frame {
+    let mut f = frame;
+    f.snap(up);
+    let sight = look * Vec3::NEG_Z;
+    let toward = if f.flat(sight).length_squared() > 1e-4 { sight } else { look * Vec3::Y * -f.rise(sight).signum() };
+    let by = wrap(f.yaw(toward) - yaw);
+    Frame((Quat::from_axis_angle(f.up(), by) * f.0).normalize())
 }
 
 /// The body's frame stood upright where it is now (by the shortest way
@@ -1262,9 +1475,19 @@ pub fn hold_look(p: &mut Player, was: Frame) {
 /// it falls and jumps, what's across its ground and which way its capsule
 /// stands), whichever way its own frame is still turned, coming round to
 /// it ([`keep_upright`]), as it's seen. The same, on the ground; exactly
-/// the body's own, in a level world.
+/// the body's own, in a level world. Righting itself after a warp, in any
+/// world, it's stood upright already, facing where the view looks
+/// ([`aligned`]: where the view's coming round to).
 pub fn upright(p: &Player, world: &CollisionWorld) -> Frame {
     let mut f = p.frame;
+    if p.righting {
+        let up = if world.pull.level() { Vec3::Y } else { world.pull.up(p.pos) };
+        if p.puppet {
+            f.snap(up);
+            return f;
+        }
+        return aligned(f, p.yaw, f.look(p.yaw, p.pitch), up);
+    }
     if !world.pull.level() {
         f.snap(world.pull.up(p.pos));
     }
@@ -1280,16 +1503,37 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
 /// [`step`], the body's frame (the view) eased round after down as it turns
 /// ([`keep_upright`]): the player's own, `ease` as the settings have it
 /// ([`PlayerSettings::turn_ease`]).
+///
+/// Its middle going through a warp on the way (but not in noclip, which
+/// goes through everything), all of it goes through ([`went_through`]) and
+/// it goes on from the other end; first of all, through any that moved over
+/// it since the frame before ([`Warps::swept`]). Then where its eye really
+/// is is worked out again ([`find_eye`]).
+///
+/// [`Warps::swept`]: crate::procedural::warp::Warps::swept
 pub fn step_eased(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, ease: f32, dt: f32) {
+    p.warped = None;
+    if p.mode != MoveMode::Noclip
+        && let Some(pass) = world.warps.swept(p.pos)
+    {
+        went_through(p, &pass, p.pos);
+    }
+    go(p, world, settings, input, ease, dt);
+    find_eye(p, world);
+}
+
+/// The going of [`step_eased`].
+fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, ease: f32, dt: f32) {
     let MoveInput { dir: input, sprint, up, down, crouch, jump, board, sling: holding } = input;
-    let was = p.frame;
+    let (righting, was, seen) = (p.righting, p.frame, p.frame.look(p.yaw, p.pitch));
     keep_upright(p, world, ease, dt);
     let held = match p.mode {
         MoveMode::Fly | MoveMode::Noclip => settings.hold_look,
         MoveMode::Walk => settings.hold_look && settings.hold_look_on_foot,
     };
-    if held && p.seat.is_none() && !p.puppet {
-        hold_look(p, was);
+    // (Righting after a warp, it's held already.)
+    if held && !righting && p.seat.is_none() && !p.puppet {
+        hold_look(p, was, seen);
     }
     p.cylinder = settings.body == BodyShape::Cylinder;
     p.touches.clear();
@@ -1346,7 +1590,7 @@ pub fn step_eased(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerS
                 let facing = if p.third_person { p.heading } else { p.yaw };
                 let ahead = f.facing(facing);
                 (p.dash, p.dash_wait) = (settings.dash_time, settings.dash_cooldown);
-                p.dash_dir = settings.dash_mode.way_in(f, p.look_rotation() * Vec3::NEG_Z, p.yaw, ahead, input);
+                p.dash_dir = settings.dash_mode.way_in(f, p.own_look() * Vec3::NEG_Z, p.yaw, ahead, input);
                 (p.can_dash, p.hopping, p.coast) = (false, false, false);
             }
             if p.dash > 0.0 {
@@ -1424,11 +1668,22 @@ pub fn step_eased(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerS
                 _ => Vec3::ZERO,
             };
             p.contacts.clear();
-            let falling = -f.rise(v);
+            let mut falling = -f.rise(v);
             let was = p.grounded;
             let mut moving = v + carry;
             let half = p.half();
-            move_body(world, p, &mut moving, dt, half, wish);
+            let went = move_body(world, p, &mut moving, dt, half, wish);
+            // (Through a warp on the way: what it rode along on, how fast it
+            // was falling and which way up it stands, as they are at the far
+            // end.)
+            let (f, carry) = match went {
+                Some(m) => {
+                    let f = upright(p, world);
+                    falling = -f.rise(m.dir(v));
+                    (f, m.dir(carry))
+                }
+                None => (f, carry),
+            };
             v = moving - carry;
             touching(world, p, f, half);
             let mut best = Vec3::ZERO;
@@ -1469,7 +1724,7 @@ pub fn step_eased(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerS
             // (Up and down along the frame's up, which comes round to
             // whatever's below as it goes.)
             let f = p.frame;
-            let look = p.look_rotation();
+            let look = p.own_look();
             let mut wish = look * Vec3::new(input.x, 0.0, -input.y);
             if up {
                 wish += f.up();
@@ -1485,11 +1740,15 @@ pub fn step_eased(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerS
             if let Some(rope) = &mut p.rope {
                 rope.hold(p.pos, &mut v, dt);
             }
+            // (In noclip through warps too, as through everything.)
+            let mut f = f;
             if noclip {
                 p.pos += v * dt;
             } else {
                 p.contacts.clear();
-                move_body(world, p, &mut v, dt, 0.0, wish);
+                if move_body(world, p, &mut v, dt, 0.0, wish).is_some() {
+                    f = p.frame;
+                }
             }
             p.vel = v;
             p.grounded = false;
@@ -1531,7 +1790,7 @@ fn swim(
     p.can_dash = true;
     (p.grounded, p.ground_body, p.hover, p.riding, p.coast, p.hopping) = (false, None, None, false, false, false);
     p.glider = None;
-    let mut wish = p.look_rotation() * Vec3::new(input.x, 0.0, -input.y);
+    let mut wish = p.own_look() * Vec3::new(input.x, 0.0, -input.y);
     if up {
         wish += Vec3::Y;
     }
@@ -1754,12 +2013,14 @@ fn glide(p: &mut Player, settings: &PlayerSettings, f: Frame, input: Vec2, gravi
 /// world, walls and all. It lets go when let go of, when it stalls, when the
 /// body falls behind (something in the way) or when the tip gets to the end
 /// of the arc; either way the body flies on at the speed it had, along the
-/// arc, and keeps it through the air ([`coast`]).
+/// arc, and keeps it through the air ([`coast`]). Carried through a warp,
+/// it lets go as it goes through, and flies on out of the other end.
 fn sling(p: &mut Player, world: &mut CollisionWorld, held: bool, dt: f32) {
     let Some(mut sl) = p.sling.take() else { return };
     (p.grounded, p.ground_body, p.hover, p.riding, p.dash, p.stuck_time) = (false, None, None, false, 0.0, 0.0);
     let mut arrived = false;
     let mut done = !held;
+    let mut went = None;
     if held {
         sl.speed = (sl.speed + sl.accel * dt).max(0.0);
         sl.s = (sl.s + sl.speed * dt).min(sl.end());
@@ -1771,12 +2032,13 @@ fn sling(p: &mut Player, world: &mut CollisionWorld, held: bool, dt: f32) {
             let pull = (target - p.pos) / dt;
             let mut v = pull;
             p.contacts.clear();
-            move_body(world, p, &mut v, dt, half, pull);
+            went = move_body(world, p, &mut v, dt, half, pull);
         }
-        arrived = sl.s >= sl.end();
-        done = arrived || sl.speed <= 0.0 || p.pos.distance(target) > LAG;
+        arrived = sl.s >= sl.end() && went.is_none();
+        done = arrived || went.is_some() || sl.speed <= 0.0 || p.pos.distance(target) > LAG;
     }
     let along = sl.flight.direction(sl.s);
+    let along = went.map_or(along, |m| m.dir(along));
     p.vel = along * sl.speed;
     let f = upright(p, world);
     let flat = f.flat(along);
@@ -1909,24 +2171,44 @@ fn under_board(world: &mut CollisionWorld, pos: Vec3, f: Frame, heading: f32, re
 /// Move with collisions in sub-steps no longer than half the radius, sliding
 /// along whatever we hit. Moving boxes count by how they move: one going
 /// away can be kept up with, one coming at us shoves us. Boxes get told how
-/// hard we press on them (`wish` is where we're trying to go).
-fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32, half: f32, wish: Vec3) {
+/// hard we press on them (`wish` is where we're trying to go). Its middle
+/// going through a warp on the way, it goes on from the far end
+/// ([`crossed`]): the warps' maps, composed, if it went through any.
+fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32, half: f32, wish: Vec3) -> Option<Map> {
     let steps = ((vel.length() * dt / (RADIUS * 0.5)).ceil() as usize).clamp(1, 32);
     let h = dt / steps as f32;
     let cylinder = p.cylinder && half > 0.0;
     // (Standing along the way up where it is.)
-    let f = upright(p, world);
-    let up = f.up();
+    let mut f = upright(p, world);
+    let mut up = f.up();
+    let (mut wish, mut went): (Vec3, Option<Map>) = (wish, None);
     for _ in 0..steps {
+        let from = p.pos;
         p.pos += *vel * h;
-        let first = p.contacts.len();
+        // (Looked at on the move itself, before it's pushed out of anything:
+        // gone into one flat on a wall, the wall behind would push it back
+        // out of the wall's far side before it ever crossed.)
+        if let Some(m) = crossed(world, p, from, vel) {
+            (wish, went) = (m.dir(wish), Some(went.map_or(m, |w| w.then(m))));
+            f = upright(p, world);
+            up = f.up();
+        }
+        let mut first = p.contacts.len();
         if cylinder {
             depenetrate_cylinder_along(world, &mut p.scratch, &mut p.pos, up, half, RADIUS, &mut p.contacts);
         } else {
             depenetrate_along(world, &mut p.scratch, &mut p.pos, up, half, RADIUS, &mut p.contacts);
         }
-        // (Up onto a low edge, it keeps going.)
-        let stepped = cylinder && step_up(world, p, f, half, first);
+        // (Up onto a low edge, it keeps going: through a warp, should that
+        // lift it into one.)
+        let lifted = p.pos;
+        let mut stepped = cylinder && step_up(world, p, f, half, first);
+        if stepped && let Some(m) = crossed(world, p, lifted, vel) {
+            (wish, went) = (m.dir(wish), Some(went.map_or(m, |w| w.then(m))));
+            f = upright(p, world);
+            up = f.up();
+            (first, stepped) = (p.contacts.len(), false);
+        }
         for c in &p.contacts[first..] {
             let n = c.normal;
             // How fast the surface comes our way.
@@ -1940,6 +2222,93 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
             }
         }
     }
+    went
+}
+
+/// The body's middle moved from `from` to where it is now: if that took it
+/// through an open warp's end, it's put out of the other end
+/// ([`went_through`]), `vel` going as it would go there; and that warp's
+/// map.
+fn crossed(world: &CollisionWorld, p: &mut Player, from: Vec3, vel: &mut Vec3) -> Option<Map> {
+    // (Not in noclip, which goes through everything.)
+    let pass = world.warps.pass(from, p.pos).filter(|_| p.mode != MoveMode::Noclip)?;
+    *vel = pass.vel(*vel);
+    Some(went_through(p, &pass, p.pos))
+}
+
+/// The body through a warp ([`Passage`]), its middle having gone on to `to`
+/// past the end's plane: put where `to` is out of the other end (a hair out
+/// of it), and all it keeps in the world's axes taken through with it
+/// (rule: what's remembered goes through too). Its velocity goes as the
+/// passage says (with the ends' own motion), its frame turned as the warp
+/// turns things (its yaw, pitch and heading are angles in that, and so stay
+/// as they are: the view looks out of the other end the matching way),
+/// coming round again to stand upright ([`Player::righting`]); and so its
+/// dash's way, what it last stood on (it's off its feet now), the rope's
+/// far end, the last blow. A javelin ridden is let go of, as letting go
+/// does: it flies on. Its eye's worked out again once it's moved
+/// ([`find_eye`]). [`Player::warped`] has the map added. The map.
+fn went_through(p: &mut Player, pass: &Passage, to: Vec3) -> Map {
+    let map = pass.map;
+    p.pos = pass.landed(to);
+    p.vel = pass.vel(p.vel);
+    p.frame = pass.frame(p.frame);
+    p.righting = true;
+    p.dash_dir = map.dir(p.dash_dir);
+    p.ground_normal = map.dir(p.ground_normal);
+    (p.grounded, p.ground_body) = (false, None);
+    // (What it met on the way here is the other side's: what's met at the
+    // far end is found there.)
+    p.contacts.clear();
+    p.near.clear();
+    p.through = None;
+    if let Some(sling) = p.sling.take() {
+        p.sling_end = Some(SlingEnd { sling, arrived: false });
+        p.coast = true;
+    }
+    // The rope held on through the warp, for the rest of this step: its far
+    // end seen where it is from the other end (the ropes' own part is what
+    // keeps a rope whole through warps).
+    if let Some(rope) = &mut p.rope {
+        (rope.anchor, rope.going) = (map.point(rope.anchor), map.dir(rope.going));
+    }
+    if let Some(blow) = &mut p.blow {
+        blow.push = match blow.push {
+            crate::ragdoll::Push::At { at, dv } => crate::ragdoll::Push::At { at: map.point(at), dv: map.dir(dv) },
+            crate::ragdoll::Push::Blast { at, radius, speed } => crate::ragdoll::Push::Blast { at: map.point(at), radius, speed },
+        };
+        blow.added = map.dir(blow.added);
+    }
+    p.warped = Some(p.warped.map_or(map, |w| w.then(map)));
+    map
+}
+
+/// Where the body's eye really is ([`Player::through`]), worked out once
+/// it's moved: if the straight line from its middle to where its eye would
+/// be goes into an open warp's end, through that warp (so that, falling
+/// feet first into one, the view goes on down through it seamlessly after
+/// the middle's gone through, looking out of the far end only once the eye
+/// gets there). If it was through one, and is still on the other side of
+/// that end's plane from the middle (coming round after a warp turned it,
+/// the eye swings round the middle, and may leave the end's rectangle
+/// sideways before it's back on the body's side), still through it, as the
+/// end is now. Else nowhere but where it is.
+pub fn find_eye(p: &mut Player, world: &CollisionWorld) {
+    if world.warps.is_empty() {
+        p.through = None;
+        return;
+    }
+    let (middle, eye) = (p.pos, p.own_eye());
+    if let Some(pass) = world.warps.pass(middle, eye) {
+        p.through = Some(Across { gate: pass.gate, end: pass.entrance().id, map: pass.map });
+        return;
+    }
+    let warps = &world.warps;
+    p.through = p.through.and_then(|a| {
+        let i = if warps.gate(a.gate).is_some_and(|g| g.id == a.end) { a.gate } else { warps.find(a.end)? };
+        let g = warps.gate(i)?;
+        (warps.open(i) && g.front(middle) * g.front(eye) < 0.0).then(|| Across { gate: i, end: a.end, map: warps.map(i) })
+    });
 }
 
 /// What the body's within a hair of as it stands, on foot (with its frame
@@ -1983,8 +2352,14 @@ fn crouch_to(p: &mut Player, world: &mut CollisionWorld, want: f32, dt: f32) {
             to = p.crouch;
         }
     }
+    let from = p.pos;
     p.pos -= up * (to - p.crouch);
     p.crouch = to;
+    // (Its middle moved, if only a little: through a warp, if that took it
+    // through one.)
+    if let Some(pass) = world.warps.pass(from, p.pos) {
+        went_through(p, &pass, p.pos);
+    }
 }
 
 /// Just on foot, the eye where it was in the air: if that leaves the feet
@@ -2018,38 +2393,60 @@ fn find_feet(p: &mut Player, world: &mut CollisionWorld) -> bool {
     if p.crouch + crouch > CROUCH {
         return false;
     }
+    let from = p.pos;
     p.pos = with_rise(f, p.pos, pos - crouch);
     p.crouch += crouch;
+    // (Moved onto its feet through a warp, should that have taken it
+    // through one.)
+    if let Some(pass) = world.warps.pass(from, p.pos) {
+        went_through(p, &pass, p.pos);
+    }
     true
 }
 
 /// Moved at `vel` for `dt` by something else (the gravity gun's hold):
 /// through nothing, sliding along what it meets; not walking, not falling
-/// (its frame still kept upright where it's taken).
+/// (its frame still kept upright where it's taken). Through warps as a step
+/// goes through them ([`step_eased`]).
 pub fn carry(p: &mut Player, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
+    p.warped = None;
+    let mut v = vel;
+    if p.mode != MoveMode::Noclip
+        && let Some(pass) = world.warps.swept(p.pos)
+    {
+        went_through(p, &pass, p.pos);
+        v = pass.vel(v);
+    }
     keep_upright(p, world, 0.0, dt);
     let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
-    let mut v = vel;
     p.contacts.clear();
     p.touches.clear();
-    move_body(world, p, &mut v, dt, half, vel);
+    let wish = v;
+    move_body(world, p, &mut v, dt, half, wish);
     p.vel = v;
     (p.grounded, p.ground_body, p.coast, p.dash, p.stuck_time) = (false, None, false, 0.0, 0.0);
+    find_eye(p, world);
 }
 
 /// Pulled `by` by a joint holding it ([`crate::props`]: its step, after the
 /// body's own), and sped up `dv` as it was pulled: moved through nothing,
 /// sliding along what it meets, and off its feet if that's enough (as
 /// [`Player::launch`] has it). What it met on the way isn't kept: the next
-/// step finds what it's against.
+/// step finds what it's against. Pulled through a warp, it goes through as
+/// a step would, and the warp's added to [`Player::warped`] (the step's
+/// already looked for any that moved over it).
 pub fn pulled(p: &mut Player, world: &mut CollisionWorld, by: Vec3, dv: Vec3, dt: f32) {
+    let mut dv = dv;
     if by.length_squared() > 1e-10 && dt > 0.0 {
         let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
         let (contacts, touches) = (p.contacts.len(), p.touches.len());
         let mut v = by / dt;
-        move_body(world, p, &mut v, dt, half, Vec3::ZERO);
+        if let Some(m) = move_body(world, p, &mut v, dt, half, Vec3::ZERO) {
+            dv = m.dir(dv);
+        }
         p.contacts.truncate(contacts);
         p.touches.truncate(touches);
+        find_eye(p, world);
     }
     p.launch(dv);
 }
@@ -2098,7 +2495,7 @@ fn update_camera(
         return;
     }
     // (In a vehicle, the view is placed once it has moved:
-    // [`crate::vehicles`].)
+    // [`crate::vehicles`], then [`seat_view`].)
     if player.seat.is_some() {
         return;
     }
@@ -2108,9 +2505,10 @@ fn update_camera(
         Some(g) if player.gliding() && !player.third_person => Quat::from_rotation_z(g.bank * 0.3),
         _ => Quat::IDENTITY,
     };
+    let look = turned(player.camera_through, player.own_look());
     for mut t in &mut cameras {
         t.translation = at;
-        t.rotation = player.look_rotation() * lean;
+        t.rotation = look * lean;
     }
 }
 
@@ -2119,15 +2517,27 @@ fn update_camera(
 /// between and easing back out after. On foot the pivot's off to the side
 /// as far as [`shoulder`] says (short of a wall that way), and aiming the
 /// camera comes in towards it, to the aiming distance.
+///
+/// With warps about, each where it really is: the eye where [`find_eye`]
+/// has it (worked out again here, for a body lying limp), and on from it
+/// the way over the head, to the side and back to the camera followed
+/// through whatever warps that goes into, every ray along it too
+/// ([`meets`]); so, stepping into one, the camera stays behind on the near
+/// side and the body's seen through the warp from there, and at the far
+/// end it keeps out of walls. (How the warps between turned the pivot and
+/// the camera is kept: [`Player::pivot_through`].) In a vehicle, what
+/// decides which side it's on is the vehicle's, and that's seen to after:
+/// [`seat_view`].
 pub fn view(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, dt: f32) -> Vec3 {
-    let look = p.look_rotation();
-    let eye = p.eye();
+    let own = p.own_look();
     let ease = 1.0 - (-4.0 * dt).exp();
     if !p.behind() || p.seat.is_some() {
         p.side = 0.0;
     }
+    (p.pivot_through, p.camera_through) = (None, None);
     if let Some(seat) = p.seat {
         // In a vehicle: from the seat, or following behind.
+        let look = own;
         if p.third_person {
             p.pivot = seat.pivot;
             let room = boom(world, seat.pivot, look, seat.distance);
@@ -2138,42 +2548,55 @@ pub fn view(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
             seat.eye
         }
     } else if p.behind() {
+        find_eye(p, world);
+        let (eye, mut map) = (p.eye(), p.through.map(|a| a.map));
         // Over the head (along its own up), unless something's in the way.
-        let (reach, above) = (PIVOT + 0.15, p.up());
-        let up = world.ray(eye, eye + above * reach).map_or(PIVOT, |h| (h.t * reach - 0.15).max(0.0));
-        let over = eye + above * up;
+        let (reach, above) = (PIVOT + 0.15, moved(map, p.up()));
+        let up = meets(world, eye, eye + above * reach).map_or(PIVOT, |t| (t * reach - 0.15).max(0.0));
+        let over;
+        (over, map) = along(world, eye, eye + above * up, map);
         // Off to the side (in third person: not lying limp, seen from
         // behind), coming round to where it's wanted, but pulled in at once
         // short of a wall that way.
         let aimed = p.aimed();
         let want = if p.third_person { shoulder(settings, aimed) } else { 0.0 };
         let mut side = p.side + (want - p.side) * (1.0 - (-14.0 * dt).exp());
+        let look = turned(map, own);
         if side != 0.0 {
             const GAP: f32 = 0.2;
             let reach = side.abs() + GAP;
-            if let Some(hit) = world.ray(over, over + look * Vec3::X * (side.signum() * reach)) {
-                side = side.signum() * side.abs().min((hit.t * reach - GAP).max(0.0));
+            if let Some(t) = meets(world, over, over + look * Vec3::X * (side.signum() * reach)) {
+                side = side.signum() * side.abs().min((t * reach - GAP).max(0.0));
             }
         }
         p.side = side;
-        p.pivot = over + look * Vec3::X * side;
+        (p.pivot, map) = along(world, over, over + look * Vec3::X * side, map);
+        p.pivot_through = map;
         // (The boom's how far back there's room for, eased out as ever;
         // aiming, the camera's no further back than the aiming distance.)
+        let look = turned(map, own);
         let room = boom(world, p.pivot, look, settings.camera_distance);
         p.boom = if room < p.boom { room } else { p.boom + (room - p.boom) * ease };
         let near = if p.third_person { settings.aim_distance.min(settings.camera_distance) } else { settings.camera_distance };
         let back = p.boom.min(settings.camera_distance + (near - settings.camera_distance) * aimed);
-        p.pivot + look * Vec3::Z * back
+        let at;
+        (at, p.camera_through) = along(world, p.pivot, p.pivot + look * Vec3::Z * back, map);
+        at
     } else {
+        find_eye(p, world);
+        let eye = p.eye();
         p.pivot = eye;
         p.boom = 0.0;
+        p.pivot_through = p.through.map(|a| a.map);
+        p.camera_through = p.pivot_through;
         eye
     }
 }
 
 /// How far behind `pivot` (looking along `look`) the camera can be, up to
 /// `want`, keeping walls and cubes off the lens: rays back from the pivot
-/// along the middle and the corners of the view.
+/// along the middle and the corners of the view (followed through warps:
+/// [`meets`]).
 pub fn boom(world: &mut CollisionWorld, pivot: Vec3, look: Quat, want: f32) -> f32 {
     const SIDE: f32 = 0.12;
     const GAP: f32 = 0.15;
@@ -2182,11 +2605,103 @@ pub fn boom(world: &mut CollisionWorld, pivot: Vec3, look: Quat, want: f32) -> f
     let mut room = want;
     for (x, y) in [(0.0, 0.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
         let from = pivot + look * Vec3::new(x * SIDE, y * SIDE, 0.0);
-        if let Some(hit) = world.ray(from, from + back * reach) {
-            room = room.min(hit.t * reach - GAP);
+        if let Some(t) = meets(world, from, from + back * reach) {
+            room = room.min(t * reach - GAP);
         }
     }
     room.max(0.05)
+}
+
+/// What the straight line from `from` to `to` meets first, followed on
+/// through the warps it goes into ([`CollisionWorld::ray_through`]), and
+/// how far along the whole of it (0 to 1): exactly as [`CollisionWorld::ray`]
+/// has it, with no warp in the way.
+pub fn meets(world: &mut CollisionWorld, from: Vec3, to: Vec3) -> Option<f32> {
+    let through = world.ray_through(from, to);
+    let hit = through.hit?;
+    if through.legs.len() == 1 {
+        return Some(hit.t);
+    }
+    Some((through.leg.before + hit.t * through.leg.length()) / from.distance(to).max(1e-6))
+}
+
+/// Where the straight line from `from` to `to` really ends, followed on
+/// through the warps it goes into ([`crate::procedural::warp::Warps::legs`]),
+/// and the map from the space it started in to there's, after `map` (the
+/// map to `from`'s, if that's through warps already): `to` and `map` as
+/// they are, with no warp in the way. (A line through more in a row than
+/// are followed ends at the next.)
+pub fn along(world: &CollisionWorld, from: Vec3, to: Vec3, map: Option<Map>) -> (Vec3, Option<Map>) {
+    let legs = world.warps.legs(from, to);
+    if legs.len() == 1 {
+        return (to, map);
+    }
+    let last = legs.last();
+    (last.to, Some(map.map_or(last.map, |m| m.then(last.map))))
+}
+
+/// `q` turned by `map`, if there's one (as it is, exactly, if not).
+fn turned(map: Option<Map>, q: Quat) -> Quat {
+    map.map_or(q, |m| m.rot(q))
+}
+
+/// The direction `v` turned by `map`, if there's one.
+fn moved(map: Option<Map>, v: Vec3) -> Vec3 {
+    map.map_or(v, |m| m.dir(v))
+}
+
+/// The cameras' places are all set once this is done (the player's, a
+/// creature's being driven, a vehicle's): what reads the camera's place, or
+/// draws from it, goes after it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ViewSet;
+
+/// In a vehicle, with warps about, the view as it really is:
+/// [`crate::vehicles`] puts the camera (and the eye) where the seat has it,
+/// as if there were no warps; here the line from the vehicle's middle (its
+/// body's centre of mass, which decides which side of a warp it's on) to
+/// the eye, or in third person to the point the camera turns about and on
+/// back to the camera, is followed through the warps it goes into, and the
+/// camera, the eye and the crosshair's line are put where that has them
+/// (the camera pulled in, at once, short of what's in the way there).
+pub(crate) fn seat_view(
+    driving: Res<crate::vehicles::Driving>,
+    rides: Query<&crate::vehicles::Ride>,
+    props: Res<crate::props::Props>,
+    mut player: ResMut<Player>,
+    mut world: ResMut<CollisionWorld>,
+    mut cameras: Query<&mut Transform, With<MainCamera>>,
+) {
+    let p = &mut *player;
+    let Some(seat) = p.seat else { return };
+    if world.warps.is_empty() {
+        p.through = None;
+        return;
+    }
+    let body = driving.vehicle.and_then(|e| rides.get(e).ok()).and_then(|r| r.v.body);
+    let Some(middle) = body.and_then(|b| props.physics.world.bodies.get(b)).map(|b| b.center_of_mass()) else {
+        p.through = None;
+        return;
+    };
+    let own = p.own_look();
+    let (eye, map) = along(&world, middle, seat.eye, None);
+    let gate = map.and(world.warps.legs(middle, seat.eye).first().gate);
+    p.through = map.zip(gate).map(|(map, i)| Across { gate: i, end: world.warps.gate(i).map_or(0, |g| g.id), map });
+    let (at, look) = if p.third_person {
+        let (pivot, map) = along(&world, middle, seat.pivot, None);
+        let look = turned(map, own);
+        let room = boom(&mut world, pivot, look, seat.distance);
+        p.boom = p.boom.min(room);
+        let (at, camera) = along(&world, pivot, pivot + look * Vec3::Z * p.boom, map);
+        (p.pivot, p.pivot_through, p.camera_through) = (pivot, map, camera);
+        (at, turned(camera, own))
+    } else {
+        (p.pivot, p.pivot_through, p.camera_through) = (eye, map, map);
+        (eye, turned(map, own))
+    };
+    for mut t in cameras.iter_mut().filter(|_| p.free.is_none()) {
+        (t.translation, t.rotation) = (at, look);
+    }
 }
 
 #[cfg(test)]
@@ -4434,6 +4949,652 @@ mod tests {
                 was = now;
             }
             assert_eq!(p.frame, Frame::LEVEL);
+        }
+    }
+
+    /// Going through warps: the body, all it keeps, its eye and the view.
+    mod through {
+        use super::*;
+        use crate::procedural::warp::{CLEAR, Gate, Warps, facing};
+
+        const DOOR: Vec2 = Vec2::new(0.7, 1.1);
+
+        /// An end stood like a door with its middle at `at`, its front
+        /// facing `front`.
+        fn door(at: Vec3, front: Vec3) -> Gate {
+            Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), DOOR)
+        }
+
+        /// An end lying face up at `at`, its length north.
+        fn lying(at: Vec3) -> Gate {
+            Gate::new(at, facing(Vec3::Y, Vec3::Y, Vec3::NEG_Z), DOOR)
+        }
+
+        /// The ends of these pairs, each two the twins of each other, each
+        /// with an id of its own.
+        fn pairs(pairs: &[(Gate, Gate)]) -> Warps {
+            let mut warps = Warps::with_pairs(pairs);
+            let gates: Vec<Gate> = warps.gates().iter().enumerate().map(|(k, g)| Gate { id: 100 + k as u64, ..*g }).collect();
+            warps.set(gates);
+            warps
+        }
+
+        /// A floor 200 m across with a wall 12 m high along x = 10, facing
+        /// -x.
+        fn floor_and_wall() -> CollisionWorld {
+            let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+            let (a, b, c, d) = (at(-100.0, 0.0, -100.0), at(100.0, 0.0, -100.0), at(100.0, 0.0, 100.0), at(-100.0, 0.0, 100.0));
+            let (e, f, g, h) = (at(10.0, 0.0, -100.0), at(10.0, 0.0, 100.0), at(10.0, 12.0, 100.0), at(10.0, 12.0, -100.0));
+            CollisionWorld::new(vec![[a, c, b], [a, d, c], [e, f, g], [e, g, h]], 2.0)
+        }
+
+        /// Standing still on the floor at `(x, z)`, looking along -z, settled.
+        fn standing(world: &mut CollisionWorld, x: f32, z: f32) -> Player {
+            let mut p = Player { pos: Vec3::new(x, HALF + RADIUS + 0.01, z), ..default() };
+            hold(&mut p, world, &PlayerSettings::default(), MoveInput::default(), 10);
+            assert!(p.grounded);
+            p
+        }
+
+        /// How far `a` is from `b`, or from `b` taken through any of the
+        /// warps' ends either way, whichever's least: how far apart they
+        /// are, as one goes on from the other through warps.
+        fn apart(warps: &Warps, a: Vec3, b: Vec3) -> f32 {
+            let mut least = a.distance(b);
+            for i in 0..warps.gates().len() as u32 {
+                least = least.min(a.distance(warps.map(i).point(b)));
+            }
+            least
+        }
+
+        /// The same, for two directions (the angle between them).
+        fn turned_apart(warps: &Warps, a: Vec3, b: Vec3) -> f32 {
+            let mut least = a.angle_between(b);
+            for i in 0..warps.gates().len() as u32 {
+                least = least.min(a.angle_between(warps.map(i).dir(b)));
+            }
+            least
+        }
+
+        #[test]
+        fn walking_through_a_doorway_pair_goes_on_straight_out_of_the_other_end_as_fast() {
+            // In at the front of an end facing +z, walking along -z a little
+            // to the right of its middle; out of the front of the other, 20
+            // m off facing +x: on along +x as fast, a little to the right of
+            // its middle there too, looking the matching way.
+            let mut world = floor_world(None);
+            let (a, b) = (door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X));
+            world.warps = pairs(&[(a, b)]);
+            let settings = PlayerSettings::default();
+            let mut p = standing(&mut world, 0.2, 4.0);
+            let walk = MoveInput { dir: Vec2::Y, ..default() };
+            hold(&mut p, &mut world, &settings, walk, 30);
+            let (mut through, mut after) = (0, Vec::new());
+            for _ in 0..120 {
+                let (was, going, sight) = (p.pos, p.vel, p.sight().1);
+                step(&mut p, &mut world, &settings, walk, DT);
+                if let Some(m) = p.warped {
+                    through += 1;
+                    let gone = p.pos.distance(m.point(was));
+                    assert!(gone <= settings.walk_speed * DT * 1.05 + CLEAR, "went {gone} m in the step it went through");
+                    assert!(p.vel.distance(m.dir(going)) < 0.05, "going {} out of it, {} into it", p.vel, going);
+                    assert!(p.sight().1.angle_between(m.dir(sight)) < 1e-4 && m.dir(Vec3::NEG_Z).distance(Vec3::X) < 1e-5);
+                }
+                if through > 0 {
+                    after.push(p.pos);
+                }
+            }
+            assert_eq!(through, 1);
+            // (On along +x, at z = 5.2: what was to its right is still.)
+            assert!(after.len() > 60 && p.grounded && p.frame == Frame::LEVEL && !p.righting);
+            for q in &after {
+                assert!((q.z - 5.2).abs() < 2e-3 && (q.y - after[0].y).abs() < 1e-3 && q.x > 20.0, "at {q}");
+            }
+            let speed = (after[after.len() - 1].x - after[after.len() - 31].x) / (30.0 * DT);
+            assert!((speed - settings.walk_speed).abs() < 0.02, "{speed} m/s after");
+            assert!(p.sight().1.distance(Vec3::X) < 1e-3, "looking along {}", p.sight().1);
+        }
+
+        #[test]
+        fn ends_turned_any_way_take_it_in_at_an_angle_and_out_at_the_matching_one() {
+            // Each end turned about the up by some angle, walked into at an
+            // angle to it, into its front or its back: out of the other at
+            // the matching angle to it, out of its front or its back.
+            let mut world = floor_world(None);
+            let settings = PlayerSettings::default();
+            let mut r = 0x9e37_79b9_u32;
+            let mut next = move |lo: f32, hi: f32| {
+                r ^= r << 13;
+                r ^= r >> 17;
+                r ^= r << 5;
+                lo + (hi - lo) * (r as f32 / u32::MAX as f32)
+            };
+            for k in 0..24 {
+                let (ya, yb) = (next(-PI, PI), next(-PI, PI));
+                let a = door(Vec3::new(0.0, 1.1, 0.0), Quat::from_rotation_y(ya) * Vec3::Z);
+                let b = door(Vec3::new(next(-30.0, 30.0), 1.1, next(-30.0, 30.0)), Quat::from_rotation_y(yb) * Vec3::Z);
+                if b.pos.length() < 6.0 {
+                    continue;
+                }
+                world.warps = pairs(&[(a, b)]);
+                // (From 3 m out, in front or behind, at up to 50° to it.)
+                let side = if k % 2 == 0 { 1.0 } else { -1.0 };
+                let slant = next(-0.87, 0.87);
+                let from = a.out(Vec3::new(-slant * 3.0 * side, -0.25, 3.0 * side));
+                let way = (a.pos - from).with_y(0.0).normalize();
+                let mut p = standing(&mut world, from.x, from.z);
+                p.yaw = yaw_in(p.frame, way);
+                let (mut went, mut into) = (None, Vec3::ZERO);
+                for _ in 0..120 {
+                    let going = p.vel;
+                    step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                    if let Some(m) = p.warped {
+                        (went, into) = (Some(m), going);
+                        break;
+                    }
+                }
+                let m = went.unwrap_or_else(|| panic!("{k}: never went in"));
+                hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, 20);
+                // (Out of the same face it went into, the matching way.)
+                let (normal_in, normal_out) = (a.normal() * side, b.normal() * side);
+                let (into, out) = (into.with_y(0.0).normalize(), p.vel.with_y(0.0).normalize());
+                let (angle_in, angle_out) = (into.dot(-normal_in), out.dot(normal_out));
+                assert!((angle_in - angle_out).abs() < 0.01 && b.front(p.pos) * side > 0.5, "{k}: in at {angle_in}, out at {angle_out}, {} out", b.front(p.pos));
+                assert!(out.distance(m.dir(into)) < 0.01, "{k}: going {out} not {}", m.dir(into));
+            }
+        }
+
+        /// Dropped from `height` over the middle of the hole in the floor of
+        /// [`floor_and_wall`] that lets out of its wall 6 m up, looking
+        /// north and down by `pitch`.
+        fn dropped(height: f32, pitch: f32) -> (Player, CollisionWorld) {
+            let mut world = floor_and_wall();
+            let (hole, wall) = (lying(Vec3::ZERO), door(Vec3::new(10.0, 6.0, 0.0), Vec3::NEG_X));
+            world.warps = pairs(&[(hole, wall)]);
+            let p = Player { pos: Vec3::new(0.1, height, 0.2), pitch, ..default() };
+            (p, world)
+        }
+
+        /// Steps of `p` standing still until it's gone through a warp (in no
+        /// more than two seconds).
+        fn until_through(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings) {
+            for _ in 0..120 {
+                step(p, world, settings, MoveInput::default(), DT);
+                if p.warped.is_some() {
+                    return;
+                }
+            }
+            panic!("never went through: at {}", p.pos);
+        }
+
+        #[test]
+        fn falling_into_the_floor_it_comes_out_of_the_wall_and_stands_up_again_looking_the_same_way() {
+            let (mut p, mut world) = dropped(3.0, -0.6);
+            let settings = PlayerSettings::default();
+            let (mut out, mut sight, mut speed) = (None, Vec3::ZERO, 0.0);
+            for _ in 0..120 {
+                let (going, looking) = (p.vel, p.sight().1);
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                let own = p.own_look() * Vec3::NEG_Z;
+                if let Some(m) = p.warped {
+                    // Out of the wall, going out from it as fast as it fell
+                    // (and a step's falling more), not landing.
+                    assert!(p.vel.normalize().distance(Vec3::NEG_X) < 0.02 && p.landed == 0.0, "going {}", p.vel);
+                    assert!((p.vel.length() - going.length()).abs() < GRAVITY * DT * 1.1, "{} out from {} in", p.vel.length(), going.length());
+                    // Looking along the same line as before (the eye not
+                    // through yet, it's still as it was; as the body has it,
+                    // it's taken through).
+                    assert!(p.through.is_some() && p.sight().1.angle_between(looking) < 1e-4 && own.angle_between(m.dir(looking)) < 1e-4);
+                    (out, sight, speed) = (Some(m), own, going.length());
+                    break;
+                }
+            }
+            assert!(out.is_some() && speed > 5.0 && p.righting, "fell in at {speed} m/s");
+            // Stood up again within a second, the line of sight kept (to a
+            // degree) all the while; and moving as one stood upright at once
+            // (it falls straight down, not along its tilted frame).
+            let mut t = 0.0;
+            while p.righting {
+                let was = p.vel;
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                t += DT;
+                assert!(t < 1.0, "still righting after a second: up {}", p.up());
+                let own = p.own_look() * Vec3::NEG_Z;
+                assert!(own.angle_between(sight) < 1f32.to_radians(), "looking along {own}, not {sight}");
+                assert!(turned_apart(&world.warps, p.sight().1, sight) < 1f32.to_radians(), "the eye looking along {}", p.sight().1);
+                assert!((p.vel.y - (was.y - GRAVITY * DT)).abs() < 1e-3 && p.vel.x < 0.0, "going {} from {was}", p.vel);
+            }
+            assert!(p.frame == Frame::LEVEL && p.sight().1.angle_between(sight) < 1f32.to_radians() && p.through.is_none());
+            // (It only rolled: the line of sight ends as near as can be to
+            // what it was, looking up as far as it then did.)
+            assert!((p.pitch - sight.y.asin()).abs() < 0.02, "pitch {} for {sight}", p.pitch);
+            // Down on the floor in the end, standing.
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 120);
+            assert!(p.grounded && p.pos.x < 10.0 && (p.pos.y - (HALF + RADIUS)).abs() < 0.02, "at {}", p.pos);
+        }
+
+        #[test]
+        fn looking_ahead_as_it_falls_in_it_comes_out_looking_straight_up_and_stays_so_without_spinning() {
+            // Looking north as it falls in, it comes out of the wall looking
+            // straight up; righting, it keeps looking up, the view turning
+            // no faster than it rights itself (no spin as the pitch comes up
+            // to as far up as the view can look).
+            let (mut p, mut world) = dropped(3.0, 0.0);
+            let settings = PlayerSettings::default();
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 1);
+            until_through(&mut p, &mut world, &settings);
+            assert!((p.own_look() * Vec3::NEG_Z).distance(Vec3::Y) < 1e-3 && p.righting);
+            let (mut was, mut t) = (p.own_look(), 0.0);
+            while p.righting {
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                t += DT;
+                assert!(t < 1.0, "still righting after a second");
+                let now = p.own_look();
+                assert!(now.angle_between(was) < 2.5 * RIGHTING * DT, "turned {} in a step", now.angle_between(was));
+                assert!((now * Vec3::NEG_Z).y > 0.999, "looking along {}", now * Vec3::NEG_Z);
+                was = now;
+            }
+            assert!(p.frame == Frame::LEVEL && p.pitch > 1.54);
+        }
+
+        #[test]
+        fn floor_to_floor_it_comes_out_going_up_and_falls_back_in_for_good() {
+            // Two holes in the floor 10 m apart: in at the one, out of the
+            // other going up, upside down; back down into it, out of the
+            // first... for ten seconds, never coming to rest, never off the
+            // ends, nor drifting off across them. The view comes round each
+            // time by rolling about where it looks, never swinging over
+            // through looking up or down: looking north, along the way the
+            // warp turns things about, or east, across it, or between.
+            for yaw in [0.0, -FRAC_PI_2, 0.7] {
+                let mut world = floor_world(None);
+                world.warps = pairs(&[(lying(Vec3::ZERO), lying(Vec3::new(10.0, 0.0, 0.0)))]);
+                let settings = PlayerSettings::default();
+                let mut p = Player { pos: Vec3::new(0.1, 3.0, 0.2), yaw, ..default() };
+                let (mut through, mut top, mut sight) = (0, p.look_rotation() * Vec3::Y, p.sight().1);
+                for k in 0..600 {
+                    let was = p.through.is_some();
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                    through += p.warped.is_some() as usize;
+                    let near = [0.0, 10.0].iter().map(|x| Vec2::new(p.pos.x - x, p.pos.z).length()).fold(f32::MAX, f32::min);
+                    assert!(near < 0.3 && !p.grounded && p.vel.with_y(0.0).length() < 1e-3, "{yaw} {k}: at {} going {}", p.pos, p.vel);
+                    // (Through a warp, the body or just the eye, as it's seen
+                    // from one end or the other: else just as it was.)
+                    let jumped = p.warped.is_some() || p.through.is_some() != was;
+                    let apart = |a: Vec3, b: Vec3| if jumped { turned_apart(&world.warps, a, b) } else { a.angle_between(b) };
+                    let (now, along) = (p.look_rotation() * Vec3::Y, p.sight().1);
+                    assert!(along.y.abs() < 1e-3 && apart(along, sight) < 1e-3, "{yaw} {k}: looking along {along}, from {sight}");
+                    assert!(apart(now, top) < 2.5 * RIGHTING * DT, "{yaw} {k}: the view's top went from {top} to {now}");
+                    (top, sight) = (now, along);
+                }
+                assert!(through >= 8, "{yaw}: {through} times through");
+            }
+        }
+
+        #[test]
+        fn floor_over_ceiling_at_the_fastest_fall_stays_in_the_loop_and_on_the_line() {
+            // A hole in the floor that lets out of one in a ceiling right
+            // over it, 8 m up: falling through it again and again, as fast as
+            // anything falls, for ten seconds: never out of it, never back
+            // up through it, never off the line down.
+            let mut world = floor_world(None);
+            let ceiling = Gate::new(Vec3::new(0.0, 8.0, 0.0), facing(Vec3::NEG_Y, Vec3::Y, Vec3::NEG_Z), DOOR);
+            world.warps = pairs(&[(lying(Vec3::ZERO), ceiling)]);
+            let settings = PlayerSettings::default();
+            let mut p = Player { pos: Vec3::new(0.13, 6.0, -0.21), vel: Vec3::NEG_Y * FASTEST, ..default() };
+            let mut through = 0;
+            for _ in 0..600 {
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                through += p.warped.is_some() as usize;
+                assert!(p.pos.y > -0.1 && p.pos.y < 8.0 && p.vel.y <= 0.0, "at {} going {}", p.pos, p.vel);
+                assert!((p.pos.x - 0.13).abs() < 1e-4 && (p.pos.z + 0.21).abs() < 1e-4, "drifted to {}", p.pos);
+            }
+            // (Each time 8 m at 60 m/s: 7.5 times a second.)
+            assert!((70..=76).contains(&through) && (p.vel.y + FASTEST).abs() < 1e-3, "{through} times through, going {}", p.vel);
+        }
+
+        #[test]
+        fn falling_feet_first_through_a_floor_the_eye_goes_on_down_with_no_jump() {
+            // At every step of the way the eye goes on from where it was,
+            // through the warp as it goes into it, no further than the body
+            // went and the frame's coming round swung it; and the view's
+            // look too.
+            for pitch in [-0.6, 0.0, -1.5] {
+                let (mut p, mut world) = dropped(2.0, pitch);
+                let settings = PlayerSettings::default();
+                let mut through = 0;
+                for k in 0..90 {
+                    let (middle, sight, was) = (p.pos, p.sight(), p.through.is_some());
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                    let now = p.sight();
+                    through += p.through.is_some() as usize;
+                    // (And where an eye can be: over the floor, out of the wall.)
+                    assert!(now.0.y > 0.0 && now.0.x < 10.0, "{pitch} {k}: the eye's at {}, in the floor or the wall", now.0);
+                    // (Through a warp, the body or just the eye: from one end
+                    // or the other. Else as it was, but for how far the body
+                    // went, and the frame coming round swung it; the line of
+                    // sight kept, but for as far up as it can look.)
+                    let jumped = p.warped.is_some() || p.through.is_some() != was;
+                    let (gone, turned) = match jumped {
+                        true => (apart(&world.warps, now.0, sight.0) - apart(&world.warps, p.pos, middle), turned_apart(&world.warps, now.1, sight.1)),
+                        false => (now.0.distance(sight.0) - p.pos.distance(middle), now.1.angle_between(sight.1)),
+                    };
+                    assert!(gone <= 2.0 * RIGHTING * DT * EYE + 1e-3, "{pitch} {k}: the eye went from {} to {}", sight.0, now.0);
+                    assert!(turned < 0.025, "{pitch} {k}: looked from {} to {}", sight.1, now.1);
+                }
+                // (It was through: the middle went first.)
+                assert!(through >= 2, "{pitch}: the eye was through {through} times");
+            }
+        }
+
+        #[test]
+        fn the_eye_swinging_round_behind_the_end_it_came_out_of_stays_through_it_till_it_is_out() {
+            // Come out of the end on the wall near its top edge, a hair out
+            // of it, up into the wall: as the frame comes round to up, the
+            // eye swings up past that edge while it's still behind the
+            // wall's face. It's seen from through the warp till it's out in
+            // front of the wall, never from inside it.
+            let (mut p, world) = dropped(2.0, 0.0);
+            let b = world.warps.gates()[1];
+            p.pos = b.out(Vec3::new(0.0, 0.9, 0.05));
+            let mut held = 0;
+            for k in 0..=32 {
+                let turn = k as f32 * 0.05;
+                p.frame = Frame::upright(Vec3::X * turn.cos() + Vec3::Y * turn.sin());
+                find_eye(&mut p, &world);
+                let (own, eye) = (p.own_eye(), p.eye());
+                assert!(eye.x < 10.0, "{k}: the eye's at {eye}, in the wall");
+                assert_eq!(p.through.is_some(), own.x > 10.0, "{k}: through {:?} with the eye at {own}", p.through);
+                held += (p.through.is_some() && b.local(own).y > b.half.y) as usize;
+            }
+            assert!(held >= 2, "held through only {held} times past the edge");
+        }
+
+        #[test]
+        fn just_before_and_after_going_in_the_eye_is_on_the_near_side_of_it() {
+            // The middle through, the eye not yet: the eye's where it was
+            // going, over the hole, looking down into it; the line from the
+            // camera there goes on through the hole to where the body is.
+            let (mut p, mut world) = dropped(2.0, -1.2);
+            let settings = PlayerSettings::default();
+            until_through(&mut p, &mut world, &settings);
+            let (eye, dir) = p.sight();
+            assert!(p.through.is_some() && eye.y > 0.0 && eye.y < EYE && (eye.x - 0.1).abs() < 0.05, "eye at {eye}");
+            assert!(p.pos.x > 9.0 && p.pos.x < 10.0, "middle at {}", p.pos);
+            let legs = world.warps.legs(eye, eye + dir * 2.0);
+            assert!(legs.len() == 2 && legs[1].from.x > 9.9, "{legs:?}");
+        }
+
+        #[test]
+        fn in_noclip_through_a_closed_end_or_beside_one_it_goes_on_as_if_there_were_none() {
+            let settings = PlayerSettings::default();
+            let (a, b) = (door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X));
+            let walk = |warps: Warps, x: f32, mode: MoveMode| -> Player {
+                let mut world = floor_world(None);
+                world.warps = warps;
+                let mut p = standing(&mut world, x, 4.0);
+                p.set_mode(mode);
+                hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, 120);
+                p
+            };
+            let none = walk(Warps::default(), 0.2, MoveMode::Walk);
+            for (warps, x, mode) in [
+                (pairs(&[(a, b)]), 0.2, MoveMode::Noclip),
+                (pairs(&[(Gate { open: false, ..a }, b)]), 0.2, MoveMode::Walk),
+                (pairs(&[(a, b)]), 0.9, MoveMode::Walk),
+                (pairs(&[(a, b)]), -0.75, MoveMode::Walk),
+            ] {
+                let p = walk(warps, x, mode);
+                assert!(p.pos.z < -4.0 && (p.pos.x - x).abs() < 1e-3 && p.warped.is_none(), "{mode:?} from x = {x}: at {}", p.pos);
+                if mode == MoveMode::Walk && x == 0.2 {
+                    assert_eq!(p.pos, none.pos);
+                }
+            }
+        }
+
+        #[test]
+        fn what_it_went_through_is_said_in_that_step_and_only_then() {
+            let mut world = floor_world(None);
+            let (a, b) = (door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X));
+            world.warps = pairs(&[(a, b)]);
+            let settings = PlayerSettings::default();
+            let mut p = standing(&mut world, 0.2, 2.0);
+            let mut said = Vec::new();
+            for k in 0..60 {
+                let was = p.pos;
+                step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                if let Some(m) = p.warped {
+                    said.push(k);
+                    assert!(m == world.warps.map(0) && b.front(p.pos) > 0.0 && a.front(was) > 0.0);
+                }
+            }
+            assert_eq!(said.len(), 1);
+            // Carried, or pulled after a step, through it: so too (pulled,
+            // added to the step's).
+            let mut p = standing(&mut world, 0.2, 0.3);
+            carry(&mut p, &mut world, Vec3::NEG_Z * 30.0, DT);
+            assert!(p.warped == Some(world.warps.map(0)) && p.pos.x > 19.0);
+            carry(&mut p, &mut world, Vec3::X * 3.0, DT);
+            assert!(p.warped.is_none());
+            let mut p = standing(&mut world, 0.2, 0.3);
+            step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+            assert!(p.warped.is_none());
+            pulled(&mut p, &mut world, Vec3::NEG_Z * 0.5, Vec3::ZERO, DT);
+            assert!(p.warped == Some(world.warps.map(0)), "{:?}", p.warped);
+        }
+
+        #[test]
+        fn an_end_that_moved_over_the_body_takes_it_through() {
+            // An end put down over someone standing still (moved there since
+            // the frame before): through it, once.
+            let mut world = floor_world(None);
+            let (a, b) = (door(Vec3::new(0.0, 1.1, 0.3), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X));
+            world.warps = pairs(&[(a, b)]);
+            let settings = PlayerSettings::default();
+            let mut p = standing(&mut world, 0.2, 0.0);
+            assert!(p.warped.is_none() && p.pos.z < 0.3);
+            let moved = Gate { pos: Vec3::new(0.0, 1.1, -0.3), carry: crate::procedural::warp::Map { turn: Quat::IDENTITY, shift: Vec3::new(0.0, 0.0, -0.6) }, ..world.warps.gates()[0] };
+            let still = world.warps.gates()[1];
+            world.warps.set(vec![moved, still]);
+            step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+            assert!(p.warped.is_some() && p.pos.x > 19.0, "at {}", p.pos);
+            world.warps.set(vec![Gate { carry: Map::SAME, ..moved }, still]);
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 10);
+            assert!(p.warped.is_none() && p.pos.x > 19.0);
+        }
+
+        #[test]
+        fn a_pair_far_off_changes_nothing_to_the_last_bit() {
+            // A walk with all sorts in it (turning, jumping, crouching,
+            // sprinting, into a wall, flying, seen from behind and not), with
+            // a pair of ends far off and with none: the same to the last
+            // bit, the camera too.
+            let run = |warps: Warps| -> Vec<[u32; 16]> {
+                let mut world = floor_world(Some(5.0));
+                world.warps = warps;
+                let settings = PlayerSettings { dash: true, ..default() };
+                let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS + 0.01, 0.0), ..default() };
+                let mut out = Vec::new();
+                for k in 0..360 {
+                    let input = MoveInput {
+                        dir: Vec2::new(((k / 40) % 3) as f32 - 1.0, if k % 90 < 70 { 1.0 } else { -1.0 }),
+                        sprint: k % 120 > 60,
+                        up: k % 50 == 10 || k % 50 == 14,
+                        jump: k % 50 == 14,
+                        crouch: (200..230).contains(&k),
+                        down: (200..230).contains(&k),
+                        ..default()
+                    };
+                    p.yaw += 0.013;
+                    p.pitch = (k as f32 * 0.02).sin() * 0.5;
+                    p.third_person = k > 180;
+                    if k == 300 {
+                        p.set_mode(MoveMode::Fly);
+                    }
+                    step_eased(&mut p, &mut world, &settings, input, 0.05, DT);
+                    let at = view(&mut p, &mut world, &settings, DT);
+                    let (eye, dir) = p.sight();
+                    let bits = [p.pos, p.vel, at, eye, dir].map(|v| v.to_array().map(f32::to_bits));
+                    out.push([bits[0][0], bits[0][1], bits[0][2], bits[1][0], bits[1][1], bits[1][2], bits[2][0], bits[2][1], bits[2][2], bits[3][0], bits[3][1], bits[3][2], bits[4][0], bits[4][1], p.yaw.to_bits(), p.boom.to_bits()]);
+                }
+                out
+            };
+            let far = pairs(&[(door(Vec3::new(80.0, 1.1, 80.0), Vec3::Z), lying(Vec3::new(-80.0, 0.0, -70.0)))]);
+            assert!(run(Warps::default()) == run(far));
+        }
+
+        #[test]
+        fn seen_from_behind_the_camera_follows_through_a_doorway_without_a_jump() {
+            // Walking through a doorway pair in third person: the camera
+            // stays behind on the near side as the body goes through (seen
+            // through the warp from there), and goes on from where it was
+            // each frame, as the body goes, all the way through; the
+            // crosshair's line goes on from the camera through the pivot.
+            let mut world = floor_world(None);
+            let (a, b) = (door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X));
+            world.warps = pairs(&[(a, b)]);
+            let settings = PlayerSettings::default();
+            let mut p = third_person_at(&mut world, 0.2, 5.0);
+            p.yaw = 0.0;
+            let walk = MoveInput { dir: Vec2::Y, ..default() };
+            let mut at = Vec3::ZERO;
+            for _ in 0..60 {
+                step(&mut p, &mut world, &settings, walk, DT);
+                at = view(&mut p, &mut world, &settings, DT);
+            }
+            let (mut behind, mut beyond) = (0, 0);
+            for k in 0..150 {
+                step(&mut p, &mut world, &settings, walk, DT);
+                let now = view(&mut p, &mut world, &settings, DT);
+                let jump = apart(&world.warps, now, at);
+                assert!(jump < settings.walk_speed * DT * 1.2 + 0.02, "{k}: the camera went from {at} to {now}");
+                if p.camera_through.is_some() {
+                    behind += 1;
+                    // (On the near side, looking at the end the body's
+                    // beyond.)
+                    assert!(a.front(now) > 0.0 && now.x.abs() < 1.0, "{k}: camera at {now}");
+                }
+                if p.pos.x > 20.0 && p.camera_through.is_none() {
+                    beyond += 1;
+                }
+                // (The crosshair's line from the camera goes through the
+                // pivot, through the warp if that's between.)
+                let (from, dir) = p.sight();
+                let legs = world.warps.legs(now, now + turned(p.camera_through, p.own_look()) * Vec3::NEG_Z * 20.0);
+                assert!(legs.iter().any(|l| l.dir().distance(dir) < 1e-3 && (from - l.from).cross(l.dir()).length() < 1e-3), "{k}: {from} {dir} {legs:?}");
+                at = now;
+            }
+            assert!(behind > 20 && beyond > 20, "{behind} frames behind, {beyond} beyond");
+        }
+
+        #[test]
+        fn seen_from_behind_through_a_warp_the_camera_keeps_out_of_walls_on_the_near_side() {
+            // A wall 2 m behind the end walked into: once the body's through,
+            // the camera's still behind it on the near side, and kept short
+            // of that wall there, as it was before (the rays keeping walls
+            // off the lens go on through the warp too).
+            let at = |x: f32, y: f32| Vec3::new(x, y, 2.0);
+            let (e, f, g, h) = (at(-100.0, 0.0), at(100.0, 0.0), at(100.0, 3.0), at(-100.0, 3.0));
+            let mut tris = floor_world(None).triangles().to_vec();
+            tris.extend([[e, g, f], [e, h, g]]);
+            let mut world = CollisionWorld::new(tris, 2.0);
+            let (a, b) = (door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X));
+            world.warps = pairs(&[(a, b)]);
+            let settings = PlayerSettings::default();
+            let mut p = third_person_at(&mut world, 0.2, 1.4);
+            p.yaw = 0.0;
+            // (Walked in, and stood still just past the far end: the camera
+            // has all the time it needs to ease back as far as it can.)
+            let (mut behind, mut went) = (0, false);
+            for k in 0..120 {
+                let input = if went { MoveInput::default() } else { MoveInput { dir: Vec2::Y, ..default() } };
+                step(&mut p, &mut world, &settings, input, DT);
+                went |= p.warped.is_some();
+                let now = view(&mut p, &mut world, &settings, DT);
+                if p.camera_through.is_some() {
+                    behind += 1;
+                }
+                if a.front(now) > 0.0 && now.x.abs() < 1.0 {
+                    assert!(now.z < 2.0 - 0.1, "{k}: the camera's at {now}, through the wall");
+                }
+            }
+            assert!(behind > 60 && p.pos.x > 20.0 && p.pos.x < 21.0, "{behind} frames behind the body, at {}", p.pos);
+        }
+
+        #[test]
+        fn the_free_camera_goes_through_warps_too_and_comes_round_again() {
+            // Let out over the hole in the floor and flown down into it (C):
+            // out of the wall, turned as the warp turns things, going out
+            // from the wall; then round to stand upright, the line of sight
+            // kept (to a degree) as it comes.
+            use bevy::ecs::system::RunSystemOnce;
+            let (_, world) = dropped(2.0, 0.0);
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(DT));
+            w.insert_resource(time);
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::KeyC);
+            w.insert_resource(keys);
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(world);
+            w.insert_resource(PlayerSettings::default());
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(CellTracker::default());
+            let free = FreeCam { pos: Vec3::new(0.1, 1.5, 0.2), pitch: -0.4, ..default() };
+            w.insert_resource(Player { pos: Vec3::new(-20.0, HALF + RADIUS, 0.0), free: Some(free), ..default() });
+            let (mut out, mut sight) = (None, Vec3::ZERO);
+            for k in 0..120 {
+                w.run_system_once(movement).unwrap();
+                let free = w.resource::<Player>().free.expect("still out");
+                let now = free.look() * Vec3::NEG_Z;
+                match out {
+                    None if free.pos.x > 5.0 => {
+                        // (Out of the wall, its up into it: going out from it.)
+                        assert!(free.frame.up().dot(Vec3::X) > 0.99 && free.righting, "{k}: up {}", free.frame.up());
+                        (out, sight) = (Some(k), now);
+                    }
+                    Some(_) if free.righting => assert!(now.angle_between(sight) < 1f32.to_radians(), "{k}: looking along {now}, not {sight}"),
+                    _ => {}
+                }
+            }
+            let free = w.resource::<Player>().free.unwrap();
+            assert!(out.is_some_and(|k| k < 30) && !free.righting && free.frame == Frame::LEVEL, "out at {out:?}, up {}", free.frame.up());
+            assert!(free.pos.x < 10.0 && (free.look() * Vec3::NEG_Z).angle_between(sight) < 1f32.to_radians());
+        }
+
+        #[test]
+        fn in_a_vehicle_the_view_is_put_through_warps_once_it_has_moved() {
+            // (The system that does it runs, its parts not clashing: with
+            // no vehicle it leaves the view as it is.)
+            use bevy::ecs::system::RunSystemOnce;
+            let mut w = World::new();
+            let mut world = floor_world(None);
+            world.warps = pairs(&[(door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X))]);
+            w.insert_resource(world);
+            w.insert_resource(crate::vehicles::Driving::default());
+            w.insert_resource(crate::props::Props::default());
+            let seat = Seat {
+                hips: Vec3::Y,
+                rot: Quat::IDENTITY,
+                reach: [Vec3::ZERO; 4],
+                lean: 0.0,
+                eye: Vec3::new(0.0, 1.5, -0.5),
+                pivot: Vec3::new(0.0, 2.0, 0.0),
+                distance: 4.0,
+                sitting: 1.0,
+                turned: 0.0,
+                stoop: 0.0,
+                look: 0.0,
+                framed: false,
+                armed: false,
+                sway: Vec2::ZERO,
+                tilt: 0.0,
+            };
+            w.insert_resource(Player { seat: Some(seat), ..default() });
+            let camera = w.spawn((MainCamera, Transform::from_xyz(1.0, 2.0, 3.0))).id();
+            w.run_system_once(seat_view).unwrap();
+            assert_eq!(w.get::<Transform>(camera).unwrap().translation, Vec3::new(1.0, 2.0, 3.0));
         }
     }
 }

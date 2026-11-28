@@ -247,7 +247,11 @@
 //!   it, pictures are taken only where at or wait asks), fields (what the
 //!   log lines say, by these keys, comma-separated, e.g. fields=pos,speed:
 //!   fps pos vel grounded hover dash mode heading frame (which way up is for
-//!   the body) turn boom aim (how far into aiming, `!` while middle click
+//!   the body) eye (where the eye really is and which way it looks,
+//!   `through` if that's through a warp its middle isn't; the third-person
+//!   camera's pivot, `through` likewise; `righting` while the frame comes
+//!   round after a warp turned it; `warped` in the step it went through
+//!   one) turn boom aim (how far into aiming, `!` while middle click
 //!   aims; how far the third-person camera's to the side; the zoom just
 //!   now) cells tris gen
 //!   stuck health kills deaths weapon ammo clip reloading holding grip (the
@@ -2053,6 +2057,7 @@ fn shoot(
             ("mode", format!("mode {:?}", player.mode)),
             ("heading", format!("heading {:.0}°", player.heading.to_degrees())),
             ("frame", format!("up {:.3?}", player.up())),
+            ("eye", eye_line(&player)),
             ("turn", format!("turn {:.1}", player.turn)),
             ("boom", format!("boom {:.2}", player.boom)),
             ("aim", format!("aim {:.2}{} side {:.2} zoom {:.2}", player.aim, if player.aiming { "!" } else { "" }, player.side, player.magnified())),
@@ -2130,6 +2135,25 @@ fn shoot(
         }
         exit.write(AppExit::Success);
     }
+}
+
+/// The log's `eye`: where the player's eye really is and which way it
+/// looks (through a warp, `through`, if it's through one its middle isn't),
+/// the third-person camera's pivot (`through` too, if a warp's between),
+/// `righting` while its frame's coming round after a warp turned it, and
+/// `warped` in the step it went through one.
+fn eye_line(player: &Player) -> String {
+    let flag = |on: bool, word: &str| if on { format!(" {word}") } else { String::new() };
+    format!(
+        "eye {:.2?}{} look {:.3?} pivot {:.2?}{}{}{}",
+        player.eye(),
+        flag(player.through.is_some(), "through"),
+        player.look_rotation() * Vec3::NEG_Z,
+        player.pivot,
+        flag(player.pivot_through.is_some(), "through"),
+        flag(player.righting, "righting"),
+        flag(player.warped.is_some(), "warped"),
+    )
 }
 
 /// The log's `warps`: each warp's end (by entity), its middle, which way

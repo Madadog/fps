@@ -48,7 +48,7 @@ impl Plugin for PossessPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Possession>()
             .add_systems(Update, take.after(PlayerSet).before(CreatureSet))
-            .add_systems(Update, follow.after(CreatureSet).before(WeaponSet));
+            .add_systems(Update, follow.after(CreatureSet).before(WeaponSet).before(player::ViewSet));
     }
 }
 
@@ -176,7 +176,12 @@ fn take(
 }
 
 /// The view behind the creature being driven, over its head, keeping walls
-/// off the lens.
+/// off the lens. With warps about, where it really is: the line from the
+/// creature's middle (which decides which side of a warp it's on) up over
+/// its head and back to the camera followed through whatever warps that
+/// goes into ([`player::along`]), and the rays keeping walls off the lens
+/// too; and the crosshair's line goes on from the pivot so
+/// ([`Player::pivot_through`]).
 fn follow(
     time: Res<Time>,
     mut possession: ResMut<Possession>,
@@ -191,20 +196,25 @@ fn follow(
     // (Off what a centipede's on, whichever way up that is: under a
     // ceiling, below it; anything else, its own up.)
     let up = if b.species == Species::Centipede { b.up } else { b.body.up() };
-    let pivot = b.eye() + up * (0.3 + size * 0.15);
+    // (From its middle: where its eye would be were it not through a warp
+    // its middle isn't, and on from there.)
+    let eye = if b.body.through.is_some() { b.body.own_eye() } else { b.eye() };
+    let (pivot, map) = player::along(&world, b.body.pos, eye + up * (0.3 + size * 0.15), None);
     // (Its frame as it is now it's moved.)
     player.driven = b.body.frame;
-    let look = player.look_rotation();
+    let own = player.look_rotation();
+    let look = map.map_or(own, |m| m.rot(own));
     let room = player::boom(&mut world, pivot, look, 2.5 + size * 1.2);
     let ease = 1.0 - (-6.0 * time.delta_secs()).exp();
     // (Closing in at once, easing back out.)
     let was = possession.boom;
     let boom = if room < was { room } else { was + (room - was) * ease };
     possession.boom = boom;
+    let (at, camera) = player::along(&world, pivot, pivot + look * Vec3::Z * boom, map);
     let p = &mut *player;
-    (p.boom, p.pivot) = (boom, pivot);
+    (p.boom, p.pivot, p.pivot_through) = (boom, pivot, map);
     for mut t in &mut cameras {
-        t.translation = pivot + look * Vec3::Z * boom;
-        t.rotation = look;
+        t.translation = at;
+        t.rotation = camera.map_or(own, |m| m.rot(own));
     }
 }
