@@ -174,63 +174,70 @@ pub fn wield(
     }
     let harmed: Vec<Hitbox> = boxes.into_iter().filter(|h| Side::Ally.firing(settings.friendly_fire).harms(h.side)).collect();
     let steps = ((u - s.done) / 0.04).ceil().max(1.0) as usize;
-    for k in 1..=steps {
+    'sweep: for k in 1..=steps {
         let at = s.done + (u - s.done) * k as f32 / steps as f32;
         let dir = look * blade(s.side, at);
         // Which way the blade's moving there: across, towards the other side.
         let sweep = (look * blade(s.side, (at + 0.02).min(1.0)) - look * blade(s.side, (at - 0.02).max(0.0))).normalize_or(dir);
-        let wall = world.ray_breaking(eye, eye + dir * reach, sweep * 4.0);
-        let short = wall.map_or(reach, |w| w.t * reach);
-        for h in &harmed {
-            let Some(d) = h.along(eye, eye + dir * short) else { continue };
-            if s.struck.contains(&(h.who, h.part)) {
-                continue;
+        // (Thrown up a little too, the harder the more, to clear the ground
+        // rather than plough along it.)
+        let (flat, lift) = (player.frame.flat(dir).normalize_or_zero(), player.up() * (0.15 * (force.min(60.0) - 1.0) / 59.0));
+        // Out to its reach through the warps it goes into, leg by leg, each
+        // as the blade goes there.
+        let legs = world.warps.legs(eye, eye + dir * reach);
+        for leg in &legs {
+            let (eye, [dir, sweep, flat, lift]) = (leg.from, [dir, sweep, flat, lift].map(|v| combat::along(&leg.map, v)));
+            let span = if legs.len() == 1 { reach } else { leg.length() };
+            let wall = world.ray_breaking(eye, leg.to, sweep * 4.0);
+            let short = wall.map_or(span, |w| w.t * span);
+            for h in &harmed {
+                let Some(d) = h.along(eye, eye + dir * short) else { continue };
+                if s.struck.contains(&(h.who, h.part)) {
+                    continue;
+                }
+                s.struck.push((h.who, h.part));
+                let Who::Creature(entity) = h.who else { continue };
+                let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
+                let times = c.brain.head_hit(h.part, eye, dir, settings.headshot);
+                if times > 1.0 {
+                    sfx.play(Sound::Headshot);
+                }
+                if c.brain.wound(h.part, settings.sword_damage * times, Who::Player) {
+                    combat.kills += 1;
+                }
+                let throw = ((sweep * 0.6 + flat).normalize_or(flat) + lift).normalize_or(flat) * (THROW * force).min(THROW_LIMIT);
+                c.brain.struck(eye + dir * d, dir, settings.sword_damage * times, throw);
+                sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
+                sfx.at(if hammer { Sound::HammerHit } else { Sound::SwordHit }, eye + dir * d);
+                effects.impact(eye + dir * d, -dir, sweep, Struck::Creature(h.side), false);
             }
-            s.struck.push((h.who, h.part));
-            let Who::Creature(entity) = h.who else { continue };
-            let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
-            let times = c.brain.head_hit(h.part, eye, dir, settings.headshot);
-            if times > 1.0 {
-                sfx.play(Sound::Headshot);
-            }
-            if c.brain.wound(h.part, settings.sword_damage * times, Who::Player) {
-                combat.kills += 1;
-            }
-            let flat = player.frame.flat(dir).normalize_or_zero();
-            // (Thrown up a little too, the harder the more, to clear the
-            // ground rather than plough along it.)
-            let lift = player.up() * (0.15 * (force.min(60.0) - 1.0) / 59.0);
-            let throw = ((sweep * 0.6 + flat).normalize_or(flat) + lift).normalize_or(flat) * (THROW * force).min(THROW_LIMIT);
-            c.brain.struck(eye + dir * d, dir, settings.sword_damage * times, throw);
-            sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
-            sfx.at(if hammer { Sound::HammerHit } else { Sound::SwordHit }, eye + dir * d);
-            effects.impact(eye + dir * d, -dir, sweep, Struck::Creature(h.side), false);
-        }
-        let Some(hit) = wall else { continue };
-        let point = eye + dir * short;
-        let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
-        match hit.body.filter(|b| (*b as usize) < cubes.count()) {
-            // A crate: knocked aside, and the blade goes on.
-            Some(body) => {
-                if !s.knocked.contains(&body) {
-                    s.knocked.push(body);
-                    cubes.kick(body, point, (sweep + dir * 0.3) * (KNOCK * force));
-                    let damage = settings.sword_damage * if hammer { 3.0 } else { 1.0 } * force.min(10.0);
-                    cubes.harm(body, point, sweep * 3.0, damage);
-                    sfx.at(Sound::Thud, point);
+            let Some(hit) = wall else { continue };
+            let point = eye + dir * short;
+            let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+            match hit.body.filter(|b| (*b as usize) < cubes.count()) {
+                // A crate: knocked aside, and the blade goes on.
+                Some(body) => {
+                    if !s.knocked.contains(&body) {
+                        s.knocked.push(body);
+                        cubes.kick(body, point, (sweep + dir * 0.3) * (KNOCK * force));
+                        let damage = settings.sword_damage * if hammer { 3.0 } else { 1.0 } * force.min(10.0);
+                        cubes.harm(body, point, sweep * 3.0, damage);
+                        sfx.at(Sound::Thud, point);
+                    }
+                }
+                // A wall (or a vehicle, which it dents, the hammer badly): it
+                // stops there.
+                None => {
+                    if let Some(k) = hit.body {
+                        cubes.dent(k, point, settings.sword_damage * if hammer { 3.0 } else { 0.5 } * force.min(10.0));
+                    }
+                    effects.impact(point, normal, sweep, Struck::Wall, false);
+                    sfx.cue(Sound::SwordClang, Some(point), 1.0, if hammer { 0.55 } else { 1.0 });
+                    s.stopped = true;
+                    break 'sweep;
                 }
             }
-            // A wall (or a vehicle, which it dents, the hammer badly): it
-            // stops there.
-            None => {
-                if let Some(k) = hit.body {
-                    cubes.dent(k, point, settings.sword_damage * if hammer { 3.0 } else { 0.5 } * force.min(10.0));
-                }
-                effects.impact(point, normal, sweep, Struck::Wall, false);
-                sfx.cue(Sound::SwordClang, Some(point), 1.0, if hammer { 0.55 } else { 1.0 });
-                s.stopped = true;
-                break;
-            }
+            break;
         }
     }
     s.done = u;
@@ -321,6 +328,52 @@ mod tests {
         w.resource_mut::<GameState>().menu_open = true;
         w.run_system_once(wield).unwrap();
         assert_eq!(w.resource::<Swing>().t, 0.1);
+    }
+
+    #[test]
+    fn a_swing_cuts_someone_standing_just_through_a_warp() {
+        use crate::combat::door;
+        use crate::enemies::{Brain, Species};
+        use crate::procedural::warp::Warps;
+        use bevy::ecs::system::RunSystemOnce;
+        // An end stood 0.8 m in front of the eye, facing it; its twin 20 m
+        // off facing along x, and a walker a step out of that: the blade
+        // reaches through to it. Without the warp, nothing's in reach.
+        for warped in [true, false] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            let mut mouse = ButtonInput::<MouseButton>::default();
+            mouse.press(MouseButton::Left);
+            w.insert_resource(mouse);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(PlayerSettings { weapon: Weapon::Sword, ..default() });
+            let mut player = Player::default();
+            player.pos = Vec3::new(0.0, 1.0, 0.0);
+            let eye = player.eye();
+            w.insert_resource(player);
+            let mut combat = Combat::default();
+            combat.armed = true;
+            w.insert_resource(combat);
+            w.insert_resource(Swing::default());
+            let mut world = CollisionWorld::new(Vec::new(), 2.0);
+            if warped {
+                world.warps = Warps::with_pairs(&[(door(eye - Vec3::Z * 0.8, Vec3::Z), door(Vec3::new(20.0, eye.y, 0.0), Vec3::X))]);
+            }
+            w.insert_resource(world);
+            w.insert_resource(Props::default());
+            w.insert_resource(Effects::default());
+            w.insert_resource(Sfx::default());
+            let mut rng = crate::maze::Rng::new(3);
+            let walker = w.spawn(Creature::bare(Brain::new(Species::Walker, Vec3::new(20.9, 1.0, 0.0), 1.0, &mut rng))).id();
+            let full = w.get::<Creature>(walker).unwrap().brain.health;
+            for _ in 0..30 {
+                w.run_system_once(wield).unwrap();
+            }
+            let cut = w.get::<Creature>(walker).unwrap().brain.health < full;
+            assert_eq!(cut, warped, "through a warp {warped}");
+        }
     }
 
     #[test]

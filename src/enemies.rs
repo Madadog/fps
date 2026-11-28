@@ -5382,21 +5382,22 @@ fn attack(
                 };
                 sfx.cue(sound, Some(from), 0.9, 1.0);
                 let by_side = (side.firing(player_settings.friendly_fire), Who::Creature(by));
-                // (Through a creature's head, it does more.)
-                let head = |h: &Hitbox, dir: Vec3| match h.who {
+                // (Through a creature's head, it does more: along the line
+                // the shot came in along, the far one through a warp.)
+                let head = |h: &Hitbox, (from, dir): (Vec3, Vec3)| match h.who {
                     Who::Creature(e) => creatures.get(e).map_or(1.0, |(_, c)| c.brain.head_hit(h.part, from, dir, player_settings.headshot)),
                     Who::Player => 1.0,
                 };
                 for _ in 0..pellets {
                     let dir = combat::scatter(dir, spread, &mut rng.0);
                     if weapon == Weapon::Rail {
-                        let (end, through) = combat::shoot_through(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
-                        effects.beam(from, end);
-                        hits.extend(through.into_iter().map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO, Some((from, dir)))));
+                        let (shot, through) = combat::shoot_through(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
+                        effects.beam_along(shot.drawn(from));
+                        hits.extend(through.into_iter().map(|(h, line)| ((h.who, h.part), damage * head(&h, line), by, Vec3::ZERO, Some(line))));
                     } else {
-                        let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
-                        effects.tracer(from, end);
-                        hits.extend(hit.map(|h| ((h.who, h.part), damage * head(&h, dir), by, Vec3::ZERO, Some((from, dir)))));
+                        let (shot, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by_side, from, dir, damage);
+                        effects.tracer_along(shot.drawn(from));
+                        hits.extend(hit.map(|h| ((h.who, h.part), damage * head(&h, shot.line()), by, Vec3::ZERO, Some(shot.line()))));
                     }
                 }
             }

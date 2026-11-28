@@ -156,6 +156,9 @@ struct Tracer {
     age: f32,
     /// The railgun's.
     beam: bool,
+    /// The rest of it, a piece on from each warp it went through (none,
+    /// through none).
+    more: Vec<(Vec3, Vec3)>,
 }
 
 /// A little puff of something, not from a shot.
@@ -212,14 +215,38 @@ impl Effects {
         self.impacts.push(Impact { point, normal, dir, struck, hole });
     }
 
-    /// A gunshot from `from` (the muzzle) to `to`.
+    /// A gunshot from `from` (the muzzle) to `to`, straight (through no
+    /// warp).
+    // (The guns draw along their shots' legs now; this is for a line
+    // that's known to go through none.)
+    #[allow(dead_code)]
     pub fn tracer(&mut self, from: Vec3, to: Vec3) {
-        self.tracers.push(Tracer { from, to, age: 0.0, beam: false });
+        self.tracer_along([(from, to)]);
     }
 
-    /// The railgun's beam from `from` to `to`.
+    /// The railgun's beam from `from` to `to`, straight.
+    #[allow(dead_code)]
     pub fn beam(&mut self, from: Vec3, to: Vec3) {
-        self.tracers.push(Tracer { from, to, age: 0.0, beam: true });
+        self.beam_along([(from, to)]);
+    }
+
+    /// A gunshot along `pieces`: from the muzzle to the first warp it went
+    /// into, then on from that one's far end, and so on to where it ended
+    /// (one piece, straight, through none: see [`crate::combat::Shot::drawn`]).
+    pub fn tracer_along(&mut self, pieces: impl IntoIterator<Item = (Vec3, Vec3)>) {
+        self.line_along(pieces, false);
+    }
+
+    /// The railgun's beam along `pieces`, as [`Effects::tracer_along`]'s,
+    /// its spiral going on round it from one to the next.
+    pub fn beam_along(&mut self, pieces: impl IntoIterator<Item = (Vec3, Vec3)>) {
+        self.line_along(pieces, true);
+    }
+
+    fn line_along(&mut self, pieces: impl IntoIterator<Item = (Vec3, Vec3)>, beam: bool) {
+        let mut pieces = pieces.into_iter();
+        let Some((from, to)) = pieces.next() else { return };
+        self.tracers.push(Tracer { from, to, age: 0.0, beam, more: pieces.collect() });
     }
 
     /// A puff of `kind` at `at`, going off along `dir`.
@@ -982,26 +1009,34 @@ fn tracers(mut gizmos: Gizmos<EffectGizmos>, time: Res<Time>, game: Res<GameStat
         t.age < if t.beam { BEAM_TIME } else { TRACER_TIME }
     });
     for t in &effects.tracers {
+        // (Piece by piece, through the warps it went through.)
+        let pieces = std::iter::once((t.from, t.to)).chain(t.more.iter().copied());
         if !t.beam {
             let fade = (1.0 - t.age / TRACER_TIME).powf(1.5);
-            gizmos.line(t.from, t.to, Color::srgba(1.0, 0.92, 0.66, 0.9 * fade));
+            for (from, to) in pieces {
+                gizmos.line(from, to, Color::srgba(1.0, 0.92, 0.66, 0.9 * fade));
+            }
             continue;
         }
         let fade = (1.0 - t.age / BEAM_TIME).powf(1.3);
-        gizmos.line(t.from, t.to, Color::srgba(0.85, 0.97, 1.0, fade));
-        // Round it, a turn every 0.6 m, for the first 60 m.
-        let along = (t.to - t.from).normalize_or(Vec3::NEG_Z);
-        let (side, up) = (along.any_orthonormal_vector(), along.cross(along.any_orthonormal_vector()));
-        let length = t.from.distance(t.to).min(60.0);
-        let radius = 0.05 + 0.12 * t.age / BEAM_TIME;
-        let at = |d: f32| {
-            let a = d / 0.6 * std::f32::consts::TAU;
-            t.from + along * d + (side * a.cos() + up * a.sin()) * radius
-        };
-        let color = Color::srgba(0.35, 0.8, 1.0, 0.8 * fade);
-        let pieces = (length / 0.1) as usize;
-        for k in 0..pieces {
-            gizmos.line(at(k as f32 * 0.1), at((k + 1) as f32 * 0.1), color);
+        let mut before = 0.0;
+        for (from, to) in pieces {
+            gizmos.line(from, to, Color::srgba(0.85, 0.97, 1.0, fade));
+            // Round it, a turn every 0.6 m, for the first 60 m.
+            let along = (to - from).normalize_or(Vec3::NEG_Z);
+            let (side, up) = (along.any_orthonormal_vector(), along.cross(along.any_orthonormal_vector()));
+            let length = from.distance(to).min(60.0 - before);
+            let radius = 0.05 + 0.12 * t.age / BEAM_TIME;
+            let at = |d: f32| {
+                let a = (before + d) / 0.6 * std::f32::consts::TAU;
+                from + along * d + (side * a.cos() + up * a.sin()) * radius
+            };
+            let color = Color::srgba(0.35, 0.8, 1.0, 0.8 * fade);
+            let pieces = (length / 0.1) as usize;
+            for k in 0..pieces {
+                gizmos.line(at(k as f32 * 0.1), at((k + 1) as f32 * 0.1), color);
+            }
+            before += from.distance(to);
         }
     }
 }

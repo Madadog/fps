@@ -10,7 +10,7 @@
 use bevy::prelude::*;
 
 use crate::collision::CollisionWorld;
-use crate::combat::{Combat, Weapon};
+use crate::combat::{self, Combat, Weapon};
 use crate::effects::{EffectGizmos, Effects, Struck};
 use crate::enemies::{self, Creature, Side, Who};
 use crate::javelin::{self, Flight, Owner, Throw};
@@ -108,7 +108,7 @@ pub fn wield(
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
     (mut bow, mut combat): (ResMut<Bow>, ResMut<Combat>),
-    look: Option<Res<ArrowLook>>,
+    (look, world): (Option<Res<ArrowLook>>, Res<CollisionWorld>),
     mut sfx: ResMut<Sfx>,
 ) {
     let dt = time.delta_secs();
@@ -140,8 +140,10 @@ pub fn wield(
     let (eye, dir) = player.sight();
     let vel = dir * speed + player.vel * 0.5;
     if let Some(look) = &look {
-        // (From a little ahead of the eye, so it isn't seen inside the head.)
-        launch(&mut commands, look, eye + dir * 0.4, vel, Owner { by: Who::Player, side: Side::Ally, damage });
+        // (From a little ahead of the eye, so it isn't seen inside the head:
+        // beyond a warp stood at, if that's in between.)
+        let (from, vel) = combat::sent_from(&world.warps, eye, eye + dir * 0.4, vel);
+        launch(&mut commands, look, from, vel, Owner { by: Who::Player, side: Side::Ally, damage });
     }
     b.since_loose = 0.0;
     combat.since_shot = 0.0;
@@ -182,43 +184,54 @@ pub fn fly(
             }
         }
     }
-    for (entity, mut arrow, mut tf) in &mut arrows {
+    'arrows: for (entity, mut arrow, mut tf) in &mut arrows {
+        // (Taken along by a warp's end that went over it since the frame
+        // before.)
+        if let Some((pos, vel, _)) = combat::swept(&world.warps, arrow.pos, arrow.vel) {
+            (arrow.pos, arrow.vel) = (pos, vel);
+        }
         let a = arrow.pos;
         // (Down as the world pulls where it is.)
         arrow.vel += crate::effects::pulled(&world.pull, a, FALL) * dt;
         let b = a + arrow.vel * dt;
         arrow.age += dt;
         let (dir, length) = ((b - a).normalize_or(Vec3::NEG_Z), a.distance(b));
-        let wall = world.ray_breaking(a, b, arrow.vel * 0.2);
-        let reach = wall.map_or(length, |w| w.t * length);
         let owner = arrow.owner;
         let mine = owner.by == Who::Player;
-        if let Some((h, d)) = enemies::first_hit(&boxes, (owner.side.firing(settings.friendly_fire), owner.by), a, dir, reach) {
-            if h.who == Who::Player {
-                combat.hurt(owner.damage);
-                player.vel += dir * SHOVE;
-                player.struck(a + dir * d, dir * SHOVE, dir * SHOVE);
-                sfx.at(Sound::SwordHit, a + dir * d);
-            }
-            if let Who::Creature(e) = h.who
-                && let Ok((_, mut c)) = creatures.get_mut(e)
-            {
-                let times = c.brain.head_hit(h.part, a, dir, settings.headshot);
-                if times > 1.0 && mine {
-                    sfx.play(Sound::Headshot);
+        // Leg by leg through the warps it goes into: into the first thing
+        // on any of them, as it's going there.
+        let legs = world.warps.legs(a, b);
+        for (n, leg) in legs.iter().enumerate() {
+            let (a, dir, vel) = (leg.from, combat::along(&leg.map, dir), combat::carried(&world.warps, legs.as_slice(), n, arrow.vel));
+            let length = if legs.len() == 1 { length } else { leg.length() };
+            let wall = world.ray_breaking(a, leg.to, vel * 0.2);
+            let reach = wall.map_or(length, |w| w.t * length);
+            if let Some((h, d)) = enemies::first_hit(&boxes, (owner.side.firing(settings.friendly_fire), owner.by), a, dir, reach) {
+                if h.who == Who::Player {
+                    combat.hurt(owner.damage);
+                    player.vel += dir * SHOVE;
+                    player.struck(a + dir * d, dir * SHOVE, dir * SHOVE);
+                    sfx.at(Sound::SwordHit, a + dir * d);
                 }
-                if c.brain.wound(h.part, owner.damage * times, owner.by) && mine {
-                    combat.kills += 1;
+                if let Who::Creature(e) = h.who
+                    && let Ok((_, mut c)) = creatures.get_mut(e)
+                {
+                    let times = c.brain.head_hit(h.part, a, dir, settings.headshot);
+                    if times > 1.0 && mine {
+                        sfx.play(Sound::Headshot);
+                    }
+                    if c.brain.wound(h.part, owner.damage * times, owner.by) && mine {
+                        combat.kills += 1;
+                    }
+                    c.brain.struck(a + dir * d, dir, owner.damage * times, dir * SHOVE);
+                    sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
+                    sfx.at(Sound::SwordHit, a + dir * d);
                 }
-                c.brain.struck(a + dir * d, dir, owner.damage * times, dir * SHOVE);
-                sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
-                sfx.at(Sound::SwordHit, a + dir * d);
+                effects.impact(a + dir * d, -dir, dir, Struck::Creature(h.side), false);
+                commands.entity(entity).despawn();
+                continue 'arrows;
             }
-            effects.impact(a + dir * d, -dir, dir, Struck::Creature(h.side), false);
-            commands.entity(entity).despawn();
-            continue;
-        }
-        if let Some(hit) = wall {
+            let Some(hit) = wall else { continue };
             // Into the wall (or a crate, which it goes along with).
             let tip = a + dir * reach;
             let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
@@ -228,8 +241,8 @@ pub fn fly(
             let prop = hit.body.filter(|k| (*k as usize) < cubes.count());
             match prop.and_then(|k| Some((k, world.boxes().get(k as usize)?, cubes.entity(k)?))) {
                 Some((k, obb, cube)) => {
-                    cubes.kick(k, tip, arrow.vel * KNOCK);
-                    cubes.harm(k, tip, arrow.vel * 0.1, owner.damage);
+                    cubes.kick(k, tip, vel * KNOCK);
+                    cubes.harm(k, tip, vel * 0.1, owner.damage);
                     let local = props::local(obb, rest);
                     commands.entity(entity).remove::<Arrow>().insert((local, Stuck { age: 0.0 }, ChildOf(cube)));
                 }
@@ -243,8 +256,11 @@ pub fn fly(
                     commands.entity(entity).remove::<Arrow>().insert((rest, Stuck { age: 0.0 }));
                 }
             }
-            continue;
+            continue 'arrows;
         }
+        // On from the end of the last leg, going as it goes there.
+        arrow.vel = combat::carried(&world.warps, legs.as_slice(), legs.len() - 1, arrow.vel);
+        let b = legs.last().to;
         arrow.pos = b;
         if b.y < floor || arrow.age > FLIGHT {
             commands.entity(entity).despawn();
@@ -281,7 +297,8 @@ pub fn guide(
     let (eye, dir) = player.sight();
     let throw = Throw { origin: eye, vel: dir * Bow::shot(bow.draw, &settings).0, gravity: FALL };
     let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
-    javelin::draw_flight(&mut gizmos, &Flight::new(&mut world, throw, floor), 3.0);
+    let flight = Flight::new(&mut world, throw, floor);
+    javelin::draw_onward(&mut gizmos, &mut world, &flight, 3.0, floor);
 }
 
 #[cfg(test)]
@@ -327,6 +344,84 @@ mod tests {
             }
         }
         (path, None)
+    }
+
+    #[test]
+    fn an_arrow_into_a_warp_flies_on_out_of_its_twin_and_sticks_in_what_is_there() {
+        use crate::combat::{door, quad};
+        use crate::procedural::warp::Warps;
+        // In at an end stood at x = 6 (a wall just behind it), out of its
+        // twin at z = 40 facing up z, into a wall at z = 50.
+        let p = Vec3::new;
+        let mut tris = quad(p(-100.0, 0.0, -100.0), p(-100.0, 0.0, 100.0), p(100.0, 0.0, 100.0), p(100.0, 0.0, -100.0)).to_vec();
+        tris.extend(quad(p(6.3, 0.0, -10.0), p(6.3, 0.0, 10.0), p(6.3, 6.0, 10.0), p(6.3, 6.0, -10.0)));
+        tris.extend(quad(p(-10.0, 0.0, 50.0), p(10.0, 0.0, 50.0), p(10.0, 6.0, 50.0), p(-10.0, 6.0, 50.0)));
+        let world = || CollisionWorld::new(tris.clone(), 2.0);
+        let mut warped = world();
+        warped.warps = Warps::with_pairs(&[(door(p(6.0, 1.5, 0.0), Vec3::NEG_X), door(p(0.0, 1.5, 40.0), Vec3::Z))]);
+        let (path, stuck) = flown(warped, p(0.0, 1.5, 0.2), p(40.0, 1.0, 0.0), 120);
+        let k = path.iter().position(|a| a.z > 30.0).expect("went through");
+        assert!(path[k - 1].x < 6.0 && path[k].distance(p(-0.2, path[k].y, 40.0)) < 0.7, "{} then {}", path[k - 1], path[k]);
+        // On the far side going up z, as fast as it was going along x, and
+        // falling on as before.
+        let dt = 1.0 / 60.0;
+        let (before, after) = ((path[k - 1] - path[k - 2]) / dt, (path[k + 2] - path[k + 1]) / dt);
+        assert!((after.z - before.x).abs() < 1e-2 && after.x.abs() < 1e-3 && after.y < before.y, "{before} then {after}");
+        assert!(stuck.is_some_and(|at| (at.z - 50.0 - SINK).abs() < 0.02 && (at.x + 0.2).abs() < 1e-3), "stuck at {stuck:?}");
+        // With no warp, in the wall behind the end; and with the pair far
+        // off, every step to the last bit as with none.
+        let plain = flown(world(), p(0.0, 1.5, 0.2), p(40.0, 1.0, 0.0), 120);
+        assert!(plain.1.is_some_and(|at| (at.x - 6.3 - SINK).abs() < 0.02), "stuck at {:?}", plain.1);
+        let mut far = world();
+        far.warps = Warps::with_pairs(&[(door(p(60.0, 1.5, 0.0), Vec3::NEG_X), door(p(0.0, 1.5, -60.0), Vec3::Z))]);
+        assert_eq!(flown(far, p(0.0, 1.5, 0.2), p(40.0, 1.0, 0.0), 120), plain);
+    }
+
+    #[test]
+    fn an_arrow_loosed_at_a_warp_right_in_front_of_the_face_starts_beyond_it() {
+        use crate::combat::door;
+        use crate::procedural::warp::Warps;
+        use bevy::ecs::system::RunSystemOnce;
+        // An end stood 0.2 m in front of the eye (the arrow's let go of 0.4
+        // m out), its twin 20 m off facing along x: the arrow starts out of
+        // the twin, going along x. Without it, where it always did.
+        for warped in [false, true] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(PlayerSettings { weapon: Weapon::Bow, ..default() });
+            let mut player = Player::default();
+            player.pos = Vec3::new(0.0, 1.0, 0.0);
+            let (eye, dir) = player.sight();
+            w.insert_resource(player);
+            w.insert_resource(Bow::default());
+            w.insert_resource(Combat::default());
+            w.insert_resource(ArrowLook { mesh: Handle::default(), material: Handle::default() });
+            w.insert_resource(Sfx::default());
+            let mut world = CollisionWorld::new(Vec::new(), 2.0);
+            if warped {
+                world.warps = Warps::with_pairs(&[(door(eye + dir * 0.2, -dir), door(Vec3::new(20.0, eye.y, 0.0), Vec3::X))]);
+            }
+            w.insert_resource(world);
+            // Let go of, drawn, and let go again.
+            w.run_system_once(wield).unwrap();
+            w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            for _ in 0..60 {
+                w.run_system_once(wield).unwrap();
+            }
+            w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+            w.run_system_once(wield).unwrap();
+            let arrows: Vec<(Vec3, Vec3)> = w.query::<&Arrow>().iter(&w).map(|a| (a.pos, a.vel)).collect();
+            assert_eq!(arrows.len(), 1);
+            let (pos, vel) = arrows[0];
+            match warped {
+                true => assert!(pos.distance(Vec3::new(20.2, eye.y, 0.0)) < 0.01 && vel.normalize().distance(Vec3::X) < 1e-4, "{pos} {vel}"),
+                false => assert!(pos == eye + dir * 0.4 && vel.normalize().distance(dir) < 1e-4, "{pos} {vel}"),
+            }
+        }
     }
 
     #[test]

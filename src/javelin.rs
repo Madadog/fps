@@ -20,13 +20,14 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use crate::collision::CollisionWorld;
-use crate::combat::{Combat, Weapon, WeaponSet};
+use crate::combat::{self, Combat, Weapon, WeaponSet};
 use crate::props::{self, Props};
 use crate::effects::{EffectGizmos, Effects, Struck};
 use crate::enemies::{Creature, Hitbox, Side, Who};
 use crate::models::JavelinLook;
 use crate::player::{AIM_HOLD, Player, Sling};
 use crate::procedural::pull::Field;
+use crate::procedural::warp::{self, Map};
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
 
@@ -105,16 +106,20 @@ pub struct Flight {
     /// What it runs into at its last point: the surface's normal (facing
     /// back along the arc) and which cube, if one.
     pub hit: Option<(Vec3, Option<u32>)>,
+    /// It ends short of a warp it would go into, a step before it: how it
+    /// goes on from the warp's far end, as a throw from there.
+    pub onward: Option<Throw>,
 }
 
 impl Flight {
     /// The arc of `throw` through `world` (pulled as its field pulls), up
     /// to the first thing in its way (or `floor`, below which it has fallen
-    /// off the world).
+    /// off the world), or the step before it would go into a warp (see
+    /// [`Flight::onward`]).
     pub fn new(world: &mut CollisionWorld, throw: Throw, floor: f32) -> Flight {
         let o = throw.origin;
         let level = world.pull.level();
-        let mut f = Flight { throw, points: vec![o], times: vec![0.0], along: vec![0.0], vels: vec![throw.vel], level, hit: None };
+        let mut f = Flight { throw, points: vec![o], times: vec![0.0], along: vec![0.0], vels: vec![throw.vel], level, hit: None, onward: None };
         let mut now = (o, throw.vel);
         for k in 0..(MAX_FLIGHT / STEP) as u32 {
             let (t0, t1) = (k as f32 * STEP, (k + 1) as f32 * STEP);
@@ -124,6 +129,14 @@ impl Flight {
             if let Some(hit) = world.ray_past_glass(a, b) {
                 f.push(a.lerp(b, hit.t), t0 + STEP * hit.t, now.1.lerp(next.1, hit.t));
                 f.hit = Some((facing(hit.normal, b - a), hit.body));
+                break;
+            }
+            // Into a warp (there's nothing in the way before it): what's
+            // beyond it isn't on this arc. A ride's let go of short of it,
+            // and both fly on through.
+            if let Some(p) = world.warps.pass(a, b) {
+                let vel = if level { throw.velocity(t0 + STEP * p.t) } else { now.1.lerp(next.1, p.t) };
+                f.onward = Some(Throw { origin: p.landed(p.at), vel: p.vel(vel), gravity: throw.gravity });
                 break;
             }
             f.push(b, t1, next.1);
@@ -273,6 +286,22 @@ pub struct Thrown {
     /// Thrown from the eye, it stays unseen until it's this far out (m), clear
     /// of the camera (which it would otherwise fill as it goes past).
     unseen: f32,
+}
+
+impl Thrown {
+    /// Gone through a warp (or taken along by one that went over it) `t`
+    /// seconds into its flight, by `map`, coming out at `pos` going at
+    /// `vel`: from there on its arc is that of a javelin thrown from there
+    /// so then, falling as the world pulls there; what it carries goes with
+    /// it, and it's in sight at once.
+    fn through(&mut self, pos: Vec3, vel: Vec3, t: f32, map: &Map) {
+        // (Its arc, `throw.pos`, at `t` there, going so.)
+        let g = self.throw.gravity;
+        self.throw = Throw { origin: pos - vel * t - Vec3::Y * (0.5 * g * t * t), vel: vel + Vec3::Y * (g * t), gravity: g };
+        (self.pos, self.vel) = (pos, vel);
+        self.hand = map.dir(self.hand);
+        self.unseen = 0.0;
+    }
 }
 
 /// A javelin stuck in something, quivering for a moment after it hits.
@@ -537,25 +566,53 @@ pub fn fly(
     let dt = time.delta_secs().min(0.05);
     let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
     let level = world.pull.level();
-    for (entity, mut j, mut tf) in &mut thrown {
+    'thrown: for (entity, mut j, mut tf) in &mut thrown {
         let j = &mut *j;
+        // (Taken along by a warp's end that went over it since the frame
+        // before.)
+        let (pos, vel) = if level { (j.throw.pos(j.t), j.throw.velocity(j.t)) } else { (j.pos, j.vel) };
+        if let Some((pos, vel, map)) = combat::swept(&world.warps, pos, vel) {
+            j.through(pos, vel, j.t, &map);
+        }
         let a = if level { j.throw.pos(j.t) } else { j.pos };
         let (b, vel) = j.throw.step(&world.pull, j.t, (a, j.vel), dt);
         (j.pos, j.vel) = (b, vel);
+        let t = j.t;
         j.t += dt;
         j.age += dt;
-        let wall = world.ray_breaking(a, b, (b - a) / dt.max(1e-4) * 0.3);
-        let reach = wall.map_or(f32::INFINITY, |h| h.t * a.distance(b));
-        if let Some(at) = strike.pierce(a, b, reach, j.owner, &mut j.struck, &player) {
-            // (For a ragdoll it lays down: as a creature's shoved.)
-            player.struck(at, (b - a).normalize_or_zero() * SHOVE, Vec3::ZERO);
+        // Leg by leg through the warps it goes into: through those in the
+        // way on any, into the first thing on one.
+        let (legs, blow, dir) = (world.warps.legs(a, b), (b - a) / dt.max(1e-4) * 0.3, (b - a).normalize_or(Vec3::NEG_Z));
+        for (k, leg) in legs.iter().enumerate() {
+            let (a, b) = (leg.from, leg.to);
+            let wall = world.ray_breaking(a, b, combat::along(&leg.map, blow));
+            let reach = wall.map_or(f32::INFINITY, |h| h.t * a.distance(b));
+            if let Some(at) = strike.pierce(a, b, reach, j.owner, &mut j.struck, &player) {
+                // (For a ragdoll it lays down: as a creature's shoved.)
+                player.struck(at, (b - a).normalize_or_zero() * SHOVE, Vec3::ZERO);
+            }
+            if let Some(hit) = wall {
+                let (dir, vel) = (combat::along(&leg.map, dir), combat::carried(&world.warps, legs.as_slice(), k, vel));
+                strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, vel.length(), j.owner.damage);
+                strike.commands.entity(entity).despawn();
+                continue 'thrown;
+            }
         }
-        if let Some(hit) = wall {
-            let dir = (b - a).normalize_or(Vec3::NEG_Z);
-            strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, vel.length(), j.owner.damage);
-            strike.commands.entity(entity).despawn();
-            continue;
+        // Through: on from where it came out of the last, its arc that of
+        // one thrown from there as it was going there.
+        if legs.len() > 1 {
+            let (last, n) = (*legs.last(), legs.len() - 1);
+            match level {
+                true => {
+                    let crossed = t + dt * (last.before / a.distance(b).max(1e-6)).min(1.0);
+                    let vel = combat::carried(&world.warps, legs.as_slice(), n, j.throw.velocity(crossed));
+                    j.through(last.from, vel, crossed, &last.map);
+                    (j.pos, j.vel) = (j.throw.pos(j.t), j.throw.velocity(j.t));
+                }
+                false => j.through(last.to, combat::carried(&world.warps, legs.as_slice(), n, vel), j.t, &last.map),
+            }
         }
+        let (b, vel) = (j.pos, j.vel);
         if b.y < floor || j.t > MAX_THROWN {
             strike.commands.entity(entity).despawn();
             continue;
@@ -595,13 +652,27 @@ fn guide(
     if !game.playing() || !settings.javelin_guide || settings.weapon != Weapon::Javelin {
         return;
     }
+    let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
     if let Some(sl) = &player.sling {
-        draw_flight(&mut gizmos, &sl.flight, sl.s + LEAD);
+        draw_onward(&mut gizmos, &mut world, &sl.flight, sl.s + LEAD, floor);
     } else if quiver.in_hand() && game.aiming() {
         let (eye, dir) = player.sight();
         let throw = Throw { origin: eye, vel: dir * settings.javelin_speed, gravity: settings.javelin_gravity };
-        let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
-        draw_flight(&mut gizmos, &Flight::new(&mut world, throw, floor), GUIDE_FROM);
+        let flight = Flight::new(&mut world, throw, floor);
+        draw_onward(&mut gizmos, &mut world, &flight, GUIDE_FROM, floor);
+    }
+}
+
+/// [`draw_flight`], and on along the arc from the far end of each warp it
+/// goes into (as many in a row as a line's followed through).
+pub fn draw_onward(gizmos: &mut Gizmos<EffectGizmos>, world: &mut CollisionWorld, flight: &Flight, from: f32, floor: f32) {
+    draw_flight(gizmos, flight, from);
+    let mut onward = flight.onward;
+    for _ in 0..warp::MOST {
+        let Some(throw) = onward else { break };
+        let next = Flight::new(world, throw, floor);
+        draw_flight(gizmos, &next, 0.0);
+        onward = next.onward;
     }
 }
 
@@ -724,6 +795,149 @@ mod tests {
         }
         let angle = speed * t / 11.0;
         assert!(now.0.distance(Vec3::new(angle.sin(), angle.cos(), 0.0) * 11.0) < 0.1 && now.0.distance(round.pos(t)) > 5.0, "{}", now.0);
+    }
+
+    use crate::combat::{door, quad};
+    use crate::procedural::warp::Warps;
+
+    /// A floor, a doorway's ends (one stood at x = 6 facing back down x, a
+    /// wall just behind it; its twin far off at z = 40 facing up z) and a
+    /// wall across z = 50.
+    fn doorway() -> CollisionWorld {
+        let p = Vec3::new;
+        let mut tris = quad(p(-100.0, 0.0, -100.0), p(-100.0, 0.0, 100.0), p(100.0, 0.0, 100.0), p(100.0, 0.0, -100.0)).to_vec();
+        tris.extend(quad(p(6.3, 0.0, -10.0), p(6.3, 0.0, 10.0), p(6.3, 6.0, 10.0), p(6.3, 6.0, -10.0)));
+        tris.extend(quad(p(-10.0, 0.0, 50.0), p(10.0, 0.0, 50.0), p(10.0, 6.0, 50.0), p(-10.0, 6.0, 50.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        world.warps = Warps::with_pairs(&[(door(p(6.0, 1.5, 0.0), Vec3::NEG_X), door(p(0.0, 1.5, 40.0), Vec3::Z))]);
+        world
+    }
+
+    /// What [`fly`] needs, javelins flying through `world` (and a look for
+    /// those stuck).
+    fn flying(world: CollisionWorld) -> World {
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(STEP));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        let mut player = Player::default();
+        player.pos = Vec3::new(0.0, 500.0, 0.0);
+        w.insert_resource(player);
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(Combat::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(Props::default());
+        w.insert_resource(Sfx::default());
+        w.insert_resource(JavelinLook { mesh: Handle::default(), material: Handle::default() });
+        w.insert_resource(world);
+        w
+    }
+
+    #[test]
+    fn a_javelin_thrown_into_a_warp_flies_on_from_its_twin_as_one_thrown_from_there() {
+        use bevy::ecs::system::RunSystemOnce;
+        let throw = Throw { origin: Vec3::new(0.0, 1.5, 0.1), vel: Vec3::new(30.0, 2.0, 0.0), gravity: 12.0 };
+        let mut w = flying(doorway());
+        let owner = Owner { by: Who::Creature(Entity::from_raw_u32(7).unwrap()), side: Side::Enemy, damage: 20.0 };
+        let thrown = Thrown { throw, owner, t: 0.0, pos: throw.origin, vel: throw.vel, struck: Vec::new(), hand: Vec3::ZERO, age: DRAW, unseen: 0.0 };
+        let e = w.spawn((thrown, Transform::default())).id();
+        let mut path = vec![(0.0, throw.origin)];
+        while let Some(j) = w.get::<Thrown>(e) {
+            path.push((j.t, j.pos));
+            assert!(path.len() < 120, "never landed");
+            w.run_system_once(fly).unwrap();
+        }
+        // Up to the near end along its arc; then out of the far one, on the
+        // arc of one thrown from where it went in, as fast as it was going
+        // there (turned as the warp turns it: up z), and thrown then.
+        let k = path.iter().position(|(_, p)| p.z > 30.0).expect("went through");
+        let ((t0, a), (t1, b)) = (path[k - 1], (path[k].0, throw.pos(path[k].0)));
+        assert!(path[..k].iter().all(|(t, p)| p.distance(throw.pos(*t)) < 1e-4) && a.x < 6.0 && b.x >= 6.0, "{a} {b} {path:?}");
+        let warps = &w.resource::<CollisionWorld>().warps;
+        let crossing = warps.pass(a, b).expect("into the near end");
+        let at = t0 + (t1 - t0) * crossing.t;
+        let after = Throw { origin: crossing.landed(crossing.at), vel: crossing.vel(throw.velocity(at)), gravity: throw.gravity };
+        assert!(after.vel.distance(Vec3::new(0.0, throw.velocity(at).y, 30.0)) < 1e-4, "{}", after.vel);
+        for (t, p) in &path[k..] {
+            assert!(p.distance(after.pos(t - at)) < 1e-3, "at {t} s: {p}, the arc at {}", after.pos(t - at));
+        }
+        // Stuck in the wall where that arc meets it, beyond the warp.
+        let stuck: Vec<Transform> = w.query::<&Stuck>().iter(&w).map(|s| s.rest).collect();
+        let tip = stuck.first().expect("stuck").transform_point(Vec3::NEG_Z * LEAD);
+        let landed = (50.0 - after.origin.z) / 30.0;
+        assert!(stuck.len() == 1 && (tip.z - (50.0 + SINK)).abs() < 0.02 && (tip.y - after.pos(landed).y).abs() < 0.05 && tip.x.abs() < 0.2, "{tip}");
+        // With no warp, in the wall behind the near end.
+        let mut plain = doorway();
+        plain.warps = Warps::default();
+        let mut w = flying(plain);
+        let e = w.spawn((Thrown { throw, owner, t: 0.0, pos: throw.origin, vel: throw.vel, struck: Vec::new(), hand: Vec3::ZERO, age: DRAW, unseen: 0.0 }, Transform::default())).id();
+        while w.get::<Thrown>(e).is_some() {
+            w.run_system_once(fly).unwrap();
+        }
+        let tip = w.query::<&Stuck>().iter(&w).next().expect("stuck").rest.transform_point(Vec3::NEG_Z * LEAD);
+        assert!((tip.x - (6.3 + SINK)).abs() < 0.02, "{tip}");
+        // With the pair far off, every step to the last bit as with none.
+        let path = |world: CollisionWorld| {
+            let mut w = flying(world);
+            let e = w.spawn((Thrown { throw, owner, t: 0.0, pos: throw.origin, vel: throw.vel, struck: Vec::new(), hand: Vec3::ZERO, age: DRAW, unseen: 0.0 }, Transform::default())).id();
+            let mut path = Vec::new();
+            while let Some(j) = w.get::<Thrown>(e) {
+                path.push(j.pos.to_array().map(f32::to_bits));
+                w.run_system_once(fly).unwrap();
+            }
+            path
+        };
+        let (mut plain, mut far) = (doorway(), doorway());
+        plain.warps = Warps::default();
+        far.warps = Warps::with_pairs(&[(door(Vec3::new(80.0, 1.5, 0.0), Vec3::NEG_X), door(Vec3::new(0.0, 1.5, -80.0), Vec3::Z))]);
+        assert_eq!(path(plain), path(far));
+    }
+
+    #[test]
+    fn a_javelin_thrown_at_where_someone_is_seen_through_a_warp_runs_them_through() {
+        use crate::enemies::{Brain, Species, aim_throw};
+        use bevy::ecs::system::RunSystemOnce;
+        // (As creatures throw: at the image of the one they're after,
+        // through a warp whose ends both stand upright, so down is down on
+        // both sides and the arc goes on as it was aimed.)
+        let mut w = flying(doorway());
+        let at = Vec3::new(0.3, 1.0, 46.0);
+        let mut rng = crate::maze::Rng::new(5);
+        let walker = w.spawn(Creature::bare(Brain::new(Species::Walker, at, 1.0, &mut rng))).id();
+        let full = w.get::<Creature>(walker).unwrap().brain.health;
+        let from = Vec3::new(0.0, 1.6, 0.4);
+        let seen = w.resource_mut::<CollisionWorld>().sees(from, at).expect("seen through it");
+        let vel = aim_throw(from, seen.at, Vec3::ZERO, 30.0, 12.0).expect("in reach");
+        let throw = Throw { origin: from, vel, gravity: 12.0 };
+        let owner = Owner { by: Who::Player, side: Side::Ally, damage: 20.0 };
+        let e = w.spawn((Thrown { throw, owner, t: 0.0, pos: from, vel, struck: Vec::new(), hand: Vec3::ZERO, age: DRAW, unseen: 0.0 }, Transform::default())).id();
+        for _ in 0..90 {
+            if w.get::<Thrown>(e).is_none() {
+                break;
+            }
+            w.run_system_once(fly).unwrap();
+        }
+        assert!(w.get::<Creature>(walker).unwrap().brain.health < full, "missed");
+    }
+
+    #[test]
+    fn a_flight_ends_short_of_a_warp_and_goes_on_from_its_far_end() {
+        // (A ride's let go of short of it; the aim guide goes on through.)
+        let mut world = doorway();
+        let throw = Throw { origin: Vec3::new(0.0, 1.5, 0.1), vel: Vec3::new(30.0, 2.0, 0.0), gravity: 12.0 };
+        let f = Flight::new(&mut world, throw, -50.0);
+        let end = *f.points.last().unwrap();
+        assert!(f.hit.is_none() && end.x < 6.0 && end.x > 5.0 && f.points.iter().all(|p| p.x < 6.0), "ended at {end}");
+        let onward = f.onward.expect("goes on");
+        assert!(onward.origin.distance(Vec3::new(-0.1, throw.pos(0.2).y, 40.0)) < 0.01 && onward.vel.z > 29.9, "{onward:?}");
+        let on = Flight::new(&mut world, onward, -50.0);
+        let end = *on.points.last().unwrap();
+        assert!(on.hit.is_some_and(|(n, _)| n == Vec3::NEG_Z) && (end.z - 50.0).abs() < 1e-3 && on.onward.is_none(), "{end}");
+        // With none, into the wall behind it.
+        world.warps = Warps::default();
+        let f = Flight::new(&mut world, throw, -50.0);
+        assert!(f.hit.is_some() && (f.points.last().unwrap().x - 6.3).abs() < 1e-3 && f.onward.is_none());
     }
 
     #[test]

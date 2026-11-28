@@ -254,7 +254,10 @@ const DROP_AHEAD: (f32, f32) = (1.5, 2.5);
 pub fn drop_point(world: &mut CollisionWorld, eye: Vec3, ahead: Vec3, ahead_by: f32, feet: f32) -> Vec3 {
     let (up, level) = (world.pull.up(eye), world.pull.level());
     let from = if level { Vec3::new(eye.x, feet + 0.5, eye.z) } else { eye - up * (up.dot(eye) - feet - 0.5) };
-    let reach = world.ray(from, from + ahead * ahead_by).map_or(ahead_by, |hit| (hit.t * ahead_by - 0.4).max(0.0));
+    // (Short of a warp's end, too: what's straight on behind one isn't
+    // what's there.)
+    let to = from + ahead * ahead_by;
+    let reach = world.ray(from, to).map(|hit| hit.t).or_else(|| world.warps.stop(from, to)).map_or(ahead_by, |t| (t * ahead_by - 0.4).max(0.0));
     let over = from + ahead * reach;
     let down = 4.0;
     let none = if level { Vec3::new(over.x, feet, over.z) } else { over - up * 0.5 };

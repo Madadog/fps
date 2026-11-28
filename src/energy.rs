@@ -23,6 +23,7 @@ use crate::enemies::{BALLS, Creature, Hitbox, Side, Species, Who, first_hit};
 use crate::javelin::Owner;
 use crate::player::{AIM_HOLD, Player};
 use crate::procedural::pull::Frame;
+use crate::procedural::warp::Leg;
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{GameState, MainCamera, MazeEntity, PlayerSettings};
 
@@ -292,7 +293,8 @@ pub fn wield(
     let n = e.reserve.balls;
     let Some(assets) = assets.filter(|_| held[0] && e.armed[0] && e.cooldown <= 0.0 && n > 0) else { return };
     let (eye, dir) = player.sight();
-    let target = eye + dir * world.ray(eye, eye + dir * 100.0).map_or(100.0, |h| h.t * 100.0);
+    // (Through the warps it's seen through, where it seems to be from here.)
+    let target = eye + dir * crate::combat::reach(&mut world, eye, dir, 100.0);
     let k = front(e.phase, n, player.frame.local(dir));
     let from = orbit_in(player.frame, player_centre(&player), ORBIT, e.phase, k, n);
     e.reserve.take();
@@ -301,7 +303,10 @@ pub fn wield(
         e.phase += TAU * ((k + 1) as f32 / n as f32 - k as f32 / (n - 1) as f32);
     }
     let owner = Owner { by: Who::Player, side: Side::Ally, damage: settings.energy_damage };
-    launch(&mut commands, &assets, from, (target - from).normalize_or(dir) * settings.energy_speed, owner);
+    // (Going round, it may be through a warp the wielder stands at: then
+    // it's sent off from where it is beyond it.)
+    let (from, vel) = crate::combat::sent_from(&world.warps, player_centre(&player), from, (target - from).normalize_or(dir) * settings.energy_speed);
+    launch(&mut commands, &assets, from, vel, owner);
     (e.cooldown, e.since_throw) = (THROW_EVERY, 0.0);
     player.aim_hold = AIM_HOLD;
     sfx.play(Sound::EnergyThrow);
@@ -341,7 +346,7 @@ pub fn fly(
     for h in &mut boxes {
         h.r += BALL;
     }
-    for (entity, mut ball) in &mut balls {
+    'balls: for (entity, mut ball) in &mut balls {
         let ball = &mut *ball;
         let owner = ball.owner;
         // Where home is, if its wielder is still about; waiting for one
@@ -355,6 +360,17 @@ pub fn fly(
             commands.entity(entity).despawn();
             continue;
         }
+        // (Taken along by a warp's end that went over it since the frame
+        // before, waiting or not.)
+        let going = if let Going::Out { vel, .. } = ball.going { vel } else { Vec3::ZERO };
+        if let Some((pos, vel, _)) = crate::combat::swept(&world.warps, ball.pos, going) {
+            ball.pos = pos;
+            if let Going::Out { left, .. } = ball.going {
+                ball.going = Going::Out { vel, left };
+            }
+        }
+        // Coming home through a warp, the end it's coming through.
+        let mut via = None;
         let (from, to) = match ball.going {
             Going::Out { vel, left } => {
                 let step = (vel.length() * dt).min(left);
@@ -380,64 +396,88 @@ pub fn fly(
                     commands.entity(entity).despawn();
                     continue;
                 }
-                (ball.pos, ball.pos + (home - ball.pos).clamp_length_max(RETURN * dt))
+                // Straight home, through walls; or if home's seen from here
+                // only through a warp, for where it seems to be through it,
+                // and so through it.
+                let target = match world.warps.is_empty() {
+                    true => home,
+                    false => world.sees(ball.pos, home).map_or(home, |seen| {
+                        via = seen.via;
+                        seen.at
+                    }),
+                };
+                (ball.pos, ball.pos + (target - ball.pos).clamp_length_max(RETURN * dt))
             }
         };
         if from == to {
             continue;
         }
         let (dir, len) = ((to - from).normalize_or_zero(), from.distance(to));
-        // Out, walls stop it (at its own size off them); coming back, they don't.
-        let wall = matches!(ball.going, Going::Out { .. }).then(|| world.ray_breaking(from, to + dir * BALL, dir * 3.0)).flatten();
-        let reach = wall.map_or(len, |w| (w.t * (len + BALL) - BALL).max(0.0));
-        let hit = first_hit(&boxes, (owner.side.firing(settings.friendly_fire), owner.by), from, dir, reach);
-        if let Some((h, d)) = hit {
-            // Spent on whoever it hit.
-            let at = from + dir * d;
-            match h.who {
-                Who::Player => {
-                    combat.hurt(owner.damage);
-                    // (For a ragdoll it lays down: as a creature's pushed.)
-                    player.struck(at, dir * 2.0, Vec3::ZERO);
-                }
-                Who::Creature(e) => {
-                    if let Ok((_, mut c)) = creatures.get_mut(e) {
-                        let b = &mut c.brain;
-                        let times = b.head_hit(h.part, from, dir, settings.headshot);
-                        if times > 1.0 && owner.by == Who::Player {
-                            sfx.play(Sound::Headshot);
-                        }
-                        if b.wound(h.part, owner.damage * times, owner.by) && owner.by == Who::Player {
-                            combat.kills += 1;
-                        }
-                        b.struck(at, dir, owner.damage * times, dir * 2.0);
-                        sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
+        let out = matches!(ball.going, Going::Out { .. });
+        // Leg by leg through the warps it goes into: all of them, out;
+        // coming back, only the one it's coming home through (it goes by any
+        // other as it goes through walls).
+        let legs = world.warps.legs(from, to);
+        let straight = [Leg { from, to, ..default() }];
+        let legs = if out || via.is_some() { legs.as_slice() } else { &straight };
+        for (n, leg) in legs.iter().enumerate() {
+            let (from, dir) = (leg.from, crate::combat::along(&leg.map, dir));
+            let span = if legs.len() == 1 { len } else { leg.length() };
+            // Out, walls stop it (at its own size off them); coming back, they don't.
+            let wall = out.then(|| world.ray_breaking(from, leg.to + dir * BALL, dir * 3.0)).flatten();
+            let reach = wall.map_or(span, |w| (w.t * (span + BALL) - BALL).max(0.0));
+            let hit = first_hit(&boxes, (owner.side.firing(settings.friendly_fire), owner.by), from, dir, reach);
+            if let Some((h, d)) = hit {
+                // Spent on whoever it hit.
+                let at = from + dir * d;
+                match h.who {
+                    Who::Player => {
+                        combat.hurt(owner.damage);
+                        // (For a ragdoll it lays down: as a creature's pushed.)
+                        player.struck(at, dir * 2.0, Vec3::ZERO);
                     }
-                    effects.impact(at, -dir, dir, Struck::Creature(h.side), false);
+                    Who::Creature(e) => {
+                        if let Ok((_, mut c)) = creatures.get_mut(e) {
+                            let b = &mut c.brain;
+                            let times = b.head_hit(h.part, from, dir, settings.headshot);
+                            if times > 1.0 && owner.by == Who::Player {
+                                sfx.play(Sound::Headshot);
+                            }
+                            if b.wound(h.part, owner.damage * times, owner.by) && owner.by == Who::Player {
+                                combat.kills += 1;
+                            }
+                            b.struck(at, dir, owner.damage * times, dir * 2.0);
+                            sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
+                        }
+                        effects.impact(at, -dir, dir, Struck::Creature(h.side), false);
+                    }
                 }
+                effects.impact(at, -dir, dir, Struck::Energy, false);
+                sfx.at(Sound::EnergyHit, at);
+                commands.entity(entity).despawn();
+                continue 'balls;
             }
-            effects.impact(at, -dir, dir, Struck::Energy, false);
-            sfx.at(Sound::EnergyHit, at);
-            commands.entity(entity).despawn();
-            continue;
-        }
-        ball.pos = from + dir * reach;
-        match (ball.going, wall) {
-            (Going::Out { vel, .. }, Some(w)) => {
-                let normal = if w.normal.dot(dir) > 0.0 { -w.normal } else { w.normal };
-                if let Some(cube) = w.body {
-                    cubes.kick(cube, ball.pos, vel * KNOCK);
-                    cubes.harm(cube, ball.pos, vel * 0.1, owner.damage);
+            ball.pos = from + dir * reach;
+            match (ball.going, wall) {
+                (Going::Out { vel, .. }, Some(w)) => {
+                    let vel = crate::combat::carried(&world.warps, legs, n, vel);
+                    let normal = if w.normal.dot(dir) > 0.0 { -w.normal } else { w.normal };
+                    if let Some(cube) = w.body {
+                        cubes.kick(cube, ball.pos, vel * KNOCK);
+                        cubes.harm(cube, ball.pos, vel * 0.1, owner.damage);
+                    }
+                    effects.impact(ball.pos, normal, dir, Struck::Energy, false);
+                    sfx.cue(Sound::EnergyHit, Some(ball.pos), 0.6, 1.3);
+                    ball.going = Going::Waiting;
+                    continue 'balls;
                 }
-                effects.impact(ball.pos, normal, dir, Struck::Energy, false);
-                sfx.cue(Sound::EnergyHit, Some(ball.pos), 0.6, 1.3);
-                ball.going = Going::Waiting;
+                // (On from the end of the last leg, going as it goes there.)
+                (Going::Out { vel, left }, None) if n + 1 == legs.len() => {
+                    let (vel, left) = (crate::combat::carried(&world.warps, legs, n, vel), left - len);
+                    ball.going = if left <= 0.0 { Going::Waiting } else { Going::Out { vel, left } };
+                }
+                _ => {}
             }
-            (Going::Out { vel, left }, None) => {
-                let left = left - len;
-                ball.going = if left <= 0.0 { Going::Waiting } else { Going::Out { vel, left } };
-            }
-            _ => {}
         }
     }
 }
@@ -583,6 +623,78 @@ mod tests {
             let p = orbit_point(Vec3::new(1.0, 2.0, 3.0), 0.75, 1.0, k, 5);
             assert!((Vec2::new(p.x - 1.0, p.z - 3.0).length() - 0.75).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_ball_thrown_into_a_warp_waits_beyond_it_and_comes_home_back_through_it() {
+        use crate::combat::{door, quad};
+        use crate::procedural::warp::Warps;
+        use bevy::ecs::system::RunSystemOnce;
+        // In at an end stood at x = 6 (a wall just behind it), out of its
+        // twin at z = 40 facing up z, to a wall at z = 50.
+        let p = Vec3::new;
+        let mut tris = quad(p(-100.0, 0.0, -100.0), p(-100.0, 0.0, 100.0), p(100.0, 0.0, 100.0), p(100.0, 0.0, -100.0)).to_vec();
+        tris.extend(quad(p(6.3, 0.0, -10.0), p(6.3, 0.0, 10.0), p(6.3, 6.0, 10.0), p(6.3, 6.0, -10.0)));
+        tris.extend(quad(p(-10.0, 0.0, 50.0), p(10.0, 0.0, 50.0), p(10.0, 6.0, 50.0), p(-10.0, 6.0, 50.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        world.warps = Warps::with_pairs(&[(door(p(6.0, 1.5, 0.0), Vec3::NEG_X), door(p(0.0, 1.5, 40.0), Vec3::Z))]);
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(world);
+        let mut player = Player::default();
+        player.pos = p(2.0, 1.0, 0.0);
+        w.insert_resource(player);
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(PlayerEnergy::default());
+        w.insert_resource(Combat::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(Props::default());
+        w.insert_resource(Sfx::default());
+        let owner = Owner { by: Who::Player, side: Side::Ally, damage: 10.0 };
+        let e = w.spawn(Ball { owner, pos: p(0.0, 1.5, 0.0), going: Going::Out { vel: Vec3::X * 20.0, left: RANGE } }).id();
+        for _ in 0..120 {
+            w.run_system_once(fly).unwrap();
+        }
+        // Out of the twin going up z (as fast as it went in), into the wall
+        // beyond, waiting there.
+        let ball = w.get::<Ball>(e).unwrap();
+        assert!(ball.going == Going::Waiting && ball.pos.distance(p(0.0, 1.5, 50.0 - BALL)) < 1e-3, "{:?} at {}", ball.going, ball.pos);
+        // Called back: its wielder's seen from there only through the warp
+        // (straight on, through its far end, isn't where they are), so home
+        // back through it, sooner than straight through the walls.
+        w.get_mut::<Ball>(e).unwrap().call_back();
+        let mut frames = 0;
+        let mut through = false;
+        while let Some(ball) = w.get::<Ball>(e) {
+            through |= ball.pos.z < 30.0 && ball.pos.x > 4.0;
+            w.run_system_once(fly).unwrap();
+            frames += 1;
+            assert!(frames < 60, "not home yet, at {}", w.get::<Ball>(e).unwrap().pos);
+        }
+        assert!(through && w.resource::<PlayerEnergy>().reserve.balls == 1, "home after {frames} frames");
+        // With a pair far off, out and home again every step to the last bit
+        // as with none.
+        let mut path = |warps: Warps| {
+            let mut world = CollisionWorld::new(quad(p(-100.0, 0.0, -100.0), p(-100.0, 0.0, 100.0), p(100.0, 0.0, 100.0), p(100.0, 0.0, -100.0)).to_vec(), 2.0);
+            world.warps = warps;
+            w.insert_resource(world);
+            let e = w.spawn(Ball { owner, pos: p(0.0, 1.5, 0.0), going: Going::Out { vel: Vec3::new(20.0, 0.3, 5.0), left: RANGE } }).id();
+            let mut path = Vec::new();
+            for k in 0..200 {
+                if k == 100 {
+                    w.get_mut::<Ball>(e).unwrap().call_back();
+                }
+                let Some(ball) = w.get::<Ball>(e) else { break };
+                path.push(ball.pos.to_array().map(f32::to_bits));
+                w.run_system_once(fly).unwrap();
+            }
+            path
+        };
+        let far = Warps::with_pairs(&[(door(p(80.0, 1.5, 0.0), Vec3::NEG_X), door(p(0.0, 1.5, -80.0), Vec3::Z))]);
+        assert_eq!(path(Warps::default()), path(far));
     }
 
     #[test]

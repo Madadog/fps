@@ -6446,20 +6446,21 @@ fn gunnery(
             }
         }
         let by = (crate::enemies::Side::Ally.firing(settings.friendly_fire), Who::Player);
-        let (end, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by, muzzle, dir, GUNS.1);
-        effects.tracer(muzzle, end);
+        let (shot, hit) = combat::shoot(&mut world, &mut cubes, &mut effects, &boxes, by, muzzle, dir, GUNS.1);
+        effects.tracer_along(shot.drawn(muzzle));
         sfx.cue(Sound::GunFire, None, 0.9, 0.68 + 0.08 * k as f32);
-        ragdolls.shot(muzzle, dir, end.distance(muzzle), GUNS.1, false);
+        shot.nudge(&mut ragdolls, GUNS.1, false);
         if let Some(h) = hit
             && let Who::Creature(entity) = h.who
             && let Ok((_, mut c)) = creatures.get_mut(entity)
         {
-            let times = c.brain.head_hit(h.part, muzzle, dir, settings.headshot);
+            let (from, along) = shot.line();
+            let times = c.brain.head_hit(h.part, from, along, settings.headshot);
             if c.brain.wound(h.part, GUNS.1 * times, Who::Player) {
                 combat.kills += 1;
             }
             let middle = (h.a + h.b) * 0.5;
-            c.brain.struck(muzzle + dir * dir.dot(middle - muzzle).max(0.0), dir, GUNS.1 * times, Vec3::ZERO);
+            c.brain.struck(from + along * along.dot(middle - from).max(0.0), along, GUNS.1 * times, Vec3::ZERO);
             sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
         }
         if let Some(flash) = ride.flashes.get_mut(k) {

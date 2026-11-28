@@ -44,6 +44,7 @@ use crate::sword::{self, Swing};
 use crate::maze::Rng;
 use crate::models;
 use crate::player::{AIM_HOLD, Player};
+use crate::procedural::warp::{Leg, Legs, Map, Warps};
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
@@ -795,11 +796,133 @@ fn reload(
     arsenal.dip += (down - arsenal.dip) * (1.0 - (-9.0 * dt).exp());
 }
 
+/// `v` (a direction, or a speed) as it is on a leg of a line followed
+/// through the warps ([`Warps::legs`]) that `map` takes the first leg's
+/// space to: exactly `v` on the first, and so with no warps about.
+pub fn along(map: &Map, v: Vec3) -> Vec3 {
+    if map.is_same() { v } else { map.dir(v) }
+}
+
+/// How fast something going at `vel` along the first of `legs` (a line
+/// followed through the warps) is going on the `k`th: through each end it
+/// went into on the way, as [`crate::procedural::warp::Passage::vel`] has
+/// it (the ends' own motion added); exactly `vel` on the first.
+pub fn carried(warps: &Warps, legs: &[Leg], k: usize, vel: Vec3) -> Vec3 {
+    let mut v = vel;
+    for leg in &legs[..k.min(legs.len())] {
+        let Some((i, gate)) = leg.gate.and_then(|i| Some((i, warps.gate(i)?))) else { break };
+        let Some(twin) = warps.gate(gate.twin) else { break };
+        let map = warps.map(i);
+        v = map.dir(v - gate.point_velocity(leg.to)) + twin.point_velocity(map.point(leg.to));
+    }
+    v
+}
+
+/// Something at `pos` going at `vel` that moves a step a frame: if the end
+/// of a warp that moved since the frame before went over it
+/// ([`Warps::swept`]), where it is now, on the other side, how fast it's
+/// going there, and the move from this side to that.
+pub fn swept(warps: &Warps, pos: Vec3, vel: Vec3) -> Option<(Vec3, Vec3, Map)> {
+    let p = warps.swept(pos)?;
+    Some((p.landed(pos), p.vel(vel), p.map))
+}
+
+/// Where something sent off from `from` at `vel` really starts, and how
+/// fast it's going there, `from` being a little way out from `middle` (the
+/// eye or the middle of whoever sends it): through the warps on the way
+/// out from `middle` to `from`, if there are any (a hand through a warp
+/// stood at); else as it is, exactly.
+pub fn sent_from(warps: &Warps, middle: Vec3, from: Vec3, vel: Vec3) -> (Vec3, Vec3) {
+    let legs = warps.legs(middle, from);
+    match legs.len() {
+        1 => (from, vel),
+        n => (legs.last().to, carried(warps, legs.as_slice(), n - 1, vel)),
+    }
+}
+
+/// How far from `from` along `dir` (of unit length), as far as `range`, the
+/// first thing in the way is, the line followed on through the warps it
+/// goes into ([`CollisionWorld::ray_through`]): what's sent off at `from +
+/// dir * reach` gets to that thing, through them. The range, if nothing is.
+pub fn reach(world: &mut CollisionWorld, from: Vec3, dir: Vec3, range: f32) -> f32 {
+    let through = world.ray_through(from, from + dir * range);
+    let span = span(&through.legs, through.legs.len() - 1, range);
+    match through.hit {
+        Some(h) => through.leg.before + h.t * span,
+        // (Into more warps in a row than are followed: as far as the last.)
+        None if through.legs.cut() => through.leg.before + span,
+        None => range,
+    }
+}
+
+/// How long the `k`th of `legs`, a line `range` long, is: with only the
+/// one, the range itself.
+fn span(legs: &Legs, k: usize, range: f32) -> f32 {
+    if legs.len() == 1 { range } else { legs[k].length() }
+}
+
+/// The line a shot came in along, where it hit someone: where it starts
+/// (where the shot was fired from, or where it came out of a warp), and
+/// which way it goes.
+pub type Line = (Vec3, Vec3);
+
+/// Where a shot went ([`shoot`], [`shoot_through`]): its line followed
+/// through the warps it went into ([`Warps::legs`]), leg by leg, each in
+/// the space it's really in, as far as `end` on the `leg`th, going along
+/// `dir` there. With no warp in its way, one leg: the straight line from
+/// where it was shot from.
+#[derive(Clone, Copy, Debug)]
+pub struct Shot {
+    pub legs: Legs,
+    pub leg: usize,
+    pub end: Vec3,
+    pub dir: Vec3,
+    /// Which way it was shot.
+    first: Vec3,
+}
+
+impl Shot {
+    /// Where the leg it ended on starts, and which way it went along it:
+    /// the line it came in along, for where it hit whoever it hit there.
+    pub fn line(&self) -> Line {
+        (self.legs[self.leg].from, self.dir)
+    }
+
+    /// How far it went in all.
+    pub fn dist(&self) -> f32 {
+        let leg = &self.legs[self.leg];
+        leg.before + leg.from.distance(self.end)
+    }
+
+    /// Each straight piece of it as far as where it ended: where it starts,
+    /// which way it goes and how long it is.
+    pub fn lines(&self) -> impl Iterator<Item = (Vec3, Vec3, f32)> + '_ {
+        self.legs.iter().take(self.leg + 1).enumerate().map(|(k, l)| (l.from, along(&l.map, self.first), l.from.distance(if k == self.leg { self.end } else { l.to })))
+    }
+
+    /// The line to draw along it from `muzzle` (beside where it was shot
+    /// from): from there to the first warp it went into (or where it ended),
+    /// then on along each leg after that.
+    pub fn drawn(&self, muzzle: Vec3) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.legs.iter().take(self.leg + 1).enumerate().map(move |(k, l)| (if k == 0 { muzzle } else { l.from }, if k == self.leg { self.end } else { l.to }))
+    }
+
+    /// The ragdolls lying along it nudged (see [`crate::ragdoll::Ragdolls::shot`]),
+    /// leg by leg.
+    pub fn nudge(&self, ragdolls: &mut crate::ragdoll::Ragdolls, damage: f32, violent: bool) {
+        for (from, dir, reach) in self.lines() {
+            ragdolls.shot(from, dir, reach, damage, violent);
+        }
+    }
+}
+
 /// A gunshot by `by`, on `side`, from `from` along `dir`: it stops at the
 /// first of `boxes` it would hurt (see [`first_hit`]), or at the world,
 /// knocking a cube for `damage`;
 /// where it hits it leaves a hole and a burst of sparks, or a splash off a
-/// creature. Where it ends, and whom it hit.
+/// creature. It goes on through the warps it goes into, hitting what's on
+/// whichever leg of its line: where it went ([`Shot`]), and whom it hit (on
+/// the leg it ended on, along [`Shot::line`]).
 #[allow(clippy::too_many_arguments)]
 pub fn shoot(
     world: &mut CollisionWorld,
@@ -810,18 +933,26 @@ pub fn shoot(
     from: Vec3,
     dir: Vec3,
     damage: f32,
-) -> (Vec3, Option<Hitbox>) {
-    let wall = world.ray_breaking(from, from + dir * RANGE, dir * 5.0);
-    let reach = wall.map_or(RANGE, |w| w.t * RANGE);
-    let hit = first_hit(boxes, side, from, dir, reach);
-    let end = from + dir * hit.map_or(reach, |(_, t)| t);
-    match (hit, wall) {
-        (Some((h, _)), _) if h.who != Who::Player => effects.impact(end, -dir, dir, Struck::Creature(h.side), false),
-        (Some(_), _) => {}
-        (None, Some(wall)) => strike_wall(cubes, effects, end, dir, wall, damage),
-        (None, None) => {}
+) -> (Shot, Option<Hitbox>) {
+    let legs = world.warps.legs(from, from + dir * RANGE);
+    let mut shot = Shot { legs, leg: 0, end: from, dir, first: dir };
+    for (k, leg) in legs.iter().enumerate() {
+        let (dir, span) = (along(&leg.map, dir), span(&legs, k, RANGE));
+        let wall = world.ray_breaking(leg.from, leg.to, dir * 5.0);
+        let reach = wall.map_or(span, |w| w.t * span);
+        let hit = first_hit(boxes, side, leg.from, dir, reach);
+        let end = leg.from + dir * hit.map_or(reach, |(_, t)| t);
+        (shot.leg, shot.end, shot.dir) = (k, end, dir);
+        match (hit, wall) {
+            (Some((h, _)), _) if h.who != Who::Player => effects.impact(end, -dir, dir, Struck::Creature(h.side), false),
+            (Some(_), _) => {}
+            (None, Some(wall)) => strike_wall(cubes, effects, end, dir, wall, damage),
+            // (On through the warp this leg ends at, if it does.)
+            (None, None) => continue,
+        }
+        return (shot, hit.map(|(h, _)| h));
     }
-    (end, hit.map(|(h, _)| h))
+    (shot, None)
 }
 
 /// A shot going along `dir` hit the world (or a cube, or a vehicle) at
@@ -844,7 +975,9 @@ fn strike_wall(cubes: &mut Props, effects: &mut Effects, end: Vec3, dir: Vec3, w
 }
 
 /// A shot like [`shoot`]'s that goes on through everyone it would hurt, as
-/// far as the world: where it ends, and all it hit, nearest first.
+/// far as the world (and through the warps it goes into): where it went,
+/// and all it hit, in the order it met them, each with the line it came in
+/// along (where that leg starts, and which way it went).
 #[allow(clippy::too_many_arguments)]
 pub fn shoot_through(
     world: &mut CollisionWorld,
@@ -855,23 +988,31 @@ pub fn shoot_through(
     from: Vec3,
     dir: Vec3,
     damage: f32,
-) -> (Vec3, Vec<Hitbox>) {
-    let wall = world.ray_breaking(from, from + dir * RANGE, dir * 5.0);
-    let reach = wall.map_or(RANGE, |w| w.t * RANGE);
-    let to = from + dir * (reach + 1.0);
-    let harmed = boxes.iter().filter(|h| h.who != by && side.harms(h.side));
-    let mut hits: Vec<(Hitbox, f32)> = harmed.filter_map(|h| h.along(from, to).filter(|t| *t <= reach).map(|t| (*h, t))).collect();
-    hits.sort_by(|a, b| a.1.total_cmp(&b.1));
-    for (h, t) in &hits {
-        if h.who != Who::Player {
-            effects.impact(from + dir * *t, -dir, dir, Struck::Creature(h.side), false);
+) -> (Shot, Vec<(Hitbox, Line)>) {
+    let legs = world.warps.legs(from, from + dir * RANGE);
+    let mut shot = Shot { legs, leg: 0, end: from, dir, first: dir };
+    let mut all = Vec::new();
+    for (k, leg) in legs.iter().enumerate() {
+        let (from, dir, span) = (leg.from, along(&leg.map, dir), span(&legs, k, RANGE));
+        let wall = world.ray_breaking(from, leg.to, dir * 5.0);
+        let reach = wall.map_or(span, |w| w.t * span);
+        let to = from + dir * (reach + 1.0);
+        let harmed = boxes.iter().filter(|h| h.who != by && side.harms(h.side));
+        let mut hits: Vec<(Hitbox, f32)> = harmed.filter_map(|h| h.along(from, to).filter(|t| *t <= reach).map(|t| (*h, t))).collect();
+        hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (h, t) in &hits {
+            if h.who != Who::Player {
+                effects.impact(from + dir * *t, -dir, dir, Struck::Creature(h.side), false);
+            }
+        }
+        all.extend(hits.into_iter().map(|(h, _)| (h, (from, dir))));
+        (shot.leg, shot.end, shot.dir) = (k, from + dir * reach, dir);
+        if let Some(wall) = wall {
+            strike_wall(cubes, effects, shot.end, dir, wall, damage);
+            break;
         }
     }
-    let end = from + dir * reach;
-    if let Some(wall) = wall {
-        strike_wall(cubes, effects, end, dir, wall, damage);
-    }
-    (end, hits.into_iter().map(|(h, _)| h).collect())
+    (shot, all)
 }
 
 /// `dir` turned a random way by up to `spread` radians (evenly over the
@@ -1017,26 +1158,28 @@ fn fire(
     let mut cried = Vec::new();
     for _ in 0..burst.pellets {
         let dir = scatter(aim, burst.spread, rng);
-        let (end, hits) = match weapon {
+        let (shot, hits) = match weapon {
             Weapon::Rail => {
-                let (end, hits) = shoot_through(&mut world, &mut cubes, &mut effects, &boxes, by, eye, dir, burst.damage);
-                effects.beam(from, end);
-                (end, hits)
+                let (shot, hits) = shoot_through(&mut world, &mut cubes, &mut effects, &boxes, by, eye, dir, burst.damage);
+                effects.beam_along(shot.drawn(from));
+                (shot, hits)
             }
             _ => {
-                let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, &boxes, by, eye, dir, burst.damage);
-                effects.tracer(from, end);
-                (end, hit.into_iter().collect())
+                let (shot, hit) = shoot(&mut world, &mut cubes, &mut effects, &boxes, by, eye, dir, burst.damage);
+                effects.tracer_along(shot.drawn(from));
+                (shot, hit.map(|h| (h, shot.line())).into_iter().collect())
             }
         };
-        if hits.is_empty() && end.distance(eye) < RANGE - 1.0 {
-            sfx.cue(Sound::Ricochet, Some(end), 1.0, 0.9 + 0.3 * (rng.next_u64() % 100) as f32 / 100.0);
+        if hits.is_empty() && shot.dist() < RANGE - 1.0 {
+            sfx.cue(Sound::Ricochet, Some(shot.end), 1.0, 0.9 + 0.3 * (rng.next_u64() % 100) as f32 / 100.0);
         }
         // (A ragdoll's part on its way nudged; a corpse torn apart by a
         // violent shot.)
         let violent = matches!(weapon, Weapon::Shotgun | Weapon::Rail);
-        ragdolls.shot(eye, dir, end.distance(eye), burst.damage, violent);
-        for h in hits {
+        shot.nudge(&mut ragdolls, burst.damage, violent);
+        // (Each along the line it came in along: through a warp, the far
+        // leg's.)
+        for (h, (eye, dir)) in hits {
             let Who::Creature(entity) = h.who else { continue };
             let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
             let times = c.brain.head_hit(h.part, eye, dir, settings.headshot);
@@ -1317,6 +1460,19 @@ const DIP: f32 = 9.0;
 /// dip (hundredths of the window's height: the model's 0.17 m from the eye).
 const LANDED: f32 = 320.0;
 
+/// A warp's end as big as a door, stood like one at `at` facing `front`
+/// (or lying, facing up or down), for tests.
+#[cfg(test)]
+pub fn door(at: Vec3, front: Vec3) -> crate::procedural::warp::Gate {
+    crate::procedural::warp::Gate::new(at, crate::procedural::warp::facing(front, Vec3::Y, Vec3::NEG_Z), Vec2::new(0.7, 1.1))
+}
+
+/// Two triangles from `a` round to `d`, for tests.
+#[cfg(test)]
+pub fn quad(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> [[Vec3; 3]; 2] {
+    [[a, b, c], [a, c, d]]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1536,11 +1692,12 @@ mod tests {
         let (mut cubes, mut effects) = (Props::default(), Effects::default());
         // The railgun's shot goes on through them all, as far as the wall.
         let line = [walker(1, Vec3::new(2.0, 1.0, 0.0)), walker(2, Vec3::new(4.0, 1.0, 0.2)), walker(3, Vec3::new(8.0, 1.0, 0.0))];
-        let (end, hits) = shoot_through(&mut world, &mut cubes, &mut effects, &line, (Side::Ally, Who::Player), from, Vec3::X, 100.0);
-        assert!((end.x - 5.0).abs() < 1e-3 && hits.iter().map(|h| h.who).collect::<Vec<_>>() == [who(1), who(2)], "{end} {hits:?}");
+        let (shot, hits) = shoot_through(&mut world, &mut cubes, &mut effects, &line, (Side::Ally, Who::Player), from, Vec3::X, 100.0);
+        let end = shot.end;
+        assert!((end.x - 5.0).abs() < 1e-3 && hits.iter().map(|h| h.0.who).collect::<Vec<_>>() == [who(1), who(2)], "{end} {hits:?}");
         let mut shot = |boxes: &[Hitbox], from: Vec3, dir: Vec3| {
-            let (end, hit) = shoot(&mut world, &mut cubes, &mut effects, boxes, (Side::Ally, Who::Player), from, dir, 25.0);
-            (end, hit.map(|h| h.who))
+            let (shot, hit) = shoot(&mut world, &mut cubes, &mut effects, boxes, (Side::Ally, Who::Player), from, dir, 25.0);
+            (shot.end, hit.map(|h| h.who))
         };
         // Through the fly, not the walker behind the wall or the one to the side.
         assert_eq!(shot(&boxes, from, Vec3::X).1, Some(who(2)));
@@ -1562,6 +1719,157 @@ mod tests {
             let (_, h) = shoot(&mut world, &mut cubes, &mut effects, &both, (Side::Ally.firing(friendly), Who::Player), from, Vec3::X, 25.0);
             assert_eq!(h.map(|h| h.who), Some(hit), "friendly fire {friendly}");
         }
+    }
+
+    use crate::collision::{Form, Obb};
+    use crate::procedural::warp::Gate;
+
+    /// A wall across x = 6 and one across z = 40 (each 20 m wide, 4 high),
+    /// and a doorway's ends: one stood at x = 5 facing back down x (just in
+    /// front of the first wall), its twin 30 m off at z = 30 facing on up z.
+    /// Shot along x, through the first: out of the second going up z, at
+    /// the second wall 10 m on.
+    fn warped() -> CollisionWorld {
+        warped_with(Vec::new())
+    }
+
+    /// [`warped`], with `tris` too.
+    fn warped_with(mut tris: Vec<[Vec3; 3]>) -> CollisionWorld {
+        let p = Vec3::new;
+        tris.extend(quad(p(6.0, 0.0, -10.0), p(6.0, 0.0, 10.0), p(6.0, 4.0, 10.0), p(6.0, 4.0, -10.0)));
+        tris.extend(quad(p(-10.0, 0.0, 40.0), p(10.0, 0.0, 40.0), p(10.0, 4.0, 40.0), p(-10.0, 4.0, 40.0)));
+        let mut world = CollisionWorld::new(tris, 1.0);
+        world.warps = Warps::with_pairs(&[(door(p(5.0, 1.5, 0.0), Vec3::NEG_X), door(p(0.0, 1.5, 30.0), Vec3::Z))]);
+        world
+    }
+
+    /// A walker's body standing with its middle at `at`.
+    fn walker(k: u32, at: Vec3) -> Hitbox {
+        let who = Who::Creature(Entity::from_raw_u32(k).unwrap());
+        Hitbox { who, part: 0, side: Side::Enemy, a: at - Vec3::Y * 0.55, b: at + Vec3::Y * 0.55, r: 0.45 }
+    }
+
+    #[test]
+    fn a_shot_into_a_warp_comes_out_of_its_twin_and_hits_what_is_there() {
+        let mut world = warped();
+        let (mut cubes, mut effects) = (Props::default(), Effects::default());
+        let mut shoot = |world: &mut CollisionWorld, boxes: &[Hitbox], from: Vec3, dir: Vec3| shoot(world, &mut cubes, &mut effects, boxes, (Side::Ally, Who::Player), from, dir, 25.0);
+        let from = Vec3::new(0.0, 1.5, 0.0);
+        // In at the first end, out of the second going up z, into the far
+        // wall: not the wall straight on behind the first.
+        let (shot, hit) = shoot(&mut world, &[], from, Vec3::X);
+        assert!(hit.is_none() && shot.legs.len() == 2 && shot.leg == 1, "{shot:?}");
+        assert!(shot.end.distance(Vec3::new(0.0, 1.5, 40.0)) < 1e-3 && shot.dir.distance(Vec3::Z) < 1e-5, "{shot:?}");
+        assert!((shot.dist() - 15.0).abs() < 0.01, "went {}", shot.dist());
+        // Someone on the far side: hit there, along the far leg; the one
+        // straight on behind the first end, not.
+        let (far, behind) = (walker(1, Vec3::new(0.0, 1.0, 35.0)), walker(2, Vec3::new(5.6, 1.0, 0.0)));
+        let (shot, hit) = shoot(&mut world, &[behind, far], from, Vec3::X);
+        let (start, along) = shot.line();
+        assert!(hit.is_some_and(|h| h.who == far.who) && (shot.end.z - 34.55).abs() < 1e-3, "{hit:?} at {}", shot.end);
+        assert!(start.distance(Vec3::new(0.0, 1.5, 30.0)) < 2e-3 && along.distance(Vec3::Z) < 1e-5 && (shot.dist() - 9.55).abs() < 0.01);
+        // A prop there stops it too.
+        let crate_ = Obb { pos: Vec3::new(0.0, 1.5, 33.0), rot: Quat::IDENTITY, half: Vec3::splat(0.5), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 10.0, form: Form::Cuboid };
+        world.boxes_mut().push(crate_);
+        let (shot, _) = shoot(&mut world, &[], from, Vec3::X);
+        assert!((shot.end.z - 32.5).abs() < 1e-3, "{}", shot.end);
+        world.boxes_mut().clear();
+        // At a slant: out at the matching slant (to the right going in is
+        // to the right coming out), and on as far as the shot goes.
+        let dir = Vec3::new(1.0, 0.0, 0.08).normalize();
+        let (shot, _) = shoot(&mut world, &[], from, dir);
+        let out = Vec3::new(-0.08, 0.0, 1.0).normalize();
+        assert!(shot.dir.distance(out) < 1e-5 && shot.dir.angle_between(Vec3::Z) - dir.angle_between(Vec3::X) < 1e-5, "{}", shot.dir);
+        let entry = shot.legs[0].to;
+        assert!(entry.distance(Vec3::new(5.0, 1.5, 0.4)) < 1e-4 && shot.legs[1].from.distance(Vec3::new(-0.4, 1.5, 30.0)) < 2e-3, "{entry}");
+        assert!((shot.end.z - 40.0).abs() < 1e-3 && (shot.dist() - (5.0 / dir.x + 10.0 / out.z)).abs() < 0.01);
+        // Past its edge: straight on, into the wall behind it.
+        let (shot, _) = shoot(&mut world, &[], from, Vec3::new(1.0, 0.0, 0.18).normalize());
+        assert!(shot.legs.len() == 1 && (shot.end.x - 6.0).abs() < 1e-3, "{shot:?}");
+        // The line drawn: from the muzzle to the first end, then from the
+        // second on.
+        let (shot, _) = shoot(&mut world, &[], from, Vec3::X);
+        let drawn: Vec<(Vec3, Vec3)> = shot.drawn(from + Vec3::new(0.2, -0.2, 0.1)).collect();
+        assert!(drawn.len() == 2 && drawn[0].0 == from + Vec3::new(0.2, -0.2, 0.1) && drawn[0].1 == shot.legs[0].to && drawn[1] == (shot.legs[1].from, shot.end));
+        let lines: Vec<(Vec3, Vec3, f32)> = shot.lines().collect();
+        assert!(lines.len() == 2 && lines[1].1.distance(Vec3::Z) < 1e-5 && (lines.iter().map(|l| l.2).sum::<f32>() - shot.dist()).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_shot_aimed_where_someone_is_seen_through_a_warp_gets_to_them() {
+        // (What creatures aim at: where the one they're after seems to be,
+        // its image through the warp they see it through.)
+        let mut world = warped();
+        let from = Vec3::new(0.0, 1.6, 0.0);
+        for at in [Vec3::new(0.0, 1.0, 35.0), Vec3::new(0.5, 1.2, 37.0), Vec3::new(-0.8, 0.8, 38.5)] {
+            let seen = world.sees(from, at).expect("seen through it");
+            assert!(seen.via.is_some() && seen.at.distance(at) > 20.0, "{seen:?}");
+            let (mut cubes, mut effects) = (Props::default(), Effects::default());
+            let target = walker(1, at);
+            let (shot, hit) = shoot(&mut world, &mut cubes, &mut effects, &[target], (Side::Ally, Who::Player), from, (seen.at - from).normalize(), 25.0);
+            assert!(hit.is_some_and(|h| h.who == target.who) && shot.legs.len() == 2, "aimed at {at}: {shot:?}");
+        }
+    }
+
+    #[test]
+    fn a_closed_end_or_one_far_off_changes_no_shot_at_all() {
+        // Through the first end closed (only into the second, one way), or
+        // with the pair far off: every shot as with no warps, to the last
+        // bit.
+        let walkers = [walker(1, Vec3::new(3.0, 1.0, 0.3)), walker(2, Vec3::new(5.5, 1.0, -2.0))];
+        let mut far = warped();
+        far.warps = Warps::with_pairs(&[(door(Vec3::new(300.0, 1.5, 0.0), Vec3::NEG_X), door(Vec3::new(-300.0, 1.5, 0.0), Vec3::Z))]);
+        let mut closed = warped();
+        let gates = closed.warps.gates().to_vec();
+        closed.warps = Warps::with_pairs(&[(Gate { open: false, ..gates[0] }, gates[1])]);
+        let mut none = warped();
+        none.warps = Warps::default();
+        let (mut cubes, mut effects) = (Props::default(), Effects::default());
+        let bits = |v: Vec3| v.to_array().map(f32::to_bits);
+        for k in 0..60 {
+            let dir = Vec3::new(1.0, (k % 5) as f32 * 0.05 - 0.1, (k as f32 - 30.0) * 0.02).normalize();
+            let from = Vec3::new(0.0, 1.5, 0.0);
+            let mut each = |world: &mut CollisionWorld| {
+                let (a, hit) = shoot(world, &mut cubes, &mut effects, &walkers, (Side::Ally, Who::Player), from, dir, 25.0);
+                let (b, hits) = shoot_through(world, &mut cubes, &mut effects, &walkers, (Side::Ally, Who::Player), from, dir, 25.0);
+                let target = from + dir * reach(world, from, dir, 80.0);
+                (bits(a.end), bits(a.line().0), bits(a.dir), a.dist().to_bits(), hit.map(|h| h.who), bits(b.end), hits.iter().map(|(h, l)| (h.who, bits(l.0), bits(l.1))).collect::<Vec<_>>(), bits(target))
+            };
+            let plain = each(&mut none);
+            assert!(each(&mut far) == plain && each(&mut closed) == plain, "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_line_through_two_pairs_in_a_row_hits_what_is_beyond_the_second() {
+        // Out of the first pair's second end going up z, into a second pair
+        // at z = 34 facing back down z, out of its twin lying on a floor far
+        // off, facing up: up into a ceiling 3 m over it.
+        let ceiling = quad(Vec3::new(-45.0, 3.0, -45.0), Vec3::new(-35.0, 3.0, -45.0), Vec3::new(-35.0, 3.0, -35.0), Vec3::new(-45.0, 3.0, -35.0));
+        let mut world = warped_with(ceiling.to_vec());
+        let first = (door(Vec3::new(5.0, 1.5, 0.0), Vec3::NEG_X), door(Vec3::new(0.0, 1.5, 30.0), Vec3::Z));
+        let second = (door(Vec3::new(0.0, 1.5, 34.0), Vec3::NEG_Z), door(Vec3::new(-40.0, 0.0, -40.0), Vec3::Y));
+        world.warps = Warps::with_pairs(&[first, second]);
+        let (mut cubes, mut effects) = (Props::default(), Effects::default());
+        let (shot, _) = shoot(&mut world, &mut cubes, &mut effects, &[], (Side::Ally, Who::Player), Vec3::new(0.0, 1.5, 0.0), Vec3::X, 25.0);
+        assert!(shot.legs.len() == 3 && shot.leg == 2 && shot.dir.distance(Vec3::Y) < 1e-5, "{shot:?}");
+        assert!(shot.end.distance(Vec3::new(-40.0, 3.0, -40.0)) < 1e-3 && (shot.dist() - 12.0).abs() < 0.01, "{} after {}", shot.end, shot.dist());
+    }
+
+    #[test]
+    fn the_railgun_goes_through_everyone_on_both_sides_of_a_warp_in_turn() {
+        let mut world = warped();
+        let (near, far, further, behind) = (walker(1, Vec3::new(2.0, 1.0, 0.0)), walker(2, Vec3::new(0.0, 1.0, 33.0)), walker(3, Vec3::new(0.0, 1.0, 37.0)), walker(4, Vec3::new(5.8, 1.0, 0.0)));
+        let (mut cubes, mut effects) = (Props::default(), Effects::default());
+        let from = Vec3::new(0.0, 1.5, 0.0);
+        let boxes = [further, behind, far, near];
+        let (shot, hits) = shoot_through(&mut world, &mut cubes, &mut effects, &boxes, (Side::Ally, Who::Player), from, Vec3::X, 100.0);
+        let whom: Vec<Who> = hits.iter().map(|(h, _)| h.who).collect();
+        assert_eq!(whom, [near.who, far.who, further.who]);
+        // Each along the line it came in along: the near one from where it
+        // was shot, those beyond from the far end.
+        assert!(hits[0].1 == (from, Vec3::X) && hits[1].1.0.distance(Vec3::new(0.0, 1.5, 30.0)) < 2e-3 && hits[2].1.1.distance(Vec3::Z) < 1e-5);
+        assert!(shot.end.distance(Vec3::new(0.0, 1.5, 40.0)) < 1e-3 && shot.legs.len() == 2);
     }
 
     #[test]
