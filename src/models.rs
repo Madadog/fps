@@ -4775,7 +4775,8 @@ fn seat_pose(seat: &crate::player::Seat) -> Pose {
     use walker::*;
     let mut p = Pose::default();
     let (back, head) = sat(seat.lean, seat.sway);
-    (p.turns[TORSO], p.turns[HEAD]) = (back, head);
+    // (Turned in it, the head turned back round to look ahead.)
+    (p.turns[TORSO], p.turns[HEAD]) = (back, head + Vec3::Y * seat.look);
     let torso = turn(back.x, back.y, back.z);
     for side in 0..2 {
         // From the hips to the feet; from the shoulders (on the leaning
@@ -4802,12 +4803,14 @@ fn sat(lean: f32, sway: Vec2) -> (Vec3, Vec3) {
     (back, Vec3::new(-0.8 * lean - HEAD_HOLD * sway.x, 0.0, -HEAD_HOLD * sway.y))
 }
 
-/// How far the eyes of someone sat leaning back `lean` go, in the seat's
-/// frame, thrown over as far as `sway` in it (the view goes with them).
-pub(crate) fn thrown(lean: f32, sway: Vec2) -> Vec3 {
+/// How far the eyes of someone sat leaning back `lean` go, in the body's
+/// frame (the seat's, unless it's turned in it), thrown over as far as
+/// `sway` in it (the view goes with them), their head turned round `look`
+/// on their neck.
+pub(crate) fn thrown(lean: f32, sway: Vec2, look: f32) -> Vec3 {
     let eyes = |sway: Vec2| {
         let (back, head) = sat(lean, sway);
-        turn(back.x, back.y, back.z) * (WALKER_JOINTS[walker::HEAD].1 + turn(head.x, head.y, head.z) * EYES_AT)
+        turn(back.x, back.y, back.z) * (WALKER_JOINTS[walker::HEAD].1 + turn(head.x, head.y + look, head.z) * EYES_AT)
     };
     eyes(sway) - eyes(Vec2::ZERO)
 }
@@ -6346,7 +6349,7 @@ mod tests {
                     // (The eyes as the view has them; forward thrown forward,
                     // over to the side thrown over.)
                     let moved = eyes(&thrown_seat) - eyes(&seat);
-                    let view = thrown(seat.lean, sway);
+                    let view = thrown(seat.lean, sway, seat.look);
                     if moved.distance(view) > 1e-4 || moved.z * sway.x < 0.0 || moved.x * sway.y > 0.0 {
                         wrong.push(format!("{label}: eyes moved {moved}, the view {view}"));
                     }
@@ -6367,7 +6370,9 @@ mod tests {
                 let label = format!("{kind:?} {}", place.name);
                 let seat = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY).seat_at(k);
                 let g = globals(&part_transforms(&seat_pose(&seat)));
-                // The model's root, in the vehicle's frame (the pelvis at the hips).
+                // The model's root, the pelvis at the hips: in the body's own
+                // frame, which is the vehicle's but for a body turned round in
+                // it (the seat's reach is in the body's).
                 let root = place.hips - WALKER_JOINTS[walker::PELVIS].1;
                 let at = |part: usize, p: Vec3| root + g[part].transform_point(p);
                 // (Where the seat puts them: on the grips, the pedals or beside them.)
@@ -6385,15 +6390,18 @@ mod tests {
                         wrong.push(format!("{label}: knee {knee}, elbow {elbow} (shoulder {shoulder})"));
                     }
                 }
+                // (Here in the body's own frame, from its hips: the seat's
+                // eye in the vehicle's, the body turned round in it.)
                 let eye = at(walker::HEAD, EYES_AT);
+                let seen = place.hips + Quat::from_rotation_y(-place.turned) * (place.eye - place.hips);
                 let top = at(walker::HEAD, Vec3::new(0.0, 0.27, 0.0)).y + 0.25;
-                eprintln!("{label}: eye {eye} (seat's {}), head top {top}", place.eye);
+                eprintln!("{label}: eye {eye} (seat's {seen}), head top {top}");
                 // The head (and its antenna, 0.16 above) under a roof.
                 if kind == Kind::Sedan && place.row == 0 {
                     assert!(top + 0.16 < 1.78, "{label}: head through the roof: {top}");
                 }
-                if eye.distance(place.eye) > 0.06 {
-                    wrong.push(format!("{label}: eye at {eye}, the camera at {}", place.eye));
+                if eye.distance(seen) > 0.06 {
+                    wrong.push(format!("{label}: eye at {eye}, the camera at {seen}"));
                 }
             }
         }

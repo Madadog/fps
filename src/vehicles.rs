@@ -1,6 +1,7 @@
-//! Vehicles: a motorcycle, a sedan, a jeep, a helicopter and the
-//! arthropod (a walker on six legs). Some are parked near the start of
-//! open-air worlds (not the arthropod), and the spawn menu puts down more.
+//! Vehicles: a motorcycle, a sedan, a jeep, a helicopter, the arthropod (a
+//! walker on six legs) and a skateboard. Some are parked near the start of
+//! open-air worlds (not the arthropod; the skateboard only in a skate
+//! park), and the spawn menu puts down more.
 //! E gets in (stood by one of its sides: not over its nose or its
 //! tail) and out, by the door on that side ([`Boarding`]): the body goes to
 //! stand by it, clear of its swing as it opens, steps round into the
@@ -105,6 +106,23 @@
 //! than leaves them some of their length spare, however it's tilted; and a
 //! foot with nothing in reach under it (past an edge, or over a thin wall)
 //! swings on down round for something to stand on.
+//!
+//! The skateboard has no engine: its rider pushes it along with a foot (W),
+//! up to a jogging pace (downhill, faster), and it rolls on when they stop
+//! pushing, slowing a little; S drags a foot. It's stood on sideways, the
+//! left foot forward, knees bent, the arms out and the head turned back
+//! round to look ahead along it ([`Place::turned`]), and got onto from
+//! anywhere near it, as the motorcycle is. Its deck tips over a little on
+//! its trucks as it carves. Space, in place of a handbrake, kickflips it:
+//! popped up off the ground, it spins once round under its rider's feet as
+//! they hop up off it (the spin's only drawn: [`Vehicle::drawn`]), and
+//! lands back under them. Its rider's body, from the shins up to the head,
+//! is tested against what's solid after each step ([`Vehicle::bails`]):
+//! run into something with it (a bar across the way at knee height, a
+//! ledge, a wall, a parked car), or with the board stopping dead under
+//! them, they're thrown off, going on as they were, limp (a ragdoll, as
+//! the settings let it), and it rolls on without them. A creature riding
+//! it is thrown off the same way.
 //!
 //! Walkers drive them too, if the settings say so
 //! ([`crate::enemies::EnemySettings::drive`]): one that means to get into
@@ -241,13 +259,23 @@ pub enum Kind {
     Jeep,
     Helicopter,
     Arthropod,
+    Skateboard,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter, Kind::Arthropod];
+    pub const ALL: [Kind; 6] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter, Kind::Arthropod, Kind::Skateboard];
     /// Those parked near the start of a new open-air world (not the
-    /// arthropod: it's only had from the spawn menu).
+    /// arthropod: it's only had from the spawn menu; nor the skateboard,
+    /// but in a skate park).
     pub const PARKED: [Kind; 4] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter];
+
+    /// Those parked near the start of a new open-air world of `world`'s
+    /// kind ([`Kind::PARKED`]); in a skate park, a skateboard as well,
+    /// nearest the start.
+    pub fn parked_in(world: crate::procedural::Kind) -> Vec<Kind> {
+        let board = (world == crate::procedural::Kind::Skate).then_some(Kind::Skateboard);
+        board.into_iter().chain(Kind::PARKED).collect()
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -256,6 +284,7 @@ impl Kind {
             Kind::Jeep => "Jeep",
             Kind::Helicopter => "Helicopter",
             Kind::Arthropod => "Arthropod",
+            Kind::Skateboard => "Skateboard",
         }
     }
 
@@ -270,6 +299,7 @@ impl Kind {
             Kind::Jeep => 600.0,
             Kind::Helicopter => 380.0,
             Kind::Arthropod => 520.0,
+            Kind::Skateboard => 60.0,
         }
     }
 
@@ -289,9 +319,11 @@ impl Kind {
             Kind::Jeep => 0.45,
             Kind::Helicopter => 0.6,
             Kind::Arthropod => 0.45,
+            Kind::Skateboard => 0.0,
         }
     }
 
+    /// (The skateboard's has none: where its deck's middle is.)
     fn engine(self) -> Vec3 {
         match self {
             Kind::Motorcycle => Vec3::new(0.0, 0.7, -0.15),
@@ -299,6 +331,7 @@ impl Kind {
             Kind::Jeep => Vec3::new(0.0, 1.3, -1.5),
             Kind::Helicopter => Vec3::new(0.0, 2.05, 0.8),
             Kind::Arthropod => Vec3::new(0.0, 0.75, 0.82),
+            Kind::Skateboard => Vec3::new(0.0, DECK.0, 0.0),
         }
     }
 
@@ -311,6 +344,7 @@ impl Kind {
             Kind::Jeep => Some(Vec3::new(0.3, 0.43, 2.18)),
             Kind::Helicopter => Some(HELI_EXHAUST),
             Kind::Arthropod => Some(PIPES[1].1),
+            Kind::Skateboard => None,
         }
     }
 
@@ -320,9 +354,9 @@ impl Kind {
     }
 
     /// What getting into it and out of it are called: onto the motorcycle
-    /// and off it, into the others and out.
+    /// (and the skateboard) and off it, into the others and out.
     pub fn get(self) -> (&'static str, &'static str) {
-        if self == Kind::Motorcycle { ("get on", "get off") } else { ("get in", "get out") }
+        if matches!(self, Kind::Motorcycle | Kind::Skateboard) { ("get on", "get off") } else { ("get in", "get out") }
     }
 
     pub(crate) fn spec(self) -> &'static Spec {
@@ -332,6 +366,7 @@ impl Kind {
             Kind::Jeep => &JEEP,
             Kind::Helicopter => &HELICOPTER,
             Kind::Arthropod => &ARTHROPOD,
+            Kind::Skateboard => &SKATEBOARD,
         }
     }
 
@@ -352,6 +387,7 @@ impl Kind {
             (Kind::Motorcycle, 0) => (0.5, 0.06, 0.3),
             (Kind::Motorcycle, _) => (0.5, 0.3, 0.5),
             (Kind::Arthropod, _) => (0.5, 0.03, 0.1),
+            (Kind::Skateboard, _) => (0.3, 0.2, 0.25),
             _ => (0.5, 0.06, 0.4),
         }
     }
@@ -363,6 +399,7 @@ impl Kind {
             Kind::Jeep => &JEEP_SEATS,
             Kind::Helicopter => &HELICOPTER_SEATS,
             Kind::Arthropod => &ARTHROPOD_SEATS,
+            Kind::Skateboard => &SKATEBOARD_SEATS,
         }
     }
 }
@@ -444,10 +481,21 @@ pub struct Spec {
     pub(crate) stick: (Vec3, Vec3),
     pub(crate) lever: Vec3,
     camera: (f32, f32),
-    /// Leans into its turns (the motorcycle), its rider keeping it up.
+    /// Leans into its turns (the motorcycle; the skateboard tips its deck
+    /// over on its trucks), its rider keeping it up.
     leans: bool,
-    /// How heavy it is (tonnes).
+    /// How heavy it is (tonnes: the skateboard's with its rider's weight,
+    /// what it goes with).
     weight: f32,
+    /// How far over and under where each wheel rests it feels for the
+    /// ground (m): how far its springs push it up, at the most, and reach
+    /// down after the ground; and how far they're pushed up before they
+    /// stiffen (so that it lands on its wheels, not its bottom).
+    reach: (f32, f32, f32),
+    /// Pushed along by its rider's foot (the skateboard), not an engine:
+    /// up to its top speed only (going downhill, faster), nothing holding
+    /// it back but its wheels rolling and the air.
+    pushed: bool,
 }
 
 impl Spec {
@@ -539,6 +587,8 @@ const MOTORCYCLE: Spec = Spec {
     camera: (1.6, 4.0),
     leans: true,
     weight: 0.6,
+    reach: (REACH_UP, REACH_DOWN, BUMP),
+    pushed: false,
 };
 
 const SEDAN: Spec = Spec {
@@ -566,6 +616,8 @@ const SEDAN: Spec = Spec {
     camera: (1.9, 6.0),
     leans: false,
     weight: 1.0,
+    reach: (REACH_UP, REACH_DOWN, BUMP),
+    pushed: false,
 };
 
 const JEEP: Spec = Spec {
@@ -599,6 +651,8 @@ const JEEP: Spec = Spec {
     camera: (2.2, 6.5),
     leans: false,
     weight: 1.2,
+    reach: (REACH_UP, REACH_DOWN, BUMP),
+    pushed: false,
 };
 
 const HELICOPTER: Spec = Spec {
@@ -626,6 +680,8 @@ const HELICOPTER: Spec = Spec {
     camera: (2.6, 11.0),
     leans: false,
     weight: 0.8,
+    reach: (REACH_UP, REACH_DOWN, BUMP),
+    pushed: false,
 };
 
 const ARTHROPOD: Spec = Spec {
@@ -654,13 +710,18 @@ const ARTHROPOD: Spec = Spec {
     camera: (2.6, 8.0),
     leans: false,
     weight: 1.8,
+    reach: (REACH_UP, REACH_DOWN, BUMP),
+    pushed: false,
 };
 
 /// A seat in a vehicle ([`Kind::seats`]: the driver's first, as its
 /// [`Spec`] has it): where whoever sits in it has their hips and eyes,
 /// where their hands and feet go and how far they lean back (in its frame,
 /// as the spec's are); which way in it's got into by ([`Kind::doorway`]: 0
-/// by the front doors, 1 by the back ones), and what it's called.
+/// by the front doors, 1 by the back ones), and what it's called. And how
+/// far round from the way it faces the body's turned in it (about its up,
+/// left positive): stood sideways on the skateboard; sat facing ahead in
+/// the rest.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
     pub hips: Vec3,
@@ -669,13 +730,19 @@ pub struct Place {
     pub feet: [Vec3; 2],
     pub lean: f32,
     pub row: usize,
+    pub turned: f32,
     pub name: &'static str,
 }
 
 impl Place {
     /// The driver's seat, as `s` has it.
     const fn driver(s: &Spec, name: &'static str) -> Place {
-        Place { hips: s.hips, eye: s.eye, grips: s.grips, feet: s.feet, lean: s.lean, row: 0, name }
+        Place { hips: s.hips, eye: s.eye, grips: s.grips, feet: s.feet, lean: s.lean, row: 0, turned: 0.0, name }
+    }
+
+    /// Its turn about the up, from the vehicle's ([`Place::turned`]).
+    fn turn(&self) -> Quat {
+        Quat::from_rotation_y(self.turned)
     }
 
     /// Which side it's on (-1 left, 1 right; one in the middle, the left).
@@ -705,6 +772,7 @@ const MOTORCYCLE_SEATS: [Place; 2] = [
         feet: [Vec3::new(-0.22, 0.55, 0.55), Vec3::new(0.22, 0.55, 0.55)],
         lean: 0.0,
         row: 1,
+        turned: 0.0,
         name: "pillion",
     },
 ];
@@ -719,6 +787,7 @@ const SEDAN_PASSENGER: Place = Place {
     feet: [Vec3::new(-0.49, 0.47, -0.4), Vec3::new(-0.27, 0.47, -0.4)],
     lean: 0.25,
     row: 0,
+    turned: 0.0,
     name: "passenger seat",
 };
 const SEDAN_BACK: Place = Place {
@@ -728,6 +797,7 @@ const SEDAN_BACK: Place = Place {
     feet: [Vec3::new(-0.47, 0.47, 0.6), Vec3::new(-0.25, 0.47, 0.6)],
     lean: 0.05,
     row: 1,
+    turned: 0.0,
     name: "back left",
 };
 const SEDAN_SEATS: [Place; 4] = [Place::driver(&SEDAN, "driver's seat"), SEDAN_PASSENGER.across("passenger seat"), SEDAN_BACK, SEDAN_BACK.across("back right")];
@@ -741,6 +811,7 @@ const JEEP_PASSENGER: Place = Place {
     feet: [Vec3::new(-0.53, 0.73, -0.36), Vec3::new(-0.31, 0.73, -0.36)],
     lean: 0.15,
     row: 0,
+    turned: 0.0,
     name: "passenger seat",
 };
 const JEEP_BACK: Place = Place {
@@ -750,6 +821,7 @@ const JEEP_BACK: Place = Place {
     feet: [Vec3::new(-0.41, 0.72, 0.9), Vec3::new(-0.19, 0.72, 0.9)],
     lean: 0.15,
     row: 1,
+    turned: 0.0,
     name: "back left",
 };
 const JEEP_SEATS: [Place; 4] = [Place::driver(&JEEP, "driver's seat"), JEEP_PASSENGER.across("passenger seat"), JEEP_BACK, JEEP_BACK.across("back right")];
@@ -765,12 +837,60 @@ const HELICOPTER_SEATS: [Place; 2] = [
         feet: [Vec3::new(0.15, 0.54, -0.98), Vec3::new(0.35, 0.54, -0.98)],
         lean: 0.05,
         row: 0,
+        turned: 0.0,
         name: "passenger seat",
     },
 ];
 
 /// The arthropod's: only the driver's.
 const ARTHROPOD_SEATS: [Place; 1] = [Place::driver(&ARTHROPOD, "seat")];
+
+/// The skateboard's deck: how high its top is, its half length and half
+/// width, and how thick it is (wood and grip tape); its trucks' axles, how
+/// far ahead and behind its middle, and how far out the middles of their
+/// wheels are; how high its tail and nose kick up at their ends.
+const DECK: (f32, f32, f32, f32) = (0.11, 0.4, 0.105, 0.014);
+const TRUCKS: (f32, f32) = (0.28, 0.085);
+const KICK: f32 = 0.06;
+
+/// Its rider stands sideways on it (turned to the right, the left foot
+/// forward), knees bent, the head turned back round to look ahead along
+/// it, the arms out for balance, one ahead and one behind.
+const SIDEWAYS: f32 = -FRAC_PI_2;
+
+const SKATEBOARD: Spec = Spec {
+    boxes: &[Solid::level(Vec3::new(0.0, DECK.0 - DECK.3 * 0.5 + 0.007, 0.0), Vec3::new(DECK.2, DECK.3 * 0.5 + 0.007, 0.41))],
+    under: &[],
+    com: Vec3::new(0.0, 0.07, 0.0),
+    wheels: &[(-TRUCKS.1, -TRUCKS.0), (TRUCKS.1, -TRUCKS.0), (-TRUCKS.1, TRUCKS.0), (TRUCKS.1, TRUCKS.0)],
+    wheel: (0.03, 0.034),
+    driven: &[0, 1, 2, 3],
+    top: 8.0,
+    reverse: 1.5,
+    accel: 3.0,
+    brake: 3.5,
+    gears: &[8.0],
+    shift: 0.0,
+    steer: 0.4,
+    hips: Vec3::new(-0.06, 0.74, -0.01),
+    eye: Vec3::new(0.088, 1.487, -0.186),
+    grips: [Vec3::new(0.12, 0.78, -0.39), Vec3::new(0.12, 0.75, 0.37)],
+    feet: [Vec3::new(0.04, DECK.0 + 0.04, -0.23), Vec3::new(0.04, DECK.0 + 0.04, 0.21)],
+    lean: -0.12,
+    floor: DECK.0,
+    stick: (Vec3::ZERO, Vec3::ZERO),
+    lever: Vec3::ZERO,
+    camera: (1.5, 3.5),
+    leans: true,
+    weight: 0.08,
+    reach: (0.2, 0.06, 0.03),
+    pushed: true,
+};
+
+const SKATEBOARD_SEATS: [Place; 1] = [Place { turned: SIDEWAYS, ..Place::driver(&SKATEBOARD, "deck") }];
+/// How much of the way round they're turned from it someone turned in a
+/// seat ([`Place::turned`]) turns their head back to look ahead.
+const LOOK_ROUND: f32 = 0.8;
 
 /// The arthropod walking: how fast ahead (m/s), backing up and sideways
 /// (shares of that), and how much faster with Shift; how quickly it gets
@@ -872,6 +992,22 @@ const ROLL: f32 = 0.25;
 /// The motorcycle's rider keeps it upright (1/s), unless it's gone over
 /// further than this (rad).
 const BALANCE: (f32, f32) = (8.0, 1.0);
+/// The skateboard: how far over its deck tips on its trucks, at the most
+/// (rad); how hard its wheels hold it back rolling (m/s²), and the air
+/// (per (m/s)²).
+const CARVE: f32 = 0.18;
+const PUSHED: (f32, f32) = (0.15, 0.004);
+/// A kickflip: how fast it pops up off the ground (m/s), how long its spin
+/// takes (s), how far up towards its rider's feet the board comes as it
+/// spins, and how far they hop up off it (the hips, and the feet tucked
+/// further) to let it under them (m).
+const FLIP: (f32, f32, f32, f32, f32) = (5.5, 0.42, 0.1, 0.12, 0.24);
+/// Its rider's body, as it's tested against what it runs into: from this
+/// high over the deck (the shins) up to the eyes, this far round (m); and
+/// how hard the board can stop dead under them (its speed along the
+/// ground changing by so much more than its wheels and gravity changed it,
+/// m/s), before they're thrown off it.
+const BAIL: (f32, f32, f32) = (0.12, 0.2, 4.5);
 /// How fast its frame ([`Vehicle::frame`]) comes round to the way up where
 /// it is (rad/s): on the ground (quicker than the ground's ever turned under
 /// it), and in the air (flying or falling from one surface to another, the
@@ -929,6 +1065,9 @@ pub struct Controls {
     pub turn: f32,
     pub pitch: f32,
     pub kneel: bool,
+    /// The skateboard: a kickflip, just asked for (Space, in place of a
+    /// handbrake).
+    pub flip: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -973,6 +1112,13 @@ pub struct Vehicle {
     pub lean: f32,
     pub stand: f32,
     pub tilt: Vec2,
+    /// The skateboard: a kickflip asked for since the frame began (done at
+    /// its next step, if its wheels are on the ground then), and how far
+    /// through one it is (0 to 1; 0 none): popped up off the ground, it
+    /// spins once round under its rider's feet, who hop up off it as it
+    /// does.
+    kick: bool,
+    pub flip: f32,
     /// How fast the helicopter's rotor spins (0 to 1, lifting it fully at
     /// 1), and how far round it's gone; how fast it's asked to turn (rad/s,
     /// eased).
@@ -1229,6 +1375,8 @@ impl Vehicle {
             lean: 0.0,
             stand: 0.0,
             tilt: Vec2::ZERO,
+            kick: false,
+            flip: 0.0,
             rotor: 0.0,
             spin: 0.0,
             veer: 0.0,
@@ -1293,6 +1441,29 @@ impl Vehicle {
         self.rot * Quat::from_rotation_z(self.lean + self.stand * STAND_LEAN)
     }
 
+    /// Where its model's drawn, and how it's turned: as it's shown; the
+    /// skateboard, partway through a kickflip, popped up towards its
+    /// rider's feet and spun round under them about its deck (its rider
+    /// isn't: [`Vehicle::shown`] is what they stand on).
+    pub fn drawn(&self) -> (Vec3, Quat) {
+        let rot = self.shown();
+        if self.flip <= 0.0 {
+            return (self.pos, rot);
+        }
+        let t = self.flip.clamp(0.0, 1.0);
+        let axis = Vec3::new(0.0, DECK.0 - DECK.3 * 0.5, 0.0);
+        let spun = rot * Quat::from_rotation_z(-TAU * t * t * (3.0 - 2.0 * t));
+        (self.pos + rot * (axis + Vec3::Y * FLIP.2 * (PI * t).sin()) - spun * axis, spun)
+    }
+
+    /// The skateboard's rider partway through a kickflip: how far up off
+    /// their stance their hips go, and their feet (tucked up out of the
+    /// spinning board's way), in its frame.
+    fn hop(&self) -> (f32, f32) {
+        let up = (PI * self.flip.clamp(0.0, 1.0)).sin() * (self.flip > 0.0) as u8 as f32;
+        (FLIP.3 * up, FLIP.4 * up)
+    }
+
     /// Where wheel `k`'s middle is shown (in its frame): up from resting as
     /// far as it's pushed (the motorcycle's no further than its fork and
     /// its swingarm go: the front one along its fork, the back one round
@@ -1301,8 +1472,12 @@ impl Vehicle {
         let s = self.spec();
         let (x, z) = s.wheels[k];
         let rest = Vec3::new(x, s.wheel.0, z);
+        // (The skateboard's are on its trucks: they don't move.)
+        if self.kind == Kind::Skateboard {
+            return rest;
+        }
         if self.kind != Kind::Motorcycle {
-            return rest + Vec3::Y * self.travel[k].clamp(-REACH_DOWN, 0.25);
+            return rest + Vec3::Y * self.travel[k].clamp(-s.reach.1, 0.25);
         }
         let travel = self.travel[k].clamp(-SPRUNG.0, SPRUNG.1);
         let fork = (HEAD - AXLE).normalize();
@@ -1443,6 +1618,8 @@ impl Vehicle {
                 let hand = (driven && (changing || held)) as u8 as f32;
                 cab.hand += (hand - cab.hand) * ease(20.0);
             }
+            // (Nothing worked on it but its deck, with the feet.)
+            Kind::Skateboard => {}
         }
     }
 
@@ -1551,9 +1728,16 @@ impl Vehicle {
                 ([self.on(Role::Collective, s.grips[0]), self.on(Role::Cyclic, s.grips[1])], feet)
             }
             Kind::Arthropod => ([0, 1].map(|k| self.on(Role::Stick(k), s.grips[k])), s.feet),
+            // (On the skateboard, the arms out and the feet on its deck.)
+            Kind::Skateboard => (s.grips, s.feet),
         };
-        let [l, r] = grips.map(|g| g - s.hips);
-        let [lf, rf] = feet.map(|f| f - s.hips);
+        // (Hopping up off the skateboard as it flips, the feet tucked up.)
+        let (hop, tuck) = self.hop();
+        let hips = s.hips + Vec3::Y * hop;
+        let place = &self.kind.seats()[0];
+        let from = |q: Vec3| place.turn().inverse() * (q - hips);
+        let [l, r] = grips.map(from);
+        let [lf, rf] = feet.map(|f| from(f + Vec3::Y * tuck));
         // (The arthropod holds the view in its frame as it would stand
         // untilted: its third-person camera's over it as it lies, on a wall
         // or a ceiling too.)
@@ -1561,15 +1745,16 @@ impl Vehicle {
         let (at, level) = self.untilt(self.pos, self.rot);
         let pivot = if walks { at + level * Vec3::Y * s.camera.0 } else { self.pos + self.up() * s.camera.0 };
         Seat {
-            hips: self.pos + rot * s.hips,
+            hips: self.pos + rot * hips,
             rot,
             reach: [l, r, lf, rf],
             lean: s.lean,
-            eye: self.pos + rot * s.eye,
+            eye: self.pos + rot * (s.eye + Vec3::Y * hop),
             pivot,
             distance: s.camera.1,
             sitting: 1.0,
-            turned: 0.0,
+            turned: place.turned,
+            look: -place.turned * LOOK_ROUND,
             stoop: 0.0,
             framed: walks,
             armed: walks,
@@ -1587,9 +1772,10 @@ impl Vehicle {
         let seat = self.seat();
         let Some(p) = self.kind.seats().get(k).filter(|_| k > 0) else { return seat };
         let rot = self.shown();
-        let from = |q: Vec3| q - p.hips;
+        let from = |q: Vec3| p.turn().inverse() * (q - p.hips);
         let reach = [from(p.grips[0]), from(p.grips[1]), from(p.feet[0]), from(p.feet[1])];
-        Seat { hips: self.pos + rot * p.hips, eye: self.pos + rot * p.eye, reach, lean: p.lean, framed: false, armed: false, ..seat }
+        let (turned, look) = (p.turned, -p.turned * LOOK_ROUND);
+        Seat { hips: self.pos + rot * p.hips, eye: self.pos + rot * p.eye, reach, lean: p.lean, turned, look, framed: false, armed: false, ..seat }
     }
 
     /// Into the simulation, where it is and moving as it is: made the first
@@ -1621,6 +1807,8 @@ impl Vehicle {
     /// many steps it takes), and nothing run into yet.
     pub fn begin(&mut self, c: Controls) {
         self.crash = 0.0;
+        // (A kickflip asked for now, or none: not one left over from before.)
+        self.kick = c.flip && self.kind == Kind::Skateboard;
         let gears = self.spec().gears.len() as i8;
         if c.manual && c.shift != 0 && self.gear >= 1 {
             let gear = (self.gear + c.shift.signum()).clamp(1, gears.max(1));
@@ -1644,7 +1832,7 @@ impl Vehicle {
         let Some(b) = physics.world.bodies.get_mut(me).filter(|b| b.is_dynamic()) else { return };
         b.reset_forces(false);
         b.reset_torques(false);
-        let busy = driven || self.flipping || self.rotor > 0.0 || self.rev > 0.01 || self.fold > 0.0 || !self.knocks.is_empty();
+        let busy = driven || self.flipping || self.rotor > 0.0 || self.rev > 0.01 || self.fold > 0.0 || self.flip > 0.0 || !self.knocks.is_empty();
         if b.is_sleeping() && !busy {
             self.expect = None;
             return;
@@ -1702,6 +1890,13 @@ impl Vehicle {
             }
         }
         self.expect = Some(f.vel + f.gravity * h);
+        // (A kickflip's spin goes on, in the air or not, till it's round.)
+        if self.flip > 0.0 {
+            self.flip += h / FLIP.1;
+            if self.flip >= 1.0 {
+                self.flip = 0.0;
+            }
+        }
     }
 
     /// After the steps: where it is and how it's moving now.
@@ -1726,6 +1921,36 @@ impl Vehicle {
         if dv.length() > self.crash {
             (self.crash, self.dent) = (dv.length(), dv);
         }
+    }
+
+    /// Whether the skateboard's rider (stood on it, as [`Vehicle::seat`]
+    /// has them, hopping up off it partway through a kickflip) has run into
+    /// something solid with their body, from their shins up to their head
+    /// (the world, a prop, another vehicle), or it's stopped dead under
+    /// them since the frame began, harder than they can stay on through
+    /// ([`BAIL`]): either way, they're thrown off it. If so, how far their
+    /// body's to be moved to be clear of what it ran into.
+    pub fn bails(&self, world: &mut CollisionWorld) -> Option<Vec3> {
+        if self.kind != Kind::Skateboard {
+            return None;
+        }
+        let (s, rot) = (self.spec(), self.shown());
+        let up = rot * Vec3::Y;
+        let along = self.dent - up * self.dent.dot(up);
+        if self.crash > BAIL.2 && along.length() > BAIL.2 {
+            return Some(Vec3::ZERO);
+        }
+        let (hop, _) = self.hop();
+        let foot = self.pos + rot * Vec3::new(s.hips.x, DECK.0 + hop + BAIL.0 + BAIL.1, s.hips.z);
+        let head = self.pos + rot * Vec3::new(s.hips.x, s.eye.y + hop, s.hips.z);
+        let (middle, half) = ((foot + head) * 0.5, foot.distance(head) * 0.5);
+        let (mut at, mut contacts) = (middle, Vec::new());
+        depenetrate_along(world, &mut Vec::new(), &mut at, (head - foot).normalize_or(up), half, BAIL.1, &mut contacts);
+        // (Not its own deck, should the body reach it: the feet are on it.)
+        let own: Vec<Obb> = self.boxes().collect();
+        let mine = |k: u32| world.boxes().get(k as usize).is_some_and(|b| own.iter().any(|o| o.pos.distance(b.pos) < 1e-3));
+        // (Run in only so far, in a frame: deeper, pushed out the long way.)
+        contacts.iter().any(|c| !c.body.is_some_and(mine)).then_some((at - middle).clamp_length_max(BAIL.1 + 0.1))
     }
 
     /// Where on it the hardest thing it ran into lately hit it (on its
@@ -1806,23 +2031,24 @@ impl Vehicle {
         // damper (as stiff as the weight on it needs) push off it, and pull
         // too, if they stick.
         let mut touching: Vec<Wheel> = Vec::new();
+        let (above, below, bump) = s.reach;
         for (k, &(x, z)) in s.wheels.iter().enumerate() {
             let share = s.bears(k);
             let stiff = share * GRAVITY / SAG;
             let damp = 2.0 * DAMPING * share * (GRAVITY / SAG).sqrt();
-            let mount = f.pos + f.rot * Vec3::new(x, REACH_UP, z);
-            let reach = REACH_UP + REACH_DOWN;
+            let mount = f.pos + f.rot * Vec3::new(x, above, z);
+            let reach = above + below;
             let facing = if c.stick > 0.0 { 0.0 } else { 0.3 };
             let Some((dist, normal, other)) = physics.cast(mount, -up, reach, me).filter(|(_, n, _)| n.dot(up) > facing) else {
-                self.travel[k] = -REACH_DOWN;
+                self.travel[k] = -below;
                 continue;
             };
-            let pressed = REACH_UP - dist;
+            let pressed = above - dist;
             self.travel[k] = pressed;
             let at = mount - up * dist;
             let ground = other.map_or(Vec3::ZERO, |o| physics.velocity_at(o, at));
             let closing = -(f.point_vel(at) - ground).dot(normal);
-            let hard = 1.0 + 10.0 * ((pressed - BUMP) / (REACH_UP - BUMP)).max(0.0);
+            let hard = 1.0 + 10.0 * ((pressed - bump) / (above - bump)).max(0.0);
             let push = ((stiff * (SAG + pressed) + damp * closing) * hard).max(0.0);
             // Sticking, it's pulled to the surface besides: as much more as
             // gravity doesn't press it there.
@@ -1842,6 +2068,13 @@ impl Vehicle {
         }
         self.grounded = touching.len() * 2 >= n_wheels;
         self.skids = [0.0; 4];
+        // A kickflip, on the ground: popped up off it (along its own up),
+        // the board to spin under its rider's feet while it's in the air.
+        if std::mem::take(&mut self.kick) && self.grounded && self.flip == 0.0 {
+            f.vel += up * (FLIP.0 - f.vel.dot(up)).max(0.0);
+            self.flip = 1e-4;
+            return;
+        }
         let power = if driven { 1.0 - ((self.wet - FORD.0) / FORD.1).clamp(0.0, 1.0) } else { 0.0 };
         let limit = if c.boost { BOOST.1 } else { 1.0 };
         self.turning = f.ang.dot(up);
@@ -1877,15 +2110,19 @@ impl Vehicle {
                 engine = most * torque(rev, limit) * throttle * engaged * h;
             } else if throttle != 0.0 {
                 brakes = s.brake * h;
-            } else if self.shifting <= 0.0 {
+            } else if self.shifting <= 0.0 && !s.pushed {
                 // Nothing pressed: the engine holds it back, the more the
-                // lower the gear.
+                // lower the gear. (Pushed along, it rolls on.)
                 let braking = if self.gear < 0 { 1.0 } else { s.gears[0] / span };
                 engine = -vf.signum() * (ENGINE_BRAKE * braking * coupled.min(1.0) * power.max(0.3) * h).min(vf.abs());
             }
-            // The road and the air hold it back.
-            let creep = CREEP.0 * (1.0 - vf.abs() / CREEP.1).max(0.0) * (throttle == 0.0) as u8 as f32;
-            f.vel += fwd * (toward(vf, 0.0, (ROLLING + creep + s.drag() * vf * vf) * h) - vf);
+            // The road and the air hold it back (in gear, an engine ticking
+            // over creeps it along).
+            let held = match s.pushed {
+                true => PUSHED.0 + PUSHED.1 * vf * vf,
+                false => ROLLING + CREEP.0 * (1.0 - vf.abs() / CREEP.1).max(0.0) * (throttle == 0.0) as u8 as f32 + s.drag() * vf * vf,
+            };
+            f.vel += fwd * (toward(vf, 0.0, held * h) - vf);
         }
         // The tyres push along the ground at a point raised towards its
         // middle (see [`ROLL`]).
@@ -1981,7 +2218,9 @@ impl Vehicle {
             // square to what it's on; where up isn't the same everywhere, to
             // the way up there (on a ball, the ground under each wheel is
             // tilted as its facet is).
-            let want = (vf * self.turning / GRAVITY).atan().clamp(-0.8, 0.8) * 0.5;
+            // (The skateboard's deck no further than its trucks let it.)
+            let most = if self.kind == Kind::Skateboard { CARVE } else { 0.4 };
+            let want = ((vf * self.turning / GRAVITY).atan() * 0.5).clamp(-most, most);
             self.lean += (want - self.lean) * (1.0 - (-6.0 * h).exp());
             let normal = match physics.field().level() {
                 true => touching.iter().map(|w| w.normal).sum::<Vec3>().normalize_or(Vec3::Y),
@@ -2931,6 +3170,30 @@ impl Vehicle {
 /// Where up isn't the same everywhere, each spot's so far from the start
 /// over the ground as it curves (round a ball, round it), each upright
 /// there, facing as the start's frame carried there has `facing`.
+/// How far apart vehicles are parked, at the least, as seen from above
+/// (m).
+const PARK_GAP: f32 = 0.3;
+
+/// Whether `a` and `b` come within `gap` of each other as seen from above
+/// (along `a`'s up): their boxes' footprints, however high each is.
+fn crowded(a: &Vehicle, b: &Vehicle, gap: f32) -> bool {
+    let up = a.up();
+    let corners = |o: &Obb| -> [Vec3; 8] {
+        std::array::from_fn(|k| o.pos + o.rot * (o.half * Vec3::new([-1.0, 1.0][k & 1], [-1.0, 1.0][(k >> 1) & 1], [-1.0, 1.0][(k >> 2) & 1])))
+    };
+    a.boxes().any(|p| {
+        b.boxes().any(|q| {
+            let (cp, cq) = (corners(&p), corners(&q));
+            let axes = [p.rot * Vec3::X, p.rot * Vec3::Z, q.rot * Vec3::X, q.rot * Vec3::Z].map(|v| (v - up * v.dot(up)).try_normalize());
+            axes.into_iter().flatten().all(|axis| {
+                let span = |c: &[Vec3; 8]| c.iter().map(|x| x.dot(axis)).fold((f32::MAX, f32::MIN), |(lo, hi), d| (lo.min(d), hi.max(d)));
+                let ((a0, a1), (b0, b1)) = (span(&cp), span(&cq));
+                a0 < b1 + gap && b0 < a1 + gap
+            })
+        })
+    })
+}
+
 pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[Kind], swings: &[Vec<Solid>]) -> Vec<(Kind, Vec3, Quat)> {
     let level = world.pull.level();
     let here = Frame::upright(world.pull.up(start));
@@ -2988,7 +3251,9 @@ pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[K
                         let mut v = Vehicle::new(kind, at, rot);
                         v.stand_in(&world.pull);
                         others(world, &parked, None);
-                        let clear = v.boxes().all(|b| !physics::overlaps(world, &b, &mut scratch));
+                        // (Nor over or under one parked already: the
+                        // skateboard's low enough to go under a motorcycle.)
+                        let clear = v.boxes().all(|b| !physics::overlaps(world, &b, &mut scratch)) && !parked.iter().any(|o| crowded(&v, o, PARK_GAP));
                         let rotor = kind != Kind::Helicopter || {
                             let hub = at + up * 2.4;
                             (0..8).all(|k| world.clear(hub, hub + frame.out(Quat::from_rotation_y(k as f32 * TAU / 8.0) * Vec3::X) * (ROTOR + 0.5)))
@@ -3203,14 +3468,17 @@ impl Sway {
         if sat <= 0.0 {
             return seat;
         }
-        seat.sway = self.over * sat;
+        // (Turned round in it, the body's thrown over in its own frame as
+        // the seat's thrown in the vehicle's.)
+        let over = Quat::from_rotation_y(-seat.turned) * Vec3::new(self.over.x, 0.0, self.over.y);
+        seat.sway = Vec2::new(over.x, over.z) * sat;
         let sink = self.sink * sat;
         let rot = seat.rot * Quat::from_rotation_y(seat.turned);
         seat.hips -= rot * Vec3::Y * sink;
         for r in &mut seat.reach {
             r.y += sink;
         }
-        seat.eye += rot * (crate::models::thrown(seat.lean, seat.sway) - Vec3::Y * sink);
+        seat.eye += rot * (crate::models::thrown(seat.lean, seat.sway, seat.look) - Vec3::Y * sink);
         seat
     }
 }
@@ -3759,7 +4027,7 @@ enum Dial {
 
 /// Each kind's gauges, as its model has them: the dial's middle, how big
 /// round it is, what it shows.
-const DIALS: [&[(Vec3, f32, Dial)]; 5] = [
+const DIALS: [&[(Vec3, f32, Dial)]; 6] = [
     &[(Vec3::new(-0.062, 1.13, -0.53), 0.04, Dial::Speed), (Vec3::new(0.062, 1.13, -0.53), 0.04, Dial::Revs)],
     &[(Vec3::new(-0.49, 1.03, -0.6), 0.042, Dial::Revs), (Vec3::new(-0.27, 1.03, -0.6), 0.042, Dial::Speed), (Vec3::new(-0.38, 1.06, -0.6), 0.022, Dial::Health)],
     &[(Vec3::new(-0.53, 1.23, -0.58), 0.04, Dial::Revs), (Vec3::new(-0.31, 1.23, -0.58), 0.05, Dial::Speed), (Vec3::new(-0.12, 1.23, -0.58), 0.04, Dial::Health)],
@@ -3770,14 +4038,16 @@ const DIALS: [&[(Vec3, f32, Dial)]; 5] = [
         (Vec3::new(-0.29, 0.897_90, -1.150_79), 0.048, Dial::Revs),
         (Vec3::new(-0.165, 0.897_90, -1.150_79), 0.048, Dial::Health),
     ],
-    // (The arthropod has none: its eyes light up instead.)
+    // (The arthropod has none: its eyes light up instead. Nor has the
+    // skateboard.)
+    &[],
     &[],
 ];
 
 /// How far each kind's dials lean back from facing straight back at the
 /// driver (rad): the motorcycle's look up at its rider from its bars, the
 /// helicopter's panel leans back a little.
-const DIAL_TILT: [f32; 5] = [0.75, 0.0, 0.0, 0.3, 0.0];
+const DIAL_TILT: [f32; 6] = [0.75, 0.0, 0.0, 0.3, 0.0, 0.0];
 
 /// How a kind's dials face: turned from facing +z as far as they lean back.
 fn dial_face(kind: Kind) -> Quat {
@@ -4070,6 +4340,17 @@ impl Kind {
                 inside: (Vec3::ZERO, 0.0, 0.0, 0.0),
                 climb: None,
             },
+            // (Stood beside it, then a step up onto it, turning sideways
+            // as the feet go onto its deck: as its stance has it, from
+            // either side.)
+            (Kind::Skateboard, _) => Doorway {
+                door: None,
+                by: (0.55, 0.0, 0.0),
+                square: (0.55, 0.0),
+                way: (v(0.0, SKATEBOARD.hips.y + 0.12, SKATEBOARD.hips.z), SIDEWAYS, 0.0, 0.5),
+                inside: (Vec3::ZERO, 0.0, 0.0, 0.0),
+                climb: None,
+            },
         }
     }
 }
@@ -4149,7 +4430,7 @@ impl Boarding {
         let corner = door.and_then(|d| v.corner(stand, d)).filter(|_| !over).map(|c| local(c - up * HIPS));
         let feet = Key::standing(local(stand - up * HIPS), local(eye), wrap(yaw - v.yaw()));
         let stand = local(stand);
-        let sat = Key { hips: s.hips, eye: s.eye, turned: 0.0, sitting: 1.0, stoop: 0.0, door: 0.0, time: 0.0, through: false };
+        let sat = Key { hips: s.hips, eye: s.eye, turned: s.turned, sitting: 1.0, stoop: 0.0, door: 0.0, time: 0.0, through: false };
         let mut keys: Vec<Key> = Vec::new();
         match side {
             // By a side: through its doorway.
@@ -4177,7 +4458,11 @@ impl Boarding {
                     let over = (Vec3::Y * STAND_EYE).lerp(Vec3::Y * STOOP_EYE.0 + ahead * STOOP_EYE.1, stoop).lerp(s.eye - s.hips, sitting);
                     Key { hips, eye: hips + over, turned, sitting, stoop, door: open, time: 0.0, through: true }
                 };
-                let (way, inside, climb) = (bent(d.way), bent(d.inside), d.climb.map(bent));
+                let (mut way, inside, climb) = (bent(d.way), bent(d.inside), d.climb.map(bent));
+                // (Turned in it as it stands, not to whichever side.)
+                if s.turned != 0.0 {
+                    way.turned = s.turned;
+                }
                 let [door, step, stoop, seat, sit] = BOARD_TIMES;
                 // (A door that opens wider takes longer about it.)
                 let door = door * (d.door.unwrap_or(BOARD_DOOR) / BOARD_DOOR).max(1.0).sqrt();
@@ -4317,8 +4602,8 @@ pub struct VehicleAssets {
     /// was first drawn: [`DRAWN_LOOKS`]); its wheels' tyres (a front one's
     /// and a back one's: the motorcycle's back one has the sprocket) and rim.
     looks: Vec<Vec<Look>>,
-    wheels: [[Handle<Mesh>; 2]; 5],
-    rims: [Handle<Mesh>; 5],
+    wheels: [[Handle<Mesh>; 2]; 6],
+    rims: [Handle<Mesh>; 6],
     /// The helicopter's main rotor's hub, one of its blades, its tail rotor.
     rotor: Handle<Mesh>,
     blade: Handle<Mesh>,
@@ -4340,7 +4625,7 @@ pub struct VehicleAssets {
     needle: Handle<Mesh>,
     /// Per kind, its wreck's pieces: each one's mesh (in the vehicle's
     /// frame), its middle and how far it reaches.
-    wreck: [Vec<(Handle<Mesh>, Vec3, Vec3)>; 5],
+    wreck: [Vec<(Handle<Mesh>, Vec3, Vec3)>; 6],
     /// The arthropod's legs (as it usually is, and as first drawn): a
     /// thigh, from its hip along z to its knee, and a shin, from its knee
     /// along z to the tip of its foot (each hinged about its x); the flash
@@ -4421,7 +4706,7 @@ const PAINTS: [[u8; 3]; 11] = [
     [40, 120, 80],
     [70, 206, 200],
 ];
-const SUITS: [&[usize]; 5] = [&[0, 1, 4, 8], &[0, 1, 2, 3, 4, 9], &[5, 6, 4, 0], &[7, 0, 1, 3], &[0, 1, 2, 3, 4, 7, 8, 9]];
+const SUITS: [&[usize]; 6] = [&[0, 1, 4, 8], &[0, 1, 2, 3, 4, 9], &[5, 6, 4, 0], &[7, 0, 1, 3], &[0, 1, 2, 3, 4, 7, 8, 9], &[0, 1, 4, 7, 8, 9, 10]];
 
 pub struct VehiclePlugin;
 
@@ -4491,7 +4776,7 @@ fn park(
     let start = w.nav.nodes[w.start as usize];
     let before = world.boxes().len();
     world.boxes_mut().extend(w.build.pieces.iter().map(|p| p.obb()));
-    let spots = parking(&mut world, start, w.facing, &Kind::PARKED, &assets.swings());
+    let spots = parking(&mut world, start, w.facing, &Kind::parked_in(current.settings.procedural.kind), &assets.swings());
     world.boxes_mut().truncate(before);
     for (kind, pos, rot) in spots {
         spawn(&mut commands, &assets, Vehicle::stood(kind, pos, rot, &world.pull), &mut rng.0);
@@ -4637,6 +4922,7 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
         Kind::Jeep => (&[Vec3::new(-0.55, 1.02, -2.12), Vec3::new(0.55, 1.02, -2.12)], 0.1),
         Kind::Helicopter => (&[SEARCHLIGHT.0 + Quat::from_rotation_x(-SEARCHLIGHT.1) * Vec3::NEG_Z * 0.085], SEARCHLIGHT.1),
         Kind::Arthropod => (&SPOTLIGHTS, 0.15),
+        Kind::Skateboard => (&[], 0.0),
     };
     let lamp = SpotLight { intensity: 0.0, range: 50.0, outer_angle: 0.6, inner_angle: 0.35, shadow_maps_enabled: false, ..default() };
     let aim = |at: Vec3| Transform::from_translation(at).with_rotation(Quat::from_rotation_x(-down));
@@ -4704,16 +4990,19 @@ fn step_out(p: &mut Player, world: &CollisionWorld, v: &Vehicle, at: Vec3, vel: 
 
 /// What the keys ask a vehicle to do, handling as the settings say (Z and
 /// X change gear by hand if they say so; A and D steer unless the vehicle
-/// steers itself where the camera looks).
+/// steers itself where the camera looks). Space: the handbrake; the
+/// skateboard's kickflip, as it's pressed.
 fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, settings: &PlayerSettings) -> Controls {
     let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
     let axis = |plus: &[KeyCode], minus: &[KeyCode]| pressed(plus) as u8 as f32 - pressed(minus) as u8 as f32;
     let up = pressed(&[KeyCode::Space]);
+    let board = kind == Kind::Skateboard;
     Controls {
         throttle: axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown]),
         steer: axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]),
         lift: up as u8 as f32 - pressed(&[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]) as u8 as f32,
-        handbrake: up && !matches!(kind, Kind::Helicopter | Kind::Arthropod),
+        handbrake: up && !matches!(kind, Kind::Helicopter | Kind::Arthropod | Kind::Skateboard),
+        flip: board && keys.just_pressed(KeyCode::Space),
         boost: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
         shift: keys.just_pressed(KeyCode::KeyX) as i8 - keys.just_pressed(KeyCode::KeyZ) as i8,
         manual: settings.manual_gears,
@@ -5119,7 +5408,7 @@ fn drive(
         ride.v.begin(c);
         // Its horn (J: wildlife in earshot takes fright), and its lights'
         // switch (O).
-        if held && keys.just_pressed(KeyCode::KeyJ) && !matches!(ride.v.kind, Kind::Helicopter | Kind::Arthropod) {
+        if held && keys.just_pressed(KeyCode::KeyJ) && !matches!(ride.v.kind, Kind::Helicopter | Kind::Arthropod | Kind::Skateboard) {
             let at = ride.v.pos + ride.v.rot * Vec3::new(0.0, 0.8, -1.5);
             sfx.cue(Sound::Horn, Some(at), 1.0, ride.v.kind.horn());
             for (_, mut c) in creatures.iter_mut().filter(|(_, c)| c.brain.alive() && c.brain.body.pos.distance(at) < HORN) {
@@ -5275,6 +5564,19 @@ fn ride_along(
             }
         }
     }
+    // Thrown off the skateboard, their body run into something (or it
+    // stopped dead under them: going on as it was going before):
+    // standing where they were, clear of what they hit, knocked limp (a
+    // ragdoll, as the settings let it); the board rolls on without them.
+    if driving.boarding.is_none() && k == 0 && dt > 0.0
+        && let Some(clear) = v.bails(&mut world)
+    {
+        let vel = if v.crash > BAIL.2 { ride.was } else { v.vel };
+        step_out(p, &world, v, seat.eye - v.up() * EYE + clear, vel);
+        p.knocked = true;
+        driving.vehicle = None;
+        return;
+    }
     // (Thrown about in it as it goes: the view with the head, if the
     // settings say so; else held where the seat has it.)
     let still = seat.eye;
@@ -5363,6 +5665,15 @@ fn carry(
                 let at = crew.out.or_else(|| v.way_out(&mut world, k)).unwrap_or(v.pos + v.up() * 2.5);
                 let kick = if wrecked { v.up() * 3.0 } else { Vec3::ZERO };
                 out(b, &world, at, v.vel + kick);
+                tf.translation = b.body.pos;
+                return false;
+            }
+            // Thrown off the skateboard, as the player is ([`ride_along`]).
+            if k == 0 && crew.boarding.is_none() && dt > 0.0
+                && let Some(clear) = v.bails(&mut world)
+            {
+                out(b, &world, v.seat_at(0).eye - v.up() * EYE + clear, v.vel);
+                b.knocked = true;
                 tf.translation = b.body.pos;
                 return false;
             }
@@ -5786,7 +6097,7 @@ fn animate(
             }
         }
         if let Ok(mut tf) = transforms.get_mut(e) {
-            (tf.translation, tf.rotation) = (v.pos, v.shown());
+            (tf.translation, tf.rotation) = v.drawn();
         }
         // The controls as they're worked: the steering wheel (the
         // motorcycle's bars, and what's on them) turned as it steers, the
@@ -6202,7 +6513,7 @@ fn assets(
     material: &mut impl FnMut(StandardMaterial) -> Handle<StandardMaterial>,
     wrecks: bool,
 ) -> VehicleAssets {
-    let builds: [fn() -> Vec<Part>; 6] = [motorcycle, sedan, jeep, helicopter, arthropod, arthropod_drawn];
+    let builds: [fn() -> Vec<Part>; 7] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard, arthropod_drawn];
     let looks = builds.map(|build| {
         let look = |part: Part| {
             let bounds = part.layers.iter().filter_map(|l| l.bounds()).map(|(c, h)| (c - h, c + h));
@@ -6219,8 +6530,12 @@ fn assets(
     let (rotor, blade, tail) = rotors();
     let legs = [&PLAIN, &DRAWN].map(arthropod_legs);
     let wreck = std::array::from_fn(|k| {
-        // (Fewer for the motorcycle: it's small.)
-        let pieces = if Kind::ALL[k] == Kind::Motorcycle { 5 } else { 10 };
+        // (Fewer for the motorcycle and the skateboard: they're small.)
+        let pieces = match Kind::ALL[k] {
+            Kind::Motorcycle => 5,
+            Kind::Skateboard => 3,
+            _ => 10,
+        };
         let pieces = if wrecks { wreck_pieces(&builds[k](), pieces) } else { Vec::new() };
         pieces.into_iter().map(|(shape, c, h)| (mesh(shape.mesh()), c, h)).collect()
     });
@@ -6568,9 +6883,72 @@ fn wheel(kind: Kind, back: bool) -> (Shape, Shape) {
         }
         return (tyre, rim);
     }
+    if kind == Kind::Skateboard {
+        // A urethane wheel, its edges rounded; the bearing in its middle
+        // (what comes off), a little proud of it either side.
+        let (h, bore) = (w * 0.5, 0.011);
+        let outline = [(-h, bore), (-h, r * 0.8), (-h * 0.75, r * 0.96), (-h * 0.4, r), (h * 0.4, r), (h * 0.75, r * 0.96), (h, r * 0.8), (h, bore), (-h, bore)];
+        lathe(&mut tyre, Vec3::ZERO, &outline, 14, |_| c((236, 228, 206)));
+        rim.tube(Vec3::X * (-h - 0.002), Vec3::X * (h + 0.002), (bore - 0.0005, bore - 0.0005), 8, c(METAL));
+        return (tyre, rim);
+    }
     tyre.tube(Vec3::X * (-w * 0.5), Vec3::X * (w * 0.5), (r, r), 14, c((28, 28, 30)));
     rim.tube(Vec3::X * (-w * 0.5 - 0.006), Vec3::X * (w * 0.5 + 0.006), (r * 0.55, r * 0.55), 10, c(METAL));
     (tyre, rim)
+}
+
+/// The skateboard: its deck, grip tape on the wood, its underside painted,
+/// flat between its trucks and kicked up at the nose and the tail, rounded
+/// off at both; under it, a truck at either end: its baseplate screwed to
+/// the deck, the kingpin down through the bushings to the hanger, and the
+/// axle through the hanger out to the wheels (which are on their own:
+/// [`wheel`]).
+fn skateboard() -> Vec<Part> {
+    let mut m = Model::default();
+    let [mut body, mut paint, glass, lamps] = [(); 4].map(|_| Shape::default());
+    let v = Vec3::new;
+    let (top, half, wide, thick) = DECK;
+    // (Where the kicks begin, and how steeply they rise.)
+    let flat = half - 0.1;
+    let rise = KICK.atan2(half - flat);
+    // Top down: the grip tape, the wood and the paint under it.
+    let grip = 0.003;
+    for (from, to, color) in [(0.0, grip, Some(c((26, 26, 28)))), (grip, thick - grip, Some(c((206, 170, 120)))), (thick - grip, thick, None)] {
+        let (shape, color) = match color {
+            Some(color) => (&mut body, color),
+            None => (&mut paint, Color::WHITE),
+        };
+        let middle = [(-wide, -flat), (wide, -flat), (wide, flat), (-wide, flat)].map(|(x, z)| v(x, top - from, z));
+        prism(shape, &middle, Vec3::NEG_Y * (to - from), color);
+        for end in [-1.0f32, 1.0] {
+            // Along the kick, up from where it begins, and out of it.
+            let along = v(0.0, rise.sin(), end * rise.cos());
+            let out = v(0.0, rise.cos(), -end * rise.sin());
+            let long = (half - flat) / rise.cos();
+            let start = v(0.0, top, end * flat) - out * from;
+            let round = (long - wide).max(0.0);
+            let at = |u: f32, w: f32| start + along * u + Vec3::X * w;
+            let mut outline = vec![at(0.0, -wide)];
+            outline.extend((0..=8).map(|k| {
+                let a = -FRAC_PI_2 + PI * k as f32 / 8.0;
+                at(round + wide * a.cos(), wide * a.sin())
+            }));
+            outline.push(at(0.0, wide));
+            prism(shape, &outline, -out * (to - from), color);
+        }
+    }
+    // The trucks.
+    for end in [-1.0f32, 1.0] {
+        let z = end * TRUCKS.0;
+        let under = top - thick;
+        slab(&mut body, (-0.032, 0.032), (under - 0.008, under), span(z - end * 0.055, z - end * 0.005), c(ALLOY));
+        body.tube(v(0.0, under - 0.008, z - end * 0.03), v(0.0, 0.052, z), (0.016, 0.014), 10, c((214, 64, 44)));
+        body.tube(v(0.0, under - 0.004, z - end * 0.03), v(0.0, 0.04, z + end * 0.004), (0.0045, 0.0045), 6, c(METAL));
+        body.cuboid(v(0.0, 0.042, z), v(0.06, 0.011, 0.015), Quat::IDENTITY, c(ALLOY));
+        body.tube(v(-TRUCKS.1 - 0.024, SKATEBOARD.wheel.0, z), v(TRUCKS.1 + 0.024, SKATEBOARD.wheel.0, z), (0.004, 0.004), 6, c(METAL));
+    }
+    m.shell([body, paint, glass, lamps], (-0.15, 0.15));
+    m.done()
 }
 
 /// A steering wheel's column, from the wheel at `at` forward into the
@@ -9539,7 +9917,7 @@ const DRAWN: Livery = Livery {
 /// own paint; where its looks are among the kinds'.
 const DRAWN_ONE_IN: usize = 100;
 const DRAWN_PAINT: usize = 10;
-const DRAWN_LOOKS: usize = 5;
+const DRAWN_LOOKS: usize = 6;
 
 /// The arthropod, as it usually is.
 fn arthropod() -> Vec<Part> {
@@ -9991,6 +10369,7 @@ mod tests {
         turn: 0.0,
         pitch: 0.0,
         kneel: false,
+        flip: false,
     };
     const BRAKE: Controls = Controls { throttle: -1.0, ..AHEAD };
     const NOTHING: Controls = Controls { throttle: 0.0, ..AHEAD };
@@ -11232,7 +11611,7 @@ mod tests {
     fn nothing_in_the_models_is_drawn_twice() {
         // Faces in one plane, facing one way (glass both ways, as it's
         // drawn), overlapping: they'd flicker.
-        let builds: [fn() -> Vec<Part>; 5] = [motorcycle, sedan, jeep, helicopter, arthropod];
+        let builds: [fn() -> Vec<Part>; 6] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard];
         let mut wrong = Vec::new();
         for (kind, build) in Kind::ALL.into_iter().zip(builds) {
             let mut tris: Vec<[Vec3; 3]> = Vec::new();
@@ -12186,7 +12565,7 @@ mod tests {
     /// not the seats, the floor and the dashboard, which whoever's in it
     /// sits up against).
     fn in_the_way(kind: Kind, side: f32, row: usize, open: f32, over: f32) -> Vec<[Vec3; 3]> {
-        let builds: [fn() -> Vec<Part>; 5] = [motorcycle, sedan, jeep, helicopter, arthropod];
+        let builds: [fn() -> Vec<Part>; 6] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard];
         let parts = builds[kind as usize]();
         let mut doors: Vec<f32> = parts.iter().filter(|p| p.role == Role::Door(side)).map(|p| p.pivot.z).collect();
         doors.sort_by(f32::total_cmp);
@@ -12237,15 +12616,16 @@ mod tests {
                     let middle = |x: f32, z: f32| Vec3::new(side * x, HALF + RADIUS, z);
                     // In from by the door, from up by its nose and from back
                     // by its tail; out to where it's stood by.
-                    // Onto the motorcycle from behind its tail or before its
-                    // nose too, round that end to where it's stood by.
+                    // Onto the motorcycle (or the skateboard) from behind its
+                    // tail or before its nose too, round that end to where
+                    // it's stood by.
                     let mut ways = vec![
                         ("in", false, middle(way.by.0 + 0.15, way.by.1 - 0.5), None),
                         ("in from the nose", false, middle(way.by.0, main.at.z - main.half.z), None),
                         ("in from the tail", false, middle(way.by.0 + 0.3, main.at.z + main.half.z), None),
                         ("out", true, middle(way.by.0, way.by.1), None),
                     ];
-                    if kind == Kind::Motorcycle {
+                    if kind.doorway(0).door.is_none() {
                         let by = Some(middle(way.by.0, way.by.1));
                         ways.push(("round from behind its tail", false, middle(0.1, main.at.z + main.half.z + 0.7), by));
                         ways.push(("round from before its nose", false, middle(0.25, main.at.z - main.half.z - 0.9), by));
@@ -12296,15 +12676,16 @@ mod tests {
                         let (afoot, sat) = if out { (end, first) } else { (first, end) };
                         assert!((afoot.hips + Vec3::Y * HIPS).distance(stand) < 1e-4 && afoot.sitting == 0.0 && afoot.stoop == 0.0, "{label}: standing at {}", afoot.hips);
                         let there = v.seat_at(k);
-                        assert!(sat.hips.distance(there.hips) < 1e-4 && sat.eye.distance(there.eye) < 1e-4 && sat.sitting == 1.0 && sat.stoop == 0.0 && sat.turned == 0.0, "{label}");
+                        assert!(sat.hips.distance(there.hips) < 1e-4 && sat.eye.distance(there.eye) < 1e-4 && sat.sitting == 1.0 && sat.stoop == 0.0 && sat.turned == place.turned, "{label}");
                     }
                 }
             }
             // Not beside it in front of its nose, behind its tail or on top
-            // of it: a car isn't got into from there, the motorcycle is.
-            for at in [Vec3::new(0.3, 0.85, main.at.z - main.half.z - 0.8), Vec3::new(-0.3, 0.85, main.at.z + main.half.z + 0.8), Vec3::new(0.2, 2.6, 0.0)] {
+            // of it: a car isn't got into from there, the motorcycle (and
+            // the skateboard) is.
+            for at in [Vec3::new(0.3, 0.85, main.at.z - main.half.z - 0.8), Vec3::new(-0.3, 0.85, main.at.z + main.half.z + 0.8), Vec3::new(main.half.x * 0.4, 2.6, 0.0)] {
                 assert_eq!(v.beside(at), None, "{kind:?}: beside it at {at}");
-                assert_eq!(v.way_in(at).is_some(), kind == Kind::Motorcycle, "{kind:?}: in from {at}");
+                assert_eq!(v.way_in(at).is_some(), kind.doorway(0).door.is_none(), "{kind:?}: in from {at}");
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -12633,7 +13014,7 @@ mod tests {
             assert!(v.cab.clutch < 0.01 && v.cab.knob.distance(GATE[1]) < 1e-3, "{kind:?} {:?}", v.cab);
         }
         // Their models have it, left of the brake; the helicopter's two only.
-        let builds: [fn() -> Vec<Part>; 5] = [motorcycle, sedan, jeep, helicopter, arthropod];
+        let builds: [fn() -> Vec<Part>; 6] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard];
         for (kind, pedals) in [(Kind::Sedan, 3), (Kind::Jeep, 3), (Kind::Helicopter, 2), (Kind::Motorcycle, 0)] {
             let parts = builds[kind as usize]();
             assert_eq!(parts.iter().filter(|p| matches!(p.role, Role::Pedal(_))).count(), pedals, "{kind:?}");
@@ -13608,12 +13989,13 @@ mod tests {
     #[test]
     fn parking_drops_them_over_what_is_in_the_way() {
         // Low posts all over the ground: nowhere to put a wheel down
-        // between them, so they're parked just over the posts, to drop.
+        // between them (narrower than the skateboard), so they're parked
+        // just over the posts, to drop.
         let mut tris = Vec::new();
         for i in -45..=45 {
             for j in -45..=45 {
                 let at = Vec3::new(i as f32, 0.0, j as f32);
-                tris.extend(block(at - Vec3::new(0.35, 0.0, 0.35), at + Vec3::new(0.35, 0.3, 0.35)));
+                tris.extend(block(at - Vec3::new(0.4, 0.0, 0.4), at + Vec3::new(0.4, 0.3, 0.4)));
             }
         }
         let mut world = floor(tris).world;
@@ -14215,5 +14597,134 @@ mod tests {
                 }
             }
         }
+    }
+
+
+    #[test]
+    fn a_skateboard_is_pushed_along_and_kickflips() {
+        // Pushed: up to its top speed, no faster; let roll, it rolls on,
+        // slowing only a little.
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Skateboard, Vec3::ZERO, Quat::IDENTITY);
+        run(&mut v, &mut world, AHEAD, 1.0);
+        let early = v.speed();
+        run(&mut v, &mut world, AHEAD, 5.0);
+        let top = v.speed();
+        assert!(early > 1.5 && early < 5.0 && top > 0.85 * SKATEBOARD.top && top < 1.05 * SKATEBOARD.top, "{early} m/s after a second, {top} after six");
+        run(&mut v, &mut world, NOTHING, 2.0);
+        assert!(v.speed() > top - 1.0 && v.grounded, "rolled on at {} m/s from {top}", v.speed());
+        // Space: popped up off the ground, the board spinning round under the
+        // rider's feet (their seat not), back on its wheels once it's round,
+        // going as fast as it was.
+        let (going, y0) = (v.speed(), v.pos.y);
+        world.frame(&mut v, Controls { flip: true, ..NOTHING }, true);
+        let (mut high, mut spun, mut asked) = (0.0f32, 0.0f32, false);
+        for k in 0..(FLIP.1 * 60.0) as usize + 30 {
+            // (Asked again in the air: nothing.)
+            let again = k == 5;
+            world.frame(&mut v, Controls { flip: again, ..NOTHING }, true);
+            asked |= again && v.flip > 0.0 && v.flip < 0.2;
+            high = high.max(v.pos.y - y0);
+            if v.flip > 0.4 && v.flip < 0.6 {
+                let (_, drawn) = v.drawn();
+                spun = spun.max(drawn.angle_between(v.shown()));
+                assert!(v.seat().rot.angle_between(v.shown()) < 1e-4 && v.seat().hips.y > v.pos.y + SKATEBOARD.hips.y + 0.05);
+            }
+        }
+        assert!(!asked && high > 0.4 && high < 1.2 && spun > 2.5, "up {high} m, spun {spun} rad");
+        assert!(v.flip == 0.0 && v.grounded && v.drawn().1.angle_between(v.shown()) < 1e-4 && (v.speed() - going).abs() < 0.05 * going, "{} m/s from {going}", v.speed());
+        // Off the ground, no kickflip; nor in any other vehicle.
+        v.pos.y += 2.0;
+        world.put(&mut v);
+        world.frame(&mut v, Controls { flip: true, ..NOTHING }, true);
+        assert!(v.flip == 0.0 && v.vel.y < 0.5);
+        let mut car = Vehicle::new(Kind::Sedan, Vec3::new(10.0, 0.0, 0.0), Quat::IDENTITY);
+        run(&mut car, &mut world, NOTHING, 0.5);
+        world.frame(&mut car, Controls { flip: true, ..NOTHING }, true);
+        assert!(car.flip == 0.0 && car.vel.y < 0.5);
+    }
+
+    #[test]
+    fn a_skateboard_is_parked_at_the_start_of_a_skate_park_and_nowhere_else() {
+        use crate::procedural::Kind as World;
+        assert_eq!(Kind::parked_in(World::Skate).first(), Some(&Kind::Skateboard));
+        for world in World::ALL.into_iter().filter(|w| *w != World::Skate) {
+            assert_eq!(Kind::parked_in(world), Kind::PARKED.to_vec(), "{world:?}");
+        }
+    }
+
+    #[test]
+    fn a_skateboards_rider_bails_when_their_body_runs_into_something() {
+        // A bar across the way, as high as their knees to their chest: the
+        // board rolls under it, its rider doesn't. Nothing in the way, no
+        // bail, kickflips and all; nor in any other vehicle.
+        let ride = |extra: Vec<[Vec3; 3]>, c: Controls| {
+            let mut world = floor(extra);
+            let mut v = Vehicle::new(Kind::Skateboard, Vec3::new(0.0, 0.0, 6.0), Quat::IDENTITY);
+            v.vel = Vec3::NEG_Z * 5.0;
+            for k in 0..150 {
+                world.frame(&mut v, Controls { flip: c.flip && k % 40 == 0, ..c }, true);
+                if let Some(clear) = v.bails(&mut world.world) {
+                    return Some((v.pos, clear));
+                }
+            }
+            None
+        };
+        assert_eq!(ride(Vec::new(), Controls { flip: true, ..AHEAD }), None);
+        let bar = block(Vec3::new(-2.0, 0.45, -0.1), Vec3::new(2.0, 0.6, 0.1));
+        let (at, clear) = ride(bar.clone(), NOTHING).expect("never ran into the bar");
+        assert!(at.z > 0.0 && at.z < 0.6 && clear.length() < 0.3, "off at {at}, moved {clear}");
+        // Into a wall: the board stops dead, and they're thrown off it.
+        let wall = block(Vec3::new(-2.0, 0.0, -0.3), Vec3::new(2.0, 2.0, 0.0));
+        let (at, _) = ride(wall, AHEAD).expect("never ran into the wall");
+        assert!(at.z > 0.0 && at.z < 1.0, "off at {at}");
+        let mut world = floor(bar);
+        let mut bike = Vehicle::new(Kind::Motorcycle, Vec3::new(0.0, 0.0, 0.2), Quat::IDENTITY);
+        world.frame(&mut bike, NOTHING, true);
+        assert_eq!(bike.bails(&mut world.world), None);
+    }
+
+    #[test]
+    fn thrown_off_a_skateboard_whoever_rode_it_goes_limp_and_it_rolls_on() {
+        // On it, standing sideways (turned to the right, the head turned
+        // back round to look ahead); then a bar through their middle.
+        let (mut w, e) = by_a(Kind::Skateboard, 0.8, 0.0, Vec::new());
+        frame(&mut w, &[KeyCode::KeyE]);
+        until_done(&mut w, &[]);
+        let seat = w.resource::<Player>().seat.expect("on it");
+        assert!(seat.turned == SIDEWAYS && seat.look > 1.0 && seat.sitting == 1.0 && w.resource::<Driving>().vehicle == Some(e));
+        // Halfway through a kickflip, the board's drawn spun round under
+        // them, upside down; they aren't.
+        w.get_mut::<Ride>(e).unwrap().v.flip = 0.5;
+        frame(&mut w, &[]);
+        let shown = w.get::<Ride>(e).unwrap().v.shown();
+        let (drawn, sat) = (w.get::<Transform>(e).unwrap().rotation, w.resource::<Player>().seat.unwrap().rot);
+        assert!(drawn.angle_between(shown) > 3.0 && sat.angle_between(shown) < 1e-4, "{} {}", drawn.angle_between(shown), sat.angle_between(shown));
+        w.get_mut::<Ride>(e).unwrap().v.flip = 0.0;
+        frame(&mut w, &[]);
+        let seat = w.resource::<Player>().seat.expect("on it");
+        let middle = seat.hips + Vec3::Y * 0.3;
+        let bar = block(middle - Vec3::new(1.0, 0.1, 0.1), middle + Vec3::new(1.0, 0.1, 0.1));
+        w.resource_mut::<CollisionWorld>().add_triangles(&bar, 0);
+        w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * 4.0;
+        frame(&mut w, &[]);
+        let p = w.resource::<Player>();
+        assert!(p.seat.is_none() && p.knocked && p.vel.z < -3.5 && p.pos.distance(seat.eye - Vec3::Y * EYE) < 0.4, "{} {}", p.pos, p.vel);
+        // (Its seat let go of at the next frame's start, as ever.)
+        frame(&mut w, &[]);
+        assert!(w.resource::<Driving>().vehicle.is_none() && w.get::<Ride>(e).unwrap().player.is_none());
+        // A walker riding it, likewise.
+        let (mut w, e) = by_a(Kind::Skateboard, 6.0, 6.0, Vec::new());
+        let who = walker_by(&mut w, (0.8, 0.0), e, true);
+        frame(&mut w, &[]);
+        while w.get::<Ride>(e).unwrap().crew.iter().any(|c| c.boarding.is_some()) {
+            frame(&mut w, &[]);
+        }
+        assert!(brain(&mut w, who).vehicle == Some(e));
+        w.resource_mut::<CollisionWorld>().add_triangles(&bar, 0);
+        frame(&mut w, &[]);
+        let b = brain(&mut w, who);
+        assert!(b.vehicle.is_none() && b.body.seat.is_none() && b.knocked, "{:?}", b.vehicle);
+        assert!(w.get::<Ride>(e).unwrap().crew.is_empty());
     }
 }

@@ -393,6 +393,10 @@ pub struct Seat {
     /// stooped (0 to 1), getting in under the roof.
     pub turned: f32,
     pub stoop: f32,
+    /// How far round the head's turned on the neck from the way the body
+    /// faces, sat (left positive): stood sideways on a skateboard, back
+    /// round to look ahead along it.
+    pub look: f32,
     /// The view's held in its frame in third person too (from over it, in
     /// its frame), turning as it does: on a wall, the wall's the floor.
     pub framed: bool,

@@ -182,6 +182,7 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, 
                     let kneeling = if d.kneeling { "  · letting itself down" } else { "" };
                     (format!("{speed}  {:>4.1} m up{kneeling}", d.height), help.to_string())
                 }
+                vehicles::Kind::Skateboard => (speed, format!("W push · S brake · {steer} · Space kickflip · Shift push harder · E get off")),
                 vehicles::Kind::Helicopter => {
                     let rotor = if d.rotor < 0.6 { "  · rotor spinning up" } else { "" };
                     let turn = if by_camera { "mouse turn" } else { "A/D turn" };

@@ -88,8 +88,8 @@
 //!   world of planetoids, creatures and vehicles go so far on over the
 //!   ground as it curves, upright there; the rest are put as on level
 //!   ground: use `drop=`); vehicles
-//!   (motorcycle, sedan, jeep, helicopter, arthropod, by any start of the
-//!   name) stand
+//!   (motorcycle, sedan, jeep, helicopter, arthropod, skateboard, by any
+//!   start of the name) stand
 //!   side on facing right (the side away from the driver's seat towards the
 //!   player), facing left with the extra `left` (the driver's door towards
 //!   them) or away with `ahead` (they're got into by their sides only: E
