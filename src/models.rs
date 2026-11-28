@@ -90,7 +90,8 @@ pub struct AvatarSet;
 pub struct AvatarHand(pub Option<Vec3>);
 
 /// Cameras besides the main one looking on (a scripted run's: see
-/// [`crate::debug`]). With any, the player's body is posed and shown for
+/// [`crate::debug`]; and, with `warps`, those looking through warps: see
+/// [`crate::warp_view`]). With any, the player's body is posed and shown for
 /// them even when the main view is first person: its parts are on
 /// [`BODY_LAYER`], which the main camera takes in only while the body's to
 /// be seen from it (`main_sees`, kept as the body's posed).
@@ -98,6 +99,7 @@ pub struct AvatarHand(pub Option<Vec3>);
 pub struct Onlookers {
     pub any: bool,
     pub main_sees: bool,
+    pub warps: bool,
 }
 
 /// The render layers of the player's body and of what's hung in front of
@@ -2561,7 +2563,7 @@ pub(crate) fn animate_creatures(
     looks: Query<(&GlobalTransform, &Mesh3d, Option<&Aabb>), With<Part>>,
     bodies: Query<(&Transform, &GlobalTransform), (With<Creature>, Without<RigRoot>, Without<Part>)>,
     mut gibs: ResMut<Gibs>,
-    (mut props, mut ragdolls, settings): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, Res<PlayerSettings>),
+    (mut props, mut ragdolls, settings, eyes): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, Res<PlayerSettings>, Option<Res<crate::warp_view::Eyes>>),
 ) {
     let Some(assets) = assets else { return };
     // Where a part's drawn, posed as it is.
@@ -2774,8 +2776,9 @@ pub(crate) fn animate_creatures(
         }
         let b = &c.brain;
         // Out of sight, or far off between its thoughts: left as it is,
-        // the time kept for when it's next posed.
-        let seen = frustum.as_ref().is_none_or(|f| in_view(f, b));
+        // the time kept for when it's next posed. (Seen through a warp is
+        // in sight.)
+        let seen = frustum.as_ref().is_none_or(|f| in_view(f, b)) || eyes.as_ref().is_some_and(|e| e.0.iter().any(|e| in_view(&e.frustum, b)));
         rig.idle += dt;
         if !needs_pose(b, (c.far, c.thought), rig, seen) {
             // (Out of sight, a hit's not flinched from.)
@@ -5304,7 +5307,7 @@ fn animate_avatar(
     // (Posed and shown for onlookers too, the main camera seeing it or
     // not.)
     let drawn = game.models || player.seat.is_some();
-    let seen = (player.body_seen() || onlookers.any) && drawn;
+    let seen = (player.body_seen() || onlookers.any || onlookers.warps) && drawn;
     if onlookers.main_sees != (player.body_seen() && drawn) {
         onlookers.main_sees = player.body_seen() && drawn;
     }

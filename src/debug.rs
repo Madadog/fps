@@ -162,7 +162,12 @@
 //!   warpfalls (0|1: framed ones fall); those four are the spawn menu's
 //!   warp tool's options too (spawn=warp, press=Right@N for each end,
 //!   turn= between; a click on a warp picks its pair), with warpflat (0|1:
-//!   an end aimed at a floor or a ceiling laid flat on it, not stood on it)
+//!   an end aimed at a floor or a ceiling laid flat on it, not stood on it);
+//!   the pictures on them (see `crate::warp_view`): warpviews (how many ends
+//!   may show a live picture at once, nearest and biggest first; 4 by
+//!   default, 0: none, each its flat look), warpdetail (0.25 to 1: how big
+//!   each picture is for the main view's size; 0.5 by default). The
+//!   onlookers (`cam.`) see the ends flat, not the main camera's pictures
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open,
 //!   aside = open beside the world, as after a click on it: the mouse aims),
 //!   tab (a page of the menu by the start of its name: world, player,
@@ -268,7 +273,10 @@
 //!   chain's out, taut or winding, the ball's place and how far it is)
 //!   menus physics slowest warps (each warp's end, by entity: its middle,
 //!   which way its front faces, open or closed, its body fixed or free;
-//!   and how many ends the collision world has); a picture's files always; else
+//!   and how many ends the collision world has) wall (real seconds since
+//!   the first line: what the frames between two lines took, the frame
+//!   times being fixed; and the processor time the game's taken, all its
+//!   threads, where the system says: Linux); a picture's files always; else
 //!   all; edits is what's been changed of the world: pieces up, squares of
 //!   it drawn on their own, plots of the simulation's world waiting to be
 //!   made again, strokes kept to take back; and how many plots that world
@@ -304,7 +312,7 @@ use bevy::input::gestures::{DoubleTapGesture, PanGesture, PinchGesture, Rotation
 use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchInput;
-use bevy::light::{NotShadowCaster, ShadowFilteringMethod};
+use bevy::light::ShadowFilteringMethod;
 use bevy::prelude::*;
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
@@ -326,7 +334,7 @@ use crate::physics::{PhysicsSettings, Stuff};
 use crate::pickups::Loot;
 use crate::spawn::{SpawnPage, SpawnSettings, Spawnable};
 use crate::vehicles::{self, Driving, Vehicle, VehicleAssets};
-use crate::models::{Avatar, BODY_LAYER, FIRST_LAYER, Onlookers};
+use crate::models::{BODY_LAYER, FIRST_LAYER, Onlookers};
 use crate::{Category, CurrentWorld, GameState, MainCamera, MazeSettings, MenuTab, PlayerSettings};
 
 pub struct DebugPlugin;
@@ -722,12 +730,13 @@ impl Plugin for DebugPlugin {
             // first: see `stage`.)
             .insert_resource(bevy_egui::EguiGlobalSettings { auto_create_primary_context: false, ..default() })
             .add_systems(Startup, apply_preset)
+            .add_systems(Startup, warp_views)
             .add_systems(PostStartup, stage)
             // Nothing from the desk gets in; the script's keys go down as
             // real ones would, before anything looks at them.
             .add_systems(PreUpdate, (deaf.before(InputSystems), hold_keys.after(InputSystems)))
             .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot)))
-            .add_systems(PostUpdate, (layers, onlook).chain().before(TransformSystems::Propagate));
+            .add_systems(PostUpdate, onlook.after(crate::warp_view::layers).before(TransformSystems::Propagate));
     }
 }
 
@@ -773,7 +782,8 @@ fn stage(
             RenderTarget::Image(image.clone().into()),
             projection,
             DistanceFog::default(),
-            RenderLayers::from_layers(&[0, BODY_LAYER]),
+            // (The warps' ends as flat, and the sky round the main eye.)
+            RenderLayers::from_layers(&[0, BODY_LAYER, crate::warp_view::AWAY_LAYER, crate::warp_view::SKY_LAYER]),
             Transform::default(),
             Onlooker { name, from, to, image },
         ));
@@ -906,53 +916,6 @@ fn face(mut shot: ResMut<Shot>, mut player: ResMut<Player>, things: Things) {
     }
 }
 
-/// While there are onlookers: the player's body on its own layer (seen by
-/// them, and by the main camera only when it's to be seen from it), what's
-/// hung in front of the main camera's eye on another (seen by it alone).
-/// The lights on the body's layer too, so it casts its shadow as it would
-/// with no onlookers: when the main view sees it (third person), not when
-/// it doesn't (in first person there's no body to cast one).
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn layers(
-    mut commands: Commands,
-    onlookers: Res<Onlookers>,
-    fresh: Query<Entity, (Added<Mesh3d>, Without<RenderLayers>)>,
-    parents: Query<&ChildOf>,
-    bodies: Query<(), With<Avatar>>,
-    mut main: Query<&mut RenderLayers, (With<MainCamera>, Without<Mesh3d>)>,
-    lights: Query<Entity, (Or<(With<DirectionalLight>, With<PointLight>, With<SpotLight>)>, Without<RenderLayers>)>,
-    parts: Query<(Entity, &RenderLayers, Has<NotShadowCaster>), With<Mesh3d>>,
-) {
-    if !onlookers.any {
-        return;
-    }
-    for e in &lights {
-        commands.entity(e).insert(RenderLayers::from_layers(&[0, BODY_LAYER]));
-    }
-    let body = RenderLayers::layer(BODY_LAYER);
-    for (e, l, shadowless) in &parts {
-        if *l == body && shadowless == onlookers.main_sees {
-            if onlookers.main_sees {
-                commands.entity(e).remove::<NotShadowCaster>();
-            } else {
-                commands.entity(e).insert(NotShadowCaster);
-            }
-        }
-    }
-    for e in &fresh {
-        let mut up = parents.iter_ancestors(e);
-        if let Some(top) = up.find(|a| bodies.contains(*a) || main.contains(*a)) {
-            commands.entity(e).insert(RenderLayers::layer(if bodies.contains(top) { BODY_LAYER } else { FIRST_LAYER }));
-        }
-    }
-    let wanted = if onlookers.main_sees { RenderLayers::from_layers(&[0, FIRST_LAYER, BODY_LAYER]) } else { RenderLayers::from_layers(&[0, FIRST_LAYER]) };
-    for mut l in &mut main {
-        if *l != wanted {
-            *l = wanted.clone();
-        }
-    }
-}
-
 /// The onlooking cameras put where they're asked to be, looking at what
 /// they're asked to (as they were, if a name finds nothing), seeing the
 /// fog and shadows as the main view does.
@@ -976,6 +939,34 @@ fn onlook(
         if let Some(filter) = filter {
             commands.entity(e).insert(*filter);
         }
+    }
+}
+
+/// Real seconds since this was first asked (the `wall` log field).
+fn wall() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
+/// Processor seconds the game's taken so far, all its threads (on Linux;
+/// elsewhere none).
+fn cpu() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // (After the name in brackets: the state, then on; user and system
+    // time are the 12th and 13th of those, in hundredths of a second.)
+    let fields: Vec<&str> = stat.rsplit_once(')').map_or("", |r| r.1).split_whitespace().collect();
+    let tick = |k: usize| fields.get(k).and_then(|f| f.parse::<f64>().ok()).unwrap_or(0.0);
+    (tick(11) + tick(12)) / 100.0
+}
+
+/// The pictures on the warps as the preset has them (`warpviews`,
+/// `warpdetail`).
+fn warp_views(shot: Res<Shot>, mut views: ResMut<crate::warp_view::ViewSettings>) {
+    if let Some(n) = shot.num("warpviews") {
+        views.views = n.max(0.0) as usize;
+    }
+    if let Some(d) = shot.num("warpdetail") {
+        views.detail = d;
     }
 }
 
@@ -2108,6 +2099,7 @@ fn shoot(
             ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}; the field's pull, last frame {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands, props.physics.pulling)),
             ("slowest", format!("slowest {:.2}", readout.slowest)),
             ("warps", warps_line(&warp_ends, &props, &world)),
+            ("wall", format!("wall {:.3} s cpu {:.2} s", wall(), cpu())),
         ];
         if pictured {
             let files: Vec<&str> = std::iter::once(path.as_str()).chain(theirs.iter().map(|t| t.0.as_str())).collect();

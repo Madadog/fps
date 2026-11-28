@@ -45,7 +45,7 @@ pub fn ui(
     diagnostics: Res<DiagnosticsStore>,
     underwater: Res<Underwater>,
     (driving, hands, possession): (Res<Driving>, Res<Hands>, Res<Possession>),
-    (mut exit, mut preview): (MessageWriter<AppExit>, ResMut<MapPreview>),
+    (mut exit, mut preview, mut views): (MessageWriter<AppExit>, ResMut<MapPreview>, ResMut<crate::warp_view::ViewSettings>),
     (mut physics, mut readout, thumbs, mut pictures): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>, Res<Thumbs>, Local<Pictures>),
 ) -> Result {
     pictures.update(&thumbs, &mut contexts);
@@ -89,7 +89,7 @@ pub fn ui(
     if game.menu_open {
         let third_person = &mut player.third_person;
         let (physics, readout) = (&mut *physics, &mut *readout);
-        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person, physics, readout };
+        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person, physics, readout, views: &mut views };
         if menu(ctx, s, &mut game, current.as_deref(), &mut preview) {
             exit.write(AppExit::Success);
         }
@@ -130,6 +130,7 @@ struct Settings<'a> {
     third_person: &'a mut bool,
     physics: &'a mut PhysicsSettings,
     readout: &'a mut PhysicsReadout,
+    views: &'a mut crate::warp_view::ViewSettings,
 }
 
 /// Red flash when hurt, and word of dying.
@@ -1192,7 +1193,7 @@ fn controls_page(ui: &mut egui::Ui) {
 
 /// The menu. True if "Quit" was clicked.
 fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: Option<&CurrentWorld>, preview: &mut MapPreview) -> bool {
-    let Settings { maze: s, player: p, enemies: e, third_person, physics, readout } = settings;
+    let Settings { maze: s, player: p, enemies: e, third_person, physics, readout, views } = settings;
     // As big as fits: pages down the side, the page beside them (scrolling
     // if it's long), the buttons always at the foot.
     // (Sized afresh every frame: egui would keep the size it first had,
@@ -1246,7 +1247,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                             MenuTab::Physics => physics_page(ui, physics, readout, s, game),
                             MenuTab::Camera => camera_page(ui, p, third_person),
                             MenuTab::Sky => sky_page(ui, p, current),
-                            MenuTab::Effects => effects_page(ui, p, &mut game.models),
+                            MenuTab::Effects => effects_page(ui, p, &mut game.models, views),
                             MenuTab::Controls => controls_page(ui),
                         }
                     });
@@ -2442,8 +2443,9 @@ fn sky_settings(ui: &mut egui::Ui, s: &mut SkySettings) {
     );
 }
 
-/// Models or pictures; what's torn apart and what breaks.
-fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool) {
+/// Models or pictures; what's torn apart and what breaks; the warps'
+/// pictures.
+fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool, views: &mut crate::warp_view::ViewSettings) {
     ui.horizontal(|ui| {
         switch(ui, models);
         ui.label("3D models for the creatures and the weapons (M); off, pictures");
@@ -2472,6 +2474,22 @@ fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool) {
             });
         });
     });
+    ui.add_space(4.0);
+    warp_pictures(ui, views);
+}
+
+/// The pictures through the warps: how many at once, how sharp.
+fn warp_pictures(ui: &mut egui::Ui, views: &mut crate::warp_view::ViewSettings) {
+    egui::Grid::new("warp_pictures").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        row(ui, "Through warps", |ui| {
+            ui.add(egui::Slider::new(&mut views.views, 0..=crate::warp_view::MOST).text("live pictures at once (0: none)"));
+        });
+        row(ui, "Their detail", |ui| {
+            let (least, most) = crate::warp_view::ViewSettings::DETAIL;
+            ui.add(egui::Slider::new(&mut views.detail, least..=most).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of the view's size"));
+        });
+    });
+    note(ui, "Each end in sight shows what's beyond its twin, nearest and biggest first; each picture is the world drawn again, so more, or sharper, is slower. The rest show their pair's colour.");
 }
 
 fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, all: &[T], name: fn(T) -> &'static str) {
@@ -3563,7 +3581,8 @@ mod tests {
                 for _ in 0..3 {
                     pass(&ctx, Vec::new(), &mut |ctx| {
                         let (physics, readout) = (&mut physics, &mut readout);
-                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, third_person: &mut third, physics, readout };
+                        let mut views = crate::warp_view::ViewSettings::default();
+                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, third_person: &mut third, physics, readout, views: &mut views };
                         menu(ctx, s, &mut game, Some(&current), &mut preview);
                     });
                 }

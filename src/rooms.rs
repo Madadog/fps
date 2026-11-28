@@ -133,13 +133,16 @@ pub fn stand(world: &mut procedural::World, collision: &mut CollisionWorld, comm
     standing
 }
 
-/// Each building shown in full while the camera's near it, and as its
-/// outside alone from further off.
-pub fn detail(camera: Query<&GlobalTransform, With<MainCamera>>, standing: Option<ResMut<Standing>>, reach: Option<Res<Near>>, mut shown: Query<&mut Visibility, With<Part>>) {
+/// Each building shown in full while the camera's near it (or one of those
+/// looking through warps: [`crate::warp_view::Eyes`]), and as its outside
+/// alone from further off.
+pub fn detail(camera: Query<&GlobalTransform, With<MainCamera>>, standing: Option<ResMut<Standing>>, reach: Option<Res<Near>>, mut shown: Query<&mut Visibility, With<Part>>, eyes: Option<Res<crate::warp_view::Eyes>>) {
     let (Some(mut standing), Ok(eye)) = (standing, camera.single().map(|t| t.translation())) else { return };
     let reach = reach.map_or(NEAR, |r| r.0);
+    let others = eyes.as_deref().map_or(&[][..], |e| &e.0[..]);
     for stood in standing.bypass_change_detection().0.iter_mut() {
-        let off = (eye - eye.clamp(stood.bounds.0, stood.bounds.1)).length();
+        let off = |eye: Vec3| (eye - eye.clamp(stood.bounds.0, stood.bounds.1)).length();
+        let off = others.iter().fold(off(eye), |o, e| o.min(off(e.at)));
         let near = reach > 0.0 && off < if stood.near { reach + SLACK } else { reach };
         if near == stood.near {
             continue;

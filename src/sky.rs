@@ -217,7 +217,7 @@ impl Default for Sky {
 
 /// Something in the sky, drawn far off round the camera.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-enum Body {
+pub(crate) enum Body {
     Sun,
     Glow,
     Moon,
