@@ -139,6 +139,7 @@ pub fn picture(kind: Spawnable, side: Side) -> Picture {
             Fit::Window => "window",
             Fit::Remove => "knock_out",
         }),
+        Spawnable::Warp => Picture::Icon("warp"),
     }
 }
 

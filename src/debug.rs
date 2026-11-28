@@ -156,7 +156,10 @@
 //!   e.g. warp=0,1.1,-5/south>6,1.1,-9/west;0,0.01,-3/up>a1+-0.5,1.2,0/east
 //!   cam.side=w1a^0,0.5,5>w1a), warpsize (W,L: how wide and long, m;
 //!   1.4,2.2 by default), warpway (one|two), warpframe (0|1: framed),
-//!   warpfalls (0|1: framed ones fall)
+//!   warpfalls (0|1: framed ones fall); those four are the spawn menu's
+//!   warp tool's options too (spawn=warp, press=Right@N for each end,
+//!   turn= between; a click on a warp picks its pair), with warpflat (0|1:
+//!   an end aimed at a floor or a ceiling laid flat on it, not stood on it)
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open,
 //!   aside = open beside the world, as after a click on it: the mouse aims),
 //!   tab (a page of the menu by the start of its name: world, player,
@@ -1135,6 +1138,20 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("drag") {
         spawn.drag = n != 0.0;
+    }
+    // The warp tool's options: as `warp=`'s pairs are made.
+    if let Some((w, l)) = shot.get("warpsize").and_then(|s| s.split_once(','))
+        && let (Ok(w), Ok(l)) = (w.parse(), l.parse())
+    {
+        spawn.pair.size = Vec2::new(w, l);
+    }
+    if let Some(v) = shot.get("warpway") {
+        spawn.pair.two_way = v != "one";
+    }
+    for (key, value) in [("warpframe", &mut spawn.pair.frame), ("warpfalls", &mut spawn.pair.falls), ("warpflat", &mut spawn.lay_flat)] {
+        if let Some(n) = shot.num(key) {
+            *value = n != 0.0;
+        }
     }
     // (The page of what's picked, unless one's asked for.)
     spawn.page = shot.get("page").and_then(SpawnPage::named).unwrap_or(SpawnPage::of(spawn.chosen));

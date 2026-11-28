@@ -272,6 +272,14 @@ fn aimed(tool: Fit, world: &mut CollisionWorld, standing: &Standing, buildings: 
     let (eye, dir) = sight;
     // (Let go where it went down: a click, not a drag to nowhere.)
     let to = to.filter(|(from, way)| from.distance(eye) > 0.02 || way.angle_between(dir) > 0.004);
+    // (Nothing's done through a warp: a plain ray stops at one, and what's
+    // dragged to with the sight through one isn't where it's seen.)
+    if let Some(now) = to
+        && !world.warps.is_empty()
+        && !crate::spawn::aim_through(world, now).map.is_same()
+    {
+        return Err("Can't drag through a warp");
+    }
     let Some((t, normal, tri)) = world.raycast_static_tri(eye, eye + dir * REACH) else { return Err("Nothing there") };
     let (point, normal) = (eye + dir * (REACH * t), if normal.dot(dir) > 0.0 { -normal } else { normal });
     let level = |v: Vec3| Vec2::new(v.x, v.z).normalize_or(Vec2::Y);

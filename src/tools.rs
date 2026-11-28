@@ -17,7 +17,9 @@
 //! Blink: holding right click shows where it would go (on what the
 //! crosshair's on, if there's room to stand there, within its reach);
 //! letting go puts the body there in a flash, standing as the world has up
-//! there (on the side of a planetoid aimed at, on that side).
+//! there (on the side of a planetoid aimed at, on that side). Aimed through
+//! a warp, it goes where that is, on the far side, turned as going through
+//! would turn it.
 //!
 //! In first person the left hand works them: the hook in it, thrown
 //! forward as it flies out and cranking the rope in after; a glow in it
@@ -33,6 +35,7 @@ use crate::gravity;
 use crate::models::{Shape, srgb};
 use crate::player::{EYE, GROUND_Y, HALF, MoveMode, Player, PlayerSet, RADIUS, Rope};
 use crate::possess::Possession;
+use crate::procedural::warp::Map;
 use crate::props::Props;
 use crate::sfx::{Sfx, Sound};
 use crate::spawn::{SpawnSettings, Spawnable};
@@ -91,8 +94,9 @@ pub struct Tools {
     line: Line,
     /// The button's been let go since the menu shut (or the tool was picked).
     armed: bool,
-    /// Blink: where it would go now (held), and when it can again.
-    blink: Option<Option<Vec3>>,
+    /// Blink: where it would go now (held), and from the eye's space to
+    /// there (seen through warps); and when it can again.
+    blink: Option<Option<(Vec3, Map)>>,
     rest: f32,
     /// The rope and the hook, as drawn.
     rope: Option<Entity>,
@@ -136,7 +140,7 @@ impl Tools {
             Line::In { at, .. } => Some((at, true)),
         };
         let arrived = self.blinked.map_or(0.0, |(.., since)| (1.0 - since / BLINK_REST).clamp(0.0, 1.0));
-        ToolsShown { hook, aiming: self.blink, arrived }
+        ToolsShown { hook, aiming: self.blink.map(|to| to.map(|(at, _)| at)), arrived }
     }
 
     /// Where the hook is, if it's out.
@@ -504,17 +508,30 @@ fn grapple(
 /// Where a blink would put the body (its middle), aiming from `eye` along
 /// `dir` no further than `reach`: standing on a floor that's aimed at, off
 /// a wall, under a ceiling (each as the world has up there); a step nearer
-/// each time there's no room. None if there's nowhere.
-fn landing(world: &mut CollisionWorld, current: Option<&CurrentWorld>, (eye, dir): (Vec3, Vec3), reach: f32, half: f32) -> Option<Vec3> {
-    let hit = world.ray(eye, eye + dir * reach);
-    let (point, normal) = match hit {
-        Some(h) => (eye + dir * (reach * h.t), if h.normal.dot(dir) > 0.0 { -h.normal } else { h.normal }),
-        None => (eye + dir * reach, -dir),
-    };
+/// each time there's no room. None if there's nowhere. Seen through warps,
+/// where it really is, on the far side (never stepped back through the
+/// warp), and from the eye's space to there.
+fn landing(world: &mut CollisionWorld, current: Option<&CurrentWorld>, sight: (Vec3, Vec3), reach: f32, half: f32) -> Option<(Vec3, Map)> {
+    let mut aimed = None;
+    for s in crate::spawn::stretches(world, sight, reach) {
+        let hit = world.ray(s.from, s.to);
+        aimed = Some(match hit {
+            Some(h) => (s.from + s.way * (s.long * h.t), if h.normal.dot(s.way) > 0.0 { -h.normal } else { h.normal }, s),
+            None => (s.to, -s.way, s),
+        });
+        if hit.is_some() {
+            break;
+        }
+    }
+    let (point, normal, s) = aimed?;
+    let (eye, dir) = (s.from, s.way);
     let up = world.pull.up(point);
     let tall = half + RADIUS + 0.05;
     let mut scratch = Vec::new();
     for k in 0..8 {
+        if !s.map.is_same() && 0.5 * k as f32 >= point.distance(eye) {
+            break;
+        }
         let back = point - dir * (0.5 * k as f32);
         let mut at = if normal.dot(up) > GROUND_Y {
             back + up * tall
@@ -526,9 +543,10 @@ fn landing(world: &mut CollisionWorld, current: Option<&CurrentWorld>, (eye, dir
         let was = at;
         depenetrate_along(world, &mut scratch, &mut at, up, half, RADIUS, &mut Vec::new());
         let room = at.distance(was) < 0.5 && current.is_none_or(|c| c.is_open_space(at, world));
-        // (Still in sight: not pushed out through a thin wall.)
-        if room && world.clear(eye, at) {
-            return Some(at);
+        // (Still in sight: not pushed out through a thin wall, nor through a
+        // warp's end.)
+        if room && world.warps.stop(eye, at).is_none() && world.clear(eye, at) {
+            return Some((at, s.map));
         }
     }
     None
@@ -564,24 +582,48 @@ fn blink(
         return;
     }
     // Let go: there, if there was somewhere.
-    let Some(Some(to)) = tools.blink.take() else { return };
+    let Some(Some((to, map))) = tools.blink.take() else { return };
     if tools.rest > 0.0 {
         return;
     }
     (tools.rest, tools.flash) = (BLINK_REST, 1.0);
     let from = player.pos;
-    tools.blinked = Some((from, to, 0.0));
+    // (Through a warp, the streak seen comes out of its far end: from where
+    // the body would have been on that side.)
+    tools.blinked = Some((if map.is_same() { from } else { map.point(from) }, to, 0.0));
     let up = world.pull.up(to);
     effects.burst(Burst::Zap, from, player.up());
     effects.burst(Burst::Zap, to, up);
     sfx.at(Sound::Blink, from);
     sfx.play(Sound::Blink);
     // (Standing as the world has up there: carried round to it, so the
-    // view faces as nearly as it can the way it did.)
+    // view faces as nearly as it can the way it did; through a warp, as
+    // going through turns it first.)
     let p = &mut *player;
+    if !map.is_same() {
+        turned_through(p, map, world.pull.level());
+    }
     p.frame.snap(up);
     (p.pos, p.vel, p.grounded, p.ground_body, p.coast, p.dash, p.rope) = (to, Vec3::ZERO, false, None, false, 0.0, None);
     p.trail.push(to - up * (HALF + RADIUS - 0.08));
+}
+
+/// The body's frame, and so the way it looks, turned as going through a
+/// warp turns them (`map`). In a level world, where a body's frame is the
+/// world's, the view's turned instead: its heading and how far it looks up
+/// or down, as the way it looks comes out (its heading kept, if that's
+/// straight up or down).
+fn turned_through(p: &mut Player, map: Map, level: bool) {
+    if !level {
+        p.frame = map.frame(p.frame);
+        return;
+    }
+    let look = map.dir(p.frame.look(p.yaw, p.pitch) * Vec3::NEG_Z);
+    let ahead = map.dir(p.frame.facing(p.yaw));
+    let flat = if Vec2::new(look.x, look.z).length() > 1e-3 { look } else { ahead };
+    let yaw = (-flat.x).atan2(-flat.z);
+    p.heading += yaw - p.yaw;
+    (p.yaw, p.pitch) = (yaw, look.y.clamp(-1.0, 1.0).asin().clamp(-1.55, 1.55));
 }
 
 /// The rope from the hand to the hook, and the hook, while it's out.
@@ -632,7 +674,7 @@ fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Pl
             gizmos.line(from + off, to + off, Color::srgba(0.6, 0.92, 1.0, fade * if k == 0.0 { 0.95 } else { 0.5 }));
         }
     }
-    let Some(to) = tools.blink else { return };
+    let Some(to) = tools.blink.map(|to| to.map(|(at, _)| at)) else { return };
     let color = Color::srgba(0.55, 0.9, 1.0, 0.8);
     match to {
         Some(at) => {
@@ -674,14 +716,46 @@ mod tests {
         let eye = Vec3::new(0.0, 1.45, 0.0);
         // At the floor ahead: standing on it there.
         let down = (Vec3::new(5.0, 0.0, 0.0) - eye).normalize();
-        let at = landing(&mut w, None, (eye, down), 25.0, HALF).expect("room on the floor");
+        let at = landing(&mut w, None, (eye, down), 25.0, HALF).expect("room on the floor").0;
         assert!((at.x - 5.0).abs() < 0.6 && (at.y - (HALF + RADIUS)).abs() < 0.1, "{at}");
         // At the wall: just off it, on this side.
-        let at = landing(&mut w, None, (eye, Vec3::X), 25.0, HALF).expect("room by the wall");
+        let at = landing(&mut w, None, (eye, Vec3::X), 25.0, HALF).expect("room by the wall").0;
         assert!(at.x < 8.0 - RADIUS + 0.01 && at.x > 7.0, "{at}");
         // Out of reach of anything: as far as it goes, in mid-air.
-        let at = landing(&mut w, None, (eye, Vec3::new(-1.0, 0.3, 0.0).normalize()), 10.0, HALF).expect("room in the air");
+        let at = landing(&mut w, None, (eye, Vec3::new(-1.0, 0.3, 0.0).normalize()), 10.0, HALF).expect("room in the air").0;
         assert!((at.distance(eye) - 10.0).abs() < 0.6, "{at}");
+    }
+
+    #[test]
+    fn a_blink_seen_through_a_warp_lands_on_the_far_side_turned_as_going_through_would_turn_it() {
+        use crate::procedural::pull::Frame;
+        use crate::procedural::warp::{Gate, Warps, facing};
+        // A doorway 4 m ahead, facing the eye; its other end 20 m west,
+        // facing east. Aimed through it at the floor: there, out of the far
+        // end, standing on the floor east of it.
+        let mut w = yard();
+        let door = |at: Vec3, front: Vec3| Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), Vec2::new(0.7, 1.1));
+        w.warps = Warps::with_pairs(&[(door(Vec3::new(0.0, 1.2, -4.0), Vec3::Z), door(Vec3::new(-20.0, 1.2, 0.0), Vec3::X))]);
+        let eye = Vec3::new(0.0, 1.45, 0.0);
+        let down = Vec3::new(0.0, -0.2, -1.0).normalize();
+        let (at, map) = landing(&mut w, None, (eye, down), 25.0, HALF).expect("room over there");
+        assert!((at.x - (-20.0 + 0.65 / 0.2)).abs() < 0.6 && at.z.abs() < 0.01 && (at.y - (HALF + RADIUS)).abs() < 0.1, "{at}");
+        assert!(map.dir(Vec3::NEG_Z).distance(Vec3::X) < 1e-4);
+        // Not through it: as before.
+        let beside = (Vec3::new(3.0, 0.0, -5.0) - eye).normalize();
+        assert!(landing(&mut w, None, (eye, beside), 25.0, HALF).is_some_and(|(at, map)| map.is_same() && (at.x - 3.0).abs() < 0.6));
+        // Gone through, looking a little down: looking east now, as far
+        // down; the body's frame still the world's.
+        let mut p = Player::default();
+        p.place(eye, Vec3::NEG_Z);
+        p.pitch = -0.2;
+        turned_through(&mut p, map, true);
+        assert!(p.frame.level() && p.frame.facing(p.yaw).distance(Vec3::X) < 1e-4 && (p.pitch + 0.2).abs() < 1e-4, "{} {}", p.yaw, p.pitch);
+        // Off the level, the frame's turned, the view with it.
+        let mut q = Player::default();
+        q.pitch = -0.2;
+        turned_through(&mut q, map, false);
+        assert!((q.frame.look(q.yaw, q.pitch) * Vec3::NEG_Z).distance(map.dir(Frame::LEVEL.look(0.0, -0.2) * Vec3::NEG_Z)) < 1e-4);
     }
 
     #[test]
@@ -692,7 +766,7 @@ mod tests {
         let mut w = crate::effects::ball_world(10.0, None);
         let tall = HALF + RADIUS + 0.05;
         for out in [Vec3::Z, Vec3::new(0.02, -1.0, 0.0).normalize(), Vec3::new(1.0, -1.0, 0.0).normalize()] {
-            let at = landing(&mut w, None, (out * 16.0, -out), 25.0, HALF).expect("room on it");
+            let at = landing(&mut w, None, (out * 16.0, -out), 25.0, HALF).expect("room on it").0;
             // (Right over where it was aimed, stood clear of it: not put
             // beside it as by a wall and pushed out.)
             let aimed = out * 16.0 - out * (25.0 * w.ray(out * 16.0, -out * 9.0).unwrap().t);

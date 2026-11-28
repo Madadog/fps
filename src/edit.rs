@@ -300,9 +300,13 @@ struct Draw<'a, 'w, 's, 'qw, 'qs> {
 /// crosshair was on then, square to the view then, to where the sight
 /// now meets the level through there: as wide as it's been dragged across
 /// and, if it has a length, as long as it's been dragged away. (A wall, a
-/// fence or an arch: from there to there, whichever way that is.)
+/// fence or an arch: from there to there, whichever way that is.) Seen
+/// through warps, it goes where it's seen, on the far side, square to the
+/// view there; dragged, only as far as the sight goes on through the same
+/// warps (dragged out through others, or out of them: it can't be).
 pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world: &mut CollisionWorld, player: &Player) -> Result<Plan, &'static str> {
-    let (point, normal) = crate::spawn::aim_along(world, from.unwrap_or(player.sight()));
+    let aimed = crate::spawn::aim_through(world, from.unwrap_or(player.sight()));
+    let (point, normal, map) = (aimed.point, aimed.normal, aimed.map);
     // (Upright where it's put: off the level, along the field's up there,
     // and square to the view about that; on the grid of a frame standing
     // there.)
@@ -310,21 +314,33 @@ pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world
     let level = frame.level();
     let up = if level { Vec3::Y } else { frame.up() };
     let flat = |v: Vec3| if level { v } else { frame.local(v) };
-    // How far it's been dragged, over the level through there.
+    // How far it's been dragged, over the level through there (the sight
+    // as it goes on beyond the warps the point's seen through).
     let drawn = from.and_then(|_| {
         let (eye, dir) = player.sight();
+        let (eye, dir) = if map.is_same() { (eye, dir) } else { (map.point(eye), map.dir(dir)) };
         let reach = if level { (point.y - eye.y) / dir.y } else { frame.rise(point - eye) / frame.rise(dir) };
-        (reach.is_finite() && reach > 0.0 && reach < 4.0 * crate::spawn::REACH).then(|| eye + dir * reach - point)
+        (reach.is_finite() && reach > 0.0 && reach < 4.0 * crate::spawn::REACH).then(|| (reach, eye + dir * reach - point))
     });
+    if let Some((reach, _)) = drawn
+        && !world.warps.is_empty()
+    {
+        let (eye, dir) = player.sight();
+        if world.warps.legs(eye, eye + dir * reach).last().map != map {
+            return Err("Can't drag through a warp");
+        }
+    }
+    let drawn = drawn.map(|(_, off)| off);
     // (A wall, a fence or an arch runs from where it began to where it's
     // dragged to, whichever way that is.)
     let run = drawn.map(flat).filter(|off| matches!(kind, Addition::Wall | Addition::Fence | Addition::Arch) && off.xz().length() >= DRAGGED);
+    let facing = if map.is_same() { player.frame.facing(player.yaw) } else { map.dir(player.frame.facing(player.yaw)) };
     let turned = match (run, from) {
         (Some(off), _) => (-off.z).atan2(off.x),
-        (None, Some((_, dir))) if level => (-dir.x).atan2(-dir.z),
-        (None, Some((_, dir))) => frame.yaw(dir),
-        (None, None) if level && player.frame.level() => player.yaw,
-        (None, None) => frame.yaw(player.frame.facing(player.yaw)),
+        (None, Some(_)) if level => (-aimed.way.x).atan2(-aimed.way.z),
+        (None, Some(_)) => frame.yaw(aimed.way),
+        (None, None) if level && player.frame.level() && map.is_same() => player.yaw,
+        (None, None) => frame.yaw(facing),
     };
     let yaw = if s.snap { (turned / TURN).round() * TURN } else { turned };
     let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
@@ -392,10 +408,20 @@ pub(crate) fn put_up(edits: &mut Edits, plan: Plan, world: &mut CollisionWorld, 
 }
 
 /// Where the crosshair is on the world itself (not on what moves about in
-/// it): the point, and which of its triangles.
+/// it): the point, and which of its triangles. (Seen through warps, where
+/// it really is.)
 fn pointed(world: &mut CollisionWorld, player: &Player) -> Option<(Vec3, u32)> {
-    let (eye, dir) = player.sight();
-    world.raycast_static_tri(eye, eye + dir * REACH).map(|(t, _, tri)| (eye + dir * (REACH * t), tri))
+    pointed_through(world, player).map(|(point, tri, _)| (point, tri))
+}
+
+/// [`pointed`], and from the eye's space to the point's.
+fn pointed_through(world: &mut CollisionWorld, player: &Player) -> Option<(Vec3, u32, crate::procedural::warp::Map)> {
+    for s in crate::spawn::stretches(world, player.sight(), REACH) {
+        if let Some((t, _, tri)) = world.raycast_static_tri(s.from, s.to) {
+            return Some((s.from + s.way * (s.long * t), tri, s.map));
+        }
+    }
+    None
 }
 
 /// Where a brush is at work: where the crosshair is on the world; but for
@@ -404,19 +430,27 @@ fn pointed(world: &mut CollisionWorld, player: &Player) -> Option<(Vec3, u32)> {
 /// the ground itself, the brush would creep towards the eye as a hill grew
 /// under it, and away as a pit sank.) Off the level, a stroke's level is
 /// how high it began over the nearest surface ([`level_of`]): where the
-/// crosshair's that high, round a ball as round as it is.
+/// crosshair's that high, round a ball as round as it is. (With the
+/// crosshair on ground seen through a warp: on the ground there, its level
+/// not kept to; nor is it ever at a level seen through one.)
 fn brushed(brush: Brush, level: Option<f32>, world: &mut CollisionWorld, player: &Player) -> Option<Vec3> {
-    let on_ground = pointed(world, player).map(|(point, _)| point);
+    let aimed = pointed_through(world, player);
+    let on_ground = aimed.map(|(point, ..)| point);
     let Some(level) = level.filter(|_| matches!(brush, Brush::Raise | Brush::Lower)) else { return on_ground };
+    if aimed.is_some_and(|(.., map)| !map.is_same()) {
+        return on_ground;
+    }
     let (eye, dir) = player.sight();
-    if !world.pull.level() {
-        return on_height(&world.pull, eye, dir, level);
-    }
-    let t = (level - eye.y) / dir.y;
-    if dir.y.abs() < 1e-4 || !(0.0..=REACH).contains(&t) {
-        return None;
-    }
-    Some(eye + dir * t)
+    let at = if !world.pull.level() {
+        on_height(&world.pull, eye, dir, level)?
+    } else {
+        let t = (level - eye.y) / dir.y;
+        if dir.y.abs() < 1e-4 || !(0.0..=REACH).contains(&t) {
+            return None;
+        }
+        eye + dir * t
+    };
+    world.warps.stop(eye, at).is_none().then_some(at)
 }
 
 /// The height a stroke at `p` is at work about: its y; off the level, how
@@ -1677,6 +1711,38 @@ mod tests {
     fn grounds() -> [(&'static str, ProcSettings); 2] {
         let terrain = TerrainSettings { size: 128.0, height: 3.0, water: 0.0, trees: 0.0, ..default() };
         [("terrain", ProcSettings { kind: Kind::Terrain, terrain, vehicles: false, ..default() }), ("proving ground", ProcSettings { kind: Kind::Proving, vehicles: false, ..default() })]
+    }
+
+    #[test]
+    fn a_piece_seen_through_a_warp_goes_up_on_the_far_side_and_none_is_dragged_through_one() {
+        use crate::procedural::warp::{Gate, Warps, facing};
+        // A floor 80 m square; a doorway 5 m ahead of the player, facing
+        // them, its other end 20 m east, facing east.
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let mut world = CollisionWorld::new(vec![[p(-40.0, -40.0), p(-40.0, 40.0), p(40.0, 40.0)], [p(-40.0, -40.0), p(40.0, 40.0), p(40.0, -40.0)]], 2.0);
+        let door = |at: Vec3, front: Vec3| Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), Vec2::new(0.7, 1.1));
+        world.warps = Warps::with_pairs(&[(door(Vec3::new(0.0, 1.2, -5.0), Vec3::Z), door(Vec3::new(20.0, 1.2, 0.0), Vec3::X))]);
+        let looking = |yaw: f32| {
+            let mut player = Player::default();
+            player.place(Vec3::new(0.0, 1.7, 0.0), Vec3::NEG_Z);
+            (player.yaw, player.pitch) = (yaw, -0.12);
+            player
+        };
+        let s = SpawnSettings { span: Vec3::new(2.0, 1.0, 3.0), ..default() };
+        // Clicked: on the floor past the far end, square to the view there
+        // (east); and the same with "drag to size" on, let go where it went
+        // down.
+        let player = looking(0.0);
+        let block = plan(Addition::Block, &s, None, &mut world, &player).expect("room there");
+        assert!(block.middle().x > 21.0 && block.middle().z.abs() < 1e-3 && (block.middle().y - 0.5).abs() < 1e-3, "{}", block.middle());
+        assert!((block.rot() * Vec3::NEG_Z).distance(Vec3::X) < 1e-4, "{}", block.rot() * Vec3::NEG_Z);
+        let clicked = plan(Addition::Block, &s, Some(player.sight()), &mut world, &player).expect("room there");
+        assert!(clicked.middle().distance(block.middle()) < 1e-3 && (clicked.rot() * Vec3::NEG_Z).distance(Vec3::X) < 1e-4);
+        // Dragged on from there to the floor seen straight: not.
+        assert_eq!(plan(Addition::Wall, &s, Some(player.sight()), &mut world, &looking(0.8)).err(), Some("Can't drag through a warp"));
+        // And the ground under the crosshair, through it, is the far side's.
+        let (at, _) = pointed(&mut world, &player).expect("the floor over there");
+        assert!(at.x > 21.0 && at.y.abs() < 1e-3 && at.z.abs() < 1e-3, "{at}");
     }
 
     #[test]

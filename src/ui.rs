@@ -1055,6 +1055,52 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                     note = Some("Pick it, close the menu, and right click: a ball this big is cut out of the world there. Z puts it back.");
                 }
             }
+            Spawnable::Warp => {
+                use crate::warps::Pair;
+                // (Shown as they are, not rounded into them: a pair picked
+                // that's changed whenever they do.)
+                let metres = |m: f64, _| format!("{m:.2}");
+                row(ui, "Size", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 90.0;
+                        for (k, what) in ["wide", "long"].iter().enumerate() {
+                            let slider = egui::Slider::new(&mut s.pair.size[k], Pair::LEAST..=Pair::MOST).suffix(" m").text(*what).logarithmic(true);
+                            ui.add(slider.custom_formatter(metres));
+                        }
+                    });
+                });
+                row(ui, "Ends", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut s.pair.two_way, "Two-way").on_hover_text("Off: only the first end put down can be gone into; the other only lets out");
+                        ui.checkbox(&mut s.pair.frame, "Frame").on_hover_text("A small steel frame round each end: solid, and something to join things to");
+                        let falls = egui::Checkbox::new(&mut s.pair.falls, "Falls like a prop");
+                        ui.add_enabled(s.pair.frame, falls).on_hover_text("Framed ends fall and are knocked about as props are; else they stay where they're put (the gravity gun moves them)");
+                    });
+                });
+                s.pair.falls &= s.pair.frame;
+                row(ui, "Placed", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut s.lay_flat, "Lay flat").on_hover_text("On a floor or a ceiling, lying flat on it, its length away from you; else stood on it like a door");
+                        ui.checkbox(&mut s.snap, "grid align").on_hover_text("Turned to the nearest eighth of a turn");
+                    });
+                });
+                row(ui, "", |ui| {
+                    ui.horizontal(|ui| {
+                        if s.selected.is_some() {
+                            ui.label("Changing the selected pair");
+                            if ui.button("New pair").on_hover_text("Let go of it: these are for the next pair again").clicked() {
+                                s.selected = None;
+                            }
+                        } else {
+                            ui.label(if s.lone.is_some() { "Right click places the second end" } else { "Right click places the first end" });
+                        }
+                    });
+                });
+                note = Some(
+                    "Pick it, close the menu, and right click where each end goes: on a wall, flat against it; on the ground, stood on it \
+                     (or laid flat). Right click a warp to change its pair. Z takes back the last end.",
+                );
+            }
             _ => {}
         }
     });
@@ -3447,6 +3493,9 @@ mod tests {
             snap: true,
             brush: 30.0,
             strength: 20.0,
+            pair: crate::warps::Pair { size: Vec2::splat(crate::warps::Pair::MOST), two_way: true, frame: true, falls: true },
+            lay_flat: true,
+            selected: Some(Entity::PLACEHOLDER),
             ..default()
         }
     }

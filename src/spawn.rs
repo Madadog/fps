@@ -43,6 +43,18 @@
 //! The tools that act on the player: possessing a creature
 //! ([`crate::possess`]), the grappling hook and blink ([`crate::tools`]).
 //!
+//! The warp tool ([`crate::warps`]): right click where a pair's first end
+//! goes, then where its second does (flat on a wall; stood on the ground
+//! like a door, or laid on it; [`warp_end`]); as wide and as long as the
+//! options say, one way or both, framed or not, falling or not. Right click
+//! on a warp picks its pair: the options are then that pair's, and changing
+//! them changes it, till "New pair" lets go of it.
+//!
+//! Whatever's aimed at through a warp is where it really is, on the far
+//! side ([`aim_through`]): things are put there turned as the view is
+//! there, and the world's pieces put up, cut and reshaped there. A joint's
+//! never made through one (it would reach right across the world).
+//!
 //! Z takes back the last thing done: what was spawned (all of it, if
 //! several came at once), the joint made, the piece put up or taken down,
 //! the stroke of a brush, then the one before, and so on.
@@ -50,7 +62,7 @@
 
 use bevy::prelude::*;
 
-use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate_along};
+use crate::collision::{CollisionWorld, Form, Hit, Obb, closest_segment_box, depenetrate_along};
 use crate::combat::Weapon;
 use crate::props::{self, Join, PhysicsSet, PropAssets, Props};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, EnemySettings, SEGMENT, Side, Species, Who, first_hit};
@@ -61,9 +73,11 @@ use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::procedural::Mat;
 use crate::procedural::additions::{Addition, Plan};
 use crate::procedural::pull::Frame;
+use crate::procedural::warp::{self, Map};
 use crate::rooms::Fit;
 use crate::structures::{self, Build, Piece};
 use crate::vehicles::{self, Kind, Vehicle, VehicleAssets};
+use crate::warps::{Pair, Warp, WarpLooks};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
 /// How far away things can be put.
@@ -262,6 +276,9 @@ pub enum Spawnable {
     Cut,
     /// The tools that change buildings' rooms ([`crate::rooms`]).
     Fit(Fit),
+    /// A pair of warps' ends ([`crate::warps`]), put down one right click at
+    /// a time; right click on one picks its pair, to change it.
+    Warp,
 }
 
 impl Spawnable {
@@ -275,7 +292,7 @@ impl Spawnable {
         + Addition::ALL.len()
         + Fit::ALL.len()
         + Brush::ALL.len()
-        + 6;
+        + 7;
     /// In the order of the number keys (for the first nine).
     pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
@@ -365,6 +382,7 @@ impl Spawnable {
         Spawnable::Possess,
         Spawnable::Grapple,
         Spawnable::Blink,
+        Spawnable::Warp,
     ];
 
     /// Where it is in [`Spawnable::ALL`].
@@ -390,6 +408,7 @@ impl Spawnable {
             Spawnable::Brush(brush) => brush.name(),
             Spawnable::Cut => "Cut",
             Spawnable::Fit(tool) => tool.name(),
+            Spawnable::Warp => "Warp",
         }
     }
 
@@ -425,6 +444,7 @@ impl Spawnable {
             Spawnable::Brush(brush) => brush.about(),
             Spawnable::Cut => "right click to cut a ball out of the world where the crosshair points: a hole in the ground, a way through a wall",
             Spawnable::Fit(tool) => tool.about(),
+            Spawnable::Warp => "a pair of flat ends, whatever goes into one coming out of the other: right click where each goes, or on one to change its pair",
         }
     }
 
@@ -432,7 +452,7 @@ impl Spawnable {
     /// click to put something down), rather than put something down.
     pub fn tool(self) -> bool {
         let old = matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink);
-        old || matches!(self, Spawnable::Structure(Structure::Bridge) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_))
+        old || matches!(self, Spawnable::Structure(Structure::Bridge) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) | Spawnable::Warp)
     }
 
     /// A tool that sees to its own clicks (and holds), rather than acting
@@ -464,7 +484,7 @@ impl Spawnable {
     fn spacing(self, shape: Shape) -> f32 {
         match self {
             Spawnable::Cube | Spawnable::Prop(_) => shape.size() + 0.3,
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => 1.0,
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => 1.0,
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => 1.0,
             Spawnable::Creature(Species::Centipede) => 2.4,
             Spawnable::Creature(Species::Brute) => 2.0,
@@ -578,7 +598,7 @@ impl SpawnPage {
             Spawnable::Addition(_) | Spawnable::Erase => SpawnPage::Building,
             Spawnable::Brush(_) | Spawnable::Cut => SpawnPage::Terrain,
             Spawnable::Fit(_) => SpawnPage::Rooms,
-            Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => SpawnPage::Tools,
+            Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => SpawnPage::Tools,
         }
     }
 
@@ -613,9 +633,10 @@ pub struct SpawnSettings {
     pub radius: f32,
     pub long: f32,
     /// How joints are made; the first thing picked for one (where on it, and
-    /// the way out of it there, in its own frame).
+    /// the way out of it there, in its own frame; and from the eye's space
+    /// to the one it was seen in, through warps or not).
     pub joints: JointSettings,
-    pub first: Option<(Entity, Vec3, Vec3)>,
+    pub first: Option<(Entity, Vec3, Vec3, Map)>,
     /// The structures: how many blocks (or bricks) across and how many
     /// high, how big a block is (m), how many of what's counted out
     /// (dominoes, a heap's crates), and how wide a bridge's deck is (m);
@@ -651,6 +672,15 @@ pub struct SpawnSettings {
     /// works (m/s, raising and lowering).
     pub brush: f32,
     pub strength: f32,
+    /// The warp tool ([`crate::warps`]): how the next pair's made (or the
+    /// one picked, changed as these are), and whether an end aimed at a
+    /// floor or a ceiling lies flat on it (else it stands on it like a
+    /// door); the first end of the pair being put down, on its own till the
+    /// second is; and the pair picked to change (by one of its ends).
+    pub pair: Pair,
+    pub lay_flat: bool,
+    pub lone: Option<Entity>,
+    pub selected: Option<Entity>,
     /// The menu's page; what's typed to find something by name (across
     /// all the pages); the last few picked, latest first.
     pub page: SpawnPage,
@@ -705,6 +735,10 @@ impl Default for SpawnSettings {
             readout: None,
             brush: 4.0,
             strength: 4.0,
+            pair: Pair::default(),
+            lay_flat: false,
+            lone: None,
+            selected: None,
             page: SpawnPage::default(),
             filter: String::new(),
             recent: Vec::new(),
@@ -794,6 +828,27 @@ pub fn stance(world: &CollisionWorld, player: &Player, at: Vec3) -> (Frame, f32)
     (frame, player.yaw)
 }
 
+/// [`stance`], for what's put down at `at` seen through warps (`map`: from
+/// the eye's space to `at`'s): facing the way the view does there, as going
+/// through would turn it (or, if that's straight up or down there, the way
+/// the sight goes on there). In a level world, standing in the world's
+/// axes, its heading turned instead.
+pub fn stance_seen(world: &CollisionWorld, player: &Player, at: Vec3, map: Map) -> (Frame, f32) {
+    if map.is_same() {
+        return stance(world, player, at);
+    }
+    let frame = if world.pull.level() {
+        Frame::LEVEL
+    } else {
+        let mut frame = map.frame(player.frame);
+        frame.snap(world.pull.up(at));
+        frame
+    };
+    let facing = map.dir(player.frame.facing(player.yaw));
+    let facing = if frame.flat(facing).length() > 0.3 { facing } else { map.dir(player.sight().1) };
+    (frame, frame.yaw(facing))
+}
+
 /// A creature's starting pose, put down standing in `frame` (the ground's
 /// up its up): its body's frame, and so its heading (a yaw in it), and the
 /// way up for a centipede's crawling (its segments laid afresh along it).
@@ -839,7 +894,10 @@ impl Plugin for SpawnPlugin {
             .init_resource::<crate::edit::Edits>()
             .init_gizmo_group::<crate::rooms::Through>()
             .add_systems(Startup, crate::rooms::through)
-            .add_systems(Update, (keys, spawn, crate::rooms::work, crate::edit::work, crate::edit::solidify, preview, crate::edit::show, crate::rooms::show).chain().after(PhysicsSet));
+            .add_systems(
+                Update,
+                (keys, spawn, warp_tool, crate::rooms::work, crate::edit::work, crate::edit::solidify, preview, show_warp, crate::edit::show, crate::rooms::show).chain().after(PhysicsSet),
+            );
     }
 }
 
@@ -939,20 +997,87 @@ fn keys(
 }
 
 /// Where the crosshair points: a point and the surface's normal there, or
-/// a spot in mid-air ahead (facing back) if nothing is in reach.
+/// a spot in mid-air ahead (facing back) if nothing is in reach; seen
+/// through warps, where it really is, on the far side ([`aim_through`]).
 pub fn aim(world: &mut CollisionWorld, player: &Player) -> (Vec3, Vec3) {
     aim_along(world, player.sight())
 }
 
 /// [`aim`], along a sight (from where, which way) that needn't be the
 /// player's now.
-pub fn aim_along(world: &mut CollisionWorld, (eye, dir): (Vec3, Vec3)) -> (Vec3, Vec3) {
-    match world.ray(eye, eye + dir * REACH) {
-        // The side we see (a 2D maze's floor is two-faced: its underside
-        // lies back to back with it).
-        Some(hit) => (eye + dir * (REACH * hit.t), if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal }),
-        None => (eye + dir * 6.0, -dir),
+pub fn aim_along(world: &mut CollisionWorld, sight: (Vec3, Vec3)) -> (Vec3, Vec3) {
+    let aimed = aim_through(world, sight);
+    (aimed.point, aimed.normal)
+}
+
+/// How far ahead (m) a spot in mid-air is aimed at, with nothing in reach.
+const AHEAD: f32 = 6.0;
+
+/// Where a sight points ([`aim_through`]): the point, and the way out of
+/// the surface there (facing back along the sight); what the sight met
+/// there (none: nothing in reach, and the point's in mid-air ahead); which
+/// way the sight runs there; and from the eye's space to the point's (not
+/// [`Map::SAME`] if it's seen through warps).
+#[derive(Clone, Copy, Debug)]
+pub struct Aim {
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub hit: Option<Hit>,
+    pub way: Vec3,
+    pub map: Map,
+}
+
+/// Where a sight (from where, which way) points, followed on through the
+/// warps it goes into: what it meets first, or the spot in mid-air
+/// [`AHEAD`] along it; each in the space it's really in. (Nothing's ever
+/// met on an open warp's face: the sight goes through. With no warps in the
+/// way, just what a plain ray gives.)
+pub fn aim_through(world: &mut CollisionWorld, sight: (Vec3, Vec3)) -> Aim {
+    let (mut air, mut last) = (None, None);
+    for s in stretches(world, sight, REACH) {
+        if let Some(hit) = world.ray(s.from, s.to) {
+            // The side we see (a 2D maze's floor is two-faced: its underside
+            // lies back to back with it).
+            let normal = if hit.normal.dot(s.way) > 0.0 { -hit.normal } else { hit.normal };
+            return Aim { point: s.from + s.way * (s.long * hit.t), normal, hit: Some(hit), way: s.way, map: s.map };
+        }
+        if air.is_none() && s.before + s.long >= AHEAD {
+            air = Some(Aim { point: s.from + s.way * (AHEAD - s.before), normal: -s.way, hit: None, way: s.way, map: s.map });
+        }
+        last = Some(s);
     }
+    let Some(s) = last else { return Aim { point: sight.0, normal: -sight.1, hit: None, way: sight.1, map: Map::SAME } };
+    // (Cut short at the warps that are followed: as far as it went.)
+    air.unwrap_or(Aim { point: s.to, normal: -s.way, hit: None, way: s.way, map: s.map })
+}
+
+/// A stretch of a sight followed through the warps ([`stretches`]): where
+/// it starts and ends, which way it runs, how long it is, how far the sight
+/// had come before it, and from the eye's space to its own.
+#[derive(Clone, Copy, Debug)]
+pub struct Stretch {
+    pub from: Vec3,
+    pub to: Vec3,
+    pub way: Vec3,
+    pub long: f32,
+    pub before: f32,
+    pub map: Map,
+}
+
+/// The sight from `eye` along `dir` (a unit vector), `reach` long, followed
+/// through the warps it goes into ([`crate::procedural::warp::Warps::legs`]),
+/// a stretch for each space it's in. With none in the way, one: the sight
+/// itself, to the last bit as it was before there were warps.
+pub fn stretches(world: &CollisionWorld, (eye, dir): (Vec3, Vec3), reach: f32) -> impl Iterator<Item = Stretch> + use<> {
+    let legs = world.warps.legs(eye, eye + dir * reach);
+    let one = legs.len() == 1;
+    (0..legs.len()).map(move |k| {
+        let leg = legs[k];
+        match one {
+            true => Stretch { from: eye, to: leg.to, way: dir, long: reach, before: 0.0, map: Map::SAME },
+            false => Stretch { from: leg.from, to: leg.to, way: leg.map.dir(dir), long: leg.length(), before: leg.before, map: leg.map },
+        }
+    })
 }
 
 /// Where to put `kind` against the surface at `point` (facing `normal`),
@@ -961,24 +1086,30 @@ pub fn aim_along(world: &mut CollisionWorld, (eye, dir): (Vec3, Vec3)) -> (Vec3,
 /// surface. None if there's no room. "Above" and "the floor" are by the
 /// local up there (in a world of planetoids, out of the ground wherever it
 /// is), and what's put down stands upright along it: how it's turned (for
-/// a creature or something to pick up, the frame it stands in).
+/// a creature or something to pick up, the frame it stands in). Seen
+/// through warps (`map`: from the eye's space to the point's; else
+/// [`Map::SAME`]), it's turned as the view is there, and "nearer" is back
+/// along the sight there (kept clear of the player where the player really
+/// is).
 pub fn place(
     kind: Spawnable,
     shape: Shape,
     (point, normal): (Vec3, Vec3),
+    map: Map,
     world: &mut CollisionWorld,
     player: &Player,
     current: &CurrentWorld,
 ) -> Option<(Vec3, Quat)> {
     let mut scratch = Vec::new();
-    let (frame, yaw) = stance(world, player, point);
+    let (frame, yaw) = stance_seen(world, player, point, map);
     let up = world.pull.up(point);
     let (p0, p1) = match player.mode {
         MoveMode::Walk => (player.pos - player.up() * HALF, player.pos + player.up() * HALF),
         _ => (player.pos, player.pos),
     };
     // Higher, then nearer along the surface, in steps of `step`.
-    let back = player.sight().0 - point;
+    let eye = if map.is_same() { player.sight().0 } else { map.point(player.sight().0) };
+    let back = eye - point;
     let back = (back - normal * back.dot(normal)).normalize_or_zero();
     let tries = |base: Vec3, step: f32| {
         let lifts = (LIFT / LIFT_STEP).round() as usize;
@@ -1006,7 +1137,7 @@ pub fn place(
             let floor = if normal.dot(up) > 0.5 { point } else { point + normal * 0.45 - up * FLOAT };
             tries(floor, 0.3).find_map(|pos| current.is_open_space(pos + up * FLOAT, world).then_some((pos, frame.0)))
         }
-        Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => None,
+        Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => None,
         // (Built, put up and reshaped in ways of their own: [`erect`],
         // [`crate::edit`].)
         Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => None,
@@ -1068,15 +1199,17 @@ pub fn layout(
     player: &Player,
     current: &CurrentWorld,
 ) -> Vec<(Vec3, Quat)> {
-    let (point, normal) = aim(world, player);
-    let dir = player.sight().1;
+    // (Seen through warps: all of it about the point on the far side, as
+    // the sight goes on there.)
+    let aimed = aim_through(world, player.sight());
+    let (point, normal, dir, map) = (aimed.point, aimed.normal, aimed.way, aimed.map);
     let in_air = normal == -dir;
     let count = count.clamp(1, MOST) as usize;
     let gap = kind.spacing(shape);
     let across = normal.cross(dir).normalize_or(normal.any_orthonormal_vector());
     let along = across.cross(normal);
     let curved = !world.pull.level() && !in_air;
-    let (frame, _) = stance(world, player, point);
+    let (frame, _) = stance_seen(world, player, point, map);
     let mut placed: Vec<(Vec3, Quat)> = Vec::with_capacity(count);
     for (a, b) in slots(count * 3) {
         if placed.len() >= count {
@@ -1104,7 +1237,7 @@ pub fn layout(
                 continue;
             }
         }
-        let Some(spot) = place(kind, shape, target, world, player, current) else { continue };
+        let Some(spot) = place(kind, shape, target, map, world, player, current) else { continue };
         if placed.iter().all(|(q, _)| q.distance(spot.0) > gap * 0.8) {
             placed.push(spot);
         }
@@ -1193,8 +1326,9 @@ fn spawn(
     if settings.chosen != Spawnable::Structure(Structure::Bridge) {
         settings.from = None;
     }
-    // (What changes the world itself is [`crate::edit`]'s to see to.)
-    let Some(kind) = settings.request.filter(|k| !k.edits()) else { return };
+    // (What changes the world itself is [`crate::edit`]'s to see to; the
+    // warp tool, [`warp_tool`]'s.)
+    let Some(kind) = settings.request.filter(|k| !k.edits() && *k != Spawnable::Warp) else { return };
     settings.request = None;
     if let Spawnable::Structure(structure) = kind {
         let Some(prop_assets) = prop_assets else { return };
@@ -1251,7 +1385,7 @@ fn spawn(
                 let brain = standing(brain.with_weapon(settings.weapon).with_length(settings.length), Frame(rot));
                 enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
             }
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => return,
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => return,
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => return,
         };
         commands.entity(entity).insert(Spawned(kind));
@@ -1327,10 +1461,10 @@ pub fn erect(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld
 
 /// [`erect`], with where it's stood and the frame it's stood in.
 fn raise(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld, player: &Player, rng: &mut crate::maze::Rng) -> Result<(Build, Vec3, Frame), &'static str> {
-    let (eye, dir) = player.sight();
-    let Some(hit) = world.ray(eye, eye + dir * REACH) else { return Err("Nothing there to build on") };
-    let point = eye + dir * (REACH * hit.t);
-    let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+    // (Seen through warps: built on the far side, as the view faces there.)
+    let aimed = aim_through(world, player.sight());
+    let Some(_) = aimed.hit else { return Err("Nothing there to build on") };
+    let (point, normal, map) = (aimed.point, aimed.normal, aimed.map);
     let up = world.pull.up(point);
     let (mut built, at, frame) = if structure == Structure::Pendulums {
         // From the underside the crosshair's on, or the first one overhead.
@@ -1342,7 +1476,7 @@ fn raise(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld, pl
             let Some((t, _)) = over else { return Err("Nothing overhead to hang them from: a ceiling, a bridge, a floor put up with some lift") };
             from + up * (OVERHEAD * t)
         };
-        let (frame, yaw) = stance(world, player, point);
+        let (frame, yaw) = stance_seen(world, player, point, map);
         let hung = structure.build(s, anchor, yaw, rng).stood(anchor, frame);
         // (Where what's overhead pulls too, they'd go up to it, not hang.)
         if !world.pull.level() && hung.pieces.iter().any(|p| world.pull.up(p.pos).dot(frame.up()) < 0.5) {
@@ -1359,7 +1493,7 @@ fn raise(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld, pl
             let Some((t, _)) = world.raycast_static(from, from - up * 30.0).filter(|(_, n)| n.dot(up) > 0.5) else { return Err("Nothing to stand it on there") };
             from - up * (30.0 * t)
         };
-        let (frame, yaw) = stance(world, player, at);
+        let (frame, yaw) = stance_seen(world, player, at, map);
         let up = world.pull.up(at);
         let mut built = structure.build(s, at, yaw, rng);
         if structure == Structure::Dominoes && !frame.level() {
@@ -1417,9 +1551,9 @@ fn raise(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld, pl
 /// where it reaches (built then, lying on what's there at either end); or
 /// what to say instead.
 fn span(settings: &mut SpawnSettings, world: &mut CollisionWorld, player: &Player) -> Result<Build, String> {
-    let (eye, dir) = player.sight();
-    let Some(hit) = world.ray(eye, eye + dir * REACH) else { return Err("Nothing there".to_string()) };
-    let point = eye + dir * (REACH * hit.t);
+    let aimed = aim_through(world, player.sight());
+    let Some(_) = aimed.hit else { return Err("Nothing there".to_string()) };
+    let point = aimed.point;
     let Some(from) = settings.from.take() else {
         settings.from = Some(point);
         return Err("Plank bridge: now right click where it's to reach".to_string());
@@ -1428,6 +1562,12 @@ fn span(settings: &mut SpawnSettings, world: &mut CollisionWorld, player: &Playe
     if long < 2.0 * PLANK.0 {
         settings.from = Some(from);
         return Err("Pick somewhere further off for it to reach".to_string());
+    }
+    // (Its planks would go through it one by one, and its hinges reach
+    // from one side to the other.)
+    if world.warps.pass(from, point).is_some() {
+        settings.from = Some(from);
+        return Err("Can't build a bridge through a warp".to_string());
     }
     if long > SPAN {
         return Err(format!("Too far for a bridge: {long:.0} m ({SPAN:.0} at most)"));
@@ -1442,44 +1582,58 @@ fn span(settings: &mut SpawnSettings, world: &mut CollisionWorld, player: &Playe
     Ok(structures::bridge_under(from + up_from * over, point + up_to * over, up, planks, settings.deck.max(0.2), PLANK.1, settings.stuff))
 }
 
-/// What the crosshair is on: the prop, the vehicle or the creature (if
-/// it's one), the point and the way out of the surface there (facing the
-/// eye). None if nothing's in reach. (A creature's met as a shot meets it,
-/// not one in a vehicle: that's in the way. A centipede's held by its head,
-/// whichever segment's pointed at.)
-fn pointed(world: &mut CollisionWorld, player: &Player, props: &Props, creatures: &Query<(Entity, &Creature)>) -> Option<(Option<Entity>, Vec3, Vec3)> {
-    let (eye, dir) = player.sight();
-    let hit = world.ray(eye, eye + dir * REACH);
-    let reach = hit.map_or(REACH, |h| h.t * REACH);
+/// What the crosshair is on: the prop, the vehicle, the creature or the
+/// framed warp's end (if it's one), the point and the way out of the
+/// surface there (facing the eye); seen through warps, where it really is,
+/// and from the eye's space to that one. None if nothing's in reach. (A
+/// creature's met as a shot meets it, not one in a vehicle: that's in the
+/// way. A centipede's held by its head, whichever segment's pointed at.)
+fn pointed(world: &mut CollisionWorld, player: &Player, props: &Props, creatures: &Query<(Entity, &Creature)>) -> Option<(Option<Entity>, Vec3, Vec3, Map)> {
     let mut boxes = Vec::new();
     for (e, c) in creatures.iter().filter(|(_, c)| c.brain.alive() && c.brain.vehicle.is_none()) {
         c.brain.hitboxes(Who::Creature(e), &mut boxes);
     }
-    if let Some((h, d)) = first_hit(&boxes, (Side::None, Who::Player), eye, dir, reach)
-        && let Who::Creature(e) = h.who
-        && let Ok((_, c)) = creatures.get(e)
-    {
-        let head = c.brain.segments.first().map(|s| s.pos).filter(|_| c.brain.species == Species::Centipede);
-        let (at, middle) = match head {
-            Some(head) => (head + (eye - head).normalize_or(Vec3::Y) * SEGMENT, head),
-            None => {
-                let at = eye + dir * d;
-                let ab = h.b - h.a;
-                let t = if ab.length_squared() > 1e-8 { ((at - h.a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
-                (at, h.a + ab * t)
-            }
-        };
-        return Some((Some(e), at, (at - middle).normalize_or(-dir)));
+    for s in stretches(world, player.sight(), REACH) {
+        let (eye, dir) = (s.from, s.way);
+        let hit = world.ray(s.from, s.to);
+        let reach = hit.map_or(s.long, |h| h.t * s.long);
+        if let Some((h, d)) = first_hit(&boxes, (Side::None, Who::Player), eye, dir, reach)
+            && let Who::Creature(e) = h.who
+            && let Ok((_, c)) = creatures.get(e)
+        {
+            let head = c.brain.segments.first().map(|s| s.pos).filter(|_| c.brain.species == Species::Centipede);
+            let (at, middle) = match head {
+                Some(head) => (head + (eye - head).normalize_or(Vec3::Y) * SEGMENT, head),
+                None => {
+                    let at = eye + dir * d;
+                    let ab = h.b - h.a;
+                    let t = if ab.length_squared() > 1e-8 { ((at - h.a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+                    (at, h.a + ab * t)
+                }
+            };
+            return Some((Some(e), at, (at - middle).normalize_or(-dir), s.map));
+        }
+        let Some(hit) = hit else { continue };
+        let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+        let thing = hit.body.and_then(|k| props.entity(k).or_else(|| props.vehicle(k)).or_else(|| props.warp(k)));
+        return Some((thing, eye + dir * (s.long * hit.t), normal, s.map));
     }
-    let hit = hit?;
-    let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
-    let thing = hit.body.and_then(|k| props.entity(k).or_else(|| props.vehicle(k)));
-    Some((thing, eye + dir * (REACH * hit.t), normal))
+    None
 }
 
-/// The body of `e` in the simulation, a prop's or a vehicle's.
+/// The body of `e` in the simulation, a prop's, a vehicle's or a warp's
+/// end's.
 fn body_of(e: Entity, props: &Props, bodies: &Query<&props::Prop>) -> Option<rapier3d::prelude::RigidBodyHandle> {
-    bodies.get(e).ok().map(|p| p.body).or_else(|| props.vehicle_body(e))
+    bodies.get(e).ok().map(|p| p.body).or_else(|| props.vehicle_body(e)).or_else(|| warp_body(e, props))
+}
+
+/// The body of the warp's end `e`, if it's one with a frame (what a joint
+/// can hold): found among the simulation's bodies by its mark.
+fn warp_body(e: Entity, props: &Props) -> Option<rapier3d::prelude::RigidBodyHandle> {
+    if !props.frames.contains(&e) {
+        return None;
+    }
+    props.physics.world.bodies.iter().find(|(_, b)| physics::warp_of(b) == Some(e.to_bits())).map(|(h, _)| h)
 }
 
 /// Where `e` is and how it's turned, as a joint holds it: a prop's or a
@@ -1520,7 +1674,11 @@ fn outside(e: Entity, point: Vec3, normal: Vec3, creatures: &Query<(Entity, &Cre
 }
 
 /// A joint tool or "Unjoin" used on what the crosshair's on (a prop, a
-/// vehicle or a creature): what to say about it.
+/// vehicle, a creature or a framed warp's end): what to say about it. Two
+/// things are joined only if they were seen the same way (both straight, or
+/// both through the same warps) and the line between them goes through no
+/// warp: a joint's a straight line in one space, so through one it would
+/// reach right across the world.
 pub(crate) fn use_tool(
     kind: Spawnable,
     settings: &mut SpawnSettings,
@@ -1530,7 +1688,7 @@ pub(crate) fn use_tool(
     bodies: &Query<&props::Prop>,
     creatures: &Query<(Entity, &Creature)>,
 ) -> String {
-    let Some((thing, point, normal)) = pointed(world, player, props, creatures) else { return "Nothing there".to_string() };
+    let Some((thing, point, normal, seen)) = pointed(world, player, props, creatures) else { return "Nothing there".to_string() };
     let Spawnable::Joint(joint) = kind else {
         // Unjoin.
         let Some(e) = thing else { return "Right click a thing to unjoin it".to_string() };
@@ -1546,21 +1704,33 @@ pub(crate) fn use_tool(
             let Some((e, (pos, rot))) = thing.and_then(|e| pose_of(e, props, bodies, creatures).map(|p| (e, p))) else {
                 return format!("{}: right click a thing first, then what to join it to", joint.name());
             };
-            settings.first = Some((e, rot.inverse() * (point - pos), rot.inverse() * normal));
+            settings.first = Some((e, rot.inverse() * (point - pos), rot.inverse() * normal, seen));
             format!("{}: now right click what to join it to (or the world)", joint.name())
         }
-        Some((first, at, out)) => {
+        Some((first, at, out, was)) => {
             if thing == Some(first) {
-                settings.first = Some((first, at, out));
+                settings.first = Some((first, at, out, was));
                 return "Pick something else to join it to".to_string();
             }
             let Some((pos, rot)) = pose_of(first, props, bodies, creatures) else { return "It's gone".to_string() };
-            let Some(a) = hold_by(first, props, bodies, creatures) else { return "It's gone".to_string() };
             let (from, normal_a) = (pos + rot * at, rot * out);
+            if was != seen || world.warps.pass(from, point).is_some() {
+                settings.first = Some((first, at, out, was));
+                return "Can't join through a warp".to_string();
+            }
+            let Some(a) = hold_by(first, props, bodies, creatures) else { return "It's gone".to_string() };
             let (b, other) = match thing.and_then(|e| hold_by(e, props, bodies, creatures).map(|b| (b, e))) {
                 Some((b, e)) => (b, Some(e)),
                 None => (props.physics.ground, None),
             };
+            // A warp that doesn't fall is held where it's put, as the world
+            // is: joined to the world, nothing changes; and what's put face
+            // to face with it is moved to it, not it to that.
+            let held = props.physics.is_warp(a) && props.physics.world.bodies.get(a).is_some_and(|b| b.is_fixed());
+            if held && other.is_none() {
+                settings.first = Some((first, at, out, was));
+                return "That warp's held where it is already: pick something to join to it".to_string();
+            }
             // (Face to face with a creature: against its side, not in it.)
             let (from, point) = match joint.snaps() {
                 true => (outside(first, from, normal_a, creatures), other.map_or(point, |e| outside(e, point, normal, creatures))),
@@ -1568,6 +1738,7 @@ pub(crate) fn use_tool(
             };
             let start = End { body: a, point: from, normal: normal_a };
             let end = End { body: b, point, normal };
+            let (start, end) = if held && joint.snaps() { (end, start) } else { (start, end) };
             match props.physics.join(joint, start, end, &settings.joints) {
                 Some(handle) => {
                     props.joins.push(Join { handle, kind: joint, a: first, b: other });
@@ -1577,6 +1748,255 @@ pub(crate) fn use_tool(
                 None => "Can't join those".to_string(),
             }
         }
+    }
+}
+
+/// To the warp tool, a surface whose way out is nearer level than this
+/// (the sine of 35°) is a wall: an end's put flat against it. An end's put
+/// this far (m) off what it's on, and turned to eighths of a turn with
+/// [`SpawnSettings::snap`] on.
+const STEEP: f32 = 0.57;
+const OFF: f32 = 0.02;
+const EIGHTH: f32 = std::f32::consts::FRAC_PI_4;
+
+/// Where the warp tool puts an end of a pair made as `pair` says, aimed as
+/// `aimed` is: its middle, and how it's turned (x across it, y along it, z
+/// out of its front). On a wall, flat against it, its front out of it and
+/// its length upright (as up is there), centred on the point unless that's
+/// so low it would go into the ground, then its foot on the ground; on the
+/// ground (or a ceiling), stood on it like a door (hung from the ceiling),
+/// its foot at the point, its front to the player and turned as the view
+/// is (to eighths of a turn, if `snap`); with `flat`, lying on it, its front
+/// out of it and its length away from the player; in mid-air, stood
+/// there, its middle at the point. A frame's bars are kept that much
+/// further off.
+pub fn warp_end(world: &mut CollisionWorld, player: &Player, aimed: &Aim, pair: Pair, flat: bool, snap: bool) -> (Vec3, Quat) {
+    let (point, normal) = (aimed.point, aimed.normal);
+    let (half, thick) = (pair.half(), pair.bars().unwrap_or(0.0));
+    let up = world.pull.up(point);
+    let level = world.pull.frame(point);
+    // The way the view faces there, across the ground (the way the sight
+    // goes on there, if that's straight up or down).
+    let (frame, yaw) = stance_seen(world, player, point, aimed.map);
+    let across = |v: Vec3| (v - up * v.dot(up)).try_normalize();
+    let mut ahead = across(frame.facing(yaw)).or(across(aimed.way)).unwrap_or(level.facing(0.0));
+    if snap {
+        ahead = level.facing((level.yaw(ahead) / EIGHTH).round() * EIGHTH);
+    }
+    if aimed.hit.is_none() {
+        return (point, warp::facing(-ahead, up, ahead));
+    }
+    if normal.dot(up).abs() < STEEP {
+        let rot = warp::facing(normal, up, ahead);
+        let mut pos = point + normal * (OFF + thick * 0.5);
+        // (Too low on the wall: up out of the ground under it.)
+        let length = rot * Vec3::Y;
+        let drop = (half.y + thick) * length.dot(up);
+        let from = point + normal * (OFF + 0.03);
+        let ground = world.raycast_static(from, from - up * (drop + OFF)).filter(|(_, n)| n.dot(up).abs() > 0.5).map(|(t, _)| t * (drop + OFF));
+        if let Some(below) = ground {
+            pos += length * ((drop + OFF - below) / length.dot(up).max(0.3));
+        }
+        return (pos, rot);
+    }
+    if flat {
+        let away = (ahead - normal * ahead.dot(normal)).normalize_or(normal.any_orthonormal_vector());
+        return (point + normal * (OFF + thick * 0.5), warp::facing(normal, away, away));
+    }
+    // (Up out of the ground, or down from a ceiling.)
+    let out = if normal.dot(up) > 0.0 { up } else { -up };
+    (point + out * (half.y + thick + OFF), warp::facing(-ahead, up, ahead))
+}
+
+/// Whether there's room for an end made as `pair` says at `pos` turned
+/// `rot`: a framed one's bars clear of the world, of what's about and of the
+/// player. (Without a frame, there's nothing of it in anything's way.)
+pub fn room_for_end(world: &mut CollisionWorld, player: &Player, pair: Pair, (pos, rot): (Vec3, Quat)) -> Result<(), &'static str> {
+    let Some(thick) = pair.bars() else { return Ok(()) };
+    let (p0, p1) = match player.mode {
+        MoveMode::Walk => (player.pos - player.up() * HALF, player.pos + player.up() * HALF),
+        _ => (player.pos, player.pos),
+    };
+    let mut scratch = Vec::new();
+    for (middle, half) in warp::bars(pair.half(), thick) {
+        let obb = Obb { pos: pos + rot * middle, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
+        let (ps, pb) = closest_segment_box(p0, p1, &obb);
+        if player.mode != MoveMode::Noclip && ps.distance(pb) < RADIUS + 0.05 {
+            return Err("You're in the way of its frame");
+        }
+        if physics::overlaps(world, &obb, &mut scratch) {
+            return Err("No room there for its frame");
+        }
+    }
+    Ok(())
+}
+
+/// The warp's end the sight's on, if it's on one before anything else:
+/// one of its frame's bars, or its face (open or closed).
+fn pointed_warp(world: &mut CollisionWorld, (eye, dir): (Vec3, Vec3), props: &Props) -> Option<Entity> {
+    if world.warps.is_empty() {
+        return None;
+    }
+    let to = eye + dir * REACH;
+    let hit = world.ray(eye, to);
+    if let Some(e) = hit.and_then(|h| h.body).and_then(|k| props.warp(k)) {
+        return Some(e);
+    }
+    // (A plain ray stops a hair short of an open end: that's on it too.)
+    let (gate, t) = world.warps.meet(eye, to)?;
+    let nearer = hit.is_none_or(|h| t <= h.t + 2.0 * warp::FLUSH / REACH);
+    nearer.then(|| world.warps.gate(gate).and_then(crate::warps::entity_of)).flatten()
+}
+
+/// The lone end `end` no longer to be taken back on its own (gone, or one
+/// of a pair now).
+fn forget(history: &mut Vec<Undo>, end: Entity) {
+    history.retain(|u| !matches!(u, Undo::Spawned(Spawnable::Warp, things) if things[..] == [end]));
+}
+
+/// The warp tool ([`Spawnable::Warp`]) at work. A right click on a warp's
+/// end picks its pair (its options loaded into the tool's); anywhere else,
+/// it puts an end down where [`warp_end`] says: the first of a pair on its
+/// own (closed, till it has its twin), the second linked to it, and the
+/// pair picked. Whichever is being made or changed (the end on its own, the
+/// pair picked) is made again as the options say whenever they change. An
+/// end on its own goes when the tool's put away (and the pair picked is let
+/// go); each is forgotten once it's gone (taken back, removed, a new world).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_tool(
+    mut commands: Commands,
+    mut settings: ResMut<SpawnSettings>,
+    mut world: ResMut<CollisionWorld>,
+    player: Res<Player>,
+    (looks, mut meshes, mut props): (Option<Res<WarpLooks>>, ResMut<Assets<Mesh>>, ResMut<Props>),
+    warps: Query<&Warp>,
+) {
+    let s = &mut *settings;
+    if s.lone.is_some_and(|e| !warps.contains(e)) {
+        s.lone = None;
+    }
+    if s.selected.is_some_and(|e| !warps.contains(e)) {
+        s.selected = None;
+    }
+    if s.chosen != Spawnable::Warp {
+        if let Some(e) = s.lone.take() {
+            commands.entity(e).despawn();
+            forget(&mut s.history, e);
+        }
+        s.selected = None;
+        return;
+    }
+    let pair = s.pair.limited();
+    if let Some(e) = s.lone.or(s.selected)
+        && warps.get(e).is_ok_and(|w| w.pair != pair)
+    {
+        crate::warps::alter(&mut commands, e, pair);
+    }
+    if s.request != Some(Spawnable::Warp) {
+        return;
+    }
+    s.request = None;
+    let Some(looks) = looks else { return };
+    let sight = player.sight();
+    if let Some(e) = pointed_warp(&mut world, sight, &props).filter(|e| warps.contains(*e)) {
+        if s.lone == Some(e) {
+            s.note = Some(("Warp: now right click where its other end goes".to_string(), 3.0));
+            return;
+        }
+        // (An end put down on its own would be left without its twin.)
+        if let Some(lone) = s.lone.take() {
+            commands.entity(lone).despawn();
+            forget(&mut s.history, lone);
+        }
+        s.selected = Some(e);
+        s.pair = warps.get(e).map_or(pair, |w| w.pair);
+        s.note = Some(("Warp: changing the pair picked (New pair lets go of it)".to_string(), 3.0));
+        return;
+    }
+    let aimed = aim_through(&mut world, sight);
+    let at = warp_end(&mut world, &player, &aimed, pair, s.lay_flat, s.snap);
+    if let Err(why) = room_for_end(&mut world, &player, pair, at) {
+        s.note = Some((why.to_string(), 2.0));
+        return;
+    }
+    let end = crate::warps::spawn_end(&mut commands, &looks, &mut meshes, &mut props, pair, at);
+    commands.entity(end).insert(Spawned(Spawnable::Warp));
+    match s.lone.take() {
+        None => {
+            (s.lone, s.selected) = (Some(end), None);
+            remember(&mut s.history, Undo::Spawned(Spawnable::Warp, vec![end]));
+            s.note = Some(("Warp: now right click where its other end goes".to_string(), 3.0));
+        }
+        Some(first) => {
+            crate::warps::link(&mut commands, first, end);
+            forget(&mut s.history, first);
+            remember(&mut s.history, Undo::Spawned(Spawnable::Warp, vec![first, end]));
+            s.selected = Some(first);
+            s.note = None;
+        }
+    }
+}
+
+/// With the warp tool picked: the pair picked, both its ends outlined; and
+/// while it can be used, where the next end would go (its outline, and
+/// which way its front faces; red, if it can't go there), joined to the
+/// end on its own if there is one; or, with the crosshair on a warp, that
+/// pair outlined, to be picked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_warp(
+    mut gizmos: Gizmos,
+    (game, player_settings, possession): (Res<GameState>, Res<PlayerSettings>, Res<crate::possess::Possession>),
+    settings: Res<SpawnSettings>,
+    mut world: ResMut<CollisionWorld>,
+    player: Res<Player>,
+    props: Res<Props>,
+    warps: Query<(&Warp, &Transform)>,
+) {
+    if settings.chosen != Spawnable::Warp || !game.playing() || player.in_death_cam() {
+        return;
+    }
+    let (good, bad, picked, first) = (Color::srgb(0.35, 1.0, 0.45), Color::srgb(1.0, 0.35, 0.3), Color::srgb(1.0, 0.85, 0.3), Color::srgb(0.95, 0.95, 1.0));
+    // An end's outline, a little bigger than it (and its frame), so it's
+    // seen round it rather than in it; where its middle is.
+    fn outline(gizmos: &mut Gizmos, warps: &Query<(&Warp, &Transform)>, e: Entity, colour: Color) -> Option<Vec3> {
+        let (warp, tf) = warps.get(e).ok()?;
+        let rim = warp.pair.bars().unwrap_or(0.0) + 0.03;
+        gizmos.rect(Isometry3d::new(tf.translation, tf.rotation), (warp.pair.half() + Vec2::splat(rim)) * 2.0, colour);
+        Some(tf.translation)
+    }
+    let pair_of = |e: Entity| std::iter::once(e).chain(warps.get(e).ok().and_then(|(w, _)| w.twin));
+    if let Some(e) = settings.selected {
+        for end in pair_of(e) {
+            outline(&mut gizmos, &warps, end, picked);
+        }
+    }
+    let aiming = game.spawn_menu || (game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none());
+    if !aiming {
+        return;
+    }
+    let sight = player.sight();
+    if let Some(e) = pointed_warp(&mut world, sight, &props) {
+        if settings.selected.is_none_or(|s| pair_of(s).all(|end| end != e)) {
+            for end in pair_of(e) {
+                outline(&mut gizmos, &warps, end, first);
+            }
+        }
+        return;
+    }
+    let pair = settings.pair.limited();
+    let aimed = aim_through(&mut world, sight);
+    let (pos, rot) = warp_end(&mut world, &player, &aimed, pair, settings.lay_flat, settings.snap);
+    let colour = if room_for_end(&mut world, &player, pair, (pos, rot)).is_ok() { good } else { bad };
+    gizmos.rect(Isometry3d::new(pos, rot), pair.size, colour);
+    if let Some(thick) = pair.bars() {
+        gizmos.rect(Isometry3d::new(pos, rot), pair.size + Vec2::splat(thick * 2.0), colour);
+    }
+    let front = rot * Vec3::Z;
+    gizmos.arrow(pos, pos + front * (0.25 + 0.15 * pair.half().min_element()), colour);
+    if let Some(lone) = settings.lone
+        && let Some(at) = outline(&mut gizmos, &warps, lone, picked)
+    {
+        gizmos.line(at, pos, picked);
     }
 }
 
@@ -1600,12 +2020,16 @@ fn preview(
     }
     let kind = settings.chosen;
     let good = Color::srgb(0.35, 1.0, 0.45);
-    if let Some((first, at, _)) = settings.first
+    if let Some((first, at, _, was)) = settings.first
         && let Some((pos, rot)) = pose_of(first, &props, &bodies, &creatures)
     {
-        let to = pointed(&mut world, &player, &props, &creatures).map_or(player.sight().0 + player.sight().1 * 5.0, |p| p.1);
-        gizmos.line(pos + rot * at, to, Color::srgb(1.0, 0.85, 0.3));
-        gizmos.sphere(Isometry3d::from_translation(pos + rot * at), 0.06, Color::srgb(1.0, 0.85, 0.3));
+        let aimed = pointed(&mut world, &player, &props, &creatures);
+        let to = aimed.map_or(player.sight().0 + player.sight().1 * 5.0, |p| p.1);
+        // (Red, where it can't be joined: through a warp.)
+        let through = aimed.is_some_and(|p| p.3 != was) || world.warps.pass(pos + rot * at, to).is_some();
+        let colour = if through { Color::srgb(1.0, 0.35, 0.3) } else { Color::srgb(1.0, 0.85, 0.3) };
+        gizmos.line(pos + rot * at, to, colour);
+        gizmos.sphere(Isometry3d::from_translation(pos + rot * at), 0.06, colour);
     }
     // A bridge's first end, to the crosshair.
     if let Some(from) = settings.from {
@@ -1693,7 +2117,7 @@ fn preview(
                     }
                 }
             }
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink => {}
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => {}
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => {}
         }
     }
@@ -1744,7 +2168,7 @@ mod tests {
         for kind in Spawnable::ALL {
             assert_eq!(SpawnPage::ALL.iter().filter(|p| p.items().contains(&kind)).count(), 1, "{kind:?}");
         }
-        assert_eq!(SpawnPage::Tools.items(), [Spawnable::Possess, Spawnable::Grapple, Spawnable::Blink]);
+        assert_eq!(SpawnPage::Tools.items(), [Spawnable::Possess, Spawnable::Grapple, Spawnable::Blink, Spawnable::Warp]);
         assert_eq!([SpawnPage::named("physics"), SpawnPage::named("WILD"), SpawnPage::named("x")], [Some(SpawnPage::Props), Some(SpawnPage::Wildlife), None]);
         let mut s = SpawnSettings { page: SpawnPage::Vehicles, ..default() };
         assert_eq!(s.shown(), SpawnPage::Vehicles.items());
@@ -2041,7 +2465,7 @@ mod tests {
             };
             for kind in [Spawnable::Cube, Spawnable::Creature(Species::Walker), Spawnable::Vehicle(Kind::Jeep), Spawnable::Loot(Loot::Health)] {
                 let what = format!("{kind:?} at {out}{}", if inside { " inside" } else { "" });
-                let (pos, rot) = place(kind, s.shape(kind), target, world, &player, current).unwrap_or_else(|| panic!("{what}: no room"));
+                let (pos, rot) = place(kind, s.shape(kind), target, Map::SAME, world, &player, current).unwrap_or_else(|| panic!("{what}: no room"));
                 // Right there, the way up there is up for it: on the
                 // ground, out of it along the up (not along y).
                 let over = match kind {
@@ -2059,7 +2483,7 @@ mod tests {
             // A creature put there stands in that frame from the start: a
             // centipede's coiled along the up there too.
             let mut rng = crate::maze::Rng::new(2);
-            let (pos, rot) = place(Spawnable::Creature(Species::Centipede), Shape::Box(Vec3::ONE), target, world, &player, current).expect("room");
+            let (pos, rot) = place(Spawnable::Creature(Species::Centipede), Shape::Box(Vec3::ONE), target, Map::SAME, world, &player, current).expect("room");
             let brain = standing(Brain::new(Species::Centipede, pos, 1.0, &mut rng), Frame(rot));
             assert!(brain.body.up().dot(up) > 0.999 && brain.up.dot(up) > 0.999, "{out}: {}", brain.body.up());
             assert!(brain.segments.iter().all(|g| g.pos.distance(pos - up * (HALF + RADIUS - SEGMENT)) < 1e-3 && g.up.dot(up) > 0.999));
@@ -2086,7 +2510,7 @@ mod tests {
         let crate_at = |pos: Vec3| Obb { pos, rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form };
         for (crate_, over) in [(target.0 + up * 0.5, 1.9), (target.0 + up * (HALF + RADIUS + 0.05) + Vec3::Y, HALF + RADIUS + 0.05)] {
             *world.boxes_mut() = vec![crate_at(crate_)];
-            let (pos, _) = place(walker, Shape::Box(Vec3::ONE), target, &mut world, &player, &current).expect("room");
+            let (pos, _) = place(walker, Shape::Box(Vec3::ONE), target, Map::SAME, &mut world, &player, &current).expect("room");
             let rise = (pos - target.0).dot(up);
             assert!((rise - over).abs() < 0.03 && (pos - target.0 - up * rise).length() < 1e-3, "{rise} up, {} aside", (pos - target.0 - up * rise).length());
         }
@@ -2169,7 +2593,7 @@ mod tests {
             let target = aim(&mut world, &player);
             let up = world.pull.up(target.0);
             for kind in [Spawnable::Cube, Spawnable::Creature(Species::Walker), Spawnable::Vehicle(Kind::Motorcycle)] {
-                let (pos, rot) = place(kind, s.shape(kind), target, &mut world, &player, &current).unwrap_or_else(|| panic!("{kind:?}: no room at {target:?}"));
+                let (pos, rot) = place(kind, s.shape(kind), target, Map::SAME, &mut world, &player, &current).unwrap_or_else(|| panic!("{kind:?}: no room at {target:?}"));
                 assert!((rot * Vec3::Y).dot(up) > 0.999 && (pos - target.0).normalize().dot(up) > 0.99, "{kind:?}: at {pos} up {}, the up there {up}", rot * Vec3::Y);
             }
         }
@@ -2279,5 +2703,388 @@ mod tests {
         for p in &built.pieces {
             assert!((p.rot * Vec3::Y).dot(p.pos.normalize()) > 0.99, "a plank's up {}", p.rot * Vec3::Y);
         }
+    }
+
+    /// Where the warp tool would put an end of `pair` (laid flat, if `flat`)
+    /// for `player` as they look now.
+    fn end_for(world: &mut CollisionWorld, player: &Player, pair: Pair, flat: bool) -> (Vec3, Quat) {
+        let aimed = aim_through(world, player.sight());
+        warp_end(world, player, &aimed, pair, flat, false)
+    }
+
+    /// The corners of an end of `pair` at `pos` turned `rot`.
+    fn corners(pair: Pair, (pos, rot): (Vec3, Quat)) -> [Vec3; 4] {
+        warp::Gate::new(pos, rot, pair.half()).corners()
+    }
+
+    /// A wall across the way at z = -10, from the floor at nought to 6 m up,
+    /// facing the onlooker.
+    fn wall() -> Vec<[Vec3; 3]> {
+        let p = |x: f32, y: f32| Vec3::new(x, y, -10.0);
+        vec![[p(-30.0, 0.0), p(30.0, 0.0), p(30.0, 6.0)], [p(-30.0, 0.0), p(30.0, 6.0), p(-30.0, 6.0)]]
+    }
+
+    #[test]
+    fn a_warps_end_goes_flat_on_a_wall_and_stood_or_laid_on_the_ground() {
+        let pair = Pair::default();
+        let half = pair.half();
+        let mut world = CollisionWorld::new([floor(0.0), wall()].concat(), 2.0);
+        // Looking level at the wall: flat on it, 2 cm off, its front out of
+        // it, its length upright, its middle where it's aimed.
+        let mut player = onlooker();
+        player.pitch = 0.0;
+        let end = end_for(&mut world, &player, pair, false);
+        assert!(corners(pair, end).iter().all(|c| (c.z - (-10.0 + OFF)).abs() < 1e-3), "{:?}", corners(pair, end));
+        assert!((end.1 * Vec3::Z).distance(Vec3::Z) < 1e-4 && (end.1 * Vec3::Y).distance(Vec3::Y) < 1e-4 && end.0.distance(Vec3::new(0.0, 1.7, -10.0 + OFF)) < 1e-3, "{end:?}");
+        // Aimed low on it: up out of the floor, its sill 2 cm over it.
+        player.pitch = -(1.4f32 / 10.0).atan();
+        let end = end_for(&mut world, &player, pair, false);
+        let low = corners(pair, end).iter().map(|c| c.y).fold(f32::MAX, f32::min);
+        assert!((low - OFF).abs() < 0.01 && (end.0.z - (-10.0 + OFF)).abs() < 1e-3 && (end.1 * Vec3::Z).distance(Vec3::Z) < 1e-4, "{end:?}");
+        // At the floor: stood on it like a door, its foot where it's aimed
+        // (2 cm over), its front to the player.
+        player.pitch = -0.2;
+        let ahead = -1.7 / 0.2f32.tan();
+        let end = end_for(&mut world, &player, pair, false);
+        let foot = end.0 - end.1 * Vec3::Y * half.y;
+        assert!(foot.distance(Vec3::new(0.0, OFF, ahead)) < 0.01 && (end.1 * Vec3::Y).distance(Vec3::Y) < 1e-4 && (end.1 * Vec3::Z).distance(Vec3::Z) < 1e-4, "{end:?}");
+        // Framed, its frame's foot is.
+        let framed = Pair { frame: true, ..pair };
+        let end = end_for(&mut world, &player, framed, false);
+        assert!(((end.0 - end.1 * Vec3::Y * (half.y + framed.bars().unwrap())).y - OFF).abs() < 1e-3, "{end:?}");
+        // Laid flat: on it, face up, its length away from the player.
+        let end = end_for(&mut world, &player, pair, true);
+        assert!(corners(pair, end).iter().all(|c| (c.y - OFF).abs() < 1e-3) && end.0.distance(Vec3::new(0.0, OFF, ahead)) < 0.01, "{end:?}");
+        assert!((end.1 * Vec3::Z).distance(Vec3::Y) < 1e-4 && (end.1 * Vec3::Y).distance(Vec3::NEG_Z) < 1e-4, "{end:?}");
+        // Turned a little, with "grid align": square to the eighth of a turn
+        // nearest the view.
+        player.yaw = 0.6;
+        let aimed = aim_through(&mut world, player.sight());
+        let (_, rot) = warp_end(&mut world, &player, &aimed, pair, false, true);
+        assert!((rot * Vec3::Z).distance(Vec3::new(1.0, 0.0, 1.0).normalize()) < 1e-4, "{}", rot * Vec3::Z);
+        // Nothing in reach: stood in mid-air where the crosshair is, facing
+        // back along the sight.
+        let mut open = CollisionWorld::new(floor(0.0), 2.0);
+        (player.yaw, player.pitch) = (0.0, 0.5);
+        let (eye, dir) = player.sight();
+        let end = end_for(&mut open, &player, pair, false);
+        assert!(end.0.distance(eye + dir * AHEAD) < 1e-4 && (end.1 * Vec3::Y).distance(Vec3::Y) < 1e-4 && (end.1 * Vec3::Z).distance(Vec3::Z) < 1e-4, "{end:?}");
+    }
+
+    #[test]
+    fn under_a_ceiling_a_warps_end_hangs_or_lies_and_on_a_slope_it_stands_upright() {
+        let pair = Pair::default();
+        let half = pair.half();
+        let mut hall = floor(0.0);
+        hall.extend(floor(5.0).into_iter().map(|[a, b, c]| [a, c, b]));
+        let mut world = CollisionWorld::new(hall, 2.0);
+        let mut player = onlooker();
+        player.pitch = 0.4;
+        // Hung from it like a door, its top 2 cm under it.
+        let end = end_for(&mut world, &player, pair, false);
+        let top = end.0 + end.1 * Vec3::Y * half.y;
+        assert!((top.y - (5.0 - OFF)).abs() < 1e-3 && (end.1 * Vec3::Y).distance(Vec3::Y) < 1e-4 && (end.1 * Vec3::Z).distance(Vec3::Z) < 1e-4, "{end:?}");
+        // Laid on it, face down, its length away.
+        let end = end_for(&mut world, &player, pair, true);
+        assert!(corners(pair, end).iter().all(|c| (c.y - (5.0 - OFF)).abs() < 1e-3), "{:?}", corners(pair, end));
+        assert!((end.1 * Vec3::Z).distance(Vec3::NEG_Y) < 1e-4 && (end.1 * Vec3::Y).distance(Vec3::NEG_Z) < 1e-4, "{end:?}");
+        // On ground rising away, a tenth: stood upright, its foot on it;
+        // laid flat, lying on it, 2 cm off.
+        let slope: Vec<[Vec3; 3]> = floor(0.0).into_iter().map(|t| t.map(|p| Vec3::new(p.x, -0.1 * p.z, p.z))).collect();
+        let mut hill = CollisionWorld::new(slope, 2.0);
+        player.pitch = -0.2;
+        let end = end_for(&mut hill, &player, pair, false);
+        let foot = end.0 - Vec3::Y * (half.y + OFF);
+        assert!((foot.y + 0.1 * foot.z).abs() < 1e-3 && (end.1 * Vec3::Y).distance(Vec3::Y) < 1e-4 && (end.1 * Vec3::Z).distance(Vec3::Z) < 1e-4, "{end:?}");
+        let end = end_for(&mut hill, &player, pair, true);
+        let off = |c: &Vec3| (c.y + 0.1 * c.z) / Vec3::new(0.0, 1.0, 0.1).length();
+        assert!(corners(pair, end).iter().all(|c| (off(c) - OFF).abs() < 1e-3), "{:?}", corners(pair, end).map(|c| off(&c)));
+    }
+
+    #[test]
+    fn on_the_side_of_a_ball_a_warps_end_stands_out_of_it_or_lies_on_it() {
+        let (mut world, _) = planetoid(20.0, None);
+        let pair = Pair::default();
+        let half = pair.half();
+        for out in [Vec3::X, Vec3::NEG_Y, Vec3::new(0.3, -0.5, 0.8).normalize()] {
+            let way = out.any_orthonormal_vector();
+            let player = looking(round(20.0, out, way, 4.0), round(20.0, out, way, 4.0).normalize(), round(20.0, out, way, 0.0));
+            let (point, normal) = aim(&mut world, &player);
+            let up = world.pull.up(point);
+            // Stood on it, along the up there, its foot where it's aimed,
+            // its front to the player.
+            let end = end_for(&mut world, &player, pair, false);
+            let foot = end.0 - end.1 * Vec3::Y * half.y;
+            assert!((end.1 * Vec3::Y).dot(up) > 0.9999 && foot.distance(point + up * OFF) < 1e-3, "{out}: {end:?}");
+            assert!((end.1 * Vec3::Z).dot(player.pos - end.0) > 0.0 && (end.1 * Vec3::Z).dot(up).abs() < 1e-4, "{out}: {end:?}");
+            // Laid on it: flat on the face of it there, 2 cm off; every
+            // corner just over the ball (curving away under them).
+            let end = end_for(&mut world, &player, pair, true);
+            let off = corners(pair, end).map(|c| (c - point).dot(normal));
+            let over = corners(pair, end).map(|c| c.length() - 20.0);
+            assert!((end.1 * Vec3::Z).dot(normal) > 0.9999 && off.iter().all(|h| (h - OFF).abs() < 1e-3), "{out}: {off:?}");
+            assert!(over.iter().all(|h| (0.0..0.15).contains(h)), "{out}: {over:?}");
+        }
+    }
+
+    #[test]
+    fn the_crosshair_is_followed_through_a_warp_and_with_none_in_the_way_is_where_it_was() {
+        // A floor 80 m square, a wall facing west at x = 30; and (later) a
+        // doorway of a pair: one end 5 m ahead of the onlooker, facing them,
+        // the other 20 m east, facing east.
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let mut tris = vec![[p(-40.0, 0.0, -40.0), p(-40.0, 0.0, 40.0), p(40.0, 0.0, 40.0)], [p(-40.0, 0.0, -40.0), p(40.0, 0.0, 40.0), p(40.0, 0.0, -40.0)]];
+        tris.extend([[p(30.0, 0.0, -40.0), p(30.0, 0.0, 40.0), p(30.0, 6.0, 40.0)], [p(30.0, 0.0, -40.0), p(30.0, 6.0, 40.0), p(30.0, 6.0, -40.0)]]);
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let mut player = onlooker();
+        let bits = |v: Vec3| v.to_array().map(f32::to_bits);
+        let plain = |world: &mut CollisionWorld, (eye, dir): (Vec3, Vec3)| match world.ray(eye, eye + dir * REACH) {
+            Some(hit) => (eye + dir * (REACH * hit.t), if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal }),
+            None => (eye + dir * 6.0, -dir),
+        };
+        // With no warps (and with them, out of the way): just as a plain ray
+        // has it, to the last bit.
+        let door = |at: Vec3, front: Vec3| warp::Gate::new(at, warp::facing(front, Vec3::Y, Vec3::NEG_Z), Vec2::new(0.7, 1.1));
+        let doorway = warp::Warps::with_pairs(&[(door(p(0.0, 1.2, -5.0), Vec3::Z), door(p(20.0, 1.2, 0.0), Vec3::X))]);
+        for warps in [warp::Warps::default(), doorway.clone()] {
+            world.warps = warps;
+            for (yaw, pitch) in [(0.0, -0.2), (0.6, 0.0), (-0.4, 0.7), (1.2, -0.05)] {
+                (player.yaw, player.pitch) = (yaw, pitch);
+                // (Turned, the sight goes by the doorway.)
+                if world.warps.is_empty() || yaw != 0.0 {
+                    let (a, b) = (aim_along(&mut world, player.sight()), plain(&mut world, player.sight()));
+                    assert!(bits(a.0) == bits(b.0) && bits(a.1) == bits(b.1), "{yaw} {pitch}: {a:?} and {b:?}");
+                }
+            }
+        }
+        // Looking level through the doorway: out of the far end going east,
+        // and on to the wall; the way out of it facing back along the sight
+        // there.
+        (player.yaw, player.pitch) = (0.0, 0.0);
+        let aimed = aim_through(&mut world, player.sight());
+        assert!(aimed.point.distance(p(30.0, 1.7, 0.0)) < 1e-3 && aimed.normal.distance(Vec3::NEG_X) < 1e-4, "{aimed:?}");
+        assert!(aimed.way.distance(Vec3::X) < 1e-4 && aimed.hit.is_some() && aimed.map.dir(Vec3::NEG_Z).distance(Vec3::X) < 1e-4, "{aimed:?}");
+        assert_eq!(aim_along(&mut world, player.sight()), (aimed.point, aimed.normal));
+        // Something put there faces as the view does there (east); a crate
+        // stood on the floor past the far end does too.
+        let (frame, yaw) = stance_seen(&world, &player, aimed.point, aimed.map);
+        assert!(frame.level() && frame.facing(yaw).distance(Vec3::X) < 1e-4, "{}", frame.facing(yaw));
+        player.pitch = -0.12;
+        let aimed = aim_through(&mut world, player.sight());
+        assert!(aimed.point.y.abs() < 1e-3 && aimed.point.x > 20.0 && aimed.normal.distance(Vec3::Y) < 1e-4, "{aimed:?}");
+        let (frame, yaw) = stance_seen(&world, &player, aimed.point, aimed.map);
+        let rot = stood(Spawnable::Cube, frame, yaw);
+        assert!((rot * Vec3::NEG_Z).distance(Vec3::X) < 1e-4);
+        // In mid-air through it: 6 m along the sight as it goes on.
+        world = CollisionWorld::new(floor(-100.0), 2.0);
+        world.warps = doorway;
+        player.pitch = 0.0;
+        let aimed = aim_through(&mut world, player.sight());
+        assert!(aimed.hit.is_none() && aimed.point.distance(p(20.0 + 1.0, 1.7, 0.0)) < 1e-2 && aimed.normal.distance(Vec3::NEG_X) < 1e-4, "{aimed:?}");
+    }
+
+    /// A world for the warp tool's systems and the spawn menu's own (for
+    /// Z), and the props', as the game has them: a floor 100 m square at
+    /// nought, solid to the simulation too; `player` looking about it; the
+    /// warp tool picked.
+    fn warp_yard(player: Player) -> World {
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(16));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+        w.insert_resource(crate::possess::Possession::default());
+        w.insert_resource(player);
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let tris = vec![[at(-50.0, -50.0), at(-50.0, 50.0), at(50.0, 50.0)], [at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)]];
+        w.insert_resource(CollisionWorld::new(tris.clone(), 2.0));
+        w.insert_resource(crate::gravity::Grip::default());
+        w.insert_resource(crate::sfx::Sfx::default());
+        w.insert_resource(crate::effects::Effects::default());
+        w.insert_resource(crate::effects::Gibs::default());
+        w.insert_resource(crate::physics::PhysicsSettings::default());
+        w.insert_resource(crate::props::PhysicsReadout::default());
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Assets::<StandardMaterial>::default());
+        w.insert_resource(PropAssets::blank());
+        w.insert_resource(WarpLooks::blank());
+        w.insert_resource(crate::vehicles::Driving::default());
+        w.insert_resource(crate::warps::Ends::default());
+        w.insert_resource(EnemySettings::default());
+        w.insert_resource(CreatureRng(crate::maze::Rng::new(1)));
+        let mut props = Props::default();
+        props.physics.set_world(&tris);
+        w.insert_resource(props);
+        w.insert_resource(SpawnSettings { chosen: Spawnable::Warp, ..default() });
+        let mut gizmos = GizmoConfigStore::default();
+        gizmos.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
+        w.insert_resource(gizmos);
+        w
+    }
+
+    /// A frame of the warp tool (with a right click, if `click`; its ghost
+    /// drawn), and the warps' ends put in the collision world, as they are
+    /// by the next frame.
+    fn tool_frame(w: &mut World, click: bool) {
+        if click {
+            w.resource_mut::<SpawnSettings>().request = Some(Spawnable::Warp);
+        }
+        w.run_system_once(warp_tool).unwrap();
+        w.run_system_once(crate::warps::sync).unwrap();
+        w.run_system_once(show_warp).unwrap();
+    }
+
+    /// Z, as the spawn menu sees to it; then a frame of the tool.
+    fn take_back(w: &mut World) {
+        w.resource_mut::<SpawnSettings>().undo = true;
+        w.run_system_once(spawn).unwrap();
+        tool_frame(w, false);
+    }
+
+    /// The warps' ends there are.
+    fn ends(w: &mut World) -> Vec<(Entity, Warp)> {
+        let mut all: Vec<(Entity, Warp)> = w.query::<(Entity, &Warp)>().iter(w).map(|(e, warp)| (e, *warp)).collect();
+        all.sort_by_key(|(e, _)| *e);
+        all
+    }
+
+    #[test]
+    fn two_clicks_make_a_pair_and_z_or_another_tool_takes_back_an_end_on_its_own() {
+        let mut w = warp_yard(onlooker());
+        w.resource_mut::<SpawnSettings>().pair = Pair { size: Vec2::new(2.0, 3.0), ..default() };
+        // One click: an end, on its own, closed.
+        tool_frame(&mut w, true);
+        let lone = w.resource::<SpawnSettings>().lone.expect("an end down");
+        assert!(ends(&mut w).len() == 1 && w.get::<Spawned>(lone).is_some() && !w.resource::<CollisionWorld>().warps.open(0));
+        // Z: gone, and forgotten.
+        take_back(&mut w);
+        assert!(ends(&mut w).is_empty() && w.resource::<SpawnSettings>().lone.is_none());
+        // Two clicks, turned between: two ends, each the other's twin, made
+        // as the options say, both open; the pair picked. One Z takes back
+        // both.
+        tool_frame(&mut w, true);
+        w.resource_mut::<Player>().yaw += 0.6;
+        tool_frame(&mut w, true);
+        let all = ends(&mut w);
+        assert_eq!(all.len(), 2);
+        let ((a, wa), (b, wb)) = if all[0].1.first { (all[0], all[1]) } else { (all[1], all[0]) };
+        assert!(wa.twin == Some(b) && wb.twin == Some(a) && wa.first && !wb.first, "{all:?}");
+        assert!(all.iter().all(|(_, warp)| warp.pair.size == Vec2::new(2.0, 3.0) && warp.open()));
+        let world = w.resource::<CollisionWorld>();
+        assert!(world.warps.gates().len() == 2 && (0..2).all(|i| world.warps.open(i)) && world.warps.gates()[0].half == Vec2::new(1.0, 1.5));
+        let s = w.resource::<SpawnSettings>();
+        assert!(s.selected == Some(a) && s.lone.is_none());
+        assert!(matches!(s.history.as_slice(), [Undo::Spawned(Spawnable::Warp, things)] if things[..] == [a, b]));
+        take_back(&mut w);
+        assert!(ends(&mut w).is_empty() && w.resource::<SpawnSettings>().selected.is_none());
+        // An end down, and another tool picked: it goes, nothing to take back.
+        tool_frame(&mut w, true);
+        assert_eq!(ends(&mut w).len(), 1);
+        w.resource_mut::<SpawnSettings>().chosen = Spawnable::Cube;
+        tool_frame(&mut w, false);
+        assert!(ends(&mut w).is_empty() && w.resource::<SpawnSettings>().history.is_empty() && w.resource::<SpawnSettings>().lone.is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_warp_picks_its_pair_and_changing_the_options_changes_it() {
+        let mut w = warp_yard(onlooker());
+        let framed = Pair { frame: true, ..default() };
+        w.resource_mut::<SpawnSettings>().pair = framed;
+        tool_frame(&mut w, true);
+        w.resource_mut::<Player>().yaw += 0.6;
+        tool_frame(&mut w, true);
+        tool_frame(&mut w, false);
+        assert_eq!(w.resource::<CollisionWorld>().boxes().len(), 8);
+        // "New pair": let go of, the options are the next pair's.
+        {
+            let mut s = w.resource_mut::<SpawnSettings>();
+            (s.selected, s.pair) = (None, Pair { size: Vec2::new(5.0, 0.5), ..default() });
+        }
+        tool_frame(&mut w, false);
+        assert!(ends(&mut w).iter().all(|(_, e)| e.pair == framed));
+        // A click on the first end, looked at: its pair picked, its options
+        // loaded (and nothing put down).
+        let first = ends(&mut w).into_iter().find(|(_, e)| e.first).expect("a first end").0;
+        let middle = w.get::<Transform>(first).unwrap().translation;
+        {
+            let mut p = w.resource_mut::<Player>();
+            let d = (middle - p.eye()).normalize();
+            (p.yaw, p.pitch) = (Frame::LEVEL.yaw(d), d.y.asin());
+        }
+        tool_frame(&mut w, true);
+        assert_eq!(ends(&mut w).len(), 2);
+        let s = w.resource::<SpawnSettings>();
+        assert!(s.selected == Some(first) && s.pair == framed && s.lone.is_none(), "{:?} {:?}", s.selected, s.pair);
+        // Wider: both ends, where they are.
+        w.resource_mut::<SpawnSettings>().pair.size.x = 3.0;
+        tool_frame(&mut w, false);
+        tool_frame(&mut w, false);
+        assert!(ends(&mut w).iter().all(|(_, e)| e.pair.size == Vec2::new(3.0, 2.2) && e.pair.frame), "{:?}", ends(&mut w));
+        assert!(w.resource::<CollisionWorld>().warps.gates().iter().all(|g| g.half == Vec2::new(1.5, 1.1)));
+        assert_eq!(w.get::<Transform>(first).unwrap().translation, middle);
+        // Unframed: the frames' bars gone.
+        w.resource_mut::<SpawnSettings>().pair.frame = false;
+        tool_frame(&mut w, false);
+        tool_frame(&mut w, false);
+        assert!(ends(&mut w).iter().all(|(_, e)| !e.pair.frame) && w.resource::<CollisionWorld>().boxes().is_empty());
+        // A click on the other pair's... on nothing: a new pair begun, as the
+        // options say, the one picked let go of.
+        w.resource_mut::<Player>().pitch = -0.6;
+        tool_frame(&mut w, true);
+        assert_eq!(ends(&mut w).len(), 3);
+        let s = w.resource::<SpawnSettings>();
+        assert!(s.selected.is_none() && s.lone.is_some());
+    }
+
+    #[test]
+    fn a_framed_warp_is_joined_to_and_nothing_is_joined_through_one() {
+        let mut w = warp_yard(onlooker());
+        // Two crates, one near, one past a doorway of framed ends (both
+        // facing the onlooker's way back: in at the first's front, out of
+        // the second's, going back towards z = 0).
+        let made = w
+            .run_system_once(|mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>, looks: Res<WarpLooks>| {
+                let near = props::spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(-2.0, 0.5, -3.0), Quat::IDENTITY);
+                let far = props::spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(20.0, 0.5, -3.0), Quat::IDENTITY);
+                let rot = warp::facing(Vec3::Z, Vec3::Y, Vec3::NEG_Z);
+                let ends = crate::warps::spawn_pair(&mut commands, &looks, &mut meshes, &mut props, Pair { frame: true, ..default() }, (Vec3::new(0.0, 1.2, -6.0), rot), (Vec3::new(20.0, 1.2, -6.0), rot));
+                (near, far, ends)
+            })
+            .unwrap();
+        let (near, far, [doorway, _]) = made;
+        w.run_system_once(crate::props::simulate).unwrap();
+        w.run_system_once(crate::vehicles::register).unwrap();
+        w.run_system_once(crate::warps::sync).unwrap();
+        // Right clicked with `tool` on what's at `at` (the player looking
+        // there): what it says.
+        let click = |w: &mut World, tool: Spawnable, at: Vec3| -> String {
+            {
+                let mut p = w.resource_mut::<Player>();
+                let d = (at - p.eye()).normalize();
+                (p.yaw, p.pitch) = (Frame::LEVEL.yaw(d), d.y.asin());
+            }
+            let used = move |mut s: ResMut<SpawnSettings>, mut world: ResMut<CollisionWorld>, p: Res<Player>, mut props: ResMut<Props>, bodies: Query<&props::Prop>, creatures: Query<(Entity, &Creature)>| {
+                use_tool(tool, &mut s, &mut world, &p, &mut props, &bodies, &creatures)
+            };
+            w.run_system_once(used).unwrap()
+        };
+        let rope = Spawnable::Joint(Joint::Rope);
+        // The near crate, then the far one seen through the doorway: not.
+        assert_eq!(click(&mut w, rope, Vec3::new(-2.0, 0.6, -2.5)), "Rope: now right click what to join it to (or the world)");
+        assert_eq!(click(&mut w, rope, Vec3::new(0.0, 1.0, -6.0)), "Can't join through a warp");
+        assert!(w.resource::<Props>().joins.is_empty() && w.resource::<SpawnSettings>().first.is_some_and(|f| f.0 == near));
+        // To the doorway's frame (its side bar): a rope from the crate to it.
+        assert_eq!(click(&mut w, rope, Vec3::new(0.73, 1.2, -6.0)), "Rope made");
+        let joins = &w.resource::<Props>().joins;
+        assert!(joins.len() == 1 && joins[0].a == near && joins[0].b == Some(doorway), "{:?}", joins.iter().map(|j| (j.a, j.b)).collect::<Vec<_>>());
+        // From the doorway's frame: to the world, nothing to do; to the far
+        // crate through it, not; welded to the near one, made.
+        let weld = Spawnable::Joint(Joint::Weld);
+        assert!(click(&mut w, weld, Vec3::new(0.73, 1.0, -6.0)).starts_with("Weld: now right click"));
+        assert!(click(&mut w, weld, Vec3::new(-6.0, 0.0, -6.0)).starts_with("That warp's held where it is already"));
+        assert_eq!(click(&mut w, weld, Vec3::new(0.0, 1.0, -6.0)), "Can't join through a warp");
+        assert_eq!(click(&mut w, weld, Vec3::new(-2.0, 0.6, -2.5)), "Weld made");
+        assert!(w.resource::<Props>().joins.len() == 2 && w.get::<props::Prop>(far).is_some());
     }
 }
