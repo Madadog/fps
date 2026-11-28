@@ -335,6 +335,17 @@ impl Kind {
         self != Kind::Skateboard
     }
 
+    /// Turned back over ([`Vehicle::flip`]): how fast it's lifted (m/s),
+    /// and turned upright (how much of the way there a second, and at the
+    /// most, rad/s). The skateboard's flipped over in a small, quick hop,
+    /// as with a foot.
+    fn righting(self) -> (f32, f32, f32) {
+        match self {
+            Kind::Skateboard => (1.0, 8.0, 14.0),
+            _ => (1.5, 2.5, 3.0),
+        }
+    }
+
     /// How high over the ground under it (m) a creature driving it feels
     /// ahead for walls in its way: the skateboard's as low as a curb (its
     /// wheels go up no higher); closer than a rail's thick (8 cm) as high
@@ -523,6 +534,16 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// If `at` (in its frame) is out of its body (its boxes), how high its
+    /// body is under it (the middle of the box it's over), where it is.
+    fn out_of_body(&self, at: Vec3) -> Option<f32> {
+        let inside = |b: &Solid, p: Vec3| (b.turn.inverse() * (p - b.at)).abs().cmple(b.half).all();
+        if self.boxes.iter().any(|b| inside(b, at)) {
+            return None;
+        }
+        self.boxes.iter().find(|b| inside(b, Vec3::new(at.x, b.at.y, at.z))).map(|b| b.at.y)
+    }
+
     /// Where the foot goes on pedal `k`: a car's brake (0) and throttle
     /// (1), under the feet, and its clutch (2), left of them (the
     /// helicopter's: left and right); and where that pedal's hinged, at the
@@ -907,7 +928,7 @@ const SKATEBOARD: Spec = Spec {
     camera: (1.5, 3.5),
     leans: true,
     weight: 0.08,
-    reach: (0.2, 0.06, 0.03),
+    reach: (0.2, 0.25, 0.03),
     pushed: true,
 };
 
@@ -1002,6 +1023,9 @@ const REACH_DOWN: f32 = 0.35;
 /// (m), and how much of the bounce its damper takes (1: none). Pressed in
 /// further than [`BUMP`], it stiffens sharply.
 const SAG: f32 = 0.1;
+/// Where its springs reach past its body (the skateboard), how hard they
+/// push it up at the most, besides stopping it (g).
+const SPRING_LIFT: f32 = 2.0;
 const DAMPING: f32 = 0.7;
 const BUMP: f32 = 0.25;
 /// Wheels pulling towards a surface (the setting) press it as hard as this
@@ -1021,6 +1045,10 @@ const BALANCE: (f32, f32) = (8.0, 1.0);
 /// (per (m/s)²).
 const CARVE: f32 = 0.18;
 const PUSHED: (f32, f32) = (0.15, 0.004);
+/// Slower than this along the ground (m/s) and turning slower than this
+/// (rad/s), on ground less steep than this (the share of its weight
+/// pulling it along it), the skateboard's held still.
+const STILL: (f32, f32, f32) = (0.05, 0.05, 0.02);
 /// A kickflip: how fast it pops up off the ground (m/s), how long its spin
 /// takes (s), how far up towards its rider's feet the board comes as it
 /// spins, and how far they hop up off it (the hips, and the feet tucked
@@ -2093,7 +2121,13 @@ impl Vehicle {
             let mount = f.pos + f.rot * Vec3::new(x, above, z);
             let reach = above + below;
             let facing = if c.stick > 0.0 { 0.0 } else { 0.3 };
-            let Some((dist, normal, other)) = physics.cast(mount, -up, reach, me).filter(|(_, n, _)| n.dot(up) > facing) else {
+            // (Where it starts feeling from is out of its body (the
+            // skateboard's, over its deck): with the way out there from its
+            // body not clear, as lying wheels up on the ground, what it'd
+            // feel is the ground from underneath, not under its wheels.)
+            let out = s.out_of_body(Vec3::new(x, above, z));
+            let through = out.is_some_and(|from| physics.cast(f.pos + f.rot * Vec3::new(x, from, z), up, above - from, me).is_some());
+            let Some((dist, normal, other)) = physics.cast(mount, -up, reach, me).filter(|(_, n, _)| n.dot(up) > facing && !through) else {
                 self.travel[k] = -below;
                 continue;
             };
@@ -2104,6 +2138,11 @@ impl Vehicle {
             let closing = -(f.point_vel(at) - ground).dot(normal);
             let hard = 1.0 + 10.0 * ((pressed - bump) / (above - bump)).max(0.0);
             let push = ((stiff * (SAG + pressed) + damp * closing) * hard).max(0.0);
+            // (Its body within its springs' reach (the skateboard's deck),
+            // landing hard it's down on that as they're pressed in: they
+            // stop it, and hold it up a little more than its weight, and no
+            // more; else the two together throw it back up.)
+            let push = if out.is_some() { push.min(share * (closing.max(0.0) / h + GRAVITY * SPRING_LIFT)) } else { push };
             // Sticking, it's pulled to the surface besides: as much more as
             // gravity doesn't press it there.
             let weighed = normal.dot(f.pull.up) * f.pull.strength;
@@ -2288,6 +2327,20 @@ impl Vehicle {
                 f.ang += fwd * (-over * BALANCE.0 - f.ang.dot(fwd));
             }
         }
+        // (The skateboard, let be all but still on the level, is held there
+        // by its wheels' bearings, rather than creeping off as its rider
+        // keeps it level: not on a slope, where it rolls away.)
+        if s.pushed && throttle == 0.0 && !c.handbrake {
+            let normal = touching.iter().map(|w| w.normal).sum::<Vec3>().normalize_or(up);
+            let ground = touching[0].ground;
+            let rel = f.vel - ground;
+            let (along, turn) = (rel - normal * rel.dot(normal), f.ang.dot(normal));
+            let level = (fall - normal * fall.dot(normal)).length() < STILL.2 * GRAVITY * h;
+            if level && along.length() < STILL.0 && turn.abs() < STILL.1 {
+                f.vel -= along;
+                f.ang -= normal * turn;
+            }
+        }
     }
 
     /// The wheels turned on by a step of `h`: those on the ground (`rolling`:
@@ -2327,8 +2380,12 @@ impl Vehicle {
         // (Upright for the way up where it is, and lifted along it.)
         let stood = Frame::upright(f.pull.up);
         let up = f.rot * Vec3::Y;
+        let (lift, rate, most) = self.kind.righting();
+        // (Upright: done, no longer tumbling over, to drop onto its wheels
+        // level.)
         if stood.rise(up) > 0.97 {
             self.flipping = false;
+            f.ang = stood.up() * f.ang.dot(stood.up());
             return;
         }
         let fwd = f.rot * Vec3::NEG_Z;
@@ -2337,9 +2394,9 @@ impl Vehicle {
         let d = upright * f.rot.inverse();
         let d = if d.w < 0.0 { -d } else { d };
         let (axis, angle) = d.to_axis_angle();
-        f.ang = (axis * angle * 2.5).clamp_length_max(3.0);
+        f.ang = (axis * angle * rate).clamp_length_max(most);
         let v = stood.local(f.vel);
-        f.vel = stood.out(Vec3::new(v.x * 0.9, v.y.max(1.5 + GRAVITY * h), v.z * 0.9));
+        f.vel = stood.out(Vec3::new(v.x * 0.9, v.y.max(lift + GRAVITY * h), v.z * 0.9));
     }
 
     /// The helicopter.
@@ -14833,6 +14890,52 @@ mod tests {
         let mut near = Vehicle::new(Kind::Sedan, Vec3::Y * 10.0, Quat::IDENTITY);
         near.frame = Frame::upright(Vec3::Y);
         assert!(!crowded(&near, &far, PARK_GAP) && !crowded(&far, &near, PARK_GAP));
+    }
+
+    #[test]
+    fn a_skateboard_dropped_lands_on_its_wheels_and_rolls_on() {
+        // Off a ledge as high as a man, or further: down on its wheels, not
+        // thrown back up off them (its deck and its springs both stopping
+        // it), nor over; going on as it went.
+        for high in [0.5, 1.0, 2.0, 3.0] {
+            let mut world = floor(Vec::new());
+            let mut v = Vehicle::new(Kind::Skateboard, Vec3::new(0.0, high, 0.0), Quat::IDENTITY);
+            v.vel = Vec3::NEG_Z * 5.0;
+            let (mut down, mut back) = (false, 0.0f32);
+            for _ in 0..120 {
+                world.frame(&mut v, NOTHING, true);
+                down |= v.pos.y < 0.02;
+                if down {
+                    back = back.max(v.pos.y);
+                }
+            }
+            let rolling = -v.vel.z;
+            assert!(back < 0.1 && (v.rot * Vec3::Y).y > 0.97 && rolling > 4.0, "from {high} m: back up {back} m, up {}, going {rolling}", v.rot * Vec3::Y);
+        }
+    }
+
+    #[test]
+    fn a_skateboard_lying_wheels_up_is_overturned_and_turned_back_over() {
+        // (Thin as it is, the ground's where its wheels start feeling from:
+        // they don't feel it from underneath.) Turned back over: on its
+        // wheels again.
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(Kind::Skateboard, Vec3::new(0.0, 1.0, 0.0), Quat::from_rotation_z(PI));
+        run(&mut v, &mut world, NOTHING, 2.0);
+        assert!(v.overturned() && !v.grounded && v.pos.y < 0.2, "at {} grounded {} travel {:?}", v.pos, v.grounded, v.travel);
+        // (In a small hop, as with a foot: not lifted up past a knee.)
+        v.flip();
+        let mut high = 0.0f32;
+        for _ in 0..180 {
+            world.frame(&mut v, NOTHING, true);
+            high = high.max(v.pos.y);
+        }
+        assert!(high < 0.5, "lifted {high} m");
+        assert!(!v.overturned() && !v.flipping() && v.grounded && (v.rot * Vec3::Y).y > 0.97, "at {} up {}", v.pos, v.rot * Vec3::Y);
+        // Left be on its wheels, it stays put.
+        let at = v.pos;
+        run(&mut v, &mut world, NOTHING, 10.0);
+        assert!(v.pos.distance(at) < 0.02, "crept from {at} to {}", v.pos);
     }
 
     #[test]

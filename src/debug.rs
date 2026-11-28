@@ -96,7 +96,8 @@
 //!   behind one does nothing), worn down to a share of
 //!   their health with a number, as by shots all over them
 //!   (sedan:7:ahead:0.3), the arthropod as it was first drawn with the
-//!   extra `drawn` (else as it usually is); cubes at the same
+//!   extra `drawn` (else as it usually is), upside down (dropped from a
+//!   little way up) with `over`; cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
 //!   guide), ride (the ride acceleration); spawn (any spawn menu item's name:
 //!   what right click spawns: a weapon by its short name, box:NAME for
@@ -1821,6 +1822,11 @@ fn shoot(
                         let Some((at, _, frame)) = crate::spawn::over_ground(&mut world, from, player.frame, by, 6.0, false) else { continue };
                         Vehicle::stood(vehicle, at + frame.up() * 0.03, frame.turned(player.yaw + turn), &world.pull)
                     };
+                    // (`over`: upside down, dropped from a little way up.)
+                    let mut v = v;
+                    if rest.contains(&"over") {
+                        (v.pos, v.rot) = (v.pos + v.up() * 0.3, v.rot * Quat::from_rotation_z(std::f32::consts::PI));
+                    }
                     let drawn = rest.contains(&"drawn").then_some(true);
                     let e = vehicles::spawn_as(&mut commands, assets, v, &mut rng.0, drawn);
                     name(&mut shot, e);
