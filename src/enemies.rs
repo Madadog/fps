@@ -457,7 +457,7 @@ impl Route {
 
     /// Whether point `k` is the one past a warp's end it heads for, the
     /// next being where it comes out.
-    fn into_warp(&self, k: usize) -> bool {
+    fn enters_warp(&self, k: usize) -> bool {
         !self.through.is_empty() && self.through.iter().any(|t| t.0 == k + 1)
     }
 
@@ -4789,7 +4789,7 @@ impl Brain {
         let flat = |p: Vec3| f.local(p).xz();
         let at = flat(self.body.pos);
         // (Not past a warp's end: what's beyond is elsewhere.)
-        while !self.route.into_warp(self.next)
+        while !self.route.enters_warp(self.next)
             && let (Some(a), Some(b)) = (self.route.get(self.next), self.route.get(self.next + 1))
         {
             let along = flat(*b) - flat(*a);
@@ -4901,7 +4901,7 @@ impl Brain {
         while let Some(&p) = self.route.get(self.next) {
             // (Never the point past a warp's end it's heading for: going
             // through takes it on to where it comes out first.)
-            if self.route.into_warp(self.next) {
+            if self.route.enters_warp(self.next) {
                 return Some(p);
             }
             let d = p - self.body.pos;
@@ -5628,13 +5628,17 @@ fn think(
 
 /// Ways through the warps for the creatures to find their way by
 /// ([`procedural::NavGraph::links`]): for each end, where it was first seen
-/// standing where it is and how long it's stood there since (s); and the
+/// standing where it is and how long it's stood there since (s); the
 /// ends the ways were last made for, as they were then (by their ids, with
-/// whether each was open).
+/// whether each was open); and what's solid as last seen
+/// ([`crate::edit::Edits::changes`]), how long it's been so (s), and as it
+/// was when the ways were last made.
 #[derive(Resource, Default)]
 struct WarpLinks {
     still: Vec<(u64, Vec3, Quat, f32)>,
     made: Vec<(u64, Vec3, Quat, Vec2, bool)>,
+    solid: (u32, f32),
+    built: u32,
 }
 
 /// A warp's end that's stood this long (s) is linked into the nav graph;
@@ -5645,18 +5649,24 @@ const STILL: (f32, f32, f32) = (0.5, 0.05, 0.02);
 /// warps' ends change (put up, taken down, opened, closed, moved more than
 /// a little, a pair altered), of those that have stood still a moment
 /// ([`STILL`]: one carried or falling has none till then); gone with them.
+/// And again once what's solid has changed and then been left alone as long
+/// (the ground raised under an end, a wall put up in front of one, a
+/// building built again with its nodes: not at every touch of a brush).
 /// None in a maze (it has no graph), where creatures go after what they see
 /// through a warp by sight alone.
-fn link_warps(time: Res<Time>, current: Option<ResMut<CurrentWorld>>, mut world: ResMut<CollisionWorld>, mut state: ResMut<WarpLinks>) {
+fn link_warps(time: Res<Time>, current: Option<ResMut<CurrentWorld>>, mut world: ResMut<CollisionWorld>, edits: Option<Res<crate::edit::Edits>>, mut state: ResMut<WarpLinks>) {
     let Some(mut current) = current else { return };
     if current.is_changed() {
         // (A new world: none made for it yet.)
         *state = WarpLinks::default();
     }
+    let dt = time.delta_secs();
+    let changes = edits.map_or(0, |e| e.changes());
+    state.solid = if changes == state.solid.0 { (changes, state.solid.1 + dt) } else { (changes, 0.0) };
     if world.warps.is_empty() && state.still.is_empty() && state.made.is_empty() {
+        state.built = changes;
         return;
     }
-    let dt = time.delta_secs();
     let warps = &world.warps;
     let was = std::mem::take(&mut state.still);
     state.still = warps
@@ -5671,14 +5681,20 @@ fn link_warps(time: Res<Time>, current: Option<ResMut<CurrentWorld>>, mut world:
     let linked = |i: u32| ready(i) && ready(warps.gates()[i as usize].twin);
     let made: Vec<(u64, Vec3, Quat, Vec2, bool)> =
         (0..warps.gates().len() as u32).filter(|i| linked(*i)).map(|i| (state.still[i as usize].0, state.still[i as usize].1, state.still[i as usize].2, warps.gates()[i as usize].half, warps.open(i))).collect();
-    if made == state.made {
+    let ids: Vec<bool> = (0..warps.gates().len() as u32).map(linked).collect();
+    // (What's solid, left alone since it changed: not in the middle of a
+    // stroke.)
+    let settled = state.solid.1 >= STILL.0;
+    if made == state.made && (state.built == changes || !settled) {
         return;
+    }
+    if settled {
+        state.built = changes;
     }
     let Level::Procedural(w) = &mut current.bypass_change_detection().level else {
         state.made = made;
         return;
     };
-    let ids: Vec<bool> = (0..warps.gates().len() as u32).map(|i| linked(i)).collect();
     let (links, cut) = w.nav.warp_links(&mut world, |i| ids.get(i as usize).copied().unwrap_or(false));
     w.nav.set_links(links, cut);
     state.made = made;
@@ -11018,7 +11034,7 @@ mod tests {
                     // (On along its way from where it comes out, the wall's
                     // far side, there: not still heading into the warp.)
                     through = through.or(Some(k as f32 * DT));
-                    assert!(!b.route.into_warp(b.next) && b.route.get(b.next).is_none_or(|p| p.x > 0.0), "heading for {:?}", b.route.get(b.next));
+                    assert!(!b.route.enters_warp(b.next) && b.route.get(b.next).is_none_or(|p| p.x > 0.0), "heading for {:?}", b.route.get(b.next));
                 }
                 edge += if b.at_edge { DT } else { 0.0 };
                 if melee(&out) || b.body.pos.distance(player.pos) < 1.5 {
@@ -11062,6 +11078,55 @@ mod tests {
             let far = pair(Vec3::new(-14.0, 1.1, 22.0), Vec3::NEG_X, Vec3::new(14.0, 1.1, -22.0), Vec3::X, DOOR, true);
             let (current, mut world) = field(&[WALL], far);
             assert!(!nav(&current).links.is_empty() && !plans_through(&current, &mut world, from, to));
+        }
+
+        #[test]
+        fn the_ways_through_warps_are_made_for_ends_that_stand_still_and_again_once_the_world_about_them_has_changed() {
+            use bevy::ecs::schedule::Schedule;
+            let ends = |z: f32| pair(Vec3::new(-2.0, 1.1, z), Vec3::NEG_X, Vec3::new(2.0, 1.1, z), Vec3::X, DOOR, true);
+            let (mut current, world) = field(&[WALL], ends(6.0));
+            if let Level::Procedural(w) = &mut current.level {
+                w.nav.set_links(Vec::new(), Vec::new());
+            }
+            let mut w = World::new();
+            w.insert_resource(current);
+            w.insert_resource(world);
+            w.insert_resource(Time::<()>::default());
+            w.init_resource::<WarpLinks>();
+            w.init_resource::<crate::edit::Edits>();
+            let mut schedule = Schedule::default();
+            schedule.add_systems(link_warps);
+            // (A frame, a tenth of a second long: the ways there are after.)
+            let mut frame = |w: &mut World| {
+                w.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(100));
+                schedule.run(w);
+                nav(w.resource::<CurrentWorld>()).links.len()
+            };
+            // Just put up: none till they've stood a moment; then in by
+            // either face of each.
+            assert_eq!((0..3).map(|_| frame(&mut w)).max(), Some(0));
+            assert_eq!((0..5).map(|_| frame(&mut w)).last(), Some(4));
+            // Carried along: none while it moves, nor till it's stood again.
+            for k in 1..=5 {
+                w.resource_mut::<CollisionWorld>().warps = ends(6.0 + 0.2 * k as f32);
+                assert_eq!(frame(&mut w), 0, "moved {k} times");
+            }
+            assert_eq!((0..3).map(|_| frame(&mut w)).max(), Some(0));
+            assert_eq!((0..5).map(|_| frame(&mut w)).last(), Some(4));
+            // A block put up against the front of the west end, the brush
+            // still at work on it for a while after: the ways as they were
+            // till it's been left alone a moment, then only those in by the
+            // ends' backs, between them and the wall.
+            let tris = block(Vec3::new(-3.4, 0.0, 6.0), Vec3::new(-2.6, 3.0, 8.0));
+            w.resource_mut::<CollisionWorld>().add_triangles(&tris, 0);
+            for _ in 0..8 {
+                w.resource_mut::<crate::edit::Edits>().unsettle(&tris);
+                assert_eq!(frame(&mut w), 4);
+            }
+            assert_eq!((0..3).map(|_| frame(&mut w)).min(), Some(4));
+            assert_eq!((0..5).map(|_| frame(&mut w)).last(), Some(2));
+            let links = &nav(w.resource::<CurrentWorld>()).links;
+            assert!(links.iter().all(|l| l.into[0].x.abs() < 2.0 && l.out.x.abs() < 2.0), "{links:?}");
         }
 
         #[test]

@@ -489,6 +489,9 @@ impl NavGraph {
                 adj.retain(|(_, to)| !out[*to as usize]);
             }
         }
+        // (Nor through a warp: those are made again for the graph as it's
+        // left, by whoever made them.)
+        self.links.retain(|l| !out[l.a as usize] && !out[l.b as usize]);
         self.free.extend(gone.iter().rev());
         self.grid.take();
     }
@@ -871,7 +874,7 @@ impl NavGraph {
             let ground = ground_under(world, g.pos + level * LINE_UP, up, g.half.max_element() + 1.5)?;
             let start = ground + up * middle;
             let t = g.front(start) / g.normal().dot(level);
-            if !(t > 0.0) {
+            if t.is_nan() || t <= 0.0 {
                 return None;
             }
             let cross = start - level * t;
@@ -1408,6 +1411,7 @@ mod tests {
     /// which way its front faces, and how big), and a grid of nodes 2 m
     /// apart off the wall over x from -15 to 15 and z from -24 to 24, each
     /// joined to the next where the wall's not in the way.
+    #[allow(clippy::type_complexity)]
     fn walled(pairs: &[((Vec3, Vec3), (Vec3, Vec3), Vec2)]) -> (NavGraph, CollisionWorld) {
         use crate::warp::{Gate, Warps, facing};
         let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
@@ -1499,6 +1503,22 @@ mod tests {
         // Gone: as it was without them.
         nav.set_links(Vec::new(), Vec::new());
         assert_eq!(nav.path_for(from, to, 0.75), plain);
+    }
+
+    #[test]
+    fn nodes_taken_out_take_the_ways_through_warps_at_them() {
+        // A pair either side of the wall, and the node one of the ways
+        // through it starts from taken out (a building's, built again):
+        // gone with it, every way from it or to it, the rest left.
+        let pair = ((Vec3::new(-2.0, 1.1, 6.0), Vec3::NEG_X), (Vec3::new(2.0, 1.1, 6.0), Vec3::X), Vec2::new(0.7, 1.1));
+        let (mut nav, mut world) = walled(&[pair]);
+        let (links, cut) = nav.warp_links(&mut world, |_| true);
+        nav.set_links(links, cut);
+        let (gone, all) = (nav.links[0].a, nav.links.len());
+        let at = nav.links.iter().filter(|l| l.a == gone || l.b == gone).count();
+        nav.retire(&[gone]);
+        nav.settle(None);
+        assert!(at > 0 && at < all && nav.links.len() == all - at && nav.links.iter().all(|l| l.a != gone && l.b != gone), "{at} of {all}: {:?}", nav.links);
     }
 
     #[test]

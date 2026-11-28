@@ -212,6 +212,9 @@ pub struct Edits {
     stroke: Option<Stroke>,
     strokes: Vec<Stroke>,
     strokes_made: u32,
+    /// How many times what's solid has been said to have changed, ever
+    /// ([`Edits::changes`]).
+    changes: u32,
 }
 
 impl Edits {
@@ -226,10 +229,12 @@ impl Edits {
     /// simulation (a building's: [`physics::APART`]); and
     /// [`Edits::stretch`], likewise.
     pub(crate) fn unsettle_built<'a>(&mut self, tris: impl IntoIterator<Item = &'a [Vec3; 3]>) {
+        self.changes = self.changes.wrapping_add(1);
         self.built.extend(tris.into_iter().map(physics::plot_of));
     }
 
     pub(crate) fn stretch_built(&mut self, lo: Vec2, hi: Vec2) {
+        self.changes = self.changes.wrapping_add(1);
         (self.touched, self.risen) = (wider(self.touched, (lo, hi)), wider(self.risen, (lo, hi)));
         self.built.extend(physics::plots_over(lo, hi));
     }
@@ -238,6 +243,7 @@ impl Edits {
     /// go or be moved, or just have been): the simulation's to have the
     /// plots they're part of made again.
     pub(crate) fn unsettle<'a>(&mut self, tris: impl IntoIterator<Item = &'a [Vec3; 3]>) {
+        self.changes = self.changes.wrapping_add(1);
         // (One after another they're mostly in the same plot.)
         let mut last = None;
         for t in tris {
@@ -254,8 +260,17 @@ impl Edits {
     /// them didn't change itself may be next to something that did, which
     /// its plot's mesh has a lip of: [`physics::Physics::remake_plot`]).
     pub(crate) fn stretch(&mut self, lo: Vec2, hi: Vec2) {
+        self.changes = self.changes.wrapping_add(1);
         (self.touched, self.risen) = (wider(self.touched, (lo, hi)), wider(self.risen, (lo, hi)));
         self.plots.extend(physics::plots_over(lo, hi));
+    }
+
+    /// A count that's different whenever what's solid has changed since it
+    /// was last asked for (by the brushes, pieces put up or taken down, a
+    /// building built again): for whoever keeps something worked out from
+    /// the world as it stood (the ways through warps: `enemies`).
+    pub(crate) fn changes(&self) -> u32 {
+        self.changes
     }
 
     /// The piece the collision world's triangle `tri` is part of.
