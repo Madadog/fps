@@ -2390,7 +2390,10 @@ impl Brain {
         if dist > range {
             return false;
         }
-        let ahead = self.body.frame.turned(self.body.yaw) * Vec3::NEG_Z;
+        // (Where the head looks: stood sideways on a skateboard, it's
+        // turned round on the neck to look ahead along it.)
+        let look = self.body.seat.map_or(0.0, |s| s.look);
+        let ahead = self.body.frame.turned(self.body.yaw + look) * Vec3::NEG_Z;
         let side = self.body.frame.flat(to).normalize_or_zero();
         // A 150° view, but anyone right next to them gets noticed.
         if dist > 2.5 && ahead.dot(side) < 0.26 {
