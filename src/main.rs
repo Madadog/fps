@@ -422,7 +422,8 @@ pub struct PlayerSettings {
     pub hold_look_on_foot: bool,
     /// Where down turns, how long (s) the view takes to come round after it
     /// (most of the way: it eases in, trailing behind as down goes on
-    /// turning); none, it keeps up at once on the ground ([`player::keep_upright`]).
+    /// turning; a twentieth of a second at first); none, it keeps up at once
+    /// on the ground ([`player::keep_upright`]).
     pub turn_ease: f32,
     /// The surfboard: hold Ctrl to ride it.
     pub surfboard: bool,
@@ -623,7 +624,7 @@ impl Default for PlayerSettings {
             scope_zoom: 4.0,
             hold_look: false,
             hold_look_on_foot: false,
-            turn_ease: 0.0,
+            turn_ease: 0.05,
             surfboard: false,
             hover_height: 0.45,
             hover_bounce: 1.1,

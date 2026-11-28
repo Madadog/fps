@@ -1159,7 +1159,7 @@ fn movement(
     // (Driving a creature, the view goes round that: the body left standing
     // keeps facing as it was, whichever way the view's turned.)
     let facing = p.puppet.then_some(p.heading);
-    step(p, &mut world, &settings, input, dt);
+    step_eased(p, &mut world, &settings, input, settings.turn_ease, dt);
     if let Some(heading) = facing {
         (p.heading, p.turn) = (heading, 0.0);
     }
@@ -1267,11 +1267,19 @@ pub fn upright(p: &Player, world: &CollisionWorld) -> Frame {
     f
 }
 
-/// One frame of movement in the player's current mode.
+/// One frame of movement in the player's current mode (a creature's body
+/// too: its frame keeps up with down at once, whatever the settings say).
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
+    step_eased(p, world, settings, input, 0.0, dt);
+}
+
+/// [`step`], the body's frame (the view) eased round after down as it turns
+/// ([`keep_upright`]): the player's own, `ease` as the settings have it
+/// ([`PlayerSettings::turn_ease`]).
+pub fn step_eased(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, ease: f32, dt: f32) {
     let MoveInput { dir: input, sprint, up, down, crouch, jump, board, sling: holding } = input;
     let was = p.frame;
-    keep_upright(p, world, settings.turn_ease, dt);
+    keep_upright(p, world, ease, dt);
     let held = match p.mode {
         MoveMode::Fly | MoveMode::Noclip => settings.hold_look,
         MoveMode::Walk => settings.hold_look && settings.hold_look_on_foot,
@@ -4233,11 +4241,11 @@ mod tests {
             let mut world = ball(12.0);
             let mut went = Vec::new();
             for ease in [0.0, 0.3] {
-                let settings = PlayerSettings { turn_ease: ease, ..default() };
+                let settings = PlayerSettings::default();
                 let mut p = stood(&mut world, Vec3::X * 12.0, Vec3::NEG_Z, &settings);
                 let mut most: f32 = 0.0;
                 for _ in 0..90 {
-                    step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                    step_eased(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, ease, DT);
                     most = most.max(p.up().angle_between(world.pull.up(p.pos)));
                 }
                 let turned = world.pull.up(Vec3::X).angle_between(world.pull.up(p.pos));
@@ -4255,11 +4263,44 @@ mod tests {
                 let next = p.up().angle_between(world.pull.up(p.pos));
                 let want = off * (-DT / ease).exp();
                 assert!((next - want).abs() < 1e-4, "eased: {off:.4} rad off came to {next:.4}, not {want:.4}");
-                hold(&mut p, &mut world, &settings, MoveInput::default(), 90);
+                for _ in 0..90 {
+                    step_eased(&mut p, &mut world, &settings, MoveInput::default(), ease, DT);
+                }
                 let left = p.up().angle_between(world.pull.up(p.pos));
                 assert!(left < off * 0.02, "eased: stood still, the view's up still {left:.4} rad off");
             }
             assert!(went[0].distance(went[1]) < 0.05, "easing the view moved the body: {} against {}", went[1], went[0]);
+            // A creature's body (a plain step), whatever the settings say:
+            // not eased.
+            let settings = PlayerSettings { turn_ease: 0.3, ..default() };
+            let mut p = stood(&mut world, Vec3::X * 12.0, Vec3::NEG_Z, &settings);
+            let mut most: f32 = 0.0;
+            for _ in 0..90 {
+                step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                most = most.max(p.up().angle_between(world.pull.up(p.pos)));
+            }
+            assert!(most < 0.01, "a plain step eased: {most:.4} rad off the way up");
+            // The player's own movement: eased as the settings say (stood
+            // still, turned off the way up, so much of it in a frame).
+            use bevy::ecs::system::RunSystemOnce;
+            let mut p = stood(&mut world, Vec3::X * 12.0, Vec3::NEG_Z, &settings);
+            p.frame.follow(Vec3::Y, 0.2);
+            let off = p.up().angle_between(world.pull.up(p.pos));
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(DT));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<KeyCode>::default());
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(settings);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(CellTracker::default());
+            w.insert_resource(p);
+            w.insert_resource(world);
+            w.run_system_once(movement).unwrap();
+            let (p, world) = (w.resource::<Player>(), w.resource::<CollisionWorld>());
+            let (now, want) = (p.up().angle_between(world.pull.up(p.pos)), off * (-DT / 0.3).exp());
+            assert!(p.grounded && (now - want).abs() < 1e-3, "moving, {off:.4} rad off came to {now:.4}, not {want:.4}");
         }
 
         #[test]

@@ -55,7 +55,7 @@
 //!   default), holdlook (1: flying where down turns, the view keeps
 //!   looking the same way, only rolling; 2: on foot too; off by
 //!   default), turnease (s: where down turns, the view eases round after
-//!   it in about that long; 0 by default), shoulder (behind|right|left:
+//!   it in about that long; 0.05 by default), shoulder (behind|right|left:
 //!   where the third-person camera's kept; aiming is hold=Middle@FROM-TO),
 //!   the ball and chain
 //!   cannon (weapon=chain): ballsize (m across), chainlength (m), retract
