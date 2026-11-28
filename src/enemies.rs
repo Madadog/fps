@@ -2259,6 +2259,13 @@ impl Brain {
         match world.warps.pass(was, to) {
             Some(pass) => {
                 send_through(&mut self.body, &pass, to, false);
+                // (Out where the floor's higher against the end than where
+                // it went in: onto it, not left under it, where there's
+                // nothing for it to find to crawl on, nor to land on.)
+                let (up, down) = (pass.dir(u), HALF + RADIUS);
+                if let Some(hit) = world.ray(self.body.pos, self.body.pos - up * down).filter(|_| !self.falling) {
+                    self.body.pos += up * (down * (1.0 - hit.t));
+                }
                 head = self.body.pos;
             }
             None => self.body.pos = to,
@@ -10964,6 +10971,33 @@ mod tests {
                 }
             }
             assert!(parted && out && c.segments.len() == LENGTH, "parted {parted}, out {out}: head at {}", c.segments[0].pos);
+        }
+
+        #[test]
+        fn a_centipede_comes_out_onto_the_floor_where_its_higher_against_the_far_end() {
+            // The near end hung with its foot 0.45 m over the floor, the far
+            // one stood on it: what crawls in along the floor comes out, by
+            // the map, that far under the floor there. It's put on it: not
+            // left under it to fall out of the world.
+            let (current, _) = maze_world(false, 2);
+            let mut world = floor_with(&[], pair(A + Vec3::Y * 0.45, Vec3::Z, B, Vec3::X, DOOR, true));
+            let player = player_at(B + Vec3::X * 12.0);
+            let mut rng = Rng::new(3);
+            let mut c = Brain::new(Species::Centipede, Vec3::new(0.0, HALF + RADIUS, 2.0), 1.0, &mut rng);
+            (c.body.yaw, c.ahead) = (0.0, Vec3::NEG_Z);
+            c.alert(Who::Player);
+            let far = |p: Vec3| p.x > B.x - 0.6 && p.x < B.x + 14.0 && p.z.abs() < 8.0;
+            let mut out = false;
+            for _ in 0..(10.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                c.think(&mut senses, &EnemySettings::default(), &mut rng, DT);
+                assert!(!c.falling && c.segments.iter().all(|s| s.pos.y > 0.0 && s.pos.y < 0.8), "falling {}, segments at {:?}", c.falling, c.segments.iter().map(|s| s.pos).collect::<Vec<_>>());
+                if c.segments.iter().all(|s| far(s.pos)) {
+                    out = true;
+                    break;
+                }
+            }
+            assert!(out && (c.body.pos.y - (HALF + RADIUS)).abs() < 0.05, "out {out}: its middle at {}", c.body.pos);
         }
 
         /// A field, a procedural world (the floor, `walls` on it, `warps`):

@@ -604,6 +604,10 @@ mod centipede {
     /// (1/s).
     pub const SETTLE: f32 = 0.35;
     pub const SMOOTH: f32 = 12.0;
+    /// A segment gone further than this at once (m) has gone through a
+    /// warp, and is drawn where it is at once: more than any jump round an
+    /// edge, or a frame's fall.
+    pub const LEAP: f32 = 1.0;
     /// Lying limp, its legs wriggle on as it crawls, quicker (rad/s through
     /// the ripple) and further (rad each way).
     pub const WRIGGLE: (f32, f32) = (24.0, 0.6);
@@ -2541,13 +2545,19 @@ fn needs_pose(b: &Brain, (far, thought): (bool, bool), rig: &Rig, seen: bool) ->
 
 /// Whether any of a creature's model may be in `frustum`, wherever it's
 /// posed: a sphere round it, padded (a weapon held out, a pose a step
-/// behind), a centipede's covering its whole length from the head.
+/// behind), a centipede's covering its whole length from the head; and,
+/// part of it through a warp (its tail further from its head than it's
+/// long), as much round its tail, where the rest of it is.
 fn in_view(frustum: &bevy::camera::primitives::Frustum, b: &Brain) -> bool {
-    let (centre, radius) = match b.species {
-        Species::Centipede => (b.body.pos, b.segments.len() as f32 * crate::enemies::SPACING + 1.0),
-        species => (b.body.pos + b.body.up() * species.lift(), species.size() * 0.75 + 1.0),
-    };
-    frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: centre.into(), radius }, true)
+    let within = |centre: Vec3, radius: f32| frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: centre.into(), radius }, true);
+    match b.species {
+        Species::Centipede => {
+            let reach = b.segments.len() as f32 * crate::enemies::SPACING + 1.0;
+            let tail = b.segments.last().map(|s| s.pos).filter(|p| p.distance(b.body.pos) > reach);
+            within(b.body.pos, reach) || tail.is_some_and(|p| within(p, reach))
+        }
+        species => within(b.body.pos + b.body.up() * species.lift(), species.size() * 0.75 + 1.0),
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -3356,6 +3366,17 @@ fn pigeon_pose(rig: &mut Rig, b: &Brain, dt: f32, root: &mut Transform, pose: &m
     }
 }
 
+/// How far from where it is a centipede's segment is drawn, having been
+/// drawn `off` from where it was and gone `step` since: its ordinary going
+/// (as far as `usual`, m) kept up with, what's more than that (a jump round
+/// an edge onto another face) left behind and caught up, a share `keep_up`
+/// of it now. Gone further than [`centipede::LEAP`] at once, it's gone
+/// through a warp: none, and it's drawn where it is at once (nothing of it
+/// slides over the ground between the two ends).
+fn lag(off: Vec3, step: Vec3, usual: f32, keep_up: f32) -> Option<Vec3> {
+    (step.length() <= centipede::LEAP).then(|| (off - (step - step.clamp_length_max(usual))) * (1.0 - keep_up))
+}
+
 /// A centipede: each segment where it is, turned along the body, bobbing
 /// as it goes, its legs rippling from the head down; segments flash and
 /// swell when hit, and flinch.
@@ -3392,12 +3413,10 @@ fn centipede_pose(
         // at once: drawn, it eases over. Its ordinary going is kept up with;
         // only what's more than that is left behind and caught up.
         let (off, up) = match s.shown {
-            Some((off, last, up)) if dt > 0.0 => {
-                let step = seg.pos - last;
-                let usual = speed * dt * 1.5 + 0.01;
-                let off = (off - (step - step.clamp_length_max(usual))) * (1.0 - keep_up);
-                (off, (up + (seg.up - up) * keep_up).normalize_or(seg.up))
-            }
+            Some((off, last, up)) if dt > 0.0 => match lag(off, seg.pos - last, speed * dt * 1.5 + 0.01, keep_up) {
+                Some(off) => (off, (up + (seg.up - up) * keep_up).normalize_or(seg.up)),
+                None => (Vec3::ZERO, seg.up),
+            },
             Some((off, _, up)) => (off, up),
             None => (Vec3::ZERO, seg.up),
         };
@@ -6128,6 +6147,15 @@ mod tests {
         // view; a short one there doesn't.
         assert!(in_view(&frustum, &brain(Species::Centipede, 0.0, 3.0).with_length(20)));
         assert!(!in_view(&frustum, &brain(Species::Centipede, 0.0, 6.0).with_length(2)));
+        // One whose head's gone through a warp to somewhere out of view,
+        // the rest of it still to go in ahead of the camera: in view, by
+        // its tail; not with all of it there.
+        let mut through = brain(Species::Centipede, 0.0, 60.0).with_length(6);
+        assert!(!in_view(&frustum, &through));
+        for s in through.segments.iter_mut().skip(2) {
+            s.pos = Vec3::new(0.0, 0.3, -10.0);
+        }
+        assert!(in_view(&frustum, &through));
         // Posed: in view and near, or far on a frame it thinks; never out
         // of view or far between thoughts, unless it's never been posed, its
         // hurt flash changes or it's just been killed.
@@ -6270,6 +6298,23 @@ mod tests {
             let (pose, f) = flinching_walker(part, dir, 1.0, 1.0);
             assert!(!f.on() && pose.iter().zip(&rest).all(|(a, b)| a.translation.distance(b.translation) < 1e-4 && a.rotation.angle_between(b.rotation) < 1e-3), "{part}");
         }
+    }
+
+    #[test]
+    fn a_centipedes_segment_is_eased_round_an_edge_but_drawn_through_a_warp_at_once() {
+        let (usual, keep_up) = (0.06, 0.18);
+        // Going as it usually goes: drawn where it is.
+        assert_eq!(lag(Vec3::ZERO, Vec3::X * 0.05, usual, keep_up), Some(Vec3::ZERO));
+        // A jump of half a metre round an edge: most of it still to catch
+        // up, behind it; less the frame after.
+        let behind = lag(Vec3::ZERO, Vec3::X * 0.5, usual, keep_up).unwrap();
+        assert!(behind.x < -0.3 && behind.x > -0.44, "{behind}");
+        let then = lag(behind, Vec3::X * 0.05, usual, keep_up).unwrap();
+        assert!(then.x < 0.0 && then.x > behind.x, "{then}");
+        // Through a warp to an end 25 m off: there at once, with nothing
+        // left over from before either.
+        assert_eq!(lag(behind, Vec3::new(20.0, 0.0, 15.0), usual, keep_up), None);
+        assert!(lag(Vec3::ZERO, Vec3::X * centipede::LEAP * 0.99, usual, keep_up).is_some());
     }
 
     #[test]
