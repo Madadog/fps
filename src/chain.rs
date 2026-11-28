@@ -100,10 +100,13 @@ const SAMPLES: usize = 32;
 /// corner (m); slipping off one when the straight way past it is clear even
 /// so much further into it (m). Each end's way since it was last looked at
 /// looked along every so far (m) for what the chain's come round.
-const BENDS: usize = 24;
+const BENDS: usize = 48;
 const GAP: f32 = 0.04;
 const SLIP: f32 = 0.03;
 const SWEEP: f32 = 0.1;
+/// Slipping off a bend, the way from it across to the straight way is
+/// looked along so many times, from one end of that to the other.
+const FAN: usize = 16;
 /// How many times over where the way to an end came against something is
 /// halved, to find it.
 const EDGE_LOOKS: usize = 20;
@@ -205,6 +208,8 @@ pub struct Chain {
     pub bends: Vec<Vec3>,
     ends: (Vec3, Vec3),
     beyond: f32,
+    /// The bends left where they were when it last slid ([`slide`]).
+    still: Vec<Still>,
     /// Being wound in just now; pulling just now.
     pub winding: bool,
     pub taut: bool,
@@ -433,7 +438,8 @@ pub fn wield(
     let was = std::mem::replace(&mut chain.ends, (p, b.pos));
     wrap(&mut world, &mut chain.bends, was, (p, b.pos));
     let slack = chain.out - way_round(&[&[p][..], &chain.bends, &[b.pos]].concat());
-    slide(&mut world, &mut chain.bends, (p, b.pos), slack, dt);
+    let Chain { bends, still, .. } = &mut *chain;
+    slide(&mut world, bends, (p, b.pos), slack, dt, still);
     let bent = !chain.bends.is_empty();
     let first = chain.bends.first().copied().unwrap_or(b.pos);
     let last = chain.bends.last().copied().unwrap_or(p);
@@ -537,6 +543,7 @@ fn back(chain: &mut Chain, player: &mut Player, commands: &mut Commands, there: 
     player.rope = None;
     (chain.out, chain.taut, chain.winding, chain.wound, chain.beyond) = (0.0, false, false, false, 0.0);
     chain.bends.clear();
+    chain.still.clear();
 }
 
 /// The chain's `bends` kept up as its two ends (the player's, the ball's)
@@ -604,39 +611,61 @@ fn around(bends: &[Vec3], ends: (Vec3, Vec3), k: usize) -> (Vec3, Vec3) {
 /// together there, are one round the corner they meet at ([`cornered`]).
 /// (Taut, it's held where it is, as though by how hard it's pressed
 /// against what it's round.)
-fn slide(world: &mut CollisionWorld, bends: &mut Vec<Vec3>, ends: (Vec3, Vec3), mut slack: f32, dt: f32) {
+///
+/// Those that were left where they were last time (`still`), nothing
+/// either side of them moved since, are left again without being looked at
+/// (a chain wound round and round a post costs nothing once it's settled);
+/// `still` is kept up for next time.
+fn slide(
+    world: &mut CollisionWorld,
+    bends: &mut Vec<Vec3>,
+    ends: (Vec3, Vec3),
+    mut slack: f32,
+    dt: f32,
+    still: &mut Vec<Still>,
+) {
     let free = (slack / SAG).min(1.0);
+    let was = std::mem::take(still);
     if free <= 0.0 || bends.is_empty() {
         return;
     }
     let most = SLIDE * free * dt;
-    // (Which way each one's edge runs: by a corner, where it's come to the
-    // end of one, either of those that meet there, the one it's come along
-    // first, maybe; not to be told at all (right at the corner), as though
-    // straight up and down, if there's an edge that way where it goes: down
-    // the end of a wall from the corner of its top. What slack there is is
-    // shared out among those that slope.)
-    let edges: Vec<Vec<(Vec3, bool)>> = (0..bends.len())
-        .map(|k| {
-            let (prev, next) = around(bends, ends, k);
-            let up = world.pull.up(bends[k]);
-            match edge_along(world, prev, bends[k], next) {
-                Some((e, None)) => vec![(e, true)],
-                Some((e, Some(f))) => vec![(e, true), (f, true)],
-                None => vec![(up, false)],
-            }
-        })
-        .collect();
-    let sloped = (0..bends.len()).filter(|&k| steep(edges[k][0].0.dot(world.pull.up(bends[k]))) > 0.0).count();
-    let share = DROP / sloped.max(1) as f32;
-    for (k, ways) in edges.into_iter().enumerate() {
+    // (What slack there is is shared out among them all, each of those that
+    // slope letting out its share.)
+    let share = DROP / bends.len() as f32;
+    let mut runs = vec![None; bends.len()];
+    for k in 0..bends.len() {
         let (prev, next) = around(bends, ends, k);
         let at = bends[k];
-        let Some(placed) = ways.into_iter().find_map(|way| slid_along(world, (prev, at, next), way, (slack, share), most)) else {
+        let left = |s: &&Still| s.around[1] == at && s.around[0].distance(prev) < 1e-3 && s.around[2].distance(next) < 1e-3;
+        if let Some(left) = was.iter().find(left) {
+            runs[k] = left.runs;
+            still.push(*left);
             continue;
+        }
+        // (Which way its edge runs: by a corner, where it's come to the end
+        // of one, either of those that meet there, the one it's come along
+        // first, maybe; not to be told at all (right at the corner), as
+        // though straight up and down, if there's an edge that way where it
+        // goes: down the end of a wall from the corner of its top.)
+        let ways = match edge_along(world, prev, at, next) {
+            Some((e, None)) => vec![(e, true)],
+            Some((e, Some(f))) => vec![(e, true), (f, true)],
+            None => vec![(world.pull.up(at), false)],
         };
-        slack += way_round(&[prev, at, next]) - way_round(&[prev, placed, next]);
-        bends[k] = placed;
+        runs[k] = (ways.len() == 1 && ways[0].1).then_some(ways[0].0);
+        let placed = ways.into_iter().find_map(|way| slid_along(world, (prev, at, next), way, (slack, share), most));
+        match placed.filter(|p| p.distance(at) > 1e-4) {
+            Some(placed) => {
+                slack += way_round(&[prev, at, next]) - way_round(&[prev, placed, next]);
+                bends[k] = placed;
+                // (Gone off along it, round another, which way that runs
+                // isn't known.)
+                let d = placed - at;
+                runs[k] = runs[k].filter(|e| (d - *e * d.dot(*e)).length() < GAP * 0.5);
+            }
+            None => still.push(Still { around: [prev, at, next], runs: runs[k] }),
+        }
     }
     // Two bends round edges that meet (the chain over a wall's top slid
     // along it to where its end meets it): round the corner they meet at
@@ -644,14 +673,25 @@ fn slide(world: &mut CollisionWorld, bends: &mut Vec<Vec3>, ends: (Vec3, Vec3), 
     // the end and so down it).
     let mut k = 0;
     while k + 1 < bends.len() {
-        if let Some(at) = cornered(world, bends, ends, k) {
-            bends[k] = at;
+        let met = runs[k].zip(runs[k + 1]).and_then(|edges| cornered(world, bends, ends, k, edges));
+        if let Some(at) = met {
+            (bends[k], runs[k]) = (at, None);
             bends.remove(k + 1);
+            runs.remove(k + 1);
         } else {
             k += 1;
         }
     }
     slip_off(world, bends, ends);
+}
+
+/// A bend that was left where it was when the chain last slid ([`slide`]):
+/// what was either side of it (and it), and which way the one edge it's
+/// round runs, if it's round one.
+#[derive(Clone, Copy, Debug)]
+pub struct Still {
+    around: [Vec3; 3],
+    runs: Option<Vec3>,
 }
 
 /// How freely a bend slides down an edge for how steeply it slopes, `up`
@@ -738,18 +778,19 @@ fn slid_along(
     })
 }
 
-/// Bend `k` and the next, round edges that meet near by: just off where
-/// they meet, if the way round that's in sight of either side of the two
-/// and shorter than round them both.
-fn cornered(world: &mut CollisionWorld, bends: &[Vec3], ends: (Vec3, Vec3), k: usize) -> Option<Vec3> {
+/// Bend `k` and the next, round edges that meet near by (running `e` and
+/// `f`): just off where they meet, if the way round that's in sight of
+/// either side of the two and shorter than round them both.
+fn cornered(
+    world: &mut CollisionWorld,
+    bends: &[Vec3],
+    ends: (Vec3, Vec3),
+    k: usize,
+    (e, f): (Vec3, Vec3),
+) -> Option<Vec3> {
     let ((prev, _), (_, next)) = (around(bends, ends, k), around(bends, ends, k + 1));
     let (here, there) = (bends[k], bends[k + 1]);
-    if here.distance(there) > MEET {
-        return None;
-    }
-    let Some((e, None)) = edge_along(world, prev, here, there) else { return None };
-    let Some((f, None)) = edge_along(world, here, there, next) else { return None };
-    if e.dot(f).abs() > 0.95 {
+    if here.distance(there) > MEET || e.dot(f).abs() > 0.95 {
         return None;
     }
     // (Each just off its edge, along it: where the two come nearest is
@@ -810,14 +851,17 @@ fn swept(world: &mut CollisionWorld, a: Vec3, was: Vec3, now: Vec3) -> Option<Ve
 /// Whether the chain bent round `at`, between `before` and `after`, has
 /// slipped off it: the straight way between them is clear, even moved a
 /// little further into the corner (so it doesn't come back round it at
-/// once), and on the side it came round from: clear from the bend across
-/// to it too. (Gone on round something thin, a post or a tree, the
-/// straight way's clear on its far side: the chain's still round it.)
+/// once), and nothing's left between the two ways (clear from the bend
+/// across to it, all along it: [`FAN`] looks). (Gone on round something
+/// thin, a post or a tree, the straight way's clear on its far side: the
+/// chain's still round it, there between.)
 fn slips(world: &mut CollisionWorld, before: Vec3, at: Vec3, after: Vec3) -> bool {
     let along = (after - before).normalize_or_zero();
     let nearest = before + along * (at - before).dot(along);
     let into = (nearest - at).normalize_or_zero() * SLIP;
-    world.raycast_static(before + into, after + into).is_none() && world.raycast_static(at, nearest + into).is_none()
+    let (from, to) = (before + into, after + into);
+    world.raycast_static(from, to).is_none()
+        && (0..FAN).all(|k| world.raycast_static(at, from.lerp(to, (k as f32 + 0.5) / FAN as f32)).is_none())
 }
 
 /// Where a chain from `a`, its other end gone from `was` (in sight of `a`)
@@ -1395,13 +1439,19 @@ mod tests {
         points.windows(2).all(|w| world.raycast_static(w[0], w[1]).is_none())
     }
 
-    /// The chain's bends, slid along for `frames` frames between `ends`
-    /// with so much chain out (`out` m), the way round through nothing all
-    /// the while.
-    fn slid(world: &mut CollisionWorld, bends: &mut Vec<Vec3>, ends: (Vec3, Vec3), out: f32, frames: usize) {
+    /// The chain's bends (and those of them left where they were), slid
+    /// along for `frames` frames between `ends` with so much chain out (`out`
+    /// m), the way round through nothing all the while.
+    fn slid(
+        world: &mut CollisionWorld,
+        (bends, still): (&mut Vec<Vec3>, &mut Vec<Still>),
+        ends: (Vec3, Vec3),
+        out: f32,
+        frames: usize,
+    ) {
         for k in 0..frames {
             let way = [&[ends.0][..], bends, &[ends.1]].concat();
-            slide(world, bends, ends, out - way_round(&way), DT);
+            slide(world, bends, ends, out - way_round(&way), DT, still);
             let way = [&[ends.0][..], bends, &[ends.1]].concat();
             assert!(clear_through(world, &way), "frame {k}: through something, bent at {bends:?}");
         }
@@ -1428,15 +1478,15 @@ mod tests {
         // the way round's shortest.)
         let low = player - Vec3::Y * 1.5;
         let mut taut = bent.clone();
-        slid(&mut world, &mut taut, (low, ball), way_round(&[low, bent[0], ball]), 60);
+        slid(&mut world, (&mut taut, &mut Vec::new()), (low, ball), way_round(&[low, bent[0], ball]), 60);
         assert!(taut.len() == 1 && taut[0].distance(bent[0]) < 1e-4, "taut, slid to {taut:?}");
         let mut slack = bent.clone();
-        slid(&mut world, &mut slack, (player, ball), reach + 0.6, 120);
+        slid(&mut world, (&mut slack, &mut Vec::new()), (player, ball), reach + 0.6, 120);
         let way = way_round(&[player, slack[0], ball]);
         assert!(slack.len() == 1 && on_corner(slack[0]), "a little slack, slid to {slack:?}");
         assert!(slack[0].y < 1.6 && slack[0].y > 0.9 && way < reach + 0.5, "a little slack, slid to {slack:?}, {way} m round");
         let mut lots = bent.clone();
-        slid(&mut world, &mut lots, (player, ball), reach + 8.0, 120);
+        slid(&mut world, (&mut lots, &mut Vec::new()), (player, ball), reach + 8.0, 120);
         assert!(lots.len() == 1 && on_corner(lots[0]) && lots[0].y > 0.0 && lots[0].y < 0.15, "a lot of slack, slid to {lots:?}");
     }
 
@@ -1461,12 +1511,12 @@ mod tests {
             wrap(&mut world, &mut bends, (player, from), (player, to));
         }
         assert!(bends.len() == 2 && bends.iter().all(|b| b.y > 3.0 && b.y < 3.1), "{bends:?}");
-        let (mut along, mut down) = (false, false);
+        let (mut along, mut down, mut still) = (false, false, Vec::new());
         for k in 0..150 {
             let now = Vec3::new(3.0, 1.0, -7.0 * (k + 1) as f32 / 150.0);
             wrap(&mut world, &mut bends, (player, ball), (now, ball));
             player = now;
-            slid(&mut world, &mut bends, (player, ball), 16.0, 1);
+            slid(&mut world, (&mut bends, &mut still), (player, ball), 16.0, 1);
             if k == 30 {
                 let on_top = |b: &Vec3| b.y > 3.0 && b.y < 3.1 && b.z < -0.5 && b.z > player.z;
                 along = bends.len() == 2 && bends.iter().all(on_top);
@@ -1482,6 +1532,81 @@ mod tests {
             }
         }
         assert!(along && down && bends.is_empty(), "never down the end of the wall, or still bent at {bends:?}");
+    }
+
+    /// The faces of an upright prism on `foot` (anticlockwise seen from
+    /// above) from `y0` to `y1`, facing out.
+    fn prism(foot: &[Vec2], y0: f32, y1: f32) -> Vec<[Vec3; 3]> {
+        let at = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
+        let mut tris = Vec::new();
+        for k in 0..foot.len() {
+            let (a, b) = (foot[k], foot[(k + 1) % foot.len()]);
+            tris.push([at(a, y0), at(a, y1), at(b, y1)]);
+            tris.push([at(a, y0), at(b, y1), at(b, y0)]);
+        }
+        for k in 1..foot.len() - 1 {
+            tris.push([at(foot[0], y1), at(foot[k + 1], y1), at(foot[k], y1)]);
+            tris.push([at(foot[0], y0), at(foot[k], y0), at(foot[k + 1], y0)]);
+        }
+        tris
+    }
+
+    /// How far round the post at the middle (rad) the way through `points`
+    /// goes, seen from above.
+    fn winding(points: &[Vec3]) -> f32 {
+        points.windows(2).map(|w| {
+            let (a, b) = (w[0].xz(), w[1].xz());
+            a.perp_dot(b).atan2(a.dot(b))
+        }).sum()
+    }
+
+    #[test]
+    fn round_and_round_a_post_the_chain_goes_round_it_never_through() {
+        // Posts of three and four sides, a flagpole 0.24 m across among
+        // them, 16 m high on the floor; the ball lying off to one side, the
+        // player's end going round and round the post (from where the way to
+        // the ball's clear), at different speeds and so far off, the chain
+        // taut or with so much slack (as much more of it out all the while).
+        // Round it, wound on round it, slid down it: never through it (the
+        // way's clear, and how far round it it's wound never jumps, as it
+        // would going through it however clear the way was after).
+        let square = |h: f32| vec![Vec2::new(-h, -h), Vec2::new(-h, h), Vec2::new(h, h), Vec2::new(h, -h)];
+        let third = std::f32::consts::TAU / 3.0;
+        let triangle = |r: f32| (0..3).map(|k| Vec2::from_angle(k as f32 * -third) * r).collect::<Vec<_>>();
+        let mut through = Vec::new();
+        for (post, foot) in [("flagpole", square(0.12)), ("square", square(0.4)), ("triangle", triangle(0.45))] {
+            let mut tris = floor();
+            tris.truncate(2);
+            tris.extend(prism(&foot, 0.0, 16.0));
+            let mut world = CollisionWorld::new(tris, 2.0);
+            for (off, speed, slack, ball) in [
+                (1.5, 2.0, 0.0, Vec3::new(0.0, 0.2, 6.0)),
+                (1.5, 2.0, 2.0, Vec3::new(0.0, 0.2, 6.0)),
+                (3.0, 4.0, 2.0, Vec3::new(0.0, 0.2, 6.0)),
+                (0.8, 3.0, 2.0, Vec3::new(0.0, 0.2, 6.0)),
+                (1.0, 6.0, 1.0, Vec3::new(1.0, 0.2, 3.0)),
+                (2.0, 1.0, 5.0, Vec3::new(-0.5, 0.2, 2.0)),
+            ] {
+                let (mut bends, mut still) = (Vec::new(), Vec::new());
+                let round = |a: f32| Vec3::new(off * a.cos(), 1.0, off * a.sin());
+                let mut was = round(0.0);
+                let mut wound = winding(&[was, ball]);
+                for k in 1..400 {
+                    let now = round(-speed * k as f32 * DT);
+                    wrap(&mut world, &mut bends, (was, ball), (now, ball));
+                    slide(&mut world, &mut bends, (now, ball), slack, DT, &mut still);
+                    let way = [&[now][..], &bends, &[ball]].concat();
+                    let w = winding(&way);
+                    if !clear_through(&mut world, &way) || (w - wound).abs() > 1.0 {
+                        let how = format!("{post}, {off} m off at {speed} rad/s, {slack} m slack");
+                        through.push(format!("{how}: frame {k}, wound {wound} to {w}, {way:?}"));
+                        break;
+                    }
+                    (was, wound) = (now, w);
+                }
+            }
+        }
+        assert!(through.is_empty(), "{through:#?}");
     }
 
     #[test]
