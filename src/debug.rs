@@ -130,7 +130,10 @@
 //!   ground of mat's walls); turn (FRAME:YAW:PITCH,... turns the view by so many
 //!   degrees at that frame, to aim the joint tool at one thing then another); press and hold also take Fire and Right
 //!   (the left and right mouse buttons; Middle is the middle one), wheel
-//!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive)
+//!   (STEPS@FRAME,... scrolls the mouse wheel, down for positive), mouse
+//!   (DX,DY@FROM-TO;...: the mouse moved so many pixels each frame over
+//!   those frames, as a real one would move it: the view turned, or what
+//!   the gravity gun holds with hold=T@FROM-TO)
 //! * physics: rapier (NAME:VALUE,... the Physics page's settings by their
 //!   names in [`PhysicsSettings`]: sleep, sleep_speed, sleep_time,
 //!   iterations, passes, settle, coulomb, stiffness, world_stiffness,
@@ -247,7 +250,11 @@
 //!   the body) turn boom aim (how far into aiming, `!` while middle click
 //!   aims; how far the third-person camera's to the side; the zoom just
 //!   now) cells tris gen
-//!   stuck health kills deaths weapon ammo clip reloading holding ride
+//!   stuck health kills deaths weapon ammo clip reloading holding grip (the
+//!   gravity gun's: what it holds, `through` if that's seen through a warp;
+//!   what it's on, a warp's end `by` its Frame, Rim or Middle, `via a warp`
+//!   if seen through one; and where a warp's end held would be put down,
+//!   flat on what it's held against) ride
 //!   reload coast balls out creatures ground (how the creatures stand: the
 //!   most any is off the ground under it, how many on foot are well off
 //!   it, how far any on it is turned from the way up there) spawned
@@ -291,7 +298,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::InputSystems;
 use bevy::input::gestures::{DoubleTapGesture, PanGesture, PinchGesture, RotationGesture};
 use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchInput;
 use bevy::light::{NotShadowCaster, ShadowFilteringMethod};
 use bevy::prelude::*;
@@ -1577,7 +1584,7 @@ fn hold_keys(
     mut shot: ResMut<Shot>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
-    mut scroll: ResMut<AccumulatedMouseScroll>,
+    (mut scroll, mut motion): (ResMut<AccumulatedMouseScroll>, ResMut<AccumulatedMouseMotion>),
 ) {
     // walk=SECONDS holds W; hold=KEY@FROM-TO,... holds keys (and mouse
     // buttons) from one frame until another.
@@ -1628,6 +1635,15 @@ fn hold_keys(
         if shot.frame + 1 == frame {
             scroll.unit = MouseScrollUnit::Line;
             scroll.delta.y -= steps;
+        }
+    }
+    // mouse=DX,DY@FROM-TO;...: the mouse moved so far each frame.
+    for moved in shot.get("mouse").unwrap_or("").split(';') {
+        let Some((by, span)) = moved.split_once('@') else { continue };
+        let (Some((dx, dy)), Some((from, to))) = (by.split_once(','), span.split_once('-')) else { continue };
+        let (Ok(dx), Ok(dy), Ok(from), Ok(to)) = (dx.parse::<f32>(), dy.parse::<f32>(), from.parse::<u32>(), to.parse::<u32>()) else { continue };
+        if (from..to).contains(&(shot.frame + 1)) {
+            motion.delta += Vec2::new(dx, dy);
         }
     }
     // press=KEY@FRAME,KEY@FRAME: tap keys on given frames.
@@ -2052,6 +2068,7 @@ fn shoot(
             ("clip", format!("clip {:?}", arsenal.loaded(settings.weapon))),
             ("reloading", format!("reloading {:.2?}", arsenal.reloading)),
             ("holding", format!("holding {}", grip.holding())),
+            ("grip", format!("grip {}", grip.describe())),
             ("ride", format!("ride {:?}", player.sling.as_ref().map(|s| (s.s, s.speed)))),
             ("reload", format!("reload {:.2}", quiver.reload)),
             ("coast", format!("coast {}", player.coast)),

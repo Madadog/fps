@@ -8,7 +8,10 @@
 //! before); left click throws it (a bomber goes off where it lands, or on
 //! whoever it hits); changing weapon drops it. E is for picking up before
 //! it's for vehicles: aimed at something to lift, it picks that up, not
-//! get in.
+//! get in. Held out into a warp, what's carried hangs out of the other end,
+//! where in front really is (and it's let go of by how far it is from that
+//! on its own side: see [`crate::gravity::Aimed::nearest`]). Warps' ends
+//! aren't picked up by hand.
 
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
@@ -16,6 +19,7 @@ use rapier3d::prelude::RigidBodyHandle;
 use crate::collision::CollisionWorld;
 use crate::combat::{Weapon, WeaponSet};
 use crate::enemies::{Act, Creature, CreatureSet, Hitbox, Side, Species, Who, first_hit};
+use crate::gravity::{Aimed, along_sight, dir_in, rot_in};
 use crate::player::{AIM_HOLD, MoveMode, Player, PlayerSet};
 use crate::props::{PhysicsSet, Prop, Props};
 use crate::sfx::{Sfx, Sound};
@@ -78,17 +82,16 @@ impl Plugin for HandsPlugin {
     }
 }
 
-/// Where something `size` across is held: in front of the chest, short of
-/// any wall in the way.
-fn hold_point(world: &mut CollisionWorld, player: &Player, size: f32) -> Vec3 {
+/// Where something `size` across is held: in front of the chest (on through
+/// a warp there, if that's where in front is), short of any wall in the way.
+fn hold_point(world: &mut CollisionWorld, player: &Player, size: f32) -> Aimed {
     // (Not right down at the feet, nor overhead: by the view's own up.)
     let eye = player.sight().0;
     let frame = player.view_frame();
     let dir = frame.look(player.yaw, player.pitch.clamp(-0.8, 0.9)) * Vec3::NEG_Z;
     let from = eye - frame.up() * 0.25;
     let reach = 0.7 + size * 0.6;
-    let room = world.raycast_static(from, from + dir * (reach + size * 0.5)).map_or(reach, |(t, _)| (t * (reach + size * 0.5) - size * 0.5).max(0.2));
-    from + dir * room.min(reach)
+    along_sight(world, from, dir, reach, reach + size * 0.5, size * 0.5, 0.2)
 }
 
 /// How the view's turned about its own up (not tipped up or down): what's
@@ -233,13 +236,13 @@ fn grab(
 }
 
 /// Where a creature `size` across that's carried has its model's middle:
-/// on the crosshair, in front, short of any wall in the way.
-fn on_sight(world: &mut CollisionWorld, player: &Player, size: f32) -> Vec3 {
+/// on the crosshair, in front (on through a warp there), short of any wall
+/// in the way.
+fn on_sight(world: &mut CollisionWorld, player: &Player, size: f32) -> Aimed {
     let (eye, dir) = player.sight();
     let eye = if player.third_person { player.eye() } else { eye };
     let reach = 0.75 + size * 0.5;
-    let room = world.raycast_static(eye, eye + dir * (reach + size * 0.5)).map_or(reach, |(t, _)| (t * (reach + size * 0.5) - size * 0.5).max(0.3));
-    eye + dir * room.min(reach)
+    along_sight(world, eye, dir, reach, reach + size * 0.5, size * 0.5, 0.3)
 }
 
 /// What's carried follows the view; left click throws it.
@@ -276,24 +279,28 @@ fn carry(
                 return;
             };
             let (size, body) = (prop.shape.size(), prop.body);
-            let target = hold_point(&mut world, &player, size);
+            let aimed = hold_point(&mut world, &player, size);
             let underfoot = player.ground_body.is_some() && player.ground_body == props.index(e);
             let Some(b) = props.physics.world.bodies.get_mut(body) else { return };
             let (pos, rot, mass) = (b.translation(), *b.rotation(), b.mass());
+            // (From its own side of a warp in front: it goes through when its
+            // own middle does.)
+            let (target, behind, side) = aimed.nearest(pos);
+            let space = aimed.space(side);
             let heft = (LIFT * 0.5 / mass.max(LIFT * 0.5)).sqrt();
             if throw {
                 let hands = &mut *hands;
-                let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, dir * (THROW * heft) + vel);
+                let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, dir_in(&space, dir) * (THROW * heft) + dir_in(&space, vel));
                 player.aim_hold = AIM_HOLD;
                 sfx.play(Sound::GravityPunt);
-            } else if pos.distance(target) > LET_GO || underfoot {
+            } else if behind > LET_GO || underfoot {
                 let hands = &mut *hands;
-                let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, vel);
+                let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, dir_in(&space, vel));
                 sfx.play(Sound::GravityDrop);
             } else {
                 b.set_gravity_scale(0.0, true);
-                b.set_linvel(((target - pos) * PULL).clamp_length_max(CARRY) + vel, true);
-                b.set_angvel(crate::gravity::turn_to(rot, facing), true);
+                b.set_linvel(((target - pos) * PULL).clamp_length_max(CARRY) + dir_in(&space, vel), true);
+                b.set_angvel(crate::gravity::turn_to(rot, rot_in(&space, facing)), true);
             }
         }
         Lifted::Creature(e) => {
@@ -311,17 +318,25 @@ fn carry(
                 let b = &mut c.brain;
                 // Its model's middle on the crosshair; a turtle tucked in
                 // its shell while it's carried.
-                let target = on_sight(&mut world, &player, b.species.size()) - b.body.up() * b.species.lift();
+                let aimed = on_sight(&mut world, &player, b.species.size());
+                // (Brought through a warp in front, or back: its frame turned
+                // as going through turns it.)
+                let (_, _, side) = aimed.nearest(b.body.pos + b.body.up() * b.species.lift());
+                let space = aimed.map();
+                if side != aimed.leg {
+                    b.body.frame = aimed.space(side).inverse().then(space).frame(b.body.frame);
+                }
+                let target = aimed.at - b.body.up() * b.species.lift();
                 if b.species == Species::Turtle {
                     b.act = Act::Shell(1.5);
                 }
                 b.carried = Some(Who::Player);
                 b.body.pos = target;
-                b.body.vel = vel;
+                b.body.vel = dir_in(&space, vel);
                 // (Its heading in its own frame, turned as it's held.)
-                b.body.yaw = match b.body.frame.level() && player.view_frame().level() {
+                b.body.yaw = match space.is_same() && b.body.frame.level() && player.view_frame().level() {
                     true => player.yaw + hands.turn.to_euler(EulerRot::YXZ).0,
-                    false => b.body.frame.yaw(facing * Vec3::NEG_Z),
+                    false => b.body.frame.yaw(rot_in(&space, facing) * Vec3::NEG_Z),
                 };
             }
         }
@@ -377,20 +392,66 @@ mod tests {
         let mut p = Player::default();
         (p.pos, p.mode) = (Vec3::new(0.0, 0.85, 3.0), MoveMode::Walk);
         // In the open: in front of the chest, nearer for small things.
-        let near = hold_point(&mut world, &p, 0.4);
-        let far = hold_point(&mut world, &p, 1.0);
+        let near = hold_point(&mut world, &p, 0.4).at;
+        let far = hold_point(&mut world, &p, 1.0).at;
         assert!(near.z < 3.0 && near.z > 1.5 && far.z < near.z && (near.y - (p.eye().y - 0.25)).abs() < 1e-4, "{near} {far}");
         // Against the wall: this side of it.
         p.pos.z = -1.4;
-        let held = hold_point(&mut world, &p, 0.6);
+        let held = hold_point(&mut world, &p, 0.6).at;
         assert!(held.z > -2.0 + 0.25, "{held}");
         // A creature carried: its middle on the crosshair, short of the wall.
         p.pos.z = 3.0;
         p.pitch = -0.3;
         let (eye, dir) = p.sight();
-        let on = on_sight(&mut world, &p, 0.8);
+        let on = on_sight(&mut world, &p, 0.8).at;
         assert!((on - eye).cross(dir).length() < 1e-3 && (on - eye).dot(dir) > 0.5, "{on}");
         p.pos.z = -1.2;
-        assert!(on_sight(&mut world, &p, 0.8).z > -2.0 + 0.3);
+        assert!(on_sight(&mut world, &p, 0.8).at.z > -2.0 + 0.3);
+    }
+
+    #[test]
+    fn carried_out_into_a_warp_things_hang_out_of_the_other_end() {
+        use crate::procedural::warp::{Gate, Warps, facing};
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let mut world = CollisionWorld::new(vec![[at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)], [at(-50.0, -50.0), at(-50.0, 50.0), at(50.0, 50.0)]], 2.0);
+        let mut p = Player::default();
+        (p.pos, p.mode) = (Vec3::new(0.0, 0.85, 3.0), MoveMode::Walk);
+        // A doorway half a metre in front of the chest; its other end 20 m
+        // east, facing east.
+        let chest = p.eye().y - 0.25;
+        let half = Vec2::new(0.7, 1.1);
+        let (door, out) = (Gate::new(Vec3::new(0.0, chest, 2.5), facing(Vec3::Z, Vec3::Y, Vec3::NEG_Z), half), Gate::new(Vec3::new(20.0, 1.2, 0.0), facing(Vec3::X, Vec3::Y, Vec3::NEG_Z), half));
+        world.warps = Warps::with_pairs(&[(door, out)]);
+        // Something 0.4 m across is held 0.94 m out: 0.44 m out of the other
+        // end, east of it; and what's still this side of the doorway is
+        // brought to that point's image just beyond it, not 20 m off.
+        let held = hold_point(&mut world, &p, 0.4);
+        assert!(held.leg == 1 && held.at.distance(Vec3::new(20.44, 1.2, 0.0)) < 3e-3, "{held:?}");
+        let (to, behind, side) = held.nearest(Vec3::new(0.0, chest, 2.6));
+        assert!(side == 0 && to.z < 2.5 && behind < 0.6, "{to} {behind}");
+        assert!(dir_in(&held.map(), Vec3::NEG_Z).distance(Vec3::X) < 1e-5);
+        // A creature carried, likewise: on the crosshair, out of the other end.
+        let on = on_sight(&mut world, &p, 0.8);
+        assert!(on.leg == 1 && on.at.x > 20.0 && (on.at - out.pos).cross(Vec3::X).length() < 0.3, "{on:?}");
+        // A crate carried, still just this side of the doorway while where
+        // it's held is out of the other end: kept hold of, and brought on
+        // into the doorway, not torn away towards the far end.
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::physics::{Shape, Stuff};
+        let mut w = World::new();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+        w.insert_resource(p);
+        let mut props = Props::default();
+        let body = props.physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.0, chest, 2.6), Quat::IDENTITY);
+        w.insert_resource(props);
+        w.insert_resource(world);
+        w.insert_resource(Sfx::default());
+        let thing = w.spawn(Prop { body, shape: Shape::Box(Vec3::ONE), stuff: Stuff::Crate, health: 100.0 }).id();
+        w.insert_resource(Hands { held: Some(Lifted::Prop(thing)), stowed: Weapon::Gun, ..default() });
+        w.run_system_once(carry).unwrap();
+        let vel = w.resource::<Props>().physics.world.bodies[body].linvel();
+        assert!(w.resource::<Hands>().held.is_some() && vel.z < -1.0 && vel.x.abs() < 0.1, "{vel}");
     }
 }
