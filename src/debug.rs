@@ -54,8 +54,10 @@
 //!   (1: in first person the view sways with the head in a seat; off by
 //!   default), holdlook (1: flying where down turns, the view keeps
 //!   looking the same way, only rolling; 2: on foot too; off by
-//!   default), shoulder (behind|right|left: where the third-person
-//!   camera's kept; aiming is hold=Middle@FROM-TO), the ball and chain
+//!   default), turnease (s: where down turns, the view eases round after
+//!   it in about that long; 0 by default), shoulder (behind|right|left:
+//!   where the third-person camera's kept; aiming is hold=Middle@FROM-TO),
+//!   the ball and chain
 //!   cannon (weapon=chain): ballsize (m across), chainlength (m), retract
 //!   (m/s: how fast right click winds it in), retractway (one: only the
 //!   player's drawn in, to the ball; ball: only the ball, to the player;
@@ -973,6 +975,9 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("holdlook") {
         (player_settings.hold_look, player_settings.hold_look_on_foot) = (n != 0.0, n >= 2.0);
+    }
+    if let Some(n) = shot.num("turnease") {
+        player_settings.turn_ease = n.max(0.0);
     }
     // The ball and chain cannon.
     if let Some(n) = shot.num("ballsize") {

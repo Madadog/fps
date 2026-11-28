@@ -1269,7 +1269,11 @@ fn tools(
         settings.request = None;
     }
     let brush = match settings.chosen {
-        Spawnable::Brush(brush) if game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none() => Some(brush),
+        Spawnable::Brush(brush)
+            if game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none() && !player.in_death_cam() =>
+        {
+            Some(brush)
+        }
         _ => None,
     };
     let held = brush.filter(|_| mouse.pressed(MouseButton::Right));
@@ -1401,7 +1405,7 @@ pub(crate) fn show(
     mut world: ResMut<CollisionWorld>,
     player: Res<Player>,
 ) {
-    if !game.playing() {
+    if !game.playing() || player.in_death_cam() {
         return;
     }
     let aiming = game.spawn_menu || (game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none());
@@ -1835,6 +1839,25 @@ mod tests {
             let ground = site.solid(low.x, low.z).unwrap();
             assert!(low.y > ground + 0.3 && low.y < ground + 1.0 && low.y < settled.y.max(at.y + 0.6), "{name}: {down}, then at {low} on ground at {ground}");
         }
+    }
+
+    #[test]
+    fn a_brush_does_nothing_lying_dead_but_from_the_free_camera() {
+        // Lying dead, watched as it lies: the brush held does nothing. Off
+        // with the free camera, looking from where the body did: it raises
+        // the ground there.
+        let mut site = maze_site();
+        let at = site.aim();
+        site.w.resource_mut::<Player>().dead = true;
+        site.hold(Spawnable::Brush(Brush::Raise), 30);
+        let dead = site.solid(at.x, at.z).unwrap();
+        let mut free = crate::player::FreeCam::default();
+        let p = site.w.resource::<Player>();
+        (free.pos, free.yaw, free.pitch, free.frame) = (p.eye(), p.yaw, p.pitch, p.frame);
+        site.w.resource_mut::<Player>().free = Some(free);
+        site.hold(Spawnable::Brush(Brush::Raise), 30);
+        let top = site.solid(at.x, at.z).unwrap();
+        assert!((dead - at.y).abs() < 1e-3 && top > at.y + 1.5, "raised {} m lying dead, then {} m from the free camera", dead - at.y, top - at.y);
     }
 
     #[test]

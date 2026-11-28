@@ -689,7 +689,7 @@ pub(crate) fn show(
 ) {
     let (Spawnable::Fit(tool), Some(standing), Some(current)) = (settings.chosen, standing, current) else { return };
     let Level::Procedural(w) = &current.level else { return };
-    if !game.playing() || !(game.spawn_menu || game.aiming()) {
+    if !game.playing() || !(game.spawn_menu || game.aiming()) || player.in_death_cam() {
         return;
     }
     let mut gizmos = Pen { seen: &mut seen, through: &mut through };

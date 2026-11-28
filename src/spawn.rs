@@ -866,6 +866,12 @@ fn keys(
     if keys.just_pressed(KeyCode::KeyZ) && player.seat.is_none() {
         settings.undo = true;
     }
+    // Lying dead, watched as it lies: nothing's put in the world (whatever
+    // asked for it), until the free camera's taken or the body's back.
+    if player.in_death_cam() {
+        (settings.request, settings.pressed, *wait) = (None, None, 0.0);
+        return;
+    }
     // (The first nine of those the menu shows; the rest are picked with the
     // mouse.)
     let digits = [
@@ -1587,7 +1593,7 @@ fn preview(
     (bodies, creatures): (Query<&props::Prop>, Query<(Entity, &Creature)>),
 ) {
     let Some(current) = current else { return };
-    if !game.playing() {
+    if !game.playing() || player.in_death_cam() {
         return;
     }
     let kind = settings.chosen;
@@ -1698,6 +1704,37 @@ const OUTLINED: usize = 160;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn nothing_is_spawned_lying_dead_but_from_the_free_camera() {
+        // Right click held with a crate picked (and one asked for already):
+        // asked for, alive or off with the free camera while dead; lying
+        // dead, watched as it lies, not (and what was asked for is let go).
+        for (dead, free, wanted) in [(false, false, true), (true, false, false), (true, true, true)] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<KeyCode>::default());
+            let mut mouse = ButtonInput::<MouseButton>::default();
+            mouse.press(MouseButton::Right);
+            w.insert_resource(mouse);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(PlayerSettings::default());
+            w.insert_resource(crate::possess::Possession::default());
+            let free = free.then(crate::player::FreeCam::default);
+            let mut player = Player::default();
+            (player.dead, player.free) = (dead, free);
+            w.insert_resource(player);
+            let asked = dead.then_some(Spawnable::Cube);
+            w.insert_resource(SpawnSettings { chosen: Spawnable::Cube, request: asked, ..default() });
+            w.run_system_once(keys).unwrap();
+            let request = w.resource::<SpawnSettings>().request;
+            assert_eq!(request.is_some(), wanted, "dead {dead}, free camera {}: asked for {request:?}", free.is_some());
+            assert_eq!(w.resource::<Player>().in_death_cam(), dead && free.is_none());
+        }
+    }
 
     #[test]
     fn the_menu_shows_a_page_or_what_is_typed_and_keeps_the_last_picked() {

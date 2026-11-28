@@ -725,6 +725,12 @@ impl Player {
         self.third_person || self.limp || self.knocked || self.dead || self.rising > 0.0
     }
 
+    /// Lying dead, watched as it lies (not off with the free camera):
+    /// nothing's put in the world from the spawn menu meanwhile.
+    pub fn in_death_cam(&self) -> bool {
+        self.dead && self.free.is_none()
+    }
+
     /// Going limp, or dying where it stands: whatever it was up to is over
     /// (a javelin ridden, a dash, the board, the glider, the hook's rope),
     /// so none of it's there over the body as it lies, nor taken up again
@@ -891,7 +897,7 @@ impl Rope {
 /// The free camera: where it is, which way it looks (`yaw` and `pitch` in
 /// `frame`: the view's as it was let out, kept wherever it goes), and the
 /// weapon put away while it's out.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct FreeCam {
     pub pos: Vec3,
     pub yaw: f32,
@@ -1186,10 +1192,13 @@ fn movement(
 /// rest of the way round that fast); off the ground it comes round no
 /// faster than [`RIGHTING`], so falling from one surface to another the
 /// view turns over rather than snapping, hurrying only to be round before
-/// it lands. (How the body goes isn't held up by it: see [`upright`].) In a
-/// level world it stays the world's own, exactly; one that's turned is
-/// brought back to it.
-pub fn keep_upright(p: &mut Player, world: &CollisionWorld, dt: f32) {
+/// it lands. Eased (`ease`, s: the player's [`PlayerSettings::turn_ease`]),
+/// it comes only some of the rest of the way round each moment, about two
+/// thirds of it in that long, so it trails behind as down turns, whether
+/// on the ground or off it (and no faster than those, still). (How the
+/// body goes isn't held up by it: see [`upright`].) In a level world it
+/// stays the world's own, exactly; one that's turned is brought back to it.
+pub fn keep_upright(p: &mut Player, world: &CollisionWorld, ease: f32, dt: f32) {
     let dt = dt.max(0.0);
     if world.pull.level() {
         if !p.frame.level() && p.frame.follow(Vec3::Y, RIGHTING * dt) {
@@ -1207,8 +1216,11 @@ pub fn keep_upright(p: &mut Player, world: &CollisionWorld, dt: f32) {
     let pull = world.pull.at(p.pos);
     let held = p.mode == MoveMode::Walk && (p.grounded || (p.riding && p.hover.is_some()));
     let was = p.frame;
+    let (now, angle) = (was.up(), was.up().cross(pull.up).length());
+    let off = angle.atan2(now.dot(pull.up));
+    let eased = |most: f32| if ease > 0.0 { most.min(off * (1.0 - (-dt / ease).exp())) } else { most };
     if held {
-        p.frame.follow(pull.up, FLIP * dt);
+        p.frame.follow(pull.up, eased(FLIP * dt));
         return;
     }
     // (On foot, falling onto the ground: round by the time it's there, if
@@ -1217,12 +1229,11 @@ pub fn keep_upright(p: &mut Player, world: &CollisionWorld, dt: f32) {
     let rate = match p.mode == MoveMode::Walk && closing > 0.5 {
         true => {
             let landing = (pull.height - (HALF + RADIUS)).max(0.0) / closing;
-            let (now, angle) = (was.up(), was.up().cross(pull.up).length());
-            (angle.atan2(now.dot(pull.up)) / landing.max(1e-3)).clamp(RIGHTING, FLIP)
+            (off / landing.max(1e-3)).clamp(RIGHTING, FLIP)
         }
         false => RIGHTING,
     };
-    p.frame.follow(pull.up, rate * dt);
+    p.frame.follow(pull.up, eased(rate * dt));
 }
 
 /// The view held looking the way it did while the body's frame came round
@@ -1260,7 +1271,7 @@ pub fn upright(p: &Player, world: &CollisionWorld) -> Frame {
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
     let MoveInput { dir: input, sprint, up, down, crouch, jump, board, sling: holding } = input;
     let was = p.frame;
-    keep_upright(p, world, dt);
+    keep_upright(p, world, settings.turn_ease, dt);
     let held = match p.mode {
         MoveMode::Fly | MoveMode::Noclip => settings.hold_look,
         MoveMode::Walk => settings.hold_look && settings.hold_look_on_foot,
@@ -2004,7 +2015,7 @@ fn find_feet(p: &mut Player, world: &mut CollisionWorld) -> bool {
 /// through nothing, sliding along what it meets; not walking, not falling
 /// (its frame still kept upright where it's taken).
 pub fn carry(p: &mut Player, world: &mut CollisionWorld, vel: Vec3, dt: f32) {
-    keep_upright(p, world, dt);
+    keep_upright(p, world, 0.0, dt);
     let half = if p.mode == MoveMode::Walk { p.half() } else { 0.0 };
     let mut v = vel;
     p.contacts.clear();
@@ -4211,6 +4222,44 @@ mod tests {
                 assert!(off < 0.05, "{flying} {on_foot}: falling, the view's up {off:.3} rad off the ball's");
                 assert_eq!(now.angle_between(sight) < 1e-3, held, "{flying} {on_foot}: falling, looks along {now}, not {sight}");
             }
+        }
+
+        #[test]
+        fn eased_the_view_trails_behind_as_down_turns() {
+            // Walking ahead round the side of a ball: not eased, the view's
+            // up keeps to the way up all the way; eased, it trails behind (the
+            // body going the same way regardless), and stood still it comes
+            // round after it, so much of the rest of the way each moment.
+            let mut world = ball(12.0);
+            let mut went = Vec::new();
+            for ease in [0.0, 0.3] {
+                let settings = PlayerSettings { turn_ease: ease, ..default() };
+                let mut p = stood(&mut world, Vec3::X * 12.0, Vec3::NEG_Z, &settings);
+                let mut most: f32 = 0.0;
+                for _ in 0..90 {
+                    step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                    most = most.max(p.up().angle_between(world.pull.up(p.pos)));
+                }
+                let turned = world.pull.up(Vec3::X).angle_between(world.pull.up(p.pos));
+                assert!(turned > 0.4 && p.grounded, "eased {ease}: walked round {turned:.2} rad");
+                went.push(p.pos);
+                // (Not eased, it's a frame's going behind: it comes round
+                // before the body goes on.)
+                if ease == 0.0 {
+                    assert!(most < 0.01, "not eased, the view's up was {most:.4} rad off the way up");
+                    continue;
+                }
+                let off = p.up().angle_between(world.pull.up(p.pos));
+                assert!(most > 0.08 && off > 0.08, "eased, the view's up only trailed {most:.3} rad ({off:.3} at the end)");
+                keep_upright(&mut p, &world, ease, DT);
+                let next = p.up().angle_between(world.pull.up(p.pos));
+                let want = off * (-DT / ease).exp();
+                assert!((next - want).abs() < 1e-4, "eased: {off:.4} rad off came to {next:.4}, not {want:.4}");
+                hold(&mut p, &mut world, &settings, MoveInput::default(), 90);
+                let left = p.up().angle_between(world.pull.up(p.pos));
+                assert!(left < off * 0.02, "eased: stood still, the view's up still {left:.4} rad off");
+            }
+            assert!(went[0].distance(went[1]) < 0.05, "easing the view moved the body: {} against {}", went[1], went[0]);
         }
 
         #[test]

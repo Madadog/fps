@@ -25,19 +25,24 @@
 //! The chain wraps round the corners of the world it comes round (the
 //! world's own surfaces: not props or vehicles), each end held towards the
 //! nearest bend by what's left of the chain beyond the rest of the way, and
-//! slips off a corner once the straight way past it is clear: over the top
-//! of a wall, the ball hangs down behind it, and winding draws the player
-//! up to the top and over (round a pillar, the chain shortens as it winds
+//! slips off a corner once the straight way past it is clear on the side
+//! it came round from (gone on round a post or a tree, the way past is
+//! clear on its far side, but the chain's still round it): over the top of
+//! a wall, the ball hangs down behind it, and winding draws the player up
+//! to the top and over (round a pillar, the chain shortens as it winds
 //! round). ([`wrap`] finds the corners: where the straight way to an end
-//! went from clear to blocked as that end moved.)
+//! went from clear to blocked as that end moved, looked at every so often
+//! along its way, so as not to miss anything thin it went past at once.)
 //!
 //! Putting the cannon away, getting into a vehicle, going limp, dying or
 //! flying through walls brings the ball back into the cannon at once; so
 //! does losing it off the bottom of the world.
 //!
 //! The chain's drawn as links from the cannon's mouth round its bends to
-//! the ball, hanging in a curve where it's slack (no lower than the ground
-//! under its middle).
+//! the ball (and round what's in the way of the mouth, off to the side of
+//! the body), hanging in a curve where it's slack, resting on what's under
+//! it; each link hung in the next, drawn smaller (and nearer together)
+//! close to the eye in first person, as the cannon is.
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -86,10 +91,12 @@ const FIRST_LINKS: usize = 320;
 const SAMPLES: usize = 32;
 /// At most so many bends round the world's corners; each so far off its
 /// corner (m); slipping off one when the straight way past it is clear even
-/// so much further into it (m).
+/// so much further into it (m). Each end's way since it was last looked at
+/// looked along every so far (m) for what the chain's come round.
 const BENDS: usize = 24;
 const GAP: f32 = 0.04;
 const SLIP: f32 = 0.03;
+const SWEEP: f32 = 0.1;
 
 /// How heavy an iron ball `across` metres across is (kg).
 pub fn heft(across: f32) -> f32 {
@@ -502,9 +509,10 @@ fn back(chain: &mut Chain, player: &mut Player, commands: &mut Commands, there: 
 
 /// The chain's `bends` kept up as its two ends (the player's, the ball's)
 /// have gone from `was` to `now`: off each corner it's slipped off (the
-/// straight way past it clear), and round each it's come round (the
-/// straight way from an end to its nearest bend, or the other end, not
-/// clear any more), as many as there's room for.
+/// straight way past it clear, on the side it came round from), and round
+/// each it's come round (the straight way from an end to its nearest bend,
+/// or the other end, not clear any more, or not at some time between),
+/// as many as there's room for.
 fn wrap(world: &mut CollisionWorld, bends: &mut Vec<Vec3>, was: (Vec3, Vec3), now: (Vec3, Vec3)) {
     let mut k = 0;
     while k < bends.len() {
@@ -520,31 +528,38 @@ fn wrap(world: &mut CollisionWorld, bends: &mut Vec<Vec3>, was: (Vec3, Vec3), no
     }
     for _ in 0..2 {
         let next = bends.first().copied().unwrap_or(now.1);
-        if bends.len() >= BENDS || world.raycast_static(now.0, next).is_none() {
-            break;
-        }
-        let Some(at) = corner(world, next, was.0, now.0) else { break };
+        let Some(to) = swept(world, next, was.0, now.0).filter(|_| bends.len() < BENDS) else { break };
+        let Some(at) = corner(world, next, was.0, to) else { break };
         bends.insert(0, at);
     }
     for _ in 0..2 {
         let next = bends.last().copied().unwrap_or(now.0);
-        if bends.len() >= BENDS || world.raycast_static(next, now.1).is_none() {
-            break;
-        }
-        let Some(at) = corner(world, next, was.1, now.1) else { break };
+        let Some(to) = swept(world, next, was.1, now.1).filter(|_| bends.len() < BENDS) else { break };
+        let Some(at) = corner(world, next, was.1, to) else { break };
         bends.push(at);
     }
+}
+
+/// The first place along the way an end went from `was` to `now` that the
+/// straight way to it from `a` isn't clear, if any: looked at every so
+/// often ([`SWEEP`]), so that it doesn't go right past something thin
+/// (a tree, a post) in a moment, unseen.
+fn swept(world: &mut CollisionWorld, a: Vec3, was: Vec3, now: Vec3) -> Option<Vec3> {
+    let looks = (was.distance(now) / SWEEP).ceil().clamp(1.0, 8.0) as usize;
+    (1..=looks).map(|k| was.lerp(now, k as f32 / looks as f32)).find(|&p| world.raycast_static(a, p).is_some())
 }
 
 /// Whether the chain bent round `at`, between `before` and `after`, has
 /// slipped off it: the straight way between them is clear, even moved a
 /// little further into the corner (so it doesn't come back round it at
-/// once).
+/// once), and on the side it came round from: clear from the bend across
+/// to it too. (Gone on round something thin, a post or a tree, the
+/// straight way's clear on its far side: the chain's still round it.)
 fn slips(world: &mut CollisionWorld, before: Vec3, at: Vec3, after: Vec3) -> bool {
     let along = (after - before).normalize_or_zero();
     let nearest = before + along * (at - before).dot(along);
     let into = (nearest - at).normalize_or_zero() * SLIP;
-    world.raycast_static(before + into, after + into).is_none()
+    world.raycast_static(before + into, after + into).is_none() && world.raycast_static(at, nearest + into).is_none()
 }
 
 /// Where a chain from `a`, its other end gone from `was` (in sight of `a`)
@@ -652,6 +667,37 @@ fn hang(world: &mut CollisionWorld, from: Vec3, to: Vec3, slack: f32, thick: f32
     std::array::from_fn(|k| at(&deep, k))
 }
 
+/// Links `size` long (and wide: [`PITCH`] apart) along the way through
+/// `points` (each `lengths` along it): where each goes, which way it lies
+/// and how big it's drawn, as much smaller where it's drawn smaller
+/// (`near`), and as much nearer the one before, so that each still hangs
+/// in the next.
+fn links_along(points: &[Vec3], lengths: &[f32], size: f32, near: impl Fn(Vec3) -> f32) -> Vec<(Vec3, Vec3, f32)> {
+    let total = lengths.last().copied().unwrap_or(0.0);
+    let pitch = size * PITCH;
+    let (mut placed, mut s, mut seg) = (Vec::new(), 0.0, 0);
+    while placed.len() < MOST_LINKS && points.len() >= 2 {
+        while seg + 2 < points.len() && lengths[seg + 1] < s {
+            seg += 1;
+        }
+        let (a, b) = (points[seg], points[seg + 1]);
+        let f = ((s - lengths[seg]) / (lengths[seg + 1] - lengths[seg]).max(1e-6)).clamp(0.0, 1.0);
+        let at = a.lerp(b, f);
+        let near = near(at);
+        // (The first half a link in from the start.)
+        if placed.is_empty() && s < pitch * near * 0.5 {
+            s = pitch * near * 0.5;
+            continue;
+        }
+        if s > total {
+            break;
+        }
+        placed.push((at, (b - a).normalize_or(Vec3::NEG_Z), size * near));
+        s += pitch * near;
+    }
+    placed
+}
+
 /// How long the way is through `points`, one after another.
 fn way_round(points: &[Vec3]) -> f32 {
     points.windows(2).map(|w| w[0].distance(w[1])).sum()
@@ -681,7 +727,12 @@ fn draw(
         let last = chain.bends.last().copied().unwrap_or(from);
         let to = chain.at + (last - chain.at).normalize_or(Vec3::Y) * chain.radius;
         let size = (chain.radius * LINK.0).clamp(LINK.1, LINK.2);
-        let corners: Vec<Vec3> = std::iter::once(from).chain(chain.bends.iter().copied()).chain(std::iter::once(to)).collect();
+        // (It goes round what's in the way of the body's middle; from the
+        // mouth, off to the side of that, round what's in the way of that
+        // too, if anything: a post, close by.)
+        let first = chain.bends.first().copied().unwrap_or(to);
+        let mouth = world.raycast_static(from, first).and_then(|_| corner(&mut world, first, player.pos, from));
+        let corners: Vec<Vec3> = [from].into_iter().chain(mouth).chain(chain.bends.iter().copied()).chain([to]).collect();
         let way = way_round(&corners);
         let reached = way_round(&[&[player.pos][..], &chain.bends, &[chain.at]].concat());
         let slack = (chain.out - reached).max(0.0);
@@ -694,41 +745,30 @@ fn draw(
         for k in 1..points.len() {
             lengths[k] = lengths[k - 1] + points[k].distance(points[k - 1]);
         }
-        let total = lengths[points.len() - 1];
-        let pitch = (size * PITCH).max(total / MOST_LINKS as f32);
-        let size = size.max(pitch / PITCH);
-        Some((points, lengths, pitch, size, (total / pitch) as usize, eye))
+        // (No more than so many: as much bigger as it takes to reach.)
+        let size = size.max(lengths[points.len() - 1] / MOST_LINKS as f32 / PITCH);
+        // (Near the eye in first person, smaller, as the cannon's drawn: the
+        // chain coming out of its mouth.)
+        let first_person = !player.behind() && player.free.is_none();
+        let near = |at: Vec3| if first_person { 0.3 + 0.7 * ((at.distance(eye) - 0.2) / 1.3).clamp(0.0, 1.0) } else { 1.0 };
+        links_along(&points, &lengths, size, near)
     } else {
-        None
+        Vec::new()
     };
-    let n = wanted.as_ref().map_or(0, |w| w.4);
-    while links.links.len() < n {
+    while links.links.len() < wanted.len() {
         links.more(&mut commands);
     }
-    // (Near the eye in first person, smaller, as the cannon's drawn: the
-    // chain coming out of its mouth.)
-    let first_person = !player.behind() && player.free.is_none();
-    let mut seg = 0;
     for (i, &e) in links.links.iter().enumerate() {
         let Ok(mut tf) = transforms.get_mut(e) else { continue };
-        let Some((points, lengths, pitch, size, _, eye)) = wanted.as_ref().filter(|_| i < n) else {
+        let Some(&(at, way, size)) = wanted.get(i) else {
             if tf.scale != tiny {
                 tf.scale = tiny;
             }
             continue;
         };
-        let s = (i as f32 + 0.5) * pitch;
-        while seg + 2 < points.len() && lengths[seg + 1] < s {
-            seg += 1;
-        }
-        let (a, b) = (points[seg], points[seg + 1]);
-        let f = ((s - lengths[seg]) / (lengths[seg + 1] - lengths[seg]).max(1e-6)).clamp(0.0, 1.0);
-        let at = a.lerp(b, f);
-        let way = (b - a).normalize_or(Vec3::NEG_Z);
         // (Each turned a quarter about the chain from the one before.)
         let turn = Quat::from_rotation_arc(Vec3::NEG_Z, way) * Quat::from_rotation_z(if i % 2 == 1 { FRAC_PI_2 } else { 0.0 });
-        let near = if first_person { 0.3 + 0.7 * ((at.distance(*eye) - 0.2) / 1.3).clamp(0.0, 1.0) } else { 1.0 };
-        *tf = Transform { translation: at, rotation: turn, scale: Vec3::splat(size * near) };
+        *tf = Transform { translation: at, rotation: turn, scale: Vec3::splat(size) };
     }
 }
 
@@ -989,6 +1029,61 @@ mod tests {
             wrap(&mut world, &mut bends, (round(w[1]), ball), (round(w[0]), ball));
         }
         assert!(bends.is_empty(), "{bends:?}");
+    }
+
+    #[test]
+    fn links_drawn_smaller_go_nearer_together() {
+        // Along a straight way 3 m long: links 0.1 m long, drawn half as
+        // big over its first metre. Each as far from the next as their
+        // sizes (as much of a share of it), all the way to the end.
+        let points = [Vec3::ZERO, Vec3::new(0.0, 0.0, -3.0)];
+        let links = links_along(&points, &[0.0, 3.0], 0.1, |at| if at.z > -1.0 { 0.5 } else { 1.0 });
+        assert!(links.len() > 40 && links.len() < MOST_LINKS, "{} links", links.len());
+        for w in links.windows(2) {
+            let ((a, way, s), (b, _, _)) = (w[0], w[1]);
+            assert!(way.distance(Vec3::NEG_Z) < 1e-5 && (a.distance(b) - s * PITCH).abs() < 1e-4, "{a} to {b}, {s} big");
+        }
+        let last = links[links.len() - 1];
+        assert!(links[0].2 == 0.05 && last.2 == 0.1 && last.0.z < -3.0 + 0.1 * PITCH, "first {:?}, last {last:?}", links[0]);
+    }
+
+    #[test]
+    fn the_chain_stays_round_a_thin_post_it_is_swept_across() {
+        // A post 0.3 m across at the middle, the ball's end 15 m beyond it
+        // (+z), just off to its left: the player's end goes across in
+        // front of it from left to right, the chain coming round its near
+        // left corner and staying round it (the straight way past it clear
+        // on its far side), through nothing all the way; and back again,
+        // slipping off it.
+        let mut world = CollisionWorld::new(block(Vec3::new(-0.15, 0.0, -0.15), Vec3::new(0.15, 10.0, 0.15)), 2.0);
+        let ball = Vec3::new(-0.5, 1.0, 15.0);
+        let across = |t: f32| Vec3::new(-0.6 + 3.6 * t, 1.0, -4.0);
+        let clear = |world: &mut CollisionWorld, bends: &[Vec3], end: Vec3| {
+            let way = [&[end][..], bends, &[ball]].concat();
+            way.windows(2).all(|w| world.raycast_static(w[0], w[1]).is_none())
+        };
+        let mut bends = Vec::new();
+        for k in 0..60 {
+            let (from, to) = (across(k as f32 / 60.0), across((k + 1) as f32 / 60.0));
+            wrap(&mut world, &mut bends, (from, ball), (to, ball));
+            assert!(clear(&mut world, &bends, to), "step {k}: through the post, bent at {bends:?}");
+        }
+        assert_eq!(bends.len(), 1, "{bends:?}");
+        assert!(bends[0].distance(Vec3::new(-0.15, 1.0, -0.15)) < 0.15 && bends[0].x < -0.15, "{bends:?}");
+        for k in (0..60).rev() {
+            let (from, to) = (across((k + 1) as f32 / 60.0), across(k as f32 / 60.0));
+            wrap(&mut world, &mut bends, (from, ball), (to, ball));
+            assert!(clear(&mut world, &bends, to), "back, step {k}: through the post, bent at {bends:?}");
+        }
+        assert!(bends.is_empty(), "{bends:?}");
+        // The ball's end swung right across behind it in a moment: round it
+        // all the same (round its left side, by its far corner at least).
+        let (player, from, to) = (Vec3::new(0.0, 1.0, -4.0), Vec3::new(-3.0, 1.0, 6.0), Vec3::new(3.0, 1.0, 6.0));
+        wrap(&mut world, &mut bends, (player, from), (player, to));
+        let last = bends.last().copied().unwrap_or(player);
+        assert!(bends.len() <= 2 && bends.iter().all(|b| b.x < -0.15) && last.z > 0.15, "swung past, bent at {bends:?}");
+        let way = [&[player][..], &bends, &[to]].concat();
+        assert!(way.windows(2).all(|w| world.raycast_static(w[0], w[1]).is_none()), "swung past, through the post: {bends:?}");
     }
 
     #[test]

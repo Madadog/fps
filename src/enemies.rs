@@ -3697,7 +3697,7 @@ impl Brain {
                 self.body.vel.y -= player::GRAVITY * dt;
             } else {
                 self.body.vel += s.world.pull.accel(pos) * dt;
-                player::keep_upright(&mut self.body, s.world, dt);
+                player::keep_upright(&mut self.body, s.world, 0.0, dt);
             }
             let next = pos + self.body.vel * dt;
             // (Its foot as far below its middle as a creature's own; and

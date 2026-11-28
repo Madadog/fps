@@ -2112,11 +2112,16 @@ fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut boo
             ui.label("On foot too: walking, falling, gliding");
         });
     });
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(&mut p.turn_ease, 0.0..=1.0).suffix(" s"));
+        ui.label("Where down turns, the view eases round after it");
+    });
     ui.label(
         egui::RichText::new(
             "Over planetoids: on, the view only rolls to stay upright and flying goes straight on where it's \
              pointed; off, it comes round with the ground below, so flying ahead bends round over it. On foot, \
-             walking round a small one tips the ground ahead away under the view.",
+             walking round a small one tips the ground ahead away under the view. Easing, the view comes most \
+             of the way round in that long, trailing behind as down turns (none: at once on the ground).",
         )
         .small()
         .weak(),
