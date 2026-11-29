@@ -168,10 +168,13 @@
 //!   warp tool's options too (spawn=warp, press=Right@N for each end,
 //!   turn= between; a click on a warp picks its pair), with warpflat (0|1:
 //!   an end aimed at a floor or a ceiling laid flat on it, not stood on it);
-//!   the pictures on them (see `crate::warp_view`): warpviews (how many ends
-//!   may show a live picture at once, nearest and biggest first; 4 by
-//!   default, 0: none, each its flat look), warpdetail (0.25 to 1: how big
-//!   each picture is for the main view's size; 0.5 by default). The
+//!   the pictures on them (see `crate::warp_view`): warpviews (how many live
+//!   pictures there may be at once, however deep, those that come to the
+//!   most of the screen first; 6 by default, 0: none, each end its flat
+//!   look), warpdetail (0.25 to 1: how big
+//!   each picture is for the main view's size; 0.5 by default), warpdepth
+//!   (how many warps deep a picture goes: 1, the ends seen in a picture show
+//!   their flat look; 4 by default, 8 at most). The
 //!   onlookers (`cam.`) see the ends flat, not the main camera's pictures
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open,
 //!   aside = open beside the world, as after a click on it: the mouse aims),
@@ -280,7 +283,9 @@
 //!   chain's out, taut or winding, the ball's place and how far it is)
 //!   menus physics slowest warps (each warp's end, by entity: its middle,
 //!   which way its front faces, open or closed, its body fixed or free;
-//!   and how many ends the collision world has) wall (real seconds since
+//!   and how many ends the collision world has) views (how many live
+//!   pictures on warps there are at each depth, as last drawn: those on
+//!   the ends in sight, those seen in them...) wall (real seconds since
 //!   the first line: what the frames between two lines took, the frame
 //!   times being fixed; and the processor time the game's taken, all its
 //!   threads, where the system says: Linux); a picture's files always; else
@@ -967,13 +972,16 @@ fn cpu() -> f64 {
 }
 
 /// The pictures on the warps as the preset has them (`warpviews`,
-/// `warpdetail`).
+/// `warpdetail`, `warpdepth`).
 fn warp_views(shot: Res<Shot>, mut views: ResMut<crate::warp_view::ViewSettings>) {
     if let Some(n) = shot.num("warpviews") {
         views.views = n.max(0.0) as usize;
     }
     if let Some(d) = shot.num("warpdetail") {
         views.detail = d;
+    }
+    if let Some(n) = shot.num("warpdepth") {
+        views.depth = n.max(1.0) as usize;
     }
 }
 
@@ -1806,7 +1814,7 @@ fn shoot(
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving, mut edits): (ResMut<SpawnSettings>, Res<Driving>, ResMut<crate::edit::Edits>),
     (creatures, onlookers, warp_ends): (Query<&Creature>, Query<&Onlooker>, Query<(Entity, &crate::warps::Warp)>),
-    (mut exit, mut egui): (MessageWriter<AppExit>, bevy_egui::EguiContexts),
+    (mut exit, mut egui, pictures): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>),
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
     game.menu_open = shot.menu || game.error.is_some();
@@ -2120,6 +2128,7 @@ fn shoot(
             ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}; the field's pull, last frame {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands, props.physics.pulling)),
             ("slowest", format!("slowest {:.2}", readout.slowest)),
             ("warps", warps_line(&warp_ends, &props, &world)),
+            ("views", format!("views {:?}", pictures.depths())),
             ("wall", format!("wall {:.3} s cpu {:.2} s", wall(), cpu())),
         ];
         if pictured {

@@ -2478,18 +2478,21 @@ fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool, vi
     warp_pictures(ui, views);
 }
 
-/// The pictures through the warps: how many at once, how sharp.
+/// The pictures through the warps: how many at once, how sharp, how deep.
 fn warp_pictures(ui: &mut egui::Ui, views: &mut crate::warp_view::ViewSettings) {
     egui::Grid::new("warp_pictures").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         row(ui, "Through warps", |ui| {
             ui.add(egui::Slider::new(&mut views.views, 0..=crate::warp_view::MOST).text("live pictures at once (0: none)"));
+        });
+        row(ui, "How deep", |ui| {
+            ui.add(egui::Slider::new(&mut views.depth, 1..=crate::warp_view::DEEPEST).text("warps, one seen through the next"));
         });
         row(ui, "Their detail", |ui| {
             let (least, most) = crate::warp_view::ViewSettings::DETAIL;
             ui.add(egui::Slider::new(&mut views.detail, least..=most).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of the view's size"));
         });
     });
-    note(ui, "Each end in sight shows what's beyond its twin, nearest and biggest first; each picture is the world drawn again, so more, or sharper, is slower. The rest show their pair's colour.");
+    note(ui, "Each end in sight shows what's beyond its twin, and the ends seen in that picture what's beyond theirs, as deep as it says (two facing each other: a corridor), those biggest on the screen first; each picture is the world drawn again, so more, or sharper, is slower. The rest show their pair's colour.");
 }
 
 fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, all: &[T], name: fn(T) -> &'static str) {
