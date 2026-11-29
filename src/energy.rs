@@ -20,6 +20,7 @@ use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::props::Props;
 use crate::effects::{Effects, Struck};
 use crate::enemies::{BALLS, Creature, Hitbox, Side, Species, Who, first_hit};
+use crate::facing::{self, FacingLook, Way};
 use crate::javelin::Owner;
 use crate::player::{AIM_HOLD, Player};
 use crate::procedural::pull::Frame;
@@ -134,7 +135,8 @@ enum Going {
     Back,
 }
 
-/// A ball's picture: facing the camera, flickering through its frames.
+/// A ball's picture: facing the camera (each camera that sees it: see
+/// [`crate::facing`]), flickering through its frames.
 #[derive(Component)]
 struct Shine {
     side: Side,
@@ -150,7 +152,7 @@ struct Orbit(Vec<Entity>);
 pub struct EnergyAssets {
     quad: Handle<Mesh>,
     /// Per side, the three frames: enemies' tinted red.
-    looks: [[Handle<StandardMaterial>; 3]; 3],
+    looks: [[Handle<FacingLook>; 3]; 3],
 }
 
 pub struct EnergyPlugin;
@@ -165,7 +167,7 @@ fn load(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<FacingLook>>,
 ) {
     let frames = [1, 2, 3].map(|k| {
         let settings = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
@@ -173,7 +175,7 @@ fn load(
     });
     let looks = Side::ALL.map(|side| {
         frames.clone().map(|image| {
-            materials.add(StandardMaterial {
+            materials.add(facing::look(StandardMaterial {
                 base_color: if side.against_player() { Color::srgb(1.0, 0.42, 0.42) } else { Color::WHITE },
                 base_color_texture: Some(image),
                 alpha_mode: AlphaMode::Mask(0.5),
@@ -181,7 +183,7 @@ fn load(
                 double_sided: true,
                 cull_mode: None,
                 ..default()
-            })
+            }))
         })
     });
     commands.insert_resource(EnergyAssets { quad: meshes.add(Rectangle::new(SIZE, SIZE)), looks });
@@ -239,7 +241,7 @@ pub fn throw_from(species: Species, pos: Vec3, target: Vec3) -> Vec3 {
 
 /// A ball thrown from `from` at `vel` by `owner`.
 pub fn launch(commands: &mut Commands, assets: &EnergyAssets, from: Vec3, vel: Vec3, owner: Owner) {
-    let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[owner.side as usize][0].clone()));
+    let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[owner.side as usize][0].clone()), Way::Face.tag());
     let ball = Ball { owner, pos: from, going: Going::Out { vel, left: RANGE } };
     let shine = Shine { side: owner.side, time: 0.0, frame: 0 };
     commands.spawn((MazeEntity, look, Transform::from_translation(from), shine, ball));
@@ -503,14 +505,14 @@ fn show(
     mut energy: ResMut<PlayerEnergy>,
     cameras: Query<&Transform, (With<MainCamera>, Without<Shine>)>,
     mut creatures: Query<(Entity, &Creature, Option<&mut Orbit>)>,
-    mut shines: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Shine, Option<&Ball>, Option<&ChildOf>), Without<MainCamera>>,
+    mut shines: Query<(&mut Transform, &mut MeshMaterial3d<FacingLook>, &mut Shine, Option<&Ball>, Option<&ChildOf>), Without<MainCamera>>,
     mut spin: Local<f32>,
 ) {
     let (Some(assets), Ok(camera)) = (assets, cameras.single()) else { return };
     // Frozen with the game while paused.
     let dt = if game.simulating() { time.delta_secs() } else { 0.0 };
     let shine = |side: Side| {
-        let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[side as usize][0].clone()));
+        let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[side as usize][0].clone()), Way::Face.tag());
         (Shine { side, time: 0.0, frame: 0 }, look)
     };
     let e = &mut *energy;
@@ -582,6 +584,16 @@ fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ball_thrown_faces_whoever_sees_it() {
+        let mut w = World::new();
+        let assets = EnergyAssets { quad: default(), looks: std::array::from_fn(|_| std::array::from_fn(|_| default())) };
+        launch(&mut w.commands(), &assets, Vec3::ZERO, Vec3::X, Owner { by: Who::Player, side: Side::Ally, damage: 1.0 });
+        w.flush();
+        let mut balls = w.query_filtered::<&bevy::mesh::MeshTag, With<Ball>>();
+        assert_eq!(balls.iter(&w).collect::<Vec<_>>(), [&Way::Face.tag()]);
+    }
 
     #[test]
     fn balls_gather_up_to_the_most() {

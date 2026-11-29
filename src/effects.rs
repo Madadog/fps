@@ -39,6 +39,7 @@ use crate::combat::WeaponSet;
 use crate::props::{self, Props};
 use crate::enemies::{COLORS, Side};
 use crate::explosives::ShellAssets;
+use crate::facing::{self, FacingLook, Way};
 use crate::maze::Rng;
 use crate::player::GRAVITY;
 use crate::procedural::pull::Field;
@@ -356,8 +357,9 @@ struct EffectAssets {
     /// A cube, for particles.
     bit: Handle<Mesh>,
     bits: [Handle<StandardMaterial>; 12],
-    /// A blast's ball of fire, frame by frame, and the scorch it leaves.
-    fire: Vec<Handle<StandardMaterial>>,
+    /// A blast's ball of fire, frame by frame (turning to face whoever sees
+    /// it: see [`crate::facing`]), and the scorch it leaves.
+    fire: Vec<Handle<FacingLook>>,
     scorch: Handle<StandardMaterial>,
 }
 
@@ -389,6 +391,7 @@ fn load(
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut facing_looks: ResMut<Assets<FacingLook>>,
     mut gizmos: ResMut<GizmoConfigStore>,
 ) {
     let image = |path: String| -> Handle<Image> {
@@ -403,7 +406,7 @@ fn load(
     let scorch = decal("decals/scorch.png".to_string());
     let fire = (1..=FIRE_FRAMES)
         .map(|k| {
-            materials.add(StandardMaterial {
+            facing_looks.add(facing::look(StandardMaterial {
                 base_color_texture: Some(image(format!("effects/explosion_{k}.png"))),
                 alpha_mode: AlphaMode::Blend,
                 unlit: true,
@@ -411,7 +414,7 @@ fn load(
                 double_sided: true,
                 cull_mode: None,
                 ..default()
-            })
+            }))
         })
         .collect();
     // Only what gives off light glows (sparks, energy, embers, flames);
@@ -459,8 +462,11 @@ fn warm_up(
     camera: Single<Entity, With<MainCamera>>,
 ) {
     let tiny = Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(1e-4));
-    for flat in [&assets.holes[0], &assets.scorch].into_iter().chain(&assets.fire) {
+    for flat in [&assets.holes[0], &assets.scorch] {
         commands.spawn((Mesh3d(assets.quad.clone()), MeshMaterial3d(flat.clone()), tiny, ChildOf(*camera)));
+    }
+    for fire in &assets.fire {
+        commands.spawn((Mesh3d(assets.quad.clone()), MeshMaterial3d(fire.clone()), tiny, ChildOf(*camera)));
     }
     for bit in &assets.bits {
         commands.spawn((Mesh3d(assets.bit.clone()), MeshMaterial3d(bit.clone()), tiny, ChildOf(*camera)));
@@ -536,7 +542,7 @@ fn burst(
         }
         // The ball of fire and its light; what flies off; and a scorch on
         // the nearest thing (the floor, by choice).
-        let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.fire[0].clone()));
+        let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.fire[0].clone()), Way::Face.tag());
         let fire = Fireball { age: 0.0, size: radius * 1.1 * near, frame: 0 };
         commands.spawn((MazeEntity, look, Transform::from_translation(at).with_scale(Vec3::splat(0.3)), fire, NotShadowCaster));
         let light = PointLight {
@@ -965,7 +971,7 @@ fn fireballs(
     game: Res<GameState>,
     assets: Option<Res<EffectAssets>>,
     camera: Query<&Transform, (With<MainCamera>, Without<Fireball>)>,
-    mut fires: Query<(Entity, &mut Fireball, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut fires: Query<(Entity, &mut Fireball, &mut Transform, &mut MeshMaterial3d<FacingLook>)>,
     mut flashes: Query<(Entity, &mut Flash, &mut PointLight)>,
 ) {
     let Some(assets) = assets else { return };
@@ -1144,7 +1150,7 @@ mod tests {
         w.insert_resource(Effects::default());
         w.insert_resource(Assets::<Mesh>::default());
         let h = Handle::<StandardMaterial>::default;
-        let (holes, fire) = (vec![h()], vec![h(); FIRE_FRAMES]);
+        let (holes, fire) = (vec![h()], vec![Handle::<FacingLook>::default(); FIRE_FRAMES]);
         w.insert_resource(EffectAssets { quad: default(), holes, bit: default(), bits: std::array::from_fn(|_| h()), fire, scorch: h() });
         w.insert_resource(world);
         w.insert_resource(Decals::default());

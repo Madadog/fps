@@ -17,6 +17,7 @@ use bevy::prelude::*;
 
 use crate::combat::{Ammo, Arsenal, Combat, Weapon, WeaponSet};
 use crate::enemies::{Creature, CreatureRng, Species};
+use crate::facing::{self, FacingLook, Way};
 use crate::maze::Rng;
 use crate::collision::CollisionWorld;
 use crate::player::{EYE, HALF, MoveMode, Player, RADIUS};
@@ -203,8 +204,9 @@ pub struct PickupAssets {
     /// A box's, and a weapon's.
     quad: Handle<Mesh>,
     wide: Handle<Mesh>,
-    /// Per [`Loot::EVERY`].
-    looks: [Handle<StandardMaterial>; Loot::EVERY.len()],
+    /// Per [`Loot::EVERY`] (turning to face whoever sees it: see
+    /// [`crate::facing`]).
+    looks: [Handle<FacingLook>; Loot::EVERY.len()],
 }
 
 pub struct PickupPlugin;
@@ -222,12 +224,12 @@ fn load(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<FacingLook>>,
 ) {
     let looks = Loot::EVERY.map(|loot| {
         let nearest = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
         let image: Handle<Image> = server.load_builder().with_settings(nearest).load(format!("pickups/{}.png", loot.file()));
-        materials.add(crate::textures::sprite_material(image, Color::WHITE))
+        materials.add(facing::look(crate::textures::sprite_material(image, Color::WHITE)))
     });
     let (quad, wide) = (meshes.add(crate::textures::sprite_quad(SIZE)), meshes.add(crate::textures::sprite_quad(WEAPON_SIZE)));
     commands.insert_resource(PickupAssets { quad, wide, looks });
@@ -238,7 +240,7 @@ fn load(
 pub fn spawn(commands: &mut Commands, assets: &PickupAssets, loot: Loot, floor: Vec3, dropped: bool) -> Entity {
     let at = floor + Vec3::Y * FLOAT;
     let quad = if matches!(loot, Loot::Weapon(_)) { &assets.wide } else { &assets.quad };
-    let look = (Mesh3d(quad.clone()), MeshMaterial3d(assets.looks[loot.index()].clone()));
+    let look = (Mesh3d(quad.clone()), MeshMaterial3d(assets.looks[loot.index()].clone()), Way::Upright.tag());
     let pickup = Pickup { loot, at, floor, up: None, age: 0.0, dropped, own: false, waiting: false, told: false };
     commands.spawn((MazeEntity, look, Transform::from_translation(at), pickup)).id()
 }
@@ -450,6 +452,15 @@ fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_stands_upright_turned_to_face_whoever_sees_it() {
+        let mut w = World::new();
+        let assets = PickupAssets { quad: default(), wide: default(), looks: std::array::from_fn(|_| default()) };
+        let e = spawn(&mut w.commands(), &assets, Loot::Health, Vec3::ZERO, false);
+        w.flush();
+        assert_eq!(w.get::<bevy::mesh::MeshTag>(e), Some(&Way::Upright.tag()));
+    }
 
     #[test]
     fn boxes_are_taken_only_when_theres_room() {

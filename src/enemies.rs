@@ -145,6 +145,7 @@ use crate::props::{Props, Went};
 use crate::effects::{self, Debris, Effects, Gibs, Struck};
 use crate::energy::{self, Ball, EnergyAssets, Reserve};
 use crate::explosives::{self, Blast, Blasts, ShellAssets, ShellKind};
+use crate::facing::{self, FacingLook, Way};
 use crate::geometry::Dim;
 use crate::javelin::{self, Owner, Throw};
 use crate::maze::Rng;
@@ -868,6 +869,13 @@ impl Species {
             Species::Walker | Species::Fly | Species::Centipede | Species::Ghost => 0.0,
             ground => ground.size() * 0.5 - (HALF + RADIUS) - 0.02,
         }
+    }
+
+    /// How its picture turns to face whoever sees it: flies and centipedes
+    /// (up walls too) to face the way they look, the rest upright as they
+    /// stand, turned about their up.
+    pub fn facing(self) -> Way {
+        if matches!(self, Species::Fly | Species::Centipede) { Way::Face } else { Way::Upright }
     }
 
     /// Seen from the side (and so turned to face the way it's going), not
@@ -5061,10 +5069,11 @@ pub struct CreatureAssets {
     /// Per species.
     quad: Vec<Handle<Mesh>>,
     /// Per colour, then species, its pictures (see [`Species::frames`]) and
-    /// then one of it hurt, if it has none of its own.
-    looks: Vec<Vec<Vec<Handle<StandardMaterial>>>>,
+    /// then one of it hurt, if it has none of its own (each turning to face
+    /// whoever sees it: see [`crate::facing`]).
+    looks: Vec<Vec<Vec<Handle<FacingLook>>>>,
     /// Per colour: the segments of a centipede behind the head.
-    segment: Vec<[Handle<StandardMaterial>; 3]>,
+    segment: Vec<[Handle<FacingLook>; 3]>,
     /// Flies: idle, hunting. (Creatures' cries are with the other sounds:
     /// [`Sfx::cry`].)
     buzz: [Handle<Pcm>; 2],
@@ -5120,7 +5129,7 @@ fn tear_picture(
     commands: &mut Commands,
     gibs: &mut Gibs,
     assets: &CreatureAssets,
-    look: &Handle<StandardMaterial>,
+    look: &Handle<FacingLook>,
     drawn: u64,
     (centre, rot, flip): (Vec3, Quat, bool),
     (size, frame): (f32, Frame),
@@ -5137,8 +5146,8 @@ fn tear_picture(
         let out = off.normalize_or(frame.up()) * rand(rng, 1.5, 4.0);
         let v = vel * 0.5 + out + frame.out(Vec3::new(rand(rng, -1.0, 1.0), rand(rng, 1.0, 3.0), rand(rng, -1.0, 1.0)));
         let debris = Debris::new(v, Vec3::Z * rand(rng, -12.0, 12.0), size / (2.0 * n), rand(rng, 1.4, 2.6), true);
-        let look = (Mesh3d(assets.pieces[k].clone()), MeshMaterial3d(look.clone()));
-        effects::tear_off(commands, gibs, look, Transform::from_scale(Vec3::new(size * mirror, size, 1.0)), (centre + off, rot), debris);
+        let look = (Mesh3d(assets.pieces[k].clone()), MeshMaterial3d(look.clone()), Way::Spin.tag());
+        effects::tear_off_parts(commands, gibs, (Some(look), None::<()>), Transform::from_scale(Vec3::new(size * mirror, size, 1.0)), (centre + off, rot), debris);
     }
 }
 
@@ -5251,14 +5260,14 @@ fn load(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<FacingLook>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let sprite = crate::textures::sprite_material;
+    let sprite = |image, tint| facing::look(crate::textures::sprite_material(image, tint));
     let red = Color::srgb(1.0, 0.35, 0.35);
     // A species' pictures in a colour; those without one of it hurt get
     // their first, reddened.
-    let mut frames = |species: Species, pngs: &[&[u8]], colour: usize| -> Vec<Handle<StandardMaterial>> {
+    let mut frames = |species: Species, pngs: &[&[u8]], colour: usize| -> Vec<Handle<FacingLook>> {
         let pictures: Vec<Handle<Image>> = pngs.iter().map(|png| images.add(sprite_image(png, colour))).collect();
         let mut looks: Vec<_> = pictures.iter().map(|image| materials.add(sprite(image.clone(), Color::WHITE))).collect();
         if species.hurt_frame() >= pngs.len() {
@@ -5267,7 +5276,7 @@ fn load(
         looks
     };
     // Those that look the same on every side are made once.
-    let plain: Vec<Option<Vec<Handle<StandardMaterial>>>> =
+    let plain: Vec<Option<Vec<Handle<FacingLook>>>> =
         Species::ALL.iter().map(|s| (!s.tinted()).then(|| frames(*s, SPRITES[*s as usize], 0))).collect();
     let looks = (0..COLORS.len())
         .map(|colour| {
@@ -5324,7 +5333,7 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
         .enumerate()
         .map(|(i, at)| {
             let look = if i == 0 { &assets.looks[side][k][0] } else { &assets.segment[side][0] };
-            let sprite = (CreatureSprite, Mesh3d(assets.quad[k].clone()), MeshMaterial3d(look.clone()));
+            let sprite = (CreatureSprite, Mesh3d(assets.quad[k].clone()), MeshMaterial3d(look.clone()), brain.species.facing().tag());
             commands.spawn((sprite, Transform::from_translation(*at + lift), ChildOf(entity))).id()
         })
         .collect();
@@ -6057,7 +6066,7 @@ pub fn split_centipedes(
     mut rng: ResMut<CreatureRng>,
     (mut effects, mut gibs): (ResMut<Effects>, ResMut<Gibs>),
     mut creatures: Query<(&mut Creature, Option<&Spawned>)>,
-    sprites: Query<(&Transform, &MeshMaterial3d<StandardMaterial>), With<CreatureSprite>>,
+    sprites: Query<(&Transform, &MeshMaterial3d<FacingLook>), With<CreatureSprite>>,
 ) {
     let Some(assets) = assets else { return };
     for (mut c, spawned) in &mut creatures {
@@ -6158,7 +6167,7 @@ fn animate(
     (assets, mut gibs): (Res<CreatureAssets>, ResMut<Gibs>),
     cameras: Query<&Transform, (With<MainCamera>, Without<CreatureSprite>)>,
     mut creatures: Query<(Entity, &mut Creature)>,
-    mut sprites: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>), With<CreatureSprite>>,
+    mut sprites: Query<(&mut Transform, &mut MeshMaterial3d<FacingLook>), With<CreatureSprite>>,
 ) {
     let Ok(camera) = cameras.single() else { return };
     let (yaw, _, _) = camera.rotation.to_euler(EulerRot::YXZ);
@@ -6320,6 +6329,43 @@ mod tests {
                 assert!(mask.count_ones() >= 4, "{species:?}: {mask:064b}");
             }
         }
+    }
+
+    #[test]
+    fn each_kind_of_picture_turns_to_face_whoever_sees_it_its_own_way_and_so_do_its_pieces() {
+        // Flies and centipedes face the way a camera looks; the rest stand
+        // along their up, turned about it; torn apart, the pieces spin as
+        // they face it (see `crate::facing`).
+        let assets = CreatureAssets {
+            quad: vec![Handle::default(); Species::COUNT],
+            looks: vec![vec![vec![Handle::default(); 8]; Species::COUNT]; COLORS.len()],
+            segment: vec![std::array::from_fn(|_| Handle::default()); COLORS.len()],
+            buzz: [Handle::default(), Handle::default()],
+            pieces: vec![Handle::default(); PIECES * PIECES],
+            drawn: Vec::new(),
+            segment_drawn: Vec::new(),
+        };
+        let mut w = World::new();
+        let made: Vec<(Species, Entity)> = {
+            let (mut commands, mut rng) = (w.commands(), Rng::new(5));
+            Species::ALL.iter().map(|&s| (s, spawn(&mut commands, &assets, Brain::new(s, Vec3::ZERO, 1.0, &mut Rng::new(4)), &mut rng))).collect()
+        };
+        w.flush();
+        let tag = |w: &World, e: Entity| w.get::<bevy::mesh::MeshTag>(e).cloned();
+        for (species, e) in made {
+            let sprites = w.get::<Creature>(e).expect("a creature").sprites.clone();
+            assert!(!sprites.is_empty() && sprites.iter().all(|&s| tag(&w, s) == Some(species.facing().tag())), "{species:?}");
+        }
+        assert!(Species::Fly.facing() == Way::Face && Species::Centipede.facing() == Way::Face && Species::Walker.facing() == Way::Upright);
+        let mut gibs = Gibs::new(100);
+        {
+            let mut commands = w.commands();
+            let at = (Vec3::ZERO, Quat::IDENTITY, false);
+            tear_picture(&mut commands, &mut gibs, &assets, &Handle::default(), 0b1011, at, (1.0, Frame::LEVEL), Vec3::ZERO, &mut Rng::new(6));
+        }
+        w.flush();
+        let pieces: Vec<Entity> = w.query_filtered::<Entity, With<Mesh3d>>().iter(&w).filter(|&e| w.get::<ChildOf>(e).is_some_and(|c| w.get::<Debris>(c.parent()).is_some())).collect();
+        assert!(pieces.len() == 3 && pieces.iter().all(|&p| tag(&w, p) == Some(Way::Spin.tag())), "{pieces:?}");
     }
 
     fn melee(out: &Outcome) -> bool {

@@ -40,12 +40,17 @@
 //! a lamp come on); a part gone, or no longer near an end, takes its copies
 //! with it. With no warps, nothing's done.
 //!
-//! The player's body is on its own render layer ([`BODY_LAYER`]); its copy
-//! at the near end is too, but the one at the far end is somewhere else and
-//! seen from the main view in first person as well (an arm reaching out of
-//! the other end), though not by a camera whose eye is in it (looking
-//! through the near end from inside the body, or with the eye through
-//! already): see [`far_body_layers`].
+//! The player's body is on its own render layer ([`BODY_LAYER`]), which the
+//! main camera doesn't see in first person: its eye's in the body. Its
+//! copies are seen as the body would be, by the main camera too (an arm
+//! reaching out of the other end), but each by no camera whose eye is in
+//! it: the main one, or one looking through a warp from where the eye
+//! would be beyond it (looking through the near end from inside the body,
+//! the far copy's there; with the eye through already, looking back through
+//! the far end, the near copy and the rest of the body are). While the eye's
+//! through an end and a camera's looking back at the body from inside it,
+//! the parts of the body not hidden for copies are kept from that one too.
+//! See [`seen_by`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -56,7 +61,7 @@ use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
-use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::mesh::{MeshTag, MeshVertexBufferLayoutRef};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, SpecializedMaterialPipelineCache};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, PipelineCache, RenderPipelineDescriptor, SpecializedMeshPipelineError};
@@ -68,8 +73,10 @@ use bevy::transform::TransformSystems;
 use crate::MainCamera;
 use crate::collision::CollisionWorld;
 use crate::enemies::{Creature, Species};
+use crate::facing::{self, FacingLook};
 use crate::models::{Avatar, BODY_LAYER, Onlookers, Rig};
 use crate::player::Player;
+use crate::player_sprite::PlayerSprite;
 use crate::procedural::warp::{Gate, Map, Warps};
 use crate::prop_looks::PropMaterial;
 use crate::props::{Prop, Props};
@@ -85,14 +92,23 @@ pub type CutLook = ExtendedMaterial<StandardMaterial, Cut>;
 pub type CutPropLook = ExtendedMaterial<StandardMaterial, CutTiles>;
 
 /// Where a [`CutLook`] is cut: what's at `p` is drawn where
-/// `plane.xyz · p + plane.w` is above nought.
+/// `plane.xyz · p + plane.w` is above nought; and whether it's a picture
+/// standing in the world (`sheet.x` 1: its back is seen as its front, not as
+/// its inside: see `assets/shaders/warp_cut.wesl`). It's turned to face each
+/// camera if the part it's a copy of is ([`crate::facing`]).
 #[derive(Asset, AsBindGroup, TypePath, Clone, Debug)]
 pub struct Cut {
     #[uniform(200)]
     pub plane: Vec4,
+    #[uniform(201)]
+    pub sheet: Vec4,
 }
 
 impl MaterialExtension for Cut {
+    fn vertex_shader() -> ShaderRef {
+        facing::SHADER.into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         "shaders/warp_cut.wesl".into()
     }
@@ -170,9 +186,16 @@ const SEGMENT: f32 = 1.0;
 const BODY: f32 = 2.6;
 const VEHICLE: f32 = 7.5;
 
-/// A camera this near (m) where the eye would be beyond the far end is
-/// taken to be the player's eye.
+/// A camera this near (m) where the eye is in the player's body, or would be
+/// in one of its copies, may be taken to be in it: the nearest such (and any
+/// within [`TIE`] of being as near). The two ends of a pair may be no
+/// further apart than a wall's thick, and a camera looking through one from
+/// the eye no further from it than that.
 const INSIDE: f32 = 0.5;
+
+/// How much further (m) than the nearest camera to an eye another may be,
+/// and be in it too.
+const TIE: f32 = 0.02;
 
 /// A look made over for one end goes once it's gone unused this many frames.
 const IDLE: u32 = 300;
@@ -182,9 +205,10 @@ const IDLE: u32 = 300;
 #[derive(Resource, Default)]
 pub struct Doubles {
     copies: HashMap<Entity, Copies>,
-    /// The parts not drawn themselves while their copies are, each with the
-    /// render layers it was on (none: the world's).
-    hidden: HashMap<Entity, Option<RenderLayers>>,
+    /// The parts not drawn themselves while their copies are, and those of
+    /// the player's body kept from a camera whose eye is in it: each with
+    /// the render layers it was on and those it's on now.
+    hidden: HashMap<Entity, Moved>,
     /// The open end each thing (by its first part) stood across last frame:
     /// gone into, or come out of the closed twin of.
     entered: HashMap<Entity, u64>,
@@ -199,7 +223,7 @@ impl Doubles {
     /// How many things stand across ends, how many of their parts are
     /// copied, and how many of those are hidden for their copies.
     pub fn census(&self) -> (usize, usize, usize) {
-        (self.things, self.copies.len(), self.hidden.len())
+        (self.things, self.copies.len(), self.hidden.values().filter(|m| m.now == RenderLayers::none()).count())
     }
 
     /// How long (µs) working out how they're drawn took, the last frame it
@@ -211,6 +235,14 @@ impl Doubles {
     fn is_empty(&self) -> bool {
         self.copies.is_empty() && self.hidden.is_empty() && self.entered.is_empty()
     }
+}
+
+/// A part put on other render layers: those it was on (none: the world's),
+/// and those it's on now (none at all: hidden for its copies).
+#[derive(Clone, Debug, PartialEq)]
+struct Moved {
+    was: Option<RenderLayers>,
+    now: RenderLayers,
 }
 
 /// A part's two copies, each with the end it's cut at (by its
@@ -247,6 +279,7 @@ impl Copies {
 struct Looks {
     plain: HashMap<(AssetId<StandardMaterial>, u64, bool), Made<CutLook>>,
     props: HashMap<(AssetId<PropMaterial>, u64, bool), Made<CutPropLook>>,
+    facing: HashMap<(AssetId<FacingLook>, u64, bool), Made<CutLook>>,
 }
 
 struct Made<M: Asset> {
@@ -255,11 +288,18 @@ struct Made<M: Asset> {
     idle: u32,
 }
 
+/// The looks of each kind that have changed this frame.
+type Altered<'a> = (&'a HashSet<AssetId<StandardMaterial>>, &'a HashSet<AssetId<PropMaterial>>, &'a HashSet<AssetId<FacingLook>>);
+
+/// The looks of each kind there are.
+type Originals<'a> = (&'a Assets<StandardMaterial>, &'a Assets<PropMaterial>, &'a Assets<FacingLook>);
+
 /// A part's own look.
 #[derive(Clone, PartialEq)]
 enum Own {
     Plain(Handle<StandardMaterial>),
     Prop(Handle<PropMaterial>),
+    Facing(Handle<FacingLook>),
 }
 
 /// A copy's look.
@@ -403,8 +443,28 @@ impl Looks {
             return Some(made.handle.clone());
         }
         let base = made_over(originals.get(of)?);
-        let handle = assets.add(ExtendedMaterial { base, extension: Cut { plane } });
+        let handle = assets.add(ExtendedMaterial { base, extension: Cut { plane, sheet: Vec4::ZERO } });
         self.plain.insert(key, Made { handle: handle.clone(), plane, idle: 0 });
+        Some(handle)
+    }
+
+    /// A picture that turns to face whoever sees it, cut so (turned as it
+    /// is: its copies have its tag).
+    fn facing(&mut self, assets: &mut Assets<CutLook>, originals: &Assets<FacingLook>, of: &Handle<FacingLook>, (end, front): (u64, bool), plane: Vec4) -> Option<Handle<CutLook>> {
+        let key = (of.id(), end, front);
+        if let Some(made) = self.facing.get_mut(&key) {
+            made.idle = 0;
+            if made.plane != plane {
+                made.plane = plane;
+                if let Some(mut look) = assets.get_mut(&made.handle) {
+                    look.extension.plane = plane;
+                }
+            }
+            return Some(made.handle.clone());
+        }
+        let base = made_over(&originals.get(of)?.base);
+        let handle = assets.add(ExtendedMaterial { base, extension: Cut { plane, sheet: Vec4::X } });
+        self.facing.insert(key, Made { handle: handle.clone(), plane, idle: 0 });
         Some(handle)
     }
 
@@ -428,10 +488,15 @@ impl Looks {
     }
 
     /// Those made from looks that have changed made again from them.
-    fn refresh(&mut self, (plain, props): (&HashSet<AssetId<StandardMaterial>>, &HashSet<AssetId<PropMaterial>>), assets: (&mut Assets<CutLook>, &mut Assets<CutPropLook>), originals: (&Assets<StandardMaterial>, &Assets<PropMaterial>)) {
+    fn refresh(&mut self, (plain, props, faced): Altered<'_>, assets: (&mut Assets<CutLook>, &mut Assets<CutPropLook>), originals: Originals<'_>) {
         for ((id, ..), made) in self.plain.iter().filter(|(k, _)| plain.contains(&k.0)) {
             if let (Some(own), Some(mut look)) = (originals.0.get(*id), assets.0.get_mut(&made.handle)) {
                 look.base = made_over(own);
+            }
+        }
+        for ((id, ..), made) in self.facing.iter().filter(|(k, _)| faced.contains(&k.0)) {
+            if let (Some(own), Some(mut look)) = (originals.2.get(*id), assets.0.get_mut(&made.handle)) {
+                look.base = made_over(&own.base);
             }
         }
         for ((id, ..), made) in self.props.iter().filter(|(k, _)| props.contains(&k.0)) {
@@ -445,6 +510,10 @@ impl Looks {
     /// A frame gone by: those long unused let go.
     fn age(&mut self) {
         self.plain.retain(|_, m| {
+            m.idle += 1;
+            m.idle <= IDLE
+        });
+        self.facing.retain(|_, m| {
             m.idle += 1;
             m.idle <= IDLE
         });
@@ -483,6 +552,7 @@ struct Candidates<'w, 's> {
     loose: Query<'w, 's, (Entity, &'static Prop)>,
     creatures: Query<'w, 's, (Entity, &'static Creature, &'static Rig)>,
     avatars: Query<'w, 's, (Entity, &'static Avatar)>,
+    sprite: Query<'w, 's, Entity, With<PlayerSprite>>,
     vehicles: Query<'w, 's, (Entity, &'static Ride)>,
     ragdolls: Option<Res<'w, Ragdolls>>,
 }
@@ -527,7 +597,9 @@ impl Candidates<'_, '_> {
         for (e, avatar) in &self.avatars {
             let seated = self.driving.vehicle.filter(|_| self.player.seat.is_some()).and_then(|v| self.vehicle(v));
             let (middle, speed) = seated.unwrap_or((self.player.pos, self.player.vel.length()));
-            let roots = std::iter::once(e).chain(avatar.carried()).collect();
+            // (And the player's picture, shown instead of the body with
+            // sprites for the creatures.)
+            let roots = std::iter::once(e).chain(avatar.carried()).chain(&self.sprite).collect();
             things.push(Thing { roots, middle, reach: BODY, ahead: ahead(speed), body: true });
         }
         // A ragdoll as all its limbs go (joined, they go together): by
@@ -558,9 +630,9 @@ type PartQuery = (
     Option<&'static GlobalTransform>,
     Option<&'static Aabb>,
     Option<&'static Mesh3d>,
-    (Option<&'static MeshMaterial3d<StandardMaterial>>, Option<&'static MeshMaterial3d<PropMaterial>>),
+    (Option<&'static MeshMaterial3d<StandardMaterial>>, Option<&'static MeshMaterial3d<PropMaterial>>, Option<&'static MeshMaterial3d<FacingLook>>),
     Option<&'static RenderLayers>,
-    (Has<NotShadowCaster>, Has<NoFrustumCulling>),
+    (Has<NotShadowCaster>, Has<NoFrustumCulling>, Option<&'static MeshTag>),
 );
 
 /// What a part has that the walk uses, by name.
@@ -575,6 +647,7 @@ struct PartRef<'a> {
     layers: Option<&'a RenderLayers>,
     shadowless: bool,
     unculled: bool,
+    tag: Option<&'a MeshTag>,
 }
 
 /// A part's [`PartRef`].
@@ -584,13 +657,14 @@ trait Parts {
 
 impl Parts for Query<'_, '_, PartQuery, Without<Double>> {
     fn part(&self, e: Entity) -> Option<PartRef<'_>> {
-        let (child_of, children, visibility, global, aabb, mesh, (plain, prop), layers, (shadowless, unculled)) = self.get(e).ok()?;
-        let own = match (plain, prop) {
-            (Some(m), _) => Some(Own::Plain(m.0.clone())),
-            (None, Some(m)) => Some(Own::Prop(m.0.clone())),
+        let (child_of, children, visibility, global, aabb, mesh, (plain, prop, faced), layers, (shadowless, unculled, tag)) = self.get(e).ok()?;
+        let own = match (plain, prop, faced) {
+            (Some(m), ..) => Some(Own::Plain(m.0.clone())),
+            (None, Some(m), _) => Some(Own::Prop(m.0.clone())),
+            (None, None, Some(m)) => Some(Own::Facing(m.0.clone())),
             _ => None,
         };
-        Some(PartRef { child_of, children, visibility, global, aabb, mesh, own, layers, shadowless, unculled })
+        Some(PartRef { child_of, children, visibility, global, aabb, mesh, own, layers, shadowless, unculled, tag })
     }
 }
 
@@ -621,23 +695,63 @@ fn shown(parts: &Query<PartQuery, Without<Double>>, e: Entity) -> bool {
     })
 }
 
-/// The layers the far copy of a part of the player's body is drawn on in
-/// first person (`main_sees` false): seen by the main camera and the
-/// harness's onlookers, and by each camera looking through a warp (its own
-/// layer, the one of its layers no other camera has), but by no camera
-/// whose eye is where the eye would be beyond the far end (`far_eye`):
-/// that's in the copy, as the main eye is in the body. With the main
-/// camera there (the eye's through already), the onlookers' and the far
-/// cameras' layer.
-fn far_body_layers(main: Option<Vec3>, far_eye: Vec3, peeks: &[(Vec3, RenderLayers)]) -> RenderLayers {
-    if main.is_some_and(|m| m.distance(far_eye) < INSIDE) {
+/// The layers something of the player's body whose eye (where the eye would
+/// be in it) is at `eye` is drawn on in first person (`main_sees` false):
+/// the body where it is, the eye in it where the main camera's eye is but
+/// for a warp it's through; its copy at the near end of a warp, likewise;
+/// its copy at the far end, the eye taken through the warp. Seen by the
+/// main camera and the harness's onlookers, and by each camera looking
+/// through a warp (its own layer, the one of its layers no other camera
+/// has), but by no camera whose eye is there: that's in it, as the main
+/// eye is in the body. With the main camera there, the onlookers' and the
+/// other cameras' layer, as the body's own layer is in first person; and
+/// if one of those is there too, those of the others alone (no layer is the
+/// onlookers' only). (Which are there: [`INSIDE`].)
+fn seen_by(main: Option<Vec3>, eye: Vec3, peeks: &[(Vec3, RenderLayers)]) -> RenderLayers {
+    let nearest = main.into_iter().chain(peeks.iter().map(|p| p.0)).map(|at| at.distance(eye)).fold(f32::INFINITY, f32::min);
+    let inside = |at: Vec3| at.distance(eye) < INSIDE && at.distance(eye) <= nearest + TIE;
+    let main_in = main.is_some_and(inside);
+    if main_in && !peeks.iter().any(|p| inside(p.0)) {
         return RenderLayers::layer(AWAY_LAYER);
     }
     let shared = RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER]);
-    peeks
-        .iter()
-        .filter(|(at, _)| at.distance(far_eye) >= INSIDE)
-        .fold(RenderLayers::layer(SKY_LAYER), |l, (_, own)| l.union(&own.symmetric_difference(&own.intersection(&shared))))
+    let start = if main_in { RenderLayers::none() } else { RenderLayers::layer(SKY_LAYER) };
+    peeks.iter().filter(|p| !inside(p.0)).fold(start, |l, (_, own)| l.union(&own.symmetric_difference(&own.intersection(&shared))))
+}
+
+/// Where the eye is in the player's body, in first person: where the main
+/// camera is, taken back through the warp it's through if that's one the
+/// body's middle isn't through ([`Player::through`]: falling feet first
+/// into a floor's end, the middle goes through before the eye). Driving a
+/// creature (the main camera's in that one), the body's own eye.
+fn eye_in_body(player: &Player, main: Option<Vec3>) -> Vec3 {
+    match main.filter(|_| !player.puppet) {
+        Some(m) => player.through.map_or(m, |a| a.map.inverse().point(m)),
+        None => player.own_eye(),
+    }
+}
+
+/// The parts drawn of a thing whose parts are these and what hangs from
+/// them: those shown, with a mesh, a look of a kind that can be cut, and
+/// where they're drawn and how big.
+fn drawn(parts: &Query<PartQuery, Without<Double>>, roots: &[Entity]) -> Vec<Entity> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(Entity, bool)> = roots.iter().map(|&r| (r, shown(parts, r))).collect();
+    while let Some((e, up)) = stack.pop() {
+        let Some(part) = parts.part(e) else { continue };
+        let seen = match part.visibility {
+            Some(Visibility::Visible) => true,
+            Some(Visibility::Hidden) => false,
+            _ => up,
+        };
+        if let Some(children) = part.children {
+            stack.extend(children.iter().map(|c| (c, seen)));
+        }
+        if seen && part.mesh.is_some() && part.own.is_some() && part.global.is_some() && part.aabb.is_some() {
+            found.push(e);
+        }
+    }
+    found
 }
 
 /// The copies of each part of what stands across an end put where they're
@@ -651,8 +765,9 @@ fn copy(
     world: Res<CollisionWorld>,
     mut doubles: ResMut<Doubles>,
     candidates: Candidates,
-    (mut cut_looks, mut cut_prop_looks, originals, prop_originals): (ResMut<Assets<CutLook>>, ResMut<Assets<CutPropLook>>, Res<Assets<StandardMaterial>>, Res<Assets<PropMaterial>>),
-    (mut plain_changes, mut prop_changes): (MessageReader<AssetEvent<StandardMaterial>>, MessageReader<AssetEvent<PropMaterial>>),
+    (mut cut_looks, mut cut_prop_looks): (ResMut<Assets<CutLook>>, ResMut<Assets<CutPropLook>>),
+    (originals, prop_originals, facing_originals): (Res<Assets<StandardMaterial>>, Res<Assets<PropMaterial>>, Res<Assets<FacingLook>>),
+    (mut plain_changes, mut prop_changes, mut facing_changes): (MessageReader<AssetEvent<StandardMaterial>>, MessageReader<AssetEvent<PropMaterial>>, MessageReader<AssetEvent<FacingLook>>),
     parts: Query<PartQuery, Without<Double>>,
     mut copies: Query<CopyQuery, With<Double>>,
     (main, peeks): (Query<&GlobalTransform, (With<MainCamera>, Without<Double>)>, Query<(&GlobalTransform, &RenderLayers), (With<Peek>, Without<Double>)>),
@@ -664,19 +779,21 @@ fn copy(
     if !on && doubles.is_empty() {
         plain_changes.clear();
         prop_changes.clear();
+        facing_changes.clear();
         return;
     }
     let doubles = &mut *doubles;
     // Looks that changed (a lamp come on, say): what's made from them too.
     let plain: HashSet<AssetId<StandardMaterial>> = plain_changes.read().filter_map(|e| if let AssetEvent::Modified { id } = e { Some(*id) } else { None }).collect();
     let props: HashSet<AssetId<PropMaterial>> = prop_changes.read().filter_map(|e| if let AssetEvent::Modified { id } = e { Some(*id) } else { None }).collect();
-    if !plain.is_empty() || !props.is_empty() {
-        doubles.looks.refresh((&plain, &props), (&mut cut_looks, &mut cut_prop_looks), (&originals, &prop_originals));
+    let faced: HashSet<AssetId<FacingLook>> = facing_changes.read().filter_map(|e| if let AssetEvent::Modified { id } = e { Some(*id) } else { None }).collect();
+    if !plain.is_empty() || !props.is_empty() || !faced.is_empty() {
+        doubles.looks.refresh((&plain, &props, &faced), (&mut cut_looks, &mut cut_prop_looks), (&originals, &prop_originals, &facing_originals));
     }
     for c in doubles.copies.values_mut() {
         c.wanted = false;
     }
-    let mut hide: HashMap<Entity, Option<RenderLayers>> = HashMap::new();
+    let mut hide: HashMap<Entity, Moved> = HashMap::new();
     let drawable = readiness.as_ref().map(|r| r.drawable());
     let mut asked = Vec::new();
     let mut entered = HashMap::new();
@@ -684,9 +801,34 @@ fn copy(
     let things = if on { candidates.gather(&parts) } else { Vec::new() };
     let main_at = main.single().ok().map(|m| m.translation());
     let peeks: Vec<(Vec3, RenderLayers)> = peeks.iter().map(|(g, l)| (g.translation(), l.clone())).collect();
+    // (In first person, where the eye is in the body.)
+    let eye = (!candidates.onlookers.main_sees).then(|| eye_in_body(&candidates.player, main_at));
+    let body = RenderLayers::layer(BODY_LAYER);
+    let moved = &doubles.hidden;
+    // (The layers a part's on itself: as it was before it was put on others,
+    // unless they've been changed since.)
+    let own_layers = |e: Entity, now: Option<&RenderLayers>| match (moved.get(&e), now) {
+        (Some(m), Some(l)) if *l == m.now => m.was.clone(),
+        (_, l) => l.cloned(),
+    };
     for thing in things {
         let key = thing.roots[0];
-        let Some(i) = across(warps, thing.middle, thing.reach + thing.ahead, doubles.entered.get(&key).copied()) else { continue };
+        // (The player's body in first person, where it is: kept from a
+        // camera whose eye is in it besides the main one, if there is one.)
+        let kept = eye.filter(|_| thing.body).map(|eye| seen_by(main_at, eye, &peeks)).filter(|l| *l != RenderLayers::layer(AWAY_LAYER));
+        let keep = |hide: &mut HashMap<Entity, Moved>, e: Entity, was: &Option<RenderLayers>| {
+            if let Some(now) = kept.clone().filter(|_| was.as_ref() == Some(&body)) {
+                hide.insert(e, Moved { was: was.clone(), now });
+            }
+        };
+        let Some(i) = across(warps, thing.middle, thing.reach + thing.ahead, doubles.entered.get(&key).copied()) else {
+            // (Across no end, but with a camera's eye in it all the same:
+            // its eye's through an end its middle's not in front of.)
+            for e in drawn(&parts, &thing.roots).into_iter().filter(|_| kept.is_some()) {
+                keep(&mut hide, e, &own_layers(e, parts.part(e).and_then(|p| p.layers)));
+            }
+            continue;
+        };
         let (Some(g), Some(far_end)) = (warps.gate(i).copied(), warps.gate(warps.gates()[i as usize].twin).copied()) else { continue };
         let Some(id) = entered_by(warps, i) else { continue };
         entered.insert(key, id);
@@ -695,38 +837,25 @@ fn copy(
         let side = if g.front(thing.middle) >= 0.0 { 1.0 } else { -1.0 };
         let (near_cut, far_cut) = (plane(&g, side), plane(&far_end, side));
         let front = side > 0.0;
-        // (The player's body beyond the far end, in first person: seen, but
-        // not from inside it.)
-        let body_far = (thing.body && !candidates.onlookers.main_sees).then(|| far_body_layers(main_at, map.point(candidates.player.own_eye()), &peeks));
-        let mut stack: Vec<(Entity, bool)> = thing.roots.iter().map(|&r| (r, shown(&parts, r))).collect();
-        while let Some((e, up)) = stack.pop() {
+        // (The player's body's copies in first person: seen, but not from
+        // inside them.)
+        let body_copies = eye.filter(|_| thing.body).map(|eye| (seen_by(main_at, eye, &peeks), seen_by(main_at, map.point(eye), &peeks)));
+        for e in drawn(&parts, &thing.roots) {
             let Some(part) = parts.part(e) else { continue };
-            let seen = match part.visibility {
-                Some(Visibility::Visible) => true,
-                Some(Visibility::Hidden) => false,
-                _ => up,
-            };
-            if let Some(children) = part.children {
-                stack.extend(children.iter().map(|c| (c, seen)));
-            }
-            let (true, Some(mesh), Some(own), Some(at), Some(aabb)) = (seen, part.mesh, part.own.clone(), part.global, part.aabb) else { continue };
+            let (Some(mesh), Some(own), Some(at), Some(aabb)) = (part.mesh, part.own.clone(), part.global, part.aabb) else { continue };
+            let own_layers = own_layers(e, part.layers);
             // Near enough the plane to be copied?
             let middle = at.transform_point(aabb.center.into());
             let radius = at.radius_vec3a(aabb.half_extents);
             if side * g.front(middle) >= radius + thing.ahead {
+                keep(&mut hide, e, &own_layers);
                 continue;
             }
-            // (The layers it's on itself: as it was before it was hidden,
-            // unless they've been changed since.)
-            let own_layers = match (doubles.hidden.get(&e), part.layers) {
-                (Some(saved), Some(l)) if *l == RenderLayers::none() => saved.clone(),
-                (_, l) => l.cloned(),
-            };
-            let body_part = own_layers.as_ref().is_some_and(|l| *l == RenderLayers::layer(BODY_LAYER));
+            let body_part = own_layers.as_ref() == Some(&body);
             let shadowless = if body_part { !candidates.onlookers.main_sees } else { part.shadowless };
-            let far_layers = match (&body_far, body_part) {
-                (Some(l), true) => Some(l.clone()),
-                _ => own_layers.clone(),
+            let (near_layers, far_layers) = match (&body_copies, body_part) {
+                (Some((near, far)), true) => (Some(near.clone()), Some(far.clone())),
+                _ => (own_layers.clone(), own_layers.clone()),
             };
             let looks = match &own {
                 Own::Plain(h) => doubles
@@ -739,11 +868,16 @@ fn copy(
                     .prop(&mut cut_prop_looks, &prop_originals, h, (g.id, front), near_cut)
                     .zip(doubles.looks.prop(&mut cut_prop_looks, &prop_originals, h, (far_end.id, front), far_cut))
                     .map(|(a, b)| (CopyLook::Prop(a), CopyLook::Prop(b))),
+                Own::Facing(h) => doubles
+                    .looks
+                    .facing(&mut cut_looks, &facing_originals, h, (g.id, front), near_cut)
+                    .zip(doubles.looks.facing(&mut cut_looks, &facing_originals, h, (far_end.id, front), far_cut))
+                    .map(|(a, b)| (CopyLook::Plain(a), CopyLook::Plain(b))),
             };
             let Some((near_look, far_look)) = looks else { continue };
             let prop = matches!(own, Own::Prop(_));
             let beyond = taken(&map, at);
-            let placed = [(false, *at, near_look, own_layers.clone()), (true, beyond, far_look, far_layers)];
+            let placed = [(false, *at, near_look, near_layers), (true, beyond, far_look, far_layers)];
             let fresh = doubles.copies.get(&e).is_none_or(|c| c.prop != prop || c.entities().iter().any(|&k| copies.get(k).is_err()));
             if fresh {
                 if let Some(old) = doubles.copies.remove(&e) {
@@ -766,9 +900,13 @@ fn copy(
                     if part.unculled {
                         c.insert(NoFrustumCulling);
                     }
+                    if let Some(tag) = part.tag {
+                        c.insert(tag.clone());
+                    }
                     c.id()
                 });
                 doubles.copies.insert(e, Copies { ends: [(g.id, near), (far_end.id, far)], prop, age: 0, wanted: true });
+                keep(&mut hide, e, &own_layers);
                 continue;
             }
             let Some(c) = doubles.copies.get_mut(&e) else { continue };
@@ -821,8 +959,11 @@ fn copy(
             // that's new to them gets ready for them).
             let near = c.ends[0].1;
             asked.push(near);
-            if c.age >= READY && (doubles.hidden.contains_key(&e) || drawable.as_ref().is_none_or(|d| d.contains(&near))) {
-                hide.insert(e, own_layers);
+            let hidden = doubles.hidden.get(&e).is_some_and(|m| m.now == RenderLayers::none());
+            if c.age >= READY && (hidden || drawable.as_ref().is_none_or(|d| d.contains(&near))) {
+                hide.insert(e, Moved { was: own_layers, now: RenderLayers::none() });
+            } else {
+                keep(&mut hide, e, &own_layers);
             }
         }
     }
@@ -837,22 +978,23 @@ fn copy(
         }
         c.wanted
     });
-    // Parts no longer hidden drawn again, on the layers they were on; those
-    // now hidden, on none.
+    // Parts no longer hidden or kept from a camera drawn again, on the
+    // layers they were on; those now hidden, on none, and those kept from
+    // one, on those it isn't on.
     let gone: Vec<Entity> = doubles.hidden.keys().filter(|e| !hide.contains_key(e)).copied().collect();
     for e in gone {
-        let Some(was) = doubles.hidden.remove(&e) else { continue };
+        let Some(moved) = doubles.hidden.remove(&e) else { continue };
         let Ok(mut part) = commands.get_entity(e) else { continue };
-        match was {
+        match moved.was {
             Some(l) => part.try_insert(l),
             None => part.try_remove::<RenderLayers>(),
         };
     }
-    for (e, was) in hide {
-        if parts.part(e).is_none_or(|p| p.layers != Some(&RenderLayers::none())) {
-            commands.entity(e).try_insert(RenderLayers::none());
+    for (e, moved) in hide {
+        if parts.part(e).is_none_or(|p| p.layers != Some(&moved.now)) {
+            commands.entity(e).try_insert(moved.now.clone());
         }
-        doubles.hidden.insert(e, was);
+        doubles.hidden.insert(e, moved);
     }
     if let Some(r) = &readiness {
         r.ask(asked);
@@ -864,6 +1006,7 @@ fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facing::Way;
     use crate::models::FIRST_LAYER;
     use crate::physics::{Shape, Stuff};
     use crate::procedural::warp::facing;
@@ -988,18 +1131,48 @@ mod tests {
     }
 
     #[test]
-    fn the_far_copy_of_the_body_is_seen_by_every_camera_but_one_whose_eye_is_in_it() {
+    fn the_body_and_its_copies_are_seen_by_every_camera_but_one_whose_eye_is_in_them() {
         let far_eye = Vec3::new(10.0, 1.7, 3.0);
         let peek = |at: Vec3, k: usize| (at, RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER, 16 + k]));
         let peeks = [peek(far_eye + Vec3::X * 0.01, 0), peek(Vec3::new(-20.0, 1.7, 0.0), 1)];
         // The main eye elsewhere: it and the onlookers see it, and the far
         // camera that isn't in it; not the one that is.
-        let l = far_body_layers(Some(Vec3::ZERO), far_eye, &peeks);
+        let l = seen_by(Some(Vec3::ZERO), far_eye, &peeks);
         assert!(l.intersects(&RenderLayers::layer(SKY_LAYER)) && l.intersects(&RenderLayers::layer(17)), "{l:?}");
         assert!(!l.intersects(&RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER, 16, FIRST_LAYER])), "{l:?}");
-        // The main eye in it (through already): only those that aren't the
-        // main camera.
-        assert_eq!(far_body_layers(Some(far_eye), far_eye, &peeks), RenderLayers::layer(AWAY_LAYER));
+        // The main eye in it, and no other: all but the main camera, as the
+        // body's own layer is in first person.
+        let elsewhere = [peek(Vec3::new(-20.0, 1.7, 0.0), 1)];
+        assert_eq!(seen_by(Some(far_eye), far_eye, &elsewhere), RenderLayers::layer(AWAY_LAYER));
+        // The main eye in it and a far camera's too: neither, the other far
+        // camera still.
+        assert_eq!(seen_by(Some(far_eye), far_eye, &peeks), RenderLayers::layer(17));
+        // A pair back to back on a wall 0.3 m thick: the camera looking
+        // through it from the eye is that far from the eye, the main camera
+        // at it. The main camera's in the body and the copy where it is; the
+        // other's in the copy beyond.
+        let through = [peek(far_eye + Vec3::Z * 0.3, 0), peek(Vec3::new(-20.0, 1.7, 0.0), 1)];
+        assert_eq!(seen_by(Some(far_eye), far_eye, &through), RenderLayers::layer(AWAY_LAYER));
+        let l = seen_by(Some(far_eye), far_eye + Vec3::Z * 0.3, &through);
+        assert!(l.intersects(&RenderLayers::layer(SKY_LAYER)) && l.intersects(&RenderLayers::layer(17)) && !l.intersects(&RenderLayers::layer(16)), "{l:?}");
+    }
+
+    #[test]
+    fn the_eye_in_the_body_is_where_the_main_camera_is_taken_back_through_the_warp_the_eye_is_through() {
+        let w = pair(floor(Vec3::ZERO), door(Vec3::new(10.0, 1.5, 0.0), Vec3::X), false);
+        let mut p = Player::default();
+        p.pos = Vec3::new(10.1, 1.5, 0.0);
+        // Not through: where the camera is.
+        let main = p.own_eye();
+        assert_eq!(eye_in_body(&p, Some(main)), main);
+        // Through the wall's end (come out of it feet first): the camera's
+        // over the floor's end, the eye in the body behind the wall's.
+        p.through = Some(crate::player::Across { gate: 1, end: 2, map: w.map(1) });
+        let eye = Vec3::new(9.5, 1.5, 0.0);
+        assert!(eye_in_body(&p, Some(w.map(1).point(eye))).distance(eye) < 1e-5);
+        // Driving a creature, the body's own eye, wherever the camera is.
+        p.puppet = true;
+        assert_eq!(eye_in_body(&p, Some(Vec3::splat(50.0))), p.own_eye());
     }
 
     /// A world with what [`copy`] needs, nothing in it.
@@ -1016,8 +1189,10 @@ mod tests {
         w.insert_resource(Assets::<CutPropLook>::default());
         w.insert_resource(Assets::<StandardMaterial>::default());
         w.insert_resource(Assets::<PropMaterial>::default());
+        w.insert_resource(Assets::<FacingLook>::default());
         w.init_resource::<Messages<AssetEvent<StandardMaterial>>>();
         w.init_resource::<Messages<AssetEvent<PropMaterial>>>();
+        w.init_resource::<Messages<AssetEvent<FacingLook>>>();
         w
     }
 
@@ -1179,6 +1354,185 @@ mod tests {
         readiness.0.lock().unwrap().drawable.clear();
         s.run(&mut w);
         assert_eq!(w.get::<RenderLayers>(c), Some(&RenderLayers::none()));
+    }
+
+    /// The player's body in the yard, in first person: a part `near` the
+    /// middle (by so much in the body's own axes) and one `far` from it, of
+    /// a look of their own, on the body's layer; and the main camera at
+    /// `main`. The body and its two parts.
+    fn body_in(w: &mut World, near: Vec3, far: Vec3, main: Vec3) -> (Entity, [Entity; 2]) {
+        w.insert_resource(Onlookers { any: false, main_sees: false, warps: true });
+        let look = w.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial::default());
+        let (pos, frame) = (w.resource::<Player>().pos, w.resource::<Player>().frame);
+        let aabb = Aabb::from_min_max(Vec3::splat(-0.15), Vec3::splat(0.15));
+        let part = |w: &mut World, off: Vec3| {
+            let at = GlobalTransform::from(Transform::from_translation(pos + frame.out(off)));
+            w.spawn((Mesh3d(Handle::default()), MeshMaterial3d(look.clone()), at.compute_transform(), at, aabb, RenderLayers::layer(BODY_LAYER))).id()
+        };
+        let parts = [part(w, near), part(w, far)];
+        let carried = [w.spawn_empty().id(), w.spawn_empty().id()];
+        let at = GlobalTransform::from(Transform::from_translation(pos));
+        let body = w.spawn((Avatar::bare(parts.to_vec(), carried), at, Visibility::Visible)).id();
+        for e in parts {
+            w.entity_mut(e).insert(ChildOf(body));
+        }
+        w.spawn((MainCamera, GlobalTransform::from(Transform::from_translation(main))));
+        (body, parts)
+    }
+
+    /// A camera looking through a warp, in slot `k`, its eye at `at`; and
+    /// the layers it sees.
+    fn peek_at(w: &mut World, at: Vec3, k: usize) -> (Entity, RenderLayers) {
+        let layers = RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER, 16 + k]);
+        (w.spawn((Peek { slot: k }, GlobalTransform::from(Transform::from_translation(at)), layers.clone())).id(), layers)
+    }
+
+    /// The copies there are of any look: what each is of, where it's drawn
+    /// and the layers it's on.
+    fn doubles(w: &mut World) -> Vec<(Entity, GlobalTransform, RenderLayers)> {
+        let mut q = w.query::<(&Double, &GlobalTransform, Option<&RenderLayers>)>();
+        q.iter(w).map(|(d, g, l)| (d.of, *g, l.cloned().unwrap_or_default())).collect()
+    }
+
+    /// The layers `e` is drawn on (the world's, if it says none).
+    fn on(w: &World, e: Entity) -> RenderLayers {
+        w.get::<RenderLayers>(e).cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn the_body_come_out_of_a_wall_feet_first_is_not_seen_from_the_eye_still_over_the_floor() {
+        // Fallen into an end on the floor, out of one on a wall feet first:
+        // the middle's just out, the eye's still behind the wall's end (the
+        // body's up into the wall), so the view's over the floor's end,
+        // looking down into it. The camera looking through that one is
+        // where the eye is in the body.
+        let mut w = yard();
+        let (a, b) = (floor(Vec3::ZERO), door(Vec3::new(10.0, 1.5, 0.0), Vec3::X));
+        put(&mut w, a, b);
+        let map = w.resource::<CollisionWorld>().warps.map(1);
+        let frame = crate::procedural::pull::Frame::upright(Vec3::NEG_X);
+        let mut p = Player::default();
+        (p.pos, p.frame) = (Vec3::new(10.1, 1.5, 0.0), frame);
+        let eye = p.own_eye();
+        assert!(b.front(eye) < 0.0 && b.front(p.pos) > 0.0);
+        p.through = Some(crate::player::Across { gate: 1, end: 2, map });
+        w.insert_resource(p);
+        // A shoulder by the wall's plane, and the feet well out of it.
+        let (body, [shoulder, feet]) = body_in(&mut w, Vec3::new(0.0, 0.3, 0.0), Vec3::new(0.0, -1.6, 0.0), map.point(eye));
+        let ((back, looking_back), (_, other)) = (peek_at(&mut w, eye, 0), peek_at(&mut w, Vec3::new(-30.0, 2.0, 5.0), 1));
+        let main = RenderLayers::from_layers(&[0, FIRST_LAYER, SKY_LAYER]);
+        let mut s = frames();
+        for _ in 0..READY + 1 {
+            s.run(&mut w);
+        }
+        let made = doubles(&mut w);
+        assert!(made.len() == 2 && made.iter().all(|m| m.0 == shoulder), "{made:?}");
+        let at = *w.get::<GlobalTransform>(shoulder).unwrap();
+        let near = made.iter().find(|m| m.1 == at).expect("the shoulder's copy where it is").2.clone();
+        let beyond = made.iter().find(|m| m.1 != at).expect("the shoulder's copy over the floor's end").2.clone();
+        // The shoulder's hidden for its copies; the copy where it is isn't
+        // seen from the eye in it, but is by the main camera (the eye's
+        // elsewhere) and the other far camera; the copy over the floor's end
+        // is seen by the far cameras, not the main one (its eye's in it).
+        assert_eq!(on(&w, shoulder), RenderLayers::none());
+        assert!(!near.intersects(&looking_back) && near.intersects(&main) && near.intersects(&other), "{near:?}");
+        assert!(!beyond.intersects(&main) && beyond.intersects(&other), "{beyond:?}");
+        // The feet, not copied, drawn themselves: but not from the eye in the
+        // body either.
+        assert!(!on(&w, feet).intersects(&looking_back) && on(&w, feet).intersects(&other), "{:?}", on(&w, feet));
+        // The eye back on the body's side, the main camera in it (and no
+        // camera looking back from there): as ever, the feet on the body's
+        // own layer.
+        w.resource_mut::<Player>().through = None;
+        w.despawn(back);
+        let mut q = w.query_filtered::<&mut GlobalTransform, With<MainCamera>>();
+        *q.single_mut(&mut w).unwrap() = GlobalTransform::from(Transform::from_translation(eye));
+        s.run(&mut w);
+        assert_eq!(on(&w, feet), RenderLayers::layer(BODY_LAYER));
+        // The warps gone: the shoulder as it was.
+        w.resource_mut::<CollisionWorld>().warps = Warps::default();
+        s.run(&mut w);
+        assert!(on(&w, shoulder) == RenderLayers::layer(BODY_LAYER) && on(&w, feet) == RenderLayers::layer(BODY_LAYER));
+        assert!(w.resource::<Doubles>().is_empty() && w.get::<Avatar>(body).is_some());
+    }
+
+    #[test]
+    fn walking_through_a_doorway_in_first_person_the_body_is_seen_as_it_always_was() {
+        // Halfway through an end stood like a door, the eye over the middle:
+        // the copy where the body is seen by every camera but the main one,
+        // the one beyond the other end by every camera but the one looking
+        // through from the eye; the parts not copied left as they were.
+        let mut w = yard();
+        let (a, b) = (door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(10.0, 1.1, 0.0), Vec3::X));
+        put(&mut w, a, b);
+        let map = w.resource::<CollisionWorld>().warps.map(0);
+        w.resource_mut::<Player>().pos = Vec3::new(0.0, 1.0, 0.05);
+        let eye = w.resource::<Player>().own_eye();
+        let (_, [chest, feet]) = body_in(&mut w, Vec3::new(0.0, 0.3, -0.1), Vec3::new(0.0, -0.8, 2.5), eye);
+        let ((_, through), (_, other)) = (peek_at(&mut w, map.point(eye), 0), peek_at(&mut w, Vec3::new(-30.0, 2.0, 5.0), 1));
+        let mut s = frames();
+        for _ in 0..READY + 1 {
+            s.run(&mut w);
+        }
+        let made = doubles(&mut w);
+        let at = *w.get::<GlobalTransform>(chest).unwrap();
+        let near = made.iter().find(|m| m.0 == chest && m.1 == at).expect("the chest's copy where it is");
+        let beyond = made.iter().find(|m| m.0 == chest && m.1 != at).expect("the chest's copy beyond the other end");
+        assert_eq!(near.2, RenderLayers::layer(AWAY_LAYER));
+        assert!(!beyond.2.intersects(&through) && beyond.2.intersects(&other) && beyond.2.intersects(&RenderLayers::layer(SKY_LAYER)));
+        assert_eq!(on(&w, feet), RenderLayers::layer(BODY_LAYER));
+    }
+
+    #[test]
+    fn a_picture_across_an_end_is_copied_turning_as_it_does_and_seen_from_behind_as_from_in_front() {
+        // A crate a fifth through an end, a picture on it that turns to face
+        // whoever sees it, and a plain part.
+        let mut w = yard();
+        put(&mut w, door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(10.0, 1.5, 0.0), Vec3::NEG_X));
+        let c = crate_at(&mut w, Vec3::new(0.1, 0.9, 0.3), None);
+        let at = GlobalTransform::from(Transform::from_xyz(0.1, 1.2, 0.3));
+        let aabb = Aabb::from_min_max(Vec3::new(-0.4, -0.4, 0.0), Vec3::new(0.4, 0.4, 0.0));
+        let picture = w.resource_mut::<Assets<FacingLook>>().add(facing::look(StandardMaterial::default()));
+        let picture = w.spawn((Mesh3d(Handle::default()), MeshMaterial3d(picture), Way::Upright.tag(), at.compute_transform(), at, aabb, ChildOf(c))).id();
+        let plain = w.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial::default());
+        let plain = w.spawn((Mesh3d(Handle::default()), MeshMaterial3d(plain), at.compute_transform(), at, aabb, ChildOf(c))).id();
+        let mut s = frames();
+        for _ in 0..READY + 1 {
+            s.run(&mut w);
+        }
+        // Each of the two drawn at both ends: the picture's copies turning
+        // as it does, their look one whose back is seen as its front; the
+        // plain part's not turning, its back its inside.
+        let mut q = w.query::<(&Double, &MeshMaterial3d<CutLook>, Option<&MeshTag>)>();
+        let made: Vec<(Entity, Vec4, Option<MeshTag>)> = q.iter(&w).map(|(d, m, t)| (d.of, w.resource::<Assets<CutLook>>().get(&m.0).unwrap().extension.sheet, t.cloned())).collect();
+        let of = |e: Entity| made.iter().filter(|m| m.0 == e).collect::<Vec<_>>();
+        assert!(of(picture).len() == 2 && of(picture).iter().all(|m| m.1 == Vec4::X && m.2 == Some(Way::Upright.tag())), "{made:?}");
+        assert!(of(plain).len() == 2 && of(plain).iter().all(|m| m.1 == Vec4::ZERO && m.2.is_none()), "{made:?}");
+        assert_eq!(w.get::<RenderLayers>(picture), Some(&RenderLayers::none()));
+    }
+
+    #[test]
+    fn the_player_s_picture_is_drawn_at_both_ends_with_the_body() {
+        // In third person with sprites for the creatures, the player's own
+        // picture (not hung from the body) halfway through an end.
+        let mut w = yard();
+        put(&mut w, door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(10.0, 1.1, 0.0), Vec3::X));
+        w.resource_mut::<Player>().pos = Vec3::new(0.0, 1.0, 0.05);
+        w.insert_resource(Onlookers { any: false, main_sees: true, warps: true });
+        let carried = [w.spawn_empty().id(), w.spawn_empty().id()];
+        w.spawn((Avatar::bare(Vec::new(), carried), GlobalTransform::default(), Visibility::Hidden));
+        let look = w.resource_mut::<Assets<FacingLook>>().add(facing::look(StandardMaterial::default()));
+        let at = GlobalTransform::from(Transform::from_xyz(0.0, 1.0, 0.05));
+        let aabb = Aabb::from_min_max(Vec3::new(-0.9, -0.9, 0.0), Vec3::new(0.9, 0.9, 0.0));
+        let picture = (PlayerSprite::bare(), Mesh3d(Handle::default()), MeshMaterial3d(look), Way::Upright.tag());
+        let sprite = w.spawn((picture, at.compute_transform(), at, aabb)).id();
+        let mut s = frames();
+        for _ in 0..READY + 1 {
+            s.run(&mut w);
+        }
+        let made = doubles(&mut w);
+        assert!(made.len() == 2 && made.iter().all(|m| m.0 == sprite), "{made:?}");
+        assert_eq!(w.get::<RenderLayers>(sprite), Some(&RenderLayers::none()));
     }
 
     #[test]

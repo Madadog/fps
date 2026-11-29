@@ -17,6 +17,7 @@ mod effects;
 mod enemies;
 mod energy;
 mod explosives;
+mod facing;
 mod flashlight;
 mod gravity;
 mod hands;
@@ -112,6 +113,7 @@ fn main() {
         .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
         .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin))
         .add_plugins(warp_copies::WarpCopiesPlugin)
+        .add_plugins(facing::FacingPlugin)
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())

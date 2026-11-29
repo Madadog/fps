@@ -3,12 +3,15 @@
 //! whichever way the body faces the camera (turned about when it faces
 //! left), stepping as it walks, arms up off the ground, red for a moment
 //! when hurt. In a vehicle the 3D body stays, sitting in its seat. It stands
-//! along the body's own up ([`Player::frame`]).
+//! along the body's own up ([`Player::frame`]), turned about it to face each
+//! camera that sees it ([`crate::facing`]); which of its pictures it shows
+//! is chosen for the main camera.
 
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
 
 use crate::combat::Combat;
+use crate::facing::{self, FacingLook, Way};
 use crate::player::{EYE, MoveMode, Player, PlayerSet};
 use crate::{GameState, MainCamera};
 
@@ -26,11 +29,19 @@ enum View {
 }
 
 #[derive(Component)]
-struct PlayerSprite {
+pub(crate) struct PlayerSprite {
     /// Per view: two of walking and one in the air; plain, and hurt.
-    looks: [[Handle<StandardMaterial>; 3]; 3],
-    hurt: [[Handle<StandardMaterial>; 3]; 3],
+    looks: [[Handle<FacingLook>; 3]; 3],
+    hurt: [[Handle<FacingLook>; 3]; 3],
     walked: f32,
+}
+
+#[cfg(test)]
+impl PlayerSprite {
+    /// One with no pictures to show.
+    pub(crate) fn bare() -> PlayerSprite {
+        PlayerSprite { looks: default(), hurt: default(), walked: 0.0 }
+    }
 }
 
 pub struct PlayerSpritePlugin;
@@ -41,11 +52,11 @@ impl Plugin for PlayerSpritePlugin {
     }
 }
 
-fn load(mut commands: Commands, server: Res<AssetServer>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+fn load(mut commands: Commands, server: Res<AssetServer>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<FacingLook>>) {
     let mut look = |view: &str, frame: &str, tint: Color| {
         let nearest = |s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest();
         let image: Handle<Image> = server.load_builder().with_settings(nearest).load(format!("entities/player_{view}_{frame}.png"));
-        materials.add(crate::textures::sprite_material(image, tint))
+        materials.add(facing::look(crate::textures::sprite_material(image, tint)))
     };
     let views = ["front", "back", "side"];
     let frames = ["1", "2", "air"];
@@ -58,6 +69,7 @@ fn load(mut commands: Commands, server: Res<AssetServer>, mut meshes: ResMut<Ass
         PlayerSprite { looks: looks.clone(), hurt, walked: 0.0 },
         Mesh3d(quad),
         MeshMaterial3d(looks[0][0].clone()),
+        Way::Upright.tag(),
         Transform::from_scale(Vec3::splat(1e-4)),
     ));
 }
@@ -81,7 +93,7 @@ fn show(
     player: Res<Player>,
     combat: Res<Combat>,
     cameras: Query<&Transform, (With<MainCamera>, Without<PlayerSprite>)>,
-    mut sprites: Query<(&mut PlayerSprite, &mut Transform, &mut MeshMaterial3d<StandardMaterial>)>,
+    mut sprites: Query<(&mut PlayerSprite, &mut Transform, &mut MeshMaterial3d<FacingLook>)>,
 ) {
     let (Ok(camera), Ok((mut sprite, mut tf, mut material))) = (cameras.single(), sprites.single_mut()) else { return };
     // (Driving a creature, or from the free camera, the body left standing

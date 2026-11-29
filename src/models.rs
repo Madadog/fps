@@ -4490,6 +4490,22 @@ impl Avatar {
     }
 }
 
+#[cfg(test)]
+impl Avatar {
+    /// A body of `parts`, carrying the board and the glider it's given, not
+    /// posed yet, holding nothing.
+    pub(crate) fn bare(parts: Vec<Entity>, [board, glider]: [Entity; 2]) -> Avatar {
+        let none = Entity::PLACEHOLDER;
+        Avatar {
+            parts, arms: Vec::new(), bow: None, loaded: None, flash: none, light: none, spear: none, board, board_light: none, glider,
+            prone: 0.0, phase: 0.0, pace: 0.0, air: 0.0, lean: Vec2::ZERO, aim: 0.0, surf: 0.0, crouch: 0.0, dash: 0.0, sling: 0.0,
+            time: 0.0, last_vel: Vec3::ZERO, posed: false, drawn: Vec3::ZERO, falling: 0.0, since_shot: 10.0, roll: 0.0, left: 0.0,
+            left_aim: Vec3::NEG_Z, orb: none, glow: 0.0, reload: 0.0, landing: 0.0, give: 0.0, hips: None, swim: 0.0, stroke: 0.0,
+            lie: 0.0,
+        }
+    }
+}
+
 /// Landing: how fast (m/s) bends the knees all they bend for one, how
 /// quickly that wears off (1/s), and how far down a squat that is.
 const LANDING: (f32, f32, f32) = (16.0, 7.0, 0.55);

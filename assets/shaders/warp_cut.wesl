@@ -7,7 +7,13 @@
 //
 // Cut open, the thing would be hollow: its inside (its faces seen from
 // behind, which aren't drawn otherwise) is drawn a flat shade of it, so it
-// looks solid. (Not a look drawn from both faces anyway: a sheet's back.)
+// looks solid. (Not a look drawn from both faces anyway: a sheet's back; nor
+// a picture standing in the world, `sheet.x` 1, turned about to show it the
+// other way round: src/facing.rs.)
+//
+// Its vertex shader is assets/shaders/facing.wesl: what's a copy of a
+// picture that turns to face whoever sees it is turned so for each camera,
+// as the picture itself is.
 //
 // Each pixel kept is drawn as deep as its middle is, in all its samples
 // (they're all drawn as its middle is, kept or not, and one of them as deep
@@ -30,6 +36,9 @@ import bevy_pbr::{
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(200) var<uniform> cut: vec4<f32>;
+
+@if(!CUT_TILES)
+@group(constants::MATERIAL_BIND_GROUP) @binding(201) var<uniform> sheet: vec4<f32>;
 
 @if(CUT_TILES) {
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var tiles: texture_2d_array<f32>;
@@ -74,7 +83,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Out {
 
     var out: Out;
     out.depth = select(in.position.z, max(in.position.z - deep, 0.0), off < step);
-    if !is_front && (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) == 0u {
+    var solid = true;
+@if(!CUT_TILES)
+    solid = sheet.x == 0.0;
+    if solid && !is_front && (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) == 0u {
         let inside = vec4(pbr_input.material.base_color.rgb * 0.45, 1.0);
         out.color = main_pass_post_lighting_processing(pbr_input, inside);
         return out;
