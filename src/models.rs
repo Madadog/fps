@@ -2097,6 +2097,14 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// A centipede's segments' own roots (each with its body, legs and the
+    /// rest under it), head first, as [`Brain::segments`] has them.
+    pub(crate) fn segment_roots(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.segments.iter().map(|s| s.root)
+    }
+}
+
 #[derive(Component)]
 pub(crate) struct RigRoot;
 
@@ -4472,6 +4480,14 @@ pub(crate) struct Avatar {
     swim: f32,
     stroke: f32,
     lie: f32,
+}
+
+impl Avatar {
+    /// What goes with the body but isn't hung from it: the surfboard and
+    /// the hang glider.
+    pub(crate) fn carried(&self) -> [Entity; 2] {
+        [self.board, self.glider]
+    }
 }
 
 /// Landing: how fast (m/s) bends the knees all they bend for one, how

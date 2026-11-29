@@ -47,6 +47,7 @@ mod thumbs;
 mod tools;
 mod ui;
 mod vehicles;
+mod warp_copies;
 mod warp_view;
 mod warps;
 mod windows;
@@ -110,6 +111,7 @@ fn main() {
         .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin, ragdoll::RagdollPlugin))
         .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
         .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin))
+        .add_plugins(warp_copies::WarpCopiesPlugin)
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())

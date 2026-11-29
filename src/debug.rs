@@ -174,7 +174,10 @@
 //!   look), warpdetail (0.25 to 1: how big
 //!   each picture is for the main view's size; 0.5 by default), warpdepth
 //!   (how many warps deep a picture goes: 1, the ends seen in a picture show
-//!   their flat look; 4 by default, 8 at most). The
+//!   their flat look; 4 by default, 8 at most); warpboth
+//!   (0|1: things part-way through an end drawn at both ends, cut at their
+//!   planes, see `crate::warp_copies`; on by default, 0: whole where their
+//!   middles are, as before). The
 //!   onlookers (`cam.`) see the ends flat, not the main camera's pictures
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open,
 //!   aside = open beside the world, as after a click on it: the mouse aims),
@@ -285,7 +288,10 @@
 //!   which way its front faces, open or closed, its body fixed or free;
 //!   and how many ends the collision world has) views (how many live
 //!   pictures on warps there are at each depth, as last drawn: those on
-//!   the ends in sight, those seen in them...) wall (real seconds since
+//!   the ends in sight, those seen in them...) both (things standing
+//!   across warps' ends, how many of their parts are drawn at both ends,
+//!   how many of those parts are hidden for their copies, and how long
+//!   working that out took the last frame) wall (real seconds since
 //!   the first line: what the frames between two lines took, the frame
 //!   times being fixed; and the processor time the game's taken, all its
 //!   threads, where the system says: Linux); a picture's files always; else
@@ -743,6 +749,7 @@ impl Plugin for DebugPlugin {
             .insert_resource(bevy_egui::EguiGlobalSettings { auto_create_primary_context: false, ..default() })
             .add_systems(Startup, apply_preset)
             .add_systems(Startup, warp_views)
+            .add_systems(Startup, warp_copies)
             .add_systems(PostStartup, stage)
             // Nothing from the desk gets in; the script's keys go down as
             // real ones would, before anything looks at them.
@@ -982,6 +989,14 @@ fn warp_views(shot: Res<Shot>, mut views: ResMut<crate::warp_view::ViewSettings>
     }
     if let Some(n) = shot.num("warpdepth") {
         views.depth = n.max(1.0) as usize;
+    }
+}
+
+/// Whether things part-way through warps are drawn at both ends, as the
+/// preset has it (`warpboth`).
+fn warp_copies(shot: Res<Shot>, mut copies: ResMut<crate::warp_copies::CopySettings>) {
+    if let Some(n) = shot.num("warpboth") {
+        copies.on = n != 0.0;
     }
 }
 
@@ -1807,7 +1822,7 @@ fn shoot(
     diagnostics: Res<DiagnosticsStore>,
     (combat, mut arsenal, grip): (Res<Combat>, ResMut<Arsenal>, Res<Grip>),
     (quiver, energy, readout, chain): (Res<Quiver>, Res<PlayerEnergy>, Res<PhysicsReadout>, Res<crate::chain::Chain>),
-    settings: Res<PlayerSettings>,
+    (settings, doubles): (Res<PlayerSettings>, Res<crate::warp_copies::Doubles>),
     creature_assets: Option<Res<CreatureAssets>>,
     (cube_assets, vehicle_assets, world_assets): Makings,
     (mut props, mut meshes, mut world): (ResMut<Props>, ResMut<Assets<Mesh>>, ResMut<CollisionWorld>),
@@ -2129,6 +2144,7 @@ fn shoot(
             ("slowest", format!("slowest {:.2}", readout.slowest)),
             ("warps", warps_line(&warp_ends, &props, &world)),
             ("views", format!("views {:?}", pictures.depths())),
+            ("both", format!("both {:?} {:.0} µs", doubles.census(), doubles.took())),
             ("wall", format!("wall {:.3} s cpu {:.2} s", wall(), cpu())),
         ];
         if pictured {

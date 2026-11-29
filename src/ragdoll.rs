@@ -265,6 +265,11 @@ impl Ragdolls {
         self.corpses.iter().flat_map(|c| c.pieces.iter().map(|p| p.entity)).collect()
     }
 
+    /// Each ragdoll lying about: its pieces, and its bodies.
+    pub fn lying(&self) -> impl Iterator<Item = (Vec<Entity>, &[RigidBodyHandle])> + '_ {
+        self.corpses.iter().map(|c| (c.pieces.iter().map(|p| p.entity).collect(), c.bodies.as_slice()))
+    }
+
     /// Every ragdoll's pieces, each with the body it's drawn on.
     #[cfg(test)]
     pub fn piece_bodies(&self) -> Vec<(Entity, RigidBodyHandle)> {
