@@ -929,17 +929,20 @@ const PLACE: (f32, usize) = (8.0, 12);
 /// has a clear way to; else the nearest it has a clear way to; else the
 /// one it was at (`prev`), if that's still near (halfway up a long flight
 /// of stairs); else (none in sight: the streets' nodes are far apart) the
-/// nearest out of doors.
+/// nearest out of doors. Never one the far side of an open warp's end from
+/// it (straight on through one is somewhere else), if there's another about.
 fn place(nav: &procedural::NavGraph, pos: Vec3, prev: Option<u32>, world: &mut CollisionWorld) -> Option<u32> {
+    let lift = Vec3::Y * (HALF + RADIUS);
+    let here = |world: &CollisionWorld, k: &u32| world.warps.is_empty() || world.warps.stop(pos, nav.nodes[*k as usize] + lift).is_none();
     let nearest = nav.nearest(pos)?;
+    let nearest = if here(world, &nearest) { nearest } else { nav.near(pos, PLACE.0).into_iter().find(|k| here(world, k)).unwrap_or(nearest) };
     let about = nav.near(pos, PLACE.0);
     if !nav.indoor[nearest as usize] && !about.iter().any(|k| nav.indoor[*k as usize]) {
         return Some(nearest);
     }
-    let lift = Vec3::Y * (HALF + RADIUS);
     let feet = pos.y - (HALF + RADIUS);
     let level = |k: &u32| (nav.nodes[*k as usize].y - feet).abs() < 0.9;
-    let mut sees = |k: &u32| world.clear(pos, nav.nodes[*k as usize] + lift);
+    let mut sees = |k: &u32| here(world, k) && world.clear(pos, nav.nodes[*k as usize] + lift);
     let found = about.iter().filter(|k| level(k)).take(PLACE.1).find(|k| sees(k)).or_else(|| about.iter().take(PLACE.1).find(|k| sees(k)));
     let kept = prev.filter(|k| nav.nodes.get(*k as usize).is_some_and(|p| p.distance(pos) < PLACE.0 * 1.5));
     found.copied().or(kept).or_else(|| nav.nearest_outdoors(pos)).or(Some(nearest))

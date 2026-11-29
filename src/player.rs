@@ -583,6 +583,11 @@ impl Player {
         self.frame.up()
     }
 
+    /// What the body met in its last move and was pushed out of.
+    pub fn contacts(&self) -> &[Contact] {
+        &self.contacts
+    }
+
     /// The frame `yaw` and `pitch` are in: the body's own, or the frame of
     /// the creature it drives ([`Player::driven`]).
     pub fn view_frame(&self) -> Frame {

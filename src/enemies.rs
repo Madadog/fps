@@ -107,6 +107,12 @@
 //! in an arc, through a pair that turns which way is down), and strikes it,
 //! all through the warp. Its body goes through as the player's does, and
 //! whatever it keeps in the world's axes goes with it ([`Brain::went_through`]).
+//! A step ahead into an end is looked at out of the other end (one on a wall
+//! with nothing behind it is no drop to stop at), and it heads for the part
+//! of an end it fits through (one put up over a corner is partly in the wall
+//! beside it). Flung through the air (thrown, blown, leaping), one smaller
+//! than its body (a turtle, a bomber) flies as its own size, and goes
+//! through an end where it's seen to go in ([`Brain::fly_flung`]).
 //! Out of sight, it finds its way through them too: the nav graph has ways
 //! through the warps that stand still (`procedural::NavGraph::links`, made
 //! again as they change: [`link_warps`]), which its route follows into one
@@ -2909,7 +2915,7 @@ impl Brain {
                 self.act = if left > dt { Act::Stunned(left - dt) } else { Act::Usual };
             }
             Act::Crouch(left) => {
-                player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+                self.step_body(s.world, &still, MoveInput::default(), dt);
                 let goal = self.aim.unwrap_or(pos + ahead * LEAP);
                 // Turning to where it'll leap.
                 let to = goal - pos;
@@ -2931,7 +2937,7 @@ impl Brain {
                 }
             }
             Act::Leap => {
-                player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+                self.step_body(s.world, &still, MoveInput::default(), dt);
                 if let Some(t) = in_the_way(self, s, Species::Hopper.reach()) {
                     self.struck.push(t.who);
                     let f = self.body.frame;
@@ -2945,7 +2951,7 @@ impl Brain {
             Act::Shell(_) | Act::Stone => {
                 // Stays put (falling, if there's nothing under it) until
                 // asked out of it.
-                player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+                self.step_body(s.world, &still, MoveInput::default(), dt);
             }
             Act::Flee(from, left) if self.species == Species::Sheep => {
                 // Bolting: much faster, the way it's steered (or on the way
@@ -3029,7 +3035,8 @@ impl Brain {
             (b.yaw, b.third_person) = (if keep { facing } else { c.yaw }, true);
         }
         b.pitch = c.pitch;
-        player::step(b, world, settings, input, dt);
+        self.step_body(world, settings, input, dt);
+        let b = &mut self.body;
         (b.yaw, b.third_person) = (b.heading, false);
         // A flier tips the way it flies (or looks, attacking).
         let (flat, rise) = across(b.frame, b.vel);
@@ -3156,7 +3163,14 @@ impl Brain {
     /// here: the segments behind its head follow it up to the warp, and on
     /// from the other end. (Where it lives stays where it is.)
     fn went_through(&mut self, warps: &Warps, m: Map) {
-        let by = self.route.crossing(self.next).filter(|(_, id)| warps.find(*id).is_some_and(|i| same_map(warps.map(i), m)));
+        // (Its way, if it went in by the face its way does: it comes out on
+        // the side where its way goes on from. In by the other face of an
+        // end stood in the open, the same warp, it's on the other side.)
+        let out = |k: usize, i: u32| {
+            let twin = &warps.gates()[warps.gates()[i as usize].twin as usize];
+            self.route.get(k).is_none_or(|p| twin.front(*p) * twin.front(self.body.pos) > 0.0)
+        };
+        let by = self.route.crossing(self.next).filter(|(k, id)| warps.find(*id).is_some_and(|i| same_map(warps.map(i), m) && out(*k, i)));
         match by {
             Some((k, _)) => {
                 self.next = k;
@@ -3206,6 +3220,15 @@ impl Brain {
             (self.falling, self.up) = (true, self.body.up());
             self.lay_segments();
         }
+    }
+
+    /// Carried by hand ([`crate::hands`]) through a warp: put out of the
+    /// other end where it's held, `m` taking where it was to there. Turned and
+    /// going as going through turns things, and what it keeps goes through
+    /// too ([`Brain::went_through`]), as if it had stepped through.
+    pub fn carried_through(&mut self, warps: &Warps, m: Map) {
+        (self.body.frame, self.body.vel) = (m.frame(self.body.frame), m.dir(self.body.vel));
+        self.went_through(warps, m);
     }
 
     /// Let go of by the gravity gun, going at `vel` (thrown, or put down).
@@ -3353,6 +3376,7 @@ impl Brain {
         if let Some(goal) = target
             && !(close && !self.shoots() && flat < reach * 0.75)
         {
+            let goal = self.way_into(s.world, goal);
             if self.head_for(s.world, goal, self.species == Species::Fly) {
                 input.dir = Vec2::Y;
             }
@@ -3389,7 +3413,7 @@ impl Brain {
             self.wary(s.world, &mut input);
             let speed = self.jump_ahead(s.world, &mut input, settings.walk_speed, dt);
             let settings = PlayerSettings { walk_speed: speed, ..settings };
-            player::step(&mut self.body, s.world, &settings, input, dt);
+            self.step_body(s.world, &settings, input, dt);
             self.moved(&s.world.warps)
         };
         // (Gone through a warp: what it's after is where it is from there.)
@@ -3639,11 +3663,49 @@ impl Brain {
         false
     }
 
+    /// Where to head for to get to `goal`, if the straight way there goes
+    /// into a warp's end: through the part of the end its body fits
+    /// through, clear of a wall that pokes out in front of the end, at this
+    /// end or at the other (one put up over a corner, part of it in the wall
+    /// beside it, which only what's through the rest of it can get past).
+    /// Where the way meets the end, if that's in that part; else the
+    /// nearest place across the end that is, and on in there. Else (or if
+    /// there's no such part) `goal` itself.
+    fn way_into(&self, world: &mut CollisionWorld, goal: Vec3) -> Vec3 {
+        if world.warps.is_empty() {
+            return goal;
+        }
+        let Some(pass) = world.warps.pass(self.body.pos, goal) else { return goal };
+        let (near, far) = (*pass.entrance(), *pass.exit());
+        let at = near.local(pass.at);
+        // (Across each end a little out of it, on the side it goes in by
+        // and so comes out by, as high as its way meets the end: how far
+        // its middle can go each way, its body clear of a wall there. What's
+        // to one side at this end is to the other at the far one.)
+        let r = RADIUS + 0.05;
+        let out = if pass.front { r } else { -r };
+        let (mut lo, mut hi) = (r - near.half.x, near.half.x - r);
+        for (end, turn) in [(near, 1.0), (far, -1.0)] {
+            let from = end.out(Vec3::new(0.0, at.y, out));
+            for way in [1.0f32, -1.0] {
+                let long = end.half.x + r;
+                if let Some(hit) = world.ray(from, end.out(Vec3::new(way * long, at.y, out))) {
+                    let room = hit.t * long - r;
+                    if way * turn > 0.0 { hi = hi.min(room) } else { lo = lo.max(-room) }
+                }
+            }
+        }
+        if lo > hi || (lo..=hi).contains(&at.x) {
+            return goal;
+        }
+        near.out(Vec3::new(at.x.clamp(lo, hi), at.y, -2.0 * out))
+    }
+
     /// Walk (or fly) towards `goal` (none: stay put) at `speed`. True if
     /// it's trying to get somewhere.
     fn go(&mut self, world: &mut CollisionWorld, goal: Option<Vec3>, speed: f32, dt: f32) -> bool {
         let mut input = MoveInput::default();
-        if let Some(goal) = goal
+        if let Some(goal) = goal.map(|g| self.way_into(world, g))
             && self.head_for(world, goal, self.body.mode == MoveMode::Fly)
         {
             input.dir = Vec2::Y;
@@ -3651,12 +3713,66 @@ impl Brain {
         self.wary(world, &mut input);
         let speed = self.jump_ahead(world, &mut input, speed, dt);
         let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
-        player::step(&mut self.body, world, &settings, input, dt);
+        self.step_body(world, &settings, input, dt);
         self.moved(&world.warps);
         if input.dir != Vec2::ZERO {
             self.effort += dt;
         }
         input.dir != Vec2::ZERO
+    }
+
+    /// Its body's step ([`player::step`]); or, flung off its feet, a step of
+    /// its flight ([`Brain::fly_flung`]).
+    fn step_body(&mut self, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
+        if !self.flung(world) {
+            player::step(&mut self.body, world, settings, input, dt);
+            return;
+        }
+        self.fly_flung(world, dt);
+    }
+
+    /// Flung off its feet (thrown, blown, knocked flying, or a hopper's
+    /// leap: coasting through the air) where there are warps, one smaller
+    /// than the body it stands in (one whose picture stands at the body's
+    /// foot: [`Species::lift`]), which flies as itself ([`Brain::fly_flung`]).
+    fn flung(&self, world: &CollisionWorld) -> bool {
+        let b = &self.body;
+        let flying = b.mode == MoveMode::Walk && b.coast && !b.grounded && b.seat.is_none() && b.pos.y > world.water;
+        !world.warps.is_empty() && flying && self.species.lift() < 0.0
+    }
+
+    /// A step of a flight ([`Brain::flung`]) as only as tall as it is: from
+    /// its body's foot up to the top of its picture, falling as the pull has
+    /// it, sliding along what it meets, and going through a warp's end when
+    /// the middle of that (about where its picture's middle is) goes
+    /// through, not the body's own: so a turtle thrown into an end on a wall
+    /// goes through where it's seen to go in, and isn't stopped by the wall
+    /// over the end, which only the top of a body as tall as the player's
+    /// would meet. Down on something it could stand on, it's done (its body
+    /// as ever from its next step, standing where it came down), unless
+    /// that body's middle would then be across a warp's end from where it
+    /// really is (just out of one that turned it, still coming upright).
+    fn fly_flung(&mut self, world: &mut CollisionWorld, dt: f32) {
+        let b = &mut self.body;
+        // (Its foot where the body's is: the flight's middle that far down
+        // the body, its length the rest of it, all of it as the body's
+        // crouched, for the step.)
+        let tall = (self.species.size() - 2.0 * RADIUS).clamp(0.0, 2.0 * HALF);
+        let low = HALF - tall * 0.5;
+        let middle = b.pos - b.up() * low;
+        let vel = b.vel + world.pull.accel(middle) * dt;
+        let falling = -player::upright(b, world).rise(vel);
+        let crouch = b.crouch;
+        (b.pos, b.crouch) = (middle, low);
+        player::carry(b, world, vel, dt);
+        let f = player::upright(b, world);
+        let down = b.contacts().iter().any(|c| f.rise(c.normal) > player::GROUND_Y);
+        let pos = b.pos + b.up() * low;
+        let across = world.warps.pass(b.pos, pos).is_some() && b.righting;
+        (b.pos, b.crouch, b.coast) = (pos, crouch, true);
+        if down && !across {
+            (b.coast, b.landed) = (false, falling.max(0.0));
+        }
     }
 
     /// The level way it's walking, from `input` (across the ground of `f`,
@@ -3810,14 +3926,27 @@ impl Brain {
         let way = self.heading(f, input);
         let speed = across(f, b.vel).0;
         let probe = b.pos + way * (RADIUS + 0.35 + speed * 0.12);
-        if world.ray(b.pos, probe).is_some() {
+        // (Into a warp's end on the way, what's a step ahead is out of the
+        // other end: the wall that stops it, or the ground there, looked for
+        // there, not straight on behind the end, which may be the wall it
+        // hangs on or nothing at all; and how far down that ground may be is
+        // reckoned along the way up there, as it'll stand once it's out.)
+        let ahead = world.ray_through(b.pos, probe);
+        if ahead.hit.is_some() {
             // A wall in the way stops it anyway.
             return;
         }
         let feet = f.rise(b.pos) - HALF - RADIUS;
-        let deepest = feet - SAFE_DROP;
+        let through = ahead.legs.passed() > 0;
+        let (probe, there, deepest) = match through {
+            false => (probe, f, feet - SAFE_DROP),
+            true => {
+                let there = Frame::upright(world.pull.up(ahead.at));
+                (ahead.at, there, there.rise(ahead.at) - (HALF + RADIUS + SAFE_DROP))
+            }
+        };
         // (Ground to walk on, not the steep flank under an island's rim.)
-        let ground = world.ray(probe, with_rise(f, probe, deepest)).is_some_and(|h| walkable(f, h.normal)) || world.water > deepest;
+        let ground = world.ray(probe, with_rise(there, probe, deepest)).is_some_and(|h| walkable(there, h.normal)) || world.water > deepest;
         // (A drop's way goes to the edge, a step out past it and down: the
         // next three points tell. Lower, round a ball, is lower over its
         // ground.)
@@ -3828,13 +3957,14 @@ impl Brain {
         // (Nor's a warp's end lying on the floor a drop, if it's going into
         // it: its way goes in there, or what it's after is seen through it.)
         let into = |world: &CollisionWorld| {
-            let pass = world.warps.pass(probe, with_rise(f, probe, deepest));
+            let pass = world.warps.pass(probe, with_rise(there, probe, deepest));
             let id = pass.map(|p| world.warps.gates()[p.gate as usize].id);
             id.is_some_and(|id| self.seen_through == Some(id) || self.route.crossing(self.next).is_some_and(|(k, g)| g == id && k <= self.next + 3))
         };
         let meant = meant || (!ground && !world.warps.is_empty() && into(world));
-        // Somewhere to land across it: on, to jump at the edge.
-        self.gap = (!ground && !meant && self.can_jump()).then(|| self.landing(world, way, speed)).flatten();
+        // Somewhere to land across it: on, to jump at the edge (not across
+        // what's out of a warp's end: it's elsewhere).
+        self.gap = (!ground && !meant && !through && self.can_jump()).then(|| self.landing(world, way, speed)).flatten();
         if !ground && !meant && self.gap.is_none() {
             input.dir = Vec2::ZERO;
             self.at_edge = true;
@@ -4090,10 +4220,17 @@ impl Brain {
                 player::keep_upright(&mut self.body, s.world, 0.0, dt);
             }
             let next = pos + self.body.vel * dt;
+            // (Where there are warps, it goes through one by its own middle,
+            // where it's seen to go in, not by the body's, which is higher,
+            // and comes down where its own middle is over the ground; so
+            // thrown into the top of an end on a wall, it goes in, not over
+            // the end into the wall.)
+            let mid = if s.world.warps.is_empty() { pos } else { Species::Bomber.shape_along(pos, up, false).0 };
+            let (mid_next, over) = (next + (mid - pos), pos - mid);
             // (Its foot as far below its middle as a creature's own; and
             // the whole of it swept on its way, so going up it meets a
             // ceiling rather than passing through.)
-            let landed = s.world.ray(pos, next - up * (HALF + RADIUS)).is_some();
+            let landed = s.world.ray(mid, next - up * (HALF + RADIUS)).is_some();
             let met = landed || swept_into(s.world, Species::Bomber, pos, next);
             let side = self.side;
             let mut foes = s.targets.iter().filter(|t| t.side != side && side.hostile(t.side));
@@ -4109,8 +4246,11 @@ impl Brain {
                 self.body.vel = up * self.body.vel.dot(up).min(0.0);
             } else {
                 // (Into a warp on the way: on out of the other end.)
-                match s.world.warps.pass(pos, next) {
-                    Some(pass) => send_through(&mut self.body, &pass, next, true),
+                match s.world.warps.pass(mid, mid_next) {
+                    Some(pass) => {
+                        send_through(&mut self.body, &pass, mid_next, true);
+                        self.body.pos += pass.dir(over);
+                    }
                     None => self.body.pos = next,
                 }
                 self.moved(&s.world.warps);
@@ -4194,7 +4334,7 @@ impl Brain {
     fn think_hopper(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
         let reach = LEAP * cfg.speed(Species::Hopper);
         let still = PlayerSettings::default();
-        player::step(&mut self.body, s.world, &still, MoveInput::default(), dt);
+        self.step_body(s.world, &still, MoveInput::default(), dt);
         // (Gone through a warp, leaping: what it's after is where it is from
         // there.)
         let quarry = match self.moved(&s.world.warps) {
@@ -10944,6 +11084,83 @@ mod tests {
         }
 
         #[test]
+        fn a_walker_goes_into_an_end_on_a_wall_with_nothing_behind_it_but_not_one_that_lets_out_over_a_drop() {
+            // The near end flat on a wall at the back edge of the floor, with
+            // nothing behind the wall (as on a maze's outer wall); the player
+            // seen through it, out of the far end. A step ahead, past the
+            // end, is out of the far end: on the floor there, it goes in and
+            // out after them, not held at the top of a drop that's behind the
+            // wall; with no floor out of the far end, it stays.
+            let (current, _) = maze_world(false, 2);
+            let player = player_at(B + Vec3::X * 8.0);
+            let run = |east: f32| {
+                let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+                let (a, b, c, d) = (at(-200.0, -5.45), at(east, -5.45), at(east, 200.0), at(-200.0, 200.0));
+                let mut tris = vec![[a, c, b], [a, d, c]];
+                tris.extend(block(Vec3::new(-3.0, 0.0, -5.45), Vec3::new(3.0, 3.0, A.z - 0.03)));
+                let mut world = CollisionWorld::new(tris, 2.0);
+                world.warps = doorway();
+                let (mut rng, mut b, mut through) = (Rng::new(3), walker_at(Vec3::ZERO, Weapon::Empty), None);
+                for k in 0..(6.0 / DT) as usize {
+                    let was = b.body.pos;
+                    let mut senses = Senses::new(&mut world, &current, &player, None);
+                    b.think(&mut senses, &EnemySettings::default(), &mut rng, DT);
+                    if b.body.pos.distance(was) > 5.0 {
+                        through = through.or(Some(k as f32 * DT));
+                    }
+                }
+                (through, b.body.pos, b.at_edge)
+            };
+            let (through, at, _) = run(200.0);
+            assert!(through.is_some_and(|t| t < 3.0) && at.x > B.x && at.distance(player.pos) < 2.5, "went through at {through:?} s, got to {at}");
+            let (through, at, edge) = run(B.x);
+            assert!(through.is_none() && at.z > A.z && at.z < A.z + 1.0 && edge, "went through at {through:?} s, got to {at}, at the edge {edge}");
+        }
+
+        #[test]
+        fn small_creatures_thrown_into_an_end_on_a_wall_go_through_where_theyre_seen_to_go_in() {
+            // The near end flat on a wall 3 m high, its foot on the floor: a
+            // turtle (flung) or a bomber (lobbed) thrown in level, all of it
+            // through the end's upper part, the middle of a body as tall as
+            // the player's in its place (whose top would meet the wall over
+            // the end; a bomber's, over the end itself), goes through, comes
+            // down out of the far end and stands there. Thrown at the wall
+            // beside the end, it bounces off it, this side.
+            let (current, _) = maze_world(false, 2);
+            let player = player_at(Vec3::new(-40.0, 0.0, 40.0));
+            let throw = |species: Species, x: f32, high: f32| {
+                let mut world = floor_with(&[(Vec3::new(-3.0, 0.0, A.z - 0.45), Vec3::new(3.0, 3.0, A.z - 0.03))], doorway());
+                let mut t = Brain::new(species, Vec3::new(x, high, -2.0), 1.0, &mut Rng::new(1));
+                match species {
+                    Species::Bomber => (t.lobbed, t.body.vel) = (true, Vec3::new(0.0, 0.0, -11.0)),
+                    _ => {
+                        t.act = Act::Shell(5.0);
+                        t.body.launch(Vec3::new(0.0, 0.0, -11.0));
+                    }
+                }
+                let (mut rng, mut through) = (Rng::new(2), None);
+                for _ in 0..(3.0 / DT) as usize {
+                    let was = t.body.pos;
+                    let mut senses = Senses::new(&mut world, &current, &player, None);
+                    t.think(&mut senses, &EnemySettings::default(), &mut rng, DT);
+                    if t.body.pos.distance(was) > 5.0 {
+                        through = through.or(Some((was, t.body.vel)));
+                    }
+                }
+                (through, t.body.pos, t.body.grounded && !t.lobbed && t.alive())
+            };
+            // (Its body's middle at the end: the turtle's 0.5 m under the
+            // top of it, the bomber's 0.2 m over it.)
+            for (species, high, middle) in [(Species::Turtle, 2.77, 1.8), (Species::Bomber, 3.22, 2.2)] {
+                let (through, at, standing) = throw(species, 0.0, high);
+                let (was, vel) = through.unwrap_or_else(|| panic!("{species:?}: not through, down at {at}"));
+                assert!(was.y > middle && vel.x > 10.0 && at.x > B.x + 2.0 && standing && (at.y - (HALF + RADIUS)).abs() < 0.02, "{species:?}: in at {was}, out going {vel}, down at {at}");
+                let (through, at, _) = throw(species, 1.6, high);
+                assert!(through.is_none() && at.z > A.z, "{species:?}: through at {through:?}, down at {at}");
+            }
+        }
+
+        #[test]
         fn a_brute_charges_through_a_warp_at_someone_seen_through_it() {
             // 9 m short of the near end, the player 6 m out of the far one:
             // a straight run at them through it, and on out of the far end
@@ -11134,6 +11351,85 @@ mod tests {
             let mut senses = Senses::new(world, current, &player, cell);
             b.think(&mut senses, &EnemySettings { sight: 0.3, ..default() }, &mut Rng::new(1), DT);
             !b.route.through.is_empty()
+        }
+
+        #[test]
+        fn a_walker_goes_through_the_part_of_an_end_it_fits_through() {
+            // The near end hung on a wall with its foot 0.35 m up it (a sill,
+            // jumped), the far end stood in the open with a block in front of
+            // the part of it to one side, as one put up over a corner has the
+            // wall beside it there: the player seen through it, straight
+            // through its middle, it goes for the part it fits through, and
+            // out after them, not into the block, jump after jump.
+            let (current, _) = maze_world(false, 2);
+            let wall = (Vec3::new(-3.0, 0.0, A.z - 0.45), Vec3::new(3.0, 3.0, A.z - 0.03));
+            let block = (Vec3::new(B.x, 0.0, -0.75), Vec3::new(B.x + 0.6, 2.4, -0.2));
+            let mut world = floor_with(&[wall, block], pair(A + Vec3::Y * 0.35, Vec3::Z, B, Vec3::X, DOOR, true));
+            let player = player_at(B + Vec3::X * 8.0);
+            let (mut rng, mut b, mut through) = (Rng::new(3), walker_at(Vec3::ZERO, Weapon::Empty), None);
+            for k in 0..(8.0 / DT) as usize {
+                let was = b.body.pos;
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                b.think(&mut senses, &EnemySettings::default(), &mut rng, DT);
+                if b.body.pos.distance(was) > 5.0 {
+                    through = through.or(Some((k as f32 * DT, b.body.pos)));
+                }
+            }
+            let (_, out) = through.unwrap_or_else(|| panic!("not through: at {}", b.body.pos));
+            assert!(out.z > -0.2 + RADIUS - 0.01 && b.body.pos.distance(player.pos) < 2.5, "out at {out}, got to {}", b.body.pos);
+        }
+
+        #[test]
+        fn a_walker_just_in_front_of_an_end_whose_way_is_in_by_its_back_goes_round_to_it() {
+            // An end stood in the open west of the wall, facing west, the
+            // walker 0.2 m in front of it (the nearest node 0.4 m behind it);
+            // its twin east of the wall, facing east, with a block in front
+            // of it: the only way through is in by the first one's back and
+            // out of the other's. Round to its back and through, not stood
+            // still in front of it where its way goes on from the far side.
+            let near = Gate { id: 1, ..Gate::new(Vec3::new(-1.4, 1.1, 6.0), facing(Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z), DOOR) };
+            let far = Gate { id: 2, ..Gate::new(Vec3::new(3.0, 1.1, 6.0), facing(Vec3::X, Vec3::Y, Vec3::NEG_Z), DOOR) };
+            let block = (Vec3::new(3.3, 0.0, 4.5), Vec3::new(4.5, 3.0, 7.5));
+            let (current, mut world) = field(&[WALL, block], Warps::with_pairs(&[(near, far)]));
+            let (through, at, ..) = route_run(&current, &mut world, Vec3::new(-1.6, 0.0, 6.0), Vec3::new(1.0, 0.0, 9.0), 12.0);
+            assert!(through.is_some() && at.x > 0.5 && at.distance(Vec3::new(1.0, HALF + RADIUS, 9.0)) < 2.5, "went through at {through:?} s, got to {at}");
+        }
+
+        #[test]
+        fn a_creature_by_a_warps_end_is_at_a_node_its_own_side_of_it() {
+            // An end stood across the way 0.3 m in front of it, the nearest
+            // node 0.5 m the far side of the end: what's straight on through
+            // it is somewhere else; it's at the nearest node its own side.
+            let end = |open: bool| pair(Vec3::new(1.0, 1.1, -0.5), Vec3::Z, Vec3::new(14.0, 1.1, 20.0), Vec3::X, DOOR, open);
+            let at = Vec3::new(1.0, HALF + RADIUS, -0.8);
+            for (open, node) in [(true, Vec3::new(1.0, 0.0, -2.0)), (false, Vec3::new(1.0, 0.0, 0.0))] {
+                let (current, mut world) = field(&[], end(open));
+                let k = current.locate(at, None, &mut world).expect("a node");
+                assert!(nav(&current).nodes[k as usize].distance(node) < 1e-3, "open {open}: at {}", nav(&current).nodes[k as usize]);
+            }
+        }
+
+        #[test]
+        fn gone_into_an_end_in_the_open_by_the_face_its_way_doesnt_it_finds_its_way_again() {
+            // Its way in by the back of an end stood in the open (lined up
+            // behind it, a point past it in front, out of the back of the
+            // other end): gone in by the front instead, the same warp but out
+            // of the other end's front, it's not on its way; by the back, it
+            // is, and goes on from where it comes out.
+            let warps = pair(A, Vec3::Z, B, Vec3::X, DOOR, true);
+            let feet = |p: Vec3| p.with_y(0.0);
+            let route = Route { points: vec![feet(A - Vec3::Z * 1.0), feet(A + Vec3::Z * 1.2), feet(B - Vec3::X * 1.0), Vec3::new(20.0, 0.0, 0.0)], through: vec![(2, 1)] };
+            let m = warps.map(0);
+            for (out, on) in [(B + Vec3::X * 0.3, false), (B - Vec3::X * 0.3, true)] {
+                let mut b = walker_at(Vec3::ZERO, Weapon::Empty);
+                (b.route, b.next) = (route.clone(), 1);
+                b.body.pos = out.with_y(HALF + RADIUS);
+                b.went_through(&warps, m);
+                match on {
+                    true => assert!(b.next == 2 && b.route.len() == 4, "next {}", b.next),
+                    false => assert!(b.route.is_empty(), "{:?}", b.route),
+                }
+            }
         }
 
         #[test]

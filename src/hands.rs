@@ -10,7 +10,8 @@
 //! it's for vehicles: aimed at something to lift, it picks that up, not
 //! get in. Held out into a warp, what's carried hangs out of the other end,
 //! where in front really is (and it's let go of by how far it is from that
-//! on its own side: see [`crate::gravity::Aimed::nearest`]). Warps' ends
+//! on its own side: see [`crate::gravity::Aimed::nearest`]); thrown or put
+//! down from there, it goes on out of it as it would there. Warps' ends
 //! aren't picked up by hand.
 
 use bevy::prelude::*;
@@ -21,6 +22,7 @@ use crate::combat::{Weapon, WeaponSet};
 use crate::enemies::{Act, Creature, CreatureSet, Hitbox, Side, Species, Who, first_hit};
 use crate::gravity::{Aimed, along_sight, dir_in, rot_in};
 use crate::player::{AIM_HOLD, MoveMode, Player, PlayerSet};
+use crate::procedural::warp::Map;
 use crate::props::{PhysicsSet, Prop, Props};
 use crate::sfx::{Sfx, Sound};
 use crate::{GameState, PlayerSettings};
@@ -52,6 +54,10 @@ pub struct Hands {
     stowed: Weapon,
     /// How what's carried is turned, as seen facing the way the view does.
     turn: Quat,
+    /// From the player's side of the warps in front to the side what's
+    /// carried is on (held out into one, it's out of the other end): let go
+    /// of, it goes as the player's going would there.
+    space: Map,
     /// E was used for picking up or putting down this frame (so it doesn't
     /// also get in or out of a vehicle).
     pub took_e: bool,
@@ -187,7 +193,7 @@ fn grab(
     if hands.held.is_some() {
         // Another weapon taken up, or into a vehicle: dropped.
         if e || settings.weapon != Weapon::Empty || player.seat.is_some() || player.mode == MoveMode::Noclip || down {
-            let vel = player.vel;
+            let vel = dir_in(&hands.space, player.vel);
             let hands = &mut *hands;
             let keep = settings.weapon;
             let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, vel);
@@ -219,7 +225,7 @@ fn grab(
     }
     hands.held = Some(lifted);
     hands.stowed = settings.weapon;
-    hands.armed = false;
+    (hands.armed, hands.space) = (false, Map::SAME);
     settings.weapon = Weapon::Empty;
     let rot = match (lifted, body) {
         (_, Some(b)) => props.physics.pose(b).map_or(Quat::IDENTITY, |p| p.1),
@@ -287,6 +293,7 @@ fn carry(
             // own middle does.)
             let (target, behind, side) = aimed.nearest(pos);
             let space = aimed.space(side);
+            hands.space = space;
             let heft = (LIFT * 0.5 / mass.max(LIFT * 0.5)).sqrt();
             if throw {
                 let hands = &mut *hands;
@@ -304,10 +311,20 @@ fn carry(
             }
         }
         Lifted::Creature(e) => {
-            let alive = creatures.get(e).is_ok_and(|(_, c)| c.brain.alive());
+            let (alive, size, middle) = creatures.get(e).map_or((false, 1.0, Vec3::ZERO), |(_, c)| {
+                let b = &c.brain;
+                (b.alive(), b.species.size(), b.body.pos + b.body.up() * b.species.lift())
+            });
+            // Its model's middle on the crosshair, from its own side of the
+            // warps on the way (held out into one, it's out of the other
+            // end): thrown or let go of, it goes as it would there.
+            let aimed = on_sight(&mut world, &player, size);
+            let (_, _, side) = aimed.nearest(middle);
+            hands.space = aimed.space(side);
             if !alive || throw {
                 let hands = &mut *hands;
-                let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, if throw { dir * THROW + vel + player.up() * 2.0 } else { vel });
+                let going = dir_in(&hands.space, if throw { dir * THROW + vel + player.up() * 2.0 } else { vel });
+                let_go(hands, &mut settings, &mut props, &bodies, &mut creatures, going);
                 if throw {
                     player.aim_hold = AIM_HOLD;
                     sfx.play(Sound::GravityPunt);
@@ -316,17 +333,16 @@ fn carry(
             }
             if let Ok((_, mut c)) = creatures.get_mut(e) {
                 let b = &mut c.brain;
-                // Its model's middle on the crosshair; a turtle tucked in
-                // its shell while it's carried.
-                let aimed = on_sight(&mut world, &player, b.species.size());
-                // (Brought through a warp in front, or back: its frame turned
-                // as going through turns it.)
-                let (_, _, side) = aimed.nearest(b.body.pos + b.body.up() * b.species.lift());
+                // (Brought through a warp in front, or back: through it, as
+                // a step would take it, turned as going through turns it and
+                // what it keeps taken through too.)
                 let space = aimed.map();
                 if side != aimed.leg {
-                    b.body.frame = aimed.space(side).inverse().then(space).frame(b.body.frame);
+                    b.carried_through(&world.warps, aimed.space(side).inverse().then(space));
+                    hands.space = space;
                 }
                 let target = aimed.at - b.body.up() * b.species.lift();
+                // (A turtle's tucked in its shell while it's carried.)
                 if b.species == Species::Turtle {
                     b.act = Act::Shell(1.5);
                 }
@@ -453,5 +469,64 @@ mod tests {
         w.run_system_once(carry).unwrap();
         let vel = w.resource::<Props>().physics.world.bodies[body].linvel();
         assert!(w.resource::<Hands>().held.is_some() && vel.z < -1.0 && vel.x.abs() < 0.1, "{vel}");
+    }
+
+    #[test]
+    fn a_creature_held_out_of_a_warps_far_end_is_thrown_or_put_down_going_out_of_it() {
+        use crate::enemies::Brain;
+        use crate::procedural::warp::{Gate, Warps, facing};
+        use bevy::ecs::system::RunSystemOnce;
+        // A doorway half a metre in front of the chest; its other end 20 m
+        // east, facing east. A turtle held up in front, this side of it.
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let mut world = CollisionWorld::new(vec![[at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)], [at(-50.0, -50.0), at(-50.0, 50.0), at(50.0, 50.0)]], 2.0);
+        let mut p = Player::default();
+        (p.pos, p.mode) = (Vec3::new(0.0, 0.85, 3.0), MoveMode::Walk);
+        let chest = p.eye().y - 0.25;
+        let half = Vec2::new(0.7, 1.1);
+        let (door, out) = (Gate::new(Vec3::new(0.0, chest, 2.5), facing(Vec3::Z, Vec3::Y, Vec3::NEG_Z), half), Gate::new(Vec3::new(20.0, 1.2, 0.0), facing(Vec3::X, Vec3::Y, Vec3::NEG_Z), half));
+        world.warps = Warps::with_pairs(&[(door, out)]);
+        let mut w = World::new();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+        w.insert_resource(world);
+        w.insert_resource(Props::default());
+        w.insert_resource(Sfx::default());
+        let turtle = |w: &mut World| {
+            let mut b = Brain::new(Species::Turtle, Vec3::new(0.0, 1.9, 2.7), 1.0, &mut crate::maze::Rng::new(1));
+            (b.carried, b.cell) = (Some(Who::Player), Some(3));
+            let e = w.spawn(Creature::bare(b)).id();
+            w.insert_resource(Hands { held: Some(Lifted::Creature(e)), stowed: Weapon::Gun, armed: true, ..default() });
+            e
+        };
+        fn brain(w: &World, e: Entity) -> &Brain {
+            &w.get::<Creature>(e).unwrap().brain
+        }
+        // Held where the crosshair is, out of the far end: it's brought
+        // through, out there, as if it had gone through (where it was in the
+        // maze, say, worked out again there).
+        p.vel = Vec3::new(0.0, 0.0, -3.0);
+        w.insert_resource(p);
+        let e = turtle(&mut w);
+        w.run_system_once(carry).unwrap();
+        let b = brain(&w, e);
+        assert!(b.body.pos.x > 20.0 && b.carried.is_some() && (b.body.vel - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-3, "at {}, going {}", b.body.pos, b.body.vel);
+        assert!(b.cell.is_none() && b.body.frame.up().distance(Vec3::Y) < 1e-5);
+        // Thrown, it goes on out of it, not back in: thrown as from that side.
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        w.run_system_once(carry).unwrap();
+        let b = brain(&w, e);
+        assert!(b.carried.is_none() && b.body.vel.x > THROW && b.body.vel.z.abs() < 0.5, "going {}", b.body.vel);
+        // Put down (E), walking towards the doorway: going on out of it.
+        w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+        let e = turtle(&mut w);
+        w.run_system_once(carry).unwrap();
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyE);
+        w.insert_resource(keys);
+        w.run_system_once(grab).unwrap();
+        let b = brain(&w, e);
+        assert!(b.carried.is_none() && (b.body.vel - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-3, "going {}", b.body.vel);
     }
 }
