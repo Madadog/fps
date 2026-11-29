@@ -6,7 +6,16 @@
 //! knocked on the way it goes, the blade held back a moment as it bites.
 //! Crates it meets are knocked aside, and a wall stops it with a clang and
 //! sparks: it springs back from there. One swing after another goes on
-//! from where the last ended. The hammer's heavier: longer raised and
+//! from where the last ended.
+//!
+//! A swing's begun only if the blade has room to get to the crosshair:
+//! what's aimed at is what's hit. If a wall or the floor would stop it on
+//! the way there, it starts further along instead, past whatever's in the
+//! way; failing that, from the other side; failing that, it comes down
+//! from overhead; and with no room for any of those, it's a stab, straight
+//! at the crosshair ([`room`]).
+//!
+//! The hammer's heavier: longer raised and
 //! slower across ([`HAMMER`]), it hurts more ([`HAMMER_HURTS`]) and knocks
 //! them all so many times as hard (a setting: ten).
 //!
@@ -72,6 +81,82 @@ const THROW: f32 = 5.0;
 const KNOCK: f32 = 30.0;
 const THROW_LIMIT: f32 = 300.0;
 
+/// The ways it's swung: across, from one side to the other; down from
+/// overhead; and stabbed straight ahead.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Across,
+    Over,
+    Stab,
+}
+
+/// How far above the crosshair an overhead swing starts, and below it ends
+/// (rad); how far along a swing may start at most, to miss what's in its
+/// way (of the whole of it: the crosshair's at a half); and how much of
+/// its reach a stab has as it starts.
+const OVER: f32 = 1.1;
+const LATEST: f32 = 0.4;
+const THRUST: f32 = 0.45;
+
+/// Which way the blade points (in the view's frame) `u` of the way
+/// through a swing of `kind` (from `side`, `arc` wide: see [`blade`]),
+/// and how much of its reach it has there.
+pub fn blade_of(kind: Kind, side: f32, u: f32, arc: f32) -> (Vec3, f32) {
+    match kind {
+        Kind::Across => (blade(side, u, arc), 1.0),
+        Kind::Over => (Quat::from_rotation_x(OVER * (1.0 - 2.0 * u)) * Vec3::NEG_Z, 1.0),
+        Kind::Stab => (Vec3::NEG_Z, THRUST + (1.0 - THRUST) * u),
+    }
+}
+
+/// Whether a blade out to `reach` from `eye` along `dir` is stopped: by a
+/// wall, the ground, a vehicle (not a crate, which it knocks aside, nor
+/// glass, which it breaks), through the warps it goes into.
+fn stopped(world: &mut CollisionWorld, cubes: &Props, eye: Vec3, dir: Vec3, reach: f32) -> bool {
+    let legs = world.warps.legs(eye, eye + dir * reach);
+    for leg in &legs {
+        match world.ray_past_glass(leg.from, leg.to) {
+            Some(hit) if hit.body.is_none_or(|b| (b as usize) >= cubes.count()) => return true,
+            Some(_) => return false,
+            None => {}
+        }
+    }
+    false
+}
+
+/// How far along a swing of `kind` from `side` has to start (0: from its
+/// beginning) for the blade to get to the crosshair with nothing stopping
+/// it on the way, from `eye` looking as `look` does; none if there's no
+/// room for it however late it starts.
+pub fn room(world: &mut CollisionWorld, cubes: &Props, (eye, look): (Vec3, Quat), (kind, side, arc): (Kind, f32, f32), reach: f32) -> Option<f32> {
+    const STEP: f32 = 0.025;
+    let mut start = 0.0;
+    for k in 0..(0.5 / STEP) as usize {
+        let u = k as f32 * STEP;
+        let (dir, share) = blade_of(kind, side, u, arc);
+        if stopped(world, cubes, eye, look * dir, reach * share) {
+            start = u + STEP;
+        }
+    }
+    (start <= LATEST + 1e-4).then_some(start)
+}
+
+/// The swing to begin now, the last having come from `last`: across from
+/// the other side, or from the same again if there's more room that way;
+/// with room for neither, from overhead; else a stab. And how far along
+/// it starts.
+fn choose(world: &mut CollisionWorld, cubes: &Props, view: (Vec3, Quat), last: f32, arc: f32, reach: f32) -> (Kind, f32, f32) {
+    let across = [-last, last].map(|side| room(world, cubes, view, (Kind::Across, side, arc), reach).map(|start| (Kind::Across, side, start)));
+    match across {
+        [Some(a), Some(b)] => if b.2 < a.2 { b } else { a },
+        [Some(a), None] | [None, Some(a)] => a,
+        [None, None] => match room(world, cubes, view, (Kind::Over, -last, arc), reach) {
+            Some(start) => (Kind::Over, -last, start),
+            None => (Kind::Stab, -last, 0.0),
+        },
+    }
+}
+
 /// The sword in hand.
 #[derive(Resource)]
 pub struct Swing {
@@ -83,6 +168,10 @@ pub struct Swing {
     /// side of the crosshair it sweeps (radians: as set when it began).
     pub pace: Pace,
     pub arc: f32,
+    /// Which way it's swung, and how far along it started (0: from its
+    /// beginning; later, to miss a wall in its way).
+    pub kind: Kind,
+    pub start: f32,
     /// How far through the cut it got last frame (0 to 1).
     done: f32,
     /// Those cut this swing (and which segment, of a centipede).
@@ -101,7 +190,7 @@ pub struct Swing {
 
 impl Default for Swing {
     fn default() -> Self {
-        Swing { t: 10.0, side: -1.0, pace: SWORD, arc: 1.25, done: 1.0, struck: Vec::new(), stopped: false, knocked: Vec::new(), bite: 0.0, halt: None, from: Held::REST }
+        Swing { t: 10.0, side: -1.0, pace: SWORD, arc: 1.25, kind: Kind::Across, start: 0.0, done: 1.0, struck: Vec::new(), stopped: false, knocked: Vec::new(), bite: 0.0, halt: None, from: Held::REST }
     }
 }
 
@@ -118,7 +207,16 @@ impl Swing {
 
     /// How far through its arc the blade is (0 to 1).
     pub fn progress(&self) -> f32 {
-        self.pace.progress(self.t)
+        self.start + (1.0 - self.start) * self.pace.progress(self.t)
+    }
+
+    /// How it's held `u` of the way through its cut.
+    fn pose(&self, u: f32) -> Held {
+        match self.kind {
+            Kind::Across => Held::cut(self.side, u, self.arc),
+            Kind::Over => Held::chop(u),
+            Kind::Stab => Held::thrust(u),
+        }
     }
 
     /// Whether the blade's cutting just now (on its way across, not yet
@@ -137,6 +235,28 @@ pub fn blade(side: f32, u: f32, arc: f32) -> Vec3 {
     Quat::from_rotation_z(side * SLANT) * (Quat::from_rotation_y(across) * Vec3::NEG_Z)
 }
 
+/// Which way the blade's held at rest in first person: up and back over
+/// the shoulder, half way to lying flat, a little out to the side, poised
+/// to swing.
+pub const POISED: Vec3 = Vec3::new(0.2795, 0.6888, 0.6689);
+
+/// How far through its arc the blade's seen to be, the hand `u` of the way
+/// through the cut: behind the hand at first, then whipped on past it.
+fn whipped(u: f32) -> f32 {
+    (u - 0.09 * (std::f32::consts::TAU * u).sin()).clamp(0.0, 1.0)
+}
+
+/// How far through the cut the hand is, the blade seen `v` of the way
+/// through its arc ([`whipped`], backwards).
+fn unwhipped(v: f32) -> f32 {
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let middle = (low + high) * 0.5;
+        if whipped(middle) < v { low = middle } else { high = middle }
+    }
+    (low + high) * 0.5
+}
+
 /// How a sword (or a hammer) is held, in the view's frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Held {
@@ -148,13 +268,15 @@ pub struct Held {
     /// Where the body's hand is (seen in third person), from the middle of
     /// its shoulders (m).
     pub hand: Vec3,
+    /// How much it's at rest (1; 0 in a swing): in first person it's held
+    /// poised then ([`POISED`]), not as the body's seen to hold it.
+    pub poise: f32,
 }
 
 impl Held {
-    /// At rest, poised to swing: the blade up and back over the shoulder,
-    /// half way to lying flat, a little out to the side; the fist up in
-    /// front of the chest.
-    pub const REST: Held = Held { blade: Vec3::new(0.2795, 0.6888, 0.6689), fist: Vec3::new(0.01, 0.0, -0.05), hand: Vec3::new(0.2, -0.2, -0.3) };
+    /// At rest: the blade up, ahead, leaning in a little, the hand down by
+    /// the side.
+    pub const REST: Held = Held { blade: Vec3::new(-0.21974, 0.71914, -0.65921), fist: Vec3::new(0.01, 0.0, -0.05), hand: Vec3::new(0.2, -0.38, -0.25), poise: 1.0 };
 
     /// `u` of the way through the cut of a swing from `side`. The fist goes
     /// across with the blade, from high on that side to low on the other,
@@ -162,17 +284,35 @@ impl Held {
     /// first, then whipped on past it.
     pub fn cut(side: f32, u: f32, arc: f32) -> Held {
         let across = side * arc * (2.0 * u - 1.0);
-        let whip = (u - 0.09 * (std::f32::consts::TAU * u).sin()).clamp(0.0, 1.0);
+        let whip = whipped(u);
         let fist = Vec3::new(-0.065 - 0.15 * across.sin(), 0.045 * (1.0 - 2.0 * u) - 0.015, -0.025 - 0.06 * across.cos());
         // (The hand no further round than the arm reaches across the body.)
         let hand = Quat::from_rotation_y((0.95 * across).clamp(-1.3, 1.3)) * Vec3::new(0.0, -0.08 - 0.2 * u, -0.42);
-        Held { blade: blade(side, whip, arc), fist, hand }
+        Held { blade: blade(side, whip, arc), fist, hand, poise: 0.0 }
+    }
+
+    /// `u` of the way through a swing down from overhead: the fist from up
+    /// by the head down in front, the blade over and down with it.
+    pub fn chop(u: f32) -> Held {
+        let whip = whipped(u);
+        let out = (std::f32::consts::PI * u).sin();
+        let fist = Vec3::new(-0.045, 0.07 - 0.15 * u, -0.03 - 0.07 * out);
+        let hand = Vec3::new(0.1, 0.18 - 0.5 * u, -0.28 - 0.14 * out);
+        Held { blade: blade_of(Kind::Over, 1.0, whip, 0.0).0, fist, hand, poise: 0.0 }
+    }
+
+    /// `u` of the way through a stab: the fist from drawn back by the side
+    /// out ahead, the blade straight at the crosshair.
+    pub fn thrust(u: f32) -> Held {
+        let fist = Vec3::new(-0.05, -0.01, 0.05 - 0.2 * u);
+        let hand = Vec3::new(0.12 - 0.08 * u, -0.14, -0.12 - 0.42 * u);
+        Held { blade: Vec3::NEG_Z, fist, hand, poise: 0.0 }
     }
 
     /// From this to `to`, `x` of the way.
     fn towards(self, to: Held, x: f32) -> Held {
         let blade = self.blade.normalize_or(Vec3::NEG_Z).slerp(to.blade.normalize_or(Vec3::NEG_Z), x);
-        Held { blade, fist: self.fist.lerp(to.fist, x), hand: self.hand.lerp(to.hand, x) }
+        Held { blade, fist: self.fist.lerp(to.fist, x), hand: self.hand.lerp(to.hand, x), poise: self.poise + (to.poise - self.poise) * x }
     }
 }
 
@@ -192,14 +332,15 @@ pub fn held(swing: &Swing) -> Held {
     }
     if let Some((u, at)) = swing.halt {
         let x = (t - at) / (over - at);
-        return Held::cut(swing.side, u - 0.16 * ease(x * 5.0), swing.arc).towards(Held::REST, ease(x));
+        // (The blade where it was stopped, not whipped on past it.)
+        return swing.pose(unwhipped((u - 0.16 * ease(x * 5.0)).max(0.0))).towards(Held::REST, ease(x));
     }
     if t < pace.cut.0 {
-        swing.from.towards(Held::cut(swing.side, 0.0, swing.arc), ease(t / pace.cut.0))
+        swing.from.towards(swing.pose(swing.start), ease(t / pace.cut.0))
     } else if t <= pace.cut.1 {
-        Held::cut(swing.side, pace.progress(t), swing.arc)
+        swing.pose(swing.progress())
     } else {
-        Held::cut(swing.side, 1.0, swing.arc).towards(Held::REST, ease((t - pace.cut.1) / (over - pace.cut.1)))
+        swing.pose(1.0).towards(Held::REST, ease((t - pace.cut.1) / (over - pace.cut.1)))
     }
 }
 
@@ -264,8 +405,12 @@ pub fn wield(
         combat.since_shot = 0.0;
         player.aim_hold = AIM_HOLD;
         s.from = self::held(s);
-        (s.t, s.side, s.pace, s.done, s.stopped, s.bite, s.halt) = (0.0, -s.side, pace, 0.0, false, 0.0, None);
-        s.arc = settings.sword_arc.to_radians();
+        // Whichever swing has room to land on the crosshair.
+        let arc = settings.sword_arc.to_radians();
+        let view = (player.sight().0, player.look_rotation());
+        let (kind, side, start) = choose(&mut world, &cubes, view, s.side, arc, settings.sword_reach);
+        (s.kind, s.side, s.start, s.arc) = (kind, side, start, arc);
+        (s.t, s.pace, s.done, s.stopped, s.bite, s.halt) = (0.0, pace, start, false, 0.0, None);
         s.struck.clear();
         s.knocked.clear();
         // (The hammer's heavier: lower, a whoosh.)
@@ -275,6 +420,7 @@ pub fn wield(
     if !s.swinging() || s.stopped || s.done >= 1.0 {
         return;
     }
+    let s = &mut *s;
     // Sweep the blade from where it was to where it is, a few degrees at
     // a time, so nothing slips between frames.
     let u = s.progress();
@@ -292,9 +438,11 @@ pub fn wield(
     let steps = ((u - s.done) / 0.04).ceil().max(1.0) as usize;
     'sweep: for k in 1..=steps {
         let at = s.done + (u - s.done) * k as f32 / steps as f32;
-        let dir = look * blade(s.side, at, s.arc);
-        // Which way the blade's moving there: across, towards the other side.
-        let sweep = (look * blade(s.side, (at + 0.02).min(1.0), s.arc) - look * blade(s.side, (at - 0.02).max(0.0), s.arc)).normalize_or(dir);
+        let pointed = |u: f32| blade_of(s.kind, s.side, u, s.arc);
+        let (dir, reach) = (look * pointed(at).0, reach * pointed(at).1);
+        // Which way the blade's moving there: across, towards the other side
+        // (a stab: on ahead).
+        let sweep = (look * pointed((at + 0.02).min(1.0)).0 - look * pointed((at - 0.02).max(0.0)).0).normalize_or(dir);
         // (Thrown up a little too, the harder the more, to clear the ground
         // rather than plough along it.)
         let (flat, lift) = (player.frame.flat(dir).normalize_or_zero(), player.up() * (0.15 * (force.min(60.0) - 1.0) / 59.0));
@@ -512,15 +660,29 @@ mod tests {
         w
     }
 
+    /// A wall across x = `x`, facing the middle; one across z = `z`; a
+    /// ceiling at y = `y`: for [`arena`].
+    fn wall_x(x: f32) -> Vec<[Vec3; 3]> {
+        let p = Vec3::new;
+        crate::combat::quad(p(x, -5.0, -9.0), p(x, -5.0, 9.0), p(x, 9.0, 9.0), p(x, 9.0, -9.0)).to_vec()
+    }
+    fn wall_z(z: f32) -> Vec<[Vec3; 3]> {
+        let p = Vec3::new;
+        crate::combat::quad(p(-9.0, -5.0, z), p(9.0, -5.0, z), p(9.0, 9.0, z), p(-9.0, 9.0, z)).to_vec()
+    }
+    fn ceiling(y: f32) -> Vec<[Vec3; 3]> {
+        let p = Vec3::new;
+        crate::combat::quad(p(-9.0, y, -9.0), p(9.0, y, -9.0), p(9.0, y, 9.0), p(-9.0, y, 9.0)).to_vec()
+    }
+
     #[test]
     fn a_wall_stops_the_blade_which_springs_back_from_it() {
-        use crate::combat::quad;
         use bevy::ecs::system::RunSystemOnce;
-        // A wall a metre ahead: the blade meets it on the way across, and
-        // from then on it's never seen further across than that, but back
-        // towards the side it came from, and to rest.
-        let p = Vec3::new;
-        let mut w = arena(Weapon::Sword, quad(p(-9.0, -5.0, -1.0), p(9.0, -5.0, -1.0), p(9.0, 9.0, -1.0), p(-9.0, 9.0, -1.0)).to_vec());
+        // A wall close by on the left: the blade comes from the right (where
+        // there's room), goes through the crosshair and meets the wall
+        // beyond; from then on it's never seen further across than that,
+        // but back towards the side it came from, and to rest.
+        let mut w = arena(Weapon::Sword, wall_x(-0.8));
         let (mut met, mut after) = (None, Vec::new());
         for _ in 0..60 {
             w.run_system_once(wield).unwrap();
@@ -533,8 +695,9 @@ mod tests {
             w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
         }
         let (u, side) = met.expect("met the wall");
-        assert!(u > 0.0 && u < 0.5, "met it {u} of the way across");
-        let there = blade(side, u, w.resource::<Swing>().arc);
+        let s = w.resource::<Swing>();
+        assert!(side == 1.0 && (s.kind, s.start) == (Kind::Across, 0.0) && u > 0.5 && u < 0.8, "from {side}, met it {u} of the way across");
+        let there = blade(side, u, s.arc);
         assert!(after[0].blade.angle_between(there) < 0.25, "{} just after meeting it at {there}", after[0].blade);
         // (How far out to the side it came from: no less than where it
         // stopped, for the next few frames, and more.)
@@ -542,6 +705,90 @@ mod tests {
         assert!(out.iter().all(|x| *x > there.x * side - 0.02), "it went on through: {out:?} from {}", there.x * side);
         assert!(out.iter().any(|x| *x > there.x * side + 0.05), "it never sprang back: {out:?} from {}", there.x * side);
         assert!(after.last().unwrap().blade.distance(Held::REST.blade) < 1e-4 && !w.resource::<Swing>().out());
+    }
+
+    /// The swing begun in a world of `tris` (the eye at 0, 1.6, 0 looking
+    /// as `look` does, the last swing from `last`), and what the blade
+    /// first met on its way to the crosshair, if anything.
+    fn begun(tris: Vec<[Vec3; 3]>, look: Quat, last: f32) -> ((Kind, f32, f32), Option<f32>) {
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let (cubes, eye, arc, reach) = (Props::default(), Vec3::new(0.0, 1.6, 0.0), 1.25, PlayerSettings::default().sword_reach);
+        let (kind, side, start) = choose(&mut world, &cubes, (eye, look), last, arc, reach);
+        // Followed finely from where it starts to just short of the
+        // crosshair: nothing stops it.
+        let mut met = None;
+        let mut u = start;
+        while u < 0.495 && met.is_none() {
+            let (dir, share) = blade_of(kind, side, u, arc);
+            met = stopped(&mut world, &cubes, eye, look * dir, reach * share).then_some(u);
+            u += 0.004;
+        }
+        ((kind, side, start), met)
+    }
+
+    #[test]
+    fn the_swing_begun_is_one_with_room_to_land_on_the_crosshair() {
+        let level = Quat::IDENTITY;
+        let floor = || ceiling(0.0);
+        let all = |parts: &[Vec<[Vec3; 3]>]| parts.concat();
+        // In the open: across from the other side than last time, all of it.
+        for last in [1.0, -1.0] {
+            assert_eq!(begun(floor(), level, last), ((Kind::Across, -last, 0.0), None));
+        }
+        // A wall close by on the right: from the left, whichever the last
+        // was from. (And on the left: from the right.)
+        for last in [1.0, -1.0] {
+            assert_eq!(begun(all(&[floor(), wall_x(0.8)]), level, last), ((Kind::Across, -1.0, 0.0), None));
+            assert_eq!(begun(all(&[floor(), wall_x(-0.8)]), level, last), ((Kind::Across, 1.0, 0.0), None));
+        }
+        // One on each side (a corridor): begun further along, past where
+        // the wall would have stopped it; from the other side than last.
+        let ((kind, side, start), met) = begun(all(&[floor(), wall_x(0.8), wall_x(-0.8)]), level, 1.0);
+        assert!(kind == Kind::Across && side == -1.0 && start > 0.2 && start <= LATEST + 1e-4 && met.is_none(), "{kind:?} from {side} at {start}, met {met:?}");
+        // Too narrow for that: down from overhead, all of it under a high
+        // ceiling, begun lower under a low one.
+        let narrow = || all(&[floor(), wall_x(0.45), wall_x(-0.45)]);
+        assert_eq!(begun(narrow(), level, 1.0), ((Kind::Over, -1.0, 0.0), None));
+        let ((kind, _, start), met) = begun(all(&[narrow(), ceiling(2.6)]), level, 1.0);
+        assert!(kind == Kind::Over && start > 0.1 && start <= LATEST + 1e-4 && met.is_none(), "{kind:?} at {start}, met {met:?}");
+        // No room overhead either, or a wall right ahead within reach (which
+        // any swing would meet before the crosshair): a stab.
+        assert_eq!(begun(all(&[narrow(), ceiling(1.9)]), level, 1.0).0, (Kind::Stab, -1.0, 0.0));
+        assert_eq!(begun(all(&[floor(), wall_z(-1.5)]), level, 1.0).0, (Kind::Stab, -1.0, 0.0));
+        // Looking down at the ground in reach: a stab at it; a little
+        // further off, out of reach, a swing as ever.
+        assert_eq!(begun(floor(), Quat::from_rotation_x(-1.0), 1.0).0.0, Kind::Stab);
+        assert_eq!(begun(floor(), Quat::from_rotation_x(-0.3), 1.0), ((Kind::Across, -1.0, 0.0), None));
+    }
+
+    #[test]
+    fn a_stab_and_a_swing_from_overhead_hit_who_is_at_the_crosshair() {
+        use crate::enemies::{Brain, Species};
+        use bevy::ecs::system::RunSystemOnce;
+        // A walker just ahead with a wall right behind it (a stab), or in a
+        // passage too narrow to swing across (from overhead): cut all the
+        // same, once.
+        for (tris, wanted) in [(wall_z(-2.0), Kind::Stab), ([wall_x(0.45), wall_x(-0.45)].concat(), Kind::Over)] {
+            let mut w = arena(Weapon::Sword, tris);
+            let mut rng = crate::maze::Rng::new(3);
+            let mut brain = Brain::new(Species::Walker, Vec3::new(0.0, 1.0, -1.3), 1.0, &mut rng);
+            brain.health = 10_000.0;
+            let walker = w.spawn(Creature::bare(brain)).id();
+            let mut frames = 0;
+            loop {
+                w.run_system_once(wield).unwrap();
+                w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+                assert_eq!(w.resource::<Swing>().kind, wanted);
+                if !w.resource::<Swing>().swinging() {
+                    break;
+                }
+                frames += 1;
+                assert!(frames < 200, "the swing never ends");
+            }
+            let lost = 10_000.0 - w.get::<Creature>(walker).unwrap().brain.health;
+            let s = PlayerSettings::default();
+            assert!(lost == s.sword_damage || lost == s.sword_damage * s.headshot, "{wanted:?}: it lost {lost}");
+        }
     }
 
     #[test]
