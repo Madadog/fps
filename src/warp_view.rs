@@ -28,12 +28,14 @@
 //!
 //! Who sees what, by render layers: the world (0) all; the pictures and
 //! what hangs in front of the main eye ([`FIRST_LAYER`]) the main camera
-//! alone; the flat look under a live picture ([`AWAY_LAYER`]) every camera
-//! but the main one; the player's body ([`BODY_LAYER`]) the others, and the
-//! main camera when it's to be seen from it; the sky round the main eye
-//! ([`SKY_LAYER`]) the main camera and the harness's onlookers, each camera
-//! looking through a warp having the sky round its own eye (its own layer),
-//! so the sun and the stars are where they are outside. See [`layers`].
+//! alone; an end's flat look every camera that shows no picture on it
+//! ([`flat_layers`]: under a picture, it would be one more thing for the
+//! depth buffer to tell from the picture, a few millimetres apart); the
+//! player's body ([`BODY_LAYER`]) the others, and the main camera when it's
+//! to be seen from it; the sky round the main eye ([`SKY_LAYER`]) the main
+//! camera and the harness's onlookers, each camera looking through a warp
+//! having the sky round its own eye (its own layer), so the sun and the
+//! stars are where they are outside. See [`layers`].
 //!
 //! Pictures go on through the ends seen in them, [`ViewSettings::depth`]
 //! warps deep at most: an end seen in a picture gets a camera of its own
@@ -51,10 +53,22 @@
 //! worth seen from that picture's camera, for the share of it that's seen
 //! through the openings before it, and never more than the view it's seen
 //! in; the [`ViewSettings::views`] worth most are drawn, so a doorway far
-//! down a corridor loses to another end filling half the screen. In the
-//! deepest pictures, and where a view's not worth drawing, ends show their
-//! flat look (dimmed by the fog with how far off they are along the way
-//! there, as everything in a picture is).
+//! down a corridor loses to another end filling half the screen. A picture
+//! seen in another is drawn as deep as its end is for the camera seeing it,
+//! with that camera's own projection, whose depths, its near plane slanted
+//! along the far end's, don't go as one over the distance.
+//!
+//! In the deepest pictures, and where a view's not worth drawing, an end
+//! shows a picture kept from the frame before ([`kept`], while
+//! [`ViewSettings::endless`]): what a camera looking out of its twin drew
+//! then, the twin's opening in it laid onto the end; so a corridor of
+//! doorways goes on without end, each doorway past the deepest live one a
+//! frame older than the one before. Each camera draws into one of two
+//! pictures in turn, so what it drew the frame before is never drawn into
+//! while it's shown. With no such picture to keep (the first frames, an end
+//! just come into sight), or with none kept, the end shows its flat look
+//! (dimmed by the fog with how far off it is along the way there, as
+//! everything in a picture is).
 //!
 //! What's left as the main view has it: the light carried with the eye
 //! (it's where the eye is), the pool of lamps' lights round it
@@ -83,7 +97,7 @@ use bevy::transform::TransformSystems;
 use crate::MainCamera;
 use crate::collision::CollisionWorld;
 use crate::models::{Avatar, BODY_LAYER, FIRST_LAYER, Onlookers};
-use crate::procedural::warp::{Gate, Map};
+use crate::procedural::warp::{Gate, Map, Warps};
 use crate::warps::{Surface, Warp, entity_of};
 
 /// The flat look under a live picture: seen by every camera but the main
@@ -92,6 +106,10 @@ pub const AWAY_LAYER: usize = 4;
 /// The sky round the main eye: seen by the main camera and the harness's
 /// onlookers, not by those looking through warps (theirs is their own).
 pub const SKY_LAYER: usize = 5;
+/// The flat look of an end some camera looking through a warp shows a
+/// picture on: seen by the harness's onlookers, and by the other cameras
+/// only as it's put on their own layers too ([`flat_layers`]).
+pub const FLAT_LAYER: usize = 6;
 /// The sky round the eye of the camera looking through a warp in slot `k`
 /// is on this layer plus `k`.
 const PEEK_LAYER: usize = 16;
@@ -136,11 +154,17 @@ pub struct ViewSettings {
     /// show what's beyond them, and the ends seen in those pictures their
     /// flat look; 2, those show what's beyond them too; and so on.
     pub depth: usize,
+    /// Where the live pictures run out (too many, or too deep), whether an
+    /// end shows a picture made from what was drawn the frame before
+    /// ([`kept`]) rather than its flat look: so two ends facing each other
+    /// are a corridor without end, each doorway down it a frame later than
+    /// the one before.
+    pub endless: bool,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        ViewSettings { views: 6, detail: 0.5, depth: 4 }
+        ViewSettings { views: 6, detail: 0.5, depth: 2, endless: true }
     }
 }
 
@@ -151,14 +175,17 @@ impl ViewSettings {
     /// As it says, within the limits.
     pub fn limited(self) -> ViewSettings {
         let detail = if self.detail.is_finite() { self.detail.clamp(Self::DETAIL.0, Self::DETAIL.1) } else { 0.5 };
-        ViewSettings { views: self.views.min(MOST), detail, depth: self.depth.clamp(1, DEEPEST) }
+        ViewSettings { views: self.views.min(MOST), detail, depth: self.depth.clamp(1, DEEPEST), endless: self.endless }
     }
 }
 
 /// What an end's picture is drawn with (`assets/shaders/warp_view.wesl`):
-/// `picture` taken where each point is on the screen; `how` is how much the
-/// quad's blown up about the eye ([`blown`]) and how much nearer than the end
-/// it's drawn (m).
+/// `picture` taken where each point is on the screen, or, for one kept from
+/// the frame before (`how.z` 1), where `earlier` puts it; `how` is how much
+/// the quad's blown up about the eye ([`blown`]) and how much nearer than
+/// the end it's drawn (m). `earlier` takes a point on the end to where the
+/// matching point on its twin was on the screen of the camera that drew
+/// `picture` (see [`kept`]).
 #[derive(Asset, AsBindGroup, TypePath, Clone, Debug)]
 pub struct PictureLook {
     #[uniform(0)]
@@ -166,6 +193,15 @@ pub struct PictureLook {
     #[texture(1)]
     #[sampler(2)]
     pub picture: Handle<Image>,
+    #[uniform(3)]
+    pub earlier: Mat4,
+}
+
+impl PictureLook {
+    /// Showing `picture` as it's drawn this frame.
+    fn live(picture: Handle<Image>, scale: f32, pull: f32) -> PictureLook {
+        PictureLook { how: Vec4::new(scale, pull, 0.0, 0.0), picture, earlier: Mat4::IDENTITY }
+    }
 }
 
 impl Material for PictureLook {
@@ -231,12 +267,25 @@ pub struct Slots {
     /// sight to have it ready), and for how many frames it's been drawn.
     idle: Option<Handle<PictureLook>>,
     warm: u32,
+    /// What the cameras drew the frame before, for the pictures kept from
+    /// it ([`kept`]); and those pictures' quads, each with its own look,
+    /// shown by [`show`] in the order [`Plan::kept`] has them.
+    drawn: Vec<Drawn>,
+    keeping: Vec<(Entity, Handle<PictureLook>)>,
 }
 
 struct Slot {
     camera: Entity,
+    /// The picture it draws into this frame and the look that shows it;
+    /// while pictures are kept from the frame before, another of each,
+    /// for the picture it drew then (it draws into each in turn, so that
+    /// one's never drawn into while it's being shown).
     image: Handle<Image>,
     look: Handle<PictureLook>,
+    spare: Option<(Handle<Image>, Handle<PictureLook>)>,
+    /// For how many frames its pictures have been there (one just made
+    /// has nothing in it worth keeping).
+    age: u32,
     size: UVec2,
     /// The view it's drawing: the ends it looks through (last frame, then
     /// this one).
@@ -257,11 +306,28 @@ struct Slot {
     shown: Option<Entity>,
 }
 
-/// What's to be shown this frame: each view with a live picture, and where
-/// the main eye is.
+impl Slot {
+    /// Draws into the other picture this frame, shown by the other look:
+    /// the one it drew into the frame before is kept as it is.
+    fn turn(&mut self) {
+        if let Some((image, look)) = &mut self.spare {
+            std::mem::swap(&mut self.image, image);
+            std::mem::swap(&mut self.look, look);
+        }
+    }
+
+    /// Its pictures and their looks, as they're to be taken away.
+    fn pictures(&self) -> impl Iterator<Item = (&Handle<Image>, &Handle<PictureLook>)> {
+        std::iter::once((&self.image, &self.look)).chain(self.spare.as_ref().map(|(i, l)| (i, l)))
+    }
+}
+
+/// What's to be shown this frame: each view with a live picture, the
+/// pictures kept from the frame before, and where the main eye is.
 #[derive(Resource, Default)]
 pub struct Plan {
     live: Vec<Live>,
+    kept: Vec<Kept>,
     eye: Vec3,
     size: UVec2,
 }
@@ -279,6 +345,44 @@ impl Plan {
         }
         n
     }
+
+    /// How many pictures kept from the frame before there are at each
+    /// depth (where they'd be live, were there views enough).
+    pub fn kept(&self) -> Vec<usize> {
+        let mut n = Vec::new();
+        for kept in &self.kept {
+            if n.len() < kept.depth {
+                n.resize(kept.depth, 0);
+            }
+            n[kept.depth - 1] += 1;
+        }
+        n
+    }
+}
+
+/// What a camera looking through warps drew: the view (its ends), into
+/// which picture, from where, and with what projection (the main
+/// camera's then: where a point was on its screen).
+#[derive(Clone, Debug)]
+struct Drawn {
+    chain: Chain,
+    image: Handle<Image>,
+    at: Transform,
+    lens: Mat4,
+}
+
+/// A picture kept from the frame before, on an end with no live view: the
+/// end, whose picture it's seen in (the slot's; none: the main camera's),
+/// how much nearer than the end it's drawn, the picture, where on it each
+/// point is ([`PictureLook::earlier`]), and how many warps deep it is.
+#[derive(Clone, Debug)]
+struct Kept {
+    end: Entity,
+    viewer: Option<usize>,
+    pull: f32,
+    image: Handle<Image>,
+    earlier: Mat4,
+    depth: usize,
 }
 
 /// A view with a live picture: its camera's slot, where that camera is and
@@ -300,17 +404,19 @@ struct Live {
 }
 
 /// The ends a view looks through, one after another from the main eye's:
-/// which view it is, from one frame to the next.
+/// which view it is, from one frame to the next. (One more than the deepest
+/// live view: a picture kept from the frame before may be on an end seen in
+/// the deepest.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Chain {
-    ends: [Entity; DEEPEST],
+    ends: [Entity; DEEPEST + 1],
     len: usize,
 }
 
 impl Chain {
     /// Looking through `end` alone.
     fn of(end: Entity) -> Chain {
-        let mut ends = [Entity::PLACEHOLDER; DEEPEST];
+        let mut ends = [Entity::PLACEHOLDER; DEEPEST + 1];
         ends[0] = end;
         Chain { ends, len: 1 }
     }
@@ -318,7 +424,7 @@ impl Chain {
     /// Looking on through `end` (as deep as it may go).
     fn then(&self, end: Entity) -> Chain {
         let mut c = *self;
-        if c.len < DEEPEST {
+        if c.len < DEEPEST + 1 {
             c.ends[c.len] = end;
             c.len += 1;
         }
@@ -471,8 +577,10 @@ fn lens(p: &PerspectiveProjection) -> Vec2 {
 /// the order of the warps' ends (so one warp deep, it's as it was before
 /// pictures went deeper); one seen in a picture is worth what it would be
 /// in sight of that picture's camera, for the share of it on the screen
-/// that's seen through the openings before it ([`further`]).
-fn choose(world: &mut CollisionWorld, tf: &Transform, p: &PerspectiveProjection, frustum: &Frustum, views: usize, depth: usize) -> Vec<View> {
+/// that's seen through the openings before it ([`further`]). And, if the
+/// views `left` are wanted, those not chosen: the ends seen (in sight or in
+/// the pictures of those chosen, the deepest too) with no view drawn.
+fn choose(world: &mut CollisionWorld, tf: &Transform, p: &PerspectiveProjection, frustum: &Frustum, views: usize, depth: usize, left: bool) -> (Vec<View>, Vec<View>) {
     let eye = tf.translation;
     let (lens, near) = (lens(p), least(p));
     // (The frustum's near plane is as far behind the eye as the near plane's
@@ -502,7 +610,7 @@ fn choose(world: &mut CollisionWorld, tf: &Transform, p: &PerspectiveProjection,
         let local = g.local(eye);
         let clip = clip_plane(&far, &exit, local.z > 0.0);
         // (Where it's seen on the screen, wanted only to see further.)
-        let shown = if depth > 1 { within(&outline(&g, tf, lens, None), &SCREEN) } else { Vec::new() };
+        let shown = if depth > 1 || left { within(&outline(&g, tf, lens, None), &SCREEN) } else { Vec::new() };
         open.push(View { chain: Chain::of(end), gate: i, from: None, far, clip, scale: blown(local.z, near), pull: PULL, eye: local, worth, seen: shown });
     }
     // The worth most, one by one (the first of those worth the same), and
@@ -516,7 +624,15 @@ fn choose(world: &mut CollisionWorld, tf: &Transform, p: &PerspectiveProjection,
             open.extend(further(world, &chosen[k], k, lens));
         }
     }
-    chosen
+    if !left {
+        return (chosen, Vec::new());
+    }
+    for (k, view) in chosen.iter().enumerate() {
+        if view.chain.len >= depth {
+            open.extend(further(world, view, k, lens));
+        }
+    }
+    (chosen, open)
 }
 
 /// The views through the ends seen in the picture of `view` (the `k`th
@@ -671,6 +787,77 @@ fn assign<T: PartialEq + Copy>(wanted: &[T], had: &[Option<T>]) -> Vec<Option<T>
     slots
 }
 
+/// The pictures kept from the frame before for views not drawn (`left`, as
+/// [`choose`] leaves them; those worth most first, [`MOST`] at most). Each
+/// is on the end F it looks through last, seen by the camera of the view
+/// it's seen in (`chosen`, in the slots `given` has them in; none: the main
+/// camera), and shows what one of the cameras that drew the frame before
+/// (`drawn`) saw through F's twin F': one looking out of it as the view
+/// would, from the same face, the nearest to where the view's camera would
+/// be (the view itself, drawn then, but for how far it's moved since). With
+/// none, there's no picture (the end shows its flat look).
+///
+/// What the view would see beyond a point p on F is what's beyond the
+/// matching point on F' (p taken through the warp); and that's taken to be
+/// what the camera that drew saw there, as it was then (it's moved since:
+/// [`PictureLook::earlier`]). Just so for what's at F''s opening, near
+/// enough for what's beyond it, the nearer that camera's eye is to the
+/// view's the nearer. Two ends facing each other: the deepest view's own
+/// picture, its far end's opening in it shrunk onto the near end, so each
+/// frame the corridor goes a doorway further, each deeper doorway a frame
+/// older; what's in the corridor is seen down it as if it were all at the
+/// far end's opening, which it is only for the doorways (they're where
+/// they should be), less so the further from it.
+fn kept(warps: &Warps, chosen: &[View], given: &[Option<Chain>], mut left: Vec<View>, drawn: &[Drawn]) -> Vec<Kept> {
+    if drawn.is_empty() {
+        return Vec::new();
+    }
+    left.sort_by(|a, b| b.worth.total_cmp(&a.worth));
+    let mut kept = Vec::new();
+    for view in left {
+        if kept.len() >= MOST {
+            break;
+        }
+        let viewer = match view.from {
+            None => None,
+            Some(f) => match given.iter().position(|g| *g == Some(chosen[f].chain)) {
+                Some(k) => Some(k),
+                None => continue,
+            },
+        };
+        let (end, Some(twin)) = (view.chain.last(), warps.gate(warps.gates()[view.gate as usize].twin).copied()) else { continue };
+        let side = twin.front(view.far.translation) > 0.0;
+        let nearest = (drawn.iter())
+            .filter(|d| d.chain.last() == end && (twin.front(d.at.translation) > 0.0) == side)
+            .min_by(|a, b| a.at.translation.distance_squared(view.far.translation).total_cmp(&b.at.translation.distance_squared(view.far.translation)));
+        let Some(then) = nearest else { continue };
+        let map = warps.map(view.gate);
+        let earlier = then.lens * Mat4::from(then.at.compute_affine().inverse() * Affine3A::from_rotation_translation(map.turn, map.shift));
+        kept.push(Kept { end, viewer, pull: view.pull, image: then.image.clone(), earlier, depth: view.chain.len });
+    }
+    kept
+}
+
+/// The layers an end's flat look is on: `main` whether the main camera
+/// shows a picture on it, `by` the slots of the cameras looking through
+/// warps that do, of `slots`. Seen by every camera that shows none, and the
+/// harness's onlookers (none: on the world's layer, as with no pictures).
+/// (Under a picture, it would be another thing for the depth buffer to tell
+/// apart from the picture, a few millimetres apart; for a camera looking
+/// through a warp, whose near plane is slanted along the far end's, the
+/// depth buffer's steps out there may be many times coarser than that, the
+/// more so the nearer the main eye is to the end it looks through.)
+fn flat_layers(main: bool, by: &[usize], slots: usize) -> Option<RenderLayers> {
+    match (main, by.is_empty()) {
+        (false, true) => None,
+        (true, true) => Some(RenderLayers::layer(AWAY_LAYER)),
+        _ => {
+            let seen = (0..slots).filter(|k| !by.contains(k)).map(|k| PEEK_LAYER + k);
+            Some(RenderLayers::from_layers(&std::iter::once(FLAT_LAYER).chain((!main).then_some(FIRST_LAYER)).chain(seen).collect::<Vec<_>>()))
+        }
+    }
+}
+
 /// A picture `size` big to draw a far view into.
 fn canvas(images: &mut Assets<Image>, size: UVec2) -> Handle<Image> {
     let mut image = Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None);
@@ -758,8 +945,11 @@ pub(crate) fn layers(
 /// pictures, as deep as the settings let, those that come to the most of
 /// the screen first, as many as the settings let ([`choose`]); each given a
 /// camera (the one it had, if it had one), made if there aren't enough, the
-/// pictures as big as the settings say for the main view's size. With no
-/// warps, nothing (and no cameras wanted).
+/// pictures as big as the settings say for the main view's size. Where the
+/// views run out, if the settings say so, pictures kept from the frame
+/// before ([`kept`]): each camera drawing then draws into its other picture
+/// now, and what it drew is kept for the frame after. With no warps,
+/// nothing (and no cameras wanted).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn plan(
     mut commands: Commands,
@@ -773,6 +963,8 @@ fn plan(
 ) {
     let settings = settings.limited();
     plan.live.clear();
+    plan.kept.clear();
+    let mut drawn = std::mem::take(&mut slots.drawn);
     let wanted = !world.warps.is_empty() && settings.views > 0;
     if onlookers.warps != wanted {
         onlookers.warps = wanted;
@@ -781,16 +973,27 @@ fn plan(
     while slots.slots.len() > settings.views {
         let Some(slot) = slots.slots.pop() else { break };
         commands.entity(slot.camera).despawn();
-        for copy in slot.sky.into_iter().map(|c| c.0).chain(slot.hung.into_values()).chain(slot.shown) {
+        for copy in slot.sky.iter().map(|c| c.0).chain(slot.hung.values().copied()).chain(slot.shown) {
             commands.entity(copy).try_despawn();
         }
-        images.remove(&slot.image);
-        looks.remove(&slot.look);
+        for (image, look) in slot.pictures() {
+            images.remove(image);
+            looks.remove(look);
+        }
     }
+    drawn.retain(|d| images.contains(&d.image));
     // (Which view each drew last frame; none, unless it's seen.)
     let had: Vec<Option<Chain>> = slots.slots.iter().map(|s| s.end).collect();
     for slot in &mut slots.slots {
         slot.end = None;
+    }
+    // (Nothing kept, or nothing to keep it for: the kept pictures' quads
+    // taken away.)
+    if !wanted || !settings.endless {
+        for (quad, look) in std::mem::take(&mut slots.keeping) {
+            commands.entity(quad).try_despawn();
+            looks.remove(&look);
+        }
     }
     if !wanted {
         return;
@@ -800,7 +1003,7 @@ fn plan(
     // main eye, before any's shown.
     if slots.idle.is_none() {
         let blank = canvas(&mut images, UVec2::splat(1));
-        let idle = looks.add(PictureLook { how: Vec4::new(1.0, 0.0, 0.0, 0.0), picture: blank });
+        let idle = looks.add(PictureLook::live(blank, 1.0, 0.0));
         let quad = meshes.add(Rectangle::from_size(Vec2::ONE));
         let out_of_sight = Transform::from_xyz(0.0, 0.0, -1.0).with_scale(Vec3::splat(1e-6));
         commands.spawn((Warm, Mesh3d(quad), MeshMaterial3d(idle.clone()), out_of_sight, RenderLayers::layer(FIRST_LAYER), NotShadowCaster, ChildOf(camera)));
@@ -813,7 +1016,7 @@ fn plan(
     }
     let eye = tf.translation;
     let frustum = p.compute_frustum(&GlobalTransform::from(*tf));
-    let views = choose(&mut world, tf, p, &frustum, settings.views, settings.depth);
+    let (views, left) = choose(&mut world, tf, p, &frustum, settings.views, settings.depth, settings.endless);
     let given = assign(&views.iter().map(|v| v.chain).collect::<Vec<_>>(), &had);
     let shape = picture_size(size, settings.detail);
     // Cameras made as more are wanted, each with a picture to draw into, the
@@ -821,7 +1024,7 @@ fn plan(
     while slots.slots.len() < given.len() {
         let k = slots.slots.len();
         let image = canvas(&mut images, shape);
-        let look = looks.add(PictureLook { how: Vec4::new(1.0, PULL, 0.0, 0.0), picture: image.clone() });
+        let look = looks.add(PictureLook::live(image.clone(), 1.0, PULL));
         let own = RenderLayers::layer(PEEK_LAYER + k);
         let camera = commands
             .spawn((
@@ -840,28 +1043,61 @@ fn plan(
             .filter(|(_, b, ..)| **b != crate::sky::Body::Clouds)
             .map(|(of, _, mesh, material)| (commands.spawn((SkyCopy, mesh.clone(), material.clone(), Transform::default(), Visibility::Hidden, own.clone(), NotShadowCaster)).id(), of))
             .collect();
-        slots.slots.push(Slot { camera, image, look, size: shape, end: None, sky: copies, hung: HashMap::new(), reaching: false, scale: 1.0, pull: PULL, shown: None });
+        let slot = Slot { camera, image, look, spare: None, age: 0, size: shape, end: None, sky: copies, hung: HashMap::new(), reaching: false, scale: 1.0, pull: PULL, shown: None };
+        slots.slots.push(slot);
     }
-    // (The main view's size changed, or the detail: pictures as big as
-    // they're now to be.)
     for slot in &mut slots.slots {
+        // (The main view's size changed, or the detail: pictures as big as
+        // they're now to be, and none kept of the old size.)
         if slot.size != shape {
-            images.remove(&slot.image);
-            slot.image = canvas(&mut images, shape);
-            slot.size = shape;
-            if let Some(mut look) = looks.get_mut(&slot.look) {
-                look.picture = slot.image.clone();
+            for (image, look) in slot.pictures() {
+                images.remove(image);
+                looks.remove(look);
             }
+            slot.image = canvas(&mut images, shape);
+            slot.look = looks.add(PictureLook::live(slot.image.clone(), slot.scale, slot.pull));
+            (slot.spare, slot.size, slot.age) = (None, shape, 0);
+            drawn.clear();
         }
+        // (Another picture to draw into while the one drawn before's kept.)
+        match (settings.endless, &slot.spare) {
+            (true, None) => {
+                let image = canvas(&mut images, shape);
+                slot.spare = Some((image.clone(), looks.add(PictureLook::live(image, slot.scale, slot.pull))));
+                slot.age = 0;
+            }
+            (false, Some(_)) => {
+                if let Some((image, look)) = slot.spare.take() {
+                    images.remove(&image);
+                    looks.remove(&look);
+                }
+            }
+            _ => {}
+        }
+        slot.age = slot.age.saturating_add(1);
     }
     for (k, chain) in given.iter().enumerate() {
         slots.slots[k].end = *chain;
         let Some(v) = chain.and_then(|c| views.iter().find(|v| v.chain == c)) else { continue };
+        slots.slots[k].turn();
         // (Seen in the picture of the view it's seen from: that one's slot.)
         let viewer = v.from.and_then(|f| given.iter().position(|g| *g == Some(views[f].chain)));
         plan.live.push(Live { end: v.chain.last(), slot: k, far: v.far, clip: v.clip, scale: v.scale, pull: v.pull, eye: v.eye, depth: v.chain.len, viewer });
     }
     (plan.eye, plan.size) = (eye, size);
+    if !settings.endless {
+        return;
+    }
+    plan.kept = kept(&world.warps, &views, &given, left, &drawn);
+    // What's drawn this frame, kept for the next (once its pictures have
+    // been drawn into: a picture just made has nothing in it).
+    let lens = p.get_clip_from_view();
+    slots.drawn = (plan.live.iter())
+        .filter_map(|l| {
+            let slot = &slots.slots[l.slot];
+            (slot.age > 2).then_some(Drawn { chain: given[l.slot]?, image: slot.image.clone(), at: l.far, lens })
+        })
+        .collect();
 }
 
 /// The cameras looking through warps put where the plan has them, with the
@@ -928,10 +1164,11 @@ fn aim(
 
 /// Each end's picture shown while it's live (made the first time it is): its
 /// surface's quad, blown up about the eye as near as it is, showing what its
-/// camera sees; the surface's flat look then seen by the other cameras only.
-/// Otherwise the flat look, the picture hidden. And the pictures seen in
+/// camera sees. Otherwise the picture hidden. And the pictures seen in
 /// pictures, each on the end its camera looks through, seen by the camera
-/// whose picture it's in alone (over the flat look, which that one sees).
+/// whose picture it's in alone; and those kept from the frame before, each
+/// seen by the camera whose picture it's in (or the main one). An end's flat
+/// look is seen by the cameras that show no picture on it ([`flat_layers`]).
 #[allow(clippy::type_complexity)]
 fn show(
     mut commands: Commands,
@@ -939,34 +1176,45 @@ fn show(
     mut slots: ResMut<Slots>,
     mut looks: ResMut<Assets<PictureLook>>,
     ends: Query<(Entity, &Children, Option<&Pictured>), With<Warp>>,
-    surfaces: Query<(&Mesh3d, Has<RenderLayers>), (With<Surface>, Without<Picture>)>,
+    surfaces: Query<(&Mesh3d, Option<&RenderLayers>), (With<Surface>, Without<Picture>)>,
     mut pictures: Query<(&mut Transform, &mut Visibility, &mut Mesh3d, &mut MeshMaterial3d<PictureLook>, &mut RenderLayers, Option<&ChildOf>), With<Picture>>,
 ) {
     for live in &plan.live {
         let Some(slot) = slots.slots.get_mut(live.slot) else { continue };
         if slot.scale != live.scale || slot.pull != live.pull {
             (slot.scale, slot.pull) = (live.scale, live.pull);
-            if let Some(mut look) = looks.get_mut(&slot.look) {
-                (look.how.x, look.how.y) = (live.scale, live.pull);
+            for (_, look) in slot.pictures() {
+                if let Some(mut look) = looks.get_mut(look) {
+                    (look.how.x, look.how.y) = (live.scale, live.pull);
+                }
             }
         }
     }
+    let count = slots.slots.len();
     for (end, children, pictured) in &ends {
-        let Some((surface, (quad, layered))) = children.iter().find_map(|c| surfaces.get(c).ok().map(|s| (c, s))) else { continue };
-        let live = plan.live.iter().find(|l| l.end == end && l.viewer.is_none());
-        let Some(live) = live else {
-            if layered {
+        let Some((surface, (quad, layers))) = children.iter().find_map(|c| surfaces.get(c).ok().map(|s| (c, s))) else { continue };
+        // (Which cameras show a picture on it: the main one; those looking
+        // through warps, by slot.)
+        let viewers = plan.live.iter().filter(|l| l.end == end).map(|l| l.viewer).chain(plan.kept.iter().filter(|k| k.end == end).map(|k| k.viewer));
+        let (main, by): (Vec<_>, Vec<_>) = viewers.partition(Option::is_none);
+        let by: Vec<usize> = by.into_iter().flatten().collect();
+        match (flat_layers(!main.is_empty(), &by, count), layers) {
+            (None, Some(_)) => {
                 commands.entity(surface).remove::<RenderLayers>();
             }
+            (Some(wanted), had) if had != Some(&wanted) => {
+                commands.entity(surface).insert(wanted);
+            }
+            _ => {}
+        }
+        let live = plan.live.iter().find(|l| l.end == end && l.viewer.is_none());
+        let Some(live) = live else {
             if let Some(Ok((_, mut vis, ..))) = pictured.map(|p| pictures.get_mut(p.0)) {
                 vis.set_if_neq(Visibility::Hidden);
             }
             continue;
         };
         let Some(slot) = slots.slots.get(live.slot) else { continue };
-        if !layered {
-            commands.entity(surface).insert(RenderLayers::layer(AWAY_LAYER));
-        }
         // (Blown up about the eye, in the end's own axes.)
         let placed = Transform { translation: live.eye * (1.0 - live.scale), rotation: Quat::IDENTITY, scale: Vec3::splat(live.scale) };
         match pictured.map(|p| pictures.get_mut(p.0)) {
@@ -986,39 +1234,81 @@ fn show(
             }
         }
     }
+    // (An end's quad, while the end's there.)
+    let quad_of = |end: Entity| ends.get(end).ok().and_then(|(_, children, _)| children.iter().find_map(|c| surfaces.get(c).ok().map(|s| s.0.clone())));
     for (k, slot) in slots.slots.iter_mut().enumerate() {
         let live = plan.live.iter().find(|l| l.slot == k).and_then(|l| Some((l, l.viewer?)));
-        // (The end's quad, while the end's there.)
-        let quad = live.and_then(|(l, _)| ends.get(l.end).ok()).and_then(|(_, children, _)| children.iter().find_map(|c| surfaces.get(c).ok().map(|s| s.0.clone())));
-        let (Some((live, viewer)), Some(quad)) = (live, quad) else {
+        let (Some((live, viewer)), Some(quad)) = (live, live.and_then(|(l, _)| quad_of(l.end))) else {
             if let Some(Ok((_, mut vis, ..))) = slot.shown.map(|p| pictures.get_mut(p)) {
                 vis.set_if_neq(Visibility::Hidden);
             }
             continue;
         };
         let (layer, placed) = (RenderLayers::layer(PEEK_LAYER + viewer), Transform::from_scale(Vec3::splat(live.scale)).with_translation(live.eye * (1.0 - live.scale)));
-        match slot.shown.map(|p| (p, pictures.get_mut(p))) {
-            Some((picture, Ok((mut tf, mut vis, mut mesh, mut look, mut layers, on)))) => {
-                if on.map(ChildOf::parent) != Some(live.end) {
-                    commands.entity(picture).insert(ChildOf(live.end));
-                }
-                tf.set_if_neq(placed);
-                vis.set_if_neq(Visibility::Inherited);
-                if mesh.0 != quad.0 {
-                    mesh.0 = quad.0.clone();
-                }
-                if look.0 != slot.look {
-                    look.0 = slot.look.clone();
-                }
-                if *layers != layer {
-                    *layers = layer;
-                }
+        slot.shown = Some(place(&mut commands, &mut pictures, slot.shown, live.end, quad, &slot.look, layer, placed));
+    }
+    // The pictures kept from the frame before, each on a quad of its own
+    // with a look of its own (made as more are wanted, kept for later).
+    let mut used = 0;
+    for kept in &plan.kept {
+        let Some(quad) = quad_of(kept.end) else { continue };
+        let layer = RenderLayers::layer(kept.viewer.map_or(FIRST_LAYER, |v| PEEK_LAYER + v));
+        let how = Vec4::new(1.0, kept.pull, 1.0, 0.0);
+        if used == slots.keeping.len() {
+            let look = looks.add(PictureLook { how, picture: kept.image.clone(), earlier: kept.earlier });
+            let shown = place(&mut commands, &mut pictures, None, kept.end, quad, &look, layer, Transform::IDENTITY);
+            slots.keeping.push((shown, look));
+        } else {
+            let (shown, look) = slots.keeping[used].clone();
+            if looks.get(&look).is_some_and(|l| l.how != how || l.picture != kept.image || l.earlier != kept.earlier)
+                && let Some(mut l) = looks.get_mut(&look)
+            {
+                (l.how, l.picture, l.earlier) = (how, kept.image.clone(), kept.earlier);
             }
-            // (Made the first time, and again if it went with an end.)
-            _ => {
-                slot.shown = Some(commands.spawn((Picture, quad, MeshMaterial3d(slot.look.clone()), placed, Visibility::Inherited, layer, NotShadowCaster, ChildOf(live.end))).id());
-            }
+            slots.keeping[used].0 = place(&mut commands, &mut pictures, Some(shown), kept.end, quad, &look, layer, Transform::IDENTITY);
         }
+        used += 1;
+    }
+    for &(shown, _) in slots.keeping.iter().skip(used) {
+        if let Ok((_, mut vis, ..)) = pictures.get_mut(shown) {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+    }
+}
+
+/// A picture `shown` (made, if there's none yet, or it went with an end it
+/// was on) put on `end`, its quad `quad`, shown with `look`, seen on
+/// `layer`, placed so on the end: which it is.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn place(
+    commands: &mut Commands,
+    pictures: &mut Query<(&mut Transform, &mut Visibility, &mut Mesh3d, &mut MeshMaterial3d<PictureLook>, &mut RenderLayers, Option<&ChildOf>), With<Picture>>,
+    shown: Option<Entity>,
+    end: Entity,
+    quad: Mesh3d,
+    look: &Handle<PictureLook>,
+    layer: RenderLayers,
+    placed: Transform,
+) -> Entity {
+    match shown.map(|p| (p, pictures.get_mut(p))) {
+        Some((picture, Ok((mut tf, mut vis, mut mesh, mut material, mut layers, on)))) => {
+            if on.map(ChildOf::parent) != Some(end) {
+                commands.entity(picture).insert(ChildOf(end));
+            }
+            tf.set_if_neq(placed);
+            vis.set_if_neq(Visibility::Inherited);
+            if mesh.0 != quad.0 {
+                mesh.0 = quad.0;
+            }
+            if material.0 != *look {
+                material.0 = look.clone();
+            }
+            if *layers != layer {
+                *layers = layer;
+            }
+            picture
+        }
+        _ => commands.spawn((Picture, quad, MeshMaterial3d(look.clone()), placed, Visibility::Inherited, layer, NotShadowCaster, ChildOf(end))).id(),
     }
 }
 
@@ -1131,7 +1421,7 @@ fn hang(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::procedural::warp::{Warps, facing};
+    use crate::procedural::warp::facing;
     use bevy::camera::RenderTargetInfo;
     use bevy::ecs::system::RunSystemOnce;
 
@@ -1244,8 +1534,8 @@ mod tests {
         assert_eq!(picture_size(UVec2::new(1920, 1080), 0.5), UVec2::new(960, 540));
         assert_eq!(picture_size(UVec2::new(1920, 1080), 1.0), UVec2::new(1920, 1080));
         assert_eq!(picture_size(UVec2::new(40, 20), 0.25), UVec2::new(16, 16));
-        assert_eq!(ViewSettings { views: 30, detail: 3.0, depth: 30 }.limited(), ViewSettings { views: MOST, detail: 1.0, depth: DEEPEST });
-        assert_eq!(ViewSettings { views: 2, detail: f32::NAN, depth: 0 }.limited(), ViewSettings { views: 2, detail: 0.5, depth: 1 });
+        assert_eq!(ViewSettings { views: 30, detail: 3.0, depth: 30, endless: true }.limited(), ViewSettings { views: MOST, detail: 1.0, depth: DEEPEST, endless: true });
+        assert_eq!(ViewSettings { views: 2, detail: f32::NAN, depth: 0, endless: false }.limited(), ViewSettings { views: 2, detail: 0.5, depth: 1, endless: false });
     }
 
     /// A world with what the pictures' systems need, a main camera at `eye`
@@ -1481,7 +1771,7 @@ mod tests {
     /// The views chosen from an eye at `eye`.
     fn views(world: &mut CollisionWorld, eye: &Transform, views: usize, depth: usize) -> Vec<View> {
         let p = lens70();
-        choose(world, eye, &p, &p.compute_frustum(&GlobalTransform::from(*eye)), views, depth)
+        choose(world, eye, &p, &p.compute_frustum(&GlobalTransform::from(*eye)), views, depth, false).0
     }
 
     /// Each view's ends, by their places among the ends.
@@ -1795,5 +2085,157 @@ mod tests {
         w.resource_mut::<ViewSettings>().views = 0;
         frame(&mut w);
         assert!(cameras(&mut w).is_empty() && pictures.iter().all(|p| w.get_entity(*p).is_err()));
+    }
+
+    #[test]
+    fn an_ends_flat_look_is_left_to_the_cameras_that_show_no_picture_on_it() {
+        let peek = |k: usize| RenderLayers::layer(PEEK_LAYER + k);
+        // No picture on it: everyone's; on the main camera's alone: the others'.
+        assert_eq!(flat_layers(false, &[], 3), None);
+        assert_eq!(flat_layers(true, &[], 3), Some(RenderLayers::layer(AWAY_LAYER)));
+        // Its picture seen by the cameras in slots 0 and 2 too: not theirs.
+        let l = flat_layers(true, &[0, 2], 3).unwrap();
+        assert!(!l.intersects(&peek(0)) && !l.intersects(&peek(2)) && !l.intersects(&RenderLayers::layer(FIRST_LAYER)) && !l.intersects(&RenderLayers::layer(AWAY_LAYER)));
+        assert!(l.intersects(&peek(1)) && l.intersects(&RenderLayers::layer(FLAT_LAYER)));
+        // Not the main camera's: the main camera sees it.
+        assert!(flat_layers(false, &[1], 3).unwrap().intersects(&RenderLayers::layer(FIRST_LAYER)));
+        // Down the corridor three deep: the near end's flat look isn't seen
+        // by the main camera or the two cameras showing pictures on it, but
+        // by the deepest (whose picture shows it flat) and the onlookers.
+        let eye = Transform::from_xyz(0.1, 1.6, 0.0).looking_to(Vec3::NEG_Z, Vec3::Y);
+        let (mut w, _) = yard(eye, 8);
+        (w.resource_mut::<ViewSettings>().depth, w.resource_mut::<ViewSettings>().endless) = (3, false);
+        let [a, _] = ends(&mut w, &[(door(Vec3::new(0.0, 1.1, -3.5), Vec3::Z), door(Vec3::new(0.0, 1.1, 3.5), Vec3::NEG_Z))])[..] else { panic!() };
+        for _ in 0..WARM + 2 {
+            frame(&mut w);
+        }
+        assert_eq!(live(&w), vec![(1, 0, None), (2, 1, Some(0)), (3, 2, Some(1))]);
+        let surface = w.get::<Children>(a).unwrap().iter().find(|c| w.get::<Surface>(*c).is_some()).unwrap();
+        let l = w.get::<RenderLayers>(surface).unwrap().clone();
+        assert!(!l.intersects(&RenderLayers::from_layers(&[0, FIRST_LAYER, AWAY_LAYER, PEEK_LAYER, PEEK_LAYER + 1])), "{l:?}");
+        assert!(l.intersects(&peek(2)) && l.intersects(&RenderLayers::layer(FLAT_LAYER)), "{l:?}");
+    }
+
+    /// The corridor one deep (the end ahead seen again in its own picture)
+    /// and the pictures kept for what's left of it, the view through the
+    /// end ahead drawn the frame before into `image` by a camera at `at`.
+    fn kept_corridor(at: impl Fn(&View) -> Transform, image: &Handle<Image>) -> (CollisionWorld, Transform, Vec<View>, Vec<Kept>) {
+        let (mut world, eye) = facing_pair();
+        let p = lens70();
+        let (chosen, left) = choose(&mut world, &eye, &p, &p.compute_frustum(&GlobalTransform::from(eye)), 8, 1, true);
+        assert_eq!((chains(&chosen), chains(&left)), (vec![vec![0]], vec![vec![0, 0]]));
+        let drawn = vec![Drawn { chain: chosen[0].chain, image: image.clone(), at: at(&chosen[0]), lens: p.get_clip_from_view() }];
+        let kept = super::kept(&world.warps, &chosen, &[Some(chosen[0].chain)], left, &drawn);
+        (world, eye, chosen, kept)
+    }
+
+    /// A picture's handle, told apart from others by `k`.
+    fn picture(k: u128) -> Handle<Image> {
+        Handle::Uuid(bevy::asset::uuid::Uuid::from_u128(k + 1), std::marker::PhantomData)
+    }
+
+    #[test]
+    fn a_picture_kept_from_the_frame_before_lays_the_far_ends_opening_on_the_end() {
+        let (world, eye, chosen, kept) = kept_corridor(|v| v.far, &picture(0));
+        // On the end ahead as the camera through it sees it, seen by that
+        // camera alone, from what it drew.
+        assert_eq!(kept.len(), 1);
+        let k = &kept[0];
+        assert!(k.end == id(0) && k.viewer == Some(0) && k.depth == 2 && k.image == picture(0) && k.pull >= PULL, "{k:?}");
+        // Each corner of the end, taken from where that camera saw the
+        // matching corner of the twin it looks out of: which is where the
+        // main eye sees the end (the doorway it looks through, laid onto
+        // the next one down), not where that camera sees the end (the next
+        // doorway itself: the picture would only ever show itself again).
+        let g = world.warps.gates()[0];
+        for c in g.corners() {
+            let was = k.earlier * c.extend(1.0);
+            let at = was.truncate().truncate() / was.w;
+            assert!(was.w > 0.0 && at.distance(on_screen(&eye, c)) < 1e-4, "{c} {at} {}", on_screen(&eye, c));
+            assert!(at.distance(on_screen(&chosen[0].far, c)) > 0.1);
+        }
+        // The camera moved since: where it was then, not where it is now.
+        let then = |v: &View| v.far * Transform::from_xyz(0.2, -0.1, 0.3);
+        let (_, _, chosen, kept) = kept_corridor(then, &picture(0));
+        let c = world.warps.gates()[0].corners()[1];
+        let was = kept[0].earlier * c.extend(1.0);
+        let twin = world.warps.map(0).point(c);
+        assert!((was.truncate().truncate() / was.w).distance(on_screen(&then(&chosen[0]), twin)) < 1e-4);
+    }
+
+    #[test]
+    fn a_kept_picture_is_from_the_nearest_camera_that_looked_out_of_the_twin_from_the_same_face() {
+        let (mut world, eye) = facing_pair();
+        let p = lens70();
+        let (chosen, left) = choose(&mut world, &eye, &p, &p.compute_frustum(&GlobalTransform::from(eye)), 8, 1, true);
+        let given = [Some(chosen[0].chain)];
+        let drawn = |chain: Chain, z: f32, k: u128| Drawn { chain, image: picture(k), at: Transform::from_xyz(0.1, 1.6, z), lens: p.get_clip_from_view() };
+        // (The view wanted looks out of the twin, at z 3.5, from z 14.)
+        let wanted = left[0].far.translation.z;
+        assert!((wanted - 14.0).abs() < 1e-3, "{wanted}");
+        let (through, other) = (chosen[0].chain, Chain::of(id(1)));
+        let from = |d: Vec<Drawn>| super::kept(&world.warps, &chosen, &given, left.clone(), &d).first().map(|k| k.image.clone());
+        // Out of the twin, the nearest; not one through the other end, nor
+        // one on the twin's other face, however near.
+        assert_eq!(from(vec![drawn(through, 30.0, 0), drawn(through, 12.0, 1), drawn(through, 7.0, 2)]), Some(picture(1)));
+        assert_eq!(from(vec![drawn(other, 14.0, 0), drawn(through, 3.0, 1), drawn(through, 20.0, 2)]), Some(picture(2)));
+        assert_eq!(from(vec![drawn(other, 14.0, 0), drawn(through, 3.0, 1)]), None);
+        assert_eq!(from(Vec::new()), None);
+    }
+
+    /// The picture each camera looking through warps draws into, by slot.
+    fn targets(w: &mut World) -> Vec<(usize, Handle<Image>)> {
+        let mut t: Vec<(usize, Handle<Image>)> = (w.query::<(&Peek, &RenderTarget)>().iter(w))
+            .filter_map(|(p, t)| match t {
+                RenderTarget::Image(i) => Some((p.slot, i.handle.clone())),
+                _ => None,
+            })
+            .collect();
+        t.sort_by_key(|t| t.0);
+        t
+    }
+
+    #[test]
+    fn where_the_views_run_out_ends_show_pictures_kept_from_the_frame_before_never_one_being_drawn_into() {
+        // The corridor one deep, with pictures kept.
+        let eye = Transform::from_xyz(0.1, 1.6, 0.0).looking_to(Vec3::NEG_Z, Vec3::Y);
+        let (mut w, _) = yard(eye, 8);
+        (w.resource_mut::<ViewSettings>().depth, w.resource_mut::<ViewSettings>().endless) = (1, true);
+        let [a, _] = ends(&mut w, &[(door(Vec3::new(0.0, 1.1, -3.5), Vec3::Z), door(Vec3::new(0.0, 1.1, 3.5), Vec3::NEG_Z))])[..] else { panic!() };
+        // (Nothing kept the first frames: nothing worth keeping drawn yet.)
+        for _ in 0..WARM + 1 {
+            frame(&mut w);
+            assert!(w.resource::<Plan>().kept.is_empty());
+        }
+        let mut drew = Vec::new();
+        for _ in 0..4 {
+            frame(&mut w);
+            drew.push(targets(&mut w)[0].1.clone());
+        }
+        assert_eq!((live(&w), w.resource::<Plan>().kept()), (vec![(1, 0, None)], vec![0, 1]));
+        // The camera draws into one picture, then the other.
+        assert!(drew[0] != drew[1] && drew[0] == drew[2] && drew[1] == drew[3]);
+        // Kept on the end ahead, seen by that camera alone, showing what it
+        // drew the frame before: not what any camera draws into now.
+        let (quad, look) = w.resource::<Slots>().keeping[0].clone();
+        assert_eq!(w.get::<ChildOf>(quad).map(ChildOf::parent), Some(a));
+        assert_eq!(w.get::<RenderLayers>(quad), Some(&RenderLayers::layer(PEEK_LAYER)));
+        assert_eq!(w.get::<Visibility>(quad), Some(&Visibility::Inherited));
+        assert_eq!(w.get::<MeshMaterial3d<PictureLook>>(quad).map(|m| m.0.clone()), Some(look.clone()));
+        let shown = w.resource::<Assets<PictureLook>>().get(&look).unwrap().clone();
+        assert!(shown.how.z == 1.0 && shown.picture == drew[2] && targets(&mut w).iter().all(|t| t.1 != shown.picture));
+        // That camera doesn't see the end's flat look under it; the main
+        // camera has its own picture on it.
+        let surface = w.get::<Children>(a).unwrap().iter().find(|c| w.get::<Surface>(*c).is_some()).unwrap();
+        assert!(!w.get::<RenderLayers>(surface).unwrap().intersects(&RenderLayers::from_layers(&[0, FIRST_LAYER, PEEK_LAYER, AWAY_LAYER])));
+        // None kept: the quads gone, one picture a camera drawn into as
+        // before, the flat look back for the others.
+        w.resource_mut::<ViewSettings>().endless = false;
+        frame(&mut w);
+        assert!(w.get_entity(quad).is_err() && w.resource::<Plan>().kept.is_empty() && w.resource::<Slots>().slots.iter().all(|s| s.spare.is_none()));
+        let once = targets(&mut w);
+        frame(&mut w);
+        assert_eq!(targets(&mut w), once);
+        assert_eq!(w.get::<RenderLayers>(surface), Some(&RenderLayers::layer(AWAY_LAYER)));
     }
 }

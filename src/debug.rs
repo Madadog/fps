@@ -174,7 +174,10 @@
 //!   look), warpdetail (0.25 to 1: how big
 //!   each picture is for the main view's size; 0.5 by default), warpdepth
 //!   (how many warps deep a picture goes: 1, the ends seen in a picture show
-//!   their flat look; 4 by default, 8 at most); warpboth
+//!   their flat look; 2 by default, 8 at most), warpendless (0|1: where
+//!   the live pictures run out, too many or too deep, ends show pictures
+//!   kept from the frame before rather than their flat look; on by
+//!   default); warpboth
 //!   (0|1: things part-way through an end drawn at both ends, cut at their
 //!   planes, see `crate::warp_copies`; on by default, 0: whole where their
 //!   middles are, as before). The
@@ -288,7 +291,8 @@
 //!   which way its front faces, open or closed, its body fixed or free;
 //!   and how many ends the collision world has) views (how many live
 //!   pictures on warps there are at each depth, as last drawn: those on
-//!   the ends in sight, those seen in them...) both (things standing
+//!   the ends in sight, those seen in them...; then how many kept from the
+//!   frame before, at each depth) both (things standing
 //!   across warps' ends, how many of their parts are drawn at both ends,
 //!   how many of those parts are hidden for their copies, and how long
 //!   working that out took the last frame) things (where each thing
@@ -804,7 +808,7 @@ fn stage(
             projection,
             DistanceFog::default(),
             // (The warps' ends as flat, and the sky round the main eye.)
-            RenderLayers::from_layers(&[0, BODY_LAYER, crate::warp_view::AWAY_LAYER, crate::warp_view::SKY_LAYER]),
+            RenderLayers::from_layers(&[0, BODY_LAYER, crate::warp_view::AWAY_LAYER, crate::warp_view::SKY_LAYER, crate::warp_view::FLAT_LAYER]),
             Transform::default(),
             Onlooker { name, from, to, image },
         ));
@@ -981,7 +985,7 @@ fn cpu() -> f64 {
 }
 
 /// The pictures on the warps as the preset has them (`warpviews`,
-/// `warpdetail`, `warpdepth`).
+/// `warpdetail`, `warpdepth`, `warpendless`).
 fn warp_views(shot: Res<Shot>, mut views: ResMut<crate::warp_view::ViewSettings>) {
     if let Some(n) = shot.num("warpviews") {
         views.views = n.max(0.0) as usize;
@@ -991,6 +995,9 @@ fn warp_views(shot: Res<Shot>, mut views: ResMut<crate::warp_view::ViewSettings>
     }
     if let Some(n) = shot.num("warpdepth") {
         views.depth = n.max(1.0) as usize;
+    }
+    if let Some(n) = shot.num("warpendless") {
+        views.endless = n != 0.0;
     }
 }
 
@@ -2154,7 +2161,7 @@ fn shoot(
             ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}; the field's pull, last frame {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands, props.physics.pulling)),
             ("slowest", format!("slowest {:.2}", readout.slowest)),
             ("warps", warps_line(&warp_ends, &props, &world)),
-            ("views", format!("views {:?}", pictures.depths())),
+            ("views", format!("views {:?} kept {:?}", pictures.depths(), pictures.kept())),
             ("both", format!("both {:?} {:.0} µs", doubles.census(), doubles.took())),
             ("things", things_line(&shot.named, &places, &creatures)),
             ("wall", format!("wall {:.3} s cpu {:.2} s", wall(), cpu())),

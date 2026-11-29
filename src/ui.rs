@@ -2491,8 +2491,14 @@ fn warp_pictures(ui: &mut egui::Ui, views: &mut crate::warp_view::ViewSettings) 
             let (least, most) = crate::warp_view::ViewSettings::DETAIL;
             ui.add(egui::Slider::new(&mut views.detail, least..=most).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of the view's size"));
         });
+        row(ui, "Without end", |ui| {
+            ui.horizontal(|ui| {
+                switch(ui, &mut views.endless);
+                ui.label("past the last of them, what was drawn the frame before");
+            });
+        });
     });
-    note(ui, "Each end in sight shows what's beyond its twin, and the ends seen in that picture what's beyond theirs, as deep as it says (two facing each other: a corridor), those biggest on the screen first; each picture is the world drawn again, so more, or sharper, is slower. The rest show their pair's colour.");
+    note(ui, "Each end in sight shows what's beyond its twin, and the ends seen in that picture what's beyond theirs, as deep as it says (two facing each other: a corridor), those biggest on the screen first; each picture is the world drawn again, so more, or sharper, is slower. The rest show what was drawn the frame before, so a corridor goes on without end, each doorway a frame behind the last (off: their pair's colour).");
 }
 
 fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, all: &[T], name: fn(T) -> &'static str) {
