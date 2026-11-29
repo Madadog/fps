@@ -2,8 +2,8 @@
 //! letting go looses an arrow, the faster and the harder-hitting the
 //! further it was drawn (barely drawn, the string's only let back). Arrows
 //! fly in an arc, stop in the first creature they hit (through the head, a
-//! headshot) and stick in whatever else they meet, crates included, which
-//! they knock. While it's drawn, the javelin's aim guide shows where it
+//! headshot), left sticking out of it, and stick in whatever else they
+//! meet, crates included, which they knock. While it's drawn, the javelin's aim guide shows where it
 //! would fly (as the same setting says). They fall as the javelin does,
 //! towards whatever's nearest.
 
@@ -24,6 +24,8 @@ use crate::{CurrentWorld, GameState, MazeEntity, PlayerSettings};
 const LEAST: f32 = 0.15;
 /// After a shot, the next arrow's on the string this long after (s).
 const NOCK: f32 = 0.35;
+/// The last of that, in which it's seen coming up onto the string (s).
+const NOCKING: f32 = 0.2;
 /// How hard arrows fall (m/s²): less than everything else, for a flat
 /// flight.
 pub const FALL: f32 = 11.0;
@@ -31,9 +33,11 @@ pub const FALL: f32 = 11.0;
 /// of things (more, and the oldest go).
 const FLIGHT: f32 = 10.0;
 const STUCK_LIMIT: usize = 40;
-/// How deep an arrow goes into what it sticks in (m), how hard it knocks a
+/// How deep an arrow goes into what it sticks in (m), and into a creature
+/// (from where its hitbox is met, wider than it is); how hard it knocks a
 /// crate (newton seconds per m/s), and a creature it hits (m/s).
 const SINK: f32 = 0.08;
+const SINK_IN: f32 = 0.24;
 const KNOCK: f32 = 0.25;
 const SHOVE: f32 = 2.5;
 
@@ -42,15 +46,16 @@ const SHOVE: f32 = 2.5;
 pub struct Bow {
     /// How far it's drawn (0 to 1).
     pub draw: f32,
-    /// Since the last arrow left it (s).
+    /// Since the last arrow left it (s), and how far it was drawn then.
     pub since_loose: f32,
+    loosed: f32,
     /// The button's been let go since it came out (or the menu shut).
     armed: bool,
 }
 
 impl Default for Bow {
     fn default() -> Self {
-        Bow { draw: 0.0, since_loose: 10.0, armed: false }
+        Bow { draw: 0.0, since_loose: 10.0, loosed: 0.0, armed: false }
     }
 }
 
@@ -60,11 +65,37 @@ impl Bow {
         self.since_loose >= NOCK
     }
 
+    /// How far the next arrow's come onto the string (0: none yet; 1: on).
+    pub fn nock(&self) -> f32 {
+        ((self.since_loose - (NOCK - NOCKING)) / NOCKING).clamp(0.0, 1.0)
+    }
+
+    /// How far back the hand that draws is (0 to 1): with the string; and
+    /// for a moment after it lets go, still where it did, then forward
+    /// again for the next arrow.
+    pub fn hand(&self) -> f32 {
+        self.draw.max(released(self.loosed, self.since_loose))
+    }
+
+    /// How far the hand that draws is up at the string with the next arrow
+    /// (0 to 1): bringing it, then letting go of it and away.
+    pub fn nocking(&self) -> f32 {
+        let (up, away) = (self.nock(), ((self.since_loose - NOCK) / NOCKING).clamp(0.0, 1.0));
+        up * up * (3.0 - 2.0 * up) * (1.0 - away * away * (3.0 - 2.0 * away))
+    }
+
     /// How fast an arrow leaves it drawn `draw` of the way, and how much it
     /// hurts.
     fn shot(draw: f32, settings: &PlayerSettings) -> (f32, f32) {
         (settings.bow_speed * (0.3 + 0.7 * draw), settings.bow_damage * (0.2 + 0.8 * draw))
     }
+}
+
+/// How far back the hand that loosed an arrow drawn `draw` of the way
+/// still is, `since` seconds after.
+pub fn released(draw: f32, since: f32) -> f32 {
+    let x = ((since - 0.1) / 0.22).clamp(0.0, 1.0);
+    draw * (1.0 - x * x * (3.0 - 2.0 * x))
 }
 
 /// An arrow in flight, and whose (how hard it hits).
@@ -145,7 +176,7 @@ pub fn wield(
         let (from, vel) = combat::sent_from(&world.warps, eye, eye + dir * 0.4, vel);
         launch(&mut commands, look, from, vel, Owner { by: Who::Player, side: Side::Ally, damage });
     }
-    b.since_loose = 0.0;
+    (b.since_loose, b.loosed) = (0.0, draw);
     combat.since_shot = 0.0;
     player.aim_hold = AIM_HOLD;
     sfx.cue(Sound::BowLoose, None, 0.6 + 0.4 * draw, 1.15 - 0.2 * draw);
@@ -169,6 +200,7 @@ pub fn fly(
     mut arrows: Query<(Entity, &mut Arrow, &mut Transform), Without<Stuck>>,
     mut stuck: Query<(Entity, &mut Stuck)>,
     mut creatures: Query<(Entity, &mut Creature)>,
+    (rigs, places): (Query<&crate::models::Rig>, Query<&GlobalTransform>),
 ) {
     if !game.simulating() {
         return;
@@ -228,7 +260,20 @@ pub fn fly(
                     sfx.at(Sound::SwordHit, a + dir * d);
                 }
                 effects.impact(a + dir * d, -dir, dir, Struck::Creature(h.side), false);
-                commands.entity(entity).despawn();
+                // Left sticking out of whichever part of it that was, to go
+                // about with it (its model's, if that's what's shown).
+                let rest = placed(a + dir * (d + SINK_IN), dir);
+                let part = match h.who {
+                    Who::Creature(e) if game.models => rigs.get(e).ok().and_then(|rig| rig.part_near(rest.translation, &places)),
+                    _ => None,
+                };
+                match part {
+                    Some((part, place)) => {
+                        let local = GlobalTransform::from(rest).reparented_to(&place);
+                        commands.entity(entity).remove::<Arrow>().insert((local, Stuck { age: 0.0 }, ChildOf(part)));
+                    }
+                    None => commands.entity(entity).despawn(),
+                }
                 continue 'arrows;
             }
             let Some(hit) = wall else { continue };
@@ -312,6 +357,28 @@ mod tests {
         let (fast, hard) = Bow::shot(1.0, &s);
         assert!(slow < fast * 0.5 && weak < hard * 0.4, "{slow} {fast} {weak} {hard}");
         assert_eq!((fast, hard), (s.bow_speed, s.bow_damage));
+    }
+
+    #[test]
+    fn the_hand_that_draws_stays_back_a_moment_then_brings_the_next_arrow() {
+        let mut b = Bow { draw: 0.0, since_loose: 0.0, loosed: 0.8, armed: true };
+        // Just let go: still where it drew to, no arrow on the string yet.
+        assert!((b.hand(), b.nock(), b.nocking()) == (0.8, 0.0, 0.0) && !b.nocked());
+        // Then forward, and up with the next arrow, on the string at NOCK;
+        // and away again after.
+        let mut hands = Vec::new();
+        for k in 1..=40 {
+            b.since_loose = k as f32 * 0.02;
+            hands.push((b.hand(), b.nock(), b.nocking()));
+            assert_eq!(b.nocked(), b.since_loose >= NOCK);
+            assert_eq!(b.nock() >= 1.0, b.nocked(), "{}", b.since_loose);
+        }
+        assert!(hands.windows(2).all(|w| w[1].0 <= w[0].0 && w[1].1 >= w[0].1), "{hands:?}");
+        assert!(hands.iter().all(|h| h.1 < 1.0 || h.0 == 0.0), "forward by the time the next arrow's on: {hands:?}");
+        assert!(hands.iter().any(|h| h.2 > 0.95) && hands.last().unwrap().2 == 0.0, "{hands:?}");
+        // Drawing again, the hand's with the string.
+        b.draw = 0.3;
+        assert_eq!(b.hand(), 0.3);
     }
 
     /// An arrow of the player's from `from` at `vel` flown through `world`

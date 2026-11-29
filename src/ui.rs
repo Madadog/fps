@@ -1764,7 +1764,8 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         ui.label(egui::RichText::new("Sword and hammer").strong());
         ui.end_row();
         row(ui, "Damage", |ui| {
-            ui.add(egui::Slider::new(&mut p.sword_damage, 5.0..=300.0).text("for each one cut"));
+            ui.add(egui::Slider::new(&mut p.sword_damage, 5.0..=300.0).text("for each one cut"))
+                .on_hover_text(format!("The hammer's slower, and hurts {}× as much.", crate::sword::HAMMER_HURTS));
         });
         row(ui, "Reach", |ui| {
             ui.add(egui::Slider::new(&mut p.sword_reach, 1.2..=5.0).suffix(" m"));

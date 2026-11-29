@@ -373,8 +373,9 @@ pub struct PlayerSettings {
     /// reaches from the eye (m).
     pub sword_damage: f32,
     pub sword_reach: f32,
-    /// The hammer (swung as the sword is, as hard and as far): how many
-    /// times as hard it knocks whoever it hits.
+    /// The hammer (swung as the sword is and as far, but slower, hurting
+    /// more: see [`sword`]): how many times as hard it knocks whoever it
+    /// hits.
     pub hammer_knock: f32,
     /// The bow: how fast an arrow flies at full draw (m/s), how much it
     /// hurts then, and how long drawing it all the way takes (s).

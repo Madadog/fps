@@ -185,7 +185,7 @@ impl Weapon {
             Weapon::Gravity => "Right click picks up a crate, a creature or a vehicle and puts it down; left click throws it, or shoves what's ahead",
             Weapon::Sword => "Swung from side to side (hold to keep swinging): cuts everyone in reach in front of you; from a vehicle, the faster the harder",
             Weapon::Bow => "Hold to draw, let go to shoot: the further drawn, the faster and harder the arrow",
-            Weapon::Hammer => "Swung as the sword is, but knocks whoever it hits ten times as far",
+            Weapon::Hammer => "Swung as the sword is, but heavier: slower, hitting harder, and knocking whoever it hits ten times as far",
             Weapon::Chain => "Fires an iron ball on a chain; right click winds the chain in, drawing you to the ball (or, both ways, the two together)",
         }
     }
@@ -631,8 +631,9 @@ impl Plugin for CombatPlugin {
             .init_resource::<Arsenal>()
             .init_resource::<Swing>()
             .init_resource::<Bow>()
+            .init_resource::<sword::Edge>()
             .add_systems(Startup, setup)
-            .add_systems(Update, (sword::trail, bow::guide).after(WeaponSet))
+            .add_systems(Update, (sword::trail.after(crate::models::AvatarSet), bow::guide).after(WeaponSet))
             .add_systems(
             Update,
             (
@@ -1399,7 +1400,7 @@ fn show_weapon(
         }
         // Raised, across the middle, followed through; then back up.
         Weapon::Sword | Weapon::Hammer => {
-            let u = Swing::progress(swing.t);
+            let u = swing.progress();
             let frame = if !swing.swinging() { 0 } else if u <= 0.0 { 1 } else if u < 0.5 { 2 } else { 3 };
             (frame, 0.0, 0.0, 0.0)
         }
