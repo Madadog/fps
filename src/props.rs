@@ -304,6 +304,12 @@ impl Props {
         self.vehicles.get(&entity).copied()
     }
 
+    /// The body of the prop or the vehicle `entity` in the simulation, if
+    /// it's in it.
+    pub fn body_of(&self, entity: Entity) -> Option<RigidBodyHandle> {
+        self.owner.iter().find_map(|(b, e)| (*e == entity).then_some(*b)).or_else(|| self.vehicle_body(entity))
+    }
+
     /// The body standing in for the creature `entity` in the simulation,
     /// made for it if it hasn't one (to be joined: one that's no joint on
     /// it by the next step goes again), where its body is, upright in its

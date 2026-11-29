@@ -14,7 +14,8 @@
 //! before; and the bars of their frames, as moving boxes after the props'
 //! and the vehicles' ([`Props::warp`]), so characters and rays meet them
 //! too. Taking either end of a pair away takes the other with it, and both
-//! their bodies; a new world has none.
+//! their bodies (an end that falls off the bottom of the world is taken
+//! away, as a prop is); a new world has none.
 
 use std::collections::HashSet;
 
@@ -22,6 +23,7 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
 
+use crate::CurrentWorld;
 use crate::collision::{CollisionWorld, Form, Obb};
 use crate::physics::warp_of;
 use crate::procedural::warp::{self, Gate, Map};
@@ -175,7 +177,7 @@ impl Plugin for WarpPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Ends>()
             .add_systems(Startup, load)
-            .add_systems(Update, (gone, sync).chain().in_set(WarpSet).after(crate::vehicles::register).before(crate::combat::WeaponSet))
+            .add_systems(Update, (fallen, gone, sync).chain().in_set(WarpSet).after(crate::vehicles::register).before(crate::combat::WeaponSet))
             .add_systems(Update, dress.after(WarpSet));
     }
 }
@@ -308,6 +310,19 @@ fn remake(world: &mut World, end: Entity, pair: Pair) {
     if let Some(mesh) = frame {
         let look = world.get_resource::<WarpLooks>().map(|l| l.bars.clone()).unwrap_or_default();
         world.spawn((Frame, Mesh3d(mesh), MeshMaterial3d(look), Transform::default(), ChildOf(end)));
+    }
+}
+
+/// Ends that fall, fallen off the bottom of the world (knocked off its
+/// edge, say), taken away as a prop that falls off is, and so their twins
+/// with them ([`gone`]); unless the settings say what falls off falls on.
+fn fallen(mut commands: Commands, current: Option<Res<CurrentWorld>>, rules: Res<crate::PlayerSettings>, warps: Query<(Entity, &Warp)>, props: Res<Props>) {
+    let Some(current) = current.filter(|_| rules.out_of_bounds != crate::OutOfBounds::Nothing) else { return };
+    let limit = current.fall_limit();
+    for (e, warp) in &warps {
+        if warp.pair.falling() && props.physics.pose(warp.body).is_some_and(|(at, _)| at.y < limit) {
+            commands.entity(e).try_despawn();
+        }
     }
 }
 
@@ -466,6 +481,7 @@ mod tests {
     fn frame(w: &mut World) {
         w.run_system_once(crate::props::simulate).unwrap();
         w.run_system_once(crate::vehicles::register).unwrap();
+        w.run_system_once(fallen).unwrap();
         w.run_system_once(gone).unwrap();
         w.run_system_once(sync).unwrap();
         w.run_system_once(dress).unwrap();
@@ -739,6 +755,37 @@ mod tests {
         assert_eq!(was, now);
         assert!(now.iter().all(|g| !g.moved()) && w.get::<Transform>(a).unwrap().translation == Vec3::new(0.0, 2.0, 0.0));
         assert!(w.get::<Transform>(b).is_some());
+    }
+
+    #[test]
+    fn an_end_that_falls_off_the_bottom_of_the_world_goes_with_its_twin_as_a_prop_would() {
+        // Framed pairs that fall, one end of each well under the world (as
+        // if knocked off its edge): gone, and the other end with it; but
+        // not if the settings say what falls off falls on, nor an end that
+        // stays put, wherever it's been put.
+        use crate::OutOfBounds;
+        for (falls, oob) in [(true, OutOfBounds::Warp), (true, OutOfBounds::Kill), (true, OutOfBounds::Nothing), (false, OutOfBounds::Warp)] {
+            let mut w = yard();
+            let s = crate::MazeSettings { size_2d: [4, 4], ..default() };
+            let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+            let current = CurrentWorld { level: crate::Level::Maze { maze, build: s.build_params(), polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 };
+            let limit = current.fall_limit();
+            w.insert_resource(current);
+            w.resource_mut::<crate::PlayerSettings>().out_of_bounds = oob;
+            let [a, b] = pair(&mut w, Pair { frame: true, falls, ..default() }, lying(Vec3::new(0.0, 2.0, 0.0)), door(Vec3::new(8.0, 3.0, 0.0), Vec3::NEG_X));
+            let [c, d] = pair(&mut w, Pair { frame: true, falls, ..default() }, lying(Vec3::new(0.0, 2.0, 9.0)), door(Vec3::new(8.0, 3.0, 9.0), Vec3::NEG_X));
+            let bodies = w.resource::<Props>().physics.world.bodies.len();
+            let body = w.get::<Warp>(b).unwrap().body;
+            let (_, rot) = w.resource::<Props>().physics.pose(body).unwrap();
+            w.resource_mut::<Props>().physics.set_motion(body, Vec3::new(8.0, limit - 1.0, 0.0), rot, Vec3::NEG_Y * 30.0, Vec3::ZERO);
+            for _ in 0..2 {
+                w.run_system_once(fallen).unwrap();
+                w.run_system_once(gone).unwrap();
+            }
+            let lost = falls && oob != OutOfBounds::Nothing;
+            assert!([a, b].iter().all(|e| w.get_entity(*e).is_err() == lost) && w.get_entity(c).is_ok() && w.get_entity(d).is_ok(), "{falls} {oob:?}");
+            assert_eq!(w.resource::<Props>().physics.world.bodies.len(), if lost { bodies - 2 } else { bodies }, "{falls} {oob:?}");
+        }
     }
 
     #[test]

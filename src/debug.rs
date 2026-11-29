@@ -164,7 +164,11 @@
 //!   routes, or through a warp's ends; nav=1 draws the ways through warps
 //!   yellow), warpsize (W,L: how wide and long, m;
 //!   1.4,2.2 by default), warpway (one|two), warpframe (0|1: framed),
-//!   warpfalls (0|1: framed ones fall); those four are the spawn menu's
+//!   warpfalls (0|1: framed ones fall), warpstill (N,...: those pairs, by
+//!   their numbers, stay put all the same), warpground (1: each end stood
+//!   on the ground straight under its middle as the warp tool stands one,
+//!   its foot just over the ground there, or if it faces up or down laid on
+//!   the ground, turned to its slope); those four are the spawn menu's
 //!   warp tool's options too (spawn=warp, press=Right@N for each end,
 //!   turn= between; a click on a warp picks its pair), with warpflat (0|1:
 //!   an end aimed at a floor or a ceiling laid flat on it, not stood on it);
@@ -288,8 +292,11 @@
 //!   free glider rope chain (the ball and chain cannon's: in, or how much
 //!   chain's out, taut or winding, the ball's place and how far it is)
 //!   menus physics slowest warps (each warp's end, by entity: its middle,
-//!   which way its front faces, open or closed, its body fixed or free;
-//!   and how many ends the collision world has) views (how many live
+//!   which way its front faces, open or closed, its body fixed or free,
+//!   how fast it's going; and how many ends the collision world has)
+//!   bodies (each thing with a name that's simulated, a prop, a vehicle or
+//!   a warp's end, by name: its middle, how fast it's going and turning,
+//!   `warped` in the frame it went through a warp) views (how many live
 //!   pictures on warps there are at each depth, as last drawn: those on
 //!   the ends in sight, those seen in them...; then how many kept from the
 //!   frame before, at each depth) both (things standing
@@ -2164,6 +2171,7 @@ fn shoot(
             ("views", format!("views {:?} kept {:?}", pictures.depths(), pictures.kept())),
             ("both", format!("both {:?} {:.0} µs", doubles.census(), doubles.took())),
             ("things", things_line(&shot.named, &places, &creatures)),
+            ("bodies", bodies_line(&shot.named, &props, &warp_ends)),
             ("wall", format!("wall {:.3} s cpu {:.2} s", wall(), cpu())),
         ];
         if pictured {
@@ -2230,9 +2238,30 @@ fn things_line(named: &HashMap<String, Entity>, places: &Places, creatures: &Que
     format!("things [{}]", each.join(", "))
 }
 
+/// The log's `bodies`: each thing with a name (`as=NAME`, `d1`..., `w1a`...)
+/// that's in the simulation (a prop, a vehicle, a warp's end), by name:
+/// where its middle is, how fast it's going and turning, and `warped` if it
+/// went through a warp in this frame's steps.
+fn bodies_line(named: &HashMap<String, Entity>, props: &Props, ends: &Query<(Entity, &crate::warps::Warp)>) -> String {
+    let mut names: Vec<&String> = named.keys().collect();
+    names.sort();
+    let each: Vec<String> = names
+        .iter()
+        .filter_map(|n| {
+            let e = named[*n];
+            let h = props.body_of(e).or_else(|| ends.get(e).ok().map(|(_, w)| w.body))?;
+            let b = props.physics.world.bodies.get(h)?;
+            let warped = if props.physics.warped.iter().any(|(w, _)| *w == h) { " warped" } else { "" };
+            Some(format!("{n} {:.2?} going {:.2?} spin {:.2}{warped}", b.center_of_mass(), b.linvel(), b.angvel().length()))
+        })
+        .collect();
+    format!("bodies [{}]", each.join(", "))
+}
+
 /// The log's `warps`: each warp's end (by entity), its middle, which way
-/// its front faces, whether it's open (as the collision world has it) and
-/// whether its body's fixed; and how many ends the collision world has.
+/// its front faces, whether it's open (as the collision world has it),
+/// whether its body's fixed and how fast it's going; and how many ends the
+/// collision world has.
 fn warps_line(ends: &Query<(Entity, &crate::warps::Warp)>, props: &Props, world: &CollisionWorld) -> String {
     let mut all: Vec<(Entity, &crate::warps::Warp)> = ends.iter().collect();
     all.sort_by_key(|(e, _)| *e);
@@ -2242,7 +2271,8 @@ fn warps_line(ends: &Query<(Entity, &crate::warps::Warp)>, props: &Props, world:
             let (at, rot) = props.physics.pose(w.body).unwrap_or_default();
             let open = world.warps.find(e.to_bits()).is_some_and(|i| world.warps.open(i));
             let fixed = if props.physics.frozen(w.body) { "fixed" } else { "free" };
-            format!("{at:.2?} facing {:.2?} {} {fixed}", rot * Vec3::Z, if open { "open" } else { "closed" })
+            let going = props.physics.world.bodies.get(w.body).map_or(Vec3::ZERO, |b| b.linvel());
+            format!("{at:.2?} facing {:.2?} {} {fixed} going {going:.2?}", rot * Vec3::Z, if open { "open" } else { "closed" })
         })
         .collect();
     format!("warps {} gates [{}]", world.warps.gates().len(), each.join(", "))
@@ -2280,11 +2310,30 @@ fn cut_nav(shot: Res<Shot>, current: Option<ResMut<CurrentWorld>>, mut world: Re
     info!("navcut: {cut} edges cut");
 }
 
+/// An end put up by `warp=` with `warpground=1`, at `at` turned `rot`:
+/// stood on the ground straight under (or over) its middle as the warp
+/// tool stands one, its foot a little over the ground there (on a slope
+/// across it, a corner in the ground); or, if it faces up or down, laid on
+/// the ground as the tool lays one, turned to the slope there.
+fn grounded(world: &mut CollisionWorld, at: Vec3, rot: Quat, pair: crate::warps::Pair) -> (Vec3, Quat) {
+    let up = world.pull.up(at);
+    let (from, to) = (at + up * 30.0, at - up * 30.0);
+    let Some((t, normal)) = world.raycast_static(from, to) else { return (at, rot) };
+    let point = from.lerp(to, t);
+    let (half, thick) = (pair.half(), pair.bars().unwrap_or(0.0));
+    let normal = if normal.dot(up) < 0.0 { -normal } else { normal };
+    if (rot * Vec3::Z).dot(up).abs() > 0.7 {
+        let along = rot * Vec3::Y;
+        return (point + normal * (0.02 + thick * 0.5), crate::procedural::warp::facing(normal, along, along));
+    }
+    (point + up * (half.y + thick + 0.02), rot)
+}
+
 fn put_warps(
     mut commands: Commands,
     mut shot: ResMut<Shot>,
     player: Res<Player>,
-    world: Res<CollisionWorld>,
+    mut world: ResMut<CollisionWorld>,
     mut set: ParamSet<(Things, ResMut<Props>)>,
     looks: Option<Res<crate::warps::WarpLooks>>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -2301,6 +2350,7 @@ fn put_warps(
         frame: shot.get("warpframe") == Some("1"),
         falls: shot.get("warpfalls") == Some("1"),
     };
+    let on_ground = shot.get("warpground") == Some("1");
     // Where each end goes, as the names find things now.
     let mut placed = Vec::new();
     {
@@ -2319,7 +2369,8 @@ fn put_warps(
                 };
                 // (Facing nowhere in particular, at the start: north.)
                 let front = front.and_then(Vec3::try_normalize).unwrap_or(Vec3::NEG_Z);
-                poses.push((at, crate::procedural::warp::facing(front, up, Vec3::NEG_Z)));
+                let rot = crate::procedural::warp::facing(front, up, Vec3::NEG_Z);
+                poses.push(if on_ground { grounded(&mut world, at, rot, pair) } else { (at, rot) });
             }
             match poses[..] {
                 [a, b] => placed.push((k, a, b)),
@@ -2328,7 +2379,9 @@ fn put_warps(
         }
     }
     let mut props = set.p1();
+    let still: Vec<usize> = shot.get("warpstill").unwrap_or("").split(',').filter_map(|n| n.trim().parse().ok()).collect();
     for (k, a, b) in placed {
+        let pair = crate::warps::Pair { falls: pair.falls && !still.contains(&(k + 1)), ..pair };
         let [first, second] = crate::warps::spawn_pair(&mut commands, &looks, &mut meshes, &mut props, pair, a, b);
         shot.named.insert(format!("w{}a", k + 1), first);
         shot.named.insert(format!("w{}b", k + 1), second);
