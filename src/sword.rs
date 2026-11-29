@@ -62,9 +62,9 @@ impl Pace {
     }
 }
 
-/// How far either side of the crosshair the blade sweeps (radians), and how
-/// far the arc slants (high on the side it starts from).
-const ARC: f32 = 1.25;
+/// How far the arc the blade sweeps slants (radians: high on the side it
+/// starts from). (How far either side of the crosshair it sweeps is a
+/// setting, `sword_arc`.)
 const SLANT: f32 = 0.4;
 /// How hard a cut throws the one cut (m/s), and knocks a crate (newton
 /// seconds); and the most it throws anyone, however hard it's swung (m/s).
@@ -79,8 +79,10 @@ pub struct Swing {
     pub t: f32,
     /// Which way it went: from the right (1) or from the left (-1).
     pub side: f32,
-    /// How it goes (the weapon's it was begun with).
+    /// How it goes (the weapon's it was begun with), and how far either
+    /// side of the crosshair it sweeps (radians: as set when it began).
     pub pace: Pace,
+    pub arc: f32,
     /// How far through the cut it got last frame (0 to 1).
     done: f32,
     /// Those cut this swing (and which segment, of a centipede).
@@ -99,7 +101,7 @@ pub struct Swing {
 
 impl Default for Swing {
     fn default() -> Self {
-        Swing { t: 10.0, side: -1.0, pace: SWORD, done: 1.0, struck: Vec::new(), stopped: false, knocked: Vec::new(), bite: 0.0, halt: None, from: Held::REST }
+        Swing { t: 10.0, side: -1.0, pace: SWORD, arc: 1.25, done: 1.0, struck: Vec::new(), stopped: false, knocked: Vec::new(), bite: 0.0, halt: None, from: Held::REST }
     }
 }
 
@@ -127,10 +129,11 @@ impl Swing {
 }
 
 /// Which way the blade points (from the eye, in the view's own frame:
-/// -z ahead) `u` of the way through a swing from `side`: from out to that
-/// side and high, across the middle, out to the other side and low.
-pub fn blade(side: f32, u: f32) -> Vec3 {
-    let across = side * ARC * (2.0 * u - 1.0);
+/// -z ahead) `u` of the way through a swing from `side` that sweeps `arc`
+/// radians either side of the middle: from out to that side and high,
+/// across the middle, out to the other side and low.
+pub fn blade(side: f32, u: f32, arc: f32) -> Vec3 {
+    let across = side * arc * (2.0 * u - 1.0);
     Quat::from_rotation_z(side * SLANT) * (Quat::from_rotation_y(across) * Vec3::NEG_Z)
 }
 
@@ -142,34 +145,34 @@ pub struct Held {
     /// Where the fist is from where it rests, as it's seen in first person
     /// (m, at the default field of view).
     pub fist: Vec3,
-    /// Which way the forearm reaches, as near as the blade lets it (the
-    /// body's, seen in third person).
-    pub reach: Vec3,
-    /// Where that body's hand is, from the middle of its shoulders (m).
+    /// Where the body's hand is (seen in third person), from the middle of
+    /// its shoulders (m).
     pub hand: Vec3,
 }
 
 impl Held {
-    /// At rest: the blade up, ahead, leaning in a little.
-    pub const REST: Held = Held { blade: Vec3::new(-0.21974, 0.71914, -0.65921), fist: Vec3::ZERO, reach: Vec3::new(0.15, -0.75, -0.65), hand: Vec3::new(0.2, -0.38, -0.25) };
+    /// At rest, poised to swing: the blade up and back over the shoulder,
+    /// half way to lying flat, a little out to the side; the fist up in
+    /// front of the chest.
+    pub const REST: Held = Held { blade: Vec3::new(0.2795, 0.6888, 0.6689), fist: Vec3::new(0.01, 0.0, -0.05), hand: Vec3::new(0.2, -0.2, -0.3) };
 
     /// `u` of the way through the cut of a swing from `side`. The fist goes
     /// across with the blade, from high on that side to low on the other,
     /// furthest out ahead in the middle; the blade behind the fist at
     /// first, then whipped on past it.
-    pub fn cut(side: f32, u: f32) -> Held {
-        let across = side * ARC * (2.0 * u - 1.0);
+    pub fn cut(side: f32, u: f32, arc: f32) -> Held {
+        let across = side * arc * (2.0 * u - 1.0);
         let whip = (u - 0.09 * (std::f32::consts::TAU * u).sin()).clamp(0.0, 1.0);
         let fist = Vec3::new(-0.065 - 0.15 * across.sin(), 0.045 * (1.0 - 2.0 * u) - 0.015, -0.025 - 0.06 * across.cos());
-        let reach = Quat::from_rotation_y(0.75 * across) * Vec3::new(0.0, -0.1 - 0.4 * u, -1.0);
-        let hand = Quat::from_rotation_y(0.95 * across) * Vec3::new(0.0, -0.08 - 0.2 * u, -0.42);
-        Held { blade: blade(side, whip), fist, reach, hand }
+        // (The hand no further round than the arm reaches across the body.)
+        let hand = Quat::from_rotation_y((0.95 * across).clamp(-1.3, 1.3)) * Vec3::new(0.0, -0.08 - 0.2 * u, -0.42);
+        Held { blade: blade(side, whip, arc), fist, hand }
     }
 
     /// From this to `to`, `x` of the way.
     fn towards(self, to: Held, x: f32) -> Held {
         let blade = self.blade.normalize_or(Vec3::NEG_Z).slerp(to.blade.normalize_or(Vec3::NEG_Z), x);
-        Held { blade, fist: self.fist.lerp(to.fist, x), reach: self.reach.lerp(to.reach, x), hand: self.hand.lerp(to.hand, x) }
+        Held { blade, fist: self.fist.lerp(to.fist, x), hand: self.hand.lerp(to.hand, x) }
     }
 }
 
@@ -189,14 +192,14 @@ pub fn held(swing: &Swing) -> Held {
     }
     if let Some((u, at)) = swing.halt {
         let x = (t - at) / (over - at);
-        return Held::cut(swing.side, u - 0.16 * ease(x * 5.0)).towards(Held::REST, ease(x));
+        return Held::cut(swing.side, u - 0.16 * ease(x * 5.0), swing.arc).towards(Held::REST, ease(x));
     }
     if t < pace.cut.0 {
-        swing.from.towards(Held::cut(swing.side, 0.0), ease(t / pace.cut.0))
+        swing.from.towards(Held::cut(swing.side, 0.0, swing.arc), ease(t / pace.cut.0))
     } else if t <= pace.cut.1 {
-        Held::cut(swing.side, pace.progress(t))
+        Held::cut(swing.side, pace.progress(t), swing.arc)
     } else {
-        Held::cut(swing.side, 1.0).towards(Held::REST, ease((t - pace.cut.1) / (over - pace.cut.1)))
+        Held::cut(swing.side, 1.0, swing.arc).towards(Held::REST, ease((t - pace.cut.1) / (over - pace.cut.1)))
     }
 }
 
@@ -262,6 +265,7 @@ pub fn wield(
         player.aim_hold = AIM_HOLD;
         s.from = self::held(s);
         (s.t, s.side, s.pace, s.done, s.stopped, s.bite, s.halt) = (0.0, -s.side, pace, 0.0, false, 0.0, None);
+        s.arc = settings.sword_arc.to_radians();
         s.struck.clear();
         s.knocked.clear();
         // (The hammer's heavier: lower, a whoosh.)
@@ -288,9 +292,9 @@ pub fn wield(
     let steps = ((u - s.done) / 0.04).ceil().max(1.0) as usize;
     'sweep: for k in 1..=steps {
         let at = s.done + (u - s.done) * k as f32 / steps as f32;
-        let dir = look * blade(s.side, at);
+        let dir = look * blade(s.side, at, s.arc);
         // Which way the blade's moving there: across, towards the other side.
-        let sweep = (look * blade(s.side, (at + 0.02).min(1.0)) - look * blade(s.side, (at - 0.02).max(0.0))).normalize_or(dir);
+        let sweep = (look * blade(s.side, (at + 0.02).min(1.0), s.arc) - look * blade(s.side, (at - 0.02).max(0.0), s.arc)).normalize_or(dir);
         // (Thrown up a little too, the harder the more, to clear the ground
         // rather than plough along it.)
         let (flat, lift) = (player.frame.flat(dir).normalize_or_zero(), player.up() * (0.15 * (force.min(60.0) - 1.0) / 59.0));
@@ -421,11 +425,16 @@ mod tests {
         // Before the cut it's held out to the side it swings from, high;
         // through the middle on the way; out the other side, low, after.
         for side in [1.0f32, -1.0] {
-            let (start, middle, end) = (blade(side, 0.0), blade(side, 0.5), blade(side, 1.0));
+            let (start, middle, end) = (blade(side, 0.0, 1.25), blade(side, 0.5, 1.25), blade(side, 1.0, 1.25));
             assert!(start.x * side > 0.8 && start.y > 0.2, "{side}: {start}");
             assert!(middle.distance(Vec3::NEG_Z) < 1e-4, "{side}: {middle}");
             assert!(end.x * side < -0.8 && end.y < -0.2, "{side}: {end}");
+            // Set narrower, it starts and ends nearer the middle.
+            let narrow = blade(side, 0.0, 0.5);
+            assert!(narrow.angle_between(Vec3::NEG_Z) < start.angle_between(Vec3::NEG_Z) - 0.5 && (narrow.angle_between(Vec3::NEG_Z) - 0.5).abs() < 1e-3);
         }
+        // (As wide as the setting says, by default as it always was, about.)
+        assert!((PlayerSettings::default().sword_arc.to_radians() - 1.25).abs() < 0.01);
         for pace in [SWORD, HAMMER] {
             assert_eq!((pace.progress(0.0), pace.progress(pace.whole)), (0.0, 1.0));
             let half = pace.progress((pace.cut.0 + pace.cut.1) * 0.5);
@@ -525,7 +534,7 @@ mod tests {
         }
         let (u, side) = met.expect("met the wall");
         assert!(u > 0.0 && u < 0.5, "met it {u} of the way across");
-        let there = blade(side, u);
+        let there = blade(side, u, w.resource::<Swing>().arc);
         assert!(after[0].blade.angle_between(there) < 0.25, "{} just after meeting it at {there}", after[0].blade);
         // (How far out to the side it came from: no less than where it
         // stopped, for the next few frames, and more.)
@@ -593,7 +602,7 @@ mod tests {
                 frames += 1;
                 assert!(frames < 600, "never done");
             }
-            assert!(last.blade.distance(Held::REST.blade) < 1e-4 && last.fist == Vec3::ZERO);
+            assert!(last.blade.distance(Held::REST.blade) < 1e-4 && last.fist == Held::REST.fist);
         }
     }
 

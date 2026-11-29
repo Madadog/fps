@@ -370,9 +370,11 @@ pub struct PlayerSettings {
     /// The railgun's kick: how fast each shot shoves the player back (m/s).
     pub rail_kick: f32,
     /// The sword: how much a swing hurts each one it cuts, and how far it
-    /// reaches from the eye (m).
+    /// reaches from the eye (m: the radius of the swing).
     pub sword_damage: f32,
     pub sword_reach: f32,
+    /// How far either side of the crosshair a swing sweeps (degrees).
+    pub sword_arc: f32,
     /// The hammer (swung as the sword is and as far, but slower, hurting
     /// more: see [`sword`]): how many times as hard it knocks whoever it
     /// hits.
@@ -609,6 +611,7 @@ impl Default for PlayerSettings {
             rail_kick: 9.0,
             sword_damage: 55.0,
             sword_reach: 2.4,
+            sword_arc: 72.0,
             hammer_knock: 10.0,
             bow_speed: 60.0,
             bow_damage: 90.0,

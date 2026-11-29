@@ -1767,8 +1767,11 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
             ui.add(egui::Slider::new(&mut p.sword_damage, 5.0..=300.0).text("for each one cut"))
                 .on_hover_text(format!("The hammer's slower, and hurts {}× as much.", crate::sword::HAMMER_HURTS));
         });
-        row(ui, "Reach", |ui| {
-            ui.add(egui::Slider::new(&mut p.sword_reach, 1.2..=5.0).suffix(" m"));
+        row(ui, "Swing radius", |ui| {
+            ui.add(egui::Slider::new(&mut p.sword_reach, 1.2..=5.0).suffix(" m").text("how far it reaches"));
+        });
+        row(ui, "Swing width", |ui| {
+            ui.add(egui::Slider::new(&mut p.sword_arc, 20.0..=170.0).suffix("°").text("to either side").fixed_decimals(0));
         });
         row(ui, "Hammer knockback", |ui| {
             ui.add(egui::Slider::new(&mut p.hammer_knock, 1.0..=50.0).suffix("×").text("the sword's").logarithmic(true));
