@@ -180,6 +180,8 @@ pub struct Props {
     /// Which prop each of [`CollisionWorld::boxes`] is (the first so many;
     /// the vehicles' come after).
     order: Vec<Entity>,
+    /// And what each of those is made of.
+    stuffs: Vec<Stuff>,
     /// Knocks for the next step: box, point, impulse.
     kicks: Vec<(u32, Vec3, Vec3)>,
     /// Which vehicle each of the boxes after the props' is (as
@@ -285,6 +287,12 @@ impl Props {
     /// The prop that box `body` of [`CollisionWorld::boxes`] is.
     pub fn entity(&self, body: u32) -> Option<Entity> {
         self.order.get(body as usize).copied()
+    }
+
+    /// What the prop that box `body` of [`CollisionWorld::boxes`] is is
+    /// made of (not a prop: none).
+    pub fn stuff(&self, body: u32) -> Option<Stuff> {
+        self.stuffs.get(body as usize).copied()
     }
 
     /// The vehicle box `body` of [`CollisionWorld::boxes`] is one of.
@@ -927,6 +935,7 @@ pub(crate) fn simulate(
     // Touches and knocks name last frame's boxes: the props', then the
     // vehicles' (not here), then the bars of warps' frames.
     let order = std::mem::take(&mut state.order);
+    state.stuffs.clear();
     let bars: Vec<Option<RigidBodyHandle>> = state.frames.iter().map(|e| state.physics.warp_body(e.to_bits())).collect();
     let first_bar = order.len() + state.riders.len();
     let body = |k: u32| match order.get(k as usize) {
@@ -1025,7 +1034,8 @@ pub(crate) fn simulate(
             commands.entity(id).despawn();
             continue;
         }
-        // Those that hit something hard: a thud, deeper for the bigger ones.
+        // Those that hit something hard: a thud, as what it's made of
+        // sounds, deeper for the bigger ones.
         // (Not the one the gravity gun is pulling about.) What it fell in
         // the frame is no knock: a frame of Rapier's gravity in a level
         // world, of the field's pull on it in another (none, asleep).
@@ -1037,7 +1047,7 @@ pub(crate) fn simulate(
         let felt = !frozen && !still && grip.held() != Some(id);
         if knock > THUD && was.length() > 2.5 && felt {
             let size = prop.shape.size();
-            sfx.cue(Sound::Thud, Some(solid.pos), (knock / 14.0).clamp(0.25, 1.2), (1.1 / size.sqrt()).clamp(0.6, 1.6));
+            sfx.cue(Sound::thud(prop.stuff), Some(solid.pos), (knock / 14.0).clamp(0.25, 1.2), (1.1 / size.sqrt()).clamp(0.6, 1.6));
         }
         // Hard enough, it's hurt (rammed by a vehicle, thrown into a wall).
         if knock > KNOCK_SAFE && felt && !kicked.contains(&prop.body) && prop.health.is_finite() {
@@ -1059,6 +1069,7 @@ pub(crate) fn simulate(
         tf.set_if_neq(Transform { translation: solid.pos, rotation: solid.rot, scale: tf.scale });
         world.boxes_mut().push(solid);
         state.order.push(id);
+        state.stuffs.push(prop.stuff);
     }
     // What those going fast hit, of the props and the vehicles: hurt as hard
     // as it was hit, the two closing as they were before (a prop by the
@@ -1163,7 +1174,7 @@ fn break_props(
         let up = state.physics.field().up(solid.pos);
         let burst = if matches!(stuff, Stuff::Crate | Stuff::Wood) { crate::effects::Burst::Splinters } else { crate::effects::Burst::Dust };
         effects.burst(burst, solid.pos, blow.normalize_or(up));
-        sfx.cue(Sound::CrateBreak, Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
+        sfx.cue(Sound::broken(stuff), Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
         let unit = |rng: &mut crate::maze::Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
         let pieces: Vec<Arc<Vec<ShardLook>>>;
         let chosen: Vec<&ShardLook> = match (shape, stuff) {

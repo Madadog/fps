@@ -6910,7 +6910,12 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     for _ in (0..3).filter(|_| v.kind.burns()) {
         b.effects.burst(Burst::Soot, middle + v.frame.out(Vec3::new(rand(), 0.3 * rand().abs(), rand()) * 0.8), up);
     }
-    b.sfx.cue(Sound::Crash, Some(middle), 1.0, 0.8);
+    // (A wreck's panels and parts coming down; the skateboard's deck
+    // snapping.)
+    match v.kind.burns() {
+        true => b.sfx.at(Sound::Wreck, middle),
+        false => b.sfx.cue(Sound::WoodBreak, Some(middle), 0.8, 1.3),
+    }
     b.commands.entity(e).despawn();
 }
 

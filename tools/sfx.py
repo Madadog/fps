@@ -16,7 +16,7 @@ import sys
 import zlib
 
 import numpy as np
-from scipy.signal import butter, fftconvolve, sosfilt
+from scipy.signal import butter, fftconvolve, iirpeak, lfilter, sosfilt
 
 SR = 48000
 
@@ -309,6 +309,125 @@ def crate_break(rng):
     return fade(room(rng, sat(out, 1.6), 0.06, 0.06), 0.04)
 
 
+def struck(rng, n, parts, tick, thump=0.0, spread=0.03):
+    """Something solid knocked: what it rings with (`parts`), the tick of
+    the blow (between which Hz, seconds, how loud) and the weight of it
+    landing (`thump`)."""
+    x = unit(modes(n, [(f * (1.0 + spread * rng.standard_normal()), tau, amp) for f, tau, amp in parts], 0.0004))
+    x += tick[3] * unit(bp(white(rng, n), tick[0], tick[1])) * decay(n, tick[2], 0.0002)
+    return x + thump * tone(n, 78, 50, 0.03) * decay(n, 0.045, 0.002)
+
+
+WOOD = ((140, 0.05, 0.7), (310, 0.04, 1.0), (560, 0.03, 0.8), (920, 0.02, 0.6), (1500, 0.012, 0.4), (2300, 0.008, 0.25))
+STONE = ((800, 0.012, 1.0), (1700, 0.008, 0.8), (2900, 0.006, 0.6), (4300, 0.004, 0.4))
+STEEL = ((220, 0.14, 0.5), (517, 0.24, 1.0), (893, 0.2, 0.8), (1340, 0.17, 0.7), (1987, 0.14, 0.55), (2750, 0.1, 0.4), (3610, 0.08, 0.3), (4720, 0.05, 0.2))
+ICE = ((1100, 0.03, 1.0), (2300, 0.025, 0.8), (3700, 0.018, 0.6), (5200, 0.012, 0.4), (7400, 0.008, 0.25))
+
+
+def thud_wood(rng):
+    """A block of wood knocked: solid, a tock."""
+    return fade(struck(rng, secs(0.22), WOOD, (300, 4000, 0.004, 0.5), 0.5), 0.03)
+
+
+def thud_stone(rng):
+    """Stone knocked: a hard clack, heavy, and a little grit."""
+    n = secs(0.22)
+    out = struck(rng, n, STONE, (500, 5500, 0.007, 1.0), 0.45)
+    for _ in range(10):
+        place(out, unit(click(rng, 1500, 6000, 0.001)), 0.01 + rng.exponential(0.04), 0.1 * rng.random())
+    return fade(out, 0.03)
+
+
+def thud_steel(rng):
+    """Steel knocked: a clank, ringing on a little."""
+    n = secs(0.6)
+    return fade(room(rng, struck(rng, n, STEEL, (1200, 9000, 0.002, 0.8), 0.6, 0.01), 0.08, 0.06), 0.1)
+
+
+def thud_rubber(rng):
+    """Rubber bouncing off something: a dull, springy bomp."""
+    n = secs(0.25)
+    out = tone(n, 230, 115, 0.025) * decay(n, 0.05, 0.003)
+    out += 0.5 * modes(n, [(410, 0.035, 1.0), (640, 0.02, 0.5)], 0.003)
+    out += 0.45 * unit(lp(white(rng, n), 900)) * decay(n, 0.014, 0.002)
+    return fade(out, 0.03)
+
+
+def thud_ice(rng):
+    """Ice knocked: bright and hard, a clink."""
+    return fade(struck(rng, secs(0.2), ICE, (2000, 12000, 0.002, 0.8), 0.15), 0.03)
+
+
+def thud_foam(rng):
+    """Foam landing: hardly more than a pat."""
+    n = secs(0.16)
+    out = unit(lp(hp(white(rng, n), 120), 1000)) * decay(n, 0.022, 0.004)
+    out += 0.4 * tone(n, 130, 90, 0.02) * decay(n, 0.03, 0.005)
+    return fade(out, 0.03)
+
+
+def wood_break(rng):
+    """A block of wood broken: a heavy crack, the grain splitting, and
+    the pieces dropping."""
+    n = secs(0.8)
+    out = np.zeros(n)
+    m = secs(0.3)
+    place(out, struck(rng, m, WOOD, (300, 5000, 0.006, 1.0), 1.0), 0.0, 1.0)
+    place(out, unit(bp(white(rng, m), 400, 4500)) * decay(m, 0.03) * (0.4 + 0.6 * rough(rng, m, 300)), 0.0, 0.8)
+    # The grain letting go: cracks one after another, slowing.
+    at = 0.01
+    for k in range(18):
+        at += rng.exponential(0.006 + 0.003 * k)
+        place(out, unit(click(rng, 500, 5000, rng.uniform(0.001, 0.004))), at, rng.uniform(0.3, 0.8) * np.exp(-at / 0.2))
+        f = log_uniform(rng, 250, 1200)
+        place(out, modes(m, [(f, 0.015, 1.0), (f * 2.3, 0.008, 0.5)]), at, 0.4 * np.exp(-at / 0.2))
+    for _ in range(5):
+        at = rng.uniform(0.28, 0.62)
+        place(out, struck(rng, m, WOOD, (300, 4000, 0.004, 0.5), 0.3, 0.1), at, rng.uniform(0.15, 0.3) * (0.95 - at))
+    return fade(room(rng, sat(out, 1.6), 0.06, 0.06), 0.04)
+
+
+def ice_break(rng):
+    """Ice shattering: a crack, a crunch as it goes to pieces, and the
+    lumps of it skittering."""
+    n = secs(0.9)
+    out = np.zeros(n)
+    m = secs(0.25)
+    place(out, unit(hp(white(rng, m), 900)) * decay(m, 0.005, 0.0002), 0.0, 1.0)
+    place(out, unit(bp(white(rng, m), 900, 8000)) * decay(m, 0.045) * (0.3 + 0.7 * rough(rng, m, 350)), 0.0, 0.8)
+    place(out, tone(m, 90, 55, 0.03) * decay(m, 0.04, 0.002), 0.0, 0.4)
+    for _ in range(40):
+        f0 = log_uniform(rng, 900, 4500)
+        place(out, shard(rng, f0, rng.uniform(0.008, 0.03), m), rng.exponential(0.045), 0.25 * rng.uniform(0.25, 1.0))
+    for _ in range(12):
+        at = 0.15 + rng.exponential(0.16)
+        loud = 0.22 * rng.uniform(0.3, 1.0) * np.exp(-at / 0.4)
+        gap = rng.uniform(0.04, 0.09)
+        for _ in range(rng.integers(1, 4)):
+            place(out, struck(rng, m, ICE, (2000, 12000, 0.002, 0.8), 0.2, 0.15), at, loud)
+            at += gap
+            gap *= 0.6
+            loud *= 0.5
+    return fade(room(rng, out, 0.06, 0.06, 600, 8000), 0.04)
+
+
+def foam_break(rng):
+    """Foam snapped apart: a dry snap, a squeak, and it crumbling."""
+    n = secs(0.45)
+    out = np.zeros(n)
+    m = secs(0.2)
+    place(out, unit(bp(white(rng, m), 600, 6000)) * decay(m, 0.012, 0.0005), 0.0, 1.0)
+    place(out, tone(m, 180, 110, 0.02) * decay(m, 0.03, 0.002), 0.0, 0.15)
+    for at, f in ((0.02, 1700), (0.07, 2300)):
+        k = secs(0.05)
+        squeak = tone(k, f, f * 1.35, 0.03) * np.hanning(k) * (0.5 + 0.5 * rough(rng, k, 400))
+        place(out, squeak, at, 0.12)
+    for _ in range(90):
+        at = 0.01 + rng.exponential(0.08)
+        place(out, unit(click(rng, 1500, 8000, rng.uniform(0.0005, 0.002))), at, 0.3 * rng.random() ** 2 * np.exp(-at / 0.15))
+    return fade(out, 0.04)
+
+
 # Blows and falls.
 
 
@@ -373,23 +492,50 @@ def door(rng):
     return fade(out, 0.03)
 
 
+PANEL = ((287, 0.25, 1.0), (431, 0.22, 0.8), (613, 0.18, 0.7), (947, 0.14, 0.5), (1380, 0.1, 0.4), (1930, 0.08, 0.3), (2710, 0.06, 0.2), (3650, 0.05, 0.12))
+
+
+def crunch(rng, n, pitch=1.0):
+    """Something of sheet steel run into: the blow, its panels crumpling
+    and ringing (`pitch` times as high)."""
+    out = 0.5 * tone(n, 76 * pitch, 40 * pitch, 0.06) * decay(n, 0.12, 0.002)
+    out += unit(bp(white(rng, n), 180 * pitch, 4500 * pitch)) * decay(n, 0.11, 0.001) * (0.35 + 0.65 * rough(rng, n, 400))
+    return out + 0.4 * unit(modes(n, [(f * pitch, tau / pitch, amp) for f, tau, amp in PANEL]))
+
+
 def crash(rng):
     """A car running into something: the blow, its panels crumpling and
-    ringing, and bits coming down after."""
-    n = secs(0.8)
-    out = 0.5 * tone(n, 76, 40, 0.06) * decay(n, 0.12, 0.002)
-    crunch = unit(bp(white(rng, n), 180, 4500)) * decay(n, 0.11, 0.001) * (0.35 + 0.65 * rough(rng, n, 400))
-    out += crunch
-    panel = [(287, 0.25, 1.0), (431, 0.22, 0.8), (613, 0.18, 0.7), (947, 0.14, 0.5), (1380, 0.1, 0.4), (1930, 0.08, 0.3), (2710, 0.06, 0.2), (3650, 0.05, 0.12)]
-    out += 0.4 * unit(modes(n, panel))
-    m = secs(0.15)
+    ringing."""
+    n = secs(0.6)
+    return fade(room(rng, sat(crunch(rng, n), 2.4), 0.1, 0.09), 0.08)
+
+
+def wreck(rng):
+    """A wreck falling apart: its panels giving way one after another,
+    and the bits of it coming down, ringing and rattling."""
+    n = secs(1.5)
+    out = sat(crunch(rng, n, 0.8), 2.4)
+    m = secs(0.5)
+    for at, loud in ((0.11, 0.6), (0.27, 0.4)):
+        place(out, sat(crunch(rng, m, rng.uniform(1.1, 1.5)), 2.0), at, loud)
+    # Its parts landing: each a clank, bouncing once or twice.
     for _ in range(9):
-        at = rng.uniform(0.25, 0.68)
-        f = log_uniform(rng, 1500, 5200)
-        bit = modes(m, [(f, 0.02, 1.0), (f * 1.52, 0.014, 0.6), (f * 2.4, 0.01, 0.4)])
-        place(out, bit, at, 0.1 * rng.uniform(0.4, 1.0))
-        place(out, unit(click(rng, 2000, 9000, 0.001)), at, 0.06)
-    return fade(room(rng, sat(out, 2.4), 0.1, 0.09), 0.05)
+        at = rng.uniform(0.3, 1.0)
+        f = log_uniform(rng, 350, 1500)
+        loud = rng.uniform(0.12, 0.3) * (1.3 - at)
+        for _ in range(rng.integers(1, 4)):
+            part = modes(m, [(f, 0.06, 1.0), (f * 1.52, 0.05, 0.7), (f * 2.4, 0.035, 0.5), (f * 3.7, 0.02, 0.3)])
+            place(out, unit(part), at, loud)
+            place(out, unit(click(rng, 800, 6000, 0.002)), at, 0.5 * loud)
+            at += rng.uniform(0.06, 0.14)
+            loud *= 0.5
+    # And the small bits: bolts, glass.
+    for _ in range(22):
+        at = rng.uniform(0.2, 1.3)
+        f = log_uniform(rng, 1800, 6000)
+        place(out, modes(m, [(f, 0.02, 1.0), (f * 1.52, 0.014, 0.6), (f * 2.4, 0.01, 0.4)]), at, 0.07 * rng.uniform(0.3, 1.0) * (1.5 - at))
+        place(out, unit(click(rng, 2000, 9000, 0.001)), at, 0.04)
+    return fade(room(rng, out, 0.12, 0.1), 0.1)
 
 
 # Bangs.
@@ -457,8 +603,8 @@ def board_roll(rng):
 
     def shape(f):
         deck = peak_at(f, 240, 50, 1.6) * peak_at(f, 510, 90, 1.2) * peak_at(f, 880, 140, 0.8)
-        bearings = peak_at(f, 2900, 160, 1.5) * peak_at(f, 4300, 250, 1.0)
-        return band(f, 150, 1200, 1.0) * deck * bearings * band(f, 30, 6000, 2.0)
+        bearings = peak_at(f, 2900, 160, 0.6)
+        return band(f, 120, 700, 1.0) * deck * bearings * band(f, 30, 3200, 2.0)
 
     grain = loop_noise(rng, n, lambda f: band(f, 2, 45, 1.5))
     out = loop_noise(rng, n, shape) * (1.0 + 0.3 * grain)
@@ -516,6 +662,114 @@ def board_push(rng):
     return fade(out, 0.05)
 
 
+# Engines, each going round at a steady speed (the game plays it faster and
+# slower as it revs).
+
+
+def steady(x, n, work):
+    """`work` done to `x` (`n` samples that go round) as it would be had it
+    gone round for ever: what comes out goes round too."""
+    return work(np.tile(x, 3))[-n:]
+
+
+def engine(rng, cycle, fires, pipes, top, rasp, uneven=0.07, edge=1.5, length=2.0):
+    """An engine at `cycle` turns of its whole cycle a second (every
+    cylinder firing once in each): `fires` are when in the cycle each
+    does (a share of it) and how hard; `pipes` what its exhaust rings at
+    (Hz, how sharply, how loud); nothing above `top` Hz; `rasp` how much of
+    the roughness of each firing is heard (how loud, from Hz, to Hz);
+    `edge` how much its higher parts are brought out."""
+    n = secs(length)
+    turns = int(round(cycle * length))
+    pulses = np.zeros(n)
+    for turn in range(turns):
+        lump = 1.0 + uneven * rng.standard_normal()
+        for when, hard in fires:
+            at = ((turn + when + 0.004 * rng.standard_normal()) / turns * n) % n
+            i, part = int(at), at - int(at)
+            loud = hard * lump * (1.0 + uneven * rng.standard_normal())
+            pulses[i] += loud * (1.0 - part)
+            pulses[(i + 1) % n] += loud * part
+
+    def exhaust(x):
+        # (Each firing a push of gas, then the pipe ringing with it.)
+        push = lp(x, 2.0 * cycle * len(fires), 2)
+        out = 0.5 * push
+        for f, q, loud in pipes:
+            b, a = iirpeak(f, q, fs=SR)
+            out = out + loud * lfilter(b, a, push)
+        out = hp(out, 28)
+        return lp(out + edge * hp(out, 300), top)
+
+    out = sat(steady(pulses, n, exhaust), 1.8)
+    # The roughness of it: noise let out with each firing.
+    gate = unit(steady(pulses, n, lambda x: lp(np.abs(x), 90, 1)))
+    hiss = steady(white(rng, n), n, lambda x: bp(x, rasp[1], rasp[2]))
+    out += rasp[0] * unit(hiss * (0.25 + 0.75 * gate))
+    return out
+
+
+def engine_sedan(rng):
+    """A car's: four cylinders, evenly, smooth."""
+    fires = ((0.0, 1.0), (0.25, 0.92), (0.5, 1.05), (0.75, 0.9))
+    return engine(rng, 20, fires, ((95, 5, 1.6), (210, 6, 1.6), (480, 5, 1.2), (1100, 4, 0.7)), 2200, (0.1, 400, 2500), 0.05, 2.0)
+
+
+def engine_jeep(rng):
+    """The jeep's: eight, each bank's pipe getting them unevenly, a
+    burble."""
+    hard = (1.0, 0.5, 1.0, 1.0, 0.5, 1.0, 0.5, 0.5)
+    fires = tuple((k / 8, h) for k, h in enumerate(hard))
+    return engine(rng, 13, fires, ((70, 5, 1.8), (150, 6, 1.8), (330, 5, 1.3), (800, 4, 0.8)), 1800, (0.16, 250, 2000), 0.09, 2.0)
+
+
+def engine_motorcycle(rng):
+    """The motorcycle's: two, one soon after the other, then a gap; raspy."""
+    fires = ((0.0, 1.0), (0.375, 0.88))
+    return engine(rng, 38, fires, ((160, 5, 1.5), (420, 6, 1.8), (950, 6, 1.5), (2100, 5, 1.0)), 4500, (0.2, 700, 5000), 0.08, 6.0)
+
+
+def engine_arthropod(rng):
+    """The arthropod's motors: a whine over a hum, with their gears."""
+    n = secs(2.0)
+    t = clock(n)
+    # (Wavering a little, each waver a whole number of times round.)
+    waver = 1.0 + 0.004 * np.sin(2 * np.pi * 3 * t / 2.0) + 0.003 * np.sin(2 * np.pi * 7 * t / 2.0 + 1.0)
+    turn = 2 * np.pi * np.cumsum(waver) / SR
+    turn *= round(turn[-1] / (2 * np.pi) * 420 * 2) / (turn[-1] / (2 * np.pi) * 420 * 2)
+    out = np.zeros(n)
+    for k, loud in ((1, 1.0), (2, 0.55), (3, 0.3), (6, 0.22), (12, 0.08)):
+        out += loud * np.sin(420 * k * turn + rng.uniform(0, 6.28))
+    out *= 0.8 + 0.2 * loop_noise(rng, n, lambda f: band(f, 3, 30, 1.5))
+    out += 0.5 * np.sin(2 * np.pi * 105 * t) + 0.25 * np.sin(2 * np.pi * 210 * t)
+    gears = loop_noise(rng, n, lambda f: peak_at(f, 1330, 40, 30.0) * peak_at(f, 2660, 70, 12.0) * band(f, 600, 5000, 2.0))
+    out = unit(out) + 0.35 * gears
+    return out
+
+
+def rotor(rng):
+    """The helicopter: its blades beating the air, the engine's whine over
+    them, and its tail rotor's buzz."""
+    n = secs(2.0)
+    t = clock(n)
+    beats = 24
+    hits = np.zeros(n)
+    for k in range(beats):
+        at = int(((k + 0.03 * rng.standard_normal()) / beats * n) % n)
+        hits[at] += 1.0 + 0.08 * rng.standard_normal()
+    # Each blade's beat: the thump of it, and the air torn after.
+    k = secs(0.07)
+    shape = np.exp(-0.5 * ((clock(k) - 0.02) / 0.009) ** 2)
+    swell = unit(steady(hits, n, lambda x: fftconvolve(x, shape)[: len(x)]))
+    thump = unit(steady(hits, n, lambda x: hp(lp(x, 85, 2), 30)))
+    air = steady(white(rng, n), n, lambda x: bp(x, 250, 2600))
+    out = 1.0 * thump + 0.55 * unit(air * (0.12 + 0.88 * swell))
+    out += 0.07 * (np.sin(2 * np.pi * 3100 * t) + 0.6 * np.sin(2 * np.pi * 4650 * t)) * (0.85 + 0.15 * loop_noise(rng, n, lambda f: band(f, 2, 20, 1.5)))
+    out += 0.12 * loop_noise(rng, n, lambda f: band(f, 1800, 7000, 1.5))
+    buzz = sum(np.sin(2 * np.pi * 96 * j * t) / j for j in range(1, 9))
+    return out + 0.05 * unit(buzz)
+
+
 # Each sound: what makes it, and how loud its loudest moment is (of full).
 SOUNDS = {
     "splash": (splash, 0.9),
@@ -530,6 +784,21 @@ SOUNDS = {
     "stomp": (stomp, 0.65),
     "door": (door, 0.55),
     "crash": (crash, 0.8),
+    "wreck": (wreck, 0.85),
+    "thud_wood": (thud_wood, 0.85),
+    "thud_stone": (thud_stone, 0.85),
+    "thud_steel": (thud_steel, 0.8),
+    "thud_rubber": (thud_rubber, 0.75),
+    "thud_ice": (thud_ice, 0.7),
+    "thud_foam": (thud_foam, 0.35),
+    "wood_break": (wood_break, 0.9),
+    "ice_break": (ice_break, 0.9),
+    "foam_break": (foam_break, 0.6),
+    "engine_sedan": (engine_sedan, 0.45),
+    "engine_jeep": (engine_jeep, 0.6),
+    "engine_motorcycle": (engine_motorcycle, 0.55),
+    "engine_arthropod": (engine_arthropod, 0.4),
+    "rotor": (rotor, 0.8),
     "gun_fire": (gun_fire, 0.9),
     "shotgun_fire": (shotgun_fire, 0.8),
     "smg_fire": (smg_fire, 0.7),

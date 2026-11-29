@@ -1090,7 +1090,7 @@ pub fn crush(
                 }
             }
             recent.push((cube, h.who, 0.5));
-            sfx.cue(Sound::Thud, Some(on_cube), (closing / 15.0).clamp(0.4, 1.3), 1.0);
+            sfx.cue(state.stuff(k as u32).map_or(Sound::Thud, Sound::thud), Some(on_cube), (closing / 15.0).clamp(0.4, 1.3), 1.0);
             state.kick(k as u32, on_cube, -towards * (closing * 0.6 * obb.mass.min(80.0)));
         }
     }

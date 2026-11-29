@@ -11,7 +11,8 @@
 //! oldest gives way.
 //!
 //! A few sounds go on and on, louder and higher as what makes them does: the
-//! engine of whatever's being driven (by its revs), its tyres sliding, the
+//! engine of whatever's being driven (each kind's its own, by its revs), its
+//! tyres sliding, the
 //! helicopter's rotor, the surfboard's hum and the gravity gun's, the
 //! skateboard's wheels rolling (and scraping, slid sideways or braked with a
 //! foot). Those play all the time, silent (and paused) while there's nothing
@@ -35,6 +36,7 @@ use crate::enemies::Species;
 use crate::gravity::Grip;
 use crate::player::{MoveMode, Player};
 use crate::vehicles::{Driving, Kind, Ride, Vehicle};
+use crate::physics::Stuff;
 use crate::{GameState, PlayerSettings};
 
 /// How much the mixer shrinks the world: sounds are as loud as they are
@@ -139,11 +141,21 @@ sounds! {
     PickupAmmo = "pickup_ammo" @ 0.5,
     PickupHealth = "pickup_health" @ 0.5,
     Win = "win" @ 0.6,
-    // Things.
+    // Things: knocked, each as what it's made of sounds, and broken.
     Thud = "crate_thud" @ 0.6,
+    ThudWood = "thud_wood" @ 0.6,
+    ThudStone = "thud_stone" @ 0.65,
+    ThudSteel = "thud_steel" @ 0.6,
+    ThudRubber = "thud_rubber" @ 0.55,
+    ThudIce = "thud_ice" @ 0.5,
+    ThudFoam = "thud_foam" @ 0.5,
     CrateBreak = "crate_break" @ 0.7,
+    WoodBreak = "wood_break" @ 0.7,
+    IceBreak = "ice_break" @ 0.7,
+    FoamBreak = "foam_break" @ 0.6,
     GlassBreak = "glass_break" @ 0.6,
     Crash = "crash" @ 0.8,
+    Wreck = "wreck" @ 0.9,
     GearChange = "gear_change" @ 0.35,
     Door = "door" @ 0.5,
     Horn = "horn" @ 0.7,
@@ -153,14 +165,62 @@ sounds! {
     BoardLand = "board_land" @ 0.6,
     BoardPush = "board_push" @ 0.4,
     // Going on and on.
-    Engine = "engine" @ 0.5,
+    EngineSedan = "engine_sedan" @ 0.5,
+    EngineJeep = "engine_jeep" @ 0.55,
+    EngineMotorcycle = "engine_motorcycle" @ 0.5,
+    EngineArthropod = "engine_arthropod" @ 0.4,
     Skid = "skid" @ 0.4,
     Rotor = "rotor" @ 0.7,
     BoardHum = "board_hum" @ 0.3,
     GravityHum = "gravity_hum" @ 0.3,
     Wind = "wind" @ 0.5,
-    BoardRoll = "board_roll" @ 0.55,
+    BoardRoll = "board_roll" @ 0.3,
     BoardScrape = "board_scrape" @ 0.4,
+}
+
+impl Sound {
+    /// Something made of `stuff` knocked.
+    pub fn thud(stuff: Stuff) -> Sound {
+        match stuff {
+            Stuff::Crate => Sound::Thud,
+            Stuff::Wood => Sound::ThudWood,
+            Stuff::Stone => Sound::ThudStone,
+            Stuff::Steel => Sound::ThudSteel,
+            Stuff::Rubber => Sound::ThudRubber,
+            Stuff::Ice => Sound::ThudIce,
+            Stuff::Foam => Sound::ThudFoam,
+        }
+    }
+
+    /// Something made of `stuff` broken. (Stone, steel and rubber don't
+    /// break: as a block of wood, were they to.)
+    pub fn broken(stuff: Stuff) -> Sound {
+        match stuff {
+            Stuff::Crate => Sound::CrateBreak,
+            Stuff::Ice => Sound::IceBreak,
+            Stuff::Foam => Sound::FoamBreak,
+            Stuff::Wood | Stuff::Stone | Stuff::Steel | Stuff::Rubber => Sound::WoodBreak,
+        }
+    }
+
+    /// The engine of a `kind` of vehicle, going round, and how fast it's
+    /// played: ticking over, and how much faster at its red line. (None: it
+    /// has no engine; the helicopter's is its rotor's sound.)
+    fn engine(kind: Kind) -> Option<(Sound, f32, f32)> {
+        match kind {
+            Kind::Sedan => Some((Sound::EngineSedan, 0.5, 1.3)),
+            Kind::Jeep => Some((Sound::EngineJeep, 0.5, 1.3)),
+            Kind::Motorcycle => Some((Sound::EngineMotorcycle, 0.55, 1.3)),
+            Kind::Arthropod => Some((Sound::EngineArthropod, 0.7, 0.9)),
+            Kind::Helicopter | Kind::Skateboard => None,
+        }
+    }
+}
+
+/// How loud (of full, as by itself) and how fast an engine at `rev` (a share
+/// of its red line) is played: louder and higher pulling.
+fn revving(kind: Kind, rev: f32) -> Option<(Sound, f32, f32)> {
+    Sound::engine(kind).map(|(sound, idle, more)| (sound, 0.35 + 0.65 * rev, idle + more * rev))
 }
 
 /// A creature's cry: as it spots someone, or as it's hurt.
@@ -382,7 +442,8 @@ struct Voice {
 /// One of the sounds that go on and on.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum Loop {
-    Engine,
+    /// The engine of the vehicle driven, if it's of this kind.
+    Engine(Kind),
     Skid,
     Rotor,
     Board,
@@ -393,8 +454,11 @@ enum Loop {
 }
 
 impl Loop {
-    const ALL: [(Loop, Sound); 8] = [
-        (Loop::Engine, Sound::Engine),
+    const ALL: [(Loop, Sound); 11] = [
+        (Loop::Engine(Kind::Sedan), Sound::EngineSedan),
+        (Loop::Engine(Kind::Jeep), Sound::EngineJeep),
+        (Loop::Engine(Kind::Motorcycle), Sound::EngineMotorcycle),
+        (Loop::Engine(Kind::Arthropod), Sound::EngineArthropod),
         (Loop::Skid, Sound::Skid),
         (Loop::Rotor, Sound::Rotor),
         (Loop::Board, Sound::BoardHum),
@@ -585,25 +649,13 @@ fn loops(
     // (The skateboard ridden, if one is.)
     let board = driving.vehicle.and_then(|e| rides.get(e).ok()).filter(|r| r.v.kind == Kind::Skateboard);
     for (kind, mut sink) in &mut sinks {
-        let wheels = driving.kind.filter(|k| *k != Kind::Helicopter);
-        // (The skateboard has no engine to be heard: only its wheels, which
-        // scrape rather than squeal.)
-        let engine = wheels.filter(|k| *k != Kind::Skateboard);
-        // (The arthropod's motors whine; its feet don't skid.)
-        let skids = engine.filter(|k| *k != Kind::Arthropod);
+        // (The skateboard's wheels scrape rather than squeal; the
+        // arthropod's feet don't skid.)
+        let skids = driving.kind.filter(|k| !matches!(k, Kind::Helicopter | Kind::Skateboard | Kind::Arthropod));
         // (How loud, how fast.)
         let (volume, speed) = match kind {
-            Loop::Engine => match engine.filter(|_| driving.running) {
-                // Higher on the motorcycle; louder pulling.
-                Some(kind) => {
-                    let pitch = match kind {
-                        Kind::Motorcycle => 1.5,
-                        Kind::Jeep => 0.85,
-                        Kind::Arthropod => 1.9,
-                        _ => 1.0,
-                    };
-                    (0.35 + 0.65 * driving.rev, (0.45 + 1.5 * driving.rev) * pitch)
-                }
+            Loop::Engine(kind) => match revving(*kind, driving.rev).filter(|_| driving.kind == Some(*kind) && driving.running) {
+                Some((_, volume, speed)) => (volume, speed),
                 None => (0.0, 1.0),
             },
             Loop::Skid => match skids {
@@ -648,11 +700,12 @@ fn loops(
 }
 
 /// How loud (of full, as by itself) and how fast a skateboard's wheels are
-/// heard rolling: louder and higher the faster it goes over the ground; not
-/// at all in the air.
+/// heard rolling: louder the faster it goes over the ground, and a little
+/// higher (only a little: it's a rumble, and played much faster it's a
+/// jet); not at all in the air.
 fn rolling(v: &Vehicle) -> (f32, f32) {
     let speed = v.frame.flat(v.vel).length();
-    (if v.grounded { (speed / 7.0).min(1.2).powf(0.7) } else { 0.0 }, 0.7 + 0.06 * speed.min(15.0))
+    (if v.grounded { (speed / 8.0).min(1.0) } else { 0.0 }, 0.9 + 0.015 * speed.min(15.0))
 }
 
 /// And scraping: its wheels slid sideways (sooner than a car's tyres
@@ -750,9 +803,9 @@ pub(crate) fn boards(
 pub(crate) struct Engine(pub Entity);
 
 /// How loud (of full, as by itself) and how fast the engine of `ride` runs
-/// now: louder and higher with its revs (higher on the motorcycle, higher
-/// still the arthropod's motors, lower the jeep's); the helicopter's rotor
-/// with how fast it spins; the skateboard's wheels, as they roll.
+/// now: its kind's own, louder and higher with its revs ([`revving`]); the
+/// helicopter's rotor with how fast it spins; the skateboard's wheels, as
+/// they roll.
 fn engine_of(ride: &Ride) -> (Sound, f32, f32) {
     let v = &ride.v;
     match v.kind {
@@ -761,15 +814,7 @@ fn engine_of(ride: &Ride) -> (Sound, f32, f32) {
             let (volume, speed) = rolling(v);
             (Sound::BoardRoll, volume, speed)
         }
-        kind => {
-            let pitch = match kind {
-                Kind::Motorcycle => 1.5,
-                Kind::Jeep => 0.85,
-                Kind::Arthropod => 1.9,
-                _ => 1.0,
-            };
-            (Sound::Engine, 0.35 + 0.65 * v.rev, (0.45 + 1.5 * v.rev) * pitch)
-        }
+        kind => revving(kind, v.rev).expect("the rest have engines"),
     }
 }
 
@@ -833,9 +878,29 @@ mod tests {
         }
         // Those that go round and round are as long as they were made (no
         // gap at the join).
-        for (sound, secs) in [(Sound::BoardRoll, 2.0), (Sound::BoardScrape, 1.0)] {
+        let engines = Kind::ALL.iter().filter_map(|k| Sound::engine(*k)).map(|e| (e.0, 2.0));
+        for (sound, secs) in [(Sound::BoardRoll, 2.0), (Sound::BoardScrape, 1.0), (Sound::Rotor, 2.0)].into_iter().chain(engines) {
             let pcm = decode(std::fs::read(dir.join(format!("{}.ogg", sound.file()))).unwrap());
             assert_eq!(pcm.0.len(), (secs * RATE as f32) as usize, "{}", sound.file());
+        }
+    }
+
+    #[test]
+    fn each_stuff_and_each_engine_has_its_own_sound() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(Stuff::ALL.iter().all(|s| seen.insert(Sound::thud(*s).file())));
+        // Whatever breaks breaks with a sound of its own.
+        assert!(Stuff::ALL.iter().filter(|s| s.strength().is_some()).all(|s| seen.insert(Sound::broken(*s).file())));
+        assert!(Kind::ALL.iter().filter_map(|k| Sound::engine(*k)).all(|e| seen.insert(e.0.file())));
+        assert_eq!(seen.len(), 7 + 4 + 4);
+        // Each engine has its loop, heard only driving its own kind;
+        // higher and louder revving.
+        for kind in Kind::ALL {
+            let has = Loop::ALL.iter().any(|l| l.0 == Loop::Engine(kind));
+            assert_eq!(has, Sound::engine(kind).is_some(), "{kind:?}");
+            if let (Some(idle), Some(red)) = (revving(kind, 0.14), revving(kind, 1.0)) {
+                assert!(red.1 > idle.1 + 0.4 && red.2 > idle.2 * 1.8 && red.2 < 3.0 && Loop::ALL.contains(&(Loop::Engine(kind), idle.0)));
+            }
         }
     }
 
@@ -967,7 +1032,7 @@ mod tests {
         let (slow, low) = rolling(&v);
         v.vel = v.ahead() * 7.0;
         let (fast, high) = rolling(&v);
-        assert!(slow > 0.2 && fast > slow + 0.3 && high > low + 0.2, "{slow} {fast}, {low} {high}");
+        assert!(slow > 0.2 && fast > slow + 0.3 && high > low && high < low + 0.15, "{slow} {fast}, {low} {high}");
         assert_eq!((scraping(&v, 1.0).0, scraping(&v, 0.0).0), (0.0, 0.0));
         assert!(scraping(&v, -1.0).0 > 0.5);
         v.grounded = false;
