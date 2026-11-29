@@ -884,4 +884,46 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_falling_frame_stood_on_is_weighed_down_for_as_long_as_its_stood_on_and_no_longer() {
+        // A framed end that falls, stood upright; someone stands on the
+        // edge of its bottom bar for a second, then is gone. Their weight
+        // is on it each frame they're there, not added to the last
+        // frame's: it's never pressed harder than they weigh, and once
+        // they're off nothing presses it at all (it had gone on being
+        // pressed, by a second's worth of them and more, tipped over at
+        // many times the speed anything falls over at, and spun on).
+        let mut w = yard();
+        w.resource_mut::<Player>().pos = Vec3::new(0.0, 1.0, 30.0);
+        let pair_ = Pair { frame: true, falls: true, ..default() };
+        let [a, _] = pair(&mut w, pair_, door(Vec3::new(0.0, 1.17, 0.0), Vec3::Z), lying(Vec3::new(8.0, 0.03, 0.0)));
+        for _ in 0..30 {
+            frame(&mut w);
+        }
+        let body = w.get::<Warp>(a).unwrap().body;
+        let (first, bar) = {
+            let props = w.resource::<Props>();
+            let k = props.frames.iter().position(|e| *e == a).expect("its bars");
+            let first = (props.count() + props.riders.len() + k) as u32;
+            let boxes = w.resource::<CollisionWorld>().boxes();
+            // (The lowest of its four: the one it stands on.)
+            (first..first + 4).map(|k| (k, boxes[k as usize])).min_by(|a, b| a.1.pos.y.total_cmp(&b.1.pos.y)).unwrap()
+        };
+        let touch = crate::player::Touch { body: first, point: bar.pos + Vec3::new(0.0, bar.half.y, 0.03), normal: Vec3::Y, speed: 0.0, through: None };
+        let weight = crate::physics::CHARACTER_MASS * crate::player::GRAVITY;
+        let (mut hardest, mut fastest) = (0.0f32, 0.0f32);
+        for k in 0..240 {
+            let mut player = w.resource_mut::<Player>();
+            (player.touches, player.mode) = (if k < 60 { vec![touch] } else { Vec::new() }, crate::player::MoveMode::Walk);
+            frame(&mut w);
+            let b = &w.resource::<Props>().physics.world.bodies[body];
+            hardest = hardest.max(b.user_force().length());
+            fastest = fastest.max(b.angvel().length());
+            assert!(k < 60 || b.user_force() == Vec3::ZERO, "pressed with {} at frame {k}, nobody on it", b.user_force());
+        }
+        assert!(hardest > 0.9 * weight && hardest < 1.1 * weight, "pressed with {hardest}, by someone weighing {weight}");
+        // (Falling over of itself it turns at 4 or 5 rad/s as it lands.)
+        assert!(fastest < 8.0, "turned at up to {fastest} rad/s");
+    }
 }

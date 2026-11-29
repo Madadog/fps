@@ -945,6 +945,11 @@ pub(crate) fn simulate(
     for (_, p, ..) in &props {
         state.physics.clear_pushes(p.body);
     }
+    // (The frames of warps' ends that fall likewise: stood on, they're
+    // weighed down like props, and that weight is this frame's alone.)
+    for bar in bars.iter().flatten() {
+        state.physics.clear_pushes(*bar);
+    }
     if player.mode != MoveMode::Noclip && player.seat.is_none() && !still {
         physics::press(&mut state.physics, &player.touches, player.up(), body, CHARACTER_MASS, PUSH_FORCE, dt);
     }
