@@ -12,10 +12,13 @@
 //!
 //! A few sounds go on and on, louder and higher as what makes them does: the
 //! engine of whatever's being driven (by its revs), its tyres sliding, the
-//! helicopter's rotor, the surfboard's hum and the gravity gun's. Those play
-//! all the time, silent (and paused) while there's nothing to hear. The
-//! vehicles creatures drive are heard from where they are ([`engines`]),
-//! while they're in earshot.
+//! helicopter's rotor, the surfboard's hum and the gravity gun's, the
+//! skateboard's wheels rolling (and scraping, slid sideways or braked with a
+//! foot). Those play all the time, silent (and paused) while there's nothing
+//! to hear. The vehicles creatures drive are heard from where they are
+//! ([`engines`]), while they're in earshot.
+//!
+//! Most of the files are made by `tools/sfx.py`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +34,7 @@ use crate::combat::WeaponSet;
 use crate::enemies::Species;
 use crate::gravity::Grip;
 use crate::player::{MoveMode, Player};
-use crate::vehicles::{Driving, Kind, Ride};
+use crate::vehicles::{Driving, Kind, Ride, Vehicle};
 use crate::{GameState, PlayerSettings};
 
 /// How much the mixer shrinks the world: sounds are as loud as they are
@@ -145,6 +148,10 @@ sounds! {
     Door = "door" @ 0.5,
     Horn = "horn" @ 0.7,
     Indicator = "indicator" @ 0.3,
+    // The skateboard.
+    BoardPop = "board_pop" @ 0.6,
+    BoardLand = "board_land" @ 0.6,
+    BoardPush = "board_push" @ 0.4,
     // Going on and on.
     Engine = "engine" @ 0.5,
     Skid = "skid" @ 0.4,
@@ -152,6 +159,8 @@ sounds! {
     BoardHum = "board_hum" @ 0.3,
     GravityHum = "gravity_hum" @ 0.3,
     Wind = "wind" @ 0.5,
+    BoardRoll = "board_roll" @ 0.55,
+    BoardScrape = "board_scrape" @ 0.4,
 }
 
 /// A creature's cry: as it spots someone, or as it's hurt.
@@ -379,6 +388,21 @@ enum Loop {
     Board,
     Gravity,
     Wind,
+    Roll,
+    Scrape,
+}
+
+impl Loop {
+    const ALL: [(Loop, Sound); 8] = [
+        (Loop::Engine, Sound::Engine),
+        (Loop::Skid, Sound::Skid),
+        (Loop::Rotor, Sound::Rotor),
+        (Loop::Board, Sound::BoardHum),
+        (Loop::Gravity, Sound::GravityHum),
+        (Loop::Wind, Sound::Wind),
+        (Loop::Roll, Sound::BoardRoll),
+        (Loop::Scrape, Sound::BoardScrape),
+    ];
 }
 
 /// Footsteps: how far the player has walked since the last one.
@@ -394,6 +418,8 @@ struct Steps {
     gear: i8,
     seated: bool,
     flash: f32,
+    /// What's sat in (or stood on) is the skateboard.
+    board: bool,
 }
 
 pub struct SfxPlugin;
@@ -405,7 +431,7 @@ impl Plugin for SfxPlugin {
             .init_resource::<Sfx>()
             .init_resource::<Steps>()
             .add_systems(Startup, load)
-            .add_systems(Update, ((footsteps, loops, engines), start).chain().after(WeaponSet).after(crate::props::PhysicsSet));
+            .add_systems(Update, ((footsteps, loops, engines, boards), start).chain().after(WeaponSet).after(crate::props::PhysicsSet));
     }
 }
 
@@ -416,14 +442,7 @@ fn load(mut commands: Commands, server: Res<AssetServer>) {
     });
     let files = Sound::ALL.iter().map(|s| s.file().to_string()).chain(cries);
     let handles: Vec<Handle<Pcm>> = files.map(|file| server.load(format!("sfx/{file}.ogg"))).collect();
-    for (kind, sound) in [
-        (Loop::Engine, Sound::Engine),
-        (Loop::Skid, Sound::Skid),
-        (Loop::Rotor, Sound::Rotor),
-        (Loop::Board, Sound::BoardHum),
-        (Loop::Gravity, Sound::GravityHum),
-        (Loop::Wind, Sound::Wind),
-    ] {
+    for (kind, sound) in Loop::ALL {
         let settings = PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)).paused();
         commands.spawn((kind, AudioPlayer(handles[sound as usize].clone()), settings));
     }
@@ -479,7 +498,8 @@ fn start(
 /// The player's own noises, from how they move: footsteps (quicker running),
 /// jumping and landing (harder from higher), dashing, splashing into water;
 /// and in a vehicle, its door, its gears, and its indicators' relay ticking
-/// as they flash (higher as they light, lower as they go out).
+/// as they flash (higher as they light, lower as they go out). (The
+/// skateboard has no door: stepped onto and off, its deck knocks.)
 fn footsteps(
     time: Res<Time>,
     game: Res<GameState>,
@@ -495,7 +515,12 @@ fn footsteps(
     let seated = p.seat.is_some();
     if seated != steps.seated {
         steps.seated = seated;
-        sfx.play(Sound::Door);
+        // (Off it, what it was is no longer known: as it was last frame.)
+        steps.board = if seated { driving.kind == Some(Kind::Skateboard) } else { steps.board };
+        match steps.board {
+            true => sfx.cue(Sound::BoardLand, None, 0.45, 1.15),
+            false => sfx.play(Sound::Door),
+        }
     }
     if seated {
         if driving.gear != steps.gear && driving.gear != 0 {
@@ -553,15 +578,19 @@ fn loops(
     player: Res<Player>,
     driving: Res<Driving>,
     grip: Res<Grip>,
+    rides: Query<&Ride>,
     mut sinks: Query<(&Loop, &mut AudioSink)>,
 ) {
     let playing = game.playing();
+    // (The skateboard ridden, if one is.)
+    let board = driving.vehicle.and_then(|e| rides.get(e).ok()).filter(|r| r.v.kind == Kind::Skateboard);
     for (kind, mut sink) in &mut sinks {
         let wheels = driving.kind.filter(|k| *k != Kind::Helicopter);
-        // (The skateboard has no engine to be heard: only its wheels skidding.)
+        // (The skateboard has no engine to be heard: only its wheels, which
+        // scrape rather than squeal.)
         let engine = wheels.filter(|k| *k != Kind::Skateboard);
         // (The arthropod's motors whine; its feet don't skid.)
-        let skids = wheels.filter(|k| *k != Kind::Arthropod);
+        let skids = engine.filter(|k| *k != Kind::Arthropod);
         // (How loud, how fast.)
         let (volume, speed) = match kind {
             Loop::Engine => match engine.filter(|_| driving.running) {
@@ -599,6 +628,8 @@ fn loops(
                 let from = if player.gliding() { 4.0 } else { 12.0 };
                 (if aloft { ((speed - from) / 20.0).clamp(0.0, 1.0) } else { 0.0 }, 0.7 + 0.015 * speed.min(50.0))
             }
+            Loop::Roll => board.map_or((0.0, 1.0), |r| rolling(&r.v)),
+            Loop::Scrape => board.map_or((0.0, 1.0), |r| scraping(&r.v, r.controls.throttle)),
         };
         let volume = if playing { volume } else { 0.0 };
         if volume <= 0.001 {
@@ -607,18 +638,108 @@ fn loops(
             }
             continue;
         }
-        let sound = match kind {
-            Loop::Engine => Sound::Engine,
-            Loop::Skid => Sound::Skid,
-            Loop::Rotor => Sound::Rotor,
-            Loop::Board => Sound::BoardHum,
-            Loop::Gravity => Sound::GravityHum,
-            Loop::Wind => Sound::Wind,
-        };
+        let sound = Loop::ALL.iter().find(|l| l.0 == *kind).unwrap().1;
         sink.set_volume(Volume::Linear(volume * sound.volume()));
         sink.set_speed(speed.clamp(0.3, 3.0));
         if sink.is_paused() {
             sink.play();
+        }
+    }
+}
+
+/// How loud (of full, as by itself) and how fast a skateboard's wheels are
+/// heard rolling: louder and higher the faster it goes over the ground; not
+/// at all in the air.
+fn rolling(v: &Vehicle) -> (f32, f32) {
+    let speed = v.frame.flat(v.vel).length();
+    (if v.grounded { (speed / 7.0).min(1.2).powf(0.7) } else { 0.0 }, 0.7 + 0.06 * speed.min(15.0))
+}
+
+/// And scraping: its wheels slid sideways (sooner than a car's tyres
+/// squeal: it's going slower), or a foot dragged to slow it (`throttle`
+/// the other way from how it's going).
+fn scraping(v: &Vehicle, throttle: f32) -> (f32, f32) {
+    let speed = v.speed();
+    let slid = ((v.slide - 1.5) / 4.0).clamp(0.0, 1.0);
+    let dragged = if v.grounded && throttle * speed < 0.0 { 0.7 * (speed.abs() / 4.0).min(1.0) } else { 0.0 };
+    (slid.max(dragged), 0.85 + 0.03 * speed.abs().min(10.0))
+}
+
+/// A skateboard, as it was last frame: how long it's been off the ground
+/// (s) and how fast it was coming down (m/s), whether it was partway
+/// through a kickflip, how long until its rider's next push is heard (s),
+/// and with which foot (they're not quite alike).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Board {
+    air: f32,
+    fall: f32,
+    flipping: bool,
+    push: f32,
+    other: bool,
+}
+
+/// How long a skateboard's off the ground before it's heard landing (s:
+/// less is a wheel skipping); how often its rider's foot is heard pushing
+/// it along (s).
+const BOARD: (f32, f32) = (0.12, 0.85);
+
+impl Board {
+    /// A frame of `dt` on: on the ground or not, how far through a kickflip
+    /// (0: none), going down at `fall` m/s, being pushed along or not. What
+    /// that's heard as: each sound, how loud and how fast.
+    fn frame(&mut self, grounded: bool, flip: f32, fall: f32, pushed: bool, dt: f32) -> Vec<(Sound, f32, f32)> {
+        let mut heard = Vec::new();
+        // The pop of its tail as a kickflip starts.
+        let flipping = flip > 0.0;
+        if flipping && !self.flipping {
+            heard.push((Sound::BoardPop, 1.0, 1.0));
+        }
+        self.flipping = flipping;
+        // Landing: harder from higher.
+        if grounded {
+            if self.air > BOARD.0 {
+                heard.push((Sound::BoardLand, (self.fall / 5.0).clamp(0.35, 1.3), 1.0));
+            }
+            self.air = 0.0;
+        } else {
+            (self.air, self.fall) = (self.air + dt, fall.max(0.0));
+        }
+        // A foot pushing it along, every so often while it is (the first
+        // time at once, unless it's only just been).
+        self.push = (self.push - dt).max(0.0);
+        if pushed && grounded && !flipping && self.push == 0.0 {
+            self.push = BOARD.1;
+            self.other = !self.other;
+            heard.push((Sound::BoardPush, 1.0, if self.other { 1.0 } else { 0.92 }));
+        }
+        heard
+    }
+}
+
+/// The skateboards' noises, each heard from where it is, the player's and
+/// the creatures' alike: popped up into a kickflip, landing on its wheels,
+/// its rider's foot pushing it along ([`Board::frame`]). (Its wheels
+/// rolling: [`Loop::Roll`], [`engine_of`].)
+pub(crate) fn boards(
+    time: Res<Time>,
+    game: Res<GameState>,
+    mut sfx: ResMut<Sfx>,
+    rides: Query<(Entity, &Ride)>,
+    mut was: Local<bevy::platform::collections::HashMap<Entity, Board>>,
+) {
+    if !game.simulating() {
+        return;
+    }
+    was.retain(|e, _| rides.contains(*e));
+    for (e, ride) in &rides {
+        let v = &ride.v;
+        if v.kind != Kind::Skateboard {
+            continue;
+        }
+        let pushed = ride.manned() && ride.wrecked.is_none() && ride.controls.throttle * v.speed() >= 0.0 && ride.controls.throttle != 0.0;
+        let board = was.entry(e).or_default();
+        for (sound, volume, speed) in board.frame(v.grounded, v.flip, -v.frame.rise(v.vel), pushed, time.delta_secs()) {
+            sfx.cue(sound, Some(v.pos), volume, speed);
         }
     }
 }
@@ -631,12 +752,15 @@ pub(crate) struct Engine(pub Entity);
 /// How loud (of full, as by itself) and how fast the engine of `ride` runs
 /// now: louder and higher with its revs (higher on the motorcycle, higher
 /// still the arthropod's motors, lower the jeep's); the helicopter's rotor
-/// with how fast it spins.
+/// with how fast it spins; the skateboard's wheels, as they roll.
 fn engine_of(ride: &Ride) -> (Sound, f32, f32) {
     let v = &ride.v;
     match v.kind {
         Kind::Helicopter => (Sound::Rotor, v.rotor.min(1.0), 0.4 + 0.6 * v.rotor),
-        Kind::Skateboard => (Sound::Engine, 0.0, 1.0),
+        Kind::Skateboard => {
+            let (volume, speed) = rolling(v);
+            (Sound::BoardRoll, volume, speed)
+        }
         kind => {
             let pitch = match kind {
                 Kind::Motorcycle => 1.5,
@@ -703,6 +827,15 @@ mod tests {
             assert!(seen.insert(sound.file()), "{} twice", sound.file());
             assert!(dir.join(format!("{}.ogg", sound.file())).is_file(), "no assets/sfx/{}.ogg", sound.file());
             assert!((0.05..=1.0).contains(&sound.volume()));
+            // And is a sound, once decoded.
+            let pcm = decode(std::fs::read(dir.join(format!("{}.ogg", sound.file()))).unwrap());
+            assert!(pcm.0.len() > RATE as usize / 100 && pcm.0.iter().any(|s| s.abs() > 0.05), "{} is silent", sound.file());
+        }
+        // Those that go round and round are as long as they were made (no
+        // gap at the join).
+        for (sound, secs) in [(Sound::BoardRoll, 2.0), (Sound::BoardScrape, 1.0)] {
+            let pcm = decode(std::fs::read(dir.join(format!("{}.ogg", sound.file()))).unwrap());
+            assert_eq!(pcm.0.len(), (secs * RATE as f32) as usize, "{}", sound.file());
         }
     }
 
@@ -800,6 +933,57 @@ mod tests {
         w.resource_mut::<Player>().seat = None;
         assert_eq!(frame(&mut w, 0.0), None);
         assert_eq!(frame(&mut w, 1.0), None);
+    }
+
+    #[test]
+    fn a_skateboard_is_heard_popped_landing_pushed_and_rolling() {
+        let dt = 1.0 / 60.0;
+        let mut board = Board::default();
+        let sounds = |heard: Vec<(Sound, f32, f32)>| heard.iter().map(|h| h.0).collect::<Vec<_>>();
+        // Pushed off: a scuff at once, then every so often, not every frame.
+        assert_eq!(sounds(board.frame(true, 0.0, 0.0, true, dt)), [Sound::BoardPush]);
+        let pushes: usize = (0..120).map(|_| board.frame(true, 0.0, 0.0, true, dt).len()).sum();
+        assert_eq!(pushes, 2);
+        // A kickflip: the pop as it starts, once; nothing in the air (no
+        // pushing there); landing as it comes down, harder from higher.
+        assert_eq!(sounds(board.frame(false, 0.01, -5.5, true, dt)), [Sound::BoardPop]);
+        for k in 1..40 {
+            assert!(board.frame(false, k as f32 / 40.0, -5.5 + 0.27 * k as f32, true, dt).is_empty());
+        }
+        let landed = board.frame(true, 0.0, 0.0, false, dt);
+        assert_eq!(sounds(landed.clone()), [Sound::BoardLand]);
+        assert!(landed[0].1 > 0.9 && landed[0].1 < 1.2, "{}", landed[0].1);
+        assert!(board.frame(true, 0.0, 0.0, false, dt).is_empty());
+        // A wheel skipping over a bump isn't a landing.
+        for _ in 0..3 {
+            assert!(board.frame(false, 0.0, 1.0, false, dt).is_empty());
+        }
+        assert!(board.frame(true, 0.0, 0.0, false, dt).is_empty());
+        // Its wheels: louder and higher the faster it rolls, silent in the
+        // air; scraping as a foot's dragged against the way it's going.
+        let mut v = Vehicle::new(Kind::Skateboard, Vec3::ZERO, Quat::IDENTITY);
+        v.grounded = true;
+        v.vel = v.ahead() * 2.0;
+        let (slow, low) = rolling(&v);
+        v.vel = v.ahead() * 7.0;
+        let (fast, high) = rolling(&v);
+        assert!(slow > 0.2 && fast > slow + 0.3 && high > low + 0.2, "{slow} {fast}, {low} {high}");
+        assert_eq!((scraping(&v, 1.0).0, scraping(&v, 0.0).0), (0.0, 0.0));
+        assert!(scraping(&v, -1.0).0 > 0.5);
+        v.grounded = false;
+        assert_eq!((rolling(&v).0, scraping(&v, -1.0).0), (0.0, 0.0));
+        // The systems themselves, run once (their parameters agree).
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(Time::<()>::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(Sfx::default());
+        w.insert_resource(Player::default());
+        w.insert_resource(Driving::default());
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(Grip::default());
+        w.run_system_once(boards).unwrap();
+        w.run_system_once(loops).unwrap();
     }
 
     #[test]

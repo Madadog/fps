@@ -12,6 +12,9 @@ see it).
   made in a copy of the tree (never the working tree).
 - `lean.toml`: cargo settings for smaller builds (`--config tools/lean.toml`).
 
+And one that makes things rather than checks them: `sfx.py [NAME...]` makes
+the sounds in `assets/sfx` that it has recipes for (the same each time).
+
 The scripts take these from the environment:
 
 - `CARGO_TARGET_DIR`: where cargo builds (else `target`). Pictures go in its
