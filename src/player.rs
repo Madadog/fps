@@ -369,6 +369,11 @@ pub struct Touch {
     pub normal: Vec3,
     /// How fast the character is moving, or trying to move, into it.
     pub speed: f32,
+    /// Pressed through a warp (the part of the character through an end
+    /// against a box at the far end): the map from the character's side to
+    /// the box's. `point` and `normal` are as the character has them
+    /// ([`Contact::through`]); the box is pushed where it really is.
+    pub through: Option<Map>,
 }
 
 /// Riding in a vehicle: where the body sits and how the view follows.
@@ -2009,7 +2014,9 @@ fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, inp
                 sum += c.normal;
                 if f.rise(c.normal) > f.rise(best) {
                     best = c.normal;
-                    best_body = c.body;
+                    // (Not a box stood on through a warp: it isn't where it
+                    // seems to be, to be carried along by.)
+                    best_body = c.body.filter(|_| c.through.is_none());
                 }
             }
             // A single gentle slope, or several steep ones holding us up
@@ -2444,7 +2451,7 @@ fn ride(
             accel += n * push.max(0.0);
             // A cube under the board feels the weight, as if stood on.
             if let Some(body) = under.body {
-                p.touches.push(Touch { body, point: under.point, normal: n, speed: 0.0 });
+                p.touches.push(Touch { body, point: under.point, normal: n, speed: 0.0, through: None });
             }
         }
     }
@@ -2489,7 +2496,11 @@ fn under_board(world: &mut CollisionWorld, pos: Vec3, f: Frame, heading: f32, re
 /// away can be kept up with, one coming at us shoves us. Boxes get told how
 /// hard we press on them (`wish` is where we're trying to go). Its middle
 /// going through a warp on the way, it goes on from the far end
-/// ([`crossed`]): the warps' maps, composed, if it went through any.
+/// ([`crossed`]): the warps' maps, composed, if it went through any. Part
+/// of it through a warp, what that part meets at the far end stops it as
+/// anything this side would ([`depenetrate_along`]), and is pushed on as
+/// it's pressed, where it is; pushed back over a warp's end out of
+/// something, it's gone back through it ([`pushed_through`]).
 fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32, half: f32, wish: Vec3) -> Option<Map> {
     let steps = ((vel.length() * dt / (RADIUS * 0.5)).ceil() as usize).clamp(1, 32);
     let h = dt / steps as f32;
@@ -2504,22 +2515,33 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
         // (Looked at on the move itself, before it's pushed out of anything:
         // gone into one flat on a wall, the wall behind would push it back
         // out of the wall's far side before it ever crossed.)
-        if let Some(m) = crossed(world, p, from, vel) {
+        if let Some(m) = crossed(world, p, from, vel, half) {
             (wish, went) = (m.dir(wish), Some(went.map_or(m, |w| w.then(m))));
             f = upright(p, world);
             up = f.up();
         }
         let mut first = p.contacts.len();
+        let moved = p.pos;
         if cylinder {
             depenetrate_cylinder_along(world, &mut p.scratch, &mut p.pos, up, half, RADIUS, &mut p.contacts);
         } else {
             depenetrate_along(world, &mut p.scratch, &mut p.pos, up, half, RADIUS, &mut p.contacts);
         }
+        if !world.warps.is_empty()
+            && let Some(m) = pushed_through(world, p, moved, first, vel)
+        {
+            (wish, went) = (m.dir(wish), Some(went.map_or(m, |w| w.then(m))));
+            f = upright(p, world);
+            up = f.up();
+            first = 0;
+        }
         // (Up onto a low edge, it keeps going: through a warp, should that
-        // lift it into one.)
+        // lift it into one. Either shape steps up onto what's a little
+        // higher through a warp: see [`step_up`].)
         let lifted = p.pos;
-        let mut stepped = cylinder && step_up(world, p, f, half, first);
-        if stepped && let Some(m) = crossed(world, p, lifted, vel) {
+        let through = !world.warps.is_empty() && p.contacts[first..].iter().any(|c| c.through.is_some());
+        let mut stepped = (cylinder || through) && step_up(world, p, f, half, first, cylinder);
+        if stepped && let Some(m) = crossed(world, p, lifted, vel, half) {
             (wish, went) = (m.dir(wish), Some(went.map_or(m, |w| w.then(m))));
             f = upright(p, world);
             up = f.up();
@@ -2527,12 +2549,16 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
         }
         for c in &p.contacts[first..] {
             let n = c.normal;
-            // How fast the surface comes our way.
-            let surface = c.body.and_then(|k| world.boxes().get(k as usize)).map_or(0.0, |b| b.point_velocity(c.point).dot(n));
+            // How fast the surface comes our way (one met through a warp, as
+            // it goes where it is: its way the same to it as `n` is to us).
+            let surface = c.body.and_then(|k| world.boxes().get(k as usize)).map_or(0.0, |b| match c.through {
+                None => b.point_velocity(c.point).dot(n),
+                Some(m) => b.point_velocity(m.point(c.point)).dot(m.dir(n)),
+            });
             let vn = vel.dot(n);
             if vn < surface && !(stepped && f.rise(n).abs() < GROUND_Y) {
                 if let Some(body) = c.body {
-                    p.touches.push(Touch { body, point: c.point, normal: n, speed: (-vn).max(-wish.dot(n)) });
+                    p.touches.push(Touch { body, point: c.point, normal: n, speed: (-vn).max(-wish.dot(n)), through: c.through });
                 }
                 *vel += n * (surface - vn);
             }
@@ -2544,12 +2570,65 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
 /// The body's middle moved from `from` to where it is now: if that took it
 /// through an open warp's end, it's put out of the other end
 /// ([`went_through`]), `vel` going as it would go there; and that warp's
-/// map.
-fn crossed(world: &CollisionWorld, p: &mut Player, from: Vec3, vel: &mut Vec3) -> Option<Map> {
+/// map. Unless, put there, it would be pushed straight back out over the far
+/// end by what's in front of it ([`blocked`]: a crate stood in the opening):
+/// then there's no way through for it just now, and it's stopped a hair
+/// short of the end, where what's at the far end is met through it as a
+/// wall would be ([`depenetrate_along`]), as in a doorway.
+fn crossed(world: &mut CollisionWorld, p: &mut Player, from: Vec3, vel: &mut Vec3, half: f32) -> Option<Map> {
     // (Not in noclip, which goes through everything.)
     let pass = world.warps.pass(from, p.pos).filter(|_| p.mode != MoveMode::Noclip)?;
+    if blocked(world, p, &pass, half) {
+        p.pos = pass.short();
+        return None;
+    }
     *vel = pass.vel(*vel);
     Some(went_through(p, &pass, p.pos))
+}
+
+/// Whether the body (as tall as `half` says), its middle gone through
+/// `pass` to where it is now, would be pushed straight back out over the
+/// far end's plane, put where it comes out (stood upright there): pushed
+/// out of what's in front of the far end, it would go back through, or
+/// (one way) be left behind the far end. Or pushed on out of it further
+/// than it's wide: it would have come out inside something, and out of
+/// that the far side (the ground a far end lying face down faces into:
+/// under the world).
+fn blocked(world: &mut CollisionWorld, p: &mut Player, pass: &Passage, half: f32) -> bool {
+    let at = pass.landed(p.pos);
+    let up = if world.pull.level() { Vec3::Y } else { world.pull.up(at) };
+    let (mut there, mut met) = (at, Vec::new());
+    if p.cylinder && half > 0.0 {
+        depenetrate_cylinder_along(world, &mut p.scratch, &mut there, up, half, RADIUS, &mut met);
+    } else {
+        depenetrate_along(world, &mut p.scratch, &mut there, up, half, RADIUS, &mut met);
+    }
+    let side = if pass.front { 1.0 } else { -1.0 };
+    let (out, now) = (pass.exit().front(at) * side, pass.exit().front(there) * side);
+    now <= 0.0 || now - out > RADIUS
+}
+
+/// The body's middle pushed out of something (from `moved`, where it had
+/// got to) over an open warp's end, inside it: that's going through it as
+/// any other way would be (back to where it came from, say, out of a crate
+/// at the far end, or as a box shoves it), and the warp's map. What it was
+/// pushed out of in that push (its contacts from `first` on) is through
+/// the end from where it is now, and stays met, so it isn't let go
+/// straight back in: the rest of what it met is let go of
+/// ([`went_through`]).
+fn pushed_through(world: &mut CollisionWorld, p: &mut Player, moved: Vec3, first: usize, vel: &mut Vec3) -> Option<Map> {
+    let pass = world.warps.pass(moved, p.pos).filter(|_| p.mode != MoveMode::Noclip)?;
+    let met = p.contacts[first..].to_vec();
+    *vel = pass.vel(*vel);
+    let m = went_through(p, &pass, p.pos);
+    let back = m.inverse();
+    p.contacts.extend(met.into_iter().map(|c| Contact {
+        normal: m.dir(c.normal),
+        point: m.point(c.point),
+        through: Some(c.through.map_or(back, |t| back.then(t))),
+        ..c
+    }));
+    Some(m)
 }
 
 /// The body through a warp ([`Passage`]), its middle having gone on to `to`
@@ -2764,29 +2843,49 @@ pub fn pulled(p: &mut Player, world: &mut CollisionWorld, by: Vec3, dv: Vec3, dt
     p.launch(dv);
 }
 
+/// The most (m) the body's lifted onto the far side's ground, seen through a
+/// warp, when it walks into the edge of it there ([`step_up`]): as far as
+/// the two ends of a pair are often apart against their floors (put up on
+/// uneven ground), so a far floor a little higher than this side's is a
+/// step, not a wall.
+const STEP_THROUGH: f32 = 0.5;
+
 /// A cylinder's flat bottom catches on the edge of a kerb or a crate that a
 /// capsule's round one rides over: walked into one (of the contacts from
 /// `first` on) no higher than [`STEP_UP`], with ground to stand on on top
-/// and room overhead, it's lifted onto it. Whether it was.
-fn step_up(world: &mut CollisionWorld, p: &mut Player, f: Frame, half: f32, first: usize) -> bool {
+/// and room overhead, it's lifted onto it. Either shape (`cylinder` or not)
+/// is lifted so onto the edge of the world's own ground at the far end of a
+/// warp it's part-way through, up to [`STEP_THROUGH`]. Whether it was.
+fn step_up(world: &mut CollisionWorld, p: &mut Player, f: Frame, half: f32, first: usize, cylinder: bool) -> bool {
     // (Heights along the way up in `f`, the body's frame upright where it is.)
     let up = f.up();
     let bottom = f.rise(p.pos) - (half + RADIUS);
-    let mut lift: f32 = 0.0;
+    let (mut lift, mut over): (f32, bool) = (0.0, false);
     for c in &p.contacts[first..] {
-        if f.rise(c.normal).abs() >= GROUND_Y || f.rise(c.point) - bottom > STEP_UP {
+        let most = match (c.through, c.body) {
+            (Some(_), None) => STEP_THROUGH,
+            _ if cylinder => STEP_UP,
+            _ => continue,
+        };
+        if f.rise(c.normal).abs() >= GROUND_Y || f.rise(c.point) - bottom > most {
             continue;
         }
-        // Down onto the top, just past the edge.
+        // Down onto the top, just past the edge (where it really is, if
+        // it's through a warp).
         let into = -f.flat(c.normal).normalize_or_zero();
-        let probe = with_rise(f, c.point, bottom + STEP_UP + 0.05) + into * 0.05;
-        let reach = STEP_UP + 0.1;
-        if let Some(hit) = world.ray(probe, probe - up * reach).filter(|hit| f.rise(hit.normal) > GROUND_Y) {
-            lift = lift.max(f.rise(probe) - hit.t * reach - bottom);
+        let probe = with_rise(f, c.point, bottom + most + 0.05) + into * 0.05;
+        let reach = most + 0.1;
+        let hit = match c.through {
+            None => world.ray(probe, probe - up * reach).map(|hit| (hit.t, hit.normal)),
+            Some(m) => world.ray(m.point(probe), m.point(probe - up * reach)).map(|hit| (hit.t, m.inverse().dir(hit.normal))),
+        };
+        if let Some((t, _)) = hit.filter(|(_, n)| f.rise(*n) > GROUND_Y) {
+            let this = f.rise(probe) - t * reach - bottom;
+            (lift, over) = (lift.max(this), over || this > most);
         }
     }
     let head = p.pos + up * (half + RADIUS);
-    if lift < 0.02 || lift > STEP_UP || !world.clear(head, head + up * (lift + 0.05)) {
+    if lift < 0.02 || over || !world.clear(head, head + up * (lift + 0.05)) {
         return false;
     }
     p.pos += up * (lift + 0.005);
@@ -5962,6 +6061,222 @@ mod tests {
             let camera = w.spawn((MainCamera, Transform::from_xyz(1.0, 2.0, 3.0))).id();
             w.run_system_once(seat_view).unwrap();
             assert_eq!(w.get::<Transform>(camera).unwrap().translation, Vec3::new(1.0, 2.0, 3.0));
+        }
+
+        /// A crate `half` its size each way at `at`, standing still.
+        fn crate_at(at: Vec3, half: Vec3) -> Obb {
+            Obb { pos: at, rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid }
+        }
+
+        /// The doorway of [`walking_through_a_doorway_pair_goes_on_straight_out_of_the_other_end_as_fast`]
+        /// on [`floor_world`] (in at the front of an end at the origin facing
+        /// +z, walking along -z; out of the front of one at (20, ·, 5) facing
+        /// +x), the far end `sunk` lower against its floor (higher, below
+        /// nought).
+        fn doorway(sunk: f32) -> (CollisionWorld, Gate, Gate) {
+            let mut world = floor_world(None);
+            let (a, b) = (door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1 - sunk, 5.0), Vec3::X));
+            world.warps = pairs(&[(a, b)]);
+            (world, a, b)
+        }
+
+        /// A body (a cylinder, or a capsule) standing at `(0.2, ·, z)`
+        /// walked along -z for `frames`: where it was after each, and how
+        /// many times it went through a warp.
+        fn walk_in(world: &mut CollisionWorld, cylinder: bool, z: f32, frames: usize) -> (Player, Vec<Vec3>, usize) {
+            let settings = PlayerSettings { body: if cylinder { BodyShape::Cylinder } else { BodyShape::Capsule }, ..default() };
+            let mut p = standing(world, 0.2, z);
+            let (mut at, mut through) = (Vec::new(), 0);
+            for _ in 0..frames {
+                step(&mut p, world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                at.push(p.pos);
+                through += p.warped.is_some() as usize;
+            }
+            (p, at, through)
+        }
+
+        #[test]
+        fn a_crate_stood_in_front_of_the_far_end_stops_a_body_walking_in_at_the_opening() {
+            // Up against the far end, or a little out from it: the body
+            // walks into the near end only as far as the crate lets the part
+            // of it that's through go, and stays there, never through,
+            // pressing the crate away from the far end (where it is: out of
+            // its face towards the end, along -x there).
+            for cylinder in [false, true] {
+                for gap in [0.0, 0.1, 0.2] {
+                    let (mut world, ..) = doorway(0.0);
+                    world.boxes_mut().push(crate_at(Vec3::new(20.5 + gap, 0.5, 5.0), Vec3::splat(0.5)));
+                    let (p, at, through) = walk_in(&mut world, cylinder, 3.0, 120);
+                    let held = 0.35 - gap;
+                    assert!(through == 0 && (p.pos.z - held).abs() < 0.015 && (p.pos.x - 0.2).abs() < 1e-3, "{cylinder} {gap}: at {} after {through}", p.pos);
+                    assert!(at[60..].iter().all(|q| q.distance(p.pos) < 0.01), "{cylinder} {gap}: didn't stay");
+                    let t = p.touches.iter().find(|t| t.body == 0).unwrap_or_else(|| panic!("{cylinder} {gap}: not pressed"));
+                    let m = t.through.expect("through");
+                    assert!(m.dir(t.normal).distance(Vec3::NEG_X) < 1e-3 && t.speed > 0.0 && (m.point(t.point).x - (20.0 + gap)).abs() < 2e-3, "{t:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn with_room_for_a_body_beyond_the_far_end_it_goes_through_and_stands_between() {
+            for cylinder in [false, true] {
+                let (mut world, ..) = doorway(0.0);
+                world.boxes_mut().push(crate_at(Vec3::new(21.5, 0.5, 5.0), Vec3::splat(0.5)));
+                let (p, _, through) = walk_in(&mut world, cylinder, 3.0, 120);
+                assert!(through == 1 && (p.pos.x - 20.65).abs() < 0.015 && (p.pos.z - 5.2).abs() < 0.01, "{cylinder}: at {} after {through}", p.pos);
+                assert!(p.touches.iter().any(|t| t.body == 0 && t.through.is_none()) && p.grounded);
+            }
+        }
+
+        /// A wall across x at `x` from z = 10 to 30, 3 m high, facing +x (or
+        /// -x).
+        fn wall_across(x: f32, facing: f32) -> [[Vec3; 3]; 2] {
+            let p = |y: f32, z: f32| Vec3::new(x, y, 20.0 - z * facing);
+            [[p(0.0, -10.0), p(0.0, 10.0), p(3.0, 10.0)], [p(0.0, -10.0), p(3.0, 10.0), p(3.0, -10.0)]]
+        }
+
+        #[test]
+        fn a_wall_just_beyond_the_far_end_lets_a_body_in_only_as_far_as_there_is_room() {
+            // One end flat on a wall (at x = 10, facing -x), its twin
+            // facing another wall `gap` off: walked into, the body goes in
+            // as far as that wall lets it, the wall the near end's on no
+            // hindrance, and through only with room for it; backed out, it
+            // comes out.
+            let settings = PlayerSettings::default();
+            for (gap, held) in [(0.2, Some(9.85)), (0.3, Some(9.95)), (0.6, None)] {
+                let mut world = floor_world(Some(10.0));
+                let tris: Vec<[Vec3; 3]> = world.triangles().iter().copied().chain(wall_across(-10.0, 1.0)).collect();
+                world = CollisionWorld::new(tris, 2.0);
+                world.warps = pairs(&[(door(Vec3::new(10.0, 1.1, 0.0), Vec3::NEG_X), door(Vec3::new(-10.0 + gap, 1.1, 20.0), Vec3::NEG_X))]);
+                let mut p = standing(&mut world, 7.0, 0.2);
+                p.yaw = yaw_in(p.frame, Vec3::X);
+                let mut through = 0;
+                for _ in 0..90 {
+                    step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                    through += p.warped.is_some() as usize;
+                    assert!(p.pos.x < 10.0 && (p.pos.z < 10.0 || p.pos.x < -10.0 + gap), "{gap}: behind an end at {}", p.pos);
+                }
+                match held {
+                    Some(x) => assert!(through == 0 && (p.pos.x - x).abs() < 0.015, "{gap}: at {} after {through}", p.pos),
+                    None => assert!(through == 1 && (p.pos.x - -9.65).abs() < 0.015 && (p.pos.z - 19.8).abs() < 0.01, "{gap}: at {}", p.pos),
+                }
+                hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::NEG_Y, ..default() }, 60);
+                assert!(p.pos.x < 8.0 && (p.pos.z - 0.2).abs() < 0.01, "{gap}: backed out to {}", p.pos);
+            }
+        }
+
+        #[test]
+        fn pushed_back_over_the_end_it_came_out_of_by_a_box_it_comes_back_out_of_the_one_it_went_into_once() {
+            // Stood just out of the far end, facing on out of it: a box
+            // coming at it shoves it back through, and it comes out of the
+            // near end backwards, facing it, and stays out while the box is
+            // in the far end's mouth.
+            for cylinder in [false, true] {
+                let settings = PlayerSettings { body: if cylinder { BodyShape::Cylinder } else { BodyShape::Capsule }, ..default() };
+                let (mut world, ..) = doorway(0.0);
+                let mut p = Player { pos: Vec3::new(20.15, HALF + RADIUS + 0.01, 5.2), ..default() };
+                p.yaw = yaw_in(p.frame, Vec3::X);
+                hold(&mut p, &mut world, &settings, MoveInput::default(), 10);
+                assert!(p.warped.is_none() && (p.pos.x - 20.15).abs() < 1e-3, "{cylinder}: {}", p.pos);
+                world.boxes_mut().push(crate_at(Vec3::new(21.0, 0.5, 5.2), Vec3::splat(0.5)));
+                // (Put a little further in each frame, but going nowhere: the
+                // body's pushed out of it, not carried along by it.)
+                let mut through = Vec::new();
+                for k in 0..90 {
+                    let b = &mut world.boxes_mut()[0];
+                    b.pos.x = (b.pos.x - 0.04).max(20.5);
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                    if let Some(m) = p.warped {
+                        through.push((k, m));
+                    }
+                }
+                assert!(through.len() == 1 && through[0].1 == world.warps.map(1), "{cylinder}: {through:?}");
+                assert!(p.pos.z >= 0.35 - 0.01 && (p.pos.x - 0.2).abs() < 0.01 && p.sight().1.distance(Vec3::NEG_Z) < 0.01, "{cylinder}: at {} looking {}", p.pos, p.sight().1);
+            }
+        }
+
+        #[test]
+        fn falling_into_a_floor_whose_far_end_has_a_block_before_it_it_stands_where_that_holds_it_and_falls_through_where_not() {
+            // A hole in the floor that lets out of a wall (its end's bottom
+            // on the floor there), and a block half a metre high against
+            // the wall in front of the end's lower part. Over the part of
+            // the hole that lets out over the block: through, onto it or
+            // past it. Over the part that lets out into it: held up, stood
+            // on the hole as on a floor.
+            let settings = PlayerSettings::default();
+            for (z, falls) in [(0.0, true), (0.75, false)] {
+                let mut world = floor_and_wall();
+                world.warps = pairs(&[(lying(Vec3::ZERO), door(Vec3::new(10.0, 1.1, 0.0), Vec3::NEG_X))]);
+                world.boxes_mut().push(crate_at(Vec3::new(9.6, 0.25, 0.0), Vec3::new(0.4, 0.25, 1.0)));
+                let mut p = Player { pos: Vec3::new(0.1, HALF + RADIUS + 0.01, z), ..default() };
+                let mut through = 0;
+                for _ in 0..120 {
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
+                    through += p.warped.is_some() as usize;
+                }
+                if falls {
+                    // (Out of the wall, and down onto the block's top or the
+                    // floor past it; not in it.)
+                    let on = if p.pos.x > 9.2 - RADIUS { 0.5 } else { 0.0 };
+                    assert!(through == 1 && p.pos.x < 10.0 - RADIUS + 0.01 && p.grounded && (p.pos.y - (on + HALF + RADIUS)).abs() < 0.02, "{z}: at {} after {through}", p.pos);
+                } else {
+                    assert!(through == 0 && p.pos.y > 0.0 && p.grounded && (p.pos.y - (HALF + RADIUS)).abs() < 0.02, "{z}: at {} after {through}", p.pos);
+                }
+            }
+        }
+
+        #[test]
+        fn a_far_floor_a_little_higher_is_stepped_up_onto_and_one_lower_down_onto() {
+            // The far end sunk 0.3 or 0.45 m into its floor, or standing that
+            // high off it: walked in, through, and on along the far floor at
+            // its height; walked back, back through and on along the near
+            // floor at its. Sunk 0.8 m, there's no getting in (the far floor's
+            // a wall in the way of the part of it that's through).
+            for cylinder in [false, true] {
+                let settings = PlayerSettings { body: if cylinder { BodyShape::Cylinder } else { BodyShape::Capsule }, ..default() };
+                for sunk in [0.3, 0.45, -0.3, -0.45] {
+                    let (mut world, a, b) = doorway(sunk);
+                    let (mut p, at, through) = walk_in(&mut world, cylinder, 3.0, 90);
+                    let stood = HALF + RADIUS;
+                    assert!(through == 1 && p.pos.x > 21.0 && (p.pos.y - stood).abs() < 0.02 && p.grounded, "{cylinder} {sunk}: at {} after {through}", p.pos);
+                    // (Never behind either end on the way.)
+                    assert!(at.iter().all(|q| q.x > 1.0 || q.z > -0.01), "{cylinder} {sunk}: behind the near end");
+                    assert!((p.vel.x - settings.walk_speed).abs() < 0.2, "{cylinder} {sunk}: going {}", p.vel);
+                    p.yaw = yaw_in(p.frame, Vec3::NEG_X);
+                    let mut back = 0;
+                    for _ in 0..90 {
+                        step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+                        back += p.warped.is_some() as usize;
+                        assert!(p.pos.x < 15.0 || b.front(p.pos) > -0.01, "{cylinder} {sunk}: behind the far end at {}", p.pos);
+                    }
+                    assert!(back == 1 && a.front(p.pos) > 1.0 && (p.pos.y - stood).abs() < 0.02 && p.grounded, "{cylinder} {sunk}: back at {} after {back}", p.pos);
+                }
+                let (mut world, ..) = doorway(0.8);
+                let (p, _, through) = walk_in(&mut world, cylinder, 3.0, 90);
+                assert!(through == 0 && (p.pos.z - 0.35).abs() < 0.015, "{cylinder}: at {} after {through}", p.pos);
+            }
+        }
+
+        #[test]
+        fn out_of_a_ceiling_too_near_the_floor_for_a_body_there_is_no_way_through() {
+            // The far end lying face down 0.5 m over the floor: no room to
+            // come out, so walked into, the body's stopped at the opening
+            // (its middle a hair short of it); 1.5 m over it, it comes out,
+            // falls and stands.
+            for cylinder in [false, true] {
+                for (high, room) in [(0.5, false), (1.5, true)] {
+                    let mut world = floor_world(None);
+                    let ceiling = Gate::new(Vec3::new(20.0, high, 5.0), facing(Vec3::NEG_Y, Vec3::Y, Vec3::NEG_Z), DOOR);
+                    world.warps = pairs(&[(door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), ceiling)]);
+                    let (p, at, through) = walk_in(&mut world, cylinder, 3.0, 120);
+                    if room {
+                        assert!(through == 1 && p.grounded && (p.pos.y - (HALF + RADIUS)).abs() < 0.02 && p.pos.x > 19.0, "{cylinder} {high}: at {} after {through}", p.pos);
+                    } else {
+                        assert!(through == 0 && p.pos.z > 0.0 && p.pos.z < 0.01, "{cylinder} {high}: at {} after {through}", p.pos);
+                        assert!(at[60..].iter().all(|q| q.z > 0.0), "{cylinder} {high}");
+                    }
+                }
+            }
         }
     }
 }

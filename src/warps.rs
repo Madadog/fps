@@ -824,7 +824,7 @@ mod tests {
             }
             let shot = at(&w);
             // Walked into from the west.
-            let touch = crate::player::Touch { body: first, point: bar.pos, normal: Vec3::NEG_X, speed: 3.0 };
+            let touch = crate::player::Touch { body: first, point: bar.pos, normal: Vec3::NEG_X, speed: 3.0, through: None };
             for _ in 0..30 {
                 let mut player = w.resource_mut::<Player>();
                 (player.touches, player.mode) = (vec![touch], crate::player::MoveMode::Walk);

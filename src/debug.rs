@@ -145,7 +145,7 @@
 //!   upright as the world's down is there; KIND a spawn menu shape, as big
 //!   and of what the menu says, or cube, a crate as big as cube says; N
 //!   and R may be left out, for one at the point, e.g.
-//!   drop=cube*300@0,40,0~10;ball@12,0,0)
+//!   drop=cube*300@0,40,0~10;ball@12,0,0; the first eight named d1, d2...)
 //! * warps: warp (END>END;END>END...: pairs of warps' ends put up at the
 //!   second frame, when `ahead`'s things are; the first END of each is its
 //!   first end, the way in of a one-way pair. An END is SPOT, the end's
@@ -291,7 +291,9 @@
 //!   the ends in sight, those seen in them...) both (things standing
 //!   across warps' ends, how many of their parts are drawn at both ends,
 //!   how many of those parts are hidden for their copies, and how long
-//!   working that out took the last frame) wall (real seconds since
+//!   working that out took the last frame) things (where each thing
+//!   put down with a name, `as=NAME`, or dropped, `d1`..., is) wall (real
+//!   seconds since
 //!   the first line: what the frames between two lines took, the frame
 //!   times being fixed; and the processor time the game's taken, all its
 //!   threads, where the system says: Linux); a picture's files always; else
@@ -1809,6 +1811,9 @@ fn look_at(player: &mut Player, target: Vec3) {
     player.pitch = if frame.level() { d.y.asin() } else { frame.rise(d).clamp(-1.0, 1.0).asin() };
 }
 
+/// Where things are (for the log's `things`).
+type Places<'w, 's> = Query<'w, 's, &'static Transform, Without<Camera>>;
+
 /// What the things `ahead` puts down are made with, once it's loaded.
 type Makings<'w> = (Option<Res<'w, PropAssets>>, Option<Res<'w, VehicleAssets>>, Option<Res<'w, crate::MazeAssets>>);
 
@@ -1829,7 +1834,7 @@ fn shoot(
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving, mut edits): (ResMut<SpawnSettings>, Res<Driving>, ResMut<crate::edit::Edits>),
     (creatures, onlookers, warp_ends): (Query<&Creature>, Query<&Onlooker>, Query<(Entity, &crate::warps::Warp)>),
-    (mut exit, mut egui, pictures): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>),
+    (mut exit, mut egui, pictures, places): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>, Places),
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
     game.menu_open = shot.menu || game.error.is_some();
@@ -2016,7 +2021,8 @@ fn shoot(
             // it says, so many scattered within so far of a point, each
             // upright as the world's down has it there.
             let mut scatter = crate::maze::Rng::new(0xD20F);
-            for item in shot.get("drop").unwrap_or("").split(';').filter(|i| !i.is_empty()) {
+            let drops = shot.get("drop").unwrap_or("").to_string();
+            for item in drops.split(';').filter(|i| !i.is_empty()) {
                 let Some((what, place)) = item.split_once('@') else { continue };
                 let (kind, many) = what.split_once('*').unwrap_or((what, "1"));
                 let (point, reach) = place.split_once('~').unwrap_or((place, "0"));
@@ -2037,7 +2043,12 @@ fn shoot(
                     };
                     let at = middle + off;
                     let rot = Quat::from_rotation_arc(Vec3::Y, world.pull.up(at));
-                    props::spawn(&mut commands, cube_assets, &mut meshes, &mut props, shape, stuff, at, rot);
+                    let e = props::spawn(&mut commands, cube_assets, &mut meshes, &mut props, shape, stuff, at, rot);
+                    // (The first few named d1, d2..., for the log's `things`.)
+                    let k = shot.named.keys().filter(|n| n.strip_prefix('d').is_some_and(|k| k.parse::<u32>().is_ok())).count();
+                    if k < 8 {
+                        shot.named.insert(format!("d{}", k + 1), e);
+                    }
                 }
             }
         }
@@ -2145,6 +2156,7 @@ fn shoot(
             ("warps", warps_line(&warp_ends, &props, &world)),
             ("views", format!("views {:?}", pictures.depths())),
             ("both", format!("both {:?} {:.0} µs", doubles.census(), doubles.took())),
+            ("things", things_line(&shot.named, &places, &creatures)),
             ("wall", format!("wall {:.3} s cpu {:.2} s", wall(), cpu())),
         ];
         if pictured {
@@ -2192,6 +2204,23 @@ fn eye_line(player: &Player) -> String {
         flag(player.righting, "righting"),
         flag(player.warped.is_some(), "warped"),
     )
+}
+
+/// The log's `things`: where each thing `ahead` put down that was given a
+/// name (`as=NAME`), and each `drop` named, is, by name (a creature by its
+/// body's middle).
+fn things_line(named: &HashMap<String, Entity>, places: &Places, creatures: &Query<&Creature>) -> String {
+    let mut names: Vec<&String> = named.keys().filter(|n| !(n.starts_with('a') || n.starts_with('w')) || !n[1..].starts_with(|c: char| c.is_ascii_digit())).collect();
+    names.sort();
+    let each: Vec<String> = names
+        .iter()
+        .filter_map(|n| {
+            let e = named[*n];
+            let at = creatures.get(e).map(|c| c.brain.body.pos).or_else(|_| places.get(e).map(|t| t.translation)).ok()?;
+            Some(format!("{n} {at:.2?}"))
+        })
+        .collect();
+    format!("things [{}]", each.join(", "))
 }
 
 /// The log's `warps`: each warp's end (by entity), its middle, which way

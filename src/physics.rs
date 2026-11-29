@@ -57,7 +57,7 @@ use rapier3d::prelude::{
 use crate::collision::{CollisionWorld, Obb, closest_segments, wedge_points};
 use crate::player::{GRAVITY, GROUND_Y, Touch};
 use crate::procedural::pull::Field;
-use crate::procedural::warp::{Gate, Map, Passage, Warps};
+use crate::procedural::warp::{CLEAR, CUT, Gate, Map, Passage, Reach, Warps};
 pub use crate::structures::{Joint, Shape, Stuff};
 
 /// How hard characters push props (newtons), and how heavy they are when
@@ -66,6 +66,10 @@ pub const PUSH_FORCE: f32 = 1500.0;
 pub const CHARACTER_MASS: f32 = 80.0;
 /// Contacts are made this far out, so resting bodies keep theirs.
 const MARGIN: f32 = 0.01;
+/// A body come through a warp this far (m) into what's fixed at the far
+/// end is taken to have had no room to: it's stopped at the end it went
+/// into instead ([`Physics::landing_blocked`]).
+const DEEP: f32 = 0.05;
 /// How much deeper a triangle's face may be than another axis and still be
 /// chosen: sliding over the seams of a floor mustn't catch on its edges.
 const FACE_BIAS: f32 = 0.01;
@@ -1748,6 +1752,7 @@ impl Physics {
     /// ([`Physics::over`]), and what's back on its side again let be.
     fn through(&mut self, crowd: Crowd) {
         let now = self.ends_now();
+        self.stop_short(&crowd, &now);
         let moved = now.gates().iter().any(Gate::moved);
         let middle = |world: &PhysicsWorld, h: RigidBodyHandle| world.bodies.get(h).map(|b| b.center_of_mass());
         let gates = now.gates();
@@ -1808,6 +1813,21 @@ impl Physics {
             }
             let at = at / mass.max(1e-6);
             let shift = p.landed(at) - p.point(at);
+            // Put there, well into what's fixed at the far end (come too
+            // fast to be stopped short of it: see [`Physics::stop_short`]):
+            // no way through for it, and it's stopped where it went in.
+            if members.iter().any(|&k| self.landing_blocked(crowd.bodies[k].0, &p, shift, p.landed(at), &now)) {
+                let (entrance, side) = (p.entrance(), if p.front { 1.0 } else { -1.0 });
+                let out = entrance.normal() * side;
+                let back = out * (CLEAR - entrance.front(at) * side).max(0.0);
+                for &k in &members {
+                    let Some(b) = self.world.bodies.get_mut(crowd.bodies[k].0) else { continue };
+                    b.set_translation(b.translation() + back, true);
+                    let v = b.linvel();
+                    b.set_linvel(v - out * v.dot(out).min(0.0), true);
+                }
+                continue;
+            }
             for &k in &members {
                 let h = crowd.bodies[k].0;
                 let Some(b) = self.world.bodies.get_mut(h) else { continue };
@@ -1829,6 +1849,113 @@ impl Physics {
             let side = g.front(b.center_of_mass());
             if *front { side <= 0.0 } else { side >= 0.0 }
         });
+    }
+
+    /// The part of each body near an open end that's through it (into the
+    /// end's hole, as [`Hooks`] lets it go) meets what's fixed at the far
+    /// end (the world, and what's fixed or frozen there) as it would on its
+    /// own side: after the frame's steps, it's put back out of the deepest
+    /// of it as far as it was in, and loses its speed into it. So a crate
+    /// pushed into an end with a wall just beyond the other stops in the
+    /// opening, against the wall. (Rapier has only the one of it, on its
+    /// own side: what moves at the far end isn't met so, and what's fixed
+    /// there is met a frame's going late. Not what's held where it is, nor
+    /// a warp's own body.)
+    fn stop_short(&mut self, crowd: &Crowd, warps: &Warps) {
+        for &h in &self.holed.clone() {
+            let Some(b) = self.world.bodies.get(h).filter(|b| b.is_dynamic() && warp_of(b).is_none()) else { continue };
+            let key = h.into_raw_parts();
+            let mine = &self.unholed[self.unholed.partition_point(|(u, _)| u.into_raw_parts() < key)..];
+            let mine = &mine[..mine.partition_point(|(u, _)| *u == h)];
+            if mine.iter().any(|(_, id)| id.is_none()) || crowd.bodies.iter().zip(&crowd.held).any(|((b, ..), held)| *b == h && *held) {
+                continue;
+            }
+            let middle = b.center_of_mass();
+            let mut deepest: Option<(f32, Vec3)> = None;
+            for co in b.colliders().iter().filter_map(|c| self.world.colliders.get(*c)).filter(|c| !c.is_sensor() && c.is_enabled()) {
+                let (pose, about) = (*co.position(), co.compute_aabb());
+                for end in warps.reaching(middle, about.center(), about.center(), about.half_extents().length()) {
+                    if mine.iter().any(|(_, id)| *id == warps.gate(end.gate).map(|g| g.id)) {
+                        continue;
+                    }
+                    let image = Pose::from_parts(end.map.point(pose.translation), end.map.rot(pose.rotation));
+                    let past = |p: Vec3| warps.past(end.gate, middle, end.back.point(p));
+                    if let Some((depth, n)) = self.deepest_in_fixed(h, co.shape(), image, co.collision_groups(), Some(&end), past)
+                        && deepest.is_none_or(|d| depth > d.0)
+                    {
+                        deepest = Some((depth, end.back.dir(n)));
+                    }
+                }
+            }
+            let Some((depth, n)) = deepest else { continue };
+            if let Some(b) = self.world.bodies.get_mut(h) {
+                b.set_translation(b.translation() + n * depth, true);
+                let v = b.linvel();
+                b.set_linvel(v - n * v.dot(n).min(0.0), true);
+            }
+        }
+    }
+
+    /// Whether `body`, put through `p` (moved after it by `shift`, its lot's
+    /// middle coming to `middle`), would be well into what's fixed at the
+    /// far end (more than [`DEEP`]), or into it so as to be pushed straight
+    /// back over the far end's plane: not what's in a warp's hole from
+    /// there, such as what the far end's flat on.
+    fn landing_blocked(&self, body: RigidBodyHandle, p: &Passage, shift: Vec3, middle: Vec3, warps: &Warps) -> bool {
+        let Some(b) = self.world.bodies.get(body) else { return false };
+        let out = p.exit().normal() * if p.front { 1.0 } else { -1.0 };
+        let clear = out.dot(middle - p.exit().pos);
+        b.colliders().iter().filter_map(|c| self.world.colliders.get(*c)).filter(|c| !c.is_sensor() && c.is_enabled()).any(|co| {
+            let pose = co.position();
+            let there = Pose::from_parts(p.point(pose.translation) + shift, p.rot(pose.rotation));
+            let open = |at: Vec3| !warps.beyond(middle, at);
+            self.deepest_in_fixed(body, co.shape(), there, co.collision_groups(), None, open).is_some_and(|(depth, n)| depth > DEEP || -depth * n.dot(out) > clear * 0.5)
+        })
+    }
+
+    /// The deepest that `shape` at `pose` (a collider of `me`'s, as it is
+    /// or might be) is into what's fixed (the world, and what's fixed or
+    /// frozen; not a warp's own body), of what `counts` lets count (asked
+    /// of a point a hair inside what's met): how deep, and the way out of
+    /// it. Of the world's triangles, if `cut` is given, only what's past
+    /// that end's far plane ([`Reach::cut`]).
+    fn deepest_in_fixed(&self, me: RigidBodyHandle, shape: &dyn rapier3d::parry::shape::Shape, pose: Pose, groups: InteractionGroups, cut: Option<&Reach>, counts: impl Fn(Vec3) -> bool) -> Option<(f32, Vec3)> {
+        use rapier3d::parry::query::contact;
+        use rapier3d::parry::shape::Triangle;
+        let about = shape.compute_aabb(&pose);
+        let filter = QueryFilter::default().exclude_rigid_body(me).groups(groups);
+        let mut deepest: Option<(f32, Vec3)> = None;
+        let mut meet = |c: Option<rapier3d::parry::query::Contact>| {
+            if let Some(c) = c
+                && c.dist < -1e-3
+                && deepest.is_none_or(|d| -c.dist > d.0)
+                && counts(c.point2 - c.normal2 * CUT)
+            {
+                deepest = Some((-c.dist, c.normal2));
+            }
+        };
+        for (_, co) in self.world.intersect_aabb_conservative(about, filter) {
+            let fixed = co.parent().and_then(|b| self.world.bodies.get(b)).is_none_or(|b| !b.is_dynamic() && warp_of(b).is_none());
+            if co.is_sensor() || !co.is_enabled() || !fixed {
+                continue;
+            }
+            let Some(mesh) = co.shape().as_trimesh() else {
+                meet(contact(&pose, shape, co.position(), co.shape(), 0.0).ok().flatten());
+                continue;
+            };
+            let at = co.position();
+            let local = about.transform_by(&at.inverse());
+            for i in mesh.bvh().intersect_aabb(&local) {
+                let t = mesh.triangle(i);
+                let tri = [t.a, t.b, t.c].map(|p| at.transform_point(p));
+                let mut each = |[a, b, c]: [Vec3; 3]| meet(contact(&pose, shape, &Pose::IDENTITY, &Triangle::new(a, b, c), 0.0).ok().flatten());
+                match cut {
+                    Some(end) => end.cut(tri, each),
+                    None => each(tri),
+                }
+            }
+        }
+        deepest
     }
 
     /// The warps' ends as they are now, after the steps: each where its
@@ -2320,12 +2447,14 @@ pub enum Mover {
 /// the ones it walked into (with up to `force` newtons) and weighs down the
 /// ones it stands on (along the field's down there). `up` is which way is
 /// up for it (its frame's: what it stands on is under it by that), and
-/// `body` turns a [`Touch::body`] into a prop's body.
+/// `body` turns a [`Touch::body`] into a prop's body. One pressed through a
+/// warp ([`Touch::through`]) is pressed where it is, the way the character
+/// presses it as it comes out there.
 pub fn press(physics: &mut Physics, touches: &[Touch], up: Vec3, body: impl Fn(u32) -> Option<RigidBodyHandle>, mass: f32, force: f32, dt: f32) {
-    // (Upright in a level world: as it always was, to the last bit.)
-    let level = up == Vec3::Y;
-    // Per body: the hardest shove, and where it's stood on.
-    let mut seen: Vec<(RigidBodyHandle, Option<Touch>, Vec3, f32)> = Vec::new();
+    // Per body: the hardest shove (and up for the one shoving, there), and
+    // where it's stood on.
+    type Pressed = (RigidBodyHandle, Option<(Touch, Vec3)>, Vec3, f32);
+    let mut seen: Vec<Pressed> = Vec::new();
     for t in touches {
         let Some(h) = body(t.body) else { continue };
         let k = match seen.iter().position(|s| s.0 == h) {
@@ -2335,22 +2464,28 @@ pub fn press(physics: &mut Physics, touches: &[Touch], up: Vec3, body: impl Fn(u
                 seen.len() - 1
             }
         };
+        let (t, up) = match t.through {
+            Some(m) => (Touch { point: m.point(t.point), normal: m.dir(t.normal), through: None, ..*t }, m.dir(up)),
+            None => (*t, up),
+        };
         let s = &mut seen[k];
         if t.normal.dot(up) > GROUND_Y {
             s.2 += t.point;
             s.3 += 1.0;
-        } else if s.1.is_none_or(|best| t.speed > best.speed) {
-            s.1 = Some(*t);
+        } else if s.1.is_none_or(|(best, _)| t.speed > best.speed) {
+            s.1 = Some((t, up));
         }
     }
+    // (Upright in a level world: as it always was, to the last bit.)
     let field = &physics.field;
     for (h, shove, feet, n) in seen {
         let Some(b) = physics.world.bodies.get_mut(h).filter(|b| b.is_dynamic()) else { continue };
         if n > 0.0 {
-            let weight = if level { Vec3::NEG_Y * (mass * GRAVITY) } else { field.accel(feet / n) * mass };
+            let weight = if up == Vec3::Y { Vec3::NEG_Y * (mass * GRAVITY) } else { field.accel(feet / n) * mass };
             b.add_force_at_point(weight, feet / n, true);
         }
-        if let Some(t) = shove {
+        if let Some((t, up)) = shove {
+            let level = up == Vec3::Y;
             // Along the ground, unless it's pushing up from underneath; up to
             // as fast as the character goes, with no more than `force`.
             let flat = if level { Vec3::new(-t.normal.x, 0.0, -t.normal.z) } else { up * t.normal.dot(up) - t.normal };
@@ -3372,6 +3507,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn walking_into_a_warp_with_a_crate_against_its_far_end_shoves_the_crate_away_from_it() {
+        // A door's ends on a floor, in at the one at the origin facing +z,
+        // out of the one at (20, ·, 5) facing +x, a crate stood right up
+        // against that one. Walked into: the player's stopped at the
+        // opening while the crate's shoved off along the far floor, along
+        // +x, then goes through after it and on shoving it.
+        let tris = floor(30, 1.0, 0.0);
+        let mut physics = world(tris.clone());
+        let door = |at: Vec3, front: Vec3| end(at, front, Vec2::new(0.7, 1.1));
+        let warps = Warps::with_pairs(&[(door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X))]);
+        physics.set_warps(&warps);
+        let b = crate_at(&mut physics, Vec3::new(20.52, 0.5, 5.0), 1.0);
+        run(&mut physics, 0.5);
+        let mut cw = CollisionWorld::new(tris, 1.0);
+        cw.warps = warps;
+        let settings = crate::PlayerSettings::default();
+        let mut p = player_at(Vec3::new(0.2, HALF + RADIUS, 2.0), 0.0);
+        let (mut first, mut through) = (None, None);
+        for k in 0..150 {
+            *cw.boxes_mut() = physics.solid(b, Shape::Box(Vec3::ONE)).into_iter().collect();
+            player::step(&mut p, &mut cw, &settings, MoveInput { dir: Vec2::Y, ..default() }, DT);
+            press(&mut physics, &p.touches, p.up(), |_| Some(b), CHARACTER_MASS, PUSH_FORCE, DT);
+            physics.step(DT);
+            physics.clear_pushes(b);
+            if first.is_none() && at(&physics, b).x > 20.6 {
+                first = Some((k, p.pos));
+            }
+            if through.is_none() && p.warped.is_some() {
+                through = Some(k);
+            }
+        }
+        // (Shoved while the player was still this side, only its front
+        // through, pressing on it there.)
+        let (k, was) = first.expect("never shoved");
+        assert!(was.z > 0.0 && was.z < 0.36 && through.is_none_or(|t| t > k), "first shoved at {k} with the player at {was}, through at {through:?}");
+        let c = at(&physics, b);
+        assert!(through.is_some() && c.x > 23.0 && (c.z - 5.0).abs() < 0.6 && p.pos.x > 21.0, "the crate at {c}, the player at {}", p.pos);
+    }
+
+    #[test]
     fn heavy_crates_wont_budge_and_tip_when_stood_on_their_overhang() {
         // A 2 m crate (240 kg) is too heavy to shove far.
         let mut physics = world(floor(10, 1.0, 0.0));
@@ -3708,12 +3883,12 @@ pub(crate) mod tests {
         let side = Quat::from_rotation_arc(Vec3::Y, Vec3::X);
         let b = physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(r + 0.5, 0.0, 0.0), side);
         run(&mut physics, 2.0);
-        let top = Touch { body: 0, point: Vec3::new(r + 1.0, 0.0, 0.0), normal: Vec3::X, speed: 0.0 };
+        let top = Touch { body: 0, point: Vec3::new(r + 1.0, 0.0, 0.0), normal: Vec3::X, speed: 0.0, through: None };
         press(&mut physics, &[top], Vec3::X, |_| Some(b), CHARACTER_MASS, PUSH_FORCE, DT);
         let weight = physics.world.bodies[b].user_force();
         assert!(weight.distance(physics.field().accel(top.point) * CHARACTER_MASS) < 1e-3 && weight.x < -0.99 * CHARACTER_MASS * GRAVITY, "weighed {weight}");
         physics.clear_pushes(b);
-        let beside = Touch { body: 0, point: Vec3::new(r + 0.7, 0.5, 0.0), normal: Vec3::Y, speed: 3.0 };
+        let beside = Touch { body: 0, point: Vec3::new(r + 0.7, 0.5, 0.0), normal: Vec3::Y, speed: 3.0, through: None };
         press(&mut physics, &[beside], Vec3::X, |_| Some(b), CHARACTER_MASS, PUSH_FORCE, DT);
         let v = physics.world.bodies[b].linvel();
         assert!(v.y < -0.5 && v.x.abs() < 0.05, "shoved at {v}");
@@ -3791,6 +3966,98 @@ pub(crate) mod tests {
                 true => assert!(went.iter().any(|w| w.0 == b) && at(&physics, b).x > 1.0, "at {x}: {:?} {}", went, at(&physics, b)),
                 false => assert!(went.is_empty() && at(&physics, b).distance(Vec3::new(x, 0.3, 0.0)) < 0.02 && tilt(&physics, b) < 0.02, "at {x}: {}", at(&physics, b)),
             }
+        }
+    }
+
+    /// Over `seconds` more of steps, the most `b` moved from one frame to
+    /// the next (infinite if it went through a warp meanwhile).
+    fn most_moved(physics: &mut Physics, b: RigidBodyHandle, seconds: f32) -> f32 {
+        let (mut was, mut most) = (at(physics, b), 0.0f32);
+        for _ in 0..(seconds / DT).round() as usize {
+            physics.step(DT);
+            let now = at(physics, b);
+            most = if physics.warped.is_empty() { most.max(now.distance(was)) } else { f32::INFINITY };
+            was = now;
+        }
+        most
+    }
+
+    #[test]
+    fn a_crate_dropped_on_a_warp_whose_far_end_has_a_block_just_beyond_it_stops_in_the_opening() {
+        // The hole in the floor that lets out of the wall, a block 0.3 m out
+        // from the wall's end (the world's own, or a crate frozen there):
+        // a crate a metre across dropped in sinks into the hole only as far
+        // as the block lets the part of it that's through go, and rests
+        // there, never through and not flung to and fro between the ends.
+        // One that only just fits (0.6 m across) isn't sent to and fro
+        // either. With the block 1.5 m out, there's room: through as ever.
+        for frozen in [false, true] {
+            for (size, gap) in [(1.0, 0.3), (0.6, 0.3), (1.0, 1.5)] {
+                let mut tris = floor(6, 1.0, 0.0);
+                tris.extend(block(Vec3::new(5.0, 0.0, -6.0), Vec3::new(7.0, 4.0, 6.0)));
+                let (lo, hi) = (Vec3::new(5.0 - gap - 1.0, 0.0, -2.0), Vec3::new(5.0 - gap, 3.0, 2.0));
+                if !frozen {
+                    tris.extend(block(lo, hi));
+                }
+                let mut physics = world(tris);
+                if frozen {
+                    let stone = physics.add(Shape::Box(hi - lo), Stuff::Stone, (lo + hi) * 0.5, Quat::IDENTITY);
+                    physics.freeze(stone, true);
+                }
+                let (hole, wall) = (end(Vec3::ZERO, Vec3::Y, Vec2::splat(0.8)), end(Vec3::new(5.0, 1.5, 0.0), Vec3::NEG_X, Vec2::splat(0.8)));
+                physics.set_warps(&Warps::with_pairs(&[(hole, wall)]));
+                let b = crate_at(&mut physics, Vec3::new(0.1, 1.0, 0.2), size);
+                let went = run_through(&mut physics, 2.0);
+                let p = at(&physics, b);
+                let what = format!("{frozen} {size} {gap}: {} through, at {p}", went.len());
+                if gap > 1.0 {
+                    assert!(went.len() == 1 && p.x > 5.0 - gap && p.x < 5.0, "{what}");
+                } else if size < 0.7 {
+                    assert!(went.is_empty(), "{what}");
+                } else {
+                    // (Its bottom some 0.3 m into the hole: as near as a
+                    // crate tipped a little on its corner can be.)
+                    assert!(went.is_empty() && p.y > -0.05 && p.y < 0.4 && Vec2::new(p.x, p.z).length() < 0.6, "{what}");
+                }
+                let most = most_moved(&mut physics, b, 1.0);
+                assert!(most < 0.01, "{what}: then moved up to {most} m a frame, to {}", at(&physics, b));
+            }
+        }
+    }
+
+    #[test]
+    fn a_crate_shoved_into_an_end_with_a_wall_just_beyond_the_other_stops_in_the_opening() {
+        // A door's ends, the far one with a wall 0.3 m out from it; a crate
+        // a metre across slid into the near one: in no further than the wall
+        // lets its front go (its middle 0.2 m short of the end), stopped
+        // there, never through. With the wall 1.5 m out, through and on to
+        // it.
+        for (gap, room) in [(0.3, false), (1.5, true)] {
+            let mut tris = floor(14, 1.0, 0.0);
+            tris.extend(block(Vec3::new(10.0 + gap, 0.0, -3.0), Vec3::new(11.0 + gap, 3.0, 3.0)));
+            let mut physics = world(tris);
+            let (near, far) = (end(Vec3::new(0.0, 1.0, 0.0), Vec3::Z, Vec2::new(0.8, 1.0)), end(Vec3::new(10.0, 1.0, 0.0), Vec3::X, Vec2::new(0.8, 1.0)));
+            physics.set_warps(&Warps::with_pairs(&[(near, far)]));
+            let b = crate_at(&mut physics, Vec3::new(0.1, 0.5, 2.0), 1.0);
+            let mut went = Vec::new();
+            for k in 0..90 {
+                if let Some(c) = physics.world.bodies.get_mut(b).filter(|_| went.is_empty() && k < 45) {
+                    let v = c.linvel();
+                    c.set_linvel(Vec3::new(v.x, v.y, -3.0), true);
+                }
+                physics.step(DT);
+                went.extend(physics.warped.iter().copied());
+            }
+            let p = at(&physics, b);
+            if room {
+                assert!(went.len() == 1 && p.x > 10.0 && p.x < 11.5 - 0.49, "{gap}: {went:?} at {p}");
+                continue;
+            }
+            // (Its front no further in than the wall, nor its middle; back a
+            // little from it, maybe, shoved and stopped a frame at a time.)
+            assert!(went.is_empty() && p.z > 0.2 - 0.03 && p.z < 0.5, "{gap}: {} through, at {p}", went.len());
+            let most = most_moved(&mut physics, b, 1.0);
+            assert!(most < 0.01, "{gap}: then moved up to {most} m a frame, to {}", at(&physics, b));
         }
     }
 

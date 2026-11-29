@@ -13,6 +13,7 @@ use parry3d::query::{self, Ray};
 use parry3d::shape::{Cylinder, Segment, SharedShape, Triangle};
 
 use crate::Pane;
+use crate::warp::{CUT, Map, Reach};
 
 /// What shape a moving solid is (centred on its middle, upright along y).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -100,6 +101,12 @@ pub struct Contact {
     pub point: Vec3,
     /// Which of [`CollisionWorld::boxes`] it was (None: the static world).
     pub body: Option<u32>,
+    /// Met through a warp (by the part of the character that's through an
+    /// end, at the far end: see [`depenetrate_along`]): the map from the
+    /// character's side to where what it met really is. `normal` and
+    /// `point` are as the character has them, on its side, brought back
+    /// through the end. None, nearly always.
+    pub through: Option<Map>,
 }
 
 /// What a ray ran into.
@@ -179,6 +186,9 @@ pub struct CollisionWorld {
     boxes: Vec<Obb>,
     box_grid: Option<BoxGrid>,
     box_scratch: Vec<u32>,
+    /// What's at the far ends of the warps a character's pushed out of
+    /// things reaches through, as it's gathered.
+    far: Far,
     /// Those of [`Self::boxes`] that rays go through (they're solid to
     /// everything else): the vehicle being driven, which its driver sees
     /// and shoots out of from inside.
@@ -298,6 +308,7 @@ impl CollisionWorld {
             stamp_id: 0,
             box_grid: None,
             box_scratch: Vec::new(),
+            far: Far::default(),
             pane_first: tris.len() as u32,
             panes: Vec::new(),
             broken: Vec::new(),
@@ -1399,7 +1410,13 @@ pub fn closest_segment_triangle(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> 
     let dq = n.dot(q - a);
     if (dp > 0.0) != (dq > 0.0) {
         let x = p + (q - p) * (dp / (dp - dq));
-        if closest_point_triangle(x, a, b, c).distance_squared(x) < 1e-10 {
+        // (Through it if it's inside every edge: the nearest point worked
+        // out afresh can be off by more than the hair asked for, out on a
+        // big triangle, and the segment then taken to be beside it, to be
+        // pushed out of it by its far end the wrong way. As a body can be
+        // that's come out of a warp with its feet under the floor there.)
+        let inside = || [(a, b), (b, c), (c, a)].into_iter().all(|(u, v)| (v - u).cross(x - u).dot(n) >= 0.0);
+        if closest_point_triangle(x, a, b, c).distance_squared(x) < 1e-10 || inside() {
             return (x, x);
         }
     }
@@ -1421,6 +1438,58 @@ pub fn closest_segment_triangle(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> 
 
 /// Most contacts [`depenetrate`] resolves per call.
 const MAX_PUSHES: usize = 8;
+
+/// What's at the far ends of the warps a character reaches through, found
+/// once before it's pushed out of things ([`Far::gather`]).
+#[derive(Default)]
+struct Far {
+    ends: Vec<Reach>,
+    /// The far sides' triangles about the part that's through, cut down to
+    /// what's past the far end's plane ([`Reach::cut`]: not what the far
+    /// end's flat on, nor what's behind it); and which of `ends` each is at.
+    tris: Vec<([Vec3; 3], usize)>,
+    /// The far sides' boxes about it (by their places in
+    /// [`CollisionWorld::boxes`]), their shapes if they're not plain boxes,
+    /// and which end.
+    boxes: Vec<(u32, Option<SharedShape>, usize)>,
+    found: Vec<u32>,
+}
+
+impl Far {
+    /// What's at the far end of each open end a body (its middle at `pos`,
+    /// within `r` of `pos ± half·up`) reaches through, about where the part
+    /// that's through is, within `reach` of it (as far as the body may be
+    /// pushed meanwhile): from the world's own (taken, to be put back).
+    fn gather(world: &mut CollisionWorld, pos: Vec3, up: Vec3, half: f32, r: f32, reach: f32) -> Far {
+        let mut far = std::mem::take(&mut world.far);
+        far.ends.clear();
+        far.tris.clear();
+        far.boxes.clear();
+        far.ends.extend(world.warps.reaching(pos, pos - up * half, pos + up * half, r + reach));
+        if far.ends.is_empty() {
+            return far;
+        }
+        let mut about = std::mem::take(&mut world.box_scratch);
+        for (k, end) in far.ends.iter().enumerate() {
+            let at = end.map.point(pos);
+            let ext = Vec3::splat(half + r + reach);
+            world.query(at - ext, at + ext, &mut far.found);
+            for &ti in &far.found {
+                end.cut(world.tri(ti), |t| far.tris.push((t, k)));
+            }
+            world.boxes_about(at.xz() - ext.xz(), at.xz() + ext.xz(), &mut about);
+            for &i in &about {
+                let b = &world.boxes[i as usize];
+                let (size, near) = (b.half.length(), half + r + reach);
+                if b.pos.distance_squared(at) < (size + near).powi(2) && end.out_of(b.pos) > -size {
+                    far.boxes.push((i, b.shape(), k));
+                }
+            }
+        }
+        world.box_scratch = about;
+        far
+    }
+}
 
 /// Push a vertical capsule (segment `pos ± half·Y`, radius `r`; `half = 0`
 /// gives a sphere) out of all triangles and boxes. Adds the contacts.
@@ -1478,8 +1547,11 @@ pub fn depenetrate_along(
     }
     world.box_scratch = about;
     // (What's through an open warp's opening from its middle is in the
-    // warp's hole, and doesn't count: see [`crate::warp::Warps::beyond`].)
+    // warp's hole, and doesn't count: see [`crate::warp::Warps::beyond`].
+    // The part of it that's through one is at the far end, though, and what
+    // it meets there counts instead: [`crate::warp::Warps::past`].)
     let holes = !world.warps.is_empty();
+    let far = if holes { Far::gather(world, *pos, up, half, r, 0.25) } else { Far::default() };
     for _ in 0..MAX_PUSHES {
         let p0 = *pos - up * half;
         let p1 = *pos + up * half;
@@ -1523,8 +1595,54 @@ pub fn depenetrate_along(
                 out = None;
             }
         }
+        // What the part of it through an end meets at the far end: the
+        // same, of its image there (each the far end's of `far.ends`).
+        let mut via = None;
+        for (e, end) in far.ends.iter().enumerate() {
+            let (q0, q1) = (end.map.point(p0), end.map.point(p1));
+            let (lo, hi) = (q0.min(q1) - Vec3::splat(r + 0.01), q0.max(q1) + Vec3::splat(r + 0.01));
+            for (j, ([a, b, c], _)) in far.tris.iter().enumerate().filter(|(_, t)| t.1 == e) {
+                if a.max(*b).max(*c).cmplt(lo).any() || a.min(*b).min(*c).cmpgt(hi).any() {
+                    continue;
+                }
+                let (ps, pt) = closest_segment_triangle(q0, q1, *a, *b, *c);
+                let d2 = ps.distance_squared(pt);
+                if d2 < best && world.warps.past(end.gate, *pos, end.back.point(pt)) {
+                    best = d2;
+                    (deepest, out, via) = (Some((None, j as u32, ps, pt)), None, Some(e));
+                }
+            }
+            // (A box isn't cut down as the triangles are: one stood right
+            // against the far end is met on its plane. Whether what's met is
+            // past the end is asked of a point a hair inside it.)
+            for (k, shape, _) in far.boxes.iter().filter(|b| b.2 == e) {
+                let b = &world.boxes[*k as usize];
+                if let Some(shape) = shape {
+                    let Some((dist, ps, pb, n)) = segment_contact(q0, q1, b, shape, r) else { continue };
+                    let d2 = dist.max(0.0).powi(2);
+                    if dist < r - 1e-4 && d2 < best && world.warps.past(end.gate, *pos, end.back.point(pb - n * CUT)) {
+                        best = d2;
+                        (deepest, out, via) = (Some((Some(*k), 0, ps, pb)), Some((n, r - dist)), Some(e));
+                    }
+                    continue;
+                }
+                let (ps, pb) = closest_segment_box(q0, q1, b);
+                let d2 = ps.distance_squared(pb);
+                let inside = if d2 > 1e-10 { (pb - ps) / d2.sqrt() } else { -out_of_box(b, q0, q1, r).0 };
+                if d2 < best && world.warps.past(end.gate, *pos, end.back.point(pb + inside * CUT)) {
+                    best = d2;
+                    (deepest, out, via) = (Some((Some(*k), 0, ps, pb)), None, Some(e));
+                }
+            }
+        }
         let Some((body, ti, ps, pt)) = deepest else { break };
         let d = best.sqrt();
+        // (Where it is, as what it met has it: at the far end, if it met it
+        // through one.)
+        let (middle, (p0, p1)) = match via {
+            Some(e) => (far.ends[e].map.point(*pos), (far.ends[e].map.point(p0), far.ends[e].map.point(p1))),
+            None => (*pos, (p0, p1)),
+        };
         let (n, push) = if let Some(out) = out.filter(|_| body.is_some()) {
             out
         } else if d > 1e-5 {
@@ -1532,13 +1650,19 @@ pub fn depenetrate_along(
         } else if let Some(k) = body {
             out_of_box(&world.boxes[k as usize], p0, p1, r)
         } else {
-            let [a, b, c] = world.tri(ti);
+            let [a, b, c] = if via.is_some() { far.tris[ti as usize].0 } else { world.tri(ti) };
             let tn = (b - a).cross(c - a).normalize_or_zero();
-            (if tn.dot(*pos - a) >= 0.0 { tn } else { -tn }, r - d)
+            (if tn.dot(middle - a) >= 0.0 { tn } else { -tn }, r - d)
+        };
+        // (Brought back through the end, if it was met through one.)
+        let (n, pt, through) = match via {
+            Some(e) => (far.ends[e].back.dir(n), far.ends[e].back.point(pt), Some(far.ends[e].map)),
+            None => (n, pt, None),
         };
         *pos += n * push;
-        contacts.push(Contact { normal: n, point: pt, body });
+        contacts.push(Contact { normal: n, point: pt, body, through });
     }
+    world.far = far;
 }
 
 /// [`depenetrate`] for an upright cylinder in place of the capsule: as tall
@@ -1586,16 +1710,21 @@ pub fn depenetrate_cylinder_along(
         }
     }
     world.box_scratch = about;
-    // (Nor here does what's in an open warp's hole count.)
+    // (Nor here does what's in an open warp's hole count; and what the part
+    // of it through one meets at the far end does.)
     let holes = !world.warps.is_empty();
+    // (Its rims are r·√2 from the ends of its middle line.)
+    let far = if holes { Far::gather(world, *pos, up, half, r * std::f32::consts::SQRT_2, 0.25) } else { Far::default() };
     for _ in 0..MAX_PUSHES {
         let at = Pose::from_parts(*pos, turn);
-        // How deep, the way out, where on the surface, and whose.
-        let mut deepest: Option<(f32, Vec3, Vec3, Option<u32>)> = None;
+        // How deep, the way out, where on the surface, whose, and through
+        // which of `far.ends`.
+        type Met = (f32, Vec3, Vec3, Option<u32>, Option<usize>);
+        let mut deepest: Option<Met> = None;
         let (middle, warps) = (*pos, &world.warps);
         let mut meet = |depth: f32, normal: Vec3, point: Vec3, body: Option<u32>| {
             if depth > 1e-4 && deepest.is_none_or(|d| depth > d.0) && !(holes && warps.beyond(middle, point)) {
-                deepest = Some((depth, normal, point, body));
+                deepest = Some((depth, normal, point, body, None));
             }
         };
         for &ti in scratch.iter() {
@@ -1610,10 +1739,38 @@ pub fn depenetrate_cylinder_along(
                 meet(-ct.dist, ct.normal2, ct.point2, Some(*k));
             }
         }
-        let Some((depth, n, point, body)) = deepest else { break };
+        for (e, end) in far.ends.iter().enumerate() {
+            let there = Pose::from_parts(end.map.point(*pos), end.map.rot(turn));
+            // (Whether it's past the end asked of a hair inside what's met:
+            // see [`depenetrate_along`].)
+            let mut meet = |depth: f32, normal: Vec3, point: Vec3, body: Option<u32>| {
+                if depth > 1e-4 && deepest.is_none_or(|d| depth > d.0) && warps.past(end.gate, middle, end.back.point(point - normal * CUT)) {
+                    deepest = Some((depth, normal, point, body, Some(e)));
+                }
+            };
+            for ([a, b, c], _) in far.tris.iter().filter(|t| t.1 == e) {
+                if let Ok(Some(ct)) = query::contact(&there, &me, &Pose::IDENTITY, &Triangle::new(*a, *b, *c), 0.0) {
+                    meet(-ct.dist, ct.normal2, ct.point2, None);
+                }
+            }
+            for (k, shape, _) in far.boxes.iter().filter(|b| b.2 == e) {
+                let b = &world.boxes[*k as usize];
+                let shape = shape.clone().unwrap_or_else(|| SharedShape::cuboid(b.half.x, b.half.y, b.half.z));
+                if let Ok(Some(ct)) = query::contact(&there, &me, &b.pose(), shape.as_ref(), 0.0) {
+                    meet(-ct.dist, ct.normal2, ct.point2, Some(*k));
+                }
+            }
+        }
+        let Some((depth, n, point, body, via)) = deepest else { break };
+        // (Brought back through the end, if it was met through one.)
+        let (n, point, through) = match via {
+            Some(e) => (far.ends[e].back.dir(n), far.ends[e].back.point(point), Some(far.ends[e].map)),
+            None => (n, point, None),
+        };
         *pos += n * depth;
-        contacts.push(Contact { normal: n, point, body });
+        contacts.push(Contact { normal: n, point, body, through });
     }
+    world.far = far;
 }
 
 #[cfg(test)]
@@ -2207,6 +2364,121 @@ mod tests {
         // Sight that's only clear without glass, as asked.
         let mut world = room(true);
         assert!(world.sees_with(a, b, |w, p, q| w.clear(p, q)).is_some_and(|s| s.via == Some(0)));
+    }
+
+    /// A floor 80 m across, and a doorway's two ends on it as big as doors:
+    /// one at the origin facing +z (gone into walking along -z), the other
+    /// at (20, 1.1, 5) facing +x, so what goes in comes out going +x; and
+    /// `more` triangles.
+    fn doorway(more: &[[Vec3; 3]]) -> CollisionWorld {
+        let mut tris = square(Vec3::ZERO, 40.0).to_vec();
+        tris.extend_from_slice(more);
+        let mut world = CollisionWorld::new(tris, 1.0);
+        let door = |at: Vec3, front: Vec3| Gate::new(at, facing(front, Vec3::Y, Vec3::NEG_Z), Vec2::new(0.7, 1.1));
+        world.warps = Warps::with_pairs(&[(door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X))]);
+        world
+    }
+
+    /// A wall across x at `x`, 4 m wide and 3 m high about z = 5, facing
+    /// `facing` (along x, either way).
+    fn across(x: f32, facing: f32) -> [[Vec3; 3]; 2] {
+        let p = |y: f32, z: f32| Vec3::new(x, y, 5.0 - z * facing);
+        [[p(0.0, -2.0), p(0.0, 2.0), p(3.0, 2.0)], [p(0.0, -2.0), p(3.0, 2.0), p(3.0, -2.0)]]
+    }
+
+    /// A body (a capsule, or a cylinder) walked into [`doorway`]'s first end
+    /// from 1 m out, a centimetre at a time, till its middle gets to the
+    /// end's plane or it's held back: where its middle got to (z), and the
+    /// last push through the warp, if any.
+    fn walk_in(world: &mut CollisionWorld, cylinder: bool) -> (f32, Option<Contact>) {
+        let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
+        let (mut pos, mut through) = (Vec3::new(0.2, 0.86, 1.0), None);
+        for _ in 0..200 {
+            pos.z -= 0.01;
+            if pos.z <= 0.0 {
+                break;
+            }
+            contacts.clear();
+            if cylinder {
+                depenetrate_cylinder(world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+            } else {
+                depenetrate(world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+            }
+            through = contacts.iter().rev().find(|c| c.through.is_some()).copied().or(through);
+        }
+        (pos.z, through)
+    }
+
+    #[test]
+    fn part_way_through_a_warp_a_body_meets_what_is_at_the_far_end() {
+        // A crate, or a wall, `gap` out from the far end: the part of the
+        // body through the near end meets it, and the body's held back as
+        // far out of the near end as it's short of it; pushed straight back
+        // out of the near end, the push said to be through the warp (the
+        // way out of it, where it really is, back towards the far end).
+        for cylinder in [false, true] {
+            for gap in [0.1, 0.2, 0.3] {
+                let mut walled = doorway(&across(20.0 + gap, -1.0));
+                let mut crated = doorway(&[]);
+                crated.boxes_mut().push(Obb { half: Vec3::new(0.5, 0.5, 1.0), ..block(Vec3::new(20.5 + gap, 0.5, 5.0)) });
+                for (what, world) in [("wall", &mut walled), ("crate", &mut crated)] {
+                    let (z, met) = walk_in(world, cylinder);
+                    let c = met.unwrap_or_else(|| panic!("{cylinder} {what} {gap}: never met it"));
+                    let m = c.through.unwrap();
+                    assert!((z - (0.35 - gap)).abs() < 0.012, "{cylinder} {what} {gap}: held back at {z}");
+                    assert!(c.normal.distance(Vec3::Z) < 1e-3 && m.dir(c.normal).distance(Vec3::NEG_X) < 1e-3, "{cylinder} {what} {gap}: {c:?}");
+                    assert!((m.point(c.point).x - (20.0 + gap)).abs() < 2e-3 && c.body.is_some() == (what == "crate"), "{c:?}");
+                }
+            }
+            // A crate right up against the far end (as a wall it's on isn't:
+            // see below): held back before the near end's plane.
+            let mut world = doorway(&[]);
+            world.boxes_mut().push(Obb { half: Vec3::new(0.5, 0.5, 1.0), ..block(Vec3::new(20.5, 0.5, 5.0)) });
+            let (z, met) = walk_in(&mut world, cylinder);
+            assert!((z - 0.35).abs() < 0.012 && met.is_some(), "{cylinder}: held back at {z}");
+            // A body's width out (and more), nothing's met: in to the plane.
+            for gap in [0.36, 1.0] {
+                let mut world = doorway(&across(20.0 + gap, -1.0));
+                assert!(walk_in(&mut world, cylinder).0 <= 0.0, "{cylinder} {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_far_end_is_flat_on_or_has_beside_it_is_not_in_the_way() {
+        for cylinder in [false, true] {
+            // Flat on a wall (as one hung on a wall is), or with a wall a
+            // hair in front of it: in to the plane, nothing met.
+            for at in [20.0, 20.0 + FLUSH * 0.5] {
+                let mut world = doorway(&across(at, 1.0));
+                let (z, met) = walk_in(&mut world, cylinder);
+                assert!(z <= 0.0 && met.is_none(), "{cylinder} {at}: {z} {met:?}");
+            }
+            // The near end closed: nothing's through it, so nothing's met
+            // beyond it (a wall in front of the far end makes no odds).
+            let mut world = doorway(&across(20.1, -1.0));
+            let mut gates = world.warps.gates().to_vec();
+            gates[0].open = false;
+            world.warps.set(gates);
+            let (z, met) = walk_in(&mut world, cylinder);
+            assert!(z <= 0.0 && met.is_none(), "{cylinder}: {z} {met:?}");
+        }
+        // Gone into from behind, the part through comes out of the back of
+        // the far end: a crate 0.1 m behind it is met, one in front isn't.
+        for (x, met) in [(19.65, true), (20.6, false)] {
+            let mut world = doorway(&[]);
+            world.boxes_mut().push(block(Vec3::new(x, 0.5, 5.0)));
+            let (mut scratch, mut contacts, mut pos) = (Vec::new(), Vec::new(), Vec3::new(0.2, 0.86, -1.0));
+            for _ in 0..200 {
+                pos.z += 0.01;
+                if pos.z >= 0.0 {
+                    break;
+                }
+                depenetrate(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);
+            }
+            assert_eq!(contacts.iter().any(|c| c.through.is_some()), met, "{x}: {pos}");
+            assert!(!met || (pos.z - -0.25).abs() < 0.012, "{x}: held at {pos}");
+        }
     }
 
     #[test]

@@ -305,22 +305,99 @@ impl Passage {
     /// it was nearer). From there, going on outwards never takes it back,
     /// and going back over the plane does.
     pub fn landed(&self, p: Vec3) -> Vec3 {
-        let exit = &self.ends[1];
-        let (n, side) = (exit.normal(), if self.front { 1.0 } else { -1.0 });
-        let mut q = self.map.point(p);
-        // (Pushed by what it's short, and a little more each time the sum
-        // rounds it short again: far from the middle of the world, a step
-        // smaller than a position's grain is no step at all.)
-        let mut extra = 0.0;
-        for _ in 0..8 {
-            let d = exit.front(q) * side;
-            if d >= CLEAR {
-                break;
-            }
-            q += n * (side * (CLEAR - d + extra));
-            extra = if extra == 0.0 { CLEAR * 0.01 } else { extra * 2.0 };
+        clear_of(&self.ends[1], self.map.point(p), self.front)
+    }
+
+    /// Where what was going in is stopped short of the end instead, if the
+    /// way through's blocked: where it met it ([`Passage::at`]), out of its
+    /// plane by at least [`CLEAR`] on the side it came from. From there,
+    /// going on in goes through, and so does [`Passage::landed`].
+    pub fn short(&self) -> Vec3 {
+        clear_of(&self.ends[0], self.at, self.front)
+    }
+}
+
+/// `q` out of end `g`'s plane by at least [`CLEAR`] in front of it (or
+/// behind it, if not `front`), pushed out that far if it was nearer.
+fn clear_of(g: &Gate, mut q: Vec3, front: bool) -> Vec3 {
+    let (n, side) = (g.normal(), if front { 1.0 } else { -1.0 });
+    // (Pushed by what it's short, and a little more each time the sum rounds
+    // it short again: far from the middle of the world, a step smaller than
+    // a position's grain is no step at all.)
+    let mut extra = 0.0;
+    for _ in 0..8 {
+        let d = g.front(q) * side;
+        if d >= CLEAR {
+            break;
         }
-        q
+        q += n * (side * (CLEAR - d + extra));
+        extra = if extra == 0.0 { CLEAR * 0.01 } else { extra * 2.0 };
+    }
+    q
+}
+
+/// Part of a body reaching through an open end ([`Warps::reaching`]): the
+/// part on the other side of the end's plane from its middle, inside the
+/// rectangle, is at the far end, and meets what's there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reach {
+    /// The end, and the other end, by their places in [`Warps::gates`].
+    pub gate: u32,
+    pub twin: u32,
+    /// From the body's side to the far side, and back.
+    pub map: Map,
+    pub back: Map,
+    /// Which way out of the other end's plane the part that's through is
+    /// (a unit vector), and that end's middle.
+    pub out: Vec3,
+    pub at: Vec3,
+}
+
+/// What the part of a body through an end meets at the far end is met
+/// where it's more than this (m) out of the far end's plane
+/// ([`Reach::cut`]): twice [`FLUSH`], so what's met at the edge of what's
+/// cut off is past the near end by more than [`FLUSH`] ([`Warps::past`]),
+/// however the sums round.
+pub const CUT: f32 = 2.0 * FLUSH;
+
+impl Reach {
+    /// How far `p` (on the far side) is out of the other end's plane, the
+    /// way the part that's through is (below nought: the other way).
+    pub fn out_of(&self, p: Vec3) -> f32 {
+        self.out.dot(p - self.at)
+    }
+
+    /// The part of triangle `t` (on the far side) that's more than [`CUT`]
+    /// out of the other end's plane the way the part through is: none, all
+    /// of it, or what's left of it cut along a line, as one or two triangles
+    /// turned the same way (none so thin as to have no way out), each given
+    /// to `keep`. So not what the other end's flat on, nor what's behind it.
+    pub fn cut(&self, t: [Vec3; 3], mut keep: impl FnMut([Vec3; 3])) {
+        let s = t.map(|p| self.out_of(p) - CUT);
+        if s.iter().all(|d| *d >= 0.0) {
+            keep(t);
+            return;
+        }
+        if s.iter().all(|d| *d < 0.0) {
+            return;
+        }
+        let (mut left, mut n) = ([Vec3::ZERO; 4], 0);
+        for k in 0..3 {
+            let (j, a, b) = ((k + 1) % 3, s[k], s[(k + 1) % 3]);
+            if a >= 0.0 {
+                left[n] = t[k];
+                n += 1;
+            }
+            if (a >= 0.0) != (b >= 0.0) {
+                left[n] = t[k] + (t[j] - t[k]) * (a / (a - b));
+                n += 1;
+            }
+        }
+        for piece in [[left[0], left[1], left[2]], [left[0], left[2], left[3]]].into_iter().take(n - 2) {
+            if (piece[1] - piece[0]).cross(piece[2] - piece[0]).length_squared() > 1e-12 {
+                keep(piece);
+            }
+        }
     }
 }
 
@@ -657,6 +734,55 @@ impl Warps {
             return false;
         }
         (0..self.gates.len()).any(|i| self.cross(i, middle, point, FLUSH, HOLE_INSET, true).is_some() && self.open(i as u32) && counts(i as u32))
+    }
+
+    /// Whether `point` is through the open end `i` as seen from `middle`
+    /// (the middle of a body that reaches through it): the line between them
+    /// goes through its rectangle (a little smaller: [`HOLE_INSET`]), and
+    /// `point` is more than [`FLUSH`] past its plane. What the part of a
+    /// body that's through an end meets at the far end, brought back
+    /// through the map, counts where it's so: the other side of
+    /// [`Warps::beyond`], for one end. (Not what's flush with the far end,
+    /// such as the wall it's on: that's in the far end's own hole.)
+    pub fn past(&self, i: u32, middle: Vec3, point: Vec3) -> bool {
+        self.open(i) && self.cross(i as usize, middle, point, -FLUSH, HOLE_INSET, false).is_some()
+    }
+
+    /// The open ends that a body whose middle is at `middle` reaches across
+    /// inside their rectangles, the body being within `r` of the segment
+    /// from `a` to `b` (a capsule, or what it fits in): through each, the
+    /// part of it on the other side of the end's plane is at the far end
+    /// ([`Reach`]). Nothing for one with its middle on an end's plane. A few
+    /// sums for each end, those far off fewer.
+    pub fn reaching(&self, middle: Vec3, a: Vec3, b: Vec3, r: f32) -> impl Iterator<Item = Reach> + '_ {
+        (0..self.gates.len() as u32).filter_map(move |i| self.reach(i, middle, a, b, r))
+    }
+
+    /// [`Warps::reaching`], of end `i`.
+    fn reach(&self, i: u32, middle: Vec3, a: Vec3, b: Vec3, r: f32) -> Option<Reach> {
+        let (g, n) = (&self.gates[i as usize], self.normals[i as usize]);
+        let side = n.dot(middle - g.pos);
+        if side == 0.0 {
+            return None;
+        }
+        // (Across its plane, the way from its middle...)
+        let (za, zb) = (n.dot(a - g.pos), n.dot(b - g.pos));
+        let near = if side > 0.0 { za.min(zb) } else { -za.max(zb) };
+        if near >= r || !self.open(i) {
+            return None;
+        }
+        // (...over its rectangle.)
+        let un = self.unturns[i as usize];
+        let (la, lb) = ((un * (a - g.pos)).xy(), (un * (b - g.pos)).xy());
+        let (lo, hi) = (la.min(lb) - Vec2::splat(r), la.max(lb) + Vec2::splat(r));
+        if lo.cmpgt(g.half).any() || hi.cmplt(-g.half).any() {
+            return None;
+        }
+        let (map, twin) = (self.map(i), g.twin);
+        // (Behind this end is in front of the other.)
+        let t = &self.gates[twin as usize];
+        let out = self.normals[twin as usize] * side.signum();
+        Some(Reach { gate: i, twin, map, back: map.inverse(), out, at: t.pos })
     }
 
     /// Whether the end `i` is the end `id` (a warp's, as [`Gate::id`]) or
@@ -1046,6 +1172,44 @@ mod tests {
         // Its very edge is not in the hole (what it stands on there).
         assert!(!w.beyond(Vec3::new(0.69, 0.85, 0.3), Vec3::new(0.69, 0.0, 0.3)));
         assert!(w.beyond(Vec3::new(0.67, 0.85, 0.3), Vec3::new(0.67, 0.0, 0.3)));
+    }
+
+    #[test]
+    fn a_body_reaching_through_an_end_has_its_far_part_at_the_other() {
+        // A door at the origin facing +z, its twin 20 m east facing +x; an
+        // upright capsule (0.5 either way of its middle, 0.35 round) walked
+        // in along -z.
+        let (a, b) = (door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z, DOOR), door(Vec3::new(20.0, 1.1, 5.0), Vec3::X, DOOR));
+        let w = Warps::with_pairs(&[(a, b)]);
+        let reaching = |middle: Vec3| w.reaching(middle, middle - Vec3::Y * 0.5, middle + Vec3::Y * 0.5, 0.35).collect::<Vec<_>>();
+        // Short of it, beside it, or with its middle on it: through none.
+        for middle in [Vec3::new(0.2, 1.0, 0.36), Vec3::new(1.1, 1.0, 0.1), Vec3::new(0.2, 1.0, 0.0), Vec3::new(0.2, 3.5, 0.1)] {
+            assert!(reaching(middle).is_empty(), "{middle}");
+        }
+        // Its front through: at the far end, in front of it.
+        let r = reaching(Vec3::new(0.2, 1.0, 0.1));
+        assert!(r.len() == 1 && r[0].gate == 0 && r[0].twin == 1 && r[0].map == w.map(0) && r[0].out.distance(Vec3::X) < 1e-6, "{r:?}");
+        assert!(r[0].back.point(r[0].map.point(Vec3::new(0.3, 0.5, -0.2))).distance(Vec3::new(0.3, 0.5, -0.2)) < 1e-4);
+        assert!((r[0].out_of(r[0].map.point(Vec3::new(0.2, 1.0, -0.25))) - 0.25).abs() < 1e-4);
+        // From behind, its back: behind the far end.
+        let r = reaching(Vec3::new(0.2, 1.0, -0.1));
+        assert!(r.len() == 1 && r[0].out.distance(Vec3::NEG_X) < 1e-6, "{r:?}");
+        // Closed, through none.
+        let closed = Warps::with_pairs(&[(Gate { open: false, ..a }, b)]);
+        assert!(closed.reaching(Vec3::new(0.2, 1.0, 0.1), Vec3::new(0.2, 0.5, 0.1), Vec3::new(0.2, 1.5, 0.1), 0.35).next().is_none());
+        // What's past it: brought back from the far end, through the
+        // rectangle and more than a hair past it; not what's flush with the
+        // far end (what it's on), nor what's beside the opening.
+        let middle = Vec3::new(0.2, 1.0, 0.1);
+        assert!(w.past(0, middle, Vec3::new(0.2, 1.0, -0.05)) && w.past(0, middle, Vec3::new(0.4, 0.8, -2.0 * FLUSH)));
+        assert!(!w.past(0, middle, Vec3::new(0.2, 1.0, -FLUSH * 0.5)) && !w.past(0, middle, Vec3::new(0.2, 1.0, 0.05)));
+        assert!(!w.past(0, middle, Vec3::new(1.5, 1.0, -0.05)) && !w.past(1, middle, Vec3::new(0.2, 1.0, -0.05)));
+        assert!(!closed.past(0, middle, Vec3::new(0.2, 1.0, -0.05)));
+        // Stopped short of it: a hair out of it on the side it came from.
+        let p = w.pass(Vec3::new(0.2, 1.0, 0.05), Vec3::new(0.2, 1.0, -0.05)).unwrap();
+        assert!((a.front(p.short()) - CLEAR).abs() < 1e-5 && p.short().distance(Vec3::new(0.2, 1.0, CLEAR)) < 1e-5, "{}", p.short());
+        let p = w.pass(Vec3::new(0.2, 1.0, -0.05), Vec3::new(0.2, 1.0, 0.05)).unwrap();
+        assert!((a.front(p.short()) + CLEAR).abs() < 1e-5);
     }
 
     /// `g` moved to `pos` turned `rot`, since last set.
