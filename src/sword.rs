@@ -13,7 +13,8 @@
 //! the way there, it starts further along instead, past whatever's in the
 //! way; failing that, from the other side; failing that, it comes down
 //! from overhead; and with no room for any of those, it's a stab, straight
-//! at the crosshair ([`room`]).
+//! at the crosshair ([`room`]). Once begun, nothing stops it short of the
+//! crosshair: turning or moving into a wall meanwhile doesn't cancel it.
 //!
 //! The hammer's heavier: longer raised and
 //! slower across ([`HAMMER`]), it hurts more ([`HAMMER_HURTS`]) and knocks
@@ -491,6 +492,10 @@ pub fn wield(
                         sfx.at(cubes.stuff(body).map_or(Sound::Thud, Sound::thud), point);
                     }
                 }
+                // On its way to the crosshair, a wall doesn't stop it (the
+                // swing was begun with room to get there: one in the way now
+                // is from turning or moving since); it cuts no one beyond it.
+                None if s.kind != Kind::Stab && at < 0.5 => {}
                 // A wall (or a vehicle, which it dents, the hammer badly): it
                 // stops there.
                 None => {
@@ -705,6 +710,29 @@ mod tests {
         assert!(out.iter().all(|x| *x > there.x * side - 0.02), "it went on through: {out:?} from {}", there.x * side);
         assert!(out.iter().any(|x| *x > there.x * side + 0.05), "it never sprang back: {out:?} from {}", there.x * side);
         assert!(after.last().unwrap().blade.distance(Held::REST.blade) < 1e-4 && !w.resource::<Swing>().out());
+    }
+
+    #[test]
+    fn a_wall_come_into_the_way_since_does_not_stop_a_swing_short_of_the_crosshair() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Begun in the open; then (as if by turning) there are walls close
+        // by on both sides. The one on the side it comes from doesn't stop
+        // it; the one beyond the crosshair does. And turned to face a wall
+        // right ahead: stopped only as it gets to the crosshair.
+        for walls in [[wall_x(0.8), wall_x(-0.8)].concat(), wall_z(-1.0)] {
+            let mut w = arena(Weapon::Sword, Vec::new());
+            w.run_system_once(wield).unwrap();
+            w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+            assert_eq!((w.resource::<Swing>().kind, w.resource::<Swing>().start), (Kind::Across, 0.0));
+            w.insert_resource(CollisionWorld::new(walls, 2.0));
+            let mut met = None;
+            for _ in 0..60 {
+                w.run_system_once(wield).unwrap();
+                met = met.or(w.resource::<Swing>().halt);
+            }
+            let (u, _) = met.expect("met the wall beyond");
+            assert!((0.5..0.8).contains(&u), "stopped {u} of the way across");
+        }
     }
 
     /// The swing begun in a world of `tris` (the eye at 0, 1.6, 0 looking
