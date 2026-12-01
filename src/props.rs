@@ -110,6 +110,20 @@ impl Prop {
     }
 }
 
+/// A board off a broken crate: a prop like any other while it lasts (it
+/// falls and slides and piles up on the rest, is knocked about and picked
+/// up), that goes as pieces do ([`crate::effects::Debris`]): after a while,
+/// shrinking away; or in splinters, hurt at all.
+#[derive(Component)]
+pub struct Board {
+    age: f32,
+    life: f32,
+}
+
+/// No more boards than this lie about at once: a crate broken with as many
+/// about already breaks into pieces that are only seen.
+const BOARDS: usize = 96;
+
 #[derive(Resource)]
 pub struct PropAssets {
     /// Per [`Stuff`]: as it is, and frozen in place (see
@@ -475,7 +489,7 @@ impl Plugin for PropPlugin {
             .add_systems(Update, prop_looks::make_array)
             .add_systems(Update, furnish.run_if(resource_exists_and_changed::<CurrentWorld>).before(PhysicsSet))
             .add_systems(Update, simulate.after(PlayerSet).after(CreatureSet).in_set(PhysicsSet))
-            .add_systems(Update, break_props.after(crate::combat::WeaponSet))
+            .add_systems(Update, (break_props, fade_boards).chain().after(crate::combat::WeaponSet))
             .add_systems(Update, draw_joints.after(PhysicsSet));
     }
 }
@@ -1137,20 +1151,23 @@ fn worst(blows: &mut Vec<(Entity, Vec3, Vec3, f32)>, blow: (Entity, Vec3, Vec3, 
 /// can break, and those worn out break: gone (and their joints with them;
 /// whatever rested on them falls), with a burst of splinters, a crack, and
 /// their pieces flung out with how they were going and the blow: a crate's
-/// walls, or fragments of anything else, more for bigger ones (as many as
-/// the pieces kept allow: [`crate::effects::Gibs`]; see [`crate::shards`]).
+/// walls (each a prop itself for as long as it lasts: [`Board`]), or
+/// fragments of anything else, more for bigger ones (as many as the pieces
+/// kept allow: [`crate::effects::Gibs`]; see [`crate::shards`]).
 #[allow(clippy::too_many_arguments)]
 fn break_props(
     mut commands: Commands,
     settings: Res<crate::PlayerSettings>,
     mut state: ResMut<Props>,
     mut props: Query<&mut Prop>,
+    boards: Query<(), With<Board>>,
     assets: Option<Res<PropAssets>>,
     mut meshes: ResMut<Assets<Mesh>>,
     (mut effects, mut gibs): (ResMut<crate::effects::Effects>, ResMut<crate::effects::Gibs>),
     mut sfx: ResMut<Sfx>,
     mut rng: Local<Option<crate::maze::Rng>>,
 ) {
+    let mut lying = boards.iter().len();
     let hits = std::mem::take(&mut state.hits);
     let Some(assets) = assets.filter(|_| settings.prop_damage) else { return };
     let rng = rng.get_or_insert_with(|| crate::maze::Rng::new(0xC2A7E));
@@ -1177,10 +1194,12 @@ fn break_props(
         sfx.cue(Sound::broken(stuff), Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
         let unit = |rng: &mut crate::maze::Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
         let pieces: Vec<Arc<Vec<ShardLook>>>;
+        // (A board breaks as anything else does: into fragments.)
+        let walls = !boards.contains(e);
         let chosen: Vec<&ShardLook> = match (shape, stuff) {
             // A crate: its six walls, a few split in two between boards
             // (fewer if fewer pieces may be made).
-            (Shape::Box(_), Stuff::Crate) => {
+            (Shape::Box(_), Stuff::Crate) if walls => {
                 let mut split = rng.below(64) as u8;
                 while 6 + split.count_ones() as usize > gibs.budget(12).max(6) && split != 0 {
                     split &= split - 1;
@@ -1204,13 +1223,52 @@ fn break_props(
             let out = (solid.rot * piece.middle).normalize_or(up);
             let vel = solid.vel + blow + out * (1.5 + 2.0 * unit(rng)) + up * (1.0 + unit(rng));
             let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 12.0;
-            let mut debris = crate::effects::Debris::new(vel, spin, piece.half.min_element().max(0.01), 5.0 + 3.0 * unit(rng), false);
-            if let Some(axis) = piece.thin {
-                debris = debris.thin(axis, piece.half);
-            }
-            let outside = piece.outside.clone().map(|m| (Mesh3d(m), MeshMaterial3d(look.clone())));
+            let life = 5.0 + 3.0 * unit(rng);
             let cut = piece.cut.clone().map(|m| (Mesh3d(m), MeshMaterial3d(inner.clone())));
+            // A crate's wall: a board, a prop while it lasts (as many as
+            // may be made, and may lie about).
+            if let Some(outside) = piece.outside.clone().filter(|_| piece.thin.is_some() && lying < BOARDS && gibs.left() > 0) {
+                let board = Shape::Box(piece.half * 2.0);
+                let body = state.physics.add_built(board, stuff, at, solid.rot, false);
+                if let Some(b) = state.physics.world.bodies.get_mut(body) {
+                    b.set_linvel(vel, true);
+                    b.set_angvel(spin * 0.5, true);
+                }
+                // (Whatever hurts it at all breaks it.)
+                let prop = Prop { body, shape: board, stuff, health: f32::MIN_POSITIVE };
+                let seen = (Mesh3d(outside), MeshMaterial3d(look.clone()), Transform::from_translation(at).with_rotation(solid.rot));
+                let made = commands.spawn((MazeEntity, prop, seen, Board { age: 0.0, life })).id();
+                if let Some(cut) = cut {
+                    commands.spawn((cut, Transform::IDENTITY, ChildOf(made)));
+                }
+                state.owner.insert(body, made);
+                gibs.spend(1);
+                lying += 1;
+                continue;
+            }
+            let debris = crate::effects::Debris::new(vel, spin, piece.half.min_element().max(0.01), life, false);
+            let outside = piece.outside.clone().map(|m| (Mesh3d(m), MeshMaterial3d(look.clone())));
             crate::effects::tear_off_parts(&mut commands, &mut gibs, (outside, cut), Transform::IDENTITY, (at, solid.rot), debris);
+        }
+    }
+}
+
+/// Boards last as long as pieces do, shrink away at the end, and go.
+/// Frozen while paused.
+fn fade_boards(mut commands: Commands, time: Res<Time>, game: Res<crate::GameState>, mut boards: Query<(Entity, &mut Board, &mut Transform)>) {
+    if !game.simulating() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    for (e, mut board, mut tf) in &mut boards {
+        board.age += dt;
+        if board.age >= board.life {
+            commands.entity(e).despawn();
+            continue;
+        }
+        let left = ((board.life - board.age) / 0.5).clamp(0.0, 1.0);
+        if left < 1.0 {
+            tf.scale = Vec3::splat(left.max(1e-3));
         }
     }
 }
@@ -1434,8 +1492,9 @@ mod tests {
     #[test]
     fn broken_props_come_apart_into_their_own_pieces() {
         // A crate: its six walls (some split in two), each its outside and
-        // where it broke; a second crate the same size breaks into the same
-        // meshes. A wooden ball: fragments of itself, more for a bigger one.
+        // where it broke, and a prop itself; a second crate the same size
+        // breaks into the same meshes. A wooden ball: fragments of itself,
+        // more for a bigger one.
         use crate::effects::Debris;
         use bevy::ecs::system::RunSystemOnce;
         let (mut w, made) = yard(&[Stuff::Crate, Stuff::Crate]);
@@ -1443,18 +1502,41 @@ mod tests {
             let mut q = w.query::<(&Debris, &Children)>();
             q.iter(w).map(|(_, c)| c.len()).collect()
         };
+        let boards = |w: &mut World| -> Vec<(Entity, usize)> {
+            let mut q = w.query_filtered::<(Entity, &Children), (With<Board>, With<Prop>, With<Mesh3d>)>();
+            q.iter(w).map(|(e, c)| (e, c.len())).collect()
+        };
         let smash = |w: &mut World, e: Entity| {
             w.resource_mut::<Props>().hits.push((e, Vec3::ZERO, Vec3::X, 1000.0));
             w.run_system_once(break_props).unwrap();
             w.insert_resource(crate::effects::Gibs::default());
         };
         smash(&mut w, made[0]);
-        let first = pieces(&mut w);
-        assert!((6..=12).contains(&first.len()) && first.iter().all(|c| *c == 2), "{first:?}");
+        let first = boards(&mut w);
+        assert!((6..=12).contains(&first.len()) && first.iter().all(|b| b.1 == 1) && pieces(&mut w).is_empty(), "{first:?}");
         let meshes = w.resource::<Assets<Mesh>>().len();
         smash(&mut w, made[1]);
-        assert!(pieces(&mut w).len() > first.len());
+        assert!(boards(&mut w).len() > first.len());
         assert_eq!(w.resource::<Assets<Mesh>>().len(), meshes, "made the walls again");
+        // The boards fall and lie about as props do: on the floor, or on
+        // each other, none through it.
+        w.resource_mut::<Props>().physics.set_world(&crate::combat::quad(Vec3::new(-50.0, 0.0, -50.0), Vec3::new(-50.0, 0.0, 50.0), Vec3::new(50.0, 0.0, 50.0), Vec3::new(50.0, 0.0, -50.0)));
+        for _ in 0..180 {
+            w.run_system_once(simulate).unwrap();
+        }
+        let lying: Vec<Vec3> = boards(&mut w).iter().map(|b| w.get::<Transform>(b.0).unwrap().translation).collect();
+        assert!(lying.iter().all(|p| p.y > 0.0 && p.y < 0.6), "{lying:?}");
+        // One hurt at all goes in splinters: fragments, not more boards.
+        let (all, hurt) = (boards(&mut w).len(), boards(&mut w)[0].0);
+        w.resource_mut::<Props>().hits.push((hurt, Vec3::ZERO, Vec3::X, 0.5));
+        w.run_system_once(break_props).unwrap();
+        assert!(w.get_entity(hurt).is_err() && boards(&mut w).len() == all - 1 && pieces(&mut w).len() >= 2, "{} boards, {} pieces", boards(&mut w).len(), pieces(&mut w).len());
+        // The rest go as pieces do, after a while; and out of the simulation.
+        for _ in 0..9 * 60 {
+            w.run_system_once(fade_boards).unwrap();
+        }
+        w.run_system_once(simulate).unwrap();
+        assert!(boards(&mut w).is_empty() && w.resource::<Props>().owner.is_empty(), "{} left", w.resource::<Props>().owner.len());
         let mut counts = Vec::new();
         for r in [0.25, 1.0] {
             let (mut w, _) = yard(&[]);
@@ -1507,8 +1589,10 @@ mod tests {
         props.hits.push((made[1], Vec3::ZERO, Vec3::Y, 1000.0));
         w.run_system_once(break_props).unwrap();
         w.run_system_once(simulate).unwrap();
+        // (Its boards are props too, while they last.)
+        let boards = w.query::<&Board>().iter(&w).count();
         let props = w.resource::<Props>();
-        assert_eq!((props.joins.len(), props.physics.world.impulse_joints.len(), props.owner.len()), (0, 0, 2));
+        assert_eq!((props.joins.len(), props.physics.world.impulse_joints.len(), props.owner.len()), (0, 0, 2 + boards));
         assert!(w.get_entity(made[0]).is_ok() && w.get_entity(made[2]).is_ok());
     }
 
