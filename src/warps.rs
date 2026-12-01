@@ -911,7 +911,7 @@ mod tests {
             (first..first + 4).map(|k| (k, boxes[k as usize])).min_by(|a, b| a.1.pos.y.total_cmp(&b.1.pos.y)).unwrap()
         };
         let touch = crate::player::Touch { body: first, point: bar.pos + Vec3::new(0.0, bar.half.y, 0.03), normal: Vec3::Y, speed: 0.0, through: None };
-        let weight = crate::physics::CHARACTER_MASS * crate::player::GRAVITY;
+        let weight = crate::physics::CHARACTER_MASS * crate::player::gee();
         let (mut hardest, mut fastest) = (0.0f32, 0.0f32);
         for k in 0..240 {
             let mut player = w.resource_mut::<Player>();

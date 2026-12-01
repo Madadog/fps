@@ -68,6 +68,12 @@ pub const FLUSH: f32 = 1e-3;
 /// being in it.
 pub const HOLE_INSET: f32 = 0.02;
 
+/// But along an end's foot (the low end of its length) the hole reaches
+/// this far (m) past it: an end flat on a wall with its foot on the floor
+/// has no sill of the wall left under its hole, for what slides along the
+/// floor into it to catch on.
+pub const HOLE_FOOT: f32 = 0.003;
+
 /// A rigid move: turned by `turn` about the world's origin, then shifted by
 /// `shift`. Going into a warp ([`Warps::map`]), or a warp's own move since
 /// it was last seen ([`Gate::carry`]).
@@ -589,7 +595,8 @@ impl Warps {
     }
 
     /// Where the way from `from` to `to` crosses end `i`'s plane inside its
-    /// rectangle (shrunk by `inset`), from either side. A way that starts
+    /// rectangle (shrunk by `inset`, but along its foot: [`HOLE_FOOT`]), from
+    /// either side. A way that starts
     /// on the plane (exactly) is taken to be on the side its end is, and
     /// doesn't cross it; one that ends on it does, and so does one that
     /// ends `slack` or less short of it, going towards it (or, if `flush`,
@@ -609,7 +616,9 @@ impl Warps {
         let (la, lb) = ((un * (from - g.pos)).xy(), (un * (to - g.pos)).xy());
         let at = la + (lb - la) * t;
         let half = (g.half - Vec2::splat(inset)).max(Vec2::ZERO);
-        (at.x.abs() <= half.x && at.y.abs() <= half.y).then_some(Crossing { t, at, front, near, far })
+        // (A hole reaches a little past its end's foot: [`HOLE_FOOT`].)
+        let foot = if inset > 0.0 { g.half.y + HOLE_FOOT } else { half.y };
+        (at.x.abs() <= half.x && at.y <= half.y && at.y >= -foot).then_some(Crossing { t, at, front, near, far })
     }
 
     /// Going through end `i`, crossed so.
@@ -1171,6 +1180,17 @@ mod tests {
         assert!(!w.beyond(Vec3::new(0.9, 0.85, 0.3), Vec3::new(0.9, 0.0, 0.3)));
         // Its very edge is not in the hole (what it stands on there).
         assert!(!w.beyond(Vec3::new(0.69, 0.85, 0.3), Vec3::new(0.69, 0.0, 0.3)));
+        // But along its foot the hole reaches right to it, and a hair
+        // past: flat on a wall with its foot on the floor, the wall behind
+        // it is in its hole right down to the floor (no sill of it left to
+        // catch what slides along the floor in), and no lower; at its top
+        // and its sides, the edge isn't.
+        let on_wall = Warps::with_pairs(&[(door(Vec3::new(0.0, DOOR.y, 0.0), Vec3::Z, DOOR), door(Vec3::new(10.0, 1.0, 0.0), Vec3::X, DOOR))]);
+        let middle = Vec3::new(0.1, 0.85, 0.5);
+        for (y, holed) in [(0.5, true), (0.01, true), (0.0, true), (-0.01, false), (2.0 * DOOR.y - 0.01, false)] {
+            assert_eq!(on_wall.beyond(middle, Vec3::new(0.1, y, 0.0)), holed, "the wall {y} up");
+        }
+        assert!(!on_wall.beyond(middle, Vec3::new(DOOR.x - 0.01, 0.5, 0.0)));
         assert!(w.beyond(Vec3::new(0.67, 0.85, 0.3), Vec3::new(0.67, 0.0, 0.3)));
     }
 

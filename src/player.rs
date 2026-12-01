@@ -71,7 +71,7 @@ use crate::sfx::{Sfx, Sound};
 use crate::{CellTracker, CurrentWorld, GameState, MainCamera, OutOfBounds, PlayerSettings};
 
 /// The body's size and how hard it falls (the worlds are made for them).
-pub use procedural::body::{GRAVITY, HALF, RADIUS};
+pub use procedural::body::{GRAVITY, gee, HALF, RADIUS};
 /// Crouching (Ctrl, walking without the surfboard), the body's middle
 /// comes down this far, its feet staying where they are: it's twice that
 /// shorter, and so is the eye's height; it gets there in so long (s).
@@ -80,11 +80,19 @@ const CROUCH_TIME: f32 = 0.15;
 /// Eye height above the capsule centre when walking.
 pub const EYE: f32 = 0.6;
 /// A cylinder's flat bottom is lifted onto edges walked into up to this
-/// high (m): a capsule's round one rides over about half as much.
+/// high (m), as the settings come ([`PlayerSettings::step_height`]): a
+/// capsule's round one rides over about half as much.
 const STEP_UP: f32 = 0.3;
 /// Contacts whose normal points at least this much upwards count as ground
-/// (0.5 = slopes up to 60°, steep enough for octahedron and tetrahedron floors).
+/// (0.5 = slopes up to 60°, steep enough for octahedron and tetrahedron
+/// floors), as the settings come ([`PlayerSettings::max_slope`]) and for
+/// everything but the player's own body.
 pub const GROUND_Y: f32 = 0.5;
+
+/// [`GROUND_Y`] for slopes up to `degrees` steep.
+pub fn ground_level(degrees: f32) -> f32 {
+    if degrees == 60.0 { GROUND_Y } else { degrees.clamp(5.0, 85.0).to_radians().cos() }
+}
 /// In a surf world, only slopes up to about 45° are ground; steeper ones
 /// are slid on ([`surf`]).
 pub const SURF_GROUND_Y: f32 = 0.7;
@@ -514,6 +522,20 @@ pub struct Player {
     /// Walking (or swimming), the body is a cylinder rather than a capsule
     /// ([`BodyShape`], as the settings given to [`step`] say).
     pub cylinder: bool,
+    /// How high an edge a cylinder's lifted onto (m) and how nearly upright
+    /// a surface's way out must be to be ground (the cosine of the steepest
+    /// slope walked up), as the settings given to [`step`] say; none yet:
+    /// [`STEP_UP`] and [`GROUND_Y`].
+    pub limits: Option<(f32, f32)>,
+    /// How long (s) it takes to come upright, come out of a warp turned
+    /// ([`PlayerSettings::warp_ease`], as the settings given to [`step`]
+    /// say; none: at a steady rate).
+    pub warp_ease: f32,
+    /// The player's own body ([`step_eased`]), not a creature's ([`step`]):
+    /// a capsule goes off a ledge as it should, not following its edge down
+    /// (the creatures' ways down off edges are made for how they've always
+    /// gone off them).
+    pub own: bool,
     /// How far it's crouched (m, up to [`CROUCH`]): its middle that much
     /// lower and that much shorter either way.
     pub crouch: f32,
@@ -578,6 +600,17 @@ pub struct Across {
 }
 
 impl Player {
+    /// The highest edge a cylinder's lifted onto (m: [`PlayerSettings::step_height`]).
+    pub fn step_most(&self) -> f32 {
+        self.limits.map_or(STEP_UP, |l| l.0)
+    }
+
+    /// Contacts whose way out points at least this much upwards are ground
+    /// ([`PlayerSettings::max_slope`]; [`GROUND_Y`] as it comes).
+    pub fn level(&self) -> f32 {
+        self.limits.map_or(GROUND_Y, |l| l.1)
+    }
+
     /// Which way up is for the body, in the world ([`Player::frame`]).
     pub fn up(&self) -> Vec3 {
         self.frame.up()
@@ -1520,7 +1553,8 @@ fn movement(
         if cam.righting && dt > 0.0 {
             let up = world.pull.up(cam.pos);
             let (step, level) = (dt.min(0.05), world.pull.level());
-            cam.righting = right_view(&mut cam.frame, &mut cam.yaw, &mut cam.pitch, up, (RIGHTING * step, share_in(settings.turn_ease, step)), level).is_none();
+            let most = if settings.warp_ease > 0.0 { (FLIP * step, share_in(settings.warp_ease, step)) } else { (RIGHTING * step, 1.0) };
+            cam.righting = right_view(&mut cam.frame, &mut cam.yaw, &mut cam.pitch, up, most, level).is_none();
         }
     }
     // A vehicle moves the body; lying limp (or dead), the ragdoll does.
@@ -1616,7 +1650,7 @@ fn movement(
 pub fn keep_upright(p: &mut Player, world: &CollisionWorld, ease: f32, dt: f32) {
     let dt = dt.max(0.0);
     if p.righting {
-        right(p, world, ease, dt);
+        right(p, world, dt);
         return;
     }
     if world.pull.level() {
@@ -1689,12 +1723,12 @@ fn held(frame: Frame, yaw: &mut f32, pitch: &mut f32, seen: Quat) {
 /// the way that keeps the line of sight where it is ([`right_view`]),
 /// whatever the settings say: the view only rolls about it, and tips up or
 /// down along it to where it'll look from upright, never swinging through
-/// looking straight up or down on the way. Eased (`ease`, s) as
-/// [`keep_upright`] eases the view round after down where down turns
-/// ([`share_in`]: no faster than it went, but slowing as it gets there
-/// rather than stopping dead). Driving a creature (the view's that one's),
-/// the frame just comes round. Upright, it's done.
-fn right(p: &mut Player, world: &CollisionWorld, ease: f32, dt: f32) {
+/// looking straight up or down on the way. Eased ([`Player::warp_ease`],
+/// s), it comes a share of what's left each moment ([`share_in`]) and by no
+/// steady rate at all: quickly at first, slowing all the way in rather than
+/// stopping dead. Driving a creature (the view's that one's), the frame
+/// just comes round. Upright, it's done.
+fn right(p: &mut Player, world: &CollisionWorld, dt: f32) {
     let level = world.pull.level();
     let pull = if level { Pull::LEVEL } else { world.pull.at(p.pos) };
     let now = p.up();
@@ -1711,7 +1745,10 @@ fn right(p: &mut Player, world: &CollisionWorld, ease: f32, dt: f32) {
     } else {
         RIGHTING
     };
-    let (most, share) = (rate * dt, share_in(ease, dt));
+    // (Eased, it's a share of what's left each moment rather than a steady
+    // rate: quick at first, though no quicker than [`FLIP`], and slowing
+    // all the way in.)
+    let (most, share) = if p.warp_ease > 0.0 { (FLIP * dt, share_in(p.warp_ease, dt)) } else { (rate * dt, 1.0) };
     let by = if p.puppet {
         let there = p.frame.follow(pull.up, if off <= RIGHTED { off } else { most.min(off * share) });
         there.then(|| if level { Frame::LEVEL.yaw(p.frame.facing(0.0)) } else { 0.0 })
@@ -1847,7 +1884,8 @@ pub fn upright(p: &Player, world: &CollisionWorld) -> Frame {
 /// One frame of movement in the player's current mode (a creature's body
 /// too: its frame keeps up with down at once, whatever the settings say).
 pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, dt: f32) {
-    step_eased(p, world, settings, input, 0.0, dt);
+    p.own = false;
+    stepped(p, world, settings, input, 0.0, dt);
 }
 
 /// [`step`], the body's frame (the view) eased round after down as it turns
@@ -1862,6 +1900,12 @@ pub fn step(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSetting
 ///
 /// [`Warps::swept`]: crate::procedural::warp::Warps::swept
 pub fn step_eased(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, ease: f32, dt: f32) {
+    p.own = true;
+    stepped(p, world, settings, input, ease, dt);
+}
+
+/// A step, the player's own body's or a creature's.
+fn stepped(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, ease: f32, dt: f32) {
     p.warped = None;
     if p.mode != MoveMode::Noclip
         && let Some(pass) = world.warps.swept(p.pos)
@@ -1876,6 +1920,7 @@ pub fn step_eased(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerS
 fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, input: MoveInput, ease: f32, dt: f32) {
     let MoveInput { dir: input, sprint, up, down, crouch, jump, board, sling: holding } = input;
     let (righting, was, seen) = (p.righting, p.frame, p.frame.look(p.yaw, p.pitch));
+    p.warp_ease = settings.warp_ease;
     keep_upright(p, world, ease, dt);
     let held = match p.mode {
         MoveMode::Fly | MoveMode::Noclip => settings.hold_look,
@@ -1886,6 +1931,7 @@ fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, inp
         hold_look(p, was, seen);
     }
     p.cylinder = settings.body == BodyShape::Cylinder;
+    p.limits = Some((settings.step_height.max(0.0), ground_level(settings.max_slope)));
     p.touches.clear();
     p.aim_hold = (p.aim_hold - dt).max(0.0);
     p.dash_wait = (p.dash_wait - dt).max(0.0);
@@ -1979,7 +2025,7 @@ fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, inp
                 if p.grounded {
                     let n = p.ground_normal;
                     if up {
-                        v = horiz + f.up() * (2.0 * GRAVITY * settings.jump_height).sqrt();
+                        v = horiz + f.up() * (2.0 * gee() * settings.jump_height).sqrt();
                         jumped = true;
                     } else {
                         // Follow the slope, and lean into it to keep contact:
@@ -1990,13 +2036,47 @@ fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, inp
                         // the slope (leaning into the flat there would slide
                         // it back off the slope's foot when walking slowly).
                         let rise_on = |n: Vec3| -n.dot(horiz) / f.rise(n);
-                        let level = if world.surf { SURF_GROUND_Y } else { GROUND_Y };
+                        let level = if world.surf { p.level().max(SURF_GROUND_Y) } else { p.level() };
                         let touched = p.contacts.iter().chain(&p.near).map(|c| c.normal);
                         let n = touched.filter(|m| f.rise(*m) > level).fold(n, |n, m| if rise_on(m) > rise_on(n) { m } else { n });
-                        v = horiz + f.up() * rise_on(n) - n * 2.0;
+                        // (A capsule's round foot going off a ledge is on
+                        // its edge, which tips further over under it as it
+                        // goes: no slope to be followed down, or it would
+                        // leave the ledge going down as fast as off the
+                        // steepest ramp there is. Down no faster than what's
+                        // really under its middle slopes: nothing, off a
+                        // ledge. And there it leans straight down, not into
+                        // the edge, which would hold it back from going off.)
+                        // (With nothing under its middle, as what's just
+                        // behind it slopes, what it's going off: off the
+                        // end of a ramp, on down as fast as it came down it.)
+                        let (mut rise, mut lean) = (rise_on(n), n * 2.0);
+                        if rise < -0.05 && !p.cylinder && p.own {
+                            let reach = p.half() + RADIUS * 2.2;
+                            let back = horiz.normalize_or_zero() * (RADIUS * 1.1);
+                            let mut down = |from: Vec3| world.ray(from, from - f.up() * reach).map(|hit| if f.rise(hit.normal) < 0.0 { -hit.normal } else { hit.normal });
+                            let under = down(p.pos).or_else(|| down(p.pos - back));
+                            let sloped = under.filter(|m| f.rise(*m) > level).map_or(0.0, |m| rise_on(m).min(0.0));
+                            if sloped > rise + 0.05 {
+                                (rise, lean) = (sloped, f.up() * 0.5);
+                            }
+                        }
+                        v = horiz + f.up() * rise - lean;
                     }
                 } else {
-                    // Falling, as the pull where it is has it.
+                    // Falling, as the pull where it is has it. (Against a
+                    // slope too steep to stand on there's no pushing on up
+                    // it: it's a wall to the keys. Not surfing, which is
+                    // all on such slopes.)
+                    let mut horiz = horiz;
+                    if !world.surf {
+                        let level = p.level();
+                        for c in p.contacts.iter().filter(|c| c.body.is_none() && (0.05..level).contains(&f.rise(c.normal))) {
+                            if let Some(out) = f.flat(c.normal).try_normalize() {
+                                horiz -= out * horiz.dot(out).min(0.0);
+                            }
+                        }
+                    }
                     v = capped(f, horiz + f.up() * f.rise(v) + world.pull.accel(p.pos) * dt);
                 }
             }
@@ -2050,7 +2130,7 @@ fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, inp
             }
             // A single gentle slope, or several steep ones holding us up
             // together (e.g. the V-shaped floor of a tetrahedron).
-            let level = if world.surf { SURF_GROUND_Y } else { GROUND_Y };
+            let level = if world.surf { p.level().max(SURF_GROUND_Y) } else { p.level() };
             let ground = if f.rise(best) > level {
                 Some(best)
             } else {
@@ -2160,7 +2240,7 @@ fn swim(
     if up && p.pos.y > float - 0.25 {
         let side = p.contacts.iter().any(|c| c.normal.y.abs() < GROUND_Y);
         let height = if side { settings.jump_height + 0.6 } else { settings.jump_height * 0.6 };
-        v.y = v.y.max((2.0 * GRAVITY * height).sqrt());
+        v.y = v.y.max((2.0 * gee() * height).sqrt());
     }
     // On the grappling hook's rope: held to it and reeled in, as on land.
     if let Some(rope) = &mut p.rope {
@@ -2453,13 +2533,13 @@ fn ride(
     // Lift, coming on and off over a moment (all at once, it would throw
     // the board out of the hover's reach).
     let tilt = ((p.pitch.abs() - 0.2) / 0.5).clamp(0.0, 1.0).copysign(p.pitch);
-    let lift = settings.board_lift.clamp(0.0, 0.95) * GRAVITY * tilt * forward;
+    let lift = settings.board_lift.clamp(0.0, 0.95) * gee() * tilt * forward;
     p.lift += (lift - p.lift) * (1.0 - (-LIFT_RATE * dt).exp());
     let mut accel = f.up() * p.lift + world.pull.accel(p.pos);
     // The spring holds it at its height, and runs out where it has pushed
     // just as hard as gravity pulls.
     let k = (TAU * settings.hover_bounce.max(0.05)).powi(2);
-    let reach = settings.hover_height.max(0.0) + GRAVITY / k;
+    let reach = settings.hover_height.max(0.0) + gee() / k;
     if p.hopping && f.rise(v) <= 0.0 {
         p.hopping = false;
     }
@@ -2469,7 +2549,7 @@ fn ride(
         && let Some(under) = under_board(world, p.pos, f, p.heading, reach)
     {
         if up {
-            v = with_rise(f, v, f.rise(v).max(0.0) + (2.0 * GRAVITY * settings.jump_height).sqrt());
+            v = with_rise(f, v, f.rise(v).max(0.0) + (2.0 * gee() * settings.jump_height).sqrt());
             (p.hopping, jumped) = (true, true);
         } else {
             p.hover = Some(under.gap);
@@ -2585,7 +2665,7 @@ fn move_body(world: &mut CollisionWorld, p: &mut Player, vel: &mut Vec3, dt: f32
                 Some(m) => b.point_velocity(m.point(c.point)).dot(m.dir(n)),
             });
             let vn = vel.dot(n);
-            if vn < surface && !(stepped && f.rise(n).abs() < GROUND_Y) {
+            if vn < surface && !(stepped && f.rise(n).abs() < p.level()) {
                 if let Some(body) = c.body {
                     p.touches.push(Touch { body, point: c.point, normal: n, speed: (-vn).max(-wish.dot(n)), through: c.through });
                 }
@@ -2893,10 +2973,10 @@ fn step_up(world: &mut CollisionWorld, p: &mut Player, f: Frame, half: f32, firs
     for c in &p.contacts[first..] {
         let most = match (c.through, c.body) {
             (Some(_), None) => STEP_THROUGH,
-            _ if cylinder => STEP_UP,
+            _ if cylinder => p.step_most(),
             _ => continue,
         };
-        if f.rise(c.normal).abs() >= GROUND_Y || f.rise(c.point) - bottom > most {
+        if f.rise(c.normal).abs() >= p.level() || f.rise(c.point) - bottom > most {
             continue;
         }
         // Down onto the top, just past the edge (where it really is, if
@@ -2908,7 +2988,7 @@ fn step_up(world: &mut CollisionWorld, p: &mut Player, f: Frame, half: f32, firs
             None => world.ray(probe, probe - up * reach).map(|hit| (hit.t, hit.normal)),
             Some(m) => world.ray(m.point(probe), m.point(probe - up * reach)).map(|hit| (hit.t, m.inverse().dir(hit.normal))),
         };
-        if let Some((t, _)) = hit.filter(|(_, n)| f.rise(*n) > GROUND_Y) {
+        if let Some((t, _)) = hit.filter(|(_, n)| f.rise(*n) > p.level()) {
             let this = f.rise(probe) - t * reach - bottom;
             (lift, over) = (lift.max(this), over || this > most);
         }
@@ -3742,11 +3822,11 @@ mod tests {
             }
         }
         // Once, at about the speed falling 15 m comes to.
-        let want = (2.0 * GRAVITY * 15.0).sqrt();
+        let want = (2.0 * gee() * 15.0).sqrt();
         assert!(landed.len() == 1 && (landed[0] - want).abs() < 0.6, "{landed:?}, not {want}");
         let hurt = crate::combat::fall_damage(landed[0], &settings);
         assert!((hurt - (15.0 - settings.safe_fall) * settings.fall_damage).abs() < 3.0, "{hurt}");
-        assert_eq!(crate::combat::fall_damage((2.0 * GRAVITY * settings.safe_fall).sqrt() - 0.1, &settings), 0.0);
+        assert_eq!(crate::combat::fall_damage((2.0 * gee() * settings.safe_fall).sqrt() - 0.1, &settings), 0.0);
     }
 
     #[test]
@@ -3777,6 +3857,98 @@ mod tests {
             }
             assert_eq!(p.pos.y > 2.5, stays, "{:?} ended at {}", settings.body, p.pos);
         }
+    }
+
+    #[test]
+    fn step_height_and_the_steepest_slope_are_as_the_settings_say() {
+        let block = |x: f32, half: Vec3| Obb { pos: Vec3::new(x, half.y, 0.0), rot: Quat::IDENTITY, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1e6, form: Form::Cuboid };
+        // A cylinder walked at a kerb 0.45 m high: onto it with steps that
+        // high allowed, not as they come; with none at all, not even onto
+        // one 0.25 m high.
+        for (height, step_height, up) in [(0.45, 0.5, true), (0.45, 0.3, false), (0.25, 0.3, true), (0.25, 0.0, false)] {
+            let settings = PlayerSettings { body: BodyShape::Cylinder, step_height, ..default() };
+            let mut world = floor_world(None);
+            world.boxes_mut().push(block(12.0, Vec3::new(10.0, height * 0.5, 5.0)));
+            let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS + 0.01, 0.0), yaw: -PI / 2.0, ..default() };
+            for _ in 0..90 {
+                step_eased(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, 0.0, DT);
+            }
+            let on = p.pos.y - (HALF + RADIUS) > height - 0.05 && p.pos.x > 2.5;
+            assert_eq!(on, up, "steps of {step_height} at a {height} m kerb: ended at {}", p.pos);
+        }
+        // A ramp rising along +x from x = 2, 40° steep: walked up as the
+        // settings come (slopes up to 60°) and with 45° allowed; with 30°,
+        // it's no ground: not climbed, either shape, and not stood on (put
+        // on it, it slides back down).
+        let slope = 40f32.to_radians().tan();
+        let at = |x: f32, z: f32| Vec3::new(x, (x - 2.0).max(0.0) * slope, z);
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+        let mut tris = Vec::new();
+        tris.extend(quad(at(-30.0, -10.0), at(-30.0, 10.0), at(2.0, 10.0), at(2.0, -10.0)));
+        tris.extend(quad(at(2.0, -10.0), at(2.0, 10.0), at(30.0, 10.0), at(30.0, -10.0)));
+        for body in BodyShape::ALL {
+            for (max_slope, climbs) in [(60.0, true), (45.0, true), (30.0, false)] {
+                let settings = PlayerSettings { body, max_slope, ..default() };
+                let mut world = CollisionWorld::new(tris.clone(), 2.0);
+                let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS + 0.01, 0.0), yaw: -PI / 2.0, ..default() };
+                for _ in 0..180 {
+                    step_eased(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, 0.0, DT);
+                }
+                assert_eq!(p.pos.x > 8.0, climbs, "{body:?}, slopes to {max_slope}°: ended at {}", p.pos);
+                assert!(climbs || p.pos.x < 3.5, "{body:?}, slopes to {max_slope}°: got to {}", p.pos);
+                if !climbs {
+                    let mut p = Player { pos: at(8.0, 0.0) + Vec3::Y * (HALF + RADIUS + 0.3), ..default() };
+                    for _ in 0..180 {
+                        step_eased(&mut p, &mut world, &settings, MoveInput::default(), 0.0, DT);
+                    }
+                    assert!(p.pos.x < 3.5 && p.grounded, "{body:?}: put on it, ended at {}", p.pos);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn off_a_ledge_a_capsule_falls_from_rest_not_as_fast_as_down_the_steepest_ramp() {
+        // Run off the edge of a block 6 m high: the moment it's off the
+        // ground it's falling no faster than a moment's fall (its round foot
+        // on the edge isn't on a slope, to be followed down at its pace),
+        // and it lands as hard as a 6 m fall lands, no harder. Down a real
+        // ramp and off its end, it goes on down as fast as it was going.
+        let block = Obb { pos: Vec3::new(0.0, 3.0, 0.0), rot: Quat::IDENTITY, half: Vec3::new(4.0, 3.0, 4.0), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1e6, form: Form::Cuboid };
+        let settings = PlayerSettings::default();
+        let run = MoveInput { dir: Vec2::Y, sprint: true, ..default() };
+        let mut world = floor_world(None);
+        world.boxes_mut().push(block);
+        let mut p = Player { pos: Vec3::new(0.0, 6.0 + HALF + RADIUS + 0.01, 0.0), yaw: -PI / 2.0, ..default() };
+        let (mut left, mut landed) = (None, 0.0f32);
+        for _ in 0..240 {
+            let was = p.grounded;
+            step_eased(&mut p, &mut world, &settings, run, 0.0, DT);
+            if was && !p.grounded && left.is_none() && p.pos.x > 3.5 {
+                left = Some(p.vel);
+            }
+            landed = landed.max(p.landed);
+        }
+        let left = left.expect("never left the ledge");
+        assert!(left.y > -1.0 && left.x > 0.8 * settings.walk_speed, "left the ledge going {left}");
+        let fall = (2.0 * gee() * 6.0).sqrt();
+        assert!(p.grounded && p.pos.y < 1.0 && landed > 0.9 * fall && landed < 1.08 * fall, "landed at {landed} m/s (a 6 m fall: {fall})");
+        // (A ramp 30° down along +x to x = 6, then nothing.)
+        let at = |x: f32, z: f32| Vec3::new(x, 10.0 - x * 30f32.to_radians().tan(), z);
+        let (a, b, c, d) = (at(-6.0, -5.0), at(-6.0, 5.0), at(6.0, 5.0), at(6.0, -5.0));
+        let mut world = CollisionWorld::new(vec![[a, b, c], [a, c, d]], 2.0);
+        let mut p = Player { pos: at(-3.0, 0.0) + Vec3::Y * (HALF + RADIUS + 0.05), yaw: -PI / 2.0, ..default() };
+        let mut left = None;
+        for _ in 0..120 {
+            let was = (p.grounded, p.vel);
+            step_eased(&mut p, &mut world, &settings, MoveInput { dir: Vec2::Y, ..default() }, 0.0, DT);
+            if was.0 && !p.grounded && left.is_none() && p.pos.x > 5.0 {
+                left = Some((was.1, p.vel));
+            }
+        }
+        let (on, off) = left.expect("never left the ramp");
+        let down = settings.walk_speed * 30f32.to_radians().tan();
+        assert!(on.y < -0.8 * down && (off.y + down).abs() < 0.8, "going {on} down the ramp, {off} off its end (down it at {down})");
     }
 
     #[test]
@@ -4186,7 +4358,7 @@ mod tests {
             assert!((glide / ratio - 1.0).abs() < 0.15, "ratio {ratio}: glides {glide:.2} to 1");
             // About as fast as a wing that size holds that weight up at.
             let lift = Glider::coefficients(Glider::best(ratio), ratio).0;
-            let speed = (2.0 * PILOT * GRAVITY / (AIR_DENSITY * settings.wing_area * lift)).sqrt();
+            let speed = (2.0 * PILOT * gee() / (AIR_DENSITY * settings.wing_area * lift)).sqrt();
             assert!((p.vel.length() / speed - 1.0).abs() < 0.2, "ratio {ratio}: {} m/s, not {speed}", p.vel.length());
         }
     }
@@ -4271,8 +4443,8 @@ mod tests {
             p.pitch = pitch;
             let ahead = MoveInput { dir: Vec2::Y, board: true, ..default() };
             let k = (TAU * settings.hover_bounce).powi(2);
-            let reach = settings.hover_height + GRAVITY / k;
-            let lift = if pitch.abs() > 0.7 { pitch.signum() * board_lift * GRAVITY } else { 0.0 };
+            let reach = settings.hover_height + gee() / k;
+            let lift = if pitch.abs() > 0.7 { pitch.signum() * board_lift * gee() } else { 0.0 };
             let mut range = (f32::INFINITY, 0.0f32);
             for _ in 0..600 {
                 step(&mut p, &mut world, &settings, ahead, DT);
@@ -5590,7 +5762,7 @@ mod tests {
                     // Out of the wall, going out from it as fast as it fell
                     // (and a step's falling more), not landing.
                     assert!(p.vel.normalize().distance(Vec3::NEG_X) < 0.02 && p.landed == 0.0, "going {}", p.vel);
-                    assert!((p.vel.length() - going.length()).abs() < GRAVITY * DT * 1.1, "{} out from {} in", p.vel.length(), going.length());
+                    assert!((p.vel.length() - going.length()).abs() < gee() * DT * 1.1, "{} out from {} in", p.vel.length(), going.length());
                     // Looking along the same line as before (the eye not
                     // through yet, it's still as it was; as the body has it,
                     // it's taken through).
@@ -5612,7 +5784,7 @@ mod tests {
                 let own = p.own_look() * Vec3::NEG_Z;
                 assert!(own.angle_between(sight) < 1f32.to_radians(), "looking along {own}, not {sight}");
                 assert!(turned_apart(&world.warps, p.sight().1, sight) < 1f32.to_radians(), "the eye looking along {}", p.sight().1);
-                assert!((p.vel.y - (was.y - GRAVITY * DT)).abs() < 1e-3 && p.vel.x < 0.0, "going {} from {was}", p.vel);
+                assert!((p.vel.y - (was.y - gee() * DT)).abs() < 1e-3 && p.vel.x < 0.0, "going {} from {was}", p.vel);
             }
             assert!(p.frame == Frame::LEVEL && p.sight().1.angle_between(sight) < 1f32.to_radians() && p.through.is_none());
             // (It only rolled: the line of sight ends as near as can be to
@@ -5632,12 +5804,12 @@ mod tests {
             // line of sight kept all the while.
             let turns = |ease: f32| {
                 let (mut p, mut world) = dropped(3.0, -0.6);
-                let settings = PlayerSettings::default();
+                let settings = PlayerSettings { warp_ease: ease, ..default() };
                 until_through(&mut p, &mut world, &settings);
                 let sight = p.own_look() * Vec3::NEG_Z;
                 let (mut by, mut up) = (Vec::new(), p.up());
                 while p.righting {
-                    step_eased(&mut p, &mut world, &settings, MoveInput::default(), ease, DT);
+                    step(&mut p, &mut world, &settings, MoveInput::default(), DT);
                     by.push(up.angle_between(p.up()));
                     up = p.up();
                     assert!((p.own_look() * Vec3::NEG_Z).angle_between(sight) < 1f32.to_radians() && by.len() < 600, "{ease}: {} steps", by.len());
@@ -5652,7 +5824,10 @@ mod tests {
             // angles: over its last second each ten turn a good deal less
             // than the ten before, down to next to nothing, where the grain
             // is all there is to see.)
-            assert!(eased.len() > plain.len() + 60 && eased[0] <= plain[1] * 1.2, "{} steps against {}: {eased:?}", eased.len(), plain.len());
+            // (Quicker at first than the steady rate, never quicker than a
+            // step before it was.)
+            assert!(eased.len() > plain.len() + 60 && eased[0] > plain[1] && eased[0] <= FLIP * DT * 1.05, "{} steps against {}: {eased:?}", eased.len(), plain.len());
+            assert!(eased[..20].windows(2).all(|w| w[1] <= w[0] * 1.001), "{eased:?}");
             let tens: Vec<f32> = eased[eased.len() - 60..].chunks(10).map(|c| c.iter().sum()).collect();
             assert!(tens.windows(2).take(3).all(|w| w[1] < 0.75 * w[0]) && tens[4].max(tens[5]) < 0.02 * plain[1] * 10.0, "{tens:?}");
         }
@@ -5664,11 +5839,11 @@ mod tests {
             // degree or so. Eased, that last degree's come by as gently as
             // the rest, not in a jump once the rest is done.
             let (mut p, mut world) = dropped(3.0, 0.0);
-            let settings = PlayerSettings::default();
+            let settings = PlayerSettings { warp_ease: 0.25, ..default() };
             until_through(&mut p, &mut world, &settings);
             let (mut was, mut turned) = (p.own_look(), Vec::new());
             while p.righting {
-                step_eased(&mut p, &mut world, &settings, MoveInput::default(), 0.25, DT);
+                step(&mut p, &mut world, &settings, MoveInput::default(), DT);
                 turned.push(p.own_look().angle_between(was));
                 was = p.own_look();
                 assert!(turned.len() < 900, "still righting after {} steps", turned.len());
@@ -5694,7 +5869,7 @@ mod tests {
                 t += DT;
                 assert!(t < 1.0, "still righting after a second");
                 let now = p.own_look();
-                assert!(now.angle_between(was) < 2.5 * RIGHTING * DT, "turned {} in a step", now.angle_between(was));
+                assert!(now.angle_between(was) < 1.1 * FLIP * DT, "turned {} in a step", now.angle_between(was));
                 assert!((now * Vec3::NEG_Z).y > 0.999, "looking along {}", now * Vec3::NEG_Z);
                 was = now;
             }
@@ -5728,7 +5903,7 @@ mod tests {
                     let apart = |a: Vec3, b: Vec3| if jumped { turned_apart(&world.warps, a, b) } else { a.angle_between(b) };
                     let (now, along) = (p.look_rotation() * Vec3::Y, p.sight().1);
                     assert!(along.y.abs() < 1e-3 && apart(along, sight) < 1e-3, "{yaw} {k}: looking along {along}, from {sight}");
-                    assert!(apart(now, top) < 2.5 * RIGHTING * DT, "{yaw} {k}: the view's top went from {top} to {now}");
+                    assert!(apart(now, top) < 1.1 * FLIP * DT, "{yaw} {k}: the view's top went from {top} to {now}");
                     (top, sight) = (now, along);
                 }
                 assert!(through >= 8, "{yaw}: {through} times through");
@@ -6055,7 +6230,8 @@ mod tests {
                 match out {
                     None if free.pos.x > 5.0 => {
                         // (Out of the wall, its up into it: going out from it.)
-                        assert!(free.frame.up().dot(Vec3::X) > 0.99 && free.righting, "{k}: up {}", free.frame.up());
+                        // (A step round already, eased: quick at first.)
+                        assert!(free.frame.up().dot(Vec3::X) > 0.95 && free.righting, "{k}: up {}", free.frame.up());
                         (out, sight) = (Some(k), now);
                     }
                     Some(_) if free.righting => assert!(now.angle_between(sight) < 1f32.to_radians(), "{k}: looking along {now}, not {sight}"),

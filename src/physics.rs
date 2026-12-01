@@ -56,7 +56,7 @@ use rapier3d::prelude::{
 };
 
 use crate::collision::{CollisionWorld, Obb, closest_segments, wedge_points};
-use crate::player::{GRAVITY, GROUND_Y, Touch};
+use crate::player::{gee, GROUND_Y, Touch};
 use crate::procedural::pull::Field;
 use crate::procedural::warp::{CLEAR, CUT, Gate, Map, Passage, Reach, Warps};
 pub use crate::structures::{Joint, Shape, Stuff};
@@ -489,6 +489,9 @@ pub struct PhysicsSettings {
     /// (/s: at 1, they've about a third of their speed left after a second).
     pub linear_damping: f32,
     pub angular_damping: f32,
+    /// How hard everything falls (m/s²): props, vehicles, the player, the
+    /// creatures and whatever's thrown alike ([`crate::player::gee`]).
+    pub gravity: f32,
     /// What the physics is doing, shown in a corner while playing.
     pub readout: bool,
 }
@@ -513,6 +516,7 @@ impl Default for PhysicsSettings {
             ccd_steps: 1,
             linear_damping: 0.0,
             angular_damping: 0.05,
+            gravity: crate::player::GRAVITY,
             readout: false,
         }
     }
@@ -541,6 +545,7 @@ impl PhysicsSettings {
             "ccd_steps" => self.ccd_steps = count,
             "linear_damping" => self.linear_damping = value,
             "angular_damping" => self.angular_damping = value,
+            "gravity" => self.gravity = value.max(0.0),
             "readout" => self.readout = on,
             _ => return false,
         }
@@ -700,7 +705,7 @@ impl Default for Physics {
 
 impl Physics {
     pub fn new() -> Physics {
-        let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * GRAVITY, ..default() };
+        let mut world = PhysicsWorld { gravity: Vec3::NEG_Y * gee(), ..default() };
         world.integration_parameters.dt = STEP;
         let ground = world.insert_body(RigidBodyBuilder::fixed());
         let mut physics = Physics {
@@ -786,7 +791,7 @@ impl Physics {
     /// step. Pulled straight down onto the same, as in a level world, it
     /// comes to rest, so level worlds are left as they were.)
     pub fn set_field(&mut self, field: Field) {
-        self.world.gravity = if field.level() { Vec3::NEG_Y * GRAVITY } else { Vec3::ZERO };
+        self.world.gravity = if field.level() { Vec3::NEG_Y * gee() } else { Vec3::ZERO };
         self.world.integration_parameters.contact_clustering = field.level();
         self.field = field;
         self.pulls.clear();
@@ -825,6 +830,19 @@ impl Physics {
         p.normalized_prediction_distance = s.reach.max(0.0);
         p.contact_recycling = s.reuse;
         p.max_ccd_substeps = s.ccd_steps as usize;
+        // (How hard things fall is the whole program's: everything's woken
+        // to fall as it now does.)
+        if s.gravity != self.settings.gravity {
+            crate::procedural::body::set_gee(s.gravity);
+            if self.field.level() {
+                self.world.gravity = Vec3::NEG_Y * gee();
+            }
+            for h in self.bodies(|b| b.is_dynamic()) {
+                if let Some(b) = self.world.bodies.get_mut(h) {
+                    b.wake_up(true);
+                }
+            }
+        }
         let props = s.linear_damping != self.settings.linear_damping
             || s.angular_damping != self.settings.angular_damping
             || s.swept != self.settings.swept
@@ -2832,7 +2850,7 @@ pub fn press(physics: &mut Physics, touches: &[Touch], up: Vec3, body: impl Fn(u
     for (h, shove, feet, n) in seen {
         let Some(b) = physics.world.bodies.get_mut(h).filter(|b| b.is_dynamic()) else { continue };
         if n > 0.0 {
-            let weight = if up == Vec3::Y { Vec3::NEG_Y * (mass * GRAVITY) } else { field.accel(feet / n) * mass };
+            let weight = if up == Vec3::Y { Vec3::NEG_Y * (mass * gee()) } else { field.accel(feet / n) * mass };
             b.add_force_at_point(weight, feet / n, true);
         }
         if let Some((t, up)) = shove {
@@ -3988,7 +4006,7 @@ pub(crate) mod tests {
             let value = if matches!(name, "sleep" | "reuse" | "swept") { 0.0 } else { 7.0 };
             assert!(s.set(name, value) && s != PhysicsSettings::default(), "{name}");
         }
-        assert!(!PhysicsSettings::default().set("gravity", 1.0));
+        assert!(!PhysicsSettings::default().set("weight", 1.0));
     }
 
     #[test]
@@ -4011,12 +4029,12 @@ pub(crate) mod tests {
         // level again, it's back, and a crate falls just as in a world that
         // was never otherwise, to the last bit.
         let mut physics = world(floor(6, 1.0, 0.0));
-        assert!(physics.field().level() && physics.world.gravity == Vec3::NEG_Y * GRAVITY);
+        assert!(physics.field().level() && physics.world.gravity == Vec3::NEG_Y * gee());
         let mut was = world(floor(6, 1.0, 0.0));
         was.set_field(Field::new(vec![Mass::ball(Vec3::ZERO, 10.0)]));
         assert_eq!(was.world.gravity, Vec3::ZERO);
         was.set_field(Field::default());
-        assert_eq!(was.world.gravity, Vec3::NEG_Y * GRAVITY);
+        assert_eq!(was.world.gravity, Vec3::NEG_Y * gee());
         let rot = Quat::from_euler(EulerRot::YXZ, 0.3, 0.2, 0.1);
         let (a, b) = (physics.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.1, 2.0, 0.0), rot), was.add(Shape::Box(Vec3::ONE), Stuff::Crate, Vec3::new(0.1, 2.0, 0.0), rot));
         for _ in 0..120 {
@@ -4146,7 +4164,7 @@ pub(crate) mod tests {
             let mut physics = planet(10.0);
             let r = 13.0;
             let b = physics.add(Shape::Ball(0.3), Stuff::Wood, Vec3::new(0.0, r, 0.0), Quat::IDENTITY);
-            physics.set_motion(b, Vec3::new(0.0, r, 0.0), Quat::IDENTITY, Vec3::X * (GRAVITY * r).sqrt(), Vec3::ZERO);
+            physics.set_motion(b, Vec3::new(0.0, r, 0.0), Quat::IDENTITY, Vec3::X * (gee() * r).sqrt(), Vec3::ZERO);
             let (mut low, mut high, mut round) = (f32::MAX, 0.0f32, 0.0f32);
             let mut was = Vec3::new(0.0, r, 0.0);
             for _ in 0..(5.0 / frame) as usize {
@@ -4169,7 +4187,7 @@ pub(crate) mod tests {
         physics.world.bodies[half].set_gravity_scale(0.5, true);
         physics.step(DT);
         let v = physics.world.bodies[half].linvel();
-        assert!((v.z + 0.5 * GRAVITY * DT).abs() < 0.01 * GRAVITY * DT, "half as heavy, going {v}");
+        assert!((v.z + 0.5 * gee() * DT).abs() < 0.01 * gee() * DT, "half as heavy, going {v}");
         physics.remove(half);
         // Weightless over the side, it hangs there.
         let held = crate_at(&mut physics, Vec3::new(r + 4.0, 1.0, 0.0), 1.0);
@@ -4213,14 +4231,14 @@ pub(crate) mod tests {
         physics.step(DT);
         for ((b, inwards), told) in [(car, Vec3::NEG_X), (limb, Vec3::Z)].into_iter().zip(told) {
             let v = physics.world.bodies[b].linvel();
-            assert!(v.dot(inwards) > 0.95 * GRAVITY * DT && v.length() < 1.05 * GRAVITY * DT, "going {v}");
+            assert!(v.dot(inwards) > 0.95 * gee() * DT && v.length() < 1.05 * gee() * DT, "going {v}");
             // (As it was told it would be, but for a limb's slowing down.)
-            assert!(v.distance(told * DT) < 0.003 * GRAVITY * DT, "going {v}, told {}", told * DT);
+            assert!(v.distance(told * DT) < 0.003 * gee() * DT, "going {v}, told {}", told * DT);
         }
         // In a level world, by Rapier's gravity.
         let mut level = Physics::new();
         let car = level.add_vehicle(&[(Vec3::ZERO, Vec3::new(1.0, 0.5, 2.0), Quat::IDENTITY)], None, 1200.0, Vec3::ZERO, Vec3::ONE * 900.0, Vec3::Y * 5.0, Quat::IDENTITY);
-        assert_eq!(level.gravity_on(car, DT), Vec3::NEG_Y * GRAVITY);
+        assert_eq!(level.gravity_on(car, DT), Vec3::NEG_Y * gee());
     }
 
     #[test]
@@ -4237,7 +4255,7 @@ pub(crate) mod tests {
         let top = Touch { body: 0, point: Vec3::new(r + 1.0, 0.0, 0.0), normal: Vec3::X, speed: 0.0, through: None };
         press(&mut physics, &[top], Vec3::X, |_| Some(b), CHARACTER_MASS, PUSH_FORCE, DT);
         let weight = physics.world.bodies[b].user_force();
-        assert!(weight.distance(physics.field().accel(top.point) * CHARACTER_MASS) < 1e-3 && weight.x < -0.99 * CHARACTER_MASS * GRAVITY, "weighed {weight}");
+        assert!(weight.distance(physics.field().accel(top.point) * CHARACTER_MASS) < 1e-3 && weight.x < -0.99 * CHARACTER_MASS * gee(), "weighed {weight}");
         physics.clear_pushes(b);
         let beside = Touch { body: 0, point: Vec3::new(r + 0.7, 0.5, 0.0), normal: Vec3::Y, speed: 3.0, through: None };
         press(&mut physics, &[beside], Vec3::X, |_| Some(b), CHARACTER_MASS, PUSH_FORCE, DT);
@@ -4758,7 +4776,7 @@ pub(crate) mod tests {
         let steps = |mut y: f32| {
             let (mut v, mut n) = (0.0, 0);
             while y > plane {
-                v -= GRAVITY * DT;
+                v -= gee() * DT;
                 y += v * DT;
                 n += 1;
             }

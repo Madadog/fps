@@ -94,6 +94,7 @@ fn main() {
     };
     App::new()
         .add_plugins(plugins)
+        .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
         .add_plugins((
             EguiPlugin::default(),
             FrameTimeDiagnosticsPlugin::default(),
@@ -318,6 +319,11 @@ pub struct PlayerSettings {
     pub out_of_bounds: OutOfBounds,
     /// What the body is to the world: a capsule or a cylinder.
     pub body: player::BodyShape,
+    /// A cylinder's lifted onto edges it walks into up to this high (m).
+    pub step_height: f32,
+    /// The steepest slope that's ground to the player (degrees from level):
+    /// walked up and stood on; steeper, it's slid down and not climbed.
+    pub max_slope: f32,
     /// Full health.
     pub health: f32,
     /// What's in hand (the scroll wheel picks).
@@ -436,6 +442,11 @@ pub struct PlayerSettings {
     /// turning; a twentieth of a second at first); none, it keeps up at once
     /// on the ground ([`player::keep_upright`]).
     pub turn_ease: f32,
+    /// Come out of a warp turned, how long (s) the view takes to come
+    /// upright (most of the way: each moment a share of what's left, so
+    /// quickly at first and slowing right down as it gets there); none, at
+    /// a steady rate, stopping dead.
+    pub warp_ease: f32,
     /// The surfboard: hold Ctrl to ride it.
     pub surfboard: bool,
     /// Surfboard: how high it floats (the gap under the feet, m), and how
@@ -489,6 +500,9 @@ pub struct PlayerSettings {
     pub ragdolls: bool,
     /// Drawn over the world: hitboxes, and the nav ([`overlay`]).
     pub show_hitboxes: bool,
+    /// The world's own meshes drawn as wireframes over themselves too
+    /// ([`overlay::LevelMesh`]).
+    pub show_wireframe: bool,
     pub show_nav: bool,
     /// How bright the lamps in buildings are (1 as they're made; 0 off):
     /// their baked light, their glow, the lights they shine on what moves
@@ -585,6 +599,8 @@ impl Default for PlayerSettings {
             fall_damage: 3.0,
             out_of_bounds: OutOfBounds::Warp,
             body: player::BodyShape::Capsule,
+            step_height: 0.3,
+            max_slope: 60.0,
             health: 100.0,
             weapon: Weapon::Gun,
             carried: vec![Weapon::Gun, Weapon::Gravity],
@@ -637,6 +653,7 @@ impl Default for PlayerSettings {
             hold_look: false,
             hold_look_on_foot: false,
             turn_ease: 0.05,
+            warp_ease: 0.08,
             surfboard: false,
             hover_height: 0.45,
             hover_bounce: 1.1,
@@ -665,6 +682,7 @@ impl Default for PlayerSettings {
             gibs: 400,
             ragdolls: true,
             show_hitboxes: false,
+            show_wireframe: false,
             show_nav: false,
             interior_lights: 1.0,
             prop_damage: true,
@@ -1623,7 +1641,7 @@ pub(crate) fn regenerate(
     for (parts, material) in parts {
         for (buf, surface) in parts {
             let lit = buf.lightmapped();
-            let e = commands.spawn((MazeEntity, Mesh3d(meshes.add(models::into_mesh(buf))), MeshMaterial3d(material.clone()))).id();
+            let e = commands.spawn((MazeEntity, overlay::LevelMesh, Mesh3d(meshes.add(models::into_mesh(buf))), MeshMaterial3d(material.clone()))).id();
             if let Some(surface) = surface {
                 commands.entity(e).insert(surface);
             }
@@ -1639,7 +1657,7 @@ pub(crate) fn regenerate(
     {
         let look = assets.procedural[procedural::Mat::Plain as usize].clone();
         let mesh = Mesh3d(meshes.add(swell::floor_mesh(floor, 0.0)));
-        commands.spawn((MazeEntity, swell::FloorMesh, mesh, MeshMaterial3d(look), swell::floor_bounds(floor)));
+        commands.spawn((MazeEntity, overlay::LevelMesh, swell::FloorMesh, mesh, MeshMaterial3d(look), swell::floor_bounds(floor)));
     }
     let floor = match &level {
         Level::Procedural(w) => w.floor.as_ref().map(swell::floor_tris),

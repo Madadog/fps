@@ -52,7 +52,7 @@ use crate::enemies::{Creature, CreatureSet};
 use crate::gravity::Grip;
 use crate::physics::{self, CHARACTER_MASS, Joint, Mover, PUSH_FORCE, Physics, PhysicsSettings, Shape, Stuff, Timings};
 use crate::prop_looks::{self, PropMaterial, PropTiles, TileArray};
-use crate::player::{GRAVITY, HALF, MoveMode, Player, PlayerSet, RADIUS};
+use crate::player::{gee, HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::sfx::{Sfx, Sound};
 use crate::structures::Piece;
 use crate::vehicles::Ride;
@@ -119,14 +119,17 @@ impl Prop {
 pub struct Scrap {
     age: f32,
     life: f32,
+    /// What it breaks into, hurt at all: which piece it is of those its
+    /// prop came apart into ([`ShardLook::splinters`]).
+    of: (Arc<Vec<ShardLook>>, usize),
 }
 
 /// No more scraps than this lie about at once: a prop broken with as many
 /// about already breaks into pieces that are only seen.
 const SCRAPS: usize = 96;
-/// How much of a scrap there is in its splinters, between them, once it's
-/// broken: less than there was of it.
-const SPLINTERS: f32 = 0.6;
+/// A scrap bigger than [`SPLINTERS`].0 (m, its longest side) breaks into
+/// .1 fragments of itself, a smaller one into .2.
+const SPLINTERS: (f32, usize, usize) = (0.5, 3, 2);
 
 #[derive(Resource)]
 pub struct PropAssets {
@@ -376,16 +379,30 @@ impl Props {
                 (Way::Fragments(n, seed), _) => crate::shards::shatter(&parts, n.max(2) as usize, seed as u64),
                 (Way::Walls(_), _) => crate::shards::shatter(&parts, 6, 0),
             };
+            // (Each with its own fragments made ready too, for when it's a
+            // scrap that breaks: the piece, shattered in its turn.)
+            let mut look = |piece: &crate::shards::Shard, thin: bool, splinters: Vec<ShardLook>| {
+                let (middle, half) = piece.bounds()?;
+                let piece = piece.clone().moved(-middle);
+                // (A panel's thin across its face.)
+                let thin = thin.then(|| Vec3::AXES[half.min_position()]);
+                let outside = piece.parts.iter().any(|t| !t.is_empty()).then(|| meshes.add(prop_looks::worn(piece.parts.iter().zip(tiles.iter().copied()), stuff)));
+                let cut = (!piece.cut.is_empty()).then(|| meshes.add(piece.cut.mesh()));
+                Some(ShardLook { outside, cut, middle, half, thin, splinters })
+            };
             let looks = pieces
                 .into_iter()
-                .filter_map(|piece| {
+                .enumerate()
+                .filter_map(|(k, piece)| {
                     let (middle, half) = piece.bounds()?;
-                    let piece = piece.moved(-middle);
-                    // (A panel's thin across its face.)
-                    let thin = matches!(way, Way::Walls(_)).then(|| Vec3::AXES[half.min_position()]);
-                    let outside = piece.parts.iter().any(|t| !t.is_empty()).then(|| meshes.add(prop_looks::worn(piece.parts.iter().zip(tiles.iter().copied()), stuff)));
-                    let cut = (!piece.cut.is_empty()).then(|| meshes.add(piece.cut.mesh()));
-                    Some(ShardLook { outside, cut, middle, half, thin })
+                    let n = if half.max_element() * 2.0 > SPLINTERS.0 { SPLINTERS.1 } else { SPLINTERS.2 };
+                    let seed = match way {
+                        Way::Fragments(_, seed) => seed as u64,
+                        Way::Walls(split) => split as u64,
+                    };
+                    let small = piece.clone().moved(-middle).shatter(n, seed * 31 + k as u64 + 1);
+                    let splinters = small.iter().filter_map(|s| look(s, false, Vec::new())).collect();
+                    look(&piece, matches!(way, Way::Walls(_)), splinters)
                 })
                 .collect();
             Arc::new(looks)
@@ -418,13 +435,16 @@ enum Way {
 /// A piece of a broken prop, ready to show: the meshes of its outside (as
 /// the prop looks there) and of where it was broken open, all about its
 /// middle; where that middle was in the prop, and how far it reaches from
-/// there; which way it's thin, if it's a panel.
+/// there; which way it's thin, if it's a panel; and the fragments of
+/// itself it breaks into in its turn (each's middle from its own; they've
+/// none of their own).
 struct ShardLook {
     outside: Option<Handle<Mesh>>,
     cut: Option<Handle<Mesh>>,
     middle: Vec3,
     half: Vec3,
     thin: Option<Vec3>,
+    splinters: Vec<ShardLook>,
 }
 
 /// What the physics is doing, for the menu's Physics page and the readout
@@ -1060,7 +1080,7 @@ pub(crate) fn simulate(
         let frozen = state.physics.frozen(prop.body);
         let was = state.speeds.insert(prop.body, solid.vel).unwrap_or(solid.vel);
         before.push((prop.body, was));
-        let fell = if level { Vec3::Y * (GRAVITY * dt) } else { -state.physics.gravity_on(prop.body, dt) * dt };
+        let fell = if level { Vec3::Y * (gee() * dt) } else { -state.physics.gravity_on(prop.body, dt) * dt };
         let knock = (solid.vel - was + fell).length();
         let felt = !frozen && !still && grip.held() != Some(id);
         if knock > THUD && was.length() > 2.5 && felt {
@@ -1164,8 +1184,7 @@ fn break_props(
     settings: Res<crate::PlayerSettings>,
     mut state: ResMut<Props>,
     mut props: Query<&mut Prop>,
-    scraps: Query<(&Mesh3d, Option<&Children>), With<Scrap>>,
-    cuts: Query<&Mesh3d, Without<Scrap>>,
+    scraps: Query<&Scrap>,
     assets: Option<Res<PropAssets>>,
     mut meshes: ResMut<Assets<Mesh>>,
     (mut effects, mut gibs): (ResMut<crate::effects::Effects>, ResMut<crate::effects::Gibs>),
@@ -1199,25 +1218,25 @@ fn break_props(
         sfx.cue(Sound::broken(stuff), Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
         let pieces: Vec<Arc<Vec<ShardLook>>>;
         let unit = |rng: &mut crate::maze::Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
-        // A scrap goes in splinters: a few of itself as it looks, smaller
-        // (less of them between them than there was of it), only seen (or
-        // there'd be no end of it).
-        if let Ok((outside, children)) = scraps.get(e) {
-            let cut = children.and_then(|c| c.iter().find_map(|c| cuts.get(c).ok()));
-            let half = shape.form().1;
-            let n = if shape.size() > 0.5 { 3 } else { 2 };
-            let small = (SPLINTERS / n as f32).cbrt();
-            for _ in 0..gibs.budget(n) {
-                let way = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 2.0;
-                let at = solid.pos + solid.rot * (way * half * 0.5);
-                let vel = solid.vel + blow * 0.5 + solid.rot * way * 1.5 + up * (0.5 + unit(rng));
-                let debris = crate::effects::Debris::new(vel, way * 10.0, (half.min_element() * small).max(0.01), 3.0 + 2.0 * unit(rng), false);
-                let looks = (Some((outside.clone(), MeshMaterial3d(assets.look(stuff, false)))), cut.map(|m| (m.clone(), MeshMaterial3d(assets.inner[stuff as usize].clone()))));
-                crate::effects::tear_off_parts(&mut commands, &mut gibs, looks, Transform::from_scale(Vec3::splat(small)), (at, solid.rot), debris);
+        // A scrap goes in splinters: the fragments of itself made ready
+        // with it, from where they were in it (as many as may be made),
+        // only seen (or there'd be no end of it).
+        if let Ok(scrap) = scraps.get(e) {
+            let splinters = &scrap.of.0[scrap.of.1].splinters;
+            for piece in splinters.iter().take(gibs.budget(splinters.len())) {
+                let out = solid.rot * piece.middle;
+                let at = solid.pos + out;
+                let vel = solid.vel + blow * 0.5 + out.normalize_or(up) * (1.0 + unit(rng)) + up * (0.5 + unit(rng));
+                let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 20.0;
+                let debris = crate::effects::Debris::new(vel, spin, piece.half.min_element().max(0.01), 3.0 + 2.0 * unit(rng), false);
+                let outside = piece.outside.clone().map(|m| (Mesh3d(m), MeshMaterial3d(assets.look(stuff, false))));
+                let cut = piece.cut.clone().map(|m| (Mesh3d(m), MeshMaterial3d(assets.inner[stuff as usize].clone())));
+                crate::effects::tear_off_parts(&mut commands, &mut gibs, (outside, cut), Transform::IDENTITY, (at, solid.rot), debris);
             }
             continue;
         }
-        let chosen: Vec<&ShardLook> = match (shape, stuff) {
+        // (Each as which of the pieces made together it is.)
+        let chosen: Vec<(&Arc<Vec<ShardLook>>, usize)> = match (shape, stuff) {
             // A crate: its six walls, a few split in two between boards
             // (fewer if fewer pieces may be made).
             (Shape::Box(_), Stuff::Crate) => {
@@ -1228,18 +1247,19 @@ fn break_props(
                 pieces = vec![state.shards(&mut meshes, shape, stuff, Way::Walls(false)), state.shards(&mut meshes, shape, stuff, Way::Walls(true))];
                 let (whole, halves) = (&pieces[0], &pieces[1]);
                 match (whole.len(), halves.len()) {
-                    (6, 12) => (0..6).flat_map(|k| if split & (1 << k) != 0 { vec![&halves[2 * k], &halves[2 * k + 1]] } else { vec![&whole[k]] }).collect(),
-                    _ => whole.iter().collect(),
+                    (6, 12) => (0..6).flat_map(|k| if split & (1 << k) != 0 { vec![(halves, 2 * k), (halves, 2 * k + 1)] } else { vec![(whole, k)] }).collect(),
+                    _ => (0..whole.len()).map(|k| (whole, k)).collect(),
                 }
             }
             _ => {
                 let n = ((FRAGMENTS.0 + FRAGMENTS.1 * shape.size()).round() as usize).clamp(3, FRAGMENTS.2);
                 pieces = vec![state.shards(&mut meshes, shape, stuff, Way::Fragments(gibs.budget(n).max(2) as u8, rng.below(WAYS as usize) as u8))];
-                pieces[0].iter().collect()
+                (0..pieces[0].len()).map(|k| (&pieces[0], k)).collect()
             }
         };
         let (look, inner) = (assets.look(stuff, false), assets.inner[stuff as usize].clone());
-        for piece in chosen {
+        for (of, k) in chosen {
+            let piece = &of[k];
             let at = solid.pos + solid.rot * piece.middle;
             let out = (solid.rot * piece.middle).normalize_or(up);
             let vel = solid.vel + blow + out * (1.5 + 2.0 * unit(rng)) + up * (1.0 + unit(rng));
@@ -1261,7 +1281,7 @@ fn break_props(
                 // (Whatever hurts it at all breaks it.)
                 let prop = Prop { body, shape: scrap, stuff, health: f32::MIN_POSITIVE };
                 let seen = (Mesh3d(outside), MeshMaterial3d(look.clone()), Transform::from_translation(at).with_rotation(solid.rot));
-                let made = commands.spawn((MazeEntity, prop, seen, Scrap { age: 0.0, life })).id();
+                let made = commands.spawn((MazeEntity, prop, seen, Scrap { age: 0.0, life, of: (of.clone(), k) })).id();
                 if let Some(cut) = cut {
                     commands.spawn((cut, Transform::IDENTITY, ChildOf(made)));
                 }
@@ -1550,15 +1570,19 @@ mod tests {
         }
         let lying: Vec<Vec3> = scraps(&mut w).iter().map(|b| w.get::<Transform>(b.0).unwrap().translation).collect();
         assert!(lying.iter().all(|p| p.y > 0.0 && p.y < 0.6), "{lying:?}");
-        // One hurt at all goes in splinters: a few of itself, smaller, less
-        // of them between them than there was of it; not more scraps.
-        let (all, hurt) = (scraps(&mut w).len(), scraps(&mut w)[0].0);
+        // One hurt at all goes in splinters: the fragments of itself made
+        // ready with it, as big as they were in it (not itself again,
+        // smaller); not more scraps.
+        let (all, hurt, seen) = (scraps(&mut w).len(), scraps(&mut w)[0].0, pieces(&mut w).len());
         w.resource_mut::<Props>().hits.push((hurt, Vec3::ZERO, Vec3::X, 0.5));
         let was = w.get::<Mesh3d>(hurt).map(|m| m.0.clone());
+        let meshes = w.resource::<Assets<Mesh>>().len();
         w.run_system_once(break_props).unwrap();
+        assert_eq!(w.resource::<Assets<Mesh>>().len(), meshes, "its fragments weren't ready");
         let mut q = w.query::<(&Transform, &Mesh3d, &ChildOf)>();
-        let small: Vec<f32> = q.iter(&w).filter(|(_, m, c)| Some(&m.0) == was.as_ref() && w.get::<Debris>(c.parent()).is_some()).map(|(tf, ..)| tf.scale.x.powi(3)).collect();
-        assert!(small.len() >= 2 && small.iter().sum::<f32>() < 0.75, "splinters {small:?} of it");
+        let again = q.iter(&w).filter(|(_, m, c)| Some(&m.0) == was.as_ref() && w.get::<Debris>(c.parent()).is_some()).count();
+        assert!(again == 0 && pieces(&mut w).len() >= seen + 2, "{again} of itself, {} pieces from {seen}", pieces(&mut w).len());
+        assert!(q.iter(&w).all(|(tf, ..)| tf.scale == Vec3::ONE));
         assert!(w.get_entity(hurt).is_err() && scraps(&mut w).len() == all - 1 && pieces(&mut w).len() >= 2, "{} scraps, {} pieces", scraps(&mut w).len(), pieces(&mut w).len());
         // The rest go as pieces do, after a while; and out of the simulation.
         for _ in 0..9 * 60 {
@@ -1706,7 +1730,7 @@ mod tests {
         w.insert_resource(CurrentWorld { level: Level::Maze { maze, build: s.build_params(), polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 });
         w.run_system_once(simulate).unwrap();
         let physics = &w.resource::<Props>().physics;
-        assert!(physics.field().level() && physics.world.gravity == Vec3::NEG_Y * GRAVITY && physics.world.integration_parameters.contact_clustering);
+        assert!(physics.field().level() && physics.world.gravity == Vec3::NEG_Y * gee() && physics.world.integration_parameters.contact_clustering);
     }
 
     #[test]

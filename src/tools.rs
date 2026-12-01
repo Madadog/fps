@@ -963,7 +963,7 @@ fn aim_blink(mut gizmos: Gizmos<EffectGizmos>, tools: Res<Tools>, player: Res<Pl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::player::GRAVITY;
+    use crate::player::gee;
 
     /// A floor 100 m across at y = 0, and a wall 6 m high across x = 8.
     fn yard() -> CollisionWorld {
@@ -1495,7 +1495,7 @@ mod tests {
         let (mut pos, mut vel, dt) = (Vec3::new(0.0, 5.0, 0.0), Vec3::new(6.0, 0.0, 0.0), 1.0 / 60.0);
         let mut highest = pos.y;
         for _ in 0..120 {
-            vel.y -= GRAVITY * dt;
+            vel.y -= gee() * dt;
             rope.hold(pos, &mut vel, dt);
             pos += vel * dt;
             highest = highest.max(pos.y);
@@ -1506,7 +1506,7 @@ mod tests {
         // Reeled in, it comes up to the hook.
         rope.reel = 10.0;
         for _ in 0..120 {
-            vel.y -= GRAVITY * dt;
+            vel.y -= gee() * dt;
             rope.hold(pos, &mut vel, dt);
             pos += vel * dt;
         }

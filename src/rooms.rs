@@ -110,7 +110,7 @@ pub fn draw(near: bool, built: &mut Built, commands: &mut Commands, meshes: &mut
     let mut part = |far: bool, mat: procedural::Mat, buf: procedural::build::MeshBuf| {
         let lit = buf.lightmapped();
         let look = (Mesh3d(meshes.add(crate::models::into_mesh(buf))), MeshMaterial3d(assets.procedural[mat as usize].clone()));
-        let mut e = commands.spawn((MazeEntity, Part, look, if far != near { Visibility::Inherited } else { Visibility::Hidden }));
+        let mut e = commands.spawn((MazeEntity, crate::overlay::LevelMesh, Part, look, if far != near { Visibility::Inherited } else { Visibility::Hidden }));
         if let (Some(image), true) = (&lightmap, lit) {
             e.insert(Lightmap { image: image.clone(), uv_rect: Rect::new(0.0, 0.0, 1.0, 1.0), bicubic_sampling: false });
         }

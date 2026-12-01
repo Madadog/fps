@@ -41,7 +41,7 @@ use crate::enemies::{COLORS, Side};
 use crate::explosives::ShellAssets;
 use crate::facing::{self, FacingLook, Way};
 use crate::maze::Rng;
-use crate::player::GRAVITY;
+use crate::player::gee;
 use crate::procedural::pull::Field;
 use crate::{CurrentWorld, GameState, MainCamera, MazeEntity, PlayerSettings};
 
@@ -893,7 +893,7 @@ fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f3
     // (As [`pulled`] has it, and the way up here, at once.)
     let pull = world.pull.at(from);
     let up = pull.up;
-    d.vel += up * (-GRAVITY * pull.strength) * dt;
+    d.vel += up * (-gee() * pull.strength) * dt;
     let step = d.vel * dt;
     let reach = step.length() + d.radius;
     let way = step.try_normalize().unwrap_or(-up);

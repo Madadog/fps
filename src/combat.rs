@@ -1225,7 +1225,7 @@ pub fn alert(creatures: &mut Query<(Entity, &mut Creature)>, pos: Vec3) {
 /// What landing at `speed` (m/s, straight down) does: nothing from up to
 /// the safe height, then so much for each metre more it fell.
 pub fn fall_damage(speed: f32, settings: &PlayerSettings) -> f32 {
-    let height = speed * speed / (2.0 * crate::player::GRAVITY);
+    let height = speed * speed / (2.0 * crate::player::gee());
     (height - settings.safe_fall).max(0.0) * settings.fall_damage
 }
 

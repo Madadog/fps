@@ -160,7 +160,7 @@ use crate::geometry::Dim;
 use crate::javelin::{self, Owner, Throw};
 use crate::maze::Rng;
 use crate::models::{self, JavelinLook};
-use crate::player::{self, GRAVITY, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS, Seat, yaw_in};
+use crate::player::{self, gee, HALF, MoveInput, MoveMode, Player, PlayerSet, RADIUS, Seat, yaw_in};
 use crate::procedural::pull::Frame;
 use crate::procedural::warp::{Map, Passage, Warps};
 use crate::sfx::{Cry, Pcm, Sfx, Sound};
@@ -2274,7 +2274,7 @@ impl Brain {
         let (mut u, mut f, mut at) = (self.up, self.ahead, h);
         if self.falling {
             if world.pull.level() {
-                self.body.vel.y = (self.body.vel.y - player::GRAVITY * dt).max(-60.0);
+                self.body.vel.y = (self.body.vel.y - player::gee() * dt).max(-60.0);
             } else {
                 let v = self.body.vel + world.pull.accel(h) * dt;
                 self.body.vel = v + fu * (v.dot(fu).max(-60.0) - v.dot(fu));
@@ -2436,7 +2436,7 @@ impl Brain {
     fn leap_off(&mut self, c: &Pilot, speed: f32) {
         let (look, fu) = (self.body.frame.look(c.yaw, c.pitch) * Vec3::NEG_Z, self.body.up());
         self.body.vel = if self.up.dot(fu) > 0.7 {
-            self.ahead * speed + fu * (2.0 * GRAVITY * JUMP).sqrt()
+            self.ahead * speed + fu * (2.0 * gee() * JUMP).sqrt()
         } else {
             self.up * 4.0 + look * speed
         };
@@ -2468,7 +2468,7 @@ impl Brain {
             return None;
         }
         let time = (0.25 + flat / 9.0).clamp(0.3, 0.9);
-        Some((lob_in(world, from, to, GRAVITY, time) + self.up * 1.0).clamp_length_max(HOP_SPEED))
+        Some((lob_in(world, from, to, gee(), time) + self.up * 1.0).clamp_length_max(HOP_SPEED))
     }
 
     /// How many times as fast as the rest of its kind it goes: a centipede
@@ -2579,7 +2579,7 @@ impl Brain {
                         let from = self.hands_up();
                         let flat = apart(s.world, from, q.pos).0;
                         let time = (flat * BOMB_FLIGHT.0).clamp(BOMB_FLIGHT.1, BOMB_FLIGHT.2);
-                        out.bomb = Some((who, Toss::Throw(lob_in(s.world, from, q.pos, player::GRAVITY, time))));
+                        out.bomb = Some((who, Toss::Throw(lob_in(s.world, from, q.pos, player::gee(), time))));
                         out.swung = true;
                         self.bombing = None;
                         self.bomb_wait = BOMB_CHANCE.2;
@@ -2616,7 +2616,14 @@ impl Brain {
             out.extend(living.map(|(k, s)| Hitbox { who, part: k, side, a: s.pos, b: s.pos, r: SEGMENT * 1.2 }));
             return;
         }
-        let (a, b, r) = self.species.shape_along(self.body.pos, self.body.up(), self.body.mode == MoveMode::Fly);
+        let (mut a, mut b, r) = self.species.shape_along(self.body.pos, self.body.up(), self.body.mode == MoveMode::Fly);
+        // (Lying limp, its body's kept where its ragdoll's root is, the
+        // middle of what's seen, not as high over the ground as a body
+        // standing: about that, or a small one's would be under the floor.)
+        if self.limp {
+            let off = self.body.pos - (a + b) * 0.5;
+            (a, b) = (a + off, b + off);
+        }
         out.push(Hitbox { who, part: 0, side, a, b, r });
     }
 
@@ -3016,7 +3023,7 @@ impl Brain {
                     let flat = apart(s.world, pos, goal).0;
                     let far = flat.min(LEAP * cfg.speed(Species::Hopper));
                     let land = along_ground(s.world, pos, goal, far);
-                    self.body.vel = lob_in(s.world, pos, land, GRAVITY, 0.45 + far / 14.0);
+                    self.body.vel = lob_in(s.world, pos, land, gee(), 0.45 + far / 14.0);
                     (self.body.grounded, self.body.coast) = (false, true);
                     self.struck.clear();
                     (self.act, self.aim) = (Act::Leap, None);
@@ -3933,9 +3940,9 @@ impl Brain {
         let f = self.heading_frame(world);
         let feet = f.rise(b.pos) - HALF - RADIUS;
         let run = speed.max(RUNNING_LEAP);
-        let up = (2.0 * GRAVITY * JUMP).sqrt();
+        let up = (2.0 * gee() * JUMP).sqrt();
         // How long until it's come down to `rise` above where it left.
-        let flight = |rise: f32| (up * up - 2.0 * GRAVITY * rise).max(0.0).sqrt().mul_add(1.0, up) / GRAVITY;
+        let flight = |rise: f32| (up * up - 2.0 * gee() * rise).max(0.0).sqrt().mul_add(1.0, up) / gee();
         let furthest = 0.85 * run * flight(-SAFE_DROP);
         // Where it'll jump from: as near the edge as it gets (where there's
         // no ground just in front of it).
@@ -3955,12 +3962,12 @@ impl Brain {
             if let Some(hit) = world.raycast(top, bottom).filter(|h| walkable(f, h.1)) {
                 let rise = f.rise(top) + (f.rise(bottom) - f.rise(top)) * hit.0 - feet;
                 let reach = 0.85 * run * flight(rise);
-                if rise <= 0.5 && d <= reach && up * up >= 2.0 * GRAVITY * rise {
+                if rise <= 0.5 && d <= reach && up * up >= 2.0 * gee() * rise {
                     // The way through the air, its middle (and head) along
                     // the arc.
                     let at = |x: f32| {
                         let t = x / run;
-                        from + way * x + f.up() * (up * t - 0.5 * GRAVITY * t * t)
+                        from + way * x + f.up() * (up * t - 0.5 * gee() * t * t)
                     };
                     let steps = 5;
                     let clear = (0..steps).all(|k| {
@@ -4347,7 +4354,7 @@ impl Brain {
             // round to the way up there as a body's does in the air.)
             let up = s.world.pull.up(pos);
             if s.world.pull.level() {
-                self.body.vel.y -= player::GRAVITY * dt;
+                self.body.vel.y -= player::gee() * dt;
             } else {
                 self.body.vel += s.world.pull.accel(pos) * dt;
                 player::keep_upright(&mut self.body, s.world, 0.0, dt);
@@ -4507,7 +4514,7 @@ impl Brain {
                 // (over the ground, round a ball).
                 let far = flat.min(reach);
                 let land = along_ground(s.world, pos, goal, far);
-                self.body.vel = lob_in(s.world, pos, land, GRAVITY, 0.45 + far / 14.0);
+                self.body.vel = lob_in(s.world, pos, land, gee(), 0.45 + far / 14.0);
                 (self.body.grounded, self.body.coast) = (false, true);
                 self.struck.clear();
                 (self.act, self.aim) = (Act::Leap, None);
@@ -7860,6 +7867,30 @@ mod tests {
     }
 
     #[test]
+    fn lying_limp_a_small_creature_is_hit_where_its_ragdoll_lies() {
+        // A turtle standing: its body's middle is as high as anyone's, and
+        // what's hit of it is down at the floor under that. Lying limp, its
+        // body's kept at its ragdoll's root, on the floor: what's hit is
+        // about that, not as far under it again (under the floor).
+        let mut turtle = Brain::new(Species::Turtle, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut Rng::new(1));
+        let mut boxes = Vec::new();
+        turtle.hitboxes(Who::Player, &mut boxes);
+        assert!(boxes[0].a.y > 0.1 && boxes[0].a.y < 0.4, "standing, hit at {}", boxes[0].a);
+        (turtle.limp, turtle.body.pos) = (true, Vec3::new(0.0, 0.2, 0.0));
+        boxes.clear();
+        turtle.hitboxes(Who::Player, &mut boxes);
+        assert!(boxes[0].a.distance(turtle.body.pos) < 1e-4 && boxes[0].b.distance(turtle.body.pos) < 1e-4, "limp, hit at {}", boxes[0].a);
+        // (A walker's is about its middle either way.)
+        let mut walker = Brain::new(Species::Walker, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut Rng::new(1));
+        let mut standing = Vec::new();
+        walker.hitboxes(Who::Player, &mut standing);
+        walker.limp = true;
+        boxes.clear();
+        walker.hitboxes(Who::Player, &mut boxes);
+        assert!(boxes[0].a.distance(standing[0].a) < 1e-5 && boxes[0].b.distance(standing[0].b) < 1e-5);
+    }
+
+    #[test]
     fn walkers_ride_along_with_their_own_side_and_get_out_once_no_one_drives() {
         let cfg = EnemySettings { sight: 100.0, ..default() };
         let walker = |side: Side| {
@@ -10943,14 +10974,14 @@ mod tests {
             let r = 14.0;
             let (_, mut world) = ball(r);
             let start = Vec3::new(0.2, 0.4, 1.0).normalize();
-            for (high, gravity) in [(1.45, explosives::GLOB.0), (2.0, GRAVITY)] {
+            for (high, gravity) in [(1.45, explosives::GLOB.0), (2.0, gee())] {
                 for far in [3.0, 6.0, 10.0, 16.0, 24.0] {
                     let way = start.cross(Vec3::Y).normalize();
                     // (The ground as it's made there, not the smooth ball.)
                     let out = Quat::from_axis_angle(way, far / r) * start;
                     let to = world.ray(out * (r + 2.0), out * (r - 2.0)).map(|hit| out * (r + 2.0 - 4.0 * hit.t)).expect("ground");
                     let from = on_ball(r, start) + start * high;
-                    let time = if gravity == GRAVITY { (far * BOMB_FLIGHT.0).clamp(BOMB_FLIGHT.1, BOMB_FLIGHT.2) } else { (far / LOB.0).clamp(LOB.1, LOB.2) };
+                    let time = if gravity == gee() { (far * BOMB_FLIGHT.0).clamp(BOMB_FLIGHT.1, BOMB_FLIGHT.2) } else { (far / LOB.0).clamp(LOB.1, LOB.2) };
                     let vel = lob_in(&world, from, to, gravity, time);
                     let landed = comes_down(&mut world, from, vel, gravity);
                     assert!(landed.distance(to) < 0.15, "falling at {gravity}, {far} m round: came down {} m off", landed.distance(to));

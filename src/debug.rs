@@ -66,7 +66,10 @@
 //!   default), holdlook (1: flying where down turns, the view keeps
 //!   looking the same way, only rolling; 2: on foot too; off by
 //!   default), turnease (s: where down turns, the view eases round after
-//!   it in about that long; 0.05 by default), shoulder (behind|right|left:
+//!   it in about that long; 0.05 by default), warpease (s: out of a warp
+//!   turned, the view eases upright in about that long; 0: at a steady
+//!   rate), stepheight (m: a cylinder steps up onto this), maxslope
+//!   (degrees: the steepest slope walked up), shoulder (behind|right|left:
 //!   where the third-person camera's kept; aiming is hold=Middle@FROM-TO),
 //!   the ball and chain
 //!   cannon (weapon=chain): ballsize (m across), chainlength (m), retract
@@ -149,7 +152,7 @@
 //!   names in [`PhysicsSettings`]: sleep, sleep_speed, sleep_time,
 //!   iterations, passes, settle, coulomb, stiffness, world_stiffness,
 //!   damping, push_out, reach, reuse, swept, ccd_steps, linear_damping,
-//!   angular_damping, readout; 1 or 0 for those on or off, e.g.
+//!   angular_damping, gravity, readout; 1 or 0 for those on or off, e.g.
 //!   rapier=sleep:0,iterations:8); drop (KIND*N@X,Y,Z~R;...: N props let
 //!   go of at the second frame, scattered within R m of the point, each
 //!   upright as the world's down is there; KIND a spawn menu shape, as big
@@ -1167,6 +1170,15 @@ fn apply_preset(
     if let Some(n) = shot.num("turnease") {
         player_settings.turn_ease = n.max(0.0);
     }
+    if let Some(n) = shot.num("warpease") {
+        player_settings.warp_ease = n.max(0.0);
+    }
+    if let Some(n) = shot.num("stepheight") {
+        player_settings.step_height = n.max(0.0);
+    }
+    if let Some(n) = shot.num("maxslope") {
+        player_settings.max_slope = n;
+    }
     // The ball and chain cannon.
     if let Some(n) = shot.num("ballsize") {
         player_settings.chain_ball = n;
@@ -1319,6 +1331,9 @@ fn apply_preset(
     }
     if let Some(v) = shot.get("ragdolls") {
         player_settings.ragdolls = v != "0";
+    }
+    if let Some(v) = shot.get("wireframe") {
+        player_settings.show_wireframe = v == "1";
     }
     if let Some(v) = shot.get("hitboxes") {
         player_settings.show_hitboxes = v == "1";

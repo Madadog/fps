@@ -1811,16 +1811,16 @@ fn riders_are_thrown_about_as_it_goes() {
     assert!(still.over.length() < 1e-5 && still.sink.abs() < 1e-5, "{still:?}");
     // Braking hard (0.8 g): thrown forward, the driver and those behind.
     for k in [0, 2] {
-        let braking = thrown(&mut car(), k, 0.6, &|v, t| v.vel = Vec3::NEG_Z * (20.0 - 0.8 * GRAVITY * t));
+        let braking = thrown(&mut car(), k, 0.6, &|v, t| v.vel = Vec3::NEG_Z * (20.0 - 0.8 * gee() * t));
         assert!(braking.over.x < -0.12 && braking.over.y.abs() < 1e-3 && braking.sink.abs() < 1e-3, "seat {k}: {braking:?}");
     }
     // Speeding up: back into the seat's back, and no further.
-    let speeding = thrown(&mut car(), 0, 0.6, &|v, t| v.vel = Vec3::NEG_Z * 0.5 * GRAVITY * t);
+    let speeding = thrown(&mut car(), 0, 0.6, &|v, t| v.vel = Vec3::NEG_Z * 0.5 * gee() * t);
     assert!(speeding.over.x > 0.05 && speeding.over.x <= Kind::Sedan.sways(0).1, "{speeding:?}");
     // Round a bend to the left (15 m/s, pulled 0.6 g sideways): thrown out
     // of it, to the right.
     let bend = |v: &mut Vehicle, t: f32| {
-        let turning = 0.6 * GRAVITY / 15.0;
+        let turning = 0.6 * gee() / 15.0;
         v.rot = Quat::from_rotation_y(turning * t);
         (v.vel, v.ang) = (v.rot * Vec3::NEG_Z * 15.0, Vec3::Y * turning);
     };
@@ -1830,13 +1830,13 @@ fn riders_are_thrown_about_as_it_goes() {
     // pulls, as it does): the rider leans in further.
     let bike = &|v: &mut Vehicle, t: f32| {
         bend(v, t);
-        v.lean = (15.0 * v.ang.y / GRAVITY).atan() * 0.5;
+        v.lean = (15.0 * v.ang.y / gee()).atan() * 0.5;
     };
     let rider = thrown(&mut Vehicle::new(Kind::Motorcycle, Vec3::ZERO, Quat::IDENTITY), 0, 1.0, bike);
     assert!(rider.over.y > 0.1, "{rider:?}");
     // Dropping, lifted off the seat; landing, pressed into it, slumped.
     let (mut sway, mut v) = (Sway::default(), car());
-    sway_for(&mut sway, &mut v, 0, 0.3, |v, t| v.vel = Vec3::NEG_Y * GRAVITY * t);
+    sway_for(&mut sway, &mut v, 0, 0.3, |v, t| v.vel = Vec3::NEG_Y * gee() * t);
     assert!(sway.sink < -0.02 && sway.over.length() < 0.02, "{sway:?}");
     sway_for(&mut sway, &mut v, 0, 0.05, |v, _| v.vel = Vec3::ZERO);
     assert!(sway.sink > 0.02 && sway.over.x < -0.02, "{sway:?}");
@@ -1853,7 +1853,7 @@ fn riders_are_thrown_about_as_it_goes() {
 fn whoever_rides_in_it_is_thrown_about_in_their_seat() {
     let brake = |w: &mut World, e: Entity| {
         for n in 0..30 {
-            w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * (20.0 - 0.8 * GRAVITY * n as f32 / 60.0);
+            w.get_mut::<Ride>(e).unwrap().v.vel = Vec3::NEG_Z * (20.0 - 0.8 * gee() * n as f32 / 60.0);
             frame(w, &[]);
         }
     };
@@ -3634,7 +3634,7 @@ fn loose_doors_and_lids_swing_with_how_it_moves() {
         }
         p.open
     };
-    let parked = Vec3::NEG_Y * GRAVITY;
+    let parked = Vec3::NEG_Y * gee();
     // Parked level, a door stays shut and the bonnet down.
     let mut door = loose(Role::Door(1.0), Vec3::new(1.0, 0.7, -0.9));
     let mut bonnet = loose(Role::Bonnet, Vec3::ZERO);

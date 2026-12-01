@@ -252,7 +252,7 @@ use crate::enemies::{Creature, Hitbox, Side, Who};
 use crate::maze::Rng;
 use crate::models::{HIPS, Shape, srgb};
 use crate::physics::{self, Physics};
-use crate::player::{self, EYE, GRAVITY, HALF, MoveMode, PIVOT, Player, PlayerSet, RADIUS, Seat, wrap};
+use crate::player::{self, EYE, gee, HALF, MoveMode, PIVOT, Player, PlayerSet, RADIUS, Seat, wrap};
 use crate::procedural::pull::{Field, Frame, Pull};
 use crate::procedural::warp::Passage;
 use crate::sfx::{Cry, Sfx, Sound};
@@ -1427,7 +1427,7 @@ impl Vehicle {
             turning: 0.0,
             ang: Vec3::ZERO,
             frame: Frame::LEVEL,
-            gravity: Vec3::NEG_Y * GRAVITY,
+            gravity: Vec3::NEG_Y * gee(),
             flipping: false,
             grounded: false,
             steer: 0.0,
@@ -2150,8 +2150,8 @@ impl Vehicle {
         let (above, below, bump) = s.reach;
         for (k, &(x, z)) in s.wheels.iter().enumerate() {
             let share = s.bears(k);
-            let stiff = share * GRAVITY / SAG;
-            let damp = 2.0 * DAMPING * share * (GRAVITY / SAG).sqrt();
+            let stiff = share * gee() / SAG;
+            let damp = 2.0 * DAMPING * share * (gee() / SAG).sqrt();
             let mount = f.pos + f.rot * Vec3::new(x, above, z);
             let reach = above + below;
             let facing = if c.stick > 0.0 { 0.0 } else { 0.3 };
@@ -2176,11 +2176,11 @@ impl Vehicle {
             // landing hard it's down on that as they're pressed in: they
             // stop it, and hold it up a little more than its weight, and no
             // more; else the two together throw it back up.)
-            let push = if out.is_some() { push.min(share * (closing.max(0.0) / h + GRAVITY * SPRING_LIFT)) } else { push };
+            let push = if out.is_some() { push.min(share * (closing.max(0.0) / h + gee() * SPRING_LIFT)) } else { push };
             // Sticking, it's pulled to the surface besides: as much more as
             // gravity doesn't press it there.
             let weighed = normal.dot(f.pull.up) * f.pull.strength;
-            let pull = if c.stick > 0.0 { share * GRAVITY * (STICK * c.stick - weighed).max(0.0) } else { 0.0 };
+            let pull = if c.stick > 0.0 { share * gee() * (STICK * c.stick - weighed).max(0.0) } else { 0.0 };
             let j = normal * ((push - pull) * h);
             f.push(j, at);
             if let Some(o) = other {
@@ -2305,7 +2305,7 @@ impl Vehicle {
         // Across: each tyre stops its sliding sideways, as far as it grips
         // (the back ones much less with the handbrake on). A couple of
         // rounds, so each sees what the others did.
-        let grip = handling.grip * 1.1 / GRAVITY;
+        let grip = handling.grip * 1.1 / gee();
         let mut held = vec![0.0f32; touching.len()];
         let mut slide: f32 = 0.0;
         for round in 0..2 {
@@ -2349,7 +2349,7 @@ impl Vehicle {
             // tilted as its facet is).
             // (The skateboard's deck no further than its trucks let it.)
             let most = if self.kind == Kind::Skateboard { CARVE } else { 0.4 };
-            let want = ((vf * self.turning / GRAVITY).atan() * 0.5).clamp(-most, most);
+            let want = ((vf * self.turning / gee()).atan() * 0.5).clamp(-most, most);
             self.lean += (want - self.lean) * (1.0 - (-6.0 * h).exp());
             let normal = match physics.field().level() {
                 true => touching.iter().map(|w| w.normal).sum::<Vec3>().normalize_or(Vec3::Y),
@@ -2369,7 +2369,7 @@ impl Vehicle {
             let ground = touching[0].ground;
             let rel = f.vel - ground;
             let (along, turn) = (rel - normal * rel.dot(normal), f.ang.dot(normal));
-            let level = (fall - normal * fall.dot(normal)).length() < STILL.2 * GRAVITY * h;
+            let level = (fall - normal * fall.dot(normal)).length() < STILL.2 * gee() * h;
             if level && along.length() < STILL.0 && turn.abs() < STILL.1 {
                 f.vel -= along;
                 f.ang -= normal * turn;
@@ -2430,7 +2430,7 @@ impl Vehicle {
         let (axis, angle) = d.to_axis_angle();
         f.ang = (axis * angle * rate).clamp_length_max(most);
         let v = stood.local(f.vel);
-        f.vel = stood.out(Vec3::new(v.x * 0.9, v.y.max(lift + GRAVITY * h), v.z * 0.9));
+        f.vel = stood.out(Vec3::new(v.x * 0.9, v.y.max(lift + gee() * h), v.z * 0.9));
     }
 
     /// The helicopter.
@@ -3589,10 +3589,10 @@ impl Sway {
         let fall = if v.kind.walks() { v.rot * Vec3::NEG_Y * v.gravity.length() } else { v.gravity };
         let felt = v.shown().inverse() * (fall - speeding);
         // (Pressed down harder than by gravity alone, above 0; less, below.)
-        let pressed = -felt.y / GRAVITY - 1.0;
+        let pressed = -felt.y / gee() - 1.0;
         let bike = v.kind == Kind::Motorcycle;
-        let side = if bike { (felt.x / (-felt.y).max(0.5 * GRAVITY)).atan() } else { -SWAY.0 * felt.x / GRAVITY };
-        let want = Vec2::new(SWAY.0 * felt.z / GRAVITY - SWAY.1 * pressed.max(0.0), side);
+        let side = if bike { (felt.x / (-felt.y).max(0.5 * gee())).atan() } else { -SWAY.0 * felt.x / gee() };
+        let want = Vec2::new(SWAY.0 * felt.z / gee() - SWAY.1 * pressed.max(0.0), side);
         let most = v.kind.sways(k);
         let ((w, z), (ws, zs)) = (SWAY_SPRING, SINK_SPRING);
         // (In steps short enough for the stiffest spring, however long the
@@ -3820,7 +3820,7 @@ const BANG: f32 = 0.3;
 const WIND: f32 = 0.04;
 /// How hard the wind lifts a loose bonnet (per (m/s)²: above 20 m/s it's
 /// lifted against its weight).
-const UPLIFT: f32 = GRAVITY / 400.0;
+const UPLIFT: f32 = player::GRAVITY / 400.0;
 
 /// How a part opens (see [`Piece::hinge`]), its middle `r` from its pivot.
 fn hinge(role: Role, r: Vec3) -> Option<(Vec3, f32)> {

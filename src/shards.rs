@@ -215,7 +215,19 @@ fn unit(state: &mut u64) -> f32 {
 /// says where), each cut off from the rest by the planes halfway to the
 /// others, and closed over.
 pub fn shatter(parts: &[Tris], n: usize, seed: u64) -> Vec<Shard> {
-    let whole = Shard::whole(parts);
+    Shard::whole(parts).shatter(n, seed)
+}
+
+impl Shard {
+    /// [`shatter`], of a piece that's been broken off something already
+    /// (what was cut open then stays so on its fragments): a fragment's own
+    /// fragments.
+    pub fn shatter(self, n: usize, seed: u64) -> Vec<Shard> {
+        shatter_whole(self, n, seed)
+    }
+}
+
+fn shatter_whole(whole: Shard, n: usize, seed: u64) -> Vec<Shard> {
     let Some((middle, half)) = whole.bounds() else { return Vec::new() };
     if n < 2 {
         return vec![whole];
@@ -320,6 +332,15 @@ mod tests {
                     // Each a solid: closed (holds something), cut open
                     // somewhere, with some of the outside.
                     assert!(p.volume() > 0.0 && !p.cut.is_empty() && p.parts.iter().any(|t| !t.is_empty()), "{shape:?} in {n}");
+                }
+                // A fragment broken in its turn: its own fragments hold
+                // what it held between them, each closed, cut open where it
+                // was and where it now is.
+                for (k, p) in pieces.iter().enumerate() {
+                    let small = p.clone().shatter(3, k as u64 + 1);
+                    let sum: f32 = small.iter().map(Shard::volume).sum();
+                    assert!(small.len() >= 2 && (sum - p.volume()).abs() < p.volume() * 0.02 + 1e-6, "{shape:?} in {n}, piece {k}: {} hold {sum} of {}", small.len(), p.volume());
+                    assert!(small.iter().all(|f| f.volume() > 0.0 && !f.cut.is_empty()), "{shape:?} in {n}, piece {k}");
                 }
             }
         }

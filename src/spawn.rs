@@ -1743,10 +1743,6 @@ pub(crate) fn use_tool(
 /// [`SpawnSettings::snap`] on.
 const STEEP: f32 = 0.57;
 const OFF: f32 = 0.02;
-/// An end with no frame, flat on a wall right down at the floor, has its
-/// foot this far under the floor (m): a little more than its hole is
-/// smaller than it ([`warp::HOLE_INSET`]).
-const SUNK: f32 = warp::HOLE_INSET + 0.01;
 const EIGHTH: f32 = std::f32::consts::FRAC_PI_4;
 
 /// Where the warp tool puts an end of a pair made as `pair` says, aimed as
@@ -1780,12 +1776,13 @@ pub fn warp_end(world: &mut CollisionWorld, player: &Player, aimed: &Aim, pair: 
         let rot = warp::facing(normal, up, ahead);
         let mut pos = point + normal * (OFF + thick * 0.5);
         // (Too low on the wall: up out of the ground under it. A frame
-        // stands on the ground; with none, the end's foot is a little under
-        // it, so its hole reaches right down to the floor and what slides
-        // along the floor into it meets no sill.)
+        // stands on the ground; with none, the end's foot is right on it,
+        // where the wall's is: its hole reaches a hair past its foot
+        // ([`warp::HOLE_FOOT`]), so what slides along the floor into it
+        // meets no sill.)
         let length = rot * Vec3::Y;
         let drop = (half.y + thick) * length.dot(up);
-        let over = if pair.frame { OFF } else { -SUNK };
+        let over = if pair.frame { OFF } else { 0.0 };
         let from = point + normal * (OFF + 0.03);
         let ground = world.raycast_static(from, from - up * (drop + OFF)).filter(|(_, n)| n.dot(up).abs() > 0.5).map(|(t, _)| t * (drop + OFF));
         if let Some(below) = ground {
@@ -2733,13 +2730,14 @@ mod tests {
         let end = end_for(&mut world, &player, pair, false);
         assert!(corners(pair, end).iter().all(|c| (c.z - (-10.0 + OFF)).abs() < 1e-3), "{:?}", corners(pair, end));
         assert!((end.1 * Vec3::Z).distance(Vec3::Z) < 1e-4 && (end.1 * Vec3::Y).distance(Vec3::Y) < 1e-4 && end.0.distance(Vec3::new(0.0, 1.7, -10.0 + OFF)) < 1e-3, "{end:?}");
-        // Aimed low on it: up out of the floor, its foot a little under it
-        // (so its hole reaches the floor, and there's no sill to slide
-        // into); with a frame, the frame's foot 2 cm over the floor.
+        // Aimed low on it: up out of the floor, its foot right on it, where
+        // the wall's is (its hole reaches a hair past its foot, so there's
+        // no sill to slide into); with a frame, the frame's foot 2 cm over
+        // the floor.
         player.pitch = -(1.4f32 / 10.0).atan();
         let end = end_for(&mut world, &player, pair, false);
         let low = corners(pair, end).iter().map(|c| c.y).fold(f32::MAX, f32::min);
-        assert!((low + SUNK).abs() < 0.01 && SUNK > warp::HOLE_INSET, "its foot at {low}");
+        assert!(low.abs() < 1e-3, "its foot at {low}");
         assert!((end.0.z - (-10.0 + OFF)).abs() < 1e-3 && (end.1 * Vec3::Z).distance(Vec3::Z) < 1e-4, "{end:?}");
         let framed = Pair { frame: true, ..pair };
         let end = end_for(&mut world, &player, framed, false);

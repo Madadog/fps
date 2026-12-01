@@ -410,7 +410,7 @@ pub(crate) fn put_up(edits: &mut Edits, plan: Plan, world: &mut CollisionWorld, 
     for (mat, buf) in built.meshes {
         // (Its meshes are made where it stands in the world.)
         let look = (Mesh3d(meshes.add(crate::models::into_mesh(buf))), MeshMaterial3d(assets.procedural[mat as usize].clone()));
-        commands.spawn((look, Transform::from_translation(-middle), ChildOf(root)));
+        commands.spawn((crate::overlay::LevelMesh, look, Transform::from_translation(-middle), ChildOf(root)));
     }
     edits.pieces.push(Piece { id, root, plan, tris });
     root
@@ -594,7 +594,7 @@ fn put(edits: &mut Edits, draw: &mut Draw, (tile, of): (IVec2, Entity), buf: Mes
     }
     let Ok((_, _, material, lightmap, _)) = draw.surfaces.get(of) else { return };
     let handle = draw.meshes.add(crate::models::into_mesh(buf.clone()));
-    let mut drawn = draw.commands.spawn((MazeEntity, Mesh3d(handle.clone()), MeshMaterial3d(material.0.clone()), Transform::default()));
+    let mut drawn = draw.commands.spawn((MazeEntity, crate::overlay::LevelMesh, Mesh3d(handle.clone()), MeshMaterial3d(material.0.clone()), Transform::default()));
     if let Some(l) = lightmap.filter(|_| buf.lightmapped()) {
         drawn.insert(Lightmap { image: l.image.clone(), uv_rect: l.uv_rect, bicubic_sampling: l.bicubic_sampling });
     }

@@ -350,7 +350,7 @@ mod tests {
         let settings = crate::PlayerSettings::default();
         let dt = 1.0 / 60.0;
         let falls: f32 = floor.trains.iter().map(|k| k.amplitude * (std::f32::consts::TAU * k.speed / k.length).powi(2)).sum();
-        assert!(falls < crate::player::GRAVITY, "{falls}");
+        assert!(falls < crate::player::gee(), "{falls}");
         {
             let start = w.nav.nodes[w.start as usize];
             let mut p = Player::default();

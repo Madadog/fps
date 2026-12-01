@@ -794,8 +794,11 @@ pub(crate) fn follow(
                         return false;
                     }
                     // (Not while the gravity gun holds it, nor a statue
-                    // while it's watched, nor a turtle still in its shell.)
-                    match rise(c, (pos, vel), floor, warp, dt, &mut world, b.held, b.stone() || b.in_shell()) {
+                    // while it's watched, nor a turtle still in its shell.
+                    // Picked up in the hands, it's up at once, to be carried
+                    // as it is standing.)
+                    let risen = rise(c, (pos, vel), floor, warp, dt, &mut world, b.held, b.stone() || b.in_shell());
+                    match if b.carried.is_some() { Some(pos) } else { risen } {
                         Some(at) => {
                             match c.chain {
                                 true => b.get_up_chain(&chain),

@@ -75,7 +75,7 @@ use crate::gravity::Grip;
 use crate::bow::Bow;
 use crate::javelin::{LEAD, Quiver};
 use crate::sword::{self, Swing};
-use crate::player::{EYE, GRAVITY, HALF, MoveMode, Player, RADIUS};
+use crate::player::{EYE, gee, HALF, MoveMode, Player, RADIUS};
 use crate::{GameState, MainCamera, PlayerSettings};
 
 pub struct ModelPlugin;
@@ -5640,7 +5640,7 @@ fn animate_avatar(
     let forward = Vec3::new(-player.heading.sin(), 0.0, -player.heading.cos());
     let left = Vec3::new(forward.z, 0.0, -forward.x);
     let ahead = if flying { -0.03 * speed } else { -0.012 * speeding }.clamp(-0.4, 0.2);
-    let side = (0.8 * speed * player.turn / GRAVITY).clamp(-0.35, 0.35);
+    let side = (0.8 * speed * player.turn / gee()).clamp(-0.35, 0.35);
     let on_foot = Vec2::new(ahead - 0.3 * a.dash.max(a.sling), side) * (1.0 - 0.7 * a.air) * (1.0 - a.swim);
     // Swimming: lying along the way it goes, the faster the further over.
     let surface = player.pos.y > world.water - 0.7;
@@ -5656,7 +5656,7 @@ fn animate_avatar(
     let on_foot = on_foot + pull;
     let on_board = Vec2::new(
         (-0.015 * accel.dot(forward)).clamp(-0.3, 0.2),
-        (0.8 * accel.dot(left) / GRAVITY).clamp(-0.45, 0.45),
+        (0.8 * accel.dot(left) / gee()).clamp(-0.45, 0.45),
     );
     let lean = on_foot.lerp(on_board, a.surf);
     a.lean += (lean - a.lean) * ease(8.0);
@@ -5712,7 +5712,7 @@ fn animate_avatar(
         pose = pose.mix(&swim_pose(a.stroke, along), a.swim);
     }
     // Crouching on the board as the hover pushes up, and in the air.
-    let crouch = (0.35 + 0.35 * accel.y / GRAVITY + 0.5 * a.air).clamp(0.0, 1.0);
+    let crouch = (0.35 + 0.35 * accel.y / gee() + 0.5 * a.air).clamp(0.0, 1.0);
     a.crouch += (crouch - a.crouch) * ease(10.0);
     if a.surf > 1e-3 {
         pose = pose.mix(&ride_pose(a.time, a.crouch, a.air, 1.0 - a.aim), a.surf);

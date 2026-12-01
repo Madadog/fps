@@ -666,7 +666,7 @@ fn thrown_dir(world: &CollisionWorld, at: Vec3, pos: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::player::{self, GRAVITY, MoveInput, RADIUS};
+    use crate::player::{self, gee, MoveInput, RADIUS};
 
     const DT: f32 = 1.0 / 60.0;
 
@@ -728,7 +728,7 @@ mod tests {
             t += DT;
         }
         // As high as that speed carries against gravity: over the wall.
-        let height = push.y * push.y / (2.0 * GRAVITY);
+        let height = push.y * push.y / (2.0 * gee());
         assert!((top - height).abs() < 0.3 && top > 4.3, "rose {top} m, thrown at {} m/s", push.y);
         assert!(p.pos.x > 6.5 && p.landed > 0.0 && p.landed < 16.0, "came down at {} at {} m/s", p.pos, p.landed);
         // Jumping as it goes off, higher still.

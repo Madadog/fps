@@ -9,6 +9,7 @@
 //!   own) and the ways through warps; in a maze, the open ways between
 //!   cells; and each creature's route.
 
+use bevy::pbr::wireframe::{Wireframe, WireframeColor};
 use bevy::prelude::*;
 
 use crate::collision::{CollisionWorld, Form};
@@ -31,7 +32,37 @@ pub struct OverlayPlugin;
 
 impl Plugin for OverlayPlugin {
     fn build(&self, app: &mut App) {
-        app.init_gizmo_group::<OverlayGizmos>().add_systems(Startup, setup).add_systems(Update, draw.after(PhysicsSet));
+        app.init_gizmo_group::<OverlayGizmos>().add_systems(Startup, setup).add_systems(Update, (draw.after(PhysicsSet), wire));
+    }
+}
+
+/// One of the meshes the world itself is made of (its ground, its walls,
+/// its buildings, what's been built or reshaped in it): what's drawn as a
+/// wireframe too with [`crate::PlayerSettings::show_wireframe`] on.
+#[derive(Component)]
+pub struct LevelMesh;
+
+/// The colour the world's wireframe is drawn in.
+const WIRE: Color = Color::srgb(0.1, 1.0, 0.75);
+
+/// The world's meshes drawn as wireframes over themselves too
+/// ([`bevy::pbr::wireframe`]: every triangle's edges), while the setting's
+/// on: those there are, and those made meanwhile.
+#[allow(clippy::type_complexity)]
+fn wire(
+    mut commands: Commands,
+    settings: Res<crate::PlayerSettings>,
+    plain: Query<Entity, (With<LevelMesh>, Without<Wireframe>)>,
+    wired: Query<Entity, (With<LevelMesh>, With<Wireframe>)>,
+) {
+    if settings.show_wireframe {
+        for e in &plain {
+            commands.entity(e).try_insert((Wireframe, WireframeColor { color: WIRE }));
+        }
+    } else {
+        for e in &wired {
+            commands.entity(e).try_remove::<(Wireframe, WireframeColor)>();
+        }
     }
 }
 

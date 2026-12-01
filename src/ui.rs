@@ -1578,6 +1578,13 @@ fn player_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
             }
         });
         ui.end_row();
+        ui.label("Step height").on_hover_text("A cylinder is lifted onto edges it walks into up to this high; a capsule rides over what its round foot will");
+        let step = egui::Slider::new(&mut p.step_height, 0.0..=1.0).suffix(" m").text("a cylinder steps up onto this");
+        ui.add_enabled(p.body == BodyShape::Cylinder, step);
+        ui.end_row();
+        ui.label("Steepest slope").on_hover_text("Slopes up to this steep are ground: walked up and stood on. Steeper, they're slid down, and not climbed");
+        ui.add(egui::Slider::new(&mut p.max_slope, 5.0..=85.0).suffix("°").text("walked up"));
+        ui.end_row();
         ui.label("Fall damage");
         ui.add(egui::Slider::new(&mut p.fall_damage, 0.0..=20.0).text("per metre (0: none)"));
         ui.end_row();
@@ -2220,6 +2227,11 @@ fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReado
         });
         ui.end_row();
     };
+    egui::Grid::new("physics_gravity").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        let gravity = egui::Slider::new(&mut s.gravity, 0.0..=60.0).suffix(" m/s²");
+        tuned(ui, "Gravity", gravity, "how hard everything falls: you, creatures, vehicles, props and what's thrown (22 as it comes)");
+    });
+    ui.add_space(6.0);
     ui.label(egui::RichText::new("Sleeping (props)").strong());
     ui.horizontal(|ui| {
         switch(ui, &mut s.sleep);
@@ -2339,6 +2351,10 @@ fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut boo
     ui.horizontal(|ui| {
         ui.add(egui::Slider::new(&mut p.turn_ease, 0.0..=1.0).suffix(" s"));
         ui.label("Where down turns, the view eases round after it");
+    });
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(&mut p.warp_ease, 0.0..=1.0).suffix(" s"));
+        ui.label("Out of a warp turned, the view eases upright (0: at a steady rate)");
     });
     ui.label(
         egui::RichText::new(
@@ -2633,6 +2649,10 @@ fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool, vi
     ui.horizontal(|ui| {
         switch(ui, &mut p.show_hitboxes);
         ui.label("Show hitboxes: creatures, the player, vehicles, props and ragdolls (nearby)");
+    });
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.show_wireframe);
+        ui.label("Show the world's wireframe: every triangle of the level's own meshes, outlined");
     });
     ui.horizontal(|ui| {
         switch(ui, &mut p.show_nav);

@@ -30,7 +30,7 @@
 
 use bevy_math::{EulerRot, Quat, Vec2, Vec3, Vec3Swizzles};
 
-use crate::body::GRAVITY;
+use crate::body::gee;
 
 /// How near a surface something's taken to be at the least (m), mixing the
 /// pulls of several: right on one, the others still count for a little.
@@ -185,7 +185,7 @@ impl Mass {
 pub struct Pull {
     /// Which way up is (a unit vector).
     pub up: Vec3,
-    /// How hard it pulls, as a share of [`GRAVITY`]: all of it, but for
+    /// How hard it pulls, as a share of [`gee`]: all of it, but for
     /// between surfaces pulling different ways.
     pub strength: f32,
     /// How high over the nearest surface (m; in a level world, no telling:
@@ -200,7 +200,7 @@ impl Pull {
 
     /// How it speeds up what falls (m/s²).
     pub fn accel(&self) -> Vec3 {
-        self.up * (-GRAVITY * self.strength)
+        self.up * (-gee() * self.strength)
     }
 }
 
@@ -267,10 +267,10 @@ impl Field {
         -self.up(p)
     }
 
-    /// How what's at `p` is sped up by it (m/s²): [`GRAVITY`] downwards,
+    /// How what's at `p` is sped up by it (m/s²): [`gee`] downwards,
     /// less between surfaces pulling different ways.
     pub fn accel(&self, p: Vec3) -> Vec3 {
-        if self.masses.is_empty() { Vec3::NEG_Y * GRAVITY } else { self.at(p).accel() }
+        if self.masses.is_empty() { Vec3::NEG_Y * gee() } else { self.at(p).accel() }
     }
 
     /// How high `p` is over the nearest surface (m; in a level world, no
@@ -468,7 +468,7 @@ mod tests {
         let field = Field::default();
         assert!(field.level());
         for p in points(20, 500.0) {
-            assert_eq!((field.up(p), field.accel(p)), (Vec3::Y, Vec3::NEG_Y * GRAVITY));
+            assert_eq!((field.up(p), field.accel(p)), (Vec3::Y, Vec3::NEG_Y * gee()));
             assert_eq!(field.at(p), Pull::LEVEL);
         }
         // And a frame following it stays the world's own, exactly.
@@ -501,7 +501,7 @@ mod tests {
         assert!(near.up.distance(Vec3::X) < 1e-3 && near.strength > 0.5 && near.mass == Some(0), "{near:?}");
         assert!(middle.strength < 0.01, "{middle:?}");
         assert!(over.up.distance(Vec3::NEG_X) < 1e-3 && over.strength > 0.5 && over.mass == Some(1), "{over:?}");
-        assert!(field.accel(Vec3::new(0.0, 10.9, 0.0)).distance(Vec3::NEG_Y * GRAVITY) < 0.3);
+        assert!(field.accel(Vec3::new(0.0, 10.9, 0.0)).distance(Vec3::NEG_Y * gee()) < 0.3);
         // The same with every mass counted, however far off.
         for p in points(300, 40.0) {
             let (mut sum, mut total) = (Vec3::ZERO, 0.0);
