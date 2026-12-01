@@ -43,6 +43,9 @@
 //! The tools that act on the player: possessing a creature
 //! ([`crate::possess`]), the grappling hook and blink ([`crate::tools`]).
 //!
+//! The remover: right click a thing to take it out of the world
+//! ([`removed`]).
+//!
 //! The warp tool ([`crate::warps`]): right click where a pair's first end
 //! goes, then where its second does (flat on a wall; stood on the ground
 //! like a door, or laid on it; [`warp_end`]); as wide and as long as the
@@ -279,6 +282,8 @@ pub enum Spawnable {
     /// A pair of warps' ends ([`crate::warps`]), put down one right click at
     /// a time; right click on one picks its pair, to change it.
     Warp,
+    /// Right click a thing to take it out of the world ([`remove`]).
+    Remove,
 }
 
 impl Spawnable {
@@ -292,7 +297,7 @@ impl Spawnable {
         + Addition::ALL.len()
         + Fit::ALL.len()
         + Brush::ALL.len()
-        + 7;
+        + 8;
     /// In the order of the number keys (for the first nine).
     pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
@@ -383,6 +388,7 @@ impl Spawnable {
         Spawnable::Grapple,
         Spawnable::Blink,
         Spawnable::Warp,
+        Spawnable::Remove,
     ];
 
     /// Where it is in [`Spawnable::ALL`].
@@ -399,6 +405,7 @@ impl Spawnable {
             Spawnable::Prop(kind) => kind.name(),
             Spawnable::Joint(joint) => joint.name(),
             Spawnable::Unjoin => "Unjoin",
+            Spawnable::Remove => "Remover",
             Spawnable::Possess => "Possess",
             Spawnable::Grapple => "Grapple",
             Spawnable::Blink => "Blink",
@@ -435,6 +442,7 @@ impl Spawnable {
             Spawnable::Prop(PropKind::Wheel) => "a wheel on its edge: a hinge or motor joins it to something by its face",
             Spawnable::Joint(joint) => joint.about(),
             Spawnable::Unjoin => "right click a thing to take off every joint holding it",
+            Spawnable::Remove => "right click a thing to take it out of the world: a prop, a creature, a vehicle, a pickup, a pair of warps",
             Spawnable::Possess => "right click a creature to drive it from afar (P does too); P to come back",
             Spawnable::Grapple => "a grappling hook: hold right click to hook what the crosshair's on and be reeled in (or swing); let go to let go. From a vehicle's seat, it reels the vehicle in",
             Spawnable::Blink => "hold right click to see where you'd go, let go to be there in a flash",
@@ -451,7 +459,7 @@ impl Spawnable {
     /// A tool that does something to what's there (or takes more than one
     /// click to put something down), rather than put something down.
     pub fn tool(self) -> bool {
-        let old = matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink);
+        let old = matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink);
         old || matches!(self, Spawnable::Structure(Structure::Bridge) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) | Spawnable::Warp)
     }
 
@@ -484,7 +492,7 @@ impl Spawnable {
     fn spacing(self, shape: Shape) -> f32 {
         match self {
             Spawnable::Cube | Spawnable::Prop(_) => shape.size() + 0.3,
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => 1.0,
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => 1.0,
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => 1.0,
             Spawnable::Creature(Species::Centipede) => 2.4,
             Spawnable::Creature(Species::Brute) => 2.0,
@@ -598,7 +606,7 @@ impl SpawnPage {
             Spawnable::Addition(_) | Spawnable::Erase => SpawnPage::Building,
             Spawnable::Brush(_) | Spawnable::Cut => SpawnPage::Terrain,
             Spawnable::Fit(_) => SpawnPage::Rooms,
-            Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => SpawnPage::Tools,
+            Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp | Spawnable::Remove => SpawnPage::Tools,
         }
     }
 
@@ -1131,7 +1139,7 @@ pub fn place(
             let floor = if normal.dot(up) > 0.5 { point } else { point + normal * 0.45 - up * FLOAT };
             tries(floor, 0.3).find_map(|pos| current.is_open_space(pos + up * FLOAT, world).then_some((pos, frame.0)))
         }
-        Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => None,
+        Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => None,
         // (Built, put up and reshaped in ways of their own: [`erect`],
         // [`crate::edit`].)
         Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => None,
@@ -1271,7 +1279,7 @@ pub fn over_ground(world: &mut CollisionWorld, from: Vec3, mut frame: Frame, by:
     Some((at + up * reach - up * (2.0 * reach * hit.t), normal, frame))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn spawn(
     mut commands: Commands,
     time: Res<Time>,
@@ -1286,6 +1294,7 @@ fn spawn(
     vehicle_assets: Option<Res<VehicleAssets>>,
     spawned: Query<(Entity, &Spawned)>,
     (bodies, creatures): (Query<&props::Prop>, Query<(Entity, &Creature)>),
+    (warps, loot): (Query<&Warp>, Query<(Entity, &Transform), With<pickups::Pickup>>),
 ) {
     let mut counts = [0; Spawnable::COUNT];
     for (_, s) in &spawned {
@@ -1343,6 +1352,19 @@ fn spawn(
         };
         return;
     }
+    if kind == Spawnable::Remove {
+        let note = match removed(&mut world, &player, &props, &creatures, &warps, &loot) {
+            Some((name, gone)) => {
+                for e in gone {
+                    commands.entity(e).despawn();
+                }
+                format!("Removed the {name}")
+            }
+            None => "Nothing to remove there".to_string(),
+        };
+        settings.note = Some((note, 2.0));
+        return;
+    }
     if kind.tool() {
         settings.note = Some((use_tool(kind, &mut settings, &mut world, &player, &mut props, &bodies, &creatures), 3.0));
         return;
@@ -1377,7 +1399,7 @@ fn spawn(
                 let brain = standing(brain.with_weapon(settings.weapon).with_length(settings.length), Frame(rot));
                 enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
             }
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => return,
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => return,
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => return,
         };
         commands.entity(entity).insert(Spawned(kind));
@@ -1657,6 +1679,55 @@ fn outside(e: Entity, point: Vec3, normal: Vec3, creatures: &Query<(Entity, &Cre
     let flat = f.flat(point - c.brain.body.pos);
     let out = flat.normalize_or(f.flat(normal).normalize_or(f.0 * Vec3::X));
     point + out * (RADIUS - flat.length()).max(0.0)
+}
+
+/// A pickup's as big as this to the remover (m, round where it floats).
+const LOOT_ROUND: f32 = 0.45;
+
+/// What the remover takes out of the world, used on what the crosshair's
+/// on: what to call it, and all that goes. The first thing in the way of
+/// the crosshair: a warp's end (and its twin with it: a pair goes
+/// together), a pickup, a prop (a broken one's piece), a vehicle (whoever's
+/// in it is left standing where they sat) or a creature, alive or lying
+/// limp; seen through a warp, where it really is. Not the world itself, nor
+/// what's been put up as part of it (the building tools take that down),
+/// nor the dead.
+fn removed(
+    world: &mut CollisionWorld,
+    player: &Player,
+    props: &Props,
+    creatures: &Query<(Entity, &Creature)>,
+    warps: &Query<&Warp>,
+    loot: &Query<(Entity, &Transform), With<pickups::Pickup>>,
+) -> Option<(String, Vec<Entity>)> {
+    let pair = |e: Entity| warps.get(e).ok().map(|w| ("warp".to_string(), std::iter::once(e).chain(w.twin).collect::<Vec<_>>()));
+    let (eye, dir) = player.sight();
+    if let Some(found) = pointed_warp(world, (eye, dir), props).and_then(pair) {
+        return Some(found);
+    }
+    let met = pointed(world, player, props, creatures);
+    // (A pickup floats, and nothing stops at it: one the line of sight goes
+    // by before whatever else it meets, if that's seen straight.)
+    let reach = match met {
+        Some((_, point, _, map)) if map.is_same() => (point - eye).dot(dir),
+        Some(_) => 0.0,
+        None => REACH,
+    };
+    let along = |at: Vec3| (at - eye).dot(dir);
+    let by = loot.iter().filter(|(_, tf)| (0.0..reach).contains(&along(tf.translation)) && (eye + dir * along(tf.translation)).distance(tf.translation) < LOOT_ROUND);
+    if let Some((e, _)) = by.min_by(|a, b| along(a.1.translation).total_cmp(&along(b.1.translation))) {
+        return Some(("pickup".to_string(), vec![e]));
+    }
+    let e = met?.0?;
+    if let Some(found) = pair(e) {
+        return Some(found);
+    }
+    let name = match creatures.get(e) {
+        Ok((_, c)) => c.brain.species.name().to_lowercase(),
+        Err(_) if props.vehicle_body(e).is_some() => "vehicle".to_string(),
+        Err(_) => "prop".to_string(),
+    };
+    Some((name, vec![e]))
 }
 
 /// A joint tool or "Unjoin" used on what the crosshair's on (a prop, a
@@ -2111,7 +2182,7 @@ fn preview(
                     }
                 }
             }
-            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => {}
+            Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => {}
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => {}
         }
     }
@@ -2162,7 +2233,7 @@ mod tests {
         for kind in Spawnable::ALL {
             assert_eq!(SpawnPage::ALL.iter().filter(|p| p.items().contains(&kind)).count(), 1, "{kind:?}");
         }
-        assert_eq!(SpawnPage::Tools.items(), [Spawnable::Possess, Spawnable::Grapple, Spawnable::Blink, Spawnable::Warp]);
+        assert_eq!(SpawnPage::Tools.items(), [Spawnable::Possess, Spawnable::Grapple, Spawnable::Blink, Spawnable::Warp, Spawnable::Remove]);
         assert_eq!([SpawnPage::named("physics"), SpawnPage::named("WILD"), SpawnPage::named("x")], [Some(SpawnPage::Props), Some(SpawnPage::Wildlife), None]);
         let mut s = SpawnSettings { page: SpawnPage::Vehicles, ..default() };
         assert_eq!(s.shown(), SpawnPage::Vehicles.items());

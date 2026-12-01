@@ -880,11 +880,12 @@ impl Player {
     }
 
     /// Up again where the ragdoll lay, at `pos`, facing `yaw` (in
-    /// [`Player::frame`], which the caller has set upright for there).
-    pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
+    /// [`Player::frame`], which the caller has set upright for there) and
+    /// going at `vel`, as the ragdoll was (still falling, it falls on).
+    pub fn get_up(&mut self, pos: Vec3, yaw: f32, vel: Vec3) {
         (self.limp, self.knocked, self.rising) = (false, false, crate::ragdoll::RISE + 0.05);
         let feet_up = if self.mode == MoveMode::Walk { pos } else { pos + self.up() * EYE };
-        (self.pos, self.vel, self.grounded, self.ground_body, self.coast) = (feet_up, Vec3::ZERO, false, None, false);
+        (self.pos, self.vel, self.grounded, self.ground_body, self.coast) = (feet_up, vel, false, None, false);
         (self.heading, self.turn) = (yaw, 0.0);
         if !self.third_person {
             self.yaw = yaw;
@@ -3521,7 +3522,7 @@ mod tests {
         p.collapse();
         assert!(p.sling.is_none() && p.rope.is_none() && p.glider.is_none() && p.dash == 0.0 && !p.riding && p.hover.is_none());
         // Up where the ragdoll lay: not flung off anywhere.
-        p.get_up(Vec3::new(4.0, HALF + RADIUS, 0.0), 0.3);
+        p.get_up(Vec3::new(4.0, HALF + RADIUS, 0.0), 0.3, Vec3::ZERO);
         for _ in 0..30 {
             step(&mut p, &mut world, &settings, MoveInput::default(), DT);
         }

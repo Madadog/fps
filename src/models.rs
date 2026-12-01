@@ -68,7 +68,8 @@ use bevy::prelude::*;
 use crate::build::MeshBuf;
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
-use crate::effects::{self, Debris, Gibs};
+use crate::effects::Gibs;
+use crate::physics::Physics;
 use crate::enemies::{Act, Brain, COLORS, Creature, CreatureSprite, FUSE, Flinch, SEGMENT, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
@@ -117,7 +118,7 @@ impl Plugin for ModelPlugin {
             .add_systems(
                 Update,
                 (
-                    (rig_new_creatures, switch, hold_weapons, animate_creatures).chain(),
+                    (rig_new_creatures, switch, animate_creatures, hold_weapons).chain(),
                     (sway, animate_gun, animate_javelin, animate_arm, animate_avatar).chain(),
                 )
                     .chain()
@@ -2196,6 +2197,9 @@ struct Held {
     raise: f32,
     /// A bow's limbs, string and arrow, drawn back as it draws.
     bow: Option<[Entity; 3]>,
+    /// A sword or a hammer: how it sits in the fist as it's swung, when
+    /// the model was last posed ([`swing_arm`]).
+    swung: Option<Transform>,
 }
 
 /// For the sprites, what a walker holds beside them.
@@ -2388,7 +2392,7 @@ pub(crate) fn rig_new_creatures(
                 }
                 None => (None, None),
             };
-            Held { model, sprite: beside, raise: 0.0, bow }
+            Held { model, sprite: beside, raise: 0.0, bow, swung: None }
         });
         // Scattering when killed: outwards and up, tumbling, from a hash
         // of the entity so each one comes apart its own way.
@@ -2588,7 +2592,11 @@ fn hold_weapons(
         if let Some(model) = held.model
             && let Ok(mut tf) = transforms.get_mut(model)
         {
-            *tf = hand_grip(b.weapon, held.raise, shown);
+            let grip = hand_grip(b.weapon, held.raise, shown);
+            *tf = match held.swung.filter(|_| b.swings()) {
+                Some(swung) => swung.with_scale(grip.scale),
+                None => grip,
+            };
         }
         if let Some(parts) = held.bow {
             let nock = smoothstep(0.3, 0.5, b.since_attack);
@@ -2603,6 +2611,13 @@ fn hold_weapons(
                 Species::Walker => {
                     let forearm = walker_forearm(Vec3::ZERO, b.body.yaw, target, held.raise);
                     forearm.mul_transform(hand_grip(b.weapon, held.raise, shown))
+                }
+                // (A sword or a hammer floating beside it goes through the
+                // swing as a hand would take it.)
+                species if b.swings() => {
+                    let (h, turn) = (sword::held(&b.arm.swing), Quat::from_rotation_y(b.body.yaw) * Quat::from_rotation_x(b.arm.pitch));
+                    let hold = float_hold(species, b.body.yaw) + turn * (h.hand - sword::Held::REST.hand);
+                    float_grip(hold, b.weapon, hold + turn * h.blade, shown)
                 }
                 species => float_grip(float_hold(species, b.body.yaw), b.weapon, target, shown),
             };
@@ -2665,7 +2680,7 @@ pub(crate) fn animate_creatures(
     let posed = |part: Entity| looks.get(part).ok().map(|(global, ..)| *global);
     // A part flung off, from where it's drawn (`global`), as fast as `vel`
     // and tumbling.
-    let fling = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, global: GlobalTransform, material: Handle<StandardMaterial>, vel: Vec3, spin: Vec3| {
+    let fling = |commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, part: Entity, global: GlobalTransform, material: Handle<StandardMaterial>, vel: Vec3, spin: Vec3| {
         let Ok((_, mesh, bounds)) = looks.get(part) else { return };
         let (scale, rot, at) = global.to_scale_rotation_translation();
         // (A pair of eyes: each its own piece, the two going apart.)
@@ -2673,27 +2688,27 @@ pub(crate) fn animate_creatures(
             let whole = each.iter().map(|e| e.1).sum::<Vec3>() / each.len() as f32;
             for (k, (mesh, centre, half)) in each.iter().enumerate() {
                 let middle = at + rot * (*centre * scale);
-                let radius = (*half * scale.abs()).min_element().clamp(0.02, 0.35);
+                let size = (*half * scale.abs()).clamp(Vec3::splat(0.02), Vec3::splat(0.35));
                 let aside = (rot * (*centre - whole)).normalize_or_zero() * 1.2;
                 let life = 6.0 + 3.0 * ((spin.x.abs() + k as f32 * 3.7) / 9.0).fract();
-                let look = (Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()));
+                let looks = (Some((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()))), None::<()>);
                 let offset = Transform { translation: -*centre * scale, rotation: Quat::IDENTITY, scale };
-                effects::tear_off(commands, gibs, look, offset, (middle, rot), Debris::new(vel + aside, spin * (1.0 + 0.3 * k as f32), radius, life, false));
+                crate::ragdoll::fling(commands, physics, gibs, looks, offset, (middle, rot), size, (vel + aside, spin * (1.0 + 0.3 * k as f32)), life);
             }
             return;
         }
         let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |b| (Vec3::from(b.center), Vec3::from(b.half_extents)));
         let middle = at + rot * (centre * scale);
-        let radius = (half * scale.abs()).min_element().clamp(0.02, 0.35);
+        let size = (half * scale.abs()).clamp(Vec3::splat(0.02), Vec3::splat(0.35));
         let life = 6.0 + 3.0 * (spin.x.abs() / 9.0).fract();
-        let look = (mesh.clone(), MeshMaterial3d(material));
+        let looks = (Some((mesh.clone(), MeshMaterial3d(material))), None::<()>);
         let offset = Transform { translation: -centre * scale, rotation: Quat::IDENTITY, scale };
-        effects::tear_off(commands, gibs, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
+        crate::ragdoll::fling(commands, physics, gibs, looks, offset, (middle, rot), size, (vel, spin), life);
     };
     // A part broken into `shards` instead, each flung out from its middle
     // (as hard as `hard`) and up (`up`, as its creature stands), on as fast
     // as `vel`, tumbling.
-    let shatter = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, global: GlobalTransform, shards: &Shards, material: Handle<StandardMaterial>, (vel, up): (Vec3, Vec3), hard: f32| {
+    let shatter = |commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, part: Entity, global: GlobalTransform, shards: &Shards, material: Handle<StandardMaterial>, (vel, up): (Vec3, Vec3), hard: f32| {
         let (scale, rot, at) = global.to_scale_rotation_translation();
         let mut seed = part.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut rand = || {
@@ -2707,11 +2722,11 @@ pub(crate) fn animate_creatures(
             let out = (rot * (*centre - whole)).normalize_or(up);
             let vel = vel + (out * (2.2 + rand().abs() * 1.5) + up * (1.5 + rand().abs() * 1.5)) * hard;
             let spin = Vec3::new(rand(), rand(), rand()) * 12.0;
-            let radius = (*half * scale.abs()).min_element().clamp(0.02, 0.3);
+            let size = (*half * scale.abs()).clamp(Vec3::splat(0.02), Vec3::splat(0.3));
             let life = 5.0 + 3.0 * rand().abs();
-            let look = (Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()));
+            let looks = (Some((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()))), None::<()>);
             let offset = Transform { translation: -*centre * scale, rotation: Quat::IDENTITY, scale };
-            effects::tear_off(commands, gibs, look, offset, (middle, rot), Debris::new(vel, spin, radius, life, false));
+            crate::ragdoll::fling(commands, physics, gibs, looks, offset, (middle, rot), size, (vel, spin), life);
         }
     };
     // A creature torn apart: each part flung off from where it's drawn
@@ -2720,7 +2735,7 @@ pub(crate) fn animate_creatures(
     // own blast, harder), in its material as it is; for some, its largest
     // part in pieces (a statue's every part; as many as the pieces kept
     // allow, the rest whole).
-    let come_apart = |commands: &mut Commands, gibs: &mut Gibs, (rig, b): (&Rig, &Brain), at: &dyn Fn(Entity) -> Option<GlobalTransform>, centre: Vec3, material: &dyn Fn(Entity) -> Option<Handle<StandardMaterial>>| {
+    let come_apart = |commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, (rig, b): (&Rig, &Brain), at: &dyn Fn(Entity) -> Option<GlobalTransform>, centre: Vec3, material: &dyn Fn(Entity) -> Option<Handle<StandardMaterial>>| {
         let hard = if b.species == Species::Bomber { 2.0 } else { 1.0 };
         let colour = if b.species.tinted() { b.colour } else { 0 };
         let mut left = gibs.budget(shattering(b.species).iter().map(|(_, n)| n).sum());
@@ -2737,12 +2752,12 @@ pub(crate) fn animate_creatures(
             let breaks = shattering(b.species).iter().any(|(at, _)| *at == k);
             if let Some(shards) = assets.shards.get(&(b.species, colour, k)).filter(|s| breaks && s.len() <= left) {
                 left -= shards.len();
-                shatter(commands, gibs, part, global, shards, material, (b.body.vel * 0.5, f.up()), hard);
+                shatter(commands, physics, gibs, part, global, shards, material, (b.body.vel * 0.5, f.up()), hard);
                 continue;
             }
             let from = (global.translation() - centre).normalize_or_zero();
             let vel = b.body.vel * 0.5 + (f.out(out) * 1.4 + from * 1.5) * hard;
-            fling(commands, gibs, part, global, material, vel, spin);
+            fling(commands, physics, gibs, part, global, material, vel, spin);
         }
     };
     // A centipede that came apart loses the segments it lost: those killed
@@ -2766,7 +2781,7 @@ pub(crate) fn animate_creatures(
                     let kind = if segment.eyes.is_some() { centipede::HEAD } else { centipede::BODY };
                     let mut pieces = vec![(segment.legs[0], skin.clone()), (segment.legs[1], skin.clone())];
                     match assets.shards.get(&(Species::Centipede, c.brain.colour, kind)).zip(posed(segment.body)) {
-                        Some((shards, at)) => shatter(&mut commands, &mut gibs, segment.body, at, shards, skin.clone(), (f.up() * 0.5, f.up()), 1.0),
+                        Some((shards, at)) => shatter(&mut commands, &mut props.physics, &mut gibs, segment.body, at, shards, skin.clone(), (f.up() * 0.5, f.up()), 1.0),
                         None => pieces.push((segment.body, skin.clone())),
                     }
                     pieces.extend(segment.eyes.map(|e| (e, assets.glow.clone())));
@@ -2775,7 +2790,7 @@ pub(crate) fn animate_creatures(
                         let vel = f.out(Vec3::new(rand() * 2.5, 2.0 + rand().abs() * 2.5, rand() * 2.5));
                         let spin = Vec3::new(rand(), rand(), rand()) * 10.0;
                         if let Some(at) = posed(part) {
-                            fling(&mut commands, &mut gibs, part, at, material, vel, spin);
+                            fling(&mut commands, &mut props.physics, &mut gibs, part, at, material, vel, spin);
                         }
                     }
                 }
@@ -2886,7 +2901,7 @@ pub(crate) fn animate_creatures(
                 let centre = drawn.iter().map(|(_, g)| g.translation()).sum::<Vec3>() / drawn.len().max(1) as f32;
                 let at = |part: Entity| drawn.iter().find(|(p, _)| *p == part).map(|(_, g)| *g);
                 let material = |part: Entity| parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone()));
-                come_apart(&mut commands, &mut gibs, (&*rig, &*b), &at, centre, &material);
+                come_apart(&mut commands, &mut props.physics, &mut gibs, (&*rig, &*b), &at, centre, &material);
             }
             rig.torn |= !b.alive();
             continue;
@@ -2978,7 +2993,7 @@ pub(crate) fn animate_creatures(
                 ragdolls.torn(&mut commands, rig.root);
                 let centre = b.body.pos + b.body.up() * (b.species.size() * 0.4 + b.species.lift());
                 let material = |part: Entity| parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone()));
-                come_apart(&mut commands, &mut gibs, (&*rig, b), &posed, centre, &material);
+                come_apart(&mut commands, &mut props.physics, &mut gibs, (&*rig, b), &posed, centre, &material);
             }
             root.scale = Vec3::splat(1e-4);
         }
@@ -3143,6 +3158,10 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, root: &mut Transform, pose:
     let (lift, throw) = b.bombing_pose();
     let wind = ease_in_out(b.winding()).max(ease_in_out(lift) * (1.0 - throw));
     let swing = swing.max(ease_in_out(throw));
+    // (A sword or a hammer in hand is swung as the player swings one: its
+    // arm does that, and the rest of the body isn't thrown into a blow of
+    // the fists.)
+    let (wind, swing) = if b.swings() { (0.0, 0.0) } else { (wind, swing) };
     let t = rig.time;
     root.rotation = Quat::from_rotation_y(b.body.yaw);
     pose[PELVIS].translation.y += 0.035 * stride * co.abs() - 0.02 * stride;
@@ -3168,11 +3187,15 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, root: &mut Transform, pose:
         pose[FOREARMS[side]].rotation = turn(0.35 + 0.25 * stride + 0.3 * hunt + 0.5 * wind - 0.3 * swing, 0.0, 0.0);
     }
     let Ok(local) = <&mut [Transform; COUNT]>::try_from(pose) else { return };
-    // A sword or a hammer always in hand: up and ahead, drawn back over the
-    // shoulder winding up a blow, then down across.
-    if b.weapon.swung() && b.holding() {
-        let (blade, reach) = walker_blade(wind, b.since_attack);
-        wield(local, blade, reach, 1.0);
+    // A sword or a hammer always in hand, held and swung as the player's
+    // body does it: the hand where the swing has it, the blade as near as
+    // the wrist turns (aimed up or down as the blow is).
+    if b.swings() {
+        let (held, tip) = (sword::held(&b.arm.swing), Quat::from_rotation_x(b.arm.pitch));
+        let grip = swing_arm(local, b.weapon, tip * held.blade, tip * held.hand, 1.0);
+        if let Some(h) = &mut rig.held {
+            h.swung = Some(grip);
+        }
         return;
     }
     // The weapon up at the target: the gun kicking with each shot, the
@@ -3815,7 +3838,7 @@ struct GunModel {
     sway: f32,
     /// Lagging behind the view when turning.
     lag: Vec2,
-    last_look: Vec2,
+    last_look: Quat,
     /// The bow: how far it was drawn when last it was, how far up to the
     /// string the hand that drew it had come by then (0 to 1), and how long
     /// ago that was (s).
@@ -3827,8 +3850,16 @@ struct GunModel {
 impl GunModel {
     fn new(weapon: Weapon, [frame, moving, third]: [Entity; 3], loose: Option<Entity>) -> GunModel {
         let (turn, lag) = (Quat::IDENTITY, Vec2::ZERO);
-        GunModel { weapon, frame, moving, third, loose, was_reloading: false, pump: None, turn, bob: 0.0, sway: 0.0, lag, last_look: lag, drawn: 0.0, reached: 0.0, since_draw: 10.0 }
+        GunModel { weapon, frame, moving, third, loose, was_reloading: false, pump: None, turn, bob: 0.0, sway: 0.0, lag, last_look: Quat::IDENTITY, drawn: 0.0, reached: 0.0, since_draw: 10.0 }
     }
+}
+
+/// How far a view that looked `last` has turned to look `now`, as it saw
+/// it: to the left, and up (radians; a roll about its line of sight is
+/// neither).
+fn turned(last: Quat, now: Quat) -> Vec2 {
+    let sight = last.inverse() * now * Vec3::NEG_Z;
+    Vec2::new((-sight.x).atan2(-sight.z), sight.y.clamp(-1.0, 1.0).asin())
 }
 
 /// The shotgun's pump after a reload, as `gun` (`shown`, and `reloading`
@@ -3990,7 +4021,9 @@ fn animate_gun(
     let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     // (A shot this frame: the time since is still nothing.)
     let fired = t < 1e-6;
-    let look = Vec2::new(player.yaw, player.pitch);
+    // (Where the view looks in the world, not its yaw and pitch: those are
+    // worked out afresh, with a jump, when a warp turns the body.)
+    let look = player.frame.look(player.yaw, player.pitch);
     let mut muzzle = None;
     for (mut gun, mut tf, mut visibility) in &mut guns {
         let shown = first_person && weapon == gun.weapon;
@@ -4007,7 +4040,10 @@ fn animate_gun(
         gun.bob += dt * speed * 1.3;
         gun.sway += ((player.striding() as u8 as f32) - gun.sway) * (1.0 - (-8.0 * dt).exp());
         // Lag behind turns a little.
-        let turned = (look - gun.last_look).clamp(Vec2::splat(-0.2), Vec2::splat(0.2));
+        // (Through a warp the view was turned with the world, not by the
+        // hand: that's nothing to lag behind.)
+        let last = player.warped.map_or(gun.last_look, |m| m.rot(gun.last_look));
+        let turned = turned(last, look).clamp(Vec2::splat(-0.2), Vec2::splat(0.2));
         gun.last_look = look;
         gun.lag = (gun.lag + turned) * (-12.0 * dt).exp();
         // A sharp kick when it fires, easing back: harder for the bigger ones.
@@ -5305,15 +5341,6 @@ const BOW_STANCE: f32 = 0.5;
 const BOW_ACROSS: f32 = 0.55;
 const BODY_DRAW: f32 = 0.78;
 
-/// A sword (or a hammer) held by `w` in the right hand with its blade
-/// along `blade` (in the model's frame): the forearm across the blade, as
-/// near to `reach` as that lets it (the blade out of the thumb's side).
-fn wield(local: &mut [Transform; walker::COUNT], blade: Vec3, reach: Vec3, w: f32) {
-    let blade = blade.normalize_or(Vec3::NEG_Z);
-    let aim = (reach - blade * blade.dot(reach)).normalize_or(Vec3::NEG_Y);
-    aim_limb(local, 1, aim, Some(blade), w);
-}
-
 /// How far from the line of the forearm (on past the hand) the wrist lets
 /// a blade in the fist point, at most (rad).
 const WRIST_BEND: f32 = 2.0;
@@ -5345,28 +5372,6 @@ fn swing_arm(local: &mut [Transform; walker::COUNT], weapon: Weapon, blade: Vec3
     let rest = weapon_grip(weapon, 0.0);
     let rotation = rest.rotation.slerp(turned, w);
     Transform { translation: HAND - rotation * (SWUNG_GRIP * HAND_GUN), rotation, scale: rest.scale }
-}
-
-/// Where a walker's sword (or hammer) points (in its own frame) as it
-/// fights: up and ahead; drawn back over its shoulder as it winds up
-/// (`wind`, 0 to 1); `since` seconds after the blow fell, down across and
-/// back up. And which way its forearm wants to go meanwhile.
-fn walker_blade(wind: f32, since: f32) -> (Vec3, Vec3) {
-    let rest = Vec3::new(0.05, 0.62, -0.78).normalize();
-    let back = Vec3::new(0.3, 0.6, 0.75).normalize();
-    let down = Vec3::new(-0.35, -0.45, -0.82).normalize();
-    let low = Vec3::new(0.1, -0.8, -0.6).normalize();
-    let high = Vec3::new(0.1, 0.55, -0.8).normalize();
-    let blade = if wind > 0.0 {
-        rest.slerp(back, ease_in_out(wind))
-    } else if since < 0.18 {
-        back.slerp(down, ease_in_out(since / 0.18))
-    } else if since < 0.6 {
-        down.slerp(rest, ease_in_out((since - 0.18) / 0.42))
-    } else {
-        rest
-    };
-    (blade, low.slerp(high, ease_in_out(wind)))
 }
 
 /// Where the muzzle of the `weapon` the body holds up at `target` is (third
@@ -5922,6 +5927,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_is_held_lags_behind_the_views_own_turns_not_a_warps() {
+        let look = |yaw: f32, pitch: f32| Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+        let t = turned(look(0.3, 0.1), look(0.35, 0.08));
+        assert!((t - Vec2::new(0.05, -0.02)).length() < 2e-3, "{t}");
+        // (Across the wrap of the yaw there's no jump.)
+        let t = turned(look(3.13, 0.0), look(-3.13, 0.0));
+        assert!((t.x - (std::f32::consts::TAU - 6.26)).abs() < 1e-3 && t.y.abs() < 1e-3, "{t}");
+        // Through a warp that turns things a quarter round, the view taken
+        // through with it hasn't turned at all; nor has one that only rolled.
+        let m = crate::procedural::warp::Map { turn: Quat::from_rotation_y(1.57), shift: Vec3::ZERO };
+        let (was, now) = (look(0.3, 0.1), look(0.3 + 1.57, 0.1));
+        assert!(turned(was, now).x > 1.5 && turned(m.rot(was), now).length() < 1e-3);
+        assert!(turned(was, was * Quat::from_rotation_z(0.4)).length() < 1e-3);
+    }
+
+    #[test]
     fn a_pair_of_eyes_comes_apart_as_two_one_each_side() {
         let pairs = [
             ("walker", walker_meshes(grey()).swap_remove(walker::EYES)),
@@ -6156,7 +6177,7 @@ mod tests {
         p.limp = true;
         put(&mut p, &mut weapon);
         assert_eq!(weapon, Weapon::Empty);
-        p.get_up(Vec3::ZERO, 0.0);
+        p.get_up(Vec3::ZERO, 0.0, Vec3::ZERO);
         put(&mut p, &mut weapon);
         assert!(weapon == Weapon::Empty && p.behind());
         p.rising = 0.0;

@@ -985,6 +985,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 );
             }
             Spawnable::Unjoin => note = Some("Right click a thing to take off every joint holding it."),
+            Spawnable::Remove => note = Some("Right click a thing to take it out of the world: a prop, a creature, a vehicle, a pickup, a warp (its pair goes with it)."),
             Spawnable::Structure(structure) => {
                 use crate::spawn::Structure;
                 made_of(ui, s);
@@ -1985,6 +1986,11 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings) {
                         .on_hover_text("Each unit killed is back at its base a while after. A skirmish is then lost by the team that has had as many killed as it has units");
                     ui.add_enabled(m.respawn, egui::Slider::new(&mut m.respawn_after, 0.0..=60.0).custom_formatter(|v, _| format!("{v:.0} s")).text("after being killed"));
                 });
+            });
+            row(ui, "Vehicles come back", |ui| {
+                let after = egui::Slider::new(&mut m.vehicles_after, 0.0..=600.0).step_by(5.0).custom_formatter(|v, _| if v <= 0.0 { "never".to_string() } else { format!("{v:.0} s") });
+                ui.add(after.text("after being wrecked"))
+                    .on_hover_text("Each vehicle parked by a base is parked there afresh so long after it's wrecked, once there's room. 0: they don't come back");
             });
             row(ui, "Weapons", |ui| {
                 ui.vertical(|ui| {

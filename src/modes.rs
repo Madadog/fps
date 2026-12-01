@@ -46,7 +46,8 @@
 //! skirmish), some stand in the other team's way to the hill. Walkers
 //! drive there if there's a vehicle by them and it's far
 //! ([`crate::enemies`]), and every base has some parked by it, if the
-//! world has any ([`crate::vehicles`]).
+//! world has any ([`crate::vehicles`]); one wrecked is parked there again
+//! a while after ([`ModeSettings::vehicles_after`]).
 //!
 //! The rules are plain code on what's alive and where ([`Match::referee`],
 //! [`Match::orders`]), so tests can play them without the ECS; the systems
@@ -182,6 +183,9 @@ pub struct ModeSettings {
     /// Units killed come back: each at its base again so long after (s).
     pub respawn: bool,
     pub respawn_after: f32,
+    /// The vehicles parked by the bases come back: one wrecked (or gone)
+    /// is parked there afresh so long after (s; 0: never).
+    pub vehicles_after: f32,
     /// Which weapons the armed among them may carry (as
     /// [`enemies::ARMS`]; none: no one's armed).
     pub weapons: [bool; enemies::ARMS.len()],
@@ -205,6 +209,7 @@ impl Default for ModeSettings {
             reverse: false,
             respawn: false,
             respawn_after: 5.0,
+            vehicles_after: 120.0,
             weapons: [true; enemies::ARMS.len()],
         }
     }

@@ -35,7 +35,10 @@
 //! javelins, a bow, energy balls, rockets or grenades), and keep their
 //! distance to use it; otherwise all hit in melee (centipedes bite), with a
 //! sword or a hammer if they carry one (harder and further; a hammer's blow
-//! throws who it hits). A blow is wound up
+//! throws who it hits), which they swing as the player swings one
+//! ([`slash`]: the same arcs, through everyone in the blade's way, stopped
+//! by walls). Ghosts that fight hand to hand come in for each blow and
+//! back off again after it. A blow is wound up
 //! first, for all to see and hear ([`Brain::melee`]): started as what it's
 //! after comes into reach, or is about to (so running at or past one is no
 //! way through), it falls on whoever's in reach in front of it when it
@@ -548,6 +551,9 @@ pub const BALLS: u32 = 5;
 /// nearer, they back off; further (or out of sight), they close in;
 /// between, they circle it, turning the other way every so often (s).
 const KITE: (f32, f32) = (7.0, 13.0);
+/// One that fights hand to hand stays in for this long after a blow (s),
+/// following it through, before it backs off again.
+const FOLLOW_THROUGH: f32 = 0.3;
 const TURN_ABOUT: (f32, f32) = (2.5, 5.0);
 /// Armed, they come no nearer than this to what they're after (m), and
 /// take this long to bring a weapon to bear on getting a clear view (s).
@@ -1204,6 +1210,10 @@ pub enum Attack {
     Melee { who: Who, damage: f32, push: Vec3 },
     /// Runs or lands on `who` for `damage`, throwing them at `throw`.
     Ram { who: Who, damage: f32, throw: Vec3 },
+    /// A sword's (or a hammer's) blade through `who` (which segment, of a
+    /// centipede) for `damage`: thrown at `throw`, knocked along `push`,
+    /// the blade come from `line.0` pointing along `line.1`.
+    Cut { who: Who, part: usize, damage: f32, throw: Vec3, push: Vec3, line: (Vec3, Vec3) },
     /// Shoots from `from` (the muzzle) along `dir` with `weapon` (a gun).
     Shot { from: Vec3, dir: Vec3, damage: f32, weapon: Weapon },
     /// Sends a rocket, a grenade or a glob off from `from` at `vel`.
@@ -1613,6 +1623,8 @@ pub struct Brain {
     pub since_attack: f32,
     /// A blow being wound up: how long until it falls (s).
     pub blow: Option<f32>,
+    /// Its sword (or hammer) arm, swung as the player's is ([`slash`]).
+    pub arm: crate::sword::Arm,
     /// A centipede's body, the head first, and where the head has been
     /// (latest first) for the rest to follow: each point of that, which way
     /// up was there, and whether the head went through a warp between it
@@ -1787,6 +1799,7 @@ impl Brain {
             aim: None,
             since_attack: 10.0,
             blow: None,
+            arm: default(),
             segments: Vec::new(),
             trail: VecDeque::new(),
             up: Vec3::Y,
@@ -1880,11 +1893,12 @@ impl Brain {
     }
 
     /// Back on its feet at `pos` facing `yaw` (in its body's frame, which
-    /// the caller has stood upright for there), after lying limp: its way
+    /// the caller has stood upright for there) and going at `vel` (as it
+    /// was limp: still falling, it falls on), after lying limp: its way
     /// planned afresh, any blow it was winding up forgotten.
-    pub fn get_up(&mut self, pos: Vec3, yaw: f32) {
+    pub fn get_up(&mut self, pos: Vec3, yaw: f32, vel: Vec3) {
         (self.limp, self.knocked, self.blow, self.landed, self.bombing) = (false, false, None, None, None);
-        (self.body.pos, self.body.vel, self.body.yaw) = (pos, Vec3::ZERO, yaw);
+        (self.body.pos, self.body.vel, self.body.yaw) = (pos, vel, yaw);
         (self.up, self.falling) = (self.body.up(), true);
         self.route.clear();
         (self.replan, self.leaping) = (0.0, None);
@@ -1932,8 +1946,8 @@ impl Brain {
     /// `points` (head first): its trail laid back along them, so it follows
     /// on from where they lie; fallen, as after being carried, until it
     /// finds its feet. (Up as its body's frame has it: the way up where it
-    /// last crawled.)
-    pub fn get_up_chain(&mut self, points: &[Vec3]) {
+    /// last crawled.) Going at `vel`, as it was limp.
+    pub fn get_up_chain(&mut self, points: &[Vec3], vel: Vec3) {
         self.lie(points);
         self.trail.clear();
         let (f, up) = (self.body.frame, self.body.up());
@@ -1951,7 +1965,7 @@ impl Brain {
             (self.ahead, self.body.yaw) = (ahead, yaw_in(f, ahead));
         }
         (self.limp, self.knocked, self.blow, self.landed, self.bombing) = (false, false, None, None, None);
-        (self.up, self.falling, self.body.vel) = (up, true, Vec3::ZERO);
+        (self.up, self.falling, self.body.vel) = (up, true, vel);
         self.route.clear();
         (self.replan, self.leaping) = (0.0, None);
     }
@@ -1981,6 +1995,12 @@ impl Brain {
     /// swung up close as fists are).
     pub fn shoots(&self) -> bool {
         !matches!(self.weapon, Weapon::Empty | Weapon::Sword | Weapon::Hammer | Weapon::Gravity | Weapon::Chain)
+    }
+
+    /// A sword or a hammer in hand: its blows are swings of that, as the
+    /// player's are ([`slash`]).
+    pub fn swings(&self) -> bool {
+        self.weapon.swung() && self.holding()
     }
 
     /// How far its bow's drawn (0 to 1): as it brings it to bear, the
@@ -3231,6 +3251,9 @@ impl Brain {
             _ => {
                 self.blow = Some(self.blow_of().0);
                 out.sound = Some(Sound::WindUp);
+                if self.swings() {
+                    self.arm.raise();
+                }
             }
         }
     }
@@ -3454,8 +3477,13 @@ impl Brain {
             Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain => 0.0,
         };
         let shooting = hunting && self.sees && to.length() < range;
-        // Ghosts keep their distance from what they're after while they see it.
-        let kiting = self.species == Species::Ghost && hunting && self.sees && to.length() < KITE.1;
+        // Ghosts keep their distance from what they're after while they see
+        // it. (But one that fights hand to hand, with a sword, a hammer or
+        // nothing, has to come within reach to: once it has a blow ready it
+        // goes in for it, and keeps its distance again only when that's
+        // fallen (and followed through), until the next is ready.)
+        let going_in = !self.shoots() && (self.cooldown <= 0.0 || self.blow.is_some() || self.since_attack < FOLLOW_THROUGH);
+        let kiting = self.species == Species::Ghost && hunting && self.sees && to.length() < KITE.1 && !going_in;
         // (A walker after someone far off: to a vehicle near it first.)
         let car = self.go_for_vehicle(s, cfg, quarry, dt);
         let target = match quarry {
@@ -4199,6 +4227,9 @@ impl Brain {
         if (near(now) || near(then)) && clear_to(s.world, pos, q.pos, self.via(s.world), false) {
             self.blow = Some(wind);
             out.sound = Some(Sound::WindUp);
+            if self.swings() {
+                self.arm.raise();
+            }
         }
     }
 
@@ -4214,6 +4245,12 @@ impl Brain {
         self.since_attack = 0.0;
         self.body.vel += ahead * self.species.lunge();
         out.swung = true;
+        // (A sword or a hammer: swung, as the player swings one, and it
+        // cuts whoever its blade goes through: [`slash`].)
+        if self.swings() {
+            self.arm.cut(anyone);
+            return;
+        }
         let reach = reach + LUNGE_REACH;
         let flat = |t: &Target| f.flat(t.pos - pos);
         // (What it's after where it seems to be, if that's through a warp:
@@ -5466,7 +5503,7 @@ impl Plugin for CreaturePlugin {
             .add_systems(Update, link_warps.after(crate::warps::WarpSet))
             .add_systems(
                 Update,
-                (populate.run_if(resource_exists_and_changed::<CurrentWorld>), think, attack, animate)
+                (populate.run_if(resource_exists_and_changed::<CurrentWorld>), think, slash, attack, animate)
                     .chain()
                     .after(PlayerSet)
                     .in_set(CreatureSet),
@@ -6338,6 +6375,12 @@ fn attack(
                 hits.push(((who, 0), damage, by, shove * 3.0, from.map(|f| (f, shove))));
             }
             Attack::Ram { who, damage, throw } => hits.push(((who, 0), damage, by, throw, None)),
+            Attack::Cut { who, part, damage, throw, push: shove, line } => {
+                if who == Who::Player {
+                    push += shove;
+                }
+                hits.push(((who, part), damage, by, throw, Some(line)));
+            }
             Attack::Shot { from, dir, damage, weapon } => {
                 let (from, dir) = match middle.map(|m| world.warps.legs(m, from)) {
                     Some(legs) if legs.len() > 1 => (legs.last().to, legs.last().map.dir(dir)),
@@ -6473,6 +6516,101 @@ fn attack(
     }
     if push != Vec3::ZERO {
         player.vel += push.normalize() * 5.0;
+    }
+}
+
+/// How hard a sword in a creature's hand throws whoever it cuts (m/s).
+const SWORD_THROW: f32 = 3.0;
+
+/// Creatures' swords and hammers, swung as the player swings them
+/// ([`crate::sword::Arm`]): raised while the blow's wound up (the swing
+/// picked then: across, from whichever side has room; from overhead; a
+/// stab), aimed at what it's after; when the blow falls the blade sweeps
+/// its arc out from the eye, as wide as the player's does, through whoever
+/// it harms (each once: through the head, harder), crates knocked aside
+/// and a wall stopping it. A blow let go of (knocked down, into a vehicle,
+/// its quarry lost) springs back to rest.
+#[allow(clippy::too_many_arguments)]
+fn slash(
+    time: Res<Time>,
+    game: Res<GameState>,
+    (settings, player_settings): (Res<EnemySettings>, Res<PlayerSettings>),
+    mut world: ResMut<CollisionWorld>,
+    mut cubes: ResMut<Props>,
+    (mut effects, mut sfx): (ResMut<Effects>, ResMut<Sfx>),
+    player: Res<Player>,
+    mut attacks: ResMut<Attacks>,
+    mut creatures: Query<(Entity, &mut Creature)>,
+) {
+    use crate::sword::{Stage, Wielder};
+    if !game.simulating() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.1);
+    let busy = |c: &Creature| c.brain.arm.stage != Stage::Rest || c.brain.arm.swing.out();
+    let swinging: Vec<Entity> = creatures.iter().filter(|(_, c)| busy(c)).map(|(e, _)| e).collect();
+    if swinging.is_empty() {
+        return;
+    }
+    let mut boxes: Option<Vec<Hitbox>> = None;
+    let arc = player_settings.sword_arc.to_radians();
+    for e in swinging {
+        let Ok((_, mut c)) = creatures.get_mut(e) else { continue };
+        let b = &mut c.brain;
+        // (Its mind gave the blow up, or it can't go on with it.)
+        let given_up = b.arm.stage == Stage::Raise && b.blow.is_none();
+        if given_up || !b.alive() || b.limp || !b.swings() {
+            b.arm.drop();
+        }
+        // Aimed at what it's after, as far up or down as an arm goes.
+        let (eye, f) = (b.eye(), b.body.frame);
+        if b.arm.stage != Stage::Rest {
+            let to = b.focus.map_or(Vec3::ZERO, |at| at - eye);
+            let level = f.flat(to).length();
+            b.arm.pitch = if level > 0.2 { f.rise(to).atan2(level).clamp(-1.1, 1.1) } else { 0.0 };
+        }
+        let look = f.look(b.body.yaw, b.arm.pitch);
+        let (wind, reach, damage, _) = b.blow_of();
+        let (reach, weapon) = (reach + LUNGE_REACH, b.weapon);
+        let (begun, cutting) = b.arm.go(&mut world, &cubes, (eye, look), weapon, wind, arc, reach, dt);
+        let hammer = weapon == Weapon::Hammer;
+        if begun {
+            sfx.cue(Sound::SwordSwing, Some(eye), 0.9, if hammer { 0.62 } else { 1.0 });
+        }
+        if !cutting {
+            continue;
+        }
+        let (side, anyone, strength) = (b.side, b.arm.anyone, b.strength(&settings));
+        let mut swing = std::mem::take(&mut b.arm.swing);
+        let boxes = boxes.get_or_insert_with(|| {
+            let mut boxes = vec![Hitbox::player(&player)];
+            for (e, c) in &creatures {
+                if c.brain.alive() {
+                    c.brain.hitboxes(Who::Creature(e), &mut boxes);
+                }
+            }
+            boxes
+        });
+        let from = side.firing(player_settings.friendly_fire);
+        let harmed: Vec<Hitbox> = boxes.iter().filter(|h| h.who != Who::Creature(e) && (anyone || from.harms(h.side))).copied().collect();
+        let by = Wielder { eye, look, frame: f, reach, force: 1.0, hammer, damage };
+        for cut in crate::sword::sweep(&mut swing, &by, &mut world, &mut cubes, &mut effects, &mut sfx, &harmed) {
+            let h = cut.hit;
+            let times = match h.who {
+                Who::Creature(other) => creatures.get(other).map_or(1.0, |(_, c)| c.brain.head_hit(h.part, cut.from, cut.dir, player_settings.headshot)),
+                Who::Player => 1.0,
+            };
+            let (throw, push) = match hammer {
+                true => ((cut.throw + f.up() * 0.45).normalize_or(cut.throw) * HAMMER_THROW, Vec3::ZERO),
+                false => (cut.throw * SWORD_THROW, cut.throw),
+            };
+            attacks.0.push((e, side, Attack::Cut { who: h.who, part: h.part, damage: damage * strength * times, throw, push, line: (cut.from, cut.dir) }));
+            sfx.at(if hammer { Sound::HammerHit } else { Sound::SwordHit }, cut.at);
+            effects.impact(cut.at, -cut.dir, cut.sweep, crate::effects::Struck::Creature(h.side), false);
+        }
+        if let Ok((_, mut c)) = creatures.get_mut(e) {
+            c.brain.arm.swing = swing;
+        }
     }
 }
 
@@ -8165,6 +8303,30 @@ mod tests {
         assert_eq!((ghost.weapon, ghost.reserve.balls), (Weapon::Energy, BALLS));
         assert_eq!(ghost.with_weapon(Weapon::Gun).weapon, Weapon::Gun);
         assert_eq!(Brain::new(Species::Walker, player.pos, 1.0, &mut rng).weapon, Weapon::Empty);
+        // One with a sword (or a hammer, or nothing) has to come within
+        // reach to use it: it goes in, strikes, and keeps its distance only
+        // until its next blow's ready.
+        for weapon in [Weapon::Sword, Weapon::Hammer] {
+            let mut ghost = Brain::new(Species::Ghost, player.pos + Vec3::X * 10.0, 1.0, &mut rng).with_weapon(weapon);
+            ghost.body.yaw = FRAC_PI_2;
+            ghost.alert(Who::Player);
+            let (mut blows, mut nearest, mut furthest_since) = (0, f32::INFINITY, 0.0f32);
+            for _ in 0..(12.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                let out = ghost.think(&mut senses, &cfg, &mut rng, DT);
+                let d = ghost.body.pos.distance(player.pos);
+                if out.swung {
+                    blows += 1;
+                    assert!(d < ghost.blow_of().1 + LUNGE_REACH + 1.0, "{weapon:?}: swung from {d} m off");
+                }
+                nearest = nearest.min(d);
+                if blows > 0 {
+                    furthest_since = furthest_since.max(d);
+                }
+            }
+            assert!(blows >= 3, "{weapon:?}: only {blows} blows in 12 s, nearest {nearest} m");
+            assert!(furthest_since > 3.0, "{weapon:?}: stayed within {furthest_since} m after a blow");
+        }
         // Too close to start with: it backs off, then circles, throwing.
         let mut ghost = Brain::new(Species::Ghost, player.pos + Vec3::X * 3.0, 1.0, &mut rng);
         ghost.body.yaw = FRAC_PI_2;
@@ -9482,6 +9644,104 @@ mod tests {
     }
 
     #[test]
+    fn creatures_swing_swords_and_hammers_as_the_player_does() {
+        use crate::sword::{Kind, Stage};
+        let ground = HALF + RADIUS;
+        for weapon in [Weapon::Sword, Weapon::Hammer] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins).insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f32(DT)));
+            let (current, _) = maze_world(false, 2);
+            let mut me = Player::default();
+            me.pos = Vec3::new(0.0, ground, 0.0);
+            let assets = CreatureAssets {
+                quad: vec![Handle::default(); Species::COUNT],
+                looks: vec![vec![vec![Handle::default(); 8]; Species::COUNT]; COLORS.len()],
+                segment: vec![std::array::from_fn(|_| Handle::default()); COLORS.len()],
+                buzz: [Handle::default(), Handle::default()],
+                pieces: Vec::new(),
+                drawn: Vec::new(),
+                segment_drawn: Vec::new(),
+            };
+            app.insert_resource(GameState { menu_open: false, ..default() })
+                .insert_resource(EnemySettings::default())
+                .insert_resource(current)
+                .insert_resource(CellTracker::default())
+                .insert_resource(floor())
+                .insert_resource(me)
+                .insert_resource(CreatureRng(Rng::new(3)))
+                .insert_resource(assets)
+                .insert_resource(Attacks::default())
+                .insert_resource(Sfx::default())
+                .insert_resource(PlayerSettings::default())
+                .insert_resource(crate::possess::Possession::default())
+                .insert_resource(Props::default())
+                .insert_resource(crate::combat::Combat::default())
+                .insert_resource(Effects::default())
+                .insert_resource(Blasts::default())
+                .insert_resource(Gibs::default())
+                .add_systems(Update, (think, slash, attack).chain());
+            // An enemy walker with it, the player in front of it and an ally
+            // (who just stands there) beside the player, both in its reach.
+            let mut rng = Rng::new(9);
+            let mut put = |app: &mut App, brain: Brain| {
+                app.world_mut().resource_scope(|world, assets: Mut<CreatureAssets>| {
+                    let mut commands = world.commands();
+                    spawn(&mut commands, &assets, brain, &mut rng)
+                })
+            };
+            let mut enemy = Brain::new(Species::Walker, Vec3::new(0.0, ground, 1.7), 1.0, &mut Rng::new(1)).with_weapon(weapon);
+            enemy.alert(Who::Player);
+            let enemy = put(&mut app, enemy);
+            let friend = put(&mut app, Brain::new(Species::Walker, Vec3::new(0.9, ground, 0.3), 1.0, &mut Rng::new(2)).with_side(Side::Ally));
+            let (mut raised, mut cut, mut kinds) = (0, 0, Vec::new());
+            let (mut hurt, mut friend_hurt) = (None, None);
+            let health = |app: &App, e: Entity| app.world().get::<Creature>(e).map_or(0.0, |c| c.brain.health);
+            let (whole, friend_whole) = (app.world().resource::<crate::combat::Combat>().health, health(&app, friend));
+            for frame in 0..(4.0 / DT) as usize {
+                // (Neither moves: the blows are all that's looked at.)
+                let w = app.world_mut();
+                w.resource_mut::<Player>().pos = Vec3::new(0.0, ground, 0.0);
+                w.resource_mut::<Player>().vel = Vec3::ZERO;
+                if let Some(mut c) = w.get_mut::<Creature>(friend) {
+                    (c.brain.body.pos, c.brain.body.vel) = (Vec3::new(0.9, ground, 0.3), Vec3::ZERO);
+                }
+                app.update();
+                let c = app.world().get::<Creature>(enemy).expect("the walker");
+                let arm = &c.brain.arm;
+                match arm.stage {
+                    Stage::Raise => raised += 1,
+                    Stage::Cut => cut += 1,
+                    Stage::Rest => {}
+                }
+                if arm.stage != Stage::Rest && !kinds.contains(&arm.swing.kind) {
+                    kinds.push(arm.swing.kind);
+                }
+                if hurt.is_none() && app.world().resource::<crate::combat::Combat>().health < whole {
+                    hurt = Some(frame);
+                }
+                if friend_hurt.is_none() && health(&app, friend) < friend_whole {
+                    friend_hurt = Some(frame);
+                }
+                if hurt.is_some() && friend_hurt.is_some() {
+                    break;
+                }
+            }
+            // Raised as long as its blow takes to wind up, then cutting, in
+            // the open from one side to the other; and the one swing went
+            // through both of them.
+            let wind = if weapon == Weapon::Sword { SWORD.2 } else { HAMMER.2 };
+            assert!(raised as f32 * DT > 0.8 * wind && cut >= 2, "{weapon:?}: raised {raised} frames, cutting {cut}");
+            assert_eq!(kinds, [Kind::Across], "{weapon:?}");
+            let (Some(a), Some(b)) = (hurt, friend_hurt) else { panic!("{weapon:?}: the player hurt at {hurt:?}, the ally at {friend_hurt:?}") };
+            assert!((a as f32 - b as f32).abs() * DT < 0.2, "{weapon:?}: hurt {} s apart", (a as f32 - b as f32).abs() * DT);
+            // One blow's worth each, and no more.
+            let lost = whole - app.world().resource::<crate::combat::Combat>().health;
+            let blow = if weapon == Weapon::Sword { SWORD.0 } else { HAMMER.0 };
+            assert!((lost - blow).abs() < 0.5, "{weapon:?}: the player lost {lost}");
+        }
+    }
+
+    #[test]
     fn new_worlds_have_enemies_and_wildlife_as_switched() {
         use bevy::ecs::system::RunSystemOnce;
         // By default the wildlife and no enemies; switched, either or both.
@@ -9917,8 +10177,11 @@ mod tests {
                 app.update();
                 app.update();
                 assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().count(), 0, "{species:?} limp {limp}: a ragdoll left");
-                let mut q = app.world_mut().query::<(&crate::effects::Debris, &Transform)>();
-                let pieces: Vec<(f32, f32)> = q.iter(app.world()).map(|(d, t)| (d.vel.length(), t.translation.distance(at))).collect();
+                // (Loose in the simulation, each a body of its own.)
+                let mut q = app.world_mut().query::<(&crate::ragdoll::Gib, &Transform)>();
+                let physics = &app.world().resource::<Props>().physics;
+                let speed = |g: &crate::ragdoll::Gib| physics.world.bodies.get(g.body).map_or(0.0, |b| b.linvel().length());
+                let pieces: Vec<(f32, f32)> = q.iter(app.world()).map(|(g, t)| (speed(g), t.translation.distance(at))).collect();
                 assert!(pieces.iter().all(|p| p.1 < 1.5), "{species:?} limp {limp}: pieces far from {at}: {pieces:?}");
                 (pieces.len(), pieces.iter().map(|p| p.0).sum::<f32>() / pieces.len().max(1) as f32)
             });
@@ -9931,9 +10194,9 @@ mod tests {
     #[test]
     fn ragdolls_come_apart_as_the_death_rule_says() {
         let ground = HALF + RADIUS;
-        let debris = |app: &mut App| app.world_mut().query::<&crate::effects::Debris>().iter(app.world()).count();
+        let debris = |app: &mut App| app.world_mut().query::<&crate::ragdoll::Gib>().iter(app.world()).count();
         // Limp, then killed by a tearing blow: in pieces from where it lies,
-        // no ragdoll left, no bodies.
+        // no ragdoll left, no bodies but the pieces' own.
         let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
         let e = still_walker(&mut app);
         let bodies_before = app.world().resource::<Props>().physics.world.bodies.len();
@@ -9952,9 +10215,9 @@ mod tests {
         app.update();
         app.update();
         assert_eq!(app.world().resource::<crate::ragdoll::Ragdolls>().count(), 0);
-        assert!(app.world().resource::<Props>().physics.world.bodies.len() <= bodies_before + 1);
-        let mut q = app.world_mut().query::<(&crate::effects::Debris, &Transform)>();
+        let mut q = app.world_mut().query::<(&crate::ragdoll::Gib, &Transform)>();
         let pieces: Vec<Vec3> = q.iter(app.world()).map(|(_, t)| t.translation).collect();
+        assert!(app.world().resource::<Props>().physics.world.bodies.len() <= bodies_before + 1 + pieces.len());
         assert!(pieces.len() >= 8 && pieces.iter().all(|p| p.distance(lying) < 2.5), "{} pieces round {lying}: {pieces:?}", pieces.len());
         // A corpse: a weak blast far off shoves it; a strong one near tears
         // it apart. A pistol shot nudges the part it hits; the rail tears.

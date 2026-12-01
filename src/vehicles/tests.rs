@@ -1474,6 +1474,7 @@ fn shots_and_crashes_wear_a_vehicle_down_and_a_burning_one_burns_down() {
         needles: Vec::new(),
         health: 1.0,
         wrecked: None,
+        apart: None,
         fumes: 0.0,
         blow: None,
         pieces: Vec::new(),
@@ -1929,7 +1930,7 @@ fn creatures_get_in_by_the_door_drive_and_get_out_again() {
     let ride = w.get::<Ride>(e).unwrap();
     assert!(ride.driven && ride.controls.throttle > 0.0 && ride.lit(Lamp::Head(0)).iter().all(|l| *l), "{:?}", ride.controls);
     // Its engine heard from it.
-    w.insert_resource(crate::sfx::SfxAssets::none());
+    crate::sfx::SfxAssets::silent(&mut w);
     let engines = |w: &mut World| {
         bevy::ecs::system::RunSystemOnce::run_system_once(&mut *w, crate::sfx::engines).unwrap();
         w.query::<&crate::sfx::Engine>().iter(w).filter(|on| on.0 == e).count()
@@ -3332,6 +3333,8 @@ fn wearing_a(kind: Kind, health: f32, seated: bool, at: Vec3) -> (World, Entity)
     let e = spawned(&mut w, v);
     w.get_mut::<Ride>(e).unwrap().driven = seated;
     w.get_mut::<Ride>(e).unwrap().health = health;
+    // (Blown up, it leaves a wreck, as one in a few do.)
+    w.get_mut::<Ride>(e).unwrap().apart = Some(false);
     let mut player = Player::default();
     (player.pos, player.seat) = (at, seated.then_some(seat));
     w.insert_resource(player);
@@ -3600,6 +3603,90 @@ fn a_half_worn_vehicle_shows_several_broken_things_and_a_burning_one_is_battered
         let ride = w.get::<Ride>(e).unwrap();
         assert!(ride.pieces.iter().filter(|p| p.layers[PAINT].is_some() && !p.gone).all(|p| p.worn == 2));
     }
+}
+
+#[test]
+fn most_vehicles_blown_up_are_in_pieces_at_once_their_driver_thrown_clear() {
+    use bevy::ecs::system::RunSystemOnce;
+    let (mut w, e) = wearing(0.0, true, Vec3::new(10.0, 1.0, 0.0));
+    w.get_mut::<Ride>(e).unwrap().apart = Some(true);
+    w.run_system_once(wear).unwrap();
+    // Gone, with its blast, its pieces flying; whoever drove it out of it.
+    assert!(w.get_entity(e).is_err(), "still there");
+    assert_eq!(w.resource::<crate::explosives::Blasts>().0.len(), 1);
+    let pieces = w.query::<&Debris>().iter(&w).count();
+    assert!(pieces > 4, "{pieces} pieces");
+    let p = w.resource::<Player>();
+    assert!(p.seat.is_none() && p.pos.distance(Vec3::new(10.0, 1.0, 0.0)) < 4.0 && w.resource::<Driving>().vehicle.is_none(), "{}", p.pos);
+    // Left to chance, four in five go that way.
+    let (mut w, first) = wearing(0.0, false, Vec3::new(-50.0, 1.0, 0.0));
+    let mut all = vec![first];
+    for k in 1..200 {
+        let e = spawned(&mut w, Vehicle::new(Kind::Sedan, Vec3::new(10.0, 0.0, 30.0 * k as f32), Quat::IDENTITY));
+        w.get_mut::<Ride>(e).unwrap().health = 0.0;
+        all.push(e);
+    }
+    w.get_mut::<Ride>(first).unwrap().apart = None;
+    w.run_system_once(wear).unwrap();
+    let gone = all.iter().filter(|e| w.get_entity(**e).is_err()).count();
+    assert!((140..=180).contains(&gone), "{gone} of 200");
+}
+
+#[test]
+fn in_a_team_game_a_wrecked_vehicle_is_parked_afresh_after_a_while_once_theres_room() {
+    use bevy::ecs::system::RunSystemOnce;
+    let home = Vec3::new(10.0, 0.0, 0.0);
+    let rides = |w: &mut World| w.query::<&Ride>().iter(w).filter(|r| r.wrecked.is_none()).count();
+    let set = |after: f32| {
+        // (Nobody near: the player 40 m off.)
+        let (mut w, e) = wearing(1.0, false, Vec3::new(-30.0, 1.0, 0.0));
+        w.insert_resource(crate::enemies::CreatureRng(Rng::new(5)));
+        w.insert_resource(crate::modes::ModeSettings { vehicles_after: after, ..default() });
+        w.insert_resource(Lot { bays: vec![Bay { kind: Kind::Sedan, pos: home, rot: Quat::IDENTITY, held: Some(e), left: 0.0 }] });
+        (w, e)
+    };
+    let run = |w: &mut World, seconds: f32| {
+        for _ in 0..(seconds / 0.016).ceil() as usize {
+            w.run_system_once(restock).unwrap();
+            w.flush();
+        }
+    };
+    // Whole, nothing's due. Wrecked, another's due in a second: not while
+    // its wreck's still on the spot, but as soon as that's gone.
+    let (mut w, e) = set(1.0);
+    run(&mut w, 2.0);
+    assert_eq!((w.resource::<Lot>().due().0, rides(&mut w)), (0, 1));
+    w.get_mut::<Ride>(e).unwrap().wrecked = Some(1.0);
+    run(&mut w, 0.5);
+    assert_eq!((w.resource::<Lot>().due().0, rides(&mut w)), (1, 0));
+    run(&mut w, 2.0);
+    assert_eq!((w.resource::<Lot>().due().0, rides(&mut w)), (1, 0), "parked on its own wreck");
+    w.despawn(e);
+    run(&mut w, 0.1);
+    assert_eq!((w.resource::<Lot>().due().0, rides(&mut w)), (0, 1));
+    let new = w.query::<&Ride>().single(&w).unwrap();
+    assert!(new.v.kind == Kind::Sedan && new.v.pos.distance(home) < 1.0 && new.health == 1.0, "{} at {}", new.v.kind.name(), new.v.pos);
+    // Gone altogether (in pieces): the same, but not with someone stood
+    // there; and that one's wrecked in its turn, another after it.
+    let (mut w, e) = set(1.0);
+    w.despawn(e);
+    w.resource_mut::<Player>().pos = home + Vec3::new(1.0, 1.0, 0.0);
+    run(&mut w, 2.0);
+    assert_eq!((w.resource::<Lot>().due().0, rides(&mut w)), (1, 0), "parked on the player");
+    w.resource_mut::<Player>().pos = Vec3::new(-30.0, 1.0, 0.0);
+    run(&mut w, 0.1);
+    assert_eq!(rides(&mut w), 1);
+    let again = w.query::<(Entity, &Ride)>().single(&w).unwrap().0;
+    w.despawn(again);
+    run(&mut w, 0.5);
+    assert_eq!(rides(&mut w), 0);
+    run(&mut w, 1.0);
+    assert_eq!(rides(&mut w), 1);
+    // Set to never, they don't come back.
+    let (mut w, e) = set(0.0);
+    w.despawn(e);
+    run(&mut w, 5.0);
+    assert_eq!((w.resource::<Lot>().due().0, rides(&mut w)), (1, 0));
 }
 
 #[test]

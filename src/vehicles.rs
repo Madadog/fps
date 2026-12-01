@@ -171,9 +171,12 @@
 //! bonnet at speed), then fall off; rims come off and roll away. The
 //! engine smokes, then smokes black, then burns, burning down until the
 //! vehicle blows up (its glass shattering, its doors and lids flung open,
-//! its rims off), throwing its driver out, and leaves a burnt wreck no one
-//! can drive, which in time falls apart: its shell in pieces, what's still
-//! on it thrown whole. The HUD shows what's left; so does the jeep's
+//! its rims off), throwing its driver out, and most times is in pieces
+//! there and then, flung by the blast ([`WRECK_APART`]); else it leaves a
+//! burnt wreck no one can drive, which in time falls apart: its shell in
+//! pieces, what's still on it thrown whole. In a game between two teams,
+//! each vehicle parked by a base is parked there afresh a while after it's
+//! wrecked ([`restock`]). The HUD shows what's left; so does the jeep's
 //! third gauge, and the sedan's small one. The gauges' needles show the
 //! speed and the revs (the helicopter's: the rotor's, and how high it is).
 //! A car's steering wheel
@@ -3466,6 +3469,9 @@ pub struct Ride {
     /// flames).
     pub health: f32,
     pub wrecked: Option<f32>,
+    /// Whether, blown up, it's in pieces at once (leaving no wreck) or not;
+    /// none: left to chance ([`WRECK_APART`]).
+    pub apart: Option<bool>,
     fumes: f32,
     /// The last blow it took that came from somewhere (where, how hard),
     /// to throw a wreck's pieces by as it falls apart.
@@ -3938,6 +3944,10 @@ const THICK: f32 = 0.01;
 /// second) until it blows up.
 const BURNING: f32 = 0.15;
 const BURN_DOWN: f32 = 0.03;
+/// Blown up, a vehicle is in pieces at once this often (so many times in
+/// so many); the rest of the time it leaves a wreck.
+const WRECK_APART: (usize, usize) = (4, 5);
+
 /// A wreck burns so long (s), then smokes so long, then falls apart (or
 /// sooner, if it takes so much more: a share of what wrecked it, as its
 /// health is).
@@ -4898,13 +4908,14 @@ pub struct VehiclePlugin;
 impl Plugin for VehiclePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Driving>()
+            .init_resource::<Lot>()
             .add_systems(Startup, load)
             .add_systems(
                 Update,
                 (park.run_if(resource_exists_and_changed::<CurrentWorld>), drive).chain().after(crate::hands::GrabSet).before(PlayerSet),
             )
             .add_systems(Update, (register, jostle, ride_along, carry, gunnery, animate, stride).chain().after(PhysicsSet).before(WeaponSet))
-            .add_systems(Update, wear.after(WeaponSet));
+            .add_systems(Update, (wear, restock).chain().after(WeaponSet));
     }
 }
 
@@ -4956,7 +4967,9 @@ fn park(
     assets: Option<Res<VehicleAssets>>,
     mut rng: ResMut<crate::enemies::CreatureRng>,
     rules: Option<Res<crate::modes::Match>>,
+    mut lot: ResMut<Lot>,
 ) {
+    lot.bays.clear();
     let (Some(current), Some(assets)) = (current, assets) else { return };
     let Level::Procedural(w) = &current.level else { return };
     if !current.settings.procedural.vehicles || !w.park {
@@ -4977,7 +4990,93 @@ fn park(
     }
     world.boxes_mut().truncate(before);
     for v in parked {
-        spawn(&mut commands, &assets, v, &mut rng.0);
+        let bay = (v.kind, v.pos, v.rot);
+        let e = spawn(&mut commands, &assets, v, &mut rng.0);
+        // (Between two teams, each is kept track of, to be parked again
+        // once it's wrecked: [`restock`].)
+        if teams {
+            lot.bays.push(Bay { kind: bay.0, pos: bay.1, rot: bay.2, held: Some(e), left: 0.0 });
+        }
+    }
+}
+
+/// Where a team game's vehicles were parked by the bases ([`park`]), for
+/// each to be parked there again after it's wrecked ([`restock`]).
+#[derive(Resource, Default)]
+pub struct Lot {
+    bays: Vec<Bay>,
+}
+
+/// A place a vehicle of `kind` was parked: the one from there now (none:
+/// wrecked, or gone), and how long till another's parked there (s).
+struct Bay {
+    kind: Kind,
+    pos: Vec3,
+    rot: Quat,
+    held: Option<Entity>,
+    left: f32,
+}
+
+impl Lot {
+    /// How many vehicles are due back, and how long till the next (s).
+    #[cfg(test)]
+    pub fn due(&self) -> (usize, f32) {
+        let due = self.bays.iter().filter(|b| b.held.is_none());
+        (due.clone().count(), due.map(|b| b.left).fold(f32::INFINITY, f32::min))
+    }
+}
+
+/// No vehicle's parked afresh with anyone this near where it goes (m).
+const BAY_CLEAR: f32 = 3.0;
+
+/// In a game between two teams, each vehicle parked by a base that's been
+/// wrecked (blown up, fallen apart, or gone some other way) is parked
+/// there afresh so long after ([`crate::modes::ModeSettings::vehicles_after`]:
+/// not at all, at 0), once there's room: no other vehicle (nor its own
+/// wreck) on the spot, and no one standing there.
+#[allow(clippy::too_many_arguments)]
+fn restock(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    settings: Option<Res<crate::modes::ModeSettings>>,
+    mut lot: ResMut<Lot>,
+    world: Res<CollisionWorld>,
+    assets: Option<Res<VehicleAssets>>,
+    mut rng: ResMut<crate::enemies::CreatureRng>,
+    player: Res<Player>,
+    rides: Query<(Entity, &Ride)>,
+    creatures: Query<&Creature>,
+) {
+    let (Some(settings), Some(assets)) = (settings, assets) else { return };
+    if lot.bays.is_empty() || !game.simulating() {
+        return;
+    }
+    let (after, dt) = (settings.vehicles_after, time.delta_secs().min(0.1));
+    let mut parked: Vec<Vehicle> = Vec::new();
+    for bay in &mut lot.bays {
+        if let Some(e) = bay.held {
+            if rides.get(e).is_ok_and(|(_, r)| r.wrecked.is_none()) {
+                continue;
+            }
+            (bay.held, bay.left) = (None, after);
+        }
+        if after <= 0.0 {
+            continue;
+        }
+        // (However the wait's been changed since.)
+        bay.left = (bay.left - dt).min(after);
+        if bay.left > 0.0 {
+            continue;
+        }
+        let v = Vehicle::stood(bay.kind, bay.pos, bay.rot, &world.pull);
+        let taken = rides.iter().any(|(_, r)| crowded(&v, &r.v, PARK_GAP)) || parked.iter().any(|o| crowded(&v, o, PARK_GAP));
+        let near = |at: Vec3| at.distance(bay.pos) < BAY_CLEAR;
+        if taken || near(player.pos) || creatures.iter().any(|c| c.brain.alive() && near(c.brain.body.pos)) {
+            continue;
+        }
+        parked.push(v.clone());
+        bay.held = Some(spawn(&mut commands, &assets, v, &mut rng.0));
     }
 }
 
@@ -5138,6 +5237,7 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
         needles,
         health: 1.0,
         wrecked: None,
+        apart: None,
         fumes: 0.0,
         blow: None,
         pieces,
@@ -6014,8 +6114,18 @@ fn wear(
                     commands.entity(e).insert(MeshMaterial3d(assets.charred.clone()));
                 }
             }
+            let apart = ride.apart.unwrap_or_else(|| rng.below(WRECK_APART.1) < WRECK_APART.0);
             let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
             ride.break_parts(&mut b, true);
+            // (Most of the time the blast leaves no wreck: it's in pieces
+            // there and then, flung from where it was hit.)
+            if apart {
+                ride.health = 0.0;
+                // (Flung by its own blast, if nothing else's.)
+                ride.blow.get_or_insert((at - ride.v.up() * 0.6, damage));
+                fall_apart(&mut b, e, ride);
+                continue;
+            }
         }
         if let Some(t) = &mut ride.wrecked {
             *t += dt;

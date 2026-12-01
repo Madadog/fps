@@ -63,7 +63,7 @@ use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
 
 use crate::collision::{CollisionWorld, depenetrate_along};
-use crate::effects::{Debris, Gibs};
+use crate::effects::Gibs;
 use crate::enemies::Creature;
 use crate::physics::Physics;
 use crate::player::{HALF, Player, RADIUS};
@@ -414,7 +414,123 @@ impl Plugin for RagdollPlugin {
     fn build(&self, app: &mut App) {
         // (Before the models are posed: a creature killed lying limp is a
         // corpse by then, so posing it can't leave its pieces flashing.)
-        app.init_resource::<Ragdolls>().add_systems(Update, follow.after(PhysicsSet).before(crate::models::AvatarSet));
+        app.init_resource::<Ragdolls>().add_systems(Update, (follow, loose).chain().after(PhysicsSet).before(crate::models::AvatarSet));
+    }
+}
+
+/// A piece of a creature torn apart (its look a child, about its middle),
+/// loose in the simulation: it falls, bounces, tumbles and comes to rest as
+/// a broken crate's pieces do, on the world, on props and on vehicles, and
+/// is knocked about by them; but nobody walks into it (it's in no one's
+/// way), nothing picks it up, and one doesn't meet another. After a while
+/// it shrinks away and goes, as pieces that are only seen do
+/// ([`Debris`]).
+#[derive(Component)]
+pub struct Gib {
+    pub(crate) body: RigidBodyHandle,
+    age: f32,
+    life: f32,
+}
+
+/// How heavy a loose piece is for its size (kg/m³, as a box), within these
+/// (kg); and how long one takes to shrink away at the end (s).
+const GIB_WEIGHT: (f32, f32, f32) = (300.0, 0.2, 12.0);
+const GIB_SHRINK: f32 = 0.6;
+/// How hard a shot knocks a loose piece on (newton seconds).
+const GIB_KNOCK: f32 = 1.0;
+
+/// A piece of something torn apart, loose in the simulation ([`Gib`]): its
+/// middle at `at`, turned by `rot`, `half` across each way, going at `vel`
+/// and tumbling at `spin`, there for `life` s; looking like both of `looks`
+/// that there are, each placed `offset` from its middle. (Not if as many
+/// have been made this frame as are kept: see [`Gibs`].) Its entity, if it
+/// was made.
+#[allow(clippy::too_many_arguments)]
+pub fn fling<A: Bundle, B: Bundle>(
+    commands: &mut Commands,
+    physics: &mut Physics,
+    gibs: &mut Gibs,
+    looks: (Option<A>, Option<B>),
+    offset: Transform,
+    (at, rot): (Vec3, Quat),
+    half: Vec3,
+    (vel, spin): (Vec3, Vec3),
+    life: f32,
+) -> Option<Entity> {
+    if gibs.left() == 0 {
+        return None;
+    }
+    gibs.spend(1);
+    let half = half.max(Vec3::splat(0.03));
+    let mass = (8.0 * half.x * half.y * half.z * GIB_WEIGHT.0).clamp(GIB_WEIGHT.1, GIB_WEIGHT.2);
+    let body = physics.add_limb(at, rot, half, mass, vel);
+    if let Some(b) = physics.world.bodies.get_mut(body) {
+        b.set_angvel(spin, true);
+    }
+    let placed = Transform::from_translation(at).with_rotation(rot);
+    let root = commands.spawn((MazeEntity, placed, Visibility::default(), Gib { body, age: 0.0, life })).id();
+    if let Some(look) = looks.0 {
+        commands.spawn((look, offset, ChildOf(root)));
+    }
+    if let Some(look) = looks.1 {
+        commands.spawn((look, offset, ChildOf(root)));
+    }
+    Some(root)
+}
+
+/// Loose pieces ([`Gib`]) drawn where their bodies are; each shrinks away
+/// when its time's up and goes, its body with it; off the bottom of the
+/// world, it goes at once; more of them than pieces are kept
+/// ([`crate::PlayerSettings::gibs`]), and the oldest go. Those gone some
+/// other way (with the world, removed) take their bodies with them.
+#[allow(clippy::too_many_arguments)]
+fn loose(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    settings: Res<crate::PlayerSettings>,
+    current: Option<Res<CurrentWorld>>,
+    mut props: ResMut<Props>,
+    mut pieces: Query<(Entity, &mut Gib, &mut Transform)>,
+    mut bodies: Local<Vec<(Entity, RigidBodyHandle)>>,
+) {
+    let physics = &mut props.physics;
+    bodies.retain(|(e, body)| {
+        let there = pieces.contains(*e);
+        if !there {
+            physics.remove(*body);
+        }
+        there
+    });
+    let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
+    let floor = current.map_or(f32::NEG_INFINITY, |c| c.fall_limit());
+    // (Too many: the oldest have that much less time left.)
+    let most = settings.gibs as usize;
+    let mut ages: Vec<f32> = pieces.iter().map(|(_, g, _)| g.age).collect();
+    let old = if ages.len() > most {
+        ages.sort_by(|a, b| b.total_cmp(a));
+        ages[ages.len() - most - 1]
+    } else {
+        f32::INFINITY
+    };
+    for (e, mut gib, mut tf) in &mut pieces {
+        if !bodies.iter().any(|(known, _)| *known == e) {
+            bodies.push((e, gib.body));
+        }
+        gib.age += dt;
+        if gib.age >= old {
+            gib.life = gib.life.min(gib.age + GIB_SHRINK);
+        }
+        let pose = physics.pose(gib.body).filter(|(pos, _)| pos.y >= floor && gib.age < gib.life);
+        let Some((pos, rot)) = pose else {
+            physics.remove(gib.body);
+            bodies.retain(|(known, _)| *known != e);
+            commands.entity(e).despawn();
+            continue;
+        };
+        physics.cap_speed(gib.body, FASTEST);
+        let shrink = ((gib.life - gib.age) / GIB_SHRINK).clamp(1e-3, 1.0);
+        *tf = Transform { translation: pos, rotation: rot, scale: Vec3::splat(shrink) };
     }
 }
 
@@ -613,13 +729,19 @@ fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &mut
             commands.entity(p.entity).try_despawn();
             continue;
         };
-        gibs.spend(1);
         let spin = Vec3::new((k as f32 * 1.7).sin(), (k as f32 * 2.3).cos(), (k as f32 * 3.1).sin()) * 9.0;
         let vel = physics.velocity_at(p.body, pos) + (pos - middle).normalize_or(up) * 2.5 + up * 2.0;
         let life = 6.0 + (k % 4) as f32;
         if p.apart.is_empty() {
-            let root = commands.spawn((MazeEntity, Transform::from_translation(pos).with_rotation(rot), Visibility::default(), Debris::new(vel, spin, 0.08, life, false))).id();
-            commands.entity(p.entity).try_insert((ChildOf(root), p.drawn()));
+            // (As big as its body, if that's its alone.)
+            let alone = c.pieces.iter().filter(|q| q.body == p.body).count() == 1;
+            let half = physics.half(p.body).filter(|_| alone).unwrap_or(Vec3::splat(0.08));
+            let nothing = (None::<()>, None::<()>);
+            if let Some(root) = fling(commands, physics, gibs, nothing, Transform::IDENTITY, (pos, rot), half, (vel, spin), life) {
+                commands.entity(p.entity).try_insert((ChildOf(root), p.drawn()));
+            } else {
+                commands.entity(p.entity).try_despawn();
+            }
             continue;
         }
         // (A pair of eyes: each its own piece, from where it is, the two
@@ -629,10 +751,10 @@ fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &mut
         for (j, (mesh, centre)) in p.apart.iter().enumerate() {
             let at = drawn.transform_point(*centre);
             let aside = (drawn.rotation * (*centre - whole)).normalize_or_zero() * 1.2;
-            let debris = Debris::new(vel + aside, spin * (1.0 + 0.3 * j as f32), 0.04, life + 0.5 * j as f32, false);
-            let root = commands.spawn((MazeEntity, Transform::from_translation(at).with_rotation(drawn.rotation), Visibility::default(), debris)).id();
             let offset = Transform { translation: -(*centre * drawn.scale), rotation: Quat::IDENTITY, scale: drawn.scale };
-            commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(p.own.clone()), offset, ChildOf(root)));
+            let looks = (Some((Mesh3d(mesh.clone()), MeshMaterial3d(p.own.clone()))), None::<()>);
+            let going = (vel + aside, spin * (1.0 + 0.3 * j as f32));
+            fling(commands, physics, gibs, looks, offset, (at, drawn.rotation), Vec3::splat(0.04), going, life + 0.5 * j as f32);
         }
         commands.entity(p.entity).try_despawn();
     }
@@ -721,7 +843,11 @@ pub(crate) fn follow(
     for (from, dir, reach, damage, violent) in std::mem::take(&mut ragdolls.shots) {
         let Some((t, body)) = physics.cast_limbs(from, dir, reach) else { continue };
         let point = from + dir * t;
-        let Some(k) = ragdolls.corpses.iter().position(|c| c.bodies.contains(&body)) else { continue };
+        let Some(k) = ragdolls.corpses.iter().position(|c| c.bodies.contains(&body)) else {
+            // (A loose piece of one: knocked on.)
+            physics.strike(body, point, dir * GIB_KNOCK);
+            continue;
+        };
         let c = &mut ragdolls.corpses[k];
         if c.owner.is_some() {
             continue;
@@ -780,7 +906,7 @@ pub(crate) fn follow(
                     // A limp centipede's segment killed: up at once where
                     // its segments lie, to come apart as it would standing.
                     if c.chain && b.segments.iter().any(|s| s.health <= 0.0) {
-                        b.get_up_chain(&chain);
+                        b.get_up_chain(&chain, vel);
                         b.rising = POSED;
                         for p in &c.pieces {
                             commands.entity(p.entity).try_despawn();
@@ -800,11 +926,12 @@ pub(crate) fn follow(
                     let risen = rise(c, (pos, vel), floor, warp, dt, &mut world, b.held, b.stone() || b.in_shell());
                     match if b.carried.is_some() { Some(pos) } else { risen } {
                         Some(at) => {
+                            let going = kept(pos, vel, floor);
                             match c.chain {
-                                true => b.get_up_chain(&chain),
+                                true => b.get_up_chain(&chain, going),
                                 false => {
                                     let yaw = rising(&mut b.body, &world, at, rot);
-                                    b.get_up(at, yaw);
+                                    b.get_up(at, yaw, going);
                                 }
                             }
                             b.rising = POSED + RISE;
@@ -844,7 +971,7 @@ pub(crate) fn follow(
                 match rise(c, (pos, vel), floor, warp, dt, &mut world, false, false).filter(|_| !player.dead) {
                     Some(at) => {
                         let yaw = rising(&mut player, &world, at, rot);
-                        player.get_up(at, yaw);
+                        player.get_up(at, yaw, kept(pos, vel, floor));
                         true
                     }
                     None => false,
@@ -911,6 +1038,14 @@ fn rise(c: &mut Corpse, (pos, vel): (Vec3, Vec3), floor: f32, warp: bool, dt: f3
     }
 }
 
+/// How fast someone getting up from a ragdoll whose root is at `pos` going
+/// at `vel` is going as they stand: as fast as it was (up in the middle of
+/// a fall, they fall on no slower), unless it's fallen off the world (below
+/// `floor`: they're put back on it, at rest).
+fn kept(pos: Vec3, vel: Vec3, floor: f32) -> Vec3 {
+    if pos.y < floor { Vec3::ZERO } else { vel }
+}
+
 /// A ragdoll's parts drawn where their bodies are, so big (1: as they
 /// were), none going too fast (above `floor`, the bottom of the world:
 /// [`FASTEST`]). True: it's kept.
@@ -932,6 +1067,68 @@ fn keep(c: &Corpse, physics: &mut Physics, transforms: &mut Query<&mut Transform
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loose_pieces_fall_and_lie_as_bodies_meet_no_character_and_go_in_time() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::physics::{Mover, Shape, Stuff};
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(crate::PlayerSettings::default());
+        let mut props = Props::default();
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        props.physics.set_world(&[[at(-20.0, -20.0), at(20.0, 20.0), at(20.0, -20.0)], [at(-20.0, -20.0), at(-20.0, 20.0), at(20.0, 20.0)]]);
+        // A crate to land on, and a character standing where another falls.
+        let crate_at = Vec3::new(3.0, 0.5, 0.0);
+        props.physics.add(Shape::Box(Vec3::splat(1.0)), Stuff::Steel, crate_at, Quat::IDENTITY);
+        let someone = props.physics.add_mover(Mover::Character { half: HALF, radius: RADIUS, cylinder: false });
+        props.physics.place(someone, Vec3::new(-3.0, HALF + RADIUS, 0.0), Quat::IDENTITY);
+        w.insert_resource(props);
+        w.insert_resource(Gibs::default());
+        let half = Vec3::new(0.1, 0.06, 0.15);
+        let made: Vec<Entity> = [Vec3::new(0.0, 2.0, 0.0), Vec3::new(3.0, 3.0, 0.0), Vec3::new(-3.0, 3.5, 0.0)]
+            .into_iter()
+            .map(|from| {
+                w.resource_scope(|w, mut props: Mut<Props>| {
+                    w.resource_scope(|w, mut gibs: Mut<Gibs>| {
+                        let looks = (None::<()>, None::<()>);
+                        let mut commands = w.commands();
+                        fling(&mut commands, &mut props.physics, &mut gibs, looks, Transform::IDENTITY, (from, Quat::IDENTITY), half, (Vec3::ZERO, Vec3::X * 3.0), 4.0).expect("made")
+                    })
+                })
+            })
+            .collect();
+        w.flush();
+        let bodies = w.resource::<Props>().physics.world.bodies.len();
+        let frame = |w: &mut World| {
+            w.resource_mut::<Props>().physics.step(1.0 / 60.0);
+            w.run_system_once(loose).unwrap();
+        };
+        for _ in 0..150 {
+            frame(&mut w);
+        }
+        // On the floor; on the crate; and through the character to the
+        // floor, as if no one were there.
+        let lies = |w: &World, e: Entity| w.get::<Transform>(e).expect("still there").translation;
+        let (floor, on_crate, by) = (lies(&w, made[0]), lies(&w, made[1]), lies(&w, made[2]));
+        assert!(floor.y > 0.0 && floor.y < 0.2 && floor.distance(Vec3::ZERO) < 1.0, "{floor}");
+        assert!(on_crate.y > 1.0 && on_crate.y < 1.2, "{on_crate}");
+        assert!(by.y < 0.2 && Vec3::new(by.x + 3.0, 0.0, by.z).length() < RADIUS, "{by}");
+        // Their time up, they shrink away and go, bodies and all.
+        for _ in 0..80 {
+            frame(&mut w);
+        }
+        assert!(w.get::<Transform>(made[0]).is_some_and(|t| t.scale.x < 0.9), "not shrinking");
+        for _ in 0..40 {
+            frame(&mut w);
+        }
+        assert!(made.iter().all(|e| w.get_entity(*e).is_err()), "still there");
+        frame(&mut w);
+        assert_eq!(w.resource::<Props>().physics.world.bodies.len(), bodies - 3);
+    }
 
     /// A walker-like rig standing at `at`: a torso, a head on it, two arms
     /// and two legs hanging from it; eyes fixed on the head; knees on

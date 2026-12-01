@@ -32,6 +32,7 @@ use crate::combat::{self, Combat, Weapon};
 use crate::effects::{EffectGizmos, Effects, Struck};
 use crate::enemies::{Creature, Hitbox, Side, Who};
 use crate::player::{AIM_HOLD, Player};
+use crate::procedural::pull::Frame;
 use crate::props::Props;
 use crate::sfx::{Cry, Sfx, Sound};
 use crate::{GameState, PlayerSettings};
@@ -62,6 +63,13 @@ impl Pace {
     /// That of `weapon`.
     pub fn of(weapon: Weapon) -> Pace {
         if weapon == Weapon::Hammer { HAMMER } else { SWORD }
+    }
+
+    /// That of `weapon` in a creature's hand, which holds it raised `wind`
+    /// s before the cut (winding up its blow), then cuts as fast.
+    pub fn wound(weapon: Weapon, wind: f32) -> Pace {
+        let p = Pace::of(weapon);
+        Pace { whole: wind + p.whole - p.cut.0, cut: (wind, wind + p.cut.1 - p.cut.0), ..p }
     }
 
     /// How far through its arc the blade is (0 to 1), `t` seconds into a
@@ -159,7 +167,7 @@ fn choose(world: &mut CollisionWorld, cubes: &Props, view: (Vec3, Quat), last: f
 }
 
 /// The sword in hand.
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct Swing {
     /// Since the last swing began (s: less while the blade bit).
     pub t: f32,
@@ -421,14 +429,8 @@ pub fn wield(
     if !s.swinging() || s.stopped || s.done >= 1.0 {
         return;
     }
-    let s = &mut *s;
-    // Sweep the blade from where it was to where it is, a few degrees at
-    // a time, so nothing slips between frames.
-    let u = s.progress();
     let (eye, _) = player.sight();
-    let look = player.look_rotation();
-    let reach = settings.sword_reach;
-    let force = self::force(weapon, &settings, &player);
+    let by = Wielder { eye, look: player.look_rotation(), frame: player.frame, reach: settings.sword_reach, force: self::force(weapon, &settings, &player), hammer, damage: settings.sword_damage };
     let mut boxes = Vec::new();
     for (entity, c) in &creatures {
         if c.brain.alive() {
@@ -436,17 +438,77 @@ pub fn wield(
         }
     }
     let harmed: Vec<Hitbox> = boxes.into_iter().filter(|h| Side::Ally.firing(settings.friendly_fire).harms(h.side)).collect();
+    for cut in sweep(s, &by, &mut world, &mut cubes, &mut effects, &mut sfx, &harmed) {
+        let (h, dir) = (cut.hit, cut.dir);
+        let Who::Creature(entity) = h.who else { continue };
+        let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
+        let times = c.brain.head_hit(h.part, cut.from, dir, settings.headshot);
+        if times > 1.0 {
+            sfx.play(Sound::Headshot);
+        }
+        let damage = settings.sword_damage * times * if hammer { HAMMER_HURTS } else { 1.0 };
+        if c.brain.wound(h.part, damage, Who::Player) {
+            combat.kills += 1;
+        }
+        c.brain.struck(cut.at, dir, damage, cut.throw * (THROW * by.force).min(THROW_LIMIT));
+        sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
+        sfx.at(if hammer { Sound::HammerHit } else { Sound::SwordHit }, cut.at);
+        effects.impact(cut.at, -dir, cut.sweep, Struck::Creature(h.side), false);
+    }
+}
+
+/// Who swings a blade, for [`sweep`]: where their eye is and how they
+/// look, the frame they stand in, how far the blade reaches (m), how many
+/// times as hard as a sword on foot it knocks things, whether it's a
+/// hammer, and what a blow of it does (to crates and vehicles, here).
+pub struct Wielder {
+    pub eye: Vec3,
+    pub look: Quat,
+    pub frame: Frame,
+    pub reach: f32,
+    pub force: f32,
+    pub hammer: bool,
+    pub damage: f32,
+}
+
+/// Someone the blade went through ([`sweep`]): their hitbox, where the
+/// blade came from and which way it pointed there (through a warp, as it
+/// was on their side of it), where it met them, which way it was moving,
+/// and which way that throws them (a direction: up a little too, the
+/// harder it's swung).
+pub struct Cut {
+    pub hit: Hitbox,
+    pub from: Vec3,
+    pub dir: Vec3,
+    pub at: Vec3,
+    pub sweep: Vec3,
+    pub throw: Vec3,
+}
+
+/// The blade of `s` swept on from where it was to where it is now, a few
+/// degrees at a time, so nothing slips between frames: those of `harmed`
+/// it went through (each once a swing; the blade's held back a moment as
+/// it bites), for whoever swings it to hurt. Crates it meets are knocked
+/// aside, glass broken, and a wall (or a vehicle, which it dents) stops
+/// it, with a clang and sparks.
+pub fn sweep(s: &mut Swing, by: &Wielder, world: &mut CollisionWorld, cubes: &mut Props, effects: &mut Effects, sfx: &mut Sfx, harmed: &[Hitbox]) -> Vec<Cut> {
+    let mut cuts = Vec::new();
+    if !s.swinging() || s.stopped || s.done >= 1.0 {
+        return cuts;
+    }
+    let u = s.progress();
+    let (eye, look, hammer, force) = (by.eye, by.look, by.hammer, by.force);
     let steps = ((u - s.done) / 0.04).ceil().max(1.0) as usize;
     'sweep: for k in 1..=steps {
         let at = s.done + (u - s.done) * k as f32 / steps as f32;
         let pointed = |u: f32| blade_of(s.kind, s.side, u, s.arc);
-        let (dir, reach) = (look * pointed(at).0, reach * pointed(at).1);
+        let (dir, reach) = (look * pointed(at).0, by.reach * pointed(at).1);
         // Which way the blade's moving there: across, towards the other side
         // (a stab: on ahead).
         let sweep = (look * pointed((at + 0.02).min(1.0)).0 - look * pointed((at - 0.02).max(0.0)).0).normalize_or(dir);
         // (Thrown up a little too, the harder the more, to clear the ground
         // rather than plough along it.)
-        let (flat, lift) = (player.frame.flat(dir).normalize_or_zero(), player.up() * (0.15 * (force.min(60.0) - 1.0) / 59.0));
+        let (flat, lift) = (by.frame.flat(dir).normalize_or_zero(), by.frame.up() * (0.15 * (force.min(60.0) - 1.0) / 59.0));
         // Out to its reach through the warps it goes into, leg by leg, each
         // as the blade goes there.
         let legs = world.warps.legs(eye, eye + dir * reach);
@@ -455,28 +517,15 @@ pub fn wield(
             let span = if legs.len() == 1 { reach } else { leg.length() };
             let wall = world.ray_breaking(eye, leg.to, sweep * 4.0);
             let short = wall.map_or(span, |w| w.t * span);
-            for h in &harmed {
+            for h in harmed {
                 let Some(d) = h.along(eye, eye + dir * short) else { continue };
                 if s.struck.contains(&(h.who, h.part)) {
                     continue;
                 }
                 s.struck.push((h.who, h.part));
-                let Who::Creature(entity) = h.who else { continue };
-                let Ok((_, mut c)) = creatures.get_mut(entity) else { continue };
-                let times = c.brain.head_hit(h.part, eye, dir, settings.headshot);
-                if times > 1.0 {
-                    sfx.play(Sound::Headshot);
-                }
-                let damage = settings.sword_damage * times * if hammer { HAMMER_HURTS } else { 1.0 };
-                if c.brain.wound(h.part, damage, Who::Player) {
-                    combat.kills += 1;
-                }
-                let throw = ((sweep * 0.6 + flat).normalize_or(flat) + lift).normalize_or(flat) * (THROW * force).min(THROW_LIMIT);
-                c.brain.struck(eye + dir * d, dir, damage, throw);
+                let throw = ((sweep * 0.6 + flat).normalize_or(flat) + lift).normalize_or(flat);
+                cuts.push(Cut { hit: *h, from: eye, dir, at: eye + dir * d, sweep, throw });
                 s.bite = s.pace.bite;
-                sfx.cry(c.brain.species, Cry::Hurt, c.brain.body.pos, 1.0);
-                sfx.at(if hammer { Sound::HammerHit } else { Sound::SwordHit }, eye + dir * d);
-                effects.impact(eye + dir * d, -dir, sweep, Struck::Creature(h.side), false);
             }
             let Some(hit) = wall else { continue };
             let point = eye + dir * short;
@@ -487,7 +536,7 @@ pub fn wield(
                     if !s.knocked.contains(&body) {
                         s.knocked.push(body);
                         cubes.kick(body, point, (sweep + dir * 0.3) * (KNOCK * force));
-                        let damage = settings.sword_damage * if hammer { 3.0 } else { 1.0 } * force.min(10.0);
+                        let damage = by.damage * if hammer { 3.0 } else { 1.0 } * force.min(10.0);
                         cubes.harm(body, point, sweep * 3.0, damage);
                         sfx.at(cubes.stuff(body).map_or(Sound::Thud, Sound::thud), point);
                     }
@@ -500,7 +549,7 @@ pub fn wield(
                 // stops there.
                 None => {
                     if let Some(k) = hit.body {
-                        cubes.dent(k, point, settings.sword_damage * if hammer { 3.0 } else { 0.5 } * force.min(10.0));
+                        cubes.dent(k, point, by.damage * if hammer { 3.0 } else { 0.5 } * force.min(10.0));
                     }
                     effects.impact(point, normal, sweep, Struck::Wall, false);
                     sfx.cue(Sound::SwordClang, Some(point), 1.0, if hammer { 0.55 } else { 1.0 });
@@ -512,6 +561,98 @@ pub fn wield(
         }
     }
     s.done = u;
+    cuts
+}
+
+/// How a creature's sword (or hammer) arm is doing ([`Arm`]): at rest;
+/// raised, winding up a blow; or cutting.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Stage {
+    #[default]
+    Rest,
+    Raise,
+    Cut,
+}
+
+/// A creature's sword (or hammer) arm: it swings as the player's does
+/// ([`Swing`]: the same arcs, picked the same way, cutting whoever the
+/// blade goes through and stopped by what stops the player's), but for
+/// holding the blade raised as long as its blow takes to wind up before
+/// the cut ([`Pace::wound`]). Its mind says when ([`Stage`]): `fresh`, a
+/// blow's just begun to be wound up (or fell with no winding up), and the
+/// swing for it is still to be picked; `anyone`, driven, it cuts whoever's
+/// there. `pitch` is how far up the blow's aimed (rad, in its body's
+/// frame).
+#[derive(Clone, Default)]
+pub struct Arm {
+    pub swing: Swing,
+    pub stage: Stage,
+    pub fresh: bool,
+    pub anyone: bool,
+    pub pitch: f32,
+    /// The cut of this blow has begun.
+    loosed: bool,
+}
+
+impl Arm {
+    /// A blow begins to be wound up.
+    pub fn raise(&mut self) {
+        (self.stage, self.fresh, self.anyone) = (Stage::Raise, true, false);
+    }
+
+    /// The blow falls (on `anyone`, or only on those its side goes for).
+    pub fn cut(&mut self, anyone: bool) {
+        self.fresh |= self.stage != Stage::Raise;
+        (self.stage, self.anyone) = (Stage::Cut, anyone);
+    }
+
+    /// Put by (knocked down, the weapon gone): back to rest from wherever
+    /// it was.
+    pub fn drop(&mut self) {
+        let s = &mut self.swing;
+        if self.stage != Stage::Rest && s.halt.is_none() && s.t < s.pace.cut.1 {
+            s.halt = Some((s.done, s.t));
+        }
+        (self.stage, self.fresh) = (Stage::Rest, false);
+    }
+
+    /// Its swing `dt` on, seen from `view` (the eye, and how it looks) with
+    /// a blade reaching `reach`, taking `wind` s to wind up a blow of
+    /// `weapon`, `arc` wide: picked, if it's still to be ([`choose`]); held
+    /// raised till the blow falls; then cutting, till it's done. True as
+    /// the cut begins (it's heard), and while it's cutting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn go(&mut self, world: &mut CollisionWorld, cubes: &Props, view: (Vec3, Quat), weapon: Weapon, wind: f32, arc: f32, reach: f32, dt: f32) -> (bool, bool) {
+        let s = &mut self.swing;
+        s.t += if s.bite > 0.0 { dt * 0.2 } else { dt };
+        s.bite -= dt;
+        if self.stage == Stage::Rest {
+            return (false, false);
+        }
+        if std::mem::take(&mut self.fresh) {
+            let from = held(s);
+            let (kind, side, start) = choose(world, cubes, view, s.side, arc, reach);
+            (s.kind, s.side, s.start, s.arc, s.from) = (kind, side, start, arc, from);
+            (s.t, s.pace, s.done, s.stopped, s.bite, s.halt) = (0.0, Pace::wound(weapon, wind), start, false, 0.0, None);
+            s.struck.clear();
+            s.knocked.clear();
+            self.loosed = false;
+        }
+        match self.stage {
+            Stage::Raise => {
+                s.t = s.t.min(s.pace.cut.0);
+                (false, false)
+            }
+            _ => {
+                let begun = !std::mem::replace(&mut self.loosed, true);
+                s.t = s.t.max(s.pace.cut.0);
+                if !s.swinging() || s.stopped {
+                    self.stage = Stage::Rest;
+                }
+                (begun, true)
+            }
+        }
+    }
 }
 
 /// How long the blade's streak through the air lasts (s).

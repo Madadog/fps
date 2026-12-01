@@ -19,15 +19,23 @@
 //! to hear. The vehicles creatures drive are heard from where they are
 //! ([`engines`]), while they're in earshot.
 //!
+//! Those, and the few one-off sounds that are heard over and over from one
+//! place (a machine gun's shots: [`Sound::struck_up`]), are steered as they
+//! play ([`Control`]): how loud and how high they are is come round to
+//! smoothly by what plays them, sample by sample, not stepped once a
+//! frame; and such a one-off sound asked for again where it's still
+//! playing is that one struck up again from its start, not another on top.
+//!
 //! Most of the files are made by `tools/sfx.py`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use bevy::asset::io::Reader;
 use bevy::asset::{AssetLoader, LoadContext};
 use bevy::audio::{
-    AddAudioSource, AudioSink, AudioSinkPlayback, ChannelCount, Decodable, Sample, SampleRate, Source, SpatialAudioSink, Volume,
+    AddAudioSource, AudioSink, AudioSinkPlayback, ChannelCount, Decodable, Sample, SampleRate, Source, Volume,
 };
 use bevy::prelude::*;
 
@@ -179,6 +187,14 @@ sounds! {
 }
 
 impl Sound {
+    /// Whether, asked for again from where it's still playing, it's struck
+    /// up again from its start (the one source, its last playing cut short)
+    /// rather than played afresh over itself: what's heard over and over
+    /// from one place, faster than it dies away (a machine gun's shots).
+    pub fn struck_up(self) -> bool {
+        matches!(self, Sound::SmgFire | Sound::GunFire | Sound::DryFire | Sound::Indicator)
+    }
+
     /// Something made of `stuff` knocked.
     pub fn thud(stuff: Stuff) -> Sound {
         match stuff {
@@ -314,22 +330,181 @@ const RATE: u32 = 48_000;
 const SPAN: usize = 512;
 
 /// A sound decoded once, as it's loaded: one channel at [`RATE`] (every file
-/// is the same on both sides; the mixer places it anyway).
+/// is the same on both sides; the mixer places it anyway). With a
+/// [`Control`], one playing of it that the game goes on steering as it
+/// plays ([`Pcm::steered`]): each such is an asset of its own (the samples
+/// shared), since a sound's only handed to the mixer by its asset.
 #[derive(Asset, TypePath, Clone, Debug)]
-pub struct Pcm(Arc<[f32]>);
+pub struct Pcm(Arc<[f32]>, Option<Arc<Control>>);
+
+impl Pcm {
+    /// This sound, to be played steered by `control`.
+    fn steered(&self, control: &Arc<Control>) -> Pcm {
+        Pcm(self.0.clone(), Some(control.clone()))
+    }
+
+    /// How long it lasts (s).
+    fn seconds(&self) -> f32 {
+        self.0.len() as f32 / RATE as f32
+    }
+}
+
+/// How a sound that's playing is steered from the game, a frame at a time:
+/// how loud and how fast (so how high) it's to be, and how many times it's
+/// been struck up (begun again from its start). What plays it
+/// ([`Playing`]) comes round to the loudness and the speed asked for
+/// smoothly, in a few hundredths of a second, sample by sample: so an
+/// engine's note rises as evenly whatever the frame rate is, and not in a
+/// step each frame. `looped`, it goes round and round; else it's over when
+/// it's played through, a little after ([`LINGER`]), unless it's struck up
+/// again first.
+#[derive(Debug)]
+pub struct Control {
+    volume: AtomicU32,
+    speed: AtomicU32,
+    strikes: AtomicU32,
+    /// Asked to be at what's asked for at once, not by and by (starting up
+    /// again after a silence).
+    snap: AtomicBool,
+    looped: bool,
+}
+
+impl Control {
+    pub fn new(looped: bool, volume: f32, speed: f32) -> Arc<Control> {
+        let (volume, speed) = (AtomicU32::new(volume.to_bits()), AtomicU32::new(speed.to_bits()));
+        Arc::new(Control { volume, speed, strikes: AtomicU32::new(0), snap: AtomicBool::new(true), looped })
+    }
+
+    /// To be so loud and so fast from now on.
+    pub fn set(&self, volume: f32, speed: f32) {
+        self.volume.store(volume.to_bits(), Ordering::Relaxed);
+        self.speed.store(speed.to_bits(), Ordering::Relaxed);
+    }
+
+    /// At what's asked for at once.
+    pub fn snap(&self) {
+        self.snap.store(true, Ordering::Relaxed);
+    }
+
+    /// Struck up again: from its start, so loud and so fast.
+    pub fn strike(&self, volume: f32, speed: f32) {
+        self.set(volume, speed);
+        self.strikes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn wanted(&self) -> (f32, f32) {
+        (f32::from_bits(self.volume.load(Ordering::Relaxed)), f32::from_bits(self.speed.load(Ordering::Relaxed)))
+    }
+}
+
+/// A steered sound looks at what's asked of it every so many samples
+/// (under a millisecond), and comes this share of the rest of the way to
+/// it each time (two thirds of the way in about 20 ms). Struck up again,
+/// what was playing fades out over so many samples (5 ms) rather than
+/// stopping with a click; played through, it's kept so many samples longer
+/// (0.3 s), silent, in case it's struck up again.
+const BLOCK: u32 = 32;
+const GLIDE: f32 = 0.033;
+const FADE: u32 = 240;
+const LINGER: u32 = 14_400;
 
 impl Decodable for Pcm {
     type Decoder = Playing;
 
     fn decoder(&self) -> Playing {
-        Playing { samples: self.0.clone(), at: 0 }
+        let steered = self.1.as_ref().map(|control| {
+            let (gain, speed) = control.wanted();
+            Steered { control: control.clone(), pos: 0.0, gain, speed, want: (gain, speed), strikes: control.strikes.load(Ordering::Relaxed), wait: 0, old: None, linger: LINGER }
+        });
+        Playing { samples: self.0.clone(), at: 0, steered }
     }
 }
 
-/// A [`Pcm`] being played: read out as it goes.
+/// A [`Pcm`] being played: read out as it goes; or, steered
+/// ([`Control`]), read out as fast as it's asked to be just now.
 pub struct Playing {
     samples: Arc<[f32]>,
     at: usize,
+    steered: Option<Steered>,
+}
+
+/// A steered sound as it plays: where it's got to (in samples, and a part
+/// of one), how loud and fast it is just now and is asked to be, how many
+/// times it had been struck up when last it looked, how many samples till
+/// it looks again; what was playing before it was last struck up (where,
+/// how fast, how many samples of fading out are left); and how much longer
+/// it's kept once it's played through.
+struct Steered {
+    control: Arc<Control>,
+    pos: f64,
+    gain: f32,
+    speed: f32,
+    want: (f32, f32),
+    strikes: u32,
+    wait: u32,
+    old: Option<(f64, f32, u32)>,
+    linger: u32,
+}
+
+impl Playing {
+    /// The sound at `pos` samples in (between two, a share of each), going
+    /// round at the end if it's `looped`; past the end, nothing.
+    fn read(samples: &[f32], pos: f64, looped: bool) -> f32 {
+        let (n, i) = (samples.len(), pos as usize);
+        if i >= n {
+            return 0.0;
+        }
+        let next = match i + 1 < n {
+            true => samples[i + 1],
+            false if looped => samples[0],
+            false => 0.0,
+        };
+        samples[i] + (next - samples[i]) * (pos - i as f64) as f32
+    }
+
+    /// The next sample of a steered sound.
+    fn steer(samples: &[f32], s: &mut Steered) -> Option<Sample> {
+        let (n, looped) = (samples.len() as f64, s.control.looped);
+        if n < 1.0 {
+            return None;
+        }
+        if s.wait == 0 {
+            s.wait = BLOCK;
+            s.want = s.control.wanted();
+            let strikes = s.control.strikes.load(Ordering::Relaxed);
+            if strikes != s.strikes {
+                // Struck up again: from the start, as it's asked to be, what
+                // was playing fading out under it.
+                s.strikes = strikes;
+                s.old = (s.pos < n).then_some((s.pos, s.speed, FADE));
+                (s.pos, s.gain, s.speed, s.linger) = (0.0, s.want.0, s.want.1, LINGER);
+            } else if s.control.snap.swap(false, Ordering::Relaxed) {
+                (s.gain, s.speed) = s.want;
+            } else {
+                s.gain += (s.want.0 - s.gain) * GLIDE;
+                s.speed += (s.want.1 - s.speed) * GLIDE;
+            }
+        }
+        s.wait -= 1;
+        let mut out = Self::read(samples, s.pos, looped) * s.gain;
+        if let Some((pos, speed, left)) = &mut s.old {
+            out += Self::read(samples, *pos, false) * s.gain * (*left as f32 / FADE as f32);
+            (*pos, *left) = (*pos + *speed as f64, *left - 1);
+            if *left == 0 {
+                s.old = None;
+            }
+        }
+        s.pos += s.speed.max(0.0) as f64;
+        if looped {
+            s.pos %= n;
+        } else if s.pos >= n {
+            if s.linger == 0 {
+                return None;
+            }
+            s.linger -= 1;
+        }
+        Some(out)
+    }
 }
 
 impl Iterator for Playing {
@@ -337,12 +512,18 @@ impl Iterator for Playing {
 
     #[inline]
     fn next(&mut self) -> Option<Sample> {
+        if let Some(steered) = &mut self.steered {
+            return Self::steer(&self.samples, steered);
+        }
         let sample = self.samples.get(self.at).copied();
         self.at += sample.is_some() as usize;
         sample
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.steered.is_some() {
+            return (0, None);
+        }
         let left = self.samples.len() - self.at;
         (left, Some(left))
     }
@@ -350,6 +531,11 @@ impl Iterator for Playing {
 
 impl Source for Playing {
     fn current_span_len(&self) -> Option<usize> {
+        // (Steered, it's the one rate all through: its speed is its own
+        // doing, not the mixer's.)
+        if self.steered.is_some() {
+            return None;
+        }
         Some((SPAN - self.at % SPAN).min(self.samples.len() - self.at))
     }
 
@@ -362,6 +548,9 @@ impl Source for Playing {
     }
 
     fn total_duration(&self) -> Option<Duration> {
+        if self.steered.is_some() {
+            return None;
+        }
         Some(Duration::from_secs_f64(self.samples.len() as f64 / RATE as f64))
     }
 }
@@ -394,7 +583,7 @@ fn decode(bytes: Vec<u8>) -> Pcm {
     let rate = decoder.sample_rate().get();
     let samples: Vec<f32> = decoder.collect();
     let mono: Vec<f32> = samples.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect();
-    Pcm(resample(&mono, rate, RATE).into())
+    Pcm(resample(&mono, rate, RATE).into(), None)
 }
 
 /// `samples` at `from` per second, at `to` per second instead (cubic
@@ -430,13 +619,40 @@ impl SfxAssets {
     pub(crate) fn none() -> SfxAssets {
         SfxAssets(vec![Handle::default(); Sound::ALL.len() + 2 * Species::COUNT])
     }
+
+    /// [`SfxAssets::none`] in `world`, and a second of silence for every
+    /// one of them to be, as though it were loaded.
+    pub(crate) fn silent(world: &mut World) {
+        let mut pcms = Assets::<Pcm>::default();
+        let _ = pcms.insert(&Handle::default(), Pcm(vec![0.0; RATE as usize].into(), None));
+        world.insert_resource(pcms);
+        world.insert_resource(SfxAssets::none());
+    }
 }
 
-/// A one-off sound playing: which file, since when.
+/// A one-off sound playing: which file, since when. One that's struck up
+/// again rather than played afresh over itself ([`Sound::struck_up`]):
+/// where it's heard from (none: at the listener), what steers it, and
+/// until when it can still be struck up (it's kept a little after it's
+/// played through).
 #[derive(Component)]
 struct Voice {
     clip: usize,
     since: f32,
+    again: Option<(Option<Vec3>, Arc<Control>, f32)>,
+}
+
+/// One of these sounds asked for again from where it's still playing
+/// (within so far, m) is that one struck up again.
+const SAME_PLACE: f32 = 3.0;
+
+/// What steers one of the sounds that go on and on ([`Loop`]), and how long
+/// it's had nothing to be heard (s: it's paused a moment after, once it's
+/// faded out).
+#[derive(Component)]
+struct Tuned {
+    control: Arc<Control>,
+    quiet: f32,
 }
 
 /// One of the sounds that go on and on.
@@ -506,12 +722,16 @@ fn load(mut commands: Commands, server: Res<AssetServer>) {
     });
     let files = Sound::ALL.iter().map(|s| s.file().to_string()).chain(cries);
     let handles: Vec<Handle<Pcm>> = files.map(|file| server.load(format!("sfx/{file}.ogg"))).collect();
-    for (kind, sound) in Loop::ALL {
-        let settings = PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)).paused();
-        commands.spawn((kind, AudioPlayer(handles[sound as usize].clone()), settings));
+    // (Each is given its sound to play once that's loaded: [`loops`].)
+    for (kind, _) in Loop::ALL {
+        commands.spawn((kind, Tuned { control: Control::new(true, 0.0, 1.0), quiet: 1.0 }));
     }
     commands.insert_resource(SfxAssets(handles));
 }
+
+/// One that's struck up again can be for so long after it's played through
+/// (s: a little less than it's kept, [`LINGER`]).
+const STRIKE_BY: f32 = 0.2;
 
 /// Start the sounds asked for this frame: those that would be heard, the
 /// oldest of one sound giving way when there'd be too many of it, the oldest
@@ -521,7 +741,8 @@ fn start(
     time: Res<Time>,
     mut sfx: ResMut<Sfx>,
     assets: Option<Res<SfxAssets>>,
-    voices: Query<(Entity, &Voice)>,
+    mut pcms: Option<ResMut<Assets<Pcm>>>,
+    mut voices: Query<(Entity, &mut Voice)>,
     listener: Query<&GlobalTransform, With<SpatialListener>>,
 ) {
     let Some(assets) = assets else { return };
@@ -540,6 +761,34 @@ fn start(
         if cue.at.is_some_and(|pos| heard(cue.volume, ear.distance(pos)) < QUIET) {
             continue;
         }
+        let volume = cue.volume.clamp(0.0, 2.0);
+        let speed = cue.speed.clamp(0.25, 4.0);
+        // One that's struck up again: the one still playing there, if there
+        // is one, from its start.
+        let struck_up = Sound::ALL.get(cue.clip).is_some_and(|s| s.struck_up());
+        if struck_up {
+            let there = |v: &Voice| match (&v.again, cue.at) {
+                (Some((None, _, until)), None) => now < *until,
+                (Some((Some(was), _, until)), Some(at)) => now < *until && was.distance(at) < SAME_PLACE,
+                _ => false,
+            };
+            if let Some((e, mut voice)) = voices.iter_mut().find(|(_, v)| v.clip == cue.clip && there(v)) {
+                let long = pcms.as_ref().and_then(|p| p.get(&assets.0[cue.clip])).map_or(0.0, Pcm::seconds) / speed;
+                if let Some((was, control, until)) = &mut voice.again {
+                    control.strike(volume, speed);
+                    (*was, *until) = (cue.at, now + long + STRIKE_BY);
+                }
+                voice.since = now;
+                if let Some(pos) = cue.at {
+                    commands.entity(e).try_insert(Transform::from_translation(pos));
+                }
+                if let Some(p) = playing.iter_mut().find(|p| p.1 == e) {
+                    p.0 = now;
+                }
+                playing.sort_by(|a, b| a.0.total_cmp(&b.0));
+                continue;
+            }
+        }
         let same = playing.iter().filter(|p| p.2 == cue.clip).count();
         let oldest = match same >= PER_SOUND {
             true => playing.iter().position(|p| p.2 == cue.clip),
@@ -548,9 +797,23 @@ fn start(
         if let Some(k) = oldest {
             commands.entity(playing.remove(k).1).try_despawn();
         }
-        let volume = Volume::Linear(cue.volume.clamp(0.0, 2.0));
-        let settings = PlaybackSettings::DESPAWN.with_volume(volume).with_speed(cue.speed.clamp(0.25, 4.0));
-        let voice = (Voice { clip: cue.clip, since: now }, AudioPlayer(assets.0[cue.clip].clone()));
+        // (Steered, its loudness and speed are its own doing: one of its
+        // own to play, once the file's loaded; till then, as any other.)
+        // (Not in a world with no sounds loaded at all: a test's.)
+        let steered = pcms.as_ref().and_then(|p| p.get(&assets.0[cue.clip])).filter(|_| struck_up).map(|pcm| {
+            let control = Control::new(false, volume, speed);
+            (pcm.steered(&control), control, pcm.seconds() / speed)
+        });
+        let (voice, settings) = match (steered, &mut pcms) {
+            (Some((pcm, control, long)), Some(pcms)) => {
+                let again = Some((cue.at, control, now + long + STRIKE_BY));
+                ((Voice { clip: cue.clip, since: now, again }, AudioPlayer(pcms.add(pcm))), PlaybackSettings::DESPAWN)
+            }
+            _ => {
+                let settings = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)).with_speed(speed);
+                ((Voice { clip: cue.clip, since: now, again: None }, AudioPlayer(assets.0[cue.clip].clone())), settings)
+            }
+        };
         let id = match cue.at {
             Some(pos) => commands.spawn((voice, settings.with_spatial(true), Transform::from_translation(pos))).id(),
             None => commands.spawn((voice, settings)).id(),
@@ -635,7 +898,7 @@ fn footsteps(
 }
 
 /// The sounds that go on and on: how loud and how high each is now.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn loops(
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
@@ -643,12 +906,26 @@ fn loops(
     driving: Res<Driving>,
     grip: Res<Grip>,
     rides: Query<&Ride>,
-    mut sinks: Query<(&Loop, &mut AudioSink)>,
+    time: Res<Time>,
+    mut commands: Commands,
+    (assets, mut pcms): (Option<Res<SfxAssets>>, ResMut<Assets<Pcm>>),
+    mut sinks: Query<(Entity, &Loop, &mut Tuned, Option<&AudioSink>, Has<AudioPlayer<Pcm>>)>,
 ) {
     let playing = game.playing();
+    let dt = time.delta_secs();
     // (The skateboard ridden, if one is.)
     let board = driving.vehicle.and_then(|e| rides.get(e).ok()).filter(|r| r.v.kind == Kind::Skateboard);
-    for (kind, mut sink) in &mut sinks {
+    for (e, kind, mut tuned, sink, has) in &mut sinks {
+        // (Its sound to play, once that's loaded: one of its own, steered,
+        // going round and round; silent till there's something to hear.)
+        let sound = Loop::ALL.iter().find(|l| l.0 == *kind).unwrap().1;
+        if !has {
+            if let Some(pcm) = assets.as_ref().and_then(|a| pcms.get(&a.0[sound as usize])).map(|pcm| pcm.steered(&tuned.control)) {
+                commands.entity(e).insert((AudioPlayer(pcms.add(pcm)), PlaybackSettings::ONCE.paused()));
+            }
+            continue;
+        }
+        let Some(sink) = sink else { continue };
         // (The skateboard's wheels scrape rather than squeal; the
         // arthropod's feet don't skid.)
         let skids = driving.kind.filter(|k| !matches!(k, Kind::Helicopter | Kind::Skateboard | Kind::Arthropod));
@@ -684,20 +961,33 @@ fn loops(
             Loop::Scrape => board.map_or((0.0, 1.0), |r| scraping(&r.v, r.controls.throttle)),
         };
         let volume = if playing { volume } else { 0.0 };
+        // (How loud and how high it's to be: what plays it comes round to
+        // that smoothly, whatever the frame rate. With nothing to hear it
+        // fades out, and is paused a moment after; stopped with the game,
+        // at once.)
         if volume <= 0.001 {
-            if !sink.is_paused() {
+            tuned.control.set(0.0, speed.clamp(0.3, 3.0));
+            tuned.quiet += dt;
+            if !sink.is_paused() && (tuned.quiet > QUIET_PAUSE || !playing) {
                 sink.pause();
             }
             continue;
         }
-        let sound = Loop::ALL.iter().find(|l| l.0 == *kind).unwrap().1;
-        sink.set_volume(Volume::Linear(volume * sound.volume()));
-        sink.set_speed(speed.clamp(0.3, 3.0));
+        tuned.control.set(volume * sound.volume(), speed.clamp(0.3, 3.0));
+        tuned.quiet = 0.0;
         if sink.is_paused() {
+            // (From silence, at its note at once: not sliding up to it
+            // from wherever it was when last it was heard.)
+            tuned.control.set(0.0, speed.clamp(0.3, 3.0));
+            tuned.control.snap();
             sink.play();
         }
     }
 }
+
+/// One of the sounds that go on and on is paused once it's had nothing to
+/// be heard for this long (s): time for it to fade out.
+const QUIET_PAUSE: f32 = 0.15;
 
 /// How loud (of full, as by itself) and how fast a skateboard's wheels are
 /// heard rolling: louder the faster it goes over the ground, and a little
@@ -800,7 +1090,7 @@ pub(crate) fn boards(
 /// The engine (or rotor) of a vehicle a creature drives, heard from it:
 /// which vehicle that is.
 #[derive(Component)]
-pub(crate) struct Engine(pub Entity);
+pub(crate) struct Engine(pub Entity, Arc<Control>);
 
 /// How loud (of full, as by itself) and how fast the engine of `ride` runs
 /// now: its kind's own, louder and higher with its revs ([`revving`]); the
@@ -827,9 +1117,9 @@ pub(crate) fn engines(
     mut commands: Commands,
     game: Res<GameState>,
     sfx: Res<Sfx>,
-    assets: Option<Res<SfxAssets>>,
+    (assets, mut pcms): (Option<Res<SfxAssets>>, ResMut<Assets<Pcm>>),
     rides: Query<(Entity, &Ride)>,
-    mut running: Query<(Entity, &Engine, Option<&mut SpatialAudioSink>)>,
+    running: Query<(Entity, &Engine)>,
 ) {
     let Some(assets) = assets else { return };
     let heard = |ride: &Ride| {
@@ -837,22 +1127,25 @@ pub(crate) fn engines(
         ride.driver().is_some() && ride.player.is_none() && ride.wrecked.is_none() && sfx.audible(volume * sound.volume(), ride.v.pos)
     };
     let mut have = Vec::new();
-    for (e, engine, sink) in &mut running {
+    for (e, engine) in &running {
         let Some(ride) = rides.get(engine.0).ok().filter(|(_, r)| heard(r)).map(|(_, r)| r) else {
             commands.entity(e).despawn();
             continue;
         };
         have.push(engine.0);
-        let Some(mut sink) = sink else { continue };
+        // (What plays it comes round to this smoothly: [`Control`].)
         let (sound, volume, speed) = engine_of(ride);
         let volume = if game.simulating() { volume } else { 0.0 };
-        sink.set_volume(Volume::Linear(volume * sound.volume()));
-        sink.set_speed(speed.clamp(0.3, 3.0));
+        engine.1.set(volume * sound.volume(), speed.clamp(0.3, 3.0));
     }
     for (e, ride) in rides.iter().filter(|(e, r)| !have.contains(e) && heard(r)) {
-        let (sound, ..) = engine_of(ride);
-        let settings = PlaybackSettings::LOOP.with_spatial(true).with_volume(Volume::Linear(0.0));
-        commands.spawn((Engine(e), AudioPlayer(assets.0[sound as usize].clone()), settings, Transform::from_xyz(0.0, 0.8, 0.0), ChildOf(e)));
+        // (One of its own to play, steered, going round and round, once
+        // the file's loaded; fading in from silence.)
+        let (sound, _, speed) = engine_of(ride);
+        let control = Control::new(true, 0.0, speed.clamp(0.3, 3.0));
+        let Some(pcm) = pcms.get(&assets.0[sound as usize]).map(|pcm| pcm.steered(&control)) else { continue };
+        let settings = PlaybackSettings::ONCE.with_spatial(true);
+        commands.spawn((Engine(e, control), AudioPlayer(pcms.add(pcm)), settings, Transform::from_xyz(0.0, 0.8, 0.0), ChildOf(e)));
     }
 }
 
@@ -934,6 +1227,69 @@ mod tests {
         assert_eq!(playing.current_span_len(), Some(3));
         playing.by_ref().count();
         assert!(playing.is_exhausted());
+    }
+
+    #[test]
+    fn a_steered_sound_comes_round_smoothly_to_the_speed_and_loudness_asked_for() {
+        // A ramp, so what's heard says where in it the playing is: asked to
+        // go twice as fast, it gets there by and by, in steps too small to
+        // hear, however seldom it's asked (once, here: no frame rate comes
+        // into it).
+        let ramp: Arc<[f32]> = (0..RATE * 4).map(|k| k as f32).collect::<Vec<_>>().into();
+        let control = Control::new(true, 1.0, 1.0);
+        let mut playing = Pcm(ramp.clone(), Some(control.clone())).decoder();
+        assert!(playing.current_span_len().is_none() && playing.total_duration().is_none());
+        let first: Vec<f32> = playing.by_ref().take(480).collect();
+        assert!(first.windows(2).all(|w| (w[1] - w[0] - 1.0).abs() < 1e-3), "not at its own speed");
+        control.set(1.0, 2.0);
+        let heard: Vec<f32> = playing.by_ref().take(RATE as usize / 5).collect();
+        let steps: Vec<f32> = heard.windows(2).map(|w| w[1] - w[0]).collect();
+        let jump = steps.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.05, "its speed jumped by {jump}");
+        // (Two thirds of the way in 20 ms or so; there within a fifth of a
+        // second.)
+        let at = |ms: usize| steps[ms * RATE as usize / 1000];
+        assert!(at(2) < 1.2 && (1.5..1.8).contains(&at(20)) && at(190) > 1.99, "{} {} {}", at(2), at(20), at(190));
+        // Louder and quieter likewise; and, asked to, there at once.
+        let flat: Arc<[f32]> = vec![1.0; RATE as usize].into();
+        let control = Control::new(true, 0.0, 1.0);
+        let mut playing = Pcm(flat, Some(control.clone())).decoder();
+        assert!(playing.by_ref().take(100).all(|s| s == 0.0));
+        control.set(0.8, 1.0);
+        let heard: Vec<f32> = playing.by_ref().take(RATE as usize / 5).collect();
+        assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.03) && heard[100] < 0.1 && (heard.last().unwrap() - 0.8).abs() < 0.01);
+        control.set(0.2, 1.0);
+        control.snap();
+        assert!(playing.by_ref().skip(BLOCK as usize).take(100).all(|s| (s - 0.2).abs() < 1e-6));
+        // Going round and round, it never ends.
+        assert_eq!(playing.by_ref().take(3 * RATE as usize).count(), 3 * RATE as usize);
+    }
+
+    #[test]
+    fn a_sound_struck_up_again_starts_over_and_is_kept_a_moment_once_its_played_through() {
+        let ramp: Arc<[f32]> = (0..4800).map(|k| k as f32).collect::<Vec<_>>().into();
+        let control = Control::new(false, 1.0, 1.0);
+        let mut playing = Pcm(ramp, Some(control.clone())).decoder();
+        let heard: Vec<f32> = playing.by_ref().take(2400).collect();
+        assert!((heard[2399] - 2399.0).abs() < 1e-3);
+        // Struck up half way: from the start again, what was playing
+        // fading out under it over a few milliseconds.
+        control.strike(0.5, 1.0);
+        let heard: Vec<f32> = playing.by_ref().take(1200).collect();
+        let k = BLOCK as usize + FADE as usize + 10;
+        assert!(heard[BLOCK as usize + 2] > 1000.0 && (heard[k] - 0.5 * (k - BLOCK as usize) as f32).abs() < 20.0, "{} {}", heard[BLOCK as usize + 2], heard[k]);
+        // Played through, it's silent, and still there to be struck up for
+        // a while; left alone, it's over.
+        let rest: Vec<f32> = playing.by_ref().take(4800).collect();
+        assert!(rest.len() == 4800 && rest[4700] == 0.0);
+        control.strike(1.0, 2.0);
+        let heard: Vec<f32> = playing.by_ref().take(1000).collect();
+        assert!((heard[999] - heard[998] - 2.0).abs() < 1e-3 && heard[999] > 1800.0, "{}", heard[999]);
+        let left = playing.count();
+        assert!((left as i64 - (1400 + LINGER as i64)).abs() < 40, "{left} more samples");
+        // The sounds heard over and over from one place are those; most
+        // aren't.
+        assert!(Sound::SmgFire.struck_up() && !Sound::Explosion.struck_up() && !Sound::Step.struck_up());
     }
 
     #[test]
@@ -1047,8 +1403,57 @@ mod tests {
         w.insert_resource(Driving::default());
         w.insert_resource(PlayerSettings::default());
         w.insert_resource(Grip::default());
+        SfxAssets::silent(&mut w);
         w.run_system_once(boards).unwrap();
+        // (Each of the sounds that go on and on is given its own to play,
+        // steered, once its file's loaded.)
+        for (kind, _) in Loop::ALL {
+            w.spawn((kind, Tuned { control: Control::new(true, 0.0, 1.0), quiet: 1.0 }));
+        }
         w.run_system_once(loops).unwrap();
+        w.flush();
+        assert_eq!(w.query::<(&Loop, &AudioPlayer<Pcm>)>().iter(&w).count(), Loop::ALL.len());
+        assert!(w.query::<&AudioPlayer<Pcm>>().iter(&w).all(|p| w.resource::<Assets<Pcm>>().get(&p.0).is_some_and(|pcm| pcm.1.is_some())));
+        w.run_system_once(loops).unwrap();
+    }
+
+    #[test]
+    fn a_machine_guns_shots_are_one_sound_struck_up_again_each_time() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins).init_resource::<Sfx>().add_systems(Update, start);
+        SfxAssets::silent(app.world_mut());
+        let voices = |app: &mut App, sound: Sound| {
+            let mut q = app.world_mut().query::<&Voice>();
+            let strikes = |v: &Voice| v.again.as_ref().map_or(0, |a| a.1.strikes.load(Ordering::Relaxed));
+            q.iter(app.world()).filter(|v| v.clip == sound as usize).map(strikes).collect::<Vec<u32>>()
+        };
+        // Ten shots from one place (moving a little, as whoever shoots
+        // does), a few frames apart: one sound, struck up nine times more.
+        for k in 0..10 {
+            app.world_mut().resource_mut::<Sfx>().cue(Sound::SmgFire, Some(Vec3::new(10.0 + 0.2 * k as f32, 1.0, 0.0)), 1.0, 1.0);
+            app.update();
+            app.update();
+        }
+        assert_eq!(voices(&mut app, Sound::SmgFire), [9]);
+        let mut q = app.world_mut().query::<(&Voice, &Transform)>();
+        assert!(q.iter(app.world()).all(|(_, t)| (t.translation.x - 11.8).abs() < 1e-3), "it didn't go with them");
+        // Someone else's, across the way: theirs is another; and the
+        // player's own (heard at the listener) another again.
+        app.world_mut().resource_mut::<Sfx>().cue(Sound::SmgFire, Some(Vec3::new(-10.0, 1.0, 0.0)), 1.0, 1.0);
+        app.update();
+        for _ in 0..2 {
+            app.world_mut().resource_mut::<Sfx>().play(Sound::SmgFire);
+            app.update();
+        }
+        let mut all = voices(&mut app, Sound::SmgFire);
+        all.sort();
+        assert_eq!(all, [0, 1, 9]);
+        // Other sounds are played afresh each time, over themselves.
+        for _ in 0..3 {
+            app.world_mut().resource_mut::<Sfx>().at(Sound::Thud, Vec3::X * 5.0);
+            app.update();
+        }
+        assert_eq!(voices(&mut app, Sound::Thud), [0, 0, 0]);
     }
 
     #[test]

@@ -48,8 +48,9 @@
 //!   weapons), unitweapons (those they may carry: a list, or none), points
 //!   (flags captured that win), hold (s holding the hill that win), reverse
 //!   (0|1: the bases swapped), respawn (0|1: units killed come back) and
-//!   respawnafter (s)), alert (m: how near those of its side are told of
-//!   someone noticed; 0, no one), toughness
+//!   respawnafter (s)), vehiclesafter (s: a base's wrecked vehicle parked
+//!   again so long after; 0 never), alert (m: how near those of its side
+//!   are told of someone noticed; 0, no one), toughness
 //!   (how many times as much they take), health (the player's full health),
 //!   armed (their share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
@@ -1082,7 +1083,7 @@ fn apply_preset(
         mode.points = n as u32;
     }
     let m = &mut *mode;
-    for (key, value) in [("hold", &mut m.hold), ("respawnafter", &mut m.respawn_after)] {
+    for (key, value) in [("hold", &mut m.hold), ("respawnafter", &mut m.respawn_after), ("vehiclesafter", &mut m.vehicles_after)] {
         if let Some(n) = shot.num(key) {
             *value = n;
         }

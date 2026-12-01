@@ -65,6 +65,10 @@ pub use crate::structures::{Joint, Shape, Stuff};
 /// standing on one. A 1.5 m crate is about as heavy as can be shoved.
 pub const PUSH_FORCE: f32 = 1500.0;
 pub const CHARACTER_MASS: f32 = 80.0;
+/// A character standing on a prop weighs on it with no more than this many
+/// times the prop's own weight: on anything of 8 kg or more, all of its
+/// own.
+const WEIGH_MOST: f32 = 10.0;
 /// Contacts are made this far out, so resting bodies keep theirs.
 const MARGIN: f32 = 0.01;
 /// A body come through a warp this far (m) into what's fixed at the far
@@ -1604,6 +1608,13 @@ impl Physics {
         self.world.insert(body, collider).0
     }
 
+    /// How far across each way `body`'s box is, from its middle (its first
+    /// collider's, if that's a box).
+    pub fn half(&self, body: RigidBodyHandle) -> Option<Vec3> {
+        let c = *self.world.bodies.get(body)?.colliders().first()?;
+        self.world.colliders.get(c)?.shape().as_cuboid().map(|c| c.half_extents)
+    }
+
     /// Hangs ragdoll part `b` from `a` by a ball joint at `at` (in the
     /// world): free to turn as they are now, up to `swing` (radians) about
     /// each axis either way, and never touching each other.
@@ -2851,6 +2862,11 @@ pub fn press(physics: &mut Physics, touches: &[Touch], up: Vec3, body: impl Fn(u
         let Some(b) = physics.world.bodies.get_mut(h).filter(|b| b.is_dynamic()) else { continue };
         if n > 0.0 {
             let weight = if up == Vec3::Y { Vec3::NEG_Y * (mass * gee()) } else { field.accel(feet / n) * mass };
+            // (No more than so many times the prop's own: all of a
+            // character's weight on the corner of something small and
+            // light spun it and shot it out from underfoot, through the
+            // floor as often as not.)
+            let weight = weight * (WEIGH_MOST * b.mass() / mass).min(1.0);
             b.add_force_at_point(weight, feet / n, true);
         }
         if let Some((t, up)) = shove {
@@ -3843,6 +3859,41 @@ pub(crate) mod tests {
                 let Some(solid) = physics.solid(b, s) else { continue };
                 let (ps, pb) = closest_segment_box(p.pos - Vec3::Y * HALF, p.pos + Vec3::Y * HALF, &solid);
                 assert!(ps.distance(pb) > RADIUS - 0.05, "player inside the prop: {} vs {solid:?}", p.pos);
+            }
+        }
+    }
+
+    #[test]
+    fn small_props_walked_over_arent_shot_out_from_underfoot() {
+        for stuff in [Stuff::Wood, Stuff::Steel] {
+            for size in [0.08f32, 0.15, 0.25, 0.4] {
+                for off in [0.0f32, 0.12, 0.25] {
+                    let mut physics = world(floor(16, 1.0, 0.0));
+                    let shape = Shape::Box(Vec3::splat(size));
+                    let b = physics.add(shape, stuff, Vec3::new(2.0, size * 0.5, off), Quat::IDENTITY);
+                    run(&mut physics, 0.5);
+                    let mut p = player_at(Vec3::new(0.0, HALF + RADIUS, 0.0), -std::f32::consts::FRAC_PI_2);
+                    let mut cw = CollisionWorld::new(floor(16, 1.0, 0.0), 1.0);
+                    let settings = crate::PlayerSettings::default();
+                    let me = physics.add_mover(Mover::Character { half: HALF, radius: RADIUS, cylinder: false });
+                    physics.place(me, p.pos, p.frame.0);
+                    let (mut fastest, mut spin) = (0.0f32, 0.0f32);
+                    for _ in 0..150 {
+                        *cw.boxes_mut() = physics.solid(b, shape).into_iter().collect();
+                        player::step_eased(&mut p, &mut cw, &settings, MoveInput { dir: Vec2::Y, ..default() }, 0.0, DT);
+                        press(&mut physics, &p.touches, p.up(), |_| Some(b), CHARACTER_MASS, PUSH_FORCE, DT);
+                        physics.move_to(me, p.pos, p.frame.0);
+                        physics.step(DT);
+                        physics.clear_pushes(b);
+                        let body = &physics.world.bodies[b];
+                        (fastest, spin) = (fastest.max(body.linvel().length()), spin.max(body.angvel().length()));
+                    }
+                    // No faster than it's walked into (kicked along, at
+                    // most), still on the floor, and the walker got by.
+                    let what = format!("{stuff:?} {size} m, {off} m off the way: {fastest} m/s, {spin} rad/s, at {}", at(&physics, b));
+                    assert!(fastest < 1.1 * settings.walk_speed.max(5.0) && spin < 40.0, "{what}");
+                    assert!((at(&physics, b).y - size * 0.5).abs() < 0.02, "{what}");
+                }
             }
         }
     }
