@@ -39,7 +39,13 @@
 //!   through one `=`), creaturefall (0|1: hard landings hurt creatures as
 //!   they do the player; off by default), friendlyfire (0|1: shots, blasts and blades
 //!   hurt their own side too; off by default), oob (warp|kill|nothing: what
-//!   falling off the bottom of the world does; warp by default), toughness
+//!   falling off the bottom of the world does; warp by default), game
+//!   (goal|skirmish|flags, or ctf: what the world's played as, see
+//!   `modes`; between two teams: units (how many each has, or B,R for blue
+//!   and red), initial (the share there from the start), over (s: the rest
+//!   arrive over so long), mix (kind:weight,... what they are, e.g.
+//!   walker:3,brute:1; the rest none), unitsarmed (their share with
+//!   weapons), points (flags captured that win)), toughness
 //!   (how many times as much they take), health (the player's full health),
 //!   armed (their share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
@@ -293,6 +299,9 @@
 //!   it, how far any on it is turned from the way up there) spawned
 //!   driving seat sway speed gear
 //!   revs up near wear burning lamps lid props joins edits note error frozen
+//!   match (how a game between two teams stands: in a skirmish each team's
+//!   alive+to come, in capture the flag its points; who won; the flags, and
+//!   the last news)
 //!   free glider rope chain (the ball and chain cannon's: in, or how much
 //!   chain's out, taut or winding, the ball's place and how far it is)
 //!   menus physics slowest warps (each warp's end, by entity: its middle,
@@ -1030,8 +1039,41 @@ fn apply_preset(
     mut enemy_settings: ResMut<EnemySettings>,
     mut spawn: ResMut<SpawnSettings>,
     mut windows: Query<&mut Window>,
-    mut physics: ResMut<PhysicsSettings>,
+    (mut physics, mut mode): (ResMut<PhysicsSettings>, ResMut<crate::modes::ModeSettings>),
 ) {
+    // How it's played, and the teams.
+    if let Some(v) = shot.get("game") {
+        match crate::modes::Mode::named(v) {
+            Some(m) => mode.mode = m,
+            None => warn!("game: no game mode {v}"),
+        }
+    }
+    if let Some(v) = shot.get("units") {
+        let n: Vec<u32> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+        match n[..] {
+            [both] => mode.units = [both; 2],
+            [blue, red] => mode.units = [blue, red],
+            _ => warn!("units: {v} isn't a number, or two"),
+        }
+    }
+    if let Some(v) = shot.get("mix") {
+        mode.mix = [0; Species::COUNT];
+        for pair in v.split(',') {
+            match pair.split_once(':').and_then(|(kind, weight)| Some((Species::named(kind)?, weight.parse().ok()?))) {
+                Some((species, weight)) => mode.mix[species as usize] = weight,
+                None => warn!("mix: {pair} isn't kind:weight"),
+            }
+        }
+    }
+    let m = &mut *mode;
+    for (key, value) in [("initial", &mut m.initial), ("over", &mut m.over), ("unitsarmed", &mut m.armed)] {
+        if let Some(n) = shot.num(key) {
+            *value = n;
+        }
+    }
+    if let Some(n) = shot.num("points") {
+        mode.points = n as u32;
+    }
     for pair in shot.get("rapier").unwrap_or("").split(',') {
         let Some((name, value)) = pair.split_once(':') else { continue };
         if !value.parse().is_ok_and(|v| physics.set(name, v)) {
@@ -1863,7 +1905,7 @@ fn shoot(
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving, mut edits): (ResMut<SpawnSettings>, Res<Driving>, ResMut<crate::edit::Edits>),
     (creatures, onlookers, warp_ends): (Query<&Creature>, Query<&Onlooker>, Query<(Entity, &crate::warps::Warp)>),
-    (mut exit, mut egui, pictures, places): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>, Places),
+    (mut exit, mut egui, pictures, places, rules): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>, Places, Res<crate::modes::Match>),
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
     game.menu_open = shot.menu || game.error.is_some();
@@ -2175,6 +2217,7 @@ fn shoot(
             ("note", format!("note {:?}", spawn.note.as_ref().map(|n| n.0.as_str()))),
             ("error", format!("error {:?}", game.error)),
             ("frozen", format!("frozen {}", game.frozen)),
+            ("match", format!("match {}", rules.standing())),
             ("free", format!("free {:.2?}", player.free.map(|f| f.pos))),
             ("glider", format!("glider {:.2?}", player.glider.map(|g| (g.airspeed, g.bank, g.attack)))),
             ("rope", format!("rope {:.2?}", player.rope.map(|r| (r.length, r.taut)))),

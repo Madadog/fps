@@ -47,6 +47,10 @@
 //! Enemies go after the player and the allies, allies after the enemies;
 //! with none about, allies keep near the player. No one hurts their own side,
 //! except those on no side: each in a colour of its own, they go for anyone.
+//! In a game between two teams ([`crate::modes`]) each is told where to go
+//! while it has no one to fight ([`Order`], [`Brain::march`]): there rather
+//! than wandering or keeping near the player, and, carrying a flag home,
+//! there whoever it sees on the way.
 //!
 //! Walkers drive, if the settings say so ([`EnemySettings::drive`]): after
 //! someone well off (or, an ally, the player gone well off or driving
@@ -1007,6 +1011,16 @@ pub enum Who {
     Creature(Entity),
 }
 
+impl Who {
+    /// The creature it is, if it's one.
+    pub fn creature(self) -> Option<Entity> {
+        match self {
+            Who::Creature(e) => Some(e),
+            Who::Player => None,
+        }
+    }
+}
+
 #[derive(Resource, Clone, Debug, PartialEq)]
 pub struct EnemySettings {
     /// Whether a new world has the fighting kinds in it (enemies), and the
@@ -1071,6 +1085,19 @@ impl EnemySettings {
     pub fn fighters(&self) -> u32 {
         Species::ALL.into_iter().filter(|s| s.fights()).map(|s| self.count[s as usize]).sum()
     }
+}
+
+/// Somewhere a creature's been told to go while it has no one to fight (a
+/// team's unit: [`crate::modes`]): where its middle would be standing
+/// there, the cell that's in, and how near is there (m). `urgent`: it goes
+/// there whoever it sees on the way, and fights no one (carrying a flag
+/// home).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Order {
+    pub at: Vec3,
+    pub cell: Option<u32>,
+    pub near: f32,
+    pub urgent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1524,6 +1551,8 @@ pub struct Brain {
     went: Option<Map>,
     /// An ally on its way back to the player.
     following: bool,
+    /// Where it's been told to go, with no one to fight ([`Order`]).
+    pub order: Option<Order>,
     cooldown: f32,
     /// Flashing from a hit (s left).
     pub hurt: f32,
@@ -1721,6 +1750,7 @@ impl Brain {
             seen_through: None,
             went: None,
             following: false,
+            order: None,
             cooldown: 0.0,
             hurt: 0.0,
             flinches: Vec::new(),
@@ -2730,8 +2760,9 @@ impl Brain {
             return out;
         }
 
-        // Look about now and then.
-        if self.look <= 0.0 {
+        // Look about now and then (not with somewhere to be whoever's about).
+        let urgent = self.order.is_some_and(|o| o.urgent);
+        if self.look <= 0.0 && !urgent {
             self.look = rand(rng, 0.15, 0.25);
             let noticed = self.notice(s, cfg);
             self.aware = noticed.is_some();
@@ -2768,7 +2799,7 @@ impl Brain {
         }
         // What it was after may be gone (killed), or on its own side (hurt
         // by friendly fire: it doesn't turn on them).
-        let quarry = self.quarry.filter(|_| self.hunting()).and_then(|who| s.find(who)).filter(|q| self.side.hostile(q.side));
+        let quarry = self.quarry.filter(|_| self.hunting() && !urgent).and_then(|who| s.find(who)).filter(|q| self.side.hostile(q.side));
         if self.hunting() && quarry.is_none() {
             self.calm();
             self.look = 0.0;
@@ -3375,8 +3406,7 @@ impl Brain {
             _ if car.is_some() => car,
             Some(_) if kiting || (shooting && to.length() < STAND_OFF) => None,
             Some(q) => self.chase(s, &q, self.in_the_open(), flat),
-            None if self.side == Side::Ally => self.keep_up(s),
-            None => self.wander(s, rng),
+            None => self.idle_goal(s, rng),
         };
 
         let mut input = MoveInput::default();
@@ -3490,7 +3520,7 @@ impl Brain {
     fn drive_after(&self, s: &Senses, quarry: Option<Target>) -> Option<Target> {
         match quarry {
             Some(q) => Some(q),
-            None if self.side == Side::Ally => s.targets.first().copied(),
+            None if self.side == Side::Ally && self.order.is_none() => s.targets.first().copied(),
             None => None,
         }
     }
@@ -3520,7 +3550,7 @@ impl Brain {
             let driven = c.driver.is_some() || c.claimed.is_some_and(|by| Some(by) != me);
             driven && c.room > c.riders.iter().filter(|r| Some(**r) != me).count() && welcome(c)
         };
-        let join = (self.side == Side::Ally && quarry.is_none())
+        let join = (self.side == Side::Ally && quarry.is_none() && self.order.is_none())
             .then(|| s.vehicles.iter().filter(ride).find(|c| c.driver == Some(Who::Player) && c.pos.distance(pos) < DRIVE.1))
             .flatten();
         let goal = self.drive_after(s, quarry).filter(|g| {
@@ -4036,10 +4066,28 @@ impl Brain {
         true
     }
 
-    /// Where to go with no one to fight: after the player, on their side;
-    /// wandering, otherwise.
+    /// Where to go with no one to fight: where it's been told to, if
+    /// anywhere; after the player, on their side; wandering, otherwise.
     fn idle_goal(&mut self, s: &mut Senses, rng: &mut Rng) -> Option<Vec3> {
+        if self.order.is_some() {
+            return self.march(s);
+        }
         if self.side == Side::Ally { self.keep_up(s) } else { self.wander(s, rng) }
+    }
+
+    /// On its way to where it's been told to go ([`Order`]: none, or there
+    /// already: staying put): straight there in plain view, else by its
+    /// route, as after someone.
+    fn march(&mut self, s: &mut Senses) -> Option<Vec3> {
+        let o = self.order?;
+        let (flat, rise) = apart(s.world, self.body.pos, o.at);
+        if flat < o.near && rise.abs() < 2.5 {
+            self.route.clear();
+            return None;
+        }
+        let sees = flat < 40.0 && s.world.warps.stop(self.eye(), o.at).is_none() && s.world.clear(self.eye(), o.at);
+        let there = Target { who: Who::Player, side: self.side, pos: o.at, head: o.at, vel: Vec3::ZERO, cell: o.cell, species: None, afraid: false, ready: false };
+        self.chase(s, &there, sees, flat)
     }
 
     /// Those it would go for (but those in `struck`) within `reach` of it,
@@ -4494,7 +4542,13 @@ impl Brain {
             }
             None => {
                 self.pose = 0.0;
-                if self.side == Side::Ally { self.keep_up(s) } else { None }
+                if self.order.is_some() {
+                    self.march(s)
+                } else if self.side == Side::Ally {
+                    self.keep_up(s)
+                } else {
+                    None
+                }
             }
         };
         if self.go(s.world, goal, speed, dt) && self.noise <= 0.0 {
@@ -5519,7 +5573,7 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
 
 /// What an armed enemy carries: mostly a pistol or javelins, sometimes
 /// something worse.
-fn arms(rng: &mut Rng) -> Weapon {
+pub(crate) fn arms(rng: &mut Rng) -> Weapon {
     const ODDS: [(Weapon, usize); 10] = [
         (Weapon::Gun, 30),
         (Weapon::Javelin, 22),
@@ -5542,15 +5596,39 @@ fn arms(rng: &mut Rng) -> Weapon {
     Weapon::Gun
 }
 
+/// Where one of `species` put down in the cell `home` stands, and how: a
+/// little aside from its middle across the ground (up to `spread` m each
+/// way), upright as up is there.
+pub fn footing(current: &CurrentWorld, home: u32, species: Species, spread: f32, rng: &mut Rng) -> (Vec3, Frame) {
+    let (eye, frame) = (current.cell_eye(home), Frame::upright(current.up(current.cell_eye(home))));
+    let jitter = frame.out(Vec3::new(rand(rng, -spread, spread), 0.0, rand(rng, -spread, spread)));
+    let pos = match species {
+        Species::Fly => eye + current.up(eye) * rand(rng, 0.0, 1.0),
+        _ => eye - current.up(eye) * player::EYE,
+    };
+    // (Where up isn't the same everywhere, as high over the ground there as
+    // it would be here, and upright there: round a small ball, or off the
+    // edge of a block, the ground's turned.)
+    match &current.level {
+        Level::Procedural(w) if !w.pull.level() => {
+            let (height, pull) = (w.pull.height(pos), w.pull.at(pos + jitter));
+            (pos + jitter - pull.up * (pull.height - height), Frame::upright(pull.up))
+        }
+        _ => (pos + jitter, frame),
+    }
+}
+
 /// Scatter the creatures through a newly generated world: the enemies away
 /// from the start, the wildlife anywhere (sheep and pigeons in little
-/// flocks).
+/// flocks). Played between two teams ([`crate::modes`]), the fighting kinds
+/// are the teams' alone: none are scattered.
 fn populate(
     mut commands: Commands,
     current: Res<CurrentWorld>,
     settings: Res<EnemySettings>,
     assets: Res<CreatureAssets>,
     mut rng: ResMut<CreatureRng>,
+    teams: Option<Res<crate::modes::Match>>,
 ) {
     rng.0 = Rng::new(current.settings.seed ^ 0x0E4E_31E5);
     let cells = current.spawn_cells();
@@ -5561,7 +5639,8 @@ fn populate(
     let rng = &mut rng.0;
     let s = &*settings;
     // (Only the kinds switched on.)
-    let on = |species: Species| if species.fights() { s.generate_enemies } else { s.generate_neutrals };
+    let teams = teams.is_some_and(|m| m.mode.teams());
+    let on = |species: Species| if species.fights() { s.generate_enemies && !teams } else { s.generate_neutrals };
     for species in Species::ALL.into_iter().filter(|s| on(*s)) {
         // Where the flock is, for those that go about in one.
         let flock = if matches!(species, Species::Sheep | Species::Pigeon) { 4 } else { 1 };
@@ -5573,22 +5652,7 @@ fn populate(
             }
             // (Standing the way up is there, a little aside across the
             // ground.)
-            let (eye, frame) = (current.cell_eye(home), Frame::upright(current.up(current.cell_eye(home))));
-            let jitter = frame.out(Vec3::new(rand(rng, -0.8, 0.8), 0.0, rand(rng, -0.8, 0.8)) * if flock > 1 { 1.6 } else { 1.0 });
-            let pos = match species {
-                Species::Fly => eye + current.up(eye) * rand(rng, 0.0, 1.0),
-                _ => eye - current.up(eye) * player::EYE,
-            };
-            // (Where up isn't the same everywhere, as high over the ground
-            // there as it would be here, and upright there: round a small
-            // ball, or off the edge of a block, the ground's turned.)
-            let (pos, frame) = match &current.level {
-                Level::Procedural(w) if !w.pull.level() => {
-                    let (height, pull) = (w.pull.height(pos), w.pull.at(pos + jitter));
-                    (pos + jitter - pull.up * (pull.height - height), Frame::upright(pull.up))
-                }
-                _ => (pos + jitter, frame),
-            };
+            let (pos, frame) = footing(&current, home, species, if flock > 1 { 0.8 * 1.6 } else { 0.8 }, rng);
             // Some armed (ghosts all are, with their own).
             let weapon = if rand(rng, 0.0, 1.0) < s.armed { arms(rng) } else { Weapon::Empty };
             let brain = Brain::new(species, pos, s.toughness, rng).with_weapon(weapon);
@@ -6861,6 +6925,54 @@ mod tests {
         let who = Who::Creature(Entity::from_raw_u32(id).unwrap());
         let (pos, head) = (p.pos, p.eye());
         Target { who, side, pos, head, vel: Vec3::ZERO, cell: Some(cell), species: Some(Species::Walker), afraid: false, ready: false }
+    }
+
+    #[test]
+    fn one_with_an_order_goes_there_on_either_side_and_only_the_urgent_pass_up_a_fight() {
+        let (current, mut world) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let (start, goal) = (current.start(), current.goal());
+        let there = standing(&current, goal).pos;
+        // (The player well out of it.)
+        let mut player = standing(&current, start);
+        player.pos.y += 500.0;
+        for side in [Side::Ally, Side::Enemy] {
+            let mut rng = Rng::new(5);
+            let mut b = Brain::new(Species::Walker, standing(&current, start).pos, 1.0, &mut rng).with_side(side);
+            b.order = Some(Order { at: there, cell: Some(goal), near: 1.0, urgent: false });
+            // Through the maze to where it's told, and it stays there.
+            let mut t = 0.0;
+            while b.body.pos.distance(there) > 1.2 || t < 5.0 {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                b.think(&mut senses, &cfg, &mut rng, DT);
+                t += DT;
+                assert!(t < 200.0, "{side:?}: got to {} on the way to {there}", b.body.pos);
+            }
+            for _ in 0..(3.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                b.think(&mut senses, &cfg, &mut rng, DT);
+            }
+            assert!(b.body.pos.distance(there) < 1.2 && !b.hunting(), "{side:?}: wandered off to {}", b.body.pos);
+        }
+        // Someone to fight in view on the way: it goes for them, unless
+        // it's to get there whoever's about.
+        let (a, b, _) = neighbours(&current, true).into_iter().find(|n| n.0 == start || n.1 == start).unwrap();
+        let enemy = creature_at(&current, if a == start { b } else { a }, Side::Enemy, 7);
+        for urgent in [false, true] {
+            let mut rng = Rng::new(5);
+            let mut b = Brain::new(Species::Walker, standing(&current, start).pos, 1.0, &mut rng).with_side(Side::Ally);
+            b.order = Some(Order { at: there, cell: Some(goal), near: 1.0, urgent });
+            let d = enemy.pos - b.body.pos;
+            b.body.yaw = (-d.x).atan2(-d.z);
+            let mut fought = false;
+            for _ in 0..(4.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                senses.targets.push(enemy);
+                let out = b.think(&mut senses, &cfg, &mut rng, DT);
+                fought |= b.hunting() || out.attack.is_some() || out.spotted;
+            }
+            assert_eq!(fought, !urgent, "urgent {urgent}: hunting {:?}", b.quarry);
+        }
     }
 
     #[test]

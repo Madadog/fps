@@ -24,6 +24,7 @@ mod hands;
 mod javelin;
 mod lamps;
 mod models;
+mod modes;
 mod overlay;
 mod physics;
 mod pickups;
@@ -113,7 +114,7 @@ fn main() {
         .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
         .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin))
         .add_plugins(warp_copies::WarpCopiesPlugin)
-        .add_plugins(facing::FacingPlugin)
+        .add_plugins((facing::FacingPlugin, modes::ModePlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -759,6 +760,7 @@ impl PlayerSettings {
 pub enum MenuTab {
     #[default]
     World,
+    Mode,
     Player,
     Mobility,
     Weapons,
@@ -772,8 +774,9 @@ pub enum MenuTab {
 }
 
 impl MenuTab {
-    pub const ALL: [MenuTab; 11] = [
+    pub const ALL: [MenuTab; 12] = [
         MenuTab::World,
+        MenuTab::Mode,
         MenuTab::Player,
         MenuTab::Mobility,
         MenuTab::Weapons,
@@ -789,6 +792,7 @@ impl MenuTab {
     pub fn name(self) -> &'static str {
         match self {
             MenuTab::World => "World",
+            MenuTab::Mode => "Game mode",
             MenuTab::Player => "Player",
             MenuTab::Mobility => "Mobility",
             MenuTab::Weapons => "Weapons",
@@ -818,7 +822,7 @@ impl MenuTab {
     /// One of the pages of settings (which can be put back to how they
     /// were at the start).
     pub fn settings(self) -> bool {
-        !matches!(self, MenuTab::World | MenuTab::Controls)
+        !matches!(self, MenuTab::World | MenuTab::Mode | MenuTab::Controls)
     }
 }
 
@@ -1555,7 +1559,7 @@ pub(crate) fn regenerate(
     mut clear: ResMut<ClearColor>,
     mut fog: Query<&mut DistanceFog>,
     mut lamp: Query<&mut PointLight, With<PlayerLight>>,
-    sky: Res<sky::Sky>,
+    (sky, mode, mut rules): (Res<sky::Sky>, Res<modes::ModeSettings>, ResMut<modes::Match>),
     mut images: ResMut<Assets<Image>>,
 ) {
     if !game.regenerate {
@@ -1661,25 +1665,32 @@ pub(crate) fn regenerate(
         triangles,
         vertices,
     };
+    // How it's played: to its goal, or between two teams, where the goal
+    // would be the other team's base (which [`modes`] marks, with the
+    // player's own).
+    *rules = modes::Match::new(&mode, &current);
     let goal = current.goal_position();
-    commands.spawn((
-        MazeEntity,
-        Goal { base: goal },
-        Mesh3d(assets.goal_mesh.clone()),
-        MeshMaterial3d(assets.goal_material.clone()),
-        Transform::from_translation(goal),
-        children![(
-            PointLight {
-                color: Color::srgb(1.0, 0.8, 0.4),
-                intensity: 150_000.0,
-                range: 14.0,
-                shadow_maps_enabled: false,
-                ..default()
-            },
-            Transform::default(),
-        )],
-    ));
-    if !settings.enclosed() {
+    let teams = rules.mode.teams();
+    if !teams {
+        commands.spawn((
+            MazeEntity,
+            Goal { base: goal },
+            Mesh3d(assets.goal_mesh.clone()),
+            MeshMaterial3d(assets.goal_material.clone()),
+            Transform::from_translation(goal),
+            children![(
+                PointLight {
+                    color: Color::srgb(1.0, 0.8, 0.4),
+                    intensity: 150_000.0,
+                    range: 14.0,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::default(),
+            )],
+        ));
+    }
+    if !settings.enclosed() && !teams {
         // A beam of light marking the goal from anywhere in an open world,
         // reaching well above everything else. (Light: it casts no shadow.)
         // (Straight up from it, whichever way that is there.)
@@ -1801,7 +1812,7 @@ fn game_clock(
     tracker: Res<CellTracker>,
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
-    mut sfx: ResMut<sfx::Sfx>,
+    (mut sfx, rules): (ResMut<sfx::Sfx>, Res<modes::Match>),
 ) {
     let Some(current) = current else { return };
     if !game.playing() || game.won.is_some() {
@@ -1814,7 +1825,8 @@ fn game_clock(
     if game.show_path {
         game.used_hints = true;
     }
-    if current.at_goal(player.pos, tracker.cell) {
+    // (Between two teams there's no goal to reach: [`modes`] says who won.)
+    if !rules.mode.teams() && current.at_goal(player.pos, tracker.cell) {
         game.won = Some(game.elapsed);
         game.win_dialog = true;
         sfx.play(sfx::Sound::Win);

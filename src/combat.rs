@@ -1238,10 +1238,11 @@ fn suffer(
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
     (current, world): (Option<Res<CurrentWorld>>, Option<ResMut<CollisionWorld>>),
-    (mut sfx, game): (ResMut<Sfx>, Res<GameState>),
+    (mut sfx, game, teams): (ResMut<Sfx>, Res<GameState>, Option<Res<crate::modes::Match>>),
     mut creatures: Query<&mut Creature>,
 ) {
     let dt = time.delta_secs();
+    let teams = teams.is_some_and(|m| m.mode.teams());
     combat.flash = (combat.flash - dt).max(0.0);
     combat.died = (combat.died - dt).max(0.0);
     combat.grace = (combat.grace - dt).max(0.0);
@@ -1262,7 +1263,7 @@ fn suffer(
     if player.dead && combat.died <= 0.0 {
         player.dead = false;
         combat.grace = GRACE;
-        respawn(&mut player, current.as_deref(), &mut creatures);
+        respawn(&mut player, current.as_deref(), &mut creatures, teams);
         return;
     }
     if combat.health > 0.0 {
@@ -1296,17 +1297,22 @@ fn suffer(
         return;
     }
     combat.grace = GRACE;
-    respawn(&mut player, current.as_deref(), &mut creatures);
+    respawn(&mut player, current.as_deref(), &mut creatures, teams);
 }
 
 /// Back to the start (standing as the world has up there), and the enemies'
-/// hunt off: any lurking at the start go back where they came from.
-fn respawn(player: &mut Player, current: Option<&CurrentWorld>, creatures: &mut Query<&mut Creature>) {
+/// hunt off: any lurking at the start go back where they came from. (Not
+/// with two `teams` at it, [`crate::modes`]: the start's the player's
+/// team's base, and the other team at it stays to fight for it.)
+fn respawn(player: &mut Player, current: Option<&CurrentWorld>, creatures: &mut Query<&mut Creature>, teams: bool) {
     let Some(current) = current else { return };
     let eye = current.cell_eye(current.start());
     player.frame = crate::procedural::pull::Frame::upright(current.up(eye));
     player.place(eye, current.start_facing());
     let start = player.pos;
+    if teams {
+        return;
+    }
     for mut c in creatures.iter_mut() {
         let b = &mut c.brain;
         if b.side == Side::Ally {
@@ -1643,7 +1649,7 @@ mod tests {
         player.frame = crate::procedural::pull::Frame::upright(Vec3::X);
         w.insert_resource(player);
         w.insert_resource(current);
-        w.run_system_once(|mut p: ResMut<Player>, c: Res<CurrentWorld>, mut q: Query<&mut Creature>| respawn(&mut p, Some(&c), &mut q)).unwrap();
+        w.run_system_once(|mut p: ResMut<Player>, c: Res<CurrentWorld>, mut q: Query<&mut Creature>| respawn(&mut p, Some(&c), &mut q, false)).unwrap();
         let frame = w.resource::<Player>().frame;
         assert!(frame.up().distance(up) < 1e-5 && up.distance(Vec3::X) > 0.1, "standing along {} where up is {up}", frame.up());
     }

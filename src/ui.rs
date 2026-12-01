@@ -15,6 +15,7 @@ use crate::enemies::{EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::hands::Hands;
+use crate::modes::{self, Match, Mode, ModeSettings};
 use crate::possess::Possession;
 use crate::preview::MapPreview;
 use crate::physics::{Joint, PhysicsSettings, Stuff};
@@ -29,7 +30,7 @@ fn fmt_time(t: f32) -> String {
     format!("{:02}:{:04.1}", (t / 60.0) as u32, t % 60.0)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn ui(
     mut contexts: EguiContexts,
     mut settings: ResMut<MazeSettings>,
@@ -44,7 +45,7 @@ pub fn ui(
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
     underwater: Res<Underwater>,
-    (driving, hands, possession): (Res<Driving>, Res<Hands>, Res<Possession>),
+    (driving, hands, possession, rules, mut mode_settings): (Res<Driving>, Res<Hands>, Res<Possession>, Res<Match>, ResMut<ModeSettings>),
     (mut exit, mut preview, mut views): (MessageWriter<AppExit>, ResMut<MapPreview>, ResMut<crate::warp_view::ViewSettings>),
     (mut physics, mut readout, thumbs, mut pictures): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>, Res<Thumbs>, Local<Pictures>),
 ) -> Result {
@@ -55,9 +56,12 @@ pub fn ui(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     let creatures = Spawnable::ALL.iter().filter(|k| k.species().is_some()).map(|k| spawn.counts[k.index()]).sum::<usize>();
-    let fighting = enemy_settings.fighters() > 0 || creatures > 0;
+    let fighting = enemy_settings.fighters() > 0 || creatures > 0 || rules.mode.teams();
     let armed = fighting.then_some(&*combat);
-    hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps);
+    hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps, &rules);
+    if current.is_some() {
+        mode_hud(ctx, &rules);
+    }
     // (Driving a creature, or flying the free camera, or in a vehicle with
     // guns of its own, the player's weapons are put away.)
     if current.is_some() && possession.creature.is_none() && player.free.is_none() && !player.seat.is_some_and(|s| s.armed) {
@@ -89,13 +93,13 @@ pub fn ui(
     if game.menu_open {
         let third_person = &mut player.third_person;
         let (physics, readout) = (&mut *physics, &mut *readout);
-        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, third_person, physics, readout, views: &mut views };
+        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, mode: &mut mode_settings, third_person, physics, readout, views: &mut views };
         if menu(ctx, s, &mut game, current.as_deref(), &mut preview) {
             exit.write(AppExit::Success);
         }
     }
     if game.win_dialog {
-        win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat);
+        win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat, &rules);
     }
     if game.spawn_menu && game.playing() {
         spawn_menu(ctx, &mut spawn, &mut game, &pictures);
@@ -127,6 +131,7 @@ struct Settings<'a> {
     maze: &'a mut MazeSettings,
     player: &'a mut PlayerSettings,
     enemies: &'a mut EnemySettings,
+    mode: &'a mut ModeSettings,
     third_person: &'a mut bool,
     physics: &'a mut PhysicsSettings,
     readout: &'a mut PhysicsReadout,
@@ -447,6 +452,7 @@ fn hud(
     combat: Option<&Combat>,
     max_health: f32,
     fps: f64,
+    rules: &Match,
 ) {
     let Some(current) = current else { return };
     egui::Area::new(egui::Id::new("hud"))
@@ -485,7 +491,8 @@ fn hud(
                         }
                     });
                 }
-                if game.won.is_some() {
+                // (Between two teams, who won is at the top of the screen.)
+                if game.won.is_some() && !rules.mode.teams() {
                     ui.label(egui::RichText::new("Goal reached!").color(egui::Color32::GOLD).strong());
                 } else if game.show_path && !tracker.path.is_empty() {
                     let left = match current.level {
@@ -499,7 +506,8 @@ fn hud(
                             format!("{metres:.0} m")
                         }
                     };
-                    ui.label(egui::RichText::new(format!("{left} to the goal")).color(egui::Color32::from_rgb(255, 120, 220)));
+                    let to = if rules.mode.teams() { "red base" } else { "goal" };
+                    ui.label(egui::RichText::new(format!("{left} to the {to}")).color(egui::Color32::from_rgb(255, 120, 220)));
                 }
                 // 2D mazes have nothing you can't walk up.
                 let climbs = current.maze().is_none_or(|m| m.geo.dim == Dim::Three);
@@ -514,6 +522,63 @@ fn hud(
                 }
             });
         });
+}
+
+/// A team's colour, as its units' and its base's (lightened, to read as
+/// text).
+fn team_colour(team: usize) -> egui::Color32 {
+    let light = |c: u8| c + (255 - c) / 3;
+    let [r, g, b] = crate::enemies::COLORS[if team == modes::BLUE { 1 } else { 0 }];
+    egui::Color32::from_rgb(light(r), light(g), light(b))
+}
+
+/// How a game between two teams stands, at the top of the screen: in a
+/// skirmish, how many of each are alive and how many more are to come; in
+/// capture the flag, the points and where each flag is; and the last thing
+/// that happened, for a while.
+fn mode_hud(ctx: &egui::Context, m: &Match) {
+    if !m.mode.teams() {
+        return;
+    }
+    egui::Area::new(egui::Id::new("mode_hud")).anchor(egui::Align2::CENTER_TOP, [0.0, 10.0]).interactable(false).order(egui::Order::Background).show(ctx, |ui| {
+        panel_frame().show(ui, |ui| {
+            let white = egui::Color32::from_gray(235);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(m.mode.name()).color(white).strong());
+                for team in [modes::BLUE, modes::RED] {
+                    let t = &m.teams[team];
+                    let text = match m.mode {
+                        Mode::Flags => format!("{} {}", modes::NAMES[team], t.points),
+                        _ if t.coming.is_empty() => format!("{} {}", modes::NAMES[team], t.alive),
+                        _ => format!("{} {} (+{})", modes::NAMES[team], t.alive, t.coming.len()),
+                    };
+                    ui.label(egui::RichText::new(text).color(team_colour(team)).strong().monospace());
+                }
+                if m.mode == Mode::Flags {
+                    ui.label(egui::RichText::new(format!("first to {}", m.goal)).color(egui::Color32::GRAY).small());
+                }
+            });
+            if m.mode == Mode::Flags {
+                ui.horizontal(|ui| {
+                    for team in [modes::BLUE, modes::RED] {
+                        let whose = if team == modes::BLUE { "Your flag" } else { "Red flag" };
+                        let at = match m.flags[team].held {
+                            modes::Held::Home => "at base".to_string(),
+                            modes::Held::Carried(crate::enemies::Who::Player) => "with you".to_string(),
+                            modes::Held::Carried(_) => "taken".to_string(),
+                            modes::Held::Dropped(left) => format!("dropped ({:.0} s)", left.max(0.0)),
+                        };
+                        ui.label(egui::RichText::new(format!("{whose}: {at}")).color(team_colour(team)));
+                    }
+                });
+            }
+            if let Some(team) = m.winner {
+                ui.label(egui::RichText::new(format!("{} wins", modes::NAMES[team])).color(egui::Color32::GOLD).strong());
+            } else if let Some((news, _)) = &m.news {
+                ui.label(egui::RichText::new(news).color(egui::Color32::GOLD));
+            }
+        });
+    });
 }
 
 /// What the physics is doing, in the top right corner while playing (if
@@ -1193,7 +1258,7 @@ fn controls_page(ui: &mut egui::Ui) {
 
 /// The menu. True if "Quit" was clicked.
 fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: Option<&CurrentWorld>, preview: &mut MapPreview) -> bool {
-    let Settings { maze: s, player: p, enemies: e, third_person, physics, readout, views } = settings;
+    let Settings { maze: s, player: p, enemies: e, mode, third_person, physics, readout, views } = settings;
     // As big as fits: pages down the side, the page beside them (scrolling
     // if it's long), the buttons always at the foot.
     // (Sized afresh every frame: egui would keep the size it first had,
@@ -1239,6 +1304,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                                 ui.add_space(6.0);
                                 map_preview(ui, preview);
                             }
+                            MenuTab::Mode => mode_page(ui, mode),
                             MenuTab::Player => player_page(ui, p),
                             MenuTab::Mobility => mobility_page(ui, p),
                             MenuTab::Weapons => weapons_page(ui, p),
@@ -1851,6 +1917,61 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
 }
 
 /// How many of each creature, and how they go, see and fight.
+/// How the next world is played, and the two teams' units.
+fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings) {
+    ui.horizontal(|ui| {
+        for mode in Mode::ALL {
+            ui.selectable_value(&mut m.mode, mode, mode.name());
+        }
+    });
+    ui.label(m.mode.about());
+    ui.add_space(4.0);
+    let (teams, flags) = (m.mode.teams(), m.mode == Mode::Flags);
+    ui.add_enabled_ui(teams, |ui| {
+        egui::Grid::new("mode_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            for (team, text) in [(modes::BLUE, "your team's units, in all"), (modes::RED, "the red team's")] {
+                row(ui, &format!("{} units", modes::NAMES[team]), |ui| {
+                    ui.add(egui::Slider::new(&mut m.units[team], 0..=100).text(text));
+                });
+            }
+            row(ui, "At the start", |ui| {
+                let share = egui::Slider::new(&mut m.initial, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of each team");
+                ui.add(share).on_hover_text("The rest arrive at their base one at a time, evenly, over the time below");
+            });
+            row(ui, "The rest over", |ui| {
+                ui.add(egui::Slider::new(&mut m.over, 0.0..=600.0).custom_formatter(|v, _| format!("{v:.0} s")).text("the last one in by then"));
+            });
+            row(ui, "Armed", |ui| {
+                ui.add(egui::Slider::new(&mut m.armed, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of walkers and flies"));
+            });
+            row(ui, "Points to win", |ui| {
+                ui.add_enabled(flags, egui::Slider::new(&mut m.points, 1..=20).text("flags captured"));
+            });
+            // What a team's made of: each kind's share, as a weight.
+            for species in Species::ALL.into_iter().filter(|s| s.fights()) {
+                row(ui, species.plural(), |ui| {
+                    ui.add(egui::Slider::new(&mut m.mix[species as usize], 0..=10).text("parts of a team")).on_hover_text(species.about());
+                });
+            }
+        });
+        // (What that comes to, for the bigger team.)
+        let n = m.units[0].max(m.units[1]);
+        let units = modes::roster(n, &m.mix, &mut crate::maze::Rng::new(0));
+        let kinds: Vec<String> = Species::ALL.into_iter().map(|s| (s, units.iter().filter(|u| **u == s).count())).filter(|k| k.1 > 0).map(|(s, k)| format!("{k} {}", if k == 1 { s.name() } else { s.plural() }.to_lowercase())).collect();
+        ui.label(egui::RichText::new(format!("A team of {n}: {}.", if kinds.is_empty() { "no one".to_string() } else { kinds.join(", ") })).small());
+    });
+    ui.label(
+        egui::RichText::new(
+            "Applies to the next world generated. With two teams there's no goal: where it would be is the red team's base, and \
+             no other enemies are scattered about (the wildlife is, as the Creatures page says). Both teams get the same units, \
+             as far as their numbers allow. Speeds, sight, toughness and the rest are the Creatures page's; anything you put \
+             down on a side from the spawn menu fights for it.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
 fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
     ui.horizontal(|ui| {
         switch(ui, &mut e.generate_enemies);
@@ -3258,18 +3379,28 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
     }
 }
 
-fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, current: Option<&CurrentWorld>, combat: &Combat) {
-    egui::Window::new("Solved!")
+fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, current: Option<&CurrentWorld>, combat: &Combat, rules: &Match) {
+    // (Between two teams: who won, and how.)
+    let time = fmt_time(game.won.unwrap_or(game.elapsed));
+    let team = rules.winner.filter(|_| rules.mode.teams());
+    let (title, heading) = match (team, rules.mode) {
+        (None, _) => ("Solved!", format!("Goal reached in {time}")),
+        (Some(modes::BLUE), Mode::Flags) => ("Victory!", format!("Your team captured {} flags to {} in {time}", rules.teams[modes::BLUE].points, rules.teams[modes::RED].points)),
+        (Some(_), Mode::Flags) => ("Defeat", format!("The red team captured {} flags to {} in {time}", rules.teams[modes::RED].points, rules.teams[modes::BLUE].points)),
+        (Some(modes::BLUE), _) => ("Victory!", format!("The red team was wiped out in {time}")),
+        (Some(_), _) => ("Defeat", format!("Your team was wiped out in {time}")),
+    };
+    egui::Window::new(title)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
-            ui.heading(format!("Goal reached in {}", fmt_time(game.won.unwrap_or(game.elapsed))));
+            ui.heading(heading);
             let mut notes = Vec::new();
             if game.used_noclip {
                 notes.push("noclip".to_string());
             }
-            if game.used_hints {
+            if game.used_hints && team.is_none() {
                 notes.push("path hints".to_string());
             }
             if combat.deaths > 0 {
@@ -3278,8 +3409,11 @@ fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, c
             if !notes.is_empty() {
                 ui.label(egui::RichText::new(format!("(with {})", notes.join(" and "))).weak());
             }
-            if let Some(c) = current {
+            if let Some(c) = current.filter(|_| team.is_none()) {
                 ui.label(format!("Shortest route: {}", c.route_text()));
+            }
+            if team.is_some() && rules.mode == Mode::Skirmish {
+                ui.label(format!("Left standing: {} of yours, {} of theirs", rules.left(modes::BLUE), rules.left(modes::RED)));
             }
             if combat.kills > 0 {
                 ui.label(format!("Enemies killed: {}", combat.kills));
@@ -3634,7 +3768,8 @@ mod tests {
                     pass(&ctx, Vec::new(), &mut |ctx| {
                         let (physics, readout) = (&mut physics, &mut readout);
                         let mut views = crate::warp_view::ViewSettings::default();
-                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, third_person: &mut third, physics, readout, views: &mut views };
+                        let mut mode = ModeSettings::default();
+                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, mode: &mut mode, third_person: &mut third, physics, readout, views: &mut views };
                         menu(ctx, s, &mut game, Some(&current), &mut preview);
                     });
                 }
