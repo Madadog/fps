@@ -7,7 +7,8 @@
 //! through), or a wall, where it stops and waits, as it does at the end of
 //! its range. Right click calls back all that are out: they come straight
 //! home, through walls, hitting anyone on the other side on the way, and go
-//! round again. Creatures carrying them (ghosts do) throw theirs and call
+//! round again. Its wielder killed, those waiting fizzle out; those still
+//! flying fly on, and fizzle out where they'd have stopped to wait. Creatures carrying them (ghosts do) throw theirs and call
 //! them back the same way. Enemies' balls are red.
 
 use std::f32::consts::TAU;
@@ -105,6 +106,8 @@ pub struct PlayerEnergy {
     /// or the weapon came out, so the click that closes the menu doesn't
     /// throw.
     armed: [bool; 2],
+    /// How often the player had died ([`Combat::deaths`]) when last looked.
+    deaths: u32,
 }
 
 /// A ball out of its orbit.
@@ -113,6 +116,8 @@ pub struct Ball {
     owner: Owner,
     pos: Vec3,
     going: Going,
+    /// Its wielder was killed while it was out: it has no home to wait for.
+    orphan: bool,
 }
 
 impl Ball {
@@ -242,7 +247,7 @@ pub fn throw_from(species: Species, pos: Vec3, target: Vec3) -> Vec3 {
 /// A ball thrown from `from` at `vel` by `owner`.
 pub fn launch(commands: &mut Commands, assets: &EnergyAssets, from: Vec3, vel: Vec3, owner: Owner) {
     let look = (Mesh3d(assets.quad.clone()), MeshMaterial3d(assets.looks[owner.side as usize][0].clone()), Way::Face.tag());
-    let ball = Ball { owner, pos: from, going: Going::Out { vel, left: RANGE } };
+    let ball = Ball { owner, pos: from, going: Going::Out { vel, left: RANGE }, orphan: false };
     let shine = Shine { side: owner.side, time: 0.0, frame: 0 };
     commands.spawn((MazeEntity, look, Transform::from_translation(from), shine, ball));
 }
@@ -317,7 +322,9 @@ pub fn wield(
 /// Balls out of their orbits: flying until they hit someone not on their
 /// side (who's hurt, and that's the ball spent) or a wall (where it waits),
 /// or coming home (through walls, but not through anyone in the way) to go
-/// round again. Those whose wielder is gone fizzle out.
+/// round again. Those whose wielder is gone, or was killed while they were
+/// out (the player, back since or not), fizzle out: waiting, or once they
+/// would be; flying, they fly on until then.
 #[allow(clippy::too_many_arguments)]
 pub fn fly(
     mut commands: Commands,
@@ -348,13 +355,15 @@ pub fn fly(
     for h in &mut boxes {
         h.r += BALL;
     }
+    let died = std::mem::replace(&mut energy.deaths, combat.deaths) != combat.deaths || player.dead;
     'balls: for (entity, mut ball) in &mut balls {
         let ball = &mut *ball;
         let owner = ball.owner;
+        ball.orphan |= died && owner.by == Who::Player;
         // Where home is, if its wielder is still about; waiting for one
         // who's gone, it fizzles out.
         let home = match owner.by {
-            Who::Player => Some(player_centre(&player)),
+            Who::Player => (!ball.orphan).then(|| player_centre(&player)),
             Who::Creature(e) => creatures.get(e).ok().filter(|(_, c)| c.brain.alive()).map(|(_, c)| c.brain.body.pos),
         };
         if home.is_none() && ball.going == Going::Waiting {
@@ -637,6 +646,75 @@ mod tests {
         }
     }
 
+    /// What [`fly`] needs, in `world`, with the player at `at`.
+    fn flying(world: CollisionWorld, at: Vec3) -> World {
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(world);
+        let mut player = Player::default();
+        player.pos = at;
+        w.insert_resource(player);
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(PlayerEnergy::default());
+        w.insert_resource(Combat::default());
+        w.insert_resource(Effects::default());
+        w.insert_resource(Props::default());
+        w.insert_resource(Sfx::default());
+        w
+    }
+
+    #[test]
+    fn balls_waiting_fizzle_out_when_their_wielder_is_killed_and_those_flying_once_they_stop() {
+        use crate::combat::quad;
+        use bevy::ecs::system::RunSystemOnce;
+        // A floor, and a wall at x = 10. One ball waiting on the wall, one
+        // on its way to it (a second and more off), one waiting whose
+        // wielder (a creature) isn't about any more.
+        let p = Vec3::new;
+        let mut tris = quad(p(-100.0, 0.0, -100.0), p(-100.0, 0.0, 100.0), p(100.0, 0.0, 100.0), p(100.0, 0.0, -100.0)).to_vec();
+        tris.extend(quad(p(10.0, 0.0, -10.0), p(10.0, 0.0, 10.0), p(10.0, 6.0, 10.0), p(10.0, 6.0, -10.0)));
+        let mut w = flying(CollisionWorld::new(tris, 2.0), p(0.0, 1.0, 0.0));
+        let owner = Owner { by: Who::Player, side: Side::Ally, damage: 10.0 };
+        let stuck = w.spawn(Ball { owner, pos: p(10.0 - BALL, 1.5, 0.0), going: Going::Waiting, orphan: false }).id();
+        let thrown = w.spawn(Ball { owner, pos: p(-20.0, 1.5, 2.0), going: Going::Out { vel: Vec3::X * 20.0, left: RANGE }, orphan: false }).id();
+        // (Alive, both wait and fly as ever.)
+        for _ in 0..30 {
+            w.run_system_once(fly).unwrap();
+        }
+        assert!(w.get::<Ball>(stuck).is_some() && w.get::<Ball>(thrown).is_some());
+        // Killed (and back at once, as with no ragdoll to lie about): the
+        // one waiting goes; the one flying flies on to the wall, and goes
+        // there rather than wait.
+        w.resource_mut::<Combat>().deaths += 1;
+        w.run_system_once(fly).unwrap();
+        w.flush();
+        assert!(w.get::<Ball>(stuck).is_none(), "still waiting for the dead");
+        let mut furthest = -20.0f32;
+        for _ in 0..120 {
+            if let Some(ball) = w.get::<Ball>(thrown) {
+                assert!(matches!(ball.going, Going::Out { .. }) || ball.pos.x > 9.0, "{:?} at {}", ball.going, ball.pos);
+                furthest = furthest.max(ball.pos.x);
+            }
+            w.run_system_once(fly).unwrap();
+            w.flush();
+        }
+        assert!(w.get::<Ball>(thrown).is_none() && furthest > 9.0, "got to {furthest}");
+        // One thrown since is theirs as ever: it waits.
+        let new = w.spawn(Ball { owner, pos: p(10.0 - BALL, 1.5, 0.0), going: Going::Waiting, orphan: false }).id();
+        for _ in 0..10 {
+            w.run_system_once(fly).unwrap();
+        }
+        assert!(w.get::<Ball>(new).is_some());
+        // Lying dead, the same.
+        w.resource_mut::<Player>().dead = true;
+        w.run_system_once(fly).unwrap();
+        w.flush();
+        assert!(w.get::<Ball>(new).is_none());
+    }
+
     #[test]
     fn a_ball_thrown_into_a_warp_waits_beyond_it_and_comes_home_back_through_it() {
         use crate::combat::{door, quad};
@@ -650,23 +728,9 @@ mod tests {
         tris.extend(quad(p(-10.0, 0.0, 50.0), p(10.0, 0.0, 50.0), p(10.0, 6.0, 50.0), p(-10.0, 6.0, 50.0)));
         let mut world = CollisionWorld::new(tris, 2.0);
         world.warps = Warps::with_pairs(&[(door(p(6.0, 1.5, 0.0), Vec3::NEG_X), door(p(0.0, 1.5, 40.0), Vec3::Z))]);
-        let mut w = World::new();
-        let mut time = Time::<()>::default();
-        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
-        w.insert_resource(time);
-        w.insert_resource(GameState { menu_open: false, ..default() });
-        w.insert_resource(world);
-        let mut player = Player::default();
-        player.pos = p(2.0, 1.0, 0.0);
-        w.insert_resource(player);
-        w.insert_resource(PlayerSettings::default());
-        w.insert_resource(PlayerEnergy::default());
-        w.insert_resource(Combat::default());
-        w.insert_resource(Effects::default());
-        w.insert_resource(Props::default());
-        w.insert_resource(Sfx::default());
+        let mut w = flying(world, p(2.0, 1.0, 0.0));
         let owner = Owner { by: Who::Player, side: Side::Ally, damage: 10.0 };
-        let e = w.spawn(Ball { owner, pos: p(0.0, 1.5, 0.0), going: Going::Out { vel: Vec3::X * 20.0, left: RANGE } }).id();
+        let e = w.spawn(Ball { owner, pos: p(0.0, 1.5, 0.0), going: Going::Out { vel: Vec3::X * 20.0, left: RANGE }, orphan: false }).id();
         for _ in 0..120 {
             w.run_system_once(fly).unwrap();
         }
@@ -693,7 +757,7 @@ mod tests {
             let mut world = CollisionWorld::new(quad(p(-100.0, 0.0, -100.0), p(-100.0, 0.0, 100.0), p(100.0, 0.0, 100.0), p(100.0, 0.0, -100.0)).to_vec(), 2.0);
             world.warps = warps;
             w.insert_resource(world);
-            let e = w.spawn(Ball { owner, pos: p(0.0, 1.5, 0.0), going: Going::Out { vel: Vec3::new(20.0, 0.3, 5.0), left: RANGE } }).id();
+            let e = w.spawn(Ball { owner, pos: p(0.0, 1.5, 0.0), going: Going::Out { vel: Vec3::new(20.0, 0.3, 5.0), left: RANGE }, orphan: false }).id();
             let mut path = Vec::new();
             for k in 0..200 {
                 if k == 100 {

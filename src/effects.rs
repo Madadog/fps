@@ -313,18 +313,82 @@ pub struct Debris {
     pub flat: Option<f32>,
     pub resting: bool,
     /// A board or a panel: the way it's thin (in its own frame), which
-    /// ends up straight up once it's come to rest, so it lies flat.
-    pub thin: Option<Vec3>,
+    /// ends up straight up once it's come to rest, so it lies flat; and
+    /// half its size each way (in its own frame), for lying on top of the
+    /// others it comes down across ([`Lying`]).
+    pub thin: Option<(Vec3, Vec3)>,
+    /// Resting on one of [`CollisionWorld::boxes`] (a prop, a vehicle):
+    /// which, and where that was then. Once it's moved or gone, the piece
+    /// is off again.
+    on: Option<(u32, Vec3, Quat)>,
+    /// How far it's been lifted to lie on top of others.
+    stacked: Vec3,
 }
 
 impl Debris {
     pub fn new(vel: Vec3, spin: Vec3, radius: f32, life: f32, flat: bool) -> Debris {
-        Debris { vel, spin, radius, age: 0.0, life, flat: flat.then_some(0.0), resting: false, thin: None }
+        Debris { vel, spin, radius, age: 0.0, life, flat: flat.then_some(0.0), resting: false, thin: None, on: None, stacked: Vec3::ZERO }
     }
 
-    /// Thin along `axis` (in its own frame): it lies flat once it's down.
-    pub fn thin(self, axis: Vec3) -> Debris {
-        Debris { thin: Some(axis), ..self }
+    /// Thin along `axis` (in its own frame), `half` its size each way
+    /// there: it lies flat once it's down.
+    pub fn thin(self, axis: Vec3, half: Vec3) -> Debris {
+        Debris { thin: Some((axis, half)), ..self }
+    }
+
+    /// As it lies at `tf`, if it's a board or a panel (the way `up` is
+    /// there telling its top from its bottom).
+    fn lying(&self, tf: &Transform, up: Vec3) -> Option<Lying> {
+        let (axis, half) = self.thin?;
+        // (Thin along one of its own axes: across the other two.)
+        let k = axis.abs().max_position();
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+        let n = tf.rotation * Vec3::AXES[k];
+        let n = if n.dot(up) < 0.0 { -n } else { n };
+        let across = [tf.rotation * Vec3::AXES[i] * half[i], tf.rotation * Vec3::AXES[j] * half[j]];
+        Some(Lying { at: tf.translation, n, across, thick: half[k], left: self.life - self.age })
+    }
+}
+
+/// A board or a panel lying flat ([`Debris::thin`]): where its middle is,
+/// the way its top faces, half its length and half its width (as it's
+/// turned), half how thick it is, and how long it has left (s).
+#[derive(Clone, Copy, Debug)]
+struct Lying {
+    at: Vec3,
+    n: Vec3,
+    across: [Vec3; 2],
+    thick: f32,
+    left: f32,
+}
+
+impl Lying {
+    /// Whether this one and `other` (lying the same way up) are over each
+    /// other anywhere, looked at from above.
+    fn over(&self, other: &Lying) -> bool {
+        let d = other.at - self.at;
+        let reach = |l: &Lying, way: Vec3| l.across[0].dot(way).abs() + l.across[1].dot(way).abs();
+        self.n.dot(other.n) > 0.9
+            && self.across.iter().chain(&other.across).filter_map(|a| a.try_normalize()).all(|way| d.dot(way).abs() < reach(self, way) + reach(other, way))
+    }
+
+    /// Come down among `others`: how far it's to be lifted to lie on top of
+    /// those it's come down across (pieces go through each other, and two
+    /// lying in each other show now one's face, now the other's), and how
+    /// long the one of those with least has left (s): it goes no later than
+    /// what it lies on.
+    fn onto(&self, others: &[Lying]) -> (Vec3, f32) {
+        let (mut lift, mut left) = (0.0f32, f32::INFINITY);
+        // (Over one, it may be in the next one up.)
+        for _ in 0..others.len().min(12) {
+            let at = Lying { at: self.at + self.n * lift, ..*self };
+            let Some((o, apart)) = others.iter().filter(|o| at.over(o)).map(|o| (o, (o.at - at.at).dot(self.n))).find(|(o, apart)| apart.abs() < o.thick + self.thick) else {
+                break;
+            };
+            lift += apart + o.thick + self.thick + 0.001;
+            left = left.min(o.left);
+        }
+        (self.n * lift, left)
     }
 }
 
@@ -853,6 +917,9 @@ fn debris(
     let most = settings.gibs as usize;
     let facing = camera.single().map_or(Quat::IDENTITY, |c| c.rotation);
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
+    // Boards and panels lying flat: those that come down across them lie on
+    // top of them.
+    let mut lying: Vec<Lying> = pieces.iter().filter(|(_, d, _)| d.resting).filter_map(|(_, d, tf)| d.lying(tf, world.pull.up(tf.translation))).collect();
     let count = pieces.iter().len();
     if count > most {
         let mut ages: Vec<(f32, Entity)> = pieces.iter().map(|(e, d, _)| (d.age, e)).collect();
@@ -868,7 +935,18 @@ fn debris(
             commands.entity(entity).try_despawn();
             continue;
         }
+        let down = d.resting;
         tumble(d, &mut tf, &mut world, dt);
+        if d.resting
+            && !down
+            && let Some(mut piece) = d.lying(&tf, world.pull.up(tf.translation))
+        {
+            let (lift, left) = piece.onto(&lying);
+            tf.translation += lift;
+            (d.stacked, d.life) = (lift, d.life.min(d.age + left.max(0.5)));
+            piece.at += lift;
+            lying.push(piece);
+        }
         if let Some(turned) = d.flat {
             tf.rotation = facing * Quat::from_rotation_z(turned);
         }
@@ -883,6 +961,14 @@ fn debris(
 /// its speed into it, some along it), tumbling (turning, if flat), until it
 /// comes to rest on a floor (what faces up there).
 fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f32) {
+    // (What it lay on moved, or gone: off again, from where it lay on that.)
+    if let Some((body, pos, rot)) = d.on.filter(|_| d.resting && dt > 0.0) {
+        let still = world.boxes().get(body as usize).is_some_and(|b| b.pos.distance_squared(pos) < 1e-6 && b.rot.dot(rot).abs() > 1.0 - 1e-6);
+        if !still {
+            (d.resting, d.on) = (false, None);
+            tf.translation -= std::mem::take(&mut d.stacked);
+        }
+    }
     if d.resting || dt <= 0.0 {
         return;
     }
@@ -905,8 +991,9 @@ fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f3
             d.spin *= 0.6;
             if d.vel.length() < SETTLE && n.dot(up) > 0.6 {
                 (d.resting, d.vel) = (true, Vec3::ZERO);
+                d.on = hit.body.and_then(|body| world.boxes().get(body as usize).map(|b| (body, b.pos, b.rot)));
                 // (Lying flat on what it came to rest on.)
-                if let Some(axis) = d.thin {
+                if let Some((axis, _)) = d.thin {
                     let up = tf.rotation * axis;
                     tf.rotation = Quat::from_rotation_arc(up, if up.dot(n) >= 0.0 { n } else { -n }) * tf.rotation;
                     return;
@@ -1095,6 +1182,83 @@ mod tests {
             assert!(tf.translation.y > 0.05 && tf.translation.x < 2.95, "through it, at {}", tf.translation);
         }
         assert!(bounced && d.resting && (tf.translation.y - 0.1).abs() < 0.02, "{} resting {}", tf.translation, d.resting);
+    }
+
+    #[test]
+    fn a_piece_lying_on_a_box_is_off_again_once_the_box_moves_or_goes() {
+        use crate::collision::Obb;
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let floor = vec![[p(-20.0, -20.0), p(-20.0, 20.0), p(20.0, 20.0)], [p(-20.0, -20.0), p(20.0, 20.0), p(20.0, -20.0)]];
+        // A box 1 m high on the floor: one piece dropped on it, one beside.
+        let mut world = CollisionWorld::new(floor, 2.0);
+        world.boxes_mut().push(Obb { pos: Vec3::new(0.0, 0.5, 0.0), rot: Quat::IDENTITY, half: Vec3::splat(0.5), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 10.0, form: default() });
+        let mut on = (Debris::new(Vec3::ZERO, Vec3::ONE, 0.1, 10.0, false), Transform::from_xyz(0.1, 2.0, 0.0));
+        let mut beside = (Debris::new(Vec3::ZERO, Vec3::ONE, 0.1, 10.0, false), Transform::from_xyz(3.0, 2.0, 0.0));
+        let run = |world: &mut CollisionWorld, pieces: [&mut (Debris, Transform); 2]| {
+            for (d, tf) in pieces {
+                for _ in 0..200 {
+                    tumble(d, tf, world, 1.0 / 60.0);
+                }
+            }
+        };
+        run(&mut world, [&mut on, &mut beside]);
+        assert!(on.0.resting && (on.1.translation.y - 1.1).abs() < 0.02 && beside.0.resting, "{} {}", on.1.translation, beside.1.translation);
+        // The box slid out from under it: down to the floor it falls. The
+        // one on the floor lies as it lay.
+        let lay = beside.1;
+        world.boxes_mut()[0].pos.x = 5.0;
+        run(&mut world, [&mut on, &mut beside]);
+        assert!(on.0.resting && (on.1.translation.y - 0.1).abs() < 0.02, "left at {}", on.1.translation);
+        assert_eq!(beside.1, lay);
+        // Back on a box, and the box gone altogether: the same.
+        world.boxes_mut()[0].pos.x = 0.0;
+        (on.0.resting, on.1.translation.y) = (false, 2.0);
+        run(&mut world, [&mut on, &mut beside]);
+        assert!((on.1.translation.y - 1.1).abs() < 0.02);
+        world.boxes_mut().clear();
+        run(&mut world, [&mut on, &mut beside]);
+        assert!(on.0.resting && (on.1.translation.y - 0.1).abs() < 0.02, "left at {}", on.1.translation);
+    }
+
+    #[test]
+    fn boards_that_come_down_across_each_other_lie_one_on_the_other() {
+        use bevy::ecs::system::RunSystemOnce;
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let floor = vec![[p(-20.0, -20.0), p(-20.0, 20.0), p(20.0, 20.0)], [p(-20.0, -20.0), p(20.0, 20.0), p(20.0, -20.0)]];
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(CollisionWorld::new(floor, 2.0));
+        // Four boards (1 m by 0.6 m, 4 cm thick) dropped from different
+        // heights, turned different ways, three of them over the same
+        // spot, the fourth well away.
+        let half = Vec3::new(0.5, 0.02, 0.3);
+        let boards: Vec<Entity> = [(0.0, 1.0), (0.3, 1.6), (-0.2, 2.2), (6.0, 1.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(k, (x, y))| {
+                let debris = Debris::new(Vec3::ZERO, Vec3::ZERO, 0.02, 20.0 - k as f32, false).thin(Vec3::Y, half);
+                w.spawn((debris, Transform::from_xyz(x, y, 0.1 * k as f32).with_rotation(Quat::from_rotation_y(0.7 * k as f32)))).id()
+            })
+            .collect();
+        for _ in 0..200 {
+            w.run_system_once(debris).unwrap();
+        }
+        let lying: Vec<Lying> = boards.iter().map(|e| w.get::<Debris>(*e).unwrap().lying(w.get::<Transform>(*e).unwrap(), Vec3::Y).unwrap()).collect();
+        assert!(boards.iter().all(|e| w.get::<Debris>(*e).unwrap().resting));
+        // Each of the three on the one before, none in another; the fourth
+        // on the floor, as the first is.
+        let heights: Vec<f32> = lying.iter().map(|l| l.at.y).collect();
+        for (k, want) in [0.022, 0.063, 0.104, 0.022].into_iter().enumerate() {
+            assert!((heights[k] - want).abs() < 2e-3, "{heights:?}");
+        }
+        // Flat, all of them; and what lies on another goes no later than it.
+        assert!(lying.iter().all(|l| l.n.y > 0.999), "{lying:?}");
+        let life = |k: usize| w.get::<Debris>(boards[k]).unwrap().life;
+        assert!(life(1) <= life(0) && life(2) <= life(1) && life(3) == 17.0, "{:?}", [life(0), life(1), life(2), life(3)]);
     }
 
     #[test]

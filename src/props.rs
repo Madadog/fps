@@ -1206,7 +1206,7 @@ fn break_props(
             let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 12.0;
             let mut debris = crate::effects::Debris::new(vel, spin, piece.half.min_element().max(0.01), 5.0 + 3.0 * unit(rng), false);
             if let Some(axis) = piece.thin {
-                debris = debris.thin(axis);
+                debris = debris.thin(axis, piece.half);
             }
             let outside = piece.outside.clone().map(|m| (Mesh3d(m), MeshMaterial3d(look.clone())));
             let cut = piece.cut.clone().map(|m| (Mesh3d(m), MeshMaterial3d(inner.clone())));

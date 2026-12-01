@@ -1539,6 +1539,11 @@ pub struct Brain {
     /// Progress checks: time to the next, and time spent trying to move.
     check: f32,
     effort: f32,
+    /// Those standing in its way ([`in_the_way`]), as of the frame before;
+    /// and whether it's after somewhere to be (so stands its ground among
+    /// them, as does one hunting).
+    crowd: Crowd,
+    bound: bool,
     progress: Vec3,
     /// Held back at the top of a drop this step; and, held back so going
     /// straight at what it's after, how long it goes by its route instead
@@ -1725,6 +1730,8 @@ impl Brain {
             climb: 0.0,
             check: 1.0,
             effort: 0.0,
+            crowd: Crowd::default(),
+            bound: false,
             progress: pos,
             at_edge: false,
             detour: 0.0,
@@ -3373,6 +3380,7 @@ impl Brain {
         };
 
         let mut input = MoveInput::default();
+        self.bound = target.is_some();
         if let Some(goal) = target
             && !(close && !self.shoots() && flat < reach * 0.75)
         {
@@ -3410,9 +3418,10 @@ impl Brain {
             self.lay_segments();
             went
         } else {
+            let held = self.round_crowd(s.world, &mut input);
             self.wary(s.world, &mut input);
-            let speed = self.jump_ahead(s.world, &mut input, settings.walk_speed, dt);
-            let settings = PlayerSettings { walk_speed: speed, ..settings };
+            let speed = self.jump_ahead(s.world, &mut input, settings.walk_speed, dt) * held;
+            let settings = PlayerSettings { walk_speed: speed, fly_speed: settings.fly_speed * held, ..settings };
             self.step_body(s.world, &settings, input, dt);
             self.moved(&s.world.warps)
         };
@@ -3701,18 +3710,40 @@ impl Brain {
         near.out(Vec3::new(at.x.clamp(lo, hi), at.y, -2.0 * out))
     }
 
+    /// Walking along `input`, not into those standing in its way
+    /// ([`Brain::crowd`]): `input` turned to go round them (still facing
+    /// as it was), or none, with them all round the way ahead; and how much
+    /// of its speed it goes at (slower, close up to them).
+    fn round_crowd(&self, world: &CollisionWorld, input: &mut MoveInput) -> f32 {
+        if input.dir == Vec2::ZERO {
+            return 1.0;
+        }
+        let f = self.heading_frame(world);
+        let way = self.heading(f, input);
+        let wish = self.crowd.round(way);
+        if wish == way {
+            return 1.0;
+        }
+        let ((sin, cos), local, pace) = (self.body.yaw.sin_cos(), f.local(wish), wish.length());
+        input.dir = if pace < 0.05 { Vec2::ZERO } else { Vec2::new(local.dot(Vec3::new(cos, 0.0, -sin)), local.dot(Vec3::new(-sin, 0.0, -cos))) };
+        pace
+    }
+
     /// Walk (or fly) towards `goal` (none: stay put) at `speed`. True if
     /// it's trying to get somewhere.
     fn go(&mut self, world: &mut CollisionWorld, goal: Option<Vec3>, speed: f32, dt: f32) -> bool {
         let mut input = MoveInput::default();
+        self.bound = goal.is_some();
+        let mut pace = 1.0;
         if let Some(goal) = goal.map(|g| self.way_into(world, g))
             && self.head_for(world, goal, self.body.mode == MoveMode::Fly)
         {
             input.dir = Vec2::Y;
+            pace = self.round_crowd(world, &mut input);
         }
         self.wary(world, &mut input);
-        let speed = self.jump_ahead(world, &mut input, speed, dt);
-        let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
+        let (speed, fly_speed) = (self.jump_ahead(world, &mut input, speed, dt) * pace, speed * pace);
+        let settings = PlayerSettings { walk_speed: speed, fly_speed, ..default() };
         self.step_body(world, &settings, input, dt);
         self.moved(&world.warps);
         if input.dir != Vec2::ZERO {
@@ -5780,6 +5811,97 @@ fn think(
             (tf.translation, tf.rotation) = (c.brain.body.pos, c.brain.body.frame.0);
         }
     }
+    // Who's in whose way now, for each one's next step: it goes round them
+    // rather than into them, to be moved back out of them again.
+    let standing: Vec<(Entity, Vec3, Vec3, bool)> =
+        creatures.iter().filter(|(_, c, _)| afoot(c)).map(|(id, c, _)| (id, c.brain.body.pos, c.brain.body.up(), c.brain.bound || c.brain.hunting())).collect();
+    let crowds = in_the_way(&standing.iter().map(|b| (b.1, b.2, b.3)).collect::<Vec<_>>(), (player.pos, player.up()));
+    for ((id, ..), crowd) in standing.iter().zip(crowds) {
+        if let Ok((_, mut c, _)) = creatures.get_mut(*id) {
+            c.brain.crowd = crowd;
+        }
+    }
+}
+
+/// How near (m across the ground) another's middle may be before it's in the
+/// way: a little beyond where the two are moved apart ([`keep_apart`]), and
+/// more in the way the nearer it is, wholly so at that.
+const IN_WAY: (f32, f32) = (0.8, 0.95);
+
+/// Those standing in a creature's way: the way to each (across the ground,
+/// as long as it's in the way: 0 to 1), the most in the way of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Crowd {
+    ways: [Vec3; 6],
+}
+
+impl Crowd {
+    fn add(&mut self, way: Vec3) {
+        let least = self.ways.iter_mut().min_by(|a, b| a.length_squared().total_cmp(&b.length_squared())).expect("some");
+        if way.length_squared() > least.length_squared() {
+            *least = way;
+        }
+    }
+
+    /// Heading along `way` (a unit long), the way to go instead: no more
+    /// towards each of them than it leaves room for (none, right up
+    /// against it), so along past it, slower; or nowhere, with them all
+    /// round the way ahead.
+    fn round(&self, way: Vec3) -> Vec3 {
+        let mut wish = way;
+        for _ in 0..4 {
+            for w in self.ways {
+                let Some((n, k)) = Some(w.length()).filter(|k| *k > 0.0).map(|k| (w / k, k.min(1.0))) else { continue };
+                let over = wish.dot(n) - (1.0 - k);
+                if over > 0.0 {
+                    wish -= n * over;
+                }
+            }
+        }
+        // (Still into one of them, between several: nowhere.)
+        let into = self.ways.iter().any(|w| w.length() >= 1.0 && wish.dot(*w) > 0.02);
+        if into { Vec3::ZERO } else { wish }
+    }
+}
+
+/// For each of `bodies` (where it is, the way up there, and whether it
+/// stands its ground: one with somewhere to be, or someone to fight), those
+/// standing their ground near enough to be in its way ([`IN_WAY`]; within
+/// 1.2 m up or down), and the player (at `player`, the way up there), who
+/// they're moved out of the way of. One with nowhere to be is in no one's
+/// way: it's walked into and moved aside ([`keep_apart`]).
+fn in_the_way(bodies: &[(Vec3, Vec3, bool)], player: (Vec3, Vec3)) -> Vec<Crowd> {
+    const CUBE: f32 = 1.5;
+    let cube = |p: Vec3| (p / CUBE).floor().clamp(Vec3::splat(-1e9), Vec3::splat(1e9)).as_ivec3();
+    let mut cubes: std::collections::HashMap<IVec3, Vec<usize>> = std::collections::HashMap::new();
+    for (k, (p, ..)) in bodies.iter().enumerate() {
+        cubes.entry(cube(*p)).or_default().push(k);
+    }
+    let mut crowds = vec![Crowd::default(); bodies.len()];
+    for (k, &(at, up, _)) in bodies.iter().enumerate() {
+        let mut near = |(other, other_up): (Vec3, Vec3), high: f32| {
+            let up = (up + other_up).normalize_or(up);
+            let d = other - at;
+            let (flat, rise) = (d - up * d.dot(up), d.dot(up));
+            let dist = flat.length();
+            if dist < IN_WAY.1 && dist > 1e-4 && rise.abs() < high {
+                crowds[k].add(flat / dist * ((IN_WAY.1 - dist) / (IN_WAY.1 - IN_WAY.0)).min(1.0));
+            }
+        };
+        near(player, 1.4);
+        let c = cube(at);
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    let Some(those) = cubes.get(&(c + IVec3::new(x, y, z))) else { continue };
+                    for &m in those.iter().filter(|m| **m != k && bodies[**m].2) {
+                        near((bodies[m].0, bodies[m].1), 1.2);
+                    }
+                }
+            }
+        }
+    }
+    crowds
 }
 
 /// Ways through the warps for the creatures to find their way by
@@ -10085,6 +10207,82 @@ mod tests {
             }
             assert!(counts.iter().all(|n| *n == 1), "every {every}: some thought twice or not at all");
         }
+    }
+
+    #[test]
+    fn a_crowd_round_who_it_is_after_stands_still() {
+        // Forty walkers after the player among them (enemies), and forty
+        // allies keeping up with the player flying over their heads, where
+        // none can get: once they've gathered as near as they can, each
+        // stands where it is, facing as it was, rather than walking into
+        // the rest and being moved back out of them every frame.
+        let ground = HALF + RADIUS;
+        for allies in [false, true] {
+            let mut app = ragdoll_app(Vec3::new(0.0, ground + if allies { 6.0 } else { 0.0 }, 0.0));
+            let mut rng = Rng::new(4);
+            let all: Vec<Entity> = (0..40)
+                .map(|_| {
+                    let (a, r) = (rand(&mut rng, 0.0, TAU), rand(&mut rng, 3.0, 9.0));
+                    let e = put(&mut app, Species::Walker, Vec3::new(a.cos() * r, ground, a.sin() * r));
+                    let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+                    (c.brain.side, c.brain.aware) = (if allies { Side::Ally } else { Side::Enemy }, true);
+                    e
+                })
+                .collect();
+            for _ in 0..600 {
+                app.update();
+            }
+            let at = |app: &App| all.iter().map(|e| (brain(app, *e).body.pos, brain(app, *e).body.yaw)).collect::<Vec<_>>();
+            let from = at(&app);
+            let mut was = from.clone();
+            let (mut walked, mut turned) = (vec![0.0f32; all.len()], vec![0.0f32; all.len()]);
+            for _ in 0..120 {
+                app.update();
+                let now = at(&app);
+                for k in 0..all.len() {
+                    walked[k] += now[k].0.distance(was[k].0);
+                    turned[k] = turned[k].max((now[k].1 - was[k].1).sin().abs());
+                }
+                was = now;
+            }
+            // (Not every enemy has noticed the player, and some are still
+            // on their way: those walk on, as they should. To and fro is
+            // what none should go.)
+            let near = was.iter().filter(|p| Vec2::new(p.0.x, p.0.z).length() < 4.0).count();
+            assert!(near >= if allies { 40 } else { 20 }, "allies {allies}: only {near} gathered");
+            let net = |k: usize| was[k].0.distance(from[k].0);
+            let wasted: f32 = (0..all.len()).map(|k| walked[k] - net(k)).sum();
+            let spun = (0..all.len()).filter(|k| net(*k) < 0.05).map(|k| turned[k]).fold(0.0, f32::max);
+            // (Enemies at the player lunge as they strike, and are moved
+            // back out: a few metres between them, where walking into each
+            // other all the while was near two hundred.)
+            let most = if allies { 0.5 } else { 15.0 };
+            assert!(wasted < most && spun < 0.05, "allies {allies}: {wasted} m to and fro between them in 2 s, turned {spun}");
+        }
+    }
+
+    #[test]
+    fn those_in_the_way_are_gone_round_or_waited_behind() {
+        let up = Vec3::Y;
+        // One right up against another ahead that stands its ground: no
+        // nearer; one ahead and to the side: along past it; two ahead, one
+        // each side: nowhere. Behind, or out of reach, or with nowhere to
+        // be: not in the way at all.
+        let ways = |others: &[(Vec3, bool)]| {
+            let mut bodies = vec![(Vec3::ZERO, up, true)];
+            bodies.extend(others.iter().map(|(p, firm)| (*p, up, *firm)));
+            in_the_way(&bodies, (Vec3::Z * 50.0, up))[0].round(Vec3::X)
+        };
+        assert_eq!(ways(&[(Vec3::X * 0.75, true)]), Vec3::ZERO);
+        let past = ways(&[(Vec3::new(0.5, 0.0, 0.5), true)]);
+        assert!(past.x > 0.3 && past.z < -0.3 && past.dot(Vec3::new(1.0, 0.0, 1.0)).abs() < 1e-4, "{past}");
+        assert_eq!(ways(&[(Vec3::new(0.5, 0.0, 0.5), true), (Vec3::new(0.5, 0.0, -0.5), true)]), Vec3::ZERO);
+        for other in [(Vec3::X * -0.75, true), (Vec3::X * 1.0, true), (Vec3::X * 0.75, false), (Vec3::new(0.75, 1.5, 0.0), true)] {
+            assert_eq!(ways(&[other]), Vec3::X, "{other:?}");
+        }
+        // Nearly in reach: slower towards it.
+        let near = ways(&[(Vec3::X * 0.9, true)]);
+        assert!(near.x > 0.5 && near.x < 0.8 && near.z == 0.0, "{near}");
     }
 
     #[test]
