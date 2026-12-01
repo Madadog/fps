@@ -537,6 +537,7 @@ fn team_colour(team: usize) -> egui::Color32 {
 /// capture the flag, the points and where each flag is; and the last thing
 /// that happened, for a while.
 fn mode_hud(ctx: &egui::Context, m: &Match) {
+    let t_held = |m: &Match, team: usize| m.hill.held[team].min(m.hold);
     if !m.mode.teams() {
         return;
     }
@@ -549,6 +550,9 @@ fn mode_hud(ctx: &egui::Context, m: &Match) {
                     let t = &m.teams[team];
                     let text = match m.mode {
                         Mode::Flags => format!("{} {}", modes::NAMES[team], t.points),
+                        Mode::Hill => format!("{} {:.0} s", modes::NAMES[team], t_held(m, team)),
+                        // (Units coming back: how many more it can lose.)
+                        _ if m.respawn.is_some() => format!("{} {} ({} to lose)", modes::NAMES[team], t.alive, m.lives(team)),
                         _ if t.coming.is_empty() => format!("{} {}", modes::NAMES[team], t.alive),
                         _ => format!("{} {} (+{})", modes::NAMES[team], t.alive, t.coming.len()),
                     };
@@ -557,7 +561,18 @@ fn mode_hud(ctx: &egui::Context, m: &Match) {
                 if m.mode == Mode::Flags {
                     ui.label(egui::RichText::new(format!("first to {}", m.goal)).color(egui::Color32::GRAY).small());
                 }
+                if m.mode == Mode::Hill {
+                    ui.label(egui::RichText::new(format!("first to {:.0} s", m.hold)).color(egui::Color32::GRAY).small());
+                }
             });
+            if m.mode == Mode::Hill {
+                let (text, colour) = match (m.hill.holder, m.hill.contested) {
+                    (Some(team), _) => (format!("The hill: {}", if team == modes::BLUE { "yours" } else { "red's" }), team_colour(team)),
+                    (None, true) => ("The hill: contested".to_string(), white),
+                    (None, false) => ("The hill: no one's".to_string(), egui::Color32::GRAY),
+                };
+                ui.label(egui::RichText::new(text).color(colour));
+            }
             if m.mode == Mode::Flags {
                 ui.horizontal(|ui| {
                     for team in [modes::BLUE, modes::RED] {
@@ -1931,7 +1946,7 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings) {
         egui::Grid::new("mode_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             for (team, text) in [(modes::BLUE, "your team's units, in all"), (modes::RED, "the red team's")] {
                 row(ui, &format!("{} units", modes::NAMES[team]), |ui| {
-                    ui.add(egui::Slider::new(&mut m.units[team], 0..=100).text(text));
+                    ui.add(egui::Slider::new(&mut m.units[team], 0..=500).text(text));
                 });
             }
             row(ui, "At the start", |ui| {
@@ -1946,6 +1961,36 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings) {
             });
             row(ui, "Points to win", |ui| {
                 ui.add_enabled(flags, egui::Slider::new(&mut m.points, 1..=20).text("flags captured"));
+            });
+            row(ui, "Hold the hill", |ui| {
+                let hold = egui::Slider::new(&mut m.hold, 10.0..=600.0).custom_formatter(|v, _| format!("{v:.0} s")).text("in all, to win");
+                ui.add_enabled(m.mode == Mode::Hill, hold);
+            });
+            row(ui, "Reverse", |ui| {
+                ui.horizontal(|ui| {
+                    switch(ui, &mut m.reverse);
+                    ui.label("the teams' places swapped: yours where the goal would be, red at the start");
+                });
+            });
+            row(ui, "Units respawn", |ui| {
+                ui.horizontal(|ui| {
+                    switch(ui, &mut m.respawn)
+                        .on_hover_text("Each unit killed is back at its base a while after. A skirmish is then lost by the team that has had as many killed as it has units");
+                    ui.add_enabled(m.respawn, egui::Slider::new(&mut m.respawn_after, 0.0..=60.0).custom_formatter(|v, _| format!("{v:.0} s")).text("after being killed"));
+                });
+            });
+            row(ui, "Weapons", |ui| {
+                ui.vertical(|ui| {
+                    for (row, arms) in m.weapons.chunks_mut(5).zip(crate::enemies::ARMS.chunks(5)) {
+                        ui.horizontal(|ui| {
+                            for (on, (weapon, _)) in row.iter_mut().zip(arms) {
+                                ui.checkbox(on, weapon.name());
+                            }
+                        });
+                    }
+                })
+                .response
+                .on_hover_text("What the armed among the units may carry (ghosts always have their energy balls). With none ticked, no one's armed");
             });
             // What a team's made of: each kind's share, as a weight.
             for species in Species::ALL.into_iter().filter(|s| s.fights()) {
@@ -1964,7 +2009,9 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings) {
         egui::RichText::new(
             "Applies to the next world generated. With two teams there's no goal: where it would be is the red team's base, and \
              no other enemies are scattered about (the wildlife is, as the Creatures page says). Both teams get the same units, \
-             as far as their numbers allow. Speeds, sight, toughness and the rest are the Creatures page's; anything you put \
+             as far as their numbers allow, and the vehicles parked near the start are parked by both bases. Units go about it \
+             in different ways: straight there, round by another way, in a group from a rally point, or (in a skirmish) hunting \
+             or keeping to their base; walkers drive when it's far. Speeds, sight, toughness and the rest are the Creatures page's; anything you put \
              down on a side from the spawn menu fights for it.",
         )
         .small()
@@ -2022,6 +2069,10 @@ fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
         });
         row(ui, "Hearing", |ui| {
             ui.add(egui::Slider::new(&mut e.hearing, 2.0..=50.0).suffix(" m").text("flies, spitters"));
+        });
+        row(ui, "Alert", |ui| {
+            let alert = egui::Slider::new(&mut e.alert, 0.0..=100.0).suffix(" m").text("those of its side told (0: no one)");
+            ui.add(alert).on_hover_text("One that notices someone to go after lets those of its side this near know, walls or no walls, and they go after them too");
         });
         row(ui, "Toughness", |ui| {
             ui.add(egui::Slider::new(&mut e.toughness, 0.25..=5.0).text("× health").logarithmic(true));
@@ -3387,6 +3438,9 @@ fn win_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, c
         (None, _) => ("Solved!", format!("Goal reached in {time}")),
         (Some(modes::BLUE), Mode::Flags) => ("Victory!", format!("Your team captured {} flags to {} in {time}", rules.teams[modes::BLUE].points, rules.teams[modes::RED].points)),
         (Some(_), Mode::Flags) => ("Defeat", format!("The red team captured {} flags to {} in {time}", rules.teams[modes::RED].points, rules.teams[modes::BLUE].points)),
+        (Some(modes::BLUE), Mode::Hill) => ("Victory!", format!("Your team held the hill for {:.0} s to {:.0} in {time}", rules.hill.held[modes::BLUE], rules.hill.held[modes::RED])),
+        (Some(_), Mode::Hill) => ("Defeat", format!("The red team held the hill for {:.0} s to {:.0} in {time}", rules.hill.held[modes::RED], rules.hill.held[modes::BLUE])),
+        (Some(modes::BLUE), _) if rules.respawn.is_some() => ("Victory!", format!("The red team lost its {} units in {time}", rules.teams[modes::RED].size)),
         (Some(modes::BLUE), _) => ("Victory!", format!("The red team was wiped out in {time}")),
         (Some(_), _) => ("Defeat", format!("Your team was wiped out in {time}")),
     };

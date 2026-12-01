@@ -507,6 +507,43 @@ pub(crate) fn into_mesh(buf: MeshBuf) -> Mesh {
     if lightmapped { mesh.with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, buf.uv1) } else { mesh }
 }
 
+/// A mesh of two things side by side (a pair of eyes), as two: what's left
+/// of its middle (x = 0) and what's right of it, each with where its middle
+/// is and how far it reaches from there. None if it isn't made that way, or
+/// is all on one side.
+fn halves(mesh: &Mesh) -> Option<[(Mesh, Vec3, Vec3); 2]> {
+    use bevy::mesh::{Indices, VertexAttributeValues as Values};
+    let Some(Values::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return None };
+    let Some(Values::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL) else { return None };
+    let Some(Values::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else { return None };
+    let Some(Values::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR) else { return None };
+    let Some(Indices::U32(indices)) = mesh.indices() else { return None };
+    let mut sides = [MeshBuf::default(), MeshBuf::default()];
+    let mut moved = [std::collections::HashMap::new(), std::collections::HashMap::new()];
+    for t in indices.chunks(3) {
+        let side = (t.iter().map(|i| positions[*i as usize][0]).sum::<f32>() > 0.0) as usize;
+        let buf = &mut sides[side];
+        for i in t {
+            let k = *moved[side].entry(*i).or_insert_with(|| {
+                let i = *i as usize;
+                buf.positions.push(positions[i]);
+                buf.normals.push(normals[i]);
+                buf.uvs.push(uvs[i]);
+                buf.colors.push(colors[i]);
+                buf.positions.len() as u32 - 1
+            });
+            buf.indices.push(k);
+        }
+    }
+    if sides.iter().any(|s| s.indices.is_empty()) {
+        return None;
+    }
+    Some(sides.map(|buf| {
+        let (lo, hi) = buf.positions.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), p| (lo.min(Vec3::from_array(*p)), hi.max(Vec3::from_array(*p))));
+        (into_mesh(buf), (lo + hi) * 0.5, (hi - lo) * 0.5)
+    }))
+}
+
 pub(crate) fn srgb(r: u8, g: u8, b: u8) -> Color {
     Color::srgb_u8(r, g, b)
 }
@@ -661,6 +698,9 @@ pub(crate) struct ModelAssets {
     arm: [Handle<Mesh>; 2],
     /// What breaks into pieces (see [`shard_meshes`]).
     shards: std::collections::HashMap<(Species, usize, usize), Shards>,
+    /// Each pair of eyes' mesh as two, an eye each ([`halves`]): what a pair
+    /// is flung off as when its creature's torn apart.
+    halves: std::collections::HashMap<AssetId<Mesh>, Shards>,
 }
 
 /// An arrow in flight, or stuck in something (always a model).
@@ -1999,9 +2039,9 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
     let builds: [fn(Color) -> Vec<Mesh>; 3] = [walker_meshes, fly_meshes, centipede_meshes];
     let [walker, fly, centipede] =
         builds.map(|build| (0..COLORS.len()).map(|c| build(side_color(c)).into_iter().map(&mut add).collect()).collect::<Vec<_>>());
-    let player = walker_meshes(grey()).into_iter().map(&mut add).collect();
+    let player: Vec<Handle<Mesh>> = walker_meshes(grey()).into_iter().map(&mut add).collect();
     let ghost = ghost_meshes().into_iter().map(&mut add).collect();
-    let kinds = Species::ALL
+    let kinds: Vec<Vec<Vec<Handle<Mesh>>>> = Species::ALL
         .iter()
         .map(|s| {
             let colours = if s.tinted() { COLORS.len() } else { 1 };
@@ -2011,6 +2051,22 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
     let arms = ARMS.iter().map(|w| arm_meshes(*w).map(&mut add)).collect();
     let loose = ARMS.iter().map(|w| loose_mesh(*w).map(&mut add)).collect();
     let shards = shard_meshes(&mut add);
+    // Each pair of eyes, an eye at a time.
+    let of = |species: Species, part: usize| kinds[species as usize].iter().map(move |parts: &Vec<Handle<Mesh>>| parts[part].clone());
+    let pairs: Vec<Handle<Mesh>> = (walker.iter().map(|parts: &Vec<Handle<Mesh>>| parts[walker::EYES].clone()))
+        .chain(centipede.iter().map(|parts: &Vec<Handle<Mesh>>| parts[centipede::EYES].clone()))
+        .chain([player[walker::EYES].clone()])
+        .chain(of(Species::Brute, brute::EYES))
+        .chain(of(Species::Spitter, spitter::EYES))
+        .chain(of(Species::Hopper, hopper::EYES))
+        .collect();
+    let mut eyes = std::collections::HashMap::new();
+    for pair in pairs {
+        if let Some(each) = meshes.get(&pair).and_then(halves) {
+            eyes.insert(pair.id(), each.into_iter().map(|(mesh, middle, half)| (meshes.add(mesh), middle, half)).collect());
+        }
+    }
+    let mut add = |m: Mesh| meshes.add(m);
     let star = add(flash_mesh());
     let burst = add(burst_mesh());
     let board = board_meshes().map(&mut add);
@@ -2060,6 +2116,7 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
         javelin,
         arm: fist,
         shards,
+        halves: eyes,
         orb,
     });
 }
@@ -2611,6 +2668,20 @@ pub(crate) fn animate_creatures(
     let fling = |commands: &mut Commands, gibs: &mut Gibs, part: Entity, global: GlobalTransform, material: Handle<StandardMaterial>, vel: Vec3, spin: Vec3| {
         let Ok((_, mesh, bounds)) = looks.get(part) else { return };
         let (scale, rot, at) = global.to_scale_rotation_translation();
+        // (A pair of eyes: each its own piece, the two going apart.)
+        if let Some(each) = assets.halves.get(&mesh.id()) {
+            let whole = each.iter().map(|e| e.1).sum::<Vec3>() / each.len() as f32;
+            for (k, (mesh, centre, half)) in each.iter().enumerate() {
+                let middle = at + rot * (*centre * scale);
+                let radius = (*half * scale.abs()).min_element().clamp(0.02, 0.35);
+                let aside = (rot * (*centre - whole)).normalize_or_zero() * 1.2;
+                let life = 6.0 + 3.0 * ((spin.x.abs() + k as f32 * 3.7) / 9.0).fract();
+                let look = (Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()));
+                let offset = Transform { translation: -*centre * scale, rotation: Quat::IDENTITY, scale };
+                effects::tear_off(commands, gibs, look, offset, (middle, rot), Debris::new(vel + aside, spin * (1.0 + 0.3 * k as f32), radius, life, false));
+            }
+            return;
+        }
         let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |b| (Vec3::from(b.center), Vec3::from(b.half_extents)));
         let middle = at + rot * (centre * scale);
         let radius = (half * scale.abs()).min_element().clamp(0.02, 0.35);
@@ -2657,6 +2728,11 @@ pub(crate) fn animate_creatures(
         let f = b.body.frame;
         for (k, (&part, &(out, spin))) in rig.parts.iter().zip(&rig.scatter).enumerate() {
             let Some(global) = at(part) else { continue };
+            // (The light on a bomber's fuse is no piece of it: it goes
+            // with the model.)
+            if (b.species, k) == (Species::Bomber, bomber::SPARK) {
+                continue;
+            }
             let material = material(part).unwrap_or_else(|| skin(&assets, b));
             let breaks = shattering(b.species).iter().any(|(at, _)| *at == k);
             if let Some(shards) = assets.shards.get(&(b.species, colour, k)).filter(|s| breaks && s.len() <= left) {
@@ -2739,13 +2815,16 @@ pub(crate) fn animate_creatures(
         // as the frame's transforms have them): a ragdoll's laid that much
         // further on.
         let since = bodies.get(entity).map_or(Vec3::ZERO, |(tf, global)| tf.translation - global.translation());
+        // (A turtle pulled right into its shell lies as one, to be knocked
+        // about, until it comes out.)
+        b.knocked |= b.in_shell() && rig.ease > 0.95 && b.carried.is_none() && !b.held && !b.limp;
         if std::mem::take(&mut b.knocked) && settings.ragdolls && !b.limp && b.alive() && rig.posed && b.body.seat.is_none()
             && let Some(mut limbs) = limbs_of(rig, b, &assets, &looks, &parts, false)
         {
             crate::ragdoll::moved(&mut limbs, since);
             use crate::ragdoll::{Build, Lay, Owner};
             let build = match b.species {
-                Species::Statue => Build::Box,
+                Species::Statue | Species::Turtle => Build::Box,
                 Species::Fly | Species::Bomber => Build::Ball,
                 _ => Build::Jointed,
             };
@@ -2991,7 +3070,8 @@ fn limbs_of(
         let material = parts.get(part).ok().and_then(|(_, m)| m.map(|m| m.0.clone())).filter(|m| *m != assets.hurt).unwrap_or_else(|| skin(assets, b));
         let (centre, half) = bounds.map_or((Vec3::ZERO, Vec3::splat(0.05)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
         let at = at.unwrap_or(global.translation());
-        Some(Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed, hang, at, part: Some(part), dead: None })
+        let apart = assets.halves.get(&mesh.id()).map(|each| each.iter().map(|e| (e.0.clone(), e.1)).collect()).unwrap_or_default();
+        Some(Limb { look: (mesh.clone(), MeshMaterial3d(material)), global: *global, centre, half, parent, fixed, hang, at, part: Some(part), dead: None, apart })
     };
     if b.species == Species::Centipede {
         let mut limbs = Vec::new();
@@ -5412,7 +5492,7 @@ fn animate_avatar(
     mut shown: Query<&mut Visibility, Without<Avatar>>,
     mut lights: Query<&mut PointLight>,
     looks: Query<(&GlobalTransform, &Mesh3d, &MeshMaterial3d<StandardMaterial>, Option<&Aabb>), Without<Avatar>>,
-    (mut props, mut ragdolls, mut gibs): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, ResMut<Gibs>),
+    (mut props, mut ragdolls, mut gibs, assets): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, ResMut<Gibs>, Option<Res<ModelAssets>>),
 ) {
     let Ok((body, mut avatar, mut root, mut visibility)) = avatars.single_mut() else { return };
     // Frozen with the game while paused.
@@ -5442,7 +5522,8 @@ fn animate_avatar(
                 let hang = if k == walker::EYES { Hang::Ball(0.0) } else { hang_of(Species::Walker, k) };
                 let parent = WALKER_JOINTS[k].0;
                 let look = (mesh.clone(), material.clone());
-                Some(Limb { look, global: *global, centre, half, parent, fixed: k == walker::EYES, hang, at: global.translation(), part: Some(part), dead: None })
+                let apart = assets.as_ref().and_then(|a| a.halves.get(&mesh.id())).map(|each| each.iter().map(|e| (e.0.clone(), e.1)).collect()).unwrap_or_default();
+                Some(Limb { look, global: *global, centre, half, parent, fixed: k == walker::EYES, hang, at: global.translation(), part: Some(part), dead: None, apart })
             })
             .collect();
         // (Where the body is now, not where it was drawn last frame.)
@@ -5839,6 +5920,26 @@ fn animate_avatar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pair_of_eyes_comes_apart_as_two_one_each_side() {
+        let pairs = [
+            ("walker", walker_meshes(grey()).swap_remove(walker::EYES)),
+            ("centipede", centipede_meshes(grey()).swap_remove(centipede::EYES)),
+            ("brute", brute_meshes(grey()).swap_remove(brute::EYES)),
+            ("spitter", spitter_meshes(grey()).swap_remove(spitter::EYES)),
+            ("hopper", hopper_meshes(grey()).swap_remove(hopper::EYES)),
+        ];
+        for (whose, pair) in pairs {
+            let [left, right] = halves(&pair).unwrap_or_else(|| panic!("the {whose}'s eyes aren't two"));
+            // Each on its own side of the middle, as far out as the other,
+            // not reaching across; between them, all of the pair.
+            assert!(left.1.x < -0.02 && (left.1.x + right.1.x).abs() < 1e-4 && (left.1.y - right.1.y).abs() < 1e-4, "{whose}: at {} and {}", left.1, right.1);
+            assert!(left.2.x < -left.1.x + 1e-4 && right.2.x < right.1.x + 1e-4, "{whose}: {} wide at {}", left.2.x, left.1);
+            assert_eq!(left.0.count_vertices() + right.0.count_vertices(), pair.count_vertices(), "{whose}");
+            assert_eq!(left.0.indices().map(|i| i.len()).unwrap_or(0) + right.0.indices().map(|i| i.len()).unwrap_or(0), pair.indices().map(|i| i.len()).unwrap_or(0), "{whose}");
+        }
+    }
 
     #[test]
     fn the_bow_bends_as_it_is_drawn_its_string_from_tip_to_tip_by_way_of_the_hand() {

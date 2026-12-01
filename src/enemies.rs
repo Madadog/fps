@@ -1038,6 +1038,10 @@ pub struct EnemySettings {
     pub sight: f32,
     /// How near something has to be for flies to notice, through walls.
     pub hearing: f32,
+    /// One that notices someone to go after lets those of its side within
+    /// this far of it know (m; walls or no walls; 0: no one), and they go
+    /// after them too.
+    pub alert: f32,
     /// How many of the world's walkers and flies carry a weapon (a share,
     /// 0 to 1).
     pub armed: f32,
@@ -1066,6 +1070,7 @@ impl Default for EnemySettings {
             centipede_length: LENGTH as u32,
             sight: 30.0,
             hearing: 12.0,
+            alert: 20.0,
             armed: 0.0,
             toughness: 1.0,
             strength: 1.0,
@@ -1091,13 +1096,15 @@ impl EnemySettings {
 /// team's unit: [`crate::modes`]): where its middle would be standing
 /// there, the cell that's in, and how near is there (m). `urgent`: it goes
 /// there whoever it sees on the way, and fights no one (carrying a flag
-/// home).
+/// home). `pass`: it's a point on its way somewhere else, not to stop at
+/// (driving, it doesn't get out there).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Order {
     pub at: Vec3,
     pub cell: Option<u32>,
     pub near: f32,
     pub urgent: bool,
+    pub pass: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1233,6 +1240,9 @@ pub struct Pilot {
 pub struct Outcome {
     /// Just noticed someone to go after.
     pub spotted: bool,
+    /// Has someone it's after in view (or in earshot) as it looks about:
+    /// who. Those of its side near it are told ([`Brain::told`]).
+    pub noticed: Option<Who>,
     /// A walker lifting a bomber, throwing it (so fast), or dropping it.
     pub bomb: Option<(Who, Toss)>,
     /// A blow fell just now (whether it hit anyone or not).
@@ -1954,7 +1964,7 @@ impl Brain {
 
     /// Whether the blow that just killed it tears it apart (see [`GIBS`]).
     fn tears(&self) -> bool {
-        let always = matches!(self.species, Species::Bomber | Species::Centipede | Species::Fly | Species::Statue | Species::Spitter);
+        let always = matches!(self.species, Species::Bomber | Species::Centipede | Species::Fly | Species::Statue | Species::Spitter | Species::Turtle);
         always || (self.violence > 0.0 && self.recent.0 >= GIBS.0 * self.full) || self.recent.0 >= GIBS.1 * self.full
     }
 
@@ -2021,6 +2031,21 @@ impl Brain {
             false => self.mind = Mind::Hunt(0.0),
         }
         fresh
+    }
+
+    /// Told by one of its side near it that `who` is about
+    /// ([`EnemySettings::alert`]): after them, unless it's after someone
+    /// already, has somewhere to be whoever's about, or is in no state to
+    /// (dead, limp, carried, wildlife). They're found by the usual ways,
+    /// and forgotten in time if they never come into view.
+    pub fn told(&mut self, who: Who) -> bool {
+        let busy = self.hunting() || self.order.is_some_and(|o| o.urgent);
+        let able = self.species.fights() && self.alive() && !self.limp && !self.held && self.carried.is_none();
+        if busy || !able {
+            return false;
+        }
+        self.hunt(who);
+        true
     }
 
     /// Go after `who`.
@@ -2185,6 +2210,29 @@ impl Brain {
     /// Afraid just now (wildlife: its fellows nearby take fright too).
     pub fn afraid(&self) -> bool {
         matches!(self.act, Act::Flee(..) | Act::Shell(_))
+    }
+
+    /// A turtle pulled into its shell.
+    pub fn in_shell(&self) -> bool {
+        self.species == Species::Turtle && matches!(self.act, Act::Shell(_))
+    }
+
+    /// A turtle lying limp in its shell (it's a ragdoll while it's in
+    /// there: [`crate::models`] lays it down once it's pulled in, and it
+    /// isn't up again until it's out): its time in there running out as it
+    /// does standing, but not with anyone still near it.
+    pub fn lie_in_shell(&mut self, s: &Senses, dt: f32) {
+        let (Species::Turtle, Act::Shell(left)) = (self.species, self.act) else { return };
+        let left = left.min(IN_SHELL.1) - dt;
+        let pos = self.body.pos;
+        let near = || s.targets.iter().any(|t| Some(t.who) != s.me && t.side != Side::Neutral && t.pos.distance(pos) < FRIGHT[0]);
+        self.act = if left > 0.0 {
+            Act::Shell(left)
+        } else if near() {
+            Act::Shell(1.0)
+        } else {
+            Act::Usual
+        };
     }
 
     /// Where it sees from: a walker's or a ghost's eyes, a fly's middle, a
@@ -2788,6 +2836,7 @@ impl Brain {
                         _ => s.world.clear(from, to),
                     };
                 out.spotted = !self.hunting();
+                out.noticed = Some(t.who);
                 self.hunt(t.who);
             }
         }
@@ -3515,13 +3564,15 @@ impl Brain {
 
     }
 
-    /// Who a walker would drive after, if it drove: what it's after, or, an
-    /// ally with no one to fight, the player.
+    /// Who a walker would drive after, if it drove: what it's after; or,
+    /// with no one to fight, where it's been told to go ([`Order`]: as
+    /// someone standing there); or, an ally with neither, the player.
     fn drive_after(&self, s: &Senses, quarry: Option<Target>) -> Option<Target> {
-        match quarry {
-            Some(q) => Some(q),
-            None if self.side == Side::Ally && self.order.is_none() => s.targets.first().copied(),
-            None => None,
+        match (quarry, self.order) {
+            (Some(q), _) => Some(q),
+            (None, Some(o)) => Some(Target { who: Who::Player, side: self.side, pos: o.at, head: o.at, vel: Vec3::ZERO, cell: o.cell, species: None, afraid: false, ready: false }),
+            (None, None) if self.side == Side::Ally => s.targets.first().copied(),
+            (None, None) => None,
         }
     }
 
@@ -3628,11 +3679,14 @@ impl Brain {
         // (The helicopter comes down further off: its rotor's wide.)
         let reach = if flies { DRIVE.2 * 2.0 } else { DRIVE.2 };
         let near = goal.is_some_and(|g| apart(s.world, pos, g.pos).0 < reach && g.vel.length() < ON_FOOT);
-        let stays = ram || (guns && hunting);
+        // (Told to go by somewhere on its way elsewhere: on past it.)
+        let by = !hunting && self.order.is_some_and(|o| o.pass);
+        let stays = ram || (guns && hunting) || by;
         self.alight = !cfg.drive || goal.is_none() || car.as_ref().is_none_or(|c| !c.fit) || (near && !stays);
         let short = if guns && hunting { PULL_UP.1 } else { PULL_UP.0 };
         self.drive = goal.map(|g| match (!flies).then(|| self.drive_way(s, &g)).flatten() {
             Some(at) => Goal { at, vel: Vec3::ZERO, how: Approach::Pass },
+            None if by => Goal { at: g.pos, vel: Vec3::ZERO, how: Approach::Pass },
             None => Goal { at: g.pos, vel: g.vel, how: if ram { Approach::Ram } else { Approach::Stop(short) } },
         });
     }
@@ -5571,29 +5625,43 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
     entity
 }
 
-/// What an armed enemy carries: mostly a pistol or javelins, sometimes
-/// something worse.
+/// What an armed creature may carry, and how often it's each (so many
+/// times in their sum): mostly a pistol or javelins, sometimes something
+/// worse.
+pub const ARMS: [(Weapon, usize); 10] = [
+    (Weapon::Gun, 30),
+    (Weapon::Javelin, 22),
+    (Weapon::Smg, 14),
+    (Weapon::Shotgun, 14),
+    (Weapon::Bow, 10),
+    (Weapon::Sword, 10),
+    (Weapon::Grenade, 8),
+    (Weapon::Rocket, 7),
+    (Weapon::Hammer, 6),
+    (Weapon::Rail, 5),
+];
+
+/// What an armed enemy carries: one of [`ARMS`].
 pub(crate) fn arms(rng: &mut Rng) -> Weapon {
-    const ODDS: [(Weapon, usize); 10] = [
-        (Weapon::Gun, 30),
-        (Weapon::Javelin, 22),
-        (Weapon::Smg, 14),
-        (Weapon::Shotgun, 14),
-        (Weapon::Bow, 10),
-        (Weapon::Sword, 10),
-        (Weapon::Grenade, 8),
-        (Weapon::Rocket, 7),
-        (Weapon::Hammer, 6),
-        (Weapon::Rail, 5),
-    ];
-    let mut k = rng.below(ODDS.iter().map(|o| o.1).sum());
-    for (weapon, odds) in ODDS {
+    arms_of(rng, &[true; ARMS.len()])
+}
+
+/// One of [`ARMS`], of those `allowed` (as often as each is among them;
+/// empty hands, with none allowed).
+pub(crate) fn arms_of(rng: &mut Rng, allowed: &[bool; ARMS.len()]) -> Weapon {
+    let of = || ARMS.iter().zip(allowed).filter(|(_, on)| **on).map(|(arm, _)| *arm);
+    let all: usize = of().map(|o| o.1).sum();
+    if all == 0 {
+        return Weapon::Empty;
+    }
+    let mut k = rng.below(all);
+    for (weapon, odds) in of() {
         if k < odds {
             return weapon;
         }
         k -= odds;
     }
-    Weapon::Gun
+    Weapon::Empty
 }
 
 /// Where one of `species` put down in the cell `home` stands, and how: a
@@ -5697,6 +5765,7 @@ fn think(
     let claimed: Vec<(Entity, Entity, bool)> = creatures.iter().filter_map(|(e, c, _)| c.brain.mount.map(|v| (v, e, c.brain.passenger))).collect();
     senses.vehicles = crate::vehicles::cars(rides.iter(), &cubes, grip.and_then(|g| g.held()), &claimed);
     let mut tosses: Vec<(Entity, Who, Toss)> = Vec::new();
+    let mut noticed: Vec<(Side, Vec3, Who)> = Vec::new();
     for (entity, mut c, mut tf) in &mut creatures {
         senses.me = Some(Who::Creature(entity));
         // (Gone through a warp in the simulation's steps last frame, lying
@@ -5729,6 +5798,7 @@ fn think(
             c.brain.hurt = (c.brain.hurt - dt).max(0.0);
             if c.brain.limp {
                 c.brain.lie_watched(&mut senses);
+                c.brain.lie_in_shell(&senses, dt);
             }
             (tf.translation, tf.rotation) = (c.brain.body.pos, c.brain.body.frame.0);
             continue;
@@ -5752,6 +5822,9 @@ fn think(
             let pos = c.brain.body.pos;
             if out.spotted {
                 sfx.cry(c.brain.species, Cry::Spot, pos, 0.9);
+            }
+            if let Some(who) = out.noticed.filter(|_| c.brain.side != Side::None && settings.alert > 0.0) {
+                noticed.push((c.brain.side, pos, who));
             }
             if let Some(sound) = out.sound {
                 sfx.at(sound, pos);
@@ -5808,6 +5881,21 @@ fn think(
         (tf.translation, tf.rotation) = (pos, c.brain.body.frame.0);
     }
     senses.world.inside = 0..0;
+
+    // Whoever noticed someone lets those of its side near it know.
+    if !noticed.is_empty() {
+        let near = settings.alert * settings.alert;
+        for (_, mut c, _) in &mut creatures {
+            let b = &mut c.brain;
+            if b.hunting() || !b.species.fights() {
+                continue;
+            }
+            let pos = b.body.pos;
+            if let Some((.., who)) = noticed.iter().filter(|n| n.0 == b.side && n.1.distance_squared(pos) < near).min_by(|a, b| a.1.distance_squared(pos).total_cmp(&b.1.distance_squared(pos))) {
+                b.told(*who);
+            }
+        }
+    }
 
     // Bombers lifted, thrown and dropped by walkers; those carried kept
     // over their heads (dropped if their walker's no longer at it).
@@ -6939,7 +7027,7 @@ mod tests {
         for side in [Side::Ally, Side::Enemy] {
             let mut rng = Rng::new(5);
             let mut b = Brain::new(Species::Walker, standing(&current, start).pos, 1.0, &mut rng).with_side(side);
-            b.order = Some(Order { at: there, cell: Some(goal), near: 1.0, urgent: false });
+            b.order = Some(Order { at: there, cell: Some(goal), near: 1.0, urgent: false, pass: false });
             // Through the maze to where it's told, and it stays there.
             let mut t = 0.0;
             while b.body.pos.distance(there) > 1.2 || t < 5.0 {
@@ -6961,7 +7049,7 @@ mod tests {
         for urgent in [false, true] {
             let mut rng = Rng::new(5);
             let mut b = Brain::new(Species::Walker, standing(&current, start).pos, 1.0, &mut rng).with_side(Side::Ally);
-            b.order = Some(Order { at: there, cell: Some(goal), near: 1.0, urgent });
+            b.order = Some(Order { at: there, cell: Some(goal), near: 1.0, urgent, pass: false });
             let d = enemy.pos - b.body.pos;
             b.body.yaw = (-d.x).atan2(-d.z);
             let mut fought = false;
@@ -7657,6 +7745,103 @@ mod tests {
         let mut b = walker(Vec3::ZERO, Side::Ally);
         think_with_cars(&mut b, &cfg, &far, &|_| vec![car.clone()], 1.0);
         assert_eq!(b.mount, Some(car.entity));
+    }
+
+    #[test]
+    fn a_walker_with_somewhere_far_to_be_drives_there_and_on_past_a_point_on_its_way() {
+        let cfg = EnemySettings::default();
+        // (The player out of sight: no one to fight.)
+        let away = player_at(Vec3::new(0.0, 0.0, 150.0));
+        let car = car_at(Vec3::new(5.0, 0.0, 0.0), 77);
+        let at = |z: f32| Vec3::new(0.0, HALF + RADIUS, z);
+        let order = |z: f32, pass: bool| Some(Order { at: at(z), cell: None, near: 1.0, urgent: false, pass });
+        for side in [Side::Enemy, Side::Ally] {
+            let walker = |order: Option<Order>| {
+                let mut b = Brain::new(Species::Walker, at(0.0), 1.0, &mut Rng::new(1)).with_side(side);
+                (b.body.yaw, b.order) = (0.0, order);
+                b
+            };
+            // Told to go 80 m off, a sedan free 5 m away: to it. Told to go
+            // 15 m: on foot.
+            let mut b = walker(order(-80.0, false));
+            think_with_cars(&mut b, &cfg, &away, &|_| vec![car.clone()], 1.0);
+            assert_eq!(b.mount, Some(car.entity), "{side:?}");
+            let mut b = walker(order(-15.0, false));
+            think_with_cars(&mut b, &cfg, &away, &|_| vec![car.clone()], 1.0);
+            assert!(b.mount.is_none() && b.body.pos.z < -2.0, "{side:?}: going for {:?}, at {}", b.mount, b.body.pos);
+            // In it: there, to stop short of it, and out once near; by a
+            // point on its way elsewhere, on past it without getting out.
+            let driving = |order: Option<Order>| {
+                let mut b = walker(order);
+                b.got_in(car.entity, crate::vehicles::Vehicle::new(car.kind, Vec3::ZERO, Quat::IDENTITY).seat(), false);
+                think_with_cars(&mut b, &cfg, &away, &|_| vec![car.clone()], 0.5);
+                b
+            };
+            let b = driving(order(-80.0, false));
+            assert!(b.drive == Some(Goal { at: at(-80.0), vel: Vec3::ZERO, how: Approach::Stop(PULL_UP.0) }) && !b.alight, "{side:?}: {:?}", b.drive);
+            assert!(driving(order(-6.0, false)).alight, "{side:?}");
+            let b = driving(order(-6.0, true));
+            assert!(b.drive == Some(Goal { at: at(-6.0), vel: Vec3::ZERO, how: Approach::Pass }) && !b.alight, "{side:?}: {:?}", b.drive);
+        }
+    }
+
+    #[test]
+    fn one_told_of_someone_goes_after_them_unless_its_busy_or_cant() {
+        let mut rng = Rng::new(2);
+        let at = Vec3::new(0.0, HALF + RADIUS, 0.0);
+        let mut b = Brain::new(Species::Walker, at, 1.0, &mut rng);
+        assert!(b.told(Who::Player) && b.hunting() && b.quarry == Some(Who::Player));
+        // After someone already: it keeps after them.
+        assert!(!b.told(Who::Creature(Entity::from_raw_u32(9).unwrap())) && b.quarry == Some(Who::Player));
+        // Not with somewhere to be whoever's about; nor the wildlife; nor
+        // the dead.
+        let mut b = Brain::new(Species::Walker, at, 1.0, &mut rng);
+        b.order = Some(Order { at, cell: None, near: 1.0, urgent: true, pass: false });
+        assert!(!b.told(Who::Player) && !b.hunting());
+        let mut sheep = Brain::new(Species::Sheep, at, 1.0, &mut rng);
+        assert!(!sheep.told(Who::Player) && !sheep.hunting());
+        let mut b = Brain::new(Species::Walker, at, 1.0, &mut rng);
+        b.kill();
+        assert!(!b.told(Who::Player) && !b.hunting());
+    }
+
+    #[test]
+    fn the_armed_carry_only_what_theyre_allowed() {
+        let mut rng = Rng::new(3);
+        let mut allowed = [false; ARMS.len()];
+        assert!((0..50).all(|_| arms_of(&mut rng, &allowed) == Weapon::Empty));
+        (allowed[1], allowed[9]) = (true, true);
+        let got: Vec<Weapon> = (0..300).map(|_| arms_of(&mut rng, &allowed)).collect();
+        assert!(got.iter().all(|w| *w == ARMS[1].0 || *w == ARMS[9].0) && got.contains(&ARMS[1].0) && got.contains(&ARMS[9].0));
+        // (The less often carried, the less often.)
+        assert!(got.iter().filter(|w| **w == ARMS[1].0).count() > 2 * got.iter().filter(|w| **w == ARMS[9].0).count());
+        let got: Vec<Weapon> = (0..3000).map(|_| arms(&mut rng)).collect();
+        assert!(ARMS.iter().all(|(w, _)| got.contains(w)));
+    }
+
+    #[test]
+    fn a_turtle_killed_comes_apart_and_one_limp_in_its_shell_stays_in_while_anyones_near() {
+        let mut rng = Rng::new(3);
+        let (current, mut world) = maze_world(false, 2);
+        let near = standing(&current, current.start());
+        let mut far = standing(&current, current.start());
+        far.pos.y += 500.0;
+        // However little kills it, it's in pieces.
+        let mut turtle = Brain::new(Species::Turtle, near.pos, 1.0, &mut rng);
+        let health = turtle.health;
+        assert!(turtle.wound(0, health + 1.0, Who::Player) && turtle.gibbed);
+        // In its shell (lying limp, so not thinking): in while someone's by
+        // it, however long; out a while after they've gone.
+        let mut turtle = Brain::new(Species::Turtle, near.pos, 1.0, &mut rng);
+        turtle.act = Act::Shell(0.5);
+        for _ in 0..(10.0 / DT) as usize {
+            turtle.lie_in_shell(&Senses::new(&mut world, &current, &near, None), DT);
+        }
+        assert!(turtle.in_shell(), "{:?}", turtle.act);
+        for _ in 0..(2.0 / DT) as usize {
+            turtle.lie_in_shell(&Senses::new(&mut world, &current, &far, None), DT);
+        }
+        assert!(!turtle.in_shell() && turtle.act == Act::Usual, "{:?}", turtle.act);
     }
 
     /// A walker driving `car` (an enemy after the player, or an ally with

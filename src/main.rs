@@ -1018,6 +1018,18 @@ impl CurrentWorld {
         }
     }
 
+    /// Which way someone put down in `cell` faces: the way out of the
+    /// start, there; anywhere else, towards the next cell (the nearest).
+    pub fn facing_from(&self, cell: u32) -> Vec3 {
+        if cell == self.start() {
+            return self.start_facing();
+        }
+        let here = self.cell_floor(cell);
+        let up = self.up(here);
+        let ways = self.neighbours(cell, 0.0).into_iter().map(|c| self.cell_floor(c) - here).map(|d| d - up * d.dot(up));
+        ways.filter(|d| d.length() > 0.1).min_by(|a, b| a.length().total_cmp(&b.length())).unwrap_or(self.start_facing())
+    }
+
     /// Horizontal direction of the way out of the start cell.
     pub fn start_facing(&self) -> Vec3 {
         let maze = match &self.level {
@@ -1708,9 +1720,11 @@ pub(crate) fn regenerate(
         ));
     }
 
-    // (Stood the way that's up there.)
-    player.frame = procedural::pull::Frame::upright(current.up(current.cell_eye(current.start())));
-    player.place(current.cell_eye(current.start()), current.start_facing());
+    // (Stood the way that's up there; between two teams, at the player's
+    // team's base, wherever that is.)
+    let home = rules.home().unwrap_or(current.start());
+    player.frame = procedural::pull::Frame::upright(current.up(current.cell_eye(home)));
+    player.place(current.cell_eye(home), current.facing_from(home));
     tracker.cell = None;
     tracker.path.clear();
     tracker.routed = false;
@@ -1785,6 +1799,7 @@ fn track_cell(
     current: Option<Res<CurrentWorld>>,
     mut world: ResMut<CollisionWorld>,
     mut tracker: ResMut<CellTracker>,
+    rules: Res<modes::Match>,
 ) {
     let Some(current) = current else { return };
     let cell = current.locate(player.pos, tracker.cell, &mut world);
@@ -1798,7 +1813,9 @@ fn track_cell(
         tracker.path.clear();
         tracker.routed = false;
     } else if !tracker.routed {
-        tracker.path = cell.map(|c| current.path_to_goal(c)).unwrap_or_default();
+        // (Between two teams: to the other team's base, wherever it is.)
+        let to = if rules.mode.teams() { rules.teams[modes::RED].base } else { current.goal() };
+        tracker.path = cell.map(|c| current.path(c, to)).unwrap_or_default();
         tracker.routed = true;
     }
     if player.grounded && cell.is_some() {

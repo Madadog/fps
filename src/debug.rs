@@ -45,7 +45,11 @@
 //!   and red), initial (the share there from the start), over (s: the rest
 //!   arrive over so long), mix (kind:weight,... what they are, e.g.
 //!   walker:3,brute:1; the rest none), unitsarmed (their share with
-//!   weapons), points (flags captured that win)), toughness
+//!   weapons), unitweapons (those they may carry: a list, or none), points
+//!   (flags captured that win), hold (s holding the hill that win), reverse
+//!   (0|1: the bases swapped), respawn (0|1: units killed come back) and
+//!   respawnafter (s)), alert (m: how near those of its side are told of
+//!   someone noticed; 0, no one), toughness
 //!   (how many times as much they take), health (the player's full health),
 //!   armed (their share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
 //!   rockets|grenades|gravity: the start of a name, carried from then on;
@@ -1073,6 +1077,24 @@ fn apply_preset(
     }
     if let Some(n) = shot.num("points") {
         mode.points = n as u32;
+    }
+    let m = &mut *mode;
+    for (key, value) in [("hold", &mut m.hold), ("respawnafter", &mut m.respawn_after)] {
+        if let Some(n) = shot.num(key) {
+            *value = n;
+        }
+    }
+    for (key, value) in [("reverse", &mut m.reverse), ("respawn", &mut m.respawn)] {
+        if let Some(n) = shot.num(key) {
+            *value = n != 0.0;
+        }
+    }
+    if let Some(v) = shot.get("unitweapons") {
+        let named: Vec<Weapon> = v.split(',').filter_map(Weapon::named).collect();
+        mode.weapons = crate::enemies::ARMS.map(|(weapon, _)| named.contains(&weapon));
+    }
+    if let Some(n) = shot.num("alert") {
+        enemy_settings.alert = n;
     }
     for pair in shot.get("rapier").unwrap_or("").split(',') {
         let Some((name, value)) = pair.split_once(':') else { continue };

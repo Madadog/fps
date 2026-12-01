@@ -1242,7 +1242,8 @@ fn suffer(
     mut creatures: Query<&mut Creature>,
 ) {
     let dt = time.delta_secs();
-    let teams = teams.is_some_and(|m| m.mode.teams());
+    // (Between two teams, the player comes back at their team's base.)
+    let teams = teams.and_then(|m| m.home());
     combat.flash = (combat.flash - dt).max(0.0);
     combat.died = (combat.died - dt).max(0.0);
     combat.grace = (combat.grace - dt).max(0.0);
@@ -1302,15 +1303,16 @@ fn suffer(
 
 /// Back to the start (standing as the world has up there), and the enemies'
 /// hunt off: any lurking at the start go back where they came from. (Not
-/// with two `teams` at it, [`crate::modes`]: the start's the player's
-/// team's base, and the other team at it stays to fight for it.)
-fn respawn(player: &mut Player, current: Option<&CurrentWorld>, creatures: &mut Query<&mut Creature>, teams: bool) {
+/// with two teams at it, [`crate::modes`]: back at the player's team's
+/// base, the cell `teams`, and the other team at it stays to fight for it.)
+fn respawn(player: &mut Player, current: Option<&CurrentWorld>, creatures: &mut Query<&mut Creature>, teams: Option<u32>) {
     let Some(current) = current else { return };
-    let eye = current.cell_eye(current.start());
+    let home = teams.unwrap_or(current.start());
+    let eye = current.cell_eye(home);
     player.frame = crate::procedural::pull::Frame::upright(current.up(eye));
-    player.place(eye, current.start_facing());
+    player.place(eye, current.facing_from(home));
     let start = player.pos;
-    if teams {
+    if teams.is_some() {
         return;
     }
     for mut c in creatures.iter_mut() {
@@ -1649,7 +1651,7 @@ mod tests {
         player.frame = crate::procedural::pull::Frame::upright(Vec3::X);
         w.insert_resource(player);
         w.insert_resource(current);
-        w.run_system_once(|mut p: ResMut<Player>, c: Res<CurrentWorld>, mut q: Query<&mut Creature>| respawn(&mut p, Some(&c), &mut q, false)).unwrap();
+        w.run_system_once(|mut p: ResMut<Player>, c: Res<CurrentWorld>, mut q: Query<&mut Creature>| respawn(&mut p, Some(&c), &mut q, None)).unwrap();
         let frame = w.resource::<Player>().frame;
         assert!(frame.up().distance(up) < 1e-5 && up.distance(Vec3::X) > 0.1, "standing along {} where up is {up}", frame.up());
     }

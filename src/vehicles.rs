@@ -4945,26 +4945,39 @@ fn jostle(time: Res<Time>, game: Res<GameState>, mut rides: Query<&mut Ride>) {
 }
 
 /// Parked near the start of a new open-air world, if the settings say so
-/// (clear of what the world's built of, as well as of the world).
+/// (clear of what the world's built of, as well as of the world). Played
+/// between two teams ([`crate::modes`]), as many again by the other team's
+/// base, where the goal would be (clear of the first lot, should the two
+/// be that near).
 fn park(
     mut commands: Commands,
     current: Option<Res<CurrentWorld>>,
     mut world: ResMut<CollisionWorld>,
     assets: Option<Res<VehicleAssets>>,
     mut rng: ResMut<crate::enemies::CreatureRng>,
+    rules: Option<Res<crate::modes::Match>>,
 ) {
     let (Some(current), Some(assets)) = (current, assets) else { return };
     let Level::Procedural(w) = &current.level else { return };
     if !current.settings.procedural.vehicles || !w.park {
         return;
     }
-    let start = w.nav.nodes[w.start as usize];
+    let teams = rules.is_some_and(|m| m.mode.teams());
     let before = world.boxes().len();
     world.boxes_mut().extend(w.build.pieces.iter().map(|p| p.obb()));
-    let spots = parking(&mut world, start, w.facing, &Kind::parked_in(current.settings.procedural.kind), &assets.swings());
+    let kinds = Kind::parked_in(current.settings.procedural.kind);
+    let mut parked = Vec::new();
+    for (cell, facing) in [(w.start, w.facing), (w.goal, -w.facing)].into_iter().take(if teams { 2 } else { 1 }) {
+        let spots = parking(&mut world, w.nav.nodes[cell as usize], facing, &kinds, &assets.swings());
+        for (kind, pos, rot) in spots {
+            let v = Vehicle::stood(kind, pos, rot, &world.pull);
+            world.boxes_mut().extend(v.boxes());
+            parked.push(v);
+        }
+    }
     world.boxes_mut().truncate(before);
-    for (kind, pos, rot) in spots {
-        spawn(&mut commands, &assets, Vehicle::stood(kind, pos, rot, &world.pull), &mut rng.0);
+    for v in parked {
+        spawn(&mut commands, &assets, v, &mut rng.0);
     }
 }
 

@@ -146,6 +146,10 @@ pub struct Limb {
     pub at: Vec3,
     pub part: Option<Entity>,
     pub dead: Option<(Handle<StandardMaterial>, Transform)>,
+    /// What it's flung off as when the ragdoll's torn apart, if not as it
+    /// is: each thing it's made of on its own (a pair of eyes: each eye),
+    /// its mesh and where its middle is in the part's own frame.
+    pub apart: Vec<(Handle<Mesh>, Vec3)>,
 }
 
 /// `limbs`, as their parts were drawn (where the frame's transforms have
@@ -209,6 +213,8 @@ struct Piece {
     own: Handle<StandardMaterial>,
     dead: Option<(Handle<StandardMaterial>, Transform)>,
     twist: Quat,
+    /// See [`Limb::apart`].
+    apart: Vec<(Handle<Mesh>, Vec3)>,
 }
 
 impl Piece {
@@ -494,7 +500,7 @@ pub fn lay(commands: &mut Commands, physics: &mut Physics, ragdolls: &mut Ragdol
         let offset = Transform::from_translation(pos).with_rotation(turn).compute_affine().inverse() * placed.compute_affine();
         let entity = commands.spawn((MazeEntity, l.look.clone(), placed, Visibility::default())).id();
         let (own, dead) = (l.look.1.0.clone(), l.dead.clone());
-        pieces.push(Piece { entity, body, offset: Transform::from_matrix(offset.into()), part: l.part, own, dead, twist: Quat::IDENTITY });
+        pieces.push(Piece { entity, body, offset: Transform::from_matrix(offset.into()), part: l.part, own, dead, twist: Quat::IDENTITY, apart: l.apart.clone() });
     }
     if let Some(rig) = rig {
         commands.entity(rig).insert(Visibility::Hidden);
@@ -587,6 +593,7 @@ fn lifeless(commands: &mut Commands, c: &mut Corpse) {
             }
             None => p.own.clone(),
         };
+        p.own = material.clone();
         commands.entity(p.entity).try_insert(MeshMaterial3d(material));
     }
 }
@@ -609,8 +616,25 @@ fn tear(commands: &mut Commands, physics: &mut Physics, gibs: &mut Gibs, c: &mut
         gibs.spend(1);
         let spin = Vec3::new((k as f32 * 1.7).sin(), (k as f32 * 2.3).cos(), (k as f32 * 3.1).sin()) * 9.0;
         let vel = physics.velocity_at(p.body, pos) + (pos - middle).normalize_or(up) * 2.5 + up * 2.0;
-        let root = commands.spawn((MazeEntity, Transform::from_translation(pos).with_rotation(rot), Visibility::default(), Debris::new(vel, spin, 0.08, 6.0 + (k % 4) as f32, false))).id();
-        commands.entity(p.entity).try_insert((ChildOf(root), p.drawn()));
+        let life = 6.0 + (k % 4) as f32;
+        if p.apart.is_empty() {
+            let root = commands.spawn((MazeEntity, Transform::from_translation(pos).with_rotation(rot), Visibility::default(), Debris::new(vel, spin, 0.08, life, false))).id();
+            commands.entity(p.entity).try_insert((ChildOf(root), p.drawn()));
+            continue;
+        }
+        // (A pair of eyes: each its own piece, from where it is, the two
+        // going apart.)
+        let drawn = Transform::from_translation(pos).with_rotation(rot).mul_transform(p.drawn());
+        let whole = p.apart.iter().map(|a| a.1).sum::<Vec3>() / p.apart.len() as f32;
+        for (j, (mesh, centre)) in p.apart.iter().enumerate() {
+            let at = drawn.transform_point(*centre);
+            let aside = (drawn.rotation * (*centre - whole)).normalize_or_zero() * 1.2;
+            let debris = Debris::new(vel + aside, spin * (1.0 + 0.3 * j as f32), 0.04, life + 0.5 * j as f32, false);
+            let root = commands.spawn((MazeEntity, Transform::from_translation(at).with_rotation(drawn.rotation), Visibility::default(), debris)).id();
+            let offset = Transform { translation: -(*centre * drawn.scale), rotation: Quat::IDENTITY, scale: drawn.scale };
+            commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(p.own.clone()), offset, ChildOf(root)));
+        }
+        commands.entity(p.entity).try_despawn();
     }
     for &b in &c.bodies {
         physics.remove(b);
@@ -770,8 +794,8 @@ pub(crate) fn follow(
                         return false;
                     }
                     // (Not while the gravity gun holds it, nor a statue
-                    // while it's watched.)
-                    match rise(c, (pos, vel), floor, warp, dt, &mut world, b.held, b.stone()) {
+                    // while it's watched, nor a turtle still in its shell.)
+                    match rise(c, (pos, vel), floor, warp, dt, &mut world, b.held, b.stone() || b.in_shell()) {
                         Some(at) => {
                             match c.chain {
                                 true => b.get_up_chain(&chain),
@@ -866,7 +890,8 @@ pub(crate) fn follow(
 /// Whether a living ragdoll whose root is at `pos` going at `vel` gets up
 /// now, and where: lain still long enough (or long enough whatever) and
 /// with room to stand, unless it's `held` (by the gravity gun) or `stone`
-/// (a statue watched: lying still all the same, it's up once it isn't).
+/// (a statue watched, a turtle in its shell: lying still all the same, it's
+/// up once it isn't).
 /// Fallen off the world (below `floor`): up at once, to be put back on it,
 /// if that's what's done (`warp`); else never, falling on as it is (dead
 /// of it, or not: [`crate::OutOfBounds`]), as fast as it fell.
@@ -920,6 +945,7 @@ mod tests {
             at: at + pos,
             part: None,
             dead: None,
+            apart: Vec::new(),
         };
         let knee = Hang::Hinge { axis: Vec3::X, limits: (-2.4, 0.2), rest: true };
         vec![
