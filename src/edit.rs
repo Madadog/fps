@@ -73,7 +73,7 @@ use bevy::pbr::Lightmap;
 use bevy::prelude::*;
 
 use crate::build::MeshBuf;
-use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box};
+use crate::collision::{CollisionWorld, Form, Obb};
 use crate::physics;
 use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::possess::Possession;
@@ -384,13 +384,7 @@ pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world
     }
     plan.base = middle - up * half.y;
     let obb = Obb { pos: middle, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
-    let body = if player.frame.level() { Vec3::Y } else { player.up() };
-    let (p0, p1) = match player.mode {
-        MoveMode::Walk => (player.pos - body * HALF, player.pos + body * HALF),
-        _ => (player.pos, player.pos),
-    };
-    let (ps, pb) = closest_segment_box(p0, p1, &obb);
-    if player.mode != MoveMode::Noclip && ps.distance(pb) < RADIUS + 0.05 {
+    if !player.clear_of(&obb) {
         return Err("You're in the way");
     }
     if physics::overlaps_boxes(world, &obb) {
@@ -1319,7 +1313,7 @@ fn tools(
     }
     let brush = match settings.chosen {
         Spawnable::Brush(brush)
-            if game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none() && !player.in_death_cam() =>
+            if crate::spawn::right_click_free(game, player_settings, possession) && !player.in_death_cam() =>
         {
             Some(brush)
         }
@@ -1457,7 +1451,7 @@ pub(crate) fn show(
     if !game.playing() || player.in_death_cam() {
         return;
     }
-    let aiming = game.spawn_menu || (game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none());
+    let aiming = game.spawn_menu || crate::spawn::right_click_free(&game, &player_settings, &possession);
     let (good, bad) = (Color::srgb(0.35, 1.0, 0.45), Color::srgb(1.0, 0.35, 0.3));
     match settings.chosen {
         Spawnable::Addition(kind) if game.spawn_menu || settings.pressed.is_some() => match plan(kind, &settings, settings.pressed, &mut world, &player) {

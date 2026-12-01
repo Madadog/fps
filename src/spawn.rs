@@ -954,10 +954,7 @@ fn keys(
         }
     }
     // (Driving a creature, right click is its special move.)
-    let held = mouse.pressed(MouseButton::Right)
-        && game.aiming()
-        && !player_settings.weapon.uses_right_click()
-        && possession.creature.is_none();
+    let held = mouse.pressed(MouseButton::Right) && right_click_free(&game, &player_settings, &possession);
     // The tools act once a click (possessing, the hook, blinking and the
     // brushes see to their own); and a click builds one structure, or puts
     // up one piece of the world, however long it's held.
@@ -1103,10 +1100,7 @@ pub fn place(
     let mut scratch = Vec::new();
     let (frame, yaw) = stance_seen(world, player, point, map);
     let up = world.pull.up(point);
-    let (p0, p1) = match player.mode {
-        MoveMode::Walk => (player.pos - player.up() * HALF, player.pos + player.up() * HALF),
-        _ => (player.pos, player.pos),
-    };
+    let (p0, p1) = player.spine();
     // Higher, then nearer along the surface, in steps of `step`.
     let eye = if map.is_same() { player.sight().0 } else { map.point(player.sight().0) };
     let back = eye - point;
@@ -1149,9 +1143,7 @@ pub fn place(
             let base = point + normal * (reach + 0.02);
             tries(base, 0.25 * shape.size()).find_map(|pos| {
                 let obb = Obb { pos, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 30.0, form: Form::Cuboid };
-                let (ps, pb) = closest_segment_box(p0, p1, &obb);
-                let clear = player.mode == MoveMode::Noclip || ps.distance(pb) > RADIUS + 0.05;
-                (clear && current.is_open_space(pos, world) && !physics::overlaps(world, &obb, &mut scratch)).then_some((pos, rot))
+                (player.clear_of(&obb) && current.is_open_space(pos, world) && !physics::overlaps(world, &obb, &mut scratch)).then_some((pos, rot))
             })
         }
         _ => {
@@ -1531,16 +1523,10 @@ fn raise(structure: Structure, s: &SpawnSettings, world: &mut CollisionWorld, pl
     }
     // Room for every piece of it: clear of the world, of what's about, and
     // of the player.
-    let (p0, p1) = match player.mode {
-        MoveMode::Walk => (player.pos - player.up() * HALF, player.pos + player.up() * HALF),
-        _ => (player.pos, player.pos),
-    };
     let mut scratch = Vec::new();
     for piece in &mut built.pieces {
         let obb = piece.obb();
-        let (ps, pb) = closest_segment_box(p0, p1, &obb);
-        let clear = player.mode == MoveMode::Noclip || ps.distance(pb) > RADIUS + 0.05;
-        if !clear || physics::overlaps(world, &obb, &mut scratch) {
+        if !player.clear_of(&obb) || physics::overlaps(world, &obb, &mut scratch) {
             return Err("No room there");
         }
     }
@@ -1816,20 +1802,23 @@ pub fn warp_end(world: &mut CollisionWorld, player: &Player, aimed: &Aim, pair: 
     (point + out * (half.y + thick + OFF), warp::facing(-ahead, up, ahead))
 }
 
+/// Right click is the spawn menu's just now, for the tool picked there: the
+/// mouse is for aiming (the menu shut, or open beside the world), nothing
+/// in hand uses right click, and no creature's being driven (whose special
+/// move it would be).
+pub fn right_click_free(game: &GameState, settings: &PlayerSettings, possession: &crate::possess::Possession) -> bool {
+    game.aiming() && !settings.weapon.uses_right_click() && possession.creature.is_none()
+}
+
 /// Whether there's room for an end made as `pair` says at `pos` turned
 /// `rot`: a framed one's bars clear of the world, of what's about and of the
 /// player. (Without a frame, there's nothing of it in anything's way.)
 pub fn room_for_end(world: &mut CollisionWorld, player: &Player, pair: Pair, (pos, rot): (Vec3, Quat)) -> Result<(), &'static str> {
     let Some(thick) = pair.bars() else { return Ok(()) };
-    let (p0, p1) = match player.mode {
-        MoveMode::Walk => (player.pos - player.up() * HALF, player.pos + player.up() * HALF),
-        _ => (player.pos, player.pos),
-    };
     let mut scratch = Vec::new();
     for (middle, half) in warp::bars(pair.half(), thick) {
         let obb = Obb { pos: pos + rot * middle, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
-        let (ps, pb) = closest_segment_box(p0, p1, &obb);
-        if player.mode != MoveMode::Noclip && ps.distance(pb) < RADIUS + 0.05 {
+        if !player.clear_of(&obb) {
             return Err("You're in the way of its frame");
         }
         if physics::overlaps(world, &obb, &mut scratch) {
@@ -1978,7 +1967,7 @@ pub(crate) fn show_warp(
             outline(&mut gizmos, &warps, end, picked);
         }
     }
-    let aiming = game.spawn_menu || (game.aiming() && !player_settings.weapon.uses_right_click() && possession.creature.is_none());
+    let aiming = game.spawn_menu || right_click_free(&game, &player_settings, &possession);
     if !aiming {
         return;
     }

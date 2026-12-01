@@ -807,6 +807,30 @@ impl Player {
         self.third_person || self.limp || self.knocked || self.dead || self.rising > 0.0
     }
 
+    /// The body's its own to work what it holds with: on foot, swimming or
+    /// flying (not in noclip), not lying limp or dead, nor left standing
+    /// while a creature's driven or the free camera's off elsewhere.
+    pub fn able(&self) -> bool {
+        self.mode != MoveMode::Noclip && self.free.is_none() && !(self.puppet || self.limp || self.dead)
+    }
+
+    /// The line up the middle of the body, end to end (on foot; else just
+    /// where it is).
+    pub fn spine(&self) -> (Vec3, Vec3) {
+        match self.mode {
+            MoveMode::Walk => (self.pos - self.up() * HALF, self.pos + self.up() * HALF),
+            _ => (self.pos, self.pos),
+        }
+    }
+
+    /// Whether `solid` put down where it is would be clear of the body (in
+    /// noclip, anything is).
+    pub fn clear_of(&self, solid: &crate::collision::Obb) -> bool {
+        let (a, b) = self.spine();
+        let (on_body, on_solid) = crate::collision::closest_segment_box(a, b, solid);
+        self.mode == MoveMode::Noclip || on_body.distance(on_solid) > RADIUS + 0.05
+    }
+
     /// Lying dead, watched as it lies (not off with the free camera):
     /// nothing's put in the world from the spawn menu meanwhile.
     pub fn in_death_cam(&self) -> bool {

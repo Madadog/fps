@@ -337,10 +337,7 @@ fn left_hand(
 /// for aiming (the menu shut, or open beside the world), nothing in hand
 /// that uses right click, and not driving a creature.
 fn using(tool: Spawnable, (spawn, game, settings, possession): (&SpawnSettings, &GameState, &PlayerSettings, &Possession)) -> bool {
-    spawn.chosen == tool
-        && game.aiming()
-        && !settings.weapon.uses_right_click()
-        && possession.creature.is_none()
+    spawn.chosen == tool && crate::spawn::right_click_free(game, settings, possession)
 }
 
 /// Where the rope leaves the body: the hand, out in front (in first person
@@ -530,7 +527,7 @@ fn grapple(
     // (On foot, swimming or flying: not in noclip, nor lying limp or dead;
     // nor with the hands on the arthropod's sticks.)
     let armed = player.seat.is_some_and(|s| s.armed);
-    let able = player.mode != MoveMode::Noclip && player.free.is_none() && !player.puppet && !player.limp && !player.dead && !armed;
+    let able = player.able() && !armed;
     // (Into a vehicle or out of one since it was thrown: it's let go.)
     let seat = driving.vehicle.filter(|_| player.seat.is_some());
     let moved = !matches!(tools.line, Line::Stowed) && tools.towed != seat;
