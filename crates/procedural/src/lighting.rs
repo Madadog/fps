@@ -9,7 +9,8 @@
 //! lamp's light going down, as a ceiling lamp's does; nothing's in the way
 //! in a box; the hot spot by a lamp held down), and the light bounced about
 //! the space adds one flat term (its lamps' output × ρ/(1−ρ) over its
-//! surface).
+//! surface). In a hall (a space with more than [`HALL`] lamps) a texel is
+//! lit by the lamps near it, not by every one.
 //!
 //! The game shows the atlas through Bevy's lightmaps: added as indirect
 //! light, so the sun, the ambient light and the flashlight act on these
@@ -118,6 +119,14 @@ const GUTTER: usize = 1;
 const MOST: usize = 4096;
 const FILL: f32 = 0.85;
 const FINEST: f32 = 0.5;
+/// A space with more lamps than this is a hall: a face in it is lit by the
+/// lamps within [`FAR`] times the space's height of it across (fading out
+/// over the last quarter of that), not by every one. (Each one further off
+/// adds next to nothing: between them all a few hundredths on a floor, up
+/// to a fifth low on a wall, which they light at a slant; and all of them
+/// at every texel of a great floor would take minutes.)
+const HALL: usize = 128;
+const FAR: f32 = 5.0;
 
 /// The baked light: the atlas (`width` × `height`, row by row, each texel
 /// linear RGB packed as a shared-exponent float: see [`rgb9e5`]) and how big
@@ -254,18 +263,69 @@ struct Patch {
 /// their light straight down to it, and what's bounced about.
 fn light(lamps: &[Lamp], of: &[u32], bounce: [f32; 3], p: Vec3, n: Vec3) -> [f32; 3] {
     let mut sum = bounce;
+    shine(&mut sum, lamps, of, p, n, f32::INFINITY);
+    sum
+}
+
+/// The lamps `of` those in `lamps` lighting `p` on a face facing `n`
+/// straight down to it, added to `sum`: those nearer than `far` across
+/// (all, if that's no distance at all), less and less over the last
+/// quarter of it.
+fn shine(sum: &mut [f32; 3], lamps: &[Lamp], of: &[u32], p: Vec3, n: Vec3, far: f32) {
     for &k in of {
         let lamp = &lamps[k as usize];
         let to = lamp.at - p;
+        let across = to.x * to.x + to.z * to.z;
+        if across >= far * far {
+            continue;
+        }
         let d2 = to.length_squared().max(NEAREST * NEAREST);
         let dir = to.normalize_or_zero();
         // (Lit from in front, by light going down from the lamp.)
-        let f = lamp.power * n.dot(dir).max(0.0) * dir.y.max(0.0) / d2;
+        let mut f = lamp.power * n.dot(dir).max(0.0) * dir.y.max(0.0) / d2;
+        if far.is_finite() {
+            let left = ((1.0 - across.sqrt() / far) * 4.0).clamp(0.0, 1.0);
+            f *= left * left * (3.0 - 2.0 * left);
+        }
         for c in 0..3 {
             sum[c] += f * lamp.color[c];
         }
     }
-    sum
+}
+
+/// A hall's lamps in squares as wide as they light across ([`FAR`] times
+/// its height), to find those near a point by.
+struct Reach {
+    min: Vec2,
+    far: f32,
+    dims: (usize, usize),
+    cells: Vec<Vec<u32>>,
+}
+
+impl Reach {
+    fn new(lamps: &[Lamp], of: &[u32], far: f32) -> Reach {
+        let across = |k: &u32| Vec2::new(lamps[*k as usize].at.x, lamps[*k as usize].at.z);
+        let (lo, hi) = of.iter().map(across).fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), c| (a.min(c), b.max(c)));
+        let n = ((hi - lo) / far).max(Vec2::ZERO);
+        let dims = (n.x as usize + 1, n.y as usize + 1);
+        let mut cells = vec![Vec::new(); dims.0 * dims.1];
+        for k in of {
+            let at = (across(k) - lo) / far;
+            cells[(at.y as usize).min(dims.1 - 1) * dims.0 + (at.x as usize).min(dims.0 - 1)].push(*k);
+        }
+        Reach { min: lo, far, dims, cells }
+    }
+
+    /// The lamps lighting `p` on a face facing `n`, added to `sum`: those
+    /// in the squares about it.
+    fn shine(&self, sum: &mut [f32; 3], lamps: &[Lamp], p: Vec3, n: Vec3) {
+        let at = ((Vec2::new(p.x, p.z) - self.min) / self.far).floor();
+        for z in (at.y as isize - 1).max(0)..=(at.y as isize + 1).min(self.dims.1 as isize - 1) {
+            for x in (at.x as isize - 1).max(0)..=(at.x as isize + 1).min(self.dims.0 as isize - 1) {
+                shine(sum, lamps, &self.cells[z as usize * self.dims.0 + x as usize], p, n, self.far);
+            }
+        }
+    }
 }
 
 /// Bake the lamps' light into an atlas, and give every vertex in `b` its
@@ -306,6 +366,16 @@ pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> 
             out
         })
         .collect();
+    // (The halls' lamps, to be found by where they are.)
+    let halls: Vec<Option<Reach>> = (0..spaces.len()).map(|s| (lamps_of[s].len() > HALL).then(|| Reach::new(lamps, &lamps_of[s], FAR * (spaces[s].y.1 - spaces[s].y.0).max(1.0)))).collect();
+    let light_in = |s: u32, p: Vec3, n: Vec3| match &halls[s as usize] {
+        Some(reach) => {
+            let mut sum = bounce[s as usize];
+            reach.shine(&mut sum, lamps, p, n);
+            sum
+        }
+        None => light(lamps, &lamps_of[s as usize], bounce[s as usize], p, n),
+    };
     // The faces in lit spaces (each one's space looked for over the
     // threads), by plane and space: a patch for each.
     let faces: Vec<(usize, u32, u32, bool)> = Mat::ALL
@@ -382,11 +452,13 @@ pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> 
         let sizes = patches.iter().map(|p| (side(p.extent.x, texel), side(p.extent.y, texel)));
         sizes.filter(|s| !tiny(*s)).map(|(w, h)| (w + 2 * GUTTER) * (h + 2 * GUTTER)).sum::<usize>() + (spaces.len() + 1) * 9
     };
+    // (And for the widest of them to fit across it.)
+    let widest = |texel: f32| patches.iter().map(|p| (side(p.extent.x, texel), side(p.extent.y, texel))).filter(|s| !tiny(*s)).map(|(w, _)| w + 2 * GUTTER).max().unwrap_or(0);
     let mut texel = FINEST;
-    while need(texel) as f32 > most.min((MOST * MOST) as f32 * FILL) && texel < 16.0 {
+    while (need(texel) as f32 > most.min((MOST * MOST) as f32 * FILL) || widest(texel) > MOST) && texel < 16.0 {
         texel *= 1.1;
     }
-    let needed = need(texel);
+    let (needed, widest) = (need(texel), widest(texel));
     for p in &mut patches {
         p.size = (side(p.extent.x, texel), side(p.extent.y, texel));
     }
@@ -394,7 +466,7 @@ pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> 
     // texel and each space's own (for its smallest faces) first, 3 × 3 each.
     let mut order: Vec<usize> = (0..patches.len()).filter(|k| !tiny(patches[*k].size)).collect();
     order.sort_by(|a, b| patches[*b].size.1.cmp(&patches[*a].size.1));
-    let width = ((needed as f32 / FILL).sqrt().ceil() as usize).next_power_of_two().clamp(64, MOST);
+    let width = ((needed as f32 / FILL).sqrt().ceil() as usize).max(widest).next_power_of_two().clamp(64, MOST);
     let (mut x, mut y, mut shelf) = (0usize, 0usize, 0usize);
     let mut place = |w: usize, h: usize| {
         if x + w > width {
@@ -425,7 +497,7 @@ pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> 
             for i in 0..w {
                 let at = p.origin + p.across * (i as f32 * texel).min(p.extent.x) + p.up * (j as f32 * texel).min(p.extent.y);
                 let s = if whole { p.space } else { index.find(spaces, at + p.normal * OFF).filter(lit).unwrap_or(p.space) };
-                out.push(rgb9e5(light(lamps, &lamps_of[s as usize], bounce[s as usize], at, p.normal)));
+                out.push(rgb9e5(light_in(s, at, p.normal)));
             }
         }
         out
@@ -456,7 +528,7 @@ pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> 
         let c = sp.middle();
         let mid = Vec3::new(c.x, sp.y.0 + 1.5, c.y);
         let towards = lamps_of[s].iter().map(|&k| lamps[k as usize].at).min_by(|a, b| a.distance(mid).total_cmp(&b.distance(mid)));
-        let value = rgb9e5(light(lamps, &lamps_of[s], bounce[s], mid, towards.map_or(Vec3::Y, |l| (l - mid).normalize_or(Vec3::Y))));
+        let value = rgb9e5(light_in(s as u32, mid, towards.map_or(Vec3::Y, |l| (l - mid).normalize_or(Vec3::Y))));
         for j in 0..3 {
             for i in 0..3 {
                 texels[(y + j) * width + x + i] = value;
@@ -576,5 +648,68 @@ mod tests {
         let mut b = room();
         b.lights.lamps.clear();
         assert!(bake(&mut b).is_none());
+    }
+
+    #[test]
+    fn a_long_thin_rooms_floor_fits_across_the_atlas() {
+        // A corridor 300 m long and 2 wide: its floor's patch is far
+        // wider than an atlas as big as its faces need all told would be.
+        let mut b = Builder::default();
+        let s = b.lights.space(Space::boxed(Vec2::ZERO, Vec2::new(300.0, 2.0), (0.0, 3.0)));
+        b.lights.lamp(Lamp { at: Vec3::new(10.0, 2.9, 1.0), color: [1.0; 3], power: 1000.0, space: s });
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        b.poly(Mat::Plain, &[p(0.0, 0.0, 0.0), p(0.0, 0.0, 2.0), p(300.0, 0.0, 2.0), p(300.0, 0.0, 0.0)], Vec3::Y, srgb(1.0, 1.0, 1.0), Uv::World, true);
+        b.poly(Mat::Plaster, &[p(0.0, 0.0, 0.0), p(300.0, 0.0, 0.0), p(300.0, 3.0, 0.0), p(0.0, 3.0, 0.0)], Vec3::Z, srgb(1.0, 1.0, 1.0), Uv::World, true);
+        let baked = bake_within(&mut b, 1.0e7, 1).expect("baked");
+        assert!(baked.texel == FINEST && baked.width >= 604 && baked.patches == 2, "{} wide, texels of {}", baked.width, baked.texel);
+        // From one end of the floor to the other is as far in the atlas,
+        // all of it within; and it's lit as it should be at each place:
+        // by the lamp, and far from it by what's bounced about alone.
+        let floor = &b.bufs[Mat::Plain as usize];
+        let (lo, hi) = floor.uv1.iter().fold((f32::MAX, f32::MIN), |(lo, hi), uv| (lo.min(uv[0]), hi.max(uv[0])));
+        assert!(lo > 0.0 && hi < 1.0 && ((hi - lo) * baked.width as f32 - 600.0).abs() < 0.01, "{lo} to {hi}");
+        let texel = |x: usize, y: usize| from_rgb9e5(baked.texels[y * baked.width as usize + x])[0];
+        let corner = |x: f32, z: f32| Vec2::from_array(floor.uv1[(0..4).find(|&k| floor.positions[k] == [x, 0.0, z]).expect("its corner")]);
+        let on = |x: f32, z: f32| {
+            let uv = corner(0.0, 0.0) + (corner(300.0, 0.0) - corner(0.0, 0.0)) * (x / 300.0) + (corner(0.0, 2.0) - corner(0.0, 0.0)) * (z / 2.0);
+            texel((uv.x * baked.width as f32) as usize, (uv.y * baked.height as f32) as usize)
+        };
+        let (near, far) = (on(10.0, 1.0), on(295.0, 1.0));
+        let want = light(&b.lights.lamps, &[0], [0.0; 3], p(10.0, 0.0, 1.0), Vec3::Y)[0];
+        assert!(near > want && near < want * 1.3 && far > 0.0 && far < near * 0.2, "{near} under the lamp (its own light {want}), {far} at the far end");
+    }
+
+    #[test]
+    fn a_halls_faces_are_lit_by_the_lamps_near_them_much_as_by_them_all() {
+        // Lamps 9 m apart each way over a floor 6 m below, 20 by 20 of
+        // them: found by where they are, those near a place light it
+        // within a few hundredths of what all of them would (most short
+        // at the hall's edge, where the far ones are more of them), never
+        // more; evenly from place to place (no step where one's left out).
+        let lamps: Vec<Lamp> = (0..400).map(|k| Lamp { at: Vec3::new((k % 20) as f32 * 9.0 + 4.5, 5.9, (k / 20) as f32 * 9.0 + 4.5), color: [1.0, 0.9, 0.8], power: 8100.0, space: 0 }).collect();
+        let of: Vec<u32> = (0..400).collect();
+        assert!(of.len() > HALL);
+        let reach = Reach::new(&lamps, &of, FAR * 6.0);
+        let near = |p: Vec3, n: Vec3| {
+            let mut sum = [0.0; 3];
+            reach.shine(&mut sum, &lamps, p, n);
+            sum
+        };
+        let mut last: Option<f32> = None;
+        for k in 0..=1800 {
+            let p = Vec3::new(k as f32 * 0.1, 0.0, 61.3 + k as f32 * 0.03);
+            let (some, all) = (near(p, Vec3::Y), light(&lamps, &of, [0.0; 3], p, Vec3::Y));
+            assert!(some[0] <= all[0] * 1.0001 && some[0] > all[0] * 0.93 && (some[2] / some[0] - 0.8).abs() < 1e-3, "at {p}: {some:?} of {all:?}");
+            // (What's left out changes little by little.)
+            let short = all[0] - some[0];
+            assert!(last.is_none_or(|l| (short - l).abs() < all[0] * 0.002), "at {p}: a step from {last:?} short to {short}");
+            last = Some(short);
+        }
+        // Up the walls at its edges, too, where more's left out (the far
+        // ones light a wall at a slant, and so more of it than of a floor).
+        for (p, n) in [(Vec3::new(0.0, 3.0, 40.0), Vec3::X), (Vec3::new(180.0, 1.0, 90.0), Vec3::NEG_X), (Vec3::new(0.0, 5.0, 0.0), Vec3::Z)] {
+            let (some, all) = (near(p, n), light(&lamps, &of, [0.0; 3], p, n));
+            assert!(some[0] <= all[0] * 1.0001 && some[0] >= all[0] * 0.75, "at {p}: {some:?} of {all:?}");
+        }
     }
 }

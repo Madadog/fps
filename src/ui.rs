@@ -8,7 +8,7 @@ use crate::geometry::{Dim, Honeycomb, Orientation, Tiling};
 use crate::maze::Algorithm;
 use crate::player::{BodyShape, DashMode, MoveMode, Player, Shoulder};
 use crate::sky::{SkyPreset, SkySettings};
-use crate::procedural::{Barrier, BlockShape, CityLayout, Group, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, TerrainStyle};
+use crate::procedural::{Barrier, BlockShape, CityLayout, Group, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, Surface, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::DENSITY;
 use crate::enemies::{EnemySettings, Side, Species};
@@ -2805,6 +2805,45 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
                 "A road through the sky from the start pad (with the vehicles) to the finish. A car leaving a \
                  kicker at the jump speed clears its gap (faster lands further down the landing). Loops need \
                  speed, or sticky wheels (Settings › Vehicles).",
+            );
+            ui.end_row();
+        }
+        Kind::Flat => {
+            let f = &mut s.flat;
+            row(ui, "Size", |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut f.width, 20.0..=2000.0).logarithmic(true).suffix(" m").fixed_decimals(0)).on_hover_text("Across");
+                    ui.label("by");
+                    ui.add(egui::Slider::new(&mut f.length, 20.0..=2000.0).logarithmic(true).suffix(" m").fixed_decimals(0)).on_hover_text("Along, from the start to the goal");
+                });
+            });
+            row(ui, "Made of", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for surface in Surface::ALL {
+                        ui.selectable_value(&mut f.surface, surface, surface.name());
+                    }
+                });
+            });
+            row(ui, "Round it", |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut f.walls, "Walls");
+                    ui.checkbox(&mut f.ceiling, "A ceiling");
+                    ui.add_enabled(f.walls || f.ceiling, egui::Slider::new(&mut f.height, 2.5..=30.0).suffix(" m").text("high").fixed_decimals(1));
+                });
+            });
+            row(ui, "Lamps", |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_enabled(f.ceiling, egui::Checkbox::new(&mut f.lamps, "Along the ceiling"));
+                    ui.add_enabled(f.ceiling && f.lamps, egui::Slider::new(&mut f.spacing, 3.0..=40.0).suffix(" m").text("apart").fixed_decimals(0));
+                });
+            });
+            ui.label("");
+            note(
+                ui,
+                "Flat ground and nothing else, to build on and try things out on. With walls and a ceiling it's a hall: \
+                 no sky, and no light but its lamps' (and yours), as bright whatever the time of day; their brightness is \
+                 \"Interior lights\" on the Sky and light page. With a ceiling alone it's a roof on posts. Lamps are no \
+                 nearer each other than three quarters of the ceiling's height, and there are at most 2500 of them.",
             );
             ui.end_row();
         }

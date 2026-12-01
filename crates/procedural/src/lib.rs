@@ -12,9 +12,9 @@
 //! staircase of blocks, pillars hanging over far-off ground, planetoids
 //! that each pull towards themselves: [`pull`]), the built
 //! (cities, a megastructure, a castle), tracks (a floating course, surf
-//! maps, a skate park) and two for testing the physics on (a field of
-//! towers, a proving ground:
-//! `testbed`); and the hand-made ones ([`Preset`]).
+//! maps, a skate park) and those for testing things on (flat ground and
+//! nothing else, walled and roofed if wanted; a field of towers, a proving
+//! ground: `testbed`); and the hand-made ones ([`Preset`]).
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph (and some, props to stand on it: [`World::build`]). The graph's nodes play the part a maze's cells do: the
@@ -34,6 +34,7 @@ mod city;
 pub mod collision;
 mod columns;
 mod course;
+mod flat;
 pub mod floorplan;
 pub mod geometry;
 pub mod lighting;
@@ -71,6 +72,7 @@ pub use caves::CaveSettings;
 pub use city::{CityLayout, CitySettings};
 pub use columns::ColumnSettings;
 pub use course::{Barrier, CourseSettings};
+pub use flat::{FlatSettings, Surface};
 pub use islands::{IslandLayout, IslandSettings, IslandShape, PathStyle};
 pub use megastructure::MegaSettings;
 pub use mesh::{MAT_COUNT, Mat, Pane};
@@ -106,14 +108,15 @@ pub enum Kind {
     Castle,
     Skate,
     Planetoids,
-    /// For testing the physics on.
+    /// For testing things on.
+    Flat,
     Towers,
     Proving,
 }
 
 impl Kind {
     /// Every kind, category by category ([`Group::kinds`]).
-    pub const ALL: [Kind; 17] = [
+    pub const ALL: [Kind; 18] = [
         Kind::Terrain,
         Kind::Mountain,
         Kind::Canyon,
@@ -129,6 +132,7 @@ impl Kind {
         Kind::Course,
         Kind::Surf,
         Kind::Skate,
+        Kind::Flat,
         Kind::Towers,
         Kind::Proving,
     ];
@@ -150,13 +154,14 @@ impl Kind {
             Kind::Castle => "Castle",
             Kind::Skate => "Skate park",
             Kind::Planetoids => "Planetoids",
+            Kind::Flat => "Flat",
             Kind::Towers => "Towers",
             Kind::Proving => "Proving ground",
         }
     }
 
-    /// Under a roof all over (caves): no sky's seen from it, and it's as
-    /// dark as a maze with a ceiling (the game's `MazeSettings::enclosed`).
+    /// Under a roof all over whatever its settings (caves): see
+    /// [`ProcSettings::roofed`].
     pub fn roofed(self) -> bool {
         self == Kind::Caves
     }
@@ -180,7 +185,7 @@ pub enum Group {
     Built,
     /// Made to be ridden along.
     Tracks,
-    /// For testing the physics on.
+    /// For testing things on.
     Tests,
 }
 
@@ -203,7 +208,7 @@ impl Group {
             Group::Sky => "Things hanging in the air, to cross on foot: off any edge is a fall (but for planetoids, each with a down of its own).",
             Group::Built => "Streets and buildings, to go into and climb.",
             Group::Tracks => "Made to be ridden: a road, ramps to surf, a park to skate.",
-            Group::Tests => "Flat ground with things built of props standing ready, for trying the physics on.",
+            Group::Tests => "Flat ground, bare or with things built of props standing ready, for trying things on.",
         }
     }
 
@@ -214,7 +219,7 @@ impl Group {
             Group::Sky => &[Kind::Islands, Kind::Staircase, Kind::Columns, Kind::Planetoids],
             Group::Built => &[Kind::City, Kind::Megastructure, Kind::Castle],
             Group::Tracks => &[Kind::Course, Kind::Surf, Kind::Skate],
-            Group::Tests => &[Kind::Towers, Kind::Proving],
+            Group::Tests => &[Kind::Flat, Kind::Towers, Kind::Proving],
         }
     }
 }
@@ -237,6 +242,7 @@ pub struct ProcSettings {
     pub castle: CastleSettings,
     pub skate: SkateSettings,
     pub planetoids: PlanetoidSettings,
+    pub flat: FlatSettings,
     pub towers: TowerSettings,
     pub proving: ProvingSettings,
     /// Park a vehicle of each kind near the start, where there's room.
@@ -262,6 +268,7 @@ impl Default for ProcSettings {
             castle: CastleSettings::default(),
             skate: SkateSettings::default(),
             planetoids: PlanetoidSettings::default(),
+            flat: FlatSettings::default(),
             towers: TowerSettings::default(),
             proving: ProvingSettings::default(),
             vehicles: true,
@@ -293,8 +300,16 @@ impl ProcSettings {
                 Shell::None => Kind::Planetoids.name().to_string(),
                 shell => format!("Planetoids ({})", shell.name().to_lowercase()),
             },
+            Kind::Flat => self.flat.name().to_string(),
             Kind::Towers | Kind::Proving => self.kind.name().to_string(),
         }
+    }
+
+    /// Under a roof all over (caves, a flat world walled and roofed): no
+    /// sky's seen from it, and it's as dark as a maze with a ceiling (the
+    /// game's `MazeSettings::enclosed`).
+    pub fn roofed(&self) -> bool {
+        self.kind.roofed() || (self.kind == Kind::Flat && self.flat.enclosed())
     }
 }
 
@@ -1203,6 +1218,7 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
         Kind::Castle => castle::generate(&s.castle, seed),
         Kind::Skate => skate::generate(&s.skate, seed),
         Kind::Planetoids => planetoids::generate(&s.planetoids, seed),
+        Kind::Flat => flat::generate(&s.flat, seed),
         Kind::Towers => testbed::towers(&s.towers, seed),
         Kind::Proving => testbed::proving(&s.proving, seed),
     }
@@ -1286,6 +1302,10 @@ mod tests {
         for (count, shell, bridges) in [(7, Shell::None, true), (5, Shell::Bowl, true), (6, Shell::Capped, true), (8, Shell::None, false)] {
             let planetoids = PlanetoidSettings { count, shell, bridges, gap: 4.0, shell_radius: 70.0, shell_length: 180.0, ..PlanetoidSettings::default() };
             v.push((format!("planetoids {count} {shell:?} {bridges}"), ProcSettings { kind: Kind::Planetoids, planetoids, ..ProcSettings::default() }));
+        }
+        for (width, length, surface, walls, ceiling) in [(120.0, 120.0, Surface::Chequered, false, false), (40.0, 300.0, Surface::Parquet, true, true), (700.0, 90.0, Surface::Grass, false, true)] {
+            let flat = FlatSettings { width, length, surface, walls, ceiling, ..FlatSettings::default() };
+            v.push((format!("flat {width}x{length} {walls} {ceiling}"), ProcSettings { kind: Kind::Flat, flat, ..ProcSettings::default() }));
         }
         for heap in [60, 0] {
             let proving = ProvingSettings { heap, ..ProvingSettings::default() };

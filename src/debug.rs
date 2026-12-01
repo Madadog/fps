@@ -197,7 +197,7 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf|skate|staircase|columns|mountain|waves|canyon|caves|castle|planetoids|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|skate|staircase|columns|mountain|waves|canyon|caves|castle|planetoids|flat|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -232,6 +232,10 @@
 //!   bridges (0|1: beams between them), bumps and trees (0 to 1), shell
 //!   (none|sphere|bowl|cylinder|capped|half), shellradius / shelllength
 //!   (m), shelldepth (a bowl's, of its radius), shellbumps (0 to 1);
+//!   flat: across / along (m), surface (chequered|grass|sand|asphalt|
+//!   concrete|cobbles|brick|planks|parquet|tiles|carpet, by the start of
+//!   the name), walled / roofed (0|1), headroom (m, how high both are),
+//!   ceilinglamps (0|1), lampsapart (m);
 //!   vehicles (0|1: parked near the start)
 //! * player: mode (walk|fly|noclip), third (1 = third person), board (1 =
 //!   surfboard on, so Ctrl rides it), glider (1 = hang glider on, so G
@@ -1376,6 +1380,7 @@ fn apply_preset(
             "castle" => Kind::Castle,
             "skate" | "skatepark" => Kind::Skate,
             "planetoids" | "planets" => Kind::Planetoids,
+            "flat" => Kind::Flat,
             "towers" => Kind::Towers,
             "proving" => Kind::Proving,
             _ => Kind::Islands,
@@ -1393,6 +1398,9 @@ fn apply_preset(
     }
     if let Some(v) = shot.get("walls") {
         s.procedural.towers.walls = v == "1";
+    }
+    if let Some(surface) = shot.get("surface").and_then(crate::procedural::Surface::named) {
+        s.procedural.flat.surface = surface;
     }
     if let Some(shell) = shot.get("shell").and_then(crate::procedural::Shell::named) {
         s.procedural.planetoids.shell = shell;
@@ -1414,7 +1422,7 @@ fn apply_preset(
     let (isl, ter, city, mega) = (&mut ps.islands, &mut ps.terrain, &mut ps.city, &mut ps.mega);
     let (towers, proving, stairs, columns, mountain) = (&mut ps.towers, &mut ps.proving, &mut ps.stairs, &mut ps.columns, &mut ps.mountain);
     let (waves, canyon, caves, castle, skate) = (&mut ps.waves, &mut ps.canyon, &mut ps.caves, &mut ps.castle, &mut ps.skate);
-    let planets = &mut ps.planetoids;
+    let (planets, flat) = (&mut ps.planetoids, &mut ps.flat);
     for (key, value) in &shot.preset {
         let Ok(v) = value.parse::<f32>() else { continue };
         match key.as_str() {
@@ -1465,6 +1473,12 @@ fn apply_preset(
             "keep" => castle.keep = v as u32,
             "moat" => castle.moat = v != 0.0,
             "ward" => castle.ward = v,
+            "along" => flat.length = v,
+            "walled" => flat.walls = v != 0.0,
+            "roofed" => flat.ceiling = v != 0.0,
+            "headroom" => flat.height = v,
+            "ceilinglamps" => flat.lamps = v != 0.0,
+            "lampsapart" => flat.spacing = v,
             "ramps" => skate.height = v,
             "bowls" => skate.bowls = v as u32,
             "obstacles" => skate.obstacles = v,
@@ -1513,6 +1527,7 @@ fn apply_preset(
             "across" => {
                 mega.across = v as u32;
                 stairs.across = v as u32;
+                flat.width = v;
                 // (As long as it's wide, unless it says.)
                 if shot.get("long").is_none() {
                     stairs.long = v as u32;

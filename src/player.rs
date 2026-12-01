@@ -3372,6 +3372,15 @@ mod tests {
     }
 
     #[test]
+    fn flat_worlds_ways_are_walkable() {
+        // Bare; between a roof's posts; along a hall's walls.
+        for (walls, ceiling) in [(false, false), (false, true), (true, true)] {
+            let flat = procedural::FlatSettings { width: 40.0, length: 70.0, walls, ceiling, height: 3.0, ..default() };
+            walk_every_edge("flat", &ProcSettings { kind: Kind::Flat, flat, ..default() }, 1);
+        }
+    }
+
+    #[test]
     fn skate_park_ways_are_walkable() {
         // About the floor and the field, up the banks, down the channel
         // into the bowl and back, and off the decks and the lips where

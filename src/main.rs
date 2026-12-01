@@ -250,7 +250,7 @@ impl MazeSettings {
     pub fn enclosed(&self) -> bool {
         match self.category {
             Category::Maze => self.dim == Dim::Three || self.ceiling,
-            Category::Procedural => self.procedural.kind.roofed(),
+            Category::Procedural => self.procedural.roofed(),
             Category::Preset => false,
         }
     }
@@ -1242,14 +1242,14 @@ impl CurrentWorld {
     }
 
     /// The map's own fog, seen from inside it: how far off it starts and
-    /// where it hides everything (m). Thick in the dark of what's
-    /// enclosed; otherwise out to as far as the world says it's to be
-    /// seen, or by how big it is.
+    /// where it hides everything (m). Out to as far as the world says
+    /// it's to be seen; or thick in the dark of what's enclosed; or by how
+    /// big it is.
     pub fn fog(&self) -> (f32, f32) {
         let (lo, hi) = self.bounds();
         match &self.level {
-            _ if self.settings.enclosed() => (10.0, 60.0),
             Level::Procedural(w) if let Some(sight) = w.sight => (sight * 0.25, sight),
+            _ if self.settings.enclosed() => (10.0, 60.0),
             _ => (50.0, ((hi - lo).length() * 1.5).max(220.0)),
         }
     }

@@ -29,6 +29,15 @@ impl Plugin for LampsPlugin {
 const POOL: usize = 10;
 const REACH: f32 = 9.0;
 const NEAR: f32 = 25.0;
+/// A lamp stronger than a room's (a hall's, high up and far from the
+/// next) lights further, and has a light from further off: as many times
+/// as far as it's times as strong, by the square root ([`further`]).
+const ROOM: f32 = 2200.0;
+
+/// How many times as far `lamp` lights as a room's does.
+fn further(lamp: &Lamp) -> f32 {
+    (lamp.power / ROOM).sqrt().max(1.0)
+}
 
 /// One of the pool's lights.
 #[derive(Component)]
@@ -74,15 +83,17 @@ fn brightness(settings: Res<PlayerSettings>, current: Option<Res<CurrentWorld>>,
     }
 }
 
-/// The `n` lamps nearest `eye` (no further than [`NEAR`]), nearest first:
-/// those on other storeys count three times as far up and down.
+/// The `n` lamps nearest `eye` (no further than [`NEAR`]; a strong one,
+/// [`further`]), nearest first: those on other storeys count three times
+/// as far up and down.
 fn nearest(lamps: &[Lamp], eye: Vec3, n: usize) -> Vec<usize> {
     let mut best: Vec<(f32, usize)> = Vec::with_capacity(n + 1);
     for (k, lamp) in lamps.iter().enumerate() {
         let d = lamp.at - eye;
         let key = d.x * d.x + d.z * d.z + 9.0 * d.y * d.y;
         // (Not one put out: its building's been built again without it.)
-        if lamp.power <= 0.0 || key > NEAR * NEAR || best.len() == n && best.last().is_some_and(|b| key >= b.0) {
+        let near = NEAR * further(lamp);
+        if lamp.power <= 0.0 || key > near * near || best.len() == n && best.last().is_some_and(|b| key >= b.0) {
             continue;
         }
         let at = best.partition_point(|b| b.0 <= key);
@@ -114,8 +125,9 @@ fn pool(
                 // see `procedural::lighting`.)
                 let intensity = 4.0 * std::f32::consts::PI * std::f32::consts::PI * lamp.power * settings.interior_lights;
                 let color = Color::linear_rgb(lamp.color[0], lamp.color[1], lamp.color[2]);
-                if light.intensity != intensity || light.color != color {
-                    (light.intensity, light.color) = (intensity, color);
+                let range = REACH * further(lamp);
+                if light.intensity != intensity || light.color != color || light.range != range {
+                    (light.intensity, light.color, light.range) = (intensity, color, range);
                 }
                 if tf.translation != lamp.at {
                     tf.translation = lamp.at;
@@ -145,5 +157,18 @@ mod tests {
         assert_eq!(nearest(&lamps, eye, 4), vec![0, 1, 2, 3]);
         let all = nearest(&lamps, eye, 20);
         assert!(all.contains(&12) && all.len() < lamps.len() && !all.contains(&11), "{all:?}");
+    }
+
+    #[test]
+    fn a_halls_lamps_high_up_light_what_is_on_its_floor() {
+        // A hall's lamp 16 m up, as strong as lights 500 m² as a room's
+        // lamp lights its 20: it has a light though it's far overhead, one
+        // that reaches the floor well to the side; a room's lamp put as
+        // high has none.
+        let lamp = |power: f32| Lamp { at: Vec3::new(8.0, 16.0, 0.0), color: [1.0; 3], power, space: 0 };
+        let eye = Vec3::new(0.0, 1.6, 0.0);
+        assert_eq!(nearest(&[lamp(50_000.0)], eye, 4), vec![0]);
+        assert!(REACH * further(&lamp(50_000.0)) > 16.0 * 1.5 && further(&lamp(1900.0)) == 1.0);
+        assert!(nearest(&[lamp(2200.0)], eye, 4).is_empty());
     }
 }
