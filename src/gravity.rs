@@ -79,6 +79,9 @@ pub const CRUSH: f32 = 6.0;
 /// A creature thrown (or hit, by a prop or a vehicle) at least this fast
 /// (m/s) goes limp ([`crate::ragdoll`]).
 pub const KNOCK_SPEED: f32 = 6.0;
+/// A prop knocks down only whoever it hurts at least this much: something
+/// light (a board off a crate, a splinter) going fast stings, and no more.
+pub const KNOCK_HURT: f32 = 10.0;
 /// A warp's end is taken hold of by its rim this share of its shorter side
 /// in from its edge (and at least [`RIM_LEAST`] m in): through the rest of
 /// it, the sight goes on through.
@@ -1006,6 +1009,13 @@ pub fn blow(closing: f32, mass: f32) -> f32 {
     ((closing - 4.0) * 2.0 * (mass / 30.0).powf(0.4)).min(200.0)
 }
 
+/// Whether a prop closing at `closing` m/s on someone it hurts `dealt` by
+/// that knocks them down: fast enough ([`KNOCK_SPEED`]), and hard enough
+/// ([`KNOCK_HURT`]).
+pub fn knocks_down(closing: f32, dealt: f32) -> bool {
+    closing >= KNOCK_SPEED && dealt >= KNOCK_HURT
+}
+
 /// Props going fast hurt whoever they hit, and are slowed by it. (Not the
 /// player by the one in the gravity gun's hold, nor by one that's being
 /// stood on, nor by the ball on the end of their own chain.)
@@ -1070,7 +1080,7 @@ pub fn crush(
                     // (Hit hard by it: knocked down, the ragdoll pushed as a
                     // creature's would be, where it struck; off its feet, up
                     // as it stands.)
-                    player.knocked |= closing >= KNOCK_SPEED;
+                    player.knocked |= knocks_down(closing, damage * 0.5);
                     let up = player.up();
                     player.struck(on_body, towards * (closing * 0.5) + up * 2.0, Vec3::ZERO);
                 }
@@ -1084,7 +1094,7 @@ pub fn crush(
                     let up = b.body.up();
                     b.struck(on_body, towards, damage, towards * (closing * 0.5) + up * 2.0);
                     // (Hit hard by it, and alive: knocked down.)
-                    b.knocked |= closing >= KNOCK_SPEED;
+                    b.knocked |= knocks_down(closing, damage);
                     effects.impact(on_cube, towards, towards, crate::effects::Struck::Creature(h.side), false);
                     sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
                 }
@@ -1481,6 +1491,11 @@ mod tests {
         let thrown = blow(THROW, 30.0);
         assert!((35.0..60.0).contains(&thrown), "{thrown}");
         assert!(blow(12.0, 240.0) > blow(12.0, 30.0) * 2.0 && blow(50.0, 5000.0) <= 200.0);
+        // It knocks down whoever it hurts enough, going fast enough: the
+        // crate thrown does; a board off one (half a kilo) going as fast
+        // doesn't, nor a crate that only just hurts, nor anything slow.
+        assert!(knocks_down(THROW, thrown) && !knocks_down(THROW, blow(THROW, 0.5)), "a board: {}", blow(THROW, 0.5));
+        assert!(!knocks_down(7.0, blow(7.0, 30.0)) && !knocks_down(KNOCK_SPEED - 0.1, 50.0) && knocks_down(KNOCK_SPEED, KNOCK_HURT));
         // Light ones go at full speed; heavy ones less.
         let power = Power::default();
         assert_eq!(power.heft(30.0), 1.0);
