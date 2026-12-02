@@ -319,6 +319,7 @@ impl Spawnable {
         Spawnable::Creature(Species::Turtle),
         Spawnable::Creature(Species::Sheep),
         Spawnable::Creature(Species::Pigeon),
+        Spawnable::Creature(Species::Stalker),
         Spawnable::Loot(Loot::EVERY[6]),
         Spawnable::Loot(Loot::EVERY[7]),
         Spawnable::Loot(Loot::EVERY[8]),
@@ -495,7 +496,7 @@ impl Spawnable {
             Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => 1.0,
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => 1.0,
             Spawnable::Creature(Species::Centipede) => 2.4,
-            Spawnable::Creature(Species::Brute) => 2.0,
+            Spawnable::Creature(Species::Brute | Species::Stalker) => 2.0,
             Spawnable::Creature(_) => 1.4,
             Spawnable::Vehicle(kind) => {
                 let v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
@@ -1678,7 +1679,8 @@ fn outside(e: Entity, point: Vec3, normal: Vec3, creatures: &Query<(Entity, &Cre
     if c.brain.species == Species::Centipede {
         return point;
     }
-    let f = c.brain.body.frame;
+    // (As it stands: a stalker out of whatever it's on.)
+    let f = if c.brain.species == Species::Stalker { Frame::upright(c.brain.stood()) } else { c.brain.body.frame };
     let flat = f.flat(point - c.brain.body.pos);
     let out = flat.normalize_or(f.flat(normal).normalize_or(f.0 * Vec3::X));
     point + out * (RADIUS - flat.length()).max(0.0)

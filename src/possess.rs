@@ -195,7 +195,7 @@ fn follow(
     let size = b.species.size();
     // (Off what a centipede's on, whichever way up that is: under a
     // ceiling, below it; anything else, its own up.)
-    let up = if b.species == Species::Centipede { b.up } else { b.body.up() };
+    let up = b.stood();
     // (From its middle: where its eye would be were it not through a warp
     // its middle isn't, and on from there.)
     let eye = if b.body.through.is_some() { b.body.own_eye() } else { b.eye() };

@@ -169,6 +169,43 @@ def click(rng, lo, hi, tau):
     return bp(white(rng, n), lo, hi) * decay(n, tau, 0.0002)
 
 
+# Creatures.
+
+
+def chitter(rng, n, ticks, lo, hi, rate):
+    """Hard little ticks, `ticks` of them, quickening (`rate` > 1) or slowing
+    as they go, between `lo` and `hi` Hz: mandibles, claws on stone."""
+    out = np.zeros(n)
+    at, gap = 0.0, 0.5 * n / SR / ticks
+    for k in range(ticks):
+        tick = click(rng, lo * (0.8 + 0.4 * rng.random()), hi, 0.004)
+        tick += 0.5 * modes(len(tick), [(log_uniform(rng, 1700, 3200), 0.006, 1.0)])
+        place(out, tick, at, 0.6 + 0.4 * rng.random())
+        at += gap
+        gap /= rate
+    return out
+
+
+def stalker_target(rng):
+    """A stalker that's seen someone: a dry rattle quickening into a hiss."""
+    n = secs(0.8)
+    out = chitter(rng, n, 16, 1400, 6500, 1.09)
+    hiss = unit(bp(white(rng, n), 2600, 8500)) * hump(n, 0.25, 0.16) * (0.6 + 0.4 * rough(rng, n, 60))
+    place(out, hiss[: secs(0.5)], 0.3, 0.55)
+    out += 0.35 * tone(n, 150, 95, 0.3) * hump(n, 0.2, 0.2) * (0.5 + 0.5 * rough(rng, n, 45))
+    return fade(room(rng, out, 0.08, 0.08), 0.05)
+
+
+def stalker_hurt(rng):
+    """A stalker hit: a short shriek, and its legs' clatter."""
+    n = secs(0.38)
+    shriek = tone(n, 1250, 720, 0.09) + 0.5 * tone(n, 1890, 1050, 0.08)
+    out = shriek * hump(n, 0.008, 0.07) * (0.55 + 0.45 * rough(rng, n, 90))
+    out += 0.5 * unit(bp(white(rng, n), 2200, 7500)) * hump(n, 0.006, 0.05)
+    out += 0.5 * chitter(rng, n, 5, 1500, 6000, 0.85)
+    return fade(sat(out, 1.3), 0.04)
+
+
 # Water.
 
 
@@ -808,6 +845,8 @@ SOUNDS = {
     "board_pop": (board_pop, 0.85),
     "board_land": (board_land, 0.8),
     "board_push": (board_push, 0.5),
+    "stalker_target": (stalker_target, 0.7),
+    "stalker_hurt": (stalker_hurt, 0.5),
 }
 
 

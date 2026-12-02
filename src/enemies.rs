@@ -31,7 +31,16 @@
 //! as hard to hurt), and come quickly when they aren't; knocked down,
 //! they lie as stone while looked at, and get up only once they aren't.
 //!
-//! Walkers, flies and ghosts may carry a weapon (a gun of some kind,
+//! Stalkers are a walker's body on a spider's legs, each built its own way
+//! ([`Build`]: four to eight legs, an odd one behind, each its own length
+//! and of two to four pieces): they hunt like walkers and crawl like
+//! centipedes, up walls and over them ([`Species::crawls`]), jumping off
+//! at what they're after if their hands are empty; armed, they stay where
+//! they are, on a wall or a ceiling too, and shoot from there, turned on
+//! their legs to face it. One that finds nothing under it takes hold of
+//! what's within its legs' reach, else falls.
+//!
+//! Walkers, stalkers, flies and ghosts may carry a weapon (a gun of some kind,
 //! javelins, a bow, energy balls, rockets or grenades), and keep their
 //! distance to use it; otherwise all hit in melee (centipedes bite), with a
 //! sword or a hammer if they carry one (harder and further; a hammer's blow
@@ -622,10 +631,11 @@ pub enum Species {
     Turtle = 9,
     Sheep = 10,
     Pigeon = 11,
+    Stalker = 12,
 }
 
 impl Species {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
     pub const ALL: [Species; Species::COUNT] = [
         Species::Walker,
         Species::Fly,
@@ -639,6 +649,7 @@ impl Species {
         Species::Turtle,
         Species::Sheep,
         Species::Pigeon,
+        Species::Stalker,
     ];
 
     pub fn name(self) -> &'static str {
@@ -655,6 +666,7 @@ impl Species {
             Species::Turtle => "Turtle",
             Species::Sheep => "Sheep",
             Species::Pigeon => "Pigeon",
+            Species::Stalker => "Stalker",
         }
     }
 
@@ -679,6 +691,7 @@ impl Species {
             Species::Turtle => "wildlife: pulls into its shell when anything comes near",
             Species::Sheep => "wildlife: grazes with the others, bolts from trouble",
             Species::Pigeon => "wildlife: pecks about in a flock, takes off when approached",
+            Species::Stalker => "a walker's body on a spider's legs, no two alike: up walls and over them, armed or not",
         }
     }
 
@@ -713,6 +726,7 @@ impl Species {
             Species::Turtle => 60.0,
             Species::Sheep => 40.0,
             Species::Pigeon => 8.0,
+            Species::Stalker => 130.0,
         }
     }
 
@@ -720,6 +734,7 @@ impl Species {
     fn reach(self) -> f32 {
         match self {
             Species::Walker | Species::Ghost | Species::Statue => 1.35,
+            Species::Stalker => 1.5,
             Species::Fly => 1.15,
             Species::Centipede | Species::Hopper => 1.2,
             Species::Brute => 1.7,
@@ -730,7 +745,7 @@ impl Species {
     /// How long it takes to wind up a blow (s): the warning there is.
     pub fn wind_up(self) -> f32 {
         match self {
-            Species::Walker => 0.42,
+            Species::Walker | Species::Stalker => 0.42,
             Species::Fly => 0.3,
             Species::Centipede | Species::Ghost => 0.35,
             Species::Brute => 0.55,
@@ -752,6 +767,7 @@ impl Species {
     fn damage(self) -> f32 {
         match self {
             Species::Walker => 10.0,
+            Species::Stalker => 12.0,
             Species::Fly => 5.0,
             Species::Centipede | Species::Ghost => 8.0,
             Species::Brute => 22.0,
@@ -763,7 +779,7 @@ impl Species {
 
     fn cooldown(self) -> f32 {
         match self {
-            Species::Walker => 1.2,
+            Species::Walker | Species::Stalker => 1.2,
             Species::Fly | Species::Ghost => 1.0,
             Species::Centipede => 0.8,
             Species::Brute | Species::Statue => 1.5,
@@ -781,10 +797,10 @@ impl Species {
         12.0
     }
 
-    /// Walkers, flies and ghosts can carry a weapon; the rest fight as
-    /// they're made.
+    /// Walkers, flies, ghosts and stalkers can carry a weapon; the rest
+    /// fight as they're made.
     pub fn can_carry(self) -> bool {
-        matches!(self, Species::Walker | Species::Fly | Species::Ghost)
+        matches!(self, Species::Walker | Species::Fly | Species::Ghost | Species::Stalker)
     }
 
     /// More than one of it, for the settings.
@@ -802,6 +818,7 @@ impl Species {
             Species::Turtle => "Turtles",
             Species::Sheep => "Sheep",
             Species::Pigeon => "Pigeons",
+            Species::Stalker => "Stalkers",
         }
     }
 
@@ -815,6 +832,12 @@ impl Species {
     /// as they do).
     pub fn drives(self) -> bool {
         self == Species::Walker
+    }
+
+    /// Goes over whatever it's on, floor, wall or ceiling, rather than
+    /// walking as a body stands ([`Brain::crawl`]).
+    pub fn crawls(self) -> bool {
+        matches!(self, Species::Centipede | Species::Stalker)
     }
 
     /// Takes sides and goes after others (not the wildlife).
@@ -832,7 +855,7 @@ impl Species {
     /// moving, then the rest.
     pub fn frames(self) -> &'static [&'static str] {
         match self {
-            Species::Walker | Species::Fly => &["1", "2", "hurt"],
+            Species::Walker | Species::Fly | Species::Stalker => &["1", "2", "hurt"],
             Species::Centipede => &["head_1", "head_2", "head_hurt"],
             Species::Ghost => &["1", "2"],
             Species::Brute => &["1", "2", "hurt", "charge"],
@@ -867,6 +890,7 @@ impl Species {
             Species::Turtle => 0.8,
             Species::Sheep => 1.3,
             Species::Pigeon => 0.5,
+            Species::Stalker => 1.7,
         }
     }
 
@@ -882,16 +906,16 @@ impl Species {
     /// player's.
     pub fn lift(self) -> f32 {
         match self {
-            Species::Walker | Species::Fly | Species::Centipede | Species::Ghost => 0.0,
+            Species::Walker | Species::Fly | Species::Centipede | Species::Ghost | Species::Stalker => 0.0,
             ground => ground.size() * 0.5 - (HALF + RADIUS) - 0.02,
         }
     }
 
-    /// How its picture turns to face whoever sees it: flies and centipedes
-    /// (up walls too) to face the way they look, the rest upright as they
-    /// stand, turned about their up.
+    /// How its picture turns to face whoever sees it: flies, centipedes and
+    /// stalkers (up walls too) to face the way they look, the rest upright
+    /// as they stand, turned about their up.
     pub fn facing(self) -> Way {
-        if matches!(self, Species::Fly | Species::Centipede) { Way::Face } else { Way::Upright }
+        if matches!(self, Species::Fly | Species::Centipede | Species::Stalker) { Way::Face } else { Way::Upright }
     }
 
     /// Seen from the side (and so turned to face the way it's going), not
@@ -907,7 +931,7 @@ impl Species {
     pub fn head(self) -> Option<(Vec3, f32)> {
         let up = |x: f32, y: f32, z: f32| Vec3::new(x, y - (HALF + RADIUS), z);
         match self {
-            Species::Walker => Some((Vec3::new(0.0, 0.53, 0.0), 0.3)),
+            Species::Walker | Species::Stalker => Some((Vec3::new(0.0, 0.53, 0.0), 0.3)),
             Species::Ghost => Some((Vec3::new(0.0, 0.32, 0.0), 0.32)),
             Species::Brute => Some((up(0.0, 2.1, -0.12), 0.27)),
             Species::Spitter => Some((up(0.0, 0.85, 0.0), 0.27)),
@@ -930,6 +954,8 @@ impl Species {
         let up = |y: f32| p + way_up * (y - (HALF + RADIUS));
         match self {
             Species::Walker => (p - way_up * 0.55, p + way_up * 0.55, 0.45),
+            // (Its body and its head, over the legs; they're thin.)
+            Species::Stalker => (p - way_up * 0.3, p + way_up * 0.55, 0.45),
             Species::Ghost => (p - way_up * 0.45, p + way_up * 0.55, 0.4),
             Species::Fly | Species::Centipede => (p, p, 0.5),
             Species::Brute => (up(0.7), up(1.9), 0.65),
@@ -1071,8 +1097,8 @@ impl Default for EnemySettings {
         Self {
             generate_enemies: false,
             generate_neutrals: true,
-            count: [6, 4, 2, 2, 1, 2, 1, 2, 1, 2, 4, 6],
-            speed: [3.0, 4.0, 3.5, 3.5, 2.4, 5.5, 1.2, 1.0, 6.5, 0.6, 1.3, 7.0],
+            count: [6, 4, 2, 2, 1, 2, 1, 2, 1, 2, 4, 6, 2],
+            speed: [3.0, 4.0, 3.5, 3.5, 2.4, 5.5, 1.2, 1.0, 6.5, 0.6, 1.3, 7.0, 3.2],
             centipede_length: LENGTH as u32,
             sight: 30.0,
             hearing: 12.0,
@@ -1326,6 +1352,93 @@ pub struct Segment {
     pub health: f32,
     /// Flinching from a hit.
     pub hurt: f32,
+}
+
+/// Stalkers' legs: how many one has (between these), how long each is from
+/// hip to toe (m, between these: one length drawn for the creature, each
+/// leg's then so far either side of it, as a share), and how many pieces
+/// it's in (between these, so one fewer joints along it). Each piece is a
+/// whole number of [`LEG_STEP`]s long, between [`LEG_PIECE`] (the models
+/// have one mesh for each such length).
+pub const LEGS: (usize, usize) = (4, 8);
+pub const LEG_LONG: (f32, f32, f32) = (1.25, 1.9, 0.15);
+pub const LEG_PIECES: (usize, usize) = (2, 4);
+pub const LEG_STEP: f32 = 0.05;
+pub const LEG_PIECE: (f32, f32) = (0.25, 0.9);
+
+/// One of a stalker's legs: where round its body it's jointed on (rad,
+/// turning to its left from straight ahead), and how long each of its
+/// pieces is, from the hip out (m).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Leg {
+    pub angle: f32,
+    pub pieces: Vec<f32>,
+}
+
+impl Leg {
+    /// How long it is, hip to toe, laid out straight (m).
+    pub fn long(&self) -> f32 {
+        self.pieces.iter().sum()
+    }
+
+    /// How far out from its body's middle its foot stands, at rest (m): the
+    /// longer the leg, the wider.
+    pub fn stance(&self) -> f32 {
+        0.6 + 0.5 * (self.long() - LEG_LONG.0)
+    }
+}
+
+/// How a stalker is built, which no two are alike in: its legs, in order
+/// round its body from the front left to the front right.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Build {
+    pub legs: Vec<Leg>,
+}
+
+impl Build {
+    /// One drawn at random: so many legs ([`LEGS`], an odd one out at the
+    /// back), spread down each side from near the front to near the back,
+    /// each a little off its place; each so long ([`LEG_LONG`]) and in so
+    /// many pieces ([`LEG_PIECES`]) of lengths of their own.
+    pub fn random(rng: &mut Rng) -> Build {
+        let n = LEGS.0 + rng.below(LEGS.1 - LEGS.0 + 1);
+        let long = rand(rng, LEG_LONG.0, LEG_LONG.1);
+        let mut angles: Vec<f32> = Vec::with_capacity(n);
+        let side = n / 2;
+        // (Down the left side from the front, the odd one at the back, up
+        // the right side.)
+        let (first, last) = (0.5, PI - if n % 2 == 1 { 0.75 } else { 0.5 });
+        let at = |k: usize| if side == 1 { FRAC_PI_4 * 2.0 } else { first + (last - first) * k as f32 / (side - 1) as f32 };
+        let gap = if side > 1 { (last - first) / (side - 1) as f32 } else { 1.0 };
+        for k in 0..side {
+            angles.push(at(k) + rand(rng, -0.22, 0.22) * gap);
+        }
+        if n % 2 == 1 {
+            angles.push(PI + rand(rng, -0.15, 0.15));
+        }
+        for k in (0..side).rev() {
+            angles.push(TAU - at(k) + rand(rng, -0.22, 0.22) * gap);
+        }
+        let legs = angles
+            .into_iter()
+            .map(|angle| {
+                let pieces = LEG_PIECES.0 + rng.below(LEG_PIECES.1 - LEG_PIECES.0 + 1);
+                let long = long * (1.0 + rand(rng, -LEG_LONG.2, LEG_LONG.2));
+                let shares: Vec<f32> = (0..pieces).map(|_| rand(rng, 0.7, 1.3)).collect();
+                let all: f32 = shares.iter().sum();
+                let pieces = shares.iter().map(|s| ((long * s / all / LEG_STEP).round() * LEG_STEP).clamp(LEG_PIECE.0, LEG_PIECE.1)).collect();
+                Leg { angle, pieces }
+            })
+            .collect();
+        Build { legs }
+    }
+
+    /// One for a picture of the kind: six legs of three pieces, alike on
+    /// both sides.
+    pub fn typical() -> Build {
+        let legs = [0.55, 1.5, 2.5, TAU - 2.5, TAU - 1.5, TAU - 0.55].into_iter().map(|angle| Leg { angle, pieces: vec![0.5, 0.6, 0.45] }).collect();
+        Build { legs }
+    }
 }
 
 /// A hit for a creature's model to flinch from ([`Brain::struck`],
@@ -1634,14 +1747,16 @@ pub struct Brain {
     /// and the point before it (no way at all, from the one to the other).
     pub segments: Vec<Segment>,
     trail: VecDeque<(Vec3, Vec3, bool)>,
-    /// A centipede crawling (on floors, up walls, over ceilings): away from
-    /// what it's on, the way it's headed along it, and whether it's let go
-    /// and is falling.
+    /// A centipede or a stalker crawling (on floors, up walls, over
+    /// ceilings): away from what it's on, the way it's headed along it, and
+    /// whether it's let go and is falling.
     pub up: Vec3,
-    ahead: Vec3,
-    falling: bool,
+    pub ahead: Vec3,
+    pub falling: bool,
     /// Until a centipede may jump off what it's on again (s).
     hop: f32,
+    /// How a stalker's built ([`Build`]; none of the others have any).
+    pub build: Build,
     /// Energy balls: those going round it and those out, and since it last
     /// called them back.
     pub reserve: Reserve,
@@ -1810,6 +1925,7 @@ impl Brain {
             ahead,
             falling: false,
             hop: 0.0,
+            build: Build::default(),
             reserve: Reserve::default(),
             since_recall: 10.0,
             circle: if rng.below(2) == 0 { 1.0 } else { -1.0 },
@@ -1841,7 +1957,13 @@ impl Brain {
             ride_wait: 0.0,
             passenger: false,
         };
-        brain.with_weapon(species.weapon()).with_length(LENGTH)
+        let mut brain = brain.with_weapon(species.weapon()).with_length(LENGTH);
+        // (Drawn last, and only for these: the others are made as they
+        // always were from the same numbers.)
+        if species == Species::Stalker {
+            brain.build = Build::random(rng);
+        }
+        brain
     }
 
     /// On `side`, in its colour (one at random, on none). The wildlife
@@ -2221,7 +2343,7 @@ impl Brain {
     pub fn blasted(&mut self, at: Vec3, radius: f32, speed: f32, launch: Vec3) {
         self.body.launch(launch);
         self.landed = Some(Landed { push: crate::ragdoll::Push::Blast { at, radius, speed }, added: launch, age: 0.0 });
-        let (a, b, r) = self.species.shape_along(self.body.pos, self.body.up(), self.body.mode == MoveMode::Fly);
+        let (a, b, r) = self.species.shape_along(self.body.pos, self.stood(), self.body.mode == MoveMode::Fly);
         let along = (b - a).dot(at - a) / (b - a).length_squared().max(1e-6);
         let near = a + (b - a) * along.clamp(0.0, 1.0);
         let side = near + (at - near).clamp_length_max(r);
@@ -2296,13 +2418,45 @@ impl Brain {
             Species::Walker | Species::Ghost | Species::Statue => self.body.eye(),
             Species::Fly => self.body.pos,
             Species::Centipede => self.head_point() + self.up * 0.15,
+            Species::Stalker => self.body.pos + self.up * player::EYE,
             Species::Brute => self.body.eye() + self.body.up() * 0.5,
             _ => self.body.pos + self.body.up() * (self.species.size() - (HALF + RADIUS) - 0.15),
         }
     }
 
+    /// Which way its body stands: out of whatever a centipede or a stalker
+    /// is on (a wall, a ceiling), else up as its body's frame has it.
+    pub fn stood(&self) -> Vec3 {
+        if self.species.crawls() { self.up } else { self.body.up() }
+    }
+
+    /// How a stalker's legs are turned in the world: standing out of what
+    /// it's on, headed the way it goes along that.
+    pub fn stance(&self) -> Quat {
+        let up = self.up.normalize_or(Vec3::Y);
+        let back = -(self.ahead - up * self.ahead.dot(up)).try_normalize().unwrap_or_else(|| up.any_orthonormal_vector());
+        Quat::from_mat3(&Mat3::from_cols(up.cross(back), up, back))
+    }
+
+    /// How far a stalker's body is turned on its legs (rad, to its left)
+    /// to face `at`: round the way out of what it's on.
+    pub fn twist(&self, at: Vec3) -> f32 {
+        let to = self.stance().inverse() * (at - self.body.pos);
+        if Vec2::new(to.x, to.z).length() < 0.2 { 0.0 } else { (-to.x).atan2(-to.z) }
+    }
+
+    /// How its body's turned in the world, facing as it faces: a stalker's
+    /// on its legs to face what it's aiming at or after, if anything
+    /// ([`Brain::twist`]); the others' as they stand, about their up.
+    pub fn turned(&self) -> Quat {
+        match self.species {
+            Species::Stalker => self.stance() * Quat::from_rotation_y(self.aim.or(self.focus).map_or(0.0, |at| self.twist(at))),
+            _ => self.body.frame.turned(self.body.yaw),
+        }
+    }
+
     /// A centipede's head, down on what it's crawling on, under where its
-    /// body would be if it stood up.
+    /// body would be if it stood up (a stalker's feet, likewise).
     fn head_point(&self) -> Vec3 {
         self.body.pos - self.up * (HALF + RADIUS - SEGMENT)
     }
@@ -2394,8 +2548,24 @@ impl Brain {
             }
             // Never through a surface: if that would be, it stays where it
             // was (and tries again). (Round an edge, it went round outside.)
-            if !self.falling && !rounded && !world.clear(h, at) {
+            // Nor a stalker in under what its body won't fit beneath.
+            let tall = self.species == Species::Stalker && !self.falling && !world.clear(at, at + u * (HALF + RADIUS + 0.3 - SEGMENT));
+            if !self.falling && ((!rounded && !world.clear(h, at)) || tall) {
                 (at, u, f) = (h, self.up, self.ahead);
+            }
+        } else if self.species == Species::Stalker && world.ray(h + u * 0.1, h - u * (SEGMENT + 0.5)).is_none() {
+            // Standing on nothing (put down by a wall, or what it stood on
+            // gone): it takes hold of whatever's nearest within its legs'
+            // reach, else falls.
+            let reach = HALF + RADIUS + 0.6;
+            let held = [fu, Vec3::X, Vec3::Y, Vec3::Z]
+                .into_iter()
+                .flat_map(|d| [-d, d])
+                .filter_map(|d| world.ray(self.body.pos, self.body.pos + d * reach).map(|hit| (hit.t, self.body.pos + d * (reach * hit.t), if hit.normal.dot(d) > 0.0 { -hit.normal } else { hit.normal })))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            match held {
+                Some((_, p, n)) => (at, u) = (p + n * SEGMENT, n),
+                None => self.falling = true,
             }
         }
         // Keep heading along the surface.
@@ -2670,7 +2840,7 @@ impl Brain {
             out.extend(living.map(|(k, s)| Hitbox { who, part: k, side, a: s.pos, b: s.pos, r: SEGMENT * 1.2 }));
             return;
         }
-        let (mut a, mut b, r) = self.species.shape_along(self.body.pos, self.body.up(), self.body.mode == MoveMode::Fly);
+        let (mut a, mut b, r) = self.species.shape_along(self.body.pos, self.stood(), self.body.mode == MoveMode::Fly);
         // (Lying limp, its body's kept where its ragdoll's root is, the
         // middle of what's seen, not as high over the ground as a body
         // standing: about that, or a small one's would be under the floor.)
@@ -2689,7 +2859,7 @@ impl Brain {
             return part == 0;
         }
         let Some((at, r)) = self.species.head().filter(|_| !matches!(self.act, Act::Shell(_))) else { return false };
-        let head = self.body.pos + self.body.frame.turned(self.body.yaw) * at;
+        let head = self.body.pos + self.turned() * at;
         let to = head - from;
         let along = to.dot(dir);
         along > 0.0 && (to - dir * along).length_squared() <= r * r
@@ -2699,7 +2869,7 @@ impl Brain {
     /// big round it is; none for those without, a turtle's in its shell).
     pub fn head_sphere(&self) -> Option<(Vec3, f32)> {
         let (at, r) = self.species.head().filter(|_| !matches!(self.act, Act::Shell(_)) && self.species != Species::Centipede)?;
-        Some((self.body.pos + self.body.frame.turned(self.body.yaw) * at, r))
+        Some((self.body.pos + self.turned() * at, r))
     }
 
     /// Whether it sees what it's after through a warp (at the last look).
@@ -3119,7 +3289,7 @@ impl Brain {
                 if c.attack {
                     self.body.aim_hold = player::AIM_HOLD;
                 }
-                if self.species == Species::Centipede {
+                if self.species.crawls() {
                     // Space: off what it's on, in a leap.
                     if c.input.jump && !self.falling && self.hop <= 0.0 {
                         self.leap_off(c, speed);
@@ -3377,7 +3547,7 @@ impl Brain {
         self.route.clear();
         player::carry(&mut self.body, world, vel, dt);
         self.moved(&world.warps);
-        if self.species == Species::Centipede {
+        if self.species.crawls() {
             (self.falling, self.up) = (true, self.body.up());
             self.lay_segments();
         }
@@ -3418,7 +3588,7 @@ impl Brain {
         if world.warps.pass(self.body.pos, self.body.pos + by).is_some() {
             return;
         }
-        if self.species == Species::Centipede && !self.falling {
+        if self.species.crawls() && !self.falling {
             let h = self.head_point();
             let along = by - self.up * by.dot(self.up);
             if !world.clear(h, h + along + along.normalize_or_zero() * SEGMENT) {
@@ -3440,7 +3610,7 @@ impl Brain {
         let going = self.body.vel + dv;
         let dragged = dv.dot(going.normalize_or_zero()) > DRAGGED * dt && going.length() >= crate::gravity::KNOCK_SPEED;
         self.knocked |= dv.length() >= crate::gravity::KNOCK_SPEED || dragged;
-        if self.species != Species::Centipede {
+        if !self.species.crawls() {
             player::pulled(&mut self.body, world, by, dv, dt);
             self.moved(&world.warps);
             return;
@@ -3552,9 +3722,10 @@ impl Brain {
         let pace = if behind { HURRY.1 } else { 1.0 };
         let speed = cfg.speed(self.species) * self.quickness() * pace;
         let settings = PlayerSettings { walk_speed: speed, fly_speed: speed, ..default() };
-        let went = if self.species == Species::Centipede {
-            // Off a wall or a ceiling at what it's after, below.
-            if let Some(vel) = quarry.and_then(|q| self.dismount(s.world, &q)) {
+        let went = if self.species.crawls() {
+            // Off a wall or a ceiling at what it's after, below (one with
+            // something to shoot it with stays up there and does).
+            if let Some(vel) = quarry.filter(|_| !self.shoots()).and_then(|q| self.dismount(s.world, &q)) {
                 (self.falling, self.body.vel, self.hop) = (true, vel, DISMOUNT_REST);
                 out.sound = Some(Sound::Leap);
             }
@@ -3562,6 +3733,13 @@ impl Brain {
             self.crawl(s.world, goal, settings.walk_speed, dt);
             let went = self.moved(&s.world.warps);
             self.lay_segments();
+            // (A stalker's body turns on its legs to what it's after: that's
+            // the way it faces, to see and to strike.)
+            if let Some(q) = quarry.filter(|_| self.species == Species::Stalker)
+                && across(f, q.pos - self.body.pos).0 > 0.2
+            {
+                self.body.yaw = yaw_in(f, q.pos - self.body.pos);
+            }
             went
         } else {
             let mut held = self.round_crowd(s.world, &mut input);
@@ -5061,6 +5239,7 @@ impl Brain {
         }
         match self.species {
             Species::Walker => models::walker_muzzle(self.body.pos, f.turned(yaw), target, self.weapon),
+            Species::Stalker => models::walker_muzzle(self.body.pos, self.stance() * Quat::from_rotation_y(self.twist(target)), target, self.weapon),
             species => models::float_muzzle(self.body.pos, f.0, models::float_hold(species, yaw), target, self.weapon),
         }
     }
@@ -5073,6 +5252,7 @@ impl Brain {
         }
         match self.species {
             Species::Walker => models::walker_hand(self.body.pos, f.turned(yaw), target),
+            Species::Stalker => models::walker_hand(self.body.pos, self.stance() * Quat::from_rotation_y(self.twist(target)), target),
             species => self.body.pos + f.out(models::float_hold(species, yaw)),
         }
     }
@@ -5420,6 +5600,9 @@ impl Brain {
     /// along where it has been (those there isn't trail enough for yet still
     /// coiled up at its end).
     fn lay_segments(&mut self) {
+        if self.species != Species::Centipede {
+            return;
+        }
         let head = self.head_point();
         if self.trail.front().is_none_or(|(p, ..)| p.distance(head) > TRAIL_STEP) {
             self.trail.push_front((head, self.up, false));
@@ -5691,6 +5874,7 @@ const SPRITES: [&[&[u8]]; Species::COUNT] = [
     pictures!("turtle_1", "turtle_2", "turtle_shell"),
     pictures!("sheep_1", "sheep_2", "sheep_graze"),
     pictures!("pigeon_1", "pigeon_2", "pigeon_fly_1", "pigeon_fly_2"),
+    pictures!("stalker_1", "stalker_2", "stalker_hurt"),
 ];
 
 /// The segments of a centipede behind its head: its legs one way, the
@@ -6853,6 +7037,7 @@ fn frame(b: &Brain, anim: f32, moving: bool) -> usize {
     let going = |rate: f32| if moving { step(rate) } else { 0 };
     match (b.species, b.act) {
         (Species::Walker, _) => going(4.5),
+        (Species::Stalker, _) => going(7.0),
         // The tail flicking.
         (Species::Ghost, _) => step(3.0),
         (Species::Fly, _) => step(9.0),
@@ -6910,7 +7095,8 @@ fn animate(
         c.anim += dt;
         let (side, species) = (b.colour, b.species);
         let f = b.body.frame;
-        let moving = across(f, b.body.vel).0 > 0.3 && !b.borne();
+        // (Up walls too, one that goes up them.)
+        let moving = if species.crawls() { b.body.vel.length() } else { across(f, b.body.vel).0 } > 0.3 && !b.borne();
         // (Its pictures are in its frame, which it stands in: facing the
         // camera, as the camera's turned in that; standing up along its up,
         // turned about it to face the camera.)
@@ -6949,7 +7135,7 @@ fn animate(
             c.frames[0] = frame;
         }
         tf.rotation = match species {
-            Species::Fly => camera_turn,
+            Species::Fly | Species::Stalker => camera_turn,
             _ => Quat::from_rotation_y(yaw),
         };
         // Killed: torn into pieces at once, flying apart (a bomber's, in its
@@ -9716,6 +9902,147 @@ mod tests {
     }
 
     #[test]
+    fn stalkers_are_built_differently_within_their_bounds() {
+        let mut rng = Rng::new(5);
+        let builds: Vec<Build> = (0..200).map(|_| Brain::new(Species::Stalker, Vec3::ZERO, 1.0, &mut rng).build).collect();
+        let mut counts = std::collections::BTreeSet::new();
+        let mut joints = std::collections::BTreeSet::new();
+        let (mut short, mut long) = (f32::MAX, 0.0f32);
+        for b in &builds {
+            assert!((LEGS.0..=LEGS.1).contains(&b.legs.len()), "{} legs", b.legs.len());
+            counts.insert(b.legs.len());
+            for leg in &b.legs {
+                assert!((LEG_PIECES.0..=LEG_PIECES.1).contains(&leg.pieces.len()), "{} pieces", leg.pieces.len());
+                assert!(leg.pieces.iter().all(|p| (LEG_PIECE.0 - 1e-3..=LEG_PIECE.1 + 1e-3).contains(p)), "pieces {:?}", leg.pieces);
+                // Long enough to stand on: its foot's place at rest within its reach.
+                let reach = Vec2::new(leg.stance(), HALF + RADIUS).length();
+                assert!(leg.long() > reach + 0.05, "a leg {} long to reach {reach}", leg.long());
+                joints.insert(leg.pieces.len());
+                (short, long) = (short.min(leg.long()), long.max(leg.long()));
+            }
+            // Legs all the way round, none on top of another.
+            let mut angles: Vec<f32> = b.legs.iter().map(|l| l.angle.rem_euclid(std::f32::consts::TAU)).collect();
+            angles.sort_by(f32::total_cmp);
+            assert!(angles.windows(2).all(|w| w[1] - w[0] > 0.2), "legs at {angles:?}");
+        }
+        assert_eq!(counts.len(), LEGS.1 - LEGS.0 + 1, "leg counts seen: {counts:?}");
+        assert_eq!(joints.len(), LEG_PIECES.1 - LEG_PIECES.0 + 1, "pieces seen: {joints:?}");
+        assert!(long - short > 0.4, "legs from {short} to {long}");
+        // No one else is built at all, nor draws from the dice for it.
+        let (mut a, mut b) = (Rng::new(4), Rng::new(4));
+        assert!(Brain::new(Species::Walker, Vec3::ZERO, 1.0, &mut a).build.legs.is_empty());
+        Brain::new(Species::Walker, Vec3::ZERO, 1.0, &mut b);
+        assert_eq!(a.next_u64(), b.next_u64());
+    }
+
+    #[test]
+    fn stalkers_climb_walls_and_take_hold_of_one_they_are_put_by() {
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        // A wall 3 m high across the way, and a block 2.5 m high beyond.
+        tris.extend(block(at(-20.0, 0.0, 4.0), at(20.0, 3.0, 4.4)));
+        tris.extend(block(at(-3.0, 0.0, 12.0), at(3.0, 2.5, 18.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let mut rng = Rng::new(3);
+        let mut c = Brain::new(Species::Stalker, at(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        for (goal, top) in [(at(0.0, 0.0, 9.0), 3.0), (at(0.0, 2.5, 15.0), 2.5)] {
+            let mut highest = 0.0f32;
+            let mut t = 0.0;
+            while c.head_point().distance(goal) > SEGMENT + 0.6 {
+                c.crawl(&mut world, Some(goal), 3.2, DT);
+                let foot = c.head_point();
+                highest = highest.max(foot.y);
+                t += DT;
+                assert!(t < 20.0, "stuck at {foot} (up {}) on the way to {goal}", c.up);
+                assert!(!c.falling, "let go at {foot}");
+                assert!(world.ray(foot, foot - c.up * (SEGMENT + 0.1)).is_some(), "floating at {foot} (up {})", c.up);
+                // Its body out from what it's on, and its eye further.
+                assert!((c.body.pos - foot).dot(c.up) > 0.5 && (c.eye() - c.body.pos).dot(c.up) > 0.3);
+            }
+            assert!(highest > top, "only got {highest} up on the way to {goal}");
+        }
+        assert!(c.up.y > 0.99 && c.stood().y > 0.99);
+        // Put in the air by the wall, it takes hold of it; out in the open,
+        // it falls to the floor and stands there.
+        for (pos, up) in [(at(0.0, 2.0, 4.0 - 1.0), Vec3::NEG_Z), (at(8.0, 2.5, -8.0), Vec3::Y)] {
+            let mut c = Brain::new(Species::Stalker, pos, 1.0, &mut rng);
+            for _ in 0..120 {
+                c.crawl(&mut world, None, 3.2, DT);
+            }
+            let foot = c.head_point();
+            assert!(!c.falling && c.up.dot(up) > 0.99, "from {pos}: up {} at {foot}", c.up);
+            assert!(world.ray(foot, foot - c.up * (SEGMENT + 0.1)).is_some(), "from {pos}: floating at {foot}");
+        }
+    }
+
+    #[test]
+    fn a_stalker_after_someone_goes_over_the_wall_between_them() {
+        // The player 9 m off beyond a wall 3 m high and 40 m wide: it goes
+        // up and over it of its own accord (leaping off its far side at
+        // them), and is standing by them, striking, in a few seconds.
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        tris.extend(block(at(-20.0, 0.0, 4.0), at(20.0, 3.0, 4.4)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let (current, _) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut player = Player::default();
+        player.pos = at(0.0, HALF + RADIUS, 9.0);
+        let mut rng = Rng::new(8);
+        let mut b = Brain::new(Species::Stalker, at(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        b.alert(Who::Player);
+        let (mut highest, mut sideways, mut struck) = (0.0f32, 0.0f32, false);
+        for _ in 0..(12.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            struck |= matches!(b.think(&mut senses, &cfg, &mut rng, DT).attack, Some(Attack::Melee { who: Who::Player, .. }));
+            highest = highest.max(b.head_point().y);
+            sideways = sideways.max(b.up.z.abs());
+        }
+        assert!(highest > 2.9 && sideways > 0.9, "got {highest} up, leaning {sideways}");
+        assert!(struck && !b.falling && b.body.pos.distance(player.pos) < 2.5 && b.up.y > 0.9, "at {} (up {}), struck {struck}", b.body.pos, b.up);
+    }
+
+    #[test]
+    fn an_armed_stalker_shoots_from_the_wall_its_on() {
+        // On a wall 4 m up, the player out on the floor in plain view: it
+        // stays up there and shoots, from a hand that's out from the wall
+        // on the side its body is.
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        tris.extend(block(at(20.0, 0.0, -10.0), at(20.4, 8.0, 10.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let (current, _) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut player = Player::default();
+        player.pos = at(8.0, HALF + RADIUS, 1.0);
+        let mut rng = Rng::new(8);
+        let mut b = Brain::new(Species::Stalker, at(20.0 - (HALF + RADIUS), 4.0, 0.0), 1.0, &mut rng).with_weapon(Weapon::Gun);
+        (b.up, b.ahead) = (Vec3::NEG_X, Vec3::Y);
+        b.alert(Who::Player);
+        let mut shot = None;
+        for _ in 0..(4.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            let attack = b.think(&mut senses, &cfg, &mut rng, DT).attack;
+            assert!(!b.falling && b.up.x < -0.9, "off the wall at {}", b.body.pos);
+            if let Some(attack) = attack {
+                shot = Some(attack);
+                break;
+            }
+        }
+        let shot = shot.expect("it shoots");
+        assert!(matches!(shot, Attack::Shot { .. }), "{shot:?}");
+        let muzzle = b.muzzle(player.pos);
+        assert!(muzzle.x < 20.0 - 0.3 && muzzle.distance(b.body.pos) < 1.2, "muzzle at {muzzle}, body at {}", b.body.pos);
+        // Turned on its legs to face what it shoots at.
+        let facing = b.turned() * Vec3::NEG_Z;
+        let to = (player.pos - b.body.pos).normalize();
+        assert!(facing.dot((to - b.up * to.dot(b.up)).normalize()) > 0.8, "facing {facing}");
+    }
+
+    #[test]
     fn centipedes_jump_off_ceilings_and_walls_onto_what_they_are_after() {
         let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
         let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
@@ -10272,7 +10599,7 @@ mod tests {
         // Killed where it stood by a blow that pushes it nowhere: two
         // seconds later it's down, its highest part (a walker's head) near
         // the floor.
-        for species in [Species::Walker, Species::Brute, Species::Hopper, Species::Sheep, Species::Ghost] {
+        for species in [Species::Walker, Species::Brute, Species::Hopper, Species::Sheep, Species::Ghost, Species::Stalker] {
             let ground = HALF + RADIUS;
             let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
             // (Standing quite still first.)
@@ -11870,7 +12197,7 @@ mod tests {
                 assert!(b.body.up().angle_between(field.up(b.body.pos)) < most, "{label}: tilted, up {}", b.body.up());
                 let Some((_, picture)) = c.sprites.first().and_then(|s| sprites.iter().find(|(e, _)| e == s)) else { continue };
                 let drawn = tf.rotation * picture.rotation;
-                if b.species == Species::Fly {
+                if b.species.facing() == Way::Face && b.species != Species::Centipede {
                     assert!(drawn.angle_between(camera) < 1e-3, "{label}: its picture doesn't face the camera");
                 } else if b.species != Species::Centipede {
                     assert!((drawn * Vec3::Y).angle_between(b.body.up()) < 1e-3, "{label}: its picture stands along {}", drawn * Vec3::Y);

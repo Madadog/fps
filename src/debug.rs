@@ -30,7 +30,7 @@
 //! * maze: dim (2|3), shape (index into the shape list), size (WxD or
 //!   WxLxD), seed, orient, alg, braid, wall, cell, ceiling (0|1)
 //! * combat: walkers, flies, centipedes, ghosts, brutes, bombers, spitters,
-//!   hoppers, statues, turtles, sheep, pigeons (how many; creatures=0: none
+//!   hoppers, statues, stalkers, turtles, sheep, pigeons (how many; creatures=0: none
 //!   of any; any of these turns enemies on), enemies / neutrals (0|1: a new
 //!   world has the fighting kinds, the wildlife; enemies are off by
 //!   default), drive (0|1: walkers get into vehicles and drive them; on by
@@ -1845,6 +1845,7 @@ fn off_ground(creatures: &Query<&Creature>, world: &mut CollisionWorld) -> Strin
         }
         let (from, up, stands) = match b.species {
             Species::Centipede => (b.segments.first().map_or(b.body.pos, |s| s.pos), b.up, enemies::SEGMENT),
+            Species::Stalker => (b.body.pos, b.up, HALF + RADIUS),
             _ => (b.body.pos, b.body.up(), HALF + RADIUS),
         };
         let off = world.ray(from, from - up * 10.0).map_or(10.0, |hit| hit.t * 10.0) - stands;
@@ -1852,7 +1853,7 @@ fn off_ground(creatures: &Query<&Creature>, world: &mut CollisionWorld) -> Strin
         if off > 2.0 {
             aloft.push(format!("{:?}{}", b.species, if b.body.grounded { "" } else { " (in the air)" }));
         }
-        if b.body.grounded && b.species != Species::Centipede {
+        if b.body.grounded && !b.species.crawls() {
             tilted = tilted.max(b.body.up().angle_between(world.pull.up(b.body.pos)).to_degrees());
         }
     }

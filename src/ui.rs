@@ -921,7 +921,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 } else {
                     note = Some("Wildlife is on nobody's side.");
                 }
-                if matches!(species, Species::Walker | Species::Fly | Species::Ghost) {
+                if species.can_carry() {
                     row(ui, "Carrying", |ui| {
                         let shown = if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() };
                         egui::ComboBox::from_id_salt("carrying").selected_text(shown).show_ui(ui, |ui| {

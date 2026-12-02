@@ -23,7 +23,12 @@
 //! only ever change how they stand when no one's looking; turtles pull in
 //! their heads and legs, sheep put their heads down to graze, pigeons step
 //! along bobbing their heads, bend right down to peck at the ground, and
-//! flap. Winding up a blow, they draw back (arms over the head,
+//! flap. A stalker's parts are as many as it has pieces of leg
+//! ([`stalker_joints`], the meshes one for each length a piece comes in):
+//! its feet stay where they're put on what it's on (a wall as well) and
+//! step, a few at a time, once it's gone far enough from them, each leg
+//! bent to reach its foot ([`bend_leg`]), and its upper body, a walker's,
+//! turns on the legs to what it's after. Winding up a blow, they draw back (arms over the head,
 //! fists raised, rearing up). Hit, they flash and flinch from where it
 //! landed: the part it landed on turns away from it about its joint, those
 //! it hangs from less and less (a walker shot in the head throws its head
@@ -675,6 +680,12 @@ pub(crate) struct ModelAssets {
     walker: Vec<Vec<Handle<Mesh>>>,
     fly: Vec<Vec<Handle<Mesh>>>,
     centipede: Vec<Vec<Handle<Mesh>>>,
+    /// Stalkers: the parts every one has and a leg's pieces by length
+    /// ([`stalker_meshes`]), in white; and per colour, what they're made
+    /// of.
+    stalker: Vec<Handle<Mesh>>,
+    stalker_legs: Vec<[Handle<Mesh>; 2]>,
+    stalker_skin: Vec<Handle<StandardMaterial>>,
     /// Ghosts look the same on either side.
     ghost: Vec<Handle<Mesh>>,
     ghost_skin: Handle<StandardMaterial>,
@@ -1253,6 +1264,175 @@ fn pigeon_meshes() -> Vec<Mesh> {
     p.into_iter().map(Shape::mesh).collect()
 }
 
+/// Stalker parts: a walker's from the hips up (the same places among them:
+/// [`walker::PELVIS`] to [`walker::FOREARMS`]), then its abdomen, then its
+/// legs' pieces, leg after leg from the hip out, as many as it's built
+/// with ([`crate::enemies::Build`]).
+mod stalker {
+    pub const ABDOMEN: usize = 8;
+    pub const LEGS: usize = 9;
+    /// How far out from the pelvis, and how far below it, the hips are (m).
+    pub const HIP: (f32, f32) = (0.15, 0.07);
+    /// A leg's step: how far its foot is left behind where it would stand
+    /// before it's lifted (a share of how far out it stands), how long the
+    /// step takes (s), how high it's lifted (m), and how far ahead of where
+    /// it would stand it's put down, going (s of the way it's going).
+    pub const STEP: (f32, f32, f32, f32) = (0.42, 0.16, 0.16, 0.11);
+    /// How far a foot may be from where it would stand before it's simply
+    /// put there (m): the creature was moved, not walking.
+    pub const LOST: f32 = 2.2;
+    /// How quickly its body turns on its legs to face what it's after
+    /// (1/s), and its legs draw up under it off the ground (1/s).
+    pub const TURN: f32 = 9.0;
+    pub const DANGLE: f32 = 10.0;
+}
+
+/// Which way out from a stalker's middle a leg jointed on at `angle` goes
+/// (in its legs' frame: ahead is -z, its left -x).
+fn leg_way(angle: f32) -> Vec3 {
+    Vec3::new(-angle.sin(), 0.0, -angle.cos())
+}
+
+/// Where each of a stalker's parts hangs, built as `build` has it: a leg's
+/// first piece from the pelvis at its hip, each next from the end of the
+/// one before.
+fn stalker_joints(build: &crate::enemies::Build) -> Vec<(Option<usize>, Vec3)> {
+    let mut joints = STALKER_JOINTS.to_vec();
+    for leg in &build.legs {
+        for k in 0..leg.pieces.len() {
+            let from = match k {
+                0 => (Some(walker::PELVIS), leg_way(leg.angle) * stalker::HIP.0 - Vec3::Y * stalker::HIP.1),
+                _ => (Some(joints.len() - 1), Vec3::NEG_Y * leg.pieces[k - 1]),
+            };
+            joints.push(from);
+        }
+    }
+    joints
+}
+
+/// The parts every stalker has ([`stalker_joints`] adds its legs).
+const STALKER_JOINTS: [(Option<usize>, Vec3); stalker::LEGS] = [
+    WALKER_JOINTS[0],
+    WALKER_JOINTS[1],
+    WALKER_JOINTS[2],
+    WALKER_JOINTS[3],
+    WALKER_JOINTS[4],
+    WALKER_JOINTS[5],
+    WALKER_JOINTS[6],
+    WALKER_JOINTS[7],
+    (Some(walker::PELVIS), Vec3::new(0.0, -0.06, 0.1)),
+];
+
+/// How many lengths a piece of a stalker's leg comes in, and which of
+/// them one `long` is.
+fn leg_sizes() -> usize {
+    use crate::enemies::{LEG_PIECE, LEG_STEP};
+    ((LEG_PIECE.1 - LEG_PIECE.0) / LEG_STEP).round() as usize + 1
+}
+
+fn leg_size(long: f32) -> usize {
+    use crate::enemies::{LEG_PIECE, LEG_STEP};
+    (((long - LEG_PIECE.0) / LEG_STEP).round().max(0.0) as usize).min(leg_sizes() - 1)
+}
+
+/// A stalker's parts, in white (what it's made of gives its side's
+/// colour, so one set does for all): those every one has, and a piece of
+/// leg of each length there is, hanging down from its joint (one that
+/// goes on to another, and one that ends in a toe).
+fn stalker_meshes() -> (Vec<Mesh>, Vec<[Mesh; 2]>) {
+    use crate::enemies::{LEG_PIECE, LEG_STEP};
+    let (skin, dark) = (Color::WHITE, Color::WHITE.darker(0.3));
+    let mut parts = walker_meshes(skin);
+    parts.truncate(stalker::ABDOMEN);
+    let mut abdomen = Shape::default();
+    abdomen.ball(Vec3::new(0.0, 0.0, 0.03), Vec3::new(0.19, 0.14, 0.25), 1, dark);
+    parts.push(abdomen.mesh());
+    let legs = (0..leg_sizes())
+        .map(|k| {
+            let end = Vec3::NEG_Y * (LEG_PIECE.0 + k as f32 * LEG_STEP);
+            [(0.034, 0.028), (0.03, 0.007)].map(|radii| {
+                let mut piece = Shape::default();
+                piece.ball(Vec3::ZERO, Vec3::splat(0.045), 0, dark);
+                piece.tube(Vec3::ZERO, end, radii, 5, dark.lighter(0.12));
+                piece.mesh()
+            })
+        })
+        .collect();
+    (parts, legs)
+}
+
+/// The mesh of each of a stalker's parts, built as `build` has it, in the
+/// order of [`stalker_joints`].
+fn stalker_looks(assets: &ModelAssets, build: &crate::enemies::Build) -> Vec<Handle<Mesh>> {
+    let pieces = build.legs.iter().flat_map(|leg| {
+        let last = leg.pieces.len() - 1;
+        leg.pieces.iter().enumerate().map(move |(k, long)| assets.stalker_legs[leg_size(*long)][(k == last) as usize].clone())
+    });
+    assets.stalker.iter().cloned().chain(pieces).collect()
+}
+
+/// A leg's pieces (each so long, from the hip out) bent to reach from
+/// `hip` to `foot`, or as near as it gets: in one plane, turning as much at
+/// every joint, bowed towards `pole` (its knees up and out). Where each
+/// joint is, the hip first and the toe last, and which way the plane
+/// faces (the axis the joints turn about).
+fn bend_leg(pieces: &[f32], hip: Vec3, foot: Vec3, pole: Vec3) -> (Vec<Vec3>, Vec3) {
+    let n = pieces.len();
+    let along = (foot - hip).try_normalize().unwrap_or(Vec3::NEG_Y);
+    let bow = (pole - along * pole.dot(along)).try_normalize().unwrap_or_else(|| along.any_orthonormal_vector());
+    // (Each piece turned `turn` from the one before: where that leaves the
+    // toe, from the hip.)
+    let end = |turn: f32| pieces.iter().enumerate().fold(Vec2::ZERO, |at, (k, l)| at + Vec2::from_angle(-(k as f32) * turn) * *l);
+    let most = (0.95 * TAU / n as f32).min(2.6);
+    let far = (foot - hip).length().clamp(end(most).length(), 0.995 * pieces.iter().sum::<f32>());
+    let (mut lo, mut hi) = (0.0, most);
+    for _ in 0..18 {
+        let mid = 0.5 * (lo + hi);
+        if end(mid).length() > far { lo = mid } else { hi = mid }
+    }
+    let turn = 0.5 * (lo + hi);
+    let first = -end(turn).to_angle();
+    let mut at = vec![hip];
+    for (k, l) in pieces.iter().enumerate() {
+        let way = Vec2::from_angle(first - k as f32 * turn);
+        at.push(at[k] + (along * way.x + bow * way.y) * *l);
+    }
+    (at, bow.cross(along))
+}
+
+/// Where each of a stalker's parts is from the one it hangs from, its
+/// pelvis as `pose` has it already and its feet at `feet` (each leg's, in
+/// its legs' frame: the model's root's): the legs' pieces turned to reach
+/// them ([`bend_leg`]).
+fn bend_legs(build: &crate::enemies::Build, feet: &[Vec3], pose: &mut [Transform]) {
+    let pelvis = pose[walker::PELVIS];
+    let mut k = stalker::LEGS;
+    for (leg, foot) in build.legs.iter().zip(feet) {
+        let way = leg_way(leg.angle);
+        let hip = pelvis.transform_point(way * stalker::HIP.0 - Vec3::Y * stalker::HIP.1);
+        let (at, axis) = bend_leg(&leg.pieces, hip, *foot, Vec3::Y + way * 0.45);
+        let mut above = pelvis.rotation;
+        for j in 0..leg.pieces.len() {
+            // (A piece hangs down its own -y.)
+            let down = (at[j + 1] - at[j]).normalize_or(Vec3::NEG_Y);
+            let turn = Quat::from_mat3(&Mat3::from_cols(axis, -down, axis.cross(-down)));
+            let Some(p) = pose.get_mut(k + j) else { return };
+            p.rotation = above.inverse() * turn;
+            if j == 0 {
+                p.translation = pelvis.rotation.inverse() * (hip - pelvis.translation);
+            }
+            above = turn;
+        }
+        k += leg.pieces.len();
+    }
+}
+
+/// Where a stalker's foot stands at rest, in its legs' frame: so far out
+/// the way its leg goes, on what it's on.
+fn foot_rest(leg: &crate::enemies::Leg) -> Vec3 {
+    leg_way(leg.angle) * leg.stance() - Vec3::Y * FLOOR
+}
+
 /// The parts of the kinds with a model all in one piece of code: none for
 /// walkers, flies, ghosts and centipedes, which have their own.
 fn kind_meshes(species: Species, skin: Color) -> Vec<Mesh> {
@@ -1284,7 +1464,18 @@ fn joints_of(species: Species) -> &'static Joints {
         Species::Turtle => &TURTLE_JOINTS,
         Species::Sheep => &SHEEP_JOINTS,
         Species::Pigeon => &PIGEON_JOINTS,
+        // (And its legs, as it's built: [`stalker_joints`].)
+        Species::Stalker => &STALKER_JOINTS,
         Species::Centipede => &[],
+    }
+}
+
+/// Where each of a creature's parts hangs: its kind's ([`joints_of`]), a
+/// stalker's with the legs it's built with.
+fn joints_for(b: &Brain) -> Vec<(Option<usize>, Vec3)> {
+    match b.species {
+        Species::Stalker => stalker_joints(&b.build),
+        species => joints_of(species).to_vec(),
     }
 }
 
@@ -2058,6 +2249,9 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
         builds.map(|build| (0..COLORS.len()).map(|c| build(side_color(c)).into_iter().map(&mut add).collect()).collect::<Vec<_>>());
     let player: Vec<Handle<Mesh>> = walker_meshes(grey()).into_iter().map(&mut add).collect();
     let ghost = ghost_meshes().into_iter().map(&mut add).collect();
+    let (stalker, stalker_legs) = stalker_meshes();
+    let stalker: Vec<Handle<Mesh>> = stalker.into_iter().map(&mut add).collect();
+    let stalker_legs = stalker_legs.into_iter().map(|pair| pair.map(&mut add)).collect();
     let kinds: Vec<Vec<Vec<Handle<Mesh>>>> = Species::ALL
         .iter()
         .map(|s| {
@@ -2072,7 +2266,7 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
     let of = |species: Species, part: usize| kinds[species as usize].iter().map(move |parts: &Vec<Handle<Mesh>>| parts[part].clone());
     let pairs: Vec<Handle<Mesh>> = (walker.iter().map(|parts: &Vec<Handle<Mesh>>| parts[walker::EYES].clone()))
         .chain(centipede.iter().map(|parts: &Vec<Handle<Mesh>>| parts[centipede::EYES].clone()))
-        .chain([player[walker::EYES].clone()])
+        .chain([player[walker::EYES].clone(), stalker[walker::EYES].clone()])
         .chain(of(Species::Brute, brute::EYES))
         .chain(of(Species::Spitter, spitter::EYES))
         .chain(of(Species::Hopper, hopper::EYES))
@@ -2103,6 +2297,11 @@ pub(crate) fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut
         walker,
         fly,
         centipede,
+        stalker,
+        stalker_legs,
+        stalker_skin: (0..COLORS.len())
+            .map(|c| materials.add(StandardMaterial { base_color: side_color(c), perceptual_roughness: 0.85, reflectance: 0.15, ..default() }))
+            .collect(),
         ghost,
         ghost_skin: materials.add(StandardMaterial { perceptual_roughness: 0.7, reflectance: 0.2, ..default() }),
         kinds,
@@ -2170,6 +2369,22 @@ pub struct Rig {
     posed: bool,
     /// Flinching from hits.
     flinch: Flinching,
+    /// Where each part hangs, and from which ([`joints_for`]).
+    joints: Vec<(Option<usize>, Vec3)>,
+    /// A stalker's feet, one a leg, and how far its body's turned on its
+    /// legs (rad, eased).
+    feet: Vec<Foot>,
+    twist: f32,
+}
+
+/// One of a stalker's feet: where it is in the world; taking a step, where
+/// from and where to, and how far through it is (1: it's down).
+#[derive(Clone, Copy, Debug)]
+struct Foot {
+    at: Vec3,
+    from: Vec3,
+    to: Vec3,
+    step: f32,
 }
 
 #[cfg(test)]
@@ -2248,6 +2463,7 @@ fn glows(species: Species, k: usize) -> bool {
             | (Species::Bomber, bomber::SPARK)
             | (Species::Spitter, spitter::EYES)
             | (Species::Hopper, hopper::EYES)
+            | (Species::Stalker, walker::EYES)
     )
 }
 
@@ -2262,6 +2478,7 @@ fn skin_of(assets: &ModelAssets, species: Species, colour: usize) -> Handle<Stan
     match species {
         Species::Ghost => assets.ghost_skin.clone(),
         Species::Statue => assets.wild.clone(),
+        Species::Stalker => assets.stalker_skin[colour].clone(),
         species if !species.fights() => assets.wild.clone(),
         _ => assets.body[colour].clone(),
     }
@@ -2286,18 +2503,31 @@ pub(crate) fn still_model(commands: &mut Commands, assets: &ModelAssets, species
             }
         }
         species => {
-            let meshes: &[Handle<Mesh>] = match species {
-                Species::Walker => &assets.walker[colour],
-                Species::Ghost => &assets.ghost,
-                Species::Fly => &assets.fly[colour],
-                _ => &assets.kinds[species as usize][colour],
+            // (A stalker as one's typically built, standing on its legs.)
+            let build = crate::enemies::Build::typical();
+            let (joints, stood) = match species {
+                Species::Stalker => {
+                    let joints = stalker_joints(&build);
+                    let mut pose: Vec<Transform> = joints.iter().map(|(_, at)| Transform::from_translation(*at)).collect();
+                    let feet: Vec<Vec3> = build.legs.iter().map(foot_rest).collect();
+                    bend_legs(&build, &feet, &mut pose);
+                    (joints, pose)
+                }
+                _ => (joints_of(species).to_vec(), joints_of(species).iter().map(|(_, at)| Transform::from_translation(*at)).collect()),
+            };
+            let meshes: Vec<Handle<Mesh>> = match species {
+                Species::Walker => assets.walker[colour].clone(),
+                Species::Ghost => assets.ghost.clone(),
+                Species::Fly => assets.fly[colour].clone(),
+                Species::Stalker => stalker_looks(assets, &build),
+                _ => assets.kinds[species as usize][colour].clone(),
             };
             let mut parts: Vec<Entity> = Vec::new();
-            for (k, (parent, at)) in joints_of(species).iter().enumerate() {
+            for (k, ((parent, _), at)) in joints.iter().zip(stood).enumerate() {
                 let material = if glows(species, k) { assets.glow.clone() } else { skin_of(assets, species, colour) };
                 let parent = parent.map_or(root, |p| parts[p]);
                 let look = (Mesh3d(meshes[k].clone()), MeshMaterial3d(material));
-                parts.push(commands.spawn((look, Transform::from_translation(*at), ChildOf(parent))).id());
+                parts.push(commands.spawn((look, at, ChildOf(parent))).id());
             }
             spawned = parts;
         }
@@ -2379,13 +2609,14 @@ pub(crate) fn rig_new_creatures(
                 segments = (0..b.segments.len()).map(&mut segment).collect();
             }
             species => {
-                let meshes: &[Handle<Mesh>] = match species {
-                    Species::Walker => &assets.walker[side],
-                    Species::Ghost => &assets.ghost,
-                    Species::Fly => &assets.fly[side],
-                    _ => &assets.kinds[species as usize][if species.tinted() { side } else { 0 }],
+                let meshes: Vec<Handle<Mesh>> = match species {
+                    Species::Walker => assets.walker[side].clone(),
+                    Species::Ghost => assets.ghost.clone(),
+                    Species::Fly => assets.fly[side].clone(),
+                    Species::Stalker => stalker_looks(&assets, &b.build),
+                    _ => assets.kinds[species as usize][if species.tinted() { side } else { 0 }].clone(),
                 };
-                for (k, (parent, at)) in joints_of(species).iter().enumerate() {
+                for (k, (parent, at)) in joints_for(b).iter().enumerate() {
                     let material = if glows(species, k) { assets.glow.clone() } else { skin(&assets, b) };
                     let parent = parent.map_or(root, |p| parts[p]);
                     let look = (Mesh3d(meshes[k].clone()), MeshMaterial3d(material));
@@ -2395,7 +2626,9 @@ pub(crate) fn rig_new_creatures(
         }
         let held = (b.weapon == Weapon::Javelin || arm(b.weapon).is_some()).then(|| {
             let (beside, _) = weapon_model(&mut commands, &assets, b.weapon, entity);
-            let walker = b.species == Species::Walker;
+            // (Those with hands: a walker, and a stalker, which has a
+            // walker's.)
+            let walker = matches!(b.species, Species::Walker | Species::Stalker);
             if walker {
                 commands.entity(beside).insert((SpriteWeapon, sprite));
             }
@@ -2424,7 +2657,8 @@ pub(crate) fn rig_new_creatures(
         let time = rand().abs() * 10.0;
         let (phase, hunt, gaze) = (0.0, 0.0, Quat::IDENTITY);
         let flinch = Flinching::default();
-        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, torn: false, gaze, held, segments, idle: 0.0, posed: false, flinch };
+        let (joints, feet) = (joints_for(b), Vec::new());
+        let rig = Rig { root, parts, phase, hunt, ease: 0.0, time, flashing: false, scatter, torn: false, gaze, held, segments, idle: 0.0, posed: false, flinch, joints, feet, twist: 0.0 };
         commands.entity(entity).insert(rig);
     }
 }
@@ -2628,6 +2862,14 @@ fn hold_weapons(
                     let forearm = walker_forearm(Vec3::ZERO, b.body.yaw, target, held.raise);
                     forearm.mul_transform(hand_grip(b.weapon, held.raise, shown))
                 }
+                // (Turned as it stands on what it's on, in its body's frame,
+                // which its entity's in.)
+                Species::Stalker => {
+                    let (f, turn) = (b.body.frame, b.turned());
+                    let at = b.aim.map_or(turn * Vec3::new(0.0, -0.2, -10.0), |at| at - b.body.pos);
+                    let forearm = walker_forearm_turned(Vec3::ZERO, f.0.inverse() * turn, f.local(at), held.raise);
+                    forearm.mul_transform(hand_grip(b.weapon, held.raise, shown))
+                }
                 // (A sword or a hammer floating beside it goes through the
                 // swing as a hand would take it.)
                 species if b.swings() => {
@@ -2690,6 +2932,7 @@ pub(crate) fn animate_creatures(
     bodies: Query<(&Transform, &GlobalTransform), (With<Creature>, Without<RigRoot>, Without<Part>)>,
     mut gibs: ResMut<Gibs>,
     (mut props, mut ragdolls, settings, eyes): (ResMut<crate::props::Props>, ResMut<crate::ragdoll::Ragdolls>, Res<PlayerSettings>, Option<Res<crate::warp_view::Eyes>>),
+    mut world: ResMut<CollisionWorld>,
 ) {
     let Some(assets) = assets else { return };
     // Where a part's drawn, posed as it is.
@@ -2950,10 +3193,12 @@ pub(crate) fn animate_creatures(
         if flash != rig.flashing {
             flash_model(rig, b, &assets, &mut parts, flash);
         }
-        let mut pose: Vec<Transform> = joints_of(b.species).iter().map(|(_, at)| Transform::from_translation(*at)).collect();
+        let joints = std::mem::take(&mut rig.joints);
+        let mut pose: Vec<Transform> = joints.iter().map(|(_, at)| Transform::from_translation(*at)).collect();
         let mut root = Transform::default();
         match b.species {
             Species::Walker => walker_pose(rig, &c, dt, &mut root, &mut pose),
+            Species::Stalker => stalker_pose(rig, &c, dt, &mut world, &mut root, &mut pose),
             Species::Ghost => ghost_pose(rig, b, hurt, &mut root, &mut pose),
             Species::Fly => fly_pose(rig, b, dt, hurt, &mut root, &mut pose),
             Species::Brute => brute_pose(rig, &c, dt, &mut root, &mut pose),
@@ -2981,11 +3226,12 @@ pub(crate) fn animate_creatures(
                     true => hits,
                     false => hits.iter().map(|h| Flinch { at: b.body.pos + f.local(h.at - b.body.pos), dir: f.local(h.dir), share: h.share }).collect(),
                 };
-                take_hits(&mut rig.flinch, b.species, &hits, (b.body.pos, &root), (joints_of(b.species), &pose, &middles), pivot);
+                take_hits(&mut rig.flinch, b.species, &hits, (b.body.pos, &root), (&joints, &pose, &middles), pivot);
             }
             rig.flinch.step(dt);
-            flinched(&rig.flinch, joints_of(b.species), pivot, &mut root, &mut pose);
+            flinched(&rig.flinch, &joints, pivot, &mut root, &mut pose);
         }
+        rig.joints = joints;
         if !b.alive() {
             // Killed: torn apart from where it's posed, the model gone.
             // (Not torn apart by what killed it: limp, as a corpse, if
@@ -3069,10 +3315,11 @@ fn glowing(rig: &Rig, species: Species, part: Entity) -> bool {
 pub(crate) fn hang_of(species: Species, k: usize) -> crate::ragdoll::Hang {
     use crate::ragdoll::{Hang, SWING};
     match species {
-        Species::Walker if walker::FOREARMS.contains(&k) => Hang::Hinge { axis: Vec3::X, limits: (-0.2, 2.6), rest: true },
+        // (A stalker's arms and head are a walker's, in the same places.)
+        Species::Walker | Species::Stalker if walker::FOREARMS.contains(&k) => Hang::Hinge { axis: Vec3::X, limits: (-0.2, 2.6), rest: true },
         Species::Walker if walker::SHINS.contains(&k) => Hang::Hinge { axis: Vec3::X, limits: (-2.6, 0.2), rest: true },
-        Species::Walker if walker::ARMS.contains(&k) => Hang::Ball(1.4),
-        Species::Walker if k == walker::HEAD => Hang::Ball(0.6),
+        Species::Walker | Species::Stalker if walker::ARMS.contains(&k) => Hang::Ball(1.4),
+        Species::Walker | Species::Stalker if k == walker::HEAD => Hang::Ball(0.6),
         // (A hopper's knees fold sideways sitting and back flying: about
         // the way they're folded now.)
         Species::Hopper if hopper::SHINS.contains(&k) => Hang::Hinge { axis: Vec3::Z, limits: (-1.2, 1.2), rest: false },
@@ -3120,7 +3367,7 @@ fn limbs_of(
         }
         return (!limbs.is_empty()).then_some(limbs);
     }
-    let joints = joints_of(b.species);
+    let joints = &rig.joints;
     rig.parts
         .iter()
         .enumerate()
@@ -3241,6 +3488,130 @@ fn walker_pose(rig: &mut Rig, c: &Creature, dt: f32, root: &mut Transform, pose:
         Weapon::Bow => draw_bow(local, aim, b.drawn().max(crate::bow::released(1.0, b.since_attack)), raise),
         _ => aim_arm(local, aim, raise),
     }
+}
+
+/// A stalker: standing out of whatever it's on, its legs' feet planted in
+/// the world and stepped on one after another as its body leaves them
+/// behind (each put down on what's really there: up a wall it's coming to,
+/// over an edge), drawn up under it off the ground; its body turned on its
+/// legs to face what it's after, its arms a walker's (reaching out, winding
+/// up a blow, the weapon raised at what it aims at).
+fn stalker_pose(rig: &mut Rig, c: &Creature, dt: f32, world: &mut CollisionWorld, root: &mut Transform, pose: &mut [Transform]) {
+    use walker::*;
+    let b = &c.brain;
+    let (f, stance) = (b.body.frame, b.stance());
+    // (The model's in its body's frame, which its entity's in.)
+    root.rotation = f.0.inverse() * stance;
+    let off_ground = b.falling || b.borne();
+    let speed = if off_ground { 0.0 } else { b.body.vel.length() };
+    let t = rig.time;
+    // Its feet.
+    if rig.feet.len() != b.build.legs.len() {
+        rig.feet = vec![Foot { at: Vec3::INFINITY, from: Vec3::ZERO, to: Vec3::ZERO, step: 1.0 }; b.build.legs.len()];
+    }
+    let n = rig.feet.len();
+    let pace = (speed / 3.0).clamp(0.0, 2.0);
+    for k in 0..n {
+        let leg = &b.build.legs[k];
+        let rest = b.body.pos + stance * foot_rest(leg);
+        if off_ground {
+            // Drawn up under it, wriggling a little.
+            let in_air = b.body.pos + stance * (leg_way(leg.angle) * (0.75 * leg.stance()) - Vec3::Y * (0.45 * FLOOR) + Vec3::Y * 0.08 * (7.0 * t + k as f32 * 2.1).sin());
+            let foot = &mut rig.feet[k];
+            foot.at = if foot.at.is_finite() && foot.at.distance(in_air) < stalker::LOST { foot.at.lerp(in_air, 1.0 - (-stalker::DANGLE * dt).exp()) } else { in_air };
+            foot.step = 1.0;
+            continue;
+        }
+        // Where it'd be put down now: on whatever's between its body and
+        // there (a wall it's come to), else on what's under there, else
+        // (nothing: over an edge) there.
+        let put = |world: &mut CollisionWorld, at: Vec3| {
+            let (up, body) = (b.up, b.body.pos);
+            let reach = at + (at - body).normalize_or_zero() * 0.25;
+            if let Some(hit) = world.ray(body, reach) {
+                return body.lerp(reach, hit.t);
+            }
+            let (above, below) = (at + up * 0.5, at - up * 0.7);
+            world.ray(above, below).map_or(at, |hit| above.lerp(below, hit.t))
+        };
+        let foot = rig.feet[k];
+        if !foot.at.is_finite() || foot.at.distance(rest) > stalker::LOST {
+            let at = put(world, rest);
+            rig.feet[k] = Foot { at, from: at, to: at, step: 1.0 };
+            continue;
+        }
+        if foot.step >= 1.0 {
+            // Left behind, with those next to it down: a step.
+            let beside = [(k + 1) % n, (k + n - 1) % n].into_iter().all(|j| rig.feet[j].step >= 1.0);
+            let behind = foot.at.distance(rest) > stalker::STEP.0 * leg.stance() * (1.0 - 0.25 * (pace - 1.0).max(0.0));
+            if behind && (beside || foot.at.distance(rest) > 2.0 * stalker::STEP.0 * leg.stance()) {
+                let to = put(world, rest + b.body.vel * stalker::STEP.3 * if speed > 0.3 { 1.0 } else { 0.0 });
+                rig.feet[k] = Foot { at: foot.at, from: foot.at, to, step: 0.0 };
+            }
+            continue;
+        }
+        let step = (foot.step + dt / (stalker::STEP.1 / (1.0 + 0.5 * pace))).min(1.0);
+        let lift = b.up * (stalker::STEP.2 * (PI * step).sin());
+        rig.feet[k] = Foot { at: foot.from.lerp(foot.to, ease_in_out(step)) + lift, step, ..foot };
+    }
+    // Its body: bobbing on its legs, sinking a little as it winds up.
+    let swing = (c.swing / 0.35).clamp(0.0, 1.0);
+    let wind = ease_in_out(b.winding());
+    let (wind, swing) = if b.swings() { (0.0, 0.0) } else { (wind, swing) };
+    let hunt = rig.hunt;
+    pose[PELVIS].translation.y += 0.02 * (1.7 * t).sin() + 0.015 * pace * (11.0 * t).sin() - 0.06 * wind;
+    pose[PELVIS].rotation = turn(0.03 * (1.3 * t).sin() + 0.05 * pace, 0.0, 0.02 * pace * (5.5 * t).sin());
+    let feet: Vec<Vec3> = rig.feet.iter().map(|foot| stance.inverse() * (foot.at - b.body.pos)).collect();
+    bend_legs(&b.build, &feet, pose);
+    // Turned on its legs to what it's after (the shorter way round).
+    let want = b.aim.or(b.focus).map_or(0.0, |at| b.twist(at));
+    let off = (want - rig.twist + PI).rem_euclid(TAU) - PI;
+    rig.twist = (rig.twist + off * (1.0 - (-stalker::TURN * dt).exp()) + PI).rem_euclid(TAU) - PI;
+    let twist = Quat::from_rotation_y(rig.twist);
+    // From the hips up, a walker: posed as one facing that way, then turned.
+    let mut local: [Transform; COUNT] = std::array::from_fn(|k| Transform::from_translation(WALKER_JOINTS[k].1));
+    let lean = 0.35 * wind - 0.3 * swing;
+    local[TORSO].rotation = turn(-0.1 - 0.2 * hunt + lean, 0.0, 0.0) * turn(0.02 * (1.6 * t).sin(), 0.0, 0.0);
+    local[HEAD].rotation = turn(0.16 * hunt + 0.05 * (1.1 * t).sin(), 0.0, 0.07 * (0.8 * t).sin());
+    for side in 0..2 {
+        let sign = if side == 0 { 1.0 } else { -1.0 };
+        let idle = 0.15 * (2.3 * t + side as f32 * 1.7).sin();
+        let reach = 1.25 + 0.12 * (5.0 * t + side as f32).sin();
+        let pitch = (0.15 + idle) * (1.0 - hunt) + reach * hunt;
+        let pitch = pitch + (2.8 - pitch) * wind;
+        let pitch = pitch + (0.9 - pitch) * swing;
+        let spread = 0.32 * (1.0 - hunt) + 0.1;
+        local[ARMS[side]].rotation = turn(0.0, 0.0, -sign * spread) * turn(pitch, 0.0, 0.0);
+        local[FOREARMS[side]].rotation = turn(0.35 + 0.3 * hunt + 0.5 * wind - 0.3 * swing, 0.0, 0.0);
+    }
+    // (Where it aims, in the frame its body faces in.)
+    let facing = stance * twist;
+    if b.swings() {
+        let (held, tip) = (sword::held(&b.arm.swing), Quat::from_rotation_x(b.arm.pitch));
+        let grip = swing_arm(&mut local, b.weapon, tip * held.blade, tip * held.hand, 1.0);
+        if let Some(h) = &mut rig.held {
+            h.swung = Some(grip);
+        }
+    } else if let Some(raise) = rig.held.as_ref().map(|h| h.raise).filter(|r| *r > 0.01) {
+        let shoulder = b.body.pos + facing * globals(&local)[ARMS[1]].translation;
+        let aim = facing.inverse() * (b.aim.unwrap_or(b.body.pos + facing * Vec3::NEG_Z * 10.0) - shoulder).normalize_or(Vec3::NEG_Z);
+        let since = b.since_attack;
+        let kicked = match b.weapon {
+            Weapon::Javelin if since < 0.4 => 0.5 - 0.9 * smoothstep(0.0, 0.3, since),
+            Weapon::Javelin => 0.5,
+            Weapon::Bow => 0.0,
+            _ => 0.35 * kick(since),
+        };
+        let aim = Quat::from_axis_angle(aim.cross(Vec3::Y).normalize_or(Vec3::X), kicked) * aim;
+        match b.weapon {
+            Weapon::Bow => draw_bow(&mut local, aim, b.drawn().max(crate::bow::released(1.0, b.since_attack)), raise),
+            _ => aim_arm(&mut local, aim, raise),
+        }
+    }
+    for k in TORSO..stalker::ABDOMEN {
+        pose[k].rotation = local[k].rotation;
+    }
+    pose[TORSO].rotation = pose[PELVIS].rotation.inverse() * twist * pose[TORSO].rotation;
 }
 
 /// Bobbing, rings spinning and pulsing, the eye on what it's after,
@@ -3737,6 +4108,8 @@ fn gives(species: Species) -> (&'static [f32], f32) {
         Species::Turtle => (&[0.3, 1.0, 0.6, 0.6, 0.6, 0.6], 0.25),
         Species::Sheep => (&[0.35, 1.0, 0.5, 0.5, 0.5, 0.5], 0.35),
         Species::Pigeon => (&[0.6, 1.0, 0.9, 0.9, 0.4, 0.4], 0.8),
+        // (Its legs don't: they stand where they stand.)
+        Species::Stalker => (&[0.0, 1.0, 1.2, 0.0, 1.0, 1.0, 0.7, 0.7, 0.3], 0.1),
         Species::Centipede => (&[], 0.0),
     }
 }
@@ -6545,6 +6918,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stalkers_legs_reach_their_feet_whatever_theyre_made_of() {
+        use crate::enemies::Build;
+        let mut rng = crate::maze::Rng::new(11);
+        for _ in 0..60 {
+            let build = Build::random(&mut rng);
+            // As many parts as there are joints, each leg's pieces in a row.
+            let joints = stalker_joints(&build);
+            assert_eq!(joints.len(), stalker::LEGS + build.legs.iter().map(|l| l.pieces.len()).sum::<usize>());
+            for (k, (parent, _)) in joints.iter().enumerate().skip(1) {
+                assert!(parent.is_some_and(|p| p < k), "part {k} hangs from {parent:?}");
+            }
+            for leg in &build.legs {
+                let hip = Vec3::new(0.0, 0.2, 0.0) + leg_way(leg.angle) * stalker::HIP.0;
+                let rest = foot_rest(leg);
+                // At rest, stepped out, pulled in under it, and up a wall beside it.
+                for foot in [rest, rest + leg_way(leg.angle) * 0.25, rest * 0.4 - Vec3::Y * 0.3, rest + Vec3::Y * 0.9] {
+                    let pole = Vec3::Y + leg_way(leg.angle) * 0.5;
+                    let (at, axis) = bend_leg(&leg.pieces, hip, foot, pole);
+                    assert_eq!(at.len(), leg.pieces.len() + 1);
+                    assert!(at[0].distance(hip) < 1e-4 && axis.is_normalized());
+                    for (pair, long) in at.windows(2).zip(&leg.pieces) {
+                        assert!((pair[0].distance(pair[1]) - long).abs() < 1e-3, "a piece {long} long from {} to {}", pair[0], pair[1]);
+                    }
+                    let within = hip.distance(foot) < leg.long() - 0.01;
+                    let off = at[at.len() - 1].distance(foot);
+                    assert!(!within || off < 0.02, "{off} m short of {foot} with {:?}", leg.pieces);
+                    // Bowed the way asked: no joint on the other side of the line from hip to foot.
+                    let along = (foot - hip).normalize();
+                    let bow = (pole - along * pole.dot(along)).normalize();
+                    assert!(at.iter().all(|p| (*p - hip).dot(bow) > -1e-3), "bent away from {bow}: {at:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn posing_creatures_runs() {
         // (Its queries mustn't clash, which only shows when it's run.)
         use bevy::ecs::system::RunSystemOnce;
@@ -6555,6 +6964,7 @@ mod tests {
         w.insert_resource(crate::props::Props::default());
         w.insert_resource(crate::ragdoll::Ragdolls::default());
         w.insert_resource(PlayerSettings::default());
+        w.insert_resource(CollisionWorld::default());
         w.run_system_once(animate_creatures).expect("animate_creatures runs");
     }
 
@@ -6604,6 +7014,9 @@ mod tests {
             idle: 0.0,
             posed,
             flinch: Flinching::default(),
+            joints: Vec::new(),
+            feet: Vec::new(),
+            twist: 0.0,
         };
         let b = brain(Species::Walker, 0.0, -10.0);
         for (seen, far, thought, posed) in [(true, false, false, true), (true, true, false, false), (true, true, true, true), (false, false, true, false), (false, true, true, false)] {
