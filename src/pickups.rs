@@ -306,7 +306,11 @@ pub fn drop_weapon(
 
 /// Boxes scattered through a newly generated world, anywhere but the start
 /// (and out of doors).
-fn scatter(mut commands: Commands, current: Res<CurrentWorld>, settings: Res<PlayerSettings>, assets: Res<PickupAssets>) {
+fn scatter(mut commands: Commands, current: Res<CurrentWorld>, settings: Res<PlayerSettings>, assets: Res<PickupAssets>, rules: Option<Res<crate::modes::Match>>) {
+    // (Not in a minigame: it's played with what it gives.)
+    if rules.is_some_and(|m| m.mode.minigame()) {
+        return;
+    }
     let mut rng = Rng::new(current.settings.seed ^ 0xB0C5_0A44);
     let start = current.start();
     let cells: Vec<u32> = current.outdoor_cells().into_iter().filter(|c| *c != start).collect();

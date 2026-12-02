@@ -42,7 +42,8 @@
 //! a leg strikes at whoever it's against that comes within its reach
 //! ([`JAB`], [`Outcome::jab`]: an attack besides its own). It may be built
 //! as a spider instead ([`Plan`]: its body low and level, its head in
-//! front), and its legs made longer or shorter ([`Build::spanned`]): the
+//! front; or halfway, a walker's torso and head stood on a spider's body),
+//! and its legs made longer or shorter ([`Build::spanned`]): the
 //! spawn menu's body and leg span, the settings' for a new world's; short
 //! legs let its body down ([`Build::drop`]).
 //!
@@ -553,6 +554,8 @@ const THROW_GRAVITY: f32 = 12.0;
 const THROW_RANGE: f32 = 26.0;
 /// After a throw, how long until the next javelin is in hand (s).
 const THROW_RELOAD: f32 = 1.0;
+/// One posted where it stands ([`Brain::posted`]) sees at least this far (m).
+pub const POSTED: f32 = 150.0;
 /// Creatures' energy balls: damage, seconds between throws, how fast they
 /// fly (m/s) and how far they're thrown from (m); a new one every so often
 /// (s), up to [`BALLS`].
@@ -1394,23 +1397,26 @@ pub const LEG_SPAN: (f32, f32) = (0.6, 2.0);
 /// until the next (s), and the harm it does.
 pub const JAB: (f32, f32, f32, f32) = (0.24, 0.55, 1.3, 7.0);
 
-/// A stalker's body plan: a walker's body upright on its legs, or a
+/// A stalker's body plan: a walker's body upright on its legs; a
 /// spider's, low and level between them, its head in front and its arms
-/// short ones either side of it.
+/// either side of it; or halfway between the two, a spider's body with a
+/// walker's torso and head standing up out of its front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Plan {
     #[default]
     Upright,
     Arachnid,
+    Halfway,
 }
 
 impl Plan {
-    pub const ALL: [Plan; 2] = [Plan::Upright, Plan::Arachnid];
+    pub const ALL: [Plan; 3] = [Plan::Upright, Plan::Arachnid, Plan::Halfway];
 
     pub fn name(self) -> &'static str {
         match self {
             Plan::Upright => "Upright",
             Plan::Arachnid => "Arachnid",
+            Plan::Halfway => "Halfway",
         }
     }
 
@@ -1420,6 +1426,7 @@ impl Plan {
         match self {
             Plan::Upright => (Vec3::new(0.0, 0.53, 0.0), 0.3),
             Plan::Arachnid => (Vec3::new(0.0, -0.11, -0.36), 0.2),
+            Plan::Halfway => (Vec3::new(0.0, 0.53, 0.0) + Plan::WAIST, 0.3),
         }
     }
 
@@ -1428,7 +1435,18 @@ impl Plan {
         match self {
             Plan::Upright => player::EYE,
             Plan::Arachnid => 0.0,
+            Plan::Halfway => player::EYE + Plan::WAIST.y,
         }
+    }
+
+    /// Where the torso of one built halfway stands on its body, from where
+    /// an upright one's is (in the frame it faces in): up on its front.
+    pub const WAIST: Vec3 = Vec3::new(0.0, 0.08, -0.24);
+
+    /// Its body low and level between its legs (a spider's, whatever
+    /// stands on it).
+    pub fn low(self) -> bool {
+        self != Plan::Upright
     }
 }
 
@@ -1523,7 +1541,7 @@ impl Build {
     /// between its legs, and legs too short to hold it up let it down
     /// until they reach.
     pub fn drop(&self) -> f32 {
-        let base = if self.plan == Plan::Arachnid { 0.25 } else { 0.0 };
+        let base = if self.plan.low() { 0.25 } else { 0.0 };
         // (How high its hips can be for every foot to stand where it
         // would, the leg not quite straight.)
         let held = self.legs.iter().map(|leg| ((0.9 * leg.long()).powi(2) - (leg.stance() - HIP.0).powi(2)).max(0.0).sqrt()).fold(f32::MAX, f32::min);
@@ -1793,6 +1811,10 @@ pub struct Brain {
     following: bool,
     /// Where it's been told to go, with no one to fight ([`Order`]).
     pub order: Option<Order>,
+    /// Posted where it stands ([`crate::minigames`]): it goes nowhere,
+    /// sees a long way ([`POSTED`]) and throws from there at whatever it
+    /// can reach.
+    pub posted: bool,
     cooldown: f32,
     /// Flashing from a hit (s left).
     pub hurt: f32,
@@ -2001,6 +2023,7 @@ impl Brain {
             went: None,
             following: false,
             order: None,
+            posted: false,
             cooldown: 0.0,
             hurt: 0.0,
             flinches: Vec::new(),
@@ -2103,6 +2126,13 @@ impl Brain {
             self.weapon = if matches!(weapon, Weapon::Empty | Weapon::Gravity) { self.species.weapon() } else { weapon };
         }
         self.reserve = if self.weapon == Weapon::Energy { Reserve::full(BALLS) } else { Reserve::default() };
+        self
+    }
+
+    /// Posted where it stands ([`Brain::posted`]), its first throw no
+    /// sooner than `wait` seconds from now.
+    pub fn with_post(mut self, wait: f32) -> Brain {
+        (self.posted, self.cooldown) = (true, wait);
         self
     }
 
@@ -2256,6 +2286,8 @@ impl Brain {
     fn range(&self) -> f32 {
         match self.weapon {
             Weapon::Gun => GUN_RANGE,
+            // (Posted: as far as a throw carries, all but.)
+            Weapon::Javelin if self.posted => 0.95 * THROW_SPEED * THROW_SPEED / THROW_GRAVITY,
             Weapon::Javelin => THROW_RANGE,
             Weapon::Energy => BALL_RANGE,
             Weapon::Shotgun => SHOTGUN.3,
@@ -2551,6 +2583,8 @@ impl Brain {
         let up = self.stood();
         match (self.species, self.build.plan) {
             (Species::Stalker, Plan::Arachnid) => (self.middle() - up * 0.1, self.middle() + up * 0.1, 0.45),
+            // (From its body up its torso to its neck.)
+            (Species::Stalker, Plan::Halfway) => (self.middle(), self.middle() + self.turned() * (Vec3::new(0.0, 0.3, 0.0) + Plan::WAIST), 0.36),
             _ => self.species.shape_along(self.body.pos, up, self.body.mode == MoveMode::Fly),
         }
     }
@@ -3131,7 +3165,7 @@ impl Brain {
                 Species::Fly => None,
                 // Spitters hear as well as see.
                 Species::Spitter if d < cfg.hearing => None,
-                _ => self.sight_of(s.world, t.head, cfg.sight),
+                _ => self.sight_of(s.world, t.head, if self.posted { cfg.sight.max(POSTED) } else { cfg.sight }),
             };
             let noticed = match self.species {
                 Species::Fly => d < cfg.hearing,
@@ -3835,8 +3869,9 @@ impl Brain {
         let going_in = !self.shoots() && (self.cooldown <= 0.0 || self.blow.is_some() || self.since_attack < FOLLOW_THROUGH);
         let kiting = self.species == Species::Ghost && hunting && self.sees && to.length() < KITE.1 && !going_in;
         // (A walker after someone far off: to a vehicle near it first.)
-        let car = self.go_for_vehicle(s, cfg, quarry, dt);
+        let car = if self.posted { None } else { self.go_for_vehicle(s, cfg, quarry, dt) };
         let target = match quarry {
+            _ if self.posted => None,
             _ if car.is_some() => car,
             Some(_) if kiting || (shooting && to.length() < STAND_OFF) => None,
             Some(q) => self.chase(s, &q, self.in_the_open(), flat),
@@ -6301,6 +6336,10 @@ fn populate(
     let rng = &mut rng.0;
     let s = &*settings;
     // (Only the kinds switched on.)
+    // (A minigame has what it puts there itself, and no more.)
+    if teams.as_ref().is_some_and(|m| m.mode.minigame()) {
+        return;
+    }
     let teams = teams.is_some_and(|m| m.mode.teams());
     let on = |species: Species| if species.fights() { s.generate_enemies && !teams } else { s.generate_neutrals };
     for species in Species::ALL.into_iter().filter(|s| on(*s)) {
@@ -8841,6 +8880,46 @@ mod tests {
             brain.think(&mut senses, &cfg, &mut rng, DT);
         }
         assert!(brain.body.pos.distance(player.pos) > 5.5, "came up to {}", brain.body.pos.distance(player.pos));
+    }
+
+    #[test]
+    fn a_walker_posted_stays_where_it_is_and_throws_from_far_off() {
+        // 35 m from the player, further than walkers see or throw from: one
+        // posted there notices them without being told, waits as long as
+        // it's to, then throws from where it stands, and the javelin
+        // comes down on them; one not posted hasn't noticed them at all.
+        let (current, _) = maze_world(false, 2);
+        let mut world = floor();
+        let cfg = EnemySettings::default();
+        let mut player = Player::default();
+        player.pos = Vec3::new(2.0, HALF + RADIUS, 2.0);
+        for posted in [true, false] {
+            let mut rng = Rng::new(8);
+            let from = player.pos + Vec3::X * 35.0;
+            let mut brain = Brain::new(Species::Walker, from, 1.0, &mut rng).with_weapon(Weapon::Javelin);
+            if posted {
+                brain = brain.with_post(1.5);
+            }
+            brain.body.yaw = FRAC_PI_2;
+            let mut thrown = None;
+            for k in 0..(6.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                if let Some(Attack::Throw { throw, .. }) = brain.think(&mut senses, &cfg, &mut rng, DT).attack {
+                    thrown = Some((k as f32 * DT, throw));
+                    break;
+                }
+            }
+            let moved = Vec2::new(brain.body.pos.x - from.x, brain.body.pos.z - from.z).length();
+            match (posted, thrown) {
+                (true, Some((after, throw))) => {
+                    assert!(moved < 0.05 && after >= 1.5, "moved {moved} m, threw after {after} s");
+                    let miss = (0..800).map(|k| throw.pos(k as f32 * 0.005).distance(player.pos)).fold(f32::INFINITY, f32::min);
+                    assert!(miss < 2.0, "the javelin missed by {miss} m");
+                }
+                (false, None) => assert!(!brain.hunting()),
+                other => panic!("posted {posted}: {:?}", other.1.map(|t| t.0)),
+            }
+        }
     }
 
     /// The floor with a window across it: a pane 6 m wide and 3 m high

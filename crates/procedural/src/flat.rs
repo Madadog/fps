@@ -216,7 +216,7 @@ fn panel(b: &mut Builder, at: Vec3, size: f32, power: f32, space: u32) {
 }
 
 pub fn generate(s: &FlatSettings, _seed: u64) -> Result<World, String> {
-    let (width, length) = (s.width.clamp(20.0, 2000.0), s.length.clamp(20.0, 2000.0));
+    let (width, length) = (s.width.clamp(5.0, 2000.0), s.length.clamp(5.0, 2000.0));
     let height = s.height.clamp(2.5, 30.0);
     let (hi, lo) = (Vec2::new(width, length) * 0.5, Vec2::new(width, length) * -0.5);
     let mut b = Builder::default();
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn the_floor_is_as_big_as_asked_and_level_all_over() {
-        for (width, length) in [(20.0, 20.0), (120.0, 60.0), (37.0, 911.0), (2000.0, 2000.0)] {
+        for (width, length) in [(5.0, 5.0), (20.0, 20.0), (120.0, 60.0), (37.0, 911.0), (2000.0, 2000.0)] {
             for surface in [Surface::Chequered, Surface::Grass] {
                 let w = made(&FlatSettings { width, length, surface, ..FlatSettings::default() });
                 let (half, label) = (Vec2::new(width, length) * 0.5, format!("{width} by {length} of {surface:?}"));
@@ -423,7 +423,7 @@ mod tests {
                 assert!(ground(half.x - 0.01, 0.01 - half.y).is_some() && ground(half.x + 0.01, 0.0).is_none() && ground(0.0, -half.y - 0.01).is_none(), "{label}");
                 // From one end to the other, looking along it.
                 let (start, goal) = (w.nav.nodes[w.start as usize], w.nav.nodes[w.goal as usize]);
-                assert!(start.x == 0.0 && goal.x == 0.0 && start.z > 0.0 && goal.z < start.z - length * 0.6 && w.facing == Vec3::NEG_Z, "{label}: {start} to {goal}");
+                assert!(start.x == 0.0 && goal.x == 0.0 && start.z > 0.0 && goal.z < start.z - (length - 2.0 * INSET) * 0.6 && w.facing == Vec3::NEG_Z, "{label}: {start} to {goal}");
                 assert!(w.nav.nodes.len() <= (MOST_ALONG + 1) * (MOST_ALONG + 1) && w.lamps.is_empty() && w.lightmap.is_none(), "{label}");
             }
         }

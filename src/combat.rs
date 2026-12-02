@@ -488,6 +488,8 @@ pub struct Combat {
     pub health: f32,
     pub kills: u32,
     pub deaths: u32,
+    /// Rockets fired in this world.
+    pub rockets: u32,
     /// Red flash after being hit, fading.
     pub flash: f32,
     /// Time left showing that the player died.
@@ -523,6 +525,7 @@ impl Default for Combat {
             health: 100.0,
             kills: 0,
             deaths: 0,
+            rockets: 0,
             flash: 0.0,
             died: 0.0,
             grace: 0.0,

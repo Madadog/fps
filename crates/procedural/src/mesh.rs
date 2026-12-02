@@ -614,14 +614,63 @@ impl Builder {
 pub enum TreeKind {
     Round,
     Conifer,
+    /// A cactus: a ribbed column with a few arms turning up (all of it
+    /// solid).
+    Cactus,
+    /// A conifer under snow.
+    Snowy,
+    /// A round tree in a dry land: a wide, flat crown, its leaves olive.
+    Dry,
+    /// A dead tree: its trunk and a few bare boughs, charred.
+    Bare,
 }
 
-/// A low-poly tree standing at `base`; only the trunk is solid.
+/// A cactus `height` tall at `base`: its column, domed, and up to three
+/// arms out of it that turn up, each ending short of its top.
+fn cactus(b: &mut Builder, base: Vec3, height: f32, rng: &mut Rng) {
+    let green = vary(srgb(0.30, 0.47, 0.25), rng, 0.14);
+    let r = (height * 0.075).clamp(0.14, 0.34);
+    let turn = rand(rng, 0.0, 1.0);
+    let top = base.y + height - r;
+    // (Ribbed: every other corner of its outline further out.)
+    let foot: Vec<Vec2> = (0..12).map(|k| flat(base) + Vec2::from_angle(turn + TAU * k as f32 / 12.0) * if k % 2 == 0 { r } else { r * 0.84 }).collect();
+    b.prism(&foot, base.y - 0.3, top, Walls { mat: Mat::Plain, color: green, foot: 0.75, facade: None }, None, None, true);
+    ball(b, Mat::Plain, at(flat(base), top), Vec3::new(r * 0.95, r, r * 0.95), 8, scale(green, 1.08), true);
+    let arms = if height < 2.2 { 0 } else { rng.below(4) };
+    let first = rand(rng, 0.0, TAU);
+    for k in 0..arms {
+        let way = Vec2::from_angle(first + TAU * k as f32 / arms as f32 + rand(rng, -0.5, 0.5));
+        let (from, out, up) = (rand(rng, 0.32, 0.6) * height, r + rand(rng, 1.3, 2.0) * r, rand(rng, 0.18, 0.34) * height);
+        let thick = r * rand(rng, 0.55, 0.7);
+        let root = base + Vec3::Y * from;
+        let elbow = root + at(way, 0.0) * out + Vec3::Y * 0.25 * out;
+        let tip = elbow + Vec3::Y * up.min(height - from - 0.25 * out - 2.0 * thick);
+        tube(b, Mat::Plain, root, elbow, (thick, thick), 6, scale(green, 0.92), true);
+        ball(b, Mat::Plain, elbow, Vec3::splat(thick * 1.05), 6, scale(green, 0.92), true);
+        tube(b, Mat::Plain, elbow, tip, (thick, thick * 0.92), 6, green, true);
+        ball(b, Mat::Plain, tip, Vec3::splat(thick * 0.95), 6, scale(green, 1.08), true);
+    }
+}
+
+/// A low-poly tree standing at `base`; only the trunk is solid (all of a
+/// cactus).
 pub fn tree(b: &mut Builder, base: Vec3, height: f32, kind: TreeKind, rng: &mut Rng) {
     let mark = b.mark();
-    let bark = vary(srgb(0.40, 0.29, 0.19), rng, 0.15);
+    if kind == TreeKind::Cactus {
+        cactus(b, base, height, rng);
+        b.grown(mark, base, Vec3::Y, height);
+        return;
+    }
+    let bark = match kind {
+        TreeKind::Bare => vary(srgb(0.17, 0.15, 0.14), rng, 0.15),
+        _ => vary(srgb(0.40, 0.29, 0.19), rng, 0.15),
+    };
     let r = (height * 0.045).max(0.14);
-    let trunk_top = base.y + height * if kind == TreeKind::Round { 0.5 } else { 0.3 };
+    let trunk_top = base.y + height * match kind {
+        TreeKind::Round => 0.5,
+        TreeKind::Dry | TreeKind::Bare => 0.62,
+        _ => 0.3,
+    };
     let foot = ngon(flat(base), r, 6, rand(rng, 0.0, 1.0));
     b.prism(&foot, base.y - 0.3, trunk_top, Walls { mat: Mat::Plain, color: bark, foot: 0.7, facade: None }, None, None, true);
     match kind {
@@ -630,7 +679,7 @@ pub fn tree(b: &mut Builder, base: Vec3, height: f32, kind: TreeKind, rng: &mut 
             let c = base + Vec3::Y * height * 0.64;
             blob(b, c, height * 0.34, leaf, rng);
         }
-        TreeKind::Conifer => {
+        TreeKind::Conifer | TreeKind::Snowy => {
             let leaf = vary(srgb(0.17, 0.38, 0.20), rng, 0.15);
             let tiers = 3;
             for t in 0..tiers {
@@ -638,9 +687,38 @@ pub fn tree(b: &mut Builder, base: Vec3, height: f32, kind: TreeKind, rng: &mut 
                 let y0 = base.y + height * (0.22 + 0.24 * f);
                 let y1 = base.y + height * (0.62 + 0.19 * f + if t == tiers - 1 { 0.19 } else { 0.0 });
                 let rad = height * (0.27 - 0.07 * f);
-                cone(b, at(flat(base), y0), y1 - y0, rad, 8, scale(leaf, 0.9 + 0.1 * f), false);
+                let shade = scale(leaf, 0.9 + 0.1 * f);
+                // (Snow lying on it: whiter the higher the tier.)
+                let shade = if kind == TreeKind::Snowy { mix(shade, srgb(0.93, 0.95, 0.98), 0.62 + 0.3 * f) } else { shade };
+                cone(b, at(flat(base), y0), y1 - y0, rad, 8, shade, false);
             }
         }
+        TreeKind::Dry => {
+            // (A few blobs side by side for a wide crown.)
+            let leaf = vary(srgb(0.50, 0.52, 0.24), rng, 0.16);
+            let c = base + Vec3::Y * height * 0.78;
+            let first = rand(rng, 0.0, TAU);
+            for k in 0..3 {
+                let way = Vec2::from_angle(first + TAU * k as f32 / 3.0);
+                let centre = c + at(way, 0.0) * height * 0.2;
+                tube(b, Mat::Plain, at(flat(base), trunk_top - 0.1), centre, (r * 0.7, r * 0.4), 5, bark, false);
+                blob(b, centre, height * 0.22, leaf, rng);
+            }
+        }
+        TreeKind::Bare => {
+            let boughs = 3 + rng.below(3);
+            let first = rand(rng, 0.0, TAU);
+            for k in 0..boughs {
+                let way = Vec2::from_angle(first + TAU * k as f32 / boughs as f32 + rand(rng, -0.4, 0.4));
+                let from = at(flat(base), base.y + height * rand(rng, 0.38, 0.6));
+                let knee = from + (at(way, 0.0) * rand(rng, 0.12, 0.2) + Vec3::Y * rand(rng, 0.1, 0.18)) * height;
+                let tip = knee + (at(way, 0.0) * rand(rng, 0.02, 0.1) + Vec3::Y * rand(rng, 0.1, 0.2)) * height;
+                tube(b, Mat::Plain, from, knee, (r * 0.6, r * 0.4), 5, bark, false);
+                tube(b, Mat::Plain, knee, tip, (r * 0.4, r * 0.12), 5, scale(bark, 0.9), false);
+            }
+            tube(b, Mat::Plain, at(flat(base), trunk_top - 0.05), at(flat(base), base.y + height), (r * 0.8, r * 0.15), 6, bark, false);
+        }
+        TreeKind::Cactus => {}
     }
     b.grown(mark, base, Vec3::Y, height);
 }

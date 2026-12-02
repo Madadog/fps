@@ -1,7 +1,8 @@
 //! What a world is played as ([`Mode`], picked on the menu's Game mode page
 //! for the next world made): reaching its goal, as ever, or one of three
 //! fights between teams, in which there's no goal: where it would be is the
-//! other team's base.
+//! other team's base. (Or one of the minigames, each in a world of its own:
+//! [`crate::minigames`].)
 //!
 //! The teams are blue (the allies: the player's, its base at the start) and
 //! red (the enemies, at what would be the goal; the other way about, if the
@@ -111,10 +112,19 @@ pub enum Mode {
     Skirmish,
     Flags,
     Hill,
+    /// The minigames ([`crate::minigames`]): each in a world of its own.
+    Chopsticks,
+    Golf,
+    Crates,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill];
+    #[cfg(test)]
+    pub const ALL: [Mode; 7] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill, Mode::Chopsticks, Mode::Golf, Mode::Crates];
+    /// The game modes, played in whatever world the World page makes; and
+    /// the minigames.
+    pub const GAMES: [Mode; 4] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill];
+    pub const MINIGAMES: [Mode; 3] = [Mode::Chopsticks, Mode::Golf, Mode::Crates];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -122,6 +132,9 @@ impl Mode {
             Mode::Skirmish => "Skirmish",
             Mode::Flags => "Capture the flag",
             Mode::Hill => "King of the hill",
+            Mode::Chopsticks => "Chopsticks",
+            Mode::Golf => "Rocket golf",
+            Mode::Crates => "Raining crates",
         }
     }
 
@@ -142,6 +155,21 @@ impl Mode {
                 "There's a hill halfway between the two bases. A team holds it while any of it stands on it and none of the other \
                  team does. The first team to have held it for the time set here, all told, wins."
             }
+            Mode::Chopsticks => {
+                "You're in a box in the desert with nothing in your hands. Its front is open to everything but you, and it's too \
+                 thin to do more in than step left and right and jump. Walkers stand a way off and throw javelins: last until \
+                 the time's up, or with no time limit, as long as you can."
+            }
+            Mode::Golf => {
+                "Planetoids far apart, with no beams between them, and the goal on one of them. You can't walk or jump: you have a \
+                 rocket launcher that never runs out, and its blasts throw you as hard as blasts can without hurting you. Reach \
+                 the goal with as few rockets, and in as little time, as you can."
+            }
+            Mode::Crates => {
+                "A small flat world, and crates raining on it from far above. One that touches the ground is gone at once; one \
+                 that comes down on you hurts, by its size and its speed. Stay alive, and on the ground, until the time's up; or \
+                 with no time limit, as long as you can."
+            }
         }
     }
 
@@ -149,13 +177,38 @@ impl Mode {
     /// its start, any case).
     pub fn named(name: &str) -> Option<Mode> {
         let name = name.to_lowercase();
-        let known = [("goal", Mode::Goal), ("skirmish", Mode::Skirmish), ("flags", Mode::Flags), ("ctf", Mode::Flags), ("capture", Mode::Flags), ("hill", Mode::Hill), ("king", Mode::Hill), ("koth", Mode::Hill)];
+        let known = [
+            ("goal", Mode::Goal),
+            ("skirmish", Mode::Skirmish),
+            ("flags", Mode::Flags),
+            ("ctf", Mode::Flags),
+            ("capture", Mode::Flags),
+            ("hill", Mode::Hill),
+            ("king", Mode::Hill),
+            ("koth", Mode::Hill),
+            ("chopsticks", Mode::Chopsticks),
+            ("golf", Mode::Golf),
+            ("rocket", Mode::Golf),
+            ("crates", Mode::Crates),
+            ("raining", Mode::Crates),
+        ];
         known.into_iter().find(|(n, _)| !name.is_empty() && n.starts_with(&name)).map(|(_, m)| m)
     }
 
     /// Played between two teams, with no goal.
     pub fn teams(self) -> bool {
-        self != Mode::Goal
+        matches!(self, Mode::Skirmish | Mode::Flags | Mode::Hill)
+    }
+
+    /// One of the minigames ([`crate::minigames`]): in a world of its own,
+    /// with nothing scattered through it.
+    pub fn minigame(self) -> bool {
+        Mode::MINIGAMES.contains(&self)
+    }
+
+    /// Won by reaching the world's goal.
+    pub fn goal(self) -> bool {
+        matches!(self, Mode::Goal | Mode::Golf)
     }
 }
 
@@ -189,6 +242,8 @@ pub struct ModeSettings {
     /// Which weapons the armed among them may carry (as
     /// [`enemies::ARMS`]; none: no one's armed).
     pub weapons: [bool; enemies::ARMS.len()],
+    /// The minigames' own settings.
+    pub mini: crate::minigames::Settings,
 }
 
 impl Default for ModeSettings {
@@ -211,6 +266,7 @@ impl Default for ModeSettings {
             respawn_after: 5.0,
             vehicles_after: 120.0,
             weapons: [true; enemies::ARMS.len()],
+            mini: crate::minigames::Settings::default(),
         }
     }
 }
@@ -298,7 +354,7 @@ pub enum Role {
 fn roles(mode: Mode) -> &'static [Role] {
     use Role::*;
     match mode {
-        Mode::Goal => &[Assault],
+        Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates => &[Assault],
         Mode::Skirmish => &[Assault, Flank(0), Rally, Rally, Hunt, Assault, Flank(1), Rally, Defend, Assault],
         Mode::Flags => &[Assault, Flank(0), Assault, Flank(1), Rally, Rally],
         Mode::Hill => &[Assault, Assault, Flank(0), Screen, Assault, Rally, Flank(1), Assault, Rally, Screen],
@@ -812,7 +868,7 @@ impl Match {
                 Some(Order { at: spot.0, cell: spot.1, near: if by { 1.0 } else { RALLIED * 0.5 }, urgent: false, pass: by })
             });
             let order = match self.mode {
-                Mode::Goal => None,
+                Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates => None,
                 Mode::Skirmish => {
                     if u.pos.distance(bases[other]) < REACHED {
                         self.teams[mine].reached.insert(e);

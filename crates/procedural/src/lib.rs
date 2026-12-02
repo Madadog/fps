@@ -81,7 +81,7 @@ pub use planetoids::{PlanetoidSettings, Shell};
 pub use skate::SkateSettings;
 pub use stairs::{BlockShape, StairPattern, StairSettings};
 pub use surf::SurfSettings;
-pub use terrain::{TerrainSettings, TerrainStyle};
+pub use terrain::{Biome, TerrainSettings, TerrainStyle};
 pub use testbed::{ProvingSettings, TowerSettings};
 pub use waves::{Floor, WaveSettings};
 
@@ -283,6 +283,7 @@ impl ProcSettings {
                 IslandLayout::Cluster => Kind::Islands.name().to_string(),
                 layout => format!("{} ({})", Kind::Islands.name(), layout.name()),
             },
+            Kind::Terrain if self.terrain.biome != Biome::Temperate => format!("Terrain ({}, {})", self.terrain.style.name(), self.terrain.biome.name().to_lowercase()),
             Kind::Terrain => format!("Terrain ({})", self.terrain.style.name()),
             Kind::City => format!("City ({})", self.city.layout.name()),
             Kind::Megastructure => Kind::Megastructure.name().to_string(),
@@ -1276,6 +1277,10 @@ mod tests {
         for style in TerrainStyle::ALL {
             let terrain = TerrainSettings { style, size: 192.0, ..TerrainSettings::default() };
             v.push((format!("terrain {style:?}"), ProcSettings { kind: Kind::Terrain, terrain, ..ProcSettings::default() }));
+        }
+        for biome in Biome::ALL.into_iter().skip(1) {
+            let terrain = TerrainSettings { biome, size: 192.0, trees: 1.0, ..TerrainSettings::default() };
+            v.push((format!("terrain {biome:?}"), ProcSettings { kind: Kind::Terrain, terrain, ..ProcSettings::default() }));
         }
         for (loops, barrier) in [(0, Barrier::Rails), (2, Barrier::Walls), (1, Barrier::None)] {
             let course = CourseSettings { length: 800.0, loops, barrier, ..CourseSettings::default() };

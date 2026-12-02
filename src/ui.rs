@@ -9,12 +9,14 @@ use crate::maze::Algorithm;
 use crate::player::{BodyShape, DashMode, MoveMode, Player, Shoulder};
 use crate::sky::{SkyPreset, SkySettings};
 use crate::procedural::{Barrier, BlockShape, CityLayout, Group, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, Surface, TerrainStyle};
+use crate::procedural::Biome;
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::DENSITY;
 use crate::enemies::{self, EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::hands::Hands;
+use crate::minigames::{Play, Records};
 use crate::modes::{self, Match, Mode, ModeSettings};
 use crate::possess::Possession;
 use crate::preview::MapPreview;
@@ -45,7 +47,7 @@ pub fn ui(
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
     underwater: Res<Underwater>,
-    (driving, hands, possession, rules, mut mode_settings): (Res<Driving>, Res<Hands>, Res<Possession>, Res<Match>, ResMut<ModeSettings>),
+    (driving, hands, possession, rules, mut mode_settings, play, records): (Res<Driving>, Res<Hands>, Res<Possession>, Res<Match>, ResMut<ModeSettings>, Res<Play>, Res<Records>),
     (mut exit, mut preview, mut views): (MessageWriter<AppExit>, ResMut<MapPreview>, ResMut<crate::warp_view::ViewSettings>),
     (mut physics, mut readout, thumbs, mut pictures): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>, Res<Thumbs>, Local<Pictures>),
 ) -> Result {
@@ -56,11 +58,12 @@ pub fn ui(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     let creatures = Spawnable::ALL.iter().filter(|k| k.species().is_some()).map(|k| spawn.counts[k.index()]).sum::<usize>();
-    let fighting = enemy_settings.fighters() > 0 || creatures > 0 || rules.mode.teams();
+    let fighting = enemy_settings.fighters() > 0 || creatures > 0 || rules.mode.teams() || rules.mode.minigame();
     let armed = fighting.then_some(&*combat);
     hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps, &rules);
     if current.is_some() {
         mode_hud(ctx, &rules);
+        minigame_hud(ctx, &play, &game, &combat);
     }
     // (Driving a creature, or flying the free camera, or in a vehicle with
     // guns of its own, the player's weapons are put away.)
@@ -93,13 +96,16 @@ pub fn ui(
     if game.menu_open {
         let third_person = &mut player.third_person;
         let (physics, readout) = (&mut *physics, &mut *readout);
-        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, mode: &mut mode_settings, third_person, physics, readout, views: &mut views };
+        let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, mode: &mut mode_settings, records: &records, third_person, physics, readout, views: &mut views };
         if menu(ctx, s, &mut game, current.as_deref(), &mut preview) {
             exit.write(AppExit::Success);
         }
     }
     if game.win_dialog {
-        win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat, &rules);
+        match play.over {
+            Some(outcome) => minigame_dialog(ctx, &mut settings, &mut game, &play, outcome, &records),
+            None => win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat, &rules),
+        }
     }
     if game.spawn_menu && game.playing() {
         spawn_menu(ctx, &mut spawn, &mut game, &pictures);
@@ -132,6 +138,7 @@ struct Settings<'a> {
     player: &'a mut PlayerSettings,
     enemies: &'a mut EnemySettings,
     mode: &'a mut ModeSettings,
+    records: &'a Records,
     third_person: &'a mut bool,
     physics: &'a mut PhysicsSettings,
     readout: &'a mut PhysicsReadout,
@@ -500,7 +507,7 @@ fn hud(
                     });
                 }
                 // (Between two teams, who won is at the top of the screen.)
-                if game.won.is_some() && !rules.mode.teams() {
+                if game.won.is_some() && rules.mode.goal() {
                     ui.label(egui::RichText::new("Goal reached!").color(egui::Color32::GOLD).strong());
                 } else if game.show_path && !tracker.path.is_empty() {
                     let left = match current.level {
@@ -912,6 +919,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                                 let tip = match plan {
                                     enemies::Plan::Upright => "A walker's body, upright on its legs",
                                     enemies::Plan::Arachnid => "A spider's: low and level between its legs, its head in front",
+                                    enemies::Plan::Halfway => "A spider's body with a walker's torso and head standing up out of its front",
                                 };
                                 ui.selectable_value(&mut s.body, plan, plan.name()).on_hover_text(tip);
                             }
@@ -1300,7 +1308,7 @@ fn controls_page(ui: &mut egui::Ui) {
 
 /// The menu. True if "Quit" was clicked.
 fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: Option<&CurrentWorld>, preview: &mut MapPreview) -> bool {
-    let Settings { maze: s, player: p, enemies: e, mode, third_person, physics, readout, views } = settings;
+    let Settings { maze: s, player: p, enemies: e, mode, records, third_person, physics, readout, views } = settings;
     // As big as fits: pages down the side, the page beside them (scrolling
     // if it's long), the buttons always at the foot.
     // (Sized afresh every frame: egui would keep the size it first had,
@@ -1346,7 +1354,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                                 ui.add_space(6.0);
                                 map_preview(ui, preview);
                             }
-                            MenuTab::Mode => mode_page(ui, mode),
+                            MenuTab::Mode => mode_page(ui, mode, records),
                             MenuTab::Player => player_page(ui, p),
                             MenuTab::Mobility => mobility_page(ui, p),
                             MenuTab::Weapons => weapons_page(ui, p),
@@ -1967,14 +1975,28 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
 
 /// How many of each creature, and how they go, see and fight.
 /// How the next world is played, and the two teams' units.
-fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings) {
-    ui.horizontal(|ui| {
-        for mode in Mode::ALL {
-            ui.selectable_value(&mut m.mode, mode, mode.name());
+fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records) {
+    egui::Grid::new("mode_kinds").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        for (label, modes, tip) in [
+            ("Game modes", &Mode::GAMES[..], "Played in whatever world the World page makes"),
+            ("Minigames", &Mode::MINIGAMES[..], "Each in a world of its own, with what it gives you to play it with"),
+        ] {
+            ui.label(egui::RichText::new(label).strong()).on_hover_text(tip);
+            ui.horizontal(|ui| {
+                for mode in modes {
+                    ui.selectable_value(&mut m.mode, *mode, mode.name());
+                }
+            });
+            ui.end_row();
         }
     });
+    ui.add_space(2.0);
     ui.label(m.mode.about());
     ui.add_space(4.0);
+    if m.mode.minigame() {
+        minigame_settings(ui, m, records);
+        return;
+    }
     let (teams, flags) = (m.mode.teams(), m.mode == Mode::Flags);
     ui.add_enabled_ui(teams, |ui| {
         egui::Grid::new("mode_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -2056,6 +2078,148 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings) {
         .small()
         .weak(),
     );
+}
+
+/// A minigame's own settings, and the best anyone's done at it.
+fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records) {
+    // (A time limit, or none: it goes on until you're killed.)
+    let limit = |ui: &mut egui::Ui, timed: &mut bool, time: &mut f32| {
+        ui.horizontal(|ui| {
+            ui.checkbox(timed, "").on_hover_text("Unticked, it's survival: it goes on until you're killed, and how long you lasted is kept");
+            let slider = egui::Slider::new(time, 10.0..=600.0).step_by(5.0).custom_formatter(|v, _| format!("{v:.0} s"));
+            ui.add_enabled(*timed, slider.text(if *timed { "last this long to win" } else { "survival: until you're killed" }));
+        });
+    };
+    let best = |ui: &mut egui::Ui, best: Option<String>| {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(best.map_or("No record yet.".to_string(), |b| format!("Best so far: {b}."))).small());
+    };
+    let metres = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{v:.1} m");
+    match m.mode {
+        Mode::Chopsticks => {
+            let c = &mut m.mini.chopsticks;
+            egui::Grid::new("chopsticks_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                row(ui, "Box width", |ui| {
+                    ui.add(egui::Slider::new(&mut c.width, 1.5..=12.0).custom_formatter(metres).text("to step left and right in"));
+                });
+                row(ui, "Box height", |ui| {
+                    ui.add(egui::Slider::new(&mut c.height, 2.0..=6.0).custom_formatter(metres).text("to jump in"));
+                });
+                row(ui, "Time limit", |ui| limit(ui, &mut c.timed, &mut c.time));
+                row(ui, "Walkers", |ui| {
+                    ui.add(egui::Slider::new(&mut c.walkers, 1..=40).text("throwing javelins"));
+                });
+                row(ui, "Distance", |ui| {
+                    ui.add(egui::Slider::new(&mut c.distance, 6.0..=40.0).custom_formatter(|v, _| format!("{v:.0} m")).text("from the box to the walkers"));
+                });
+            });
+            best(ui, records.chopsticks.map(|t| format!("{} with no time limit", fmt_time(t))));
+        }
+        Mode::Golf => {
+            ui.horizontal(|ui| {
+                switch(ui, &mut m.mini.intro);
+                ui.label("Open with a look at the goal (a click or Space skips it)");
+            });
+            best(ui, records.golf.map(|(rockets, t)| format!("{rockets} rocket{} in {}", if rockets == 1 { "" } else { "s" }, fmt_time(t))));
+        }
+        _ => {
+            let c = &mut m.mini.crates;
+            egui::Grid::new("crates_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                row(ui, "Time limit", |ui| limit(ui, &mut c.timed, &mut c.time));
+                row(ui, "Platform", |ui| {
+                    ui.add(egui::Slider::new(&mut c.platform, 5.0..=20.0).custom_formatter(|v, _| format!("{v:.0} × {v:.0} m")).text("of ground"));
+                });
+                row(ui, "Crate size", |ui| {
+                    ui.add(egui::Slider::new(&mut c.size, 0.3..=3.0).custom_formatter(metres).text("on a side"));
+                });
+                row(ui, "Density", |ui| {
+                    ui.add(egui::Slider::new(&mut c.density, 0.1..=8.0).custom_formatter(|v, _| format!("{v:.1}")).text("crates a second over every 10 × 10 m"))
+                        .on_hover_text(format!("{:.1} a second on this platform", c.density * c.platform * c.platform / 100.0));
+                });
+            });
+            best(ui, records.crates.map(|t| format!("{} with no time limit", fmt_time(t))));
+        }
+    }
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Applies to the next world generated. A minigame makes its own world, whatever the World page says (that's left as \
+             it is, for when you go back to a game mode), puts no creatures, vehicles or pickups in it but its own, and lends \
+             you what it's played with: your own weapons and settings are back with the next world. Records last until you quit.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// A minigame's own line at the top of the screen: how long is left (or
+/// how long it's gone on), and what it counts.
+fn minigame_hud(ctx: &egui::Context, play: &Play, game: &GameState, combat: &Combat) {
+    if !play.mode.minigame() || play.intro.is_some() {
+        return;
+    }
+    let time = play.over.map_or(game.elapsed, |o| o.time);
+    egui::Area::new(egui::Id::new("minigame_hud")).anchor(egui::Align2::CENTER_TOP, [0.0, 10.0]).interactable(false).order(egui::Order::Background).show(ctx, |ui| {
+        panel_frame().show(ui, |ui| {
+            let white = egui::Color32::from_gray(235);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(play.mode.name()).color(white).strong());
+                let clock = match play.left(time) {
+                    Some(left) => format!("{} left", fmt_time(left)),
+                    None => fmt_time(time),
+                };
+                ui.label(egui::RichText::new(clock).color(white).monospace());
+                if play.mode == Mode::Golf {
+                    ui.label(egui::RichText::new(format!("{} rocket{}", combat.rockets, if combat.rockets == 1 { "" } else { "s" })).color(white));
+                }
+            });
+        });
+    });
+}
+
+/// How a minigame came out, and what next.
+fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, play: &Play, outcome: crate::minigames::Outcome, records: &Records) {
+    let time = fmt_time(outcome.time);
+    let rockets = |n: u32| format!("{n} rocket{}", if n == 1 { "" } else { "s" });
+    let (title, heading) = match (play.mode, outcome.won) {
+        (Mode::Golf, _) => ("In the hole!", format!("Goal reached with {} in {time}", rockets(outcome.rockets))),
+        (_, true) => ("Survived!", format!("You lasted the whole {time}")),
+        (Mode::Chopsticks, false) => ("Skewered", format!("You lasted {time}")),
+        (_, false) if outcome.fell => ("Overboard", format!("You lasted {time}, then fell off")),
+        (_, false) => ("Flattened", format!("You lasted {time}")),
+    };
+    let record = match play.mode {
+        Mode::Golf => records.golf.map(|(n, t)| format!("{} in {}", rockets(n), fmt_time(t))),
+        _ if play.limit.is_some() => None,
+        Mode::Chopsticks => records.chopsticks.map(fmt_time),
+        _ => records.crates.map(fmt_time),
+    };
+    egui::Window::new(title).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).resizable(false).show(ctx, |ui| {
+        ui.heading(heading);
+        if let (Some(limit), false) = (play.limit, outcome.won) {
+            ui.label(format!("of the {} to last", fmt_time(limit)));
+        }
+        if game.used_noclip {
+            ui.label(egui::RichText::new("(with noclip)").weak());
+        }
+        match record {
+            Some(_) if outcome.best => drop(ui.label(egui::RichText::new("A new record!").color(egui::Color32::GOLD).strong())),
+            Some(record) => drop(ui.label(format!("The record: {record}"))),
+            None => {}
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Play again").clicked() {
+                s.seed = random_seed();
+                game.regenerate = true;
+                game.win_dialog = false;
+            }
+            if ui.button("Menu").clicked() {
+                game.win_dialog = false;
+                game.menu_open = true;
+            }
+        });
+    });
 }
 
 fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
@@ -2845,6 +3009,13 @@ fn procedural_settings(ui: &mut egui::Ui, s: &mut ProcSettings) {
         Kind::Terrain => {
             let t = &mut s.terrain;
             row(ui, "Style", |ui| combo(ui, "terrain_style", &mut t.style, &TerrainStyle::ALL, TerrainStyle::name));
+            row(ui, "Biome", |ui| {
+                egui::ComboBox::from_id_salt("terrain_biome").selected_text(t.biome.name()).width(300.0).show_ui(ui, |ui| {
+                    for biome in Biome::ALL {
+                        ui.selectable_value(&mut t.biome, biome, biome.name()).on_hover_text(biome.about());
+                    }
+                });
+            });
             row(ui, "Size", |ui| {
                 ui.add(egui::Slider::new(&mut t.size, 128.0..=1024.0).suffix(" m"));
             });
@@ -3868,7 +4039,8 @@ mod tests {
         let current = test_world();
         let width = (SCREEN.x - 40.0).min(MENU_WIDTH) + frame;
         for (tab, scale) in MenuTab::ALL.into_iter().flat_map(|t| SCALES.map(|s| (t, s))) {
-            for (k, maze) in menu_worlds().into_iter().enumerate().filter(|(k, _)| *k == 0 || tab == MenuTab::World) {
+            // (And the game mode page for each mode and minigame.)
+            for (k, maze) in menu_worlds().into_iter().enumerate().filter(|(k, _)| *k == 0 || tab == MenuTab::World || (tab == MenuTab::Mode && *k < Mode::ALL.len())) {
                 let ctx = context_at(scale);
                 let (mut maze, mut p, mut e, mut third) = (maze, PlayerSettings::default(), EnemySettings::default(), false);
                 let mut physics = PhysicsSettings::default();
@@ -3883,8 +4055,9 @@ mod tests {
                     pass(&ctx, Vec::new(), &mut |ctx| {
                         let (physics, readout) = (&mut physics, &mut readout);
                         let mut views = crate::warp_view::ViewSettings::default();
-                        let mut mode = ModeSettings::default();
-                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, mode: &mut mode, third_person: &mut third, physics, readout, views: &mut views };
+                        let mut mode = ModeSettings { mode: if tab == MenuTab::Mode { Mode::ALL[k] } else { Mode::Goal }, ..default() };
+                        let records = Records { chopsticks: Some(3599.9), crates: Some(3599.9), golf: Some((1234, 3599.9)) };
+                        let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, mode: &mut mode, records: &records, third_person: &mut third, physics, readout, views: &mut views };
                         menu(ctx, s, &mut game, Some(&current), &mut preview);
                     });
                 }

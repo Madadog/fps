@@ -25,6 +25,7 @@ mod hands;
 mod javelin;
 mod lamps;
 mod models;
+mod minigames;
 mod modes;
 mod overlay;
 mod physics;
@@ -117,7 +118,7 @@ fn main() {
         .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
         .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin))
         .add_plugins(warp_copies::WarpCopiesPlugin)
-        .add_plugins((facing::FacingPlugin, modes::ModePlugin, edged::EdgedPlugin))
+        .add_plugins((facing::FacingPlugin, modes::ModePlugin, minigames::MinigamePlugin, edged::EdgedPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -1600,11 +1601,13 @@ fn load_preset(preset: procedural::Preset) -> Result<procedural::World, String> 
     }
 }
 
-fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
+fn build_procedural(settings: &MazeSettings, assets: &MazeAssets, mode: &modes::ModeSettings) -> Result<Built, String> {
     let mut world = match settings.category {
         Category::Preset => load_preset(settings.preset)?,
         _ => procedural::generate(&settings.procedural, settings.seed)?,
     };
+    // (A minigame's world, made ready for it.)
+    minigames::dress(mode, &mut world, settings.seed);
     let meshes = std::mem::take(&mut world.meshes);
     let collision = std::mem::take(&mut world.collision);
     let panes = std::mem::take(&mut world.panes);
@@ -1634,9 +1637,12 @@ pub(crate) fn regenerate(
     }
     game.regenerate = false;
     let t0 = Instant::now();
+    // (A minigame is played in a world of its own, whatever's asked for.)
+    let tailored = minigames::tailored(&mode, &settings);
+    let settings: &MazeSettings = tailored.as_ref().unwrap_or(&settings);
     let built = match settings.category {
-        Category::Maze => build_maze(&settings, &assets),
-        Category::Procedural | Category::Preset => build_procedural(&settings, &assets),
+        Category::Maze => build_maze(settings, &assets),
+        Category::Procedural | Category::Preset => build_procedural(settings, &assets, &mode),
     };
     let (mut level, surfaces, collision, panes, cell, creases) = match built {
         Ok(built) => built,
@@ -1759,7 +1765,7 @@ pub(crate) fn regenerate(
     // player's own).
     *rules = modes::Match::new(&mode, &current);
     let goal = current.goal_position();
-    let teams = rules.mode.teams();
+    let teams = !rules.mode.goal();
     if !teams {
         commands.spawn((
             MazeEntity,
@@ -1909,7 +1915,8 @@ fn game_clock(
     (mut sfx, rules): (ResMut<sfx::Sfx>, Res<modes::Match>),
 ) {
     let Some(current) = current else { return };
-    if !game.playing() || game.won.is_some() {
+    // (Not while the view's away from the player, shown something.)
+    if !game.playing() || game.won.is_some() || player.cutscene.is_some() {
         return;
     }
     game.elapsed += time.delta_secs();
@@ -1919,8 +1926,9 @@ fn game_clock(
     if game.show_path {
         game.used_hints = true;
     }
-    // (Between two teams there's no goal to reach: [`modes`] says who won.)
-    if !rules.mode.teams() && current.at_goal(player.pos, tracker.cell) {
+    // (Between two teams there's no goal to reach: [`modes`] says who won;
+    // nor in most minigames, [`minigames`].)
+    if rules.mode.goal() && current.at_goal(player.pos, tracker.cell) {
         game.won = Some(game.elapsed);
         game.win_dialog = true;
         sfx.play(sfx::Sound::Win);

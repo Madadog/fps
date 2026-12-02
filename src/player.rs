@@ -548,6 +548,12 @@ pub struct Player {
     pub limp: bool,
     pub rising: f32,
     pub dead: bool,
+    /// Kept where it stands ([`crate::minigames`]): the keys don't walk
+    /// it, nor jump it; whatever throws it still does.
+    pub rooted: bool,
+    /// The view taken off the body to show something ([`crate::minigames`]):
+    /// where the camera is and how it's turned meanwhile.
+    pub cutscene: Option<(Vec3, Quat)>,
     pub stowed: Option<Weapon>,
     /// How the last blow landed (see [`Player::struck`]): for the ragdoll it
     /// lays down, or lands on, as a creature's
@@ -683,7 +689,7 @@ impl Player {
 
     /// [`Player::look_rotation`] with no warp between the eye and the body's
     /// middle: in the body's own space, that it moves in.
-    fn own_look(&self) -> Quat {
+    pub(crate) fn own_look(&self) -> Quat {
         match self.seat {
             // (In the vehicle's own axes, not the body's.)
             Some(seat) if (!self.third_person || seat.framed) && !self.puppet => {
@@ -1518,7 +1524,7 @@ pub struct MoveInput {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn movement(
+pub(crate) fn movement(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -1595,7 +1601,7 @@ fn movement(
         sling: mouse.pressed(MouseButton::Right) && game.aiming(),
     };
     // (Driving a creature, or flying the free camera, the keys are for it.)
-    let input = if player.puppet || free || player.dead { MoveInput::default() } else { input };
+    let input = if player.puppet || free || player.dead || player.rooted { MoveInput::default() } else { input };
     let p = &mut *player;
     // Fast enough (dashing, gliding, falling, surfing, riding a javelin),
     // through glass; walking into it, not.
@@ -3007,7 +3013,7 @@ fn step_up(world: &mut CollisionWorld, p: &mut Player, f: Frame, half: f32, firs
 }
 
 /// The camera, where [`view`] puts it.
-fn update_camera(
+pub(crate) fn update_camera(
     time: Res<Time>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -3017,6 +3023,14 @@ fn update_camera(
     if let Some(free) = player.free {
         for mut t in &mut cameras {
             (t.translation, t.rotation) = (free.pos, free.look());
+        }
+        return;
+    }
+    if let Some((at, turned)) = player.cutscene {
+        // (The body's own view is kept up meanwhile, to come back to.)
+        view(&mut player, &mut world, &settings, time.delta_secs());
+        for mut t in &mut cameras {
+            (t.translation, t.rotation) = (at, turned);
         }
         return;
     }

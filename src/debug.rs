@@ -45,7 +45,11 @@
 //!   feel, felling those it reaches), grow (FRAME: the trees felled grow
 //!   again then), game
 //!   (goal|skirmish|flags, or ctf: what the world's played as, see
-//!   `modes`; between two teams: units (how many each has, or B,R for blue
+//!   `modes`; or a minigame, chopsticks|golf|crates, see `minigames`:
+//!   boxwidth, boxheight (m), throwers (how many walkers), distance (m),
+//!   platform (m), cratesize (m), density (crates a second over 10 x 10 m),
+//!   limit (s; 0: none, survival), intro (0: rocket golf without its
+//!   opening); between two teams: units (how many each has, or B,R for blue
 //!   and red), initial (the share there from the start), over (s: the rest
 //!   arrive over so long), mix (kind:weight,... what they are, e.g.
 //!   walker:3,brute:1; the rest none), unitsarmed (their share with
@@ -107,7 +111,7 @@
 //!   0 the driver's, else the first free: one riding along gets out again
 //!   unless someone's driving, e.g.
 //!   ahead=sedan:2.4:left:as=car,walker:4:mg:ally:in=car/1 press=E@60),
-//!   arachnid and legs=N (a stalker built as a spider, its legs N times
+//!   arachnid, halfway and legs=N (a stalker built as a spider, or halfway to one, its legs N times
 //!   as long; body=arachnid and legspan=N set the spawn menu's and the
 //!   world's stalkers so),
 //!   a weapon (by the start of its name), or a centipede's length (in a
@@ -228,7 +232,7 @@
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
-//!   (descent); terrain: style,
+//!   (descent); terrain: style, biome (temperate|desert|tundra|savanna|ashland),
 //!   extent, height, water, trees; city: layout (0 grid|1 organic), extent,
 //!   block, over, under, tall; megastructure: floors, across, deep, parkour;
 //!   towers: towers (how many), towerheight (m), brick (m), material
@@ -323,6 +327,8 @@
 //!   match (how a game between two teams stands: in a skirmish each team's
 //!   alive+to come, in capture the flag its points; who won; the flags, and
 //!   the last news)
+//!   mini (how a minigame stands: the time left or gone, how it ended, the
+//!   crates in the air, the rockets fired)
 //!   free glider rope chain (the ball and chain cannon's: in, or how much
 //!   chain's out, taut or winding, the ball's place and how far it is)
 //!   menus physics slowest warps (each warp's end, by entity: its middle,
@@ -1099,6 +1105,34 @@ fn apply_preset(
     if let Some(n) = shot.num("points") {
         mode.points = n as u32;
     }
+    // The minigames' (limit=0: with no time limit).
+    {
+        let mini = &mut mode.mini;
+        for (key, value) in [
+            ("boxwidth", &mut mini.chopsticks.width),
+            ("boxheight", &mut mini.chopsticks.height),
+            ("distance", &mut mini.chopsticks.distance),
+            ("platform", &mut mini.crates.platform),
+            ("cratesize", &mut mini.crates.size),
+            ("density", &mut mini.crates.density),
+        ] {
+            if let Some(n) = shot.num(key) {
+                *value = n;
+            }
+        }
+        if let Some(n) = shot.num("throwers") {
+            mini.chopsticks.walkers = n as u32;
+        }
+        if let Some(n) = shot.num("limit") {
+            (mini.chopsticks.timed, mini.crates.timed) = (n > 0.0, n > 0.0);
+            if n > 0.0 {
+                (mini.chopsticks.time, mini.crates.time) = (n, n);
+            }
+        }
+        if let Some(n) = shot.num("intro") {
+            mini.intro = n != 0.0;
+        }
+    }
     let m = &mut *mode;
     for (key, value) in [("hold", &mut m.hold), ("respawnafter", &mut m.respawn_after), ("vehiclesafter", &mut m.vehicles_after)] {
         if let Some(n) = shot.num(key) {
@@ -1505,6 +1539,9 @@ fn apply_preset(
     }
     if let Some(surface) = shot.get("surface").and_then(crate::procedural::Surface::named) {
         s.procedural.flat.surface = surface;
+    }
+    if let Some(biome) = shot.get("biome").and_then(crate::procedural::Biome::named) {
+        s.procedural.terrain.biome = biome;
     }
     if let Some(shell) = shot.get("shell").and_then(crate::procedural::Shell::named) {
         s.procedural.planetoids.shell = shell;
@@ -1953,6 +1990,8 @@ fn look_at(player: &mut Player, target: Vec3) {
 type Places<'w, 's> = Query<'w, 's, &'static Transform, Without<Camera>>;
 
 /// What the things `ahead` puts down are made with, once it's loaded.
+/// How the world's being played.
+type Games<'w> = (Res<'w, crate::modes::Match>, Res<'w, crate::minigames::Play>);
 type Makings<'w> = (Option<Res<'w, PropAssets>>, Option<Res<'w, VehicleAssets>>, Option<Res<'w, crate::MazeAssets>>);
 
 #[allow(clippy::too_many_arguments)]
@@ -1972,7 +2011,7 @@ fn shoot(
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving, mut edits): (ResMut<SpawnSettings>, Res<Driving>, ResMut<crate::edit::Edits>),
     (creatures, onlookers, warp_ends): (Query<&Creature>, Query<&Onlooker>, Query<(Entity, &crate::warps::Warp)>),
-    (mut exit, mut egui, pictures, places, rules): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>, Places, Res<crate::modes::Match>),
+    (mut exit, mut egui, pictures, places, (rules, play)): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>, Places, Games),
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
     game.menu_open = shot.menu || game.error.is_some();
@@ -2160,6 +2199,7 @@ fn shoot(
                         ("ally", _) => brain.with_side(Side::Ally),
                         ("none", _) => brain.with_side(Side::None),
                         ("arachnid", _) => brain.with_build(enemies::Plan::Arachnid, 1.0),
+                        ("halfway", _) => brain.with_build(enemies::Plan::Halfway, 1.0),
                         (span, _) if span.starts_with("legs=") => {
                             let plan = brain.build.plan;
                             brain.with_build(plan, span[5..].parse().unwrap_or(1.0))
@@ -2316,6 +2356,7 @@ fn shoot(
             ("error", format!("error {:?}", game.error)),
             ("frozen", format!("frozen {}", game.frozen)),
             ("match", format!("match {}", rules.standing())),
+            ("mini", format!("mini {}", play.standing(game.elapsed, combat.rockets))),
             ("free", format!("free {:.2?}", player.free.map(|f| f.pos))),
             ("glider", format!("glider {:.2?}", player.glider.map(|g| (g.airspeed, g.bank, g.attack)))),
             ("rope", format!("rope {:.2?}", player.rope.map(|r| (r.length, r.taut)))),

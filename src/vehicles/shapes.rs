@@ -1306,7 +1306,7 @@ pub(super) fn jeep_sides(m: &mut Model, body: &mut Shape) {
 /// top, on plates on the tub's capping), stays from it back to the tail,
 /// rails from it forward to the windscreen's frame and a grid of bars
 /// between them for a roof. The windscreen's hinges at its foot, a mirror
-/// on its frame either side, the wipers hanging from its top.
+/// on its frame either side, the wipers on its top rail, parked along it.
 pub(super) fn jeep_cage(body: &mut Shape) {
     let v = Vec3::new;
     let front = screen(0.0, 2.0).z;
@@ -1343,8 +1343,10 @@ pub(super) fn jeep_cage(body: &mut Shape) {
     let on = |x: f32, y: f32, off: f32| screen(x, y) + out * off;
     for x in [-0.46f32, 0.12] {
         body.tube(on(x, 1.94, 0.02), on(x, 1.94, 0.04), (0.012, 0.01), 6, c(DARK));
-        body.tube(on(x, 1.94, 0.035), on(x + 0.03, 1.62, 0.028), (0.006, 0.006), 4, c(DARK));
-        body.tube(on(x + 0.02, 1.89, 0.022), on(x + 0.035, 1.53, 0.022), (0.009, 0.009), 4, c((20, 20, 22)));
+        // (Parked: lying along the frame's top rail, clear of the glass
+        // and of the driver's eyes.)
+        body.tube(on(x, 1.94, 0.035), on(x + 0.32, 1.932, 0.03), (0.006, 0.006), 4, c(DARK));
+        body.tube(on(x + 0.05, 1.926, 0.024), on(x + 0.41, 1.926, 0.024), (0.009, 0.009), 4, c((20, 20, 22)));
     }
 }
 

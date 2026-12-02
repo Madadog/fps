@@ -203,6 +203,7 @@ pub fn wield(
         Weapon::Rocket => {
             launch(&mut commands, &assets, ShellKind::Rocket, from, aim * ROCKET.0, owner(settings.rocket_damage));
             sfx.play(Sound::RocketFire);
+            combat.rockets += 1;
             ROCKET.3
         }
         _ => {

@@ -241,6 +241,9 @@ pub struct Props {
     /// Blows the props have taken since they were last looked at: which,
     /// where, which way and how hard it threw (m/s), how much it did.
     hits: Vec<(Entity, Vec3, Vec3, f32)>,
+    /// Those to be broken outright ([`Props::smash`]), and which way their
+    /// pieces go.
+    smashed: Vec<(Entity, Vec3)>,
     /// What went through a warp in this frame's steps, and how (see
     /// [`Physics::step_with`]): filled by [`simulate`], emptied as it
     /// begins. A prop, a vehicle or a warp's end by its entity, a ragdoll
@@ -352,6 +355,13 @@ impl Props {
         }
     }
 
+
+    /// The prop `entity` broken now, whatever it's made of and whether or
+    /// not props break ([`break_props`]), its pieces thrown along `blow`
+    /// (m/s): only seen, all of them (nothing of it is left in the way).
+    pub fn smash(&mut self, entity: Entity, blow: Vec3) {
+        self.smashed.push((entity, blow));
+    }
 
     /// The prop that box `body` of [`CollisionWorld::boxes`] is.
     pub fn entity(&self, body: u32) -> Option<Entity> {
@@ -1295,10 +1305,12 @@ fn break_props(
     let mut lying = scraps.iter().len();
     state.lying = lying;
     let hits = std::mem::take(&mut state.hits);
-    let Some(assets) = assets.filter(|_| settings.prop_damage) else { return };
+    let mut broken = std::mem::take(&mut state.smashed);
+    broken.dedup_by_key(|b| b.0);
+    let gone: Vec<Entity> = broken.iter().map(|b| b.0).collect();
+    let Some(assets) = assets.filter(|_| settings.prop_damage || !broken.is_empty()) else { return };
     let rng = rng.get_or_insert_with(|| crate::maze::Rng::new(0xC2A7E));
-    let mut broken = Vec::new();
-    for (e, _, blow, damage) in hits {
+    for (e, _, blow, damage) in hits.into_iter().filter(|_| settings.prop_damage) {
         let Ok(mut prop) = props.get_mut(e) else { continue };
         if !prop.health.is_finite() || broken.iter().any(|(b, _)| *b == e) || scraps.get(e).is_ok_and(|s| s.age < s.sturdy) {
             continue;
@@ -1385,7 +1397,7 @@ fn break_props(
             // may lie about; not what was all inside, with none of the
             // outside to show): a box about as big as it is, a wall as it
             // is, a fragment a little inside its corners.
-            if let Some(outside) = piece.outside.clone().filter(|_| lying < SCRAPS && gibs.left() > 0) {
+            if let Some(outside) = piece.outside.clone().filter(|_| lying < SCRAPS && gibs.left() > 0 && !gone.contains(&e)) {
                 let fits = if piece.thin.is_some() { 2.0 } else { 1.6 };
                 let scrap = Shape::Box((piece.half * fits).max(Vec3::splat(0.02)));
                 let body = state.physics.add_built(scrap, stuff, at, solid.rot, false);
