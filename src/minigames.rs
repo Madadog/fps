@@ -404,9 +404,7 @@ pub struct Play {
     falling: Vec<(Entity, f32)>,
     owed: f32,
     rng: Option<Rng>,
-    /// The player's deaths when it began; until the walkers are next
-    /// reminded who they're after (s).
-    deaths: u32,
+    /// Until the walkers are next reminded who they're after (s).
     remind: f32,
     loadout: Option<Loadout>,
 }
@@ -455,7 +453,6 @@ fn begin(
     mut play: ResMut<Play>,
     mut settings: ResMut<PlayerSettings>,
     mut player: ResMut<Player>,
-    combat: Res<Combat>,
     (assets, mut rng, cfg): (Res<CreatureAssets>, ResMut<CreatureRng>, Res<EnemySettings>),
     mut world: ResMut<CollisionWorld>,
 ) {
@@ -470,7 +467,6 @@ fn begin(
     }
     play.loadout = Some(Loadout::of(&settings));
     equip(rules.mode, &mut settings);
-    play.deaths = combat.deaths;
     play.rng = Some(Rng::new(current.settings.seed ^ 0x03C4_A7E5));
     let Level::Procedural(w) = &current.level else { return };
     match rules.mode {
@@ -595,7 +591,10 @@ fn run(
     }
     let dt = time.delta_secs().min(0.05);
     if play.over.is_none() {
-        let died = combat.deaths > play.deaths;
+        // (Any death at all: a new world's count starts at nothing, though
+        // it may not have been put back yet as this began, so the count
+        // then is nothing to go by.)
+        let died = combat.deaths > 0;
         let mut over = None;
         let (mode, fell) = (play.mode, play.mode == Mode::Crates && player.pos.y < -4.0);
         if died || fell {
