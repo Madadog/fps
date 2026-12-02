@@ -137,6 +137,11 @@ impl Plugin for ModelPlugin {
 pub(crate) struct Shape(MeshBuf);
 
 impl Shape {
+    /// What `buf` draws, as a shape.
+    pub(crate) fn of(buf: MeshBuf) -> Shape {
+        Shape(buf)
+    }
+
     /// A triangle facing away from `inside`.
     pub(crate) fn tri(&mut self, a: Vec3, mut b: Vec3, mut c: Vec3, inside: Vec3, color: Color) {
         let mut n = (b - a).cross(c - a);
@@ -3275,9 +3280,13 @@ fn ease_in_out(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// How fast it's going over the ground (across its own: in its frame).
+/// How fast it's going over the ground (across its own: in its frame); as
+/// its legs have it, so not at all while it's held or carried, moved about
+/// by whoever holds it.
 fn pace(b: &Brain) -> f32 {
-    if b.body.frame.level() { Vec2::new(b.body.vel.x, b.body.vel.z).length() } else { b.body.ground_speed() }
+    if b.borne() {
+        0.0
+    } else if b.body.frame.level() { Vec2::new(b.body.vel.x, b.body.vel.z).length() } else { b.body.ground_speed() }
 }
 
 /// A brute plodding, its fists swinging; stamping and beating the air
@@ -3520,7 +3529,7 @@ fn centipede_pose(
     assets: &ModelAssets,
     parts: &mut Query<(&mut Transform, Option<&mut MeshMaterial3d<StandardMaterial>>), (With<Part>, Without<RigRoot>)>,
 ) {
-    let speed = b.body.vel.length();
+    let speed = if b.borne() { 0.0 } else { b.body.vel.length() };
     rig.phase = (rig.phase + (1.5 + speed) * 6.0 * dt) % (TAU * 100.0);
     let stride = 0.15 + 0.35 * (speed / 3.0).min(1.0);
     // (Each segment worked out where it is in the world, then put in its

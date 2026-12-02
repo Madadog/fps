@@ -38,6 +38,7 @@ mod prop_looks;
 mod props;
 mod ragdoll;
 mod rooms;
+mod trees;
 mod sfx;
 mod shards;
 mod shadows;
@@ -138,6 +139,7 @@ fn main() {
                 update_fog.after(PlayerSet),
                 textures::add_mipmaps,
                 rooms::detail.after(PlayerSet),
+                trees::grow.after(PlayerSet).run_if(resource_exists::<trees::Trees>),
             ),
         )
         .add_systems(PreUpdate, click_aside.after(bevy::input::InputSystems))
@@ -1670,6 +1672,12 @@ pub(crate) fn regenerate(
             }
         }
     }
+    // Its trees, drawn on their own (see `trees`).
+    let mut surfaces = surfaces;
+    let groves = match &level {
+        Level::Procedural(w) if !w.trees.is_empty() => trees::split(&mut surfaces[Mat::Plain as usize].0, &w.trees),
+        _ => Vec::new(),
+    };
     let water = edged::Look::Plain(assets.procedural[Mat::Water as usize].clone());
     let parts: Vec<_> = std::thread::scope(|s| {
         let at_work: Vec<_> = surfaces
@@ -1725,6 +1733,11 @@ pub(crate) fn regenerate(
         standing = rooms::stand(w, &mut collision, &mut commands, &mut meshes, &mut images, &assets);
     }
     commands.insert_resource(standing);
+    let stood = match &level {
+        Level::Procedural(w) => trees::stand(&w.trees, groves, &mut collision, &mut commands, &mut meshes, &assets.procedural[Mat::Plain as usize], lightmap.as_ref()),
+        Level::Maze { .. } => trees::Trees::default(),
+    };
+    commands.insert_resource(stood);
     // (What's drawn over the ground, found as its surfaces are: see
     // `effects::Decals`.)
     let decals = match &mut level {

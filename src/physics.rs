@@ -1279,10 +1279,20 @@ impl Physics {
     /// stands still where it's put, asleep (until something touches it)
     /// once what it stands on is in ([`Physics::settle`]).
     pub fn add_built(&mut self, shape: Shape, stuff: Stuff, pos: Vec3, rot: Quat, standing: bool) -> RigidBodyHandle {
+        self.add_as_heavy(shape, stuff, 1.0, pos, rot, standing)
+    }
+
+    /// [`Physics::add_built`], but only `share` as heavy as a solid one of
+    /// its stuff: a hollow thing, a panel of a vehicle's wreck.
+    pub fn add_light(&mut self, shape: Shape, stuff: Stuff, share: f32, pos: Vec3, rot: Quat) -> RigidBodyHandle {
+        self.add_as_heavy(shape, stuff, share, pos, rot, false)
+    }
+
+    fn add_as_heavy(&mut self, shape: Shape, stuff: Stuff, share: f32, pos: Vec3, rot: Quat, standing: bool) -> RigidBodyHandle {
         let mut body = RigidBodyBuilder::dynamic().pose(Pose::from_parts(pos, rot)).user_data(PROP).build();
         self.settings.tune(&mut body);
         let collider = collider(shape)
-            .density(stuff.density())
+            .density(stuff.density() * share)
             .friction(stuff.friction())
             .restitution(stuff.bounce())
             .collision_groups(groups(PROPS, PROPS | WORLD | CHARACTERS | VEHICLES | LIMBS));

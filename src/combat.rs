@@ -968,8 +968,9 @@ fn strike_wall(cubes: &mut Props, effects: &mut Effects, end: Vec3, dir: Vec3, w
     // A vehicle (boxes after the cubes'): sparks off it, no hole (it
     // may drive off), and it takes the shot, as a prop does.
     let vehicle = wall.body.is_some_and(|k| k as usize >= cubes.count());
-    if let Some(k) = wall.body {
-        cubes.harm(k, end, dir * 3.0, damage);
+    match wall.body {
+        Some(k) => cubes.harm(k, end, dir * 3.0, damage),
+        None => cubes.harm_world(wall.tri, end, dir * 3.0, damage),
     }
     let struck = wall.body.filter(|_| !vehicle).map_or(Struck::Wall, Struck::Prop);
     effects.impact(end, normal, dir, struck, !vehicle);

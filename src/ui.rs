@@ -209,8 +209,14 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, 
         (None, Some(kind)) if d.door && d.place.is_none() => (format!("No seat free in the {}", kind.name().to_lowercase()), String::new()),
         (None, Some(kind)) if d.door => {
             let driver = kind.seats().first().is_some_and(|s| Some(s.name) == d.place);
-            let others = if aimed && driver && d.others { "Look at another seat to get in there" } else { "" };
-            (format!("E  {} the {}{}", kind.get().0, kind.name().to_lowercase(), seat(driver)), others.to_string())
+            let others = if d.taking {
+                "Your ally there makes way"
+            } else if aimed && driver && d.others {
+                "Look at another seat to get in there"
+            } else {
+                ""
+            };
+            (format!("E  {} the {}{}", kind.get().0, kind.name().to_lowercase(), seat(driver && !d.taking)), others.to_string())
         }
         // (Not over its nose or its tail: there, its bonnet or its boot.)
         (None, Some(kind)) => match d.lid {
@@ -219,6 +225,8 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, 
         },
         (None, None) => return,
     };
+    // (In one with somewhere else to sit.)
+    let help = if d.kind.is_some() && d.change && !d.overturned { format!("{help} · U change seats") } else { help };
     // How much more it can take, as a bar going from green to red; on
     // fire, a warning.
     let worn = (d.health < 0.995 || d.burning).then(|| {
@@ -1231,7 +1239,7 @@ const CONTROLS: &[(&str, &[(&str, &str)])] = &[
     ("", &[("right click", "ride the javelin, call back energy balls, pick up with the gravity gun, wind in the ball's chain; otherwise spawn again (hold it), or use the tool")]),
     (
         "Things",
-        &[("Q", "spawn menu"), ("Z", "undo spawn / joint / change to the world"), ("E", "pick up / put down, get in / out of a vehicle, open its bonnet or boot"), ("P", "drive a creature")],
+        &[("Q", "spawn menu"), ("Z", "undo spawn / joint / change to the world"), ("E", "pick up / put down, get in / out of a vehicle, open its bonnet or boot"), ("U", "change seats in a vehicle"), ("P", "drive a creature")],
     ),
     ("", &[("M", "3D models"), ("F5", "new world"), ("Esc", "menu"), ("F1", "hide help")]),
 ];

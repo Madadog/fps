@@ -105,8 +105,25 @@ pub(super) fn wing(s: &mut Shape, x: (f32, f32), z: (f32, f32), y: (f32, f32), h
     }
 }
 
+/// Where along its axle the part of a kind's wheel that comes off is (its
+/// middle; m out from the wheel's own, towards +x).
+pub(super) fn rim_out(kind: Kind) -> f32 {
+    let h = kind.spec().wheel.1 * 0.5;
+    match kind {
+        Kind::Motorcycle => BIKE_DISC,
+        Kind::Sedan => h - 0.008,
+        Kind::Jeep => h - 0.035,
+        _ => 0.0,
+    }
+}
+
+/// How far out along the motorcycle's axle its brake's disc is.
+const BIKE_DISC: f32 = 0.074;
+
 /// A kind's tyre and its rim (a `back` wheel's, else a front one's), the
-/// axle along x.
+/// axle along x. The rim's what comes off: a car's is the cap over the
+/// wheel's outer face, as thin as a cap is, on the +x side (a wheel on the
+/// left has its turned about); the motorcycle's the brake's disc.
 pub(super) fn wheel(kind: Kind, back: bool) -> (Shape, Shape) {
     let (r, w) = kind.spec().wheel;
     let (mut tyre, mut rim) = (Shape::default(), Shape::default());
@@ -114,32 +131,32 @@ pub(super) fn wheel(kind: Kind, back: bool) -> (Shape, Shape) {
         return bike_wheel(back);
     }
     if kind == Kind::Sedan {
-        // The tyre, its shoulders rounded off, round a steel wheel; over
-        // that a cap either side (the rim that comes off): dished, slotted
-        // (so it's seen to turn), a boss in its middle.
+        // The tyre, its shoulders rounded off, round a steel wheel, a plain
+        // disc of it either side of the hub; over the outer one a cap (the
+        // rim that comes off): dished, slotted (so it's seen to turn), a
+        // boss in its middle.
         let h = w * 0.5;
         let bore = r * 0.58;
         lathe(&mut tyre, Vec3::ZERO, &[(-h, bore), (-h, r * 0.9), (-h * 0.7, r), (h * 0.7, r), (h, r * 0.9), (h, bore), (-h, bore)], 16, |_| c((28, 28, 30)));
-        tyre.tube(Vec3::X * -0.03, Vec3::X * 0.03, (bore, bore), 16, c((52, 52, 56)));
+        tyre.tube(Vec3::X * (0.03 - h), Vec3::X * (h - 0.03), (bore, bore), 16, c((52, 52, 56)));
         let face = [(h + 0.004, 0.0), (h + 0.004, 0.036), (h - 0.002, 0.046), (h - 0.005, 0.15), (h + 0.002, 0.168), (h + 0.002, bore - 0.004), (h - 0.012, bore + 0.003)];
-        let mut outline: Vec<(f32, f32)> = face.iter().map(|&(x, r)| (-x, r)).collect();
+        // (Its back, then its face from its edge in to the boss.)
+        let mut outline = vec![(h - 0.022, 0.0), (h - 0.022, bore + 0.003)];
         outline.extend(face.iter().rev());
-        let n = outline.len() - 1;
-        lathe(&mut rim, Vec3::ZERO, &outline, 16, |k| c(if k == 2 || k == n - 3 { (126, 128, 134) } else { METAL }));
-        for side in [-1.0f32, 1.0] {
-            for k in 0..8 {
-                let a = TAU * k as f32 / 8.0;
-                let at = |r: f32, da: f32| Vec3::new((h + 0.0005) * side, r * (a + da).cos(), r * (a + da).sin());
-                rim.quad([at(0.08, -0.16), at(0.08, 0.16), at(0.135, 0.13), at(0.135, -0.13)], Vec3::ZERO, c((18, 18, 20)));
-            }
+        lathe(&mut rim, Vec3::ZERO, &outline, 16, |k| c(if k == 5 { (126, 128, 134) } else { METAL }));
+        for k in 0..8 {
+            let a = TAU * k as f32 / 8.0;
+            let at = |r: f32, da: f32| Vec3::new(h + 0.0005, r * (a + da).cos(), r * (a + da).sin());
+            rim.quad([at(0.08, -0.16), at(0.08, 0.16), at(0.135, 0.13), at(0.135, -0.13)], Vec3::ZERO, c((18, 18, 20)));
         }
         return (tyre, rim);
     }
     if kind == Kind::Jeep {
         // A knobbly tyre: square-shouldered, the blocks of its tread in
         // two rows round it, each a half step on from the other's. In it a
-        // steel wheel, its middle sunk well in: a cap over the hub, five
-        // nuts round it, a flat ring with holes round it, the rim's flange.
+        // steel wheel, and over its outer face what comes off, its middle
+        // sunk well in: a cap over the hub, five nuts round it, a flat ring
+        // with holes round it, the rim's flange.
         let h = w * 0.5;
         let bore = r * 0.56;
         let carcass = r - 0.025;
@@ -152,27 +169,26 @@ pub(super) fn wheel(kind: Kind, back: bool) -> (Shape, Shape) {
                 tyre.cuboid(turn * Vec3::new(x, carcass + 0.01, 0.0), Vec3::new(0.06, 0.016, 0.035), turn, rubber);
             }
         }
-        tyre.tube(Vec3::X * -0.05, Vec3::X * 0.05, (bore, bore), 16, c((52, 52, 56)));
+        tyre.tube(Vec3::X * (0.075 - h), Vec3::X * (h - 0.075), (bore, bore), 16, c((52, 52, 56)));
         let face = [(h - 0.03, 0.0), (h - 0.03, 0.045), (h - 0.055, 0.06), (h - 0.055, 0.12), (h - 0.025, 0.15), (h - 0.025, 0.2), (h + 0.004, bore - 0.012), (h + 0.004, bore - 0.002), (h - 0.012, bore + 0.003)];
-        let mut outline: Vec<(f32, f32)> = face.iter().map(|&(x, r)| (-x, r)).collect();
+        // (Its back, then its face from its edge in to the cap.)
+        let mut outline = vec![(h - 0.07, 0.0), (h - 0.07, bore + 0.003)];
         outline.extend(face.iter().rev());
         let n = outline.len() - 2;
-        lathe(&mut rim, Vec3::ZERO, &outline, 16, |k| c(if k == 0 || k == n { METAL } else { (104, 106, 108) }));
-        for side in [-1.0f32, 1.0] {
-            for k in 0..5 {
-                let a = TAU * k as f32 / 5.0;
-                let at = |x: f32, r: f32| Vec3::new(x * side, r * a.cos(), r * a.sin());
-                rim.tube(at(h - 0.055, 0.09), at(h - 0.04, 0.09), (0.011, 0.011), 6, c(METAL));
-                // A hole, between two nuts.
-                let (a, hole) = (a + TAU / 10.0, at(h - 0.022, 0.0));
-                let round = |j: usize| {
-                    let t = TAU * j as f32 / 8.0;
-                    hole + Vec3::new(0.0, 0.175 * a.cos() + 0.018 * t.cos(), 0.175 * a.sin() + 0.018 * t.sin())
-                };
-                let middle = hole + Vec3::new(0.0, 0.175 * a.cos(), 0.175 * a.sin());
-                for j in 0..8 {
-                    rim.tri(middle, round(j), round(j + 1), middle - Vec3::X * side, c((18, 18, 20)));
-                }
+        lathe(&mut rim, Vec3::ZERO, &outline, 16, |k| c(if k == n { METAL } else { (104, 106, 108) }));
+        for k in 0..5 {
+            let a = TAU * k as f32 / 5.0;
+            let at = |x: f32, r: f32| Vec3::new(x, r * a.cos(), r * a.sin());
+            rim.tube(at(h - 0.055, 0.09), at(h - 0.04, 0.09), (0.011, 0.011), 6, c(METAL));
+            // A hole, between two nuts.
+            let (a, hole) = (a + TAU / 10.0, at(h - 0.022, 0.0));
+            let round = |j: usize| {
+                let t = TAU * j as f32 / 8.0;
+                hole + Vec3::new(0.0, 0.175 * a.cos() + 0.018 * t.cos(), 0.175 * a.sin() + 0.018 * t.sin())
+            };
+            let middle = hole + Vec3::new(0.0, 0.175 * a.cos(), 0.175 * a.sin());
+            for j in 0..8 {
+                rim.tri(middle, round(j), round(j + 1), middle - Vec3::X, c((18, 18, 20)));
             }
         }
         return (tyre, rim);
@@ -1230,8 +1246,9 @@ pub(super) fn jeep_ends(m: &mut Model, body: &mut Shape) {
     slab(gate, (-0.1, 0.1), (0.93, 1.11), (2.05, 2.08), c(DARK));
     gate.tube(v(0.0, 1.02, 2.08), v(0.0, 1.02, 2.17), (0.04, 0.04), 8, c(DARK));
     let (tyre, rim) = wheel(Kind::Jeep, false);
+    // (Its outer face, the one with the rim on, out behind.)
     for shape in [tyre, rim] {
-        gate.append(shape.turned(Quat::from_rotation_y(PI / 2.0)).moved(v(0.0, 1.02, 2.31)));
+        gate.append(shape.turned(Quat::from_rotation_y(-PI / 2.0)).moved(v(0.0, 1.02, 2.31)));
     }
 }
 
@@ -1631,10 +1648,11 @@ pub(super) fn lens(s: &mut Shape, at: Vec3, r: f32, out: f32, color: Color) {
     s.append(dome.turned(Quat::from_rotation_y(-out * PI / 2.0)).moved(at));
 }
 
-/// The motorcycle's wheel: a round-crowned tyre; in it the hub, the
-/// brake's disc on its right, drilled, and (a `back` one) the sprocket on
-/// its left; the rim (what comes off), its spokes laced to the hub's
-/// flanges, crossing from either side.
+/// The motorcycle's wheel: a round-crowned tyre on its rim, the rim's
+/// spokes laced to the hub's flanges, crossing from either side; the hub,
+/// and (a `back` one) the sprocket on its left. Apart from it, as a car's
+/// rim is, what comes off: the brake's disc on its right, drilled. (Not
+/// the rim and its spokes, as it was: that left the tyre round nothing.)
 pub(super) fn bike_wheel(back: bool) -> (Shape, Shape) {
     let (r, w) = MOTORCYCLE.wheel;
     let h = w * 0.5;
@@ -1646,14 +1664,15 @@ pub(super) fn bike_wheel(back: bool) -> (Shape, Shape) {
     lathe(&mut tyre, Vec3::ZERO, &hub, 12, |_| c(ALLOY));
     // The disc on its carrier, bolted on, drilled in two rings.
     lathe(&mut tyre, Vec3::ZERO, &[(0.058, 0.026), (0.058, 0.078), (0.072, 0.078), (0.072, 0.026), (0.058, 0.026)], 10, |_| c(DARK));
-    lathe(&mut tyre, Vec3::ZERO, &[(0.071, 0.074), (0.071, 0.135), (0.077, 0.135), (0.077, 0.074), (0.071, 0.074)], 24, |_| c((150, 150, 154)));
+    let (d0, d1) = (BIKE_DISC - 0.003, BIKE_DISC + 0.003);
+    lathe(&mut rim, Vec3::ZERO, &[(d0, 0.074), (d0, 0.135), (d1, 0.135), (d1, 0.074), (d0, 0.074)], 24, |_| c((150, 150, 154)));
     let round = |x: f32, r: f32, a: f32| Vec3::new(x, r * a.cos(), r * a.sin());
     for k in 0..12 {
         for (out, turn) in [(0.098, 0.0), (0.12, 0.26)] {
             let a = TAU * k as f32 / 12.0 + turn;
             let at = round(0.078, out, a);
             let (up, across) = (round(0.0, 0.005, a), round(0.0, 0.005, a + PI / 2.0));
-            tyre.quad([at - up - across, at - up + across, at + up + across, at + up - across], at - Vec3::X, c((20, 20, 22)));
+            rim.quad([at - up - across, at - up + across, at + up + across, at + up - across], at - Vec3::X, c((20, 20, 22)));
         }
     }
     for k in 0..5 {
@@ -1679,11 +1698,11 @@ pub(super) fn bike_wheel(back: bool) -> (Shape, Shape) {
     // the hub's flanges to its well, each leaning round the way the other
     // side's don't.
     let band = [(-0.07, 0.2), (-0.07, 0.226), (-0.064, 0.226), (-0.064, 0.214), (0.064, 0.214), (0.064, 0.226), (0.07, 0.226), (0.07, 0.2), (-0.07, 0.2)];
-    lathe(&mut rim, Vec3::ZERO, &band, 24, |_| c(CHROME));
+    lathe(&mut tyre, Vec3::ZERO, &band, 24, |_| c(CHROME));
     for k in 0..32 {
         let side = if k % 2 == 0 { -1.0 } else { 1.0 };
         let a = TAU * k as f32 / 32.0;
-        rim.tube(round(0.036 * side, 0.05, a + 0.32 * side), round(0.012 * side, 0.205, a), (0.0026, 0.0026), 4, c(CHROME));
+        tyre.tube(round(0.036 * side, 0.05, a + 0.32 * side), round(0.012 * side, 0.205, a), (0.0026, 0.0026), 4, c(CHROME));
     }
     (tyre, rim)
 }

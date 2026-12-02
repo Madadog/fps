@@ -1592,6 +1592,9 @@ pub struct Brain {
     /// and whether it's after somewhere to be (so stands its ground among
     /// them, as does one hunting).
     crowd: Crowd,
+    /// On foot in the way of a vehicle its own side is driving: which way
+    /// it steps out of its way ([`Brain::make_way`]).
+    aside: Option<Vec3>,
     bound: bool,
     progress: Vec3,
     /// Held back at the top of a drop this step; and, held back so going
@@ -1783,6 +1786,7 @@ impl Brain {
             check: 1.0,
             effort: 0.0,
             crowd: Crowd::default(),
+            aside: None,
             bound: false,
             progress: pos,
             at_edge: false,
@@ -1912,6 +1916,13 @@ impl Brain {
         (self.blow, self.aim, self.bombing) = (None, None, None);
         self.body.seat = Some(seat);
         self.route.clear();
+    }
+
+    /// Moved to another seat of the vehicle it's in (the player took its
+    /// own, or changed places with it): from now on it drives, or rides
+    /// along if `passenger`, where it's going thought out afresh.
+    pub fn changed_seat(&mut self, passenger: bool) {
+        (self.passenger, self.drive, self.alight) = (passenger, None, false);
     }
 
     /// Out of the vehicle it was in (got out, or thrown out): standing with
@@ -2811,6 +2822,7 @@ impl Brain {
             }
             return out;
         }
+        self.aside = self.make_way(s);
         // (Moved through a warp since it last thought, by a joint pulling
         // it, say: what it keeps goes with it.)
         self.moved(&s.world.warps);
@@ -3058,7 +3070,7 @@ impl Brain {
                     let along = f.flat(self.body.vel).normalize_or_zero();
                     out.attack = Some(Attack::Ram { who: t.who, damage: POUNCE * self.strength(cfg), throw: along * 5.0 + f.up() * 2.0 });
                 }
-                if self.body.grounded || self.body.swimming {
+                if self.leap_over() {
                     (self.act, self.body.vel) = (Act::Usual, Vec3::ZERO);
                 }
             }
@@ -3182,7 +3194,7 @@ impl Brain {
                 // (Half the stamping it does of itself.)
                 self.act = Act::WindUp(WIND_UP * 0.5);
             }
-            (Species::Hopper, Act::Usual) if self.body.grounded => (self.act, self.aim) = (Act::Crouch(CROUCH), Some(c.aim)),
+            (Species::Hopper, Act::Usual) if self.body.grounded || self.body.swimming => (self.act, self.aim) = (Act::Crouch(CROUCH), Some(c.aim)),
             (Species::Turtle, Act::Shell(_)) => self.act = Act::Usual,
             (Species::Turtle, _) => {
                 self.act = Act::Shell(f32::INFINITY);
@@ -3324,6 +3336,12 @@ impl Brain {
         }
         (self.cell, self.seen_through, self.look) = (None, None, 0.0);
         self.went = Some(self.went.map_or(m, |w| w.then(m)));
+    }
+
+    /// Moved about by someone else, in the gravity gun's hold or in
+    /// someone's hands: however fast it goes, it isn't walking.
+    pub fn borne(&self) -> bool {
+        self.held || self.carried.is_some()
     }
 
     /// Carried by the gravity gun at `vel`: through nothing, sliding along
@@ -3532,7 +3550,10 @@ impl Brain {
             self.lay_segments();
             went
         } else {
-            let held = self.round_crowd(s.world, &mut input);
+            let mut held = self.round_crowd(s.world, &mut input);
+            if self.step_aside(s.world, &mut input) {
+                held = 1.0;
+            }
             self.wary(s.world, &mut input);
             let speed = self.jump_ahead(s.world, &mut input, settings.walk_speed, dt) * held;
             let settings = PlayerSettings { walk_speed: speed, fly_speed: settings.fly_speed * held, ..settings };
@@ -3829,6 +3850,55 @@ impl Brain {
         near.out(Vec3::new(at.x.clamp(lo, hi), at.y, -2.0 * out))
     }
 
+    /// On foot, in the way of a vehicle coming that one of its own side's
+    /// driving (or anyone not against it: within [`GIVE_WAY`] seconds of
+    /// here as it's going, its path as wide as it is and a bit passing over
+    /// where this stands): the way to step out of its way, across its path
+    /// to the nearer side.
+    fn make_way(&self, s: &Senses) -> Option<Vec3> {
+        let b = &self.body;
+        if self.vehicle.is_some() || self.borne() || b.mode != MoveMode::Walk || !b.grounded || b.seat.is_some() {
+            return None;
+        }
+        let (pos, up) = (b.pos, b.up());
+        let mut soonest: Option<(f32, Vec3)> = None;
+        for car in &s.vehicles {
+            let Some(driver) = car.driver.filter(|d| Some(*d) != s.me) else { continue };
+            if s.find(driver).is_some_and(|t| self.side.hostile(t.side)) {
+                continue;
+            }
+            let vel = car.vel - up * car.vel.dot(up);
+            let speed = vel.length();
+            if speed < GIVE_WAY.1 {
+                continue;
+            }
+            let (dir, rel) = (vel / speed, pos - car.pos);
+            let (along, rise) = (rel.dot(dir), rel.dot(up));
+            let side = dir.cross(up);
+            let across = rel.dot(side);
+            let wide = car.kind.spec().boxes[0].half.x + GIVE_WAY.2;
+            if along < -1.0 || along > speed * GIVE_WAY.0 + 4.0 || across.abs() > wide || rise.abs() > 3.0 {
+                continue;
+            }
+            let when = along.max(0.0) / speed;
+            if soonest.is_none_or(|(t, _)| when < t) {
+                soonest = Some((when, side * if across < 0.0 { -1.0 } else { 1.0 }));
+            }
+        }
+        soonest.map(|(_, way)| way)
+    }
+
+    /// Stepping out of the way of a vehicle ([`Brain::make_way`]), whatever
+    /// it meant to do: `input` that way (still facing as it was). Whether
+    /// it is.
+    fn step_aside(&self, world: &CollisionWorld, input: &mut MoveInput) -> bool {
+        let Some(way) = self.aside else { return false };
+        let f = self.heading_frame(world);
+        let ((sin, cos), local) = (self.body.yaw.sin_cos(), f.local(way));
+        input.dir = Vec2::new(local.dot(Vec3::new(cos, 0.0, -sin)), local.dot(Vec3::new(-sin, 0.0, -cos))).normalize_or_zero();
+        true
+    }
+
     /// Walking along `input`, not into those standing in its way
     /// ([`Brain::crowd`]): `input` turned to go round them (still facing
     /// as it was), or none, with them all round the way ahead; and how much
@@ -3859,6 +3929,9 @@ impl Brain {
         {
             input.dir = Vec2::Y;
             pace = self.round_crowd(world, &mut input);
+        }
+        if self.step_aside(world, &mut input) {
+            pace = 1.0;
         }
         self.wary(world, &mut input);
         let (speed, fly_speed) = (self.jump_ahead(world, &mut input, speed, dt) * pace, speed * pace);
@@ -4504,6 +4577,17 @@ impl Brain {
         out.attack = Some(Attack::Shell { kind: ShellKind::Glob, from, vel, damage: SPIT.2 * self.strength(cfg) });
     }
 
+    /// A hopper's leap done: down on the ground, or into water (coming
+    /// down: one begun afloat is in the water yet as it starts). Still in
+    /// the air, it goes on as it was going (the water it left takes that
+    /// from a body: [`Player::coast`]).
+    fn leap_over(&mut self) -> bool {
+        let b = &mut self.body;
+        let done = b.grounded || (b.swimming && b.frame.rise(b.vel) <= 0.0);
+        b.coast |= !done;
+        done
+    }
+
     /// A hopper: it goes only in leaps. On the ground it waits a moment,
     /// crouches, and is off: at `quarry` if it's within a leap (over a wall,
     /// under an open sky), else along the way to it; in the air it comes
@@ -4528,7 +4612,7 @@ impl Brain {
                     let throw = along * 5.0 + f.up() * 2.0;
                     out.attack = Some(Attack::Ram { who: t.who, damage: POUNCE * self.strength(cfg), throw });
                 }
-                if self.body.grounded || self.body.swimming {
+                if self.leap_over() {
                     self.act = Act::Usual;
                     let rest = if quarry.is_some() { HOP_REST.0 } else { HOP_REST.1 };
                     self.rest = rand(rng, rest.0, rest.1);
@@ -4558,7 +4642,10 @@ impl Brain {
                 out.sound = Some(Sound::Leap);
             }
             _ => {
-                if self.rest > 0.0 || !self.body.grounded {
+                // (Afloat, it leaps as from the ground: out of the water, if
+                // the bank's within a leap, or on across it.)
+                let afloat = self.body.swimming;
+                if self.rest > 0.0 || !(self.body.grounded || afloat) {
                     return;
                 }
                 let goal = match quarry {
@@ -4572,6 +4659,12 @@ impl Brain {
                     }
                     None => self.idle_goal(s, rng),
                 };
+                // (With nowhere to be, it doesn't stay in the water: off
+                // towards where it was last on its feet, or any way at all.)
+                let goal = goal.or_else(|| {
+                    let any = self.body.frame.out(Quat::from_rotation_y(rand(rng, 0.0, TAU)) * Vec3::NEG_Z) * reach;
+                    afloat.then(|| self.cell.map_or(pos + any, |c| s.level.cell_floor(c)))
+                });
                 match goal {
                     Some(goal) => (self.act, self.aim) = (Act::Crouch(CROUCH), Some(goal)),
                     None => self.rest = 0.5,
@@ -6023,6 +6116,10 @@ fn think(
 /// way: a little beyond where the two are moved apart ([`keep_apart`]), and
 /// more in the way the nearer it is, wholly so at that.
 const IN_WAY: (f32, f32) = (0.8, 0.95);
+/// One on foot makes way for a vehicle its side's driving that'd be on it
+/// within this long (s), going at least this fast (m/s), its path taken
+/// for this much wider than it is each side (m).
+const GIVE_WAY: (f32, f32, f32) = (2.0, 2.0, 1.0);
 
 /// Those standing in a creature's way: the way to each (across the ground,
 /// as long as it's in the way: 0 to 1), the most in the way of them.
@@ -6743,7 +6840,7 @@ fn animate(
         c.anim += dt;
         let (side, species) = (b.colour, b.species);
         let f = b.body.frame;
-        let moving = across(f, b.body.vel).0 > 0.3;
+        let moving = across(f, b.body.vel).0 > 0.3 && !b.borne();
         // (Its pictures are in its frame, which it stands in: facing the
         // camera, as the camera's turned in that; standing up along its up,
         // turned about it to face the camera.)
@@ -6756,7 +6853,7 @@ fn animate(
         };
         if species == Species::Centipede {
             // Up walls too.
-            let moving = b.body.vel.length() > 0.3;
+            let moving = b.body.vel.length() > 0.3 && !b.borne();
             for (k, (&sprite, segment)) in c.sprites.iter().zip(&b.segments).enumerate() {
                 let Ok((mut tf, mut material)) = sprites.get_mut(sprite) else { continue };
                 // The legs ripple down the body.
@@ -7819,7 +7916,7 @@ mod tests {
     /// got into.
     fn car_at(at: Vec3, id: u32) -> Car {
         let entity = Entity::from_raw_u32(id).unwrap();
-        Car { entity, kind: Kind::Sedan, pos: Vec3::new(at.x, 0.0, at.z), rot: Quat::IDENTITY, up: Vec3::Y, fit: true, free: true, claimed: None, driver: None, aboard: Vec::new(), room: 0, riders: Vec::new(), boxes: 0..0 }
+        Car { entity, kind: Kind::Sedan, pos: Vec3::new(at.x, 0.0, at.z), rot: Quat::IDENTITY, up: Vec3::Y, fit: true, free: true, claimed: None, driver: None, aboard: Vec::new(), room: 0, riders: Vec::new(), boxes: 0..0, vel: Vec3::ZERO }
     }
 
     /// `seconds` of `brain` thinking, the player at `player` and `cars`
@@ -7838,6 +7935,42 @@ mod tests {
             senses.targets.extend_from_slice(others);
             senses.vehicles = cars(k as f32 * DT);
             brain.think(&mut senses, cfg, &mut rng, DT);
+        }
+    }
+
+    #[test]
+    fn those_on_foot_step_out_of_the_way_of_a_vehicle_their_side_is_driving() {
+        let cfg = EnemySettings { sight: 0.0, ..default() };
+        let mut far = Player::default();
+        far.pos = Vec3::new(300.0, HALF + RADIUS, 300.0);
+        let stood = |side: Side, x: f32| Brain::new(Species::Walker, Vec3::new(x, HALF + RADIUS, 0.0), 1.0, &mut Rng::new(1)).with_side(side);
+        // The player driving at an ally standing a little left of its path,
+        // 15 m ahead: off to the left of it, till it's clear; an enemy
+        // stays where it is (to be run down), and so does anyone with the
+        // car standing, going the other way, going by well to one side, or
+        // too far off yet.
+        let coming = |vel: Vec3, at: Vec3| Car { free: false, driver: Some(Who::Player), aboard: vec![Who::Player], vel, ..car_at(at, 7) };
+        let car = coming(Vec3::NEG_Z * 12.0, Vec3::new(0.0, 0.0, 15.0));
+        let mut ally = stood(Side::Ally, -0.4);
+        think_with_cars(&mut ally, &cfg, &far, &|_| vec![car.clone()], 1.0);
+        assert!(ally.body.pos.x < -1.8, "an ally at {}", ally.body.pos);
+        let x = ally.body.pos.x;
+        think_with_cars(&mut ally, &cfg, &far, &|_| vec![car.clone()], 1.0);
+        assert!(ally.aside.is_none() && ally.body.pos.x < x + 1.0, "clear of it, at {}", ally.body.pos);
+        let mut right = stood(Side::Ally, 0.4);
+        think_with_cars(&mut right, &cfg, &far, &|_| vec![car.clone()], 1.0);
+        assert!(right.body.pos.x > 1.8, "one to its right at {}", right.body.pos);
+        let still = [
+            ("an enemy", Side::Enemy, car.clone()),
+            ("standing", Side::Ally, coming(Vec3::ZERO, Vec3::new(0.0, 0.0, 15.0))),
+            ("going away", Side::Ally, coming(Vec3::Z * 12.0, Vec3::new(0.0, 0.0, 15.0))),
+            ("going by", Side::Ally, coming(Vec3::NEG_Z * 12.0, Vec3::new(4.0, 0.0, 15.0))),
+            ("far off", Side::Ally, coming(Vec3::NEG_Z * 12.0, Vec3::new(0.0, 0.0, 60.0))),
+        ];
+        for (name, side, car) in still {
+            let mut b = stood(side, -0.4);
+            think_with_cars(&mut b, &cfg, &far, &|_| vec![car.clone()], DT);
+            assert!(b.aside.is_none(), "{name}: at {}", b.body.pos);
         }
     }
 
@@ -9019,6 +9152,48 @@ mod tests {
         for _ in 0..(5.0 / DT) as usize {
             let mut senses = Senses::new(&mut world, &roofed, &player, None);
             assert!(spitter.think(&mut senses, &cfg, &mut rng, DT).attack.is_none(), "spat through the wall");
+        }
+    }
+
+    #[test]
+    fn hoppers_leap_out_of_water() {
+        // A pool 3 m deep and 8 m across in a floor: a hopper afloat in the
+        // middle of it, after someone on the bank, is out of it in a leap
+        // or two (it used to float there for good: it leapt only off the
+        // ground); and so is one with no one to go for.
+        let (current, _) = maze_world(false, 2);
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let quad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+        let mut tris = Vec::new();
+        tris.extend(quad(at(-4.0, -3.0, -50.0), at(-4.0, -3.0, 50.0), at(4.0, -3.0, 50.0), at(4.0, -3.0, -50.0)));
+        for side in [-1.0f32, 1.0] {
+            let (near, far) = (4.0 * side, 200.0 * side);
+            tris.extend(quad(at(near.min(far), 0.0, -50.0), at(near.min(far), 0.0, 50.0), at(near.max(far), 0.0, 50.0), at(near.max(far), 0.0, -50.0)));
+            let wall = quad(at(near, -3.0, -50.0), at(near, -3.0, 50.0), at(near, 0.0, 50.0), at(near, 0.0, -50.0));
+            tris.extend(wall.map(|[a, b, c]| if side > 0.0 { [a, b, c] } else { [a, c, b] }));
+        }
+        let cfg = EnemySettings::default();
+        for alerted in [true, false] {
+            let mut world = CollisionWorld::new(tris.clone(), 2.0);
+            world.water = -0.3;
+            let mut rng = Rng::new(4);
+            let player = player_at(Vec3::new(12.0, 0.0, 0.0));
+            let mut hopper = Brain::new(Species::Hopper, Vec3::new(0.0, -0.7, 0.0), 1.0, &mut rng);
+            let (mut swam, mut out_at) = (false, None);
+            for k in 0..1200 {
+                if alerted {
+                    hopper.alert(Who::Player);
+                }
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                hopper.think(&mut senses, &cfg, &mut rng, DT);
+                swam |= hopper.body.swimming;
+                if hopper.body.grounded && hopper.body.pos.y > 0.5 {
+                    out_at = Some(k);
+                    break;
+                }
+            }
+            assert!(swam, "alerted {alerted}: never in the water");
+            assert!(out_at.is_some(), "alerted {alerted}: still in the water at {} ({:?})", hopper.body.pos, hopper.act);
         }
     }
 

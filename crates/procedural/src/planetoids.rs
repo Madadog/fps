@@ -576,6 +576,7 @@ fn tree(b: &mut Builder, base: Vec3, up: Vec3, height: f32, (leaf, conifer): (Li
     let bark = vary(srgb(0.40, 0.29, 0.19), rng, 0.15);
     let r = (height * 0.045).max(0.14);
     let leaf = vary(leaf, rng, 0.16);
+    let mark = b.mark();
     tube(b, Mat::Plain, base - up * 0.5, base + up * height * if conifer { 0.3 } else { 0.5 }, (r, r * 0.8), 6, bark, true);
     if conifer {
         for tier in 0..3 {
@@ -586,6 +587,7 @@ fn tree(b: &mut Builder, base: Vec3, up: Vec3, height: f32, (leaf, conifer): (Li
     } else {
         blob(b, base + up * height * 0.64, height * 0.34, leaf, rng);
     }
+    b.grown(mark, base, up, height);
 }
 
 /// The space the planetoids are put in: the shell round it, if any.

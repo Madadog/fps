@@ -119,14 +119,35 @@ impl Prop {
 pub struct Scrap {
     age: f32,
     life: f32,
-    /// What it breaks into, hurt at all: which piece it is of those its
-    /// prop came apart into ([`ShardLook::splinters`]).
-    of: (Arc<Vec<ShardLook>>, usize),
+    /// Until it's this old (s) nothing breaks it: a piece of what a blast
+    /// broke isn't broken again by the same blast, or by landing from it.
+    sturdy: f32,
+    /// What it breaks into, hurt at all.
+    of: Splinters,
+}
+
+/// What a scrap breaks into: as the piece it is of those its prop came
+/// apart into ([`ShardLook::splinters`]); or, a piece of something else (a
+/// vehicle's wreck: [`Props::scrap`]), the fragments made for it.
+enum Splinters {
+    Shard(Arc<Vec<ShardLook>>, usize),
+    Made(Arc<Vec<Splinter>>),
+}
+
+/// A fragment of a scrap that's a piece of something other than a prop: how
+/// it looks, where its middle is from the scrap's, and how far it reaches.
+pub struct Splinter {
+    pub mesh: Handle<Mesh>,
+    pub material: Handle<StandardMaterial>,
+    pub middle: Vec3,
+    pub half: Vec3,
 }
 
 /// No more scraps than this lie about at once: a prop broken with as many
 /// about already breaks into pieces that are only seen.
 const SCRAPS: usize = 96;
+/// How long a scrap that's a piece of a wreck takes no harm (s).
+const STURDY: f32 = 1.5;
 /// A scrap bigger than [`SPLINTERS`].0 (m, its longest side) breaks into
 /// .1 fragments of itself, a smaller one into .2.
 const SPLINTERS: (f32, usize, usize) = (0.5, 3, 2);
@@ -238,9 +259,15 @@ pub struct Props {
     speeds: HashMap<RigidBodyHandle, Vec3>,
     meshes: HashMap<([u32; 4], Stuff), Handle<Mesh>>,
     shards: HashMap<([u32; 4], Stuff, Way), Arc<Vec<ShardLook>>>,
+    /// How many scraps lie about (as of the last frame's breaking).
+    lying: usize,
     /// A new world's surfaces being made on another thread (a big world's
     /// take a while): props hold still until they're in.
     surfaces: Option<Arc<OnceLock<(Plots, Plots)>>>,
+    /// Blows to the world's own triangles and blasts, this frame, for what
+    /// of the world takes harm ([`Props::harm_world`], [`Props::blast_world`]).
+    pub struck: Vec<(u32, Vec3, Vec3, f32)>,
+    pub blasts: Vec<(Vec3, f32, f32)>,
 }
 
 /// The world's surfaces as the simulation has them: a mesh for each plot
@@ -291,6 +318,23 @@ impl Props {
     /// [`CollisionWorld::boxes`]: if it's a vehicle's, the vehicle takes it.
     pub fn dent(&mut self, body: u32, point: Vec3, damage: f32) {
         self.harm(body, point, Vec3::ZERO, damage);
+    }
+
+    /// A blow of `damage` at `point` to triangle `tri` of the world's,
+    /// along `blow` (m/s): for whatever of the world takes harm (a tree:
+    /// [`crate::trees`]) to take, if it's a triangle of that.
+    pub fn harm_world(&mut self, tri: Option<u32>, point: Vec3, blow: Vec3, damage: f32) {
+        if let Some(tri) = tri.filter(|_| damage > 0.0 && self.struck.len() < 256) {
+            self.struck.push((tri, point, blow, damage));
+        }
+    }
+
+    /// A blast at `at` reaching `radius`, of `damage` at its middle:
+    /// likewise.
+    pub fn blast_world(&mut self, at: Vec3, radius: f32, damage: f32) {
+        if self.blasts.len() < 64 {
+            self.blasts.push((at, radius, damage));
+        }
     }
 
     /// A blow of `damage` at `point` to box `body` of
@@ -362,6 +406,49 @@ impl Props {
     /// stuff: see [`crate::prop_looks`]).
     pub(crate) fn mesh(&mut self, meshes: &mut Assets<Mesh>, shape: Shape, stuff: Stuff) -> Handle<Mesh> {
         self.meshes.entry((key(shape), stuff)).or_insert_with(|| meshes.add(prop_looks::mesh(shape, stuff))).clone()
+    }
+
+    /// A piece of something that's no prop (a vehicle's wreck) as a scrap:
+    /// a box `size` across at `at`, going at `vel` and turning at `spin`,
+    /// of steel but only `share` as heavy (a panel's hollow), lasting
+    /// `life` seconds; hurt at all once it's had a moment, it breaks into
+    /// `splinters` (with none, it doesn't break). What it looks like is
+    /// the caller's to hang on it (children of the entity given back). None
+    /// if as many scraps lie about as may, or no more pieces may be made
+    /// this frame: then it's for the caller to throw it as a piece that's
+    /// only seen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scrap(
+        &mut self,
+        commands: &mut Commands,
+        assets: &PropAssets,
+        gibs: &mut crate::effects::Gibs,
+        (size, share): (Vec3, f32),
+        (at, rot): (Vec3, Quat),
+        (vel, spin): (Vec3, Vec3),
+        life: f32,
+        splinters: Arc<Vec<Splinter>>,
+    ) -> Option<Entity> {
+        if self.lying >= SCRAPS || gibs.left() == 0 {
+            return None;
+        }
+        let (shape, stuff) = (Shape::Box(size.max(Vec3::splat(0.02))), Stuff::Steel);
+        let body = self.physics.add_light(shape, stuff, share, at, rot);
+        if let Some(b) = self.physics.world.bodies.get_mut(body) {
+            b.set_linvel(vel, true);
+            b.set_angvel(spin, true);
+        }
+        let health = if splinters.is_empty() { f32::INFINITY } else { f32::MIN_POSITIVE };
+        let prop = Prop { body, shape, stuff, health };
+        let scrap = Scrap { age: 0.0, life, sturdy: STURDY, of: Splinters::Made(splinters) };
+        // (A prop's material, as every prop has, though there's no mesh
+        // here for it: its looks are its children.)
+        let seen = (MeshMaterial3d(assets.look(stuff, false)), Transform::from_translation(at).with_rotation(rot), Visibility::default());
+        let made = commands.spawn((MazeEntity, prop, seen, scrap)).id();
+        self.owner.insert(body, made);
+        gibs.spend(1);
+        self.lying += 1;
+        Some(made)
     }
 
     /// What `shape` made of `stuff` comes apart into (made once for each
@@ -1192,13 +1279,14 @@ fn break_props(
     mut rng: Local<Option<crate::maze::Rng>>,
 ) {
     let mut lying = scraps.iter().len();
+    state.lying = lying;
     let hits = std::mem::take(&mut state.hits);
     let Some(assets) = assets.filter(|_| settings.prop_damage) else { return };
     let rng = rng.get_or_insert_with(|| crate::maze::Rng::new(0xC2A7E));
     let mut broken = Vec::new();
     for (e, _, blow, damage) in hits {
         let Ok(mut prop) = props.get_mut(e) else { continue };
-        if !prop.health.is_finite() || broken.iter().any(|(b, _)| *b == e) {
+        if !prop.health.is_finite() || broken.iter().any(|(b, _)| *b == e) || scraps.get(e).is_ok_and(|s| s.age < s.sturdy) {
             continue;
         }
         prop.health -= damage;
@@ -1221,8 +1309,19 @@ fn break_props(
         // A scrap goes in splinters: the fragments of itself made ready
         // with it, from where they were in it (as many as may be made),
         // only seen (or there'd be no end of it).
-        if let Ok(scrap) = scraps.get(e) {
-            let splinters = &scrap.of.0[scrap.of.1].splinters;
+        if let Ok(Scrap { of: Splinters::Made(splinters), .. }) = scraps.get(e) {
+            for piece in splinters.iter().take(gibs.budget(splinters.len())) {
+                let out = solid.rot * piece.middle;
+                let vel = solid.vel + blow * 0.5 + out.normalize_or(up) * (1.0 + unit(rng)) + up * (0.5 + unit(rng));
+                let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 20.0;
+                let debris = crate::effects::Debris::new(vel, spin, piece.half.min_element().max(0.01), 3.0 + 2.0 * unit(rng), false);
+                let look = (Mesh3d(piece.mesh.clone()), MeshMaterial3d(piece.material.clone()));
+                crate::effects::tear_off(&mut commands, &mut gibs, look, Transform::IDENTITY, (solid.pos + out, solid.rot), debris);
+            }
+            continue;
+        }
+        if let Ok(Scrap { of: Splinters::Shard(of, k), .. }) = scraps.get(e) {
+            let splinters = &of[*k].splinters;
             for piece in splinters.iter().take(gibs.budget(splinters.len())) {
                 let out = solid.rot * piece.middle;
                 let at = solid.pos + out;
@@ -1281,7 +1380,7 @@ fn break_props(
                 // (Whatever hurts it at all breaks it.)
                 let prop = Prop { body, shape: scrap, stuff, health: f32::MIN_POSITIVE };
                 let seen = (Mesh3d(outside), MeshMaterial3d(look.clone()), Transform::from_translation(at).with_rotation(solid.rot));
-                let made = commands.spawn((MazeEntity, prop, seen, Scrap { age: 0.0, life, of: (of.clone(), k) })).id();
+                let made = commands.spawn((MazeEntity, prop, seen, Scrap { age: 0.0, life, sturdy: 0.0, of: Splinters::Shard(of.clone(), k) })).id();
                 if let Some(cut) = cut {
                     commands.spawn((cut, Transform::IDENTITY, ChildOf(made)));
                 }

@@ -1125,7 +1125,10 @@ pub fn place(
         let base = if normal.dot(up) > 0.5 { point + up * 0.03 } else { point + normal * 2.5 };
         let sky = p1 + player.up() * 40.0;
         return tries(base, 0.5).find_map(|pos| {
-            let v = Vehicle::new(vehicle, pos, rot);
+            // (A helicopter's skids clear of a slope: let down onto it.)
+            let mut v = Vehicle::new(vehicle, pos, rot);
+            v.pos += up * v.sunk(world, up);
+            let pos = v.pos;
             let clear = v.boxes().all(|b| {
                 let (ps, pb) = closest_segment_box(p0, sky, &b);
                 (player.mode == MoveMode::Noclip || ps.distance(pb) > RADIUS + 0.05) && !physics::overlaps(world, &b, &mut scratch)

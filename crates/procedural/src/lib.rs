@@ -1056,6 +1056,9 @@ pub struct World {
     /// [`World::panes`] and [`World::lamps`] are its own.
     pub buildings: Vec<building::Building>,
     pub built: Vec<building::Built>,
+    /// Its trees, each with what of the world is its own
+    /// ([`mesh::Tree`]).
+    pub trees: Vec<mesh::Tree>,
     /// Which way is down in it: straight down everywhere, but in a world
     /// with masses of its own ([`pull`]).
     pub pull: pull::Field,
@@ -1124,6 +1127,7 @@ fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary:
     World {
         buildings: std::mem::take(&mut b.buildings),
         built: std::mem::take(&mut b.built),
+        trees: std::mem::take(&mut b.trees),
         meshes: b.bufs,
         collision: b.collision,
         decals: b.decals,
@@ -1227,6 +1231,30 @@ pub fn generate(s: &ProcSettings, seed: u64) -> Result<World, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worlds_trees_know_what_of_it_is_their_own() {
+        for (name, settings) in variants() {
+            let w = generate(&settings, 5).expect("a world");
+            let plain = &w.meshes[mesh::Mat::Plain as usize];
+            let mut last = (0, 0, 0);
+            for t in &w.trees {
+                // Each after the last, all there; what's drawn and solid of
+                // it by its trunk and crown, none of it the ground's.
+                assert!(t.corners.start >= last.0 && t.indices.start >= last.1 && t.solid.start >= last.2 && !t.corners.is_empty() && !t.solid.is_empty(), "{name}");
+                last = (t.corners.end, t.indices.end, t.solid.end);
+                let near = |p: Vec3| {
+                    let along = (p - t.base).dot(t.up);
+                    (-0.6..=t.height * 1.3).contains(&along) && (p - t.base - t.up * along).length() < t.height * 0.5
+                };
+                assert!(plain.positions[t.corners.start as usize..t.corners.end as usize].iter().all(|p| near(Vec3::from(*p))), "{name}: drawn");
+                assert!(plain.indices[t.indices.start as usize..t.indices.end as usize].iter().all(|i| t.corners.contains(i)), "{name}: indices");
+                assert!(w.collision[t.solid.start as usize..t.solid.end as usize].iter().flatten().all(|p| near(*p)), "{name}: solid");
+            }
+        }
+        let w = generate(&ProcSettings { kind: Kind::Terrain, ..ProcSettings::default() }, 5).expect("a terrain");
+        assert!(w.trees.len() > 50);
+    }
 
     fn variants() -> Vec<(String, ProcSettings)> {
         let mut v = Vec::new();

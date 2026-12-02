@@ -298,6 +298,7 @@ pub fn fly(
                     commands.entity(entity).despawn();
                 }
                 None => {
+                    cubes.harm_world(hit.tri, tip, vel * 0.1, owner.damage);
                     commands.entity(entity).remove::<Arrow>().insert((rest, Stuck { age: 0.0 }));
                 }
             }

@@ -908,7 +908,7 @@ fn creatures_run_down_whoever_theyre_after_and_go_round_their_own() {
             on = near < 0.4;
         });
         assert!(a.beaten && hits.len() >= 2, "{kind:?}: {} goes, hit {hits:?}", a.passes);
-        assert!(hits.iter().all(|s| *s > crate::gravity::CRUSH && *s < RAM + 2.0), "{kind:?}: hit at {hits:?} m/s");
+        assert!(hits.iter().all(|s| *s > crate::gravity::CRUSH && *s <= kind.spec().top + 0.5), "{kind:?}: hit at {hits:?} m/s");
     }
     // Someone of its own standing in its way: round them, not into them,
     // on to where it's going.
@@ -922,6 +922,88 @@ fn creatures_run_down_whoever_theyre_after_and_go_round_their_own() {
         nearest = nearest.min(gap(v, friend));
     });
     assert!(nearest > 0.5 && (goal.at - v.pos).xz().length() < ARRIVE.0 * 1.5, "came within {nearest} m of them, ended at {}", v.pos);
+}
+
+#[test]
+fn a_helicopter_put_on_a_slope_is_lifted_till_its_skids_are_clear_of_it() {
+    // Level ground: where it's put. A slope rising to one side (and one
+    // rising ahead): the skid (or the ends) on the high side would be
+    // under it; lifted by what it says, none of it is.
+    let mut level = floor(Vec::new());
+    let v = Vehicle::new(Kind::Helicopter, Vec3::ZERO, Quat::IDENTITY);
+    assert_eq!(v.sunk(&mut level.world, Vec3::Y), 0.0);
+    for rise in [Vec3::new(0.35, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.3), Vec3::new(-0.2, 0.0, -0.25)] {
+        let at = |x: f32, z: f32| Vec3::new(x, rise.x * x + rise.z * z, z);
+        let (a, b, c, d) = (at(-100.0, -100.0), at(100.0, -100.0), at(100.0, 100.0), at(-100.0, 100.0));
+        let mut rig = Rig::new(vec![[a, c, b], [a, d, c]]);
+        let mut v = Vehicle::new(Kind::Helicopter, Vec3::ZERO, Quat::IDENTITY);
+        let lift = v.sunk(&mut rig.world, Vec3::Y);
+        assert!(lift > 0.2 && lift < 1.5, "{rise}: lifted {lift}");
+        v.pos += Vec3::Y * lift;
+        assert_eq!(v.sunk(&mut rig.world, Vec3::Y), 0.0, "{rise}");
+        // (And no higher than it needs: a little less, and it's in again.)
+        v.pos -= Vec3::Y * 0.06;
+        assert!(v.sunk(&mut rig.world, Vec3::Y) > 0.0, "{rise}");
+    }
+}
+
+#[test]
+fn creatures_drive_flat_out_between_trees_and_not_into_water() {
+    // Open ground: as fast as it goes, near enough, stopping where it's
+    // going all the same.
+    for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep] {
+        let mut rig = floor(Vec::new());
+        let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+        let mut a = Autopilot::default();
+        let goal = Goal { at: Vec3::new(0.0, 0.0, -600.0), vel: Vec3::ZERO, how: Approach::Stop(ARRIVE.0) };
+        let mut fastest = 0.0f32;
+        drive_for(&mut v, &mut rig, goal, &[], &mut a, 45.0, |v, _| fastest = fastest.max(v.vel.length()));
+        assert!(fastest > kind.spec().top * 0.85, "{kind:?}: {fastest} m/s at most, of {}", kind.spec().top);
+        assert!((goal.at - v.pos).xz().length() < ARRIVE.0 * 1.5 && v.vel.length() < 0.5 && !a.beaten, "{kind:?}: ended at {} going {}", v.pos, v.vel);
+    }
+    // Trunks in rows across its way, a gap in each wide enough for it,
+    // not in line: through them without touching one, and on to where
+    // it's going.
+    let trunk = |x: f32, z: f32| block(Vec3::new(x - 0.25, -0.3, z - 0.25), Vec3::new(x + 0.25, 4.0, z + 0.25));
+    let mut trunks = Vec::new();
+    let mut at = Vec::new();
+    for (z, gap) in [(-30.0, 5.0), (-55.0, -6.0), (-80.0, 2.0)] {
+        for k in -12..=12 {
+            let x = k as f32 * 1.5;
+            if (x - gap).abs() > 2.4 {
+                trunks.extend(trunk(x, z));
+                at.push(Vec3::new(x, 0.0, z));
+            }
+        }
+    }
+    for kind in [Kind::Sedan, Kind::Jeep] {
+        let mut rig = floor(trunks.clone());
+        let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
+        let mut a = Autopilot::default();
+        let goal = Goal { at: Vec3::new(0.0, 0.0, -110.0), vel: Vec3::ZERO, how: Approach::Stop(ARRIVE.0) };
+        let mut nearest = f32::INFINITY;
+        drive_for(&mut v, &mut rig, goal, &[], &mut a, 60.0, |v, _| {
+            let near = at.iter().map(|t| v.boxes().map(|b| closest_segment_box(*t, *t + Vec3::Y * 2.0, &b)).map(|(p, q)| p.distance(q)).fold(f32::INFINITY, f32::min));
+            nearest = nearest.min(near.fold(f32::INFINITY, f32::min));
+        });
+        assert!(nearest > 0.3 && (goal.at - v.pos).xz().length() < ARRIVE.0 * 1.5 && !a.beaten, "{kind:?}: within {nearest} m of a trunk's middle, ended at {} beaten {}", v.pos, a.beaten);
+    }
+    // Water across its way too deep to drive through (the ground dips
+    // under it from 20 m on): it doesn't go in; shallow enough, it does
+    // (and with no water there, down the step and on).
+    for (depth, wet, goes) in [(1.0, true, false), (0.2, true, true), (1.0, false, true)] {
+        let mut tris = block(Vec3::new(-200.0, -3.0, -20.0), Vec3::new(200.0, 0.0, 200.0));
+        tris.extend(block(Vec3::new(-200.0, -3.0, -400.0), Vec3::new(200.0, -depth, -20.0)));
+        let mut rig = Rig::new(tris);
+        rig.world.water = if wet { 0.0 } else { f32::NEG_INFINITY };
+        let mut v = Vehicle::new(Kind::Jeep, Vec3::ZERO, Quat::IDENTITY);
+        let mut a = Autopilot::default();
+        let goal = Goal { at: Vec3::new(0.0, 0.0, -80.0), vel: Vec3::ZERO, how: Approach::Stop(ARRIVE.0) };
+        let mut furthest = 0.0f32;
+        drive_for(&mut v, &mut rig, goal, &[], &mut a, 40.0, |v, _| furthest = furthest.min(v.pos.z));
+        assert_eq!(furthest < -40.0, goes, "water {depth} m deep: got to {furthest}, beaten {}", a.beaten);
+        assert!(goes || (furthest > -20.0 && a.beaten), "water {depth} m deep: got to {furthest}, beaten {}", a.beaten);
+    }
 }
 
 #[test]
@@ -2032,6 +2114,78 @@ fn passengers_go_in_by_their_own_doors_and_ride_along_without_driving() {
     frames(&mut w, &[], 2);
     frame(&mut w, &[KeyCode::KeyE]);
     assert!(w.resource::<Driving>().seat == 0 && w.resource::<Driving>().boarding.is_some_and(|b| b.seat == 0));
+}
+
+#[test]
+fn the_player_changes_seats_with_an_ally_and_takes_one_looked_at() {
+    // An ally driving the sedan, the player in beside it (the driver's
+    // seat taken: the nearest, by the right front door).
+    let (mut w, e) = by_a_sedan(1.5, -0.3, Vec::new());
+    let ally = walker_by(&mut w, (-1.5, -0.3), e, true);
+    brain(&mut w, ally).side = Side::Ally;
+    frame(&mut w, &[]);
+    while w.get::<Ride>(e).unwrap().crew.iter().any(|c| c.boarding.is_some()) {
+        frame(&mut w, &[]);
+    }
+    frame(&mut w, &[KeyCode::KeyE]);
+    until_done(&mut w, &[]);
+    frame(&mut w, &[]);
+    let seats = |w: &World| (w.resource::<Driving>().seat, w.get::<Ride>(e).unwrap().player, w.get::<Ride>(e).unwrap().crew.iter().map(|c| c.seat).collect::<Vec<_>>());
+    assert_eq!(seats(&w), (1, Some(1), vec![0]));
+    assert!(w.resource::<Driving>().change);
+    // U: into the driver's seat, the ally into the one left, riding along
+    // from now on; the player drives.
+    frame(&mut w, &[KeyCode::KeyU]);
+    assert_eq!(seats(&w), (0, Some(0), vec![1]));
+    assert!(brain(&mut w, ally).passenger && brain(&mut w, ally).vehicle == Some(e));
+    let v = w.get::<Ride>(e).unwrap().v.clone();
+    assert!(w.resource::<Player>().eye().distance(v.seat_at(0).eye) < 1e-3 && brain(&mut w, ally).body.eye().distance(v.seat_at(1).eye) < 1e-3);
+    frame(&mut w, &[KeyCode::KeyW]);
+    assert!(w.get::<Ride>(e).unwrap().controls.throttle > 0.0 && w.get::<Ride>(e).unwrap().driven);
+    // U again (from the driver's seat: the next one along): back as they
+    // were, the ally driving.
+    frame(&mut w, &[KeyCode::KeyU]);
+    assert_eq!(seats(&w), (1, Some(1), vec![0]));
+    assert!(!brain(&mut w, ally).passenger);
+    // An enemy's seat isn't changed to, nor one a creature's still getting
+    // into.
+    let (mut w, e) = by_a_sedan(6.0, 6.0, Vec::new());
+    let enemy = walker_by(&mut w, (-1.5, -0.3), e, true);
+    frame(&mut w, &[]);
+    assert!(w.get::<Ride>(e).unwrap().allied_seats(&[(enemy, Side::Enemy)]).is_empty());
+    assert!(w.get::<Ride>(e).unwrap().allied_seats(&[(enemy, Side::Ally)]).is_empty(), "still getting in");
+    while w.get::<Ride>(e).unwrap().crew.iter().any(|c| c.boarding.is_some()) {
+        frame(&mut w, &[]);
+    }
+    assert_eq!(w.get::<Ride>(e).unwrap().allied_seats(&[(enemy, Side::Ally)]), [0]);
+    // From beside it, looking straight at the seat an ally's in: E takes
+    // it, the ally moving to the nearest free one (behind it); looking
+    // elsewhere, the nearest free one as ever.
+    for aimed in [true, false] {
+        let (mut w, e) = by_a_sedan(6.0, 6.0, Vec::new());
+        let ally = walker_by(&mut w, (-1.5, -0.3), e, true);
+        brain(&mut w, ally).side = Side::Ally;
+        frame(&mut w, &[]);
+        while w.get::<Ride>(e).unwrap().crew.iter().any(|c| c.boarding.is_some()) {
+            frame(&mut w, &[]);
+        }
+        let v = w.get::<Ride>(e).unwrap().v.clone();
+        {
+            let mut p = w.resource_mut::<Player>();
+            p.pos = Vec3::new(-1.5, HALF + RADIUS, -0.3);
+            let to = (v.seat_at(0).hips + Vec3::Y * AIM_SEAT_UP - p.eye()).normalize();
+            (p.yaw, p.pitch) = if aimed { ((-to.x).atan2(-to.z), to.y.asin()) } else { (0.0, 0.0) };
+        }
+        frame(&mut w, &[]);
+        assert_eq!(w.resource::<Driving>().taking, aimed);
+        frame(&mut w, &[KeyCode::KeyE]);
+        let ride = w.get::<Ride>(e).unwrap();
+        let crew: Vec<usize> = ride.crew.iter().map(|c| c.seat).collect();
+        match aimed {
+            true => assert!(w.resource::<Driving>().seat == 0 && crew == [2] && brain(&mut w, ally).passenger, "{crew:?}"),
+            false => assert!(w.resource::<Driving>().seat == 2 && crew == [0], "in seat {}, {crew:?}", w.resource::<Driving>().seat),
+        }
+    }
 }
 
 #[test]
@@ -3290,7 +3444,7 @@ fn the_helicopters_beacons_flash_while_it_runs_and_its_blades_follow_its_rotor()
 /// three pieces).
 fn fake_assets() -> VehicleAssets {
     let mut a = assets(&mut |_| Handle::default(), &mut |_| Handle::default());
-    a.wreck = std::array::from_fn(|_| (0..3).map(|k| (Handle::default(), Vec3::X * k as f32, Vec3::splat(0.3))).collect());
+    a.wreck = std::array::from_fn(|_| (0..3).map(|k| ((Handle::default(), Vec3::X * k as f32, Vec3::splat(0.3)), vec![(Handle::default(), Vec3::X * k as f32, Vec3::splat(0.1))])).collect());
     a
 }
 

@@ -250,7 +250,7 @@ use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetra
 use crate::combat::{self, Combat, Weapon, WeaponSet};
 use crate::gravity::{CRUSH, Grip, blow};
 use crate::spawn::{LIFT, LIFT_STEP};
-use crate::props::{PhysicsSet, Props};
+use crate::props::{PhysicsSet, Props, Splinter};
 use crate::effects::{Burst, Debris, Effects, Gibs, Struck};
 use crate::enemies::{Creature, Hitbox, Side, Who};
 use crate::maze::Rng;
@@ -1488,6 +1488,25 @@ impl Vehicle {
         let mut v = Vehicle::new(kind, pos, rot);
         v.stand_in(field);
         v
+    }
+
+    /// How far it must be lifted (along `up`) for its skids to be clear of
+    /// the ground it's put on: they aren't among its boxes, and on a slope
+    /// one put with its middle on the ground has an end of a skid well
+    /// under it, where it's held fast. Nothing for those without skids
+    /// (wheels have their springs), or on ground level enough.
+    pub fn sunk(&self, world: &mut CollisionWorld, up: Vec3) -> f32 {
+        const OVER: f32 = 2.0;
+        let mut deepest = 0.0f32;
+        for &(at, half) in self.spec().under {
+            for z in [-half.z, 0.0, half.z] {
+                let foot = self.pos + self.rot * Vec3::new(at.x, at.y - half.y, at.z + z);
+                if let Some((t, _)) = world.raycast_static(foot + up * OVER, foot) {
+                    deepest = deepest.max(OVER * (1.0 - t));
+                }
+            }
+        }
+        if deepest < 0.01 { 0.0 } else { deepest + 0.02 }
     }
 
     /// Its frame ([`Vehicle::frame`]) set upright for where it is now, as
@@ -3185,44 +3204,118 @@ impl Vehicle {
         // Feeling from its nose for walls (not the ground rising): ahead, a
         // little either way, and towards where it's going; and under where
         // it'll be for the ground (over ground that curves, round its curve).
-        let feel = FEEL.0 + FEEL.1 * speed.max(0.0);
+        // (As far as it takes to stop from the speed it's going.)
+        let feel = FEEL.0 + FEEL.1 * speed.max(0.0) + speed.max(0.0).powi(2) / (2.0 * ARRIVE.2);
         // (The skateboard's lower and higher besides: [`Kind::feelers`].)
         let nose_at = |high: f32| self.pos + heading * Vec3::new(0.0, high, main.at.z - main.half.z - 0.15);
         let nose = nose_at(0.8);
-        let mut wall = |dir: Vec3| {
-            let mut feel_at = |nose: Vec3| world.ray(nose, nose + dir * feel).filter(|h| f.rise(h.normal).abs() < 0.6).map_or(feel, |h| h.t * feel);
-            self.kind.feelers().iter().map(|&high| feel_at(nose_at(high))).fold(feel, f32::min)
+        // A lane along `dir` as wide as it is, `far` long: how far along it's
+        // clear of walls (a tree's trunk, a vehicle standing there, a prop),
+        // felt for from its nose's middle and corners, and of water too deep
+        // to drive through ([`WADE`]: the ground under it, here and there
+        // along it).
+        // (A trunk's thinner than the feelers are apart: they're moved across
+        // a little each time, and what the last two times found is kept.)
+        a.phase = (a.phase + 1) % 3;
+        let shift = (a.phase as f32 - 1.0) / 6.0;
+        let lanes = [-1.0, -0.5, 0.0, 0.5, 1.0].map(|side| side + shift);
+        let wide = main.half.x + LANE;
+        let (level, water) = (world.pull.level(), world.water);
+        let lane = |world: &mut CollisionWorld, dir: Vec3, far: f32| {
+            let across = dir.cross(up);
+            let mut clear = far;
+            for side in lanes {
+                for &high in self.kind.feelers() {
+                    let from = nose_at(high) + across * (side * wide);
+                    if let Some(h) = world.ray(from, from + dir * clear).filter(|h| f.rise(h.normal).abs() < 0.6) {
+                        clear = clear.min(h.t * clear);
+                    }
+                }
+            }
+            if level && water > -1.0e9 {
+                let n = (clear / WADE.1).ceil().clamp(2.0, 8.0);
+                for k in 1..=n as usize {
+                    let along = clear * k as f32 / n;
+                    let over = nose + dir * along + up * 6.0;
+                    if world.raycast_static(over, over - up * 16.0).is_some_and(|(t, _)| over.y - t * 16.0 < water - WADE.0) {
+                        clear = (along - clear / n).max(0.0);
+                        break;
+                    }
+                }
+            }
+            clear
         };
         let turned = |dir: Vec3, turn: f32| Quat::from_axis_angle(up, turn) * dir;
-        let (left, ahead, right) = (wall(turned(fwd, 0.4)), wall(fwd), wall(turned(fwd, -0.4)));
         let there = f.flat(d).normalize_or(fwd);
-        // Something in the way there: round it, to whichever side's clearer,
-        // that side kept to until the way there's clear again.
-        if wall(there) >= feel.min(dist - 1.0) {
-            a.round = 0.0;
-        } else if a.round == 0.0 {
-            a.round = if wall(turned(there, 0.8)) >= wall(turned(there, -0.8)) { 1.0 } else { -1.0 };
+        // The way there, if a lane that way's clear (of walls, water and
+        // those it keeps clear of) as far as it looks; else whichever way
+        // either side of it gets it furthest on: between the trees, past
+        // whoever stands there.
+        let need = feel.min((dist - 1.0).max(1.0));
+        let beside = |world: &CollisionWorld, dir: Vec3| Self::in_the_way(&world.pull, clear, (nose, dir, up), main.half.x, need).0;
+        let first = if a.round < 0.0 { -1.0 } else { 1.0 };
+        let moved = speed.max(0.0) * dt;
+        let kept = |was: &mut [f32; 2], now: f32| {
+            let least = now.min(was[0] - moved).min(was[1] - 2.0 * moved);
+            *was = [now, was[0]];
+            least
+        };
+        // (Only while it's headed the same way: what was found is along that.)
+        if (wrap(want - a.toward)).abs() > 0.05 {
+            a.straight = [f32::INFINITY; 2];
         }
+        a.toward = want;
+        let straight = kept(&mut a.straight, lane(world, there, need)).min(beside(world, there));
+        let mut best = (0.0, straight);
+        if straight < need - 0.05 {
+            // (The nearest to the way there that's clear as far as it
+            // looks, the side it's going round by already first; with
+            // none, the one that takes it furthest on.)
+            let worth = |turn: f32, open: f32| open * (0.3 + 0.7 * turn.cos()) * if turn * a.round > 0.0 { 1.2 } else { 1.0 };
+            'ways: for turn in WAYS {
+                for side in [first, -first] {
+                    let dir = turned(there, turn * side);
+                    let open = lane(world, dir, need).min(beside(world, dir));
+                    if open >= need - 0.05 {
+                        best = (turn * side, open);
+                        break 'ways;
+                    }
+                    if worth(turn * side, open) > worth(best.0, best.1) + 0.5 {
+                        best = (turn * side, open);
+                    }
+                }
+            }
+        }
+        a.round = if best.0 == 0.0 { 0.0 } else { f32::signum(best.0) };
+        let ahead = kept(&mut a.ahead, lane(world, fwd, feel)).max(0.0);
         let (over, above) = along_ground(&world.pull, nose + up * 0.5, nose + fwd * (2.0 + 0.5 * speed.max(0.0)) + up * 0.5);
         let ground = world.raycast_static(over, over - above * (1.3 + DROP)).is_some();
         // Those it keeps clear of, in its way.
         let (them, dodge) = Self::in_the_way(&world.pull, clear, (nose, fwd, up), main.half.x, feel);
-        // How fast: no faster than lets it stop short of where it's going
-        // (if it stops there), round the turn it's taking, and short of a
-        // wall or those in its way; not over a drop.
-        let want = want + a.round * 1.2;
+        // How fast: as fast as it goes, but no faster than lets it stop
+        // short of where it's going (if it stops there), round the turn
+        // it's taking, and short of a wall or those in its way (nothing
+        // there as far as it'd take to stop: no slower for that); not over
+        // a drop.
+        let want = want + best.0;
         let off = wrap(want - self.yaw());
-        let top = if ram { (s.top * CRUISE).min(RAM) } else { s.top * CRUISE };
+        let top = s.top;
         let arrive = if matches!(goal.how, Approach::Stop(_)) { (2.0 * ARRIVE.1 * (dist - short).max(0.0)).sqrt() } else { top };
-        let round = (top * (1.0 - off.abs() / PI).powi(2)).max(4.0);
-        let room = (2.0 * ARRIVE.2 * (ahead.min(them) - 2.0).max(0.0)).sqrt();
-        let go = if ground { top.min(arrive).min(round).min(if them < ahead { room } else { room.max(1.5) }) } else { 0.0 };
+        let round = (top * (1.0 - off.abs() / VEER.0).max(0.0).powi(2)).max(VEER.1);
+        let room = |open: f32| if open >= feel - 0.05 { f32::INFINITY } else { (2.0 * ARRIVE.2 * (open - 2.0).max(0.0)).sqrt() };
+        let go = if ground { top.min(arrive).min(round).min(room(them)).min(room(ahead).max(1.5)) } else { 0.0 };
         // Steering towards it (or round what's in the way), away from a wall
         // ahead (the way it's going round, or to the clearer side), and round
         // those in its way.
         let mut steer = self.steer_toward(want);
         if ahead < feel {
-            let away = if a.round != 0.0 { -a.round } else if left > right { -1.0 } else { 1.0 };
+            let away = if a.round != 0.0 {
+                -a.round
+            } else if lane(world, turned(fwd, 0.4), feel) > lane(world, turned(fwd, -0.4), feel) {
+                -1.0
+            } else {
+                1.0
+            };
             steer += away * 2.0 * (1.0 - ahead / feel);
         }
         c.steer = (steer + 1.5 * dodge).clamp(-1.0, 1.0);
@@ -3412,6 +3505,9 @@ pub fn parking(world: &mut CollisionWorld, start: Vec3, facing: Vec3, kinds: &[K
                         let at = at + up * lift;
                         let mut v = Vehicle::new(kind, at, rot);
                         v.stand_in(&world.pull);
+                        // (Skids clear of a slope: let down onto it.)
+                        v.pos += up * v.sunk(world, up);
+                        let at = v.pos;
                         others(world, &parked, None);
                         // (Nor over or under one parked already: the
                         // skateboard's low enough to go under a motorcycle.)
@@ -3676,7 +3772,7 @@ pub enum Approach {
 /// since, near it (s); running someone down, whether it's close to them
 /// now and how many times it's gone by them; and whether it's given up on
 /// getting there (or on running them down).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Autopilot {
     stuck: f32,
     backing: f32,
@@ -3687,27 +3783,62 @@ pub struct Autopilot {
     close: bool,
     passes: u32,
     pub beaten: bool,
+    /// Which way across its feelers are moved this time; how far ahead of
+    /// it was clear the last two times, and along the way it's going (the
+    /// yaw `toward`).
+    phase: u8,
+    ahead: [f32; 2],
+    straight: [f32; 2],
+    toward: f32,
 }
 
-/// Running someone down: no faster than this (m/s); within the first of them
+impl Default for Autopilot {
+    fn default() -> Self {
+        Autopilot {
+            stuck: 0.0,
+            backing: 0.0,
+            round: 0.0,
+            tries: 0,
+            nearest: None,
+            since: 0.0,
+            close: false,
+            passes: 0,
+            beaten: false,
+            phase: 0,
+            ahead: [f32::INFINITY; 2],
+            straight: [f32::INFINITY; 2],
+            toward: 0.0,
+        }
+    }
+}
+
+/// Running someone down (as fast as it goes): within the first of them
 /// (m) it's on them, and once it's further than the second again it's gone
 /// by; so many goes and it gives up (gets out to fight on foot).
-const RAM: f32 = 16.0;
 const RAM_BY: (f32, f32) = (3.5, 14.0);
 const RAM_GOES: u32 = 3;
 
 /// How creatures drive ([`Vehicle::autopilot`]): they stop this far short of
 /// where they're going (m), slowing for it no harder than this (m/s²), and
-/// short of a wall ahead as hard as this (m/s²); they go no faster than this
-/// share of its top speed, and look ahead for walls this far, and so much
+/// short of a wall ahead as hard as this (m/s²); they go as fast as it does
+/// with the way clear, and look ahead for walls this far, and so much
 /// further for each m/s (m); a drop deeper than this ahead is no way to go
 /// (m).
 const ARRIVE: (f32, f32, f32) = (6.0, 4.0, 6.0);
 /// A creature driving waits for those on their way to ride along with it
 /// while they're within this of it (m), for at most this long (s).
 const WAIT: (f32, f32) = (14.0, 6.0);
-const CRUISE: f32 = 0.7;
 const FEEL: (f32, f32) = (5.0, 0.8);
+/// A lane it looks along for a way through is this much wider than it is,
+/// each side (m). The ways it tries either side of the way there (radians).
+const LANE: f32 = 0.3;
+const WAYS: [f32; 7] = [0.12, 0.25, 0.4, 0.6, 0.85, 1.15, 1.45];
+/// It doesn't drive into water deeper than this (m), looked for along a
+/// lane no further apart than this (m).
+const WADE: (f32, f32) = (0.35, 6.0);
+/// Turning this far (radians) or further from the way it's going, it goes
+/// no faster than this (m/s); less far, faster, up to as fast as it goes.
+const VEER: (f32, f32) = (1.3, 5.0);
 const DROP: f32 = 2.5;
 /// Getting nowhere for this long while trying (s), it backs up for this
 /// long (s) and tries again; nearer than the fourth (m), going round and
@@ -3801,6 +3932,13 @@ impl Piece {
             self.swing *= -BANG;
         }
     }
+}
+
+/// How a rim sits on a wheel `x` to the side of its vehicle's middle: made
+/// for a wheel on the right (its face towards +x), turned about for one on
+/// the left.
+fn rim_turn(x: f32) -> Transform {
+    Transform::from_rotation(if x < 0.0 { Quat::from_rotation_y(PI) } else { Quat::IDENTITY })
 }
 
 /// A wheel's rim (on the wheel, as its entity is): its middle and half
@@ -4145,6 +4283,24 @@ impl Ride {
         !self.occupied(k) && (self.v.kind != Kind::Motorcycle || k == 0 || self.occupied(0))
     }
 
+    /// The seats the player may take over from whoever's in them: those of
+    /// creatures on the player's side (`sides`: who's on which), sat there
+    /// (not getting in or out).
+    fn allied_seats(&self, sides: &[(Entity, Side)]) -> Vec<usize> {
+        let settled = |c: &&Crew| c.boarding.is_none() && !c.kneeling && c.out.is_none();
+        let ally = |c: &&Crew| sides.iter().any(|(e, s)| *e == c.who && *s == Side::Ally);
+        self.crew.iter().filter(settled).filter(ally).map(|c| c.seat).collect()
+    }
+
+    /// Whoever's in seat `from` (a creature) moved to seat `to`, at once:
+    /// in the driver's seat it drives from now on, in another it rides
+    /// along. Who it was.
+    fn reseat(&mut self, from: usize, to: usize) -> Option<Entity> {
+        let crew = self.crew.iter_mut().find(|c| c.seat == from)?;
+        (crew.seat, crew.pilot, crew.waited) = (to, Autopilot::default(), 0.0);
+        Some(crew.who)
+    }
+
     /// The seats that may be got into ([`Ride::open`]).
     pub fn open_seats(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.v.kind.seats().len()).filter(|k| self.open(*k))
@@ -4262,6 +4418,10 @@ pub struct Driving {
     /// (its engine's running).
     pub place: Option<&'static str>,
     pub others: bool,
+    /// Near one: the seat E would get into is one of the player's own
+    /// side's, who'd make way. In one: there's a seat to change to with U.
+    pub taking: bool,
+    pub change: bool,
     pub running: bool,
     pub speed: f32,
     pub height: f32,
@@ -4326,6 +4486,8 @@ pub struct Car {
     pub room: usize,
     pub riders: Vec<Entity>,
     pub boxes: std::ops::Range<usize>,
+    /// How it's going.
+    pub vel: Vec3,
 }
 
 impl Car {
@@ -4379,7 +4541,7 @@ pub fn cars<'a>(rides: impl Iterator<Item = (Entity, &'a Ride)>, cubes: &Props, 
             let behind = r.occupied(0) || claimed_by.is_some();
             let room = (1..v.kind.seats().len()).filter(|k| !r.occupied(*k) && (v.kind != Kind::Motorcycle || behind)).count();
             let room = if still { room } else { 0 };
-            Car { entity: e, kind: v.kind, pos: v.pos, rot: v.rot, up: v.up(), fit, free, claimed: claimed_by, driver, aboard, room, riders, boxes }
+            Car { entity: e, kind: v.kind, pos: v.pos, rot: v.rot, up: v.up(), fit, free, claimed: claimed_by, driver, aboard, room, riders, boxes, vel: v.vel }
         })
         .collect()
 }
@@ -4821,7 +4983,7 @@ pub struct VehicleAssets {
     needle: Handle<Mesh>,
     /// Per kind, its wreck's pieces: each one's mesh (in the vehicle's
     /// frame), its middle and how far it reaches.
-    wreck: [Vec<(Handle<Mesh>, Vec3, Vec3)>; 6],
+    wreck: [Vec<(WreckPiece, Vec<WreckPiece>)>; 6],
     /// The arthropod's legs (as it usually is, and as first drawn): a
     /// thigh, from its hip along z to its knee, and a shin, from its knee
     /// along z to the tip of its foot (each hinged about its x); the flash
@@ -5102,7 +5264,7 @@ pub fn still_model(commands: &mut Commands, assets: &VehicleAssets, kind: Kind, 
     let s = v.spec();
     for (n, &(x, z)) in s.wheels.iter().enumerate() {
         let wheel = part(&assets.wheels[k][(n >= s.wheels.len() / 2) as usize], &assets.base, Transform::from_xyz(x, s.wheel.0, z), root);
-        part(&assets.rims[k], &assets.base, Transform::default(), wheel);
+        part(&assets.rims[k], &assets.base, rim_turn(x), wheel);
     }
     if kind == Kind::Helicopter {
         let main = part(&assets.rotor, &assets.base, Transform::from_translation(HUB), root);
@@ -5180,7 +5342,7 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
         .iter()
         .zip(s.wheels)
         .map(|(&wheel, &(x, z))| {
-            let entity = part(&assets.rims[k], &assets.base, Transform::default(), wheel);
+            let entity = part(&assets.rims[k], &assets.base, rim_turn(x), wheel);
             let (middle, half) = (Vec3::new(x, s.wheel.0, z), Vec3::new(s.wheel.1 * 0.5, s.wheel.0, s.wheel.0));
             Rim { entity, middle, half, harm: 0.0, off: false }
         })
@@ -5399,6 +5561,25 @@ fn drive(
     let near_ride = near.and_then(|(e, _)| rides.get(e).ok()).filter(|_| driving.vehicle.is_none());
     let open: Vec<usize> = near_ride.map_or(Vec::new(), |(_, r)| r.open_seats().collect());
     let pick = near_ride.and_then(|(_, r)| choose_seat(&r.v, &open, player.pos, Some(player.sight()), settings.seat_pick));
+    // Looked straight at, a seat one of the player's own side is in: that
+    // one, taken over from them (they move to one that's free, the nearest
+    // to theirs, or with none free get out).
+    let held: Vec<usize> = near_ride.map_or(Vec::new(), |(_, r)| r.allied_seats(&sides));
+    let take = near_ride.filter(|_| settings.seat_pick == SeatPick::Aimed && !held.is_empty()).and_then(|(_, r)| {
+        let all: Vec<usize> = open.iter().chain(&held).copied().collect();
+        aimed_seat(&r.v, &all, player.sight()).filter(|k| held.contains(k))
+    });
+    let pick = take.or(pick);
+    driving.taking = take.is_some();
+    // In one: the seats there are to change to with U, free ones and
+    // those of the player's own side (who change places). (Not onto the
+    // motorcycle's pillion leaving no one to ride behind.)
+    let change: Vec<usize> = driving.vehicle.and_then(|e| rides.get(e).ok()).map_or(Vec::new(), |(_, r)| {
+        let allies = r.allied_seats(&sides);
+        let free = (0..r.v.kind.seats().len()).filter(|k| !r.occupied(*k) && (r.v.kind != Kind::Motorcycle || *k == 0));
+        free.chain(allies).filter(|k| *k != driving.seat).collect()
+    });
+    driving.change = !change.is_empty();
     driving.others = open.len() > 1;
     driving.near = near_ride.map(|(_, r)| r.v.kind);
     driving.door = near_ride.is_some_and(|(_, r)| r.v.way_in(player.pos).is_some());
@@ -5418,6 +5599,30 @@ fn drive(
     // out: the body's left be.)
     // (Not lying limp, nor dead; nor getting in or out already.)
     let busy = player.limp || player.dead || driving.boarding.is_some() || driving.kneeling;
+    // U, in one: to another seat. The one looked straight at, if one is;
+    // else, riding along, the driver's; else the next one along. Whoever's
+    // in it (one of the player's own side) takes the seat left.
+    if keys.just_pressed(KeyCode::KeyU) && player.free.is_none() && !busy
+        && let Some(e) = driving.vehicle
+        && let Ok((_, mut ride)) = rides.get_mut(e)
+    {
+        let from = driving.seat;
+        let next = || change.iter().copied().filter(|k| *k > from).min().or(change.iter().copied().min());
+        let to = aimed_seat(&ride.v, &change, player.sight()).or(change.contains(&0).then_some(0)).or_else(next);
+        match to {
+            Some(to) => {
+                if let Some(who) = ride.reseat(to, from)
+                    && let Ok((_, mut c)) = creatures.get_mut(who)
+                {
+                    c.brain.changed_seat(from > 0);
+                }
+                (driving.seat, ride.player) = (to, Some(to));
+                player.seat = Some(ride.v.seat_at(to));
+                sfx.cue(Sound::Door, Some(ride.v.pos + ride.v.up()), 0.5, 1.2);
+            }
+            None => driving.note = Some(("No seat to change to".to_string(), 2.0)),
+        }
+    }
     if keys.just_pressed(KeyCode::KeyE) && !hands.took_e && player.free.is_none() && !busy {
         // Lying the wrong way up, near it or in it: turned back over.
         let upset = driving.vehicle.or(near.map(|(e, _)| e)).filter(|e| rides.get(*e).is_ok_and(|(_, r)| r.v.overturned() && !r.v.flipping()));
@@ -5494,6 +5699,34 @@ fn drive(
                     } else if !v.room_to_stand(&mut world) {
                         driving.note = Some(("No room to stand on it".to_string(), 2.0));
                     } else if let Some(seat) = pick {
+                        // (Whoever's in it moves over, or gets out.)
+                        if take == Some(seat)
+                            && let Ok((_, mut ride)) = rides.get_mut(e)
+                        {
+                            let v = &ride.v;
+                            let to = open.iter().copied().min_by(|a, b| {
+                                let d = |k: usize| v.seat_at(k).hips.distance(v.seat_at(seat).hips);
+                                d(*a).total_cmp(&d(*b))
+                            });
+                            let out = v.way_out(&mut world, seat).unwrap_or(v.pos + v.up() * 2.5);
+                            match to {
+                                Some(to) => {
+                                    if let Some(who) = ride.reseat(seat, to)
+                                        && let Ok((_, mut c)) = creatures.get_mut(who)
+                                    {
+                                        c.brain.changed_seat(to > 0);
+                                    }
+                                }
+                                None => {
+                                    if let Some(crew) = ride.crew.iter_mut().find(|c| c.seat == seat) {
+                                        // (Out at once: put out as the crews
+                                        // are next seated.)
+                                        crew.out = Some(out);
+                                    }
+                                }
+                            }
+                        }
+                        let Ok((_, ride)) = rides.get(e) else { return };
                         (driving.vehicle, driving.seat) = (Some(e), seat);
                         driving.heading = ride.v.yaw();
                         // (On foot from here: what was being ridden's let go
@@ -6043,7 +6276,7 @@ fn wear(
     time: Res<Time>,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
-    assets: Option<Res<VehicleAssets>>,
+    (assets, looks): (Option<Res<VehicleAssets>>, Option<Res<crate::props::PropAssets>>),
     mut props: ResMut<Props>,
     mut world: ResMut<CollisionWorld>,
     mut player: ResMut<Player>,
@@ -6086,7 +6319,7 @@ fn wear(
                 step_out(&mut player, &world, v, out, v.vel);
                 driving.vehicle = None;
             }
-            let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
+            let mut b = Breaking { commands: &mut commands, assets: &assets, props: &mut props, looks: looks.as_deref(), effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
             fall_apart(&mut b, e, ride);
             continue;
         }
@@ -6116,7 +6349,7 @@ fn wear(
                 }
             }
             let apart = ride.apart.unwrap_or_else(|| rng.below(WRECK_APART.1) < WRECK_APART.0);
-            let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
+            let mut b = Breaking { commands: &mut commands, assets: &assets, props: &mut props, looks: looks.as_deref(), effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
             ride.break_parts(&mut b, true);
             // (Most of the time the blast leaves no wreck: it's in pieces
             // there and then, flung from where it was hit.)
@@ -6139,13 +6372,13 @@ fn wear(
                 step_out(&mut player, &world, v, out, Vec3::ZERO);
                 driving.vehicle = None;
             }
-            let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
+            let mut b = Breaking { commands: &mut commands, assets: &assets, props: &mut props, looks: looks.as_deref(), effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
             fall_apart(&mut b, e, ride);
             continue;
         }
         // Its parts, worn where it's been hit.
         if ride.wrecked.is_none() {
-            let mut b = Breaking { commands: &mut commands, assets: &assets, effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
+            let mut b = Breaking { commands: &mut commands, assets: &assets, props: &mut props, looks: looks.as_deref(), effects: &mut effects, gibs: &mut gibs, sfx: &mut sfx, rng };
             ride.break_parts(&mut b, false);
         }
         // Smoke from the engine, pale then black; flames; a wreck's from
@@ -6182,6 +6415,10 @@ fn wear(
 struct Breaking<'a, 'w, 's> {
     commands: &'a mut Commands<'w, 's>,
     assets: &'a VehicleAssets,
+    /// The props, and their looks (if they're made yet): a wreck's pieces
+    /// are scraps among them ([`fall_apart`]).
+    props: &'a mut Props,
+    looks: Option<&'a crate::props::PropAssets>,
     effects: &'a mut Effects,
     gibs: &'a mut Gibs,
     sfx: &'a mut Sfx,
@@ -6301,12 +6538,20 @@ impl Ride {
             }
             r.off = true;
             let side = rot * Vec3::X * if r.middle.x < 0.0 { -1.0 } else { 1.0 };
-            let at = pos + rot * r.middle + side * r.half.x;
+            // (From where it is on its wheel: its own middle, not the
+            // wheel's.)
+            let out = shapes::rim_out(self.v.kind);
+            let at = pos + rot * r.middle + side * out;
             let roll = vel + side * (1.0 + b.unit()) + rot * Vec3::Z * (b.unit() - 0.5) * 3.0;
-            let debris = Debris::new(roll, side * 12.0, r.half.y * 0.55, 6.0 + 2.0 * b.unit(), false);
+            // (As big as it is: a cap just inside its tyre, the motorcycle's
+            // disc a good deal smaller than its wheel.)
+            let radius = r.half.y * if self.v.kind == Kind::Motorcycle { 0.4 } else { 0.55 };
+            let debris = Debris::new(roll, side * 12.0, radius, 6.0 + 2.0 * b.unit(), false);
             b.commands.entity(r.entity).despawn();
             let look = (Mesh3d(b.assets.rims[self.v.kind as usize].clone()), MeshMaterial3d(b.assets.base.clone()));
-            crate::effects::tear_off(b.commands, b.gibs, look, Transform::IDENTITY, (at, rot), debris);
+            let turn = rim_turn(r.middle.x);
+            let offset = turn.with_translation(turn.rotation * Vec3::X * -out);
+            crate::effects::tear_off(b.commands, b.gibs, look, offset, (at, rot), debris);
             b.effects.burst(Burst::Sparks, at, side);
         }
     }
@@ -6842,7 +7087,10 @@ const BUILDS: [fn() -> Vec<Part>; 7] = [motorcycle, sedan, jeep, helicopter, art
 #[derive(Resource)]
 struct Wrecks(Arc<OnceLock<[Pieces; 6]>>);
 
-type Pieces = Vec<(Shape, Vec3, Vec3)>;
+/// A wreck's shell in pieces: each's shape, middle and reach, and the
+/// fragments of it that it breaks into in its turn (as a scrap, hurt:
+/// [`fall_apart`]), each likewise.
+type Pieces = Vec<(Shape, Vec3, Vec3, Vec<(Shape, Vec3, Vec3)>)>;
 
 fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     commands.insert_resource(assets(&mut |m| meshes.add(m), &mut |m| materials.add(m)));
@@ -6875,7 +7123,10 @@ fn wrecks(
 ) {
     let soon = !props.dents.is_empty() || combat.covered > 0.0 || rides.iter().any(|r| r.health < 1.0 || r.wrecked.is_some());
     let Some(pieces) = (if soon { Some(made.0.wait()) } else { made.0.get() }) else { return };
-    assets.wreck = std::array::from_fn(|k| pieces[k].iter().map(|(shape, c, h)| (meshes.add(shape.clone().mesh()), *c, *h)).collect());
+    assets.wreck = std::array::from_fn(|k| {
+        let mut made = |(shape, c, h): &(Shape, Vec3, Vec3)| (meshes.add(shape.clone().mesh()), *c, *h);
+        pieces[k].iter().map(|(shape, c, h, small)| (made(&(shape.clone(), *c, *h)), small.iter().map(&mut made).collect())).collect()
+    });
     commands.remove_resource::<Wrecks>();
 }
 
@@ -6976,6 +7227,10 @@ fn on_glass(glass: &Shape) -> Vec<(Vec3, Vec3)> {
     out
 }
 
+/// A piece of a wreck's shell: its mesh (in the vehicle's frame), its
+/// middle and how far it reaches.
+type WreckPiece = (Handle<Mesh>, Vec3, Vec3);
+
 /// A vehicle's shell (its body, paintwork and lamps, as its build makes
 /// them: the parts that come off are thrown whole) broken into so many
 /// `pieces`, as its wreck falls apart: each closed over where it broke,
@@ -6987,7 +7242,18 @@ fn wreck_pieces(parts: &[Part], pieces: usize) -> Pieces {
             shell.append(part.layers[k].clone());
         }
     }
-    shell.shatter(pieces, 7 * pieces as u64, srgb(40, 37, 35))
+    let inner = srgb(40, 37, 35);
+    let broken = shell.shatter(pieces, 7 * pieces as u64, inner);
+    // (Each piece's own fragments: two, or three of a big one.)
+    broken
+        .into_iter()
+        .enumerate()
+        .map(|(k, (piece, middle, half))| {
+            let n = if half.max_element() > 0.5 { 3 } else { 2 };
+            let small = piece.shatter(n, 131 * k as u64 + 17, inner);
+            (piece, middle, half, small)
+        })
+        .collect()
 }
 
 /// A part smaller than this (its half size, m) is one of the lights on a
@@ -6999,14 +7265,25 @@ const SPECK: f32 = 0.03;
 /// and material), or something of it whole (its entity, placed so from its
 /// middle).
 enum Thrown {
-    Piece(Handle<Mesh>, Handle<StandardMaterial>),
+    Piece(Handle<Mesh>, Handle<StandardMaterial>, Arc<Vec<Splinter>>),
     Whole(Entity, Transform),
 }
+
+/// What a wreck throws that's at least this big (m, half its longest side)
+/// is a scrap, as a broken prop's pieces are ([`Props::scrap`]): it lands
+/// and lies about, in the way, to be knocked about or picked up, for as
+/// long as it lasts; the rest (and all of it, with as many scraps about as
+/// may be) are pieces only seen. And how heavy a scrap is, for a block of
+/// steel its size: panels, hollow.
+const SCRAP: (f32, f32) = (0.12, 0.06);
 
 /// A wreck falls apart: its shell in pieces, what's still on it (doors,
 /// lids, wheels, rotors) whole, each flung out (gently if it just fell
 /// apart, from where it was hit if it was hit), with a puff of soot (from
-/// a burnt one) and a crash; and it's gone.
+/// a burnt one) and a crash; and it's gone. The pieces of any size are
+/// scraps ([`SCRAP`]): things in the world as a broken prop's are, not
+/// only seen; those of its shell break into fragments of their own when
+/// they're hurt (what was on it whole doesn't break).
 fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     let v = &ride.v;
     let (pos, rot, k) = (v.pos, v.shown(), v.kind as usize);
@@ -7014,8 +7291,18 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     let middle = pos + rot * s.com;
     // (A burnt wreck's charred; the skateboard's just broken.)
     let charred = if v.kind.burns() { &b.assets.charred } else { &b.assets.base };
-    let mut thrown: Vec<(Thrown, Vec3, Vec3)> =
-        b.assets.wreck[k].iter().map(|(mesh, c, h)| (Thrown::Piece(mesh.clone(), charred.clone()), *c, *h)).collect();
+    let mut thrown: Vec<(Thrown, Vec3, Vec3)> = b.assets.wreck[k]
+        .iter()
+        .map(|((mesh, c, h), small)| {
+            let splinters = small.iter().map(|(mesh, at, half)| Splinter { mesh: mesh.clone(), material: charred.clone(), middle: *at - *c, half: *half });
+            (Thrown::Piece(mesh.clone(), charred.clone(), Arc::new(splinters.collect())), *c, *h)
+        })
+        .collect();
+    // (Its own body out of the simulation now, not at the next step: the
+    // scraps are made where it is.)
+    if let Some(body) = v.body {
+        b.props.physics.remove(body);
+    }
     let wheel = Vec3::new(s.wheel.1 * 0.5, s.wheel.0, s.wheel.0);
     thrown.extend(ride.wheels.iter().zip(s.wheels).map(|(&w, &(x, z))| (Thrown::Whole(w, Transform::IDENTITY), Vec3::new(x, s.wheel.0, z), wheel)));
     if let Some((main, tail)) = ride.rotors {
@@ -7061,12 +7348,29 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
         };
         let spin = Vec3::new(rand(), rand(), rand()) * if ride.blow.is_some() && ride.health <= 0.0 { 6.0 } else { 1.5 };
         let radius = half.min_element().clamp(0.05, 0.4);
-        let debris = Debris::new(vel, spin, radius, 8.0 + 4.0 * rand().abs(), false);
-        match what {
-            Thrown::Piece(mesh, material) => {
+        let life = 8.0 + 4.0 * rand().abs();
+        // A scrap, if it's big enough and one may be made: a box about as
+        // big as it is (a piece of the shell, a little inside its corners).
+        let (size, splinters) = match &what {
+            Thrown::Piece(_, _, splinters) => (half * 1.6, splinters.clone()),
+            Thrown::Whole(..) => (half * 2.0, Arc::new(Vec::new())),
+        };
+        let scrap = (half.max_element() >= SCRAP.0).then_some(()).and_then(|_| {
+            let looks = b.looks?;
+            b.props.scrap(b.commands, looks, b.gibs, (size, SCRAP.1), (at, rot), (vel, spin * 0.5), life, splinters)
+        });
+        match (what, scrap) {
+            (Thrown::Piece(mesh, material, _), Some(root)) => {
+                b.commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::from_translation(-centre), ChildOf(root)));
+            }
+            (Thrown::Whole(part, offset), Some(root)) => {
+                b.commands.entity(part).insert((ChildOf(root), offset));
+            }
+            (Thrown::Piece(mesh, material, _), None) => {
+                let debris = Debris::new(vel, spin, radius, life, false);
                 crate::effects::tear_off(b.commands, b.gibs, (Mesh3d(mesh), MeshMaterial3d(material)), Transform::from_translation(-centre), (at, rot), debris);
             }
-            Thrown::Whole(part, offset) => b.throw(part, offset, (at, rot), debris),
+            (Thrown::Whole(part, offset), None) => b.throw(part, offset, (at, rot), Debris::new(vel, spin, radius, life, false)),
         }
     }
     for _ in (0..3).filter(|_| v.kind.burns()) {

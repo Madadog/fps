@@ -39,7 +39,10 @@
 //!   through one `=`), creaturefall (0|1: hard landings hurt creatures as
 //!   they do the player; off by default), friendlyfire (0|1: shots, blasts and blades
 //!   hurt their own side too; off by default), oob (warp|kill|nothing: what
-//!   falling off the bottom of the world does; warp by default), game
+//!   falling off the bottom of the world does; warp by default), fell
+//!   (R@FRAME: a blast R m wide where the player is that only the trees
+//!   feel, felling those it reaches), grow (FRAME: the trees felled grow
+//!   again then), game
 //!   (goal|skirmish|flags, or ctf: what the world's played as, see
 //!   `modes`; between two teams: units (how many each has, or B,R for blue
 //!   and red), initial (the share there from the start), over (s: the rest
@@ -110,7 +113,9 @@
 //!   them) or away with `ahead` (they're got into by their sides only: E
 //!   behind one does nothing), worn down to a share of
 //!   their health with a number, as by shots all over them
-//!   (sedan:7:ahead:0.3), the arthropod as it was first drawn with the
+//!   (sedan:7:ahead:0.3), blown up going straight to pieces with the extra
+//!   `apart` or leaving a wreck with `wreck` (else whichever chance has
+//!   it), the arthropod as it was first drawn with the
 //!   extra `drawn` (else as it usually is), upside down (dropped from a
 //!   little way up) with `over`; cubes at the same
 //!   distance stack), cube (their size), guide (0|1: the javelin's aim
@@ -277,7 +282,7 @@
 //!   added to the view, in the body's own frame), face (TARGET@FRAME,...: the view turned to a point
 //!   at that frame, e.g. face=a1@100,0,2,40@160), track (TARGET@FROM-TO,...:
 //!   kept turned to it over those frames), walk (seconds of holding W), press (KEY@FRAME,...
-//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/J/O/Y/Space/Esc/F5, 0-9, -, =
+//!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/J/O/Y/U/Space/Esc/F5, 0-9, -, =
 //!   Backspace and Backslash; R reloads, F5 makes a new world), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
@@ -788,7 +793,7 @@ impl Plugin for DebugPlugin {
             // Nothing from the desk gets in; the script's keys go down as
             // real ones would, before anything looks at them.
             .add_systems(PreUpdate, (deaf.before(InputSystems), hold_keys.after(InputSystems)))
-            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot), cut_nav.after(shoot)))
+            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot), cut_nav.after(shoot), fell.after(shoot)))
             .add_systems(PostUpdate, onlook.after(crate::warp_view::layers).before(TransformSystems::Propagate));
     }
 }
@@ -1701,6 +1706,7 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "Backspace" => KeyCode::Backspace,
         "Backslash" => KeyCode::Backslash,
         "Y" => KeyCode::KeyY,
+        "U" => KeyCode::KeyU,
         "F5" => KeyCode::F5,
         _ => return None,
     })
@@ -2088,6 +2094,12 @@ fn shoot(
                     if let Some(health) = rest.iter().find_map(|w| w.parse::<f32>().ok()) {
                         commands.entity(e).entry::<vehicles::Ride>().and_modify(move |mut r| r.worn_to(health, e.to_bits()));
                     }
+                    // (`apart` / `wreck`: blown up, it's in pieces there and
+                    // then, or leaves a wreck; else that's left to chance.)
+                    let apart = if rest.contains(&"apart") { Some(true) } else { rest.contains(&"wreck").then_some(false) };
+                    if apart.is_some() {
+                        commands.entity(e).entry::<vehicles::Ride>().and_modify(move |mut r| r.apart = apart);
+                    }
                     continue;
                 }
                 let species = Species::named(kind).unwrap_or(Species::Walker);
@@ -2384,6 +2396,25 @@ fn warps_line(ends: &Query<(Entity, &crate::warps::Warp)>, props: &Props, world:
 /// stands across (at the height of a body's middle) taken as too narrow for
 /// anyone, so that a wall `ahead` put up is gone round by the routes (and,
 /// with warps about, through them).
+/// fell=R@FRAME: a blast R m wide where the player is, on that frame, that
+/// fells any tree it reaches (and nothing else: only the trees are told);
+/// grow=FRAME: every tree felled grows again on that frame.
+fn fell(shot: Res<Shot>, player: Res<Player>, mut props: ResMut<Props>, trees: Option<ResMut<crate::trees::Trees>>) {
+    if let Some((reach, frame)) = shot.get("fell").and_then(|v| v.split_once('@'))
+        && let (Ok(reach), Ok(frame)) = (reach.parse::<f32>(), frame.parse::<u32>())
+        && shot.frame == frame
+    {
+        props.blast_world(player.pos, reach, 1e6);
+    }
+    if let Some(mut trees) = trees
+        && shot.num("grow").is_some_and(|f| f as u32 == shot.frame)
+    {
+        for t in &mut trees.all {
+            t.down = t.down.map(|_| 0.0);
+        }
+    }
+}
+
 fn cut_nav(shot: Res<Shot>, current: Option<ResMut<CurrentWorld>>, mut world: ResMut<CollisionWorld>) {
     let (Some(at), Some(mut current)) = (shot.num("navcut"), current) else { return };
     if shot.frame != at as u32 {

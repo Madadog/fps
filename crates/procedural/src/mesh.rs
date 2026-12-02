@@ -261,6 +261,23 @@ pub struct Builder {
     /// `floorplan::merge`), in the same order; and their lamps.
     pub built: Vec<super::building::Built>,
     pub raised: Vec<super::lighting::Lamp>,
+    /// The trees stood in it ([`Builder::grown`]).
+    pub trees: Vec<Tree>,
+}
+
+/// A tree standing in a world: where its foot is, which way it stands and
+/// how tall; and what of the world is its own, for the game to take it out
+/// by when it's felled (drawn: the corners and indices of the world's
+/// [`Mat::Plain`] mesh from where to where; solid: the world's triangles
+/// from where to where).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tree {
+    pub base: Vec3,
+    pub up: Vec3,
+    pub height: f32,
+    pub corners: std::ops::Range<u32>,
+    pub indices: std::ops::Range<u32>,
+    pub solid: std::ops::Range<u32>,
 }
 
 /// How much had been drawn and made solid in a [`Builder`] at some point
@@ -283,9 +300,19 @@ impl Builder {
         }
     }
 
+    /// What's been drawn (plain) and made solid since `mark` is a tree,
+    /// `height` tall from `base` along `up`.
+    pub fn grown(&mut self, mark: Mark, base: Vec3, up: Vec3, height: f32) {
+        let (buf, m) = (&self.bufs[Mat::Plain as usize], Mat::Plain as usize);
+        let corners = mark.corners[m] as u32..buf.positions.len() as u32;
+        let indices = mark.indices[m] as u32..buf.indices.len() as u32;
+        self.trees.push(Tree { base, up, height, corners, indices, solid: mark.collision as u32..self.collision.len() as u32 });
+    }
+
     /// What's been drawn and made solid since `mark`, taken out again:
-    /// as a building's trim.
+    /// as a building's trim. (A tree among it is the trim's from now on.)
     pub fn take(&mut self, mark: Mark) -> super::building::Trim {
+        self.trees.retain(|t| (t.solid.start as usize) < mark.collision && (t.corners.start as usize) < mark.corners[Mat::Plain as usize]);
         let mut trim = super::building::Trim { meshes: Vec::new(), collision: self.collision.split_off(mark.collision) };
         for (m, mat) in Mat::ALL.into_iter().enumerate() {
             let (buf, from) = (&mut self.bufs[m], mark.corners[m]);
@@ -591,6 +618,7 @@ pub enum TreeKind {
 
 /// A low-poly tree standing at `base`; only the trunk is solid.
 pub fn tree(b: &mut Builder, base: Vec3, height: f32, kind: TreeKind, rng: &mut Rng) {
+    let mark = b.mark();
     let bark = vary(srgb(0.40, 0.29, 0.19), rng, 0.15);
     let r = (height * 0.045).max(0.14);
     let trunk_top = base.y + height * if kind == TreeKind::Round { 0.5 } else { 0.3 };
@@ -614,6 +642,7 @@ pub fn tree(b: &mut Builder, base: Vec3, height: f32, kind: TreeKind, rng: &mut 
             }
         }
     }
+    b.grown(mark, base, Vec3::Y, height);
 }
 
 /// Upright cone (with its base disc), `n` sided.

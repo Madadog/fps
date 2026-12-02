@@ -1953,15 +1953,19 @@ fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, inp
     }
     // Crouching, or standing back up (if there's room overhead); not in the
     // water, nor on the board.
+    // (In the water or not by where its middle is standing up: crouching
+    // brings the middle down, and going by that, crouching in water just
+    // too shallow to swim in set it swimming, which stood it up, out of the
+    // water, to crouch again, many times a second.)
+    let swimming = p.mode == MoveMode::Walk && p.pos.y + p.crouch < world.water - SUBMERGED;
     if p.mode == MoveMode::Walk {
-        let swimming = p.pos.y < world.water - SUBMERGED;
         crouch_to(p, world, if crouch && !swimming && !p.riding { CROUCH } else { 0.0 }, dt);
     }
     // No sprinting crouched at all (held down, kept down under something
     // low, or not back up yet).
     let sprint = sprint && p.crouch <= 0.0;
     match p.mode {
-        MoveMode::Walk if p.pos.y < world.water - SUBMERGED && p.dash <= 0.0 => {
+        MoveMode::Walk if swimming && p.dash <= 0.0 => {
             swim(p, world, settings, input, (up, down, sprint), dt);
         }
         MoveMode::Walk => {
@@ -3772,6 +3776,29 @@ mod tests {
                 let speed = ground_speed(&p) / settings.walk_speed;
                 assert!((speed - pace).abs() < 0.02 && (p.crouch > 0.0) == crouch, "crouched {crouch}, third person {third_person}: {speed:.2} of the walking speed");
             }
+        }
+    }
+
+    #[test]
+    fn crouching_in_water_too_shallow_to_swim_in_stays_crouched() {
+        // Water up to just under where the middle swims, standing: crouched
+        // there (the middle then under it), it stays down, not set swimming
+        // and stood up again over and over; in water deep enough to swim in
+        // standing, Ctrl doesn't crouch.
+        let settings = PlayerSettings::default();
+        for (depth, swims) in [(HALF + RADIUS + SUBMERGED - 0.05, false), (HALF + RADIUS + SUBMERGED + 0.3, true)] {
+            let mut world = floor_world(None);
+            world.water = depth;
+            let mut p = Player { pos: Vec3::new(0.0, HALF + RADIUS + 0.01, 0.0), ..default() };
+            hold(&mut p, &mut world, &settings, MoveInput::default(), 30);
+            let mut changes = 0;
+            for _ in 0..120 {
+                let (was, crouched) = (p.swimming, p.crouch);
+                step(&mut p, &mut world, &settings, MoveInput { crouch: true, down: true, ..default() }, DT);
+                changes += (p.swimming != was) as u32;
+                assert!(swims || p.crouch >= crouched, "water {depth} deep: up from {crouched} to {}", p.crouch);
+            }
+            assert_eq!((p.swimming, p.crouch >= CROUCH - 1e-3, changes), (swims, !swims, 0), "water {depth} deep: crouched {}", p.crouch);
         }
     }
 

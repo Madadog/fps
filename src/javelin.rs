@@ -493,6 +493,7 @@ pub fn wield(
         match world.ray_breaking(a, b, dir * sl.speed * 0.3).filter(|_| end.arrived && sl.flight.hit.is_some()) {
             Some(hit) => {
                 let damage = strike.settings.javelin_damage;
+                strike.cubes.harm_world(hit.tri.filter(|_| hit.body.is_none()), a.lerp(b, hit.t), dir * (sl.speed * 0.15), damage);
                 strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, sl.speed, damage)
             }
             None => strike.release(&sl.flight, tip, std::mem::take(&mut q.struck)),
@@ -593,6 +594,7 @@ pub fn fly(
             }
             if let Some(hit) = wall {
                 let (dir, vel) = (combat::along(&leg.map, dir), combat::carried(&world.warps, legs.as_slice(), k, vel));
+                strike.cubes.harm_world(hit.tri.filter(|_| hit.body.is_none()), a.lerp(b, hit.t), dir * (vel.length() * 0.15), j.owner.damage);
                 strike.stick(&world, a.lerp(b, hit.t), dir, facing(hit.normal, dir), hit.body, vel.length(), j.owner.damage);
                 strike.commands.entity(entity).despawn();
                 continue 'thrown;

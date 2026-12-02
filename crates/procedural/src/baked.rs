@@ -29,14 +29,14 @@ use bevy_math::{Vec2, Vec3};
 
 use super::building::{Building, Finish, Fixture, Glazing, Link, Look, Room, Trim, Use, Way};
 use super::lighting::{Baked, Lamp};
-use super::mesh::{Mat, Pane, Walls, world_uv};
+use super::mesh::{Mat, Pane, Tree, Walls, world_uv};
 use super::{MAT_COUNT, NavEdge, NavGraph, World};
 use crate::build::MeshBuf;
 
 const MAGIC: [u8; 8] = *b"mazeworl";
 /// Which version of the format (written after the magic): a world baked
 /// in another isn't read.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 /// How much of the world (uncompressed) is compressed on its own.
 const CHUNK: usize = 1 << 22;
 
@@ -151,6 +151,7 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
         floor,
         buildings,
         built,
+        trees,
         pull,
     } = w;
     if !build.pieces.is_empty() || !build.links.is_empty() || floor.is_some() {
@@ -171,6 +172,11 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
         }
         Ok(all.iter().zip(keep).filter(|(_, keep)| *keep).map(|(x, _)| x.clone()).collect())
     }
+    // (The trees' own triangles, as they're numbered with those left out.)
+    let mut theirs: Vec<_> = built.iter().map(|b| b.collision.clone()).collect();
+    theirs.sort_by_key(|r| r.start);
+    let numbered = |i: u32| i - theirs.iter().take_while(|r| r.start < i).map(|r| r.end.min(i) - r.start).sum::<u32>();
+    let trees: Vec<Tree> = trees.iter().map(|t| Tree { solid: numbered(t.solid.start)..numbered(t.solid.end), ..t.clone() }).collect();
     let collision = &rest(collision, built.iter().map(|b| b.collision.clone()))?;
     let panes = &rest(panes, built.iter().map(|b| b.panes.clone()))?;
     let lamps = &rest(lamps, built.iter().map(|b| b.lamps.clone()))?;
@@ -245,6 +251,16 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
     o.u8(*park as u8);
     o.some(*fall);
     o.some(*sight);
+    o.len(trees.len())?;
+    for Tree { base, up, height, corners, indices, solid } in &trees {
+        o.vec3(*base);
+        o.vec3(*up);
+        o.f32(*height);
+        for r in [corners, indices, solid] {
+            o.u32(r.start);
+            o.u32(r.end);
+        }
+    }
     Ok(())
 }
 
@@ -278,6 +294,14 @@ fn get(i: &mut In) -> Result<World, String> {
     };
     let lamps = (0..i.many(32)?).map(|_| Ok(Lamp { at: i.vec3()?, color: [i.f32()?, i.f32()?, i.f32()?], power: i.f32()?, space: i.u32()? })).collect::<Result<_, String>>()?;
     let (park, fall, sight) = (i.u8()? != 0, i.some()?, i.some()?);
+    let range = |i: &mut In| Ok::<_, String>(i.u32()?..i.u32()?);
+    let trees = (0..i.many(52)?)
+        .map(|_| Ok(Tree { base: i.vec3()?, up: i.vec3()?, height: i.f32()?, corners: range(i)?, indices: range(i)?, solid: range(i)? }))
+        .collect::<Result<Vec<_>, String>>()?;
+    let plain = &meshes[Mat::Plain as usize];
+    if trees.iter().any(|t| t.corners.end as usize > plain.positions.len() || t.indices.end as usize > plain.indices.len() || t.solid.end as usize > collision.len() || t.corners.start > t.corners.end) {
+        return Err("a tree's share of the world isn't there".into());
+    }
     let (n, e) = (nav.nodes.len(), nav.edges.len());
     let node = |k: u32| (k as usize) < n;
     if !node(start) || !node(goal) || nav.edges.iter().any(|x| !node(x.a) || !node(x.b)) {
@@ -315,6 +339,7 @@ fn get(i: &mut In) -> Result<World, String> {
         floor: None,
         buildings,
         built: Vec::new(),
+        trees,
         pull: Default::default(),
     })
 }
@@ -951,6 +976,13 @@ mod tests {
         let back = read(&file).unwrap();
         assert!(plain(&back) == plain(&w), "not the same");
         assert!(back.decals == w.decals);
+        // Its trees, each with its own share of the world as that's
+        // numbered now: the same triangles as before.
+        assert!(w.trees.len() > 20 && back.trees.len() == w.trees.len());
+        for (a, b) in w.trees.iter().zip(&back.trees) {
+            assert!((a.base, a.height, &a.corners, &a.indices) == (b.base, b.height, &b.corners, &b.indices));
+            assert!(!a.solid.is_empty() && w.collision[a.solid.start as usize..a.solid.end as usize] == back.collision[b.solid.start as usize..b.solid.end as usize]);
+        }
         // Its buildings are built again: what's theirs of the world is
         // there as it was, and their own meshes and lightmaps.
         assert!(w.built.len() == 2 && back.built.len() == 2 && !w.lamps.is_empty() && !w.panes.is_empty(), "the valley has lit rooms and glass to check");

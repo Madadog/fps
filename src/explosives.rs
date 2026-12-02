@@ -599,6 +599,10 @@ pub fn detonate(
                 sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
             }
         }
+        // (What of the world takes harm: a tree.)
+        if !blast.splat {
+            cubes.blast_world(blast.at, blast.radius, blast.damage);
+        }
         // Props: knocked where the blast is nearest them, the light ones
         // flying.
         for k in 0..cubes.count().min(world.boxes().len()) {

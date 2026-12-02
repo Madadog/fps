@@ -357,6 +357,9 @@ struct EffectAssets {
     /// it: see [`crate::facing`]), and the scorch it leaves.
     fire: Vec<Handle<FacingLook>>,
     scorch: Handle<StandardMaterial>,
+    /// The holes' pictures and, last, the scorch's, for one under water
+    /// ([`SUNK`]).
+    sunk: Vec<Handle<StandardMaterial>>,
 }
 
 /// How many pictures a ball of fire goes through (`effects/explosion_N.png`).
@@ -393,13 +396,15 @@ fn load(
     let image = |path: String| -> Handle<Image> {
         server.load_builder().with_settings(|s: &mut ImageLoaderSettings| s.sampler = ImageSampler::nearest()).load(path)
     };
-    let mut decal = |path: String| {
-        let (base_color_texture, alpha_mode) = (Some(image(path)), AlphaMode::Blend);
+    let mut decal = |path: String, alpha_mode: AlphaMode| {
+        let base_color_texture = Some(image(path));
         // (Lit as what they're on is, or they'd show up in the dark.)
         materials.add(StandardMaterial { base_color_texture, alpha_mode, perceptual_roughness: 0.95, reflectance: 0.1, ..default() })
     };
-    let holes = (1..=5).map(|k| decal(format!("decals/hole_{k}.png"))).collect();
-    let scorch = decal("decals/scorch.png".to_string());
+    let paths: Vec<String> = (1..=5).map(|k| format!("decals/hole_{k}.png")).chain(["decals/scorch.png".to_string()]).collect();
+    let mut holes: Vec<_> = paths.iter().map(|p| decal(p.clone(), AlphaMode::Blend)).collect();
+    let scorch = holes.pop().expect("the scorch");
+    let sunk = paths.iter().map(|p| decal(p.clone(), SUNK)).collect();
     let fire = (1..=FIRE_FRAMES)
         .map(|k| {
             facing_looks.add(facing::look(StandardMaterial {
@@ -439,6 +444,7 @@ fn load(
     commands.insert_resource(EffectAssets {
         quad: meshes.add(Rectangle::new(1.0, 1.0)),
         holes,
+        sunk,
         bit: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         bits,
         fire,
@@ -458,7 +464,7 @@ fn warm_up(
     camera: Single<Entity, With<MainCamera>>,
 ) {
     let tiny = Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(1e-4));
-    for flat in [&assets.holes[0], &assets.scorch] {
+    for flat in [&assets.holes[0], &assets.scorch, &assets.sunk[0]] {
         commands.spawn((Mesh3d(assets.quad.clone()), MeshMaterial3d(flat.clone()), tiny, ChildOf(*camera)));
     }
     for fire in &assets.fire {
@@ -475,6 +481,30 @@ fn warm_up(
 /// Each frame, as many pieces may be made as the settings keep.
 fn renew_gibs(settings: Res<PlayerSettings>, mut gibs: ResMut<Gibs>) {
     gibs.renew(settings.gibs as usize);
+}
+
+/// How a hole or a scorch under water is drawn: cut out, not blended. A
+/// blended one is drawn in among the other things seen through, the water
+/// too, in order of how far off each one's middle is; and the water's
+/// middle is wherever the middle of all the world's water is, so a hole
+/// nearer than that was drawn after the water, over it, untinted. Cut out,
+/// it's drawn with what's solid, before any of them. (Its soft edge is
+/// lost: from over the water that doesn't show; seen from in it, it does.
+/// Covering each pixel as far as the picture's there, alpha to coverage,
+/// would keep it, but the views aren't multisampled.)
+const SUNK: AlphaMode = AlphaMode::Mask(0.3);
+
+impl EffectAssets {
+    /// The look of hole `k` (or the scorch), for one at `at`: under the
+    /// water there, [`SUNK`].
+    fn decal(&self, k: Option<usize>, at: Vec3, world: &CollisionWorld) -> Handle<StandardMaterial> {
+        let under = at.y < world.water;
+        match (k, under) {
+            (Some(k), false) => self.holes[k].clone(),
+            (None, false) => self.scorch.clone(),
+            (k, true) => self.sunk[k.unwrap_or(self.sunk.len() - 1).min(self.sunk.len() - 1)].clone(),
+        }
+    }
 }
 
 /// A new world: the old holes went with the old one.
@@ -564,7 +594,7 @@ fn burst(
             let turn = Quat::from_rotation_z(range(&mut effects.rng, 0.0, TAU));
             let (centre, rotation) = (at + way * (reach * t), Quat::from_rotation_arc(Vec3::Z, normal) * turn);
             if let Some(mesh) = decal_mesh(surfaces, centre, rotation, size * 0.5, size * 0.4, 0.008) {
-                let look = (Mesh3d(meshes.add(mesh)), MeshMaterial3d(assets.scorch.clone()));
+                let look = (Mesh3d(meshes.add(mesh)), MeshMaterial3d(assets.decal(None, centre, surfaces.0)));
                 effects.holes.push_back(commands.spawn((MazeEntity, look, Transform::from_translation(centre), NotShadowCaster)).id());
             }
         }
@@ -609,7 +639,7 @@ fn hole(
     let turn = Quat::from_rotation_z(rng.below(4) as f32 * FRAC_PI_2);
     let rotation = Quat::from_rotation_arc(Vec3::Z, impact.normal) * turn;
     let at = Transform { translation: impact.point + impact.normal * 0.004, rotation, scale: Vec3::new(size, size, 1.0) };
-    let material = MeshMaterial3d(assets.holes[rng.below(assets.holes.len())].clone());
+    let material = MeshMaterial3d(assets.decal(Some(rng.below(assets.holes.len())), impact.point, surfaces.0));
     let look = (Mesh3d(assets.quad.clone()), material.clone());
     match impact.struck {
         Struck::Wall => {
@@ -1185,7 +1215,7 @@ mod tests {
         w.insert_resource(Assets::<Mesh>::default());
         let h = Handle::<StandardMaterial>::default;
         let (holes, fire) = (vec![h()], vec![Handle::<FacingLook>::default(); FIRE_FRAMES]);
-        w.insert_resource(EffectAssets { quad: default(), holes, bit: default(), bits: std::array::from_fn(|_| h()), fire, scorch: h() });
+        w.insert_resource(EffectAssets { quad: default(), holes, sunk: vec![h(), h()], bit: default(), bits: std::array::from_fn(|_| h()), fire, scorch: h() });
         w.insert_resource(world);
         w.insert_resource(Decals::default());
         w.insert_resource(Props::default());

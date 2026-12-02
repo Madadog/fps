@@ -270,6 +270,15 @@ impl Edits {
         self.plots.extend(physics::plots_over(lo, hi));
     }
 
+    /// What stands on its own ([`physics::APART`]: a tree) has changed over
+    /// the stretch from `lo` to `hi` across: the simulation's to have those
+    /// of its plots there made again.
+    pub(crate) fn stood(&mut self, lo: Vec2, hi: Vec2) {
+        self.changes = self.changes.wrapping_add(1);
+        self.touched = wider(self.touched, (lo, hi));
+        self.built.extend(physics::plots_over(lo, hi));
+    }
+
     /// A count that's different whenever what's solid has changed since it
     /// was last asked for (by the brushes, pieces put up or taken down, a
     /// building built again): for whoever keeps something worked out from
