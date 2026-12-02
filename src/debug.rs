@@ -441,6 +441,10 @@ impl Run {
     /// the size of the pictures, not taking focus as it opens (where the
     /// desktop lets it: Wayland doesn't).
     pub fn plugins(&self, plugins: PluginGroupBuilder) -> PluginGroupBuilder {
+        // (What draws each kind of thing made ready the frame it's first
+        // asked for, not behind the scenes over the next second: else the
+        // first pictures are of the sky alone.)
+        let plugins = plugins.set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() });
         if self.windowed() {
             let resolution = WindowResolution::new(VIEW.0, VIEW.1).with_scale_factor_override(1.0);
             let window = Window { title: "Polyhedral maze (scripted)".into(), resolution, focused: false, ..default() };
