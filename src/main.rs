@@ -12,6 +12,7 @@ mod bow;
 mod chain;
 mod combat;
 mod debug;
+mod edged;
 mod edit;
 mod effects;
 mod enemies;
@@ -115,7 +116,7 @@ fn main() {
         .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
         .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin))
         .add_plugins(warp_copies::WarpCopiesPlugin)
-        .add_plugins((facing::FacingPlugin, modes::ModePlugin))
+        .add_plugins((facing::FacingPlugin, modes::ModePlugin, edged::EdgedPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(GameState::default())
@@ -1349,7 +1350,7 @@ pub struct CellTracker {
 #[derive(Resource)]
 pub struct MazeAssets {
     /// Indexed by [`build::Surface`].
-    pub surfaces: [Handle<StandardMaterial>; 3],
+    pub surfaces: [Handle<edged::EdgedLook>; 3],
     /// Indexed by [`procedural::Mat`].
     pub procedural: [Handle<StandardMaterial>; MAT_COUNT],
     pub goal_mesh: Handle<Mesh>,
@@ -1396,6 +1397,7 @@ fn setup(
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    (mut edged_looks, mut images): (ResMut<Assets<edged::EdgedLook>>, ResMut<Assets<Image>>),
     mut gizmo_store: ResMut<GizmoConfigStore>,
     player_settings: Res<PlayerSettings>,
 ) {
@@ -1441,7 +1443,14 @@ fn setup(
             ..default()
         })
     };
-    let surfaces = [surface(&tex.floor), surface(&tex.wall), surface(&tex.ceiling)];
+    // (A maze's own: darkened along their creases, once there's a maze
+    // to say where those are.)
+    let none = images.add(edged::picture(&[]));
+    let mut edged = |t: &Handle<Image>| {
+        let base = StandardMaterial { base_color_texture: Some(t.clone()), perceptual_roughness: 0.9, reflectance: 0.2, ..default() };
+        edged_looks.add(edged::EdgedLook { base, extension: edged::Edges { edges: none.clone() } })
+    };
+    let surfaces = [edged(&tex.floor), edged(&tex.wall), edged(&tex.ceiling)];
     let procedural = Mat::ALL.map(|m| match m {
         Mat::Plain => surface(&tex.ceiling),
         Mat::Stone => surface(&tex.floor),
@@ -1521,7 +1530,7 @@ fn setup(
 /// A world ready to spawn: what it is, its meshes with their materials, its
 /// collision triangles, its panes of glass and the broad-phase cell size
 /// for them.
-type Built = (Level, Vec<(build::MeshBuf, Handle<StandardMaterial>)>, Vec<[Vec3; 3]>, Vec<procedural::Pane>, f32);
+type Built = (Level, Vec<(build::MeshBuf, edged::Look)>, Vec<[Vec3; 3]>, Vec<procedural::Pane>, f32, Vec<procedural::mesher::Edge>);
 
 fn build_maze(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, String> {
     let geo = geometry::generate(&settings.gen_params());
@@ -1539,10 +1548,10 @@ fn build_maze(settings: &MazeSettings, assets: &MazeAssets) -> Result<Built, Str
     let bp = settings.build_params();
     let built = build::build(&maze, &bp);
     let polygons = built.polygons;
-    debug!("maze mesh: {} -> {} polygons ({} without a shading band)", polygons.0, polygons.1, built.unbanded);
-    let surfaces = built.surfaces.into_iter().zip(assets.surfaces.iter().cloned()).collect();
+    debug!("maze mesh: {} -> {} polygons", polygons.0, polygons.1);
+    let surfaces = built.surfaces.into_iter().zip(assets.surfaces.iter().cloned().map(edged::Look::Edged)).collect();
     let cell = (settings.cell_size() * 0.5).max(1.0);
-    Ok((Level::Maze { maze, build: bp, polygons }, surfaces, built.collision, Vec::new(), cell))
+    Ok((Level::Maze { maze, build: bp, polygons }, surfaces, built.collision, Vec::new(), cell, built.edges))
 }
 
 /// A preset: read from its copy baked as the game was built (see the
@@ -1572,8 +1581,8 @@ fn build_procedural(settings: &MazeSettings, assets: &MazeAssets) -> Result<Buil
     let collision = std::mem::take(&mut world.collision);
     let panes = std::mem::take(&mut world.panes);
     let cell = world.cell;
-    let surfaces = meshes.into_iter().zip(assets.procedural.iter().cloned()).collect();
-    Ok((Level::Procedural(Box::new(world)), surfaces, collision, panes, cell))
+    let surfaces = meshes.into_iter().zip(assets.procedural.iter().cloned().map(edged::Look::Plain)).collect();
+    Ok((Level::Procedural(Box::new(world)), surfaces, collision, panes, cell, Vec::new()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1590,7 +1599,7 @@ pub(crate) fn regenerate(
     mut fog: Query<&mut DistanceFog>,
     mut lamp: Query<&mut PointLight, With<PlayerLight>>,
     (sky, mode, mut rules): (Res<sky::Sky>, Res<modes::ModeSettings>, ResMut<modes::Match>),
-    mut images: ResMut<Assets<Image>>,
+    (mut images, mut edged_looks): (ResMut<Assets<Image>>, ResMut<Assets<edged::EdgedLook>>),
 ) {
     if !game.regenerate {
         return;
@@ -1601,7 +1610,7 @@ pub(crate) fn regenerate(
         Category::Maze => build_maze(&settings, &assets),
         Category::Procedural | Category::Preset => build_procedural(&settings, &assets),
     };
-    let (mut level, surfaces, collision, panes, cell) = match built {
+    let (mut level, surfaces, collision, panes, cell, creases) = match built {
         Ok(built) => built,
         Err(error) => {
             game.error = Some(error);
@@ -1626,7 +1635,16 @@ pub(crate) fn regenerate(
     // a mesh for each, where that's not too many (all but the water, in
     // one: the rest can be reshaped, and it's those parts the reshaped
     // squares are taken out of, see `edit`). Cut up side by side.
-    let water = assets.procedural[Mat::Water as usize].clone();
+    // (A maze's creases, for its surfaces to be darkened along.)
+    if matches!(level, Level::Maze { .. }) {
+        let creases = images.add(edged::picture(&creases));
+        for look in &assets.surfaces {
+            if let Some(mut look) = edged_looks.get_mut(look) {
+                look.extension.edges = creases.clone();
+            }
+        }
+    }
+    let water = edged::Look::Plain(assets.procedural[Mat::Water as usize].clone());
     let parts: Vec<_> = std::thread::scope(|s| {
         let at_work: Vec<_> = surfaces
             .into_iter()
@@ -1641,7 +1659,9 @@ pub(crate) fn regenerate(
     for (parts, material) in parts {
         for (buf, surface) in parts {
             let lit = buf.lightmapped();
-            let e = commands.spawn((MazeEntity, overlay::LevelMesh, Mesh3d(meshes.add(models::into_mesh(buf))), MeshMaterial3d(material.clone()))).id();
+            let mut drawn = commands.spawn((MazeEntity, overlay::LevelMesh, Mesh3d(meshes.add(models::into_mesh(buf)))));
+            material.put_on(&mut drawn);
+            let e = drawn.id();
             if let Some(surface) = surface {
                 commands.entity(e).insert(surface);
             }

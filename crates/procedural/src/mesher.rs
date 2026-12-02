@@ -4,16 +4,26 @@
 //! * Coplanar neighbours are merged into larger convex polygons wherever the
 //!   union stays convex, and vertices left in the middle of straight edges are
 //!   dropped (only when every polygon using them sees them as straight, so no
-//!   T-junctions appear). Fewer vertices and triangles.
-//! * Edges where the surface actually bends ("creases") get a darkened band
-//!   that reads like ambient occlusion / outlines. Seams between coplanar
-//!   polygons that couldn't be merged get no band; both sides of a seam are
-//!   split at the same points with the same colours, so they stay invisible.
+//!   T-junctions appear). Each polygon is then drawn as the fewest triangles
+//!   that make it: two for a wall's rectangle, however long.
+//! * Edges where the surface actually bends ("creases") are darkened along,
+//!   in a band that reads like ambient occlusion / outlines. The band isn't
+//!   made of triangles: it's worked out for each pixel as it's drawn, from
+//!   how near the pixel is to the creases about its polygon ([`Meshed::edges`]
+//!   lists them; each corner says which are its polygon's, in its second
+//!   texture coordinates: `assets/shaders/edged.wesl` in the game, and
+//!   [`shade`] here). A polygon is given every crease near enough to darken
+//!   any of it, its neighbours' too, so the seams between coplanar polygons
+//!   that couldn't be merged don't show: both sides make the same of them.
+//!
+//! The merging, the dropping of straight vertices and the triangles are
+//! used again by [`crate::reshape`], to put back together what the terrain
+//! tools cut up.
 
 use std::collections::VecDeque;
 
 use bevy_color::{ColorToComponents, LinearRgba};
-use bevy_math::Vec3;
+use bevy_math::{Vec2, Vec3};
 use bevy_platform::collections::HashMap;
 
 use crate::build::{MeshBuf, Style, Surface};
@@ -23,7 +33,7 @@ const WELD: f32 = 1e-3;
 /// Sine of the smallest turn still treated as a corner.
 const TURN_EPS: f32 = 1e-3;
 /// Brightness at creases relative to the rest of a surface.
-const EDGE_SHADE: f32 = 0.35;
+pub const EDGE_SHADE: f32 = 0.35;
 
 /// A convex polygon, counter-clockwise seen from the side `normal` points to.
 pub struct Poly {
@@ -33,33 +43,61 @@ pub struct Poly {
     pub style: Style,
 }
 
+/// No polygon has more creases about it than this (the game's shader looks
+/// at no more).
+pub const MOST_EDGES: usize = 48;
+
+/// A crease to darken along, as a polygon's pixels take it: from where to
+/// where it runs, in that polygon's own texture coordinates (which are
+/// where a point is across its plane), and one over how far from it the
+/// darkening reaches (in the same units); the rest unused. Two texels of
+/// the picture the game hands its shader.
+pub type Edge = [f32; 8];
+
 pub struct Meshed {
-    /// Indexed by [`Surface`].
+    /// Indexed by [`Surface`]. Each corner's second texture coordinates are
+    /// its polygon's creases: the first of them in [`Meshed::edges`], and
+    /// how many.
     pub surfaces: [MeshBuf; 3],
     pub collision: Vec<[Vec3; 3]>,
     pub polygons_in: usize,
     pub polygons_out: usize,
-    /// Faces too thin for a shading band (drawn as a plain fan).
-    pub unbanded: usize,
+    /// The creases darkened along, polygon after polygon.
+    pub edges: Vec<Edge>,
 }
 
-struct Face {
-    ids: Vec<u32>,
-    normal: Vec3,
-    surface: Surface,
-    style: Style,
-    alive: bool,
+/// A convex polygon being merged with its neighbours: its corners (welded
+/// points, counter-clockwise seen from where `normal` points).
+pub(crate) struct Face {
+    pub ids: Vec<u32>,
+    pub normal: Vec3,
+    pub alive: bool,
 }
 
 impl Face {
-    /// Same plane and look: may be merged, and the edge between them is a seam.
-    fn compatible(&self, other: &Face) -> bool {
-        self.surface == other.surface && self.style == other.style && self.normal.dot(other.normal) > 0.9999
-    }
-
     fn edges(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let n = self.ids.len();
         (0..n).map(move |k| (self.ids[k], self.ids[(k + 1) % n]))
+    }
+}
+
+/// Which faces may be made one, and what's to be known of two that have
+/// been.
+pub(crate) trait Sheets {
+    /// Same plane and look: may be merged, and the edge between them is a
+    /// seam.
+    fn compatible(&self, faces: &[Face], a: usize, b: usize) -> bool;
+
+    /// Face `gone` is part of `keep` from now on.
+    fn merged(&mut self, _faces: &mut [Face], _keep: usize, _gone: usize) {}
+}
+
+/// What a maze's faces are told apart by.
+struct Looks(Vec<(Surface, Style)>);
+
+impl Sheets for Looks {
+    fn compatible(&self, faces: &[Face], a: usize, b: usize) -> bool {
+        self.0[a] == self.0[b] && faces[a].normal.dot(faces[b].normal) > 0.9999
     }
 }
 
@@ -120,22 +158,24 @@ fn convex_or_straight((s, c): (f32, f32)) -> bool {
     s > TURN_EPS || straight((s, c))
 }
 
-/// Merges points closer than [`WELD`]. Buckets are four weld distances wide,
-/// so a point only needs to look into a neighbouring bucket when it lies
-/// within one weld distance of that side.
-#[derive(Default)]
-struct Welder {
+/// Merges points closer than a weld distance. Buckets are four weld
+/// distances wide, so a point only needs to look into a neighbouring bucket
+/// when it lies within one weld distance of that side.
+pub(crate) struct Welder {
+    weld: f32,
     /// First point in each bucket; further ones are chained through `next`.
     heads: HashMap<[i64; 3], u32>,
     next: Vec<u32>,
-    pts: Vec<Vec3>,
+    pub pts: Vec<Vec3>,
 }
 
 impl Welder {
-    const BUCKET: f32 = 4.0 * WELD;
+    pub fn new(weld: f32) -> Welder {
+        Welder { weld, heads: HashMap::default(), next: Vec::new(), pts: Vec::new() }
+    }
 
-    fn id(&mut self, p: Vec3) -> u32 {
-        let f = p / Self::BUCKET;
+    pub fn id(&mut self, p: Vec3) -> u32 {
+        let f = p / (4.0 * self.weld);
         let k = f.floor();
         let base = [k.x as i64, k.y as i64, k.z as i64];
         let near = |frac: f32| (if frac < 0.25 { -1 } else { 0 }, if frac > 0.75 { 1 } else { 0 });
@@ -145,7 +185,7 @@ impl Welder {
                 for dz in z0..=z1 {
                     let mut cur = self.heads.get(&[base[0] + dx, base[1] + dy, base[2] + dz]).copied().unwrap_or(u32::MAX);
                     while cur != u32::MAX {
-                        if self.pts[cur as usize].distance_squared(p) < WELD * WELD {
+                        if self.pts[cur as usize].distance_squared(p) < self.weld * self.weld {
                             return cur;
                         }
                         cur = self.next[cur as usize];
@@ -169,7 +209,8 @@ pub fn mesh(
     color: &dyn Fn(Vec3, Surface, Style) -> LinearRgba,
 ) -> Meshed {
     let polygons_in = polys.len();
-    let mut welder = Welder::default();
+    let mut welder = Welder::new(WELD);
+    let mut looks = Looks(Vec::with_capacity(polys.len()));
     let mut faces: Vec<Face> = polys
         .into_iter()
         .filter_map(|p| {
@@ -178,34 +219,74 @@ pub fn mesh(
             while ids.len() > 1 && ids[0] == ids[ids.len() - 1] {
                 ids.pop();
             }
-            (ids.len() >= 3).then_some(Face { ids, normal: p.normal, surface: p.surface, style: p.style, alive: true })
+            (ids.len() >= 3).then(|| {
+                looks.0.push((p.surface, p.style));
+                Face { ids, normal: p.normal, alive: true }
+            })
         })
         .collect();
     let pts = welder.pts;
 
-    merge(&pts, &mut faces);
-    drop_straight_vertices(&pts, &mut faces);
+    merge(&pts, &mut faces, &mut looks);
+    let corner = corners(&pts, &faces);
+    for f in faces.iter_mut().filter(|f| f.alive) {
+        f.ids.retain(|id| corner[*id as usize]);
+    }
+    let mut kept = faces.iter().map(|f| f.alive);
+    looks.0.retain(|_| kept.next().unwrap_or(false));
     faces.retain(|f| f.alive);
 
     let topo = Topology::new(&pts, &faces, edge_width);
-    let mut out = Meshed {
-        surfaces: Default::default(),
-        collision: Vec::new(),
-        polygons_in,
-        polygons_out: faces.len(),
-        unbanded: 0,
-    };
-    let mut emitter = Emitter { texture_size, color, local: Vec::new(), tris: Vec::new() };
-    for fi in 0..faces.len() {
-        emit_face(&pts, &faces, &topo, fi, &mut emitter, &mut out);
+    let mut out = Meshed { surfaces: Default::default(), collision: Vec::new(), polygons_in, polygons_out: faces.len(), edges: Vec::new() };
+    let inv = 1.0 / texture_size;
+    for (fi, face) in faces.iter().enumerate() {
+        let (surface, style) = looks.0[fi];
+        let outer: Vec<Vec3> = face.ids.iter().map(|&id| pts[id as usize]).collect();
+        let tris = fan(&outer, face.normal);
+        out.collision.extend(tris.iter().map(|[a, b, c]| [outer[*a], outer[*b], outer[*c]]));
+        // The creases near enough to darken any of it, as it takes them.
+        let (tu, tv) = uv_axes(face.normal);
+        let across = |p: Vec3| Vec2::new(p.dot(tu), p.dot(tv)) * inv;
+        let first = out.edges.len();
+        for (a, b, width) in topo.creases_about(&pts, &faces, &looks, fi) {
+            let (a, b) = (across(pts[a as usize]), across(pts[b as usize]));
+            out.edges.push([a.x, a.y, b.x, b.y, 1.0 / (width * inv), 0.0, 0.0, 0.0]);
+        }
+        let named = [first as f32, (out.edges.len() - first) as f32];
+        let buf = &mut out.surfaces[surface as usize];
+        let base = buf.positions.len() as u32;
+        for &pos in &outer {
+            buf.positions.push(pos.to_array());
+            buf.normals.push(face.normal.to_array());
+            buf.uvs.push(across(pos).to_array());
+            buf.colors.push(color(pos, surface, style).to_f32_array());
+            buf.uv1.push(named);
+        }
+        buf.indices.extend(tris.iter().flat_map(|t| t.map(|i| base + i as u32)));
     }
     out
+}
+
+/// How bright a point of a polygon is for the creases about it (1: as
+/// bright as it'd be with none near, down to [`EDGE_SHADE`] on one):
+/// `named` its corners' second texture coordinates, `uv` where the point is
+/// in its first. As the game's shader works it out.
+pub fn shade(edges: &[Edge], named: [f32; 2], uv: [f32; 2]) -> f32 {
+    let (first, count) = (named[0].round() as usize, named[1].round() as usize);
+    let p = Vec2::from_array(uv);
+    let mut least = 1.0f32;
+    for e in &edges[first..first + count] {
+        let (a, b) = (Vec2::new(e[0], e[1]), Vec2::new(e[2], e[3]));
+        let along = ((p - a).dot(b - a) / (b - a).length_squared().max(1e-12)).clamp(0.0, 1.0);
+        least = least.min(p.distance(a + (b - a) * along) * e[4]);
+    }
+    EDGE_SHADE + (1.0 - EDGE_SHADE) * least.clamp(0.0, 1.0)
 }
 
 // ---------------------------------------------------------------------------
 // Merging
 
-fn merge(pts: &[Vec3], faces: &mut [Face]) {
+pub(crate) fn merge(pts: &[Vec3], faces: &mut [Face], sheets: &mut impl Sheets) {
     let mut edges = edge_map(faces);
     let mut fresh = Vec::new();
     // Greedy, retrying a face's edges whenever it grows. Later passes only
@@ -223,12 +304,13 @@ fn merge(pts: &[Vec3], faces: &mut [Face]) {
         while let Some(e) = queue.pop_front() {
             let Some((a, b)) = edges.get(&e).and_then(EdgeFaces::pair) else { continue };
             let (a, b) = (a as usize, b as usize);
-            if a == b || !faces[a].alive || !faces[b].alive || !faces[a].compatible(&faces[b]) {
+            if a == b || !faces[a].alive || !faces[b].alive || !sheets.compatible(faces, a, b) {
                 continue;
             }
             let (keep, gone) = if faces[a].ids.len() >= faces[b].ids.len() { (a, b) } else { (b, a) };
             fresh.clear();
             if try_merge(pts, faces, &mut edges, keep, gone, e, &mut fresh) {
+                sheets.merged(faces, keep, gone);
                 merged_any = true;
                 grew[keep] = true;
                 queue.extend(fresh.iter().copied());
@@ -318,8 +400,9 @@ fn try_merge(
     true
 }
 
-/// Remove vertices that are straight (180°) in every face using them.
-fn drop_straight_vertices(pts: &[Vec3], faces: &mut [Face]) {
+/// Which vertices are corners: not straight (180°) in every face using
+/// them. (The rest may be dropped from them all, and no T-junction appears.)
+pub(crate) fn corners(pts: &[Vec3], faces: &[Face]) -> Vec<bool> {
     let mut corner = vec![false; pts.len()];
     for f in faces.iter().filter(|f| f.alive) {
         let n = f.ids.len();
@@ -329,120 +412,128 @@ fn drop_straight_vertices(pts: &[Vec3], faces: &mut [Face]) {
             }
         }
     }
-    for f in faces.iter_mut().filter(|f| f.alive) {
-        f.ids.retain(|id| corner[*id as usize]);
-    }
+    corner
 }
 
 // ---------------------------------------------------------------------------
-// Creases, seams and edge shading
+// Creases and seams
 
 struct Topology {
     /// Faces using each undirected edge.
     edges: EdgeMap,
-    /// Vertex lies on a crease.
-    dark: Vec<bool>,
-    /// Width of the darkened band in each face.
+    /// The faces at each vertex: where each vertex's start in `at`.
+    starts: Vec<u32>,
+    at: Vec<u32>,
+    /// How far the darkening along each face's own creases reaches, and
+    /// along any at most.
     width: Vec<f32>,
-    /// Where the darkness near a dark end of a seam fades out, ordered from
-    /// the edge's lower vertex id. Both faces of the seam insert these
-    /// points, so the two sides match exactly.
-    splits: HashMap<(u32, u32), Vec<Vec3>>,
+    reach: f32,
 }
 
 impl Topology {
     fn new(pts: &[Vec3], faces: &[Face], edge_width: f32) -> Self {
         let edges = edge_map(faces);
-        let mut topo = Topology { edges, dark: vec![false; pts.len()], width: Vec::new(), splits: HashMap::new() };
+        let mut starts = vec![0u32; pts.len() + 1];
+        for f in faces {
+            f.ids.iter().for_each(|id| starts[*id as usize + 1] += 1);
+        }
+        for k in 0..pts.len() {
+            starts[k + 1] += starts[k];
+        }
+        let (mut at, mut next) = (vec![0u32; starts[pts.len()] as usize], starts.clone());
         for (fi, f) in faces.iter().enumerate() {
-            for (a, b) in f.edges() {
-                if topo.is_crease(faces, fi, a, b) {
-                    topo.dark[a as usize] = true;
-                    topo.dark[b as usize] = true;
-                }
+            for id in &f.ids {
+                at[next[*id as usize] as usize] = fi as u32;
+                next[*id as usize] += 1;
             }
         }
-        topo.width = faces
-            .iter()
-            .map(|f| if edge_width > 0.0 { (0.3 * min_width(pts, f)).min(edge_width) } else { 0.0 })
-            .collect();
-
-        let mut splits = HashMap::new();
-        for (&(u, v), entry) in &topo.edges {
-            let Some((f0, f1)) = entry.pair() else { continue };
-            let (f0, f1) = (f0.min(f1) as usize, f0.max(f1) as usize);
-            if !faces[f0].compatible(&faces[f1]) {
-                continue;
-            }
-            let (pu, pv) = (pts[u as usize], pts[v as usize]);
-            let len = pu.distance(pv);
-            if len < 1e-6 {
-                continue;
-            }
-            let mut ts: Vec<f32> = Vec::new();
-            for (x, y) in [(u, v), (v, u)] {
-                if !topo.dark[x as usize] {
-                    continue;
-                }
-                let e = (pts[y as usize] - pts[x as usize]) / len;
-                let mut local = Vec::new();
-                for fi in [f0, f1] {
-                    // The other edge of this face at x: if it's a crease, its
-                    // band ends where its inner border meets the seam.
-                    let f = &faces[fi];
-                    let n = f.ids.len();
-                    let Some(k) = f.ids.iter().position(|&id| id == x) else { continue };
-                    let (prev, next) = (f.ids[(k + n - 1) % n], f.ids[(k + 1) % n]);
-                    let (oa, ob) = if next == y { (prev, x) } else { (x, next) };
-                    if !topo.is_crease(faces, fi, oa, ob) {
-                        continue;
-                    }
-                    let m = f.normal.cross((pts[ob as usize] - pts[oa as usize]).normalize());
-                    let em = e.dot(m);
-                    local.push(if em > 1e-3 { topo.width[fi] / em } else { topo.width[fi] });
-                }
-                if local.is_empty() {
-                    // Touches a crease only at the vertex: a small corner fade.
-                    local.push(topo.width[f0].min(topo.width[f1]));
-                }
-                for t in local {
-                    let t = t.min(0.45 * len);
-                    if t > 1e-4 {
-                        ts.push(if x == u { t } else { len - t });
-                    }
-                }
-            }
-            if ts.is_empty() {
-                continue;
-            }
-            ts.sort_by(f32::total_cmp);
-            ts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
-            splits.insert((u, v), ts.iter().map(|t| pu + (pv - pu) * (*t / len)).collect());
-        }
-        topo.splits = splits;
-        topo
+        let width = faces.iter().map(|f| if edge_width > 0.0 { (0.3 * min_width(pts, f)).min(edge_width) } else { 0.0 }).collect();
+        Topology { edges, starts, at, width, reach: edge_width }
     }
 
     /// Does the surface bend at this edge of face `fi`?
-    fn is_crease(&self, faces: &[Face], fi: usize, a: u32, b: u32) -> bool {
+    fn is_crease(&self, faces: &[Face], looks: &Looks, fi: usize, a: u32, b: u32) -> bool {
         match self.edges.get(&edge_key(a, b)).and_then(EdgeFaces::pair) {
             Some((x, y)) => {
                 let other = if x as usize == fi { y } else { x };
-                !faces[fi].compatible(&faces[other as usize])
+                !looks.compatible(faces, fi, other as usize)
             }
             None => true,
         }
     }
 
-    /// Split points of the seam a–b, ordered from a to b.
-    fn splits_between(&self, a: u32, b: u32) -> Vec<Vec3> {
-        let Some(s) = self.splits.get(&edge_key(a, b)) else { return Vec::new() };
-        let mut s = s.clone();
-        if a > b {
-            s.reverse();
+    /// The creases that darken any of face `fi`: its own, and those of
+    /// the faces lying with it that come near enough (the ones touching
+    /// it, round a corner or across a seam, and the ones touching those,
+    /// for as long as they're within reach: past a short stretch of floor
+    /// between two cells, the next cell's walls). Each from where to
+    /// where, and how far its darkening reaches (as far as in the face
+    /// it's an edge of: so it's the same to every face it reaches into).
+    fn creases_about(&self, pts: &[Vec3], faces: &[Face], looks: &Looks, fi: usize) -> Vec<(u32, u32, f32)> {
+        let face = &faces[fi];
+        let n = face.ids.len();
+        // How near the stretch from `a` to `b` comes to the face.
+        let off = |a: Vec3, b: Vec3| (0..n).map(|k| apart(a, b, pts[face.ids[k] as usize], pts[face.ids[(k + 1) % n] as usize])).fold(f32::MAX, f32::min);
+        let within = |g: usize| faces[g].edges().any(|(a, b)| off(pts[a as usize], pts[b as usize]) < self.reach);
+        let mut about: Vec<u32> = vec![fi as u32];
+        let mut k = 0;
+        while k < about.len() {
+            let g = about[k] as usize;
+            k += 1;
+            for id in &faces[g].ids {
+                for h in &self.at[self.starts[*id as usize] as usize..self.starts[*id as usize + 1] as usize] {
+                    if !about.contains(h) && looks.compatible(faces, fi, *h as usize) && within(*h as usize) {
+                        about.push(*h);
+                    }
+                }
+            }
         }
-        s
+        let mut found = Vec::new();
+        for g in about {
+            let (g, width) = (g as usize, self.width[g as usize]);
+            if width <= 0.0 {
+                continue;
+            }
+            for (a, b) in faces[g].edges().filter(|(a, b)| self.is_crease(faces, looks, g, *a, *b)) {
+                if g == fi || off(pts[a as usize], pts[b as usize]) < width {
+                    found.push((a, b, width));
+                }
+            }
+        }
+        found
     }
+}
+
+/// How far apart the stretches from `a0` to `a1` and from `b0` to `b1` are
+/// where they come nearest.
+fn apart(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> f32 {
+    let (d1, d2, r) = (a1 - a0, b1 - b0, a0 - b0);
+    let (a, e, f) = (d1.length_squared(), d2.length_squared(), d2.dot(r));
+    let (s, t);
+    if a <= 1e-12 && e <= 1e-12 {
+        return a0.distance(b0);
+    }
+    if a <= 1e-12 {
+        (s, t) = (0.0, (f / e).clamp(0.0, 1.0));
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-12 {
+            (s, t) = ((-c / a).clamp(0.0, 1.0), 0.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let s0 = if denom > 1e-12 { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+            let t0 = (b * s0 + f) / e;
+            if t0 < 0.0 {
+                (s, t) = ((-c / a).clamp(0.0, 1.0), 0.0);
+            } else if t0 > 1.0 {
+                (s, t) = (((b - c) / a).clamp(0.0, 1.0), 1.0);
+            } else {
+                (s, t) = (s0, t0);
+            }
+        }
+    }
+    (a0 + d1 * s).distance(b0 + d2 * t)
 }
 
 /// Smallest width of a convex face, measured perpendicular to each edge.
@@ -458,25 +549,11 @@ fn min_width(pts: &[Vec3], f: &Face) -> f32 {
     best
 }
 
-/// Where the inner borders of the bands along edges (prev → x) and
-/// (x → next), offset by `w1` and `w2`, meet.
-fn miter(px: Vec3, prev: Vec3, next: Vec3, n: Vec3, w1: f32, w2: f32) -> Vec3 {
-    let e1 = (px - prev).normalize();
-    let e2 = (next - px).normalize();
-    let (m1, m2) = (n.cross(e1), n.cross(e2));
-    let den = e1.dot(m2);
-    if den.abs() < 1e-3 {
-        px + m1 * w1.max(w2)
-    } else {
-        px + m1 * w1 + e1 * ((w2 - w1 * m1.dot(m2)) / den)
-    }
-}
-
 /// Triangulate a simple polygon (counter-clockwise seen from `n`, possibly
 /// non-convex, possibly with straight vertices) by ear clipping. An ear is
 /// only cut if no other vertex lies inside it or on its edges, so no
 /// zero-area triangles appear and no boundary vertex is skipped.
-fn triangulate(pts: &[Vec3], n: Vec3) -> Vec<[usize; 3]> {
+pub(crate) fn triangulate(pts: &[Vec3], n: Vec3) -> Vec<[usize; 3]> {
     if pts.len() < 3 {
         return Vec::new();
     }
@@ -516,211 +593,50 @@ pub fn uv_axes(n: Vec3) -> (Vec3, Vec3) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Emission
-
-/// Collects one face's vertices (shared between its band and interior) and
-/// triangles, then writes them out.
-struct Emitter<'a> {
-    texture_size: f32,
-    color: &'a dyn Fn(Vec3, Surface, Style) -> LinearRgba,
-    local: Vec<(Vec3, bool)>,
-    tris: Vec<[u32; 3]>,
-}
-
-impl Emitter<'_> {
-    fn vertex(&mut self, pos: Vec3, dark: bool) -> u32 {
-        // Recently added vertices are the likeliest matches.
-        if let Some(i) = self.local.iter().rposition(|(p, d)| *d == dark && p.distance_squared(pos) < 1e-12) {
-            return i as u32;
-        }
-        self.local.push((pos, dark));
-        (self.local.len() - 1) as u32
-    }
-
-    fn finish(&mut self, buf: &mut MeshBuf, face: &Face) {
-        let base = buf.positions.len() as u32;
-        let (tu, tv) = uv_axes(face.normal);
-        let inv = 1.0 / self.texture_size;
-        for &(pos, dark) in &self.local {
-            let mut c = (self.color)(pos, face.surface, face.style);
-            if dark {
-                c = LinearRgba { red: c.red * EDGE_SHADE, green: c.green * EDGE_SHADE, blue: c.blue * EDGE_SHADE, alpha: 1.0 };
-            }
-            buf.positions.push(pos.to_array());
-            buf.normals.push(face.normal.to_array());
-            buf.uvs.push([pos.dot(tu) * inv, pos.dot(tv) * inv]);
-            buf.colors.push(c.to_f32_array());
-        }
-        buf.indices.extend(self.tris.iter().flat_map(|t| t.map(|i| base + i)));
-        self.local.clear();
-        self.tris.clear();
-    }
-
-    /// Add a simple polygon given as (position, dark) pairs.
-    fn polygon(&mut self, face: &Face, verts: &[(Vec3, bool)]) {
-        let mut v: Vec<(Vec3, bool)> = Vec::with_capacity(verts.len());
-        for p in verts {
-            if v.last().is_none_or(|l| l.0.distance_squared(p.0) > 1e-10) {
-                v.push(*p);
-            }
-        }
-        while v.len() > 1 && v[0].0.distance_squared(v[v.len() - 1].0) <= 1e-10 {
-            v.pop();
-        }
-        let positions: Vec<Vec3> = v.iter().map(|p| p.0).collect();
-        let n = face.normal;
-        let area = |a: usize, b: usize, c: usize| (positions[b] - positions[a]).cross(positions[c] - positions[a]).dot(n);
-        let tris: Vec<[usize; 3]> = match positions.len() {
-            0..=2 => Vec::new(),
-            3 => if area(0, 1, 2) > 1e-9 { vec![[0, 1, 2]] } else { Vec::new() },
-            // Quads: use whichever diagonal keeps both halves non-degenerate
-            // (so no vertex is left hanging on the other diagonal).
-            4 if area(0, 1, 2) > 1e-9 && area(0, 2, 3) > 1e-9 => vec![[0, 1, 2], [0, 2, 3]],
-            4 if area(1, 2, 3) > 1e-9 && area(1, 3, 0) > 1e-9 => vec![[1, 2, 3], [1, 3, 0]],
-            _ => triangulate(&positions, n),
-        };
-        for [a, b, c] in tris {
-            let ia = self.vertex(v[a].0, v[a].1);
-            let ib = self.vertex(v[b].0, v[b].1);
-            let ic = self.vertex(v[c].0, v[c].1);
-            self.tris.push([ia, ib, ic]);
-        }
-    }
-}
-
-struct Entry {
-    pos: Vec3,
-    dark: bool,
-    /// Matching point on the inner border of the darkened band.
-    inner: Vec3,
-}
-
-fn emit_face(pts: &[Vec3], faces: &[Face], topo: &Topology, fi: usize, emitter: &mut Emitter, out: &mut Meshed) {
-    let face = &faces[fi];
-    let n = face.ids.len();
-    let nrm = face.normal;
-    let w = topo.width[fi];
-    let p = |id: u32| pts[id as usize];
-
-    let outer: Vec<Vec3> = face.ids.iter().map(|&id| p(id)).collect();
-    for [a, b, c] in triangulate(&outer, nrm) {
-        out.collision.push([outer[a], outer[b], outer[c]]);
-    }
-
-    // Boundary (with seam split points) paired with the inner band border.
-    let mut seq: Vec<Entry> = Vec::with_capacity(n * 2);
-    for k in 0..n {
-        let (prev, x, next) = (face.ids[(k + n - 1) % n], face.ids[k], face.ids[(k + 1) % n]);
-        let px = p(x);
-        let in_crease = topo.is_crease(faces, fi, prev, x);
-        let out_crease = topo.is_crease(faces, fi, x, next);
-        let in_splits = if in_crease { Vec::new() } else { topo.splits_between(prev, x) };
-        let out_splits = if out_crease { Vec::new() } else { topo.splits_between(x, next) };
-        let dark = topo.dark[x as usize];
-        if dark && w > 0.0 {
-            // Inner points around x, from the incoming side to the outgoing
-            // side: fade-out points on seams, and the band's inner corner.
-            let is_straight = straight(turn(pts, nrm, prev, x, next));
-            if !in_crease {
-                seq.push(Entry { pos: px, dark, inner: in_splits.last().copied().unwrap_or(px) });
-            }
-            if in_crease && out_crease {
-                seq.push(Entry { pos: px, dark, inner: miter(px, p(prev), p(next), nrm, w, w) });
-            } else if is_straight {
-                // A crease ending in line with a seam (or a crease touching
-                // the middle of a straight seam): the band's end is offset
-                // straight inwards, separate from the fade along the seam.
-                let m = nrm.cross((p(next) - px).normalize());
-                seq.push(Entry { pos: px, dark, inner: px + m * w });
-            }
-            if !out_crease {
-                seq.push(Entry { pos: px, dark, inner: out_splits.first().copied().unwrap_or(px) });
-            }
-        } else {
-            seq.push(Entry { pos: px, dark, inner: px });
-        }
-        seq.extend(out_splits.into_iter().map(|s| Entry { pos: s, dark: false, inner: s }));
-    }
-
-    if band_is_valid(&outer, &seq, nrm) {
-        let len = seq.len();
-        for k in 0..len {
-            let (e0, e1) = (&seq[k], &seq[(k + 1) % len]);
-            emitter.polygon(face, &[(e0.pos, e0.dark), (e1.pos, e1.dark), (e1.inner, false), (e0.inner, false)]);
-        }
-        let inner: Vec<(Vec3, bool)> = seq.iter().map(|e| (e.inner, false)).collect();
-        emitter.polygon(face, &inner);
-    } else {
-        // Degenerate band (very thin face): fan from the centre instead.
-        out.unbanded += 1;
-        let centre = outer.iter().copied().sum::<Vec3>() / n as f32;
-        let len = seq.len();
-        for k in 0..len {
-            let (e0, e1) = (&seq[k], &seq[(k + 1) % len]);
-            emitter.polygon(face, &[(centre, false), (e0.pos, e0.dark), (e1.pos, e1.dark)]);
-        }
-    }
-    emitter.finish(&mut out.surfaces[face.surface as usize], face);
-}
-
-/// The band must fit the face: inner points inside the (convex) face, no
-/// band quad folding over, and the inner border a simple loop running the
-/// same way as the boundary.
-fn band_is_valid(outer: &[Vec3], seq: &[Entry], n: Vec3) -> bool {
-    let len = seq.len();
-    for k in 0..len {
-        let (e0, e1) = (&seq[k], &seq[(k + 1) % len]);
-        let along = e1.pos - e0.pos;
-        if along.length_squared() > 1e-10 && (e1.inner - e0.inner).dot(along) < -1e-6 {
-            return false;
-        }
-    }
-    let on = outer.len();
-    let inside = |p: Vec3| {
-        (0..on).all(|k| {
-            let (a, b) = (outer[k], outer[(k + 1) % on]);
-            (b - a).cross(p - a).dot(n) >= -1e-5 * (b - a).length()
-        })
-    };
-    if !seq.iter().all(|e| inside(e.inner)) {
-        return false;
-    }
-    let mut inner: Vec<Vec3> = Vec::with_capacity(len);
-    for e in seq {
-        if inner.last().is_none_or(|l: &Vec3| l.distance_squared(e.inner) > 1e-10) {
-            inner.push(e.inner);
-        }
-    }
-    while inner.len() > 1 && inner[0].distance_squared(inner[inner.len() - 1]) <= 1e-10 {
-        inner.pop();
-    }
-    let m = inner.len();
+/// Triangulate a convex polygon (counter-clockwise seen from `n`), which
+/// may have vertices in the middle of its straight edges: every vertex is
+/// a corner of some triangle (none is left hanging on another's edge), and
+/// no triangle is flat. As few triangles as there can be: two fewer than
+/// vertices.
+pub(crate) fn fan(pts: &[Vec3], n: Vec3) -> Vec<[usize; 3]> {
+    let m = pts.len();
     if m < 3 {
-        return false;
+        return Vec::new();
     }
-    // Positive area and no two non-adjacent edges crossing.
-    let area: f32 = (1..m - 1).map(|k| (inner[k] - inner[0]).cross(inner[k + 1] - inner[0]).dot(n)).sum();
-    if area <= 0.0 {
-        return false;
+    let at = |k: usize| k % m;
+    let corner: Vec<bool> = (0..m)
+        .map(|k| {
+            let (e1, e2) = (pts[k] - pts[at(k + m - 1)], pts[at(k + 1)] - pts[k]);
+            let l = e1.length() * e2.length();
+            l > 1e-12 && !straight((e1.cross(e2).dot(n) / l, e1.dot(e2) / l))
+        })
+        .collect();
+    if corner.iter().filter(|c| **c).count() < 3 {
+        return triangulate(pts, n);
     }
-    let (tu, tv) = uv_axes(n);
-    let flat: Vec<(f32, f32)> = inner.iter().map(|p| (p.dot(tu), p.dot(tv))).collect();
-    let orient = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-    for i in 0..m {
-        for j in i + 2..m {
-            if i == 0 && j == m - 1 {
-                continue;
-            }
-            let (a, b, c, d) = (flat[i], flat[(i + 1) % m], flat[j], flat[(j + 1) % m]);
-            let (d1, d2) = (orient(a, b, c), orient(a, b, d));
-            let (d3, d4) = (orient(c, d, a), orient(c, d, b));
-            if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
-                return false;
-            }
+    // From a corner `v`: to the corners after it in turn, with what's on
+    // the straight edges into and out of it fanned from the corners next
+    // to them instead. (From one where those two fans aren't of the same
+    // triangle.)
+    for v in (0..m).filter(|k| corner[*k]) {
+        let a = (1..m).find(|k| corner[at(v + k)]).unwrap_or(1);
+        let b = (1..m).rev().find(|k| corner[at(v + k)]).unwrap_or(m - 1);
+        let (out_of, into) = (a > 1, b < m - 1);
+        if a >= b || (out_of && into && b - a == 1) {
+            continue;
         }
+        let mut tris = Vec::with_capacity(m - 2);
+        let (from, to) = (if out_of { a + 1 } else { a }, if into { b - 1 } else { b });
+        if out_of {
+            tris.extend((0..a).map(|j| [at(v + a + 1), at(v + j), at(v + j + 1)]));
+        }
+        tris.extend((from..to).map(|k| [v, at(v + k), at(v + k + 1)]));
+        if into {
+            tris.extend((b..m).map(|j| [at(v + b - 1), at(v + j), at(v + j + 1)]));
+        }
+        return tris;
     }
-    true
+    triangulate(pts, n)
 }
 
 #[cfg(test)]
@@ -745,10 +661,31 @@ mod tests {
                 polys.push(quad(i as f32, j as f32, i as f32 + 1.0, j as f32 + 1.0));
             }
         }
-        let m = mesh(polys, 0.0, 1.0, &|_, _, _| LinearRgba::WHITE);
-        assert_eq!(m.polygons_out, 1);
-        assert_eq!(m.surfaces[0].positions.len(), 4);
-        assert_eq!(m.surfaces[0].indices.len(), 6);
+        // (Darkened along its four sides or not: two triangles.)
+        for edge_width in [0.0, 0.2] {
+            let m = mesh(polys.iter().map(|p| Poly { pts: p.pts.clone(), ..*p }).collect(), edge_width, 1.0, &|_, _, _| LinearRgba::WHITE);
+            assert_eq!(m.polygons_out, 1);
+            assert_eq!(m.surfaces[0].positions.len(), 4);
+            assert_eq!(m.surfaces[0].indices.len(), 6);
+            assert_eq!(m.edges.len(), if edge_width > 0.0 { 4 } else { 0 });
+        }
+    }
+
+    /// How bright the point (x, z) of a floor is, by each polygon of `m`
+    /// that it's in.
+    fn shades(m: &Meshed, x: f32, z: f32) -> Vec<f32> {
+        let buf = &m.surfaces[0];
+        let mut all = Vec::new();
+        for t in buf.indices.chunks(3) {
+            let p = |k: usize| Vec2::new(buf.positions[t[k] as usize][0], buf.positions[t[k] as usize][2]);
+            let q = Vec2::new(x, z);
+            let side = |a: Vec2, b: Vec2| (b - a).perp_dot(q - a);
+            let (s0, s1, s2) = (side(p(0), p(1)), side(p(1), p(2)), side(p(2), p(0)));
+            if (s0 >= -1e-5 && s1 >= -1e-5 && s2 >= -1e-5) || (s0 <= 1e-5 && s1 <= 1e-5 && s2 <= 1e-5) {
+                all.push(shade(&m.edges, buf.uv1[t[0] as usize], [x, z]));
+            }
+        }
+        all
     }
 
     #[test]
@@ -757,21 +694,69 @@ mod tests {
         let polys = vec![quad(0.0, 0.0, 1.0, 1.0), quad(1.0, 0.0, 2.0, 1.0), quad(0.0, 1.0, 1.0, 2.0)];
         let m = mesh(polys, 0.2, 1.0, &|_, _, _| LinearRgba::WHITE);
         assert_eq!(m.polygons_out, 2);
-        // Only the L's real outline may be dark; whichever seam splits it
-        // must not show.
-        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        let on_outline = |x: f32, z: f32| {
-            near(x, 0.0)
-                || near(z, 0.0)
-                || (near(x, 2.0) && z <= 1.0)
-                || (near(z, 1.0) && x >= 1.0)
-                || (near(x, 1.0) && z >= 1.0)
-                || (near(z, 2.0) && x <= 1.0)
+        assert_eq!(m.surfaces[0].indices.len(), 3 * 5, "a rectangle with a corner on one side, and a square");
+        // Only the L's real outline is dark: how far a point is from it
+        // (the inside corner included) is all that its brightness goes by,
+        // whichever piece it's in, and wherever the seam between them is.
+        let outline = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)].map(|(x, z)| Vec2::new(x, z));
+        let far = |p: Vec2| {
+            (0..6)
+                .map(|k| {
+                    let (a, b) = (outline[k], outline[(k + 1) % 6]);
+                    p.distance(a + (b - a) * ((p - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0))
+                })
+                .fold(f32::MAX, f32::min)
         };
-        let buf = &m.surfaces[0];
-        for (p, c) in buf.positions.iter().zip(&buf.colors) {
-            if c[0] < 0.99 {
-                assert!(on_outline(p[0], p[2]), "dark vertex away from the outline at {p:?}");
+        let mut seen = 0;
+        for i in 0..=40 {
+            for j in 0..=40 {
+                let p = Vec2::new(i as f32 * 0.05, j as f32 * 0.05);
+                let want = EDGE_SHADE + (1.0 - EDGE_SHADE) * (far(p) / 0.2).min(1.0);
+                for s in shades(&m, p.x, p.y) {
+                    assert!((s - want).abs() < 1e-3, "{p}: {s}, not {want}");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 1200);
+    }
+
+    #[test]
+    fn a_convex_polygon_with_vertices_along_its_sides_is_fanned_with_none_left_hanging() {
+        // A triangle, a square and a hexagon, with one, two or three of
+        // their sides (or all) in several stretches, starting from each
+        // vertex in turn: two triangles fewer than vertices, none flat,
+        // all the right way up, and as big together as the polygon.
+        let mut rng = crate::maze::Rng::new(4);
+        for sides in [3usize, 4, 6] {
+            for cut in 0..(1usize << sides) {
+                let corner = |k: usize| {
+                    let a = k as f32 / sides as f32 * std::f32::consts::TAU;
+                    Vec3::new(a.cos(), 0.0, -a.sin()) * 2.0
+                };
+                let mut pts = Vec::new();
+                for k in 0..sides {
+                    pts.push(corner(k));
+                    if cut >> k & 1 == 1 {
+                        let n = 1 + (rng.next_u64() % 3) as usize;
+                        pts.extend((1..=n).map(|j| corner(k).lerp(corner(k + 1), j as f32 / (n + 1) as f32)));
+                    }
+                }
+                for start in 0..pts.len() {
+                    let mut turned = pts.clone();
+                    turned.rotate_left(start);
+                    let tris = fan(&turned, Vec3::Y);
+                    assert_eq!(tris.len(), turned.len() - 2, "{sides} sides, cut {cut:b}, from {start}");
+                    let area = |t: &[usize; 3]| (turned[t[1]] - turned[t[0]]).cross(turned[t[2]] - turned[t[0]]).dot(Vec3::Y) * 0.5;
+                    assert!(tris.iter().all(|t| area(t) > 1e-4), "{sides} sides, cut {cut:b}, from {start}: a flat one, or one upside down");
+                    let whole: f32 = (1..sides - 1).map(|k| (corner(k) - corner(0)).cross(corner(k + 1) - corner(0)).dot(Vec3::Y) * 0.5).sum();
+                    assert!((tris.iter().map(area).sum::<f32>() - whole).abs() < 1e-4);
+                    // (Each stretch of each side is a side of one triangle.)
+                    for k in 0..turned.len() {
+                        let (a, b) = (k, (k + 1) % turned.len());
+                        assert_eq!(tris.iter().filter(|t| (0..3).any(|i| t[i] == a && t[(i + 1) % 3] == b)).count(), 1);
+                    }
+                }
             }
         }
     }

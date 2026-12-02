@@ -68,8 +68,10 @@ pub struct MazeMeshes {
     pub collision: Vec<[Vec3; 3]>,
     /// Convex polygons before and after merging coplanar neighbours.
     pub polygons: (usize, usize),
-    /// Faces too thin for a shading band.
-    pub unbanded: usize,
+    /// The creases its surfaces are darkened along
+    /// ([`mesher::Meshed::edges`]: each corner's second texture coordinates
+    /// say which are its polygon's).
+    pub edges: Vec<mesher::Edge>,
 }
 
 fn newell(pts: &[Vec3]) -> Vec3 {
@@ -171,7 +173,7 @@ pub fn build(maze: &Maze, p: &BuildParams) -> MazeMeshes {
         surfaces: m.surfaces,
         collision: m.collision,
         polygons: (m.polygons_in, m.polygons_out),
-        unbanded: m.unbanded,
+        edges: m.edges,
     }
 }
 
@@ -400,8 +402,8 @@ mod tests {
                 }
             }
 
-            // Shading bands don't overlap or leave gaps: render triangles cover
-            // exactly the collision surface.
+            // What's drawn is what's solid, triangle for triangle: no more
+            // triangles than each polygon takes (a wall's rectangle, two).
             let mut render = 0.0;
             for buf in &m.surfaces {
                 for t in buf.indices.chunks(3) {
@@ -411,11 +413,46 @@ mod tests {
             }
             let collide: f32 = m.collision.iter().map(|t| area(t[0], t[1], t[2])).sum();
             assert!((render - collide).abs() < 1e-4 * collide, "{label}: render area {render} vs collision {collide}");
+            assert_eq!(m.surfaces.iter().map(|b| b.indices.len() / 3).sum::<usize>(), m.collision.len(), "{label}");
             assert!(m.polygons.1 < m.polygons.0, "{label}: nothing merged");
-            if wall > 0.1 {
-                // Only slivers may go without a shading band.
-                assert!(m.unbanded * 50 <= m.polygons.1, "{label}: {} faces without a band", m.unbanded);
+            let corners: usize = m.surfaces.iter().map(|b| b.positions.len()).sum();
+            assert_eq!(m.collision.len(), corners - 2 * m.polygons.1, "{label}: two triangles fewer than corners, a polygon");
+
+            // The darkening along the creases is the same from both sides
+            // of a seam: wherever two polygons that lie together share a
+            // stretch of an edge, each makes the same of every point of it.
+            type Side = ([i64; 3], [i64; 3], [i64; 3]);
+            let mut sides: HashMap<Side, Vec<(usize, u32, u32)>> = HashMap::new();
+            for (s, buf) in m.surfaces.iter().enumerate() {
+                assert!(buf.lightmapped() || buf.positions.is_empty(), "{label}: corners that don't say which creases are theirs");
+                for t in buf.indices.chunks(3) {
+                    for k in 0..3 {
+                        let (i, j) = (t[k], t[(k + 1) % 3]);
+                        let (a, b) = (q(buf.positions[i as usize]), q(buf.positions[j as usize]));
+                        let key = if a < b { (a, b, q(buf.normals[i as usize])) } else { (b, a, q(buf.normals[i as usize])) };
+                        sides.entry(key).or_default().push(if a < b { (s, i, j) } else { (s, j, i) });
+                    }
+                }
             }
+            let mut seams = 0;
+            for pair in sides.values().filter(|v| v.len() == 2 && v[0].0 == v[1].0) {
+                let buf = &m.surfaces[pair[0].0];
+                let ((_, a0, b0), (_, a1, b1)) = (pair[0], pair[1]);
+                if buf.uv1[a0 as usize] == buf.uv1[a1 as usize] {
+                    continue;
+                }
+                seams += 1;
+                for share in [0.0, 0.03, 0.2, 0.5, 0.8, 0.97, 1.0] {
+                    let at = |a: u32, b: u32| std::array::from_fn(|k| buf.uvs[a as usize][k] + (buf.uvs[b as usize][k] - buf.uvs[a as usize][k]) * share);
+                    let (one, two) = (mesher::shade(&m.edges, buf.uv1[a0 as usize], at(a0, b0)), mesher::shade(&m.edges, buf.uv1[a1 as usize], at(a1, b1)));
+                    assert!((one - two).abs() < 2e-3, "{label}: a seam shows at {:?}: {one} and {two}", buf.positions[a0 as usize]);
+                }
+            }
+            assert!(seams > 10 || dim == Dim::Three, "{label}: {seams} seams");
+            let most = m.surfaces.iter().flat_map(|b| &b.uv1).map(|n| n[1] as usize).max().unwrap_or(0);
+            let tris = m.collision.len();
+            eprintln!("{label}: {tris} triangles, {} creases listed, at most {most} to a polygon", m.edges.len());
+            assert!(most <= mesher::MOST_EDGES, "{label}: {most} creases about one polygon");
         }
     }
 

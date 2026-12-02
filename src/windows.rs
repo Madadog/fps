@@ -355,7 +355,7 @@ mod tests {
         w.insert_resource(Gibs::new(most));
         let h = Handle::<StandardMaterial>::default;
         let procedural = std::array::from_fn(|_| h());
-        w.insert_resource(MazeAssets { surfaces: [h(), h(), h()], procedural, goal_mesh: default(), goal_material: h(), beacon_mesh: default(), beacon_material: h() });
+        w.insert_resource(MazeAssets { surfaces: std::array::from_fn(|_| Handle::default()), procedural, goal_mesh: default(), goal_material: h(), beacon_mesh: default(), beacon_material: h() });
         w
     }
 

@@ -26,13 +26,13 @@
 //! too coarse to see; and what's over that ground or under it goes with
 //! it, as with the others.
 //!
-//! Triangles much bigger than the brush are first cut down towards its
-//! size ([`refine`], [`split`]: the edges that reach into it halved, and
-//! again, a triangle cut by which of its edges are; one the brush sits
-//! wholly inside, in three about the brush's middle), so the lattice's
-//! lines needn't run right across them. Whether an edge is halved depends
-//! on the edge alone, so both triangles it's an edge of agree; nor does
-//! how a triangle's cut depend on which way round its corners come.
+//! Only what's within the lattice is cut along its lines: what of a
+//! triangle is beyond it (nothing moves there) is cut off along the
+//! lattice's outermost lines and left in as few pieces as that makes,
+//! however big the triangle was ([`diced_through`]). And when a stroke's
+//! done, what it left flat is put back together ([`tidy`]): the pieces
+//! that lie in one plane, and are drawn as one, are made one again, in as
+//! few triangles as their outline takes.
 //!
 //! The drawn world is made as a few very big meshes, and drawn in parts
 //! by where they are ([`tracts`], [`TRACT`] across); what's reshaped of
@@ -132,16 +132,6 @@ pub fn grain(radius: f32) -> f32 {
     }
     step
 }
-
-/// A triangle's cut down towards a brush's size before it's cut along the
-/// lattice: no edge reaching into the brush left longer than this many of
-/// the lattice's steps (two or three times as far as the brush reaches).
-/// The lattice's lines run right across what's left, out to that far past
-/// the brush, as long thin pieces of what was one flat triangle. (Cut
-/// down further, to four steps, there was three times as much under a
-/// brush for everything to keep up with: each smaller triangle's edges
-/// cut the lattice's own triangles up between them.)
-const COARSE: f32 = 16.0;
 
 /// What triangles are cut finer for: a brush, a ball to cut out.
 pub trait Reach {
@@ -657,44 +647,38 @@ impl Reach for Dab {
         lo.xz().cmple(self.centre + reach).all() && hi.xz().cmpge(self.centre - reach).all()
     }
 
-    /// An edge much longer across than the lattice's steps, that comes
-    /// within the lattice. (Off the level, with no lattice to cut along:
-    /// longer than [`FINE`] steps, that comes as near its column, across
-    /// its own axes and up and down it.)
+    /// On the level, none: what's under the brush is cut along its
+    /// lattice, whatever size it comes in ([`diced_through`]). Off the
+    /// level, with no lattice to cut along: an edge longer than [`FINE`]
+    /// steps, that comes as near its column, across its own axes and up
+    /// and down it.
     fn cuts(&self, a: Vec3, b: Vec3) -> bool {
+        let Some(bent) = &self.bent else { return false };
         let (a, b) = in_order(a, b);
-        let (long, reach) = (COARSE * self.lift.step, self.radius + 2.0 * self.lift.step);
-        if let Some(bent) = &self.bent {
-            let fine = FINE * self.lift.step;
-            if a.distance_squared(b) <= fine * fine {
-                return false;
-            }
-            let (p, q, (h0, h1)) = (bent.axes.local(a), bent.axes.local(b), bent.heights());
-            let more = 2.0 * self.lift.step;
-            let along = p.y.min(q.y) <= h1 + more && p.y.max(q.y) >= h0 - more;
-            return along && off(self.centre.extend(0.0), p.xz().extend(0.0), q.xz().extend(0.0)) < reach * reach;
+        let (fine, reach) = (FINE * self.lift.step, self.radius + 2.0 * self.lift.step);
+        if a.distance_squared(b) <= fine * fine {
+            return false;
         }
-        let (a, b) = (a.xz().extend(0.0), b.xz().extend(0.0));
-        a.distance_squared(b) > long * long && off(self.centre.extend(0.0), a, b) < reach * reach
+        let (p, q, (h0, h1)) = (bent.axes.local(a), bent.axes.local(b), bent.heights());
+        let more = 2.0 * self.lift.step;
+        let along = p.y.min(q.y) <= h1 + more && p.y.max(q.y) >= h0 - more;
+        along && off(self.centre.extend(0.0), p.xz().extend(0.0), q.xz().extend(0.0)) < reach * reach
     }
 
-    /// Under the middle of the brush, if that's over the triangle and the
-    /// brush reaches none of its edges. (Off the level, on its column,
-    /// as far as that goes.)
+    /// Off the level: on its column, if that's over the triangle and the
+    /// brush reaches none of its edges, as far as the column goes. (On the
+    /// level, nowhere.)
     fn middle(&self, t: &[Vec3; 3]) -> Option<Vec3> {
+        let bent = self.bent.as_ref()?;
         let t = sorted(t);
-        let local = self.bent.as_ref().map_or(t, |b| t.map(|p| b.axes.local(p)));
+        let local = t.map(|p| bent.axes.local(p));
         let flat = local.map(|p| p.xz().extend(0.0));
         let c = self.centre.extend(0.0);
         let reach = self.radius + 2.0 * self.lift.step;
         let w = shares(&flat, c).filter(|w| w.iter().all(|s| *s > 0.0))?;
         let far = (0..3).all(|k| off(c, flat[k], flat[(k + 1) % 3]) >= reach * reach);
-        if let Some(bent) = &self.bent {
-            let ((h0, h1), h) = (bent.heights(), local[0].y * w[0] + local[1].y * w[1] + local[2].y * w[2]);
-            return (far && h >= h0 && h <= h1).then(|| t[0] * w[0] + t[1] * w[1] + t[2] * w[2]);
-        }
-        // (Right under the brush's middle, as high as the triangle is there.)
-        far.then(|| Vec3::new(self.centre.x, t[0].y * w[0] + t[1].y * w[1] + t[2].y * w[2], self.centre.y))
+        let ((h0, h1), h) = (bent.heights(), local[0].y * w[0] + local[1].y * w[1] + local[2].y * w[2]);
+        (far && h >= h0 && h <= h1).then(|| t[0] * w[0] + t[1] * w[1] + t[2] * w[2])
     }
 }
 
@@ -797,12 +781,40 @@ fn crossed(t: &[Vec3; 3], dab: &Dab) -> bool {
 }
 
 /// [`diced`], whether or not it's plain that no line cuts the triangle.
+///
+/// What of the triangle is beyond the lattice (where nothing moves) is
+/// first cut off along the lattice's four outermost lines, and left in as
+/// few pieces as that makes; only what's within it is cut along the rest.
+/// (Its lines once ran right across whatever they cut, out to the far
+/// edges of it: long thin strips all round each touch of a brush, which the
+/// next touch near by cut again, each of them along each of its own lines.)
 fn diced_through(t: &[Vec3; 3], dab: &Dab, mut emit: impl FnMut([Corner; 3])) -> bool {
     let (lo, hi) = dab.span();
     let step = dab.lift.step;
     let slack = step * SLACK;
-    let mut pieces: Vec<Vec<Corner>> = vec![(0..3).map(|k| Corner { at: t[k], of: std::array::from_fn(|i| (i == k) as u8 as f32) }).collect()];
-    let mut cut_any = false;
+    let whole: Vec<Corner> = (0..3).map(|k| Corner { at: t[k], of: std::array::from_fn(|i| (i == k) as u8 as f32) }).collect();
+    // What's within the lattice, and what's cut off it on each side.
+    let (mut within, mut beyond) = (whole, Vec::new());
+    let edges: [(Along, f32, bool); 4] = [(|p| p.x, lo.x, true), (|p| p.x, hi.x, false), (|p| p.z, lo.y, true), (|p| p.z, hi.y, false)];
+    for (along, c, above) in edges {
+        match sliced(&within, along, c, slack) {
+            Some((under, over, _)) => {
+                let (kept, off) = if above { (over, under) } else { (under, over) };
+                beyond.push(off);
+                within = kept;
+            }
+            // (All of it to one side of the line: if that's the far side,
+            // none of it is within the lattice, and it's left as it is.)
+            None => {
+                let far = |p: &Corner| if above { along(p.at) <= c + slack } else { along(p.at) >= c - slack };
+                if within.iter().all(far) {
+                    return false;
+                }
+            }
+        }
+    }
+    let mut pieces: Vec<Vec<Corner>> = vec![within];
+    let mut cut_any = !beyond.is_empty();
     for (along, from, to) in lines(dab) {
         let mut next = Vec::with_capacity(pieces.len());
         for piece in pieces {
@@ -810,13 +822,7 @@ fn diced_through(t: &[Vec3; 3], dab: &Dab, mut emit: impl FnMut([Corner; 3])) ->
             let (k0, k1) = (((least / step).floor() as i32).max(from), ((most / step).ceil() as i32).min(to));
             let mut rest = piece;
             for k in k0..=k1 {
-                let Some((below, above, cut)) = sliced(&rest, along, k as f32 * step, slack) else { continue };
-                // (Only where the cut comes within the lattice: beyond
-                // it nothing moves.)
-                let (a, b) = (cut[0].xz(), cut[1].xz());
-                if a.max(b).cmplt(lo).any() || a.min(b).cmpgt(hi).any() {
-                    continue;
-                }
+                let Some((below, above, _)) = sliced(&rest, along, k as f32 * step, slack) else { continue };
                 next.push(below);
                 rest = above;
                 cut_any = true;
@@ -828,7 +834,7 @@ fn diced_through(t: &[Vec3; 3], dab: &Dab, mut emit: impl FnMut([Corner; 3])) ->
     if !cut_any {
         return false;
     }
-    for piece in pieces {
+    for piece in pieces.into_iter().chain(beyond) {
         for k in 1..piece.len() - 1 {
             let part = [piece[0], piece[k], piece[k + 1]];
             if (part[1].at - part[0].at).cross(part[2].at - part[0].at).length_squared() > 1e-16 {
@@ -1494,6 +1500,325 @@ pub fn across(buf: &MeshBuf) -> Option<(Vec2, Vec2)> {
     span
 }
 
+/// Corners of what's put back together nearer than this are one (m).
+const TIDY_WELD: f32 = 1e-4;
+/// Pieces lie in one plane if none of their corners is further than this
+/// from it (m).
+const TIDY_FLAT: f32 = 2e-4;
+/// And are drawn as one if what each corner has is within this of what the
+/// other piece would have there: where it is in the textures (the first
+/// two, the last two), and its colour (the four between).
+const TIDY_SAME: [f32; 8] = [2e-3, 2e-3, 0.01, 0.01, 0.01, 0.01, 3e-4, 3e-4];
+
+/// A triangle to be put back together with those it lies flat with: which
+/// thing it's of (a mesh; only pieces of one are made one), where its
+/// corners are, which corners they are (two triangles meet along an edge if
+/// they have both its corners in common), and what's drawn at each (if
+/// it's drawn).
+struct Bit {
+    sheet: u32,
+    at: [Vec3; 3],
+    ids: [u32; 3],
+    look: Option<[[f32; 8]; 3]>,
+}
+
+/// The plane a face lies in and what's drawn across it: a point of it,
+/// which way it faces, two ways across it, how big the triangle was that
+/// these were taken from (twice its area), and what's drawn at that
+/// point and how that changes each way across.
+#[derive(Clone, Copy)]
+struct Lie {
+    o: Vec3,
+    n: Vec3,
+    u: Vec3,
+    v: Vec3,
+    size: f32,
+    look: Option<[[f32; 8]; 3]>,
+}
+
+impl Lie {
+    fn of(bit: &Bit) -> Option<Lie> {
+        let [a, b, c] = bit.at;
+        let cross = (b - a).cross(c - a);
+        let size = cross.length();
+        let u = (b - a).try_normalize()?;
+        if size < 1e-7 {
+            return None;
+        }
+        let n = cross / size;
+        let v = n.cross(u);
+        let (x1, x2, y2) = ((b - a).dot(u), (c - a).dot(u), (c - a).dot(v));
+        let look = bit.look.map(|l| {
+            let gu: [f32; 8] = std::array::from_fn(|k| (l[1][k] - l[0][k]) / x1);
+            let gv: [f32; 8] = std::array::from_fn(|k| (l[2][k] - l[0][k] - gu[k] * x2) / y2);
+            [l[0], gu, gv]
+        });
+        Some(Lie { o: a, n, u, v, size, look })
+    }
+
+    /// Whether `bit` lies in this plane, drawn as this is across it.
+    fn fits(&self, bit: &Bit) -> bool {
+        (0..3).all(|k| {
+            let d = bit.at[k] - self.o;
+            if d.dot(self.n).abs() > TIDY_FLAT {
+                return false;
+            }
+            match (&self.look, &bit.look) {
+                (Some([a, gu, gv]), Some(l)) => {
+                    let (x, y) = (d.dot(self.u), d.dot(self.v));
+                    (0..8).all(|i| (a[i] + gu[i] * x + gv[i] * y - l[k][i]).abs() <= TIDY_SAME[i])
+                }
+                _ => true,
+            }
+        })
+    }
+}
+
+/// The faces being put back together: each one's lie, the triangle that
+/// was taken from, and the triangles it's made of.
+struct Flats<'a> {
+    bits: &'a [Bit],
+    lies: Vec<Option<(Lie, u32)>>,
+    members: Vec<Vec<u32>>,
+}
+
+impl Flats<'_> {
+    /// Which of two faces' lies both lie by, if either: the first's or the
+    /// second's.
+    fn common(&self, a: usize, b: usize) -> Option<bool> {
+        let ((la, ta), (lb, tb)) = (self.lies[a]?, self.lies[b]?);
+        if self.bits[ta as usize].sheet != self.bits[tb as usize].sheet || la.n.dot(lb.n) < 0.99 {
+            return None;
+        }
+        // (The bigger one's first: what's taken from a sliver is rough.)
+        let (first, second) = (la.fits(&self.bits[tb as usize]), lb.fits(&self.bits[ta as usize]));
+        match (first, second) {
+            (true, true) => Some(la.size >= lb.size),
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => None,
+        }
+    }
+}
+
+impl crate::mesher::Sheets for Flats<'_> {
+    fn compatible(&self, _: &[crate::mesher::Face], a: usize, b: usize) -> bool {
+        self.common(a, b).is_some()
+    }
+
+    fn merged(&mut self, faces: &mut [crate::mesher::Face], keep: usize, gone: usize) {
+        if self.common(keep, gone) == Some(false) {
+            self.lies[keep] = self.lies[gone];
+        }
+        if let Some((lie, _)) = self.lies[keep] {
+            faces[keep].normal = lie.n;
+        }
+        let more = std::mem::take(&mut self.members[gone]);
+        self.members[keep].extend(more);
+    }
+}
+
+/// A corner of a lot of triangles made one: which of the triangles, and
+/// which corner of it.
+type Own = (u32, u8);
+
+/// `bits` put back together where they lie flat together and are drawn as
+/// one: each lot made one (which of `bits`), and the corners of the
+/// triangles it's made of from now on (as few as its outline takes; each
+/// corner one of the lot's own, by which of `bits` and which corner of
+/// it). Only what's changed: a triangle left as it is isn't listed.
+/// `spots` says which corners are in the same place (whatever else they
+/// differ by), and `free` which may go: a corner in the middle of a
+/// straight edge is dropped only if it's straight to everything with a
+/// corner there, and free.
+fn put_together(bits: &[Bit], corners: usize, spots: &[u32], free: impl Fn(Vec3) -> bool) -> Vec<(Vec<u32>, Vec<[Own; 3]>)> {
+    use crate::mesher::{Face, corners as bends, fan, merge};
+    let mut pts = vec![Vec3::ZERO; corners];
+    let mut flats = Flats { bits, lies: Vec::with_capacity(bits.len()), members: Vec::with_capacity(bits.len()) };
+    let mut faces: Vec<Face> = Vec::with_capacity(bits.len());
+    for (k, bit) in bits.iter().enumerate() {
+        (0..3).for_each(|i| pts[bit.ids[i] as usize] = bit.at[i]);
+        let lie = Lie::of(bit);
+        let normal = lie.map_or_else(|| (bit.at[1] - bit.at[0]).cross(bit.at[2] - bit.at[0]).normalize_or_zero(), |l| l.n);
+        flats.lies.push(lie.map(|l| (l, k as u32)));
+        flats.members.push(vec![k as u32]);
+        faces.push(Face { ids: bit.ids.to_vec(), normal, alive: true });
+    }
+    merge(&pts, &mut faces, &mut flats);
+    // A corner stays if it's a bend in any face with a corner at that
+    // spot, or isn't free to go.
+    let bend = bends(&pts, &faces);
+    let mut held = vec![false; spots.iter().map(|s| *s as usize + 1).max().unwrap_or(0)];
+    for (id, spot) in spots.iter().enumerate() {
+        held[*spot as usize] |= bend[id] || !free(pts[id]);
+    }
+    let mut made = Vec::new();
+    for (k, face) in faces.iter().enumerate().filter(|(_, f)| f.alive) {
+        let ids: Vec<u32> = face.ids.iter().copied().filter(|id| held[spots[*id as usize] as usize]).collect();
+        let members = &flats.members[k];
+        if members.len() == 1 && ids.len() == 3 {
+            continue;
+        }
+        // (Each corner kept: one of the lot's own there.)
+        let mut own: HashMap<u32, Own> = HashMap::new();
+        for m in members {
+            for (i, id) in bits[*m as usize].ids.iter().enumerate() {
+                own.entry(*id).or_insert((*m, i as u8));
+            }
+        }
+        let outline: Vec<Vec3> = ids.iter().map(|id| pts[*id as usize]).collect();
+        let tris = if ids.len() >= 3 { fan(&outline, face.normal) } else { Vec::new() };
+        // (Made of just those triangles already: nothing to change.)
+        let sorted = |mut t: [u32; 3]| {
+            t.sort_unstable();
+            t
+        };
+        if tris.len() == members.len() {
+            let mut was: Vec<[u32; 3]> = members.iter().map(|m| sorted(bits[*m as usize].ids)).collect();
+            let mut now: Vec<[u32; 3]> = tris.iter().map(|t| sorted(t.map(|i| ids[i]))).collect();
+            was.sort_unstable();
+            now.sort_unstable();
+            if was == now {
+                continue;
+            }
+        }
+        made.push((members.clone(), tris.iter().map(|t| t.map(|i| own[&ids[i]])).collect()));
+    }
+    made
+}
+
+/// Whether `p` is within the stretch from `lo` to `hi` across.
+fn over(p: Vec3, (lo, hi): (Vec2, Vec2)) -> bool {
+    p.x >= lo.x && p.x <= hi.x && p.z >= lo.y && p.z <= hi.y
+}
+
+/// What a stroke of a brush left of `bufs` over the stretch `within`
+/// across, put back together where it can be: the triangles of a mesh that
+/// lie in one plane and are drawn as one (the same colours and textures
+/// right across them) made one again, in as few triangles as their
+/// outline takes; and the corners left in the middle of straight edges
+/// dropped, where that leaves nothing hanging on the edge (in any of
+/// `bufs`: so they're to be all of what's drawn there). Nothing's moved,
+/// and nothing looks any different. Which of `bufs` changed.
+///
+/// Corners out of that stretch stay, whatever's done to the triangles
+/// they're corners of: what's beyond it isn't looked at, and may have
+/// corners there too.
+pub fn tidy(bufs: &mut [&mut MeshBuf], within: (Vec2, Vec2)) -> Vec<bool> {
+    let mut welder = crate::mesher::Welder::new(TIDY_WELD);
+    let mut ids: HashMap<(u32, u32, [i32; 3]), u32> = HashMap::new();
+    let mut spots: Vec<u32> = Vec::new();
+    let (mut bits, mut from): (Vec<Bit>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
+    for (sheet, buf) in bufs.iter().enumerate() {
+        let lit = buf.lightmapped();
+        for (tri, t) in buf.indices.as_chunks::<3>().0.iter().enumerate() {
+            let at = t.map(|i| Vec3::from_array(buf.positions[i as usize]));
+            if t[0] == t[1] || !at.iter().any(|p| over(*p, within)) {
+                continue;
+            }
+            let corner = |i: u32| {
+                let i = i as usize;
+                let spot = welder.id(Vec3::from_array(buf.positions[i]));
+                let faces = (Vec3::from_array(buf.normals[i]) * 32.0).round().as_ivec3().to_array();
+                let next = ids.len() as u32;
+                *ids.entry((spot, sheet as u32, faces)).or_insert_with(|| {
+                    spots.push(spot);
+                    next
+                })
+            };
+            let look = |i: u32| {
+                let (i, mut l) = (i as usize, [0.0; 8]);
+                l[..2].copy_from_slice(&buf.uvs[i]);
+                l[2..6].copy_from_slice(&buf.colors[i]);
+                if lit {
+                    l[6..].copy_from_slice(&buf.uv1[i]);
+                }
+                l
+            };
+            bits.push(Bit { sheet: sheet as u32, at, ids: t.map(corner), look: Some(t.map(look)) });
+            from.push((sheet as u32, tri as u32));
+        }
+    }
+    let inner = |p: Vec3| p.x > within.0.x && p.x < within.1.x && p.z > within.0.y && p.z < within.1.y;
+    let made = put_together(&bits, ids.len(), &spots, inner);
+    let mut changed = vec![false; bufs.len()];
+    for (members, tris) in made {
+        let sheet = from[members[0] as usize].0 as usize;
+        let buf = &mut *bufs[sheet];
+        changed[sheet] = true;
+        let corner = |buf: &MeshBuf, (bit, k): (u32, u8)| buf.indices[3 * from[bit as usize].1 as usize + k as usize];
+        let tris: Vec<[u32; 3]> = tris.iter().map(|t| t.map(|c| corner(buf, c))).collect();
+        // (In the places of the triangles it's made of; those left over
+        // are triangles of nothing.)
+        for (k, m) in members.iter().enumerate() {
+            let at = 3 * from[*m as usize].1 as usize;
+            let t = tris.get(k).copied().unwrap_or([buf.indices[at]; 3]);
+            buf.indices[at..at + 3].copy_from_slice(&t);
+        }
+    }
+    for (buf, changed) in bufs.iter_mut().zip(&changed) {
+        if *changed {
+            compact(buf);
+        }
+    }
+    changed
+}
+
+/// `buf` with no triangles of nothing, and no corners that none of its
+/// triangles use.
+pub fn compact(buf: &mut MeshBuf) {
+    let lit = buf.lightmapped();
+    let mut place = vec![u32::MAX; buf.positions.len()];
+    let mut kept = MeshBuf::default();
+    for t in buf.indices.as_chunks::<3>().0.iter().filter(|t| !(t[0] == t[1] && t[1] == t[2])) {
+        for i in t {
+            let i = *i as usize;
+            if place[i] == u32::MAX {
+                place[i] = kept.positions.len() as u32;
+                kept.positions.push(buf.positions[i]);
+                kept.normals.push(buf.normals[i]);
+                kept.uvs.push(buf.uvs[i]);
+                kept.colors.push(buf.colors[i]);
+                if lit {
+                    kept.uv1.push(buf.uv1[i]);
+                }
+            }
+            kept.indices.push(place[i]);
+        }
+    }
+    *buf = kept;
+}
+
+/// [`tidy`], of what's solid: `tris` (all of them with a corner over the
+/// stretch `within`) put back together. Each lot made one (which of
+/// `tris`), and the triangles it is from now on (no more of them than it
+/// was).
+pub fn tidy_solid(tris: &[[Vec3; 3]], within: (Vec2, Vec2)) -> Vec<(Vec<u32>, Vec<[Vec3; 3]>)> {
+    let mut welder = crate::mesher::Welder::new(TIDY_WELD);
+    // (Corners in one place are one only to triangles that face the same
+    // way: a floor and its underside, back to back, are each put together
+    // on their own.)
+    let mut ids: HashMap<(u32, [i32; 3]), u32> = HashMap::new();
+    let mut spots: Vec<u32> = Vec::new();
+    let bits: Vec<Bit> = tris
+        .iter()
+        .map(|t| {
+            let faces = ((t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero() * 32.0).round().as_ivec3().to_array();
+            let corner = |p: Vec3| {
+                let (spot, next) = (welder.id(p), ids.len() as u32);
+                *ids.entry((spot, faces)).or_insert_with(|| {
+                    spots.push(spot);
+                    next
+                })
+            };
+            Bit { sheet: 0, at: *t, ids: t.map(corner), look: None }
+        })
+        .collect();
+    let inner = |p: Vec3| p.x > within.0.x && p.x < within.1.x && p.z > within.0.y && p.z < within.1.y;
+    let made = put_together(&bits, spots.len(), &spots, inner);
+    made.into_iter().map(|(members, parts)| (members, parts.iter().map(|t| t.map(|(bit, k)| bits[bit as usize].at[k as usize])).collect())).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1631,9 +1956,8 @@ mod tests {
             let (mut buf, solid) = floor(n, step, 2.0);
             let dab = Dab::even(Vec2::new(3.3, -4.1), 5.0, 1.0);
             let before = buf.positions.len();
-            // (Cut down first, if it's coarse: its squares' diagonals
-            // much longer than the lattice's steps.)
-            assert_eq!(refine(&mut buf, &dab), step * std::f32::consts::SQRT_2 > COARSE * dab.step());
+            // (Never cut down first, on the level, however coarse it is.)
+            assert!(!refine(&mut buf, &dab));
             // (The floor of 1 m squares is the lattice's own triangles
             // already: nothing to cut.)
             let fits = step == dab.step();
@@ -1708,7 +2032,7 @@ mod tests {
     fn a_triangle_is_cut_the_same_whichever_way_round_its_corners_come() {
         // Triangles of every sort (many with sides as long as each other,
         // where which way a four-sided part is cut is a toss-up; big ones
-        // the brush sits wholly inside), each cut for a brush and for a
+        // the ball sits wholly inside), each cut for a brush and for a
         // ball, as it is and with its corners the other way round and
         // starting from another: the same triangles, turned over.
         let mut rng = crate::maze::Rng::new(8);
@@ -1733,8 +2057,8 @@ mod tests {
             let (mut for_dab, mut for_ball) = (Vec::new(), Vec::new());
             split(t, &dab, &mut for_dab);
             split(t, &ball, &mut for_ball);
-            cut_any += (for_dab.len() > 1) as usize;
-            about_middle += dab.middle(&t).is_some() as usize;
+            cut_any += (brushed(&[t], &dab).len() > 1) as usize;
+            about_middle += ball.middle(&t).is_some() as usize;
             for other in turned {
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 split(other, &dab, &mut a);
@@ -1756,7 +2080,7 @@ mod tests {
                 assert!(up(&a).dot(up(&for_dab)) * if flipped { -1.0 } else { 1.0 } > 0.0);
             }
         }
-        assert!(cut_any > 150 && about_middle > 10, "{cut_any} cut, {about_middle} about the brush's middle");
+        assert!(cut_any > 150 && about_middle > 10, "{cut_any} cut, {about_middle} about the ball's middle");
     }
 
     #[test]
@@ -2361,5 +2685,99 @@ mod tests {
             assert!(amount > 0.8 && (was - now - amount).abs() < 0.03, "{name}: out from {was} to {now}, by {amount}");
             assert_eq!(depth(&after, across), depth(&w.collision, across), "{name}: across it");
         }
+    }
+    /// A stroke of a brush across `buf` and `solid`, a bump raised along
+    /// it: thirty touches from (-9, -2) to (9, 2).
+    fn stroked(buf: &mut MeshBuf, solid: &mut Vec<[Vec3; 3]>) {
+        for k in 0..30 {
+            let dab = Dab::even(Vec2::new(-9.0 + 18.0 * k as f32 / 29.0, 2.0 * (k as f32 * 0.4).sin()), 3.0, 0.08);
+            brushed_mesh(buf, &dab);
+            *solid = brushed(solid, &dab);
+        }
+    }
+
+    #[test]
+    fn a_stroke_leaves_a_great_flat_floor_in_few_more_triangles_than_its_lattice_and_tidied_in_fewer() {
+        // A floor of two triangles, 80 m across: each touch cuts only what's
+        // within its lattice, so a touch between two others makes no more
+        // of them than it would alone.
+        let (_, floor) = floor(1, 80.0, 0.0);
+        let alone = brushed(&floor, &Dab::even(Vec2::new(0.1, 0.3), 4.0, 0.5)).len();
+        let either = brushed(&brushed(&floor, &Dab::even(Vec2::new(-7.3, 0.2), 4.0, 0.5)), &Dab::even(Vec2::new(7.1, 0.4), 4.0, 0.5));
+        let between = brushed(&either, &Dab::even(Vec2::new(0.1, 0.3), 4.0, 0.5));
+        assert!(alone < 700 && between.len() - either.len() <= alone, "{alone} alone, {} between two others", between.len() - either.len());
+        // A stroke along it, then tidied: what's drawn and what's solid
+        // are the surface they were (as high everywhere, as big), in far
+        // fewer triangles; under the bump, one to each triangle of the
+        // lattice, and round it, a few.
+        let (mut buf, mut solid) = self::floor(1, 80.0, 0.0);
+        stroked(&mut buf, &mut solid);
+        let (was_drawn, was_solid) = (triangles(&buf), solid.clone());
+        let within = (Vec2::new(-14.0, -7.0), Vec2::new(14.0, 7.0));
+        assert_eq!(tidy(&mut [&mut buf], within), vec![true]);
+        let mut left: Vec<Option<[Vec3; 3]>> = solid.iter().map(|t| Some(*t)).collect();
+        let mut more = Vec::new();
+        for (members, parts) in tidy_solid(&solid, within) {
+            assert!(parts.len() <= members.len());
+            members.iter().for_each(|m| left[*m as usize] = None);
+            more.extend(parts);
+        }
+        let solid: Vec<[Vec3; 3]> = left.into_iter().flatten().chain(more).collect();
+        let drawn = triangles(&buf);
+        eprintln!("drawn {} -> {}, solid {} -> {}", was_drawn.len(), drawn.len(), was_solid.len(), solid.len());
+        for (was, now) in [(&was_drawn, &drawn), (&was_solid, &solid)] {
+            assert!((area(was) - area(now)).abs() < 1e-3 * area(was), "{} and {}", area(was), area(now));
+            for p in scattered(600, 13.0, 3).into_iter().map(|p| p * Vec2::new(1.0, 0.5)) {
+                let (a, b) = (heights(was, p), heights(now, p));
+                assert!(!a.is_empty() && !b.is_empty() && (a[0] - b[0]).abs() < 1e-3, "{p}: {a:?} and {b:?}");
+            }
+            assert!(now.len() * 2 < was.len(), "{} of {} left", now.len(), was.len());
+        }
+        let raised = drawn.iter().filter(|t| t.iter().any(|p| p.y > 1e-4)).count();
+        let lattice = 2.0 * area(&drawn.iter().filter(|t| t.iter().any(|p| p.y > 1e-4)).copied().collect::<Vec<_>>()) / (0.5 * 0.5);
+        assert!((raised as f32) < lattice * 1.15, "{raised} raised, {lattice} of the lattice's under them");
+        assert!(drawn.len() - raised < raised / 2, "{} about the bump of {raised}", drawn.len() - raised);
+        // No more is left hanging than was (where a touch's lattice
+        // ended, its pieces' corners lie along the edge of what's beyond
+        // it): of the edges within the stretch, fewer aren't an edge of
+        // just one other triangle.
+        let inner = |p: Vec3| p.x > -13.9 && p.x < 13.9 && p.z > -6.9 && p.z < 6.9;
+        let key = |p: Vec3| (p * 2000.0).round().as_ivec3().to_array();
+        let hanging = |tris: &[[Vec3; 3]]| {
+            let mut edges: HashMap<([i32; 3], [i32; 3]), u32> = HashMap::new();
+            for t in tris {
+                for k in 0..3 {
+                    let (a, b) = (t[k], t[(k + 1) % 3]);
+                    if inner(a) && inner(b) {
+                        *edges.entry(if key(a) < key(b) { (key(a), key(b)) } else { (key(b), key(a)) }).or_default() += 1;
+                    }
+                }
+            }
+            (edges.values().filter(|n| **n != 2).count(), edges.len())
+        };
+        let (was, now) = (hanging(&was_drawn), hanging(&drawn));
+        eprintln!("hanging {was:?} -> {now:?}");
+        assert!(now.1 > 500 && now.0 <= was.0 && now.0 * 20 < now.1, "{now:?} edges hanging, of {was:?}");
+        // And tidied again, it's in no more triangles (the same ones, or
+        // as many put together another way).
+        tidy(&mut [&mut buf], within);
+        let again = triangles(&buf);
+        assert!(again.len() <= drawn.len() && again.len() * 10 > drawn.len() * 9 && (area(&again) - area(&drawn)).abs() < 1e-3 * area(&drawn), "{} then {}", drawn.len(), again.len());
+        // What's drawn differently either side stays apart: a floor in
+        // squares of two colours is cut and put back no coarser than its
+        // squares.
+        let mut b = Builder::default();
+        for (i, j) in (0..8).flat_map(|i| (0..8).map(move |j| (i, j))) {
+            let (x, z) = (i as f32 * 4.0 - 16.0, j as f32 * 4.0 - 16.0);
+            let shade = if (i + j) % 2 == 0 { srgb(0.8, 0.8, 0.8) } else { srgb(0.2, 0.2, 0.2) };
+            b.poly(Mat::Plain, &[Vec3::new(x, 0.0, z), Vec3::new(x, 0.0, z + 4.0), Vec3::new(x + 4.0, 0.0, z + 4.0), Vec3::new(x + 4.0, 0.0, z)], Vec3::Y, shade, Uv::World, true);
+        }
+        let mut buf = std::mem::take(&mut b.bufs[Mat::Plain as usize]);
+        let mut solid = std::mem::take(&mut b.collision);
+        let squares = buf.indices.len() / 3;
+        stroked(&mut buf, &mut solid);
+        tidy(&mut [&mut buf], (Vec2::splat(-15.9), Vec2::splat(15.9)));
+        let colours: std::collections::HashSet<[i32; 3]> = buf.colors.iter().map(|c| [c[0], c[1], c[2]].map(|v| (v * 1000.0) as i32)).collect();
+        assert!(colours.len() == 2 && buf.indices.len() / 3 >= squares, "{} colours", colours.len());
     }
 }

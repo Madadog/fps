@@ -37,6 +37,11 @@
 //! for a part of a mesh; a few hundredths of a second for a city's
 //! ground, in the wide parts it's drawn in.
 //!
+//! A stroke done (the button let go), what it left lying flat in pieces is
+//! put back together, drawn and solid ([`tidy`]): a floor raised is left
+//! as the lattice's own triangles under the bump and a few round it,
+//! whatever it was cut into on the way.
+//!
 //! A brush moves everything in its column together, so trees and walls
 //! keep their shape as the ground under them moves; the pieces put up stay
 //! as they were built, whatever's done to the ground about them, and so
@@ -296,7 +301,7 @@ impl Edits {
 
 /// The world's meshes as they were made, for the terrain tools.
 pub(crate) type Surfaces<'w, 's> =
-    Query<'w, 's, (Entity, &'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>, Option<&'static Lightmap>, &'static Surface)>;
+    Query<'w, 's, (Entity, &'static Mesh3d, (Option<&'static MeshMaterial3d<StandardMaterial>>, Option<&'static MeshMaterial3d<crate::edged::EdgedLook>>), Option<&'static Lightmap>, &'static Surface)>;
 
 /// What the tools draw with; and what's drawn just over the ground, as
 /// holes find it ([`crate::effects::Decals`]), reshaped with it.
@@ -592,9 +597,11 @@ fn put(edits: &mut Edits, draw: &mut Draw, (tile, of): (IVec2, Entity), buf: Mes
         there.dirty = true;
         return;
     }
-    let Ok((_, _, material, lightmap, _)) = draw.surfaces.get(of) else { return };
+    let Ok((_, _, (plain, edged), lightmap, _)) = draw.surfaces.get(of) else { return };
+    let Some(look) = crate::edged::Look::of(plain, edged) else { return };
     let handle = draw.meshes.add(crate::models::into_mesh(buf.clone()));
-    let mut drawn = draw.commands.spawn((MazeEntity, crate::overlay::LevelMesh, Mesh3d(handle.clone()), MeshMaterial3d(material.0.clone()), Transform::default()));
+    let mut drawn = draw.commands.spawn((MazeEntity, crate::overlay::LevelMesh, Mesh3d(handle.clone()), Transform::default()));
+    look.put_on(&mut drawn);
     if let Some(l) = lightmap.filter(|_| buf.lightmapped()) {
         drawn.insert(Lightmap { image: l.image.clone(), uv_rect: l.uv_rect, bicubic_sampling: l.bicubic_sampling });
     }
@@ -1321,7 +1328,8 @@ fn tools(
     };
     let held = brush.filter(|_| mouse.pressed(MouseButton::Right));
     let Some(brush) = held else {
-        if let Some(stroke) = edits.stroke.take().filter(|s| !s.idle()) {
+        if let Some(mut stroke) = edits.stroke.take().filter(|s| !s.idle()) {
+            tidy(edits, &mut stroke, world, draw);
             keep(edits, stroke, &mut settings.history);
         }
         return;
@@ -1360,6 +1368,48 @@ fn tools(
         settings.note = Some(("Nothing of the world's own there to reshape".to_string(), 0.5));
     }
     edits.stroke = Some(stroke);
+}
+
+/// A stroke's tidied this far past where it changed anything (m): so
+/// every corner it made is within what's looked at.
+const TIDIED: f32 = 1.0;
+
+/// A stroke of a brush done, what it left is put back together where it
+/// lies flat ([`reshape::tidy`]): what's drawn and what's solid, each as
+/// few triangles as will do, the same surfaces as they were. As part of
+/// the stroke: taken back with it. (On the level only: off it, a brush
+/// cuts no lattice to leave anything flat in pieces.)
+fn tidy(edits: &mut Edits, stroke: &mut Stroke, world: &mut CollisionWorld, draw: &mut Draw) {
+    let Some((lo, hi)) = stroke.span.filter(|_| world.pull.level()) else { return };
+    let within = (lo - Vec2::splat(TIDIED), hi + Vec2::splat(TIDIED));
+    // What's drawn: every square with anything there, together (a corner
+    // goes only if it's needed by none of them).
+    let mut keys: Vec<(IVec2, Entity)> = edits.tiles.iter().filter(|(key, t)| key.0 != reshape::REST && meet(t.span, within)).map(|(key, _)| *key).collect();
+    keys.sort_unstable_by_key(|(tile, of)| (tile.x, tile.y, *of));
+    let mut bufs: Vec<MeshBuf> = keys.iter().map(|key| edits.tiles.get_mut(key).map(|t| std::mem::take(&mut t.buf)).unwrap_or_default()).collect();
+    let was: Vec<Option<MeshBuf>> = keys.iter().zip(&bufs).map(|(key, buf)| (!stroke.tiles.contains_key(key)).then(|| buf.clone())).collect();
+    let changed = reshape::tidy(&mut bufs.iter_mut().collect::<Vec<_>>(), within);
+    for (((key, buf), was), changed) in keys.iter().zip(bufs).zip(was).zip(changed) {
+        let Some(tile) = edits.tiles.get_mut(key) else { continue };
+        tile.buf = buf;
+        if changed {
+            tile.dirty = true;
+            if let Some(was) = was {
+                stroke.tiles.insert(*key, was);
+            }
+        }
+    }
+    redraw(edits, draw);
+    // What's solid: each lot made one takes the places of as many of its
+    // triangles as it needs, and the rest go.
+    const FAR: f32 = 1.0e7;
+    let ids = solid_about(world, Vec3::new(within.0.x, -FAR, within.0.y), Vec3::new(within.1.x, FAR, within.1.y));
+    let tris: Vec<[Vec3; 3]> = ids.iter().map(|i| world.tri(*i)).collect();
+    for (members, parts) in reshape::tidy_solid(&tris, within) {
+        for (k, m) in members.iter().enumerate() {
+            resolid(edits, stroke, world, ids[*m as usize], parts.get(k).map_or(&[], std::slice::from_ref));
+        }
+    }
 }
 
 /// A stroke made, kept to be taken back (the oldest forgotten, past
@@ -2066,6 +2116,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stroke_done_is_tidied_into_fewer_triangles_the_same_surface_and_taken_back_whole() {
+        // A maze's floor (a few great polygons) raised under a brush moved
+        // along it: once the button's let go, what's drawn of the squares
+        // reshaped and what's solid there are in far fewer triangles, as
+        // high everywhere as they were; and the stroke's taken back as it
+        // ever was.
+        let mut site = maze_site();
+        (site.w.resource_mut::<SpawnSettings>().brush, site.w.resource_mut::<SpawnSettings>().strength) = (3.0, 2.0);
+        site.w.resource_mut::<Player>().pitch = -0.5;
+        let at = site.aim();
+        let points: Vec<(f32, f32)> = Site::about(at, 4.0).into_iter().filter(|(x, z)| site.solid(*x, *z).is_some() && site.drawn(*x, *z).is_some()).collect();
+        let before: Vec<f32> = points.iter().map(|(x, z)| site.solid(*x, *z).unwrap()).collect();
+        assert!(points.len() > 80);
+        let counts = |site: &mut Site| {
+            let drawn: usize = site.w.resource::<Edits>().tiles.values().map(|t| t.buf.indices.as_chunks::<3>().0.iter().filter(|t| t[0] != t[1]).count()).sum();
+            let mut world = site.w.resource_mut::<CollisionWorld>();
+            (drawn, solid_about(&mut world, at - Vec3::new(8.0, 100.0, 8.0), at + Vec3::new(8.0, 100.0, 8.0)).len())
+        };
+        site.w.resource_mut::<SpawnSettings>().chosen = Spawnable::Brush(Brush::Raise);
+        site.w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+        for _ in 0..24 {
+            site.w.resource_mut::<Player>().yaw += 0.01;
+            site.frames(1);
+        }
+        let held = counts(&mut site);
+        let raised: Vec<(f32, f32)> = points.iter().map(|(x, z)| (site.solid(*x, *z).unwrap(), site.drawn(*x, *z).unwrap())).collect();
+        site.w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+        site.frames(1);
+        let let_go = counts(&mut site);
+        assert!(held.0 > 1000 && let_go.0 * 3 < held.0 * 2 && let_go.1 * 3 < held.1 * 2, "{held:?} drawn and solid while held, {let_go:?} let go");
+        assert!(raised.iter().zip(&before).any(|(now, was)| now.0 > was + 0.3));
+        for ((x, z), was) in points.iter().zip(&raised) {
+            let (solid, drawn) = (site.solid(*x, *z).unwrap(), site.drawn(*x, *z).unwrap());
+            assert!((solid - was.0).abs() < 2e-3 && (drawn - was.1).abs() < 2e-3, "at {x}, {z}: solid {solid} (was {}), drawn {drawn} (was {})", was.0, was.1);
+        }
+        site.take_back();
+        site.frames(2);
+        for ((x, z), was) in points.iter().zip(&before) {
+            let (solid, drawn) = (site.solid(*x, *z).unwrap(), site.drawn(*x, *z).unwrap());
+            assert!((solid - was).abs() < 1e-3 && (drawn - was).abs() < 1e-3, "taken back, at {x}, {z}: {solid}, drawn {drawn}, was {was}");
+        }
+    }
+
+    #[test]
     fn flattening_levels_to_where_the_stroke_began_and_smoothing_wears_a_bump_down() {
         let (_, settings) = &grounds()[0];
         let mut site = site(settings);
@@ -2090,7 +2184,11 @@ mod tests {
         site.hold(Spawnable::Brush(Brush::Flatten), 150);
         for (x, z) in Site::about(begun, 2.5) {
             let (y, drawn) = (site.solid(x, z).unwrap(), site.drawn(x, z).unwrap());
-            assert!((y - begun.y).abs() < 0.01 && (drawn - y).abs() < 4e-3, "at {x}, {z}: {y} (drawn at {drawn}), not {}", begun.y);
+            // (What's drawn within a few millimetres of what's solid: the
+            // strokes before left the two tidied each in its own
+            // triangles, and a brush that levels moves each corner by
+            // where it is itself.)
+            assert!((y - begun.y).abs() < 0.01 && (drawn - y).abs() < 8e-3, "at {x}, {z}: {y} (drawn at {drawn}), not {}", begun.y);
         }
     }
 
