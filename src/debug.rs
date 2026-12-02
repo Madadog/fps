@@ -34,7 +34,8 @@
 //!   of any; any of these turns enemies on), enemies / neutrals (0|1: a new
 //!   world has the fighting kinds, the wildlife; enemies are off by
 //!   default), drive (0|1: walkers get into vehicles and drive them; on by
-//!   default; the census marks one in a vehicle `@`, one on its way to one
+//!   default; the census marks one in a vehicle `@` (riding along `&`), one
+//!   that's hurt with the share of its health left, one on its way to one
 //!   `>`; one seeing what it's after through a warp `%`, one whose way goes
 //!   through one `=`), creaturefall (0|1: hard landings hurt creatures as
 //!   they do the player; off by default), friendlyfire (0|1: shots, blasts and blades
@@ -101,7 +102,11 @@
 //!   of props (tower, brick_wall, pyramid, dominoes..., as swide, shigh,
 //!   sblock and smany have it; its name is its first piece's); extras:
 //!   as=NAME (a name for it),
-//!   ally, none,
+//!   ally, none, in=NAME or in=NAME/SEAT (a creature sat from the start in
+//!   the vehicle named so earlier in the list, in that seat if it's free,
+//!   0 the driver's, else the first free: one riding along gets out again
+//!   unless someone's driving, e.g.
+//!   ahead=sedan:2.4:left:as=car,walker:4:mg:ally:in=car/1 press=E@60),
 //!   a weapon (by the start of its name), or a centipede's length (in a
 //!   world of planetoids, creatures and vehicles go so far on over the
 //!   ground as it curves, upright there; the rest are put as on level
@@ -1878,7 +1883,10 @@ fn census(creatures: &Query<&Creature>) -> Vec<String> {
             };
             // Through a warp: seeing what it's after (%), going (=).
             let warp = format!("{}{}", if b.sees_through_warp() { "%" } else { "" }, if b.routed_through_warp() { "=" } else { "" });
-            format!("{:?}{:?}{len}{weapon}{hunting}{act}{car}{warp}", b.side, b.species)
+            // (Hurt: the share of its health it has left.)
+            let left = b.segments.iter().map(|s| s.health).fold(b.health, f32::min) / b.full.max(1e-3);
+            let hurt = if left < 0.995 { format!(" {:.0}%", left * 100.0) } else { String::new() };
+            format!("{:?}{:?}{len}{weapon}{hunting}{act}{car}{warp}{hurt}", b.side, b.species)
         })
         .collect();
     all.sort();
@@ -2122,7 +2130,17 @@ fn shoot(
                     pos.y = ground(&mut world, pos).map_or(player.pos.y, |g| g + HALF + RADIUS + 0.02);
                 }
                 let mut brain = Brain::new(species, pos, shot.num("toughness").unwrap_or(1.0), &mut rng.0);
-                for extra in words {
+                // (`in=NAME` or `in=NAME/SEAT`: sat in the vehicle named so
+                // earlier in the list, from the start.)
+                let sat = item.split(':').find_map(|w| w.strip_prefix("in=")).map(|w| w.split_once('/').unwrap_or((w, "")));
+                let sat = sat.and_then(|(name, seat)| match shot.named.get(name) {
+                    Some(vehicle) => Some((*vehicle, seat.parse::<usize>().ok())),
+                    None => {
+                        info!("harness: no vehicle named `{name}` before `{item}` to sit in");
+                        None
+                    }
+                });
+                for extra in words.filter(|w| !w.starts_with("in=")) {
                     brain = match (extra, Weapon::named(extra)) {
                         ("ally", _) => brain.with_side(Side::Ally),
                         ("none", _) => brain.with_side(Side::None),
@@ -2137,6 +2155,16 @@ fn shoot(
                 }
                 let e = enemies::spawn(&mut commands, assets, brain, &mut rng.0);
                 name(&mut shot, e);
+                if let Some((vehicle, seat)) = sat {
+                    commands.queue(move |w: &mut World| {
+                        let Some(mut c) = w.entity_mut(e).take::<Creature>() else { return };
+                        let sat = w.get_mut::<vehicles::Ride>(vehicle).is_some_and(|mut ride| ride.seated(vehicle, e, &mut c.brain, seat));
+                        if !sat {
+                            info!("harness: no seat free for one put in a vehicle");
+                        }
+                        w.entity_mut(e).insert(c);
+                    });
+                }
             }
             // drop=cube*300@0,40,0~10;ball@12,0,0: props let go of where
             // it says, so many scattered within so far of a point, each

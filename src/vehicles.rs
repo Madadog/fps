@@ -5145,6 +5145,20 @@ fn wheel_block(x: f32, z: f32, r: f32, w: f32) -> (Vec<[Vec3; 3]>, Vec3, Vec3) {
 }
 
 impl Ride {
+    /// `who` (whose `brain` it is) sat in it there and then, with no
+    /// getting in: in seat `seat` if that's free, else the first that is
+    /// (the driver's first); `me` is this vehicle. Whether there was a seat.
+    /// (For putting someone in a vehicle from the start: the scripted
+    /// screenshots' `in=`.)
+    pub fn seated(&mut self, me: Entity, who: Entity, brain: &mut crate::enemies::Brain, seat: Option<usize>) -> bool {
+        let open: Vec<usize> = self.open_seats().collect();
+        let Some(seat) = seat.filter(|k| open.contains(k)).or(open.first().copied()) else { return false };
+        take_frame(&mut brain.body, self.v.frame);
+        brain.got_in(me, self.v.seat_at(seat), seat > 0);
+        self.crew.push(Crew::new(who, seat, None));
+        true
+    }
+
     /// Its shell as it is now, for what's shot or swung to meet
     /// ([`crate::collision::Shell`]): each part that's still on it, as far
     /// open as it is, its glass unless that's shattered; and its wheels.
