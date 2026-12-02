@@ -241,6 +241,7 @@
 //! lavender inside, pink legs and brass turrets).
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6, PI, TAU};
+use std::sync::{Arc, OnceLock};
 
 use bevy::prelude::*;
 use rapier3d::prelude::RigidBodyHandle;
@@ -4915,7 +4916,7 @@ impl Plugin for VehiclePlugin {
                 (park.run_if(resource_exists_and_changed::<CurrentWorld>), drive).chain().after(crate::hands::GrabSet).before(PlayerSet),
             )
             .add_systems(Update, (register, jostle, ride_along, carry, gunnery, animate, stride).chain().after(PhysicsSet).before(WeaponSet))
-            .add_systems(Update, (wear, restock).chain().after(WeaponSet));
+            .add_systems(Update, (wrecks.run_if(resource_exists::<Wrecks>), wear, restock).chain().after(WeaponSet));
     }
 }
 
@@ -6830,19 +6831,64 @@ fn stride(game: Res<GameState>, mut sfx: ResMut<Sfx>, mut rides: Query<&mut Ride
 // ---------------------------------------------------------------------------
 // Models, built from boxes, tubes and balls in their own frames.
 
+/// Each kind's model, in [`Kind::ALL`]'s order (and after them, the
+/// arthropod's as it was first drawn).
+const BUILDS: [fn() -> Vec<Part>; 7] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard, arthropod_drawn];
+
+/// The wrecks' pieces being made, off to the side (they take a while: a
+/// third of a second in all, which the game would otherwise spend before
+/// its first frame): per kind, each piece's shape, its middle and how far
+/// it reaches. There until [`wrecks`] has taken them.
+#[derive(Resource)]
+struct Wrecks(Arc<OnceLock<[Pieces; 6]>>);
+
+type Pieces = Vec<(Shape, Vec3, Vec3)>;
+
 fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    commands.insert_resource(assets(&mut |m| meshes.add(m), &mut |m| materials.add(m), true));
+    commands.insert_resource(assets(&mut |m| meshes.add(m), &mut |m| materials.add(m)));
+    let made = Arc::new(OnceLock::new());
+    let to = made.clone();
+    std::thread::spawn(move || {
+        let _ = to.set(std::array::from_fn(|k| {
+            // (Fewer for the motorcycle and the skateboard: they're small.)
+            let pieces = match Kind::ALL[k] {
+                Kind::Motorcycle => 5,
+                Kind::Skateboard => 3,
+                _ => 10,
+            };
+            wreck_pieces(&BUILDS[k](), pieces)
+        }));
+    });
+    commands.insert_resource(Wrecks(made));
+}
+
+/// The wrecks' pieces, once they're made: meshes, the vehicles' from then
+/// on. Waited for if there's a vehicle hurt already, or about to be (so
+/// none falls apart without them, however soon).
+fn wrecks(
+    mut commands: Commands,
+    made: Res<Wrecks>,
+    mut assets: ResMut<VehicleAssets>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    (props, combat): (Res<Props>, Res<Combat>),
+    rides: Query<&Ride>,
+) {
+    let soon = !props.dents.is_empty() || combat.covered > 0.0 || rides.iter().any(|r| r.health < 1.0 || r.wrecked.is_some());
+    let Some(pieces) = (if soon { Some(made.0.wait()) } else { made.0.get() }) else { return };
+    assets.wreck = std::array::from_fn(|k| pieces[k].iter().map(|(shape, c, h)| (meshes.add(shape.clone().mesh()), *c, *h)).collect());
+    commands.remove_resource::<Wrecks>();
 }
 
 /// The models, made into meshes by `mesh`, and their materials by
-/// `material` (their wrecks' pieces too, if `wrecks`: they take a while).
-fn assets(
-    mesh: &mut impl FnMut(Mesh) -> Handle<Mesh>,
-    material: &mut impl FnMut(StandardMaterial) -> Handle<StandardMaterial>,
-    wrecks: bool,
-) -> VehicleAssets {
-    let builds: [fn() -> Vec<Part>; 7] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard, arthropod_drawn];
-    let looks = builds.map(|build| {
+/// `material` (their wrecks' pieces come after: [`Wrecks`]).
+fn assets(mesh: &mut impl FnMut(Mesh) -> Handle<Mesh>, material: &mut impl FnMut(StandardMaterial) -> Handle<StandardMaterial>) -> VehicleAssets {
+    // (Each model built on a thread of its own: together they'd take a
+    // tenth of a second of the game's start, most of it the arthropod's.)
+    let built: Vec<Vec<Part>> = std::thread::scope(|s| {
+        let builds: Vec<_> = BUILDS.iter().map(|&build| s.spawn(build)).collect();
+        builds.into_iter().map(|b| b.join().expect("a vehicle's model")).collect()
+    });
+    let looks: Vec<Vec<Look>> = built.into_iter().map(|parts| {
         let look = |part: Part| {
             let bounds = part.layers.iter().filter_map(|l| l.bounds()).map(|(c, h)| (c - h, c + h));
             let (lo, hi) = bounds.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
@@ -6852,21 +6898,11 @@ fn assets(
             let meshes = part.layers.map(|l| (!l.is_empty()).then(|| mesh(l.moved(-part.pivot).mesh())));
             Look { role: part.role, pivot: part.pivot, meshes, middle, half: (hi - lo) * 0.5, hinge, glass }
         };
-        build().into_iter().map(look).collect::<Vec<Look>>()
-    });
+        parts.into_iter().map(look).collect::<Vec<Look>>()
+    }).collect();
     let wheels = Kind::ALL.map(|kind| [false, true].map(|back| wheel(kind, back)));
     let (rotor, blade, tail) = rotors();
     let legs = [&PLAIN, &DRAWN].map(arthropod_legs);
-    let wreck = std::array::from_fn(|k| {
-        // (Fewer for the motorcycle and the skateboard: they're small.)
-        let pieces = match Kind::ALL[k] {
-            Kind::Motorcycle => 5,
-            Kind::Skateboard => 3,
-            _ => 10,
-        };
-        let pieces = if wrecks { wreck_pieces(&builds[k](), pieces) } else { Vec::new() };
-        pieces.into_iter().map(|(shape, c, h)| (mesh(shape.mesh()), c, h)).collect()
-    });
     // One side drawn (insides are built as such): two would show both
     // where boxes meet.
     let solid = |base_color: Color, rough: f32, reflect: f32| StandardMaterial {
@@ -6890,7 +6926,7 @@ fn assets(
     let mut needle = Shape::default();
     needle.quad([Vec3::new(-0.12, -0.15, 0.0), Vec3::new(0.12, -0.15, 0.0), Vec3::new(0.036, 0.85, 0.0), Vec3::new(-0.036, 0.85, 0.0)], Vec3::NEG_Z, srgb(240, 70, 45));
     VehicleAssets {
-        looks: looks.into(),
+        looks,
         wheels: wheels.clone().map(|pair| pair.map(|(tyre, _)| mesh(tyre.mesh()))),
         rims: wheels.map(|[(_, rim), _]| mesh(rim.mesh())),
         rotor: mesh(rotor.mesh()),
@@ -6914,7 +6950,7 @@ fn assets(
         paints,
         charred: material(solid(srgb(30, 28, 27), 1.0, 0.05)),
         needle: mesh(needle.mesh()),
-        wreck,
+        wreck: default(),
         legs: legs.map(|pair| pair.map(|l| mesh(l.mesh()))),
         flash: mesh(muzzle_flash().mesh()),
     }
@@ -6944,7 +6980,7 @@ fn on_glass(glass: &Shape) -> Vec<(Vec3, Vec3)> {
 /// them: the parts that come off are thrown whole) broken into so many
 /// `pieces`, as its wreck falls apart: each closed over where it broke,
 /// with its middle and how far it reaches.
-fn wreck_pieces(parts: &[Part], pieces: usize) -> Vec<(Shape, Vec3, Vec3)> {
+fn wreck_pieces(parts: &[Part], pieces: usize) -> Pieces {
     let mut shell = Shape::default();
     for part in parts.iter().filter(|p| matches!(p.role, Role::Shell(_))) {
         for k in [BODY, PAINT, LAMPS] {

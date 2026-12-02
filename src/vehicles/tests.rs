@@ -3289,7 +3289,7 @@ fn the_helicopters_beacons_flash_while_it_runs_and_its_blades_follow_its_rotor()
 /// The models' assets, none of them made into meshes (each wreck in
 /// three pieces).
 fn fake_assets() -> VehicleAssets {
-    let mut a = assets(&mut |_| Handle::default(), &mut |_| Handle::default(), false);
+    let mut a = assets(&mut |_| Handle::default(), &mut |_| Handle::default());
     a.wreck = std::array::from_fn(|_| (0..3).map(|k| (Handle::default(), Vec3::X * k as f32, Vec3::splat(0.3))).collect());
     a
 }

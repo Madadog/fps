@@ -93,8 +93,8 @@ fn main() {
         Some(run) => run.plugins(plugins),
         None => plugins,
     };
-    App::new()
-        .add_plugins(plugins)
+    let mut app = App::new();
+    app.add_plugins(plugins)
         .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
         .add_plugins((
             EguiPlugin::default(),
@@ -142,8 +142,34 @@ fn main() {
         )
         .add_systems(PreUpdate, click_aside.after(bevy::input::InputSystems))
         .add_systems(EguiPrimaryContextPass, ui::ui)
-        .add_plugins(debug::DebugPlugin)
-        .run();
+        .add_plugins(debug::DebugPlugin);
+    let exit = app.run();
+    leave(app, exit);
+}
+
+/// The game's over: the app's dropped (what it holds open is written out),
+/// then the process ends there and then. Left to end as a program usually
+/// does, the graphics driver's own tidying up runs while pipelines are still
+/// being compiled on other threads (there are some for a good while after a
+/// world's made), and it falls over: a segfault as the game shuts, and a
+/// core dump of all it had in memory.
+fn leave(app: App, exit: AppExit) -> ! {
+    drop(app);
+    let code = match exit {
+        AppExit::Success => 0,
+        AppExit::Error(code) => code.get() as i32,
+    };
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        unsafe extern "C" {
+            safe fn _exit(code: i32) -> !;
+        }
+        let _ = std::io::stdout().flush();
+        _exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 // ---------------------------------------------------------------------------
