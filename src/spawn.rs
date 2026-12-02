@@ -632,6 +632,10 @@ pub struct SpawnSettings {
     pub side: Side,
     pub weapon: Weapon,
     pub length: usize,
+    /// How new stalkers are built: their body plan, and how many times as
+    /// long as they're drawn their legs are ([`enemies::LEG_SPAN`]).
+    pub body: enemies::Plan,
+    pub leg_span: f32,
     /// How many to spawn at once.
     pub count: u32,
     /// The physics tools' shapes: what they're made of, the size of a box or
@@ -720,6 +724,8 @@ impl Default for SpawnSettings {
             side: Side::Enemy,
             weapon: Weapon::Empty,
             length: enemies::LENGTH,
+            body: enemies::Plan::Upright,
+            leg_span: 1.0,
             count: 1,
             stuff: Stuff::Wood,
             size: Vec3::ONE,
@@ -1400,7 +1406,7 @@ fn spawn(
                 // Allies are as they are; the settings toughen enemies.
                 let toughness = if settings.side.against_player() { enemy_settings.toughness } else { 1.0 };
                 let brain = Brain::new(species, pos, toughness, &mut rng.0).with_side(settings.side);
-                let brain = standing(brain.with_weapon(settings.weapon).with_length(settings.length), Frame(rot));
+                let brain = standing(brain.with_weapon(settings.weapon).with_length(settings.length).with_build(settings.body, settings.leg_span), Frame(rot));
                 enemies::spawn(&mut commands, &creature_assets, brain, &mut rng.0)
             }
             Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => return,

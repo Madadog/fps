@@ -1034,7 +1034,7 @@ fn enlist(commands: &mut Commands, assets: &CreatureAssets, current: &CurrentWor
     let weapon = if armed { enemies::arms_of(rng, &rules.weapons) } else { Weapon::Empty };
     // (Toughened as enemies are, if they are.)
     let toughness = if SIDES[team].against_player() { cfg.toughness } else { 1.0 };
-    let brain = Brain::new(species, pos, toughness, rng).with_side(SIDES[team]).with_weapon(weapon).with_length(cfg.centipede_length as usize);
+    let brain = Brain::new(species, pos, toughness, rng).with_side(SIDES[team]).with_weapon(weapon).with_length(cfg.centipede_length as usize).with_build(cfg.stalker_plan, cfg.stalker_span);
     enemies::spawn(commands, assets, crate::spawn::standing(brain, frame), rng)
 }
 

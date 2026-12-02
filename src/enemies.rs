@@ -38,7 +38,13 @@
 //! at what they're after if their hands are empty; armed, they stay where
 //! they are, on a wall or a ceiling too, and shoot from there, turned on
 //! their legs to face it. One that finds nothing under it takes hold of
-//! what's within its legs' reach, else falls.
+//! what's within its legs' reach, else falls. Whatever its hands are at,
+//! a leg strikes at whoever it's against that comes within its reach
+//! ([`JAB`], [`Outcome::jab`]: an attack besides its own). It may be built
+//! as a spider instead ([`Plan`]: its body low and level, its head in
+//! front), and its legs made longer or shorter ([`Build::spanned`]): the
+//! spawn menu's body and leg span, the settings' for a new world's; short
+//! legs let its body down ([`Build::drop`]).
 //!
 //! Walkers, stalkers, flies and ghosts may carry a weapon (a gun of some kind,
 //! javelins, a bow, energy balls, rockets or grenades), and keep their
@@ -691,7 +697,7 @@ impl Species {
             Species::Turtle => "wildlife: pulls into its shell when anything comes near",
             Species::Sheep => "wildlife: grazes with the others, bolts from trouble",
             Species::Pigeon => "wildlife: pecks about in a flock, takes off when approached",
-            Species::Stalker => "a walker's body on a spider's legs, no two alike: up walls and over them, armed or not",
+            Species::Stalker => "a walker's body (or a spider's) on a spider's legs, no two alike: up walls and over them, armed or not, its legs striking whoever comes near",
         }
     }
 
@@ -1066,6 +1072,10 @@ pub struct EnemySettings {
     pub speed: [f32; Species::COUNT],
     /// How many segments the world's centipedes have.
     pub centipede_length: u32,
+    /// How the world's stalkers are built: their body plan, and how many
+    /// times as long as drawn their legs are ([`LEG_SPAN`]).
+    pub stalker_plan: Plan,
+    pub stalker_span: f32,
     /// How far walkers, centipedes, ghosts and the rest see.
     pub sight: f32,
     /// How near something has to be for flies to notice, through walls.
@@ -1100,6 +1110,8 @@ impl Default for EnemySettings {
             count: [6, 4, 2, 2, 1, 2, 1, 2, 1, 2, 4, 6, 2],
             speed: [3.0, 4.0, 3.5, 3.5, 2.4, 5.5, 1.2, 1.0, 6.5, 0.6, 1.3, 7.0, 3.2],
             centipede_length: LENGTH as u32,
+            stalker_plan: Plan::Upright,
+            stalker_span: 1.0,
             sight: 30.0,
             hearing: 12.0,
             alert: 20.0,
@@ -1284,6 +1296,8 @@ pub struct Outcome {
     /// A blow fell just now (whether it hit anyone or not).
     pub swung: bool,
     pub attack: Option<Attack>,
+    /// A stalker's leg landing on someone ([`JAB`]), besides.
+    pub jab: Option<Attack>,
     /// A noise it made.
     pub sound: Option<Sound>,
 }
@@ -1364,7 +1378,70 @@ pub const LEGS: (usize, usize) = (4, 8);
 pub const LEG_LONG: (f32, f32, f32) = (1.25, 1.9, 0.15);
 pub const LEG_PIECES: (usize, usize) = (2, 4);
 pub const LEG_STEP: f32 = 0.05;
-pub const LEG_PIECE: (f32, f32) = (0.25, 0.9);
+pub const LEG_PIECE: (f32, f32) = (0.15, 1.9);
+/// The least and most of that a piece is drawn with, before its legs are
+/// made any longer or shorter ([`LEG_SPAN`]).
+pub const LEG_DRAWN: (f32, f32) = (0.25, 0.9);
+/// A stalker's hips: how far out from its middle, and how far out of what
+/// it's on at its full height (m; as its model has them).
+pub const HIP: (f32, f32) = (0.15, 0.6);
+/// How much longer or shorter than they were drawn a stalker's legs can be
+/// made ([`Build::spanned`]: the spawn menu's leg span), least and most.
+pub const LEG_SPAN: (f32, f32) = (0.6, 2.0);
+/// A stalker's strike with a leg, at whoever it's against that's within
+/// the leg's reach, whatever its hands are doing: how long the leg's drawn
+/// back before it lands (s), how long the whole of it takes (s), how long
+/// until the next (s), and the harm it does.
+pub const JAB: (f32, f32, f32, f32) = (0.24, 0.55, 1.3, 7.0);
+
+/// A stalker's body plan: a walker's body upright on its legs, or a
+/// spider's, low and level between them, its head in front and its arms
+/// short ones either side of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Plan {
+    #[default]
+    Upright,
+    Arachnid,
+}
+
+impl Plan {
+    pub const ALL: [Plan; 2] = [Plan::Upright, Plan::Arachnid];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Plan::Upright => "Upright",
+            Plan::Arachnid => "Arachnid",
+        }
+    }
+
+    /// Where its head is from its body's middle, in the frame it faces in
+    /// ([`Brain::turned`]), and how big round (as [`Species::head`]).
+    pub fn head(self) -> (Vec3, f32) {
+        match self {
+            Plan::Upright => (Vec3::new(0.0, 0.53, 0.0), 0.3),
+            Plan::Arachnid => (Vec3::new(0.0, -0.11, -0.36), 0.2),
+        }
+    }
+
+    /// How far out of what it's on its eyes are from its body's middle.
+    pub fn eye(self) -> f32 {
+        match self {
+            Plan::Upright => player::EYE,
+            Plan::Arachnid => 0.0,
+        }
+    }
+}
+
+/// A stalker's leg striking ([`JAB`]): which leg, at whom, where they were
+/// when last seen to, how long since it began, and whether it's landed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Jab {
+    pub leg: usize,
+    pub who: Who,
+    pub at: Vec3,
+    pub t: f32,
+    pub landed: bool,
+}
 
 /// One of a stalker's legs: where round its body it's jointed on (rad,
 /// turning to its left from straight ahead), and how long each of its
@@ -1386,12 +1463,19 @@ impl Leg {
     pub fn stance(&self) -> f32 {
         0.6 + 0.5 * (self.long() - LEG_LONG.0)
     }
+
+    /// Which way out from its body's middle it goes, in its legs' frame
+    /// (ahead is -z, its left -x).
+    pub fn way(&self) -> Vec3 {
+        Vec3::new(-self.angle.sin(), 0.0, -self.angle.cos())
+    }
 }
 
 /// How a stalker is built, which no two are alike in: its legs, in order
 /// round its body from the front left to the front right.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Build {
+    pub plan: Plan,
     pub legs: Vec<Leg>,
 }
 
@@ -1426,18 +1510,41 @@ impl Build {
                 let long = long * (1.0 + rand(rng, -LEG_LONG.2, LEG_LONG.2));
                 let shares: Vec<f32> = (0..pieces).map(|_| rand(rng, 0.7, 1.3)).collect();
                 let all: f32 = shares.iter().sum();
-                let pieces = shares.iter().map(|s| ((long * s / all / LEG_STEP).round() * LEG_STEP).clamp(LEG_PIECE.0, LEG_PIECE.1)).collect();
+                let pieces = shares.iter().map(|s| ((long * s / all / LEG_STEP).round() * LEG_STEP).clamp(LEG_DRAWN.0, LEG_DRAWN.1)).collect();
                 Leg { angle, pieces }
             })
             .collect();
-        Build { legs }
+        Build { plan: Plan::Upright, legs }
+    }
+
+    /// How far lower than a stalker's usual its body rides (m; its
+    /// middle's kept [`HALF`] + [`RADIUS`] out of what it's on, and it's
+    /// drawn, aims and is hit this much nearer): a spider's hangs low
+    /// between its legs, and legs too short to hold it up let it down
+    /// until they reach.
+    pub fn drop(&self) -> f32 {
+        let base = if self.plan == Plan::Arachnid { 0.25 } else { 0.0 };
+        // (How high its hips can be for every foot to stand where it
+        // would, the leg not quite straight.)
+        let held = self.legs.iter().map(|leg| ((0.9 * leg.long()).powi(2) - (leg.stance() - HIP.0).powi(2)).max(0.0).sqrt()).fold(f32::MAX, f32::min);
+        (HIP.1 - held).clamp(base, 0.45)
+    }
+
+    /// It with its legs `span` times as long ([`LEG_SPAN`]), piece by
+    /// piece, each still one of the lengths pieces come in.
+    pub fn spanned(mut self, span: f32) -> Build {
+        let span = span.clamp(LEG_SPAN.0, LEG_SPAN.1);
+        for piece in self.legs.iter_mut().flat_map(|leg| &mut leg.pieces) {
+            *piece = ((*piece * span / LEG_STEP).round() * LEG_STEP).clamp(LEG_PIECE.0, LEG_PIECE.1);
+        }
+        self
     }
 
     /// One for a picture of the kind: six legs of three pieces, alike on
     /// both sides.
     pub fn typical() -> Build {
         let legs = [0.55, 1.5, 2.5, TAU - 2.5, TAU - 1.5, TAU - 0.55].into_iter().map(|angle| Leg { angle, pieces: vec![0.5, 0.6, 0.45] }).collect();
-        Build { legs }
+        Build { plan: Plan::Upright, legs }
     }
 }
 
@@ -1757,6 +1864,9 @@ pub struct Brain {
     hop: f32,
     /// How a stalker's built ([`Build`]; none of the others have any).
     pub build: Build,
+    /// A stalker's leg striking, and until the next may (s).
+    pub jab: Option<Jab>,
+    jab_rest: f32,
     /// Energy balls: those going round it and those out, and since it last
     /// called them back.
     pub reserve: Reserve,
@@ -1926,6 +2036,8 @@ impl Brain {
             falling: false,
             hop: 0.0,
             build: Build::default(),
+            jab: None,
+            jab_rest: 0.0,
             reserve: Reserve::default(),
             since_recall: 10.0,
             circle: if rng.below(2) == 0 { 1.0 } else { -1.0 },
@@ -1991,6 +2103,15 @@ impl Brain {
             self.weapon = if matches!(weapon, Weapon::Empty | Weapon::Gravity) { self.species.weapon() } else { weapon };
         }
         self.reserve = if self.weapon == Weapon::Energy { Reserve::full(BALLS) } else { Reserve::default() };
+        self
+    }
+
+    /// A stalker of that body plan, its legs `span` times as long as they
+    /// were drawn ([`Build::spanned`]); anything else stays as it is.
+    pub fn with_build(mut self, plan: Plan, span: f32) -> Brain {
+        if self.species == Species::Stalker {
+            self.build = Build { plan, ..std::mem::take(&mut self.build).spanned(span) };
+        }
         self
     }
 
@@ -2343,7 +2464,7 @@ impl Brain {
     pub fn blasted(&mut self, at: Vec3, radius: f32, speed: f32, launch: Vec3) {
         self.body.launch(launch);
         self.landed = Some(Landed { push: crate::ragdoll::Push::Blast { at, radius, speed }, added: launch, age: 0.0 });
-        let (a, b, r) = self.species.shape_along(self.body.pos, self.stood(), self.body.mode == MoveMode::Fly);
+        let (a, b, r) = self.shape();
         let along = (b - a).dot(at - a) / (b - a).length_squared().max(1e-6);
         let near = a + (b - a) * along.clamp(0.0, 1.0);
         let side = near + (at - near).clamp_length_max(r);
@@ -2418,9 +2539,34 @@ impl Brain {
             Species::Walker | Species::Ghost | Species::Statue => self.body.eye(),
             Species::Fly => self.body.pos,
             Species::Centipede => self.head_point() + self.up * 0.15,
-            Species::Stalker => self.body.pos + self.up * player::EYE,
+            Species::Stalker => self.middle() + self.up * self.build.plan.eye(),
             Species::Brute => self.body.eye() + self.body.up() * 0.5,
             _ => self.body.pos + self.body.up() * (self.species.size() - (HALF + RADIUS) - 0.15),
+        }
+    }
+
+    /// Its body as shots and blasts meet it ([`Species::shape_along`]): a
+    /// stalker built as a spider's is low, between its legs.
+    fn shape(&self) -> (Vec3, Vec3, f32) {
+        let up = self.stood();
+        match (self.species, self.build.plan) {
+            (Species::Stalker, Plan::Arachnid) => (self.middle() - up * 0.1, self.middle() + up * 0.1, 0.45),
+            _ => self.species.shape_along(self.body.pos, up, self.body.mode == MoveMode::Fly),
+        }
+    }
+
+    /// Its body's middle as it's drawn: a stalker's may ride low
+    /// ([`Build::drop`]).
+    pub fn middle(&self) -> Vec3 {
+        self.body.pos - self.stood() * self.build.drop()
+    }
+
+    /// Where its head is from its middle, and how big ([`Species::head`];
+    /// a stalker's as it's built: [`Plan::head`]).
+    fn head(&self) -> Option<(Vec3, f32)> {
+        match self.species {
+            Species::Stalker => Some(self.build.plan.head()),
+            species => species.head(),
         }
     }
 
@@ -2840,7 +2986,7 @@ impl Brain {
             out.extend(living.map(|(k, s)| Hitbox { who, part: k, side, a: s.pos, b: s.pos, r: SEGMENT * 1.2 }));
             return;
         }
-        let (mut a, mut b, r) = self.species.shape_along(self.body.pos, self.stood(), self.body.mode == MoveMode::Fly);
+        let (mut a, mut b, r) = self.shape();
         // (Lying limp, its body's kept where its ragdoll's root is, the
         // middle of what's seen, not as high over the ground as a body
         // standing: about that, or a small one's would be under the floor.)
@@ -2858,8 +3004,8 @@ impl Brain {
         if self.species == Species::Centipede {
             return part == 0;
         }
-        let Some((at, r)) = self.species.head().filter(|_| !matches!(self.act, Act::Shell(_))) else { return false };
-        let head = self.body.pos + self.turned() * at;
+        let Some((at, r)) = self.head().filter(|_| !matches!(self.act, Act::Shell(_))) else { return false };
+        let head = self.middle() + self.turned() * at;
         let to = head - from;
         let along = to.dot(dir);
         along > 0.0 && (to - dir * along).length_squared() <= r * r
@@ -2868,8 +3014,8 @@ impl Brain {
     /// Where its head is, as a shot through it counts (its middle and how
     /// big round it is; none for those without, a turtle's in its shell).
     pub fn head_sphere(&self) -> Option<(Vec3, f32)> {
-        let (at, r) = self.species.head().filter(|_| !matches!(self.act, Act::Shell(_)) && self.species != Species::Centipede)?;
-        Some((self.body.pos + self.turned() * at, r))
+        let (at, r) = self.head().filter(|_| !matches!(self.act, Act::Shell(_)) && self.species != Species::Centipede)?;
+        Some((self.middle() + self.turned() * at, r))
     }
 
     /// Whether it sees what it's after through a warp (at the last look).
@@ -3093,6 +3239,7 @@ impl Brain {
             self.blow = None;
         }
         self.focus = quarry.map(|q| q.head);
+        self.jabs(s, cfg, false, dt, &mut out);
         // In a vehicle: driving it, or riding along (it carries the body).
         if self.vehicle.is_some() {
             match self.passenger {
@@ -3158,6 +3305,7 @@ impl Brain {
         self.route.clear();
         // (Not on its way to a vehicle of its own accord.)
         self.mount = None;
+        self.jabs(s, cfg, true, dt, &mut out);
         if c.special {
             self.special(c, &mut out);
             if matches!(self.act, Act::Fuse(_)) {
@@ -4566,6 +4714,61 @@ impl Brain {
         }
     }
 
+    /// A stalker's legs strike of themselves ([`JAB`]) at whoever it's
+    /// against that comes within their reach, with the leg nearest that
+    /// way, while it's after someone (or `always`: driven by the player):
+    /// nothing to do with what its hands are at, which goes on as it was.
+    fn jabs(&mut self, s: &mut Senses, cfg: &EnemySettings, always: bool, dt: f32, out: &mut Outcome) {
+        if self.species != Species::Stalker {
+            return;
+        }
+        self.jab_rest -= dt;
+        if self.falling || self.limp || self.vehicle.is_some() || self.borne() {
+            self.jab = None;
+            return;
+        }
+        let (pos, stance) = (self.body.pos, self.stance());
+        // How far short of `at` each leg's reach is, from its hip (as the
+        // model has them, near enough), someone's body being so big round.
+        let hips = HALF + RADIUS - HIP.1 + self.build.drop();
+        let short = |leg: &Leg, at: Vec3| (at - (pos + stance * (leg.way() * HIP.0 - Vec3::Y * hips))).length() - 0.4 - 0.92 * leg.long();
+        if let Some(mut jab) = self.jab {
+            jab.t += dt;
+            let target = s.find(jab.who).filter(|t| self.side.hostile(t.side));
+            if !jab.landed {
+                jab.at = target.map_or(jab.at, |t| t.pos);
+                if jab.t >= JAB.0 {
+                    jab.landed = true;
+                    let leg = &self.build.legs[jab.leg];
+                    if let Some(t) = target.filter(|t| short(leg, t.pos) < 0.15 && s.world.clear(pos, t.pos)) {
+                        out.jab = Some(Attack::Melee { who: t.who, damage: JAB.3 * self.strength(cfg), push: (t.pos - pos).normalize_or_zero() * 0.6 });
+                    }
+                }
+            }
+            self.jab = (jab.t < JAB.1).then_some(jab);
+            if self.jab.is_none() {
+                self.jab_rest = JAB.2;
+            }
+            return;
+        }
+        if self.jab_rest > 0.0 || !(always || self.hunting()) {
+            return;
+        }
+        let near = s
+            .targets
+            .iter()
+            .filter(|t| Some(t.who) != s.me && self.side.hostile(t.side))
+            .filter_map(|t| {
+                let way = (stance.inverse() * (t.pos - pos)).normalize_or_zero();
+                let leg = (0..self.build.legs.len()).max_by(|a, b| self.build.legs[*a].way().dot(way).total_cmp(&self.build.legs[*b].way().dot(way)))?;
+                (short(&self.build.legs[leg], t.pos) < 0.0).then_some((leg, t.who, t.pos))
+            })
+            .min_by(|a, b| a.2.distance_squared(pos).total_cmp(&b.2.distance_squared(pos)));
+        if let Some((leg, who, at)) = near.filter(|n| s.world.clear(pos, n.2)) {
+            self.jab = Some(Jab { leg, who, at, t: 0.0, landed: false });
+        }
+    }
+
     /// A blow landing on `who` (pushed along `way`): a hammer's throws
     /// them, up and away.
     fn blow_at(&self, who: Who, damage: f32, way: Vec3) -> Attack {
@@ -5239,7 +5442,10 @@ impl Brain {
         }
         match self.species {
             Species::Walker => models::walker_muzzle(self.body.pos, f.turned(yaw), target, self.weapon),
-            Species::Stalker => models::walker_muzzle(self.body.pos, self.stance() * Quat::from_rotation_y(self.twist(target)), target, self.weapon),
+            Species::Stalker => {
+                let turn = self.stance() * Quat::from_rotation_y(self.twist(target));
+                models::walker_muzzle(self.middle() + turn * models::stalker_arms(self.build.plan), turn, target, self.weapon)
+            }
             species => models::float_muzzle(self.body.pos, f.0, models::float_hold(species, yaw), target, self.weapon),
         }
     }
@@ -5252,7 +5458,10 @@ impl Brain {
         }
         match self.species {
             Species::Walker => models::walker_hand(self.body.pos, f.turned(yaw), target),
-            Species::Stalker => models::walker_hand(self.body.pos, self.stance() * Quat::from_rotation_y(self.twist(target)), target),
+            Species::Stalker => {
+                let turn = self.stance() * Quat::from_rotation_y(self.twist(target));
+                models::walker_hand(self.middle() + turn * models::stalker_arms(self.build.plan), turn, target)
+            }
             species => self.body.pos + f.out(models::float_hold(species, yaw)),
         }
     }
@@ -6109,7 +6318,7 @@ fn populate(
             // Some armed (ghosts all are, with their own).
             let weapon = if rand(rng, 0.0, 1.0) < s.armed { arms(rng) } else { Weapon::Empty };
             let brain = Brain::new(species, pos, s.toughness, rng).with_weapon(weapon);
-            spawn(&mut commands, &assets, crate::spawn::standing(brain.with_length(s.centipede_length as usize), frame), rng);
+            spawn(&mut commands, &assets, crate::spawn::standing(brain.with_length(s.centipede_length as usize).with_build(s.stalker_plan, s.stalker_span), frame), rng);
         }
     }
 }
@@ -6223,6 +6432,9 @@ fn think(
                     c.swing = 0.35;
                 }
                 attacks.0.push((entity, c.brain.side, attack));
+            }
+            if let Some(jab) = out.jab {
+                attacks.0.push((entity, c.brain.side, jab));
             }
             if let Some((bomber, toss)) = out.bomb {
                 tosses.push((entity, bomber, toss));
@@ -9913,7 +10125,7 @@ mod tests {
             counts.insert(b.legs.len());
             for leg in &b.legs {
                 assert!((LEG_PIECES.0..=LEG_PIECES.1).contains(&leg.pieces.len()), "{} pieces", leg.pieces.len());
-                assert!(leg.pieces.iter().all(|p| (LEG_PIECE.0 - 1e-3..=LEG_PIECE.1 + 1e-3).contains(p)), "pieces {:?}", leg.pieces);
+                assert!(leg.pieces.iter().all(|p| (LEG_DRAWN.0 - 1e-3..=LEG_DRAWN.1 + 1e-3).contains(p)), "pieces {:?}", leg.pieces);
                 // Long enough to stand on: its foot's place at rest within its reach.
                 let reach = Vec2::new(leg.stance(), HALF + RADIUS).length();
                 assert!(leg.long() > reach + 0.05, "a leg {} long to reach {reach}", leg.long());
@@ -10002,6 +10214,110 @@ mod tests {
         }
         assert!(highest > 2.9 && sideways > 0.9, "got {highest} up, leaning {sideways}");
         assert!(struck && !b.falling && b.body.pos.distance(player.pos) < 2.5 && b.up.y > 0.9, "at {} (up {}), struck {struck}", b.body.pos, b.up);
+    }
+
+    #[test]
+    fn a_stalkers_legs_strike_whoever_is_in_reach_while_its_hands_go_on_shooting() {
+        let (current, _) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut player = Player::default();
+        player.pos = Vec3::new(0.0, HALF + RADIUS, 1.5);
+        // How many shots and leg strikes in six seconds, and the harm the strikes did.
+        let run = |mut b: Brain, player: &Player| {
+            let mut world = floor();
+            let mut rng = Rng::new(8);
+            let (mut shots, mut jabs, mut harm) = (0, 0, 0.0);
+            for _ in 0..(6.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, player, None);
+                let out = b.think(&mut senses, &cfg, &mut rng, DT);
+                shots += matches!(out.attack, Some(Attack::Shot { .. })) as usize;
+                if let Some(Attack::Melee { who: Who::Player, damage, .. }) = out.jab {
+                    (jabs, harm) = (jabs + 1, harm + damage);
+                }
+                // (Stood where it is: only what it does is looked at.)
+                (b.body.pos, b.body.vel) = (Vec3::new(0.0, HALF + RADIUS, 0.0), Vec3::ZERO);
+            }
+            (shots, jabs, harm)
+        };
+        let stalker = |weapon: Weapon| {
+            let mut b = Brain::new(Species::Stalker, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut Rng::new(8)).with_weapon(weapon);
+            b.alert(Who::Player);
+            b
+        };
+        let (shots, jabs, harm) = run(stalker(Weapon::Gun), &player);
+        assert!(jabs >= 3 && jabs <= (6.0 / (JAB.1 + JAB.2)) as usize + 1, "{jabs} strikes");
+        assert!((harm - jabs as f32 * JAB.3).abs() < 1e-3);
+        // As many shots as one whose legs keep still gets off.
+        let mut still = stalker(Weapon::Gun);
+        still.jab_rest = 100.0;
+        let (alone, none, _) = run(still, &player);
+        assert!(shots >= 3 && shots == alone && none == 0, "{shots} shots striking, {alone} not ({none} strikes)");
+        // Out of its legs' reach, or not after anyone: none. With longer legs, it reaches.
+        let mut far = Player::default();
+        far.pos = Vec3::new(0.0, HALF + RADIUS, 3.2);
+        assert_eq!(run(stalker(Weapon::Gun), &far).1, 0);
+        assert!(run(stalker(Weapon::Gun).with_build(Plan::Upright, 2.0), &far).1 >= 3);
+        let calm = Brain::new(Species::Stalker, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut Rng::new(8)).with_side(Side::Ally);
+        assert_eq!(run(calm, &player), (0, 0, 0.0));
+        // Unarmed, its blows fall as well as its legs'.
+        let mut b = stalker(Weapon::Empty);
+        let mut world = floor();
+        let (mut blows, mut jabs) = (0, 0);
+        for _ in 0..(6.0 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            let out = b.think(&mut senses, &cfg, &mut Rng::new(1), DT);
+            blows += matches!(out.attack, Some(Attack::Melee { .. })) as usize;
+            jabs += out.jab.is_some() as usize;
+        }
+        assert!(blows >= 2 && jabs >= 2, "{blows} blows, {jabs} strikes");
+    }
+
+    #[test]
+    fn stalkers_are_built_as_spiders_and_with_longer_or_shorter_legs_when_asked() {
+        let mut rng = Rng::new(6);
+        let mut lowered = 0;
+        for seed in 0..60 {
+            // (The same one each time it's made.)
+            let made = || Brain::new(Species::Stalker, Vec3::new(0.0, HALF + RADIUS, 0.0), 1.0, &mut Rng::new(seed));
+            let b = made();
+            let long = |b: &Brain| b.build.legs.iter().map(Leg::long).sum::<f32>();
+            assert!(b.build.plan == Plan::Upright && b.build.drop() == 0.0);
+            for span in [LEG_SPAN.0, 1.0, 1.5, LEG_SPAN.1] {
+                let c = made().with_build(Plan::Arachnid, span);
+                assert_eq!(c.build.plan, Plan::Arachnid);
+                assert!((long(&c) / long(&b) - span).abs() < 0.08, "legs {} times as long for {span}", long(&c) / long(&b));
+                assert!(c.build.legs.iter().flat_map(|l| &l.pieces).all(|p| (LEG_PIECE.0 - 1e-3..=LEG_PIECE.1 + 1e-3).contains(p)));
+                // Low between its legs, which reach the ground from there.
+                let drop = c.build.drop();
+                assert!((0.25..=0.45).contains(&drop), "{drop} lower at {span}");
+                for leg in &c.build.legs {
+                    let reach = Vec2::new(leg.stance() - HIP.0, HIP.1 - drop).length();
+                    assert!(leg.long() > reach + 0.02, "a leg {} long to reach {reach} at {span}", leg.long());
+                }
+                // Its head, eye and what shots meet lower than one upright's, out in front.
+                let (head, _) = c.head_sphere().unwrap();
+                let (upright, _) = b.head_sphere().unwrap();
+                let ahead = c.turned() * Vec3::NEG_Z;
+                assert!(head.y < upright.y - 0.5 && (head - c.body.pos).dot(ahead) > 0.3 && c.eye().y < b.eye().y - 0.5, "head at {head}");
+                let mut boxes = Vec::new();
+                c.hitboxes(Who::Player, &mut boxes);
+                assert!(boxes[0].b.y + boxes[0].r < 1.2 && boxes[0].a.y - boxes[0].r > 0.0, "{:?}", boxes[0]);
+                assert!(c.headshot(0, head + ahead * 5.0, -ahead) && !c.headshot(0, upright + ahead * 5.0, -ahead));
+            }
+            // Short legs let an upright one down too; the rest stay as they were.
+            let short = made().with_build(Plan::Upright, LEG_SPAN.0);
+            let drop = short.build.drop();
+            assert!((short.middle().y - (b.middle().y - drop)).abs() < 1e-4);
+            for leg in &short.build.legs {
+                // (No leg stretched quite straight to stand.)
+                let reach = Vec2::new(leg.stance() - HIP.0, HIP.1 - drop).length();
+                assert!(0.9 * leg.long() > reach - 1e-3 || drop == 0.45, "a leg {} long to reach {reach}, {drop} lower", leg.long());
+            }
+            lowered += (drop > 0.01) as usize;
+        }
+        assert!(lowered > 5, "{lowered} let down by short legs");
+        let walker = Brain::new(Species::Walker, Vec3::ZERO, 1.0, &mut rng).with_build(Plan::Arachnid, 2.0);
+        assert!(walker.build == Build::default());
     }
 
     #[test]

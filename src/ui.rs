@@ -11,7 +11,7 @@ use crate::sky::{SkyPreset, SkySettings};
 use crate::procedural::{Barrier, BlockShape, CityLayout, Group, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, Surface, TerrainStyle};
 use crate::combat::{Arsenal, Combat, Weapon};
 use crate::props::DENSITY;
-use crate::enemies::{EnemySettings, Side, Species};
+use crate::enemies::{self, EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::hands::Hands;
@@ -903,6 +903,24 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 if species == Species::Centipede {
                     row(ui, "Segments", |ui| {
                         ui.add(egui::Slider::new(&mut s.length, 1..=30).text("long"));
+                    });
+                }
+                if species == Species::Stalker {
+                    row(ui, "Body", |ui| {
+                        ui.horizontal(|ui| {
+                            for plan in enemies::Plan::ALL {
+                                let tip = match plan {
+                                    enemies::Plan::Upright => "A walker's body, upright on its legs",
+                                    enemies::Plan::Arachnid => "A spider's: low and level between its legs, its head in front",
+                                };
+                                ui.selectable_value(&mut s.body, plan, plan.name()).on_hover_text(tip);
+                            }
+                        });
+                    });
+                    row(ui, "Leg span", |ui| {
+                        let (least, most) = enemies::LEG_SPAN;
+                        ui.add(egui::Slider::new(&mut s.leg_span, least..=most).prefix("×").custom_formatter(|v, _| format!("{v:.2}")))
+                            .on_hover_text("How long its legs are, against how long each would have been (they're never two alike): short ones let its body down, long ones stand wide and reach far");
                     });
                 }
                 if species.fights() {
@@ -2081,6 +2099,15 @@ fn creatures_page(ui: &mut egui::Ui, e: &mut EnemySettings) {
         }
         row(ui, "Centipede length", |ui| {
             ui.add(egui::Slider::new(&mut e.centipede_length, 1..=30).text("segments"));
+        });
+        row(ui, "Stalkers", |ui| {
+            ui.horizontal(|ui| {
+                for plan in enemies::Plan::ALL {
+                    ui.selectable_value(&mut e.stalker_plan, plan, plan.name());
+                }
+                let (least, most) = enemies::LEG_SPAN;
+                ui.add(egui::Slider::new(&mut e.stalker_span, least..=most).prefix("×").text("leg span").custom_formatter(|v, _| format!("{v:.2}")));
+            });
         });
         row(ui, "Armed", |ui| {
             ui.add(egui::Slider::new(&mut e.armed, 0.0..=1.0).text("share of walkers and flies").fixed_decimals(2));

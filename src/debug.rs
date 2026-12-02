@@ -107,6 +107,9 @@
 //!   0 the driver's, else the first free: one riding along gets out again
 //!   unless someone's driving, e.g.
 //!   ahead=sedan:2.4:left:as=car,walker:4:mg:ally:in=car/1 press=E@60),
+//!   arachnid and legs=N (a stalker built as a spider, its legs N times
+//!   as long; body=arachnid and legspan=N set the spawn menu's and the
+//!   world's stalkers so),
 //!   a weapon (by the start of its name), or a centipede's length (in a
 //!   world of planetoids, creatures and vehicles go so far on over the
 //!   ground as it curves, upright there; the rest are put as on level
@@ -1236,6 +1239,13 @@ fn apply_preset(
     if let Some(n) = shot.num("segments") {
         spawn.length = n as usize;
     }
+    // (Stalkers: the spawn menu's and the world's alike.)
+    if let Some(plan) = shot.get("body").and_then(|v| enemies::Plan::ALL.into_iter().find(|p| p.name().to_lowercase().starts_with(&v.to_lowercase()))) {
+        (spawn.body, enemy_settings.stalker_plan) = (plan, plan);
+    }
+    if let Some(n) = shot.num("legspan") {
+        (spawn.leg_span, enemy_settings.stalker_span) = (n, n);
+    }
     if let Some(n) = shot.num("many") {
         spawn.count = n as u32;
     }
@@ -2149,6 +2159,11 @@ fn shoot(
                     brain = match (extra, Weapon::named(extra)) {
                         ("ally", _) => brain.with_side(Side::Ally),
                         ("none", _) => brain.with_side(Side::None),
+                        ("arachnid", _) => brain.with_build(enemies::Plan::Arachnid, 1.0),
+                        (span, _) if span.starts_with("legs=") => {
+                            let plan = brain.build.plan;
+                            brain.with_build(plan, span[5..].parse().unwrap_or(1.0))
+                        }
                         (_, Some(weapon)) => brain.with_weapon(weapon),
                         (n, None) => brain.with_length(n.parse().unwrap_or(enemies::LENGTH)),
                     };
