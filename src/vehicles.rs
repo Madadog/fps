@@ -157,7 +157,11 @@
 //! Characters don't meet them in the simulation: a vehicle's boxes join the
 //! world's moving boxes, to stand on, walk into and shoot at, and they
 //! shove creatures out of their way (driven or not: rays go through the
-//! one being driven, though, as the driver sees and shoots from inside it).
+//! one being driven, though, as the driver sees out from inside it). What's
+//! shot, thrown or swung meets a vehicle's shell instead, part by part as
+//! it's drawn ([`Ride::shell`], [`crate::collision::Shell`]): out of one
+//! (or into one) only where there's a way, an open side, a door gone, a
+//! window broken; a pane hit is broken by it, and the rest takes it.
 //! Going fast, one hurts whoever it runs into, as a prop does
 //! ([`crate::gravity::blow`]), driven, rolling or thrown; a spinning rotor
 //! does too. Into a wall, fast, hurts whoever's driving.
@@ -4984,6 +4988,10 @@ pub struct VehicleAssets {
     /// Per kind, its wreck's pieces: each one's mesh (in the vehicle's
     /// frame), its middle and how far it reaches.
     wreck: [Vec<(WreckPiece, Vec<WreckPiece>)>; 6],
+    /// Per model ([`BUILDS`]), for each of its parts in turn: the fragments
+    /// it breaks into, thrown whole off a wreck and then hurt (none: it
+    /// doesn't break).
+    parts: [Vec<Vec<WreckPiece>>; 7],
     /// The arthropod's legs (as it usually is, and as first drawn): a
     /// thigh, from its hip along z to its knee, and a shin, from its knee
     /// along z to the tip of its foot (each hinged about its x); the flash
@@ -5048,6 +5056,10 @@ struct Look {
     /// Places on its glass (in the vehicle's frame), and which way the glass
     /// faces out there: where its shards fly from.
     glass: Vec<(Vec3, Vec3)>,
+    /// Its triangles as built (in the vehicle's frame), what's solid of it
+    /// and its glass: what a shot meets of it
+    /// ([`crate::collision::Shell`]).
+    solid: [Arc<Vec<[Vec3; 3]>>; 2],
 }
 
 /// Paints, and which suit each kind.
@@ -5101,8 +5113,66 @@ fn put_back(world: &mut CollisionWorld, cubes: &mut Props, driven: Option<Entity
 
 /// Once the cubes have moved (and rebuilt the world's boxes), the vehicles'
 /// go back in.
-pub(crate) fn register(driving: Res<Driving>, mut cubes: ResMut<Props>, mut world: ResMut<CollisionWorld>, rides: Query<(Entity, &Ride)>) {
+pub(crate) fn register(
+    driving: Res<Driving>,
+    assets: Option<Res<VehicleAssets>>,
+    mut cubes: ResMut<Props>,
+    mut world: ResMut<CollisionWorld>,
+    rides: Query<(Entity, &Ride)>,
+) {
     put_back(&mut world, &mut cubes, driving.vehicle, rides.iter().map(|(e, r)| (e, r.v.clone())));
+    let Some(assets) = assets else { return };
+    let first = cubes.count();
+    world.shells = rides
+        .iter()
+        .filter_map(|(e, r)| {
+            let from = first + cubes.riders.iter().position(|o| *o == e)?;
+            let boxes = from..from + r.v.boxes().count();
+            Some(r.shell(&assets, e, boxes))
+        })
+        .collect();
+}
+
+/// A wheel as a shot meets it: a block about as big, where it's built (its
+/// axle `x` to the side and `z` along, `r` up; `r` its radius, `w` its
+/// width).
+fn wheel_block(x: f32, z: f32, r: f32, w: f32) -> (Vec<[Vec3; 3]>, Vec3, Vec3) {
+    let (c, h) = (Vec3::new(x, r, z), Vec3::new(w * 0.5, r, r * 0.92));
+    let corner = |k: usize| c + h * Vec3::new(if k & 1 == 0 { -1.0 } else { 1.0 }, if k & 2 == 0 { -1.0 } else { 1.0 }, if k & 4 == 0 { -1.0 } else { 1.0 });
+    let faces = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
+    let tris = faces.iter().flat_map(|f| [[corner(f[0]), corner(f[1]), corner(f[2])], [corner(f[0]), corner(f[2]), corner(f[3])]]).collect();
+    (tris, c - h, c + h)
+}
+
+impl Ride {
+    /// Its shell as it is now, for what's shot or swung to meet
+    /// ([`crate::collision::Shell`]): each part that's still on it, as far
+    /// open as it is, its glass unless that's shattered; and its wheels.
+    /// (What turns or slides otherwise, its controls and the like, as
+    /// built.)
+    fn shell(&self, assets: &VehicleAssets, entity: Entity, boxes: std::ops::Range<usize>) -> crate::collision::Shell {
+        use crate::collision::{Shell, ShellPart};
+        let (pos, rot) = self.v.drawn();
+        let mut parts = Vec::with_capacity(self.pieces.len() + 4);
+        for (n, (p, look)) in self.pieces.iter().zip(&assets.looks[self.look]).enumerate() {
+            if p.gone {
+                continue;
+            }
+            for (glass, tris) in look.solid.iter().enumerate() {
+                if tris.is_empty() || (glass == 1 && p.shattered) {
+                    continue;
+                }
+                let (lo, hi) = (p.middle - p.half, p.middle + p.half);
+                parts.push(ShellPart { piece: n as u32, glass: glass == 1, tris: tris.clone(), lo, hi, pivot: p.pivot, turn: p.turned() });
+            }
+        }
+        let s = self.v.spec();
+        for &(x, z) in s.wheels {
+            let (tris, lo, hi) = wheel_block(x, z, s.wheel.0, s.wheel.1);
+            parts.push(ShellPart { piece: u32::MAX, glass: false, tris: Arc::new(tris), lo, hi, pivot: Vec3::ZERO, turn: Quat::IDENTITY });
+        }
+        Shell { tag: entity.to_bits(), boxes, pos, rot, parts }
+    }
 }
 
 /// After the step: whoever's in each seat of each vehicle (or would be)
@@ -6288,6 +6358,14 @@ fn wear(
     let dt = time.delta_secs().min(0.05);
     let rng = rng.get_or_insert_with(|| Rng::new(0xCA75));
     let seated = driving.vehicle.filter(|_| player.seat.is_some());
+    // (A pane a shot or a blade hit: broken, whatever else it took.)
+    for (tag, piece) in std::mem::take(&mut world.shattered) {
+        if let Some((_, mut ride)) = Entity::try_from_bits(tag).and_then(|e| rides.get_mut(e).ok())
+            && let Some(p) = ride.pieces.get_mut(piece as usize)
+        {
+            p.harm = p.harm.max(SHATTER);
+        }
+    }
     for (e, at, damage) in std::mem::take(&mut props.dents) {
         if let Ok((_, mut ride)) = rides.get_mut(e) {
             ride.harm_at(damage, at, &settings);
@@ -7085,7 +7163,17 @@ const BUILDS: [fn() -> Vec<Part>; 7] = [motorcycle, sedan, jeep, helicopter, art
 /// its first frame): per kind, each piece's shape, its middle and how far
 /// it reaches. There until [`wrecks`] has taken them.
 #[derive(Resource)]
-struct Wrecks(Arc<OnceLock<[Pieces; 6]>>);
+struct Wrecks(Arc<OnceLock<Broken>>);
+
+/// Per kind, its wreck's shell in pieces; and per model, its parts'
+/// fragments.
+type Broken = ([Pieces; 6], [Vec<Fragments>; 7]);
+
+/// What a part that's thrown whole breaks into in its turn (as a scrap,
+/// hurt): each fragment's shape (in the vehicle's frame, the part as it's
+/// built), its middle and reach. None for a part of the shell, a pane, or
+/// one too small to be a scrap.
+type Fragments = Vec<(Shape, Vec3, Vec3)>;
 
 /// A wreck's shell in pieces: each's shape, middle and reach, and the
 /// fragments of it that it breaks into in its turn (as a scrap, hurt:
@@ -7097,15 +7185,17 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     let made = Arc::new(OnceLock::new());
     let to = made.clone();
     std::thread::spawn(move || {
-        let _ = to.set(std::array::from_fn(|k| {
+        let built: Vec<Vec<Part>> = BUILDS.iter().map(|build| build()).collect();
+        let shells = std::array::from_fn(|k| {
             // (Fewer for the motorcycle and the skateboard: they're small.)
             let pieces = match Kind::ALL[k] {
                 Kind::Motorcycle => 5,
                 Kind::Skateboard => 3,
                 _ => 10,
             };
-            wreck_pieces(&BUILDS[k](), pieces)
-        }));
+            wreck_pieces(&built[k], pieces)
+        });
+        let _ = to.set((shells, std::array::from_fn(|k| part_fragments(&built[k]))));
     });
     commands.insert_resource(Wrecks(made));
 }
@@ -7122,11 +7212,12 @@ fn wrecks(
     rides: Query<&Ride>,
 ) {
     let soon = !props.dents.is_empty() || combat.covered > 0.0 || rides.iter().any(|r| r.health < 1.0 || r.wrecked.is_some());
-    let Some(pieces) = (if soon { Some(made.0.wait()) } else { made.0.get() }) else { return };
+    let Some((pieces, parts)) = (if soon { Some(made.0.wait()) } else { made.0.get() }) else { return };
+    let mut made = |(shape, c, h): &(Shape, Vec3, Vec3)| (meshes.add(shape.clone().mesh()), *c, *h);
     assets.wreck = std::array::from_fn(|k| {
-        let mut made = |(shape, c, h): &(Shape, Vec3, Vec3)| (meshes.add(shape.clone().mesh()), *c, *h);
         pieces[k].iter().map(|(shape, c, h, small)| (made(&(shape.clone(), *c, *h)), small.iter().map(&mut made).collect())).collect()
     });
+    assets.parts = std::array::from_fn(|k| parts[k].iter().map(|small| small.iter().map(&mut made).collect()).collect());
     commands.remove_resource::<Wrecks>();
 }
 
@@ -7146,8 +7237,10 @@ fn assets(mesh: &mut impl FnMut(Mesh) -> Handle<Mesh>, material: &mut impl FnMut
             let middle = (lo + hi) * 0.5;
             let glass = on_glass(&part.layers[GLASS]);
             let hinge = hinge(part.role, middle - part.pivot);
+            let opaque = [BODY, PAINT, LAMPS].iter().flat_map(|k| part.layers[*k].triangles()).collect();
+            let solid = [Arc::new(opaque), Arc::new(part.layers[GLASS].triangles())];
             let meshes = part.layers.map(|l| (!l.is_empty()).then(|| mesh(l.moved(-part.pivot).mesh())));
-            Look { role: part.role, pivot: part.pivot, meshes, middle, half: (hi - lo) * 0.5, hinge, glass }
+            Look { role: part.role, pivot: part.pivot, meshes, middle, half: (hi - lo) * 0.5, hinge, glass, solid }
         };
         parts.into_iter().map(look).collect::<Vec<Look>>()
     }).collect();
@@ -7202,6 +7295,7 @@ fn assets(mesh: &mut impl FnMut(Mesh) -> Handle<Mesh>, material: &mut impl FnMut
         charred: material(solid(srgb(30, 28, 27), 1.0, 0.05)),
         needle: mesh(needle.mesh()),
         wreck: default(),
+        parts: default(),
         legs: legs.map(|pair| pair.map(|l| mesh(l.mesh()))),
         flash: mesh(muzzle_flash().mesh()),
     }
@@ -7256,6 +7350,29 @@ fn wreck_pieces(parts: &[Part], pieces: usize) -> Pieces {
         .collect()
 }
 
+/// The fragments each of a model's `parts` breaks into, come off a wreck
+/// whole and then hurt ([`Fragments`]): two of it, or three of a big one,
+/// each closed over where it broke (its glass isn't among them: that's
+/// gone by then, or goes).
+fn part_fragments(parts: &[Part]) -> Vec<Fragments> {
+    let inner = srgb(40, 37, 35);
+    parts
+        .iter()
+        .enumerate()
+        .map(|(k, part)| {
+            let mut whole = Shape::default();
+            for layer in [BODY, PAINT, LAMPS] {
+                whole.append(part.layers[layer].clone());
+            }
+            let big = whole.bounds().map_or(0.0, |(_, half)| half.max_element());
+            if matches!(part.role, Role::Shell(_) | Role::Pane) || big < SCRAP.0 {
+                return Vec::new();
+            }
+            whole.shatter(if big > 0.5 { 3 } else { 2 }, 53 * k as u64 + 11, inner)
+        })
+        .collect()
+}
+
 /// A part smaller than this (its half size, m) is one of the lights on a
 /// dashboard: black while it isn't lit, and not thrown as a wreck falls
 /// apart.
@@ -7263,10 +7380,10 @@ const SPECK: f32 = 0.03;
 
 /// What a wreck throws as it falls apart: a piece of its shell (its mesh
 /// and material), or something of it whole (its entity, placed so from its
-/// middle).
+/// middle); and the fragments it breaks into, hurt (none: it doesn't).
 enum Thrown {
     Piece(Handle<Mesh>, Handle<StandardMaterial>, Arc<Vec<Splinter>>),
-    Whole(Entity, Transform),
+    Whole(Entity, Transform, Arc<Vec<Splinter>>),
 }
 
 /// What a wreck throws that's at least this big (m, half its longest side)
@@ -7282,8 +7399,8 @@ const SCRAP: (f32, f32) = (0.12, 0.06);
 /// apart, from where it was hit if it was hit), with a puff of soot (from
 /// a burnt one) and a crash; and it's gone. The pieces of any size are
 /// scraps ([`SCRAP`]): things in the world as a broken prop's are, not
-/// only seen; those of its shell break into fragments of their own when
-/// they're hurt (what was on it whole doesn't break).
+/// only seen, and break into fragments of their own when they're hurt (but
+/// for its wheels, rotors and legs, which don't break).
 fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     let v = &ride.v;
     let (pos, rot, k) = (v.pos, v.shown(), v.kind as usize);
@@ -7294,7 +7411,13 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     let mut thrown: Vec<(Thrown, Vec3, Vec3)> = b.assets.wreck[k]
         .iter()
         .map(|((mesh, c, h), small)| {
-            let splinters = small.iter().map(|(mesh, at, half)| Splinter { mesh: mesh.clone(), material: charred.clone(), middle: *at - *c, half: *half });
+            let splinters = small.iter().map(|(mesh, at, half)| Splinter {
+                mesh: mesh.clone(),
+                material: charred.clone(),
+                middle: *at - *c,
+                half: *half,
+                placed: Transform::from_translation(-*at),
+            });
             (Thrown::Piece(mesh.clone(), charred.clone(), Arc::new(splinters.collect())), *c, *h)
         })
         .collect();
@@ -7304,10 +7427,11 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
         b.props.physics.remove(body);
     }
     let wheel = Vec3::new(s.wheel.1 * 0.5, s.wheel.0, s.wheel.0);
-    thrown.extend(ride.wheels.iter().zip(s.wheels).map(|(&w, &(x, z))| (Thrown::Whole(w, Transform::IDENTITY), Vec3::new(x, s.wheel.0, z), wheel)));
+    let none = Arc::new(Vec::new());
+    thrown.extend(ride.wheels.iter().zip(s.wheels).map(|(&w, &(x, z))| (Thrown::Whole(w, Transform::IDENTITY, none.clone()), Vec3::new(x, s.wheel.0, z), wheel)));
     if let Some((main, tail)) = ride.rotors {
-        thrown.push((Thrown::Whole(main, Transform::IDENTITY), HUB, Vec3::new(1.0, 0.05, 1.0)));
-        thrown.push((Thrown::Whole(tail, Transform::IDENTITY), TAIL_HUB, Vec3::new(0.05, 0.6, 0.6)));
+        thrown.push((Thrown::Whole(main, Transform::IDENTITY, none.clone()), HUB, Vec3::new(1.0, 0.05, 1.0)));
+        thrown.push((Thrown::Whole(tail, Transform::IDENTITY, none.clone()), TAIL_HUB, Vec3::new(0.05, 0.6, 0.6)));
     }
     // (The arthropod's legs, each thigh and shin whole.)
     for (k, leg) in ride.legs.iter().enumerate() {
@@ -7315,17 +7439,29 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
         for (part, at, long) in [(leg.thigh, upper, THIGH), (leg.shin, lower, SHIN)] {
             let centre = at.transform_point(Vec3::Z * long * 0.5);
             let offset = Transform::from_translation(at.translation - centre).with_rotation(at.rotation);
-            thrown.push((Thrown::Whole(part, offset), centre, Vec3::new(0.07, 0.07, long * 0.5)));
+            thrown.push((Thrown::Whole(part, offset, none.clone()), centre, Vec3::new(0.07, 0.07, long * 0.5)));
         }
     }
     // (The doors and lids before what's inside.)
     // (Not the smallest of them, the lights on the dashboard: too small to see go.)
-    let mut whole: Vec<&Piece> =
-        ride.pieces.iter().filter(|p| !p.gone && !matches!(p.role, Role::Shell(_) | Role::Pane) && p.half.max_element() > SPECK).collect();
-    whole.sort_by_key(|p| p.hinge.is_none());
-    for p in whole {
+    let mut whole: Vec<(usize, &Piece)> =
+        ride.pieces.iter().enumerate().filter(|(_, p)| !p.gone && !matches!(p.role, Role::Shell(_) | Role::Pane) && p.half.max_element() > SPECK).collect();
+    whole.sort_by_key(|(_, p)| p.hinge.is_none());
+    let fragments = &b.assets.parts[ride.look];
+    for (n, p) in whole {
         let centre = p.moved(p.middle);
-        thrown.push((Thrown::Whole(p.entity, Transform::from_translation(p.pivot - centre).with_rotation(p.turned())), centre, p.half));
+        // (Its fragments, made as it's built: turned as it is on its
+        // hinge, each from its own middle.)
+        let turned = p.turned();
+        let splinters = fragments.get(n).into_iter().flatten().map(|(mesh, at, half)| Splinter {
+            mesh: mesh.clone(),
+            material: charred.clone(),
+            middle: p.moved(*at) - centre,
+            half: *half,
+            placed: Transform::from_translation(-(turned * *at)).with_rotation(turned),
+        });
+        let offset = Transform::from_translation(p.pivot - centre).with_rotation(turned);
+        thrown.push((Thrown::Whole(p.entity, offset, Arc::new(splinters.collect())), centre, p.half));
     }
     let n = b.gibs.budget(thrown.len());
     let mut seed = e.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -7353,24 +7489,24 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
         // big as it is (a piece of the shell, a little inside its corners).
         let (size, splinters) = match &what {
             Thrown::Piece(_, _, splinters) => (half * 1.6, splinters.clone()),
-            Thrown::Whole(..) => (half * 2.0, Arc::new(Vec::new())),
+            Thrown::Whole(_, _, splinters) => (half * 2.0, splinters.clone()),
         };
         let scrap = (half.max_element() >= SCRAP.0).then_some(()).and_then(|_| {
             let looks = b.looks?;
-            b.props.scrap(b.commands, looks, b.gibs, (size, SCRAP.1), (at, rot), (vel, spin * 0.5), life, splinters)
+            b.props.scrap(b.commands, looks, b.gibs, (size, physics::Stuff::Steel, SCRAP.1), (at, rot), (vel, spin * 0.5), life, splinters)
         });
         match (what, scrap) {
             (Thrown::Piece(mesh, material, _), Some(root)) => {
                 b.commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::from_translation(-centre), ChildOf(root)));
             }
-            (Thrown::Whole(part, offset), Some(root)) => {
+            (Thrown::Whole(part, offset, _), Some(root)) => {
                 b.commands.entity(part).insert((ChildOf(root), offset));
             }
             (Thrown::Piece(mesh, material, _), None) => {
                 let debris = Debris::new(vel, spin, radius, life, false);
                 crate::effects::tear_off(b.commands, b.gibs, (Mesh3d(mesh), MeshMaterial3d(material)), Transform::from_translation(-centre), (at, rot), debris);
             }
-            (Thrown::Whole(part, offset), None) => b.throw(part, offset, (at, rot), Debris::new(vel, spin, radius, life, false)),
+            (Thrown::Whole(part, offset, _), None) => b.throw(part, offset, (at, rot), Debris::new(vel, spin, radius, life, false)),
         }
     }
     for _ in (0..3).filter(|_| v.kind.burns()) {

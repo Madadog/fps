@@ -2008,6 +2008,23 @@ impl Brain {
         !matches!(self.weapon, Weapon::Empty | Weapon::Sword | Weapon::Hammer | Weapon::Gravity | Weapon::Chain)
     }
 
+    /// How far off it shoots or throws what it carries from (m; 0: it
+    /// doesn't).
+    fn range(&self) -> f32 {
+        match self.weapon {
+            Weapon::Gun => GUN_RANGE,
+            Weapon::Javelin => THROW_RANGE,
+            Weapon::Energy => BALL_RANGE,
+            Weapon::Shotgun => SHOTGUN.3,
+            Weapon::Smg => SMG.3,
+            Weapon::Rail => RAIL.3,
+            Weapon::Rocket => ROCKET.3,
+            Weapon::Grenade => GRENADE.3,
+            Weapon::Bow => BOW.3,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain => 0.0,
+        }
+    }
+
     /// A sword or a hammer in hand: its blows are swings of that, as the
     /// player's are ([`slash`]).
     pub fn swings(&self) -> bool {
@@ -2037,10 +2054,16 @@ impl Brain {
     /// Has its weapon in hand: always a gun or a launcher, a javelin unless
     /// one was thrown just now (energy balls go round it instead).
     pub fn holding(&self) -> bool {
-        // (Not in a vehicle: its hands are on the wheel.)
-        if self.vehicle.is_some() {
+        // (Driving a vehicle, its hands are on the wheel, but for when
+        // it's shooting from its seat.)
+        if self.vehicle.is_some() && !self.passenger && self.aim.is_none() {
             return false;
         }
+        self.in_hand()
+    }
+
+    /// [`Brain::holding`], whatever it's sitting in.
+    fn in_hand(&self) -> bool {
         match self.weapon {
             Weapon::Javelin => self.since_attack > THROW_RELOAD,
             Weapon::Empty | Weapon::Energy => false,
@@ -2728,11 +2751,13 @@ impl Brain {
         // turned round on the neck to look ahead along it.)
         let look = self.body.seat.map_or(0.0, |s| s.look);
         let (frame, ahead) = (self.body.frame, self.body.frame.turned(self.body.yaw + look) * Vec3::NEG_Z);
-        // A 150° view, but anyone right next to them gets noticed.
+        // A 150° view, but anyone right next to them gets noticed. (Riding
+        // along in a vehicle, with nothing to do but look about: all round.)
+        let about = self.vehicle.is_some() && self.passenger;
         let in_view = |at: Vec3| {
             let to = at - own;
             let dist = to.length();
-            dist <= range && (dist <= 2.5 || ahead.dot(frame.flat(to).normalize_or_zero()) >= 0.26)
+            dist <= range && (dist <= 2.5 || about || ahead.dot(frame.flat(to).normalize_or_zero()) >= 0.26)
         };
         sighted(world, own, eye, in_view)
     }
@@ -2904,6 +2929,7 @@ impl Brain {
                 true => self.think_riding(s, cfg),
                 false => self.think_driving(s, cfg, quarry),
             }
+            self.fight_from_seat(s, cfg, rng, quarry, dt, &mut out);
             return out;
         }
         if self.species == Species::Walker && self.bombs(s, cfg, rng, quarry, dt, &mut out) {
@@ -3482,19 +3508,7 @@ impl Brain {
         let reach = self.species.reach();
         let close = flat < reach && rise.abs() < 1.6;
         // Armed, with it in plain view: keep a distance and shoot (or throw).
-        let range = match self.weapon {
-            Weapon::Gun => GUN_RANGE,
-            Weapon::Javelin => THROW_RANGE,
-            Weapon::Energy => BALL_RANGE,
-            Weapon::Shotgun => SHOTGUN.3,
-            Weapon::Smg => SMG.3,
-            Weapon::Rail => RAIL.3,
-            Weapon::Rocket => ROCKET.3,
-            Weapon::Grenade => GRENADE.3,
-            Weapon::Bow => BOW.3,
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain => 0.0,
-        };
-        let shooting = hunting && self.sees && to.length() < range;
+        let shooting = hunting && self.sees && to.length() < self.range();
         // Ghosts keep their distance from what they're after while they see
         // it. (But one that fights hand to hand, with a sword, a hammer or
         // nothing, has to come within reach to: once it has a blow ready it
@@ -3696,6 +3710,32 @@ impl Brain {
         };
         (self.mount, self.mount_time, self.passenger) = (Some(car.entity), 0.0, !drive(&car));
         Some(car.way_in(pos, self.passenger))
+    }
+
+    /// In a vehicle's seat, it fights on with what it carries: shoots or
+    /// throws at what it's after while that's in plain view and in range
+    /// (as on foot, a moment to bring it to bear first), where there's a way
+    /// out of the vehicle for the shot ([`Brain::fire`]); with a sword or a
+    /// hammer, swings at whoever comes within its reach. Not at the
+    /// arthropod's guns (its hands are on those: [`crate::vehicles`]), nor
+    /// with nothing in hand (there's no lunging from a seat).
+    fn fight_from_seat(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
+        self.aim = None;
+        let car = self.vehicle.and_then(|e| s.vehicles.iter().find(|c| c.entity == e));
+        let gunner = !self.passenger && car.is_some_and(|c| c.kind == Kind::Arthropod);
+        let Some(q) = quarry.filter(|_| !gunner && self.in_hand()) else { return };
+        if self.shoots() {
+            if self.sees && self.body.pos.distance(q.pos) < self.range() {
+                self.aim = Some(q.pos);
+                if self.cooldown <= 0.0 {
+                    out.attack = self.fire(s.world, &q, cfg, rng, false);
+                }
+            } else {
+                self.cooldown = self.cooldown.max(DRAW);
+            }
+        } else if self.weapon.swung() && self.passenger {
+            self.melee(s, &q, cfg, dt, out);
+        }
     }
 
     /// Riding along in a vehicle someone else drives (it carries the body):
@@ -4917,6 +4957,15 @@ impl Brain {
         // way once through it.)
         let via = if driven { None } else { self.via(world) };
         let turns = !driven && self.seen_turned(world);
+        // (From a seat: only where there's a way out of the vehicle for it,
+        // with at most a pane of its glass in the way, which the first shot
+        // breaks. The rest of what it's in would only take the shot.)
+        if self.vehicle.is_some() && !driven {
+            let seat = world.inside.clone();
+            if world.shell_ray(&seat, self.eye(), q.pos).is_some_and(|h| !h.glass) {
+                return None;
+            }
+        }
         let throw = |from: Vec3, to: Vec3, speed: f32, gravity: f32| match turns {
             true => Some((to - from).normalize_or(f.out(Vec3::NEG_Z)) * speed),
             false => aim_throw_in(f, from, to, q.vel, speed, gravity).or_else(|| driven.then(|| throw_toward_in(f, from, to, speed))),
@@ -4995,9 +5044,21 @@ impl Brain {
         Some(attack)
     }
 
+    /// Where what it shoots or throws at `target` from a vehicle's seat
+    /// leaves it: a little out from its eye, that way.
+    fn out_of_seat(&self, target: Vec3) -> Vec3 {
+        let eye = self.eye();
+        eye + (target - eye).normalize_or_zero() * 0.3
+    }
+
     /// Where its gun's muzzle is, held up at `target`.
     pub fn muzzle(&self, target: Vec3) -> Vec3 {
         let (f, yaw) = (self.body.frame, self.body.yaw);
+        // (From a vehicle's seat: brought up to its eye, to shoot out over
+        // the door, whichever way that is.)
+        if self.vehicle.is_some() {
+            return self.out_of_seat(target);
+        }
         match self.species {
             Species::Walker => models::walker_muzzle(self.body.pos, f.turned(yaw), target, self.weapon),
             species => models::float_muzzle(self.body.pos, f.0, models::float_hold(species, yaw), target, self.weapon),
@@ -5007,6 +5068,9 @@ impl Brain {
     /// Where it holds a javelin to throw at `target`.
     fn hand(&self, target: Vec3) -> Vec3 {
         let (f, yaw) = (self.body.frame, self.body.yaw);
+        if self.vehicle.is_some() {
+            return self.out_of_seat(target);
+        }
         match self.species {
             Species::Walker => models::walker_hand(self.body.pos, f.turned(yaw), target),
             species => self.body.pos + f.out(models::float_hold(species, yaw)),
@@ -6669,7 +6733,13 @@ fn slash(
         let look = f.look(b.body.yaw, b.arm.pitch);
         let (wind, reach, damage, _) = b.blow_of();
         let (reach, weapon) = (reach + LUNGE_REACH, b.weapon);
+        // (In a vehicle: its swing's picked as if it weren't in one, and
+        // what comes of the blade meeting it is [`crate::sword::sweep`]'s
+        // to say.)
+        let seat = b.vehicle.and_then(|v| cubes.boxes_of(v));
+        world.inside = seat.clone().unwrap_or(0..0);
         let (begun, cutting) = b.arm.go(&mut world, &cubes, (eye, look), weapon, wind, arc, reach, dt);
+        world.inside = 0..0;
         let hammer = weapon == Weapon::Hammer;
         if begun {
             sfx.cue(Sound::SwordSwing, Some(eye), 0.9, if hammer { 0.62 } else { 1.0 });
@@ -6690,7 +6760,7 @@ fn slash(
         });
         let from = side.firing(player_settings.friendly_fire);
         let harmed: Vec<Hitbox> = boxes.iter().filter(|h| h.who != Who::Creature(e) && (anyone || from.harms(h.side))).copied().collect();
-        let by = Wielder { eye, look, frame: f, reach, force: 1.0, hammer, damage };
+        let by = Wielder { eye, look, frame: f, reach, force: 1.0, hammer, damage, seat: seat.clone() };
         for cut in crate::sword::sweep(&mut swing, &by, &mut world, &mut cubes, &mut effects, &mut sfx, &harmed) {
             let h = cut.hit;
             let times = match h.who {
@@ -8221,6 +8291,50 @@ mod tests {
             b.got_in(car.entity, crate::vehicles::Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat_at(1), true);
             think_with_cars(&mut b, &cfg, &near, &|_| vec![car.clone()], 0.2);
             assert!(b.alight == out && b.drive.is_none(), "case {k}: out {}", b.alight);
+        }
+    }
+
+    #[test]
+    fn the_armed_shoot_from_a_vehicles_seat_where_theres_a_way_out_for_the_shot() {
+        // A walker with a gun riding in a sedan, the player 12 m off to its
+        // right in plain view. The car's shell between them: nothing (an
+        // open side), and it shoots; a pane of glass, and it shoots (the
+        // shot's to break it); a panel, and it holds its fire.
+        use crate::collision::{Obb, Shell, ShellPart};
+        let (current, _) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let mut player = Player::default();
+        player.pos = Vec3::new(12.0, HALF + RADIUS, 0.0);
+        let car = Car { driver: Some(Who::Creature(Entity::from_raw_u32(5).unwrap())), free: false, boxes: 0..1, ..car_at(Vec3::ZERO, 77) };
+        let sheet = |glass: bool| {
+            let c = |y: f32, z: f32| Vec3::new(0.9, y, z);
+            let tris = std::sync::Arc::new(vec![[c(0.0, -3.0), c(0.0, 3.0), c(3.0, 3.0)], [c(0.0, -3.0), c(3.0, 3.0), c(3.0, -3.0)]]);
+            ShellPart { piece: 0, glass, tris, lo: c(0.0, -3.0), hi: c(3.0, 3.0), pivot: Vec3::ZERO, turn: Quat::IDENTITY }
+        };
+        for (parts, shoots) in [(vec![], true), (vec![sheet(true)], true), (vec![sheet(false)], false)] {
+            let mut world = floor();
+            world.boxes_mut().push(Obb { pos: Vec3::Y, rot: Quat::IDENTITY, half: Vec3::new(1.0, 1.0, 2.2), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 900.0, form: default() });
+            world.shells = vec![Shell { tag: 1, boxes: 0..1, pos: Vec3::ZERO, rot: Quat::IDENTITY, parts }];
+            let mut rng = Rng::new(8);
+            let mut b = Brain::new(Species::Walker, Vec3::new(0.3, 1.0, 0.0), 1.0, &mut rng).with_weapon(Weapon::Gun);
+            b.got_in(car.entity, crate::vehicles::Vehicle::new(Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat_at(1), true);
+            b.alert(Who::Player);
+            let mut attack = None;
+            for _ in 0..(3.0 / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                senses.vehicles = vec![car.clone()];
+                senses.world.inside = 0..1;
+                attack = attack.or(b.think(&mut senses, &cfg, &mut rng, DT).attack);
+            }
+            assert!(b.vehicle.is_some() && b.holding());
+            match (shoots, attack) {
+                (true, Some(Attack::Shot { from, dir, .. })) => {
+                    // (From up by its eye, at them.)
+                    assert!(from.distance(b.eye()) < 0.5 && dir.angle_between(player.pos - from) < SPREAD * 2.0, "from {from} along {dir}");
+                }
+                (false, None) => {}
+                (_, other) => panic!("to shoot: {shoots}; {other:?}"),
+            }
         }
     }
 

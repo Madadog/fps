@@ -122,6 +122,89 @@ pub struct Hit {
     pub tri: Option<u32>,
 }
 
+/// A vehicle's shell, as what's shot or swung meets it
+/// ([`CollisionWorld::ray_breaking`]): not its boxes (which are what
+/// everything else meets of it), but what's drawn of it, panel by panel and
+/// pane by pane, so that a shot goes out of (or into) it where there's a
+/// way: an open side, a window that's broken, a door that's come off.
+#[derive(Clone, Debug)]
+pub struct Shell {
+    /// Whose it is, for whoever put it here to know it by.
+    pub tag: u64,
+    /// Which of [`CollisionWorld::boxes`] are its.
+    pub boxes: std::ops::Range<usize>,
+    /// Where it is, and how it's turned: its parts are in its frame.
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub parts: Vec<ShellPart>,
+}
+
+/// A part of a [`Shell`] that's there to be hit: which of the vehicle's
+/// parts it's of, whether it's that part's glass, its triangles as it was
+/// built and what they lie within (`lo` to `hi`), and how it's turned
+/// since about its `pivot` (a door swung open).
+#[derive(Clone, Debug)]
+pub struct ShellPart {
+    pub piece: u32,
+    pub glass: bool,
+    pub tris: std::sync::Arc<Vec<[Vec3; 3]>>,
+    pub lo: Vec3,
+    pub hi: Vec3,
+    pub pivot: Vec3,
+    pub turn: Quat,
+}
+
+/// Where a ray met a [`Shell`]: how far along it (0..1), the normal there
+/// (facing back along the ray), which shell (by its place among them) and
+/// which part of the vehicle, and whether that's glass.
+#[derive(Clone, Copy, Debug)]
+pub struct ShellHit {
+    pub t: f32,
+    pub normal: Vec3,
+    pub shell: usize,
+    pub piece: u32,
+    pub glass: bool,
+}
+
+impl Shell {
+    /// Where the segment `from → to` first meets it, if it does.
+    fn ray(&self, shell: usize, from: Vec3, to: Vec3) -> Option<ShellHit> {
+        let inv = self.rot.inverse();
+        let (o, d) = (inv * (from - self.pos), inv * (to - from));
+        let mut best: Option<ShellHit> = None;
+        for part in &self.parts {
+            // (As the part was built: turned back about its pivot.)
+            let (o, d) = match part.turn == Quat::IDENTITY {
+                true => (o, d),
+                false => (part.pivot + part.turn.inverse() * (o - part.pivot), part.turn.inverse() * d),
+            };
+            // (Only if it goes through what the part lies within.)
+            let (mut t0, mut t1) = (0.0f32, best.map_or(1.0, |b| b.t));
+            for a in 0..3 {
+                let (lo, hi) = (part.lo[a] - 1e-3, part.hi[a] + 1e-3);
+                if d[a].abs() < 1e-12 {
+                    if o[a] < lo || o[a] > hi {
+                        t1 = -1.0;
+                    }
+                    continue;
+                }
+                let (a0, a1) = ((lo - o[a]) / d[a], (hi - o[a]) / d[a]);
+                (t0, t1) = (t0.max(a0.min(a1)), t1.min(a0.max(a1)));
+            }
+            if t0 > t1 {
+                continue;
+            }
+            for tri in part.tris.iter() {
+                let Some(t) = ray_triangle(o, d, *tri).filter(|t| best.is_none_or(|b| *t < b.t)) else { continue };
+                let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
+                let n = if n.dot(d) > 0.0 { -n } else { n };
+                best = Some(ShellHit { t, normal: self.rot * (part.turn * n), shell, piece: part.piece, glass: part.glass });
+            }
+        }
+        best
+    }
+}
+
 /// A pane of glass broken: which, where it was hit, and which way (and how
 /// hard: m/s) its pieces go.
 #[derive(Clone, Copy, Debug)]
@@ -196,6 +279,19 @@ pub struct CollisionWorld {
     /// More of them that rays go through for now: the vehicle a creature
     /// sits in, while it looks out of it (the game's `enemies`).
     pub inside: std::ops::Range<usize>,
+    /// The vehicles' shells: what a shot or a blade meets of each, rather
+    /// than its boxes ([`Self::ray_breaking`]; put in afresh with their
+    /// boxes). Those of [`Self::boxes`] that such rays go through, shell
+    /// and all, for now ([`Self::apart`]: the vehicle someone swings a
+    /// blade in, who's seen to its shell themselves). And the panes of
+    /// glass such rays have hit ([`Self::shattered`]: whose shell, which
+    /// part), for whoever's they are to break.
+    pub shells: Vec<Shell>,
+    pub apart: std::ops::Range<usize>,
+    pub shattered: Vec<(u64, u32)>,
+    /// Whether rays meet the vehicles' shells rather than their boxes just
+    /// now (within [`Self::ray_breaking`]).
+    fine: bool,
     tris: Vec<[Vec3; 3]>,
     origin: Vec3,
     inv_cell: f32,
@@ -299,6 +395,10 @@ impl CollisionWorld {
             boxes: Vec::new(),
             skip: 0..0,
             inside: 0..0,
+            shells: Vec::new(),
+            apart: 0..0,
+            shattered: Vec::new(),
+            fine: false,
             origin: Vec3::ZERO,
             inv_cell: 1.0 / cell,
             dims: IVec3::ONE,
@@ -713,13 +813,30 @@ impl CollisionWorld {
     }
 
     /// As [`Self::ray`], but panes of glass in the way break (hit along
-    /// `blow`) and it goes on through them.
+    /// `blow`) and it goes on through them. This is what's shot, thrown or
+    /// swung: of a vehicle it meets the shell ([`Shell`]) rather than the
+    /// boxes, whoever's driving it, so it goes out of one (or into one)
+    /// where there's a way and is stopped where there's none (the hit's
+    /// body is the vehicle's first box). A pane of a vehicle's glass stops
+    /// it and is noted to be broken ([`Self::shattered`]): the next one
+    /// goes through.
     pub fn ray_breaking(&mut self, from: Vec3, to: Vec3, blow: Vec3) -> Option<Hit> {
-        loop {
-            let hit = self.ray(from, to)?;
-            let Some(pane) = hit.tri.and_then(|t| self.pane_of(t)) else { return Some(hit) };
+        self.fine = true;
+        let hit = loop {
+            let Some(hit) = self.ray(from, to) else { break None };
+            let Some(pane) = hit.tri.and_then(|t| self.pane_of(t)) else { break Some(hit) };
             self.break_pane(pane, from.lerp(to, hit.t), blow);
-        }
+        };
+        self.fine = false;
+        hit
+    }
+
+    /// Where the segment `from → to` first meets the shell of the vehicle
+    /// whose boxes are `boxes`, if it does (nothing comes of it: for
+    /// someone in it to see whether there's a way out for a shot).
+    pub fn shell_ray(&self, boxes: &std::ops::Range<usize>, from: Vec3, to: Vec3) -> Option<ShellHit> {
+        let k = self.shells.iter().position(|s| s.boxes == *boxes)?;
+        self.shells[k].ray(k, from, to)
     }
 
     /// As [`Self::ray`], seeing through panes of glass (none broken): where
@@ -820,8 +937,20 @@ impl CollisionWorld {
         // near.)
         let mut near = std::mem::take(&mut self.box_scratch);
         self.boxes_about(from.xz().min(to.xz()), from.xz().max(to.xz()), &mut near);
+        // (The shells to be met in place of their boxes: a bit for each of
+        // the first so many, which is more than there ever are near a ray.)
+        let mut shells = 0u64;
         for &i in &near {
             let (i, b) = (i as usize, &self.boxes[i as usize]);
+            if self.fine
+                && let Some(k) = self.shells.iter().position(|s| s.boxes.contains(&i))
+                && k < 64
+            {
+                if !self.apart.contains(&i) && passes_within(from, to - from, b.pos, b.half.length() + SHELL_OUT) {
+                    shells |= 1 << k;
+                }
+                continue;
+            }
             if self.skip.contains(&i) || self.inside.contains(&i) || !passes_within(from, to - from, b.pos, b.half.length()) {
                 continue;
             }
@@ -832,6 +961,17 @@ impl CollisionWorld {
             }
         }
         self.box_scratch = near;
+        let mut glass = None;
+        for k in (0..self.shells.len().min(64)).filter(|k| shells & (1 << k) != 0) {
+            let shell = &self.shells[k];
+            if let Some(h) = shell.ray(k, from, to).filter(|h| best.is_none_or(|b| h.t < b.t)) {
+                best = Some(Hit { t: h.t, normal: h.normal, body: Some(shell.boxes.start as u32), tri: None });
+                glass = h.glass.then_some((shell.tag, h.piece));
+            }
+        }
+        if let Some(pane) = glass.filter(|g| !self.shattered.contains(g)) {
+            self.shattered.push(pane);
+        }
         best
     }
 
@@ -1169,6 +1309,10 @@ impl BoxGrid {
         true
     }
 }
+
+/// How far a vehicle's shell may reach out of its boxes (m): mirrors,
+/// bumpers, an open door.
+const SHELL_OUT: f32 = 1.2;
 
 /// Whether the segment `from + t·d` (t in 0..1) comes within `r` of `c`.
 fn passes_within(from: Vec3, d: Vec3, c: Vec3, r: f32) -> bool {
@@ -2038,6 +2182,65 @@ mod tests {
         // Segment passing beside an edge.
         let (ps, pt) = closest_segment_triangle(Vec3::new(-1.0, -1.0, -0.5), Vec3::new(-1.0, 1.0, -0.5), a, b, c);
         assert!((ps.distance(pt) - (1.0f32 + 0.25).sqrt()).abs() < 1e-5, "{}", ps.distance(pt));
+    }
+
+    #[test]
+    fn what_is_shot_meets_a_vehicles_shell_not_its_boxes() {
+        // A vehicle's box 2 m across at (10, 1, 0), turned a quarter; its
+        // shell a door across its right side (0.9 m out, a panel up to
+        // 1 m with a pane over it up to 1.6) and nothing else.
+        let mut world = CollisionWorld::new(Vec::new(), 4.0);
+        let (pos, rot) = (Vec3::new(10.0, 0.0, 0.0), Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        world.boxes_mut().push(Obb { pos: pos + Vec3::Y, rot, half: Vec3::ONE, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid });
+        let sheet = |y0: f32, y1: f32| {
+            let c = |y: f32, z: f32| Vec3::new(0.9, y, z);
+            std::sync::Arc::new(vec![[c(y0, -1.0), c(y0, 1.0), c(y1, 1.0)], [c(y0, -1.0), c(y1, 1.0), c(y1, -1.0)]])
+        };
+        let part = |piece: u32, glass: bool, y0: f32, y1: f32| ShellPart {
+            piece,
+            glass,
+            tris: sheet(y0, y1),
+            lo: Vec3::new(0.9, y0, -1.0),
+            hi: Vec3::new(0.9, y1, 1.0),
+            pivot: Vec3::new(0.9, 0.0, -1.0),
+            turn: Quat::IDENTITY,
+        };
+        world.shells = vec![Shell { tag: 7, boxes: 0..1, pos, rot, parts: vec![part(3, false, 0.0, 1.0), part(3, true, 1.0, 1.6)] }];
+        // (Its right is the world's -z, turned so: the door's at z = -0.9.)
+        let seat = |y: f32| Vec3::new(10.0, y, 0.0);
+        let out = |y: f32| Vec3::new(10.0, y, -6.0);
+        // From inside, a plain ray leaves by the box's wall; a shot meets
+        // the panel where it is, and is the vehicle's first box's.
+        let plain = world.ray(seat(0.5), out(0.5)).expect("the box");
+        assert!((plain.t * 6.0 - 1.0).abs() < 1e-3 && plain.body == Some(0));
+        let shot = world.ray_breaking(seat(0.5), out(0.5), Vec3::NEG_Z).expect("the door");
+        assert!((shot.t * 6.0 - 0.9).abs() < 1e-3 && shot.body == Some(0) && shot.normal.z > 0.99, "{shot:?}");
+        assert!(world.shattered.is_empty());
+        // Its glass stops one too, and is noted to be broken (once).
+        for _ in 0..2 {
+            let shot = world.ray_breaking(seat(1.3), out(1.3), Vec3::NEG_Z).expect("the pane");
+            assert!((shot.t * 6.0 - 0.9).abs() < 1e-3);
+        }
+        assert_eq!(world.shattered, vec![(7, 3)]);
+        // Over the door, and out of the side it has nothing on, there's a
+        // way: nothing's hit (where the box would be). And into it from
+        // outside the same.
+        assert!(world.ray_breaking(seat(1.8), out(1.8), Vec3::NEG_Z).is_none());
+        assert!(world.ray_breaking(seat(0.5), Vec3::new(10.0, 0.5, 6.0), Vec3::Z).is_none());
+        assert!(world.ray_breaking(Vec3::new(10.0, 0.5, 6.0), out(0.5), Vec3::NEG_Z).is_some_and(|h| (h.t * 12.0 - 6.9).abs() < 1e-3));
+        // The pane gone (as whoever's it is has it), a shot goes out there.
+        world.shells[0].parts.pop();
+        assert!(world.ray_breaking(seat(1.3), out(1.3), Vec3::NEG_Z).is_none());
+        // The door swung open about its front edge: out where it was.
+        world.shells[0].parts[0].turn = Quat::from_rotation_y(-1.2);
+        assert!(world.ray_breaking(seat(0.5), out(0.5), Vec3::NEG_Z).is_none());
+        world.shells[0].parts[0].turn = Quat::IDENTITY;
+        // Asked of the shell alone, nothing comes of it; and set apart, a
+        // shot goes through shell and boxes both.
+        let own = world.shell_ray(&(0..1), seat(0.5), out(0.5)).expect("the door");
+        assert!((own.t * 6.0 - 0.9).abs() < 1e-3 && !own.glass && own.piece == 3);
+        world.apart = 0..1;
+        assert!(world.ray_breaking(seat(0.5), out(0.5), Vec3::NEG_Z).is_none());
     }
 
     #[test]

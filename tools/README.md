@@ -12,7 +12,9 @@ see it).
   made in a copy of the tree (never the working tree).
 - `lean.toml`: cargo settings for smaller builds (`--config tools/lean.toml`).
 
-And one that makes things rather than checks them: `sfx.py [NAME...]` makes
+And two that make things rather than check them: `decals.py` makes the
+pictures in `assets/decals` that it has recipes for (the marks blades leave),
+and `sfx.py [NAME...]` makes
 the sounds in `assets/sfx` that it has recipes for (the same each time).
 
 The scripts take these from the environment:

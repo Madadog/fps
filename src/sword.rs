@@ -88,6 +88,10 @@ const SLANT: f32 = 0.4;
 /// seconds); and the most it throws anyone, however hard it's swung (m/s).
 const THROW: f32 = 5.0;
 const KNOCK: f32 = 30.0;
+/// How big the mark a blade leaves where the world stops it is (m across):
+/// a sword's cut, its stab's nick, and a hammer's dent
+/// ([`crate::effects::Effects::mark`]).
+const MARK: (f32, f32, f32) = (0.42, 0.16, 0.3);
 const THROW_LIMIT: f32 = 300.0;
 
 /// The ways it's swung: across, from one side to the other; down from
@@ -430,7 +434,9 @@ pub fn wield(
         return;
     }
     let (eye, _) = player.sight();
-    let by = Wielder { eye, look: player.look_rotation(), frame: player.frame, reach: settings.sword_reach, force: self::force(weapon, &settings, &player), hammer, damage: settings.sword_damage };
+    // (In a vehicle: the one rays go through for whoever's driving.)
+    let seat = player.seat.is_some().then(|| world.skip.clone()).filter(|boxes| !boxes.is_empty());
+    let by = Wielder { eye, look: player.look_rotation(), frame: player.frame, reach: settings.sword_reach, force: self::force(weapon, &settings, &player), hammer, damage: settings.sword_damage, seat };
     let mut boxes = Vec::new();
     for (entity, c) in &creatures {
         if c.brain.alive() {
@@ -460,8 +466,11 @@ pub fn wield(
 /// Who swings a blade, for [`sweep`]: where their eye is and how they
 /// look, the frame they stand in, how far the blade reaches (m), how many
 /// times as hard as a sword on foot it knocks things, whether it's a
-/// hammer, and what a blow of it does (to crates and vehicles, here).
+/// hammer, and what a blow of it does (to crates and vehicles, here); and,
+/// swung from a vehicle's seat, which of the world's boxes that vehicle's
+/// are.
 pub struct Wielder {
+    pub seat: Option<std::ops::Range<usize>>,
     pub eye: Vec3,
     pub look: Quat,
     pub frame: Frame,
@@ -490,7 +499,12 @@ pub struct Cut {
 /// it went through (each once a swing; the blade's held back a moment as
 /// it bites), for whoever swings it to hurt. Crates it meets are knocked
 /// aside, glass broken, and a wall (or a vehicle, which it dents) stops
-/// it, with a clang and sparks.
+/// it, with a clang and sparks. Swung from a vehicle's seat
+/// ([`Wielder::seat`]), it cuts no one the vehicle's shell is in the way
+/// of (it reaches out where there's a way: an open side, a window that's
+/// broken), but the vehicle's none the worse for the blade passing through
+/// it, nor stops it: only aimed straight at it (where the crosshair is as
+/// the blade comes to it, or a stab) does the blade strike it.
 pub fn sweep(s: &mut Swing, by: &Wielder, world: &mut CollisionWorld, cubes: &mut Props, effects: &mut Effects, sfx: &mut Sfx, harmed: &[Hitbox]) -> Vec<Cut> {
     let mut cuts = Vec::new();
     if !s.swinging() || s.stopped || s.done >= 1.0 {
@@ -515,7 +529,17 @@ pub fn sweep(s: &mut Swing, by: &Wielder, world: &mut CollisionWorld, cubes: &mu
         for leg in &legs {
             let (eye, [dir, sweep, flat, lift]) = (leg.from, [dir, sweep, flat, lift].map(|v| combat::along(&leg.map, v)));
             let span = if legs.len() == 1 { reach } else { leg.length() };
+            // (Its own vehicle's shell: met apart from the rest, as far as
+            // it's in the blade's way before anything else is.)
+            let own = by.seat.as_ref().filter(|_| leg.from == by.eye).and_then(|seat| world.shell_ray(seat, eye, leg.to).map(|h| (h, seat.start)));
+            world.apart = by.seat.clone().unwrap_or(0..0);
             let wall = world.ray_breaking(eye, leg.to, sweep * 4.0);
+            world.apart = 0..0;
+            let own = own.filter(|(h, _)| wall.is_none_or(|w| h.t <= w.t));
+            let wall = match own {
+                Some((h, first)) => Some(crate::collision::Hit { t: h.t, normal: h.normal, body: Some(first as u32), tri: None }),
+                None => wall,
+            };
             let short = wall.map_or(span, |w| w.t * span);
             for h in harmed {
                 let Some(d) = h.along(eye, eye + dir * short) else { continue };
@@ -538,6 +562,7 @@ pub fn sweep(s: &mut Swing, by: &Wielder, world: &mut CollisionWorld, cubes: &mu
                         cubes.kick(body, point, (sweep + dir * 0.3) * (KNOCK * force));
                         let damage = by.damage * if hammer { 3.0 } else { 1.0 } * force.min(10.0);
                         cubes.harm(body, point, sweep * 3.0, damage);
+                        effects.mark(point, normal, sweep, Struck::Prop(body), if hammer { MARK.2 } else { MARK.0 }.min(0.3), hammer);
                         sfx.at(cubes.stuff(body).map_or(Sound::Thud, Sound::thud), point);
                     }
                 }
@@ -545,14 +570,34 @@ pub fn sweep(s: &mut Swing, by: &Wielder, world: &mut CollisionWorld, cubes: &mu
                 // swing was begun with room to get there: one in the way now
                 // is from turning or moving since); it cuts no one beyond it.
                 None if s.kind != Kind::Stab && at < 0.5 => {}
+                // Its own vehicle, not where it's aimed (the blade's past
+                // the crosshair): through it, as if it weren't there.
+                None if own.is_some() && s.kind != Kind::Stab && s.done + (u - s.done) * (k - 1) as f32 / steps as f32 >= 0.5 => {}
                 // A wall (or a vehicle, which it dents, the hammer badly): it
                 // stops there.
                 None => {
+                    // (A pane of its own vehicle's glass, struck: broken.)
+                    if let Some((h, _)) = own.filter(|(h, _)| h.glass)
+                        && let Some(shell) = world.shells.get(h.shell)
+                    {
+                        world.shattered.push((shell.tag, h.piece));
+                    }
                     match hit.body {
                         Some(k) => cubes.dent(k, point, by.damage * if hammer { 3.0 } else { 0.5 } * force.min(10.0)),
                         None => cubes.harm_world(hit.tri, point, sweep * 3.0, by.damage * if hammer { 3.0 } else { 1.0 } * force.min(10.0)),
                     }
                     effects.impact(point, normal, sweep, Struck::Wall, false);
+                    // (Its mark on the world: a cut the way it was going,
+                    // a nick from a stab, a hammer's dent. A vehicle may
+                    // drive off: none on it, as a shot leaves no hole.)
+                    if hit.body.is_none() {
+                        let size = match (hammer, s.kind) {
+                            (true, _) => MARK.2,
+                            (false, Kind::Stab) => MARK.1,
+                            (false, _) => MARK.0,
+                        };
+                        effects.mark(point, normal, sweep, Struck::Wall, size, hammer);
+                    }
                     sfx.cue(Sound::SwordClang, Some(point), 1.0, if hammer { 0.55 } else { 1.0 });
                     (s.stopped, s.halt) = (true, Some((at, s.t)));
                     break 'sweep;
@@ -874,6 +919,49 @@ mod tests {
             }
             let (u, _) = met.expect("met the wall beyond");
             assert!((0.5..0.8).contains(&u), "stopped {u} of the way across");
+        }
+    }
+
+    #[test]
+    fn swung_from_a_seat_the_blade_strikes_its_own_vehicle_only_where_its_aimed() {
+        use crate::collision::{Form, Obb, Shell, ShellPart};
+        use bevy::ecs::system::RunSystemOnce;
+        // The player in a vehicle's seat (its box about them, which rays go
+        // through; its shell one panel). The panel close by on the left, as
+        // the wall that stops a swing on foot is: the blade goes on through
+        // it, to the end of its swing, and the vehicle's none the worse.
+        // The panel right ahead, where the crosshair is: struck as the
+        // blade gets there, and dented. (A pane there instead: broken.)
+        let panel = |tris: Vec<[Vec3; 3]>, glass: bool| {
+            let (lo, hi) = tris.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            ShellPart { piece: 4, glass, tris: std::sync::Arc::new(tris), lo, hi, pivot: Vec3::ZERO, turn: Quat::IDENTITY }
+        };
+        let car = Entity::from_raw_u32(9).unwrap();
+        for (part, struck) in [(panel(wall_x(-0.8), false), false), (panel(wall_z(-1.0), false), true), (panel(wall_z(-1.0), true), true)] {
+            let glass = part.glass;
+            let mut w = arena(Weapon::Sword, Vec::new());
+            w.resource_mut::<Player>().seat = Some(crate::vehicles::Vehicle::new(crate::vehicles::Kind::Sedan, Vec3::ZERO, Quat::IDENTITY).seat());
+            w.resource_mut::<Props>().riders = vec![car];
+            let mut world = w.resource_mut::<CollisionWorld>();
+            world.boxes_mut().push(Obb { pos: Vec3::Y, rot: Quat::IDENTITY, half: Vec3::new(1.0, 1.0, 2.0), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 900.0, form: Form::Cuboid });
+            world.skip = 0..1;
+            world.shells = vec![Shell { tag: car.to_bits(), boxes: 0..1, pos: Vec3::ZERO, rot: Quat::IDENTITY, parts: vec![part] }];
+            let (mut met, mut across) = (None, 0.0f32);
+            for _ in 0..60 {
+                w.run_system_once(wield).unwrap();
+                let s = w.resource::<Swing>();
+                (met, across) = (met.or(s.halt), across.max(s.progress()));
+                w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+            }
+            let (dents, shattered) = (w.resource::<Props>().dents.len(), w.resource::<CollisionWorld>().shattered.clone());
+            match struck {
+                false => assert!(met.is_none() && across > 0.99 && dents == 0 && shattered.is_empty(), "met {met:?}, {across} across, {dents} dents"),
+                true => {
+                    let (u, _) = met.expect("struck it");
+                    assert!((0.5..0.6).contains(&u) && dents == 1, "struck {u} of the way across, {dents} dents");
+                    assert_eq!(shattered, if glass { vec![(car.to_bits(), 4)] } else { vec![] });
+                }
+            }
         }
     }
 

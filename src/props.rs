@@ -135,12 +135,16 @@ enum Splinters {
 }
 
 /// A fragment of a scrap that's a piece of something other than a prop: how
-/// it looks, where its middle is from the scrap's, and how far it reaches.
+/// it looks, where its middle is from the scrap's (in the scrap's frame),
+/// how far it reaches, and how its mesh is placed from its own middle
+/// (the mesh is made in whatever frame the thing it's a piece of was: a
+/// vehicle's, the world's).
 pub struct Splinter {
     pub mesh: Handle<Mesh>,
     pub material: Handle<StandardMaterial>,
     pub middle: Vec3,
     pub half: Vec3,
+    pub placed: Transform,
 }
 
 /// No more scraps than this lie about at once: a prop broken with as many
@@ -360,6 +364,13 @@ impl Props {
         self.stuffs.get(body as usize).copied()
     }
 
+    /// Which of [`CollisionWorld::boxes`] are the vehicle `entity`'s.
+    pub fn boxes_of(&self, entity: Entity) -> Option<std::ops::Range<usize>> {
+        let first = self.riders.iter().position(|o| *o == entity)?;
+        let many = self.riders[first..].iter().take_while(|o| **o == entity).count();
+        Some(self.count() + first..self.count() + first + many)
+    }
+
     /// The vehicle box `body` of [`CollisionWorld::boxes`] is one of.
     pub fn vehicle(&self, body: u32) -> Option<Entity> {
         (body as usize).checked_sub(self.count()).and_then(|k| self.riders.get(k)).copied()
@@ -408,9 +419,10 @@ impl Props {
         self.meshes.entry((key(shape), stuff)).or_insert_with(|| meshes.add(prop_looks::mesh(shape, stuff))).clone()
     }
 
-    /// A piece of something that's no prop (a vehicle's wreck) as a scrap:
-    /// a box `size` across at `at`, going at `vel` and turning at `spin`,
-    /// of steel but only `share` as heavy (a panel's hollow), lasting
+    /// A piece of something that's no prop (a vehicle's wreck, a tree) as a
+    /// scrap: a box `size` across at `at`, going at `vel` and turning at
+    /// `spin`, of `stuff` (as it lands, sounds and breaks) but only `share`
+    /// as heavy (a panel's hollow), lasting
     /// `life` seconds; hurt at all once it's had a moment, it breaks into
     /// `splinters` (with none, it doesn't break). What it looks like is
     /// the caller's to hang on it (children of the entity given back). None
@@ -423,7 +435,7 @@ impl Props {
         commands: &mut Commands,
         assets: &PropAssets,
         gibs: &mut crate::effects::Gibs,
-        (size, share): (Vec3, f32),
+        (size, stuff, share): (Vec3, Stuff, f32),
         (at, rot): (Vec3, Quat),
         (vel, spin): (Vec3, Vec3),
         life: f32,
@@ -432,7 +444,7 @@ impl Props {
         if self.lying >= SCRAPS || gibs.left() == 0 {
             return None;
         }
-        let (shape, stuff) = (Shape::Box(size.max(Vec3::splat(0.02))), Stuff::Steel);
+        let shape = Shape::Box(size.max(Vec3::splat(0.02)));
         let body = self.physics.add_light(shape, stuff, share, at, rot);
         if let Some(b) = self.physics.world.bodies.get_mut(body) {
             b.set_linvel(vel, true);
@@ -1148,6 +1160,8 @@ pub(crate) fn simulate(
     };
     world.boxes_mut().clear();
     world.skip = 0..0;
+    // (The vehicles' shells go with their boxes, till they're put back.)
+    world.shells.clear();
     let level = state.physics.field().level();
     // The blows of the props hurt just now (each its worst), those that hit
     // something going fast, and how each was going before the step.
@@ -1303,7 +1317,9 @@ fn break_props(
         let up = state.physics.field().up(solid.pos);
         let burst = if matches!(stuff, Stuff::Crate | Stuff::Wood) { crate::effects::Burst::Splinters } else { crate::effects::Burst::Dust };
         effects.burst(burst, solid.pos, blow.normalize_or(up));
-        sfx.cue(Sound::broken(stuff), Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
+        // (A piece of a wreck is steel that does break: it clangs.)
+        let sound = if stuff == Stuff::Steel { Sound::thud(stuff) } else { Sound::broken(stuff) };
+        sfx.cue(sound, Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
         let pieces: Vec<Arc<Vec<ShardLook>>>;
         let unit = |rng: &mut crate::maze::Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
         // A scrap goes in splinters: the fragments of itself made ready
@@ -1316,7 +1332,7 @@ fn break_props(
                 let spin = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * 20.0;
                 let debris = crate::effects::Debris::new(vel, spin, piece.half.min_element().max(0.01), 3.0 + 2.0 * unit(rng), false);
                 let look = (Mesh3d(piece.mesh.clone()), MeshMaterial3d(piece.material.clone()));
-                crate::effects::tear_off(&mut commands, &mut gibs, look, Transform::IDENTITY, (solid.pos + out, solid.rot), debris);
+                crate::effects::tear_off(&mut commands, &mut gibs, look, piece.placed, (solid.pos + out, solid.rot), debris);
             }
             continue;
         }
@@ -1630,6 +1646,50 @@ mod tests {
         let hit: f32 = (0..20).map(|_| hurt(&mut w)).sum();
         let can = Prop::toughness(Shape::Box(Vec3::ONE), Stuff::Crate);
         assert!(hit > can * 0.3 && hit < can * 0.8, "hitting the steel: {hit} of {can}");
+    }
+
+    #[test]
+    fn a_scrap_of_something_else_breaks_into_the_fragments_made_for_it_where_they_were_in_it() {
+        // A piece of a wreck (or of a tree): a scrap with two fragments of
+        // itself, their meshes made in the frame of what it was a piece of,
+        // 20 m off. Too new, it takes no harm; later, hurt, it's gone and
+        // its fragments fly from where each was in it, each mesh placed
+        // from its fragment's middle (not from the scrap's, 20 m away).
+        use crate::effects::Debris;
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut w, _) = yard(&[]);
+        let (at, turn) = (Vec3::new(5.0, 3.0, -2.0), Quat::from_rotation_y(0.7));
+        let far = Vec3::new(20.0, 1.0, 0.0);
+        let splinter = |by: Vec3| Splinter { mesh: Handle::default(), material: Handle::default(), middle: by, half: Vec3::splat(0.1), placed: Transform::from_translation(-(far + by)) };
+        let made = Arc::new(vec![splinter(Vec3::X * 0.2), splinter(Vec3::X * -0.2)]);
+        let scrap = w
+            .run_system_once(move |mut commands: Commands, assets: Res<PropAssets>, mut props: ResMut<Props>, mut gibs: ResMut<crate::effects::Gibs>| {
+                props.scrap(&mut commands, &assets, &mut gibs, (Vec3::new(0.8, 0.2, 0.2), Stuff::Wood, 1.0), (at, turn), (Vec3::ZERO, Vec3::ZERO), 8.0, made.clone())
+            })
+            .unwrap()
+            .expect("a scrap");
+        assert_eq!(w.get::<Prop>(scrap).unwrap().stuff, Stuff::Wood);
+        let smash = |w: &mut World| {
+            w.resource_mut::<Props>().hits.push((scrap, Vec3::ZERO, Vec3::X, 5.0));
+            w.run_system_once(break_props).unwrap();
+            w.insert_resource(crate::effects::Gibs::default());
+        };
+        smash(&mut w);
+        assert!(w.get_entity(scrap).is_ok(), "broken as soon as it was made");
+        w.get_mut::<Scrap>(scrap).unwrap().age = STURDY + 0.1;
+        smash(&mut w);
+        assert!(w.get_entity(scrap).is_err());
+        let mut pieces = w.query_filtered::<(&Transform, &Children), With<Debris>>();
+        let found: Vec<(Vec3, Entity)> = pieces.iter(&w).map(|(tf, c)| (tf.translation, c[0])).collect();
+        assert_eq!(found.len(), 2);
+        for (root, look) in found {
+            // (Where a corner of its mesh at the fragment's middle, as
+            // made, is drawn: at the piece's own middle.)
+            let by = turn.inverse() * (root - at);
+            assert!((by.abs() - Vec3::X * 0.2).length() < 1e-4, "a fragment {by} from the scrap's middle");
+            let placed = w.get::<Transform>(look).unwrap();
+            assert!(placed.transform_point(far + by).length() < 1e-4, "its mesh {} off", placed.transform_point(far + by));
+        }
     }
 
     #[test]

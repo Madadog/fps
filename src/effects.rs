@@ -143,6 +143,24 @@ pub enum Struck {
     Energy,
 }
 
+/// A hole, a scorch or a blade's mark on something: laid over the world
+/// where it is (its place is where it was made, on the surface), or stuck
+/// to a prop as its child.
+#[derive(Component)]
+pub struct Hole;
+
+/// A blade's mark to be left: where, on a surface facing `normal`; which
+/// way the blade was going; on what; how big across (m); and whether it's a
+/// hammer's dent, not a cut.
+struct Mark {
+    point: Vec3,
+    normal: Vec3,
+    along: Vec3,
+    struck: Struck,
+    size: f32,
+    dent: bool,
+}
+
 struct Impact {
     point: Vec3,
     normal: Vec3,
@@ -187,6 +205,7 @@ pub enum Burst {
 #[derive(Resource)]
 pub struct Effects {
     impacts: Vec<Impact>,
+    marks: Vec<Mark>,
     tracers: Vec<Tracer>,
     bursts: Vec<(Burst, Vec3, Vec3)>,
     /// Blasts: where, how far they reach, and whether it's a glob's splash.
@@ -200,6 +219,7 @@ impl Default for Effects {
     fn default() -> Self {
         Effects {
             impacts: Vec::new(),
+            marks: Vec::new(),
             tracers: Vec::new(),
             bursts: Vec::new(),
             blasts: Vec::new(),
@@ -214,6 +234,14 @@ impl Effects {
     /// `normal` (back the way the shot came); `hole`: leave a hole there.
     pub fn impact(&mut self, point: Vec3, normal: Vec3, dir: Vec3, struck: Struck, hole: bool) {
         self.impacts.push(Impact { point, normal, dir, struck, hole });
+    }
+
+    /// A blade going along `along` struck `struck` (the world or a prop)
+    /// at `point`, on a surface facing `normal`: it leaves its mark there,
+    /// `size` across, pale where a shot's hole is dark: a cut lying the way
+    /// the blade went, or (`dent`) a hammer's scuff.
+    pub fn mark(&mut self, point: Vec3, normal: Vec3, along: Vec3, struck: Struck, size: f32, dent: bool) {
+        self.marks.push(Mark { point, normal, along, struck, size, dent });
     }
 
     /// A gunshot from `from` (the muzzle) to `to`, straight (through no
@@ -360,6 +388,9 @@ struct EffectAssets {
     /// The holes' pictures and, last, the scorch's, for one under water
     /// ([`SUNK`]).
     sunk: Vec<Handle<StandardMaterial>>,
+    /// What blades leave ([`Effects::mark`]): a cut and a dent, each as it
+    /// is and for one under water.
+    marks: [[Handle<StandardMaterial>; 2]; 2],
 }
 
 /// How many pictures a ball of fire goes through (`effects/explosion_N.png`).
@@ -378,7 +409,7 @@ impl Plugin for EffectsPlugin {
             .add_systems(First, renew_gibs)
             .add_systems(
                 Update,
-                (clear.run_if(resource_exists_and_changed::<CurrentWorld>), burst, particles, debris, fireballs, tracers)
+                (clear.run_if(resource_exists_and_changed::<CurrentWorld>), strays, burst, particles, debris, fireballs, tracers)
                     .chain()
                     .after(WeaponSet),
             );
@@ -405,6 +436,7 @@ fn load(
     let mut holes: Vec<_> = paths.iter().map(|p| decal(p.clone(), AlphaMode::Blend)).collect();
     let scorch = holes.pop().expect("the scorch");
     let sunk = paths.iter().map(|p| decal(p.clone(), SUNK)).collect();
+    let marks = ["decals/slash.png", "decals/dent.png"].map(|p| [decal(p.to_string(), AlphaMode::Blend), decal(p.to_string(), SUNK)]);
     let fire = (1..=FIRE_FRAMES)
         .map(|k| {
             facing_looks.add(facing::look(StandardMaterial {
@@ -449,6 +481,7 @@ fn load(
         bits,
         fire,
         scorch,
+        marks,
     });
     let (config, _) = gizmos.config_mut::<EffectGizmos>();
     config.line.width = 2.5;
@@ -507,11 +540,16 @@ impl EffectAssets {
     }
 }
 
-/// A new world: the old holes went with the old one.
-fn clear(mut effects: ResMut<Effects>) {
+/// A new world: the old holes go with the old one (those laid over it went
+/// as it did; any left are strays).
+fn clear(mut commands: Commands, mut effects: ResMut<Effects>, holes: Query<Entity, With<Hole>>) {
+    for hole in &holes {
+        commands.entity(hole).try_despawn();
+    }
     effects.holes.clear();
     effects.tracers.clear();
     effects.impacts.clear();
+    effects.marks.clear();
     effects.bursts.clear();
     effects.blasts.clear();
 }
@@ -537,6 +575,11 @@ fn burst(
             effects.holes.push_back(hole);
         }
         spray(&mut commands, &assets, &mut effects.rng, &impact, eye);
+    }
+    for mark in std::mem::take(&mut effects.marks) {
+        if let Some(made) = scar(&mut commands, &assets, &mut meshes, surfaces, &cubes, &mark) {
+            effects.holes.push_back(made);
+        }
     }
     for (kind, at, dir) in std::mem::take(&mut effects.bursts) {
         let dir = dir.try_normalize().unwrap_or_else(|| surfaces.0.pull.up(at));
@@ -595,7 +638,7 @@ fn burst(
             let (centre, rotation) = (at + way * (reach * t), Quat::from_rotation_arc(Vec3::Z, normal) * turn);
             if let Some(mesh) = decal_mesh(surfaces, centre, rotation, size * 0.5, size * 0.4, 0.008) {
                 let look = (Mesh3d(meshes.add(mesh)), MeshMaterial3d(assets.decal(None, centre, surfaces.0)));
-                effects.holes.push_back(commands.spawn((MazeEntity, look, Transform::from_translation(centre), NotShadowCaster)).id());
+                effects.holes.push_back(commands.spawn((MazeEntity, Hole, look, Transform::from_translation(centre), NotShadowCaster)).id());
             }
         }
     }
@@ -644,13 +687,53 @@ fn hole(
     match impact.struck {
         Struck::Wall => {
             let mesh = decal_mesh(surfaces, impact.point, rotation, size * 0.5, size * 0.5, 0.004)?;
-            Some(commands.spawn((MazeEntity, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(impact.point), NotShadowCaster)).id())
+            Some(commands.spawn((MazeEntity, Hole, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(impact.point), NotShadowCaster)).id())
         }
         Struck::Prop(body) => {
             let (obb, cube) = (surfaces.0.boxes().get(body as usize)?, cubes.entity(body)?);
-            Some(commands.spawn((look, props::local(obb, at), ChildOf(cube), NotShadowCaster)).id())
+            Some(commands.spawn((Hole, look, props::local(obb, at), ChildOf(cube), NotShadowCaster)).id())
         }
         Struck::Creature(_) | Struck::Energy => None,
+    }
+}
+
+/// A blade's `mark` left on a wall or a cube, as a shot's hole is ([`hole`]):
+/// lying the way the blade went, across the surface.
+fn scar(
+    commands: &mut Commands,
+    assets: &EffectAssets,
+    meshes: &mut Assets<Mesh>,
+    surfaces: &mut (&mut CollisionWorld, &mut CollisionWorld),
+    cubes: &Props,
+    mark: &Mark,
+) -> Option<Entity> {
+    let normal = mark.normal.try_normalize()?;
+    // (Its x the way the blade went, as near as the surface lets it.)
+    let across = (mark.along - normal * mark.along.dot(normal)).try_normalize().unwrap_or(normal.any_orthonormal_vector());
+    let rotation = Quat::from_mat3(&Mat3::from_cols(across, normal.cross(across), normal));
+    let under = mark.point.y < surfaces.0.water;
+    let material = MeshMaterial3d(assets.marks[mark.dent as usize][under as usize].clone());
+    match mark.struck {
+        Struck::Wall => {
+            let mesh = decal_mesh(surfaces, mark.point, rotation, mark.size * 0.5, mark.size * 0.5, 0.005)?;
+            Some(commands.spawn((MazeEntity, Hole, Mesh3d(meshes.add(mesh)), material, Transform::from_translation(mark.point), NotShadowCaster)).id())
+        }
+        Struck::Prop(body) => {
+            let (obb, cube) = (surfaces.0.boxes().get(body as usize)?, cubes.entity(body)?);
+            let at = Transform { translation: mark.point + normal * 0.005, rotation, scale: Vec3::new(mark.size, mark.size, 1.0) };
+            Some(commands.spawn((Hole, Mesh3d(assets.quad.clone()), material, props::local(obb, at), ChildOf(cube), NotShadowCaster)).id())
+        }
+        Struck::Creature(_) | Struck::Energy => None,
+    }
+}
+
+/// A hole on a prop that went in the frame it was made (broken by the shot
+/// that left it) has nothing to be on: left alone it would hang where the
+/// prop's own frame put it, by the world's origin, for good. Such strays go.
+#[allow(clippy::type_complexity)]
+fn strays(mut commands: Commands, holes: Query<Entity, (With<Hole>, Without<ChildOf>, Without<MazeEntity>)>) {
+    for hole in &holes {
+        commands.entity(hole).try_despawn();
     }
 }
 
@@ -1215,7 +1298,7 @@ mod tests {
         w.insert_resource(Assets::<Mesh>::default());
         let h = Handle::<StandardMaterial>::default;
         let (holes, fire) = (vec![h()], vec![Handle::<FacingLook>::default(); FIRE_FRAMES]);
-        w.insert_resource(EffectAssets { quad: default(), holes, sunk: vec![h(), h()], bit: default(), bits: std::array::from_fn(|_| h()), fire, scorch: h() });
+        w.insert_resource(EffectAssets { quad: default(), holes, sunk: vec![h(), h()], bit: default(), bits: std::array::from_fn(|_| h()), fire, scorch: h(), marks: default() });
         w.insert_resource(world);
         w.insert_resource(Decals::default());
         w.insert_resource(Props::default());

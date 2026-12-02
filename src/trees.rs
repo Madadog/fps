@@ -25,6 +25,7 @@ use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 
 use crate::build::MeshBuf;
+use crate::models::Shape;
 use crate::collision::CollisionWorld;
 use crate::effects::{Burst, Debris, Effects, Gibs};
 use crate::player::Player;
@@ -49,11 +50,14 @@ const WAIT: f32 = 2.0;
 /// height, no fewer nor more than these.
 const PIECES: (f32, usize, usize) = (1.1, 5, 10);
 /// A fragment at least this big (m, half its longest side) lands and lies
-/// about ([`Props::scrap`]), for this long and a bit (s); how heavy it is
-/// for a block of steel its size, of the trunk and of the crown.
+/// about ([`Props::scrap`]: wood, as it lands and sounds), for this long
+/// and a bit (s); how heavy it is for a block of wood its size, of the
+/// trunk and of the crown (leaves, mostly air).
 const SCRAP: f32 = 0.15;
 const LIFE: f32 = 6.0;
-const SHARE: (f32, f32) = (0.08, 0.008);
+const SHARE: (f32, f32) = (1.0, 0.1);
+/// What shows where a trunk's broken across: pale wood.
+const HEART: Color = Color::srgb(0.62, 0.47, 0.30);
 
 /// A tree: where it stands and how tall, its health and what it's worth
 /// whole; how long till it grows again, felled; which grove it's drawn in,
@@ -313,9 +317,48 @@ fn reach(t: &Tree) -> (Vec2, Vec2) {
     ps.fold((t.base.xz(), t.base.xz()), |(lo, hi), p| (lo.min(p), hi.max(p)))
 }
 
+/// A trunk's ends closed (it's made as a tube: nothing's drawn of where it
+/// goes into the ground, nor of its top up in the crown), so its pieces
+/// aren't seen through: each end's corners, round `base` along `up`, fanned
+/// from their middle. An end that's closed already is left be.
+fn capped(mut trunk: Shape, base: Vec3, up: Vec3) -> Shape {
+    let tris = trunk.triangles();
+    let along = |p: Vec3| (p - base).dot(up);
+    let (lo, hi) = tris.iter().flatten().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(along(*p)), hi.max(along(*p))));
+    if hi - lo < 1e-3 {
+        return trunk;
+    }
+    let (u, v) = up.any_orthonormal_pair();
+    for (level, out) in [(lo, -up), (hi, up)] {
+        let at = |p: &Vec3| (along(*p) - level).abs() < 2e-3;
+        if tris.iter().any(|t| t.iter().all(at)) {
+            continue;
+        }
+        let mut ring: Vec<Vec3> = Vec::new();
+        for p in tris.iter().flatten().filter(|p| at(p)) {
+            if ring.iter().all(|q| q.distance_squared(*p) > 1e-8) {
+                ring.push(*p);
+            }
+        }
+        if ring.len() < 3 {
+            continue;
+        }
+        let middle = ring.iter().sum::<Vec3>() / ring.len() as f32;
+        ring.sort_by(|a, b| {
+            let turn = |p: &Vec3| (*p - middle).dot(v).atan2((*p - middle).dot(u));
+            turn(a).total_cmp(&turn(b))
+        });
+        for k in 0..ring.len() {
+            trunk.tri(middle, ring[k], ring[(k + 1) % ring.len()], middle - out, HEART);
+        }
+    }
+    trunk
+}
+
 /// A tree's fragments, thrown from where it stood: its trunk's and its
-/// crown's, each closed over where it broke; the big ones to land and lie
-/// about, the rest only seen.
+/// crown's, each closed over where it broke (and the trunk at its ends),
+/// looking as the tree did; the big ones to land and lie about, the rest
+/// only seen.
 fn throw(t: &Tree, buf: &MeshBuf, f: &mut Felling) {
     let (wide, top) = t.trunk();
     let corner = |i: u32| Vec3::from_array(buf.positions[i as usize]);
@@ -358,10 +401,15 @@ fn throw(t: &Tree, buf: &MeshBuf, f: &mut Felling) {
             continue;
         }
         let inner = match k {
-            0 => Color::srgb(0.62, 0.47, 0.30),
+            0 => HEART,
             _ => Color::LinearRgba(LinearRgba::from_f32_array(part.colors[0]) * 0.6).with_alpha(1.0),
         };
-        for (j, (piece, middle, half)) in crate::models::Shape::of(part).shatter(pieces, seed ^ (k as u64 + 1), inner).into_iter().enumerate() {
+        let part = match k {
+            0 => capped(Shape::of(part), t.base, t.up),
+            _ => Shape::of(part),
+        };
+        for (j, (piece, middle, half)) in part.shatter(pieces, seed ^ (k as u64 + 1), inner).into_iter().enumerate() {
+            let piece = piece.textured_as_the_world();
             let out = (middle - (t.base + t.up * (middle - t.base).dot(t.up))).normalize_or(t.up.any_orthonormal_vector());
             let away = (middle - at).normalize_or(out);
             let vel = push * 0.5 + away * (0.6 + 0.8 * rand().abs()) + out * (0.5 + rand().abs()) + t.up * (0.5 + 1.5 * rand().abs());
@@ -370,14 +418,22 @@ fn throw(t: &Tree, buf: &MeshBuf, f: &mut Felling) {
             // (What a piece that lies about breaks into, hurt: two of it.)
             let splinters: Vec<Splinter> = if half.max_element() >= SCRAP {
                 let small = piece.clone().shatter(2, seed ^ (97 * j as u64 + 5), inner).into_iter();
-                small.map(|(s, m, h)| Splinter { mesh: f.meshes.add(s.mesh()), material: f.look.clone(), middle: m - middle, half: h }).collect()
+                small
+                    .map(|(s, m, h)| Splinter {
+                        mesh: f.meshes.add(s.textured_as_the_world().mesh()),
+                        material: f.look.clone(),
+                        middle: m - middle,
+                        half: h,
+                        placed: Transform::from_translation(-m),
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
             let mesh = f.meshes.add(piece.mesh());
             let scrap = (!splinters.is_empty()).then_some(()).and_then(|_| {
                 let looks = f.looks?;
-                f.props.scrap(f.commands, looks, f.gibs, (half * 1.6, share), (middle, Quat::IDENTITY), (vel, spin), life, Arc::new(splinters))
+                f.props.scrap(f.commands, looks, f.gibs, (half * 1.6, crate::physics::Stuff::Wood, share), (middle, Quat::IDENTITY), (vel, spin), life, Arc::new(splinters))
             });
             let seen = (Mesh3d(mesh), MeshMaterial3d(f.look.clone()));
             match scrap {
@@ -407,6 +463,7 @@ pub fn grow(
     (assets, looks): (Option<Res<MazeAssets>>, Option<Res<PropAssets>>),
     (mut gibs, mut effects, mut sfx): (ResMut<Gibs>, ResMut<Effects>, ResMut<Sfx>),
     player: Res<Player>,
+    holes: Query<(Entity, &Transform, &crate::effects::Hole), With<crate::MazeEntity>>,
 ) {
     let (struck, blasts) = (std::mem::take(&mut props.struck), std::mem::take(&mut props.blasts));
     if trees.all.is_empty() {
@@ -451,6 +508,17 @@ pub fn grow(
                 effects.burst(Burst::Splinters, t.base + t.up * t.height * f, t.up);
             }
             changed.extend(trees.fell(k, &mut world, Some(&mut felling)));
+            // The holes and marks on it go with it (only its trunk's
+            // solid: those on it are those at its surface).
+            let t = &trees.all[k];
+            let (wide, top) = t.trunk();
+            for (hole, at, _) in &holes {
+                let along = (at.translation - t.base).dot(t.up);
+                let off = (at.translation - t.base - t.up * along).length();
+                if off <= wide + 0.03 && (-0.4..=top + 0.03).contains(&along) {
+                    commands.entity(hole).try_despawn();
+                }
+            }
         }
     }
     // Those felled, growing again: once nothing's where the trunk goes.
