@@ -8,6 +8,9 @@
 //! (`crates/procedural`), and the hand-made ones are made with it as the
 //! game's built, for the game to read rather than make (`crates/presets`).
 
+// (On Windows a release has no console window behind the game's.)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod bow;
 mod chain;
 mod combat;

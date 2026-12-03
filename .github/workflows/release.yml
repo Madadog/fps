@@ -1,0 +1,91 @@
+# The game for Linux, Windows and macOS (tools/release.sh on each), and for
+# a tag that begins with v (git tag v0.1.0 && git push origin v0.1.0) a
+# release on GitHub with the three archives. Run by hand (the Actions page,
+# "Run workflow") it only builds: the archives are the run's artifacts.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # (Nothing's built twice here: no use in what makes the next build quick.)
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # (The oldest Ubuntu there is to build on: the program asks for
+          # no newer a C library than the one it's built against.)
+          - on: ubuntu-22.04
+            name: linux
+          - on: windows-latest
+            name: windows
+          - on: macos-latest
+            name: macos
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.on }}
+    steps:
+      # (Windows' git would otherwise give every line of the scripts and
+      # the shaders an ending bash won't have.)
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with:
+          # (All of the history and the tags, for the version in the
+          # archives' names when it's run by hand.)
+          fetch-depth: 0
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          if [ "$RUNNER_OS" = macOS ]; then
+              rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+      - name: What Linux builds against
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libx11-dev libwayland-dev libxkbcommon-dev
+      - name: Build and pack
+        shell: bash
+        env:
+          MAZE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: tools/release.sh dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: maze-${{ matrix.name }}
+          path: dist/maze-*
+          if-no-files-found: error
+          # (They're packed already.)
+          compression-level: 0
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          # (Run again for a tag that has its release: the archives replaced.)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --clobber
+          else
+              gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag
+          fi

@@ -28,6 +28,15 @@ serves (https://madadog.github.io/fps/). What's different in a browser is in
 `src/web.rs` and `procedural::threads` (there are no threads: what's done on
 one elsewhere is done there and then).
 
+And one that packs it to be given out: `release.sh [OUT]` builds the game
+for the machine it's run on (Linux, Windows or macOS) and leaves one archive,
+the program with `assets` beside it.
+
+Both are run on GitHub (`.github/workflows`): `web.yml` builds and publishes
+the browser's game whenever master's pushed, and `release.yml` makes a
+release with the three archives for a pushed tag that begins with `v`
+(`git tag v0.1.0 && git push origin v0.1.0`).
+
 The scripts take these from the environment:
 
 - `CARGO_TARGET_DIR`: where cargo builds (else `target`). Pictures go in its

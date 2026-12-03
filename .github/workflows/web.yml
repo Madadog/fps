@@ -1,0 +1,61 @@
+# The game for a browser (tools/web.sh), built from master whenever it's
+# pushed and put on the gh-pages branch, which GitHub Pages serves. Run by
+# hand (the Actions page, "Run workflow") it does the same for master as it
+# is.
+name: Web
+
+on:
+  push:
+    branches: [master]
+    # (Not for what the browser's game has nothing of.)
+    paths-ignore: ["tools/README.md", ".github/workflows/release.yml", "tools/release.sh"]
+  workflow_dispatch:
+
+# One at a time, and only the newest: a push while one's building stops it.
+concurrency:
+  group: web
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+      - name: wasm-bindgen
+        run: |
+          # The version Cargo.lock has (web.sh won't have another): as
+          # built by its makers, else built here.
+          want=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          from=wasm-bindgen-$want-x86_64-unknown-linux-musl
+          if curl -sSfL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$want/$from.tar.gz" | tar -xz -C "$RUNNER_TEMP"; then
+              install "$RUNNER_TEMP/$from/wasm-bindgen" "$HOME/.cargo/bin/"
+          else
+              cargo install wasm-bindgen-cli --version "$want" --locked
+          fi
+          wasm-bindgen --version
+      # (What the last build left of everything but the game itself.)
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: tools/web.sh site
+      - name: Publish
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          # web.sh pushes to origin, as whoever git says: here, the
+          # workflow's own name and its leave to write.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          tools/web.sh -n -p site
