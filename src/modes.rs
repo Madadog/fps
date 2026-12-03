@@ -800,7 +800,9 @@ impl Match {
             let player = units.iter().any(|u| u.who == Who::Player);
             self.winner = if self.out(RED) {
                 Some(BLUE)
-            } else if self.out(BLUE) && (self.respawn.is_some() || died || !player) {
+            // (A player with no allies has lost none of them: they're
+            // beaten when they're killed.)
+            } else if self.out(BLUE) && (died || !player || (self.respawn.is_some() && self.teams[BLUE].size > 0)) {
                 Some(RED)
             } else {
                 None
@@ -1476,6 +1478,15 @@ mod tests {
         (m.teams[BLUE].size, m.teams[RED].size) = (1, 2);
         assert!(step(&mut m, &[player, a, c]).is_empty());
         assert_eq!(step(&mut m, &[player, c]), vec![Event::Won(RED)]);
+        // A player with no allies is in it until they're killed, units
+        // coming back or not.
+        for respawn in [Some(5.0), None] {
+            let mut m = game(Mode::Skirmish);
+            m.respawn = respawn;
+            (m.teams[BLUE].size, m.teams[RED].size) = (0, 2);
+            assert!(step(&mut m, &[player, c, d]).is_empty(), "{respawn:?}");
+            assert_eq!(m.referee(&[c, d], [0, 0], BASES, true, |_| false, 0.1), vec![Event::Won(RED)], "{respawn:?}");
+        }
         // With no one coming back, no one does, and a team's in it until
         // it's all gone.
         let mut m = game(Mode::Skirmish);
