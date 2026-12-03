@@ -37,8 +37,10 @@ if [ $build = 1 ]; then
         features=()
         [ $way = gpu ] && features=(--features webgpu)
         cargo build "${CONFIG[@]}" --profile web --target wasm32-unknown-unknown "${features[@]}"
-        # (wasm-opt would make it a tenth smaller, but an old one, 112,
-        # leaves a game no browser will start: not used.)
+        # (Not put through wasm-opt: 133 with -Os makes the file 6% smaller
+        # but no smaller as it's sent, compressed, and the WebGL game it
+        # leaves can't make its shaders; with --all-features, or from an old
+        # one, 112, no browser will start it.)
         wasm-bindgen --target web --no-typescript --out-dir "$OUT/$way" --out-name maze "$TARGET/wasm32-unknown-unknown/web/maze.wasm"
     done
     cp -r assets "$OUT/assets"
