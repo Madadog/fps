@@ -962,7 +962,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                                 let tip = match plan {
                                     enemies::Plan::Upright => "A walker's body, upright on its legs",
                                     enemies::Plan::Arachnid => "A spider's: low and level between its legs, its head in front",
-                                    enemies::Plan::Halfway => "A spider's body with a walker's torso and head standing up out of its front",
+                                    enemies::Plan::Halfway => "One thin body between a spider's and a walker's torso, leaning up and forward, with a walker's head on the front of it",
                                 };
                                 ui.selectable_value(&mut s.body, plan, plan.name()).on_hover_text(tip);
                             }
@@ -2327,6 +2327,7 @@ fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameSta
     let (title, heading) = match (play.mode, outcome.won) {
         (Mode::Golf, _) => ("In the hole!", format!("Goal reached with {} in {time}", rockets(outcome.rockets))),
         (_, true) => ("Survived!", format!("You lasted the whole {time}")),
+        (_, false) if outcome.cursed => ("Out of bounds", format!("You lasted {time}, then left")),
         (Mode::Chopsticks, false) => ("Skewered", format!("You lasted {time}")),
         (_, false) if outcome.fell => ("Overboard", format!("You lasted {time}, then fell off")),
         (Mode::Marbles, false) => ("Bowled over", format!("You lasted {time}")),

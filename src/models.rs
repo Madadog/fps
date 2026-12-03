@@ -1353,20 +1353,21 @@ const ARACHNID_JOINTS: [(Option<usize>, Vec3); stalker::LEGS] = [
     (Some(walker::HEAD), Vec3::new(0.0, -0.05, -0.1)),
 ];
 
-/// Those of one built halfway: a spider's body (its torso part, level, the
-/// abdomen behind), a walker's torso standing up out of the front of it
-/// (part of the same part: it all turns together), its head and arms on
-/// that.
+/// Those of one built halfway: one thin body (its torso part) leaning up
+/// and forward from between its legs to [`Plan::NECK`], the abdomen
+/// behind; a walker's head on the front of it (the middle of it at
+/// [`Plan::FACE`]: where a spider's head is), its arms from across the
+/// body just behind that.
 const HALFWAY_JOINTS: [(Option<usize>, Vec3); stalker::LEGS] = [
     WALKER_JOINTS[0],
     WALKER_JOINTS[1],
-    (Some(walker::TORSO), Vec3::new(0.0, 0.44 + Plan::WAIST.y, Plan::WAIST.z)),
+    (Some(walker::TORSO), Vec3::new(Plan::FACE.x - HEAD_AT.x, Plan::FACE.y - HEAD_AT.y, Plan::FACE.z - HEAD_AT.z)),
     WALKER_JOINTS[3],
-    (Some(walker::TORSO), Vec3::new(-0.09, 0.38 + Plan::WAIST.y, Plan::WAIST.z)),
-    (Some(walker::TORSO), Vec3::new(0.09, 0.38 + Plan::WAIST.y, Plan::WAIST.z)),
+    (Some(walker::TORSO), Vec3::new(-0.09, Plan::SHOULDERS.y, Plan::SHOULDERS.z)),
+    (Some(walker::TORSO), Vec3::new(0.09, Plan::SHOULDERS.y, Plan::SHOULDERS.z)),
     WALKER_JOINTS[6],
     WALKER_JOINTS[7],
-    (Some(walker::TORSO), Vec3::new(0.0, 0.08, 0.14)),
+    (Some(walker::TORSO), Vec3::new(0.0, 0.04, 0.18)),
     (Some(walker::HEAD), Vec3::new(0.0, 0.1, -0.17)),
 ];
 
@@ -1376,7 +1377,7 @@ pub fn stalker_arms(plan: Plan) -> Vec3 {
     match plan {
         Plan::Upright => Vec3::ZERO,
         Plan::Arachnid => ARACHNID_JOINTS[walker::ARMS[1]].1 - WALKER_JOINTS[walker::ARMS[1]].1,
-        Plan::Halfway => Plan::WAIST,
+        Plan::Halfway => HALFWAY_JOINTS[walker::ARMS[1]].1 - WALKER_JOINTS[walker::ARMS[1]].1,
     }
 }
 
@@ -1443,16 +1444,23 @@ fn stalker_meshes() -> ([Vec<Mesh>; 3], Vec<[Mesh; 2]>) {
     for x in [-0.055, 0.055] {
         fang(&mut fangs, x, 0.17);
     }
-    // Halfway: the spider's body and abdomen, a walker's torso stood on
-    // its front, the head, arms and fangs an upright one's.
+    // Halfway: the spider's body and the walker's torso as one, between
+    // the two: leaning up and forward as far as a spider's body is long,
+    // and as thin as the walker's (thinner yet towards the neck); the
+    // spider's abdomen behind it; a walker's head (no neck: the body ends
+    // in it) on the front; the arms and fangs an upright one's.
     let mut halfway = walker_meshes(skin);
     halfway.truncate(stalker::ABDOMEN);
-    let mut stood = body.clone();
-    let waist = Plan::WAIST;
-    stood.ball(waist, Vec3::new(0.09, 0.07, 0.08), 0, dark);
-    stood.tube(waist, waist + Vec3::new(0.0, 0.44, 0.0), (0.06, 0.055), 6, skin);
-    stood.tube(waist + Vec3::new(-0.1, 0.38, 0.0), waist + Vec3::new(0.1, 0.38, 0.0), (0.045, 0.045), 6, skin);
-    (halfway[walker::PELVIS], halfway[walker::TORSO]) = (pelvis.clone().mesh(), stood.mesh());
+    let mut thin = Shape::default();
+    let (tail, neck, shoulders) = (Vec3::new(0.0, 0.0, 0.06), Plan::NECK, Plan::SHOULDERS);
+    thin.ball(tail, Vec3::new(0.08, 0.07, 0.08), 0, dark);
+    thin.tube(tail, neck, (0.065, 0.045), 6, skin);
+    thin.tube(shoulders - Vec3::X * 0.1, shoulders + Vec3::X * 0.1, (0.04, 0.04), 6, skin);
+    let mut face = Shape::default();
+    face.ball(HEAD_AT, Vec3::splat(HEAD_ROUND), 1, skin);
+    face.tube(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 0.62, 0.0), (0.018, 0.014), 5, skin);
+    face.ball(Vec3::new(0.0, 0.64, 0.0), Vec3::splat(0.035), 0, skin);
+    (halfway[walker::PELVIS], halfway[walker::TORSO], halfway[walker::HEAD]) = (pelvis.clone().mesh(), thin.mesh(), face.mesh());
     halfway.extend([abdomen.clone().mesh(), upright[stalker::FANGS].clone()]);
     (arachnid[walker::PELVIS], arachnid[walker::TORSO], arachnid[walker::HEAD], arachnid[walker::EYES]) = (pelvis.mesh(), body.mesh(), head.mesh(), eyes.mesh());
     arachnid.extend([abdomen.mesh(), fangs.mesh()]);
@@ -7152,6 +7160,26 @@ mod tests {
             righting: None,
             was: (Vec3::ZERO, Vec3::Y),
         }
+    }
+
+    #[test]
+    fn a_stalker_built_halfway_has_one_thin_body_with_its_head_on_the_front() {
+        // Its head's middle is ahead of its legs' middle, further than a
+        // spider's is, and no higher than halfway up to an upright one's;
+        // the body leans up and forward to it, and ends inside it.
+        let at = |joints: &[(Option<usize>, Vec3)]| joints[walker::HEAD].1;
+        let (face, spider, upright) = (at(&HALFWAY_JOINTS) + HEAD_AT, at(&ARACHNID_JOINTS), at(&STALKER_JOINTS) + HEAD_AT);
+        assert!(face.z < spider.z - 0.2 && face.x == 0.0, "{face} for a spider's {spider}");
+        assert!(face.y > spider.y && face.y < 0.6 * upright.y, "{face} between {spider} and {upright}");
+        assert_eq!(face, Plan::FACE);
+        let neck = Plan::NECK;
+        assert!(neck.y > 0.2 && neck.z < -0.3 && neck.y < -neck.z && neck.distance(face) < 0.8 * HEAD_ROUND);
+        // (Its shoulders are on the body, clear of the head.)
+        let on = Plan::SHOULDERS.cross(neck).length() / neck.length();
+        assert!(on < 0.03 && Plan::SHOULDERS.distance(face) > HEAD_ROUND + 0.09, "{on} off it");
+        // And where it's hit and looks from is there too.
+        let (head, _) = Plan::Halfway.head();
+        assert!(head.z < -0.5 && Plan::Halfway.eye() < 0.5 * Plan::Upright.eye());
     }
 
     #[test]

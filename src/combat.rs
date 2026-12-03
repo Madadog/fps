@@ -540,6 +540,13 @@ impl Combat {
         self.blow = (if self.blow.1 > 0.0 { self.blow.0 } else { 0.0 } + damage, crate::enemies::BLOW);
     }
 
+    /// Dead at once, whatever would have kept a blow off.
+    pub fn kill(&mut self) {
+        if self.health > 0.0 {
+            (self.health, self.hurt) = (0.0, true);
+        }
+    }
+
     /// The trigger: true when `weapon` (in hand, and `held` down) fires now.
     /// The click that closes the menu or comes with the weapon doesn't
     /// count: it has to be let go first.

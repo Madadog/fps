@@ -554,6 +554,10 @@ pub struct Player {
     /// Out of a minigame's bounds ([`crate::minigames`]): blasts hurt it
     /// even while it flies through walls.
     pub hunted: bool,
+    /// Turned into something else ([`crate::minigames`]: a crate, which
+    /// it's kept at): no body of its own to be seen, nor moved by the
+    /// keys.
+    pub crated: bool,
     /// The view taken off the body to show something ([`crate::minigames`]):
     /// where the camera is and how it's turned meanwhile.
     pub cutscene: Option<(Vec3, Quat)>,
@@ -723,7 +727,7 @@ impl Player {
     pub fn body_seen(&self) -> bool {
         // (Knocked down, lying limp or dead, at once: it's posed to go limp
         // as it is, or as the ragdoll's seen.)
-        self.free.is_some() || self.knocked || self.limp || self.dead || ((self.behind() || self.puppet) && self.boom > 0.6)
+        !self.crated && (self.free.is_some() || self.knocked || self.limp || self.dead || ((self.behind() || self.puppet) && self.boom > 0.6))
     }
 
     /// Walking along on the ground (not standing, flying or riding in a
@@ -1591,7 +1595,7 @@ pub(crate) fn movement(
         sling: keys.pressed(Action::Alt) && game.aiming(),
     };
     // (Driving a creature, or flying the free camera, the keys are for it.)
-    let input = if player.puppet || free || player.dead || player.rooted { MoveInput::default() } else { input };
+    let input = if player.puppet || free || player.dead || player.rooted || player.crated { MoveInput::default() } else { input };
     let p = &mut *player;
     // Fast enough (dashing, gliding, falling, surfing, riding a javelin),
     // through glass; walking into it, not.

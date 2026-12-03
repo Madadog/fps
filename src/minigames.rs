@@ -18,7 +18,9 @@
 //! the box is a desert, as low as terrain goes. A low fence along the open
 //! front is there to be seen, no more. Whoever gets out of the box anyway
 //! (flying through its walls) has the sky turn red on them, and javelins
-//! and rockets come at them from all round, more and more of them.
+//! and rockets come at them from all round, more and more of them. (The
+//! others have the like for whoever leaves what they're played in, the
+//! sky red as a warning each time.)
 //!
 //! Rocket golf: planetoids as far apart as they go, with no beams between
 //! them; the goal is on one of them, anywhere, and the player has a rocket
@@ -28,12 +30,17 @@
 //! it: the rockets fired and the time taken are kept. It opens with a look
 //! at the goal from above it, the view then flying to the player's own
 //! ([`crate::player::Player::cutscene`]; a click or Space skips it).
+//! Whoever flies (or flies through walls) is blown up [`FLOWN`] metres on.
 //!
 //! Raining crates: on a small flat world, crates fall from far above, all
 //! over it. One that touches the ground is gone at once
 //! ([`Props::smash`]); one that lands on the player hurts by how big it
 //! is and how fast it came ([`BLOW`]). It's won by living to the time
-//! limit (or goes on until the player's killed, or falls off).
+//! limit (or goes on until the player's killed, or falls off). Whoever
+//! flies off the ground (past its edge, under it, or over where the
+//! crates come from) is a crate themself [`CRATED`] seconds on, and falls
+//! as one: it's their end when it's gone, off the bottom of the world
+//! where props are, or on the ground as the others.
 //!
 //! Marbles: a hall (a flat world, walled and roofed) with a slope along
 //! the foot of every wall and tubes out of the walls all round; great
@@ -42,7 +49,9 @@
 //! the player hurts by how big it is and how fast it came ([`ROLLED`]).
 //! They're gone after a while, or stay (the settings say; no more than
 //! so many at once: then the oldest goes). It's won by living to the
-//! time limit, or goes on until the player's killed.
+//! time limit, or goes on until the player's killed. For whoever's out
+//! of the hall a great ball comes, through everything, faster and faster
+//! ([`DOOM`]): its touch kills.
 
 use bevy::prelude::*;
 
@@ -128,6 +137,20 @@ const AGAIN: f32 = 0.6;
 const BORE: f32 = 1.12;
 const SWEEP: f32 = 0.35;
 const STRAY: f32 = 0.6;
+/// Out of bounds. Rocket golf: how far whoever flies gets (m, in all:
+/// each life's) before they're blown up.
+pub const FLOWN: f32 = 5.0;
+/// Raining crates: how long whoever's flown off the ground has, in all
+/// (s), before they're a crate; and how far behind it and over it they
+/// watch it from (m).
+pub const CRATED: f32 = 3.0;
+const WATCHED: (f32, f32) = (6.0, 1.5);
+/// Marbles: the ball that comes for whoever's out of the hall: how big
+/// across (m), from how far off (m), how fast at first (m/s) and how much
+/// faster for each second they've been out, in all (m/s); and how long it
+/// takes to come to its size, or to go once they're back in (s).
+pub const DOOM: (f32, f32, f32, f32) = (9.0, 45.0, 5.0, 3.0);
+const SWELL: f32 = 0.8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Chopsticks {
@@ -667,6 +690,8 @@ pub struct Outcome {
     pub place: Option<usize>,
     /// Lost by falling off (raining crates).
     pub fell: bool,
+    /// Lost out of bounds: to what comes for whoever leaves.
+    pub cursed: bool,
 }
 
 /// A board of best results: one for each of Chopsticks' [`Preset`]s, one
@@ -938,11 +963,22 @@ pub struct Play {
     pub cage: Option<Cage>,
     /// The board its result goes on (none: it's played to a time limit).
     pub board: Option<Board>,
-    /// Chopsticks: how long the player's been out of the box, in all (s),
-    /// and how many javelins and rockets are owed them for it (part of
-    /// one).
+    /// How long the player's been out of bounds, in all (s: out of
+    /// Chopsticks' box, off Raining crates' ground flying, out of
+    /// Marbles' hall), and how many javelins and rockets Chopsticks owes
+    /// them for it (part of one).
     pub out: f32,
     barrage: (f32, f32),
+    /// Rocket golf: how far they've flown this life (m), and where they
+    /// were, flying, a frame ago.
+    pub flown: f32,
+    last: Option<Vec3>,
+    /// Raining crates: the crate the player's been turned into, and how
+    /// long ago (s).
+    crated: Option<(Entity, f32)>,
+    /// Marbles: the ball after whoever's out of the hall: where it is,
+    /// how it's turned (it rolls), and how much of its size it's come to.
+    doom: Option<(Entity, Vec3, Quat, f32)>,
     chopsticks: Option<Chopsticks>,
     crates: Option<Crates>,
     marbles: Option<Marbles>,
@@ -982,6 +1018,7 @@ impl Play {
             },
         };
         let out = if self.out > 0.0 { format!(", out {:.1} s", self.out) } else { String::new() };
+        let out = if self.flown > 0.0 { format!("{out}, flown {:.1} m", self.flown) } else { out };
         format!("{:?}: {state}, {} falling, {rockets} rockets{out}", self.mode, self.falling.len() + self.rolling.len())
     }
 }
@@ -1037,7 +1074,7 @@ fn begin(
     if let Some(loadout) = play.loadout.take() {
         loadout.put_back(&mut settings, &mut physics, &mut cfg);
     }
-    (player.rooted, player.cutscene, player.hunted, sky.alarm) = (false, None, false, 0.0);
+    (player.rooted, player.cutscene, player.hunted, player.crated, sky.alarm) = (false, None, false, false, 0.0);
     *play = Play { mode: rules.mode, ..default() };
     if !rules.mode.minigame() {
         play.mode = Mode::Goal;
@@ -1199,9 +1236,30 @@ fn run(
     // Rocket golf's end: the goal reached (the game's own clock says so,
     // and stops there with its dialog up).
     if play.mode == Mode::Golf {
+        // Flying (or flying through walls) isn't the game: the sky goes
+        // red, and so far on they're blown up.
+        if game.simulating() && game.won.is_none() {
+            let flying = player.mode != MoveMode::Walk && !player.dead;
+            sky.alarm = (sky.alarm + if flying { 2.0 } else { -1.0 } * time.delta_secs().min(0.05)).clamp(0.0, 1.0);
+            player.hunted = flying;
+            if let (true, Some(last)) = (flying, play.last) {
+                play.flown += player.pos.distance(last);
+            }
+            play.last = flying.then_some(player.pos);
+            if player.dead {
+                play.flown = 0.0;
+            }
+            if play.flown > FLOWN {
+                // (Where they come back isn't flown to.)
+                (play.flown, play.last) = (0.0, None);
+                effects.blast(player.pos, 5.0, false);
+                sfx.cue(Sound::Explosion, Some(player.pos), 1.0, 1.0);
+                combat.kill();
+            }
+        }
         if let (None, Some(time)) = (play.over, game.won) {
             let place = play.board.filter(|_| game.helped().is_none()).and_then(|b| records.enter(b, Entry { time, rockets: combat.rockets }));
-            play.over = Some(Outcome { won: true, time, rockets: combat.rockets, place, fell: false });
+            play.over = Some(Outcome { won: true, time, rockets: combat.rockets, place, fell: false, cursed: false });
         }
         return;
     }
@@ -1213,14 +1271,15 @@ fn run(
         // (Any death at all: a new world's count starts at nothing.)
         let died = combat.deaths > 0;
         let mut over = None;
-        let fell = (play.mode == Mode::Crates || play.marbles.is_some_and(|c| c.lane)) && player.pos.y < -4.0;
+        // (Fallen, not flown down there: that has its own end.)
+        let fell = (play.mode == Mode::Crates || play.marbles.is_some_and(|c| c.lane)) && player.pos.y < -4.0 && player.mode == MoveMode::Walk;
         if died || fell {
             // (With no limit, however long it was is what counts; not
             // for whoever flew, or used the spawn menu.)
             let place = play.board.filter(|_| game.helped().is_none()).and_then(|b| records.enter(b, Entry { time: elapsed, rockets: 0 }));
-            over = Some(Outcome { won: false, time: elapsed, rockets: 0, place, fell: fell && !died });
+            over = Some(Outcome { won: false, time: elapsed, rockets: 0, place, fell: fell && !died, cursed: player.hunted });
         } else if play.limit.is_some_and(|limit| elapsed >= limit) {
-            over = Some(Outcome { won: true, time: elapsed, rockets: 0, place: None, fell: false });
+            over = Some(Outcome { won: true, time: elapsed, rockets: 0, place: None, fell: false, cursed: false });
         }
         if let Some(outcome) = over {
             // (Its end's shown a moment on: [`PAUSE`].)
@@ -1239,7 +1298,7 @@ fn run(
             }
             // (The balls roll on to a stop, where they are.)
             play.rolling.clear();
-            player.hunted = false;
+            (player.hunted, player.crated, player.cutscene, play.crated) = (false, false, None, None);
             return;
         }
     }
@@ -1306,6 +1365,49 @@ fn run(
         }
         Mode::Crates => {
             let (Some(c), Some(assets)) = (play.crates, assets) else { return };
+            // Flown off the ground (past its edge, under it, or over where
+            // the crates come from): the sky goes red, and after a while
+            // of that they're a crate themself, falling as one, seen from
+            // behind it.
+            let off = player.pos.x.abs().max(player.pos.z.abs()) > 0.5 * c.platform + SPARE || player.pos.y < -0.5 || player.pos.y > ABOVE;
+            let out = play.crated.is_some() || (off && player.mode != MoveMode::Walk && !player.dead);
+            sky.alarm = (sky.alarm + if out { 2.0 } else { -1.0 } * dt).clamp(0.0, 1.0);
+            player.hunted = out;
+            if out && play.crated.is_none() {
+                play.out += dt;
+                if play.out >= CRATED {
+                    let turned = Quat::from_rotation_y(player.heading);
+                    let e = crate::props::launch(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::splat(c.size)), Stuff::Crate, (player.pos, turned), player.vel);
+                    (play.crated, player.crated) = (Some((e, 0.0)), true);
+                    effects.burst(Burst::Zap, player.pos, Vec3::Y);
+                    sfx.cue(Sound::GravityFreeze, None, 1.0, 0.7);
+                }
+            }
+            if let Some((e, age)) = play.crated {
+                let pose = boxes.get(e).ok().and_then(|prop| props.physics.pose(prop.body).map(|(at, rot)| (at, rot, props.physics.velocity_at(prop.body, at))));
+                let mut gone = pose.is_none() && age > 0.25;
+                if let Some((at, rot, vel)) = pose {
+                    // (Where it is, in nothing's way; no lower than where
+                    // the world would put them back on it.)
+                    (player.pos, player.vel, player.mode) = (at.with_y(at.y.max(current.fall_limit() + 1.0)), Vec3::ZERO, MoveMode::Noclip);
+                    let look = player.own_look();
+                    player.cutscene = Some((at + look * Vec3::Z * WATCHED.0 + Vec3::Y * WATCHED.1, look));
+                    // (Down on the ground: gone, as any of them.)
+                    let half = 0.5 * c.size;
+                    let low = half * ((rot * Vec3::X).y.abs() + (rot * Vec3::Y).y.abs() + (rot * Vec3::Z).y.abs());
+                    if at.x.abs().max(at.z.abs()) < 0.5 * (c.platform + c.size) && at.y - low < 0.04 && at.y > -half {
+                        props.smash(e, vel * 0.2);
+                        gone = true;
+                    }
+                }
+                play.crated = Some((e, age + dt));
+                // Gone (off the bottom of the world, with the props that
+                // fall there): that's their end.
+                if gone {
+                    (play.crated, player.crated, player.cutscene) = (None, false, None);
+                    combat.kill();
+                }
+            }
             let rng = play.rng.get_or_insert_with(|| Rng::new(1));
             let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
             // More of them, over all of the ground.
@@ -1334,7 +1436,7 @@ fn run(
                 // (How far its lowest corner is under its middle.)
                 let low = half.x * (rot * Vec3::X).y.abs() + half.y * (rot * Vec3::Y).y.abs() + half.z * (rot * Vec3::Z).y.abs();
                 let speed = -vel.y;
-                let hit = speed > FALLING && !player.dead && (touches(at, rot, half, foot, head, RADIUS + 0.06) || touches(at + vel * dt, rot, half, foot, head, RADIUS + 0.06));
+                let hit = speed > FALLING && !player.dead && !player.crated && (touches(at, rot, half, foot, head, RADIUS + 0.06) || touches(at + vel * dt, rot, half, foot, head, RADIUS + 0.06));
                 if hit {
                     combat.hurt(BLOW * speed * size);
                     player.vel += Vec3::new(vel.x, 0.0, vel.z) * 0.3;
@@ -1357,6 +1459,49 @@ fn run(
             let (Some(c), Some(assets)) = (play.marbles, assets) else { return };
             let rng = play.rng.get_or_insert_with(|| Rng::new(1));
             let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+            // Out of the hall (through its walls, flying; off the open
+            // alley, flying: whoever walks off that falls): the sky goes
+            // red, and a great ball comes for them through everything,
+            // the faster the longer they've been out. Its touch kills.
+            // Back in, it goes.
+            let flat = &current.settings.procedural.flat;
+            let p = player.pos;
+            let outside = p.x.abs() > 0.5 * flat.width + SPARE || p.z.abs() > 0.5 * flat.length + SPARE || p.y < -0.5 || p.y > flat.height + SPARE;
+            let out = outside && (player.mode != MoveMode::Walk || flat.enclosed()) && !player.dead;
+            sky.alarm = (sky.alarm + if out { 2.0 } else { -1.0 } * dt).clamp(0.0, 1.0);
+            player.hunted = out;
+            if out {
+                play.out += dt;
+            }
+            if out && play.doom.is_none() {
+                // (From somewhere round them, a little over them.)
+                let turn = unit(rng) * std::f32::consts::TAU;
+                let from = p + Vec3::new(turn.cos(), 0.15 + 0.4 * unit(rng), turn.sin()).normalize() * DOOM.1;
+                let ball = meshes.add(Sphere::new(0.5 * DOOM.0).mesh().ico(4).unwrap());
+                let e = commands.spawn((crate::MazeEntity, Mesh3d(ball), MeshMaterial3d(assets.look(Stuff::Steel, false)), Transform::from_translation(from).with_scale(Vec3::splat(0.001)))).id();
+                play.doom = Some((e, from, Quat::IDENTITY, 0.0));
+                sfx.cue(Sound::GravityPunt, None, 1.0, 0.35);
+            }
+            if let Some((e, at, turned, size)) = play.doom {
+                let size = (size + if out { dt } else { -dt } / SWELL).clamp(0.0, 1.0);
+                let (to, far) = ((p - at).normalize_or_zero(), p.distance(at));
+                let step = if out { ((DOOM.2 + DOOM.3 * play.out) * dt).min(far) } else { 0.0 };
+                // (Rolling the way it goes.)
+                let turned = (Quat::from_axis_angle(Vec3::Y.cross(to).normalize_or(Vec3::X), step / (0.5 * DOOM.0)) * turned).normalize();
+                let at = at + to * step;
+                let (foot, head) = (p - player.up() * player.half(), p + player.up() * player.half());
+                if out && nearest(at, foot, head).0 < 0.5 * DOOM.0 * size + RADIUS {
+                    combat.kill();
+                    sfx.cue(Sound::HammerHit, None, 1.0, 0.6);
+                }
+                if size <= 0.0 {
+                    commands.entity(e).try_despawn();
+                    play.doom = None;
+                } else {
+                    commands.entity(e).try_insert(Transform { translation: at, rotation: turned, scale: Vec3::splat(size.max(0.001)) });
+                    play.doom = Some((e, at, turned, size));
+                }
+            }
             let radius = 0.5 * c.size;
             let mut shoot = |play_rolling: &mut Vec<Marble>, size: f32, from: Vec3, vel: Vec3, rng: &mut Rng| {
                 let turned = Quat::from_euler(EulerRot::YXZ, unit(rng) * std::f32::consts::TAU, unit(rng) * std::f32::consts::TAU, 0.0);

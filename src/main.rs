@@ -2185,10 +2185,11 @@ fn apply_fov(settings: Res<PlayerSettings>, player: Res<Player>, current: Option
     }
 }
 
-/// The sky's colour (and the fog's): dark in enclosed mazes, over open
-/// worlds as the time of day has it.
+/// The sky's colour (and the fog's): dark in enclosed mazes (what's seen
+/// from outside one, flown out of; red there too with the alarm up:
+/// [`sky::Sky::alarm`]), over open worlds as the time of day has it.
 fn sky_color(enclosed: bool, sky: &sky::Sky) -> Color {
-    if enclosed { Color::srgb(0.02, 0.02, 0.035) } else { sky.color }
+    if enclosed { Color::srgb(0.02, 0.02, 0.035).mix(&sky::alarm(), sky.alarm.clamp(0.0, 1.0)) } else { sky.color }
 }
 
 /// The camera's under water (so the view is tinted blue).

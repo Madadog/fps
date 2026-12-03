@@ -1399,8 +1399,10 @@ pub const JAB: (f32, f32, f32, f32) = (0.24, 0.55, 1.3, 7.0);
 
 /// A stalker's body plan: a walker's body upright on its legs; a
 /// spider's, low and level between them, its head in front and its arms
-/// either side of it; or halfway between the two, a spider's body with a
-/// walker's torso and head standing up out of its front.
+/// either side of it; or halfway between the two: one body for the
+/// spider's and the walker's torso, as thin as the walker's and leaning
+/// up and forward from between its legs, a walker's head on the front of
+/// it (where a spider's is).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Plan {
     #[default]
@@ -1426,7 +1428,7 @@ impl Plan {
         match self {
             Plan::Upright => (Vec3::new(0.0, 0.53, 0.0), 0.3),
             Plan::Arachnid => (Vec3::new(0.0, -0.11, -0.36), 0.2),
-            Plan::Halfway => (Vec3::new(0.0, 0.53, 0.0) + Plan::WAIST, 0.3),
+            Plan::Halfway => (Vec3::new(0.0, 0.53 - Plan::HEAD_UP, 0.0) + Plan::FACE, 0.3),
         }
     }
 
@@ -1435,13 +1437,21 @@ impl Plan {
         match self {
             Plan::Upright => player::EYE,
             Plan::Arachnid => 0.0,
-            Plan::Halfway => player::EYE + Plan::WAIST.y,
+            Plan::Halfway => player::EYE - Plan::HEAD_UP + Plan::FACE.y,
         }
     }
 
-    /// Where the torso of one built halfway stands on its body, from where
-    /// an upright one's is (in the frame it faces in): up on its front.
-    pub const WAIST: Vec3 = Vec3::new(0.0, 0.08, -0.24);
+    /// One built halfway: where its one thin body ends, from where it
+    /// begins between its legs (where an upright one's torso does; in the
+    /// frame it faces in), up and forward; where its shoulders are across
+    /// it, a little short of that; and where the middle of its head is, on
+    /// the front of it.
+    pub const NECK: Vec3 = Vec3::new(0.0, 0.3, -0.5);
+    pub const SHOULDERS: Vec3 = Vec3::new(0.0, 0.225, -0.359);
+    pub const FACE: Vec3 = Vec3::new(0.0, 0.394, -0.676);
+    /// How far over where its torso begins the middle of an upright one's
+    /// head is.
+    const HEAD_UP: f32 = 0.71;
 
     /// Its body low and level between its legs (a spider's, whatever
     /// stands on it).
@@ -2583,8 +2593,8 @@ impl Brain {
         let up = self.stood();
         match (self.species, self.build.plan) {
             (Species::Stalker, Plan::Arachnid) => (self.middle() - up * 0.1, self.middle() + up * 0.1, 0.45),
-            // (From its body up its torso to its neck.)
-            (Species::Stalker, Plan::Halfway) => (self.middle(), self.middle() + self.turned() * (Vec3::new(0.0, 0.3, 0.0) + Plan::WAIST), 0.36),
+            // (From between its legs along its body to its neck.)
+            (Species::Stalker, Plan::Halfway) => (self.middle(), self.middle() + self.turned() * (Plan::NECK - Vec3::Y * 0.18), 0.3),
             _ => self.species.shape_along(self.body.pos, up, self.body.mode == MoveMode::Fly),
         }
     }

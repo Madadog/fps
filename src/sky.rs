@@ -270,6 +270,10 @@ impl SkyPreset {
 
 /// The sky turned red ([`Sky::alarm`]).
 const ALARM: [f32; 3] = [0.62, 0.03, 0.02];
+
+pub fn alarm() -> Color {
+    Color::srgb(ALARM[0], ALARM[1], ALARM[2])
+}
 /// The colour the sun's light and the light all round turn with it, and
 /// how much of each is lost.
 const ALARM_LIGHT: [f32; 3] = [0.55, 0.12, 0.1];
@@ -744,7 +748,7 @@ fn show(
         }
         (ambient.brightness, ambient.color) = (ambient.brightness * (1.0 - ALARM_DIM * alarm), ambient.color.mix(&dull, alarm));
     }
-    sky.color = sky_color(up, s).mix(&Color::srgb(ALARM[0], ALARM[1], ALARM[2]), alarm);
+    sky.color = sky_color(up, s).mix(&self::alarm(), alarm);
     // The sun (and its glow) and the moon, far off where they are, facing
     // the camera; the stars coming out as it gets dark, the sky turning.
     let Ok(eye) = camera.single() else { return };
