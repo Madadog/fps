@@ -899,6 +899,9 @@ pub struct GameState {
     pub won: Option<f32>,
     pub used_noclip: bool,
     pub used_hints: bool,
+    /// The spawn menu's been open, or right click used for what's picked
+    /// in it, since the world was made.
+    pub used_spawn: bool,
     /// Why the last "Generate" was refused, shown in the menu.
     pub error: Option<String>,
 }
@@ -921,6 +924,7 @@ impl Default for GameState {
             won: None,
             used_noclip: false,
             used_hints: false,
+            used_spawn: false,
             error: None,
         }
     }
@@ -1817,6 +1821,7 @@ pub(crate) fn regenerate(
     game.elapsed = 0.0;
     game.used_noclip = player.mode == MoveMode::Noclip;
     game.used_hints = game.show_path;
+    game.used_spawn = false;
 
     // Atmosphere: open sky (lit as the time of day says: [`sky`]) or dark
     // dungeon, lit by a lamp the player carries.
@@ -1919,6 +1924,7 @@ fn game_clock(
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
     (mut sfx, rules): (ResMut<sfx::Sfx>, Res<modes::Match>),
+    (mouse, settings, possession): (Res<ButtonInput<MouseButton>>, Res<PlayerSettings>, Res<possess::Possession>),
 ) {
     let Some(current) = current else { return };
     // (Not while the view's away from the player, shown something.)
@@ -1931,6 +1937,9 @@ fn game_clock(
     }
     if game.show_path {
         game.used_hints = true;
+    }
+    if game.spawn_menu || (mouse.pressed(MouseButton::Right) && spawn::right_click_free(&game, &settings, &possession)) {
+        game.used_spawn = true;
     }
     // (Between two teams there's no goal to reach: [`modes`] says who won;
     // nor in most minigames, [`minigames`].)

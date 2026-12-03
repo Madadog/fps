@@ -2214,8 +2214,8 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
             "Played with the button below, from this page: Generate on any other makes a world for the game mode last picked. A \
              minigame makes its own world, whatever the World page says (that's left as it is), puts no creatures, vehicles or \
              pickups in it but its own, and lends you what it's played with: your own weapons and settings are back with the \
-             next world. The leaderboards are saved, and there the next time you play; a game in which you flew through walls \
-             doesn't go on them.",
+             next world. The leaderboards are saved, and there the next time you play; a game in which you flew through walls, \
+             or opened the spawn menu or used what's picked in it, doesn't go on them.",
         )
         .small()
         .weak(),
@@ -2272,8 +2272,14 @@ fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameSta
         if let Some(preset) = preset {
             ui.label(format!("Survival: {}", preset.name()));
         }
-        if game.used_noclip {
-            ui.label(egui::RichText::new(if play.board.is_some() { "(with noclip: not on the leaderboard)" } else { "(with noclip)" }).weak());
+        let helped = match (game.used_noclip, game.used_spawn) {
+            (true, true) => Some("with noclip and the spawn menu"),
+            (true, false) => Some("with noclip"),
+            (false, true) => Some("with the spawn menu"),
+            _ => None,
+        };
+        if let Some(helped) = helped {
+            ui.label(egui::RichText::new(if play.board.is_some() { format!("({helped}: not on the leaderboard)") } else { format!("({helped})") }).weak());
         }
         match (outcome.place, record) {
             (Some(0), _) => drop(ui.label(egui::RichText::new("A new record!").color(egui::Color32::GOLD).strong())),

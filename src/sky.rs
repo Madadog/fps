@@ -205,6 +205,10 @@ impl SkyPreset {
 
 /// The sky turned red ([`Sky::alarm`]).
 const ALARM: [f32; 3] = [0.62, 0.03, 0.02];
+/// The colour the sun's light and the light all round turn with it, and
+/// how much of each is lost.
+const ALARM_LIGHT: [f32; 3] = [0.55, 0.12, 0.1];
+const ALARM_DIM: f32 = 0.55;
 
 /// The sky's colour now (the fog's too): see [`crate::update_fog`].
 #[derive(Resource)]
@@ -642,7 +646,16 @@ fn show(
     }
     ambient.brightness = if enclosed { enclosed_light(settings.pitch_dark).1 } else { about };
     ambient.color = if enclosed { Color::WHITE } else { about_color };
-    sky.color = sky_color(up, s).mix(&Color::srgb(ALARM[0], ALARM[1], ALARM[2]), sky.alarm.clamp(0.0, 1.0));
+    // (The sky turned red: the light with it, dark and dull.)
+    let alarm = sky.alarm.clamp(0.0, 1.0);
+    if alarm > 0.0 {
+        let dull = Color::srgb(ALARM_LIGHT[0], ALARM_LIGHT[1], ALARM_LIGHT[2]);
+        if let Ok((mut light, _)) = sun.single_mut() {
+            (light.illuminance, light.color) = (light.illuminance * (1.0 - ALARM_DIM * alarm), light.color.mix(&dull, alarm));
+        }
+        (ambient.brightness, ambient.color) = (ambient.brightness * (1.0 - ALARM_DIM * alarm), ambient.color.mix(&dull, alarm));
+    }
+    sky.color = sky_color(up, s).mix(&Color::srgb(ALARM[0], ALARM[1], ALARM[2]), alarm);
     // The sun (and its glow) and the moon, far off where they are, facing
     // the camera; the stars coming out as it gets dark, the sky turning.
     let Ok(eye) = camera.single() else { return };

@@ -845,7 +845,7 @@ fn run(
     // and stops there with its dialog up).
     if play.mode == Mode::Golf {
         if let (None, Some(time)) = (play.over, game.won) {
-            let place = play.board.filter(|_| !game.used_noclip).and_then(|b| records.enter(b, Entry { time, rockets: combat.rockets }));
+            let place = play.board.filter(|_| !game.used_noclip && !game.used_spawn).and_then(|b| records.enter(b, Entry { time, rockets: combat.rockets }));
             play.over = Some(Outcome { won: true, time, rockets: combat.rockets, place, fell: false });
         }
         return;
@@ -861,8 +861,8 @@ fn run(
         let fell = play.mode == Mode::Crates && player.pos.y < -4.0;
         if died || fell {
             // (With no limit, however long it was is what counts; not
-            // for whoever flew through walls.)
-            let place = play.board.filter(|_| !game.used_noclip).and_then(|b| records.enter(b, Entry { time: elapsed, rockets: 0 }));
+            // for whoever flew through walls, or had the spawn menu out.)
+            let place = play.board.filter(|_| !game.used_noclip && !game.used_spawn).and_then(|b| records.enter(b, Entry { time: elapsed, rockets: 0 }));
             over = Some(Outcome { won: false, time: elapsed, rockets: 0, place, fell: fell && !died });
         } else if play.limit.is_some_and(|limit| elapsed >= limit) {
             over = Some(Outcome { won: true, time: elapsed, rockets: 0, place: None, fell: false });
