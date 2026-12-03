@@ -702,6 +702,10 @@ pub struct SpawnSettings {
     /// Spawn this now (set by the menu's Spawn button, a double click or a
     /// number key; by right click), or use the tool.
     pub request: Option<Spawnable>,
+    /// Something's been asked of it (a spawn, a tool's click) since this
+    /// was last looked at (by the game's clock: what's played with its
+    /// help is marked so).
+    pub used: bool,
     /// Remove everything spawned (set by the menu).
     pub clear: bool,
     /// What's been done, latest last, and take back the latest now (Z);
@@ -758,6 +762,7 @@ impl Default for SpawnSettings {
             filter: String::new(),
             recent: Vec::new(),
             request: None,
+            used: false,
             clear: false,
             history: Vec::new(),
             undo: false,
@@ -792,7 +797,7 @@ impl SpawnSettings {
     /// Spawn what's picked, now (unless it's a tool: right click uses those).
     pub fn spawn_chosen(&mut self) {
         if !self.chosen.tool() {
-            self.request = Some(self.chosen);
+            (self.request, self.used) = (Some(self.chosen), true);
         }
     }
 
@@ -980,7 +985,7 @@ fn keys(
         if !(settings.drag && settings.chosen.drags()) {
             settings.pressed = None;
             if held && mouse.just_pressed(MouseButton::Right) {
-                settings.request = Some(settings.chosen);
+                (settings.request, settings.used) = (Some(settings.chosen), true);
             }
         } else if held && mouse.just_pressed(MouseButton::Right) {
             // Dragged to size: it's put up as the button's let go, from
@@ -991,7 +996,7 @@ fn keys(
             && mouse.just_released(MouseButton::Right)
             && game.aiming()
         {
-            (settings.dragged, settings.request) = (Some(from), Some(settings.chosen));
+            (settings.dragged, settings.request, settings.used) = (Some(from), Some(settings.chosen), true);
         }
         return;
     }
@@ -1003,7 +1008,7 @@ fn keys(
     }
     *wait -= time.delta_secs();
     if *wait <= 0.0 {
-        settings.request = Some(settings.chosen);
+        (settings.request, settings.used) = (Some(settings.chosen), true);
         *wait = (*wait + 1.0 / REPEAT).max(0.0);
     }
 }

@@ -2215,7 +2215,7 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
              minigame makes its own world, whatever the World page says (that's left as it is), puts no creatures, vehicles or \
              pickups in it but its own, and lends you what it's played with: your own weapons and settings are back with the \
              next world. The leaderboards are saved, and there the next time you play; a game in which you flew through walls, \
-             or opened the spawn menu or used what's picked in it, doesn't go on them.",
+             spawned anything or used a tool of the spawn menu's (driving a creature too), doesn't go on them.",
         )
         .small()
         .weak(),
@@ -2903,6 +2903,18 @@ fn sky_settings(ui: &mut egui::Ui, s: &mut SkySettings) {
         });
         row(ui, "Light all round", |ui| {
             ui.add(egui::Slider::new(&mut s.skylight, 0.0..=3.0).prefix("×").text("in the shade, and by night").fixed_decimals(2));
+        });
+        row(ui, "Light's colour", |ui| {
+            ui.horizontal(|ui| {
+                colour(ui, &mut s.sun_color, "the sun's");
+                colour(ui, &mut s.moon_color, "the moon's");
+            });
+        });
+        row(ui, "All round", |ui| {
+            ui.horizontal(|ui| {
+                colour(ui, &mut s.skylight_day, "by day");
+                colour(ui, &mut s.skylight_night, "by night");
+            });
         });
         row(ui, "Sun", |ui| {
             ui.add(egui::Slider::new(&mut s.sun_size, 0.3..=6.0).prefix("×").text("as big").logarithmic(true).fixed_decimals(2));

@@ -223,6 +223,11 @@ pub struct Edits {
 }
 
 impl Edits {
+    /// A brush is at work on the world.
+    pub fn brushing(&self) -> bool {
+        self.stroke.as_ref().is_some_and(|s| !s.idle())
+    }
+
     /// How many pieces are up, squares are drawn on their own, plots of
     /// the simulation's world are waiting to be made again, and strokes are
     /// kept.

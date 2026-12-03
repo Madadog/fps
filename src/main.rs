@@ -899,8 +899,8 @@ pub struct GameState {
     pub won: Option<f32>,
     pub used_noclip: bool,
     pub used_hints: bool,
-    /// The spawn menu's been open, or right click used for what's picked
-    /// in it, since the world was made.
+    /// Something's been spawned, or a tool of the spawn menu's used (a
+    /// creature driven, however that was begun), since the world was made.
     pub used_spawn: bool,
     /// Why the last "Generate" was refused, shown in the menu.
     pub error: Option<String>,
@@ -1924,8 +1924,14 @@ fn game_clock(
     player: Res<Player>,
     current: Option<Res<CurrentWorld>>,
     (mut sfx, rules): (ResMut<sfx::Sfx>, Res<modes::Match>),
-    (mouse, settings, possession): (Res<ButtonInput<MouseButton>>, Res<PlayerSettings>, Res<possess::Possession>),
+    (mut spawn, possession, tools, edits): (ResMut<spawn::SpawnSettings>, Res<possess::Possession>, Res<tools::Tools>, Option<Res<edit::Edits>>),
 ) {
+    // (What's been asked of the spawn menu since last time: looked at
+    // once, whether or not it counts.)
+    let asked = spawn.used;
+    if asked {
+        spawn.used = false;
+    }
     let Some(current) = current else { return };
     // (Not while the view's away from the player, shown something.)
     if !game.playing() || game.won.is_some() || player.cutscene.is_some() {
@@ -1938,7 +1944,8 @@ fn game_clock(
     if game.show_path {
         game.used_hints = true;
     }
-    if game.spawn_menu || (mouse.pressed(MouseButton::Right) && spawn::right_click_free(&game, &settings, &possession)) {
+    // (The tools that see to their own clicks, by what they're doing.)
+    if asked || possession.creature.is_some() || tools.busy() || edits.is_some_and(|e| e.brushing()) {
         game.used_spawn = true;
     }
     // (Between two teams there's no goal to reach: [`modes`] says who won;

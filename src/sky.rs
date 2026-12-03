@@ -69,6 +69,11 @@ const CLOSING_IN: f32 = 0.45;
 const DAY: [f32; 3] = [0.58, 0.72, 0.9];
 const NIGHT: [f32; 3] = [0.015, 0.02, 0.05];
 const DUSK: [f32; 3] = [0.93, 0.52, 0.32];
+/// The light's colours as they usually are: the sun's, the moon's, and
+/// the light all round by night (by day it's white).
+const SUN_COLOR: [f32; 3] = [1.0, 0.98, 0.95];
+const MOON_COLOR: [f32; 3] = [0.7, 0.78, 1.0];
+const SKYLIGHT_NIGHT: [f32; 3] = [0.62, 0.7, 1.0];
 
 /// What the sky's like (over open worlds).
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +88,13 @@ pub struct SkySettings {
     pub sunlight: f32,
     pub moonlight: f32,
     pub skylight: f32,
+    /// The colour of the sun's light (high up: low down it reddens) and
+    /// of the moon's; and of the light all round, by day and by night
+    /// (sRGB).
+    pub sun_color: [f32; 3],
+    pub moon_color: [f32; 3],
+    pub skylight_day: [f32; 3],
+    pub skylight_night: [f32; 3],
     /// How big the sun and the moon look (times as big as usual), and how
     /// many stars there are.
     pub sun_size: f32,
@@ -111,6 +123,10 @@ impl Default for SkySettings {
             sunlight: 1.0,
             moonlight: 1.0,
             skylight: 1.0,
+            sun_color: SUN_COLOR,
+            moon_color: MOON_COLOR,
+            skylight_day: [1.0, 1.0, 1.0],
+            skylight_night: SKYLIGHT_NIGHT,
             sun_size: 1.0,
             moon_size: 1.0,
             stars: 500,
@@ -328,14 +344,18 @@ fn light(way: Vec3, s: &SkySettings) -> (Vec3, f32, Color, f32, Color) {
     let closed = closed_in(s);
     let (from, lux, color) = if up >= 0.0 {
         let low = 1.0 - smoothstep(0.0, 0.35, up);
-        (way, SUN_LUX * smoothstep(-0.02, 0.3, up) * s.sunlight, Color::srgb(1.0, 0.98, 0.95).mix(&Color::srgb(1.0, 0.62, 0.38), low * (1.0 - 0.7 * closed)))
+        (way, SUN_LUX * smoothstep(-0.02, 0.3, up) * s.sunlight, rgb(s.sun_color).mix(&Color::srgb(1.0, 0.62, 0.38), low * (1.0 - 0.7 * closed)))
     } else {
-        (-way, MOON_LUX * smoothstep(0.0, 0.25, -up) * s.moonlight, Color::srgb(0.7, 0.78, 1.0))
+        (-way, MOON_LUX * smoothstep(0.0, 0.25, -up) * s.moonlight, rgb(s.moon_color))
     };
     // (Through thick cloud, a quarter of it comes straight; by day, more
     // of it comes from all round.)
     let about = (NIGHT_AMBIENT + (DAY_AMBIENT - NIGHT_AMBIENT) * day) * s.skylight * (1.0 + 0.6 * closed * day);
-    (from, (lux * (1.0 - 0.75 * closed)).max(1.0), color, about, Color::srgb(0.62, 0.7, 1.0).mix(&Color::WHITE, day))
+    (from, (lux * (1.0 - 0.75 * closed)).max(1.0), color, about, rgb(s.skylight_night).mix(&rgb(s.skylight_day), day))
+}
+
+fn rgb(c: [f32; 3]) -> Color {
+    Color::srgb(c[0], c[1], c[2])
 }
 
 fn setup(

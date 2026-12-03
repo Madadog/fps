@@ -152,6 +152,11 @@ pub struct ToolsShown {
 }
 
 impl Tools {
+    /// The hook's out, or the body's just blinked.
+    pub fn busy(&self) -> bool {
+        !matches!(self.line, Line::Stowed) || self.blinked.is_some()
+    }
+
     /// What the body should show of them.
     pub fn shown(&self) -> ToolsShown {
         // (Through a warp, the way the rope goes from the hand.)

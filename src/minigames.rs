@@ -1,7 +1,8 @@
 //! The minigames ([`Mode::minigame`]: picked on the menu's Game mode page
 //! beside the game modes): each makes its own world, whatever the World
 //! page says ([`tailored`], [`dress`]), with nothing scattered through it,
-//! gives the player what they play it with for as long as it's the world
+//! gives the player what they play it with for as long as it's the world,
+//! and its own time of day, going round from the one the game starts with
 //! ([`Loadout`]: put back as it was with the next one), and keeps its own
 //! rules ([`Play`]). The best results at each are kept on boards
 //! ([`Records`]), which are saved as they change and read back when the
@@ -603,22 +604,31 @@ struct Loadout {
     self_damage: f32,
     unlimited_ammo: bool,
     fall_damage: f32,
+    /// The time of day, whether it goes round by itself, and how long a
+    /// day takes.
+    time: (f32, bool, f32),
 }
 
 impl Loadout {
     fn of(s: &PlayerSettings) -> Loadout {
-        Loadout { carried: s.carried.clone(), weapon: s.weapon, blast_push: s.blast_push, self_damage: s.self_damage, unlimited_ammo: s.unlimited_ammo, fall_damage: s.fall_damage }
+        Loadout { carried: s.carried.clone(), weapon: s.weapon, blast_push: s.blast_push, self_damage: s.self_damage, unlimited_ammo: s.unlimited_ammo, fall_damage: s.fall_damage, time: (s.time_of_day, s.day_cycle, s.day_length) }
     }
 
     fn put_back(self, s: &mut PlayerSettings) {
         (s.carried, s.weapon, s.blast_push, s.self_damage, s.unlimited_ammo, s.fall_damage) = (self.carried, self.weapon, self.blast_push, self.self_damage, self.unlimited_ammo, self.fall_damage);
+        (s.time_of_day, s.day_cycle, s.day_length) = self.time;
     }
 }
 
 /// What the player plays `mode` with: nothing in hand; or a rocket
 /// launcher alone, never empty, its blasts as hard as they go and harmless
-/// to them (as landings are: they come down from a long way up).
+/// to them (as landings are: they come down from a long way up). And the
+/// time of day, its own.
 fn equip(mode: Mode, s: &mut PlayerSettings) {
+    // (Every one begins at the time of day the game starts with, and the
+    // time goes round from there, a day as long as it is then.)
+    let usual = PlayerSettings::default();
+    (s.time_of_day, s.day_cycle, s.day_length) = (usual.time_of_day, true, usual.day_length);
     match mode {
         Mode::Golf => {
             (s.carried, s.weapon) = (vec![Weapon::Rocket], Weapon::Rocket);
@@ -1011,6 +1021,23 @@ mod tests {
         assert_eq!(vel, Vec3::new(0.0, 0.0, 2.0));
         // It's too thin to walk about in: less than a step each way.
         assert!(most < 0.2);
+    }
+
+    #[test]
+    fn a_minigame_keeps_its_own_time_of_day_and_gives_the_players_back() {
+        let usual = PlayerSettings::default();
+        let own = PlayerSettings { time_of_day: 2.5, day_cycle: false, day_length: 90.0, ..default() };
+        for mode in Mode::MINIGAMES {
+            let mut s = own.clone();
+            let lent = Loadout::of(&s);
+            equip(mode, &mut s);
+            // It begins at the time the game starts with, going round.
+            assert!(s.time_of_day == usual.time_of_day && s.day_cycle && s.day_length == usual.day_length, "{mode:?}");
+            // (It's gone on a while, and been changed.)
+            (s.time_of_day, s.day_cycle) = (17.0, false);
+            lent.put_back(&mut s);
+            assert!(s.time_of_day == 2.5 && !s.day_cycle && s.day_length == 90.0 && s.carried == own.carried && s.weapon == own.weapon, "{mode:?}");
+        }
     }
 
     #[test]
