@@ -215,7 +215,11 @@ impl Mode {
 /// How the next world made is played.
 #[derive(Resource, Clone, Debug, PartialEq)]
 pub struct ModeSettings {
+    /// What the next world's played as; and the game mode last picked
+    /// (not a minigame: what a world made from anywhere but a minigame's
+    /// own page is played as, [`ModeSettings::real`]).
     pub mode: Mode,
+    pub game: Mode,
     /// How many units each team has in all (blue, red).
     pub units: [u32; 2],
     /// The share of them there from the start; the rest arrive one at a
@@ -254,6 +258,7 @@ impl Default for ModeSettings {
         }
         Self {
             mode: Mode::Goal,
+            game: Mode::Goal,
             units: [12, 12],
             initial: 0.5,
             over: 60.0,
@@ -267,6 +272,17 @@ impl Default for ModeSettings {
             vehicles_after: 120.0,
             weapons: [true; enemies::ARMS.len()],
             mini: crate::minigames::Settings::default(),
+        }
+    }
+}
+
+impl ModeSettings {
+    /// A world's asked for that's not a minigame's own (the menu's
+    /// Generate, a test world): it's played as the game mode last picked,
+    /// whatever minigame has been since.
+    pub fn real(&mut self) {
+        if self.mode.minigame() {
+            self.mode = self.game;
         }
     }
 }

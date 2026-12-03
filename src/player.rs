@@ -551,6 +551,9 @@ pub struct Player {
     /// Kept where it stands ([`crate::minigames`]): the keys don't walk
     /// it, nor jump it; whatever throws it still does.
     pub rooted: bool,
+    /// Out of a minigame's bounds ([`crate::minigames`]): blasts hurt it
+    /// even while it flies through walls.
+    pub hunted: bool,
     /// The view taken off the body to show something ([`crate::minigames`]):
     /// where the camera is and how it's turned meanwhile.
     pub cutscene: Option<(Vec3, Quat)>,

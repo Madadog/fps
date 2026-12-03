@@ -244,6 +244,7 @@ pub struct Props {
     /// Those to be broken outright ([`Props::smash`]), and which way their
     /// pieces go.
     smashed: Vec<(Entity, Vec3)>,
+    shattered: Vec<(Entity, Vec3)>,
     /// What went through a warp in this frame's steps, and how (see
     /// [`Physics::step_with`]): filled by [`simulate`], emptied as it
     /// begins. A prop, a vehicle or a warp's end by its entity, a ragdoll
@@ -361,6 +362,13 @@ impl Props {
     /// (m/s): only seen, all of them (nothing of it is left in the way).
     pub fn smash(&mut self, entity: Entity, blow: Vec3) {
         self.smashed.push((entity, blow));
+    }
+
+    /// The prop `entity` broken now as it breaks when it's hurt enough
+    /// (its pieces lying about a while, in the way), whether or not props
+    /// break.
+    pub fn shatter(&mut self, entity: Entity, blow: Vec3) {
+        self.shattered.push((entity, blow));
     }
 
     /// The prop that box `body` of [`CollisionWorld::boxes`] is.
@@ -1308,6 +1316,12 @@ fn break_props(
     let mut broken = std::mem::take(&mut state.smashed);
     broken.dedup_by_key(|b| b.0);
     let gone: Vec<Entity> = broken.iter().map(|b| b.0).collect();
+    // (Those broken as they'd break of themselves: not twice over.)
+    for b in std::mem::take(&mut state.shattered) {
+        if !broken.iter().any(|(e, _)| *e == b.0) {
+            broken.push(b);
+        }
+    }
     let Some(assets) = assets.filter(|_| settings.prop_damage || !broken.is_empty()) else { return };
     let rng = rng.get_or_insert_with(|| crate::maze::Rng::new(0xC2A7E));
     for (e, _, blow, damage) in hits.into_iter().filter(|_| settings.prop_damage) {

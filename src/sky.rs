@@ -203,15 +203,21 @@ impl SkyPreset {
     }
 }
 
+/// The sky turned red ([`Sky::alarm`]).
+const ALARM: [f32; 3] = [0.62, 0.03, 0.02];
+
 /// The sky's colour now (the fog's too): see [`crate::update_fog`].
 #[derive(Resource)]
 pub struct Sky {
     pub color: Color,
+    /// How far it's turned red (0 to 1: [`crate::minigames`], at someone
+    /// out of bounds).
+    pub alarm: f32,
 }
 
 impl Default for Sky {
     fn default() -> Self {
-        Sky { color: Color::srgb(DAY[0], DAY[1], DAY[2]) }
+        Sky { color: Color::srgb(DAY[0], DAY[1], DAY[2]), alarm: 0.0 }
     }
 }
 
@@ -636,7 +642,7 @@ fn show(
     }
     ambient.brightness = if enclosed { enclosed_light(settings.pitch_dark).1 } else { about };
     ambient.color = if enclosed { Color::WHITE } else { about_color };
-    sky.color = sky_color(up, s);
+    sky.color = sky_color(up, s).mix(&Color::srgb(ALARM[0], ALARM[1], ALARM[2]), sky.alarm.clamp(0.0, 1.0));
     // The sun (and its glow) and the moon, far off where they are, facing
     // the camera; the stars coming out as it gets dark, the sky turning.
     let Ok(eye) = camera.single() else { return };

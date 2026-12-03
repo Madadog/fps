@@ -16,7 +16,7 @@ use crate::enemies::{self, EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::hands::Hands;
-use crate::minigames::{Play, Records};
+use crate::minigames::{self, Board, Chopsticks, Play, Records};
 use crate::modes::{self, Match, Mode, ModeSettings};
 use crate::possess::Possession;
 use crate::preview::MapPreview;
@@ -102,9 +102,22 @@ pub fn ui(
         }
     }
     if game.win_dialog {
+        // (Again: the minigame it was, whatever the menu's been turned to
+        // since; a new world after anything else: no minigame.)
+        let asked = game.regenerate;
         match play.over {
-            Some(outcome) => minigame_dialog(ctx, &mut settings, &mut game, &play, outcome, &records),
-            None => win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat, &rules),
+            Some(outcome) => {
+                minigame_dialog(ctx, &mut settings, &mut game, &play, outcome, &records);
+                if game.regenerate && !asked && mode_settings.mode != play.mode {
+                    mode_settings.mode = play.mode;
+                }
+            }
+            None => {
+                win_dialog(ctx, &mut settings, &mut game, current.as_deref(), &combat, &rules);
+                if game.regenerate && !asked {
+                    mode_settings.real();
+                }
+            }
         }
     }
     if game.spawn_menu && game.playing() {
@@ -1360,7 +1373,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                             MenuTab::Weapons => weapons_page(ui, p),
                             MenuTab::Creatures => creatures_page(ui, e),
                             MenuTab::Vehicles => vehicles_page(ui, p),
-                            MenuTab::Physics => physics_page(ui, physics, readout, s, game),
+                            MenuTab::Physics => physics_page(ui, physics, readout, s, game, mode),
                             MenuTab::Camera => camera_page(ui, p, third_person),
                             MenuTab::Sky => sky_page(ui, p, current),
                             MenuTab::Effects => effects_page(ui, p, &mut game.models, views),
@@ -1370,7 +1383,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                 });
             });
             ui.separator();
-            menu_buttons(ui, game, current, (p, e, physics))
+            menu_buttons(ui, game, current, (p, e, physics), mode)
         })
         .and_then(|r| r.inner)
         .unwrap_or(false)
@@ -1457,20 +1470,28 @@ fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&Curr
 
 /// Generate, resume or quit (true), on any page; on the settings' pages,
 /// put them all back as they were at the start (but for the weapons
-/// carried).
+/// carried). (A minigame's played from the Game mode page with it picked
+/// there, where the button says so: from any other page a world's made
+/// for the game mode last picked.)
 fn menu_buttons(
     ui: &mut egui::Ui,
     game: &mut GameState,
     current: Option<&CurrentWorld>,
     (p, e, physics): (&mut PlayerSettings, &mut EnemySettings, &mut PhysicsSettings),
+    mode: &mut ModeSettings,
 ) -> bool {
     let mut quit = false;
     ui.horizontal(|ui| {
-        let generate = ui.add(egui::Button::new(egui::RichText::new("Generate").strong()).min_size([110.0, 28.0].into()));
+        let minigame = game.menu_tab == MenuTab::Mode && mode.mode.minigame();
+        let label = if minigame { format!("Play {}", mode.mode.name()) } else { "Generate".to_string() };
+        let generate = ui.add(egui::Button::new(egui::RichText::new(label).strong()).min_size([110.0, 28.0].into()));
         // Enter generates from the world page (on the others it only
         // finishes typing a number).
         let enter = game.menu_tab == MenuTab::World && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if generate.clicked() || enter {
+            if !minigame {
+                mode.real();
+            }
             game.regenerate = true;
             game.menu_open = false;
         }
@@ -1979,7 +2000,7 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records) {
     egui::Grid::new("mode_kinds").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         for (label, modes, tip) in [
             ("Game modes", &Mode::GAMES[..], "Played in whatever world the World page makes"),
-            ("Minigames", &Mode::MINIGAMES[..], "Each in a world of its own, with what it gives you to play it with"),
+            ("Minigames", &Mode::MINIGAMES[..], "Each in a world of its own, with what it gives you to play it with: played from here, with the button below"),
         ] {
             ui.label(egui::RichText::new(label).strong()).on_hover_text(tip);
             ui.horizontal(|ui| {
@@ -1996,6 +2017,10 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records) {
     if m.mode.minigame() {
         minigame_settings(ui, m, records);
         return;
+    }
+    // (The game mode last picked: what Generate makes a world for.)
+    if m.game != m.mode {
+        m.game = m.mode;
     }
     let (teams, flags) = (m.mode.teams(), m.mode == Mode::Flags);
     ui.add_enabled_ui(teams, |ui| {
@@ -2080,47 +2105,79 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records) {
     );
 }
 
+/// A board's results, the best first (as many as there's room for).
+fn leaderboard(ui: &mut egui::Ui, records: &Records, board: Board, title: &str) {
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(format!("Leaderboard: {title}")).strong());
+    let results = records.board(board);
+    if results.is_empty() {
+        ui.label(egui::RichText::new("No results yet.").small());
+    }
+    for (k, e) in results.iter().enumerate() {
+        let result = match board {
+            Board::Golf => format!("{} rocket{} in {}", e.rockets, if e.rockets == 1 { "" } else { "s" }, fmt_time(e.time)),
+            _ => fmt_time(e.time),
+        };
+        ui.label(egui::RichText::new(format!("{:>2}.  {result}", k + 1)).monospace().small());
+    }
+}
+
 /// A minigame's own settings, and the best anyone's done at it.
 fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records) {
     // (A time limit, or none: it goes on until you're killed.)
     let limit = |ui: &mut egui::Ui, timed: &mut bool, time: &mut f32| {
         ui.horizontal(|ui| {
-            ui.checkbox(timed, "").on_hover_text("Unticked, it's survival: it goes on until you're killed, and how long you lasted is kept");
+            ui.checkbox(timed, "").on_hover_text("Unticked, it's survival: it goes on until you're killed, and how long you lasted goes on the leaderboard");
             let slider = egui::Slider::new(time, 10.0..=600.0).step_by(5.0).custom_formatter(|v, _| format!("{v:.0} s"));
             ui.add_enabled(*timed, slider.text(if *timed { "last this long to win" } else { "survival: until you're killed" }));
         });
     };
-    let best = |ui: &mut egui::Ui, best: Option<String>| {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(best.map_or("No record yet.".to_string(), |b| format!("Best so far: {b}."))).small());
-    };
     let metres = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{v:.1} m");
     match m.mode {
         Mode::Chopsticks => {
+            type C = Chopsticks;
             let c = &mut m.mini.chopsticks;
             egui::Grid::new("chopsticks_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                row(ui, "Survival", |ui| {
+                    ui.horizontal(|ui| {
+                        for preset in minigames::Preset::ALL {
+                            let best = records.best(Board::chopsticks(&preset.settings()).unwrap_or(Board::Chopsticks));
+                            let tip = format!("{}; no time limit. {}", preset.about(), best.map_or("No results yet.".to_string(), |e| format!("Best: {}.", fmt_time(e.time))));
+                            if ui.selectable_label(minigames::Preset::of(c) == Some(preset), preset.name()).on_hover_text(tip).clicked() {
+                                *c = Chopsticks { time: c.time, ..preset.settings() };
+                            }
+                        }
+                    });
+                });
                 row(ui, "Box width", |ui| {
-                    ui.add(egui::Slider::new(&mut c.width, 1.5..=12.0).custom_formatter(metres).text("to step left and right in"));
+                    ui.add(egui::Slider::new(&mut c.width, C::WIDTH.0..=C::WIDTH.1).custom_formatter(metres).text("to step left and right in"));
                 });
                 row(ui, "Box height", |ui| {
-                    ui.add(egui::Slider::new(&mut c.height, 2.0..=6.0).custom_formatter(metres).text("to jump in"));
+                    ui.add(egui::Slider::new(&mut c.height, C::HEIGHT.0..=C::HEIGHT.1).custom_formatter(metres).text("to jump in"));
                 });
                 row(ui, "Time limit", |ui| limit(ui, &mut c.timed, &mut c.time));
                 row(ui, "Walkers", |ui| {
-                    ui.add(egui::Slider::new(&mut c.walkers, 1..=40).text("throwing javelins"));
+                    ui.add(egui::Slider::new(&mut c.walkers, C::WALKERS.0..=C::WALKERS.1).text("throwing javelins"));
                 });
                 row(ui, "Distance", |ui| {
-                    ui.add(egui::Slider::new(&mut c.distance, 6.0..=40.0).custom_formatter(|v, _| format!("{v:.0} m")).text("from the box to the walkers"));
+                    ui.add(egui::Slider::new(&mut c.distance, C::DISTANCE.0..=C::DISTANCE.1).custom_formatter(|v, _| format!("{v:.0} m")).text("from the box to the walkers"));
                 });
             });
-            best(ui, records.chopsticks.map(|t| format!("{} with no time limit", fmt_time(t))));
+            match (Board::chopsticks(c), minigames::Preset::of(c)) {
+                (Some(board), Some(preset)) => leaderboard(ui, records, board, preset.name()),
+                (Some(board), None) => leaderboard(ui, records, board, "any other settings with no time limit"),
+                _ => {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Played to a time limit, there's no leaderboard: pick one of the survival games, or untick the limit.").small());
+                }
+            }
         }
         Mode::Golf => {
             ui.horizontal(|ui| {
                 switch(ui, &mut m.mini.intro);
                 ui.label("Open with a look at the goal (a click or Space skips it)");
             });
-            best(ui, records.golf.map(|(rockets, t)| format!("{rockets} rocket{} in {}", if rockets == 1 { "" } else { "s" }, fmt_time(t))));
+            leaderboard(ui, records, Board::Golf, "fewest rockets, then least time");
         }
         _ => {
             let c = &mut m.mini.crates;
@@ -2136,16 +2193,29 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
                     ui.add(egui::Slider::new(&mut c.density, 0.1..=8.0).custom_formatter(|v, _| format!("{v:.1}")).text("crates a second over every 10 × 10 m"))
                         .on_hover_text(format!("{:.1} a second on this platform", c.density * c.platform * c.platform / 100.0));
                 });
+                row(ui, "Fragments", |ui| {
+                    ui.horizontal(|ui| {
+                        switch(ui, &mut c.fragments).on_hover_text("Off, a crate's gone as it touches the ground, its pieces only seen");
+                        ui.label("crates break as crates do: the pieces lie about a while");
+                    });
+                });
             });
-            best(ui, records.crates.map(|t| format!("{} with no time limit", fmt_time(t))));
+            if c.timed {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Played to a time limit, there's no leaderboard: untick the limit.").small());
+            } else {
+                leaderboard(ui, records, Board::Crates, "with no time limit");
+            }
         }
     }
     ui.add_space(4.0);
     ui.label(
         egui::RichText::new(
-            "Applies to the next world generated. A minigame makes its own world, whatever the World page says (that's left as \
-             it is, for when you go back to a game mode), puts no creatures, vehicles or pickups in it but its own, and lends \
-             you what it's played with: your own weapons and settings are back with the next world. Records last until you quit.",
+            "Played with the button below, from this page: Generate on any other makes a world for the game mode last picked. A \
+             minigame makes its own world, whatever the World page says (that's left as it is), puts no creatures, vehicles or \
+             pickups in it but its own, and lends you what it's played with: your own weapons and settings are back with the \
+             next world. The leaderboards are saved, and there the next time you play; a game in which you flew through walls \
+             doesn't go on them.",
         )
         .small()
         .weak(),
@@ -2188,24 +2258,28 @@ fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameSta
         (_, false) if outcome.fell => ("Overboard", format!("You lasted {time}, then fell off")),
         (_, false) => ("Flattened", format!("You lasted {time}")),
     };
-    let record = match play.mode {
-        Mode::Golf => records.golf.map(|(n, t)| format!("{} in {}", rockets(n), fmt_time(t))),
-        _ if play.limit.is_some() => None,
-        Mode::Chopsticks => records.chopsticks.map(fmt_time),
-        _ => records.crates.map(fmt_time),
-    };
+    // (The best on its board, if it has one.)
+    let record = play.board.and_then(|b| records.best(b)).map(|e| match play.mode {
+        Mode::Golf => format!("{} in {}", rockets(e.rockets), fmt_time(e.time)),
+        _ => fmt_time(e.time),
+    });
+    let preset = play.board.and_then(|b| minigames::Preset::ALL.into_iter().find(|p| Board::chopsticks(&p.settings()) == Some(b)));
     egui::Window::new(title).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).resizable(false).show(ctx, |ui| {
         ui.heading(heading);
         if let (Some(limit), false) = (play.limit, outcome.won) {
             ui.label(format!("of the {} to last", fmt_time(limit)));
         }
-        if game.used_noclip {
-            ui.label(egui::RichText::new("(with noclip)").weak());
+        if let Some(preset) = preset {
+            ui.label(format!("Survival: {}", preset.name()));
         }
-        match record {
-            Some(_) if outcome.best => drop(ui.label(egui::RichText::new("A new record!").color(egui::Color32::GOLD).strong())),
-            Some(record) => drop(ui.label(format!("The record: {record}"))),
-            None => {}
+        if game.used_noclip {
+            ui.label(egui::RichText::new(if play.board.is_some() { "(with noclip: not on the leaderboard)" } else { "(with noclip)" }).weak());
+        }
+        match (outcome.place, record) {
+            (Some(0), _) => drop(ui.label(egui::RichText::new("A new record!").color(egui::Color32::GOLD).strong())),
+            (Some(place), Some(record)) => drop(ui.label(format!("No. {} on the leaderboard. The record: {record}", place + 1))),
+            (_, Some(record)) => drop(ui.label(format!("The record: {record}"))),
+            _ => {}
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -2382,7 +2456,7 @@ fn vehicles_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
 /// it), and how Rapier does it: sleeping, the solver, sweeping, slowing.
 /// Each setting says what it trades. Below them, the worlds made for
 /// testing them, at a click.
-fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReadout, maze: &mut MazeSettings, game: &mut GameState) {
+fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReadout, maze: &mut MazeSettings, game: &mut GameState, mode: &mut ModeSettings) {
     let t = r.average;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -2520,6 +2594,7 @@ fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReado
             if ui.button(kind.name()).on_hover_text("Made now, with the World page's settings for it").clicked() {
                 maze.category = Category::Procedural;
                 maze.procedural.kind = kind;
+                mode.real();
                 game.regenerate = true;
                 game.menu_open = false;
             }
@@ -4056,7 +4131,7 @@ mod tests {
                         let (physics, readout) = (&mut physics, &mut readout);
                         let mut views = crate::warp_view::ViewSettings::default();
                         let mut mode = ModeSettings { mode: if tab == MenuTab::Mode { Mode::ALL[k] } else { Mode::Goal }, ..default() };
-                        let records = Records { chopsticks: Some(3599.9), crates: Some(3599.9), golf: Some((1234, 3599.9)) };
+                        let records = Records::full();
                         let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, mode: &mut mode, records: &records, third_person: &mut third, physics, readout, views: &mut views };
                         menu(ctx, s, &mut game, Some(&current), &mut preview);
                     });

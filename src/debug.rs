@@ -49,7 +49,9 @@
 //!   boxwidth, boxheight (m), throwers (how many walkers), distance (m),
 //!   platform (m), cratesize (m), density (crates a second over 10 x 10 m),
 //!   limit (s; 0: none, survival), intro (0: rocket golf without its
-//!   opening); between two teams: units (how many each has, or B,R for blue
+//!   opening), fragments (1: the crates break as crates do), survival
+//!   (standard|hard|grudge|impossible: Chopsticks set up as that one);
+//!   between two teams: units (how many each has, or B,R for blue
 //!   and red), initial (the share there from the start), over (s: the rest
 //!   arrive over so long), mix (kind:weight,... what they are, e.g.
 //!   walker:3,brute:1; the rest none), unitsarmed (their share with
@@ -1131,6 +1133,16 @@ fn apply_preset(
         }
         if let Some(n) = shot.num("intro") {
             mini.intro = n != 0.0;
+        }
+        if let Some(n) = shot.num("fragments") {
+            mini.crates.fragments = n != 0.0;
+        }
+        // (One of Chopsticks' survival games, by its name's start.)
+        if let Some(v) = shot.get("survival") {
+            match crate::minigames::Preset::ALL.into_iter().find(|p| p.name().to_lowercase().replace("the ", "").starts_with(&v.to_lowercase())) {
+                Some(p) => mini.chopsticks = p.settings(),
+                None => warn!("survival: no such game as {v}"),
+            }
         }
     }
     let m = &mut *mode;

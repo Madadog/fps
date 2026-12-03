@@ -1836,6 +1836,7 @@ fn global_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut game: ResMut<GameState>,
     mut settings: ResMut<MazeSettings>,
+    (mut mode, rules): (ResMut<modes::ModeSettings>, Res<modes::Match>),
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         if game.win_dialog {
@@ -1850,6 +1851,11 @@ fn global_keys(
         return;
     }
     if keys.just_pressed(KeyCode::F5) {
+        // (Another of what's being played: a minigame only if this is
+        // one, whatever the menu's been turned to.)
+        if !rules.mode.minigame() {
+            mode.real();
+        }
         settings.seed = random_seed();
         game.regenerate = true;
     }
@@ -2172,10 +2178,39 @@ mod tests {
     }
 
     #[test]
+    fn f5_makes_another_of_whats_being_played_a_minigame_only_if_this_is_one() {
+        use modes::{Mode, ModeSettings};
+        let mut w = World::new();
+        w.insert_resource(MazeSettings::default());
+        w.init_resource::<ButtonInput<KeyCode>>();
+        // (What the next world's played as after F5, with the menu turned
+        // to `picked`, the last game mode Skirmish, in a world of `now`.)
+        let mut pressed = |picked: Mode, now: Mode| {
+            w.insert_resource(GameState { menu_open: false, regenerate: false, ..default() });
+            w.insert_resource(ModeSettings { mode: picked, game: Mode::Skirmish, ..default() });
+            let mut rules = modes::Match::default();
+            rules.mode = now;
+            w.insert_resource(rules);
+            w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F5);
+            w.run_system_once(global_keys).unwrap();
+            w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+            assert!(w.resource::<GameState>().regenerate);
+            w.resource::<ModeSettings>().mode
+        };
+        // A minigame picked in the menu and not yet played: not this way.
+        assert_eq!(pressed(Mode::Chopsticks, Mode::Goal), Mode::Skirmish);
+        assert_eq!(pressed(Mode::Flags, Mode::Goal), Mode::Flags);
+        // In one: another round of it.
+        assert_eq!(pressed(Mode::Chopsticks, Mode::Chopsticks), Mode::Chopsticks);
+    }
+
+    #[test]
     fn q_opens_the_spawn_menu_brings_the_mouse_back_to_it_and_shuts_it() {
         let mut w = World::new();
         w.insert_resource(GameState { menu_open: false, ..default() });
         w.insert_resource(MazeSettings::default());
+        w.init_resource::<modes::ModeSettings>();
+        w.init_resource::<modes::Match>();
         w.init_resource::<ButtonInput<KeyCode>>();
         // (The spawn menu open, and whether it's aside, after `key`.)
         let press = |w: &mut World, key: KeyCode| {

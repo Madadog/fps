@@ -3,8 +3,9 @@
 //! page says ([`tailored`], [`dress`]), with nothing scattered through it,
 //! gives the player what they play it with for as long as it's the world
 //! ([`Loadout`]: put back as it was with the next one), and keeps its own
-//! rules ([`Play`]). What each one's best result has been is kept while
-//! the game runs ([`Records`]).
+//! rules ([`Play`]). The best results at each are kept on boards
+//! ([`Records`]), which are saved as they change and read back when the
+//! game's next run.
 //!
 //! Chopsticks: the player, with nothing in hand, is in a box open at the
 //! front, too thin to do more in than step left and right and jump (the
@@ -12,7 +13,11 @@
 //! stand a way off in front of it, posted there ([`Brain::posted`]), and
 //! throw javelins. It's won by living to the time limit; with no limit
 //! it goes on until the player's killed, and how long they lasted is
-//! kept. The land round the box is a desert, as low as terrain goes.
+//! kept (on a board of its own for each of the [`Preset`]s). The land round
+//! the box is a desert, as low as terrain goes. A low fence along the open
+//! front is there to be seen, no more. Whoever gets out of the box anyway
+//! (flying through its walls) has the sky turn red on them, and javelins
+//! and rockets come at them from all round, more and more of them.
 //!
 //! Rocket golf: planetoids as far apart as they go, with no beams between
 //! them; the goal is on one of them, anywhere, and the player has a rocket
@@ -32,15 +37,21 @@
 use bevy::prelude::*;
 
 use crate::collision::CollisionWorld;
-use crate::combat::{Combat, Weapon};
+use std::path::PathBuf;
+
+use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, CreatureSet, EnemySettings, Side, Species, Who};
+use crate::explosives::{self, ShellAssets, ShellKind};
+use crate::javelin::{self, Throw};
 use crate::maze::Rng;
+use crate::models::JavelinLook;
 use crate::modes::{Match, Mode, ModeSettings};
-use crate::player::{HALF, Player, PlayerSet, RADIUS};
+use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::additions::{Addition, Plan};
 use crate::procedural::{self, Biome, FlatSettings, Kind, Mat, PlanetoidSettings, Shell, TerrainSettings, TerrainStyle};
 use crate::props::{PhysicsSet, Prop, PropAssets, Props};
 use crate::sfx::{Sfx, Sound};
+use crate::sky::Sky;
 use crate::{Category, CurrentWorld, GameState, Level, MazeSettings, PlayerSettings};
 
 /// Chopsticks: how deep the box is inside (m), how thick its walls, and
@@ -57,6 +68,20 @@ const ROUND: f32 = 0.9;
 /// throws).
 const READY: f32 = 2.0;
 const EVERY: f32 = 2.2;
+/// How high the fence along the box's open front is (m), and how far out
+/// of the box (m) is out of it.
+const FENCE: f32 = 0.9;
+const SPARE: f32 = 0.3;
+/// What comes at whoever's out of the box: from this far off (m); javelins
+/// at this speed (m/s), this many a second at first, as many more for each
+/// second they've been out, and no more than so many; rockets likewise;
+/// how far wide of them a javelin may be aimed (m); and how much each
+/// hurts.
+const FROM: f32 = 28.0;
+const JAVELINS: (f32, f32, f32, f32) = (45.0, 3.0, 2.5, 40.0);
+const ROCKETS: (f32, f32, f32) = (0.5, 0.5, 6.0);
+const WIDE: f32 = 1.0;
+const HARM: (f32, f32) = (30.0, 40.0);
 /// Rocket golf: how far apart the planetoids are (m: as far as the World
 /// page's slider goes), how hard a blast throws (m/s: likewise), and how
 /// long the opening looks at the goal, then takes to fly to the player's
@@ -71,6 +96,9 @@ const FLIGHT: f32 = 1.8;
 const ABOVE: f32 = 55.0;
 const FALLING: f32 = 3.0;
 pub const BLOW: f32 = 4.0;
+/// How far past the ground's edge their middles may come down (m: no
+/// corner of it is safe).
+pub const PAST: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Chopsticks {
@@ -95,6 +123,9 @@ pub struct Crates {
     pub size: f32,
     /// How many fall each second over every 10 m × 10 m of ground.
     pub density: f32,
+    /// They break as crates do: in pieces that lie about a while, in the
+    /// way (not: gone at once, their pieces only seen).
+    pub fragments: bool,
 }
 
 /// The minigames' settings (part of [`ModeSettings`]).
@@ -110,23 +141,79 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             chopsticks: Chopsticks { width: 5.0, height: 3.0, timed: true, time: 60.0, walkers: 4, distance: 18.0 },
-            crates: Crates { timed: true, time: 60.0, platform: 10.0, size: 1.0, density: 2.0 },
+            crates: Crates { timed: true, time: 60.0, platform: 10.0, size: 1.0, density: 2.0, fragments: false },
             intro: true,
         }
     }
 }
 
 impl Chopsticks {
+    /// The least and the most of each (as the menu's sliders have them).
+    pub const WIDTH: (f32, f32) = (1.5, 12.0);
+    pub const HEIGHT: (f32, f32) = (2.0, 6.0);
+    pub const WALKERS: (u32, u32) = (1, 40);
+    pub const DISTANCE: (f32, f32) = (6.0, 40.0);
+
     /// As the menu's sliders would have it.
     fn kept(self) -> Chopsticks {
         Chopsticks {
-            width: self.width.clamp(1.5, 12.0),
-            height: self.height.clamp(2.0, 6.0),
+            width: self.width.clamp(Self::WIDTH.0, Self::WIDTH.1),
+            height: self.height.clamp(Self::HEIGHT.0, Self::HEIGHT.1),
             time: self.time.clamp(5.0, 3600.0),
-            walkers: self.walkers.clamp(1, 40),
-            distance: self.distance.clamp(6.0, 40.0),
+            walkers: self.walkers.clamp(Self::WALKERS.0, Self::WALKERS.1),
+            distance: self.distance.clamp(Self::DISTANCE.0, Self::DISTANCE.1),
             ..self
         }
+    }
+}
+
+/// Chopsticks with no time limit, set up one of a few ways: each has a
+/// board of its own ([`Board`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    Standard,
+    Hard,
+    Grudge,
+    Impossible,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 4] = [Preset::Standard, Preset::Hard, Preset::Grudge, Preset::Impossible];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Standard => "Standard",
+            Preset::Hard => "Hard",
+            Preset::Grudge => "The Grudge",
+            Preset::Impossible => "Impossible",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Preset::Standard => "The settings it starts with: four walkers, 18 m off, a box 5 m wide and 3 m high",
+            Preset::Hard => "Eight walkers; a box as wide as they go and as low",
+            Preset::Grudge => "One walker, as near as they stand, and a box as small as they go",
+            Preset::Impossible => "As many walkers as there can be, as near as they stand; a box as big as they go",
+        }
+    }
+
+    /// Chopsticks as it has it (with no time limit).
+    pub fn settings(self) -> Chopsticks {
+        type C = Chopsticks;
+        let usual = Chopsticks { timed: false, ..Settings::default().chopsticks };
+        match self {
+            Preset::Standard => usual,
+            Preset::Hard => Chopsticks { walkers: 8, height: C::HEIGHT.0, width: C::WIDTH.1, ..usual },
+            Preset::Grudge => Chopsticks { walkers: 1, distance: C::DISTANCE.0, width: C::WIDTH.0, height: C::HEIGHT.0, ..usual },
+            Preset::Impossible => Chopsticks { walkers: C::WALKERS.1, distance: C::DISTANCE.0, width: C::WIDTH.1, height: C::HEIGHT.1, ..usual },
+        }
+    }
+
+    /// Which of them `c` is (none: it has a time limit, or isn't any of
+    /// them).
+    pub fn of(c: &Chopsticks) -> Option<Preset> {
+        Preset::ALL.into_iter().find(|p| !c.timed && Chopsticks { time: c.time, ..p.settings() } == *c)
     }
 }
 
@@ -216,6 +303,19 @@ impl Cage {
         ]
     }
 
+    /// The low fence along its open front (on the edge of its floor).
+    fn fence(&self) -> Plan {
+        let yaw = (-self.across.z).atan2(self.across.x);
+        let base = self.floor + self.front * (0.5 * DEPTH - 0.06);
+        Plan { kind: Addition::Fence, mat: Mat::Planks, size: Vec3::new(self.width, FENCE, 0.0), thick: 0.0, base, yaw, tilt: Quat::IDENTITY }
+    }
+
+    /// Whether `pos` (a body's middle) is in it, or as good as.
+    pub fn holds(&self, pos: Vec3) -> bool {
+        let by = pos - self.floor;
+        by.dot(self.across).abs() < 0.5 * self.width + SPARE && by.dot(self.front).abs() < 0.5 * DEPTH + SPARE && by.y > -SPARE && by.y < self.height + SPARE
+    }
+
     /// `pos` (a body's middle, going at `vel`) kept from going out of the
     /// open front: where it may be, and how it may go on.
     pub fn keep(&self, pos: Vec3, vel: Vec3) -> (Vec3, Vec3) {
@@ -266,7 +366,9 @@ pub fn dress(mode: &ModeSettings, w: &mut procedural::World, seed: u64) {
             w.nav.nodes[start as usize].y += LIFT;
             (w.start, w.facing) = (start, Vec3::NEG_Z);
             let cage = cage(w, &c);
-            for plan in cage.pieces() {
+            // (The fence is only seen: nothing's stopped by it.)
+            let pieces = cage.pieces().into_iter().map(|p| (p, true)).chain([(cage.fence(), false)]);
+            for (plan, solid) in pieces {
                 let built = plan.build();
                 for (mat, part) in built.meshes {
                     let buf = &mut w.meshes[mat as usize];
@@ -277,7 +379,9 @@ pub fn dress(mode: &ModeSettings, w: &mut procedural::World, seed: u64) {
                     buf.colors.extend(part.colors);
                     buf.indices.extend(part.indices.into_iter().map(|i| i + from));
                 }
-                w.collision.extend(built.collision);
+                if solid {
+                    w.collision.extend(built.collision);
+                }
             }
             w.max.y = w.max.y.max(cage.floor.y + cage.height + WALL);
             w.summary = format!("a box {:.0} m wide in the desert", c.width);
@@ -308,46 +412,184 @@ pub fn dress(mode: &ModeSettings, w: &mut procedural::World, seed: u64) {
 }
 
 /// How a minigame came out: won or lost, after how long (s), with how
-/// many rockets fired (rocket golf), and whether that's the best yet.
+/// many rockets fired (rocket golf), and where that put it on its board
+/// (0: the best yet; none: not on it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Outcome {
     pub won: bool,
     pub time: f32,
     pub rockets: u32,
-    pub best: bool,
+    pub place: Option<usize>,
     /// Lost by falling off (raining crates).
     pub fell: bool,
 }
 
-/// The best results so far, while the game runs: the longest anyone's
-/// lasted with no time limit (Chopsticks, raining crates), and the fewest
-/// rockets to the goal (and the least time with that many).
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+/// A board of best results: one for each of Chopsticks' [`Preset`]s, one
+/// for Chopsticks with no time limit set up any other way, one for raining
+/// crates with no time limit, and rocket golf's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Board {
+    Standard,
+    Hard,
+    Grudge,
+    Impossible,
+    Chopsticks,
+    Crates,
+    Golf,
+}
+
+impl Board {
+    pub const ALL: [Board; 7] = [Board::Standard, Board::Hard, Board::Grudge, Board::Impossible, Board::Chopsticks, Board::Crates, Board::Golf];
+
+    /// What it's called where they're saved.
+    fn key(self) -> &'static str {
+        match self {
+            Board::Standard => "standard",
+            Board::Hard => "hard",
+            Board::Grudge => "grudge",
+            Board::Impossible => "impossible",
+            Board::Chopsticks => "chopsticks",
+            Board::Crates => "crates",
+            Board::Golf => "golf",
+        }
+    }
+
+    /// Chopsticks' board for `c` (none: it has a time limit).
+    pub fn chopsticks(c: &Chopsticks) -> Option<Board> {
+        (!c.timed).then(|| match Preset::of(c) {
+            Some(Preset::Standard) => Board::Standard,
+            Some(Preset::Hard) => Board::Hard,
+            Some(Preset::Grudge) => Board::Grudge,
+            Some(Preset::Impossible) => Board::Impossible,
+            None => Board::Chopsticks,
+        })
+    }
+
+    /// Whether `a` goes above `b` on it: fewer rockets to the goal, or as
+    /// many in less time; on the others, lasting longer.
+    fn better(self, a: Entry, b: Entry) -> bool {
+        match self {
+            Board::Golf => a.rockets < b.rockets || (a.rockets == b.rockets && a.time < b.time),
+            _ => a.time > b.time,
+        }
+    }
+}
+
+/// A result on a board: how long it took, or was lasted (s), and with how
+/// many rockets (rocket golf).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Entry {
+    pub time: f32,
+    pub rockets: u32,
+}
+
+/// The boards, the best first on each, [`Records::KEPT`] at most: saved to
+/// `file` as they change (none: kept while the game runs, no longer).
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct Records {
-    pub chopsticks: Option<f32>,
-    pub crates: Option<f32>,
-    pub golf: Option<(u32, f32)>,
+    boards: [Vec<Entry>; Board::ALL.len()],
+    file: Option<PathBuf>,
 }
 
 impl Records {
-    /// `time` lasted with no limit in `mode`: kept if it's the longest.
-    fn lasted(&mut self, mode: Mode, time: f32) -> bool {
-        let best = if mode == Mode::Chopsticks { &mut self.chopsticks } else { &mut self.crates };
-        let better = best.is_none_or(|b| time > b);
-        if better {
-            *best = Some(time);
+    pub const KEPT: usize = 10;
+
+    /// Where they're saved: with the user's own data, as the system has
+    /// it (or wherever `MAZE_RECORDS` says). None: nowhere to be found.
+    pub fn home() -> Option<PathBuf> {
+        let var = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        if let Some(file) = var("MAZE_RECORDS") {
+            return Some(file);
         }
-        better
+        let data = if cfg!(windows) {
+            var("APPDATA")
+        } else if cfg!(target_os = "macos") {
+            var("HOME").map(|h| h.join("Library").join("Application Support"))
+        } else {
+            var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local").join("share")))
+        };
+        data.map(|d| d.join("maze").join("leaderboards.txt"))
     }
 
-    /// The goal reached with `rockets` in `time`: kept if that's fewer, or
-    /// as many in less time.
-    fn holed(&mut self, rockets: u32, time: f32) -> bool {
-        let better = self.golf.is_none_or(|(r, t)| rockets < r || (rockets == r && time < t));
-        if better {
-            self.golf = Some((rockets, time));
+    /// Those saved in `file` (none yet, if it's not there or can't be
+    /// read), and saved there from now on.
+    pub fn kept_in(file: PathBuf) -> Records {
+        let boards = std::fs::read_to_string(&file).map(|text| Records::read(&text)).unwrap_or_default();
+        Records { boards, file: Some(file) }
+    }
+
+    /// As saved: a line for each result, its board's name, its time and
+    /// its rockets, each board's in order.
+    fn written(&self) -> String {
+        let mut text = String::new();
+        for board in Board::ALL {
+            for e in self.board(board) {
+                text += &format!("{} {} {}\n", board.key(), e.time, e.rockets);
+            }
         }
-        better
+        text
+    }
+
+    /// The boards `text` holds ([`Records::written`]): what can't be made
+    /// out is left out, and each is put in order.
+    fn read(text: &str) -> [Vec<Entry>; Board::ALL.len()] {
+        let mut read = Records::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let (Some(key), Some(time), Some(rockets)) = (words.next(), words.next(), words.next()) else { continue };
+            let (Some(board), Ok(time), Ok(rockets)) = (Board::ALL.into_iter().find(|b| b.key() == key), time.parse::<f32>(), rockets.parse::<u32>()) else { continue };
+            if time.is_finite() && time >= 0.0 {
+                read.place(board, Entry { time, rockets });
+            }
+        }
+        read.boards
+    }
+
+    /// Every board with as many results as it keeps, as long as they come
+    /// (to see what room they take).
+    #[cfg(test)]
+    pub fn full() -> Records {
+        let mut full = Records::default();
+        for board in Board::ALL {
+            full.boards[board as usize] = vec![Entry { time: 3599.9, rockets: 1234 }; Records::KEPT];
+        }
+        full
+    }
+
+    /// `board`'s results, the best first.
+    pub fn board(&self, board: Board) -> &[Entry] {
+        &self.boards[board as usize]
+    }
+
+    pub fn best(&self, board: Board) -> Option<Entry> {
+        self.board(board).first().copied()
+    }
+
+    /// `entry` put on `board` where it belongs (after any as good), if
+    /// that's among those kept: where.
+    fn place(&mut self, board: Board, entry: Entry) -> Option<usize> {
+        let list = &mut self.boards[board as usize];
+        let at = list.iter().position(|e| board.better(entry, *e)).unwrap_or(list.len());
+        if at >= Records::KEPT {
+            return None;
+        }
+        list.insert(at, entry);
+        list.truncate(Records::KEPT);
+        Some(at)
+    }
+
+    /// [`Records::place`], and the boards saved if that changed them.
+    fn enter(&mut self, board: Board, entry: Entry) -> Option<usize> {
+        let at = self.place(board, entry)?;
+        if let Some(file) = &self.file {
+            // (Whole or not at all: written beside it, then put in its place.)
+            let beside = file.with_extension("new");
+            let saved = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&beside, self.written())).and_then(|_| std::fs::rename(&beside, file));
+            if let Err(why) = saved {
+                warn!("the leaderboards can't be saved to {}: {why}", file.display());
+            }
+        }
+        Some(at)
     }
 }
 
@@ -397,6 +639,13 @@ pub struct Play {
     /// Rocket golf's opening: how long it's been going (s).
     pub intro: Option<f32>,
     pub cage: Option<Cage>,
+    /// The board its result goes on (none: it's played to a time limit).
+    pub board: Option<Board>,
+    /// Chopsticks: how long the player's been out of the box, in all (s),
+    /// and how many javelins and rockets are owed them for it (part of
+    /// one).
+    pub out: f32,
+    barrage: (f32, f32),
     chopsticks: Option<Chopsticks>,
     crates: Option<Crates>,
     /// The crates in the air, and how big each is; how many are owed
@@ -419,14 +668,15 @@ impl Play {
     /// One line on how it stands (for the scripted screenshots' log).
     pub fn standing(&self, elapsed: f32, rockets: u32) -> String {
         let state = match self.over {
-            Some(o) => format!("{} at {:.1} s{}", if o.won { "won" } else { "lost" }, o.time, if o.best { " (best)" } else { "" }),
+            Some(o) => format!("{} at {:.1} s{}", if o.won { "won" } else { "lost" }, o.time, o.place.map_or(String::new(), |p| format!(" (place {})", p + 1))),
             None if self.intro.is_some() => "opening".to_string(),
             None => match self.left(elapsed) {
                 Some(left) => format!("{left:.1} s left"),
                 None => format!("{elapsed:.1} s"),
             },
         };
-        format!("{:?}: {state}, {} falling, {rockets} rockets", self.mode, self.falling.len())
+        let out = if self.out > 0.0 { format!(", out {:.1} s", self.out) } else { String::new() };
+        format!("{:?}: {state}, {} falling, {rockets} rockets{out}", self.mode, self.falling.len())
     }
 }
 
@@ -434,10 +684,19 @@ pub struct MinigamePlugin;
 
 impl Plugin for MinigamePlugin {
     fn build(&self, app: &mut App) {
+        // (The boards as they were left, but in a scripted run: that
+        // keeps its own, unless it's told where.)
+        let scripted = cfg!(test) || (std::env::var_os("MAZE_SCREENSHOT").is_some() && std::env::var_os("MAZE_RECORDS").is_none());
+        let records = Records::home().filter(|_| !scripted).map_or_else(Records::default, Records::kept_in);
+        // (A new world's game begins before the player's tallies are put
+        // back to nothing for it, `combat::reset`, and with what it lends
+        // already in hand then; it's looked at after: the last world's
+        // deaths aren't this one's.)
         app.init_resource::<Play>()
-            .init_resource::<Records>()
+            .insert_resource(records)
             .add_systems(Update, confine.in_set(PlayerSet).after(crate::player::movement).before(crate::player::update_camera))
-            .add_systems(Update, (begin.run_if(resource_exists_and_changed::<CurrentWorld>), run).chain().after(CreatureSet).after(PhysicsSet));
+            .add_systems(Update, begin.run_if(resource_exists_and_changed::<CurrentWorld>).after(crate::regenerate).before(WeaponSet))
+            .add_systems(Update, run.after(begin).after(WeaponSet).after(CreatureSet).after(PhysicsSet));
     }
 }
 
@@ -454,12 +713,12 @@ fn begin(
     mut settings: ResMut<PlayerSettings>,
     mut player: ResMut<Player>,
     (assets, mut rng, cfg): (Res<CreatureAssets>, ResMut<CreatureRng>, Res<EnemySettings>),
-    mut world: ResMut<CollisionWorld>,
+    (mut world, mut sky): (ResMut<CollisionWorld>, ResMut<Sky>),
 ) {
     if let Some(loadout) = play.loadout.take() {
         loadout.put_back(&mut settings);
     }
-    (player.rooted, player.cutscene) = (false, None);
+    (player.rooted, player.cutscene, player.hunted, sky.alarm) = (false, None, false, 0.0);
     *play = Play { mode: rules.mode, ..default() };
     if !rules.mode.minigame() {
         play.mode = Mode::Goal;
@@ -473,7 +732,7 @@ fn begin(
         Mode::Chopsticks => {
             let c = mode.mini.chopsticks.kept();
             let cage = cage(w, &c);
-            (play.cage, play.chopsticks, play.limit) = (Some(cage), Some(c), c.timed.then_some(c.time));
+            (play.cage, play.chopsticks, play.limit, play.board) = (Some(cage), Some(c), c.timed.then_some(c.time), Board::chopsticks(&c));
             let posts = cage.posts(c.walkers, c.distance);
             let n = posts.len();
             for (k, post) in posts.into_iter().enumerate() {
@@ -492,19 +751,23 @@ fn begin(
         }
         Mode::Golf => {
             player.rooted = true;
-            play.intro = mode.mini.intro.then_some(0.0);
+            (play.intro, play.board) = (mode.mini.intro.then_some(0.0), Some(Board::Golf));
         }
         Mode::Crates => {
             let c = mode.mini.crates.kept();
-            (play.crates, play.limit) = (Some(c), c.timed.then_some(c.time));
+            (play.crates, play.limit, play.board) = (Some(c), c.timed.then_some(c.time), (!c.timed).then_some(Board::Crates));
         }
         _ => {}
     }
 }
 
 /// Chopsticks: the player kept in the box, whose open front stops nothing
-/// else.
-fn confine(play: Res<Play>, mut player: ResMut<Player>) {
+/// else (nor them, flying through walls). Not as a new world's made: the
+/// box is still the last one's then, wherever that was.
+fn confine(play: Res<Play>, mut player: ResMut<Player>, current: Option<Res<CurrentWorld>>) {
+    if current.is_none_or(|c| c.is_changed()) || player.mode == MoveMode::Noclip {
+        return;
+    }
     let Some(cage) = play.cage.filter(|_| play.mode == Mode::Chopsticks) else { return };
     let (pos, vel) = cage.keep(player.pos, player.vel);
     if pos != player.pos {
@@ -552,7 +815,8 @@ fn run(
     (mut play, mut records): (ResMut<Play>, ResMut<Records>),
     (mut player, mut combat, mut settings): (ResMut<Player>, ResMut<Combat>, ResMut<PlayerSettings>),
     (mut props, assets, mut meshes): (ResMut<Props>, Option<Res<PropAssets>>, ResMut<Assets<Mesh>>),
-    mut sfx: ResMut<Sfx>,
+    (mut sfx, mut sky): (ResMut<Sfx>, ResMut<Sky>),
+    (mut world, look, shells): (ResMut<CollisionWorld>, Option<Res<JavelinLook>>, Option<Res<ShellAssets>>),
     mut creatures: Query<&mut Creature>,
     boxes: Query<&Prop>,
 ) {
@@ -581,8 +845,8 @@ fn run(
     // and stops there with its dialog up).
     if play.mode == Mode::Golf {
         if let (None, Some(time)) = (play.over, game.won) {
-            let best = records.holed(combat.rockets, time);
-            play.over = Some(Outcome { won: true, time, rockets: combat.rockets, best, fell: false });
+            let place = play.board.filter(|_| !game.used_noclip).and_then(|b| records.enter(b, Entry { time, rockets: combat.rockets }));
+            play.over = Some(Outcome { won: true, time, rockets: combat.rockets, place, fell: false });
         }
         return;
     }
@@ -591,18 +855,17 @@ fn run(
     }
     let dt = time.delta_secs().min(0.05);
     if play.over.is_none() {
-        // (Any death at all: a new world's count starts at nothing, though
-        // it may not have been put back yet as this began, so the count
-        // then is nothing to go by.)
+        // (Any death at all: a new world's count starts at nothing.)
         let died = combat.deaths > 0;
         let mut over = None;
-        let (mode, fell) = (play.mode, play.mode == Mode::Crates && player.pos.y < -4.0);
+        let fell = play.mode == Mode::Crates && player.pos.y < -4.0;
         if died || fell {
-            // (With no limit, however long it was is what counts.)
-            let best = play.limit.is_none() && records.lasted(mode, elapsed);
-            over = Some(Outcome { won: false, time: elapsed, rockets: 0, best, fell: fell && !died });
+            // (With no limit, however long it was is what counts; not
+            // for whoever flew through walls.)
+            let place = play.board.filter(|_| !game.used_noclip).and_then(|b| records.enter(b, Entry { time: elapsed, rockets: 0 }));
+            over = Some(Outcome { won: false, time: elapsed, rockets: 0, place, fell: fell && !died });
         } else if play.limit.is_some_and(|limit| elapsed >= limit) {
-            over = Some(Outcome { won: true, time: elapsed, rockets: 0, best: false, fell: false });
+            over = Some(Outcome { won: true, time: elapsed, rockets: 0, place: None, fell: false });
         }
         if let Some(outcome) = over {
             play.over = Some(outcome);
@@ -619,6 +882,7 @@ fn run(
             for (e, _) in play.falling.drain(..) {
                 props.smash(e, Vec3::ZERO);
             }
+            player.hunted = false;
             return;
         }
     }
@@ -637,6 +901,43 @@ fn run(
                     }
                 }
             }
+            // Out of the box (through its walls, flying): the sky goes
+            // red, and javelins and rockets come at them from all round,
+            // the more the longer they've been out.
+            let out = play.cage.is_some_and(|cage| !cage.holds(player.pos)) && !player.dead;
+            sky.alarm = (sky.alarm + if out { 2.0 } else { -1.0 } * dt).clamp(0.0, 1.0);
+            player.hunted = out;
+            if !out {
+                return;
+            }
+            play.out += dt;
+            let rng = play.rng.get_or_insert_with(|| Rng::new(1));
+            let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+            // (From somewhere all round with nothing between it and them:
+            // the other way, if the ground's in this one.)
+            let from = |rng: &mut Rng, world: &mut CollisionWorld| {
+                let (y, turn) = (2.0 * unit(rng) - 1.0, unit(rng) * std::f32::consts::TAU);
+                let way = Vec3::new((1.0 - y * y).sqrt() * turn.cos(), y, (1.0 - y * y).sqrt() * turn.sin());
+                [way, -way].into_iter().map(|w| player.pos + w * FROM).find(|at| world.raycast_static(player.pos, *at).is_none())
+            };
+            let owner = |damage: f32| javelin::Owner { by: Who::Creature(Entity::PLACEHOLDER), side: Side::Enemy, damage };
+            play.barrage.0 += (JAVELINS.1 + JAVELINS.2 * play.out).min(JAVELINS.3) * dt;
+            play.barrage.1 += (ROCKETS.0 + ROCKETS.1 * play.out).min(ROCKETS.2) * dt;
+            while play.barrage.0 >= 1.0 {
+                play.barrage.0 -= 1.0;
+                let (Some(origin), Some(look)) = (from(rng, &mut world), &look) else { continue };
+                // (At where they'll be, more or less.)
+                let wide = Vec3::new(unit(rng) - 0.5, unit(rng) - 0.5, unit(rng) - 0.5) * (2.0 * WIDE);
+                let at = player.pos + player.vel * (FROM / JAVELINS.0) + wide;
+                let throw = Throw { origin, vel: (at - origin).normalize_or(Vec3::NEG_Y) * JAVELINS.0, gravity: 0.0 };
+                javelin::launch(&mut commands, look, throw, owner(HARM.0));
+            }
+            while play.barrage.1 >= 1.0 {
+                play.barrage.1 -= 1.0;
+                let (Some(origin), Some(shells)) = (from(rng, &mut world), &shells) else { continue };
+                let at = player.pos + player.vel * (FROM / explosives::ROCKET.0);
+                explosives::launch(&mut commands, shells, ShellKind::Rocket, origin, (at - origin).normalize_or(Vec3::NEG_Y) * explosives::ROCKET.0, owner(HARM.1));
+            }
         }
         Mode::Crates => {
             let (Some(c), Some(assets)) = (play.crates, assets) else { return };
@@ -646,7 +947,7 @@ fn run(
             play.owed += c.density * c.platform * c.platform / 100.0 * dt;
             while play.owed >= 1.0 {
                 play.owed -= 1.0;
-                let reach = (0.5 * (c.platform - c.size)).max(0.0);
+                let reach = 0.5 * c.platform + PAST;
                 let at = Vec3::new((2.0 * unit(rng) - 1.0) * reach, ABOVE + 6.0 * unit(rng), (2.0 * unit(rng) - 1.0) * reach);
                 let turned = Quat::from_euler(EulerRot::YXZ, unit(rng) * std::f32::consts::TAU, (unit(rng) - 0.5) * 0.6, (unit(rng) - 0.5) * 0.6);
                 let e = crate::props::spawn_crate(&mut commands, &assets, &mut meshes, &mut props, at, turned, c.size);
@@ -673,7 +974,13 @@ fn run(
                     combat.hurt(BLOW * speed * size);
                     player.vel += Vec3::new(vel.x, 0.0, vel.z) * 0.3;
                 }
-                if hit || at.y - low < 0.04 || at.y < -1.0 {
+                // (Down: on the ground, or with pieces lying about, come
+                // to rest on those. Past the edge, it falls on.)
+                let over = at.x.abs().max(at.z.abs()) < 0.5 * (c.platform + size);
+                let down = (over && at.y - low < 0.04) || (c.fragments && at.y < ABOVE - 5.0 && speed.abs() < 1.0);
+                if down && c.fragments {
+                    props.shatter(e, vel * 0.2);
+                } else if hit || down || at.y < -1.0 {
                     props.smash(e, vel * 0.2);
                 } else {
                     kept.push((e, size));
@@ -704,6 +1011,32 @@ mod tests {
         assert_eq!(vel, Vec3::new(0.0, 0.0, 2.0));
         // It's too thin to walk about in: less than a step each way.
         assert!(most < 0.2);
+    }
+
+    #[test]
+    fn the_last_worlds_box_keeps_no_one_in_as_a_new_world_is_made() {
+        let s = MazeSettings { size_2d: [4, 4], ..default() };
+        let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+        let current = CurrentWorld { level: Level::Maze { maze, build: s.build_params(), polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 };
+        // A round of Chopsticks was played far from where the next world starts: its box is still the one known.
+        let cage = Cage { floor: Vec3::new(112.0, 5.0, 112.0), front: Vec3::NEG_Z, across: Vec3::NEG_Z.cross(Vec3::Y), width: 5.0, height: 3.0 };
+        let mut w = World::new();
+        w.insert_resource(Play { mode: Mode::Chopsticks, cage: Some(cage), ..default() });
+        w.insert_resource(Player::default());
+        w.insert_resource(current);
+        let start = Vec3::new(0.0, 1.0, 0.0);
+        // (One system run again and again, as in the game: it knows what's changed since it last ran.)
+        let confine = w.register_system(confine);
+        let kept = |w: &mut World, mode: MoveMode| {
+            (w.resource_mut::<Player>().pos, w.resource_mut::<Player>().mode) = (start, mode);
+            w.run_system(confine).unwrap();
+            w.resource::<Player>().pos
+        };
+        // The new world just made, the player put at its start: left there.
+        assert_eq!(kept(&mut w, MoveMode::Walk), start);
+        // (Were it the box's own world still, they'd be brought back to its front; but not flying through walls.)
+        assert!((kept(&mut w, MoveMode::Walk).z - (112.0 - (0.5 * DEPTH - RADIUS))).abs() < 1e-4);
+        assert_eq!(kept(&mut w, MoveMode::Noclip), start);
     }
 
     #[test]
@@ -754,6 +1087,11 @@ mod tests {
                         assert!(hit(&mut world, side, 9.0).is_some_and(|d| (d - 0.5 * c.width).abs() < 0.01));
                     }
                     assert!(hit(&mut world, cage.front, c.distance).is_none(), "something in front of the box");
+                    // (Not even its fence, which is there: low, along the front, and only seen.)
+                    let knee = start + Vec3::Y * 0.4;
+                    assert!(world.raycast_static(knee, knee + cage.front * 3.0).is_none());
+                    let fence = cage.fence().build();
+                    assert!(!fence.meshes.is_empty() && cage.fence().half().x == 0.5 * c.width && w.collision.len() == solid + cage.pieces().iter().map(|p| p.build().collision.len()).sum::<usize>());
                 }
                 Mode::Golf => {
                     // No beams, the planetoids far apart, and the goal on another one than the start.
@@ -769,12 +1107,84 @@ mod tests {
     }
 
     #[test]
-    fn the_best_results_are_kept() {
+    fn the_best_results_are_kept_in_order_on_each_board() {
         let mut r = Records::default();
-        assert!(r.lasted(Mode::Chopsticks, 30.0) && !r.lasted(Mode::Chopsticks, 20.0) && r.lasted(Mode::Chopsticks, 31.0));
-        assert!(r.lasted(Mode::Crates, 5.0) && r.chopsticks == Some(31.0) && r.crates == Some(5.0));
-        assert!(r.holed(9, 80.0) && !r.holed(10, 20.0) && !r.holed(9, 90.0) && r.holed(9, 70.0) && r.holed(4, 300.0));
-        assert_eq!(r.golf, Some((4, 300.0)));
+        let lasted = |time: f32| Entry { time, rockets: 0 };
+        // Lasting longer is better: each goes where it belongs.
+        assert_eq!([30.0, 20.0, 31.0, 25.0].map(|t| r.enter(Board::Standard, lasted(t))), [Some(0), Some(1), Some(0), Some(2)]);
+        assert_eq!(r.board(Board::Standard).iter().map(|e| e.time).collect::<Vec<_>>(), [31.0, 30.0, 25.0, 20.0]);
+        // The boards are apart.
+        assert!(r.enter(Board::Hard, lasted(5.0)) == Some(0) && r.best(Board::Grudge).is_none() && r.best(Board::Crates).is_none());
+        // Golf: fewer rockets, or as many sooner.
+        let holed = |rockets: u32, time: f32| Entry { time, rockets };
+        assert_eq!([holed(9, 80.0), holed(10, 20.0), holed(9, 90.0), holed(9, 70.0), holed(4, 300.0)].map(|e| r.enter(Board::Golf, e)), [Some(0), Some(1), Some(1), Some(0), Some(0)]);
+        assert_eq!(r.best(Board::Golf), Some(holed(4, 300.0)));
+        // No more than so many are kept: the worst goes, and one worse than all of a full board isn't put on it.
+        for k in 0..Records::KEPT {
+            r.enter(Board::Crates, lasted(10.0 + k as f32));
+        }
+        assert!(r.enter(Board::Crates, lasted(3.0)).is_none() && r.enter(Board::Crates, lasted(15.5)) == Some(4));
+        assert!(r.board(Board::Crates).len() == Records::KEPT && r.board(Board::Crates).last() == Some(&lasted(11.0)));
+    }
+
+    #[test]
+    fn the_boards_are_saved_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("maze-records-{}", std::process::id()));
+        let file = dir.join("deep").join("leaderboards.txt");
+        // Nothing saved yet: none, and no harm.
+        let mut r = Records::kept_in(file.clone());
+        assert!(Board::ALL.into_iter().all(|b| r.board(b).is_empty()));
+        r.enter(Board::Grudge, Entry { time: 12.25, rockets: 0 });
+        r.enter(Board::Grudge, Entry { time: 80.5, rockets: 0 });
+        r.enter(Board::Golf, Entry { time: 61.0, rockets: 7 });
+        r.enter(Board::Chopsticks, Entry { time: 3.0, rockets: 0 });
+        // Read back as they were (by the next run of the game).
+        let back = Records::kept_in(file.clone());
+        assert_eq!(back, r);
+        assert_eq!(back.board(Board::Grudge), [Entry { time: 80.5, rockets: 0 }, Entry { time: 12.25, rockets: 0 }]);
+        // What can't be made out is left out; the rest is put in order.
+        let read = Records::read("grudge 5 0\nnonsense\ngrudge 9.5 0\nwho 1 2\ngolf x 3\ngolf 30 2\ncrates -1 0\ncrates NaN 0\n");
+        assert_eq!(read[Board::Grudge as usize], [Entry { time: 9.5, rockets: 0 }, Entry { time: 5.0, rockets: 0 }]);
+        assert!(read[Board::Golf as usize] == [Entry { time: 30.0, rockets: 2 }] && read[Board::Crates as usize].is_empty());
+        // With nowhere to save them, they're kept all the same.
+        let mut unsaved = Records::default();
+        assert_eq!(unsaved.enter(Board::Hard, Entry { time: 1.0, rockets: 0 }), Some(0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_preset_is_chopsticks_with_no_time_limit_and_has_its_own_board() {
+        type C = Chopsticks;
+        let usual = Settings::default().chopsticks;
+        assert_eq!(Preset::Standard.settings(), Chopsticks { timed: false, ..usual });
+        let (hard, grudge, impossible) = (Preset::Hard.settings(), Preset::Grudge.settings(), Preset::Impossible.settings());
+        assert!(hard.walkers == 8 && hard.height == C::HEIGHT.0 && hard.width == C::WIDTH.1 && hard.distance == usual.distance);
+        assert!(grudge.walkers == 1 && grudge.distance == C::DISTANCE.0 && grudge.width == C::WIDTH.0 && grudge.height == C::HEIGHT.0);
+        assert!(impossible.walkers == C::WALKERS.1 && impossible.distance == C::DISTANCE.0 && impossible.width == C::WIDTH.1 && impossible.height == C::HEIGHT.1);
+        let boards = [Board::Standard, Board::Hard, Board::Grudge, Board::Impossible];
+        for (p, board) in Preset::ALL.into_iter().zip(boards) {
+            let c = p.settings();
+            // (As the sliders would leave it; whatever the time not used says.)
+            assert!(!c.timed && c.kept() == c && Preset::of(&c) == Some(p) && Preset::of(&Chopsticks { time: 300.0, ..c }) == Some(p));
+            assert_eq!(Board::chopsticks(&c), Some(board));
+            // To a time limit there's no board; set up any other way, the one for the rest.
+            assert_eq!(Board::chopsticks(&Chopsticks { timed: true, ..c }), None);
+            assert_eq!(Board::chopsticks(&Chopsticks { walkers: 3, ..c }), Some(Board::Chopsticks));
+        }
+    }
+
+    #[test]
+    fn out_of_the_box_is_through_any_side_of_it() {
+        let cage = Cage { floor: Vec3::new(10.0, 2.0, -4.0), front: Vec3::NEG_Z, across: Vec3::NEG_Z.cross(Vec3::Y), width: 5.0, height: 3.0 };
+        let stood = cage.floor + Vec3::Y * (HALF + RADIUS);
+        // Anywhere a body can stand or jump to in it: in.
+        for by in [Vec3::ZERO, cage.across * (2.5 - RADIUS), -cage.across * (2.5 - RADIUS), Vec3::Y * (3.0 - 2.0 * (HALF + RADIUS)), cage.front * (0.5 * DEPTH - RADIUS), -cage.front * (0.5 * DEPTH - RADIUS)] {
+            assert!(cage.holds(stood + by), "{by}");
+        }
+        // Through a side, the back, the front, the roof or the floor: out.
+        for by in [cage.across * 3.0, -cage.across * 3.0, -cage.front * 1.0, cage.front * 1.0, Vec3::Y * 3.0, -Vec3::Y * 1.5] {
+            assert!(!cage.holds(stood + by), "{by}");
+        }
     }
 
     #[test]

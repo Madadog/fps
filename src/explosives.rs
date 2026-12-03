@@ -551,7 +551,7 @@ pub fn detonate(
         // their allies' not at all.
         let own = blast.by == Who::Player;
         let spared = !own && blast.spares.is_some_and(|side| !side.harms(Side::Ally));
-        if player.mode != MoveMode::Noclip && !spared {
+        if (player.mode != MoveMode::Noclip || player.hunted) && !spared {
             let half = if player.mode == MoveMode::Walk { HALF } else { 0.0 };
             let up = player.up();
             let body = (player.pos - up * half, player.pos + up * half, crate::player::RADIUS);
