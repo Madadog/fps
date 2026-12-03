@@ -249,7 +249,7 @@
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
 //!   menu's filter box)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
-//!   surf|skate|staircase|columns|mountain|waves|canyon|caves|castle|planetoids|flat|towers|proving, or preset:valley|preset:city for the hand-made ones; panes of
+//!   surf|skate|staircase|columns|mountain|waves|canyon|caves|castle|planetoids|flat|towers|proving, or preset:valley|preset:city|preset:tutorial for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
 //!   the spire's glass front); islands: count,
 //!   shapes, paths (indices into their lists), gap, rise, width, height
@@ -352,6 +352,8 @@
 //!   the last news)
 //!   mini (how a minigame stands: the time left or gone, how it ended, the
 //!   crates in the air, the rockets fired)
+//!   lesson (the tutorial's: which room the player's got to, the shots
+//!   that have hit the target, and what the room has switched on)
 //!   free glider rope chain (the ball and chain cannon's: in, or how much
 //!   chain's out, taut or winding, the ball's place and how far it is)
 //!   menus physics slowest warps (each warp's end, by entity: its middle,
@@ -498,6 +500,11 @@ impl Run {
 fn parse_preset(preset: &str) -> Vec<(String, String)> {
     preset.split_whitespace().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect()
 }
+
+/// The menu's been shut by a click or a tap off it ([`crate::click_off`]):
+/// a scripted run, which otherwise keeps the menu as its preset and its
+/// keys have it, takes note.
+pub static MENU_SHUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// There's a scripted run going (see [`crate::sync_cursor`]).
 #[derive(Resource)]
@@ -1698,7 +1705,11 @@ fn apply_preset(
         };
         if let Some(preset) = world.strip_prefix("preset:") {
             s.category = Category::Preset;
-            s.preset = if preset == "city" { crate::procedural::Preset::City } else { crate::procedural::Preset::Valley };
+            s.preset = match preset {
+                "city" => crate::procedural::Preset::City,
+                "tutorial" => crate::procedural::Preset::Tutorial,
+                _ => crate::procedural::Preset::Valley,
+            };
         }
         if world == "descent" {
             s.procedural.islands.layout = IslandLayout::Descent;
@@ -2164,7 +2175,7 @@ type Places<'w, 's> = Query<'w, 's, &'static Transform, Without<Camera>>;
 
 /// What the things `ahead` puts down are made with, once it's loaded.
 /// How the world's being played.
-type Games<'w> = (Res<'w, crate::modes::Match>, Res<'w, crate::minigames::Play>);
+type Games<'w> = (Res<'w, crate::modes::Match>, Res<'w, crate::minigames::Play>, Res<'w, crate::tutorial::Lessons>);
 type Makings<'w> = (Option<Res<'w, PropAssets>>, Option<Res<'w, VehicleAssets>>, Option<Res<'w, crate::MazeAssets>>);
 
 #[allow(clippy::too_many_arguments)]
@@ -2184,9 +2195,12 @@ fn shoot(
     mut rng: ResMut<CreatureRng>,
     (mut spawn, driving, mut edits): (ResMut<SpawnSettings>, Res<Driving>, ResMut<crate::edit::Edits>),
     (creatures, onlookers, warp_ends): (Query<&Creature>, Query<&Onlooker>, Query<(Entity, &crate::warps::Warp)>),
-    (mut exit, mut egui, pictures, places, (rules, play)): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>, Places, Games),
+    (mut exit, mut egui, pictures, places, (rules, play, lessons)): (MessageWriter<AppExit>, bevy_egui::EguiContexts, Res<crate::warp_view::Plan>, Places, Games),
 ) {
     // A refused "Generate" opens the menu; leave it open so it's visible.
+    if MENU_SHUT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        shot.menu = false;
+    }
     game.menu_open = shot.menu || game.error.is_some();
     shot.frame += 1;
     // tab=all, page=all: through the pages, one every 20 frames.
@@ -2530,6 +2544,7 @@ fn shoot(
             ("frozen", format!("frozen {}", game.frozen)),
             ("match", format!("match {}", rules.standing())),
             ("mini", format!("mini {}", play.standing(game.elapsed, combat.rockets))),
+            ("lesson", format!("lesson {}", lessons.standing())),
             ("free", format!("free {:.2?}", player.free.map(|f| f.pos))),
             ("glider", format!("glider {:.2?}", player.glider.map(|g| (g.airspeed, g.bank, g.attack)))),
             ("rope", format!("rope {:.2?}", player.rope.map(|r| (r.length, r.taut)))),

@@ -268,7 +268,7 @@ fn tube(b: &mut Builder, mouth: Vec3, inward: Vec3, bore: f32, reach: f32) {
 /// A flat rectangle from `origin`, `u` along one side and `v` along the
 /// other, facing `want`, drawn (and solid, if it's to be) in pieces no
 /// longer than [`PIECE`] either way.
-fn sheet(b: &mut Builder, (mat, color): (Mat, LinearRgba), origin: Vec3, u: Vec3, v: Vec3, want: Vec3, solid: bool) {
+pub(crate) fn sheet(b: &mut Builder, (mat, color): (Mat, LinearRgba), origin: Vec3, u: Vec3, v: Vec3, want: Vec3, solid: bool) {
     let (nu, nv) = ((u.length() / PIECE).ceil().max(1.0) as usize, (v.length() / PIECE).ceil().max(1.0) as usize);
     for j in 0..nv {
         for i in 0..nu {
@@ -291,7 +291,7 @@ fn square(longest: f32) -> f32 {
 /// How many lamps there are across and along a ceiling `width` by `length`
 /// and `height` up, asked for `spacing` apart: no nearer than three quarters
 /// of its height, nor so near that there are more than [`MOST_LAMPS`].
-fn lamp_rows(width: f32, length: f32, height: f32, spacing: f32) -> (usize, usize) {
+pub(crate) fn lamp_rows(width: f32, length: f32, height: f32, spacing: f32) -> (usize, usize) {
     let mut apart = spacing.max(height * 0.75).max(2.0);
     loop {
         let rows = |side: f32| (side / apart).round().max(1.0) as usize;
@@ -305,7 +305,7 @@ fn lamp_rows(width: f32, length: f32, height: f32, spacing: f32) -> (usize, usiz
 
 /// A lamp on the ceiling at `at` (its underside there): a panel in a
 /// frame, `size` long, and its light, lighting `space`.
-fn panel(b: &mut Builder, at: Vec3, size: f32, power: f32, space: u32) {
+pub(crate) fn panel(b: &mut Builder, at: Vec3, size: f32, power: f32, space: u32) {
     let color = [1.0, 0.97, 0.92];
     let (long, wide, deep) = (size * 0.5, size * 0.25, 0.03 * size);
     b.lights.fitting = true;

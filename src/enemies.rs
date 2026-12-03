@@ -1921,6 +1921,9 @@ pub struct Brain {
     noise: f32,
     /// In the gravity gun's hold: it doesn't move itself, or think.
     pub held: bool,
+    /// A specimen, to be looked at ([`Brain::with_show`]): it stays where
+    /// it is and does nothing, whatever's done to it.
+    pub shown: bool,
     /// Held by a joint ([`crate::props`]): it goes about as it would, but
     /// doesn't go for a vehicle.
     pub tied: bool,
@@ -2034,6 +2037,7 @@ impl Brain {
             following: false,
             order: None,
             posted: false,
+            shown: false,
             cooldown: 0.0,
             hurt: 0.0,
             flinches: Vec::new(),
@@ -2144,6 +2148,19 @@ impl Brain {
     pub fn with_post(mut self, wait: f32) -> Brain {
         (self.posted, self.cooldown) = (true, wait);
         self
+    }
+
+    /// A specimen ([`Brain::shown`]), stood looking along `facing` (level),
+    /// on no side.
+    pub fn with_show(mut self, facing: Vec3) -> Brain {
+        self.body.yaw = (-facing.x).atan2(-facing.z);
+        self.body.heading = self.body.yaw;
+        self.ahead = Quat::from_rotation_y(self.body.yaw) * Vec3::NEG_Z;
+        // (On no side: the fighting kinds have no look as wildlife.)
+        self.shown = true;
+        self = self.with_side(Side::None);
+        let segments = self.segments.len();
+        if segments > 0 { self.with_length(segments) } else { self }
     }
 
     /// A stalker of that body plan, its legs `span` times as long as they
@@ -6347,7 +6364,7 @@ fn populate(
     let s = &*settings;
     // (Only the kinds switched on.)
     // (A minigame has what it puts there itself, and no more.)
-    if teams.as_ref().is_some_and(|m| m.mode.minigame()) {
+    if teams.as_ref().is_some_and(|m| m.mode.minigame()) || current.tutorial().is_some() {
         return;
     }
     let teams = teams.is_some_and(|m| m.mode.teams());
@@ -6434,7 +6451,7 @@ fn think(
         c.saved += dt;
         let piloted = possession.creature == Some(entity);
         // (The gravity gun moves what it holds.)
-        if (c.brain.held || c.brain.limp || c.brain.carried.is_some()) && c.brain.alive() && !piloted {
+        if (c.brain.held || c.brain.shown || c.brain.limp || c.brain.carried.is_some()) && c.brain.alive() && !piloted {
             (c.saved, c.far, c.thought) = (0.0, false, true);
             // (A hit's flash still fades; a statue lying limp is stone
             // while it's watched.)

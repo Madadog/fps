@@ -44,6 +44,7 @@ mod props;
 mod ragdoll;
 mod rooms;
 mod trees;
+mod tutorial;
 mod sfx;
 mod shards;
 mod shadows;
@@ -130,10 +131,10 @@ fn main() {
         .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
         .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin))
         .add_plugins(warp_copies::WarpCopiesPlugin)
-        .add_plugins((facing::FacingPlugin, modes::ModePlugin, minigames::MinigamePlugin, edged::EdgedPlugin))
+        .add_plugins((facing::FacingPlugin, modes::ModePlugin, minigames::MinigamePlugin, edged::EdgedPlugin, tutorial::TutorialPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
-        .insert_resource(GameState::default())
+        .insert_resource(if run.is_some() { GameState::default() } else { GameState::starting() })
         .init_resource::<CollisionWorld>()
         .init_resource::<CellTracker>()
         .init_resource::<Underwater>()
@@ -155,7 +156,7 @@ fn main() {
                 trees::grow.after(PlayerSet).run_if(resource_exists::<trees::Trees>),
             ),
         )
-        .add_systems(PreUpdate, click_aside.after(bevy::input::InputSystems))
+        .add_systems(PreUpdate, (click_aside, click_off).after(bevy::input::InputSystems))
         .add_systems(EguiPrimaryContextPass, ui::ui)
         .add_plugins(debug::DebugPlugin);
     // (In a browser the game goes on after `run` is back, the page's to
@@ -312,7 +313,7 @@ impl MazeSettings {
         match self.category {
             Category::Maze => self.dim == Dim::Three || self.ceiling,
             Category::Procedural => self.procedural.roofed(),
-            Category::Preset => false,
+            Category::Preset => self.preset.roofed(),
         }
     }
 }
@@ -974,6 +975,9 @@ pub struct GameState {
     pub used_heal: bool,
     /// Why the last "Generate" was refused, shown in the menu.
     pub error: Option<String>,
+    /// The next world made is the tutorial, whatever the World page says
+    /// (as the game starts: [`GameState::starting`]).
+    pub tutorial: bool,
 }
 
 impl Default for GameState {
@@ -999,11 +1003,18 @@ impl Default for GameState {
             used_settings: false,
             used_heal: false,
             error: None,
+            tutorial: false,
         }
     }
 }
 
 impl GameState {
+    /// As the game starts: in the tutorial ([`tutorial`]), played at once
+    /// (the menu shut).
+    pub fn starting() -> Self {
+        Self { menu_open: false, tutorial: true, ..default() }
+    }
+
     /// The player has control (no menu or dialog in the way).
     pub fn playing(&self) -> bool {
         !self.menu_open && !self.win_dialog
@@ -1094,6 +1105,14 @@ fn place(nav: &procedural::NavGraph, pos: Vec3, prev: Option<u32>, world: &mut C
 }
 
 impl CurrentWorld {
+    /// The tutorial's rooms and what's in them, if this is the tutorial.
+    pub fn tutorial(&self) -> Option<&procedural::tutorial::Layout> {
+        match &self.level {
+            Level::Procedural(w) => w.tutorial.as_deref(),
+            Level::Maze { .. } => None,
+        }
+    }
+
     pub fn maze(&self) -> Option<&Maze> {
         match &self.level {
             Level::Maze { maze, .. } => Some(maze),
@@ -1731,7 +1750,10 @@ pub(crate) fn regenerate(
     game.regenerate = false;
     let t0 = Instant::now();
     // (A minigame is played in a world of its own, whatever's asked for.)
-    let tailored = minigames::tailored(&mode, &settings);
+    // (Nor is the tutorial, the first time: the page is left as it is, for
+    // the world that's made from it after.)
+    let first = std::mem::take(&mut game.tutorial).then(|| MazeSettings { category: Category::Preset, preset: procedural::Preset::Tutorial, ..settings.clone() });
+    let tailored = first.or_else(|| minigames::tailored(&mode, &settings));
     let settings: &MazeSettings = tailored.as_ref().unwrap_or(&settings);
     let built = match settings.category {
         Category::Maze => build_maze(settings, &assets),
@@ -1859,7 +1881,9 @@ pub(crate) fn regenerate(
     *rules = modes::Match::new(&mode, &current);
     let goal = current.goal_position();
     let teams = !rules.mode.goal();
-    if !teams {
+    // (The tutorial ends at a sign: nothing's won there.)
+    let lesson = current.tutorial().is_some();
+    if !teams && !lesson {
         commands.spawn((
             MazeEntity,
             Goal { base: goal },
@@ -1878,7 +1902,7 @@ pub(crate) fn regenerate(
             )],
         ));
     }
-    if !settings.enclosed() && !teams {
+    if !settings.enclosed() && !teams && !lesson {
         // A beam of light marking the goal from anywhere in an open world,
         // reaching well above everything else. (Light: it casts no shadow.)
         // (Straight up from it, whichever way that is there.)
@@ -2046,7 +2070,7 @@ fn game_clock(
     }
     // (Between two teams there's no goal to reach: [`modes`] says who won;
     // nor in most minigames, [`minigames`].)
-    if rules.mode.goal() && current.at_goal(player.pos, tracker.cell) {
+    if rules.mode.goal() && current.tutorial().is_none() && current.at_goal(player.pos, tracker.cell) {
         game.won = Some(game.elapsed);
         game.win_dialog = true;
         sfx.play(sfx::Sound::Win);
@@ -2144,6 +2168,40 @@ fn click_aside(
     }
     ctx.memory_mut(|m| m.stop_text_input());
     game.spawn_aside = true;
+    for button in mouse.get_just_pressed().copied().collect::<Vec<_>>() {
+        mouse.reset(button);
+    }
+}
+
+/// A click (any button) or a tap on none of egui's windows while the menu's
+/// open shuts it, as Escape does; the click itself goes no further (it
+/// doesn't shoot). Not while the menu has something that must be seen to
+/// first: why a world couldn't be made, or a key being waited for on the
+/// Controls page. (A scripted run has no pointer to be on a window: only
+/// its fingers count there.)
+fn click_off(
+    mut game: ResMut<GameState>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    touches: Option<Res<Touches>>,
+    mut contexts: bevy_egui::EguiContexts,
+    (scripted, controls): (Option<Res<debug::Scripted>>, Option<Res<input::Controls>>),
+) {
+    if !game.menu_open || game.win_dialog || game.error.is_some() || controls.is_some_and(|c| c.listening.is_some()) {
+        return;
+    }
+    let clicked = scripted.is_none() && mouse.get_just_pressed().next().is_some();
+    let tapped: Vec<Vec2> = touches.iter().flat_map(|t| t.iter_just_pressed()).map(|t| t.position()).collect();
+    if !clicked && tapped.is_empty() {
+        return;
+    }
+    let Ok(ctx) = contexts.ctx_mut() else { return };
+    let on_a_window = |at: Vec2| ctx.layer_id_at(bevy_egui::egui::pos2(at.x, at.y)).is_some_and(|layer| layer.order != bevy_egui::egui::Order::Background);
+    if (clicked && ui::over_a_window(ctx)) || tapped.iter().any(|at| on_a_window(*at)) || ctx.egui_is_using_pointer() {
+        return;
+    }
+    ctx.memory_mut(|m| m.stop_text_input());
+    game.menu_open = false;
+    debug::MENU_SHUT.store(true, std::sync::atomic::Ordering::Relaxed);
     for button in mouse.get_just_pressed().copied().collect::<Vec<_>>() {
         mouse.reset(button);
     }

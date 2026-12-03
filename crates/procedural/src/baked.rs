@@ -153,7 +153,11 @@ fn put(o: &mut Out, w: &World, plain: bool) -> Result<(), String> {
         built,
         trees,
         pull,
+        tutorial,
     } = w;
+    if tutorial.is_some() {
+        return Err("the tutorial isn't baked".into());
+    }
     if !build.pieces.is_empty() || !build.links.is_empty() || floor.is_some() {
         return Err("a world with props or a moving floor can't be baked yet".into());
     }
@@ -341,6 +345,7 @@ fn get(i: &mut In) -> Result<World, String> {
         built: Vec::new(),
         trees,
         pull: Default::default(),
+        tutorial: None,
     })
 }
 

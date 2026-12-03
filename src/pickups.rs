@@ -309,7 +309,8 @@ pub fn drop_weapon(
 /// (and out of doors).
 fn scatter(mut commands: Commands, current: Res<CurrentWorld>, settings: Res<PlayerSettings>, assets: Res<PickupAssets>, rules: Option<Res<crate::modes::Match>>) {
     // (Not in a minigame: it's played with what it gives.)
-    if rules.is_some_and(|m| m.mode.minigame()) {
+    // (Nor in the tutorial.)
+    if rules.is_some_and(|m| m.mode.minigame()) || current.tutorial().is_some() {
         return;
     }
     let mut rng = Rng::new(current.settings.seed ^ 0xB0C5_0A44);

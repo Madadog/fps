@@ -17,7 +17,7 @@ fn main() {
     // (Each preset's key and its baked bytes, for lib.rs to take in.)
     let mut list = String::from("&[\n");
     if std::env::var_os("MAZE_NO_BAKE").is_none() {
-        for preset in Preset::ALL {
+        for preset in Preset::ALL.into_iter().filter(|p| p.baked()) {
             let world = preset.generate().unwrap_or_else(|e| panic!("making {}: {e}", preset.name()));
             let bytes = procedural::baked::write(&world).unwrap_or_else(|e| panic!("baking {}: {e}", preset.name()));
             let file = format!("{}.world", preset.key());

@@ -14,7 +14,8 @@
 //! (cities, a megastructure, a castle), tracks (a floating course, surf
 //! maps, a skate park) and those for testing things on (flat ground and
 //! nothing else, walled and roofed if wanted; a field of towers, a proving
-//! ground: `testbed`); and the hand-made ones ([`Preset`]).
+//! ground: `testbed`); and the hand-made ones ([`Preset`]: a valley, a
+//! city, and the rooms of the [`tutorial`] the game starts in).
 //!
 //! Every generator returns render meshes, collision triangles and a
 //! navigation graph (and some, props to stand on it: [`World::build`]). The graph's nodes play the part a maze's cells do: the
@@ -56,6 +57,7 @@ pub mod structures;
 pub mod surf;
 mod terrain;
 mod testbed;
+pub mod tutorial;
 pub mod threads;
 mod valley;
 pub mod warp;
@@ -1064,6 +1066,9 @@ pub struct World {
     /// Which way is down in it: straight down everywhere, but in a world
     /// with masses of its own ([`pull`]).
     pub pull: pull::Field,
+    /// The tutorial's rooms and what the game puts in them (none: any
+    /// other world).
+    pub tutorial: Option<Box<tutorial::Layout>>,
 }
 
 impl World {
@@ -1154,6 +1159,7 @@ fn finish(mut b: Builder, nav: NavGraph, start: u32, goal: Option<u32>, summary:
         sight: None,
         floor: None,
         pull: pull::Field::default(),
+        tutorial: None,
     }
 }
 
@@ -1163,16 +1169,30 @@ pub enum Preset {
     #[default]
     Valley,
     City,
+    /// The rooms the game starts in ([`tutorial`]).
+    Tutorial,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 2] = [Preset::Valley, Preset::City];
+    pub const ALL: [Preset; 3] = [Preset::Tutorial, Preset::Valley, Preset::City];
 
     pub fn name(self) -> &'static str {
         match self {
             Preset::Valley => "Valley with two bases",
             Preset::City => "City",
+            Preset::Tutorial => "Tutorial",
         }
+    }
+
+    /// Under a roof all over: no sky's seen from it (the tutorial).
+    pub fn roofed(self) -> bool {
+        self == Preset::Tutorial
+    }
+
+    /// Made ahead of time, as the game's built ([`baked`]): not the
+    /// tutorial, which is quick to make and has props standing in it.
+    pub fn baked(self) -> bool {
+        self != Preset::Tutorial
     }
 
     pub fn about(self) -> &'static str {
@@ -1187,6 +1207,11 @@ impl Preset {
                  lanes, market and cathedral; the harbour's warehouses, cranes and pier out to the lighthouse (the goal); the \
                  park and its lake; the suburbs and their school. Every building can be gone into."
             }
+            Preset::Tutorial => {
+                "The rooms the game starts in, one thing to learn in each: moving, jumping, picking things up, the pistol and the \
+                 gravity gun, the creatures behind glass, the surfboard, the hang glider, the cars and the motorcycle, and the \
+                 helicopter, flown to the top of a column where it ends."
+            }
         }
     }
 
@@ -1195,6 +1220,7 @@ impl Preset {
         match self {
             Preset::Valley => "valley",
             Preset::City => "city",
+            Preset::Tutorial => "tutorial",
         }
     }
 
@@ -1203,6 +1229,7 @@ impl Preset {
         match self {
             Preset::Valley => valley::generate(),
             Preset::City => metro::generate(),
+            Preset::Tutorial => tutorial::generate(),
         }
     }
 }

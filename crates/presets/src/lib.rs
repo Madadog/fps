@@ -22,7 +22,7 @@ mod tests {
             assert!(BAKED.is_empty());
             return;
         }
-        for preset in Preset::ALL {
+        for preset in Preset::ALL.into_iter().filter(|p| p.baked()) {
             let baked = get(preset.key()).unwrap_or_else(|| panic!("{} isn't baked", preset.name()));
             let world = procedural::baked::read(baked).unwrap_or_else(|e| panic!("{}: {e}", preset.name()));
             assert!(world.nav.path(world.start, world.goal).len() > 1, "{}", preset.name());

@@ -327,6 +327,8 @@ mod tests {
             let colours: std::collections::HashSet<[u8; 4]> = picture.image.pixels.iter().map(|c| c.to_array()).collect();
             let drawn = picture.image.pixels.iter().filter(|c| c.to_array() != [22, 26, 34, 255]).count();
             let thin = settings.category == Category::Procedural && matches!(settings.procedural.kind, procedural::Kind::Course | procedural::Kind::Surf);
+            // (And the tutorial's rooms in a row, 600 m of them.)
+            let thin = thin || (settings.category == Category::Preset && settings.preset == procedural::Preset::Tutorial);
             let least = if thin { SIZE * SIZE / 100 } else { SIZE * SIZE / 10 };
             assert!(colours.len() >= 5 && drawn > least, "{what}: {} colours, {drawn} pixels drawn", colours.len());
         };
