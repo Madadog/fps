@@ -898,6 +898,8 @@ pub struct GameState {
     pub elapsed: f32,
     pub won: Option<f32>,
     pub used_noclip: bool,
+    /// Flown (F), at any time since the world was made.
+    pub used_fly: bool,
     pub used_hints: bool,
     /// Something's been spawned, or a tool of the spawn menu's used (a
     /// creature driven, however that was begun), since the world was made.
@@ -923,6 +925,7 @@ impl Default for GameState {
             elapsed: 0.0,
             won: None,
             used_noclip: false,
+            used_fly: false,
             used_hints: false,
             used_spawn: false,
             error: None,
@@ -949,6 +952,18 @@ impl GameState {
     /// The world moves on (playing, and the simulation isn't paused).
     pub fn simulating(&self) -> bool {
         self.playing() && !self.frozen
+    }
+
+    /// What the player's had since the world was made that a minigame's
+    /// leaderboards don't allow: flying, through walls or not, and the
+    /// spawn menu's things and tools. None: nothing, the game counts.
+    pub fn helped(&self) -> Option<String> {
+        let by: Vec<&str> = [(self.used_noclip, "noclip"), (self.used_fly, "flying"), (self.used_spawn, "the spawn menu")].into_iter().filter(|(used, _)| *used).map(|(_, what)| what).collect();
+        match by[..] {
+            [] => None,
+            [one] => Some(format!("with {one}")),
+            [ref most @ .., last] => Some(format!("with {} and {last}", most.join(", "))),
+        }
     }
 }
 
@@ -1820,6 +1835,7 @@ pub(crate) fn regenerate(
     game.win_dialog = false;
     game.elapsed = 0.0;
     game.used_noclip = player.mode == MoveMode::Noclip;
+    game.used_fly = player.mode == MoveMode::Fly;
     game.used_hints = game.show_path;
     game.used_spawn = false;
 
@@ -1940,6 +1956,9 @@ fn game_clock(
     game.elapsed += time.delta_secs();
     if player.mode == MoveMode::Noclip {
         game.used_noclip = true;
+    }
+    if player.mode == MoveMode::Fly {
+        game.used_fly = true;
     }
     if game.show_path {
         game.used_hints = true;
@@ -2250,5 +2269,15 @@ mod tests {
         w.resource_mut::<GameState>().spawn_aside = true;
         assert_eq!(press(&mut w, KeyCode::Escape), (false, false));
         assert!(!w.resource::<GameState>().menu_open);
+    }
+
+    #[test]
+    fn what_keeps_a_game_off_the_leaderboards_is_said_by_name() {
+        let had = |noclip: bool, fly: bool, spawn: bool| GameState { used_noclip: noclip, used_fly: fly, used_spawn: spawn, ..default() }.helped();
+        assert_eq!(had(false, false, false), None);
+        // Flying counts, as flying through walls does.
+        assert_eq!(had(false, true, false).as_deref(), Some("with flying"));
+        assert_eq!(had(true, false, true).as_deref(), Some("with noclip and the spawn menu"));
+        assert_eq!(had(true, true, true).as_deref(), Some("with noclip, flying and the spawn menu"));
     }
 }

@@ -45,12 +45,17 @@
 //!   feel, felling those it reaches), grow (FRAME: the trees felled grow
 //!   again then), game
 //!   (goal|skirmish|flags, or ctf: what the world's played as, see
-//!   `modes`; or a minigame, chopsticks|golf|crates, see `minigames`:
+//!   `modes`; or a minigame, chopsticks|golf|crates|marbles, see `minigames`:
 //!   boxwidth, boxheight (m), throwers (how many walkers), distance (m),
 //!   platform (m), cratesize (m), density (crates a second over 10 x 10 m),
 //!   limit (s; 0: none, survival), intro (0: rocket golf without its
 //!   opening), fragments (1: the crates break as crates do), survival
 //!   (standard|hard|grudge|impossible: Chopsticks set up as that one);
+//!   marbles: arena (m, the hall each way), hall (m, how high), ramp (m,
+//!   the slope along the walls' feet), tubes (along each wall), ballwidth
+//!   (m), ballspeed (m/s), ballrate (a second), aimed (0 to 1: the share
+//!   shot at the player), vanish (0: the balls stay), persist (s),
+//!   mostballs (at once);
 //!   between two teams: units (how many each has, or B,R for blue
 //!   and red), initial (the share there from the start), over (s: the rest
 //!   arrive over so long), mix (kind:weight,... what they are, e.g.
@@ -281,7 +286,9 @@
 //!   (m/s), cloudheight (m), skydepth (0 to 1: deeper overhead), noon (the
 //!   sun's height then, degrees), sunrise (degrees round from the east),
 //!   sunlight / moonlight / skylight (times as bright), sunsize / moonsize
-//!   (times as big), stars (how many), near (m: how near the main
+//!   (times as big), stars (how many), starshape (round|square|diamond|
+//!   four|five), starsize (times as big), cloudcolor (R,G,B, each 0 to 1),
+//!   near (m: how near the main
 //!   view a building's drawn in full; 0, every one as from afar), dash
 //!   (off, or on going
 //!   lookkeys|facing|look|keys), ragdolls (0|1: creatures and the player
@@ -1117,6 +1124,14 @@ fn apply_preset(
             ("platform", &mut mini.crates.platform),
             ("cratesize", &mut mini.crates.size),
             ("density", &mut mini.crates.density),
+            ("arena", &mut mini.marbles.arena),
+            ("hall", &mut mini.marbles.height),
+            ("ramp", &mut mini.marbles.ramp),
+            ("ballwidth", &mut mini.marbles.size),
+            ("ballspeed", &mut mini.marbles.speed),
+            ("ballrate", &mut mini.marbles.rate),
+            ("aimed", &mut mini.marbles.aimed),
+            ("persist", &mut mini.marbles.persist),
         ] {
             if let Some(n) = shot.num(key) {
                 *value = n;
@@ -1126,10 +1141,19 @@ fn apply_preset(
             mini.chopsticks.walkers = n as u32;
         }
         if let Some(n) = shot.num("limit") {
-            (mini.chopsticks.timed, mini.crates.timed) = (n > 0.0, n > 0.0);
+            (mini.chopsticks.timed, mini.crates.timed, mini.marbles.timed) = (n > 0.0, n > 0.0, n > 0.0);
             if n > 0.0 {
-                (mini.chopsticks.time, mini.crates.time) = (n, n);
+                (mini.chopsticks.time, mini.crates.time, mini.marbles.time) = (n, n, n);
             }
+        }
+        if let Some(n) = shot.num("tubes") {
+            mini.marbles.tubes = n as u32;
+        }
+        if let Some(n) = shot.num("mostballs") {
+            mini.marbles.most = n as u32;
+        }
+        if let Some(n) = shot.num("vanish") {
+            mini.marbles.vanish = n != 0.0;
         }
         if let Some(n) = shot.num("intro") {
             mini.intro = n != 0.0;
@@ -1447,13 +1471,23 @@ fn apply_preset(
         player_settings.sky = preset.settings();
     }
     let sky = &mut player_settings.sky;
-    for (key, value) in [("clouds", &mut sky.clouds), ("wind", &mut sky.wind), ("cloudheight", &mut sky.cloud_height), ("skydepth", &mut sky.depth), ("noon", &mut sky.noon), ("sunrise", &mut sky.sunrise), ("sunlight", &mut sky.sunlight), ("moonlight", &mut sky.moonlight), ("skylight", &mut sky.skylight), ("sunsize", &mut sky.sun_size), ("moonsize", &mut sky.moon_size)] {
+    for (key, value) in [("clouds", &mut sky.clouds), ("wind", &mut sky.wind), ("cloudheight", &mut sky.cloud_height), ("skydepth", &mut sky.depth), ("noon", &mut sky.noon), ("sunrise", &mut sky.sunrise), ("sunlight", &mut sky.sunlight), ("moonlight", &mut sky.moonlight), ("skylight", &mut sky.skylight), ("sunsize", &mut sky.sun_size), ("moonsize", &mut sky.moon_size), ("starsize", &mut sky.star_size)] {
         if let Some(n) = shot.num(key) {
             *value = n;
         }
     }
     if let Some(n) = shot.num("stars") {
         sky.stars = n as u32;
+    }
+    if let Some(shape) = shot.get("starshape").and_then(|v| crate::sky::StarShape::ALL.into_iter().find(|s| s.name().to_lowercase().starts_with(&v.to_lowercase()))) {
+        sky.star_shape = shape;
+    }
+    // (A colour: R,G,B, each 0 to 1.)
+    if let Some(v) = shot.get("cloudcolor") {
+        let parts: Vec<f32> = v.split(',').filter_map(|c| c.parse().ok()).collect();
+        if let [r, g, b] = parts[..] {
+            sky.cloud_color = [r, g, b];
+        }
     }
     if let Some((start, end)) = shot.get("fog").and_then(|v| v.split_once(','))
         && let (Ok(start), Ok(end)) = (start.parse(), end.parse())

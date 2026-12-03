@@ -1249,7 +1249,12 @@ fn suffer(
     // (Between two teams, the player comes back at their team's base.)
     let teams = teams.and_then(|m| m.home());
     combat.flash = (combat.flash - dt).max(0.0);
-    combat.died = (combat.died - dt).max(0.0);
+    // (Whoever lies dead lies there while the world stands still: paused,
+    // or behind a menu or how a game came out. They're back once it goes
+    // on.)
+    if game.simulating() || !player.dead {
+        combat.died = (combat.died - dt).max(0.0);
+    }
     combat.grace = (combat.grace - dt).max(0.0);
     combat.hurt_through(fall_damage(player.landed, &settings));
     // Fallen off the world (or got under the ground of a planetoid), with

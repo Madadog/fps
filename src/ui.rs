@@ -2179,6 +2179,54 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
             });
             leaderboard(ui, records, Board::Golf, "fewest rockets, then least time");
         }
+        Mode::Marbles => {
+            type M = minigames::Marbles;
+            let c = &mut m.mini.marbles;
+            egui::Grid::new("marbles_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                row(ui, "Time limit", |ui| limit(ui, &mut c.timed, &mut c.time));
+                row(ui, "Hall", |ui| {
+                    ui.add(egui::Slider::new(&mut c.arena, M::ARENA.0..=M::ARENA.1).custom_formatter(|v, _| format!("{v:.0} × {v:.0} m")).text("of floor"));
+                });
+                row(ui, "Ceiling", |ui| {
+                    ui.add(egui::Slider::new(&mut c.height, M::HEIGHT.0..=M::HEIGHT.1).custom_formatter(|v, _| format!("{v:.0} m")).text("up"))
+                        .on_hover_text("Higher than set, if the tubes need the room over the slope");
+                });
+                row(ui, "Slope", |ui| {
+                    ui.add(egui::Slider::new(&mut c.ramp, M::RAMP.0..=M::RAMP.1).custom_formatter(metres).text("high along the walls' feet (0: none)"));
+                });
+                row(ui, "Tubes", |ui| {
+                    ui.add(egui::Slider::new(&mut c.tubes, M::TUBES.0..=M::TUBES.1).text("along each wall")).on_hover_text("Fewer than set, if there isn't room for so many");
+                });
+                row(ui, "Ball size", |ui| {
+                    ui.add(egui::Slider::new(&mut c.size, M::SIZE.0..=M::SIZE.1).custom_formatter(metres).text("across"));
+                });
+                row(ui, "Speed", |ui| {
+                    ui.add(egui::Slider::new(&mut c.speed, M::SPEED.0..=M::SPEED.1).custom_formatter(|v, _| format!("{v:.0} m/s")).text("out of the tubes"));
+                });
+                row(ui, "Balls", |ui| {
+                    ui.add(egui::Slider::new(&mut c.rate, M::RATE.0..=M::RATE.1).logarithmic(true).custom_formatter(|v, _| format!("{v:.1}")).text("a second"));
+                });
+                row(ui, "Aimed", |ui| {
+                    ui.add(egui::Slider::new(&mut c.aimed, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of them shot at you"));
+                });
+                row(ui, "Balls go", |ui| {
+                    ui.horizontal(|ui| {
+                        switch(ui, &mut c.vanish).on_hover_text("Off, they stay where they come to rest, in the way");
+                        let slider = egui::Slider::new(&mut c.persist, M::PERSIST.0..=M::PERSIST.1).custom_formatter(|v, _| format!("{v:.0} s"));
+                        ui.add_enabled(c.vanish, slider.text(if c.vanish { "after they're shot out" } else { "never: they stay" }));
+                    });
+                });
+                row(ui, "At most", |ui| {
+                    ui.add(egui::Slider::new(&mut c.most, M::MOST.0..=M::MOST.1).text("balls at once (then the oldest goes)"));
+                });
+            });
+            if c.timed {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Played to a time limit, there's no leaderboard: untick the limit.").small());
+            } else {
+                leaderboard(ui, records, Board::Marbles, "with no time limit");
+            }
+        }
         _ => {
             let c = &mut m.mini.crates;
             egui::Grid::new("crates_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -2214,8 +2262,8 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
             "Played with the button below, from this page: Generate on any other makes a world for the game mode last picked. A \
              minigame makes its own world, whatever the World page says (that's left as it is), puts no creatures, vehicles or \
              pickups in it but its own, and lends you what it's played with: your own weapons and settings are back with the \
-             next world. The leaderboards are saved, and there the next time you play; a game in which you flew through walls, \
-             spawned anything or used a tool of the spawn menu's (driving a creature too), doesn't go on them.",
+             next world. The leaderboards are saved, and there the next time you play; a game in which you flew (through walls \
+             or not), spawned anything or used a tool of the spawn menu's (driving a creature too), doesn't go on them.",
         )
         .small()
         .weak(),
@@ -2256,6 +2304,7 @@ fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameSta
         (_, true) => ("Survived!", format!("You lasted the whole {time}")),
         (Mode::Chopsticks, false) => ("Skewered", format!("You lasted {time}")),
         (_, false) if outcome.fell => ("Overboard", format!("You lasted {time}, then fell off")),
+        (Mode::Marbles, false) => ("Bowled over", format!("You lasted {time}")),
         (_, false) => ("Flattened", format!("You lasted {time}")),
     };
     // (The best on its board, if it has one.)
@@ -2272,13 +2321,7 @@ fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameSta
         if let Some(preset) = preset {
             ui.label(format!("Survival: {}", preset.name()));
         }
-        let helped = match (game.used_noclip, game.used_spawn) {
-            (true, true) => Some("with noclip and the spawn menu"),
-            (true, false) => Some("with noclip"),
-            (false, true) => Some("with the spawn menu"),
-            _ => None,
-        };
-        if let Some(helped) = helped {
+        if let Some(helped) = game.helped() {
             ui.label(egui::RichText::new(if play.board.is_some() { format!("({helped}: not on the leaderboard)") } else { format!("({helped})") }).weak());
         }
         match (outcome.place, record) {
@@ -2877,6 +2920,9 @@ fn sky_settings(ui: &mut egui::Ui, s: &mut SkySettings) {
             let height = egui::Slider::new(&mut s.cloud_height, 100.0..=4000.0).suffix(" m").text("over the highest ground").logarithmic(true);
             ui.add_enabled(s.clouds > 0.0, height);
         });
+        row(ui, "Cloud colour", |ui| {
+            ui.horizontal(|ui| colour(ui, &mut s.cloud_color, "by day (greyer closed in, dark by night)"));
+        });
         row(ui, "Deeper overhead", |ui| {
             ui.add(egui::Slider::new(&mut s.depth, 0.0..=1.0).text("all one colour … much deeper").fixed_decimals(2));
         });
@@ -2924,6 +2970,16 @@ fn sky_settings(ui: &mut egui::Ui, s: &mut SkySettings) {
         });
         row(ui, "Stars", |ui| {
             ui.add(egui::Slider::new(&mut s.stars, 0..=5000));
+        });
+        row(ui, "Star shape", |ui| {
+            ui.horizontal(|ui| {
+                for shape in crate::sky::StarShape::ALL {
+                    ui.selectable_value(&mut s.star_shape, shape, shape.name());
+                }
+            });
+        });
+        row(ui, "Star size", |ui| {
+            ui.add(egui::Slider::new(&mut s.star_size, 0.3..=8.0).prefix("×").text("as big").logarithmic(true).fixed_decimals(2));
         });
     });
     note(

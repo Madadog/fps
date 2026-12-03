@@ -34,6 +34,15 @@
 //! ([`Props::smash`]); one that lands on the player hurts by how big it
 //! is and how fast it came ([`BLOW`]). It's won by living to the time
 //! limit (or goes on until the player's killed, or falls off).
+//!
+//! Marbles: a hall (a flat world, walled and roofed) with a slope along
+//! the foot of every wall and tubes out of the walls all round; great
+//! steel balls are shot out of the tubes, some at the player, and roll
+//! and bounce about the hall, back off the slopes. One that runs into
+//! the player hurts by how big it is and how fast it came ([`ROLLED`]).
+//! They're gone after a while, or stay (the settings say; no more than
+//! so many at once: then the oldest goes). It's won by living to the
+//! time limit, or goes on until the player's killed.
 
 use bevy::prelude::*;
 
@@ -42,6 +51,7 @@ use std::path::PathBuf;
 
 use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, CreatureSet, EnemySettings, Side, Species, Who};
+use crate::effects::{Burst, Effects};
 use crate::explosives::{self, ShellAssets, ShellKind};
 use crate::javelin::{self, Throw};
 use crate::maze::Rng;
@@ -83,6 +93,10 @@ const JAVELINS: (f32, f32, f32, f32) = (45.0, 3.0, 2.5, 40.0);
 const ROCKETS: (f32, f32, f32) = (0.5, 0.5, 6.0);
 const WIDE: f32 = 1.0;
 const HARM: (f32, f32) = (30.0, 40.0);
+/// How long after a game's won or lost all stops, with how it came out
+/// shown (s): whoever was killed has fallen a little by then, away from
+/// what did it, not still standing as they were.
+pub const PAUSE: f32 = 0.1;
 /// Rocket golf: how far apart the planetoids are (m: as far as the World
 /// page's slider goes), how hard a blast throws (m/s: likewise), and how
 /// long the opening looks at the goal, then takes to fly to the player's
@@ -100,6 +114,18 @@ pub const BLOW: f32 = 4.0;
 /// How far past the ground's edge their middles may come down (m: no
 /// corner of it is safe).
 pub const PAST: f32 = 0.5;
+/// Marbles: a ball has to be coming at whoever it touches this fast to
+/// hurt (m/s), and hurts so much for each m/s of that and each metre it's
+/// across; it doesn't hurt the same one again for this long (s); how
+/// much wider than a ball its tube is; how far to either side of straight
+/// out of its tube one may be shot (the cosine of it); and how far off
+/// its mark, shot at someone (m, for each 10 m off they are).
+const ROLLING: f32 = 2.5;
+pub const ROLLED: f32 = 5.0;
+const AGAIN: f32 = 0.6;
+const BORE: f32 = 1.12;
+const SWEEP: f32 = 0.35;
+const STRAY: f32 = 0.6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Chopsticks {
@@ -129,11 +155,126 @@ pub struct Crates {
     pub fragments: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Marbles {
+    pub timed: bool,
+    pub time: f32,
+    /// The hall: how big each way, and how high (m); and how high the
+    /// slope along the foot of its walls is (m; 0: none).
+    pub arena: f32,
+    pub height: f32,
+    pub ramp: f32,
+    /// How many tubes there are along each wall.
+    pub tubes: u32,
+    /// The balls: how big across (m), how fast they're shot out (m/s),
+    /// how many a second, and the share of them shot at the player (the
+    /// rest straight out of their tubes, or nearly).
+    pub size: f32,
+    pub speed: f32,
+    pub rate: f32,
+    pub aimed: f32,
+    /// A ball's gone `persist` seconds after it's shot out (not: it
+    /// stays); and there are never more than `most` at once (the oldest
+    /// goes).
+    pub vanish: bool,
+    pub persist: f32,
+    pub most: u32,
+}
+
+impl Marbles {
+    /// The least and the most of each (as the menu's sliders have them).
+    pub const ARENA: (f32, f32) = (12.0, 60.0);
+    pub const HEIGHT: (f32, f32) = (5.0, 20.0);
+    pub const RAMP: (f32, f32) = (0.0, 4.0);
+    pub const TUBES: (u32, u32) = (1, 8);
+    pub const SIZE: (f32, f32) = (0.6, 3.0);
+    pub const SPEED: (f32, f32) = (4.0, 40.0);
+    pub const RATE: (f32, f32) = (0.2, 6.0);
+    pub const PERSIST: (f32, f32) = (2.0, 60.0);
+    pub const MOST: (u32, u32) = (5, 120);
+
+    /// As the menu's sliders would have it; and what has to fit, made to:
+    /// the slope no higher than a quarter of the hall is wide, the hall
+    /// high enough for the tubes over the slope, no more tubes along a
+    /// wall than there's room for.
+    fn kept(self) -> Marbles {
+        let within = |v: f32, (lo, hi): (f32, f32)| v.clamp(lo, hi);
+        let (arena, size) = (within(self.arena, Self::ARENA), within(self.size, Self::SIZE));
+        let ramp = within(self.ramp, Self::RAMP).min(arena * 0.25);
+        Marbles {
+            time: self.time.clamp(5.0, 3600.0),
+            arena,
+            height: within(self.height, Self::HEIGHT).max(ramp + 1.3 * size + 1.5),
+            ramp,
+            tubes: self.tubes.clamp(Self::TUBES.0, Self::TUBES.1).min((arena / (1.5 * size)) as u32).max(1),
+            size,
+            speed: within(self.speed, Self::SPEED),
+            rate: within(self.rate, Self::RATE),
+            aimed: self.aimed.clamp(0.0, 1.0),
+            persist: within(self.persist, Self::PERSIST),
+            most: self.most.clamp(Self::MOST.0, Self::MOST.1),
+            ..self
+        }
+    }
+
+    /// The hall it's played in.
+    fn hall(self) -> FlatSettings {
+        FlatSettings {
+            width: self.arena,
+            length: self.arena,
+            surface: procedural::Surface::Concrete,
+            walls: true,
+            ceiling: true,
+            height: self.height,
+            skirt: self.ramp,
+            tubes: self.tubes,
+            bore: self.size * BORE,
+            ..FlatSettings::default()
+        }
+    }
+}
+
+/// A ball in play: its prop, how long since it was shot out (s), how it
+/// was going a frame ago, and how long until it may hurt again (s).
+struct Marble {
+    prop: Entity,
+    age: f32,
+    vel: Vec3,
+    spent: f32,
+}
+
+/// Which way a ball's shot out of a tube pointing `inward` at `mouth`:
+/// at `target` if that's given (where whoever it's for will be), as near
+/// as a tube can turn it; else straight out. `stray` (each -1 to 1) puts
+/// it a little off, either way.
+pub fn shot(mouth: Vec3, inward: Vec3, target: Option<Vec3>, stray: Vec3) -> Vec3 {
+    let Some(target) = target else { return (inward + stray * 0.12).normalize_or(inward) };
+    let far = mouth.distance(target);
+    let way = (target + stray * (STRAY * far / 10.0) - mouth).normalize_or(inward);
+    // (No further round than the tube lets it: turned back towards
+    // straight out, if it's more.)
+    if way.dot(inward) >= SWEEP {
+        return way;
+    }
+    let across = (way - inward * way.dot(inward)).normalize_or_zero();
+    (inward * SWEEP + across * (1.0 - SWEEP * SWEEP).sqrt()).normalize_or(inward)
+}
+
+/// How near the middle of a ball at `at` is to the upright line from
+/// `foot` to `head`, and which way that is from the ball.
+fn nearest(at: Vec3, foot: Vec3, head: Vec3) -> (f32, Vec3) {
+    let along = head - foot;
+    let t = ((at - foot).dot(along) / along.length_squared().max(1e-6)).clamp(0.0, 1.0);
+    let to = foot + along * t - at;
+    (to.length(), to.normalize_or(Vec3::Y))
+}
+
 /// The minigames' settings (part of [`ModeSettings`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub chopsticks: Chopsticks,
     pub crates: Crates,
+    pub marbles: Marbles,
     /// Rocket golf opens with a look at the goal.
     pub intro: bool,
 }
@@ -143,6 +284,7 @@ impl Default for Settings {
         Settings {
             chopsticks: Chopsticks { width: 5.0, height: 3.0, timed: true, time: 60.0, walkers: 4, distance: 18.0 },
             crates: Crates { timed: true, time: 60.0, platform: 10.0, size: 1.0, density: 2.0, fragments: false },
+            marbles: Marbles { timed: true, time: 60.0, arena: 24.0, height: 8.0, ramp: 2.0, tubes: 3, size: 1.6, speed: 14.0, rate: 1.0, aimed: 0.5, vanish: true, persist: 12.0, most: 40 },
             intro: true,
         }
     }
@@ -266,6 +408,10 @@ pub fn tailored(mode: &ModeSettings, s: &MazeSettings) -> Option<MazeSettings> {
             let c = mode.mini.crates.kept();
             p.kind = Kind::Flat;
             p.flat = FlatSettings { width: c.platform, length: c.platform, walls: false, ceiling: false, ..FlatSettings::default() };
+        }
+        Mode::Marbles => {
+            p.kind = Kind::Flat;
+            p.flat = mode.mini.marbles.kept().hall();
         }
         _ => {}
     }
@@ -403,7 +549,7 @@ pub fn dress(mode: &ModeSettings, w: &mut procedural::World, seed: u64) {
             let up = w.pull.up(from);
             w.facing = ((to - from) - up * (to - from).dot(up)).normalize_or(w.facing);
         }
-        Mode::Crates => {
+        Mode::Crates | Mode::Marbles => {
             if let Some(start) = w.nav.nearest(Vec3::ZERO) {
                 w.start = start;
             }
@@ -427,7 +573,8 @@ pub struct Outcome {
 
 /// A board of best results: one for each of Chopsticks' [`Preset`]s, one
 /// for Chopsticks with no time limit set up any other way, one for raining
-/// crates with no time limit, and rocket golf's.
+/// crates with no time limit, rocket golf's, and one for marbles with no
+/// time limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Board {
     Standard,
@@ -437,10 +584,11 @@ pub enum Board {
     Chopsticks,
     Crates,
     Golf,
+    Marbles,
 }
 
 impl Board {
-    pub const ALL: [Board; 7] = [Board::Standard, Board::Hard, Board::Grudge, Board::Impossible, Board::Chopsticks, Board::Crates, Board::Golf];
+    pub const ALL: [Board; 8] = [Board::Standard, Board::Hard, Board::Grudge, Board::Impossible, Board::Chopsticks, Board::Crates, Board::Golf, Board::Marbles];
 
     /// What it's called where they're saved.
     fn key(self) -> &'static str {
@@ -452,6 +600,7 @@ impl Board {
             Board::Chopsticks => "chopsticks",
             Board::Crates => "crates",
             Board::Golf => "golf",
+            Board::Marbles => "marbles",
         }
     }
 
@@ -646,6 +795,8 @@ pub struct Play {
     /// How long it's to be lasted (s; none: until the player's killed).
     pub limit: Option<f32>,
     pub over: Option<Outcome>,
+    /// Over, and how long until all stops for it to be shown (s).
+    ending: Option<f32>,
     /// Rocket golf's opening: how long it's been going (s).
     pub intro: Option<f32>,
     pub cage: Option<Cage>,
@@ -658,6 +809,9 @@ pub struct Play {
     barrage: (f32, f32),
     chopsticks: Option<Chopsticks>,
     crates: Option<Crates>,
+    marbles: Option<Marbles>,
+    /// The balls in play, the oldest first.
+    rolling: Vec<Marble>,
     /// The crates in the air, and how big each is; how many are owed
     /// (part of one); where they come from.
     falling: Vec<(Entity, f32)>,
@@ -686,7 +840,7 @@ impl Play {
             },
         };
         let out = if self.out > 0.0 { format!(", out {:.1} s", self.out) } else { String::new() };
-        format!("{:?}: {state}, {} falling, {rockets} rockets{out}", self.mode, self.falling.len())
+        format!("{:?}: {state}, {} falling, {rockets} rockets{out}", self.mode, self.falling.len() + self.rolling.len())
     }
 }
 
@@ -767,6 +921,10 @@ fn begin(
             let c = mode.mini.crates.kept();
             (play.crates, play.limit, play.board) = (Some(c), c.timed.then_some(c.time), (!c.timed).then_some(Board::Crates));
         }
+        Mode::Marbles => {
+            let c = mode.mini.marbles.kept();
+            (play.marbles, play.limit, play.board) = (Some(c), c.timed.then_some(c.time), (!c.timed).then_some(Board::Marbles));
+        }
         _ => {}
     }
 }
@@ -825,7 +983,7 @@ fn run(
     (mut play, mut records): (ResMut<Play>, ResMut<Records>),
     (mut player, mut combat, mut settings): (ResMut<Player>, ResMut<Combat>, ResMut<PlayerSettings>),
     (mut props, assets, mut meshes): (ResMut<Props>, Option<Res<PropAssets>>, ResMut<Assets<Mesh>>),
-    (mut sfx, mut sky): (ResMut<Sfx>, ResMut<Sky>),
+    (mut sfx, mut sky, mut effects): (ResMut<Sfx>, ResMut<Sky>, ResMut<Effects>),
     (mut world, look, shells): (ResMut<CollisionWorld>, Option<Res<JavelinLook>>, Option<Res<ShellAssets>>),
     mut creatures: Query<&mut Creature>,
     boxes: Query<&Prop>,
@@ -855,7 +1013,7 @@ fn run(
     // and stops there with its dialog up).
     if play.mode == Mode::Golf {
         if let (None, Some(time)) = (play.over, game.won) {
-            let place = play.board.filter(|_| !game.used_noclip && !game.used_spawn).and_then(|b| records.enter(b, Entry { time, rockets: combat.rockets }));
+            let place = play.board.filter(|_| game.helped().is_none()).and_then(|b| records.enter(b, Entry { time, rockets: combat.rockets }));
             play.over = Some(Outcome { won: true, time, rockets: combat.rockets, place, fell: false });
         }
         return;
@@ -871,15 +1029,15 @@ fn run(
         let fell = play.mode == Mode::Crates && player.pos.y < -4.0;
         if died || fell {
             // (With no limit, however long it was is what counts; not
-            // for whoever flew through walls, or had the spawn menu out.)
-            let place = play.board.filter(|_| !game.used_noclip && !game.used_spawn).and_then(|b| records.enter(b, Entry { time: elapsed, rockets: 0 }));
+            // for whoever flew, or used the spawn menu.)
+            let place = play.board.filter(|_| game.helped().is_none()).and_then(|b| records.enter(b, Entry { time: elapsed, rockets: 0 }));
             over = Some(Outcome { won: false, time: elapsed, rockets: 0, place, fell: fell && !died });
         } else if play.limit.is_some_and(|limit| elapsed >= limit) {
             over = Some(Outcome { won: true, time: elapsed, rockets: 0, place: None, fell: false });
         }
         if let Some(outcome) = over {
-            play.over = Some(outcome);
-            (game.won, game.win_dialog) = (Some(elapsed), true);
+            // (Its end's shown a moment on: [`PAUSE`].)
+            (play.over, play.ending) = (Some(outcome), Some(PAUSE));
             // (Lost: the same tune, slow and low.)
             sfx.cue(Sound::Win, None, 1.0, if outcome.won { 1.0 } else { 0.6 });
             // The walkers stand down, and what's in the air is gone.
@@ -892,11 +1050,21 @@ fn run(
             for (e, _) in play.falling.drain(..) {
                 props.smash(e, Vec3::ZERO);
             }
+            // (The balls roll on to a stop, where they are.)
+            play.rolling.clear();
             player.hunted = false;
             return;
         }
     }
     if play.over.is_some() {
+        // Over: all stops, with how it came out shown, a moment after.
+        if let Some(left) = play.ending {
+            let left = left - time.delta_secs();
+            play.ending = (left > 0.0).then_some(left);
+            if left <= 0.0 {
+                (game.won, game.win_dialog) = (play.over.map(|o| o.time), true);
+            }
+        }
         return;
     }
     match play.mode {
@@ -998,6 +1166,68 @@ fn run(
             }
             play.falling = kept;
         }
+        Mode::Marbles => {
+            let (Some(c), Some(assets)) = (play.marbles, assets) else { return };
+            let rng = play.rng.get_or_insert_with(|| Rng::new(1));
+            let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+            let radius = 0.5 * c.size;
+            // More of them, out of whichever tube: at where the player
+            // will be when it gets there, or straight out.
+            let mouths = match &current.level {
+                Level::Procedural(_) => current.settings.procedural.flat.mouths(),
+                _ => Vec::new(),
+            };
+            play.owed += c.rate * dt;
+            while play.owed >= 1.0 && !mouths.is_empty() {
+                play.owed -= 1.0;
+                let (mouth, inward) = mouths[rng.below(mouths.len())];
+                let stray = Vec3::new(unit(rng), unit(rng), unit(rng)) * 2.0 - Vec3::ONE;
+                let target = (unit(rng) < c.aimed && !player.dead).then(|| player.pos + player.vel * (mouth.distance(player.pos) / c.speed));
+                let vel = shot(mouth, inward, target, stray) * c.speed;
+                // (From inside its tube.)
+                let from = mouth - inward * radius;
+                let turned = Quat::from_euler(EulerRot::YXZ, unit(rng) * std::f32::consts::TAU, unit(rng) * std::f32::consts::TAU, 0.0);
+                let prop = crate::props::launch(&mut commands, &assets, &mut meshes, &mut props, crate::physics::Shape::Ball(radius), crate::physics::Stuff::Steel, (from, turned), vel);
+                play.rolling.push(Marble { prop, age: 0.0, vel, spent: 0.0 });
+                sfx.cue(Sound::GravityPunt, Some(mouth), 0.8, (1.1 - 0.15 * c.size).clamp(0.6, 1.0) + 0.1 * unit(rng));
+                effects.burst(Burst::Dust, mouth, inward);
+            }
+            // Those in play: one that runs into the player hurts (and
+            // knocks them on); one that's had its time goes, as does the
+            // oldest of more than there may be.
+            let (foot, head) = (player.pos - player.up() * player.half(), player.pos + player.up() * player.half());
+            let over = play.rolling.len().saturating_sub(c.most as usize);
+            let mut kept = Vec::with_capacity(play.rolling.len());
+            for (k, mut m) in std::mem::take(&mut play.rolling).into_iter().enumerate() {
+                // (Just made: not in the simulation yet.)
+                let Ok(prop) = boxes.get(m.prop) else {
+                    kept.push(m);
+                    continue;
+                };
+                let Some((at, _)) = props.physics.pose(prop.body) else { continue };
+                let vel = props.physics.velocity_at(prop.body, at);
+                (m.age, m.spent) = (m.age + dt, m.spent - dt);
+                if k < over || (c.vanish && m.age >= c.persist) {
+                    commands.entity(m.prop).despawn();
+                    effects.burst(Burst::Sparks, at, Vec3::Y);
+                    continue;
+                }
+                // (As it was going before it met them, if it has: the
+                // simulation's turned it back by now.)
+                let (gap, to) = nearest(at, foot, head);
+                let closing = (vel - player.vel).dot(to).max((m.vel - player.vel).dot(to));
+                if m.spent <= 0.0 && !player.dead && gap < radius + RADIUS + 0.12 && closing > ROLLING {
+                    combat.hurt(ROLLED * closing * c.size);
+                    // (Thrown on ahead of it, clear of it.)
+                    let up = player.up();
+                    player.vel += to * closing + up * 2.0;
+                    m.spent = AGAIN;
+                }
+                m.vel = vel;
+                kept.push(m);
+            }
+            play.rolling = kept;
+        }
         _ => {}
     }
 }
@@ -1087,7 +1317,7 @@ mod tests {
         let asked = MazeSettings::default();
         let mut mode = ModeSettings::default();
         assert!(tailored(&mode, &asked).is_none());
-        for (game, kind) in [(Mode::Chopsticks, Kind::Terrain), (Mode::Golf, Kind::Planetoids), (Mode::Crates, Kind::Flat)] {
+        for (game, kind) in [(Mode::Chopsticks, Kind::Terrain), (Mode::Golf, Kind::Planetoids), (Mode::Crates, Kind::Flat), (Mode::Marbles, Kind::Flat)] {
             mode.mode = game;
             let t = tailored(&mode, &asked).expect("a world of its own");
             assert!(t.category == Category::Procedural && t.procedural.kind == kind && !t.procedural.vehicles && t.seed == asked.seed);
@@ -1124,6 +1354,16 @@ mod tests {
                     // No beams, the planetoids far apart, and the goal on another one than the start.
                     assert!(!t.procedural.planetoids.bridges && t.procedural.planetoids.gap == GAP);
                     assert!(w.nav.path(w.start, w.goal).len() < 2 && start.distance(goal) > GAP, "the goal {} from the start", start.distance(goal));
+                }
+                Mode::Marbles => {
+                    // A hall: walled and roofed, a slope along its walls' feet, tubes out of them a ball goes through; the start in its middle.
+                    let (c, flat) = (mode.mini.marbles, &t.procedural.flat);
+                    assert!(flat.enclosed() && flat.width == c.arena && flat.length == c.arena && flat.height == c.height && flat.skirt == c.ramp && flat.bore > c.size);
+                    assert_eq!(flat.mouths().len(), 4 * c.tubes as usize);
+                    assert!(start.length() < 3.0 && start.y == 0.0, "{start}");
+                    let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+                    let up = |world: &mut CollisionWorld, x: f32| world.raycast_static(Vec3::new(x, 5.0, 0.0), Vec3::new(x, -1.0, 0.0)).map(|(t, _)| 5.0 - 6.0 * t);
+                    assert!(up(&mut world, 0.0).is_some_and(|y| y.abs() < 1e-3) && up(&mut world, 0.5 * c.arena - 0.5).is_some_and(|y| (y - (c.ramp - 0.5)).abs() < 1e-3));
                 }
                 _ => {
                     assert!(t.procedural.flat.width == 10.0 && t.procedural.flat.length == 10.0);
@@ -1238,5 +1478,53 @@ mod tests {
         assert!(!touches(Vec3::new(1.0, 1.0, 0.0), Quat::IDENTITY, half, foot, head, 0.4));
         // (Turned corner on, it reaches further.)
         assert!(touches(Vec3::new(1.0, 1.0, 0.0), Quat::from_rotation_y(std::f32::consts::FRAC_PI_4), half, foot, head, 0.4));
+    }
+
+    #[test]
+    fn marbles_settings_are_made_to_fit_the_hall() {
+        type M = Marbles;
+        let usual = Settings::default().marbles;
+        // As it starts, it's as the sliders have it: nothing to change.
+        assert_eq!(usual.kept(), usual);
+        // Great balls in a low hall: the hall's as high as the tubes need over the slope, and there are no more tubes than there's room for.
+        let tight = Marbles { arena: M::ARENA.0, height: M::HEIGHT.0, ramp: M::RAMP.1, size: M::SIZE.1, tubes: M::TUBES.1, ..usual }.kept();
+        assert!(tight.ramp == 3.0 && tight.height > tight.ramp + tight.size + 1.0 && tight.tubes == 2, "{tight:?}");
+        let hall = tight.hall();
+        let mouths = hall.mouths();
+        assert_eq!(mouths.len(), 8);
+        // (Each tube whole between the slope and the ceiling, and clear of the next one along.)
+        let wide = 0.5 * hall.bore;
+        assert!(mouths.iter().all(|(m, _)| m.y - wide > tight.ramp && m.y + wide < tight.height));
+        assert!(mouths[0].0.distance(mouths[1].0) > hall.bore + 0.3);
+        // With no time limit it has a board of its own, saved by its name.
+        assert!(Board::ALL.contains(&Board::Marbles) && Board::Marbles.key() == "marbles");
+    }
+
+    #[test]
+    fn a_ball_is_shot_at_its_mark_as_far_round_as_its_tube_turns() {
+        let (mouth, inward) = (Vec3::new(-12.0, 3.0, 0.0), Vec3::X);
+        // Straight out, more or less, with no one to aim at.
+        assert!(shot(mouth, inward, None, Vec3::ZERO) == inward && shot(mouth, inward, None, Vec3::new(1.0, -1.0, 1.0)).dot(inward) > 0.97);
+        // At whoever's in front of it: straight at them (a little off, with some stray).
+        let target = Vec3::new(0.0, 0.85, 5.0);
+        let way = shot(mouth, inward, Some(target), Vec3::ZERO);
+        assert!((way - (target - mouth).normalize()).length() < 1e-5 && (way.length() - 1.0).abs() < 1e-5);
+        let off = shot(mouth, inward, Some(target), Vec3::new(1.0, 0.0, -1.0));
+        assert!(off.dot(way) > 0.99 && off != way);
+        // At someone right along its own wall: only as far round as a tube turns, towards them.
+        let beside = shot(mouth, inward, Some(Vec3::new(-11.5, 0.85, 11.0)), Vec3::ZERO);
+        assert!((beside.dot(inward) - SWEEP).abs() < 1e-4 && beside.z > 0.8 && (beside.length() - 1.0).abs() < 1e-5, "{beside}");
+    }
+
+    #[test]
+    fn a_ball_is_as_near_as_its_middle_is_to_whoever_stands_there() {
+        let (foot, head) = (Vec3::new(1.0, 0.25, 0.0), Vec3::new(1.0, 1.45, 0.0));
+        // Beside them, level with their middle: straight across. Over their head: from above. On the floor by their feet: to their feet.
+        let (gap, to) = nearest(Vec3::new(3.0, 0.8, 0.0), foot, head);
+        assert!((gap - 2.0).abs() < 1e-5 && to == Vec3::NEG_X);
+        let (gap, to) = nearest(Vec3::new(1.0, 2.45, 0.0), foot, head);
+        assert!((gap - 1.0).abs() < 1e-5 && to == Vec3::NEG_Y);
+        let (gap, _) = nearest(Vec3::new(1.0, 0.0, 0.6), foot, head);
+        assert!((gap - 0.65).abs() < 1e-4);
     }
 }

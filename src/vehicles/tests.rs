@@ -5002,3 +5002,28 @@ fn a_car_towing_a_crate_on_a_rope_through_a_doorway_of_warps_takes_it_along() {
     let (at, car_at) = (world.physics.pose(towed).unwrap().0, v.pos);
     assert!(at.x > 105.0 && at.distance(car_at) < 6.5 && at.z.abs() < 1.5, "the crate's at {at}, the car at {car_at}");
 }
+
+#[test]
+fn a_scraps_fragments_are_where_they_were_on_the_vehicle() {
+    // A fragment's mesh is in a frame of its own, placed so in the vehicle's (a door swung on its hinge, a leg, a wheel); the scrap it's
+    // a piece of has its middle elsewhere, and may be turned (one that rolls). Wherever a corner of the mesh was on the vehicle, it is
+    // as the scrap's fragment, thrown from the scrap as it lies.
+    let frame = Transform::from_xyz(0.4, 0.9, -1.2).with_rotation(Quat::from_euler(EulerRot::YXZ, 0.7, -0.3, 0.2));
+    let centre = Vec3::new(0.8, 0.5, -1.0);
+    let made: Vec<WreckPiece> = vec![(Handle::default(), Vec3::new(0.1, 0.2, 0.3), Vec3::splat(0.1)), (Handle::default(), Vec3::new(-0.3, 0.0, 0.25), Vec3::splat(0.2))];
+    for turn in [Quat::IDENTITY, rolling()] {
+        let splinters = splinters_of(&made, &Handle::default(), frame, centre, turn);
+        assert_eq!(splinters.len(), 2);
+        for (s, (_, at, half)) in splinters.iter().zip(&made) {
+            assert_eq!(s.half, *half);
+            for corner in [*at, *at + Vec3::new(0.05, -0.02, 0.07), Vec3::ZERO] {
+                let thrown = centre + turn * (s.middle + s.placed.transform_point(corner));
+                assert!(thrown.distance(frame.transform_point(corner)) < 1e-5, "{corner}: {thrown}");
+            }
+            // (Its own middle is where it's thrown from.)
+            assert!(s.placed.transform_point(*at).length() < 1e-5);
+        }
+    }
+    // (A scrap that rolls is a cylinder about its own y: the vehicle's x, the way its wheels turn.)
+    assert!((rolling() * Vec3::Y).abs().distance(Vec3::X) < 1e-6);
+}

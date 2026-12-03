@@ -2,7 +2,9 @@
 //! and nothing else on it; walls round it and a ceiling over it if wanted.
 //! With both it's a hall, shut in and dark but for the lamps along its
 //! ceiling (their light baked: [`crate::lighting`]); with a ceiling alone, a
-//! roof on posts, open at the sides.
+//! roof on posts, open at the sides. The walls can have a slope along their
+//! feet, and tubes out of them, all round (a game's: the game's
+//! `minigames`; it's what comes out of the tubes).
 //!
 //! The floor's middle is the origin, its top at height 0. The start is at
 //! the near end (+z), looking down its length; the goal at the far end. A
@@ -137,11 +139,19 @@ pub struct FlatSettings {
     /// (m): no nearer than three quarters of the ceiling's height.
     pub lamps: bool,
     pub spacing: f32,
+    /// A slope along the foot of each wall, if there are walls: it rises
+    /// this far (m) to the wall, from as far out from it. None: 0.
+    pub skirt: f32,
+    /// Tubes out of the walls, if there are walls: so many along each,
+    /// this wide inside (m). They're only seen: what comes out of one is
+    /// whoever asked for them's to put there ([`mouths`]).
+    pub tubes: u32,
+    pub bore: f32,
 }
 
 impl Default for FlatSettings {
     fn default() -> Self {
-        Self { width: 120.0, length: 120.0, surface: Surface::default(), walls: false, ceiling: false, height: 6.0, lamps: true, spacing: 9.0 }
+        Self { width: 120.0, length: 120.0, surface: Surface::default(), walls: false, ceiling: false, height: 6.0, lamps: true, spacing: 9.0, skirt: 0.0, tubes: 0, bore: 1.0 }
     }
 }
 
@@ -160,6 +170,70 @@ impl FlatSettings {
             (false, true) => "Flat (roofed)",
             (false, false) => "Flat",
         }
+    }
+}
+
+/// How far a tube stands out of its wall (m), how thick its own wall is,
+/// and how many sides it's rounded with.
+const TUBE: (f32, f32, usize) = (0.7, 0.09, 16);
+
+impl FlatSettings {
+    /// The floor's size across and along, how high the walls and ceiling
+    /// are, and how high the slope along the walls' feet: as they're made
+    /// (within what they may be).
+    fn sized(&self) -> (f32, f32, f32, f32) {
+        let (width, length) = (self.width.clamp(5.0, 2000.0), self.length.clamp(5.0, 2000.0));
+        let height = self.height.clamp(2.5, 30.0);
+        let skirt = if self.walls { self.skirt.clamp(0.0, (width.min(length) * 0.25).min(height * 0.5)) } else { 0.0 };
+        (width, length, height, skirt)
+    }
+
+    /// The tubes out of the walls: the middle of each one's mouth, and
+    /// which way it points (level, straight out of its wall); as many
+    /// along each wall as asked, evenly, over the slope at its foot. None
+    /// without walls.
+    pub fn mouths(&self) -> Vec<(Vec3, Vec3)> {
+        if !self.walls || self.tubes == 0 {
+            return Vec::new();
+        }
+        let (width, length, height, skirt) = self.sized();
+        let outer = self.bore.max(0.1) * 0.5 + TUBE.1;
+        let y = (skirt + outer + 0.4).min(height - outer - 0.2).max(outer);
+        let (hx, hz) = (width * 0.5, length * 0.5);
+        let mut out = Vec::new();
+        // (Each wall: its middle, which way along it, how long, and which
+        // way is in.)
+        for (middle, along, far, inward) in [(Vec3::new(-hx, y, 0.0), Vec3::Z, length, Vec3::X), (Vec3::new(hx, y, 0.0), Vec3::Z, length, Vec3::NEG_X), (Vec3::new(0.0, y, -hz), Vec3::X, width, Vec3::Z), (Vec3::new(0.0, y, hz), Vec3::X, width, Vec3::NEG_Z)] {
+            for k in 0..self.tubes {
+                let t = (k as f32 + 0.5) / self.tubes as f32 - 0.5;
+                out.push((middle + along * (t * far) + inward * TUBE.0, inward));
+            }
+        }
+        out
+    }
+}
+
+/// A tube out of a wall, its mouth's middle at `mouth`, pointing `inward`
+/// (level), `bore` wide inside: steel outside, dark inside, black at its
+/// back. Only seen.
+fn tube(b: &mut Builder, mouth: Vec3, inward: Vec3, bore: f32) {
+    let (inner, outer) = (bore * 0.5, bore * 0.5 + TUBE.1);
+    let side = inward.cross(Vec3::Y);
+    let back = mouth - inward * TUBE.0;
+    let (steel, dark, black) = (srgb(0.5, 0.53, 0.58), srgb(0.12, 0.12, 0.14), srgb(0.02, 0.02, 0.025));
+    let out = |k: usize| {
+        let turn = std::f32::consts::TAU * k as f32 / TUBE.2 as f32;
+        side * turn.cos() + Vec3::Y * turn.sin()
+    };
+    for k in 0..TUBE.2 {
+        let (o0, o1) = (out(k), out(k + 1));
+        let facing = o0 + o1;
+        b.poly(Mat::Plain, &[back + o0 * outer, back + o1 * outer, mouth + o1 * outer, mouth + o0 * outer], facing, steel, Uv::World, false);
+        b.poly(Mat::Plain, &[back + o0 * inner, back + o1 * inner, mouth + o1 * inner, mouth + o0 * inner], -facing, dark, Uv::World, false);
+        b.poly(Mat::Plain, &[mouth + o0 * inner, mouth + o1 * inner, mouth + o1 * outer, mouth + o0 * outer], inward, scale(steel, 1.15), Uv::World, false);
+        // (Its back: just off the wall.)
+        let deep = back + inward * 0.01;
+        b.poly(Mat::Plain, &[deep, deep + o0 * inner, deep + o1 * inner], inward, black, Uv::World, false);
     }
 }
 
@@ -216,8 +290,7 @@ fn panel(b: &mut Builder, at: Vec3, size: f32, power: f32, space: u32) {
 }
 
 pub fn generate(s: &FlatSettings, _seed: u64) -> Result<World, String> {
-    let (width, length) = (s.width.clamp(5.0, 2000.0), s.length.clamp(5.0, 2000.0));
-    let height = s.height.clamp(2.5, 30.0);
+    let (width, length, height, skirt) = s.sized();
     let (hi, lo) = (Vec2::new(width, length) * 0.5, Vec2::new(width, length) * -0.5);
     let mut b = Builder::default();
     let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
@@ -284,6 +357,15 @@ pub fn generate(s: &FlatSettings, _seed: u64) -> Result<World, String> {
                 let (a, c) = (from + Vec3::Y * height, from + Vec3::Y * height + n * THICK);
                 sheet(&mut b, wall, a.min(c), along * far, n.abs() * THICK, Vec3::Y, true);
             }
+            // The slope along its foot: up to the wall from as far out
+            // as it's high (those of two walls meet in a corner, each
+            // going on through the other).
+            if skirt > 0.0 {
+                sheet(&mut b, (wall.0, scale(wall.1, 0.9)), from - n * skirt, along * far, (n + Vec3::Y) * skirt, Vec3::Y - n, true);
+            }
+        }
+        for (mouth, inward) in s.mouths() {
+            tube(&mut b, mouth, inward, s.bore.max(0.1));
         }
     }
 
@@ -336,11 +418,13 @@ pub fn generate(s: &FlatSettings, _seed: u64) -> Result<World, String> {
     }
 
     // Places to walk: a grid of them, each joined to those round it.
-    let along = |side: f32| ((((side - 2.0 * INSET) / APART / 2.0).round() as usize) * 2).clamp(2, MOST_ALONG);
+    // (Clear of the slope along the walls' feet.)
+    let inset = INSET + skirt;
+    let along = |side: f32| ((((side - 2.0 * inset) / APART / 2.0).round() as usize) * 2).clamp(2, MOST_ALONG);
     let (mx, mz) = (along(width), along(length));
     let mut nav = NavGraph::default();
     let at = |i: usize, j: usize| {
-        let (ilo, ihi) = (lo + INSET, hi - INSET);
+        let (ilo, ihi) = (lo + inset, hi - inset);
         p(ilo.x + (ihi.x - ilo.x) * i as f32 / mx as f32, 0.0, ilo.y + (ihi.y - ilo.y) * j as f32 / mz as f32)
     };
     for j in 0..=mz {
@@ -554,5 +638,38 @@ mod tests {
         // A post in each corner; open between them.
         assert!(blocked(&mut world, Vec3::new(-24.7, 2.0, 60.0), Vec3::new(-24.7, 2.0, 40.0)));
         assert!(!blocked(&mut world, Vec3::new(-12.0, 2.0, 60.0), Vec3::new(-12.0, 2.0, 40.0)));
+    }
+
+    #[test]
+    fn the_walls_can_have_a_slope_along_their_feet_and_tubes_out_of_them() {
+        let plain = FlatSettings { width: 24.0, length: 30.0, walls: true, ceiling: true, height: 8.0, ..FlatSettings::default() };
+        let s = FlatSettings { skirt: 2.0, tubes: 3, bore: 1.8, ..plain.clone() };
+        // As it always was, with neither: nothing more drawn or solid.
+        assert!(plain.mouths().is_empty());
+        let (w, usual) = (made(&s), made(&plain));
+        assert!(w.collision.len() > usual.collision.len());
+        let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+        let mut ground = |x: f32, z: f32| world.ray(Vec3::new(x, 7.0, z), Vec3::new(x, -0.5, z)).map(|h| 7.0 - 7.5 * h.t);
+        // The floor's level in the middle; within the slope's reach of a wall, the ground's as high as it's near the wall.
+        assert!(ground(0.0, 0.0).is_some_and(|y| y.abs() < 1e-3) && ground(9.9, 12.9).is_some_and(|y| y.abs() < 1e-3));
+        for (x, z, high) in [(11.0, 0.0, 1.0), (-11.5, 3.0, 1.5), (0.0, 14.0, 1.0), (4.0, -13.5, 0.5), (11.0, 14.5, 1.5)] {
+            assert!(ground(x, z).is_some_and(|y| (y - high).abs() < 1e-3), "at {x}, {z}: {:?}", ground(x, z));
+        }
+        // Three tubes to a wall, their mouths a way out from it, over the slope, pointing straight in, evenly along it.
+        let mouths = s.mouths();
+        assert_eq!(mouths.len(), 12);
+        for (mouth, inward) in &mouths {
+            let from_wall = if inward.x != 0.0 { 12.0 - mouth.x.abs() } else { 15.0 - mouth.z.abs() };
+            assert!((from_wall - TUBE.0).abs() < 1e-4 && inward.y == 0.0 && (inward.length() - 1.0).abs() < 1e-6 && inward.dot(-*mouth) > 0.0, "{mouth} {inward}");
+            assert!(mouth.y - 0.9 - TUBE.1 > 2.0 && mouth.y + 0.9 + TUBE.1 < 8.0);
+        }
+        assert!((mouths[0].0.z + 10.0).abs() < 1e-4 && mouths[1].0.z.abs() < 1e-4 && (mouths[2].0.z - 10.0).abs() < 1e-4);
+        // They're only seen (nothing's in the way of what comes out of one), and the places to walk are clear of the slope.
+        let (mouth, inward) = mouths[4];
+        assert!(world.ray(mouth - inward * (TUBE.0 - 0.05), mouth + inward * 5.0).is_none());
+        assert!(w.nav.nodes.iter().all(|n| n.y == 0.0 && n.x.abs() <= 12.0 - 2.0 - INSET + 1e-3 && n.z.abs() <= 15.0 - 2.0 - INSET + 1e-3));
+        // Without walls there's neither.
+        let open = FlatSettings { walls: false, ..s };
+        assert!(open.mouths().is_empty() && made(&open).collision.len() == made(&FlatSettings { walls: false, ..plain }).collision.len());
     }
 }

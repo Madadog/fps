@@ -25,7 +25,7 @@
 //! where each is ([`pulled`]): straight down in most worlds, round a
 //! planetoid on one of those.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use bevy::asset::RenderAssetUsages;
@@ -195,8 +195,10 @@ pub enum Burst {
     Fumes,
     Soot,
     Flames,
-    /// A crate breaking.
+    /// Wood breaking (a tree's).
     Splinters,
+    /// Something breaking, or chipped: bits of it, this colour (sRGB).
+    Chips([u8; 3]),
     /// Sparks and a puff of dust (a vehicle's part breaking, coming loose).
     Sparks,
 }
@@ -555,6 +557,7 @@ fn clear(mut commands: Commands, mut effects: ResMut<Effects>, holes: Query<Enti
 }
 
 /// Holes and bursts of particles where shots hit.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn burst(
     mut commands: Commands,
     mut effects: ResMut<Effects>,
@@ -563,8 +566,16 @@ fn burst(
     (mut world, mut decals): (ResMut<CollisionWorld>, ResMut<Decals>),
     cubes: Res<Props>,
     camera: Query<&Transform, With<MainCamera>>,
+    (mut materials, mut tints): (ResMut<Assets<StandardMaterial>>, Local<HashMap<[u8; 3], Handle<StandardMaterial>>>),
 ) {
     let Some(assets) = assets else { return };
+    // Bits of whatever colour's asked for: a look for each, made the
+    // first time (a few shades apart are one).
+    let mut tinted = |colour: [u8; 3]| {
+        let near = colour.map(|c| c & 0xF8);
+        let made = tints.entry(near).or_insert_with(|| materials.add(StandardMaterial { base_color: Color::srgb_u8(near[0], near[1], near[2]), perceptual_roughness: 0.9, reflectance: 0.1, ..default() }));
+        made.clone()
+    };
     let eye = camera.single().ok().map(|c| c.translation);
     let effects = &mut *effects;
     let surfaces = &mut (&mut *world, &mut decals.0);
@@ -574,7 +585,12 @@ fn burst(
         {
             effects.holes.push_back(hole);
         }
-        spray(&mut commands, &assets, &mut effects.rng, &impact, eye);
+        // (Off a prop, bits of what it's made of.)
+        let chips = match impact.struck {
+            Struck::Prop(body) => cubes.stuff(body).map(|stuff| tinted(crate::props::chip(stuff))),
+            _ => None,
+        };
+        spray(&mut commands, &assets, &mut effects.rng, &impact, eye, chips);
     }
     for mark in std::mem::take(&mut effects.marks) {
         if let Some(made) = scar(&mut commands, &assets, &mut meshes, surfaces, &cubes, &mark) {
@@ -591,13 +607,17 @@ fn burst(
             Burst::Fumes => &[(Bit::Fume, 2, 0.3)],
             Burst::Soot => &[(Bit::Soot, 1, 0.3)],
             Burst::Flames => &[(Bit::Flame, 3, 0.45), (Bit::Soot, 1, 0.3)],
-            Burst::Splinters => &[(Bit::Splinter, 26, 1.1), (Bit::Dust, 8, 1.0)],
+            Burst::Splinters | Burst::Chips(_) => &[(Bit::Splinter, 26, 1.1), (Bit::Dust, 8, 1.0)],
             Burst::Sparks => &[(Bit::Spark, 9, 0.9), (Bit::Dust, 2, 0.8)],
         };
         for &(bit, count, spread) in bursts {
             // (The smoke over a fire comes off its top, not over it.)
             let at = if kind == Burst::Flames && bit == Bit::Soot { at + dir * 0.8 } else { at };
-            scatter(&mut commands, &assets, &mut effects.rng, bit, count, at, (dir, spread), 1.0);
+            let look = match kind {
+                Burst::Chips(colour) if bit == Bit::Splinter => Some(tinted(colour)),
+                _ => None,
+            };
+            scatter(&mut commands, &assets, &mut effects.rng, (bit, look), count, at, (dir, spread), 1.0);
         }
     }
     for (at, radius, splat) in std::mem::take(&mut effects.blasts) {
@@ -606,7 +626,7 @@ fn burst(
         let frame = surfaces.0.pull.frame(at);
         let up = frame.up();
         if splat {
-            scatter(&mut commands, &assets, &mut effects.rng, Bit::Goo, 26, at, (up, 1.2), near);
+            scatter(&mut commands, &assets, &mut effects.rng, (Bit::Goo, None), 26, at, (up, 1.2), near);
             continue;
         }
         // The ball of fire and its light; what flies off; and a scorch on
@@ -623,7 +643,7 @@ fn burst(
         };
         commands.spawn((MazeEntity, light, Transform::from_translation(at + up * 0.3), Flash { age: 0.0, peak: 900_000.0 * radius }));
         for (bit, count, spread) in [(Bit::Spark, 16, 1.2), (Bit::Ember, 14, 1.1), (Bit::Smoke, 12, 1.0), (Bit::Dust, 8, 1.0)] {
-            scatter(&mut commands, &assets, &mut effects.rng, bit, count, at, (up * 0.5, spread), near);
+            scatter(&mut commands, &assets, &mut effects.rng, (bit, None), count, at, (up * 0.5, spread), near);
         }
         let ways = [Vec3::NEG_Y, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z, Vec3::Y].map(|way| frame.out(way));
         let reach = radius * 0.45;
@@ -843,13 +863,14 @@ impl Bit {
 }
 
 /// `count` particles of `bit` from `at`, flying off about `aim` (spread by
-/// so much), `scale` times their size.
+/// so much), `scale` times their size; looking as `look` has them, if it's
+/// given (else as that kind of bit does).
 #[allow(clippy::too_many_arguments)]
 fn scatter(
     commands: &mut Commands,
     assets: &EffectAssets,
     rng: &mut Rng,
-    bit: Bit,
+    (bit, look): (Bit, Option<Handle<StandardMaterial>>),
     count: usize,
     at: Vec3,
     (aim, spread): (Vec3, f32),
@@ -866,16 +887,17 @@ fn scatter(
         let particle = Particle { vel, spin, age: 0.0, life, size, gravity, drag, streak };
         let tf = Transform::from_translation(at).with_rotation(Quat::from_scaled_axis(spin));
         let tf = tf.with_scale(Vec3::splat(size * scale));
-        let look = (Mesh3d(assets.bit.clone()), MeshMaterial3d(assets.bits[bit as usize].clone()));
+        let look = (Mesh3d(assets.bit.clone()), MeshMaterial3d(look.clone().unwrap_or_else(|| assets.bits[bit as usize].clone())));
         commands.spawn((MazeEntity, look, tf, particle, NotShadowCaster));
     }
 }
 
 /// Particles flying off what `impact` hit: off walls, sparks glancing away
-/// and a puff of dust; off cubes, splinters and a spark or two; off
+/// and a puff of dust; off props, bits of them (`chips`: looking as what
+/// they're made of does) and a spark or two; off
 /// creatures, a splash, some of it carried on through. Right by the `eye` they'd fill
 /// the view (shooting an enemy in your face): there they're smaller, or none.
-fn spray(commands: &mut Commands, assets: &EffectAssets, rng: &mut Rng, impact: &Impact, eye: Option<Vec3>) {
+fn spray(commands: &mut Commands, assets: &EffectAssets, rng: &mut Rng, impact: &Impact, eye: Option<Vec3>, chips: Option<Handle<StandardMaterial>>) {
     let n = impact.normal;
     let at = impact.point + n * 0.03;
     let near = eye.map_or(1.0, |eye| (eye.distance(at) / 1.5).min(1.0));
@@ -894,7 +916,8 @@ fn spray(commands: &mut Commands, assets: &EffectAssets, rng: &mut Rng, impact: 
         Struck::Energy => [(Bit::Zap, 7, n, 1.0), (Bit::Zap, 3, -impact.dir, 0.8)],
     };
     for (bit, count, aim, spread) in bursts {
-        scatter(commands, assets, rng, bit, count, at, (aim, spread), near);
+        let look = chips.clone().filter(|_| bit == Bit::Splinter);
+        scatter(commands, assets, rng, (bit, look), count, at, (aim, spread), near);
     }
 }
 
@@ -1296,6 +1319,7 @@ mod tests {
         let mut w = World::new();
         w.insert_resource(Effects::default());
         w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Assets::<StandardMaterial>::default());
         let h = Handle::<StandardMaterial>::default;
         let (holes, fire) = (vec![h()], vec![Handle::<FacingLook>::default(); FIRE_FRAMES]);
         w.insert_resource(EffectAssets { quad: default(), holes, sunk: vec![h(), h()], bit: default(), bits: std::array::from_fn(|_| h()), fire, scorch: h(), marks: default() });
@@ -1420,5 +1444,29 @@ mod tests {
         assert!(on(0.004) && on(0.034) && on(0.049), "{pts:?}");
         assert!(over(0.004, -0.1, 0.1) && over(0.034, -0.1, 0.0) && over(0.049, -0.05, 0.05), "{pts:?}");
         assert!(pts.iter().all(|p| [0.004, 0.034, 0.049].iter().any(|y| (p.y - y).abs() < 1e-4)), "{pts:?}");
+    }
+
+    #[test]
+    fn what_flies_off_something_broken_is_its_own_colour() {
+        use bevy::ecs::system::RunSystemOnce;
+        let floor = vec![[Vec3::new(-9.0, 0.0, -9.0), Vec3::new(-9.0, 0.0, 9.0), Vec3::new(9.0, 0.0, 9.0)]];
+        let mut w = blasting(CollisionWorld::new(floor, 2.0));
+        // Bits of two colours asked for, one of them twice (a shade off): each lot looks as asked, and the same look serves again.
+        let (red, blue) = ([200, 40, 32], [40, 80, 200]);
+        for colour in [red, blue, [203, 41, 33]] {
+            w.resource_mut::<Effects>().burst(Burst::Chips(colour), Vec3::Y, Vec3::Y);
+        }
+        w.resource_mut::<Effects>().burst(Burst::Splinters, Vec3::Y, Vec3::Y);
+        w.run_system_once(burst).unwrap();
+        let looks: Vec<Handle<StandardMaterial>> = w.query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Particle>>().iter(&w).map(|m| m.0.clone()).collect();
+        let materials = w.resource::<Assets<StandardMaterial>>();
+        let count = |rgb: [u8; 3]| looks.iter().filter(|h| materials.get(*h).is_some_and(|m| m.base_color == Color::srgb_u8(rgb[0] & 0xF8, rgb[1] & 0xF8, rgb[2] & 0xF8))).count();
+        assert!(count(red) == 52 && count(blue) == 26, "{} red, {} blue", count(red), count(blue));
+        assert_eq!(materials.len(), 2);
+        // (Wood's splinters, and the dust with every lot, as they always were: the looks made at the start.)
+        assert_eq!(looks.len(), 4 * (26 + 8));
+        // Each stuff's bits are its own.
+        let chips: Vec<[u8; 3]> = crate::physics::Stuff::ALL.into_iter().map(crate::props::chip).collect();
+        assert!(chips.iter().enumerate().all(|(k, c)| chips[..k].iter().all(|d| d != c)));
     }
 }

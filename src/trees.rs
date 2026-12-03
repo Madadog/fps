@@ -77,6 +77,10 @@ pub struct Tree {
     tris: Vec<[Vec3; 3]>,
     /// The last blow it took: where, and which way.
     blow: (Vec3, Vec3),
+    /// All of it's solid, one thing with no crown (a cactus): the colour
+    /// of it (sRGB). It breaks up as a trunk and a crown do between them,
+    /// in bits of that colour, not a wood's.
+    flesh: Option<[u8; 3]>,
 }
 
 impl Tree {
@@ -86,6 +90,13 @@ impl Tree {
         let top = self.tris.iter().flatten().map(along).fold(0.0, f32::max);
         let wide = self.tris.iter().flatten().map(|p| (*p - self.base - self.up * along(p)).length()).fold(0.0, f32::max);
         (wide, top)
+    }
+
+    /// Whether `p` (a corner of what's drawn of it) is its trunk's, that
+    /// reaching `wide` and `top` ([`Tree::trunk`]).
+    fn of_trunk(&self, p: Vec3, (wide, top): (f32, f32)) -> bool {
+        let along = (p - self.base).dot(self.up);
+        along <= top + 0.02 && (p - self.base - self.up * along).length() <= wide + 0.02
     }
 
     /// How far `p` is from its trunk (its middle line, from its foot to
@@ -234,7 +245,18 @@ pub fn stand(
         let tris = t.solid.clone().map(|i| world.tri(i)).collect();
         let (grove, corners, indices) = place[k].clone();
         let full = health(t.height);
-        out.all.push(Tree { base: t.base, up: t.up, height: t.height, health: full, full, down: None, grove, corners, indices, solid: t.solid.clone(), tris, blow: (t.base, Vec3::ZERO) });
+        let mut tree = Tree { base: t.base, up: t.up, height: t.height, health: full, full, down: None, grove, corners, indices, solid: t.solid.clone(), tris, blow: (t.base, Vec3::ZERO), flesh: None };
+        // (All of it its trunk's: its colour, all its corners' together.)
+        if let Some(buf) = out.groves.get(tree.grove).map(|g| &g.buf) {
+            let reach = tree.trunk();
+            let theirs = tree.corners.start as usize..tree.corners.end as usize;
+            if !theirs.is_empty() && buf.positions[theirs.clone()].iter().all(|p| tree.of_trunk(Vec3::from_array(*p), reach)) {
+                let mean = buf.colors[theirs.clone()].iter().fold(Vec4::ZERO, |sum, c| sum + Vec4::from_array(*c)) / theirs.len() as f32;
+                let [r, g, b, _] = Color::LinearRgba(LinearRgba::from_f32_array(mean.to_array())).to_srgba().to_u8_array();
+                tree.flesh = Some([r, g, b]);
+            }
+        }
+        out.all.push(tree);
     }
     out
 }
@@ -321,7 +343,7 @@ fn reach(t: &Tree) -> (Vec2, Vec2) {
 /// goes into the ground, nor of its top up in the crown), so its pieces
 /// aren't seen through: each end's corners, round `base` along `up`, fanned
 /// from their middle. An end that's closed already is left be.
-fn capped(mut trunk: Shape, base: Vec3, up: Vec3) -> Shape {
+fn capped(mut trunk: Shape, base: Vec3, up: Vec3, heart: Color) -> Shape {
     let tris = trunk.triangles();
     let along = |p: Vec3| (p - base).dot(up);
     let (lo, hi) = tris.iter().flatten().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(along(*p)), hi.max(along(*p))));
@@ -349,7 +371,7 @@ fn capped(mut trunk: Shape, base: Vec3, up: Vec3) -> Shape {
             turn(a).total_cmp(&turn(b))
         });
         for k in 0..ring.len() {
-            trunk.tri(middle, ring[k], ring[(k + 1) % ring.len()], middle - out, HEART);
+            trunk.tri(middle, ring[k], ring[(k + 1) % ring.len()], middle - out, heart);
         }
     }
     trunk
@@ -360,12 +382,11 @@ fn capped(mut trunk: Shape, base: Vec3, up: Vec3) -> Shape {
 /// looking as the tree did; the big ones to land and lie about, the rest
 /// only seen.
 fn throw(t: &Tree, buf: &MeshBuf, f: &mut Felling) {
-    let (wide, top) = t.trunk();
+    let reach = t.trunk();
     let corner = |i: u32| Vec3::from_array(buf.positions[i as usize]);
-    let of_trunk = |p: Vec3| {
-        let along = (p - t.base).dot(t.up);
-        along <= top + 0.02 && (p - t.base - t.up * along).length() <= wide + 0.02
-    };
+    let of_trunk = |p: Vec3| t.of_trunk(p, reach);
+    // (Inside, one that's all one thing is its own colour, paler.)
+    let flesh = t.flesh.map(|[r, g, b]| Color::srgb_u8(r, g, b).mix(&Color::srgb(0.86, 0.9, 0.7), 0.55));
     // (Each with corners of its own, as it's drawn.)
     let mut parts = [MeshBuf::default(), MeshBuf::default()];
     for tri in buf.indices[t.indices.start as usize..t.indices.end as usize].as_chunks::<3>().0 {
@@ -395,17 +416,22 @@ fn throw(t: &Tree, buf: &MeshBuf, f: &mut Felling) {
         if part.indices.is_empty() {
             continue;
         }
-        // (The trunk's in fewer: a third of them, the crown the rest.)
-        let pieces = if k == 0 { (n / 3).max(1) } else { n - (n / 3).max(1).min(n) };
+        // (The trunk's in fewer: a third of them, the crown the rest. All
+        // of them, with no crown.)
+        let pieces = match k {
+            0 if flesh.is_some() => n.max(3),
+            0 => (n / 3).max(1),
+            _ => n - (n / 3).max(1).min(n),
+        };
         if pieces == 0 {
             continue;
         }
         let inner = match k {
-            0 => HEART,
+            0 => flesh.unwrap_or(HEART),
             _ => Color::LinearRgba(LinearRgba::from_f32_array(part.colors[0]) * 0.6).with_alpha(1.0),
         };
         let part = match k {
-            0 => capped(Shape::of(part), t.base, t.up),
+            0 => capped(Shape::of(part), t.base, t.up, inner),
             _ => Shape::of(part),
         };
         for (j, (piece, middle, half)) in part.shatter(pieces, seed ^ (k as u64 + 1), inner).into_iter().enumerate() {
@@ -433,7 +459,7 @@ fn throw(t: &Tree, buf: &MeshBuf, f: &mut Felling) {
             let mesh = f.meshes.add(piece.mesh());
             let scrap = (!splinters.is_empty()).then_some(()).and_then(|_| {
                 let looks = f.looks?;
-                f.props.scrap(f.commands, looks, f.gibs, (half * 1.6, crate::physics::Stuff::Wood, share), (middle, Quat::IDENTITY), (vel, spin), life, Arc::new(splinters))
+                f.props.scrap(f.commands, looks, f.gibs, (crate::physics::Shape::Box(half * 1.6), crate::physics::Stuff::Wood, share), (middle, Quat::IDENTITY), (vel, spin), life, Arc::new(splinters))
             });
             let seen = (Mesh3d(mesh), MeshMaterial3d(f.look.clone()));
             match scrap {
@@ -473,7 +499,7 @@ pub fn grow(
     for (tri, at, blow, damage) in struck {
         let Some(k) = trees.of(&world, tri) else { continue };
         if trees.all[k].down.is_none() {
-            effects.burst(Burst::Splinters, at, -blow.normalize_or(Vec3::Y));
+            effects.burst(trees.all[k].flesh.map_or(Burst::Splinters, Burst::Chips), at, -blow.normalize_or(Vec3::Y));
         }
         if trees.harm(k, at, blow, damage) {
             done.push(k);
@@ -505,7 +531,7 @@ pub fn grow(
             let middle = t.base + t.up * t.height * 0.5;
             sfx.cue(Sound::WoodBreak, Some(middle), 1.0, (1.3 - t.height * 0.06).clamp(0.6, 1.1));
             for f in [0.2, 0.6] {
-                effects.burst(Burst::Splinters, t.base + t.up * t.height * f, t.up);
+                effects.burst(t.flesh.map_or(Burst::Splinters, Burst::Chips), t.base + t.up * t.height * f, t.up);
             }
             changed.extend(trees.fell(k, &mut world, Some(&mut felling)));
             // The holes and marks on it go with it (only its trunk's
@@ -609,5 +635,56 @@ mod tests {
         trees.redraw(&mut meshes);
         assert!(drawn(&trees, &meshes) > 2.0 && trees.all[k].health == full && trees.standing() == w.trees.len());
         assert_eq!(world.ray(from, to).and_then(|h| h.tri).and_then(|t| trees.of(&world, t)), Some(k));
+    }
+
+    #[test]
+    fn a_cactus_is_all_one_thing_and_breaks_up_as_a_tree_does() {
+        use crate::procedural::{Biome, TerrainSettings};
+        let stood = |biome: Biome| {
+            let terrain = TerrainSettings { biome, trees: 1.0, ..TerrainSettings::default() };
+            let mut w = procedural::generate(&ProcSettings { kind: Kind::Terrain, terrain, ..ProcSettings::default() }, 5).expect("a terrain");
+            let groves = split(&mut w.meshes[Mat::Plain as usize], &w.trees);
+            let mut app = World::new();
+            let mut meshes = Assets::<Mesh>::default();
+            let mut world = CollisionWorld::new(std::mem::take(&mut w.collision), w.cell);
+            let mut queue = bevy::ecs::world::CommandQueue::default();
+            let trees = stand(&w.trees, groves, &mut world, &mut Commands::new(&mut queue, &app), &mut meshes, &Handle::default(), None);
+            queue.apply(&mut app);
+            trees
+        };
+        // A tree has a crown that's no part of its trunk: its bits are wood's. A cactus is all of a piece: green, its own.
+        let trees = stood(Biome::Temperate);
+        assert!(trees.all.len() > 20 && trees.all.iter().all(|t| t.flesh.is_none()));
+        let cacti = stood(Biome::Desert);
+        assert!(cacti.all.len() > 20);
+        for t in &cacti.all {
+            let [r, g, b] = t.flesh.expect("a cactus, all of a piece");
+            assert!(g > r && g > b, "a cactus coloured {r} {g} {b}");
+        }
+        // Felled, it's thrown in several pieces, as a tree's trunk and crown are between them (not whole, as a trunk alone might be).
+        let mut app = World::new();
+        app.insert_resource(Assets::<Mesh>::default());
+        app.insert_resource(Props::default());
+        app.insert_resource(Gibs::new(64));
+        app.insert_resource(cacti);
+        let pieces = |app: &mut World, k: usize| {
+            app.run_system_once(move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>, mut gibs: ResMut<Gibs>, trees: Res<Trees>| {
+                let t = &trees.all[k];
+                let mut f = Felling { commands: &mut commands, meshes: &mut meshes, props: &mut props, looks: None, gibs: &mut gibs, look: Handle::default() };
+                throw(t, &trees.groves[t.grove].buf, &mut f);
+            })
+            .unwrap();
+            let n = app.query::<&Debris>().iter(app).count();
+            let all: Vec<Entity> = app.query_filtered::<Entity, With<Debris>>().iter(app).collect();
+            for e in all {
+                app.despawn(e);
+            }
+            n
+        };
+        use bevy::ecs::system::RunSystemOnce;
+        for k in [0, 3, 11] {
+            let n = pieces(&mut app, k);
+            assert!((3..=PIECES.2).contains(&n), "cactus {k} in {n} pieces");
+        }
     }
 }

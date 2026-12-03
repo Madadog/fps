@@ -100,6 +100,9 @@ pub struct SkySettings {
     pub sun_size: f32,
     pub moon_size: f32,
     pub stars: u32,
+    /// What shape the stars are, and how big (times as big as usual).
+    pub star_shape: StarShape,
+    pub star_size: f32,
     /// Its colours by day, at sunrise and sunset, and by night (sRGB).
     pub day: [f32; 3],
     pub dusk: [f32; 3],
@@ -113,6 +116,49 @@ pub struct SkySettings {
     pub clouds: f32,
     pub wind: f32,
     pub cloud_height: f32,
+    /// The clouds' colour by day (sRGB): greyer as they close in, lit
+    /// from under at sunset and dark by night, whatever it is.
+    pub cloud_color: [f32; 3],
+}
+
+/// What shape the stars are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StarShape {
+    #[default]
+    Round,
+    Square,
+    Diamond,
+    /// A star of four points, and of five.
+    Four,
+    Five,
+}
+
+impl StarShape {
+    pub const ALL: [StarShape; 5] = [StarShape::Round, StarShape::Square, StarShape::Diamond, StarShape::Four, StarShape::Five];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StarShape::Round => "Round",
+            StarShape::Square => "Square",
+            StarShape::Diamond => "Diamond",
+            StarShape::Four => "Four points",
+            StarShape::Five => "Five points",
+        }
+    }
+
+    /// Its outline, round its middle: how far out each corner is (for a
+    /// square reaching 1 each way; each shape covers about as much as
+    /// that square, the pointed ones less), the first straight up, the
+    /// rest evenly round from it.
+    fn outline(self) -> &'static [f32] {
+        match self {
+            StarShape::Round => &[1.13; 10],
+            StarShape::Square => &[std::f32::consts::SQRT_2; 4],
+            StarShape::Diamond => &[1.5, 1.2, 1.5, 1.2],
+            StarShape::Four => &[2.1, 0.55, 2.1, 0.55, 2.1, 0.55, 2.1, 0.55],
+            StarShape::Five => &[1.9, 0.75, 1.9, 0.75, 1.9, 0.75, 1.9, 0.75, 1.9, 0.75],
+        }
+    }
 }
 
 impl Default for SkySettings {
@@ -130,6 +176,8 @@ impl Default for SkySettings {
             sun_size: 1.0,
             moon_size: 1.0,
             stars: 500,
+            star_shape: StarShape::Round,
+            star_size: 1.0,
             day: DAY,
             dusk: DUSK,
             night: NIGHT,
@@ -137,6 +185,7 @@ impl Default for SkySettings {
             clouds: 0.0,
             wind: 6.0,
             cloud_height: 700.0,
+            cloud_color: [1.0, 1.0, 1.0],
         }
     }
 }
@@ -263,7 +312,7 @@ struct SkyLooks {
     stars: Handle<StandardMaterial>,
     clouds: Handle<StandardMaterial>,
     star_mesh: Handle<Mesh>,
-    stars_made: u32,
+    stars_made: (u32, StarShape, f32),
     dome: Handle<Mesh>,
     dome_made: Option<[LinearRgba; 2]>,
     cloud_image: Handle<Image>,
@@ -377,13 +426,14 @@ fn setup(
     let glow = images.add(glow_image());
     let cloud_shapes = Clouds::new();
     let cloud_image = images.add(cloud_shapes.image(0.0));
-    let stars = SkySettings::default().stars;
+    let usual = SkySettings::default();
+    let stars = (usual.stars, usual.star_shape, usual.star_size);
     let looks = SkyLooks {
         sun: materials.add(far(Color::srgb(1.0, 0.96, 0.86), None, AlphaMode::Opaque)),
         glow: materials.add(far(Color::srgba(1.0, 0.85, 0.6, 0.5), Some(glow), AlphaMode::Add)),
         stars: materials.add(far(Color::srgba(1.0, 1.0, 1.0, 0.0), None, AlphaMode::Blend)),
         clouds: materials.add(far(Color::WHITE, Some(cloud_image.clone()), AlphaMode::Blend)),
-        star_mesh: meshes.add(star_mesh(stars)),
+        star_mesh: meshes.add(star_mesh(stars.0, stars.1, stars.2)),
         stars_made: stars,
         dome: meshes.add(dome_mesh()),
         dome_made: None,
@@ -420,24 +470,33 @@ fn glow_image() -> Image {
 }
 
 /// Stars, `count` of them (one at the least: a mesh of none isn't one):
-/// little squares on the top half of a sphere 1 m round (none below the
-/// horizon, where they'd show through the sea), facing its middle, some
-/// bigger than others.
-fn star_mesh(count: u32) -> Mesh {
+/// little flat shapes on the top half of a sphere 1 m round (none below
+/// the horizon, where they'd show through the sea), facing its middle,
+/// some bigger than others; all `size` times as big as usual. (Where each
+/// is and how big doesn't change with its shape.)
+fn star_mesh(count: u32, shape: StarShape, size: f32) -> Mesh {
     let mut rng = Rng::new(0x57A2);
     let mut rand = || (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+    let outline = shape.outline();
     let (mut positions, mut indices) = (Vec::new(), Vec::new());
     for _ in 0..count.max(1) {
         // Evenly over the top of the sphere.
         let (z, a) = (0.02 + rand() * 0.98, rand() * TAU);
         let at = Vec3::new((1.0 - z * z).sqrt() * a.cos(), z, (1.0 - z * z).sqrt() * a.sin());
-        let size = 0.0009 + 0.0018 * rand().powi(4);
-        let (u, v) = (at.any_orthonormal_vector() * size, at.cross(at.any_orthonormal_vector()) * size);
+        let reach = (0.0009 + 0.0018 * rand().powi(4)) * size.max(0.0);
+        let (u, v) = (at.any_orthonormal_vector() * reach, at.cross(at.any_orthonormal_vector()) * reach);
+        // (Its middle, then its outline: a fan of triangles.)
         let base = positions.len() as u32;
-        for p in [at - u - v, at + u - v, at + u + v, at - u + v] {
-            positions.push(p.to_array());
+        let n = outline.len() as u32;
+        positions.push(at.to_array());
+        for (k, out) in outline.iter().enumerate() {
+            // (A square's corners are half a step round: its sides level.)
+            let turn = (k as f32 + if shape == StarShape::Square { 0.5 } else { 0.0 }) / n as f32 * TAU;
+            positions.push((at + (u * turn.sin() + v * turn.cos()) * *out).to_array());
         }
-        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        for k in 0..n {
+            indices.extend([base, base + 1 + k, base + 1 + (k + 1) % n]);
+        }
     }
     let normals: Vec<[f32; 3]> = positions.iter().map(|p: &[f32; 3]| (-Vec3::from_array(*p)).to_array()).collect();
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
@@ -605,11 +664,21 @@ fn cloud_place(eye: Vec2, drift: Vec2) -> Vec2 {
     drift + ((eye - drift) / CLOUD_SPAN).round() * CLOUD_SPAN
 }
 
-/// The clouds' colour: white by day (greyer as they close in), lit from
-/// under at sunset, dark at night.
+/// How far from an eye `under` the deck of clouds (m; over it, below zero)
+/// the furthest of it that's to be seen is: its middle is no further
+/// across from the eye than half its picture's repeat each way
+/// ([`cloud_place`]), and it's faded out by its edge ([`cloud_mesh`]).
+fn cloud_reach(under: f32) -> f32 {
+    Vec2::new(CLOUD_REACH + CLOUD_SPAN * std::f32::consts::FRAC_1_SQRT_2, under).length()
+}
+
+/// The clouds' colour: their own by day (white, as they usually are;
+/// greyer as they close in), lit from under at sunset, dark at night.
 fn cloud_color(up: f32, s: &SkySettings) -> Color {
-    let by_day = Color::WHITE.mix(&Color::srgb(0.66, 0.68, 0.72), closed_in(s));
-    let lit = Color::srgb(0.13, 0.15, 0.21).mix(&by_day, daylight(up));
+    let own = s.cloud_color.map(|c| c.clamp(0.0, 1.0));
+    let shaded = |shade: [f32; 3]| Color::srgb(own[0] * shade[0], own[1] * shade[1], own[2] * shade[2]);
+    let by_day = Color::from(shaded([1.0; 3]).to_linear()).mix(&shaded([0.66, 0.68, 0.72]), closed_in(s));
+    let lit = shaded([0.13, 0.15, 0.21]).mix(&by_day, daylight(up));
     lit.mix(&Color::srgb(1.0, 0.7, 0.52), twilight(up) * (0.3 + 0.4 * daylight(up)) * (1.0 - 0.6 * closed_in(s)))
 }
 
@@ -706,9 +775,10 @@ fn show(
     // asked; the dome's colours, from the horizon's to the one overhead;
     // the clouds' picture, covering as much as asked (the clouds' look
     // touched, to take the new picture).
-    if looks.stars_made != s.stars {
-        let _ = meshes.insert(&looks.star_mesh, star_mesh(s.stars));
-        looks.stars_made = s.stars;
+    let stars = (s.stars, s.star_shape, s.star_size);
+    if looks.stars_made != stars {
+        let _ = meshes.insert(&looks.star_mesh, star_mesh(stars.0, stars.1, stars.2));
+        looks.stars_made = stars;
     }
     let dome = [horizon, overhead(horizon, s.depth)];
     if s.depth > 0.0 && looks.dome_made != Some(dome) {
@@ -730,6 +800,10 @@ fn show(
     // beyond all of any world.)
     let distance = DISTANCE.max(sight * 0.9);
     let (lo, hi) = current.bounds();
+    // (And beyond all of the clouds that's to be seen: the sky any nearer
+    // would hide those towards the horizon, cut off along a line.)
+    let deck = hi.y + s.cloud_height.max(10.0);
+    let clouds = if s.clouds > 0.0 { cloud_reach(deck - eye.translation.y) } else { 0.0 };
     for (mut tf, mut visible, body) in &mut things {
         // (The glow a little further off than the sun, so they don't fight
         // over which is in front; the stars beyond them, the sky itself
@@ -746,11 +820,11 @@ fn show(
         *tf = match body {
             // The stars turn slowly through the night.
             Body::Stars => Transform { translation: eye.translation, rotation: Quat::from_rotation_y(settings.time_of_day / 24.0 * TAU + PI), scale: Vec3::splat(distance * far) },
-            Body::Dome => Transform { translation: eye.translation, rotation: Quat::IDENTITY, scale: Vec3::splat(distance.max((hi - lo).length() * 1.1) * far) },
+            Body::Dome => Transform { translation: eye.translation, rotation: Quat::IDENTITY, scale: Vec3::splat(distance.max((hi - lo).length() * 1.1).max(clouds) * far) },
             // The clouds over the world, where they've drifted to.
             Body::Clouds => {
                 let over = cloud_place(eye.translation.xz(), *drift);
-                Transform::from_translation(Vec3::new(over.x, hi.y + s.cloud_height.max(10.0), over.y))
+                Transform::from_translation(Vec3::new(over.x, deck, over.y))
             }
             _ => Transform { translation: eye.translation + dir * distance * far, rotation: Quat::from_rotation_arc(Vec3::Z, -dir), scale: Vec3::splat(distance * far * size) },
         };
@@ -951,7 +1025,8 @@ mod tests {
         let mut places = w.query::<(&Body, &Transform)>();
         for (body, tf) in places.iter(&w) {
             match body {
-                Body::Dome => assert!(tf.translation == Vec3::new(3.0, 2.0, 5.0) && tf.scale.x > DISTANCE),
+                // (Beyond the furthest of the clouds too: nearer, it hid those towards the horizon.)
+                Body::Dome => assert!(tf.translation == Vec3::new(3.0, 2.0, 5.0) && tf.scale.x > DISTANCE && tf.scale.x > Vec2::new(CLOUD_REACH + 0.5 * CLOUD_SPAN, top + 300.0 - 2.0).length()),
                 Body::Clouds => assert!((tf.translation.y - top - 300.0).abs() < 1e-3 && tf.translation.xz().length() < CLOUD_SPAN),
                 _ => {}
             }
@@ -967,9 +1042,59 @@ mod tests {
         w.resource_mut::<PlayerSettings>().time_of_day = 0.0;
         assert_eq!(shown(&mut w), vec![Body::Moon, Body::Stars]);
         let looks = w.resource::<SkyLooks>();
-        assert_eq!(w.resource::<Assets<Mesh>>().get(&looks.star_mesh).unwrap().count_vertices(), 8000);
+        assert_eq!(w.resource::<Assets<Mesh>>().get(&looks.star_mesh).unwrap().count_vertices(), 2000 * 11);
+        // (Round, unless another shape's asked for: then that.)
+        w.resource_mut::<PlayerSettings>().sky.star_shape = StarShape::Square;
+        shown(&mut w);
+        let looks = w.resource::<SkyLooks>();
+        assert_eq!(w.resource::<Assets<Mesh>>().get(&looks.star_mesh).unwrap().count_vertices(), 2000 * 5);
         // Under a ceiling: none of it, whatever's asked.
         let mut w = world(true, s);
         assert_eq!(shown(&mut w), Vec::new());
+    }
+
+    #[test]
+    fn the_stars_are_the_shape_and_size_asked_for_where_they_always_were() {
+        let middles = |mesh: &Mesh, corners: usize| -> Vec<Vec3> {
+            let p = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()).unwrap();
+            p.chunks(corners + 1).map(|star| Vec3::from_array(star[0])).collect()
+        };
+        let reach = |mesh: &Mesh, corners: usize| -> Vec<(f32, f32)> {
+            let p = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()).unwrap();
+            let far = |star: &[[f32; 3]]| star[1..].iter().map(|c| Vec3::from_array(*c).distance(Vec3::from_array(star[0]))).fold((f32::MAX, 0.0f32), |(lo, hi), d| (lo.min(d), hi.max(d)));
+            p.chunks(corners + 1).map(far).collect()
+        };
+        assert_eq!(SkySettings::default().star_shape, StarShape::Round);
+        let round = star_mesh(300, StarShape::Round, 1.0);
+        for shape in StarShape::ALL {
+            let n = shape.outline().len();
+            let (mesh, big) = (star_mesh(300, shape, 1.0), star_mesh(300, shape, 3.0));
+            // Each where the round one is, whatever its shape and size; three times as big, three times as far across.
+            assert_eq!(middles(&mesh, n), middles(&round, 10), "{shape:?}");
+            assert_eq!(middles(&big, n), middles(&round, 10), "{shape:?}");
+            assert!(reach(&mesh, n).iter().zip(reach(&big, n)).all(|(a, b)| (b.1 / a.1 - 3.0).abs() < 1e-3), "{shape:?}");
+            // Round: every corner as far out. With points: some much nearer its middle than others.
+            let (near, far) = reach(&mesh, n)[0];
+            match shape {
+                StarShape::Round | StarShape::Square => assert!((far / near - 1.0).abs() < 1e-3, "{shape:?}: {near} to {far}"),
+                StarShape::Diamond => assert!(far / near > 1.2),
+                StarShape::Four | StarShape::Five => assert!(far / near > 2.0, "{shape:?}: {near} to {far}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_clouds_are_the_colour_asked_for_by_day_and_dark_by_night_whatever_it_is() {
+        let (usual, pink) = (SkySettings::default(), SkySettings { cloud_color: [1.0, 0.5, 0.6], ..default() });
+        let noon = sun_way(12.0, &usual).y;
+        // White, as they always were; or their own colour.
+        let near = |c: Color, rgb: [f32; 3]| c.to_srgba().to_f32_array()[..3].iter().zip(rgb).all(|(a, b)| (a - b).abs() < 1e-4);
+        assert!(near(cloud_color(noon, &usual), [1.0; 3]) && near(cloud_color(noon, &pink), [1.0, 0.5, 0.6]));
+        // By night, dark: but that colour still, darkened.
+        let [r, g, b, _] = cloud_color(-1.0, &pink).to_srgba().to_f32_array();
+        assert!(r < 0.2 && g < r * 0.7 && b < r, "{r} {g} {b}");
+        // Closed in, greyer.
+        let [r, ..] = cloud_color(noon, &SkySettings { clouds: 1.0, ..pink }).to_srgba().to_f32_array();
+        assert!(r < 0.7);
     }
 }

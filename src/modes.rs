@@ -116,15 +116,16 @@ pub enum Mode {
     Chopsticks,
     Golf,
     Crates,
+    Marbles,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 7] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill, Mode::Chopsticks, Mode::Golf, Mode::Crates];
+    pub const ALL: [Mode; 8] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill, Mode::Chopsticks, Mode::Golf, Mode::Crates, Mode::Marbles];
     /// The game modes, played in whatever world the World page makes; and
     /// the minigames.
     pub const GAMES: [Mode; 4] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill];
-    pub const MINIGAMES: [Mode; 3] = [Mode::Chopsticks, Mode::Golf, Mode::Crates];
+    pub const MINIGAMES: [Mode; 4] = [Mode::Chopsticks, Mode::Golf, Mode::Crates, Mode::Marbles];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -135,6 +136,7 @@ impl Mode {
             Mode::Chopsticks => "Chopsticks",
             Mode::Golf => "Rocket golf",
             Mode::Crates => "Raining crates",
+            Mode::Marbles => "Marbles",
         }
     }
 
@@ -170,6 +172,11 @@ impl Mode {
                  that comes down on you hurts, by its size and its speed. Stay alive, and on the ground, until the time's up; or \
                  with no time limit, as long as you can."
             }
+            Mode::Marbles => {
+                "A hall with a slope along the foot of every wall, and tubes out of the walls all round. Great steel balls are \
+                 shot out of the tubes, some of them at you, and roll and bounce about the hall. One that runs into you hurts, \
+                 by its size and its speed: keep out of their way until the time's up; or with no time limit, as long as you can."
+            }
         }
     }
 
@@ -191,6 +198,7 @@ impl Mode {
             ("rocket", Mode::Golf),
             ("crates", Mode::Crates),
             ("raining", Mode::Crates),
+            ("marbles", Mode::Marbles),
         ];
         known.into_iter().find(|(n, _)| !name.is_empty() && n.starts_with(&name)).map(|(_, m)| m)
     }
@@ -370,7 +378,7 @@ pub enum Role {
 fn roles(mode: Mode) -> &'static [Role] {
     use Role::*;
     match mode {
-        Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates => &[Assault],
+        Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates | Mode::Marbles => &[Assault],
         Mode::Skirmish => &[Assault, Flank(0), Rally, Rally, Hunt, Assault, Flank(1), Rally, Defend, Assault],
         Mode::Flags => &[Assault, Flank(0), Assault, Flank(1), Rally, Rally],
         Mode::Hill => &[Assault, Assault, Flank(0), Screen, Assault, Rally, Flank(1), Assault, Rally, Screen],
@@ -884,7 +892,7 @@ impl Match {
                 Some(Order { at: spot.0, cell: spot.1, near: if by { 1.0 } else { RALLIED * 0.5 }, urgent: false, pass: by })
             });
             let order = match self.mode {
-                Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates => None,
+                Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates | Mode::Marbles => None,
                 Mode::Skirmish => {
                     if u.pos.distance(bases[other]) < REACHED {
                         self.teams[mine].reached.insert(e);

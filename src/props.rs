@@ -92,6 +92,20 @@ pub fn strike(closing: f32, mass: f32) -> f32 {
     ((closing - STRIKE.0) * STRIKE.1 * (mass / DENSITY).sqrt()).min(STRIKE.2)
 }
 
+/// The colour of the bits that fly off something made of `stuff`, shot
+/// or broken (sRGB): its own, as it looks.
+pub fn chip(stuff: Stuff) -> [u8; 3] {
+    match stuff {
+        Stuff::Crate => [172, 124, 72],
+        Stuff::Wood => [196, 150, 104],
+        Stuff::Stone => [150, 148, 143],
+        Stuff::Steel => [138, 146, 158],
+        Stuff::Rubber => [190, 62, 38],
+        Stuff::Ice => [196, 230, 255],
+        Stuff::Foam => [250, 218, 122],
+    }
+}
+
 #[derive(Component)]
 pub struct Prop {
     pub body: RigidBodyHandle,
@@ -438,7 +452,8 @@ impl Props {
     }
 
     /// A piece of something that's no prop (a vehicle's wreck, a tree) as a
-    /// scrap: a box `size` across at `at`, going at `vel` and turning at
+    /// scrap: a `shape` (a box about as big as it is; a cylinder, to roll)
+    /// at `at`, going at `vel` and turning at
     /// `spin`, of `stuff` (as it lands, sounds and breaks) but only `share`
     /// as heavy (a panel's hollow), lasting
     /// `life` seconds; hurt at all once it's had a moment, it breaks into
@@ -453,7 +468,7 @@ impl Props {
         commands: &mut Commands,
         assets: &PropAssets,
         gibs: &mut crate::effects::Gibs,
-        (size, stuff, share): (Vec3, Stuff, f32),
+        (shape, stuff, share): (Shape, Stuff, f32),
         (at, rot): (Vec3, Quat),
         (vel, spin): (Vec3, Vec3),
         life: f32,
@@ -462,7 +477,10 @@ impl Props {
         if self.lying >= SCRAPS || gibs.left() == 0 {
             return None;
         }
-        let shape = Shape::Box(size.max(Vec3::splat(0.02)));
+        let shape = match shape {
+            Shape::Box(size) => Shape::Box(size.max(Vec3::splat(0.02))),
+            other => other,
+        };
         let body = self.physics.add_light(shape, stuff, share, at, rot);
         if let Some(b) = self.physics.world.bodies.get_mut(body) {
             b.set_linvel(vel, true);
@@ -1341,8 +1359,7 @@ fn break_props(
         let (stuff, shape) = (prop.stuff, prop.shape);
         // (Thrown up off the ground it's on: up as it is there.)
         let up = state.physics.field().up(solid.pos);
-        let burst = if matches!(stuff, Stuff::Crate | Stuff::Wood) { crate::effects::Burst::Splinters } else { crate::effects::Burst::Dust };
-        effects.burst(burst, solid.pos, blow.normalize_or(up));
+        effects.burst(crate::effects::Burst::Chips(chip(stuff)), solid.pos, blow.normalize_or(up));
         // (A piece of a wreck is steel that does break: it clangs.)
         let sound = if stuff == Stuff::Steel { Sound::thud(stuff) } else { Sound::broken(stuff) };
         sfx.cue(sound, Some(solid.pos), 1.0, (1.0 / shape.size().sqrt()).clamp(0.7, 1.4));
@@ -1690,7 +1707,7 @@ mod tests {
         let made = Arc::new(vec![splinter(Vec3::X * 0.2), splinter(Vec3::X * -0.2)]);
         let scrap = w
             .run_system_once(move |mut commands: Commands, assets: Res<PropAssets>, mut props: ResMut<Props>, mut gibs: ResMut<crate::effects::Gibs>| {
-                props.scrap(&mut commands, &assets, &mut gibs, (Vec3::new(0.8, 0.2, 0.2), Stuff::Wood, 1.0), (at, turn), (Vec3::ZERO, Vec3::ZERO), 8.0, made.clone())
+                props.scrap(&mut commands, &assets, &mut gibs, (Shape::Box(Vec3::new(0.8, 0.2, 0.2)), Stuff::Wood, 1.0), (at, turn), (Vec3::ZERO, Vec3::ZERO), 8.0, made.clone())
             })
             .unwrap()
             .expect("a scrap");
