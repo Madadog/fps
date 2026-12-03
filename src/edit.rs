@@ -1310,7 +1310,7 @@ fn tools(
                     crate::spawn::remember(&mut settings.history, Undo::Erased(piece.plan, piece.root));
                     None
                 }
-                None => Some(("Erase: right click a piece you've put up".to_string(), 2.0)),
+                None => Some((crate::input::worded("Erase: {alt} a piece you've put up"), 2.0)),
             };
         }
         Some(Spawnable::Cut) => {

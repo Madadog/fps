@@ -287,7 +287,7 @@ impl DashMode {
 
     pub fn about(self) -> &'static str {
         match self {
-            DashMode::LookKeys => "Where the camera looks (W or no keys), back along it (S), level to the side (A, D); keys together go between",
+            DashMode::LookKeys => "Where the camera looks ({forward} or no keys), back along it ({back}), level to the side ({left}, {right}); keys together go between",
             DashMode::Facing => "Level, the way the body faces",
             DashMode::Look => "Where the camera looks, up and down too",
             DashMode::Keys => "Level, the way the movement keys point (ahead if none)",

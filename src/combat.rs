@@ -149,20 +149,20 @@ impl Weapon {
     /// What it does, in a line.
     pub fn about(self) -> &'static str {
         match self {
-            Weapon::Empty => "Nothing in hand: right click spawns",
+            Weapon::Empty => "Nothing in hand: {alt} spawns",
             Weapon::Gun => "One steady shot at a time",
-            Weapon::Javelin => "Thrown in an arc, through everyone in its way; right click rides one",
-            Weapon::Energy => "Balls that gather round you; right click calls back those thrown",
+            Weapon::Javelin => "Thrown in an arc, through everyone in its way; {alt} rides one",
+            Weapon::Energy => "Balls that gather round you; {alt} calls back those thrown",
             Weapon::Shotgun => "A spread of pellets: deadly up close, knocks crates flying",
             Weapon::Smg => "A stream of bullets that wanders the longer you hold it",
             Weapon::Rail => "One beam, slow to come again, through everyone in line",
             Weapon::Rocket => "Flies straight and blows up: at your feet, it throws you into the air",
             Weapon::Grenade => "Lobbed, bouncing, blowing up after a moment or on whoever it hits",
-            Weapon::Gravity => "Right click picks up a crate, a creature or a vehicle and puts it down; left click throws it, or shoves what's ahead",
+            Weapon::Gravity => "{Alt} picks up a crate, a creature or a vehicle and puts it down; {fire} throws it, or shoves what's ahead",
             Weapon::Sword => "Swung from side to side (hold to keep swinging): cuts everyone in reach in front of you; from a vehicle, the faster the harder",
             Weapon::Bow => "Hold to draw, let go to shoot: the further drawn, the faster and harder the arrow",
             Weapon::Hammer => "Swung as the sword is, but heavier: slower, hitting harder, and knocking whoever it hits ten times as far",
-            Weapon::Chain => "Fires an iron ball on a chain; right click winds the chain in, drawing you to the ball (or, both ways, the two together)",
+            Weapon::Chain => "Fires an iron ball on a chain; {alt} winds the chain in, drawing you to the ball (or, both ways, the two together)",
         }
     }
 

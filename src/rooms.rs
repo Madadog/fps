@@ -185,12 +185,12 @@ impl Fit {
 
     pub fn about(self) -> &'static str {
         match self {
-            Fit::Room => "right click an outside wall to put a room up against it (a doorway through to it), a roof to put one on top, or open ground to start a building. Put up where there's a room already, it's one room with that one",
-            Fit::Wall => "right click a room's floor to put a wall up across it there, across the way you're looking; or, where two rooms are open to each other or an outside wall's been taken down, to put the wall back",
-            Fit::Stairs => "right click a room's floor near a wall to put a flight of stairs along that wall, rising the way you're looking: up to the storey above, or onto the roof. Where a flight comes up from below, the next goes on top of it",
-            Fit::Doorway => "right click a wall to put a doorway through it there: into the next room, or out of doors",
-            Fit::Window => "right click a wall to put a window in it there",
-            Fit::Remove => "right click a doorway or a window to fill it in, a wall to take it down, stairs to take them out, or a floor, a ceiling or a roof to take the whole room away",
+            Fit::Room => "{alt} an outside wall to put a room up against it (a doorway through to it), a roof to put one on top, or open ground to start a building. Put up where there's a room already, it's one room with that one",
+            Fit::Wall => "{alt} a room's floor to put a wall up across it there, across the way you're looking; or, where two rooms are open to each other or an outside wall's been taken down, to put the wall back",
+            Fit::Stairs => "{alt} a room's floor near a wall to put a flight of stairs along that wall, rising the way you're looking: up to the storey above, or onto the roof. Where a flight comes up from below, the next goes on top of it",
+            Fit::Doorway => "{alt} a wall to put a doorway through it there: into the next room, or out of doors",
+            Fit::Window => "{alt} a wall to put a window in it there",
+            Fit::Remove => "{alt} a doorway or a window to fill it in, a wall to take it down, stairs to take them out, or a floor, a ceiling or a roof to take the whole room away",
         }
     }
 }

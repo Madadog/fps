@@ -450,7 +450,7 @@ pub fn wield(
     // (Clicked again: it says so, and the click's used up.)
     if combat.trigger(game.aiming(), left) {
         combat.armed = false;
-        arsenal.say("The ball's out: right click winds it in".to_string());
+        arsenal.say(crate::input::worded("The ball's out: {alt} winds it in"));
     }
     // (Not in the simulation yet, made just now; or the game's paused.)
     let Some(k) = props.index(ball).filter(|_| dt > 0.0) else { return };

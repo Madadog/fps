@@ -445,3 +445,21 @@ fn fingers_on_a_menu_are_the_menus() {
     app.update();
     assert!(app.world().resource::<Touching>().buttons.is_empty());
 }
+
+#[test]
+fn prose_names_what_an_action_is_on() {
+    // (With nothing kept: the game's own keys.)
+    assert_eq!(worded("{Alt} a thing ({undo} puts it back), {free_cam} or {spawn_menu}"), "Right click a thing (Z puts it back), L or Q");
+    assert_eq!(worded("{fire} throws; {sprint} faster; {} and {nonsense} and {kind:?} left be, and an open { too"), "left click throws; Shift faster; {} and {nonsense} and {kind:?} left be, and an open { too");
+    // Every action named in the game's prose is one.
+    for file in ["ui.rs", "spawn.rs", "rooms.rs", "combat.rs", "edit.rs", "chain.rs", "possess.rs", "player.rs"] {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file)).unwrap();
+        for (k, _) in text.match_indices("worded(") {
+            let said = &text[k..text[k..].find(";\n").map_or(text.len(), |end| k + end)];
+            for name in said.split('{').skip(1).filter_map(|rest| rest.split_once('}')).map(|(name, _)| name) {
+                let plain = !name.is_empty() && name.chars().all(|c| c.is_alphabetic() || c == '_');
+                assert!(!plain || Action::named(&name.to_lowercase()).is_some() || said.contains("format!"), "{file}: no action {name}");
+            }
+        }
+    }
+}

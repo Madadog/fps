@@ -898,6 +898,55 @@ impl Controls {
     }
 }
 
+/// What every action's called just now ([`Controls::key`], for what was
+/// last used), for [`worded`]: kept where text is made that has no way to
+/// the resources (a tool's one-line description, a note from deep in a
+/// system). None: the game's own bindings, on the keyboard (a test's).
+static CALLED: std::sync::RwLock<Option<HashMap<Action, String>>> = std::sync::RwLock::new(None);
+
+/// `text` with every `{action}` in it (an action as it's saved: `{alt}`,
+/// `{free_cam}`) put as what that action's on just now, for what was last
+/// used; `{Action}`, with a capital, begins with one ("Right click a
+/// thing"). Anything else in braces is left as it is.
+pub fn worded(text: &str) -> String {
+    let called = CALLED.read().ok();
+    let called = called.as_ref().and_then(|c| c.as_ref());
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let Some(len) = rest[open..].find('}') else { break };
+        let name = &rest[open + 1..open + len];
+        let capital = name.starts_with(|c: char| c.is_uppercase());
+        match Action::named(&name.to_lowercase()) {
+            Some(action) => {
+                let key = called.and_then(|c| c.get(&action).cloned()).unwrap_or_else(|| DEFAULT.of(action).iter().find(|b| !b.pad()).map_or("(nothing)".to_string(), |b| b.short()));
+                out.push_str(&rest[..open]);
+                let mut letters = key.chars();
+                match letters.next().filter(|_| capital) {
+                    Some(first) => out.extend(first.to_uppercase().chain(letters)),
+                    None => out.push_str(&key),
+                }
+            }
+            None => out.push_str(&rest[..open + len + 1]),
+        }
+        rest = &rest[open + len + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What every action's called, kept up for [`worded`]: as the bindings
+/// change, or what's in hand does.
+fn call(controls: Res<Controls>, devices: Res<Devices>, mut was: Local<Option<(Bindings, Device)>>) {
+    if was.as_ref().is_some_and(|(binds, device)| *device == devices.last && *binds == controls.binds) {
+        return;
+    }
+    *was = Some((controls.binds.clone(), devices.last));
+    if let Ok(mut called) = CALLED.write() {
+        *called = Some(Action::all().map(|a| (a, controls.key(a, devices.last))).collect());
+    }
+}
+
 /// How far the wheel turns for a step, where it's told in pixels.
 const SCROLL_STEP: f32 = 40.0;
 
@@ -1180,7 +1229,7 @@ impl Plugin for InputPlugin {
         app.insert_resource(controls)
             .init_resource::<Devices>()
             .init_resource::<touch::Touching>()
-            .add_systems(PreUpdate, (gather, listen, touch::fingers).chain().after(InputSystems).before(EguiPreUpdateSet::ProcessInput))
+            .add_systems(PreUpdate, (gather, listen, touch::fingers, call).chain().after(InputSystems).before(EguiPreUpdateSet::ProcessInput))
             .add_systems(PreUpdate, touch::point.in_set(EguiInputSet::ReadBevyMessages))
             .add_systems(Update, keep)
             .add_systems(EguiPrimaryContextPass, touch::draw.after(crate::ui::ui));

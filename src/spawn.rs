@@ -182,7 +182,7 @@ impl Structure {
             Structure::Dominoes => "a winding run of dominoes away from you: tip the first",
             Structure::Heap => "a heap of crates, dropped from a little way up",
             Structure::Pendulums => "balls in a row on ropes, hung from whatever's overhead: lift one and let go",
-            Structure::Bridge => "a bridge of planks on hinges: right click where it starts, then where it's to reach",
+            Structure::Bridge => "a bridge of planks on hinges: {alt} where it starts, then where it's to reach",
         }
     }
 
@@ -242,10 +242,10 @@ impl Brush {
 
     pub fn about(self) -> &'static str {
         match self {
-            Brush::Raise => "hold right click to raise the ground under the brush, and whatever stands on it",
-            Brush::Lower => "hold right click to lower the ground under the brush: a pit, a trench, a moat",
-            Brush::Flatten => "hold right click to bring the ground under the brush to the height it has where you first clicked",
-            Brush::Smooth => "hold right click to wear down the bumps and fill the dips under the brush",
+            Brush::Raise => "hold {alt} to raise the ground under the brush, and whatever stands on it",
+            Brush::Lower => "hold {alt} to lower the ground under the brush: a pit, a trench, a moat",
+            Brush::Flatten => "hold {alt} to bring the ground under the brush to the height it has where you first clicked",
+            Brush::Smooth => "hold {alt} to wear down the bumps and fill the dips under the brush",
         }
     }
 }
@@ -425,12 +425,12 @@ impl Spawnable {
         match self {
             Spawnable::Cube => "a wooden crate: push it, stack it, stand on it",
             Spawnable::Creature(species) => species.about(),
-            Spawnable::Vehicle(Kind::Motorcycle) => "quick, and leans into turns (E to get on)",
-            Spawnable::Vehicle(Kind::Sedan) => "fast on the flat (E to get in; Space: handbrake)",
+            Spawnable::Vehicle(Kind::Motorcycle) => "quick, and leans into turns ({use} to get on)",
+            Spawnable::Vehicle(Kind::Sedan) => "fast on the flat ({use} to get in; {jump}: handbrake)",
             Spawnable::Vehicle(Kind::Jeep) => "big wheels, all of them driven, for rough ground and slopes",
-            Spawnable::Vehicle(Kind::Helicopter) => "Space up, C down; the rotor needs a moment to spin up",
-            Spawnable::Vehicle(Kind::Arthropod) => "six legs, up walls and over ceilings; it faces where you look, left click fires its guns",
-            Spawnable::Vehicle(Kind::Skateboard) => "W pushes, Space kickflips; run into anything and you're off it (E to get on)",
+            Spawnable::Vehicle(Kind::Helicopter) => "{jump} up, {walk} down; the rotor needs a moment to spin up",
+            Spawnable::Vehicle(Kind::Arthropod) => "six legs, up walls and over ceilings; it faces where you look, {fire} fires its guns",
+            Spawnable::Vehicle(Kind::Skateboard) => "{forward} pushes, {jump} kickflips; run into anything and you're off it ({use} to get on)",
             Spawnable::Loot(Loot::Weapon(_)) => "walk over it to carry it from then on, with a box of what it shoots",
             Spawnable::Loot(Loot::Health) => "walk over it for 25 health",
             Spawnable::Loot(Loot::Ammo(_)) => "a box of it: walk over it to pick it up",
@@ -443,18 +443,18 @@ impl Spawnable {
             Spawnable::Prop(PropKind::Plank) => "a long thin board (the length below), to bridge gaps and build with",
             Spawnable::Prop(PropKind::Wheel) => "a wheel on its edge: a hinge or motor joins it to something by its face",
             Spawnable::Joint(joint) => joint.about(),
-            Spawnable::Unjoin => "right click a thing to take off every joint holding it",
-            Spawnable::Remove => "right click a thing to take it out of the world: a prop, a creature, a vehicle, a pickup, a pair of warps",
-            Spawnable::Possess => "right click a creature to drive it from afar (P does too); P to come back",
-            Spawnable::Grapple => "a grappling hook: hold right click to hook what the crosshair's on and be reeled in (or swing); let go to let go. From a vehicle's seat, it reels the vehicle in",
-            Spawnable::Blink => "hold right click to see where you'd go, let go to be there in a flash",
+            Spawnable::Unjoin => "{alt} a thing to take off every joint holding it",
+            Spawnable::Remove => "{alt} a thing to take it out of the world: a prop, a creature, a vehicle, a pickup, a pair of warps",
+            Spawnable::Possess => "{alt} a creature to drive it from afar ({possess} does too); {possess} to come back",
+            Spawnable::Grapple => "a grappling hook: hold {alt} to hook what the crosshair's on and be reeled in (or swing); let go to let go. From a vehicle's seat, it reels the vehicle in",
+            Spawnable::Blink => "hold {alt} to see where you'd go, let go to be there in a flash",
             Spawnable::Structure(structure) => structure.about(),
             Spawnable::Addition(piece) => piece.about(),
-            Spawnable::Erase => "right click a piece you've put up (a wall, a floor, stairs...) to take it down",
+            Spawnable::Erase => "{alt} a piece you've put up (a wall, a floor, stairs...) to take it down",
             Spawnable::Brush(brush) => brush.about(),
-            Spawnable::Cut => "right click to cut a ball out of the world where the crosshair points: a hole in the ground, a way through a wall",
+            Spawnable::Cut => "{alt} to cut a ball out of the world where the crosshair points: a hole in the ground, a way through a wall",
             Spawnable::Fit(tool) => tool.about(),
-            Spawnable::Warp => "a pair of flat ends, whatever goes into one coming out of the other: right click where each goes, or on one to change its pair",
+            Spawnable::Warp => "a pair of flat ends, whatever goes into one coming out of the other: {alt} where each goes, or on one to change its pair",
         }
     }
 
@@ -1569,7 +1569,7 @@ fn span(settings: &mut SpawnSettings, world: &mut CollisionWorld, player: &Playe
     let point = aimed.point;
     let Some(from) = settings.from.take() else {
         settings.from = Some(point);
-        return Err("Plank bridge: now right click where it's to reach".to_string());
+        return Err(crate::input::worded("Plank bridge: now {alt} where it's to reach"));
     };
     let long = from.distance(point);
     if long < 2.0 * PLANK.0 {
@@ -1754,7 +1754,7 @@ pub(crate) fn use_tool(
     let Some((thing, point, normal, seen)) = pointed(world, player, props, creatures) else { return "Nothing there".to_string() };
     let Spawnable::Joint(joint) = kind else {
         // Unjoin.
-        let Some(e) = thing else { return "Right click a thing to unjoin it".to_string() };
+        let Some(e) = thing else { return crate::input::worded("{Alt} a thing to unjoin it") };
         let held: Vec<_> = props.joins.iter().filter(|j| j.a == e || j.b == Some(e)).map(|j| j.handle).collect();
         for h in &held {
             props.physics.world.remove_impulse_joint(*h);
@@ -1765,10 +1765,10 @@ pub(crate) fn use_tool(
     match settings.first.take() {
         None => {
             let Some((e, (pos, rot))) = thing.and_then(|e| pose_of(e, props, bodies, creatures).map(|p| (e, p))) else {
-                return format!("{}: right click a thing first, then what to join it to", joint.name());
+                return format!("{}: {} a thing first, then what to join it to", joint.name(), crate::input::worded("{alt}"));
             };
             settings.first = Some((e, rot.inverse() * (point - pos), rot.inverse() * normal, seen));
-            format!("{}: now right click what to join it to (or the world)", joint.name())
+            format!("{}: now {} what to join it to (or the world)", joint.name(), crate::input::worded("{alt}"))
         }
         Some((first, at, out, was)) => {
             if thing == Some(first) {
@@ -1971,7 +1971,7 @@ pub(crate) fn warp_tool(
     let sight = player.sight();
     if let Some(e) = pointed_warp(&mut world, sight, &props).filter(|e| warps.contains(*e)) {
         if s.lone == Some(e) {
-            s.note = Some(("Warp: now right click where its other end goes".to_string(), 3.0));
+            s.note = Some((crate::input::worded("Warp: now {alt} where its other end goes"), 3.0));
             return;
         }
         // (An end put down on its own would be left without its twin.)
@@ -1996,7 +1996,7 @@ pub(crate) fn warp_tool(
         None => {
             (s.lone, s.selected) = (Some(end), None);
             remember(&mut s.history, Undo::Spawned(Spawnable::Warp, vec![end]));
-            s.note = Some(("Warp: now right click where its other end goes".to_string(), 3.0));
+            s.note = Some((crate::input::worded("Warp: now {alt} where its other end goes"), 3.0));
         }
         Some(first) => {
             crate::warps::link(&mut commands, first, end);

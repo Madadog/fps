@@ -16,7 +16,7 @@ use crate::enemies::{self, EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::hands::Hands;
-use crate::input::{Action, Controls, Device, Devices};
+use crate::input::{Action, Controls, Device, Devices, worded};
 use crate::minigames::{self, Board, Chopsticks, Play, Records};
 use crate::modes::{self, Match, Mode, ModeSettings};
 use crate::possess::Possession;
@@ -375,10 +375,10 @@ fn possess_hud(ctx: &egui::Context, p: &Possession, named: &Named) {
 fn modes_hud(ctx: &egui::Context, game: &GameState, player: &Player) {
     let mut lines = Vec::new();
     if game.frozen {
-        lines.push(("Simulation paused", "K to go on"));
+        lines.push(("Simulation paused", worded("{pause} to go on")));
     }
     if player.free.is_some() {
-        lines.push(("Free camera", "WASD fly · Space up · C down · Shift faster · L back to your body"));
+        lines.push(("Free camera", worded("{forward}/{left}/{back}/{right} fly · {jump} up · {walk} down · {sprint} faster · {free_cam} back to your body")));
     }
     if lines.is_empty() {
         return;
@@ -789,7 +789,7 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, 
                     for kind in s.recent.clone() {
                         let name = egui::Button::new(egui::RichText::new(kind.name()).small()).selected(s.chosen == kind).truncate();
                         let button = ui.add_sized([each, 18.0], name);
-                        let button = button.on_hover_text(format!("{}: {}", kind.name(), kind.about()));
+                        let button = button.on_hover_text(format!("{}: {}", kind.name(), worded(kind.about())));
                         // (Picked where it is: moved to the front, a double
                         // click's second click would land on another.)
                         if button.clicked() {
@@ -817,7 +817,7 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, 
                         let picture = pictures.0.get(&crate::thumbs::picture(*kind, s.side));
                         let size = egui::vec2((SPAWN_WIDTH - 12.0) / 4.0, TILE);
                         let button = picture_button(ui, size, picture, &name, s.chosen == *kind);
-                        let button = button.on_hover_text(kind.about());
+                        let button = button.on_hover_text(worded(kind.about()));
                         if button.clicked() {
                             s.pick(*kind);
                         }
@@ -840,7 +840,7 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, 
             let room = egui::vec2(ui.available_width(), 2.0 * ui.text_style_height(&egui::TextStyle::Small));
             ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_min_height(room.y);
-                ui.label(egui::RichText::new(format!("{}: {}", chosen.name(), chosen.about())).small());
+                ui.label(egui::RichText::new(format!("{}: {}", chosen.name(), worded(chosen.about()))).small());
             });
             ui.separator();
             let room = egui::vec2(ui.available_width(), SPAWN_OPTIONS);
@@ -857,26 +857,26 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, 
                 if ui.add_enabled(total > 0, egui::Button::new(format!("Remove spawned ({total})"))).clicked() {
                     s.clear = true;
                 }
-                if ui.add_enabled(!s.history.is_empty(), egui::Button::new("Undo (Z)")).clicked() {
+                if ui.add_enabled(!s.history.is_empty(), egui::Button::new(worded("Undo ({undo})"))).clicked() {
                     s.undo = true;
                 }
-                if ui.button("Close (Q)").clicked() {
+                if ui.button(worded("Close ({spawn_menu})")).clicked() {
                     game.spawn_menu = false;
                 }
             });
             let hint = if aside {
-                "The mouse is looking round: right click spawns one where the crosshair points (hold it to keep on), or uses \
-                 the tool. Q brings the mouse back to the menu."
+                "The mouse is looking round: {alt} spawns one where the crosshair points (hold it to keep on), or uses \
+                 the tool. {spawn_menu} brings the mouse back to the menu."
             } else {
                 "Click one to pick it and set it up; Spawn (or a double click, or 1-9) puts it where the crosshair points. \
-                 Click the world to look round with the menu left open, or shut it: right click then spawns another (hold \
+                 Click the world to look round with the menu left open, or shut it: {alt} then spawns another (hold \
                  it to keep on), or uses the tool."
             };
             // (As high either way: the window stays put as it's left aside.)
             let room = egui::vec2(ui.available_width(), 3.0 * ui.text_style_height(&egui::TextStyle::Small));
             ui.allocate_ui_with_layout(room, egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_min_height(room.y);
-                ui.label(egui::RichText::new(hint).small().weak());
+                ui.label(egui::RichText::new(worded(hint)).small().weak());
             });
         });
     if !open {
@@ -903,7 +903,7 @@ const TILE: f32 = 70.0;
 const PICTURE: f32 = 48.0;
 const SPAWN_OPTIONS: f32 = 150.0;
 /// What "drag to size" does, for the tools that have it.
-const DRAG_TO_SIZE: &str = "Hold right click and drag over the ground (or a roof): it goes from where the button went down to where it's let go, across \
+const DRAG_TO_SIZE: &str = "Hold {alt} and drag over the ground (or a roof): it goes from where the button went down to where it's let go, across \
                             for how wide (w) and away for how long (l); as high as the slider has it. A room against a wall: along the wall and out \
                             from it. A doorway or a window: along its wall and up it. A click without dragging is as the sliders have it";
 
@@ -1057,12 +1057,12 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                     _ => {}
                 }
                 note = Some(
-                    "Pick it, close the menu, right click the first thing, then the second (or a wall or the floor, to hold \
+                    "Pick it, close the menu, {alt} the first thing, then the second (or a wall or the floor, to hold \
                      it to the world). Hinges, motors and ball joints put the first against the second, face to face.",
                 );
             }
-            Spawnable::Unjoin => note = Some("Right click a thing to take off every joint holding it."),
-            Spawnable::Remove => note = Some("Right click a thing to take it out of the world: a prop, a creature, a vehicle, a pickup, a warp (its pair goes with it)."),
+            Spawnable::Unjoin => note = Some("{Alt} a thing to take off every joint holding it."),
+            Spawnable::Remove => note = Some("{Alt} a thing to take it out of the world: a prop, a creature, a vehicle, a pickup, a warp (its pair goes with it)."),
             Spawnable::Structure(structure) => {
                 use crate::spawn::Structure;
                 made_of(ui, s);
@@ -1114,7 +1114,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                     });
                 }
                 if structure == Structure::Bridge {
-                    note = Some("Pick it, close the menu, right click where it starts (the edge of a gap), then where it's to reach.");
+                    note = Some("Pick it, close the menu, {alt} where it starts (the edge of a gap), then where it's to reach.");
                 } else {
                     let built = structure.build(s, Vec3::ZERO, 0.0, &mut crate::maze::Rng::new(1));
                     let weight: f32 = built.pieces.iter().map(|p| p.shape.volume() * p.stuff.density()).sum();
@@ -1153,11 +1153,11 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 row(ui, "", |ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut s.snap, "grid align").on_hover_text("Turned to the nearest eighth of a turn, on a grid of half metres: so pieces line up");
-                        ui.checkbox(&mut s.drag, "drag to size").on_hover_text(DRAG_TO_SIZE);
+                        ui.checkbox(&mut s.drag, "drag to size").on_hover_text(worded(DRAG_TO_SIZE));
                     });
                 });
             }
-            Spawnable::Erase => note = Some("Right click a piece you've put up to take it down (Z puts it back)."),
+            Spawnable::Erase => note = Some("{Alt} a piece you've put up to take it down ({undo} puts it back)."),
             Spawnable::Fit(tool) => {
                 if tool != crate::rooms::Fit::Remove {
                     row(ui, "Placed", |ui| {
@@ -1167,7 +1167,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                                  heights, walls across them; doorways' and windows' edges, to the quarter metre",
                             );
                             if kind.drags() {
-                                ui.checkbox(&mut s.drag, "drag to size").on_hover_text(DRAG_TO_SIZE);
+                                ui.checkbox(&mut s.drag, "drag to size").on_hover_text(worded(DRAG_TO_SIZE));
                             }
                         });
                     });
@@ -1190,12 +1190,12 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                         });
                     });
                     note = Some(
-                        "Pick it, close the menu, and right click: an outside wall, for a room against it (as high as the one it's built \
+                        "Pick it, close the menu, and {alt}: an outside wall, for a room against it (as high as the one it's built \
                          onto); a roof, for a room on top; open ground, for a room on its own, of the walls picked. Or hold the button and \
                          drag over the ground: across for how wide (w), away for how long (l). Z takes it back.",
                     );
                 } else {
-                    note = Some("Pick it, close the menu, and right click where the crosshair shows what it would do. Z takes it back.");
+                    note = Some("Pick it, close the menu, and {alt} where the crosshair shows what it would do. {undo} takes it back.");
                 }
             }
             Spawnable::Brush(_) | Spawnable::Cut => {
@@ -1207,11 +1207,11 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                         ui.add(egui::Slider::new(&mut s.strength, 0.5..=20.0).suffix(" m/s").logarithmic(true));
                     });
                     note = Some(
-                        "Pick it, close the menu, and hold right click on the ground: the ring shows the brush. What stands in it \
+                        "Pick it, close the menu, and hold {alt} on the ground: the ring shows the brush. What stands in it \
                          moves with the ground, but for buildings with rooms, which stay as they are. Z takes back a stroke.",
                     );
                 } else {
-                    note = Some("Pick it, close the menu, and right click: a ball this big is cut out of the world there. Z puts it back.");
+                    note = Some("Pick it, close the menu, and {alt}: a ball this big is cut out of the world there. {undo} puts it back.");
                 }
             }
             Spawnable::Warp => {
@@ -1251,20 +1251,20 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                                 s.selected = None;
                             }
                         } else {
-                            ui.label(if s.lone.is_some() { "Right click places the second end" } else { "Right click places the first end" });
+                            ui.label(worded(if s.lone.is_some() { "{Alt} places the second end" } else { "{Alt} places the first end" }));
                         }
                     });
                 });
                 note = Some(
-                    "Pick it, close the menu, and right click where each end goes: on a wall, flat against it; on the ground, stood on it \
-                     (or laid flat). Right click a warp to change its pair. Z takes back the last end.",
+                    "Pick it, close the menu, and {alt} where each end goes: on a wall, flat against it; on the ground, stood on it \
+                     (or laid flat). {Alt} a warp to change its pair. {undo} takes back the last end.",
                 );
             }
             _ => {}
         }
     });
     if let Some(note) = note {
-        ui.label(egui::RichText::new(note).small().weak());
+        ui.label(egui::RichText::new(worded(note)).small().weak());
     }
 }
 
@@ -1637,7 +1637,7 @@ fn player_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
 fn mobility_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
     ui.horizontal(|ui| {
         switch(ui, &mut p.surfboard);
-        ui.label("Surfboard: hold Ctrl to ride it");
+        ui.label(worded("Surfboard: hold {crouch} to ride it"));
     });
     ui.horizontal(|ui| {
         switch(ui, &mut p.dash);
@@ -1645,7 +1645,7 @@ fn mobility_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
     });
     ui.horizontal(|ui| {
         switch(ui, &mut p.glider);
-        ui.label("Hang glider: G opens it (and folds it); off the ground, it flies");
+        ui.label(worded("Hang glider: {glider} opens it (and folds it); off the ground, it flies"));
     });
     ui.add_space(4.0);
     ui.label(egui::RichText::new("Surfboard").strong());
@@ -1670,10 +1670,10 @@ fn mobility_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         });
     });
     ui.label(
-        egui::RichText::new(
-            "Shift boosts. Looking up or down while going forwards lifts or lowers the board, never by as much as \
+        egui::RichText::new(worded(
+            "{Sprint} boosts. Looking up or down while going forwards lifts or lowers the board, never by as much as \
              gravity.",
-        )
+        ))
         .small()
         .weak(),
     );
@@ -1683,7 +1683,7 @@ fn mobility_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         row(ui, "Which way", |ui| {
             ui.horizontal(|ui| {
                 for d in DashMode::ALL {
-                    ui.selectable_value(&mut p.dash_mode, d, d.name()).on_hover_text(d.about());
+                    ui.selectable_value(&mut p.dash_mode, d, d.name()).on_hover_text(worded(d.about()));
                 }
             });
         });
@@ -1697,7 +1697,7 @@ fn mobility_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
             ui.add(egui::Slider::new(&mut p.dash_cooldown, 0.0..=3.0).suffix(" s").text("from one dash's start to the next"));
         });
     });
-    ui.label(egui::RichText::new(format!("With the dash on, a jump in mid-air dashes, on the board or not: {}.", p.dash_mode.about().to_lowercase())).small().weak());
+    ui.label(egui::RichText::new(format!("With the dash on, a jump in mid-air dashes, on the board or not: {}.", worded(&p.dash_mode.about().to_lowercase()))).small().weak());
     ui.add_space(4.0);
     ui.label(egui::RichText::new("Hang glider").strong());
     egui::Grid::new("glider").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -1749,7 +1749,7 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         ui.label("Carried");
         for w in Weapon::ALL.into_iter().skip(1) {
             let mut on = p.carries(w);
-            if ui.checkbox(&mut on, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about())).changed() {
+            if ui.checkbox(&mut on, w.short()).on_hover_text(format!("{}: {}", w.name(), worded(w.about()))).changed() {
                 if on {
                     p.give(w);
                 } else {
@@ -1762,7 +1762,7 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         ui.label("In hand");
         let carried: Vec<Weapon> = p.slots().collect();
         for w in carried {
-            ui.selectable_value(&mut p.weapon, w, w.short()).on_hover_text(format!("{}: {}", w.name(), w.about()));
+            ui.selectable_value(&mut p.weapon, w, w.short()).on_hover_text(format!("{}: {}", w.name(), worded(w.about())));
         }
     });
     ui.label(
@@ -1927,7 +1927,7 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
             ui.add(egui::Slider::new(&mut p.chain_length, 2.0..=100.0).suffix(" m").logarithmic(true));
         });
         row(ui, "Retraction speed", |ui| {
-            ui.add(egui::Slider::new(&mut p.chain_reel, 1.0..=60.0).suffix(" m/s").text("right click winds it in").logarithmic(true));
+            ui.add(egui::Slider::new(&mut p.chain_reel, 1.0..=60.0).suffix(" m/s").text(worded("{alt} winds it in")).logarithmic(true));
         });
         row(ui, "Retraction", |ui| {
             ui.horizontal(|ui| {
@@ -1939,25 +1939,24 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         });
     });
     ui.label(
-        egui::RichText::new(
-            "Left click throws it: it runs through enemies and sticks where it lands. Holding right click \
+        egui::RichText::new(worded(
+            "{Fire} throws it: it runs through enemies and sticks where it lands. Holding {alt} \
              rides one along that same arc, starting at its throw speed and speeding up by the ride \
              acceleration (or slowing down, below zero). Let go and you fly on, and so does the javelin.\n\
              Energy balls gather round you while they're in hand. Left click throws the one in front (hold \
              it to keep throwing): it stops at the first one it hits, and is spent on them; at a wall or the \
-             end of its flight it waits. Right click calls back all that are out, through walls, and they \
+             end of its flight it waits. {Alt} calls back all that are out, through walls, and they \
              hit whoever is in their way home.\n\
              A rocket at your own feet throws you into the air (a jump as it goes off, higher): that's the \
-             blast's throw; it hurts by the share above. The gravity gun picks up crates (right click), \
-             throws them (left) and freezes them in mid-air (X): its keys show while it's in hand. Heavier \
-             than its strength, they go slower; held things go up to six tenths of its reach away (the \
-             wheel). Unlimited strength never lets go of what it holds.\n\
+             blast's throw; it hurts by the share above. The gravity gun picks up crates ({alt}), \
+             throws them ({fire}) and freezes them in mid-air ({freeze}): its keys show while it's in hand. Heavier \
+             than its strength, they go slower; held things go up to six tenths of its reach away ({further}, {nearer}). Unlimited strength never lets go of what it holds.\n\
              The ball and chain cannon fires its ball out on the chain, which brings it up short at its \
              length, each end tugged by the other as heavy as it is; walk away and you drag the ball. Hold \
-             right click to wind the chain in: you're drawn to the ball (over what's in the way), or it to \
+             {alt} to wind the chain in: you're drawn to the ball (over what's in the way), or it to \
              you, or both, as Retraction says, and it's caught back in the cannon once it's in reach. Putting \
              the cannon away brings the ball back at once.",
-        )
+        ))
         .small()
         .weak(),
     );
@@ -2144,7 +2143,7 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
         Mode::Golf => {
             ui.horizontal(|ui| {
                 switch(ui, &mut m.mini.intro);
-                ui.label("Open with a look at the goal (a click or Space skips it)");
+                ui.label(worded("Open with a look at the goal ({fire} or {jump} skips it)"));
             });
             leaderboard(ui, records, Board::Golf, "fewest rockets, then least time");
         }
@@ -2477,7 +2476,7 @@ fn vehicles_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         ui.label("In first person, the view sways with the head as you're thrown about in your seat");
     });
     ui.horizontal(|ui| {
-        ui.label("E gets into");
+        ui.label(worded("{use} gets into"));
         ui.selectable_value(&mut p.seat_pick, vehicles::SeatPick::Aimed, "the driver's seat, or the one aimed at");
         ui.selectable_value(&mut p.seat_pick, vehicles::SeatPick::Nearest, "the nearest free seat");
     });
@@ -2682,7 +2681,7 @@ fn physics_page(ui: &mut egui::Ui, s: &mut PhysicsSettings, r: &mut PhysicsReado
 fn camera_page(ui: &mut egui::Ui, p: &mut PlayerSettings, third_person: &mut bool) {
     ui.horizontal(|ui| {
         switch(ui, third_person);
-        ui.label("Third person: steer your body from behind (V)");
+        ui.label(worded("Third person: steer your body from behind ({view})"));
     });
     ui.add_space(4.0);
     egui::Grid::new("camera").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -2900,7 +2899,7 @@ fn sky_page(ui: &mut egui::Ui, p: &mut PlayerSettings, current: Option<&CurrentW
         .weak(),
     );
     ui.add_space(6.0);
-    ui.label(egui::RichText::new("Flashlight (I)").strong());
+    ui.label(egui::RichText::new(worded("Flashlight ({flashlight})")).strong());
     egui::Grid::new("flashlight").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         row(ui, "Brightness", |ui| {
             ui.add(egui::Slider::new(&mut p.flashlight_power, 1.0e5..=4.0e7).suffix(" lm").logarithmic(true));
@@ -3020,7 +3019,7 @@ fn sky_settings(ui: &mut egui::Ui, s: &mut SkySettings) {
 fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool, views: &mut crate::warp_view::ViewSettings) {
     ui.horizontal(|ui| {
         switch(ui, models);
-        ui.label("3D models for the creatures and the weapons (M); off, pictures");
+        ui.label(worded("3D models for the creatures and the weapons ({models}); off, pictures"));
     });
     ui.horizontal(|ui| {
         switch(ui, &mut p.ragdolls);
