@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Polyhedral maze</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #101014; color: #d8d8e0; font: 16px/1.5 system-ui, sans-serif; overflow: hidden; }
+  /* (On a touchscreen: fingers on the game are the game's, not the page's to scroll, zoom, select or bounce.) */
+  html, body { overscroll-behavior: none; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  #frame { position: fixed; inset: 0; }
+  #game { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+  #wait { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; padding: 24px; }
+  #wait h1 { font-size: 22px; font-weight: 600; margin: 0; }
+  #bar { width: min(420px, 80vw); height: 8px; border-radius: 4px; background: #2a2a34; overflow: hidden; }
+  #done { width: 0; height: 100%; background: #7aa2f7; transition: width 0.1s linear; }
+  #said { color: #9a9aa8; max-width: 60ch; }
+  #wait.failed #done { background: #f7768e; }
+</style>
+</head>
+<body>
+<div id="frame"><canvas id="game" tabindex="0"></canvas></div>
+<div id="wait">
+  <h1>Polyhedral maze</h1>
+  <div id="bar"><div id="done"></div></div>
+  <div id="said">Loading…</div>
+</div>
+<script>
+// A browser lets a page make no sound until whoever's at it has clicked or
+// pressed a key: the game's sound is started again at the first of either.
+(() => {
+  const made = [];
+  for (const name of ["AudioContext", "webkitAudioContext"]) {
+    const Real = window[name];
+    if (!Real) continue;
+    window[name] = new Proxy(Real, { construct(target, args) { const c = new target(...args); made.push(c); return c; } });
+  }
+  const start = () => { for (const c of made) if (c.state === "suspended") c.resume(); };
+  for (const e of ["click", "keydown", "pointerdown", "touchend"]) addEventListener(e, start, true);
+})();
+</script>
+<script type="module">
+// The game's built twice (tools/web.sh): drawn with WebGPU (gpu/), as it is
+// out of a browser, and with WebGL 2 (gl/), which every browser has, with
+// fewer shadows. WebGPU where the browser has it, unless the address says
+// which (?gl or ?gpu).
+const SIZES = { gpu: 61279908, gl: 61183185 };
+const wait = document.getElementById("wait"), done = document.getElementById("done"), said = document.getElementById("said");
+const canvas = document.getElementById("game");
+const fail = (why) => { wait.classList.add("failed"); wait.style.display = "flex"; said.textContent = why; };
+
+async function which() {
+  const asked = new URLSearchParams(location.search);
+  if (asked.has("gl")) return "gl";
+  if (asked.has("gpu")) return "gpu";
+  try {
+    if (navigator.gpu && await navigator.gpu.requestAdapter()) return "gpu";
+  } catch (e) { /* (No WebGPU after all.) */ }
+  // (Asked of a canvas of its own: the game's must be left for the game.)
+  if (document.createElement("canvas").getContext("webgl2")) return "gl";
+  throw new Error("This browser has neither WebGPU nor WebGL 2, and the game is drawn with one or the other.");
+}
+
+async function fetched(way) {
+  const SIZE = SIZES[way];
+  const got = await fetch(`./${way}/maze_bg.wasm`);
+  if (!got.ok) throw new Error(`The game couldn't be fetched (${got.status}).`);
+  const reader = got.body.getReader(), parts = [];
+  let have = 0;
+  for (;;) {
+    const { done: over, value } = await reader.read();
+    if (over) break;
+    parts.push(value);
+    have += value.length;
+    if (SIZE) {
+      done.style.width = `${Math.min(100, 100 * have / SIZE).toFixed(1)}%`;
+      said.textContent = `Loading… ${(have / 1048576).toFixed(0)} of ${(SIZE / 1048576).toFixed(0)} MB`;
+    }
+  }
+  return new Blob(parts, { type: "application/wasm" }).arrayBuffer();
+}
+
+which().then(async (way) => {
+  const [{ default: init }, bytes] = await Promise.all([import(`./${way}/maze.js`), fetched(way)]);
+  document.documentElement.dataset.drawn = way;
+  said.textContent = "Starting…";
+  // (A moment for that to be shown: starting takes the page a while.)
+  await new Promise((r) => setTimeout(r, 30));
+  try {
+    await init({ module_or_path: bytes });
+  } catch (e) {
+    // (How the game's loop takes over the page: not a fault.)
+    if (!String(e).includes("Using exceptions for control flow")) throw e;
+  }
+  wait.style.display = "none";
+  canvas.focus();
+}).catch((e) => fail(e.message || String(e)));
+
+canvas.addEventListener("click", () => canvas.focus());
+// On a touchscreen: a finger held down brings up no menu of the browser's,
+// and the first touch asks for the whole screen, on its side (where the
+// browser will give either: the game's played without, too).
+canvas.addEventListener("contextmenu", (e) => { if (matchMedia("(pointer: coarse)").matches) e.preventDefault(); });
+addEventListener("touchend", () => {
+  canvas.focus();
+  if (document.fullscreenElement || !document.documentElement.requestFullscreen) return;
+  document.documentElement.requestFullscreen({ navigationUI: "hide" }).then(() => screen.orientation?.lock?.("landscape")).catch(() => {});
+}, { once: true });
+// (The browser said it had WebGPU and the game found none to draw with:
+// the page again, with WebGL.)
+let found = true;
+const told = console.error;
+console.error = (...said) => { if (String(said[0]).includes("Unable to find a GPU")) found = false; told.apply(console, said); };
+addEventListener("error", (e) => {
+  if (!String(e.message).includes("unreachable") && !String(e.message).includes("panicked")) return;
+  if (!found && document.documentElement.dataset.drawn === "gpu" && !new URLSearchParams(location.search).has("gpu")) location.replace(location.pathname + "?gl");
+  else fail("The game stopped (see the browser's console). Reload the page to start again.");
+});
+</script>
+</body>
+</html>
