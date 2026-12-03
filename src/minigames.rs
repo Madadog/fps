@@ -60,6 +60,7 @@ use crate::modes::{Match, Mode, ModeSettings};
 use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::additions::{Addition, Plan};
 use crate::procedural::{self, Biome, FlatSettings, Kind, Mat, PlanetoidSettings, Shell, TerrainSettings, TerrainStyle};
+use crate::physics::{PhysicsSettings, Shape, Stuff};
 use crate::props::{PhysicsSet, Prop, PropAssets, Props};
 use crate::sfx::{Sfx, Sound};
 use crate::sky::Sky;
@@ -179,6 +180,26 @@ pub struct Marbles {
     pub vanish: bool,
     pub persist: f32,
     pub most: u32,
+    /// The slope along the walls' feet is there at all (`ramp` high).
+    pub ramped: bool,
+    /// How the balls bounce off what they meet (0: not at all; 1: as fast
+    /// as they came).
+    pub bounce: f32,
+    /// Turrets under the ceiling, each turning to whoever's below and
+    /// shooting balls of their own at them: how many, how many balls a
+    /// second between them, how fast (m/s) and how big across (m).
+    pub turrets: bool,
+    pub turret_count: u32,
+    pub turret_rate: f32,
+    pub turret_speed: f32,
+    pub turret_size: f32,
+    /// The alley, not the hall: `arena` long, one wall at its far end
+    /// with the tubes side by side along its foot (as wide as they come
+    /// to), the balls rolled straight down it and off its near end, where
+    /// there's nothing; no slope. `sided`: walls along its sides, and a
+    /// ceiling (not: a drop either side, and the sky).
+    pub lane: bool,
+    pub sided: bool,
 }
 
 impl Marbles {
@@ -192,52 +213,126 @@ impl Marbles {
     pub const RATE: (f32, f32) = (0.2, 6.0);
     pub const PERSIST: (f32, f32) = (2.0, 60.0);
     pub const MOST: (u32, u32) = (5, 120);
+    pub const BOUNCE: (f32, f32) = (0.0, 0.95);
+    pub const TURRETS: (u32, u32) = (1, 8);
+    pub const TURRET_RATE: (f32, f32) = (0.1, 4.0);
+    pub const TURRET_SIZE: (f32, f32) = (0.4, 2.0);
+
+    /// How high the slope along the walls' feet is (m): none, if it's not
+    /// to be there, or in the alley.
+    pub fn slope(&self) -> f32 {
+        if self.ramped && !self.lane { self.ramp } else { 0.0 }
+    }
+
+    /// There's a ceiling: over the hall always, over the alley if it has
+    /// walls along its sides.
+    pub fn roofed(&self) -> bool {
+        !self.lane || self.sided
+    }
+
+    /// The turrets are there: asked for, and with a ceiling to hang from.
+    pub fn armed(&self) -> bool {
+        self.turrets && self.roofed()
+    }
+
+    /// How far it is from one tube's middle to the next, side by side (m).
+    fn pitch(&self) -> f32 {
+        self.size * BORE + 2.0 * FlatSettings::TUBE_WALL
+    }
 
     /// As the menu's sliders would have it; and what has to fit, made to:
     /// the slope no higher than a quarter of the hall is wide, the hall
-    /// high enough for the tubes over the slope, no more tubes along a
-    /// wall than there's room for.
+    /// high enough for the tubes over the slope (and for the turrets'
+    /// balls over whoever's under them), no more tubes along a wall than
+    /// there's room for; the alley no narrower than a floor can be.
     fn kept(self) -> Marbles {
         let within = |v: f32, (lo, hi): (f32, f32)| v.clamp(lo, hi);
         let (arena, size) = (within(self.arena, Self::ARENA), within(self.size, Self::SIZE));
         let ramp = within(self.ramp, Self::RAMP).min(arena * 0.25);
+        let turret_size = within(self.turret_size, Self::TURRET_SIZE);
+        let sized = Marbles { arena, size, ramp, turret_size, ..self };
+        let tubes = self.tubes.clamp(Self::TUBES.0, Self::TUBES.1);
+        let (tubes, least) = match self.lane {
+            true => (tubes.max((5.0 / sized.pitch()).ceil() as u32), size * BORE + 0.8),
+            false => (tubes.min((arena / (1.5 * size)) as u32).max(1), sized.slope() + 1.3 * size + 1.5),
+        };
+        let least = if sized.armed() { least.max(2.0 * turret_size + 3.2) } else { least };
         Marbles {
             time: self.time.clamp(5.0, 3600.0),
-            arena,
-            height: within(self.height, Self::HEIGHT).max(ramp + 1.3 * size + 1.5),
-            ramp,
-            tubes: self.tubes.clamp(Self::TUBES.0, Self::TUBES.1).min((arena / (1.5 * size)) as u32).max(1),
-            size,
+            height: within(self.height, Self::HEIGHT).max(least),
+            tubes,
             speed: within(self.speed, Self::SPEED),
             rate: within(self.rate, Self::RATE),
             aimed: self.aimed.clamp(0.0, 1.0),
             persist: within(self.persist, Self::PERSIST),
             most: self.most.clamp(Self::MOST.0, Self::MOST.1),
-            ..self
+            bounce: within(self.bounce, Self::BOUNCE),
+            turret_count: self.turret_count.clamp(Self::TURRETS.0, Self::TURRETS.1),
+            turret_rate: within(self.turret_rate, Self::TURRET_RATE),
+            turret_speed: within(self.turret_speed, Self::SPEED),
+            ..sized
         }
     }
 
-    /// The hall it's played in.
+    /// The hall it's played in; or the alley.
     fn hall(self) -> FlatSettings {
-        FlatSettings {
-            width: self.arena,
-            length: self.arena,
-            surface: procedural::Surface::Concrete,
-            walls: true,
-            ceiling: true,
-            height: self.height,
-            skirt: self.ramp,
-            tubes: self.tubes,
-            bore: self.size * BORE,
-            ..FlatSettings::default()
+        let made = FlatSettings { surface: procedural::Surface::Concrete, walls: true, height: self.height, tubes: self.tubes, bore: self.size * BORE, ..FlatSettings::default() };
+        match self.lane {
+            true => FlatSettings { width: self.tubes as f32 * self.pitch(), length: self.arena, ceiling: self.sided, lined: true, open: [!self.sided, !self.sided, false, true], ..made },
+            false => FlatSettings { width: self.arena, length: self.arena, ceiling: true, skirt: self.slope(), ..made },
         }
+    }
+
+    /// Where the turrets turn: under the ceiling, far enough for a ball of
+    /// theirs to be clear of it; round the hall's middle, or along the
+    /// alley's.
+    pub fn pivots(&self) -> Vec<Vec3> {
+        if !self.armed() {
+            return Vec::new();
+        }
+        let (n, y) = (self.turret_count, self.height - 0.5 * self.turret_size - 0.45);
+        (0..n)
+            .map(|k| match self.lane {
+                true => Vec3::new(0.0, y, ((k as f32 + 0.5) / n as f32 - 0.5) * self.arena * 0.8),
+                false => {
+                    let turn = 0.4 + std::f32::consts::TAU * k as f32 / n as f32;
+                    Vec3::new(turn.cos(), 0.0, turn.sin()) * (0.28 * self.arena) + Vec3::Y * y
+                }
+            })
+            .collect()
     }
 }
 
-/// A ball in play: its prop, how long since it was shot out (s), how it
-/// was going a frame ago, and how long until it may hurt again (s).
+/// Which way a turret at `from` shoots a ball going `speed` to land it at
+/// `target`, falling by `gee` on its way (as far over it as it falls in
+/// the time it takes to get there, as near as a few goes at that come);
+/// never up into the ceiling it hangs from.
+pub fn lob(from: Vec3, target: Vec3, speed: f32, gee: f32) -> Vec3 {
+    let speed = speed.max(0.1);
+    let across = (target - from).with_y(0.0).length();
+    let (mut t, mut way) = (from.distance(target) / speed, Vec3::NEG_Y);
+    for _ in 0..6 {
+        way = (target + Vec3::Y * (0.5 * gee * t * t) - from).normalize_or(Vec3::NEG_Y);
+        way = Vec3::new(way.x, way.y.min(0.0), way.z).normalize_or(Vec3::NEG_Y);
+        let level = speed * way.with_y(0.0).length();
+        if level < 0.05 * speed {
+            break;
+        }
+        t = across / level;
+    }
+    way
+}
+
+/// A turret's part that turns (it looks along its own -z).
+#[derive(Component)]
+struct Turret(usize);
+
+/// A ball in play: its prop, how big across (m), how long since it was
+/// shot out (s), how it was going a frame ago, and how long until it may
+/// hurt again (s).
 struct Marble {
     prop: Entity,
+    size: f32,
     age: f32,
     vel: Vec3,
     spent: f32,
@@ -284,7 +379,7 @@ impl Default for Settings {
         Settings {
             chopsticks: Chopsticks { width: 5.0, height: 3.0, timed: true, time: 60.0, walkers: 4, distance: 18.0 },
             crates: Crates { timed: true, time: 60.0, platform: 10.0, size: 1.0, density: 2.0, fragments: false },
-            marbles: Marbles { timed: true, time: 60.0, arena: 24.0, height: 8.0, ramp: 2.0, tubes: 3, size: 1.6, speed: 14.0, rate: 1.0, aimed: 0.5, vanish: true, persist: 12.0, most: 40 },
+            marbles: Marbles { timed: true, time: 60.0, arena: 24.0, height: 8.0, ramp: 2.0, tubes: 3, size: 1.6, speed: 14.0, rate: 1.0, aimed: 0.5, vanish: true, persist: 12.0, most: 40, ramped: true, bounce: 0.3, turrets: false, turret_count: 2, turret_rate: 0.5, turret_speed: 16.0, turret_size: 1.0, lane: false, sided: true },
             intro: true,
         }
     }
@@ -549,7 +644,9 @@ pub fn dress(mode: &ModeSettings, w: &mut procedural::World, seed: u64) {
             let up = w.pull.up(from);
             w.facing = ((to - from) - up * (to - from).dot(up)).normalize_or(w.facing);
         }
-        Mode::Crates | Mode::Marbles => {
+        // (The alley's is where a flat world's always is: at its near
+        // end, looking down it.)
+        Mode::Crates | Mode::Marbles if !(mode.mode == Mode::Marbles && mode.mini.marbles.lane) => {
             if let Some(start) = w.nav.nearest(Vec3::ZERO) {
                 w.start = start;
             }
@@ -585,10 +682,11 @@ pub enum Board {
     Crates,
     Golf,
     Marbles,
+    Alley,
 }
 
 impl Board {
-    pub const ALL: [Board; 8] = [Board::Standard, Board::Hard, Board::Grudge, Board::Impossible, Board::Chopsticks, Board::Crates, Board::Golf, Board::Marbles];
+    pub const ALL: [Board; 9] = [Board::Standard, Board::Hard, Board::Grudge, Board::Impossible, Board::Chopsticks, Board::Crates, Board::Golf, Board::Marbles, Board::Alley];
 
     /// What it's called where they're saved.
     fn key(self) -> &'static str {
@@ -601,6 +699,7 @@ impl Board {
             Board::Crates => "crates",
             Board::Golf => "golf",
             Board::Marbles => "marbles",
+            Board::Alley => "alley",
         }
     }
 
@@ -743,30 +842,40 @@ impl Records {
     }
 }
 
-/// What of the player's own settings a minigame changes, as they were:
+/// The settings a minigame's played with are its own (as the game comes:
+/// [`fair`]), the same for everyone: these are the player's, as they were,
 /// put back with the next world.
 #[derive(Clone, Debug, PartialEq)]
 struct Loadout {
-    carried: Vec<Weapon>,
-    weapon: Weapon,
-    blast_push: f32,
-    self_damage: f32,
-    unlimited_ammo: bool,
-    fall_damage: f32,
-    /// The time of day, whether it goes round by itself, and how long a
-    /// day takes.
-    time: (f32, bool, f32),
+    player: PlayerSettings,
+    physics: PhysicsSettings,
+    enemies: EnemySettings,
 }
 
 impl Loadout {
-    fn of(s: &PlayerSettings) -> Loadout {
-        Loadout { carried: s.carried.clone(), weapon: s.weapon, blast_push: s.blast_push, self_damage: s.self_damage, unlimited_ammo: s.unlimited_ammo, fall_damage: s.fall_damage, time: (s.time_of_day, s.day_cycle, s.day_length) }
+    fn of(s: &PlayerSettings, physics: &PhysicsSettings, enemies: &EnemySettings) -> Loadout {
+        Loadout { player: s.clone(), physics: *physics, enemies: enemies.clone() }
     }
 
-    fn put_back(self, s: &mut PlayerSettings) {
-        (s.carried, s.weapon, s.blast_push, s.self_damage, s.unlimited_ammo, s.fall_damage) = (self.carried, self.weapon, self.blast_push, self.self_damage, self.unlimited_ammo, self.fall_damage);
-        (s.time_of_day, s.day_cycle, s.day_length) = self.time;
+    /// (How things look is as it is now: that was the player's to change
+    /// meanwhile.)
+    fn put_back(self, s: &mut PlayerSettings, physics: &mut PhysicsSettings, enemies: &mut EnemySettings) {
+        let now = std::mem::replace(s, self.player);
+        s.looks_from(&now);
+        (*physics, *enemies) = (self.physics, self.enemies);
     }
+
+    /// What of the settings makes a game what it is, as they are now: a
+    /// game in which these change isn't the one it began as.
+    fn rules(s: &PlayerSettings, physics: &PhysicsSettings, enemies: &EnemySettings) -> Loadout {
+        Loadout { player: s.rules(), physics: *physics, enemies: enemies.clone() }
+    }
+}
+
+/// The settings a minigame begins with: the game's own, as it comes, but
+/// for how things look.
+fn fair(s: &mut PlayerSettings, physics: &mut PhysicsSettings, enemies: &mut EnemySettings) {
+    (*s, *physics, *enemies) = (s.fair(), PhysicsSettings::default(), EnemySettings::default());
 }
 
 /// What the player plays `mode` with: nothing in hand; or a rocket
@@ -810,8 +919,14 @@ pub struct Play {
     chopsticks: Option<Chopsticks>,
     crates: Option<Crates>,
     marbles: Option<Marbles>,
-    /// The balls in play, the oldest first.
+    /// The balls in play, the oldest first; and how many the turrets are
+    /// owed (part of one).
     rolling: Vec<Marble>,
+    lobbed: f32,
+    /// What it began with of the settings that make it what it is, and
+    /// the player's health as last seen.
+    rules: Option<Box<Loadout>>,
+    health: Option<f32>,
     /// The crates in the air, and how big each is; how many are owed
     /// (part of one); where they come from.
     falling: Vec<(Entity, f32)>,
@@ -859,8 +974,20 @@ impl Plugin for MinigamePlugin {
         app.init_resource::<Play>()
             .insert_resource(records)
             .add_systems(Update, confine.in_set(PlayerSet).after(crate::player::movement).before(crate::player::update_camera))
+            .add_systems(Update, restore.after(crate::global_keys).before(crate::regenerate))
             .add_systems(Update, begin.run_if(resource_exists_and_changed::<CurrentWorld>).after(crate::regenerate).before(WeaponSet))
             .add_systems(Update, run.after(begin).after(WeaponSet).after(CreatureSet).after(PhysicsSet));
+    }
+}
+
+/// A new world's asked for: the player's own settings back as they were
+/// before it's made, if this one is a minigame's.
+fn restore(game: Res<GameState>, mut play: ResMut<Play>, mut settings: ResMut<PlayerSettings>, mut physics: ResMut<PhysicsSettings>, mut cfg: ResMut<EnemySettings>) {
+    if !game.regenerate || play.loadout.is_none() {
+        return;
+    }
+    if let Some(loadout) = play.loadout.take() {
+        loadout.put_back(&mut settings, &mut physics, &mut cfg);
     }
 }
 
@@ -876,11 +1003,12 @@ fn begin(
     mut play: ResMut<Play>,
     mut settings: ResMut<PlayerSettings>,
     mut player: ResMut<Player>,
-    (assets, mut rng, cfg): (Res<CreatureAssets>, ResMut<CreatureRng>, Res<EnemySettings>),
-    (mut world, mut sky): (ResMut<CollisionWorld>, ResMut<Sky>),
+    (assets, mut rng, mut cfg, mut physics): (Res<CreatureAssets>, ResMut<CreatureRng>, ResMut<EnemySettings>, ResMut<PhysicsSettings>),
+    (mut world, mut sky, mut game): (ResMut<CollisionWorld>, ResMut<Sky>, ResMut<GameState>),
+    (looks, mut meshes): (Option<Res<PropAssets>>, ResMut<Assets<Mesh>>),
 ) {
     if let Some(loadout) = play.loadout.take() {
-        loadout.put_back(&mut settings);
+        loadout.put_back(&mut settings, &mut physics, &mut cfg);
     }
     (player.rooted, player.cutscene, player.hunted, sky.alarm) = (false, None, false, 0.0);
     *play = Play { mode: rules.mode, ..default() };
@@ -888,8 +1016,14 @@ fn begin(
         play.mode = Mode::Goal;
         return;
     }
-    play.loadout = Some(Loadout::of(&settings));
+    // Everyone plays it with the same: the settings as the game comes, on
+    // foot (and what's flown before it began isn't held against it).
+    play.loadout = Some(Loadout::of(&settings, &physics, &cfg));
+    fair(&mut settings, &mut physics, &mut cfg);
     equip(rules.mode, &mut settings);
+    play.rules = Some(Box::new(Loadout::rules(&settings, &physics, &cfg)));
+    player.mode = MoveMode::Walk;
+    (game.used_noclip, game.used_fly) = (false, false);
     play.rng = Some(Rng::new(current.settings.seed ^ 0x03C4_A7E5));
     let Level::Procedural(w) = &current.level else { return };
     match rules.mode {
@@ -923,7 +1057,20 @@ fn begin(
         }
         Mode::Marbles => {
             let c = mode.mini.marbles.kept();
-            (play.marbles, play.limit, play.board) = (Some(c), c.timed.then_some(c.time), (!c.timed).then_some(Board::Marbles));
+            let board = if c.lane { Board::Alley } else { Board::Marbles };
+            (play.marbles, play.limit, play.board) = (Some(c), c.timed.then_some(c.time), (!c.timed).then_some(board));
+            // The turrets: a stem down from the ceiling, and on it what
+            // turns, a ball with a barrel out of it.
+            let Some(looks) = looks else { return };
+            let (r, steel) = (0.5 * c.turret_size, looks.look(Stuff::Steel, false));
+            let (housing, barrel) = (meshes.add(Sphere::new(1.3 * r + 0.1).mesh().ico(3).unwrap()), meshes.add(Cylinder::new(BORE * r + 0.09, 2.2 * r)));
+            for (k, pivot) in c.pivots().into_iter().enumerate() {
+                let stem = meshes.add(Cylinder::new(0.14 + 0.2 * r, c.height - pivot.y));
+                commands.spawn((crate::MazeEntity, Mesh3d(stem), MeshMaterial3d(steel.clone()), Transform::from_translation(pivot.with_y(0.5 * (c.height + pivot.y)))));
+                let turns = commands.spawn((crate::MazeEntity, Turret(k), Mesh3d(housing.clone()), MeshMaterial3d(steel.clone()), Transform::from_translation(pivot).looking_to(Vec3::NEG_Y, Vec3::Z))).id();
+                let along = Transform::from_translation(Vec3::NEG_Z * (1.3 * r)).with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2));
+                commands.spawn((Mesh3d(barrel.clone()), MeshMaterial3d(steel.clone()), along, ChildOf(turns)));
+            }
         }
         _ => {}
     }
@@ -983,6 +1130,7 @@ fn run(
     (mut play, mut records): (ResMut<Play>, ResMut<Records>),
     (mut player, mut combat, mut settings): (ResMut<Player>, ResMut<Combat>, ResMut<PlayerSettings>),
     (mut props, assets, mut meshes): (ResMut<Props>, Option<Res<PropAssets>>, ResMut<Assets<Mesh>>),
+    (physics, cfg, mut turrets): (Res<PhysicsSettings>, Res<EnemySettings>, Query<(&Turret, &mut Transform)>),
     (mut sfx, mut sky, mut effects): (ResMut<Sfx>, ResMut<Sky>, ResMut<Effects>),
     (mut world, look, shells): (ResMut<CollisionWorld>, Option<Res<JavelinLook>>, Option<Res<ShellAssets>>),
     mut creatures: Query<&mut Creature>,
@@ -992,6 +1140,18 @@ fn run(
     let play = &mut *play;
     if !play.mode.minigame() {
         return;
+    }
+    // It's the game it began as only with the settings it began with, and
+    // no health that wasn't there.
+    if play.over.is_none() {
+        if !game.used_settings && play.rules.as_deref().is_some_and(|rules| *rules != Loadout::rules(&settings, &physics, &cfg)) {
+            game.used_settings = true;
+        }
+        // (Back to life is the round's end, not health got back.)
+        if !game.used_heal && combat.deaths == 0 && play.health.is_some_and(|was| combat.health > was + 0.01) {
+            game.used_heal = true;
+        }
+        play.health = Some(combat.health);
     }
     // The opening (it goes on behind nothing: not with a menu up).
     if let Some(t) = play.intro {
@@ -1026,7 +1186,7 @@ fn run(
         // (Any death at all: a new world's count starts at nothing.)
         let died = combat.deaths > 0;
         let mut over = None;
-        let fell = play.mode == Mode::Crates && player.pos.y < -4.0;
+        let fell = (play.mode == Mode::Crates || play.marbles.is_some_and(|c| c.lane)) && player.pos.y < -4.0;
         if died || fell {
             // (With no limit, however long it was is what counts; not
             // for whoever flew, or used the spawn menu.)
@@ -1171,26 +1331,59 @@ fn run(
             let rng = play.rng.get_or_insert_with(|| Rng::new(1));
             let unit = |rng: &mut Rng| (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
             let radius = 0.5 * c.size;
+            let mut shoot = |play_rolling: &mut Vec<Marble>, size: f32, from: Vec3, vel: Vec3, rng: &mut Rng| {
+                let turned = Quat::from_euler(EulerRot::YXZ, unit(rng) * std::f32::consts::TAU, unit(rng) * std::f32::consts::TAU, 0.0);
+                let prop = crate::props::launch(&mut commands, &assets, &mut meshes, &mut props, Shape::Ball(0.5 * size), Stuff::Steel, (from, turned), vel);
+                props.set_bounce(prop, c.bounce);
+                play_rolling.push(Marble { prop, size, age: 0.0, vel, spent: 0.0 });
+                sfx.cue(Sound::GravityPunt, Some(from), 0.8, (1.1 - 0.15 * size).clamp(0.6, 1.0) + 0.1 * unit(rng));
+            };
             // More of them, out of whichever tube: at where the player
-            // will be when it gets there, or straight out.
-            let mouths = match &current.level {
-                Level::Procedural(_) => current.settings.procedural.flat.mouths(),
-                _ => Vec::new(),
+            // will be when it gets there, or straight out (down the
+            // alley, always: rolled along its floor).
+            let (mouths, reach) = match &current.level {
+                Level::Procedural(_) => (current.settings.procedural.flat.mouths(), current.settings.procedural.flat.reach()),
+                _ => (Vec::new(), 0.0),
             };
             play.owed += c.rate * dt;
             while play.owed >= 1.0 && !mouths.is_empty() {
                 play.owed -= 1.0;
                 let (mouth, inward) = mouths[rng.below(mouths.len())];
-                let stray = Vec3::new(unit(rng), unit(rng), unit(rng)) * 2.0 - Vec3::ONE;
-                let target = (unit(rng) < c.aimed && !player.dead).then(|| player.pos + player.vel * (mouth.distance(player.pos) / c.speed));
-                let vel = shot(mouth, inward, target, stray) * c.speed;
-                // (From inside its tube.)
-                let from = mouth - inward * radius;
-                let turned = Quat::from_euler(EulerRot::YXZ, unit(rng) * std::f32::consts::TAU, unit(rng) * std::f32::consts::TAU, 0.0);
-                let prop = crate::props::launch(&mut commands, &assets, &mut meshes, &mut props, crate::physics::Shape::Ball(radius), crate::physics::Stuff::Steel, (from, turned), vel);
-                play.rolling.push(Marble { prop, age: 0.0, vel, spent: 0.0 });
-                sfx.cue(Sound::GravityPunt, Some(mouth), 0.8, (1.1 - 0.15 * c.size).clamp(0.6, 1.0) + 0.1 * unit(rng));
+                // (From inside its tube, against the wall behind it: all
+                // of it this side of the wall, however big it is.)
+                let from = mouth - inward * (reach - radius - 0.05);
+                let vel = if c.lane {
+                    inward * c.speed
+                } else {
+                    let stray = Vec3::new(unit(rng), unit(rng), unit(rng)) * 2.0 - Vec3::ONE;
+                    let target = (unit(rng) < c.aimed && !player.dead).then(|| player.pos + player.vel * (mouth.distance(player.pos) / c.speed));
+                    shot(mouth, inward, target, stray) * c.speed
+                };
+                let from = if c.lane { from.with_y(radius + 0.02) } else { from };
+                shoot(&mut play.rolling, c.size, from, vel, rng);
                 effects.burst(Burst::Dust, mouth, inward);
+            }
+            // The turrets: each turned to where a ball of its would have
+            // to go to land on the player; one of them shoots.
+            let pivots = c.pivots();
+            let aim = |pivot: Vec3| {
+                let target = player.pos + player.vel * (pivot.distance(player.pos) / c.turret_speed);
+                lob(pivot, target, c.turret_speed, crate::player::gee())
+            };
+            for (turret, mut tf) in &mut turrets {
+                let Some(pivot) = pivots.get(turret.0) else { continue };
+                let way = aim(*pivot);
+                let to = Transform::IDENTITY.looking_to(way, if way.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }).rotation;
+                tf.rotation = tf.rotation.slerp(to, 1.0 - (-10.0 * dt).exp());
+            }
+            if !pivots.is_empty() && !player.dead {
+                play.lobbed += c.turret_rate * dt;
+            }
+            while play.lobbed >= 1.0 && !pivots.is_empty() {
+                play.lobbed -= 1.0;
+                let pivot = pivots[rng.below(pivots.len())];
+                let way = aim(pivot);
+                shoot(&mut play.rolling, c.turret_size, pivot + way * (0.3 * c.turret_size), way * c.turret_speed, rng);
             }
             // Those in play: one that runs into the player hurts (and
             // knocks them on); one that's had its time goes, as does the
@@ -1207,6 +1400,12 @@ fn run(
                 let Some((at, _)) = props.physics.pose(prop.body) else { continue };
                 let vel = props.physics.velocity_at(prop.body, at);
                 (m.age, m.spent) = (m.age + dt, m.spent - dt);
+                // (Off the end of the alley, and well down: gone.)
+                if at.y < -12.0 {
+                    commands.entity(m.prop).despawn();
+                    continue;
+                }
+                let radius = 0.5 * m.size;
                 if k < over || (c.vanish && m.age >= c.persist) {
                     commands.entity(m.prop).despawn();
                     effects.burst(Burst::Sparks, at, Vec3::Y);
@@ -1217,7 +1416,7 @@ fn run(
                 let (gap, to) = nearest(at, foot, head);
                 let closing = (vel - player.vel).dot(to).max((m.vel - player.vel).dot(to));
                 if m.spent <= 0.0 && !player.dead && gap < radius + RADIUS + 0.12 && closing > ROLLING {
-                    combat.hurt(ROLLED * closing * c.size);
+                    combat.hurt(ROLLED * closing * m.size);
                     // (Thrown on ahead of it, clear of it.)
                     let up = player.up();
                     player.vel += to * closing + up * 2.0;
@@ -1259,13 +1458,14 @@ mod tests {
         let own = PlayerSettings { time_of_day: 2.5, day_cycle: false, day_length: 90.0, ..default() };
         for mode in Mode::MINIGAMES {
             let mut s = own.clone();
-            let lent = Loadout::of(&s);
+            let (mut physics, mut cfg) = (PhysicsSettings::default(), EnemySettings::default());
+            let lent = Loadout::of(&s, &physics, &cfg);
             equip(mode, &mut s);
             // It begins at the time the game starts with, going round.
             assert!(s.time_of_day == usual.time_of_day && s.day_cycle && s.day_length == usual.day_length, "{mode:?}");
             // (It's gone on a while, and been changed.)
             (s.time_of_day, s.day_cycle) = (17.0, false);
-            lent.put_back(&mut s);
+            lent.put_back(&mut s, &mut physics, &mut cfg);
             assert!(s.time_of_day == 2.5 && !s.day_cycle && s.day_length == 90.0 && s.carried == own.carried && s.weapon == own.weapon, "{mode:?}");
         }
     }
@@ -1526,5 +1726,108 @@ mod tests {
         assert!((gap - 1.0).abs() < 1e-5 && to == Vec3::NEG_Y);
         let (gap, _) = nearest(Vec3::new(1.0, 0.0, 0.6), foot, head);
         assert!((gap - 0.65).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_minigame_is_played_with_the_settings_the_game_comes_with_and_gives_the_players_back() {
+        // The player's own: faster, higher, tougher, heavier-handed; a wide view, a red sky; light gravity, feeble creatures.
+        let mut own = PlayerSettings { walk_speed: 11.0, jump_height: 4.0, health: 500.0, dash: !PlayerSettings::default().dash, fov: 110.0, sensitivity: 0.4, ..default() };
+        own.sky.cloud_color = [1.0, 0.2, 0.2];
+        let own_physics = PhysicsSettings { gravity: 5.0, ..default() };
+        let own_cfg = EnemySettings { toughness: 0.2, sight: 3.0, ..default() };
+        for mode in Mode::MINIGAMES {
+            let (mut s, mut physics, mut cfg) = (own.clone(), own_physics, own_cfg.clone());
+            let lent = Loadout::of(&s, &physics, &cfg);
+            fair(&mut s, &mut physics, &mut cfg);
+            equip(mode, &mut s);
+            // As the game comes, all that makes it easier or harder; how it looks, the player's still.
+            let usual = PlayerSettings::default();
+            assert!(s.walk_speed == usual.walk_speed && s.jump_height == usual.jump_height && s.health == 100.0 && s.dash == usual.dash, "{mode:?}");
+            assert!(physics == PhysicsSettings::default() && cfg == EnemySettings::default());
+            assert!(s.fov == 110.0 && s.sensitivity == 0.4 && s.sky.cloud_color == [1.0, 0.2, 0.2]);
+            // What it began with is what it's held to: the time going round, what's in hand and how it looks change nothing...
+            let rules = Loadout::rules(&s, &physics, &cfg);
+            (s.time_of_day, s.weapon, s.fov, s.sky.stars, s.show_wireframe) = (3.0, Weapon::Empty, 70.0, 9, true);
+            assert!(rules == Loadout::rules(&s, &physics, &cfg), "{mode:?}");
+            // ...but how fast the player goes does, or how hard things fall, or how well the walkers see, or what's carried.
+            let changed: [fn(&mut PlayerSettings, &mut PhysicsSettings, &mut EnemySettings); 5] =
+                [|s, _, _| s.walk_speed += 0.5, |s, _, _| s.health = 150.0, |_, p, _| p.gravity -= 1.0, |_, _, c| c.sight *= 0.5, |s, _, _| s.carried.push(Weapon::Rail)];
+            for change in changed {
+                let (mut s, mut physics, mut cfg) = (s.clone(), physics, cfg.clone());
+                change(&mut s, &mut physics, &mut cfg);
+                assert!(rules != Loadout::rules(&s, &physics, &cfg), "{mode:?}");
+            }
+            // The next world: the player's own back, but for how things look, which is as they left it.
+            lent.put_back(&mut s, &mut physics, &mut cfg);
+            assert!(s.walk_speed == 11.0 && s.jump_height == 4.0 && s.health == 500.0 && s.dash == own.dash && s.carried == own.carried && s.weapon == own.weapon, "{mode:?}");
+            assert!(physics == own_physics && cfg == own_cfg && s.fov == 70.0 && s.sky.stars == 9 && s.show_wireframe);
+        }
+    }
+
+    #[test]
+    fn the_alley_is_as_wide_as_its_tubes_with_no_room_between_them() {
+        let usual = Settings::default().marbles;
+        for (size, sided) in [(0.6, true), (1.6, true), (3.0, false)] {
+            let c = Marbles { lane: true, sided, size, arena: 40.0, tubes: 2, turrets: true, ..usual }.kept();
+            let hall = c.hall();
+            // One wall at the far end, open at the near one; its sides walled and roofed, or neither.
+            assert!(hall.open == [!sided, !sided, false, true] && hall.ceiling == sided && hall.skirt == 0.0 && hall.length == 40.0 && !hall.enclosed());
+            assert!(hall.width >= 5.0 && (hall.width - c.tubes as f32 * c.pitch()).abs() < 1e-4, "{size}: {} wide", hall.width);
+            // The tubes side by side out of the far wall, pointing down the alley, a ball in each lying on the floor.
+            let mouths = hall.mouths();
+            assert_eq!(mouths.len(), c.tubes as usize);
+            assert!(mouths.iter().all(|(m, inward)| *inward == Vec3::Z && m.z < -16.0 && m.y < 0.6 * size));
+            // No one fits between two balls rolling side by side, nor between the outermost and the edge.
+            let gap = mouths[1].0.x - mouths[0].0.x - size;
+            let edge = mouths[0].0.x - 0.5 * size + 0.5 * hall.width;
+            assert!(gap < 2.0 * RADIUS && edge < RADIUS, "{size}: {gap} between, {edge} at the edge");
+            // (A ball starts all this side of the wall, in its tube.)
+            assert!(hall.reach() >= size + 0.05);
+            // Turrets only where there's a ceiling to hang them from: along its middle, clear of the ceiling and of whoever's under them.
+            let pivots = c.pivots();
+            assert_eq!(pivots.len(), if sided { c.turret_count as usize } else { 0 });
+            assert!(pivots.iter().all(|p| p.x == 0.0 && p.z.abs() < 20.0 && c.height - p.y > 0.5 * c.turret_size + 0.3 && p.y - 0.5 * c.turret_size > 2.0));
+        }
+        // It has a board of its own.
+        assert!(Board::ALL.contains(&Board::Alley) && Board::Alley.key() == "alley");
+    }
+
+    #[test]
+    fn the_halls_slope_can_be_left_out_and_its_turrets_hang_round_its_middle() {
+        let usual = Settings::default().marbles;
+        assert!(usual.ramped && usual.kept().hall().skirt == usual.ramp);
+        let flat = Marbles { ramped: false, ..usual }.kept();
+        assert!(flat.hall().skirt == 0.0 && flat.ramp == usual.ramp && flat.hall().enclosed());
+        // (However big the balls, they start in their tubes on this side of the wall.)
+        for size in [0.6, 1.6, 3.0] {
+            let c = Marbles { size, ..usual }.kept();
+            assert!(c.hall().reach() >= size + 0.05, "{size}");
+        }
+        assert!(usual.pivots().is_empty());
+        let c = Marbles { turrets: true, turret_count: 5, turret_size: 2.0, height: 5.0, ..usual }.kept();
+        let pivots = c.pivots();
+        assert!(pivots.len() == 5 && c.height >= 7.0);
+        for (k, p) in pivots.iter().enumerate() {
+            assert!(p.xz().length() < 0.35 * c.arena && p.xz().length() > 0.2 * c.arena && c.height - p.y > 1.3 && p.y > 4.0, "{p}");
+            assert!(pivots[..k].iter().all(|q| q.distance(*p) > 2.0));
+        }
+    }
+
+    #[test]
+    fn a_turret_lobs_its_ball_to_come_down_on_its_mark() {
+        let (from, gee) = (Vec3::new(2.0, 9.0, -3.0), 22.0);
+        for (target, speed) in [(Vec3::new(8.0, 0.85, 4.0), 16.0), (Vec3::new(2.0, 0.85, -3.0), 10.0), (Vec3::new(-6.0, 0.85, -1.0), 30.0)] {
+            let way = lob(from, target, speed, gee);
+            assert!((way.length() - 1.0).abs() < 1e-5 && way.y <= 0.0);
+            // (Flown: where it is as it comes down to the mark's height.)
+            let (mut p, mut v, dt) = (from, way * speed, 1.0 / 240.0);
+            while p.y > target.y {
+                v.y -= gee * dt;
+                p += v * dt;
+            }
+            assert!(p.distance(target) < 1.6, "at {target} going {speed}: down at {p}");
+        }
+        // Never up into the ceiling, however far off and slow.
+        assert!(lob(from, Vec3::new(40.0, 0.85, 0.0), 6.0, gee).y == 0.0);
     }
 }

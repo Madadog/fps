@@ -2184,18 +2184,47 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
             let c = &mut m.mini.marbles;
             egui::Grid::new("marbles_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 row(ui, "Time limit", |ui| limit(ui, &mut c.timed, &mut c.time));
-                row(ui, "Hall", |ui| {
-                    ui.add(egui::Slider::new(&mut c.arena, M::ARENA.0..=M::ARENA.1).custom_formatter(|v, _| format!("{v:.0} × {v:.0} m")).text("of floor"));
+                row(ui, "Played in", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut c.lane, false, "A hall").on_hover_text("Tubes out of every wall, the balls shot all about it, some of them at you");
+                        ui.selectable_value(&mut c.lane, true, "An alley").on_hover_text(
+                            "Long and narrow, the tubes side by side along the wall at its far end with no room between them: the balls roll straight down it and off its near end, where there's nothing (nor for you)",
+                        );
+                    });
                 });
-                row(ui, "Ceiling", |ui| {
-                    ui.add(egui::Slider::new(&mut c.height, M::HEIGHT.0..=M::HEIGHT.1).custom_formatter(|v, _| format!("{v:.0} m")).text("up"))
-                        .on_hover_text("Higher than set, if the tubes need the room over the slope");
-                });
-                row(ui, "Slope", |ui| {
-                    ui.add(egui::Slider::new(&mut c.ramp, M::RAMP.0..=M::RAMP.1).custom_formatter(metres).text("high along the walls' feet (0: none)"));
-                });
+                if c.lane {
+                    row(ui, "Alley", |ui| {
+                        ui.add(egui::Slider::new(&mut c.arena, M::ARENA.0..=M::ARENA.1).custom_formatter(|v, _| format!("{v:.0} m")).text("long (as wide as its tubes come to)"));
+                    });
+                    row(ui, "Sides", |ui| {
+                        ui.horizontal(|ui| {
+                            switch(ui, &mut c.sided);
+                            ui.label(if c.sided { "walled, with a ceiling" } else { "open: a drop either side, and the sky" });
+                        });
+                    });
+                } else {
+                    row(ui, "Hall", |ui| {
+                        ui.add(egui::Slider::new(&mut c.arena, M::ARENA.0..=M::ARENA.1).custom_formatter(|v, _| format!("{v:.0} × {v:.0} m")).text("of floor"));
+                    });
+                }
+                if c.roofed() {
+                    row(ui, "Ceiling", |ui| {
+                        ui.add(egui::Slider::new(&mut c.height, M::HEIGHT.0..=M::HEIGHT.1).custom_formatter(|v, _| format!("{v:.0} m")).text("up"))
+                            .on_hover_text("Higher than set, if the tubes need the room over the slope, or the turrets' balls over you");
+                    });
+                }
+                if !c.lane {
+                    row(ui, "Slope", |ui| {
+                        ui.horizontal(|ui| {
+                            switch(ui, &mut c.ramped).on_hover_text("Off, the walls come straight down to the floor");
+                            let slider = egui::Slider::new(&mut c.ramp, M::RAMP.0..=M::RAMP.1).custom_formatter(metres);
+                            ui.add_enabled(c.ramped, slider.text(if c.ramped { "high along the walls' feet" } else { "none" }));
+                        });
+                    });
+                }
                 row(ui, "Tubes", |ui| {
-                    ui.add(egui::Slider::new(&mut c.tubes, M::TUBES.0..=M::TUBES.1).text("along each wall")).on_hover_text("Fewer than set, if there isn't room for so many");
+                    let (text, tip) = if c.lane { ("side by side", "More than set, if the alley would be too narrow to stand in") } else { ("along each wall", "Fewer than set, if there isn't room for so many") };
+                    ui.add(egui::Slider::new(&mut c.tubes, M::TUBES.0..=M::TUBES.1).text(text)).on_hover_text(tip);
                 });
                 row(ui, "Ball size", |ui| {
                     ui.add(egui::Slider::new(&mut c.size, M::SIZE.0..=M::SIZE.1).custom_formatter(metres).text("across"));
@@ -2206,8 +2235,13 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
                 row(ui, "Balls", |ui| {
                     ui.add(egui::Slider::new(&mut c.rate, M::RATE.0..=M::RATE.1).logarithmic(true).custom_formatter(|v, _| format!("{v:.1}")).text("a second"));
                 });
-                row(ui, "Aimed", |ui| {
-                    ui.add(egui::Slider::new(&mut c.aimed, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of them shot at you"));
+                if !c.lane {
+                    row(ui, "Aimed", |ui| {
+                        ui.add(egui::Slider::new(&mut c.aimed, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of them shot at you"));
+                    });
+                }
+                row(ui, "Bounce", |ui| {
+                    ui.add(egui::Slider::new(&mut c.bounce, M::BOUNCE.0..=M::BOUNCE.1).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("of their speed kept, off what they meet"));
                 });
                 row(ui, "Balls go", |ui| {
                     ui.horizontal(|ui| {
@@ -2219,12 +2253,33 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
                 row(ui, "At most", |ui| {
                     ui.add(egui::Slider::new(&mut c.most, M::MOST.0..=M::MOST.1).text("balls at once (then the oldest goes)"));
                 });
+                if c.roofed() {
+                    row(ui, "Turrets", |ui| {
+                        ui.horizontal(|ui| {
+                            switch(ui, &mut c.turrets).on_hover_text("Under the ceiling, each turning to follow you: their balls are all shot at you");
+                            ui.add_enabled(c.turrets, egui::Slider::new(&mut c.turret_count, M::TURRETS.0..=M::TURRETS.1).text(if c.turrets { "under the ceiling" } else { "none" }));
+                        });
+                    });
+                    if c.turrets {
+                        row(ui, "Their balls", |ui| {
+                            ui.add(egui::Slider::new(&mut c.turret_size, M::TURRET_SIZE.0..=M::TURRET_SIZE.1).custom_formatter(metres).text("across"));
+                        });
+                        row(ui, "Their speed", |ui| {
+                            ui.add(egui::Slider::new(&mut c.turret_speed, M::SPEED.0..=M::SPEED.1).custom_formatter(|v, _| format!("{v:.0} m/s")).text("out of the turrets"));
+                        });
+                        row(ui, "Their rate", |ui| {
+                            ui.add(egui::Slider::new(&mut c.turret_rate, M::TURRET_RATE.0..=M::TURRET_RATE.1).logarithmic(true).custom_formatter(|v, _| format!("{v:.1}")).text("a second, between them"));
+                        });
+                    }
+                }
             });
             if c.timed {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("Played to a time limit, there's no leaderboard: untick the limit.").small());
+            } else if c.lane {
+                leaderboard(ui, records, Board::Alley, "in the alley, with no time limit");
             } else {
-                leaderboard(ui, records, Board::Marbles, "with no time limit");
+                leaderboard(ui, records, Board::Marbles, "in the hall, with no time limit");
             }
         }
         _ => {
@@ -2261,9 +2316,11 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
         egui::RichText::new(
             "Played with the button below, from this page: Generate on any other makes a world for the game mode last picked. A \
              minigame makes its own world, whatever the World page says (that's left as it is), puts no creatures, vehicles or \
-             pickups in it but its own, and lends you what it's played with: your own weapons and settings are back with the \
-             next world. The leaderboards are saved, and there the next time you play; a game in which you flew (through walls \
-             or not), spawned anything or used a tool of the spawn menu's (driving a creature too), doesn't go on them.",
+             pickups in it but its own, and is played by everyone with the same: on foot, with the settings the game comes with \
+             (but for how things look) and what it lends you. Your own weapons and settings are back with the next world. The \
+             leaderboards are saved, and there the next time you play; a game in which you flew (through walls or not), spawned \
+             anything or used a tool of the spawn menu's (driving a creature too), changed a setting that makes it easier or \
+             harder, or got health back, doesn't go on them.",
         )
         .small()
         .weak(),

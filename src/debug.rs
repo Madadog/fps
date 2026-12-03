@@ -55,7 +55,10 @@
 //!   the slope along the walls' feet), tubes (along each wall), ballwidth
 //!   (m), ballspeed (m/s), ballrate (a second), aimed (0 to 1: the share
 //!   shot at the player), vanish (0: the balls stay), persist (s),
-//!   mostballs (at once);
+//!   mostballs (at once), slope (0: no slope), bounce (0 to 1), alley (1:
+//!   the alley, arena its length; sided=0 for none along its sides),
+//!   turrets (how many; 0: none), turretsize (m), turretspeed (m/s),
+//!   turretrate (a second);
 //!   between two teams: units (how many each has, or B,R for blue
 //!   and red), initial (the share there from the start), over (s: the rest
 //!   arrive over so long), mix (kind:weight,... what they are, e.g.
@@ -1132,6 +1135,10 @@ fn apply_preset(
             ("ballrate", &mut mini.marbles.rate),
             ("aimed", &mut mini.marbles.aimed),
             ("persist", &mut mini.marbles.persist),
+            ("bounce", &mut mini.marbles.bounce),
+            ("turretrate", &mut mini.marbles.turret_rate),
+            ("turretspeed", &mut mini.marbles.turret_speed),
+            ("turretsize", &mut mini.marbles.turret_size),
         ] {
             if let Some(n) = shot.num(key) {
                 *value = n;
@@ -1154,6 +1161,18 @@ fn apply_preset(
         }
         if let Some(n) = shot.num("vanish") {
             mini.marbles.vanish = n != 0.0;
+        }
+        if let Some(n) = shot.num("slope") {
+            mini.marbles.ramped = n != 0.0;
+        }
+        if let Some(n) = shot.num("alley") {
+            mini.marbles.lane = n != 0.0;
+        }
+        if let Some(n) = shot.num("sided") {
+            mini.marbles.sided = n != 0.0;
+        }
+        if let Some(n) = shot.num("turrets") {
+            (mini.marbles.turrets, mini.marbles.turret_count) = (n > 0.0, (n as u32).max(1));
         }
         if let Some(n) = shot.num("intro") {
             mini.intro = n != 0.0;

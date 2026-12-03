@@ -147,11 +147,17 @@ pub struct FlatSettings {
     /// whoever asked for them's to put there ([`mouths`]).
     pub tubes: u32,
     pub bore: f32,
+    /// The tubes out of the far wall only (-z), side by side along its
+    /// foot (not: so many out of each wall, apart, over the slope).
+    pub lined: bool,
+    /// Sides left without a wall, where there are walls: -x, +x, the far
+    /// end (-z), the near end (+z). The floor ends there, at a drop.
+    pub open: [bool; 4],
 }
 
 impl Default for FlatSettings {
     fn default() -> Self {
-        Self { width: 120.0, length: 120.0, surface: Surface::default(), walls: false, ceiling: false, height: 6.0, lamps: true, spacing: 9.0, skirt: 0.0, tubes: 0, bore: 1.0 }
+        Self { width: 120.0, length: 120.0, surface: Surface::default(), walls: false, ceiling: false, height: 6.0, lamps: true, spacing: 9.0, skirt: 0.0, tubes: 0, bore: 1.0, lined: false, open: [false; 4] }
     }
 }
 
@@ -159,13 +165,19 @@ impl FlatSettings {
     /// Shut in all round and overhead: a hall, with no sky to be seen from
     /// inside it and no light but its lamps'.
     pub fn enclosed(&self) -> bool {
-        self.walls && self.ceiling
+        self.walls && self.ceiling && self.open == [false; 4]
+    }
+
+    /// Whether there's a wall along side `k` (-x, +x, -z, +z).
+    pub fn walled(&self, k: usize) -> bool {
+        self.walls && !self.open[k]
     }
 
     /// What it's called: by what's round it.
     pub fn name(&self) -> &'static str {
         match (self.walls, self.ceiling) {
-            (true, true) => "Flat (a hall)",
+            (true, true) if self.enclosed() => "Flat (a hall)",
+            (true, true) => "Flat (an open hall)",
             (true, false) => "Flat (walled)",
             (false, true) => "Flat (roofed)",
             (false, false) => "Flat",
@@ -173,8 +185,9 @@ impl FlatSettings {
     }
 }
 
-/// How far a tube stands out of its wall (m), how thick its own wall is,
-/// and how many sides it's rounded with.
+/// How far a tube stands out of its wall at the least (m: further, a wide
+/// one, [`FlatSettings::reach`]), how thick its own wall is, and how many
+/// sides it's rounded with.
 const TUBE: (f32, f32, usize) = (0.7, 0.09, 16);
 
 impl FlatSettings {
@@ -198,28 +211,43 @@ impl FlatSettings {
         }
         let (width, length, height, skirt) = self.sized();
         let outer = self.bore.max(0.1) * 0.5 + TUBE.1;
-        let y = (skirt + outer + 0.4).min(height - outer - 0.2).max(outer);
+        // (Side by side along the floor, what's in one lying on it; or
+        // over the slope.)
+        let y = if self.lined { self.bore.max(0.1) * 0.5 } else { (skirt + outer + 0.4).min(height - outer - 0.2).max(outer) };
         let (hx, hz) = (width * 0.5, length * 0.5);
         let mut out = Vec::new();
         // (Each wall: its middle, which way along it, how long, and which
         // way is in.)
-        for (middle, along, far, inward) in [(Vec3::new(-hx, y, 0.0), Vec3::Z, length, Vec3::X), (Vec3::new(hx, y, 0.0), Vec3::Z, length, Vec3::NEG_X), (Vec3::new(0.0, y, -hz), Vec3::X, width, Vec3::Z), (Vec3::new(0.0, y, hz), Vec3::X, width, Vec3::NEG_Z)] {
+        let walls = [(Vec3::new(-hx, y, 0.0), Vec3::Z, length, Vec3::X), (Vec3::new(hx, y, 0.0), Vec3::Z, length, Vec3::NEG_X), (Vec3::new(0.0, y, -hz), Vec3::X, width, Vec3::Z), (Vec3::new(0.0, y, hz), Vec3::X, width, Vec3::NEG_Z)];
+        for (side, (middle, along, far, inward)) in walls.into_iter().enumerate() {
+            if !self.walled(side) || (self.lined && side != 2) {
+                continue;
+            }
             for k in 0..self.tubes {
                 let t = (k as f32 + 0.5) / self.tubes as f32 - 0.5;
-                out.push((middle + along * (t * far) + inward * TUBE.0, inward));
+                out.push((middle + along * (t * far) + inward * self.reach(), inward));
             }
         }
         out
+    }
+
+    /// How thick a tube's own wall is (m).
+    pub const TUBE_WALL: f32 = TUBE.1;
+
+    /// How far the tubes stand out of their walls (m): far enough for
+    /// what fits one to be all inside it, and inside the wall.
+    pub fn reach(&self) -> f32 {
+        TUBE.0.max(self.bore * 0.95 + 0.1)
     }
 }
 
 /// A tube out of a wall, its mouth's middle at `mouth`, pointing `inward`
 /// (level), `bore` wide inside: steel outside, dark inside, black at its
 /// back. Only seen.
-fn tube(b: &mut Builder, mouth: Vec3, inward: Vec3, bore: f32) {
+fn tube(b: &mut Builder, mouth: Vec3, inward: Vec3, bore: f32, reach: f32) {
     let (inner, outer) = (bore * 0.5, bore * 0.5 + TUBE.1);
     let side = inward.cross(Vec3::Y);
-    let back = mouth - inward * TUBE.0;
+    let back = mouth - inward * reach;
     let (steel, dark, black) = (srgb(0.5, 0.53, 0.58), srgb(0.12, 0.12, 0.14), srgb(0.02, 0.02, 0.025));
     let out = |k: usize| {
         let turn = std::f32::consts::TAU * k as f32 / TUBE.2 as f32;
@@ -332,8 +360,8 @@ pub fn generate(s: &FlatSettings, _seed: u64) -> Result<World, String> {
 
     // What's round it: the walls' inner faces and tops, and its outside
     // from the slab's underside up to the top of whatever stands on it.
-    let out = if s.walls { THICK } else { 0.0 };
-    let (olo, ohi) = (lo - out, hi + out);
+    let out = |side: usize| if s.walled(side) { THICK } else { 0.0 };
+    let (olo, ohi) = (lo - Vec2::new(out(0), out(2)), hi + Vec2::new(out(1), out(3)));
     let roof = height + THICK;
     let top = match (s.walls, s.ceiling) {
         (true, true) => roof,
@@ -344,16 +372,38 @@ pub fn generate(s: &FlatSettings, _seed: u64) -> Result<World, String> {
     // (Each side: where it starts, which way it runs and how far, and
     // which way is out.)
     let sides = |lo: Vec2, hi: Vec2| [(p(lo.x, 0.0, lo.y), Vec3::Z, hi.y - lo.y, Vec3::NEG_X), (p(hi.x, 0.0, lo.y), Vec3::Z, hi.y - lo.y, Vec3::X), (p(lo.x, 0.0, lo.y), Vec3::X, hi.x - lo.x, Vec3::NEG_Z), (p(lo.x, 0.0, hi.y), Vec3::X, hi.x - lo.x, Vec3::Z)];
-    for (from, along, far, n) in sides(olo, ohi) {
-        sheet(&mut b, outside, from - Vec3::Y * SLAB, along * far, Vec3::Y * (SLAB + top), n, true);
+    for (side, (from, along, far, n)) in sides(olo, ohi).into_iter().enumerate() {
+        if !s.walls || s.walled(side) {
+            sheet(&mut b, outside, from - Vec3::Y * SLAB, along * far, Vec3::Y * (SLAB + top), n, true);
+            continue;
+        }
+        // An open side of a walled floor: the slab's edge; the ends of
+        // the walls that come up to it, either side; and the roof's edge
+        // over it.
+        sheet(&mut b, outside, from - Vec3::Y * SLAB, along * far, Vec3::Y * SLAB, n, true);
+        let ends = if along == Vec3::Z { [out(2), out(3)] } else { [out(0), out(1)] };
+        if ends[0] > 0.0 {
+            sheet(&mut b, outside, from, along * ends[0], Vec3::Y * top, n, true);
+        }
+        if ends[1] > 0.0 {
+            sheet(&mut b, outside, from + along * (far - ends[1]), along * ends[1], Vec3::Y * top, n, true);
+        }
+        if s.ceiling {
+            sheet(&mut b, outside, from + Vec3::Y * height, along * far, Vec3::Y * THICK, n, true);
+        }
     }
     sheet(&mut b, (outside.0, scale(wall.1, 0.6)), p(olo.x, -SLAB, olo.y), Vec3::X * (ohi.x - olo.x), Vec3::Z * (ohi.y - olo.y), Vec3::NEG_Y, true);
     if s.walls {
-        for (from, along, far, n) in sides(lo, hi) {
+        for (side, (from, along, far, n)) in sides(lo, hi).into_iter().enumerate() {
+            if !s.walled(side) {
+                continue;
+            }
             sheet(&mut b, wall, from, along * far, Vec3::Y * height, -n, true);
             if !s.ceiling {
-                // (The top: the long sides' over the corners too.)
-                let (from, far) = if along == Vec3::Z { (from - along * THICK, far + 2.0 * THICK) } else { (from, far) };
+                // (The top: the long sides' over the corners too, where
+                // another wall meets them; the others' out to their ends,
+                // where none does.)
+                let (from, far) = if along == Vec3::Z { (from - along * out(2), far + out(2) + out(3)) } else { (from - along * (THICK - out(0)), far + 2.0 * THICK - out(0) - out(1)) };
                 let (a, c) = (from + Vec3::Y * height, from + Vec3::Y * height + n * THICK);
                 sheet(&mut b, wall, a.min(c), along * far, n.abs() * THICK, Vec3::Y, true);
             }
@@ -365,7 +415,7 @@ pub fn generate(s: &FlatSettings, _seed: u64) -> Result<World, String> {
             }
         }
         for (mouth, inward) in s.mouths() {
-            tube(&mut b, mouth, inward, s.bore.max(0.1));
+            tube(&mut b, mouth, inward, s.bore.max(0.1), s.reach());
         }
     }
 
@@ -450,6 +500,7 @@ pub fn generate(s: &FlatSettings, _seed: u64) -> Result<World, String> {
     let goal = nav.nearest(p(0.0, 0.0, lo.y)).filter(|g| *g != start);
 
     let about = match (s.walls, s.ceiling) {
+        (true, true) if !s.enclosed() => format!(", walled on {} sides and roofed {height:.0} m up", s.open.iter().filter(|o| !**o).count()),
         (true, true) => format!(", walled and roofed {height:.0} m up"),
         (true, false) => format!(", walls {height:.0} m high round it"),
         (false, true) => format!(", a roof {height:.0} m up on {posts} posts"),
@@ -660,16 +711,47 @@ mod tests {
         assert_eq!(mouths.len(), 12);
         for (mouth, inward) in &mouths {
             let from_wall = if inward.x != 0.0 { 12.0 - mouth.x.abs() } else { 15.0 - mouth.z.abs() };
-            assert!((from_wall - TUBE.0).abs() < 1e-4 && inward.y == 0.0 && (inward.length() - 1.0).abs() < 1e-6 && inward.dot(-*mouth) > 0.0, "{mouth} {inward}");
+            assert!((from_wall - s.reach()).abs() < 1e-4 && s.reach() >= 1.8 && inward.y == 0.0 && (inward.length() - 1.0).abs() < 1e-6 && inward.dot(-*mouth) > 0.0, "{mouth} {inward}");
             assert!(mouth.y - 0.9 - TUBE.1 > 2.0 && mouth.y + 0.9 + TUBE.1 < 8.0);
         }
         assert!((mouths[0].0.z + 10.0).abs() < 1e-4 && mouths[1].0.z.abs() < 1e-4 && (mouths[2].0.z - 10.0).abs() < 1e-4);
         // They're only seen (nothing's in the way of what comes out of one), and the places to walk are clear of the slope.
         let (mouth, inward) = mouths[4];
-        assert!(world.ray(mouth - inward * (TUBE.0 - 0.05), mouth + inward * 5.0).is_none());
+        assert!(world.ray(mouth - inward * (s.reach() - 0.05), mouth + inward * 5.0).is_none());
         assert!(w.nav.nodes.iter().all(|n| n.y == 0.0 && n.x.abs() <= 12.0 - 2.0 - INSET + 1e-3 && n.z.abs() <= 15.0 - 2.0 - INSET + 1e-3));
         // Without walls there's neither.
         let open = FlatSettings { walls: false, ..s };
         assert!(open.mouths().is_empty() && made(&open).collision.len() == made(&FlatSettings { walls: false, ..plain }).collision.len());
+    }
+
+    #[test]
+    fn a_walled_floor_can_have_sides_left_open_and_its_tubes_in_a_row_along_the_far_wall() {
+        let hall = FlatSettings { width: 8.0, length: 30.0, walls: true, ceiling: true, height: 5.0, ..FlatSettings::default() };
+        // Open at the near end; or along both sides too, under the sky.
+        for sided in [true, false] {
+            let s = FlatSettings { open: [!sided, !sided, false, true], ceiling: sided, tubes: 4, bore: 2.0, lined: true, ..hall.clone() };
+            assert!(!s.enclosed() && hall.enclosed());
+            let w = made(&s);
+            let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+            let mut blocked = |from: Vec3, to: Vec3| world.ray(from, to).is_some();
+            // The far wall's there; the near end isn't; the sides as asked.
+            let chest = Vec3::new(0.0, 1.2, 0.0);
+            assert!(blocked(chest, chest - Vec3::Z * 20.0) && !blocked(chest, chest + Vec3::Z * 20.0));
+            assert_eq!(blocked(chest, chest + Vec3::X * 8.0), sided);
+            assert_eq!(blocked(chest, chest - Vec3::X * 8.0), sided);
+            // The floor goes to the open end and no further: past it there's nothing to stand on (nor a wall's thickness of floor).
+            assert!(blocked(Vec3::new(0.0, 1.0, 14.9), Vec3::new(0.0, -1.0, 14.9)) && !blocked(Vec3::new(0.0, 1.0, 15.1), Vec3::new(0.0, -3.0, 15.1)));
+            assert_eq!(blocked(Vec3::new(4.1, 1.0, 0.0), Vec3::new(4.1, -3.0, 0.0)), sided);
+            // (A ceiling over it only if asked.)
+            assert_eq!(blocked(chest, chest + Vec3::Y * 9.0), sided);
+            // The tubes: out of the far wall alone, side by side from edge to edge, on the floor, pointing down it.
+            let mouths = s.mouths();
+            assert_eq!(mouths.len(), 4);
+            for (k, (mouth, inward)) in mouths.iter().enumerate() {
+                assert!(*inward == Vec3::Z && (mouth.x - (-3.0 + 2.0 * k as f32)).abs() < 1e-4 && (mouth.y - 1.0).abs() < 1e-4 && (mouth.z - (-15.0 + s.reach())).abs() < 1e-4, "{mouth}");
+            }
+        }
+        // (A wide tube stands further out of its wall: what fits it is all inside.)
+        assert!(FlatSettings { bore: 3.3, ..hall.clone() }.reach() > 3.2 && FlatSettings { bore: 0.5, ..hall }.reach() == TUBE.0);
     }
 }

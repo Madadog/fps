@@ -1531,6 +1531,18 @@ impl Physics {
         Some((hit.time_of_impact, normal, moves))
     }
 
+    /// `body` made to bounce off whatever it meets by `bounce` (0: not
+    /// at all; 1: as fast as it came), whatever that's made of.
+    pub fn set_bounce(&mut self, body: RigidBodyHandle, bounce: f32) {
+        let Some(b) = self.world.bodies.get(body) else { return };
+        for c in b.colliders().to_vec() {
+            if let Some(c) = self.world.colliders.get_mut(c) {
+                c.set_restitution(bounce.clamp(0.0, 1.0));
+                c.set_restitution_combine_rule(rapier3d::prelude::CoefficientCombineRule::Max);
+            }
+        }
+    }
+
     /// How fast the point `p` of `body` is going.
     pub fn velocity_at(&self, body: RigidBodyHandle, p: Vec3) -> Vec3 {
         self.world.bodies.get(body).map_or(Vec3::ZERO, |b| b.velocity_at_point(p))

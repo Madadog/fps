@@ -331,7 +331,7 @@ impl OutOfBounds {
     }
 }
 
-#[derive(Resource, Clone, Debug)]
+#[derive(Resource, Clone, Debug, PartialEq)]
 pub struct PlayerSettings {
     pub sensitivity: f32,
     pub fov: f32,
@@ -607,6 +607,41 @@ pub struct PlayerSettings {
 }
 
 impl PlayerSettings {
+    /// What's a matter of taste, or of what the machine can draw, taken
+    /// from `other`: how things look and how the view's held, none of
+    /// which makes a game easier. (And how many pickups a world's made
+    /// with: that's the world's.)
+    pub fn looks_from(&mut self, other: &PlayerSettings) {
+        let o = other.clone();
+        (self.sensitivity, self.fov, self.camera_distance, self.shoulder, self.shoulder_offset) = (o.sensitivity, o.fov, o.camera_distance, o.shoulder, o.shoulder_offset);
+        (self.aim_distance, self.aim_zoom, self.scope_zoom, self.hold_look, self.hold_look_on_foot) = (o.aim_distance, o.aim_zoom, o.scope_zoom, o.hold_look, o.hold_look_on_foot);
+        (self.turn_ease, self.warp_ease, self.view_sway, self.seat_pick) = (o.turn_ease, o.warp_ease, o.view_sway, o.seat_pick);
+        (self.flashlight_power, self.flashlight_range, self.flashlight_beam, self.flashlight_shadows) = (o.flashlight_power, o.flashlight_range, o.flashlight_beam, o.flashlight_shadows);
+        (self.gibs, self.ragdolls, self.show_hitboxes, self.show_wireframe, self.show_nav, self.interior_lights) = (o.gibs, o.ragdolls, o.show_hitboxes, o.show_wireframe, o.show_nav, o.interior_lights);
+        (self.manual_gears, self.steer_by_camera, self.auto_indicators, self.pickups) = (o.manual_gears, o.steer_by_camera, o.auto_indicators, o.pickups);
+        (self.sky, self.pitch_dark, self.fog_override, self.fog_start, self.fog_end) = (o.sky, o.pitch_dark, o.fog_override, o.fog_start, o.fog_end);
+        (self.shadows, self.shadow_distance, self.shadow_cascades, self.shadow_quality, self.soft_shadows, self.lamp_shadows) = (o.shadows, o.shadow_distance, o.shadow_cascades, o.shadow_quality, o.soft_shadows, o.lamp_shadows);
+    }
+
+    /// As the game comes, but for how it looks ([`Self::looks_from`]): what
+    /// a minigame's played with, the same for everyone.
+    pub fn fair(&self) -> PlayerSettings {
+        let mut fair = PlayerSettings::default();
+        fair.looks_from(self);
+        fair
+    }
+
+    /// What of these makes a game what it is: all but how it looks, what's
+    /// in hand and the time of day (which change by themselves). Two that
+    /// differ in this aren't the same game.
+    pub fn rules(&self) -> PlayerSettings {
+        let usual = PlayerSettings::default();
+        let mut rules = self.clone();
+        rules.looks_from(&usual);
+        (rules.weapon, rules.time_of_day, rules.day_cycle, rules.day_length) = (usual.weapon, usual.time_of_day, usual.day_cycle, usual.day_length);
+        rules
+    }
+
     /// The fog as set here (for when it overrides the map's): how far off
     /// it starts and where it hides everything (m), the one always beyond
     /// the other.
@@ -904,6 +939,10 @@ pub struct GameState {
     /// Something's been spawned, or a tool of the spawn menu's used (a
     /// creature driven, however that was begun), since the world was made.
     pub used_spawn: bool,
+    /// A minigame: a setting that makes it what it is was changed while it
+    /// was played; the player's health went up.
+    pub used_settings: bool,
+    pub used_heal: bool,
     /// Why the last "Generate" was refused, shown in the menu.
     pub error: Option<String>,
 }
@@ -928,6 +967,8 @@ impl Default for GameState {
             used_fly: false,
             used_hints: false,
             used_spawn: false,
+            used_settings: false,
+            used_heal: false,
             error: None,
         }
     }
@@ -958,7 +999,7 @@ impl GameState {
     /// leaderboards don't allow: flying, through walls or not, and the
     /// spawn menu's things and tools. None: nothing, the game counts.
     pub fn helped(&self) -> Option<String> {
-        let by: Vec<&str> = [(self.used_noclip, "noclip"), (self.used_fly, "flying"), (self.used_spawn, "the spawn menu")].into_iter().filter(|(used, _)| *used).map(|(_, what)| what).collect();
+        let by: Vec<&str> = [(self.used_noclip, "noclip"), (self.used_fly, "flying"), (self.used_spawn, "the spawn menu"), (self.used_settings, "changed settings"), (self.used_heal, "healing")].into_iter().filter(|(used, _)| *used).map(|(_, what)| what).collect();
         match by[..] {
             [] => None,
             [one] => Some(format!("with {one}")),
@@ -1838,6 +1879,7 @@ pub(crate) fn regenerate(
     game.used_fly = player.mode == MoveMode::Fly;
     game.used_hints = game.show_path;
     game.used_spawn = false;
+    (game.used_settings, game.used_heal) = (false, false);
 
     // Atmosphere: open sky (lit as the time of day says: [`sky`]) or dark
     // dungeon, lit by a lamp the player carries.

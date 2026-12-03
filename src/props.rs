@@ -322,6 +322,13 @@ impl Props {
     /// Set the body `body` going at `vel` by hand (thrown or put down by the
     /// gravity gun or the hands). A prop's knocks are reckoned from that:
     /// it's hurt by what it hits, not by being thrown.
+    /// The prop `entity` made to bounce by `bounce` ([`Physics::set_bounce`]).
+    pub fn set_bounce(&mut self, entity: Entity, bounce: f32) {
+        if let Some((&body, _)) = self.owner.iter().find(|(_, e)| **e == entity) {
+            self.physics.set_bounce(body, bounce);
+        }
+    }
+
     pub fn set_going(&mut self, body: RigidBodyHandle, vel: Vec3) {
         if let Some(b) = self.physics.world.bodies.get_mut(body) {
             b.set_linvel(vel, true);

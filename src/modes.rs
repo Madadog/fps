@@ -175,7 +175,9 @@ impl Mode {
             Mode::Marbles => {
                 "A hall with a slope along the foot of every wall, and tubes out of the walls all round. Great steel balls are \
                  shot out of the tubes, some of them at you, and roll and bounce about the hall. One that runs into you hurts, \
-                 by its size and its speed: keep out of their way until the time's up; or with no time limit, as long as you can."
+                 by its size and its speed: keep out of their way until the time's up; or with no time limit, as long as you can. \
+                 Or in an alley, the tubes side by side at its far end and the balls rolled straight down it. Turrets under the \
+                 ceiling, if you like, that shoot theirs at you."
             }
         }
     }
