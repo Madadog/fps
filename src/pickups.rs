@@ -15,6 +15,7 @@
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::combat::{Ammo, Arsenal, Combat, Weapon, WeaponSet};
 use crate::enemies::{Creature, CreatureRng, Species};
 use crate::facing::{self, FacingLook, Way};
@@ -273,7 +274,7 @@ pub fn drop_point(world: &mut CollisionWorld, eye: Vec3, ahead: Vec3, ahead_by: 
 #[allow(clippy::too_many_arguments)]
 pub fn drop_weapon(
     mut commands: Commands,
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keys,
     game: Res<GameState>,
     mut settings: ResMut<PlayerSettings>,
     player: Res<Player>,
@@ -283,7 +284,7 @@ pub fn drop_weapon(
     mut rng: Local<Option<Rng>>,
 ) {
     let Some(assets) = assets else { return };
-    if !keys.just_pressed(KeyCode::KeyY) || !game.aiming() || player.free.is_some() {
+    if !keys.just_pressed(Action::Drop) || !game.aiming() || player.free.is_some() {
         return;
     }
     let weapon = settings.weapon;

@@ -14,6 +14,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::{CollisionWorld, Obb, closest_segment_box, closest_segments};
 use crate::procedural::warp;
 use crate::combat::{Arsenal, Combat, Weapon};
@@ -161,7 +162,7 @@ fn placed(pos: Vec3, vel: Vec3, tumble: f32) -> Transform {
 #[allow(clippy::too_many_arguments)]
 pub fn wield(
     mut commands: Commands,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -175,7 +176,7 @@ pub fn wield(
     if !matches!(weapon, Weapon::Rocket | Weapon::Grenade) {
         return;
     }
-    let held = mouse.pressed(MouseButton::Left) && game.aiming();
+    let held = keys.pressed(Action::Fire) && game.aiming();
     if !combat.trigger(game.aiming(), held) {
         return;
     }

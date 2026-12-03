@@ -15,6 +15,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::CollisionWorld;
 use crate::combat::{Weapon, WeaponSet};
 use crate::enemies::{Creature, CreatureSet, Hitbox, Pilot, Side, Species, Who, first_hit};
@@ -72,8 +73,7 @@ fn release(p: &mut Possession, player: &mut Player, settings: &mut PlayerSetting
 #[allow(clippy::too_many_arguments)]
 fn take(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     (mut settings, spawn, hands): (ResMut<PlayerSettings>, Res<SpawnSettings>, Res<Hands>),
     mut player: ResMut<Player>,
@@ -99,12 +99,12 @@ fn take(
         p.controls = Pilot::default();
         return;
     }
-    let right = game.aiming() && mouse.just_pressed(MouseButton::Right);
+    let right = game.aiming() && keys.just_pressed(Action::Alt);
     // (Driving one, right click is its special move.)
     let tool = spawn.chosen == Spawnable::Possess && right && p.creature.is_none() && !settings.weapon.uses_right_click();
-    if (keys.just_pressed(KeyCode::KeyP) || tool) && player.free.is_some() {
+    if (keys.just_pressed(Action::Possess) || tool) && player.free.is_some() {
         p.note = Some(("Bring the free camera back first (L)".to_string(), 2.0));
-    } else if (keys.just_pressed(KeyCode::KeyP) || tool) && !player.limp && !player.dead {
+    } else if (keys.just_pressed(Action::Possess) || tool) && !player.limp && !player.dead {
         if p.creature.is_some() {
             release(p, &mut player, &mut settings);
             sfx.play(Sound::GravityDrop);
@@ -147,14 +147,12 @@ fn take(
     if let Ok((_, c)) = creatures.get(e) {
         player.driven = c.brain.body.frame;
     }
-    let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
-    let axis = |plus: &[KeyCode], minus: &[KeyCode]| pressed(plus) as u8 as f32 - pressed(minus) as u8 as f32;
     let input = MoveInput {
-        dir: Vec2::new(axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]), axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown])),
-        sprint: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
-        up: keys.pressed(KeyCode::Space),
-        down: pressed(&[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]),
-        jump: keys.just_pressed(KeyCode::Space),
+        dir: Vec2::new(keys.axis(Action::Right, Action::Left), keys.axis(Action::Forward, Action::Back)),
+        sprint: keys.pressed(Action::Sprint),
+        up: keys.pressed(Action::Jump),
+        down: keys.pressed(Action::Walk) || keys.pressed(Action::Crouch),
+        jump: keys.just_pressed(Action::Jump),
         ..default()
     };
     // Where the crosshair points (past the creature itself): on a wall, or
@@ -170,7 +168,7 @@ fn take(
         c.brain.hitboxes(Who::Creature(other), &mut boxes);
     }
     let aim = from + dir * first_hit(&boxes, (Side::None, Who::Creature(e)), from, dir, wall).map_or(wall, |(_, t)| t);
-    let attack = game.aiming() && mouse.pressed(MouseButton::Left);
+    let attack = game.aiming() && keys.pressed(Action::Fire);
     let special = game.aiming() && right;
     p.controls = Pilot { input, yaw: player.yaw, pitch: player.pitch, attack, special, aim };
 }

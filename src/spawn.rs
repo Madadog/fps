@@ -65,6 +65,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::{CollisionWorld, Form, Hit, Obb, closest_segment_box, depenetrate_along};
 use crate::combat::Weapon;
 use crate::props::{self, Join, PhysicsSet, PropAssets, Props};
@@ -927,8 +928,7 @@ impl Plugin for SpawnPlugin {
 #[allow(clippy::too_many_arguments)]
 fn keys(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     player_settings: Res<PlayerSettings>,
     possession: Res<crate::possess::Possession>,
@@ -943,7 +943,7 @@ fn keys(
         return;
     }
     // (Driving, Z changes gear.)
-    if keys.just_pressed(KeyCode::KeyZ) && player.seat.is_none() {
+    if keys.just_pressed(Action::Undo) && player.seat.is_none() {
         settings.undo = true;
     }
     // Lying dead, watched as it lies: nothing's put in the world (whatever
@@ -954,19 +954,9 @@ fn keys(
     }
     // (The first nine of those the menu shows; the rest are picked with the
     // mouse.)
-    let digits = [
-        KeyCode::Digit1,
-        KeyCode::Digit2,
-        KeyCode::Digit3,
-        KeyCode::Digit4,
-        KeyCode::Digit5,
-        KeyCode::Digit6,
-        KeyCode::Digit7,
-        KeyCode::Digit8,
-        KeyCode::Digit9,
-    ];
+    let digits = (0..9).map(Action::Slot);
     if game.in_spawn_menu() {
-        for (key, kind) in digits.into_iter().zip(settings.shown()) {
+        for (key, kind) in digits.zip(settings.shown()) {
             if keys.just_pressed(key) {
                 settings.pick(kind);
                 settings.spawn_chosen();
@@ -974,7 +964,7 @@ fn keys(
         }
     }
     // (Driving a creature, right click is its special move.)
-    let held = mouse.pressed(MouseButton::Right) && right_click_free(&game, &player_settings, &possession);
+    let held = keys.pressed(Action::Alt) && right_click_free(&game, &player_settings, &possession);
     // The tools act once a click (possessing, the hook, blinking and the
     // brushes see to their own); and a click builds one structure, or puts
     // up one piece of the world, however long it's held.
@@ -984,16 +974,16 @@ fn keys(
     if settings.chosen.tool() || settings.chosen.single() {
         if !(settings.drag && settings.chosen.drags()) {
             settings.pressed = None;
-            if held && mouse.just_pressed(MouseButton::Right) {
+            if held && keys.just_pressed(Action::Alt) {
                 (settings.request, settings.used) = (Some(settings.chosen), true);
             }
-        } else if held && mouse.just_pressed(MouseButton::Right) {
+        } else if held && keys.just_pressed(Action::Alt) {
             // Dragged to size: it's put up as the button's let go, from
             // where it went down to where the crosshair is by then.
             settings.pressed = Some(player.sight());
         } else if !held
             && let Some(from) = settings.pressed.take()
-            && mouse.just_released(MouseButton::Right)
+            && keys.just_released(Action::Alt)
             && game.aiming()
         {
             (settings.dragged, settings.request, settings.used) = (Some(from), Some(settings.chosen), true);

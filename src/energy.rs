@@ -16,6 +16,7 @@ use std::f32::consts::TAU;
 use bevy::image::{ImageLoaderSettings, ImageSampler};
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::CollisionWorld;
 use crate::combat::{Combat, Weapon, WeaponSet};
 use crate::props::Props;
@@ -259,7 +260,7 @@ pub fn launch(commands: &mut Commands, assets: &EnergyAssets, from: Vec3, vel: V
 pub fn wield(
     mut commands: Commands,
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -274,7 +275,7 @@ pub fn wield(
     e.since_throw += dt;
     e.cooldown -= dt;
     e.reserve.out = balls.iter().filter(|b| b.owned_by(Who::Player)).count() as u32;
-    let held = [MouseButton::Left, MouseButton::Right].map(|b| mouse.pressed(b));
+    let held = [Action::Fire, Action::Alt].map(|a| keys.pressed(a));
     if !game.aiming() || settings.weapon != Weapon::Energy {
         e.armed = [false; 2];
         return;

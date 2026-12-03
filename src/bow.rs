@@ -9,6 +9,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::CollisionWorld;
 use crate::combat::{self, Combat, Weapon};
 use crate::effects::{EffectGizmos, Effects, Struck};
@@ -134,7 +135,7 @@ pub fn reset(mut bow: ResMut<Bow>) {
 pub fn wield(
     mut commands: Commands,
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -145,7 +146,7 @@ pub fn wield(
     let dt = time.delta_secs();
     let b = &mut *bow;
     b.since_loose += dt;
-    let held = mouse.pressed(MouseButton::Left) && game.aiming();
+    let held = keys.pressed(Action::Fire) && game.aiming();
     if !game.aiming() || settings.weapon != Weapon::Bow {
         (b.armed, b.draw) = (false, 0.0);
         return;

@@ -37,6 +37,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::{CollisionWorld, depenetrate_along};
 use crate::effects::{Burst, EffectGizmos, Effects};
 use crate::enemies::{Creature, CreatureSet, Hitbox, Side, Who, first_hit};
@@ -508,7 +509,7 @@ fn follow(tools: &mut Tools, player: &mut Player, world: &CollisionWorld, cubes:
 #[allow(clippy::too_many_arguments)]
 fn grapple(
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     (game, spawn, settings, possession): (Res<GameState>, Res<SpawnSettings>, Res<PlayerSettings>, Res<Possession>),
     mut tools: ResMut<Tools>,
     mut player: ResMut<Player>,
@@ -520,7 +521,7 @@ fn grapple(
 ) {
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
     let on = using(Spawnable::Grapple, (&*spawn, &*game, &*settings, &*possession));
-    let held = mouse.pressed(MouseButton::Right);
+    let held = keys.pressed(Action::Alt);
     // Died: the hook's stowed and the rope dropped, and it waits for the
     // button to be let go before it's thrown again.
     if tools.deaths != combat.deaths {
@@ -789,7 +790,7 @@ fn landing(world: &mut CollisionWorld, current: Option<&CurrentWorld>, sight: (V
 #[allow(clippy::too_many_arguments)]
 fn blink(
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     (game, spawn, settings, possession): (Res<GameState>, Res<SpawnSettings>, Res<PlayerSettings>, Res<Possession>),
     current: Option<Res<CurrentWorld>>,
     mut tools: ResMut<Tools>,
@@ -803,7 +804,7 @@ fn blink(
         *since += time.delta_secs();
     }
     let on = using(Spawnable::Blink, (&*spawn, &*game, &*settings, &*possession));
-    let held = mouse.pressed(MouseButton::Right);
+    let held = keys.pressed(Action::Alt);
     // (Not from a seat, nor lying limp or dead.)
     if !on || player.seat.is_some() || player.puppet || player.limp || player.dead {
         tools.blink = None;

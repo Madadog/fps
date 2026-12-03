@@ -32,9 +32,9 @@
 //! flying: this gun, a blast, a car.
 
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use rapier3d::prelude::RigidBodyHandle;
 
 use crate::collision::{CollisionWorld, Hit, closest_segment_box};
@@ -581,10 +581,7 @@ fn shove_warp(physics: &mut Physics, end: &Warp, at: Vec3, push: Vec3, power: &P
 /// The mouse, the wheel and the keys.
 #[derive(SystemParam)]
 pub struct Hands<'w> {
-    keys: Res<'w, ButtonInput<KeyCode>>,
-    mouse: Res<'w, ButtonInput<MouseButton>>,
-    motion: Res<'w, AccumulatedMouseMotion>,
-    scroll: Res<'w, AccumulatedMouseScroll>,
+    keys: Keys<'w>,
 }
 
 /// The gravity gun in hand, each frame before the cubes take their step.
@@ -676,9 +673,9 @@ pub fn wield(
     }
     let aiming = game.aiming();
     let down = [
-        hands.mouse.pressed(MouseButton::Left),
-        hands.mouse.pressed(MouseButton::Right),
-        hands.mouse.pressed(MouseButton::Middle) || hands.keys.pressed(KeyCode::KeyX),
+        hands.keys.pressed(Action::Fire),
+        hands.keys.pressed(Action::Alt),
+        hands.keys.pressed(Action::Aim) || hands.keys.pressed(Action::Freeze),
     ];
     let mut clicked = [false; 3];
     for k in 0..3 {
@@ -717,21 +714,19 @@ pub fn wield(
         let facing = facing(hold);
         // Nearer and further with the wheel; turned with T and the mouse;
         // squared up with G.
-        let steps = match hands.scroll.unit {
-            MouseScrollUnit::Line => hands.scroll.delta.y,
-            MouseScrollUnit::Pixel => hands.scroll.delta.y / 40.0,
-        };
+        let steps = hands.keys.steps(Action::Further, Action::Nearer);
         // (Further off, the wheel goes further at a time.)
         let step = 0.5 * (g.want / 10.0).max(1.0);
         g.want = (g.want + steps * step).clamp(size * 0.87 + HOLD.0, (size + power.reach * 0.6).max(size * 0.87 + HOLD.0));
         g.distance = power.draw(g.distance, g.want, mass, dt);
-        g.turning = aiming && hands.keys.pressed(KeyCode::KeyT);
+        g.turning = aiming && hands.keys.pressed(Action::Turn);
         if g.turning {
             let s = settings.sensitivity * 0.004;
-            let by = Quat::from_rotation_y(hands.motion.delta.x * s) * Quat::from_rotation_x(hands.motion.delta.y * s);
+            let turn = hands.keys.look();
+            let by = Quat::from_rotation_y(turn.x * s) * Quat::from_rotation_x(turn.y * s);
             g.turn = (by * g.turn).normalize();
         }
-        if hands.keys.just_pressed(KeyCode::KeyG) {
+        if hands.keys.just_pressed(Action::Square) {
             g.turn = Quat::IDENTITY;
         }
         // Where it's held: along the sight, on through the warps it goes

@@ -16,6 +16,7 @@ use crate::enemies::{self, EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
 use crate::gravity::Grip;
 use crate::hands::Hands;
+use crate::input::{Action, Controls, Device, Devices};
 use crate::minigames::{self, Board, Chopsticks, Play, Records};
 use crate::modes::{self, Match, Mode, ModeSettings};
 use crate::possess::Possession;
@@ -49,7 +50,7 @@ pub fn ui(
     underwater: Res<Underwater>,
     (driving, hands, possession, rules, mut mode_settings, play, records): (Res<Driving>, Res<Hands>, Res<Possession>, Res<Match>, ResMut<ModeSettings>, Res<Play>, Res<Records>),
     (mut exit, mut preview, mut views): (MessageWriter<AppExit>, ResMut<MapPreview>, ResMut<crate::warp_view::ViewSettings>),
-    (mut physics, mut readout, thumbs, mut pictures): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>, Res<Thumbs>, Local<Pictures>),
+    (mut physics, mut readout, thumbs, mut pictures, mut controls, devices): (ResMut<PhysicsSettings>, ResMut<PhysicsReadout>, Res<Thumbs>, Local<Pictures>, ResMut<Controls>, Res<Devices>),
 ) -> Result {
     pictures.update(&thumbs, &mut contexts);
     let ctx = contexts.ctx_mut()?;
@@ -60,7 +61,10 @@ pub fn ui(
     let creatures = Spawnable::ALL.iter().filter(|k| k.species().is_some()).map(|k| spawn.counts[k.index()]).sum::<usize>();
     let fighting = enemy_settings.fighters() > 0 || creatures > 0 || rules.mode.teams() || rules.mode.minigame();
     let armed = fighting.then_some(&*combat);
-    hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps, &rules);
+    // (What each action's on, as what was last used has it: the help
+    // names a controller's buttons to whoever has one in hand.)
+    let named = Named(&controls, devices.last);
+    hud(ctx, &game, current.as_deref(), &player, &tracker, armed, player_settings.health, fps, &rules, &named);
     if current.is_some() {
         mode_hud(ctx, &rules);
         minigame_hud(ctx, &play, &game, &combat);
@@ -69,16 +73,16 @@ pub fn ui(
     // guns of its own, the player's weapons are put away.)
     if current.is_some() && possession.creature.is_none() && player.free.is_none() && !player.seat.is_some_and(|s| s.armed) {
         let balls = (energy.reserve.balls, energy.reserve.out);
-        weapon_bar(ctx, &player_settings, &combat, &arsenal, balls, &chain);
+        weapon_bar(ctx, &player_settings, &combat, &arsenal, balls, &chain, &named);
     }
     if game.playing() && player_settings.weapon == Weapon::Gravity && driving.kind.is_none() {
-        gravity_hud(ctx, grip.holding());
+        gravity_hud(ctx, grip.holding(), &named);
     }
     if game.playing() && driving.kind.is_none() && possession.creature.is_none() {
-        hands_hud(ctx, &hands);
+        hands_hud(ctx, &hands, &named);
     }
     if game.playing() {
-        possess_hud(ctx, &possession);
+        possess_hud(ctx, &possession, &named);
         modes_hud(ctx, &game, &player);
     }
     if game.playing() && physics.readout {
@@ -90,14 +94,14 @@ pub fn ui(
         painter.rect_filled(ctx.content_rect(), 0.0, egui::Color32::from_rgba_unmultiplied(20, 90, 130, 90));
     }
     if game.playing() {
-        vehicle_hud(ctx, &driving, player_settings.manual_gears, player_settings.steer_by_camera, player_settings.seat_pick == vehicles::SeatPick::Aimed);
+        vehicle_hud(ctx, &driving, player_settings.manual_gears, player_settings.steer_by_camera, player_settings.seat_pick == vehicles::SeatPick::Aimed, &named);
     }
     pain(ctx, &combat);
     if game.menu_open {
         let third_person = &mut player.third_person;
         let (physics, readout) = (&mut *physics, &mut *readout);
         let s = Settings { maze: &mut settings, player: &mut player_settings, enemies: &mut enemy_settings, mode: &mut mode_settings, records: &records, third_person, physics, readout, views: &mut views };
-        if menu(ctx, s, &mut game, current.as_deref(), &mut preview) {
+        if menu(ctx, s, &mut game, current.as_deref(), &mut preview, (&mut controls, &devices)) {
             exit.write(AppExit::Success);
         }
     }
@@ -186,46 +190,50 @@ fn panel_frame() -> egui::Frame {
 /// Near a vehicle, how to get in (and into which seat, if not the
 /// driver's); in one, how fast it's going (and how high, flying) and how
 /// it's driven, or riding along, how to get out.
-fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, aimed: bool) {
-    let steer = if by_camera { "mouse steer" } else { "A/D steer" };
+fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, aimed: bool, named: &Named) {
+    let k = |action: Action| named.key(action);
+    let (ahead, back, sides) = (k(Action::Forward), k(Action::Back), format!("{}/{}", k(Action::Left), k(Action::Right)));
+    let (up, down, fast, out) = (k(Action::Jump), format!("{} or {}", k(Action::Walk), k(Action::Crouch)), k(Action::Sprint), k(Action::Use));
+    let lights = format!("{} lights", k(Action::Lights));
+    let steer = if by_camera { "look to steer".to_string() } else { format!("{sides} steer") };
     // (Which seat, if it isn't the driver's.)
     let seat = |driver: bool| match d.place.filter(|_| !driver) {
         Some(place) => format!("  · {place}"),
         None => String::new(),
     };
     let (title, help) = match (d.kind, d.near) {
-        (Some(kind), _) if d.overturned => (format!("{}  upside down", kind.name()), "E turn it back over".to_string()),
+        (Some(kind), _) if d.overturned => (format!("{}  upside down", kind.name()), format!("{out} turn it back over")),
         // Riding along: how fast, and whether anyone's driving.
         (Some(kind), _) if d.seat > 0 => {
             let driven = if d.running { "" } else { "  · no one's driving" };
-            (format!("{}  {:>3.0} km/h{}{driven}", kind.name(), d.speed.abs() * 3.6, seat(false)), format!("E {}", kind.get().1))
+            (format!("{}  {:>3.0} km/h{}{driven}", kind.name(), d.speed.abs() * 3.6, seat(false)), format!("{out} {}", kind.get().1))
         }
         (Some(kind), _) => {
             let speed = format!("{}  {:>3.0} km/h", kind.name(), d.speed.abs() * 3.6);
             match kind {
                 vehicles::Kind::Arthropod => {
-                    let help = "W/S walk · A/D sideways · mouse turn and aim · left click fire · Space up · C or Ctrl down · Shift faster · O lights · E get out";
+                    let help = format!("{ahead}/{back} walk · {sides} sideways · look to turn and aim · {} fire · {up} up · {down} down · {fast} faster · {lights} · {out} get out", k(Action::Fire));
                     let kneeling = if d.kneeling { "  · letting itself down" } else { "" };
-                    (format!("{speed}  {:>4.1} m up{kneeling}", d.height), help.to_string())
+                    (format!("{speed}  {:>4.1} m up{kneeling}", d.height), help)
                 }
-                vehicles::Kind::Skateboard => (speed, format!("W push · S brake · {steer} · Space kickflip · Shift push harder · E get off")),
+                vehicles::Kind::Skateboard => (speed, format!("{ahead} push · {back} brake · {steer} · {up} kickflip · {fast} push harder · {out} get off")),
                 vehicles::Kind::Helicopter => {
                     let rotor = if d.rotor < 0.6 { "  · rotor spinning up" } else { "" };
-                    let turn = if by_camera { "mouse turn" } else { "A/D turn" };
-                    (format!("{speed}  {:>4.0} m up{rotor}", d.height), format!("W/S ahead / back · {turn} · Space up · C or Ctrl down · Shift faster · O lights · E get out"))
+                    let turn = if by_camera { "look to turn".to_string() } else { format!("{sides} turn") };
+                    (format!("{speed}  {:>4.0} m up{rotor}", d.height), format!("{ahead}/{back} ahead / back · {turn} · {up} up · {down} down · {fast} faster · {lights} · {out} get out"))
                 }
                 _ => {
                     // The gear, and the revs as a bar up to the red line.
                     let gear = if d.gear < 0 { "R".to_string() } else { d.gear.to_string() };
                     let bar: String = (0..10).map(|k| if (k as f32 + 0.5) / 10.0 < d.rev { '■' } else { '·' }).collect();
-                    let gears = if manual { " · Z/X gear down / up" } else { "" };
+                    let gears = if manual { format!(" · {}/{} gear down / up", k(Action::GearDown), k(Action::GearUp)) } else { String::new() };
                     let brake = if kind == vehicles::Kind::Motorcycle { "back brake" } else { "handbrake" };
-                    let help = format!("W/S throttle / brake, reverse · {steer}{gears} · Space {brake} · Shift faster · J horn · O lights · E {}", kind.get().1);
+                    let help = format!("{ahead}/{back} throttle / brake, reverse · {steer}{gears} · {up} {brake} · {fast} faster · {} horn · {lights} · {out} {}", k(Action::Horn), kind.get().1);
                     (format!("{speed}   {gear}  {bar}"), help)
                 }
             }
         }
-        (None, Some(kind)) if d.overturned => (format!("E  turn the {} back over", kind.name().to_lowercase()), String::new()),
+        (None, Some(kind)) if d.overturned => (format!("{out}  turn the {} back over", kind.name().to_lowercase()), String::new()),
         (None, Some(kind)) if d.door && d.place.is_none() => (format!("No seat free in the {}", kind.name().to_lowercase()), String::new()),
         (None, Some(kind)) if d.door => {
             let driver = kind.seats().first().is_some_and(|s| Some(s.name) == d.place);
@@ -236,17 +244,17 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, 
             } else {
                 ""
             };
-            (format!("E  {} the {}{}", kind.get().0, kind.name().to_lowercase(), seat(driver && !d.taking)), others.to_string())
+            (format!("{out}  {} the {}{}", kind.get().0, kind.name().to_lowercase(), seat(driver && !d.taking)), others.to_string())
         }
         // (Not over its nose or its tail: there, its bonnet or its boot.)
         (None, Some(kind)) => match d.lid {
-            Some((lid, open)) => (format!("E  {} the {lid}", if open { "shut" } else { "open" }), format!("Get in the {} by its side", kind.name().to_lowercase())),
+            Some((lid, open)) => (format!("{out}  {} the {lid}", if open { "shut" } else { "open" }), format!("Get in the {} by its side", kind.name().to_lowercase())),
             None => (format!("Get in the {} by its side", kind.name().to_lowercase()), String::new()),
         },
         (None, None) => return,
     };
     // (In one with somewhere else to sit.)
-    let help = if d.kind.is_some() && d.change && !d.overturned { format!("{help} · U change seats") } else { help };
+    let help = if d.kind.is_some() && d.change && !d.overturned { format!("{help} · {} change seats", k(Action::Seat)) } else { help };
     // How much more it can take, as a bar going from green to red; on
     // fire, a warning.
     let worn = (d.health < 0.995 || d.burning).then(|| {
@@ -282,10 +290,18 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, 
 
 /// The gravity gun in hand: what its buttons do, with something held and
 /// without.
-fn gravity_hud(ctx: &egui::Context, holding: bool) {
+fn gravity_hud(ctx: &egui::Context, holding: bool, named: &Named) {
+    let k = |action: Action| named.key(action);
+    let (fire, alt, freeze) = (k(Action::Fire), k(Action::Alt), k(Action::Freeze));
     let help = match holding {
-        true => "Left click throw · right click put down · wheel nearer / further · T + mouse turn · G square up · X freeze in place",
-        false => "Right click pick up a crate, a creature or a vehicle · left click shove what's ahead · X freeze or free what's under the crosshair",
+        true => format!(
+            "{fire} throw · {alt} put down · {}/{} nearer / further · {} + look about to turn · {} square up · {freeze} freeze in place",
+            k(Action::Nearer),
+            k(Action::Further),
+            k(Action::Turn),
+            k(Action::Square)
+        ),
+        false => format!("{alt} pick up a crate, a creature or a vehicle · {fire} shove what's ahead · {freeze} freeze or free what's under the crosshair"),
     };
     egui::Area::new(egui::Id::new("gravity"))
         .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -54.0])
@@ -319,13 +335,20 @@ fn map_preview(ui: &mut egui::Ui, preview: &mut MapPreview) {
 }
 
 /// Driving a creature: which, and how; or why taking one over didn't work.
-fn possess_hud(ctx: &egui::Context, p: &Possession) {
+fn possess_hud(ctx: &egui::Context, p: &Possession, named: &Named) {
+    let k = |action: Action| named.key(action);
     let (title, help) = match (p.species, &p.note) {
         (Some(species), _) => (
             format!("Driving a {}", species.name().to_lowercase()),
             format!(
-                "WASD go (it turns that way) · mouse look round · Shift faster · Space jump (up, flying) · C down · left click attack where you look{} · P come back",
-                species.special().map_or(String::new(), |s| format!(" · right click {s}"))
+                "{} go (it turns that way) · look round · {} faster · {} jump (up, flying) · {} down · {} attack where you look{} · {} come back",
+                named.moving(),
+                k(Action::Sprint),
+                k(Action::Jump),
+                k(Action::Walk),
+                k(Action::Fire),
+                species.special().map_or(String::new(), |s| format!(" · {} {s}", k(Action::Alt))),
+                k(Action::Possess)
             ),
         ),
         (None, Some((note, _))) => (note.clone(), String::new()),
@@ -378,10 +401,11 @@ fn modes_hud(ctx: &egui::Context, game: &GameState, player: &Player) {
 
 /// Carrying something: how to put it down or throw it; within reach of
 /// something to pick up, that it can be (or that it's too heavy).
-fn hands_hud(ctx: &egui::Context, hands: &Hands) {
+fn hands_hud(ctx: &egui::Context, hands: &Hands, named: &Named) {
+    let take = named.key(Action::Use);
     let text = match (hands.full(), hands.offer) {
-        (true, _) => "E put it down · left click throw it".to_string(),
-        (false, Some((name, mass, false))) => format!("E pick up the {name} ({mass:.0} kg)"),
+        (true, _) => format!("{take} put it down · {} throw it", named.key(Action::Fire)),
+        (false, Some((name, mass, false))) => format!("{take} pick up the {name} ({mass:.0} kg)"),
         (false, Some((name, mass, true))) if mass.is_finite() => format!("The {name} is too heavy to lift ({mass:.0} kg)"),
         (false, Some((name, _, true))) => format!("The {name} is fixed in place"),
         (false, None) => return,
@@ -410,14 +434,17 @@ fn weapon_bar(
     arsenal: &Arsenal,
     (balls, out): (u32, u32),
     chain: &crate::chain::Chain,
+    named: &Named,
 ) {
     let weapon = settings.weapon;
     // (Bright while the ball's out on its chain.)
     let fade = 1.0 - 0.6 * ((combat.since_switch.min(combat.since_shot) - 1.5) / 0.6).clamp(0.0, 1.0);
     let fade = if chain.out() && weapon == Weapon::Chain { 1.0 } else { fade };
     let gold = egui::Color32::from_rgb(255, 215, 119);
+    // (On a touchscreen the bottom right is the buttons': it's on the left.)
+    let corner = if named.1 == Device::Touch { (egui::Align2::LEFT_BOTTOM, [10.0, -10.0]) } else { (egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0]) };
     egui::Area::new(egui::Id::new("weapons"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0])
+        .anchor(corner.0, corner.1)
         .interactable(false)
         .order(egui::Order::Background)
         .show(ctx, |ui| {
@@ -427,7 +454,8 @@ fn weapon_bar(
                 ui.horizontal_wrapped(|ui| {
                     // Empty hands, then those carried, as the keys go.
                     for (k, w) in settings.slots().enumerate() {
-                        let key = Weapon::KEY_NAMES[k.min(Weapon::KEY_NAMES.len() - 1)];
+                        let key = named.key(Action::Slot(k.min(crate::input::SLOTS - 1) as u8));
+                        let key = if named.1 == Device::Touch { String::new() } else { key };
                         let left = arsenal.left(w).filter(|_| !settings.unlimited_ammo);
                         // With clips: what's loaded / what's carried (∞ if
                         // it never runs out), and whether it's reloading.
@@ -461,7 +489,7 @@ fn weapon_bar(
     // What was just picked up, or has run out, over it.
     let Some((note, left)) = &arsenal.note else { return };
     egui::Area::new(egui::Id::new("ammo_note"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -48.0])
+        .anchor(corner.0, [corner.1[0], -48.0])
         .interactable(false)
         .order(egui::Order::Background)
         .show(ctx, |ui| {
@@ -481,6 +509,7 @@ fn hud(
     max_health: f32,
     fps: f64,
     rules: &Match,
+    named: &Named,
 ) {
     let Some(current) = current else { return };
     egui::Area::new(egui::Id::new("hud"))
@@ -541,12 +570,13 @@ fn hud(
                 let climbs = current.maze().is_none_or(|m| m.geo.dim == Dim::Three);
                 if climbs && player.mode == MoveMode::Walk && player.stuck_time > 1.5 {
                     ui.label(
-                        egui::RichText::new("Stuck? F to fly, N for noclip").color(egui::Color32::from_rgb(140, 200, 255)),
+                        egui::RichText::new(format!("Stuck? {} to fly, {} for noclip", named.key(Action::Fly), named.key(Action::Noclip))).color(egui::Color32::from_rgb(140, 200, 255)),
                     );
                 }
-                if game.show_help {
+                // (On a touchscreen the buttons say what they are.)
+                if game.show_help && named.1 != Device::Touch {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(help_text()).color(egui::Color32::from_gray(200)).small());
+                    ui.label(egui::RichText::new(crate::input::editor::help(named.0, named.1)).color(egui::Color32::from_gray(200)).small());
                 }
             });
         });
@@ -1245,82 +1275,22 @@ fn crosshair(ctx: &egui::Context) {
     painter.circle_filled(c, 1.8, egui::Color32::from_white_alpha(220));
 }
 
-/// The keys, in groups: each group a line of the help on the screen, and a
-/// part of the menu's Controls page.
-const CONTROLS: &[(&str, &[(&str, &str)])] = &[
-    ("Moving", &[("WASD", "move"), ("mouse", "look"), ("Shift", "sprint")]),
-    ("", &[("Space", "jump / up"), ("Ctrl", "crouch"), ("C", "walk slowly"), ("Ctrl or C", "down (flying, swimming)")]),
-    ("", &[("Ctrl", "rides the surfboard (when it's on)"), ("jump twice", "dash (when it's on)"), ("G", "opens / folds the hang glider (when it's on)")]),
-    (
-        "Ways of going about",
-        &[
-            ("F", "fly"),
-            ("N", "noclip"),
-            ("V", "third person"),
-            ("L", "free camera"),
-            ("K", "pause the simulation"),
-            ("H", "path to goal"),
-            ("B", "breadcrumbs"),
-            ("I", "flashlight"),
-        ],
-    ),
-    (
-        "Weapons",
-        &[
-            ("1", "empty hands"),
-            ("2-9, 0, -, =, Backspace, \\, scroll", "weapons carried"),
-            ("R", "reload"),
-            ("Y", "drop the one in hand"),
-            ("left click", "shoot / throw / swing / draw"),
-            ("middle click", "aim (hold)"),
-        ],
-    ),
-    ("", &[("right click", "ride the javelin, call back energy balls, pick up with the gravity gun, wind in the ball's chain; otherwise spawn again (hold it), or use the tool")]),
-    (
-        "Things",
-        &[("Q", "spawn menu"), ("Z", "undo spawn / joint / change to the world"), ("E", "pick up / put down, get in / out of a vehicle, open its bonnet or boot"), ("U", "change seats in a vehicle"), ("P", "drive a creature")],
-    ),
-    ("", &[("M", "3D models"), ("F5", "new world"), ("Esc", "menu"), ("F1", "hide help")]),
-];
+/// What each action's on, to say in a line of help: as what was last used
+/// (the keyboard, a controller, a touchscreen) has it.
+struct Named<'a>(&'a Controls, Device);
 
-/// The help on the screen: a line for each group of [`CONTROLS`].
-fn help_text() -> String {
-    CONTROLS
-        .iter()
-        .map(|(_, keys)| keys.iter().map(|(k, what)| format!("{k} {what}")).collect::<Vec<_>>().join(" · "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The keys, two columns: the key, what it does.
-fn controls_page(ui: &mut egui::Ui) {
-    let gold = egui::Color32::from_rgb(255, 215, 119);
-    for (title, keys) in CONTROLS {
-        if !title.is_empty() {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(*title).strong());
-        }
-        for (key, what) in keys.iter() {
-            ui.horizontal_top(|ui| {
-                // (A long list of keys wraps in its column.)
-                ui.allocate_ui_with_layout(egui::vec2(KEY_COLUMN, 18.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_width(KEY_COLUMN);
-                    ui.add(egui::Label::new(egui::RichText::new(*key).monospace().color(gold)).wrap());
-                });
-                ui.add(egui::Label::new(*what).wrap());
-            });
-        }
+impl Named<'_> {
+    fn key(&self, action: Action) -> String {
+        self.0.key(action, self.1)
     }
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("Driving a vehicle, a creature, or flying the free camera, their own keys show at the bottom of the screen.")
-            .small()
-            .weak(),
-    );
+
+    fn moving(&self) -> String {
+        self.0.moving(self.1)
+    }
 }
 
 /// The menu. True if "Quit" was clicked.
-fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: Option<&CurrentWorld>, preview: &mut MapPreview) -> bool {
+fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: Option<&CurrentWorld>, preview: &mut MapPreview, (controls, devices): (&mut Controls, &Devices)) -> bool {
     let Settings { maze: s, player: p, enemies: e, mode, records, third_person, physics, readout, views } = settings;
     // As big as fits: pages down the side, the page beside them (scrolling
     // if it's long), the buttons always at the foot.
@@ -1333,6 +1303,8 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
     let page_width = width - SIDEBAR - 24.0;
     // (Its frame round that, the title bar as wide.)
     let frame = egui::Frame::window(&ctx.global_style()).total_margin().sum();
+    let named = Named(controls, devices.last);
+    let foot = format!("{} toggles this menu. {} (fly) helps with floors and cliffs you can't climb.", named.key(Action::Menu), named.key(Action::Fly));
     egui::Window::new("Polyhedral maze")
         .id(egui::Id::new(MENU))
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1377,25 +1349,24 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                             MenuTab::Camera => camera_page(ui, p, third_person),
                             MenuTab::Sky => sky_page(ui, p, current),
                             MenuTab::Effects => effects_page(ui, p, &mut game.models, views),
-                            MenuTab::Controls => controls_page(ui),
+                            MenuTab::Controls => crate::input::editor::page(ui, controls, devices),
                         }
                     });
                 });
             });
             ui.separator();
-            menu_buttons(ui, game, current, (p, e, physics), mode)
+            menu_buttons(ui, game, current, (p, e, physics), mode, &foot)
         })
         .and_then(|r| r.inner)
         .unwrap_or(false)
 }
 
-/// The menu's window (its id); how wide it is at most, its list of pages,
-/// and the keys' column on the Controls page.
+/// The menu's window (its id); how wide it is at most, and its list of
+/// pages.
 pub const MENU: &str = "menu";
 const MENU_WIDTH: f32 = 760.0;
 const MENU_HEIGHT: f32 = 900.0;
 const SIDEBAR: f32 = 124.0;
-const KEY_COLUMN: f32 = 190.0;
 
 /// The world to make next, and what the current one is.
 fn generation_tab(ui: &mut egui::Ui, s: &mut MazeSettings, current: Option<&CurrentWorld>) {
@@ -1479,6 +1450,7 @@ fn menu_buttons(
     current: Option<&CurrentWorld>,
     (p, e, physics): (&mut PlayerSettings, &mut EnemySettings, &mut PhysicsSettings),
     mode: &mut ModeSettings,
+    foot: &str,
 ) -> bool {
     let mut quit = false;
     ui.horizontal(|ui| {
@@ -1515,11 +1487,7 @@ fn menu_buttons(
     if let Some(error) = &game.error {
         ui.colored_label(egui::Color32::from_rgb(255, 130, 110), error);
     }
-    ui.label(
-        egui::RichText::new("Esc toggles this menu. F (fly) helps with floors and cliffs you can't climb.")
-            .small()
-            .weak(),
-    );
+    ui.label(egui::RichText::new(foot).small().weak());
     quit
 }
 
@@ -4258,6 +4226,7 @@ mod tests {
                 let error = "Too big: 3,200,000 cells is more than the 2,000,000 a maze can have, so it wasn't generated".to_string();
                 let mut game = GameState { menu_tab: tab, error: Some(error), ..default() };
                 let mut preview = MapPreview::default();
+                let mut controls = Controls::default();
                 for _ in 0..3 {
                     pass(&ctx, Vec::new(), &mut |ctx| {
                         let (physics, readout) = (&mut physics, &mut readout);
@@ -4265,7 +4234,7 @@ mod tests {
                         let mut mode = ModeSettings { mode: if tab == MenuTab::Mode { Mode::ALL[k] } else { Mode::Goal }, ..default() };
                         let records = Records::full();
                         let s = Settings { maze: &mut maze, player: &mut p, enemies: &mut e, mode: &mut mode, records: &records, third_person: &mut third, physics, readout, views: &mut views };
-                        menu(ctx, s, &mut game, Some(&current), &mut preview);
+                        menu(ctx, s, &mut game, Some(&current), &mut preview, (&mut controls, &Devices::default()));
                     });
                 }
                 let (size, (reach, what)) = (window(&ctx, MENU).size(), reach(&ctx, MENU));

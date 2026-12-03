@@ -28,9 +28,9 @@
 //! enemies nearby. Dying puts the player back at the start with full health.
 
 use bevy::image::{ImageLoaderSettings, ImageSampler};
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::CollisionWorld;
 use crate::props::{Props, PhysicsSet};
 use crate::effects::{Effects, Struck};
@@ -58,8 +58,6 @@ const GUN_SIZE: f32 = 42.0;
 const KNOCK: f32 = 0.6;
 /// How long a weapon takes to come up into view after a change (s).
 const RAISE: f32 = 0.18;
-/// Scrolling this many pixels (on a touchpad) changes weapon once.
-const SCROLL_STEP: f32 = 40.0;
 /// The shotgun: how many pellets a shot, how widely they spread (radians)
 /// and how long until the next (s).
 pub const PELLETS: u32 = 9;
@@ -109,28 +107,6 @@ impl Weapon {
         Weapon::Hammer,
         Weapon::Chain,
     ];
-    /// The number keys: the first for empty hands, then one for each
-    /// weapon carried, in the order they were picked up.
-    pub const KEYS: [KeyCode; 14] = [
-        KeyCode::Digit1,
-        KeyCode::Digit2,
-        KeyCode::Digit3,
-        KeyCode::Digit4,
-        KeyCode::Digit5,
-        KeyCode::Digit6,
-        KeyCode::Digit7,
-        KeyCode::Digit8,
-        KeyCode::Digit9,
-        KeyCode::Digit0,
-        KeyCode::Minus,
-        KeyCode::Equal,
-        KeyCode::Backspace,
-        KeyCode::Backslash,
-    ];
-
-    /// What's on each of [`Weapon::KEYS`], for the bar.
-    pub const KEY_NAMES: [&'static str; 14] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "←", "\\"];
-
     pub fn name(self) -> &'static str {
         match self {
             Weapon::Empty => "Empty",
@@ -704,8 +680,7 @@ fn reset(mut combat: ResMut<Combat>, mut arsenal: ResMut<Arsenal>, settings: Res
 #[allow(clippy::too_many_arguments)]
 fn switch_weapon(
     time: Res<Time>,
-    scroll: Res<AccumulatedMouseScroll>,
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keys,
     game: Res<GameState>,
     player: Res<Player>,
     grip: Res<Grip>,
@@ -729,25 +704,22 @@ fn switch_weapon(
     let armed = player.seat.is_some_and(|s| s.armed);
     if game.aiming() && player.sling.is_none() && !player.limp && !player.dead && !armed {
         if !grip.holding() {
-            *wheel += match scroll.unit {
-                MouseScrollUnit::Line => scroll.delta.y,
-                MouseScrollUnit::Pixel => scroll.delta.y / SCROLL_STEP,
-            };
+            *wheel += keys.steps(Action::Next, Action::Previous);
         }
         let steps = wheel.trunc();
         if steps != 0.0 {
             *wheel -= steps;
-            settings.weapon = settings.cycle(-steps as i32);
+            settings.weapon = settings.cycle(steps as i32);
         }
         // 1 empty hands, then those carried in turn.
-        for (k, key) in Weapon::KEYS.into_iter().enumerate() {
-            if !keys.just_pressed(key) {
+        for k in 0..crate::input::SLOTS {
+            if !keys.just_pressed(Action::Slot(k as u8)) {
                 continue;
             }
             let slot = settings.slots().nth(k);
             match slot {
                 Some(weapon) => settings.weapon = weapon,
-                None => arsenal.say(format!("Nothing on {}: carrying {}", Weapon::KEY_NAMES[k], settings.carried.len())),
+                None => arsenal.say(format!("Nothing on slot {}: carrying {}", k + 1, settings.carried.len())),
             }
         }
     } else {
@@ -778,7 +750,7 @@ fn switch_weapon(
 /// reloaded.
 fn reload(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keys,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut arsenal: ResMut<Arsenal>,
@@ -789,7 +761,7 @@ fn reload(
     if !settings.reloading {
         arsenal.reloading = None;
     } else {
-        if game.aiming() && keys.just_pressed(KeyCode::KeyR) {
+        if game.aiming() && keys.just_pressed(Action::Reload) {
             arsenal.reload(weapon, settings.unlimited_ammo);
         }
         if let Some(sound) = arsenal.tick(weapon, settings.unlimited_ammo, dt) {
@@ -1108,7 +1080,7 @@ fn burst(weapon: Weapon, s: &PlayerSettings, bloom: f32) -> Option<Burst> {
 #[allow(clippy::too_many_arguments)]
 fn fire(
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -1128,7 +1100,7 @@ fn fire(
         // The others see to their own triggers.
         return;
     }
-    let held = mouse.pressed(MouseButton::Left) && game.aiming();
+    let held = keys.pressed(Action::Fire) && game.aiming();
     if !combat.trigger(game.aiming(), held) {
         return;
     }
@@ -1673,9 +1645,8 @@ mod tests {
             let mut time = Time::<()>::default();
             time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
             w.insert_resource(time);
-            w.insert_resource(AccumulatedMouseScroll::default());
             let mut keys = ButtonInput::<KeyCode>::default();
-            keys.press(Weapon::KEYS[1]);
+            keys.press(KeyCode::Digit2);
             w.insert_resource(keys);
             w.insert_resource(GameState { menu_open: false, ..default() });
             let mut player = Player::default();
@@ -1924,8 +1895,7 @@ mod tests {
         }
         assert_eq!([Weapon::named("gun"), Weapon::named("smg"), Weapon::named("rocket")], [Some(Weapon::Gun), Some(Weapon::Smg), Some(Weapon::Rocket)]);
         // A key for empty hands and for each that can be carried.
-        assert_eq!(Weapon::KEYS.len(), 1 + crate::CARRY);
-        assert_eq!(Weapon::KEY_NAMES.len(), Weapon::KEYS.len());
+        assert_eq!(crate::input::SLOTS, 1 + crate::CARRY);
         assert!(Weapon::ALL.iter().enumerate().all(|(k, w)| *w as usize == k));
     }
 

@@ -77,6 +77,7 @@ use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::pbr::Lightmap;
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::build::MeshBuf;
 use crate::collision::{CollisionWorld, Form, Obb};
 use crate::physics;
@@ -1192,7 +1193,7 @@ fn ground(world: &mut CollisionWorld, axes: Frame, at: Vec3, radius: f32) -> Gri
 pub(crate) fn work(
     mut commands: Commands,
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     (game, player_settings, possession): (Res<GameState>, Res<PlayerSettings>, Res<Possession>),
     mut player: ResMut<Player>,
     mut settings: ResMut<SpawnSettings>,
@@ -1246,7 +1247,7 @@ pub(crate) fn work(
     edits.strokes.retain(|s| kept.contains(&s.id));
     if game.playing() {
         let using = (&*game, &*player_settings, &*possession);
-        tools(edits, settings, &mut world, current, &assets, &mut draw, (&time, &mouse, &player), using);
+        tools(edits, settings, &mut world, current, &assets, &mut draw, (&time, &keys, &player), using);
     }
     // Whoever's under ground that's come up over them (a pit taken back
     // with them in it) is stood on it. (The props and the vehicles:
@@ -1281,7 +1282,7 @@ fn tools(
     current: &mut CurrentWorld,
     assets: &MazeAssets,
     draw: &mut Draw,
-    (time, mouse, player): (&Time, &ButtonInput<MouseButton>, &Player),
+    (time, keys, player): (&Time, &Keys, &Player),
     (game, player_settings, possession): (&GameState, &PlayerSettings, &Possession),
 ) {
     match settings.request.filter(|k| k.edits()) {
@@ -1340,7 +1341,7 @@ fn tools(
         }
         _ => None,
     };
-    let held = brush.filter(|_| mouse.pressed(MouseButton::Right));
+    let held = brush.filter(|_| keys.pressed(Action::Alt));
     let Some(brush) = held else {
         if let Some(mut stroke) = edits.stroke.take().filter(|s| !s.idle()) {
             tidy(edits, &mut stroke, world, draw);

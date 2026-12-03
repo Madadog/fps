@@ -22,6 +22,7 @@ mod facing;
 mod flashlight;
 mod gravity;
 mod hands;
+mod input;
 mod javelin;
 mod lamps;
 mod models;
@@ -75,6 +76,7 @@ use procedural::{self, build, collision, geometry, maze, structures};
 use build::BuildParams;
 use collision::CollisionWorld;
 use combat::Weapon;
+use input::Action;
 use geometry::{Dim, GenParams, Honeycomb, Orientation, Tiling};
 use maze::{Algorithm, Maze};
 use player::{DashMode, EYE, HALF, MoveMode, Player, PlayerPlugin, PlayerSet, RADIUS};
@@ -106,6 +108,7 @@ fn main() {
         .add_plugins(bevy::pbr::wireframe::WireframePlugin::default())
         .add_plugins((
             EguiPlugin::default(),
+            input::InputPlugin,
             FrameTimeDiagnosticsPlugin::default(),
             PlayerPlugin,
             enemies::CreaturePlugin,
@@ -1923,12 +1926,14 @@ pub(crate) fn regenerate(
 }
 
 fn global_keys(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: input::Keys,
+    devices: Option<Res<input::Devices>>,
     mut game: ResMut<GameState>,
     mut settings: ResMut<MazeSettings>,
     (mut mode, rules): (ResMut<modes::ModeSettings>, Res<modes::Match>),
 ) {
-    if keys.just_pressed(KeyCode::Escape) {
+    // (A controller's B, in a menu, is the way back out of it.)
+    if keys.just_pressed(Action::Menu) || devices.is_some_and(|d| d.back && !game.playing()) {
         if game.win_dialog {
             game.win_dialog = false;
         } else if game.spawn_menu && !game.menu_open {
@@ -1940,7 +1945,7 @@ fn global_keys(
     if !game.playing() {
         return;
     }
-    if keys.just_pressed(KeyCode::F5) {
+    if keys.just_pressed(Action::NewWorld) {
         // (Another of what's being played: a minigame only if this is
         // one, whatever the menu's been turned to.)
         if !rules.mode.minigame() {
@@ -1949,25 +1954,25 @@ fn global_keys(
         settings.seed = random_seed();
         game.regenerate = true;
     }
-    if keys.just_pressed(KeyCode::KeyH) {
+    if keys.just_pressed(Action::Path) {
         game.show_path = !game.show_path;
     }
-    if keys.just_pressed(KeyCode::KeyB) {
+    if keys.just_pressed(Action::Trail) {
         game.show_trail = !game.show_trail;
     }
-    if keys.just_pressed(KeyCode::F1) {
+    if keys.just_pressed(Action::Help) {
         game.show_help = !game.show_help;
     }
     // (Shut, it opens; open beside the world, the mouse goes back to it;
     // with the mouse, it shuts.)
-    if keys.just_pressed(KeyCode::KeyQ) {
+    if keys.just_pressed(Action::SpawnMenu) {
         game.spawn_menu = !game.in_spawn_menu();
         game.spawn_aside = false;
     }
-    if keys.just_pressed(KeyCode::KeyM) {
+    if keys.just_pressed(Action::Models) {
         game.models = !game.models;
     }
-    if keys.just_pressed(KeyCode::KeyK) {
+    if keys.just_pressed(Action::Pause) {
         game.frozen = !game.frozen;
     }
 }
@@ -2094,6 +2099,7 @@ fn sync_cursor(
     game: Res<GameState>,
     mouse: Res<ButtonInput<MouseButton>>,
     scripted: Option<Res<debug::Scripted>>,
+    devices: Option<Res<input::Devices>>,
     mut cursor: Query<&mut CursorOptions>,
 ) {
     if scripted.is_some() {
@@ -2101,7 +2107,10 @@ fn sync_cursor(
     }
     let Ok(mut cursor) = cursor.single_mut() else { return };
     let grabbed = cursor.grab_mode != CursorGrabMode::None;
-    if game.aiming() {
+    // (Played by touch there's no cursor to hold: it's left be, for
+    // whenever a mouse is next used.)
+    let touched = devices.is_some_and(|d| d.last == input::Device::Touch);
+    if game.aiming() && !touched {
         if !grabbed || mouse.just_pressed(MouseButton::Left) {
             cursor.grab_mode = CursorGrabMode::Locked;
             cursor.visible = false;

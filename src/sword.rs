@@ -27,6 +27,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::CollisionWorld;
 use crate::combat::{self, Combat, Weapon};
 use crate::effects::{EffectGizmos, Effects, Struck};
@@ -386,7 +387,7 @@ pub fn reset(mut swing: ResMut<Swing>) {
 #[allow(clippy::too_many_arguments)]
 pub fn wield(
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -411,7 +412,7 @@ pub fn wield(
     }
     let hammer = weapon == Weapon::Hammer;
     // A new swing, the other way from the last.
-    let held = mouse.pressed(MouseButton::Left) && game.aiming();
+    let held = keys.pressed(Action::Fire) && game.aiming();
     if combat.trigger(game.aiming(), held) {
         let pace = Pace::of(weapon);
         combat.cooldown = pace.whole + pace.pause;

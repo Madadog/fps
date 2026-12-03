@@ -46,6 +46,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::CollisionWorld;
 use std::path::PathBuf;
 
@@ -845,26 +846,26 @@ impl Records {
 
 /// What's saved in `file`, if it's there and can be read.
 #[cfg(not(target_arch = "wasm32"))]
-fn saved(file: &std::path::Path) -> Option<String> {
+pub(crate) fn saved(file: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(file).ok()
 }
 
 /// `text` saved in `file`, whole or not at all: written beside it, then put
 /// in its place.
 #[cfg(not(target_arch = "wasm32"))]
-fn save(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn save(file: &std::path::Path, text: &str) -> std::io::Result<()> {
     let beside = file.with_extension("new");
     file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&beside, text)).and_then(|_| std::fs::rename(&beside, file))
 }
 
 /// (In a browser: its store for the page, `file` the name there.)
 #[cfg(target_arch = "wasm32")]
-fn saved(file: &std::path::Path) -> Option<String> {
+pub(crate) fn saved(file: &std::path::Path) -> Option<String> {
     crate::web::kept(&file.to_string_lossy())
 }
 
 #[cfg(target_arch = "wasm32")]
-fn save(file: &std::path::Path, text: &str) -> Result<(), String> {
+pub(crate) fn save(file: &std::path::Path, text: &str) -> Result<(), String> {
     crate::web::keep(&file.to_string_lossy(), text)
 }
 
@@ -1150,7 +1151,7 @@ fn touches(at: Vec3, rot: Quat, half: Vec3, foot: Vec3, head: Vec3, near: f32) -
 fn run(
     mut commands: Commands,
     time: Res<Time>,
-    (keys, mouse): (Res<ButtonInput<KeyCode>>, Res<ButtonInput<MouseButton>>),
+    (keys, enter): (Keys, Option<Res<ButtonInput<KeyCode>>>),
     mut game: ResMut<GameState>,
     current: Option<Res<CurrentWorld>>,
     (mut play, mut records): (ResMut<Play>, ResMut<Records>),
@@ -1181,7 +1182,7 @@ fn run(
     }
     // The opening (it goes on behind nothing: not with a menu up).
     if let Some(t) = play.intro {
-        let skip = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter) || mouse.just_pressed(MouseButton::Left);
+        let skip = keys.just_pressed(Action::Jump) || keys.just_pressed(Action::Fire) || keys.tapped() || enter.is_some_and(|k| k.just_pressed(KeyCode::Enter));
         let t = if game.playing() { t + time.delta_secs() } else { t };
         let goal = current.goal_position();
         let (eye, _) = player.sight();

@@ -15,6 +15,8 @@
 //! aren't picked up by hand.
 
 use bevy::prelude::*;
+
+use crate::input::{Action, Keys};
 use rapier3d::prelude::RigidBodyHandle;
 
 use crate::collision::CollisionWorld;
@@ -171,7 +173,7 @@ fn within_reach(
 /// E: picks up what's within reach, or puts down what's carried.
 #[allow(clippy::too_many_arguments)]
 fn grab(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keys,
     game: Res<GameState>,
     mut settings: ResMut<PlayerSettings>,
     player: Res<Player>,
@@ -187,7 +189,7 @@ fn grab(
     if !game.playing() {
         return;
     }
-    let e = keys.just_pressed(KeyCode::KeyE);
+    let e = keys.just_pressed(Action::Use);
     // (Lying limp, or dead, the hands hold nothing and take nothing up.)
     let down = player.limp || player.dead;
     if hands.held.is_some() {
@@ -254,7 +256,7 @@ fn on_sight(world: &mut CollisionWorld, player: &Player, size: f32) -> Aimed {
 /// What's carried follows the view; left click throws it.
 #[allow(clippy::too_many_arguments)]
 fn carry(
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     mut settings: ResMut<PlayerSettings>,
     mut player: ResMut<Player>,
@@ -272,7 +274,7 @@ fn carry(
     }
     let (_, dir) = player.sight();
     let aiming = game.aiming();
-    let click = mouse.pressed(MouseButton::Left);
+    let click = keys.pressed(Action::Fire);
     let throw = aiming && click && hands.armed;
     hands.armed |= aiming && !click;
     let facing = facing(&player) * hands.turn;

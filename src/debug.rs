@@ -227,6 +227,17 @@
 //!   planes, see `crate::warp_copies`; on by default, 0: whole where their
 //!   middles are, as before). The
 //!   onlookers (`cam.`) see the ends flat, not the main camera's pictures
+//! * controls: touch (1: the touchscreen's buttons up), fingers
+//!   (`X,Y>X2,Y2@FIRST-LAST/...`: fingers on the screen, each down at its
+//!   first place at its first frame, going steadily to its second, lifted
+//!   at its last; px of the 1920×1080 picture), device (pad|touch: what
+//!   the help takes to be in hand), rebind (an action, as it's saved: the
+//!   Controls page waiting for what's to go on it), search (typed in the
+//!   page's search box, `_` for a space), only (changed|clashing), bind
+//!   (`ACTION:WHAT,...` as they're saved: bindings to begin with), stick
+//!   (`LX,LY,RX,RY@FIRST-LAST/...`: a controller's sticks pushed that far,
+//!   -1 to 1, over those frames), padhold (`BUTTON@FIRST-LAST/...`: its
+//!   buttons held, by Bevy's names: South, East, Start, DPadUp...)
 //! * looks: models (0 = sprites instead of 3D models), spawnmenu (1 = open,
 //!   aside = open beside the world, as after a click on it: the mouse aims),
 //!   tab (a page of the menu by the start of its name: world, player,
@@ -822,7 +833,8 @@ impl Plugin for DebugPlugin {
             .add_systems(PostStartup, stage)
             // Nothing from the desk gets in; the script's keys go down as
             // real ones would, before anything looks at them.
-            .add_systems(PreUpdate, (deaf.before(InputSystems), hold_keys.after(InputSystems)))
+            .add_systems(Startup, controls)
+            .add_systems(PreUpdate, (deaf.before(InputSystems), (fingers, pad).after(deaf).before(InputSystems), hold_keys.after(InputSystems)))
             .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot), cut_nav.after(shoot), fell.after(shoot)))
             .add_systems(PostUpdate, onlook.after(crate::warp_view::layers).before(TransformSystems::Propagate));
     }
@@ -897,11 +909,12 @@ fn deaf(
         Option<ResMut<Messages<Ime>>>,
         Option<ResMut<Messages<TouchInput>>>,
     ),
-    (pinch, rotation, tap, pan): (
+    (pinch, rotation, tap, pan, pads): (
         Option<ResMut<Messages<PinchGesture>>>,
         Option<ResMut<Messages<RotationGesture>>>,
         Option<ResMut<Messages<DoubleTapGesture>>>,
         Option<ResMut<Messages<PanGesture>>>,
+        Option<ResMut<Messages<bevy::input::gamepad::RawGamepadEvent>>>,
     ),
 ) {
     fn clear<M: Message>(messages: Option<ResMut<Messages<M>>>) {
@@ -923,6 +936,8 @@ fn deaf(
     clear(rotation);
     clear(tap);
     clear(pan);
+    // (A controller on the desk is never heard of: not even that it's there.)
+    clear(pads);
 }
 
 /// The view the run starts with, once the world's there (frame 2): as
@@ -1045,6 +1060,99 @@ fn cpu() -> f64 {
     let fields: Vec<&str> = stat.rsplit_once(')').map_or("", |r| r.1).split_whitespace().collect();
     let tick = |k: usize| fields.get(k).and_then(|f| f.parse::<f64>().ok()).unwrap_or(0.0);
     (tick(11) + tick(12)) / 100.0
+}
+
+/// The controls as the preset has them: `touch` (1: the touchscreen's
+/// buttons up), `device` (what the help takes to be in hand), `rebind` (the
+/// Controls page waiting for what's to go on an action), `search` (typed in
+/// the page's search box), `only` (changed|clashing), `bind` (bindings to
+/// begin with).
+fn controls(
+    shot: Res<Shot>,
+    mut controls: ResMut<crate::input::Controls>,
+    mut devices: ResMut<crate::input::Devices>,
+    mut touching: ResMut<crate::input::touch::Touching>,
+) {
+    use crate::input::{Action, Bind, Device, Listening};
+    touching.forced = shot.get("touch") == Some("1");
+    devices.last = match shot.get("device") {
+        Some("pad") => Device::Pad,
+        Some("touch") => Device::Touch,
+        _ => Device::Keys,
+    };
+    if let Some(action) = shot.get("rebind").and_then(Action::named) {
+        controls.listening = Some(Listening { action: Some(action), slot: Some(0), waited: 0, over: false });
+    }
+    if let Some(text) = shot.get("search") {
+        controls.editor.search = text.replace('_', " ");
+    }
+    controls.editor.only_changed = shot.get("only") == Some("changed");
+    controls.editor.only_clashing = shot.get("only") == Some("clashing");
+    for (action, bind) in shot.get("bind").unwrap_or("").split(',').filter_map(|b| b.split_once(':')) {
+        match (Action::named(action), Bind::read(bind)) {
+            (Some(action), Some(bind)) => controls.binds.put(action, None, bind),
+            _ => warn!("harness: no action {action} or nothing called {bind}"),
+        }
+    }
+}
+
+/// The preset's controller (`stick`, `padhold`): its sticks pushed and its
+/// buttons held over the frames asked for, heard of as a real one's are.
+fn pad(mut commands: Commands, shot: Res<Shot>, mut events: MessageWriter<bevy::input::gamepad::RawGamepadEvent>, mut pad: Local<Option<Entity>>) {
+    use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton, RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent};
+    let (sticks, held) = (shot.get("stick").unwrap_or(""), shot.get("padhold").unwrap_or(""));
+    if sticks.is_empty() && held.is_empty() {
+        return;
+    }
+    let Some(pad) = *pad else {
+        *pad = Some(commands.spawn(Gamepad::default()).id());
+        return;
+    };
+    let within = |frames: &str| {
+        let (first, last) = frames.split_once('-').unwrap_or((frames, frames));
+        first.parse::<u32>().is_ok_and(|f| shot.frame >= f) && last.parse::<u32>().is_ok_and(|l| shot.frame <= l)
+    };
+    let mut pushed = [0.0_f32; 4];
+    for (way, _) in sticks.split('/').filter_map(|s| s.split_once('@')).filter(|(_, frames)| within(frames)) {
+        for (k, v) in way.split(',').take(4).enumerate() {
+            pushed[k] = v.parse().unwrap_or(0.0);
+        }
+    }
+    for (axis, value) in [GamepadAxis::LeftStickX, GamepadAxis::LeftStickY, GamepadAxis::RightStickX, GamepadAxis::RightStickY].into_iter().zip(pushed) {
+        events.write(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(pad, axis, value)));
+    }
+    for (name, frames) in held.split('/').filter_map(|s| s.split_once('@')) {
+        match GamepadButton::all().into_iter().find(|b| format!("{b:?}") == name) {
+            Some(button) => {
+                events.write(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, button, within(frames) as u8 as f32)));
+            }
+            None if shot.frame == 1 => warn!("harness: no controller button called {name}"),
+            None => {}
+        }
+    }
+}
+
+/// The preset's fingers on the screen (`fingers`): each comes down at its
+/// first place at its first frame, goes steadily to its second (if it has
+/// one) and is lifted at its last frame.
+fn fingers(shot: Res<Shot>, mut touches: MessageWriter<TouchInput>) {
+    use bevy::input::touch::TouchPhase;
+    let place = |text: &str| text.split_once(',').and_then(|(x, y)| Some(Vec2::new(x.parse().ok()?, y.parse().ok()?)));
+    for (id, finger) in shot.get("fingers").unwrap_or("").split('/').enumerate() {
+        let Some((way, frames)) = finger.split_once('@') else { continue };
+        let (from, to) = way.split_once('>').unwrap_or((way, way));
+        let (first, last) = frames.split_once('-').unwrap_or((frames, frames));
+        let (Some(from), Some(to), Ok(first), Ok(last)) = (place(from), place(to), first.parse::<u32>(), last.parse::<u32>()) else {
+            warn!("harness: no finger in {finger}");
+            continue;
+        };
+        if shot.frame < first || shot.frame > last {
+            continue;
+        }
+        let phase = if shot.frame == first { TouchPhase::Started } else if shot.frame == last { TouchPhase::Ended } else { TouchPhase::Moved };
+        let share = if last > first { (shot.frame - first) as f32 / (last - first) as f32 } else { 0.0 };
+        touches.write(TouchInput { phase, position: from.lerp(to, share), window: Entity::PLACEHOLDER, force: None, id: id as u64 });
+    }
 }
 
 /// The pictures on the warps as the preset has them (`warpviews`,

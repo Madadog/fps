@@ -19,6 +19,7 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::CollisionWorld;
 use crate::combat::{self, Combat, Weapon, WeaponSet};
 use crate::props::{self, Props};
@@ -454,7 +455,7 @@ pub fn launch(commands: &mut Commands, look: &JavelinLook, throw: Throw, owner: 
 #[allow(clippy::too_many_arguments)]
 pub fn wield(
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
     mut player: ResMut<Player>,
@@ -504,7 +505,7 @@ pub fn wield(
         q.gone(reload);
     }
 
-    let held = [MouseButton::Left, MouseButton::Right].map(|b| mouse.pressed(b));
+    let held = [Action::Fire, Action::Alt].map(|a| keys.pressed(a));
     if !game.aiming() || strike.settings.weapon != Weapon::Javelin {
         q.armed = [false; 2];
         return;

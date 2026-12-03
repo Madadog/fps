@@ -248,6 +248,8 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6, PI, TAU};
 use std::sync::{Arc, OnceLock};
 
 use bevy::prelude::*;
+
+use crate::input::{Action, Keys};
 use rapier3d::prelude::RigidBodyHandle;
 
 use crate::collision::{CollisionWorld, Form, Obb, closest_segment_box, depenetrate_along, ray_box};
@@ -5545,19 +5547,17 @@ fn step_out(p: &mut Player, world: &CollisionWorld, v: &Vehicle, at: Vec3, vel: 
 /// X change gear by hand if they say so; A and D steer unless the vehicle
 /// steers itself where the camera looks). Space: the handbrake; the
 /// skateboard's kickflip, as it's pressed.
-fn controls(keys: &ButtonInput<KeyCode>, kind: Kind, settings: &PlayerSettings) -> Controls {
-    let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
-    let axis = |plus: &[KeyCode], minus: &[KeyCode]| pressed(plus) as u8 as f32 - pressed(minus) as u8 as f32;
-    let up = pressed(&[KeyCode::Space]);
+fn controls(keys: &Keys, kind: Kind, settings: &PlayerSettings) -> Controls {
+    let up = keys.pressed(Action::Jump);
     let board = kind == Kind::Skateboard;
     Controls {
-        throttle: axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown]),
-        steer: axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]),
-        lift: up as u8 as f32 - pressed(&[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]) as u8 as f32,
+        throttle: keys.axis(Action::Forward, Action::Back),
+        steer: keys.axis(Action::Right, Action::Left),
+        lift: up as u8 as f32 - (keys.pressed(Action::Walk) || keys.pressed(Action::Crouch)) as u8 as f32,
         handbrake: up && !matches!(kind, Kind::Helicopter | Kind::Arthropod | Kind::Skateboard),
-        flip: board && keys.just_pressed(KeyCode::Space),
-        boost: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
-        shift: keys.just_pressed(KeyCode::KeyX) as i8 - keys.just_pressed(KeyCode::KeyZ) as i8,
+        flip: board && keys.just_pressed(Action::Jump),
+        boost: keys.pressed(Action::Sprint),
+        shift: keys.just_pressed(Action::GearUp) as i8 - keys.just_pressed(Action::GearDown) as i8,
         manual: settings.manual_gears,
         handling: settings.handling,
         stick: stick(settings),
@@ -5592,7 +5592,7 @@ fn reach(player: &Player, v: &Vehicle) -> f32 {
 fn drive(
     mut commands: Commands,
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keys,
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
     mut world: ResMut<CollisionWorld>,
@@ -5694,7 +5694,7 @@ fn drive(
     // U, in one: to another seat. The one looked straight at, if one is;
     // else, riding along, the driver's; else the next one along. Whoever's
     // in it (one of the player's own side) takes the seat left.
-    if keys.just_pressed(KeyCode::KeyU) && player.free.is_none() && !busy
+    if keys.just_pressed(Action::Seat) && player.free.is_none() && !busy
         && let Some(e) = driving.vehicle
         && let Ok((_, mut ride)) = rides.get_mut(e)
     {
@@ -5715,7 +5715,7 @@ fn drive(
             None => driving.note = Some(("No seat to change to".to_string(), 2.0)),
         }
     }
-    if keys.just_pressed(KeyCode::KeyE) && !hands.took_e && player.free.is_none() && !busy {
+    if keys.just_pressed(Action::Use) && !hands.took_e && player.free.is_none() && !busy {
         // Lying the wrong way up, near it or in it: turned back over.
         let upset = driving.vehicle.or(near.map(|(e, _)| e)).filter(|e| rides.get(*e).is_ok_and(|(_, r)| r.v.overturned() && !r.v.flipping()));
         match (upset, driving.vehicle) {
@@ -6034,14 +6034,14 @@ fn drive(
         ride.v.begin(c);
         // Its horn (J: wildlife in earshot takes fright), and its lights'
         // switch (O).
-        if held && keys.just_pressed(KeyCode::KeyJ) && !matches!(ride.v.kind, Kind::Helicopter | Kind::Arthropod | Kind::Skateboard) {
+        if held && keys.just_pressed(Action::Horn) && !matches!(ride.v.kind, Kind::Helicopter | Kind::Arthropod | Kind::Skateboard) {
             let at = ride.v.pos + ride.v.rot * Vec3::new(0.0, 0.8, -1.5);
             sfx.cue(Sound::Horn, Some(at), 1.0, ride.v.kind.horn());
             for (_, mut c) in creatures.iter_mut().filter(|(_, c)| c.brain.alive() && c.brain.body.pos.distance(at) < HORN) {
                 c.brain.startle(at);
             }
         }
-        if held && keys.just_pressed(KeyCode::KeyO) {
+        if held && keys.just_pressed(Action::Lights) {
             ride.lamps = !ride.lamps;
             sfx.cue(Sound::Flashlight, None, 0.8, if ride.lamps { 1.0 } else { 0.85 });
         }
@@ -6907,7 +6907,7 @@ const ON_TARGET: f32 = 0.1;
 #[allow(clippy::too_many_arguments)]
 fn gunnery(
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     game: Res<GameState>,
     (mut settings, player, mut driving): (ResMut<PlayerSettings>, Res<Player>, ResMut<Driving>),
     mut rides: Query<(Entity, &mut Ride)>,
@@ -6990,7 +6990,7 @@ fn gunnery(
             ride.v.knock(muzzle, -dir * 0.02);
             continue;
         }
-        if !mouse.pressed(MouseButton::Left) || ride.reload > 0.0 || ride.wrecked.is_some() || dt <= 0.0 {
+        if !keys.pressed(Action::Fire) || ride.reload > 0.0 || ride.wrecked.is_some() || dt <= 0.0 {
             continue;
         }
         let k = ride.gun;

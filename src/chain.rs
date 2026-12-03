@@ -66,6 +66,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::CollisionWorld;
 use crate::combat::{Arsenal, Combat, Weapon, WeaponSet};
 use crate::enemies::Creature;
@@ -379,7 +380,7 @@ fn able(settings: &PlayerSettings, player: &Player, possession: &Possession) -> 
 pub fn wield(
     mut commands: Commands,
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     (game, settings, possession): (Res<GameState>, Res<PlayerSettings>, Res<Possession>),
     (mut combat, mut arsenal): (ResMut<Combat>, ResMut<Arsenal>),
     mut chain: ResMut<Chain>,
@@ -395,7 +396,7 @@ pub fn wield(
     chain.rest -= dt;
     let died = std::mem::replace(&mut chain.deaths, combat.deaths) != combat.deaths;
     let able = able(&settings, &player, &possession);
-    let left = mouse.pressed(MouseButton::Left) && game.aiming();
+    let left = keys.pressed(Action::Fire) && game.aiming();
     let Some(ball) = chain.ball else {
         // In the cannon: fired on a click.
         if settings.weapon != Weapon::Chain || !combat.trigger(game.aiming(), left) || !able || chain.rest > 0.0 {
@@ -477,7 +478,7 @@ pub fn wield(
         None => (b.pos, b.vel),
     };
     let to_ball = |v: Vec3| unfolded.as_ref().map_or(v, |u| u.far().dir(v));
-    let winding = game.aiming() && mouse.pressed(MouseButton::Right);
+    let winding = game.aiming() && keys.pressed(Action::Alt);
     // Each end's share of the pull: as heavy as the other is against them
     // both; winding, as the settings say which end it draws in.
     let mass = b.mass.max(0.1);

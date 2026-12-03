@@ -6,6 +6,7 @@
 
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::combat::WeaponSet;
 use crate::player::Player;
 use crate::sfx::{Sfx, Sound};
@@ -46,7 +47,7 @@ fn setup(mut commands: Commands, mut flashlight: ResMut<Flashlight>) {
 /// I turns it on and off; it goes where the eye does and looks where it
 /// looks, as the settings have it. Out while the player's dead.
 fn shine(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keys,
     game: Res<GameState>,
     settings: Res<PlayerSettings>,
     player: Res<Player>,
@@ -54,7 +55,7 @@ fn shine(
     mut sfx: ResMut<Sfx>,
     mut lamps: Query<(&mut SpotLight, &mut Transform, &mut Visibility)>,
 ) {
-    if game.playing() && keys.just_pressed(KeyCode::KeyI) && !player.dead {
+    if game.playing() && keys.just_pressed(Action::Flashlight) && !player.dead {
         flashlight.on = !flashlight.on;
         sfx.cue(Sound::Flashlight, None, 1.0, if flashlight.on { 1.0 } else { 0.85 });
     }

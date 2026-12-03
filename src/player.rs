@@ -58,9 +58,9 @@
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 
+use crate::input::{Action, Keys};
 use crate::collision::{CollisionWorld, Contact, depenetrate_along, depenetrate_cylinder_along};
 use crate::combat::Weapon;
 use crate::enemies::Landed;
@@ -1370,13 +1370,13 @@ impl Plugin for PlayerPlugin {
 /// javelin, nor driving a creature, nor left for the free camera; nor in a
 /// vehicle with guns of its own, the weapon put away there). The view
 /// comes into the aim over [`AIM_TIME`], and back out as quickly.
-fn aim(mouse: Res<ButtonInput<MouseButton>>, time: Res<Time>, game: Res<GameState>, settings: Res<PlayerSettings>, mut player: ResMut<Player>) {
+fn aim(keys: Keys, time: Res<Time>, game: Res<GameState>, settings: Res<PlayerSettings>, mut player: ResMut<Player>) {
     let p = &mut *player;
     // (Seen from behind, no more than down the sights: a scope's zoom, from
     // behind the body, would fill the view with it.)
     let zoom = settings.weapon.zoom(&settings).map(|z| if p.third_person { z.min(settings.aim_zoom) } else { z });
     let free = !p.limp && !p.knocked && !p.dead && p.sling.is_none() && !p.puppet && p.free.is_none() && !p.seat.is_some_and(|s| s.armed);
-    p.aiming = game.aiming() && free && zoom.is_some() && mouse.pressed(MouseButton::Middle);
+    p.aiming = game.aiming() && free && zoom.is_some() && keys.pressed(Action::Aim);
     // (Still while the game's paused.)
     let dt = if game.playing() { time.delta_secs() } else { 0.0 };
     let step = dt / AIM_TIME;
@@ -1389,14 +1389,15 @@ fn aim(mouse: Res<ButtonInput<MouseButton>>, time: Res<Time>, game: Res<GameStat
 }
 
 fn mouse_look(
-    motion: Res<AccumulatedMouseMotion>,
+    keys: Keys,
     mut player: ResMut<Player>,
     settings: Res<PlayerSettings>,
     game: Res<GameState>,
     grip: Res<crate::gravity::Grip>,
 ) {
     // (With T held, the mouse turns what the gravity gun holds instead.)
-    if !game.aiming() || motion.delta == Vec2::ZERO || grip.turning {
+    let by = keys.look();
+    if !game.aiming() || by == Vec2::ZERO || grip.turning {
         return;
     }
     // (Aiming, as much slower as what's ahead is magnified: so the mouse
@@ -1408,13 +1409,13 @@ fn mouse_look(
         Some(free) => (&mut free.yaw, &mut free.pitch),
         None => (&mut p.yaw, &mut p.pitch),
     };
-    *yaw -= motion.delta.x * s;
-    *pitch = (*pitch - motion.delta.y * s).clamp(-1.55, 1.55);
+    *yaw -= by.x * s;
+    *pitch = (*pitch - by.y * s).clamp(-1.55, 1.55);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn mode_keys(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Keys,
     mut player: ResMut<Player>,
     game: Res<GameState>,
     current: Option<Res<CurrentWorld>>,
@@ -1430,7 +1431,7 @@ fn mode_keys(
     // gravity gun, G squares it up instead.)
     // (Not lying limp, nor dead.)
     let can_glide = settings.glider && player.mode == MoveMode::Walk && player.seat.is_none() && player.sling.is_none() && !player.limp && !player.dead;
-    if keys.just_pressed(KeyCode::KeyG) && can_glide && !player.puppet && player.free.is_none() && !grip.holding() && !player.swimming {
+    if keys.just_pressed(Action::Glider) && can_glide && !player.puppet && player.free.is_none() && !grip.holding() && !player.swimming {
         player.glider = match player.glider {
             Some(_) => None,
             None => Some(Glider::new(if player.third_person { player.heading } else { player.yaw })),
@@ -1438,7 +1439,7 @@ fn mode_keys(
         sfx.cue(Sound::GliderOpen, None, 1.0, if player.glider.is_some() { 1.0 } else { 0.8 });
     }
     // L: the free camera out, from where the view is now, or back.
-    if keys.just_pressed(KeyCode::KeyL) && !player.puppet && !hands.full() {
+    if keys.just_pressed(Action::FreeCam) && !player.puppet && !hands.full() {
         match player.free.take() {
             Some(free) => {
                 if settings.weapon == Weapon::Empty {
@@ -1470,11 +1471,11 @@ fn mode_keys(
     let before = player.mode;
     // In a vehicle: get out first.
     let seated = player.seat.is_some();
-    if keys.just_pressed(KeyCode::KeyF) && !seated {
+    if keys.just_pressed(Action::Fly) && !seated {
         let target = if player.mode == MoveMode::Fly { MoveMode::Walk } else { MoveMode::Fly };
         player.set_mode(target);
     }
-    if keys.just_pressed(KeyCode::KeyN) && !seated {
+    if keys.just_pressed(Action::Noclip) && !seated {
         let target = if player.mode == MoveMode::Noclip { player.prev_mode } else { MoveMode::Noclip };
         player.set_mode(target);
     }
@@ -1486,7 +1487,7 @@ fn mode_keys(
         player.set_mode(before);
         player.prev_mode = prev;
     }
-    if keys.just_pressed(KeyCode::KeyV) {
+    if keys.just_pressed(Action::View) {
         player.third_person = !player.third_person;
     }
     // Leaving noclip inside a wall: pop back into the middle of that cell.
@@ -1529,8 +1530,7 @@ pub struct MoveInput {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn movement(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Keys,
     mut player: ResMut<Player>,
     mut world: ResMut<CollisionWorld>,
     settings: Res<PlayerSettings>,
@@ -1542,16 +1542,15 @@ pub(crate) fn movement(
         return;
     }
     let dt = time.delta_secs().min(0.05);
-    let pressed = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
     // The free camera flies where the keys say, the body left be.
     let free = player.free.is_some();
     if let Some(cam) = &mut player.free {
-        let axis = |plus: &[KeyCode], minus: &[KeyCode]| pressed(plus) as u8 as f32 - pressed(minus) as u8 as f32;
-        let right = axis(&[KeyCode::KeyD, KeyCode::ArrowRight], &[KeyCode::KeyA, KeyCode::ArrowLeft]);
-        let ahead = axis(&[KeyCode::KeyW, KeyCode::ArrowUp], &[KeyCode::KeyS, KeyCode::ArrowDown]);
-        let up = axis(&[KeyCode::Space], &[KeyCode::KeyC, KeyCode::ControlLeft, KeyCode::ControlRight]);
-        let wish = (cam.look() * Vec3::new(right, 0.0, -ahead) + cam.frame.up() * up).normalize_or_zero();
-        let fast = if pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) { 3.0 } else { 1.0 };
+        let right = keys.axis(Action::Right, Action::Left);
+        let ahead = keys.axis(Action::Forward, Action::Back);
+        let up = keys.value(Action::Jump) - keys.value(Action::Walk).max(keys.value(Action::Crouch));
+        // (A stick part of the way: slower.)
+        let wish = (cam.look() * Vec3::new(right, 0.0, -ahead) + cam.frame.up() * up).clamp_length_max(1.0);
+        let fast = if keys.pressed(Action::Sprint) { 3.0 } else { 1.0 };
         let to = cam.pos + wish * settings.fly_speed * fast * dt;
         // (Through walls, but through warps as anything else goes: out of
         // the other end, turned as it turns things, and coming round to the
@@ -1577,31 +1576,19 @@ pub(crate) fn movement(
         player.landed = 0.0;
         return;
     }
-    let mut input = Vec2::ZERO;
-    if pressed(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
-        input.y += 1.0;
-    }
-    if pressed(&[KeyCode::KeyS, KeyCode::ArrowDown]) {
-        input.y -= 1.0;
-    }
-    if pressed(&[KeyCode::KeyD, KeyCode::ArrowRight]) {
-        input.x += 1.0;
-    }
-    if pressed(&[KeyCode::KeyA, KeyCode::ArrowLeft]) {
-        input.x -= 1.0;
-    }
+    let input = Vec2::new(keys.axis(Action::Right, Action::Left), keys.axis(Action::Forward, Action::Back));
     // With the surfboard on, Ctrl rides it (C still walks slowly).
-    let ctrl = pressed(&[KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let ctrl = keys.pressed(Action::Crouch);
     let board = ctrl && settings.surfboard && player.mode == MoveMode::Walk;
     let input = MoveInput {
         dir: input,
-        sprint: pressed(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
-        up: keys.pressed(KeyCode::Space),
-        down: keys.pressed(KeyCode::KeyC) || (ctrl && !board),
+        sprint: keys.pressed(Action::Sprint),
+        up: keys.pressed(Action::Jump),
+        down: keys.pressed(Action::Walk) || (ctrl && !board),
         crouch: ctrl && !board && player.mode == MoveMode::Walk,
-        jump: keys.just_pressed(KeyCode::Space),
+        jump: keys.just_pressed(Action::Jump),
         board,
-        sling: mouse.pressed(MouseButton::Right) && game.aiming(),
+        sling: keys.pressed(Action::Alt) && game.aiming(),
     };
     // (Driving a creature, or flying the free camera, the keys are for it.)
     let input = if player.puppet || free || player.dead || player.rooted { MoveInput::default() } else { input };
@@ -1983,7 +1970,8 @@ fn go(p: &mut Player, world: &mut CollisionWorld, settings: &PlayerSettings, inp
             let f = upright(p, world);
             let yaw = f.turned(p.yaw);
             let speed = settings.walk_speed * if sprint { 1.8 } else if down { STROLL } else { 1.0 };
-            let mut wish = (yaw * Vec3::new(input.x, 0.0, -input.y)).normalize_or_zero() * speed;
+            // (A stick part of the way: slower.)
+            let mut wish = (yaw * Vec3::new(input.x, 0.0, -input.y)).clamp_length_max(1.0) * speed;
             let mut v = p.vel;
             let mut jumped = false;
             // Held up by the ground, or by the board's hover.
@@ -4321,6 +4309,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stick_pushed_part_of_the_way_walks_at_part_of_the_pace() {
+        let mut world = floor_world(None);
+        let settings = PlayerSettings::default();
+        let mut p = third_person_at(&mut world, 0.0, 0.0);
+        (p.yaw, p.heading, p.third_person) = (0.0, 0.0, false);
+        hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::new(0.0, 0.5), ..default() }, 90);
+        assert!((p.vel.z + 0.5 * settings.walk_speed).abs() < 0.05 && p.vel.x.abs() < 0.05, "going {}", p.vel);
+        // All the way, and across as well (two keys held): no faster than
+        // the pace.
+        hold(&mut p, &mut world, &settings, MoveInput { dir: Vec2::ONE, ..default() }, 90);
+        assert!((p.vel.length() - settings.walk_speed).abs() < 0.05, "going {}", p.vel);
+    }
+
+    #[test]
     fn middle_click_aims_magnifying_the_view_and_slowing_the_mouse_alike() {
         use bevy::ecs::system::RunSystemOnce;
         let app = |weapon: Weapon, player: Player| {
@@ -4334,7 +4336,7 @@ mod tests {
             w.insert_resource(GameState { menu_open: false, ..default() });
             w.insert_resource(PlayerSettings { weapon, ..default() });
             w.insert_resource(player);
-            w.insert_resource(AccumulatedMouseMotion { delta: Vec2::new(10.0, 0.0) });
+            w.insert_resource(bevy::input::mouse::AccumulatedMouseMotion { delta: Vec2::new(10.0, 0.0) });
             w.insert_resource(crate::gravity::Grip::default());
             w
         };
