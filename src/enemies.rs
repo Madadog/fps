@@ -8260,7 +8260,7 @@ mod tests {
             let mut brains: Vec<Brain> = (0..60).map(|_| Brain::new(Species::Walker, current.cell_eye(cells[rng.below(cells.len())]) - Vec3::Y * player::EYE, 1.0, &mut rng)).collect();
             let mut player = Player::default();
             player.pos = current.cell_floor(at) + Vec3::Y * (HALF + RADIUS + 0.02);
-            let t = std::time::Instant::now();
+            let t = bevy::platform::time::Instant::now();
             for frame in 0..1200 {
                 for b in &mut brains {
                     if frame % 120 == 0 {

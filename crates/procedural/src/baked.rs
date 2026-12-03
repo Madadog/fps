@@ -69,7 +69,7 @@ pub fn read(bytes: &[u8]) -> Result<World, String> {
     if format != FORMAT {
         return Err(format!("format {format}, not {FORMAT}"));
     }
-    let size = usize::try_from(i.u64()?).ok().filter(|n| *n <= 1 << 34).ok_or("too big")?;
+    let size = i.u64().ok().filter(|n| *n <= 1 << 34).and_then(|n| usize::try_from(n).ok()).ok_or("too big")?;
     let lengths: Vec<u64> = (0..size.div_ceil(CHUNK)).map(|_| i.u64()).collect::<Result<_, _>>()?;
     let packed: Vec<&[u8]> = lengths.into_iter().map(|n| i.take(usize::try_from(n).map_err(|_| "too big")?)).collect::<Result<_, _>>()?;
     if i.at != bytes.len() {
@@ -100,7 +100,7 @@ pub fn read(bytes: &[u8]) -> Result<World, String> {
 fn over_threads<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16).min(n.max(1));
     let next = AtomicUsize::new(0);
-    let mut out: Vec<(usize, T)> = std::thread::scope(|s| {
+    let mut out: Vec<(usize, T)> = crate::threads::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {

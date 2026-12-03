@@ -2703,11 +2703,11 @@ mod tests {
         for (name, warps) in [("none", Warps::default()), ("four pairs off to the side", Warps::with_pairs(&pairs)), ("one in the middle", Warps::with_pairs(&near))] {
             let mut world = CollisionWorld::new(tris.clone(), 1.0);
             world.warps = warps;
-            let t = std::time::Instant::now();
+            let t = bevy_platform::time::Instant::now();
             let hits = rays.iter().filter(|(a, b)| world.ray(*a, *b).is_some()).count();
             let ray = t.elapsed().as_secs_f64() * 1e9 / rays.len() as f64;
             let (mut scratch, mut contacts) = (Vec::new(), Vec::new());
-            let t = std::time::Instant::now();
+            let t = bevy_platform::time::Instant::now();
             for p in &bodies {
                 let mut pos = *p;
                 depenetrate(&mut world, &mut scratch, &mut pos, 0.5, 0.35, &mut contacts);

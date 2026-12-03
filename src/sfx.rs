@@ -1313,7 +1313,7 @@ mod tests {
             .init_asset::<Pcm>()
             .init_asset_loader::<PcmLoader>();
         let handle: Handle<Pcm> = app.world().resource::<AssetServer>().load("sfx/step.ogg");
-        let start = std::time::Instant::now();
+        let start = bevy::platform::time::Instant::now();
         while app.world().resource::<Assets<Pcm>>().get(&handle).is_none() {
             assert!(start.elapsed().as_secs() < 10, "not loaded");
             app.update();

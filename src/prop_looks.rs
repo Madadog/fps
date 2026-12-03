@@ -121,7 +121,16 @@ pub fn make_array(mut tiles: ResMut<TileArray>, mut images: ResMut<Assets<Image>
         data.extend(chain);
         levels = count;
     }
-    let size = Extent3d { width: w, height: h, depth_or_array_layers: tiles.layers.len() as u32 };
+    // (One more, grey and never drawn, if they come to a multiple of six:
+    // WebGL, which the game's drawn with in a browser, is told nothing of
+    // what a texture's for, and wgpu takes six layers or a multiple for
+    // the faces of cubes.)
+    let mut layers = tiles.layers.len() as u32;
+    if layers.is_multiple_of(6) {
+        data.extend(crate::textures::mip_chain(&grey, (w as usize, h as usize), true).0);
+        layers += 1;
+    }
+    let size = Extent3d { width: w, height: h, depth_or_array_layers: layers };
     let mut array = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::RENDER_WORLD);
     array.data = Some(data);
     array.texture_descriptor.mip_level_count = levels;
@@ -591,7 +600,7 @@ mod tests {
         };
         let array = tiles.array.clone();
         app.insert_resource(tiles);
-        let start = std::time::Instant::now();
+        let start = bevy::platform::time::Instant::now();
         while !app.world().resource::<TileArray>().made {
             assert!(start.elapsed().as_secs() < 10, "the array was never made");
             app.update();

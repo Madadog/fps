@@ -7248,7 +7248,7 @@ fn load(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials:
     commands.insert_resource(assets(&mut |m| meshes.add(m), &mut |m| materials.add(m)));
     let made = Arc::new(OnceLock::new());
     let to = made.clone();
-    std::thread::spawn(move || {
+    procedural::threads::spawn(move || {
         let built: Vec<Vec<Part>> = BUILDS.iter().map(|build| build()).collect();
         let shells = std::array::from_fn(|k| {
             // (Fewer for the motorcycle and the skateboard: they're small.)
@@ -7305,7 +7305,7 @@ fn wrecks(
 fn assets(mesh: &mut impl FnMut(Mesh) -> Handle<Mesh>, material: &mut impl FnMut(StandardMaterial) -> Handle<StandardMaterial>) -> VehicleAssets {
     // (Each model built on a thread of its own: together they'd take a
     // tenth of a second of the game's start, most of it the arthropod's.)
-    let built: Vec<Vec<Part>> = std::thread::scope(|s| {
+    let built: Vec<Vec<Part>> = procedural::threads::scope(|s| {
         let builds: Vec<_> = BUILDS.iter().map(|&build| s.spawn(build)).collect();
         builds.into_iter().map(|b| b.join().expect("a vehicle's model")).collect()
     });

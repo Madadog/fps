@@ -11,12 +11,24 @@ members = ["crates/procedural", "crates/presets"]
 # (`cargo test`, `cargo clippy` and the rest take in all three.)
 default-members = [".", "crates/procedural", "crates/presets"]
 
+[features]
+# For a browser: drawn with WebGPU, where the browser has it, rather than
+# WebGL 2 (which every browser has, but with one light's shadows on the
+# sun's and one lamp's at most). tools/web.sh builds both.
+webgpu = ["bevy/webgpu"]
+
 [dependencies]
 bevy = "0.20.1"
 bevy_egui = "0.43"
 rapier3d = { version = "0.36", features = ["profiler"] }
 procedural = { path = "crates/procedural", features = ["bevy"] }
 presets = { path = "crates/presets" }
+
+# In a browser (tools/web.sh): its store for the page, its clock (Bevy has
+# both crates already).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["Document", "Element", "Storage", "Window"] }
+js-sys = "0.3"
 
 # Bevy is very slow without optimizations; keep our own crate quick to compile
 # but optimize all dependencies.
@@ -32,4 +44,16 @@ opt-level = 3
 opt-level = 1
 
 [profile.release.build-override]
+opt-level = 3
+
+# The game for a browser (tools/web.sh): small before quick, since it's all
+# sent to whoever plays (and a file there can't be over 100 MB).
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.web.build-override]
 opt-level = 3

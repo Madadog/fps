@@ -1498,7 +1498,8 @@ fn menu_buttons(
         if current.is_some() && ui.add(egui::Button::new("Resume").min_size([90.0, 28.0].into())).clicked() {
             game.menu_open = false;
         }
-        quit = ui.add(egui::Button::new("Quit").min_size([70.0, 28.0].into())).clicked();
+        // (Not in a browser: the page is shut instead.)
+        quit = !cfg!(target_arch = "wasm32") && ui.add(egui::Button::new("Quit").min_size([70.0, 28.0].into())).clicked();
         if game.menu_tab.settings() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let reset = ui.add(egui::Button::new("Reset settings to defaults").min_size([0.0, 28.0].into()));

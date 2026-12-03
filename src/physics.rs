@@ -1744,7 +1744,7 @@ impl Physics {
         if dt <= 0.0 {
             return;
         }
-        let started = std::time::Instant::now();
+        let started = bevy::platform::time::Instant::now();
         let mut took = Timings::default();
         self.pulling = 0.0;
         self.warped.clear();
@@ -2351,7 +2351,7 @@ impl Physics {
         if self.field.level() {
             return;
         }
-        let started = std::time::Instant::now();
+        let started = bevy::platform::time::Instant::now();
         let half = self.world.integration_parameters.dt * 0.5;
         let falls = |b: &RigidBody| b.is_dynamic() && !b.is_sleeping() && b.gravity_scale() != 0.0;
         self.pulled.extend(self.world.bodies.iter().filter(|(_, b)| falls(b)).map(|(h, b)| (h, b.user_force())));
@@ -2564,7 +2564,7 @@ impl Physics {
 }
 
 /// Says how long the world's meshes took to set up.
-struct Timer(std::time::Instant, usize);
+struct Timer(bevy::platform::time::Instant, usize);
 
 impl Drop for Timer {
     fn drop(&mut self) {
@@ -2588,7 +2588,7 @@ fn each<T: Sync, R: Send>(things: &[T], threaded: bool, work: impl Fn(&T) -> R +
             made.push((k, work(thing)));
         }
     };
-    let mut made: Vec<(usize, R)> = std::thread::scope(|s| {
+    let mut made: Vec<(usize, R)> = procedural::threads::scope(|s| {
         let at_work: Vec<_> = (0..threads).map(|_| s.spawn(turn)).collect();
         at_work.into_iter().flat_map(|w| w.join().expect("the world's surfaces made")).collect()
     });
@@ -2604,7 +2604,7 @@ fn each<T: Sync, R: Send>(things: &[T], threaded: bool, work: impl Fn(&T) -> R +
 /// all told), so they're made a plot to a thread on as many as there are to
 /// spare, and it can be asked for off the main one.
 pub fn world_colliders(tris: &[[Vec3; 3]]) -> Vec<(IVec2, Collider)> {
-    let _timer = Timer(std::time::Instant::now(), tris.len());
+    let _timer = Timer(bevy::platform::time::Instant::now(), tris.len());
     let mut plots: std::collections::HashMap<IVec2, Vec<[Vec3; 3]>> = default();
     for t in tris {
         plots.entry(plot_of(t)).or_default().push(*t);

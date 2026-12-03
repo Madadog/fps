@@ -608,18 +608,18 @@ mod timing {
     #[test]
     #[ignore]
     fn how_long_the_city_takes() {
-        let t = std::time::Instant::now();
+        let t = bevy_platform::time::Instant::now();
         let w = super::super::Preset::City.generate().unwrap();
         let indoors = w.nav.indoor.iter().filter(|i| **i).count();
         eprintln!("city preset: {:.0} ms, {} nodes ({indoors} indoors), {} edges", t.elapsed().as_secs_f32() * 1000.0, w.nav.nodes.len(), w.nav.edges.len());
         if let Some(l) = &w.lightmap {
             eprintln!("  lightmap {}x{}, {} patches, {:.2} m a texel, baked in {:.0} ms; {} lamps", l.width, l.height, l.patches, l.texel, l.ms, w.lamps.len());
         }
-        let t = std::time::Instant::now();
+        let t = bevy_platform::time::Instant::now();
         let w = super::super::Preset::Valley.generate().unwrap();
         let indoors = w.nav.indoor.iter().filter(|i| **i).count();
         eprintln!("valley preset: {:.0} ms, {} nodes ({indoors} indoors), {} edges", t.elapsed().as_secs_f32() * 1000.0, w.nav.nodes.len(), w.nav.edges.len());
-        let t = std::time::Instant::now();
+        let t = bevy_platform::time::Instant::now();
         let w = super::super::generate(&super::super::ProcSettings { kind: super::super::Kind::City, ..Default::default() }, 4).unwrap();
         let indoors = w.nav.indoor.iter().filter(|i| **i).count();
         eprintln!("city seed 4: {:.0} ms, {} nodes ({indoors} indoors), {} edges", t.elapsed().as_secs_f32() * 1000.0, w.nav.nodes.len(), w.nav.edges.len());
@@ -633,7 +633,7 @@ mod timing {
                 if w.nav.indoor[a] || w.nav.indoor[b] != inside || w.nav.nodes[a].distance(w.nav.nodes[b]) > 120.0 {
                     continue;
                 }
-                let t = std::time::Instant::now();
+                let t = bevy_platform::time::Instant::now();
                 let path = w.nav.path(a as u32, b as u32);
                 let ms = t.elapsed().as_secs_f32() * 1000.0;
                 std::hint::black_box(path);

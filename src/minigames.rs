@@ -750,6 +750,10 @@ impl Records {
         if let Some(file) = var("MAZE_RECORDS") {
             return Some(file);
         }
+        // (In a browser, the name they're kept under in its store.)
+        if cfg!(target_arch = "wasm32") {
+            return Some(PathBuf::from("maze/leaderboards.txt"));
+        }
         let data = if cfg!(windows) {
             var("APPDATA")
         } else if cfg!(target_os = "macos") {
@@ -763,7 +767,7 @@ impl Records {
     /// Those saved in `file` (none yet, if it's not there or can't be
     /// read), and saved there from now on.
     pub fn kept_in(file: PathBuf) -> Records {
-        let boards = std::fs::read_to_string(&file).map(|text| Records::read(&text)).unwrap_or_default();
+        let boards = saved(&file).map(|text| Records::read(&text)).unwrap_or_default();
         Records { boards, file: Some(file) }
     }
 
@@ -830,16 +834,38 @@ impl Records {
     /// [`Records::place`], and the boards saved if that changed them.
     fn enter(&mut self, board: Board, entry: Entry) -> Option<usize> {
         let at = self.place(board, entry)?;
-        if let Some(file) = &self.file {
-            // (Whole or not at all: written beside it, then put in its place.)
-            let beside = file.with_extension("new");
-            let saved = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&beside, self.written())).and_then(|_| std::fs::rename(&beside, file));
-            if let Err(why) = saved {
-                warn!("the leaderboards can't be saved to {}: {why}", file.display());
-            }
+        if let Some(file) = &self.file
+            && let Err(why) = save(file, &self.written())
+        {
+            warn!("the leaderboards can't be saved to {}: {why}", file.display());
         }
         Some(at)
     }
+}
+
+/// What's saved in `file`, if it's there and can be read.
+#[cfg(not(target_arch = "wasm32"))]
+fn saved(file: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(file).ok()
+}
+
+/// `text` saved in `file`, whole or not at all: written beside it, then put
+/// in its place.
+#[cfg(not(target_arch = "wasm32"))]
+fn save(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let beside = file.with_extension("new");
+    file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&beside, text)).and_then(|_| std::fs::rename(&beside, file))
+}
+
+/// (In a browser: its store for the page, `file` the name there.)
+#[cfg(target_arch = "wasm32")]
+fn saved(file: &std::path::Path) -> Option<String> {
+    crate::web::kept(&file.to_string_lossy())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save(file: &std::path::Path, text: &str) -> Result<(), String> {
+    crate::web::keep(&file.to_string_lossy(), text)
 }
 
 /// The settings a minigame's played with are its own (as the game comes:

@@ -1048,7 +1048,7 @@ pub(crate) fn simulate(
         state.physics.put_apart(Vec::new());
         let (made, (tris, apart)) = (Arc::new(OnceLock::new()), world.still_apart(physics::APART));
         let to = made.clone();
-        std::thread::spawn(move || {
+        procedural::threads::spawn(move || {
             let _ = to.set((physics::world_colliders(&tris), physics::world_colliders(&apart)));
         });
         state.surfaces = Some(made);
@@ -1829,7 +1829,7 @@ mod tests {
             for (k, e) in made.iter().enumerate() {
                 w.resource_mut::<Props>().hits.push((*e, Vec3::ZERO, Vec3::X, 1000.0 + k as f32));
             }
-            let t = std::time::Instant::now();
+            let t = bevy::platform::time::Instant::now();
             w.run_system_once(break_props).unwrap();
             eprintln!("round {round}: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
         }

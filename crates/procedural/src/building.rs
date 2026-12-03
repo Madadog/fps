@@ -344,7 +344,7 @@ const TEXELS: f32 = 120_000.0;
 pub fn raise_all(buildings: &[Building]) -> Vec<Raised> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16).min(buildings.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut done: Vec<(usize, Raised)> = std::thread::scope(|scope| {
+    let mut done: Vec<(usize, Raised)> = crate::threads::scope(|scope| {
         let at_work: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {

@@ -231,16 +231,16 @@ mod tests {
             let frames = 30;
             for k in 1..=frames {
                 let t = k as f32 / 60.0;
-                let clock = std::time::Instant::now();
+                let clock = bevy::platform::time::Instant::now();
                 floor.surface(t, &mut heights, &mut slopes);
                 took[0] += clock.elapsed().as_secs_f64();
-                let clock = std::time::Instant::now();
+                let clock = bevy::platform::time::Instant::now();
                 world.move_floor(&heights);
                 took[1] += clock.elapsed().as_secs_f64();
-                let clock = std::time::Instant::now();
+                let clock = bevy::platform::time::Instant::now();
                 reshape(&mut mesh, &heights, &slopes);
                 took[2] += clock.elapsed().as_secs_f64();
-                let clock = std::time::Instant::now();
+                let clock = bevy::platform::time::Instant::now();
                 physics.put_floor(Some((floor, &heights)), (t, 1.0 / 60.0));
                 took[3] += clock.elapsed().as_secs_f64();
             }

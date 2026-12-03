@@ -339,7 +339,7 @@ pub fn bake(b: &mut Builder) -> Option<Baked> {
 /// big as that takes), worked out over `threads` threads (one: on this
 /// one).
 pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> {
-    let clock = std::time::Instant::now();
+    let clock = bevy_platform::time::Instant::now();
     let lights = std::mem::take(&mut b.lights);
     if lights.lamps.is_empty() {
         return None;
@@ -397,7 +397,7 @@ pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> 
     };
     let found: Vec<Option<(Vec3, Vec3, u32)>> = match threads {
         0 | 1 => spaces_of(&faces),
-        _ => std::thread::scope(|scope| {
+        _ => crate::threads::scope(|scope| {
             let handles: Vec<_> = faces.chunks(faces.len().div_ceil(threads).max(1)).map(|chunk| scope.spawn(|| spaces_of(chunk))).collect();
             handles.into_iter().flat_map(|h| h.join().expect("a baking thread")).collect()
         }),
@@ -505,7 +505,7 @@ pub fn bake_within(b: &mut Builder, most: f32, threads: usize) -> Option<Baked> 
     // (Every so many to each thread: they're biggest first.)
     let filled: Vec<Vec<(usize, Vec<u32>)>> = match threads {
         0 | 1 => vec![order.iter().map(|&k| (k, fill(&patches[k]))).collect()],
-        _ => std::thread::scope(|scope| {
+        _ => crate::threads::scope(|scope| {
             let (order, fill, patches) = (&order, &fill, &patches);
             let handles: Vec<_> = (0..threads).map(|t| scope.spawn(move || order.iter().skip(t).step_by(threads).map(|&k| (k, fill(&patches[k]))).collect::<Vec<_>>())).collect();
             handles.into_iter().map(|h| h.join().expect("a baking thread")).collect()

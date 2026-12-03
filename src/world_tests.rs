@@ -102,7 +102,7 @@ mod mountain {
     fn how_long_walking_on_ten_kilometres_takes() {
         // A body walking up the road at the foot of the highest mountain.
         use crate::player::{MoveInput, Player, step};
-        let t = std::time::Instant::now();
+        let t = bevy::platform::time::Instant::now();
         let w = mountain(&MountainSettings { height: 10_000.0, ..MountainSettings::default() }, 1);
         eprintln!("made in {:.0} ms, {} triangles, cell {:.0} m", t.elapsed().as_secs_f64() * 1000.0, w.collision.len(), w.cell);
         let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
@@ -110,7 +110,7 @@ mod mountain {
         let mut p = Player::default();
         let at = w.nav.nodes[w.start as usize];
         p.place(at + Vec3::Y, Vec3::Z);
-        let t = std::time::Instant::now();
+        let t = bevy::platform::time::Instant::now();
         for _ in 0..600 {
             step(&mut p, &mut world, &settings, MoveInput { dir: Vec2::new(0.0, 1.0), ..MoveInput::default() }, 1.0 / 60.0);
         }

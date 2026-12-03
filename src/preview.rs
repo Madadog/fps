@@ -89,7 +89,7 @@ fn redraw(time: Res<Time>, game: Res<GameState>, settings: Res<MazeSettings>, mu
     preview.since += time.delta_secs();
     if preview.busy && preview.since >= SETTLE && preview.since - time.delta_secs() < SETTLE {
         let (slot, asked, settings) = (preview.slot.clone(), preview.asked, settings.clone());
-        std::thread::spawn(move || {
+        procedural::threads::spawn(move || {
             let picture = draw(&settings);
             if let Ok(mut s) = slot.lock() {
                 *s = Some((asked, picture));

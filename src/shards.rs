@@ -376,12 +376,12 @@ mod timing {
         use crate::physics::Shape;
         for shape in [Shape::Ball(1.0), Shape::Box(Vec3::ONE), Shape::Capsule(0.4, 1.0), Shape::Wedge(Vec3::new(1.0, 1.0, 3.0))] {
             let parts = super::tests::surface(shape);
-            let t = std::time::Instant::now();
+            let t = bevy::platform::time::Instant::now();
             let p = shatter(&parts, 14, 1);
             eprintln!("{shape:?}: {} pieces in {:.2} ms", p.len(), t.elapsed().as_secs_f64() * 1000.0);
         }
         let parts = super::tests::surface(Shape::Box(Vec3::ONE));
-        let t = std::time::Instant::now();
+        let t = bevy::platform::time::Instant::now();
         let p = panels(&parts, Vec3::ONE, 0.06, [Some(Vec3::X), Some(Vec3::Z), Some(Vec3::X), Some(Vec3::X), Some(Vec3::X), Some(Vec3::X)]);
         eprintln!("crate walls: {} in {:.2} ms", p.len(), t.elapsed().as_secs_f64() * 1000.0);
     }

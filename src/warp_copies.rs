@@ -773,7 +773,7 @@ fn copy(
     (main, peeks): (Query<&GlobalTransform, (With<MainCamera>, Without<Double>)>, Query<(&GlobalTransform, &RenderLayers), (With<Peek>, Without<Double>)>),
     readiness: Option<Res<Readiness>>,
 ) {
-    let begun = std::time::Instant::now();
+    let begun = bevy::platform::time::Instant::now();
     let warps = &world.warps;
     let on = settings.on && !warps.is_empty();
     if !on && doubles.is_empty() {

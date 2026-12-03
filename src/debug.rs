@@ -1032,8 +1032,8 @@ fn onlook(
 
 /// Real seconds since this was first asked (the `wall` log field).
 fn wall() -> f64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+    static START: std::sync::OnceLock<bevy::platform::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(bevy::platform::time::Instant::now).elapsed().as_secs_f64()
 }
 
 /// Processor seconds the game's taken so far, all its threads (on Linux;

@@ -2643,7 +2643,7 @@ mod tests {
                     if frame >= 60 {
                         site.w.resource_mut::<Player>().yaw += 0.015;
                     }
-                    let now = std::time::Instant::now();
+                    let now = bevy::platform::time::Instant::now();
                     site.frames(1);
                     times.push(now.elapsed().as_secs_f64() * 1000.0);
                 }

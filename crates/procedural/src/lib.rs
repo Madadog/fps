@@ -56,6 +56,7 @@ pub mod structures;
 pub mod surf;
 mod terrain;
 mod testbed;
+pub mod threads;
 mod valley;
 pub mod warp;
 mod waves;

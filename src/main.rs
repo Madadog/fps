@@ -55,12 +55,14 @@ mod vehicles;
 mod warp_copies;
 mod warp_view;
 mod warps;
+#[cfg(target_arch = "wasm32")]
+mod web;
 mod windows;
 #[cfg(test)]
 mod world_tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use bevy::platform::time::Instant;
 
 use bevy::audio::{AudioPlugin, SpatialScale};
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
@@ -84,13 +86,17 @@ fn main() {
     let run = debug::Run::from_env();
     let silent = run.as_ref().is_some_and(|r| !r.sound());
     let plugins = DefaultPlugins
-        .set(WindowPlugin { primary_window: Some(Window { title: "Polyhedral maze".into(), ..default() }), ..default() })
+        .set(WindowPlugin { primary_window: Some(window()), ..default() })
         // Sounds fade with the square of distance; shrinking the world for
         // the mixer lets them carry about 20 m.
         .set(AudioPlugin {
             default_spatial_scale: SpatialScale::new(sfx::SPATIAL_SCALE),
             global_volume: if silent { bevy::audio::GlobalVolume::new(bevy::audio::Volume::SILENT) } else { default() },
         });
+    // (In a browser what's in `assets` is fetched, each thing once: nothing
+    // there has a `.meta` beside it to be asked for and not found.)
+    #[cfg(target_arch = "wasm32")]
+    let plugins = plugins.set(AssetPlugin { meta_check: bevy::asset::AssetMetaCheck::Never, ..default() });
     let plugins = match &run {
         Some(run) => run.plugins(plugins),
         None => plugins,
@@ -146,8 +152,24 @@ fn main() {
         .add_systems(PreUpdate, click_aside.after(bevy::input::InputSystems))
         .add_systems(EguiPrimaryContextPass, ui::ui)
         .add_plugins(debug::DebugPlugin);
-    let exit = app.run();
-    leave(app, exit);
+    // (In a browser the game goes on after `run` is back, the page's to
+    // end.)
+    #[cfg(target_arch = "wasm32")]
+    app.add_plugins(web::WebPlugin).run();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let exit = app.run();
+        leave(app, exit);
+    }
+}
+
+/// The game's window; in a browser, the page's canvas (`#game`), as big as
+/// what it's in.
+fn window() -> Window {
+    let window = Window { title: "Polyhedral maze".into(), ..default() };
+    #[cfg(target_arch = "wasm32")]
+    let window = Window { canvas: Some("#game".into()), fit_canvas_to_parent: true, ..window };
+    window
 }
 
 /// The game's over: the app's dropped (what it holds open is written out),
@@ -156,6 +178,7 @@ fn main() {
 /// being compiled on other threads (there are some for a good while after a
 /// world's made), and it falls over: a segfault as the game shuts, and a
 /// core dump of all it had in memory.
+#[cfg(not(target_arch = "wasm32"))]
 fn leave(app: App, exit: AppExit) -> ! {
     drop(app);
     let code = match exit {
@@ -1473,7 +1496,11 @@ struct Beacon(f32);
 
 pub fn random_seed() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    #[cfg(not(target_arch = "wasm32"))]
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    // (A browser has no such clock for the game: its own, in ms.)
+    #[cfg(target_arch = "wasm32")]
+    let nanos = web::now().wrapping_mul(1_000_003);
     let mut rng = maze::Rng::new(nanos ^ COUNTER.fetch_add(0x9E37_79B9, Ordering::Relaxed));
     rng.next_u64() % 1_000_000_000
 }
@@ -1745,7 +1772,7 @@ pub(crate) fn regenerate(
         _ => Vec::new(),
     };
     let water = edged::Look::Plain(assets.procedural[Mat::Water as usize].clone());
-    let parts: Vec<_> = std::thread::scope(|s| {
+    let parts: Vec<_> = procedural::threads::scope(|s| {
         let at_work: Vec<_> = surfaces
             .into_iter()
             .filter(|(buf, _)| !buf.indices.is_empty())

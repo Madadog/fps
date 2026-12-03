@@ -19,6 +19,15 @@ stalker's, into `assets/entities`),
 and `sfx.py [NAME...]` makes
 the sounds in `assets/sfx` that it has recipes for (the same each time).
 
+And one that builds the game for a browser: `web.sh [-p] [OUT]` makes a
+folder to be served (the page from `web/index.html`, `assets`, and the game
+built twice with the `web` profile: drawn with WebGPU, and with WebGL 2 for
+browsers without it, where there's one light's shadows on the sun's and one
+lamp's at most); `-p` pushes it to the `gh-pages` branch, which GitHub Pages
+serves (https://madadog.github.io/fps/). What's different in a browser is in
+`src/web.rs` and `procedural::threads` (there are no threads: what's done on
+one elsewhere is done there and then).
+
 The scripts take these from the environment:
 
 - `CARGO_TARGET_DIR`: where cargo builds (else `target`). Pictures go in its
