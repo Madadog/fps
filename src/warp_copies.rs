@@ -714,7 +714,8 @@ fn seen_by(main: Option<Vec3>, eye: Vec3, peeks: &[(Vec3, RenderLayers)]) -> Ren
     if main_in && !peeks.iter().any(|p| inside(p.0)) {
         return RenderLayers::layer(AWAY_LAYER);
     }
-    let shared = RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER]);
+    // (And the layer the lights out of warps are on, which every camera has.)
+    let shared = RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER, crate::warp_view::LIT_LAYER]);
     let start = if main_in { RenderLayers::none() } else { RenderLayers::layer(SKY_LAYER) };
     peeks.iter().filter(|p| !inside(p.0)).fold(start, |l, (_, own)| l.union(&own.symmetric_difference(&own.intersection(&shared))))
 }
@@ -1133,7 +1134,7 @@ mod tests {
     #[test]
     fn the_body_and_its_copies_are_seen_by_every_camera_but_one_whose_eye_is_in_them() {
         let far_eye = Vec3::new(10.0, 1.7, 3.0);
-        let peek = |at: Vec3, k: usize| (at, RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER, 16 + k]));
+        let peek = |at: Vec3, k: usize| (at, RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER, crate::warp_view::LIT_LAYER, 16 + k]));
         let peeks = [peek(far_eye + Vec3::X * 0.01, 0), peek(Vec3::new(-20.0, 1.7, 0.0), 1)];
         // The main eye elsewhere: it and the onlookers see it, and the far
         // camera that isn't in it; not the one that is.

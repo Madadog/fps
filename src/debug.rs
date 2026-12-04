@@ -878,7 +878,7 @@ fn stage(
     let cams = cameras(&shot.preset);
     onlookers.any = !cams.is_empty();
     if onlookers.any {
-        commands.entity(camera).insert(RenderLayers::from_layers(&[0, FIRST_LAYER]));
+        commands.entity(camera).insert(RenderLayers::from_layers(&[0, FIRST_LAYER, crate::warp_view::LIT_LAYER]));
     }
     for (k, (name, from, to)) in cams.into_iter().enumerate() {
         let image = canvas(&mut images, ONLOOKER);
@@ -890,7 +890,7 @@ fn stage(
             projection,
             DistanceFog::default(),
             // (The warps' ends as flat, and the sky round the main eye.)
-            RenderLayers::from_layers(&[0, BODY_LAYER, crate::warp_view::AWAY_LAYER, crate::warp_view::SKY_LAYER, crate::warp_view::FLAT_LAYER]),
+            RenderLayers::from_layers(&[0, BODY_LAYER, crate::warp_view::AWAY_LAYER, crate::warp_view::SKY_LAYER, crate::warp_view::FLAT_LAYER, crate::warp_view::LIT_LAYER]),
             Transform::default(),
             Onlooker { name, from, to, image },
         ));

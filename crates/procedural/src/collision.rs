@@ -1015,6 +1015,21 @@ impl CollisionWorld {
 
     /// [`Self::raycast_static_tri`], as if there were no warps.
     fn static_tri_plain(&mut self, from: Vec3, to: Vec3) -> Option<(f32, Vec3, u32)> {
+        self.static_tri_where(from, to, false)
+    }
+
+    /// Whether the segment `from → to` crosses the front of any of the
+    /// world's triangles (the face its winding has: the one that's drawn),
+    /// as if there were no warps. Their backs don't count, though two lie
+    /// back to back (a floor with no thickness): from inside a wall, its
+    /// faces aren't in the way of what's seen.
+    pub fn faced(&mut self, from: Vec3, to: Vec3) -> bool {
+        self.static_tri_where(from, to, true).is_some()
+    }
+
+    /// [`Self::static_tri_plain`]; `fronts`: only triangles met from the
+    /// side their winding faces.
+    fn static_tri_where(&mut self, from: Vec3, to: Vec3, fronts: bool) -> Option<(f32, Vec3, u32)> {
         let d = to - from;
         let cell = 1.0 / self.inv_cell;
         // Clip the segment to the grid.
@@ -1066,7 +1081,10 @@ impl CollisionWorld {
                     && best.is_none_or(|(bt, ..)| t < bt)
                 {
                     let [a, b, c] = self.tris[ti];
-                    best = Some((t, (b - a).cross(c - a).normalize_or_zero(), ti as u32));
+                    let normal = (b - a).cross(c - a);
+                    if !fronts || normal.dot(d) < 0.0 {
+                        best = Some((t, normal.normalize_or_zero(), ti as u32));
+                    }
                 }
             }
             // A hit inside this cell can't be beaten by anything further on.

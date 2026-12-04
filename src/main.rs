@@ -58,6 +58,7 @@ mod tools;
 mod ui;
 mod vehicles;
 mod warp_copies;
+mod warp_light;
 mod warp_view;
 mod warps;
 #[cfg(target_arch = "wasm32")]
@@ -129,7 +130,7 @@ fn main() {
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
         .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin, ragdoll::RagdollPlugin))
         .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
-        .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin))
+        .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin, warp_light::WarpLightPlugin))
         .add_plugins(warp_copies::WarpCopiesPlugin)
         .add_plugins((facing::FacingPlugin, modes::ModePlugin, minigames::MinigamePlugin, edged::EdgedPlugin, tutorial::TutorialPlugin))
         .insert_resource(MazeSettings::default())

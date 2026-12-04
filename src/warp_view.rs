@@ -9,7 +9,11 @@
 //! the twin (its place and turn taken through the warp, [`beyond`]), with
 //! the main camera's projection but for its near plane, which is the twin's
 //! ([`clip_plane`]): nothing between it and the twin's opening is drawn (the
-//! wall the twin is flat on, the room behind that). It draws into a picture
+//! wall the twin is flat on, the room behind that); but with the camera
+//! right behind the twin and nothing there to be seen ([`bare`]), its near
+//! plane's left the main camera's own ([`View::plain`]: a slanted near
+//! plane right by the camera leaves the depth buffer too coarse far off).
+//! It draws into a picture
 //! [`ViewSettings::detail`] times the main view's size, and the end's
 //! [`Picture`] (a quad as big as the end, seen by the main camera alone)
 //! shows that picture where the quad is on the screen ([`PictureLook`]):
@@ -110,6 +114,10 @@ pub const SKY_LAYER: usize = 5;
 /// picture on: seen by the harness's onlookers, and by the other cameras
 /// only as it's put on their own layers too ([`flat_layers`]).
 pub const FLAT_LAYER: usize = 6;
+/// The lights shining out of warps ([`crate::warp_light`]): every camera
+/// sees by them, and nothing drawn is on it (so nothing casts a shadow in
+/// them but their own shades).
+pub const LIT_LAYER: usize = 7;
 /// The sky round the eye of the camera looking through a warp in slot `k`
 /// is on this layer plus `k`.
 const PEEK_LAYER: usize = 16;
@@ -134,6 +142,10 @@ const SMALLEST: f32 = 1e-4;
 /// for the depth buffer to tell from the flat look under it, which only the
 /// main camera doesn't see).
 const PULL_FAR: f32 = 4e-5;
+/// How near the plane it's cut off at (m) a camera looking through a warp
+/// may be for its near plane to be left the main camera's own, where
+/// nothing's drawn between it and that plane ([`bare`]): see [`View::plain`].
+const PLAIN: f32 = 0.6;
 /// How far ahead of an eye (m) a point must be to be put on its screen.
 const AHEAD: f32 = 1e-4;
 /// How many frames the pictures' look is drawn somewhere out of sight before
@@ -393,6 +405,10 @@ struct Kept {
 #[derive(Clone, Copy, Debug)]
 struct Live {
     end: Entity,
+    /// The end it looks out of, and whether its near plane's left the main
+    /// camera's own ([`View::plain`]).
+    exit: Entity,
+    plain: bool,
     slot: usize,
     far: Transform,
     clip: Vec4,
@@ -452,6 +468,14 @@ struct View {
     from: Option<usize>,
     far: Transform,
     clip: Vec4,
+    /// Its camera's near plane may be left the main camera's own, not
+    /// slanted along the end it looks out of: the camera's within [`PLAIN`]
+    /// of that end's plane, with nothing between to be seen ([`bare`]). (A
+    /// slanted near plane makes the depth buffer's steps far off the
+    /// coarser the nearer the camera is to it: with the eye in a warp's
+    /// opening, lamps flat on a ceiling, or an end flat on a wall, 15 m
+    /// beyond the far end were drawn through what they're on.)
+    plain: bool,
     scale: f32,
     pull: f32,
     eye: Vec3,
@@ -504,6 +528,26 @@ pub fn clip_plane(far: &Transform, exit: &Gate, behind: bool) -> Vec4 {
     // leave that be: a hair off square, it's taken.)
     let normal = if normal.x == 0.0 && normal.y == 0.0 { Vec3::new(1e-6, 0.0, normal.z) } else { normal };
     normal.extend(-distance)
+}
+
+/// Whether nothing's to be seen between a camera at `far` and the opening
+/// of `exit`, the end it looks out of, so that drawn with no near plane
+/// along the end its picture would be the same: the camera's within
+/// [`PLAIN`] of the end's plane, and no line from it to the opening meets a
+/// face of the world from in front, or a body (inside the wall the end is
+/// flat on, the wall's faces are seen from behind: not drawn).
+fn bare(world: &mut CollisionWorld, far: Vec3, exit: &Gate) -> bool {
+    if exit.front(far).abs() > PLAIN {
+        return false;
+    }
+    const ACROSS: [f32; 5] = [-0.98, -0.5, 0.0, 0.5, 0.98];
+    ACROSS.iter().all(|x| {
+        ACROSS.iter().all(|y| {
+            let to = exit.out(Vec3::new(x * exit.half.x, y * exit.half.y, 0.0));
+            // (Bodies: a plain ray, which stops just short of the end.)
+            !world.faced(far, to) && world.ray(far, to).is_none_or(|h| h.body.is_none())
+        })
+    })
 }
 
 /// How many times an end's picture is blown up about the eye (1, or more)
@@ -602,16 +646,17 @@ fn choose(world: &mut CollisionWorld, tf: &Transform, p: &PerspectiveProjection,
         }
     }
     seen.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let warps = &world.warps;
     let mut open: Vec<View> = Vec::with_capacity(seen.len());
     for (end, i, worth) in seen {
+        let warps = &world.warps;
         let (Some(g), Some(exit)) = (warps.gate(i).copied(), warps.gate(warps.gates()[i as usize].twin).copied()) else { continue };
         let far = beyond(&warps.map(i), tf);
         let local = g.local(eye);
         let clip = clip_plane(&far, &exit, local.z > 0.0);
+        let plain = bare(world, far.translation, &exit);
         // (Where it's seen on the screen, wanted only to see further.)
         let shown = if depth > 1 || left { within(&outline(&g, tf, lens, None), &SCREEN) } else { Vec::new() };
-        open.push(View { chain: Chain::of(end), gate: i, from: None, far, clip, scale: blown(local.z, near), pull: PULL, eye: local, worth, seen: shown });
+        open.push(View { chain: Chain::of(end), gate: i, from: None, far, clip, plain, scale: blown(local.z, near), pull: PULL, eye: local, worth, seen: shown });
     }
     // The worth most, one by one (the first of those worth the same), and
     // what's seen in each in turn.
@@ -671,7 +716,8 @@ fn further(world: &mut CollisionWorld, view: &View, k: usize, lens: Vec2) -> Vec
         let clip = clip_plane(&far, &twin, off > 0.0);
         let reach = g.corners().iter().map(|c| c.distance(at)).fold(0.0, f32::max);
         let pull = PULL.max(reach * PULL_FAR);
-        found.push(View { chain: view.chain.then(end), gate: j, from: Some(k), far, clip, scale: 1.0, pull, eye: g.local(at), worth, seen: part });
+        let plain = bare(world, far.translation, &twin);
+        found.push(View { chain: view.chain.then(end), gate: j, from: Some(k), far, clip, plain, scale: 1.0, pull, eye: g.local(at), worth, seen: part });
     }
     found
 }
@@ -926,8 +972,8 @@ pub(crate) fn layers(
         }
     }
     let wanted = match onlookers.main_sees {
-        true => RenderLayers::from_layers(&[0, FIRST_LAYER, BODY_LAYER, SKY_LAYER]),
-        false => RenderLayers::from_layers(&[0, FIRST_LAYER, SKY_LAYER]),
+        true => RenderLayers::from_layers(&[0, FIRST_LAYER, BODY_LAYER, SKY_LAYER, LIT_LAYER]),
+        false => RenderLayers::from_layers(&[0, FIRST_LAYER, SKY_LAYER, LIT_LAYER]),
     };
     for (e, l) in &mut main {
         match l {
@@ -960,6 +1006,7 @@ fn plan(
     (mut images, mut looks, mut meshes): (ResMut<Assets<Image>>, ResMut<Assets<PictureLook>>, ResMut<Assets<Mesh>>),
     main: Query<(Entity, &Transform, &Projection, &Camera, Option<&RenderLayers>), With<MainCamera>>,
     sky: Query<(Entity, &crate::sky::Body, &Mesh3d, &MeshMaterial3d<StandardMaterial>), Without<SkyCopy>>,
+    ends: Query<&Warp>,
 ) {
     let settings = settings.limited();
     plan.live.clear();
@@ -1034,7 +1081,7 @@ fn plan(
                 RenderTarget::Image(image.clone().into()),
                 Projection::Perspective(p.clone()),
                 DistanceFog::default(),
-                RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER, PEEK_LAYER + k]),
+                RenderLayers::from_layers(&[0, BODY_LAYER, AWAY_LAYER, LIT_LAYER, PEEK_LAYER + k]),
                 Transform::default(),
             ))
             .id();
@@ -1082,7 +1129,12 @@ fn plan(
         slots.slots[k].turn();
         // (Seen in the picture of the view it's seen from: that one's slot.)
         let viewer = v.from.and_then(|f| given.iter().position(|g| *g == Some(views[f].chain)));
-        plan.live.push(Live { end: v.chain.last(), slot: k, far: v.far, clip: v.clip, scale: v.scale, pull: v.pull, eye: v.eye, depth: v.chain.len, viewer });
+        // (A framed end's bars reach behind its plane, and would be seen
+        // across its opening: its near plane's kept along it.)
+        let exit = ends.get(v.chain.last()).ok().and_then(|w| w.twin);
+        let plain = v.plain && exit.is_some_and(|e| ends.get(e).is_ok_and(|w| !w.pair.frame));
+        let exit = exit.unwrap_or(Entity::PLACEHOLDER);
+        plan.live.push(Live { end: v.chain.last(), exit, plain, slot: k, far: v.far, clip: v.clip, scale: v.scale, pull: v.pull, eye: v.eye, depth: v.chain.len, viewer });
     }
     (plan.eye, plan.size) = (eye, size);
     if !settings.endless {
@@ -1144,7 +1196,9 @@ fn aim(
             camera.sub_camera_view = Some(whole);
         }
         *tf = live.far;
-        let far = PerspectiveProjection { near_clip_plane: live.clip, ..p.clone() };
+        // (Its near plane along the end it looks out of; or left as the
+        // main camera's, where that's all the same: `View::plain`.)
+        let far = if live.plain { p.clone() } else { PerspectiveProjection { near_clip_plane: live.clip, ..p.clone() } };
         seen.push(Eye { at: live.far.translation, frustum: far.compute_frustum(&GlobalTransform::from(live.far)) });
         *projection = Projection::Perspective(far);
         if let Some(fog) = fog {
@@ -1197,7 +1251,10 @@ fn show(
         // through warps, by slot.)
         let viewers = plan.live.iter().filter(|l| l.end == end).map(|l| l.viewer).chain(plan.kept.iter().filter(|k| k.end == end).map(|k| k.viewer));
         let (main, by): (Vec<_>, Vec<_>) = viewers.partition(Option::is_none);
-        let by: Vec<usize> = by.into_iter().flatten().collect();
+        // (Nor is it seen by a camera looking out of it with no near plane
+        // along it to cut it off: from behind, it would be all that's seen.)
+        let out = plan.live.iter().filter(|l| l.plain && l.exit == end).map(|l| l.slot);
+        let by: Vec<usize> = by.into_iter().flatten().chain(out).collect();
         match (flat_layers(!main.is_empty(), &by, count), layers) {
             (None, Some(_)) => {
                 commands.entity(surface).remove::<RenderLayers>();
@@ -1491,6 +1548,37 @@ mod tests {
         let square = door(Vec3::new(30.0, 1.1, -10.0), Vec3::Z);
         let clip = clip_plane(&far, &square, false);
         assert!(clip.x != 0.0 && (clip.w + 2.0 + CLIP).abs() < 1e-5, "{clip}");
+    }
+
+    #[test]
+    fn a_camera_near_the_end_it_looks_out_of_keeps_a_plain_near_plane_with_nothing_between() {
+        // The far end flat on a wall 0.4 m thick (its faces wound to face
+        // the rooms either side), 3 mm off it; the camera 0.2 m behind the
+        // end is inside the wall, the wall's faces seen from behind: bare.
+        let wall = |z: f32, n: f32| {
+            let (a, b, c, d) = (Vec3::new(-5.0, 0.0, z), Vec3::new(5.0, 0.0, z), Vec3::new(5.0, 4.0, z), Vec3::new(-5.0, 4.0, z));
+            if n > 0.0 { vec![[a, b, c], [a, c, d]] } else { vec![[a, c, b], [a, d, c]] }
+        };
+        let exit = door(Vec3::new(0.0, 1.1, 0.003), Vec3::Z);
+        let pairs = [(door(Vec3::new(0.0, 1.1, 50.0), Vec3::Z), exit)];
+        let thick: Vec<[Vec3; 3]> = wall(0.0, 1.0).into_iter().chain(wall(-0.4, -1.0)).collect();
+        let mut world = warped(thick.clone(), &pairs);
+        assert!(bare(&mut world, Vec3::new(0.3, 1.5, -0.2), &exit));
+        // Further back than the wall is thick, its other face is in the
+        // way; and further than `PLAIN`, it's not asked.
+        assert!(!bare(&mut world, Vec3::new(0.3, 1.5, -0.5), &exit));
+        assert!(!bare(&mut warped(Vec::new(), &pairs), Vec3::new(0.0, 1.5, -PLAIN - 0.1), &exit));
+        // A wall with no thickness, a face each way in one place: the one
+        // facing the camera is in the way, whichever a ray would meet.
+        let thin: Vec<[Vec3; 3]> = wall(0.0, 1.0).into_iter().chain(wall(0.0, -1.0)).collect();
+        assert!(!bare(&mut warped(thin, &pairs), Vec3::new(0.3, 1.5, -0.2), &exit));
+        let flipped: Vec<[Vec3; 3]> = wall(0.0, -1.0).into_iter().chain(wall(0.0, 1.0)).collect();
+        assert!(!bare(&mut warped(flipped, &pairs), Vec3::new(0.3, 1.5, -0.2), &exit));
+        // An end stood in the open: bare; with a box just behind it, not.
+        let mut open = warped(Vec::new(), &pairs);
+        assert!(bare(&mut open, Vec3::new(0.3, 1.5, -0.2), &exit));
+        open.boxes_mut().push(crate::collision::Obb { pos: Vec3::new(0.0, 1.1, -0.1), rot: Quat::IDENTITY, half: Vec3::new(0.3, 0.3, 0.05), vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 10.0, form: crate::collision::Form::Cuboid });
+        assert!(!bare(&mut open, Vec3::new(0.0, 1.1, -0.3), &exit));
     }
 
     #[test]

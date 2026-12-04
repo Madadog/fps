@@ -41,7 +41,19 @@ fn further(lamp: &Lamp) -> f32 {
 
 /// One of the pool's lights.
 #[derive(Component)]
-struct Pooled;
+pub(crate) struct Pooled;
+
+/// How far the light of `lamp` reaches (m), as a real light has it.
+pub(crate) fn reach(lamp: &Lamp) -> f32 {
+    REACH * further(lamp)
+}
+
+/// A real light as strong as `lamp`'s baked light (straight below it: see
+/// `procedural::lighting`), scaled by the setting `k`: how strong, what
+/// colour, and how far it reaches.
+pub(crate) fn real(lamp: &Lamp, k: f32) -> (f32, Color, f32) {
+    (4.0 * std::f32::consts::PI * std::f32::consts::PI * lamp.power * k, Color::linear_rgb(lamp.color[0], lamp.color[1], lamp.color[2]), reach(lamp))
+}
 
 /// The baked atlas as an image to go with [`bevy::pbr::Lightmap`]: packed
 /// shared-exponent floats, filtered (each patch has gutters).
@@ -121,11 +133,7 @@ fn pool(
     for (mut light, mut tf, mut vis) in &mut lights {
         match chosen.next() {
             Some(lamp) => {
-                // (Its light straight below as strong as the lamp's baked:
-                // see `procedural::lighting`.)
-                let intensity = 4.0 * std::f32::consts::PI * std::f32::consts::PI * lamp.power * settings.interior_lights;
-                let color = Color::linear_rgb(lamp.color[0], lamp.color[1], lamp.color[2]);
-                let range = REACH * further(lamp);
+                let (intensity, color, range) = real(lamp, settings.interior_lights);
                 if light.intensity != intensity || light.color != color || light.range != range {
                     (light.intensity, light.color, light.range) = (intensity, color, range);
                 }
