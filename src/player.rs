@@ -1543,6 +1543,14 @@ pub(crate) fn movement(
     tracker: Res<CellTracker>,
 ) {
     if !game.playing() {
+        // (No step's taken: the warp the last one went through isn't one
+        // gone through now. Left set, stopped in the very step it went
+        // through, as by a goal just beyond a warp, whatever asks after it
+        // took the body for going through again every frame: the weapon in
+        // the hand, turned with it each time.)
+        if player.warped.is_some() {
+            player.warped = None;
+        }
         return;
     }
     let dt = time.delta_secs().min(0.05);
@@ -3741,6 +3749,32 @@ mod tests {
         let p = w.resource::<Player>();
         let fell = Vec3::new(0.0, 30.0, 0.0) - p.pos;
         assert!((fell.y - 0.5).abs() < 0.05 && (p.pos.x - 2.0 / 60.0).abs() < 0.01 && p.pos.z.abs() < 1e-4, "at {}, going {}", p.pos, p.vel);
+    }
+
+    #[test]
+    fn a_warp_gone_through_isnt_gone_through_again_while_the_games_stopped() {
+        // Stopped in the step it went through a warp (a goal just out of
+        // the far end; the menu): by the next frame it's gone through
+        // nothing, though no step's taken.
+        use bevy::ecs::system::RunSystemOnce;
+        for won in [false, true] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<KeyCode>::default());
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(floor_world(None));
+            w.insert_resource(PlayerSettings::default());
+            w.insert_resource(GameState { menu_open: !won, win_dialog: won, ..default() });
+            w.insert_resource(CellTracker::default());
+            let map = Map { turn: Quat::from_rotation_y(1.0), shift: Vec3::X * 40.0 };
+            let at = Vec3::new(0.0, HALF + RADIUS, 0.0);
+            w.insert_resource(Player { pos: at, warped: Some(map), ..default() });
+            w.run_system_once(movement).unwrap();
+            let p = w.resource::<Player>();
+            assert!(p.warped.is_none() && p.pos == at, "won {won}: {:?} at {}", p.warped, p.pos);
+        }
     }
 
     #[test]

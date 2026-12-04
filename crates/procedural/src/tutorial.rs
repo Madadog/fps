@@ -275,13 +275,13 @@ fn ramp(b: &mut Builder, look: (Mat, LinearRgba), x: (f32, f32), base: f32, (z0,
     sheet(b, side, p(x.0, base, z1), Vec3::X * (x.1 - x.0), Vec3::Y * rise, Vec3::Z * (z1 - z0).signum(), true);
 }
 
-/// A board on a wall (or stood in the open), its face's middle at `at`,
-/// facing `normal` (level), `size` across and up, with what's written on
-/// it; the board's drawn, and solid. The face is set back in a frame of
-/// four bars round it, over a back of its own: nothing of it lies in the
-/// plane of anything else of it (a frame drawn under the face's edge
-/// showed through it from far off).
-fn sign(b: &mut Builder, at: Vec3, normal: Vec3, size: Vec2, title: &str, body: &str, letters: (f32, f32)) -> Sign {
+/// A board, its face's middle at `at`, facing `normal` (level), `size`
+/// across and up, with what's written on it; the board's drawn, and solid.
+/// The face is set back in a frame of four bars round it, over a back of
+/// its own: nothing of it lies in the plane of anything else of it (a frame
+/// drawn under the face's edge showed through it from far off). It's
+/// [`BACK`] deep behind its face: hung on a wall, that far off it ([`sign`]).
+fn board(b: &mut Builder, at: Vec3, normal: Vec3, size: Vec2, title: &str, body: &str, letters: (f32, f32)) -> Sign {
     let right = Vec3::Y.cross(normal).normalize();
     let (r, u) = (right * size.x * 0.5, Vec3::Y * size.y * 0.5);
     let dark = srgb(0.16, 0.2, 0.26);
@@ -295,20 +295,40 @@ fn sign(b: &mut Builder, at: Vec3, normal: Vec3, size: Vec2, title: &str, body: 
     Sign { at: at + normal * 0.01, right, up: Vec3::Y, size, title: title.to_string(), body: body.to_string(), letters }
 }
 
-/// How wide the frame round a sign's face is (m).
+/// How wide the frame round a sign's face is (m); how far behind its face
+/// a board's back is; and how far off its wall a board's back is hung.
 const FRAME: f32 = 0.06;
+const BACK: f32 = 0.08;
+const OFF: f32 = 0.01;
 
-/// A sign stood on the floor (at `floor`) on two legs, in the open: put
-/// ahead of whoever comes into a room and facing them, before what it's
-/// about (one on the wall they came in by is behind them, and isn't read).
-#[allow(clippy::too_many_arguments)]
-fn stood(b: &mut Builder, at: Vec3, floor: f32, normal: Vec3, size: Vec2, title: &str, body: &str, letters: (f32, f32)) -> Sign {
-    let right = Vec3::Y.cross(normal).normalize();
+/// A board hung on a wall: `on` is the point of the wall behind its
+/// middle, `normal` the way the wall faces. All of it is before the wall
+/// (its face put in the wall's own plane was drawn through by the wall,
+/// its back and its frame's were inside it).
+fn sign(b: &mut Builder, on: Vec3, normal: Vec3, size: Vec2, title: &str, body: &str, letters: (f32, f32)) -> Sign {
+    board(b, on + normal * (BACK + OFF), normal, size, title, body, letters)
+}
+
+/// How high over the floor the foot of a sign over the way is (m): walked
+/// under, and no higher than what's in the room is seen under it from
+/// where it's read; and how far into its room it stands (m): all of it in
+/// the view of whoever comes in by the door, looking straight ahead.
+const OVER: f32 = 2.4;
+const AHEAD: f32 = 7.0;
+
+/// A sign over the way into a room, on two posts: straight ahead of whoever
+/// comes in by the door at `door` (the middle of its foot, on the room's
+/// side of the wall, the room going on to -z) and facing them, its foot
+/// over their head. They walk under it; what the room has to show is seen
+/// under it and to either side (a board stood on the floor was either off
+/// to one side of the way in or in front of what it was about).
+fn over(b: &mut Builder, door: Vec3, size: Vec2, title: &str, body: &str, letters: (f32, f32)) -> Sign {
+    let at = door + Vec3::new(0.0, OVER + size.y * 0.5, -AHEAD);
     for side in [-1.0, 1.0] {
-        let foot = at - normal * 0.03 + right * (size.x * 0.5 - 0.4) * side;
-        b.beam(Mat::Plain, Vec3::new(foot.x, floor, foot.z), Vec3::new(foot.x, at.y - size.y * 0.5 - FRAME, foot.z), 0.05, srgb(0.3, 0.32, 0.36), true);
+        let x = at.x + (size.x * 0.5 + FRAME + 0.07) * side;
+        b.beam(Mat::Plain, Vec3::new(x, door.y, at.z - 0.03), Vec3::new(x, at.y + size.y * 0.5 + FRAME, at.z - 0.03), 0.07, srgb(0.3, 0.32, 0.36), true);
     }
-    sign(b, at, normal, size, title, body, letters)
+    board(b, at, Vec3::Z, size, title, body, letters)
 }
 
 pub fn generate() -> Result<World, String> {
@@ -380,12 +400,14 @@ pub fn generate() -> Result<World, String> {
     walk(&mut nav, p(0.0, 1.0, -62.0), false);
 
     // 4. Weapons: a target going back and forth, and crates in the doorway.
-    let (lo, hi) = (p(-8.0, up, -91.0), p(8.0, up + 6.0, -65.0));
-    let way = 4.0;
+    // (The way out is in line with the way in, and with the next room's
+    // middle: the target has the far wall to the left of it.)
+    let (lo, hi) = (p(-12.0, up, -91.0), p(4.0, up + 6.0, -65.0));
+    let way = 0.0;
     room(&mut b, lo, hi, hall, &[door(3, 0.0, up), door(2, way, up)]);
-    let (from, to) = (p(-7.0, up + 2.0, lo.z + 0.35), p(-0.6, up + 2.0, lo.z + 0.35));
+    let (from, to) = (p(-11.0, up + 2.0, lo.z + 0.35), p(-4.6, up + 2.0, lo.z + 0.35));
     b.beam(Mat::Plain, from + p(-0.5, 0.95, -0.1), to + p(0.5, 0.95, -0.1), 0.05, srgb(0.3, 0.32, 0.36), false);
-    let tally = sign(&mut b, p(-3.8, up + 4.0, lo.z), Vec3::Z, Vec2::new(2.4, 0.6), "Hits: 0", "", (0.26, small));
+    let tally = sign(&mut b, p(-7.8, up + 4.0, lo.z), Vec3::Z, Vec2::new(2.4, 0.6), "Hits: 0", "", (0.26, small));
     build.add(structures::stack(p(way, up, lo.z + 1.25), 2, 3, 1.2, Stuff::Crate, 0.0));
     signs.push(sign(&mut b, p(lo.x, up + 2.4, -72.0), Vec3::X, wide, "The pistol", "{Fire} shoots, {reload} reloads; hold {aim} to aim.\n\nThe target at the far end goes back and forth: hit it.\n\n{Next} and {previous} change weapon, as the number keys do.", (big, small)));
     signs.push(sign(&mut b, p(hi.x, up + 2.4, -80.0), Vec3::NEG_X, wide, "The gravity gun", "It's the other weapon you carry ({slot3}).\n\n{Alt} picks up what it's aimed at, from far off, and puts it down; {fire} throws it, or shoves what's ahead.\n\nThe crates are in the way of the door: clear them.", (big, small)));
@@ -415,10 +437,10 @@ pub fn generate() -> Result<World, String> {
             let corner = middle + deep + long * end;
             b.beam(Mat::Plain, corner + Vec3::Y * CASE.2, corner + Vec3::Y * CASE.3, 0.04, frame, false);
         }
-        let board = sign(&mut b, middle + deep + inward * 0.05 + Vec3::Y * (CASE.3 + 0.85), inward, Vec2::new(CASE.1 - 0.2, 1.25), name, "", (0.24, 0.1));
+        let board = board(&mut b, middle + deep + inward * 0.05 + Vec3::Y * (CASE.3 + 0.85), inward, Vec2::new(CASE.1 - 0.2, 1.25), name, "", (0.24, 0.1));
         cases.push(Case { name, at: middle + Vec3::Y * CASE.2, facing: inward, sign: board });
     }
-    signs.push(stood(&mut b, p(-2.4, up + 2.4, hi.z - 4.5), up, Vec3::Z, wide, "Creatures", "One of each kind that lives in the worlds, behind glass. These ones stay put; out there they don't.\n\nSome hunt you, some keep to themselves. Each has its name and its habits written over it.", (big, small)));
+    signs.push(over(&mut b, p(way, up, hi.z), Vec2::new(5.6, 2.2), "Creatures", "One of each kind that lives in the worlds, behind glass. These ones stay put; out there they don't.\n\nSome hunt you, some keep to themselves. Each has its name and its habits written over it.", (big, small)));
     areas.push(Area { name: "Creatures", lo, hi, entry: p(way, up, -94.0), lesson: Lesson::Plain });
     walk(&mut nav, p(way, up, -94.0), false);
     for row in 0..7 {
@@ -434,7 +456,7 @@ pub fn generate() -> Result<World, String> {
         ramp(&mut b, warm, (lo.x, hi.x), up, (z + 4.0, z), high);
         ramp(&mut b, warm, (lo.x, hi.x), up, (z - 4.0, z), high);
     }
-    let over = |z: f32| bumps.iter().map(|(at, high)| high * (1.0 - (z - at).abs() / 4.0)).fold(0.0, f32::max);
+    let risen = |z: f32| bumps.iter().map(|(at, high)| high * (1.0 - (z - at).abs() / 4.0)).fold(0.0, f32::max);
     for (k, z) in [-158.0, -166.0, -188.0, -196.0, -216.0, -223.0, -242.0f32].into_iter().enumerate() {
         let x = if k % 2 == 0 { -3.0 } else { 3.0 };
         b.post(Mat::Plain, Vec2::new(x, z), Vec2::X, Vec2::splat(0.3), up, up + 2.6, srgb(0.85, 0.35, 0.2), true);
@@ -447,7 +469,7 @@ pub fn generate() -> Result<World, String> {
     areas.push(Area { name: "Surfboard", lo, hi, entry: p(0.0, up, -143.0), lesson: Lesson::Surfboard });
     let mut z = -143.0;
     while z > lo.z + 1.0 {
-        walk(&mut nav, p(0.0, up + over(z), z), false);
+        walk(&mut nav, p(0.0, up + risen(z), z), false);
         z -= 12.0;
     }
     walk(&mut nav, p(0.0, up, lo.z + 1.5), false);
@@ -460,7 +482,7 @@ pub fn generate() -> Result<World, String> {
     block(&mut b, stone, p(lo.x, low, z0 - 10.0), p(hi.x, up, z0));
     let landing = lo.z + 12.0;
     b.decal(Mat::Plain, &[p(-6.0, low + 0.01, landing - 6.0), p(-6.0, low + 0.01, landing + 6.0), p(6.0, low + 0.01, landing + 6.0), p(6.0, low + 0.01, landing - 6.0)], Vec3::Y, srgb(0.92, 0.9, 0.3));
-    signs.push(stood(&mut b, p(-5.0, up + 2.3, z0 - 6.0), up, Vec3::Z, wide, "The hang glider", "{Glider} opens it, and folds it away. Run off the ledge, open it, and steer by looking: nose down to go faster, up to float.\n\nThe door is fifty metres below, at the far end. Without the glider the fall kills.\n\nIt's switched on for you in this room. Elsewhere: Settings, Mobility.", (big, small)));
+    signs.push(over(&mut b, p(0.0, up, z0), wide, "The hang glider", "{Glider} opens it, and folds it away. Run off the ledge, open it, and steer by looking: nose down to go faster, up to float.\n\nThe door is fifty metres below, at the far end. Without the glider the fall kills.\n\nIt's switched on for you in this room. Elsewhere: Settings, Mobility.", (big, small)));
     areas.push(Area { name: "Hang glider", lo, hi, entry: p(0.0, up, z0 - 2.0), lesson: Lesson::Glider });
     walk(&mut nav, p(0.0, up, z0 - 2.0), false);
     let edge = walk(&mut nav, p(0.0, up, z0 - 8.5), false);
@@ -489,7 +511,7 @@ pub fn generate() -> Result<World, String> {
     let rides_at = z0 - 13.0;
     // (Each with a straight run at the ramp.)
     let mut rides = vec![(Ride::Sedan, p(-4.0, low, rides_at), Vec3::NEG_Z), (Ride::Motorcycle, p(0.0, low, rides_at - 1.0), Vec3::NEG_Z), (Ride::Jeep, p(4.0, low, rides_at), Vec3::NEG_Z)];
-    signs.push(stood(&mut b, p(8.5, low + 2.3, z0 - 12.0), low, Vec3::Z, wide, "Vehicles", "{Use} gets in, stood beside a door, and out again. {Forward} and {back} drive, {left} and {right} steer, {jump} is the handbrake.\n\nThe gap ahead is too wide to jump on foot. Take a long run at the ramp.\n\nDidn't make it? Drive out by the ramp on the right and try again.", (big, small)));
+    signs.push(over(&mut b, p(0.0, low, z0), wide, "Vehicles", "{Use} gets in, stood beside a door, and out again. {Forward} and {back} drive, {left} and {right} steer, {jump} is the handbrake.\n\nThe gap ahead is too wide to jump on foot. Take a long run at the ramp.\n\nDidn't make it? Drive out by the ramp on the right and try again.", (big, small)));
     areas.push(Area { name: "Vehicles", lo, hi, entry: p(0.0, low, z0 - 2.0), lesson: Lesson::Plain });
     walk(&mut nav, p(0.0, low, z0 - 2.0), false);
     walk(&mut nav, p(0.0, low, z0 - 30.0), false);
@@ -506,11 +528,11 @@ pub fn generate() -> Result<World, String> {
     block(&mut b, stone, p(-8.0, low, middle - 8.0), p(8.0, top, middle + 8.0));
     b.decal(Mat::Plain, &[p(-5.0, top + 0.01, middle - 3.0), p(-5.0, top + 0.01, middle + 7.0), p(5.0, top + 0.01, middle + 7.0), p(5.0, top + 0.01, middle - 3.0)], Vec3::Y, srgb(0.92, 0.9, 0.3));
     rides.push((Ride::Helicopter, p(-13.0, low, z0 - 14.0), Vec3::NEG_Z));
-    signs.push(stood(&mut b, p(-5.0, low + 2.3, z0 - 9.0), low, Vec3::Z, wide, "The helicopter", "{Use} gets in. {Jump} climbs, once the rotor's had a moment to spin up; {walk} comes down. {Forward}, {back}, {left} and {right} tilt it the way to go, and the mouse turns it.\n\nFly it to the top of the column, forty metres up, and set it down there.", (big, small)));
+    signs.push(over(&mut b, p(0.0, low, z0), wide, "The helicopter", "{Use} gets in. {Jump} climbs, once the rotor's had a moment to spin up; {walk} comes down. {Forward}, {back}, {left} and {right} tilt it the way to go, and the mouse turns it.\n\nFly it to the top of the column, forty metres up, and set it down there.", (big, small)));
     for x in [-3.6, 3.6] {
         b.post(Mat::Plain, Vec2::new(x, middle - 7.4), Vec2::X, Vec2::splat(0.08), top, top + 1.2, srgb(0.3, 0.32, 0.36), true);
     }
-    signs.push(sign(&mut b, p(0.0, top + 2.7, middle - 7.4), Vec3::Z, Vec2::new(7.6, 3.2), "This is the end of the tutorial", "{Spawn_menu} opens the spawn menu: creatures, vehicles, props and tools, to put anywhere.\n\n{Menu} opens the main menu: generate a world there, or play a minigame.", (0.3, 0.19)));
+    signs.push(board(&mut b, p(0.0, top + 2.7, middle - 7.4), Vec3::Z, Vec2::new(7.6, 3.2), "This is the end of the tutorial", "{Spawn_menu} opens the spawn menu: creatures, vehicles, props and tools, to put anywhere.\n\n{Menu} opens the main menu: generate a world there, or play a minigame.", (0.3, 0.19)));
     areas.push(Area { name: "Helicopter", lo, hi, entry: p(0.0, low, z0 - 2.0), lesson: Lesson::Plain });
     walk(&mut nav, p(0.0, low, z0 - 2.0), false);
     walk(&mut nav, p(0.0, low, z0 - 20.0), false);
@@ -658,14 +680,54 @@ mod tests {
     }
 
     #[test]
+    fn the_signs_over_the_way_are_straight_ahead_and_walked_under() {
+        let (w, layout) = made();
+        let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+        for (room, title) in [(4, "Creatures"), (6, "The hang glider"), (7, "Vehicles"), (8, "The helicopter")] {
+            let (a, s) = (&layout.areas[room], layout.signs.iter().find(|s| s.title == title).expect(title));
+            // Facing whoever comes in, in line with the way in, far enough
+            // on to be seen whole from the door (an eye 1.6 m up, seeing
+            // 30 degrees up) and no further than is read from there.
+            let ahead = a.hi.z - s.at.z;
+            let (foot, top) = (s.at.y - s.size.y * 0.5 - a.entry.y, s.at.y + s.size.y * 0.5 - a.entry.y);
+            assert!(s.normal().dot(Vec3::Z) > 0.99 && (s.at.x - a.entry.x).abs() < 1e-3, "{title}");
+            assert!((top - 1.6) / ahead < 30f32.to_radians().tan() && ahead < 9.0, "{title}: {top} up, {ahead} on");
+            // Walked under, with a jump's room; nothing else of the room
+            // behind it from the door but what's over head height too.
+            assert!(foot > 2.3 && top + FRAME < a.hi.y - a.entry.y, "{title}");
+            let under = Vec3::new(s.at.x, a.entry.y, s.at.z);
+            for x in [-1.0, 0.0, 1.0] {
+                let from = Vec3::new(a.entry.x + x, a.entry.y + 0.1, a.hi.z - 0.2);
+                assert!(world.ray(from, under + Vec3::new(x, 0.1, -3.0)).is_none(), "{title}");
+                assert!(world.ray(from + Vec3::Y * 2.0, under + Vec3::new(x, 2.1, -3.0)).is_none(), "{title}");
+            }
+            // (Its board is solid, behind its face.)
+            let back = under - Vec3::Z * BACK * 0.5;
+            assert!(world.ray(back + Vec3::Y * 0.1, back + Vec3::Y * 5.0).is_some_and(|h| (0.1 + 4.9 * h.t - foot).abs() < 0.05), "{title}");
+        }
+    }
+
+    #[test]
     fn every_sign_is_in_a_room_and_says_something() {
-        let (_, layout) = made();
+        let (w, layout) = made();
         let all = layout.signs.iter().chain(layout.cases.iter().map(|c| &c.sign)).chain([&layout.target.tally]);
         for s in all {
             let before = s.at + s.normal() * 0.5;
             assert!(layout.areas.iter().any(|a| a.contains(before)), "{:?} at {}", s.title, s.at);
             assert!(!s.title.is_empty() && s.size.min_element() > 0.3 && (s.right.dot(s.up)).abs() < 1e-5);
         }
+        // A board on a wall is all before it: over its frame, the wall is
+        // further back than the board is deep.
+        let mut world = CollisionWorld::new(w.collision.clone(), w.cell);
+        let mut hung = 0;
+        for s in layout.signs.iter().chain([&layout.target.tally]) {
+            let beside = s.at + s.up * (s.size.y * 0.5 + 0.3) + s.normal() * 0.5;
+            if let Some(hit) = world.ray(beside, beside - s.normal()) {
+                assert!(hit.t > 0.5 + BACK, "{:?}: the wall {} behind its face", s.title, hit.t - 0.5);
+                hung += (hit.t < 0.5 + BACK + 0.05) as usize;
+            }
+        }
+        assert_eq!(hung, 8);
         assert!(layout.signs.last().unwrap().title.contains("end of the tutorial"));
         let last = &layout.signs.last().unwrap().body;
         assert!(last.contains("{Spawn_menu}") && last.contains("{Menu}"));
