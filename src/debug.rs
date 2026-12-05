@@ -247,7 +247,12 @@
 //!   name: creatures, wildlife, vehicles, weapons, supplies, props (or
 //!   physics), joints, tools; all: one every 20 frames from frame 80;
 //!   otherwise that of what spawn= picked), filter (typed in the spawn
-//!   menu's filter box)
+//!   menu's filter box), picker (wheel|list|grid: how the spawn tool's menu
+//!   looks; with weapon=spawn, spawnmenu=1 shows it, in the middle of the
+//!   screen, and press=Right@N opens it as right click does), pointer
+//!   (`X,Y>X2,Y2@FIRST-LAST/...`: egui's pointer moved over the screen, in
+//!   its points, over those frames), click (`X,Y@FRAME/...`: its button
+//!   down there on that frame and up on the next)
 //! * procedural: world (islands|descent|terrain|city|megastructure|course|
 //!   surf|skate|staircase|columns|mountain|waves|canyon|caves|castle|planetoids|flat|towers|proving, or preset:valley|preset:city|preset:tutorial for the hand-made ones; panes of
 //!   glass to break: world=preset:city eye=548,3.5,236 look=548,5,224 is
@@ -842,6 +847,7 @@ impl Plugin for DebugPlugin {
             // real ones would, before anything looks at them.
             .add_systems(Startup, controls)
             .add_systems(PreUpdate, (deaf.before(InputSystems), (fingers, pad).after(deaf).before(InputSystems), hold_keys.after(InputSystems)))
+            .add_systems(PreUpdate, pointer.in_set(bevy_egui::EguiInputSet::ReadBevyMessages))
             .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot), cut_nav.after(shoot), fell.after(shoot)))
             .add_systems(PostUpdate, onlook.after(crate::warp_view::layers).before(TransformSystems::Propagate));
     }
@@ -1159,6 +1165,36 @@ fn fingers(shot: Res<Shot>, mut touches: MessageWriter<TouchInput>) {
         let phase = if shot.frame == first { TouchPhase::Started } else if shot.frame == last { TouchPhase::Ended } else { TouchPhase::Moved };
         let share = if last > first { (shot.frame - first) as f32 / (last - first) as f32 } else { 0.0 };
         touches.write(TouchInput { phase, position: from.lerp(to, share), window: Entity::PLACEHOLDER, force: None, id: id as u64 });
+    }
+}
+
+/// The preset's pointer over egui's windows (`pointer`: where it is over
+/// which frames, moving from the one place to the other; `click`: its
+/// button down at a place on a frame, up on the next).
+fn pointer(shot: Res<Shot>, context: Query<Entity, With<bevy_egui::PrimaryEguiContext>>, mut events: MessageWriter<bevy_egui::input::EguiInputEvent>) {
+    use bevy_egui::egui;
+    let Ok(context) = context.single() else { return };
+    let place = |text: &str| text.split_once(',').and_then(|(x, y)| Some(egui::pos2(x.parse().ok()?, y.parse().ok()?)));
+    for path in shot.get("pointer").unwrap_or("").split('/') {
+        let Some((way, frames)) = path.split_once('@') else { continue };
+        let (from, to) = way.split_once('>').unwrap_or((way, way));
+        let (first, last) = frames.split_once('-').unwrap_or((frames, frames));
+        let (Some(from), Some(to), Ok(first), Ok(last)) = (place(from), place(to), first.parse::<u32>(), last.parse::<u32>()) else {
+            warn!("harness: no pointer in {path}");
+            continue;
+        };
+        if shot.frame >= first && shot.frame <= last {
+            let share = if last > first { (shot.frame - first) as f32 / (last - first) as f32 } else { 0.0 };
+            events.write(bevy_egui::input::EguiInputEvent { context, event: egui::Event::PointerMoved(from.lerp(to, share)) });
+        }
+    }
+    for click in shot.get("click").unwrap_or("").split('/') {
+        let Some((Some(pos), Ok(frame))) = click.split_once('@').map(|(at, frame)| (place(at), frame.parse::<u32>())) else { continue };
+        if shot.frame == frame || shot.frame == frame + 1 {
+            let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+            events.write(bevy_egui::input::EguiInputEvent { context, event: egui::Event::PointerMoved(pos) });
+            events.write(bevy_egui::input::EguiInputEvent { context, event: egui::Event::PointerButton { pos, button, pressed: shot.frame == frame, modifiers } });
+        }
     }
 }
 
@@ -1509,6 +1545,9 @@ fn apply_preset(
         if let Some(n) = shot.num(key) {
             *value = n != 0.0;
         }
+    }
+    if let Some(look) = shot.get("picker").and_then(crate::spawn::Look::named) {
+        spawn.picker.look = look;
     }
     // (The page of what's picked, unless one's asked for.)
     spawn.page = shot.get("page").and_then(SpawnPage::named).unwrap_or(SpawnPage::of(spawn.chosen));

@@ -101,7 +101,8 @@ fn take(
     }
     let right = game.aiming() && keys.just_pressed(Action::Alt);
     // (Driving one, right click is its special move.)
-    let tool = spawn.chosen == Spawnable::Possess && right && p.creature.is_none() && !settings.weapon.uses_right_click();
+    let button = crate::spawn::button(&settings, &player);
+    let tool = spawn.chosen == Spawnable::Possess && p.creature.is_none() && crate::spawn::button_free(&game, &settings, p) && keys.just_pressed(button);
     if (keys.just_pressed(Action::Possess) || tool) && player.free.is_some() {
         p.note = Some((crate::input::worded("Bring the free camera back first ({free_cam})"), 2.0));
     } else if (keys.just_pressed(Action::Possess) || tool) && !player.limp && !player.dead {

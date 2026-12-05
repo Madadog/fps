@@ -58,6 +58,18 @@
 //! there, and the world's pieces put up, cut and reshaped there. A joint's
 //! never made through one (it would reach right across the world).
 //!
+//! The spawn tool ([`Weapon::Spawner`], carried from the start): with it in
+//! hand, the trigger does all that right click does above (puts down what's
+//! picked, again and again while it's held; works the tool picked; drags a
+//! piece to size), the wireframe of where shows all the while, and right
+//! click opens its menu ([`Picker`]) in one of three looks ([`Look`]), to
+//! be switched between in the menu itself: a wheel round the pointer (the
+//! pages in a ring, the things on the page the pointer's on in a ring round
+//! that: hold the button, move out over one and let go, or click one), a
+//! list (the pages down the side, a box to type a name into, Enter taking
+//! the first found), or the grid of pictures the spawn menu is. Picking
+//! from the wheel or the list shuts it.
+//!
 //! Z takes back the last thing done: what was spawned (all of it, if
 //! several came at once), the joint made, the piece put up or taken down,
 //! the stroke of a brush, then the one before, and so on.
@@ -334,6 +346,7 @@ impl Spawnable {
         Spawnable::Loot(Loot::EVERY[16]),
         Spawnable::Loot(Loot::EVERY[17]),
         Spawnable::Loot(Loot::EVERY[18]),
+        Spawnable::Loot(Loot::EVERY[19]),
         Spawnable::Loot(Loot::EVERY[0]),
         Spawnable::Loot(Loot::EVERY[1]),
         Spawnable::Loot(Loot::EVERY[2]),
@@ -618,6 +631,79 @@ impl SpawnPage {
     }
 }
 
+/// How the spawn tool's menu looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Look {
+    /// The pages in a ring round the pointer, and round that the things on
+    /// the page the pointer's on (or went out through).
+    #[default]
+    Wheel,
+    /// The pages down the side, the things on the one picked in a list
+    /// beside them, and a box to find one by name.
+    List,
+    /// The spawn menu's own window: a grid of pictures.
+    Grid,
+}
+
+impl Look {
+    pub const ALL: [Look; 3] = [Look::Wheel, Look::List, Look::Grid];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Look::Wheel => "Wheel",
+            Look::List => "List",
+            Look::Grid => "Grid",
+        }
+    }
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Look::Wheel => "The pages in a ring round the pointer, their things in a ring round that: hold {alt}, move out over one and let go (or click it)",
+            Look::List => "The pages down the side and their things in a list: click one, or type a name and press Enter",
+            Look::Grid => "The spawn menu's window of pictures: a click picks, and it stays open till it's shut",
+        }
+    }
+
+    /// The one named `name` (by its start, any case).
+    pub fn named(name: &str) -> Option<Look> {
+        let name = name.to_lowercase();
+        Look::ALL.into_iter().find(|l| !name.is_empty() && l.name().to_lowercase().starts_with(&name))
+    }
+}
+
+/// The spawn tool's menu, opened by right click with the tool in hand.
+#[derive(Default)]
+pub struct Picker {
+    pub look: Look,
+    /// The tool's in hand, to be worked ([`wielded`]): as of this frame.
+    pub wielded: bool,
+    /// How long the menu's been open (s), and whether the button that
+    /// opened it has been held ever since.
+    pub open: f32,
+    pub held: bool,
+    /// The button's been let go after being held a while (true), or pressed
+    /// again (false): whatever the pointer's on is to be picked, and the
+    /// menu shut (the UI sees to it).
+    pub take: Option<bool>,
+    /// It's just been opened: where it goes is still to be settled (by the
+    /// UI, as it first shows it).
+    pub fresh: bool,
+    /// Where on the screen the menu's middle is (px): where the pointer was
+    /// as it opened (none: not known, the middle of the screen).
+    pub at: Option<Vec2>,
+    /// Where the pointer was as it opened: what it's over counts only once
+    /// it's moved from there.
+    pub from: Option<Vec2>,
+    /// It's just opened, or changed its look: the list's box is to be typed
+    /// in at once.
+    pub focus: bool,
+}
+
+/// The button that opened the wheel, held this long (s) and let go, takes
+/// what the pointer's on and shuts it; let go sooner, it was a click: the
+/// wheel stays open, to be clicked in.
+pub const FLICK: f32 = 0.22;
+
 /// The spawn menu remembers this many of the last things picked.
 pub const RECENT: usize = 6;
 
@@ -719,6 +805,8 @@ pub struct SpawnSettings {
     /// How many spawned things there are of each kind (as in
     /// [`Spawnable::ALL`]).
     pub counts: [usize; Spawnable::COUNT],
+    /// The spawn tool's menu.
+    pub picker: Picker,
 }
 
 impl Default for SpawnSettings {
@@ -770,6 +858,7 @@ impl Default for SpawnSettings {
             unmade: Vec::new(),
             note: None,
             counts: [0; Spawnable::COUNT],
+            picker: Picker::default(),
         }
     }
 }
@@ -917,14 +1006,15 @@ impl Plugin for SpawnPlugin {
             .add_systems(Startup, crate::rooms::through)
             .add_systems(
                 Update,
-                (keys, spawn, warp_tool, crate::rooms::work, crate::edit::work, crate::edit::solidify, preview, show_warp, crate::edit::show, crate::rooms::show).chain().after(PhysicsSet),
+                (keys, picker, spawn, warp_tool, crate::rooms::work, crate::edit::work, crate::edit::solidify, preview, show_warp, crate::edit::show, crate::rooms::show).chain().after(PhysicsSet),
             );
     }
 }
 
 /// Number keys pick and spawn at once while the menu is open; right click
 /// spawns what's picked while it isn't (unless what's in hand uses it), again
-/// and again while it's held.
+/// and again while it's held: or, with the spawn tool in hand, its trigger
+/// ([`button`]).
 #[allow(clippy::too_many_arguments)]
 fn keys(
     time: Res<Time>,
@@ -936,6 +1026,8 @@ fn keys(
     mut settings: ResMut<SpawnSettings>,
     mut wait: Local<f32>,
 ) {
+    settings.picker.wielded = game.playing() && wielded(&player_settings, &player) && possession.creature.is_none() && !player.in_death_cam();
+    let button = button(&player_settings, &player);
     if settings.pressed.is_none() && settings.readout.is_some() {
         settings.readout = None;
     }
@@ -964,7 +1056,7 @@ fn keys(
         }
     }
     // (Driving a creature, right click is its special move.)
-    let held = keys.pressed(Action::Alt) && right_click_free(&game, &player_settings, &possession);
+    let held = keys.pressed(button) && button_free(&game, &player_settings, &possession);
     // The tools act once a click (possessing, the hook, blinking and the
     // brushes see to their own); and a click builds one structure, or puts
     // up one piece of the world, however long it's held.
@@ -974,16 +1066,16 @@ fn keys(
     if settings.chosen.tool() || settings.chosen.single() {
         if !(settings.drag && settings.chosen.drags()) {
             settings.pressed = None;
-            if held && keys.just_pressed(Action::Alt) {
+            if held && keys.just_pressed(button) {
                 (settings.request, settings.used) = (Some(settings.chosen), true);
             }
-        } else if held && keys.just_pressed(Action::Alt) {
+        } else if held && keys.just_pressed(button) {
             // Dragged to size: it's put up as the button's let go, from
             // where it went down to where the crosshair is by then.
             settings.pressed = Some(player.sight());
         } else if !held
             && let Some(from) = settings.pressed.take()
-            && keys.just_released(Action::Alt)
+            && keys.just_released(button)
             && game.aiming()
         {
             (settings.dragged, settings.request, settings.used) = (Some(from), Some(settings.chosen), true);
@@ -1000,6 +1092,56 @@ fn keys(
     if *wait <= 0.0 {
         (settings.request, settings.used) = (Some(settings.chosen), true);
         *wait = (*wait + 1.0 / REPEAT).max(0.0);
+    }
+}
+
+/// The spawn tool's menu ([`Picker`]): right click with the tool in hand
+/// opens it (the mouse is the menu's from then on); let go after being held
+/// since, or pressed again, the button takes what the pointer's on and
+/// shuts it (the UI does, told by [`Picker::take`]). Left beside the world
+/// (a click on the world: only the grid stays open so), right click brings
+/// the mouse back to it. And the tool's seen to work as its trigger's
+/// pulled.
+fn picker(
+    time: Res<Time<Real>>,
+    keys: Keys,
+    mut game: ResMut<GameState>,
+    mut settings: ResMut<SpawnSettings>,
+    mut combat: ResMut<crate::combat::Combat>,
+    player_settings: Res<PlayerSettings>,
+) {
+    let wielded = settings.picker.wielded;
+    let worked = settings.request.is_some() || (game.aiming() && settings.chosen.own_clicks() && keys.just_pressed(Action::Fire));
+    if wielded && worked && player_settings.weapon == Weapon::Spawner {
+        combat.since_shot = 0.0;
+    }
+    let p = &mut settings.picker;
+    if !wielded || !game.spawn_menu {
+        (p.open, p.held, p.take) = (0.0, false, None);
+        if wielded && game.aiming() && keys.just_pressed(Action::Alt) {
+            (game.spawn_menu, game.spawn_aside) = (true, false);
+            (p.held, p.fresh, p.focus) = (true, true, true);
+        }
+        return;
+    }
+    if game.spawn_aside {
+        (p.open, p.held, p.take) = (0.0, false, None);
+        if p.look != Look::Grid {
+            (game.spawn_menu, game.spawn_aside) = (false, false);
+        } else if keys.just_pressed(Action::Alt) {
+            game.spawn_aside = false;
+        }
+        return;
+    }
+    p.open += time.delta_secs();
+    p.held &= keys.pressed(Action::Alt) || keys.just_released(Action::Alt);
+    if keys.just_released(Action::Alt) && p.held {
+        p.held = false;
+        if p.open >= FLICK {
+            p.take = Some(true);
+        }
+    } else if keys.just_pressed(Action::Alt) && p.open > 0.0 {
+        p.take = Some(false);
     }
 }
 
@@ -1876,12 +2018,25 @@ pub fn warp_end(world: &mut CollisionWorld, player: &Player, aimed: &Aim, pair: 
     (point + out * (half.y + thick + OFF), warp::facing(-ahead, up, ahead))
 }
 
-/// Right click is the spawn menu's just now, for the tool picked there: the
-/// mouse is for aiming (the menu shut, or open beside the world), nothing
-/// in hand uses right click, and no creature's being driven (whose special
-/// move it would be).
-pub fn right_click_free(game: &GameState, settings: &PlayerSettings, possession: &crate::possess::Possession) -> bool {
-    game.aiming() && !settings.weapon.uses_right_click() && possession.creature.is_none()
+/// The spawn tool's in hand, to be worked: not put away for a vehicle's
+/// own guns (from such a seat, right click spawns, as with nothing in
+/// hand).
+pub fn wielded(settings: &PlayerSettings, player: &Player) -> bool {
+    settings.weapon == Weapon::Spawner && !player.seat.is_some_and(|s| s.armed)
+}
+
+/// What works the spawn menu's pick (puts it down, uses the tool): the
+/// spawn tool's trigger, with that in hand; else right click.
+pub fn button(settings: &PlayerSettings, player: &Player) -> Action {
+    if wielded(settings, player) { Action::Fire } else { Action::Alt }
+}
+
+/// [`button`] is the spawn menu's just now, for what's picked there: the
+/// mouse is for aiming (the menu shut, or open beside the world), the spawn
+/// tool's in hand or nothing in hand uses right click, and no creature's
+/// being driven (whose attack and special move the buttons would be).
+pub fn button_free(game: &GameState, settings: &PlayerSettings, possession: &crate::possess::Possession) -> bool {
+    game.aiming() && (settings.weapon == Weapon::Spawner || !settings.weapon.uses_right_click()) && possession.creature.is_none()
 }
 
 /// Whether there's room for an end made as `pair` says at `pos` turned
@@ -2041,7 +2196,7 @@ pub(crate) fn show_warp(
             outline(&mut gizmos, &warps, end, picked);
         }
     }
-    let aiming = game.spawn_menu || right_click_free(&game, &player_settings, &possession);
+    let aiming = game.spawn_menu || button_free(&game, &player_settings, &possession);
     if !aiming {
         return;
     }
@@ -2071,8 +2226,8 @@ pub(crate) fn show_warp(
     }
 }
 
-/// While the menu is open: a wireframe of what's picked, where Spawn would
-/// put it. With a joint tool, a line from the first thing picked to the
+/// While the menu is open, or the spawn tool's in hand: a wireframe of
+/// what's picked, where Spawn would put it. With a joint tool, a line from the first thing picked to the
 /// crosshair.
 #[allow(clippy::too_many_arguments)]
 fn preview(
@@ -2109,7 +2264,7 @@ fn preview(
         gizmos.sphere(Isometry3d::from_translation(from), 0.08, Color::srgb(1.0, 0.85, 0.3));
     }
     // (What changes the world is shown by [`crate::edit`].)
-    if !game.spawn_menu || kind.tool() || kind.edits() {
+    if !(game.spawn_menu || settings.picker.wielded && game.aiming()) || kind.tool() || kind.edits() {
         return;
     }
     if let Spawnable::Structure(structure) = kind {
@@ -2202,6 +2357,96 @@ const OUTLINED: usize = 160;
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn with_the_spawn_tool_in_hand_its_trigger_works_the_pick_and_right_click_opens_its_menu() {
+        let mut w = World::new();
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(PlayerSettings { weapon: Weapon::Gun, ..default() });
+        w.init_resource::<crate::possess::Possession>();
+        w.init_resource::<Player>();
+        w.init_resource::<SpawnSettings>();
+        w.init_resource::<crate::combat::Combat>();
+        w.init_resource::<Time>();
+        w.init_resource::<Time<Real>>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        // A frame with `button` going down (or held on, or let go), `wait`
+        // seconds after the last: what was asked for, if anything.
+        fn frame(w: &mut World, change: Option<(MouseButton, bool)>, wait: f32) -> Option<Spawnable> {
+            w.resource_mut::<ButtonInput<MouseButton>>().clear();
+            match change {
+                Some((button, true)) => w.resource_mut::<ButtonInput<MouseButton>>().press(button),
+                Some((button, false)) => w.resource_mut::<ButtonInput<MouseButton>>().release(button),
+                None => {}
+            }
+            w.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(wait));
+            w.run_system_once(keys).unwrap();
+            w.run_system_once(picker).unwrap();
+            w.resource_mut::<SpawnSettings>().request.take()
+        }
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        // With the pistol in hand: right click spawns, and left doesn't.
+        assert_eq!(frame(&mut w, Some((left, true)), 0.02), None);
+        frame(&mut w, Some((left, false)), 0.02);
+        assert_eq!(frame(&mut w, Some((right, true)), 0.02), Some(Spawnable::Cube));
+        frame(&mut w, Some((right, false)), 0.02);
+        assert!(!w.resource::<SpawnSettings>().picker.wielded && !w.resource::<GameState>().spawn_menu);
+        // With the tool: its trigger does, and is seen to; right click
+        // opens its menu instead (the mouse the menu's), spawning nothing.
+        w.resource_mut::<PlayerSettings>().weapon = Weapon::Spawner;
+        w.resource_mut::<crate::combat::Combat>().since_shot = 5.0;
+        assert_eq!(frame(&mut w, Some((left, true)), 0.02), Some(Spawnable::Cube));
+        assert!(w.resource::<SpawnSettings>().picker.wielded && w.resource::<crate::combat::Combat>().since_shot == 0.0);
+        frame(&mut w, Some((left, false)), 0.02);
+        assert_eq!(frame(&mut w, Some((right, true)), 0.02), None);
+        let game = w.resource::<GameState>();
+        assert!(game.spawn_menu && !game.aiming() && w.resource::<SpawnSettings>().picker.held);
+        // Let go at once, it was a click: the menu stays, to be clicked in
+        // (and the trigger's the menu's meanwhile); pressed again, whatever
+        // the pointer's on is to be taken, and the menu shut.
+        assert_eq!(frame(&mut w, Some((right, false)), 0.05), None);
+        assert!(w.resource::<SpawnSettings>().picker.take.is_none() && !w.resource::<SpawnSettings>().picker.held);
+        assert_eq!(frame(&mut w, Some((left, true)), 0.3), None);
+        frame(&mut w, Some((left, false)), 0.02);
+        frame(&mut w, Some((right, true)), 0.02);
+        assert_eq!(w.resource_mut::<SpawnSettings>().picker.take.take(), Some(false));
+        frame(&mut w, Some((right, false)), 0.02);
+        // Held a while and let go: taken as the button's let go.
+        w.resource_mut::<GameState>().spawn_menu = false;
+        frame(&mut w, None, 0.02);
+        frame(&mut w, Some((right, true)), 0.02);
+        frame(&mut w, None, FLICK);
+        assert!(w.resource::<SpawnSettings>().picker.take.is_none());
+        frame(&mut w, Some((right, false)), 0.02);
+        assert_eq!(w.resource_mut::<SpawnSettings>().picker.take.take(), Some(true));
+        // Left beside the world (the grid: a click on the world), the
+        // trigger works again and right click brings the mouse back to it;
+        // the wheel and the list are shut by a click on the world.
+        w.resource_mut::<SpawnSettings>().picker.look = Look::Grid;
+        w.resource_mut::<GameState>().spawn_aside = true;
+        assert_eq!(frame(&mut w, Some((left, true)), 0.02), Some(Spawnable::Cube));
+        frame(&mut w, Some((left, false)), 0.02);
+        frame(&mut w, Some((right, true)), 0.02);
+        assert!(w.resource::<GameState>().in_spawn_menu());
+        frame(&mut w, Some((right, false)), 0.02);
+        w.resource_mut::<SpawnSettings>().picker.look = Look::Wheel;
+        w.resource_mut::<GameState>().spawn_aside = true;
+        frame(&mut w, None, 0.02);
+        assert!(!w.resource::<GameState>().spawn_menu && w.resource::<GameState>().aiming());
+        // A tool picked is worked by the trigger too, a click at a time;
+        // from a seat with guns of its own the spawn tool's put away, and
+        // right click spawns as with nothing in hand.
+        w.resource_mut::<SpawnSettings>().chosen = Spawnable::Remove;
+        assert_eq!(frame(&mut w, Some((left, true)), 0.02), Some(Spawnable::Remove));
+        assert_eq!(frame(&mut w, None, 0.5), None);
+        frame(&mut w, Some((left, false)), 0.02);
+        let seat = Vehicle::new(Kind::Arthropod, Vec3::ZERO, Quat::IDENTITY).seat();
+        w.resource_mut::<Player>().seat = Some(crate::player::Seat { armed: true, ..seat });
+        assert_eq!(frame(&mut w, Some((left, true)), 0.02), None);
+        frame(&mut w, Some((left, false)), 0.02);
+        assert_eq!(frame(&mut w, Some((right, true)), 0.02), Some(Spawnable::Remove));
+        assert!(!w.resource::<GameState>().spawn_menu);
+    }
 
     #[test]
     fn nothing_is_spawned_lying_dead_but_from_the_free_camera() {

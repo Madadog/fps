@@ -1605,7 +1605,7 @@ fn joints_for(b: &Brain) -> Vec<(Option<usize>, Vec3)> {
 /// The weapons held in a fist and pointed, in the order of
 /// [`ModelAssets::arms`]: each is a frame, a part that moves as it fires and
 /// something that glows.
-pub const ARMS: [Weapon; 11] = [
+pub const ARMS: [Weapon; 12] = [
     Weapon::Gun,
     Weapon::Shotgun,
     Weapon::Smg,
@@ -1617,6 +1617,7 @@ pub const ARMS: [Weapon; 11] = [
     Weapon::Bow,
     Weapon::Hammer,
     Weapon::Chain,
+    Weapon::Spawner,
 ];
 
 /// Where `weapon` is in [`ARMS`], if it's one of them.
@@ -1626,8 +1627,9 @@ fn arm(weapon: Weapon) -> Option<usize> {
 
 /// The end of each one's barrel, in its own frame (the grip at the origin,
 /// the barrel along -z), in the order of [`ARMS`]: the sword's point, the
-/// arrow's on the bow, the hammer's head, the ball and chain cannon's mouth.
-const MUZZLES: [Vec3; 11] = [
+/// arrow's on the bow, the hammer's head, the ball and chain cannon's mouth,
+/// the spawn tool's dish.
+const MUZZLES: [Vec3; 12] = [
     Vec3::new(0.0, 0.032, -0.185),
     Vec3::new(0.0, 0.024, -0.375),
     Vec3::new(0.0, 0.014, -0.215),
@@ -1639,6 +1641,7 @@ const MUZZLES: [Vec3; 11] = [
     Vec3::new(0.0, 0.0, BOW_STRING - ARROW_LONG),
     Vec3::new(0.0, 0.0, -0.58),
     Vec3::new(0.0, CHAIN_BALL.y, -0.275),
+    Vec3::new(0.0, 0.016, -0.24),
 ];
 
 /// The ball in the ball and chain cannon's mouth: its middle, in the
@@ -1686,7 +1689,7 @@ fn muzzle_of(weapon: Weapon) -> Vec3 {
 fn first_person_size(weapon: Weapon) -> f32 {
     match weapon {
         Weapon::Shotgun | Weapon::Rail | Weapon::Rocket => 0.72,
-        Weapon::Smg | Weapon::Grenade | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => 0.85,
+        Weapon::Smg | Weapon::Grenade | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Spawner => 0.85,
         Weapon::Chain => 0.62,
         Weapon::Bow => 1.0,
         _ => 1.0,
@@ -1696,7 +1699,7 @@ fn first_person_size(weapon: Weapon) -> f32 {
 /// Those whose glow is the cold blue of the railgun's, not the pistol's
 /// yellow.
 fn cold(weapon: Weapon) -> bool {
-    matches!(weapon, Weapon::Rail | Weapon::Gravity)
+    matches!(weapon, Weapon::Rail | Weapon::Gravity | Weapon::Spawner)
 }
 
 /// The pistol's grip, shared by the others.
@@ -1806,6 +1809,25 @@ fn arm_meshes(weapon: Weapon) -> [Mesh; 3] {
                 moving.tube(at(0.014, -0.125) + out * 0.014, at(0.014, -0.25) + out * 0.045, (0.006, 0.004), 5, light);
             }
             glow.ball(at(0.014, -0.2), Vec3::splat(0.02), 1, Color::WHITE);
+        }
+        Weapon::Spawner => {
+            // A boxy body with a little screen propped up on its back, lit;
+            // a short barrel ending in a dish, a light in the middle of it;
+            // a collar on the barrel that slides back as it's worked.
+            frame.cuboid(at(0.016, -0.035), Vec3::new(0.021, 0.024, 0.075), Quat::IDENTITY, mid);
+            frame.cuboid(at(0.016, 0.045), Vec3::new(0.017, 0.019, 0.012), Quat::IDENTITY, dark);
+            grip(&mut frame, dark);
+            frame.cuboid(at(0.052, 0.012), Vec3::new(0.024, 0.004, 0.03), Quat::from_rotation_x(0.45), deep);
+            frame.tube(at(0.016, -0.11), at(0.016, -0.205), (0.011, 0.011), 7, light);
+            frame.tube(at(0.016, -0.2), at(0.016, -0.24), (0.013, 0.036), 9, dark);
+            for x in [-0.024f32, 0.024] {
+                frame.cuboid(Vec3::new(x, 0.016, -0.06), Vec3::new(0.003, 0.008, 0.035), Quat::IDENTITY, red);
+            }
+            moving.tube(at(0.016, -0.135), at(0.016, -0.16), (0.019, 0.019), 8, light);
+            glow.ball(at(0.016, -0.228), Vec3::splat(0.013), 1, Color::WHITE);
+            let (screen, tilt) = (at(0.0575, 0.0145), Quat::from_rotation_x(0.45));
+            let corner = |x: f32, z: f32| screen + tilt * Vec3::new(x, 0.0, z);
+            glow.quad([corner(-0.02, 0.025), corner(0.02, 0.025), corner(0.02, -0.025), corner(-0.02, -0.025)], at(0.0, 0.0), Color::WHITE);
         }
         Weapon::Sword => {
             // A gold pommel and guard, a bound grip; the blade, flat and

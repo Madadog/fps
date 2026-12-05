@@ -371,6 +371,8 @@ pub(crate) fn point(
     mut held: Local<bool>,
 ) {
     devices.back = false;
+    // (Typing into a box of egui's: the keys are the box's.)
+    devices.typing = contexts.ctx_mut().is_ok_and(|c| c.text_edit_focused());
     let moused = moved.read().count() > 0;
     let (Ok(context), Ok(size)) = (context.single(), contexts.ctx_mut().map(|c| c.content_rect().size())) else { return };
     let mut send = |event: egui::Event| {

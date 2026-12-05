@@ -339,11 +339,13 @@ fn left_hand(
     }
 }
 
-/// Right click with `tool` picked works it just now: playing, the mouse
-/// for aiming (the menu shut, or open beside the world), nothing in hand
-/// that uses right click, and not driving a creature.
-fn using(tool: Spawnable, (spawn, game, settings, possession): (&SpawnSettings, &GameState, &PlayerSettings, &Possession)) -> bool {
-    spawn.chosen == tool && crate::spawn::right_click_free(game, settings, possession)
+/// The button that works `tool`, picked ([`crate::spawn::button`]: right
+/// click, or the spawn tool's trigger), if it works it just now: playing,
+/// the mouse for aiming (the menu shut, or open beside the world), the
+/// spawn tool in hand or nothing that uses right click, and not driving a
+/// creature.
+fn using(tool: Spawnable, (spawn, game, settings, possession): (&SpawnSettings, &GameState, &PlayerSettings, &Possession), player: &Player) -> Option<Action> {
+    (spawn.chosen == tool && crate::spawn::button_free(game, settings, possession)).then(|| crate::spawn::button(settings, player))
 }
 
 /// Where the rope leaves the body: the hand, out in front (in first person
@@ -520,8 +522,8 @@ fn grapple(
     (driving, mut rides, combat): (Res<Driving>, Query<&mut Ride>, Res<crate::combat::Combat>),
 ) {
     let dt = if game.simulating() { time.delta_secs().min(0.05) } else { 0.0 };
-    let on = using(Spawnable::Grapple, (&*spawn, &*game, &*settings, &*possession));
-    let held = keys.pressed(Action::Alt);
+    let button = using(Spawnable::Grapple, (&*spawn, &*game, &*settings, &*possession), &player);
+    let (on, held) = (button.is_some(), button.is_some_and(|b| keys.pressed(b)));
     // Died: the hook's stowed and the rope dropped, and it waits for the
     // button to be let go before it's thrown again.
     if tools.deaths != combat.deaths {
@@ -803,8 +805,8 @@ fn blink(
     if let Some((.., since)) = &mut tools.blinked {
         *since += time.delta_secs();
     }
-    let on = using(Spawnable::Blink, (&*spawn, &*game, &*settings, &*possession));
-    let held = keys.pressed(Action::Alt);
+    let button = using(Spawnable::Blink, (&*spawn, &*game, &*settings, &*possession), &player);
+    let (on, held) = (button.is_some(), button.is_some_and(|b| keys.pressed(b)));
     // (Not from a seat, nor lying limp or dead.)
     if !on || player.seat.is_some() || player.puppet || player.limp || player.dead {
         tools.blink = None;

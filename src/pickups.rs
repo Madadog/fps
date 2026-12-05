@@ -61,7 +61,7 @@ impl Loot {
     ];
 
     /// All of them: the boxes, then the weapons.
-    pub const EVERY: [Loot; 19] = [
+    pub const EVERY: [Loot; 20] = [
         Loot::Ammo(Ammo::Bullets),
         Loot::Ammo(Ammo::Shells),
         Loot::Ammo(Ammo::Cells),
@@ -81,6 +81,7 @@ impl Loot {
         Loot::Weapon(Weapon::Bow),
         Loot::Weapon(Weapon::Hammer),
         Loot::Weapon(Weapon::Chain),
+        Loot::Weapon(Weapon::Spawner),
     ];
 
     /// Where it is in [`Loot::EVERY`].
@@ -111,6 +112,7 @@ impl Loot {
                 Weapon::Bow => "bow",
                 Weapon::Hammer => "hammer",
                 Weapon::Chain => "chain_cannon",
+                Weapon::Spawner => "spawn_tool",
             },
         }
     }
@@ -503,7 +505,9 @@ mod tests {
     fn weapons_are_carried_in_the_order_picked_up_up_to_a_limit() {
         let (mut arsenal, mut combat) = (Arsenal::default(), Combat::default());
         let mut s = PlayerSettings::default();
-        assert_eq!(s.carried, [Weapon::Gun, Weapon::Gravity]);
+        // (The spawn tool, carried from the start too, put by.)
+        assert_eq!(s.carried, [Weapon::Gun, Weapon::Gravity, Weapon::Spawner]);
+        s.carried.truncate(2);
         // Each new one goes on the end, and comes to hand.
         for w in [Weapon::Hammer, Weapon::Javelin] {
             assert!(Loot::Weapon(w).take_up_to(&mut arsenal, &mut combat, &mut s, true, 4).is_some());
@@ -535,7 +539,7 @@ mod tests {
         assert!(Loot::Weapon(Weapon::Shotgun).take(&mut arsenal, &mut combat, &mut s, false).is_some());
         assert_eq!(arsenal.ammo[Ammo::Shells as usize], shells + Ammo::Shells.amounts().2);
         assert_eq!(s.carried.last(), Some(&Weapon::Shotgun));
-        // Thirteen at most: every weapon there is.
+        // Fourteen at most: every weapon there is.
         assert_eq!(crate::CARRY, Weapon::ALL.len() - 1);
     }
 

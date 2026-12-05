@@ -88,10 +88,13 @@ pub enum Weapon {
     Bow,
     Hammer,
     Chain,
+    /// The spawn tool: what's picked in the spawn menu, put down (or used)
+    /// with the trigger ([`crate::spawn`]).
+    Spawner,
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 14] = [
+    pub const ALL: [Weapon; 15] = [
         Weapon::Empty,
         Weapon::Gun,
         Weapon::Javelin,
@@ -106,6 +109,7 @@ impl Weapon {
         Weapon::Bow,
         Weapon::Hammer,
         Weapon::Chain,
+        Weapon::Spawner,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -123,6 +127,7 @@ impl Weapon {
             Weapon::Bow => "Bow",
             Weapon::Hammer => "Hammer",
             Weapon::Chain => "Ball and chain cannon",
+            Weapon::Spawner => "Spawn tool",
         }
     }
 
@@ -143,6 +148,7 @@ impl Weapon {
             Weapon::Bow => "Bow",
             Weapon::Hammer => "Hammer",
             Weapon::Chain => "Chain",
+            Weapon::Spawner => "Spawn",
         }
     }
 
@@ -163,6 +169,7 @@ impl Weapon {
             Weapon::Bow => "Hold to draw, let go to shoot: the further drawn, the faster and harder the arrow",
             Weapon::Hammer => "Swung as the sword is, but heavier: slower, hitting harder, and knocking whoever it hits ten times as far",
             Weapon::Chain => "Fires an iron ball on a chain; {alt} winds the chain in, drawing you to the ball (or, both ways, the two together)",
+            Weapon::Spawner => "{Fire} puts down what's picked, or uses the tool picked; {alt} opens its menu, to pick another",
         }
     }
 
@@ -176,10 +183,10 @@ impl Weapon {
     }
 
     /// Right click does something with it in hand (rides the javelin, calls
-    /// back energy balls, picks things up, winds the chain in), rather than
-    /// spawn.
+    /// back energy balls, picks things up, winds the chain in, opens the
+    /// spawn tool's menu), rather than spawn.
     pub fn uses_right_click(self) -> bool {
-        matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Chain)
+        matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Chain | Weapon::Spawner)
     }
 
     /// Its clip, if it has one (with reloading on): how many rounds it
@@ -206,7 +213,7 @@ impl Weapon {
             Weapon::Rail => Some(Ammo::Cells),
             Weapon::Rocket => Some(Ammo::Rockets),
             Weapon::Grenade => Some(Ammo::Grenades),
-            Weapon::Empty | Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer | Weapon::Chain => None,
+            Weapon::Empty | Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer | Weapon::Chain | Weapon::Spawner => None,
         }
     }
 
@@ -220,7 +227,7 @@ impl Weapon {
             Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rocket | Weapon::Grenade | Weapon::Energy | Weapon::Bow | Weapon::Javelin | Weapon::Chain => {
                 Some(s.aim_zoom)
             }
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer => None,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Spawner => None,
         }
     }
 
@@ -593,6 +600,7 @@ fn frame_names(weapon: Weapon) -> Vec<String> {
         Weapon::Bow => ["idle", "draw_1", "draw_2", "draw_3", "loose"].iter().map(|f| format!("bow_{f}")).collect(),
         // And one with the ball out (none in its mouth).
         Weapon::Chain => fire("chain").into_iter().chain(["chain_out".to_string()]).collect(),
+        Weapon::Spawner => fire("spawner"),
     }
 }
 
@@ -1022,6 +1030,7 @@ fn sprite_muzzle(weapon: Weapon) -> Vec2 {
         Weapon::Grenade => Vec2::new(18.3, 13.5),
         Weapon::Gravity => Vec2::new(19.2, 15.6),
         Weapon::Chain => Vec2::new(11.0, 6.5),
+        Weapon::Spawner => Vec2::new(17.0, 14.5),
         _ => Vec2::new(25.0, 15.0),
     }
 }
@@ -1871,8 +1880,11 @@ mod tests {
     #[test]
     fn the_scroll_wheel_goes_round_the_weapons() {
         // Empty hands, then those carried in the order they were picked up:
-        // at first, the pistol and the gravity gun.
+        // at first, the pistol, the gravity gun and the spawn tool (put by
+        // here).
         let mut s = PlayerSettings::default();
+        assert_eq!(s.carried, [Weapon::Gun, Weapon::Gravity, Weapon::Spawner]);
+        s.carried.truncate(2);
         let from = |s: &mut PlayerSettings, w: Weapon, steps: i32| {
             s.weapon = w;
             s.cycle(steps)

@@ -707,7 +707,7 @@ impl Default for PlayerSettings {
             max_slope: 60.0,
             health: 100.0,
             weapon: Weapon::Gun,
-            carried: vec![Weapon::Gun, Weapon::Gravity],
+            carried: vec![Weapon::Gun, Weapon::Gravity, Weapon::Spawner],
             gun_damage: 25.0,
             fire_rate: 4.0,
             javelin_speed: 30.0,
@@ -825,7 +825,7 @@ impl Default for PlayerSettings {
 }
 
 /// How many weapons can be carried at once (besides empty hands).
-pub const CARRY: usize = 13;
+pub const CARRY: usize = 14;
 
 impl PlayerSettings {
     /// The player has `weapon` (empty hands always).

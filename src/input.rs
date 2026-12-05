@@ -27,7 +27,7 @@ pub mod touch;
 mod tests;
 
 /// How many weapons have a key of their own ([`Action::Slot`]).
-pub const SLOTS: usize = 14;
+pub const SLOTS: usize = 15;
 
 /// Something the player can ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -425,6 +425,7 @@ const SLOT_KEYS: [KeyCode; SLOTS] = [
     KeyCode::Equal,
     KeyCode::Backspace,
     KeyCode::Backslash,
+    KeyCode::BracketRight,
 ];
 
 /// Something an action can be on.
@@ -983,6 +984,9 @@ pub struct Devices {
     pub cursor: Option<Vec2>,
     /// The controller's "back" was pressed in a menu this frame.
     pub back: bool,
+    /// A box of egui's is being typed into: the keys are its own, and no
+    /// action's (but Escape's).
+    pub typing: bool,
 }
 
 /// What's asked for: every system's way of hearing the keys, the mouse, the
@@ -1013,9 +1017,15 @@ impl Keys<'_> {
         if up { steps.max(0.0) } else { (-steps).max(0.0) }
     }
 
+    /// The keyboard's the game's to hear `key` from: nothing's being typed
+    /// (Escape always is).
+    fn heard(&self, key: KeyCode) -> bool {
+        key == KeyCode::Escape || !self.devices.as_ref().is_some_and(|d| d.typing)
+    }
+
     fn down(&self, bind: Bind) -> bool {
         match bind {
-            Bind::Key(key) => self.keys.as_ref().is_some_and(|k| k.pressed(key)),
+            Bind::Key(key) => self.heard(key) && self.keys.as_ref().is_some_and(|k| k.pressed(key)),
             Bind::Mouse(button) => self.mouse.as_ref().is_some_and(|m| m.pressed(button)),
             Bind::Wheel(up) => self.wheel(up) > 0.0,
             _ => self.devices.as_ref().is_some_and(|d| d.pad.pressed(bind)),
@@ -1024,7 +1034,7 @@ impl Keys<'_> {
 
     fn went_down(&self, bind: Bind) -> bool {
         match bind {
-            Bind::Key(key) => self.keys.as_ref().is_some_and(|k| k.just_pressed(key)),
+            Bind::Key(key) => self.heard(key) && self.keys.as_ref().is_some_and(|k| k.just_pressed(key)),
             Bind::Mouse(button) => self.mouse.as_ref().is_some_and(|m| m.just_pressed(button)),
             Bind::Wheel(up) => self.wheel(up) > 0.0,
             _ => self.devices.as_ref().is_some_and(|d| d.pad.just_pressed(bind)),

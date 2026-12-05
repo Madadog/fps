@@ -77,7 +77,7 @@ use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::pbr::Lightmap;
 use bevy::prelude::*;
 
-use crate::input::{Action, Keys};
+use crate::input::Keys;
 use crate::build::MeshBuf;
 use crate::collision::{CollisionWorld, Form, Obb};
 use crate::physics;
@@ -1335,13 +1335,13 @@ fn tools(
     }
     let brush = match settings.chosen {
         Spawnable::Brush(brush)
-            if crate::spawn::right_click_free(game, player_settings, possession) && !player.in_death_cam() =>
+            if crate::spawn::button_free(game, player_settings, possession) && !player.in_death_cam() =>
         {
             Some(brush)
         }
         _ => None,
     };
-    let held = brush.filter(|_| keys.pressed(Action::Alt));
+    let held = brush.filter(|_| keys.pressed(crate::spawn::button(player_settings, player)));
     let Some(brush) = held else {
         if let Some(mut stroke) = edits.stroke.take().filter(|s| !s.idle()) {
             tidy(edits, &mut stroke, world, draw);
@@ -1516,10 +1516,10 @@ pub(crate) fn show(
     if !game.playing() || player.in_death_cam() {
         return;
     }
-    let aiming = game.spawn_menu || crate::spawn::right_click_free(&game, &player_settings, &possession);
+    let aiming = game.spawn_menu || crate::spawn::button_free(&game, &player_settings, &possession);
     let (good, bad) = (Color::srgb(0.35, 1.0, 0.45), Color::srgb(1.0, 0.35, 0.3));
     match settings.chosen {
-        Spawnable::Addition(kind) if game.spawn_menu || settings.pressed.is_some() => match plan(kind, &settings, settings.pressed, &mut world, &player) {
+        Spawnable::Addition(kind) if game.spawn_menu || settings.pressed.is_some() || settings.picker.wielded && aiming => match plan(kind, &settings, settings.pressed, &mut world, &player) {
             Ok(plan) => {
                 gizmos.cube(Transform { translation: plan.middle(), rotation: plan.rot(), scale: plan.half() * 2.0 }, good);
                 // (Being dragged out: how big it is by now.)

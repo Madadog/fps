@@ -463,3 +463,21 @@ fn prose_names_what_an_action_is_on() {
         }
     }
 }
+
+#[test]
+fn keys_typed_into_a_box_are_not_the_games_but_escape() {
+    let mut w = World::new();
+    w.init_resource::<ButtonInput<KeyCode>>();
+    w.init_resource::<ButtonInput<MouseButton>>();
+    w.init_resource::<Devices>();
+    for key in [KeyCode::KeyW, KeyCode::KeyQ, KeyCode::Escape] {
+        w.resource_mut::<ButtonInput<KeyCode>>().press(key);
+    }
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    let heard = |w: &mut World| asked(w, |k| (k.pressed(Action::Forward), k.just_pressed(Action::SpawnMenu), k.just_pressed(Action::Menu), k.pressed(Action::Fire)));
+    assert_eq!(heard(&mut w), (true, true, true, true));
+    // (A name with a W and a Q in it typed into the spawn menu's box
+    // neither walks nor shuts the menu.)
+    w.resource_mut::<Devices>().typing = true;
+    assert_eq!(heard(&mut w), (false, false, true, true));
+}
