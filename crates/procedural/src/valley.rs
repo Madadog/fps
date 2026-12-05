@@ -158,7 +158,8 @@ pub fn generate() -> Result<World, String> {
     // The bridge where the road crosses the stream; stepping stones would
     // be wet feet, but the other ways stay out of the water.
     let zc = (-30..=30).map(|k| k as f32).min_by(|a, c| (a - stream_z(road_x(*a))).abs().total_cmp(&(c - stream_z(road_x(*c))).abs())).unwrap_or(0.0);
-    bridge(&mut b, Vec2::new(road_x(zc), zc), seed);
+    let over = Vec2::new(road_x(zc), zc);
+    let deck = bridge(&mut b, over, seed);
 
     // The bases.
     let mut rooms = 0;
@@ -204,19 +205,60 @@ pub fn generate() -> Result<World, String> {
 
     // The route: each base's middle, out of its gate, along each way.
     let mut nav = NavGraph::default();
+    // (Out of a base only by its gate: a node before it, which the ways
+    // start from, and one off each of the compound's corners and sides,
+    // joined round it, for whoever's outside its walls to go by.)
     let ends: Vec<u32> = [Team::Blue, Team::Red].iter().map(|t| nav.add_node(at(t.base().0, BASE_Y))).collect();
-    for (line, _) in &ways {
-        let mut prev = ends[0];
+    let gates: Vec<u32> = [Team::Blue, Team::Red]
+        .iter()
+        .zip(&ends)
+        .map(|(t, &middle)| {
+            let (c, front) = t.base();
+            // (Nearer the walls than any tree stands.)
+            let out = COMPOUND + 6.0;
+            let ring: Vec<u32> = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0)]
+                .iter()
+                .map(|(f, s)| c + front * (f * out) + front.perp() * (s * out))
+                .map(|p| nav.add_node(at(p, height(p, seed))))
+                .collect();
+            for k in 0..ring.len() {
+                nav.add_edge(ring[k], ring[(k + 1) % ring.len()], Vec::new());
+            }
+            nav.add_edge(middle, ring[0], Vec::new());
+            ring[0]
+        })
+        .collect();
+    for (k, (line, _)) in ways.iter().enumerate() {
+        let mut prev = gates[0];
         let mut since = 0.0;
+        // (The road over its bridge, not along the stream's bed under it:
+        // onto it at one end, along its deck's middle, off it at the other.)
+        let reach = BRIDGE.0 + BRIDGE.1 + 1.0;
+        let on_bridge = |p: Vec2| k == 0 && (p.y - over.y).abs() < reach + 4.0;
+        let mut crossed = false;
         for w in line.windows(2) {
             since += w[0].distance(w[1]);
-            if since >= 18.0 {
+            if on_bridge(w[1]) {
+                if !std::mem::replace(&mut crossed, true) {
+                    for (z, y) in [(-reach, None), (0.0, Some(deck)), (reach, None)] {
+                        let p = over + Vec2::Y * z;
+                        let id = nav.add_node(at(p, y.unwrap_or_else(|| height(p, seed))));
+                        nav.add_edge(prev, id, Vec::new());
+                        prev = id;
+                    }
+                    since = 0.0;
+                }
+                continue;
+            }
+            // (Not one nearer a base than its gate's.)
+            let clear = [Team::Blue, Team::Red].iter().all(|t| (w[1] - t.base().0).abs().max_element() > COMPOUND + 8.0);
+            if since >= 18.0 && clear {
                 let id = nav.add_node(at(w[1], height(w[1], seed)));
                 nav.add_edge(prev, id, Vec::new());
                 (prev, since) = (id, 0.0);
             }
         }
-        nav.add_edge(prev, ends[1], Vec::new());
+        nav.add_edge(prev, gates[1], Vec::new());
     }
 
     let summary = format!("{:.0} m long", 2.0 * HALF);
@@ -234,18 +276,22 @@ pub fn generate() -> Result<World, String> {
     Ok(world)
 }
 
-/// A wooden bridge over the stream at `c` (on the road), along z.
-fn bridge(b: &mut Builder, c: Vec2, seed: u32) {
+/// How far along z from its middle a bridge's deck goes, and its ramps.
+const BRIDGE: (f32, f32) = (13.0, 4.0);
+
+/// A wooden bridge over the stream at `c` (on the road), along z: how high
+/// its deck is.
+fn bridge(b: &mut Builder, c: Vec2, seed: u32) -> f32 {
     let planks = srgb(0.55, 0.4, 0.26);
-    let span = 13.0;
+    let span = BRIDGE.0;
     let (a, e) = (c - Vec2::Y * span, c + Vec2::Y * span);
     let deck = height(a, seed).max(height(e, seed)).max(FLOOR) + 0.25;
     let half = 3.5;
     b.post(Mat::Planks, c, Vec2::Y, Vec2::new(span, half), deck - 0.4, deck, planks, true);
     // Ramps down onto the banks at either end.
     for (end, dir) in [(a, -1.0f32), (e, 1.0)] {
-        let ground = height(end + Vec2::Y * (dir * 4.0), seed);
-        let (p, q) = (at(end, deck), at(end + Vec2::Y * (dir * 4.0), ground.min(deck)));
+        let ground = height(end + Vec2::Y * (dir * BRIDGE.1), seed);
+        let (p, q) = (at(end, deck), at(end + Vec2::Y * (dir * BRIDGE.1), ground.min(deck)));
         let side = Vec3::X * half;
         b.poly(Mat::Planks, &[p - side, p + side, q + side, q - side], Vec3::Y, planks, Uv::World, true);
     }
@@ -260,6 +306,7 @@ fn bridge(b: &mut Builder, c: Vec2, seed: u32) {
     for z in [-span * 0.4, span * 0.4] {
         b.post(Mat::Stone, c + Vec2::Y * z, Vec2::X, Vec2::new(half, 0.6), WATER - 3.0, deck - 0.4, srgb(0.5, 0.5, 0.5), true);
     }
+    deck
 }
 
 /// A team's base: paving, walls round it with a gate towards the other
@@ -348,6 +395,10 @@ fn base(b: &mut Builder, team: Team, rng: &mut Rng) -> usize {
         let s = rand(rng, 0.6, 0.9);
         for j in 0..1 + rng.below(3) {
             let q = p + Vec2::from_angle(a + PI * 0.5) * (j as f32 * s * 2.1);
+            // (None in the way from the yard's middle to the gate.)
+            if (q - c).dot(side).abs() < s + 1.5 && (q - c).dot(front) > 0.0 {
+                continue;
+            }
             b.post(Mat::Planks, q, Vec2::from_angle(a), Vec2::splat(s), BASE_Y, BASE_Y + s * 2.0, srgb(0.62, 0.46, 0.28), true);
         }
     }
@@ -381,5 +432,25 @@ mod tests {
         }
         let w = generate().expect("valley");
         assert!(w.route > 400.0, "{}", w.route);
+    }
+
+    /// The ways out of doors run past the compounds' walls and towers, not
+    /// through them (out of a base by its gate): nothing that can't be
+    /// walked up stands across any of them at the height of a body's
+    /// middle.
+    #[test]
+    fn no_way_goes_through_a_wall() {
+        let w = generate().expect("valley");
+        let mut world = crate::collision::CollisionWorld::new(w.collision.clone(), w.cell);
+        let mut checked = 0;
+        for e in w.nav.edges.iter().filter(|e| !w.nav.indoor[e.a as usize] && !w.nav.indoor[e.b as usize]) {
+            let points: Vec<Vec3> = std::iter::once(w.nav.nodes[e.a as usize]).chain(e.via.iter().copied()).chain(std::iter::once(w.nav.nodes[e.b as usize])).collect();
+            for p in points.windows(2) {
+                let hit = world.ray(p[0] + Vec3::Y * 0.9, p[1] + Vec3::Y * 0.9);
+                assert!(hit.is_none_or(|h| h.normal.y > 0.5), "from {} to {}: {hit:?}", p[0], p[1]);
+            }
+            checked += 1;
+        }
+        assert!(checked > 80, "{checked}");
     }
 }

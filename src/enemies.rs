@@ -110,6 +110,13 @@
 //! falls off the world comes back by the player rather than where it
 //! appeared.
 //!
+//! Their routes know the world as it was made, and no more finely than its
+//! ways are laid. Those on foot look ahead as they go, and with something
+//! solid walling the straight way to where they're heading (a wall put up
+//! since, a structure the ways run past, one between it and the nearest of
+//! them) they find the way round it over the ground where they are
+//! ([`Brain::round`], [`crate::detour`]) and go by that until they're past.
+//!
 //! Where down isn't the same everywhere (a world of planetoids:
 //! `procedural::pull`), each stands along the way up where it is, its
 //! heading an angle in its body's frame ([`player::step`] keeps that
@@ -221,6 +228,30 @@ pub const KNOCKED: f32 = 0.75;
 /// Going straight at what it's after brought it to an edge: it goes by its
 /// route for so long instead (s).
 const DETOUR: f32 = 2.5;
+/// Going round what's solid in its way ([`Brain::round`]): how far ahead
+/// it looks for something walling its way (m), how often it looks (s), and
+/// how long it leaves off looking for a way round once none's found (s).
+const AROUND: (f32, f32, f32) = (5.0, 0.3, 4.0);
+
+/// A way round what's in the way ([`Brain::round`]): its points (none: no
+/// such way) and the one being headed for, where it leads, the time until
+/// the next look and until a way's looked for again after none was found;
+/// and that it's got nowhere since it last looked.
+#[derive(Clone, Default)]
+struct Around {
+    points: Vec<Vec3>,
+    next: usize,
+    to: Vec3,
+    look: f32,
+    rest: f32,
+    stuck: bool,
+}
+
+impl Around {
+    fn stuck(&mut self) {
+        self.stuck = true;
+    }
+}
 /// Walkers driving ([`EnemySettings::drive`]): after someone further off
 /// than this (m; or, someone going faster than [`ON_FOOT`], further than
 /// the third), they go for a vehicle free within the second (and nearer
@@ -1858,6 +1889,9 @@ pub struct Brain {
     /// cell it's in first (caught on a bridge's posts coming at it from
     /// the side, say).
     by_middle: bool,
+    /// Its way round what's solid between it and where it's going
+    /// ([`Brain::round`]).
+    around: Around,
     /// Until it may jump again (s); whether it's in the air from a jump of
     /// its own (and how fast it means to go across, leaping a gap); that it
     /// jumped just now (for the sound); whether something low's in its way
@@ -2054,6 +2088,7 @@ impl Brain {
             at_edge: false,
             detour: 0.0,
             by_middle: false,
+            around: Around::default(),
             leap: 0.0,
             leaping: None,
             jumped: false,
@@ -3228,7 +3263,7 @@ impl Brain {
         // (Moved through a warp since it last thought, by a joint pulling
         // it, say: what it keeps goes with it.)
         self.moved(&s.world.warps);
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour, &mut self.ride_wait] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour, &mut self.ride_wait, &mut self.around.look, &mut self.around.rest] {
             *t -= dt;
         }
         (self.recent.1, self.violence) = (self.recent.1 - dt, self.violence - dt);
@@ -3348,7 +3383,7 @@ impl Brain {
         if let Some(bomber) = self.stop_bombing() {
             out.bomb = Some((bomber, Toss::Drop));
         }
-        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour] {
+        for t in [&mut self.cooldown, &mut self.hurt, &mut self.look, &mut self.replan, &mut self.rest, &mut self.check, &mut self.noise, &mut self.hop, &mut self.leap, &mut self.detour, &mut self.around.look, &mut self.around.rest] {
             *t -= dt;
         }
         (self.recent.1, self.violence) = (self.recent.1 - dt, self.violence - dt);
@@ -3910,6 +3945,7 @@ impl Brain {
         if let Some(goal) = target
             && !(close && !self.shoots() && flat < reach * 0.75)
         {
+            let goal = self.round(s.world, goal);
             let goal = self.way_into(s.world, goal);
             if self.head_for(s.world, goal, self.species == Species::Fly) {
                 input.dir = Vec2::Y;
@@ -3985,6 +4021,7 @@ impl Brain {
                 } else {
                     self.route.clear();
                     self.by_middle = true;
+                    self.around.stuck();
                 }
                 // Backed into a corner: round the other way.
                 self.circle = -self.circle;
@@ -4240,6 +4277,75 @@ impl Brain {
         false
     }
 
+    /// Where to head for to get to `goal` on foot, with something solid in
+    /// the straight way there that its route knows nothing of (a wall the
+    /// world's ways run past or that's been put up since, a structure, a
+    /// vehicle parked across the way; or it stands off the ways, the
+    /// nearest of them the other side of something): the next point of a
+    /// way round it ([`crate::detour::round`]), found when it looks, now and
+    /// then, and sees its way walled within [`AROUND`].0 m, or has got
+    /// nowhere; kept to while it's going where it was (within a share of
+    /// how far that is), until it's there or has a clear walk straight
+    /// there; looked for again if what it's found is walled in turn. With
+    /// no way found it does as it did, and doesn't look again for
+    /// [`AROUND`].2 s. Else `goal` itself: as for those that don't walk
+    /// (flying, crawling), where down isn't the same everywhere, in the
+    /// air, and through a warp's end (what's beyond is elsewhere).
+    fn round(&mut self, world: &mut CollisionWorld, goal: Vec3) -> Vec3 {
+        let b = &self.body;
+        let pos = b.pos;
+        // (Nor charging: that's straight on, into whatever's there.)
+        let afoot = b.mode == MoveMode::Walk && world.pull.level() && !self.species.crawls() && self.leaping.is_none() && !self.falling && !matches!(self.act, Act::Charge(..));
+        if !afoot || world.warps.stop(pos, goal).is_some() {
+            self.around.points.clear();
+            return goal;
+        }
+        let flat = |a: Vec3, c: Vec3| Vec2::new(a.x - c.x, a.z - c.z).length();
+        if !self.around.points.is_empty() {
+            let a = &mut self.around;
+            if flat(goal, a.to) > 1.5 + 0.2 * flat(goal, pos) {
+                a.points.clear();
+            } else {
+                while a.points.get(a.next).is_some_and(|p| flat(*p, pos) < 0.6 && (p.y - pos.y).abs() < 2.0) {
+                    a.next += 1;
+                }
+                if a.next >= a.points.len() {
+                    a.points.clear();
+                }
+            }
+        }
+        if self.around.look <= 0.0 && b.grounded {
+            self.around.look = AROUND.1;
+            let following = !self.around.points.is_empty();
+            let stuck = std::mem::take(&mut self.around.stuck);
+            let find = if following {
+                // (There's a clear walk straight there now: no more of it.
+                // Or the way found is walled itself: another.)
+                if flat(goal, pos) < 30.0 && world.clear(pos, goal + Vec3::Y * (pos.y - goal.y).clamp(0.0, 1.0)) && self.ground_toward(world, goal) {
+                    self.around.points.clear();
+                    false
+                } else {
+                    crate::detour::walled(world, pos, self.around.points[self.around.next], AROUND.0 * if stuck { 3.0 } else { 1.0 })
+                }
+            } else {
+                // (Got nowhere: it looks further ahead for what's stopping it.)
+                self.around.rest <= 0.0 && !self.blocked_low && crate::detour::walled(world, pos, goal, AROUND.0 * if stuck { 3.0 } else { 1.0 })
+            };
+            if find && crate::detour::allowed() {
+                let who = crate::detour::Walker { girth: self.species.girth(), jumps: self.species.jumps() };
+                match crate::detour::round(world, who, pos, goal, true) {
+                    Some(points) => self.around = Around { points, to: goal, look: AROUND.1, ..default() },
+                    None => self.around = Around { rest: AROUND.2, look: AROUND.1, ..default() },
+                }
+            } else if find {
+                // (Too many looking at once: its turn next time.)
+                self.around.stuck = stuck;
+                self.around.look = 0.0;
+            }
+        }
+        self.around.points.get(self.around.next).copied().unwrap_or(goal)
+    }
+
     /// Where to head for to get to `goal`, if the straight way there goes
     /// into a warp's end: through the part of the end its body fits
     /// through, clear of a wall that pokes out in front of the end, at this
@@ -4352,7 +4458,7 @@ impl Brain {
         let mut input = MoveInput::default();
         self.bound = goal.is_some();
         let mut pace = 1.0;
-        if let Some(goal) = goal.map(|g| self.way_into(world, g))
+        if let Some(goal) = goal.map(|g| self.round(world, g)).map(|g| self.way_into(world, g))
             && self.head_for(world, goal, self.body.mode == MoveMode::Fly)
         {
             input.dir = Vec2::Y;
@@ -4637,6 +4743,7 @@ impl Brain {
         if stuck {
             self.route.clear();
             (self.replan, self.by_middle) = (0.0, true);
+            self.around.stuck();
         }
         stuck
     }
@@ -6414,6 +6521,7 @@ fn think(
     }
     *frame = frame.wrapping_add(1);
     let dt = time.delta_secs().min(0.05);
+    crate::detour::allow(2);
     let mut senses = Senses::new(&mut world, &current, &player, tracker.cell);
     // What the player's looking at: a little more than what's on the screen.
     let (eye, dir) = player.sight();
@@ -9017,7 +9125,8 @@ mod tests {
     fn melee_creatures_go_round_windows() {
         // The player right behind the window: a walker on the other side sees
         // them, but neither winds up a blow through the glass nor goes
-        // straight at it, and the glass stays whole.
+        // straight at it (round the end of it, a pane standing by itself:
+        // `Brain::round`), and the glass stays whole.
         let (current, _) = maze_world(false, 2);
         let cfg = EnemySettings::default();
         let mut player = Player::default();
@@ -9029,7 +9138,20 @@ mod tests {
         for _ in 0..(3.0 / DT) as usize {
             let mut senses = Senses::new(&mut world, &current, &player, None);
             let out = brain.think(&mut senses, &cfg, &mut rng, DT);
-            assert!(!matches!(out.attack, Some(Attack::Melee { .. })) && brain.blow.is_none(), "a blow through the glass");
+            let beyond = brain.body.pos.x > 10.0 + RADIUS;
+            assert!(!beyond || (!matches!(out.attack, Some(Attack::Melee { .. })) && brain.blow.is_none()), "a blow through the glass");
+            assert!(brain.body.pos.x < 9.5 || brain.body.pos.x > 10.0 + RADIUS - 0.05 || brain.body.pos.z.abs() > 3.0, "through the glass at {}", brain.body.pos);
+            if !beyond {
+                break;
+            }
+        }
+        assert!(brain.body.pos.x <= 10.0 + RADIUS, "still behind the glass at {}", brain.body.pos);
+        // (Behind it again, where it began.)
+        let mut brain = Brain::new(Species::Walker, Vec3::new(12.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        brain.body.yaw = FRAC_PI_2;
+        for _ in 0..(0.5 / DT) as usize {
+            let mut senses = Senses::new(&mut world, &current, &player, None);
+            brain.think(&mut senses, &cfg, &mut rng, DT);
         }
         assert!(brain.hunting() && brain.sees && !brain.in_the_open(), "hunting {} sees {}", brain.hunting(), brain.sees);
         assert!(!world.pane_broken(0));
@@ -9134,6 +9256,43 @@ mod tests {
         let mut tris = vec![[a, c, b], [a, d, c]];
         tris.extend(block(Vec3::new(x, 0.0, -20.0), Vec3::new(x + 0.4, 4.0, 20.0)));
         CollisionWorld::new(tris, 2.0)
+    }
+
+    #[test]
+    fn those_on_foot_go_round_a_wall_their_routes_know_nothing_of() {
+        // A wall 40 m wide and 4 m high between a creature and the player,
+        // 8 m beyond it, in a world whose ways have no such wall: after
+        // them, each kind that walks goes round its end rather than
+        // walking into it (within a little of the time the way round
+        // takes it); those told to go somewhere beyond it likewise. One
+        // that crawls goes over it instead, and never looks for a way.
+        let (current, _) = maze_world(false, 2);
+        let cfg = EnemySettings::default();
+        let player = player_at(Vec3::new(20.0, 0.0, 12.0));
+        for species in [Species::Walker, Species::Brute, Species::Bomber, Species::Statue, Species::Centipede] {
+            let mut world = floor_and_wall(12.0);
+            let mut rng = Rng::new(7);
+            let mut brain = Brain::new(species, Vec3::new(6.0, HALF + RADIUS, 12.0), 1.0, &mut rng);
+            brain.body.yaw = -FRAC_PI_2;
+            brain.alert(Who::Player);
+            // (By the end at z = 20: 8 m along the wall and as far back,
+            // and across to them.)
+            let way = 6.0 + 2.0 * 9.0 + 8.0;
+            let allowed = way / cfg.speed(species) * 1.6 + 3.0;
+            let mut took = None;
+            let mut sought = false;
+            for k in 0..(allowed / DT) as usize {
+                let mut senses = Senses::new(&mut world, &current, &player, None);
+                brain.think(&mut senses, &cfg, &mut rng, DT);
+                sought |= !brain.around.points.is_empty();
+                if brain.body.pos.x > 12.4 + RADIUS {
+                    took = Some(k as f32 * DT);
+                    break;
+                }
+            }
+            assert!(took.is_some(), "{species:?} still at {} after {allowed} s", brain.body.pos);
+            assert_eq!(sought, !species.crawls(), "{species:?}");
+        }
     }
 
     /// Drives `b` one frame with `c`, with `targets` about too (and the

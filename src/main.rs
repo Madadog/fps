@@ -15,6 +15,7 @@ mod bow;
 mod chain;
 mod combat;
 mod debug;
+mod detour;
 mod edged;
 mod edit;
 mod effects;
