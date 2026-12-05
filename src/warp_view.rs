@@ -557,11 +557,12 @@ pub fn clip_plane(far: &Transform, exit: &Gate, behind: bool) -> Vec4 {
 /// Whether nothing's to be seen between a camera at `far` and the opening
 /// of `exit`, the end it looks out of, so that drawn with no near plane
 /// along the end its picture would be the same: the camera's within
-/// [`PLAIN`] of the end's plane, and no line from it to the opening meets a
-/// face of the world from in front, or a body (inside the wall the end is
-/// flat on, the wall's faces are seen from behind: not drawn).
+/// [`PLAIN`] of the end's plane, no face of the world's turned to it
+/// anywhere between it and the opening ([`faces_between`]: inside the wall
+/// the end is flat on, the wall's faces are seen from behind, and not
+/// drawn), and no line from it to the opening meets a body.
 fn bare(world: &mut CollisionWorld, far: Vec3, exit: &Gate) -> bool {
-    if exit.front(far).abs() > PLAIN {
+    if exit.front(far).abs() > PLAIN || faces_between(world, far, exit) {
         return false;
     }
     const ACROSS: [f32; 5] = [-0.98, -0.5, 0.0, 0.5, 0.98];
@@ -569,10 +570,74 @@ fn bare(world: &mut CollisionWorld, far: Vec3, exit: &Gate) -> bool {
         ACROSS.iter().all(|y| {
             let to = exit.out(Vec3::new(x * exit.half.x, y * exit.half.y, 0.0));
             // (Bodies: a plain ray, which stops just short of the end.)
-            !world.faced(far, to) && world.ray(far, to).is_none_or(|h| h.body.is_none())
+            world.ray(far, to).is_none_or(|h| h.body.is_none())
         })
     })
 }
+
+/// Whether any of the world's triangles has its front (the face its winding
+/// has: the one that's drawn) turned to a camera at `far` and some of
+/// itself between that camera and the opening of `exit`: in the pyramid
+/// from the camera to the opening's four corners, short of the end's
+/// plane, [`INSIDE`] in from its sides (what only touches it, the ground
+/// along the opening's foot, isn't in it). Every such triangle, however
+/// little of it: a sliver of the next wall seen past a corner, between any
+/// lines that might be tried, is in the picture all the same.
+fn faces_between(world: &mut CollisionWorld, far: Vec3, exit: &Gate) -> bool {
+    let corners = exit.corners();
+    // (The pyramid's sides, each through the camera and two corners, and
+    // the end's plane: what's in it is on the inner side of all five.)
+    let mut planes: Vec<(Vec3, f32)> = (0..4)
+        .filter_map(|k| {
+            let n = (corners[k] - far).cross(corners[(k + 1) % 4] - far).try_normalize()?;
+            let n = if n.dot(exit.pos - far) < 0.0 { -n } else { n };
+            Some((n, n.dot(far) + INSIDE))
+        })
+        .collect();
+    if planes.len() < 4 {
+        return false;
+    }
+    let side = exit.front(far).signum();
+    let n = exit.normal() * side;
+    planes.push((n, n.dot(exit.pos) + INSIDE));
+    let (lo, hi) = corners.iter().fold((far, far), |(lo, hi), c| (lo.min(*c), hi.max(*c)));
+    let mut near = Vec::new();
+    world.query(lo, hi, &mut near);
+    let (mut poly, mut next): (Vec<Vec3>, Vec<Vec3>) = (Vec::with_capacity(8), Vec::with_capacity(8));
+    near.into_iter().any(|i| {
+        let [a, b, c] = world.tri(i);
+        let normal = (b - a).cross(c - a);
+        if normal.dot(far - a) <= 0.0 {
+            return false;
+        }
+        poly.clear();
+        poly.extend([a, b, c]);
+        for &(n, d) in &planes {
+            next.clear();
+            for k in 0..poly.len() {
+                let (p, q) = (poly[k], poly[(k + 1) % poly.len()]);
+                let (dp, dq) = (n.dot(p) - d, n.dot(q) - d);
+                if dp >= 0.0 {
+                    next.push(p);
+                }
+                if (dp >= 0.0) != (dq >= 0.0) {
+                    next.push(p + (q - p) * (dp / (dp - dq)));
+                }
+            }
+            std::mem::swap(&mut poly, &mut next);
+            if poly.len() < 3 {
+                return false;
+            }
+        }
+        // (More than a hair's breadth of it.)
+        let area: f32 = (1..poly.len() - 1).map(|k| (poly[k] - poly[0]).cross(poly[k + 1] - poly[0]).length()).sum();
+        area > 1e-6
+    })
+}
+
+/// How far in from the sides of the way between a camera and an opening
+/// a face must reach to be in it (m): see [`faces_between`].
+const INSIDE: f32 = 0.001;
 
 /// How many times an end's picture is blown up about the eye (1, or more)
 /// for it to be no nearer the eye than `least` (m), the eye being `off` from
@@ -1603,6 +1668,27 @@ mod tests {
         assert!(!bare(&mut warped(thin, &pairs), Vec3::new(0.3, 1.5, -0.2), &exit));
         let flipped: Vec<[Vec3; 3]> = wall(0.0, -1.0).into_iter().chain(wall(0.0, 1.0)).collect();
         assert!(!bare(&mut warped(flipped, &pairs), Vec3::new(0.3, 1.5, -0.2), &exit));
+        // Inside the thick wall with a strip of some other face 2 cm wide
+        // turned to it, halfway to the opening, between any lines to the
+        // opening five across would try: in the way all the same. (Turned
+        // away from it, it's not.)
+        let strip = |n: f32| {
+            let (a, b, c, d) = (Vec3::new(0.16, 0.0, -0.1), Vec3::new(0.18, 0.0, -0.1), Vec3::new(0.18, 4.0, -0.1), Vec3::new(0.16, 4.0, -0.1));
+            if n > 0.0 { vec![[a, b, c], [a, c, d]] } else { vec![[a, c, b], [a, d, c]] }
+        };
+        let eye = Vec3::new(0.3, 1.5, -0.2);
+        let mut slivered = warped([thick.clone(), strip(-1.0)].concat(), &pairs);
+        for x in [-0.98f32, -0.5, 0.0, 0.5, 0.98] {
+            for y in [-0.98f32, -0.5, 0.0, 0.5, 0.98] {
+                assert!(!slivered.faced(eye, exit.out(Vec3::new(x * exit.half.x, y * exit.half.y, 0.0))), "{x} {y}");
+            }
+        }
+        assert!(!bare(&mut slivered, eye, &exit));
+        assert!(bare(&mut warped([thick.clone(), strip(1.0)].concat(), &pairs), eye, &exit));
+        // The ground the end stands on, under the wall too, is under the
+        // way to the opening's foot, not in it.
+        let ground = vec![[Vec3::new(-5.0, 0.0, -5.0), Vec3::new(-5.0, 0.0, 5.0), Vec3::new(5.0, 0.0, 5.0)], [Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(5.0, 0.0, -5.0)]];
+        assert!(bare(&mut warped([thick.clone(), ground].concat(), &pairs), eye, &exit));
         // An end stood in the open: bare; with a box just behind it, not.
         let mut open = warped(Vec::new(), &pairs);
         assert!(bare(&mut open, Vec3::new(0.3, 1.5, -0.2), &exit));
