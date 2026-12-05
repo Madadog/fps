@@ -2749,9 +2749,20 @@ impl Brain {
             // side, up (and over).
             let d = goal - h;
             let along = d - u * d.dot(u);
-            let climb = (fu - u * u.dot(fu)).try_normalize().filter(|_| climbs && u.dot(fu) < 0.7 && d.dot(u) < -0.3);
+            // (Not with it higher up than itself: that's on top of the wall,
+            // or will be met going towards it; taken for the other side on
+            // either face of a thin wall, it went over and over the top.)
+            let climb = (fu - u * u.dot(fu)).try_normalize().filter(|_| climbs && u.dot(fu) < 0.7 && d.dot(u) < -0.3 && d.dot(fu) < 0.0);
             let want = climb.or(along.try_normalize()).unwrap_or(f);
-            f = (f + (want - f) * (1.0 - (-8.0 * dt).exp())).normalize_or(want);
+            // (Right behind it: it turns about to one side. Eased straight
+            // from one to the other its heading would stay as it is, and
+            // it'd go on away, up whatever wall's there and over.)
+            // (Not for what's nearly where it is: which way that lies along
+            // what it's on means little. To the side it's more to, if either.)
+            let behind = f.dot(want) < -0.95 && along.length() > 1.0;
+            let aside = u.cross(f).try_normalize().map(|s| if s.dot(want) < 0.0 { -s } else { s });
+            let toward = aside.filter(|_| behind).unwrap_or(want);
+            f = (f + (toward - f) * (1.0 - (-8.0 * dt).exp())).normalize_or(want);
             let step = speed * dt;
             let mut ahead = f * (step + SEGMENT);
             let mut blocked = world.ray(h, h + ahead).filter(|hit| facing(hit.normal, ahead).dot(u) < 0.7);
@@ -9773,6 +9784,26 @@ mod tests {
         tris.extend(block(Vec3::new(-10.0, -20.0, -10.0), Vec3::new(0.0, 4.0, 10.0)));
         tris.extend(block(Vec3::new(gap, -20.0, -10.0), Vec3::new(gap + 20.0, 4.0, 10.0)));
         tris
+    }
+
+    #[test]
+    fn a_centipede_turns_about_for_what_is_right_behind_it() {
+        // Heading straight away from where it's going, a wall 2 m ahead:
+        // it turns round on the floor (it went on, up the wall and over).
+        let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (a, b, c, d) = (at(-50.0, 0.0, -50.0), at(50.0, 0.0, -50.0), at(50.0, 0.0, 50.0), at(-50.0, 0.0, 50.0));
+        let mut tris = vec![[a, c, b], [a, d, c]];
+        tris.extend(block(at(-20.0, 0.0, -2.4), at(20.0, 3.0, -2.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        let mut rng = Rng::new(3);
+        let mut c = Brain::new(Species::Centipede, at(0.0, HALF + RADIUS, 0.0), 1.0, &mut rng);
+        c.ahead = Vec3::NEG_Z;
+        let goal = at(0.0, 0.0, 8.0);
+        for _ in 0..(3.0 / DT) as usize {
+            c.crawl(&mut world, Some(goal), 3.5, DT);
+            assert!(c.up.y > 0.9, "up the wall at {}", c.head_point());
+        }
+        assert!(c.head_point().distance(goal) < 1.5, "at {}", c.head_point());
     }
 
     #[test]
