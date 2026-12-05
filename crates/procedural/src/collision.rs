@@ -292,6 +292,12 @@ pub struct CollisionWorld {
     /// Whether rays meet the vehicles' shells rather than their boxes just
     /// now (within [`Self::ray_breaking`]).
     fine: bool,
+    /// What's drawn of the world and isn't solid ([`unsolid`]: a wall's
+    /// outer skin nobody can get to, trim), in a world of its own: nothing
+    /// meets it, but whoever asks what's to be seen somewhere (the game's
+    /// `warp_view`) must ask it too. None: nothing's drawn that isn't
+    /// solid, or nobody's said.
+    pub drawn: Option<Box<CollisionWorld>>,
     tris: Vec<[Vec3; 3]>,
     origin: Vec3,
     inv_cell: f32,
@@ -356,6 +362,31 @@ pub struct FloorTris {
     pub middle: f32,
 }
 
+/// The triangles of `meshes` (what's drawn) that aren't among `solid`: the
+/// same three corners, to the bit, whichever comes first (a face drawn and
+/// solid is put in both from the same numbers). As they're drawn: wound
+/// the way they face. None with no area.
+pub fn unsolid<'a>(meshes: impl IntoIterator<Item = &'a crate::build::MeshBuf>, solid: &[[Vec3; 3]]) -> Vec<[Vec3; 3]> {
+    // (Its corners in one order, 0 and -0 the same.)
+    let key = |t: &[Vec3; 3]| {
+        let mut k = t.map(|p| (p + Vec3::ZERO).to_array().map(f32::to_bits));
+        k.sort_unstable();
+        k
+    };
+    let known: bevy_platform::collections::HashSet<[[u32; 3]; 3]> = solid.iter().map(key).collect();
+    let mut left = Vec::new();
+    for buf in meshes {
+        let corner = |i: u32| buf.positions.get(i as usize).copied().map(Vec3::from_array);
+        for t in buf.indices.as_chunks::<3>().0 {
+            let [Some(a), Some(b), Some(c)] = t.map(corner) else { continue };
+            if (b - a).cross(c - a).length_squared() > 1e-10 && !known.contains(&key(&[a, b, c])) {
+                left.push([a, b, c]);
+            }
+        }
+    }
+    left
+}
+
 impl CollisionWorld {
     /// A world of `tris` and `panes` of glass, its broad phase's cells
     /// `cell` across.
@@ -399,6 +430,7 @@ impl CollisionWorld {
             apart: 0..0,
             shattered: Vec::new(),
             fine: false,
+            drawn: None,
             origin: Vec3::ZERO,
             inv_cell: 1.0 / cell,
             dims: IVec3::ONE,

@@ -1785,6 +1785,24 @@ pub(crate) fn regenerate(
     for e in &old {
         commands.entity(e).despawn();
     }
+    // (What's drawn of it and not solid, for who asks what's to be seen:
+    // `CollisionWorld::drawn`. Not of its buildings kept as rooms, which
+    // are drawn on their own, solid all over, and most of a city.)
+    let unsolid = {
+        let mut theirs: Vec<_> = match &level {
+            Level::Procedural(w) => w.built.iter().map(|b| b.collision.start as usize..b.collision.end as usize).collect(),
+            Level::Maze { .. } => Vec::new(),
+        };
+        theirs.sort_by_key(|r| r.start);
+        let mut own = Vec::new();
+        let mut from = 0;
+        for r in theirs {
+            own.extend_from_slice(collision.get(from..r.start).unwrap_or(&[]));
+            from = from.max(r.end);
+        }
+        own.extend_from_slice(collision.get(from..).unwrap_or(&[]));
+        collision::unsolid(surfaces.iter().map(|(buf, _)| buf), &own)
+    };
     // (The lamps' light baked, if there are lamps: on every mesh made for
     // it, see `lamps`.)
     let lightmap = match &mut level {
@@ -1850,6 +1868,9 @@ pub(crate) fn regenerate(
         Level::Maze { .. } => None,
     };
     let mut collision = CollisionWorld::with_floor(collision, panes, cell, floor);
+    if !unsolid.is_empty() {
+        collision.drawn = Some(Box::new(CollisionWorld::new(unsolid, cell)));
+    }
     // (Which way is down in it: [`procedural::pull`].)
     if let Level::Procedural(w) = &level {
         collision.pull = w.pull.clone();

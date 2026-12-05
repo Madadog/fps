@@ -560,9 +560,11 @@ pub fn clip_plane(far: &Transform, exit: &Gate, behind: bool) -> Vec4 {
 /// [`PLAIN`] of the end's plane, no face of the world's turned to it
 /// anywhere between it and the opening ([`faces_between`]: inside the wall
 /// the end is flat on, the wall's faces are seen from behind, and not
-/// drawn), and no line from it to the opening meets a body.
+/// drawn), none that's drawn and not solid either ([`CollisionWorld::drawn`]:
+/// a wall's outer skin, half a metre behind its face, filled the picture
+/// from just beyond it), and no line from it to the opening meets a body.
 fn bare(world: &mut CollisionWorld, far: Vec3, exit: &Gate) -> bool {
-    if exit.front(far).abs() > PLAIN || faces_between(world, far, exit) {
+    if exit.front(far).abs() > PLAIN || faces_between(world, far, exit) || world.drawn.as_deref_mut().is_some_and(|drawn| faces_between(drawn, far, exit)) {
         return false;
     }
     const ACROSS: [f32; 5] = [-0.98, -0.5, 0.0, 0.5, 0.98];
@@ -1662,6 +1664,17 @@ mod tests {
         // way; and further than `PLAIN`, it's not asked.
         assert!(!bare(&mut world, Vec3::new(0.3, 1.5, -0.5), &exit));
         assert!(!bare(&mut warped(Vec::new(), &pairs), Vec3::new(0.0, 1.5, -PLAIN - 0.1), &exit));
+        // The wall's other face drawn and not solid (an outer skin nobody
+        // gets to): in the way just the same, from beyond it; and what's
+        // drawn and solid isn't taken for it.
+        let skin = crate::procedural::build::MeshBuf { positions: thick.iter().flatten().map(|p| p.to_array()).collect(), indices: (0..12).collect(), ..default() };
+        let skinned = crate::collision::unsolid([&skin], &wall(0.0, 1.0));
+        assert_eq!(skinned, wall(-0.4, -1.0));
+        assert!(crate::collision::unsolid([&skin], &thick).is_empty());
+        let mut inner = warped(wall(0.0, 1.0), &pairs);
+        assert!(bare(&mut inner, Vec3::new(0.3, 1.5, -0.5), &exit));
+        inner.drawn = Some(Box::new(CollisionWorld::new(skinned, 2.0)));
+        assert!(!bare(&mut inner, Vec3::new(0.3, 1.5, -0.5), &exit) && bare(&mut inner, Vec3::new(0.3, 1.5, -0.2), &exit));
         // A wall with no thickness, a face each way in one place: the one
         // facing the camera is in the way, whichever a ray would meet.
         let thin: Vec<[Vec3; 3]> = wall(0.0, 1.0).into_iter().chain(wall(0.0, -1.0)).collect();
