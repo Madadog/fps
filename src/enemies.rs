@@ -163,7 +163,9 @@
 //! systems here add sprites, sounds and bookkeeping, and carry out attacks.
 //! Creatures further than [`FAR`] from the player think only every so many
 //! frames ([`EnemySettings::far_think`]), staggered, catching up the time
-//! they missed.
+//! they missed; between its thoughts each is drawn going evenly on to where
+//! the last took its body ([`glide`]), its model posed every frame all the
+//! same.
 
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_4, PI, TAU};
@@ -6075,9 +6077,13 @@ pub struct Creature {
     lod: u32,
     saved: f32,
     /// Further than [`FAR`] from the player, and whether it thought this
-    /// frame: its model's posed only when it has.
+    /// frame.
     pub far: bool,
     pub thought: bool,
+    /// Where it's drawn (its entity's place): where its body is, but far
+    /// off, thinking only now and then, on its even way to there between
+    /// one thought and the next ([`glide`]).
+    shown: Vec3,
     /// A fly's looping buzz, and whether it's the hunting one.
     buzz: Option<(Entity, bool)>,
     /// Drawn side-on: turned about to go left.
@@ -6089,7 +6095,7 @@ impl Creature {
     /// A creature that goes by `brain`, with nothing drawn for it.
     pub fn bare(brain: Brain) -> Creature {
         let (lost, sprites, frames) = (Vec::new(), Vec::new(), Vec::new());
-        Creature { brain, lost, torn: false, sprites, swing: 0.0, frames, anim: 0.0, lod: 0, saved: 0.0, far: false, thought: true, buzz: None, flip: false }
+        Creature { brain, lost, torn: false, sprites, swing: 0.0, frames, anim: 0.0, lod: 0, saved: 0.0, far: false, thought: true, shown: Vec3::INFINITY, buzz: None, flip: false }
     }
 }
 
@@ -6383,7 +6389,7 @@ pub fn spawn(commands: &mut Commands, assets: &CreatureAssets, brain: Brain, rng
     let (anim, lod) = (rand(rng, 0.0, 1.0), rng.below(720_720) as u32);
     let frames = vec![0; at.len()];
     let (lost, torn, saved, buzz, flip) = (Vec::new(), false, 0.0, None, false);
-    let creature = Creature { brain, lost, torn, sprites, swing: 0.0, frames, anim, lod, saved, far: false, thought: true, buzz, flip };
+    let creature = Creature { brain, lost, torn, sprites, swing: 0.0, frames, anim, lod, saved, far: false, thought: true, shown: Vec3::INFINITY, buzz, flip };
     commands.entity(entity).insert(creature);
     entity
 }
@@ -6744,6 +6750,15 @@ fn think(
             c.brain.crowd = crowd;
         }
     }
+    // Where each is drawn: where it is; one far off, thinking every so many
+    // frames, on its way there over the frames until it thinks again.
+    for (_, mut c, mut tf) in &mut creatures {
+        let left = if c.far { frames_left(*frame, c.lod, settings.far_think) } else { 1 };
+        c.shown = glide(c.shown, c.brain.body.pos, left);
+        if tf.translation != c.shown {
+            tf.translation = c.shown;
+        }
+    }
 }
 
 /// How near (m across the ground) another's middle may be before it's in the
@@ -6914,6 +6929,34 @@ const THINK_STEP: f32 = 0.1;
 /// every `every` frames.
 fn thinks_now(frame: u32, lod: u32, every: u32) -> bool {
     frame.wrapping_add(lod).is_multiple_of(every.max(1))
+}
+
+/// How many frames a far creature staggered by `lod` has, this one
+/// counted, until the one before it next thinks (its last with what it
+/// thought last: one, thinking every frame).
+fn frames_left(frame: u32, lod: u32, every: u32) -> u32 {
+    let every = every.max(1);
+    every - frame.wrapping_add(lod) % every
+}
+
+/// The furthest a creature drawn on its way to where it is may be from
+/// there (m): further (it's just been put somewhere, or gone through a
+/// warp), it's drawn there at once.
+const GLIDE: f32 = 3.0;
+
+/// Where a creature drawn at `shown` is drawn this frame, its body at `to`
+/// and `left` frames (this one counted) for getting there: an even share
+/// of the way, so that it's there on the last, its body having gone all
+/// the way at once when it thought. (Evenly from wherever it's drawn: its
+/// body moved meanwhile, pushed out of someone's way, it's still there on
+/// the last.)
+fn glide(shown: Vec3, to: Vec3, left: u32) -> Vec3 {
+    // (Drawn nowhere yet, it's not near.)
+    let near = shown.distance_squared(to) < GLIDE * GLIDE;
+    if left <= 1 || !near {
+        return to;
+    }
+    shown + (to - shown) / left as f32
 }
 
 /// How far to move each of `bodies` to keep them from piling into each
@@ -11507,6 +11550,52 @@ mod tests {
     }
 
     #[test]
+    fn far_creatures_are_drawn_going_evenly_between_their_thoughts() {
+        // A walker far off, told to go somewhere, thinking every 8th frame:
+        // its body goes eight frames' way at once, every eighth frame; its
+        // entity (what's drawn) goes about a frame's way each frame, never
+        // further from its body than what it went in one thought, and is
+        // with it on the frame before each. Near, it's where its body is.
+        assert_eq!((0..8).map(|f| frames_left(f, 3, 4)).collect::<Vec<_>>(), [1, 4, 3, 2, 1, 4, 3, 2]);
+        assert_eq!(glide(Vec3::ZERO, Vec3::X * 2.0, 4), Vec3::X * 0.5);
+        assert_eq!(glide(Vec3::ZERO, Vec3::X * 2.0, 1), Vec3::X * 2.0);
+        assert_eq!(glide(Vec3::ZERO, Vec3::X * 40.0, 4), Vec3::X * 40.0);
+        let ground = HALF + RADIUS;
+        for far in [true, false] {
+            let mut app = ragdoll_app(Vec3::new(if far { 150.0 } else { 20.0 }, ground, 60.0));
+            app.world_mut().resource_mut::<EnemySettings>().far_think = 8;
+            let e = put(&mut app, Species::Walker, Vec3::new(0.0, ground, 0.0));
+            app.world_mut().get_mut::<Creature>(e).unwrap().brain.order = Some(Order { at: Vec3::new(-60.0, ground, 0.0), cell: None, near: 1.0, urgent: true, pass: false });
+            for _ in 0..40 {
+                app.update();
+            }
+            let at = |app: &App| (app.world().get::<Transform>(e).unwrap().translation, brain(app, e).body.pos);
+            let (mut drawn, mut body) = at(&app);
+            let (mut steps, mut jumps, mut together, mut apart) = (vec![], vec![], 0, 0.0f32);
+            for _ in 0..64 {
+                app.update();
+                let (d, b) = at(&app);
+                steps.push(d.distance(drawn));
+                jumps.push(b.distance(body));
+                together += (d.distance(b) < 1e-4) as usize;
+                apart = apart.max(d.distance(b));
+                (drawn, body) = (d, b);
+            }
+            let speed = jumps.iter().sum::<f32>() / 64.0;
+            assert!(speed > 0.02, "not going: {speed}");
+            let most = steps.iter().copied().fold(0.0, f32::max);
+            let least = steps.iter().copied().fold(f32::MAX, f32::min);
+            if far {
+                assert_eq!(jumps.iter().filter(|j| **j > 1e-4).count(), 8, "{jumps:?}");
+                assert!(least > speed * 0.6 && most < speed * 1.5, "from {least} to {most} a frame, {speed} on the whole: {steps:?}");
+                assert!(together == 8 && apart < speed * 8.5, "together {together} times, {apart} apart at most");
+            } else {
+                assert!(together == 64 && jumps.iter().all(|j| *j > 1e-4));
+            }
+        }
+    }
+
+    #[test]
     fn far_creatures_keep_time_however_seldom_they_think() {
         // A bomber far off with its fuse lit for a second: gone off a second
         // later, thinking every frame or every 16th.
@@ -12773,7 +12862,9 @@ mod tests {
                 }
                 seen += 1;
                 let label = format!("a {:?} at {}", b.species, b.body.pos);
-                assert!(tf.rotation == b.body.frame.0 && tf.translation == b.body.pos, "{label}: its entity's at {} turned {}", tf.translation, tf.rotation);
+                // (One far off is drawn on its way to where its body is.)
+                let drawn = tf.translation == b.body.pos || (c.far && tf.translation.distance(b.body.pos) < 0.5);
+                assert!(tf.rotation == b.body.frame.0 && drawn, "{label}: its entity's at {} turned {}", tf.translation, tf.rotation);
                 let most = if b.body.mode == MoveMode::Fly { 0.2 } else { 0.06 };
                 assert!(b.body.up().angle_between(field.up(b.body.pos)) < most, "{label}: tilted, up {}", b.body.up());
                 let Some((_, picture)) = c.sprites.first().and_then(|s| sprites.iter().find(|(e, _)| e == s)) else { continue };

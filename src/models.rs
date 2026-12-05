@@ -3013,21 +3013,20 @@ fn hold_weapons(
 }
 
 /// Whether a creature's model needs posing this frame: out of the main
-/// camera's view (`seen` says whether its padded bounds are in it), or far
-/// off and not thinking this frame, it waits, unless something can't: it's
-/// never been posed, it's just been killed (tearing apart takes the pose),
-/// or its hurt flash comes or goes. Seen flinching from a hit (or about
-/// to), it's posed every frame till it's over.
-fn needs_pose(b: &Brain, (far, thought): (bool, bool), rig: &Rig, seen: bool) -> bool {
+/// camera's view (`seen` says whether its padded bounds are in it) it
+/// waits, unless something can't: it's never been posed, it's just been
+/// killed (tearing apart takes the pose), or its hurt flash comes or goes.
+/// (In view it's posed every frame, however seldom it thinks, far off:
+/// its legs go on between its thoughts as its body's drawn going on. A
+/// thousand of them far off and in view are half a millisecond a frame.)
+fn needs_pose(b: &Brain, rig: &Rig, seen: bool) -> bool {
     let flash = match b.species {
         Species::Centipede => rig.segments.iter().zip(&b.segments).any(|(s, seg)| (seg.hurt > 0.0) != s.flashing),
         _ => (b.hurt > 0.0 && b.alive()) != rig.flashing,
     };
     let dying = !b.alive() && !rig.torn && b.species != Species::Centipede;
-    // (Getting up from lying limp, it's eased into from the ragdoll; in a
-    // vehicle, it's turned with it.)
-    let flinching = !b.flinches.is_empty() || rig.flinch.on();
-    !rig.posed || dying || flash || b.rising > 0.0 || (seen && (!far || thought || flinching || b.body.seat.is_some()))
+    // (Getting up from lying limp, it's eased into from the ragdoll.)
+    !rig.posed || dying || flash || b.rising > 0.0 || seen
 }
 
 /// Whether any of a creature's model may be in `frustum`, wherever it's
@@ -3295,12 +3294,12 @@ pub(crate) fn animate_creatures(
             continue;
         }
         let b = &c.brain;
-        // Out of sight, or far off between its thoughts: left as it is,
-        // the time kept for when it's next posed. (Seen through a warp is
+        // Out of sight: left as it is, the time kept for when it's next
+        // posed. (Seen through a warp is
         // in sight.)
         let seen = frustum.as_ref().is_none_or(|f| in_view(f, b)) || eyes.as_ref().is_some_and(|e| e.0.iter().any(|e| in_view(&e.frustum, b)));
         rig.idle += dt;
-        if !needs_pose(b, (c.far, c.thought), rig, seen) {
+        if !needs_pose(b, rig, seen) {
             // (Out of sight, a hit's not flinched from.)
             c.brain.flinches.clear();
             continue;
@@ -4237,6 +4236,7 @@ struct Flinching {
 
 impl Flinching {
     /// Still flinching from something.
+    #[cfg(test)]
     fn on(&self) -> bool {
         self.rock != Spring::default() || self.turns.iter().chain(&self.shoves).any(|s| *s != Spring::default())
     }
@@ -7296,9 +7296,8 @@ mod tests {
             s.pos = Vec3::new(0.0, 0.3, -10.0);
         }
         assert!(in_view(&frustum, &through));
-        // Posed: in view and near, or far on a frame it thinks; never out
-        // of view or far between thoughts, unless it's never been posed, its
-        // hurt flash changes or it's just been killed.
+        // Posed: in view; never out of view, unless it's never been posed,
+        // its hurt flash changes or it's just been killed.
         let rig = |posed: bool, flashing: bool, torn: bool| Rig {
             root: Entity::PLACEHOLDER,
             parts: Vec::new(),
@@ -7322,19 +7321,19 @@ mod tests {
             was: (Vec3::ZERO, Vec3::Y),
         };
         let b = brain(Species::Walker, 0.0, -10.0);
-        for (seen, far, thought, posed) in [(true, false, false, true), (true, true, false, false), (true, true, true, true), (false, false, true, false), (false, true, true, false)] {
-            assert_eq!(needs_pose(&b, (far, thought), &rig(true, false, false), seen), posed, "seen {seen} far {far} thought {thought}");
+        for seen in [true, false] {
+            assert_eq!(needs_pose(&b, &rig(true, false, false), seen), seen, "seen {seen}");
         }
-        assert!(needs_pose(&b, (true, false), &rig(false, false, false), false));
+        assert!(needs_pose(&b, &rig(false, false, false), false));
         let mut hurt = brain(Species::Walker, 0.0, 10.0);
         hurt.wound(0, 1.0, crate::enemies::Who::Player);
-        assert!(needs_pose(&hurt, (true, false), &rig(true, false, false), false), "the flash coming");
-        assert!(!needs_pose(&hurt, (true, false), &rig(true, true, false), false));
+        assert!(needs_pose(&hurt, &rig(true, false, false), false), "the flash coming");
+        assert!(!needs_pose(&hurt, &rig(true, true, false), false));
         let mut killed = brain(Species::Walker, 0.0, 10.0);
         killed.wound(0, 1000.0, crate::enemies::Who::Player);
         killed.hurt = 0.0;
-        assert!(needs_pose(&killed, (true, false), &rig(true, false, false), false), "the death frame");
-        assert!(!needs_pose(&killed, (true, false), &rig(true, false, true), false));
+        assert!(needs_pose(&killed, &rig(true, false, false), false), "the death frame");
+        assert!(!needs_pose(&killed, &rig(true, false, true), false));
     }
 
     #[test]
