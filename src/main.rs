@@ -557,6 +557,13 @@ pub struct PlayerSettings {
     /// How many pieces of what's been torn apart (gibs) are kept at once:
     /// more, and the oldest go (none: none are made).
     pub gibs: u32,
+    /// How near the camera a building's drawn in full, its insides and
+    /// its panes of glass (m); further off, its outside alone, its windows
+    /// drawn on it ([`rooms::detail`]). 0: every one as from afar.
+    pub building_detail: f32,
+    /// And how much further off than that one drawn in full stays so (m),
+    /// so that it doesn't change back and forth about that far off.
+    pub building_slack: f32,
     /// Creatures go limp (ragdolls) when knocked hard, then get up
     /// ([`ragdoll`]); off, they don't (corpses still fall limp).
     pub ragdolls: bool,
@@ -777,6 +784,8 @@ impl Default for PlayerSettings {
             flashlight_beam: 45.0,
             flashlight_shadows: true,
             gibs: 400,
+            building_detail: rooms::NEAR,
+            building_slack: rooms::SLACK,
             ragdolls: true,
             show_hitboxes: false,
             show_wireframe: false,

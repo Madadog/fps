@@ -69,12 +69,20 @@ pub const OFF_LEVEL: &str = "Rooms are built only where down is the same way eve
 pub const TAG: u32 = crate::physics::APART;
 
 /// A building's drawn in full while the camera's this near it (m), and
-/// from afar once it's this much further off than that.
-const NEAR: f32 = 70.0;
-const SLACK: f32 = 12.0;
+/// from afar once it's this much further off than that, as the settings
+/// are to begin with ([`PlayerSettings::building_detail`],
+/// [`PlayerSettings::building_slack`]).
+pub const NEAR: f32 = 70.0;
+pub const SLACK: f32 = 12.0;
+/// How long a building near an eye that looked through a warp is still
+/// drawn in full once no eye's there (s): a picture that's gone for a
+/// moment (its end out of sight behind something, then seen again) doesn't
+/// change what's in it back and forth.
+const LINGER: f32 = 1.0;
 
 /// How near the camera a building's drawn in full (m), where it isn't
-/// [`NEAR`]: the scripted runs' `near` (0: every one as from afar).
+/// what the settings say: the scripted runs' `near` (0: every one as from
+/// afar).
 #[derive(Resource)]
 pub struct Near(pub f32);
 
@@ -134,16 +142,41 @@ pub fn stand(world: &mut procedural::World, collision: &mut CollisionWorld, comm
 }
 
 /// Each building shown in full while the camera's near it (or one of those
-/// looking through warps: [`crate::warp_view::Eyes`]), and as its outside
-/// alone from further off.
-pub fn detail(camera: Query<&GlobalTransform, With<MainCamera>>, standing: Option<ResMut<Standing>>, reach: Option<Res<Near>>, mut shown: Query<&mut Visibility, With<Part>>, eyes: Option<Res<crate::warp_view::Eyes>>) {
+/// looking through warps, or one that did within [`LINGER`]:
+/// [`crate::warp_view::Eyes`]), and as its outside alone from further off:
+/// how near, the settings say ([`PlayerSettings::building_detail`]), and
+/// as many times further as the view's magnified, aiming (what's brought
+/// near is seen as what's near).
+#[allow(clippy::too_many_arguments)]
+pub fn detail(
+    camera: Query<&GlobalTransform, With<MainCamera>>,
+    standing: Option<ResMut<Standing>>,
+    reach: Option<Res<Near>>,
+    (settings, player): (Option<Res<crate::PlayerSettings>>, Option<Res<crate::player::Player>>),
+    time: Option<Res<Time>>,
+    mut shown: Query<&mut Visibility, With<Part>>,
+    eyes: Option<Res<crate::warp_view::Eyes>>,
+    mut lingering: Local<Vec<(Vec3, f32)>>,
+) {
     let (Some(mut standing), Ok(eye)) = (standing, camera.single().map(|t| t.translation())) else { return };
-    let reach = reach.map_or(NEAR, |r| r.0);
-    let others = eyes.as_deref().map_or(&[][..], |e| &e.0[..]);
+    let (set, slack) = settings.map_or((NEAR, SLACK), |s| (s.building_detail, s.building_slack.max(0.0)));
+    let reach = reach.map_or(set, |r| r.0) * player.map_or(1.0, |p| p.magnified());
+    // (The eyes through warps, and where there were any a moment ago.)
+    let dt = time.map_or(0.0, |t| t.delta_secs());
+    lingering.retain_mut(|l| {
+        l.1 -= dt;
+        l.1 > 0.0
+    });
+    for e in eyes.as_deref().map_or(&[][..], |e| &e.0[..]) {
+        match lingering.iter_mut().find(|l| l.0.distance_squared(e.at) < 1.0) {
+            Some(l) => *l = (e.at, LINGER),
+            None => lingering.push((e.at, LINGER)),
+        }
+    }
     for stood in standing.bypass_change_detection().0.iter_mut() {
         let off = |eye: Vec3| (eye - eye.clamp(stood.bounds.0, stood.bounds.1)).length();
-        let off = others.iter().fold(off(eye), |o, e| o.min(off(e.at)));
-        let near = reach > 0.0 && off < if stood.near { reach + SLACK } else { reach };
+        let off = lingering.iter().fold(off(eye), |o, e| o.min(off(e.0)));
+        let near = reach > 0.0 && off < if stood.near { reach + slack } else { reach };
         if near == stood.near {
             continue;
         }
@@ -1332,6 +1365,33 @@ mod tests {
         // (Not straight back again a little further off than it came in at.)
         assert_eq!(look_from(&mut site, mid + out * (NEAR + 5.0)), (true, false, true, false));
         assert_eq!(look_from(&mut site, mid + out * (NEAR + SLACK + 10.0)), (false, true, false, true));
+        // As near as the settings say (and none in full at 0); aiming, as
+        // many times further as the view's magnified.
+        site.w.insert_resource(crate::PlayerSettings { building_detail: 200.0, building_slack: 0.0, ..default() });
+        assert_eq!(look_from(&mut site, mid + out * 190.0), (true, false, true, false));
+        assert_eq!(look_from(&mut site, mid + out * 210.0), (false, true, false, true));
+        site.w.resource_mut::<crate::PlayerSettings>().building_detail = 0.0;
+        assert_eq!(look_from(&mut site, mid + out * 2.0), (false, true, false, true));
+        site.w.insert_resource(crate::PlayerSettings::default());
+        let aim = |site: &mut Site, zoom: f32, aim: f32| {
+            let mut p = site.w.resource_mut::<crate::player::Player>();
+            (p.zoom, p.aim) = (zoom, aim);
+        };
+        aim(&mut site, 3.0, 1.0);
+        assert_eq!(look_from(&mut site, mid + out * (NEAR * 3.0 - 5.0)), (true, false, true, false));
+        aim(&mut site, 1.0, 0.0);
+        assert_eq!(look_from(&mut site, mid + out * (NEAR * 3.0 - 5.0)), (false, true, false, true));
+        // One an eye through a warp is near is in full, and for a moment
+        // after no eye's there; then as from afar again.
+        let eye = |at: Vec3| crate::warp_view::Eye { at, frustum: default() };
+        site.w.insert_resource(crate::warp_view::Eyes(vec![eye(mid + out * 10.0)]));
+        site.w.insert_resource(Time::<()>::default());
+        assert_eq!(look_from(&mut site, mid + out * 400.0), (true, false, true, false));
+        site.w.insert_resource(crate::warp_view::Eyes(vec![]));
+        site.w.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(LINGER * 0.5));
+        assert_eq!(look_from(&mut site, mid + out * 400.0), (true, false, true, false));
+        site.w.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(LINGER));
+        assert_eq!(look_from(&mut site, mid + out * 400.0), (false, true, false, true));
         // Changed while it's near, it's still drawn in full.
         look_from(&mut site, mid + out * 5.0);
         assert_eq!(site.aim(mid + out * 5.0 + Vec3::Y * 0.4, mid, Fit::Doorway), None);

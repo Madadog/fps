@@ -135,8 +135,32 @@ const CLIP: f32 = 0.003;
 /// on stays behind it.
 const PULL: f32 = 0.004;
 /// An end that looks smaller than this (about the share of the view in
-/// steradians of a hundred pixels) isn't worth a picture.
+/// steradians of a hundred pixels) isn't worth a picture: in a view as wide
+/// as [`USUAL`]; in one narrower (aiming, what's ahead magnified) or wider,
+/// as much smaller or bigger as the view is ([`smallest`]), so it's the
+/// same share of the screen.
 const SMALLEST: f32 = 1e-4;
+/// How far across and up a view 85° high and 16:9 reaches a step ahead of
+/// its eye ([`lens`]).
+const USUAL: Vec2 = Vec2::new(1.629, 0.9163);
+
+/// [`SMALLEST`] for a view that reaches `lens` across and up.
+fn smallest(lens: Vec2) -> f32 {
+    SMALLEST * lens.x * lens.y / (USUAL.x * USUAL.y)
+}
+
+/// Where on an end (or on any outline, from its middle to its corners) to
+/// look for a way to it: the middle and the corners a little in first
+/// (what's wholly in sight is found at once), then between them. An end
+/// half hidden, with only a strip of it seen past a crate or through a
+/// gap, is still seen.
+const LOOKS: [(f32, f32); 25] = [
+    (0.0, 0.0), (-0.9, -0.9), (0.9, -0.9), (0.9, 0.9), (-0.9, 0.9),
+    (0.0, -0.9), (0.9, 0.0), (0.0, 0.9), (-0.9, 0.0),
+    (-0.45, -0.45), (0.45, -0.45), (0.45, 0.45), (-0.45, 0.45),
+    (0.0, -0.45), (0.45, 0.0), (0.0, 0.45), (-0.45, 0.0),
+    (-0.45, -0.9), (0.45, -0.9), (0.9, -0.45), (0.9, 0.45), (0.45, 0.9), (-0.45, 0.9), (-0.9, 0.45), (-0.9, -0.45),
+];
 /// How much nearer than the end a picture seen in another's drawn, for each
 /// metre it is from the camera seeing it (far off, [`PULL`] is too little
 /// for the depth buffer to tell from the flat look under it, which only the
@@ -581,8 +605,9 @@ fn weight(g: &Gate, eye: Vec3) -> f32 {
 }
 
 /// Whether the main eye at `eye` sees end `i` (`g`): it's in `frustum`, the
-/// eye's off its plane, and the way to its middle or to one of its corners
-/// (a little in from them) meets it first and nothing but glass on the way.
+/// eye's off its plane, and the way to some place on it ([`LOOKS`]: its
+/// middle, its corners a little in, and between) meets it first and nothing
+/// but glass on the way.
 fn in_sight(world: &mut CollisionWorld, eye: Vec3, i: u32, g: &Gate, frustum: &Frustum) -> bool {
     let bounds = Aabb { center: Vec3A::ZERO, half_extents: Vec3A::new(g.half.x, g.half.y, 0.01) };
     if !frustum.intersects_obb(&bounds, &Affine3A::from_rotation_translation(g.rot, g.pos), true, false) {
@@ -594,7 +619,7 @@ fn in_sight(world: &mut CollisionWorld, eye: Vec3, i: u32, g: &Gate, frustum: &F
     }
     // (A centimetre past it, so the way's sure to cross it.)
     let past = g.normal() * -off.signum() * 0.01;
-    [(0.0, 0.0), (-0.9, -0.9), (0.9, -0.9), (0.9, 0.9), (-0.9, 0.9)].into_iter().any(|(x, y)| {
+    LOOKS.into_iter().any(|(x, y)| {
         let p = g.out(Vec3::new(x * g.half.x, y * g.half.y, 0.0)) + past;
         world.warps.meet(eye, p).is_some_and(|(j, _)| j == i) && world.clear_past_glass(eye, p)
     })
@@ -641,7 +666,7 @@ fn choose(world: &mut CollisionWorld, tf: &Transform, p: &PerspectiveProjection,
             continue;
         }
         let w = weight(&g, eye);
-        if w >= SMALLEST && ahead(&g) && in_sight(world, eye, i, &g, frustum) {
+        if w >= smallest(lens) && ahead(&g) && in_sight(world, eye, i, &g, frustum) {
             seen.push((end, i, w));
         }
     }
@@ -709,7 +734,7 @@ fn further(world: &mut CollisionWorld, view: &View, k: usize, lens: Vec2) -> Vec
             continue;
         }
         let worth = (weight(&g, at) * (some / all).min(1.0)).min(view.worth);
-        if worth < SMALLEST || !seen_through(world, view, &exit, j, &g, &part, lens) {
+        if worth < smallest(lens) || !seen_through(world, view, &exit, j, &g, &part, lens) {
             continue;
         }
         let far = beyond(&world.warps.map(j), &view.far);
@@ -788,13 +813,17 @@ fn area(of: &[Vec2]) -> f32 {
 /// Whether end `j` (`g`) is seen in the picture of `view`, which looks out
 /// of `exit`, within `part` of the screen: the way from just beyond
 /// `exit`'s plane to where `part`'s middle is on the end (or one of its
-/// corners, a little in from them) meets it first, with nothing but glass
-/// on the way (what's nearer than `exit`'s plane isn't drawn).
+/// corners, a little in from them, or the middle of one of its sides, or
+/// halfway to any of those) meets it first, with nothing but glass on the
+/// way (what's nearer than `exit`'s plane isn't drawn).
 fn seen_through(world: &mut CollisionWorld, view: &View, exit: &Gate, j: u32, g: &Gate, part: &[Vec2], lens: Vec2) -> bool {
     let at = view.far.translation;
     let middle = part.iter().copied().sum::<Vec2>() / part.len() as f32;
     let past = g.normal() * -g.front(at).signum() * 0.01;
-    std::iter::once(middle).chain(part.iter().map(|c| middle + (*c - middle) * 0.9)).any(|s| {
+    let sides = (0..part.len()).map(|k| (part[k] + part[(k + 1) % part.len()]) * 0.5);
+    let about: Vec<Vec2> = part.iter().copied().chain(sides).collect();
+    let mut looks = std::iter::once(middle).chain(about.iter().map(|c| middle + (*c - middle) * 0.9)).chain(about.iter().map(|c| middle + (*c - middle) * 0.45));
+    looks.any(|s| {
         let d = view.far.rotation * Vec3::new(s.x * lens.x, s.y * lens.y, -1.0);
         let (Some(from), Some(to)) = (along(exit, at, d), along(g, at, d)) else { return false };
         // (Beyond where the picture's cut off.)
@@ -1922,6 +1951,40 @@ mod tests {
         let off = world.warps.gates()[0].pos.distance(chosen[0].far.translation);
         assert!(off > 200.0 && chosen[1].pull > PULL && chosen[1].pull >= off * PULL_FAR, "{off} {}", chosen[1].pull);
         assert_eq!(chosen[0].pull, PULL);
+    }
+
+    #[test]
+    fn an_end_seen_only_in_part_or_only_aiming_still_has_its_picture() {
+        // An end 6 m ahead with a wall a metre before it: its middle and its
+        // corners are hidden from the eye, but a gap in the wall 30 cm wide,
+        // to one side of the middle, shows a strip of it. It's in sight, and
+        // has its picture; with the gap walled up it's not.
+        let sheet = |x0: f32, x1: f32| {
+            let c = [Vec3::new(x0, 0.0, 1.0), Vec3::new(x1, 0.0, 1.0), Vec3::new(x1, 3.0, 1.0), Vec3::new(x0, 3.0, 1.0)];
+            vec![[c[0], c[1], c[2]], [c[0], c[2], c[3]]]
+        };
+        let pair = [(door(Vec3::new(0.0, 1.1, 0.0), Vec3::Z), door(Vec3::new(40.0, 1.1, 0.0), Vec3::Z))];
+        let eye = Transform::from_xyz(0.0, 1.1, 6.0).looking_to(Vec3::NEG_Z, Vec3::Y);
+        let gapped = [sheet(-3.0, 0.15), sheet(0.45, 3.0)].concat();
+        let mut world = warped(gapped.clone(), &pair);
+        // (As it was looked for before: the middle and the corners, hidden.)
+        let g = world.warps.gates()[0];
+        for (x, y) in [(0.0, 0.0), (-0.9, -0.9), (0.9, -0.9), (0.9, 0.9), (-0.9, 0.9)] {
+            assert!(!world.clear(eye.translation, g.out(Vec3::new(x * g.half.x, y * g.half.y, 0.0))), "{x} {y}");
+        }
+        assert_eq!(chains(&views(&mut world, &eye, 8, 1)), vec![vec![0]]);
+        let mut world = warped([gapped, sheet(0.15, 0.45)].concat(), &pair);
+        assert!(views(&mut world, &eye, 8, 1).is_empty());
+        // One 300 m off is too small on the screen for a picture; aiming,
+        // the view a quarter as wide, it's as big on it as one 75 m off,
+        // and has one.
+        let pair = [(door(Vec3::new(0.0, 1.1, -300.0), Vec3::Z), door(Vec3::new(40.0, 1.1, 0.0), Vec3::Z))];
+        let mut world = warped(Vec::new(), &pair);
+        assert!(views(&mut world, &eye, 8, 1).is_empty());
+        let aiming = PerspectiveProjection { fov: 2.0 * ((35f32.to_radians()).tan() / 4.0).atan(), ..lens70() };
+        let chosen = choose(&mut world, &eye, &aiming, &aiming.compute_frustum(&GlobalTransform::from(eye)), 8, 1, false).0;
+        assert_eq!(chains(&chosen), vec![vec![0]]);
+        assert!((smallest(lens(&PerspectiveProjection { fov: 85f32.to_radians(), aspect_ratio: 16.0 / 9.0, ..default() })) / SMALLEST - 1.0).abs() < 1e-3);
     }
 
     #[test]

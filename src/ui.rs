@@ -3049,7 +3049,14 @@ fn effects_page(ui: &mut egui::Ui, p: &mut PlayerSettings, models: &mut bool, vi
                 ui.label("crates, wood, ice and foam break under shots, blasts, blows and hard knocks");
             });
         });
+        row(ui, "Buildings in full", |ui| {
+            ui.add(egui::Slider::new(&mut p.building_detail, 0.0..=600.0).step_by(5.0).suffix(" m").text("from the camera (0: none)"));
+        });
+        row(ui, "And until", |ui| {
+            ui.add(egui::Slider::new(&mut p.building_slack, 0.0..=100.0).step_by(1.0).suffix(" m").text("further off than that"));
+        });
     });
+    note(ui, "A building near the camera is drawn in full: its rooms, its stairs, its panes of glass. Further off it's drawn as its outside alone, its windows painted on, which is much less to draw. One that's come near stays in full until it's that much further off again, so it doesn't change back and forth at the edge. Aiming, both are as many times further as the view's magnified.");
     ui.add_space(4.0);
     warp_pictures(ui, views);
 }
