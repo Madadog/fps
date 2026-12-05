@@ -547,6 +547,9 @@ const RUNNING_LEAP: f32 = 5.0;
 /// that's below it: right underneath (within so far across, and so much
 /// more for each metre down), or (off a wall) well below and no further
 /// off than this; how fast at most (m/s); how long before it may again (s).
+/// How near what it's after a crawler on the ground is, over the ground,
+/// to climb whatever's in its way there, with that well above it (m).
+const ABOVE: f32 = 1.5;
 const HOP_UNDER: (f32, f32) = (1.5, 0.35);
 const HOP_REACH: f32 = 8.0;
 const HOP_SPEED: f32 = 10.0;
@@ -2759,7 +2762,11 @@ impl Brain {
                 let from = h + side * (0.7 * s);
                 world.ray(from, from + f * (step + SEGMENT + 0.6)).is_some()
             };
-            if blocked.is_some() && u.dot(fu) > 0.7 && !(wide(world, 1.0) && wide(world, -1.0)) {
+            // (But up whatever what it's after is right above, on a wall
+            // met slantwise or by its end, or on a post: that's the way to
+            // it, and round it there's only round again.)
+            let above = d.dot(fu) > 1.0 && along.length() < ABOVE;
+            if blocked.is_some() && u.dot(fu) > 0.7 && !above && !(wide(world, 1.0) && wide(world, -1.0)) {
                 // (That way round, if there's room.)
                 let s = if d.dot(side) >= 0.0 { 1.0 } else { -1.0 };
                 let round = [side * s, -side * s].into_iter().find(|w| world.clear(h, h + *w * (step + SEGMENT)));
@@ -9766,6 +9773,47 @@ mod tests {
         tris.extend(block(Vec3::new(-10.0, -20.0, -10.0), Vec3::new(0.0, 4.0, 10.0)));
         tris.extend(block(Vec3::new(gap, -20.0, -10.0), Vec3::new(gap + 20.0, 4.0, 10.0)));
         tris
+    }
+
+    #[test]
+    fn centipedes_get_up_to_someone_on_top_of_a_wall() {
+        // Someone stood on a wall 3 m high (thin as a maze's or thick, short
+        // or long; at its middle, 0.3 m from its end, 1.2 m from it), and a
+        // centipede on the ground from every side, from beyond its end and
+        // from right at its foot: within reach of them in a few seconds.
+        // (Under them it went round and round on the ground: the wall met
+        // slantwise, or by its end, was taken for a post to go round.)
+        let (current, _) = maze_world(false, 2);
+        // (Off where the maze's cells are: no routes, as in the open.)
+        let o = Vec3::new(-300.0, 0.0, -300.0);
+        let at = |x: f32, z: f32| o + Vec3::new(x, 0.0, z);
+        let (a, b, c, d) = (at(-200.0, -200.0), at(200.0, -200.0), at(200.0, 200.0), at(-200.0, 200.0));
+        let cfg = EnemySettings { sight: 100.0, ..default() };
+        for thick in [0.1f32, 0.3, 0.6, 1.2] {
+            for long in [4.0f32, 12.0] {
+                for zp in [0.0, long / 2.0 - 0.3, long / 2.0 - 1.2] {
+                    for from in [(-5.0f32, 0.0f32), (-5.0, 3.0), (5.0, -2.0), (-2.0, -long / 2.0 - 3.0), (0.1, long / 2.0 + 4.0), (-1.0, 1.0), (6.0, 6.0), (-0.6, 0.2)] {
+                        let mut tris = vec![[a, c, b], [a, d, c]];
+                        tris.extend(block(o + Vec3::new(0.0, 0.0, -long / 2.0), o + Vec3::new(thick, 3.0, long / 2.0)));
+                        let mut world = CollisionWorld::new(tris, 2.0);
+                        let mut target = Player::default();
+                        target.pos = o + Vec3::new(thick / 2.0, 3.0 + HALF + RADIUS, zp);
+                        let feet = target.pos - Vec3::Y * (HALF + RADIUS);
+                        let mut rng = Rng::new(11);
+                        let mut brain = Brain::new(Species::Centipede, o + Vec3::new(from.0, HALF + RADIUS, from.1), 1.0, &mut rng);
+                        brain.alert(Who::Player);
+                        let mut nearest = f32::MAX;
+                        for _ in 0..(8.0 / DT) as usize {
+                            let mut senses = Senses::new(&mut world, &current, &target, None);
+                            brain.think(&mut senses, &cfg, &mut rng, DT);
+                            nearest = nearest.min(brain.head_point().distance(feet));
+                        }
+                        let ends = brain.head_point() - o;
+                        assert!(nearest < 1.0, "a wall {thick} thick and {long} long, them {zp} along, from {from:?}: no nearer than {nearest}, ends at {ends}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
