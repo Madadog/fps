@@ -598,6 +598,8 @@ pub struct PlayerSettings {
     /// Vehicles: which seat E gets into, of those free: the nearest, or the
     /// driver's unless the crosshair's on another ([`vehicles::SeatPick`]).
     pub seat_pick: vehicles::SeatPick,
+    /// How the spawn tool's menu looks.
+    pub spawn_look: spawn::Look,
     /// Vehicles: their wheels pull towards whatever surface they're over,
     /// as well as push off it (hard enough to drive up walls), so many
     /// times as hard as usual.
@@ -654,7 +656,7 @@ impl PlayerSettings {
         let o = other.clone();
         (self.sensitivity, self.fov, self.camera_distance, self.shoulder, self.shoulder_offset) = (o.sensitivity, o.fov, o.camera_distance, o.shoulder, o.shoulder_offset);
         (self.aim_distance, self.aim_zoom, self.scope_zoom, self.hold_look, self.hold_look_on_foot) = (o.aim_distance, o.aim_zoom, o.scope_zoom, o.hold_look, o.hold_look_on_foot);
-        (self.turn_ease, self.warp_ease, self.view_sway, self.seat_pick) = (o.turn_ease, o.warp_ease, o.view_sway, o.seat_pick);
+        (self.turn_ease, self.warp_ease, self.view_sway, self.seat_pick, self.spawn_look) = (o.turn_ease, o.warp_ease, o.view_sway, o.seat_pick, o.spawn_look);
         (self.flashlight_power, self.flashlight_range, self.flashlight_beam, self.flashlight_shadows) = (o.flashlight_power, o.flashlight_range, o.flashlight_beam, o.flashlight_shadows);
         (self.gibs, self.ragdolls, self.show_hitboxes, self.show_wireframe, self.show_nav, self.interior_lights) = (o.gibs, o.ragdolls, o.show_hitboxes, o.show_wireframe, o.show_nav, o.interior_lights);
         (self.manual_gears, self.steer_by_camera, self.auto_indicators, self.pickups) = (o.manual_gears, o.steer_by_camera, o.auto_indicators, o.pickups);
@@ -798,6 +800,7 @@ impl Default for PlayerSettings {
             auto_indicators: false,
             view_sway: false,
             seat_pick: vehicles::SeatPick::Aimed,
+            spawn_look: spawn::Look::Wheel,
             sticky_wheels: false,
             sticky_strength: 1.0,
             vehicle_damage: true,

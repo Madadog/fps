@@ -1547,7 +1547,7 @@ fn apply_preset(
         }
     }
     if let Some(look) = shot.get("picker").and_then(crate::spawn::Look::named) {
-        spawn.picker.look = look;
+        player_settings.spawn_look = look;
     }
     // (The page of what's picked, unless one's asked for.)
     spawn.page = shot.get("page").and_then(SpawnPage::named).unwrap_or(SpawnPage::of(spawn.chosen));

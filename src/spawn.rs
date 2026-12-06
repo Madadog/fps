@@ -62,8 +62,8 @@
 //! hand, the trigger does all that right click does above (puts down what's
 //! picked, again and again while it's held; works the tool picked; drags a
 //! piece to size), the wireframe of where shows all the while, and right
-//! click opens its menu ([`Picker`]) in one of three looks ([`Look`]), to
-//! be switched between in the menu itself: a wheel round the pointer (the
+//! click opens its menu ([`Picker`]) at the crosshair, in one of three looks
+//! ([`Look`], a setting on the Weapons page): a wheel (the
 //! pages in a ring, the things on the page the pointer's on in a ring round
 //! that: hold the button, move out over one and let go, or click one), a
 //! list (the pages down the side, a box to type a name into, Enter taking
@@ -658,7 +658,7 @@ impl Look {
 
     pub fn about(self) -> &'static str {
         match self {
-            Look::Wheel => "The pages in a ring round the pointer, their things in a ring round that: hold {alt}, move out over one and let go (or click it)",
+            Look::Wheel => "The pages in a ring round the crosshair, their things in a ring round that: hold {alt}, move out over one and let go (or click it)",
             Look::List => "The pages down the side and their things in a list: click one, or type a name and press Enter",
             Look::Grid => "The spawn menu's window of pictures: a click picks, and it stays open till it's shut",
         }
@@ -674,7 +674,6 @@ impl Look {
 /// The spawn tool's menu, opened by right click with the tool in hand.
 #[derive(Default)]
 pub struct Picker {
-    pub look: Look,
     /// The tool's in hand, to be worked ([`wielded`]): as of this frame.
     pub wielded: bool,
     /// How long the menu's been open (s), and whether the button that
@@ -685,14 +684,12 @@ pub struct Picker {
     /// again (false): whatever the pointer's on is to be picked, and the
     /// menu shut (the UI sees to it).
     pub take: Option<bool>,
-    /// It's just been opened: where it goes is still to be settled (by the
-    /// UI, as it first shows it).
+    /// It's just been opened: where the pointer is is still to be noted
+    /// (by the UI, as it first shows it).
     pub fresh: bool,
-    /// Where on the screen the menu's middle is (px): where the pointer was
-    /// as it opened (none: not known, the middle of the screen).
-    pub at: Option<Vec2>,
-    /// Where the pointer was as it opened: what it's over counts only once
-    /// it's moved from there.
+    /// Where the pointer was as it opened (the middle of the screen, where
+    /// the menu is, if the window let it be put there: [`picker`]): what
+    /// it's over counts only once it's moved from there.
     pub from: Option<Vec2>,
     /// It's just opened, or changed its look: the list's box is to be typed
     /// in at once.
@@ -1100,8 +1097,9 @@ fn keys(
 /// since, or pressed again, the button takes what the pointer's on and
 /// shuts it (the UI does, told by [`Picker::take`]). Left beside the world
 /// (a click on the world: only the grid stays open so), right click brings
-/// the mouse back to it. And the tool's seen to work as its trigger's
-/// pulled.
+/// the mouse back to it. As it opens the pointer's put at the crosshair,
+/// which the wheel and the list are round. And the tool's seen to work as
+/// its trigger's pulled.
 fn picker(
     time: Res<Time<Real>>,
     keys: Keys,
@@ -1109,6 +1107,7 @@ fn picker(
     mut settings: ResMut<SpawnSettings>,
     mut combat: ResMut<crate::combat::Combat>,
     player_settings: Res<PlayerSettings>,
+    mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
 ) {
     let wielded = settings.picker.wielded;
     let worked = settings.request.is_some() || (game.aiming() && settings.chosen.own_clicks() && keys.just_pressed(Action::Fire));
@@ -1121,12 +1120,16 @@ fn picker(
         if wielded && game.aiming() && keys.just_pressed(Action::Alt) {
             (game.spawn_menu, game.spawn_aside) = (true, false);
             (p.held, p.fresh, p.focus) = (true, true, true);
+            if let Ok(mut window) = windows.single_mut() {
+                let middle = window.size() * 0.5;
+                window.set_cursor_position(Some(middle));
+            }
         }
         return;
     }
     if game.spawn_aside {
         (p.open, p.held, p.take) = (0.0, false, None);
-        if p.look != Look::Grid {
+        if player_settings.spawn_look != Look::Grid {
             (game.spawn_menu, game.spawn_aside) = (false, false);
         } else if keys.just_pressed(Action::Alt) {
             game.spawn_aside = false;
@@ -2422,14 +2425,14 @@ mod tests {
         // Left beside the world (the grid: a click on the world), the
         // trigger works again and right click brings the mouse back to it;
         // the wheel and the list are shut by a click on the world.
-        w.resource_mut::<SpawnSettings>().picker.look = Look::Grid;
+        w.resource_mut::<PlayerSettings>().spawn_look = Look::Grid;
         w.resource_mut::<GameState>().spawn_aside = true;
         assert_eq!(frame(&mut w, Some((left, true)), 0.02), Some(Spawnable::Cube));
         frame(&mut w, Some((left, false)), 0.02);
         frame(&mut w, Some((right, true)), 0.02);
         assert!(w.resource::<GameState>().in_spawn_menu());
         frame(&mut w, Some((right, false)), 0.02);
-        w.resource_mut::<SpawnSettings>().picker.look = Look::Wheel;
+        w.resource_mut::<PlayerSettings>().spawn_look = Look::Wheel;
         w.resource_mut::<GameState>().spawn_aside = true;
         frame(&mut w, None, 0.02);
         assert!(!w.resource::<GameState>().spawn_menu && w.resource::<GameState>().aiming());

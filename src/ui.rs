@@ -131,8 +131,8 @@ pub fn ui(
     }
     if game.spawn_menu && game.playing() {
         // (With the spawn tool in hand: as its menu's set to look.)
-        if spawn.picker.wielded && spawn.picker.look != Look::Grid {
-            picker::show(ctx, &mut spawn, &mut game, &pictures);
+        if spawn.picker.wielded && player_settings.spawn_look != Look::Grid {
+            picker::show(ctx, &mut spawn, &mut game, &pictures, player_settings.spawn_look);
         } else {
             spawn_menu(ctx, &mut spawn, &mut game, &pictures);
         }
@@ -776,9 +776,6 @@ fn spawn_menu(ctx: &egui::Context, s: &mut SpawnSettings, game: &mut GameState, 
         .max_width(SPAWN_WIDTH + frame)
         .show(ctx, |ui| {
             ui.set_width(SPAWN_WIDTH);
-            if s.picker.wielded {
-                looks(ui, s);
-            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for page in SpawnPage::ALL {
@@ -911,20 +908,6 @@ fn spawn_foot(ui: &mut egui::Ui, s: &mut SpawnSettings, game: &mut GameState, hi
 /// which does it then.
 fn told(text: &str, wielded: bool) -> String {
     if wielded { worded(&text.replace("{alt}", "{fire}").replace("{Alt}", "{Fire}")) } else { worded(text) }
-}
-
-/// The looks the spawn tool's menu has, to switch between.
-fn looks(ui: &mut egui::Ui, s: &mut SpawnSettings) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(egui::RichText::new("Menu as a").small().weak());
-        for look in Look::ALL {
-            let button = egui::Button::new(egui::RichText::new(look.name()).small()).selected(s.picker.look == look);
-            if ui.add(button).on_hover_text(worded(look.about())).clicked() && s.picker.look != look {
-                (s.picker.look, s.picker.focus) = (look, true);
-            }
-        }
-    });
 }
 
 /// Whether the pointer's over one of egui's windows (or anything else of
@@ -1806,6 +1789,12 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         let carried: Vec<Weapon> = p.slots().collect();
         for w in carried {
             ui.selectable_value(&mut p.weapon, w, w.short()).on_hover_text(format!("{}: {}", w.name(), worded(w.about())));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("The spawn tool's menu is a");
+        for look in Look::ALL {
+            ui.selectable_value(&mut p.spawn_look, look, look.name()).on_hover_text(worded(look.about()));
         }
     });
     ui.label(
@@ -4131,83 +4120,115 @@ mod tests {
         assert_eq!(sky, SkyPreset::Overcast.settings());
     }
 
-    /// The spawn tool's menu, open with the tool in hand, looking as `look`
-    /// has it.
-    fn tool_menu(look: Look) -> (SpawnSettings, GameState) {
-        let picker = crate::spawn::Picker { look, wielded: true, ..default() };
+    /// The spawn tool's menu, open with the tool in hand.
+    fn tool_menu() -> (SpawnSettings, GameState) {
+        let picker = crate::spawn::Picker { wielded: true, ..default() };
         (SpawnSettings { page: SpawnPage::Creatures, picker, ..default() }, GameState { menu_open: false, spawn_menu: true, ..default() })
     }
 
-    /// Where on the wheel (its middle at `c`) the `k`th thing of `page` is.
-    fn on_wheel(c: egui::Pos2, page: SpawnPage, k: usize) -> egui::Pos2 {
+    /// Where on the wheel (its middle at `c`, `size` of its full size) the
+    /// `k`th thing of `page` is.
+    fn on_wheel(c: egui::Pos2, size: f32, page: SpawnPage, k: usize) -> egui::Pos2 {
         let (first, step) = picker::spread(picker::angle_of(page), page.items().len());
         let angle = first + step * k as f32;
-        c + egui::vec2(angle.cos(), angle.sin()) * picker::OUT
+        c + egui::vec2(angle.cos(), angle.sin()) * picker::OUT * size
     }
 
     #[test]
     fn the_wheel_turns_to_the_page_the_pointer_is_on_and_picks_by_a_click_or_the_button_let_go() {
         let ctx = context();
-        let (mut s, mut game) = tool_menu(Look::Wheel);
-        let c = picker::middle(picker::room(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)), SCREEN.to_pos2() * 0.5);
+        let (mut s, mut game) = tool_menu();
+        let look = Look::Wheel;
+        // (In the middle of the screen, where the crosshair is; smaller on
+        // this one, for what's under it to have room.)
+        let (c, size) = (SCREEN.to_pos2() * 0.5, picker::scale(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)));
+        assert!(size < 1.0 && picker::scale(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))) == 1.0, "{size}");
         let (jeep, sedan) = (Spawnable::Vehicle(vehicles::Kind::Jeep), Spawnable::Vehicle(vehicles::Kind::Sedan));
-        let place = |kind: Spawnable| on_wheel(c, SpawnPage::Vehicles, SpawnPage::Vehicles.items().iter().position(|k| *k == kind).unwrap());
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let place = |kind: Spawnable| on_wheel(c, size, SpawnPage::Vehicles, SpawnPage::Vehicles.items().iter().position(|k| *k == kind).unwrap());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
         pass(&ctx, Vec::new(), &mut show);
         pass(&ctx, Vec::new(), &mut show);
         // Every page has its part of the ring; the pointer on the vehicles'
         // turns the wheel to them, and going on out to one of them (across
         // where other pages' parts would be, were the ring wider) keeps it.
         let out = picker::angle_of(SpawnPage::Vehicles);
-        pass(&ctx, vec![egui::Event::PointerMoved(c + egui::vec2(out.cos(), out.sin()) * (picker::HUB + 40.0))], &mut show);
+        pass(&ctx, vec![egui::Event::PointerMoved(c + egui::vec2(out.cos(), out.sin()) * (picker::HUB + 40.0) * size)], &mut show);
         pass(&ctx, vec![egui::Event::PointerMoved(place(jeep))], &mut show);
         drop(show);
         assert!(s.page == SpawnPage::Vehicles && s.chosen == Spawnable::Cube && game.spawn_menu, "{:?} {:?}", s.page, s.chosen);
         // A click on it picks it and shuts the wheel: nothing's spawned.
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
         click(&ctx, place(jeep), 1, &mut show);
         drop(show);
         assert!(s.chosen == jeep && s.recent[0] == jeep && s.request.is_none() && !game.spawn_menu, "{:?}", s.chosen);
-        // Open again, the button held: nothing beside the wheel; let go on
-        // another (however far out), that's picked.
+        // Open again, the button held: let go on another (however far out),
+        // that's picked.
         (game.spawn_menu, s.picker.held) = (true, true);
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
         let far = c + (place(sedan) - c) * 1.6;
         pass(&ctx, vec![egui::Event::PointerMoved(far)], &mut show);
         pass(&ctx, Vec::new(), &mut show);
-        assert!(find(&ctx, "List").is_none(), "the options show while the button's held");
         drop(show);
         s.picker.take = Some(true);
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
         pass(&ctx, Vec::new(), &mut show);
         drop(show);
         assert!(s.chosen == sedan && !game.spawn_menu && s.picker.take.is_none(), "{:?}", s.chosen);
         // Let go in the middle, or a click there: shut, what was picked kept.
         for by_click in [false, true] {
             (game.spawn_menu, s.picker.held) = (true, false);
-            let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+            let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
             pass(&ctx, vec![egui::Event::PointerMoved(c + egui::vec2(5.0, 3.0))], &mut show);
-            assert!(find(&ctx, "List").is_some(), "no looks to switch between");
             if by_click {
                 click(&ctx, c + egui::vec2(5.0, 3.0), 1, &mut show);
             } else {
                 drop(show);
                 s.picker.take = Some(true);
-                let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+                let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
                 pass(&ctx, Vec::new(), &mut show);
             }
             assert!(s.chosen == sedan && !game.spawn_menu, "{by_click}: {:?}", s.chosen);
         }
         // Where the pointer was as it opened isn't on anything till it moves.
         (game.spawn_menu, s.picker.fresh, s.picker.take) = (true, true, None);
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
         pass(&ctx, Vec::new(), &mut show);
         drop(show);
         s.picker.take = Some(true);
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
         pass(&ctx, Vec::new(), &mut show);
         drop(show);
         assert!(s.chosen == sedan && !game.spawn_menu, "{:?}", s.chosen);
+        // The last few picked are above the wheel, the last first: a click
+        // on one picks it.
+        assert_eq!(s.recent[..2], [sedan, jeep]);
+        game.spawn_menu = true;
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
+        let second = picker::last_at(c, size, 1, 2).center();
+        assert!(second.y < c.y - picker::EDGE * size && second.y > 0.0, "{second:?}");
+        click(&ctx, second, 1, &mut show);
+        drop(show);
+        assert!(s.chosen == jeep && !game.spawn_menu, "{:?}", s.chosen);
+        // Under it, what's picked and its options (nothing beside it): on
+        // the screen, clear of the wheel, and what's done there is done.
+        // With the pointer there, the button pressed again shuts the wheel
+        // and picks nothing (however far out the pointer is).
+        game.spawn_menu = true;
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
+        pass(&ctx, Vec::new(), &mut show);
+        pass(&ctx, Vec::new(), &mut show);
+        let under = window(&ctx, picker::OPTIONS);
+        assert!(under.top() >= c.y + picker::EDGE * size && under.bottom() <= SCREEN.y && (under.center().x - c.x).abs() < 1.0, "{under:?}");
+        let spawn = find(&ctx, "Spawn").expect("no Spawn button under the wheel");
+        assert!(under.contains(spawn));
+        click(&ctx, spawn, 1, &mut show);
+        drop(show);
+        assert!(s.request == Some(jeep) && game.spawn_menu, "{:?}", s.request);
+        s.picker.take = Some(false);
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
+        pass(&ctx, Vec::new(), &mut show);
+        drop(show);
+        assert!(s.chosen == jeep && !game.spawn_menu, "{:?}", s.chosen);
     }
 
     #[test]
@@ -4215,7 +4236,7 @@ mod tests {
         for page in SpawnPage::ALL {
             let items = page.items();
             assert!(!items.is_empty(), "{page:?}");
-            let places: Vec<egui::Pos2> = (0..items.len()).map(|k| on_wheel(egui::Pos2::ZERO, page, k)).collect();
+            let places: Vec<egui::Pos2> = (0..items.len()).map(|k| on_wheel(egui::Pos2::ZERO, 1.0, page, k)).collect();
             for (k, at) in places.iter().enumerate() {
                 // (Each no nearer the next than it's wide, less a little.)
                 let nearest = places.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, p)| p.distance(*at)).fold(f32::MAX, f32::min);
@@ -4225,11 +4246,12 @@ mod tests {
     }
 
     #[test]
-    fn the_list_finds_by_name_takes_with_enter_or_a_click_and_the_looks_are_switched_between() {
+    fn the_list_finds_by_name_takes_with_enter_or_a_click_and_the_looks_are_a_setting() {
         let ctx = context();
-        let (mut s, mut game) = tool_menu(Look::List);
+        let (mut s, mut game) = tool_menu();
+        let look = Look::List;
         s.picker.focus = true;
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
         pass(&ctx, Vec::new(), &mut show);
         pass(&ctx, Vec::new(), &mut show);
         // Typed into at once: what's found is from every page; down goes to
@@ -4246,7 +4268,8 @@ mod tests {
         // A page clicked shows its things (what was typed is gone); a
         // click on one takes it.
         game.spawn_menu = true;
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
+        pass(&ctx, Vec::new(), &mut show);
         pass(&ctx, Vec::new(), &mut show);
         let vehicles = find(&ctx, "Vehicles").expect("no page of vehicles");
         click(&ctx, vehicles, 1, &mut show);
@@ -4255,26 +4278,39 @@ mod tests {
         click(&ctx, jeep, 1, &mut show);
         drop(show);
         assert!(s.chosen == Spawnable::Vehicle(vehicles::Kind::Jeep) && s.filter.is_empty() && !game.spawn_menu, "{:?} {:?}", s.chosen, s.filter);
-        // The looks, beside it: a click on one changes to it (the grid is
-        // the spawn menu's own window, with the looks at its top).
+        // The last few picked, a picture each over the list: a click takes
+        // one. Under the list, what's picked and its options, in the one
+        // window (nothing beside it), all of it on the screen.
         game.spawn_menu = true;
-        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default());
+        let mut show = |ctx: &egui::Context| picker::show(ctx, &mut s, &mut game, &Pictures::default(), look);
         pass(&ctx, Vec::new(), &mut show);
-        let grid = find(&ctx, "Grid").expect("no looks to switch between");
-        click(&ctx, grid, 1, &mut show);
+        pass(&ctx, Vec::new(), &mut show);
+        let menu = window(&ctx, "spawn_list");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN);
+        assert!(screen.contains_rect(menu) && menu.contains(screen.center()) && (menu.center().x - screen.center().x).abs() < 2.0, "{menu:?}");
+        assert!(find(&ctx, "Spawn").is_some_and(|at| menu.contains(at)), "no Spawn button under the list");
+        let tower = find(&ctx, "Recent Plank tower").expect("no recent tower");
+        click(&ctx, tower, 1, &mut show);
         drop(show);
-        assert!(s.picker.look == Look::Grid && game.spawn_menu);
+        assert!(s.chosen == Spawnable::Structure(crate::spawn::Structure::PlankTower) && !game.spawn_menu, "{:?}", s.chosen);
+        // Which look is a setting, on the Weapons page; the grid (the spawn
+        // menu's own window) is shut by the tool's button pressed again.
+        let ctx = context();
+        let mut p = PlayerSettings::default();
+        let mut show = |ctx: &egui::Context| {
+            egui::Window::new("weapons").show(ctx, |ui| weapons_page(ui, &mut p));
+        };
+        for _ in 0..3 {
+            pass(&ctx, Vec::new(), &mut show);
+        }
+        let list = find(&ctx, "List").expect("no looks among the settings");
+        click(&ctx, list, 1, &mut show);
+        drop(show);
+        assert!(p.spawn_look == Look::List);
+        (game.spawn_menu, s.picker.take) = (true, Some(false));
         let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
         pass(&ctx, Vec::new(), &mut show);
-        pass(&ctx, Vec::new(), &mut show);
-        let wheel = find(&ctx, "Wheel").expect("no looks in the grid");
-        click(&ctx, wheel, 1, &mut show);
-        drop(show);
-        assert!(s.picker.look == Look::Wheel);
-        // In the grid, the tool's button pressed again shuts it.
-        (s.picker.look, s.picker.take) = (Look::Grid, Some(false));
-        let mut show = |ctx: &egui::Context| spawn_menu(ctx, &mut s, &mut game, &Pictures::default());
-        pass(&ctx, Vec::new(), &mut show);
+        assert!(find(&ctx, "Wheel").is_none());
         drop(show);
         assert!(!game.spawn_menu);
         // What's said of right click is said of the trigger with the tool
