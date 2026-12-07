@@ -6854,7 +6854,7 @@ fn animate(
                 };
             }
             if let Ok(mut tf) = transforms.get_mut(p.entity) {
-                tf.rotation = p.turned();
+                tf.set_if_neq(Transform { rotation: p.turned(), ..*tf });
             }
         }
         // The aerial whips back as it speeds up and forward as it slows,
@@ -6865,7 +6865,7 @@ fn animate(
             p.swing += (spring * spring * (rest - p.open) - 2.0 * damp * spring * p.swing) * dt;
             p.open = (p.open + p.swing * dt).clamp(-WHIP_MOST, WHIP_MOST);
             if let Ok(mut tf) = transforms.get_mut(p.entity) {
-                tf.rotation = Quat::from_rotation_x(p.open);
+                tf.set_if_neq(Transform { rotation: Quat::from_rotation_x(p.open), ..*tf });
             }
         }
         // The light in the roof: on while a door's open, and a while after.
@@ -6890,11 +6890,15 @@ fn animate(
             let reads = if ride.wrecked.is_some() { 0.0 } else { reads.clamp(0.0, 1.02) };
             *at += (-SWEEP + 2.0 * SWEEP * reads - *at) * ease;
             if let Ok(mut tf) = transforms.get_mut(*needle) {
-                tf.rotation = face * Quat::from_rotation_z(-*at);
+                tf.set_if_neq(Transform { rotation: face * Quat::from_rotation_z(-*at), ..*tf });
             }
         }
+        // (Each of these written only where it's not as it was: one standing
+        // parked isn't taken for moved, frame after frame, with all its
+        // parts' places in the world to reckon and send to be drawn again.)
         if let Ok(mut tf) = transforms.get_mut(e) {
-            (tf.translation, tf.rotation) = v.drawn();
+            let (translation, rotation) = v.drawn();
+            tf.set_if_neq(Transform { translation, rotation, ..*tf });
         }
         // The controls as they're worked: the steering wheel (the
         // motorcycle's bars, and what's on them) turned as it steers, the
@@ -6904,7 +6908,7 @@ fn animate(
             if let Some((at, turn)) = v.placed(p.role, p.pivot)
                 && let Ok(mut tf) = transforms.get_mut(p.entity)
             {
-                (tf.translation, tf.rotation) = (at, turn);
+                tf.set_if_neq(Transform { translation: at, rotation: turn, ..*tf });
             }
         }
         let s = v.spec();
@@ -6912,26 +6916,25 @@ fn animate(
         for (k, &wheel) in ride.wheels.iter().enumerate() {
             if let Ok(mut tf) = transforms.get_mut(wheel) {
                 let steer = if k < fronts { -v.steer * s.steer } else { 0.0 };
-                tf.translation = v.hub(k);
                 // (The motorcycle's turns with its fork, about its head.)
                 let turned = match v.control(Role::Bars).filter(|_| k < fronts) {
                     Some((_, turn)) => turn,
                     None => Quat::from_rotation_y(steer),
                 };
-                tf.rotation = turned * Quat::from_rotation_x(-v.rolled[k]);
+                tf.set_if_neq(Transform { translation: v.hub(k), rotation: turned * Quat::from_rotation_x(-v.rolled[k]), ..*tf });
             }
         }
         if let Some((main, tail)) = ride.rotors {
             if let Ok(mut tf) = transforms.get_mut(main) {
-                tf.rotation = Quat::from_rotation_y(v.spin);
+                tf.set_if_neq(Transform { rotation: Quat::from_rotation_y(v.spin), ..*tf });
             }
             if let Ok(mut tf) = transforms.get_mut(tail) {
-                tf.rotation = Quat::from_rotation_x(v.spin * TAIL);
+                tf.set_if_neq(Transform { rotation: Quat::from_rotation_x(v.spin * TAIL), ..*tf });
             }
         }
         for (k, &blade) in ride.blades.iter().enumerate() {
             if let Ok(mut tf) = transforms.get_mut(blade) {
-                *tf = v.blade(k);
+                tf.set_if_neq(v.blade(k));
             }
         }
         // Each lamp lit or not, as it should be now (one that's broken stays
@@ -7283,7 +7286,7 @@ fn stride(game: Res<GameState>, mut sfx: ResMut<Sfx>, mut rides: Query<&mut Ride
             let (upper, lower) = leg_pose(k, rot.inverse() * (foot.at - pos));
             for (e, tf) in [(leg.thigh, upper), (leg.shin, lower)] {
                 if let Ok(mut t) = transforms.get_mut(e) {
-                    *t = tf;
+                    t.set_if_neq(tf);
                 }
             }
         }
@@ -7291,7 +7294,8 @@ fn stride(game: Res<GameState>, mut sfx: ResMut<Sfx>, mut rides: Query<&mut Ride
         for (k, &(flash, left)) in ride.flashes.iter().enumerate() {
             if let Ok(mut t) = transforms.get_mut(flash) {
                 let roll = Quat::from_rotation_z((ride.blink * 37.0 + k as f32 * 2.0) % TAU);
-                (t.scale, t.rotation) = if left > 0.0 { (Vec3::ONE, roll) } else { (Vec3::splat(1e-4), Quat::IDENTITY) };
+                let (scale, rotation) = if left > 0.0 { (Vec3::ONE, roll) } else { (Vec3::splat(1e-4), Quat::IDENTITY) };
+                t.set_if_neq(Transform { scale, rotation, ..*t });
             }
         }
     }

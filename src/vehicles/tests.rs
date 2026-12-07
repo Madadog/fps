@@ -5229,3 +5229,23 @@ fn parked_across_a_slope_they_stay_where_they_stopped() {
         assert!(v.pos.distance(lay) < 1e-3, "{kind:?} went {} m in 20 s", v.pos.distance(lay));
     }
 }
+
+#[test]
+fn a_parked_ones_model_is_left_as_it_is_from_frame_to_frame() {
+    // (Every part that's placed by what the vehicle's doing (its body, its
+    // doors, wheels, controls, needles, rotors, legs) was put where it
+    // already was, every frame: taken for moved, each one and all that's on
+    // it had its place in the world reckoned and sent to be drawn again.)
+    for kind in Kind::ALL {
+        let (mut w, _) = by_a(kind, 30.0, 30.0, Vec::new());
+        // (Its needles and pedals come to rest.)
+        frames(&mut w, &[], 300);
+        let mut parts = w.query::<(Entity, Ref<Transform>)>();
+        let placed = |w: &World, parts: &mut QueryState<(Entity, Ref<Transform>)>| parts.iter(w).map(|(e, t)| (e, t.last_changed())).collect::<Vec<_>>();
+        let before = placed(&w, &mut parts);
+        frames(&mut w, &[], 20);
+        let after = placed(&w, &mut parts);
+        let again = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+        assert!(before.len() > 10 && again == 0, "{kind:?}: {again} of {} placed again", before.len());
+    }
+}
