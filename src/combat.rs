@@ -1243,7 +1243,11 @@ fn suffer(
     if game.simulating() || !player.dead {
         combat.died = (combat.died - dt).max(0.0);
     }
-    combat.grace = (combat.grace - dt).max(0.0);
+    // (And untouchable as long: the grace is of the world's time, so it
+    // lasts out the lying there, and isn't used up behind a menu.)
+    if game.simulating() {
+        combat.grace = (combat.grace - dt).max(0.0);
+    }
     combat.hurt_through(fall_damage(player.landed, &settings));
     // Fallen off the world (or got under the ground of a planetoid), with
     // the settings saying that kills (not flying through walls, nor dead
@@ -1630,6 +1634,58 @@ mod tests {
         w.resource_mut::<Combat>().hurt(150.0);
         w.run_system_once(suffer).unwrap();
         assert!(!w.resource::<Player>().dead && w.resource::<Player>().eye().distance(start) < 0.01);
+    }
+
+    #[test]
+    fn nothing_touches_the_dead_or_those_just_back_however_long_the_world_stood_still() {
+        // Killed, then the menu up (or the simulation paused) for longer
+        // than the grace lasts: the time lying dead stood still but the
+        // grace ran out behind it, so the next blow on the body killed it
+        // again (two deaths for the one) or it came back hurt.
+        use bevy::ecs::system::RunSystemOnce;
+        for frozen in [false, true] {
+            let mut w = suffering(true);
+            w.resource_mut::<Combat>().hurt(150.0);
+            w.run_system_once(suffer).unwrap();
+            assert!(w.resource::<Player>().dead && w.resource::<Combat>().deaths == 1);
+            let still = |w: &mut World, on: bool| {
+                let mut game = w.resource_mut::<GameState>();
+                if frozen { game.frozen = on } else { game.menu_open = on }
+            };
+            still(&mut w, true);
+            for _ in 0..8 * 60 {
+                w.run_system_once(suffer).unwrap();
+            }
+            still(&mut w, false);
+            assert!(w.resource::<Player>().dead, "back to life with the world stood still");
+            for blow in [40.0, 150.0] {
+                w.resource_mut::<Combat>().hurt(blow);
+                w.run_system_once(suffer).unwrap();
+                let c = w.resource::<Combat>();
+                assert!(c.deaths == 1 && c.health == 100.0, "frozen {frozen}: lying dead, a blow of {blow} left {} health after {} deaths", c.health, c.deaths);
+            }
+            // Back after as long as was left; and the grace from then isn't
+            // used up behind a menu either.
+            let mut frames = 0;
+            while w.resource::<Player>().dead {
+                w.run_system_once(suffer).unwrap();
+                frames += 1;
+                assert!(frames < 200, "never came back");
+            }
+            still(&mut w, true);
+            for _ in 0..8 * 60 {
+                w.run_system_once(suffer).unwrap();
+            }
+            still(&mut w, false);
+            w.resource_mut::<Combat>().hurt(40.0);
+            assert_eq!(w.resource::<Combat>().health, 100.0, "frozen {frozen}: hurt just back to life");
+            // Once the world's gone on that long, they can be hurt again.
+            for _ in 0..(GRACE * 60.0) as usize + 2 {
+                w.run_system_once(suffer).unwrap();
+            }
+            w.resource_mut::<Combat>().hurt(40.0);
+            assert_eq!(w.resource::<Combat>().health, 60.0);
+        }
     }
 
     #[test]
