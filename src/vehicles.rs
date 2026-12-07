@@ -1080,6 +1080,11 @@ const BAIL: (f32, f32, f32, f32) = (0.12, 0.2, 4.5, 0.3);
 /// it), and in the air (flying or falling from one surface to another, the
 /// view turning over rather than snapping round).
 const REFRAME: (f32, f32) = (12.0, 4.0);
+/// How long a vehicle being turned back over ([`Vehicle::flip`]) is given to
+/// come upright (s; with room overhead it takes 1.4 at the most). Under a
+/// roof too low to turn over under, lifted against it, or held down, it's let
+/// go of then, to lie as it falls and be tried again.
+const RIGHTED: f32 = 4.0;
 /// What's reckoned for each m/s² things fall at ([`gee`]: how hard a tyre
 /// grips for the weight on it, how far whoever's in a seat is thrown for
 /// each g) is reckoned with no less than this: the Physics page's gravity
@@ -1183,8 +1188,10 @@ pub struct Vehicle {
     /// ([`Ride::warped`]): its headings in it (its facing, its riders')
     /// turned on as far, so they face as they did.
     pub reframed: f32,
-    /// Being turned back over (after lying the wrong way up).
+    /// Being turned back over (after lying the wrong way up), and for how
+    /// long (s).
     flipping: bool,
+    righting: f32,
     /// At least half its wheels on something, or the helicopter on its skids.
     pub grounded: bool,
     /// Steering, eased (-1 to 1); how far each wheel has turned (rad) and
@@ -1457,6 +1464,7 @@ impl Vehicle {
             frame: Frame::LEVEL,
             gravity: Vec3::NEG_Y * gee(),
             flipping: false,
+            righting: 0.0,
             grounded: false,
             steer: 0.0,
             rolled: [0.0; 4],
@@ -1632,7 +1640,7 @@ impl Vehicle {
     /// Turn it back onto its wheels: it lifts clear, turns upright and
     /// drops onto them.
     pub fn flip(&mut self) {
-        self.flipping = true;
+        (self.flipping, self.righting) = (true, 0.0);
     }
 
     pub fn flipping(&self) -> bool {
@@ -2456,7 +2464,8 @@ impl Vehicle {
     }
 
     /// Being turned back over: it lifts clear, turns back onto its wheels,
-    /// then drops onto them.
+    /// then drops onto them. Not upright in the time it's given ([`RIGHTED`]),
+    /// it's let go of as it is.
     fn right_itself(&mut self, f: &mut Motion, h: f32) {
         // (Upright for the way up where it is, and lifted along it.)
         let stood = Frame::upright(f.pull.up);
@@ -2467,6 +2476,11 @@ impl Vehicle {
         if stood.rise(up) > 0.97 {
             self.flipping = false;
             f.ang = stood.up() * f.ang.dot(stood.up());
+            return;
+        }
+        self.righting += h;
+        if self.righting > RIGHTED {
+            self.flipping = false;
             return;
         }
         let fwd = f.rot * Vec3::NEG_Z;

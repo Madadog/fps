@@ -5066,3 +5066,36 @@ fn with_no_gravity_nothing_of_theirs_is_divided_by_it() {
     }
     GEE.set(None);
 }
+
+#[test]
+fn turned_back_over_with_no_room_overhead_its_let_go_of() {
+    // (Turned back over, it's lifted and turned until it's upright: under a
+    // roof too low for that it was held up against the roof for good, never
+    // at rest, not to be turned over again, nor driven.)
+    for (kind, high) in [(Kind::Motorcycle, 2.3), (Kind::Sedan, 2.3), (Kind::Sedan, 3.0), (Kind::Jeep, 3.0)] {
+        // A roof over the middle, the floor bare beyond 20 m.
+        let mut world = floor(block(Vec3::new(-20.0, high, -20.0), Vec3::new(20.0, high + 1.0, 20.0)));
+        let lowest = |v: &Vehicle, world: &Rig| {
+            let colliders = world.physics.world.bodies[v.body.unwrap()].colliders();
+            colliders.iter().map(|&c| world.physics.world.colliders[c].compute_aabb().mins.y).fold(f32::INFINITY, f32::min)
+        };
+        let mut v = Vehicle::new(kind, Vec3::new(0.0, 1.9, 0.0), Quat::from_rotation_z(PI * 0.97));
+        run(&mut v, &mut world, NOTHING, 4.0);
+        assert!(v.overturned() && lowest(&v, &world) < 0.05, "{kind:?} under {high}: at {}", v.pos);
+        v.flip();
+        run(&mut v, &mut world, NOTHING, 1.5);
+        assert!(v.flipping() && lowest(&v, &world) > 0.3, "{kind:?} under {high}: at {}", v.pos);
+        // Let go of, it lies on the floor again, to be tried again.
+        run(&mut v, &mut world, NOTHING, 6.0);
+        assert!(!v.flipping() && v.overturned(), "{kind:?} under {high}: at {} up {}", v.pos, v.rot * Vec3::Y);
+        assert!(lowest(&v, &world) < 0.05 && v.vel.length() < 0.1, "{kind:?} under {high}: at {} going {}", v.pos, v.vel);
+        // Out from under the roof, that goes as it ever did: as long as
+        // it's given each time, not what was left of the last.
+        v.pos += Vec3::X * 40.0;
+        world.put(&mut v);
+        v.flip();
+        run(&mut v, &mut world, NOTHING, 5.0);
+        assert!(!v.flipping() && !v.overturned() && v.grounded, "{kind:?} at {} up {}", v.pos, v.rot * Vec3::Y);
+        assert!((v.rot * Vec3::Y).y > 0.95, "{kind:?} up {}", v.rot * Vec3::Y);
+    }
+}
