@@ -374,11 +374,16 @@ fn shine(
     for (mut own, mut light, mut tf, mut global, mut layers) in &mut through {
         there += 1;
         let Some(b) = wanted.next() else {
-            if light.intensity != 0.0 {
-                light.intensity = 0.0;
+            // (Casting nothing either: a spot light that casts has the
+            // picture of its shadows drawn each frame, lit or not.)
+            if light.intensity != 0.0 || light.shadow_maps_enabled {
+                (light.intensity, light.shadow_maps_enabled) = (0.0, false);
             }
             continue;
         };
+        if !light.shadow_maps_enabled {
+            light.shadow_maps_enabled = true;
+        }
         let placed = Transform::from_translation(b.at).with_rotation(b.turn);
         if *tf != placed {
             (*tf, *global) = (placed, GlobalTransform::from(placed));
@@ -558,6 +563,38 @@ mod tests {
         w.get_mut::<PointLight>(source).unwrap().intensity = 0.0;
         w.run_system_once(shine).unwrap();
         assert!(w.query::<(&Through, &SpotLight)>().iter(&w).all(|(_, l)| l.intensity == 0.0));
+    }
+
+    #[test]
+    fn a_light_out_of_a_warp_casts_only_while_it_is_lit() {
+        // The lights out of warps are kept once made, and one put out went
+        // on casting: the picture of its shadows was drawn each frame, of
+        // everything in its reach, for a light of no brightness, for as long
+        // as the game ran. Lit again, it casts again (its shade has to).
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        let mut world = CollisionWorld::new(Vec::new(), 2.0);
+        world.warps = pair();
+        w.insert_resource(world);
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Assets::<StandardMaterial>::default());
+        let lamp = Transform::from_xyz(0.0, 1.1, 2.0);
+        let source = w.spawn((PointLight { intensity: 5000.0, range: 20.0, ..default() }, lamp, GlobalTransform::from(lamp), InheritedVisibility::VISIBLE)).id();
+        let state = |w: &mut World| w.query::<(&Through, &SpotLight)>().iter(w).map(|(_, l)| (l.intensity > 0.0, l.shadow_maps_enabled)).collect::<Vec<_>>();
+        w.run_system_once(shine).unwrap();
+        w.run_system_once(shine).unwrap();
+        assert_eq!(state(&mut w), [(true, true)]);
+        w.get_mut::<PointLight>(source).unwrap().intensity = 0.0;
+        w.run_system_once(shine).unwrap();
+        assert_eq!(state(&mut w), [(false, false)]);
+        w.get_mut::<PointLight>(source).unwrap().intensity = 5000.0;
+        w.run_system_once(shine).unwrap();
+        assert_eq!(state(&mut w), [(true, true)]);
+        // (And with the warps gone, as in a new world.)
+        w.resource_mut::<CollisionWorld>().warps = Warps::default();
+        w.run_system_once(shine).unwrap();
+        assert_eq!(state(&mut w), [(false, false)]);
     }
 
     #[test]
