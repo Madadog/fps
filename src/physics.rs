@@ -2411,7 +2411,9 @@ impl Physics {
         // (Only those pushed: borrowing every one mutably, Rapier would go
         // over them all in the next step, asleep or not.)
         let pushed = self.world.bodies.get(body).is_some_and(|b| b.user_force() != Vec3::ZERO || b.user_torque() != Vec3::ZERO);
-        if let Some(b) = self.world.bodies.get_mut(body).filter(|_| pushed) {
+        if pushed
+            && let Some(b) = self.world.bodies.get_mut(body)
+        {
             b.reset_forces(false);
             b.reset_torques(false);
         }
