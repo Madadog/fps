@@ -262,7 +262,7 @@ use crate::enemies::{Creature, Hitbox, Side, Who};
 use crate::maze::Rng;
 use crate::models::{HIPS, Shape, srgb};
 use crate::physics::{self, Physics};
-use crate::player::{self, EYE, gee, HALF, MoveMode, PIVOT, Player, PlayerSet, RADIUS, Seat, wrap};
+use crate::player::{self, EYE, HALF, MoveMode, PIVOT, Player, PlayerSet, RADIUS, Seat, wrap};
 use crate::procedural::pull::{Field, Frame, Pull};
 use crate::procedural::warp::Passage;
 use crate::sfx::{Cry, Sfx, Sound};
@@ -1080,6 +1080,24 @@ const BAIL: (f32, f32, f32, f32) = (0.12, 0.2, 4.5, 0.3);
 /// it), and in the air (flying or falling from one surface to another, the
 /// view turning over rather than snapping round).
 const REFRAME: (f32, f32) = (12.0, 4.0);
+/// What's reckoned for each m/s² things fall at ([`gee`]: how hard a tyre
+/// grips for the weight on it, how far whoever's in a seat is thrown for
+/// each g) is reckoned with no less than this: the Physics page's gravity
+/// goes down to none, where a tyre presses on nothing (and so holds
+/// nothing) and the least push throws a rider as far as they go.
+const WEIGHTLESS: f32 = 1e-3;
+
+/// How hard everything falls (m/s²): the Physics page's gravity
+/// ([`player::gee`]). (A test that's set its own has that, on its own
+/// thread: the game's is the one for the whole process, every test's at
+/// once.)
+fn gee() -> f32 {
+    #[cfg(test)]
+    if let Some(g) = tests::GEE.get() {
+        return g;
+    }
+    player::gee()
+}
 
 /// How the wheeled ones turn (from the settings).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2334,7 +2352,7 @@ impl Vehicle {
         // Across: each tyre stops its sliding sideways, as far as it grips
         // (the back ones much less with the handbrake on). A couple of
         // rounds, so each sees what the others did.
-        let grip = handling.grip * 1.1 / gee();
+        let grip = handling.grip * 1.1 / gee().max(WEIGHTLESS);
         let mut held = vec![0.0f32; touching.len()];
         let mut slide: f32 = 0.0;
         for round in 0..2 {
@@ -2378,7 +2396,7 @@ impl Vehicle {
             // tilted as its facet is).
             // (The skateboard's deck no further than its trucks let it.)
             let most = if self.kind == Kind::Skateboard { CARVE } else { 0.4 };
-            let want = ((vf * self.turning / gee()).atan() * 0.5).clamp(-most, most);
+            let want = ((vf * self.turning / gee().max(WEIGHTLESS)).atan() * 0.5).clamp(-most, most);
             self.lean += (want - self.lean) * (1.0 - (-6.0 * h).exp());
             let normal = match physics.field().level() {
                 true => touching.iter().map(|w| w.normal).sum::<Vec3>().normalize_or(Vec3::Y),
@@ -3698,10 +3716,11 @@ impl Sway {
         let fall = if v.kind.walks() { v.rot * Vec3::NEG_Y * v.gravity.length() } else { v.gravity };
         let felt = v.shown().inverse() * (fall - speeding);
         // (Pressed down harder than by gravity alone, above 0; less, below.)
-        let pressed = -felt.y / gee() - 1.0;
+        let g = gee().max(WEIGHTLESS);
+        let pressed = -felt.y / g - 1.0;
         let bike = v.kind == Kind::Motorcycle;
-        let side = if bike { (felt.x / (-felt.y).max(0.5 * gee())).atan() } else { -SWAY.0 * felt.x / gee() };
-        let want = Vec2::new(SWAY.0 * felt.z / gee() - SWAY.1 * pressed.max(0.0), side);
+        let side = if bike { (felt.x / (-felt.y).max(0.5 * g)).atan() } else { -SWAY.0 * felt.x / g };
+        let want = Vec2::new(SWAY.0 * felt.z / g - SWAY.1 * pressed.max(0.0), side);
         let most = v.kind.sways(k);
         let ((w, z), (ws, zs)) = (SWAY_SPRING, SINK_SPRING);
         // (In steps short enough for the stiffest spring, however long the

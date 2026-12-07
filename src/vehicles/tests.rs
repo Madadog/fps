@@ -2,6 +2,13 @@ use super::*;
 
 const DT: f32 = 1.0 / 60.0;
 
+thread_local! {
+    /// How hard everything falls as the vehicles of the test on this thread
+    /// reckon it ([`gee`]), if it's said so: the game's gravity is one for
+    /// the whole process, every test's at once, and no test may set it.
+    pub(super) static GEE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
 /// A closed box from `lo` to `hi`, wound outwards.
 fn block(lo: Vec3, hi: Vec3) -> Vec<[Vec3; 3]> {
     let c = |x: usize, y: usize, z: usize| Vec3::new([lo.x, hi.x][x], [lo.y, hi.y][y], [lo.z, hi.z][z]);
@@ -5026,4 +5033,36 @@ fn a_scraps_fragments_are_where_they_were_on_the_vehicle() {
     }
     // (A scrap that rolls is a cylinder about its own y: the vehicle's x, the way its wheels turn.)
     assert!((rolling() * Vec3::Y).abs().distance(Vec3::X) < 1e-6);
+}
+
+#[test]
+fn with_no_gravity_nothing_of_theirs_is_divided_by_it() {
+    // (The Physics page's gravity goes down to none. A tyre's grip for the
+    // weight on it was then without end, and times no weight that's not a
+    // number: the game stopped at the first wheel to touch the ground. The
+    // motorcycle's lean came out not a number as well, and so did how
+    // whoever's in a seat is thrown about, for good. Here only the vehicles
+    // reckon with none: the simulation's own pulls them down as ever, so
+    // their wheels are on the ground.)
+    GEE.set(Some(0.0));
+    for kind in Kind::ALL {
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.3, 0.0), Quat::IDENTITY);
+        run(&mut v, &mut world, Controls { steer: 1.0, ..AHEAD }, 1.0);
+        run(&mut v, &mut world, Controls { handbrake: true, ..BRAKE }, 0.5);
+        let whole = v.pos.is_finite() && v.rot.is_finite() && v.vel.is_finite() && v.ang.is_finite() && v.lean.is_finite();
+        assert!(whole, "{kind:?} at {} turned {} going {} leaning {}", v.pos, v.rot, v.vel, v.lean);
+        // (Whoever's in it: at rest, weightless, then as it's knocked.)
+        let mut sway = Sway::default();
+        (v.vel, v.ang, v.gravity) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        for knock in [Vec3::ZERO, Vec3::new(0.4, 0.2, -3.0)] {
+            v.vel += knock;
+            for _ in 0..20 {
+                sway.feel(&v, 0, DT);
+            }
+            assert!(sway.over.is_finite() && sway.sink.is_finite(), "{kind:?} rider thrown {} sunk {}", sway.over, sway.sink);
+            assert!(sway.on(v.seat()).eye.is_finite(), "{kind:?}");
+        }
+    }
+    GEE.set(None);
 }
