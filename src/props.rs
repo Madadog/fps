@@ -1234,13 +1234,20 @@ pub(crate) fn simulate(
     // (The vehicles' shells go with their boxes, till they're put back.)
     world.shells.clear();
     let level = state.physics.field().level();
+    // (Where the world's masses pull, nothing falls off the bottom, and what's got under the ground of one
+    // falls to and fro through its middle for good: that's off the world too, [`CollisionWorld::buried`].
+    // Only what's awake is asked after: under there nothing comes to rest.)
+    let sinks = !level && !matches!(rules.out_of_bounds, crate::OutOfBounds::Nothing);
     // The blows of the props hurt just now (each its worst), those that hit
     // something going fast, and how each was going before the step.
     let mut blows: Vec<(Entity, Vec3, Vec3, f32)> = Vec::new();
     let (mut strikers, mut before) = (Vec::new(), Vec::new());
     for (id, prop, mut tf, mut material) in &mut props {
         let Some(solid) = state.physics.solid(prop.body, prop.shape) else { continue };
-        if solid.pos.y < limit {
+        // (What it fell in the frame: a frame of Rapier's gravity in a level world, of the field's pull on it
+        // in another; none there asleep, fixed or held weightless.)
+        let fell = if level { Vec3::Y * (gee() * dt) } else { -state.physics.gravity_on(prop.body, dt) * dt };
+        if solid.pos.y < limit || (sinks && fell != Vec3::ZERO && world.buried(solid.pos)) {
             commands.entity(id).despawn();
             continue;
         }
@@ -1252,7 +1259,6 @@ pub(crate) fn simulate(
         let frozen = state.physics.frozen(prop.body);
         let was = state.speeds.insert(prop.body, solid.vel).unwrap_or(solid.vel);
         before.push((prop.body, was));
-        let fell = if level { Vec3::Y * (gee() * dt) } else { -state.physics.gravity_on(prop.body, dt) * dt };
         let knock = (solid.vel - was + fell).length();
         let felt = !frozen && !still && grip.held() != Some(id);
         if knock > THUD && was.length() > 2.5 && felt {
@@ -1650,6 +1656,41 @@ mod tests {
             })
             .unwrap();
         (w, made)
+    }
+
+    #[test]
+    fn a_prop_under_the_ground_of_a_planetoid_is_gone_as_one_fallen_off_the_world_is() {
+        // Nothing falls off the bottom of a world whose masses pull, and under the ground of one there's
+        // nothing to land on: a crate that got through it (blown through by a blast, as some of a tower's are)
+        // fell to and fro through the middle for good, awake and simulated for as long as the world lasted.
+        // With the settings leaving what's fallen off the world to fall on, it's left to.
+        use crate::procedural::pull::{Field, Mass};
+        use bevy::ecs::system::RunSystemOnce;
+        for falls_on in [false, true] {
+            let (mut w, _) = yard(&[]);
+            let r = 10.0;
+            let tris = crate::physics::tests::globe(Vec3::ZERO, r, 48, false);
+            let field = Field::new(vec![Mass::ball(Vec3::ZERO, r)]);
+            let mut world = CollisionWorld::new(tris.clone(), 2.0);
+            world.pull = field.clone();
+            w.insert_resource(world);
+            let mut props = w.resource_mut::<Props>();
+            props.physics.set_world(&tris);
+            props.physics.set_field(field);
+            if falls_on {
+                w.resource_mut::<crate::PlayerSettings>().out_of_bounds = crate::OutOfBounds::Nothing;
+            }
+            let made = w
+                .run_system_once(move |mut commands: Commands, assets: Res<PropAssets>, mut meshes: ResMut<Assets<Mesh>>, mut props: ResMut<Props>| {
+                    [Vec3::Y * (r + 0.5), Vec3::new(1.0, 4.0, 0.5)].map(|at| spawn(&mut commands, &assets, &mut meshes, &mut props, Shape::Box(Vec3::ONE), Stuff::Crate, at, Quat::IDENTITY))
+                })
+                .unwrap();
+            for _ in 0..120 {
+                w.run_system_once(simulate).unwrap();
+            }
+            assert!(w.get_entity(made[0]).is_ok(), "the crate on the ground is gone (left to fall on: {falls_on})");
+            assert_eq!(w.get_entity(made[1]).is_ok(), falls_on, "the crate under the ground (left to fall on: {falls_on})");
+        }
     }
 
     #[test]
