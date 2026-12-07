@@ -2094,7 +2094,14 @@ fn game_clock(
     if !game.playing() || game.won.is_some() || player.cutscene.is_some() {
         return;
     }
-    game.elapsed += time.delta_secs();
+    // (A minigame's time is its crates', its balls' and its walkers': with
+    // the simulation paused it stands still as they do, or its limit would
+    // run out, and its time lasted go on, with nothing coming. Not the
+    // time taken to a goal: whoever's paused it goes about, or flies on,
+    // all the while.)
+    if !(game.frozen && rules.mode.minigame() && !rules.mode.goal()) {
+        game.elapsed += time.delta_secs();
+    }
     if player.mode == MoveMode::Noclip {
         game.used_noclip = true;
     }
@@ -2444,6 +2451,48 @@ mod tests {
         (w.resource_mut::<MazeSettings>().seed, w.resource_mut::<GameState>().regenerate) = (3, true);
         w.run_system(regenerate).unwrap();
         assert!(w.resource::<CurrentWorld>().settings.seed == 3 && !w.resource::<GameState>().regenerate);
+    }
+
+    #[test]
+    fn a_minigames_time_stands_still_while_the_simulation_is_paused() {
+        // K stops the crates, the balls and the walkers, and the time went
+        // on all the same: Raining crates to a time limit was won by
+        // pressing K and waiting, with not a crate fallen, and a time
+        // lasted with no limit was as long as anyone cared to wait.
+        let s = MazeSettings { size_2d: [3, 3], ..default() };
+        let maze = Maze::generate(geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+        let mut w = World::new();
+        w.insert_resource(CurrentWorld { level: Level::Maze { maze, build: s.build_params(), polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 });
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        w.insert_resource(time);
+        w.init_resource::<CellTracker>();
+        w.init_resource::<Player>();
+        w.init_resource::<sfx::Sfx>();
+        w.init_resource::<spawn::SpawnSettings>();
+        w.init_resource::<possess::Possession>();
+        w.init_resource::<tools::Tools>();
+        // (How far the clock's gone after a frame of `mode`, paused or not.)
+        let mut after = |mode: modes::Mode, frozen: bool| {
+            w.insert_resource(GameState { menu_open: false, frozen, ..default() });
+            let mut rules = modes::Match::default();
+            rules.mode = mode;
+            w.insert_resource(rules);
+            w.run_system_once(game_clock).unwrap();
+            w.resource::<GameState>().elapsed
+        };
+        for mode in [modes::Mode::Chopsticks, modes::Mode::Crates, modes::Mode::Marbles] {
+            assert_eq!((after(mode, false), after(mode, true)), (0.1, 0.0), "{mode:?}");
+        }
+        // To a goal, whoever's paused it goes about all the while: the time
+        // they take is theirs. (Rocket golf's too: a rocket's blast sends
+        // them flying, and they fly on with the rest stopped. With its
+        // time stopped as well, a round was as short as the time spent on
+        // the ground.)
+        for mode in [modes::Mode::Goal, modes::Mode::Golf] {
+            assert_eq!((after(mode, false), after(mode, true)), (0.1, 0.1), "{mode:?}");
+        }
+        assert!(modes::Mode::MINIGAMES.iter().all(|m| matches!(m, modes::Mode::Chopsticks | modes::Mode::Crates | modes::Mode::Marbles | modes::Mode::Golf)));
     }
 
     #[test]
