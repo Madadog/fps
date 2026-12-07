@@ -6585,6 +6585,9 @@ fn think(
         // (The gravity gun moves what it holds.)
         if (c.brain.held || c.brain.shown || c.brain.limp || c.brain.carried.is_some()) && c.brain.alive() && !piloted {
             (c.saved, c.far, c.thought) = (0.0, false, true);
+            // (No step's taken: what the last one pressed against isn't
+            // shoved or weighed down meanwhile.)
+            c.brain.body.touches.clear();
             // (A hit's flash still fades; a statue lying limp is stone
             // while it's watched.)
             c.brain.hurt = (c.brain.hurt - dt).max(0.0);
@@ -11433,6 +11436,47 @@ mod tests {
             }
             assert!(apart(&struck, &still, hit).length() < 2e-3, "part {k}: {}", apart(&struck, &still, hit));
         }
+    }
+
+    #[test]
+    fn a_creature_that_takes_no_step_presses_against_nothing() {
+        // Knocked down as it shoved a crate along, or taken off one by the
+        // gravity gun: no step's taken for it lying limp or held, and what
+        // its last one pressed against was left as it was, the crate shoved
+        // and weighed down every frame after (`props::simulate`), wherever
+        // it had got to.
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(30.0, ground, 0.0));
+        let e = still_walker(&mut app);
+        let press = |app: &mut App| {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            let at = c.brain.body.pos;
+            let shove = crate::player::Touch { body: 3, point: at + Vec3::X * RADIUS, normal: Vec3::NEG_X, speed: 3.0, through: None };
+            let stood = crate::player::Touch { body: 4, point: at - Vec3::Y * ground, normal: Vec3::Y, speed: 0.0, through: None };
+            c.brain.body.touches = vec![shove, stood];
+        };
+        // (On its feet, each step's list is its own.)
+        press(&mut app);
+        app.update();
+        assert!(brain(&app, e).body.touches.is_empty(), "afoot: {:?}", brain(&app, e).body.touches);
+        // Held.
+        press(&mut app);
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.held = true;
+        app.update();
+        assert!(brain(&app, e).body.touches.is_empty(), "held: {:?}", brain(&app, e).body.touches);
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.held = false;
+        // Laid down by a blow.
+        let head = brain(&app, e).body.pos + Vec3::Y * 0.6;
+        {
+            let mut c = app.world_mut().get_mut::<Creature>(e).unwrap();
+            c.brain.struck(head, Vec3::X, 20.0, Vec3::X * 8.0);
+            c.brain.knocked = true;
+        }
+        app.update();
+        assert!(brain(&app, e).limp);
+        press(&mut app);
+        app.update();
+        assert!(brain(&app, e).limp && brain(&app, e).body.touches.is_empty(), "limp: {:?}", brain(&app, e).body.touches);
     }
 
     #[test]
