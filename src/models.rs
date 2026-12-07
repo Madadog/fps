@@ -6073,6 +6073,15 @@ fn spawn_avatar(mut commands: Commands, assets: Res<ModelAssets>) {
     });
 }
 
+/// The least gravity (m/s²) the body's lean and crouch are reckoned against: the Physics page's goes down to
+/// none, and standing still with none they'd be nought over nought, which isn't a number.
+const WEIGHTLESS: f32 = 1e-3;
+
+/// `accel` (m/s²) as so many times gravity `g`, which may be none.
+fn in_gees(accel: f32, g: f32) -> f32 {
+    accel / g.max(WEIGHTLESS)
+}
+
 /// The player's body, seen in third person (unless the camera is pressed
 /// up against it), and the surfboard under it, seen from either.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -6240,7 +6249,7 @@ fn animate_avatar(
     let forward = Vec3::new(-player.heading.sin(), 0.0, -player.heading.cos());
     let left = Vec3::new(forward.z, 0.0, -forward.x);
     let ahead = if flying { -0.03 * speed } else { -0.012 * speeding }.clamp(-0.4, 0.2);
-    let side = (0.8 * speed * player.turn / gee()).clamp(-0.35, 0.35);
+    let side = in_gees(0.8 * speed * player.turn, gee()).clamp(-0.35, 0.35);
     let on_foot = Vec2::new(ahead - 0.3 * a.dash.max(a.sling), side) * (1.0 - 0.7 * a.air) * (1.0 - a.swim);
     // Swimming: lying along the way it goes, the faster the further over.
     let surface = player.pos.y > world.water - 0.7;
@@ -6256,7 +6265,7 @@ fn animate_avatar(
     let on_foot = on_foot + pull;
     let on_board = Vec2::new(
         (-0.015 * accel.dot(forward)).clamp(-0.3, 0.2),
-        (0.8 * accel.dot(left) / gee()).clamp(-0.45, 0.45),
+        in_gees(0.8 * accel.dot(left), gee()).clamp(-0.45, 0.45),
     );
     let lean = on_foot.lerp(on_board, a.surf);
     a.lean += (lean - a.lean) * ease(8.0);
@@ -6312,7 +6321,7 @@ fn animate_avatar(
         pose = pose.mix(&swim_pose(a.stroke, along), a.swim);
     }
     // Crouching on the board as the hover pushes up, and in the air.
-    let crouch = (0.35 + 0.35 * accel.y / gee() + 0.5 * a.air).clamp(0.0, 1.0);
+    let crouch = (0.35 + 0.35 * in_gees(accel.y, gee()) + 0.5 * a.air).clamp(0.0, 1.0);
     a.crouch += (crouch - a.crouch) * ease(10.0);
     if a.surf > 1e-3 {
         pose = pose.mix(&ride_pose(a.time, a.crouch, a.air, 1.0 - a.aim), a.surf);
@@ -7903,6 +7912,20 @@ mod tests {
                 let top = forearm * Vec3::NEG_Z;
                 assert!(top.y > 0.99 * (1.0 - aim.y * aim.y).sqrt(), "aiming {aim} at pace {pace}: gun top {top}");
             }
+        }
+    }
+
+    #[test]
+    fn with_no_gravity_the_bodys_lean_is_still_a_number() {
+        // The body leans by how hard it turns and crouches by how hard it's pushed up, each over gravity: with
+        // gravity set to none and the body standing still that was nought over nought. The lean it eases to
+        // stayed not a number from then on (gravity put back or not), and with it every part of the body, so
+        // that whoever was knocked off their feet lay down as a ragdoll that was nowhere, and was nowhere too.
+        assert_eq!(in_gees(0.0, 0.0), 0.0);
+        assert!(in_gees(3.0, 0.0) > 1.0 && in_gees(-3.0, 0.0) < -1.0);
+        // With any gravity there is, it's as it was.
+        for g in [0.5, 9.8, 22.0, 60.0] {
+            assert_eq!(in_gees(3.0, g), 3.0 / g);
         }
     }
 }
