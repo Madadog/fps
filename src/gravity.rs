@@ -182,6 +182,9 @@ pub struct Grip {
     /// Where the warp's end held would be put if it were let go of now:
     /// flat on what it's held against ([`snap`]).
     snap: Option<(Vec3, Quat)>,
+    /// The root of the ragdoll that a creature lying limp is held by, weightless while it's held: it has its
+    /// weight again however the hold ends, though by then the creature may be dead and the ragdoll nobody's.
+    limp: Option<RigidBodyHandle>,
 }
 
 impl Default for Grip {
@@ -200,6 +203,7 @@ impl Default for Grip {
             via: None,
             space: Map::SAME,
             snap: None,
+            limp: None,
         }
     }
 }
@@ -218,7 +222,7 @@ impl Grip {
     }
 
     fn let_go(&mut self) {
-        (self.held, self.strain, self.turning, self.space, self.snap) = (None, 0.0, false, Map::SAME, None);
+        (self.held, self.strain, self.turning, self.space, self.snap, self.limp) = (None, 0.0, false, Map::SAME, None, None);
     }
 
     /// What it holds, and what it could pick up (a warp's end by its frame,
@@ -621,6 +625,10 @@ pub fn wield(
         {
             c.brain.held = false;
         }
+        // (Killed lying limp in the hold, it leaves a corpse, which falls.)
+        if let Some(b) = g.limp.and_then(|h| state.physics.world.bodies.get_mut(h)) {
+            b.set_gravity_scale(1.0, true);
+        }
         g.let_go();
     }
     if !game.playing() {
@@ -649,6 +657,10 @@ pub fn wield(
                 if let Ok((_, mut c)) = creatures.get_mut(e) {
                     let vel = c.brain.body.vel.clamp_length_max(GENTLE);
                     c.brain.release(vel);
+                }
+                // (Lying limp, it falls where it's let go of.)
+                if let Some(b) = g.limp.and_then(|h| state.physics.world.bodies.get_mut(h)) {
+                    b.set_gravity_scale(1.0, true);
                 }
             }
             Some(hold) if fixed(hold) => {
@@ -819,6 +831,7 @@ pub fn wield(
         g.strain = (behind / LET_GO).min(1.0);
         let torn = power.lets_go && behind > LET_GO;
         // Weightless while it's held.
+        g.limp = limp.then_some(handle);
         body.set_gravity_scale(if throw || freeze || grab || torn || underfoot { 1.0 } else { 0.0 }, true);
         if throw {
             state.set_going(handle, dir_in(&space, dir) * (THROW * power.heft(mass)) + dir_in(&space, player.vel));
@@ -2032,5 +2045,70 @@ mod tests {
         let (eye, dir) = w.resource::<Player>().sight();
         assert!(through && w.get::<Warp>(b).is_some() && eye.z < -30.0 && pose(&w, body).0.distance(eye + dir * held) < 0.05, "{eye} {}", pose(&w, body).0);
         let _ = a;
+    }
+
+    /// A walker lying limp at `pos`, its ragdoll a trunk alone: the creature and the ragdoll's root.
+    fn limp(w: &mut World, pos: Vec3) -> (Entity, RigidBodyHandle) {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::enemies::{Brain, Species};
+        use crate::ragdoll::{Build, Hang, Lay, Limb, Owner, Ragdolls, SWING};
+        let mut brain = Brain::new(Species::Walker, pos, 1.0, &mut crate::maze::Rng::new(1));
+        brain.limp = true;
+        let who = w.spawn(Creature::bare(brain)).id();
+        let made = w
+            .run_system_once(move |mut commands: Commands, mut props: ResMut<Props>, mut ragdolls: ResMut<Ragdolls>| {
+                let trunk = Limb {
+                    look: (Mesh3d(Handle::default()), MeshMaterial3d(Handle::default())),
+                    global: GlobalTransform::from(Transform::from_translation(pos)),
+                    centre: Vec3::ZERO,
+                    half: Vec3::new(0.2, 0.3, 0.12),
+                    parent: None,
+                    fixed: false,
+                    hang: Hang::Ball(SWING),
+                    at: pos,
+                    part: None,
+                    dead: None,
+                    apart: Vec::new(),
+                };
+                let lay = Lay { limbs: vec![trunk], mass: 75.0, vel: Vec3::ZERO, push: None, thrown: Vec3::ZERO, build: Build::Jointed, owner: Some(Owner::Creature(who)), rig: None, chain: false, full: 100.0 };
+                crate::ragdoll::lay(&mut commands, &mut props.physics, &mut ragdolls, &mut crate::effects::Gibs::new(400), lay)
+            })
+            .unwrap();
+        assert!(made);
+        (who, w.resource::<Ragdolls>().root_of(Owner::Creature(who)).expect("a root"))
+    }
+
+    #[test]
+    fn a_limp_creature_the_gun_lets_go_of_by_being_put_away_or_by_its_dying_has_its_weight_again() {
+        // A walker lying limp is held by its ragdoll's root, weightless while it's held. With the gun put away
+        // (another weapon taken) or the walker killed in the hold (found dead by the gun first, or by the
+        // ragdolls first, which make a corpse of it that's nobody's), it was let go of with the root still
+        // weightless: it hung in the air where it had been held, or drifted off, for as long as it lay there.
+        use bevy::ecs::system::RunSystemOnce;
+        for ended in ["put away", "killed", "a corpse"] {
+            let mut w = range();
+            let (who, root) = limp(&mut w, Vec3::new(0.0, 1.6, -3.0));
+            let mut grip = w.resource_mut::<Grip>();
+            (grip.held, grip.distance, grip.want) = (Some(Hold::Creature(who)), 3.0, 3.0);
+            for _ in 0..10 {
+                frame(&mut w);
+            }
+            let scale = |w: &World| w.resource::<Props>().physics.world.bodies[root].gravity_scale();
+            assert!(w.resource::<Grip>().held == Some(Hold::Creature(who)) && scale(&w) == 0.0 && pose(&w, root).0.y > 1.0, "{ended}: held at {}", pose(&w, root).0);
+            match ended {
+                "put away" => w.resource_mut::<PlayerSettings>().weapon = Weapon::Empty,
+                _ => w.get_mut::<Creature>(who).unwrap().brain.kill(),
+            }
+            if ended == "a corpse" {
+                w.run_system_once(crate::ragdoll::follow).unwrap();
+            }
+            frame(&mut w);
+            assert!(w.resource::<Grip>().held.is_none(), "{ended}: still held");
+            assert_eq!(scale(&w), 1.0, "{ended}: let go of weightless");
+            for _ in 0..60 {
+                frame(&mut w);
+            }
+            assert!(pose(&w, root).0.y < 0.5, "{ended}: it hangs at {}", pose(&w, root).0);
+        }
     }
 }
