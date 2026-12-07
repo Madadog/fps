@@ -233,6 +233,34 @@ pub enum Went {
     Warp(Entity),
 }
 
+/// A speed kept for each of the simulation's bodies that has one, found by the body's slot in the simulation's
+/// arena and told from another body's there before it by its generation: every prop's is read and written
+/// every frame, and that's with no hashing.
+#[derive(Default)]
+struct Speeds(Vec<Option<(u32, Vec3)>>);
+
+impl Speeds {
+    fn get_mut(&mut self, body: RigidBodyHandle) -> Option<&mut Vec3> {
+        let (slot, generation) = body.into_raw_parts();
+        self.0.get_mut(slot as usize)?.as_mut().filter(|(g, _)| *g == generation).map(|(_, v)| v)
+    }
+
+    /// `body`'s is `vel` from now on: what it was, if it had one.
+    fn insert(&mut self, body: RigidBodyHandle, vel: Vec3) -> Option<Vec3> {
+        let (slot, generation) = body.into_raw_parts();
+        if self.0.len() <= slot as usize {
+            self.0.resize(slot as usize + 1, None);
+        }
+        self.0[slot as usize].replace((generation, vel)).filter(|(g, _)| *g == generation).map(|(_, v)| v)
+    }
+
+    fn remove(&mut self, body: RigidBodyHandle) {
+        if self.get_mut(body).is_some() {
+            self.0[body.into_raw_parts().0 as usize] = None;
+        }
+    }
+}
+
 /// The simulation, kept between frames, and what's in it.
 #[derive(Resource, Default)]
 pub struct Props {
@@ -278,7 +306,7 @@ pub struct Props {
     stand_ins: HashMap<Entity, StandIn>,
     swapped: HashMap<ImpulseJointHandle, (ImpulseJointHandle, [RigidBodyHandle; 2])>,
     /// Each prop's speed last frame, to hear knocks by.
-    speeds: HashMap<RigidBodyHandle, Vec3>,
+    speeds: Speeds,
     meshes: HashMap<([u32; 4], Stuff), Handle<Mesh>>,
     shards: HashMap<([u32; 4], Stuff, Way), Arc<Vec<ShardLook>>>,
     /// How many scraps lie about (as of the last frame's breaking).
@@ -333,7 +361,7 @@ impl Props {
         if let Some(b) = self.physics.world.bodies.get_mut(body) {
             b.set_linvel(vel, true);
         }
-        if let Some(was) = self.speeds.get_mut(&body) {
+        if let Some(was) = self.speeds.get_mut(body) {
             *was = vel;
         }
     }
@@ -1075,7 +1103,7 @@ pub(crate) fn simulate(
     let gone: Vec<RigidBodyHandle> = state.owner.iter().filter(|(_, e)| removed.contains(e)).map(|(h, _)| *h).collect();
     for h in gone {
         state.owner.remove(&h);
-        state.speeds.remove(&h);
+        state.speeds.remove(h);
         // (What rested on it or leant on it falls; not the new world's own,
         // where the old world's were.)
         let near = state.physics.pose(h).map(|(at, _)| at).filter(|_| !new_world);
@@ -1289,7 +1317,7 @@ pub(crate) fn simulate(
 fn went_through(state: &mut Props, rides: &mut [(Entity, Mut<Ride>)], ragdolls: Option<&crate::ragdoll::Ragdolls>) {
     for (body, p) in state.physics.warped.clone() {
         if let Some(&e) = state.owner.get(&body) {
-            if let Some(was) = state.speeds.get_mut(&body) {
+            if let Some(was) = state.speeds.get_mut(body) {
                 *was = p.vel(*was);
             }
             state.warped.push((Went::Prop(e), p));
@@ -1570,6 +1598,28 @@ mod tests {
     use super::*;
     use crate::collision::Form;
     use crate::physics::Joint;
+
+    #[test]
+    fn a_bodys_speed_is_kept_for_it_alone_not_for_another_in_its_slot() {
+        // The speeds are found by each body's slot in the simulation: a body made where another was (the same
+        // slot, a later generation) has none until it's given one, and taking the old one's away again
+        // afterwards doesn't take the new one's.
+        let (old, new, other) = (RigidBodyHandle::from_raw_parts(7, 0), RigidBodyHandle::from_raw_parts(7, 1), RigidBodyHandle::from_raw_parts(2, 0));
+        let mut speeds = Speeds::default();
+        assert_eq!(speeds.insert(old, Vec3::X), None);
+        assert_eq!(speeds.insert(old, Vec3::Y), Some(Vec3::X));
+        assert_eq!(speeds.get_mut(old).copied(), Some(Vec3::Y));
+        assert!(speeds.get_mut(new).is_none() && speeds.get_mut(other).is_none() && speeds.get_mut(RigidBodyHandle::from_raw_parts(90, 0)).is_none());
+        assert_eq!(speeds.insert(new, Vec3::Z), None);
+        assert!(speeds.get_mut(old).is_none());
+        speeds.remove(old);
+        *speeds.get_mut(new).expect("still there") = Vec3::ONE;
+        assert_eq!(speeds.insert(new, Vec3::ZERO), Some(Vec3::ONE));
+        speeds.remove(new);
+        speeds.remove(RigidBodyHandle::from_raw_parts(90, 0));
+        assert!(speeds.get_mut(new).is_none());
+        assert_eq!(speeds.insert(new, Vec3::X), None);
+    }
 
     /// A world with the props' systems' resources, the game running, and
     /// props of each of `stuffs` side by side, 1 m crates: their entities.
