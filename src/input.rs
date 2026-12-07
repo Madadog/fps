@@ -1199,7 +1199,9 @@ fn listen(
         controls.listening = None;
         return;
     }
-    let key = keys.get_just_pressed().next().copied();
+    // (Of the keys, one the saved bindings can name: any other would be
+    // passed over when they're read, and the action left without it.)
+    let key = keys.get_just_pressed().copied().find(|key| KEYS.contains(key));
     let button = mouse.get_just_pressed().next().copied().filter(|_| !l.over);
     let wheel = (scroll.delta.y != 0.0).then_some(Bind::Wheel(scroll.delta.y > 0.0));
     let pad = devices.pad.get_just_pressed().next().copied();

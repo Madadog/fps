@@ -563,3 +563,39 @@ fn a_button_held_as_the_controllers_pointer_comes_isnt_its_click_or_back_until_l
     hold(&mut w, GamepadButton::South);
     assert_eq!(frame(&mut w), ((1, 0), false));
 }
+
+#[test]
+fn a_key_that_couldnt_be_read_back_from_its_saved_name_isnt_the_controls_pages_answer() {
+    // A key the saved bindings have no name for (the mute key, a Japanese
+    // keyboard's Convert, one the system can't name) was taken for an
+    // action, worked until the game was shut, and was passed over when the
+    // bindings were read the next time: the action came back with one
+    // binding fewer, or none at all.
+    use bevy::input::keyboard::NativeKeyCode;
+    let mut w = World::new();
+    w.init_resource::<Controls>();
+    w.init_resource::<Devices>();
+    w.init_resource::<ButtonInput<KeyCode>>();
+    w.init_resource::<ButtonInput<MouseButton>>();
+    w.init_resource::<AccumulatedMouseScroll>();
+    let before = w.resource::<Controls>().binds.clone();
+    for key in [KeyCode::AudioVolumeMute, KeyCode::Convert, KeyCode::Lang1, KeyCode::F25, KeyCode::Unidentified(NativeKeyCode::Xkb(201))] {
+        assert_eq!(Bind::read(&Bind::Key(key).text()), None, "{key:?}");
+        w.resource_mut::<Controls>().listening = Some(Listening { action: Some(Action::Jump), slot: Some(0), waited: 3, over: false });
+        w.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        w.run_system_once(listen).unwrap();
+        // (Still waiting, for one that can be: nothing's changed.)
+        let c = w.resource::<Controls>();
+        assert!(c.listening.is_some() && !c.dirty && c.binds.of(Action::Jump) == before.of(Action::Jump), "{key:?}: {:?}", c.binds.of(Action::Jump));
+        // Pressed along with one that can: that one's the answer, and it
+        // comes back from what's saved.
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyJ);
+        w.run_system_once(listen).unwrap();
+        let c = w.resource::<Controls>();
+        assert!(c.listening.is_none() && c.binds.of(Action::Jump)[0] == Bind::Key(KeyCode::KeyJ), "{key:?}: {:?}", c.binds.of(Action::Jump));
+        assert_eq!(Bindings::read(&c.binds.written()).of(Action::Jump), c.binds.of(Action::Jump), "{key:?}");
+        let mut c = w.resource_mut::<Controls>();
+        (c.binds, c.dirty) = (before.clone(), false);
+        w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    }
+}
