@@ -5099,3 +5099,133 @@ fn turned_back_over_with_no_room_overhead_its_let_go_of() {
         assert!((v.rot * Vec3::Y).y > 0.95, "{kind:?} up {}", v.rot * Vec3::Y);
     }
 }
+
+/// Whether `v` is asleep in the simulation.
+fn asleep(v: &Vehicle, world: &Rig) -> bool {
+    world.physics.world.bodies[v.body.unwrap()].is_sleeping()
+}
+
+#[test]
+fn parked_and_at_rest_they_sleep_until_theres_something_doing() {
+    // (What its wheels, its skids or its legs do was given to the simulation
+    // each step in a way that woke it: none ever came to rest there. Every
+    // parked one's wheels felt for the ground and pushed off it for good,
+    // and all its model's parts were placed again every frame.)
+    for kind in Kind::ALL {
+        let mut world = floor(Vec::new());
+        let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.3, 0.0), Quat::IDENTITY);
+        for _ in 0..180 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(asleep(&v, &world), "{kind:?} at {} going {}", v.pos, v.vel);
+        // Asleep it stays, where it is.
+        let lay = (v.pos, v.rot);
+        for _ in 0..300 {
+            world.frame(&mut v, NOTHING, false);
+            assert!(asleep(&v, &world) && (v.pos, v.rot) == lay, "{kind:?} at {}", v.pos);
+        }
+        // Knocked, it's off.
+        v.knock(v.pos + v.rot * v.spec().com, Vec3::NEG_Z * 2.0);
+        world.frame(&mut v, NOTHING, false);
+        assert!(!asleep(&v, &world) && v.vel.length() > 0.5, "{kind:?} going {}", v.vel);
+        // At rest again, asleep again: and once it is, for good.
+        let mut slept = 0;
+        for k in 0..2400 {
+            world.frame(&mut v, NOTHING, false);
+            assert!(slept == 0 || asleep(&v, &world), "{kind:?} woke again at frame {k}");
+            slept += asleep(&v, &world) as usize;
+            if slept > 300 {
+                break;
+            }
+        }
+        assert!(slept > 300, "{kind:?} at {} going {}", v.pos, v.vel);
+        // With someone in it, it wakes and goes.
+        let lay = v.pos;
+        for _ in 0..360 {
+            world.frame(&mut v, Controls { lift: 1.0, ..AHEAD }, true);
+        }
+        assert!(!asleep(&v, &world) && v.pos.distance(lay) > 0.5, "{kind:?} at {} from {lay}", v.pos);
+    }
+}
+
+#[test]
+fn asleep_on_its_wheels_it_wakes_when_whats_under_them_is_gone() {
+    // (Its wheels aren't the simulation's to know of: what they stand on
+    // going wakes what lies on it, not what stands over it on its springs.)
+    for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Skateboard] {
+        let slab = |world: &mut Rig| world.physics.add(physics::Shape::Box(Vec3::new(5.0, 0.4, 9.0)), physics::Stuff::Crate, Vec3::new(0.0, 0.2, 0.0), Quat::IDENTITY);
+        // Parked on a slab that's fixed to the floor, it sleeps.
+        let mut world = floor(Vec::new());
+        let under = slab(&mut world);
+        world.physics.freeze(under, true);
+        let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.7, 0.0), Quat::IDENTITY);
+        for _ in 0..180 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(asleep(&v, &world) && (v.pos.y - 0.4).abs() < 0.05, "{kind:?} at {}", v.pos);
+        // The slab gone (and nothing woken for it), it's soon down on the
+        // floor, and asleep there.
+        world.physics.remove(under);
+        for _ in 0..60 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(v.pos.y < 0.2, "{kind:?} at {}", v.pos);
+        for _ in 0..180 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(asleep(&v, &world) && v.pos.y.abs() < 0.05, "{kind:?} at {}", v.pos);
+        // On one that's free to move it doesn't sleep at all: it's down as
+        // soon as that's away.
+        let mut world = floor(Vec::new());
+        let under = slab(&mut world);
+        let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.7, 0.0), Quat::IDENTITY);
+        for _ in 0..180 {
+            world.frame(&mut v, NOTHING, false);
+            assert!(!asleep(&v, &world), "{kind:?} at {}", v.pos);
+        }
+        assert!((v.pos.y - 0.4).abs() < 0.05, "{kind:?} at {}", v.pos);
+        world.physics.set_motion(under, Vec3::new(40.0, 0.2, 0.0), Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO);
+        for _ in 0..20 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(v.pos.y < 0.2, "{kind:?} at {}", v.pos);
+    }
+}
+
+#[test]
+fn run_into_asleep_it_feels_how_hard() {
+    // A sedan asleep, and another coming at it from behind at 15 m/s.
+    let mut world = floor(Vec::new());
+    let mut vs = [Vehicle::new(Kind::Sedan, Vec3::new(0.0, 0.3, 0.0), Quat::IDENTITY), Vehicle::new(Kind::Sedan, Vec3::new(0.0, 0.3, 60.0), Quat::IDENTITY)];
+    world.frames(&mut vs, NOTHING, 3.0);
+    assert!(asleep(&vs[0], &world) && asleep(&vs[1], &world));
+    (vs[1].pos.z, vs[1].vel) = (9.0, Vec3::NEG_Z * 15.0);
+    world.put(&mut vs[1]);
+    let mut hardest = 0.0f32;
+    for _ in 0..60 {
+        world.frames(&mut vs, NOTHING, DT);
+        hardest = hardest.max(vs[0].crash);
+    }
+    // (All but stopped dead, the other sends it off about as fast as it came.)
+    assert!(vs[0].vel.z < -3.0 && hardest > 3.0, "going {} hit at {hardest}", vs[0].vel);
+}
+
+#[test]
+fn parked_across_a_slope_they_stay_where_they_stopped() {
+    // (Never at rest, a motorcycle parked across a slope of 8° crept down it
+    // sideways, 4 cm a second, a skateboard 8 mm a second.)
+    for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Skateboard] {
+        let at = |x: f32, z: f32| Vec3::new(x, x * 0.14, z);
+        let (a, b, c, d) = (at(-1000.0, -1000.0), at(1000.0, -1000.0), at(1000.0, 1000.0), at(-1000.0, 1000.0));
+        let mut world = Rig::new(vec![[a, c, b], [a, d, c]]);
+        let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.3, 0.0), Quat::IDENTITY);
+        for _ in 0..180 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        let lay = v.pos;
+        for _ in 0..1200 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(v.pos.distance(lay) < 1e-3, "{kind:?} went {} m in 20 s", v.pos.distance(lay));
+    }
+}

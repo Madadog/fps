@@ -1085,6 +1085,10 @@ const REFRAME: (f32, f32) = (12.0, 4.0);
 /// roof too low to turn over under, lifted against it, or held down, it's let
 /// go of then, to lie as it falls and be tried again.
 const RIGHTED: f32 = 4.0;
+/// How often a vehicle asleep in the simulation looks at what's under its
+/// wheels (s), and how much nearer or further off that may be than the last
+/// time for it to sleep on (m).
+const DOZE: (f32, f32) = (0.5, 2e-3);
 /// What's reckoned for each m/s² things fall at ([`gee`]: how hard a tyre
 /// grips for the weight on it, how far whoever's in a seat is thrown for
 /// each g) is reckoned with no less than this: the Physics page's gravity
@@ -1192,6 +1196,10 @@ pub struct Vehicle {
     /// long (s).
     flipping: bool,
     righting: f32,
+    /// Asleep in the simulation: how far under each wheel's mount what it
+    /// stood on was when that was last looked at (m; with nothing in reach,
+    /// no end), and how long since (s).
+    rested: Option<([f32; 4], f32)>,
     /// At least half its wheels on something, or the helicopter on its skids.
     pub grounded: bool,
     /// Steering, eased (-1 to 1); how far each wheel has turned (rad) and
@@ -1465,6 +1473,7 @@ impl Vehicle {
             gravity: Vec3::NEG_Y * gee(),
             flipping: false,
             righting: 0.0,
+            rested: None,
             grounded: false,
             steer: 0.0,
             rolled: [0.0; 4],
@@ -1956,7 +1965,8 @@ impl Vehicle {
     /// Before each step of the simulation (`h` long): the wheels and the
     /// engine, or the rotor, push it as they do. `driven`: someone's in it
     /// (the engine runs, the helicopter's rotor turns). Parked and at rest
-    /// (asleep in the simulation), it's left be.
+    /// (asleep in the simulation), it's left be, but for a look under its
+    /// wheels now and then ([`Vehicle::unsettled`]).
     ///
     /// What they do is worked out as changes in its speed by the end of the
     /// step, then given to the simulation as steady pushes through it, as
@@ -1969,7 +1979,15 @@ impl Vehicle {
         b.reset_torques(false);
         let busy = driven || self.flipping || self.rotor > 0.0 || self.rev > 0.01 || self.fold > 0.0 || self.flip > 0.0 || !self.knocks.is_empty();
         if b.is_sleeping() && !busy {
-            self.expect = None;
+            // (What it's doing after the step, if that's not lying there
+            // still, is all something else's doing: something ran into it.)
+            self.expect = Some(b.linvel());
+            let (pos, rot) = (b.translation(), *b.rotation());
+            if self.unsettled(physics, me, pos, rot, h)
+                && let Some(b) = physics.world.bodies.get_mut(me)
+            {
+                b.wake_up(true);
+            }
             return;
         }
         let s = self.spec();
@@ -2023,8 +2041,12 @@ impl Vehicle {
         }
         if let Some(b) = physics.world.bodies.get_mut(me) {
             let turn = f.rot * (s.inertia() * (f.rot.inverse() * (f.ang - ang)));
-            b.add_force((f.vel - vel) * (s.mass() / h), true);
-            b.add_torque(turn / h, true);
+            // (With something doing, or standing on something that moves,
+            // these keep it awake; let be, the simulation lets it sleep once
+            // it's at rest.)
+            let awake = busy || !others.is_empty();
+            b.add_force((f.vel - vel) * (s.mass() / h), awake);
+            b.add_torque(turn / h, awake);
         }
         for (other, j, at) in others {
             if let Some(o) = physics.world.bodies.get_mut(other) {
@@ -2039,6 +2061,34 @@ impl Vehicle {
                 self.flip = 0.0;
             }
         }
+    }
+
+    /// Asleep in the simulation, `h` on: whether what's under its wheels
+    /// isn't as it was, looked at every so often ([`DOZE`]). (Its wheels
+    /// aren't the simulation's to know of: what they stand on gone, or moved,
+    /// wakes what lies on it, not what stands over it on its springs.)
+    fn unsettled(&mut self, physics: &Physics, me: RigidBodyHandle, pos: Vec3, rot: Quat, h: f32) -> bool {
+        let s = self.spec();
+        if s.wheels.is_empty() {
+            return false;
+        }
+        if let Some((_, since)) = &mut self.rested {
+            *since += h;
+            if *since < DOZE.0 {
+                return false;
+            }
+        }
+        let (above, below, _) = s.reach;
+        let mut under = [f32::INFINITY; 4];
+        for (far, &(x, z)) in under.iter_mut().zip(s.wheels) {
+            let found = physics.cast(pos + rot * Vec3::new(x, above, z), rot * Vec3::NEG_Y, above + below, me);
+            *far = found.map_or(f32::INFINITY, |(far, ..)| far);
+        }
+        // (Nothing in reach then and none now is no change: no end less no
+        // end isn't a number, and no more than anything.)
+        let moved = self.rested.is_some_and(|(was, _)| under.iter().zip(was).any(|(now, was)| (now - was).abs() >= DOZE.1));
+        self.rested = Some((under, 0.0));
+        moved
     }
 
     /// After the steps: where it is and how it's moving now.
