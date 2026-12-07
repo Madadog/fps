@@ -905,6 +905,16 @@ impl Controls {
 /// system). None: the game's own bindings, on the keyboard (a test's).
 static CALLED: std::sync::RwLock<Option<HashMap<Action, String>>> = std::sync::RwLock::new(None);
 
+/// How many times what the actions are called has been put anew ([`call`]):
+/// while it's the same, [`worded`] makes of a text what it made before.
+static CALLED_ANEW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How many times what the actions are called has changed: for what's
+/// made of [`worded`] text, to be made again only when this has gone up.
+pub fn called_anew() -> u32 {
+    CALLED_ANEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `text` with every `{action}` in it (an action as it's saved: `{alt}`,
 /// `{free_cam}`) put as what that action's on just now, for what was last
 /// used; `{Action}`, with a capital, begins with one ("Right click a
@@ -945,6 +955,7 @@ fn call(controls: Res<Controls>, devices: Res<Devices>, mut was: Local<Option<(B
     *was = Some((controls.binds.clone(), devices.last));
     if let Ok(mut called) = CALLED.write() {
         *called = Some(Action::all().map(|a| (a, controls.key(a, devices.last))).collect());
+        CALLED_ANEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

@@ -387,8 +387,22 @@ fn sentence(about: &str) -> String {
 
 /// Each sign written, the first time and whenever what it says reads
 /// otherwise (a key's changed, or what's played with has).
-fn write(mut commands: Commands, lessons: Res<Lessons>, mut meshes: ResMut<Assets<Mesh>>, mut signs: Query<(Entity, &mut Written, Has<Tally>)>) {
+fn write(
+    mut commands: Commands,
+    lessons: Res<Lessons>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut signs: Query<(Entity, &mut Written, Has<Tally>)>,
+    mut last: Local<Option<(u32, u32)>>,
+) {
+    // (With the keys called what they were and the hits as many as the last
+    // time, every sign that's been written reads as it did: only one that
+    // hasn't been is.)
+    let now = Some((crate::input::called_anew(), lessons.hits));
+    let same = std::mem::replace(&mut *last, now) == now;
     for (entity, mut written, tally) in &mut signs {
+        if same && written.read.is_some() {
+            continue;
+        }
         let title = if tally { format!("Hits: {}", lessons.hits) } else { worded(&written.sign.title) };
         let read = (title, worded(&written.sign.body));
         if written.read.as_ref() == Some(&read) {
@@ -574,6 +588,33 @@ mod tests {
         for species in Species::ALL {
             assert_eq!(named.iter().filter(|s| **s == species).count(), 1, "{species:?}");
         }
+    }
+
+    #[test]
+    fn a_sign_is_written_once_and_the_tally_again_at_each_hit() {
+        let layout = layout();
+        let mut app = App::new();
+        app.init_resource::<Lessons>().init_resource::<Assets<Mesh>>().add_systems(Update, write);
+        let sign = app.world_mut().spawn(Written { sign: layout.signs[0].clone(), read: None }).id();
+        let tally = app.world_mut().spawn((Written { sign: layout.target.tally.clone(), read: None }, Tally)).id();
+        let meshes = |app: &App| [sign, tally].map(|e| app.world().get::<Mesh3d>(e).map(|m| m.0.clone()));
+        app.update();
+        let first = meshes(&app);
+        assert!(first.iter().all(|m| m.is_some()));
+        assert_eq!(app.world().get::<Written>(tally).unwrap().read.as_ref().unwrap().0, "Hits: 0");
+        // Nothing's changed: neither is written again.
+        app.update();
+        assert_eq!(meshes(&app), first);
+        // A hit: the tally says so, the other's left.
+        app.world_mut().resource_mut::<Lessons>().hits = 3;
+        app.update();
+        let after = meshes(&app);
+        assert!(after[0] == first[0] && after[1] != first[1], "{after:?} after {first:?}");
+        assert_eq!(app.world().get::<Written>(tally).unwrap().read.as_ref().unwrap().0, "Hits: 3");
+        // One put up later is written then.
+        let late = app.world_mut().spawn(Written { sign: layout.signs[1].clone(), read: None }).id();
+        app.update();
+        assert!(app.world().get::<Mesh3d>(late).is_some() && meshes(&app) == after);
     }
 
     #[test]
