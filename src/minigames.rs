@@ -1215,6 +1215,11 @@ fn run(
         if !game.used_heal && combat.deaths == 0 && play.health.is_some_and(|was| combat.health > was + 0.01) {
             game.used_heal = true;
         }
+        // (Nor with the simulation paused: whoever plays goes about all the
+        // while, out from under what's stopped in the air.)
+        if !game.used_pause && game.frozen && game.playing() {
+            game.used_pause = true;
+        }
         play.health = Some(combat.health);
     }
     // The opening (it goes on behind nothing: not with a menu up).
@@ -2001,5 +2006,66 @@ mod tests {
         }
         // Never up into the ceiling, however far off and slow.
         assert!(lob(from, Vec3::new(40.0, 0.85, 0.0), 6.0, gee).y == 0.0);
+    }
+
+    #[test]
+    fn a_minigame_played_with_the_simulation_paused_is_kept_off_its_leaderboard() {
+        // K stops the crates, the balls and the walkers while whoever plays
+        // goes about: they walked out from under what was stopped in the
+        // air, or over to the goal with nothing coming, and the time they
+        // lasted or took went on the board as any other.
+        let s = MazeSettings { size_2d: [3, 3], ..default() };
+        let maze = crate::maze::Maze::generate(crate::geometry::generate(&s.gen_params()), s.algorithm, s.braid, s.seed);
+        let mut w = World::new();
+        w.insert_resource(CurrentWorld { level: Level::Maze { maze, build: s.build_params(), polygons: (0, 0) }, settings: s, generation_ms: 0.0, triangles: 0, vertices: 0 });
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        w.insert_resource(time);
+        w.insert_resource(Assets::<Mesh>::default());
+        w.init_resource::<Player>();
+        w.init_resource::<PlayerSettings>();
+        w.init_resource::<PhysicsSettings>();
+        w.init_resource::<EnemySettings>();
+        w.init_resource::<Props>();
+        w.init_resource::<Sfx>();
+        w.init_resource::<Sky>();
+        w.init_resource::<Effects>();
+        w.init_resource::<CollisionWorld>();
+        let run = w.register_system(run);
+        // (A game of `mode` played a frame as `first` has it, if it has,
+        // then ended, and a frame paused after that: what's said of it,
+        // and where it came on its board, which was empty.)
+        let mut ended = |mode: Mode, first: Option<GameState>| {
+            w.insert_resource(Play { mode, board: Some(Board::Crates), ..default() });
+            w.insert_resource(Records::default());
+            w.insert_resource(Combat::default());
+            let played = first.is_some();
+            w.insert_resource(first.unwrap_or_default());
+            if played {
+                w.run_system(run).unwrap();
+            }
+            // (Golf's end is the goal reached; the others', the player's.)
+            let mut game = w.resource_mut::<GameState>();
+            (game.menu_open, game.frozen, game.won) = (false, false, (mode == Mode::Golf).then_some(5.0));
+            w.resource_mut::<Combat>().deaths = 1;
+            w.run_system(run).unwrap();
+            w.resource_mut::<GameState>().frozen = true;
+            w.run_system(run).unwrap();
+            (w.resource::<GameState>().helped(), w.resource::<Play>().over.unwrap().place, w.resource::<Records>().board(Board::Crates).len())
+        };
+        let paused = |menu_open: bool| Some(GameState { menu_open, frozen: true, ..default() });
+        for mode in Mode::MINIGAMES {
+            // Never paused, or only once it was over: on the board.
+            assert_eq!(ended(mode, None), (None, Some(0), 1), "{mode:?}");
+            // Paused for a frame of it: not, and the dialog says why.
+            assert_eq!(ended(mode, paused(false)), (Some("with the simulation paused".to_string()), None, 0), "{mode:?}");
+            // (Under the menu nobody goes about, whatever K's set to.)
+            assert_eq!(ended(mode, paused(true)), (None, Some(0), 1), "{mode:?}");
+        }
+        // To a goal there's no board to keep it off: nothing's held against it.
+        w.insert_resource(Play::default());
+        w.insert_resource(GameState { menu_open: false, frozen: true, ..default() });
+        w.run_system(run).unwrap();
+        assert!(!w.resource::<GameState>().used_pause);
     }
 }

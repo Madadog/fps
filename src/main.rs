@@ -988,6 +988,9 @@ pub struct GameState {
     /// was played; the player's health went up.
     pub used_settings: bool,
     pub used_heal: bool,
+    /// A minigame: the simulation was paused (K) while it was played, and
+    /// whoever played it went about among what was stopped.
+    pub used_pause: bool,
     /// Why the last "Generate" was refused, shown in the menu.
     pub error: Option<String>,
     /// The next world made is the tutorial, whatever the World page says
@@ -1017,6 +1020,7 @@ impl Default for GameState {
             used_spawn: false,
             used_settings: false,
             used_heal: false,
+            used_pause: false,
             error: None,
             tutorial: false,
         }
@@ -1054,7 +1058,7 @@ impl GameState {
     /// leaderboards don't allow: flying, through walls or not, and the
     /// spawn menu's things and tools. None: nothing, the game counts.
     pub fn helped(&self) -> Option<String> {
-        let by: Vec<&str> = [(self.used_noclip, "noclip"), (self.used_fly, "flying"), (self.used_spawn, "the spawn menu"), (self.used_settings, "changed settings"), (self.used_heal, "healing")].into_iter().filter(|(used, _)| *used).map(|(_, what)| what).collect();
+        let by: Vec<&str> = [(self.used_noclip, "noclip"), (self.used_fly, "flying"), (self.used_spawn, "the spawn menu"), (self.used_settings, "changed settings"), (self.used_heal, "healing"), (self.used_pause, "the simulation paused")].into_iter().filter(|(used, _)| *used).map(|(_, what)| what).collect();
         match by[..] {
             [] => None,
             [one] => Some(format!("with {one}")),
@@ -1977,7 +1981,7 @@ pub(crate) fn regenerate(
     game.used_fly = player.mode == MoveMode::Fly;
     game.used_hints = game.show_path;
     game.used_spawn = false;
-    (game.used_settings, game.used_heal) = (false, false);
+    (game.used_settings, game.used_heal, game.used_pause) = (false, false, false);
 
     // Atmosphere: open sky (lit as the time of day says: [`sky`]) or dark
     // dungeon, lit by a lamp the player carries.
@@ -2575,5 +2579,7 @@ mod tests {
         assert_eq!(had(false, true, false).as_deref(), Some("with flying"));
         assert_eq!(had(true, false, true).as_deref(), Some("with noclip and the spawn menu"));
         assert_eq!(had(true, true, true).as_deref(), Some("with noclip, flying and the spawn menu"));
+        // A minigame's own: what it's called on the screen (K).
+        assert_eq!(GameState { used_fly: true, used_pause: true, ..default() }.helped().as_deref(), Some("with flying and the simulation paused"));
     }
 }
