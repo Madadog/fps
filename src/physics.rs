@@ -1687,7 +1687,9 @@ impl Physics {
     /// flung hard can't tunnel or fly off.
     pub fn cap_speed(&mut self, body: RigidBodyHandle, most: f32) {
         let fast = self.world.bodies.get(body).is_some_and(|b| b.linvel().length() > most);
-        if let Some(b) = self.world.bodies.get_mut(body).filter(|_| fast) {
+        if fast
+            && let Some(b) = self.world.bodies.get_mut(body)
+        {
             let v = b.linvel();
             b.set_linvel(v.clamp_length_max(most), true);
         }
@@ -4507,6 +4509,20 @@ pub(crate) mod tests {
         physics.more_panes(&[pane]);
         physics.step(DT);
         assert_ne!(shape(&physics), was, "not made again with a new pane up");
+    }
+
+    #[test]
+    fn a_body_going_too_fast_is_slowed_to_the_most_allowed_and_a_slower_one_let_be() {
+        // (What cap_speed does to the one it has to borrow, and that it leaves the other as it is.)
+        let mut physics = world(floor(6, 1.0, 0.0));
+        let (fast, slow) = (crate_at(&mut physics, Vec3::new(0.0, 5.0, 0.0), 1.0), crate_at(&mut physics, Vec3::new(3.0, 5.0, 0.0), 1.0));
+        physics.world.bodies[fast].set_linvel(Vec3::new(90.0, 120.0, 0.0), true);
+        physics.world.bodies[slow].set_linvel(Vec3::new(3.0, 4.0, 0.0), true);
+        physics.cap_speed(fast, 60.0);
+        physics.cap_speed(slow, 60.0);
+        let v = physics.world.bodies[fast].linvel();
+        assert!((v.length() - 60.0).abs() < 1e-3 && v.normalize().distance(Vec3::new(0.6, 0.8, 0.0)) < 1e-4, "{v}");
+        assert_eq!(physics.world.bodies[slow].linvel(), Vec3::new(3.0, 4.0, 0.0));
     }
 
     #[test]
