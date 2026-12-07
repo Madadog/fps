@@ -720,6 +720,17 @@ impl Match {
         self.teams[team].alive + self.teams[team].coming.len() as u32
     }
 
+    /// Whether the player's been killed since this was last asked, going
+    /// by how many times they have been in all (`deaths`). Not as the
+    /// world's just made (`fresh`): the count may still be the last
+    /// world's then (it's put back to nothing with the weapons, which may
+    /// come after), and a death there is none in this game.
+    fn died(&mut self, deaths: u32, fresh: bool) -> bool {
+        let died = !fresh && deaths > self.deaths;
+        self.deaths = deaths;
+        died
+    }
+
     /// The rules, a moment (`dt`) on, with `units` alive (the player among
     /// them, unless dead) and `fresh` more of each team just brought in;
     /// the bases at `bases`; the player having `died` just now; `lost`
@@ -1179,8 +1190,7 @@ fn run(
     }
     let bases = [BLUE, RED].map(|t| stood(&current, rules.teams[t].base));
     rules.hill.at = stood(&current, rules.hill.cell);
-    let died = combat.deaths > rules.deaths;
-    rules.deaths = combat.deaths;
+    let died = rules.died(combat.deaths, current.is_changed());
     let events = rules.referee(&units, fresh, bases, died, |p| current.lost(p, &mut world), dt);
     for event in &events {
         match *event {
@@ -1342,6 +1352,27 @@ mod tests {
         // (Lying dead already as the last of them falls: the same.)
         let mut m = game(Mode::Skirmish);
         assert_eq!(m.referee(&[red], [0, 0], BASES, false, |_| false, 0.1), vec![Event::Won(RED)]);
+    }
+
+    #[test]
+    fn a_death_in_the_last_world_doesnt_lose_a_skirmish_fought_alone_in_the_next() {
+        // Killed in one world (a skirmish lost alone, say), then a new one
+        // made: in the frame it's made the player's deaths are still the
+        // last world's, one more than this game had counted, and that was
+        // taken for a death in it. Alone against red that's the end: every
+        // such skirmish after the first one lost was lost as it began.
+        let player = Unit { who: Who::Player, team: BLUE, pos: BASES[BLUE], cell: None, species: None };
+        let red = unit(2, RED, BASES[RED]);
+        let mut m = game(Mode::Skirmish);
+        let died = m.died(1, true);
+        assert!(!died && m.referee(&[player, red], [0, 0], BASES, died, |_| false, 0.1).is_empty());
+        // (The count's put back to nothing for the new world: no death either.)
+        let died = m.died(0, false);
+        assert!(!died && m.referee(&[player, red], [0, 0], BASES, died, |_| false, 0.1).is_empty());
+        // Killed in this one: that's the end of it.
+        let died = m.died(1, false);
+        assert!(died && !m.died(1, false));
+        assert_eq!(m.referee(&[red], [0, 0], BASES, died, |_| false, 0.1), vec![Event::Won(RED)]);
     }
 
     #[test]
