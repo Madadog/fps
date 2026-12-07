@@ -1969,6 +1969,9 @@ pub(crate) fn regenerate(
     // team's base, wherever that is.)
     let home = rules.home().unwrap_or(current.start());
     player.frame = procedural::pull::Frame::upright(current.up(current.cell_eye(home)));
+    // (Whatever creature was driven went with the last world: the view's the
+    // body's own again, to be put with it.)
+    player.puppet = false;
     player.place(current.cell_eye(home), current.facing_from(home));
     tracker.cell = None;
     tracker.path.clear();
@@ -2454,8 +2457,14 @@ mod tests {
         // (One asked for any later is made there and then.)
         w.run_system(regenerate).unwrap();
         (w.resource_mut::<MazeSettings>().seed, w.resource_mut::<GameState>().regenerate) = (3, true);
+        // (Asked for while driving a creature, which goes with the old
+        // world: the view's put with the body, as at any start.)
+        let mut p = w.resource_mut::<Player>();
+        (p.puppet, p.yaw, p.pitch) = (true, p.yaw + 2.0, 0.4);
         w.run_system(regenerate).unwrap();
         assert!(w.resource::<CurrentWorld>().settings.seed == 3 && !w.resource::<GameState>().regenerate);
+        let p = w.resource::<Player>();
+        assert!(!p.puppet && p.yaw == p.heading && p.pitch == 0.0, "yaw {}, heading {}, pitch {}", p.yaw, p.heading, p.pitch);
     }
 
     #[test]

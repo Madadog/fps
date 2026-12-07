@@ -811,9 +811,12 @@ impl Player {
         self.grounded = false;
         self.ground_body = None;
         let f = self.frame.flat(facing).try_normalize().unwrap_or_else(|| self.frame.out(Vec3::NEG_Z));
-        self.yaw = yaw_in(self.frame, f);
-        self.pitch = 0.0;
-        self.heading = self.yaw;
+        self.heading = yaw_in(self.frame, f);
+        // (Driving a creature, the view's angles are the view's round that
+        // one, in its frame, and steer it: it's the body that's put here.)
+        if !self.puppet {
+            (self.yaw, self.pitch) = (self.heading, 0.0);
+        }
         self.turn = 0.0;
         self.dash = 0.0;
         self.hover = None;
@@ -3837,6 +3840,28 @@ mod tests {
             let p = w.resource::<Player>();
             assert!(p.landed == 0.0 && p.pos == at, "won {won}: landed {} at {}", p.landed, p.pos);
         }
+    }
+
+    #[test]
+    fn the_view_round_a_creature_driven_stays_as_the_body_left_behind_is_put_back() {
+        // Driving a creature (P) when the body left standing was killed, or
+        // fell out of the world: put back at the start, it took the view's
+        // angles with it, which while driving are the view's round the
+        // creature and steer it, so the view swung round to the way the
+        // start faces and level, and the creature turned with it.
+        let eye = Vec3::new(3.0, 1.7, -2.0);
+        let mut p = Player { puppet: true, yaw: 2.0, pitch: 0.4, limp: true, dead: true, vel: Vec3::X * 3.0, ..default() };
+        p.place(eye, Vec3::X);
+        assert!(p.yaw == 2.0 && p.pitch == 0.4, "the view round the creature: yaw {}, pitch {}", p.yaw, p.pitch);
+        // (The body's put there all the same, facing the way asked, on its
+        // feet and still.)
+        let east = yaw_in(p.frame, Vec3::X);
+        assert!((p.heading - east).abs() < 1e-6 && p.pos == eye - Vec3::Y * EYE && p.vel == Vec3::ZERO && !p.dead && !p.limp, "heading {}, at {}, going {}", p.heading, p.pos, p.vel);
+        // In their own body, the view's put with it: along the way asked,
+        // level.
+        let mut p = Player { yaw: 2.0, pitch: 0.4, ..default() };
+        p.place(eye, Vec3::X);
+        assert!((p.yaw - east).abs() < 1e-6 && p.pitch == 0.0 && p.heading == p.yaw, "yaw {}, pitch {}, heading {}", p.yaw, p.pitch, p.heading);
     }
 
     #[test]
