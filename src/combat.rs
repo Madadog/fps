@@ -1109,6 +1109,11 @@ fn fire(
     mut rng: Local<Option<Rng>>,
 ) {
     let dt = time.delta_secs();
+    // (How long before the end of this frame the next shot was due, if it
+    // came due in it: a shot now is that late, and the one after it is due
+    // that much sooner, or a trigger held would fire as often as the frames
+    // happen to fall and not as often as the weapon does.)
+    let late = if combat.cooldown > 0.0 { (dt - combat.cooldown).max(0.0) } else { 0.0 };
     combat.cooldown -= dt;
     combat.since_shot += dt;
     let weapon = settings.weapon;
@@ -1131,7 +1136,7 @@ fn fire(
             return;
         }
     }
-    combat.cooldown = burst.period;
+    combat.cooldown = burst.period - late;
     combat.since_shot = 0.0;
     combat.bloom = (combat.bloom + BLOOM.1).min(BLOOM.2);
     sfx.play(burst.sound);
@@ -1634,6 +1639,47 @@ mod tests {
         w.resource_mut::<Combat>().hurt(150.0);
         w.run_system_once(suffer).unwrap();
         assert!(!w.resource::<Player>().dead && w.resource::<Player>().eye().distance(start) < 0.01);
+    }
+
+    #[test]
+    fn a_trigger_held_fires_as_often_as_the_weapon_does_at_any_frame_rate() {
+        // The time to the next shot was counted whole from the frame a shot
+        // went off in, the part of that frame after it was due thrown away:
+        // each shot came a part of a frame late, so the machine gun's 12 a
+        // second were 10 at 50 frames a second, and the same at 60 or not
+        // by how 1/12 happened to round.
+        for weapon in [Weapon::Smg, Weapon::Gun, Weapon::Shotgun] {
+            for fps in [37.0, 50.0, 60.0, 100.0, 144.0, 240.0] {
+                let mut w = World::new();
+                let mut time = Time::<()>::default();
+                time.advance_by(std::time::Duration::from_secs_f32(1.0 / fps));
+                w.insert_resource(time);
+                let mut mouse = ButtonInput::<MouseButton>::default();
+                mouse.press(MouseButton::Left);
+                w.insert_resource(mouse);
+                w.insert_resource(GameState { menu_open: false, ..default() });
+                let settings = PlayerSettings { weapon, unlimited_ammo: true, reloading: false, ..default() };
+                let period = burst(weapon, &settings, 0.0).unwrap().period;
+                w.insert_resource(settings);
+                w.insert_resource(Player::default());
+                w.insert_resource(Combat { armed: true, ..default() });
+                w.insert_resource(Arsenal::default());
+                w.insert_resource(CollisionWorld::new(Vec::new(), 2.0));
+                w.insert_resource(Props::default());
+                w.insert_resource(Effects::default());
+                w.insert_resource(Sfx::default());
+                w.insert_resource(crate::ragdoll::Ragdolls::default());
+                let fire = w.register_system(fire);
+                // Held for 10 s.
+                let mut shots = 0;
+                for _ in 0..(10.0 * fps) as usize {
+                    w.run_system(fire).unwrap();
+                    shots += usize::from(w.resource::<Combat>().since_shot == 0.0);
+                }
+                let due = 10.0 / period;
+                assert!((shots as f32 - due).abs() <= 1.5, "{weapon:?} at {fps} frames a second: {shots} shots in 10 s, for {due:.1}");
+            }
+        }
     }
 
     #[test]
