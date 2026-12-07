@@ -305,10 +305,12 @@ impl Ragdolls {
     /// A blow landing on whoever's lying limp as `owner` (pushing as `push`
     /// says); or, if it killed them, on their corpse (a living ragdoll's made
     /// a corpse as soon as what it was is dead, which may be before the blow
-    /// that killed it lands).
+    /// that killed it lands). The body they lie in comes before any they
+    /// left (the player's last, lying on a while after they're back).
     pub fn shove(&mut self, owner: Owner, push: Push, physics: &mut Physics) {
-        let theirs = |c: &&Corpse| c.rising.is_none() && (c.owner == Some(owner) || (c.owner.is_none() && c.was == Some(owner)));
-        if let Some(c) = self.corpses.iter().find(theirs) {
+        let theirs = |c: &&Corpse| c.rising.is_none() && c.owner == Some(owner);
+        let left = |c: &&Corpse| c.rising.is_none() && c.owner.is_none() && c.was == Some(owner);
+        if let Some(c) = self.corpses.iter().find(theirs).or_else(|| self.corpses.iter().find(left)) {
             apply(physics, &c.bodies, &c.masses, push, None);
         }
     }
@@ -1504,6 +1506,38 @@ mod tests {
             step(&mut w, (LIFE.1 * 60.0) as usize + 60);
             assert_eq!(w.resource::<Ragdolls>().count(), 0);
         }
+    }
+
+    /// A blow on the player lying limp lands on the body they lie in, with
+    /// the one they died in a moment before still lying where they left it.
+    /// (It landed on the first of theirs come to, which is the older: the
+    /// corpse jumped, and the player lay as if nothing had hit them.)
+    #[test]
+    fn a_blow_on_the_limp_player_lands_on_the_body_they_lie_in_not_the_one_they_left_dead() {
+        let mut w = ground();
+        let set = |w: &mut World, limp: bool, dead: bool| {
+            let mut p = w.resource_mut::<Player>();
+            (p.limp, p.dead) = (limp, dead);
+        };
+        // Killed 8 m one way; back alive, and knocked down 8 m the other.
+        set(&mut w, true, true);
+        laid_at(&mut w, Vec3::new(-8.0, 0.0, 0.0), Some(Owner::Player), |_| {});
+        step(&mut w, 30);
+        set(&mut w, false, false);
+        step(&mut w, 1);
+        set(&mut w, true, false);
+        laid_at(&mut w, Vec3::new(8.0, 0.0, 0.0), Some(Owner::Player), |_| {});
+        step(&mut w, 30);
+        assert_eq!(w.resource::<Ragdolls>().count(), 2);
+        let going = |w: &World| -> Vec<Vec3> {
+            let (r, props) = (w.resource::<Ragdolls>(), w.resource::<Props>());
+            r.bodies().iter().map(|b| b.iter().map(|b| props.physics.velocity_at(*b, props.physics.pose(*b).unwrap().0)).sum()).collect()
+        };
+        let before = going(&w);
+        let push = Push::At { at: Vec3::new(8.0, 0.5, 0.0), dv: Vec3::Z * 5.0 };
+        w.resource_scope(|w, mut r: Mut<Ragdolls>| r.shove(Owner::Player, push, &mut w.resource_mut::<Props>().physics));
+        let pushed: Vec<f32> = going(&w).iter().zip(&before).map(|(now, was)| now.distance(*was)).collect();
+        assert!(pushed[0] < 0.1 && pushed[1] > 1.0, "the corpse pushed {} m/s, the body lain in {}", pushed[0], pushed[1]);
     }
 
     #[test]
