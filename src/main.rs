@@ -659,6 +659,7 @@ impl PlayerSettings {
         (self.turn_ease, self.warp_ease, self.view_sway, self.seat_pick, self.spawn_look) = (o.turn_ease, o.warp_ease, o.view_sway, o.seat_pick, o.spawn_look);
         (self.flashlight_power, self.flashlight_range, self.flashlight_beam, self.flashlight_shadows) = (o.flashlight_power, o.flashlight_range, o.flashlight_beam, o.flashlight_shadows);
         (self.gibs, self.ragdolls, self.show_hitboxes, self.show_wireframe, self.show_nav, self.interior_lights) = (o.gibs, o.ragdolls, o.show_hitboxes, o.show_wireframe, o.show_nav, o.interior_lights);
+        (self.building_detail, self.building_slack) = (o.building_detail, o.building_slack);
         (self.manual_gears, self.steer_by_camera, self.auto_indicators, self.pickups) = (o.manual_gears, o.steer_by_camera, o.auto_indicators, o.pickups);
         (self.sky, self.pitch_dark, self.fog_override, self.fog_start, self.fog_end) = (o.sky, o.pitch_dark, o.fog_override, o.fog_start, o.fog_end);
         (self.shadows, self.shadow_distance, self.shadow_cascades, self.shadow_quality, self.soft_shadows, self.lamp_shadows) = (o.shadows, o.shadow_distance, o.shadow_cascades, o.shadow_quality, o.soft_shadows, o.lamp_shadows);
@@ -2451,6 +2452,18 @@ mod tests {
         (w.resource_mut::<MazeSettings>().seed, w.resource_mut::<GameState>().regenerate) = (3, true);
         w.run_system(regenerate).unwrap();
         assert!(w.resource::<CurrentWorld>().settings.seed == 3 && !w.resource::<GameState>().regenerate);
+    }
+
+    #[test]
+    fn how_near_buildings_are_drawn_in_full_is_a_look_not_a_rule() {
+        // What the machine can draw wasn't among the looks, for these two:
+        // a minigame put them back as the game comes, moving either slider
+        // in one counted as a setting changed ("not on the leaderboard"),
+        // and what it was moved to was gone with the next world.
+        let own = PlayerSettings { building_detail: 12.0, building_slack: 3.0, ..default() };
+        let fair = own.fair();
+        assert_eq!((fair.building_detail, fair.building_slack), (12.0, 3.0));
+        assert!(own.rules() == PlayerSettings::default().rules());
     }
 
     #[test]
