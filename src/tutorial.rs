@@ -67,6 +67,9 @@ const COILED: usize = 5;
 /// they're put back (s), and how far from the player one's put (m).
 const BARE: f32 = 1.5;
 const CLEAR: f32 = 1.5;
+/// How long one of its vehicles has been wrecked, or gone, before another's
+/// parked where it was made (s).
+const WRECKED: f32 = 3.0;
 
 /// A letter's squares, for one this game's font has (others: a question
 /// mark; the marks a key's name may have that it hasn't, as the nearest it
@@ -233,6 +236,10 @@ pub struct Lessons {
     spin: f32,
     /// How long a room made with crates to stand on has had none (s).
     bare: f32,
+    /// The vehicles, in the order the rooms have them ([`Layout::rides`]):
+    /// the one from each place just now, and how long it's been wrecked or
+    /// gone (s).
+    parked: Vec<(Entity, f32)>,
     ink: Option<Handle<StandardMaterial>>,
 }
 
@@ -265,7 +272,7 @@ impl Plugin for TutorialPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Lessons>()
             .add_systems(Update, begin.run_if(resource_exists_and_changed::<CurrentWorld>).after(crate::regenerate).before(WeaponSet))
-            .add_systems(Update, (run.after(begin).after(WeaponSet).after(CreatureSet).after(PhysicsSet), write.after(begin), restock.after(begin).after(PhysicsSet)));
+            .add_systems(Update, (run.after(begin).after(WeaponSet).after(CreatureSet).after(PhysicsSet), write.after(begin), restock.after(begin).after(PhysicsSet), repark.after(begin).after(PhysicsSet)));
     }
 }
 
@@ -305,6 +312,19 @@ fn bullseye(across: f32) -> MeshBuf {
     buf
 }
 
+/// One of the tutorial's vehicles as it's made: stood at `at`, its front
+/// the way `facing`.
+fn parked(ride: Ride, at: Vec3, facing: Vec3, pull: &crate::procedural::pull::Field) -> Vehicle {
+    let kind = match ride {
+        Ride::Sedan => Kind::Sedan,
+        Ride::Jeep => Kind::Jeep,
+        Ride::Motorcycle => Kind::Motorcycle,
+        Ride::Helicopter => Kind::Helicopter,
+    };
+    let rot = Quat::from_rotation_y((-facing.x).atan2(-facing.z));
+    Vehicle::stood(kind, at + Vec3::Y * 0.03, rot, pull)
+}
+
 /// A new world: what a room had lent is put back; and if it's the
 /// tutorial, what goes in its rooms is put there.
 #[allow(clippy::too_many_arguments)]
@@ -342,17 +362,12 @@ fn begin(
         let brain = brain.with_length(COILED).with_build(cfg.stalker_plan, cfg.stalker_span).with_show(case.facing);
         enemies::spawn(&mut commands, assets, brain, &mut rng.0);
     }
-    // The vehicles.
+    // The vehicles (each kept track of, to be parked again once it's
+    // wrecked: [`repark`]).
     if let Some(assets) = &rides {
         for &(ride, at, facing) in &layout.rides {
-            let kind = match ride {
-                Ride::Sedan => Kind::Sedan,
-                Ride::Jeep => Kind::Jeep,
-                Ride::Motorcycle => Kind::Motorcycle,
-                Ride::Helicopter => Kind::Helicopter,
-            };
-            let rot = Quat::from_rotation_y((-facing.x).atan2(-facing.z));
-            vehicles::spawn(&mut commands, assets, Vehicle::stood(kind, at + Vec3::Y * 0.03, rot, &world.pull), &mut rng.0);
+            let e = vehicles::spawn(&mut commands, assets, parked(ride, at, facing, &world.pull), &mut rng.0);
+            lessons.parked.push((e, 0.0));
         }
     }
     // The target.
@@ -500,6 +515,46 @@ fn restock(
     lessons.bare = 0.0;
     for p in gone.into_iter().filter(|p| p.pos.distance(player.pos) > CLEAR) {
         crate::props::spawn_crate(&mut commands, &assets, &mut meshes, &mut props, p.pos, p.rot, CRATE);
+    }
+}
+
+/// The ways on that take a vehicle are never left without theirs: each the
+/// tutorial made that's been wrecked (blown up: a burnt wreck, or in
+/// pieces), or is gone from the world some other way (fallen out of it,
+/// taken out), is made again where it was a few seconds after, once
+/// there's room: no vehicle or wreck standing there (its own neither),
+/// and the player not in the way. One that's whole is left wherever it's
+/// been driven.
+#[allow(clippy::too_many_arguments)]
+fn repark(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    current: Option<Res<CurrentWorld>>,
+    mut lessons: ResMut<Lessons>,
+    (player, world): (Res<Player>, Res<CollisionWorld>),
+    (assets, mut rng): (Option<Res<VehicleAssets>>, ResMut<CreatureRng>),
+    rides: Query<&vehicles::Ride>,
+) {
+    let (Some(layout), Some(assets)) = (current.as_ref().and_then(|c| c.tutorial()), assets) else { return };
+    if !game.simulating() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.1);
+    for (&(ride, at, facing), (held, gone)) in layout.rides.iter().zip(&mut lessons.parked) {
+        if rides.get(*held).is_ok_and(|r| r.wrecked.is_none()) {
+            *gone = 0.0;
+            continue;
+        }
+        *gone += dt;
+        if *gone < WRECKED {
+            continue;
+        }
+        let v = parked(ride, at, facing, &world.pull);
+        if rides.iter().any(|r| vehicles::crowded(&v, &r.v, vehicles::PARK_GAP)) || v.boxes().any(|b| !player.clear_of(&b)) {
+            continue;
+        }
+        (*held, *gone) = (vehicles::spawn(&mut commands, &assets, v, &mut rng.0), 0.0);
     }
 }
 
@@ -667,6 +722,88 @@ mod tests {
         }
         w.resource_mut::<Player>().pos = own[0] + Vec3::Y * 0.5;
         assert_eq!(after(&mut w, 20).len(), 3);
+    }
+
+    #[test]
+    fn a_vehicle_of_the_tutorials_wrecked_or_gone_is_parked_again_where_it_was_made() {
+        // The gap takes a vehicle to get over and the column a helicopter
+        // to get up, and one blown up (most are in pieces at once), burnt
+        // out or taken out of the world was never made again: with the
+        // helicopter wrecked, or the other three, there was no way on.
+        let world = crate::procedural::Preset::Tutorial.generate().unwrap();
+        let mut w = World::new();
+        w.insert_resource(CurrentWorld { level: Level::Procedural(Box::new(world)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 });
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.init_resource::<Lessons>();
+        w.init_resource::<Player>();
+        w.init_resource::<PlayerSettings>();
+        w.init_resource::<EnemySettings>();
+        w.init_resource::<CollisionWorld>();
+        w.insert_resource(CreatureRng(crate::maze::Rng::new(1)));
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Assets::<StandardMaterial>::default());
+        w.insert_resource(VehicleAssets::blank());
+        // (Made as the game makes them.)
+        w.run_system_once(begin).unwrap();
+        let repark = w.register_system(repark);
+        // (Every vehicle there is after so many frames of a tenth of a
+        // second, wrecks and all: which, what kind, where, and whether
+        // it's whole.)
+        let after = |w: &mut World, frames: usize| {
+            for _ in 0..frames {
+                w.run_system(repark).unwrap();
+            }
+            let mut rides = w.query::<(Entity, &vehicles::Ride)>();
+            rides.iter(w).map(|(e, r)| (e, r.v.kind, r.v.pos, r.wrecked.is_none())).collect::<Vec<_>>()
+        };
+        let made = after(&mut w, 50);
+        assert_eq!(made.iter().map(|m| m.1).collect::<Vec<_>>(), [Kind::Sedan, Kind::Motorcycle, Kind::Jeep, Kind::Helicopter]);
+        let [sedan, motorcycle, jeep, helicopter] = made[..] else { unreachable!() };
+        let of = |all: &[(Entity, Kind, Vec3, bool)], kind: Kind| all.iter().filter(|m| m.1 == kind && m.3).map(|m| (m.0, m.2)).collect::<Vec<_>>();
+        let put = |w: &mut World, e: Entity, at: Vec3| w.get_mut::<vehicles::Ride>(e).unwrap().v.pos = at;
+        // Driven off, whole: left where it is, and none made in its place.
+        let off = sedan.2 + Vec3::new(0.0, 0.0, -30.0);
+        put(&mut w, sedan.0, off);
+        assert_eq!(after(&mut w, 50), [(sedan.0, Kind::Sedan, off, true), motorcycle, jeep, helicopter]);
+        // Burnt out where it stood: none on top of its wreck, however long
+        // that's there; another once it's out of the way (thrown, or fallen
+        // apart), where the first was made.
+        w.get_mut::<vehicles::Ride>(jeep.0).unwrap().wrecked = Some(1.0);
+        assert_eq!(of(&after(&mut w, 50), Kind::Jeep), []);
+        put(&mut w, jeep.0, jeep.2 + Vec3::new(0.0, 0.0, -30.0));
+        let all = after(&mut w, 1);
+        assert!(all.len() == 5 && matches!(of(&all, Kind::Jeep)[..], [(e, at)] if e != jeep.0 && at == jeep.2), "{all:?}");
+        // In pieces (gone from the world): not at once, then one, once.
+        // Nor on top of another vehicle that's stood there since.
+        w.despawn(motorcycle.0);
+        put(&mut w, sedan.0, motorcycle.2);
+        assert_eq!(of(&after(&mut w, 20), Kind::Motorcycle), []);
+        assert_eq!(of(&after(&mut w, 30), Kind::Motorcycle), []);
+        put(&mut w, sedan.0, off);
+        let all = after(&mut w, 1);
+        let [(again, at)] = of(&all, Kind::Motorcycle)[..] else { panic!("{all:?}") };
+        assert!(all.len() == 5 && at == motorcycle.2);
+        // That one driven off in its turn is as the first was: left. Wrecked
+        // in its turn, it's the one seen to.
+        put(&mut w, again, off + Vec3::X * 6.0);
+        assert_eq!(of(&after(&mut w, 50), Kind::Motorcycle), [(again, off + Vec3::X * 6.0)]);
+        w.despawn(again);
+        assert_eq!(of(&after(&mut w, 20), Kind::Motorcycle), []);
+        assert!(matches!(of(&after(&mut w, 15), Kind::Motorcycle)[..], [(_, at)] if at == motorcycle.2));
+        // Never on top of the player; and nothing's made while the
+        // simulation's paused.
+        w.despawn(helicopter.0);
+        w.resource_mut::<Player>().pos = helicopter.2 + Vec3::Y * 1.0;
+        assert_eq!(of(&after(&mut w, 50), Kind::Helicopter), []);
+        w.resource_mut::<Player>().pos = Vec3::ZERO;
+        w.resource_mut::<GameState>().frozen = true;
+        assert_eq!(of(&after(&mut w, 50), Kind::Helicopter), []);
+        w.resource_mut::<GameState>().frozen = false;
+        assert!(matches!(of(&after(&mut w, 1), Kind::Helicopter)[..], [(_, at)] if at == helicopter.2));
+        assert_eq!(of(&after(&mut w, 50), Kind::Sedan), [(sedan.0, off)]);
     }
 
     #[test]

@@ -3427,13 +3427,13 @@ impl Vehicle {
 /// there, facing as the start's frame carried there has `facing`.
 /// How far apart vehicles are parked, at the least, as seen from above
 /// (m).
-const PARK_GAP: f32 = 0.3;
+pub(crate) const PARK_GAP: f32 = 0.3;
 
 /// Whether `a` and `b` come within `gap` of each other as seen from above
 /// (along the way up between them): their boxes' footprints, however high
 /// each is. (Not if they're further apart than they reach: one round the
 /// far side of a ball from the other.)
-fn crowded(a: &Vehicle, b: &Vehicle, gap: f32) -> bool {
+pub(crate) fn crowded(a: &Vehicle, b: &Vehicle, gap: f32) -> bool {
     let reach = |v: &Vehicle| v.boxes().map(|o| o.pos.distance(v.pos) + o.half.length()).fold(0.0, f32::max);
     if a.pos.distance(b.pos) > reach(a) + reach(b) + gap {
         return false;
@@ -5011,6 +5011,13 @@ pub struct VehicleAssets {
 }
 
 impl VehicleAssets {
+    /// The models with none of them made into meshes, for tests that make
+    /// vehicles.
+    #[cfg(test)]
+    pub(crate) fn blank() -> VehicleAssets {
+        assets(&mut |_| Handle::default(), &mut |_| Handle::default())
+    }
+
     /// Each kind's doors (in [`Kind::ALL`]'s order) on their way open, as
     /// wide as getting in by them opens them: a third, two thirds and all
     /// the way. Boxes in its frame, each round a door as it is shut, turned
