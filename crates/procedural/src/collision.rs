@@ -373,18 +373,55 @@ pub fn unsolid<'a>(meshes: impl IntoIterator<Item = &'a crate::build::MeshBuf>, 
         k.sort_unstable();
         k
     };
-    let known: bevy_platform::collections::HashSet<[[u32; 3]; 3]> = solid.iter().map(key).collect();
-    let mut left = Vec::new();
-    for buf in meshes {
-        let corner = |i: u32| buf.positions.get(i as usize).copied().map(Vec3::from_array);
-        for t in buf.indices.as_chunks::<3>().0 {
-            let [Some(a), Some(b), Some(c)] = t.map(corner) else { continue };
-            if (b - a).cross(c - a).length_squared() > 1e-10 && !known.contains(&key(&[a, b, c])) {
-                left.push([a, b, c]);
+    // (A number for a triangle, the same for the same corners in any order.)
+    let print = |t: &[Vec3; 3]| {
+        let corner = |p: Vec3| {
+            let [x, y, z] = (p + Vec3::ZERO).to_array().map(|v| v.to_bits() as u64);
+            (x << 32 | y).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ z.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        };
+        corner(t[0]).wrapping_add(corner(t[1])).wrapping_add(corner(t[2]))
+    };
+    let meshes: Vec<&crate::build::MeshBuf> = meshes.into_iter().filter(|buf| buf.indices.len() >= 3).collect();
+    let drawn = |m: usize, k: usize| {
+        let corner = |i: u32| meshes[m].positions.get(i as usize).copied().map(Vec3::from_array);
+        match meshes[m].indices.as_chunks::<3>().0.get(k)?.map(corner) {
+            [Some(a), Some(b), Some(c)] => Some([a, b, c]),
+            _ => None,
+        }
+    };
+    // Most of what's drawn is solid, and put in both in the same order,
+    // mesh by mesh: going through the solid ones once, each is looked for
+    // where the meshes have got to (in the one the last was found in, a
+    // few on as well, past what isn't solid). Those found so are solid
+    // without a table of all the solid ones, which was most of the time
+    // this took.
+    const AHEAD: usize = 8;
+    let mut found: Vec<Vec<bool>> = meshes.iter().map(|buf| vec![false; buf.indices.len() / 3]).collect();
+    let mut next = vec![0; meshes.len()];
+    let mut last = 0;
+    for s in solid {
+        for turn in 0..meshes.len() {
+            let m = (last + turn) % meshes.len();
+            let ahead = if turn == 0 { AHEAD } else { 1 };
+            if let Some(k) = (next[m]..next[m] + ahead).find(|&k| drawn(m, k) == Some(*s)) {
+                found[m][k] = true;
+                (next[m], last) = (k + 1, m);
+                break;
             }
         }
     }
-    left
+    // The rest are looked for among all the solid ones, in whatever order
+    // their corners and they are: by their numbers first, which few if any
+    // of the solid ones have.
+    let found = &found;
+    let all = (0..meshes.len()).flat_map(|m| (0..found[m].len()).filter(move |&k| !found[m][k]).map(move |k| (m, k)));
+    let rest: Vec<[Vec3; 3]> = all.filter_map(|(m, k)| drawn(m, k)).filter(|[a, b, c]| (*b - *a).cross(*c - *a).length_squared() > 1e-10).collect();
+    let prints: bevy_platform::collections::HashSet<u64> = rest.iter().map(print).collect();
+    let known: bevy_platform::collections::HashSet<[[u32; 3]; 3]> = solid.iter().filter(|s| prints.contains(&print(s))).map(key).collect();
+    if known.is_empty() {
+        return rest;
+    }
+    rest.into_iter().filter(|t| !known.contains(&key(t))).collect()
 }
 
 impl CollisionWorld {
@@ -1970,6 +2007,79 @@ pub fn depenetrate_cylinder_along(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What's drawn and not solid, found the plain way: every solid
+    /// triangle in a table, every one drawn looked up in it.
+    fn unsolid_by_table(meshes: &[crate::build::MeshBuf], solid: &[[Vec3; 3]]) -> Vec<[Vec3; 3]> {
+        let key = |t: &[Vec3; 3]| {
+            let mut k = t.map(|p| (p + Vec3::ZERO).to_array().map(f32::to_bits));
+            k.sort_unstable();
+            k
+        };
+        let known: std::collections::HashSet<[[u32; 3]; 3]> = solid.iter().map(key).collect();
+        let mut left = Vec::new();
+        for buf in meshes {
+            let corner = |i: u32| buf.positions.get(i as usize).copied().map(Vec3::from_array);
+            for t in buf.indices.as_chunks::<3>().0 {
+                let [Some(a), Some(b), Some(c)] = t.map(corner) else { continue };
+                if (b - a).cross(c - a).length_squared() > 1e-10 && !known.contains(&key(&[a, b, c])) {
+                    left.push([a, b, c]);
+                }
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn what_is_drawn_and_not_solid_is_found_the_same_in_step_as_by_a_table() {
+        let bits = |tris: Vec<[Vec3; 3]>| tris.into_iter().map(|t| t.map(|p| p.to_array().map(f32::to_bits))).collect::<Vec<_>>();
+        // Made-up meshes, their corners on a coarse lattice (so some
+        // triangles come twice, and some have no area): of each one's
+        // triangles some solid and in the mesh's order, some solid with
+        // their corners in another order, some solid but put in late, some
+        // not solid, some solid and not drawn; a 0 here and there -0 in
+        // one and not the other, and a corner now and then that isn't there.
+        let mut seed = 12345u64;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32 % n
+        };
+        let (mut drawn, mut left) = (0, 0);
+        for round in 0..60 {
+            let mut meshes = vec![crate::build::MeshBuf::default(); 1 + round % 4];
+            let (mut solid, mut late) = (Vec::new(), Vec::new());
+            for _ in 0..300 {
+                let m = random(meshes.len() as u32) as usize;
+                let t = [(); 3].map(|_| Vec3::new(random(7) as f32 - 3.0, random(4) as f32 * 0.5, random(7) as f32 - 3.0));
+                let other = t.map(|p| if random(6) == 0 { Vec3::from_array(p.to_array().map(|v| if v == 0.0 { -v } else { v })) } else { p });
+                let kind = random(10);
+                if kind != 9 {
+                    let from = meshes[m].positions.len() as u32;
+                    meshes[m].positions.extend(t.map(|p| p.to_array()));
+                    meshes[m].indices.extend([from, from + 1, if random(40) == 0 { 9999 } else { from + 2 }]);
+                    drawn += 1;
+                }
+                match kind {
+                    0..=4 => solid.push(other),
+                    5 => solid.push([other[1], other[2], other[0]]),
+                    6 => solid.push([other[0], other[2], other[1]]),
+                    7 => late.push(other),
+                    9 => solid.push(t),
+                    _ => {}
+                }
+            }
+            solid.extend(late);
+            let found = unsolid(&meshes, &solid);
+            left += found.len();
+            assert_eq!(bits(found), bits(unsolid_by_table(&meshes, &solid)), "round {round}");
+        }
+        assert!(left > 300 && left < drawn / 2, "{left} of {drawn}");
+        // And worlds as they're made.
+        for kind in [crate::Kind::Terrain, crate::Kind::Flat, crate::Kind::Castle, crate::Kind::Skate, crate::Kind::Towers, crate::Kind::Planetoids] {
+            let w = crate::generate(&crate::ProcSettings { kind, ..Default::default() }, 3).expect("made");
+            assert_eq!(bits(unsolid(&w.meshes, &w.collision)), bits(unsolid_by_table(&w.meshes, &w.collision)), "{kind:?}");
+        }
+    }
 
     #[test]
     fn sphere_rests_on_floor() {
