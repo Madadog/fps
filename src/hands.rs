@@ -207,7 +207,9 @@ fn grab(
         }
         return;
     }
-    if player.seat.is_some() || player.mode == MoveMode::Noclip || player.free.is_some() || down {
+    // (Nor driving a creature: the crosshair's line is the view's over that
+    // one's head then, however far off the hands are.)
+    if player.seat.is_some() || player.mode == MoveMode::Noclip || player.free.is_some() || player.puppet || down {
         return;
     }
     let Some((lifted, body, mass)) = within_reach(&mut world, &player, &props, &bodies, &creatures) else { return };
@@ -398,6 +400,45 @@ mod tests {
         w.resource_mut::<Hands>().held = Some(Lifted::Prop(thing));
         w.run_system_once(grab).unwrap();
         assert!(w.resource::<Hands>().held.is_none());
+    }
+
+    #[test]
+    fn driving_a_creature_the_hands_take_nothing_up() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Driving a creature (P), the crosshair's line is the view's over
+        // that one's head: E took up whatever was within arm's length of it
+        // there, a crate, a turtle, however far off the body left behind
+        // stood; held out on that line, it came to the body the moment the
+        // creature was let go of.
+        for driving in [false, true] {
+            let mut w = World::new();
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::KeyE);
+            w.insert_resource(keys);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+            let mut player = Player::default();
+            (player.pos, player.mode) = (Vec3::new(0.0, 0.85, 3.0), MoveMode::Walk);
+            // (The view over the head of what's driven, 30 m from the body,
+            // a turtle in front of it; not driving, in front of the eye.)
+            let from = if driving { Vec3::new(30.0, 2.0, 3.0) } else { player.eye() };
+            (player.puppet, player.pivot) = (driving, from);
+            let ahead = player.sight().1;
+            w.insert_resource(player);
+            let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+            w.insert_resource(CollisionWorld::new(vec![[at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)]], 2.0));
+            w.insert_resource(Props::default());
+            w.insert_resource(Sfx::default());
+            w.init_resource::<Hands>();
+            // (Its shell is 0.6 m under where its body's reckoned from.)
+            let turtle = w.spawn(Creature::bare(crate::enemies::Brain::new(Species::Turtle, from + ahead * 1.2 + Vec3::Y * 0.6, 1.0, &mut crate::maze::Rng::new(1)))).id();
+            w.run_system_once(grab).unwrap();
+            let hands = w.resource::<Hands>();
+            match driving {
+                false => assert!(hands.held == Some(Lifted::Creature(turtle)) && hands.took_e, "in their own body: {:?}, {:?}", hands.held, hands.offer),
+                true => assert!(hands.held.is_none() && hands.offer.is_none() && !hands.took_e, "driving: {:?}, {:?}", hands.held, hands.offer),
+            }
+        }
     }
 
     #[test]
