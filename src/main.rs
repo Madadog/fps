@@ -1757,8 +1757,13 @@ pub(crate) fn regenerate(
     mut lamp: Query<&mut PointLight, With<PlayerLight>>,
     (sky, mode, mut rules): (Res<sky::Sky>, Res<modes::ModeSettings>, ResMut<modes::Match>),
     (mut images, mut edged_looks): (ResMut<Assets<Image>>, ResMut<Assets<edged::EdgedLook>>),
+    last: Option<Res<CurrentWorld>>,
 ) {
-    if !game.regenerate {
+    // (Not in the frame after one's made, asked for while that took its
+    // time: what's put in a new world the frame after it's made, its props
+    // and what's parked in it, would be this one's, come too late to go
+    // with the last. A frame on.)
+    if !game.regenerate || last.is_some_and(|c| c.is_changed()) {
         return;
     }
     game.regenerate = false;
@@ -2385,6 +2390,60 @@ mod tests {
         // Unticked again, the map's again.
         w.resource_mut::<PlayerSettings>().fog_override = false;
         assert_eq!(fog(&mut w), (10.0, 60.0));
+    }
+
+    #[test]
+    fn a_world_asked_for_the_frame_after_one_is_made_waits_for_what_that_one_is_given() {
+        // F5 again while a world was being made (a big one takes a second)
+        // made another the very next frame; what's put in a world the
+        // frame after it's made (its props, what's parked in it) was then
+        // put in as the old world's things were looked up to go, too late
+        // to be among them, and stood in the new world: its props twice
+        // over, two vehicles in each place.
+        let mut w = World::new();
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.insert_resource(MazeSettings { size_2d: [3, 3], seed: 1, ..default() });
+        w.insert_resource(MazeAssets {
+            surfaces: default(),
+            procedural: std::array::from_fn(|_| default()),
+            goal_mesh: default(),
+            goal_material: default(),
+            beacon_mesh: default(),
+            beacon_material: default(),
+        });
+        w.init_resource::<Assets<Mesh>>();
+        w.init_resource::<Assets<Image>>();
+        w.init_resource::<Assets<edged::EdgedLook>>();
+        w.init_resource::<Player>();
+        w.init_resource::<CellTracker>();
+        w.init_resource::<ClearColor>();
+        w.init_resource::<sky::Sky>();
+        w.init_resource::<modes::ModeSettings>();
+        w.init_resource::<modes::Match>();
+        // (One system run again and again, as in the game: it knows what's
+        // changed since it last ran.)
+        let regenerate = w.register_system(regenerate);
+        w.run_system(regenerate).unwrap();
+        assert!(w.resource::<CurrentWorld>().settings.seed == 1 && !w.resource::<GameState>().regenerate);
+        // Asked for again at once. The frame after the first was made, what
+        // goes in it is put there (after this frame's look at what's to go).
+        (w.resource_mut::<MazeSettings>().seed, w.resource_mut::<GameState>().regenerate) = (2, true);
+        w.run_system(regenerate).unwrap();
+        let late = w.spawn(MazeEntity).id();
+        let mut frames = 0;
+        while w.resource::<GameState>().regenerate {
+            w.run_system(regenerate).unwrap();
+            frames += 1;
+            assert!(frames < 5, "never made");
+        }
+        // The world asked for is made, and the first one's things went with it.
+        assert_eq!(w.resource::<CurrentWorld>().settings.seed, 2);
+        assert!(w.get_entity(late).is_err(), "the last world's things are in this one");
+        // (One asked for any later is made there and then.)
+        w.run_system(regenerate).unwrap();
+        (w.resource_mut::<MazeSettings>().seed, w.resource_mut::<GameState>().regenerate) = (3, true);
+        w.run_system(regenerate).unwrap();
+        assert!(w.resource::<CurrentWorld>().settings.seed == 3 && !w.resource::<GameState>().regenerate);
     }
 
     #[test]
