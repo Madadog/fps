@@ -123,7 +123,9 @@ fn take(
                     c.brain.hitboxes(Who::Creature(e), &mut boxes);
                 }
             }
-            let wall = world.ray(eye, eye + dir * REACH).map_or(REACH, |h| h.t * REACH);
+            // (Short of a warp's end, too: what's straight on behind one
+            // isn't what's seen there.)
+            let wall = world.ray(eye, eye + dir * REACH).map(|h| h.t).or_else(|| world.warps.stop(eye, eye + dir * REACH)).map_or(REACH, |t| t * REACH);
             match first_hit(&boxes, (Side::None, Who::Player), eye, dir, wall) {
                 Some((Hitbox { who: Who::Creature(e), .. }, _)) => {
                     p.creature = Some(e);
@@ -283,5 +285,50 @@ mod tests {
         step(&mut w, tipped, false);
         let p = w.resource::<Player>();
         assert!(p.driven == tipped && (p.yaw, p.pitch) == (yaw, pitch), "{} {}", p.yaw, p.pitch);
+    }
+
+    #[test]
+    fn a_creature_straight_on_behind_a_warps_end_is_not_taken_over_through_it() {
+        // The one taken over is the first on the plain line from the eye,
+        // as far as the first wall, and a plain line says nothing's there
+        // at a warp's open end: with an end stood in the open before the
+        // player and a creature behind it, P took that one over, unseen
+        // (what's seen there is what's beyond the other end).
+        for warp in [false, true] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::KeyP);
+            w.insert_resource(keys);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+            w.init_resource::<SpawnSettings>();
+            w.init_resource::<Hands>();
+            w.init_resource::<Possession>();
+            w.insert_resource(Sfx::default());
+            let mut player = Player::default();
+            (player.pos, player.mode) = (Vec3::new(0.0, 0.85, 3.0), player::MoveMode::Walk);
+            let (eye, ahead) = player.sight();
+            w.insert_resource(player);
+            let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+            let mut world = CollisionWorld::new(vec![[at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)], [at(-50.0, -50.0), at(-50.0, 50.0), at(50.0, 50.0)]], 2.0);
+            if warp {
+                // (An end 2 m before the eye, facing it; the other 20 m
+                // east.)
+                let half = Vec2::new(0.7, 1.1);
+                let (door, out) = (Gate::new(eye + ahead * 2.0, facing(-ahead, Vec3::Y, Vec3::NEG_Z), half), Gate::new(Vec3::new(20.0, 1.2, 0.0), facing(Vec3::X, Vec3::Y, Vec3::NEG_Z), half));
+                world.warps = Warps::with_pairs(&[(door, out)]);
+            }
+            w.insert_resource(world);
+            let walker = w.spawn(Creature::bare(crate::enemies::Brain::new(Species::Walker, Vec3::new(0.0, 0.85, 3.0) + ahead * 5.0, 1.0, &mut crate::maze::Rng::new(1)))).id();
+            w.run_system_once(take).unwrap();
+            let (p, player) = (w.resource::<Possession>(), w.resource::<Player>());
+            match warp {
+                false => assert!(p.creature == Some(walker) && player.puppet, "nothing between: {:?}", p.creature),
+                true => assert!(p.creature.is_none() && !player.puppet && p.note.is_some(), "behind a warp's end: {:?}", p.creature),
+            }
+        }
     }
 }
