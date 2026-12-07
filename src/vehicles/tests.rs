@@ -5149,6 +5149,40 @@ fn parked_and_at_rest_they_sleep_until_theres_something_doing() {
 }
 
 #[test]
+fn asleep_again_somewhere_else_it_isnt_woken_by_how_the_ground_lay_where_it_slept_before() {
+    // Asleep it looks under its wheels now and then, for whether what's there is as it was at the last look.
+    // The last look was kept through being awake: one that had slept on the level and came to rest again
+    // across a slope, its wheels sunk otherwise there, took the slope at its first look for the level having
+    // moved, and woke for it.
+    for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Skateboard] {
+        // Level ground north of z = 0, and south of it ground rising 0.14 to the east.
+        let level = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        let tilted = |x: f32, z: f32| Vec3::new(x, x * 0.14, z);
+        let (a, b, c, d) = (level(-500.0, -1000.0), level(500.0, -1000.0), level(500.0, 0.0), level(-500.0, 0.0));
+        let (e, f, g, h) = (tilted(-500.0, 0.0), tilted(500.0, 0.0), tilted(500.0, 1000.0), tilted(-500.0, 1000.0));
+        let mut world = Rig::new(vec![[a, c, b], [a, d, c], [e, g, f], [e, h, g]]);
+        let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.3, -50.0), Quat::IDENTITY);
+        for _ in 0..240 {
+            world.frame(&mut v, NOTHING, false);
+        }
+        assert!(asleep(&v, &world), "{kind:?} on the level at {} going {}", v.pos, v.vel);
+        // Put across the slope: at rest again there, asleep again, and once it is, for good.
+        v.pos = Vec3::new(0.0, 0.3, 50.0);
+        world.put(&mut v);
+        let mut slept = 0;
+        for k in 0..2400 {
+            world.frame(&mut v, NOTHING, false);
+            assert!(slept == 0 || asleep(&v, &world), "{kind:?} woke again at frame {k}, asleep for {slept}");
+            slept += asleep(&v, &world) as usize;
+            if slept > 300 {
+                break;
+            }
+        }
+        assert!(slept > 300 && v.pos.z > 40.0, "{kind:?} at {} going {}", v.pos, v.vel);
+    }
+}
+
+#[test]
 fn asleep_on_its_wheels_it_wakes_when_whats_under_them_is_gone() {
     // (Its wheels aren't the simulation's to know of: what they stand on
     // going wakes what lies on it, not what stands over it on its springs.)

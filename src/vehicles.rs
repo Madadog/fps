@@ -1990,6 +1990,8 @@ impl Vehicle {
             }
             return;
         }
+        // (Awake, what was under its wheels as it last slept is nothing to go by.)
+        self.rested = None;
         let s = self.spec();
         let mut f = Motion {
             pos: b.translation(),
