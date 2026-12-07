@@ -481,3 +481,85 @@ fn keys_typed_into_a_box_are_not_the_games_but_escape() {
     w.resource_mut::<Devices>().typing = true;
     assert_eq!(heard(&mut w), (false, false, true, true));
 }
+
+#[test]
+fn a_button_held_as_the_controllers_pointer_comes_isnt_its_click_or_back_until_let_go() {
+    // A (or B) put on an action with the controller: the Controls page took
+    // the press as its answer and, the page no longer waiting by the time
+    // the pointer looked at the controller in that same frame, the pointer
+    // took it too: a click at the middle of the screen with A, the menu shut
+    // with B. Likewise A held (a jump) as the menu or the news of a win came
+    // up was a click in the middle of that.
+    use bevy_egui::input::EguiInputEvent;
+    use bevy_egui::{EguiContext, EguiUserTextures, PrimaryEguiContext, egui};
+    let mut w = World::new();
+    w.init_resource::<Controls>();
+    w.init_resource::<Devices>();
+    w.init_resource::<ButtonInput<KeyCode>>();
+    w.init_resource::<ButtonInput<MouseButton>>();
+    w.init_resource::<AccumulatedMouseScroll>();
+    w.init_resource::<Time<Real>>();
+    w.init_resource::<EguiUserTextures>();
+    w.init_resource::<Messages<EguiInputEvent>>();
+    w.init_resource::<Messages<CursorMoved>>();
+    w.insert_resource(GameState { menu_open: true, ..default() });
+    w.spawn((EguiContext::default(), PrimaryEguiContext));
+    let point = w.register_system(touch::point);
+    // What the pointer did in a frame: (clicked down, let up), and whether it
+    // said back.
+    let frame = |w: &mut World| {
+        w.run_system(point).unwrap();
+        let events: Vec<_> = w.resource_mut::<Messages<EguiInputEvent>>().drain().collect();
+        let count = |down: bool| events.iter().filter(|e| matches!(e.event, egui::Event::PointerButton { pressed, .. } if pressed == down)).count();
+        ((count(true), count(false)), w.resource::<Devices>().back)
+    };
+    let hold = |w: &mut World, button: GamepadButton| pad(w, |p| p.digital_mut().press(button));
+    let keep = |w: &mut World| pad(w, |_| {});
+    let let_go = |w: &mut World, button: GamepadButton| pad(w, |p| p.digital_mut().release(button));
+    let wait_for = |w: &mut World, action: Action| w.resource_mut::<Controls>().listening = Some(Listening { action: Some(action), slot: Some(0), waited: 3, over: false });
+    // The page waits (no pointer meanwhile); A is its answer, and no click,
+    // that frame or while it's held; let go and pressed again, it clicks.
+    keep(&mut w);
+    wait_for(&mut w, Action::Jump);
+    assert_eq!(frame(&mut w), ((0, 0), false));
+    hold(&mut w, GamepadButton::South);
+    w.run_system_once(listen).unwrap();
+    let c = w.resource::<Controls>();
+    assert!(c.listening.is_none() && c.binds.of(Action::Jump)[0] == Bind::Pad(GamepadButton::South));
+    assert_eq!(frame(&mut w), ((0, 0), false), "A, the page's answer");
+    assert!(w.resource::<Devices>().cursor.is_none());
+    keep(&mut w);
+    assert_eq!(frame(&mut w), ((0, 0), false), "A, still held");
+    let_go(&mut w, GamepadButton::South);
+    assert_eq!(frame(&mut w), ((0, 0), false), "A, let go");
+    hold(&mut w, GamepadButton::South);
+    assert_eq!(frame(&mut w), ((1, 0), false), "A, pressed again");
+    assert!(w.resource::<Devices>().cursor.is_some());
+    let_go(&mut w, GamepadButton::South);
+    assert_eq!(frame(&mut w), ((0, 1), false));
+    // B as its answer isn't back as well; pressed again, it is.
+    wait_for(&mut w, Action::Crouch);
+    assert_eq!(frame(&mut w), ((0, 0), false));
+    hold(&mut w, GamepadButton::East);
+    w.run_system_once(listen).unwrap();
+    assert!(w.resource::<Controls>().listening.is_none());
+    assert_eq!(frame(&mut w), ((0, 0), false), "B, the page's answer");
+    let_go(&mut w, GamepadButton::East);
+    assert_eq!(frame(&mut w), ((0, 0), false));
+    hold(&mut w, GamepadButton::East);
+    assert_eq!(frame(&mut w), ((0, 0), true), "B, pressed again");
+    let_go(&mut w, GamepadButton::East);
+    assert_eq!(frame(&mut w), ((0, 0), false));
+    // Played with A held (no pointer); the menu comes up: no click until
+    // it's let go and pressed again.
+    w.resource_mut::<GameState>().menu_open = false;
+    hold(&mut w, GamepadButton::South);
+    assert_eq!(frame(&mut w), ((0, 0), false));
+    w.resource_mut::<GameState>().menu_open = true;
+    keep(&mut w);
+    assert_eq!(frame(&mut w), ((0, 0), false), "A, held as the menu came up");
+    let_go(&mut w, GamepadButton::South);
+    assert_eq!(frame(&mut w), ((0, 0), false));
+    hold(&mut w, GamepadButton::South);
+    assert_eq!(frame(&mut w), ((1, 0), false));
+}

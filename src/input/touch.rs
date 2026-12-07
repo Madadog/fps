@@ -358,7 +358,8 @@ const SCROLL: f32 = 1100.0;
 /// A controller in a menu (the view isn't the player's to turn): its left
 /// stick or D-pad moves a pointer over egui's windows, A is its click, the
 /// right stick scrolls and B is back (as Escape is). The mouse moved takes
-/// the pointer back.
+/// the pointer back. (A and B as pressed while there's a pointer: one held
+/// from before isn't either.)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn point(
     time: Res<Time<Real>>,
@@ -368,7 +369,7 @@ pub(crate) fn point(
     mut events: MessageWriter<EguiInputEvent>,
     mut contexts: EguiContexts,
     (controls, mut devices, mut game): (Res<Controls>, ResMut<Devices>, ResMut<GameState>),
-    mut held: Local<bool>,
+    (mut held, mut spent): (Local<bool>, Local<bool>),
 ) {
     devices.back = false;
     // (Typing into a box of egui's: the keys are the box's.)
@@ -392,6 +393,11 @@ pub(crate) fn point(
             }
         }
         *held = false;
+        // (A or B down as the pointer comes back was pressed for something
+        // else, a jump, or the Controls page's answer, which is taken
+        // earlier in this very frame: it's no click or back of the
+        // pointer's until it's been let go.)
+        *spent = true;
         return;
     }
     let dead = controls.options.deadzone;
@@ -412,6 +418,10 @@ pub(crate) fn point(
         if by.abs() > scroll.abs() {
             scroll = by;
         }
+    }
+    if *spent {
+        *spent = click;
+        (click, back) = (false, false);
     }
     devices.back = back;
     let size = Vec2::new(size.x, size.y);
