@@ -222,8 +222,10 @@ pub struct Lessons {
     /// a room has them switched on.
     surfboard: Option<bool>,
     glider: Option<bool>,
-    /// The player was dead, last frame.
+    /// The player was dead, last frame; and how many times they'd been
+    /// killed, by then.
     dead: bool,
+    deaths: u32,
     /// The target: how long it's been going (s), how many shots have hit
     /// it, and how long it's still to spin for the last (s).
     going: f32,
@@ -399,8 +401,11 @@ fn run(
 ) {
     let Some(layout) = current.as_ref().and_then(|c| c.tutorial()) else { return };
     // Which room they're in; and back from the dead, to the way into the
-    // one they'd got to.
-    let risen = std::mem::replace(&mut lessons.dead, player.dead) && !player.dead;
+    // one they'd got to: having lain there a while, or at once (killed in
+    // a seat, or with no body to lie there: the game's put them back at
+    // the start, just now).
+    let killed = combat.deaths > std::mem::replace(&mut lessons.deaths, combat.deaths);
+    let risen = (std::mem::replace(&mut lessons.dead, player.dead) || killed) && !player.dead;
     if let (true, Some(room)) = (risen, lessons.room) {
         player.place(layout.areas[room].entry + Vec3::Y * (HALF + RADIUS + EYE + 0.02), Vec3::NEG_Z);
     }
@@ -555,6 +560,54 @@ mod tests {
         assert!((b - a).cross(c - a).dot(sign.normal()) > 0.0);
         // A mark the font hasn't is a question mark.
         assert_eq!(glyph('é'), glyph('?'));
+    }
+
+    #[test]
+    fn whoever_is_killed_comes_back_at_the_way_into_their_room_lain_dead_or_not() {
+        // Killed in a seat, or with the models off (M), nobody lies dead:
+        // the game puts the player back at the world's start at once, and
+        // the tutorial, which went by the body getting up, left them there,
+        // six rooms and 250 m back from the hang glider's drop.
+        let world = crate::procedural::Preset::Tutorial.generate().unwrap();
+        let (start, layout) = (world.nav.nodes[world.start as usize], world.tutorial.clone().unwrap());
+        let room = layout.areas.iter().position(|a| a.lesson == Lesson::Glider).unwrap();
+        let stood = |at: Vec3| at + Vec3::Y * (HALF + RADIUS + 0.02);
+        let entry = stood(layout.areas[room].entry);
+        let mut w = World::new();
+        w.insert_resource(CurrentWorld { level: Level::Procedural(Box::new(world)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 });
+        w.insert_resource(Time::<()>::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.init_resource::<Lessons>();
+        w.init_resource::<PlayerSettings>();
+        w.init_resource::<Player>();
+        w.init_resource::<Combat>();
+        w.init_resource::<CollisionWorld>();
+        w.init_resource::<Sfx>();
+        let run = w.register_system(run);
+        let frame = |w: &mut World, at: Option<Vec3>, dead: bool, deaths: u32| {
+            let mut p = w.resource_mut::<Player>();
+            (p.pos, p.dead) = (at.unwrap_or(p.pos), dead);
+            w.resource_mut::<Combat>().deaths = deaths;
+            w.run_system(run).unwrap();
+            w.resource::<Player>().pos
+        };
+        // (A world just made, the last one's deaths not yet forgotten, nor
+        // once they are: no one's sent anywhere.)
+        let on = stood(start) - Vec3::Z * 5.0;
+        assert!(frame(&mut w, Some(on), false, 3).distance(on) < 1e-3);
+        assert_eq!(w.resource::<Lessons>().room, Some(0));
+        assert!(frame(&mut w, None, false, 0).distance(on) < 1e-3);
+        // In the glider's room, killed and put back at the start in the
+        // same frame: back at the way into the room.
+        frame(&mut w, Some(entry - Vec3::Z * 3.0), false, 0);
+        assert_eq!(w.resource::<Lessons>().room, Some(room));
+        assert!(frame(&mut w, Some(stood(start)), false, 1).distance(entry) < 1e-3);
+        assert!(frame(&mut w, Some(entry - Vec3::Z * 3.0), false, 1).distance(entry - Vec3::Z * 3.0) < 1e-3);
+        // Killed and lain dead a while: there once they're up, not before.
+        let fell = entry - Vec3::Z * 8.0;
+        assert!(frame(&mut w, Some(fell), true, 2).distance(fell) < 1e-3);
+        assert!(frame(&mut w, None, true, 2).distance(fell) < 1e-3);
+        assert!(frame(&mut w, Some(stood(start)), false, 2).distance(entry) < 1e-3);
     }
 
     #[test]
