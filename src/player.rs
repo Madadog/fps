@@ -1579,13 +1579,16 @@ pub(crate) fn movement(
         }
     }
     // A vehicle moves the body; lying limp (or dead), the ragdoll does.
-    // (And it's landed on nothing: a fall's felt once.) Dead and not yet
+    // (And it's landed on nothing: a fall's felt once. Nor does it press
+    // against anything: what the last step on foot touched isn't shoved or
+    // weighed down while no step's taken.) Dead and not yet
     // lying as a ragdoll (in first person it waits a frame for the body to
     // be posed), it goes on as it was going, the keys let go of, not
     // stopping dead in the air.
     player.rising = (player.rising - dt).max(0.0);
     if dt <= 0.0 || player.seat.is_some() || player.limp {
         player.landed = 0.0;
+        player.touches.clear();
         return;
     }
     let input = Vec2::new(keys.axis(Action::Right, Action::Left), keys.axis(Action::Forward, Action::Back));
@@ -3802,6 +3805,36 @@ mod tests {
             w.insert_resource(p);
             w.run_system_once(movement).unwrap();
             assert_eq!(w.resource::<Player>().landed, 0.0, "case {how}");
+        }
+    }
+
+    #[test]
+    fn whoever_lies_limp_presses_against_nothing() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Knocked limp (or killed) while shoving a crate or stood on one:
+        // what the last step on foot pressed against was left as it was for
+        // as long as the body lay there, and the crate went on being shoved
+        // and weighed down every frame, wherever it had got to.
+        for (limp, dead) in [(true, false), (true, true), (false, false)] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<KeyCode>::default());
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(floor_world(None));
+            w.insert_resource(PlayerSettings::default());
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(CellTracker::default());
+            let at = Vec3::new(0.0, HALF + RADIUS, 0.0);
+            let shove = Touch { body: 3, point: at + Vec3::X * RADIUS, normal: Vec3::NEG_X, speed: 6.0, through: None };
+            let stood = Touch { body: 4, point: at - Vec3::Y * (HALF + RADIUS), normal: Vec3::Y, speed: 0.0, through: None };
+            w.insert_resource(Player { pos: at, grounded: true, limp, dead, touches: vec![shove, stood], ..default() });
+            w.run_system_once(movement).unwrap();
+            let p = w.resource::<Player>();
+            // (On its feet there's no crate in this world to press against
+            // either: the step's own list, not the last one's.)
+            assert!(p.touches.is_empty(), "limp {limp}, dead {dead}: {:?}", p.touches);
         }
     }
 
