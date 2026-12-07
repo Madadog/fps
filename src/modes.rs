@@ -535,7 +535,11 @@ fn muster(current: &CurrentWorld, base: u32, n: u32) -> Vec<u32> {
 
 /// The cell `share` of the way along `path` (by how long it is), or the
 /// one nearest that along it that's out of doors, if there's one near.
+/// None: there's no way (no cell of it).
 fn along(current: &CurrentWorld, path: &[u32], share: f32) -> Option<u32> {
+    if path.is_empty() {
+        return None;
+    }
     let far: Vec<f32> = std::iter::once(0.0)
         .chain(path.windows(2).scan(0.0, |d, w| {
             *d += current.cell_floor(w[0]).distance(current.cell_floor(w[1]));
@@ -672,8 +676,14 @@ impl Match {
             m.flags[team] = Flag { held: Held::Home, at: stood(current, base), cell: Some(base) };
         }
         // The hill and the rally points along the shortest way between the
-        // bases (none: the bases themselves), and the ways round it.
-        let path = current.path(ends[BLUE], ends[RED]);
+        // bases (none: the bases themselves), and the ways round it. (Where
+        // there's a way from red's to blue's and none back, with drops on it
+        // that aren't climbed, along that one.)
+        let mut path = current.path(ends[BLUE], ends[RED]);
+        if path.is_empty() {
+            path = current.path(ends[RED], ends[BLUE]);
+            path.reverse();
+        }
         let spot = |cell: u32| (stood(current, cell), Some(cell));
         let on = |share: f32, or: u32| along(current, &path, share).unwrap_or(or);
         let hill = on(0.5, ends[BLUE]);
@@ -1627,5 +1637,29 @@ mod tests {
         let current = world(None, 2);
         let m = Match::new(&settings, &current);
         assert!(m.ways.is_empty() && m.hill.cell != current.start() && m.hill.cell != current.goal());
+    }
+
+    #[test]
+    fn a_game_is_made_with_its_bases_swapped_where_theres_no_way_back_from_the_goal() {
+        // Pillars in the air, with drops on the way across that aren't
+        // climbed again: a way from the start to the goal, none back. With
+        // the bases swapped the way from blue's to red's was looked for,
+        // there was none, and making the game fell over looking halfway
+        // along it for the hill.
+        let current = (1..=6).map(|seed| world(Some(procedural::Kind::Columns), seed)).find(|c| c.path(c.goal(), c.start()).is_empty()).expect("pillars with no way back");
+        let (start, goal) = (current.start(), current.goal());
+        assert!(current.path(start, goal).len() > 4);
+        let settings = ModeSettings { mode: Mode::Hill, ..default() };
+        let (m, back) = (Match::new(&settings, &current), Match::new(&ModeSettings { reverse: true, ..settings.clone() }, &current));
+        assert_eq!((back.teams[BLUE].base, back.teams[RED].base), (goal, start));
+        // The hill's between the bases all the same, where it is the usual
+        // way about, and each team's rally point is on its own side of it.
+        assert!(back.hill.cell != start && back.hill.cell != goal);
+        let at = |c: u32| current.cell_floor(c);
+        let near = |p: u32, q: u32| at(p).distance(at(q)) < 0.15 * at(start).distance(at(goal));
+        let rally = |m: &Match, team: usize| m.rally[team].1.expect("a cell");
+        assert!(near(back.hill.cell, m.hill.cell) && near(rally(&back, BLUE), rally(&m, RED)) && near(rally(&back, RED), rally(&m, BLUE)));
+        // With no way either way, the bases themselves.
+        assert_eq!(along(&current, &[], 0.5), None);
     }
 }
