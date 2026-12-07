@@ -6545,7 +6545,7 @@ fn think(
     }
     *frame = frame.wrapping_add(1);
     let dt = time.delta_secs().min(0.05);
-    crate::detour::allow(2);
+    let _counted = crate::detour::allow(2);
     let mut senses = Senses::new(&mut world, &current, &player, tracker.cell);
     // What the player's looking at: a little more than what's on the screen.
     let (eye, dir) = player.sight();
@@ -9317,6 +9317,33 @@ mod tests {
         let mut tris = vec![[a, c, b], [a, d, c]];
         tris.extend(block(Vec3::new(x, 0.0, -20.0), Vec3::new(x + 0.4, 4.0, 20.0)));
         CollisionWorld::new(tris, 2.0)
+    }
+
+    /// The two searches a frame is allowed are counted while that frame is thought through, and only then. (The
+    /// count was the whole program's and was left where a frame ended, so once any test had run [`think`], one
+    /// calling `Brain::think` itself was allowed none: the test below failed whenever it ran after such a one.)
+    #[test]
+    fn searches_for_a_way_round_are_counted_only_while_a_frame_is_thought_through() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Five walkers alike, 3 m apart, after a player beyond the wall in front of them all: the frame the first
+        // of them has a way round it, two have.
+        let mut app = ragdoll_app(Vec3::new(20.0, HALF + RADIUS, 12.0));
+        app.insert_resource(floor_and_wall(12.0));
+        let five: Vec<Entity> = (0..5).map(|k| put(&mut app, Species::Walker, Vec3::new(6.0, HALF + RADIUS, 3.0 * k as f32))).collect();
+        app.world_mut().flush();
+        for &e in &five {
+            app.world_mut().get_mut::<Creature>(e).unwrap().brain.alert(Who::Player);
+        }
+        let found = |app: &App| five.iter().filter(|&&e| !app.world().get::<Creature>(e).unwrap().brain.around.points.is_empty()).count();
+        let frames = (0..600).find(|_| {
+            app.update();
+            found(&app) > 0
+        });
+        assert!(frames.is_some(), "none looked for a way round");
+        assert_eq!(found(&app), 2, "ways found in the one frame");
+        // (Thought through on this thread, as the frames above may not have been.)
+        app.world_mut().run_system_once(think).unwrap();
+        assert!((0..5).all(|_| crate::detour::allowed()), "the frame's count outlasted it");
     }
 
     #[test]

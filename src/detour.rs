@@ -15,9 +15,9 @@
 //! of this), and only so many a frame ([`allow`], [`allowed`]): a search
 //! is a few thousand rays.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicI32, Ordering as Order};
 
 use bevy::prelude::*;
 
@@ -48,22 +48,42 @@ const KNEE: f32 = 0.4;
 /// And how high over it the ray that tells a slope from a step up (m).
 const SHIN: f32 = 0.15;
 
-/// How many searches may still be made this frame ([`allow`]): any number,
-/// until something says (tests run with no one counting).
-static LEFT: AtomicI32 = AtomicI32::new(i32::MAX);
+thread_local! {
+    /// How many searches may still be made on this thread ([`allow`]): any
+    /// number, but while a frame's thinking counts them. (The thread's own:
+    /// a frame's thinking is one system's run, all on one thread, and what
+    /// another thread thinks meanwhile, as another test's creatures do,
+    /// isn't that frame's.)
+    static LEFT: Cell<i32> = const { Cell::new(i32::MAX) };
+}
 
-/// Each frame: `n` searches may be made in it.
-pub fn allow(n: i32) {
-    LEFT.store(n, Order::Relaxed);
+/// A frame's thinking: `n` searches may be made in it, on this thread, for
+/// as long as what's returned is kept; after that any number again.
+pub fn allow(n: i32) -> Counted {
+    LEFT.set(n);
+    Counted
+}
+
+/// The count [`allow`] began, which ends with it.
+#[must_use]
+pub struct Counted;
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        LEFT.set(i32::MAX);
+    }
 }
 
 /// Whether a search may be made now; it counts as made.
 pub fn allowed() -> bool {
-    let left = LEFT.load(Order::Relaxed);
+    let left = LEFT.get();
     if left == i32::MAX {
         return true;
     }
-    left > 0 && LEFT.fetch_sub(1, Order::Relaxed) > 0
+    if left > 0 {
+        LEFT.set(left - 1);
+    }
+    left > 0
 }
 
 /// A square come to: the ground's height there, how far it's come, and the
@@ -392,6 +412,20 @@ mod tests {
         let far = Vec3::new(0.2, MIDDLE, -30.0);
         let way = round(&mut world, WHO, far, to, true).expect("nearly");
         assert!(way.last().unwrap().z < -s && way.last().unwrap().z > -s - 2.5, "{way:?}");
+    }
+
+    /// A frame's count is of the searches made in that frame's thinking, on
+    /// its thread, and ends with it. (It was the whole program's and never
+    /// ended: whatever asked after a frame had been thought through, or on
+    /// another thread during one, was held to what that frame had left.)
+    #[test]
+    fn a_frames_count_of_searches_is_its_threads_own_and_ends_with_it() {
+        assert!((0..5).all(|_| allowed()), "no one counting");
+        let frame = allow(2);
+        assert!(std::thread::spawn(|| (0..5).all(|_| allowed())).join().unwrap(), "another thread's held to this one's");
+        assert_eq!([allowed(), allowed(), allowed(), allowed()], [true, true, false, false]);
+        drop(frame);
+        assert!((0..5).all(|_| allowed()), "still counting after the frame");
     }
 
     #[test]
