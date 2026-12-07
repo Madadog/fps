@@ -1551,6 +1551,11 @@ pub(crate) fn movement(
         if player.warped.is_some() {
             player.warped = None;
         }
+        // (Nor is anything landed on: stopped in the step it came down
+        // hard, the fall's felt the once, not every frame until it goes on.)
+        if player.landed != 0.0 {
+            player.landed = 0.0;
+        }
         return;
     }
     let dt = time.delta_secs().min(0.05);
@@ -3805,6 +3810,32 @@ mod tests {
             w.insert_resource(p);
             w.run_system_once(movement).unwrap();
             assert_eq!(w.resource::<Player>().landed, 0.0, "case {how}");
+        }
+    }
+
+    #[test]
+    fn a_fall_is_felt_once_with_the_game_stopped_in_the_step_it_landed() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Come down hard onto the goal, or the menu brought up as the feet
+        // met the ground: no step's taken behind a dialog, and the landing
+        // stayed as it was, to be felt again every frame the dialog was up
+        // (whoever won by a long drop lay dead behind the news of it).
+        for won in [false, true] {
+            let mut w = World::new();
+            let mut time = Time::<()>::default();
+            time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            w.insert_resource(time);
+            w.insert_resource(ButtonInput::<KeyCode>::default());
+            w.insert_resource(ButtonInput::<MouseButton>::default());
+            w.insert_resource(floor_world(None));
+            w.insert_resource(PlayerSettings::default());
+            w.insert_resource(GameState { menu_open: !won, win_dialog: won, ..default() });
+            w.insert_resource(CellTracker::default());
+            let at = Vec3::new(0.0, HALF + RADIUS, 0.0);
+            w.insert_resource(Player { pos: at, grounded: true, landed: 20.0, ..default() });
+            w.run_system_once(movement).unwrap();
+            let p = w.resource::<Player>();
+            assert!(p.landed == 0.0 && p.pos == at, "won {won}: landed {} at {}", p.landed, p.pos);
         }
     }
 
