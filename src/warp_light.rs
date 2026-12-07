@@ -295,7 +295,7 @@ fn shine(
     current: Option<Res<CurrentWorld>>,
     (mut baked, mut look): (Local<Lamps>, Local<Option<Handle<StandardMaterial>>>),
     (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
-    lights: Query<(&GlobalTransform, &InheritedVisibility, Option<&PointLight>, Option<&SpotLight>), (Without<Through>, Without<Shade>, Without<crate::lamps::Pooled>)>,
+    lights: Query<(&GlobalTransform, &InheritedVisibility, Option<&PointLight>, Option<&SpotLight>), (Or<(With<PointLight>, With<SpotLight>)>, Without<Through>, Without<Shade>, Without<crate::lamps::Pooled>)>,
     mut through: Query<(&mut Through, &mut SpotLight, &mut Transform, &mut GlobalTransform, &mut RenderLayers), Without<Shade>>,
     mut shades: Query<(&mut Transform, &mut GlobalTransform), (With<Shade>, Without<Through>)>,
     mut cameras: Query<(Entity, Option<&mut RenderLayers>), (With<Camera3d>, Without<Through>, Without<Shade>)>,
@@ -558,5 +558,38 @@ mod tests {
         w.get_mut::<PointLight>(source).unwrap().intensity = 0.0;
         w.run_system_once(shine).unwrap();
         assert!(w.query::<(&Through, &SpotLight)>().iter(&w).all(|(_, l)| l.intensity == 0.0));
+    }
+
+    #[test]
+    #[ignore]
+    fn how_long_shining_takes_among_many_things_that_are_no_lights() {
+        // An open pair with a lamp by one end, and 20,000 things placed and
+        // shown that are no lights (a world's parts, its creatures' and its
+        // props'): what a frame of [`shine`] takes. (Run with `--ignored
+        // --nocapture`.)
+        let mut w = World::new();
+        let mut world = CollisionWorld::new(Vec::new(), 2.0);
+        world.warps = pair();
+        w.insert_resource(world);
+        w.insert_resource(PlayerSettings::default());
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(Assets::<StandardMaterial>::default());
+        let lamp = Transform::from_xyz(0.0, 1.1, 2.0);
+        w.spawn((PointLight { intensity: 5000.0, range: 20.0, ..default() }, lamp, GlobalTransform::from(lamp), InheritedVisibility::VISIBLE));
+        for k in 0..20_000 {
+            let at = Transform::from_xyz((k % 200) as f32, 0.0, (k / 200) as f32);
+            w.spawn((at, GlobalTransform::from(at), InheritedVisibility::VISIBLE));
+        }
+        let mut frames = bevy::ecs::schedule::Schedule::default();
+        frames.add_systems(shine);
+        for _ in 0..3 {
+            frames.run(&mut w);
+        }
+        let begun = std::time::Instant::now();
+        for _ in 0..200 {
+            frames.run(&mut w);
+        }
+        eprintln!("shine: {:.1} µs a frame", begun.elapsed().as_secs_f64() * 1e6 / 200.0);
+        assert!(w.query::<(&Through, &SpotLight)>().iter(&w).any(|(_, l)| l.intensity > 0.0));
     }
 }
