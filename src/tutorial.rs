@@ -471,16 +471,23 @@ fn run(
         return;
     }
     // The target, back and forth; a shot that goes through it (with
-    // nothing in its way) counts, and spins it.
+    // nothing in its way) counts, and spins it: the shot as it really goes,
+    // on through the warps it goes into, each stretch of it where it is.
     let dt = time.delta_secs();
     lessons.going += dt;
     lessons.spin = (lessons.spin - dt).max(0.0);
     let (at, facing) = (lessons.target(layout.target.from, layout.target.to), layout.target.facing);
     if combat.since_shot == 0.0 && settings.weapon.hitscan() {
         let (eye, aim) = player.sight();
-        let along = (at - eye).dot(facing) / aim.dot(facing);
-        let through = eye + aim * along;
-        if aim.dot(facing) < -1e-3 && along > 0.0 && through.distance(at) <= layout.target.across * 0.5 && world.ray(eye, through).is_none() {
+        let legs = world.warps.legs(eye, eye + aim * crate::combat::RANGE);
+        let hit = legs.iter().any(|leg| {
+            let aim = leg.dir();
+            let along = (at - leg.from).dot(facing) / aim.dot(facing);
+            let through = leg.from + aim * along;
+            let on = aim.dot(facing) < -1e-3 && along > 0.0 && along <= leg.length() && through.distance(at) <= layout.target.across * 0.5;
+            on && world.ray(leg.from, through).is_none()
+        });
+        if hit {
             lessons.hits += 1;
             lessons.spin = SPIN;
             sfx.at(Sound::Headshot, at);
@@ -856,5 +863,59 @@ mod tests {
         assert!(lessons.target(from, to).distance(to) < 1e-4);
         lessons.going = SWEEP;
         assert!(lessons.target(from, to).distance(from) < 1e-4);
+    }
+
+    #[test]
+    fn a_shot_counts_where_it_really_goes_into_a_warp_short_of_the_target_or_out_of_one_at_it() {
+        // A hit was the sight's line reaching the target with nothing solid
+        // on the way, by a ray that stops at a warp's open end and sees
+        // nothing there: a shot into a warp stood in front of the target,
+        // which comes out wherever the other end is, counted as a hit, and
+        // one that came out of a warp straight at the target didn't.
+        use crate::combat::door;
+        use crate::procedural::warp::Warps;
+        let world = crate::procedural::Preset::Tutorial.generate().unwrap();
+        let target = world.tutorial.clone().unwrap().target;
+        let mut w = World::new();
+        w.insert_resource(CurrentWorld { level: Level::Procedural(Box::new(world)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 });
+        w.insert_resource(Time::<()>::default());
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.init_resource::<Lessons>();
+        w.init_resource::<PlayerSettings>();
+        w.init_resource::<Player>();
+        w.init_resource::<Combat>();
+        w.init_resource::<CollisionWorld>();
+        w.init_resource::<Sfx>();
+        assert!(w.resource::<PlayerSettings>().weapon.hitscan());
+        let run = w.register_system(run);
+        let (at, facing) = (w.resource::<Lessons>().target(target.from, target.to), target.facing);
+        // (A shot from `eye` straight against the way the target faces, with
+        // these warps about: how many hits it's counted as.)
+        let mut shot = |eye: Vec3, warps: Warps| {
+            let mut p = w.resource_mut::<Player>();
+            (p.yaw, p.pitch) = (facing.x.atan2(facing.z), 0.0);
+            p.pos = eye - (p.eye() - p.pos);
+            let (from, aim) = p.sight();
+            assert!(from.distance(eye) < 1e-4 && aim.distance(-facing) < 1e-4, "{from} {aim}");
+            w.resource_mut::<CollisionWorld>().warps = warps;
+            w.resource_mut::<Combat>().since_shot = 0.0;
+            let before = w.resource::<Lessons>().hits;
+            w.run_system(run).unwrap();
+            w.resource::<Lessons>().hits - before
+        };
+        let (front, aloft) = (at + facing * 6.0, at + Vec3::Y * 40.0);
+        assert_eq!(shot(front, Warps::default()), 1, "straight at it from in front");
+        assert_eq!(shot(aloft + facing * 6.0, Warps::default()), 0, "40 m over it");
+        // An end half-way to the target, the other 40 m up: the shot into it
+        // goes off up there.
+        let away = Warps::with_pairs(&[(door(at + facing * 3.0, facing), door(aloft, facing))]);
+        assert_eq!(shot(front, away), 0, "into a warp in front of it");
+        // And the other way about: shot into up there, it comes out in front
+        // of the target and goes through it.
+        let onto = Warps::with_pairs(&[(door(aloft + facing * 3.0, facing), door(at + facing * 3.0, -facing))]);
+        assert_eq!(shot(aloft + facing * 6.0, onto), 1, "out of a warp at it");
+        // (Out of a warp facing away from it, it doesn't.)
+        let off = Warps::with_pairs(&[(door(aloft + facing * 3.0, facing), door(at + facing * 3.0, facing))]);
+        assert_eq!(shot(aloft + facing * 6.0, off), 0, "out of a warp away from it");
     }
 }

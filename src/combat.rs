@@ -49,7 +49,7 @@ use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, PlayerSettings};
 
 /// How far a shot carries.
-const RANGE: f32 = 250.0;
+pub const RANGE: f32 = 250.0;
 /// Enemies this close hear a shot.
 const EARSHOT: f32 = 14.0;
 /// Height of the weapon sprites, as a share of the window height.
