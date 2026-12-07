@@ -12008,6 +12008,39 @@ mod tests {
         }
     }
 
+    /// A centipede that got up while pictures were shown in place of models (M pressed as it lay) comes apart where
+    /// a segment's killed, like any other. (How long it's getting up for is counted down where its model's posed,
+    /// which with pictures is never: it was getting up for as long as they were shown, and one getting up isn't
+    /// split.)
+    #[test]
+    fn a_centipede_that_got_up_with_pictures_shown_still_comes_apart() {
+        let ground = HALF + RADIUS;
+        let mut app = ragdoll_app(Vec3::new(20.0, ground, 0.0));
+        let e = put(&mut app, Species::Centipede, Vec3::new(0.0, ground, 0.0));
+        for _ in 0..30 {
+            app.update();
+        }
+        app.world_mut().get_mut::<Creature>(e).unwrap().brain.knocked = true;
+        app.update();
+        assert!(brain(&app, e).limp, "didn't go limp");
+        app.world_mut().resource_mut::<GameState>().models = false;
+        // (A segment's picture with nothing drawn in it: nothing of it to tear.)
+        app.world_mut().resource_mut::<CreatureAssets>().segment_drawn = vec![0];
+        let mut t = 0.0;
+        while brain(&app, e).limp {
+            app.update();
+            t += DT;
+            assert!(t < crate::ragdoll::LIMP + 1.0, "never got up");
+        }
+        for _ in 0..120 {
+            app.update();
+        }
+        let whole = brain(&app, e).segments.len();
+        assert!(app.world_mut().get_mut::<Creature>(e).unwrap().brain.wound(4, 1000.0, Who::Player));
+        app.update();
+        assert_eq!((whole, brain(&app, e).segments.len()), (10, 4), "segments before and after");
+    }
+
     #[test]
     fn a_limp_centipede_wriggles_its_legs() {
         // Lying limp, each leg keeps turning against its segment, the

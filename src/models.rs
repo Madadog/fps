@@ -3207,11 +3207,13 @@ pub(crate) fn animate_creatures(
             }
         }
     }
-    // (With pictures, no ragdolls: a knock's forgotten; nor flinching.)
+    // (With pictures, no ragdolls: a knock's forgotten; nor flinching, nor
+    // getting up, which lasts as long as the model's posed at it below.)
     if !game.models {
         for (_, mut c, _) in &mut creatures {
             c.brain.knocked = false;
             c.brain.flinches.clear();
+            c.brain.rising = 0.0;
         }
         return;
     }
