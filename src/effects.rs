@@ -1047,7 +1047,16 @@ fn tumble(d: &mut Debris, tf: &mut Transform, world: &mut CollisionWorld, dt: f3
                 d.on = hit.body.and_then(|body| world.boxes().get(body as usize).map(|b| (body, b.pos, b.rot)));
             }
         }
-        None => tf.translation += step,
+        // (The ray stops at a warp's open end and sees nothing there: into
+        // one, it's on out of the other, turned and going as that has it.)
+        None => match world.warps.pass(from, from + step) {
+            Some(through) => {
+                tf.translation = through.landed(from + step);
+                tf.rotation = through.rot(tf.rotation);
+                (d.vel, d.spin) = (through.vel(d.vel), through.dir(d.spin));
+            }
+            None => tf.translation += step,
+        },
     }
     if let Some(turned) = &mut d.flat {
         *turned += d.spin.z * dt;
@@ -1284,6 +1293,39 @@ mod tests {
             assert!(d.resting && (off - 0.1).abs() < 0.03, "from {start}: at {at} ({off} m off the ground), resting {}", d.resting);
             assert!(at.normalize().dot(start.normalize()) > 0.95, "from {start}: rolled round to {at}");
         }
+    }
+
+    #[test]
+    fn a_torn_piece_thrown_into_a_warp_comes_out_of_its_other_end() {
+        // A piece's way was looked along by a ray that stops at a warp's
+        // open end and sees nothing there, and the piece moved on regardless:
+        // through the end's plane and on behind it, into the wall the end is
+        // on (here, to lie between the end and the wall).
+        use crate::combat::{door, quad};
+        let p = Vec3::new;
+        // A floor; a wall across x = 6 with a warp's end on it, facing back
+        // along x; the other end 30 m off along z, facing on along z.
+        let mut tris = quad(p(-20.0, 0.0, -20.0), p(-20.0, 0.0, 60.0), p(60.0, 0.0, 60.0), p(60.0, 0.0, -20.0)).to_vec();
+        tris.extend(quad(p(6.0, 0.0, -10.0), p(6.0, 0.0, 10.0), p(6.0, 4.0, 10.0), p(6.0, 4.0, -10.0)));
+        let mut world = CollisionWorld::new(tris, 2.0);
+        world.warps = crate::procedural::warp::Warps::with_pairs(&[(door(p(5.0, 1.5, 0.0), Vec3::NEG_X), door(p(0.0, 1.5, 30.0), Vec3::Z))]);
+        let mut d = Debris::new(Vec3::X * 12.0, Vec3::ONE * 9.0, 0.1, 10.0, false);
+        let mut tf = Transform::from_xyz(3.5, 1.5, 0.0);
+        let mut out = None;
+        for _ in 0..400 {
+            tumble(&mut d, &mut tf, &mut world, 1.0 / 60.0);
+            assert!(tf.translation.x < 5.0, "behind the end, at {}", tf.translation);
+            if out.is_none() && tf.translation.z > 20.0 {
+                out = Some((tf.translation, d.vel));
+            }
+        }
+        // Out of the middle of the other end as it went into this one's,
+        // going on the way that one faces as fast as it came; and it lands
+        // out there.
+        let (at, vel) = out.expect("never came out");
+        assert!(at.z > 30.0 && at.z < 30.5 && at.x.abs() < 0.1 && (at.y - 1.3).abs() < 0.2, "came out at {at}");
+        assert!(vel.z > 11.5 && vel.x.abs() < 0.1, "going {vel}");
+        assert!(d.resting && tf.translation.z > 31.0 && (tf.translation.y - 0.1).abs() < 0.02, "left at {}", tf.translation);
     }
 
     #[test]
