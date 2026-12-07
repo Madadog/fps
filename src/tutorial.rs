@@ -19,11 +19,12 @@ use crate::combat::{Combat, WeaponSet};
 use crate::enemies::{self, Brain, CreatureAssets, CreatureRng, CreatureSet, EnemySettings, Species};
 use crate::input::worded;
 use crate::player::{EYE, HALF, Player, RADIUS};
-use crate::procedural::tutorial::{Lesson, Ride, Sign};
-use crate::props::PhysicsSet;
+use crate::physics::{Shape, Stuff};
+use crate::procedural::tutorial::{CRATE, Lesson, Ride, Sign};
+use crate::props::{PhysicsSet, Prop, PropAssets, Props};
 use crate::sfx::{Sfx, Sound};
 use crate::vehicles::{self, Kind, Vehicle, VehicleAssets};
-use crate::{CollisionWorld, CurrentWorld, GameState, MazeEntity, PlayerSettings};
+use crate::{CollisionWorld, CurrentWorld, GameState, Level, MazeEntity, PlayerSettings};
 
 /// The letters: each is 5 squares across and 7 down, a column to a byte
 /// (the top square its lowest bit), from the space on (the 5 × 7 letters of
@@ -62,6 +63,10 @@ const SWEEP: f32 = 5.0;
 const SPIN: f32 = 0.5;
 /// How many segments long the centipede in its case is.
 const COILED: usize = 5;
+/// How long a room's been without the crates it was made with before
+/// they're put back (s), and how far from the player one's put (m).
+const BARE: f32 = 1.5;
+const CLEAR: f32 = 1.5;
 
 /// A letter's squares, for one this game's font has (others: a question
 /// mark; the marks a key's name may have that it hasn't, as the nearest it
@@ -224,6 +229,8 @@ pub struct Lessons {
     going: f32,
     pub hits: u32,
     spin: f32,
+    /// How long a room made with crates to stand on has had none (s).
+    bare: f32,
     ink: Option<Handle<StandardMaterial>>,
 }
 
@@ -256,7 +263,7 @@ impl Plugin for TutorialPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Lessons>()
             .add_systems(Update, begin.run_if(resource_exists_and_changed::<CurrentWorld>).after(crate::regenerate).before(WeaponSet))
-            .add_systems(Update, (run.after(begin).after(WeaponSet).after(CreatureSet).after(PhysicsSet), write.after(begin)));
+            .add_systems(Update, (run.after(begin).after(WeaponSet).after(CreatureSet).after(PhysicsSet), write.after(begin), restock.after(begin).after(PhysicsSet)));
     }
 }
 
@@ -451,10 +458,51 @@ fn run(
     }
 }
 
+/// A room whose way on takes a crate to stand on is never left without
+/// one: with none whole in it (shot to bits, or thrown out of it), those
+/// it was made with are put back where they stood, a moment after the
+/// last went (but for one the player's stood where it goes).
+#[allow(clippy::too_many_arguments)]
+fn restock(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<GameState>,
+    current: Option<Res<CurrentWorld>>,
+    mut lessons: ResMut<Lessons>,
+    player: Res<Player>,
+    crates: Query<(&Prop, &Transform)>,
+    (assets, mut meshes, mut props): (Option<Res<PropAssets>>, ResMut<Assets<Mesh>>, ResMut<Props>),
+) {
+    let Some(Level::Procedural(w)) = current.as_ref().map(|c| &c.level) else { return };
+    let (Some(layout), Some(assets)) = (w.tutorial.as_deref(), assets) else { return };
+    if !game.simulating() {
+        return;
+    }
+    // (Whole: a crate's bits may be as long as it was, one way.)
+    let stood_on = |shape: Shape, stuff: Stuff| stuff == Stuff::Crate && matches!(shape, Shape::Box(b) if (b - CRATE).abs().max_element() < 1e-3);
+    let mut gone: Vec<&crate::structures::Piece> = Vec::new();
+    for area in &layout.areas {
+        let own = || w.build.pieces.iter().filter(|p| area.contains(p.pos) && stood_on(p.shape, p.stuff));
+        if own().next().is_some() && !crates.iter().any(|(c, tf)| area.contains(tf.translation) && stood_on(c.shape, c.stuff)) {
+            gone.extend(own());
+        }
+    }
+    // (A new world's are put in a frame or two after it's made: not gone.)
+    lessons.bare = if gone.is_empty() { 0.0 } else { lessons.bare + time.delta_secs().min(0.1) };
+    if lessons.bare < BARE {
+        return;
+    }
+    lessons.bare = 0.0;
+    for p in gone.into_iter().filter(|p| p.pos.distance(player.pos) > CLEAR) {
+        crate::props::spawn_crate(&mut commands, &assets, &mut meshes, &mut props, p.pos, p.rot, CRATE);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::procedural::tutorial::{Layout, SPECIMENS};
+    use bevy::ecs::system::RunSystemOnce;
 
     fn layout() -> Layout {
         *crate::procedural::Preset::Tutorial.generate().unwrap().tutorial.unwrap()
@@ -507,6 +555,65 @@ mod tests {
         assert!((b - a).cross(c - a).dot(sign.normal()) > 0.0);
         // A mark the font hasn't is a question mark.
         assert_eq!(glyph('é'), glyph('?'));
+    }
+
+    #[test]
+    fn the_crates_room_is_given_its_crates_back_once_none_is_left() {
+        // Its crates could all be shot to bits (five pistol shots each), or
+        // thrown out through the way on, and that was that: the way out's
+        // too high to jump to, with nothing left to stand on.
+        let world = crate::procedural::Preset::Tutorial.generate().unwrap();
+        let room = world.tutorial.as_ref().unwrap().areas.iter().find(|a| a.name == "Crates").unwrap().clone();
+        let own: Vec<Vec3> = world.build.pieces.iter().filter(|p| room.contains(p.pos) && (p.shape.size() - CRATE).abs() < 1e-3).map(|p| p.pos).collect();
+        assert_eq!(own.len(), 4);
+        let mut w = World::new();
+        w.insert_resource(CurrentWorld { level: Level::Procedural(Box::new(world)), settings: default(), generation_ms: 0.0, triangles: 0, vertices: 0 });
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        w.insert_resource(time);
+        w.insert_resource(GameState { menu_open: false, ..default() });
+        w.init_resource::<Lessons>();
+        w.init_resource::<Player>();
+        w.insert_resource(Assets::<Mesh>::default());
+        w.insert_resource(PropAssets::blank());
+        w.init_resource::<Props>();
+        let restock = w.register_system(restock);
+        // (The whole crates in the room, after so many frames of a tenth of
+        // a second.)
+        let after = |w: &mut World, frames: usize| {
+            for _ in 0..frames {
+                w.run_system(restock).unwrap();
+            }
+            let mut crates = w.query::<(Entity, &Prop, &Transform)>();
+            crates.iter(w).filter(|(_, c, tf)| room.contains(tf.translation) && c.shape == Shape::Box(Vec3::splat(CRATE))).map(|(e, ..)| e).collect::<Vec<_>>()
+        };
+        // None in it (as a world just made has none for a frame or two):
+        // not at once, and then all of them, once.
+        assert_eq!(after(&mut w, 10).len(), 0);
+        assert_eq!(after(&mut w, 10).len(), 4);
+        let crates = after(&mut w, 40);
+        assert_eq!(crates.len(), 4);
+        // With one left there's a way out: none's put back.
+        for e in &crates[1..] {
+            w.despawn(*e);
+        }
+        assert_eq!(after(&mut w, 40), crates[..1]);
+        // (A bit of one, as long as a crate one way, isn't one.)
+        let (bit, at) = (Shape::Box(Vec3::new(CRATE, 0.2, 0.3)), own[1]);
+        w.run_system_once(move |mut c: Commands, a: Res<PropAssets>, mut m: ResMut<Assets<Mesh>>, mut p: ResMut<Props>| {
+            crate::props::spawn(&mut c, &a, &mut m, &mut p, bit, Stuff::Crate, at, Quat::IDENTITY);
+        })
+        .unwrap();
+        // That one thrown out of the room: the four again; and with the
+        // player stood where one goes, the others.
+        w.get_mut::<Transform>(crates[0]).unwrap().translation.z = room.lo.z - 5.0;
+        let crates = after(&mut w, 20);
+        assert_eq!(crates.len(), 4);
+        for e in crates {
+            w.despawn(e);
+        }
+        w.resource_mut::<Player>().pos = own[0] + Vec3::Y * 0.5;
+        assert_eq!(after(&mut w, 20).len(), 3);
     }
 
     #[test]
