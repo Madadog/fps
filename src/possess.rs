@@ -41,6 +41,9 @@ pub struct Possession {
     pub note: Option<(String, f32)>,
     /// How far behind it the view is.
     boom: f32,
+    /// Its frame was coming round after a warp as the view last followed
+    /// it ([`follow`]).
+    righting: bool,
 }
 
 pub struct PossessPlugin;
@@ -59,7 +62,7 @@ fn release(p: &mut Possession, player: &mut Player, settings: &mut PlayerSetting
     if p.creature.take().is_some() && settings.weapon == Weapon::Empty {
         settings.weapon = p.stowed;
     }
-    p.species = None;
+    (p.species, p.righting) = (None, false);
     if player.puppet && player.driven != player.frame {
         let look = player.look_rotation() * Vec3::NEG_Z;
         player.yaw = player.frame.yaw(look);
@@ -199,7 +202,17 @@ fn follow(
     // its middle isn't, and on from there.)
     let eye = if b.body.through.is_some() { b.body.own_eye() } else { b.eye() };
     let (pivot, map) = player::along(&world, b.body.pos, eye + up * (0.3 + size * 0.15), None);
-    // (Its frame as it is now it's moved.)
+    // (Its frame as it is now it's moved: the view's angles are in it, so
+    // through a warp the view turns as it's turned. Coming round after
+    // one, it keeps its own line of sight by its own angles
+    // ([`player::keep_upright`]), which aren't the view's: the view's are
+    // worked out again here to keep the view's.)
+    if possession.righting && player.driven != b.body.frame {
+        let look = player.look_rotation() * Vec3::NEG_Z;
+        player.yaw = b.body.frame.yaw(look);
+        player.pitch = b.body.frame.rise(look).clamp(-1.0, 1.0).asin().clamp(-1.55, 1.55);
+    }
+    possession.righting = b.body.righting;
     player.driven = b.body.frame;
     let own = player.look_rotation();
     let look = map.map_or(own, |m| m.rot(own));
@@ -215,5 +228,60 @@ fn follow(
     for mut t in &mut cameras {
         t.translation = at;
         t.rotation = camera.map_or(own, |m| m.rot(own));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::procedural::pull::Frame;
+    use crate::procedural::warp::{Gate, Warps, facing};
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn the_view_round_a_creature_driven_through_a_warp_stays_turned_as_its_frame_comes_round() {
+        // Driven through a warp whose ends face different ways, a creature
+        // comes out with its frame turned as the warp turns it and the view
+        // with it; the frame comes round upright in the steps after, the
+        // creature keeping its line of sight by its own angles. The view's
+        // angles were left as they were: the view swung back the way it
+        // had looked before the warp a frame after coming out, and the
+        // creature, steered by it, went off that way.
+        let half = Vec2::new(0.7, 1.1);
+        let (a, b) = (Gate::new(Vec3::new(0.0, 1.1, 5.0), facing(Vec3::NEG_Z, Vec3::Y, Vec3::Z), half), Gate::new(Vec3::new(20.0, 1.1, 0.0), facing(Vec3::X, Vec3::Y, Vec3::Z), half));
+        let m = Warps::with_pairs(&[(a, b)]).map(0);
+        let mut w = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        w.insert_resource(time);
+        let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        w.insert_resource(CollisionWorld::new(vec![[at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)], [at(-50.0, -50.0), at(-50.0, 50.0), at(50.0, 50.0)]], 2.0));
+        let driven = w.spawn(Creature::bare(crate::enemies::Brain::new(Species::Walker, Vec3::new(21.0, 0.85, 0.0), 1.0, &mut crate::maze::Rng::new(1)))).id();
+        w.insert_resource(Possession { creature: Some(driven), ..default() });
+        let mut player = Player::default();
+        (player.puppet, player.yaw, player.pitch) = (true, 0.3, -0.2);
+        let before = player.look_rotation() * Vec3::NEG_Z;
+        w.insert_resource(player);
+        let look = |w: &World| w.resource::<Player>().look_rotation() * Vec3::NEG_Z;
+        let step = |w: &mut World, frame: Frame, righting: bool| {
+            let mut c = w.get_mut::<Creature>(driven).unwrap();
+            (c.brain.body.frame, c.brain.body.righting) = (frame, righting);
+            w.run_system_once(follow).unwrap();
+        };
+        // Out of the warp, its frame turned; upright again; and after.
+        let turned = m.frame(Frame::LEVEL);
+        assert!(turned != Frame::LEVEL && m.dir(before).distance(before) > 0.5);
+        for (frame, righting) in [(turned, true), (Frame::LEVEL, false), (Frame::LEVEL, false)] {
+            step(&mut w, frame, righting);
+            assert!(look(&w).distance(m.dir(before)) < 1e-4, "righting {righting}: looks {}, not {}", look(&w), m.dir(before));
+        }
+        // (A frame that turns as it goes, on a world that's round: the
+        // view's angles stay as they are in it.)
+        let (yaw, pitch) = (w.resource::<Player>().yaw, w.resource::<Player>().pitch);
+        let mut tipped = Frame::LEVEL;
+        tipped.snap(Vec3::new(0.3, 1.0, 0.0).normalize());
+        step(&mut w, tipped, false);
+        let p = w.resource::<Player>();
+        assert!(p.driven == tipped && (p.yaw, p.pitch) == (yaw, pitch), "{} {}", p.yaw, p.pitch);
     }
 }
