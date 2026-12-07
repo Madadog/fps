@@ -1247,7 +1247,10 @@ impl Physics {
     /// The panes put into the world since ([`CollisionWorld::add_panes`]:
     /// those of `panes` after the ones there are boxes for), solid too.
     pub fn more_panes(&mut self, panes: &[crate::procedural::Pane]) {
-        self.fixed = self.fixed.wrapping_add(1);
+        // (Asked every frame: with none new, nothing fixed has changed.)
+        if panes.len() > self.panes.len() {
+            self.fixed = self.fixed.wrapping_add(1);
+        }
         for p in panes.iter().skip(self.panes.len()) {
             let (along, up) = (p.along.normalize_or(Vec3::X), p.up.normalize_or(Vec3::Y));
             let rot = Quat::from_mat3(&bevy::math::Mat3::from_cols(along, up, along.cross(up)));
@@ -4467,6 +4470,43 @@ pub(crate) mod tests {
                 assert!(most < 0.01, "{what}: then moved up to {most} m a frame, to {}", at(&physics, b));
             }
         }
+    }
+
+    #[test]
+    fn what_lies_beyond_a_warps_end_is_kept_from_frame_to_frame_while_nothing_fixed_changes() {
+        // A crate resting in a hole in the floor that lets out of a wall with a block just beyond it: what's
+        // fixed beyond the end is brought back through it as a mesh for the crate to meet, kept while the
+        // ends and what's fixed are as they were. Each frame the world's panes of glass are looked over for
+        // new ones (as props::simulate does before the steps), and that alone, with no new pane, counted as
+        // what's fixed having changed: the mesh was made again every frame anything was near an end.
+        let mut tris = floor(6, 1.0, 0.0);
+        tris.extend(block(Vec3::new(5.0, 0.0, -6.0), Vec3::new(7.0, 4.0, 6.0)));
+        tris.extend(block(Vec3::new(3.7, 0.0, -2.0), Vec3::new(4.7, 3.0, 2.0)));
+        let mut physics = world(tris);
+        let (hole, wall) = (end(Vec3::ZERO, Vec3::Y, Vec2::splat(0.8)), end(Vec3::new(5.0, 1.5, 0.0), Vec3::NEG_X, Vec2::splat(0.8)));
+        physics.set_warps(&Warps::with_pairs(&[(hole, wall)]));
+        crate_at(&mut physics, Vec3::new(0.1, 1.0, 0.2), 1.0);
+        let frame = |physics: &mut Physics| {
+            physics.more_panes(&[]);
+            physics.step(DT);
+        };
+        for _ in 0..30 {
+            frame(&mut physics);
+        }
+        let shape = |physics: &Physics| {
+            let mesh = physics.ghosts.iter().find_map(|g| g.mesh).expect("something beyond the end");
+            std::sync::Arc::as_ptr(&physics.world.colliders[mesh].shared_shape().0) as *const ()
+        };
+        let was = shape(&physics);
+        for k in 0..10 {
+            frame(&mut physics);
+            assert_eq!(shape(&physics), was, "made again in frame {k}");
+        }
+        // A new pane is something fixed that's changed: made again then.
+        let pane = crate::procedural::Pane { centre: Vec3::new(-3.0, 1.0, 0.0), along: Vec3::X, up: Vec3::Y, normal: Vec3::Z };
+        physics.more_panes(&[pane]);
+        physics.step(DT);
+        assert_ne!(shape(&physics), was, "not made again with a new pane up");
     }
 
     #[test]
