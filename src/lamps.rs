@@ -103,9 +103,17 @@ fn nearest(lamps: &[Lamp], eye: Vec3, n: usize) -> Vec<usize> {
     for (k, lamp) in lamps.iter().enumerate() {
         let d = lamp.at - eye;
         let key = d.x * d.x + d.z * d.z + 9.0 * d.y * d.y;
-        // (Not one put out: its building's been built again without it.)
-        let near = NEAR * further(lamp);
-        if lamp.power <= 0.0 || key > near * near || best.len() == n && best.last().is_some_and(|b| key >= b.0) {
+        // (Not one put out: its building's been built again without it.
+        // Nor one too far off, as most are: a room's lamp beyond [`NEAR`]
+        // is, before anything else is asked of it, being no [`further`]
+        // than 1; how much further a strong one counts from is worked out
+        // only for those out there.)
+        let far = || {
+            let near = NEAR * further(lamp);
+            key > near * near
+        };
+        let full = || best.len() == n && best.last().is_some_and(|b| key >= b.0);
+        if if key > NEAR * NEAR { lamp.power <= ROOM || full() || far() } else { lamp.power <= 0.0 || full() } {
             continue;
         }
         let at = best.partition_point(|b| b.0 <= key);
@@ -178,5 +186,49 @@ mod tests {
         assert_eq!(nearest(&[lamp(50_000.0)], eye, 4), vec![0]);
         assert!(REACH * further(&lamp(50_000.0)) > 16.0 * 1.5 && further(&lamp(1900.0)) == 1.0);
         assert!(nearest(&[lamp(2200.0)], eye, 4).is_empty());
+    }
+
+    #[test]
+    fn the_nearest_lamps_are_those_each_weighed_in_full_would_be() {
+        // Lamps weak, strong and put out, scattered about near and far (some
+        // as far off as counts, to the bit): the same ones chosen, in the
+        // same order, as with every one's reach worked out.
+        let plain = |lamps: &[Lamp], eye: Vec3, n: usize| {
+            let mut all: Vec<(f32, usize)> = Vec::new();
+            for (k, lamp) in lamps.iter().enumerate() {
+                let d = lamp.at - eye;
+                let key = d.x * d.x + d.z * d.z + 9.0 * d.y * d.y;
+                let near = NEAR * further(lamp);
+                if lamp.power > 0.0 && key <= near * near {
+                    all.push((key, k));
+                }
+            }
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            all.into_iter().take(n).map(|(_, k)| k).collect::<Vec<_>>()
+        };
+        let mut seed = 7u64;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32 % n
+        };
+        let (mut weak, mut strong) = (0, 0);
+        for round in 0..200 {
+            let lamps: Vec<Lamp> = (0..40)
+                .map(|_| {
+                    let power = [0.0, -1.0, 1.0, 1900.0, ROOM, ROOM * 1.0001, 9000.0, 50_000.0][random(8) as usize];
+                    let far = [3.0, 20.0, NEAR, NEAR * 1.0001, 40.0, 90.0][random(6) as usize] + random(1000) as f32 * 0.001 * (round % 2) as f32;
+                    let turn = random(628) as f32 * 0.01;
+                    Lamp { at: Vec3::new(far * turn.cos(), random(3) as f32 * 2.0, far * turn.sin()), color: [1.0; 3], power, space: 0 }
+                })
+                .collect();
+            let eye = Vec3::new(0.0, random(3) as f32 * 2.0, 0.0);
+            for n in [1, 4, POOL, 40] {
+                let chosen = nearest(&lamps, eye, n);
+                assert_eq!(chosen, plain(&lamps, eye, n), "round {round}, {n}");
+                weak += chosen.iter().filter(|&&k| lamps[k].power <= ROOM).count();
+                strong += chosen.iter().filter(|&&k| lamps[k].power > ROOM && lamps[k].at.distance(eye) > NEAR).count();
+            }
+        }
+        assert!(weak > 1000 && strong > 1000, "{weak} weak, {strong} strong ones far off");
     }
 }
