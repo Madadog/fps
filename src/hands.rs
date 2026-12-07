@@ -150,7 +150,9 @@ fn within_reach(
     // (From the eye in third person too: what's within arm's length.)
     let eye = if player.third_person { player.eye() } else { eye };
     let wall = world.ray(eye, eye + dir * REACH);
-    let near = wall.map_or(REACH, |w| w.t * REACH);
+    // (Short of a warp's end, too: what's straight on behind one isn't
+    // what's seen there.)
+    let near = wall.map(|w| w.t).or_else(|| world.warps.stop(eye, eye + dir * REACH)).map_or(REACH, |t| t * REACH);
     let mut boxes = Vec::new();
     for (e, c) in creatures.iter() {
         let b = &c.brain;
@@ -437,6 +439,50 @@ mod tests {
             match driving {
                 false => assert!(hands.held == Some(Lifted::Creature(turtle)) && hands.took_e, "in their own body: {:?}, {:?}", hands.held, hands.offer),
                 true => assert!(hands.held.is_none() && hands.offer.is_none() && !hands.took_e, "driving: {:?}, {:?}", hands.held, hands.offer),
+            }
+        }
+    }
+
+    #[test]
+    fn a_turtle_straight_on_behind_a_warps_end_is_not_taken_up_through_it() {
+        use crate::procedural::warp::{Gate, Warps, facing};
+        use bevy::ecs::system::RunSystemOnce;
+        // What's within arm's length was found along the plain line from
+        // the eye, which a warp's open end doesn't stop: with an end stood
+        // in the open before the player and a turtle behind it, E took up
+        // the turtle, unseen (what's seen there is what's beyond the other
+        // end). With no warp there it's taken up, as ever.
+        for warp in [false, true] {
+            let mut w = World::new();
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::KeyE);
+            w.insert_resource(keys);
+            w.insert_resource(GameState { menu_open: false, ..default() });
+            w.insert_resource(PlayerSettings { weapon: Weapon::Empty, ..default() });
+            let mut player = Player::default();
+            (player.pos, player.mode) = (Vec3::new(0.0, 0.85, 3.0), MoveMode::Walk);
+            let (eye, ahead) = player.sight();
+            w.insert_resource(player);
+            let at = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+            let mut world = CollisionWorld::new(vec![[at(-50.0, -50.0), at(50.0, 50.0), at(50.0, -50.0)]], 2.0);
+            if warp {
+                // (An end 0.6 m before the eye, facing it; the other 20 m
+                // east.)
+                let half = Vec2::new(0.7, 1.1);
+                let (door, out) = (Gate::new(eye + ahead * 0.6, facing(-ahead, Vec3::Y, Vec3::NEG_Z), half), Gate::new(Vec3::new(20.0, 1.2, 0.0), facing(Vec3::X, Vec3::Y, Vec3::NEG_Z), half));
+                world.warps = Warps::with_pairs(&[(door, out)]);
+            }
+            w.insert_resource(world);
+            w.insert_resource(Props::default());
+            w.insert_resource(Sfx::default());
+            w.init_resource::<Hands>();
+            // (Its shell is 0.6 m under where its body's reckoned from.)
+            let turtle = w.spawn(Creature::bare(crate::enemies::Brain::new(Species::Turtle, eye + ahead * 1.2 + Vec3::Y * 0.6, 1.0, &mut crate::maze::Rng::new(1)))).id();
+            w.run_system_once(grab).unwrap();
+            let hands = w.resource::<Hands>();
+            match warp {
+                false => assert!(hands.held == Some(Lifted::Creature(turtle)) && hands.took_e, "nothing between: {:?}, {:?}", hands.held, hands.offer),
+                true => assert!(hands.held.is_none() && hands.offer.is_none() && !hands.took_e, "behind a warp's end: {:?}, {:?}", hands.held, hands.offer),
             }
         }
     }
