@@ -12,12 +12,13 @@ see it).
   made in a copy of the tree (never the working tree).
 - `lean.toml`: cargo settings for smaller builds (`--config tools/lean.toml`).
 
-And three that make things rather than check them: `decals.py` makes the
+And four that make things rather than check them: `decals.py` makes the
 pictures in `assets/decals` that it has recipes for (the marks blades leave),
 `sprites.py DIR` the creatures' flat pictures it has recipes for (the
 stalker's, into `assets/entities`),
 `spawner.py` the spawn tool's pictures (in hand, into `assets/fps`, and to
-pick up, into `assets/pickups`),
+pick up, into `assets/pickups`), `icons.py` the building tools' icons (into
+`assets/icons`),
 and `sfx.py [NAME...]` makes
 the sounds in `assets/sfx` that it has recipes for (the same each time).
 
