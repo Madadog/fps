@@ -86,8 +86,10 @@ pub(crate) struct Built<'a, 'qw, 'qs> {
 }
 
 /// What's cut loose reaches no further than this from the bite (m), and
-/// has no more triangles than this: what's bigger stays up.
-const HUNG: (f32, usize) = (14.0, 900);
+/// has no more triangles than this: what's bigger stays up. (A building of
+/// plain pieces, [`crate::demolition`]'s keep, has up to 1200 once it's been
+/// bitten all round; looking through all of it takes a few ms.)
+const HUNG: (f32, usize) = (14.0, 1500);
 
 /// What stuff made of `mat` is like inside, where it's broken.
 pub fn inside_of(mat: Mat) -> Color {

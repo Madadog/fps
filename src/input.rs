@@ -27,7 +27,7 @@ pub mod touch;
 mod tests;
 
 /// How many weapons have a key of their own ([`Action::Slot`]).
-pub const SLOTS: usize = 15;
+pub const SLOTS: usize = 16;
 
 /// Something the player can ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -463,6 +463,7 @@ const SLOT_KEYS: [KeyCode; SLOTS] = [
     KeyCode::Backspace,
     KeyCode::Backslash,
     KeyCode::BracketRight,
+    KeyCode::BracketLeft,
 ];
 
 /// Something an action can be on.

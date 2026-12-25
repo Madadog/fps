@@ -5,8 +5,9 @@
 //! ([`crate::energy`]), the shotgun, the machine gun, the railgun, rockets
 //! and grenades ([`crate::explosives`]), the gravity gun
 //! ([`crate::gravity`]), the sword ([`crate::sword`]), the bow
-//! ([`crate::bow`]), the hammer (swung as the sword is) or the ball and
-//! chain cannon ([`crate::chain`]), of those the player carries: at first the pistol and
+//! ([`crate::bow`]), the hammer (swung as the sword is), the ball and
+//! chain cannon ([`crate::chain`]) or demolition charges
+//! ([`crate::charges`]), of those the player carries: at first the pistol and
 //! the gravity gun; the settings add more, and so does walking over one
 //! spawned from the menu ([`crate::pickups`]). The guns are hitscan along
 //! the crosshair, stopped by walls, cubes (which they knock about) and
@@ -88,13 +89,14 @@ pub enum Weapon {
     Bow,
     Hammer,
     Chain,
+    Charges,
     /// The spawn tool: what's picked in the spawn menu, put down (or used)
     /// with the trigger ([`crate::spawn`]).
     Spawner,
 }
 
 impl Weapon {
-    pub const ALL: [Weapon; 15] = [
+    pub const ALL: [Weapon; 16] = [
         Weapon::Empty,
         Weapon::Gun,
         Weapon::Javelin,
@@ -109,6 +111,7 @@ impl Weapon {
         Weapon::Bow,
         Weapon::Hammer,
         Weapon::Chain,
+        Weapon::Charges,
         Weapon::Spawner,
     ];
     pub fn name(self) -> &'static str {
@@ -127,6 +130,7 @@ impl Weapon {
             Weapon::Bow => "Bow",
             Weapon::Hammer => "Hammer",
             Weapon::Chain => "Ball and chain cannon",
+            Weapon::Charges => "Demolition charges",
             Weapon::Spawner => "Spawn tool",
         }
     }
@@ -148,6 +152,7 @@ impl Weapon {
             Weapon::Bow => "Bow",
             Weapon::Hammer => "Hammer",
             Weapon::Chain => "Chain",
+            Weapon::Charges => "Charges",
             Weapon::Spawner => "Spawn",
         }
     }
@@ -169,6 +174,7 @@ impl Weapon {
             Weapon::Bow => "Hold to draw, let go to shoot: the further drawn, the faster and harder the arrow",
             Weapon::Hammer => "Swung as the sword is, but heavier: slower, hitting harder, and knocking whoever it hits ten times as far",
             Weapon::Chain => "Fires an iron ball on a chain; {alt} winds the chain in, drawing you to the ball (or, both ways, the two together)",
+            Weapon::Charges => "Thrown, one a click, and stuck to whatever they land on, moving or not; {alt} sets off every one that's out, the first thrown first",
             Weapon::Spawner => "{Fire} puts down what's picked, or uses the tool picked; {alt} opens its menu, to pick another",
         }
     }
@@ -183,10 +189,10 @@ impl Weapon {
     }
 
     /// Right click does something with it in hand (rides the javelin, calls
-    /// back energy balls, picks things up, winds the chain in, opens the
-    /// spawn tool's menu), rather than spawn.
+    /// back energy balls, picks things up, winds the chain in, sets off the
+    /// charges, opens the spawn tool's menu), rather than spawn.
     pub fn uses_right_click(self) -> bool {
-        matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Chain | Weapon::Spawner)
+        matches!(self, Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Chain | Weapon::Charges | Weapon::Spawner)
     }
 
     /// Its clip, if it has one (with reloading on): how many rounds it
@@ -213,6 +219,7 @@ impl Weapon {
             Weapon::Rail => Some(Ammo::Cells),
             Weapon::Rocket => Some(Ammo::Rockets),
             Weapon::Grenade => Some(Ammo::Grenades),
+            Weapon::Charges => Some(Ammo::Charges),
             Weapon::Empty | Weapon::Javelin | Weapon::Energy | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer | Weapon::Chain | Weapon::Spawner => None,
         }
     }
@@ -224,7 +231,7 @@ impl Weapon {
     pub fn zoom(self, s: &PlayerSettings) -> Option<f32> {
         match self {
             Weapon::Rail => Some(s.scope_zoom),
-            Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rocket | Weapon::Grenade | Weapon::Energy | Weapon::Bow | Weapon::Javelin | Weapon::Chain => {
+            Weapon::Gun | Weapon::Shotgun | Weapon::Smg | Weapon::Rocket | Weapon::Grenade | Weapon::Energy | Weapon::Bow | Weapon::Javelin | Weapon::Chain | Weapon::Charges => {
                 Some(s.aim_zoom)
             }
             Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Spawner => None,
@@ -262,10 +269,11 @@ pub enum Ammo {
     Cells,
     Rockets,
     Grenades,
+    Charges,
 }
 
 impl Ammo {
-    pub const ALL: [Ammo; 5] = [Ammo::Bullets, Ammo::Shells, Ammo::Cells, Ammo::Rockets, Ammo::Grenades];
+    pub const ALL: [Ammo; 6] = [Ammo::Bullets, Ammo::Shells, Ammo::Cells, Ammo::Rockets, Ammo::Grenades, Ammo::Charges];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -274,6 +282,7 @@ impl Ammo {
             Ammo::Cells => "cells",
             Ammo::Rockets => "rockets",
             Ammo::Grenades => "grenades",
+            Ammo::Charges => "charges",
         }
     }
 
@@ -286,6 +295,7 @@ impl Ammo {
             Ammo::Cells => (8, 30, 4),
             Ammo::Rockets => (8, 30, 4),
             Ammo::Grenades => (8, 30, 4),
+            Ammo::Charges => (6, 20, 3),
         }
     }
 }
@@ -317,7 +327,7 @@ pub(crate) const RELOAD_SOUND: f32 = 0.33;
 #[derive(Resource)]
 pub struct Arsenal {
     /// Per [`Ammo`]: what's carried besides what's loaded (the reserve).
-    pub ammo: [u32; 5],
+    pub ammo: [u32; Ammo::ALL.len()],
     /// Per [`Weapon`]: what's loaded in its clip.
     pub clip: [u32; Weapon::ALL.len()],
     /// The weapon in hand is being reloaded: how long until it's done (the
@@ -600,6 +610,8 @@ fn frame_names(weapon: Weapon) -> Vec<String> {
         Weapon::Bow => ["idle", "draw_1", "draw_2", "draw_3", "loose"].iter().map(|f| format!("bow_{f}")).collect(),
         // And one with the ball out (none in its mouth).
         Weapon::Chain => fire("chain").into_iter().chain(["chain_out".to_string()]).collect(),
+        // (The next in hand; out of it, thrown; the hand empty.)
+        Weapon::Charges => fire("charge"),
         Weapon::Spawner => fire("spawner"),
     }
 }
@@ -631,7 +643,7 @@ impl Plugin for CombatPlugin {
             .add_systems(
             Update,
             (
-                (reset, javelin::reset, energy::reset, sword::reset, bow::reset, crate::chain::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
+                (reset, javelin::reset, energy::reset, sword::reset, bow::reset, crate::chain::reset, crate::charges::reset).run_if(resource_exists_and_changed::<CurrentWorld>),
                 switch_weapon,
                 reload,
                 fire,
@@ -641,10 +653,12 @@ impl Plugin for CombatPlugin {
                 sword::wield,
                 bow::wield,
                 crate::chain::wield,
+                crate::charges::wield,
                 javelin::fly,
                 energy::fly,
                 explosives::fly,
                 bow::fly,
+                crate::charges::fly,
                 explosives::detonate,
                 enemies::split_centipedes,
                 suffer,
@@ -1033,6 +1047,7 @@ fn sprite_muzzle(weapon: Weapon) -> Vec2 {
         Weapon::Grenade => Vec2::new(18.3, 13.5),
         Weapon::Gravity => Vec2::new(19.2, 15.6),
         Weapon::Chain => Vec2::new(11.0, 6.5),
+        Weapon::Charges => Vec2::new(17.0, 13.0),
         Weapon::Spawner => Vec2::new(17.0, 14.5),
         _ => Vec2::new(25.0, 15.0),
     }
@@ -1364,6 +1379,9 @@ pub fn recoil(weapon: Weapon) -> (f32, f32) {
         Weapon::Grenade => (1.8, 3.2),
         Weapon::Gravity => (1.6, 2.0),
         Weapon::Chain => (2.0, 3.8),
+        // (Its pictures, and the next one's coming up, for as long as it is
+        // till that can be thrown.)
+        Weapon::Charges => (2.4, 2.2),
         _ => (1.0, 1.5),
     }
 }
@@ -2047,18 +2065,19 @@ mod tests {
         assert_eq!((a.add(Ammo::Rockets, pack), a.add(Ammo::Rockets, pack)), (1, 0));
         // Back to life with at least what there was to start with, and
         // every clip full.
-        a.ammo = [0, 500, 0, 0, 0];
+        a.ammo = [0, 500, 0, 0, 0, 0];
         a.clip[Weapon::Rail as usize] = 1;
         a.reloading = Some(1.0);
         a.top_up();
-        assert_eq!(a.ammo, [80, 500, 8, 8, 8]);
+        assert_eq!(a.ammo, [80, 500, 8, 8, 8, 6]);
         assert_eq!((a.loaded(Weapon::Rail), a.reloading), (Some(4), None));
         for ammo in Ammo::ALL {
             let (start, most, pack) = ammo.amounts();
             assert!(start <= most && pack <= start && Weapon::ALL.iter().any(|w| w.ammo() == Some(ammo)), "{ammo:?}");
         }
-        // Every weapon that uses something has a clip, and none else.
-        assert!(Weapon::ALL.iter().all(|w| w.ammo().is_some() == w.clip().is_some()));
+        // Every weapon that uses something has a clip, and none else (but
+        // for charges, thrown by hand).
+        assert!(Weapon::ALL.iter().all(|w| w.ammo().is_some() == (w.clip().is_some() || *w == Weapon::Charges)));
     }
 
     /// Time going by for `w` in hand, `seconds` of it in steps of 1/60 s:

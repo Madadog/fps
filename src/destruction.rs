@@ -17,7 +17,8 @@
 //! All of it can be turned off ([`PlayerSettings::destruction`]), or the
 //! world's own ground and walls or what's built kept whole on their own.
 //! It's off in the minigames, whose courses are to be the same for
-//! everyone, and in the tutorial.
+//! everyone (but for the one that's all about it: [`crate::demolition`]),
+//! and in the tutorial.
 //!
 //! It's kept cheap by doing little at once: [`EACH`] bites a frame, the
 //! rest a frame or two later (nobody can tell, in the smoke), and none for
@@ -72,6 +73,11 @@ impl Wounds {
         if !had && self.queue.len() < WAITING {
             self.queue.push_back((at, radius));
         }
+    }
+
+    /// Whether there are bites still to be taken.
+    pub fn waiting(&self) -> bool {
+        !self.queue.is_empty()
     }
 }
 
@@ -281,7 +287,7 @@ fn fall(commands: &mut Commands, meshes: &mut Assets<Mesh>, assets: Option<&Prop
     let whole = Shape::of(loose.buf);
     let pieces = if n == 1 { vec![(whole, middle, big * 0.5)] } else { whole.shatter(n, seed, loose.inner) };
     for (piece, at, half) in pieces {
-        let mesh = meshes.add(piece.mesh());
+        let mesh = meshes.add(piece.textured_as_the_world().mesh());
         let vel = Vec3::new(rand(), rand() * 0.3, rand()) * 0.7 + (at - middle) * 0.25;
         let spin = Vec3::new(rand(), rand(), rand()) * 0.9;
         let life = LIE.0 * (0.8 + 0.2 * rand());

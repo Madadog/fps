@@ -495,7 +495,7 @@ fn load(
 fn warm_up(
     mut commands: Commands,
     assets: Res<EffectAssets>,
-    shells: Option<Res<ShellAssets>>,
+    (shells, charges): (Option<Res<ShellAssets>>, Option<Res<crate::charges::ChargeLook>>),
     camera: Single<Entity, With<MainCamera>>,
 ) {
     let tiny = Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(1e-4));
@@ -508,7 +508,7 @@ fn warm_up(
     for bit in &assets.bits {
         commands.spawn((Mesh3d(assets.bit.clone()), MeshMaterial3d(bit.clone()), tiny, ChildOf(*camera)));
     }
-    for look in shells.iter().flat_map(|s| s.looks()) {
+    for look in shells.iter().flat_map(|s| s.looks()).chain(charges.iter().flat_map(|c| c.looks())) {
         commands.spawn((look, tiny, ChildOf(*camera)));
     }
 }

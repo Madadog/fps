@@ -52,14 +52,29 @@
 //! time limit, or goes on until the player's killed. For whoever's out
 //! of the hall a great ball comes, through everything, faster and faster
 //! ([`DOOM`]): its touch kills.
+//!
+//! Demolition: a building of pieces ([`crate::demolition`]: a few to pick
+//! from) stands on open ground, and the player has so many demolition
+//! charges ([`crate::charges`]) to bring it down with. It's over when the
+//! last has gone off and what it did has been done ([`SETTLED`]), or
+//! there's nothing left standing, or they say so (the key that reloads).
+//! What counts is how much of it's gone, then how few charges that took,
+//! then how little time; it's won with [`DOWN`] per cent of it down.
+//! Whoever's killed has lost, whatever's come down: the blasts hurt the
+//! one who set them off too. It's the one minigame in which the world
+//! breaks ([`crate::destruction`]).
 
 use bevy::prelude::*;
 
 use crate::input::{Action, Keys};
+use crate::charges::Charges;
 use crate::collision::CollisionWorld;
 use std::path::PathBuf;
 
-use crate::combat::{Combat, Weapon, WeaponSet};
+use crate::combat::{Ammo, Arsenal, Combat, Weapon, WeaponSet};
+use crate::demolition::{self, Design};
+use crate::destruction::Wounds;
+use crate::edit::{self, Edits};
 use crate::enemies::{self, Brain, Creature, CreatureAssets, CreatureRng, CreatureSet, EnemySettings, Side, Species, Who};
 use crate::effects::{Burst, Effects};
 use crate::explosives::{self, ShellAssets, ShellKind};
@@ -69,7 +84,7 @@ use crate::models::JavelinLook;
 use crate::modes::{Match, Mode, ModeSettings};
 use crate::player::{HALF, MoveMode, Player, PlayerSet, RADIUS};
 use crate::procedural::additions::{Addition, Plan};
-use crate::procedural::{self, Biome, FlatSettings, Kind, Mat, PlanetoidSettings, Shell, TerrainSettings, TerrainStyle};
+use crate::procedural::{self, Biome, FlatSettings, Kind, Mat, PlanetoidSettings, Shell, Surface, TerrainSettings, TerrainStyle};
 use crate::physics::{PhysicsSettings, Shape, Stuff};
 use crate::props::{PhysicsSet, Prop, PropAssets, Props};
 use crate::sfx::{Sfx, Sound};
@@ -108,6 +123,12 @@ const HARM: (f32, f32) = (30.0, 40.0);
 /// shown (s): whoever was killed has fallen a little by then, away from
 /// what did it, not still standing as they were.
 pub const PAUSE: f32 = 0.1;
+/// Demolition's over this long after the last bite's been taken (s: what
+/// was cut loose has come down by then), with nothing left to throw or
+/// nothing left standing; and it's won with so much of the building brought
+/// down (per cent).
+const SETTLED: f32 = 3.2;
+pub const DOWN: u32 = 80;
 /// Rocket golf: how far apart the planetoids are (m: as far as the World
 /// page's slider goes), how hard a blast throws (m/s: likewise), and how
 /// long the opening looks at the goal, then takes to fly to the player's
@@ -394,6 +415,8 @@ pub struct Settings {
     pub chopsticks: Chopsticks,
     pub crates: Crates,
     pub marbles: Marbles,
+    /// What Demolition's is to bring down.
+    pub demolition: Design,
     /// Rocket golf opens with a look at the goal.
     pub intro: bool,
 }
@@ -404,6 +427,7 @@ impl Default for Settings {
             chopsticks: Chopsticks { width: 5.0, height: 3.0, timed: true, time: 60.0, walkers: 4, distance: 18.0 },
             crates: Crates { timed: true, time: 60.0, platform: 10.0, size: 1.0, density: 2.0, fragments: false },
             marbles: Marbles { timed: true, time: 60.0, arena: 24.0, height: 8.0, ramp: 2.0, tubes: 3, size: 1.6, speed: 14.0, rate: 1.0, aimed: 0.5, vanish: true, persist: 12.0, most: 40, ramped: true, bounce: 0.3, turrets: false, turret_count: 2, turret_rate: 0.5, turret_speed: 16.0, turret_size: 1.0, lane: false, sided: true },
+            demolition: Design::default(),
             intro: true,
         }
     }
@@ -531,6 +555,10 @@ pub fn tailored(mode: &ModeSettings, s: &MazeSettings) -> Option<MazeSettings> {
         Mode::Marbles => {
             p.kind = Kind::Flat;
             p.flat = mode.mini.marbles.kept().hall();
+        }
+        Mode::Demolition => {
+            p.kind = Kind::Flat;
+            p.flat = FlatSettings { width: demolition::GROUND, length: demolition::GROUND, surface: Surface::Grass, walls: false, ceiling: false, ..FlatSettings::default() };
         }
         _ => {}
     }
@@ -675,29 +703,39 @@ pub fn dress(mode: &ModeSettings, w: &mut procedural::World, seed: u64) {
                 w.start = start;
             }
         }
+        // (The building's in the middle, put up once the game's begun: far
+        // enough back from it to see all of it.)
+        Mode::Demolition => {
+            if let Some(start) = w.nav.nearest(Vec3::Z * demolition::OFF) {
+                (w.start, w.facing) = (start, Vec3::NEG_Z);
+            }
+        }
         _ => {}
     }
 }
 
 /// How a minigame came out: won or lost, after how long (s), with how
-/// many rockets fired (rocket golf), and where that put it on its board
-/// (0: the best yet; none: not on it).
+/// many rockets fired (rocket golf) or charges thrown (demolition), how
+/// much was brought down (demolition, per cent), and where that put it on
+/// its board (0: the best yet; none: not on it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Outcome {
     pub won: bool,
     pub time: f32,
     pub rockets: u32,
+    pub down: u32,
     pub place: Option<usize>,
     /// Lost by falling off (raining crates).
     pub fell: bool,
-    /// Lost out of bounds: to what comes for whoever leaves.
+    /// Lost out of bounds: to what comes for whoever leaves (or, at
+    /// demolition, killed: nothing else kills there but the charges).
     pub cursed: bool,
 }
 
 /// A board of best results: one for each of Chopsticks' [`Preset`]s, one
 /// for Chopsticks with no time limit set up any other way, one for raining
-/// crates with no time limit, rocket golf's, and one for marbles with no
-/// time limit.
+/// crates with no time limit, rocket golf's, one for marbles with no time
+/// limit, and one for each [`Design`] demolition has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Board {
     Standard,
@@ -709,10 +747,28 @@ pub enum Board {
     Golf,
     Marbles,
     Alley,
+    Tower,
+    Chimney,
+    CarPark,
+    Keep,
 }
 
 impl Board {
-    pub const ALL: [Board; 9] = [Board::Standard, Board::Hard, Board::Grudge, Board::Impossible, Board::Chopsticks, Board::Crates, Board::Golf, Board::Marbles, Board::Alley];
+    pub const ALL: [Board; 13] = [
+        Board::Standard,
+        Board::Hard,
+        Board::Grudge,
+        Board::Impossible,
+        Board::Chopsticks,
+        Board::Crates,
+        Board::Golf,
+        Board::Marbles,
+        Board::Alley,
+        Board::Tower,
+        Board::Chimney,
+        Board::CarPark,
+        Board::Keep,
+    ];
 
     /// What it's called where they're saved.
     fn key(self) -> &'static str {
@@ -726,6 +782,10 @@ impl Board {
             Board::Golf => "golf",
             Board::Marbles => "marbles",
             Board::Alley => "alley",
+            Board::Tower => "tower",
+            Board::Chimney => "chimney",
+            Board::CarPark => "carpark",
+            Board::Keep => "keep",
         }
     }
 
@@ -741,21 +801,25 @@ impl Board {
     }
 
     /// Whether `a` goes above `b` on it: fewer rockets to the goal, or as
-    /// many in less time; on the others, lasting longer.
+    /// many in less time; more brought down, or as much with fewer charges,
+    /// or in less time; on the others, lasting longer.
     fn better(self, a: Entry, b: Entry) -> bool {
         match self {
             Board::Golf => a.rockets < b.rockets || (a.rockets == b.rockets && a.time < b.time),
+            Board::Tower | Board::Chimney | Board::CarPark | Board::Keep => b.down.cmp(&a.down).then(a.rockets.cmp(&b.rockets)).then(a.time.total_cmp(&b.time)).is_lt(),
             _ => a.time > b.time,
         }
     }
 }
 
-/// A result on a board: how long it took, or was lasted (s), and with how
-/// many rockets (rocket golf).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A result on a board: how long it took, or was lasted (s); with how
+/// many rockets (rocket golf) or charges (demolition); and how much was
+/// brought down (demolition, per cent).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Entry {
     pub time: f32,
     pub rockets: u32,
+    pub down: u32,
 }
 
 /// The boards, the best first on each, [`Records::KEPT`] at most: saved to
@@ -797,13 +861,15 @@ impl Records {
         Records { boards, file: Some(file) }
     }
 
-    /// As saved: a line for each result, its board's name, its time and
-    /// its rockets, each board's in order.
+    /// As saved: a line for each result, its board's name, its time, its
+    /// rockets and, if anything was, how much was brought down, each
+    /// board's in order.
     fn written(&self) -> String {
         let mut text = String::new();
         for board in Board::ALL {
             for e in self.board(board) {
-                text += &format!("{} {} {}\n", board.key(), e.time, e.rockets);
+                let down = if e.down > 0 { format!(" {}", e.down) } else { String::new() };
+                text += &format!("{} {} {}{down}\n", board.key(), e.time, e.rockets);
             }
         }
         text
@@ -817,8 +883,9 @@ impl Records {
             let mut words = line.split_whitespace();
             let (Some(key), Some(time), Some(rockets)) = (words.next(), words.next(), words.next()) else { continue };
             let (Some(board), Ok(time), Ok(rockets)) = (Board::ALL.into_iter().find(|b| b.key() == key), time.parse::<f32>(), rockets.parse::<u32>()) else { continue };
+            let down = words.next().and_then(|w| w.parse::<u32>().ok()).unwrap_or(0).min(100);
             if time.is_finite() && time >= 0.0 {
-                read.place(board, Entry { time, rockets });
+                read.place(board, Entry { time, rockets, down });
             }
         }
         read.boards
@@ -830,7 +897,7 @@ impl Records {
     pub fn full() -> Records {
         let mut full = Records::default();
         for board in Board::ALL {
-            full.boards[board as usize] = vec![Entry { time: 3599.9, rockets: 1234 }; Records::KEPT];
+            full.boards[board as usize] = vec![Entry { time: 3599.9, rockets: 1234, down: 100 }; Records::KEPT];
         }
         full
     }
@@ -932,8 +999,9 @@ fn fair(s: &mut PlayerSettings, physics: &mut PhysicsSettings, enemies: &mut Ene
 
 /// What the player plays `mode` with: nothing in hand; or a rocket
 /// launcher alone, never empty, its blasts as hard as they go and harmless
-/// to them (as landings are: they come down from a long way up). And the
-/// time of day, its own.
+/// to them (as landings are: they come down from a long way up); or
+/// demolition charges alone, and a world that breaks. And the time of day,
+/// its own.
 fn equip(mode: Mode, s: &mut PlayerSettings) {
     // (Every one begins at the time of day the game starts with, and the
     // time goes round from there, a day as long as it is then.)
@@ -943,6 +1011,10 @@ fn equip(mode: Mode, s: &mut PlayerSettings) {
         Mode::Golf => {
             (s.carried, s.weapon) = (vec![Weapon::Rocket], Weapon::Rocket);
             (s.blast_push, s.self_damage, s.unlimited_ammo, s.fall_damage) = (BLAST, 0.0, true, 0.0);
+        }
+        Mode::Demolition => {
+            (s.carried, s.weapon) = (vec![Weapon::Charges], Weapon::Charges);
+            (s.destruction, s.break_ground, s.break_built, s.collapse) = (true, true, true, true);
         }
         _ => (s.carried, s.weapon) = (Vec::new(), Weapon::Empty),
     }
@@ -982,6 +1054,7 @@ pub struct Play {
     chopsticks: Option<Chopsticks>,
     crates: Option<Crates>,
     marbles: Option<Marbles>,
+    pub demolition: Option<Demolition>,
     /// The balls in play, the oldest first; and how many the turrets are
     /// owed (part of one).
     rolling: Vec<Marble>,
@@ -998,6 +1071,29 @@ pub struct Play {
     /// Until the walkers are next reminded who they're after (s).
     remind: f32,
     loadout: Option<Loadout>,
+}
+
+/// A game of Demolition: what's to come down; how much of it there was
+/// (m³: 0, before it's up), and how much of that's gone (0 to 1); how
+/// many bites had been taken out of the world when that was last reckoned;
+/// how long it's been with nothing going on (s), and whether it may be
+/// called done now; and that it's done.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Demolition {
+    pub design: Design,
+    whole: f32,
+    pub gone: f32,
+    taken: u32,
+    quiet: f32,
+    pub idle: bool,
+    done: bool,
+}
+
+impl Demolition {
+    /// How much of it's been brought down, per cent.
+    pub fn down(&self) -> u32 {
+        (self.gone * 100.0 + 0.5) as u32
+    }
 }
 
 impl Play {
@@ -1019,7 +1115,8 @@ impl Play {
         };
         let out = if self.out > 0.0 { format!(", out {:.1} s", self.out) } else { String::new() };
         let out = if self.flown > 0.0 { format!("{out}, flown {:.1} m", self.flown) } else { out };
-        format!("{:?}: {state}, {} falling, {rockets} rockets{out}", self.mode, self.falling.len() + self.rolling.len())
+        let down = self.demolition.map_or(String::new(), |d| format!(", {} {}% down", d.design.name(), d.down()));
+        format!("{:?}: {state}, {} falling, {rockets} rockets{out}{down}", self.mode, self.falling.len() + self.rolling.len())
     }
 }
 
@@ -1040,6 +1137,7 @@ impl Plugin for MinigamePlugin {
             .add_systems(Update, confine.in_set(PlayerSet).after(crate::player::movement).before(crate::player::update_camera))
             .add_systems(Update, restore.after(crate::global_keys).before(crate::regenerate))
             .add_systems(Update, begin.run_if(resource_exists_and_changed::<CurrentWorld>).after(crate::regenerate).before(WeaponSet))
+            .add_systems(Update, demolish.run_if(|play: Res<Play>| play.demolition.is_some()).after(begin).after(edit::work).after(WeaponSet).before(run))
             .add_systems(Update, run.after(begin).after(WeaponSet).after(CreatureSet).after(PhysicsSet));
     }
 }
@@ -1136,8 +1234,65 @@ fn begin(
                 commands.spawn((Mesh3d(barrel.clone()), MeshMaterial3d(steel.clone()), along, ChildOf(turns)));
             }
         }
+        Mode::Demolition => {
+            let design = mode.mini.demolition;
+            (play.demolition, play.board) = (Some(Demolition { design, ..default() }), Some(design.board()));
+        }
         _ => {}
     }
+}
+
+/// Demolition: the building put up and its charges handed over as the game
+/// begins (once the last world's pieces have been forgotten, and what the
+/// player carries is as a new world has it), and how much of it's gone
+/// reckoned as bites are taken out of it; until it's done.
+#[allow(clippy::too_many_arguments)]
+fn demolish(
+    mut commands: Commands,
+    time: Res<Time>,
+    keys: Keys,
+    game: Res<GameState>,
+    settings: Res<PlayerSettings>,
+    current: Option<Res<CurrentWorld>>,
+    mut play: ResMut<Play>,
+    mut arsenal: ResMut<Arsenal>,
+    (charges, wounds): (Res<Charges>, Res<Wounds>),
+    (mut world, mut edits, mut meshes): (ResMut<CollisionWorld>, ResMut<Edits>, ResMut<Assets<Mesh>>),
+    assets: Option<Res<crate::MazeAssets>>,
+) {
+    let over = play.over.is_some();
+    let Some(d) = play.demolition.as_mut().filter(|_| !over) else { return };
+    if current.is_none_or(|c| c.is_changed()) {
+        return;
+    }
+    let given = d.design.charges();
+    if d.whole <= 0.0 {
+        let Some(assets) = assets else { return };
+        for plan in d.design.pieces(Vec3::ZERO) {
+            edit::put_up(&mut edits, plan, &mut world, &assets, &mut commands, &mut meshes);
+        }
+        arsenal.ammo[Ammo::Charges as usize] = given;
+        d.whole = demolition::standing(&world, Vec3::ZERO);
+        return;
+    }
+    if !game.simulating() {
+        return;
+    }
+    // (No more than were given, whatever's been put down and picked up.)
+    let left = given.saturating_sub(charges.thrown);
+    if arsenal.ammo[Ammo::Charges as usize] > left {
+        arsenal.ammo[Ammo::Charges as usize] = left;
+    }
+    if d.taken != wounds.taken {
+        (d.taken, d.quiet) = (wounds.taken, 0.0);
+        d.gone = (1.0 - demolition::standing(&world, Vec3::ZERO) / d.whole).clamp(0.0, 1.0);
+    }
+    let busy = charges.out > 0 || wounds.waiting();
+    d.quiet = if busy { 0.0 } else { d.quiet + time.delta_secs().min(0.05) };
+    let spent = left == 0 && !settings.unlimited_ammo;
+    d.idle = charges.thrown > 0 && !busy;
+    let called = d.idle && game.aiming() && keys.just_pressed(Action::Reload);
+    d.done = called || (spent || d.down() >= 100) && d.quiet > SETTLED;
 }
 
 /// Chopsticks: the player kept in the box, whose open front stops nothing
@@ -1196,7 +1351,7 @@ fn run(
     (mut props, assets, mut meshes): (ResMut<Props>, Option<Res<PropAssets>>, ResMut<Assets<Mesh>>),
     (physics, cfg, mut turrets): (Res<PhysicsSettings>, Res<EnemySettings>, Query<(&Turret, &mut Transform)>),
     (mut sfx, mut sky, mut effects): (ResMut<Sfx>, ResMut<Sky>, ResMut<Effects>),
-    (mut world, look, shells): (ResMut<CollisionWorld>, Option<Res<JavelinLook>>, Option<Res<ShellAssets>>),
+    (mut world, look, shells, thrown): (ResMut<CollisionWorld>, Option<Res<JavelinLook>>, Option<Res<ShellAssets>>, Option<Res<Charges>>),
     mut creatures: Query<&mut Creature>,
     boxes: Query<&Prop>,
 ) {
@@ -1263,8 +1418,8 @@ fn run(
             }
         }
         if let (None, Some(time)) = (play.over, game.won) {
-            let place = play.board.filter(|_| game.helped().is_none()).and_then(|b| records.enter(b, Entry { time, rockets: combat.rockets }));
-            play.over = Some(Outcome { won: true, time, rockets: combat.rockets, place, fell: false, cursed: false });
+            let place = play.board.filter(|_| game.helped().is_none()).and_then(|b| records.enter(b, Entry { time, rockets: combat.rockets, down: 0 }));
+            play.over = Some(Outcome { won: true, time, rockets: combat.rockets, down: 0, place, fell: false, cursed: false });
         }
         return;
     }
@@ -1278,13 +1433,18 @@ fn run(
         let mut over = None;
         // (Fallen, not flown down there: that has its own end.)
         let fell = (play.mode == Mode::Crates || play.marbles.is_some_and(|c| c.lane)) && player.pos.y < -4.0 && player.mode == MoveMode::Walk;
-        if died || fell {
+        if let Some(d) = play.demolition.filter(|d| died || d.done) {
+            // (Killed, it's nothing, however much came down.)
+            let (down, rockets) = (d.down(), thrown.map_or(0, |c| c.thrown));
+            let place = play.board.filter(|_| !died && game.helped().is_none()).and_then(|b| records.enter(b, Entry { time: elapsed, rockets, down }));
+            over = Some(Outcome { won: !died && down >= DOWN, time: elapsed, rockets, down, place, fell: false, cursed: died });
+        } else if died || fell {
             // (With no limit, however long it was is what counts; not
             // for whoever flew, or used the spawn menu.)
-            let place = play.board.filter(|_| game.helped().is_none()).and_then(|b| records.enter(b, Entry { time: elapsed, rockets: 0 }));
-            over = Some(Outcome { won: false, time: elapsed, rockets: 0, place, fell: fell && !died, cursed: player.hunted });
+            let place = play.board.filter(|_| game.helped().is_none()).and_then(|b| records.enter(b, Entry { time: elapsed, ..default() }));
+            over = Some(Outcome { won: false, time: elapsed, rockets: 0, down: 0, place, fell: fell && !died, cursed: player.hunted });
         } else if play.limit.is_some_and(|limit| elapsed >= limit) {
-            over = Some(Outcome { won: true, time: elapsed, rockets: 0, place: None, fell: false, cursed: false });
+            over = Some(Outcome { won: true, time: elapsed, rockets: 0, down: 0, place: None, fell: false, cursed: false });
         }
         if let Some(outcome) = over {
             // (Its end's shown a moment on: [`PAUSE`].)
@@ -1753,14 +1913,14 @@ mod tests {
     #[test]
     fn the_best_results_are_kept_in_order_on_each_board() {
         let mut r = Records::default();
-        let lasted = |time: f32| Entry { time, rockets: 0 };
+        let lasted = |time: f32| Entry { time, ..default() };
         // Lasting longer is better: each goes where it belongs.
         assert_eq!([30.0, 20.0, 31.0, 25.0].map(|t| r.enter(Board::Standard, lasted(t))), [Some(0), Some(1), Some(0), Some(2)]);
         assert_eq!(r.board(Board::Standard).iter().map(|e| e.time).collect::<Vec<_>>(), [31.0, 30.0, 25.0, 20.0]);
         // The boards are apart.
         assert!(r.enter(Board::Hard, lasted(5.0)) == Some(0) && r.best(Board::Grudge).is_none() && r.best(Board::Crates).is_none());
         // Golf: fewer rockets, or as many sooner.
-        let holed = |rockets: u32, time: f32| Entry { time, rockets };
+        let holed = |rockets: u32, time: f32| Entry { time, rockets, down: 0 };
         assert_eq!([holed(9, 80.0), holed(10, 20.0), holed(9, 90.0), holed(9, 70.0), holed(4, 300.0)].map(|e| r.enter(Board::Golf, e)), [Some(0), Some(1), Some(1), Some(0), Some(0)]);
         assert_eq!(r.best(Board::Golf), Some(holed(4, 300.0)));
         // No more than so many are kept: the worst goes, and one worse than all of a full board isn't put on it.
@@ -1778,21 +1938,21 @@ mod tests {
         // Nothing saved yet: none, and no harm.
         let mut r = Records::kept_in(file.clone());
         assert!(Board::ALL.into_iter().all(|b| r.board(b).is_empty()));
-        r.enter(Board::Grudge, Entry { time: 12.25, rockets: 0 });
-        r.enter(Board::Grudge, Entry { time: 80.5, rockets: 0 });
-        r.enter(Board::Golf, Entry { time: 61.0, rockets: 7 });
-        r.enter(Board::Chopsticks, Entry { time: 3.0, rockets: 0 });
+        r.enter(Board::Grudge, Entry { time: 12.25, rockets: 0, down: 0 });
+        r.enter(Board::Grudge, Entry { time: 80.5, rockets: 0, down: 0 });
+        r.enter(Board::Golf, Entry { time: 61.0, rockets: 7, down: 0 });
+        r.enter(Board::Chopsticks, Entry { time: 3.0, rockets: 0, down: 0 });
         // Read back as they were (by the next run of the game).
         let back = Records::kept_in(file.clone());
         assert_eq!(back, r);
-        assert_eq!(back.board(Board::Grudge), [Entry { time: 80.5, rockets: 0 }, Entry { time: 12.25, rockets: 0 }]);
+        assert_eq!(back.board(Board::Grudge), [Entry { time: 80.5, ..default() }, Entry { time: 12.25, ..default() }]);
         // What can't be made out is left out; the rest is put in order.
         let read = Records::read("grudge 5 0\nnonsense\ngrudge 9.5 0\nwho 1 2\ngolf x 3\ngolf 30 2\ncrates -1 0\ncrates NaN 0\n");
-        assert_eq!(read[Board::Grudge as usize], [Entry { time: 9.5, rockets: 0 }, Entry { time: 5.0, rockets: 0 }]);
-        assert!(read[Board::Golf as usize] == [Entry { time: 30.0, rockets: 2 }] && read[Board::Crates as usize].is_empty());
+        assert_eq!(read[Board::Grudge as usize], [Entry { time: 9.5, ..default() }, Entry { time: 5.0, ..default() }]);
+        assert!(read[Board::Golf as usize] == [Entry { time: 30.0, rockets: 2, down: 0 }] && read[Board::Crates as usize].is_empty());
         // With nowhere to save them, they're kept all the same.
         let mut unsaved = Records::default();
-        assert_eq!(unsaved.enter(Board::Hard, Entry { time: 1.0, rockets: 0 }), Some(0));
+        assert_eq!(unsaved.enter(Board::Hard, Entry { time: 1.0, rockets: 0, down: 0 }), Some(0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2067,5 +2227,167 @@ mod tests {
         w.insert_resource(GameState { menu_open: false, frozen: true, ..default() });
         w.run_system(run).unwrap();
         assert!(!w.resource::<GameState>().used_pause);
+    }
+
+    /// A game of Demolition with `design` to bring down, up on its ground.
+    struct Works {
+        yard: crate::demolition::tests::Yard,
+        demolish: bevy::ecs::system::SystemId,
+        run: bevy::ecs::system::SystemId,
+    }
+
+    impl Works {
+        fn begun(design: Design) -> Works {
+            let mut yard = crate::demolition::tests::bare();
+            let w = &mut yard.site.w;
+            let mut settings = PlayerSettings::default().fair();
+            equip(Mode::Demolition, &mut settings);
+            w.insert_resource(settings);
+            w.insert_resource(Play { mode: Mode::Demolition, board: Some(design.board()), demolition: Some(Demolition { design, ..default() }), ..default() });
+            w.init_resource::<Records>();
+            w.init_resource::<Combat>();
+            w.init_resource::<Arsenal>();
+            w.init_resource::<Charges>();
+            w.init_resource::<PhysicsSettings>();
+            w.init_resource::<EnemySettings>();
+            w.init_resource::<Sky>();
+            let (demolish, run) = (w.register_system(demolish), w.register_system(run));
+            let mut works = Works { yard, demolish, run };
+            works.frames(4);
+            works
+        }
+
+        fn frames(&mut self, n: usize) {
+            for _ in 0..n {
+                self.yard.site.w.run_system(self.demolish).unwrap();
+                self.yard.site.w.run_system(self.run).unwrap();
+                self.yard.site.frames(1);
+            }
+        }
+
+        fn w(&mut self) -> &mut World {
+            &mut self.yard.site.w
+        }
+
+        /// So many charges thrown, and gone off as `stuck` has them.
+        fn throw(&mut self, n: u32, stuck: &[(Vec3, Vec3)]) {
+            self.w().resource_mut::<Charges>().thrown += n;
+            self.yard.blow(stuck);
+        }
+
+        fn over(&mut self) -> Option<Outcome> {
+            self.w().resource::<Play>().over
+        }
+    }
+
+    #[test]
+    fn demolition_is_won_by_what_comes_down_and_fewer_charges_for_as_much_is_better() {
+        let design = Design::Tower;
+        let way = crate::demolition::tests::worked_out(design, 1.0);
+        let mut works = Works::begun(design);
+        // It's up, with its charges to hand and nothing counted yet.
+        assert_eq!(works.w().resource::<Arsenal>().ammo[Ammo::Charges as usize], design.charges());
+        assert!(works.w().resource::<Play>().demolition.is_some_and(|d| d.whole > 50.0 && d.down() == 0));
+        works.frames(400);
+        assert!(works.over().is_none(), "over with nothing thrown");
+        // All of it down: it's over by itself, a moment on, whatever's left
+        // to throw.
+        works.throw(way.len() as u32, &way);
+        works.frames(100);
+        assert!(works.over().is_none(), "over before it's come down");
+        works.frames(130);
+        let best = works.over().expect("all down");
+        assert!(best.won && best.down >= 95 && best.rockets == way.len() as u32 && best.place == Some(0), "{best:?}");
+        // As much with one more: under it on the board. Nothing down, all
+        // thrown: lost, but on the board, at the bottom of it.
+        let records = works.w().remove_resource::<Records>().unwrap();
+        let mut again = Works::begun(design);
+        again.w().insert_resource(records);
+        again.throw(way.len() as u32 + 1, &way);
+        again.frames(230);
+        assert_eq!(again.over().map(|o| (o.won, o.place)), Some((true, Some(1))));
+        let records = again.w().remove_resource::<Records>().unwrap();
+        let mut wasted = Works::begun(design);
+        wasted.w().insert_resource(records);
+        wasted.throw(design.charges(), &way[..1]);
+        wasted.frames(100);
+        assert!(wasted.over().is_none(), "over before it's settled");
+        wasted.frames(130);
+        let worst = wasted.over().expect("nothing left to throw");
+        assert!(!worst.won && worst.down < DOWN && worst.place == Some(2), "{worst:?}");
+    }
+
+    #[test]
+    fn demolition_goes_on_while_a_charge_is_out_and_ends_when_its_called_or_whoever_plays_is_killed() {
+        let design = Design::Chimney;
+        // All thrown, one of them still out: not over, however long.
+        let mut works = Works::begun(design);
+        works.throw(design.charges(), &[]);
+        works.w().resource_mut::<Charges>().out = 1;
+        works.frames(400);
+        assert!(works.over().is_none());
+        // Killed by it: lost, and not on the board.
+        works.w().resource_mut::<Combat>().deaths = 1;
+        works.frames(1);
+        assert_eq!(works.over().map(|o| (o.won, o.cursed, o.place)), Some((false, true, None)));
+        // Called done: with some gone and some left to throw, at once; but
+        // not with nothing thrown.
+        let mut works = Works::begun(design);
+        let call = |works: &mut Works| {
+            works.w().insert_resource(ButtonInput::<KeyCode>::default());
+            works.w().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyR);
+            works.frames(1);
+            works.w().resource_mut::<ButtonInput<KeyCode>>().clear();
+            works.frames(2);
+        };
+        call(&mut works);
+        assert!(works.over().is_none());
+        works.throw(1, &crate::demolition::tests::worked_out(design, 1.0)[..1]);
+        works.frames(5);
+        call(&mut works);
+        assert!(works.over().is_some_and(|o| !o.won && o.down > 0 && o.rockets == 1 && o.place == Some(0)), "{:?}", works.over());
+        // No more than were given, whatever's picked up.
+        let mut works = Works::begun(design);
+        works.throw(2, &[]);
+        works.w().resource_mut::<Arsenal>().ammo[Ammo::Charges as usize] = 20;
+        works.frames(1);
+        assert_eq!(works.w().resource::<Arsenal>().ammo[Ammo::Charges as usize], design.charges() - 2);
+    }
+
+    #[test]
+    fn demolitions_boards_go_by_how_much_came_down_and_are_saved_with_it() {
+        let mut r = Records::default();
+        let result = |down: u32, rockets: u32, time: f32| Entry { time, rockets, down };
+        for e in [result(80, 3, 20.0), result(97, 4, 50.0), result(97, 3, 60.0), result(97, 3, 40.0), result(12, 1, 5.0)] {
+            r.place(Board::Keep, e);
+        }
+        assert_eq!(r.board(Board::Keep), [result(97, 3, 40.0), result(97, 3, 60.0), result(97, 4, 50.0), result(80, 3, 20.0), result(12, 1, 5.0)]);
+        assert!(Records::read(&r.written()) == r.boards);
+        // One saved before there was anything to bring down reads as it did.
+        assert_eq!(Records::read("golf 30 2\nkeep 9 4 250\n")[Board::Keep as usize], [result(100, 4, 9.0)]);
+        // Every design has a board of its own.
+        for (k, design) in Design::ALL.into_iter().enumerate() {
+            assert!(Design::ALL[..k].iter().all(|d| d.board() != design.board()));
+        }
+    }
+
+    #[test]
+    fn demolition_stands_on_open_ground_and_breaks_with_its_own_settings_fair() {
+        let mode = ModeSettings { mode: Mode::Demolition, ..default() };
+        let t = tailored(&mode, &MazeSettings::default()).expect("a world of its own");
+        let mut w = procedural::generate(&t.procedural, 7).expect("its world");
+        dress(&mode, &mut w, 7);
+        let start = w.nav.nodes[w.start as usize];
+        assert!((start.xz() - Vec2::Y * demolition::OFF).length() < 3.0 && w.facing == Vec3::NEG_Z && start.y.abs() < 0.1, "{start} facing {}", w.facing);
+        assert!(w.collision.iter().flatten().all(|p| p.y < 0.1), "something in the way");
+        let (mut s, mut physics, mut cfg) = (PlayerSettings { destruction: false, crater: 3.0, charge_damage: 400.0, ..default() }, PhysicsSettings::default(), EnemySettings::default());
+        fair(&mut s, &mut physics, &mut cfg);
+        equip(Mode::Demolition, &mut s);
+        let usual = PlayerSettings::default();
+        assert!(s.destruction && s.break_built && s.collapse && s.crater == usual.crater && s.charge_damage == usual.charge_damage && s.carried == [Weapon::Charges]);
+        // (Bigger craters, mid-game, are a change of the rules.)
+        let rules = s.rules();
+        s.crater = 2.0;
+        assert!(rules != s.rules());
     }
 }

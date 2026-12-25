@@ -13,10 +13,12 @@
 
 mod bow;
 mod chain;
+mod charges;
 mod combat;
 mod debug;
 mod detour;
 mod edged;
+mod demolition;
 mod destruction;
 mod edit;
 mod effects;
@@ -131,7 +133,7 @@ fn main() {
         .add_plugins((explosives::ExplosivesPlugin, gravity::GravityPlugin, pickups::PickupPlugin, sfx::SfxPlugin))
         .add_plugins((player_sprite::PlayerSpritePlugin, hands::HandsPlugin, possess::PossessPlugin, preview::PreviewPlugin, tools::ToolsPlugin))
         .add_plugins((sky::SkyPlugin, flashlight::FlashlightPlugin, shadows::ShadowsPlugin, windows::WindowsPlugin, ragdoll::RagdollPlugin))
-        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
+        .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin, charges::ChargesPlugin))
         .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin, warp_light::WarpLightPlugin))
         .add_plugins(warp_copies::WarpCopiesPlugin)
         .add_plugins((facing::FacingPlugin, modes::ModePlugin, minigames::MinigamePlugin, edged::EdgedPlugin, tutorial::TutorialPlugin, destruction::DestructionPlugin))
@@ -427,6 +429,8 @@ pub struct PlayerSettings {
     /// player's own they feel (a share: the throw is all there).
     pub rocket_damage: f32,
     pub grenade_damage: f32,
+    /// A demolition charge's, likewise ([`charges`]).
+    pub charge_damage: f32,
     pub blast_push: f32,
     pub self_damage: f32,
     /// How many times as much a shot (or a cut) through a creature's head
@@ -740,6 +744,7 @@ impl Default for PlayerSettings {
             rail_damage: 130.0,
             rocket_damage: 90.0,
             grenade_damage: 100.0,
+            charge_damage: 140.0,
             blast_push: 15.0,
             self_damage: 0.3,
             headshot: 1.5,
@@ -846,7 +851,7 @@ impl Default for PlayerSettings {
 }
 
 /// How many weapons can be carried at once (besides empty hands).
-pub const CARRY: usize = 14;
+pub const CARRY: usize = 15;
 
 impl PlayerSettings {
     /// The player has `weapon` (empty hands always).
@@ -2536,7 +2541,7 @@ mod tests {
             w.run_system_once(game_clock).unwrap();
             w.resource::<GameState>().elapsed
         };
-        for mode in [modes::Mode::Chopsticks, modes::Mode::Crates, modes::Mode::Marbles] {
+        for mode in [modes::Mode::Chopsticks, modes::Mode::Crates, modes::Mode::Marbles, modes::Mode::Demolition] {
             assert_eq!((after(mode, false), after(mode, true)), (0.1, 0.0), "{mode:?}");
         }
         // To a goal, whoever's paused it goes about all the while: the time
@@ -2547,7 +2552,7 @@ mod tests {
         for mode in [modes::Mode::Goal, modes::Mode::Golf] {
             assert_eq!((after(mode, false), after(mode, true)), (0.1, 0.1), "{mode:?}");
         }
-        assert!(modes::Mode::MINIGAMES.iter().all(|m| matches!(m, modes::Mode::Chopsticks | modes::Mode::Crates | modes::Mode::Marbles | modes::Mode::Golf)));
+        assert!(modes::Mode::MINIGAMES.iter().all(|m| matches!(m, modes::Mode::Chopsticks | modes::Mode::Crates | modes::Mode::Marbles | modes::Mode::Golf | modes::Mode::Demolition)));
     }
 
     #[test]

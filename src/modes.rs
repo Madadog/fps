@@ -117,15 +117,16 @@ pub enum Mode {
     Golf,
     Crates,
     Marbles,
+    Demolition,
 }
 
 impl Mode {
     #[cfg(test)]
-    pub const ALL: [Mode; 8] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill, Mode::Chopsticks, Mode::Golf, Mode::Crates, Mode::Marbles];
+    pub const ALL: [Mode; 9] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill, Mode::Chopsticks, Mode::Golf, Mode::Crates, Mode::Marbles, Mode::Demolition];
     /// The game modes, played in whatever world the World page makes; and
     /// the minigames.
     pub const GAMES: [Mode; 4] = [Mode::Goal, Mode::Skirmish, Mode::Flags, Mode::Hill];
-    pub const MINIGAMES: [Mode; 4] = [Mode::Chopsticks, Mode::Golf, Mode::Crates, Mode::Marbles];
+    pub const MINIGAMES: [Mode; 5] = [Mode::Chopsticks, Mode::Golf, Mode::Crates, Mode::Marbles, Mode::Demolition];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -137,6 +138,7 @@ impl Mode {
             Mode::Golf => "Rocket golf",
             Mode::Crates => "Raining crates",
             Mode::Marbles => "Marbles",
+            Mode::Demolition => "Demolition",
         }
     }
 
@@ -179,6 +181,12 @@ impl Mode {
                  Or in an alley, the tubes side by side at its far end and the balls rolled straight down it. Turrets under the \
                  ceiling, if you like, that shoot theirs at you."
             }
+            Mode::Demolition => {
+                "A building on open ground, and a handful of demolition charges to bring it down with. They stick where they land; \
+                 set them off together, from well back, as often as you like. What holds the building up is only what reaches the \
+                 ground: blow that out and all that's over it comes down. The more of it you bring down the better, then the fewer \
+                 charges you do it with."
+            }
         }
     }
 
@@ -201,6 +209,7 @@ impl Mode {
             ("crates", Mode::Crates),
             ("raining", Mode::Crates),
             ("marbles", Mode::Marbles),
+            ("demolition", Mode::Demolition),
         ];
         known.into_iter().find(|(n, _)| !name.is_empty() && n.starts_with(&name)).map(|(_, m)| m)
     }
@@ -380,7 +389,7 @@ pub enum Role {
 fn roles(mode: Mode) -> &'static [Role] {
     use Role::*;
     match mode {
-        Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates | Mode::Marbles => &[Assault],
+        Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates | Mode::Marbles | Mode::Demolition => &[Assault],
         Mode::Skirmish => &[Assault, Flank(0), Rally, Rally, Hunt, Assault, Flank(1), Rally, Defend, Assault],
         Mode::Flags => &[Assault, Flank(0), Assault, Flank(1), Rally, Rally],
         Mode::Hill => &[Assault, Assault, Flank(0), Screen, Assault, Rally, Flank(1), Assault, Rally, Screen],
@@ -917,7 +926,7 @@ impl Match {
                 Some(Order { at: spot.0, cell: spot.1, near: if by { 1.0 } else { RALLIED * 0.5 }, urgent: false, pass: by })
             });
             let order = match self.mode {
-                Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates | Mode::Marbles => None,
+                Mode::Goal | Mode::Chopsticks | Mode::Golf | Mode::Crates | Mode::Marbles | Mode::Demolition => None,
                 Mode::Skirmish => {
                     if u.pos.distance(bases[other]) < REACHED {
                         self.teams[mine].reached.insert(e);

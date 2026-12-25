@@ -1605,7 +1605,7 @@ fn joints_for(b: &Brain) -> Vec<(Option<usize>, Vec3)> {
 /// The weapons held in a fist and pointed, in the order of
 /// [`ModelAssets::arms`]: each is a frame, a part that moves as it fires and
 /// something that glows.
-pub const ARMS: [Weapon; 12] = [
+pub const ARMS: [Weapon; 13] = [
     Weapon::Gun,
     Weapon::Shotgun,
     Weapon::Smg,
@@ -1617,6 +1617,7 @@ pub const ARMS: [Weapon; 12] = [
     Weapon::Bow,
     Weapon::Hammer,
     Weapon::Chain,
+    Weapon::Charges,
     Weapon::Spawner,
 ];
 
@@ -1628,8 +1629,8 @@ fn arm(weapon: Weapon) -> Option<usize> {
 /// The end of each one's barrel, in its own frame (the grip at the origin,
 /// the barrel along -z), in the order of [`ARMS`]: the sword's point, the
 /// arrow's on the bow, the hammer's head, the ball and chain cannon's mouth,
-/// the spawn tool's dish.
-const MUZZLES: [Vec3; 12] = [
+/// the charge to be thrown, the spawn tool's dish.
+const MUZZLES: [Vec3; 13] = [
     Vec3::new(0.0, 0.032, -0.185),
     Vec3::new(0.0, 0.024, -0.375),
     Vec3::new(0.0, 0.014, -0.215),
@@ -1641,6 +1642,7 @@ const MUZZLES: [Vec3; 12] = [
     Vec3::new(0.0, 0.0, BOW_STRING - ARROW_LONG),
     Vec3::new(0.0, 0.0, -0.58),
     Vec3::new(0.0, CHAIN_BALL.y, -0.275),
+    Vec3::new(0.0, 0.03, -0.13),
     Vec3::new(0.0, 0.016, -0.24),
 ];
 
@@ -1689,7 +1691,7 @@ fn muzzle_of(weapon: Weapon) -> Vec3 {
 fn first_person_size(weapon: Weapon) -> f32 {
     match weapon {
         Weapon::Shotgun | Weapon::Rail | Weapon::Rocket => 0.72,
-        Weapon::Smg | Weapon::Grenade | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Spawner => 0.85,
+        Weapon::Smg | Weapon::Grenade | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Charges | Weapon::Spawner => 0.85,
         Weapon::Chain => 0.62,
         Weapon::Bow => 1.0,
         _ => 1.0,
@@ -1896,6 +1898,23 @@ fn arm_meshes(weapon: Weapon) -> [Mesh; 3] {
             frame.tube(drum + Vec3::new(-0.029, -0.028, 0.0), drum + Vec3::new(-0.052, -0.028, 0.0), (0.006, 0.006), 6, wood);
             moving.ball(CHAIN_BALL, Vec3::splat(CHAIN_BORE), 1, iron);
             glow.cuboid(at(y + 0.048, -0.23), Vec3::new(0.004, 0.005, 0.006), Quat::IDENTITY, Color::WHITE);
+        }
+        Weapon::Charges => {
+            // What sets them off, held by its grip: a box with a button lit
+            // on its back and an aerial up out of its side. On its front the
+            // next charge, its top this way (what moves: gone, thrown,
+            // until there's another).
+            frame.cuboid(at(0.012, -0.016), Vec3::new(0.02, 0.022, 0.036), Quat::IDENTITY, dark);
+            frame.cuboid(at(0.012, -0.056), Vec3::new(0.03, 0.028, 0.005), Quat::IDENTITY, mid);
+            grip(&mut frame, deep);
+            frame.tube(Vec3::new(0.017, 0.03, 0.006), Vec3::new(0.026, 0.135, 0.014), (0.0032, 0.002), 5, light);
+            frame.ball(Vec3::new(0.026, 0.137, 0.014), Vec3::splat(0.0055), 0, red);
+            // (Its top to whoever holds it, tipped up a little to be seen
+            // over the box.)
+            let pose = Transform::from_translation(at(0.03, -0.148)).with_rotation(Quat::from_rotation_x(FRAC_PI_2 - 0.55)).with_scale(Vec3::splat(0.52));
+            crate::charges::pack(&mut moving, pose);
+            moving.ball(pose.transform_point(crate::charges::LAMP), Vec3::splat(0.012), 1, red);
+            glow.cuboid(at(0.018, 0.021), Vec3::new(0.008, 0.006, 0.002), Quat::IDENTITY, Color::WHITE);
         }
         Weapon::Bow => {
             // Its limbs curving back from the grip to the tips; the string
@@ -2204,7 +2223,8 @@ fn loose_at_rest(weapon: Weapon) -> Option<Vec3> {
 /// How the moving part of `weapon` sits `t` seconds after a shot: the
 /// pistol's slide and the shotgun's pump back and home again, the railgun's
 /// coil up the rails, the rocket's nose gone until the next is in, the
-/// drum turning on, the gravity gun's prongs spread while it `holds`.
+/// drum turning on, the gravity gun's prongs spread while it `holds`, the
+/// charge gone till the next is brought up (if it `holds` another).
 fn moving_part(weapon: Weapon, t: f32, holds: bool) -> Transform {
     let k = kick(t);
     match weapon {
@@ -2223,6 +2243,10 @@ fn moving_part(weapon: Weapon, t: f32, holds: bool) -> Transform {
             Transform::from_xyz(0.0, 0.014 * (1.0 - spread), 0.0).with_scale(Vec3::new(spread, spread, 1.0))
         }
         Weapon::Hammer => Transform::IDENTITY,
+        Weapon::Charges => {
+            let come = smoothstep(0.16, 0.4, t);
+            if holds && come > 0.0 { Transform::from_xyz(0.0, -0.16 * (1.0 - come), 0.05 * (1.0 - come)) } else { Transform::from_scale(Vec3::splat(1e-4)) }
+        }
         _ => Transform::from_xyz(0.0, 0.0, 0.035 * k),
     }
 }
@@ -4538,9 +4562,10 @@ fn swung_tip(weapon: Weapon) -> f32 {
 }
 
 /// Whether `weapon` flashes at the muzzle as it fires (the railgun's shot
-/// is its own light, and the gravity gun's no shot at all).
+/// is its own light, and the gravity gun's no shot at all; nor's a charge
+/// thrown).
 fn flashes(weapon: Weapon) -> bool {
-    !matches!(weapon, Weapon::Rail | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer)
+    !matches!(weapon, Weapon::Rail | Weapon::Gravity | Weapon::Sword | Weapon::Bow | Weapon::Hammer | Weapon::Charges)
 }
 
 /// How far back the bow's tips come at full draw, as against where they
@@ -4790,6 +4815,8 @@ fn animate_gun(
         } else if let Ok(mut moving) = parts.get_mut(gun.moving) {
             *moving = match weapon {
                 Weapon::Chain => loaded_ball(chain.out(), settings.chain_ball),
+                // (None in hand, with none left.)
+                Weapon::Charges => moving_part(weapon, t, settings.unlimited_ammo || arsenal.left(weapon) != Some(0)),
                 _ => pose.moving.unwrap_or_else(|| moving_part(weapon, t, grip.holding())),
             };
         }

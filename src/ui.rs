@@ -13,6 +13,7 @@ use crate::sky::{SkyPreset, SkySettings};
 use crate::procedural::{Barrier, BlockShape, CityLayout, Group, IslandLayout, IslandShape, Kind, PathStyle, Preset, ProcSettings, StairPattern, Surface, TerrainStyle};
 use crate::procedural::Biome;
 use crate::combat::{Arsenal, Combat, Weapon};
+use crate::demolition::Design;
 use crate::props::DENSITY;
 use crate::enemies::{self, EnemySettings, Side, Species};
 use crate::energy::PlayerEnergy;
@@ -47,7 +48,7 @@ pub fn ui(
     current: Option<Res<CurrentWorld>>,
     mut player: ResMut<Player>,
     tracker: Res<CellTracker>,
-    (combat, arsenal, grip, chain): (Res<Combat>, Res<Arsenal>, Res<Grip>, Res<crate::chain::Chain>),
+    (combat, arsenal, grip, chain, charges): (Res<Combat>, Res<Arsenal>, Res<Grip>, Res<crate::chain::Chain>, Res<crate::charges::Charges>),
     energy: Res<PlayerEnergy>,
     mut spawn: ResMut<SpawnSettings>,
     diagnostics: Res<DiagnosticsStore>,
@@ -77,7 +78,7 @@ pub fn ui(
     // guns of its own, the player's weapons are put away.)
     if current.is_some() && possession.creature.is_none() && player.free.is_none() && !player.seat.is_some_and(|s| s.armed) {
         let balls = (energy.reserve.balls, energy.reserve.out);
-        weapon_bar(ctx, &player_settings, &combat, &arsenal, balls, &chain, &named);
+        weapon_bar(ctx, &player_settings, &combat, &arsenal, balls, (&chain, charges.out), &named);
     }
     if game.playing() && player_settings.weapon == Weapon::Gravity && driving.kind.is_none() {
         gravity_hud(ctx, grip.holding(), &named);
@@ -437,21 +438,21 @@ fn hands_hud(ctx: &egui::Context, hands: &Hands, named: &Named) {
 /// are left for those that use them: bright for a moment after a change,
 /// then faint. Energy balls in hand, how many are going round (and how many
 /// are out); the ball and chain cannon's ball, out, how much chain's out
-/// (and whether it's being wound in). Above it, for a moment, what was just
-/// picked up or has run out.
+/// (and whether it's being wound in); how many charges are out. Above it,
+/// for a moment, what was just picked up or has run out.
 fn weapon_bar(
     ctx: &egui::Context,
     settings: &crate::PlayerSettings,
     combat: &Combat,
     arsenal: &Arsenal,
     (balls, out): (u32, u32),
-    chain: &crate::chain::Chain,
+    (chain, charges): (&crate::chain::Chain, usize),
     named: &Named,
 ) {
     let weapon = settings.weapon;
-    // (Bright while the ball's out on its chain.)
+    // (Bright while the ball's out on its chain, or charges are.)
     let fade = 1.0 - 0.6 * ((combat.since_switch.min(combat.since_shot) - 1.5) / 0.6).clamp(0.0, 1.0);
-    let fade = if chain.out() && weapon == Weapon::Chain { 1.0 } else { fade };
+    let fade = if (chain.out() && weapon == Weapon::Chain) || (charges > 0 && weapon == Weapon::Charges) { 1.0 } else { fade };
     let gold = egui::Color32::from_rgb(255, 215, 119);
     // (On a touchscreen the bottom right is the buttons': it's on the left.)
     let corner = if named.1 == Device::Touch { (egui::Align2::LEFT_BOTTOM, [10.0, -10.0]) } else { (egui::Align2::RIGHT_BOTTOM, [-10.0, -10.0]) };
@@ -480,6 +481,7 @@ fn weapon_bar(
                             (Weapon::Chain, _, _) if w == weapon && chain.out() => {
                                 format!("{key} {} out {:.0} m{}", w.short(), chain.out, if chain.winding { " winding" } else { "" })
                             }
+                            (Weapon::Charges, _, _) if charges > 0 => format!("{key} {} {reserve} (+{charges} out)", w.short()),
                             (_, _, Some(clip)) => format!("{key} {} {clip}/{reserve}{reloading}", w.short()),
                             (_, Some(left), None) => format!("{key} {} {left}", w.short()),
                             _ => format!("{key} {}", w.short()),
@@ -1104,7 +1106,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                     row(ui, "Carrying", |ui| {
                         let shown = if s.weapon == Weapon::Empty { "Nothing" } else { s.weapon.name() };
                         egui::ComboBox::from_id_salt("carrying").selected_text(shown).show_ui(ui, |ui| {
-                            for w in Weapon::ALL.into_iter().filter(|w| !matches!(w, Weapon::Gravity | Weapon::Chain | Weapon::Spawner)) {
+                            for w in Weapon::ALL.into_iter().filter(|w| !matches!(w, Weapon::Gravity | Weapon::Chain | Weapon::Charges | Weapon::Spawner)) {
                                 ui.selectable_value(&mut s.weapon, w, if w == Weapon::Empty { "Nothing" } else { w.name() });
                             }
                         });
@@ -2017,13 +2019,16 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
         row(ui, "Railgun kick", |ui| {
             ui.add(egui::Slider::new(&mut p.rail_kick, 0.0..=30.0).suffix(" m/s").text("shoves you back (0: none)"));
         });
-        ui.label(egui::RichText::new("Rockets and grenades").strong());
+        ui.label(egui::RichText::new("Rockets, grenades and charges").strong());
         ui.end_row();
         row(ui, "Rocket", |ui| {
             ui.add(egui::Slider::new(&mut p.rocket_damage, 10.0..=400.0).text("at the middle of its blast"));
         });
         row(ui, "Grenade", |ui| {
             ui.add(egui::Slider::new(&mut p.grenade_damage, 10.0..=400.0).text("at the middle of its blast"));
+        });
+        row(ui, "Demolition charge", |ui| {
+            ui.add(egui::Slider::new(&mut p.charge_damage, 10.0..=400.0).text("at the middle of its blast"));
         });
         row(ui, "Blast", |ui| {
             ui.add(egui::Slider::new(&mut p.blast_push, 0.0..=40.0).suffix(" m/s").text("throws what's by it"));
@@ -2112,7 +2117,10 @@ fn weapons_page(ui: &mut egui::Ui, p: &mut PlayerSettings) {
              length, each end tugged by the other as heavy as it is; walk away and you drag the ball. Hold \
              {alt} to wind the chain in: you're drawn to the ball (over what's in the way), or it to \
              you, or both, as Retraction says, and it's caught back in the cannon once it's in reach. Putting \
-             the cannon away brings the ball back at once.",
+             the cannon away brings the ball back at once.\n\
+             Demolition charges stick to what they land on (thrown at the crosshair, if it's in reach), and go \
+             about with it if it moves. {Alt} with them in hand sets off all that are out, wherever they are, \
+             the first thrown first; nothing else does. One whose hold is blown away drops, and sticks again.",
         ))
         .small()
         .weak(),
@@ -2230,6 +2238,12 @@ fn mode_page(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records) {
     );
 }
 
+/// A result of Demolition's: how much came down, with how many charges, in
+/// how long.
+fn brought_down(e: &minigames::Entry) -> String {
+    format!("{}% with {} charge{} in {}", e.down, e.rockets, if e.rockets == 1 { "" } else { "s" }, fmt_time(e.time))
+}
+
 /// A board's results, the best first (as many as there's room for).
 fn leaderboard(ui: &mut egui::Ui, records: &Records, board: Board, title: &str) {
     ui.add_space(4.0);
@@ -2241,6 +2255,7 @@ fn leaderboard(ui: &mut egui::Ui, records: &Records, board: Board, title: &str) 
     for (k, e) in results.iter().enumerate() {
         let result = match board {
             Board::Golf => format!("{} rocket{} in {}", e.rockets, if e.rockets == 1 { "" } else { "s" }, fmt_time(e.time)),
+            Board::Tower | Board::Chimney | Board::CarPark | Board::Keep => brought_down(e),
             _ => fmt_time(e.time),
         };
         ui.label(egui::RichText::new(format!("{:>2}.  {result}", k + 1)).monospace().small());
@@ -2407,6 +2422,28 @@ fn minigame_settings(ui: &mut egui::Ui, m: &mut ModeSettings, records: &Records)
                 leaderboard(ui, records, Board::Marbles, "in the hall, with no time limit");
             }
         }
+        Mode::Demolition => {
+            let picked = &mut m.mini.demolition;
+            egui::Grid::new("demolition_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                row(ui, "Bring down", |ui| {
+                    ui.horizontal(|ui| {
+                        for design in Design::ALL {
+                            let best = records.best(design.board()).map_or("No results yet.".to_string(), |e| format!("Best: {}.", brought_down(&e)));
+                            ui.selectable_value(picked, design, design.name()).on_hover_text(format!("{}. {} charges. {best}", design.about(), design.charges()));
+                        }
+                    });
+                });
+            });
+            ui.label(egui::RichText::new(format!("{}. You have {} charges.", picked.about(), picked.charges())).small());
+            ui.label(
+                egui::RichText::new(worded(&format!(
+                    "{{Fire}} throws a charge, {{alt}} sets off all that are out. It's won with {}% down when the last has gone off; {{reload}} calls it done before that. Blasts hurt you too, and killed, you've lost.",
+                    minigames::DOWN
+                )))
+                .small(),
+            );
+            leaderboard(ui, records, picked.board(), picked.name());
+        }
         _ => {
             let c = &mut m.mini.crates;
             egui::Grid::new("crates_settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -2472,6 +2509,12 @@ fn minigame_hud(ctx: &egui::Context, play: &Play, game: &GameState, combat: &Com
                 if play.mode == Mode::Golf {
                     ui.label(egui::RichText::new(format!("{} rocket{}", combat.rockets, if combat.rockets == 1 { "" } else { "s" })).color(white));
                 }
+                if let Some(d) = play.demolition {
+                    ui.label(egui::RichText::new(format!("{} {}% down", d.design.name(), d.down())).color(if d.down() >= minigames::DOWN { egui::Color32::GOLD } else { white }));
+                    if d.idle && play.over.is_none() {
+                        ui.label(egui::RichText::new(worded("{reload}: that'll do")).color(egui::Color32::from_gray(170)));
+                    }
+                }
             });
         });
     });
@@ -2481,8 +2524,12 @@ fn minigame_hud(ctx: &egui::Context, play: &Play, game: &GameState, combat: &Com
 fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameState, play: &Play, outcome: crate::minigames::Outcome, records: &Records) {
     let time = fmt_time(outcome.time);
     let rockets = |n: u32| format!("{n} rocket{}", if n == 1 { "" } else { "s" });
+    let charges = |n: u32| format!("{n} charge{}", if n == 1 { "" } else { "s" });
     let (title, heading) = match (play.mode, outcome.won) {
         (Mode::Golf, _) => ("In the hole!", format!("Goal reached with {} in {time}", rockets(outcome.rockets))),
+        (Mode::Demolition, true) => (if outcome.down >= 100 { "Flattened!" } else { "Brought down!" }, format!("{}% of it down with {} in {time}", outcome.down, charges(outcome.rockets))),
+        (Mode::Demolition, false) if outcome.cursed => ("Too close", format!("Killed with {}% of it down", outcome.down)),
+        (Mode::Demolition, false) => ("Still standing", format!("Only {}% of it down with {}: it takes {}%", outcome.down, charges(outcome.rockets), minigames::DOWN)),
         (_, true) => ("Survived!", format!("You lasted the whole {time}")),
         (_, false) if outcome.cursed => ("Out of bounds", format!("You lasted {time}, then left")),
         (Mode::Chopsticks, false) => ("Skewered", format!("You lasted {time}")),
@@ -2493,6 +2540,7 @@ fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameSta
     // (The best on its board, if it has one.)
     let record = play.board.and_then(|b| records.best(b)).map(|e| match play.mode {
         Mode::Golf => format!("{} in {}", rockets(e.rockets), fmt_time(e.time)),
+        Mode::Demolition => brought_down(&e),
         _ => fmt_time(e.time),
     });
     let preset = play.board.and_then(|b| minigames::Preset::ALL.into_iter().find(|p| Board::chopsticks(&p.settings()) == Some(b)));
@@ -2503,6 +2551,9 @@ fn minigame_dialog(ctx: &egui::Context, s: &mut MazeSettings, game: &mut GameSta
         }
         if let Some(preset) = preset {
             ui.label(format!("Survival: {}", preset.name()));
+        }
+        if let Some(d) = play.demolition {
+            ui.label(d.design.name());
         }
         if let Some(helped) = game.helped() {
             ui.label(egui::RichText::new(if play.board.is_some() { format!("({helped}: not on the leaderboard)") } else { format!("({helped})") }).weak());
@@ -3216,7 +3267,7 @@ fn destruction_page(ui: &mut egui::Ui, p: &mut PlayerSettings, (maze, game, mode
     }
     note(
         ui,
-        "Rockets, grenades, bombers and vehicles blowing up take bites out of whatever's near: craters you can shelter in, holes to \
+        "Rockets, grenades, charges, bombers and vehicles blowing up take bites out of whatever's near: craters you can shelter in, holes to \
          shoot and climb through. The bottom of the world stays, so nobody's dropped out of it. Creatures find their way through what's \
          left. The spawn menu's Cut tool cuts neater holes, and can put them back. The minigames keep their worlds whole, but for \
          Demolition.",

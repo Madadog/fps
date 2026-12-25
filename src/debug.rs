@@ -51,7 +51,8 @@
 //!   through=0|1 right through), grow (FRAME: the trees felled grow
 //!   again then), game
 //!   (goal|skirmish|flags, or ctf: what the world's played as, see
-//!   `modes`; or a minigame, chopsticks|golf|crates|marbles, see `minigames`:
+//!   `modes`; or a minigame, chopsticks|golf|crates|marbles|demolition, see
+//!   `minigames`:
 //!   boxwidth, boxheight (m), throwers (how many walkers), distance (m),
 //!   platform (m), cratesize (m), density (crates a second over 10 x 10 m),
 //!   limit (s; 0: none, survival), intro (0: rocket golf without its
@@ -64,7 +65,8 @@
 //!   mostballs (at once), slope (0: no slope), bounce (0 to 1), alley (1:
 //!   the alley, arena its length; sided=0 for none along its sides),
 //!   turrets (how many; 0: none), turretsize (m), turretspeed (m/s),
-//!   turretrate (a second);
+//!   turretrate (a second); demolition: design (tower|chimney|carpark|keep:
+//!   what's to be brought down);
 //!   between two teams: units (how many each has, or B,R for blue
 //!   and red), initial (the share there from the start), over (s: the rest
 //!   arrive over so long), mix (kind:weight,... what they are, e.g.
@@ -77,7 +79,7 @@
 //!   are told of someone noticed; 0, no one), toughness
 //!   (how many times as much they take), health (the player's full health),
 //!   armed (their share with weapons), weapon (empty|gun|javelin|energy|shotgun|mg|rail|
-//!   rockets|grenades|gravity: the start of a name, carried from then on;
+//!   rockets|grenades|gravity|charges: the start of a name, carried from then on;
 //!   gun=0|1 also works), weapons (all, or a list: the ones carried, in
 //!   that order, as if picked up so),
 //!   gravity (unlimited, or REACH,STRENGTH, either maybe inf), steer
@@ -335,7 +337,7 @@
 //!   at that frame, e.g. face=a1@100,0,2,40@160), track (TARGET@FROM-TO,...:
 //!   kept turned to it over those frames), walk (seconds of holding W), press (KEY@FRAME,...
 //!   taps N/F/V/H/B/R/Q/M/E/P/C/T/G/X/Z/K/L/I/J/O/Y/U/Space/Esc/F5, 0-9, -, =
-//!   Backspace and Backslash; R reloads, F5 makes a new world), hold (KEY@FROM-TO,... holds
+//!   Backspace, Backslash, BracketRight and BracketLeft; R reloads, F5 makes a new world), hold (KEY@FROM-TO,... holds
 //!   W/A/S/D/Shift/Ctrl/Space and the rest over a span of frames), path
 //!   (0|1)
 //! * capture: wait (frames before the screenshot, default 90), at (exact
@@ -368,11 +370,12 @@
 //!   alive+to come, in capture the flag its points; who won; the flags, and
 //!   the last news)
 //!   mini (how a minigame stands: the time left or gone, how it ended, the
-//!   crates in the air, the rockets fired)
+//!   crates in the air, the rockets fired, how much has been brought down)
 //!   lesson (the tutorial's: which room the player's got to, the shots
 //!   that have hit the target, and what the room has switched on)
 //!   free glider rope chain (the ball and chain cannon's: in, or how much
 //!   chain's out, taut or winding, the ball's place and how far it is)
+//!   charges (demolition charges: how many are out, and thrown so far)
 //!   menus physics slowest warps (each warp's end, by entity: its middle,
 //!   which way its front faces, open or closed, its body fixed or free,
 //!   how fast it's going; and how many ends the collision world has)
@@ -1343,6 +1346,12 @@ fn apply_preset(
         if let Some(n) = shot.num("fragments") {
             mini.crates.fragments = n != 0.0;
         }
+        if let Some(v) = shot.get("design") {
+            match crate::demolition::Design::named(v) {
+                Some(d) => mini.demolition = d,
+                None => warn!("design: no such building as {v}"),
+            }
+        }
         // (One of Chopsticks' survival games, by its name's start.)
         if let Some(v) = shot.get("survival") {
             match crate::minigames::Preset::ALL.into_iter().find(|p| p.name().to_lowercase().replace("the ", "").starts_with(&v.to_lowercase())) {
@@ -2024,6 +2033,8 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "=" => KeyCode::Equal,
         "Backspace" => KeyCode::Backspace,
         "Backslash" => KeyCode::Backslash,
+        "BracketRight" => KeyCode::BracketRight,
+        "BracketLeft" => KeyCode::BracketLeft,
         "Y" => KeyCode::KeyY,
         "U" => KeyCode::KeyU,
         "F5" => KeyCode::F5,
@@ -2266,7 +2277,7 @@ fn shoot(
     current: Option<Res<CurrentWorld>>,
     diagnostics: Res<DiagnosticsStore>,
     (combat, mut arsenal, grip): (Res<Combat>, ResMut<Arsenal>, Res<Grip>),
-    (quiver, energy, readout, chain): (Res<Quiver>, Res<PlayerEnergy>, Res<PhysicsReadout>, Res<crate::chain::Chain>),
+    (quiver, energy, readout, chain, charges): (Res<Quiver>, Res<PlayerEnergy>, Res<PhysicsReadout>, Res<crate::chain::Chain>, Res<crate::charges::Charges>),
     (settings, doubles): (Res<PlayerSettings>, Res<crate::warp_copies::Doubles>),
     creature_assets: Option<Res<CreatureAssets>>,
     (cube_assets, vehicle_assets, world_assets): Makings,
@@ -2640,6 +2651,7 @@ fn shoot(
             ("glider", format!("glider {:.2?}", player.glider.map(|g| (g.airspeed, g.bank, g.attack)))),
             ("rope", format!("rope {:.2?}", player.rope.map(|r| (r.length, r.taut)))),
             ("chain", format!("chain {}", chain.shown())),
+            ("charges", format!("charges {} of {}", charges.out, charges.thrown)),
             ("menus", format!("menus {menus:.1?}")),
             ("physics", format!("physics awake {} asleep {} {:.2} ms (rapier {:.2}: broad {:.2} narrow {:.2} solver {:.2} ccd {:.2} islands {:.2}; the field's pull, last frame {:.2})", awake.0, awake.1, a.total, a.rapier, a.broad, a.narrow, a.solver, a.ccd, a.islands, props.physics.pulling)),
             ("slowest", format!("slowest {:.2}", readout.slowest)),

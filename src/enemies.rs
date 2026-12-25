@@ -2176,8 +2176,8 @@ impl Brain {
     /// balls with a full set going round.
     pub fn with_weapon(mut self, weapon: Weapon) -> Brain {
         if self.species.can_carry() {
-            // (The gravity gun's not for them.)
-            self.weapon = if matches!(weapon, Weapon::Empty | Weapon::Gravity | Weapon::Spawner) { self.species.weapon() } else { weapon };
+            // (The gravity gun's not for them, nor charges.)
+            self.weapon = if matches!(weapon, Weapon::Empty | Weapon::Gravity | Weapon::Charges | Weapon::Spawner) { self.species.weapon() } else { weapon };
         }
         self.reserve = if self.weapon == Weapon::Energy { Reserve::full(BALLS) } else { Reserve::default() };
         self
@@ -2345,7 +2345,7 @@ impl Brain {
     /// Carrying something to shoot or throw (not a sword or a hammer,
     /// swung up close as fists are).
     pub fn shoots(&self) -> bool {
-        !matches!(self.weapon, Weapon::Empty | Weapon::Sword | Weapon::Hammer | Weapon::Gravity | Weapon::Chain | Weapon::Spawner)
+        !matches!(self.weapon, Weapon::Empty | Weapon::Sword | Weapon::Hammer | Weapon::Gravity | Weapon::Chain | Weapon::Charges | Weapon::Spawner)
     }
 
     /// How far off it shoots or throws what it carries from (m; 0: it
@@ -2363,7 +2363,7 @@ impl Brain {
             Weapon::Rocket => ROCKET.3,
             Weapon::Grenade => GRENADE.3,
             Weapon::Bow => BOW.3,
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain | Weapon::Spawner => 0.0,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain | Weapon::Charges | Weapon::Spawner => 0.0,
         }
     }
 
@@ -5607,7 +5607,7 @@ impl Brain {
                 let vel = wobble(vel / BOW.2, SPREAD, rng) * BOW.2;
                 (Attack::Arrow { from, vel, damage: BOW.0 * strength }, BOW.1)
             }
-            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain | Weapon::Spawner => return None,
+            Weapon::Empty | Weapon::Gravity | Weapon::Sword | Weapon::Hammer | Weapon::Chain | Weapon::Charges | Weapon::Spawner => return None,
         };
         self.cooldown = period * rand(rng, 0.85, 1.15);
         self.since_attack = 0.0;

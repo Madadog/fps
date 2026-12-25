@@ -51,22 +51,24 @@ pub enum Loot {
 }
 
 impl Loot {
-    pub const ALL: [Loot; 6] = [
+    pub const ALL: [Loot; 7] = [
         Loot::Ammo(Ammo::Bullets),
         Loot::Ammo(Ammo::Shells),
         Loot::Ammo(Ammo::Cells),
         Loot::Ammo(Ammo::Rockets),
         Loot::Ammo(Ammo::Grenades),
+        Loot::Ammo(Ammo::Charges),
         Loot::Health,
     ];
 
     /// All of them: the boxes, then the weapons.
-    pub const EVERY: [Loot; 20] = [
+    pub const EVERY: [Loot; 22] = [
         Loot::Ammo(Ammo::Bullets),
         Loot::Ammo(Ammo::Shells),
         Loot::Ammo(Ammo::Cells),
         Loot::Ammo(Ammo::Rockets),
         Loot::Ammo(Ammo::Grenades),
+        Loot::Ammo(Ammo::Charges),
         Loot::Health,
         Loot::Weapon(Weapon::Gun),
         Loot::Weapon(Weapon::Javelin),
@@ -81,6 +83,7 @@ impl Loot {
         Loot::Weapon(Weapon::Bow),
         Loot::Weapon(Weapon::Hammer),
         Loot::Weapon(Weapon::Chain),
+        Loot::Weapon(Weapon::Charges),
         Loot::Weapon(Weapon::Spawner),
     ];
 
@@ -88,8 +91,8 @@ impl Loot {
     pub fn index(self) -> usize {
         match self {
             Loot::Ammo(a) => a as usize,
-            Loot::Health => 5,
-            Loot::Weapon(w) => 5 + (w as usize).max(1),
+            Loot::Health => Ammo::ALL.len(),
+            Loot::Weapon(w) => Ammo::ALL.len() + (w as usize).max(1),
         }
     }
 
@@ -112,6 +115,7 @@ impl Loot {
                 Weapon::Bow => "bow",
                 Weapon::Hammer => "hammer",
                 Weapon::Chain => "chain_cannon",
+                Weapon::Charges => "demolition_charge",
                 Weapon::Spawner => "spawn_tool",
             },
         }
@@ -124,6 +128,7 @@ impl Loot {
             Loot::Ammo(Ammo::Cells) => "Cells",
             Loot::Ammo(Ammo::Rockets) => "Rockets",
             Loot::Ammo(Ammo::Grenades) => "Grenades",
+            Loot::Ammo(Ammo::Charges) => "Charges",
             Loot::Health => "Health",
             Loot::Weapon(w) => w.short(),
         }
@@ -131,7 +136,7 @@ impl Loot {
 
     /// One at random: bullets and shells the likeliest.
     pub fn random(rng: &mut Rng) -> Loot {
-        const WEIGHTS: [usize; 6] = [6, 4, 2, 2, 2, 4];
+        const WEIGHTS: [usize; 7] = [6, 4, 2, 2, 2, 2, 4];
         let mut k = rng.below(WEIGHTS.iter().sum());
         for (loot, w) in Loot::ALL.into_iter().zip(WEIGHTS) {
             if k < w {
@@ -539,7 +544,7 @@ mod tests {
         assert!(Loot::Weapon(Weapon::Shotgun).take(&mut arsenal, &mut combat, &mut s, false).is_some());
         assert_eq!(arsenal.ammo[Ammo::Shells as usize], shells + Ammo::Shells.amounts().2);
         assert_eq!(s.carried.last(), Some(&Weapon::Shotgun));
-        // Fourteen at most: every weapon there is.
+        // Fifteen at most: every weapon there is.
         assert_eq!(crate::CARRY, Weapon::ALL.len() - 1);
     }
 
@@ -633,7 +638,7 @@ mod tests {
     fn every_kind_of_box_turns_up_and_has_its_picture() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/pickups");
         let mut rng = Rng::new(5);
-        let mut counts = [0; 6];
+        let mut counts = [0; 7];
         for _ in 0..600 {
             counts[Loot::random(&mut rng).index()] += 1;
         }
